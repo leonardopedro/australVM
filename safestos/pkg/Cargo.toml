@@ -1,6 +1,14 @@
 [workspace]
 resolver = "2"
-members = ["avm-cas", "avm-eval", "avm-exec", "avm-cli", "avm-virtio", "avm-vmm"]
+members = [
+    "avm-manifest",
+    "avm-cas",
+    "avm-eval",
+    "avm-exec",
+    "avm-cli",
+    "avm-virtio",
+    "avm-vmm",
+]
 
 # PLAN_avm_pkg.md — the avm-pkg package engine core. Standalone workspace
 # (like safestos/cranelift): dependencies are pure crates from the shared
@@ -27,10 +35,23 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tempfile = "3"
 # Sprint 5.1 — remote binary cache (reqwest + tokio, per spec §3.4/roadmap).
-# No TLS features: the acceptance tests run against a loopback REST mock,
-# and this machine has no egress; S3-over-HTTPS lands with SigV4 later.
-reqwest = { version = "0.12", default-features = false }
+# Sprint 7.3 adds the TLS and HTTP/2 features the pack repository needs for
+# `https:`/`http2:` locators; the acceptance tests still run against a
+# loopback mock, so no egress is required.
+reqwest = { version = "0.12", default-features = false, features = ["http2", "rustls-tls"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time"] }
+# Sprint 7.3 — HTTP/3 (`quic:`/`h3:`) pack repositories: the QUIC transport,
+# the h3 client, and the rustls configuration `--ca-file` extends.
+h3 = "0.0.8"
+h3-quinn = "0.0.10"
+quinn = { version = "0.11", default-features = false, features = ["rustls-ring", "runtime-tokio"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pemfile = "2"
+webpki-roots = "1"
+bytes = "1"
+futures = "0.3"
+http = "1"
+url = "2"
 # Sprint 3 — capability policy engine for the sandbox runner (spec §3.1,
 # "Cedar capability queries"); 4.12 is in the offline cache.
 cedar-policy = "4.12"

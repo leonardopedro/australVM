@@ -12,6 +12,8 @@ publish.workspace = true
 #          (hot_store.rs) for active .avm cells.
 
 [dependencies]
+# Sprint 7.1 — shared v1/v2/v3 manifest parsing and Ed25519 checks.
+avm-manifest = { path = "../avm-manifest" }
 blake3.workspace = true
 dashmap.workspace = true
 ed25519-dalek.workspace = true
@@ -26,6 +28,17 @@ serde_json.workspace = true
 reqwest.workspace = true
 zstd.workspace = true
 tokio.workspace = true
+# Sprint 7.3 — pack repositories over `http2:`/`https:`/`quic:`/`h3:`.
+bytes.workspace = true
+futures.workspace = true
+h3.workspace = true
+h3-quinn.workspace = true
+http.workspace = true
+quinn.workspace = true
+rustls.workspace = true
+rustls-pemfile.workspace = true
+url.workspace = true
+webpki-roots.workspace = true
 
 [dev-dependencies]
 # Test fixtures only: library code no longer touches the filesystem for

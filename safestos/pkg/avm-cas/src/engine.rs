@@ -32,13 +32,10 @@ use std::sync::Mutex;
 /// 32-byte BLAKE3 digest: the store's address type (alias of the crate's).
 pub type Digest = Blake3Digest;
 
-const MANIFEST_MAGIC: [u8; 4] = *b"AVMM";
-/// Current manifest format. Format 2 adds the optional `closure` field
-/// (the freshness-carrying input-closure digest, PLAN_avm_pkg.md §4.2).
-/// Format-1 files remain readable and keep their byte-identical identity
-/// encoding: a `Manifest` remembers the format it was read as.
-const MANIFEST_FORMAT: u16 = 2;
-const MANIFEST_FORMAT_V1: u16 = 1;
+/// Re-exported so `avm_cas::Manifest` stays the one shared type; the formats
+/// and signature rules live in `avm-manifest`.
+pub use avm_manifest::{Manifest, ManifestError};
+
 const INDEX_MAGIC: [u8; 4] = *b"AVMI";
 const INDEX_FORMAT: u16 = 1;
 
@@ -72,205 +69,8 @@ pub fn unhex(s: &str) -> Result<Digest, CasError> {
     Ok(out)
 }
 
-/// A root manifest: the identity of one cell in the store.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Manifest {
-    pub name: String,
-    pub version: String,
-    pub total_size: u64,
-    /// Reassembly order.
-    pub chunks: Vec<Digest>,
-    /// Derivation input hash, when the cell came from `avm-eval`.
-    pub drv_hash: Option<Digest>,
-    /// Input-closure digest of the derivation subtree that produced this
-    /// cell (see `avm_eval::calculate_closure_digest`). Together with
-    /// `drv_hash` this lets a warm evaluation adopt this build under its
-    /// name without recomputing the subtree's id chain — the name-keyed
-    /// lookup is guarded by an exact closure match. Format-1 manifests
-    /// have no such record and therefore never serve as L0 hits.
-    pub closure: Option<Digest>,
-    pub pubkey: Option<[u8; 32]>,
-    pub signature: Option<[u8; 64]>,
-    /// Encoding format this manifest was read as (or should be written as).
-    /// New manifests are format 2; a decoded format-1 file keeps encoding
-    /// as format 1 so its identity digest still matches its filename.
-    format: u16,
-}
-
-impl Manifest {
-    pub fn new(name: &str, version: &str) -> Self {
-        Manifest {
-            name: name.to_string(),
-            version: version.to_string(),
-            total_size: 0,
-            chunks: Vec::new(),
-            drv_hash: None,
-            closure: None,
-            pubkey: None,
-            signature: None,
-            format: MANIFEST_FORMAT,
-        }
-    }
-
-    /// True for a manifest read from a format-1 file (no closure record).
-    pub fn is_legacy_format(&self) -> bool {
-        self.format == MANIFEST_FORMAT_V1
-    }
-
-    /// Canonical *unsigned* encoding — the signed and hashed message.
-    fn encode_unsigned(&self) -> Vec<u8> {
-        let mut b = Vec::new();
-        b.extend_from_slice(&MANIFEST_MAGIC);
-        b.extend_from_slice(&self.format.to_le_bytes());
-        for s in [&self.name, &self.version] {
-            b.extend_from_slice(&(s.len() as u32).to_le_bytes());
-            b.extend_from_slice(s.as_bytes());
-        }
-        b.extend_from_slice(&self.total_size.to_le_bytes());
-        match &self.drv_hash {
-            None => b.push(0),
-            Some(h) => {
-                b.push(1);
-                b.extend_from_slice(h);
-            }
-        }
-        if self.format >= 2 {
-            match &self.closure {
-                None => b.push(0),
-                Some(h) => {
-                    b.push(1);
-                    b.extend_from_slice(h);
-                }
-            }
-        }
-        b.extend_from_slice(&(self.chunks.len() as u32).to_le_bytes());
-        for c in &self.chunks {
-            b.extend_from_slice(c);
-        }
-        b
-    }
-
-    /// On-disk encoding: unsigned body plus key + signature (if any).
-    fn encode_signed(&self) -> Vec<u8> {
-        let mut b = self.encode_unsigned();
-        match &self.pubkey {
-            None => b.push(0),
-            Some(k) => {
-                b.push(1);
-                b.extend_from_slice(k);
-            }
-        }
-        match &self.signature {
-            None => b.push(0),
-            Some(s) => {
-                b.push(1);
-                b.extend_from_slice(s);
-            }
-        }
-        b
-    }
-
-    /// Content address of the manifest: BLAKE3 of the unsigned encoding,
-    /// so signing never changes a cell's identity.
-    pub fn identity_digest(&self) -> Digest {
-        *blake3::hash(&self.encode_unsigned()).as_bytes()
-    }
-
-    /// Canonical on-the-wire bytes for remote sync (Sprint 5.1): exactly
-    /// what `manifests/<id>.mfx` holds, so a pulled manifest re-verifies to
-    /// the same identity as a locally created one.
-    pub fn to_bytes(&self) -> Vec<u8> {
-        self.encode_signed()
-    }
-
-    /// Inverse of [`Self::to_bytes`]. Identity is content-derived, so the
-    /// caller compares `identity_digest()` against the id it actually
-    /// asked for — this only guarantees structural validity.
-    pub fn from_bytes(bytes: &[u8]) -> Result<Self, CasError> {
-        Self::decode(bytes)
-    }
-
-    fn decode(bytes: &[u8]) -> Result<Self, CasError> {
-        let mut r = Reader { b: bytes, i: 0 };
-        if r.take(4)? != MANIFEST_MAGIC {
-            return Err(CasError::Corrupt("manifest magic mismatch".into()));
-        }
-        let format = r.u16()?;
-        if format != MANIFEST_FORMAT && format != MANIFEST_FORMAT_V1 {
-            return Err(CasError::Corrupt(format!(
-                "manifest format {format} unsupported"
-            )));
-        }
-        let name = r.string()?;
-        let version = r.string()?;
-        let total_size = r.u64()?;
-        let drv_hash = match r.u8()? {
-            0 => None,
-            1 => Some(r.array32()?),
-            _ => return Err(CasError::Corrupt("drv_hash presence byte invalid".into())),
-        };
-        let closure = if format >= 2 {
-            match r.u8()? {
-                0 => None,
-                1 => Some(r.array32()?),
-                _ => return Err(CasError::Corrupt("closure presence byte invalid".into())),
-            }
-        } else {
-            None
-        };
-        let n = r.u32()? as usize;
-        if n > 1 << 24 {
-            return Err(CasError::Corrupt("manifest chunk count implausible".into()));
-        }
-        let mut chunks = Vec::with_capacity(n);
-        for _ in 0..n {
-            chunks.push(r.array32()?);
-        }
-        let pubkey = match r.u8()? {
-            0 => None,
-            1 => Some(r.array32()?),
-            _ => return Err(CasError::Corrupt("pubkey presence byte invalid".into())),
-        };
-        let signature = match r.u8()? {
-            0 => None,
-            1 => Some(r.array64()?),
-            _ => return Err(CasError::Corrupt("signature presence byte invalid".into())),
-        };
-        if r.i != bytes.len() {
-            return Err(CasError::Corrupt("trailing bytes after manifest".into()));
-        }
-        Ok(Manifest {
-            name,
-            version,
-            total_size,
-            chunks,
-            drv_hash,
-            closure,
-            pubkey,
-            signature,
-            format,
-        })
-    }
-
-    /// JSON view for the CLI (`stat`). Hex-encoded digests.
-    pub fn to_json(&self) -> String {
-        serde_json::json!({
-            "name": self.name,
-            "version": self.version,
-            "total_size": self.total_size,
-            "chunks": self.chunks.len(),
-            "drv_hash": self.drv_hash.map(|h| hex(&h)),
-            "closure": self.closure.map(|h| hex(&h)),
-            "identity": hex(&self.identity_digest()),
-            "signed": self.signature.is_some(),
-            "pubkey": self.pubkey.map(|k| hex(&k)),
-        })
-        .to_string()
-    }
-}
-
-/// Cursor over a byte slice for canonical decoding. Bounds-checked; any
-/// truncation is `Corrupt`, never a panic.
+/// Cursor over the index bytes. The manifest's decoder lives in
+/// `avm-manifest`; the index has its own fixed layout and only these reads.
 struct Reader<'a> {
     b: &'a [u8],
     i: usize,
@@ -279,7 +79,7 @@ struct Reader<'a> {
 impl<'a> Reader<'a> {
     fn take(&mut self, n: usize) -> Result<&'a [u8], CasError> {
         if self.i + n > self.b.len() {
-            return Err(CasError::Corrupt("manifest truncated".into()));
+            return Err(CasError::Corrupt("index truncated".into()));
         }
         let s = &self.b[self.i..self.i + n];
         self.i += n;
@@ -299,17 +99,6 @@ impl<'a> Reader<'a> {
     }
     fn array32(&mut self) -> Result<[u8; 32], CasError> {
         Ok(self.take(32)?.try_into().unwrap())
-    }
-    fn array64(&mut self) -> Result<[u8; 64], CasError> {
-        Ok(self.take(64)?.try_into().unwrap())
-    }
-    fn string(&mut self) -> Result<String, CasError> {
-        let n = self.u32()? as usize;
-        if n > 1 << 20 {
-            return Err(CasError::Corrupt("string length implausible".into()));
-        }
-        String::from_utf8(self.take(n)?.to_vec())
-            .map_err(|_| CasError::Corrupt("manifest string not utf-8".into()))
     }
 }
 
@@ -896,7 +685,7 @@ impl ChunkStore {
         let id = manifest.identity_digest();
         atomic_write(
             &self.root.join(format!("manifests/{}.mfx", hex(&id))),
-            &manifest.encode_signed(),
+            &manifest.to_bytes(),
         )?;
         Ok(id)
     }
@@ -906,7 +695,7 @@ impl ChunkStore {
         let mut f = File::open(&path).map_err(|_| CasError::NotFound(hex(id)))?;
         let mut buf = Vec::new();
         f.read_to_end(&mut buf)?;
-        let manifest = Manifest::decode(&buf)?;
+        let manifest = Manifest::from_bytes(&buf)?;
         if manifest.identity_digest() != *id {
             return Err(CasError::Corrupt(
                 "manifest file does not hash to its name".into(),
@@ -1136,10 +925,7 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), CasError> {
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "index".to_string());
-    let tmp = path.with_file_name(format!(
-        ".{file_name}.{}.{seq}.tmp",
-        std::process::id()
-    ));
+    let tmp = path.with_file_name(format!(".{file_name}.{}.{seq}.tmp", std::process::id()));
     let written = (|| -> Result<(), CasError> {
         let mut f = File::create(&tmp)?;
         f.write_all(bytes)?;
@@ -1259,7 +1045,9 @@ mod tests {
         // (or none) like `put_buffer`.
         for size in [0usize, 1, 4095] {
             let small = filler(size, 72);
-            let m1 = buffered.put_buffer("s", &size.to_string(), &small, None).unwrap();
+            let m1 = buffered
+                .put_buffer("s", &size.to_string(), &small, None)
+                .unwrap();
             let (m2, n) = streamed
                 .put_reader("s", &size.to_string(), &small[..], None, None)
                 .unwrap();
@@ -1450,9 +1238,7 @@ mod tests {
         let dir = tmpdir();
         let root = dir.path().join("store");
         ChunkStore::open(&root).unwrap();
-        let payloads: Vec<Vec<u8>> = (0..4u8)
-            .map(|i| filler(512 * 1024, 90 + i))
-            .collect();
+        let payloads: Vec<Vec<u8>> = (0..4u8).map(|i| filler(512 * 1024, 90 + i)).collect();
         let mut handles = Vec::new();
         for (i, data) in payloads.iter().cloned().enumerate() {
             let root = root.clone();
@@ -1512,11 +1298,7 @@ mod tests {
                 id_live
             };
             let child = std::process::Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "engine::tests::gc_crash_child",
-                    "--exact",
-                    "--nocapture",
-                ])
+                .args(["engine::tests::gc_crash_child", "--exact", "--nocapture"])
                 .env("AVM_GC_TEST_STORE", &root)
                 .env("AVM_GC_CRASH_POINT", point)
                 .output()
@@ -1530,7 +1312,11 @@ mod tests {
             // with no `.tmp` cleanup and no manual index repair.
             let store = ChunkStore::open(&root).unwrap();
             let m = store.get_manifest(&id_live).unwrap();
-            assert_eq!(store.read_assembled(&m).unwrap(), live, "{point}: data lost");
+            assert_eq!(
+                store.read_assembled(&m).unwrap(),
+                live,
+                "{point}: data lost"
+            );
             store.gc().unwrap();
             // Push the store past the consolidation threshold so the next
             // pass must actually rewrite the pack set: whatever the crash
@@ -1552,7 +1338,10 @@ mod tests {
                 .map(|e| e.file_name().to_string_lossy().into_owned())
                 .filter(|n| n.contains(".tmp"))
                 .collect();
-            assert!(leftovers.is_empty(), "{point}: temp packs left behind: {leftovers:?}");
+            assert!(
+                leftovers.is_empty(),
+                "{point}: temp packs left behind: {leftovers:?}"
+            );
         }
     }
 
@@ -1628,8 +1417,8 @@ mod tests {
 
         // Format-1 unsigned body: no closure presence byte.
         let mut unsigned = Vec::new();
-        unsigned.extend_from_slice(&MANIFEST_MAGIC);
-        unsigned.extend_from_slice(&MANIFEST_FORMAT_V1.to_le_bytes());
+        unsigned.extend_from_slice(b"AVMM");
+        unsigned.extend_from_slice(&1u16.to_le_bytes());
         for s in [&m.name, &m.version] {
             unsigned.extend_from_slice(&(s.len() as u32).to_le_bytes());
             unsigned.extend_from_slice(s.as_bytes());

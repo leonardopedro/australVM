@@ -55,7 +55,8 @@
 //! tests run against a loopback mock, and this workspace has no network
 //! egress. The CLI drives it through [`block_on`].
 
-use crate::engine::{hex, unhex, ChunkStore, Digest, Manifest};
+use crate::backend::{RemoteTransport, StoreBackend};
+use crate::engine::{hex, unhex, Digest, Manifest};
 use crate::CasError;
 
 /// A remote content-addressed binary cache (REST shape).
@@ -104,8 +105,6 @@ impl Remote {
         }
         (bytes.to_vec(), false)
     }
-
-
 
     /// Authenticate every request with `Authorization: Bearer <token>`
     /// (Sprint 6.4) — the credential stays out of the URL, so it cannot
@@ -194,7 +193,11 @@ impl Remote {
     /// Upload `ids` the remote lacks. Bytes are read from the local store,
     /// which verifies them on read; the server re-checks the digest.
     /// Returns how many chunks actually travelled.
-    pub async fn push_chunks(&self, store: &ChunkStore, ids: &[Digest]) -> Result<usize, CasError> {
+    pub async fn push_chunks<S: StoreBackend + Sync>(
+        &self,
+        store: &S,
+        ids: &[Digest],
+    ) -> Result<usize, CasError> {
         let missing = self.missing_chunks(ids).await?;
         let mut sent = 0usize;
         // Bounded concurrency (Sprint 6.4): groups of `concurrency` PUTs in
@@ -243,7 +246,11 @@ impl Remote {
     /// against the requested id *before* it is allowed near the store,
     /// then all new chunks land in one batch append. Returns how many
     /// chunks actually travelled.
-    pub async fn pull_chunks(&self, store: &ChunkStore, ids: &[Digest]) -> Result<usize, CasError> {
+    pub async fn pull_chunks<S: StoreBackend + Sync>(
+        &self,
+        store: &S,
+        ids: &[Digest],
+    ) -> Result<usize, CasError> {
         let mut seen: std::collections::HashSet<Digest> = std::collections::HashSet::new();
         let want: Vec<Digest> = ids
             .iter()
@@ -299,11 +306,13 @@ impl Remote {
                     Ok(Ok(b)) => raws.push(b),
                     Ok(Err(e)) => return Err(e),
                     Err(e) => {
-                        return Err(CasError::Remote(format!("chunk download task aborted: {e}")))
+                        return Err(CasError::Remote(format!(
+                            "chunk download task aborted: {e}"
+                        )))
                     }
                 }
             }
-            store.put_chunk_batch(raws)?;
+            store.put_chunks(raws)?;
             fetched += group.len();
         }
         Ok(fetched)
@@ -324,12 +333,16 @@ impl Remote {
         }
     }
 
-        /// Upload a manifest's canonical bytes (after its chunks, or the
+    /// Upload a manifest's canonical bytes (after its chunks, or the
     /// server cannot have a reconstructible entry — `put_manifest` on the
     /// receiving side enforces that again, fail-closed), then its
     /// derivation-index entry so a plan can find the manifest by the
     /// derivation it resolved.
-    pub async fn push_manifest(&self, store: &ChunkStore, id: &Digest) -> Result<(), CasError> {
+    pub async fn push_manifest<S: StoreBackend + Sync>(
+        &self,
+        store: &S,
+        id: &Digest,
+    ) -> Result<(), CasError> {
         let m = store.get_manifest(id)?;
         let url = self.manifest_url(id);
         let resp = self
@@ -385,7 +398,11 @@ impl Remote {
     /// was asked for, then persist it locally — which re-verifies that
     /// every referenced chunk is already present (fail-closed: chunks
     /// first, manifest second).
-    pub async fn pull_manifest(&self, store: &ChunkStore, id: &Digest) -> Result<(), CasError> {
+    pub async fn pull_manifest<S: StoreBackend + Sync>(
+        &self,
+        store: &S,
+        id: &Digest,
+    ) -> Result<(), CasError> {
         let m = self.fetch_manifest(id).await?;
         store.put_manifest(&m)?;
         Ok(())
@@ -442,11 +459,10 @@ impl Remote {
             let entry = map.get(&hex(drv));
             let id = match entry {
                 None | Some(serde_json::Value::Null) => None,
-                Some(serde_json::Value::String(s)) => {
-                    Some(unhex(s).map_err(|e| {
-                        CasError::Remote(format!("derivation lookup hex: {e}"))
-                    })?)
-                }
+                Some(serde_json::Value::String(s)) => Some(
+                    unhex(s)
+                        .map_err(|e| CasError::Remote(format!("derivation lookup hex: {e}")))?,
+                ),
                 Some(_) => {
                     return Err(CasError::Remote(
                         "derivation lookup: entry must be a manifest hex or null".into(),
@@ -477,10 +493,9 @@ impl Remote {
             .text()
             .await
             .map_err(|e| CasError::Remote(format!("GET {url} body: {e}")))?;
-        Ok(Some(
-            unhex(text.trim())
-                .map_err(|e| CasError::Remote(format!("derivation index entry: {e}")))?,
-        ))
+        Ok(Some(unhex(text.trim()).map_err(|e| {
+            CasError::Remote(format!("derivation index entry: {e}"))
+        })?))
     }
 
     /// Record `drv -> manifest_id` in the cache's derivation index. Called
@@ -507,6 +522,54 @@ impl Remote {
             s if (200..300).contains(&s) => Ok(()),
             _ => Err(Self::status_err("PUT", &url, resp.status())),
         }
+    }
+}
+
+/// The REST cache is one implementation of the transport seam; every method
+/// forwards to the inherent one, so there is a single body of transfer logic.
+impl RemoteTransport for Remote {
+    async fn has_chunk(&self, id: &Digest) -> Result<bool, CasError> {
+        Remote::has_chunk(self, id).await
+    }
+
+    async fn missing_chunks(&self, ids: &[Digest]) -> Result<Vec<Digest>, CasError> {
+        Remote::missing_chunks(self, ids).await
+    }
+
+    async fn push_chunks<S: StoreBackend + Sync>(
+        &self,
+        store: &S,
+        ids: &[Digest],
+    ) -> Result<usize, CasError> {
+        Remote::push_chunks(self, store, ids).await
+    }
+
+    async fn pull_chunks<S: StoreBackend + Sync>(
+        &self,
+        store: &S,
+        ids: &[Digest],
+    ) -> Result<usize, CasError> {
+        Remote::pull_chunks(self, store, ids).await
+    }
+
+    async fn push_manifest<S: StoreBackend + Sync>(
+        &self,
+        store: &S,
+        id: &Digest,
+    ) -> Result<(), CasError> {
+        Remote::push_manifest(self, store, id).await
+    }
+
+    async fn fetch_manifest(&self, id: &Digest) -> Result<Manifest, CasError> {
+        Remote::fetch_manifest(self, id).await
+    }
+
+    async fn pull_manifest<S: StoreBackend + Sync>(
+        &self,
+        store: &S,
+        id: &Digest,
+    ) -> Result<(), CasError> {
+        Remote::pull_manifest(self, store, id).await
     }
 }
 
@@ -552,6 +615,7 @@ pub fn block_on<F: std::future::Future>(future: F) -> F::Output {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::ChunkStore;
     use std::collections::HashMap;
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::{TcpListener, TcpStream};
@@ -593,8 +657,7 @@ mod tests {
         let poison = Arc::new(Mutex::new(Vec::new()));
         let zstd_gets = Arc::new(AtomicUsize::new(0));
         let required_token: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
-        let derivations: Arc<Mutex<HashMap<String, String>>> =
-            Arc::new(Mutex::new(HashMap::new()));
+        let derivations: Arc<Mutex<HashMap<String, String>>> = Arc::new(Mutex::new(HashMap::new()));
         let state = (
             chunks.clone(),
             manifests.clone(),
@@ -801,7 +864,9 @@ mod tests {
                     stream,
                     200,
                     "OK",
-                    serde_json::json!({ "manifests": out }).to_string().as_bytes(),
+                    serde_json::json!({ "manifests": out })
+                        .to_string()
+                        .as_bytes(),
                 )
             }
             ("PUT", "derivations", d) => {
@@ -1022,7 +1087,11 @@ mod tests {
             mock.zstd_gets.load(Ordering::Relaxed) >= 1,
             "at least one chunk should have arrived compressed"
         );
-        assert_eq!(dst.read_assembled(&m).unwrap(), data, "plaintext round-trips");
+        assert_eq!(
+            dst.read_assembled(&m).unwrap(),
+            data,
+            "plaintext round-trips"
+        );
 
         // A client that turns the codec off still reads a server that
         // compresses only on request — and the poisoned-chunk path still
@@ -1047,11 +1116,17 @@ mod tests {
 
         let anonymous = Remote::new(&mock.base);
         let err = anonymous.push_chunks(&src, &m.chunks).await.unwrap_err();
-        assert!(err.to_string().contains("401"), "must be unauthorized: {err}");
+        assert!(
+            err.to_string().contains("401"),
+            "must be unauthorized: {err}"
+        );
 
         let remote = Remote::new(&mock.base).with_token("s3cr3t");
         remote.push_chunks(&src, &m.chunks).await.unwrap();
-        remote.push_manifest(&src, &m.identity_digest()).await.unwrap();
+        remote
+            .push_manifest(&src, &m.identity_digest())
+            .await
+            .unwrap();
         let (_dst_dir, dst) = store();
         let n = remote.pull_chunks(&dst, &m.chunks).await.unwrap();
         assert_eq!(n, m.chunks.len());
@@ -1076,7 +1151,10 @@ mod tests {
         let (_d, local) = store();
         let remote = Remote::new(&mock.base).with_concurrency(1);
         let err = remote.pull_chunks(&local, &ids).await.unwrap_err();
-        assert!(matches!(err, CasError::Remote(_)), "missing chunk is an error: {err}");
+        assert!(
+            matches!(err, CasError::Remote(_)),
+            "missing chunk is an error: {err}"
+        );
         for id in &ids[..3] {
             assert!(local.has_chunk(id), "arrived chunks must be persisted");
         }
@@ -1103,9 +1181,7 @@ mod tests {
         let (_d, store) = store();
         let data = filler(200 * 1024, 60);
         let drv = [0x11u8; 32];
-        let m = store
-            .put_buffer("pkg", "1", &data, Some(drv))
-            .unwrap();
+        let m = store.put_buffer("pkg", "1", &data, Some(drv)).unwrap();
         let id = store.put_manifest(&m).unwrap();
         assert_ne!(id, drv, "the fixture must exercise the key mismatch");
 
@@ -1118,11 +1194,89 @@ mod tests {
         assert_eq!(remote.derivation_manifest(&drv).await.unwrap(), Some(id));
 
         let other = [0x22u8; 32];
-        let batch = remote
-            .lookup_derivations(&[drv, other])
-            .await
-            .unwrap();
+        let batch = remote.lookup_derivations(&[drv, other]).await.unwrap();
         assert_eq!(batch[&drv], Some(id));
         assert_eq!(batch[&other], None, "an absent derivation is not an error");
+    }
+
+    /// A backend that is not a `ChunkStore` must drive the same transfers:
+    /// that is the 7.1 seam, and the loop never reaches into store internals.
+    #[derive(Default)]
+    struct ForeignBackend {
+        chunks: std::sync::Mutex<HashMap<Digest, Vec<u8>>>,
+        manifests: std::sync::Mutex<HashMap<Digest, Manifest>>,
+    }
+
+    impl StoreBackend for ForeignBackend {
+        fn has_chunk(&self, hash: &Digest) -> bool {
+            self.chunks.lock().unwrap().contains_key(hash)
+        }
+        fn get_chunk(&self, hash: &Digest) -> Result<Vec<u8>, CasError> {
+            self.chunks
+                .lock()
+                .unwrap()
+                .get(hash)
+                .cloned()
+                .ok_or_else(|| CasError::NotFound(hex(hash)))
+        }
+        fn put_chunk(&self, raw: &[u8]) -> Result<Digest, CasError> {
+            let id = *blake3::hash(raw).as_bytes();
+            self.chunks.lock().unwrap().insert(id, raw.to_vec());
+            Ok(id)
+        }
+        fn get_manifest(&self, id: &Digest) -> Result<Manifest, CasError> {
+            self.manifests
+                .lock()
+                .unwrap()
+                .get(id)
+                .cloned()
+                .ok_or_else(|| CasError::NotFound(hex(id)))
+        }
+        fn put_manifest(&self, manifest: &Manifest) -> Result<Digest, CasError> {
+            let id = manifest.identity_digest();
+            self.manifests.lock().unwrap().insert(id, manifest.clone());
+            Ok(id)
+        }
+    }
+
+    #[tokio::test]
+    async fn transport_traits_move_objects_for_a_foreign_backend() {
+        let mock = start_mock();
+        let remote = Remote::new(&mock.base);
+        let backend = ForeignBackend::default();
+
+        let id = backend.put_chunk(b"trait payload").unwrap();
+        let m = Manifest::new("pkg", "1");
+        let mid = backend.put_manifest(&m).unwrap();
+
+        assert_eq!(
+            RemoteTransport::push_chunks(&remote, &backend, &[id])
+                .await
+                .unwrap(),
+            1
+        );
+        RemoteTransport::push_manifest(&remote, &backend, &mid)
+            .await
+            .unwrap();
+        assert!(mock.has_chunk(&id));
+
+        let fetched = RemoteTransport::fetch_manifest(&remote, &mid)
+            .await
+            .unwrap();
+        assert_eq!(fetched, m);
+
+        // Pull into a fresh backend, which has neither object.
+        let replica = ForeignBackend::default();
+        assert_eq!(
+            RemoteTransport::pull_chunks(&remote, &replica, &[id])
+                .await
+                .unwrap(),
+            1
+        );
+        RemoteTransport::pull_manifest(&remote, &replica, &mid)
+            .await
+            .unwrap();
+        assert_eq!(replica.get_chunk(&id).unwrap(), b"trait payload");
+        assert_eq!(replica.get_manifest(&mid).unwrap(), m);
     }
 }

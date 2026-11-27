@@ -112,12 +112,14 @@ the totality pass shipped as a flat `lib/Totality.ml` — see §2 and §4.8.
 | Capability gating (`EPERM` w/o `NetworkCap`) | blocked at type + OS level | **live build path**: `build --policy` on a policy that does not permit `Execute` exits 1 with `EPERM: capability denied for action Execute` and no builder process exists (a marker-writing stand-in compiler never runs; nothing is recorded in the store); the permit control reaches the compiler, so the refusal is Cedar's. A permitted build's compiler runs in the granted namespaces, where an outbound connect finds no route (`sandboxed_child_cannot_reach_outside`). **Live load path**: `avm-pkg load --policy` asks `Execute`, then one `Call:<symbol>` per declared import, against the cell's own table — a cell that may run but may not call `au_alloc` exits 1 with `EPERM: capability denied for action "Call:au_alloc"` before relocation, and the permit control links the image and runs it through the runner | pass (both paths; the loader's executor is named by the caller, §4.14) |
 | Language totality | 100 % of unbounded constructs rejected at compile time | **pass for the shipped v1 rule set** (while / call cycles / foreign, embed, fptr): rejected at compile time under `--pkg-totality=true` — red probe `BadDrv.aum` (`rule 1`) leaves `rotten` absent from plan.json, control without the flag compiles and records `unproven` | pass |
 
-Suite: `cargo test --workspace` → **158 passed, 0 failed, 6 ignored**, exit 0
-(2026-11-27 re-run on this checkout; the Sprint 6 hardening added 16 tests —
-see §9.2. Earlier runs: 142 on 2026-11-26 (avm-vmm had gained the `EINTR`
+Suite: `cargo test --workspace` → **186 passed, 0 failed, 6 ignored**, exit 0
+(2026-11-27 re-run on this checkout; the Sprint 6 hardening added 16 tests and
+Sprint 7's manifest/trait seams added 8 — see §9.2 and §9.3. Earlier runs:
+158 after Sprint 6, 142 on 2026-11-26 (avm-vmm had gained the `EINTR`
 retry test), 141 on 2026-11-21, 137 on 2026-11-18. Per crate now:
-avm-cas 42 + the `bootstrap_recipes` binary (1 passed, 1 ignored), avm-cli
-25, avm-eval 25, avm-exec 17, avm-virtio 19, avm-vmm 29; the six ignored
+avm-cas 44 + the `bootstrap_recipes` binary (1 passed, 1 ignored), avm-cli
+25, avm-eval 25, avm-exec 17, avm-manifest 6, avm-virtio 19, avm-vmm 29;
+the six ignored
 are the heavy/timing acceptances: hot-store ×4, the 5,000-node warm-eval,
 and the real-payload Bootstrap round trip, each exercised separately in
 release mode per the commands below). The CLI suite covers
@@ -844,7 +846,7 @@ No separate workflow was added (the spec adds none), but the existing
 `examples/nix-pkg/run.sh` against a bridge build (verify → package →
 round-trip → execute; §4.16) and an `avm-pkg` job — added after cross-project
 review round 4 found the engine's unit tests green and run by nobody. It
-runs `cargo test --workspace` (158 passed / 6 ignored, 7 binaries) and,
+runs `cargo test --workspace` (186 passed / 6 ignored, 8 binaries) and,
 since 2026-11-18, the two §3 hot-store rows as a smoke:
 `avm-pkg hot-bench --require` on a release build, which exits non-zero when
 either row regresses and attaches the measured report. Everything else in
@@ -1116,6 +1118,10 @@ Graft integration without breaking standalone CI:
    signature verification into a zero-heavy-dep crate usable by both
    `safestos/pkg` and `../graft/`, retiring the duplicated parser in
    `../graft/crates/avm-uploadd/src/main.rs:216-362`.
+   **Status (2026-11-27):** item 1 is realized as
+   `safestos/pkg/avm-manifest` (v1/v2/v3 + Ed25519, §9.3); the immutable
+   pack trailer parser lives in `../graft/crates/graft-avm` and
+   `avm-uploadd`'s copy is retired with 7.3.
 2. **Seam A — Out-of-process Graft driver (`graft-avm` in
    `../graft/crates/graft-avm/`).** Mirroring `cps2cell` (`AVM_GRAFT_DRIVER`
    or Unix-domain socket RPC), `avm-pkg` keeps zero external Cargo path
@@ -1264,12 +1270,99 @@ truncation, edited index, edited chunk → different id, signature/wrong
 key/unsigned, file naming, arbitrary bytes), `cargo clippy -D warnings`
 clean.
 
-Still to do for Sprint 7: `StoreBackend`/`RemoteTransport` traits and the
-`avm-manifest` v1/v2/v3 extraction in `avm-cas` (7.1); the `graft-avm`
-catalog schema (`refs`, `derivations`, `manifests`, `pack_covers`) over
-`graft-sqlite` and lazy `volume_pull` replicas (7.2); `UpdateRepo`
-routing and the pack-based deployment switch (7.3). `../graft` is
-uncommitted by that repo's policy ("never commit without being asked").
+**Task 7.1 — shared manifest and the storage/transport seams.** New crate
+`safestos/pkg/avm-manifest` (`0.1.0`) owns the formats and the Ed25519
+checks. v3 adds `chunker_profile` (`CHUNKER_PROFILE_FASTCDC_2020 = 2`, i.e.
+`fastcdc-v2020-8-32-128`, matching `graft/crates/cdc-volume/src/chunker.rs`),
+and a v3 file that carries no profile is refused on read. A manifest
+re-encodes in the format it was read as, so a format-1 file keeps its
+byte-identical identity and its old address; signing is still over the
+unsigned encoding. `avm-cas` re-exports the type (`avm_cas::Manifest`), keeps
+its `crypto` API as a thin delegate, and maps `ManifestError` onto `CasError`,
+so every existing call site compiled unchanged.
+
+`avm-cas::backend` adds the two seams: `StoreBackend` (probe/read/write
+chunks, batch append, read/write manifests) and `RemoteTransport`
+(has/missing/push/pull, per object, with the store as a parameter rather
+than a field). `Remote`'s transfer methods are now generic over
+`S: StoreBackend`; a test pushes, fetches and pulls through a `HashMap`
+backend that is not a `ChunkStore`, so the loop provably never reaches into
+store internals. 6 manifest tests + 2 seam tests (avm-cas 44, workspace
+158 → **166 passed / 6 ignored, 8 binaries** as shipped by 7.1).
+
+**Task 7.2, catalog half:** `graft-avm` gained `sql/catalog.sql` (version 1,
+all tables `STRICT`: `refs`, `derivations`, `manifests`, `pack_covers`) and
+`catalog.rs`: manifest rows are recorded once and never reinterpreted,
+derivation lookups batch into one statement, `refs` moves by compare-and-set
+(create-once, then `UPDATE … WHERE revision = ?`; a stale writer gets
+`RefConflict` carrying the current revision, never a clobber), and
+`packs_may_cover` narrows by the recorded `first_hash`/`last_hash` range while
+documenting that a range hit is a candidate the caller confirms against pack
+bytes. `volume.rs` registers a per-open Graft VFS, opens the database under
+the `avm-catalog` tag, and `hydrate` pulls only when
+`snapshot_missing_pages` is non-empty; `open_catalog` refuses a tag the data
+directory does not hold instead of creating an empty catalog over a remote
+one. 13 catalog tests + 2 volume tests — 24 in the crate with the L0 pack
+suite — `cargo clippy -p graft-avm --all-targets --no-deps -D warnings`
+clean. The VFS path needs `LIBCLANG_PATH`/`LD_LIBRARY_PATH` because
+`sqlite-plugin`'s build script links libclang; on this host that is
+`/nix/store/7wxvhkgxnzarwzbc2vp1yzzwh2741xfn-clang-21.1.8-lib/lib`.
+
+**Task 7.3 — pack sync, locator routing, and atomic deployment.**
+
+`avm-cas::pack` is the L0 pack (`GAVMPK01`: sorted records + trailing sorted
+index, coverage digest, optional Ed25519 signature) — byte-for-byte the
+`graft-avm` layout, because a pack written by one side is read by the other
+and its name is the digest of its bytes. 11 tests (round trip, dedup, order
+independence, coverage, truncation, edited index/chunk, signature, wrong key,
+unsigned, file naming, arbitrary bytes).
+
+`avm-cas::pack_repo` is the repository a sync talks to. `PackRepo::open`
+routes `fs:<dir>`, `http://`, `https://`, `http2:`/`h2c:` (cleartext prior
+knowledge), and `quic:`/`h3:`/`https+quic:` (HTTP/3 over QUIC), with
+`--ca-file` adding a PEM CA for HTTPS/QUIC and `--token` sending
+`Authorization: Bearer` (the token never enters the URL). `s3:` is recognised
+and **refused as a named gap**: SigV4 object writes are not compiled into
+this workspace, and the error says so rather than downgrading quietly. The
+wire adds `GET/PUT/HEAD /packs/<hex>`, `GET /packs`, `POST /packs/lookup`
+(which packs cover a chunk set, which chunks none does), and
+`GET/PUT /derivations/<hex>` + `POST /derivations/lookup`; manifests and
+derivations keep the Sprint 5/6 object layout, so `eval --remote` is one
+batched call as before.
+
+`avm-cas::deploy` is the deployment switch: immutable packs land once in
+`<root>/packs/`, a deployment is `deployments/<name>-<version>-<12 hex>/`
+with `manifest.mfx` and `.avm-deployment.json`, and `current`/`previous` are
+symlinks replaced by one `rename` — a reader sees the old tree or the new
+one, never a partial one. Redeploying a manifest reuses its directory and
+only downloads packs the root lacks. 3 tests (fetch/switch/read-back,
+rollback + reuse, refusal of a manifest no pack covers, id sanitising).
+
+CLI: `push`/`pull`/`eval --remote` route to a pack repository for `fs:`,
+`s3:`, `http2:`, `h2c:`, `quic:`, `h3:`, `https+quic:` locators, or for a
+bare `http(s)://` URL with `--packs`; a plain URL without it keeps the
+Sprint 5/6 chunk protocol (the deployed edge caches still speak it). New
+`deploy`, `rollback` and `deployment-status` commands. `push --pack-key`
+signs the pack. 3 CLI tests (pack push/pull travels only missing chunks and
+one pack, the derivation index is written, deploy/redeploy/rollback switch
+`current`).
+
+The workspace stays standalone: it does **not** path-depend on `../graft`
+(that would drag `opendal` and the graft graph into this workspace's lock and
+into the `avm-pkg` CI job, which checks out no siblings). The shared surface
+is the pack format plus the server: `../graft/crates/avm-uploadd` gained the
+pack, manifest, derivation and lookup endpoints, verifies every uploaded
+pack with `graft_avm::Pack` before writing it, and accepts either the legacy
+path token or a bearer header. Its suite is 10 tests (2 new).
+
+Measured 2026-11-27, real server + real client: a 300 000-byte blob (6
+chunks) pushed to a loopback `avm-uploadd` as **one** pack, pulled into a
+fresh store as **one** pack fetch, `cmp` byte-identical. Workspace:
+`cargo test --workspace` → **186 passed / 6 ignored / 0 failed, 8 binaries**;
+`cargo clippy -p avm-cas --all-targets -D warnings` clean, and
+`cargo clippy -p avm-uploadd -p graft-avm --no-deps -D warnings` clean.
+`../graft` remains uncommitted by that repo's policy ("never commit without
+being asked").
 
 ## §9.2 Sprint 6 execution record (2026-11-27)
 

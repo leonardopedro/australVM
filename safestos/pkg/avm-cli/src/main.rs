@@ -16,10 +16,13 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 use avm_cas::crypto::{sign_manifest, signing_key_from_seed};
+use avm_cas::deploy::Deployment;
 use avm_cas::engine::{hex, unhex};
 use avm_cas::hot_store::{HotStats, HotStore};
+use avm_cas::pack::{Pack, PackWriter};
+use avm_cas::pack_repo::PackRepo;
 use avm_cas::remote::{block_on, Remote};
-use avm_cas::{ChunkStore, Digest, Manifest};
+use avm_cas::{ChunkStore, Digest, Manifest, StoreBackend};
 use avm_eval::{ClosureIndex, Derivation, DerivationId, MemoTable, Plan, PlanLock, Presence};
 use avm_exec::{build_cell, parse_avce, BuildCell, Runner};
 use std::collections::HashSet;
@@ -122,11 +125,21 @@ COMMANDS (implemented over the real subsystems):
                                their text is relocated too, then each is
                                mapped at base + 0x01000000, +0x02000000, …
                                by the executor.
-  push <manifest-hex> --remote URL  upload only the chunks the cache lacks,
-                               then the manifest
-  pull <manifest-hex> --remote URL [-o FILE]
-                               fetch only the chunks the store lacks, then
-                               the manifest (fail-closed order)
+  push <manifest-hex> --remote LOCATOR [--pack-key <seed-hex32>]
+                               upload only what the repository lacks. A pack
+                               locator (fs:, http2:, h2c:, quic:, h3:,
+                               https+quic:, or --packs) uploads one
+                               immutable L0 pack of the missing chunks,
+                               then the manifest; a plain http(s) URL uses
+                               the Sprint 5/6 chunk protocol.
+  pull <manifest-hex> --remote LOCATOR [-o FILE]
+                               fetch only the packs (or chunks) the store
+                               lacks, then the manifest (fail-closed order)
+  deploy <manifest-hex> --remote LOCATOR --root DIR [--ca-file PEM]
+                               materialize the manifest's immutable packs
+                               under DIR and atomically switch DIR/current
+  rollback --root DIR           switch DIR/current to the predecessor
+  deployment-status --root DIR  the active deployment as JSON
 ";
 
 /// Small shared context: where the store lives.
@@ -191,6 +204,9 @@ fn run(argv: &[String]) -> Result<Option<String>, i32> {
         "load" => cmd_load(&ctx, args),
         "push" => cmd_push(&ctx, args),
         "pull" => cmd_pull(&ctx, args),
+        "deploy" => cmd_deploy(&ctx, args),
+        "rollback" => cmd_rollback(&ctx, args),
+        "deployment-status" => cmd_deployment_status(&ctx, args),
         "help" | "--help" | "-h" => {
             print!("{USAGE}");
             return Ok(None);
@@ -280,6 +296,9 @@ const VALUE_FLAGS: &[&str] = &[
     "--remote",
     "--token",
     "--jobs",
+    "--ca-file",
+    "--root",
+    "--pack-key",
     "--allow-signer",
     "--hot-limit",
     "--size",
@@ -685,13 +704,18 @@ fn cmd_eval(ctx: &Ctx, args: &[String]) -> Result<String, String> {
     // node whose derivation the cache knows is a hit.
     let remote: Option<Arc<dyn Presence>> = match flag(args, "--remote") {
         Some(url) => {
-            let mut r = Remote::new(url);
-            if let Some(tok) = flag(args, "--token") {
-                r = r.with_token(tok);
-            }
             let graph = plan.resolve(None).map_err(|e| e.to_string())?;
             let drvs: Vec<[u8; 32]> = graph.ids.values().copied().collect();
-            let answers = block_on(r.lookup_derivations(&drvs)).map_err(|e| e.to_string())?;
+            let answers = if is_pack_locator(url, args) {
+                let repo = pack_repo_from(args)?;
+                block_on(repo.lookup_derivations(&drvs)).map_err(|e| e.to_string())?
+            } else {
+                let mut r = Remote::new(url);
+                if let Some(tok) = flag(args, "--token") {
+                    r = r.with_token(tok);
+                }
+                block_on(r.lookup_derivations(&drvs)).map_err(|e| e.to_string())?
+            };
             let ids: HashSet<[u8; 32]> = answers
                 .into_iter()
                 .filter(|(_, manifest)| manifest.is_some())
@@ -1457,12 +1481,47 @@ fn remote_from(args: &[String]) -> Result<Remote, String> {
     Ok(remote)
 }
 
+// ── Sprint 7.3: the pack repository (`UpdateRepo` locators) ──────────
+
+/// Locators whose path is a pack repository rather than the Sprint 5/6
+/// chunk REST cache. A bare `http(s)://` URL keeps the chunk protocol (the
+/// deployed edge caches still speak it); `--packs` opts a bare URL in.
+fn is_pack_locator(spec: &str, args: &[String]) -> bool {
+    args.iter().any(|a| a == "--packs")
+        || spec.starts_with("fs:")
+        || spec.starts_with("s3:")
+        || spec.starts_with("http2:")
+        || spec.starts_with("h2c:")
+        || spec.starts_with("quic:")
+        || spec.starts_with("h3:")
+        || spec.starts_with("https+quic:")
+}
+
+fn pack_repo_from(args: &[String]) -> Result<PackRepo, String> {
+    let spec =
+        flag(args, "--remote").ok_or_else(|| "a --remote <locator> is required".to_string())?;
+    let mut repo = PackRepo::open_with_ca(spec, flag(args, "--ca-file").map(Path::new))
+        .map_err(|e| e.to_string())?;
+    if let Some(tok) = flag(args, "--token")
+        .map(str::to_string)
+        .or_else(|| std::env::var("AVM_REMOTE_TOKEN").ok())
+    {
+        repo = repo.with_token(tok);
+    }
+    Ok(repo)
+}
+
 fn cmd_push(ctx: &Ctx, args: &[String]) -> Result<String, String> {
     let id_hex = positionals(args)
         .first()
         .copied()
         .ok_or_else(|| "push needs a manifest hash".to_string())?;
     let id = unhex(id_hex).map_err(|e| e.to_string())?;
+    let spec = flag(args, "--remote")
+        .ok_or_else(|| "a --remote <locator> is required".to_string())?;
+    if is_pack_locator(spec, args) {
+        return push_packs(ctx, args, &id);
+    }
     let remote = remote_from(args)?;
     let store = open_store(ctx)?;
     let manifest = store.get_manifest(&id).map_err(|e| e.to_string())?;
@@ -1481,12 +1540,63 @@ fn cmd_push(ctx: &Ctx, args: &[String]) -> Result<String, String> {
     .to_string())
 }
 
+/// Push through a pack repository: one immutable L0 pack of the chunks no
+/// pack covers, then the manifest and its derivation index entry. Nothing
+/// is re-chunked or copied out of the store.
+fn push_packs(ctx: &Ctx, args: &[String], id: &Digest) -> Result<String, String> {
+    let repo = pack_repo_from(args)?;
+    let store = open_store(ctx)?;
+    let manifest = store.get_manifest(id).map_err(|e| e.to_string())?;
+    let lookup = block_on(repo.lookup(&manifest.chunks)).map_err(|e| e.to_string())?;
+    let mut writer = PackWriter::new();
+    for chunk in &lookup.missing {
+        let bytes = store.get_chunk(chunk).map_err(|e| e.to_string())?;
+        writer.add(&bytes);
+    }
+    let signer = match flag(args, "--pack-key") {
+        Some(seed) => {
+            let raw = unhex(seed).map_err(|e| format!("bad --pack-key: {e}"))?;
+            Some(signing_key_from_seed(&raw))
+        }
+        None => None,
+    };
+    let pack_id = if writer.is_empty() {
+        None
+    } else {
+        let bytes = writer.finish(signer.as_ref());
+        Some(block_on(repo.put_pack(&bytes)).map_err(|e| e.to_string())?)
+    };
+    let manifest_bytes = manifest.to_bytes();
+    block_on(repo.put_manifest(id, &manifest_bytes)).map_err(|e| e.to_string())?;
+    if let Some(drv) = manifest.drv_hash {
+        block_on(repo.put_derivation(&drv, id)).map_err(|e| e.to_string())?;
+    }
+    Ok(serde_json::json!({
+        "manifest": hex(id),
+        "name": manifest.name,
+        "version": manifest.version,
+        "bytes": manifest.total_size,
+        "chunks_total": manifest.chunks.len(),
+        "chunks_sent": lookup.missing.len(),
+        "pack": pack_id.map(|p| hex(&p)),
+        "remote": repo.label(),
+        "signed": signer.is_some(),
+        "note": "one immutable L0 pack of the chunks no pack covered; no store copy, no re-chunking",
+    })
+    .to_string())
+}
+
 fn cmd_pull(ctx: &Ctx, args: &[String]) -> Result<String, String> {
     let id_hex = positionals(args)
         .first()
         .copied()
         .ok_or_else(|| "pull needs a manifest hash".to_string())?;
     let id = unhex(id_hex).map_err(|e| e.to_string())?;
+    let spec = flag(args, "--remote")
+        .ok_or_else(|| "a --remote <locator> is required".to_string())?;
+    if is_pack_locator(spec, args) {
+        return pull_packs(ctx, args, &id);
+    }
     let remote = remote_from(args)?;
     let store = open_store(ctx)?;
     // The manifest is fetched (not persisted) first: its chunk list is what
@@ -1519,6 +1629,132 @@ fn cmd_pull(ctx: &Ctx, args: &[String]) -> Result<String, String> {
         "note": "only chunks the local store lacked were requested",
     })
     .to_string())
+}
+
+/// Pull through a pack repository: ask which packs cover the manifest's
+/// chunks, download only those, extract the chunks the store lacks, and
+/// persist the manifest last (fail-closed).
+fn pull_packs(ctx: &Ctx, args: &[String], id: &Digest) -> Result<String, String> {
+    let repo = pack_repo_from(args)?;
+    let store = open_store(ctx)?;
+    let bytes = block_on(repo.get_manifest(id)).map_err(|e| e.to_string())?;
+    let manifest = Manifest::from_bytes(&bytes)
+        .map_err(|e| format!("remote manifest undecodable: {e}"))?;
+    if manifest.identity_digest() != *id {
+        return Err(format!("remote manifest {} does not hash to its identity", hex(id)));
+    }
+    // Trust is decided before a byte is fetched.
+    check_manifest_trust(&manifest, &trust_from(args)?)?;
+    let lookup = block_on(repo.lookup(&manifest.chunks)).map_err(|e| e.to_string())?;
+    if !lookup.missing.is_empty() {
+        return Err(format!(
+            "{} chunk(s) of manifest {} are in no repository pack (first {})",
+            lookup.missing.len(),
+            hex(id),
+            hex(&lookup.missing[0])
+        ));
+    }
+    let want: std::collections::HashSet<Digest> = manifest.chunks.iter().copied().collect();
+    let mut fetched = 0usize;
+    let mut raws: Vec<Vec<u8>> = Vec::new();
+    for pack_id in &lookup.packs {
+        let pack_bytes = block_on(repo.get_pack(pack_id)).map_err(|e| e.to_string())?;
+        let pack = Pack::open(&pack_bytes).map_err(|e| e.to_string())?;
+        for hash in pack.hashes() {
+            if !want.contains(&hash) || store.has_chunk(&hash) {
+                continue;
+            }
+            let chunk = pack
+                .chunk(&hash)
+                .ok_or_else(|| format!("pack {} lost chunk {}", hex(pack_id), hex(&hash)))?;
+            raws.push(chunk.to_vec());
+            fetched += 1;
+        }
+    }
+    store.put_chunks(raws).map_err(|e| e.to_string())?;
+    store.put_manifest(&manifest).map_err(|e| e.to_string())?;
+    let wrote = match flag(args, "-o") {
+        Some(out) => {
+            let bytes = store.read_assembled(&manifest).map_err(|e| e.to_string())?;
+            std::fs::write(out, &bytes).map_err(|e| format!("write {out}: {e}"))?;
+            Some(out.to_string())
+        }
+        None => None,
+    };
+    Ok(serde_json::json!({
+        "manifest": hex(id),
+        "name": manifest.name,
+        "version": manifest.version,
+        "bytes": manifest.total_size,
+        "chunks_total": manifest.chunks.len(),
+        "chunks_fetched": fetched,
+        "packs_fetched": lookup.packs.len(),
+        "remote": repo.label(),
+        "wrote": wrote,
+        "note": "only packs covering the wanted chunks were fetched; only chunks the store lacked were extracted",
+    })
+    .to_string())
+}
+
+// ── Sprint 7.3: atomic deployment over immutable packs ──────────────
+
+fn deployment_root(args: &[String]) -> Result<PathBuf, String> {
+    flag(args, "--root")
+        .map(PathBuf::from)
+        .ok_or_else(|| "a --root <dir> is required".to_string())
+}
+
+fn cmd_deploy(_ctx: &Ctx, args: &[String]) -> Result<String, String> {
+    let id_hex = positionals(args)
+        .first()
+        .copied()
+        .ok_or_else(|| "deploy needs a manifest hash".to_string())?;
+    let id = unhex(id_hex).map_err(|e| e.to_string())?;
+    let repo = pack_repo_from(args)?;
+    let deployment = Deployment::open(deployment_root(args)?);
+    let report = block_on(deployment.deploy(&repo, &id)).map_err(|e| e.to_string())?;
+    Ok(serde_json::json!({
+        "deployment": report.deployment,
+        "manifest": hex(&report.manifest),
+        "name": report.name,
+        "version": report.version,
+        "chunks": report.chunks,
+        "packs": report.packs,
+        "packs_fetched": report.packs_fetched,
+        "previous": report.previous,
+        "reused": report.reused,
+        "remote": repo.label(),
+        "note": "immutable packs are fetched once and shared; current is switched by one rename",
+    })
+    .to_string())
+}
+
+fn cmd_rollback(_ctx: &Ctx, args: &[String]) -> Result<String, String> {
+    let deployment = Deployment::open(deployment_root(args)?);
+    let report = deployment.rollback().map_err(|e| e.to_string())?;
+    Ok(serde_json::json!({
+        "from": report.from,
+        "to": report.to,
+        "note": "current was switched by one rename to the predecessor deployment",
+    })
+    .to_string())
+}
+
+fn cmd_deployment_status(_ctx: &Ctx, args: &[String]) -> Result<String, String> {
+    let deployment = Deployment::open(deployment_root(args)?);
+    let status = deployment.status().map_err(|e| e.to_string())?;
+    Ok(match status {
+        Some(info) => serde_json::json!({
+            "current": info.id,
+            "manifest": hex(&info.manifest),
+            "name": info.name,
+            "version": info.version,
+            "packs": info.packs,
+            "previous": info.previous,
+        })
+        .to_string(),
+        None => serde_json::json!({ "current": serde_json::Value::Null }).to_string(),
+    })
 }
 
 /// Store-derived presence: built-cell ids recorded by manifests.
@@ -3533,6 +3769,201 @@ cp '{plan}' "$PLAN"
         assert_eq!(ev["lock_hits"], serde_json::json!(["app"]));
         assert_eq!(ev["visited"], serde_json::json!([]));
         assert_eq!(ev["target"], app_id);
+    }
+
+    /// Sprint 7.3: push/pull through an `fs:` pack repository travel only
+    /// the chunks no pack covers, and the pack is the unit that moves.
+    #[test]
+    fn pack_push_and_pull_move_only_missing_packs() {
+        let src = TempStore::new();
+        let payload = vec![0x3Cu8; 500 * 1024];
+        let f = src._dir.path().join("p.bin");
+        write(&f, &payload);
+        let id = cmd_put(&src.ctx, &[f.display().to_string()])
+            .unwrap()
+            .split_whitespace()
+            .next()
+            .unwrap()
+            .to_string();
+        let manifest = open_store(&src.ctx)
+            .unwrap()
+            .get_manifest(&unhex(&id).unwrap())
+            .unwrap();
+
+        let remote = tempfile::tempdir().unwrap();
+        let spec = format!("fs:{}", remote.path().display());
+        let pushed = cmd_push(
+            &src.ctx,
+            &[id.clone(), "--remote".into(), spec.clone()],
+        )
+        .unwrap();
+        let pv: serde_json::Value = serde_json::from_str(&pushed).unwrap();
+        assert_eq!(
+            pv["chunks_sent"].as_u64().unwrap() as usize,
+            manifest.chunks.len(),
+            "first push sends every chunk, in one pack"
+        );
+        assert!(pv["pack"].is_string(), "a pack was written: {pv}");
+        let packs: Vec<_> = std::fs::read_dir(remote.path().join("packs"))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        assert_eq!(packs.len(), 1, "one immutable pack, not one file per chunk");
+        assert!(remote.path().join("manifests").join(&id).is_file());
+
+        // Idempotent: a second push uploads no pack and no chunk.
+        let again = serde_json::from_str::<serde_json::Value>(
+            &cmd_push(&src.ctx, &[id.clone(), "--remote".into(), spec.clone()]).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(again["chunks_sent"], 0);
+        assert_eq!(again["pack"], serde_json::Value::Null);
+        assert_eq!(std::fs::read_dir(remote.path().join("packs")).unwrap().count(), 1);
+
+        // A fresh store pulls: one pack download, every chunk extracted.
+        let dst = TempStore::new();
+        let out = dst._dir.path().join("restored.bin");
+        let pulled = cmd_pull(
+            &dst.ctx,
+            &[
+                id.clone(),
+                "--remote".into(),
+                spec.clone(),
+                "-o".into(),
+                out.display().to_string(),
+            ],
+        )
+        .unwrap();
+        let ev: serde_json::Value = serde_json::from_str(&pulled).unwrap();
+        assert_eq!(
+            ev["chunks_fetched"].as_u64().unwrap() as usize,
+            manifest.chunks.len()
+        );
+        assert_eq!(ev["packs_fetched"], 1);
+        assert_eq!(std::fs::read(&out).unwrap(), payload);
+
+        // Nothing is fetched a second time.
+        let again = serde_json::from_str::<serde_json::Value>(
+            &cmd_pull(&dst.ctx, &[id.clone(), "--remote".into(), spec]).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(again["chunks_fetched"], 0);
+    }
+
+    #[test]
+    fn pack_push_records_the_derivation_index() {
+        let src = TempStore::new();
+        let f = src._dir.path().join("cell.bin");
+        write(&f, b"derived cell");
+        let drv_hex = "11".repeat(32);
+        let drv = unhex(&drv_hex).unwrap();
+        let id = cmd_put(
+            &src.ctx,
+            &[
+                f.display().to_string(),
+                "--drv".into(),
+                drv_hex.clone(),
+            ],
+        )
+        .unwrap()
+        .split_whitespace()
+        .next()
+        .unwrap()
+        .to_string();
+        let remote = tempfile::tempdir().unwrap();
+        let spec = format!("fs:{}", remote.path().display());
+        cmd_push(&src.ctx, &[id.clone(), "--remote".into(), spec.clone()]).unwrap();
+        let entry = std::fs::read_to_string(remote.path().join("derivations").join(hex(&drv)))
+            .unwrap();
+        assert_eq!(entry, id);
+    }
+
+    /// Sprint 7.3: `deploy` materializes immutable packs and switches
+    /// `current` by one rename; `rollback` returns to the predecessor.
+    #[test]
+    fn deploy_and_rollback_switch_current_atomically() {
+        let src = TempStore::new();
+        let mut ids = Vec::new();
+        for (name, body) in [("one.bin", b"first".as_slice()), ("two.bin", b"second".as_slice())]
+        {
+            let f = src._dir.path().join(name);
+            write(&f, body);
+            let id = cmd_put(&src.ctx, &[f.display().to_string()])
+                .unwrap()
+                .split_whitespace()
+                .next()
+                .unwrap()
+                .to_string();
+            ids.push(id);
+        }
+        let remote = tempfile::tempdir().unwrap();
+        let spec = format!("fs:{}", remote.path().display());
+        for id in &ids {
+            cmd_push(&src.ctx, &[id.clone(), "--remote".into(), spec.clone()]).unwrap();
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let first = cmd_deploy(
+            &src.ctx,
+            &[
+                ids[0].clone(),
+                "--remote".into(),
+                spec.clone(),
+                "--root".into(),
+                root.path().display().to_string(),
+            ],
+        )
+        .unwrap();
+        let first: serde_json::Value = serde_json::from_str(&first).unwrap();
+        let current = std::fs::read_link(root.path().join("current")).unwrap();
+        assert_eq!(
+            current,
+            Path::new("deployments").join(first["deployment"].as_str().unwrap())
+        );
+        assert_eq!(first["packs_fetched"], 1);
+
+        let second = cmd_deploy(
+            &src.ctx,
+            &[
+                ids[1].clone(),
+                "--remote".into(),
+                spec.clone(),
+                "--root".into(),
+                root.path().display().to_string(),
+            ],
+        )
+        .unwrap();
+        let second: serde_json::Value = serde_json::from_str(&second).unwrap();
+        assert_eq!(second["previous"], first["deployment"]);
+
+        let status: serde_json::Value = serde_json::from_str(
+            &cmd_deployment_status(
+                &src.ctx,
+                &["--root".into(), root.path().display().to_string()],
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(status["manifest"], ids[1]);
+
+        let rolled: serde_json::Value = serde_json::from_str(
+            &cmd_rollback(
+                &src.ctx,
+                &["--root".into(), root.path().display().to_string()],
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(rolled["to"], first["deployment"]);
+        let status: serde_json::Value = serde_json::from_str(
+            &cmd_deployment_status(
+                &src.ctx,
+                &["--root".into(), root.path().display().to_string()],
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(status["manifest"], ids[0]);
     }
 
     #[test]
