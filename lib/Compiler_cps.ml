@@ -1132,7 +1132,16 @@ let rec convert_expr (expr: Mt.mexpr): CpsGen.cps_expr =
           offsets are the arithmetic opcodes. The JIT's values are 64-bit
           words, so `load`/`store` move one word per call. *)
        | "*($1)", [a] -> Deref a
-       | "AU_STORE($1, $2)", [ptr; v] -> Store (ptr, v)
+       (* `Store` is a CPS *statement*, not an expression, so the store is
+          lowered in `convert_stmt` where its result is discarded — the only
+          way `Memory.store` uses it. Reaching it here would mean the write's
+          Unit result is being consumed, which this lowering cannot express;
+          decide it loudly rather than dropping the write (an `__embed` call
+          the JIT cannot resolve) as the old fallback did. *)
+       | "AU_STORE($1, $2)", [_; _] ->
+           Error.err ("AU_STORE($1, $2) in a value position: the store is the "
+                      ^ "CPS statement `Store` (0x30) and needs a statement "
+                      ^ "context (see convert_stmt's MDiscarding case)")
        | "$1 + $2", [a; b] -> Add (a, b)
        | "$1 - $2", [a; b] -> Sub (a, b)
        | _ -> App ("__embed", cargs))
@@ -1533,7 +1542,17 @@ let rec convert_stmt (stmt: Mt.mstmt): CpsGen.cps_stmt =
   | Mt.MDiscarding expr ->
       (match caller_release_setup expr with
        | Some (setup, _) -> Block (setup, Skip)
-       | None -> Discard (convert_expr expr))
+       | None ->
+           match expr with
+           | Mt.MEmbed (_, code, [ptr; v])
+             when String.trim code = "AU_STORE($1, $2)" ->
+               (* `Memory.store`'s body is `@embed(Unit, "AU_STORE($1, $2)",
+                  pointer, value);` — a statement whose value is discarded.
+                  That is exactly the store instruction (0x30); lowering it
+                  through `convert_expr` would need a store-shaped expression
+                  the IR does not have. *)
+               Store (convert_expr ptr, convert_expr v)
+           | _ -> Discard (convert_expr expr))
   | Mt.MReturn expr ->
       (match caller_release_setup expr with
        | Some (setup, ret_name) -> Block (setup, Return (Var ret_name))
