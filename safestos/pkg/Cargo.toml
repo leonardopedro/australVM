@@ -52,6 +52,9 @@ bytes = "1"
 futures = "0.3"
 http = "1"
 url = "2"
+# Sprint 7.3 test only: a self-signed certificate so `--ca-file` and the
+# HTTPS path are exercised against a real TLS handshake, no egress.
+rcgen = "0.14"
 # Sprint 3 — capability policy engine for the sandbox runner (spec §3.1,
 # "Cedar capability queries"); 4.12 is in the offline cache.
 cedar-policy = "4.12"

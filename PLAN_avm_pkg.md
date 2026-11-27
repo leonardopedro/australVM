@@ -112,7 +112,7 @@ the totality pass shipped as a flat `lib/Totality.ml` — see §2 and §4.8.
 | Capability gating (`EPERM` w/o `NetworkCap`) | blocked at type + OS level | **live build path**: `build --policy` on a policy that does not permit `Execute` exits 1 with `EPERM: capability denied for action Execute` and no builder process exists (a marker-writing stand-in compiler never runs; nothing is recorded in the store); the permit control reaches the compiler, so the refusal is Cedar's. A permitted build's compiler runs in the granted namespaces, where an outbound connect finds no route (`sandboxed_child_cannot_reach_outside`). **Live load path**: `avm-pkg load --policy` asks `Execute`, then one `Call:<symbol>` per declared import, against the cell's own table — a cell that may run but may not call `au_alloc` exits 1 with `EPERM: capability denied for action "Call:au_alloc"` before relocation, and the permit control links the image and runs it through the runner | pass (both paths; the loader's executor is named by the caller, §4.14) |
 | Language totality | 100 % of unbounded constructs rejected at compile time | **pass for the shipped v1 rule set** (while / call cycles / foreign, embed, fptr): rejected at compile time under `--pkg-totality=true` — red probe `BadDrv.aum` (`rule 1`) leaves `rotten` absent from plan.json, control without the flag compiles and records `unproven` | pass |
 
-Suite: `cargo test --workspace` → **186 passed, 0 failed, 6 ignored**, exit 0
+Suite: `cargo test --workspace` → **188 passed, 0 failed, 6 ignored**, exit 0
 (2026-11-27 re-run on this checkout; the Sprint 6 hardening added 16 tests and
 Sprint 7's manifest/trait seams added 8 — see §9.2 and §9.3. Earlier runs:
 158 after Sprint 6, 142 on 2026-11-26 (avm-vmm had gained the `EINTR`
@@ -846,7 +846,7 @@ No separate workflow was added (the spec adds none), but the existing
 `examples/nix-pkg/run.sh` against a bridge build (verify → package →
 round-trip → execute; §4.16) and an `avm-pkg` job — added after cross-project
 review round 4 found the engine's unit tests green and run by nobody. It
-runs `cargo test --workspace` (186 passed / 6 ignored, 8 binaries) and,
+runs `cargo test --workspace` (188 passed / 6 ignored, 8 binaries) and,
 since 2026-11-18, the two §3 hot-store rows as a smoke:
 `avm-pkg hot-bench --require` on a release build, which exits non-zero when
 either row regresses and attaches the measured report. Everything else in
@@ -1355,10 +1355,18 @@ pack, manifest, derivation and lookup endpoints, verifies every uploaded
 pack with `graft_avm::Pack` before writing it, and accepts either the legacy
 path token or a bearer header. Its suite is 10 tests (2 new).
 
+`avm-cas/tests/pack_http.rs` drives the same client over real sockets: a
+loopback HTTP server (asserting every request carried `Authorization:
+Bearer`, never a URL credential) and a loopback HTTPS server with a
+self-signed certificate, where `--ca-file` succeeds and the same repository
+opened without it is refused — the CA argument is tested, not assumed. 2
+tests. HTTP/3 shares the same request builder but has no loopback server
+here (no egress), so `quic:`/`h3:` remain compile-and-route only.
+
 Measured 2026-11-27, real server + real client: a 300 000-byte blob (6
 chunks) pushed to a loopback `avm-uploadd` as **one** pack, pulled into a
 fresh store as **one** pack fetch, `cmp` byte-identical. Workspace:
-`cargo test --workspace` → **186 passed / 6 ignored / 0 failed, 8 binaries**;
+`cargo test --workspace` → **188 passed / 6 ignored / 0 failed, 8 binaries**;
 `cargo clippy -p avm-cas --all-targets -D warnings` clean, and
 `cargo clippy -p avm-uploadd -p graft-avm --no-deps -D warnings` clean.
 `../graft` remains uncommitted by that repo's policy ("never commit without
