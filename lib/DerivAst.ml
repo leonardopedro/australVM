@@ -67,7 +67,7 @@ type derivation = {
     env_vars: (string * string) list;
     (** True iff the module was compiled under `--pkg-totality=true`
         (the flag-gated totality pass ran and accepted it). *)
-    totalitity_status: bool;
+    totality_status: bool;
   }
 
 (* Is this the `Derivation` record type (by name; no type arguments)? *)
@@ -132,7 +132,7 @@ let derivation_of_initializer (cname: identifier) (e: texpr): derivation =
           property: `module_derivations` overwrites this with the
           caller's `~totality` flag. Default to unproven so a caller
           forgetting to say can never read as proven. *)
-       totalitity_status = false;
+       totality_status = false;
      }
   | _ ->
      err ("Derivation constant `" ^ ident_string cname
@@ -148,7 +148,7 @@ let module_derivations ?(totality: bool = false) (m: typed_module): derivation l
     (fun decl ->
       match decl with
       | TConstant (_, _, cname, ty, expr, _) when is_derivation_type ty ->
-         Some (derivation_of_initializer cname expr |> fun d -> { d with totalitity_status = totality })
+         Some (derivation_of_initializer cname expr |> fun d -> { d with totality_status = totality })
       | _ ->
          None)
     decls
@@ -170,7 +170,7 @@ let to_yojson (ds: derivation list): Yojson.Safe.t =
                   ("env_vars",
                    `List (List.map (fun (k, v) -> `List [`String k; `String v]) d.env_vars));
                   ("totality",
-                   `String (if d.totalitity_status then "proven" else "unproven"));
+                   `String (if d.totality_status then "proven" else "unproven"));
                 ])
        ds)
 
@@ -204,27 +204,55 @@ let derivation_of_yojson (j: Yojson.Safe.t): derivation =
              match p with
              | `List [`String k; `String v] -> (k, v)
              | _ -> err "plan.json: env_vars entries must be [key, value] string pairs");
-    totalitity_status = totality;
+    totality_status = totality;
   }
 
 (** Write `path` as a plan containing exactly the derivations in `ds`,
     merged with whatever the file already holds (new declarations of the
     same name win, including their totality status; the result is sorted
-    by name). *)
-let write_json (path: string) (ds: derivation list): unit =
-  let existing: derivation list =
-    if Sys.file_exists path then
-      (try
-         let json = Yojson.Safe.from_file path in
-         match Yojson.Safe.Util.member "derivations" json with
-         | `List items -> List.map derivation_of_yojson items
-         | _ -> []
-       with
-       | Yojson.Json_error _ -> []
-       | Yojson.Safe.Util.Type_error (_, _) -> [])
+    by name).
+
+    Two rules here are load-bearing (Sprint 6.4):
+
+    * an existing plan that cannot be decoded is a **hard error**, never an
+      empty list. Treating a parse failure as "no previous plan" silently
+      deleted every derivation an earlier module had exported — and the
+      file it deleted from is the only carrier of that information.
+    * the write is atomic (sibling temp file + rename), so an interrupted
+      compilation can never leave a truncated plan.json for the next module
+      to merge into. *)
+let read_existing (path: string): derivation list =
+  if not (Sys.file_exists path) then []
+  else
+    let text =
+      let ic = open_in_bin path in
+      Fun.protect
+        ~finally:(fun () -> close_in_noerr ic)
+        (fun () -> really_input_string ic (in_channel_length ic))
+    in
+    (* An empty file carries no derivations to lose: a caller that created
+       the output path (e.g. a temp file) must still be able to write it.
+       Non-empty content that does not decode is a different matter — see
+       below. *)
+    if String.trim text = "" then []
     else
-      []
-  in
+    let json =
+      try Yojson.Safe.from_string text
+      with Yojson.Json_error msg ->
+        err ("plan.json at " ^ path ^ " is not valid JSON (" ^ msg
+             ^ "); refusing to overwrite it with a partial plan")
+    in
+    match Yojson.Safe.Util.member "derivations" json with
+    | `List items -> List.map derivation_of_yojson items
+    | `Null ->
+       err ("plan.json at " ^ path
+            ^ " has no `derivations` array; refusing to overwrite it")
+    | _ ->
+       err ("plan.json at " ^ path
+            ^ ": `derivations` is not an array; refusing to overwrite it")
+
+let write_json (path: string) (ds: derivation list): unit =
+  let existing = read_existing path in
   let merged =
     List.fold_left
       (fun acc d -> d :: List.filter (fun o -> o.name <> d.name) acc)
@@ -232,6 +260,16 @@ let write_json (path: string) (ds: derivation list): unit =
       ds
   in
   let merged = List.sort (fun a b -> String.compare a.name b.name) merged in
-  let oc = open_out path in
-  output_string oc (to_json merged);
-  close_out oc
+  let dir = Filename.dirname path in
+  let tmp = Filename.temp_file ~temp_dir:dir ".plan" ".tmp" in
+  let write () =
+    let oc = open_out_bin tmp in
+    Fun.protect
+      ~finally:(fun () -> close_out_noerr oc)
+      (fun () -> output_string oc (to_json merged))
+  in
+  (try write ()
+   with e -> (try Sys.remove tmp with _ -> ()); raise e);
+  (* Same-directory rename: atomic on POSIX, so a reader sees either the old
+     plan or the new one, never a truncated file. *)
+  Sys.rename tmp path

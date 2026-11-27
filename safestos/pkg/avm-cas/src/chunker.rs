@@ -61,7 +61,7 @@ impl Default for ChunkerConfig {
 }
 
 impl ChunkerConfig {
-    fn validate(&self) -> bool {
+    pub(crate) fn validate(&self) -> bool {
         self.min > 0 && self.min <= self.avg && self.avg <= self.max
     }
 
@@ -83,7 +83,7 @@ pub struct Chunk {
 ///
 /// Guarantees: `min < returned <= data.len()`, and `returned <= max`
 /// whenever `data.len() >= max`.
-fn cut_point(data: &[u8], cfg: &ChunkerConfig) -> usize {
+pub(crate) fn cut_point(data: &[u8], cfg: &ChunkerConfig) -> usize {
     let n = data.len();
     if n <= cfg.min {
         return n;

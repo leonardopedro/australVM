@@ -18,6 +18,11 @@ pub fn signing_key_from_seed(seed: &[u8; 32]) -> SigningKey {
     SigningKey::from_bytes(seed)
 }
 
+/// The public key a builder publishes for `--key` / `--allow-signer`.
+pub fn verifying_key_bytes(key: &SigningKey) -> [u8; 32] {
+    key.verifying_key().to_bytes()
+}
+
 /// Sign `manifest` in place: records the verifying key and signature over
 /// the canonical unsigned encoding (the manifest's identity digest).
 pub fn sign_manifest(manifest: &mut Manifest, key: &SigningKey) {

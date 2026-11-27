@@ -155,6 +155,21 @@ impl Plan {
         self.closure_node(name, &mut memo, &mut stack, &mut on_stack)
     }
 
+    /// [`Self::closure_digest`] with a caller-owned memo. A plan is
+    /// immutable, so closures computed for one node stay valid for every
+    /// later node in the same evaluation; sharing the memo turns the memo
+    /// tier's repeated `closure_digest` calls from O(N²) into O(N) over deep
+    /// DAGs (Sprint 6.5, §7.2 item 2).
+    pub fn closure_digest_with(
+        &self,
+        name: &str,
+        memo: &mut BTreeMap<String, DerivationId>,
+    ) -> Result<DerivationId, EvalError> {
+        let mut stack: Vec<String> = Vec::new();
+        let mut on_stack: BTreeSet<String> = BTreeSet::new();
+        self.closure_node(name, memo, &mut stack, &mut on_stack)
+    }
+
     fn closure_node(
         &self,
         name: &str,

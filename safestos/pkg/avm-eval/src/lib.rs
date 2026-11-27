@@ -11,8 +11,10 @@
 
 pub mod graph;
 pub mod hash;
+pub mod lock;
 pub mod memo;
 
 pub use graph::{Derivation, EvalError, Plan, ResolvedGraph};
 pub use hash::{calculate_closure_digest, calculate_derivation_hash, DerivationId};
-pub use memo::{ClosureIndex, EvalReport, MemoTable, Presence};
+pub use lock::{LockEntry, PlanLock};
+pub use memo::{ClosureIndex, EvalReport, MemoTable, PinnedIndex, Presence};

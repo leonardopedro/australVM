@@ -62,8 +62,23 @@ pub trait Presence: Send + Sync {
 /// could lie about both fields, which is why nothing here replaces the
 /// content-derived id in reports that matter.
 pub trait ClosureIndex: Send + Sync {
-    /// `(derivation id, input-closure digest)` recorded for `name`.
-    fn lookup(&self, name: &str) -> Option<(DerivationId, DerivationId)>;
+    /// Every `(derivation id, input-closure digest)` recorded for `name`.
+    ///
+    /// A *list*, not one entry (Sprint 6.5): a store can hold several
+    /// versions or configurations of one package, and keeping only the
+    /// first record (the old shape, picked by manifest-hex sort order) broke
+    /// L0 hits for whichever version lost the race. The tier tries each
+    /// record and adopts the one whose closure matches.
+    fn lookup(&self, name: &str) -> Vec<(DerivationId, DerivationId)>;
+}
+
+/// A `plan.lock` pin: "this name is this derivation, without walking the
+/// subtree". The lock file is the assertion about inputs, exactly like any
+/// other lock file; the memo cannot verify it without doing the walk it
+/// exists to avoid, so it reports pins separately in
+/// [`EvalReport::lock_hits`].
+pub trait PinnedIndex: Send + Sync {
+    fn pinned(&self, name: &str) -> Option<DerivationId>;
 }
 
 /// What one evaluation did (and, crucially, what it did *not* do).
@@ -83,6 +98,10 @@ pub struct EvalReport {
     /// Nodes answered by the closure-guarded name tier (L0): their subtree
     /// was adopted from a store build whose recorded closure matched.
     pub closure_hits: Vec<String>,
+    /// Nodes answered by a `plan.lock` pin (L0p): adopted without hashing
+    /// or walking the subtree. A lock is the caller's assertion about
+    /// inputs — see [`PinnedIndex`].
+    pub lock_hits: Vec<String>,
     /// Nodes the *remote* binary cache already holds pre-built (L3): an
     /// executor hydrates these instead of building them (spec §3.3).
     pub remote_hits: Vec<String>,
@@ -95,6 +114,10 @@ pub struct MemoTable {
     presence: Option<Arc<dyn Presence>>,
     remote: Option<Arc<dyn Presence>>,
     closures: Option<Arc<dyn ClosureIndex>>,
+    pinned: Option<Arc<dyn PinnedIndex>>,
+    /// Closures already computed for this evaluation's immutable plan, so
+    /// repeated `closure_digest` calls share one walk (Sprint 6.5).
+    closure_memo: std::sync::Mutex<BTreeMap<String, DerivationId>>,
 }
 
 impl MemoTable {
@@ -104,6 +127,8 @@ impl MemoTable {
             presence,
             remote: None,
             closures: None,
+            pinned: None,
+            closure_memo: std::sync::Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -119,6 +144,8 @@ impl MemoTable {
             presence,
             remote,
             closures: None,
+            pinned: None,
+            closure_memo: std::sync::Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -127,6 +154,13 @@ impl MemoTable {
     /// returns without descending.
     pub fn with_closure_index(mut self, closures: Arc<dyn ClosureIndex>) -> Self {
         self.closures = Some(closures);
+        self
+    }
+
+    /// Enable the `plan.lock` pin tier. Consulted before the closure tier:
+    /// a lock answers without hashing anything.
+    pub fn with_pinned_index(mut self, pinned: Arc<dyn PinnedIndex>) -> Self {
+        self.pinned = Some(pinned);
         self
     }
 
@@ -141,6 +175,7 @@ impl MemoTable {
             session_hits: Vec::new(),
             store_hits: Vec::new(),
             closure_hits: Vec::new(),
+            lock_hits: Vec::new(),
             remote_hits: Vec::new(),
         };
         let roots: Vec<String> = match target {
@@ -183,16 +218,37 @@ impl MemoTable {
             }
             return Ok(id);
         }
+        // L0p: a `plan.lock` pin answers without hashing or descending.
+        if let Some(pinned) = &self.pinned {
+            if let Some(id) = pinned.pinned(name) {
+                self.l1.insert(name.to_string(), id);
+                if report.resolved.insert(name.to_string(), id).is_none() {
+                    report.lock_hits.push(name.to_string());
+                    report.order.push(name.to_string());
+                }
+                self.check_store(name, &id, report);
+                return Ok(id);
+            }
+        }
         // L0: closure-guarded name lookup. The plan-side closure covers the
         // *whole* subtree (local fields of every node plus every edge), so
-        // equality with the stored record proves the stored id is this
-        // plan's id. A stale or foreign record simply does not match.
+        // equality with a stored record proves that record's id is this
+        // plan's id. A stale or foreign record simply does not match, and
+        // with several records for one name (multiple versions in the
+        // store) each is tried instead of only the first.
         if let Some(closures) = &self.closures {
             // Lookup first: with no store record for this name there is
             // nothing to guard, so the closure is not computed at all.
-            if let Some((stored_id, stored_closure)) = closures.lookup(name) {
-                let plan_closure = plan.closure_digest(name)?;
-                if stored_closure == plan_closure {
+            let records = closures.lookup(name);
+            if !records.is_empty() {
+                let plan_closure = {
+                    let mut memo = self.closure_memo.lock().unwrap();
+                    plan.closure_digest_with(name, &mut memo)?
+                };
+                for (stored_id, stored_closure) in records {
+                    if stored_closure != plan_closure {
+                        continue;
+                    }
                     self.l1.insert(name.to_string(), stored_id);
                     if report
                         .resolved
@@ -289,9 +345,16 @@ mod tests {
         }
     }
 
-    struct ClosureSet(std::collections::HashMap<String, (DerivationId, DerivationId)>);
+    struct ClosureSet(std::collections::HashMap<String, Vec<(DerivationId, DerivationId)>>);
     impl ClosureIndex for ClosureSet {
-        fn lookup(&self, name: &str) -> Option<(DerivationId, DerivationId)> {
+        fn lookup(&self, name: &str) -> Vec<(DerivationId, DerivationId)> {
+            self.0.get(name).cloned().unwrap_or_default()
+        }
+    }
+
+    struct Pins(std::collections::HashMap<String, DerivationId>);
+    impl PinnedIndex for Pins {
+        fn pinned(&self, name: &str) -> Option<DerivationId> {
             self.0.get(name).copied()
         }
     }
@@ -307,7 +370,7 @@ mod tests {
         let mut records = std::collections::HashMap::new();
         records.insert(
             "app".to_string(),
-            (cold.resolved["app"], plan.closure_digest("app").unwrap()),
+            vec![(cold.resolved["app"], plan.closure_digest("app").unwrap())],
         );
         let memo = MemoTable::new(None).with_closure_index(Arc::new(ClosureSet(records)));
         let warm = memo.evaluate(&plan, Some("app")).unwrap();
@@ -354,7 +417,7 @@ mod tests {
             "a source patch must move the closure"
         );
         let memo = MemoTable::new(None).with_closure_index(Arc::new(ClosureSet(
-            std::iter::once(("app".to_string(), record)).collect(),
+            std::iter::once(("app".to_string(), vec![record])).collect(),
         )));
         let stale = memo.evaluate(&patched, Some("app")).unwrap();
         assert!(stale.closure_hits.is_empty(), "stale record was adopted");
@@ -369,7 +432,7 @@ mod tests {
         // the whole subtree, not just the node's own fields).
         let deep = plan3_with("2", &[]);
         let memo = MemoTable::new(None).with_closure_index(Arc::new(ClosureSet(
-            std::iter::once(("app".to_string(), record)).collect(),
+            std::iter::once(("app".to_string(), vec![record])).collect(),
         )));
         let deep_eval = memo.evaluate(&deep, Some("app")).unwrap();
         assert!(
@@ -386,7 +449,7 @@ mod tests {
         let cold = MemoTable::new(None).evaluate(&plan, Some("app")).unwrap();
         let records = std::iter::once((
             "other".to_string(),
-            (cold.resolved["app"], plan.closure_digest("app").unwrap()),
+            vec![(cold.resolved["app"], plan.closure_digest("app").unwrap())],
         ))
         .collect();
         let memo = MemoTable::new(None).with_closure_index(Arc::new(ClosureSet(records)));
@@ -409,6 +472,49 @@ mod tests {
             memo.evaluate(&p, Some("a")),
             Err(EvalError::Cycle(_))
         ));
+    }
+
+    /// Sprint 6.5: a store holding several versions of one package used to
+    /// break L0 for all but the first record (selected by manifest-hex sort
+    /// order). Every record is tried now, so the matching version is found
+    /// regardless of which entry the index returned first.
+    #[test]
+    fn every_record_for_a_name_is_tried() {
+        let plan = plan3();
+        let cold = MemoTable::new(None).evaluate(&plan, Some("app")).unwrap();
+        let app_closure = plan.closure_digest("app").unwrap();
+        // Two versions in the store: the first record is a different
+        // build's closure, the second is this plan's.
+        let records = std::iter::once((
+            "app".to_string(),
+            vec![
+                ([0xAAu8; 32], [0xBBu8; 32]),
+                (cold.resolved["app"], app_closure),
+            ],
+        ))
+        .collect();
+        let memo = MemoTable::new(None).with_closure_index(Arc::new(ClosureSet(records)));
+        let warm = memo.evaluate(&plan, Some("app")).unwrap();
+        assert_eq!(warm.closure_hits, vec!["app"]);
+        assert_eq!(warm.target_id, cold.target_id);
+        assert!(warm.visited.is_empty(), "subtree must be adopted");
+    }
+
+    /// A pin answers before anything is hashed — that is the O(1) subtree
+    /// skip a `plan.lock` buys — and its hits are reported as their own tier
+    /// so a caller can tell a pin from a computed result.
+    #[test]
+    fn pinned_index_skips_the_walk_and_reports_lock_hits() {
+        let plan = plan3();
+        let cold = MemoTable::new(None).evaluate(&plan, Some("app")).unwrap();
+        let pins = Pins(std::iter::once(("app".to_string(), cold.resolved["app"])).collect());
+        let memo = MemoTable::new(None).with_pinned_index(Arc::new(pins));
+        let warm = memo.evaluate(&plan, Some("app")).unwrap();
+        assert_eq!(warm.lock_hits, vec!["app"]);
+        assert!(warm.closure_hits.is_empty());
+        assert!(warm.visited.is_empty(), "a pin must not hash the plan");
+        assert_eq!(warm.order, vec!["app"], "no descendant was resolved");
+        assert_eq!(warm.target_id, cold.target_id);
     }
 
     #[test]

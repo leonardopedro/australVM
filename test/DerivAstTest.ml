@@ -268,6 +268,25 @@ let test_unknown_totality_rejected _ =
       ());
   Sys.remove path
 
+let test_malformed_plan_rejected _ =
+  (* A plan that cannot be decoded is a hard error, and its bytes are left
+     alone: treating a parse failure as "no previous plan" used to discard
+     every derivation an earlier module exported (Sprint 6.4). *)
+  let path = Filename.temp_file "avm-plan-malformed" ".json" in
+  let oc = open_out path in
+  output_string oc {|{"derivations": [ truncated|};
+  close_out oc;
+  let before = In_channel.with_open_bin path In_channel.input_all in
+  (try
+     DerivAst.write_json path [];
+     assert_failure "a malformed existing plan must be refused"
+   with
+   | Austral_error _ ->
+      ());
+  let after = In_channel.with_open_bin path In_channel.input_all in
+  assert_equal ~msg:"a refused write must not touch the existing file" before after;
+  Sys.remove path
+
 let suite =
   "DerivAst" >::: [
       "extraction + plan.json shape" >:: test_extraction_shape;
@@ -281,6 +300,7 @@ let suite =
       "merge downgrade to unproven" >:: test_totality_status_merge;
       "v0 plan decodes unproven" >:: test_v0_plan_decodes_unproven;
       "unknown totality status rejected" >:: test_unknown_totality_rejected;
+      "malformed plan refused without data loss" >:: test_malformed_plan_rejected;
     ]
 
 let _ = run_test_tt_main suite

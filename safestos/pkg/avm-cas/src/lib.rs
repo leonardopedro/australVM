@@ -46,6 +46,9 @@ pub enum CasError {
     /// Remote binary-cache failure (Sprint 5.1): transport, protocol, or
     /// server-side refusal — never a local storage state.
     Remote(String),
+    /// A hydration this thread waited on (singleflight) failed; the text is
+    /// the leader's error, carried so every waiter sees why.
+    Hydration(String),
 }
 
 impl fmt::Display for CasError {
@@ -58,6 +61,7 @@ impl fmt::Display for CasError {
             CasError::Capacity(what) => write!(f, "capacity error: {what}"),
             CasError::Codec(c) => write!(f, "unknown compression codec id {c}"),
             CasError::Remote(what) => write!(f, "remote cache error: {what}"),
+            CasError::Hydration(what) => write!(f, "hydration error: {what}"),
         }
     }
 }
