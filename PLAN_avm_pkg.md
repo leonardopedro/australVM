@@ -1247,11 +1247,34 @@ and 50 MiB fault-in < 15 ms). Sprints 6–9 add the following falsifiable gates:
 | **Lazy Catalog Scale** | Edge metadata bytes | Cold edge `eval` of a single target against a 10,000-package Graft catalog pulls **< 512 KiB** of catalog/index pages via lazy `volume_pull`. |
 | **Bootstrap End-to-End** | Live hermetic build | `tcc` → `musl` → `busybox` → `hello` build cleanly inside the capability-gated runner (`Execute` + no `NetworkCap` after fetch), yielding verifiable signed `.avm` / output cells. |
 
+## §9.3 Sprint 7 record — started 2026-11-27
+
+**Task 7.2, storage half:** new crate `../graft/crates/graft-avm`
+(`0.1.0`) with the immutable L0 pack format — `GAVMPK01`, records laid
+out *and indexed* in hash order (so the bytes depend on the chunk set, not
+insertion order, and the pack id is a stable content address), a
+trailing sorted index `(hash, offset, len, codec)`, a `coverage` digest
+over the index's hashes, and an optional Ed25519 signature over every
+byte before the signature field. `Pack::open` refuses a bad magic, a
+trailer inconsistent with the length, an unsorted or out-of-range index,
+a record/index mismatch, an unknown codec, and a coverage mismatch;
+`verify_signature` refuses an unsigned pack rather than treating it as
+verified. 11 unit tests (round trip, dedup, order independence, coverage,
+truncation, edited index, edited chunk → different id, signature/wrong
+key/unsigned, file naming, arbitrary bytes), `cargo clippy -D warnings`
+clean.
+
+Still to do for Sprint 7: `StoreBackend`/`RemoteTransport` traits and the
+`avm-manifest` v1/v2/v3 extraction in `avm-cas` (7.1); the `graft-avm`
+catalog schema (`refs`, `derivations`, `manifests`, `pack_covers`) over
+`graft-sqlite` and lazy `volume_pull` replicas (7.2); `UpdateRepo`
+routing and the pack-based deployment switch (7.3). `../graft` is
+uncommitted by that repo's policy ("never commit without being asked").
+
 ## §9.2 Sprint 6 execution record (2026-11-27)
 
-Sprint 6 is **shipped** in `safestos/pkg` + `lib/DerivAst.ml`. Sprints 7–9 are
-not started: they require `../graft` (a sibling repository outside this
-tree), which this run did not modify.
+Sprint 6 is **shipped** in `safestos/pkg` + `lib/DerivAst.ml`. Sprints 8–9 are
+not started; Sprint 7's first slice is described in §9.3.
 
 ### Task 6.1 — L3 `eval --remote` and runtime reuse
 
