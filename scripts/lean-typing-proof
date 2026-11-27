@@ -1630,7 +1630,7 @@ def census(ex, enc, d) -> None:
                 ("beta axioms", sum(sys.getsizeof(k) + sys.getsizeof(v)
                                    for k, v in list(d.beta_ax.items()))),
                 ("leaf axioms", sum(map(sys.getsizeof, d.leaf_ax))),
-                ("largest proof", d._proof_bytes),
+                ("proof tree nodes", d.proof_nodes),
             ]
         print("[census] live emitter, MB", file=sys.stderr, flush=True)
         for name, n in rows:
@@ -1661,11 +1661,66 @@ def census(ex, enc, d) -> None:
               flush=True)
 
 
+def proof_bytes(p) -> int:
+    """Serialized size of a proof tree, without building its text (§14.5).
+
+    A proof is an atom (`"ax_deq_3"`, `"ty_var0"`) or a node
+    `(head, arg, …)` whose text is `(head arg …)`. Summed over a stack rather
+    than rebuilt, so sizing a result never costs a second copy of it.
+    """
+    total = 0
+    stack = [p]
+    while stack:
+        q = stack.pop()
+        if isinstance(q, str):
+            total += len(q)
+            continue
+        n = len(q)
+        # "(", the head, one space between arguments, ")".
+        total += n + len(q[0]) + 1
+        for i in range(n - 1, 0, -1):
+            stack.append(q[i])
+    return total
+
+
+def write_proof(fh, proof) -> int:
+    """Stream a proof tree to `fh` in MM0 proof syntax; return its node count.
+
+    Iterative on an explicit stack: a derivation nests as deep as the term it
+    types, and the recursive `f"(ty_app {fproof} …)"` form it replaces both
+    copied every subtree once per ancestor (O(N²) bytes on a spine) and would
+    have needed a raised recursion limit. Here every node is visited once and
+    written as a token, so the cost is linear in the tree and no proof text
+    exists in memory at all. The output is byte-identical to the f-string form:
+    `(head arg1 arg2)` with single spaces, atoms verbatim.
+    """
+    write = fh.write
+    stack = [proof]
+    nodes = 0
+    while stack:
+        p = stack.pop()
+        if isinstance(p, str):
+            write(p)
+            continue
+        nodes += 1
+        write("(")
+        stack.append(")")
+        n = len(p)
+        for i in range(n - 1, 0, -1):
+            # One separator per argument, including the first: the space is
+            # pushed *after* the argument, so it pops out between it and the
+            # head.
+            stack.append(p[i])
+            stack.append(" ")
+        stack.append(p[0])
+    return nodes
+
+
 def stats(msg: str) -> None:
     """Stage-level memory report, only when `LTP_STATS` is set.
 
     Emission of a large declaration allocates in several distinct places (the
-    proof string, the axiom list, the obligation trees, the file text), and
+    proof tree, the axiom list, the obligation trees, the file text), and
     which one dominates decides what to change. Guessing at that was wrong
     twice, so it is measured.
     """
@@ -1854,7 +1909,7 @@ def start_trace(ex, enc, deriver_fn, period: float = 10.0) -> None:
         # the shallow bytes of the two memo values.
         fh.write("t\trss_mb\tpeak_mb\texprs\tmemo_by\tmemo_n\trules"
                  "\taxioms\toblig\tlift\tmsubst\tdepth\tstack"
-                 "\taxb\trulb\toblb\taxmax\textra\texb\tliftb\tsubstb"                     "\taccb\trss_trim\tproofb\ttraced_mb\ttpeak_mb"
+                 "\taxb\trulb\toblb\taxmax\textra\texb\tliftb\tsubstb"                     "\taccb\trss_trim\tproofn\ttraced_mb\ttpeak_mb"
                      "\tuord_mb\tfree_mb\tmmap_mb\tobnodes\tctxby\tctxn"
                      "\tctxcall\tctxhit\tctxscan\tchkcall\tchkhit\tchkby\n")
         if snap_at:
@@ -1880,7 +1935,7 @@ def start_trace(ex, enc, deriver_fn, period: float = 10.0) -> None:
                     sum(map(sys.getsizeof, list(d._lift_memo.values()))) if d else 0,
                     sum(map(sys.getsizeof, list(d._subst_memo.values()))) if d else 0,
                     acc_bytes(d), rss_mb(),
-                    int(d.__dict__.get("_proof_bytes", 0)) if d else 0,
+                    int(d.__dict__.get("proof_nodes", 0)) if d else 0,
                     *_traced_mb(), *mall_mb(),
                     _tree_nodes(d) if d else 0,
                     d._ctx_memo_bytes if d else 0,
@@ -2374,25 +2429,22 @@ def run_one(ex, export_path: Path, want: str, out_dir: Path, *,
     goal_ctx, goal_term, goal_ty = inner_ctx, body, body_ty
     if spine:
         stats(f"derivation ({sum(steps_hist.values())} rules, "
-              f"proof {len(base_proof)} B, {ax_total} axioms)")
+              f"proof {d.proof_nodes} nodes, {ax_total} axioms)")
         # The result memo's own accounting goes to stderr: it is about the walk,
         # not about an artifact byte, and a report line would change the console
         # every consumer of this row already diffs.
         if d._chk_calls:
             print(f"[chk-memo] {d._chk_calls} lookups, {d._chk_hits} hits "
                   f"({100.0 * d._chk_hits / d._chk_calls:.1f} %), "
-                  f"{d._chk_saved} B of proofs replayed, "
-                  f"{len(d._chk_memo)} kept in {d._chk_memo_bytes} B",
+                  f"{len(d._chk_memo)} proofs kept in {d._chk_memo_bytes} B",
                   file=sys.stderr, flush=True)
     if closed:
         # Wrap the body back out: one `ty_abs` per binder, nested, so the proof
         # term is a single expression (MM0 nests proofs in argument position
-        # exactly like terms).
-        # Pieces, not copies. `proof = f"(ty_abs {proof})"` copied the whole
-        # proof once per binder — 12 copies of 4.3 MB on this row, and O(n²)
-        # bytes in general. The nesting only ever gets concatenated or written,
-        # so it is a list: `(ty_abs ` × n, the proof, `)` × n.
-        proof = ["(ty_abs "] * len(binders) + [proof] + [")"] * len(binders)
+        # exactly like terms). Since §14.5 the nesting is `n` tuple nodes
+        # rather than `n` copies of the whole proof text.
+        for _ in binders:
+            proof = d.pnode("ty_abs", proof)
         for _ in binders:
             _step_add(steps_hist, steps_order, "ty_abs")
         # No allocation of the wrapped type at all: the artifact writes the
@@ -2527,7 +2579,7 @@ def run_one(ex, export_path: Path, want: str, out_dir: Path, *,
                 fh.write(";\n")
             else:
                 fh.write(" =\n  '")
-                _put(fh, proof)
+                write_proof(fh, proof)
                 fh.write(";\n")
     defs_path.unlink(missing_ok=True)
     if ax_fh is not None:
@@ -2758,8 +2810,10 @@ class Deriver:
         # is the 432 MiB configuration §13.51 measured.
         self._dedup: dict[str, int] | None = (
             {} if os.environ.get("LTP_DEDUP_NODES", "1") == "1" else None)
-        # Largest proof string returned so far (bytes); see `_check`.
-        self._proof_bytes = 0
+        # Proof nodes built so far (§14.5): the proof is a tree of tuples, so
+        # its memory is the node count rather than one string's length. The
+        # trace reads it during the walk, the derivation never does.
+        self.proof_nodes = 0
         self.const_ax: dict[tuple[str, str], str] = {}
         self.beta_ax: dict[tuple[bytes, bytes], str] = {}
         self.field_ax: dict[tuple[str, int], str] = {}
@@ -2872,7 +2926,6 @@ class Deriver:
         self._ticks = 0
         self._chk_calls = 0
         self._chk_hits = 0
-        self._chk_saved = 0
 
     def add_axiom(self, *chunks) -> None:
         """Hand one artifact assumption to the sink, or retain it.
@@ -3568,10 +3621,22 @@ class Deriver:
         return out
 
     # ── the rules ────────────────────────────────────────────────────────
-    def var_proof(self, k: int) -> str:
+    def pnode(self, head: str, *args):
+        """One proof node `(head arg …)`, counted as it is built (§14.5).
+
+        A proof is an atom (`ax_deq_3`, written as a plain string) or one of
+        these tuples, and `write_proof` turns the tree into text once, at the
+        end. Building the text at every rule instead copied each subtree per
+        ancestor, which is O(N²) on a spine and was the largest single copy in
+        the walk.
+        """
+        self.proof_nodes += 1
+        return (head, *args)
+
+    def var_proof(self, k: int):
         p = "ty_var0"
         for _ in range(k):
-            p = f"(ty_varS {p})"
+            p = self.pnode("ty_varS", p)
         return p
 
     def field_type(self, type_name: str, idx: int, args: list[int] | None = None):
@@ -3651,7 +3716,7 @@ class Deriver:
                 )
                 self.field_ax[key] = ax
             self.add_rule("ty_proj")
-            return fld, f"(ty_proj {sproof} {self.field_ax[key]})"
+            return fld, self.pnode("ty_proj", sproof, self.field_ax[key])
         if "bvar" in e:
             k = e["bvar"]
             if k >= len(env):
@@ -3748,7 +3813,7 @@ class Deriver:
                 self.add_rule("ty_app (deferred)")
                 return (
                     self.mk({"tsubst": {"b": b, "x": x}}),
-                    f"(ty_app {fproof} {aproof} (tdefeq_refl))",
+                    self.pnode("ty_app", fproof, aproof, ("tdefeq_refl",)),
                 )
             res = self.subst0(b, x)
             # Keyed by the digest of the texts, which are gigabytes and are
@@ -3770,7 +3835,7 @@ class Deriver:
                 self.oblig.append(ax)
                 self.emit_obligation(ax, ("tsubst", b, x), ("enc", rr), b, x, rr)
             self.add_rule("ty_app")
-            return res, f"(ty_app {fproof} {aproof} {self.beta_ax[key]})"
+            return res, self.pnode("ty_app", fproof, aproof, self.beta_ax[key])
         if "forallE" in e or "sort" in e:
             # A Π-type or a sort reached in an *inference* position (as a λ's
             # body, or as the function of an application). `_check` already
@@ -3805,7 +3870,8 @@ class Deriver:
         else:
             bty, inner = self.infer(body, [dom] + env, tail=True)
         self.add_rule("ty_abs")
-        return self.mk({"forallE": {"type": dom, "body": bty}}), f"(ty_abs {inner})"
+        return (self.mk({"forallE": {"type": dom, "body": bty}}),
+                self.pnode("ty_abs", inner))
 
     def assume_leaf(self, eid: int, expected: int, env: list[int]) -> str:
         """One assumption for a subtree, at the type the context demands.
@@ -3836,13 +3902,13 @@ class Deriver:
         self.add_rule("assumed (unfolded Π)")
         return ax
 
-    def check(self, eid: int, expected: int, env: list[int], tail: bool = True) -> str:
+    def check(self, eid: int, expected: int, env: list[int], tail: bool = True):
         """`_check`, memoised per (term, expected type, context) when it can be.
 
         The memo only ever holds a result whose computation emitted no axiom and
         no obligation, so replaying it is indistinguishable from recomputing it
-        in the artifacts: the returned string is the same, the axiom table is the
-        same, the obligation stream is the same, and the rule sequence it applied
+        in the artifacts: the returned proof tree is the same, the axiom table is
+        the same, the obligation stream is the same, and the rule sequence it applied
         is replayed by `_apply_rules`. It is `_check`'s own output that is cached,
         after the `Unfoldable` fallback, so an assumed leaf is cached only if the
         leaf axiom was emitted by an earlier identical call — which cannot happen
@@ -3872,7 +3938,6 @@ class Deriver:
         if got is not None:
             out, seq = got
             self._chk_hits += 1
-            self._chk_saved += len(out)
             if seq:
                 self._apply_rules(seq, prev)
             return out
@@ -3894,12 +3959,12 @@ class Deriver:
                     and self._chk_memo_bytes < CHK_MEMO_BYTES
                     and self._chk_rule_cells + len(mine) <= CHK_RULE_CELLS):
                 self._chk_memo[key] = (out, tuple(mine))
-                self._chk_memo_bytes += len(out)
+                self._chk_memo_bytes += proof_bytes(out)
                 self._chk_rule_cells += len(mine)
         return out
 
     def _check_or_assume(self, eid: int, expected: int, env: list[int],
-                         tail: bool) -> str:
+                         tail: bool):
         try:
             return self._check(eid, expected, env, tail=tail)
         except Unfoldable:
@@ -3924,7 +3989,7 @@ class Deriver:
             if rec is not None:
                 rec.append(name)
 
-    def _check(self, eid: int, expected: int, env: list[int], tail: bool = True) -> str:
+    def _check(self, eid: int, expected: int, env: list[int], tail: bool = True):
         # The stack is the trace's only view of where in the term the emitter is.
         # It costs one list op per visited node, which is why it is a plain list.
         st = self._stack
@@ -3933,17 +3998,14 @@ class Deriver:
             out = self._chk(eid, expected, env, tail)
         finally:
             st.pop()
-        # A proof term is one nested string, and every rule copies its children
-        # into the parent's text. So the live proof's *size* — not its node
-        # count — is what the RSS has to pay for, and at a concatenation it is
-        # paid twice (child + the copy being built). Kept as a plain int: the
-        # trace thread reads it, the derivation never does.
-        n = len(out)
-        if n > self._proof_bytes:
-            self._proof_bytes = n
+        # A proof is a tree of tuples, counted as its nodes are built (§14.5),
+        # so nothing here sizes a subtree: the walk's live proof costs one node
+        # per rule application and the text is produced only by
+        # `write_proof`. Kept as a plain int: the trace thread reads it, the
+        # derivation never does.
         return out
 
-    def _chk(self, eid: int, expected: int, env: list[int], tail: bool = True) -> str:
+    def _chk(self, eid: int, expected: int, env: list[int], tail: bool = True):
         """A proof term for `tty ctx eid expected`, in the given context."""
         ex, enc = self.ex, self.enc
         eid, expected = self.strip(eid), self.strip(expected)
@@ -3996,18 +4058,18 @@ class Deriver:
                 # adding one here abstracted a second time: the premise then sat
                 # one context entry deeper than the term's own scope (measured:
                 # a 2-λ term with 3 `ty_abs`, refused as an extra context entry).
-                return f"(ty_deq {inner} {ax})"
+                return self.pnode("ty_deq", inner, ax)
             inner = self.check(e["lam"]["body"], fe["forallE"]["body"],
                                [fe["forallE"]["type"]] + env, tail=tail)
             self.add_rule("ty_abs")
-            return f"(ty_abs {inner})"
+            return self.pnode("ty_abs", inner)
         ty, p = self.infer(eid, env, tail=tail)
         # Digests, not texts: both sides can encode to gigabytes here, and a
         # comparison by `enc.enc` materialised each of them in full (§13.36).
         if enc.digest(self.strip(ty)) == enc.digest(expected):
             return p
         ax = self.deq_ax(self.strip(ty), expected)
-        return f"(ty_deq {p} {ax})"
+        return self.pnode("ty_deq", p, ax)
 
     def deq_ax(self, got: int, want: int) -> str:
         """A conversion between two type forms, labelled by why it is needed.

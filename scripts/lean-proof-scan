@@ -35,7 +35,7 @@ their own evidence only once, so they are discarded like a fresh sweep's.
 
 Usage: lean-proof-scan <export.ndjson> <module-prefix> <work-dir> [--defer-subst]
        [--memo=DIR | --no-memo] [--keep-proofs] [--adopt=DIR]
-       [--audit-statements] [--rekey]
+       [--audit-statements] [--rekey] [--no-compact] [--subprocess-emit]
 
 Exit status is 0 when the scan itself ran (whatever it found), 1 when nothing
 in scope could be verified.
@@ -799,7 +799,7 @@ class EmitResult:
 
 
 def emit_forked(ex, export_path: Path, nm: str, out: Path, *,
-                defer: bool, keep_proofs: bool) -> EmitResult:
+                defer: bool, keep_proofs: bool, compact: bool) -> EmitResult:
     """Emit one declaration in a forked child of this process.
 
     A fork, not an `exec`: the child inherits the export index its parent built,
@@ -837,7 +837,7 @@ def emit_forked(ex, export_path: Path, nm: str, out: Path, *,
             lim = vsz + EMIT_MEM_GB * 1024 ** 3
             resource.setrlimit(resource.RLIMIT_AS, (lim, lim))
             code = ltp.run_one(ex, export_path, nm, out, spine=True, defer=defer,
-                               no_obligations=not keep_proofs)
+                               no_obligations=not keep_proofs, compact=compact)
         except BaseException:
             import traceback
             traceback.print_exc()
@@ -1000,6 +1000,12 @@ def main() -> int:
     # before §14.2 did. Kept for debugging a fork, not for the sweep: it pays
     # the export index per declaration.
     subprocess_emit = "--subprocess-emit" in sys.argv
+    # `--compact` (§14.5): deduplicate conversion/leaf assumptions by content,
+    # intern the context spine as `def cxK`s and split large `def` bodies. On by
+    # default here and off in the emitter, so the golden artifacts keep their
+    # bytes while a sweep gets the smaller theory; `--no-compact` reproduces the
+    # pre-14.5 artifact, which is what a byte-for-byte comparison needs.
+    compact = "--no-compact" not in sys.argv
     # `--only=FILE`: restrict the scope to names listed one per line. A chapter
     # export carries its whole dependency closure, in which the chapter's own
     # declarations are a few dozen out of tens of thousands, so a sample drawn
@@ -1029,7 +1035,8 @@ def main() -> int:
     # and the scan deletes it after every declaration otherwise: not writing it
     # removes 200 MB–3.6 GB of disk and a fifth of the emit's wall clock (§14.1).
     extra = (["--spine"] + (["--defer-subst"] if defer else [])
-             + ([] if keep_proofs else ["--no-obligations"]))
+             + ([] if keep_proofs else ["--no-obligations"])
+             + (["--compact"] if compact else []))
     ledger: dict[tuple[str, str], dict[str, str]] | None
     if memo_arg == "off" or "--no-memo" in sys.argv:
         ledger = None
@@ -1181,7 +1188,7 @@ def main() -> int:
                 continue
         else:
             r = emit_forked(ex, export_path, nm, out, defer=defer,
-                            keep_proofs=keep_proofs)
+                            keep_proofs=keep_proofs, compact=compact)
         if r.returncode == 124:
             record_failure(short, f"emit: over {EMIT_TIMEOUT} s", out)
             print(f"  emit  ⏱ {short}: over {EMIT_TIMEOUT} s")
