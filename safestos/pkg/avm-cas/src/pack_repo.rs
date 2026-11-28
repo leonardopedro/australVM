@@ -124,8 +124,8 @@ pub struct PlannedObject {
 
 /// How many planned ranges [`PackRepo::fetch_plan`] keeps in flight at once by
 /// default. A plan is range-addressable, so the ranges do not have to be read
-/// one after another — and over HTTP/2 they are multiplexed as concurrent
-/// streams on the one connection the client already opened.
+/// one after another — and over HTTP/2 or HTTP/3 they are multiplexed as
+/// concurrent streams on the one connection the client already opened.
 pub const RANGE_CONCURRENCY: usize = 8;
 
 /// A level-aware fetch plan: the fewest objects that cover the wanted
@@ -268,6 +268,34 @@ struct HttpStore {
     client: Option<reqwest::Client>,
     roots: Option<Arc<rustls::RootCertStore>>,
     token: Option<String>,
+    /// The open HTTP/3 session, if one has been established. A QUIC handshake
+    /// is far more expensive than an h2 connection setup, so it is done once
+    /// and every request afterwards opens a stream on it.
+    h3: futures::lock::Mutex<Option<Arc<H3Session>>>,
+}
+
+/// One multiplexed HTTP/3 session: the QUIC endpoint, its connection, and the
+/// handle that opens request streams on it.
+///
+/// The client used to build an endpoint, handshake and driver task per
+/// *request*, so a plan's ranges paid one QUIC handshake each and the
+/// transport could not multiplex at all. A session is established once; each
+/// request clones the `SendRequest`, and h3 opens one bidirectional stream
+/// per clone on the same connection.
+struct H3Session {
+    /// Owns the UDP socket: the connection is only usable while it lives.
+    _endpoint: h3_quinn::quinn::Endpoint,
+    /// Kept so a session that has died is noticed before a request is sent
+    /// into it rather than after it fails.
+    connection: h3_quinn::quinn::Connection,
+    send: h3::client::SendRequest<h3_quinn::OpenStreams, bytes::Bytes>,
+    driver: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for H3Session {
+    fn drop(&mut self) {
+        self.driver.abort();
+    }
 }
 
 impl PackRepo {
@@ -389,10 +417,13 @@ impl PackRepo {
     /// pools one HTTP/2 connection per origin, so concurrent `Range` requests
     /// become concurrent *streams* rather than concurrent connections, and
     /// the whole plan costs one round trip's latency instead of one per
-    /// chunk. `https://` gets HTTP/2 when its ALPN negotiation yields it;
-    /// `h3:` opens a QUIC connection per request here and the `fs:` store
-    /// blocks, so both stay strictly sequential — `concurrency` is a ceiling,
-    /// not a promise.
+    /// chunk. `https://` gets HTTP/2 when its ALPN negotiation yields it.
+    /// `h3:` does the same thing one layer down: a single QUIC session is
+    /// kept in the store and every range opens its own stream on it, so a
+    /// plan does not pay a handshake per chunk. The `fs:` store reads on the
+    /// calling thread and `s3:` is one signed request per range (left
+    /// sequential here, unmeasured), so for both `concurrency` is a ceiling
+    /// that is not raised — it is a ceiling, not a promise.
     ///
     /// The first failure aborts the fetch: the ranges still in flight are
     /// dropped (cancelling their streams), because a chunk that cannot be
@@ -435,12 +466,15 @@ impl PackRepo {
         Ok(out)
     }
 
-    /// How many ranges may be in flight at once: an HTTP/2 endpoint
-    /// multiplexes them on one pooled connection, so more than one is a real
-    /// saving; every other backend here would serialise them anyway.
+    /// How many ranges may be in flight at once.
+    ///
+    /// Both HTTP endpoints multiplex them as streams on one connection —
+    /// `reqwest`'s pooled HTTP/2 connection, or the cached HTTP/3 session — so
+    /// more than one is a real saving. The `fs:` store reads inline on the
+    /// calling thread and `s3:` was not measured, so those stay at one lane.
     fn range_lanes(&self, concurrency: usize) -> usize {
         match &self.backend {
-            Backend::Http(store) if store.protocol != HttpProtocol::H3 => concurrency.max(1),
+            Backend::Http(_) => concurrency.max(1),
             _ => 1,
         }
     }
@@ -967,7 +1001,14 @@ impl HttpStore {
         } else {
             None
         };
-        Ok(Some(HttpStore { base, protocol, client, roots, token: None }))
+        Ok(Some(HttpStore {
+            base,
+            protocol,
+            client,
+            roots,
+            token: None,
+            h3: futures::lock::Mutex::new(None),
+        }))
     }
 
     fn url_for(&self, key: &str) -> Result<url::Url, CasError> {
@@ -1179,6 +1220,13 @@ impl HttpStore {
         Ok(out)
     }
 
+    /// One request over the cached HTTP/3 session, which is established on
+    /// first use and reused afterwards.
+    ///
+    /// A session found closed is replaced before the request is sent, and a
+    /// request that fails drops the session so the next call handshakes
+    /// again — a plan that walks away from a dead connection must not poison
+    /// the repository for the rest of the process.
     async fn h3_send(
         &self,
         method: reqwest::Method,
@@ -1186,10 +1234,40 @@ impl HttpStore {
         body: &[u8],
         headers: &[(&str, &str)],
     ) -> Result<(u16, Vec<u8>), CasError> {
-        use bytes::Buf;
+        let mut session = self.h3_session().await?;
+        if session.connection.close_reason().is_some() {
+            self.forget_h3_session().await;
+            session = self.h3_session().await?;
+        }
+        match self.h3_request(&session, method, key, body, headers).await {
+            Ok(answer) => Ok(answer),
+            Err(error) => {
+                self.forget_h3_session().await;
+                Err(error)
+            }
+        }
+    }
+
+    /// The open session, establishing one — DNS, TLS, QUIC handshake, driver
+    /// task — if there is none yet.
+    async fn h3_session(&self) -> Result<Arc<H3Session>, CasError> {
+        let mut slot = self.h3.lock().await;
+        if let Some(session) = slot.as_ref() {
+            return Ok(session.clone());
+        }
+        let session = Arc::new(self.connect_h3().await?);
+        *slot = Some(session.clone());
+        Ok(session)
+    }
+
+    async fn forget_h3_session(&self) {
+        *self.h3.lock().await = None;
+    }
+
+    async fn connect_h3(&self) -> Result<H3Session, CasError> {
         use futures::future::poll_fn;
 
-        let url = self.url_for(key)?;
+        let url = self.url_for("")?;
         let roots = self.roots.as_ref().expect("QUIC roots").clone();
         let host = url
             .host_str()
@@ -1221,14 +1299,31 @@ impl HttpStore {
             .map_err(|e| CasError::Remote(format!("QUIC connect: {e}")))?
             .await
             .map_err(|e| CasError::Remote(format!("QUIC handshake: {e}")))?;
-        let close = connection.clone();
-        let (mut driver, mut send_request) = h3::client::new(h3_quinn::Connection::new(connection))
+        let (mut driver, send_request) = h3::client::new(h3_quinn::Connection::new(connection.clone()))
             .await
             .map_err(|e| CasError::Remote(format!("HTTP/3: {e}")))?;
-        let driver_task = tokio::spawn(async move {
+        let driver = tokio::spawn(async move {
             let _ = poll_fn(|cx| driver.poll_close(cx)).await;
         });
+        Ok(H3Session {
+            _endpoint: endpoint,
+            connection,
+            send: send_request,
+            driver,
+        })
+    }
 
+    async fn h3_request(
+        &self,
+        session: &H3Session,
+        method: reqwest::Method,
+        key: &str,
+        body: &[u8],
+        headers: &[(&str, &str)],
+    ) -> Result<(u16, Vec<u8>), CasError> {
+        use bytes::Buf;
+
+        let url = self.url_for(key)?;
         let uri: http::Uri = url
             .as_str()
             .parse()
@@ -1244,7 +1339,8 @@ impl HttpStore {
             .body(())
             .map_err(|e| CasError::Remote(format!("HTTP/3 request: {e}")))?;
 
-        let result = async {
+        {
+            let mut send_request = session.send.clone();
             let mut stream = send_request
                 .send_request(request)
                 .await
@@ -1275,11 +1371,6 @@ impl HttpStore {
             }
             Ok((status, out))
         }
-        .await;
-
-        close.close(0u32.into(), b"done");
-        driver_task.abort();
-        result
     }
 }
 

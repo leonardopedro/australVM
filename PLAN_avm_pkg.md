@@ -1223,8 +1223,8 @@ Graft integration without breaking standalone CI:
   byte-range GETs — the client's cover reader with its HTTP/2 and HTTP/3
   range fetch, parallel range streaming over one HTTP/2 connection, the
   consistent-hashing regional cache proxy and its h2c listener (`avm-pkg
-  serve`) and the legacy v1 transport over packs are shipped; HTTP/3
-  streaming, a TLS front and a v1 wire listener are not)*
+  serve`) and the legacy v1 transport over packs are shipped; a TLS front
+  and a v1 wire listener are not)*
   Return minimal pack-cover URIs + byte ranges for a client's causal
   delta (`have`/`want` over ref versions); stream ranges in parallel over
   HTTP/2 and HTTP/3; add a consistent-hashing regional cache proxy
@@ -1682,10 +1682,11 @@ keeps one HTTP/2 connection per origin, and its `send` path takes only a
 `Range` header, so nothing client-side serialises them. `https://` gets the
 same treatment when ALPN yields HTTP/2. `fetch_plan` is the default entry
 point (`fetch_plan_with(plan, RANGE_CONCURRENCY)`); `fetch_plan_with` is the
-honest knob. `concurrency` is a **ceiling, not a promise**: `h3:` opens a QUIC
-connection per request in `h3_send` and the `fs:` store reads inline on the
-runtime thread, so both stay at one lane — a parallelism this commit did not
-measure on those transports is not claimed for them. Verification is
+honest knob. At the time of this commit `concurrency` was a **ceiling, not a
+promise**: `h3:` still opened a QUIC connection per request in `h3_send` and
+the `fs:` store reads inline on the runtime thread, so both stayed at one lane
+(the H3 half was closed later in the sprint — see "The HTTP/3 range fetch is
+multiplexed too" below; `fs:` is still one lane by design). Verification is
 unchanged and still per range: each answer is decoded from its `ChunkSpan`
 and re-hashed against the digest it was planned for, and the first failure
 aborts the fetch, dropping the ranges still in flight (cancelling their
@@ -1798,9 +1799,38 @@ probes agree with the packs before and after a push; and a chunk no pack holds
 fails the pull (as does an absent manifest, with `NotFound`).
 `cargo clippy -p avm-cas --all-targets --no-deps -- -D warnings` clean.
 
-Still open in 8.3, and why: **HTTP/3 range streaming** is not multiplexed —
-`h3_send` opens a QUIC connection per request, so the H3 path stays at one
-lane and only HTTP/2 is claimed as parallel. The listener speaks **h2c only**:
+**The HTTP/3 range fetch is multiplexed too (`H3Session`).** `h3_send` used to
+build a QUIC endpoint, handshake and driver task per *request* and close the
+connection when it answered — so a plan's ranges paid one handshake each and
+`range_lanes` deliberately kept `h3:` at one lane, which meant H3 was the one
+transport that could not stream a plan. The store now keeps **one session**
+behind a `futures::lock::Mutex<Option<Arc<H3Session>>>`: DNS, TLS, the QUIC
+handshake and the driver task happen once, and every request clones `h3`'s
+`SendRequest`, which opens its own bidirectional stream on that connection.
+The session struct holds the quinn `Endpoint` (the UDP socket must outlive the
+connection) and the `Connection`, so a session that has died is noticed with
+`close_reason()` before a request is sent into it; any request that still fails
+at the transport drops the cached session, so the next call handshakes again
+instead of a dead connection poisoning the repository for the process. Because
+the last `SendRequest` clone is what closes an h3 connection, the cached handle
+is also what keeps the session open between calls. `range_lanes` no longer
+excludes `H3`, so `h3:` gets the same `RANGE_CONCURRENCY` lanes as `http2:`, and
+`pack_ranges.rs`'s HTTP/2 measurement still stands as the h2 half.
+
+Measured 2026-11-28: the h3 test server (`pack_h3.rs`) now counts accepted QUIC
+connections and the peak number of `Range` responses it was writing at one
+moment, holding each for 100 ms so a sequential reader cannot overlap by
+scheduling luck. `planned_ranges_are_streamed_over_one_http3_connection`
+serves one 8-chunk L0 pack, plans all eight ranges, fetches them, and requires
+`peak == 8` and `connections == 1`. Both counters bite: excluding `H3` from
+`range_lanes` fails the peak assertion (`left: 1, right: 8`), and removing the
+session cache (a fresh `connect_h3` per request) fails the connection
+assertion (`left: 9, right: 1` — the plan plus eight ranges). With the change
+restored the test passes. `cargo test -p avm-cas` **95 passed, 0 failed, 5
+ignored** (was 94); `cargo clippy -p avm-cas --all-targets --no-deps --
+-D warnings` clean.
+
+Still open in 8.3, and why: the listener speaks **h2c only**:
 an `https:` front (TLS termination in front of the daemon) is not part of it,
 so a client reaches the ring over `http2:`/`h2c:` and a TLS front needs
 the usual reverse proxy. The **v1 wire listener** is not written: legacy

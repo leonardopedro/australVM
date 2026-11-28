@@ -8,20 +8,41 @@
 
 mod support;
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use avm_cas::engine::{hex, Digest, Manifest};
 use avm_cas::pack::PackWriter;
-use avm_cas::pack_repo::{ObjectKind, PackRepo};
+use avm_cas::pack_repo::{ObjectKind, PackRepo, RANGE_CONCURRENCY};
 use avm_cas::remote::block_on;
 use bytes::Buf;
 use http::{Request, Response, StatusCode};
 use support::Mock;
 
+/// What the h3 server saw: how many QUIC connections the client opened, and
+/// how many `Range` responses were being written at the same moment.
+#[derive(Default)]
+struct Counters {
+    connections: AtomicUsize,
+    in_flight: AtomicUsize,
+    peak: AtomicUsize,
+}
+
 /// Starts an HTTP/3 pack repository on a loopback QUIC endpoint, writing its
 /// self-signed certificate to `ca` (the client's `--ca-file`), and returns the
 /// port it listens on.
 fn serve_h3(state: Arc<Mutex<Mock>>, ca: std::path::PathBuf) -> u16 {
+    serve_h3_counted(state, ca, Duration::ZERO).0
+}
+
+/// The same server, holding every range response for `delay` and counting the
+/// QUIC connections and concurrent range reads.
+fn serve_h3_counted(
+    state: Arc<Mutex<Mock>>,
+    ca: std::path::PathBuf,
+    delay: Duration,
+) -> (u16, Arc<Counters>) {
     use rcgen::{CertifiedKey, generate_simple_self_signed};
 
     // rustls 0.23 needs a process-wide provider for the server half.
@@ -51,11 +72,15 @@ fn serve_h3(state: Arc<Mutex<Mock>>, ca: std::path::PathBuf) -> u16 {
         .block_on(async move { quinn::Endpoint::server(server_config, ([127, 0, 0, 1], 0).into()) })
         .unwrap();
     let port = endpoint.local_addr().unwrap().port();
+    let counters = Arc::new(Counters::default());
+    let counted = counters.clone();
 
     std::thread::spawn(move || {
         runtime.block_on(async move {
             while let Some(incoming) = endpoint.accept().await {
+                counted.connections.fetch_add(1, Ordering::SeqCst);
                 let state = state.clone();
+                let counted = counted.clone();
                 tokio::spawn(async move {
                     let Ok(connection) = incoming.await else { return };
                     let Ok(mut server) =
@@ -68,24 +93,27 @@ fn serve_h3(state: Arc<Mutex<Mock>>, ca: std::path::PathBuf) -> u16 {
                     };
                     while let Ok(Some(request)) = server.accept().await {
                         let state = state.clone();
+                        let counted = counted.clone();
                         tokio::spawn(async move {
                             let Ok((request, mut stream)) = request.resolve_request().await else {
                                 return;
                             };
-                            let _ = respond(state, request, &mut stream).await;
+                            let _ = respond(state, request, &mut stream, counted, delay).await;
                         });
                     }
                 });
             }
         });
     });
-    port
+    (port, counters)
 }
 
 async fn respond<C, B>(
     state: Arc<Mutex<Mock>>,
     request: Request<()>,
     stream: &mut h3::server::RequestStream<C, B>,
+    counters: Arc<Counters>,
+    delay: Duration,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>>
 where
     C: h3::quic::BidiStream<B>,
@@ -117,15 +145,28 @@ where
         support::handle_ranged(&mut state, &method, &path, range.as_deref(), &body)
     };
 
+    let ranged = range.is_some();
+    if ranged {
+        let now = counters.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+        counters.peak.fetch_max(now, Ordering::SeqCst);
+        tokio::time::sleep(delay).await;
+    }
     let mut response = Response::builder().status(StatusCode::from_u16(status)?);
     for (name, value) in headers {
         response = response.header(name, value);
     }
     let response = response.body(())?;
-    stream.send_response(response).await?;
-    stream.send_data(B::from(response_body)).await?;
-    stream.finish().await?;
-    Ok(())
+    let sent = async {
+        stream.send_response(response).await?;
+        stream.send_data(B::from(response_body)).await?;
+        stream.finish().await?;
+        Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
+    }
+    .await;
+    if ranged {
+        counters.in_flight.fetch_sub(1, Ordering::SeqCst);
+    }
+    sent
 }
 
 #[test]
@@ -230,6 +271,57 @@ fn a_plan_and_its_ranges_are_served_over_http3() {
     assert!(
         auth.iter().all(|value| value == "Bearer h3-token"),
         "{auth:?}"
+    );
+}
+
+/// One plan, fetched over HTTP/3, measured at the transport: every range is a
+/// stream on the *same* QUIC connection, so the plan does not pay a handshake
+/// per chunk and the ranges overlap instead of queueing.
+#[test]
+fn planned_ranges_are_streamed_over_one_http3_connection() {
+    let dir = tempfile::tempdir().unwrap();
+    let ca = dir.path().join("ca.pem");
+
+    let chunks: Vec<Vec<u8>> = (0..RANGE_CONCURRENCY)
+        .map(|index| format!("h3-parallel-{index}:{}", "payload-".repeat(48)).into_bytes())
+        .collect();
+    let mut writer = PackWriter::new();
+    for chunk in &chunks {
+        writer.add(chunk);
+    }
+    let pack = writer.finish(None);
+
+    let state = Arc::new(Mutex::new(Mock::default()));
+    let pack_id = hex(blake3::hash(&pack).as_bytes().as_slice());
+    state.lock().unwrap().packs.insert(pack_id, pack);
+
+    // The server holds every range response for 100 ms, so a sequential
+    // reader cannot overlap them by luck of scheduling.
+    let (port, counters) = serve_h3_counted(state, ca.clone(), Duration::from_millis(100));
+    let repo = PackRepo::open_with_ca(&format!("h3://127.0.0.1:{port}"), Some(&ca)).unwrap();
+
+    let hashes: Vec<Digest> = chunks.iter().map(|chunk| digest(chunk)).collect();
+    let plan = block_on(repo.plan_fetch(&hashes)).unwrap();
+    assert_eq!(plan.objects.len(), 1, "one pack holds every chunk");
+    assert_eq!(plan.objects[0].ranges.len(), RANGE_CONCURRENCY);
+
+    let fetched = block_on(repo.fetch_plan(&plan)).unwrap();
+    for chunk in &chunks {
+        assert_eq!(fetched[&digest(chunk)], *chunk);
+    }
+
+    // The two measurements: `peak` is the whole batch only if the ranges were
+    // in flight together, and `connections` is one only if they shared the
+    // session — which is the multiplexing claim, not just parallelism.
+    assert_eq!(
+        counters.peak.load(Ordering::SeqCst),
+        RANGE_CONCURRENCY,
+        "the ranges were not in flight together"
+    );
+    assert_eq!(
+        counters.connections.load(Ordering::SeqCst),
+        1,
+        "the ranges did not share one QUIC connection"
     );
 }
 
