@@ -27,6 +27,9 @@ pub mod crypto;
 pub mod deploy;
 pub mod engine;
 pub mod hot_store;
+// Sprint 8.3 — the legacy v1 transport over a pack repository: the v1 sync
+// logic behind `RemoteTransport`, unchanged, with the bytes in packs.
+pub mod legacy;
 pub mod pack;
 // Sprint 8.3 — the "Express" fetch front: consistent-hashing regional pack
 // caches with read-through fills from the origin, served over the pack wire
@@ -44,6 +47,7 @@ pub use pack::{Pack, PackWriter, PackError, PACK_MAGIC};
 pub use pack_repo::{
     FetchPlan, Lookup, ObjectKind, PackInfo, PackRepo, PlannedObject, PlannedRange,
 };
+pub use legacy::LegacyAdapter;
 pub use regional::{ProxyStats, RegionalProxy, Ring};
 pub use serve::RegionalServer;
 pub use chunker::{chunk_payload, Chunk, ChunkerConfig};

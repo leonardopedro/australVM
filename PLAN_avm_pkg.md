@@ -1223,8 +1223,8 @@ Graft integration without breaking standalone CI:
   byte-range GETs — the client's cover reader with its HTTP/2 and HTTP/3
   range fetch, parallel range streaming over one HTTP/2 connection, the
   consistent-hashing regional cache proxy and its h2c listener (`avm-pkg
-  serve`) are shipped; HTTP/3 streaming, a TLS front and the legacy v1
-  adapter are not)*
+  serve`) and the legacy v1 transport over packs are shipped; HTTP/3
+  streaming, a TLS front and a v1 wire listener are not)*
   Return minimal pack-cover URIs + byte ranges for a client's causal
   delta (`have`/`want` over ref versions); stream ranges in parallel over
   HTTP/2 and HTTP/3; add a consistent-hashing regional cache proxy
@@ -1759,13 +1759,55 @@ own `get_range`/`get_object`. `cargo clippy -p avm-cas --all-targets
 --no-deps -- -D warnings` clean (`avm-cli` still carries pre-existing lints at
 `main.rs:329`/`:1055` — this change adds none of them).
 
+**The legacy v1 transport runs on packs (`avm-cas::legacy`).** Sprint 7.1 put
+the v1 transfer logic behind `StoreBackend`/`RemoteTransport` *so that* the
+backing could be substituted, and `LegacyAdapter` is that substitution for the
+remote side: it implements `RemoteTransport` over a `PackRepo`, so
+`has_chunk`, `missing_chunks`, `push_chunks`, `pull_chunks`, `push_manifest`,
+`fetch_manifest` and `pull_manifest` keep their v1 contracts with the bytes in
+packs. Writes are read/write-through in one direction — the adapter asks
+`lookup` which ids no pack holds, reads only those from the store, refuses a
+local chunk that does not hash to its id, and writes **one immutable L0 pack**
+per push (a pack is the repository's write unit, so N chunks are one object,
+not N). Reads go through `fetch_planned`, so each chunk is decoded from its
+planned range and re-hashed against the digest it was planned for, and a chunk
+no pack holds fails the call (`chunk <hex> is in no pack`) instead of
+shortening it — the same refusal the v1 client makes when a chunk vanishes
+between listing and fetch. Manifests keep the v1 fail-closed order:
+`put_manifest` accepts bytes only if they reproduce the identity they are
+addressed by, the derivation-index entry is written *after* the manifest so a
+half-finished push cannot advertise a derivation, `pull_manifest` persists
+only after the identity check, and `StoreBackend::put_manifest` still refuses
+a manifest whose chunks are absent. `pull_chunks` needs a plan-capable
+repository (`fs:` or an HTTP endpoint); `push_*` works on every backend,
+`s3:` included.
+
+What it is not: a **v1 wire listener**. An old client process still speaks the
+REST protocol to a server; this is the transport seam, so the sync logic runs
+unmodified on packs in-process, and a network front for legacy clients is the
+remaining step (see below).
+
+Measured 2026-11-28: `cargo test -p avm-cas` **94 passed, 0 failed, 5 ignored**
+(was 91; three tests in `tests/pack_legacy.rs`). A two-chunk cell pushed into
+an `fs:` repository is exactly **one** `.pack` with **no `chunks/`
+directory**; pushing the same ids again travels nothing and writes nothing
+(the packs are the index); a **fresh** `ChunkStore` pulls both chunks and the
+manifest back through the plan, with the values, the chunk list and the
+`drv_hash` equal and `lookup_derivations` answering the manifest id; the
+probes agree with the packs before and after a push; and a chunk no pack holds
+fails the pull (as does an absent manifest, with `NotFound`).
+`cargo clippy -p avm-cas --all-targets --no-deps -- -D warnings` clean.
+
 Still open in 8.3, and why: **HTTP/3 range streaming** is not multiplexed —
 `h3_send` opens a QUIC connection per request, so the H3 path stays at one
 lane and only HTTP/2 is claimed as parallel. The listener speaks **h2c only**:
 an `https:` front (TLS termination in front of the daemon) is not part of it,
 so a client reaches the ring over `http2:`/`h2c:` and a TLS front needs
-the usual reverse proxy. The **legacy v1 read/write-through adapter** is not
-written. Nothing here reports those as delivered.
+the usual reverse proxy. The **v1 wire listener** is not written: legacy
+clients can be served only after a server speaks the v1 REST protocol (HTTP/1.1
+or h2c with prior knowledge) from a pack repository, which the adapter above
+does not provide, and `avm-uploadd`'s staging seam is in `../graft`, not here.
+Nothing here reports those as delivered.
 
 ## §9.2 Sprint 6 execution record (2026-11-27)
 
