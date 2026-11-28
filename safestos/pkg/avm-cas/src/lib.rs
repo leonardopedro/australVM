@@ -25,6 +25,7 @@ pub mod deploy;
 pub mod engine;
 pub mod hot_store;
 pub mod pack;
+pub mod sigv4;
 pub mod pack_repo;
 pub mod remote;
 

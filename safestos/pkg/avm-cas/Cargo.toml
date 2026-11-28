@@ -39,6 +39,9 @@ rustls.workspace = true
 rustls-pemfile.workspace = true
 url.workspace = true
 webpki-roots.workspace = true
+# Sprint 8.1 — `s3:` pack repositories sign every object request with SigV4.
+hmac.workspace = true
+sha2.workspace = true
 
 [dev-dependencies]
 # Test fixtures only: library code no longer touches the filesystem for

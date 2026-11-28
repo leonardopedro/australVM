@@ -47,6 +47,14 @@ const HEADER_LEN: usize = PACK_MAGIC.len() + 4;
 const RECORD_HEADER_LEN: usize = 4 + 1;
 const INDEX_ENTRY_LEN: usize = 32 + 8 + 4 + 1;
 const TRAILER_LEN: usize = 8 + 4 + 32 + 64 + 1;
+
+/// Bytes in a pack trailer (`u64 index_offset, u32 index_len, coverage[32],
+/// sig[64], sig_flag`). A remote reader fetches exactly these last bytes to
+/// locate the index (`avm-cas::pack_repo`'s `s3:` backend).
+pub const PACK_TRAILER_LEN: usize = TRAILER_LEN;
+/// Bytes per sorted-index entry (`hash[32], u64 offset, u32 stored_len,
+/// u8 codec`), so a range reader can size the index region from `index_len`.
+pub const PACK_INDEX_ENTRY_LEN: usize = INDEX_ENTRY_LEN;
 const SIG_LEN: usize = 64;
 /// Bytes covered by the signature: everything before `sig` and `sig_flag`.
 const SIGNED_LEN_FROM_END: usize = SIG_LEN + 1;

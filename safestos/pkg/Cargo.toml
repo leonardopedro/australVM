@@ -52,6 +52,10 @@ bytes = "1"
 futures = "0.3"
 http = "1"
 url = "2"
+# Sprint 8.1 — AWS Signature Version 4 for the `s3:` pack repository:
+# HMAC-SHA256 and SHA-256, the two primitives the signature is built from.
+hmac = "0.12"
+sha2 = "0.10"
 # Sprint 7.3 test only: a self-signed certificate so `--ca-file` and the
 # HTTPS path are exercised against a real TLS handshake, no egress.
 rcgen = "0.14"

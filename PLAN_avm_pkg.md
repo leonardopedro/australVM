@@ -1321,9 +1321,9 @@ unsigned, file naming, arbitrary bytes).
 routes `fs:<dir>`, `http://`, `https://`, `http2:`/`h2c:` (cleartext prior
 knowledge), and `quic:`/`h3:`/`https+quic:` (HTTP/3 over QUIC), with
 `--ca-file` adding a PEM CA for HTTPS/QUIC and `--token` sending
-`Authorization: Bearer` (the token never enters the URL). `s3:` is recognised
-and **refused as a named gap**: SigV4 object writes are not compiled into
-this workspace, and the error says so rather than downgrading quietly. The
+`Authorization: Bearer` (the token never enters the URL). `s3:` was a named
+gap at 7.3 and is implemented in §9.4 (SigV4 object PUT/GET + range index
+reads). The
 wire adds `GET/PUT/HEAD /packs/<hex>`, `GET /packs`, `POST /packs/lookup`
 (which packs cover a chunk set, which chunks none does), and
 `GET/PUT /derivations/<hex>` + `POST /derivations/lookup`; manifests and

@@ -7,7 +7,8 @@
 //! self-signed certificate passed as `--ca-file`, which is the only way to
 //! show the CA argument is load-bearing rather than decorative. No egress.
 
-use std::collections::HashMap;
+mod support;
+
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::sync::{Arc, Mutex};
@@ -16,15 +17,7 @@ use avm_cas::engine::{hex, Digest, Manifest};
 use avm_cas::pack::{Pack, PackWriter};
 use avm_cas::pack_repo::PackRepo;
 use avm_cas::remote::block_on;
-
-#[derive(Default)]
-struct Mock {
-    packs: HashMap<String, Vec<u8>>,
-    manifests: HashMap<String, Vec<u8>>,
-    derivations: HashMap<String, String>,
-    /// `Authorization` header value per request, in arrival order.
-    auth: Vec<String>,
-}
+use support::Mock;
 
 type WireRequest = (String, String, Vec<(String, String)>, Vec<u8>);
 
@@ -65,107 +58,6 @@ fn read_request(io: &mut impl Read) -> Option<WireRequest> {
     Some((method, path, headers, body))
 }
 
-fn handle(
-    state: &mut Mock,
-    method: &str,
-    path: &str,
-    body: &[u8],
-) -> (u16, Vec<u8>) {
-    let path = path.trim_start_matches('/');
-    let mut parts = path.split('/');
-    let kind = parts.next().unwrap_or_default();
-    let id = parts.next().unwrap_or_default();
-    match (method, kind, id) {
-        ("PUT", "packs", id) => match Pack::open(body) {
-            // The name is the digest of the bytes, so storing is a no-op for
-            // an id already present (immutable) and a mismatch is refused.
-            Ok(pack) if hex(&pack.id()) == id => {
-                state.packs.insert(id.to_string(), body.to_vec());
-                (201, b"stored\n".to_vec())
-            }
-            _ => (409, b"bad pack\n".to_vec()),
-        },
-        ("GET", "packs", id) if !id.is_empty() => match state.packs.get(id) {
-            Some(bytes) => (200, bytes.clone()),
-            None => (404, b"not found\n".to_vec()),
-        },
-        ("GET", "packs", "") => {
-            let packs: Vec<serde_json::Value> = state
-                .packs
-                .iter()
-                .filter_map(|(id, bytes)| {
-                    let pack = Pack::open(bytes).ok()?;
-                    Some(serde_json::json!({ "id": id, "chunks": pack.len() }))
-                })
-                .collect();
-            (
-                200,
-                serde_json::to_vec(&serde_json::json!({ "packs": packs })).unwrap(),
-            )
-        }
-        ("POST", "packs", "lookup") => {
-            let value: serde_json::Value = serde_json::from_slice(body).unwrap();
-            let wanted: Vec<String> = value["hashes"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|v| v.as_str().unwrap().to_string())
-                .collect();
-            let mut covered = std::collections::HashSet::new();
-            let mut packs = std::collections::BTreeSet::new();
-            for (id, bytes) in &state.packs {
-                let Ok(pack) = Pack::open(bytes) else { continue };
-                for hash in pack.hashes() {
-                    let hash = hex(&hash);
-                    if wanted.contains(&hash) {
-                        covered.insert(hash);
-                        packs.insert(id.clone());
-                    }
-                }
-            }
-            let missing: Vec<&String> = wanted.iter().filter(|h| !covered.contains(*h)).collect();
-            (
-                200,
-                serde_json::to_vec(&serde_json::json!({ "missing": missing, "packs": packs }))
-                    .unwrap(),
-            )
-        }
-        ("PUT", "manifests", id) => {
-            state.manifests.insert(id.to_string(), body.to_vec());
-            (201, b"stored\n".to_vec())
-        }
-        ("GET", "manifests", id) => match state.manifests.get(id) {
-            Some(bytes) => (200, bytes.clone()),
-            None => (404, b"not found\n".to_vec()),
-        },
-        ("PUT", "derivations", id) => {
-            state
-                .derivations
-                .insert(id.to_string(), String::from_utf8_lossy(body).to_string());
-            (201, b"stored\n".to_vec())
-        }
-        ("POST", "derivations", "lookup") => {
-            let value: serde_json::Value = serde_json::from_slice(body).unwrap();
-            let mut manifests = serde_json::Map::new();
-            for drv in value["derivations"].as_array().unwrap() {
-                let drv = drv.as_str().unwrap();
-                let entry = state
-                    .derivations
-                    .get(drv)
-                    .map_or(serde_json::Value::Null, |id| {
-                        serde_json::Value::String(id.clone())
-                    });
-                manifests.insert(drv.to_string(), entry);
-            }
-            (
-                200,
-                serde_json::to_vec(&serde_json::json!({ "manifests": manifests })).unwrap(),
-            )
-        }
-        _ => (404, b"not found\n".to_vec()),
-    }
-}
-
 fn serve(io: &mut (impl Read + Write), state: &Arc<Mutex<Mock>>) -> bool {
     let Some((method, path, headers, body)) = read_request(io) else {
         return false;
@@ -179,7 +71,7 @@ fn serve(io: &mut (impl Read + Write), state: &Arc<Mutex<Mock>>) -> bool {
                 .map(|(_, value)| value.clone())
                 .unwrap_or_default(),
         );
-        handle(&mut state, &method, &path, &body)
+        support::handle(&mut state, &method, &path, &body)
     };
     let head = format!(
         "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
