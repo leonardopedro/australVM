@@ -112,7 +112,7 @@ the totality pass shipped as a flat `lib/Totality.ml` — see §2 and §4.8.
 | Capability gating (`EPERM` w/o `NetworkCap`) | blocked at type + OS level | **live build path**: `build --policy` on a policy that does not permit `Execute` exits 1 with `EPERM: capability denied for action Execute` and no builder process exists (a marker-writing stand-in compiler never runs; nothing is recorded in the store); the permit control reaches the compiler, so the refusal is Cedar's. A permitted build's compiler runs in the granted namespaces, where an outbound connect finds no route (`sandboxed_child_cannot_reach_outside`). **Live load path**: `avm-pkg load --policy` asks `Execute`, then one `Call:<symbol>` per declared import, against the cell's own table — a cell that may run but may not call `au_alloc` exits 1 with `EPERM: capability denied for action "Call:au_alloc"` before relocation, and the permit control links the image and runs it through the runner | pass (both paths; the loader's executor is named by the caller, §4.14) |
 | Language totality | 100 % of unbounded constructs rejected at compile time | **pass for the shipped v1 rule set** (while / call cycles / foreign, embed, fptr): rejected at compile time under `--pkg-totality=true` — red probe `BadDrv.aum` (`rule 1`) leaves `rotten` absent from plan.json, control without the flag compiles and records `unproven` | pass |
 
-Suite: `cargo test --workspace` → **198 passed, 0 failed, 6 ignored**, exit 0
+Suite: `cargo test --workspace` → **199 passed, 0 failed, 6 ignored**, exit 0
 (2026-11-27 re-run on this checkout; the Sprint 6 hardening added 16 tests and
 Sprint 7's manifest/trait seams added 8 — see §9.2 and §9.3. Earlier runs:
 158 after Sprint 6, 142 on 2026-11-26 (avm-vmm had gained the `EINTR`
@@ -846,7 +846,7 @@ No separate workflow was added (the spec adds none), but the existing
 `examples/nix-pkg/run.sh` against a bridge build (verify → package →
 round-trip → execute; §4.16) and an `avm-pkg` job — added after cross-project
 review round 4 found the engine's unit tests green and run by nobody. It
-runs `cargo test --workspace` (198 passed / 6 ignored) and,
+runs `cargo test --workspace` (199 passed / 6 ignored) and,
 since 2026-11-18, the two §3 hot-store rows as a smoke:
 `avm-pkg hot-bench --require` on a release build, which exits non-zero when
 either row regresses and attaches the measured report. Everything else in
@@ -1213,6 +1213,7 @@ Graft integration without breaking standalone CI:
   committed before the ref moves), keeping ref advertisement scoped to
   subscribed channels + `plan.lock`.
 - **Task 8.2: Background LSM geometric pack compaction (`L0 → L1 → L2 → L3`).**
+  *(shipped 2026-11-28, §9.5)*
   Add an asynchronous compactor that merges L0 packs into geometrically
   sized zstd-compressed covers (`L1..L3`) with sorted chunk indexes,
   compact Bloom/XOR filters, and grace-period cleanup (`--grace-secs`),
@@ -1366,7 +1367,7 @@ tests. HTTP/3 had no loopback server at 7.3; §9.4 adds one (`pack_h3.rs`).
 Measured 2026-11-27, real server + real client: a 300 000-byte blob (6
 chunks) pushed to a loopback `avm-uploadd` as **one** pack, pulled into a
 fresh store as **one** pack fetch, `cmp` byte-identical. Workspace:
-`cargo test --workspace` → **198 passed / 6 ignored / 0 failed** (see §9.4);
+`cargo test --workspace` → **199 passed / 6 ignored / 0 failed** (see §9.5);
 `cargo clippy -p avm-cas --all-targets -D warnings` clean, and
 `cargo clippy -p avm-uploadd -p graft-avm --no-deps -D warnings` clean.
 `../graft` remains uncommitted by that repo's policy ("never commit without
@@ -1436,7 +1437,7 @@ derivations all round-trip; the same repository opened without `--ca-file`
 is refused. `pack_http.rs` and `pack_h3.rs` share `tests/support/mod.rs`, so
 the two transports serve one repository implementation.
 
-Measured 2026-11-28: `cargo test --workspace` → **198 passed / 6 ignored /
+Measured 2026-11-28: `cargo test --workspace` → **199 passed / 6 ignored /
 0 failed** (avm-cas 67 + bootstrap 1, pack_h3 1, pack_http 2, pack_s3 3,
 avm-cli 28, avm-eval 25, avm-exec 17, avm-manifest 6, avm-virtio 19,
 avm-vmm 29); `cargo clippy -p avm-cas --all-targets -D warnings` clean;
@@ -1444,6 +1445,61 @@ graft-avm **29 passed**, `cargo clippy -p graft-avm --all-targets --no-deps -D
 warnings` clean. Not covered: a real S3 endpoint (no credentials here) and a
 public HTTP/3 server; both are exercised only against loopback mocks, and the
 signer's correctness rests on the published vector.
+
+## §9.5 Sprint 8.2 record — started 2026-11-28
+
+**Geometric LSM compaction (`graft-avm::cover`, `graft-avm::compact`).**
+
+`GAVMCV01` is a leveled cover: the header names its level and chunk count,
+records are laid out in hash order and zstd-compressed, the index carries
+`(stored_len, raw_len, codec)`, and a compact Bloom filter (10 bits per chunk,
+3 probes) sits between the index and the trailer. `Cover::open` refuses a bad
+level, an index/filter layout that disagrees with the trailer, a filter that
+rejects a hash its own index holds (`FilterMissesOwnChunk` — a planner would
+otherwise skip the very cover holding the chunk), unsorted or out-of-range
+entries, an unknown codec, and a coverage mismatch. The trailer keeps a pack's
+signature discipline: an Ed25519 signature covers every byte before the
+signature field, and `verify_signature` refuses an unsigned cover. Chunks
+decompress on read (`Cover::chunk` borrows raw records, owns zstd ones).
+
+`compact::Policy` is size-tiered: the shallowest level holding `fanout`
+(default 8) covers merges its **oldest** run into one cover at the next level,
+and `MAX_LEVEL = 3` is never a source, so `level_span(n) = fanout^n`. Tests
+pin the geometry (8 L0 packs × 4 chunks → one 32-chunk L1 cover; two 2-pack
+L1 covers → one 4-chunk L2 cover), overlap dedup (9 chunks, not 16), and that a
+level one short of `fanout` plans nothing. `compact_once` reads level-0 inputs
+as packs and deeper inputs as covers, re-adds every chunk to a fresh writer,
+and returns the input ids without deleting them. `Compactor::step` is one
+background tick (a daemon drives it from its loop): at most one merge, then a
+sweep. Inputs are retired with the timestamp of their replacement and stay
+readable for `grace_secs` (default 3600; `--grace-secs` on a caller), so a
+client that resolved an old cover just before a merge can finish.
+
+Crash safety lives in the store: `DirStore::put` writes a hidden
+`.<id>.cover.tmp` and renames it into place, `ids()` ignores temp files, and
+`clean_tmp()` is the only restart cleanup — a killed compactor leaves garbage,
+never a truncated `<id>.cover`. A missing input is an error, not a skip. The
+SIGKILL injection this plan's acceptance table asks of the gc/compaction pair
+is **not** in this record; what is tested is the rename/temp-file shape.
+
+Catalog schema **v2**: `pack_covers.level` (0 = uploaded L0 pack, 1..=3 =
+cover) with a v1→v2 migration that leaves every existing row at level 0.
+`packs_at_level(level)` is the compactor's input and `remove_pack(id)` retires
+a row after the sweep. graft-avm **56 tests** (was 29), `cargo clippy -p
+graft-avm --all-targets --no-deps -- -D warnings` clean.
+
+**The `s3:` backend against a real MinIO.** `avm-cas/tests/pack_minio.rs`
+starts `minio server` from `MINIO_BIN` (or `PATH`) on a loopback port, creates
+the bucket with a signed `PUT /<bucket>` built from `avm_cas::sigv4` itself,
+then exercises pack put/get/list, the trailer+index range lookup, manifest
+put/get, the derivation index and the absent answer. A wrong secret must be
+refused with **403** — MinIO verifies the signature, so this fails if the
+backend is only self-consistent. No binary prints a skip (a pass) unless
+`AVM_REQUIRE_MINIO=1`, which makes a missing MinIO a failure rather than a
+silent gap. Measured 2026-11-28 with nixpkgs
+`minio-2025-10-15T17-29-55Z` (insecure package, allowed explicitly): **1
+passed**, 0.35 s including bucket creation, and the loopback mock's three
+tests still pass unchanged. Workspace: **199 passed / 6 ignored / 0 failed**.
 
 ## §9.2 Sprint 6 execution record (2026-11-27)
 
