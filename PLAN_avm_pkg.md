@@ -1223,8 +1223,9 @@ Graft integration without breaking standalone CI:
   byte-range GETs — the client's cover reader with its HTTP/2 and HTTP/3
   range fetch, parallel range streaming over one HTTP/2 connection, the
   consistent-hashing regional cache proxy and its h2c listener (`avm-pkg
-  serve`) and the legacy v1 transport over packs are shipped; a TLS front
-  and a v1 wire listener are not)*
+  serve`) and the legacy v1 transport and its HTTP/1.1 wire front
+  (`--legacy-listen`) are shipped; a TLS front and front authentication
+  are not)*
   Return minimal pack-cover URIs + byte ranges for a client's causal
   delta (`have`/`want` over ref versions); stream ranges in parallel over
   HTTP/2 and HTTP/3; add a consistent-hashing regional cache proxy
@@ -1830,14 +1831,72 @@ restored the test passes. `cargo test -p avm-cas` **95 passed, 0 failed, 5
 ignored** (was 94); `cargo clippy -p avm-cas --all-targets --no-deps --
 -D warnings` clean.
 
-Still open in 8.3, and why: the listener speaks **h2c only**:
-an `https:` front (TLS termination in front of the daemon) is not part of it,
-so a client reaches the ring over `http2:`/`h2c:` and a TLS front needs
-the usual reverse proxy. The **v1 wire listener** is not written: legacy
-clients can be served only after a server speaks the v1 REST protocol (HTTP/1.1
-or h2c with prior knowledge) from a pack repository, which the adapter above
-does not provide, and `avm-uploadd`'s staging seam is in `../graft`, not here.
-Nothing here reports those as delivered.
+**The v1 wire front: `LegacyServer`, on the same proxy
+(`--legacy-listen`).** The transport above moves bytes for code that calls
+`RemoteTransport` in process; a client *binary* from before the pack protocol
+still speaks the v1 REST protocol over the network, so `LegacyServer` answers
+that protocol from the *same* `RegionalProxy`. It listens on **HTTP/1.1**
+because that is what `Remote` and every older client speak (`reqwest` without
+prior knowledge), so the workspace gained `hyper`/`hyper-util`/`http-body-util`
+— all three were already in the lock as reqwest's own dependencies, no new
+transitive graph.
+
+The two directions are the ones the acceptance row names:
+
+* **Read-through.** `GET /chunks/<hex>` plans against the origin and reads the
+  range through the regions, exactly as a `http2:` client of `RegionalServer`
+  does, so the first pull fills the owner and the next one is a region hit.
+  `HEAD`/`POST /chunks/missing` answer from `lookup` (plus the spool, below);
+  manifests and derivations are the origin's, since regions cache pack bytes
+  only.
+* **Write-through.** `PUT /chunks/<hex>` decodes a `Content-Encoding: zstd`
+  body the way the v1 client sends it (raw bodies are legal too) and refuses a
+  body that does not hash to its id with `409` before anything is stored. The
+  chunk is then **spooled**: the v1 protocol has no batch write, and one pack
+  per chunk would make every small chunk an object, so spooled chunks become
+  **one immutable pack** at `FLUSH_CHUNKS` (64) / `FLUSH_BYTES` (8 MiB) or —
+  the load-bearing one — *before a manifest PUT is accepted*, which is the
+  point at which a v1 push is complete. A manifest therefore can only land
+  naming chunks the origin holds. A failed flush puts the chunks back in the
+  spool (the `201`s already sent describe bytes the front owes, so a retried
+  push must find them spooled, not acknowledged twice), a repeated PUT of a
+  chunk already in a pack is a `201` no-op, and `POST /chunks/missing` counts
+  the spool so a second push travels nothing. The window this leaves: a push
+  that stops before its manifest can leave spooled chunks behind, and a
+  restart drops them — the client's missing-only retry then re-sends them.
+
+`avm-pkg serve` grew `--legacy-listen HOST:PORT`, so one process fronts both
+protocols: plan/range over h2c on `--listen`, the v1 REST protocol on
+HTTP/1.1 on `--legacy-listen`, both over the same ring and origin.
+
+Measured 2026-11-28: `cargo test -p avm-cas` **98 passed, 0 failed, 5 ignored**
+(was 95; three tests in `tests/pack_v1.rs` driven by the real `Remote` v1
+client over plain HTTP/1.1, against three `fs:` regions and an `fs:` origin).
+A three-chunk cell pushed through the front is spooled (the origin still holds
+no pack) and can be **pulled from the spool** before it is flushed; pushing
+the manifest flushes it into **exactly one** `.pack`; a fresh store then pulls
+all three chunks through the ring with `(hits, misses, fills) == (2, 1, 1)`
+(one miss filled the owner, the next two were region hits) and only the ring's
+owner region holds the pack; `pull_manifest`, `derivation_manifest` and
+`lookup_derivations` all answer from the origin. A chunk body that does not
+hash to its id is `409` and is not stored, and an unknown v1 route is `404`
+rather than a silent success. `cargo clippy -p avm-cas --all-targets
+--no-deps -- -D warnings` clean. As a CLI smoke (not committed): `avm-pkg
+push --remote http://127.0.0.1:…` of a 200,000-byte, five-chunk cell wrote
+**one** pack to the origin and left both regions cold; `avm-pkg pull --remote
+http://…` into an empty store fetched all five and reproduced the file
+byte-for-byte, leaving the pack in exactly the region the ring names.
+
+Still open in 8.3, and why: the **h2c listener** speaks h2c only — an
+`https:` front (TLS termination in front of the daemon) is not part of it, so
+a client reaches the ring over `http2:`/`h2c:` and a TLS front needs the usual
+reverse proxy in front. Neither front **authenticates incoming requests**: a
+client may send a bearer token, but no front checks it (regions and origin are
+reached with whatever credential their locator carries), so an exposed front
+needs a network-level boundary; the manifest and capability seams are
+elsewhere in the plan and are not part of these listeners.
+`avm-uploadd`'s staging seam is in `../graft`, not here. Nothing here reports
+those as delivered.
 
 ## §9.2 Sprint 6 execution record (2026-11-27)
 

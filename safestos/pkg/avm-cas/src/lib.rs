@@ -47,7 +47,7 @@ pub use pack::{Pack, PackWriter, PackError, PACK_MAGIC};
 pub use pack_repo::{
     FetchPlan, Lookup, ObjectKind, PackInfo, PackRepo, PlannedObject, PlannedRange,
 };
-pub use legacy::LegacyAdapter;
+pub use legacy::{LegacyAdapter, LegacyServer};
 pub use regional::{ProxyStats, RegionalProxy, Ring};
 pub use serve::RegionalServer;
 pub use chunker::{chunk_payload, Chunk, ChunkerConfig};

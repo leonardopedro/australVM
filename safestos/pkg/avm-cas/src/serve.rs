@@ -42,14 +42,17 @@ use crate::regional::RegionalProxy;
 use crate::CasError;
 
 /// One wire answer: status, headers and body, transport-free.
-struct Reply {
-    status: u16,
-    headers: Vec<(&'static str, String)>,
-    body: Vec<u8>,
+///
+/// Shared with the v1 front in [`crate::legacy`], which writes the same answer
+/// over HTTP/1.1 — one reply shape, two transports.
+pub(crate) struct Reply {
+    pub(crate) status: u16,
+    pub(crate) headers: Vec<(&'static str, String)>,
+    pub(crate) body: Vec<u8>,
 }
 
 impl Reply {
-    fn json(status: u16, value: serde_json::Value) -> Reply {
+    pub(crate) fn json(status: u16, value: serde_json::Value) -> Reply {
         Reply {
             status,
             headers: vec![("content-type", "application/json".to_string())],
@@ -57,7 +60,7 @@ impl Reply {
         }
     }
 
-    fn text(status: u16, text: impl Into<String>) -> Reply {
+    pub(crate) fn text(status: u16, text: impl Into<String>) -> Reply {
         let mut body = text.into();
         if !body.ends_with('\n') {
             body.push('\n');
@@ -66,6 +69,15 @@ impl Reply {
             status,
             headers: vec![("content-type", "text/plain".to_string())],
             body: body.into_bytes(),
+        }
+    }
+
+    /// A body the client consumes as bytes (a chunk, a manifest), not JSON.
+    pub(crate) fn binary(status: u16, body: Vec<u8>) -> Reply {
+        Reply {
+            status,
+            headers: vec![("content-type", "application/octet-stream".to_string())],
+            body,
         }
     }
 
@@ -368,8 +380,9 @@ fn single_range(header: &str) -> Option<(u64, u64)> {
     Some((first, last))
 }
 
-/// The `hashes` array a `POST /packs/{plan,lookup}` carries.
-fn asked_hashes(body: &[u8]) -> Result<Vec<Digest>, String> {
+/// The `hashes` array a `POST /packs/{plan,lookup}` carries (the v1 front's
+/// `POST /chunks/missing` carries the same shape).
+pub(crate) fn asked_hashes(body: &[u8]) -> Result<Vec<Digest>, String> {
     let value: serde_json::Value = serde_json::from_slice(body)
         .map_err(|error| format!("request body is not JSON: {error}"))?;
     let hashes = value

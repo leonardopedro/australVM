@@ -23,7 +23,7 @@ use avm_cas::pack::{Pack, PackWriter};
 use avm_cas::pack_repo::PackRepo;
 use avm_cas::regional::RegionalProxy;
 use avm_cas::remote::{block_on, Remote};
-use avm_cas::RegionalServer;
+use avm_cas::{LegacyServer, RegionalServer};
 use avm_cas::{ChunkStore, Digest, Manifest, StoreBackend};
 use avm_eval::{ClosureIndex, Derivation, DerivationId, MemoTable, Plan, PlanLock, Presence};
 use avm_exec::{build_cell, parse_avce, BuildCell, Runner};
@@ -138,15 +138,20 @@ COMMANDS (implemented over the real subsystems):
                                fetch only the packs (or chunks) the store
                                lacks, then the manifest (fail-closed order)
   serve --origin LOCATOR --region NAME=LOCATOR [--region NAME=LOCATOR]...
-        [--listen HOST:PORT] [--ca-file PEM]
+        [--listen HOST:PORT] [--legacy-listen HOST:PORT] [--ca-file PEM]
                                answer the pack wire protocol over h2c from a
                                consistent-hashing ring of regional caches: a
                                client's `http2://` plan and `Range` fetches
                                are served by the owning region, and a cold
                                owner is filled from the origin. Read-only: a
                                PUT is refused, pushes go to the origin.
-                               Prints the bound address, then serves until
-                               interrupted.
+                               --legacy-listen also answers the v1 REST
+                               protocol over HTTP/1.1 on that port, so a
+                               client binary from before the pack protocol
+                               reads through the ring and writes (chunks,
+                               manifests, derivations) through to the
+                               origin. Prints each bound address, then
+                               serves until interrupted.
   deploy <manifest-hex> --remote LOCATOR --root DIR [--ca-file PEM]
                                materialize the manifest's immutable packs
                                under DIR and atomically switch DIR/current
@@ -312,6 +317,7 @@ const VALUE_FLAGS: &[&str] = &[
     "--ca-file",
     "--root",
     "--listen",
+    "--legacy-listen",
     "--origin",
     "--region",
     "--pack-key",
@@ -1768,6 +1774,15 @@ fn cmd_serve(_ctx: &Ctx, args: &[String]) -> Result<String, String> {
         "avm-pkg: serving packs on http://{addr} (origin: {origin_spec}; regions: {})",
         names.join(", ")
     );
+    if let Some(v1_listen) = flag(args, "--legacy-listen") {
+        let (v1, v1_addr) = LegacyServer::bind(v1_listen, proxy.clone()).map_err(|e| e.to_string())?;
+        eprintln!("avm-pkg: serving the v1 protocol on http://{v1_addr}");
+        std::thread::spawn(move || {
+            if let Err(error) = block_on(v1.serve()) {
+                eprintln!("avm-pkg: v1 front stopped: {error}");
+            }
+        });
+    }
     block_on(server.serve()).map_err(|e| format!("serve {addr}: {e}"))?;
     Ok(String::new())
 }

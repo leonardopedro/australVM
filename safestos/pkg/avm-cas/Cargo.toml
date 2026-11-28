@@ -42,6 +42,11 @@ webpki-roots.workspace = true
 # Sprint 8.3 — `serve.rs`: the pack wire protocol over h2c, so a regional
 # cache answers a client's plan and range fetches through the ring.
 h2.workspace = true
+# Sprint 8.3 — `legacy.rs`: the same ring answering the v1 REST protocol over
+# HTTP/1.1, so a client that still speaks v1 reads and writes through it.
+hyper.workspace = true
+hyper-util.workspace = true
+http-body-util.workspace = true
 # Sprint 8.1 — `s3:` pack repositories sign every object request with SigV4.
 hmac.workspace = true
 sha2.workspace = true

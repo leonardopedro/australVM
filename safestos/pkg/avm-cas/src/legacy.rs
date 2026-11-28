@@ -34,20 +34,64 @@
 //!   derivation-index entry *after* the manifest lands, so a half-finished
 //!   push cannot advertise a derivation whose manifest is missing.
 //!
-//! What this is **not**: a v1 wire listener. An old client still speaks the
-//! REST protocol to [`crate::remote::Remote`]'s server side; this adapter is
-//! the *transport* half of the seam, so the sync logic is unchanged while the
-//! bytes live in packs. `pull_chunks` needs a repository that can answer a
-//! plan (`fs:` or an HTTP endpoint); `push_*` works on every backend,
-//! `s3:` included.
+//! `pull_chunks` needs a repository that can answer a plan (`fs:` or an HTTP
+//! endpoint); `push_*` works on every backend, `s3:` included.
+//!
+//! # The wire half: `LegacyServer`
+//!
+//! The adapter above moves bytes for code that calls [`RemoteTransport`] in
+//! process. An *old client process* still speaks the REST protocol over the
+//! network, so [`LegacyServer`] is the same ring answering that protocol over
+//! HTTP/1.1 (which is what [`crate::remote::Remote`] and every older avm-pkg
+//! speaks):
+//!
+//! ```text
+//! HEAD/PUT/GET /chunks/<hex>        read-through: plan + Range through the ring
+//! POST /chunks/missing              (a miss fills the owning region)
+//! HEAD/PUT/GET /manifests/<hex>     write-through: the origin, which holds
+//! PUT/GET /derivations/<hex>        every manifest and index entry
+//! POST /derivations/lookup
+//! ```
+//!
+//! Reads are read-through: a chunk GET plans against the origin and reads the
+//! range through the regions, so the first pull fills the owner and the next
+//! one is a region hit — exactly what a `http2:` client of
+//! [`crate::serve::RegionalServer`] gets. Writes are write-through to the
+//! origin, because a region is a cache of what the origin holds: chunk PUTs
+//! are **spooled** (the v1 protocol has no batch write, and one pack per chunk
+//! would make every four-byte chunk an object) and written as one immutable
+//! pack when the spool reaches [`FLUSH_CHUNKS`]/[`FLUSH_BYTES`] or when a
+//! manifest is pushed — which is the moment a v1 push becomes complete, so an
+//! acknowledged push cannot lose the chunks its manifest names. A push that
+//! stops before its manifest may leave spooled chunks behind; the client's
+//! missing-only retry finds them spooled (they are not reported missing) or
+//! re-sends them after a restart, and a repeated PUT of a chunk already in a
+//! pack is a `201` no-op.
 
 use std::collections::HashSet;
+use std::net::{SocketAddr, TcpListener};
+use std::sync::{Arc, Mutex};
+
+use bytes::Bytes;
+use http::{Request, Response, StatusCode};
+use http_body_util::{BodyExt, Full};
+use hyper::body::Incoming;
+use hyper::server::conn::http1;
+use hyper::service::service_fn;
+use hyper_util::rt::TokioIo;
 
 use crate::backend::{RemoteTransport, StoreBackend};
-use crate::engine::{hex, Digest, Manifest};
+use crate::engine::{hex, unhex, Digest, Manifest};
 use crate::pack::PackWriter;
 use crate::pack_repo::PackRepo;
+use crate::regional::RegionalProxy;
+use crate::serve::{asked_hashes, Reply};
 use crate::CasError;
+
+/// Chunks a v1 push may spool before they are written to a pack.
+const FLUSH_CHUNKS: usize = 64;
+/// The same bound in bytes, so a few large chunks do not wait for 64.
+const FLUSH_BYTES: usize = 8 * 1024 * 1024;
 
 /// The legacy v1 sync paths, reading and writing through a pack repository.
 pub struct LegacyAdapter {
@@ -190,4 +234,395 @@ impl RemoteTransport for LegacyAdapter {
         store.put_manifest(&manifest)?;
         Ok(())
     }
+}
+
+// ---------------------------------------------------------------------------
+// The wire front: the v1 REST protocol over HTTP/1.1, answered by the ring.
+// ---------------------------------------------------------------------------
+
+/// The v1 REST protocol served from a [`RegionalProxy`].
+///
+/// `bind` takes the proxy rather than a repository: reads must go through the
+/// ring (that is what makes a repeated pull a region hit), and writes go to
+/// the proxy's origin, the one repository every region is a cache of.
+pub struct LegacyServer {
+    listener: TcpListener,
+    front: Arc<LegacyFront>,
+}
+
+struct LegacyFront {
+    proxy: Arc<RegionalProxy>,
+    /// Chunks acknowledged by `PUT /chunks/<hex>` and not yet in a pack.
+    pending: Mutex<Pending>,
+}
+
+/// The spool between a chunk PUT and the pack it lands in.
+///
+/// The v1 protocol writes one chunk per request, so without a spool a push
+/// would be one pack per chunk. `ids` is the spool's own index: a chunk
+/// already spooled is a repeated PUT (`201`, no-op), and the missing-chunk
+/// probe must not report it as absent while it is here.
+#[derive(Default)]
+struct Pending {
+    chunks: Vec<(Digest, Vec<u8>)>,
+    bytes: usize,
+}
+
+impl Pending {
+    fn holds(&self, id: &Digest) -> bool {
+        self.chunks.iter().any(|(held, _)| held == id)
+    }
+
+    fn get(&self, id: &Digest) -> Option<&[u8]> {
+        self.chunks
+            .iter()
+            .find(|(held, _)| held == id)
+            .map(|(_, raw)| raw.as_slice())
+    }
+}
+
+impl LegacyServer {
+    /// Binds `listen` (a `host:port`; port `0` picks one) and returns the
+    /// server with the address it actually bound.
+    pub fn bind(
+        listen: &str,
+        proxy: Arc<RegionalProxy>,
+    ) -> Result<(LegacyServer, SocketAddr), CasError> {
+        let addr: SocketAddr = listen
+            .parse()
+            .map_err(|e| CasError::Remote(format!("listen address `{listen}`: {e}")))?;
+        let listener = TcpListener::bind(addr)?;
+        // `serve` hands the socket to tokio, which needs it non-blocking.
+        listener.set_nonblocking(true)?;
+        let local = listener.local_addr()?;
+        Ok((
+            LegacyServer {
+                listener,
+                front: Arc::new(LegacyFront {
+                    proxy,
+                    pending: Mutex::new(Pending::default()),
+                }),
+            },
+            local,
+        ))
+    }
+
+    pub fn local_addr(&self) -> Result<SocketAddr, CasError> {
+        Ok(self.listener.local_addr()?)
+    }
+
+    /// Accepts connections until the process ends.
+    pub async fn serve(self) -> Result<(), CasError> {
+        let listener = tokio::net::TcpListener::from_std(self.listener)?;
+        loop {
+            let (stream, _) = listener.accept().await?;
+            let front = self.front.clone();
+            tokio::spawn(async move {
+                let service = service_fn(move |request| {
+                    let front = front.clone();
+                    async move { Ok::<_, std::convert::Infallible>(front.respond(request).await) }
+                });
+                if let Err(error) = http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), service)
+                    .await
+                {
+                    eprintln!("avm v1: connection ended: {error}");
+                }
+            });
+        }
+    }
+}
+
+impl LegacyFront {
+    async fn respond(&self, request: Request<Incoming>) -> Response<Full<Bytes>> {
+        let (parts, body) = request.into_parts();
+        let zstd = parts
+            .headers
+            .get("content-encoding")
+            .and_then(|value| value.to_str().ok())
+            .map(|value| value.eq_ignore_ascii_case("zstd"))
+            .unwrap_or(false);
+        let method = parts.method.as_str().to_string();
+        let path = parts.uri.path().trim_start_matches('/').to_string();
+        let reply = match body.collect().await {
+            Ok(collected) => self.route(&method, &path, zstd, collected.to_bytes().to_vec()).await,
+            Err(error) => Reply::text(400, format!("request body: {error}")),
+        };
+        into_response(reply)
+    }
+
+    async fn route(&self, method: &str, path: &str, zstd: bool, body: Vec<u8>) -> Reply {
+        let mut segments = path.split('/');
+        let kind = segments.next().unwrap_or_default();
+        let name = segments.next().unwrap_or_default();
+        match (method, kind, name) {
+            ("POST", "chunks", "missing") => self.missing_chunks(&body).await,
+            ("PUT", "chunks", id) if !id.is_empty() => self.put_chunk(id, zstd, &body).await,
+            ("GET", "chunks", id) if !id.is_empty() => self.get_chunk(id).await,
+            ("HEAD", "chunks", id) if !id.is_empty() => self.has_chunk(id).await,
+            ("PUT", "manifests", id) if !id.is_empty() => self.put_manifest(id, &body).await,
+            ("GET", "manifests", id) if !id.is_empty() => self.get_manifest(id).await,
+            ("HEAD", "manifests", id) if !id.is_empty() => self.has_manifest(id).await,
+            ("PUT", "derivations", id) if !id.is_empty() => self.put_derivation(id, &body).await,
+            ("GET", "derivations", id) if !id.is_empty() => self.get_derivation(id).await,
+            ("POST", "derivations", "lookup") => self.lookup_derivations(&body).await,
+            _ => Reply::text(
+                404,
+                format!("{method} /{path}: the v1 front serves chunks, manifests and derivations"),
+            ),
+        }
+    }
+
+    /// Which of `hashes` no pack holds — including the spool, so a chunk that
+    /// was acknowledged but not yet packed is not requested again.
+    async fn missing_chunks(&self, body: &[u8]) -> Reply {
+        let hashes = match asked_hashes(body) {
+            Ok(hashes) => hashes,
+            Err(why) => return Reply::text(400, format!("bad request: {why}")),
+        };
+        let missing = match self.proxy.lookup(&hashes).await {
+            Ok(lookup) => lookup.missing,
+            Err(error) => return Reply::text(500, error.to_string()),
+        };
+        let pending = self.pending.lock().unwrap();
+        let missing: Vec<String> = missing
+            .iter()
+            .filter(|id| !pending.holds(id))
+            .map(|id| hex(id))
+            .collect();
+        Reply::json(200, serde_json::json!({ "missing": missing }))
+    }
+
+    async fn put_chunk(&self, hex_id: &str, zstd: bool, body: &[u8]) -> Reply {
+        let id = match unhex(hex_id) {
+            Ok(id) => id,
+            Err(why) => return Reply::text(400, format!("bad chunk id: {why}")),
+        };
+        let raw = match decode_body(body, zstd) {
+            Ok(raw) => raw,
+            Err(error) => return Reply::text(400, error.to_string()),
+        };
+        // The name is the digest of the *decoded* plaintext, as on the v1
+        // path: a wire codec cannot launder a chunk into a different id.
+        if *blake3::hash(&raw).as_bytes() != id {
+            return Reply::text(409, format!("chunk {hex_id}: body does not hash to its id"));
+        }
+        if self.pending.lock().unwrap().holds(&id) {
+            return Reply::text(201, "stored");
+        }
+        // A chunk already in a pack is not spooled again: immutable objects
+        // make a repeated PUT a no-op.
+        match self.proxy.lookup(std::slice::from_ref(&id)).await {
+            Ok(lookup) if lookup.missing.is_empty() => return Reply::text(201, "stored"),
+            Ok(_) => {}
+            Err(error) => return Reply::text(500, error.to_string()),
+        }
+        let flush = {
+            let mut pending = self.pending.lock().unwrap();
+            pending.bytes += raw.len();
+            pending.chunks.push((id, raw));
+            pending.chunks.len() >= FLUSH_CHUNKS || pending.bytes >= FLUSH_BYTES
+        };
+        if flush {
+            if let Err(error) = self.flush().await {
+                return Reply::text(500, error.to_string());
+            }
+        }
+        Reply::text(201, "stored")
+    }
+
+    /// A chunk from the spool, or read through the ring (which fills the
+    /// owning region from the origin on a miss).
+    async fn get_chunk(&self, hex_id: &str) -> Reply {
+        let id = match unhex(hex_id) {
+            Ok(id) => id,
+            Err(why) => return Reply::text(400, format!("bad chunk id: {why}")),
+        };
+        if let Some(raw) = self.pending.lock().unwrap().get(&id) {
+            return Reply::binary(200, raw.to_vec());
+        }
+        match self.proxy.fetch_planned(std::slice::from_ref(&id)).await {
+            Ok((chunks, _)) => match chunks.get(&id) {
+                Some(raw) => Reply::binary(200, raw.clone()),
+                None => Reply::text(404, format!("chunk {hex_id}: not in any pack")),
+            },
+            Err(CasError::NotFound(_)) => Reply::text(404, format!("chunk {hex_id}: not found")),
+            Err(error) => Reply::text(500, error.to_string()),
+        }
+    }
+
+    async fn has_chunk(&self, hex_id: &str) -> Reply {
+        let id = match unhex(hex_id) {
+            Ok(id) => id,
+            Err(why) => return Reply::text(400, format!("bad chunk id: {why}")),
+        };
+        if self.pending.lock().unwrap().holds(&id) {
+            return Reply::text(200, "");
+        }
+        match self.proxy.lookup(std::slice::from_ref(&id)).await {
+            Ok(lookup) if lookup.missing.is_empty() => Reply::text(200, ""),
+            Ok(_) => Reply::text(404, ""),
+            Err(error) => Reply::text(500, error.to_string()),
+        }
+    }
+
+    /// The manifest is the point at which a v1 push is complete, so the spool
+    /// is written first: the manifest may only land naming chunks the origin
+    /// now holds.
+    async fn put_manifest(&self, hex_id: &str, body: &[u8]) -> Reply {
+        let id = match unhex(hex_id) {
+            Ok(id) => id,
+            Err(why) => return Reply::text(400, format!("bad manifest id: {why}")),
+        };
+        if let Err(error) = self.flush().await {
+            return Reply::text(500, error.to_string());
+        }
+        match self.proxy.origin().put_manifest(&id, body).await {
+            Ok(()) => Reply::text(201, "stored"),
+            Err(CasError::Corrupt(why)) => Reply::text(409, why),
+            Err(error) => Reply::text(500, error.to_string()),
+        }
+    }
+
+    async fn get_manifest(&self, hex_id: &str) -> Reply {
+        let id = match unhex(hex_id) {
+            Ok(id) => id,
+            Err(why) => return Reply::text(400, format!("bad manifest id: {why}")),
+        };
+        match self.proxy.origin().get_manifest(&id).await {
+            Ok(bytes) => Reply::binary(200, bytes),
+            Err(CasError::NotFound(_)) => Reply::text(404, format!("manifest {hex_id}: not found")),
+            Err(error) => Reply::text(500, error.to_string()),
+        }
+    }
+
+    async fn has_manifest(&self, hex_id: &str) -> Reply {
+        let id = match unhex(hex_id) {
+            Ok(id) => id,
+            Err(why) => return Reply::text(400, format!("bad manifest id: {why}")),
+        };
+        match self.proxy.origin().get_manifest(&id).await {
+            Ok(_) => Reply::text(200, ""),
+            Err(CasError::NotFound(_)) => Reply::text(404, ""),
+            Err(error) => Reply::text(500, error.to_string()),
+        }
+    }
+
+    async fn put_derivation(&self, hex_drv: &str, body: &[u8]) -> Reply {
+        let drv = match unhex(hex_drv) {
+            Ok(drv) => drv,
+            Err(why) => return Reply::text(400, format!("bad derivation id: {why}")),
+        };
+        let manifest = match unhex(String::from_utf8_lossy(body).trim()) {
+            Ok(manifest) => manifest,
+            Err(why) => return Reply::text(400, format!("bad manifest id: {why}")),
+        };
+        match self.proxy.origin().put_derivation(&drv, &manifest).await {
+            Ok(()) => Reply::text(201, "recorded"),
+            Err(error) => Reply::text(500, error.to_string()),
+        }
+    }
+
+    async fn get_derivation(&self, hex_drv: &str) -> Reply {
+        let drv = match unhex(hex_drv) {
+            Ok(drv) => drv,
+            Err(why) => return Reply::text(400, format!("bad derivation id: {why}")),
+        };
+        match self.proxy.origin().lookup_derivations(&[drv]).await {
+            Ok(found) => match found.get(&drv).copied().flatten() {
+                Some(manifest) => Reply::text(200, hex(&manifest)),
+                None => Reply::text(404, format!("derivation {hex_drv}: not found")),
+            },
+            Err(error) => Reply::text(500, error.to_string()),
+        }
+    }
+
+    async fn lookup_derivations(&self, body: &[u8]) -> Reply {
+        let value: serde_json::Value = match serde_json::from_slice(body) {
+            Ok(value) => value,
+            Err(error) => return Reply::text(400, format!("request body is not JSON: {error}")),
+        };
+        let Some(drvs) = value.get("derivations").and_then(|value| value.as_array()) else {
+            return Reply::text(400, "request has no `derivations` array");
+        };
+        let mut wanted = Vec::with_capacity(drvs.len());
+        for drv in drvs {
+            match drv.as_str().and_then(|text| unhex(text).ok()) {
+                Some(drv) => wanted.push(drv),
+                None => return Reply::text(400, "a derivation id is not 64 hex chars"),
+            }
+        }
+        match self.proxy.origin().lookup_derivations(&wanted).await {
+            Ok(found) => {
+                let mut manifests = serde_json::Map::new();
+                for drv in &wanted {
+                    let entry = match found.get(drv).copied().flatten() {
+                        Some(manifest) => serde_json::Value::String(hex(&manifest)),
+                        None => serde_json::Value::Null,
+                    };
+                    manifests.insert(hex(drv), entry);
+                }
+                Reply::json(
+                    200,
+                    serde_json::json!({ "manifests": serde_json::Value::Object(manifests) }),
+                )
+            }
+            Err(error) => Reply::text(500, error.to_string()),
+        }
+    }
+
+    /// Writes the spool as one immutable pack in the origin.
+    ///
+    /// On failure the chunks go back into the spool: the 201s this front has
+    /// already sent describe chunks it owes, so a retried push must find them
+    /// spooled rather than be acknowledged twice for the same bytes.
+    async fn flush(&self) -> Result<(), CasError> {
+        let chunks = {
+            let mut pending = self.pending.lock().unwrap();
+            if pending.chunks.is_empty() {
+                return Ok(());
+            }
+            std::mem::take(&mut pending.chunks)
+        };
+        let mut writer = PackWriter::new();
+        for (_, raw) in &chunks {
+            writer.add(raw);
+        }
+        match self.proxy.origin().put_pack(&writer.finish(None)).await {
+            Ok(_) => {
+                let mut pending = self.pending.lock().unwrap();
+                pending.bytes = 0;
+                Ok(())
+            }
+            Err(error) => {
+                let mut pending = self.pending.lock().unwrap();
+                pending.chunks.extend(chunks);
+                Err(error)
+            }
+        }
+    }
+}
+
+/// A v1 chunk body: zstd when the client said so, raw otherwise.
+fn decode_body(body: &[u8], zstd: bool) -> Result<Vec<u8>, CasError> {
+    if !zstd {
+        return Ok(body.to_vec());
+    }
+    zstd::stream::decode_all(body)
+        .map_err(|e| CasError::Remote(format!("zstd body undecodable: {e}")))
+}
+
+fn into_response(reply: Reply) -> Response<Full<Bytes>> {
+    let status = StatusCode::from_u16(reply.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    let mut builder = Response::builder().status(status);
+    for (name, value) in reply.headers {
+        builder = builder.header(name, value);
+    }
+    builder
+        .body(Full::new(Bytes::from(reply.body)))
+        .unwrap_or_else(|_| {
+            let mut response = Response::new(Full::new(Bytes::new()));
+            *response.status_mut() = StatusCode::INTERNAL_SERVER_ERROR;
+            response
+        })
 }

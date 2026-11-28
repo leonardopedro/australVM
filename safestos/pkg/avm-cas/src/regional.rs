@@ -205,6 +205,12 @@ impl RegionalProxy {
         &self.ring
     }
 
+    /// The repository behind the regions: the only party that holds every
+    /// object, and the sink a write-through front publishes to.
+    pub fn origin(&self) -> &PackRepo {
+        &self.origin
+    }
+
     /// The region that answers for `uri`.
     pub fn region_for(&self, uri: &str) -> &str {
         self.ring.owner(uri)

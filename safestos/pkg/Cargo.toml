@@ -52,6 +52,13 @@ bytes = "1"
 futures = "0.3"
 http = "1"
 url = "2"
+# Sprint 8.3 — the legacy v1 wire front: the v1 protocol is plain HTTP/1.1
+# (that is what `Remote` and every older client speak), so the pack proxy can
+# answer it. All three crates are already in the lock as reqwest's own
+# dependencies.
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http-body-util = "0.1"
 # Sprint 8.1 — AWS Signature Version 4 for the `s3:` pack repository:
 # HMAC-SHA256 and SHA-256, the two primitives the signature is built from.
 hmac = "0.12"
