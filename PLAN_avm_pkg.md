@@ -1221,8 +1221,9 @@ Graft integration without breaking standalone CI:
 - **Task 8.3: Fetch planner, `packfile-uris`-style range fetch, and Express cache.**
   *(started 2026-11-28, §9.6: the server half — the range planner and
   byte-range GETs — the client's cover reader with its HTTP/2 and HTTP/3
-  range fetch, and the consistent-hashing regional cache proxy are shipped;
-  parallel range streaming and the legacy v1 adapter are not)*
+  range fetch, parallel range streaming over one HTTP/2 connection, and the
+  consistent-hashing regional cache proxy are shipped; HTTP/3 streaming and
+  the legacy v1 adapter are not)*
   Return minimal pack-cover URIs + byte ranges for a client's causal
   delta (`have`/`want` over ref versions); stream ranges in parallel over
   HTTP/2 and HTTP/3; add a consistent-hashing regional cache proxy
@@ -1671,12 +1672,48 @@ than returned whole) and that every request on that connection carried the
 bearer token. Measured 2026-11-28: `cargo test -p avm-cas` **85 passed, 0
 failed, 5 ignored**; clippy clean.
 
-Still open in 8.3, and why: the range fetches are **sequential** — the plan is
-range-addressable but nothing yet multiplexes them across one connection, so
-"parallel streaming" is not delivered. The proxy is a library front, not a
-daemon: no listener serves the pack wire protocol over it yet, and nothing in
-`avm-cli` constructs one. The **legacy v1 read/write-through adapter** is not
-written. Nothing here reports them as delivered.
+**Planned ranges are streamed in parallel over one HTTP/2 connection
+(`PackRepo::fetch_plan_with`).** A plan is range-addressable, so the ranges do
+not have to be read one after another; they are now read up to
+`RANGE_CONCURRENCY` (8) at a time and, over `http2:`/`h2c:`, as concurrent
+streams on the one connection the plan request already opened — `reqwest`
+keeps one HTTP/2 connection per origin, and its `send` path takes only a
+`Range` header, so nothing client-side serialises them. `https://` gets the
+same treatment when ALPN yields HTTP/2. `fetch_plan` is the default entry
+point (`fetch_plan_with(plan, RANGE_CONCURRENCY)`); `fetch_plan_with` is the
+honest knob. `concurrency` is a **ceiling, not a promise**: `h3:` opens a QUIC
+connection per request in `h3_send` and the `fs:` store reads inline on the
+runtime thread, so both stay at one lane — a parallelism this commit did not
+measure on those transports is not claimed for them. Verification is
+unchanged and still per range: each answer is decoded from its `ChunkSpan`
+and re-hashed against the digest it was planned for, and the first failure
+aborts the fetch, dropping the ranges still in flight (cancelling their
+streams) rather than storing an unverified chunk, so a corrupt answer cannot
+hide behind an earlier success.
+
+The measurement is structural rather than a wall-clock comparison, because a
+timing assertion would be a flake and an overlap counter is not: the h2c
+test server (`serve_h2_counted`, `pack_ranges.rs`) now counts accepted TCP
+connections and the peak number of `Range` responses it was writing at one
+moment, holding every range response for 100 ms so a sequential reader cannot
+overlap by scheduling luck. `planned_ranges_are_read_in_parallel_over_one_
+http2_connection` serves one 8-chunk L0 pack, plans all eight, fetches them,
+and requires `peak == 8` and `connections == 1` — the batch overlapped, and
+it did so without a connection per range. The same test then fetches the same
+plan from a second counted server with `fetch_plan_with(&plan, 1)` and
+requires `peak == 1`, so the counter is shown to be able to report the
+negative. The check bites: mutating `fetch_plan`'s default to one lane makes
+the test fail with `the ranges were not read in parallel` (`left: 1, right:
+8`), and restoring it passes. Measured 2026-11-28: `cargo test -p avm-cas`
+**86 passed, 0 failed, 5 ignored** (was 85); `cargo clippy -p avm-cas
+--all-targets --no-deps -- -D warnings` clean.
+
+Still open in 8.3, and why: **HTTP/3 range streaming** is not multiplexed —
+`h3_send` opens a QUIC connection per request, so the H3 path stays at one
+lane and only HTTP/2 is claimed as parallel. The proxy is a library front,
+not a daemon: no listener serves the pack wire protocol over it yet, and
+nothing in `avm-cli` constructs one. The **legacy v1 read/write-through
+adapter** is not written. Nothing here reports them as delivered.
 
 ## §9.2 Sprint 6 execution record (2026-11-27)
 

@@ -7,6 +7,8 @@
 //! * `PackRepo::plan_fetch` asks the server for a plan (`POST /packs/plan`)
 //!   and `fetch_plan` reads exactly the ranges it names with `Range`
 //!   requests, one per chunk, over h2c (`http2:` — HTTP/2 prior knowledge).
+//!   Those requests are multiplexed: the last test here measures that the
+//!   ranges are in flight together on the *one* connection the plan opened.
 //!
 //! The server here is a small in-memory repository: it plans from the covers
 //! and packs it holds, exactly as the upload daemon does, so a client cannot
@@ -15,12 +17,14 @@
 mod support;
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use avm_cas::cover::Cover;
 use avm_cas::engine::{hex, Digest};
 use avm_cas::pack::PackWriter;
-use avm_cas::pack_repo::{ObjectKind, PackRepo};
+use avm_cas::pack_repo::{ObjectKind, PackRepo, RANGE_CONCURRENCY};
 use avm_cas::remote::block_on;
 use bytes::Bytes;
 use http::{Response, StatusCode};
@@ -86,13 +90,34 @@ fn answer(
     )
 }
 
+/// What the counted server saw: how many TCP connections the client opened,
+/// and how many `Range` responses were being written at the same moment.
+#[derive(Default)]
+struct Counters {
+    connections: AtomicUsize,
+    in_flight: AtomicUsize,
+    peak: AtomicUsize,
+}
+
 /// Serves `objects` over h2c and returns the port.
 fn serve_h2(objects: HashMap<String, Vec<u8>>, honour_range: bool) -> u16 {
+    serve_h2_counted(objects, honour_range, Duration::ZERO).0
+}
+
+/// Serves `objects` over h2c, holding every `Range` response open for `delay`
+/// and counting the connections and the concurrent range reads.
+fn serve_h2_counted(
+    objects: HashMap<String, Vec<u8>>,
+    honour_range: bool,
+    delay: Duration,
+) -> (u16, Arc<Counters>) {
     let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
     // Tokio takes over the socket, so it must be non-blocking first.
     listener.set_nonblocking(true).unwrap();
     let port = listener.local_addr().unwrap().port();
     let objects = Arc::new(objects);
+    let counters = Arc::new(Counters::default());
+    let counted = counters.clone();
     std::thread::spawn(move || {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -104,25 +129,30 @@ fn serve_h2(objects: HashMap<String, Vec<u8>>, honour_range: bool) -> u16 {
                 let Ok((socket, _)) = listener.accept().await else {
                     break;
                 };
+                counted.connections.fetch_add(1, Ordering::SeqCst);
                 let objects = objects.clone();
+                let counted = counted.clone();
                 tokio::spawn(async move {
-                    let _ = connection(socket, objects, honour_range).await;
+                    let _ = connection(socket, objects, honour_range, counted, delay).await;
                 });
             }
         });
     });
-    port
+    (port, counters)
 }
 
 async fn connection(
     socket: tokio::net::TcpStream,
     objects: Arc<HashMap<String, Vec<u8>>>,
     honour_range: bool,
+    counters: Arc<Counters>,
+    delay: Duration,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let mut connection = h2::server::handshake(socket).await?;
     while let Some(accepted) = connection.accept().await {
         let (request, mut respond) = accepted?;
         let objects = objects.clone();
+        let counters = counters.clone();
         tokio::spawn(async move {
             let (parts, mut body) = request.into_parts();
             let mut request_body = Vec::new();
@@ -143,19 +173,28 @@ async fn connection(
                 &objects,
                 honour_range,
             );
-            let mut response = Response::builder().status(status);
-            for (name, value) in headers {
-                response = response.header(name, value);
+            let ranged = honour_range && range.is_some();
+            if ranged {
+                let now = counters.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                counters.peak.fetch_max(now, Ordering::SeqCst);
+                tokio::time::sleep(delay).await;
             }
-            let Ok(response) = response.body(()) else {
-                return;
-            };
-            let Ok(mut stream) = respond.send_response(response, payload.is_empty()) else {
-                return;
-            };
-            if !payload.is_empty() {
-                let _ = stream.send_data(Bytes::from(payload), true);
+            let sent = (|| {
+                let mut response = Response::builder().status(status);
+                for (name, value) in headers {
+                    response = response.header(name, value);
+                }
+                let response = response.body(()).ok()?;
+                let mut stream = respond.send_response(response, payload.is_empty()).ok()?;
+                if !payload.is_empty() {
+                    let _ = stream.send_data(Bytes::from(payload), true);
+                }
+                Some(())
+            })();
+            if ranged {
+                counters.in_flight.fetch_sub(1, Ordering::SeqCst);
             }
+            let _ = sent;
         });
     }
     Ok(())
@@ -277,6 +316,63 @@ fn the_whole_range_path_plans_and_fetches_in_one_call() {
     assert_eq!(chunks.len(), 2);
     assert_eq!(chunks[&digest(&a)], a);
     assert_eq!(chunks[&digest(&b)], b);
+}
+
+#[test]
+fn planned_ranges_are_read_in_parallel_over_one_http2_connection() {
+    let chunks: Vec<Vec<u8>> = (0..RANGE_CONCURRENCY)
+        .map(|index| chunk(&format!("parallel-{index}")))
+        .collect();
+    let borrowed: Vec<&[u8]> = chunks.iter().map(|chunk| chunk.as_slice()).collect();
+    let pack = pack_of(&borrowed);
+    let mut objects = HashMap::new();
+    objects.insert(format!("packs/{}", hex(&digest(&pack))), pack);
+
+    // The server holds every range response for 100 ms, so a sequential
+    // reader cannot overlap them by luck of scheduling.
+    let (port, counters) = serve_h2_counted(objects.clone(), true, Duration::from_millis(100));
+    let repo = PackRepo::open(&format!("http2://127.0.0.1:{port}")).unwrap();
+    let hashes: Vec<Digest> = chunks.iter().map(|chunk| digest(chunk)).collect();
+    let plan = block_on(repo.plan_fetch(&hashes)).unwrap();
+    assert_eq!(plan.objects.len(), 1, "one pack holds every chunk");
+    assert_eq!(plan.objects[0].ranges.len(), RANGE_CONCURRENCY);
+
+    let fetched = block_on(repo.fetch_plan(&plan)).unwrap();
+    for chunk in &chunks {
+        assert_eq!(fetched[&digest(chunk)], *chunk);
+    }
+
+    // The two measurements. `peak` is the whole batch only when the ranges
+    // were in flight together — `fetch_plan_with(plan, 1)` would peak at 1,
+    // and a slow sequential read would lower it. `connections` is one only
+    // when the ranges shared the connection `plan_fetch` already opened,
+    // which is the multiplexing claim: parallelism without a connection per
+    // range.
+    assert_eq!(
+        counters.peak.load(Ordering::SeqCst),
+        RANGE_CONCURRENCY,
+        "the ranges were not read in parallel"
+    );
+    assert_eq!(
+        counters.connections.load(Ordering::SeqCst),
+        1,
+        "the ranges did not share the plan's HTTP/2 connection"
+    );
+
+    // The control for the counter: the same plan read one range at a time,
+    // against the same server, must peak at 1 — otherwise `peak` is not
+    // measuring overlap at all.
+    let (port, sequential) = serve_h2_counted(objects, true, Duration::from_millis(100));
+    let repo = PackRepo::open(&format!("http2://127.0.0.1:{port}")).unwrap();
+    let plan = block_on(repo.plan_fetch(&hashes)).unwrap();
+    let one_at_a_time = block_on(repo.fetch_plan_with(&plan, 1)).unwrap();
+    assert_eq!(one_at_a_time.len(), RANGE_CONCURRENCY);
+    assert_eq!(
+        sequential.peak.load(Ordering::SeqCst),
+        1,
+        "the sequential control overlapped its ranges"
+    );
+    assert_eq!(sequential.connections.load(Ordering::SeqCst), 1);
 }
 
 #[test]

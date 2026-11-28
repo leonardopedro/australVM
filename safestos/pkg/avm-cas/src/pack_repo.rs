@@ -43,7 +43,10 @@
 //! preference to an L0 pack — and to the offset and length its index records.
 //! The client then reads exactly those bytes with `Range` requests, one per
 //! chunk, and verifies each against its digest; [`crate::cover`] reads the
-//! covers those plans point into.
+//! covers those plans point into. Those requests are bounded-concurrency and
+//! multiplexed over the one HTTP/2 connection the plan opened
+//! ([`PackRepo::fetch_plan_with`]), so a plan costs one round trip's latency
+//! rather than one per chunk.
 //!
 //! `s3://<bucket>/<prefix>` is the same layout as objects (`packs/<id>.pack`,
 //! `manifests/<id>`, `derivations/<id>`), every request signed with SigV4
@@ -63,6 +66,7 @@ use crate::pack::{
 };
 use crate::sigv4::{self, EMPTY_SHA256};
 use crate::CasError;
+use futures::stream::{self, StreamExt};
 
 /// Which packs a repository would need to serve a chunk set.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -117,6 +121,12 @@ pub struct PlannedObject {
     pub uri: String,
     pub ranges: Vec<PlannedRange>,
 }
+
+/// How many planned ranges [`PackRepo::fetch_plan`] keeps in flight at once by
+/// default. A plan is range-addressable, so the ranges do not have to be read
+/// one after another — and over HTTP/2 they are multiplexed as concurrent
+/// streams on the one connection the client already opened.
+pub const RANGE_CONCURRENCY: usize = 8;
 
 /// A level-aware fetch plan: the fewest objects that cover the wanted
 /// hashes, deepest level first, and the hashes nothing holds.
@@ -359,6 +369,9 @@ impl PackRepo {
     /// Fetches the ranges a plan names — one `Range` request per range — and
     /// returns the chunks by digest.
     ///
+    /// The ranges are read [`RANGE_CONCURRENCY`] at a time (see
+    /// [`Self::fetch_plan_with`]).
+    ///
     /// Every chunk is checked against the hash it was planned for: a range
     /// that decodes to the wrong bytes, or to the wrong length, is a corrupt
     /// answer rather than a silent substitution. That check is what makes the
@@ -367,15 +380,40 @@ impl PackRepo {
         &self,
         plan: &FetchPlan,
     ) -> Result<HashMap<Digest, Vec<u8>>, CasError> {
+        self.fetch_plan_with(plan, RANGE_CONCURRENCY).await
+    }
+
+    /// Fetches a plan's ranges with at most `concurrency` of them in flight.
+    ///
+    /// Over `http2:`/`h2c:` this is what makes the plan pay off: `reqwest`
+    /// pools one HTTP/2 connection per origin, so concurrent `Range` requests
+    /// become concurrent *streams* rather than concurrent connections, and
+    /// the whole plan costs one round trip's latency instead of one per
+    /// chunk. `https://` gets HTTP/2 when its ALPN negotiation yields it;
+    /// `h3:` opens a QUIC connection per request here and the `fs:` store
+    /// blocks, so both stay strictly sequential — `concurrency` is a ceiling,
+    /// not a promise.
+    ///
+    /// The first failure aborts the fetch: the ranges still in flight are
+    /// dropped (cancelling their streams), because a chunk that cannot be
+    /// read with its digest intact must not be stored as if it had been.
+    pub async fn fetch_plan_with(
+        &self,
+        plan: &FetchPlan,
+        concurrency: usize,
+    ) -> Result<HashMap<Digest, Vec<u8>>, CasError> {
         let wanted = plan.objects.iter().map(|object| object.ranges.len()).sum();
         let mut out = HashMap::with_capacity(wanted);
+        let mut planned: Vec<(&PlannedObject, &PlannedRange)> = Vec::with_capacity(wanted);
         for object in &plan.objects {
             for range in &object.ranges {
-                let stored = match &self.backend {
-                    Backend::Fs(store) => store.read_range(&object.uri, &range.span)?,
-                    Backend::Http(store) => store.read_range(&object.uri, &range.span).await?,
-                    Backend::S3(store) => store.read_range(&object.uri, &range.span).await?,
-                };
+                planned.push((object, range));
+            }
+        }
+        let lanes = self.range_lanes(concurrency);
+        let mut reads = stream::iter(planned)
+            .map(|(object, range)| async move {
+                let stored = self.get_range(&object.uri, &range.span).await?;
                 let bytes = range.span.decode(&stored)?;
                 let found = *blake3::hash(&bytes).as_bytes();
                 if found != range.hash {
@@ -387,10 +425,24 @@ impl PackRepo {
                         hex(&range.hash)
                     )));
                 }
-                out.insert(range.hash, bytes);
-            }
+                Ok((range.hash, bytes))
+            })
+            .buffer_unordered(lanes);
+        while let Some(result) = reads.next().await {
+            let (hash, bytes) = result?;
+            out.insert(hash, bytes);
         }
         Ok(out)
+    }
+
+    /// How many ranges may be in flight at once: an HTTP/2 endpoint
+    /// multiplexes them on one pooled connection, so more than one is a real
+    /// saving; every other backend here would serialise them anyway.
+    fn range_lanes(&self, concurrency: usize) -> usize {
+        match &self.backend {
+            Backend::Http(store) if store.protocol != HttpProtocol::H3 => concurrency.max(1),
+            _ => 1,
+        }
     }
 
     /// Plan and fetch in one call: the chunks the repository can supply, and
