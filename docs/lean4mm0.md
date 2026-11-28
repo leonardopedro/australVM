@@ -6850,19 +6850,34 @@ an allocation after 6:14 at an 18 GiB address-space cap, 6:45 at 24 GiB (25.1 GB
 that is still the ceiling. That is exactly what §14.6's direct `.mmb` synthesis removes, which is
 why Phase 4 remains the plan's critical path.
 
-**Still open.** Phase 4 rung 4a has landed — `scripts/mmb_emit.py --prefix DIR` writes the theory
-prefix (3 sorts, 30 terms/defs, 21 axioms, 4,280 B `.mmb`) and `mm0-c prefix.mmb < prefix.mm0`
-exits 0. Its tables agree field-for-field with `mm0-rs`'s own `.mmb` for the same theory (the only
+**Still open.** Phase 4 rungs 4a and 4b have landed. `scripts/mmb_emit.py --prefix DIR` writes the
+theory prefix (3 sorts, 30 terms/defs, 21 axioms, 4,280 B `.mmb`) and `mm0-c prefix.mmb < prefix.mm0`
+exits 0; its tables agree field-for-field with `mm0-rs`'s own `.mmb` for the same theory (the only
 differences are mm0-rs's optional `Save`/`Ref` sharing), and a corrupted proof stream and a mutated
-axiom statement are both rejected by `mm0-c`, so the acceptance is not vacuous. Rung 4b is started
-and blocked: `scripts/mmb_emit.py --artifact DIR` parses `full.mm0` (theorems included), reads the
-`.mm1` proof trees, and encodes `def` bodies, statement tables and `Unfold`/`Cong` conversion
-proofs, but the rule *instantiation* is not finished — `ty_app`'s `a`/`b` (present only in its
-first premise) stay undetermined on `no_proof_of_Empty_pure`, so the emitter refuses rather than
-writing a binary it has not proved. Rungs 4c–4f and Phase 5's remaining controls are not started,
-and the self-test covers the theory prefix only. The `scripts/verify-invariants` run and the full
-3,975-row closure count are therefore not yet re-measured; the last recorded closure count remains
-**3,871 / 3,975** (`§13.62l`).
+axiom statement are both rejected.
+
+`--artifact DIR` now writes the capstone `no_proof_of_Empty_pure` binary: 3 sorts, 82 terms/defs,
+37 axioms/theorems, **18,184 B**, `mm0-c full.mmb < full.mm0` **exit 0**, byte-identical across runs,
+and a single flipped byte at the theorem's proof stream (offset 12,562) makes `mm0-c` exit 255
+(`stmt: 310F`). The earlier `ty_app` failure was not a unification bug but an *ordering* one: a rule's
+arguments live in its premises, not in its conclusion, so top-down instantiation had to invent them
+before the subproof that determines them ran. `compile_proof` now solves the whole derivation as one
+unification problem — a metavariable per argument, one equation per `hypothesis[parent] =
+conclusion[child]`, the root equated with the declared statement, and definitions opaque terms that
+may be unfolded on either side — and only then emits, wrapping each premise in `Conv` + `Unfold`/`Cong`
+where the child derived a different but definitionally equal statement. `--dry-run` prints each rule
+application's arguments and the equation that fixed each one (`arg 0 = tnil  fixed by ty_app#20
+premise 1 vs ax_const_0#21`), which is what made the ordering visible.
+
+`--selftest` now carries three positive controls and three negative ones: a bare rule application
+(`thm_proof`), a conclusion stated unfolded (`thm_unfold`, one `Unfold`), and a projection under a lift
+(`thm_proj`: `Unfold`, then `Cong` into the lift's argument, then the shared `tpr` nodes). Each
+theorem's proof stream is then corrupted at its recorded offset and must be refused, the dry run must
+write no file, the build must be byte-deterministic, and the theory prefix is re-checked.
+
+Rungs 4c–4f are not started. The `scripts/verify-invariants` run and the full 3,975-row closure count
+are therefore not yet re-measured; the last recorded closure count remains **3,871 / 3,975**
+(`§13.62l`).
 
 ---
 
