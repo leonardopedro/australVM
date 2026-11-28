@@ -47,6 +47,9 @@ h2.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
 http-body-util.workspace = true
+# Sprint 8.3 — `serve.rs`: TLS termination in front of the same h2 listener,
+# so an `https://` client reaches the ring (ALPN `h2`, one route table).
+tokio-rustls.workspace = true
 # Sprint 8.1 — `s3:` pack repositories sign every object request with SigV4.
 hmac.workspace = true
 sha2.workspace = true

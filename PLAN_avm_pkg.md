@@ -1224,9 +1224,9 @@ Graft integration without breaking standalone CI:
   range fetch, parallel range streaming over one HTTP/2 connection, the
   consistent-hashing regional cache proxy and its h2c listener (`avm-pkg
   serve`), the legacy v1 transport with its HTTP/1.1 wire front
-  (`--legacy-listen`) and the adapter's shipped CLI caller
-  (`push|pull --legacy`) are shipped; a TLS front and front authentication
-  are not)*
+  (`--legacy-listen`), the adapter's shipped CLI caller (`push|pull --legacy`)
+  and TLS termination in the listener (`--tls-cert`/`--tls-key`) are shipped;
+  front authentication is not)*
   Return minimal pack-cover URIs + byte ranges for a client's causal
   delta (`have`/`want` over ref versions); stream ranges in parallel over
   HTTP/2 and HTTP/3; add a consistent-hashing regional cache proxy
@@ -1888,14 +1888,50 @@ push --remote http://127.0.0.1:…` of a 200,000-byte, five-chunk cell wrote
 http://…` into an empty store fetched all five and reproduced the file
 byte-for-byte, leaving the pack in exactly the region the ring names.
 
-Still open in 8.3, and why: the **h2c listener** speaks h2c only — an
-`https:` front (TLS termination in front of the daemon) is not part of it, so
-a client reaches the ring over `http2:`/`h2c:` and a TLS front needs the usual
-reverse proxy in front. Neither front **authenticates incoming requests**: a
-client may send a bearer token, but no front checks it (regions and origin are
-reached with whatever credential their locator carries), so an exposed front
-needs a network-level boundary; the manifest and capability seams are
-elsewhere in the plan and are not part of these listeners.
+**TLS terminates in the listener (`RegionalServer::bind_tls`).** The h2c front
+from before left an `https://` client to whatever reverse proxy happened to sit
+in front of the daemon; `avm-pkg serve --tls-cert PEM --tls-key PEM` now does
+the termination itself, so an `https://` client reaches the ring with nothing
+in the way. TLS is the *transport*, not a second front: `bind_tls` sets the
+rustls configuration on the same `RegionalServer`, the accept loop wraps each
+socket in a `tokio_rustls` acceptor and hands the resulting stream to the same
+`h2::server::handshake`, and the route table, `ObjectLocks`, ring lookups and
+range answers are unchanged — the connection function became generic over
+`AsyncRead + AsyncWrite` and nothing else moved. ALPN offers **`h2` only**:
+the pack routes have only ever been served over HTTP/2, and a front that also
+negotiated HTTP/1.1 would hand the pack protocol to a client that cannot read
+it. The pair is read (PEM chain, PEM private key) at bind time, so a missing or
+mismatched file is refused before a port is reported as ready, and the CLI
+refuses half a pair rather than starting on cleartext. `serve` reports the
+scheme it bound (`https://…`) from `RegionalServer::scheme()`.
+
+Measured 2026-11-29: `cargo test -p avm-cas -p avm-cli` **131 passed
+(99 + 32), 5 ignored**, 0 failed. `pack_serve.rs` gained
+`an_https_client_reaches_the_ring_through_the_tls_front`: a real rcgen
+self-signed certificate for `127.0.0.1`, served by `bind_tls`, and a real
+`https://` `PackRepo` — one plan, two ranges read through the ring with
+`(hits, misses, fills) == (1, 1, 1)`, then `(3, 1, 1)` after the origin's packs
+are parked (so the bytes are the ring's, not a pass-through). Three claims
+carry it: a client that does **not** trust the certificate never gets a plan
+(the CA file is load-bearing), the same port refuses an `http2://` client
+without any HTTP status (a cleartext client meets the handshake, not the
+routes), and making the ALPN list `http/1.1` fails the test at the trusted
+client's first request — so `h2` is measured rather than assumed. CLI smoke
+(not committed): `serve --tls-cert cert.pem --tls-key key.pem` printed
+`serving packs on https://127.0.0.1:18443`; `openssl s_client -alpn h2
+-CAfile ca.pem -verify_return_error` reported `Verification: OK`, `ALPN
+protocol: h2`; an `http2://` pull against that port failed as a transport
+error, and an `https://localhost` pull passed TLS and reached routing.
+
+Still open in 8.3, and why: neither front **authenticates incoming requests**:
+a client may send a bearer token, but no front checks it (regions and origin
+are reached with whatever credential their locator carries), so an exposed
+front needs a network-level boundary; the manifest and capability seams are
+elsewhere in the plan and are not part of these listeners. The regional front
+also has **no manifest route** (`GET /manifests/<hex>` is `404`), which the TLS
+smoke surfaced: `avm-pkg pull --packs` reaches such a front, passes TLS and
+then asks for the manifest it cannot get, so a full pull through a regional
+front needs that route (over h2c and https alike — this is not a TLS gap).
 `avm-uploadd`'s staging seam is in `../graft`, not here. Nothing here reports
 those as delivered.
 

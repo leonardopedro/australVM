@@ -85,6 +85,99 @@ fn serve(proxy: Arc<RegionalProxy>) -> String {
     format!("http2://{addr}")
 }
 
+/// Binds the TLS front on a loopback port, serves it from a thread with its
+/// own runtime, and returns the address plus the certificate a client must
+/// trust. The certificate is a real self-signed one for `127.0.0.1`, so the
+/// client's verification is a TLS check rather than a bypass.
+fn serve_tls(proxy: Arc<RegionalProxy>, dir: &Path) -> (std::net::SocketAddr, PathBuf) {
+    use rcgen::{CertifiedKey, generate_simple_self_signed};
+
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let CertifiedKey { cert, signing_key } =
+        generate_simple_self_signed(vec!["localhost".to_string(), "127.0.0.1".to_string()])
+            .unwrap();
+    let certificate = dir.join("serve-cert.pem");
+    let key = dir.join("serve-key.pem");
+    std::fs::write(&certificate, cert.pem()).unwrap();
+    std::fs::write(&key, signing_key.serialize_pem()).unwrap();
+
+    let (server, addr) = RegionalServer::bind_tls("127.0.0.1:0", proxy, &certificate, &key).unwrap();
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let _ = runtime.block_on(server.serve());
+    });
+    (addr, certificate)
+}
+
+/// TLS termination in front of the same routes: an `https://` client plans,
+/// fetches its ranges and lists packs through the ring, and the port is not
+/// an h2c port — a cleartext client is rejected, which is what makes this a
+/// front rather than "TLS was configured somewhere".
+#[test]
+fn an_https_client_reaches_the_ring_through_the_tls_front() {
+    let fleet = Fleet::new();
+    let a = chunk("alpha");
+    let b = chunk("beta");
+    let pack = pack_of(&[&a, &b]);
+    block_on(repo(&fleet.origin).put_pack(&pack)).unwrap();
+
+    let proxy = Arc::new(fleet.proxy());
+    let (addr, certificate) = serve_tls(proxy.clone(), fleet.root.path());
+    let locator = format!("https://{addr}");
+
+    // The certificate is load-bearing: a client that does not trust it must
+    // not get a plan, or TLS would be decoration.
+    let untrusted = PackRepo::open(&locator).unwrap();
+    let error = block_on(untrusted.plan_fetch(&[hash(&a)])).unwrap_err();
+    // reqwest reports the handshake failure at the transport level and does
+    // not spell out `certificate` in its message, so what is asserted is that
+    // no plan came back at all: a verified chain is required to get one.
+    assert!(
+        error.to_string().contains("error sending request"),
+        "an untrusted certificate was accepted: {error}"
+    );
+
+    let client = PackRepo::open_with_ca(&locator, Some(&certificate)).unwrap();
+    let hashes = [hash(&a), hash(&b)];
+    let plan = block_on(client.plan_fetch(&hashes)).unwrap();
+    assert!(plan.missing.is_empty());
+    assert_eq!(plan.objects.len(), 1, "one pack holds both chunks");
+    assert_eq!(plan.objects[0].ranges.len(), 2);
+
+    let fetched = block_on(client.fetch_plan(&plan)).unwrap();
+    assert_eq!(fetched[&hash(&a)], a);
+    assert_eq!(fetched[&hash(&b)], b);
+    let stats = proxy.stats();
+    assert_eq!((stats.hits, stats.misses, stats.fills), (1, 1, 1), "{stats:?}");
+
+    // The bytes are the ring's, not a pass-through: with the origin's packs
+    // parked, the plan the client holds is still answered.
+    std::fs::rename(
+        fleet.origin.join("packs"),
+        fleet.root.path().join("origin-packs-parked"),
+    )
+    .unwrap();
+    let again = block_on(client.fetch_plan(&plan)).unwrap();
+    assert_eq!(again[&hash(&a)], a);
+    assert_eq!(again[&hash(&b)], b);
+    let stats = proxy.stats();
+    assert_eq!((stats.hits, stats.misses, stats.fills), (3, 1, 1), "{stats:?}");
+
+    // The same port is TLS-only: h2c prior knowledge against it is a failed
+    // handshake, so the front did not merely also accept cleartext.
+    let cleartext = PackRepo::open(&format!("http2://{addr}")).unwrap();
+    let error = block_on(cleartext.plan_fetch(&hashes)).unwrap_err();
+    assert!(
+        error.to_string().contains("error sending request")
+            && !error.to_string().contains("HTTP 4"),
+        "the cleartext client reached the routes instead of the handshake: {error}"
+    );
+}
+
 #[test]
 fn a_client_plans_and_fetches_through_the_served_ring() {
     let fleet = Fleet::new();

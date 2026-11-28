@@ -27,14 +27,23 @@
 //! message naming the origin, because a regional cache is a fetch front (a
 //! fill is the proxy's own `put_object`, verified against the id in the uri),
 //! not a second place to publish packs.
+//!
+//! It also terminates TLS itself ([`RegionalServer::bind_tls`]): the same
+//! routes, the same ring, with rustls in front and ALPN `h2`, so an `https://`
+//! client reaches the ring without a reverse proxy in the way. The protocol
+//! does not change across that boundary — TLS is the transport, not a second
+//! front — which is why the certificate and key are the only new input.
+//! Front *authentication* is still not part of this listener.
 
 use std::collections::HashMap;
 use std::net::{SocketAddr, TcpListener};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
 use futures::lock::Mutex as AsyncMutex;
 use http::{Response, StatusCode};
+use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::engine::{hex, unhex, Digest};
 use crate::pack_repo::FetchPlan;
@@ -92,6 +101,9 @@ pub struct RegionalServer {
     listener: TcpListener,
     proxy: Arc<RegionalProxy>,
     locks: ObjectLocks,
+    /// The server-side rustls configuration, when this listener is the TLS
+    /// front. `None` is the h2c listener: same routes, no handshake.
+    tls: Option<rustls::ServerConfig>,
 }
 
 impl RegionalServer {
@@ -118,9 +130,39 @@ impl RegionalServer {
                 listener,
                 proxy,
                 locks: ObjectLocks::default(),
+                tls: None,
             },
             local,
         ))
+    }
+
+    /// The same listener behind TLS termination: an `https://` client reaches
+    /// the ring with ALPN `h2`, and every route, range and ring answer is the
+    /// one [`Self::bind`] serves — TLS is the transport, not a second front.
+    ///
+    /// `certificate` is a PEM chain (leaf first) and `key` a PEM private key
+    /// (PKCS#8, PKCS#1 or SEC1 — whatever `rustls-pemfile` finds first). The
+    /// pair is read once at bind time, so a missing or unreadable file is
+    /// refused before a port is reported as ready.
+    pub fn bind_tls(
+        listen: &str,
+        proxy: Arc<RegionalProxy>,
+        certificate: &Path,
+        key: &Path,
+    ) -> Result<(RegionalServer, SocketAddr), CasError> {
+        let (mut server, addr) = Self::bind(listen, proxy)?;
+        server.tls = Some(tls_config(certificate, key)?);
+        Ok((server, addr))
+    }
+
+    /// `https` when this listener terminates TLS, `http` otherwise — what a
+    /// caller should put in front of the address it reports.
+    pub fn scheme(&self) -> &'static str {
+        if self.tls.is_some() {
+            "https"
+        } else {
+            "http"
+        }
     }
 
     pub fn local_addr(&self) -> Result<SocketAddr, CasError> {
@@ -138,16 +180,73 @@ impl RegionalServer {
             proxy: self.proxy,
             locks: self.locks,
         });
+        let acceptor = self
+            .tls
+            .map(|config| tokio_rustls::TlsAcceptor::from(Arc::new(config)));
         loop {
-            let (socket, _) = listener.accept().await?;
+            let (socket, peer) = listener.accept().await?;
             let front = front.clone();
+            let Some(acceptor) = acceptor.clone() else {
+                tokio::spawn(async move {
+                    if let Err(error) = connection(socket, front).await {
+                        eprintln!("avm serve: connection ended: {error}");
+                    }
+                });
+                continue;
+            };
             tokio::spawn(async move {
-                if let Err(error) = connection(socket, front).await {
-                    eprintln!("avm serve: connection ended: {error}");
+                // A cleartext client on a TLS port fails here, which is the
+                // point: the handshake is the front, and a failure to
+                // negotiate is a rejected connection rather than a request
+                // answered without it.
+                match acceptor.accept(socket).await {
+                    Ok(stream) => {
+                        if let Err(error) = connection(stream, front).await {
+                            eprintln!("avm serve: connection ended: {error}");
+                        }
+                    }
+                    Err(error) => eprintln!("avm serve: TLS handshake from {peer} failed: {error}"),
                 }
             });
         }
     }
+}
+
+/// The server-side rustls configuration: the PEM pair plus ALPN `h2`.
+///
+/// `h2` is the only protocol offered because it is the only one these routes
+/// have ever been served over — a TLS front that also negotiated HTTP/1.1
+/// would hand the pack protocol to a client that cannot read it.
+fn tls_config(certificate: &Path, key: &Path) -> Result<rustls::ServerConfig, CasError> {
+    // rustls 0.23 needs a process-wide provider for the server half; this is
+    // idempotent, so a caller (or another listener) that already installed one
+    // keeps it.
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let read = |path: &Path| -> Result<std::io::BufReader<std::fs::File>, CasError> {
+        let file = std::fs::File::open(path)
+            .map_err(|e| CasError::Remote(format!("{}: {e}", path.display())))?;
+        Ok(std::io::BufReader::new(file))
+    };
+    let certs = rustls_pemfile::certs(&mut read(certificate)?)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| CasError::Remote(format!("{}: {e}", certificate.display())))?;
+    if certs.is_empty() {
+        return Err(CasError::Remote(format!(
+            "{}: no PEM certificate in the file",
+            certificate.display()
+        )));
+    }
+    let key = rustls_pemfile::private_key(&mut read(key)?)
+        .map_err(|e| CasError::Remote(format!("{}: {e}", key.display())))?
+        .ok_or_else(|| {
+            CasError::Remote(format!("{}: no PEM private key in the file", key.display()))
+        })?;
+    let mut config = rustls::ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .map_err(|e| CasError::Remote(format!("TLS certificate and key do not match: {e}")))?;
+    config.alpn_protocols = vec![b"h2".to_vec()];
+    Ok(config)
 }
 
 /// What a served request is answered from.
@@ -190,11 +289,14 @@ impl ObjectLocks {
     }
 }
 
-async fn connection(
-    socket: tokio::net::TcpStream,
+async fn connection<S>(
+    stream: S,
     front: Arc<Front>,
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let mut connection = h2::server::handshake(socket).await?;
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let mut connection = h2::server::handshake(stream).await?;
     while let Some(accepted) = connection.accept().await {
         let (request, mut respond) = accepted?;
         let front = front.clone();

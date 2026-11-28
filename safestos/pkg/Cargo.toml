@@ -56,6 +56,11 @@ url = "2"
 # (that is what `Remote` and every older client speak), so the pack proxy can
 # answer it. All three crates are already in the lock as reqwest's own
 # dependencies.
+# Sprint 8.3 — TLS termination in front of the regional server: rustls does
+# the handshake, and this adapter hands `h2` the AsyncRead/AsyncWrite stream it
+# already takes. `ring` keeps one crypto provider across the crate's rustls
+# uses. Already in the lock as reqwest's own dependency.
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
 hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 http-body-util = "0.1"

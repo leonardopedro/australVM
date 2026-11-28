@@ -147,12 +147,18 @@ COMMANDS (implemented over the real subsystems):
                                of downloading whole packs
   serve --origin LOCATOR --region NAME=LOCATOR [--region NAME=LOCATOR]...
         [--listen HOST:PORT] [--legacy-listen HOST:PORT] [--ca-file PEM]
+        [--tls-cert PEM --tls-key PEM]
                                answer the pack wire protocol over h2c from a
                                consistent-hashing ring of regional caches: a
                                client's `http2://` plan and `Range` fetches
                                are served by the owning region, and a cold
                                owner is filled from the origin. Read-only: a
                                PUT is refused, pushes go to the origin.
+                               --tls-cert/--tls-key terminate TLS in front of
+                               the same listener (ALPN h2), so an `https://`
+                               client reaches the ring directly; both are
+                               required together, and the certificate is a
+                               PEM chain with its PEM private key.
                                --legacy-listen also answers the v1 REST
                                protocol over HTTP/1.1 on that port, so a
                                client binary from before the pack protocol
@@ -1864,12 +1870,25 @@ fn cmd_serve(_ctx: &Ctx, args: &[String]) -> Result<String, String> {
     let names: Vec<String> = regions.iter().map(|(name, _)| name.clone()).collect();
 
     let proxy = Arc::new(RegionalProxy::new(regions, origin).map_err(|e| e.to_string())?);
-    let (server, addr) = RegionalServer::bind(listen, proxy.clone()).map_err(|e| e.to_string())?;
+    let (tls_cert, tls_key) = (
+        flag(args, "--tls-cert").map(PathBuf::from),
+        flag(args, "--tls-key").map(PathBuf::from),
+    );
+    let (server, addr) = match (tls_cert.as_deref(), tls_key.as_deref()) {
+        (Some(cert), Some(key)) => RegionalServer::bind_tls(listen, proxy.clone(), cert, key),
+        (None, None) => RegionalServer::bind(listen, proxy.clone()),
+        // Half a pair is not a front: refuse before a port is bound, so a
+        // missing file cannot look like a successful start on cleartext.
+        (Some(_), None) => return Err("--tls-cert needs --tls-key".to_string()),
+        (None, Some(_)) => return Err("--tls-key needs --tls-cert".to_string()),
+    }
+    .map_err(|e| e.to_string())?;
     // Printed before serving, so the address is readable while the process
     // runs; stdout is flushed by `println!`'s newline only when buffered, so
     // stderr is used deliberately for a line that must appear promptly.
     eprintln!(
-        "avm-pkg: serving packs on http://{addr} (origin: {origin_spec}; regions: {})",
+        "avm-pkg: serving packs on {}://{addr} (origin: {origin_spec}; regions: {})",
+        server.scheme(),
         names.join(", ")
     );
     if let Some(v1_listen) = flag(args, "--legacy-listen") {
@@ -2272,6 +2291,67 @@ mod tests {
         )
         .unwrap_err();
         assert!(error.contains("unsigned"), "{error}");
+    }
+
+    /// The TLS pair is all-or-nothing and is read before the port is bound:
+    /// half a pair, or a pair that does not load, must not look like a
+    /// successful start on cleartext. The front itself is measured against a
+    /// real `https://` client in `avm-cas`'s `pack_serve.rs`.
+    #[test]
+    fn serve_refuses_half_a_tls_pair_and_an_unreadable_certificate() {
+        let ts = TempStore::new();
+        let origin = format!("fs:{}", ts._dir.path().join("origin").display());
+        let region = format!("a={origin}");
+
+        let error = cmd_serve(
+            &ts.ctx,
+            &[
+                "--origin".into(),
+                origin.clone(),
+                "--region".into(),
+                region.clone(),
+                "--tls-cert".into(),
+                "/tmp/cert.pem".into(),
+            ],
+        )
+        .unwrap_err();
+        assert!(error.contains("--tls-key"), "{error}");
+
+        let error = cmd_serve(
+            &ts.ctx,
+            &[
+                "--origin".into(),
+                origin,
+                "--region".into(),
+                region,
+                "--tls-key".into(),
+                "/tmp/key.pem".into(),
+            ],
+        )
+        .unwrap_err();
+        assert!(error.contains("--tls-cert"), "{error}");
+
+        let missing = ts._dir.path().join("absent.pem");
+        let error = cmd_serve(
+            &ts.ctx,
+            &[
+                "--origin".into(),
+                format!("fs:{}", ts._dir.path().join("origin").display()),
+                "--region".into(),
+                "a=fs:unused".into(),
+                "--listen".into(),
+                "127.0.0.1:0".into(),
+                "--tls-cert".into(),
+                missing.display().to_string(),
+                "--tls-key".into(),
+                missing.display().to_string(),
+            ],
+        )
+        .unwrap_err();
+        assert!(
+            error.contains(&missing.display().to_string()),
+            "an unreadable certificate was not named: {error}"
+        );
     }
 
     #[test]
