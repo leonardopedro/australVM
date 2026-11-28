@@ -6854,11 +6854,15 @@ why Phase 4 remains the plan's critical path.
 prefix (3 sorts, 30 terms/defs, 21 axioms, 4,280 B `.mmb`) and `mm0-c prefix.mmb < prefix.mm0`
 exits 0. Its tables agree field-for-field with `mm0-rs`'s own `.mmb` for the same theory (the only
 differences are mm0-rs's optional `Save`/`Ref` sharing), and a corrupted proof stream and a mutated
-axiom statement are both rejected by `mm0-c`, so the acceptance is not vacuous. Rungs 4b–4f
-(generated proof streams, then the 104-row sweep) are not started, and Phase 5's self-test covers
-the theory prefix only. The `scripts/verify-invariants` run and the full 3,975-row closure count are
-therefore not yet re-measured; the last recorded closure count remains **3,871 / 3,975**
-(`§13.62l`).
+axiom statement are both rejected by `mm0-c`, so the acceptance is not vacuous. Rung 4b is started
+and blocked: `scripts/mmb_emit.py --artifact DIR` parses `full.mm0` (theorems included), reads the
+`.mm1` proof trees, and encodes `def` bodies, statement tables and `Unfold`/`Cong` conversion
+proofs, but the rule *instantiation* is not finished — `ty_app`'s `a`/`b` (present only in its
+first premise) stay undetermined on `no_proof_of_Empty_pure`, so the emitter refuses rather than
+writing a binary it has not proved. Rungs 4c–4f and Phase 5's remaining controls are not started,
+and the self-test covers the theory prefix only. The `scripts/verify-invariants` run and the full
+3,975-row closure count are therefore not yet re-measured; the last recorded closure count remains
+**3,871 / 3,975** (`§13.62l`).
 
 ---
 

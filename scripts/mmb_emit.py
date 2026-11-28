@@ -54,6 +54,7 @@ CMD_STMT_THM = 0x06
 CMD_PROOF_TERM = 0x10
 CMD_PROOF_TERM_SAVE = 0x11
 CMD_PROOF_REF = 0x12
+CMD_PROOF_THM = 0x14
 CMD_PROOF_HYP = 0x16
 CMD_PROOF_CONV = 0x17
 CMD_PROOF_REFL = 0x18
@@ -145,18 +146,119 @@ def unify_expr(e: tuple, out: bytearray) -> None:
         unify_expr(a, out)
 
 
+def _show(e, limit: int = 160) -> str:
+    """A short, printable form of an expression, for error messages."""
+    s = _show_all(e)
+    return s if len(s) <= limit else s[:limit] + "…"
+
+
+def _show_all(e) -> str:
+    if e[0] == "var":
+        return f"?{e[1]}"
+    if e[0] == "meta":
+        return f"??{e[1]}"
+    if not e[2]:
+        return f"t{e[1]}"
+    return "(" + f"t{e[1]} " + " ".join(_show_all(a) for a in e[2]) + ")"
+
+
+def _unify(pattern, actual, subst: dict, where: str, binds: dict) -> None:
+    """Match a rule's conclusion pattern against the demanded statement.
+
+    Patterns are expressions over the rule's own binders (`("var", i)`); the
+    actual side may still hold *metavariables* (`("meta", k)`) — a parent
+    premise's argument that nothing has fixed yet. `ty_app` is why they exist:
+    its `a` and `b` appear only in its first premise, so they are unknown when
+    the premise is handed to its proof and are bound by whatever that subproof
+    turns out to state. Binding one, from either side, is recorded in `binds`.
+    """
+    if pattern[0] == "meta":
+        old = binds.get(pattern[1])
+        if old is None:
+            binds[pattern[1]] = actual
+        else:
+            _unify(old, actual, subst, where, binds)
+        return
+    if actual[0] == "meta":
+        old = binds.get(actual[1])
+        if old is None:
+            binds[actual[1]] = pattern
+        else:
+            _unify(pattern, old, subst, where, binds)
+        return
+    if pattern[0] == "var":
+        i = pattern[1]
+        old = subst.get(i)
+        if old is None:
+            subst[i] = actual
+        elif old != actual:
+            _unify(old, actual, subst, where, binds)
+        return
+    if actual[0] != "term" or actual[1] != pattern[1] \
+            or len(actual[2]) != len(pattern[2]):
+        raise MathError(
+            f"{where}: expected {_show(pattern)}, the proof demands "
+            f"{_show(actual)}")
+    for p, a in zip(pattern[2], actual[2]):
+        _unify(p, a, subst, where, binds)
+
+
+def _match(p, a, binds: dict, defs: dict, unfold):
+    """`p` holds of `a` once the definitions `a` hides are unfolded.
+
+    The structural counterpart of `_unify`: `p` is a demanded statement (with
+    metavariables for arguments nothing has fixed), `a` is what a declaration
+    actually states, and a definition on `a`'s side is unfolded only at the
+    position where `p` needs it. Returns the read-back of `a`.
+    """
+    while True:
+        if p[0] in ("var", "meta") or a[0] == "meta":
+            _unify(p, a, {}, "match", binds)
+            return a
+        if p[0] == "term" and a[0] == "term" and p[1] == a[1]:
+            if len(p[2]) != len(a[2]):
+                raise MathError(f"arity mismatch: {_show(p)} vs {_show(a)}")
+            return ("term", p[1],
+                    tuple(_match(pi, ai, binds, defs, unfold)
+                          for pi, ai in zip(p[2], a[2])))
+        if a[0] == "term" and a[1] in defs:
+            a = unfold(a)
+            continue
+        raise MathError(
+            f"cannot read {_show(a)} as {_show(p)}: the difference is not a "
+            "definition unfolding")
+
+
+def _inst(pattern, subst: dict, missing=None):
+    """Substitute a rule's arguments into one of its patterns.
+
+    `missing(k)` names an argument that is not fixed yet; without it, that is
+    an error (a def body is always fully applied).
+    """
+    if pattern[0] == "var":
+        v = subst.get(pattern[1])
+        if v is None:
+            if missing is None:
+                raise MathError(
+                    f"argument {pattern[1]} is not determined")
+            return missing(pattern[1])
+        return v
+    return ("term", pattern[1],
+            tuple(_inst(a, subst, missing) for a in pattern[2]))
+
+
 # ── signature ───────────────────────────────────────────────────────────────
 class Decl:
-    """One `sort`/`term`/`def`/`axiom` of the theory, in file order."""
+    """One `sort`/`term`/`def`/`axiom`/`theorem`, in file order."""
 
     def __init__(self, kind, name, binders=None, sort=None, body=None,
                  hyps=None, concl=None):
-        self.kind = kind          # "sort" | "term" | "def" | "axiom"
+        self.kind = kind          # sort|term|def|axiom|theorem
         self.name = name
         self.binders = binders or []   # [(var_name, sort_name)]
         self.sort = sort
         self.body = body          # def value expression
-        self.hyps = hyps or []    # axiom premises, in declaration order
+        self.hyps = hyps or []    # premises, in declaration order
         self.concl = concl
 
 
@@ -262,7 +364,7 @@ def parse_math(text: str, terms: dict[str, tuple[int, int]],
         if tok not in terms:
             raise MathError(f"unknown constant or variable {tok!r} in {text!r}")
         tid, arity = terms[tok]
-        return ("term", tid, [expr() for _ in range(arity)])
+        return ("term", tid, tuple(expr() for _ in range(arity)))
 
     e = expr()
     if pos != len(toks):
@@ -320,6 +422,14 @@ def parse_signature(path: Path) -> list[Decl]:
                      "provable": SORT_PROVABLE, "free": SORT_FREE}[val]
             pos += 1
             continue
+        if val == "pub":
+            # Visibility is a `.mm0`/`.mm1` spelling: the binary statement is
+            # the same either way (`IS_CMD_STMT_LOCAL` only matters for
+            # `local`, which this theory does not use).
+            pos += 1
+            continue
+        if val == "local":
+            raise MathError(f"{path.name}: `local` declarations are not modelled")
         if val == "sort":
             pos += 1
             name = take("ident")
@@ -376,26 +486,66 @@ def parse_signature(path: Path) -> list[Decl]:
             take(";")
             continue
         if val == "theorem":
-            raise MathError(
-                f"{path.name}: `theorem` is not part of the theory prefix; "
-                "generated theorems are emitted from the derivation AST, "
-                "not re-parsed")
+            pos += 1
+            name = take("ident")
+            bs = binders()
+            take(":")
+            stmt = take("math")
+            take(";")
+            out.append(Decl("theorem", name, binders=bs, sort="Prop",
+                            concl=stmt))
+            continue
         raise MathError(f"{path.name}: unknown directive {val!r}")
     return out
+
+
+class Rule:
+    """A theorem-table entry, as a proof obligation: `(args) ; hyps ⊢ concl`.
+
+    `mm0-c`'s `Thm` command takes the *arguments* and the *conclusion* from
+    the stack and then unifies, so a proof stream needs both; the `.mm1` tree
+    records only the subproofs and leaves the instantiation to elaboration.
+    The instantiation is recovered the same way elaboration finds it: by
+    matching the rule's conclusion pattern against the statement the parent
+    demands, top-down.
+    """
+
+    __slots__ = ("id", "name", "nargs", "hyps", "concl")
+
+    def __init__(self, tid: int, name: str, nargs: int, hyps: list,
+                 concl: tuple):
+        self.id = tid
+        self.name = name
+        self.nargs = nargs
+        self.hyps = hyps
+        self.concl = concl
 
 
 class Signature:
     """Sorts, term table and theorem table as `mm0-c` indexes them."""
 
-    def __init__(self, decls: list[Decl]):
+    def __init__(self, decls: list[Decl], proofs: dict[str, object] | None = None):
         self.decls = decls
         self.sorts = [d for d in decls if d.kind == "sort"]
         self.terms = [d for d in decls if d.kind in ("term", "def")]
-        self.thms = [d for d in decls if d.kind == "axiom"]
+        self.thms = [d for d in decls if d.kind in ("axiom", "theorem")]
         self.sort_id = {d.name: i for i, d in enumerate(self.sorts)}
         self.term_id = {d.name: i for i, d in enumerate(self.terms)}
         self.term_sig = {d.name: (i, len(d.binders))
                          for i, d in enumerate(self.terms)}
+        self.proofs = proofs or {}          # theorem name → proof tree
+        # `def` bodies, for `Unfold`: a definition's value as a pattern over its
+        # own binders. This is what a conversion proof expands step by step.
+        self.def_bodies: dict[int, tuple] = {
+            i: self._expr(d, d.body)
+            for i, d in enumerate(self.terms) if d.kind == "def"
+        }
+        self.rules: dict[str, Rule] = {}
+        for i, d in enumerate(self.thms):
+            self.rules[d.name] = Rule(
+                i, d.name, len(d.binders),
+                [self._expr(d, h) for h in d.hyps],
+                self._expr(d, d.concl))
         self.encoded: dict[str, tuple] = {}   # name → (unify bytes, proof bytes)
         self._encode()
 
@@ -442,12 +592,229 @@ class Signature:
                 unify_expr(h, unify)
             unify += pack_cmd(CMD_END)
             proof = bytearray()
-            for h in hyps:
-                proof_expr(h, proof)
-                proof += pack_cmd(CMD_PROOF_HYP)
-            proof_expr(concl, proof)
+            if d.kind == "theorem":
+                node = self.proofs.get(d.name)
+                if node is None:
+                    raise MathError(
+                        f"no proof supplied for theorem {d.name}; the `.mm1` "
+                        "is where the derivation lives")
+                if hyps:
+                    raise MathError(
+                        f"theorem {d.name} has hypotheses; a theorem's own "
+                        "premises need `Hyp` + `Ref` plumbing this emitter has "
+                        "not needed yet")
+                # The heap starts with the declaration's own variables; the
+                # proof's saved constants are numbered after them.
+                self.stmt_args = len(d.binders)
+                self.compile_proof(node, concl, proof)
+            else:
+                for h in hyps:
+                    proof_expr(h, proof)
+                    proof += pack_cmd(CMD_PROOF_HYP)
+                proof_expr(concl, proof)
             proof += pack_cmd(CMD_END)
             self.encoded[d.name] = (bytes(unify), bytes(proof))
+
+    # ── proof terms → proof streams ─────────────────────────────────────────
+    def compile_proof(self, node, concl: tuple, out: bytearray) -> None:
+        """Encode a `.mm1` proof tree as a `mm0-c` proof stream.
+
+        A node is an atom (a rule with no premises) or `(rule subproof…)`, one
+        subproof per hypothesis — the `.mm1` leaves the rule's own arguments to
+        elaboration. The stream needs them, and `Thm` consumes the premises
+        from the stack (its unify stream's `UHyp` pops them in reverse), so the
+        encoding of a node is:
+
+            <subproof 1> … <subproof m>   (leaves |- A1' … |- Am' on the stack)
+            <arg 1> … <arg n>             (the substitution for the rule)
+            <conclusion>
+            Thm(rule)
+
+        The arguments and the conclusion come from unifying the rule's
+        conclusion pattern with the statement the parent already demands, and
+        each premise's expected statement is the same substitution applied to
+        that premise — top-down, the way the `.mm1` elaborates.
+
+        Where the `.mm1` and the binary disagree is `def`: the `.mm0` writes
+        generated assumption statements with `sdK`/`cxK` folded, so a ground
+        axiom's stated conclusion is not the expanded statement its parent
+        demands. Elaboration bridges that by unfolding definitions silently;
+        `mm0-c` requires the steps, so the axiom is derived at its stated form
+        and then converted with `Conv` + `Unfold`/`Cong` (`prove_conv` below).
+        """
+        # Nullary terms are the leaves a conversion cannot otherwise close: two
+        # structurally identical constant terms are two different store nodes
+        # unless the statement shares one, and `Refl` is pointer equality. Save
+        # each constant once and refer to it afterwards. Composites are not
+        # shared; `Cong` walks them instead, which costs commands but no heap.
+        const_slots: dict[tuple, int] = {}
+        heap = [self.stmt_args]
+
+        def emit(e) -> None:
+            if e[0] == "var":
+                out.extend(pack_cmd(CMD_PROOF_REF, e[1]))
+                return
+            if e[0] == "meta":
+                raise MathError(
+                    f"an argument stayed undetermined: {_show(e)} is "
+                    "never bound by any subproof")
+            tid, args = e[1], e[2]
+            if not args:
+                slot = const_slots.get(e)
+                if slot is None:
+                    slot = const_slots[e] = heap[0]
+                    heap[0] += 1
+                    out.extend(pack_cmd(CMD_PROOF_TERM_SAVE, tid))
+                else:
+                    out.extend(pack_cmd(CMD_PROOF_REF, slot))
+                return
+            for a in args:
+                emit(a)
+            out.extend(pack_cmd(CMD_PROOF_TERM, tid))
+
+        def is_def(e) -> bool:
+            return e[0] == "term" and e[1] in self.def_bodies
+
+        def unfold_body(e):
+            """The value of a `def` applied to `e`'s own arguments."""
+            body = self.def_bodies[e[1]]
+            return _inst(body, {k: a for k, a in enumerate(e[2])})
+
+        def match_upto_defs(p, a):
+            """Match the demanded statement `p` against a stated form `a`.
+
+            Returns the expression that `a` has to be read as for the pattern to
+            hold: a definition on the stated side is unfolded only where the
+            pattern asks for structure the definition hides. Every still-open
+            argument is bound by this, which is what makes a ground assumption
+            usable at a premise nothing else has fixed.
+            """
+            return _match(p, a, binds, self.def_bodies, lambda e: unfold_body(e))
+
+        def prove_conv(a, b) -> None:
+            """Emit a proof of the obligation `a =?= b` (`a` the conv side).
+
+            No `ConvCut` cache yet: each obligation is proved where it appears.
+            Definitions are unfolded on whichever side has one; two terms with
+            the same head are compared argument-wise with `Cong`; the leaves are
+            the shared constants and the declaration's own variables, where
+            `Refl` holds because both nodes are literally the same slot.
+            """
+            pending = [(a, b)]
+            while pending:
+                a, b = pending.pop()
+                if a[0] == "term" and b[0] == "term" and a[1] == b[1]:
+                    if len(a[2]) != len(b[2]):
+                        raise MathError(f"arity mismatch: {_show(a)} vs {_show(b)}")
+                    out.extend(pack_cmd(CMD_PROOF_CONG))
+                    for i in range(len(a[2]) - 1, -1, -1):
+                        pending.append((a[2][i], b[2][i]))
+                    continue
+                if a == b and a[0] == "var":
+                    out.extend(pack_cmd(CMD_PROOF_REFL))
+                    continue
+                if is_def(a):
+                    body = unfold_body(a)
+                    emit(body)
+                    out.extend(pack_cmd(CMD_PROOF_UNFOLD))
+                    pending.append((body, b))
+                    continue
+                if is_def(b):
+                    out.extend(pack_cmd(CMD_PROOF_SYMM))
+                    body = unfold_body(b)
+                    emit(body)
+                    out.extend(pack_cmd(CMD_PROOF_UNFOLD))
+                    pending.append((body, a))
+                    continue
+                raise MathError(
+                    f"no conversion from {_show(a)} to {_show(b)}: the statement "
+                    "differs by more than definition unfolding")
+
+        binds: dict[int, tuple] = {}      # metavariable → expression
+        meta_ids: dict[tuple[int, int], int] = {}
+        nodes = [0]                       # metavariable ids
+        keys = [1]                        # one scope per proof node
+
+        def resolve(e):
+            """Replace every metavariable by what it was bound to."""
+            if e[0] == "meta":
+                v = binds.get(e[1])
+                if v is None:
+                    return e
+                return resolve(v)
+            if e[0] == "var":
+                return e
+            return ("term", e[1], tuple(resolve(a) for a in e[2]))
+
+        def meta_for(key, k):
+            mk = (key, k)
+            m = meta_ids.get(mk)
+            if m is None:
+                m = meta_ids[mk] = nodes[0]
+                nodes[0] += 1
+            return ("meta", m)
+
+        work = [("visit", node, concl, 0)]
+        while work:
+            task = work.pop()
+            if task[0] == "apply":
+                _, rule, subst, expected, key = task
+                for i in range(rule.nargs):
+                    if i not in subst:
+                        raise MathError(
+                            f"{rule.name}: argument {i} is not determined by the "
+                            f"conclusion {_show(resolve(expected))}: no subproof "
+                            "fixed it")
+
+                    try:
+                        emit(resolve(subst[i]))
+                    except MathError as exc:
+                        raise MathError(f"{rule.name}: argument {i}: {exc}") \
+                            from None
+                try:
+                    emit(resolve(expected))
+                except MathError as exc:
+                    raise MathError(
+                        f"{rule.name}: conclusion {_show(resolve(expected))}: "
+                        f"{exc}") from None
+                out.extend(pack_cmd(CMD_PROOF_THM, rule.id))
+                continue
+            _, node, expected, key = task
+            if isinstance(node, str):
+                rule, subs = self._rule(node), ()
+            else:
+                rule, subs = self._rule(node[0]), node[1:]
+            if len(subs) != len(rule.hyps):
+                raise MathError(
+                    f"{rule.name}: {len(subs)} subproof(s) for "
+                    f"{len(rule.hyps)} hypothesis(es)")
+            subst: dict[int, tuple] = {}
+            try:
+                _unify(rule.concl, expected, subst, rule.name, binds)
+            except MathError:
+                if subs or rule.nargs:
+                    raise
+                # A ground assumption stated in folded form: derive it as
+                # stated, then convert the result to what the parent wants.
+                want = match_upto_defs(expected, rule.concl)
+                emit(want)
+                emit(rule.concl)
+                out.extend(pack_cmd(CMD_PROOF_THM, rule.id))
+                out.extend(pack_cmd(CMD_PROOF_CONV))
+                prove_conv(want, rule.concl)
+                continue
+            work.append(("apply", rule, subst, expected, key))
+            for sub, hyp in reversed(list(zip(subs, rule.hyps))):
+                want = _inst(hyp, subst, lambda k, _k=key: meta_for(_k, k))
+                ck = keys[0]
+                keys[0] += 1
+                work.append(("visit", sub, want, ck))
+
+    def _rule(self, name: str) -> Rule:
+        rule = self.rules.get(name)
+        if rule is None:
+            raise MathError(f"proof applies unknown rule {name!r}")
+        return rule
 
 
 # ── file assembly ───────────────────────────────────────────────────────────
@@ -510,8 +877,10 @@ def build(sig: Signature) -> bytes:
             buf += empty_stmt(CMD_STMT_TERM)
         elif d.kind == "def":
             buf += stmt(CMD_STMT_TERM, sig.encoded[d.name][1])
-        else:
+        elif d.kind == "axiom":
             buf += stmt(CMD_STMT_AXIOM, sig.encoded[d.name][1])
+        else:
+            buf += stmt(CMD_STMT_THM, sig.encoded[d.name][1])
     buf += pack_cmd(CMD_END)
     buf += b"\0\0\0\0"  # `cmd_unpack` may read 5 bytes past the END
 
@@ -536,7 +905,7 @@ def build(sig: Signature) -> bytes:
     _align(buf, 8)
     p_index = len(buf)
     norm = {"sort": "sort", "term": "term", "def": "term",
-            "axiom": "thm"}
+            "axiom": "thm", "theorem": "thm"}
     by_kind = {k: [(n, o) for kk, n, o in stmt_ofs if norm[kk] == k]
                for k in ("sort", "term", "thm")}
     name_entries_ofs = len(buf) + 8 + 16  # num_entries + one index_record
@@ -589,6 +958,62 @@ def build(sig: Signature) -> bytes:
     return bytes(buf)
 
 
+def parse_proofs(mm1_text: str) -> dict[str, object]:
+    """The `.mm1`'s theorem proofs, as trees of `(rule subproof…)`/atoms.
+
+    The proof file is where the derivation lives; the `.mm0` only states the
+    goal. Parsing is iterative because a derivation nests as deeply as the term
+    it types, and a recursive descent would hit Python's recursion limit on
+    exactly the rows Phase 4 exists to serialize.
+    """
+    import re as _re
+    proofs: dict[str, object] = {}
+    for m in _re.finditer(r"(?:^|\n)\s*(?:pub\s+)?theorem\s+([A-Za-z_][A-Za-z0-9_.]*)\s*:",
+                          mm1_text):
+        name = m.group(1)
+        # `$ statement $ =\n  '(proof);` — the `=` and the quote are separated
+        # by a newline in every artifact the emitter writes.
+        pf = _re.compile(r"=\s*'\s*\(").search(mm1_text, m.end())
+        if pf is None:
+            raise MathError(f"{name}: theorem has no proof (`= '(...)`)")
+        root, _end = _parse_sexpr(mm1_text, pf.end() - 1)
+        proofs[name] = root
+    return proofs
+
+
+def _parse_sexpr(text: str, i: int):
+    """Read one `(...)` term starting at `text[i]`; return (tree, index past it)."""
+    stack: list[list] = []
+    n = len(text)
+    while i < n:
+        c = text[i]
+        if c == "(":
+            stack.append([])
+            i += 1
+        elif c == ")":
+            if not stack:
+                raise MathError("unbalanced proof term")
+            done = tuple(stack.pop())
+            i += 1
+            if stack:
+                stack[-1].append(done)
+            else:
+                return done, i
+        elif c.isspace() or c == "'":
+            i += 1
+        else:
+            j = i
+            while j < n and (text[j].isalnum() or text[j] in "_.-"):
+                j += 1
+            if j == i:
+                raise MathError(f"unexpected {c!r} in proof term at {i}")
+            if not stack:
+                raise MathError("proof term must begin with '('")
+            stack[-1].append(text[i:j])
+            i = j
+    raise MathError("unterminated proof term")
+
+
 def theory_text() -> str:
     """The two theories joined, imports dropped — exactly what the scan feeds
     `mm0-c` as the `.mm0` half of the pair."""
@@ -599,6 +1024,44 @@ def theory_text() -> str:
                 continue
             parts.append(line)
     return "\n".join(parts) + "\n"
+
+
+def artifact(dirpath: Path) -> int:
+    """Emit `full.mmb` for an assembled artifact (`full.mm0` + `full.mm1`).
+
+    This is the Phase 4 replacement for `mm0-rs compile`: the declaration
+    tables come from the `.mm0` `mm0-c` will read, and the proofs come from the
+    `.mm1` proof file the emitter already writes. The binary is then checked by
+    the same `mm0-c` run the scan performs, so nothing is trusted that was not
+    checked before.
+    """
+    mm0 = dirpath / "full.mm0"
+    mm1 = dirpath / "full.mm1"
+    mmb = dirpath / "full.mmb"
+    for p in (mm0, mm1):
+        if not p.exists():
+            print(f"mmb_emit: missing {p}", file=sys.stderr)
+            return 2
+    decls = parse_signature(mm0)
+    proofs = parse_proofs(mm1.read_text())
+    thms = [d for d in decls if d.kind == "theorem"]
+    missing = [d.name for d in thms if d.name not in proofs]
+    if missing:
+        print(f"mmb_emit: no proof for {len(missing)} theorem(s): "
+              f"{', '.join(missing[:3])}", file=sys.stderr)
+        return 2
+    sig = Signature(decls, proofs)
+    data = build(sig)
+    mmb.write_bytes(data)
+    print(f"artifact: {len(sig.sorts)} sorts, {len(sig.terms)} terms/defs, "
+          f"{len(sig.thms)} axioms/theorems, {len(data)} B .mmb "
+          f"({len(thms)} proof stream(s))")
+    rc, log = run_mm0_c(mmb, mm0)
+    if rc == 0:
+        print("mm0-c: accepted the artifact")
+    else:
+        print(f"mm0-c: refused (exit {rc})\n{log.strip()}", file=sys.stderr)
+    return rc
 
 
 def theory_signature() -> Signature:
@@ -638,11 +1101,16 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--prefix", metavar="DIR",
                     help="write the theory prefix .mm0 + .mmb and check it")
+    ap.add_argument("--artifact", metavar="DIR",
+                    help="emit full.mmb from DIR/full.mm0 and DIR/full.mm1, "
+                         "then check it with mm0-c")
     ap.add_argument("--selftest", action="store_true",
                     help="emit and verify the theory prefix in a temp dir")
     args = ap.parse_args()
     if args.prefix:
         return prefix(Path(args.prefix))
+    if args.artifact:
+        return artifact(Path(args.artifact))
     if args.selftest:
         import tempfile
         with tempfile.TemporaryDirectory() as td:
