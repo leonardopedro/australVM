@@ -613,22 +613,58 @@ class Signature:
         # which is what the unify stream's `URef` compares.
         slots: dict[tuple, int] = {}
         heap = [self.stmt_args]
+        counts: dict[tuple, int] = {}
+        counting = [True]
 
         def emit(e) -> None:
+            """Put one node for `e` on the stack.
+
+            Sharing is by *need*, not by convenience. A composite that occurs
+            once is built with `Term`, which costs a stack word and no store; a
+            composite that occurs more than once is saved once and referred to,
+            because `mm0-c` matches a declaration's expression with `URef`,
+            which is pointer equality — a statement that uses `(tcons ?a ?b)`
+            twice must see one node twice, not two equal ones.
+
+            The occurrence counts come from a dry pass, so the first pass
+            records and the second writes. Saving every distinct node instead
+            (the obvious way) exhausts `mm0-c`'s store on the medium
+            `ConLeche.Model` rows: `STORE_SIZE` is 128 MiB and the row that
+            peaks at 87.8 MB under mm0-rs's sharing was rejected as
+            `store overflow`.
+            """
             if e[0] == "var":
-                out.extend(pack_cmd(CMD_PROOF_REF, e[1]))
+                if not counting[0]:
+                    out.extend(pack_cmd(CMD_PROOF_REF, e[1]))
                 return
             if e[0] == "meta":
                 raise MathError("an argument stayed undetermined")
+            if counting[0]:
+                counts[e] = counts.get(e, 0) + 1
+                for a in e[2]:
+                    emit(a)
+                return
+            if not e[2]:
+                slot = slots.get(e)
+                if slot is not None:
+                    out.extend(pack_cmd(CMD_PROOF_REF, slot))
+                    return
+                slot = slots[e] = heap[0]
+                heap[0] += 1
+                out.extend(pack_cmd(CMD_PROOF_TERM_SAVE, e[1]))
+                return
             slot = slots.get(e)
             if slot is not None:
                 out.extend(pack_cmd(CMD_PROOF_REF, slot))
                 return
             for a in e[2]:
                 emit(a)
-            slot = slots[e] = heap[0]
-            heap[0] += 1
-            out.extend(pack_cmd(CMD_PROOF_TERM_SAVE, e[1]))
+            if counts.get(e, 0) > 1:
+                slot = slots[e] = heap[0]
+                heap[0] += 1
+                out.extend(pack_cmd(CMD_PROOF_TERM_SAVE, e[1]))
+            else:
+                out.extend(pack_cmd(CMD_PROOF_TERM, e[1]))
 
         def is_def(e) -> bool:
             return e[0] == "term" and e[1] in self.def_bodies
@@ -841,15 +877,23 @@ class Signature:
             emit(resolve(inst(n.rule.concl, n.mvars)))
             out.extend(pack_cmd(CMD_PROOF_THM, n.rule.id))
 
-        declared = resolve(concl)
-        derived = resolve(inst(root.rule.concl, root.mvars))
-        if declared == derived:
-            emit_node(root)
-        else:
-            emit(declared)
-            emit_node(root)
-            out.extend(pack_cmd(CMD_PROOF_CONV))
-            prove_conv(declared, derived)
+        def emit_all() -> None:
+            declared = resolve(concl)
+            derived = resolve(inst(root.rule.concl, root.mvars))
+            if declared == derived:
+                emit_node(root)
+            else:
+                emit(declared)
+                emit_node(root)
+                out.extend(pack_cmd(CMD_PROOF_CONV))
+                prove_conv(declared, derived)
+
+        emit_all()                     # dry pass: occurrence counts
+        counting[0] = False
+        slots.clear()
+        heap[0] = self.stmt_args
+        del out[:]
+        emit_all()                     # the proof stream itself
 
     def _rule(self, name: str) -> Rule:
         rule = self.rules.get(name)
@@ -1120,7 +1164,14 @@ def artifact(dirpath: Path, dry_run: bool = False) -> int:
     if rc == 0:
         print("mm0-c: accepted the artifact")
     else:
-        print(f"mm0-c: refused (exit {rc})\n{log.strip()}", file=sys.stderr)
+        # The verifier echoes the whole proof on failure; a failing row is
+        # 10^4 rules and 10^7 bytes, so the log goes to a file next to the
+        # binary and only the verdict plus its first lines are printed.
+        logpath = mmb.with_suffix(".mm0c.log")
+        logpath.write_text(log)
+        head = "\n".join(log.strip().splitlines()[:6])
+        print(f"mm0-c: refused (exit {rc}); full log in {logpath}\n{head}",
+              file=sys.stderr)
     return rc
 
 

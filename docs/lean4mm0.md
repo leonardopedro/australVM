@@ -6875,8 +6875,35 @@ premise 1 vs ax_const_0#21`), which is what made the ordering visible.
 theorem's proof stream is then corrupted at its recorded offset and must be refused, the dry run must
 write no file, the build must be byte-deterministic, and the theory prefix is re-checked.
 
-Rungs 4c–4f are not started. The `scripts/verify-invariants` run and the full 3,975-row closure count
-are therefore not yet re-measured; the last recorded closure count remains **3,871 / 3,975**
+**Rung 4c is measured and blocked, not green.** The medium row that exists locally is
+`declQuotPB_at` (118,588,845 B `.mm0`, 118,596,405 B `.mm1`, 10,570 rules, 3,838 assumptions). The
+emitter turns it into a 58,694,704 B `.mmb` (3 sorts, 1,523 terms/defs, 3,860 axioms/theorems) in
+about six minutes with a 4.19 GB peak, and that binary **does verify** — but only when the checker's
+store is enlarged. Measured with a highwater build of the same sources at `STORE_SIZE (1 << 30)`:
+
+| run | verdict | store highwater | wall | peak RSS |
+| --- | --- | --- | --- | --- |
+| `mm0-rs`'s `.mmb`, 6,051,136 B | exit 0 | **87,780,488** | 2.5 s | 208 MB |
+| this emitter's `.mmb`, 58,694,704 B | exit 0 | **146,300,828** | 1.70 s | 318 MB |
+
+The `mm0-rs` line reproduces `§13.62k`'s table exactly, so the harness measures what that section
+measured. Against the 2²⁷ (134,217,728 B) verification build this emitter is **9% over** — it refuses
+with `store overflow` — and against the default 2²⁶ (64 MB) cap both artifacts are.
+
+The gap is the conversions. The artifact states its conclusion with `sdK`/`cxK` folded and its rules
+state the expanded form, so every `sdK` the statement uses needs `Conv` + `Unfold` in the binary;
+`mm0-rs` never emits one because its elaborator picks a single form while resolving the same `.mm0`.
+A conversion cache does not address this — `ConvCut`/`ConvSave` shorten the *proof*, while the store
+is spent on *terms*, and it is terms that are 1.67×. The remedies are the ones `§14.6` already
+lists as the re-plan: (a) emit local theorems (`CMD_STMT_LOCAL_THM`) so each chunked subproof starts
+with a fresh store and heap, or reduce what a conversion materialises.
+
+`CtxOkP.extend` (18,602 rules) and `TgtNodePres.kit._proof_1` (65,334 rules) are not measured:
+their `.mm1` files do not exist locally — the memo keeps statements, not proofs — so checking them
+needs the sweep (`--only`), and both are larger than the row that already overflows.
+
+Rungs 4d–4f are not started. The `scripts/verify-invariants` run and the full 3,975-row closure
+count are therefore not yet re-measured; the last recorded closure count remains **3,871 / 3,975**
 (`§13.62l`).
 
 ---
