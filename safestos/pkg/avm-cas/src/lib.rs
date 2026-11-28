@@ -29,8 +29,10 @@ pub mod engine;
 pub mod hot_store;
 pub mod pack;
 // Sprint 8.3 — the "Express" fetch front: consistent-hashing regional pack
-// caches with read-through fills from the origin.
+// caches with read-through fills from the origin, served over the pack wire
+// protocol (h2c) so a client's range fetch is answered by the ring.
 pub mod regional;
+pub mod serve;
 pub mod sigv4;
 pub mod pack_repo;
 pub mod remote;
@@ -43,6 +45,7 @@ pub use pack_repo::{
     FetchPlan, Lookup, ObjectKind, PackInfo, PackRepo, PlannedObject, PlannedRange,
 };
 pub use regional::{ProxyStats, RegionalProxy, Ring};
+pub use serve::RegionalServer;
 pub use chunker::{chunk_payload, Chunk, ChunkerConfig};
 pub use engine::{ChunkStore, Digest, GcReport, Manifest};
 pub use hot_store::{HotStats, HotStore};

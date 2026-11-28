@@ -21,7 +21,9 @@ use avm_cas::engine::{hex, unhex};
 use avm_cas::hot_store::{HotStats, HotStore};
 use avm_cas::pack::{Pack, PackWriter};
 use avm_cas::pack_repo::PackRepo;
+use avm_cas::regional::RegionalProxy;
 use avm_cas::remote::{block_on, Remote};
+use avm_cas::RegionalServer;
 use avm_cas::{ChunkStore, Digest, Manifest, StoreBackend};
 use avm_eval::{ClosureIndex, Derivation, DerivationId, MemoTable, Plan, PlanLock, Presence};
 use avm_exec::{build_cell, parse_avce, BuildCell, Runner};
@@ -135,6 +137,16 @@ COMMANDS (implemented over the real subsystems):
   pull <manifest-hex> --remote LOCATOR [-o FILE]
                                fetch only the packs (or chunks) the store
                                lacks, then the manifest (fail-closed order)
+  serve --origin LOCATOR --region NAME=LOCATOR [--region NAME=LOCATOR]...
+        [--listen HOST:PORT] [--ca-file PEM]
+                               answer the pack wire protocol over h2c from a
+                               consistent-hashing ring of regional caches: a
+                               client's `http2://` plan and `Range` fetches
+                               are served by the owning region, and a cold
+                               owner is filled from the origin. Read-only: a
+                               PUT is refused, pushes go to the origin.
+                               Prints the bound address, then serves until
+                               interrupted.
   deploy <manifest-hex> --remote LOCATOR --root DIR [--ca-file PEM]
                                materialize the manifest's immutable packs
                                under DIR and atomically switch DIR/current
@@ -204,6 +216,7 @@ fn run(argv: &[String]) -> Result<Option<String>, i32> {
         "load" => cmd_load(&ctx, args),
         "push" => cmd_push(&ctx, args),
         "pull" => cmd_pull(&ctx, args),
+        "serve" => cmd_serve(&ctx, args),
         "deploy" => cmd_deploy(&ctx, args),
         "rollback" => cmd_rollback(&ctx, args),
         "deployment-status" => cmd_deployment_status(&ctx, args),
@@ -298,6 +311,9 @@ const VALUE_FLAGS: &[&str] = &[
     "--jobs",
     "--ca-file",
     "--root",
+    "--listen",
+    "--origin",
+    "--region",
     "--pack-key",
     "--allow-signer",
     "--hot-limit",
@@ -1704,6 +1720,58 @@ fn deployment_root(args: &[String]) -> Result<PathBuf, String> {
         .ok_or_else(|| "a --root <dir> is required".to_string())
 }
 
+/// `serve`: answer the pack wire protocol from a regional ring.
+///
+/// The plan and every byte range are the same calls a client makes
+/// (`POST /packs/plan`, ranges out of `packs/` and `covers/`), but the bytes
+/// come from the region the ring picks, so a repeated pull is a region hit.
+fn cmd_serve(_ctx: &Ctx, args: &[String]) -> Result<String, String> {
+    let listen = flag(args, "--listen").unwrap_or("127.0.0.1:8080");
+    let origin_spec = flag(args, "--origin")
+        .ok_or_else(|| "serve needs --origin <locator>".to_string())?;
+    let ca_file = flag(args, "--ca-file").map(PathBuf::from);
+    let open = |spec: &str| match &ca_file {
+        Some(ca) => PackRepo::open_with_ca(spec, Some(ca)),
+        None => PackRepo::open(spec),
+    };
+
+    let mut regions: Vec<(String, PackRepo)> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] != "--region" {
+            i += 1;
+            continue;
+        }
+        let spec = args
+            .get(i + 1)
+            .ok_or_else(|| "--region needs NAME=LOCATOR".to_string())?;
+        let (name, locator) = spec
+            .split_once('=')
+            .filter(|(name, locator)| !name.is_empty() && !locator.is_empty())
+            .ok_or_else(|| format!("--region {spec}: want NAME=LOCATOR"))?;
+        let repo = open(locator).map_err(|e| format!("region {name}: {e}"))?;
+        regions.push((name.to_string(), repo));
+        i += 2;
+    }
+    if regions.is_empty() {
+        return Err("serve needs at least one --region NAME=LOCATOR".to_string());
+    }
+    let origin = open(origin_spec).map_err(|e| format!("origin: {e}"))?;
+    let names: Vec<String> = regions.iter().map(|(name, _)| name.clone()).collect();
+
+    let proxy = Arc::new(RegionalProxy::new(regions, origin).map_err(|e| e.to_string())?);
+    let (server, addr) = RegionalServer::bind(listen, proxy.clone()).map_err(|e| e.to_string())?;
+    // Printed before serving, so the address is readable while the process
+    // runs; stdout is flushed by `println!`'s newline only when buffered, so
+    // stderr is used deliberately for a line that must appear promptly.
+    eprintln!(
+        "avm-pkg: serving packs on http://{addr} (origin: {origin_spec}; regions: {})",
+        names.join(", ")
+    );
+    block_on(server.serve()).map_err(|e| format!("serve {addr}: {e}"))?;
+    Ok(String::new())
+}
+
 fn cmd_deploy(_ctx: &Ctx, args: &[String]) -> Result<String, String> {
     let id_hex = positionals(args)
         .first()
@@ -1957,6 +2025,34 @@ mod tests {
 
     fn write(path: &Path, bytes: &[u8]) {
         std::fs::write(path, bytes).unwrap();
+    }
+
+    /// `serve` is checked for what it refuses before it binds: the serving
+    /// itself is measured in `avm-cas`'s `pack_serve.rs`, against a real
+    /// `http2://` client, so a CLI test here would only re-assert the port.
+    #[test]
+    fn serve_refuses_a_missing_origin_or_region() {
+        let ts = TempStore::new();
+        let origin = ts._dir.path().join("origin");
+        let origin = format!("fs:{}", origin.display());
+
+        let error = cmd_serve(&ts.ctx, &[]).unwrap_err();
+        assert!(error.contains("--origin"), "{error}");
+
+        let error = cmd_serve(&ts.ctx, &["--origin".to_string(), origin.clone()]).unwrap_err();
+        assert!(error.contains("--region"), "{error}");
+
+        let error = cmd_serve(
+            &ts.ctx,
+            &[
+                "--origin".to_string(),
+                origin,
+                "--region".to_string(),
+                "nope".to_string(),
+            ],
+        )
+        .unwrap_err();
+        assert!(error.contains("NAME=LOCATOR"), "{error}");
     }
 
     #[test]

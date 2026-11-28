@@ -1,0 +1,471 @@
+//! The pack wire protocol served from a [`RegionalProxy`]
+//! (`PLAN_avm_pkg.md` Sprint 8.3).
+//!
+//! A regional cache is only a cache if something answers over the protocol a
+//! client already speaks. [`RegionalServer`] is that listener: it speaks the
+//! same h2c wire protocol the origin daemon does — `POST /packs/plan`,
+//! `POST /packs/lookup`, `GET /packs`, and `GET /packs/<hex>` /
+//! `GET /covers/<hex>` with `Range` — but both the plan and every byte range
+//! are answered through the ring:
+//!
+//! ```text
+//! client ──http2──▶ RegionalServer ──▶ RegionalProxy ──▶ owning region
+//!                                                         │ miss
+//!                                                         ▼
+//!                                                      origin (fill)
+//! ```
+//!
+//! The plan comes from the origin because only the origin knows every object;
+//! the *bytes* come from the region the ring picks, which is what makes the
+//! second fetch of the same pack a region hit. A range is sliced out of the
+//! object the ring returned, and concurrent ranges for one object are
+//! serialised behind one object read (`ObjectLocks`), so a cold fan-out fills
+//! the owner once instead of once per range — a plan fans out to one range
+//! per chunk, and the parallel client would otherwise race a fill per chunk.
+//!
+//! The listener is **read-only**: `PUT`/`DELETE` are refused with `405` and a
+//! message naming the origin, because a regional cache is a fetch front (a
+//! fill is the proxy's own `put_object`, verified against the id in the uri),
+//! not a second place to publish packs.
+
+use std::collections::HashMap;
+use std::net::{SocketAddr, TcpListener};
+use std::sync::{Arc, Mutex};
+
+use bytes::Bytes;
+use futures::lock::Mutex as AsyncMutex;
+use http::{Response, StatusCode};
+
+use crate::engine::{hex, unhex, Digest};
+use crate::pack_repo::FetchPlan;
+use crate::regional::RegionalProxy;
+use crate::CasError;
+
+/// One wire answer: status, headers and body, transport-free.
+struct Reply {
+    status: u16,
+    headers: Vec<(&'static str, String)>,
+    body: Vec<u8>,
+}
+
+impl Reply {
+    fn json(status: u16, value: serde_json::Value) -> Reply {
+        Reply {
+            status,
+            headers: vec![("content-type", "application/json".to_string())],
+            body: serde_json::to_vec(&value).expect("a JSON value serialises"),
+        }
+    }
+
+    fn text(status: u16, text: impl Into<String>) -> Reply {
+        let mut body = text.into();
+        if !body.ends_with('\n') {
+            body.push('\n');
+        }
+        Reply {
+            status,
+            headers: vec![("content-type", "text/plain".to_string())],
+            body: body.into_bytes(),
+        }
+    }
+
+    fn without_body(mut self) -> Reply {
+        self.body.clear();
+        self
+    }
+}
+
+/// A listener that answers the pack wire protocol from a regional cache.
+pub struct RegionalServer {
+    listener: TcpListener,
+    proxy: Arc<RegionalProxy>,
+    locks: ObjectLocks,
+}
+
+impl RegionalServer {
+    /// Binds `listen` (a `host:port`; port `0` lets the OS pick) and returns
+    /// the server with the address it actually bound, so a caller can report
+    /// the port a client should use before serving.
+    ///
+    /// The proxy is shared rather than taken by value so the caller keeps its
+    /// [`crate::ProxyStats`] — a daemon's hit rate is read from the same
+    /// object it serves from.
+    pub fn bind(
+        listen: &str,
+        proxy: Arc<RegionalProxy>,
+    ) -> Result<(RegionalServer, SocketAddr), CasError> {
+        let addr: SocketAddr = listen
+            .parse()
+            .map_err(|e| CasError::Remote(format!("listen address `{listen}`: {e}")))?;
+        let listener = TcpListener::bind(addr)?;
+        // `serve` hands the socket to tokio, which needs it non-blocking.
+        listener.set_nonblocking(true)?;
+        let local = listener.local_addr()?;
+        Ok((
+            RegionalServer {
+                listener,
+                proxy,
+                locks: ObjectLocks::default(),
+            },
+            local,
+        ))
+    }
+
+    pub fn local_addr(&self) -> Result<SocketAddr, CasError> {
+        Ok(self.listener.local_addr()?)
+    }
+
+    /// Accepts connections until the process ends.
+    ///
+    /// Each connection is one client's HTTP/2 session, and each client request
+    /// is handled on its own task, so the ranges of one plan are answered
+    /// concurrently — which is the point of serving over h2c.
+    pub async fn serve(self) -> Result<(), CasError> {
+        let listener = tokio::net::TcpListener::from_std(self.listener)?;
+        let front = Arc::new(Front {
+            proxy: self.proxy,
+            locks: self.locks,
+        });
+        loop {
+            let (socket, _) = listener.accept().await?;
+            let front = front.clone();
+            tokio::spawn(async move {
+                if let Err(error) = connection(socket, front).await {
+                    eprintln!("avm serve: connection ended: {error}");
+                }
+            });
+        }
+    }
+}
+
+/// What a served request is answered from.
+struct Front {
+    proxy: Arc<RegionalProxy>,
+    locks: ObjectLocks,
+}
+
+/// One async lock per object uri.
+///
+/// Without it, a plan that names eight ranges of one cold pack would start
+/// eight concurrent region reads, each miss and each fill the owner from the
+/// origin — the fetch front would download the same object eight times to
+/// answer one plan. Serialising reads of one object makes the second range a
+/// region hit; reads of *different* objects still run in parallel.
+#[derive(Default)]
+struct ObjectLocks {
+    locks: Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
+}
+
+impl ObjectLocks {
+    fn get(&self, uri: &str) -> Arc<AsyncMutex<()>> {
+        let mut locks = self.locks.lock().unwrap();
+        locks
+            .entry(uri.to_string())
+            .or_insert_with(|| Arc::new(AsyncMutex::new(())))
+            .clone()
+    }
+
+    /// Drops the entry once nobody is waiting on it, so the map is bounded by
+    /// the objects currently being read rather than by every uri ever served.
+    fn release(&self, uri: &str, lock: &Arc<AsyncMutex<()>>) {
+        let mut locks = self.locks.lock().unwrap();
+        let last = locks
+            .get(uri)
+            .is_some_and(|held| Arc::strong_count(held) == 1 && Arc::ptr_eq(held, lock));
+        if last {
+            locks.remove(uri);
+        }
+    }
+}
+
+async fn connection(
+    socket: tokio::net::TcpStream,
+    front: Arc<Front>,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let mut connection = h2::server::handshake(socket).await?;
+    while let Some(accepted) = connection.accept().await {
+        let (request, mut respond) = accepted?;
+        let front = front.clone();
+        tokio::spawn(async move {
+            let (parts, mut body) = request.into_parts();
+            let mut request_body = Vec::new();
+            while let Some(chunk) = body.data().await {
+                let Ok(chunk) = chunk else { return };
+                request_body.extend_from_slice(&chunk);
+            }
+            let range = parts
+                .headers
+                .get("range")
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_string);
+            let reply = route(
+                &front,
+                parts.method.as_str(),
+                parts.uri.path(),
+                range.as_deref(),
+                &request_body,
+            )
+            .await;
+            let status = StatusCode::from_u16(reply.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+            let mut response = Response::builder().status(status);
+            for (name, value) in reply.headers {
+                response = response.header(name, value);
+            }
+            let Ok(response) = response.body(()) else { return };
+            let empty = reply.body.is_empty();
+            let Ok(mut stream) = respond.send_response(response, empty) else {
+                return;
+            };
+            if !empty {
+                let _ = stream.send_data(Bytes::from(reply.body), true);
+            }
+        });
+    }
+    Ok(())
+}
+
+/// The router: the same routes the origin daemon serves, answered from the
+/// ring and the origin behind it.
+async fn route(
+    front: &Front,
+    method: &str,
+    path: &str,
+    range: Option<&str>,
+    body: &[u8],
+) -> Reply {
+    let path = path.trim_start_matches('/');
+    match (method, path) {
+        ("POST", "packs/plan") => {
+            let hashes = match asked_hashes(body) {
+                Ok(hashes) => hashes,
+                Err(why) => return Reply::text(400, format!("bad request: {why}")),
+            };
+            match front.proxy.plan_fetch(&hashes).await {
+                Ok(plan) => Reply::json(200, plan_json(&plan)),
+                Err(error) => Reply::text(500, error.to_string()),
+            }
+        }
+        ("POST", "packs/lookup") => {
+            let hashes = match asked_hashes(body) {
+                Ok(hashes) => hashes,
+                Err(why) => return Reply::text(400, format!("bad request: {why}")),
+            };
+            match front.proxy.lookup(&hashes).await {
+                Ok(lookup) => Reply::json(
+                    200,
+                    serde_json::json!({
+                        "missing": lookup.missing.iter().map(|hash| hex(hash)).collect::<Vec<_>>(),
+                        "packs": lookup.packs.iter().map(|id| hex(id)).collect::<Vec<_>>(),
+                    }),
+                ),
+                Err(error) => Reply::text(500, error.to_string()),
+            }
+        }
+        ("GET", "packs") | ("HEAD", "packs") => {
+            let listing = match front.proxy.pack_ids().await {
+                Ok(ids) => serde_json::json!({
+                    "packs": ids
+                        .iter()
+                        .map(|info| serde_json::json!({
+                            "id": hex(&info.id),
+                            "chunks": info.chunks,
+                        }))
+                        .collect::<Vec<_>>(),
+                }),
+                Err(error) => return Reply::text(500, error.to_string()),
+            };
+            let reply = Reply::json(200, listing);
+            if method == "HEAD" {
+                reply.without_body()
+            } else {
+                reply
+            }
+        }
+        ("GET", _) | ("HEAD", _) => {
+            let reply = read_object(front, path, range).await;
+            if method == "HEAD" {
+                reply.without_body()
+            } else {
+                reply
+            }
+        }
+        (_, _) => Reply::text(
+            405,
+            format!(
+                "{method} /{path}: a regional cache is a read front; push packs to the origin"
+            ),
+        ),
+    }
+}
+
+/// `GET packs/<hex>` / `GET covers/<hex>`, from the ring.
+async fn read_object(front: &Front, uri: &str, range: Option<&str>) -> Reply {
+    let valid = matches!(
+        uri.split_once('/'),
+        Some((kind, name))
+            if matches!(kind, "packs" | "covers") && !name.is_empty() && !name.contains('/')
+    );
+    if !valid {
+        return Reply::text(404, format!("/{uri}: no such object route"));
+    }
+    let lock = front.locks.get(uri);
+    let guard = lock.lock().await;
+    let object = front.proxy.get_object(uri).await;
+    drop(guard);
+    front.locks.release(uri, &lock);
+    match object {
+        Ok(object) => sliced(&object, range),
+        Err(CasError::NotFound(_)) => Reply::text(404, format!("{uri}: not in any region or the origin")),
+        Err(error) => Reply::text(502, error.to_string()),
+    }
+}
+
+/// The `Range` answer for one object: `206` with `Content-Range` for a
+/// satisfiable single range, `200` with the whole object otherwise.
+///
+/// The forms follow RFC 7233 the way the origin daemon does: a last byte past
+/// the end is clamped (a client may ask for more than exists), a first byte
+/// past the end is `416` with `Content-Range: bytes */<len>`, and a range
+/// syntax this server does not implement — a multi-range list, or a unit that
+/// is not `bytes` — is *ignored* (`200`, the whole object) rather than
+/// answered wrongly.
+fn sliced(object: &[u8], range: Option<&str>) -> Reply {
+    let whole = || Reply {
+        status: 200,
+        headers: vec![("accept-ranges", "bytes".to_string())],
+        body: object.to_vec(),
+    };
+    let Some((first, last)) = range.and_then(single_range) else {
+        return whole();
+    };
+    let len = object.len() as u64;
+    if first >= len || last < first {
+        return Reply {
+            status: 416,
+            headers: vec![("content-range", format!("bytes */{len}"))],
+            body: Vec::new(),
+        };
+    }
+    let last = last.min(len - 1);
+    Reply {
+        status: 206,
+        headers: vec![("content-range", format!("bytes {first}-{last}/{len}"))],
+        body: object[first as usize..=last as usize].to_vec(),
+    }
+}
+
+/// The one range a `Range` header asks for, or `None` when this server does
+/// not implement that form (and must therefore ignore the header).
+fn single_range(header: &str) -> Option<(u64, u64)> {
+    let spec = header.trim().strip_prefix("bytes=")?;
+    let (first, last) = spec.split_once('-')?;
+    let first: u64 = first.trim().parse().ok()?;
+    let last = if last.trim().is_empty() {
+        u64::MAX
+    } else {
+        last.trim().parse::<u64>().ok()?
+    };
+    Some((first, last))
+}
+
+/// The `hashes` array a `POST /packs/{plan,lookup}` carries.
+fn asked_hashes(body: &[u8]) -> Result<Vec<Digest>, String> {
+    let value: serde_json::Value = serde_json::from_slice(body)
+        .map_err(|error| format!("request body is not JSON: {error}"))?;
+    let hashes = value
+        .get("hashes")
+        .and_then(|value| value.as_array())
+        .ok_or("request has no `hashes` array")?;
+    hashes
+        .iter()
+        .map(|value| {
+            let text = value.as_str().ok_or("a hash is not a string")?;
+            unhex(text).map_err(|error| format!("{text}: {error}"))
+        })
+        .collect()
+}
+
+/// A plan in the wire shape the client parses ([`crate::pack_repo::FetchPlan`]
+/// is built from exactly these fields).
+fn plan_json(plan: &FetchPlan) -> serde_json::Value {
+    let objects: Vec<serde_json::Value> = plan
+        .objects
+        .iter()
+        .map(|object| {
+            serde_json::json!({
+                "kind": object.kind.as_str(),
+                "id": hex(&object.id),
+                "level": object.level,
+                "uri": object.uri,
+                "ranges": object
+                    .ranges
+                    .iter()
+                    .map(|range| serde_json::json!({
+                        "hash": hex(&range.hash),
+                        "offset": range.span.offset,
+                        "stored_len": range.span.stored_len,
+                        "raw_len": range.span.raw_len,
+                        "codec": range.span.codec,
+                    }))
+                    .collect::<Vec<_>>(),
+            })
+        })
+        .collect();
+    serde_json::json!({
+        "objects": objects,
+        "missing": plan.missing.iter().map(|hash| hex(hash)).collect::<Vec<_>>(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{single_range, sliced};
+
+    #[test]
+    fn a_single_range_is_parsed_and_every_other_form_is_left_to_the_whole_object() {
+        assert_eq!(single_range("bytes=0-3"), Some((0, 3)));
+        assert_eq!(single_range("bytes=5-"), Some((5, u64::MAX)));
+        assert_eq!(single_range("bytes= 7 - 9 "), Some((7, 9)));
+        // Forms this server does not implement are None (and therefore 200).
+        assert_eq!(single_range("items=0-3"), None);
+        assert_eq!(single_range("bytes=0-1,4-5"), None);
+        assert_eq!(single_range("bytes=-"), None);
+        assert_eq!(single_range("bytes=0"), None);
+        assert_eq!(single_range("bytes=zero-3"), None);
+    }
+
+    #[test]
+    fn a_satisfiable_range_is_206_and_the_whole_object_is_the_fallback() {
+        let object = b"0123456789";
+
+        let whole = sliced(object, None);
+        assert_eq!(whole.status, 200);
+        assert_eq!(whole.body, object);
+        assert_eq!(whole.headers, vec![("accept-ranges", "bytes".to_string())]);
+
+        let part = sliced(object, Some("bytes=2-4"));
+        assert_eq!(part.status, 206);
+        assert_eq!(part.body, b"234");
+        assert_eq!(part.headers, vec![("content-range", "bytes 2-4/10".to_string())]);
+
+        // Open-ended: the last byte the object has.
+        assert_eq!(sliced(object, Some("bytes=7-")).body, b"789");
+
+        // A last byte past the end is clamped, as RFC 7233 allows.
+        let clamped = sliced(object, Some("bytes=8-99"));
+        assert_eq!(clamped.body, b"89");
+        assert_eq!(clamped.headers[0].1, "bytes 8-9/10");
+
+        // A first byte past the end, and a backwards range, are 416 — not an
+        // empty 206.
+        let past = sliced(object, Some("bytes=10-"));
+        assert_eq!(past.status, 416);
+        assert_eq!(past.headers[0].1, "bytes */10");
+        assert!(past.body.is_empty());
+        assert_eq!(sliced(object, Some("bytes=5-2")).status, 416);
+
+        // An unimplemented form is ignored rather than answered wrongly.
+        assert_eq!(sliced(object, Some("bytes=0-1,4-5")).status, 200);
+        assert_eq!(sliced(object, Some("bytes=0-1,4-5")).body, object);
+    }
+}

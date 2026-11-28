@@ -1221,9 +1221,10 @@ Graft integration without breaking standalone CI:
 - **Task 8.3: Fetch planner, `packfile-uris`-style range fetch, and Express cache.**
   *(started 2026-11-28, §9.6: the server half — the range planner and
   byte-range GETs — the client's cover reader with its HTTP/2 and HTTP/3
-  range fetch, parallel range streaming over one HTTP/2 connection, and the
-  consistent-hashing regional cache proxy are shipped; HTTP/3 streaming and
-  the legacy v1 adapter are not)*
+  range fetch, parallel range streaming over one HTTP/2 connection, the
+  consistent-hashing regional cache proxy and its h2c listener (`avm-pkg
+  serve`) are shipped; HTTP/3 streaming, a TLS front and the legacy v1
+  adapter are not)*
   Return minimal pack-cover URIs + byte ranges for a client's causal
   delta (`have`/`want` over ref versions); stream ranges in parallel over
   HTTP/2 and HTTP/3; add a consistent-hashing regional cache proxy
@@ -1708,12 +1709,63 @@ the test fail with `the ranges were not read in parallel` (`left: 1, right:
 **86 passed, 0 failed, 5 ignored** (was 85); `cargo clippy -p avm-cas
 --all-targets --no-deps -- -D warnings` clean.
 
+**The ring answers the wire protocol (`avm-cas::serve`, `avm-pkg serve`).**
+The proxy was a library front with nothing listening; `RegionalServer` is now
+the listener. `bind(listen, Arc<RegionalProxy>)` returns the bound address
+(port `0` picks one) so a caller can print where to point a client before
+serving, and the proxy is shared rather than consumed so the daemon reads
+`ProxyStats` from the object it serves from. `serve()` is h2c prior knowledge
+— the same transport a `http2:`/`h2c:` locator speaks — and it routes the
+origin daemon's read surface: `POST /packs/plan`, `POST /packs/lookup`,
+`GET /packs`, and `GET`/`HEAD` on `packs/<hex>` and `covers/<hex>` with an
+optional `Range`. The *plan*, the *lookup* and the *listing* come from the
+origin, because only the origin knows every object (a region is a subset of
+it); the **bytes** come through `RegionalProxy`, so a cold owner is filled
+once and every later range is a region hit. Writes are refused: `PUT` and
+`DELETE` answer `405` naming the origin, since a regional cache is a fetch
+front, not a second place to publish packs (a fill is the proxy's own verified
+`put_object`).
+
+Ranges follow the origin daemon's RFC 7233 reading: `206` with `Content-Range`
+for a satisfiable single range, a last byte past the end clamped, a first byte
+past the end `416` with `Content-Range: bytes */<len>` (not an empty `206`),
+and a form this server does not implement — a multi-range list, another unit —
+*ignored* (`200`, the whole object) rather than answered wrongly, which is what
+the RFC allows and what a client can verify against its plan. Concurrent
+ranges of one object are serialised behind one object read (`ObjectLocks`, a
+per-uri async lock whose entry is dropped when nobody waits, so the map is
+bounded by objects in flight): a plan fans out to one range per chunk and the
+parallel client would otherwise start one cold read per range and fill the
+same object from the origin several times. Different objects still read in
+parallel. `avm-pkg serve --origin LOCATOR --region NAME=LOCATOR… [--listen
+HOST:PORT] [--ca-file PEM]` constructs exactly that and prints the bound
+address before blocking on `serve()`; it refuses a missing `--origin`, a
+missing `--region`, and a `--region` without `NAME=LOCATOR` before it binds.
+
+Measured 2026-11-28: `cargo test -p avm-cas` **91 passed, 0 failed, 5 ignored**
+(was 86; three integration tests in `tests/pack_serve.rs` over a real
+`http2://` client and three `fs:` regions, plus two unit tests for the `Range`
+parser and slicer), and `cargo test -p avm-cli` **29 passed** (was 28; the
+refusal test above). The serving test is deliberately measured against a
+broken origin: after the first plan-and-fetch fills the owner,
+`origin/packs` is renamed away and the *same* plan is fetched again — the
+bytes still arrive and the counters move from `(hits, misses, fills) ==
+(1, 1, 1)` to `(3, 1, 1)` with `hit_rate == 0.75`, which is only possible if
+the range answers came from the ring. Only the region the ring names holds
+the pack, which is the same claim from the filesystem's side; a write to the
+front is refused with `405` and leaves every region empty; a range starting
+at end-of-object is `416` and an absent object is `404` through the client's
+own `get_range`/`get_object`. `cargo clippy -p avm-cas --all-targets
+--no-deps -- -D warnings` clean (`avm-cli` still carries pre-existing lints at
+`main.rs:329`/`:1055` — this change adds none of them).
+
 Still open in 8.3, and why: **HTTP/3 range streaming** is not multiplexed —
 `h3_send` opens a QUIC connection per request, so the H3 path stays at one
-lane and only HTTP/2 is claimed as parallel. The proxy is a library front,
-not a daemon: no listener serves the pack wire protocol over it yet, and
-nothing in `avm-cli` constructs one. The **legacy v1 read/write-through
-adapter** is not written. Nothing here reports them as delivered.
+lane and only HTTP/2 is claimed as parallel. The listener speaks **h2c only**:
+an `https:` front (TLS termination in front of the daemon) is not part of it,
+so a client reaches the ring over `http2:`/`h2c:` and a TLS front needs
+the usual reverse proxy. The **legacy v1 read/write-through adapter** is not
+written. Nothing here reports those as delivered.
 
 ## §9.2 Sprint 6 execution record (2026-11-27)
 

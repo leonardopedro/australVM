@@ -36,7 +36,7 @@ use std::sync::Mutex;
 use crate::cover::ChunkSpan;
 use crate::engine::{hex, Digest};
 use crate::pack::{pack_file_name, Pack, PackHash};
-use crate::pack_repo::{PackRepo, PlannedObject};
+use crate::pack_repo::{FetchPlan, Lookup, PackInfo, PackRepo, PlannedObject};
 use crate::CasError;
 
 /// Virtual nodes per region. More points make the distribution tighter and
@@ -212,6 +212,23 @@ impl RegionalProxy {
 
     pub fn stats(&self) -> ProxyStats {
         *self.stats.lock().unwrap()
+    }
+
+    /// The plan the origin would answer, with no bytes read: only the origin
+    /// knows every object, so the ring cannot plan.
+    pub async fn plan_fetch(&self, hashes: &[Digest]) -> Result<FetchPlan, CasError> {
+        self.origin.plan_fetch(hashes).await
+    }
+
+    /// Which of `hashes` no pack covers, answered by the origin (a region is
+    /// a subset of it, so a regional answer could only claim more missing).
+    pub async fn lookup(&self, hashes: &[Digest]) -> Result<Lookup, CasError> {
+        self.origin.lookup(hashes).await
+    }
+
+    /// Every pack the origin holds; the regions are a cache of a subset.
+    pub async fn pack_ids(&self) -> Result<Vec<PackInfo>, CasError> {
+        self.origin.pack_ids().await
     }
 
     /// Reads an object (`packs/<hex>.pack` or `covers/<hex>.cover`) through
