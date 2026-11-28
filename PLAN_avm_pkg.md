@@ -1223,8 +1223,9 @@ Graft integration without breaking standalone CI:
   byte-range GETs — the client's cover reader with its HTTP/2 and HTTP/3
   range fetch, parallel range streaming over one HTTP/2 connection, the
   consistent-hashing regional cache proxy and its h2c listener (`avm-pkg
-  serve`) and the legacy v1 transport and its HTTP/1.1 wire front
-  (`--legacy-listen`) are shipped; a TLS front and front authentication
+  serve`), the legacy v1 transport with its HTTP/1.1 wire front
+  (`--legacy-listen`) and the adapter's shipped CLI caller
+  (`push|pull --legacy`) are shipped; a TLS front and front authentication
   are not)*
   Return minimal pack-cover URIs + byte ranges for a client's causal
   delta (`have`/`want` over ref versions); stream ranges in parallel over
@@ -1897,6 +1898,43 @@ needs a network-level boundary; the manifest and capability seams are
 elsewhere in the plan and are not part of these listeners.
 `avm-uploadd`'s staging seam is in `../graft`, not here. Nothing here reports
 those as delivered.
+
+**The adapter has a shipped caller: `avm-pkg push|pull --legacy`.** A trait
+implementation nobody calls is a seam with no evidence it fits, so the flag
+drives the same two commands through `LegacyAdapter` instead of the pack-native
+path. It is accepted only over a **pack** locator (`fs:`, `http2:`, `h2c:`,
+`quic:`, `h3:`, `https+quic:`, or `--packs`); a plain `http(s)` URL — which is
+the Sprint 5/6 chunk REST cache, not a pack repository — is refused with a
+message naming the pack locators rather than silently ignored, since running
+the v1 transport against the v1 protocol would prove nothing. `push --legacy`
+calls `push_chunks` and `push_manifest` on the adapter: the write is the same
+one immutable L0 pack the pack path writes, so the report keeps its keys and
+adds `via: legacy-adapter`; the adapter's inherent
+`push_chunks_reporting` returns the pack id alongside the count, so `--legacy`
+reports `pack` too instead of leaving it null. `--legacy` writes an **unsigned**
+pack (the v1 transport has no signing step), so `--legacy --pack-key` is
+refused rather than quietly dropping the key. `pull --legacy` calls
+`fetch_manifest` (the adapter verifies the manifest against the id it was
+asked for), then decides trust *before* a byte is fetched, then `pull_chunks`
+— planned ranges, missing chunks only — and persists the manifest last, the
+same fail-closed order as the pack path. Its report says `packs_fetched: null`
+because no whole pack is downloaded for a few wanted chunks; the bytes come
+from the ranges the plan named, which is the claim the `fs:`/`h2c:` counters in
+`pack_legacy.rs`/`pack_v1.rs` measure from the server side.
+
+Measured 2026-11-29: `cargo test -p avm-cli` **31 passed** (was 29).
+`legacy_flag_runs_the_v1_transport_over_a_pack_repository` puts a 300 KB cell,
+pushes it with `--legacy` (one `.pack` in the repository, `pack` non-null), and
+pushes again (`chunks_sent: 0` — the adapter asks before it reads); a fresh
+store then pulls with `--legacy` and reproduces the file byte-for-byte, and a
+second pull from the same store fetches nothing. The same test's
+`via: legacy-adapter` assertions are what fail if the branch ever falls through
+to the pack-native path.
+`legacy_flag_refuses_a_chunk_cache_url_and_pack_signing` pins the two refusals
+above. `cargo test -p avm-cas -p avm-cli` **129 passed (98 + 31), 5 ignored**
+across the suites; `cargo clippy -p avm-cas --all-targets --no-deps -- -D warnings`
+clean (`avm-cli`'s pre-existing lints are unchanged by this: the two files carry
+the same six test-lane lints before and after).
 
 ## §9.2 Sprint 6 execution record (2026-11-27)
 

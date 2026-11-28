@@ -23,8 +23,10 @@ use avm_cas::pack::{Pack, PackWriter};
 use avm_cas::pack_repo::PackRepo;
 use avm_cas::regional::RegionalProxy;
 use avm_cas::remote::{block_on, Remote};
-use avm_cas::{LegacyServer, RegionalServer};
-use avm_cas::{ChunkStore, Digest, Manifest, StoreBackend};
+use avm_cas::{
+    ChunkStore, Digest, LegacyAdapter, LegacyServer, Manifest, RegionalServer, RemoteTransport,
+    StoreBackend,
+};
 use avm_eval::{ClosureIndex, Derivation, DerivationId, MemoTable, Plan, PlanLock, Presence};
 use avm_exec::{build_cell, parse_avce, BuildCell, Runner};
 use std::collections::HashSet;
@@ -127,16 +129,22 @@ COMMANDS (implemented over the real subsystems):
                                their text is relocated too, then each is
                                mapped at base + 0x01000000, +0x02000000, …
                                by the executor.
-  push <manifest-hex> --remote LOCATOR [--pack-key <seed-hex32>]
+  push <manifest-hex> --remote LOCATOR [--pack-key <seed-hex32>] [--legacy]
                                upload only what the repository lacks. A pack
                                locator (fs:, http2:, h2c:, quic:, h3:,
                                https+quic:, or --packs) uploads one
                                immutable L0 pack of the missing chunks,
                                then the manifest; a plain http(s) URL uses
-                               the Sprint 5/6 chunk protocol.
-  pull <manifest-hex> --remote LOCATOR [-o FILE]
+                               the Sprint 5/6 chunk protocol. --legacy runs
+                               the v1 transfer logic unchanged from
+                               avm-cas::LegacyAdapter (the RemoteTransport
+                               seam) over that pack repository.
+  pull <manifest-hex> --remote LOCATOR [-o FILE] [--legacy]
                                fetch only the packs (or chunks) the store
-                               lacks, then the manifest (fail-closed order)
+                               lacks, then the manifest (fail-closed order).
+                               --legacy reads the chunks the plan names as
+                               byte ranges through the same adapter instead
+                               of downloading whole packs
   serve --origin LOCATOR --region NAME=LOCATOR [--region NAME=LOCATOR]...
         [--listen HOST:PORT] [--legacy-listen HOST:PORT] [--ca-file PEM]
                                answer the pack wire protocol over h2c from a
@@ -247,6 +255,20 @@ fn run(argv: &[String]) -> Result<Option<String>, i32> {
 
 fn open_store(ctx: &Ctx) -> Result<ChunkStore, String> {
     ChunkStore::open(&ctx.store_dir).map_err(|e| format!("cannot open store: {e}"))
+}
+
+/// Writes the assembled cell to `-o`, if the caller asked for a file.
+fn write_out(
+    store: &ChunkStore,
+    manifest: &Manifest,
+    args: &[String],
+) -> Result<Option<String>, String> {
+    let Some(out) = flag(args, "-o") else {
+        return Ok(None);
+    };
+    let bytes = store.read_assembled(manifest).map_err(|e| e.to_string())?;
+    std::fs::write(out, &bytes).map_err(|e| format!("write {out}: {e}"))?;
+    Ok(Some(out.to_string()))
 }
 
 /// Size suffix parsing for budgets: `4096`, `256K`, `64M`, `1G` (binary units).
@@ -1508,6 +1530,17 @@ fn remote_from(args: &[String]) -> Result<Remote, String> {
 /// Locators whose path is a pack repository rather than the Sprint 5/6
 /// chunk REST cache. A bare `http(s)://` URL keeps the chunk protocol (the
 /// deployed edge caches still speak it); `--packs` opts a bare URL in.
+/// `--legacy` runs the v1 transfer logic through
+/// [`avm_cas::LegacyAdapter`] instead of the pack-native path, so the same
+/// `RemoteTransport` calls those v1 caches drive are exercised against packs.
+fn legacy_flag(args: &[String]) -> bool {
+    args.iter().any(|argument| argument == "--legacy")
+}
+
+const LEGACY_NEEDS_PACKS: &str = "--legacy is the v1 transport over a pack \
+repository: give a pack locator (fs:, http2:, h2c:, quic:, h3:, https+quic:) \
+with --remote, not a plain http(s) chunk-cache URL";
+
 fn is_pack_locator(spec: &str, args: &[String]) -> bool {
     args.iter().any(|a| a == "--packs")
         || spec.starts_with("fs:")
@@ -1544,6 +1577,9 @@ fn cmd_push(ctx: &Ctx, args: &[String]) -> Result<String, String> {
     if is_pack_locator(spec, args) {
         return push_packs(ctx, args, &id);
     }
+    if legacy_flag(args) {
+        return Err(LEGACY_NEEDS_PACKS.to_string());
+    }
     let remote = remote_from(args)?;
     let store = open_store(ctx)?;
     let manifest = store.get_manifest(&id).map_err(|e| e.to_string())?;
@@ -1569,6 +1605,9 @@ fn push_packs(ctx: &Ctx, args: &[String], id: &Digest) -> Result<String, String>
     let repo = pack_repo_from(args)?;
     let store = open_store(ctx)?;
     let manifest = store.get_manifest(id).map_err(|e| e.to_string())?;
+    if legacy_flag(args) {
+        return push_legacy(repo, &store, id, &manifest, args);
+    }
     let lookup = block_on(repo.lookup(&manifest.chunks)).map_err(|e| e.to_string())?;
     let mut writer = PackWriter::new();
     for chunk in &lookup.missing {
@@ -1619,6 +1658,9 @@ fn cmd_pull(ctx: &Ctx, args: &[String]) -> Result<String, String> {
     if is_pack_locator(spec, args) {
         return pull_packs(ctx, args, &id);
     }
+    if legacy_flag(args) {
+        return Err(LEGACY_NEEDS_PACKS.to_string());
+    }
     let remote = remote_from(args)?;
     let store = open_store(ctx)?;
     // The manifest is fetched (not persisted) first: its chunk list is what
@@ -1631,14 +1673,7 @@ fn cmd_pull(ctx: &Ctx, args: &[String]) -> Result<String, String> {
     let fetched =
         block_on(remote.pull_chunks(&store, &manifest.chunks)).map_err(|e| e.to_string())?;
     store.put_manifest(&manifest).map_err(|e| e.to_string())?;
-    let wrote = match flag(args, "-o") {
-        Some(out) => {
-            let bytes = store.read_assembled(&manifest).map_err(|e| e.to_string())?;
-            std::fs::write(out, &bytes).map_err(|e| format!("write {out}: {e}"))?;
-            Some(out.to_string())
-        }
-        None => None,
-    };
+    let wrote = write_out(&store, &manifest, args)?;
     Ok(serde_json::json!({
         "manifest": hex(&id),
         "name": manifest.name,
@@ -1653,12 +1688,48 @@ fn cmd_pull(ctx: &Ctx, args: &[String]) -> Result<String, String> {
     .to_string())
 }
 
+/// The same push through [`avm_cas::LegacyAdapter`]: one pack of the chunks
+/// no pack covers plus the manifest and its derivation entry, written by the
+/// v1 transport calls rather than the pack-native ones.
+fn push_legacy(
+    repo: PackRepo,
+    store: &ChunkStore,
+    id: &Digest,
+    manifest: &Manifest,
+    args: &[String],
+) -> Result<String, String> {
+    if flag(args, "--pack-key").is_some() {
+        return Err("--legacy writes an unsigned pack; drop --pack-key".to_string());
+    }
+    let adapter = LegacyAdapter::new(repo);
+    let (sent, pack) = block_on(adapter.push_chunks_reporting(store, &manifest.chunks))
+        .map_err(|e| e.to_string())?;
+    block_on(adapter.push_manifest(store, id)).map_err(|e| e.to_string())?;
+    Ok(serde_json::json!({
+        "manifest": hex(id),
+        "name": manifest.name,
+        "version": manifest.version,
+        "bytes": manifest.total_size,
+        "chunks_total": manifest.chunks.len(),
+        "chunks_sent": sent,
+        "pack": pack.map(|pack| hex(&pack)),
+        "remote": adapter.repo().label(),
+        "signed": false,
+        "via": "legacy-adapter",
+        "note": "one immutable L0 pack written by avm-cas::LegacyAdapter (the v1 RemoteTransport over packs); every chunk re-checked against its digest on the way out",
+    })
+    .to_string())
+}
+
 /// Pull through a pack repository: ask which packs cover the manifest's
 /// chunks, download only those, extract the chunks the store lacks, and
 /// persist the manifest last (fail-closed).
 fn pull_packs(ctx: &Ctx, args: &[String], id: &Digest) -> Result<String, String> {
     let repo = pack_repo_from(args)?;
     let store = open_store(ctx)?;
+    if legacy_flag(args) {
+        return pull_legacy(repo, &store, id, args);
+    }
     let bytes = block_on(repo.get_manifest(id)).map_err(|e| e.to_string())?;
     let manifest = Manifest::from_bytes(&bytes)
         .map_err(|e| format!("remote manifest undecodable: {e}"))?;
@@ -1695,14 +1766,7 @@ fn pull_packs(ctx: &Ctx, args: &[String], id: &Digest) -> Result<String, String>
     }
     store.put_chunks(raws).map_err(|e| e.to_string())?;
     store.put_manifest(&manifest).map_err(|e| e.to_string())?;
-    let wrote = match flag(args, "-o") {
-        Some(out) => {
-            let bytes = store.read_assembled(&manifest).map_err(|e| e.to_string())?;
-            std::fs::write(out, &bytes).map_err(|e| format!("write {out}: {e}"))?;
-            Some(out.to_string())
-        }
-        None => None,
-    };
+    let wrote = write_out(&store, &manifest, args)?;
     Ok(serde_json::json!({
         "manifest": hex(id),
         "name": manifest.name,
@@ -1714,6 +1778,40 @@ fn pull_packs(ctx: &Ctx, args: &[String], id: &Digest) -> Result<String, String>
         "remote": repo.label(),
         "wrote": wrote,
         "note": "only packs covering the wanted chunks were fetched; only chunks the store lacked were extracted",
+    })
+    .to_string())
+}
+
+/// The same pull through [`avm_cas::LegacyAdapter`]: the adapter verifies the
+/// manifest's identity, and the chunks come back as the byte ranges the plan
+/// named — no whole pack is downloaded for a few wanted chunks.
+fn pull_legacy(
+    repo: PackRepo,
+    store: &ChunkStore,
+    id: &Digest,
+    args: &[String],
+) -> Result<String, String> {
+    let adapter = LegacyAdapter::new(repo);
+    let manifest = block_on(adapter.fetch_manifest(id)).map_err(|e| e.to_string())?;
+    // Trust is decided before a byte is fetched, as on the v1 path: an
+    // untrusted manifest must not cause chunk downloads.
+    check_manifest_trust(&manifest, &trust_from(args)?)?;
+    let fetched = block_on(adapter.pull_chunks(store, &manifest.chunks))
+        .map_err(|e| e.to_string())?;
+    store.put_manifest(&manifest).map_err(|e| e.to_string())?;
+    let wrote = write_out(store, &manifest, args)?;
+    Ok(serde_json::json!({
+        "manifest": hex(id),
+        "name": manifest.name,
+        "version": manifest.version,
+        "bytes": manifest.total_size,
+        "chunks_total": manifest.chunks.len(),
+        "chunks_fetched": fetched,
+        "packs_fetched": serde_json::Value::Null,
+        "remote": adapter.repo().label(),
+        "wrote": wrote,
+        "via": "legacy-adapter",
+        "note": "chunks fetched as the byte ranges the plan named, through avm-cas::LegacyAdapter; no whole pack was downloaded, and only chunks the store lacked were requested",
     })
     .to_string())
 }
@@ -2068,6 +2166,112 @@ mod tests {
         )
         .unwrap_err();
         assert!(error.contains("NAME=LOCATOR"), "{error}");
+    }
+
+    /// `--legacy` is the shipped caller for `avm_cas::LegacyAdapter`: the same
+    /// push and pull as the pack-native path, driven through the v1
+    /// `RemoteTransport` calls, over a real `fs:` pack repository.
+    #[test]
+    fn legacy_flag_runs_the_v1_transport_over_a_pack_repository() {
+        let ts = TempStore::new();
+        let payload = vec![0x5Au8; 300 * 1024];
+        let file = ts._dir.path().join("cell.bin");
+        write(&file, &payload);
+        let put_out = cmd_put(
+            &ts.ctx,
+            &[file.display().to_string(), "--name".into(), "legacy".into()],
+        )
+        .unwrap();
+        let id = put_out.split_whitespace().next().unwrap().to_string();
+
+        let repo = ts._dir.path().join("repo");
+        let remote = format!("fs:{}", repo.display());
+        let push = cmd_push(
+            &ts.ctx,
+            &[id.clone(), "--remote".into(), remote.clone(), "--legacy".into()],
+        )
+        .unwrap();
+        assert!(push.contains("\"via\":\"legacy-adapter\""), "{push}");
+        assert!(
+            push.contains("\"pack\":\"") && !push.contains("\"pack\":null"),
+            "the adapter reports the pack it wrote: {push}"
+        );
+        let packs: Vec<_> = std::fs::read_dir(repo.join("packs"))
+            .unwrap()
+            .filter_map(|entry| Some(entry.ok()?.file_name()))
+            .collect();
+        assert_eq!(packs.len(), 1, "one pack for the whole cell: {packs:?}");
+
+        // The repository now holds every chunk, so a second push travels
+        // nothing — the adapter asks before it reads.
+        let again = cmd_push(
+            &ts.ctx,
+            &[id.clone(), "--remote".into(), remote.clone(), "--legacy".into()],
+        )
+        .unwrap();
+        assert!(again.contains("\"chunks_sent\":0"), "{again}");
+
+        // Read-through into a fresh store: the chunks come back as the ranges
+        // the plan named, and the manifest is persisted last (fail-closed).
+        let dst = Ctx { store_dir: ts._dir.path().join("dst") };
+        let out = ts._dir.path().join("out.bin");
+        let pull = cmd_pull(
+            &dst,
+            &[
+                id.clone(),
+                "--remote".into(),
+                remote.clone(),
+                "--legacy".into(),
+                "-o".into(),
+                out.display().to_string(),
+            ],
+        )
+        .unwrap();
+        assert!(pull.contains("\"via\":\"legacy-adapter\""), "{pull}");
+        assert_eq!(std::fs::read(&out).unwrap(), payload, "bytes must roundtrip");
+
+        // Pulling again into the same store lacks nothing.
+        let again = cmd_pull(
+            &dst,
+            &[id, "--remote".into(), remote, "--legacy".into()],
+        )
+        .unwrap();
+        assert!(again.contains("\"chunks_fetched\":0"), "{again}");
+    }
+
+    #[test]
+    fn legacy_flag_refuses_a_chunk_cache_url_and_pack_signing() {
+        let ts = TempStore::new();
+        let error = cmd_push(
+            &ts.ctx,
+            &[
+                hex(&[1u8; 32]),
+                "--remote".into(),
+                "http://127.0.0.1:9".into(),
+                "--legacy".into(),
+            ],
+        )
+        .unwrap_err();
+        assert!(error.contains("pack locator"), "{error}");
+
+        let file = ts._dir.path().join("cell.bin");
+        write(&file, b"a cell to push");
+        let put_out = cmd_put(&ts.ctx, &[file.display().to_string()]).unwrap();
+        let id = put_out.split_whitespace().next().unwrap().to_string();
+        let repo = ts._dir.path().join("repo");
+        let error = cmd_push(
+            &ts.ctx,
+            &[
+                id,
+                "--remote".into(),
+                format!("fs:{}", repo.display()),
+                "--legacy".into(),
+                "--pack-key".into(),
+                hex(&[2u8; 32]),
+            ],
+        )
+        .unwrap_err();
+        assert!(error.contains("unsigned"), "{error}");
     }
 
     #[test]

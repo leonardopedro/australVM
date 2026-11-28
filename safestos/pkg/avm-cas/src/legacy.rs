@@ -82,7 +82,7 @@ use hyper_util::rt::TokioIo;
 
 use crate::backend::{RemoteTransport, StoreBackend};
 use crate::engine::{hex, unhex, Digest, Manifest};
-use crate::pack::PackWriter;
+use crate::pack::{PackHash, PackWriter};
 use crate::pack_repo::PackRepo;
 use crate::regional::RegionalProxy;
 use crate::serve::{asked_hashes, Reply};
@@ -111,6 +111,39 @@ impl LegacyAdapter {
     pub fn repo(&self) -> &PackRepo {
         &self.repo
     }
+
+    /// [`RemoteTransport::push_chunks`], plus the id of the pack it wrote (or
+    /// `None` when nothing travelled). The trait only counts because the v1
+    /// protocol has no pack ids to report; the CLI does report one.
+    pub async fn push_chunks_reporting<S: StoreBackend + Sync>(
+        &self,
+        store: &S,
+        ids: &[Digest],
+    ) -> Result<(usize, Option<PackHash>), CasError> {
+        let missing = self.repo.lookup(ids).await?.missing;
+        let mut seen: HashSet<Digest> = HashSet::new();
+        let mut writer = PackWriter::new();
+        let mut carried = 0usize;
+        for id in missing {
+            if !seen.insert(id) {
+                continue;
+            }
+            let raw = store.get_chunk(&id)?;
+            if *blake3::hash(&raw).as_bytes() != id {
+                return Err(CasError::Corrupt(format!(
+                    "local chunk {} does not hash to its id",
+                    hex(&id)
+                )));
+            }
+            writer.add(&raw);
+            carried += 1;
+        }
+        if carried == 0 {
+            return Ok((0, None));
+        }
+        let pack = self.repo.put_pack(&writer.finish(None)).await?;
+        Ok((carried, Some(pack)))
+    }
 }
 
 impl RemoteTransport for LegacyAdapter {
@@ -134,28 +167,7 @@ impl RemoteTransport for LegacyAdapter {
         store: &S,
         ids: &[Digest],
     ) -> Result<usize, CasError> {
-        let missing = self.repo.lookup(ids).await?.missing;
-        let mut seen: HashSet<Digest> = HashSet::new();
-        let mut writer = PackWriter::new();
-        let mut carried = 0usize;
-        for id in missing {
-            if !seen.insert(id) {
-                continue;
-            }
-            let raw = store.get_chunk(&id)?;
-            if *blake3::hash(&raw).as_bytes() != id {
-                return Err(CasError::Corrupt(format!(
-                    "local chunk {} does not hash to its id",
-                    hex(&id)
-                )));
-            }
-            writer.add(&raw);
-            carried += 1;
-        }
-        if carried == 0 {
-            return Ok(0);
-        }
-        self.repo.put_pack(&writer.finish(None)).await?;
+        let (carried, _) = self.push_chunks_reporting(store, ids).await?;
         Ok(carried)
     }
 
