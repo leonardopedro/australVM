@@ -59,6 +59,9 @@ sha2 = "0.10"
 # Sprint 7.3 test only: a self-signed certificate so `--ca-file` and the
 # HTTPS path are exercised against a real TLS handshake, no egress.
 rcgen = "0.14"
+# Sprint 8.3 test only: an h2c server, so the planned byte-range fetch runs
+# over real HTTP/2 prior knowledge rather than an HTTP/1.1 stand-in.
+h2 = "0.4"
 # Sprint 3 — capability policy engine for the sandbox runner (spec §3.1,
 # "Cedar capability queries"); 4.12 is in the offline cache.
 cedar-policy = "4.12"

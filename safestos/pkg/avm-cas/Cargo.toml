@@ -50,3 +50,6 @@ tempfile.workspace = true
 # Sprint 7.3: a loopback HTTPS pack repository with a self-signed cert, so
 # the `--ca-file` path is a real TLS handshake rather than an assumption.
 rcgen.workspace = true
+# Sprint 8.3: an h2c loopback repository, so `POST /packs/plan` and the
+# `Range` GETs it names are measured over HTTP/2.
+h2.workspace = true

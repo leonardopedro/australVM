@@ -8,6 +8,8 @@
 
 #![allow(dead_code)]
 
+pub mod cover;
+
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use avm_cas::engine::hex;

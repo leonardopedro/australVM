@@ -20,19 +20,29 @@
 pub mod backend;
 pub mod chunker;
 pub mod compression;
+// Sprint 8.3 — the client's half of compaction: read a `GAVMCV01` cover and
+// locate the byte range of one chunk inside it.
+pub mod cover;
 pub mod crypto;
 pub mod deploy;
 pub mod engine;
 pub mod hot_store;
 pub mod pack;
+// Sprint 8.3 — the "Express" fetch front: consistent-hashing regional pack
+// caches with read-through fills from the origin.
+pub mod regional;
 pub mod sigv4;
 pub mod pack_repo;
 pub mod remote;
 
 pub use backend::{RemoteTransport, StoreBackend};
 pub use deploy::{DeployReport, Deployment, RollbackReport};
+pub use cover::{ChunkSpan, Cover, COVER_MAGIC};
 pub use pack::{Pack, PackWriter, PackError, PACK_MAGIC};
-pub use pack_repo::{Lookup, PackInfo, PackRepo};
+pub use pack_repo::{
+    FetchPlan, Lookup, ObjectKind, PackInfo, PackRepo, PlannedObject, PlannedRange,
+};
+pub use regional::{ProxyStats, RegionalProxy, Ring};
 pub use chunker::{chunk_payload, Chunk, ChunkerConfig};
 pub use engine::{ChunkStore, Digest, GcReport, Manifest};
 pub use hot_store::{HotStats, HotStore};

@@ -1220,8 +1220,9 @@ Graft integration without breaking standalone CI:
   keeping lower covers available for $O(\log \Delta)$ fetch planning.
 - **Task 8.3: Fetch planner, `packfile-uris`-style range fetch, and Express cache.**
   *(started 2026-11-28, §9.6: the server half — the range planner and
-  byte-range GETs — is shipped; the client's parallel HTTP/2/3 range
-  streaming and both cache proxies are not)*
+  byte-range GETs — the client's cover reader with its HTTP/2 range fetch,
+  and the consistent-hashing regional cache proxy are shipped; parallel
+  range streaming, the HTTP/3 range path and the legacy v1 adapter are not)*
   Return minimal pack-cover URIs + byte ranges for a client's causal
   delta (`have`/`want` over ref versions); stream ranges in parallel over
   HTTP/2 and HTTP/3; add a consistent-hashing regional cache proxy
@@ -1574,11 +1575,96 @@ slice of that range, then check the 416; for an uncompacted pack (where
 records are raw) the fetched range must equal the chunk itself, so the plan's
 offset and length are measured against the payload rather than trusted.
 
-Still open in 8.3, and why: the **client** side (parallel range streaming
-over HTTP/2 and HTTP/3) needs the cover reader in `avm-cas`, which §9.3 keeps
-free of a path dependency on `../graft`; the consistent-hashing regional
-cache proxy and the legacy v1 proxy adapter are not written. Nothing here
-reports them as delivered.
+**Pack-URI range fetch, client half (`avm-cas::cover`, `pack_repo`).**
+
+`avm-cas` now reads the format the daemon writes. `cover::Cover::open`
+parses `GAVMCV01` and checks every invariant its writer guarantees — the
+trailer describes the file exactly, the index is sorted and points at records
+that agree with it, the Bloom filter admits every hash in the index, and
+`coverage` is the digest of the index's hashes — then `locate` answers the
+same `ChunkSpan` the plan is built from, `chunk` decodes one record, and
+`ChunkSpan::{range_header, decode}` is what a range fetch needs on the bytes
+it got back. `Pack::locate` is the L0 twin, so a plan can be checked against
+the object on either side. The format is defined in `../graft` and repeated
+here; §9.3's no-cross-repo-dependency rule still holds, so the reader is a
+second implementation rather than a link.
+
+`PackRepo::plan_fetch` asks the repository (`POST /packs/plan`) over
+`http:`/`https:`/`http2:`/`h3:`; `fs:` computes the same plan locally from
+its `covers/` and `packs/` directories, and `s3:` refuses by name — that
+backend has no plan endpoint and a guess would be worse than an error.
+`fetch_plan` then reads each range with one `Range` request and verifies every
+chunk against the digest it was planned for (and against its `raw_len`), so a
+wrong, short or substituted answer is a corrupt read rather than a silent
+substitution; `fetch_planned` is plan-plus-fetch in one call. On the transport
+side, `HttpStore`'s request path is split into a status-and-body `send` (with
+an extra-header slice) plus `request`/`request_with`, and `h3_send` now
+carries those headers too — one code path for a plain GET, a batched POST and
+a range.
+
+Measured 2026-11-28: `cargo test -p avm-cas` **79 passed, 0 failed, 5
+ignored** (was 75; the four new tests are in `tests/pack_ranges.rs`: the
+reader locates and decodes every record and rejects a flipped record byte; a
+plan over **h2c** (`http2:`, real HTTP/2 prior knowledge against a loopback
+`h2` server) names the ranges that hold each chunk and `fetch_plan` returns
+exactly those bytes, with the plan's spans compared against the cover's own
+index; `fetch_planned` does both in one call; and an endpoint that answers
+`200` instead of `206` is refused rather than sliced at the wrong offset).
+`cargo clippy -p avm-cas --all-targets --no-deps -- -D warnings` clean. The
+reader was also checked once against a cover written by `graft-avm`'s own
+`CoverWriter` (level 2, three zstd records: opened, located, decoded; that
+one-off check is not committed).
+
+**Consistent-hashing regional caches (`avm-cas::regional`).**
+
+`Ring` is the routing primitive: 256 virtual points per region at
+`blake3(name#replica)[..8]`, and an object's owner is the first point
+clockwise from `blake3(uri)`. Because the points do not depend on how many
+regions exist, a membership change only moves the keys the changed region
+owned — the property the test asserts key-by-key for 512 keys over
+`{alpha, beta, gamma}`, then over `{alpha, beta}` (a key may only move if
+`gamma` owned it) and over `{alpha, beta, gamma, delta}` (a key may only move
+*to* `delta`). `order` is the same walk restricted to distinct regions, and
+it is the failover order.
+
+`RegionalProxy` puts that ring in front of a set of regional repositories with
+one `origin` behind them. `get_object` asks the owner; a **miss** goes to the
+origin and the bytes are written into the owner with
+`PackRepo::put_object` — which verifies the bytes against their format *and*
+the id in the uri before they can become another client's hit — so a cold
+region is filled rather than shadowed by asking a neighbouring region. A
+**failure** (a transport error, not an absence) walks the ring, so one bad
+node costs a retry; that answer is counted as a fallback, not a hit on the
+owner. `get_pack` additionally re-parses the pack and checks it names its own
+digest. `fetch_planned` plans against the origin (the only party that knows
+every object) and reads each planned range from the owning region; on a
+region miss it fills the whole object once and slices from the verified bytes,
+so a second range in the same object is a region hit. A rejected fill is
+counted in `fill_failures` and the fetch still returns: a cache that cannot
+be warmed is a performance problem, not a failed read, but it is not silent
+either. `ProxyStats::{hits, fallbacks, misses, fills, fill_failures,
+lookup rate}` is the measured hit rate the acceptance criterion asks for.
+
+Measured 2026-11-28: `cargo test -p avm-cas` **84 passed, 0 failed, 5 ignored**
+(was 79; five new tests in `tests/pack_regional.rs`, over real `fs:`
+repositories): the ring's minimal-movement and failover-order properties; a
+miss filling only the owning region (`(hits, misses, fills) == (0, 1, 1)`,
+then `(1, 1, 1)` with `hit_rate == 0.5`, and the other two region directories
+still cold); a broken owner (a root that is a regular file, so an I/O error,
+not an absence) falling over to the next region with `fallbacks == 1` and a
+clean origin; a planned fetch filling one object for two ranges (one miss +
+one hit) and serving both from the region on the next call (three hits over
+four lookups); and absent hashes reported `missing` without a region lookup.
+`cargo clippy -p avm-cas --all-targets --no-deps -- -D warnings` clean.
+
+Still open in 8.3, and why: the range fetches are **sequential** — the plan is
+range-addressable but nothing yet multiplexes them across one connection, so
+"parallel streaming" is not delivered. The **HTTP/3** transport carries the
+`Range` header now, but no test covers an H3 plan or range (the h3 test server
+predates both endpoints). The proxy is a library front, not a daemon: no
+listener serves the pack wire protocol over it yet, and nothing in `avm-cli`
+constructs one. The **legacy v1 read/write-through adapter** is not written.
+Nothing here reports them as delivered.
 
 ## §9.2 Sprint 6 execution record (2026-11-27)
 

@@ -21,8 +21,12 @@
 //! HEAD   /packs/<64-hex>                 -> 200 present | 404 absent
 //! PUT    /packs/<64-hex>  <pack bytes>   -> 201 stored | 409 id mismatch
 //! GET    /packs/<64-hex>                 -> 200 <pack bytes> | 404
+//! GET    /packs/<64-hex>  Range: bytes=… -> 206 + Content-Range | 416
 //! GET    /packs                          -> 200 {"packs":[{"id":hex,"chunks":N}]}
 //! POST   /packs/lookup {"hashes":[]}     -> 200 {"missing":[],"packs":[]}
+//! POST   /packs/plan   {"hashes":[]}     -> 200 {"objects":[{kind,id,level,uri,
+//!                                              ranges:[{hash,offset,stored_len,
+//!                                              raw_len,codec}]}],"missing":[]}
 //! HEAD/PUT/GET  /manifests/<64-hex>
 //! HEAD/PUT/GET  /derivations/<64-hex>
 //! POST   /derivations/lookup {"derivations":[]}
@@ -34,17 +38,25 @@
 //! cover a chunk set, and the answer is what keeps a pull from downloading
 //! packs it cannot use.
 //!
+//! `POST /packs/plan` answers the same question with byte ranges (Sprint
+//! 8.3): each wanted chunk is attributed to one object — a compacted cover in
+//! preference to an L0 pack — and to the offset and length its index records.
+//! The client then reads exactly those bytes with `Range` requests, one per
+//! chunk, and verifies each against its digest; [`crate::cover`] reads the
+//! covers those plans point into.
+//!
 //! `s3://<bucket>/<prefix>` is the same layout as objects (`packs/<id>.pack`,
 //! `manifests/<id>`, `derivations/<id>`), every request signed with SigV4
 //! (see [`crate::sigv4`]). A lookup there reads a pack's sorted index with two
 //! range requests — the trailer, then the index it names — so deciding what to
 //! fetch never downloads pack bodies.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use crate::cover::{ChunkSpan, Cover, COVER_EXTENSION};
 use crate::engine::{hex, unhex, Digest, Manifest};
 use crate::pack::{
     pack_file_name, Pack, PackHash, PACK_INDEX_ENTRY_LEN, PACK_TRAILER_LEN,
@@ -66,6 +78,52 @@ pub struct Lookup {
 pub struct PackInfo {
     pub id: PackHash,
     pub chunks: usize,
+}
+
+/// One chunk in a fetch plan: the digest asked for, and the byte range the
+/// object's own index says holds it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlannedRange {
+    pub hash: Digest,
+    pub span: ChunkSpan,
+}
+
+/// Which kind of object a plan points at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ObjectKind {
+    /// An immutable L0 pack (`packs/<hex>.pack`).
+    Pack,
+    /// A compacted cover (`covers/<hex>.cover`).
+    Cover,
+}
+
+impl ObjectKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ObjectKind::Pack => "pack",
+            ObjectKind::Cover => "cover",
+        }
+    }
+}
+
+/// One object a fetch plan needs, with the ranges wanted from it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlannedObject {
+    pub kind: ObjectKind,
+    pub id: PackHash,
+    /// The compaction level that made this the choice: 0 for an L0 pack.
+    pub level: u8,
+    /// The repository-relative path the ranges are read from.
+    pub uri: String,
+    pub ranges: Vec<PlannedRange>,
+}
+
+/// A level-aware fetch plan: the fewest objects that cover the wanted
+/// hashes, deepest level first, and the hashes nothing holds.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FetchPlan {
+    pub objects: Vec<PlannedObject>,
+    pub missing: Vec<Digest>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -279,6 +337,73 @@ impl PackRepo {
         }
     }
 
+    /// A fetch plan: for each wanted chunk, the object that holds it and the
+    /// exact byte range of that chunk (`PLAN_avm_pkg.md` Sprint 8.3).
+    ///
+    /// `http:`/`https:`/`http2:`/`h3:` ask the repository (`POST
+    /// /packs/plan`), which is the only party that has read its own covers;
+    /// `fs:` computes the same plan locally over its `covers/` and `packs/`
+    /// directories. `s3:` has no plan endpoint and refuses by name rather
+    /// than guessing — its ranges can still be read by [`Self::fetch_plan`]
+    /// once a plan exists.
+    pub async fn plan_fetch(&self, hashes: &[Digest]) -> Result<FetchPlan, CasError> {
+        match &self.backend {
+            Backend::Fs(store) => store.plan_fetch(hashes),
+            Backend::Http(store) => store.plan_fetch(hashes).await,
+            Backend::S3(_) => Err(CasError::Remote(
+                "s3: has no /packs/plan; ask the repository's HTTP endpoint for a plan".into(),
+            )),
+        }
+    }
+
+    /// Fetches the ranges a plan names — one `Range` request per range — and
+    /// returns the chunks by digest.
+    ///
+    /// Every chunk is checked against the hash it was planned for: a range
+    /// that decodes to the wrong bytes, or to the wrong length, is a corrupt
+    /// answer rather than a silent substitution. That check is what makes the
+    /// plan advisory: the object's bytes are the authority.
+    pub async fn fetch_plan(
+        &self,
+        plan: &FetchPlan,
+    ) -> Result<HashMap<Digest, Vec<u8>>, CasError> {
+        let wanted = plan.objects.iter().map(|object| object.ranges.len()).sum();
+        let mut out = HashMap::with_capacity(wanted);
+        for object in &plan.objects {
+            for range in &object.ranges {
+                let stored = match &self.backend {
+                    Backend::Fs(store) => store.read_range(&object.uri, &range.span)?,
+                    Backend::Http(store) => store.read_range(&object.uri, &range.span).await?,
+                    Backend::S3(store) => store.read_range(&object.uri, &range.span).await?,
+                };
+                let bytes = range.span.decode(&stored)?;
+                let found = *blake3::hash(&bytes).as_bytes();
+                if found != range.hash {
+                    return Err(CasError::Corrupt(format!(
+                        "{}: range {} hashes to {}, the plan wanted {}",
+                        object.uri,
+                        range.span.range_header(),
+                        hex(&found),
+                        hex(&range.hash)
+                    )));
+                }
+                out.insert(range.hash, bytes);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Plan and fetch in one call: the chunks the repository can supply, and
+    /// the hashes it cannot.
+    pub async fn fetch_planned(
+        &self,
+        hashes: &[Digest],
+    ) -> Result<(HashMap<Digest, Vec<u8>>, Vec<Digest>), CasError> {
+        let plan = self.plan_fetch(hashes).await?;
+        let chunks = self.fetch_plan(&plan).await?;
+        Ok((chunks, plan.missing))
+    }
+
     /// Every pack the repository holds.
     pub async fn pack_ids(&self) -> Result<Vec<PackInfo>, CasError> {
         match &self.backend {
@@ -328,6 +453,90 @@ impl PackRepo {
             )));
         }
         Ok(body)
+    }
+
+    /// Read an object at a repository-relative `uri` (`packs/<hex>.pack` or
+    /// `covers/<hex>.cover`), or `None` when the repository does not hold it.
+    ///
+    /// This is the object-level call the regional proxy routes: it names the
+    /// object the plan named, not a kind and a digest.
+    pub async fn get_object(&self, uri: &str) -> Result<Option<Vec<u8>>, CasError> {
+        match &self.backend {
+            Backend::Fs(store) => store.get_uri(uri),
+            Backend::Http(store) => store.request(reqwest::Method::GET, uri, &[]).await,
+            Backend::S3(store) => {
+                let (status, body, _) =
+                    store.request(reqwest::Method::GET, uri, &[], &[]).await?;
+                match status {
+                    200..=299 => Ok(Some(body)),
+                    404 => Ok(None),
+                    _ => Err(CasError::Remote(format!(
+                        "s3: GET {uri}: HTTP {status}{}",
+                        error_body(&body)
+                    ))),
+                }
+            }
+        }
+    }
+
+    /// Store an object at a repository-relative `uri`, after checking it
+    /// against its own format and name.
+    ///
+    /// Only the immutable pack and cover forms are accepted, and the bytes
+    /// must hash to the id in `uri`: this is what a cache fill calls, and a
+    /// filled object becomes another client's hit, so the verification cannot
+    /// be the caller's goodwill.
+    pub async fn put_object(&self, uri: &str, bytes: &[u8]) -> Result<(), CasError> {
+        let (kind, name) = uri
+            .split_once('/')
+            .filter(|(_, name)| !name.is_empty() && !name.contains('/'))
+            .ok_or_else(|| CasError::Remote(format!("{uri}: not a repository path")))?;
+        let stem = match kind {
+            "packs" => name
+                .strip_suffix(".pack")
+                .ok_or_else(|| CasError::Remote(format!("{uri}: a pack is `<hex>.pack`")))?,
+            "covers" => name
+                .strip_suffix(".cover")
+                .ok_or_else(|| CasError::Remote(format!("{uri}: a cover is `<hex>.cover`")))?,
+            other => {
+                return Err(CasError::Remote(format!(
+                    "{uri}: only packs and covers can be stored by uri, not {other}"
+                )))
+            }
+        };
+        let id = unhex(stem)?;
+        if *blake3::hash(bytes).as_bytes() != id {
+            return Err(CasError::Corrupt(format!(
+                "{uri}: bytes do not hash to the id they are stored under"
+            )));
+        }
+        match kind {
+            "packs" => {
+                Pack::open(bytes).map_err(|e| CasError::Corrupt(format!("{uri}: not a pack: {e}")))?;
+            }
+            _ => {
+                Cover::open(bytes)
+                    .map_err(|e| CasError::Corrupt(format!("{uri}: not a cover: {e}")))?;
+            }
+        }
+        match &self.backend {
+            Backend::Fs(store) => store.put(kind, name, bytes),
+            Backend::Http(store) => {
+                store.request(reqwest::Method::PUT, uri, bytes).await?;
+                Ok(())
+            }
+            Backend::S3(store) => store.put(kind, name, bytes).await,
+        }
+    }
+
+    /// Read one object's byte range, over `Range` on HTTP and S3 and from the
+    /// file on disk.
+    pub async fn get_range(&self, uri: &str, span: &ChunkSpan) -> Result<Vec<u8>, CasError> {
+        match &self.backend {
+            Backend::Fs(store) => store.read_range(uri, span),
+            Backend::Http(store) => store.read_range(uri, span).await,
+            Backend::S3(store) => store.read_range(uri, span).await,
+        }
     }
 
     /// Store a manifest's canonical bytes under its identity digest.
@@ -510,6 +719,142 @@ impl FsStore {
         let missing = hashes.iter().copied().filter(|h| !covered.contains(h)).collect();
         Ok(Lookup { missing, packs: packs.into_keys().collect() })
     }
+
+    /// The same plan the daemon computes, over the local `covers/` and
+    /// `packs/` directories: deepest cover first, then an L0 pack only for
+    /// hashes no cover answers.
+    fn plan_fetch(&self, hashes: &[Digest]) -> Result<FetchPlan, CasError> {
+        let mut answered: HashSet<Digest> = HashSet::new();
+        let mut objects = Vec::new();
+
+        let mut covers: Vec<(u8, PackHash, String, Vec<u8>)> = Vec::new();
+        match std::fs::read_dir(self.root.join("covers")) {
+            Ok(entries) => {
+                for entry in entries {
+                    let entry = entry?;
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    let Some(stem) = name.strip_suffix(&format!(".{COVER_EXTENSION}")) else {
+                        continue;
+                    };
+                    let Ok(id) = unhex(stem) else { continue };
+                    let bytes = std::fs::read(entry.path())?;
+                    let cover = Cover::open(&bytes)
+                        .map_err(|e| CasError::Corrupt(format!("cover {name}: {e}")))?;
+                    covers.push((cover.level(), id, name, bytes));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(CasError::Io(e)),
+        }
+        covers.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        for (level, id, name, bytes) in &covers {
+            let cover = Cover::open(bytes)
+                .map_err(|e| CasError::Corrupt(format!("cover {name}: {e}")))?;
+            let ranges = take_ranges(hashes, &mut answered, |hash| cover.locate(hash));
+            if !ranges.is_empty() {
+                objects.push(PlannedObject {
+                    kind: ObjectKind::Cover,
+                    id: *id,
+                    level: *level,
+                    uri: format!("covers/{name}"),
+                    ranges,
+                });
+            }
+        }
+
+        for info in self.pack_ids()? {
+            let name = pack_file_name(&info.id);
+            let bytes = self.get("packs", &name)?;
+            let pack = Pack::open(&bytes).map_err(|e| {
+                CasError::Corrupt(format!("pack {}: {e}", hex(&info.id)))
+            })?;
+            let ranges = take_ranges(hashes, &mut answered, |hash| pack.locate(hash));
+            if !ranges.is_empty() {
+                objects.push(PlannedObject {
+                    kind: ObjectKind::Pack,
+                    id: info.id,
+                    level: 0,
+                    uri: format!("packs/{name}"),
+                    ranges,
+                });
+            }
+        }
+
+        let mut missing = Vec::new();
+        for hash in hashes {
+            if !answered.contains(hash) && !missing.contains(hash) {
+                missing.push(*hash);
+            }
+        }
+        Ok(FetchPlan { objects, missing })
+    }
+
+    /// The path of a repository-relative `uri`. The `uri` comes from a plan or
+    /// a proxy, so it may be remote input: only plain relative components are
+    /// joined.
+    fn object_path(&self, uri: &str) -> Result<PathBuf, CasError> {
+        use std::path::Component;
+        let relative = Path::new(uri);
+        if relative.components().any(|part| !matches!(part, Component::Normal(_))) {
+            return Err(CasError::Corrupt(format!(
+                "{uri} is not a repository path"
+            )));
+        }
+        Ok(self.root.join(relative))
+    }
+
+    /// Reads an object at `uri`, or `None` when it is absent.
+    fn get_uri(&self, uri: &str) -> Result<Option<Vec<u8>>, CasError> {
+        let path = self.object_path(uri)?;
+        match std::fs::read(&path) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(CasError::Io(e)),
+        }
+    }
+
+    /// Reads one object's byte range from disk.
+    fn read_range(&self, uri: &str, span: &ChunkSpan) -> Result<Vec<u8>, CasError> {
+        let path = self.object_path(uri)?;
+        let bytes = std::fs::read(&path).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                CasError::NotFound(path.display().to_string())
+            } else {
+                CasError::Io(e)
+            }
+        })?;
+        let start = usize::try_from(span.offset)
+            .map_err(|_| CasError::Corrupt(format!("{uri}: range offset is not addressable")))?;
+        let end = start + span.stored_len as usize;
+        if end > bytes.len() {
+            return Err(CasError::Corrupt(format!(
+                "{uri}: range {} is outside the {}-byte object",
+                span.range_header(),
+                bytes.len()
+            )));
+        }
+        Ok(bytes[start..end].to_vec())
+    }
+}
+
+/// Takes the ranges for the hashes nothing has answered yet, in request
+/// order, marking each as answered.
+fn take_ranges(
+    hashes: &[Digest],
+    answered: &mut HashSet<Digest>,
+    locate: impl Fn(&Digest) -> Option<ChunkSpan>,
+) -> Vec<PlannedRange> {
+    let mut ranges = Vec::new();
+    for hash in hashes {
+        if answered.contains(hash) {
+            continue;
+        }
+        if let Some(span) = locate(hash) {
+            answered.insert(*hash);
+            ranges.push(PlannedRange { hash: *hash, span });
+        }
+    }
+    ranges
 }
 
 impl HttpStore {
@@ -585,14 +930,52 @@ impl HttpStore {
         key: &str,
         body: &[u8],
     ) -> Result<Option<Vec<u8>>, CasError> {
+        self.request_with(method, key, body, &[]).await
+    }
+
+    /// Sends one request with extra headers (a `Range`), mapping 404 to
+    /// `None` and every other non-2xx status to an error.
+    async fn request_with(
+        &self,
+        method: reqwest::Method,
+        key: &str,
+        body: &[u8],
+        headers: &[(&str, &str)],
+    ) -> Result<Option<Vec<u8>>, CasError> {
+        let (status, bytes) = self.send(method, key, body, headers).await?;
+        if status == 404 {
+            return Ok(None);
+        }
+        if !(200..300).contains(&status) {
+            return Err(CasError::Remote(format!(
+                "{}: HTTP {status}",
+                self.url_for(key)?
+            )));
+        }
+        Ok(Some(bytes))
+    }
+
+    /// The transport itself: reqwest for HTTP/1.1 and HTTP/2, `h3` over QUIC
+    /// for the H3 locators. Status and body only — the callers decide what a
+    /// status means.
+    async fn send(
+        &self,
+        method: reqwest::Method,
+        key: &str,
+        body: &[u8],
+        headers: &[(&str, &str)],
+    ) -> Result<(u16, Vec<u8>), CasError> {
         if self.protocol == HttpProtocol::H3 {
-            return self.h3_request(method, key, body).await;
+            return self.h3_send(method, key, body, headers).await;
         }
         let url = self.url_for(key)?;
         let client = self.client.as_ref().expect("HTTP client");
         let mut request = client.request(method, url.clone());
         if let Some(token) = &self.token {
             request = request.header(reqwest::header::AUTHORIZATION, format!("Bearer {token}"));
+        }
+        for (name, value) in headers {
+            request = request.header(*name, *value);
         }
         if !body.is_empty() {
             request = request.body(body.to_vec());
@@ -601,17 +984,54 @@ impl HttpStore {
             .send()
             .await
             .map_err(|e| CasError::Remote(format!("{url}: {e}")))?;
-        if response.status() == reqwest::StatusCode::NOT_FOUND {
-            return Ok(None);
-        }
-        if !response.status().is_success() {
-            return Err(CasError::Remote(format!("{url}: HTTP {}", response.status())));
-        }
+        let status = response.status().as_u16();
         let bytes = response
             .bytes()
             .await
             .map_err(|e| CasError::Remote(format!("{url}: {e}")))?;
-        Ok(Some(bytes.to_vec()))
+        Ok((status, bytes.to_vec()))
+    }
+
+    /// `POST /packs/plan`: the repository's level-aware fetch plan.
+    async fn plan_fetch(&self, hashes: &[Digest]) -> Result<FetchPlan, CasError> {
+        let body =
+            serde_json::json!({ "hashes": hashes.iter().map(|h| hex(h)).collect::<Vec<_>>() });
+        let Some(reply) = self
+            .request(
+                reqwest::Method::POST,
+                "packs/plan",
+                body.to_string().as_bytes(),
+            )
+            .await?
+        else {
+            return Err(CasError::Remote(
+                "the repository has no /packs/plan (a pre-8.3 cache): fetch through an \
+                 `fs:` repository or upgrade the cache"
+                    .into(),
+            ));
+        };
+        parse_plan(&reply)
+    }
+
+    /// One planned byte range, read with a `Range` request.
+    async fn read_range(&self, uri: &str, span: &ChunkSpan) -> Result<Vec<u8>, CasError> {
+        let range = span.range_header();
+        let (status, bytes) = self
+            .send(reqwest::Method::GET, uri, &[], &[("range", range.as_str())])
+            .await?;
+        if status != 206 {
+            return Err(CasError::Remote(format!(
+                "{uri}: range {range}: HTTP {status} (want 206; the repository must honour Range)"
+            )));
+        }
+        if bytes.len() != span.stored_len as usize {
+            return Err(CasError::Remote(format!(
+                "{uri}: range {range}: answered {} bytes, want {}",
+                bytes.len(),
+                span.stored_len
+            )));
+        }
+        Ok(bytes)
     }
 
     async fn lookup(&self, hashes: &[Digest]) -> Result<Lookup, CasError> {
@@ -707,12 +1127,13 @@ impl HttpStore {
         Ok(out)
     }
 
-    async fn h3_request(
+    async fn h3_send(
         &self,
         method: reqwest::Method,
         key: &str,
         body: &[u8],
-    ) -> Result<Option<Vec<u8>>, CasError> {
+        headers: &[(&str, &str)],
+    ) -> Result<(u16, Vec<u8>), CasError> {
         use bytes::Buf;
         use futures::future::poll_fn;
 
@@ -764,6 +1185,9 @@ impl HttpStore {
         if let Some(token) = &self.token {
             builder = builder.header("authorization", format!("Bearer {token}"));
         }
+        for (name, value) in headers {
+            builder = builder.header(*name, *value);
+        }
         let request = builder
             .body(())
             .map_err(|e| CasError::Remote(format!("HTTP/3 request: {e}")))?;
@@ -788,12 +1212,6 @@ impl HttpStore {
                 .await
                 .map_err(|e| CasError::Remote(format!("HTTP/3 response: {e}")))?;
             let status = response.status().as_u16();
-            if status == 404 {
-                return Ok::<Option<Vec<u8>>, CasError>(None);
-            }
-            if !(200..300).contains(&status) {
-                return Err(CasError::Remote(format!("{url}: HTTP {status}")));
-            }
             let mut out = Vec::new();
             while let Some(mut chunk) = stream
                 .recv_data()
@@ -803,7 +1221,7 @@ impl HttpStore {
                 let bytes = chunk.copy_to_bytes(chunk.remaining());
                 out.extend_from_slice(&bytes);
             }
-            Ok(Some(out))
+            Ok((status, out))
         }
         .await;
 
@@ -1026,6 +1444,27 @@ impl S3Store {
                 error_body(&body)
             ))),
         }
+    }
+
+    /// One planned byte range, read with a signed `Range` GET.
+    async fn read_range(&self, uri: &str, span: &ChunkSpan) -> Result<Vec<u8>, CasError> {
+        let range = span.range_header();
+        let (status, body, _) = self
+            .request(reqwest::Method::GET, uri, &[], &[("range", range.as_str())])
+            .await?;
+        if status != 206 {
+            return Err(CasError::Remote(format!(
+                "s3: {uri}: range {range}: HTTP {status} (want 206; the bucket must honour Range)"
+            )));
+        }
+        if body.len() != span.stored_len as usize {
+            return Err(CasError::Remote(format!(
+                "s3: {uri}: range {range}: answered {} bytes, want {}",
+                body.len(),
+                span.stored_len
+            )));
+        }
+        Ok(body)
     }
 
     /// Object names under `<prefix><kind>/`, as `(name, key)`.
@@ -1257,6 +1696,73 @@ fn xml_unescape(value: &str) -> String {
 /// The object's total size from a `Content-Range: bytes <start>-<end>/<total>`.
 fn content_range_total(header: &str) -> Option<u64> {
     header.rsplit('/').next()?.trim().parse().ok()
+}
+
+/// Parses the answer to `POST /packs/plan`.
+fn parse_plan(body: &[u8]) -> Result<FetchPlan, CasError> {
+    fn bad(what: &str) -> CasError {
+        CasError::Remote(format!("pack plan: {what}"))
+    }
+    fn number(value: &serde_json::Value, name: &str) -> Result<u64, CasError> {
+        value
+            .get(name)
+            .and_then(|v| v.as_u64())
+            .ok_or_else(|| CasError::Remote(format!("pack plan: range has no `{name}`")))
+    }
+
+    let value: serde_json::Value =
+        serde_json::from_slice(body).map_err(|e| CasError::Remote(format!("pack plan: {e}")))?;
+    let objects = value
+        .get("objects")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| bad("no `objects` array"))?;
+    let mut planned = Vec::with_capacity(objects.len());
+    for object in objects {
+        let kind = match object.get("kind").and_then(|v| v.as_str()) {
+            Some("pack") => ObjectKind::Pack,
+            Some("cover") => ObjectKind::Cover,
+            other => return Err(bad(&format!("unknown object kind {other:?}"))),
+        };
+        let id = unhex(object.get("id").and_then(|v| v.as_str()).unwrap_or_default())?;
+        let level = object.get("level").and_then(|v| v.as_u64()).unwrap_or(0);
+        let level = u8::try_from(level).map_err(|_| bad("`level` is not a byte"))?;
+        let uri = object
+            .get("uri")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| bad("an object has no `uri`"))?
+            .to_string();
+        let ranges = object
+            .get("ranges")
+            .and_then(|v| v.as_array())
+            .ok_or_else(|| bad("an object has no `ranges` array"))?;
+        let mut spans = Vec::with_capacity(ranges.len());
+        for range in ranges {
+            let hash = unhex(range.get("hash").and_then(|v| v.as_str()).unwrap_or_default())?;
+            let stored_len = u32::try_from(number(range, "stored_len")?)
+                .map_err(|_| bad("`stored_len` does not fit 32 bits"))?;
+            if stored_len == 0 {
+                return Err(bad("a range names a zero-length record"));
+            }
+            let span = ChunkSpan {
+                offset: number(range, "offset")?,
+                stored_len,
+                raw_len: u32::try_from(number(range, "raw_len")?)
+                    .map_err(|_| bad("`raw_len` does not fit 32 bits"))?,
+                codec: u8::try_from(number(range, "codec")?)
+                    .map_err(|_| bad("`codec` is not a byte"))?,
+            };
+            spans.push(PlannedRange { hash, span });
+        }
+        planned.push(PlannedObject { kind, id, level, uri, ranges: spans });
+    }
+    let missing = value
+        .get("missing")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| bad("no `missing` array"))?
+        .iter()
+        .map(|hash| unhex(hash.as_str().unwrap_or_default()))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(FetchPlan { objects: planned, missing })
 }
 
 fn load_roots(ca_file: Option<&Path>) -> Result<rustls::RootCertStore, CasError> {

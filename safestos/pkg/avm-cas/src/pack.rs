@@ -34,6 +34,8 @@ use std::collections::HashMap;
 
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 
+use crate::cover::ChunkSpan;
+
 /// A chunk's or a pack's BLAKE3 address.
 pub type PackHash = [u8; 32];
 
@@ -338,6 +340,18 @@ impl<'a> Pack<'a> {
         let entry = &self.index[i];
         let start = entry.offset as usize;
         Some(&self.bytes[start..start + entry.len as usize])
+    }
+
+    /// Where `hash`'s bytes live in the file, if this pack holds it. Packs
+    /// store records raw, so `stored_len == raw_len`.
+    pub fn locate(&self, hash: &PackHash) -> Option<ChunkSpan> {
+        let entry = &self.index[self.index.binary_search_by_key(hash, |e| e.hash).ok()?];
+        Some(ChunkSpan {
+            offset: entry.offset,
+            stored_len: entry.len,
+            raw_len: entry.len,
+            codec: CODEC_RAW,
+        })
     }
 
     /// Checks the pack's signature against `key`. An unsigned pack is an

@@ -111,6 +111,7 @@ dependencies = [
  "dashmap",
  "ed25519-dalek",
  "futures",
+ "h2",
  "h3",
  "h3-quinn",
  "hmac",
