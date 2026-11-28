@@ -1219,6 +1219,9 @@ Graft integration without breaking standalone CI:
   compact Bloom/XOR filters, and grace-period cleanup (`--grace-secs`),
   keeping lower covers available for $O(\log \Delta)$ fetch planning.
 - **Task 8.3: Fetch planner, `packfile-uris`-style range fetch, and Express cache.**
+  *(started 2026-11-28, §9.6: the server half — the range planner and
+  byte-range GETs — is shipped; the client's parallel HTTP/2/3 range
+  streaming and both cache proxies are not)*
   Return minimal pack-cover URIs + byte ranges for a client's causal
   delta (`have`/`want` over ref versions); stream ranges in parallel over
   HTTP/2 and HTTP/3; add a consistent-hashing regional cache proxy
@@ -1529,6 +1532,53 @@ silent gap. Measured 2026-11-28 with nixpkgs
 passed**, 0.35 s including bucket creation, and the loopback mock's three
 tests still pass unchanged. Workspace: **199 passed / 6 ignored / 0 failed** (graft-avm and avm-uploadd
 are `../graft` and counted separately, above).
+
+## §9.6 Sprint 8.3 record — started 2026-11-28
+
+**Pack-URI range fetch, server half (`graft-avm::{cover,pack}`,
+`avm-uploadd`).**
+
+A plan is only useful if the client can read the bytes it names, so the
+readers now expose where a chunk lives: `Cover::locate` and `Pack::locate`
+return a `ChunkSpan { offset, stored_len, raw_len, codec }` straight from the
+object's own index. Nothing is inferred from the layout — `chunk()` still
+decodes from a whole file, `locate()` is the same lookup without the read.
+
+`POST /packs/plan` is the range-carrying twin of `POST /packs/lookup`, with
+the same order: covers deepest-first, then an L0 pack only for hashes no
+cover answers, so a client never fetches the same chunk twice. Each object is
+reported once with its `kind`, `id`, `level`, a `uri` (`covers/<hex>` or
+`packs/<hex>`) and one range per chunk (`hash`, `offset`, `stored_len`,
+`raw_len`, `codec`); the cover's Bloom filter is only a cheap skip *before*
+the index, so a false positive falls through to the next candidate instead of
+mis-planning. `missing` lists hashes no stored object holds. The daemon's
+`lookup_packs` and `plan_packs` now share one body parser
+(`requested_hashes`), so the two answers cannot disagree about what a valid
+request is.
+
+`GET /packs/<hex>` and `GET /covers/<hex>` honour a single
+`Range: bytes=start-end` (or open-ended `bytes=start-`): a satisfiable range
+is `206` with `Content-Range`, a last byte past the end is clamped as
+RFC 7233 allows, and a first byte past the end is `416` with
+`Content-Range: bytes */<len>` rather than an empty `206`. `Accept-Ranges:
+bytes` is announced on the full-file answer too. Routing now returns a small
+`Response` (status, headers, body) instead of a bare tuple, because a range
+answer carries headers the old path had no way to send.
+
+Measured 2026-11-28: graft-avm **60 tests** (unchanged; the new locators are
+exercised through the daemon's HTTP tests), avm-uploadd **13 tests** (was 11),
+`cargo clippy -p graft-avm -p avm-uploadd --all-targets --no-deps --
+-D warnings` clean. The two new tests fetch, for a two-pack→L1-cover case,
+every range the plan names and compare the bytes with the cover file's own
+slice of that range, then check the 416; for an uncompacted pack (where
+records are raw) the fetched range must equal the chunk itself, so the plan's
+offset and length are measured against the payload rather than trusted.
+
+Still open in 8.3, and why: the **client** side (parallel range streaming
+over HTTP/2 and HTTP/3) needs the cover reader in `avm-cas`, which §9.3 keeps
+free of a path dependency on `../graft`; the consistent-hashing regional
+cache proxy and the legacy v1 proxy adapter are not written. Nothing here
+reports them as delivered.
 
 ## §9.2 Sprint 6 execution record (2026-11-27)
 
