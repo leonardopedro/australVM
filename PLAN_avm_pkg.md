@@ -1478,15 +1478,43 @@ client that resolved an old cover just before a merge can finish.
 Crash safety lives in the store: `DirStore::put` writes a hidden
 `.<id>.cover.tmp` and renames it into place, `ids()` ignores temp files, and
 `clean_tmp()` is the only restart cleanup — a killed compactor leaves garbage,
-never a truncated `<id>.cover`. A missing input is an error, not a skip. The
-SIGKILL injection this plan's acceptance table asks of the gc/compaction pair
-is **not** in this record; what is tested is the rename/temp-file shape.
+never a truncated `<id>.cover`. A missing input is an error, not a skip.
+`DirStore` resolves an id to either form (an L0 `.pack` or a deeper `.cover`),
+which is what lets one store hold both levels.
+
+The crash window is injected for real, not inferred from the code shape: two
+`#[cfg(unix)]` tests re-exec the test binary (`AVM_COMPACT_CRASH=before-rename`
+or `after-rename`) and the child `kill -KILL`s itself inside `DirStore::put`;
+the parent asserts the child died by **signal 9**. Before the rename nothing
+becomes visible, exactly one temp file is left and `clean_tmp` removes it
+(idempotently), a committed ref in a separate SQLite catalog still reads back,
+and a retry produces a readable L1 cover. After the rename the cover is
+complete and visible, no temp is left, the catalog still reads, and the retry
+reproduces the **identical** cover id — output depends on the input set, not
+on how far the killed run got. The child exits cleanly if the hook never
+fires, so a no-op injection fails the signal assertion instead of passing.
 
 Catalog schema **v2**: `pack_covers.level` (0 = uploaded L0 pack, 1..=3 =
 cover) with a v1→v2 migration that leaves every existing row at level 0.
 `packs_at_level(level)` is the compactor's input and `remove_pack(id)` retires
-a row after the sweep. graft-avm **56 tests** (was 29), `cargo clippy -p
-graft-avm --all-targets --no-deps -- -D warnings` clean.
+a row after the sweep. `Catalog::plan_fetch(hashes)` is the level-aware fetch
+planner: per hash it picks the **deepest** recorded object whose range covers
+it (then the largest), returns the union deepest-first, and lists an absent
+hash once. The range is candidate narrowing — the caller still confirms with
+the chosen cover's index/filter.
+
+**Daemon wiring.** After every verified pack PUT, `avm-uploadd` runs one
+compaction tick over its staged `packs/` and `covers/` (`--compact-fanout`,
+default 8; `--grace-secs`, default 3600), writing covers through the same
+atomic path and retiring inputs only after the grace period. `GET /covers`
+lists them (id, chunks, level), `GET /covers/<id>` serves one, and
+`POST /packs/lookup` answers covers **first** and offers an L0 pack only for
+hashes no cover answers, so a client never fetches both. A compaction failure
+is logged and never fails an upload: the L0 pack is already complete.
+
+Measured 2026-11-28: graft-avm **60 tests** (was 29), avm-uploadd **11** (was
+10), and `cargo clippy -p graft-avm -p avm-uploadd --all-targets --no-deps --
+-D warnings` clean.
 
 **The `s3:` backend against a real MinIO.** `avm-cas/tests/pack_minio.rs`
 starts `minio server` from `MINIO_BIN` (or `PATH`) on a loopback port, creates
@@ -1499,7 +1527,8 @@ backend is only self-consistent. No binary prints a skip (a pass) unless
 silent gap. Measured 2026-11-28 with nixpkgs
 `minio-2025-10-15T17-29-55Z` (insecure package, allowed explicitly): **1
 passed**, 0.35 s including bucket creation, and the loopback mock's three
-tests still pass unchanged. Workspace: **199 passed / 6 ignored / 0 failed**.
+tests still pass unchanged. Workspace: **199 passed / 6 ignored / 0 failed** (graft-avm and avm-uploadd
+are `../graft` and counted separately, above).
 
 ## §9.2 Sprint 6 execution record (2026-11-27)
 
