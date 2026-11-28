@@ -6780,6 +6780,88 @@ sliding-window buffer refill in `mm0-c/parser.c`.
 
 ---
 
+### 14.8 Measured closing numbers for Phases 1–3 (2026-11-28)
+
+Every number below was measured on this host (30 GB RAM, 12 cores) against
+`../con-leche/_out/capstone.ndjson` (export tag `f862588e…`) with the theory tag `ef597f98…`
+unchanged, so the goal band and every `statement_sha256` in the existing ledger are untouched.
+Nothing here is an estimate: rows that could not be made to verify are reported as such.
+
+**Invariants.** `python3 scripts/check-lean-typing-proof` → `OK — 12 artifact(s) across 4 modes
+match lean-typing-proof.golden.tsv, and the split pass is byte-inert when its floor is off`.
+`docs/cic.mm0` and `docs/cic_typing.mm0` were not modified, and `--compact` stayed off in the
+emitter's default, so the golden artifacts are byte-identical; `--no-compact` reproduces the
+pre-§14.5 artifact for a diff, and `cmp` found zero differing bytes on the smoke row, on
+`renameCore`, and on a compact row (`LTP_CHK_MEMO=1` artifacts included).
+
+**Phase 3: artifact size (same declaration, `--spine --no-obligations`, compact off → on).**
+
+| Row | `.mm0` | `.mm1` |
+| --- | ---: | ---: |
+| `EnvModelM.renameCore` | 243,490,900 → **114,428,153 B** (−53.0%) | 251,426,434 → **122,329,687 B** (−51.3%) |
+| `blockTablesStage_of` | 1,051,712,658 → **377,393,846 B** (−64.1%) | — (not measured before) |
+| `abs_re_inner_pairVec_le` (smoke) | 334,821 → **244,288 B** (−27.0%) | — |
+
+The reduction comes from the three §14.5 mechanisms together — content-deduplicated `deq_ax`/
+`ax_type`/`ax_leaf` assumptions, `def cxK` context-spine interning, and 64 KiB `def`-body splits —
+not from the proof writer.
+
+**Phase 1: `--no-obligations` and disk hygiene (`renameCore`, `--compact`).**
+
+| | wall | emit phase | `.mm0` | obligations JSONL |
+| --- | ---: | ---: | ---: | ---: |
+| with obligations | 28.79 s | 23.7 s | 114,428,153 B | 631,633,500 B |
+| `--no-obligations` | **15.23 s** | **10.2 s** | 114,428,153 B | **0 B** |
+
+So the obligation stream the scan always deleted cost 13.6 s (47% of the emit) and 632 MB of disk
+per declaration. Peak RSS was 1.02 GB both ways: the win is I/O and formatting, not memory.
+With `--no-obligations`, the scan's per-declaration work directory is removed on success, leaving
+no `full.mm0`/`full.mm1`/`full.mmb` behind (previously ~17 GB accumulated across a sweep).
+
+**Phase 2: fork-after-index (`ConLeche.Model.no_proof_of_Empty_pure`, 35 rules).**
+
+| Scan mode | scan's own elapsed | process wall, max RSS |
+| --- | ---: | ---: |
+| forked (default) | **0.2 s** | 6.03 s, 191 MB |
+| `--subprocess-emit` | 5.1 s | 11.53 s, 195 MB |
+
+The 5.9 s difference is the `capstone.ndjson` index (SHA-256 off, counted offsets, `ind_decls`/
+`ind_types` reuse) being paid once per scan instead of once per declaration. On the planned 3,975
+declaration sweep that is the ~9 CPU-hours §14.4 named, minus the one index.
+
+**Phase 3: proof writer (linear tuples + iterative writer).** Honest result: no measurable win.
+The smoke row emitted in 37.7 s / 447 MB with the new writer against 36.3 s / 436 MB with the
+pre-change copy in `_build/p3`; `renameCore` 11.3 s / 1.02 GB against 10.1 s / 1.02 GB. Proof text
+was never the dominant copy at these sizes. What it does buy is the removal of the O(N²) worst
+case and, decisively, the `(head, arg, …)` tree that Phase 4 encodes directly.
+
+**The wall that did not move: `mm0-rs` elaboration on the largest rows.** Compact `renameCore`
+now compiles, and the frozen verifier accepts the result:
+
+| `renameCore` | `mm0-rs compile` | `.mmb` | `mm0-c` |
+| --- | ---: | ---: | ---: |
+| non-compact (§14.1) | 373 s, 17.1 GB | 29,966,736 B | 2.74 s, 313 MB |
+| compact | **3:13.4, 20.87 GB** | **10,719,208 B** | **1.32 s, 166 MB**, exit 0 |
+
+`blockTablesStage_of` remains out of reach on this host even idle and compact: `mm0-rs` aborts on
+an allocation after 6:14 at an 18 GiB address-space cap, 6:45 at 24 GiB (25.1 GB RSS), and 7:05 at
+27 GiB (27.5 GB RSS). The compact artifact (377 MB `.mm0`, 401 MB `.mm1`) is well under `mm0-c`'s
+512 MiB input limit; it is `mm0-rs`'s re-expansion of `def sdK` at every use during elaboration
+that is still the ceiling. That is exactly what §14.6's direct `.mmb` synthesis removes, which is
+why Phase 4 remains the plan's critical path.
+
+**Still open.** Phase 4 rung 4a has landed — `scripts/mmb_emit.py --prefix DIR` writes the theory
+prefix (3 sorts, 30 terms/defs, 21 axioms, 4,280 B `.mmb`) and `mm0-c prefix.mmb < prefix.mm0`
+exits 0. Its tables agree field-for-field with `mm0-rs`'s own `.mmb` for the same theory (the only
+differences are mm0-rs's optional `Save`/`Ref` sharing), and a corrupted proof stream and a mutated
+axiom statement are both rejected by `mm0-c`, so the acceptance is not vacuous. Rungs 4b–4f
+(generated proof streams, then the 104-row sweep) are not started, and Phase 5's self-test covers
+the theory prefix only. The `scripts/verify-invariants` run and the full 3,975-row closure count are
+therefore not yet re-measured; the last recorded closure count remains **3,871 / 3,975**
+(`§13.62l`).
+
+---
+
 ## 15. Compositional proof-producing compilation in MM0 (`PC00`–`PC15`)
 
 *(Consolidated from the former `PLAN_proof_chain.md` into this single MM0 proof plan.)*
