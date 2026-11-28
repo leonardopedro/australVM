@@ -10,9 +10,9 @@ mod support;
 
 use std::sync::{Arc, Mutex};
 
-use avm_cas::engine::{Digest, Manifest};
+use avm_cas::engine::{hex, Digest, Manifest};
 use avm_cas::pack::PackWriter;
-use avm_cas::pack_repo::PackRepo;
+use avm_cas::pack_repo::{ObjectKind, PackRepo};
 use avm_cas::remote::block_on;
 use bytes::Buf;
 use http::{Request, Response, StatusCode};
@@ -93,13 +93,18 @@ where
 {
     let method = request.method().as_str().to_string();
     let path = request.uri().path().to_string();
+    let range = request
+        .headers()
+        .get("range")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string);
     let mut body = Vec::new();
     while let Some(mut chunk) = stream.recv_data().await? {
         let bytes = chunk.copy_to_bytes(chunk.remaining());
         body.extend_from_slice(&bytes);
     }
 
-    let (status, response_body) = {
+    let (status, headers, response_body) = {
         let mut state = state.lock().unwrap();
         state.auth.push(
             request
@@ -109,12 +114,14 @@ where
                 .unwrap_or_default()
                 .to_string(),
         );
-        support::handle(&mut state, &method, &path, &body)
+        support::handle_ranged(&mut state, &method, &path, range.as_deref(), &body)
     };
 
-    let response = Response::builder()
-        .status(StatusCode::from_u16(status)?)
-        .body(())?;
+    let mut response = Response::builder().status(StatusCode::from_u16(status)?);
+    for (name, value) in headers {
+        response = response.header(name, value);
+    }
+    let response = response.body(())?;
     stream.send_response(response).await?;
     stream.send_data(B::from(response_body)).await?;
     stream.finish().await?;
@@ -174,4 +181,58 @@ fn h3_pack_repository_round_trips_over_quic() {
         auth.iter().all(|value| value == "Bearer h3-token"),
         "{auth:?}"
     );
+}
+
+/// A pack cover planned and then read range by range over HTTP/3. The h3
+/// server answers `/packs/plan` and honours `Range` from the same `Mock` the
+/// HTTP/1.1 and h2c tests use, so this measures the transport rather than a
+/// second repository implementation.
+#[test]
+fn a_plan_and_its_ranges_are_served_over_http3() {
+    let dir = tempfile::tempdir().unwrap();
+    let ca = dir.path().join("ca.pem");
+
+    // Repetitive payloads, so the cover's records are zstd-compressed and the
+    // range fetch has to decode rather than return the stored bytes.
+    let a = format!("h3-alpha:{}", "payload-".repeat(48)).into_bytes();
+    let b = format!("h3-beta:{}", "payload-".repeat(48)).into_bytes();
+    let cover = support::cover::build(2, &[&a, &b]);
+
+    let state = Arc::new(Mutex::new(Mock::default()));
+    state
+        .lock()
+        .unwrap()
+        .covers
+        .insert(hex(blake3::hash(&cover).as_bytes().as_slice()), cover);
+    let port = serve_h3(state.clone(), ca.clone());
+
+    let repo = PackRepo::open_with_ca(&format!("h3://127.0.0.1:{port}"), Some(&ca))
+        .unwrap()
+        .with_token("h3-token");
+
+    let absent: Digest = [7u8; 32];
+    let plan = block_on(repo.plan_fetch(&[digest(&a), digest(&b), absent])).unwrap();
+    assert_eq!(plan.missing, vec![absent]);
+    assert_eq!(plan.objects.len(), 1, "one cover holds both chunks");
+    assert_eq!(plan.objects[0].kind, ObjectKind::Cover);
+    assert_eq!(plan.objects[0].level, 2);
+    assert_eq!(plan.objects[0].ranges.len(), 2);
+
+    let chunks = block_on(repo.fetch_plan(&plan)).unwrap();
+    assert_eq!(chunks.len(), 2);
+    assert_eq!(chunks[&digest(&a)], a, "the ranged bytes decode to the chunk");
+    assert_eq!(chunks[&digest(&b)], b);
+
+    // The plan and the ranged GETs are two requests over the same h3
+    // connection, both authenticated like the rest.
+    let auth = state.lock().unwrap().auth.clone();
+    assert!(auth.len() >= 3, "{auth:?}");
+    assert!(
+        auth.iter().all(|value| value == "Bearer h3-token"),
+        "{auth:?}"
+    );
+}
+
+fn digest(bytes: &[u8]) -> Digest {
+    *blake3::hash(bytes).as_bytes()
 }

@@ -14,15 +14,14 @@
 
 mod support;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use avm_cas::cover::Cover;
-use avm_cas::engine::{hex, unhex, Digest};
-use avm_cas::pack::{Pack, PackWriter};
+use avm_cas::engine::{hex, Digest};
+use avm_cas::pack::PackWriter;
 use avm_cas::pack_repo::{ObjectKind, PackRepo};
 use avm_cas::remote::block_on;
-use avm_cas::ChunkSpan;
 use bytes::Bytes;
 use http::{Response, StatusCode};
 
@@ -48,92 +47,6 @@ fn pack_of(chunks: &[&[u8]]) -> Vec<u8> {
 // The server: an in-memory repository that plans over its own objects.
 // ---------------------------------------------------------------------------
 
-/// Answers `POST /packs/plan` the way the daemon does: covers deepest-first,
-/// then an L0 pack only for the hashes no cover holds.
-fn plan_answer(body: &[u8], objects: &HashMap<String, Vec<u8>>) -> Vec<u8> {
-    let request: serde_json::Value = serde_json::from_slice(body).unwrap();
-    let wanted: Vec<Digest> = request["hashes"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(|value| unhex(value.as_str().unwrap_or_default()).ok())
-        .collect();
-    let mut answered: HashSet<Digest> = HashSet::new();
-    let mut planned = Vec::new();
-
-    let mut covers: Vec<(u8, String)> = objects
-        .iter()
-        .filter(|(uri, _)| uri.starts_with("covers/"))
-        .map(|(uri, bytes)| {
-            let cover = Cover::open(bytes).unwrap();
-            (cover.level(), uri.clone())
-        })
-        .collect();
-    covers.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-    for (level, uri) in covers {
-        let cover = Cover::open(&objects[&uri]).unwrap();
-        let ranges = ranges_for(&wanted, &mut answered, |hash| cover.locate(hash));
-        if !ranges.is_empty() {
-            planned.push(object_json("cover", &uri, level, ranges));
-        }
-    }
-
-    let mut packs: Vec<String> = objects
-        .iter()
-        .filter(|(uri, _)| uri.starts_with("packs/"))
-        .map(|(uri, _)| uri.clone())
-        .collect();
-    packs.sort();
-    for uri in packs {
-        let pack = Pack::open(&objects[&uri]).unwrap();
-        let ranges = ranges_for(&wanted, &mut answered, |hash| pack.locate(hash));
-        if !ranges.is_empty() {
-            planned.push(object_json("pack", &uri, 0, ranges));
-        }
-    }
-
-    let missing: Vec<String> = wanted
-        .iter()
-        .filter(|hash| !answered.contains(*hash))
-        .map(|hash| hex(hash))
-        .collect();
-    serde_json::to_vec(&serde_json::json!({ "objects": planned, "missing": missing })).unwrap()
-}
-
-fn ranges_for(
-    wanted: &[Digest],
-    answered: &mut HashSet<Digest>,
-    locate: impl Fn(&Digest) -> Option<ChunkSpan>,
-) -> Vec<serde_json::Value> {
-    let mut out = Vec::new();
-    for hash in wanted {
-        if answered.contains(hash) {
-            continue;
-        }
-        let Some(span) = locate(hash) else { continue };
-        answered.insert(*hash);
-        out.push(serde_json::json!({
-            "hash": hex(hash),
-            "offset": span.offset,
-            "stored_len": span.stored_len,
-            "raw_len": span.raw_len,
-            "codec": span.codec,
-        }));
-    }
-    out
-}
-
-fn object_json(
-    kind: &str,
-    uri: &str,
-    level: u8,
-    ranges: Vec<serde_json::Value>,
-) -> serde_json::Value {
-    let name = uri.rsplit('/').next().unwrap();
-    let id = name.split('.').next().unwrap();
-    serde_json::json!({ "kind": kind, "id": id, "level": level, "uri": uri, "ranges": ranges })
-}
-
 fn answer(
     path: &str,
     range: Option<&str>,
@@ -142,7 +55,11 @@ fn answer(
     honour_range: bool,
 ) -> (StatusCode, Vec<(&'static str, String)>, Vec<u8>) {
     if path == "packs/plan" {
-        return (StatusCode::OK, Vec::new(), plan_answer(body, objects));
+        return (
+            StatusCode::OK,
+            Vec::new(),
+            support::plan_answer(body, objects),
+        );
     }
     let Some(object) = objects.get(path) else {
         return (StatusCode::NOT_FOUND, Vec::new(), b"not found\n".to_vec());

@@ -1220,9 +1220,9 @@ Graft integration without breaking standalone CI:
   keeping lower covers available for $O(\log \Delta)$ fetch planning.
 - **Task 8.3: Fetch planner, `packfile-uris`-style range fetch, and Express cache.**
   *(started 2026-11-28, §9.6: the server half — the range planner and
-  byte-range GETs — the client's cover reader with its HTTP/2 range fetch,
-  and the consistent-hashing regional cache proxy are shipped; parallel
-  range streaming, the HTTP/3 range path and the legacy v1 adapter are not)*
+  byte-range GETs — the client's cover reader with its HTTP/2 and HTTP/3
+  range fetch, and the consistent-hashing regional cache proxy are shipped;
+  parallel range streaming and the legacy v1 adapter are not)*
   Return minimal pack-cover URIs + byte ranges for a client's causal
   delta (`have`/`want` over ref versions); stream ranges in parallel over
   HTTP/2 and HTTP/3; add a consistent-hashing regional cache proxy
@@ -1657,14 +1657,26 @@ one hit) and serving both from the region on the next call (three hits over
 four lookups); and absent hashes reported `missing` without a region lookup.
 `cargo clippy -p avm-cas --all-targets --no-deps -- -D warnings` clean.
 
+**The same plan travels over HTTP/3.** The h3 test server predated both
+endpoints, so the transport carried a `Range` header that nothing measured.
+The shareable mock (`tests/support/mod.rs`) now answers `POST /packs/plan` and
+a `Range` GET (206 with `content-range`, 416 when the range does not fit) from
+one implementation, and `pack_ranges.rs` (h2c) and `pack_h3.rs` both serve
+from it — so a protocol difference cannot hide behind a second repository.
+`a_plan_and_its_ranges_are_served_over_http3` plans two chunks of a level-2
+cover over `h3:`, asserts the plan names that cover at level 2 with two
+ranges, fetches both, and checks the decoded bytes equal the chunks (the
+records are zstd-compressed, so the range has to be sliced and decoded rather
+than returned whole) and that every request on that connection carried the
+bearer token. Measured 2026-11-28: `cargo test -p avm-cas` **85 passed, 0
+failed, 5 ignored**; clippy clean.
+
 Still open in 8.3, and why: the range fetches are **sequential** — the plan is
 range-addressable but nothing yet multiplexes them across one connection, so
-"parallel streaming" is not delivered. The **HTTP/3** transport carries the
-`Range` header now, but no test covers an H3 plan or range (the h3 test server
-predates both endpoints). The proxy is a library front, not a daemon: no
-listener serves the pack wire protocol over it yet, and nothing in `avm-cli`
-constructs one. The **legacy v1 read/write-through adapter** is not written.
-Nothing here reports them as delivered.
+"parallel streaming" is not delivered. The proxy is a library front, not a
+daemon: no listener serves the pack wire protocol over it yet, and nothing in
+`avm-cli` constructs one. The **legacy v1 read/write-through adapter** is not
+written. Nothing here reports them as delivered.
 
 ## §9.2 Sprint 6 execution record (2026-11-27)
 
