@@ -13,8 +13,8 @@ use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::sync::{Arc, Mutex};
 
-use avm_cas::engine::{hex, Digest, Manifest};
-use avm_cas::pack::{Pack, PackWriter};
+use avm_cas::engine::{Digest, Manifest};
+use avm_cas::pack::PackWriter;
 use avm_cas::pack_repo::PackRepo;
 use avm_cas::remote::block_on;
 use support::Mock;

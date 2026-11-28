@@ -112,7 +112,7 @@ the totality pass shipped as a flat `lib/Totality.ml` — see §2 and §4.8.
 | Capability gating (`EPERM` w/o `NetworkCap`) | blocked at type + OS level | **live build path**: `build --policy` on a policy that does not permit `Execute` exits 1 with `EPERM: capability denied for action Execute` and no builder process exists (a marker-writing stand-in compiler never runs; nothing is recorded in the store); the permit control reaches the compiler, so the refusal is Cedar's. A permitted build's compiler runs in the granted namespaces, where an outbound connect finds no route (`sandboxed_child_cannot_reach_outside`). **Live load path**: `avm-pkg load --policy` asks `Execute`, then one `Call:<symbol>` per declared import, against the cell's own table — a cell that may run but may not call `au_alloc` exits 1 with `EPERM: capability denied for action "Call:au_alloc"` before relocation, and the permit control links the image and runs it through the runner | pass (both paths; the loader's executor is named by the caller, §4.14) |
 | Language totality | 100 % of unbounded constructs rejected at compile time | **pass for the shipped v1 rule set** (while / call cycles / foreign, embed, fptr): rejected at compile time under `--pkg-totality=true` — red probe `BadDrv.aum` (`rule 1`) leaves `rotten` absent from plan.json, control without the flag compiles and records `unproven` | pass |
 
-Suite: `cargo test --workspace` → **188 passed, 0 failed, 6 ignored**, exit 0
+Suite: `cargo test --workspace` → **198 passed, 0 failed, 6 ignored**, exit 0
 (2026-11-27 re-run on this checkout; the Sprint 6 hardening added 16 tests and
 Sprint 7's manifest/trait seams added 8 — see §9.2 and §9.3. Earlier runs:
 158 after Sprint 6, 142 on 2026-11-26 (avm-vmm had gained the `EINTR`
@@ -846,7 +846,7 @@ No separate workflow was added (the spec adds none), but the existing
 `examples/nix-pkg/run.sh` against a bridge build (verify → package →
 round-trip → execute; §4.16) and an `avm-pkg` job — added after cross-project
 review round 4 found the engine's unit tests green and run by nobody. It
-runs `cargo test --workspace` (188 passed / 6 ignored, 8 binaries) and,
+runs `cargo test --workspace` (198 passed / 6 ignored) and,
 since 2026-11-18, the two §3 hot-store rows as a smoke:
 `avm-pkg hot-bench --require` on a release build, which exits non-zero when
 either row regresses and attaches the measured report. Everything else in
@@ -1205,7 +1205,8 @@ Graft integration without breaking standalone CI:
 
 ### Sprint 8 — Pando-inspired horizontal sync (per-ref concurrency, LSM covers, pack-URI caches)
 
-- **Task 8.1: Per-ref concurrency and causal closure validation.**
+- **Task 8.1: Per-ref concurrency and causal closure validation.** *(shipped
+  2026-11-28, §9.4)*
   Coordinate publishes per ref (`refs/<channel>/<pkg>`,
   `refs/agents/<id>/<pkg>`) with conditional CAS updates and causal
   closure verification (every referenced dependency manifest/pack must be
@@ -1360,17 +1361,89 @@ loopback HTTP server (asserting every request carried `Authorization:
 Bearer`, never a URL credential) and a loopback HTTPS server with a
 self-signed certificate, where `--ca-file` succeeds and the same repository
 opened without it is refused — the CA argument is tested, not assumed. 2
-tests. HTTP/3 shares the same request builder but has no loopback server
-here (no egress), so `quic:`/`h3:` remain compile-and-route only.
+tests. HTTP/3 had no loopback server at 7.3; §9.4 adds one (`pack_h3.rs`).
 
 Measured 2026-11-27, real server + real client: a 300 000-byte blob (6
 chunks) pushed to a loopback `avm-uploadd` as **one** pack, pulled into a
 fresh store as **one** pack fetch, `cmp` byte-identical. Workspace:
-`cargo test --workspace` → **188 passed / 6 ignored / 0 failed, 8 binaries**;
+`cargo test --workspace` → **198 passed / 6 ignored / 0 failed** (see §9.4);
 `cargo clippy -p avm-cas --all-targets -D warnings` clean, and
 `cargo clippy -p avm-uploadd -p graft-avm --no-deps -D warnings` clean.
 `../graft` remains uncommitted by that repo's policy ("never commit without
 being asked").
+
+## §9.4 Sprint 8.1 record — started 2026-11-28
+
+**Per-ref concurrency and causal closure (`graft-avm::catalog`).**
+
+`Catalog::publish_ref(name, expected, target, &Closure, updated_at)` verifies
+the closure and moves the ref **in one `BEGIN IMMEDIATE` transaction**: the
+target manifest, every manifest the closure names and every pack a client
+would fetch must be committed already, and the compare-and-set runs inside
+the same transaction, so a stale publisher rolls the whole move back. An
+advertisement therefore cannot show a ref naming a manifest the catalog
+lacks, which is the property the old `set_ref`-then-check order could not
+offer.
+
+Two things were measured rather than assumed:
+
+* `journal_mode = WAL` is **not** usable here: graft-sqlite's VFS panics with
+  `bug: invalid lock request Exclusive in state Shared` when the pragma asks
+  for the exclusive lock. The catalog keeps SQLite's rollback journal and
+  relies on `busy_timeout` plus the per-ref CAS.
+* a *deferred* transaction deadlocks the 16-publisher case: its first `SELECT`
+  takes SHARED and the later write cannot wait for RESERVED, so SQLite returns
+  `SQLITE_BUSY` without calling the busy handler. `BEGIN IMMEDIATE` at the top
+  is what makes `sixteen_agents_publish_distinct_refs_without_conflicts`
+  (16 threads, separate connections to one file catalog, released by a
+  barrier) pass with every ref created exactly once and no `RefConflict`.
+
+`Catalog::advertise(&prefixes)` unions the subscribed prefixes (path-prefix
+matched, so `refs/agents/a/` never matches `refs/agents/ab/`) and dedups by
+name — the §3 gate's "ref advertisement scoped to subscribed channels".
+`plan.lock` remains `avm_eval::PlanLock`'s pin file (§9.2 6.5); the catalog
+scopes by prefix only. graft-avm: **29 tests** (was 24).
+
+**`s3:` pack repositories (`avm-cas::sigv4`, `pack_repo::S3Store`).**
+
+`avm-cas::sigv4` is the S3 header-signing half of SigV4 as a pure function
+(`authorization(SigningRequest, &Credentials)`), pinned to AWS's published
+`GET Object` worked example: the signature must be
+`f0e8bdb8…6bdb41` for that request, so the test fails if the canonical
+request, the key derivation or the header ordering drifts. `--ca-file` is
+honoured, a session token is signed as `x-amz-security-token`, and
+`Debug for Credentials` redacts the secret.
+
+`S3Config::from_env` reads `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY`
+(+`AWS_SESSION_TOKEN`), `AWS_REGION`/`AWS_DEFAULT_REGION` (default
+`us-east-1`), `AWS_ENDPOINT_URL[_S3]` and `AWS_S3_FORCE_PATH_STYLE`; a custom
+endpoint implies path style. Missing credentials are a named refusal, not an
+anonymous request. `PackRepo::s3(config, ca)` takes the same configuration
+explicitly, so tests never mutate process environment.
+
+A lookup never downloads pack bodies: it lists `packs/` (ListObjectsV2),
+reads the last 109 bytes for the trailer, then the index region the trailer
+names, both by `Range` — two small signed requests per pack. A pack whose
+index cannot be read is skipped, because a lookup is a fetch plan and a
+false "missing" costs only a re-upload. `403` is an error, never "absent".
+3 tests against a loopback S3-shaped server (layout under the prefix, body
+payload hash, range reads, session-token and 403 handling).
+
+**HTTP/3 is now exercised, not just routed.** `avm-cas/tests/pack_h3.rs`
+serves the pack endpoints over a loopback QUIC endpoint (`quinn` + `h3`) with
+a self-signed certificate: PUT body, GET, list, lookup, manifests and
+derivations all round-trip; the same repository opened without `--ca-file`
+is refused. `pack_http.rs` and `pack_h3.rs` share `tests/support/mod.rs`, so
+the two transports serve one repository implementation.
+
+Measured 2026-11-28: `cargo test --workspace` → **198 passed / 6 ignored /
+0 failed** (avm-cas 67 + bootstrap 1, pack_h3 1, pack_http 2, pack_s3 3,
+avm-cli 28, avm-eval 25, avm-exec 17, avm-manifest 6, avm-virtio 19,
+avm-vmm 29); `cargo clippy -p avm-cas --all-targets -D warnings` clean;
+graft-avm **29 passed**, `cargo clippy -p graft-avm --all-targets --no-deps -D
+warnings` clean. Not covered: a real S3 endpoint (no credentials here) and a
+public HTTP/3 server; both are exercised only against loopback mocks, and the
+signer's correctness rests on the published vector.
 
 ## §9.2 Sprint 6 execution record (2026-11-27)
 
