@@ -19,15 +19,22 @@ Phase 4 rung 4b (`--artifact DIR`): an assembled artifact's `full.mm0` and
 `full.mm1`, including the generated `def`s and the theorem proof streams. The
 `.mm1` carries only the rule tree; a rule's arguments and conclusion are
 recovered by solving the whole derivation as one unification problem (see
-`Signature.compile_proof`), and definitions the `.mm0` states folded are
+`Signature._plan_proof`), and definitions the `.mm0` states folded are
 converted with explicit `Unfold`/`Cong` steps, because `mm0-c` demands a proof
 of every conversion `mm0-rs` performs silently.
+
+Phase 4 rung 4c (`--chunk-store-bytes N`): the same artifact, bounded by
+`mm0-c`'s per-statement store. Every statement — `def`, `axiom`, `theorem` — is
+emitted by one sharing pass, and a theorem proof that is still too large is cut
+into `local theorem`s, each of which `mm0-c` checks with a fresh store, heap and
+stack.
 
 Usage:
     python3 scripts/mmb_emit.py --prefix DIR     # theory only, then mm0-c
     python3 scripts/mmb_emit.py --artifact DIR   # full.mmb for an artifact
+    python3 scripts/mmb_emit.py --artifact DIR --chunk-store-bytes N
     python3 scripts/mmb_emit.py --artifact DIR --dry-run   # instantiation only
-    python3 scripts/mmb_emit.py --selftest       # the 4a/4b controls
+    python3 scripts/mmb_emit.py --selftest       # the 4a/4b/4c controls
 """
 
 from __future__ import annotations
@@ -59,6 +66,7 @@ CMD_STMT_AXIOM = 0x02
 CMD_STMT_SORT = 0x04
 CMD_STMT_TERM = 0x05
 CMD_STMT_THM = 0x06
+CMD_STMT_LOCAL_THM = 0x0E
 
 CMD_PROOF_TERM = 0x10
 CMD_PROOF_TERM_SAVE = 0x11
@@ -83,6 +91,18 @@ CMD_UNIFY_HYP = 0x36
 # `arg = u64`: low 55 bits are binder dependencies, bit 55 reserved, bits 56-62
 # the sort, bit 63 "this is a bound variable".
 TYPE_BOUND = 1 << 63
+
+# ── the store budget (`verifier_types.c`) ───────────────────────────────────
+# `g_store` is reset at the start of every statement (`verifier.c:verify`, the
+# DEF and THM cases), so a statement — not the file — is what has to fit, and
+# the highwater is the largest single statement. `store_var` is
+# `u64 type; u8 tag; u16 var`, `store_term` is
+# `u64 type; u8 tag; u16 num_args; u32 termid` plus one `u32` per argument, and
+# `store_conv` is two `u32`s; only the `type` member is `packed`, so the struct
+# keeps natural alignment (12, 16 + 4·arity, and 8 bytes).
+STORE_VAR = 12
+STORE_TERM = 16
+STORE_CONV = 8
 
 
 def pack_cmd(op: int, data: int = 0) -> bytes:
@@ -202,6 +222,11 @@ def _inst(pattern, subst: dict, missing=None):
         return v
     return ("term", pattern[1],
             tuple(_inst(a, subst, missing) for a in pattern[2]))
+
+
+def unfold(e, def_bodies: dict[int, tuple]) -> tuple:
+    """The value of a `def` applied to `e`'s own arguments."""
+    return _inst(def_bodies[e[1]], {k: a for k, a in enumerate(e[2])})
 
 
 # ── signature ───────────────────────────────────────────────────────────────
@@ -478,36 +503,242 @@ class Rule:
         self.concl = concl
 
 
+class Node:
+    """One rule application, after the instantiation problem has been solved."""
+
+    __slots__ = ("rule", "kids", "mvars", "label",
+                 "want", "derived", "args", "cut_kids", "thm_id")
+
+    def __init__(self, rule: "Rule", kids: list["Node"], mvars: list,
+                 label: str):
+        self.rule, self.kids, self.mvars, self.label = rule, kids, mvars, label
+        self.want = None       # the statement the parent demands of this node
+        self.derived = None    # the statement this application actually proves
+        self.args = []         # one resolved expression per rule argument
+        self.cut_kids = []     # children emitted as local theorems, not here
+        self.thm_id = None     # set when this node is a local theorem itself
+
+
+class Chunk:
+    """A cut subproof, emitted as a `local theorem` of its own.
+
+    Its hypotheses are the statements its cut children prove, its conclusion is
+    the statement its parent demands, and — because `mm0-c` empties the store at
+    the start of every statement — its own store only has to hold this one
+    fragment.
+    """
+
+    __slots__ = ("node", "decl", "hyps", "concl")
+
+    def __init__(self, node: Node, decl: "Decl", hyps: list[tuple[Node, tuple]],
+                 concl: tuple):
+        self.node, self.decl, self.hyps, self.concl = node, decl, hyps, concl
+
+
+class Plan:
+    """One theorem's derivation: the root, the statement, and its chunks."""
+
+    __slots__ = ("decl", "root", "declared", "chunks")
+
+    def __init__(self, decl: "Decl", root: Node, declared: tuple,
+                 chunks: list[Chunk]):
+        self.decl, self.root, self.declared = decl, root, declared
+        self.chunks = chunks
+
+
+class Stream:
+    """One statement's proof stream: its own store, heap and slots.
+
+    `mm0-c` resets `g_store`, `g_heap` and the stack at the start of every
+    `def`/`thm`/local statement, so the stream — not the file — is the unit a
+    proof has to fit in, and saving a node to the heap costs a slot that the
+    next statement does not inherit.
+    """
+
+    def __init__(self, sig: "Signature", nargs: int, heap: int):
+        self.sig = sig
+        self.nargs = nargs        # binders of the enclosing declaration
+        self.out = bytearray()
+        self.slots: dict[tuple, int] = {}
+        self.counts: dict[tuple, int] = {}
+        self.heap = heap          # slots 0..heap-1 are already taken
+        self.counting = True
+        self.store = 0            # bytes of `g_store` this stream allocates
+
+    def op(self, op: int, data: int = 0) -> None:
+        if not self.counting:
+            self.out += pack_cmd(op, data)
+
+    def alloc(self, tid: int) -> None:
+        """One `Term` command's share of the statement's store."""
+        if not self.counting:
+            self.store += STORE_TERM + 4 * len(self.sig.terms[tid].binders)
+
+    def emit(self, e) -> None:
+        """Put one node for `e` on the stack.
+
+        Sharing is by *need*: a composite that occurs once is built with
+        `Term`, which costs a stack word and nothing else; a composite that
+        occurs more than once is saved once and referred to, because `mm0-c`
+        matches a declaration's expression with `URef`, which is pointer
+        equality — a statement that uses `(tcons ?a ?b)` twice must see one
+        node twice, not two equal ones.
+        """
+        if e[0] == "var":
+            self.op(CMD_PROOF_REF, e[1])
+            return
+        if e[0] == "meta":
+            raise MathError("an argument stayed undetermined")
+        if self.counting:
+            self.counts[e] = self.counts.get(e, 0) + 1
+            for a in e[2]:
+                self.emit(a)
+            return
+        slot = self.slots.get(e)
+        if slot is not None:
+            self.out += pack_cmd(CMD_PROOF_REF, slot)
+            return
+        if not e[2]:
+            self.slots[e] = self.heap
+            self.heap += 1
+            self.alloc(e[1])
+            self.out += pack_cmd(CMD_PROOF_TERM_SAVE, e[1])
+            return
+        for a in e[2]:
+            self.emit(a)
+        if self.counts.get(e, 0) > 1:
+            self.slots[e] = self.heap
+            self.heap += 1
+            self.alloc(e[1])
+            self.out += pack_cmd(CMD_PROOF_TERM_SAVE, e[1])
+        else:
+            self.alloc(e[1])
+            self.out += pack_cmd(CMD_PROOF_TERM, e[1])
+
+    def goal(self, n: Node, refs: dict[Node, int]) -> None:
+        """Emit the derivation of `n.derived` and apply `n`'s rule to it."""
+        for kid in n.kids:
+            self.subproof(kid, refs)
+        for a in n.args:
+            self.emit(a)
+        self.emit(n.derived)
+        self.op(CMD_PROOF_THM, n.rule.id)
+
+    def subproof(self, kid: Node, refs: dict[Node, int]) -> None:
+        """Emit a proof of `kid.want` — the statement its parent demands."""
+        slot = refs.get(kid)
+        if slot is not None:        # a hypothesis of the statement being built
+            self.emit(("var", slot))
+            return
+        if kid.thm_id is not None:  # cut: apply the local theorem instead
+            self.apply(kid)
+            return
+        if kid.want == kid.derived:
+            self.goal(kid, refs)
+            return
+        # `Conv` pops the proof first and the expression second, so the
+        # expression has to be on the stack before the subproof.
+        self.emit(kid.want)
+        self.goal(kid, refs)
+        self.op(CMD_PROOF_CONV)
+        self.prove_conv(kid.want, kid.derived)
+
+    def apply(self, kid: Node) -> None:
+        """Apply `kid`'s local theorem, producing a proof of `kid.want`.
+
+        The local theorem's declaration is the enclosing theorem's binders, so
+        the arguments are the variables `Ref 0 .. Ref n-1` — no expression is
+        rebuilt to say them again.
+        """
+        for i in range(self.nargs):
+            self.emit(("var", i))
+        for grandchild in kid.cut_kids:
+            self.subproof(grandchild, {})
+        # `Thm` pops the target first, then the arguments, then the hypothesis
+        # proofs in reverse declaration order — so the target goes on last.
+        self.emit(kid.want)
+        self.op(CMD_PROOF_THM, kid.thm_id)
+
+    def prove_conv(self, a, b) -> None:
+        """Emit a proof of the obligation `a =?= b` (`a` the conv side).
+
+        Definitions are unfolded on whichever side has one; two terms with the
+        same head are compared argument-wise with `Cong`; the leaves are the
+        shared constants and the declaration's own variables, where `Refl`
+        holds because both nodes are literally the same slot.
+        """
+        pending = [(a, b)]
+        while pending:
+            a, b = pending.pop()
+            if a[0] == "term" and b[0] == "term" and a[1] == b[1]:
+                if len(a[2]) != len(b[2]):
+                    raise MathError(
+                        f"arity mismatch: {_show(a)} vs {_show(b)}")
+                self.op(CMD_PROOF_CONG)
+                for i in range(len(a[2]) - 1, -1, -1):
+                    pending.append((a[2][i], b[2][i]))
+                continue
+            if a == b and a[0] == "var":
+                self.op(CMD_PROOF_REFL)
+                continue
+            if a[0] == "term" and a[1] in self.sig.def_bodies:
+                body = unfold(a, self.sig.def_bodies)
+                self.emit(body)
+                self.op(CMD_PROOF_UNFOLD)
+                pending.append((body, b))
+                continue
+            if b[0] == "term" and b[1] in self.sig.def_bodies:
+                self.op(CMD_PROOF_SYMM)
+                body = unfold(b, self.sig.def_bodies)
+                self.emit(body)
+                self.op(CMD_PROOF_UNFOLD)
+                pending.append((body, a))
+                continue
+            raise MathError(
+                f"no conversion from {_show(a)} to {_show(b)}: the statements "
+                "differ by more than definition unfolding")
+
+
 class Signature:
     """Sorts, term table and theorem table as `mm0-c` indexes them."""
 
     def __init__(self, decls: list[Decl], proofs: dict[str, object] | None = None,
-                 explain: list[str] | None = None):
-        self.decls = decls
-        self.sorts = [d for d in decls if d.kind == "sort"]
-        self.terms = [d for d in decls if d.kind in ("term", "def")]
-        self.thms = [d for d in decls if d.kind in ("axiom", "theorem")]
+                 explain: list[str] | None = None, chunk_bytes: int = 0):
+        self.decls = list(decls)
+        self.proofs = proofs or {}          # theorem name → proof tree
+        self.explain = explain              # collects the dry-run report
+        self.chunk_bytes = chunk_bytes      # 0: one statement per theorem
+        self._tables()
+        self.plans: dict[str, Plan] = {}
+        self.encoded: dict[str, tuple] = {}   # name → (unify bytes, proof bytes)
+        self.proof_offsets: dict[str, int] = {}  # theorem → proof start in the file
+        self.stores: dict[str, int] = {}      # statement → bytes of store
+        self._plan()
+        self._encode()
+
+    def _tables(self) -> None:
+        """Sort/term/theorem tables, and the rules a proof can apply."""
+        self.sorts = [d for d in self.decls if d.kind == "sort"]
+        self.terms = [d for d in self.decls if d.kind in ("term", "def")]
+        self.thms = [d for d in self.decls if d.kind in ("axiom", "theorem")]
         self.sort_id = {d.name: i for i, d in enumerate(self.sorts)}
         self.term_id = {d.name: i for i, d in enumerate(self.terms)}
         self.term_sig = {d.name: (i, len(d.binders))
                          for i, d in enumerate(self.terms)}
-        self.proofs = proofs or {}          # theorem name → proof tree
-        self.explain = explain              # collects the dry-run report
         # `def` bodies, for `Unfold`: a definition's value as a pattern over its
         # own binders. This is what a conversion proof expands step by step.
         self.def_bodies: dict[int, tuple] = {
             i: self._expr(d, d.body)
             for i, d in enumerate(self.terms) if d.kind == "def"
         }
+        # Provisional ids: `_plan` renumbers them once the local theorems a
+        # chunked proof needs have been inserted into the table.
         self.rules: dict[str, Rule] = {}
         for i, d in enumerate(self.thms):
             self.rules[d.name] = Rule(
                 i, d.name, len(d.binders),
                 [self._expr(d, h) for h in d.hyps],
                 self._expr(d, d.concl))
-        self.encoded: dict[str, tuple] = {}   # name → (unify bytes, proof bytes)
-        self.proof_offsets: dict[str, int] = {}  # theorem → proof start in the file
-        self._encode()
 
     def _args(self, d: Decl) -> list[int]:
         """Binder words. This theory has no dependent or bound binders: every
@@ -535,13 +766,19 @@ class Signature:
                 body = self._expr(d, d.body)
                 unify_expr(body, unify)
                 unify += pack_cmd(CMD_END)
-                proof_expr(body, proof)
+                if self.chunk_bytes:
+                    proof += self._emit_def(d, body)
+                else:
+                    proof_expr(body, proof)
             unify += pack_cmd(CMD_END)
             proof += pack_cmd(CMD_END)
             self.encoded[d.name] = (bytes(unify), bytes(proof))
         for d in self.thms:
-            concl = self._expr(d, d.concl)
-            hyps = [self._expr(d, h) for h in d.hyps]
+            if d.kind == "local_theorem":
+                concl, hyps = d.chunk.concl, [h for _kid, h in d.chunk.hyps]
+            else:
+                concl = self._expr(d, d.concl)
+                hyps = [self._expr(d, h) for h in d.hyps]
             unify = bytearray()
             unify_expr(concl, unify)
             # mmb.md: `<concl>, UHyp, <hn>, ..., UHyp, <h1>` — the hypotheses
@@ -553,8 +790,7 @@ class Signature:
             unify += pack_cmd(CMD_END)
             proof = bytearray()
             if d.kind == "theorem":
-                node = self.proofs.get(d.name)
-                if node is None:
+                if d.name not in self.proofs:
                     raise MathError(
                         f"no proof supplied for theorem {d.name}; the `.mm1` "
                         "is where the derivation lives")
@@ -563,10 +799,11 @@ class Signature:
                         f"theorem {d.name} has hypotheses; a theorem's own "
                         "premises need `Hyp` + `Ref` plumbing this emitter has "
                         "not needed yet")
-                # The heap starts with the declaration's own variables; the
-                # proof's saved constants are numbered after them.
-                self.stmt_args = len(d.binders)
-                self.compile_proof(node, concl, proof, self.explain)
+                proof += self._emit_theorem(self.plans[d.name])
+            elif d.kind == "local_theorem":
+                proof += self._emit_chunk(d.chunk)
+            elif self.chunk_bytes:
+                proof += self._emit_axiom(d, concl, hyps)
             else:
                 for h in hyps:
                     proof_expr(h, proof)
@@ -575,10 +812,206 @@ class Signature:
             proof += pack_cmd(CMD_END)
             self.encoded[d.name] = (bytes(unify), bytes(proof))
 
+    # ── chunking: one statement per store-sized piece of the proof ──────
+    def _plan(self) -> None:
+        """Insert the local theorems a chunked proof needs, in table order.
+
+        A piece of a derivation becomes a `local theorem` (`CMD_STMT_LOCAL_THM`)
+        whose hypotheses are the statements its cut children prove and whose
+        conclusion is the statement its parent demands. `mm0-c` empties the
+        store, the heap and the stack at the start of every statement, so the
+        peak becomes the largest piece instead of the whole derivation.
+
+        Nothing about this reaches the `.mm0`: `verify` calls `parse_until` only
+        for a non-local statement, so a local theorem is checked against the
+        binary's own theorem table and never looked up in the spec file the
+        checker reads on stdin.
+        """
+        final: list[Decl] = []
+        for d in self.decls:
+            if d.kind == "theorem" and d.name in self.proofs:
+                plan = self._plan_proof(d, self.explain)
+                self.plans[d.name] = plan
+                final.extend(ch.decl for ch in plan.chunks)
+            final.append(d)
+        self.decls = final
+        self.thms = [d for d in self.decls
+                     if d.kind in ("axiom", "theorem", "local_theorem")]
+        for i, d in enumerate(self.thms):
+            if d.kind == "local_theorem":
+                chunk = d.chunk
+                chunk.node.thm_id = i
+                self.rules[d.name] = Rule(
+                    i, d.name, len(d.binders),
+                    [h for _kid, h in chunk.hyps], chunk.concl)
+            else:
+                self.rules[d.name].id = i
+
+    def _statement(self, nargs: int, heap: int, body) -> bytes:
+        """Emit one statement: a counting pass, then the stream itself."""
+        st = Stream(self, nargs, heap)
+        body(st)                       # count which nodes need saving
+        st.counting = False
+        del st.out[:]
+        st.slots.clear()
+        st.heap = heap
+        # `load_args` allocates one `store_var` per binder before the stream runs.
+        st.store = nargs * STORE_VAR
+        body(st)
+        return bytes(st.out), st.store
+
+    def _emit_def(self, d: Decl, body: tuple) -> bytes:
+        """A `def`'s value, sharing nodes that occur more than once.
+
+        `proof_expr` builds every occurrence, which is what makes a `def` the
+        largest statement in the artifact: `sd1254` of `ConLeche.Model`
+        allocates 146,300,816 B of store that way, 9% past the 2²⁷ cap on its
+        own, while its body mentions far fewer distinct nodes than occurrences.
+        """
+        nargs = len(d.binders)
+
+        def body_stream(st: Stream) -> None:
+            st.emit(body)
+
+        data, store = self._statement(nargs, nargs, body_stream)
+        self.stores[d.name] = store
+        return data
+
+    def _emit_axiom(self, d: Decl, concl: tuple, hyps: list[tuple]) -> bytes:
+        """An `axiom`'s statement stream, sharing nodes that repeat."""
+        nargs = len(d.binders)
+
+        def body_stream(st: Stream) -> None:
+            for h in hyps:
+                st.emit(h)
+                st.out += pack_cmd(CMD_PROOF_HYP)
+                st.heap += 1
+            st.emit(concl)
+
+        data, store = self._statement(nargs, nargs, body_stream)
+        self.stores[d.name] = store
+        return data
+
+    def _emit_theorem(self, plan: Plan) -> bytes:
+        nargs = len(plan.decl.binders)
+
+        def body(st: Stream) -> None:
+            if plan.declared == plan.root.derived:
+                st.goal(plan.root, {})
+            else:
+                st.emit(plan.declared)
+                st.goal(plan.root, {})
+                st.op(CMD_PROOF_CONV)
+                st.prove_conv(plan.declared, plan.root.derived)
+
+        data, store = self._statement(nargs, nargs, body)
+        self.stores[plan.decl.name] = store
+        return data
+
+    def _emit_chunk(self, chunk: Chunk) -> bytes:
+        nargs = len(chunk.decl.binders)
+
+        def body(st: Stream) -> None:
+            refs: dict[Node, int] = {}
+            for kid, hyp in chunk.hyps:
+                st.emit(hyp)
+                st.out += pack_cmd(CMD_PROOF_HYP)
+                slot = st.heap
+                st.heap += 1
+                if not st.counting:
+                    refs[kid] = slot
+            if chunk.concl == chunk.node.derived:
+                st.goal(chunk.node, refs)
+            else:
+                st.emit(chunk.concl)
+                st.goal(chunk.node, refs)
+                st.op(CMD_PROOF_CONV)
+                st.prove_conv(chunk.concl, chunk.node.derived)
+
+        data, store = self._statement(nargs, nargs, body)
+        self.stores[chunk.decl.name] = store
+        return data
+
+    # ── cost model for the partitioner ───────────────────────────────────
+    def _cost(self, e, memo: dict | None = None) -> int:
+        """Store bytes an emission of `e` can allocate, assuming no sharing.
+
+        An upper bound on purpose: the partitioner only has to be safe, and the
+        emitter reports the exact number it reaches (`--artifact` prints the
+        largest statement).
+        """
+        if e[0] != "term":
+            return 0
+        if memo is None:
+            memo = {}
+        hit = memo.get(e)
+        if hit is not None:
+            return hit
+        total = STORE_TERM + 4 * len(e[2])
+        for a in e[2]:
+            total += self._cost(a, memo)
+        memo[e] = total
+        return total
+
+    def _conv_cost(self, a, b, memo: dict | None = None) -> int:
+        """Store bytes `prove_conv(a, b)` can allocate."""
+        if memo is None:
+            memo = {}
+        total = 0
+        pending = [(a, b)]
+        while pending:
+            a, b = pending.pop()
+            if a[0] == "term" and b[0] == "term" and a[1] == b[1]:
+                pending.extend(zip(a[2], b[2]))
+                continue
+            if a == b and a[0] == "var":
+                continue
+            if a[0] == "term" and a[1] in self.def_bodies:
+                body = unfold(a, self.def_bodies)
+                total += self._cost(body, memo)
+                pending.append((body, b))
+                continue
+            if b[0] == "term" and b[1] in self.def_bodies:
+                body = unfold(b, self.def_bodies)
+                total += self._cost(body, memo)
+                pending.append((a, body))
+                continue
+            raise MathError(
+                f"no conversion from {_show(a)} to {_show(b)}: the statements "
+                "differ by more than definition unfolding")
+        return total
+
+    def _layout(self, n: Node, budget: int, cuts: set) -> tuple[int, int, int]:
+        """Greedy chunking: inline a child while the statement still fits.
+
+        Returns `(body, frag, app)` in store bytes: `body` is what `n` costs as
+        an inlined subproof, `frag` what it costs as a statement of its own
+        (`body` plus its hypothesis prologue), and `app` what *applying* the
+        local theorem costs its parent — its arguments, its target, and the
+        applications of its own hypotheses.
+        """
+        own = sum(self._cost(a) for a in n.args) + self._cost(n.derived)
+        if n.want != n.derived:
+            own += self._cost(n.want) + self._conv_cost(n.want, n.derived)
+        laid = [(kid,) + self._layout(kid, budget, cuts) for kid in n.kids]
+        total, n.cut_kids = own, []
+        for kid, kbody, _kfrag, kapp in laid:
+            if total + kbody <= budget:
+                total += kbody
+            else:
+                total += kapp
+                n.cut_kids.append(kid)
+                cuts.add(kid)
+        prologue = sum(self._cost(kid.want) for kid in n.cut_kids)
+        n_frag = total + prologue
+        n_app = (sum(self._cost(a) for a in n.args) + self._cost(n.want)
+                 + sum(kid_app for kid, _b, _f, kid_app in laid
+                       if kid in n.cut_kids))
+        return total, n_frag, n_app
+
     # ── proof terms → proof streams ─────────────────────────────────────────
-    def compile_proof(self, node, concl: tuple, out: bytearray,
-                      explain: list[str] | None = None) -> None:
-        """Encode a `.mm1` proof tree as a `mm0-c` proof stream.
+    def _plan_proof(self, d: Decl, explain: list[str] | None) -> Plan:
+        """Solve one theorem's instantiation and cut it into statements.
 
         A node is an atom (a rule with no premises) or `(rule subproof…)`, one
         subproof per hypothesis. The binary stream needs more than the tree: a
@@ -601,133 +1034,17 @@ class Signature:
         a *different* (but definitionally equal) statement, `Conv` plus
         `prove_conv` bridges the two.
 
+        Once the terms are known, `_layout` decides where to cut the tree. A cut
+        node becomes a `local theorem` of its own, so its store, heap and stack
+        start empty; the parent then only has to apply it.
+
         `explain`, when given, collects one line per rule application naming
         each argument and the equation that fixed it — the dry run.
         """
-        # ── emitting: shared nodes and conversion proofs ───────────────────
-        # Nullary terms are the leaves a conversion cannot otherwise close: two
-        # structurally identical constant terms are two different store nodes
-        # unless the statement shares one, and `Refl` is pointer equality. Save
-        # every distinct node once and refer to it afterwards; that also keeps
-        # a rule's arguments and its conclusion literally the same subterms,
-        # which is what the unify stream's `URef` compares.
-        slots: dict[tuple, int] = {}
-        heap = [self.stmt_args]
-        counts: dict[tuple, int] = {}
-        counting = [True]
-
-        def emit(e) -> None:
-            """Put one node for `e` on the stack.
-
-            Sharing is by *need*, not by convenience. A composite that occurs
-            once is built with `Term`, which costs a stack word and no store; a
-            composite that occurs more than once is saved once and referred to,
-            because `mm0-c` matches a declaration's expression with `URef`,
-            which is pointer equality — a statement that uses `(tcons ?a ?b)`
-            twice must see one node twice, not two equal ones.
-
-            The occurrence counts come from a dry pass, so the first pass
-            records and the second writes. Saving every distinct node instead
-            (the obvious way) exhausts `mm0-c`'s store on the medium
-            `ConLeche.Model` rows: `STORE_SIZE` is 128 MiB and the row that
-            peaks at 87.8 MB under mm0-rs's sharing was rejected as
-            `store overflow`.
-            """
-            if e[0] == "var":
-                if not counting[0]:
-                    out.extend(pack_cmd(CMD_PROOF_REF, e[1]))
-                return
-            if e[0] == "meta":
-                raise MathError("an argument stayed undetermined")
-            if counting[0]:
-                counts[e] = counts.get(e, 0) + 1
-                for a in e[2]:
-                    emit(a)
-                return
-            if not e[2]:
-                slot = slots.get(e)
-                if slot is not None:
-                    out.extend(pack_cmd(CMD_PROOF_REF, slot))
-                    return
-                slot = slots[e] = heap[0]
-                heap[0] += 1
-                out.extend(pack_cmd(CMD_PROOF_TERM_SAVE, e[1]))
-                return
-            slot = slots.get(e)
-            if slot is not None:
-                out.extend(pack_cmd(CMD_PROOF_REF, slot))
-                return
-            for a in e[2]:
-                emit(a)
-            if counts.get(e, 0) > 1:
-                slot = slots[e] = heap[0]
-                heap[0] += 1
-                out.extend(pack_cmd(CMD_PROOF_TERM_SAVE, e[1]))
-            else:
-                out.extend(pack_cmd(CMD_PROOF_TERM, e[1]))
-
-        def is_def(e) -> bool:
-            return e[0] == "term" and e[1] in self.def_bodies
-
-        def unfold_body(e):
-            """The value of a `def` applied to `e`'s own arguments."""
-            return _inst(self.def_bodies[e[1]],
-                         {k: a for k, a in enumerate(e[2])})
-
-        def prove_conv(a, b) -> None:
-            """Emit a proof of the obligation `a =?= b` (`a` the conv side).
-
-            No `ConvCut` cache yet: each obligation is proved where it appears.
-            Definitions are unfolded on whichever side has one; two terms with
-            the same head are compared argument-wise with `Cong`; the leaves are
-            the shared constants and the declaration's own variables, where
-            `Refl` holds because both nodes are literally the same slot.
-            """
-            pending = [(a, b)]
-            while pending:
-                a, b = pending.pop()
-                if a[0] == "term" and b[0] == "term" and a[1] == b[1]:
-                    if len(a[2]) != len(b[2]):
-                        raise MathError(
-                            f"arity mismatch: {_show(a)} vs {_show(b)}")
-                    out.extend(pack_cmd(CMD_PROOF_CONG))
-                    for i in range(len(a[2]) - 1, -1, -1):
-                        pending.append((a[2][i], b[2][i]))
-                    continue
-                if a == b and a[0] == "var":
-                    out.extend(pack_cmd(CMD_PROOF_REFL))
-                    continue
-                if is_def(a):
-                    body = unfold_body(a)
-                    emit(body)
-                    out.extend(pack_cmd(CMD_PROOF_UNFOLD))
-                    pending.append((body, b))
-                    continue
-                if is_def(b):
-                    out.extend(pack_cmd(CMD_PROOF_SYMM))
-                    body = unfold_body(b)
-                    emit(body)
-                    out.extend(pack_cmd(CMD_PROOF_UNFOLD))
-                    pending.append((body, a))
-                    continue
-                raise MathError(
-                    f"no conversion from {_show(a)} to {_show(b)}: the statements "
-                    "differ by more than definition unfolding")
-
-        # ── the instantiation problem ──────────────────────────────────────
-        subst: dict[int, tuple] = {}      # metavariable → expression
-        origin: dict[int, str] = {}       # metavariable → where it was fixed
         counter = [0]
         nodes = [0]
 
-        class Node:
-            __slots__ = ("rule", "kids", "mvars", "label")
-
-            def __init__(self, rule, kids, mvars, label):
-                self.rule, self.kids, self.mvars, self.label = (
-                    rule, kids, mvars, label)
-
-        def build(src) -> "Node":
+        def build(src) -> Node:
             if isinstance(src, str):
                 rule, kids_src = self._rule(src), ()
             else:
@@ -743,6 +1060,10 @@ class Signature:
                 mvars.append(("meta", counter[0]))
                 counter[0] += 1
             return Node(rule, [build(k) for k in kids_src], mvars, label)
+
+        # ── the instantiation problem ──────────────────────────────────────
+        subst: dict[int, tuple] = {}      # metavariable → expression
+        origin: dict[int, str] = {}       # metavariable → where it was fixed
 
         def deref(e):
             while e[0] == "meta":
@@ -796,17 +1117,17 @@ class Signature:
                         raise MathError(f"{where}: arity mismatch")
                     work.extend(zip(a[2], b[2]))
                     continue
-                if a[0] == "term" and is_def(a):
-                    work.append((unfold_body(a), b))
+                if a[0] == "term" and a[1] in self.def_bodies:
+                    work.append((unfold(a, self.def_bodies), b))
                     continue
-                if b[0] == "term" and is_def(b):
-                    work.append((a, unfold_body(b)))
+                if b[0] == "term" and b[1] in self.def_bodies:
+                    work.append((a, unfold(b, self.def_bodies)))
                     continue
                 raise MathError(
                     f"{where}: {_show(a)} and {_show(b)} are not the same "
                     "statement, even up to definition unfolding")
 
-        root = build(node)
+        root = build(self.proofs[d.name])
         stack = [root]
         while stack:
             n = stack.pop()
@@ -815,25 +1136,34 @@ class Signature:
                 unify(inst(hyp, n.mvars),
                       inst(kid.rule.concl, kid.mvars),
                       f"{n.label} premise {i + 1} vs {kid.label}")
-        unify(inst(root.rule.concl, root.mvars), concl,
+        declared = self._expr(d, d.concl)
+        unify(inst(root.rule.concl, root.mvars), declared,
               f"{root.label} conclusion vs the declared statement")
 
-        def check_bound(n) -> None:
-            for i, m in enumerate(n.mvars):
-                if deref(m)[0] == "meta":
-                    raise MathError(
-                        f"{n.label}: argument {i} is never fixed by any "
-                        "subproof or by the statement being proved")
-
-        def walk(n):
-            check_bound(n)
-            for kid in n.kids:
-                walk(kid)
-
-        walk(root)
+        # Every argument must now be fixed, and every application resolved: the
+        # leaves are the theorem's own binders, so a rule's arguments and its
+        # conclusion are ground expressions over variables `0 .. n-1`.
+        stack = [root]
+        while stack:
+            n = stack.pop()
+            free = [i for i, m in enumerate(n.mvars) if deref(m)[0] == "meta"]
+            if free:
+                raise MathError(
+                    f"{n.label}: argument {free[0]} is never fixed by any "
+                    "subproof or by the statement being proved")
+            n.derived = resolve(inst(n.rule.concl, n.mvars))
+            n.args = [resolve(m) for m in n.mvars]
+            stack.extend(n.kids)
+        root.want = declared
+        stack = [root]
+        while stack:
+            n = stack.pop()
+            for hyp, kid in zip(n.rule.hyps, n.kids):
+                kid.want = resolve(inst(hyp, n.mvars))
+                stack.append(kid)
 
         if explain is not None:
-            names = [d.name for d in self.terms]
+            names = [dd.name for dd in self.terms]
 
             def origin_of(m) -> str:
                 seen = set()
@@ -850,50 +1180,38 @@ class Signature:
                 pad = "  " * depth
                 explain.append(f"{pad}{n.label}")
                 for i, m in enumerate(n.mvars):
-                    explain.append(f"{pad}  arg {i} = {_show_named(resolve(m), names)}")
+                    explain.append(
+                        f"{pad}  arg {i} = {_show_named(resolve(m), names)}")
                     explain.append(f"{pad}        fixed by {origin_of(m)}")
                 for kid in n.kids:
                     walk_explain(kid, depth + 1)
 
             walk_explain(root)
-            return
 
-        # ── emission ───────────────────────────────────────────────────────
-        def emit_node(n) -> None:
-            for hyp, kid in zip(n.rule.hyps, n.kids):
-                want = resolve(inst(hyp, n.mvars))
-                have = resolve(inst(kid.rule.concl, kid.mvars))
-                if want == have:
-                    emit_node(kid)
-                    continue
-                # `Conv` pops the proof first and the expression second, so the
-                # expression has to be on the stack before the subproof.
-                emit(want)
-                emit_node(kid)
-                out.extend(pack_cmd(CMD_PROOF_CONV))
-                prove_conv(want, have)
-            for m in n.mvars:
-                emit(resolve(m))
-            emit(resolve(inst(n.rule.concl, n.mvars)))
-            out.extend(pack_cmd(CMD_PROOF_THM, n.rule.id))
+        # ── chunking ───────────────────────────────────────────────────────
+        cuts: set[Node] = set()
+        if self.chunk_bytes:
+            self._layout(root, self.chunk_bytes, cuts)
+        order: list[Node] = []
 
-        def emit_all() -> None:
-            declared = resolve(concl)
-            derived = resolve(inst(root.rule.concl, root.mvars))
-            if declared == derived:
-                emit_node(root)
-            else:
-                emit(declared)
-                emit_node(root)
-                out.extend(pack_cmd(CMD_PROOF_CONV))
-                prove_conv(declared, derived)
+        def post(n: Node) -> None:
+            for kid in n.kids:
+                post(kid)
+            if n in cuts:
+                order.append(n)
 
-        emit_all()                     # dry pass: occurrence counts
-        counting[0] = False
-        slots.clear()
-        heap[0] = self.stmt_args
-        del out[:]
-        emit_all()                     # the proof stream itself
+        post(root)
+        chunks: list[Chunk] = []
+        for i, n in enumerate(order):
+            decl = Decl("local_theorem", f"{d.name}.chunk{i}",
+                        binders=d.binders, sort="Prop")
+            decl.chunk = Chunk(n, decl,
+                               [(kid, kid.want) for kid in n.cut_kids], n.want)
+            chunks.append(decl.chunk)
+        if explain is not None and chunks:
+            explain.append(f"chunking: {len(chunks)} local theorem(s), "
+                           f"budget {self.chunk_bytes} B per statement")
+        return Plan(d, root, declared, chunks)
 
     def _rule(self, name: str) -> Rule:
         rule = self.rules.get(name)
@@ -966,7 +1284,11 @@ def build(sig: Signature) -> bytes:
             buf += stmt(CMD_STMT_AXIOM, sig.encoded[d.name][1])
         else:
             payload = sig.encoded[d.name][1]
-            enc = stmt(CMD_STMT_THM, payload)
+            # A local theorem is checked exactly like a theorem, but `verify`
+            # does not call `parse_until` for it: nothing about it appears in
+            # the `.mm0` the checker reads beside the binary.
+            enc = stmt(CMD_STMT_LOCAL_THM if d.kind == "local_theorem"
+                       else CMD_STMT_THM, payload)
             # Where the proof stream starts, so a control can corrupt a byte the
             # verifier actually reads rather than trailing padding.
             sig.proof_offsets[d.name] = len(buf) + len(enc) - len(payload)
@@ -995,7 +1317,7 @@ def build(sig: Signature) -> bytes:
     _align(buf, 8)
     p_index = len(buf)
     norm = {"sort": "sort", "term": "term", "def": "term",
-            "axiom": "thm", "theorem": "thm"}
+            "axiom": "thm", "theorem": "thm", "local_theorem": "thm"}
     by_kind = {k: [(n, o) for kk, n, o in stmt_ofs if norm[kk] == k]
                for k in ("sort", "term", "thm")}
     name_entries_ofs = len(buf) + 8 + 16  # num_entries + one index_record
@@ -1125,7 +1447,8 @@ def theory_text() -> str:
     return "\n".join(parts) + "\n"
 
 
-def artifact(dirpath: Path, dry_run: bool = False) -> int:
+def artifact(dirpath: Path, dry_run: bool = False,
+             chunk_bytes: int = 0) -> int:
     """Emit `full.mmb` for an assembled artifact (`full.mm0` + `full.mm1`).
 
     This is the Phase 4 replacement for `mm0-rs compile`: the declaration
@@ -1150,16 +1473,21 @@ def artifact(dirpath: Path, dry_run: bool = False) -> int:
               f"{', '.join(missing[:3])}", file=sys.stderr)
         return 2
     explain: list[str] | None = [] if dry_run else None
-    sig = Signature(decls, proofs, explain)
+    sig = Signature(decls, proofs, explain, chunk_bytes)
     if dry_run:
         print("\n".join(explain))
         print("dry run: every rule application is instantiated; nothing written")
         return 0
     data = build(sig)
     mmb.write_bytes(data)
+    nlocal = sum(1 for d in sig.thms if d.kind == "local_theorem")
     print(f"artifact: {len(sig.sorts)} sorts, {len(sig.terms)} terms/defs, "
           f"{len(sig.thms)} axioms/theorems, {len(data)} B .mmb "
-          f"({len(thms)} proof stream(s))")
+          f"({len(thms)} proof stream(s), {nlocal} local theorem(s))")
+    if sig.stores:
+        name, size = max(sig.stores.items(), key=lambda kv: kv[1])
+        budget = f" of {chunk_bytes} B budget" if chunk_bytes else ""
+        print(f"store: largest statement {size} B ({name}){budget}")
     rc, log = run_mm0_c(mmb, mm0)
     if rc == 0:
         print("mm0-c: accepted the artifact")
@@ -1183,6 +1511,7 @@ SELFTEST_MM0 = """\
 --   thm_unfold  conclusion stated unfolded: one `Unfold` on the conv side
 --   thm_proj    a projection under a lift: `Unfold`, then `Cong` into the
 --               lift's argument, then the shared `tpr` nodes
+--   thm_chain   three nested applications: what chunking has to cut
 provable sort Prop;
 sort Term;
 sort nat;
@@ -1201,10 +1530,12 @@ def tlift (a: Term) (i: nat): Term = $ tw (tpr a i) $;
 axiom ax_id (a: Term): $ tty a $;
 axiom ax_d (a: Term): $ tty (td a) $;
 axiom ax_lift (a: Term) (i: nat): $ tty (tlift a i) $;
+axiom ax_w (a: Term): $ tty a $ > $ tty (tw a) $;
 
 theorem thm_proof: $ tty tk0 $;
 theorem thm_unfold: $ tty (tw tk0) $;
 theorem thm_proj: $ tty (tw (tpr tk0 tn0)) $;
+theorem thm_chain: $ tty (tw (tw (tw tk0))) $;
 """
 
 SELFTEST_MM1 = """\
@@ -1214,7 +1545,12 @@ theorem thm_unfold: $ tty (tw tk0) $ =
   'ax_d;
 theorem thm_proj: $ tty (tw (tpr tk0 tn0)) $ =
   'ax_lift;
+theorem thm_chain: $ tty (tw (tw (tw tk0))) $ =
+  '(ax_w (ax_w (ax_w ax_id)));
 """
+
+
+SELFTEST_CHUNK_BYTES = 200
 
 
 def selftest() -> int:
@@ -1266,6 +1602,45 @@ def selftest() -> int:
                   file=sys.stderr)
             return 1
         print("selftest: dry run instantiated every rule and wrote nothing")
+        plain_store = max(sig.stores.values())
+    # Chunking (rung 4c): a budget small enough to cut has to verify, has to
+    # actually emit local theorems, has to make each of them load-bearing, and
+    # has to leave every statement smaller than the single-statement build.
+    with tempfile.TemporaryDirectory() as td:
+        d = Path(td)
+        (d / "full.mm0").write_text(SELFTEST_MM0)
+        (d / "full.mm1").write_text(SELFTEST_MM1)
+        rc = artifact(d, chunk_bytes=SELFTEST_CHUNK_BYTES)
+        if rc:
+            print("selftest: the chunked artifact was refused", file=sys.stderr)
+            return rc
+        sig = Signature(parse_signature(d / "full.mm0"),
+                        parse_proofs((d / "full.mm1").read_text()),
+                        chunk_bytes=SELFTEST_CHUNK_BYTES)
+        locals_ = [x.name for x in sig.thms if x.kind == "local_theorem"]
+        if not locals_:
+            print("selftest: the chunk budget cut nothing", file=sys.stderr)
+            return 1
+        data = build(sig)
+        for name in locals_:
+            bad = bytearray(data)
+            bad[sig.proof_offsets[name]] ^= 0x40
+            (d / "bad.mmb").write_bytes(bad)
+            rc, log = run_mm0_c(d / "bad.mmb", d / "full.mm0")
+            if rc == 0:
+                print(f"selftest: {name}: a corrupted local theorem was "
+                      "accepted", file=sys.stderr)
+                return 1
+            print(f"selftest: {name}: proof byte "
+                  f"{sig.proof_offsets[name]} corrupted, mm0-c refused "
+                  f"(exit {rc})")
+        chunked_store = max(sig.stores.values())
+        if chunked_store >= plain_store:
+            print(f"selftest: chunking did not shrink the largest statement "
+                  f"({chunked_store} vs {plain_store} B)", file=sys.stderr)
+            return 1
+        print(f"selftest: {len(locals_)} local theorem(s) cut the largest "
+              f"statement from {plain_store} to {chunked_store} B")
     with tempfile.TemporaryDirectory() as td:
         if prefix(Path(td)):
             return 1
@@ -1316,13 +1691,20 @@ def main() -> int:
     ap.add_argument("--dry-run", action="store_true",
                     help="with --artifact: print each rule's instantiation"
                          " instead of writing a file")
+    ap.add_argument("--chunk-store-bytes", metavar="N", type=int, default=0,
+                    help="with --artifact: keep every mm0-c statement under N "
+                         "bytes of store by sharing repeated nodes in "
+                         "def/axiom statements and cutting theorem proofs "
+                         "into local theorems (0: emit each declaration as "
+                         "one statement, sharing only inside a theorem proof)")
     ap.add_argument("--selftest", action="store_true",
                     help="emit and verify the theory prefix in a temp dir")
     args = ap.parse_args()
     if args.prefix:
         return prefix(Path(args.prefix))
     if args.artifact:
-        return artifact(Path(args.artifact), args.dry_run)
+        return artifact(Path(args.artifact), args.dry_run,
+                        args.chunk_store_bytes)
     if args.selftest:
         return selftest()
     ap.print_help()

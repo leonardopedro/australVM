@@ -6850,7 +6850,9 @@ an allocation after 6:14 at an 18 GiB address-space cap, 6:45 at 24 GiB (25.1 GB
 that is still the ceiling. That is exactly what §14.6's direct `.mmb` synthesis removes, which is
 why Phase 4 remains the plan's critical path.
 
-**Still open.** Phase 4 rungs 4a and 4b have landed. `scripts/mmb_emit.py --prefix DIR` writes the
+**Still open.** Phase 4 rungs 4a–4c have landed (4c is green on the one medium row that exists
+locally — see the rung-4c paragraphs below, which correct an earlier misreading of the same store
+measurement). `scripts/mmb_emit.py --prefix DIR` writes the
 theory prefix (3 sorts, 30 terms/defs, 21 axioms, 4,280 B `.mmb`) and `mm0-c prefix.mmb < prefix.mm0`
 exits 0; its tables agree field-for-field with `mm0-rs`'s own `.mmb` for the same theory (the only
 differences are mm0-rs's optional `Save`/`Ref` sharing), and a corrupted proof stream and a mutated
@@ -6875,32 +6877,63 @@ premise 1 vs ax_const_0#21`), which is what made the ordering visible.
 theorem's proof stream is then corrupted at its recorded offset and must be refused, the dry run must
 write no file, the build must be byte-deterministic, and the theory prefix is re-checked.
 
-**Rung 4c is measured and blocked, not green.** The medium row that exists locally is
-`declQuotPB_at` (118,588,845 B `.mm0`, 118,596,405 B `.mm1`, 10,570 rules, 3,838 assumptions). The
-emitter turns it into a 58,694,704 B `.mmb` (3 sorts, 1,523 terms/defs, 3,860 axioms/theorems) in
-about six minutes with a 4.19 GB peak, and that binary **does verify** — but only when the checker's
-store is enlarged. Measured with a highwater build of the same sources at `STORE_SIZE (1 << 30)`:
+**Rung 4c: `declQuotPB_at` is green at the stock 2²⁷ cap** — but not for the reason an earlier
+reading of the same numbers gave. The row is `declQuotPB_at` (118,588,845 B `.mm0`, 118,596,405 B
+`.mm1`, 10,570 rules, 3,838 assumptions, 3 sorts, 1,523 terms/defs, 3,860 axioms/theorems).
 
-| run | verdict | store highwater | wall | peak RSS |
-| --- | --- | --- | --- | --- |
-| `mm0-rs`'s `.mmb`, 6,051,136 B | exit 0 | **87,780,488** | 2.5 s | 208 MB |
-| this emitter's `.mmb`, 58,694,704 B | exit 0 | **146,300,828** | 1.70 s | 318 MB |
+The first measurement — `mm0-c` refusing with `store overflow` at `Term 22` in a statement at
+`0x1C2E92E`, with a 146,300,828 B highwater — was attributed to conversion materialisation in the
+*theorem proof*. That attribution was wrong, and the way to see it is to account for the store
+per statement instead of per file. `g_store` is reset at the start of every statement
+(`verifier.c:verify`), so the highwater is the largest single statement, and decoding the emitted
+streams one statement at a time gives:
 
-The `mm0-rs` line reproduces `§13.62k`'s table exactly, so the harness measures what that section
-measured. Against the 2²⁷ (134,217,728 B) verification build this emitter is **9% over** — it refuses
-with `store overflow` — and against the default 2²⁶ (64 MB) cap both artifacts are.
+| statement | stream | store |
+| --- | --- | --- |
+| `def sd1254` | 14,419,471 B | **146,300,816 B** |
+| `def sd1174` | 2,565,877 B | 26,049,656 B |
+| `thm_declQuotPB_at` (the whole proof) | 145,942 B | 128,676 B |
 
-The gap is the conversions. The artifact states its conclusion with `sdK`/`cxK` folded and its rules
-state the expanded form, so every `sdK` the statement uses needs `Conv` + `Unfold` in the binary;
-`mm0-rs` never emits one because its elaborator picks a single form while resolving the same `.mm0`.
-A conversion cache does not address this — `ConvCut`/`ConvSave` shorten the *proof*, while the store
-is spent on *terms*, and it is terms that are 1.67×. The remedies are the ones `§14.6` already
-lists as the re-plan: (a) emit local theorems (`CMD_STMT_LOCAL_THM`) so each chunked subproof starts
-with a fresh store and heap, or reduce what a conversion materialises.
+The overflow was `sd1254` — one `def` body — not the proof, which is three orders of magnitude
+below it. `proof_expr` built every *occurrence* of a node and saved none, so a body whose text
+repeats a shape many times was materialised once per occurrence. The theorem proof, by contrast,
+was already sharing by need (`Stream.emit`) and had never been the problem, so cutting it into
+local theorems could not have fixed this row.
 
-`CtxOkP.extend` (18,602 rules) and `TgtNodePres.kit._proof_1` (65,334 rules) are not measured:
-their `.mm1` files do not exist locally — the memo keeps statements, not proofs — so checking them
-needs the sweep (`--only`), and both are larger than the row that already overflows.
+The fix is one sharing pass for `def` and `axiom` statements too (`--chunk-store-bytes`, which is
+also the switch that turns on local-theorem chunking; the plain path is byte-for-byte unchanged,
+which keeps the 4b artifact at 18,128 B):
+
+| run | `.mmb` | largest statement | verdict at 2²⁷ | wall | peak RSS |
+| --- | --- | --- | --- | --- | --- |
+| no sharing | 58,694,704 B | 146,300,816 B (`sd1254`) | `store overflow` | 2:59 | 4.19 GB |
+| sharing only (`--chunk-store-bytes 100000000`) | 32,441,376 B | **128,676 B** (`thm_declQuotPB_at`) | **exit 0** | 2:43 | 3.75 GB |
+| + chunking (`--chunk-store-bytes 60000`) | 32,840,928 B | 120,540 B, 204 local theorems | exit 0 | 2:46 | — |
+
+The store model is exact, not estimated: `store_var` is 12 B, `store_term` is 16 + 4·arity, and
+`load_args` adds 12 B per binder. It reproduces the highwater of the 4b artifact byte for byte
+(7,772 B measured by a `-DHIGHWATER` build, 7,772 B predicted) and reproduces `sd1254`'s
+146,300,816 B, which is the 146,300,828 B highwater less the 12 B of its one binder.
+
+**The 87,780,488 B in the highwater column is the parser's, not the verifier's.** `parser.c` shares
+`g_store` with the verifier (`parse_term` nodes are allocated from the same buffer, and
+`parser.c:383` resets it per declaration), so the highwater includes the cost of parsing the `.mm0`
+that arrives on stdin — which is the same file for any `.mmb`. Measured directly: our `.mmb` and
+`mm0-rs`'s 6,051,136 B `.mmb` both report exactly 87,780,488 B against the same `full.mm0`, and
+ours reports 128,676 B for its largest *verification* statement. That number is 65% of the 2²⁷ cap
+and is not a property of the emitter.
+
+The chunking path itself is verified at scale: `--chunk-store-bytes 60000` on this row emits 204
+local theorems (4064 axioms/theorems in the table), `mm0-c` exit 0, and the largest statement falls
+to 120,540 B — the root rule's own conclusion expression, which no cut can split because it is a
+single term. `--selftest` carries the small-scale controls: a chunked artifact must verify, must
+emit at least one local theorem, must refuse a corrupted byte in *each* local theorem's stream, and
+must leave every statement smaller than the single-statement build.
+
+`CtxOkP.extend` (18,602 rules) and `TgtNodePres.kit._proof_1` (65,334 rules) are still not
+measured: their `.mm1` files do not exist locally — the memo keeps statements, not proofs — so
+checking them needs the sweep (`--only`). The per-statement store model now says what to expect and
+the emitter reports it, so the sweep can go straight to the measurement rather than to a guess.
 
 Rungs 4d–4f are not started. The `scripts/verify-invariants` run and the full 3,975-row closure
 count are therefore not yet re-measured; the last recorded closure count remains **3,871 / 3,975**
