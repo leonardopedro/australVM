@@ -1253,7 +1253,7 @@ Graft integration without breaking standalone CI:
 - **Task 9.2: Helper-folded recipes, bounded recursion totality, and live bootstrap builds.**
   *(2026-11-29: §9.9 helper folding, §9.10 structurally descending
   self-recursion and §9.11 counting loops ship; the live four-stage build
-  does not)*
+  is still `[gap]`, measured in §9.12)*
   Evaluate pure `Stdenv.stdenv(...)` helpers in `DerivAst.ml` (or a
   compile-time constant evaluator), add structurally descending fold /
   bounded-loop verification to `Totality.ml`, and execute the full
@@ -2192,50 +2192,53 @@ rejected). A real compile of a module whose constant is
 "totality":"proven"}`, so the relaxation is exercised through the type
 checker, the totality pass and the exporter, not only on hand-built AST.
 
-Still open in 9.2: the bounded-`while` rule (see §9.10 for what is admitted
-instead) and the four-stage `tcc` → `musl` → `busybox` → `hello` build
-inside the hermetic runner. Nothing above reports either as delivered.
+Still open in 9.2: the four-stage `tcc` → `musl` → `busybox` → `hello` build
+inside the hermetic runner. §9.12 records what was measured and what it
+takes; nothing above reports it as delivered.
 
-## §9.11 Task 9.2 — counting loops (2026-11-29)
+## §9.12 Task 9.2 — the four-stage bootstrap build, measured (2026-11-29)
 
-Rule 1 now admits one `while` shape. The compiler lifts `while e do s end`
-to `let t = e; while t do (s; t := e) end` (`lib/LiftControlPass.ml`), so the
-guard is the *last statement of the loop body* and `TWhile`'s condition is
-only the spilled temporary — a detail the pass has to follow rather than
-assume. A loop is admitted when:
+**It does not run, and the probe says why.** Two independent blockers, both
+measured rather than inferred:
 
-- the guard is `v < N` or `v <= N` with `N` an integer literal;
-- `v` is a fixed-width integer (`WidthByteSize`/`WidthIndex` are refused: the
-  width, and so the range, is machine-dependent);
-- exactly one statement on the body's spine assigns `v`, and its value is
-  `Austral.Pervasive::trappingAdd(v, k)` with `k` a positive literal — the
-  shape `v := v + k` types to, spill temporary and casts included;
-- no other spine statement assigns `v`, binds a name `v`, or performs a store
-  (`TAssign`, whose borrow could alias `v`);
-- `N + k` fits the integer's maximum.
+1. **No executor.** `builder_symbol` (`stdenv.build`) is metadata: it feeds
+derivation hashing, the memo table and the plan graph. Nothing in
+`safestos/pkg` unpacks a source, runs `configure`/`make`, or hashes a build
+output. `avm build` compiles a *module* into a cell; `avm eval` resolves and
+hydrates existing cells. So there is no entry point that would run a stage
+"inside the hermetic runner", which executes AVCE images, not host binaries.
+2. **No sysroot for the first stage.** `scripts/pkg-bootstrap-probe` unpacks
+`target/pkg-sources/tcc-0.9.27.tar.bz2`, configures with the host `cc`
+(15.3.0) and builds the `tcc` **binary** (`tcc -v` prints `0.9.27`), but:
+`lib/tcc/libtcc1.a` fails (`bcheck.c: include file 'stdlib.h' not found`,
+because this host has no standard `/usr/include`), and a link test fails with
+`file 'crt1.o' not found`, `library 'c' not found`, `libtcc1.a not found`.
+Stage 2 therefore stops at `./configure`: the tcc `CC` cannot compile its
+test program, and musl reports `unable to detect target arch`.
 
-Then `v` strictly increases every iteration, cannot wrap before the guard
-fails, and the loop stops at the literal: a variant toward a fixed bound.
-Everything else keeps the old answer, and the refusal says which part failed
-(a variable bound, a zero step, an increment inside a branch, a wrap, a
-store). The narrowness is deliberate — a variable bound, a decrementing loop,
-or any store in the body would need aliasing or range reasoning this pass does
-not have, so they stay `[gap]` rather than become guesses.
+What it takes, concretely:
 
-Measured 2026-11-29: `test/TotalityTest.ml` **28 tests** (from 20: counting
-loop accepted, `<=` with a larger step accepted, no increment, zero step,
-bound-plus-step wrap, store in the body, variable bound, increment inside a
-branch rejected); the store guard has its own control — making `has_store`
-return `false` fails exactly `loop with a store rejected`, and the file was
-restored and re-run. On real modules: the counting loop compiles under
-`--pkg-totality=true` (exit 0), a variable bound is refused with `the guard's
-upper bound is not an integer literal`, an `Int8` bound of 127 with a step of
-2 is refused for the wrap, and an increment inside an `if` is refused as “not
-on the spine”. Suite `029-pkg-totality` grew `004-bounded-loop` (compiled,
-gcc'd and **run**: `main` fails unless the fold of 0..9 is 45; changing the
-bound to 9 makes the fixture fail, so the run is load-bearing) and
-`005-refuse-variable-bound`. `dune runtest --force` **351 tests in 34 suites**,
-no failures.
+- a sysroot with `crt1.o`, `crti.o`, `crtn.o`, `libc.a` and headers at the
+  paths the bootstrap compiler searches (a Nix store does not put them under
+  `/usr`, so the probe passes the host's include dirs to `--extra-cflags` and
+  that is still not enough — the crt objects and libc are the real gap);
+- a builder that turns a derivation into commands: unpack each source by
+  content hash, export `env_vars`, run the stage's script, capture stdout
+  and stderr, and content-address the result;
+- a way for the hermetic root to run that *host* toolchain: `Runner` maps a
+  cell image through `memfd`, and the pivot root binds `/nix/store` read-only,
+  so a build would need the sysroot bound beside it and an entry point that
+  execs a host ELF instead of a cell;
+- `busybox`'s stage needs a `sh` and `tar` inside the root — the thing the
+  stage itself produces — so the fourth stage's hermetic shape needs a
+  decision about which stage supplies them.
+
+The probe is reproducible (`scripts/pkg-bootstrap-probe [--work DIR]`), reports
+each stage as `[ok]`/`[gap]` with the first error, exits 2 when sources or host
+tools are missing and 1 when a stage stops, and is deliberately **not** wired
+into `verify-invariants`: it needs host toolchain tools and the cached
+tarballs, and its non-zero exit is today's expected finding, not a test
+failure. Its measurements above are from a run on 2026-11-29.
 
 ## §9.10 Task 9.2 — structurally descending self-recursion (2026-11-29)
 
@@ -2296,6 +2299,47 @@ emitted `typedef` (the same limit suite 027 records), and gcc's failure would
 read like a compiler result. The mode's own control was run — changing the
 fold to recurse on `xs` makes the fixture fail, and restoring it passes — and
 suites 027 and 028 still pass with the runner change in place.
+
+## §9.11 Task 9.2 — counting loops (2026-11-29)
+
+Rule 1 now admits one `while` shape. The compiler lifts `while e do s end`
+to `let t = e; while t do (s; t := e) end` (`lib/LiftControlPass.ml`), so the
+guard is the *last statement of the loop body* and `TWhile`'s condition is
+only the spilled temporary — a detail the pass has to follow rather than
+assume. A loop is admitted when:
+
+- the guard is `v < N` or `v <= N` with `N` an integer literal;
+- `v` is a fixed-width integer (`WidthByteSize`/`WidthIndex` are refused: the
+  width, and so the range, is machine-dependent);
+- exactly one statement on the body's spine assigns `v`, and its value is
+  `Austral.Pervasive::trappingAdd(v, k)` with `k` a positive literal — the
+  shape `v := v + k` types to, spill temporary and casts included;
+- no other spine statement assigns `v`, binds a name `v`, or performs a store
+  (`TAssign`, whose borrow could alias `v`);
+- `N + k` fits the integer's maximum.
+
+Then `v` strictly increases every iteration, cannot wrap before the guard
+fails, and the loop stops at the literal: a variant toward a fixed bound.
+Everything else keeps the old answer, and the refusal says which part failed
+(a variable bound, a zero step, an increment inside a branch, a wrap, a
+store). The narrowness is deliberate — a variable bound, a decrementing loop,
+or any store in the body would need aliasing or range reasoning this pass does
+not have, so they stay `[gap]` rather than become guesses.
+
+Measured 2026-11-29: `test/TotalityTest.ml` **28 tests** (from 20: counting
+loop accepted, `<=` with a larger step accepted, no increment, zero step,
+bound-plus-step wrap, store in the body, variable bound, increment inside a
+branch rejected); the store guard has its own control — making `has_store`
+return `false` fails exactly `loop with a store rejected`, and the file was
+restored and re-run. On real modules: the counting loop compiles under
+`--pkg-totality=true` (exit 0), a variable bound is refused with `the guard's
+upper bound is not an integer literal`, an `Int8` bound of 127 with a step of
+2 is refused for the wrap, and an increment inside an `if` is refused as “not
+on the spine”. Suite `029-pkg-totality` grew `004-bounded-loop` (compiled,
+gcc'd and **run**: `main` fails unless the fold of 0..9 is 45; changing the
+bound to 9 makes the fixture fail, so the run is load-bearing) and
+`005-refuse-variable-bound`. `dune runtest --force` **351 tests in 34 suites**,
+no failures.
 
 ## §9.2 Sprint 6 execution record (2026-11-27)
 
