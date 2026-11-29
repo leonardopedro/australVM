@@ -7,10 +7,11 @@ Hello validation package built against musl).
 
 Each constant is a literal record constructor: `avm-pkg build` compiles
 this module with `--pkg-totality` and exports the constants as plan.json
-through lib/DerivAst.ml — a function call in a constant initializer would
-not be a literal, so recipes never call `stdenv(...)`; they name
-`stdenv.build` directly, and dependency edges are the literal names of
-other derivations in the plan.
+through lib/DerivAst.ml, which also folds a `Stdenv.stdenv(...)` call in a
+constant initializer. These recipes stay literal so the module reads as
+data (and the text reader in `avm-cas/tests/bootstrap_recipes.rs` can pin
+each field); they name `stdenv.build` directly, and dependency edges are
+the literal names of other derivations in the plan.
 
 Every `Nil()` carries a type cast: a bare `Nil()` inside a record field
 or a `Cons` tail is a generic constructor with no type evidence, and the

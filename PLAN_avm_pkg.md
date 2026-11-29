@@ -1251,6 +1251,10 @@ Graft integration without breaking standalone CI:
   `HotStore` descriptor handoff, and implement `aarch64` relocations in
   `avm-exec/src/linker.rs`.
 - **Task 9.2: Helper-folded recipes, bounded recursion totality, and live bootstrap builds.**
+  *(started 2026-11-29, §9.9: a `Stdenv.stdenv(...)` call in a constant
+  initializer is accepted by the constant validator and folded by the
+  exporter; structural-descent totality and the live four-stage build are
+  not)*
   Evaluate pure `Stdenv.stdenv(...)` helpers in `DerivAst.ml` (or a
   compile-time constant evaluator), add structurally descending fold /
   bounded-loop verification to `Totality.ml`, and execute the full
@@ -2154,6 +2158,48 @@ non-pivot runner, so a builder sees the host tree unless a later step opts in.
 The probe leaves one throwaway temp directory per process (the tools that
 could remove it are inside the root being detached). And `aarch64` linking is
 still byte-level: nothing aarch64 executes on this host.
+
+## §9.9 Task 9.2 — helper-folded recipes (2026-11-29)
+
+**Folding the helper needs two passes, not one.** `DerivAst` could be taught
+to fold `Stdenv.stdenv(...)`, but a real compile never reached it: the typed
+constant-expression validator (`TypingPass.is_constant`) rejects every
+`TFuncall`, so the module failed with `The expression is not a valid constant
+expression` before the exporter ran. The fix is a single shared predicate,
+`PkgHelper.is_pure` (module `Stdenv`, name `stdenv`), used by both: the
+validator accepts a call only when the predicate holds **and** every argument
+is itself constant, and the exporter folds exactly that call. A second helper
+cannot be admitted by one and refused by the other, and any other call is
+still a hard error naming it.
+
+The fold decodes the helper's five positional arguments (`name`, `version`,
+`sources`, `deps`, `env`) into the same `derivation` a literal record builds,
+with `builder_symbol = "stdenv.build"` — the value `avm-eval` keys the
+standard build on, and the reason the stdlib helper and this fold must change
+together. Arity is checked, so a short call is a compilation error rather than
+a partially built recipe. `stdlib/pkg/Bootstrap.aum` keeps its literal records
+(the Rust text reader pins each field), and its docstring no longer says the
+call is impossible.
+
+Measured 2026-11-29: `dune runtest --force` **333 tests in 34 suites**, all
+passing; `test/DerivAstTest.exe` **15 tests** (three new: the fold equals the
+literal plan, a four-argument call is rejected, an unknown helper is
+rejected). A real compile of a module whose constant is
+`stdenv(name => "folded", version => "1.0", sources => Cons("aa11", Nil()), deps => Nil(), env => Cons(Pair("CFLAGS", "-O2"), Nil()))`
+— after `Derivation` and `Stdenv`, with `--pkg-totality=true
+--emit-derivations=plan.json` — exported exactly
+`{"name":"folded","version":"1.0","builder_symbol":"stdenv.build",
+"dependencies":[],"sources":["aa11"],"env_vars":[["CFLAGS","-O2"]],
+"totality":"proven"}`, so the relaxation is exercised through the type
+checker, the totality pass and the exporter, not only on hand-built AST.
+
+Still open in 9.2, and why: `Totality.ml` still rejects all recursion
+(direct or mutual) and every `while`, so a structurally descending fold
+written as recursion is refused — admitting it needs a descent proof the v1
+rule set does not have, and a checker that accepted a recursion it cannot
+prove would be worse than the rejection it replaces. The four-stage
+`tcc` → `musl` → `busybox` → `hello` build inside the hermetic runner is
+likewise not run here. Nothing above reports either as delivered.
 
 ## §9.2 Sprint 6 execution record (2026-11-27)
 
