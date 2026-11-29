@@ -4,7 +4,7 @@
   "text": [
     {
       "type": "text",
-      "content": "Package totality violation in module `Test` (rule 1): `while` loop is not bounded: the guard's upper bound is not an integer literal — a package `while` is admitted only as a counting loop (`while v < N` whose body increments `v` by a positive constant and ends by recomputing the guard)"
+      "content": "Package totality violation in module `Test` (rule 1): `while` loop is not bounded: a variable upper bound is admitted only with a step of exactly 1 — a package `while` is admitted only as a counting loop (`while v < N` whose body increments `v` by a positive constant and ends by recomputing the guard; `N` may be a variable only with a strict `<` and a step of 1)"
     }
   ],
   "span": null,

@@ -1,0 +1,27 @@
+module body Test is
+    """
+    A counting loop bounded by a *variable*: `i` starts below the parameter
+    `n`, the step is exactly one, and the guard is strict, so `i + 1` cannot
+    wrap before the guard fails and the totality pass admits it. The fixture
+    is run: `main` fails unless `sumTo(10)` folds 0..9 to 45.
+    """
+    function sumTo(n: Int64): Int64 is
+        var i: Int64 := 0;
+        var total: Int64 := 0;
+        while i < n do
+            total := total + i;
+            i := i + 1;
+        end while;
+        return total;
+    end;
+
+    function main(): ExitCode is
+        let n : Int64 := sumTo(10);
+        if n > 44 then
+            if n < 46 then
+                return ExitSuccess();
+            end if;
+        end if;
+        return ExitFailure();
+    end;
+end module body.

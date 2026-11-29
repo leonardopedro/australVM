@@ -84,19 +84,27 @@ let violation (module_name: module_name) (rule: string) (detail: string): 'a =
    loop body and `TWhile`'s condition is only the spilled temporary. A
    package loop is admitted when that body is a counting loop:
 
-   * the guard is `v < N` or `v <= N`, with `N` an integer literal;
-   * `v` has a fixed-width integer type whose range contains `N + step`;
+   * the guard is `v < N` or `v <= N`, with `N` an integer literal or a
+     variable of `v`'s type;
+   * `v` has a fixed-width integer type whose range contains `N + step`
+     (a literal bound); a variable bound needs the strict `<` and a step of
+     exactly 1, because then the last iteration has `v < N <= max`, so
+     `v + 1` cannot wrap whatever `N` is — with `<=` a bound at the type's
+     maximum would wrap before the guard fails;
    * exactly one statement on the body's spine assigns `v`, and its value is
      `Austral.Pervasive::trappingAdd(v, k)` for a positive integer literal
      `k` — the shape `v := v + k` types to;
    * no other statement on the spine assigns `v`, binds a name `v`, or
-     performs a store (`TAssign`), which could write `v` through a borrow.
+     performs a store (`TAssign`), which could write `v` through a borrow;
+     a variable bound is likewise not reassigned in the body, or the guard
+     could be widened while the loop runs.
 
    Then `v` strictly increases every iteration, cannot wrap before the
-   guard fails, and the loop stops when `v` reaches the literal: a variant
-   toward a fixed bound, not a guess. Everything else — a variable bound, a
-   decrementing loop, a step not written as `v + k`, an increment inside a
-   branch — stays rejected, and the message says which part failed. *)
+   guard fails, and the loop stops when `v` reaches the bound: a variant
+   toward a bound, not a guess. Everything else — a variable bound with
+   `<=` or a step other than 1, a decrementing loop, a step not written as
+   `v + k`, an increment inside a branch — stays rejected, and the message
+   says which part failed. *)
 
 (* Types are compared structurally through their sexp form: the same printed
    name can be a different instantiation, and a false "equal" would accept a
@@ -113,6 +121,18 @@ let var_reference (e: texpr): (identifier * Type.ty) option =
   match strip_casts e with
   | TLocalVar (name, ty)
   | TTemporary (name, ty) ->
+     Some (name, ty)
+  | _ ->
+     None
+
+(* A value parameter is read as `TParamVar`, not `TLocalVar`: a bound supplied
+   by the caller is the common shape of a variable-bound loop, so it has to be
+   recognised here. *)
+let bound_reference (e: texpr): (identifier * Type.ty) option =
+  match strip_casts e with
+  | TLocalVar (name, ty)
+  | TTemporary (name, ty)
+  | TParamVar (name, ty) ->
      Some (name, ty)
   | _ ->
      None
@@ -231,7 +251,8 @@ let bounded_while_violation (module_name: module_name) (detail: string): 'a =
     ("`while` loop is not bounded: " ^ detail
      ^ " — a package `while` is admitted only as a counting loop ("
      ^ "`while v < N` whose body increments `v` by a positive constant "
-     ^ "and ends by recomputing the guard)")
+     ^ "and ends by recomputing the guard; `N` may be a variable only "
+     ^ "with a strict `<` and a step of 1)")
 
 let check_bounded_while
       (module_name: module_name) (cond: texpr) (body: tstmt): unit =
@@ -255,7 +276,7 @@ let check_bounded_while
   in
   let (vname, vty, bound) =
     match guard with
-    | TComparison ((LessThan | LessThanOrEqual), lhs, rhs) ->
+    | TComparison ((LessThan | LessThanOrEqual as op), lhs, rhs) ->
        let (name, ty) =
          match var_reference lhs with
          | Some pair -> pair
@@ -263,15 +284,25 @@ let check_bounded_while
        in
        let bound =
          match integer_literal rhs with
-         | Some n -> n
-         | None -> reject "the guard's upper bound is not an integer literal"
+         | Some n -> `Literal n
+         | None ->
+            (match bound_reference rhs with
+             | Some (bname, bty) when same_type bty ty ->
+                `Variable (bname, op)
+             | Some _ ->
+                reject
+                  "the guard's upper bound has a different type than the induction variable"
+             | None ->
+                reject
+                  "the guard's upper bound is neither an integer literal nor a variable")
        in
        (name, ty, bound)
     | _ ->
        reject "the guard is not a comparison `v < N` or `v <= N`"
   in
-  if Z.sign bound < 0 then
-    reject "the guard's upper bound is negative";
+  (match bound with
+   | `Literal n when Z.sign n < 0 -> reject "the guard's upper bound is negative"
+   | _ -> ());
   let max_value =
     match integer_max vty with
     | Some m -> m
@@ -352,11 +383,29 @@ let check_bounded_while
     | _ ->
        reject "the increment is not `v := v + k`"
   in
-  if not (Z.leq (Z.add bound step) max_value) then
-    reject
-      (Printf.sprintf
-         "the bound plus the step (%s + %s) exceeds the type's maximum, so the increment could wrap before the guard fails"
-         (Z.to_string bound) (Z.to_string step))
+  (match bound with
+   | `Literal n ->
+      if not (Z.leq (Z.add n step) max_value) then
+        reject
+          (Printf.sprintf
+             "the bound plus the step (%s + %s) exceeds the type's maximum, so the increment could wrap before the guard fails"
+             (Z.to_string n) (Z.to_string step))
+   | `Variable (bname, op) ->
+      if op <> LessThan then
+        reject
+          "a variable upper bound is admitted only with a strict `<` (with `<=` a bound at the type's maximum would wrap)";
+      if not (Z.equal step Z.one) then
+        reject "a variable upper bound is admitted only with a step of exactly 1";
+      let b = ident_string bname in
+      if b = v then
+        reject "the guard compares the induction variable with itself";
+      for k = 0 to rest_count - 1 do
+        if assigns_name b items.(k) then
+          reject
+            (Printf.sprintf
+               "the guard's upper bound `%s` is reassigned in the loop body, so it does not bound the iterations"
+               b)
+      done)
 
 (* Pragma rule: package modules cannot perform unmediated I/O. Liquid
    contracts are pure specifications and are allowed. *)
