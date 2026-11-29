@@ -171,6 +171,7 @@ dependencies = [
  "cedar-policy",
  "ed25519-dalek",
  "memmap2",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",

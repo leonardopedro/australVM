@@ -169,10 +169,7 @@ mod d09 {
         let absolute = caps
             .read(dh, "d09_mod", "/etc/hostname")
             .expect_err("an absolute path must not resolve");
-        assert!(
-            absolute.to_string().contains("absolute"),
-            "got: {absolute}"
-        );
+        assert!(absolute.to_string().contains("absolute"), "got: {absolute}");
 
         // The handle was issued to one module; a neighbour presenting the same
         // number is refused, so a handle is a capability and not a guessable id.

@@ -599,11 +599,14 @@ that *build* a cell; a cell that is later loaded still has its own calls.
   with no entry is the linker's hard "unresolved symbol" error, never a
   silent zero. `linker::link_with` is the new entry point that takes that
   table (owner definitions win, then provider cells, then externs);
-* with `--exec <program>` the linked image is rendered to `cell.json` in
-  the runner's staging directory and the program is spawned **through the
+* with `--exec <program>` the linked image is rendered to JSON, written to
+  an anonymous `memfd` and handed to the program as `--image /dev/fd/<n>`
+  (nothing is staged on disk), and the program is spawned **through the
   runner**: granted namespaces, scrubbed environment, staging dir as cwd,
-  derivation hash in `AVM_IMAGE_DRV`. The program is named absolutely for
-  the same reason the gated build's tools are.
+  derivation hash in `AVM_IMAGE_DRV`. On a host with the pivot tier the
+  child is also hermetic (a tmpfs root with only `/nix/store`, the staging
+  dir, the program and its interpreter). The program is named absolutely
+  for the same reason the gated build's tools are.
 
 What it does *not* do, stated so nobody reads more into it: this crate has
 no `unsafe`, so the loader never jumps into the cell's machine code itself —
@@ -738,7 +741,7 @@ whole image and applies every cell's relocations — owner *and* providers —
 at each cell's base, which is what makes a provider that calls the owner or
 the runtime work; `link_with` remains the owner-only entry point. Bases are
 assigned deterministically by the CLI (owner base + 0x01000000, +0x02000000,
-…), recorded per provider in `cell.json`, and the executor maps each provider
+…), recorded per provider in the image document, and the executor maps each provider
 text there after checking it is page-aligned and does not overlap the owner
 or the stub page.
 
@@ -998,9 +1001,11 @@ none of the v2 work in §§8–9 is implemented yet.
    visible rather than hidden behind `pivot_root` + minimal input bind
    mounts; `loader::render_image` hex-encodes machine code into
    `cell.json` (2× size + copy) instead of handing off `HotStore` /
-   `memfd` mappings; and `linker.rs` implements x86_64 relocations only
+   `memfd` mappings; and    `linker.rs` implements x86_64 relocations only
    (no `aarch64` relocation kinds despite `ARCH_AARCH64` in
    `cell_builder.rs:43`).
+   *(All three parts shipped 2026-11-29 — `aarch64` linking in §9.7, the
+   memfd handoff and `pivot_root` isolation in §9.8.)*
 3. **CLI flag parser quirks (`safestos/pkg/avm-cli/src/main.rs:257-277, 329, 351, 1458`).**
    `VALUE_FLAGS` omits `--acquire`, `--fault-ins`, and `--size`;
    `cmd_stat` and `cmd_get` read `args.first()` instead of
@@ -1237,9 +1242,9 @@ Graft integration without breaking standalone CI:
 ### Sprint 9 — Sandbox, multi-arch, and end-to-end bootstrap completion
 
 - **Task 9.1: Hermetic root isolation, zero-copy image handoff, and `aarch64` linking.**
-  *(started 2026-11-29, §9.7: cross-target capture and the `aarch64`
-  `Arm64Call` relocation — arch-checked against the cell header — are
-  shipped; `pivot_root`/read-only binds and the memfd handoff are not)*
+  *(shipped 2026-11-29: `aarch64` capture and `Arm64Call` linking in
+  §9.7; the memfd image handoff and probed `pivot_root` isolation in
+  §9.8)*
   Add `pivot_root` + minimal read-only input bind mounts inside the
   mount namespace (closing the `/usr`/`/bin`/`/tmp` visibility caveat in
   `runner.rs:21-28`), replace hex JSON `cell.json` with `memfd` /
@@ -2086,6 +2091,69 @@ here reports those as delivered, and no aarch64 cell *runs* on this host:
 linking is measured on bytes, execution is not. The bridge change also means
 the release `.so` must be rebuilt (`make bridge`) before the OCaml `austral`
 binary picks up the new emission path.
+
+## §9.8 Task 9.1 continued — memfd handoff and `pivot_root` isolation (2026-11-29)
+
+**The image is a descriptor, not a staged file.** `run_image` renders the
+linked image, writes it to an anonymous `memfd` (`rustix::fs::memfd_create`,
+no `CLOEXEC`, so the child inherits it) and spawns the executor with
+`--image /dev/fd/<n>`; the loader keeps the descriptor open until the child
+exits, then drops it. There is no `cell.json` in the staging directory and no
+copy that outlives the run: the two tests that drive a real child now assert
+`--image /dev/fd/` **and** that a `cell.json` probe in the child's cwd finds
+nothing, so the absence is measured rather than assumed. The format is
+unchanged — `render_image` still emits the same JSON — so the executor
+contract (`exec-image.rs`, `examples/nix-pkg`) is untouched; only its
+transport changed.
+
+**A probed pivot tier makes the root hermetic.** `Isolation` gained
+`pivot_root`, probed by performing the same operations the runner will: the
+full namespace tier, `/nix/store`, a util-linux `umount` in the store, a
+tmpfs root, a fresh `/proc`, `pivot_root` and the old root detached. It is
+`false` unless all of that works, and the probe itself was the bug that made
+the tier read false at first: pivoting into a bare tmpfs left the store
+`umount` unreachable, so the probe now binds `/nix/store` exactly as the
+prelude does. `Runner::hermetic(true)` is opt-in and can only turn on when
+the probe holds; `run_image` opts in, the build path does not (it expects
+habitually visible host tooling).
+
+The prelude (`HERMETIC_PRELUDE`) is one `sh` script: a tmpfs root, `/nix/store`
+read-only, the staging directory mounted at its own path, the program and
+(for a `#!` script) its interpreter resolved to its store path, `/proc` and a
+`/dev/fd` symlink, then `pivot_root("$root", "$root/oldroot")`, the old root
+detached, `cd` to the staging path and `exec`. `/usr`, `/etc`, `/home` and the
+host's `/tmp` are simply not in that root. Only the bound interpreter may
+live under `/bin`, which is what lets the same `#!/bin/sh` fixtures run in
+both modes.
+
+Measured 2026-11-29: `cargo test -p avm-exec` **21 passed**, `cargo test -p
+avm-cli` **33 passed**, both 0 failed; `cargo clippy -p avm-exec --all-targets
+--no-deps -- -D warnings` and `cargo fmt --check` clean. The new
+`a_hermetic_child_sees_no_host_tree` asserts `/usr=[/usr/*]`, `/etc=[/etc/*]`
+and `/home=[/home/*]` (absent), `bin=[/bin/sh]`, `store=yes`, the staged input
+readable from the cwd, and a marker file in the host's `/tmp` **absent** —
+while the staging directory (which lives under `/tmp`) is mounted by its own
+path. On a host without the tier it records the degradation instead of
+asserting. `examples/nix-pkg/run.sh` ran end to end: **13 cells executed**
+through `avm-pkg load --exec` (gate, relocation, memfd handoff, pivot, call),
+so the descriptor path is exercised by the real executor binary, not only by
+shell fixtures.
+
+**`make lint` is green again.** The four pre-existing clippy findings in
+`safestos/cranelift/src/capstd_mod.rs` (`err().expect(..)` twice, a `&PathBuf`
+argument, a `let _ =` on a unit value) are fixed for their own sake —
+`map(|_| ()).expect_err(..)`, `&Path`, a plain call — and the three files whose
+formatting had drifted (`capstd_mod.rs`, `module.rs`, `tests/capstd_tests.rs`)
+are formatted. `cargo clippy --all-targets -- -D warnings` and `cargo fmt
+--check` both pass for the bridge.
+
+Still open, and why: the hermetic root exposes all of `/nix/store` read-only,
+not a per-cell closure — it is the runtime the executor needs, and computing a
+minimal closure is a different problem. The build path still uses the
+non-pivot runner, so a builder sees the host tree unless a later step opts in.
+The probe leaves one throwaway temp directory per process (the tools that
+could remove it are inside the root being detached). And `aarch64` linking is
+still byte-level: nothing aarch64 executes on this host.
 
 ## §9.2 Sprint 6 execution record (2026-11-27)
 

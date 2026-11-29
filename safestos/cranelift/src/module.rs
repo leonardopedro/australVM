@@ -243,18 +243,18 @@ impl ModuleManifest {
                         let root = table
                             .get("root")
                             .and_then(|r| r.as_str())
-                            .ok_or_else(|| {
-                                format!("[grants] fs[{index}] needs a string `root`")
-                            })?
+                            .ok_or_else(|| format!("[grants] fs[{index}] needs a string `root`"))?
                             .to_string();
-                        let text = table.get("rights").and_then(|r| r.as_str()).ok_or_else(
-                            || {
-                                format!(
-                                    "[grants] fs[{index}] ({root}) needs `rights`; a root \
+                        let text =
+                            table
+                                .get("rights")
+                                .and_then(|r| r.as_str())
+                                .ok_or_else(|| {
+                                    format!(
+                                        "[grants] fs[{index}] ({root}) needs `rights`; a root \
                                      without rights would be an implicit all-rights grant"
-                                )
-                            },
-                        )?;
+                                    )
+                                })?;
                         let rights = crate::capstd_mod::caps::FsRights::parse(text)
                             .map_err(|e| format!("[grants] fs[{index}] ({root}): {e}"))?;
                         (root, rights)
@@ -668,7 +668,10 @@ impl ModuleHost {
                             Some(name) => {
                                 let path = module_dir.join(name);
                                 let bytes = std::fs::read(&path).map_err(|e| {
-                                    format!("cannot read network trust anchor {}: {e}", path.display())
+                                    format!(
+                                        "cannot read network trust anchor {}: {e}",
+                                        path.display()
+                                    )
                                 })?;
                                 crate::netstd_mod::certs_from_pem(&bytes)?
                             }
@@ -1344,10 +1347,7 @@ unsafe fn call_jit_function(ptr: usize, args: &[i64]) -> i64 {
 /// widen them. A path that was not granted before is a new grant; a right the old
 /// grant did not carry is an escalation. `None` quota means unlimited, so moving
 /// from a quota to `None` widens it.
-fn net_grants_do_not_escalate(
-    old: &ModuleManifest,
-    new: &ModuleManifest,
-) -> Result<(), String> {
+fn net_grants_do_not_escalate(old: &ModuleManifest, new: &ModuleManifest) -> Result<(), String> {
     let old_endpoints: std::collections::HashSet<&String> = old.net_grants.iter().collect();
     for endpoint in &new.net_grants {
         if !old_endpoints.contains(endpoint) {
@@ -1383,10 +1383,7 @@ fn net_grants_do_not_escalate(
     }
 }
 
-fn fs_grants_do_not_escalate(
-    old: &ModuleManifest,
-    new: &ModuleManifest,
-) -> Result<(), String> {
+fn fs_grants_do_not_escalate(old: &ModuleManifest, new: &ModuleManifest) -> Result<(), String> {
     let old_fs: std::collections::HashMap<&str, crate::capstd_mod::caps::FsRights> = old
         .fs_root_rights
         .iter()
@@ -1455,7 +1452,10 @@ memory_bytes = 134217728
             "{ root = \"data\", rights = \"read,write\" }",
             "max_write_bytes = 4096",
         );
-        let narrow = manifest("{ root = \"data\", rights = \"read\" }", "max_write_bytes = 1024");
+        let narrow = manifest(
+            "{ root = \"data\", rights = \"read\" }",
+            "max_write_bytes = 1024",
+        );
         assert!(fs_grants_do_not_escalate(&broad, &narrow).is_ok());
         assert!(fs_grants_do_not_escalate(&narrow, &broad).is_err());
 
@@ -1544,7 +1544,10 @@ memory_bytes = 134217728
             "net_timeout_ms = 1000",
         );
         let error = net_grants_do_not_escalate(&narrow, &other_anchor).unwrap_err();
-        assert!(error.contains("changes the network trust anchor"), "{error}");
+        assert!(
+            error.contains("changes the network trust anchor"),
+            "{error}"
+        );
 
         let longer = manifest(
             "[\"127.0.0.1:8787\"]",
@@ -1562,7 +1565,10 @@ memory_bytes = 134217728
             "",
         );
         let error = net_grants_do_not_escalate(&narrow, &unlimited).unwrap_err();
-        assert!(error.contains("drops the 1000-ms network deadline"), "{error}");
+        assert!(
+            error.contains("drops the 1000-ms network deadline"),
+            "{error}"
+        );
     }
 
     #[test]

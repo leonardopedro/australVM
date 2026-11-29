@@ -108,9 +108,11 @@ COMMANDS (implemented over the real subsystems):
                                `EPERM: capability denied for action
                                \"Call:uk_…\"` before any relocation or
                                process. With --exec the linked image is
-                               staged as cell.json and the program runs it
-                               through avm-exec's runner (scrubbed env,
-                               granted namespaces). --resolve supplies the
+                               written to an anonymous memfd and handed to
+                               the program as `--image /dev/fd/<n>` (no
+                               file is staged); it runs through
+                               avm-exec's runner (scrubbed env, granted
+                               namespaces). --resolve supplies the
                                runtime symbol table the image links against
                                (the JIT's registered `uk_*` addresses).
                                --provider adds a cell whose exported symbols
@@ -1531,9 +1533,10 @@ fn remote_from(args: &[String]) -> Result<Remote, String> {
     let mut remote = Remote::new(url);
     // The bearer token never enters the URL (Sprint 6.4): a URL credential
     // leaks through reports, proxies and shell history.
-    if let Some(tok) = flag(args, "--token").map(str::to_string).or_else(|| {
-        std::env::var("AVM_REMOTE_TOKEN").ok()
-    }) {
+    if let Some(tok) = flag(args, "--token")
+        .map(str::to_string)
+        .or_else(|| std::env::var("AVM_REMOTE_TOKEN").ok())
+    {
         remote = remote.with_token(tok);
     }
     if let Some(jobs) = flag(args, "--jobs") {
@@ -1592,8 +1595,8 @@ fn cmd_push(ctx: &Ctx, args: &[String]) -> Result<String, String> {
         .copied()
         .ok_or_else(|| "push needs a manifest hash".to_string())?;
     let id = unhex(id_hex).map_err(|e| e.to_string())?;
-    let spec = flag(args, "--remote")
-        .ok_or_else(|| "a --remote <locator> is required".to_string())?;
+    let spec =
+        flag(args, "--remote").ok_or_else(|| "a --remote <locator> is required".to_string())?;
     if is_pack_locator(spec, args) {
         return push_packs(ctx, args, &id);
     }
@@ -1673,8 +1676,8 @@ fn cmd_pull(ctx: &Ctx, args: &[String]) -> Result<String, String> {
         .copied()
         .ok_or_else(|| "pull needs a manifest hash".to_string())?;
     let id = unhex(id_hex).map_err(|e| e.to_string())?;
-    let spec = flag(args, "--remote")
-        .ok_or_else(|| "a --remote <locator> is required".to_string())?;
+    let spec =
+        flag(args, "--remote").ok_or_else(|| "a --remote <locator> is required".to_string())?;
     if is_pack_locator(spec, args) {
         return pull_packs(ctx, args, &id);
     }
@@ -1751,10 +1754,13 @@ fn pull_packs(ctx: &Ctx, args: &[String], id: &Digest) -> Result<String, String>
         return pull_legacy(repo, &store, id, args);
     }
     let bytes = block_on(repo.get_manifest(id)).map_err(|e| e.to_string())?;
-    let manifest = Manifest::from_bytes(&bytes)
-        .map_err(|e| format!("remote manifest undecodable: {e}"))?;
+    let manifest =
+        Manifest::from_bytes(&bytes).map_err(|e| format!("remote manifest undecodable: {e}"))?;
     if manifest.identity_digest() != *id {
-        return Err(format!("remote manifest {} does not hash to its identity", hex(id)));
+        return Err(format!(
+            "remote manifest {} does not hash to its identity",
+            hex(id)
+        ));
     }
     // Trust is decided before a byte is fetched.
     check_manifest_trust(&manifest, &trust_from(args)?)?;
@@ -1816,8 +1822,8 @@ fn pull_legacy(
     // Trust is decided before a byte is fetched, as on the v1 path: an
     // untrusted manifest must not cause chunk downloads.
     check_manifest_trust(&manifest, &trust_from(args)?)?;
-    let fetched = block_on(adapter.pull_chunks(store, &manifest.chunks))
-        .map_err(|e| e.to_string())?;
+    let fetched =
+        block_on(adapter.pull_chunks(store, &manifest.chunks)).map_err(|e| e.to_string())?;
     store.put_manifest(&manifest).map_err(|e| e.to_string())?;
     let wrote = write_out(store, &manifest, args)?;
     Ok(serde_json::json!({
@@ -1851,8 +1857,8 @@ fn deployment_root(args: &[String]) -> Result<PathBuf, String> {
 /// come from the region the ring picks, so a repeated pull is a region hit.
 fn cmd_serve(_ctx: &Ctx, args: &[String]) -> Result<String, String> {
     let listen = flag(args, "--listen").unwrap_or("127.0.0.1:8080");
-    let origin_spec = flag(args, "--origin")
-        .ok_or_else(|| "serve needs --origin <locator>".to_string())?;
+    let origin_spec =
+        flag(args, "--origin").ok_or_else(|| "serve needs --origin <locator>".to_string())?;
     let ca_file = flag(args, "--ca-file").map(PathBuf::from);
     let open = |spec: &str| match &ca_file {
         Some(ca) => PackRepo::open_with_ca(spec, Some(ca)),
@@ -1912,7 +1918,11 @@ fn cmd_serve(_ctx: &Ctx, args: &[String]) -> Result<String, String> {
         "avm-pkg: serving packs on {}://{addr} (origin: {origin_spec}; regions: {}; auth: {})",
         server.scheme(),
         names.join(", "),
-        if token.is_some() { "bearer token required" } else { "open" }
+        if token.is_some() {
+            "bearer token required"
+        } else {
+            "open"
+        }
     );
     // Bound before the status line is set up, so the v1 front's connections
     // are part of the same report.
@@ -2312,7 +2322,12 @@ mod tests {
         let remote = format!("fs:{}", repo.display());
         let push = cmd_push(
             &ts.ctx,
-            &[id.clone(), "--remote".into(), remote.clone(), "--legacy".into()],
+            &[
+                id.clone(),
+                "--remote".into(),
+                remote.clone(),
+                "--legacy".into(),
+            ],
         )
         .unwrap();
         assert!(push.contains("\"via\":\"legacy-adapter\""), "{push}");
@@ -2330,14 +2345,21 @@ mod tests {
         // nothing — the adapter asks before it reads.
         let again = cmd_push(
             &ts.ctx,
-            &[id.clone(), "--remote".into(), remote.clone(), "--legacy".into()],
+            &[
+                id.clone(),
+                "--remote".into(),
+                remote.clone(),
+                "--legacy".into(),
+            ],
         )
         .unwrap();
         assert!(again.contains("\"chunks_sent\":0"), "{again}");
 
         // Read-through into a fresh store: the chunks come back as the ranges
         // the plan named, and the manifest is persisted last (fail-closed).
-        let dst = Ctx { store_dir: ts._dir.path().join("dst") };
+        let dst = Ctx {
+            store_dir: ts._dir.path().join("dst"),
+        };
         let out = ts._dir.path().join("out.bin");
         let pull = cmd_pull(
             &dst,
@@ -2352,14 +2374,14 @@ mod tests {
         )
         .unwrap();
         assert!(pull.contains("\"via\":\"legacy-adapter\""), "{pull}");
-        assert_eq!(std::fs::read(&out).unwrap(), payload, "bytes must roundtrip");
+        assert_eq!(
+            std::fs::read(&out).unwrap(),
+            payload,
+            "bytes must roundtrip"
+        );
 
         // Pulling again into the same store lacks nothing.
-        let again = cmd_pull(
-            &dst,
-            &[id, "--remote".into(), remote, "--legacy".into()],
-        )
-        .unwrap();
+        let again = cmd_pull(&dst, &[id, "--remote".into(), remote, "--legacy".into()]).unwrap();
         assert!(again.contains("\"chunks_fetched\":0"), "{again}");
     }
 
@@ -3328,7 +3350,10 @@ cp '{plan}' "$PLAN"
             ],
         )
         .unwrap_err();
-        assert!(err.contains("signature"), "untrusted owner must be refused: {err}");
+        assert!(
+            err.contains("signature"),
+            "untrusted owner must be refused: {err}"
+        );
         let right = hex(&avm_cas::crypto::verifying_key_bytes(
             &avm_cas::crypto::signing_key_from_seed(&[9u8; 32]),
         ));
@@ -3346,8 +3371,8 @@ cp '{plan}' "$PLAN"
     }
 
     /// The image is linked against the runtime table and the executor runs
-    /// it through the runner: staged `cell.json`, resolved address in the
-    /// text, derivation hash in the child's environment.
+    /// it through the runner: an inherited `memfd` descriptor, resolved
+    /// address in the text, derivation hash in the child's environment.
     #[cfg(unix)]
     #[test]
     fn load_links_and_runs_the_image_through_the_runner() {
@@ -3367,11 +3392,13 @@ cp '{plan}' "$PLAN"
         );
         let allow = ts._dir.path().join("allow.cedar");
         write(&allow, b"permit(principal, action, resource);\n");
+        // Builtins only: a hermetic root has no `grep`/`cat` to call.
         let executor = script(
             ts._dir.path(),
             "executor.sh",
             "#!/bin/sh\necho \"argv=$*\"\necho \"drv=$AVM_IMAGE_DRV\"\n\
-             grep -o '\"text\": \"[0-9a-f]*\"' cell.json\n",
+             if [ -e cell.json ]; then echo staged-cell-json; fi\n\
+             while IFS= read -r line; do echo \"$line\"; done < \"$2\"\n",
         );
 
         let json = cmd_load(
@@ -3392,7 +3419,14 @@ cp '{plan}' "$PLAN"
         assert_eq!(v["exit"], 0);
         assert_eq!(v["calls"], serde_json::json!(["uk_version"]));
         let out = v["stdout"].as_str().unwrap();
-        assert!(out.contains("argv=--image cell.json"), "got: {out}");
+        assert!(
+            out.contains("argv=--image /dev/fd/"),
+            "the image is handed over as a descriptor: {out}"
+        );
+        assert!(
+            !out.contains("staged-cell-json"),
+            "nothing may be staged in the child's cwd: {out}"
+        );
         assert!(
             out.contains(&format!("drv={}", hex(&[0x33u8; 32]))),
             "the derivation reaches the executor: {out}"
@@ -3690,9 +3724,7 @@ cp '{plan}' "$PLAN"
                             // does: decode the manifest, record its drv_hash.
                             if let Ok(m) = Manifest::from_bytes(&body) {
                                 if let Some(drv) = m.drv_hash {
-                                    d2.lock()
-                                        .unwrap()
-                                        .insert(hex(&drv), h.to_string());
+                                    d2.lock().unwrap().insert(hex(&drv), h.to_string());
                                 }
                             }
                             m2.lock().unwrap().insert(h.to_string(), body);
@@ -4292,11 +4324,7 @@ cp '{plan}' "$PLAN"
 
         let remote = tempfile::tempdir().unwrap();
         let spec = format!("fs:{}", remote.path().display());
-        let pushed = cmd_push(
-            &src.ctx,
-            &[id.clone(), "--remote".into(), spec.clone()],
-        )
-        .unwrap();
+        let pushed = cmd_push(&src.ctx, &[id.clone(), "--remote".into(), spec.clone()]).unwrap();
         let pv: serde_json::Value = serde_json::from_str(&pushed).unwrap();
         assert_eq!(
             pv["chunks_sent"].as_u64().unwrap() as usize,
@@ -4318,7 +4346,12 @@ cp '{plan}' "$PLAN"
         .unwrap();
         assert_eq!(again["chunks_sent"], 0);
         assert_eq!(again["pack"], serde_json::Value::Null);
-        assert_eq!(std::fs::read_dir(remote.path().join("packs")).unwrap().count(), 1);
+        assert_eq!(
+            std::fs::read_dir(remote.path().join("packs"))
+                .unwrap()
+                .count(),
+            1
+        );
 
         // A fresh store pulls: one pack download, every chunk extracted.
         let dst = TempStore::new();
@@ -4359,11 +4392,7 @@ cp '{plan}' "$PLAN"
         let drv = unhex(&drv_hex).unwrap();
         let id = cmd_put(
             &src.ctx,
-            &[
-                f.display().to_string(),
-                "--drv".into(),
-                drv_hex.clone(),
-            ],
+            &[f.display().to_string(), "--drv".into(), drv_hex.clone()],
         )
         .unwrap()
         .split_whitespace()
@@ -4373,8 +4402,8 @@ cp '{plan}' "$PLAN"
         let remote = tempfile::tempdir().unwrap();
         let spec = format!("fs:{}", remote.path().display());
         cmd_push(&src.ctx, &[id.clone(), "--remote".into(), spec.clone()]).unwrap();
-        let entry = std::fs::read_to_string(remote.path().join("derivations").join(hex(&drv)))
-            .unwrap();
+        let entry =
+            std::fs::read_to_string(remote.path().join("derivations").join(hex(&drv))).unwrap();
         assert_eq!(entry, id);
     }
 
@@ -4384,8 +4413,10 @@ cp '{plan}' "$PLAN"
     fn deploy_and_rollback_switch_current_atomically() {
         let src = TempStore::new();
         let mut ids = Vec::new();
-        for (name, body) in [("one.bin", b"first".as_slice()), ("two.bin", b"second".as_slice())]
-        {
+        for (name, body) in [
+            ("one.bin", b"first".as_slice()),
+            ("two.bin", b"second".as_slice()),
+        ] {
             let f = src._dir.path().join(name);
             write(&f, body);
             let id = cmd_put(&src.ctx, &[f.display().to_string()])
