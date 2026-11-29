@@ -243,10 +243,43 @@ fn a_client_plans_and_fetches_through_the_served_ring() {
     assert_eq!((stats.hits, stats.misses, stats.fills), (3, 1, 1), "{stats:?}");
     assert_eq!(stats.hit_rate(), Some(0.75), "three region answers of four");
 
-    // One client, one HTTP/2 connection: the listener reports what it took,
-    // which is what `avm-pkg serve --stats-every` prints.
+    // One client, one HTTP/2 connection: the listener reports what it took.
     assert_eq!(connections.accepted(), 1, "one client opened one connection");
     assert!(connections.open() <= 1, "open {} > accepted 1", connections.open());
+}
+
+/// `GET /stats` answers the same counters the request log names, as JSON a
+/// scraper can read. A v1 front's counters are `null` until one is watched.
+#[test]
+fn the_stats_route_answers_the_ring_and_connection_counters() {
+    let fleet = Fleet::new();
+    let a = chunk("alpha");
+    let b = chunk("beta");
+    let pack = pack_of(&[&a, &b]);
+    block_on(repo(&fleet.origin).put_pack(&pack)).unwrap();
+
+    let proxy = Arc::new(fleet.proxy());
+    let (locator, connections) = serve(proxy.clone());
+    let client = PackRepo::open(&locator).unwrap();
+    let plan = block_on(client.plan_fetch(&[hash(&a), hash(&b)])).unwrap();
+    block_on(client.fetch_plan(&plan)).unwrap();
+
+    // The front speaks h2c (and h2 behind TLS) only, so the scrape is the
+    // same HTTP client a pack client uses, asking for `stats`.
+    let body = block_on(client.get_object("stats"))
+        .unwrap()
+        .expect("the stats route answers");
+    let stats: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    // The plan's first range missed and filled, the second was a hit.
+    assert_eq!(stats["hits"], 1, "{stats}");
+    assert_eq!(stats["misses"], 1, "{stats}");
+    assert_eq!(stats["fills"], 1, "{stats}");
+    assert_eq!(stats["lookups"], 2, "{stats}");
+    assert_eq!(stats["hit_rate"], 0.5, "{stats}");
+    // The scrape rode the client's one h2 connection.
+    assert_eq!(stats["pack_connections"], 1, "{stats}");
+    assert_eq!(stats["v1_connections"], serde_json::Value::Null, "{stats}");
+    assert_eq!(connections.accepted(), 1, "one connection, scrape included");
 }
 
 #[test]

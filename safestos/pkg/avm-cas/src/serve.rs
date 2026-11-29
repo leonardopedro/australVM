@@ -28,6 +28,20 @@
 //! fill is the proxy's own `put_object`, verified against the id in the uri),
 //! not a second place to publish packs.
 //!
+//! Two routes exist for operating the front rather than for a pack client.
+//! `GET /stats` answers the same counters the CLI logs (ring hits, misses,
+//! fills and connection counts) as JSON, so a scraper can read them without
+//! parsing stderr. And every request is logged as one line on stderr —
+//! `avm serve: <peer> <METHOD> /<path> <status> <bytes>B <ms>ms` — because a
+//! fetch front's traffic is the thing an operator wants per request, not
+//! summarised later.
+//!
+//! `GET /manifests/<hex>` is answered from the origin: a manifest is
+//! identity-addressed metadata, not a pack or cover, so it is not cached in a
+//! region (`put_object` refuses it) and the ring would only miss. Serving it
+//! here is what lets a full pull — manifest, plan, packs — go through this
+//! front instead of reaching around it to the origin.
+//!
 //! It also terminates TLS itself ([`RegionalServer::bind_tls`]): the same
 //! routes, the same ring, with rustls in front and ALPN `h2`, so an `https://`
 //! client reaches the ring without a reverse proxy in the way. The protocol
@@ -39,6 +53,7 @@ use std::collections::HashMap;
 use std::net::{SocketAddr, TcpListener};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
 use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
@@ -150,6 +165,9 @@ pub struct RegionalServer {
     tls: Option<rustls::ServerConfig>,
     /// Connections accepted and still open, shared with whoever reports them.
     stats: Arc<ServerStats>,
+    /// The v1 front's connection counters, when one runs beside this server:
+    /// `GET /stats` reports both fronts so one scrape sees the whole process.
+    v1: Option<Arc<ServerStats>>,
 }
 
 impl RegionalServer {
@@ -178,6 +196,7 @@ impl RegionalServer {
                 locks: ObjectLocks::default(),
                 tls: None,
                 stats: Arc::new(ServerStats::default()),
+                v1: None,
             },
             local,
         ))
@@ -218,6 +237,12 @@ impl RegionalServer {
         self.stats.clone()
     }
 
+    /// Reports another front's connection counters on `GET /stats` too, so a
+    /// scrape of this listener covers a v1 listener started beside it.
+    pub fn watch_v1(&mut self, stats: Arc<ServerStats>) {
+        self.v1 = Some(stats);
+    }
+
     pub fn local_addr(&self) -> Result<SocketAddr, CasError> {
         Ok(self.listener.local_addr()?)
     }
@@ -232,21 +257,22 @@ impl RegionalServer {
         let front = Arc::new(Front {
             proxy: self.proxy,
             locks: self.locks,
+            stats: self.stats.clone(),
+            v1: self.v1.clone(),
         });
         let acceptor = self
             .tls
             .map(|config| tokio_rustls::TlsAcceptor::from(Arc::new(config)));
-        let stats = self.stats.clone();
         loop {
             let (socket, peer) = listener.accept().await?;
             let front = front.clone();
             // Counted at accept, not at first request: a client that fails
             // the handshake is still a connection this front took.
-            let counted = stats.connection();
+            let counted = front.stats.connection();
             let Some(acceptor) = acceptor.clone() else {
                 tokio::spawn(async move {
                     let _counted = counted;
-                    if let Err(error) = connection(socket, front).await {
+                    if let Err(error) = connection(socket, peer, front).await {
                         eprintln!("avm serve: connection ended: {error}");
                     }
                 });
@@ -260,7 +286,7 @@ impl RegionalServer {
                 // answered without it.
                 match acceptor.accept(socket).await {
                     Ok(stream) => {
-                        if let Err(error) = connection(stream, front).await {
+                        if let Err(error) = connection(stream, peer, front).await {
                             eprintln!("avm serve: connection ended: {error}");
                         }
                     }
@@ -312,6 +338,8 @@ fn tls_config(certificate: &Path, key: &Path) -> Result<rustls::ServerConfig, Ca
 struct Front {
     proxy: Arc<RegionalProxy>,
     locks: ObjectLocks,
+    stats: Arc<ServerStats>,
+    v1: Option<Arc<ServerStats>>,
 }
 
 /// One async lock per object uri.
@@ -350,6 +378,7 @@ impl ObjectLocks {
 
 async fn connection<S>(
     stream: S,
+    peer: SocketAddr,
     front: Arc<Front>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>>
 where
@@ -360,6 +389,7 @@ where
         let (request, mut respond) = accepted?;
         let front = front.clone();
         tokio::spawn(async move {
+            let started = Instant::now();
             let (parts, mut body) = request.into_parts();
             let mut request_body = Vec::new();
             while let Some(chunk) = body.data().await {
@@ -379,6 +409,16 @@ where
                 &request_body,
             )
             .await;
+            // One line per request, before the reply is taken apart: the
+            // status and size are the two things a line must not lose.
+            eprintln!(
+                "avm serve: {peer} {} /{} {} {}B {}ms",
+                parts.method,
+                parts.uri.path().trim_start_matches('/'),
+                reply.status,
+                reply.body.len(),
+                started.elapsed().as_millis()
+            );
             let status = StatusCode::from_u16(reply.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
             let mut response = Response::builder().status(status);
             for (name, value) in reply.headers {
@@ -434,6 +474,14 @@ async fn route(
                 Err(error) => Reply::text(500, error.to_string()),
             }
         }
+        ("GET", "stats") | ("HEAD", "stats") => {
+            let reply = Reply::json(200, stats_json(front));
+            if method == "HEAD" {
+                reply.without_body()
+            } else {
+                reply
+            }
+        }
         ("GET", "packs") | ("HEAD", "packs") => {
             let listing = match front.proxy.pack_ids().await {
                 Ok(ids) => serde_json::json!({
@@ -471,21 +519,76 @@ async fn route(
     }
 }
 
-/// `GET packs/<hex>` / `GET covers/<hex>`, from the ring.
+/// The counters of the whole process, in the names the CLI's log line uses:
+/// the ring's answers plus each front's connections. `hit_rate` is a fraction
+/// (`null` before the first lookup) because a scrape consumer wants a number,
+/// not the formatted percentage.
+fn stats_json(front: &Front) -> serde_json::Value {
+    let ring = front.proxy.stats();
+    let (v1_connections, v1_open) = match &front.v1 {
+        Some(stats) => (
+            serde_json::json!(stats.accepted()),
+            serde_json::json!(stats.open()),
+        ),
+        None => (serde_json::Value::Null, serde_json::Value::Null),
+    };
+    serde_json::json!({
+        "hits": ring.hits,
+        "fallbacks": ring.fallbacks,
+        "misses": ring.misses,
+        "fills": ring.fills,
+        "fill_failures": ring.fill_failures,
+        "lookups": ring.lookups(),
+        "hit_rate": ring.hit_rate(),
+        "pack_connections": front.stats.accepted(),
+        "pack_open": front.stats.open(),
+        "v1_connections": v1_connections,
+        "v1_open": v1_open,
+    })
+}
+
+/// `GET packs/<hex>` / `GET covers/<hex>` from the ring, and
+/// `GET manifests/<hex>` from the origin (regions cache only packs and
+/// covers, so a ring lookup for a manifest could only miss).
 async fn read_object(front: &Front, uri: &str, range: Option<&str>) -> Reply {
     let valid = matches!(
         uri.split_once('/'),
         Some((kind, name))
-            if matches!(kind, "packs" | "covers") && !name.is_empty() && !name.contains('/')
+            if matches!(kind, "packs" | "covers" | "manifests")
+                && !name.is_empty()
+                && !name.contains('/')
     );
     if !valid {
         return Reply::text(404, format!("/{uri}: no such object route"));
     }
-    let lock = front.locks.get(uri);
+    // The wire names a pack `packs/<id>` and a cover `covers/<id>` (the
+    // documented `GET /packs/<64-hex>`, which is what a client's whole-pack
+    // read asks for); the repository stores them with their extension, and a
+    // plan's ranges already name that stored form. Both are the same object,
+    // so the stored path is derived here rather than guessed at twice.
+    let stored = match uri.split_once('/') {
+        Some((kind @ ("packs" | "covers"), name)) => {
+            let extension = if kind == "packs" { ".pack" } else { ".cover" };
+            if name.ends_with(extension) {
+                uri.to_string()
+            } else {
+                format!("{kind}/{name}{extension}")
+            }
+        }
+        _ => uri.to_string(),
+    };
+    if stored.starts_with("manifests/") {
+        return match front.proxy.origin().get_object(&stored).await {
+            Ok(Some(bytes)) => sliced(&bytes, range),
+            Ok(None) => Reply::text(404, format!("{uri}: the origin does not hold this manifest")),
+            Err(error) => Reply::text(502, error.to_string()),
+        };
+    }
+    let lock = front.locks.get(&stored);
     let guard = lock.lock().await;
-    let object = front.proxy.get_object(uri).await;
+    let object = front.proxy.get_object(&stored).await;
     drop(guard);
-    front.locks.release(uri, &lock);
+    front.locks.release(&stored, &lock);
     match object {
         Ok(object) => sliced(&object, range),
         Err(CasError::NotFound(_)) => Reply::text(404, format!("{uri}: not in any region or the origin")),

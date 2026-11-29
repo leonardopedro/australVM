@@ -360,6 +360,7 @@ impl LegacyServer {
 
 impl LegacyFront {
     async fn respond(&self, request: Request<Incoming>) -> Response<Full<Bytes>> {
+        let started = std::time::Instant::now();
         let (parts, body) = request.into_parts();
         let zstd = parts
             .headers
@@ -373,6 +374,14 @@ impl LegacyFront {
             Ok(collected) => self.route(&method, &path, zstd, collected.to_bytes().to_vec()).await,
             Err(error) => Reply::text(400, format!("request body: {error}")),
         };
+        // One line per request, the same shape the pack front logs, so a v1
+        // client's traffic is visible where it is answered.
+        eprintln!(
+            "avm v1: {method} /{path} {} {}B {}ms",
+            reply.status,
+            reply.body.len(),
+            started.elapsed().as_millis()
+        );
         into_response(reply)
     }
 

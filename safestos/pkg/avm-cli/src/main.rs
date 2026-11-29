@@ -147,7 +147,7 @@ COMMANDS (implemented over the real subsystems):
                                of downloading whole packs
   serve --origin LOCATOR --region NAME=LOCATOR [--region NAME=LOCATOR]...
         [--listen HOST:PORT] [--legacy-listen HOST:PORT] [--ca-file PEM]
-        [--tls-cert PEM --tls-key PEM] [--stats-every SECS]
+        [--tls-cert PEM --tls-key PEM]
                                answer the pack wire protocol over h2c from a
                                consistent-hashing ring of regional caches: a
                                client's `http2://` plan and `Range` fetches
@@ -159,9 +159,12 @@ COMMANDS (implemented over the real subsystems):
                                client reaches the ring directly; both are
                                required together, and the certificate is a
                                PEM chain with its PEM private key.
-                               --stats-every SECS prints the ring's hit rate
-                               and this listener's connection count every
-                               SECS (default 30, 0 disables) on stderr.
+                               every request is logged on stderr (method,
+                               path, status, bytes, milliseconds), and
+                               `GET /stats` answers the ring's hit rate and
+                               both fronts' connection counts as JSON for a
+                               scraper. A full pull (manifest, plan, packs)
+                               goes through this front.
                                --legacy-listen also answers the v1 REST
                                protocol over HTTP/1.1 on that port, so a
                                client binary from before the pack protocol
@@ -1877,7 +1880,7 @@ fn cmd_serve(_ctx: &Ctx, args: &[String]) -> Result<String, String> {
         flag(args, "--tls-cert").map(PathBuf::from),
         flag(args, "--tls-key").map(PathBuf::from),
     );
-    let (server, addr) = match (tls_cert.as_deref(), tls_key.as_deref()) {
+    let (mut server, addr) = match (tls_cert.as_deref(), tls_key.as_deref()) {
         (Some(cert), Some(key)) => RegionalServer::bind_tls(listen, proxy.clone(), cert, key),
         (None, None) => RegionalServer::bind(listen, proxy.clone()),
         // Half a pair is not a front: refuse before a port is bound, so a
@@ -1905,44 +1908,11 @@ fn cmd_serve(_ctx: &Ctx, args: &[String]) -> Result<String, String> {
         }
         None => None,
     };
-    // The ring's own counters plus each front's connections, so "is the cache
-    // warm and is anyone asking" is answerable without a client. The hit rate
-    // counts the ring, which both fronts read through.
-    let stats_every = match flag(args, "--stats-every") {
-        Some(value) => value
-            .parse::<u64>()
-            .map_err(|_| format!("--stats-every {value}: want whole seconds (0 disables)"))?,
-        None => 30,
-    };
-    if stats_every > 0 {
-        let ring = proxy.clone();
-        let pack = server.stats();
-        let v1_stats = v1.as_ref().map(|server| server.stats());
-        std::thread::spawn(move || loop {
-            std::thread::sleep(std::time::Duration::from_secs(stats_every));
-            let stats = ring.stats();
-            let rate = match stats.hit_rate() {
-                Some(rate) => format!("{:.1}%", rate * 100.0),
-                None => "-".to_string(),
-            };
-            let (v1_connections, v1_open) = match &v1_stats {
-                Some(stats) => (stats.accepted().to_string(), stats.open().to_string()),
-                None => ("-".to_string(), "-".to_string()),
-            };
-            eprintln!(
-                "avm-pkg: ring hits={} fallbacks={} misses={} fills={} fill_failures={} hit_rate={} pack_connections={} pack_open={} v1_connections={} v1_open={}",
-                stats.hits,
-                stats.fallbacks,
-                stats.misses,
-                stats.fills,
-                stats.fill_failures,
-                rate,
-                pack.accepted(),
-                pack.open(),
-                v1_connections,
-                v1_open
-            );
-        });
+    // The v1 front's counters join the pack front's on `GET /stats`, so one
+    // scrape of this listener reports both protocols; per-request traffic is
+    // logged by the listeners themselves.
+    if let Some(v1) = &v1 {
+        server.watch_v1(v1.stats());
     }
     if let Some(v1) = v1 {
         std::thread::spawn(move || {
@@ -2238,6 +2208,70 @@ mod tests {
         assert!(error.contains("NAME=LOCATOR"), "{error}");
     }
 
+    /// A full pull through `avm-pkg serve`: the manifest, the lookup and the
+    /// pack all come from the regional front, which is what makes the front a
+    /// replacement for the origin rather than a byte cache beside it.
+    #[test]
+    fn a_full_pull_is_answered_through_the_served_ring() {
+        let ts = TempStore::new();
+        let root = ts._dir.path();
+        let origin = root.join("origin");
+        std::fs::create_dir_all(&origin).unwrap();
+        let region = root.join("region-a");
+        std::fs::create_dir_all(&region).unwrap();
+
+        let chunks: Vec<Vec<u8>> = (0..3)
+            .map(|index| format!("chunk-{index}:").repeat(64).into_bytes())
+            .collect();
+        let mut writer = PackWriter::new();
+        for chunk in &chunks {
+            writer.add(chunk);
+        }
+        let pack = writer.finish(None);
+        let origin_repo = PackRepo::open(&format!("fs:{}", origin.display())).unwrap();
+        block_on(origin_repo.put_pack(&pack)).unwrap();
+
+        let mut manifest = Manifest::new("demo", "1.0.0");
+        for chunk in &chunks {
+            manifest.chunks.push(*blake3::hash(chunk).as_bytes());
+        }
+        manifest.total_size = chunks.iter().map(|chunk| chunk.len() as u64).sum();
+        let id = manifest.identity_digest();
+        block_on(origin_repo.put_manifest(&id, &manifest.to_bytes())).unwrap();
+
+        let proxy = Arc::new(
+            RegionalProxy::new(
+                vec![(
+                    "a".to_string(),
+                    PackRepo::open(&format!("fs:{}", region.display())).unwrap(),
+                )],
+                origin_repo,
+            )
+            .unwrap(),
+        );
+        let (server, addr) = RegionalServer::bind("127.0.0.1:0", proxy).unwrap();
+        std::thread::spawn(move || {
+            let _ = block_on(server.serve());
+        });
+
+        let out = cmd_pull(
+            &ts.ctx,
+            &[hex(&id), "--remote".into(), format!("http2://{addr}")],
+        )
+        .expect("the regional front answers a full pull");
+        let report: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(report["chunks_fetched"], 3, "{out}");
+        assert_eq!(report["packs_fetched"], 1, "{out}");
+
+        let store = open_store(&ts.ctx).unwrap();
+        for chunk in &chunks {
+            assert!(
+                store.has_chunk(blake3::hash(chunk).as_bytes()),
+                "a chunk of the manifest is missing from the store"
+            );
+        }
+    }
+
     /// `--legacy` is the shipped caller for `avm_cas::LegacyAdapter`: the same
     /// push and pull as the pack-native path, driven through the v1
     /// `RemoteTransport` calls, over a real `fs:` pack repository.
@@ -2403,27 +2437,6 @@ mod tests {
             error.contains(&missing.display().to_string()),
             "an unreadable certificate was not named: {error}"
         );
-    }
-
-    /// The stats line is periodic and needs a whole number of seconds; a typo
-    /// must not silently turn reporting off or start a busy loop.
-    #[test]
-    fn serve_refuses_a_bad_stats_interval() {
-        let ts = TempStore::new();
-        let origin = format!("fs:{}", ts._dir.path().join("origin").display());
-        let error = cmd_serve(
-            &ts.ctx,
-            &[
-                "--origin".into(),
-                origin.clone(),
-                "--region".into(),
-                format!("a={origin}"),
-                "--stats-every".into(),
-                "every-now-and-then".into(),
-            ],
-        )
-        .unwrap_err();
-        assert!(error.contains("--stats-every"), "{error}");
     }
 
     #[test]
