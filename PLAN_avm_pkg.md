@@ -1237,6 +1237,9 @@ Graft integration without breaking standalone CI:
 ### Sprint 9 — Sandbox, multi-arch, and end-to-end bootstrap completion
 
 - **Task 9.1: Hermetic root isolation, zero-copy image handoff, and `aarch64` linking.**
+  *(started 2026-11-29, §9.7: cross-target capture and the `aarch64`
+  `Arm64Call` relocation — arch-checked against the cell header — are
+  shipped; `pivot_root`/read-only binds and the memfd handoff are not)*
   Add `pivot_root` + minimal read-only input bind mounts inside the
   mount namespace (closing the `/usr`/`/bin`/`/tmp` visibility caveat in
   `runner.rs:21-28`), replace hex JSON `cell.json` with `memfd` /
@@ -2038,6 +2041,51 @@ above. `cargo test -p avm-cas -p avm-cli` **129 passed (98 + 31), 5 ignored**
 across the suites; `cargo clippy -p avm-cas --all-targets --no-deps -- -D warnings`
 clean (`avm-cli`'s pre-existing lints are unchanged by this: the two files carry
 the same six test-lane lints before and after).
+
+## §9.7 Sprint 9.1 record — started 2026-11-29
+
+**aarch64 cells link: the one relocation they carry is measured, not
+imputed.** Cranelift's capture backend was host-only (`CaptureModule::new`
+takes `cranelift_native`), so no aarch64 cell could be produced and the linker
+could not be written against real kind names. `CaptureModule::for_target`
+builds the same backend for an explicit triple (`isa::lookup`, behind the
+`cranelift-codegen` `arm64` feature) and `cps2cell` takes an optional third
+argument for it. Capturing the CPS call fixture for
+`aarch64-unknown-linux-gnu` measures **`Arm64Call`**, addend **0**, at the `BL`
+site — that literal is what the cell's K region carries, and it is what the
+linker now applies (`arm64_call_is_a_bl_with_a_word_offset`): imm26 =
+(S + A − P)/4 with the `0x94` opcode preserved, the trailing `ret` untouched, a
+negative offset kept signed, and a target outside ±128 MiB refused rather than
+truncated (a veneer is not in the cell format).
+`aarch64_capture_emits_the_call_reloc_the_linker_applies` pins the producer
+side — the kind string and the `0x94` opcode in the captured bytes — with no
+aarch64 hardware involved.
+
+The header's `arch` is now load-bearing in the linker, not merely parsed. A
+kind belongs to one instruction set (`Abs4`/`Abs8` are neutral), so an x86 rule
+in an `aarch64` cell or `Arm64Call` in an `x86_64` cell is refused with both
+names in the message; patching bytes a rule does not describe would be a
+mis-link that only surfaces at run time. An unknown kind is still a hard error,
+so an aarch64 form this coverage does not know fails loudly instead of linking.
+
+Measured 2026-11-29: `cargo test -p avm-exec` **20 passed**, `cargo test
+--test cell_capture` (bridge) **4 passed**, both 0 failed; `cargo clippy -p
+avm-exec --all-targets --no-deps -- -D warnings` clean. CLI smoke (not
+committed): `cps2cell in.cps out.avce aarch64-unknown-linux-gnu` printed `arch
+aarch64` and wrote an AVCE whose arch field is `aarch64`, with 8 text bytes
+against the host's 14 for the same CPS — real cross codegen, not a relabelled
+host cell.
+
+Still open in 9.1, and why: the other two parts are untouched. `pivot_root`
+plus read-only input bind mounts need in-namespace mount surgery through
+`unshare(1)` (the runner keeps its zero-`unsafe` policy), and the mount
+namespace is still "host tree visible, scrubbed env + staged cwd"; a host that
+blocks userns degrades to capability gating and says so. The `cell.json`/memfd
+handoff is likewise unchanged — the builder still stages hex JSON. Nothing
+here reports those as delivered, and no aarch64 cell *runs* on this host:
+linking is measured on bytes, execution is not. The bridge change also means
+the release `.so` must be rebuilt (`make bridge`) before the OCaml `austral`
+binary picks up the new emission path.
 
 ## §9.2 Sprint 6 execution record (2026-11-27)
 

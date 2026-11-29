@@ -66,11 +66,31 @@ impl CaptureModule {
         let isa = target_builder
             .finish(Flags::new(cranelift_codegen::settings::builder()))
             .map_err(|e| format!("isa finish: {e}"))?;
-        Ok(CaptureModule {
+        Ok(Self::with_isa(isa))
+    }
+
+    /// A capture backend for an explicit target triple
+    /// (`aarch64-unknown-linux-gnu`), so a cell for another architecture can
+    /// be produced on this host and its relocations measured, instead of the
+    /// linker's aarch64 support being written against guessed kind names.
+    /// Nothing here executes the code; only the target ISA differs.
+    pub fn for_target(triple: &str) -> Result<Self, String> {
+        let target: target_lexicon::Triple = triple
+            .parse()
+            .map_err(|e| format!("target triple {triple:?}: {e}"))?;
+        let isa = isa::lookup(target)
+            .map_err(|e| format!("target {triple}: {e}"))?
+            .finish(Flags::new(cranelift_codegen::settings::builder()))
+            .map_err(|e| format!("isa finish: {e}"))?;
+        Ok(Self::with_isa(isa))
+    }
+
+    fn with_isa(isa: Arc<dyn isa::TargetIsa>) -> Self {
+        CaptureModule {
             declarations: ModuleDeclarations::default(),
             isa,
             bodies: HashMap::new(),
-        })
+        }
     }
 
     /// Linkage name of any declared function (defined or imported).
