@@ -1,0 +1,12 @@
+{
+  "module": "Test",
+  "kind": "Generic Error",
+  "text": [
+    {
+      "type": "text",
+      "content": "Package totality violation in module `Test` (rule 1): `while` loop is not bounded: the guard's upper bound is not an integer literal — a package `while` is admitted only as a counting loop (`while v < N` whose body increments `v` by a positive constant and ends by recomputing the guard)"
+    }
+  ],
+  "span": null,
+  "context": null
+}

@@ -1,0 +1,15 @@
+module body Test is
+    """
+    A counting loop bounded by a *variable*: the pass cannot bound the
+    number of iterations statically, so it is refused.
+    """
+    function sumTo(n: Int64): Int64 is
+        var i: Int64 := 0;
+        var total: Int64 := 0;
+        while i < n do
+            total := total + i;
+            i := i + 1;
+        end while;
+        return total;
+    end;
+end module body.

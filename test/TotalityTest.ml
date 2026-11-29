@@ -74,6 +74,113 @@ let test_while_rejected _ =
   let body = TWhile (simplespan "w", TBoolConstant true, TSkip (simplespan "s")) in
   expect_rejection (module_of [fn id "build" body]) "a `while` loop"
 
+(* ── rule 1, the admitted shape: a counting loop ───────────────────── *)
+
+(* `i := i + k` as the compiler types it: a `trappingAdd` call whose result
+   is spilled into a temporary, then assigned to `i`. The guard is the last
+   statement of the loop body, because the compiler lifts
+   `while e do s end` to `let t = e; while t do s; t := e end`. *)
+let trapping_add (var: string) (amount: string) (ty: Type.ty): texpr =
+  TMethodCall
+    (fresh_ins_meth_id (),
+     make_qident
+       (make_mod_name "Austral.Pervasive", sid "trappingAdd", sid "trappingAdd"),
+     empty_typarams,
+     [TCast (TLocalVar (sid var, ty), ty); TCast (TIntConstant amount, ty)],
+     ty, bindings)
+
+let counting_loop
+      ?(ty: Type.ty = int_ty) ?(op = LessThan) ?(bound = "10") ?(step = "1")
+      (rest: tstmt list): tstmt =
+  let tmp = sid "_t" and spill = sid "_u" in
+  let body =
+    List.fold_right
+      (fun s acc -> TBlock (simplespan "b", s, acc))
+      rest
+      (TAssignTmp (tmp, TComparison (op, TLocalVar (sid "i", ty), TIntConstant bound)))
+  in
+  TWhile (simplespan "w", TTemporary (tmp, Type.Boolean),
+          TBlock (simplespan "b",
+                  TLetTmp (spill, ty, trapping_add "i" step ty),
+                  TBlock (simplespan "b",
+                          TAssignVar (simplespan "a", qid "i", TTemporary (spill, ty)),
+                          body)))
+
+let loop_function (body: tstmt): typed_module =
+  module_of [fn (fresh_decl_id ()) "count" body]
+
+let test_counting_loop_accepted _ =
+  Totality.check_module (loop_function (counting_loop []))
+
+let test_counting_loop_with_le_and_a_larger_step_accepted _ =
+  let ty = Type.Integer (Type.Unsigned, Type.Width32) in
+  Totality.check_module
+    (loop_function (counting_loop ~ty ~op:LessThanOrEqual ~bound:"3" ~step:"2" []))
+
+let test_loop_without_an_increment_rejected _ =
+  (* The body recomputes the guard but nothing ever moves the variable. *)
+  let tmp = sid "_t" in
+  let body =
+    TWhile (simplespan "w", TTemporary (tmp, Type.Boolean),
+            TAssignTmp (tmp, TComparison (LessThan, TLocalVar (sid "i", int_ty),
+                                          TIntConstant "10")))
+  in
+  expect_rejection (loop_function body)
+    "a loop whose body never changes its guard variable"
+
+let test_loop_with_a_zero_step_rejected _ =
+  expect_rejection
+    (loop_function (counting_loop ~step:"0" []))
+    "a loop that adds zero"
+
+let test_loop_that_could_wrap_rejected _ =
+  (* Int8 tops out at 127; a step of 2 from a bound of 127 can wrap. *)
+  let ty = Type.Integer (Type.Signed, Type.Width8) in
+  expect_rejection
+    (loop_function (counting_loop ~ty ~bound:"127" ~step:"2" []))
+    "a loop whose bound plus step exceeds the integer's range"
+
+let test_loop_with_a_store_rejected _ =
+  (* A store through a borrow could reach the induction variable; this pass
+     does not track that aliasing, so any store disqualifies the loop. *)
+  let store =
+    TAssign (simplespan "s", TLocalVar (sid "p", int_ty), TIntConstant "0")
+  in
+  expect_rejection (loop_function (counting_loop [store]))
+    "a loop body that stores through a reference"
+
+let test_loop_with_a_variable_bound_rejected _ =
+  let tmp = sid "_t" and spill = sid "_u" in
+  let body =
+    TWhile (simplespan "w", TTemporary (tmp, Type.Boolean),
+            TBlock (simplespan "b",
+                    TLetTmp (spill, int_ty, trapping_add "i" "1" int_ty),
+                    TBlock (simplespan "b",
+                            TAssignVar (simplespan "a", qid "i", TTemporary (spill, int_ty)),
+                            TAssignTmp (tmp, TComparison (LessThan, TLocalVar (sid "i", int_ty),
+                                                          TLocalVar (sid "n", int_ty))))))
+  in
+  expect_rejection (loop_function body)
+    "a loop bounded by a variable rather than a literal"
+
+let test_loop_with_the_increment_inside_a_branch_rejected _ =
+  let tmp = sid "_t" and spill = sid "_u" in
+  let increment =
+    TAssignVar (simplespan "a", qid "i", TTemporary (spill, int_ty))
+  in
+  let body =
+    TWhile (simplespan "w", TTemporary (tmp, Type.Boolean),
+            TBlock (simplespan "b",
+                    TLetTmp (spill, int_ty, trapping_add "i" "1" int_ty),
+                    TBlock (simplespan "b",
+                            TIf (simplespan "i", TBoolConstant true, increment,
+                                 TSkip (simplespan "s")),
+                            TAssignTmp (tmp, TComparison (LessThan, TLocalVar (sid "i", int_ty),
+                                                          TIntConstant "10")))))
+  in
+  expect_rejection (loop_function body)
+    "a loop whose increment can be skipped by a branch"
+
 (* ── rule 2: recursion ─────────────────────────────────────────────── *)
 
 let test_self_recursion_rejected _ =
@@ -390,6 +497,18 @@ let test_non_package_constructs_untouched _ =
 let suite =
   "Totality" >::: [
       "while loop rejected" >:: test_while_rejected;
+      "counting loop accepted" >:: test_counting_loop_accepted;
+      "counting loop with <= and a larger step accepted"
+      >:: test_counting_loop_with_le_and_a_larger_step_accepted;
+      "loop without an increment rejected"
+      >:: test_loop_without_an_increment_rejected;
+      "loop with a zero step rejected" >:: test_loop_with_a_zero_step_rejected;
+      "loop that could wrap rejected" >:: test_loop_that_could_wrap_rejected;
+      "loop with a store rejected" >:: test_loop_with_a_store_rejected;
+      "loop with a variable bound rejected"
+      >:: test_loop_with_a_variable_bound_rejected;
+      "loop with the increment inside a branch rejected"
+      >:: test_loop_with_the_increment_inside_a_branch_rejected;
       "self recursion rejected" >:: test_self_recursion_rejected;
       "structural descent accepted" >:: test_structural_descent_accepted;
       "structural descent with unchanged parameter accepted"
