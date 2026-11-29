@@ -304,6 +304,50 @@ impl Runner {
         self.run_with_env(action, program, args, staged, &[])
     }
 
+    /// Run `program` with `cwd` as its working directory, under the same
+    /// capability gate and namespace tier as [`Self::run`], but **without**
+    /// staging: the caller already owns the directory (a builder's unpacked
+    /// source tree). The hermetic tier is deliberately not offered here — a
+    /// pivot root binds only `/nix/store`, the program and its staging
+    /// directory, so a caller-owned tree would not be visible; a build uses
+    /// the non-pivot namespace path recorded in PLAN_avm_pkg.md §9.12.
+    pub fn run_in<P: AsRef<OsStr>>(
+        &self,
+        action: &str,
+        program: P,
+        args: &[OsString],
+        cwd: &Path,
+        extra_env: &[(String, String)],
+    ) -> Result<Output, RunnerError> {
+        self.authorize(action)?;
+        let exe: &OsStr = program.as_ref();
+        let mut cmd = if self.isolation.user_net_mount_ipc {
+            let mut c = Command::new("unshare");
+            c.args(["--map-root-user", "--net", "--mount", "--ipc"]);
+            if self.isolation.user_net_mount_ipc_pid {
+                c.args(["--pid", "--fork"]);
+                if self.isolation.mount_proc {
+                    c.arg("--mount-proc");
+                }
+            }
+            c.arg("--");
+            c.arg(exe);
+            c
+        } else {
+            Command::new(exe)
+        };
+        cmd.args(args);
+        cmd.current_dir(cwd);
+        cmd.env_clear();
+        cmd.env("PATH", "/usr/bin:/bin:/run/current-system/sw/bin");
+        cmd.env("HOME", cwd);
+        cmd.env("TMPDIR", cwd);
+        for (k, v) in extra_env {
+            cmd.env(k, v);
+        }
+        Ok(cmd.output()?)
+    }
+
     /// [`Self::run`] plus explicit extra environment entries — the only
     /// way a caller passes controlled values into the scrubbed child
     /// (the host environment itself is never forwarded wholesale).

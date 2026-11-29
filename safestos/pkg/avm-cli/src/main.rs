@@ -98,6 +98,17 @@ COMMANDS (implemented over the real subsystems):
                                build exits 1 with `EPERM: capability
                                denied for action Execute` and no tool
                                process ever existed.
+  build-derivation <plan.json> --name <derivation> --script <file>
+        [--work <dir>] [--policy <cedar.txt>]
+                               run a `stdenv.build` derivation: fetch each
+                               source by content address, unpack it, run the
+                               script with `$out` naming a fresh output
+                               directory and the derivation's env exported,
+                               then content-address the output tree (canonical
+                               ustar, BLAKE3) and store it. Prints the tree
+                               digest and the store manifest digest; a
+                               non-zero script exit is a non-zero `avm-pkg`
+                               exit, with the output tree not stored.
   load <cell.avm> --policy <cedar.txt> [--base <hex>] [--key <hex32>]
        [--provider <cell.avm>]... [--plan <plan.json> --for NAME]
        [--resolve SYM=HEX]... [--exec <program>]
@@ -248,6 +259,7 @@ fn run(argv: &[String]) -> Result<Option<String>, i32> {
         "lock" => cmd_lock(&ctx, args),
         "get" => cmd_get(&ctx, args),
         "build" => cmd_build(&ctx, args),
+        "build-derivation" => cmd_build_derivation(&ctx, args),
         "load" => cmd_load(&ctx, args),
         "push" => cmd_push(&ctx, args),
         "pull" => cmd_pull(&ctx, args),
@@ -371,6 +383,8 @@ const VALUE_FLAGS: &[&str] = &[
     "--acquire",
     "--fault-ins",
     "--lock",
+    "--script",
+    "--work",
     "-o",
 ];
 
@@ -1446,6 +1460,73 @@ fn cmd_build(ctx: &Ctx, args: &[String]) -> Result<String, String> {
         "wrote": wrote,
     })
     .to_string())
+}
+
+/// `stdenv.build`: the one command that runs a derivation's stage script.
+/// The derivation record comes from a plan JSON; its sources are read from
+/// the store by content address. The output is a canonical tar of `$out`,
+/// addressed by BLAKE3 and stored as a new manifest. Without `--policy` the
+/// Cedar gate is permissive, matching `build`'s documented stance; the
+/// namespace tier still applies as the host grants it.
+fn cmd_build_derivation(ctx: &Ctx, args: &[String]) -> Result<String, String> {
+    let pos = positionals(args);
+    let plan_path = *pos
+        .first()
+        .ok_or_else(|| "build-derivation needs a plan JSON".to_string())?;
+    let name = flag(args, "--name")
+        .ok_or_else(|| "build-derivation needs --name <derivation>".to_string())?;
+    let script_path = flag(args, "--script")
+        .ok_or_else(|| "build-derivation needs --script <file>".to_string())?;
+    let text = std::fs::read_to_string(plan_path).map_err(|e| format!("read {plan_path}: {e}"))?;
+    let plan: serde_json::Value =
+        serde_json::from_str(&text).map_err(|e| format!("parse {plan_path}: {e}"))?;
+    let derivations = plan
+        .get("derivations")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| format!("{plan_path} has no `derivations` array"))?;
+    let derivation = derivations
+        .iter()
+        .find(|d| d.get("name").and_then(|n| n.as_str()) == Some(name))
+        .ok_or_else(|| format!("{plan_path} has no derivation `{name}`"))?;
+    let script =
+        std::fs::read_to_string(script_path).map_err(|e| format!("read {script_path}: {e}"))?;
+    let spec = avm_exec::BuildSpec::from_json(derivation, script).map_err(|e| e.to_string())?;
+
+    let policy = match flag(args, "--policy") {
+        Some(path) => std::fs::read_to_string(path).map_err(|e| format!("read {path}: {e}"))?,
+        None => "permit(principal, action, resource);".to_string(),
+    };
+    let sandbox = avm_exec::Sandbox::new(serde_json::json!([]), &policy)
+        .map_err(|e| format!("cedar: {e}"))?;
+    let runner = Runner::new(sandbox);
+    let store = open_store(ctx)?;
+    let work = PathBuf::from(flag(args, "--work").unwrap_or("target/avm-build"));
+    let builder = avm_exec::Builder::new(&runner, &store, work);
+    let outcome = builder.build(&spec).map_err(|e| e.to_string())?;
+    let report = serde_json::json!({
+        "derivation": name,
+        "version": spec.version,
+        "builder_symbol": spec.builder_symbol,
+        "sources": spec.sources.len(),
+        "tree_digest": outcome.tree_digest,
+        "stored_digest": outcome.stored_digest,
+        "files": outcome.files,
+        "bytes": outcome.bytes,
+        "status": if outcome.succeeded() {
+            "success".to_string()
+        } else {
+            format!("{}", outcome.status)
+        },
+    })
+    .to_string();
+    if outcome.succeeded() {
+        Ok(report)
+    } else {
+        Err(format!(
+            "build of `{name}` failed ({})\n{report}\nstderr:\n{}",
+            outcome.status, outcome.stderr
+        ))
+    }
 }
 
 /// Compile Austral source modules to an AVCE container, returning the
@@ -2642,6 +2723,88 @@ mod tests {
         b.extend_from_slice(&0u32.to_le_bytes());
         b.extend_from_slice(&0u32.to_le_bytes());
         b
+    }
+
+    /// `stdenv.build` end to end: a source ingested through `put`, a stage
+    /// script that reads it and writes `$out`, and an output addressed by a
+    /// digest that a second run reproduces and the store can serve back.
+    #[test]
+    fn build_derivation_unpacks_runs_and_stores_the_output() {
+        let ts = TempStore::new();
+        cmd_init(&ts.ctx).unwrap();
+
+        // A real source archive, written by the executor's canonical writer.
+        let src_dir = ts._dir.path().join("src-tree");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::write(src_dir.join("hello.txt"), b"hello from a source").unwrap();
+        let (tar, _, _) = avm_exec::canonical_archive(&src_dir).unwrap();
+        let tar_path = ts._dir.path().join("src.tar");
+        write(&tar_path, &tar);
+        let put = cmd_put(
+            &ts.ctx,
+            &[
+                tar_path.display().to_string(),
+                "--name".into(),
+                "src".into(),
+                "--version".into(),
+                "1".into(),
+            ],
+        )
+        .unwrap();
+        let source_digest = put.split_whitespace().next().unwrap().to_string();
+
+        let plan = ts._dir.path().join("plan.json");
+        let plan_json = serde_json::json!({
+            "derivations": [{
+                "name": "demo",
+                "version": "1",
+                "builder_symbol": "stdenv.build",
+                "dependencies": [],
+                "sources": [source_digest],
+                "env_vars": [["GREETING", "hi"]],
+            }]
+        });
+        std::fs::write(&plan, plan_json.to_string()).unwrap();
+        let script = ts._dir.path().join("build.sh");
+        write(
+            &script,
+            b"mkdir -p \"$out/sub\"\ncat hello.txt > \"$out/hello\"\nprintf '%s' \"$GREETING\" > \"$out/sub/greeting\"\n",
+        );
+        let work = ts._dir.path().join("work");
+        let build = || {
+            let json = cmd_build_derivation(
+                &ts.ctx,
+                &[
+                    plan.display().to_string(),
+                    "--name".into(),
+                    "demo".into(),
+                    "--script".into(),
+                    script.display().to_string(),
+                    "--work".into(),
+                    work.display().to_string(),
+                ],
+            )
+            .unwrap();
+            serde_json::from_str::<serde_json::Value>(&json).unwrap()
+        };
+        let first = build();
+        assert_eq!(first["status"], "success");
+        assert_eq!(first["files"], 2);
+        assert_eq!(first["tree_digest"].as_str().unwrap().len(), 64);
+
+        // The output archive is in the store under the reported manifest.
+        let stored = first["stored_digest"].as_str().expect("stored output");
+        let store = open_store(&ts.ctx).unwrap();
+        let manifest = store.get_manifest(&unhex(stored).unwrap()).unwrap();
+        let archive = store.read_assembled(&manifest).unwrap();
+        assert_eq!(manifest.total_size as usize, archive.len());
+        assert!(
+            String::from_utf8_lossy(&archive).contains("sub/greeting"),
+            "the stored archive holds the output tree"
+        );
+
+        // A second build of the same stage produces the same address.
+        assert_eq!(first["tree_digest"], build()["tree_digest"]);
     }
 
     #[test]
