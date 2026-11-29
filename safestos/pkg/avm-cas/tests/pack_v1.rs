@@ -103,6 +103,20 @@ fn serve(proxy: Arc<RegionalProxy>) -> String {
     format!("http://{addr}")
 }
 
+/// The same front, closed to requests that do not carry `token`.
+fn serve_with_token(proxy: Arc<RegionalProxy>, token: &str) -> String {
+    let (mut server, addr) = LegacyServer::bind("127.0.0.1:0", proxy).unwrap();
+    server.require_token(token);
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _ = runtime.block_on(server.serve());
+    });
+    format!("http://{addr}")
+}
+
 /// A cell: three chunks and the manifest that reassembles them.
 struct Cell {
     store: ChunkStore,
@@ -198,6 +212,62 @@ fn a_v1_client_pushes_and_pulls_through_the_wire_front() {
     assert!(!block_on(remote.has_chunk(&hash(b"nothing stores this"))).unwrap());
     assert!(block_on(remote.missing_chunks(&cell.ids)).unwrap().is_empty());
     assert!(block_on(remote.has_manifest(&cell.manifest_id)).unwrap());
+}
+
+/// The v1 front takes the same credential as the pack front: without it every
+/// route — a chunk read, a push, the probes — is a `401`, and with it the real
+/// v1 client works unchanged.
+#[test]
+fn a_v1_front_with_a_token_refuses_a_request_that_does_not_carry_it() {
+    let fleet = Fleet::new();
+    let base = serve_with_token(Arc::new(fleet.proxy()), "v1-secret");
+    let id = hash(b"the chunk nobody may read without the token");
+    let url = format!("{base}/chunks/{}", avm_cas::engine::hex(&id));
+
+    let response = block_on(async { reqwest::Client::new().get(&url).send().await }).unwrap();
+    assert_eq!(response.status().as_u16(), 401);
+    assert_eq!(
+        response
+            .headers()
+            .get("www-authenticate")
+            .and_then(|value| value.to_str().ok()),
+        Some("Bearer"),
+        "a 401 must say which credential it wants"
+    );
+
+    // A wrong token is refused too, so the check is the credential and not
+    // merely the presence of the header.
+    let response = block_on(async {
+        reqwest::Client::new()
+            .get(&url)
+            .header("authorization", "Bearer not-the-secret")
+            .send()
+            .await
+    })
+    .unwrap();
+    assert_eq!(response.status().as_u16(), 401);
+
+    // With the token the ordinary v1 client (which sends a bearer header)
+    // pushes and reads through the same front.
+    let source = tempfile::tempdir().unwrap();
+    let cell = cell(source.path());
+    let remote = Remote::new(base.clone())
+        .with_token("v1-secret")
+        .with_concurrency(1);
+    assert_eq!(
+        block_on(remote.push_chunks(&cell.store, &cell.ids)).unwrap(),
+        3
+    );
+    assert!(block_on(remote.has_chunk(&cell.ids[0])).unwrap());
+    let target = tempfile::tempdir().unwrap();
+    let fresh = store(target.path());
+    assert_eq!(
+        block_on(remote.pull_chunks(&fresh, &cell.ids)).unwrap(),
+        3
+    );
+    for (id, raw) in cell.ids.iter().zip(&cell.chunks) {
+        assert_eq!(fresh.get_chunk(id).unwrap(), *raw);
+    }
 }
 
 #[test]

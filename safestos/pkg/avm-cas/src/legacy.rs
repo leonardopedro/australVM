@@ -85,7 +85,7 @@ use crate::engine::{hex, unhex, Digest, Manifest};
 use crate::pack::{PackHash, PackWriter};
 use crate::pack_repo::PackRepo;
 use crate::regional::RegionalProxy;
-use crate::serve::{asked_hashes, Reply, ServerStats};
+use crate::serve::{asked_hashes, authorized, unauthorized, Reply, ServerStats};
 use crate::CasError;
 
 /// Chunks a v1 push may spool before they are written to a pack.
@@ -269,6 +269,9 @@ struct LegacyFront {
     proxy: Arc<RegionalProxy>,
     /// Chunks acknowledged by `PUT /chunks/<hex>` and not yet in a pack.
     pending: Mutex<Pending>,
+    /// The bearer token every request must carry; `None` leaves the front
+    /// open, as the v1 front was before authentication existed.
+    token: Option<String>,
 }
 
 /// The spool between a chunk PUT and the pack it lands in.
@@ -316,11 +319,24 @@ impl LegacyServer {
                 front: Arc::new(LegacyFront {
                     proxy,
                     pending: Mutex::new(Pending::default()),
+                    token: None,
                 }),
                 stats: Arc::new(ServerStats::default()),
             },
             local,
         ))
+    }
+
+    /// Closes the front: every request must then carry
+    /// `Authorization: Bearer <token>`, exactly as on the pack front, so one
+    /// credential covers both protocols served by `avm-pkg serve`.
+    pub fn require_token(&mut self, token: impl Into<String>) {
+        // The front is shared with the serving tasks, but they only start in
+        // `serve`, which consumes the server — so this is the only owner of
+        // the `Arc` here.
+        let front = Arc::get_mut(&mut self.front)
+            .expect("the front is configured before it is served");
+        front.token = Some(token.into());
     }
 
     /// The connection counters, shared with the caller before [`Self::serve`]
@@ -362,6 +378,10 @@ impl LegacyFront {
     async fn respond(&self, request: Request<Incoming>) -> Response<Full<Bytes>> {
         let started = std::time::Instant::now();
         let (parts, body) = request.into_parts();
+        let authorization = parts
+            .headers
+            .get("authorization")
+            .and_then(|value| value.to_str().ok());
         let zstd = parts
             .headers
             .get("content-encoding")
@@ -370,9 +390,13 @@ impl LegacyFront {
             .unwrap_or(false);
         let method = parts.method.as_str().to_string();
         let path = parts.uri.path().trim_start_matches('/').to_string();
-        let reply = match body.collect().await {
-            Ok(collected) => self.route(&method, &path, zstd, collected.to_bytes().to_vec()).await,
-            Err(error) => Reply::text(400, format!("request body: {error}")),
+        let reply = if !authorized(self.token.as_deref(), authorization) {
+            unauthorized()
+        } else {
+            match body.collect().await {
+                Ok(collected) => self.route(&method, &path, zstd, collected.to_bytes().to_vec()).await,
+                Err(error) => Reply::text(400, format!("request body: {error}")),
+            }
         };
         // One line per request, the same shape the pack front logs, so a v1
         // client's traffic is visible where it is answered.

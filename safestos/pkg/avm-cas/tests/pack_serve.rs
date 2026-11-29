@@ -87,6 +87,69 @@ fn serve(proxy: Arc<RegionalProxy>) -> (String, Arc<ServerStats>) {
     (format!("http2://{addr}"), stats)
 }
 
+/// Binds a front that requires `token`, serves it from a thread, and returns
+/// the locator a client would use.
+fn serve_with_token(proxy: Arc<RegionalProxy>, token: &str) -> String {
+    let (mut server, addr) = RegionalServer::bind("127.0.0.1:0", proxy).unwrap();
+    server.require_token(token);
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _ = runtime.block_on(server.serve());
+    });
+    format!("http2://{addr}")
+}
+
+/// A front with a token is closed: no request — the plan, a range or the
+/// `stats` scrape — is answered without `Authorization: Bearer <token>`, and
+/// the right token gets the same answers an open front gives.
+#[test]
+fn a_front_with_a_token_refuses_a_request_that_does_not_carry_it() {
+    let fleet = Fleet::new();
+    let a = chunk("alpha");
+    let pack = pack_of(&[&a]);
+    block_on(repo(&fleet.origin).put_pack(&pack)).unwrap();
+
+    let locator = serve_with_token(Arc::new(fleet.proxy()), "s3cr3t");
+
+    // Without a credential, even the scrape route is a 401 — the token is not
+    // optional for "operating" routes either.
+    let anonymous = PackRepo::open(&locator).unwrap();
+    let error = block_on(anonymous.get_object("stats")).unwrap_err();
+    assert!(
+        error.to_string().contains("401"),
+        "the open client was served: {error}"
+    );
+    let error = block_on(anonymous.plan_fetch(&[hash(&a)])).unwrap_err();
+    assert!(
+        error.to_string().contains("401"),
+        "the plan was answered without a token: {error}"
+    );
+
+    // A wrong token is refused too, so the check is the credential and not
+    // merely the presence of the header.
+    let wrong = PackRepo::open(&locator).unwrap().with_token("nope");
+    let error = block_on(wrong.get_object("stats")).unwrap_err();
+    assert!(error.to_string().contains("401"), "{error}");
+
+    // The right token gets the plan and the bytes, and the scrape counts it.
+    let client = PackRepo::open(&locator).unwrap().with_token("s3cr3t");
+    let plan = block_on(client.plan_fetch(&[hash(&a)])).unwrap();
+    assert!(plan.missing.is_empty());
+    let fetched = block_on(client.fetch_plan(&plan)).unwrap();
+    assert_eq!(fetched[&hash(&a)], a);
+    let body = block_on(client.get_object("stats"))
+        .unwrap()
+        .expect("the stats route answers with the token");
+    let stats: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    // One chunk, one object read: the first range misses and fills.
+    assert_eq!(stats["hits"], 0, "{stats}");
+    assert_eq!(stats["misses"], 1, "{stats}");
+    assert_eq!(stats["fills"], 1, "{stats}");
+}
+
 /// Binds the TLS front on a loopback port, serves it from a thread with its
 /// own runtime, and returns the address plus the certificate a client must
 /// trust. The certificate is a real self-signed one for `127.0.0.1`, so the

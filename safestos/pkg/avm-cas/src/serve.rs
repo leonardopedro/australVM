@@ -47,7 +47,15 @@
 //! client reaches the ring without a reverse proxy in the way. The protocol
 //! does not change across that boundary — TLS is the transport, not a second
 //! front — which is why the certificate and key are the only new input.
-//! Front *authentication* is still not part of this listener.
+//!
+//! A front can also be closed ([`RegionalServer::require_token`]): when a
+//! bearer token is configured, **every** request — routes, ranges and
+//! `GET /stats` alike — must carry `Authorization: Bearer <token>` or it is
+//! answered `401` with `WWW-Authenticate: Bearer` before any ring work. The
+//! v1 front takes the same setting ([`crate::legacy::LegacyServer::require_token`]),
+//! so `--legacy-listen` is closed by the same credential rather than open
+//! beside a closed listener. Without one the front is as before: it
+//! authenticates nothing and needs a network boundary in front of it.
 
 use std::collections::HashMap;
 use std::net::{SocketAddr, TcpListener};
@@ -168,6 +176,9 @@ pub struct RegionalServer {
     /// The v1 front's connection counters, when one runs beside this server:
     /// `GET /stats` reports both fronts so one scrape sees the whole process.
     v1: Option<Arc<ServerStats>>,
+    /// The bearer token every request must carry; `None` leaves the front
+    /// open, as it was before authentication existed.
+    token: Option<String>,
 }
 
 impl RegionalServer {
@@ -197,6 +208,7 @@ impl RegionalServer {
                 tls: None,
                 stats: Arc::new(ServerStats::default()),
                 v1: None,
+                token: None,
             },
             local,
         ))
@@ -243,6 +255,16 @@ impl RegionalServer {
         self.v1 = Some(stats);
     }
 
+    /// Closes the front: from now on every request must carry
+    /// `Authorization: Bearer <token>`, and one that does not is refused with
+    /// `401` before a route (including `GET /stats`) is reached.
+    ///
+    /// The comparison is on the whole header value, so a token sent with a
+    /// different scheme or as a query parameter is not accepted.
+    pub fn require_token(&mut self, token: impl Into<String>) {
+        self.token = Some(token.into());
+    }
+
     pub fn local_addr(&self) -> Result<SocketAddr, CasError> {
         Ok(self.listener.local_addr()?)
     }
@@ -259,6 +281,7 @@ impl RegionalServer {
             locks: self.locks,
             stats: self.stats.clone(),
             v1: self.v1.clone(),
+            token: self.token,
         });
         let acceptor = self
             .tls
@@ -340,6 +363,7 @@ struct Front {
     locks: ObjectLocks,
     stats: Arc<ServerStats>,
     v1: Option<Arc<ServerStats>>,
+    token: Option<String>,
 }
 
 /// One async lock per object uri.
@@ -401,11 +425,16 @@ where
                 .get("range")
                 .and_then(|value| value.to_str().ok())
                 .map(str::to_string);
+            let authorization = parts
+                .headers
+                .get("authorization")
+                .and_then(|value| value.to_str().ok());
             let reply = route(
                 &front,
                 parts.method.as_str(),
                 parts.uri.path(),
                 range.as_deref(),
+                authorization,
                 &request_body,
             )
             .await;
@@ -444,8 +473,12 @@ async fn route(
     method: &str,
     path: &str,
     range: Option<&str>,
+    authorization: Option<&str>,
     body: &[u8],
 ) -> Reply {
+    if !authorized(front.token.as_deref(), authorization) {
+        return unauthorized();
+    }
     let path = path.trim_start_matches('/');
     match (method, path) {
         ("POST", "packs/plan") => {
@@ -517,6 +550,23 @@ async fn route(
             ),
         ),
     }
+}
+
+/// Whether a request may be served: an open front accepts everything, a
+/// closed one accepts exactly `Authorization: Bearer <token>`.
+pub(crate) fn authorized(token: Option<&str>, authorization: Option<&str>) -> bool {
+    match token {
+        None => true,
+        Some(token) => authorization == Some(&format!("Bearer {token}")[..]),
+    }
+}
+
+/// The refusal a closed front gives: `401`, and `WWW-Authenticate` so a client
+/// knows the credential is a bearer token. The token itself is never echoed.
+pub(crate) fn unauthorized() -> Reply {
+    let mut reply = Reply::text(401, "unauthorized: this front requires a bearer token");
+    reply.headers.push(("www-authenticate", "Bearer".to_string()));
+    reply
 }
 
 /// The counters of the whole process, in the names the CLI's log line uses:

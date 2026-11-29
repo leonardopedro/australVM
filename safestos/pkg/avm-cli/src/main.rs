@@ -147,7 +147,7 @@ COMMANDS (implemented over the real subsystems):
                                of downloading whole packs
   serve --origin LOCATOR --region NAME=LOCATOR [--region NAME=LOCATOR]...
         [--listen HOST:PORT] [--legacy-listen HOST:PORT] [--ca-file PEM]
-        [--tls-cert PEM --tls-key PEM]
+        [--tls-cert PEM --tls-key PEM] [--token TOKEN]
                                answer the pack wire protocol over h2c from a
                                consistent-hashing ring of regional caches: a
                                client's `http2://` plan and `Range` fetches
@@ -165,6 +165,14 @@ COMMANDS (implemented over the real subsystems):
                                both fronts' connection counts as JSON for a
                                scraper. A full pull (manifest, plan, packs)
                                goes through this front.
+                               --token (or AVM_FRONT_TOKEN) closes both
+                               fronts: every request must then carry
+                               `Authorization: Bearer <token>`, and one
+                               that does not is answered 401 before any
+                               route — `GET /stats` included — so a
+                               scraper needs the token too. Without it
+                               the front authenticates nothing and needs
+                               a network boundary in front of it.
                                --legacy-listen also answers the v1 REST
                                protocol over HTTP/1.1 on that port, so a
                                client binary from before the pack protocol
@@ -1876,6 +1884,11 @@ fn cmd_serve(_ctx: &Ctx, args: &[String]) -> Result<String, String> {
     let names: Vec<String> = regions.iter().map(|(name, _)| name.clone()).collect();
 
     let proxy = Arc::new(RegionalProxy::new(regions, origin).map_err(|e| e.to_string())?);
+    // The credential a client must present, read from the flag or the
+    // environment so a token need not be visible in `ps`.
+    let token = flag(args, "--token")
+        .map(str::to_string)
+        .or_else(|| std::env::var("AVM_FRONT_TOKEN").ok());
     let (tls_cert, tls_key) = (
         flag(args, "--tls-cert").map(PathBuf::from),
         flag(args, "--tls-key").map(PathBuf::from),
@@ -1889,20 +1902,27 @@ fn cmd_serve(_ctx: &Ctx, args: &[String]) -> Result<String, String> {
         (None, Some(_)) => return Err("--tls-key needs --tls-cert".to_string()),
     }
     .map_err(|e| e.to_string())?;
+    if let Some(token) = &token {
+        server.require_token(token.clone());
+    }
     // Printed before serving, so the address is readable while the process
     // runs; stdout is flushed by `println!`'s newline only when buffered, so
     // stderr is used deliberately for a line that must appear promptly.
     eprintln!(
-        "avm-pkg: serving packs on {}://{addr} (origin: {origin_spec}; regions: {})",
+        "avm-pkg: serving packs on {}://{addr} (origin: {origin_spec}; regions: {}; auth: {})",
         server.scheme(),
-        names.join(", ")
+        names.join(", "),
+        if token.is_some() { "bearer token required" } else { "open" }
     );
     // Bound before the status line is set up, so the v1 front's connections
     // are part of the same report.
     let v1 = match flag(args, "--legacy-listen") {
         Some(listen) => {
-            let (server, addr) =
+            let (mut server, addr) =
                 LegacyServer::bind(listen, proxy.clone()).map_err(|e| e.to_string())?;
+            if let Some(token) = &token {
+                server.require_token(token.clone());
+            }
             eprintln!("avm-pkg: serving the v1 protocol on http://{addr}");
             Some(server)
         }

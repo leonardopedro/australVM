@@ -1226,8 +1226,9 @@ Graft integration without breaking standalone CI:
   serve`), the legacy v1 transport with its HTTP/1.1 wire front
   (`--legacy-listen`), the adapter's shipped CLI caller (`push|pull --legacy`),
   TLS termination in the listener (`--tls-cert`/`--tls-key`), per-request
-  logging, a `GET /stats` scrape route and the manifest route a full pull
-  needs are shipped; front authentication is not)*
+  logging, a `GET /stats` scrape route, the manifest route a full pull
+  needs, and bearer-token authentication on both fronts
+  (`--token`/`AVM_FRONT_TOKEN`) are shipped)*
   Return minimal pack-cover URIs + byte ranges for a client's causal
   delta (`have`/`want` over ref versions); stream ranges in parallel over
   HTTP/2 and HTTP/3; add a consistent-hashing regional cache proxy
@@ -1941,8 +1942,22 @@ could not fetch the manifest. `a_full_pull_is_answered_through_the_served_ring`
 now drives `cmd_pull` over `http2://` against a real `RegionalServer` and
 asserts three chunks and one pack, with every chunk in the store.
 
-Measured 2026-11-29: `cargo test -p avm-cas -p avm-cli` **133 passed
-(100 + 33), 5 ignored**, 0 failed. `pack_serve.rs` gained
+**Both fronts can be closed with a bearer token.** `RegionalServer::
+require_token` and `LegacyServer::require_token` set one credential (CLI:
+`serve --token` or `AVM_FRONT_TOKEN`), and a request that does not carry
+exactly `Authorization: Bearer <token>` — an absent header, a wrong token, or
+another scheme — is answered `401` with `WWW-Authenticate: Bearer` before any
+route runs, `GET /stats` included. So a scraper needs the credential too, and
+no ring work (no plan, no region read, no fill) happens for an unauthorized
+request. The same setting closes both fronts, so `--legacy-listen` cannot stay
+open beside a closed pack listener; the whole header value is compared, so a
+URL or query credential is not a substitute, and the token is never echoed in
+the refusal or the log. Without `--token` the front is exactly what it was —
+open, which is what the existing tests and the demo use — and the startup line
+says which mode it is in (`auth: bearer token required` / `auth: open`).
+
+Measured 2026-11-29: `cargo test -p avm-cas -p avm-cli` **135 passed
+(102 + 33), 5 ignored**, 0 failed. `pack_serve.rs` gained
 `an_https_client_reaches_the_ring_through_the_tls_front`: a real rcgen
 self-signed certificate for `127.0.0.1`, served by `bind_tls`, and a real
 `https://` `PackRepo` — one plan, two ranges read through the ring with
@@ -1965,14 +1980,27 @@ second range was a region hit, and the scrape rode the client's one h2
 connection rather than opening a second. The request log is the same run's
 stderr: one line per request, e.g. `avm serve: <peer> GET /manifests/<hex> 200
 135B 0ms`, then `POST /packs/lookup 200 91B 0ms` and `GET /packs/<hex> 200 …`
-— the manifest, lookup and pack a full pull asks for in order.
+— the manifest, lookup and pack a full pull asks for in order. Authentication
+is measured on both fronts:
+`a_front_with_a_token_refuses_a_request_that_does_not_carry_it` gets `401` for
+the scrape and for a plan with no header and with a wrong token, then a plan,
+its bytes and the scrape with the right one (`hits: 0, misses: 1, fills: 1`),
+and `a_v1_front_with_a_token_refuses_a_request_that_does_not_carry_it` checks a
+raw `GET /chunks/<hex>` is `401` with `WWW-Authenticate: Bearer`, then drives
+the real `Remote` client with the token through a push and a pull. CLI smoke
+(not committed): `serve --token s3cr3t` printed `auth: bearer token required`;
+`curl --http2-prior-knowledge /stats` was `401` with `www-authenticate: Bearer`,
+`Bearer nope` was `401`, and `Bearer s3cr3t` was `200` with the counters
+(`hit_rate: null`, no lookup yet), each logged as one `avm serve:` line.
 
-Still open in 8.3, and why: neither front **authenticates incoming requests**:
-a client may send a bearer token, but no front checks it (regions and origin
-are reached with whatever credential their locator carries), so an exposed
-front needs a network-level boundary; the capability seams are elsewhere in
-the plan and are not part of these listeners. `avm-uploadd`'s staging seam is
-in `../graft`, not here. Nothing here reports those as delivered.
+Nothing in 8.3 is left open in these listeners: the planner, the range fetch,
+the ring and its v1 transport, TLS, per-request logging, `GET /stats`, the
+manifest route and bearer authentication are all shipped above. What remains
+is outside them: `avm-uploadd`'s staging seam is in `../graft`, not here, and a
+shared bearer token is one secret for the whole front rather than per-client
+authorization, so an exposed front still wants a network boundary (and a
+secret with real rotation) in front of it. Nothing here reports those as
+delivered.
 
 **The adapter has a shipped caller: `avm-pkg push|pull --legacy`.** A trait
 implementation nobody calls is a seam with no evidence it fits, so the flag
