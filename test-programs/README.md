@@ -27,6 +27,17 @@ Each test directory contains some Austral source files (in the simplest cases, `
 
 4. `source-copy.txt` names a fixture directory, relative to the repository root, whose `.aui`/`.aum` sources this test copies. The runner adds a `<test>/copy` case that fails when a copied module is missing, extra, or differs in bytes from the fixture, so the copy cannot drift from its example.
 
+5. `compile-only.txt` makes a success fixture stop after the compiler: the
+   runner checks the exit status and that the output file exists and is not
+   empty, and skips gcc and the run. It exists for modules the C target cannot
+   represent (a by-value recursive union, for instance), where failing in gcc
+   would otherwise look like a compiler result. It cannot be combined with
+   `program-stdout.txt` or `program-stderr.txt`, since nothing runs.
+
+6. `cli.txt` replaces the default compiler command line for that test, with
+   `$DIR` and `$C_PATH` substituted, so a fixture can pass flags such as
+   `--pkg-totality=true` or `--target-type=tc`.
+
 Run a single suite with `./test-programs/runner.py <suite>`; a second argument filters test names.
 
 The no-argument run compiles the suites named in `runner.DEFAULT_SUITES`, in that order. Wiring a suite is therefore an explicit edit: `collect_tests` refuses a directory under `suites/` that the tuple does not name, and refuses a name that has no directory, so neither a forgotten suite nor a stale entry can pass quietly. `python3 test-programs/test_runner.py` holds that rule to scratch directories (no compiler needed).

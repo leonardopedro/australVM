@@ -2242,6 +2242,20 @@ case-bound subterm of its own parameter`; the stdlib
 derivations. `while` is still rejected outright: no upper-bound proof exists
 yet, and the descent rule does not pretend to supply one.
 
+The rule now has an outside-the-unit-test measurement too. Suite
+`test-programs/suites/029-pkg-totality` compiles a package module with
+`--pkg-totality=true` end to end: `001-recursive-fold` is accepted and C is
+written, `002-refuse-same-parameter` and `003-refuse-mutual` are refused
+before codegen with their messages pinned. The acceptance fixture is
+*compile-only* — a new `compile-only.txt` mode in `test-programs/runner.py`
+that checks the compiler's exit status and that the output is non-empty, and
+refuses to be combined with an expected stdout or stderr. It has to be that
+way: a by-value recursive union has no C representation, so gcc rejects the
+emitted `typedef` (the same limit suite 027 records), and gcc's failure would
+read like a compiler result. The mode's own control was run — changing the
+fold to recurse on `xs` makes the fixture fail, and restoring it passes — and
+suites 027 and 028 still pass with the runner change in place.
+
 ## §9.2 Sprint 6 execution record (2026-11-27)
 
 Sprint 6 is **shipped** in `safestos/pkg` + `lib/DerivAst.ml`. Sprints 8–9 are
