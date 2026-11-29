@@ -1,0 +1,115 @@
+#!/usr/bin/env bash
+# Part of the Austral project, under the Apache License v2.0 with LLVM Exceptions.
+# See LICENSE file for details.
+#
+# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+#
+# Provide the bootstrap sysroot: `crt1.o`, `crti.o`, `crtn.o`, `libc.a` and the
+# libc headers, built from the cached `musl-1.2.5.tar.gz` with the host C
+# compiler.
+#
+# Why this exists (PLAN_avm_pkg.md §9.12): a Nix store does not put headers or
+# crt objects under `/usr`, so a stage-1 `tcc` had nothing to link a program
+# against — `crt1.o not found`, `library 'c' not found`, and
+# `bcheck.c: include file 'stdlib.h' not found`. `tcc` takes the locations as
+# configure inputs (`--sysincludepaths`, `--libpaths`, `--crtprefix`), so the
+# sysroot is what lets the tcc stage link at all. It also gives `musl-gcc` a
+# working static link, which is how this script checks itself: a sysroot that
+# cannot link a program is not reported as built.
+#
+# Idempotent: a complete install writes `.avm-sysroot-ok`, and a later run
+# prints `[ok]` without rebuilding. `--force` rebuilds from scratch.
+#
+#   scripts/pkg-bootstrap-sysroot [--prefix DIR] [--force]
+#
+# Exit status: 0 when the sysroot is complete, 1 when a step failed (logs and
+# the build directory are kept for inspection), 2 when an input or host tool is
+# missing.
+set -u
+
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+SOURCES="$ROOT/target/pkg-sources"
+PREFIX="$SOURCES/sysroot"
+FORCE=0
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --prefix) PREFIX=${2:-}; shift 2 ;;
+        --force) FORCE=1; shift ;;
+        -h|--help)
+            sed -n '2,28p' "$0" | sed 's/^# \{0,1\}//'
+            exit 0 ;;
+        *) echo "unknown argument: $1" >&2; exit 2 ;;
+    esac
+done
+if [ -z "$PREFIX" ]; then
+    echo "--prefix needs a directory" >&2
+    exit 2
+fi
+
+missing=0
+for tool in cc make tar mktemp; do
+    command -v "$tool" >/dev/null 2>&1 || { echo "[gap] missing host tool: $tool" >&2; missing=1; }
+done
+[ -f "$SOURCES/musl-1.2.5.tar.gz" ] || {
+    echo "[gap] missing source: target/pkg-sources/musl-1.2.5.tar.gz" >&2
+    missing=1
+}
+[ "$missing" -eq 0 ] || { echo "sysroot cannot be built; nothing measured" >&2; exit 2; }
+
+if [ -f "$PREFIX/.avm-sysroot-ok" ] && [ "$FORCE" -eq 0 ]; then
+    echo "[ok]   sysroot already complete: $PREFIX"
+    exit 0
+fi
+
+rm -rf "$PREFIX"
+WORK=$(mktemp -d "$SOURCES/.sysroot-build.XXXXXX") || exit 2
+LOGS="$WORK/logs"
+mkdir -p "$LOGS"
+FAILED=0
+
+fail() { # stage detail logfile
+    local log=${4:-}
+    printf '[gap]  %s: %s\n' "$1" "$2"
+    if [ -n "$log" ] && [ -f "$log" ]; then
+        grep -E 'error:|Error|not found|undefined' "$log" | head -3 | sed 's/^/       /'
+    fi
+    echo "       work dir: $WORK (kept for inspection)"
+    FAILED=1
+}
+
+( cd "$WORK" && tar xzf "$SOURCES/musl-1.2.5.tar.gz" ) >"$LOGS/unpack.log" 2>&1 \
+    || { fail "unpack musl-1.2.5" "tar failed" "$LOGS/unpack.log"; exit 1; }
+
+cd "$WORK/musl-1.2.5" || exit 1
+./configure --prefix="$PREFIX" --disable-shared >"$LOGS/configure.log" 2>&1 \
+    || { fail "configure musl" "configure failed" "$LOGS/configure.log"; exit 1; }
+make -j"${JOBS:-4}" >"$LOGS/make.log" 2>&1 \
+    || { fail "build musl" "make failed" "$LOGS/make.log"; exit 1; }
+make install >"$LOGS/install.log" 2>&1 \
+    || { fail "install musl" "make install failed" "$LOGS/install.log"; exit 1; }
+
+for f in lib/crt1.o lib/crti.o lib/crtn.o lib/libc.a include/stdio.h include/stdlib.h; do
+    if [ ! -e "$PREFIX/$f" ]; then
+        fail "sysroot completeness" "missing $f"
+        FAILED=1
+    fi
+done
+[ "$FAILED" -eq 0 ] || exit 1
+
+# Check the sysroot by using it: musl-gcc carries the prefix in its specs, so a
+# static link and a run prove the crt objects, headers and libc fit together.
+printf 'int main(void){return 7;}\n' >"$WORK/t.c"
+"$PREFIX/bin/musl-gcc" -static -o "$WORK/t" "$WORK/t.c" >"$LOGS/check-link.log" 2>&1 \
+    || { fail "sysroot check" "musl-gcc cannot link a program" "$LOGS/check-link.log"; exit 1; }
+"$WORK/t"
+status=$?
+if [ "$status" -ne 7 ]; then
+    fail "sysroot check" "the linked program exited $status, not 7"
+    exit 1
+fi
+
+touch "$PREFIX/.avm-sysroot-ok"
+rm -rf "$WORK"
+echo "[ok]   sysroot: $PREFIX"
+echo "       crt1.o crti.o crtn.o libc.a and headers; musl-gcc links and runs a static program"
+exit 0

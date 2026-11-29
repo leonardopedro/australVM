@@ -4,31 +4,38 @@
 #
 # SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 #
-# Measure the four-stage bootstrap (tcc -> musl -> busybox -> hello) with the
-# tarballs `target/pkg-sources` caches, and report where each stage stops.
+# Attempt the four-stage bootstrap (tcc -> musl -> busybox -> hello) with the
+# tarballs `target/pkg-sources` caches, and report what each stage measured.
 #
-# This is a *probe*, not a build: PLAN_avm_pkg.md §9.12 records that no
-# `stdenv.build` executor exists yet, so there is nothing that would run these
-# stages inside the hermetic runner. What it does measure is the part that is
-# facts: whether the cached sources unpack, whether a stage-1 tcc can link a
-# program against this host, and — only when the previous stage produced a
-# usable toolchain — how far the next stage gets.
+# This is a *probe*, not a build inside the hermetic runner: PLAN_avm_pkg.md
+# §9.12 records that a build runs through `avm-pkg build-derivation`
+# (`avm-exec`'s `stdenv.build` executor), while this script exercises the host
+# toolchain directly so a stage's blocker is visible without the executor in
+# the way. What it measures is the part that is facts: whether the cached
+# sources unpack, whether the bootstrap sysroot gives the stage-1 tcc `crt1.o`,
+# `libc.a` and headers to link against, and how far each next stage gets when
+# the previous stage produced a usable toolchain.
 #
-# Exit status: 0 when every stage completed, 1 when a stage stopped (with the
-# first error printed), 2 when the sources or the host tools are missing. A
-# non-zero exit is the normal result today; it is a report, not a test.
+# Stages are attempted *in order* and each one is reported even when an earlier
+# stage stopped: a stage that depends on a missing toolchain reports that
+# dependency rather than silently disappearing. Exit status: 0 when every stage
+# completed, 1 when any stage stopped (the first line of its error is printed),
+# 2 when the sources, host tools or the sysroot are missing. A non-zero exit is
+# a report, not a test failure.
 #
-#   scripts/pkg-bootstrap-probe [--work DIR]
+#   scripts/pkg-bootstrap-probe [--work DIR] [--sysroot DIR]
 set -u
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 SOURCES="$ROOT/target/pkg-sources"
 WORK=""
+SYSROOT="$SOURCES/sysroot"
 while [ $# -gt 0 ]; do
     case "$1" in
         --work) WORK=${2:-}; shift 2 ;;
+        --sysroot) SYSROOT=${2:-}; shift 2 ;;
         -h|--help)
-            sed -n '2,25p' "$0" | sed 's/^# \{0,1\}//'
+            sed -n '2,30p' "$0" | sed 's/^# \{0,1\}//'
             exit 0 ;;
         *) echo "unknown argument: $1" >&2; exit 2 ;;
     esac
@@ -54,90 +61,156 @@ for tool in cc make tar; do
 done
 [ "$missing" -eq 0 ] || { echo "probe cannot run; nothing measured" >&2; exit 2; }
 
-# The host's own include directories, handed to the stage-1 tcc. On a
-# conventional distribution this would be unnecessary (tcc looks in
-# /usr/include); the point of passing them is to measure the *next* blocker
-# rather than stop at "no headers".
-host_includes() {
-    "$1" -E -Wp,-v -x c /dev/null 2>&1 \
-        | sed -n '/#include <...> search starts here:/,/End of search list/p' \
-        | sed '1d;$d' | sed 's/^ *//' | grep -v '^$' | sed 's/^/-I/'
+# The sysroot is the stage-1 linker's world: crt objects, libc and headers at
+# the locations `tcc --sysincludepaths/--libpaths/--crtprefix` name. A probe
+# without it would only re-measure “no /usr on NixOS”.
+if ! "$ROOT/scripts/pkg-bootstrap-sysroot" --prefix "$SYSROOT" >"$LOGS/sysroot.log" 2>&1; then
+    echo "[gap]  sysroot: cannot build the bootstrap sysroot"
+    tail -4 "$LOGS/sysroot.log" | sed 's/^/       /'
+    echo "       work dir: $WORK (logs in $WORK/logs)"
+    exit 2
+fi
+grep '^\[ok\]' "$LOGS/sysroot.log" | sed 's/^/       /'
+
+FAILED=0
+stage_ok() { printf '[ok]   stage %s: %s\n' "$1" "$2"; }
+stage_gap() { # stage status [detail]
+    printf '[gap]  stage %s: %s\n' "$1" "$2"
+    [ -n "${3:-}" ] && printf '       %s\n' "$3"
+    FAILED=1
 }
-
-INCLUDES=""
-for inc in $(host_includes "${CC:-cc}"); do INCLUDES="$INCLUDES $inc"; done
-
-stage_report() { # stage name status detail
-    if [ "$3" -eq 0 ]; then
-        printf '[ok]   stage %s: %s\n' "$1" "$2"
-    else
-        printf '[gap]  stage %s: %s\n' "$1" "$2"
-        [ -n "${4:-}" ] && printf '       %s\n' "$4"
-        echo
-        echo "work dir: $WORK (logs in $WORK/logs)"
-        [ "$KEEP" -eq 1 ] || echo "(kept for inspection; remove it when done)"
-        exit 1
-    fi
+first_error() {
+    [ -f "$1" ] || return 0
+    grep -E 'error:|Error|not found|undefined reference|cannot' "$1" \
+        | head -1 | sed 's/^[[:space:]]*//'
 }
 
 # ── stage 1: tcc, built by the host C compiler ──────────────────────────────
 echo "== stage 1: tcc (host ${CC:-cc})"
-( cd "$WORK" && tar xjf "$SOURCES/tcc-0.9.27.tar.bz2" ) >"$LOGS/s1-unpack.log" 2>&1
-s1_unpack=$?
-stage_report 1 "unpack tcc-0.9.27" "$s1_unpack" "$(tail -2 "$LOGS/s1-unpack.log")"
-cd "$WORK/tcc-0.9.27" || exit 1
-# shellcheck disable=SC2086
-./configure --cc="${CC:-cc}" --prefix="$WORK/stage1" --extra-cflags="$INCLUDES" \
-    >"$LOGS/s1-configure.log" 2>&1
-s1_configure=$?
-stage_report 1 "configure with ${CC:-cc}" "$s1_configure" "$(tail -2 "$LOGS/s1-configure.log")"
-make -j"${JOBS:-4}" >"$LOGS/s1-make.log" 2>&1
-s1_make=$?
-make install >"$LOGS/s1-install.log" 2>&1
-TCC="$WORK/stage1/bin/tcc"
-if [ ! -x "$TCC" ]; then
-    stage_report 1 "build tcc" "$s1_make" "$(tail -3 "$LOGS/s1-make.log")"
+STAGE1_TCC="$WORK/stage1/bin/tcc"
+stage1_tool=0
+if ( cd "$WORK" && tar xjf "$SOURCES/tcc-0.9.27.tar.bz2" ) >"$LOGS/s1-unpack.log" 2>&1; then
+    if ( cd "$WORK/tcc-0.9.27" \
+         && ./configure --cc="${CC:-cc}" --config-musl --prefix="$WORK/stage1" \
+              --sysincludepaths="$SYSROOT/include" \
+              --libpaths="$SYSROOT/lib" \
+              --crtprefix="$SYSROOT/lib" ) >"$LOGS/s1-configure.log" 2>&1
+    then
+        if ( cd "$WORK/tcc-0.9.27" && make -j"${JOBS:-4}" ) >"$LOGS/s1-make.log" 2>&1 \
+           && ( cd "$WORK/tcc-0.9.27" && make install ) >"$LOGS/s1-install.log" 2>&1 \
+           && [ -x "$STAGE1_TCC" ]
+        then
+            stage1_tool=1
+            stage_ok 1 "built tcc against the sysroot ($("$STAGE1_TCC" -v 2>&1 | head -1))"
+        else
+            stage_gap 1 "build tcc" "$(first_error "$LOGS/s1-make.log")"
+        fi
+    else
+        stage_gap 1 "configure tcc" "$(first_error "$LOGS/s1-configure.log")"
+    fi
+else
+    stage_gap 1 "unpack tcc-0.9.27" "$(tail -1 "$LOGS/s1-unpack.log")"
 fi
-printf 'int main(void){return 0;}\n' >"$WORK/probe.c"
-"$TCC" -o "$WORK/probe" "$WORK/probe.c" >"$LOGS/s1-link.log" 2>&1
-s1_link=$?
-stage_report 1 "tcc cannot link a program (libtcc1.a, crt1.o and libc missing on this host)" \
-    "$s1_link" "$(head -3 "$LOGS/s1-link.log" | tr '\n' ' ')"
+
+if [ "$stage1_tool" -eq 1 ]; then
+    printf 'int main(void){return 0;}\n' >"$WORK/probe.c"
+    # `-static`: the sysroot has no shared libc and no ld-musl, so a dynamic
+    # link would only measure the missing interpreter.
+    if "$STAGE1_TCC" -static -o "$WORK/probe" "$WORK/probe.c" >"$LOGS/s1-link.log" 2>&1; then
+        stage_ok 1 "tcc links a static program against the sysroot"
+        if "$WORK/probe"; then
+            stage_ok 1 "the linked program runs"
+        else
+            status=$?
+            stage_gap 1 "the linked program does not run (exit $status)" \
+                "tcc 0.9.27 emits no PT_TLS segment, so musl's static startup faults in __init_tp; linking is not executing"
+        fi
+    else
+        stage_gap 1 "tcc cannot link a program" "$(first_error "$LOGS/s1-link.log")"
+    fi
+else
+    stage_gap 1 "link probe skipped" "no stage-1 tcc was installed"
+fi
 
 # ── stage 2: musl, built by tcc ─────────────────────────────────────────────
 echo "== stage 2: musl (stage-1 tcc)"
-( cd "$WORK" && tar xzf "$SOURCES/musl-1.2.5.tar.gz" ) >"$LOGS/s2-unpack.log" 2>&1
-stage_report 2 "unpack musl-1.2.5" "$?" "$(tail -2 "$LOGS/s2-unpack.log")"
-cd "$WORK/musl-1.2.5" || exit 1
-CC="$TCC" ./configure --prefix="$WORK/stage2" --disable-shared >"$LOGS/s2-configure.log" 2>&1
-stage_report 2 "configure musl with tcc" "$?" "$(tail -3 "$LOGS/s2-configure.log")"
-make -j"${JOBS:-4}" >"$LOGS/s2-make.log" 2>&1
-stage_report 2 "build musl with tcc" "$?" "$(tail -3 "$LOGS/s2-make.log")"
-make install >"$LOGS/s2-install.log" 2>&1
-stage_report 2 "install musl" "$?" "$(tail -3 "$LOGS/s2-install.log")"
-
 MUSL_CC="$WORK/stage2/bin/musl-gcc"
-[ -x "$MUSL_CC" ] || stage_report 2 "musl installed no musl-gcc wrapper" 1 ""
+stage2_ok=0
+if [ "$stage1_tool" -eq 0 ]; then
+    stage_gap 2 "skipped" "stage 2 needs the stage-1 tcc, which was not built"
+elif ( cd "$WORK" && tar xzf "$SOURCES/musl-1.2.5.tar.gz" ) >"$LOGS/s2-unpack.log" 2>&1; then
+    # musl's target detection runs `$CC -nostdlib -shared`; tcc 0.9.27 crashes
+    # on that link, so the target is named explicitly and the reason is
+    # recorded in §9.12 rather than hidden.
+    if ( cd "$WORK/musl-1.2.5" \
+         && CC="$STAGE1_TCC" ./configure --target="$(uname -m)" \
+              --prefix="$WORK/stage2" --disable-shared ) >"$LOGS/s2-configure.log" 2>&1
+    then
+        stage_ok 2 "configure musl with tcc (target named: tcc crashes on its -nostdlib -shared probe)"
+        if ( cd "$WORK/musl-1.2.5" && make -j"${JOBS:-4}" ) >"$LOGS/s2-make.log" 2>&1; then
+            stage_ok 2 "build musl with tcc"
+            if ( cd "$WORK/musl-1.2.5" && make install ) >"$LOGS/s2-install.log" 2>&1 \
+               && [ -x "$MUSL_CC" ]; then
+                stage_ok 2 "install musl (musl-gcc present)"
+                stage2_ok=1
+            else
+                stage_gap 2 "install musl" "$(first_error "$LOGS/s2-install.log")"
+            fi
+        else
+            stage_gap 2 "build musl with tcc" "$(first_error "$LOGS/s2-make.log")"
+        fi
+    else
+        stage_gap 2 "configure musl with tcc" "$(first_error "$LOGS/s2-configure.log")"
+    fi
+else
+    stage_gap 2 "unpack musl-1.2.5" "$(tail -1 "$LOGS/s2-unpack.log")"
+fi
 
-# ── stage 3: busybox, built against musl ────────────────────────────────────
+# ── stage 3: busybox, built against stage-2 musl ────────────────────────────
 echo "== stage 3: busybox (musl-gcc)"
-( cd "$WORK" && tar xjf "$SOURCES/busybox-1.36.1.tar.bz2" ) >"$LOGS/s3-unpack.log" 2>&1
-stage_report 3 "unpack busybox-1.36.1" "$?" "$(tail -2 "$LOGS/s3-unpack.log")"
-cd "$WORK/busybox-1.36.1" || exit 1
-make defconfig >"$LOGS/s3-defconfig.log" 2>&1
-stage_report 3 "busybox defconfig" "$?" "$(tail -2 "$LOGS/s3-defconfig.log")"
-make -j"${JOBS:-4}" CC="$MUSL_CC" >"$LOGS/s3-make.log" 2>&1
-stage_report 3 "build busybox with musl-gcc" "$?" "$(tail -3 "$LOGS/s3-make.log")"
+if [ "$stage2_ok" -eq 0 ]; then
+    stage_gap 3 "skipped" "stage 3 needs the stage-2 musl-gcc, which was not produced"
+elif ( cd "$WORK" && tar xjf "$SOURCES/busybox-1.36.1.tar.bz2" ) >"$LOGS/s3-unpack.log" 2>&1; then
+    if ( cd "$WORK/busybox-1.36.1" && make defconfig ) >"$LOGS/s3-defconfig.log" 2>&1; then
+        stage_ok 3 "busybox defconfig"
+        if ( cd "$WORK/busybox-1.36.1" && make -j"${JOBS:-4}" CC="$MUSL_CC" ) >"$LOGS/s3-make.log" 2>&1; then
+            stage_ok 3 "build busybox with musl-gcc"
+        else
+            stage_gap 3 "build busybox with musl-gcc" "$(first_error "$LOGS/s3-make.log")"
+        fi
+    else
+        stage_gap 3 "busybox defconfig" "$(first_error "$LOGS/s3-defconfig.log")"
+    fi
+else
+    stage_gap 3 "unpack busybox-1.36.1" "$(tail -1 "$LOGS/s3-unpack.log")"
+fi
 
-# ── stage 4: hello, built against musl ─────────────────────────────────────
+# ── stage 4: hello, built against stage-2 musl ──────────────────────────────
 echo "== stage 4: hello (musl-gcc)"
-( cd "$WORK" && tar xzf "$SOURCES/hello-2.12.tar.gz" ) >"$LOGS/s4-unpack.log" 2>&1
-stage_report 4 "unpack hello-2.12" "$?" "$(tail -2 "$LOGS/s4-unpack.log")"
-cd "$WORK/hello-2.12" || exit 1
-CC="$MUSL_CC" ./configure --prefix="$WORK/stage4" >"$LOGS/s4-configure.log" 2>&1
-stage_report 4 "configure hello" "$?" "$(tail -3 "$LOGS/s4-configure.log")"
-make -j"${JOBS:-4}" >"$LOGS/s4-make.log" 2>&1
-stage_report 4 "build hello" "$?" "$(tail -3 "$LOGS/s4-make.log")"
+if [ "$stage2_ok" -eq 0 ]; then
+    stage_gap 4 "skipped" "stage 4 needs the stage-2 musl-gcc, which was not produced"
+elif ( cd "$WORK" && tar xzf "$SOURCES/hello-2.12.tar.gz" ) >"$LOGS/s4-unpack.log" 2>&1; then
+    if ( cd "$WORK/hello-2.12" \
+         && CC="$MUSL_CC" ./configure --prefix="$WORK/stage4" ) >"$LOGS/s4-configure.log" 2>&1
+    then
+        stage_ok 4 "configure hello"
+        if ( cd "$WORK/hello-2.12" && make -j"${JOBS:-4}" ) >"$LOGS/s4-make.log" 2>&1; then
+            stage_ok 4 "build hello"
+        else
+            stage_gap 4 "build hello" "$(first_error "$LOGS/s4-make.log")"
+        fi
+    else
+        stage_gap 4 "configure hello" "$(first_error "$LOGS/s4-configure.log")"
+    fi
+else
+    stage_gap 4 "unpack hello-2.12" "$(tail -1 "$LOGS/s4-unpack.log")"
+fi
 
 echo
+if [ "$FAILED" -ne 0 ]; then
+    echo "at least one stage stopped; service the first [gap] above"
+    echo "work dir: $WORK (logs in $WORK/logs)"
+    [ "$KEEP" -eq 1 ] || echo "(kept for inspection; remove it when done)"
+    exit 1
+fi
 echo "all four stages completed; work dir: $WORK"

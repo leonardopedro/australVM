@@ -1252,8 +1252,10 @@ Graft integration without breaking standalone CI:
   `avm-exec/src/linker.rs`.
 - **Task 9.2: Helper-folded recipes, bounded recursion totality, and live bootstrap builds.**
   *(2026-11-29: §9.9 helper folding, §9.10 structurally descending
-  self-recursion and §9.11 counting loops ship; the live four-stage build
-  is still `[gap]`, measured in §9.12)*
+  self-recursion, §9.11 counting loops (a variable bound with a step of 1
+  included) and §9.13 the `stdenv.build` executor ship; §9.12 builds the
+  bootstrap sysroot so tcc links, and the live four-stage build is still
+  `[gap]` with the two remaining blockers measured there)*
   Evaluate pure `Stdenv.stdenv(...)` helpers in `DerivAst.ml` (or a
   compile-time constant evaluator), add structurally descending fold /
   bounded-loop verification to `Totality.ml`, and execute the full
@@ -2198,47 +2200,103 @@ takes; nothing above reports it as delivered.
 
 ## §9.12 Task 9.2 — the four-stage bootstrap build, measured (2026-11-29)
 
-**It does not run, and the probe says why.** Two independent blockers, both
-measured rather than inferred:
+**It still does not run end to end, and the probe says where each stage stops.**
+The two original blockers have moved rather than vanished:
 
-1. **No executor.** `builder_symbol` (`stdenv.build`) is metadata: it feeds
-derivation hashing, the memo table and the plan graph. Nothing in
-`safestos/pkg` unpacks a source, runs `configure`/`make`, or hashes a build
-output. `avm build` compiles a *module* into a cell; `avm eval` resolves and
-hydrates existing cells. So there is no entry point that would run a stage
-"inside the hermetic runner", which executes AVCE images, not host binaries.
-2. **No sysroot for the first stage.** `scripts/pkg-bootstrap-probe` unpacks
-`target/pkg-sources/tcc-0.9.27.tar.bz2`, configures with the host `cc`
-(15.3.0) and builds the `tcc` **binary** (`tcc -v` prints `0.9.27`), but:
-`lib/tcc/libtcc1.a` fails (`bcheck.c: include file 'stdlib.h' not found`,
-because this host has no standard `/usr/include`), and a link test fails with
-`file 'crt1.o' not found`, `library 'c' not found`, `libtcc1.a not found`.
-Stage 2 therefore stops at `./configure`: the tcc `CC` cannot compile its
-test program, and musl reports `unable to detect target arch`.
+1. **The executor now exists.** `avm-exec::builder` implements
+   `builder_symbol = "stdenv.build"` — fetch each source by content address,
+   unpack it, run the stage script with `$out`, and content-address the output
+   tree — and `avm-pkg build-derivation` drives it (§9.13). It cannot yet run
+   *this* bootstrap because the stages need a host toolchain, and the build
+   path is the non-pivot runner: the hermetic-root question below is
+   unchanged.
+2. **The sysroot exists and the tcc stage links.**
+   `scripts/pkg-bootstrap-sysroot` builds `musl-1.2.5` with the host `cc`
+   (15.3.0) into `target/pkg-sources/sysroot`: `crt1.o`, `crti.o`, `crtn.o`,
+   `libc.a`, the headers and a working `musl-gcc`. It checks itself by linking
+   and running a static program, so a directory is not reported as a sysroot
+   unless it works. The probe configures tcc with `--config-musl` (bcheck is
+   glibc-only and does not compile against musl headers) plus
+   `--sysincludepaths`, `--libpaths` and `--crtprefix`, and stage 1 now reports
+   `[ok] built tcc against the sysroot` and `[ok] tcc links a static program`.
+   Two limits remain, both measured:
+   - **The linked program does not run.** It exits 139 (SIGSEGV): tcc 0.9.27
+     emits no `PT_TLS` segment, and musl's static startup faults in
+     `__init_tp` without one. Linking is not executing.
+   - **Stage 2 stops in the assembler.** musl's `configure` runs
+     `$CC -nostdlib -shared` to detect the target and tcc crashes on that
+     link, so the probe names the target (`--target=$(uname -m)`) and says so.
+     `make` then stops at `src/fenv/x86_64/fenv.s:11: error: unknown opcode
+     'stmxcsr'` — tcc's assembler lacks that SSE form. A hybrid (host `as` for
+     musl's `.s` files, tcc for its C) is the next step; it is not pretended
+     to be part of the bootstrap.
+   Stages 3 and 4 report `[gap] skipped` with the missing prerequisite, so a
+   stopped stage is visible instead of silently absent.
 
-What it takes, concretely:
+What it takes, concretely (updated):
 
-- a sysroot with `crt1.o`, `crti.o`, `crtn.o`, `libc.a` and headers at the
-  paths the bootstrap compiler searches (a Nix store does not put them under
-  `/usr`, so the probe passes the host's include dirs to `--extra-cflags` and
-  that is still not enough — the crt objects and libc are the real gap);
-- a builder that turns a derivation into commands: unpack each source by
-  content hash, export `env_vars`, run the stage's script, capture stdout
-  and stderr, and content-address the result;
+- ~~a sysroot with `crt1.o`, `crti.o`, `crtn.o`, `libc.a` and headers~~ —
+  `scripts/pkg-bootstrap-sysroot`, measured above;
+- ~~a builder that turns a derivation into commands~~ — `avm-exec::builder` and
+  `avm-pkg build-derivation` (§9.13);
 - a way for the hermetic root to run that *host* toolchain: `Runner` maps a
   cell image through `memfd`, and the pivot root binds `/nix/store` read-only,
   so a build would need the sysroot bound beside it and an entry point that
-  execs a host ELF instead of a cell;
+  execs a host ELF instead of a cell (the build path deliberately stays on the
+  namespace tier until this is decided);
 - `busybox`'s stage needs a `sh` and `tar` inside the root — the thing the
   stage itself produces — so the fourth stage's hermetic shape needs a
-  decision about which stage supplies them.
+  decision about which stage supplies them;
+- a tcc that emits TLS and assembles musl's SSE `.s` files, or an explicit
+  hybrid: the two measured limits above are what stop stages 1 and 2.
 
-The probe is reproducible (`scripts/pkg-bootstrap-probe [--work DIR]`), reports
-each stage as `[ok]`/`[gap]` with the first error, exits 2 when sources or host
-tools are missing and 1 when a stage stops, and is deliberately **not** wired
-into `verify-invariants`: it needs host toolchain tools and the cached
-tarballs, and its non-zero exit is today's expected finding, not a test
-failure. Its measurements above are from a run on 2026-11-29.
+The probe is reproducible (`scripts/pkg-bootstrap-probe [--work DIR]
+[--sysroot DIR]`). It attempts every stage in order, reports each as
+`[ok]`/`[gap]` with the first error, exits 2 when the sources, host tools or
+the sysroot are missing and 1 when any stage stopped, and is deliberately
+**not** wired into `verify-invariants`: it needs host toolchain tools and the
+cached tarballs, and its non-zero exit is today's expected finding, not a test
+failure. Its measurements above are from a run on 2026-11-29 (second
+measurement; the first recorded no sysroot and no executor).
+
+## §9.13 Task 9.2 — the `stdenv.build` executor (2026-11-29)
+
+`avm-exec::builder` is the thing `builder_symbol` names. A build is four
+steps, each one visible to the caller:
+
+1. **fetch** every source through a `BuildStore` — `ChunkStore` reads a root
+   manifest and reassembles its payload by content address;
+2. **unpack** it into a fresh tree: `tar -xf` for an archive (plain, gzip,
+   bzip2 or xz, detected by magic), a plain file under a digest-derived name
+   otherwise; the unpack runs through the Cedar-gated runner too;
+3. **run** the stage script with `sh -c`, cwd the unpacked tree, `$out`
+   naming a fresh output directory, and the derivation's `env_vars` exported;
+4. **content-address the output**: the tree is packed into a *canonical*
+   ustar archive — entries sorted by path, mtime/uid/gid zeroed, modes
+   reduced to 0644/0755 — and that archive is hashed with BLAKE3 (the
+   `tree_digest`) and, for a successful stage, stored as a new manifest (the
+   `stored_digest`, retrievable with `avm-pkg get`). Canonical form is what
+   makes the address meaningful: two builds of the same bytes at different
+   times are the same digest. A failed script still reports its exit status,
+   stdout/stderr, files and a (partial) tree digest, but its output is **not**
+   stored as the derivation's result.
+
+The executor borrows a `Runner`, so the build goes through the same capability
+gate as every other spawn; `Runner::run_in` is the new entry point for a
+caller-owned working directory (the existing `run` stages files into a
+throwaway cwd, which would hide the tree). It deliberately uses the non-pivot
+namespace tier: the pivot root binds only `/nix/store`, the program and its
+staging directory, so a caller-owned tree is not visible there.
+
+Measured 2026-11-29: `avm-exec` **27 tests** (six new in `builder`: unpack +
+script + address, deterministic/content-sensitive address, a failing script's
+status and stderr, a missing source, an unimplemented builder symbol, a plain
+source), `avm-cli` **34 tests** (one new end-to-end: `put` a tar source, run
+`build-derivation` against a plan, read the stored archive back, and rebuild
+to the same digest). `cargo clippy -p avm-exec --all-targets -- -D warnings`
+is clean; `avm-cli` still has two pre-existing clippy findings (`positionals`'
+needless lifetime, a `try_into` on an already-`[u8; 32]`) that this change did
+not introduce.
 
 ## §9.10 Task 9.2 — structurally descending self-recursion (2026-11-29)
 
@@ -2322,9 +2380,11 @@ Then `v` strictly increases every iteration, cannot wrap before the guard
 fails, and the loop stops at the literal: a variant toward a fixed bound.
 Everything else keeps the old answer, and the refusal says which part failed
 (a variable bound, a zero step, an increment inside a branch, a wrap, a
-store). The narrowness is deliberate — a variable bound, a decrementing loop,
-or any store in the body would need aliasing or range reasoning this pass does
-not have, so they stay `[gap]` rather than become guesses.
+store). The narrowness is deliberate — a decrementing loop, a variable bound
+with `<=` or a step other than 1, or any store in the body would need aliasing
+or range reasoning this pass does not have, so they stay `[gap]` rather than
+become guesses. (The variable-bound case with a step of 1 was widened below,
+because the strict guard replaces the missing range reasoning.)
 
 Measured 2026-11-29: `test/TotalityTest.ml` **28 tests** (from 20: counting
 loop accepted, `<=` with a larger step accepted, no increment, zero step,
@@ -2332,14 +2392,37 @@ bound-plus-step wrap, store in the body, variable bound, increment inside a
 branch rejected); the store guard has its own control — making `has_store`
 return `false` fails exactly `loop with a store rejected`, and the file was
 restored and re-run. On real modules: the counting loop compiles under
-`--pkg-totality=true` (exit 0), a variable bound is refused with `the guard's
-upper bound is not an integer literal`, an `Int8` bound of 127 with a step of
-2 is refused for the wrap, and an increment inside an `if` is refused as “not
-on the spine”. Suite `029-pkg-totality` grew `004-bounded-loop` (compiled,
-gcc'd and **run**: `main` fails unless the fold of 0..9 is 45; changing the
-bound to 9 makes the fixture fail, so the run is load-bearing) and
-`005-refuse-variable-bound`. `dune runtest --force` **351 tests in 34 suites**,
-no failures.
+`--pkg-totality=true` (exit 0), a variable bound was then refused with `the
+guard's upper bound is not an integer literal` (widened below), an `Int8` bound
+of 127 with a step of 2 is refused for the wrap, and an increment inside an
+`if` is refused as “not on the spine”. Suite `029-pkg-totality` grew
+`004-bounded-loop` (compiled, gcc'd and **run**: `main` fails unless the fold
+of 0..9 is 45; changing the bound to 9 makes the fixture fail, so the run is
+load-bearing) and `005-refuse-variable-bound`. `dune runtest --force` **351
+tests in 34 suites**, no failures.
+
+**Widened: a variable upper bound with a step of exactly 1.** A bound supplied
+by the caller is now admitted when the guard is strict (`<`) and the step is
+1. The argument is a variant toward the bound itself, not a static range: if
+`v < N` holds, then `v < N` and `N` is of `v`'s type, so `v + 1` fits the
+type — the increment cannot wrap on the iteration that leaves the loop,
+whatever `N` is. `<=` keeps being refused because `N` could be the type's
+maximum, where `v = N` passes the guard and `v + 1` wraps; a step larger than
+1 reopens the same gap between the last passing value and the bound. Two side
+conditions are load-bearing and checked: the bound must have *structurally the
+same type* as `v` (a narrower bound would compare by conversion), and the body
+must not reassign the bound (a widened bound would no longer count down; a
+store is already refused outright). `TParamVar` had to be recognised as a
+bound: a caller-supplied bound is a value parameter, and the earlier check
+only looked at locals and temporaries.
+
+Measured 2026-11-29: `test/TotalityTest.ml` **32 tests** (from 28: strict `<`
+with a parameter bound accepted; `<=`; a step of 2; a reassigned bound; a
+bound of another type rejected). Suite `029-pkg-totality` now has
+`006-variable-bound-loop` — the accepted loop is compiled, gcc'd and **run**,
+with `main` failing unless `sumTo(10)` is 45 — and `005-refuse-variable-bound`
+became the step-of-two refusal (its old variable-bound expectation would now
+be a pass). `python3 test-programs/runner.py 029` reports **6/6 pass**.
 
 ## §9.2 Sprint 6 execution record (2026-11-27)
 
