@@ -34,6 +34,25 @@ let empty_typarams = TypeParameters.empty_typarams
 let fn (id: decl_id) (name: string) (body: tstmt): typed_decl =
   TFunction (id, VisPrivate, sid name, empty_typarams, [], unit_ty, body, Docstring "", [])
 
+let fn_with_params
+      (id: decl_id) (name: string) (params: Type.value_parameter list)
+      (body: tstmt): typed_decl =
+  TFunction (id, VisPrivate, sid name, empty_typarams, params, unit_ty, body,
+             Docstring "", [])
+
+(* Any named type will do for the descent tests: the check compares a case
+   binding's type with the parameter's type structurally, and never needs
+   the declaration itself. *)
+let list_ty =
+  Type.NamedType
+    (make_qident (make_mod_name "List", sid "List", sid "List"), [],
+     Type.FreeUniverse)
+
+let int_ty = Type.Integer (Type.Signed, Type.Width64)
+
+let binding (name: string) (ty: Type.ty): typed_binding =
+  TypedBinding { name = sid name; ty; rename = sid name }
+
 let call (id: decl_id) (name: string): texpr =
   TFuncall (id, qid name, [], unit_ty, bindings)
 
@@ -60,7 +79,222 @@ let test_while_rejected _ =
 let test_self_recursion_rejected _ =
   let id = fresh_decl_id () in
   let body = TReturn (simplespan "r", call id "count") in
-  expect_rejection (module_of [fn id "count" body]) "direct self-recursion"
+  expect_rejection (module_of [fn id "count" body])
+    "direct self-recursion with no parameter to descend on"
+
+(* ── rule 2, the exception: structural descent ─────────────────────── *)
+
+let test_structural_descent_accepted _ =
+  (* fold(xs) = case xs { Cons(head, rest) -> fold(rest); Nil -> 0 }:
+     `rest` is the case-bound field whose type is the parameter's type, so
+     position 0 strictly decreases. *)
+  let id = fresh_decl_id () in
+  let xs = sid "xs" and rest = sid "rest" in
+  let cons_body =
+    TReturn (simplespan "r",
+             TFuncall (id, qid "fold", [TLocalVar (rest, list_ty)], unit_ty, bindings))
+  in
+  let nil_body = TReturn (simplespan "n", TIntConstant "0") in
+  let body =
+    TCase (simplespan "c", TParamVar (xs, list_ty),
+           [TypedWhen (sid "Cons", [binding "head" int_ty; binding "rest" list_ty],
+                       cons_body);
+            TypedWhen (sid "Nil", [], nil_body)],
+           CasePlain)
+  in
+  Totality.check_module
+    (module_of [fn_with_params id "fold" [Type.ValueParameter (xs, list_ty)] body])
+
+let test_structural_descent_with_an_unchanged_parameter_accepted _ =
+  (* fold(xs, acc) = case xs { Cons(_, rest) -> fold(rest, acc); ... }:
+     position 0 decreases and position 1 is the same parameter. *)
+  let id = fresh_decl_id () in
+  let xs = sid "xs" and acc = sid "acc" and rest = sid "rest" in
+  let cons_body =
+    TReturn (simplespan "r",
+             TFuncall (id, qid "fold",
+                       [TLocalVar (rest, list_ty); TParamVar (acc, int_ty)],
+                       unit_ty, bindings))
+  in
+  let body =
+    TCase (simplespan "c", TParamVar (xs, list_ty),
+           [TypedWhen (sid "Cons", [binding "rest" list_ty], cons_body);
+            TypedWhen (sid "Nil", [], TReturn (simplespan "n", TParamVar (acc, int_ty)))],
+           CasePlain)
+  in
+  Totality.check_module
+    (module_of [fn_with_params id "fold"
+                  [Type.ValueParameter (xs, list_ty); Type.ValueParameter (acc, int_ty)]
+                  body])
+
+let test_self_call_on_the_same_parameter_rejected _ =
+  (* The recursion exists but never shrinks: `xs` is passed through. *)
+  let id = fresh_decl_id () in
+  let xs = sid "xs" in
+  let body =
+    TCase (simplespan "c", TParamVar (xs, list_ty),
+           [TypedWhen (sid "Cons", [binding "rest" list_ty],
+                       TReturn (simplespan "r",
+                                TFuncall (id, qid "loop", [TParamVar (xs, list_ty)],
+                                          unit_ty, bindings)));
+            TypedWhen (sid "Nil", [], TSkip (simplespan "s"))],
+           CasePlain)
+  in
+  expect_rejection
+    (module_of [fn_with_params id "loop" [Type.ValueParameter (xs, list_ty)] body])
+    "a self-call that passes the parameter unchanged"
+
+let test_self_call_that_grows_an_argument_rejected _ =
+  (* A self-call is not enough: the argument must be the *case-bound*
+     subterm, not a freshly built constructor. *)
+  let id = fresh_decl_id () in
+  let xs = sid "xs" and rest = sid "rest" in
+  let bigger =
+    TUnionConstructor (list_ty, sid "Cons",
+                       [(sid "head", TIntConstant "0");
+                        (sid "rest", TLocalVar (rest, list_ty))])
+  in
+  let body =
+    TCase (simplespan "c", TParamVar (xs, list_ty),
+           [TypedWhen (sid "Cons", [binding "rest" list_ty],
+                       TReturn (simplespan "r",
+                                TFuncall (id, qid "fold", [bigger], unit_ty, bindings)));
+            TypedWhen (sid "Nil", [], TSkip (simplespan "s"))],
+           CasePlain)
+  in
+  expect_rejection
+    (module_of [fn_with_params id "fold" [Type.ValueParameter (xs, list_ty)] body])
+    "a self-call whose argument is a constructor around the subterm"
+
+let test_second_parameter_growth_rejected _ =
+  (* Position 0 descends, but position 1 is a constructor: the vector is
+     not componentwise `≤`, so termination is not established. *)
+  let id = fresh_decl_id () in
+  let xs = sid "xs" and acc = sid "acc" and rest = sid "rest" in
+  let grown_acc =
+    TUnionConstructor (int_ty, sid "More", [(sid "value", TParamVar (acc, int_ty))])
+  in
+  let body =
+    TCase (simplespan "c", TParamVar (xs, list_ty),
+           [TypedWhen (sid "Cons", [binding "rest" list_ty],
+                       TReturn (simplespan "r",
+                                TFuncall (id, qid "fold",
+                                          [TLocalVar (rest, list_ty); grown_acc],
+                                          unit_ty, bindings)));
+            TypedWhen (sid "Nil", [], TSkip (simplespan "s"))],
+           CasePlain)
+  in
+  expect_rejection
+    (module_of [fn_with_params id "fold"
+                  [Type.ValueParameter (xs, list_ty); Type.ValueParameter (acc, int_ty)]
+                  body])
+    "a self-call that grows its second parameter while shrinking the first"
+
+let test_descent_fact_does_not_survive_a_shadowing_declaration _ =
+  (* `let rest: List := ...` introduces a *new* variable under the case
+     binding's name; the old fact must not leak past it. *)
+  let id = fresh_decl_id () in
+  let xs = sid "xs" and rest = sid "rest" in
+  let body =
+    TCase (simplespan "c", TParamVar (xs, list_ty),
+           [TypedWhen
+              (sid "Cons", [binding "rest" list_ty],
+               TLet (simplespan "l", Immutable, rest, list_ty,
+                     TReturn (simplespan "r",
+                              TFuncall (id, qid "fold", [TLocalVar (rest, list_ty)],
+                                        unit_ty, bindings))));
+            TypedWhen (sid "Nil", [], TSkip (simplespan "s"))],
+           CasePlain)
+  in
+  expect_rejection
+    (module_of [fn_with_params id "fold" [Type.ValueParameter (xs, list_ty)] body])
+    "a self-call on a name shadowed by a fresh declaration"
+
+let test_parser_temporary_spill_accepted _ =
+  (* The parser rewrites `case xs of` as `let _t = xs; case _t of`, so the
+     scrutinee is a temporary. The fact has to follow the spill. *)
+  let id = fresh_decl_id () in
+  let xs = sid "xs" and tmp = sid "_t0" and rest = sid "rest" in
+  let body =
+    TBlock (simplespan "b",
+            TLetTmp (tmp, list_ty, TParamVar (xs, list_ty)),
+            TCase (simplespan "c", TTemporary (tmp, list_ty),
+                   [TypedWhen (sid "Cons", [binding "rest" list_ty],
+                               TReturn (simplespan "r",
+                                        TFuncall (id, qid "fold",
+                                                  [TLocalVar (rest, list_ty)],
+                                                  unit_ty, bindings)));
+                    TypedWhen (sid "Nil", [], TSkip (simplespan "s"))],
+                   CasePlain))
+  in
+  Totality.check_module
+    (module_of [fn_with_params id "fold" [Type.ValueParameter (xs, list_ty)] body])
+
+let test_branch_reassignment_drops_the_descent_fact _ =
+  (* One branch stores a bigger list into the case binding's temporary, so
+     after the join the value is no longer known to be a subterm. *)
+  let id = fresh_decl_id () in
+  let xs = sid "xs" and rest = sid "rest" in
+  let bigger =
+    TUnionConstructor (list_ty, sid "Cons",
+                       [(sid "head", TIntConstant "0");
+                        (sid "rest", TLocalVar (rest, list_ty))])
+  in
+  let body =
+    TCase (simplespan "c", TParamVar (xs, list_ty),
+           [TypedWhen
+              (sid "Cons", [binding "rest" list_ty],
+               TBlock (simplespan "b",
+                       TIf (simplespan "i", TBoolConstant true,
+                            TAssignTmp (rest, bigger),
+                            TSkip (simplespan "s")),
+                       TReturn (simplespan "r",
+                                TFuncall (id, qid "fold",
+                                          [TLocalVar (rest, list_ty)],
+                                          unit_ty, bindings))));
+            TypedWhen (sid "Nil", [], TSkip (simplespan "s"))],
+           CasePlain)
+  in
+  expect_rejection
+    (module_of [fn_with_params id "fold" [Type.ValueParameter (xs, list_ty)] body])
+    "a self-call whose subterm may have been overwritten by a branch"
+
+let test_branch_without_assignment_keeps_the_descent_fact _ =
+  let id = fresh_decl_id () in
+  let xs = sid "xs" and rest = sid "rest" in
+  let body =
+    TCase (simplespan "c", TParamVar (xs, list_ty),
+           [TypedWhen
+              (sid "Cons", [binding "rest" list_ty],
+               TBlock (simplespan "b",
+                       TIf (simplespan "i", TBoolConstant true,
+                            TSkip (simplespan "s"),
+                            TSkip (simplespan "s2")),
+                       TReturn (simplespan "r",
+                                TFuncall (id, qid "fold",
+                                          [TLocalVar (rest, list_ty)],
+                                          unit_ty, bindings))));
+            TypedWhen (sid "Nil", [], TSkip (simplespan "s"))],
+           CasePlain)
+  in
+  Totality.check_module
+    (module_of [fn_with_params id "fold" [Type.ValueParameter (xs, list_ty)] body])
+
+let test_method_self_recursion_rejected _ =
+  (* Methods keep the strict rule: their dispatch slot is implicit, so an
+     argument vector is not the parameter vector. *)
+  let mid = fresh_ins_meth_id () in
+  let body =
+    TReturn (simplespan "r",
+             TMethodCall (mid, qid "step", empty_typarams, [], unit_ty, bindings))
+  in
+  let instance =
+    TInstance (fresh_decl_id (), VisPrivate, qid "Counter", empty_typarams,
+               unit_ty,
+               [TypedMethodDef (mid, sid "step", [], unit_ty, body)],
+               Docstring "")
+  in
+  expect_rejection (module_of [instance]) "an instance method that calls itself"
 
 let test_mutual_recursion_rejected _ =
   let a = fresh_decl_id ()
@@ -157,6 +391,22 @@ let suite =
   "Totality" >::: [
       "while loop rejected" >:: test_while_rejected;
       "self recursion rejected" >:: test_self_recursion_rejected;
+      "structural descent accepted" >:: test_structural_descent_accepted;
+      "structural descent with unchanged parameter accepted"
+      >:: test_structural_descent_with_an_unchanged_parameter_accepted;
+      "self call on the same parameter rejected"
+      >:: test_self_call_on_the_same_parameter_rejected;
+      "self call that grows an argument rejected"
+      >:: test_self_call_that_grows_an_argument_rejected;
+      "second parameter growth rejected" >:: test_second_parameter_growth_rejected;
+      "descent fact does not survive shadowing"
+      >:: test_descent_fact_does_not_survive_a_shadowing_declaration;
+      "parser temporary spill accepted" >:: test_parser_temporary_spill_accepted;
+      "branch reassignment drops the descent fact"
+      >:: test_branch_reassignment_drops_the_descent_fact;
+      "branch without assignment keeps the descent fact"
+      >:: test_branch_without_assignment_keeps_the_descent_fact;
+      "method self recursion rejected" >:: test_method_self_recursion_rejected;
       "mutual recursion rejected" >:: test_mutual_recursion_rejected;
       "acyclic call chain accepted" >:: test_acyclic_call_chain_accepted;
       "foreign function rejected" >:: test_foreign_function_rejected;

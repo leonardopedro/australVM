@@ -1251,10 +1251,9 @@ Graft integration without breaking standalone CI:
   `HotStore` descriptor handoff, and implement `aarch64` relocations in
   `avm-exec/src/linker.rs`.
 - **Task 9.2: Helper-folded recipes, bounded recursion totality, and live bootstrap builds.**
-  *(started 2026-11-29, §9.9: a `Stdenv.stdenv(...)` call in a constant
-  initializer is accepted by the constant validator and folded by the
-  exporter; structural-descent totality and the live four-stage build are
-  not)*
+  *(2026-11-29: §9.9 helper folding and §9.10 structurally descending
+  self-recursion ship; the bounded-`while` proof and the live four-stage
+  build do not)*
   Evaluate pure `Stdenv.stdenv(...)` helpers in `DerivAst.ml` (or a
   compile-time constant evaluator), add structurally descending fold /
   bounded-loop verification to `Totality.ml`, and execute the full
@@ -2193,13 +2192,55 @@ rejected). A real compile of a module whose constant is
 "totality":"proven"}`, so the relaxation is exercised through the type
 checker, the totality pass and the exporter, not only on hand-built AST.
 
-Still open in 9.2, and why: `Totality.ml` still rejects all recursion
-(direct or mutual) and every `while`, so a structurally descending fold
-written as recursion is refused — admitting it needs a descent proof the v1
-rule set does not have, and a checker that accepted a recursion it cannot
-prove would be worse than the rejection it replaces. The four-stage
-`tcc` → `musl` → `busybox` → `hello` build inside the hermetic runner is
-likewise not run here. Nothing above reports either as delivered.
+Still open in 9.2: the bounded-`while` rule (see §9.10 for what is admitted
+instead) and the four-stage `tcc` → `musl` → `busybox` → `hello` build
+inside the hermetic runner. Nothing above reports either as delivered.
+
+## §9.10 Task 9.2 — structurally descending self-recursion (2026-11-29)
+
+`Totality.ml` no longer rejects *every* self-call. A direct self-call is
+admitted when it is **structurally descending**: for every parameter position
+k the argument is either parameter k itself, or a `case`/`destructure`
+binding whose type is *equal* to parameter k's type (the inductive
+occurrence), and at least one position is a strict subterm. The argument
+vector then decreases componentwise in the subterm order with one strict
+decrease, and a value is a finite tree, so a chain of such calls cannot be
+infinite. Everything else keeps the old answer: mutual recursion, a method
+self-call (the dispatch slot is implicit, so an argument vector is not the
+parameter vector), and any call that passes a constructor, a call result, a
+record field, a cast, or an unchanged parameter where descent is needed.
+
+The subtlety worth recording is the shape the typed AST actually has. The
+parser rewrites `case xs of` as `let _t = xs; case _t of` (and an `if`
+condition the same way), so the scrutinee is a `TTemporary`, never the
+`TParamVar`. The checker therefore threads an environment through statements:
+`TLetTmp`/`TAssignTmp` bind a temporary to whatever its initialiser was,
+assignments (`TAssignTmp`, `TAssignVar`, `TInitialAssign`) replace that fact,
+a declaration (`TLet`, `TBorrow`, a `for` index) shadows it, and at every join
+(`if`, each `case` branch, a loop or borrow body) only facts both sides agree
+on survive. Without that last rule a branch could overwrite the subterm and
+the check would accept a growing call: the negative control below exists for
+exactly that, and it fails one test when the join is replaced by "keep the
+incoming environment". Types are compared structurally through their sexp
+form, not by printed name, so two instantiations cannot pass for each other.
+
+Measured 2026-11-29: `test/TotalityTest.ml` **20 tests** (from 10: the
+parser spill accepted, an unchanged parameter in a second position accepted,
+the same parameter rejected, a constructor argument rejected, second-position
+growth rejected, a shadowing declaration rejected, a branch reassignment
+rejected, a branch without assignment accepted, a method self-call rejected);
+the mutation control above fails exactly `branch reassignment drops the
+descent fact`; `dune runtest --force` **343 tests in 34 suites**. On a real
+module — `union IntList: Free { case Nil; case Cons(value: Bool, rest:
+IntList) }` with
+`any(xs) = case xs of Cons(value, rest) -> if value then true else any(rest)`
+— `austral compile … --pkg-totality=true --target-type=c` exits 0 and emits
+the C, while the same module with `any(xs)` in that position is rejected with
+`recursive call to `any` is not structurally descending: no argument is a
+case-bound subterm of its own parameter`; the stdlib
+`Derivation`/`Stdenv`/`Bootstrap` modules still compile and export their four
+derivations. `while` is still rejected outright: no upper-bound proof exists
+yet, and the descent rule does not pretend to supply one.
 
 ## §9.2 Sprint 6 execution record (2026-11-27)
 

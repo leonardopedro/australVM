@@ -20,13 +20,16 @@
       bound proof, so it rejects every `while`. `for` loops are allowed:
       they are bounded by construction.
 
-   2. No recursion *within the module*: direct or mutual call cycles
-      through module-level functions and instance methods are rejected by
-      cycle detection over the intra-module call graph. Cross-module
-      recursion is impossible (Austral's module import graph is acyclic,
-      so a function can only call functions in already-compiled modules or
-      in its own module), which makes intra-module acyclicity sufficient
-      for whole-program termination of the pure computation.
+   2. No recursion *within the module*, with one exception: a function's
+      direct self-call is admitted when it is *structurally descending*
+      (see the rule 2 section below). Mutual recursion, a method
+      self-call, and every self-call that grows or keeps an argument are
+      rejected by cycle detection over the intra-module call graph.
+      Cross-module recursion is impossible (Austral's module import graph
+      is acyclic, so a function can only call functions in
+      already-compiled modules or in its own module), which makes
+      intra-module acyclicity sufficient for whole-program termination of
+      the pure computation.
 
    3. No unmediated side effects or unprovable control flow: foreign
       function declarations and their import/export pragmas, the
@@ -178,6 +181,283 @@ let rec stmt_edges (module_name: module_name) (s: tstmt): node list =
   | TAssignTmp (_, e) ->
      expr_edges module_name e
 
+(* ── rule 2: structural descent ───────────────────────────────────────
+
+   A direct self-call is admitted only when it is structurally
+   descending: for every parameter position k, the argument at k is
+   either that parameter itself or a case-bound field of it, and at least
+   one position is a strict subterm. A value is a finite tree, so such a
+   call hands the next invocation a strictly smaller tuple in the
+   componentwise-subterm order, and a chain of them cannot be infinite.
+
+   Two things make the check conservative rather than merely clever:
+
+   * the only evidence of "smaller" is a `case`/`destructure` binding
+     whose type is *equal* to the parameter's type at that position — the
+     inductive occurrence — bound to an immutable slot, so a later
+     assignment cannot make the value bigger again;
+   * every other expression (a call result, a constructor, a field of a
+     record, a cast) is not a subterm, so a self-call that passes one is
+     rejected even if it might descend.
+
+   A parameter that is passed unchanged is only `≤`; a call whose
+   arguments are all `≤` and none `<` is rejected, and so is a call that
+   passes a subterm at one position while growing another. Instance
+   methods are not admitted: their dispatch slot is implicit, so the
+   position of the argument vector is not the parameter vector. *)
+
+type descent_origin =
+  | OriginParam (* the parameter at this position, unchanged *)
+  | OriginSubterm (* a case-bound field strictly below it *)
+
+type descent_env = (string * (int * descent_origin) option) list
+
+let descent_lookup_name (env: descent_env) (key: string): (int * descent_origin) option =
+  match List.assoc_opt key env with
+  | Some fact -> fact
+  | None -> None
+
+let descent_lookup (env: descent_env) (name: identifier): (int * descent_origin) option =
+  descent_lookup_name env (ident_string name)
+
+(* Types are compared structurally through their sexp form: the same
+   printed name can be a different instantiation, and a false "equal"
+   here would accept a descent that does not happen. *)
+let same_type (a: Type.ty) (b: Type.ty): bool =
+  Type.sexp_of_ty a = Type.sexp_of_ty b
+
+type descent_ctx =
+  { dc_module: module_name;
+    dc_self: decl_id;
+    dc_name: string;
+    dc_params: (int * string * Type.ty) list }
+
+let param_type (ctx: descent_ctx) (i: int): Type.ty option =
+  match List.find_opt (fun (j, _, _) -> j = i) ctx.dc_params with
+  | Some (_, _, ty) -> Some ty
+  | None -> None
+
+let param_name (ctx: descent_ctx) (i: int): string =
+  match List.find_opt (fun (j, _, _) -> j = i) ctx.dc_params with
+  | Some (_, name, _) -> name
+  | None -> "#" ^ string_of_int i
+
+let param_index (ctx: descent_ctx) (name: identifier): int option =
+  match List.find_opt (fun (_, n, _) -> n = ident_string name) ctx.dc_params with
+  | Some (i, _, _) -> Some i
+  | None -> None
+
+(* What a value expression is known to be, in the current scope: the
+   parameter at position i, or a strict subterm of it. Parameters are
+   `TParamVar`; a local/temporary is whatever its nearest binding said
+   (`None` after a shadowing declaration, so a fact never leaks past a
+   name that now means something else). *)
+let expr_origin (ctx: descent_ctx) (env: descent_env) (e: texpr)
+  : (int * descent_origin) option =
+  match e with
+  | TParamVar (name, _) ->
+     (match param_index ctx name with
+      | Some i -> Some (i, OriginParam)
+      | None -> None)
+  | TLocalVar (name, _)
+  | TTemporary (name, _) ->
+     descent_lookup env name
+  | _ ->
+     None
+
+(* The visible facts of an environment: nearest binding per name, with
+   shadowed names (`None`) removed. *)
+let env_facts (env: descent_env): (string * (int * descent_origin)) list =
+  let seen: (string, unit) Hashtbl.t = Hashtbl.create 16 in
+  List.filter_map
+    (fun (name, fact) ->
+      if Hashtbl.mem seen name then
+        None
+      else begin
+        Hashtbl.add seen name ();
+        match fact with
+        | Some f -> Some (name, f)
+        | None -> None
+      end)
+    env
+
+(* Facts that hold after two paths agree: a fact survives only when both
+   environments still assert exactly it. Used wherever control flow joins
+   (`if`, `case`, the body of a loop or borrow) so a branch that assigns a
+   temporary cannot leave a stale "this is a subterm" fact behind. *)
+let env_join (a: descent_env) (b: descent_env): descent_env =
+  List.filter_map
+    (fun (name, fact) ->
+      if descent_lookup_name b name = Some fact then Some (name, Some fact) else None)
+    (env_facts a)
+
+let descent_failure (ctx: descent_ctx) (detail: string): 'a =
+  violation ctx.dc_module "rule 2"
+    ("recursive call to `" ^ ctx.dc_name ^ "` is not structurally descending: "
+     ^ detail
+     ^ " — a self-call is admitted only when every argument is the parameter at its position or a case-bound subterm of it, and at least one is a strict subterm")
+
+(* Rule 2 over one function body: walk every expression, reject any
+   construct the walkers did not learn about above, and check each direct
+   self-call. `stmt_edges` has already rejected `while`, `@embed` and the
+   unprovable targets, so those arms are unreachable here and kept only to
+   make the match total. *)
+let check_self_recursion (ctx: descent_ctx) (body: tstmt): unit =
+  let rec expr (env: descent_env) (e: texpr): unit =
+    match e with
+    | TNilConstant
+    | TBoolConstant _
+    | TIntConstant _
+    | TFloatConstant _
+    | TStringConstant _
+    | TConstVar _
+    | TParamVar _
+    | TLocalVar _
+    | TFunVar _
+    | TTemporary _
+    | TSizeOf _ ->
+       ()
+    | TFuncall (id, _, args, _, _) ->
+       if id = ctx.dc_self then call env args;
+       List.iter (expr env) args
+    | TMethodCall (_, _, _, args, _, _) ->
+       List.iter (expr env) args
+    | TVarMethodCall { args; _ } ->
+       List.iter (expr env) args
+    | TFptrCall (_, args, _) ->
+       List.iter (expr env) args
+    | TCast (e, _)
+    | TDeref e
+    | TSlotAccessor (e, _, _)
+    | TPointerSlotAccessor (e, _, _)
+    | TNegation e ->
+       expr env e
+    | TComparison (_, lhs, rhs)
+    | TConjunction (lhs, rhs)
+    | TDisjunction (lhs, rhs)
+    | TArrayIndex (lhs, rhs, _)
+    | TSpanIndex (lhs, rhs, _) ->
+       expr env lhs;
+       expr env rhs
+    | TIfExpression (c, t, f) ->
+       expr env c;
+       expr env t;
+       expr env f
+    | TRecordConstructor (_, fields)
+    | TUnionConstructor (_, _, fields) ->
+       List.iter (fun (_, v) -> expr env v) fields
+    | TEmbed _ ->
+       ()
+  and call (env: descent_env) (args: texpr list): unit =
+    let expected = List.length ctx.dc_params in
+    if List.length args <> expected then
+      descent_failure ctx
+        (Printf.sprintf "it passes %d argument(s) to a function with %d parameter(s)"
+           (List.length args) expected)
+    else begin
+      let strict = ref false in
+      List.iteri
+        (fun k arg ->
+          match expr_origin ctx env arg with
+          | Some (j, OriginParam) when j = k -> ()
+          | Some (j, OriginSubterm) when j = k -> strict := true
+          | _ ->
+             descent_failure ctx
+               (Printf.sprintf
+                  "argument %d is not parameter `%s` itself or a case-bound subterm of it (parameter %d)"
+                  (k + 1) (param_name ctx k) (k + 1)))
+        args;
+      if not !strict then
+        descent_failure ctx
+          "no argument is a case-bound subterm of its own parameter, so the call can repeat unchanged"
+    end
+  and bindings_env
+        (env: descent_env) (scrutinee: (int * descent_origin) option)
+        (bindings: typed_binding list): descent_env =
+    (* A `case` field is a strict subterm when its type is the inductive
+       occurrence of the parameter the scrutinee belongs to. Every binding
+       shadows its own names with `None`, so an outer fact cannot survive a
+       name that now means a different value. *)
+    let env' =
+      List.fold_left
+        (fun acc (TypedBinding { name; ty; rename }) ->
+          let fact =
+            match scrutinee with
+            | Some (i, _) ->
+               (match param_type ctx i with
+                | Some pty when same_type ty pty -> Some (i, OriginSubterm)
+                | _ -> None)
+            | None -> None
+          in
+          (ident_string rename, fact) :: (ident_string name, None) :: acc)
+        env bindings
+    in
+    env'
+  (* The statement walk *threads* the environment, because the parser
+     spills a case scrutinee (and an `if` condition) into a temporary:
+     `case xs of` becomes `TBlock (TLetTmp (_t, xs), TCase (_t, ...))`. A
+     temporary bound to a parameter or a subterm carries the fact; an
+     assignment replaces it, and a fresh declaration shadows it. *)
+  and stmt (env: descent_env) (s: tstmt): descent_env =
+    match s with
+    | TSkip _ ->
+       env
+    | TLet (_, _, name, _, body) ->
+       (* A declaration, not an initialiser: from here the name is a new
+          (uninitialised) variable, never an inherited subterm. *)
+       ignore (stmt ((ident_string name, None) :: env) body);
+       env
+    | TDestructure (_, _, bindings, e, body) ->
+       expr env e;
+       let branch = bindings_env env (expr_origin ctx env e) bindings in
+       env_join env (stmt branch body)
+    | TAssign (_, lhs, rhs) ->
+       expr env lhs;
+       expr env rhs;
+       env
+    | TAssignVar (_, name, e) ->
+       expr env e;
+       (* A mutable variable may now hold anything. *)
+       (ident_string (original_name name), None) :: env
+    | TInitialAssign (name, e) ->
+       expr env e;
+       (ident_string (original_name name), None) :: env
+    | TLetTmp (name, _, e) ->
+       expr env e;
+       (ident_string name, expr_origin ctx env e) :: env
+    | TAssignTmp (name, e) ->
+       expr env e;
+       (ident_string name, expr_origin ctx env e) :: env
+    | TDiscarding (_, e)
+    | TReturn (_, e) ->
+       expr env e;
+       env
+    | TIf (_, c, t, f) ->
+       expr env c;
+       env_join (stmt env t) (stmt env f)
+    | TCase (_, scrutinee, whens, _) ->
+       expr env scrutinee;
+       let origin = expr_origin ctx env scrutinee in
+       List.fold_left
+         (fun acc (TypedWhen (_, bindings, body)) ->
+           env_join acc (stmt (bindings_env env origin bindings) body))
+         env whens
+    | TWhile _ ->
+       violation ctx.dc_module "rule 1"
+         "`while` loops are rejected in package modules: v1 cannot prove an induction variable's upper bound, so no `while` is admitted (use a `for` loop, which is bounded by construction)"
+    | TFor (_, var, lo, hi, body) ->
+       expr env lo;
+       expr env hi;
+       (* The body may run zero or more times, so only facts both before and
+          after it agrees on survive. *)
+       env_join env (stmt ((ident_string var, None) :: env) body)
+    | TBorrow { rename; body; _ } ->
+       env_join env (stmt ((ident_string rename, None) :: env) body)
+    | TBlock (_, a, b) ->
+       stmt (stmt env a) b
+  in
+  ignore (stmt [] body)
+
 (* The definitions of this module: functions and instance methods, with
    human-readable names for error messages. *)
 let module_defs (decls: typed_decl list): (node * string) list =
@@ -203,11 +483,19 @@ let node_name (defs: (node * string) list) (n: node): string =
 (* Rule 2: reject any cycle in the intra-module call graph. Classic
    three-colour DFS; on a back edge the current path is reported as the
    offending cycle. External targets (functions from other modules) are
-   not nodes of this graph and are ignored. *)
-let check_acyclic (module_name: module_name) (defs: (node * string) list) (edges: (node * node list) list): unit =
+   not nodes of this graph and are ignored. A self-edge is dropped for a
+   node in `descending` — a function whose own self-calls each proved
+   structurally descending — so the check below sees only the cycles that
+   descent did not discharge. *)
+let check_acyclic
+      (module_name: module_name)
+      ~(descending: node -> bool)
+      (defs: (node * string) list)
+      (edges: (node * node list) list): unit =
   let edge_of (n: node): node list =
     match List.assoc_opt n edges with
-    | Some targets -> targets
+    | Some targets ->
+       List.filter (fun t -> not (t = n && descending n)) targets
     | None -> []
   in
   let defined (n: node): bool = List.mem_assoc n defs in
@@ -228,7 +516,7 @@ let check_acyclic (module_name: module_name) (defs: (node * string) list) (edges
       let names = String.concat " -> " (List.map (node_name defs) cycle_path) in
       violation module_name "rule 2"
         ("recursive call cycle: " ^ names
-         ^ " — recursion (direct or mutual) is rejected in package modules: v1 recognizes no structurally descending recursion")
+         ^ " — mutual recursion is rejected in package modules, and a direct self-call is admitted only when it is structurally descending (every argument is its own parameter or a case-bound subterm of it, at least one strictly smaller)")
     end
     else if Hashtbl.mem visited n then
       ()
@@ -268,9 +556,33 @@ let check_module (m: typed_module): unit =
           | _ ->
              ())
         decls;
+      (* Rule 2's one exception: a function whose direct self-calls all
+         descend keeps no self edge. Every self-call is checked here, so a
+         function with one growing call is still a violation. *)
+      let descending: (node, unit) Hashtbl.t = Hashtbl.create 16 in
+      List.iter
+        (fun decl ->
+          match decl with
+          | TFunction (id, _, name, _, params, _, body, _, _) ->
+             let params =
+               List.mapi
+                 (fun i (Type.ValueParameter (pname, pty)) ->
+                   (i, ident_string pname, pty))
+                 params
+             in
+             check_self_recursion
+               { dc_module = module_name;
+                 dc_self = id;
+                 dc_name = ident_string name;
+                 dc_params = params }
+               body;
+             Hashtbl.replace descending (function_node id) ()
+          | _ ->
+             ())
+        decls;
       (* Rules 1 and 2: build the intra-module call graph (the walks above
          rejected `while`, `@embed`, foreign calls on sight) and reject any
-         recursion. *)
+         remaining recursion. *)
       let defs = module_defs decls in
       let edges =
         List.concat_map
@@ -287,4 +599,6 @@ let check_module (m: typed_module): unit =
                [])
           decls
       in
-      check_acyclic module_name defs edges)
+      check_acyclic module_name
+        ~descending:(fun n -> Hashtbl.mem descending n)
+        defs edges)
