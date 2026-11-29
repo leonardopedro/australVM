@@ -49,7 +49,7 @@ pub use pack_repo::{
 };
 pub use legacy::{LegacyAdapter, LegacyServer};
 pub use regional::{ProxyStats, RegionalProxy, Ring};
-pub use serve::RegionalServer;
+pub use serve::{RegionalServer, ServerStats};
 pub use chunker::{chunk_payload, Chunk, ChunkerConfig};
 pub use engine::{ChunkStore, Digest, GcReport, Manifest};
 pub use hot_store::{HotStats, HotStore};

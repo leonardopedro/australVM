@@ -147,7 +147,7 @@ COMMANDS (implemented over the real subsystems):
                                of downloading whole packs
   serve --origin LOCATOR --region NAME=LOCATOR [--region NAME=LOCATOR]...
         [--listen HOST:PORT] [--legacy-listen HOST:PORT] [--ca-file PEM]
-        [--tls-cert PEM --tls-key PEM]
+        [--tls-cert PEM --tls-key PEM] [--stats-every SECS]
                                answer the pack wire protocol over h2c from a
                                consistent-hashing ring of regional caches: a
                                client's `http2://` plan and `Range` fetches
@@ -159,6 +159,9 @@ COMMANDS (implemented over the real subsystems):
                                client reaches the ring directly; both are
                                required together, and the certificate is a
                                PEM chain with its PEM private key.
+                               --stats-every SECS prints the ring's hit rate
+                               and this listener's connection count every
+                               SECS (default 30, 0 disables) on stderr.
                                --legacy-listen also answers the v1 REST
                                protocol over HTTP/1.1 on that port, so a
                                client binary from before the pack protocol
@@ -1891,9 +1894,57 @@ fn cmd_serve(_ctx: &Ctx, args: &[String]) -> Result<String, String> {
         server.scheme(),
         names.join(", ")
     );
-    if let Some(v1_listen) = flag(args, "--legacy-listen") {
-        let (v1, v1_addr) = LegacyServer::bind(v1_listen, proxy.clone()).map_err(|e| e.to_string())?;
-        eprintln!("avm-pkg: serving the v1 protocol on http://{v1_addr}");
+    // Bound before the status line is set up, so the v1 front's connections
+    // are part of the same report.
+    let v1 = match flag(args, "--legacy-listen") {
+        Some(listen) => {
+            let (server, addr) =
+                LegacyServer::bind(listen, proxy.clone()).map_err(|e| e.to_string())?;
+            eprintln!("avm-pkg: serving the v1 protocol on http://{addr}");
+            Some(server)
+        }
+        None => None,
+    };
+    // The ring's own counters plus each front's connections, so "is the cache
+    // warm and is anyone asking" is answerable without a client. The hit rate
+    // counts the ring, which both fronts read through.
+    let stats_every = match flag(args, "--stats-every") {
+        Some(value) => value
+            .parse::<u64>()
+            .map_err(|_| format!("--stats-every {value}: want whole seconds (0 disables)"))?,
+        None => 30,
+    };
+    if stats_every > 0 {
+        let ring = proxy.clone();
+        let pack = server.stats();
+        let v1_stats = v1.as_ref().map(|server| server.stats());
+        std::thread::spawn(move || loop {
+            std::thread::sleep(std::time::Duration::from_secs(stats_every));
+            let stats = ring.stats();
+            let rate = match stats.hit_rate() {
+                Some(rate) => format!("{:.1}%", rate * 100.0),
+                None => "-".to_string(),
+            };
+            let (v1_connections, v1_open) = match &v1_stats {
+                Some(stats) => (stats.accepted().to_string(), stats.open().to_string()),
+                None => ("-".to_string(), "-".to_string()),
+            };
+            eprintln!(
+                "avm-pkg: ring hits={} fallbacks={} misses={} fills={} fill_failures={} hit_rate={} pack_connections={} pack_open={} v1_connections={} v1_open={}",
+                stats.hits,
+                stats.fallbacks,
+                stats.misses,
+                stats.fills,
+                stats.fill_failures,
+                rate,
+                pack.accepted(),
+                pack.open(),
+                v1_connections,
+                v1_open
+            );
+        });
+    }
+    if let Some(v1) = v1 {
         std::thread::spawn(move || {
             if let Err(error) = block_on(v1.serve()) {
                 eprintln!("avm-pkg: v1 front stopped: {error}");
@@ -2352,6 +2403,27 @@ mod tests {
             error.contains(&missing.display().to_string()),
             "an unreadable certificate was not named: {error}"
         );
+    }
+
+    /// The stats line is periodic and needs a whole number of seconds; a typo
+    /// must not silently turn reporting off or start a busy loop.
+    #[test]
+    fn serve_refuses_a_bad_stats_interval() {
+        let ts = TempStore::new();
+        let origin = format!("fs:{}", ts._dir.path().join("origin").display());
+        let error = cmd_serve(
+            &ts.ctx,
+            &[
+                "--origin".into(),
+                origin.clone(),
+                "--region".into(),
+                format!("a={origin}"),
+                "--stats-every".into(),
+                "every-now-and-then".into(),
+            ],
+        )
+        .unwrap_err();
+        assert!(error.contains("--stats-every"), "{error}");
     }
 
     #[test]

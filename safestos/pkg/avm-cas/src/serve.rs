@@ -38,6 +38,7 @@
 use std::collections::HashMap;
 use std::net::{SocketAddr, TcpListener};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
@@ -96,6 +97,49 @@ impl Reply {
     }
 }
 
+/// What a listener counts about itself: connections accepted, and how many of
+/// them are still open.
+///
+/// The ring's own counters ([`crate::ProxyStats`]) say whether the cache is
+/// warm; these say how many clients are asking, which is the other half of
+/// "is this front doing its job". Both are monotonic counters read without
+/// locking, so a status line cannot stall the front.
+#[derive(Default)]
+pub struct ServerStats {
+    accepted: AtomicU64,
+    open: AtomicU64,
+}
+
+impl ServerStats {
+    /// Connections accepted since the listener started.
+    pub fn accepted(&self) -> u64 {
+        self.accepted.load(Ordering::Relaxed)
+    }
+
+    /// Connections still open (accepted, not yet finished).
+    pub fn open(&self) -> u64 {
+        self.open.load(Ordering::Relaxed)
+    }
+
+    /// Counts one accepted connection until the returned guard is dropped, so
+    /// both fronts (the h2 one and the v1 one) report the same way.
+    pub(crate) fn connection(self: &Arc<Self>) -> ConnectionGuard {
+        self.accepted.fetch_add(1, Ordering::Relaxed);
+        self.open.fetch_add(1, Ordering::Relaxed);
+        ConnectionGuard(self.clone())
+    }
+}
+
+/// Counts a connection out when its task ends, however it ends — a clean
+/// close, a protocol error or a failed TLS handshake all drop this guard.
+pub(crate) struct ConnectionGuard(Arc<ServerStats>);
+
+impl Drop for ConnectionGuard {
+    fn drop(&mut self) {
+        self.0.open.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 /// A listener that answers the pack wire protocol from a regional cache.
 pub struct RegionalServer {
     listener: TcpListener,
@@ -104,6 +148,8 @@ pub struct RegionalServer {
     /// The server-side rustls configuration, when this listener is the TLS
     /// front. `None` is the h2c listener: same routes, no handshake.
     tls: Option<rustls::ServerConfig>,
+    /// Connections accepted and still open, shared with whoever reports them.
+    stats: Arc<ServerStats>,
 }
 
 impl RegionalServer {
@@ -131,6 +177,7 @@ impl RegionalServer {
                 proxy,
                 locks: ObjectLocks::default(),
                 tls: None,
+                stats: Arc::new(ServerStats::default()),
             },
             local,
         ))
@@ -165,6 +212,12 @@ impl RegionalServer {
         }
     }
 
+    /// The connection counters, shared with the listener that is about to own
+    /// this server — take them before [`Self::serve`], which consumes it.
+    pub fn stats(&self) -> Arc<ServerStats> {
+        self.stats.clone()
+    }
+
     pub fn local_addr(&self) -> Result<SocketAddr, CasError> {
         Ok(self.listener.local_addr()?)
     }
@@ -183,11 +236,16 @@ impl RegionalServer {
         let acceptor = self
             .tls
             .map(|config| tokio_rustls::TlsAcceptor::from(Arc::new(config)));
+        let stats = self.stats.clone();
         loop {
             let (socket, peer) = listener.accept().await?;
             let front = front.clone();
+            // Counted at accept, not at first request: a client that fails
+            // the handshake is still a connection this front took.
+            let counted = stats.connection();
             let Some(acceptor) = acceptor.clone() else {
                 tokio::spawn(async move {
+                    let _counted = counted;
                     if let Err(error) = connection(socket, front).await {
                         eprintln!("avm serve: connection ended: {error}");
                     }
@@ -195,6 +253,7 @@ impl RegionalServer {
                 continue;
             };
             tokio::spawn(async move {
+                let _counted = counted;
                 // A cleartext client on a TLS port fails here, which is the
                 // point: the handshake is the front, and a failure to
                 // negotiate is a rejected connection rather than a request

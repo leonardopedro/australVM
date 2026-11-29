@@ -1224,9 +1224,9 @@ Graft integration without breaking standalone CI:
   range fetch, parallel range streaming over one HTTP/2 connection, the
   consistent-hashing regional cache proxy and its h2c listener (`avm-pkg
   serve`), the legacy v1 transport with its HTTP/1.1 wire front
-  (`--legacy-listen`), the adapter's shipped CLI caller (`push|pull --legacy`)
-  and TLS termination in the listener (`--tls-cert`/`--tls-key`) are shipped;
-  front authentication is not)*
+  (`--legacy-listen`), the adapter's shipped CLI caller (`push|pull --legacy`),
+  TLS termination in the listener (`--tls-cert`/`--tls-key`) and its live
+  `--stats-every` status line are shipped; front authentication is not)*
   Return minimal pack-cover URIs + byte ranges for a client's causal
   delta (`have`/`want` over ref versions); stream ranges in parallel over
   HTTP/2 and HTTP/3; add a consistent-hashing regional cache proxy
@@ -1905,8 +1905,23 @@ mismatched file is refused before a port is reported as ready, and the CLI
 refuses half a pair rather than starting on cleartext. `serve` reports the
 scheme it bound (`https://…`) from `RegionalServer::scheme()`.
 
-Measured 2026-11-29: `cargo test -p avm-cas -p avm-cli` **131 passed
-(99 + 32), 5 ignored**, 0 failed. `pack_serve.rs` gained
+**`avm-pkg serve` reports itself while it runs.** The ring already counted
+`ProxyStats` (`hits`/`fallbacks`/`misses`/`fills`/`fill_failures`, and
+`hit_rate()`), but nothing read them while serving, and no listener counted
+connections — so "is this front doing its job" needed a profiler. Both
+listeners now share a `ServerStats` (`RegionalServer::stats()`,
+`LegacyServer::stats()`): accepted connections and open ones, two relaxed
+atomic counters behind a guard that decrements on drop, so a client whose TLS
+handshake fails is counted as taken and a closed connection is not left open.
+`serve --stats-every SECS` (default 30; `0` disables) prints one stderr line per
+interval with the ring's counters, its hit rate (`-` before the first lookup)
+and each front's `connections`/`open` — the v1 pair as `-` when that front is
+not running, so a missing front reads as absent rather than as zero traffic.
+The interval is parsed as whole seconds, so a typo fails the start rather than
+silently turning reporting off.
+
+Measured 2026-11-29: `cargo test -p avm-cas -p avm-cli` **132 passed
+(99 + 33), 5 ignored**, 0 failed. `pack_serve.rs` gained
 `an_https_client_reaches_the_ring_through_the_tls_front`: a real rcgen
 self-signed certificate for `127.0.0.1`, served by `bind_tls`, and a real
 `https://` `PackRepo` — one plan, two ranges read through the ring with
@@ -1921,7 +1936,16 @@ client's first request — so `h2` is measured rather than assumed. CLI smoke
 `serving packs on https://127.0.0.1:18443`; `openssl s_client -alpn h2
 -CAfile ca.pem -verify_return_error` reported `Verification: OK`, `ALPN
 protocol: h2`; an `http2://` pull against that port failed as a transport
-error, and an `https://localhost` pull passed TLS and reached routing.
+error, and an `https://localhost` pull passed TLS and reached routing. A second
+smoke (both fronts, `--stats-every 1`, a 120,000-byte two-chunk cell already in
+the origin): the idle line read `hits=0 … hit_rate=- pack_connections=0
+pack_open=0 v1_connections=0 v1_open=0`; after two `curl --http2-prior-knowledge`
+lists and one v1 pull, it read `hits=1 fallbacks=0 misses=1 fills=1
+fill_failures=0 hit_rate=50.0% pack_connections=2 pack_open=0 v1_connections=2
+v1_open=0` — one chunk missed and filled the owner, the second was a region hit,
+and the pack left in the region the ring names. The `open` counters read 0
+because every client had closed by the time the line printed, which is what the
+counter is for.
 
 Still open in 8.3, and why: neither front **authenticates incoming requests**:
 a client may send a bearer token, but no front checks it (regions and origin

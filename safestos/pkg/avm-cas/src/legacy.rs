@@ -85,7 +85,7 @@ use crate::engine::{hex, unhex, Digest, Manifest};
 use crate::pack::{PackHash, PackWriter};
 use crate::pack_repo::PackRepo;
 use crate::regional::RegionalProxy;
-use crate::serve::{asked_hashes, Reply};
+use crate::serve::{asked_hashes, Reply, ServerStats};
 use crate::CasError;
 
 /// Chunks a v1 push may spool before they are written to a pack.
@@ -260,6 +260,9 @@ impl RemoteTransport for LegacyAdapter {
 pub struct LegacyServer {
     listener: TcpListener,
     front: Arc<LegacyFront>,
+    /// Connections accepted and still open, counted the way the h2 front
+    /// counts them so one status line can report both.
+    stats: Arc<ServerStats>,
 }
 
 struct LegacyFront {
@@ -314,9 +317,17 @@ impl LegacyServer {
                     proxy,
                     pending: Mutex::new(Pending::default()),
                 }),
+                stats: Arc::new(ServerStats::default()),
             },
             local,
         ))
+    }
+
+    /// The connection counters, shared with the caller before [`Self::serve`]
+    /// consumes the server — `avm-pkg serve` prints them with the pack
+    /// front's so both protocols are visible in one line.
+    pub fn stats(&self) -> Arc<ServerStats> {
+        self.stats.clone()
     }
 
     pub fn local_addr(&self) -> Result<SocketAddr, CasError> {
@@ -329,7 +340,9 @@ impl LegacyServer {
         loop {
             let (stream, _) = listener.accept().await?;
             let front = self.front.clone();
+            let counted = self.stats.connection();
             tokio::spawn(async move {
+                let _counted = counted;
                 let service = service_fn(move |request| {
                     let front = front.clone();
                     async move { Ok::<_, std::convert::Infallible>(front.respond(request).await) }

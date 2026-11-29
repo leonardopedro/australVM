@@ -16,7 +16,7 @@ use avm_cas::pack::{pack_file_name, PackWriter};
 use avm_cas::pack_repo::{ObjectKind, PackRepo};
 use avm_cas::regional::RegionalProxy;
 use avm_cas::remote::block_on;
-use avm_cas::RegionalServer;
+use avm_cas::{RegionalServer, ServerStats};
 
 fn pack_of(chunks: &[&[u8]]) -> Vec<u8> {
     let mut writer = PackWriter::new();
@@ -72,9 +72,11 @@ impl Fleet {
 }
 
 /// Binds the server on a loopback port and serves it from a thread with its
-/// own runtime; returns the locator a client would use.
-fn serve(proxy: Arc<RegionalProxy>) -> String {
+/// own runtime; returns the locator a client would use and the listener's
+/// connection counters (taken before `serve` consumes the server).
+fn serve(proxy: Arc<RegionalProxy>) -> (String, Arc<ServerStats>) {
     let (server, addr) = RegionalServer::bind("127.0.0.1:0", proxy).unwrap();
+    let stats = server.stats();
     std::thread::spawn(move || {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -82,7 +84,7 @@ fn serve(proxy: Arc<RegionalProxy>) -> String {
             .unwrap();
         let _ = runtime.block_on(server.serve());
     });
-    format!("http2://{addr}")
+    (format!("http2://{addr}"), stats)
 }
 
 /// Binds the TLS front on a loopback port, serves it from a thread with its
@@ -187,7 +189,8 @@ fn a_client_plans_and_fetches_through_the_served_ring() {
     let id = block_on(repo(&fleet.origin).put_pack(&pack)).unwrap();
 
     let proxy = Arc::new(fleet.proxy());
-    let client = PackRepo::open(&serve(proxy.clone())).unwrap();
+    let (locator, connections) = serve(proxy.clone());
+    let client = PackRepo::open(&locator).unwrap();
     let hashes = [hash(&a), hash(&b)];
 
     // The plan is the origin's (only it knows every object), spelled in the
@@ -239,12 +242,18 @@ fn a_client_plans_and_fetches_through_the_served_ring() {
     let stats = proxy.stats();
     assert_eq!((stats.hits, stats.misses, stats.fills), (3, 1, 1), "{stats:?}");
     assert_eq!(stats.hit_rate(), Some(0.75), "three region answers of four");
+
+    // One client, one HTTP/2 connection: the listener reports what it took,
+    // which is what `avm-pkg serve --stats-every` prints.
+    assert_eq!(connections.accepted(), 1, "one client opened one connection");
+    assert!(connections.open() <= 1, "open {} > accepted 1", connections.open());
 }
 
 #[test]
 fn a_write_to_the_read_front_is_refused() {
     let fleet = Fleet::new();
-    let client = PackRepo::open(&serve(Arc::new(fleet.proxy()))).unwrap();
+    let (locator, _) = serve(Arc::new(fleet.proxy()));
+    let client = PackRepo::open(&locator).unwrap();
     let pack = pack_of(&[b"alpha".as_slice()]);
     let error = block_on(client.put_pack(&pack)).unwrap_err();
     assert!(
@@ -265,7 +274,8 @@ fn a_range_past_the_end_is_416_and_an_absent_object_is_404() {
     let fleet = Fleet::new();
     let pack = pack_of(&[b"alpha".as_slice()]);
     let id = block_on(repo(&fleet.origin).put_pack(&pack)).unwrap();
-    let client = PackRepo::open(&serve(Arc::new(fleet.proxy()))).unwrap();
+    let (locator, _) = serve(Arc::new(fleet.proxy()));
+    let client = PackRepo::open(&locator).unwrap();
 
     let uri = format!("packs/{}", pack_file_name(&id));
     let span = ChunkSpan {
