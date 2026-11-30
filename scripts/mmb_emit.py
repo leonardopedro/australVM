@@ -934,11 +934,14 @@ class Signature:
 
     # ── cost model for the partitioner ───────────────────────────────────
     def _cost(self, e, memo: dict | None = None) -> int:
-        """Store bytes an emission of `e` can allocate, assuming no sharing.
+        """Store bytes an emission of `e` allocates.
 
-        An upper bound on purpose: the partitioner only has to be safe, and the
-        emitter reports the exact number it reaches (`--artifact` prints the
-        largest statement).
+        `Stream.emit` builds a node once and refers to it every time after
+        that (a `SAVE` followed by `REF`s), so the store pays one `store_term`
+        per *distinct* node however often it is mentioned. Distinctness is
+        structural, not identity: the stream's own share table (`Stream.slots`)
+        is keyed by the expression itself, so two equal-but-separately-built
+        trees are one node there and have to be one node here.
         """
         if e[0] != "term":
             return 0
@@ -990,9 +993,12 @@ class Signature:
         local theorem costs its parent — its arguments, its target, and the
         applications of its own hypotheses.
         """
-        own = sum(self._cost(a) for a in n.args) + self._cost(n.derived)
+        own_memo: dict = {}
+        own = (sum(self._cost(a, own_memo) for a in n.args)
+               + self._cost(n.derived, own_memo))
         if n.want != n.derived:
-            own += self._cost(n.want) + self._conv_cost(n.want, n.derived)
+            own += (self._cost(n.want, own_memo)
+                    + self._conv_cost(n.want, n.derived, own_memo))
         laid = [(kid,) + self._layout(kid, budget, cuts) for kid in n.kids]
         total, n.cut_kids = own, []
         for kid, kbody, _kfrag, kapp in laid:
@@ -1002,7 +1008,8 @@ class Signature:
                 total += kapp
                 n.cut_kids.append(kid)
                 cuts.add(kid)
-        prologue = sum(self._cost(kid.want) for kid in n.cut_kids)
+        prologue_memo: dict = {}
+        prologue = sum(self._cost(kid.want, prologue_memo) for kid in n.cut_kids)
         n_frag = total + prologue
         n_app = (sum(self._cost(a) for a in n.args) + self._cost(n.want)
                  + sum(kid_app for kid, _b, _f, kid_app in laid
@@ -1064,6 +1071,7 @@ class Signature:
         # ── the instantiation problem ──────────────────────────────────────
         subst: dict[int, tuple] = {}      # metavariable → expression
         origin: dict[int, str] = {}       # metavariable → where it was fixed
+        resolved: dict[int, tuple] = {}   # id(expression) → (expression, value)
 
         def deref(e):
             while e[0] == "meta":
@@ -1074,10 +1082,31 @@ class Signature:
             return e
 
         def resolve(e):
-            e = deref(e)
-            if e[0] == "term":
-                return ("term", e[1], tuple(resolve(a) for a in e[2]))
-            return e
+            """An expression over the current substitution, DAG and all.
+
+            The substitution is a DAG: one subterm is reached from many
+            metavariables. Rebuilding it per path turns that DAG into a tree,
+            and a tree of a shared DAG is exponential — on `CtxOkP.extend`
+            this pass alone went from 335 MB to 15 GB against a 30 GB machine,
+            while unification itself never passed 335 MB. One entry per
+            *distinct* input node keeps the sharing, which is what the emitted
+            stream wants anyway: `Stream.emit` saves a node that occurs twice
+            and refers to it after that.
+
+            The entry holds its own key's input, so the id of a memoised node
+            cannot be reused by a later tuple while the entry lives.
+            """
+            key = id(e)
+            hit = resolved.get(key)
+            if hit is not None:
+                return hit[1]
+            d = deref(e)
+            if d[0] == "term":
+                out = ("term", d[1], tuple(resolve(a) for a in d[2]))
+            else:
+                out = d
+            resolved[key] = (e, out)
+            return out
 
         def inst(pattern, mvars):
             if pattern[0] == "var":
@@ -1486,8 +1515,16 @@ def artifact(dirpath: Path, dry_run: bool = False,
           f"({len(thms)} proof stream(s), {nlocal} local theorem(s))")
     if sig.stores:
         name, size = max(sig.stores.items(), key=lambda kv: kv[1])
-        budget = f" of {chunk_bytes} B budget" if chunk_bytes else ""
-        print(f"store: largest statement {size} B ({name}){budget}")
+        if not chunk_bytes:
+            print(f"store: largest statement {size} B ({name})")
+        elif size <= chunk_bytes:
+            print(f"store: largest statement {size} B ({name}) of {chunk_bytes} B budget")
+        else:
+            # A node's own arguments and conclusion are one statement however
+            # the proof is cut, so the budget is a floor as well as a ceiling.
+            print(f"store: largest statement {size} B ({name}) is OVER the "
+                  f"{chunk_bytes} B budget: one rule application's own "
+                  "arguments and conclusion cannot be cut further")
     rc, log = run_mm0_c(mmb, mm0)
     if rc == 0:
         print("mm0-c: accepted the artifact")
@@ -1655,6 +1692,9 @@ def theory_signature() -> Signature:
     return Signature(decls)
 
 
+RECURSION_LIMIT = 400_000
+
+
 def run_mm0_c(mmb: Path, mm0: Path) -> tuple[int, str]:
     exe = Path.home() / ".local" / "bin" / "mm0-c"
     cmd = [str(exe) if exe.exists() else "mm0-c", str(mmb)]
@@ -1700,6 +1740,11 @@ def main() -> int:
     ap.add_argument("--selftest", action="store_true",
                     help="emit and verify the theory prefix in a temp dir")
     args = ap.parse_args()
+    # A statement nests as deep as the proof that builds it: `EnvModelM.renameCore`
+    # reaches past the default 1,000 and stopped the parse with `RecursionError`.
+    # From CPython 3.11 a Python-to-Python call no longer consumes C stack, so the
+    # limit is a depth budget and not a stack-size one.
+    sys.setrecursionlimit(RECURSION_LIMIT)
     if args.prefix:
         return prefix(Path(args.prefix))
     if args.artifact:

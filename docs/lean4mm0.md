@@ -6930,29 +6930,57 @@ single term. `--selftest` carries the small-scale controls: a chunked artifact m
 emit at least one local theorem, must refuse a corrupted byte in *each* local theorem's stream, and
 must leave every statement smaller than the single-statement build.
 
-The other two 4c rows have now been measured, and they part company with this one. Their `.mm1`
-files do not exist locally — the memo keeps statements, not proofs — so the sweep had to make them:
-`lean-proof-scan capstone.ndjson ConLeche.Model … --only=<both names> --keep-proofs --no-memo`
-closed both in **126.2 s** (`extend` 18,602 rules / 2,868 assumptions, `kit._proof_1` 65,334 /
-12,042), and `mm0-c` accepted the `.mmb` that sweep compiled for each — 1,825,952 B and
-10,140,336 B, both well inside 2²⁷, so 4c is reached for all three rows.
+The other two 4c rows are now measured as well, and all three go through this emitter:
 
-What is *not* reached is this emitter's share of it. `mmb_emit.py --artifact … --chunk-store-bytes
-100000000` on `CtxOkP.extend` had no artifact after 13 minutes and 24 GB RSS (the machine has 30 GB),
-against 2:43 / 3.75 GB for the larger `.mm1` of `declQuotPB_at`. The sampled stack sits in
-`_plan_proof` → `unify` → `unfold` → `_inst`, i.e. still in unification, not in emission. Memoising
-`unfold` by expression cut the growth in the first minutes about tenfold (2.5 GB at 2:02 instead of
-25 GB at 7:01) but the same wall arrived by 13:07, and on `declQuotPB_at` the memo was byte-identical
-and exactly as fast (2:43, 3.75 GB) — so repeated unfolding is a symptom, not the cause. The cause is
-architectural: `_plan_proof` resolves one statement per rule and keeps it, so the plan costs
-Σ|statement| over 18,602 rules, which `declQuotPB_at`'s shallow-but-numerous strictures do not pay
-but `extend`'s deep ones do. Cutting a row into local theorems therefore still needs a streaming
-partitioner — count in a pass, cut, then re-emit — before it can be applied to a row of that shape.
-The memo was measured, and then dropped rather than kept unbounded.
+| row | rules | `.mmb` | largest statement | local theorems | wall | peak RSS | verdict at 2²⁷ |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| `declQuotPB_at` | 10,570 | 32,441,376 B | 128,676 B | 0 | 2:44 | 3.70 GB | exit 0 |
+| `CtxOkP.extend` | 18,602 | 43,365,752 B | **85,032 B** | 88 | 6:35 | **1.12 GB** | exit 0 |
+| `TgtNodePres.kit._proof_1` | 65,334 | 68,992,840 B | 327,156 B | 897 | 24:35 | 6.54 GB | exit 0 |
 
-`--chunk-store-bytes` is also not wired into `scripts/lean-proof-scan`, which still calls `mm0-rs
-compile`: the artifact measurements above are separate `mmb_emit.py` runs on the directories the
-sweep leaves behind.
+All three are `mmb_emit.py --artifact <dir> --chunk-store-bytes 100000000` on the `.mm0`/`.mm1` pair
+the sweep leaves behind, and `mm0-c` accepts each artifact. For the record, `mm0-rs compile` also
+accepts all three (126.2 s for the two that had no local `.mm1`, producing 1,825,952 B and
+10,140,336 B) — the direct path is bigger in bytes and smaller in memory, and it is the one that
+reports the store.
+
+**The 24 GB was a tree, not a plan.** The earlier note here blamed the plan's retention of one
+statement per rule ("Σ|statement|"), on the strength of a stack sample. Instrumenting the phases
+disproved it: on `CtxOkP.extend` (46,997 rules) the unification phase — the one the sample caught —
+never passes **335 MB**, and it is not slow (≈2.5 min for 132,244 metavariables). The pass that grew
+was the one right after it: `resolve()`, which rebuilds each rule's arguments and conclusion over
+the solved substitution. That substitution is a *DAG* — one subterm is reached from many
+metavariables — and `resolve` rebuilt it per path, so 335 MB of shared structure became a 15 GB tree
+in two minutes. One memo keyed by `id()` of the input node keeps the DAG, and the same pass now ends
+at **966 MB**, the whole plan at ≈1.0 GB. The memo holds each key's input so an id cannot be reused
+while its entry lives; it is what makes the three rows above possible at all.
+
+Two smaller things came out of the same measurements. `_cost`, the partitioner's model, now says
+plainly what `Stream.emit` allocates: one `store_term` per *distinct* expression, because a node
+that occurs twice is saved once and referred to after that (the stream's own share table is keyed
+by the expression, so distinctness is structural). And the budget is a floor as well as a ceiling: a
+single rule application's own arguments and conclusion are one statement and cannot be cut, so
+`declBasisPB_emptyK` emits a 210,380 B statement under a 60,000 B budget and the report now says
+`OVER` instead of implying it fit.
+
+**Rung 4d is not reached.** `EnvModelM.renameCore` first stopped the parse with `RecursionError` at
+the default limit of 1,000 — a statement nests as deep as the proof that builds it — so the CLI now
+runs at 400,000 (from CPython 3.11 a Python-to-Python call no longer consumes C stack, so this is a
+depth budget). Past the parse, the row is twenty times `CtxOkP.extend` and the plan does not scale
+to it: `build` (parsing the 251 MB `.mm1` beside the 243 MB `.mm0`) settles at **4.6 GB**, unification
+ends at **5.8 GB** with **2,727,667** metavariables against `extend`'s 132,244, and the resolve pass
+was at **24 GB after 9.5 minutes** with no artifact. It was stopped there rather than let it reach
+the 30 GB the machine has: what is affordable at 47,000 rule applications is not affordable at
+2.7 million arguments, and no artifact means no verdict. That is the case the DAG memo does not
+cover — it removes *copies* of a shared statement, not the statements themselves — so 4d needs the
+plan to resolve a statement when it is used instead of holding one per rule, trading its memory for
+a second resolution pass.
+
+`--chunk-store-bytes=N` is now wired into `scripts/lean-proof-scan`: it compiles the row with
+`mmb_emit.py --artifact … --chunk-store-bytes N` instead of `mm0-rs compile`, bounds the emitter on
+its own budget (`SCAN_MMB_TIMEOUT`, `SCAN_MMB_MEM_GB`) and still takes the verdict from `mm0-c`.
+Measured on `declBasisPB_emptyK` (8,447 rules): 218.1 s, 9,870 local theorems at a 60,000 B budget,
+26,679,440 B `.mmb`, `pass ✓`, and re-emitting the same directory reproduces the same 26,679,440 B.
 
 Rungs 4d–4f are not started. The `scripts/verify-invariants` run and the full 3,975-row closure
 count are therefore not yet re-measured; the last recorded closure count remains **3,871 / 3,975**

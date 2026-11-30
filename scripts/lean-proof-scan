@@ -33,9 +33,15 @@ verdict: every `full.mm0`/`full.mm1` pair under DIR is re-checked by both
 checkers, and the ones that still close are registered. The proofs are then
 their own evidence only once, so they are discarded like a fresh sweep's.
 
+`--chunk-store-bytes=N` compiles with `scripts/mmb_emit.py` instead of `mm0-rs`:
+the binary is synthesised from the `.mm1` directly (§14.8), and a proof that does
+not fit one `mm0-c` statement is shared and cut into local theorems until every
+statement is under N bytes of store. `mm0-c` still supplies the verdict.
+
 Usage: lean-proof-scan <export.ndjson> <module-prefix> <work-dir> [--defer-subst]
        [--memo=DIR | --no-memo] [--keep-proofs] [--adopt=DIR]
        [--audit-statements] [--rekey] [--no-compact] [--subprocess-emit]
+       [--chunk-store-bytes=N]
 
 Exit status is 0 when the scan itself ran (whatever it found), 1 when nothing
 in scope could be verified.
@@ -253,6 +259,14 @@ MM0_C_TIMEOUT = int(os.environ.get("SCAN_MM0_C_TIMEOUT", "900"))
 # unreachable by name no matter where it is installed; a rebuild that the sweep
 # silently does not use is worse than no rebuild at all.
 MM0_C = os.environ.get("SCAN_MM0_C", "mm0-c")
+# The direct binary path (`--chunk-store-bytes`, §14.8) replaces `mm0-rs
+# compile` with `mmb_emit.py`, and it has its own cost curve: a 47 000-node proof
+# of `CtxOkP.extend` synthesises in 395 s at 1.1 GiB where `mm0-rs` needs 819 s
+# and 13 GiB for a neighbouring row. Separate, overridable budgets for the same
+# reason every other bound here is overridable.
+MMB_EMIT = Path(__file__).with_name("mmb_emit.py")
+MMB_TIMEOUT = int(os.environ.get("SCAN_MMB_TIMEOUT", "900"))
+MMB_MEM_GB = int(os.environ.get("SCAN_MMB_MEM_GB", "12"))
 
 
 # ── the ledger of proved statements ──────────────────────────────────────────
@@ -1011,6 +1025,10 @@ def main() -> int:
     # declarations are a few dozen out of tens of thousands, so a sample drawn
     # from the export at large is a sample of Mathlib — the roots file that
     # records what the chapter itself states is the only way to aim at it.
+    # `--chunk-store-bytes=N` compiles with the direct emitter and keeps every
+    # statement under N bytes of store; off means the sweep elaborates with
+    # `mm0-rs` as it always has.
+    chunk_bytes = 0
     only: set[str] | None = None
     memo_arg: str | None = None
     adopt_arg: str | None = None
@@ -1024,6 +1042,8 @@ def main() -> int:
                     Path(a.split("=", 1)[1]).read_text().splitlines() if l.strip()}
         elif a.startswith("--adopt="):
             adopt_arg = a.split("=", 1)[1]
+        elif a.startswith("--chunk-store-bytes="):
+            chunk_bytes = int(a.split("=", 1)[1])
     if "--rekey" in sys.argv:
         # A ledger repair, not a scan: it needs the ledger and nothing else, and
         # scans the export only if a row's statement is missing from disk.
@@ -1092,6 +1112,8 @@ def main() -> int:
     print(f"export : {export_path.name}")
     print(f"scope  : {len(scope)} declarations under {prefix}")
     print(f"mode   : spine derivation{', substitution deferred' if defer else ''}")
+    if chunk_bytes:
+        print(f"binary : mmb_emit.py, {chunk_bytes} B store per statement")
     print()
 
     if work.exists():
@@ -1218,20 +1240,33 @@ def main() -> int:
         # `mm0-rs` is superlinear in proof size: a 10^5-rule term took >12
         # minutes and 13 GB without finishing. Bound it, and report the bound
         # as its own outcome rather than as a verdict on the derivation.
+        # `--chunk-store-bytes` swaps the compiler for the direct emitter, whose
+        # budgets are its own; both are bounds on the tool, not on the derivation.
+        tool = "mmb_emit" if chunk_bytes else "mm0-rs"
+        cmd = (([sys.executable, str(MMB_EMIT), "--artifact", str(out),
+                 "--chunk-store-bytes", str(chunk_bytes)])
+               if chunk_bytes
+               else ["mm0-rs", "compile", str(full1), str(out / "full.mmb")])
+        bound_s, bound_gb_ = ((MMB_TIMEOUT, MMB_MEM_GB) if chunk_bytes
+                              else (MM0_RS_TIMEOUT, MM0_RS_MEM_GB))
         try:
-            c = run(["mm0-rs", "compile", str(full1), str(out / "full.mmb")],
-                    timeout=MM0_RS_TIMEOUT, preexec_fn=cap_mem(MM0_RS_MEM_GB))
+            c = run(cmd, timeout=bound_s, preexec_fn=cap_mem(bound_gb_))
         except subprocess.TimeoutExpired:
-            record_failure(short, f"mm0-rs: over {MM0_RS_TIMEOUT} s", out)
-            print(f"  mm0-rs ⏱ {short}: over {MM0_RS_TIMEOUT} s")
+            record_failure(short, f"{tool}: over {bound_s} s", out)
+            print(f"  {tool} ⏱ {short}: over {bound_s} s")
             continue
-        if c.returncode in (-6, -9) or "memory allocation" in (c.stdout + c.stderr):
-            record_failure(short, f"mm0-rs: over {bound_gb(MM0_RS_MEM_GB)} GiB", out)
-            print(f"  mm0-rs ✗ {short}: over {bound_gb(MM0_RS_MEM_GB)} GiB")
+        if c.returncode in (-6, -9) or any(
+                s in (c.stdout + c.stderr)
+                for s in ("memory allocation", "MemoryError")):
+            record_failure(short, f"{tool}: over {bound_gb(bound_gb_)} GiB", out)
+            print(f"  {tool} ✗ {short}: over {bound_gb(bound_gb_)} GiB")
             continue
-        if c.returncode != 0 or _SORRY.search(c.stdout + c.stderr):
-            record_failure(short, "mm0-rs: " + last_meaningful(c.stdout + c.stderr), out)
-            print(f"  mm0-rs ✗ {short}: {failed[-1][1][:110]}")
+        # `mm0-rs` is also the `sorry` gate; the direct emitter has no such
+        # pass. With no binary written there is nothing for `mm0-c` to read.
+        if c.returncode != 0 or (not chunk_bytes
+                                 and _SORRY.search(c.stdout + c.stderr)):
+            record_failure(short, f"{tool}: " + last_meaningful(c.stdout + c.stderr), out)
+            print(f"  {tool} ✗ {short}: {failed[-1][1][:110]}")
             continue
         # `mm0-c`'s output is spilled to files, not captured: on rejection it
         # prints the derivation it rejected, and that is tens of megabytes in
