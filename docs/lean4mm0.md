@@ -6989,6 +6989,27 @@ It does not give 4d an artifact either: `renameCore` with the flag hit a **60-mi
 the time is the wall — 770,595 rule applications, each resolved in the layout and again in both
 emission passes.
 
+**4e and 4f are started, not finished.** The 104 rows 4f asks for are the 79 that `mm0-rs` could
+not compile inside 10 GiB and the 25 that outlasted its 240 s (see `_build/conleche/sweep-exit-report.md`);
+the sweep log yields 92 names, of which **88** are in this export's scope. The sweep is running as
+
+```
+lean-proof-scan ../con-leche/_out/capstone.ndjson ConLeche.Model _build/conleche/sweep4f \
+  --only=<the 88 names> --chunk-store-bytes=30000000 \
+  --memo=_build/conleche/model.memo --record-failures
+```
+
+and the first row shows what the list is like: `admVal_kid`'s `.mm1` is **221 MB / 64,702 lines** —
+`renameCore` scale (88,838 lines for 770,595 rules) — and the emitter cleared its 900 s budget
+(`mmb_emit ⏱ .admVal_kid: over 900 s`) at 5.6 GB. A 60,000 B budget did the same thing before it
+for the same reason: the cost of a row that size is parsing and resolving a quarter of a gigabyte
+of derivation, not the number of cuts. So the sweep below that scale will report rows, and the
+rows above it need the on-demand path that `lean-proof-scan` does not yet pass through
+(`--resolve-on-demand` is an emitter flag only), plus a per-row budget of roughly an hour. 4e's
+five rows are inside this list, and their highwater counters need their artifacts, so they are
+**not measured** here: no artifact, no verdict, and this subsection says so rather than counting
+them either way.
+
 Where that row's 18 GB above unification goes is now measured rather than guessed. `build` on the
 251 MB `.mm1` produces **770,595** rule applications at 5.0 GB; unification ends at 5.83 GB with
 2,727,667 metavariables; and the resolve pass then grows **21 MB per 1,000 rule applications**
