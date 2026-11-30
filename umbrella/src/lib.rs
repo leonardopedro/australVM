@@ -17,3 +17,4 @@ pub mod project;
 pub mod provider;
 pub mod staging;
 pub mod trust;
+pub mod worker;

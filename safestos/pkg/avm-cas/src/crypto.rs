@@ -1,4 +1,5 @@
-//! Ed25519 manifest signatures (Sprint 1, Task 1.3).
+//! Ed25519 manifest signatures (Sprint 1, Task 1.3; moved to `avm-manifest`
+//! in Sprint 7 so the CLI and the store share one verification).
 //!
 //! Every root manifest carries the builder's Ed25519 signature over its
 //! canonical *unsigned* encoding (and names the verifying key), so a
@@ -8,41 +9,27 @@
 //!
 //! Keys are raw 32-byte seeds (`SigningKey::from_bytes`); tests derive them
 //! from BLAKE3 so no RNG dependency exists anywhere in the store.
+//!
+//! The primitives and their fail-closed rules live in [`avm_manifest`]; this
+//! module keeps the store's public API and maps failures onto [`CasError`].
 
 use crate::engine::Manifest;
 use crate::CasError;
-use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use ed25519_dalek::SigningKey;
 
-/// Build a signing key from a raw 32-byte seed.
-pub fn signing_key_from_seed(seed: &[u8; 32]) -> SigningKey {
-    SigningKey::from_bytes(seed)
-}
+pub use avm_manifest::{signing_key_from_seed, verifying_key_bytes};
 
 /// Sign `manifest` in place: records the verifying key and signature over
 /// the canonical unsigned encoding (the manifest's identity digest).
 pub fn sign_manifest(manifest: &mut Manifest, key: &SigningKey) {
-    let digest = manifest.identity_digest();
-    let sig: Signature = key.sign(&digest);
-    manifest.pubkey = Some(key.verifying_key().to_bytes());
-    manifest.signature = Some(sig.to_bytes());
+    avm_manifest::sign_manifest(manifest, key);
 }
 
 /// Verify a manifest's embedded signature. Unsigned manifests, manifests
 /// whose key field is missing, and mismatched signatures all fail with a
 /// `Signature` error — fail-closed, no "unsigned is fine" path.
 pub fn verify_manifest(manifest: &Manifest) -> Result<(), CasError> {
-    let Some(pk_bytes) = manifest.pubkey else {
-        return Err(CasError::Signature("manifest carries no public key".into()));
-    };
-    let Some(sig_bytes) = manifest.signature else {
-        return Err(CasError::Signature("manifest is unsigned".into()));
-    };
-    let vk = VerifyingKey::from_bytes(&pk_bytes)
-        .map_err(|e| CasError::Signature(format!("invalid public key: {e}")))?;
-    let sig = Signature::from_bytes(&sig_bytes);
-    let digest = manifest.identity_digest();
-    vk.verify(&digest, &sig)
-        .map_err(|e| CasError::Signature(format!("signature mismatch: {e}")))
+    avm_manifest::verify_manifest(manifest).map_err(CasError::from)
 }
 
 #[cfg(test)]

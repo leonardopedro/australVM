@@ -1,0 +1,25 @@
+module body Test is
+    """
+    A package module's structurally descending fold: `total` consumes
+    `tail`, the case-bound field whose type is the parameter's type, so the
+    package totality pass accepts it. The C target cannot represent a
+    by-value recursive union, so this fixture is compile-only (the pass and
+    the emitted module are what it measures); `test/TotalityTest.ml` holds
+    the accept/reject decisions themselves.
+    """
+    union List: Free is
+        case Nil;
+        case Cons is
+            head: Int64;
+            tail: List;
+    end;
+
+    function total(xs: List): Int64 is
+        case xs of
+            when Nil do
+                return 0;
+            when Cons(head: Int64, tail: List) do
+                return head + total(tail);
+        end case;
+    end;
+end module body.

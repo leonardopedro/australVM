@@ -1,0 +1,467 @@
+#!/usr/bin/env python3
+"""umbrella-mutation-controls — U24's ten required negative mutation controls.
+
+Each control is a claim about a *detector*, not about the implementation: take
+the source that implements a safety rule, break exactly that rule, and require
+the named test to go red for that reason while the rest of its suite stays
+green. A control that only required "something failed" would pass on a tree
+that broke elsewhere, so every control also names a test that must still pass.
+
+The source is restored from the bytes read before the edit, and the restore is
+verified by sha256 — a control never leaves a mutated tree behind. The edit is
+required to apply exactly once, so an anchor that drifted is a red control, not
+a silent no-op (HAR04).
+
+Usage:
+  scripts/umbrella-mutation-controls --list
+  scripts/umbrella-mutation-controls --case MUT03 --json
+  scripts/umbrella-mutation-controls --all --json
+  scripts/umbrella-mutation-controls --restore
+
+Exit: 0 every selected control held, 1 a control failed, 2 usage error.
+A missing prerequisite (cargo, a built artifact) is reported as a `gap`, so a
+host that cannot exercise a control says so instead of claiming a pass.
+"""
+
+import argparse
+import hashlib
+import json
+import os
+import subprocess
+import sys
+import time
+import traceback
+
+ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+UMBRELLA = os.path.join(ROOT, "umbrella")
+BRIDGE = os.path.join(ROOT, "safestos", "cranelift")
+ADAPTER_RT = os.path.join(ROOT, "safestos", "adapter-rt")
+
+
+def _sha256(path):
+    with open(path, "rb") as handle:
+        return hashlib.sha256(handle.read()).hexdigest()
+
+
+def _backup_path(path):
+    return path + ".umbrella-mutation-backup"
+
+
+def _recover(path):
+    """Restore a file a killed run left mutated, from its own backup."""
+    backup = _backup_path(path)
+    if not os.path.isfile(backup):
+        return False
+    with open(backup, "rb") as handle:
+        original = handle.read()
+    with open(path, "wb") as handle:
+        handle.write(original)
+    os.unlink(backup)
+    return True
+
+
+def _cargo(cwd, args):
+    return ["cargo", "test", "--offline", "--color", "never"] + list(args), cwd
+
+
+# Each control: the matrix row it verifies, the file and exact text it breaks,
+# the command that runs the detector, and the tests that must fail / still pass.
+CONTROLS = {
+    "MUT01": {
+        "row": "Restore first-shared-library selection",
+        "cases": "BLD01/BLD02",
+        "file": os.path.join(UMBRELLA, "src", "cargo.rs"),
+        "find": "        if package_id != wanted.package_id || target != wanted.target {",
+        "replace": "        if false && (package_id != wanted.package_id || target != wanted.target) {",
+        "command": _cargo(UMBRELLA, ["--lib", "cargo::tests"]),
+        "fail": [
+            "cargo::tests::selects_the_wanted_target_and_ignores_other_shared_libraries",
+        ],
+        "pass": ["cargo::tests::refuses_a_stream_it_cannot_parse"],
+        "why": "the wanted artifact is no longer selected; the first shared library is",
+    },
+    "MUT02": {
+        "row": "Skip ABI/provider/signature comparison",
+        "cases": "ABI03, LNK02",
+        "file": os.path.join(UMBRELLA, "src", "trust.rs"),
+        "find": "pub fn verify_signatures(project: &Project, actual: &[Export]) -> Result<(), String> {",
+        "replace": (
+            "pub fn verify_signatures(project: &Project, actual: &[Export]) -> Result<(), String> {\n"
+            "    if true {\n        return Ok(());\n    }"
+        ),
+        "command": _cargo(UMBRELLA, ["--lib", "trust::tests"]),
+        "fail": ["trust::tests::a_changed_typed_signature_is_refused"],
+        "pass": ["trust::tests::a_drifted_lock_is_refused_before_anything_runs"],
+        "why": "the pinned typed signature is no longer compared with the artifact's",
+    },
+    "MUT03": {
+        "row": "Treat ownership handle as freely reusable integer",
+        "cases": "OWN04/OWN05",
+        "file": os.path.join(ADAPTER_RT, "src", "handles.rs"),
+        "find": (
+            "        match slot.generation.checked_add(1) {\n"
+            "            Some(next) => {\n"
+            "                slot.generation = next;\n"
+            "                self.free.push(handle.index);\n"
+            "            }\n"
+            "            None => self.retired += 1,\n"
+            "        }"
+        ),
+        "replace": (
+            "        slot.generation = slot.generation.wrapping_add(1);\n"
+            "        self.free.push(handle.index);"
+        ),
+        "command": _cargo(ADAPTER_RT, ["--lib", "handles::tests"]),
+        "fail": ["handles::tests::a_slot_whose_generation_would_wrap_is_retired_not_reused"],
+        "pass": ["handles::tests::a_status_word_is_checked_and_domain_edges_are_not_statuses"],
+        "why": "a retired generation is handed out again instead of the slot being retired",
+    },
+    "MUT04": {
+        "row": "Skip borrow invalidation",
+        "cases": "OWN06/OWN07",
+        "file": os.path.join(ADAPTER_RT, "src", "handles.rs"),
+        "find": (
+            "    fn refuse_if_claimed(&self, handle: Handle) -> Result<(), HandleError> {\n"
+            "        match self.claims.iter().find(|claim| claim.index == handle.index) {"
+        ),
+        "replace": (
+            "    fn refuse_if_claimed(&self, handle: Handle) -> Result<(), HandleError> {\n"
+            "        if true {\n            return Ok(());\n        }\n"
+            "        match self.claims.iter().find(|claim| claim.index == handle.index) {"
+        ),
+        "command": _cargo(ADAPTER_RT, ["--lib", "handles::tests"]),
+        "fail": ["handles::tests::a_live_borrow_blocks_mutation_and_destruction_until_released"],
+        "pass": ["handles::tests::a_status_word_is_checked_and_domain_edges_are_not_statuses"],
+        "why": "a live view no longer blocks mutation and destruction of its value",
+    },
+    "MUT05": {
+        "row": "Replace capability denial with ambient filesystem/network call",
+        "cases": "FS01/FS02/FS04, NET01",
+        "file": os.path.join(BRIDGE, "src", "capstd_mod.rs"),
+        "find": (
+            "        if relative.split('/').any(|part| part == \"..\") {\n"
+            "            return Err(FsError::Escape(format!(\n"
+            "                \"path '{relative}' escapes the capability root\"\n"
+            "            )));\n"
+            "        }"
+        ),
+        "replace": "",
+        # Debug, not `--release`: the control is about a denied path being
+        # refused, not about optimized code, and a release relink of the bridge
+        # test binary costs more than the whole rest of the lane.
+        "command": _cargo(
+            BRIDGE, ["--features", "test-stubs,capstd", "--test", "capstd_tests"]
+        ),
+        "fail": [
+            "d09::handles_are_instance_scoped_bounded_and_never_reach_a_denied_target",
+        ],
+        "pass": ["capstd_blocks_path_traversal"],
+        "why": "a `..` component is no longer refused lexically before openat",
+    },
+    "MUT06": {
+        "row": "Skip native call authorization",
+        "cases": "AUT02/AUT03",
+        "file": os.path.join(BRIDGE, "src", "cps.rs"),
+        "find": "fn check_call_permission(caller: &str, module_name: &str, callee: &str) -> Result<(), String> {\n    if callee.starts_with(\"__\") || callee.starts_with(\"au_\") || caller == callee {",
+        "replace": "fn check_call_permission(caller: &str, module_name: &str, callee: &str) -> Result<(), String> {\n    if true {\n        return Ok(());\n    }\n    if callee.starts_with(\"__\") || callee.starts_with(\"au_\") || caller == callee {",
+        # Debug for the same reason as MUT05: the JIT still runs, and the
+        # detector is the authorization decision, not the optimized code.
+        "command": _cargo(BRIDGE, ["--test", "cps_tests"]),
+        "fail": ["uk_call_denied_under_deny_all", "uk_call_denied_when_grant_missing"],
+        "pass": ["self_call_allowed_under_deny_all"],
+        "why": "a gated `uk_*` call is admitted with no grant",
+    },
+    "MUT07": {
+        "row": "Replace result status with raw i64/success",
+        "cases": "ABI01/ABI08, CLI06",
+        "file": os.path.join(ADAPTER_RT, "src", "handles.rs"),
+        "find": "            other => Err(other),",
+        "replace": "            _ => Ok(Status::Ok),",
+        "command": _cargo(ADAPTER_RT, ["--lib", "handles::tests"]),
+        "fail": ["handles::tests::a_status_word_is_checked_and_domain_edges_are_not_statuses"],
+        "pass": ["handles::tests::a_live_borrow_blocks_mutation_and_destruction_until_released"],
+        "why": "every i64 decodes as success, so a domain value can no longer be told from status",
+    },
+    "MUT08": {
+        "row": "Disable worker deadline or child cleanup",
+        "cases": "BLD07, RUN01/RUN03",
+        "file": os.path.join(UMBRELLA, "src", "process.rs"),
+        "find": "        if started.elapsed() >= limit {\n            timed_out = true;\n            kill_group(pid)?;",
+        "replace": "        if started.elapsed() >= limit {\n            timed_out = true;",
+        "command": _cargo(UMBRELLA, ["--lib", "process::tests"]),
+        "fail": ["process::tests::a_hanging_child_is_killed_at_the_deadline_and_reaped"],
+        "pass": ["process::tests::exit_codes_and_signals_are_distinct_outcomes"],
+        "why": "the deadline no longer kills the process group; the run waits out the child",
+    },
+    "MUT09": {
+        "row": "Reuse stale CPS output/cache policy verdict",
+        "cases": "CPS01/CPS02, RUN07",
+        "file": os.path.join(UMBRELLA, "src", "cache.rs"),
+        "find": "    if actual != record.cps_sha256 {",
+        "replace": "    if false && actual != record.cps_sha256 {",
+        "command": _cargo(UMBRELLA, ["--lib", "cache::tests"]),
+        "fail": ["cache::tests::a_stored_artifact_round_trips_and_a_shortened_cps_is_refused"],
+        "pass": ["cache::tests::a_missing_entry_is_a_miss_not_an_error"],
+        "why": "a cached CPS whose bytes no longer match its recorded digest is served",
+    },
+    "MUT10": {
+        "row": "Print success without executing demo operations",
+        "cases": "HAR02, FS01, NET01",
+        "file": os.path.join(ROOT, "examples", "modules", "rust_kv", "run_demo.sh"),
+        "find": "set -euo pipefail\n",
+        "replace": 'set -euo pipefail\necho "PASS: capability execution"; exit 0\n',
+        "command": (
+            [sys.executable, os.path.join(ROOT, "scripts", "test-umbrella"),
+             "--case", "HAR02", "--json"],
+            ROOT,
+        ),
+        "fail": ["claims success"],
+        "pass": [],
+        "why": "the demo prints a success claim and exits before doing any work",
+    },
+}
+
+
+class Gap(Exception):
+    pass
+
+
+class ControlFailure(Exception):
+    pass
+
+
+def _run(argv, cwd, timeout):
+    started = time.time()
+    try:
+        proc = subprocess.run(
+            argv, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            timeout=timeout, env=dict(os.environ),
+        )
+    except FileNotFoundError as error:
+        raise Gap("cannot run %r: %s" % (argv[0], error))
+    except subprocess.TimeoutExpired:
+        raise ControlFailure(
+            "`%s` did not finish within %.0fs" % (" ".join(argv), timeout)
+        )
+    return {
+        "argv": argv,
+        "returncode": proc.returncode,
+        "output": proc.stdout.decode("utf-8", "replace"),
+        "elapsed": time.time() - started,
+    }
+
+
+def _require_baseline(record, label):
+    if record["returncode"] != 0:
+        raise Gap(
+            "baseline `%s` is not green in this tree (exit %d); the control cannot "
+            "attribute a failure to the mutation\n%s"
+            % (label, record["returncode"], record["output"][-2000:])
+        )
+
+
+def _cargo_verdict(record, control):
+    out = record["output"]
+    if "test result:" not in out:
+        raise ControlFailure(
+            "mutated run produced no test result at all; a build that broke is not "
+            "evidence that a detector fired\n%s" % out[-3000:]
+        )
+    missing_fail = [
+        name for name in control["fail"] if "test %s ... FAILED" % name not in out
+    ]
+    if missing_fail:
+        raise ControlFailure(
+            "mutation did not turn these detectors red: %s\n%s"
+            % (", ".join(missing_fail), out[-3000:])
+        )
+    missing_pass = [
+        name for name in control["pass"] if "test %s ... ok" % name not in out
+    ]
+    if missing_pass:
+        raise ControlFailure(
+            "the mutation also broke tests it should leave green: %s\n%s"
+            % (", ".join(missing_pass), out[-3000:])
+        )
+    if record["returncode"] == 0:
+        raise ControlFailure(
+            "the mutated suite exited 0 although the named detector failed"
+        )
+
+
+def _harness_verdict(record, control):
+    out = record["output"]
+    if record["returncode"] == 0:
+        raise ControlFailure(
+            "the harness accepted the mutated demo (exit 0): the controls did not "
+            "catch a copied success claim\n%s" % out[-3000:]
+        )
+    # `--json` emits typed events but keeps a few human summary lines for the
+    # terminal, so only the JSON lines are events; a line that starts with `{`
+    # but does not parse is still an error, because it is a malformed event.
+    events = []
+    for line in out.splitlines():
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            events.append(json.loads(line))
+        except ValueError:
+            raise ControlFailure("the harness emitted a malformed JSON event: %r" % line)
+    failures = [
+        e for e in events
+        if e.get("event") == "case" and e.get("status") == "fail"
+    ]
+    if not failures:
+        raise ControlFailure("the harness failed without a failing case event:\n%s" % out[-3000:])
+    message = json.dumps(failures)
+    for needle in control["fail"]:
+        if needle not in message:
+            raise ControlFailure(
+                "the harness failed for another reason; %r not in %s" % (needle, message)
+            )
+    return
+
+
+def run_control(control_id, timeout=1800.0):
+    control = CONTROLS[control_id]
+    path = control["file"]
+    if not os.path.isfile(path):
+        raise Gap("%s is absent" % path)
+    if _recover(path):
+        print(
+            "%s: recovered an interrupted run from %s" % (control_id, _backup_path(path)),
+            file=sys.stderr,
+        )
+    original_bytes = open(path, "rb").read()
+    before = hashlib.sha256(original_bytes).hexdigest()
+    started = time.time()
+    detail = {"id": control_id, "row": control["row"], "cases": control["cases"]}
+
+    baseline_command = control["command"]
+    baseline = _run(baseline_command[0], baseline_command[1], timeout)
+    _require_baseline(baseline, " ".join(baseline_command[0]))
+    detail["baseline_s"] = round(baseline["elapsed"], 1)
+
+    text = original_bytes.decode("utf-8")
+    if text.count(control["find"]) != 1:
+        raise ControlFailure(
+            "mutation did not apply: anchor appears %d time(s), expected 1"
+            % text.count(control["find"])
+        )
+    mutated = text.replace(control["find"], control["replace"], 1)
+    if mutated == text:
+        raise ControlFailure("mutation did not apply: the replacement is a no-op")
+
+    # The backup is what makes an interrupted run recoverable: a signal that
+    # skips `finally` leaves the original bytes beside the file, and the next
+    # run (or `--restore`) puts them back before anything else reads the tree.
+    with open(_backup_path(path), "wb") as handle:
+        handle.write(original_bytes)
+    try:
+        with open(path, "wb") as handle:
+            handle.write(mutated.encode("utf-8"))
+        if _sha256(path) == before:
+            raise ControlFailure("mutation did not apply: the file hash is unchanged")
+        record = _run(control["command"][0], control["command"][1], timeout)
+        if control_id == "MUT10":
+            _harness_verdict(record, control)
+        else:
+            _cargo_verdict(record, control)
+        detail["mutant_s"] = round(record["elapsed"], 1)
+    finally:
+        with open(path, "wb") as handle:
+            handle.write(original_bytes)
+        if os.path.isfile(_backup_path(path)):
+            os.unlink(_backup_path(path))
+    restored = _sha256(path)
+    if restored != before:
+        raise ControlFailure(
+            "restore failed: %s is %s, expected %s" % (path, restored, before)
+        )
+    detail["file"] = os.path.relpath(path, ROOT)
+    detail["sha256"] = before
+    detail["why"] = control["why"]
+    detail["total_s"] = round(time.time() - started, 1)
+    return detail
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--list", action="store_true", help="print the control table")
+    parser.add_argument("--case", action="append", default=[], metavar="ID")
+    parser.add_argument("--all", action="store_true")
+    parser.add_argument("--json", action="store_true")
+    parser.add_argument("--timeout", type=float, default=1800.0)
+    parser.add_argument(
+        "--restore", action="store_true",
+        help="restore every file a killed run left mutated, then exit",
+    )
+    args = parser.parse_args(argv)
+
+    if args.restore:
+        recovered = 0
+        for control in CONTROLS.values():
+            if _recover(control["file"]):
+                recovered += 1
+                print("restored %s" % control["file"])
+        print("%d file(s) restored" % recovered)
+        return 0
+
+    if args.all and args.case:
+        parser.error("--all cannot be combined with --case")
+    if not args.list and not args.all and not args.case:
+        parser.error("select controls with --list, --case or --all")
+    for control_id in args.case:
+        if control_id not in CONTROLS:
+            parser.error("unknown control %r" % control_id)
+
+    if args.list:
+        for control_id in sorted(CONTROLS):
+            control = CONTROLS[control_id]
+            print("%-6s %-52s %s" % (control_id, control["row"], control["cases"]))
+        return 0
+
+    selected = sorted(CONTROLS) if args.all else args.case
+    failed = 0
+    held = 0
+    gaps = 0
+    for control_id in selected:
+        try:
+            detail = run_control(control_id, timeout=args.timeout)
+            status, message = "pass", detail["why"]
+            held += 1
+        except Gap as error:
+            status, message, detail = "gap", str(error), {"id": control_id}
+            gaps += 1
+        except ControlFailure as error:
+            status, message, detail = "fail", str(error), {"id": control_id}
+            failed += 1
+        except Exception:
+            status = "fail"
+            message = traceback.format_exc()
+            detail = {"id": control_id}
+            failed += 1
+        print(
+            "%s: %s (%.1fs)" % (control_id, status, detail.get("total_s", 0.0)),
+            file=sys.stderr,
+        )
+        if args.json:
+            event = {"event": "control", "control": control_id, "status": status,
+                     "detail": message}
+            if detail:
+                event.update({k: v for k, v in detail.items() if k != "id"})
+            print(json.dumps(event))
+        else:
+            print("%-6s %-5s %s" % (control_id, status, message))
+            if status != "pass":
+                print(message)
+        sys.stdout.flush()
+    if not args.json:
+        print("%d control(s) held, %d not covered, %d failed"
+              % (held, gaps, failed))
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

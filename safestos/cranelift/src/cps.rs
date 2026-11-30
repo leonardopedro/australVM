@@ -99,6 +99,27 @@ fn check_call_permission(caller: &str, module_name: &str, callee: &str) -> Resul
     crate::auth::check(&principal, "Call", callee)
 }
 
+/// Intrinsics that `emit_expr` / `emit_stmt_list` lower by indexing `args`
+/// directly. A body that names one with too few operands is malformed: refuse
+/// it here, before any operand is emitted, instead of panicking on the missing
+/// index (CPS05 — a malformed instruction is a bounded refusal, never a crash).
+fn check_intrinsic_arity(name: &str, arg_count: u32) -> Result<(), String> {
+    let min = match name {
+        "__slot_get" | "__ptr_slot_get" => 2,
+        "__deref" => 1,
+        "__record_new" => 1,
+        "__union_new" => 2,
+        _ => return Ok(()),
+    };
+    if (arg_count as usize) < min {
+        return Err(format!(
+            "{} needs at least {} operand(s), the call declares {}",
+            name, min, arg_count
+        ));
+    }
+    Ok(())
+}
+
 /// The external symbol an *unlowered* `@embed` call declares.
 ///
 /// The JIT cannot execute the C text of an arbitrary embed, so the call is a
@@ -348,6 +369,7 @@ fn emit_expr<M: Module>(
         0x04 => {
             let func_name = reader.read_string()?;
             let arg_count = reader.read_u32()?;
+            check_intrinsic_arity(&func_name, arg_count)?;
             let mut args = Vec::new();
             for _ in 0..arg_count {
                 args.push(emit_expr(
@@ -825,6 +847,7 @@ fn emit_stmt_list<M: Module>(
                     crate::isa::note(reader.read_u8()?); // App
                     let func_name = reader.read_string()?;
                     let arg_count = reader.read_u32()?;
+                    check_intrinsic_arity(&func_name, arg_count)?;
                     let mut args = Vec::new();
                     for _ in 0..arg_count {
                         args.push(emit_expr(

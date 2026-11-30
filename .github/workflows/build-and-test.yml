@@ -388,7 +388,7 @@ jobs:
       # the `selftest` below runs in the job that depends on it. The expected
       # annotation lines are `scripts/avm-test-census.golden`, diffed byte for
       # byte, so the text a reader will see is reviewable here.
-      - name: Run avm-pkg tests (142 passed / 6 ignored, 7 binaries, measured 2026-11-26)
+      - name: Run avm-pkg tests (199 passed / 6 ignored, measured 2026-11-28)
         working-directory: safestos/pkg
         run: |
           # `pipefail` is load-bearing: without it `tee`'s 0 would report a

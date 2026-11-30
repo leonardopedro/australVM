@@ -182,6 +182,137 @@ pub struct NetworkCapability {
     pub timeout_ms: Option<u64>,
 }
 
+/// The provider ABI a document declares: its `rs_*` grants that are not
+/// generated `<target>__adapter` wrappers, kept only when the library actually
+/// defines them. `trusted.exports` is an artifact-identity pin, not a call ABI,
+/// so it is deliberately not a source here: a trusted list may pin a symbol the
+/// module never calls, and a grant may name a bridge symbol (`rs_cap_*`) that no
+/// provider defines.
+pub fn declared_provider_abi(doc: &Project, available: &[String]) -> Vec<String> {
+    let mut declared = Vec::new();
+    for grant in &doc.grants {
+        if !grant.symbol.starts_with("rs_") || grant.symbol.ends_with("__adapter") {
+            continue;
+        }
+        if available.iter().any(|s| s == &grant.symbol) && !declared.contains(&grant.symbol) {
+            declared.push(grant.symbol.clone());
+        }
+    }
+    declared
+}
+
+/// The call authority a document states, as a per-instance engine: `grants` is
+/// the same list `provider_exports` reads and `preflight` reports, so the engine
+/// and those checks cannot describe different sets.
+pub fn auth_engine(
+    doc: &Project,
+) -> Result<austral_cranelift_bridge::auth::ManifestAuthEngine, String> {
+    let mut text = format!(
+        "[module]\nname = {:?}\n\n[grants]\nkernel = [\n",
+        doc.module.name
+    );
+    for grant in &doc.grants {
+        text.push_str(&format!("  {:?},\n", grant.symbol));
+    }
+    text.push_str("]\n");
+    austral_cranelift_bridge::auth::ManifestAuthEngine::from_toml_str(&text)
+}
+
+/// Bind the document's instance and enter its caller scope. The scope attributes
+/// every gated call to this instance, so the caller must keep it alive for as
+/// long as compiled code can call. Returns the context too, because capabilities
+/// are installed against its instance id.
+pub fn bind_instance(
+    doc: &Project,
+    policy: austral_cranelift_bridge::auth::ManifestAuthEngine,
+) -> (
+    austral_cranelift_bridge::auth::InstanceContext,
+    austral_cranelift_bridge::auth::CallerScope,
+) {
+    let user = doc.identity.as_ref().map(|identity| identity.user.clone());
+    let node = doc
+        .capabilities
+        .as_ref()
+        .and_then(|caps| caps.peers.first().cloned());
+    let context = austral_cranelift_bridge::auth::bind_instance_with_identity(
+        doc.module.name.clone(),
+        false,
+        user,
+        node,
+        policy,
+    );
+    let scope = austral_cranelift_bridge::auth::enter_caller(&context);
+    (context, scope)
+}
+
+/// Resolve and install `caps` for `instance`, returning the one-line report a
+/// run prints. Every value is validated before anything is installed, and a
+/// relative `state_dir` resolves against the document's own directory. Shared by
+/// the in-process run and the supervised worker, so both install the same set.
+pub fn install_capabilities(
+    module: &str,
+    caps: &Capabilities,
+    project_dir: &Path,
+    instance: u64,
+) -> Result<String, String> {
+    let state_dir = if caps.state_dir.is_absolute() {
+        caps.state_dir.clone()
+    } else {
+        project_dir.join(&caps.state_dir)
+    };
+    let state_rights = caps
+        .state_rights()
+        .map_err(|e| format!("cannot construct capabilities: {e}"))?;
+    let roots = caps
+        .root_grants()
+        .map_err(|e| format!("cannot construct capabilities: {e}"))?;
+    // U20: the document's network block becomes the dial policy. It is attached
+    // before installation, so the instance never exists for a moment with no
+    // policy and therefore no network authority.
+    let net_policy = caps
+        .net_policy(project_dir)
+        .map_err(|e| format!("cannot construct capabilities: {e}"))?;
+    let set = austral_cranelift_bridge::capstd_mod::caps::InstanceCaps::new_with_grants(
+        module.to_string(),
+        &state_dir,
+        caps.peers.clone(),
+        state_rights,
+        roots,
+        caps.quota_bytes,
+    )
+    .map_err(|e| format!("cannot construct capabilities: {e}"))?;
+    let set = match net_policy {
+        Some(policy) => set.with_net_policy(policy),
+        None => set,
+    };
+    austral_cranelift_bridge::capstd_mod::caps::install(instance, set);
+    let network = caps
+        .network
+        .as_ref()
+        .map(|net| {
+            format!(
+                "{} endpoint(s) over {}, {}",
+                net.endpoints.len(),
+                net.allow_ips.join(","),
+                if net.ca.is_some() {
+                    "TLS anchor granted"
+                } else {
+                    "no TLS anchor"
+                }
+            )
+        })
+        .unwrap_or_else(|| "none".to_string());
+    Ok(format!(
+        "umbrella: instance {module} at {} with state rights [{}], {} root(s), \
+         quota {:?}, peers {:?} and network {network}",
+        state_dir.display(),
+        state_rights,
+        caps.roots.len(),
+        caps.quota_bytes,
+        caps.peers
+    ))
+}
+
 impl Capabilities {
     /// The rights a handle on the state directory carries.
     pub fn state_rights(&self) -> Result<FsRights, String> {
@@ -772,6 +903,36 @@ mod tests {
 
     /// U19: the document names each root's rights and the write quota, and the
     /// parsed values are exactly what the host opens handles with.
+    /// The provider binding is the *call* ABI: granted `rs_*` symbols the
+    /// library defines. A trusted pin the document does not grant is identity
+    /// metadata, a bridge verb names no provider export, and a generated
+    /// wrapper is the adapter crate's, not the provider's.
+    #[test]
+    fn the_declared_provider_abi_is_the_granted_rs_set_the_library_defines() {
+        let document = BASE.replace(
+            "\"grants\": [{\"symbol\": \"rs_demo_checksum\"}]",
+            "\"grants\": [\n             {\"symbol\": \"rs_demo_checksum\"},\n             {\"symbol\": \"rs_demo_extra\"},\n             {\"symbol\": \"rs_cap_dir_open\"},\n             {\"symbol\": \"rs_demo_checksum__adapter\"}]"
+        );
+        let doc = parse(p(), &document).expect("document with four grants");
+        let available: Vec<String> = [
+            "rs_demo_checksum",
+            "rs_demo_extra",
+            "rs_demo_pinned_only",
+            "rs_demo_checksum__adapter",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        assert_eq!(
+            declared_provider_abi(&doc, &available),
+            vec!["rs_demo_checksum".to_string(), "rs_demo_extra".to_string()],
+            "only granted, provider-defined, non-wrapper symbols are the ABI"
+        );
+        assert!(
+            !declared_provider_abi(&doc, &available).contains(&"rs_demo_pinned_only".to_string())
+        );
+    }
+
     #[test]
     fn capability_rights_roots_and_quota_parse() {
         let doc = parse(p(), WITH_CAPS).expect("right-scoped capabilities");

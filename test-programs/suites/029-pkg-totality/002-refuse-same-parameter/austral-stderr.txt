@@ -1,0 +1,12 @@
+{
+  "module": "Test",
+  "kind": "Generic Error",
+  "text": [
+    {
+      "type": "text",
+      "content": "Package totality violation in module `Test` (rule 2): recursive call to `total` is not structurally descending: no argument is a case-bound subterm of its own parameter, so the call can repeat unchanged — a self-call is admitted only when every argument is the parameter at its position or a case-bound subterm of it, and at least one is a strict subterm"
+    }
+  ],
+  "span": null,
+  "context": null
+}

@@ -1,6 +1,14 @@
 [workspace]
 resolver = "2"
-members = ["avm-cas", "avm-eval", "avm-exec", "avm-cli", "avm-virtio", "avm-vmm"]
+members = [
+    "avm-manifest",
+    "avm-cas",
+    "avm-eval",
+    "avm-exec",
+    "avm-cli",
+    "avm-virtio",
+    "avm-vmm",
+]
 
 # PLAN_avm_pkg.md — the avm-pkg package engine core. Standalone workspace
 # (like safestos/cranelift): dependencies are pure crates from the shared
@@ -19,15 +27,58 @@ blake3 = "1.8"
 dashmap = "6"
 ed25519-dalek = "2"
 lz4_flex = "0.11"
+# Sprint 6.4 — zstd is the wire codec for remote chunk bodies (level 3),
+# and the pack codec for LSM covers (Sprint 8). Offline-cached crate.
+zstd = { version = "0.13", default-features = false }
 memmap2 = "0.9"
+# Task 9.1 — the builder→runner image handoff is an anonymous `memfd`
+# descriptor rather than a staged file. rustix's `memfd_create` is a safe
+# wrapper, so the crate's zero-`unsafe` policy holds; the crate is already in
+# the lock as a transitive dependency.
+rustix = { version = "1", features = ["fs"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tempfile = "3"
 # Sprint 5.1 — remote binary cache (reqwest + tokio, per spec §3.4/roadmap).
-# No TLS features: the acceptance tests run against a loopback REST mock,
-# and this machine has no egress; S3-over-HTTPS lands with SigV4 later.
-reqwest = { version = "0.12", default-features = false }
+# Sprint 7.3 adds the TLS and HTTP/2 features the pack repository needs for
+# `https:`/`http2:` locators; the acceptance tests still run against a
+# loopback mock, so no egress is required.
+reqwest = { version = "0.12", default-features = false, features = ["http2", "rustls-tls"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time"] }
+# Sprint 7.3 — HTTP/3 (`quic:`/`h3:`) pack repositories: the QUIC transport,
+# the h3 client, and the rustls configuration `--ca-file` extends.
+h3 = "0.0.8"
+h3-quinn = "0.0.10"
+quinn = { version = "0.11", default-features = false, features = ["rustls-ring", "runtime-tokio"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pemfile = "2"
+webpki-roots = "1"
+bytes = "1"
+futures = "0.3"
+http = "1"
+url = "2"
+# Sprint 8.3 — the legacy v1 wire front: the v1 protocol is plain HTTP/1.1
+# (that is what `Remote` and every older client speak), so the pack proxy can
+# answer it. All three crates are already in the lock as reqwest's own
+# dependencies.
+# Sprint 8.3 — TLS termination in front of the regional server: rustls does
+# the handshake, and this adapter hands `h2` the AsyncRead/AsyncWrite stream it
+# already takes. `ring` keeps one crypto provider across the crate's rustls
+# uses. Already in the lock as reqwest's own dependency.
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http-body-util = "0.1"
+# Sprint 8.1 — AWS Signature Version 4 for the `s3:` pack repository:
+# HMAC-SHA256 and SHA-256, the two primitives the signature is built from.
+hmac = "0.12"
+sha2 = "0.10"
+# Sprint 7.3 test only: a self-signed certificate so `--ca-file` and the
+# HTTPS path are exercised against a real TLS handshake, no egress.
+rcgen = "0.14"
+# Sprint 8.3 test only: an h2c server, so the planned byte-range fetch runs
+# over real HTTP/2 prior knowledge rather than an HTTP/1.1 stand-in.
+h2 = "0.4"
 # Sprint 3 — capability policy engine for the sandbox runner (spec §3.1,
 # "Cedar capability queries"); 4.12 is in the offline cache.
 cedar-policy = "4.12"

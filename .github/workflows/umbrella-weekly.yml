@@ -1,0 +1,124 @@
+# U24's toolchain runs are nightly-only and slow, so they are checked weekly
+# (and on changes to the machinery they exercise) rather than on every pull
+# request. Two jobs:
+#
+#   * `nightly-lane` runs the pinned Miri/ASan cases in `scripts/test-umbrella`
+#     with `--strict`, so an absent nightly/miri is a red job instead of a
+#     silent gap. The lane uses `--offline`, hence the prefetch step.
+#   * `fuzz` builds the libFuzzer targets under `fuzz/` and gives each one a
+#     bounded 120 s window. A crash exits non-zero and leaves the input in
+#     `fuzz/artifacts/<target>/`; this is a smoke run, not a coverage claim.
+name: Umbrella weekly deep checks
+
+on:
+  schedule:
+    - cron: "0 4 * * 1" # Mondays 04:00 UTC
+  workflow_dispatch:
+  # A change to the lane, the targets or the parsers they fuzz should be
+  # checked where it lands. The weekly run is what watches for drift in the
+  # toolchain and the parsers between such changes.
+  push:
+    paths:
+      - ".github/workflows/umbrella-weekly.yml"
+      - "scripts/test-umbrella"
+      - "fuzz/**"
+      - "umbrella/Cargo.toml"
+      - "umbrella/Cargo.lock"
+      - "umbrella/src/cargo.rs"
+      - "umbrella/src/interface.rs"
+      - "umbrella/src/worker.rs"
+      - "umbrella/tests/fuzz_*.rs"
+      - "safestos/adapter-rt/**"
+  pull_request:
+    paths:
+      - ".github/workflows/umbrella-weekly.yml"
+      - "scripts/test-umbrella"
+      - "fuzz/**"
+      - "umbrella/Cargo.toml"
+      - "umbrella/Cargo.lock"
+      - "umbrella/src/cargo.rs"
+      - "umbrella/src/interface.rs"
+      - "umbrella/src/worker.rs"
+      - "umbrella/tests/fuzz_*.rs"
+      - "safestos/adapter-rt/**"
+
+permissions:
+  contents: read
+
+jobs:
+  nightly-lane:
+    name: Miri and AddressSanitizer lane
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+
+    steps:
+      - name: checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # actions/checkout@v4
+
+      # Miri is not on the pinned stable toolchain; `rust-src` is what it
+      # interprets. Both Miri and `-Zsanitizer=address` need nightly.
+      - name: install nightly with miri
+        run: |
+          rustup toolchain install nightly --profile minimal --component miri,rust-src
+          cargo +nightly --version
+          cargo +nightly miri --version
+
+      # The bridge path-depends on the sibling `unfer` checkout (which in turn
+      # path-depends on `dynamic-arctic`). The lane builds umbrella with
+      # `--no-default-features`, but `cargo fetch` walks the full dependency
+      # graph, so the siblings are checked out exactly as `build-and-test.yml`
+      # does.
+      - name: checkout unfer and dynamic-arctic as siblings
+        run: |
+          git clone --depth 1 --branch main https://github.com/leonardopedro/unfer.git ../unfer
+          git clone --depth 1 --branch main https://github.com/leonardopedro/dynamic-arctic.git ../dynamic-arctic
+
+      # The lane runs `cargo test --locked --offline`; a cold runner has no
+      # registry, so resolve and download first. `--locked` means the
+      # committed locks are what is fetched.
+      - name: prefetch the crates the offline lane builds
+        run: |
+          cargo +nightly fetch --locked --manifest-path safestos/adapter-rt/Cargo.toml
+          cargo +nightly fetch --locked --manifest-path umbrella/Cargo.toml
+
+      - name: run the nightly lane
+        run: python3 scripts/test-umbrella --lane nightly --strict --json
+
+  fuzz:
+    name: coverage-guided fuzz targets
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # actions/checkout@v4
+
+      # umbrella takes the bridge unconditionally (the `full-bridge` feature
+      # only gates the kernel), so the bridge's sibling checkouts are needed
+      # even for the fuzz crate's `default-features = false` build.
+      - name: checkout unfer and dynamic-arctic as siblings
+        run: |
+          git clone --depth 1 --branch main https://github.com/leonardopedro/unfer.git ../unfer
+          git clone --depth 1 --branch main https://github.com/leonardopedro/dynamic-arctic.git ../dynamic-arctic
+
+      - name: install nightly
+        run: |
+          rustup toolchain install nightly --profile minimal
+          cargo +nightly --version
+
+      # cargo-fuzz supplies the sancov/libFuzzer link flags; it is not
+      # vendored, so the runner installs it once.
+      - name: install cargo-fuzz
+        run: cargo +nightly install cargo-fuzz --locked
+
+      # Each target is bounded so the weekly job has a predictable cost. The
+      # committed seed corpus is used automatically; a crash exits non-zero
+      # and leaves `crash-*` under fuzz/artifacts/<target>/.
+      - name: fuzz each boundary for two minutes
+        working-directory: fuzz
+        run: |
+          for target in cargo_stream descriptor frames; do
+            echo "::group::$target"
+            cargo +nightly fuzz run "$target" -- -max_total_time=120 -print_final_stats=1
+            echo "::endgroup::"
+          done

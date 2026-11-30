@@ -5,7 +5,9 @@
       "version": "0.1.0",
       "builder_symbol": "stdenv.build",
       "dependencies": [],
-      "sources": [],
+      "sources": [
+        "55b85fce17d9b0d76ae48223b675992d53532b13fa34996b4405854d4de4da11"
+      ],
       "env_vars": [ [ "CC", "tcc" ] ],
       "totality": "proven"
     },
@@ -14,7 +16,9 @@
       "version": "1.36.1",
       "builder_symbol": "stdenv.build",
       "dependencies": [ "musl", "bootstrap_seed" ],
-      "sources": [],
+      "sources": [
+        "bf28e1882b072bac253ee187714e7b28e5418d0cd8034fbdb0e524546ef9876d"
+      ],
       "env_vars": [],
       "totality": "proven"
     },
@@ -22,8 +26,10 @@
       "name": "hello",
       "version": "2.12",
       "builder_symbol": "stdenv.build",
-      "dependencies": [ "musl" ],
-      "sources": [],
+      "dependencies": [ "musl", "busybox" ],
+      "sources": [
+        "3321eda48dc89bab861af0e5f3d4a6c314f73ea0a1a0f578917d2047319904f1"
+      ],
       "env_vars": [ [ "CFLAGS", "-O2" ] ],
       "totality": "proven"
     },
@@ -120,7 +126,9 @@
       "version": "1.2.5",
       "builder_symbol": "stdenv.build",
       "dependencies": [ "bootstrap_seed" ],
-      "sources": [],
+      "sources": [
+        "40532f989c4eccb3c44f4df0867cae42ae91bdc38080190c5d2f359fb7bfcad3"
+      ],
       "env_vars": [],
       "totality": "proven"
     }

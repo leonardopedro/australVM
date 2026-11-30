@@ -20,7 +20,7 @@
     DerivAst 
     Identifier IdentifierMap IdentifierSet ImportResolution Imports LexEnv 
     LiftControlPass LinearityCheck LinearityLedger ModIdSet ModuleNameSet MonoType 
-    MonoTypeBindings Monomorphize MtastUtil Names ParserInterface Qualifier 
+    MonoTypeBindings Monomorphize MtastUtil Names ParserInterface PkgHelper Qualifier 
     Region RegionMap Reporter ReturnCheck SourceContext Span Stages 
     StringSet TailCallAnalysis TailCallUtil TastUtil Totality Type TypeBindings 
     TypeCheckExpr TypeClasses TypeErrors TypeMatch TypeParameter 

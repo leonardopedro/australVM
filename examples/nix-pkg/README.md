@@ -87,7 +87,8 @@ The script, in order:
    is handed to `avm-pkg load --exec`: the loader gates `Execute` and every
    declared call against the cell's own table, relocates the image at
    `0x10000000`, and spawns the executor in the runner's sandbox with the
-   image staged as `cell.json`. The executor maps the image, resolves the
+   image handed over as an inherited `memfd` descriptor
+   (`--image /dev/fd/<n>`, nothing staged on disk). The executor maps the image, resolves the
    arithmetic helpers to fixed-address stubs, calls `main`, and prints the
    returned word. Integer and Bool results are read from `rax=`; Float64 is
    an IEEE-754 bit pattern in that same word (the CPS one-word ABI), so the
@@ -216,7 +217,7 @@ without a signature is not run at all.
 
 Bases are assigned by the CLI, not guessed by the executor: the owner keeps
 `--base` and provider *n* is linked for `base + n × 0x01000000`. The layout is
-recorded in `cell.json` (`providers: [{base, text}]`), and the executor maps
+recorded in the image document (`providers: [{base, text}]`), and the executor maps
 each provider there after rejecting an unaligned base or one that overlaps
 the owner or the stub page. `exec-image.rs` then calls the owner's `main` as
 before; the call lands in the provider's mapped text.

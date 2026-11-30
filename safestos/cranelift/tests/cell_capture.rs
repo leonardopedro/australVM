@@ -100,6 +100,35 @@ impl<'a> R<'a> {
 
 // ── Tests ───────────────────────────────────────────────────────────
 
+/// The aarch64 relocation contract `avm-exec`'s linker implements: a CPS
+/// `App` captures as **`Arm64Call`** at the `BL` it emitted, with addend 0
+/// (the kind name is Cranelift's own `Debug` output, which is what the cell's
+/// K region carries and `arm64_call_is_a_bl_with_a_word_offset` applies).
+/// Nothing here executes aarch64 code — the capture is measured, and the
+/// linker's byte-level test is the other half of the same pin.
+#[test]
+fn aarch64_capture_emits_the_call_reloc_the_linker_applies() {
+    let mut cap = CaptureModule::for_target("aarch64-unknown-linux-gnu").unwrap();
+    cps::compile_cps_to_clif(&mut cap, &cps_two_funcs()).unwrap();
+    let defined = cap.defined();
+    assert_eq!(defined[0].0, "leaf");
+    assert_eq!(defined[1].0, "caller");
+    let caller = defined[1].1;
+    assert_eq!(caller.relocs.len(), 1, "{:?}", caller.relocs);
+    let reloc = &caller.relocs[0];
+    assert_eq!(reloc.kind, "Arm64Call", "the linker's supported kind");
+    assert_eq!(reloc.symbol, "leaf");
+    assert_eq!(reloc.addend, 0, "the BL site is the place itself");
+    // The reloc points at a `BL` (opcode 0x94 | imm26), not at an x86 `call`.
+    let site = reloc.offset as usize;
+    assert_eq!(
+        caller.bytes[site + 3] & 0xFC,
+        0x94,
+        "{:02x?}",
+        &caller.bytes[site..site + 4]
+    );
+}
+
 #[test]
 fn capture_yields_bodies_and_named_relocs() {
     let mut cap = CaptureModule::new().unwrap();

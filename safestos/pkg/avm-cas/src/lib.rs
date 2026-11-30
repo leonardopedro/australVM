@@ -17,13 +17,39 @@
 
 #![deny(unsafe_op_in_unsafe_fn)]
 
+pub mod backend;
 pub mod chunker;
 pub mod compression;
+// Sprint 8.3 — the client's half of compaction: read a `GAVMCV01` cover and
+// locate the byte range of one chunk inside it.
+pub mod cover;
 pub mod crypto;
+pub mod deploy;
 pub mod engine;
 pub mod hot_store;
+// Sprint 8.3 — the legacy v1 transport over a pack repository: the v1 sync
+// logic behind `RemoteTransport`, unchanged, with the bytes in packs.
+pub mod legacy;
+pub mod pack;
+// Sprint 8.3 — the "Express" fetch front: consistent-hashing regional pack
+// caches with read-through fills from the origin, served over the pack wire
+// protocol (h2c) so a client's range fetch is answered by the ring.
+pub mod regional;
+pub mod serve;
+pub mod sigv4;
+pub mod pack_repo;
 pub mod remote;
 
+pub use backend::{RemoteTransport, StoreBackend};
+pub use deploy::{DeployReport, Deployment, RollbackReport};
+pub use cover::{ChunkSpan, Cover, COVER_MAGIC};
+pub use pack::{Pack, PackWriter, PackError, PACK_MAGIC};
+pub use pack_repo::{
+    FetchPlan, Lookup, ObjectKind, PackInfo, PackRepo, PlannedObject, PlannedRange,
+};
+pub use legacy::{LegacyAdapter, LegacyServer};
+pub use regional::{ProxyStats, RegionalProxy, Ring};
+pub use serve::{RegionalServer, ServerStats};
 pub use chunker::{chunk_payload, Chunk, ChunkerConfig};
 pub use engine::{ChunkStore, Digest, GcReport, Manifest};
 pub use hot_store::{HotStats, HotStore};
@@ -46,6 +72,12 @@ pub enum CasError {
     /// Remote binary-cache failure (Sprint 5.1): transport, protocol, or
     /// server-side refusal — never a local storage state.
     Remote(String),
+    /// A hydration this thread waited on (singleflight) failed; the text is
+    /// the leader's error, carried so every waiter sees why.
+    Hydration(String),
+    /// Two immutable objects claim one name differently (a deployment id
+    /// reused for another manifest, Sprint 7.3).
+    Conflict(String),
 }
 
 impl fmt::Display for CasError {
@@ -58,6 +90,8 @@ impl fmt::Display for CasError {
             CasError::Capacity(what) => write!(f, "capacity error: {what}"),
             CasError::Codec(c) => write!(f, "unknown compression codec id {c}"),
             CasError::Remote(what) => write!(f, "remote cache error: {what}"),
+            CasError::Hydration(what) => write!(f, "hydration error: {what}"),
+            CasError::Conflict(what) => write!(f, "conflict: {what}"),
         }
     }
 }
@@ -74,5 +108,16 @@ impl std::error::Error for CasError {
 impl From<std::io::Error> for CasError {
     fn from(e: std::io::Error) -> Self {
         CasError::Io(e)
+    }
+}
+
+/// Manifest parsing lives in `avm-manifest`; its failures map onto the
+/// store's existing error variants so callers keep one error type.
+impl From<avm_manifest::ManifestError> for CasError {
+    fn from(e: avm_manifest::ManifestError) -> Self {
+        match e {
+            avm_manifest::ManifestError::Corrupt(what) => CasError::Corrupt(what),
+            avm_manifest::ManifestError::Signature(what) => CasError::Signature(what),
+        }
     }
 }

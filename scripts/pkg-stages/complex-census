@@ -1,0 +1,103 @@
+#!/bin/sh
+# Measure, rather than describe, what stage 2's removal of musl's `src/complex`
+# cost: the installed libc must define none of the removed units and none of
+# the functions the installed `<complex.h>` declares. The list goes into the
+# stage's output tree (`share/avm/narrowing.txt`), which is what the store
+# manifest addresses, so a consumer of the cell can read what this libc does
+# not have.
+#
+#   complex-census <prefix> <removed-units-file>
+#
+# `<removed-units-file>` holds one source stem per line (`cabs`, `cexp`,
+# `__cexp`, ...). Exit 0 when nothing came back, 1 when a removed unit or a
+# declared symbol is still defined, 2 when the libc, the header or the list is
+# missing (a census that cannot run is never a pass).
+#
+# The counts are pinned to musl 1.2.5, the one the stages build: 68 units in
+# `src/complex` and 66 functions declared by `include/complex.h`. A shorter
+# list would otherwise read as a *better* result (fewer units removed, fewer
+# symbols absent), so a mismatch exits 1 and asks for a re-measurement rather
+# than shrinking the record. A musl bump that changes either figure must update
+# these pins deliberately.
+set -eu
+
+pinned_units=68
+pinned_declared=66
+
+prefix=${1:-}
+units=${2:-}
+if [ -z "$prefix" ] || [ -z "$units" ]; then
+    echo "usage: complex-census <prefix> <removed-units-file>" >&2
+    exit 2
+fi
+libc="$prefix/lib/libc.a"
+header="$prefix/include/complex.h"
+[ -f "$libc" ] || { echo "complex-census: no $libc" >&2; exit 2; }
+[ -f "$header" ] || { echo "complex-census: no $header" >&2; exit 2; }
+[ -s "$units" ] || { echo "complex-census: no units in '$units'" >&2; exit 2; }
+
+tmp=${TMPDIR:-/tmp}/avm-complex-census.$$
+mkdir -p "$tmp"
+trap 'rm -rf "$tmp"' EXIT INT TERM
+
+lines() { wc -l <"$1" | tr -d ' '; }
+
+# A libc.a member is named after its source stem (`cabs.o`, `__cexp.o`), so the
+# units that were removed are checked by member name as well as by symbol.
+sed 's/$/.o/' "$units" | sort -u >"$tmp/unit-names"
+ar t "$libc" | sort -u >"$tmp/members"
+back_units=$(grep -Fx -f "$tmp/unit-names" "$tmp/members" || true)
+
+# The shipped header is the consumer's contract: these are the names a program
+# including <complex.h> can still compile against, and must not be able to
+# link.
+sed -nE 's/^(double|float|long double)( complex)? ([a-z][a-z0-9]*)\(.*\);$/\3/p' \
+    "$header" | sort -u >"$tmp/declared"
+n_declared=$(lines "$tmp/declared")
+if [ "$n_declared" -eq 0 ]; then
+    echo "complex-census: $header declares no complex function; cannot measure" >&2
+    exit 2
+fi
+
+n_defined=0
+symbols_note='not measured (no nm on this host)'
+if command -v nm >/dev/null 2>&1; then
+    nm -g --defined-only "$libc" 2>/dev/null |
+        awk 'NF >= 3 && $2 ~ /^[TDBW]$/ {print $3}' | sort -u >"$tmp/defined"
+    back_symbols=$(grep -Fx -f "$tmp/declared" "$tmp/defined" || true)
+    n_defined=$(printf '%s' "$back_symbols" | grep -c . || true)
+    symbols_note='none defined'
+else
+    back_symbols=""
+fi
+
+n_units=$(lines "$units")
+n_back_units=$(printf '%s' "$back_units" | grep -c . || true)
+
+# Refuse a result the pins do not describe before writing a record of it: a
+# truncated unit list or a changed header is a finding about the input, not a
+# smaller narrowing.
+if [ "$n_units" -ne "$pinned_units" ] || [ "$n_declared" -ne "$pinned_declared" ]; then
+    echo "complex-census: pins say $pinned_units units / $pinned_declared declared symbols, measured $n_units / $n_declared; re-measure musl and update the pins" >&2
+    exit 1
+fi
+
+mkdir -p "$prefix/share/avm"
+{
+    echo "# avm stage 2 (musl): complex math is absent from this libc"
+    echo "# tcc 0.9.27 has no C99 _Complex and src/complex is musl's only"
+    echo "# implementation, so the units were removed rather than host-compiled."
+    echo "units-removed: $n_units"
+    echo "units-still-in-libc.a: $n_back_units"
+    echo "declared-symbols: $n_declared"
+    echo "symbols-defined-in-libc.a: $n_defined ($symbols_note)"
+    echo "# <complex.h> is still shipped; these names cannot be linked:"
+    cat "$tmp/declared"
+} >"$prefix/share/avm/narrowing.txt"
+
+if [ -n "$back_units" ] || [ -n "$back_symbols" ]; then
+    echo "complex-census: removed complex units are back: $(printf '%s %s' "$back_units" "$back_symbols" | tr '\n' ' ')" >&2
+    exit 1
+fi
+echo "complex math: $n_units units removed, $n_declared declared symbols absent ($symbols_note)"
+exit 0

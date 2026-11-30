@@ -1,0 +1,1 @@
+./austral compile $DIR/Test.aum --target-type=c --no-entrypoint --output=$C_PATH --pkg-totality=true --error-format=json

@@ -1,10 +1,11 @@
 //! exec-image — the caller-supplied executor for `avm-pkg load --exec`.
 //!
 //! The package engine deliberately never jumps into a cell's machine code
-//! (`avm-exec` is `unsafe`-free). `load --exec` stages the *relocated* image
-//! as `cell.json` and spawns this program in the runner's sandbox; mapping
-//! and calling the image is therefore the caller's job. This file is that
-//! caller for the `examples/nix-pkg` integration test.
+//! (`avm-exec` is `unsafe`-free). `load --exec` hands the *relocated* image
+//! over as an inherited descriptor (`--image /dev/fd/<n>`, an anonymous
+//! memfd) and spawns this program in the runner's sandbox; mapping and
+//! calling the image is therefore the caller's job. This file is that caller
+//! for the `examples/nix-pkg` integration test.
 //!
 //! It maps the image at the base `avm-pkg load --base` was given, maps every
 //! provider image at the base the loader recorded for it (so the owner's
@@ -199,7 +200,7 @@ mod imp {
         let pat = format!("\"{key}\":");
         let start = doc
             .find(&pat)
-            .ok_or_else(|| format!("cell.json has no `{key}`"))?;
+            .ok_or_else(|| format!("the image has no `{key}`"))?;
         let rest = &doc[start + pat.len()..];
         let rest = rest.trim_start();
         let rest = rest
@@ -228,7 +229,7 @@ mod imp {
                 );
             }
         }
-        let image = image.ok_or_else(|| "usage: exec-image --image cell.json".to_string())?;
+        let image = image.ok_or_else(|| "usage: exec-image --image PATH".to_string())?;
         let doc = std::fs::read_to_string(&image)
             .map_err(|e| format!("read {}: {e}", image.display()))?;
 

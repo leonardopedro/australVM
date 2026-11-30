@@ -23,11 +23,16 @@
 
 #![deny(unsafe_op_in_unsafe_fn)]
 
+pub mod builder;
 pub mod cell_builder;
 pub mod linker;
 pub mod loader;
 pub mod runner;
 
+pub use builder::{
+    archive_digest, canonical_archive, hermetic_path, BuildError, BuildOutcome, BuildRuntime,
+    BuildSpec, BuildStore, Builder, HostToolchain, HERMETIC_WORK_ROOT, STDENV_BUILD,
+};
 pub use cell_builder::{
     build_cell, parse_avce, AvceDoc, AvceFn, AvceReloc, BuildCell, CellError, CellView, SymDef,
 };

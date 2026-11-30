@@ -21,17 +21,22 @@
 //!
 //! What "run" means here, stated plainly: this crate does not jump into
 //! machine code (spec §6.3 — no `unsafe`). The linked image is rendered to
-//! a JSON file in the runner's staging directory, and the *executor* the
-//! caller names is spawned by [`Runner::run`] in the granted namespaces
-//! with a scrubbed environment. So the process that maps and executes the
-//! image is sandboxed and its input is a file the loader wrote, while the
-//! call gate above is what makes a forbidden call impossible to reach.
+//! JSON, written to an anonymous `memfd`, and handed to the *executor* the
+//! caller names as an inherited descriptor (`--image /dev/fd/<n>`) when
+//! [`Runner::run`] spawns it in the granted namespaces with a scrubbed
+//! environment. Nothing is staged on disk: the image exists only as that
+//! descriptor, which the loader owns and drops once the child exits, so a
+//! path cannot be read by anything else and a crash cannot leave a copy
+//! behind. The process that maps and executes the image is sandboxed, and
+//! the call gate above is what makes a forbidden call impossible to reach.
 
 use crate::cell_builder::{CellError, CellView};
 use crate::linker::{link_cells, LinkedImage, Provider};
 use crate::runner::{Runner, RunnerError, Sandbox};
 use std::collections::BTreeMap;
-use std::ffi::OsString;
+use std::ffi::{CString, OsString};
+use std::io::{Seek, SeekFrom, Write};
+use std::os::fd::AsRawFd;
 use std::path::Path;
 
 /// Loader failures. `Denied` is the capability refusal and it *is* an
@@ -252,10 +257,13 @@ pub fn render_image(loaded: &LoadedImage) -> Vec<u8> {
 /// refusal happened before the process existed" true at the spawn site, not
 /// only at the entry point.
 ///
-/// The image is staged as `cell.json` in a fresh directory that becomes the
-/// child's cwd (so `exec` must be an absolute path — the same constraint the
-/// gated build has), and the child's environment is scrubbed except for
-/// PATH/HOME/TMPDIR and the image's derivation hash.
+/// The image is written to an anonymous `memfd` and passed as an inherited
+/// descriptor (`--image /dev/fd/<n>`), not staged as a file: the descriptor
+/// is unlinked by construction, so the only holder is this process and the
+/// child it spawns, and it disappears when both are done. The child's cwd is
+/// a fresh empty directory (so `exec` must be an absolute path — the same
+/// constraint the gated build has), and its environment is scrubbed except
+/// for PATH/HOME/TMPDIR and the image's derivation hash.
 pub fn run_image(
     exec: &Path,
     policy_src: &str,
@@ -263,22 +271,49 @@ pub fn run_image(
 ) -> Result<std::process::Output, LoadError> {
     let sandbox =
         Sandbox::new(loaded.capability_table.clone(), policy_src).map_err(LoadError::Cedar)?;
-    let runner = Runner::new(sandbox);
+    // The executed cell is the path a hermetic root can host: its closure is
+    // the store plus the executor, not the host's `/bin`. On a host without
+    // the pivot tier this is the ordinary namespace runner.
+    let runner = Runner::new(sandbox).hermetic(true);
     let image = render_image(loaded);
     let drv = loaded
         .drv_hash
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect::<String>();
-    let args: Vec<OsString> = vec!["--image".into(), "cell.json".into()];
+    // Held until `output()` has waited for the child: closing it earlier
+    // would close the descriptor the child is about to open.
+    let image_file = image_memfd(&image)?;
+    let args: Vec<OsString> = vec![
+        "--image".into(),
+        format!("/dev/fd/{}", image_file.as_raw_fd()).into(),
+    ];
     let out = runner.run_with_env(
         "Execute",
         exec,
         &args,
-        &[("cell.json", &image)],
+        &[],
         &[("AVM_IMAGE_DRV".to_string(), drv)],
     )?;
+    drop(image_file);
     Ok(out)
+}
+
+/// The image as an anonymous, inheritable `memfd` positioned at its start.
+///
+/// `MemfdFlags::empty()` on purpose: `CLOEXEC` would close the descriptor at
+/// the child's `exec`, which is exactly the hand-off this makes. rustix's
+/// `memfd_create` is a safe wrapper, so no `unsafe` enters this crate.
+fn image_memfd(bytes: &[u8]) -> Result<std::fs::File, LoadError> {
+    let name = CString::new("avm-cell-image").expect("a literal with no NUL");
+    let fd = rustix::fs::memfd_create(&name, rustix::fs::MemfdFlags::empty())
+        .map_err(|e| LoadError::Io(std::io::Error::from(e)))?;
+    let mut file = std::fs::File::from(fd);
+    file.write_all(bytes)?;
+    // The child opens `/dev/fd/<n>`, which shares this file description and
+    // therefore its offset; without the rewind it would read at the end.
+    file.seek(SeekFrom::Start(0))?;
+    Ok(file)
 }
 
 #[cfg(test)]
@@ -395,7 +430,7 @@ mod tests {
     }
 
     /// A provider cell supplies an import the owner's own text calls, and
-    /// both images reach the executor through `cell.json`.
+    /// both images reach the executor in the rendered document.
     #[test]
     fn a_provider_cell_resolves_an_import_and_is_rendered() {
         let owner = cell(
@@ -486,8 +521,9 @@ mod tests {
         );
     }
 
-    /// The image reaches the executor through the runner: staged file, cwd
-    /// in the staging dir, scrubbed environment, derivation hash supplied.
+    /// The image reaches the executor through the runner as a descriptor:
+    /// `--image /dev/fd/<n>`, no file on disk, cwd in the staging dir,
+    /// scrubbed environment, derivation hash supplied.
     #[test]
     fn the_executor_sees_the_image_through_the_runner() {
         let bytes = cell(&[], vec![]);
@@ -497,13 +533,15 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let exec = dir.path().join("executor.sh");
+        // Builtins only: a hermetic root has no `grep`/`cat` to call.
         std::fs::write(
             &exec,
             "#!/bin/sh\n\
              echo \"argv=$*\"\n\
              echo \"drv=$AVM_IMAGE_DRV\"\n\
              echo \"host_env=${HOME:-none}\"\n\
-             grep -o '\"drv_hash\": \"[0-9a-f]*\"' cell.json\n",
+             if [ -e cell.json ]; then echo staged-cell-json; fi\n\
+             while IFS= read -r line; do echo \"$line\"; done < \"$2\"\n",
         )
         .unwrap();
         std::fs::set_permissions(&exec, std::os::unix::fs::PermissionsExt::from_mode(0o755))
@@ -512,14 +550,21 @@ mod tests {
         let out = run_image(&exec, policy, &loaded).expect("the executor runs");
         assert!(out.status.success(), "executor failed: {out:?}");
         let stdout = String::from_utf8_lossy(&out.stdout);
-        assert!(stdout.contains("argv=--image cell.json"), "got: {stdout}");
+        assert!(
+            stdout.contains("argv=--image /dev/fd/"),
+            "the image is handed over as an inherited descriptor: {stdout}"
+        );
+        assert!(
+            !stdout.contains("staged-cell-json"),
+            "no image file may be staged in the child's cwd: {stdout}"
+        );
         assert!(
             stdout.contains(&format!("drv={}", "11".repeat(32))),
             "the derivation hash reaches the child: {stdout}"
         );
         assert!(
             stdout.contains(&format!("\"drv_hash\": \"{}\"", "11".repeat(32))),
-            "the image is staged where the loader said: {stdout}"
+            "the descriptor the loader handed over is the image: {stdout}"
         );
         // HOME is the staging dir, not the host's — the env was scrubbed.
         assert!(

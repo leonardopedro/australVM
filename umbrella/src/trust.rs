@@ -102,11 +102,12 @@ pub fn verify_library(library: &Path, expected: &str) -> Result<(), String> {
 /// `nm` gets a refusal, not a pass — a trust gate that cannot see the symbols has
 /// not checked them.
 pub fn exports(library: &Path) -> Result<Vec<String>, String> {
-    let out = std::process::Command::new("nm")
-        .args(["-D", "--defined-only"])
-        .arg(library)
-        .output();
-    let out = match out {
+    // U06b: `nm` runs under the supervised child path (deadline, isolated
+    // environment, bounded capture), not a raw `Command::output()`.
+    let mut command = std::process::Command::new("nm");
+    command.args(["-D", "--defined-only"]).arg(library);
+    crate::process::isolate_env(&mut command);
+    let out = match crate::process::run(command, std::time::Duration::from_secs(60)) {
         Ok(out) => out,
         Err(e) => {
             return Err(format!(
@@ -116,7 +117,7 @@ pub fn exports(library: &Path) -> Result<Vec<String>, String> {
             ))
         }
     };
-    if !out.status.success() {
+    if out.exit != crate::process::Exit::Code(0) {
         return Err(format!(
             "trusted load refused: nm failed on {} ({})",
             library.display(),

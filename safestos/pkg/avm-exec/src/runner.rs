@@ -18,11 +18,21 @@
 //!    report says exactly what was entered — a degraded host degrades to
 //!    capability-gating only, recorded in `Isolation`, never silently.
 //!
-//! Honest limits (PLAN_avm_pkg.md §4): inside the mount namespace the
-//! host tree is still *visible* (ro-unmounting `/usr`,`/bin`,`/tmp` is not
-//! implemented — that needs in-namespace mount surgery), so "forbid
-//! /bin,/usr,/tmp" is enforced today by a scrubbed environment + staging
-//! cwd, not by unmounting; and an empty netns fails outbound sockets with
+//! A runner can also be **hermetic** ([`Runner::hermetic`]): when the host
+//! grants the pivot tier — probed, never assumed — the child is moved into a
+//! fresh tmpfs root with `pivot_root`, the old root is detached, and only the
+//! declared runtime closure is visible: `/nix/store` read-only, the staging
+//! directory at its own path, the program and its `#!` interpreter, `/proc`
+//! and `/dev/fd`. `/usr`, `/bin`, `/etc`, `/home` and `/tmp` do not exist in
+//! that root, which is what makes "forbid /bin,/usr,/tmp" a mount fact rather
+//! than a scrubbed environment plus a staging cwd. The tier needs userns,
+//! mount, pid and a store `umount`; a host that grants less keeps the
+//! non-pivot runner and says so in [`Isolation`].
+//!
+//! Honest limits (PLAN_avm_pkg.md §4): without the pivot tier the host tree
+//! is still *visible* inside the mount namespace, so "forbid /bin,/usr,/tmp"
+//! is then enforced by a scrubbed environment + staging cwd, not by
+//! unmounting; and an empty netns fails outbound sockets with
 //! `ENETUNREACH`, while the *Cedar* refusal is the path that surfaces
 //! `EPERM`. seccomp/landlock hardening would require `unsafe` and lives
 //! behind the spec's §6.3 restriction — recorded, not faked.
@@ -31,6 +41,8 @@
 
 use cedar_policy::{Authorizer, Context, Decision, Entities, EntityUid, PolicySet, Request};
 use std::ffi::{OsStr, OsString};
+use std::io::{BufRead, Read};
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 /// Cedar configuration: the capability entities a cell carries plus the
@@ -91,12 +103,61 @@ pub struct Isolation {
     pub user_net_mount_ipc: bool,
     pub user_net_mount_ipc_pid: bool,
     pub mount_proc: bool,
+    /// The host granted the pivot tier: userns, mount and pid namespaces, a
+    /// store `umount`, and a real `pivot_root` into a tmpfs. `false` means the
+    /// hermetic runner is unavailable and the listener is the non-pivot one.
+    pub pivot_root: bool,
+}
+
+/// The pivot tier's own probe: a throwaway tmpfs root, a fresh `/proc`, a
+/// real `pivot_root` and the old root detached. It is deliberately the same
+/// operations the hermetic prelude performs, so `true` here means the prelude
+/// can run rather than that userns exists. The throwaway directory is left
+/// behind (the tools that could remove it live in the root that was just
+/// detached); that is a few empty dirs per process, cheaper than trusting a
+/// mount namespace that was never exercised.
+fn pivot_probe() -> bool {
+    let script = "set -e\n\
+        test -d /nix/store\n\
+        umount_bin=$(ls -d /nix/store/*-util-linux-*/bin/umount 2>/dev/null | head -n 1)\n\
+        [ -n \"$umount_bin\" ]\n\
+        root=$(mktemp -d)\n\
+        mount -t tmpfs tmpfs \"$root\"\n\
+        mkdir -p \"$root/nix/store\" \"$root/proc\" \"$root/oldroot\"\n\
+        mount --bind /nix/store \"$root/nix/store\"\n\
+        mount -t proc proc \"$root/proc\"\n\
+        pivot_root \"$root\" \"$root/oldroot\"\n\
+        \"$umount_bin\" -l /oldroot\n";
+    Command::new("unshare")
+        .args([
+            "--map-root-user",
+            "--net",
+            "--mount",
+            "--ipc",
+            "--pid",
+            "--fork",
+            "--",
+        ])
+        .args(["/bin/sh", "-c", script])
+        .output()
+        .map(|out| out.status.success())
+        .unwrap_or(false)
 }
 
 impl Isolation {
     /// Probe by *trying*, one throwaway child per tier. A child that
     /// fails to start (no `unshare` on PATH) marks everything false.
+    ///
+    /// Cached process-wide (Sprint 6.4): the host's namespace grants cannot
+    /// change under us, and `Runner::new` runs on every builder spawn, so
+    /// probing each time cost up to three throwaway `unshare` children per
+    /// build step.
     pub fn probe() -> Self {
+        static PROBE: std::sync::OnceLock<Isolation> = std::sync::OnceLock::new();
+        *PROBE.get_or_init(Self::probe_uncached)
+    }
+
+    fn probe_uncached() -> Self {
         let base = ["--map-root-user"];
         let tier1 = ["--net", "--mount", "--ipc"];
         let tier2 = ["--pid", "--fork"];
@@ -119,6 +180,7 @@ impl Isolation {
                 user_net_mount_ipc: false,
                 user_net_mount_ipc_pid: false,
                 mount_proc: false,
+                pivot_root: false,
             };
         }
         let full = has(&[&tier1[..], &tier2[..]].concat());
@@ -128,6 +190,7 @@ impl Isolation {
             user_net_mount_ipc: true,
             user_net_mount_ipc_pid: full,
             mount_proc,
+            pivot_root: full && pivot_probe(),
         }
     }
 
@@ -181,6 +244,7 @@ impl From<std::io::Error> for RunnerError {
 pub struct Runner {
     sandbox: Sandbox,
     isolation: Isolation,
+    hermetic: bool,
 }
 
 impl Runner {
@@ -188,7 +252,24 @@ impl Runner {
         Runner {
             sandbox,
             isolation: Isolation::probe(),
+            hermetic: false,
         }
+    }
+
+    /// Run children in the pivot tier when the host grants it, and stay on the
+    /// plain namespace path when it does not. Opt-in because a hermetic root
+    /// contains only the runtime closure the caller binds: the executed-cell
+    /// path binds its program, and a build binds its work tree, sysroot and
+    /// tool directories ([`Self::run_in_with`], `avm_exec::HostToolchain`).
+    pub fn hermetic(mut self, on: bool) -> Self {
+        self.hermetic = on && self.isolation.pivot_root;
+        self
+    }
+
+    /// Whether this runner actually pivots (it may have been asked and
+    /// refused by the host).
+    pub fn hermetic_active(&self) -> bool {
+        self.hermetic
     }
 
     pub fn sandbox(&self) -> &Sandbox {
@@ -223,6 +304,128 @@ impl Runner {
         self.run_with_env(action, program, args, staged, &[])
     }
 
+    /// Run `program` with `cwd` as its working directory, under the same
+    /// capability gate and namespace tier as [`Self::run`], but **without**
+    /// staging: the caller already owns the directory (a builder's unpacked
+    /// source tree).
+    ///
+    /// When the runner is hermetic, `cwd` is bound into the pivot root at its
+    /// own path (read-write, so a build can write beside its sources) and
+    /// [`Self::run_in_with`] is used for any additional paths.
+    pub fn run_in<P: AsRef<OsStr>>(
+        &self,
+        action: &str,
+        program: P,
+        args: &[OsString],
+        cwd: &Path,
+        extra_env: &[(String, String)],
+    ) -> Result<Output, RunnerError> {
+        self.run_in_with(action, program, args, cwd, extra_env, &[])
+    }
+
+    /// [`Self::run_in`] plus extra paths to bind into a hermetic root at their
+    /// own absolute paths. A host toolchain build passes its sysroot and tool
+    /// closure here: the pivot root already carries `/nix/store` read-only,
+    /// which covers a store-built tool's libraries and its `#!` interpreter,
+    /// but a sysroot lives wherever the caller put it and a tool path may be a
+    /// host directory outside the store. Each bind is created and mounted the
+    /// same way the staging directory is; a bind whose source is missing is a
+    /// child-side failure, not a silently absent path.
+    pub fn run_in_with<P: AsRef<OsStr>>(
+        &self,
+        action: &str,
+        program: P,
+        args: &[OsString],
+        cwd: &Path,
+        extra_env: &[(String, String)],
+        binds: &[(PathBuf, PathBuf)],
+    ) -> Result<Output, RunnerError> {
+        self.authorize(action)?;
+        let exe: &OsStr = program.as_ref();
+        if self.hermetic {
+            return self.run_in_hermetic(exe, args, cwd, extra_env, binds);
+        }
+        let mut cmd = if self.isolation.user_net_mount_ipc {
+            let mut c = Command::new("unshare");
+            c.args(["--map-root-user", "--net", "--mount", "--ipc"]);
+            if self.isolation.user_net_mount_ipc_pid {
+                c.args(["--pid", "--fork"]);
+                if self.isolation.mount_proc {
+                    c.arg("--mount-proc");
+                }
+            }
+            c.arg("--");
+            c.arg(exe);
+            c
+        } else {
+            Command::new(exe)
+        };
+        cmd.args(args);
+        cmd.current_dir(cwd);
+        cmd.env_clear();
+        cmd.env("PATH", "/usr/bin:/bin:/run/current-system/sw/bin");
+        cmd.env("HOME", cwd);
+        cmd.env("TMPDIR", cwd);
+        for (k, v) in extra_env {
+            cmd.env(k, v);
+        }
+        Ok(cmd.output()?)
+    }
+
+    /// The hermetic form of [`Self::run_in_with`]: a pivot root whose binds are
+    /// the program (and its `#!` interpreter), the caller's `cwd`, and the
+    /// caller's extra paths, with `cwd` as the working directory and the
+    /// scrubbed environment of the non-pivot path.
+    fn run_in_hermetic(
+        &self,
+        exe: &OsStr,
+        args: &[OsString],
+        cwd: &Path,
+        extra_env: &[(String, String)],
+        binds: &[(PathBuf, PathBuf)],
+    ) -> Result<Output, RunnerError> {
+        // A hermetic root has no host PATH: `sh` and `tar` arrive as bare
+        // names from the non-pivot path, so resolve them here and bind the
+        // absolute path the pivot root will actually hold.
+        let exe = resolve_program(exe)?;
+        // Resolved before the child environment replaces PATH: std resolves
+        // the program to spawn through the command's own environment when one
+        // was set, and a toolchain PATH has no `unshare` on it.
+        let unshare = resolve_program(OsStr::new("unshare"))?;
+        let root = tempfile::tempdir()?;
+        let mut mount = hermetic_binds(exe.as_os_str())?;
+        mount.push(format!("{}\n{}", cwd.display(), cwd.display()));
+        for (source, target) in binds {
+            mount.push(format!("{}\n{}", source.display(), target.display()));
+        }
+
+        let mut cmd = Command::new(unshare);
+        cmd.args([
+            "--map-root-user",
+            "--net",
+            "--mount",
+            "--ipc",
+            "--pid",
+            "--fork",
+            "--",
+        ]);
+        cmd.args(["/bin/sh", "-c", HERMETIC_PRELUDE, "avm-hermetic"]);
+        cmd.args(args);
+        cmd.current_dir(cwd);
+        cmd.env_clear();
+        cmd.env("PATH", "/usr/bin:/bin:/run/current-system/sw/bin");
+        cmd.env("HOME", cwd);
+        cmd.env("TMPDIR", cwd);
+        cmd.env("AVM_HERMETIC_ROOT", root.path());
+        cmd.env("AVM_HERMETIC_CWD", cwd);
+        cmd.env("AVM_HERMETIC_PROGRAM", &exe);
+        cmd.env("AVM_HERMETIC_BINDS", mount.join("\n"));
+        for (k, v) in extra_env {
+            cmd.env(k, v);
+        }
+        Ok(cmd.output()?)
+    }
+
     /// [`Self::run`] plus explicit extra environment entries — the only
     /// way a caller passes controlled values into the scrubbed child
     /// (the host environment itself is never forwarded wholesale).
@@ -245,7 +448,34 @@ impl Runner {
             std::fs::write(p, bytes)?;
         }
 
-        let mut cmd = if self.isolation.user_net_mount_ipc {
+        let exe: &OsStr = program.as_ref();
+        // Held until `output()` returns: the prelude mount-binds this
+        // directory into the new root, and a dropped tempdir would take the
+        // staging files away from the child.
+        let root = if self.hermetic {
+            Some(tempfile::tempdir()?)
+        } else {
+            None
+        };
+        let binds = match &root {
+            Some(_) => hermetic_binds(exe)?,
+            None => Vec::new(),
+        };
+
+        let mut cmd = if root.is_some() {
+            let mut c = Command::new(resolve_program(OsStr::new("unshare"))?);
+            c.args([
+                "--map-root-user",
+                "--net",
+                "--mount",
+                "--ipc",
+                "--pid",
+                "--fork",
+                "--",
+            ]);
+            c.args(["/bin/sh", "-c", HERMETIC_PRELUDE, "avm-hermetic"]);
+            c
+        } else if self.isolation.user_net_mount_ipc {
             let mut c = Command::new("unshare");
             c.args(["--map-root-user"]);
             if self.isolation.user_net_mount_ipc {
@@ -258,24 +488,144 @@ impl Runner {
                 }
             }
             c.arg("--");
+            c.arg(exe);
             c
         } else {
-            Command::new(program.as_ref())
+            Command::new(exe)
         };
-        if self.isolation.user_net_mount_ipc {
-            cmd.arg(program.as_ref());
-        }
         cmd.args(args);
         cmd.current_dir(stage.path());
         cmd.env_clear();
         cmd.env("PATH", "/usr/bin:/bin:/run/current-system/sw/bin");
         cmd.env("HOME", stage.path());
         cmd.env("TMPDIR", stage.path());
+        if let Some(root) = &root {
+            cmd.env("AVM_HERMETIC_ROOT", root.path());
+            cmd.env("AVM_HERMETIC_CWD", stage.path());
+            cmd.env("AVM_HERMETIC_PROGRAM", exe);
+            cmd.env("AVM_HERMETIC_BINDS", binds.join("\n"));
+        }
         for (k, v) in extra_env {
             cmd.env(k, v);
         }
         Ok(cmd.output()?)
     }
+}
+
+/// The absolute path of `program`: a bare name is looked up on the host
+/// `PATH`, because the pivot root's own `PATH` is not the one that resolved
+/// it. A name that cannot be found is an I/O error rather than a child that
+/// fails after the root already exists.
+fn resolve_program(program: &OsStr) -> Result<PathBuf, RunnerError> {
+    let path = Path::new(program);
+    if path.is_absolute() {
+        // Keep the invoked name: a busybox applet is a symlink to `busybox`,
+        // and canonicalizing it would make argv[0] the multiplexer, so
+        // `bin/tar` would be read as the applet name instead of selecting it.
+        return if path.exists() {
+            Ok(path.to_path_buf())
+        } else {
+            Err(RunnerError::Io(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("hermetic: {program:?} does not exist"),
+            )))
+        };
+    }
+    if path.components().count() > 1 {
+        return std::fs::canonicalize(path).map_err(RunnerError::Io);
+    }
+    let dirs = std::env::var_os("PATH").unwrap_or_default();
+    for dir in std::env::split_paths(&dirs) {
+        let candidate = dir.join(path);
+        if candidate.is_file() {
+            return Ok(candidate);
+        }
+    }
+    Err(RunnerError::Io(std::io::Error::new(
+        std::io::ErrorKind::NotFound,
+        format!("hermetic: cannot resolve {program:?} on the host PATH"),
+    )))
+}
+
+/// The mount script the hermetic runner runs *before* `exec`ing the child.
+///
+/// It is the only place these operations live: a fresh `tmpfs` root, the
+/// runtime closure (`/nix/store`, the staging directory at its own path, the
+/// program and its `#!` interpreter), `/proc` and `/dev/fd`, then
+/// `pivot_root` into it, the old root detached, and the child `exec`ed from
+/// the staging directory. Everything else the host has — `/usr`, `/bin`,
+/// `/etc`, `/home`, `/tmp` — is simply not in the new root.
+const HERMETIC_PRELUDE: &str = r#"set -e
+root=$AVM_HERMETIC_ROOT
+stage=$AVM_HERMETIC_CWD
+program=$AVM_HERMETIC_PROGRAM
+binds=$AVM_HERMETIC_BINDS
+chdir=${AVM_HERMETIC_CHDIR:-}
+unset AVM_HERMETIC_ROOT AVM_HERMETIC_CWD AVM_HERMETIC_PROGRAM AVM_HERMETIC_BINDS AVM_HERMETIC_CHDIR
+umount_bin=$(ls -d /nix/store/*-util-linux-*/bin/umount 2>/dev/null | head -n 1)
+[ -n "$umount_bin" ] || { echo "hermetic: no util-linux umount in /nix/store" >&2; exit 3; }
+mkdir -p "$root"
+mount -t tmpfs tmpfs "$root"
+mkdir -p "$root/nix/store" "$root/proc" "$root/dev" "$root/oldroot" "$root$(dirname "$program")"
+mount --bind /nix/store "$root/nix/store"
+mount -t proc proc "$root/proc"
+ln -s /proc/self/fd "$root/dev/fd"
+# configure/make redirect to /dev/null; a bare tmpfs root has no device nodes,
+# and mknod in a userns is not portable, so bind the host's over a placeholder.
+for dev in null zero; do
+  if [ ! -e "$root/dev/$dev" ]; then
+    touch "$root/dev/$dev"
+    mount --bind "/dev/$dev" "$root/dev/$dev"
+  fi
+done
+mkdir -p "$root$stage"
+mount --bind "$stage" "$root$stage"
+while IFS= read -r src && IFS= read -r dst; do
+  [ -n "$src" ] || continue
+  # A target inside an already-bound tree (/nix/store is mounted first) or
+  # the root's own /proc exists already; touch'ing it would fail on a
+  # read-only store, so only create what is missing.
+  if [ ! -e "$root$dst" ]; then
+    mkdir -p "$root$(dirname "$dst")"
+    if [ -d "$src" ]; then mkdir -p "$root$dst"; else touch "$root$dst"; fi
+  fi
+  mount --bind "$src" "$root$dst"
+done <<EOF
+$binds
+EOF
+pivot_root "$root" "$root/oldroot"
+"$umount_bin" -l /oldroot
+cd "${chdir:-$stage}"
+# The prelude itself needs the host's PATH (mount, umount, mkdir); a build's
+# toolchain PATH is only for the child, so it is applied here, after the
+# pivot, instead of replacing the PATH the prelude ran with.
+if [ -n "${AVM_HERMETIC_PATH:-}" ]; then
+  PATH=$AVM_HERMETIC_PATH
+  export PATH
+fi
+unset AVM_HERMETIC_PATH
+exec "$program" "$@"
+"#;
+
+/// The paths the hermetic root binds besides `/nix/store`, as pairs of lines
+/// (`src`, `dst`) the prelude reads back: the program itself, and — when it
+/// is a `#!` script — its interpreter resolved to the store path, so a script
+/// still runs after the host `/bin` is gone. A resolution failure is an
+/// error, not a silently degraded root.
+fn hermetic_binds(program: &OsStr) -> Result<Vec<String>, RunnerError> {
+    let program = Path::new(program);
+    let mut binds = vec![format!("{}\n{}", program.display(), program.display())];
+    let mut head = [0u8; 2];
+    let mut file = std::fs::File::open(program)?;
+    if file.read_exact(&mut head).is_ok() && &head == b"#!" {
+        let mut first = String::new();
+        std::io::BufReader::new(std::fs::File::open(program)?).read_line(&mut first)?;
+        if let Some(interp) = first.trim_start_matches("#!").split_whitespace().next() {
+            let resolved = std::fs::canonicalize(interp)?;
+            binds.push(format!("{}\n{}", resolved.display(), interp));
+        }
+    }
+    Ok(binds)
 }
 
 #[cfg(test)]
@@ -412,5 +762,70 @@ mod tests {
             result.contains("unreachable") || result.contains("refused"),
             "in an empty netns an outbound connect must find no route, got: {result}"
         );
+    }
+
+    /// The pivot tier, measured: a hermetic child runs with `/nix/store`, its
+    /// staged cwd and shell builtins, while the host's `/usr`, `/etc`, `/home`
+    /// and `/tmp` are not in its root at all (`/bin` holds only the bound
+    /// interpreter). On a host that grants no pivot tier this records the
+    /// degradation instead of asserting it away.
+    #[test]
+    fn a_hermetic_child_sees_no_host_tree() {
+        let sandbox = Sandbox::new(
+            serde_json::json!([]),
+            "permit(principal, action, resource);",
+        )
+        .unwrap();
+        let runner = Runner::new(sandbox).hermetic(true);
+        if !runner.hermetic_active() {
+            eprintln!(
+                "host grants no pivot tier ({:?}); hermetic root isolation not \
+                 demonstrated here",
+                runner.isolation()
+            );
+            return;
+        }
+        // A file in the host's /tmp: it must be invisible in the new root,
+        // while the staging directory (which happens to live under /tmp) is
+        // mounted there by its own path and must be visible.
+        let marker =
+            std::env::temp_dir().join(format!("avm-hermetic-marker-{}", std::process::id()));
+        std::fs::write(&marker, b"host").unwrap();
+        let script = format!(
+            "for p in /usr /etc /home; do echo \"$p=[$(echo \"$p\"/*)]\"; done; \
+             echo \"bin=[$(echo /bin/*)]\"; \
+             echo \"marker=$(test -e {} && echo visible || echo absent)\"; \
+             echo \"store=$(test -d /nix/store && echo yes)\"; \
+             echo \"cwd=$(pwd)\"; \
+             read -r line < input.txt; echo \"input=$line\"",
+            marker.display()
+        );
+        let out = runner
+            .run(
+                "Execute",
+                "/bin/sh",
+                &["-c".into(), script.into()],
+                &[("input.txt", b"staged-bytes".as_slice())],
+            )
+            .expect("permitted builder must run");
+        let _ = std::fs::remove_file(&marker);
+        assert!(out.status.success(), "child failed: {out:?}");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        for absent in ["/usr", "/etc", "/home"] {
+            assert!(
+                stdout.contains(&format!("{absent}=[{absent}/*]")),
+                "{absent} must not exist in a hermetic root: {stdout}"
+            );
+        }
+        assert!(
+            stdout.contains("bin=[/bin/sh]"),
+            "only the bound interpreter may live under /bin: {stdout}"
+        );
+        assert!(
+            stdout.contains("marker=absent"),
+            "the host's /tmp contents must not be visible: {stdout}"
+        );
+        assert!(stdout.contains("store=yes"), "{stdout}");
+        assert!(stdout.contains("input=staged-bytes"), "{stdout}");
     }
 }

@@ -106,6 +106,7 @@ class TestSuccess(Test):
     """
 
     expected_output: str | None
+    compile_only: bool
 
     def __init__(
         self,
@@ -114,9 +115,11 @@ class TestSuccess(Test):
         directory: str,
         cli: str | None,
         expected_output: str | None,
+        compile_only: bool = False,
     ):
         super().__init__(name, suite_name, directory, cli)
         self.expected_output = expected_output
+        self.compile_only = compile_only
 
 
 class TestFailure(Test):
@@ -362,6 +365,11 @@ DEFAULT_SUITES: tuple[str, ...] = (
     # `scripts/check-request-state`; the other three fixtures pin the totality
     # gate's refusals (foreign call, loop, recursion).
     "028-distributed-request-state",
+    # 029-pkg-totality: the package totality pass end to end — a
+    # structurally descending fold accepted (compile-only: a by-value
+    # recursive union has no C representation), and the two refusals that
+    # keep the rule strict (the original argument, and a mutual cycle).
+    "029-pkg-totality",
 )
 
 
@@ -430,6 +438,9 @@ def collect_tests(
                 test_dir, "program-stderr.txt"
             )
             cli: str | None = _get_file_contents(test_dir, "cli.txt")
+            compile_only: bool = (
+                _get_file_contents(test_dir, "compile-only.txt") is not None
+            )
             loader_note: str | None = _get_file_contents(test_dir, "loader-path.txt")
             source_copy: str | None = _get_file_contents(test_dir, "source-copy.txt")
             if source_copy is not None:
@@ -459,6 +470,11 @@ def collect_tests(
                 raise ValueError(
                     "Can't have both `austral-stderr.txt` and `program-stdout.txt` in the same test."
                 )
+            if compile_only and (expected_output is not None or program_stderr is not None):
+                raise ValueError(
+                    "`compile-only.txt` means the program is never run, so it cannot "
+                    "also expect `program-stdout.txt` or `program-stderr.txt`."
+                )
             elif (expected_error is not None) and (expected_output is None):
                 # The test should fail to compile, and the compiler output must
                 # match the contents of the file.
@@ -481,6 +497,7 @@ def collect_tests(
                         directory=test_dir,
                         cli=cli,
                         expected_output=expected_output,
+                        compile_only=compile_only,
                     )
                 )
             # There is neither an `austral-stderr.txt` nor an `program-stdout.txt `file.
@@ -495,6 +512,7 @@ def collect_tests(
                             directory=test_dir,
                             cli=cli,
                             expected_output=None,
+                            compile_only=compile_only,
                         )
                     )
                 else:
@@ -595,6 +613,22 @@ def _run_success_test(test: TestSuccess) -> TestResult:
                 ("AUSTRAL STDERR", result.stderr.decode("utf-8")),
             ],
         )
+    if test.compile_only:
+        # The fixture measures the compiler, not the program (a by-value
+        # recursive union has no C representation, so gcc cannot accept the
+        # emitted file; that is a codegen limit the fixture must not hide
+        # behind a fake run). What it can hold to account is that the
+        # compiler accepted the module and wrote the artifact it was asked
+        # for, so an empty or missing output fails here.
+        if (not os.path.exists(test.c_path)) or os.path.getsize(test.c_path) == 0:
+            return TestFail(
+                test=test,
+                austral_cmd=compile_cmd,
+                cc_cmd=None,
+                reason="Compiler succeeded but wrote no output, which a compile-only fixture requires.",
+                outputs=[("OUTPUT PATH", test.c_path)],
+            )
+        return TestPass(test=test)
     # The compiler executed successfully. Compile the program with GCC.
     gcc_cmd: list = [
         "gcc",
