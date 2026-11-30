@@ -1795,6 +1795,13 @@ fn cmd_build_chain(ctx: &Ctx, args: &[String]) -> Result<String, String> {
             })
             .collect(),
     };
+    // A declared toolchain narrows PATH to the closure the caller named. A
+    // non-hermetic run that names nothing keeps the host environment, the same
+    // way `build-derivation` does; otherwise `sh` alone would be unreachable.
+    let declares_toolchain = hermetic
+        || toolchain.sysroot.is_some()
+        || !toolchain.path.is_empty()
+        || !toolchain.binds.is_empty();
     // The stage scripts and their support files (the tcc patch) are read by
     // the scripts themselves; a hermetic root has no copy otherwise.
     toolchain.path.push(scripts_dir.clone());
@@ -1922,9 +1929,13 @@ fn cmd_build_chain(ctx: &Ctx, args: &[String]) -> Result<String, String> {
         // still resolves through the dependency's `out`.
         let stage_dir = work.join("stages").join(name);
         let builder = avm_exec::Builder::new(&runner, &store, work.clone())
-            .with_host_toolchain(stage_toolchain)
             .with_runtime(runtime.clone())
             .with_work_dir(stage_dir.clone());
+        let builder = if declares_toolchain {
+            builder.with_host_toolchain(stage_toolchain)
+        } else {
+            builder
+        };
         // The derivation's input hash decides its output, so a manifest
         // stored under the same hash is this stage already built: hydrate it
         // instead of running the script. The hash covers the sources (a
@@ -3260,6 +3271,104 @@ mod tests {
 
         // A second build of the same stage produces the same address.
         assert_eq!(first["tree_digest"], build()["tree_digest"]);
+    }
+
+    /// `build-chain` reuses an unchanged stage's stored output and rebuilds the
+    /// stage whose script changed, without disturbing its dependency.
+    #[test]
+    fn build_chain_rebuilds_only_the_stage_whose_script_changed() {
+        let ts = TempStore::new();
+        cmd_init(&ts.ctx).unwrap();
+        let scripts = ts._dir.path().join("scripts");
+        std::fs::create_dir_all(&scripts).unwrap();
+        write(
+            &scripts.join("alpha.sh"),
+            b"mkdir -p \"$out\"\nprintf 'a1' > \"$out/value\"\n",
+        );
+        let beta = scripts.join("beta.sh");
+        write(
+            &beta,
+            b"mkdir -p \"$out\"\ncat \"$AVM_ALPHA_OUT/value\" > \"$out/copy\"\nprintf 'b1' > \"$out/marker\"\n",
+        );
+        let plan = ts._dir.path().join("plan.json");
+        std::fs::write(
+            &plan,
+            serde_json::json!({
+                "derivations": [
+                    {"name": "alpha", "version": "1", "builder_symbol": "stdenv.build",
+                     "dependencies": [], "sources": [], "env_vars": []},
+                    {"name": "beta", "version": "1", "builder_symbol": "stdenv.build",
+                     "dependencies": ["alpha"], "sources": [], "env_vars": []},
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let work = ts._dir.path().join("work");
+        let run = || {
+            let json = cmd_build_chain(
+                &ts.ctx,
+                &[
+                    plan.display().to_string(),
+                    "--scripts".into(),
+                    scripts.display().to_string(),
+                    "--work".into(),
+                    work.display().to_string(),
+                ],
+            )
+            .unwrap();
+            serde_json::from_str::<serde_json::Value>(&json).unwrap()
+        };
+        let stage = |report: &serde_json::Value, name: &str| {
+            report
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|s| s["derivation"] == name)
+                .unwrap()
+                .clone()
+        };
+
+        let first = run();
+        assert_eq!(stage(&first, "alpha")["cached"], false);
+        assert_eq!(stage(&first, "beta")["status"], "success");
+        assert_eq!(stage(&first, "beta")["cached"], false);
+
+        let second = run();
+        assert_eq!(stage(&second, "alpha")["cached"], true);
+        assert_eq!(stage(&second, "beta")["cached"], true);
+        assert_eq!(
+            stage(&second, "beta")["stored_digest"],
+            stage(&first, "beta")["stored_digest"],
+            "an unchanged stage resolves to the same stored output"
+        );
+
+        // Editing only beta's script must rebuild beta and leave alpha cached.
+        write(
+            &beta,
+            b"mkdir -p \"$out\"\ncat \"$AVM_ALPHA_OUT/value\" > \"$out/copy\"\nprintf 'b2' > \"$out/marker\"\n",
+        );
+        let third = run();
+        assert_eq!(
+            stage(&third, "alpha")["cached"],
+            true,
+            "alpha's script and inputs did not change"
+        );
+        assert_eq!(
+            stage(&third, "beta")["cached"],
+            false,
+            "editing beta.sh must invalidate beta's stored output"
+        );
+        assert_ne!(
+            stage(&third, "beta")["stored_digest"],
+            stage(&second, "beta")["stored_digest"],
+            "the rebuilt stage has a new stored output"
+        );
+        assert_eq!(
+            std::fs::read_to_string(work.join("stages/beta/out/marker")).unwrap(),
+            "b2",
+            "the rebuilt stage ran the edited script"
+        );
     }
 
     #[test]

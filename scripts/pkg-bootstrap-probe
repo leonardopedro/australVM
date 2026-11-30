@@ -247,6 +247,18 @@ elif ( cd "$WORK" && tar xzf "$SOURCES/musl-1.2.5.tar.gz" ) >"$LOGS/s2-unpack.lo
     else
         stage_gap 2 "patch [static N] array parameters" "find/sed failed"
     fi
+    # The x86_64 math overrides use x87/SSE asm operand classes tcc has no
+    # codegen for; each has a portable C counterpart that musl's Makefile
+    # selects once the override is gone.
+    if missing=$(for f in fabs fabsf fabsl fmodl llrint llrintf llrintl \
+            lrint lrintf lrintl remainderl rintl sqrt sqrtf sqrtl remquol; do
+            [ -f "src/math/$f.c" ] || echo "$f"
+            rm -f "src/math/$(uname -m)/$f.c"
+        done); [ -z "$missing" ]; then
+        stage_ok 2 "removed the x86_64 math asm overrides (portable C counterparts compile)"
+    else
+        stage_gap 2 "remove the x86_64 math asm overrides" "no generic source for: $missing"
+    fi
     # tcc honors a `register ... __asm__("rN")` pin only when the name starts
     # with `%`; musl's 5-/6-argument syscall wrappers need the pin, or the 6th
     # "r" operand exhausts tcc's asm registers. The macro leaves GCC's

@@ -2246,14 +2246,15 @@ statically linked busybox and hello. Two findings changed the shape:
    tcc), so the probe wraps tcc in a policy compiler: `.s`/`.S` are tried
    with tcc first and only the SSE/`.intel_syntax` files go to the host
    assembler, `src/complex/*` and units using `va_start`/`va_arg`/`va_copy`/
-   `va_end` go to the host `cc`, anything tcc rejects is retried with the host
-   `cc`, and everything else goes to tcc. Three source adaptations widen what
-   parses: `[static N]` array parameters lose the keyword, the `va_list` shim
-   undoes tcc's `--config-musl` predefines, and the syscall wrappers name
-   their pinned registers `%r10`/`%r8`/`%r9` under `__TINYC__`. The measured
-   split is printed, so "musl built by tcc" is never claimed for work tcc did
-   not do: **1223 objects by tcc, 127 by the host cc** (§9.14 has the
-   rejects by class). The resulting `musl-gcc` links and runs a static
+   `va_end` go to the host    `cc`, anything tcc rejects is retried with the host
+   `cc`, and everything else goes to tcc. Four source adaptations widen what
+   compiles: `[static N]` array parameters lose the keyword, the `va_list`
+   shim undoes tcc's `--config-musl` predefines, the syscall wrappers name
+   their pinned registers `%r10`/`%r8`/`%r9` under `__TINYC__`, and the 16
+   x86_64 `src/math` overrides are removed so musl builds their portable C
+   counterparts. The measured split is printed, so "musl built by tcc" is
+   never claimed for work tcc did not do: **1239 objects by tcc, 111 by the
+   host cc** (§9.14 has the remaining buckets). The resulting `musl-gcc` links and runs a static
    program, which is what stage 2 reports.
 3. **Stages 3 and 4 build and run.** Both are linked `-static` (musl's
    `musl-gcc` specs are `-nostdlib`, so otherwise `ld` would resolve against
@@ -2280,9 +2281,10 @@ What it takes, concretely (updated 2026-11-30):
 - ~~a tcc whose static link binds its PLT/GOT~~ — `scripts/pkg-stages/tcc-static-plt.patch`,
   measured above (and no `PT_TLS` segment is needed);
 - ~~a compiler that can assemble musl's SSE `.s` files and parse the rest of
-  its C~~ — the hybrid policy compiler described above, now at 1223 tcc /
-  127 host objects; the 16 left are tcc's assembler gaps (x87/SSE inline-asm
-  constraints in `src/math/x86_64`), measured in §9.14;
+  its C~~ — the hybrid policy compiler described above, now at 1239 tcc /
+  111 host objects; the remaining host units are `_Complex`, varargs and three
+  SSE assembly files, and the x86_64 math overrides build from musl's
+  portable C sources (§9.14);
 
 The probe is reproducible (`scripts/pkg-bootstrap-probe [--work DIR]
 [--sysroot DIR]`). It attempts every stage in order, reports each as
@@ -2434,19 +2436,29 @@ Measured 2026-11-30, `scripts/pkg-bootstrap-chain` under
 | stage | stored output | sh / tar |
 |---|---|---|
 | `bootstrap_seed` (tcc) | `fe411ab7…ee6c26` | host / host |
-| `musl` | `811ccf78…104ecbf` | host / host |
-| `busybox` | `bf36d1f0…952d4d45` | host / host |
-| `hello` | `23023986…672ff723` | busybox / busybox |
+| `musl` | `1fc410da…e77152a5` | host / host |
+| `busybox` | `ca890d18…21c5efc3` | host / host |
+| `hello` | `9412d565…d02c3d4b` | busybox / busybox |
 
 Stage 2's split is counted strictly by **object**: a `-c` invocation whose
 `-o` target is under `obj/`. A link, or a configure probe that writes its
-throwaway file elsewhere, is not a unit of the library. The result is **1223
-objects by tcc, 127 by the host cc** — 68 `_Complex` units, 40 varargs units,
-3 SSE/`.intel_syntax` assembly files, and 16 `src/math/x86_64` units whose
-inline asm tcc's assembler cannot express (8 x87 `"t"` constraints, 4 SSE
-`"x"`, 2 `"st"` clobber registers, 2 parse failures). `.s`/`.S` stays
-tcc-first: 28 of musl's 31 x86_64 assembly files assemble with tcc, and only
-`expl.s`, `fenv.s` and `sigsetjmp.s` fall back to the host assembler.
+throwaway file elsewhere, is not a unit of the library. The result is **1239
+objects by tcc, 111 by the host cc** — 68 `_Complex` units, 40 varargs units,
+and 3 SSE/`.intel_syntax` assembly files, with **no** rejected units left.
+`.s`/`.S` stays tcc-first: 28 of musl's 31 x86_64 assembly files assemble with
+tcc, and only `expl.s`, `fenv.s` and `sigsetjmp.s` fall back to the host
+assembler.
+
+The last 16 host units were `src/math/x86_64`'s overrides for `fabs`,
+`fabsf`, `fabsl`, `fmodl`, `llrint`, `llrintf`, `llrintl`, `lrint`, `lrintf`,
+`lrintl`, `remainderl`, `rintl`, `sqrt`, `sqrtf`, `sqrtl` and `remquol`, whose
+inline asm needs x87 stack registers (`"t"`), SSE registers (`"x"`) or an `st`
+clobber — operand classes tcc's codegen has no instructions for. Each has a
+portable C implementation in `src/math`, and musl's Makefile drops that
+generic object only while the override exists (`REPLACED_OBJS`), so deleting
+the override compiles the generic source into the same symbol; the stage
+asserts the counterpart is present before removing anything and fails
+otherwise. They are ordinary tcc objects now, not a policy exception.
 
 Three fixes moved **55** units from the host bucket since §9.12's accounting:
 
@@ -2466,7 +2478,7 @@ The earlier “1222 tcc / 183 host” figure is not comparable: it also counted
 54 configure probes tcc compiled and one it rejected (configure runs through
 the same wrapper). Counted by object, that run was **1168 tcc / 182 host**, so
 these 55 units are exactly the movement; the rejected bucket went from 71 to
-**16**.
+16, and the math-override removal above took the last 16 to **0**.
 
 ## §9.10 Task 9.2 — structurally descending self-recursion (2026-11-29)
 

@@ -13,6 +13,21 @@ find musl-1.2.5/src musl-1.2.5/include musl-1.2.5/arch \
     if grep -q '\[static ' "$f"; then sed -i 's/\[static /[/g' "$f"; fi
 done
 
+# musl's x86_64 math overrides reach for asm operand classes tcc's codegen does
+# not have: x87 stack registers (`t`), SSE registers (`x`) and `st` clobbers.
+# Every one of those units has a portable C implementation in src/math, and
+# musl's Makefile drops the generic object only while the override exists
+# (REPLACED_OBJS), so removing the override makes the same symbol come from the
+# generic source and lets tcc compile it.
+for f in fabs fabsf fabsl fmodl llrint llrintf llrintl lrint lrintf lrintl \
+         remainderl rintl sqrt sqrtf sqrtl remquol; do
+    if [ ! -f "musl-1.2.5/src/math/$f.c" ]; then
+        echo "stage 2: no generic src/math/$f.c for the removed $f override" >&2
+        exit 1
+    fi
+    rm -f "musl-1.2.5/src/math/$(uname -m)/$f.c"
+done
+
 # tcc has no `__builtin_va_list`; its x86_64 ABI is the SysV va_list struct.
 # `--config-musl` (stage 1) makes tcc predefine `__DEFINED_va_list`,
 # `__DEFINED___isoc_va_list` and `__isoc_va_list` (`void *`), so musl's own
