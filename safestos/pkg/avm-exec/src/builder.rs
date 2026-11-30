@@ -267,14 +267,23 @@ impl BuildOutcome {
 }
 
 /// The host toolchain a hermetic build may see: the sysroot to bind at its own
-/// path, and the directories that go on the child's `PATH`. Their runtime
-/// closure is expected in `/nix/store`, which every hermetic root carries
-/// read-only; a tool whose interpreter or libraries live elsewhere needs that
-/// directory named in `path` (or bound by the caller) too.
+/// path, the directories that go on the child's `PATH`, and explicit
+/// source→target binds. Their runtime closure is expected in `/nix/store`,
+/// which every hermetic root carries read-only; a tool whose interpreter or
+/// libraries live elsewhere needs that directory named in `path` (or bound by
+/// the caller) too.
+///
+/// `binds` carries the one bind a build cannot derive from a directory: the
+/// shell at `/bin/sh`. A stage script itself is `sh -c`, but `configure`,
+/// `musl-gcc` and anything make invokes through `SHELL=/bin/sh` spawn through
+/// their own shebang, so the root needs that exact path. A bootstrap chain
+/// binds the host shell for the stages before a userland exists and the
+/// userland's own shell afterwards.
 #[derive(Debug, Clone, Default)]
 pub struct HostToolchain {
     pub sysroot: Option<PathBuf>,
     pub path: Vec<PathBuf>,
+    pub binds: Vec<(PathBuf, PathBuf)>,
 }
 
 impl HostToolchain {
@@ -297,7 +306,51 @@ impl HostToolchain {
         for dir in &self.path {
             binds.push((dir.clone(), dir.clone()));
         }
+        binds.extend(self.binds.iter().cloned());
         binds
+    }
+}
+
+/// The programs a stage runs with, instead of the executor's host `sh`/`tar`.
+///
+/// A bootstrap chain uses this after its own userland exists: stage 3 builds
+/// busybox, and stage 4's unpack and script then run with the `sh` and `tar`
+/// symlinks in that output tree. A relative path is resolved inside the
+/// unpacked source tree, so the program must come from a source or dependency
+/// that was unpacked before it is used; when the path does not exist there the
+/// host's bare name is the fallback, which keeps the first unpack (the one
+/// that carries the program) runnable.
+#[derive(Debug, Clone, Default)]
+pub struct BuildRuntime {
+    pub sh: Option<PathBuf>,
+    pub tar: Option<PathBuf>,
+}
+
+impl BuildRuntime {
+    /// The program for `name`: an absolute path as given, a relative path
+    /// joined to the unpacked tree when it is there, and otherwise the host's
+    /// bare name.
+    fn program(&self, tree: &Path, named: Option<&PathBuf>, fallback: &str) -> OsString {
+        match named {
+            Some(path) if path.is_absolute() => path.clone().into_os_string(),
+            Some(path) => {
+                let candidate = tree.join(path);
+                if candidate.exists() {
+                    candidate.into_os_string()
+                } else {
+                    OsString::from(fallback)
+                }
+            }
+            None => OsString::from(fallback),
+        }
+    }
+
+    fn sh(&self, tree: &Path) -> OsString {
+        self.program(tree, self.sh.as_ref(), "sh")
+    }
+
+    fn tar(&self, tree: &Path) -> OsString {
+        self.program(tree, self.tar.as_ref(), "tar")
     }
 }
 
@@ -308,6 +361,7 @@ pub struct Builder<'a> {
     store: &'a dyn BuildStore,
     work_root: PathBuf,
     toolchain: Option<HostToolchain>,
+    runtime: BuildRuntime,
 }
 
 impl<'a> Builder<'a> {
@@ -317,6 +371,7 @@ impl<'a> Builder<'a> {
             store,
             work_root,
             toolchain: None,
+            runtime: BuildRuntime::default(),
         }
     }
 
@@ -325,6 +380,14 @@ impl<'a> Builder<'a> {
     /// build keeps the namespace tier, where the host tree is visible.
     pub fn with_host_toolchain(mut self, toolchain: HostToolchain) -> Self {
         self.toolchain = Some(toolchain);
+        self
+    }
+
+    /// Run the stage's unpacks and script with `runtime` instead of the
+    /// executor's own `sh`/`tar`. The caller binds their directory; inside a
+    /// hermetic root an unbound absolute path is not reachable.
+    pub fn with_runtime(mut self, runtime: BuildRuntime) -> Self {
+        self.runtime = runtime;
         self
     }
 
@@ -365,7 +428,7 @@ impl<'a> Builder<'a> {
         }
         let output = self.runner.run_in_with(
             "Execute",
-            "sh",
+            self.runtime.sh(&src),
             &[OsString::from("-c"), OsString::from(spec.script.clone())],
             &src,
             &env,
@@ -431,9 +494,16 @@ impl<'a> Builder<'a> {
         let binds = self.hermetic_binds(work);
         let output = self.runner.run_in_with(
             "Execute",
-            "tar",
+            self.runtime.tar(src),
             &[
-                OsString::from("-xf"),
+                // `-o` (no-same-owner): the child is userns root, whose id
+                // map does not contain the tarball's uid/gid, so restoring
+                // ownership fails with EINVAL. Busybox tar spells the same
+                // option `-o`, which matters for the stage that unpacks with
+                // its own userland.
+                OsString::from("-x"),
+                OsString::from("-o"),
+                OsString::from("-f"),
                 path.clone().into_os_string(),
                 OsString::from("-C"),
                 src.as_os_str().to_os_string(),
@@ -790,6 +860,7 @@ mod tests {
             HostToolchain {
                 sysroot: Some(sysroot.path().to_path_buf()),
                 path: vec![tools.path().to_path_buf()],
+                binds: Vec::new(),
             },
         );
         let script = format!(
@@ -808,6 +879,48 @@ mod tests {
         );
         assert_eq!(
             std::fs::read_to_string(outcome.out_dir.join("probe")).unwrap(),
+            "ok"
+        );
+    }
+
+    /// A stage can run with a shell from its own unpacked tree: the runtime
+    /// shell must be the one that executes the script, not the host's, and a
+    /// tree without one still falls back to the host shell.
+    #[test]
+    fn a_runtime_shell_from_the_tree_runs_the_stage() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("bin")).unwrap();
+        let sh = dir.path().join("bin/sh");
+        std::fs::write(
+            &sh,
+            "#!/bin/sh\nprintf used > \"$out/used-shell\"\nexec /bin/sh \"$@\"\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&sh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let archive = canonical_archive(dir.path()).unwrap().0;
+        let store = store_with("src-1", archive);
+        let work = tempfile::tempdir().unwrap();
+        let runner = runner();
+        let builder =
+            Builder::new(&runner, &store, work.path().to_path_buf()).with_runtime(BuildRuntime {
+                sh: Some(PathBuf::from("bin/sh")),
+                tar: None,
+            });
+        let outcome = builder
+            .build(&build_spec("printf ok > \"$out/marker\"\n"))
+            .expect("build");
+        assert!(outcome.succeeded(), "stderr={}", outcome.stderr);
+        assert!(
+            outcome.out_dir.join("used-shell").exists(),
+            "the tree's shell did not run the stage: {}",
+            outcome.stderr
+        );
+        assert_eq!(
+            std::fs::read_to_string(outcome.out_dir.join("marker")).unwrap(),
             "ok"
         );
     }

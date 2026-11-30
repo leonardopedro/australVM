@@ -98,6 +98,23 @@ COMMANDS (implemented over the real subsystems):
                                build exits 1 with `EPERM: capability
                                denied for action Execute` and no tool
                                process ever existed.
+  build-chain <plan.json> --scripts <dir> [--target NAME]
+        [--work <dir>] [--policy <cedar.txt>] [--hermetic]
+        [--sysroot <dir>] [--tool-path <dir>]... [--bind SRC[:DST]]...
+        [--env KEY=VALUE]...
+                               run a plan dependency-first. Each stage's own
+                               `sources` are fetched, and each dependency's
+                               stored output archive is added as a source, so
+                               `dependencies` is a real content-address edge,
+                               not just an ordering hint. A dependency's
+                               output directory is bound at its built path
+                               and exported as AVM_<NAME>_OUT.
+                               The first dependency output carrying bin/sh
+                               and bin/tar becomes the stage's shell and
+                               unpacker: that is how stage 3's busybox
+                               supplies `sh` and `tar` to stage 4, while
+                               stages 1-3 use the host toolchain. The report
+                               names the supplier per stage.
   build-derivation <plan.json> --name <derivation> --script <file>
         [--work <dir>] [--policy <cedar.txt>] [--hermetic]
         [--sysroot <dir>] [--tool-path <dir>]...
@@ -268,6 +285,7 @@ fn run(argv: &[String]) -> Result<Option<String>, i32> {
         "get" => cmd_get(&ctx, args),
         "build" => cmd_build(&ctx, args),
         "build-derivation" => cmd_build_derivation(&ctx, args),
+        "build-chain" => cmd_build_chain(&ctx, args),
         "load" => cmd_load(&ctx, args),
         "push" => cmd_push(&ctx, args),
         "pull" => cmd_pull(&ctx, args),
@@ -879,22 +897,55 @@ fn run_tool(
     hint: &str,
 ) -> Result<std::process::Output, String> {
     match runner {
-        None => Command::new(program)
-            .args(args)
-            .output()
-            .map_err(|e| format!("cannot run `{}` ({e}); {hint}", program.display())),
+        None => {
+            // A caller can write a tool and run it immediately (the CLI tests
+            // build fake `austral`/`cps2cell` scripts this way). In a parallel
+            // test process another thread may fork between the write and this
+            // exec, and the child briefly holds the write fd, which makes the
+            // exec fail with `ETXTBSY`. That is transient: retry instead of
+            // reporting "text file busy" as a build failure.
+            let mut attempts = 0;
+            loop {
+                match Command::new(program).args(args).output() {
+                    Err(e)
+                        if e.kind() == std::io::ErrorKind::ExecutableFileBusy && attempts < 20 =>
+                    {
+                        attempts += 1;
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                    other => {
+                        return other.map_err(|e| {
+                            format!("cannot run `{}` ({e}); {hint}", program.display())
+                        });
+                    }
+                }
+            }
+        }
         Some(runner) => {
             let env: Vec<(String, String)> = std::env::var("LD_LIBRARY_PATH")
                 .map(|v| vec![("LD_LIBRARY_PATH".to_string(), v)])
                 .unwrap_or_default();
-            runner
-                .run_with_env("Execute", program, args, &[], &env)
-                .map_err(|e| match e {
-                    // A refusal keeps its own `EPERM: …` text: wrapping it as
-                    // "cannot run …" would bury the errno class.
-                    avm_exec::RunnerError::Denied(_) => e.to_string(),
-                    _ => format!("cannot run `{}` ({e}); {hint}", program.display()),
-                })
+            let mut attempts = 0;
+            loop {
+                match runner.run_with_env("Execute", program, args, &[], &env) {
+                    Err(avm_exec::RunnerError::Io(e))
+                        if e.kind() == std::io::ErrorKind::ExecutableFileBusy && attempts < 20 =>
+                    {
+                        attempts += 1;
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                    Err(e) => {
+                        return Err(match e {
+                            // A refusal keeps its own `EPERM: …` text:
+                            // wrapping it as "cannot run …" would bury the
+                            // errno class.
+                            avm_exec::RunnerError::Denied(_) => e.to_string(),
+                            _ => format!("cannot run `{}` ({e}); {hint}", program.display()),
+                        });
+                    }
+                    Ok(output) => return Ok(output),
+                }
+            }
         }
     }
 }
@@ -1525,6 +1576,7 @@ fn cmd_build_derivation(ctx: &Ctx, args: &[String]) -> Result<String, String> {
         builder = builder.with_host_toolchain(avm_exec::HostToolchain {
             sysroot,
             path: tool_paths,
+            binds: Vec::new(),
         });
     }
     let outcome = builder.build(&spec).map_err(|e| e.to_string())?;
@@ -1553,6 +1605,236 @@ fn cmd_build_derivation(ctx: &Ctx, args: &[String]) -> Result<String, String> {
             outcome.status, outcome.stderr
         ))
     }
+}
+
+/// `build-chain <plan.json> --scripts DIR [--target NAME] ...` — run the
+/// plan's derivations dependency-first, threading each stage's stored output
+/// into its dependents.
+///
+/// A derivation's `sources` are its own content addresses; its `dependencies`
+/// are other derivations in the same plan, and each dependent additionally
+/// receives the dependency's *output* archive (the manifest digest the stage
+/// just stored), so the chain is content-addressed end to end rather than a
+/// sequence of builds that happen to share a work directory. A dependency's
+/// output directory is also bound at its built path (musl's `musl-gcc` bakes
+/// its prefix into the generated specs, so relocating the tree would break
+/// it) and named by an `AVM_<NAME>_OUT` variable.
+///
+/// The first dependency output that carries `bin/sh` and `bin/tar` becomes the
+/// stage's shell and unpacker (`BuildRuntime`). That is the bootstrap's own
+/// userland rule: stages 1–3 run on the declared host closure, stage 3 builds
+/// busybox, and stage 4 is the first stage unpacked and run by a tool it did
+/// not inherit. The report names which stage supplied each program.
+fn cmd_build_chain(ctx: &Ctx, args: &[String]) -> Result<String, String> {
+    let pos = positionals(args);
+    let plan_path = *pos
+        .first()
+        .ok_or_else(|| "build-chain needs a plan JSON".to_string())?;
+    let scripts = flag(args, "--scripts").ok_or_else(|| {
+        "build-chain needs --scripts <dir> (one <name>.sh per derivation)".to_string()
+    })?;
+    let scripts_dir =
+        std::fs::canonicalize(scripts).map_err(|e| format!("scripts dir {scripts}: {e}"))?;
+    let text = std::fs::read_to_string(plan_path).map_err(|e| format!("read {plan_path}: {e}"))?;
+    let doc: serde_json::Value =
+        serde_json::from_str(&text).map_err(|e| format!("parse {plan_path}: {e}"))?;
+    let derivations = doc
+        .get("derivations")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| format!("{plan_path} has no `derivations` array"))?;
+    let plan = load_plan(plan_path)?;
+    let graph = plan
+        .resolve(flag(args, "--target"))
+        .map_err(|e| e.to_string())?;
+
+    let policy = match flag(args, "--policy") {
+        Some(path) => std::fs::read_to_string(path).map_err(|e| format!("read {path}: {e}"))?,
+        None => "permit(principal, action, resource);".to_string(),
+    };
+    let sandbox = avm_exec::Sandbox::new(serde_json::json!([]), &policy)
+        .map_err(|e| format!("cedar: {e}"))?;
+    let hermetic = args.iter().any(|a| a == "--hermetic");
+    let runner = Runner::new(sandbox).hermetic(hermetic);
+    let store = open_store(ctx)?;
+    let work = PathBuf::from(flag(args, "--work").unwrap_or("target/avm-build"));
+    let mut toolchain = avm_exec::HostToolchain {
+        sysroot: flag(args, "--sysroot").map(PathBuf::from),
+        path: args
+            .iter()
+            .enumerate()
+            .filter(|(_, a)| a.as_str() == "--tool-path")
+            .filter_map(|(i, _)| args.get(i + 1))
+            .map(PathBuf::from)
+            .collect(),
+        binds: args
+            .iter()
+            .enumerate()
+            .filter(|(_, a)| a.as_str() == "--bind")
+            .filter_map(|(i, _)| args.get(i + 1))
+            .map(|value| match value.split_once(':') {
+                Some((source, target)) => (PathBuf::from(source), PathBuf::from(target)),
+                None => (PathBuf::from(value), PathBuf::from(value)),
+            })
+            .collect(),
+    };
+    // The stage scripts and their support files (the tcc patch) are read by
+    // the scripts themselves; a hermetic root has no copy otherwise.
+    toolchain.path.push(scripts_dir.clone());
+
+    let mut common_env: Vec<(String, String)> = vec![(
+        "AVM_STAGE_DIR".to_string(),
+        scripts_dir.display().to_string(),
+    )];
+    if let Some(sysroot) = &toolchain.sysroot {
+        common_env.push(("AVM_SYSROOT".to_string(), sysroot.display().to_string()));
+    }
+    for value in args
+        .iter()
+        .enumerate()
+        .filter(|(_, a)| a.as_str() == "--env")
+        .filter_map(|(i, _)| args.get(i + 1))
+    {
+        let (key, val) = value
+            .split_once('=')
+            .ok_or_else(|| format!("--env wants KEY=VALUE, got `{value}`"))?;
+        common_env.push((key.to_string(), val.to_string()));
+    }
+
+    let mut built: Vec<(String, avm_exec::BuildOutcome)> = Vec::new();
+    let mut report: Vec<serde_json::Value> = Vec::new();
+    for name in &graph.order {
+        let value = derivations
+            .iter()
+            .find(|d| d.get("name").and_then(|n| n.as_str()) == Some(name.as_str()))
+            .ok_or_else(|| format!("plan JSON has no entry for `{name}`"))?;
+        let dependencies: Vec<String> = value
+            .get("dependencies")
+            .map(|d| {
+                d.as_array()
+                    .ok_or_else(|| format!("`{name}`: dependencies must be an array"))
+                    .and_then(|items| {
+                        items
+                            .iter()
+                            .map(|v| {
+                                v.as_str().map(str::to_string).ok_or_else(|| {
+                                    format!("`{name}`: dependencies must be strings")
+                                })
+                            })
+                            .collect::<Result<_, _>>()
+                    })
+            })
+            .transpose()?
+            .unwrap_or_default();
+        let script_path = scripts_dir.join(format!("{name}.sh"));
+        let script = std::fs::read_to_string(&script_path)
+            .map_err(|e| format!("read {}: {e}", script_path.display()))?;
+        let mut spec = avm_exec::BuildSpec::from_json(value, script).map_err(|e| e.to_string())?;
+
+        // Dependency outputs first: the first dependency archive that carries
+        // a shell is also this stage's unpacker, so an archive holding `tar`
+        // must be unpacked before the ones it will unpack.
+        let own_sources = std::mem::take(&mut spec.sources);
+        let mut sources = Vec::with_capacity(dependencies.len() + own_sources.len());
+        let mut runtime = avm_exec::BuildRuntime::default();
+        let mut runtime_supplier: Option<String> = None;
+        let mut dependency_env: Vec<(String, String)> = Vec::new();
+        for dependency in &dependencies {
+            let outcome = built
+                .iter()
+                .find(|(built_name, _)| built_name == dependency)
+                .map(|(_, outcome)| outcome)
+                .ok_or_else(|| {
+                    format!("`{name}` depends on `{dependency}`, which the chain has not built")
+                })?;
+            let digest = outcome.stored_digest.clone().ok_or_else(|| {
+                format!("`{dependency}` finished without a stored output to give `{name}`")
+            })?;
+            sources.push(digest);
+            dependency_env.push((
+                format!(
+                    "AVM_{}_OUT",
+                    dependency.to_uppercase().replace(['-', '.'], "_")
+                ),
+                outcome.out_dir.display().to_string(),
+            ));
+            toolchain.path.push(outcome.out_dir.clone());
+            if runtime_supplier.is_none()
+                && outcome.out_dir.join("bin/sh").exists()
+                && outcome.out_dir.join("bin/tar").exists()
+            {
+                runtime.sh = Some(PathBuf::from("bin/sh"));
+                runtime.tar = Some(PathBuf::from("bin/tar"));
+                runtime_supplier = Some(dependency.clone());
+            }
+        }
+        sources.extend(own_sources);
+        spec.sources = sources;
+        spec.env_vars.extend(common_env.iter().cloned());
+        spec.env_vars.extend(dependency_env);
+
+        // Nested scripts reach their own interpreter through the shebang at
+        // `/bin/sh`; a hermetic root has neither. Before a userland exists the
+        // declared host shell is the one that runs them, and once a dependency
+        // supplies a shell, that shell's binary is bound at `/bin/sh` instead.
+        let mut stage_toolchain = toolchain.clone();
+        let host_shell = match &runtime_supplier {
+            Some(supplier) => built
+                .iter()
+                .find(|(built_name, _)| built_name == supplier)
+                .map(|(_, outcome)| outcome.out_dir.join("bin/sh")),
+            None => None,
+        };
+        let shell = match host_shell {
+            Some(shell) => std::fs::canonicalize(&shell).map_err(|e| {
+                format!(
+                    "`{name}`: {} supplies bin/sh but it cannot be resolved: {e}",
+                    runtime_supplier.as_deref().unwrap_or("the stage")
+                )
+            })?,
+            None => std::fs::canonicalize("/bin/sh")
+                .map_err(|e| format!("`{name}`: no host /bin/sh to bind: {e}"))?,
+        };
+        stage_toolchain
+            .binds
+            .push((shell, PathBuf::from("/bin/sh")));
+        let builder = avm_exec::Builder::new(&runner, &store, work.clone())
+            .with_host_toolchain(stage_toolchain)
+            .with_runtime(runtime.clone());
+        let outcome = builder.build(&spec).map_err(|e| format!("`{name}`: {e}"))?;
+        let stdout_tail: String = {
+            let chars: Vec<char> = outcome.stdout.chars().rev().take(1500).collect();
+            chars.into_iter().rev().collect()
+        };
+        let entry = serde_json::json!({
+            "derivation": name,
+            "version": spec.version,
+            "dependencies": dependencies,
+            "status": if outcome.succeeded() {
+                "success".to_string()
+            } else {
+                format!("{}", outcome.status)
+            },
+            "tree_digest": outcome.tree_digest,
+            "stored_digest": outcome.stored_digest,
+            "files": outcome.files,
+            "bytes": outcome.bytes,
+            "sh": runtime_supplier.clone().unwrap_or_else(|| "host".to_string()),
+            "tar": runtime_supplier.unwrap_or_else(|| "host".to_string()),
+            "stdout_tail": stdout_tail,
+            "hermetic": runner.hermetic_active(),
+        });
+        report.push(entry);
+        if !outcome.succeeded() {
+            return Err(format!(
+                "stage `{name}` failed ({})\n{}\nstderr:\n{}",
+                outcome.status,
+                serde_json::Value::Array(report),
+                outcome.stderr
+            ));
+        }
+        built.push((name.clone(), outcome));
+    }
+    Ok(serde_json::Value::Array(report).to_string())
 }
 
 /// Compile Austral source modules to an AVCE container, returning the

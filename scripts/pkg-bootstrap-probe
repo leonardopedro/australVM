@@ -26,7 +26,7 @@
 #
 # and one source patch (`[static N]` array parameters, C99 syntax tcc does not
 # parse). Stage 1 additionally carries one small tcc patch
-# (`scripts/pkg-tcc-static-plt.patch`): the --config-musl build skips `.got`
+# (`scripts/pkg-stages/tcc-static-plt.patch`): the --config-musl build skips `.got`
 # relocation and only binds PLT slots when it emits a .dynamic section, so a
 # static link jumps through a zero GOT entry before musl startup runs. That,
 # not tcc's missing PT_TLS segment, was why a tcc-linked program did not run:
@@ -113,7 +113,7 @@ stage1_tool=0
 if ! ( cd "$WORK" && tar xjf "$SOURCES/tcc-0.9.27.tar.bz2" ) >"$LOGS/s1-unpack.log" 2>&1; then
     stage_gap 1 "unpack tcc-0.9.27" "$(tail -1 "$LOGS/s1-unpack.log")"
 elif ! ( cd "$WORK/tcc-0.9.27" \
-         && patch -p1 <"$ROOT/scripts/pkg-tcc-static-plt.patch" ) >"$LOGS/s1-patch.log" 2>&1; then
+         && patch -p1 <"$ROOT/scripts/pkg-stages/tcc-static-plt.patch" ) >"$LOGS/s1-patch.log" 2>&1; then
     stage_gap 1 "patch tcc's static PLT binding" "$(tail -2 "$LOGS/s1-patch.log" | head -1)"
 elif ! ( cd "$WORK/tcc-0.9.27" \
          && ./configure --cc="${CC:-cc}" --config-musl --prefix="$WORK/stage1" \

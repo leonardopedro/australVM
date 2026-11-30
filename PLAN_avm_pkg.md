@@ -202,7 +202,8 @@ sha256 — all four match:
 Recompiling the recipes with `--emit-derivations --pkg-totality=true`
 yields a plan.json whose four entries carry those `sources` and
 `totality: proven`; `avm-pkg drv-hash plan.json hello` resolves the chain
-(`b073a1cc…cef98` for `hello`). The tarballs live in `target/pkg-sources/`
+(`81ad6f11…9a495` for `hello`; it moved when `hello` gained its `busybox`
+build dependency in §9.14). The tarballs live in `target/pkg-sources/`
 and the populated store in `target/pkg-store/` (both git-ignored); the
 cell digests are reproducible from the `put` commands because the
 identity covers name+version+content. Checked, not assumed: repeating the
@@ -287,8 +288,9 @@ negative control (`41 -> 42` reported different) exits 1.
 * Bootstrap `put`s into a **fresh** store (`/tmp/avm-fresh-store`) printed
   `55b85fce…e4da11`, `40532f98…bfcad3`, `bf28e188…9876d`, `3321eda4…04f1` —
   the four digests pinned in `Bootstrap.aum`, still byte-identical.
-* The §3 `build` command reproduces `drv_hash b073a1cc…cef98` (the
-table's `hello` plan hash). Its output cell is now **11,160 bytes**
+* The §3 `build` command reproduces `drv_hash 81ad6f11…9a495` (the
+table's `hello` plan hash, after `hello` gained its `busybox` dependency in
+§9.14). Its output cell is now **11,160 bytes**
 (`1 chunk`) against the 6,632 bytes recorded 2026-11-17: the CPS/JIT path
 changed since (memory opcodes lowered from source, the `uk_*` kernel
 symbols registered), so the size row is a dated measurement, not a
@@ -577,8 +579,9 @@ LD_LIBRARY_PATH=$PWD/safestos/cranelift/target/release \
 
 Swapping only the policy for `permit(principal, action, resource);` and the
 store path for a fresh one makes the same build succeed *inside* the
-runner: 4 functions, 1 import, 76 relocations, `drv_hash b073a1cc…` (the
-same derivation as the ungated bootstrap export, §4.10). The pair is the
+runner: 4 functions, 1 import, 76 relocations, `drv_hash 81ad6f11…` (the
+same derivation as the ungated bootstrap export, §4.10; the id moved when
+§9.14 made `hello` depend on `busybox`). The pair is the
 row: the gate is the only difference between the two runs.
 
 **4.14 The loader: gating a cell's own calls.** §4.13 fences the processes
@@ -2230,7 +2233,7 @@ statically linked busybox and hello. Two findings changed the shape:
    `final_sections_reloc` skips `.got` relocation and `tcc_output_elf` only
    calls `relocate_plt` when it emits a `.dynamic` section, so every PLT
    slot stayed zero and the unadjusted rip-relative jump left the stub
-   pointing into the code it follows. `scripts/pkg-tcc-static-plt.patch`
+   pointing into the code it follows. `scripts/pkg-stages/tcc-static-plt.patch`
    (two hunks, applied by the probe before `configure`) restores both, after
    which a static program runs — including one calling `printf` and reading
    `errno`, which go through the thread pointer — and `readelf -l` still shows
@@ -2268,10 +2271,12 @@ What it takes, concretely (updated 2026-11-30):
   `Runner::run_in_with` binds the work tree, sysroot and tool directories into
   the pivot root, and `avm-pkg build-derivation --hermetic --sysroot DIR
   --tool-path DIR` is measured compiling a C program there (§9.13);
-- `busybox`'s stage needs a `sh` and `tar` inside the root — the thing the
-  stage itself produces — so the fourth stage's hermetic shape needs a
-  decision about which stage supplies them;
-- ~~a tcc whose static link binds its PLT/GOT~~ — `scripts/pkg-tcc-static-plt.patch`,
+- ~~`busybox`'s stage needs a `sh` and `tar` inside the root — the thing the
+  stage itself produces~~ — decided and measured in §9.14: **stage 3's
+  busybox supplies both to stage 4**, while stages 1–3 and every unpack of a
+  stage's own source use the declared host closure (a stage cannot unpack
+  itself with a tool it has not built yet);
+- ~~a tcc whose static link binds its PLT/GOT~~ — `scripts/pkg-stages/tcc-static-plt.patch`,
   measured above (and no `PT_TLS` segment is needed);
 - ~~a compiler that can assemble musl's SSE `.s` files and parse the rest of
   its C~~ — the hybrid policy compiler described above, measured at 1193 tcc /
@@ -2359,6 +2364,76 @@ to the same digest). `cargo clippy -p avm-exec --all-targets -- -D warnings`
 is clean; `avm-cli` still has two pre-existing clippy findings (`positionals`'
 needless lifetime, a `try_into` on an already-`[u8; 32]`) that this change did
 not introduce.
+
+## §9.14 Task 9.2 — the four-stage chain runs hermetically (2026-11-30)
+
+`avm-pkg build-chain <plan.json> --scripts DIR` runs the plan's derivations
+dependency-first in one hermetic session, and the four-stage bootstrap now
+completes there. It is the executor from §9.13 plus three rules:
+
+1. **A dependency edge is a content address.** Each dependent additionally
+   receives the manifest digest its dependency just stored, ahead of its own
+   `sources`, so the dependency's output tree is unpacked into the build tree
+   (`AVM_<NAME>_OUT` also names the bound output directory, because musl's
+   `musl-gcc` bakes its prefix into the generated specs and cannot be
+   relocated). The order is `Plan::resolve`, so `--target hello` builds
+   `bootstrap_seed` → `musl` → `busybox` → `hello`.
+2. **The first dependency output with `bin/sh` and `bin/tar` becomes the
+   stage's userland.** That is the answer to which stage supplies them:
+   **stage 3 (busybox) supplies `sh` and `tar` to stage 4.** Stage 4's source
+   archive is unpacked by `bin/tar`, its script runs under `bin/sh`, and the
+   canonical busybox binary is bound at `/bin/sh` so the `#!/bin/sh` in
+   `configure`, `Makefile` recipes and `install.sh` all reach it. Stages 1–3
+   bind the host `/bin/sh`; every stage's *own* archive is unpacked by the
+   executor's host `tar`, since a stage cannot use a tool it has not built.
+   `stdlib/pkg/Bootstrap.aum` gained the `hello → busybox` edge for exactly
+   this reason, which moved `hello`'s Merkle id to `81ad6f11…9a495`.
+3. **The report names the supplier per stage** (`"sh":"host"` or
+   `"busybox"`, `"hermetic":true`) instead of leaving the decision implicit.
+
+Four hermetic-only facts were found by running it, and each is why the run is
+now green rather than a claim:
+
+- GNU tar restores the tarball's uid/gid and fails `EINVAL` as userns root,
+  so the executor extracts with `-o` (`--no-same-owner`; busybox tar spells
+  it the same way);
+- `configure`/`make` redirect to `/dev/null` (and `/dev/zero`), which a bare
+tmpfs root lacks; the prelude now binds those device nodes;
+- an absolute program path must keep the name it was invoked by: canonicalizing
+  `bin/tar` (a busybox symlink) made `argv[0]` the multiplexer and busybox
+  read `-xof` as an applet name. Absolute programs are now left as given.
+- the declared host compiler may carry a `libatomic_asneeded` stub outside its
+  search path (GCC 16 in this devshell), so the chain passes that directory
+  when it exists; GCC 15 has no such marker.
+
+Two relocatability fixes belong to the stages: `musl-gcc` must default to the
+host `gcc`, not the stage-2 policy wrapper (which lives under the stage's
+unpacked tree and is gone by stage 3), and GNU hello's release tarball must be
+kept from re-running `aclocal`/`autoheader`/`gperf` after the canonical
+archive's zero mtimes (a uniform old time before `configure`, then the
+shipped `*.h` files newer than `config.status`).
+
+Measured 2026-11-30, `scripts/pkg-bootstrap-chain` under
+`nix develop "git+file://$PWD#ocaml"` (all four stages `status: success`,
+`"hermetic": true`):
+
+| stage | stored output | sh / tar |
+|---|---|---|
+| `bootstrap_seed` (tcc) | `a301f5c6…60cb63` | host / host |
+| `musl` | `0abb6225…324e2b` | host / host |
+| `busybox` | `d9609413…706a67` | host / host |
+| `hello` | `5ed1ed10…e0ba71f` | busybox / busybox |
+
+Stage 2's split, now counted by **object** (a link or a configure probe is not
+a compile): **1222 objects by tcc, 183 by the host cc** — 68 `_Complex` units,
+40 varargs units, 3 SSE/`.intel_syntax` assembly files, and 72 units tcc
+rejects (mostly 35 inline-asm constraint files plus the varargs parses). The
+tcc count rose by 29 because `.s`/`.S` is now tcc-first: 28 of musl's 31
+x86_64 assembly files assemble with tcc, and only the 3 it cannot (`expl.s`,
+`fenv.s`, `sigsetjmp.s`) fall back to the host assembler. The old “1193 tcc /
+84 host” figure counted only the tcc-failure bucket and silently omitted the
+pre-routed complex/varargs/assembly objects; under that older accounting the
+rejected bucket is **72**, i.e. it did shrink, but 183 is the honest total.
 
 ## §9.10 Task 9.2 — structurally descending self-recursion (2026-11-29)
 

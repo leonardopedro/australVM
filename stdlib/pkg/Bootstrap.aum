@@ -13,6 +13,10 @@ data (and the text reader in `avm-cas/tests/bootstrap_recipes.rs` can pin
 each field); they name `stdenv.build` directly, and dependency edges are
 the literal names of other derivations in the plan.
 
+The `hello` recipe depends on `busybox` as well as `musl`: the hermetic
+chain (PLAN_avm_pkg.md §9.14) runs stage 4 with stage 3's `sh` and `tar`, so
+that edge is a build input, not just an ordering hint.
+
 Every `Nil()` carries a type cast: a bare `Nil()` inside a record field
 or a `Cons` tail is a generic constructor with no type evidence, and the
 type checker rejects it as ambiguous (the field's expected type does not
@@ -78,7 +82,9 @@ module body Bootstrap is
             tail => Nil(): List[Span[Nat8, Static]]),
         dependencies => Cons(
             head => "musl",
-            tail => Nil(): List[Span[Nat8, Static]]),
+            tail => Cons(
+                head => "busybox",
+                tail => Nil(): List[Span[Nat8, Static]])),
         env_vars => Cons(
             head => Pair(first => "CFLAGS", second => "-O2"),
             tail => Nil(): List[Pair[Span[Nat8, Static], Span[Nat8, Static]]]),

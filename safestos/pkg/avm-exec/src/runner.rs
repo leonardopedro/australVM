@@ -518,7 +518,20 @@ impl Runner {
 /// fails after the root already exists.
 fn resolve_program(program: &OsStr) -> Result<PathBuf, RunnerError> {
     let path = Path::new(program);
-    if path.is_absolute() || path.components().count() > 1 {
+    if path.is_absolute() {
+        // Keep the invoked name: a busybox applet is a symlink to `busybox`,
+        // and canonicalizing it would make argv[0] the multiplexer, so
+        // `bin/tar` would be read as the applet name instead of selecting it.
+        return if path.exists() {
+            Ok(path.to_path_buf())
+        } else {
+            Err(RunnerError::Io(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("hermetic: {program:?} does not exist"),
+            )))
+        };
+    }
+    if path.components().count() > 1 {
         return std::fs::canonicalize(path).map_err(RunnerError::Io);
     }
     let dirs = std::env::var_os("PATH").unwrap_or_default();
@@ -556,6 +569,14 @@ mkdir -p "$root/nix/store" "$root/proc" "$root/dev" "$root/oldroot" "$root$(dirn
 mount --bind /nix/store "$root/nix/store"
 mount -t proc proc "$root/proc"
 ln -s /proc/self/fd "$root/dev/fd"
+# configure/make redirect to /dev/null; a bare tmpfs root has no device nodes,
+# and mknod in a userns is not portable, so bind the host's over a placeholder.
+for dev in null zero; do
+  if [ ! -e "$root/dev/$dev" ]; then
+    touch "$root/dev/$dev"
+    mount --bind "/dev/$dev" "$root/dev/$dev"
+  fi
+done
 mkdir -p "$root$stage"
 mount --bind "$stage" "$root$stage"
 while IFS= read -r src && IFS= read -r dst; do
