@@ -6930,10 +6930,29 @@ single term. `--selftest` carries the small-scale controls: a chunked artifact m
 emit at least one local theorem, must refuse a corrupted byte in *each* local theorem's stream, and
 must leave every statement smaller than the single-statement build.
 
-`CtxOkP.extend` (18,602 rules) and `TgtNodePres.kit._proof_1` (65,334 rules) are still not
-measured: their `.mm1` files do not exist locally — the memo keeps statements, not proofs — so
-checking them needs the sweep (`--only`). The per-statement store model now says what to expect and
-the emitter reports it, so the sweep can go straight to the measurement rather than to a guess.
+The other two 4c rows have now been measured, and they part company with this one. Their `.mm1`
+files do not exist locally — the memo keeps statements, not proofs — so the sweep had to make them:
+`lean-proof-scan capstone.ndjson ConLeche.Model … --only=<both names> --keep-proofs --no-memo`
+closed both in **126.2 s** (`extend` 18,602 rules / 2,868 assumptions, `kit._proof_1` 65,334 /
+12,042), and `mm0-c` accepted the `.mmb` that sweep compiled for each — 1,825,952 B and
+10,140,336 B, both well inside 2²⁷, so 4c is reached for all three rows.
+
+What is *not* reached is this emitter's share of it. `mmb_emit.py --artifact … --chunk-store-bytes
+100000000` on `CtxOkP.extend` had no artifact after 13 minutes and 24 GB RSS (the machine has 30 GB),
+against 2:43 / 3.75 GB for the larger `.mm1` of `declQuotPB_at`. The sampled stack sits in
+`_plan_proof` → `unify` → `unfold` → `_inst`, i.e. still in unification, not in emission. Memoising
+`unfold` by expression cut the growth in the first minutes about tenfold (2.5 GB at 2:02 instead of
+25 GB at 7:01) but the same wall arrived by 13:07, and on `declQuotPB_at` the memo was byte-identical
+and exactly as fast (2:43, 3.75 GB) — so repeated unfolding is a symptom, not the cause. The cause is
+architectural: `_plan_proof` resolves one statement per rule and keeps it, so the plan costs
+Σ|statement| over 18,602 rules, which `declQuotPB_at`'s shallow-but-numerous strictures do not pay
+but `extend`'s deep ones do. Cutting a row into local theorems therefore still needs a streaming
+partitioner — count in a pass, cut, then re-emit — before it can be applied to a row of that shape.
+The memo was measured, and then dropped rather than kept unbounded.
+
+`--chunk-store-bytes` is also not wired into `scripts/lean-proof-scan`, which still calls `mm0-rs
+compile`: the artifact measurements above are separate `mmb_emit.py` runs on the directories the
+sweep leaves behind.
 
 Rungs 4d–4f are not started. The `scripts/verify-invariants` run and the full 3,975-row closure
 count are therefore not yet re-measured; the last recorded closure count remains **3,871 / 3,975**
