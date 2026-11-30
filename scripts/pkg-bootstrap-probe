@@ -19,10 +19,12 @@
 #   .s / .S                -> tcc first; 3 SSE/`.intel_syntax` files fall
 #                             back to the host assembler
 #   src/complex/*          -> host cc (tcc has no `_Complex`)
-#   units using va_start…  -> host cc (with musl's headers tcc emits calls to
-#                             `__builtin_va_start`, which its libtcc1 lacks)
 #   anything tcc rejects   -> host cc (the remaining SSE/x87 asm constraints)
 #   everything else        -> tcc
+#
+# The varargs units use tcc's own x86_64 va_list helpers through the forced
+# header below (they used to go to the host cc because musl's
+# `__builtin_va_*` spelling is unimplemented by tcc's x86_64 backend).
 #
 # and one source patch (`[static N]` array parameters, C99 syntax tcc does not
 # parse). Stage 1 additionally carries one small tcc patch
@@ -56,7 +58,7 @@ while [ $# -gt 0 ]; do
         --work) WORK=${2:-}; shift 2 ;;
         --sysroot) SYSROOT=${2:-}; shift 2 ;;
         -h|--help)
-            sed -n '2,44p' "$0" | sed 's/^# \{0,1\}//'
+            sed -n '2,49p' "$0" | sed 's/^# \{0,1\}//'
             exit 0 ;;
         *) echo "unknown argument: $1" >&2; exit 2 ;;
     esac
@@ -161,7 +163,12 @@ TCC_COUNT="$WORK/tcc-musl-count"
 # __va_list_struct array, so this names that type for musl's headers.
 # `--config-musl` makes tcc predefine `__DEFINED_va_list` and
 # `__isoc_va_list` (`void *`), so those are undone first: one type has to
-# name both spellings musl's declarations use.
+# name both spellings musl's declarations use. musl's `stdarg.h` would then
+# express the operations as `__builtin_va_*`, which tcc 0.9.27 implements only
+# for arm64; its x86_64 backend has `__va_start`/`__va_arg` helpers driven by
+# `__builtin_frame_address(0)`. Suppressing the header (`_STDARG_H`) and
+# providing the same helpers as `static inline` functions keeps each object
+# self-contained, so the musl libc a host compiler links needs no libtcc1.a.
 cat >"$TCC_VA_H" <<'EOF'
 #ifndef _AVM_TCC_VA_H
 #define _AVM_TCC_VA_H
@@ -179,6 +186,48 @@ typedef __va_list_struct va_list[1];
 #define __DEFINED_va_list 1
 #undef __isoc_va_list
 #define __isoc_va_list __va_list_struct *
+#define _STDARG_H 1
+enum __avm_va_arg_type { __avm_gen_reg, __avm_float_reg, __avm_stack };
+static inline void __avm_va_start(__va_list_struct *ap, void *fp)
+{
+    *ap = *(__va_list_struct *)((char *)fp - 16);
+    ap->overflow_arg_area = (char *)fp + ap->overflow_offset;
+    ap->reg_save_area = (char *)fp - 176 - 16;
+}
+static inline void *__avm_va_arg(__va_list_struct *ap, int arg_type, int size,
+                                 int align)
+{
+    size = (size + 7) & ~7;
+    align = (align + 7) & ~7;
+    switch (arg_type) {
+    case __avm_gen_reg:
+        if (ap->gp_offset + size <= 48) {
+            ap->gp_offset += size;
+            return ap->reg_save_area + ap->gp_offset - size;
+        }
+        goto use_overflow_area;
+    case __avm_float_reg:
+        if (ap->fp_offset < 128 + 48) {
+            ap->fp_offset += 16;
+            return ap->reg_save_area + ap->fp_offset - 16;
+        }
+        size = 8;
+        goto use_overflow_area;
+    case __avm_stack:
+    use_overflow_area:
+        ap->overflow_arg_area += size;
+        ap->overflow_arg_area =
+            (char *)((long long)(ap->overflow_arg_area + align - 1) & -align);
+        return ap->overflow_arg_area - size;
+    }
+    return 0;
+}
+#define va_start(ap, last) __avm_va_start(ap, __builtin_frame_address(0))
+#define va_arg(ap, type)                                                    \
+    (*(type *)(__avm_va_arg((ap), __builtin_va_arg_types(type),             \
+                            sizeof(type), __alignof__(type))))
+#define va_copy(dest, src) (*(dest) = *(src))
+#define va_end(ap)
 #endif
 EOF
 cat >"$TCC_MUSL_CC" <<'EOF'
@@ -210,10 +259,6 @@ fi
 case "$src" in
     */src/complex/*|src/complex/*) record host; exec "${AVM_HOSTCC:-cc}" "$@";;
 esac
-if [ -n "$src" ] && grep -qE 'va_(start|arg|copy|end)[^a-zA-Z_]' "$src"; then
-    record host
-    exec "${AVM_HOSTCC:-cc}" "$@"
-fi
 if "$AVM_TCC" -include "$AVM_VA_H" "$@" 2>"$AVM_COUNT/tcc-last-error"; then
     record tcc
     exit 0
@@ -283,7 +328,7 @@ elif ( cd "$WORK" && tar xzf "$SOURCES/musl-1.2.5.tar.gz" ) >"$LOGS/s2-unpack.lo
         if make -j"${JOBS:-4}" AR=ar RANLIB=ranlib >"$LOGS/s2-make.log" 2>&1; then
             tcc_objects=$(wc -l <"$TCC_COUNT/used-tcc" 2>/dev/null || echo 0)
             host_objects=$(wc -l <"$TCC_COUNT/used-host" 2>/dev/null || echo 0)
-            stage_ok 2 "build musl ($tcc_objects objects by tcc, $host_objects by host cc: .s, complex, varargs, tcc-rejected)"
+            stage_ok 2 "build musl ($tcc_objects objects by tcc, $host_objects by host cc: .s, complex, tcc-rejected)"
             if make install AR=ar RANLIB=ranlib >"$LOGS/s2-install.log" 2>&1 \
                && { rm -f obj/musl-gcc; \
                     make install-tools ALL_TOOLS=obj/musl-gcc WRAPCC_GCC=gcc; } \
@@ -300,7 +345,13 @@ elif ( cd "$WORK" && tar xzf "$SOURCES/musl-1.2.5.tar.gz" ) >"$LOGS/s2-unpack.lo
                     status=$?
                     if [ "$status" -eq 9 ]; then
                         stage_ok 2 "install musl (musl-gcc links and runs a static program)"
-                        stage2_ok=1
+                        if "$ROOT/scripts/pkg-stages/libm-conformance" "$MUSL_CC" ${HOSTCC_LIB:+-L$HOSTCC_LIB} >"$LOGS/s2-libm.log" 2>&1; then
+                            stage_ok 2 "$(cat "$LOGS/s2-libm.log")"
+                            stage2_ok=1
+                        else
+                            stage_gap 2 "the generic libm functions do not conform" \
+                                "$(tail -3 "$LOGS/s2-libm.log" | tr '\n' ' ')"
+                        fi
                     else
                         stage_gap 2 "stage-2 musl-gcc's program exited $status, not 9" \
                             "$(first_error "$LOGS/s2-smoke.log")"

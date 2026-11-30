@@ -1,0 +1,114 @@
+#!/bin/sh
+# Check the libm functions stage 2 now builds from musl's portable C.
+#
+# The x86_64 math overrides that stage 2 removes (fabs, fmodl, rint/rintl,
+# lrint/llrint and friends, remainderl, remquol, sqrt) used to be written in
+# asm tcc has no operand classes for. Their generic C counterparts are ordinary
+# tcc objects now, so their *values* are tcc's responsibility: this compiles a
+# small program with the stage's own musl-gcc and runs it. A mismatch fails the
+# stage; a compiler or runner that cannot be reached is exit 2 (a gap), never a
+# silent pass.
+#
+#   libm-conformance <cc> [extra link flags...]
+#
+# The caller passes the stage's musl-gcc and, when the host compiler has one,
+# the directory of its libatomic_asneeded stub (GCC 16).
+set -u
+
+if [ $# -lt 1 ]; then
+    echo "usage: $0 <cc> [extra link flags...]" >&2
+    exit 2
+fi
+cc=$1
+shift
+[ -x "$cc" ] || { echo "libm-conformance: no compiler at $cc" >&2; exit 2; }
+
+work=$(mktemp -d "${TMPDIR:-/tmp}/avm-libm.XXXXXX") || exit 2
+trap 'rm -rf "$work"' EXIT HUP INT TERM
+cat >"$work/conformance.c" <<'EOF'
+#include <fenv.h>
+#include <math.h>
+#include <stdio.h>
+
+static int checks;
+static int failures;
+
+#define CHECK(cond, name)                                                   \
+    do {                                                                    \
+        checks++;                                                           \
+        if (!(cond)) {                                                      \
+            fprintf(stderr, "libm: %s failed\n", name);                     \
+            failures++;                                                     \
+        }                                                                   \
+    } while (0)
+
+int main(void)
+{
+    /* The 16 generic functions the stage builds instead of its x86_64
+       overrides: fabs, fabsf, fabsl, fmodl, llrint, llrintf, llrintl,
+       lrint, lrintf, lrintl, remainderl, rintl, sqrt, sqrtf, sqrtl,
+       remquol. */
+    CHECK(fabs(-3.5) == 3.5, "fabs value");
+    CHECK(!signbit(fabs(-0.0)), "fabs -0.0 is +0.0");
+    CHECK(fabsf(-4.25f) == 4.25f, "fabsf value");
+    CHECK(fabsl(-5.5L) == 5.5L, "fabsl value");
+    CHECK(!signbit(fabsl(-0.0L)), "fabsl -0.0 is +0.0");
+
+    CHECK(sqrt(9.0) == 3.0, "sqrt perfect square");
+    CHECK(sqrtf(0.25f) == 0.5f, "sqrtf value");
+    CHECK(sqrtl(25.0L) == 5.0L, "sqrtl value");
+    /* A sqrtl rounded through double loses this digit. */
+    CHECK(fabsl(sqrtl(2.0L) - 1.414213562373095048801688724209698079L)
+              < 1e-18L,
+          "sqrtl keeps long-double precision");
+
+    CHECK(fmodl(7.0L, 3.0L) == 1.0L, "fmodl positive");
+    CHECK(fmodl(-7.0L, 3.0L) == -1.0L, "fmodl keeps the dividend's sign");
+    CHECK(remainderl(7.0L, 2.0L) == -1.0L, "remainderl rounds to nearest");
+
+    int q = 12345;
+    CHECK(remquol(7.0L, 2.0L, &q) == -1.0L, "remquol value");
+    CHECK((q & 7) == 4, "remquol exposes the quotient's low bits");
+
+    CHECK(rintl(2.5L) == 2.0L, "rintl rounds 2.5 to even 2");
+    CHECK(rintl(3.5L) == 4.0L, "rintl rounds 3.5 to even 4");
+    CHECK(rintl(-2.5L) == -2.0L, "rintl rounds -2.5 to even -2");
+
+    CHECK(llrint(2.5) == 2LL, "llrint rounds half to even");
+    CHECK(llrint(-3.5) == -4LL, "llrint negative half to even");
+    CHECK(llrintf(2.5f) == 2LL, "llrintf value");
+    CHECK(llrintl(2.5L) == 2LL, "llrintl value");
+    CHECK(lrint(3.5) == 4L, "lrint value");
+    CHECK(lrintf(2.5f) == 2L, "lrintf value");
+    CHECK(lrintl(-3.5L) == -4L, "lrintl value");
+
+    /* The generic rint family follows the current rounding direction. */
+    if (fesetround(FE_UPWARD) == 0) {
+        CHECK(rintl(2.1L) == 3.0L, "rintl follows FE_UPWARD");
+        CHECK(rint(2.1) == 3.0, "rint follows FE_UPWARD");
+        fesetround(FE_TONEAREST);
+    } else {
+        fprintf(stderr, "libm: fesetround(FE_UPWARD) refused; direction not checked\n");
+    }
+
+    printf("libm conformance: %d checks, %d failures (16 generic functions)\n",
+           checks, failures);
+    return failures != 0;
+}
+EOF
+
+# `-lm` names musl's libm; -static keeps the run inside the stage's own libc.
+# The extra flags precede the program so the linker sees the stub directory.
+if ! "$cc" -static "$@" -o "$work/conformance" "$work/conformance.c" -lm \
+        >"$work/cc.log" 2>&1; then
+    echo "libm-conformance: cannot compile the check" >&2
+    tail -5 "$work/cc.log" >&2
+    exit 2
+fi
+if ! "$work/conformance" >"$work/run.log" 2>&1; then
+    status=$?
+    cat "$work/run.log" >&2
+    echo "libm-conformance: the stage's libm failed its conformance check (exit $status)" >&2
+    exit 1
+fi
+cat "$work/run.log"

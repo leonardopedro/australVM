@@ -2245,17 +2245,17 @@ statically linked busybox and hello. Two findings changed the shape:
    `configure` still needs its target named (`$CC -nostdlib -shared` crashes
    tcc), so the probe wraps tcc in a policy compiler: `.s`/`.S` are tried
    with tcc first and only the SSE/`.intel_syntax` files go to the host
-   assembler, `src/complex/*` and units using `va_start`/`va_arg`/`va_copy`/
-   `va_end` go to the host    `cc`, anything tcc rejects is retried with the host
-   `cc`, and everything else goes to tcc. Four source adaptations widen what
-   compiles: `[static N]` array parameters lose the keyword, the `va_list`
-   shim undoes tcc's `--config-musl` predefines, the syscall wrappers name
-   their pinned registers `%r10`/`%r8`/`%r9` under `__TINYC__`, and the 16
-   x86_64 `src/math` overrides are removed so musl builds their portable C
-   counterparts. The measured split is printed, so "musl built by tcc" is
-   never claimed for work tcc did not do: **1239 objects by tcc, 111 by the
-   host cc** (§9.14 has the remaining buckets). The resulting `musl-gcc` links and runs a static
-   program, which is what stage 2 reports.
+   assembler, `src/complex/*` goes to the host `cc`, anything tcc rejects is
+   retried with the host `cc`, and everything else goes to tcc (the varargs
+   units joined tcc when the `va_list` shim widened in §9.14). Source
+   adaptations widen what compiles: `[static N]` array parameters lose the
+   keyword, the `va_list` shim names tcc's x86_64 syscall type and helpers,
+   the syscall wrappers name their pinned registers `%r10`/`%r8`/`%r9` under
+   `__TINYC__`, and the 16 x86_64 `src/math` overrides are removed so musl
+   builds their portable C counterparts. The measured split is printed, so
+   "musl built by tcc" is never claimed for work tcc did not do: **1279
+   objects by tcc, 71 by the host cc** (§9.14 has the buckets). The resulting
+   `musl-gcc` links and runs a static program, which is what stage 2 reports.
 3. **Stages 3 and 4 build and run.** Both are linked `-static` (musl's
    `musl-gcc` specs are `-nostdlib`, so otherwise `ld` would resolve against
    host glibc), busybox is built with `LDLIBS=-lc` and the discovered kernel
@@ -2281,10 +2281,10 @@ What it takes, concretely (updated 2026-11-30):
 - ~~a tcc whose static link binds its PLT/GOT~~ — `scripts/pkg-stages/tcc-static-plt.patch`,
   measured above (and no `PT_TLS` segment is needed);
 - ~~a compiler that can assemble musl's SSE `.s` files and parse the rest of
-  its C~~ — the hybrid policy compiler described above, now at 1239 tcc /
-  111 host objects; the remaining host units are `_Complex`, varargs and three
-  SSE assembly files, and the x86_64 math overrides build from musl's
-  portable C sources (§9.14);
+  its C~~ — the hybrid policy compiler described above, now at 1279 tcc /
+  71 host objects; the remaining host units are `_Complex` and three SSE
+  assembly files, the x86_64 math overrides build from musl's portable C
+  sources, and the varargs units compile through the shim (§9.14);
 
 The probe is reproducible (`scripts/pkg-bootstrap-probe [--work DIR]
 [--sysroot DIR]`). It attempts every stage in order, reports each as
@@ -2430,24 +2430,63 @@ shipped `*.h` files newer than `config.status`).
 
 Measured 2026-11-30, `scripts/pkg-bootstrap-chain` under
 `nix develop "git+file://$PWD#ocaml"` (all four stages `status: success`,
-`"hermetic": true`; the run shown rebuilt, and the next run reported
-`"cached": true` for all four and the same digests):
+`"hermetic": true`; the run shown rebuilt after the `va_list` shim, and a
+second run reported `"cached": true` for all four and the same digests).
+`avm-cli` runs the same invalidation rule in a hermetic variant:
+`build_chain_rebuilds_only_the_changed_stage_inside_the_hermetic_root` builds
+two stages with builtins-only scripts under `--hermetic`, re-runs to hydrate
+both from the store, edits the dependent's script, and asserts the dependency
+stays cached while the edited stage rebuilds. A host without the pivot tier
+records the degradation instead of asserting it away. `cargo test -p avm-cli`
+**37 passed** (2026-11-30).
 
 | stage | stored output | sh / tar |
 |---|---|---|
 | `bootstrap_seed` (tcc) | `fe411ab7…ee6c26` | host / host |
-| `musl` | `1fc410da…e77152a5` | host / host |
-| `busybox` | `ca890d18…21c5efc3` | host / host |
-| `hello` | `9412d565…d02c3d4b` | busybox / busybox |
+| `musl` | `2ce1c920…09c64d3` | host / host |
+| `busybox` | `05b4ceba…ea8a8de` | host / host |
+| `hello` | `6a2af759…c58e18bd` | busybox / busybox |
 
 Stage 2's split is counted strictly by **object**: a `-c` invocation whose
 `-o` target is under `obj/`. A link, or a configure probe that writes its
-throwaway file elsewhere, is not a unit of the library. The result is **1239
-objects by tcc, 111 by the host cc** — 68 `_Complex` units, 40 varargs units,
-and 3 SSE/`.intel_syntax` assembly files, with **no** rejected units left.
+throwaway file elsewhere, is not a unit of the library. The result is **1279
+objects by tcc, 71 by the host cc** — 68 `_Complex` units and 3
+SSE/`.intel_syntax` assembly files, with **no** varargs and **no** rejected
+units left.
 `.s`/`.S` stays tcc-first: 28 of musl's 31 x86_64 assembly files assemble with
 tcc, and only `expl.s`, `fenv.s` and `sigsetjmp.s` fall back to the host
 assembler.
+
+The 40 varargs units moved to tcc with a stronger `va_list` shim. They were
+never rejected by tcc: the old policy wrapper sent any source matching
+`va_(start|arg|copy|end)` straight to the host `cc`. Measured directly, tcc
+accepts 23 of the 41 matching sources (40 counted objects; `ldso/dynlink.c`
+is not built for the static library) with the old shim but leaves
+`__builtin_va_start`/`__builtin_va_end` undefined, and the other 18 fail with
+`identifier expected` on `va_arg(ap, type)` — musl spells the operations as
+`__builtin_va_*`, which tcc 0.9.27 implements only for arm64. Its x86_64
+backend instead has `__va_start`/`__va_arg` helpers in `libtcc1.a`, driven by
+`__builtin_frame_address(0)`. The shim now suppresses musl's `stdarg.h`
+(`_STDARG_H`), declares the same SysV `__va_list_struct`, and provides those
+helpers as `static inline` functions, so every object carries its own copy
+and a libc linked later by the host compiler needs no `libtcc1.a`. All 40
+compile, and a mixed test (int, double, long, pointer, `long double`,
+`va_copy`, and ten ints that spill past the six register slots) returns the
+expected values when compiled by tcc and linked/called by gcc. The end-to-end
+proof is stage 4: GNU hello prints `Hello, world!` while its `printf` path,
+including `vfprintf`, is tcc-compiled code in this libc.
+
+`scripts/pkg-stages/libm-conformance` is the value check for the math
+overrides removed above. It compiles a 26-check program with the stage's own
+`musl-gcc` (`-static`, the declared host compiler's stub directory when it has
+one) and runs it: exact values for the 16 generic functions, `fabs`/`fabsl`
+of `-0.0` keeping the sign clear, `sqrtl(2)` compared at `1e-18` so a
+`sqrtl` rounded through `double` fails, `remquol`'s quotient low bits,
+`rintl`/`llrint` half-to-even in both signs, and `rint`/`rintl` following
+`FE_UPWARD` when `fesetround` accepts it. Stage 2 runs it after its static
+smoke test and fails on a mismatch; a compiler or runner that cannot be
+reached is exit 2 and reported as a gap. The host probe mirrors the call and
+prints the same `26 checks, 0 failures` line.
 
 The last 16 host units were `src/math/x86_64`'s overrides for `fabs`,
 `fabsf`, `fabsl`, `fmodl`, `llrint`, `llrintf`, `llrintl`, `lrint`, `lrintf`,
@@ -2474,11 +2513,15 @@ Three fixes moved **55** units from the host bucket since §9.12's accounting:
   `syscall` (checked by disassembly), and the stage's static-program smoke
   test links and runs through it.
 
+The stronger `va_list` shim moved the other **40** host units (the wrapper no
+longer pre-empts a varargs source), which is the 111 → 71 host drop.
+
 The earlier “1222 tcc / 183 host” figure is not comparable: it also counted
 54 configure probes tcc compiled and one it rejected (configure runs through
 the same wrapper). Counted by object, that run was **1168 tcc / 182 host**, so
-these 55 units are exactly the movement; the rejected bucket went from 71 to
-16, and the math-override removal above took the last 16 to **0**.
+the three fixes (55), the math-override removal (16) and the varargs shim (40)
+account for all 111 units: the rejected bucket went from 71 to 16, then to
+**0**.
 
 ## §9.10 Task 9.2 — structurally descending self-recursion (2026-11-29)
 

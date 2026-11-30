@@ -1,6 +1,6 @@
 #!/bin/sh
 # Stage 2: musl, built by stage 1's tcc where tcc can and by the host compiler
-# for what it cannot (SSE .s files, _Complex, varargs units, rejected units).
+# for what it cannot (SSE .s files, _Complex, rejected units).
 # The split is printed and stored, so "built by tcc" is never claimed for work
 # tcc did not do.
 set -eu
@@ -34,6 +34,15 @@ done
 # typedefs are skipped; undo those and name one type for both spellings its
 # headers declare with, or stdio's `v*printf` declarations and definitions
 # disagree.
+#
+# musl's `stdarg.h` expresses the operations as `__builtin_va_*`, which tcc
+# 0.9.27 implements only for arm64; its x86_64 backend instead has real
+# `__va_start`/`__va_arg` helpers in libtcc1.a, driven by
+# `__builtin_frame_address(0)`. Suppressing musl's header (`_STDARG_H`) and
+# mapping the operations onto the same helpers as `static inline` functions
+# keeps the calls inside each object, so a musl libc linked later by the host
+# compiler does not need tcc's libtcc1.a. The layout is tcc's own, which is the
+# SysV x86_64 va_list gcc's callers pass.
 cat >tcc-va.h <<'EOF'
 #ifndef _AVM_TCC_VA_H
 #define _AVM_TCC_VA_H
@@ -51,6 +60,49 @@ typedef __va_list_struct va_list[1];
 #define __DEFINED_va_list 1
 #undef __isoc_va_list
 #define __isoc_va_list __va_list_struct *
+/* musl's stdarg.h would redefine these as builtins tcc does not have. */
+#define _STDARG_H 1
+enum __avm_va_arg_type { __avm_gen_reg, __avm_float_reg, __avm_stack };
+static inline void __avm_va_start(__va_list_struct *ap, void *fp)
+{
+    *ap = *(__va_list_struct *)((char *)fp - 16);
+    ap->overflow_arg_area = (char *)fp + ap->overflow_offset;
+    ap->reg_save_area = (char *)fp - 176 - 16;
+}
+static inline void *__avm_va_arg(__va_list_struct *ap, int arg_type, int size,
+                                 int align)
+{
+    size = (size + 7) & ~7;
+    align = (align + 7) & ~7;
+    switch (arg_type) {
+    case __avm_gen_reg:
+        if (ap->gp_offset + size <= 48) {
+            ap->gp_offset += size;
+            return ap->reg_save_area + ap->gp_offset - size;
+        }
+        goto use_overflow_area;
+    case __avm_float_reg:
+        if (ap->fp_offset < 128 + 48) {
+            ap->fp_offset += 16;
+            return ap->reg_save_area + ap->fp_offset - 16;
+        }
+        size = 8;
+        goto use_overflow_area;
+    case __avm_stack:
+    use_overflow_area:
+        ap->overflow_arg_area += size;
+        ap->overflow_arg_area =
+            (char *)((long long)(ap->overflow_arg_area + align - 1) & -align);
+        return ap->overflow_arg_area - size;
+    }
+    return 0;
+}
+#define va_start(ap, last) __avm_va_start(ap, __builtin_frame_address(0))
+#define va_arg(ap, type)                                                    \
+    (*(type *)(__avm_va_arg((ap), __builtin_va_arg_types(type),             \
+                            sizeof(type), __alignof__(type))))
+#define va_copy(dest, src) (*(dest) = *(src))
+#define va_end(ap)
 #endif
 EOF
 
@@ -70,9 +122,9 @@ fi
 # The policy wrapper. It counts *objects*: a link or a configure probe has no
 # `-c` and is not a compile the split is about. `.s/.S` is tcc-first (it
 # assembles almost all of musl's x86_64 assembly; the SSE/`.intel_syntax`
-# files it cannot are retried with the host assembler), `_Complex` and the
-# varargs units stay with the host cc (tcc has neither), and any other C file
-# is tried with tcc and retried with the host cc when tcc rejects it.
+# files it cannot are retried with the host assembler), `_Complex` stays with
+# the host cc (tcc has no complex types), and any other C file is tried with
+# tcc and retried with the host cc when tcc rejects it.
 cat >tcc-musl-cc <<'EOF'
 #!/bin/sh
 compile=0
@@ -111,10 +163,6 @@ fi
 case "$src" in
     */src/complex/*|src/complex/*) record host-complex; exec "${AVM_HOSTCC:-cc}" "$@";;
 esac
-if [ -n "$src" ] && grep -qE 'va_(start|arg|copy|end)[^a-zA-Z_]' "$src"; then
-    record host-va
-    exec "${AVM_HOSTCC:-cc}" "$@"
-fi
 if "$AVM_TCC" -include "$AVM_VA_H" "$@" 2>"$AVM_COUNT/tcc-last-error"; then
     record tcc
     exit 0
@@ -179,3 +227,13 @@ printf 'int main(void){return 9;}\n' >"$out/smoke.c"
 "$out/smoke" || [ "$?" -eq 9 ]
 rm -f "$out/smoke" "$out/smoke.c"
 echo "stage 2: musl-gcc links and runs a static program"
+
+# The math overrides removed above are portable C compiled by tcc now, so
+# their values are tcc's responsibility and are checked through the stage's
+# own musl-gcc, not the host compiler.
+if [ -z "${AVM_STAGE_DIR:-}" ]; then
+    echo "stage 2: AVM_STAGE_DIR is unset; cannot find libm-conformance" >&2
+    exit 1
+fi
+"$AVM_STAGE_DIR/libm-conformance" "$out/bin/musl-gcc" ${AVM_HOSTCC_LIB:+-L$AVM_HOSTCC_LIB}
+echo "stage 2: the generic libm functions conform"

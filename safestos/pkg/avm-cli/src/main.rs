@@ -3371,6 +3371,129 @@ mod tests {
         );
     }
 
+    /// The invalidation rule holds inside the hermetic root too: cached stages
+    /// are hydrated from the store by the runner's `tar`, an unchanged stage is
+    /// not re-run, and editing one script rebuilds only that stage. The stage
+    /// scripts use shell builtins only, since a hermetic root has no `cat` or
+    /// `mkdir` on its `PATH`; on a host that grants no pivot tier the
+    /// degradation is recorded instead of asserted away.
+    #[test]
+    fn build_chain_rebuilds_only_the_changed_stage_inside_the_hermetic_root() {
+        let probe = avm_exec::Runner::new(
+            avm_exec::Sandbox::new(
+                serde_json::json!([]),
+                "permit(principal, action, resource);",
+            )
+            .unwrap(),
+        )
+        .hermetic(true);
+        if !probe.hermetic_active() {
+            eprintln!(
+                "host grants no pivot tier ({:?}); hermetic chain reuse not demonstrated here",
+                probe.isolation()
+            );
+            return;
+        }
+        let ts = TempStore::new();
+        cmd_init(&ts.ctx).unwrap();
+        let scripts = ts._dir.path().join("scripts");
+        std::fs::create_dir_all(&scripts).unwrap();
+        write(
+            &scripts.join("alpha.sh"),
+            b"printf 'a1' > \"$out/value\"\n",
+        );
+        let beta = scripts.join("beta.sh");
+        write(
+            &beta,
+            b"read -r v < \"$AVM_ALPHA_OUT/value\"\nprintf '%s' \"$v\" > \"$out/copy\"\nprintf 'b1' > \"$out/marker\"\n",
+        );
+        let plan = ts._dir.path().join("plan.json");
+        std::fs::write(
+            &plan,
+            serde_json::json!({
+                "derivations": [
+                    {"name": "alpha", "version": "1", "builder_symbol": "stdenv.build",
+                     "dependencies": [], "sources": [], "env_vars": []},
+                    {"name": "beta", "version": "1", "builder_symbol": "stdenv.build",
+                     "dependencies": ["alpha"], "sources": [], "env_vars": []},
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let work = ts._dir.path().join("work");
+        let run = || {
+            let json = cmd_build_chain(
+                &ts.ctx,
+                &[
+                    plan.display().to_string(),
+                    "--scripts".into(),
+                    scripts.display().to_string(),
+                    "--work".into(),
+                    work.display().to_string(),
+                    "--hermetic".into(),
+                ],
+            )
+            .unwrap();
+            serde_json::from_str::<serde_json::Value>(&json).unwrap()
+        };
+        let stage = |report: &serde_json::Value, name: &str| {
+            report
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|s| s["derivation"] == name)
+                .unwrap()
+                .clone()
+        };
+
+        let first = run();
+        assert_eq!(stage(&first, "alpha")["hermetic"], true);
+        assert_eq!(stage(&first, "alpha")["cached"], false);
+        assert_eq!(stage(&first, "beta")["status"], "success");
+        assert_eq!(stage(&first, "beta")["cached"], false);
+        assert_eq!(
+            std::fs::read_to_string(work.join("stages/beta/out/copy")).unwrap(),
+            "a1",
+            "the dependent read its dependency's bound output inside the root"
+        );
+
+        let second = run();
+        assert_eq!(stage(&second, "alpha")["cached"], true);
+        assert_eq!(stage(&second, "beta")["cached"], true);
+        assert_eq!(
+            stage(&second, "beta")["stored_digest"],
+            stage(&first, "beta")["stored_digest"],
+            "a hydrated stage keeps the stored output it was built as"
+        );
+
+        write(
+            &beta,
+            b"read -r v < \"$AVM_ALPHA_OUT/value\"\nprintf '%s' \"$v\" > \"$out/copy\"\nprintf 'b2' > \"$out/marker\"\n",
+        );
+        let third = run();
+        assert_eq!(
+            stage(&third, "alpha")["cached"],
+            true,
+            "alpha's script and inputs did not change"
+        );
+        assert_eq!(
+            stage(&third, "beta")["cached"],
+            false,
+            "editing beta.sh inside the root must invalidate beta's stored output"
+        );
+        assert_ne!(
+            stage(&third, "beta")["stored_digest"],
+            stage(&second, "beta")["stored_digest"],
+            "the rebuilt stage has a new stored output"
+        );
+        assert_eq!(
+            std::fs::read_to_string(work.join("stages/beta/out/marker")).unwrap(),
+            "b2",
+            "the rebuilt stage ran the edited script inside the root"
+        );
+    }
+
     #[test]
     fn build_serializes_a_signed_cell_and_records_its_derivation() {
         let ts = TempStore::new();
