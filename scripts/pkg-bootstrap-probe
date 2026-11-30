@@ -18,7 +18,10 @@
 #
 #   .s / .S                -> tcc first; 3 SSE/`.intel_syntax` files fall
 #                             back to the host assembler
-#   src/complex/*          -> host cc (tcc has no `_Complex`)
+#   src/complex/*          -> removed: tcc has no `_Complex` and src/complex
+#                             is musl's only implementation, so complex math
+#                             leaves this libc (upstream's remedy; nothing
+#                             else in the library calls it)
 #   anything tcc rejects   -> host cc (the remaining SSE/x87 asm constraints)
 #   everything else        -> tcc
 #
@@ -200,7 +203,7 @@ if [ -n "$asm" ]; then
     exec "${AVM_HOSTCC:-cc}" "$@"
 fi
 case "$src" in
-    */src/complex/*|src/complex/*) record host; exec "${AVM_HOSTCC:-cc}" "$@";;
+    */src/complex/*|src/complex/*) echo "tcc-musl-cc: src/complex was not removed" >&2; exit 1;;
 esac
 if "$AVM_TCC" -include "$AVM_VA_H" "$@" 2>"$AVM_COUNT/tcc-last-error"; then
     record tcc
@@ -247,6 +250,23 @@ elif ( cd "$WORK" && tar xzf "$SOURCES/musl-1.2.5.tar.gz" ) >"$LOGS/s2-unpack.lo
     else
         stage_gap 2 "remove the x86_64 math asm overrides" "no generic source for: $missing"
     fi
+    # tcc has no C99 `_Complex`, and src/complex is musl's only implementation
+    # (there is no arch override to drop), so the 68 units cannot be compiled
+    # by any part of this chain; upstream removes them and complex math leaves
+    # the libc. The check is that nothing else in the library calls one.
+    complex_users=$(for f in src/complex/*.c; do
+            n=${f##*/}; n=${n%.c}
+            case "$n" in __*) continue;; esac
+            grep -rlw --include='*.c' -- "$n" src include arch 2>/dev/null |
+                grep -v '^src/complex/' || true
+        done)
+    if [ -d src/complex ] && [ -z "$complex_users" ]; then
+        rm -rf src/complex
+        stage_ok 2 "removed src/complex (tcc has no _Complex and no other unit calls it)"
+    else
+        stage_gap 2 "remove src/complex" \
+            "${complex_users:-src/complex is missing}"
+    fi
     # tcc honors a `register ... __asm__("rN")` pin only when the name starts
     # with `%`; musl's 5-/6-argument syscall wrappers need the pin, or the 6th
     # "r" operand exhausts tcc's asm registers. The macro leaves GCC's
@@ -271,7 +291,7 @@ elif ( cd "$WORK" && tar xzf "$SOURCES/musl-1.2.5.tar.gz" ) >"$LOGS/s2-unpack.lo
         if make -j"${JOBS:-4}" AR=ar RANLIB=ranlib >"$LOGS/s2-make.log" 2>&1; then
             tcc_objects=$(wc -l <"$TCC_COUNT/used-tcc" 2>/dev/null || echo 0)
             host_objects=$(wc -l <"$TCC_COUNT/used-host" 2>/dev/null || echo 0)
-            stage_ok 2 "build musl ($tcc_objects objects by tcc, $host_objects by host cc: .s, complex, tcc-rejected)"
+            stage_ok 2 "build musl ($tcc_objects objects by tcc, $host_objects by host cc: .s, tcc-rejected)"
             if make install AR=ar RANLIB=ranlib >"$LOGS/s2-install.log" 2>&1 \
                && { rm -f obj/musl-gcc; \
                     make install-tools ALL_TOOLS=obj/musl-gcc WRAPCC_GCC=gcc; } \

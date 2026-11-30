@@ -1,6 +1,6 @@
 #!/bin/sh
 # Stage 2: musl, built by stage 1's tcc where tcc can and by the host compiler
-# for what it cannot (SSE .s files, _Complex, rejected units).
+# for what it cannot (SSE .s files, rejected units).
 # The split is printed and stored, so "built by tcc" is never claimed for work
 # tcc did not do.
 set -eu
@@ -27,6 +27,35 @@ for f in fabs fabsf fabsl fmodl llrint llrintf llrintl lrint lrintf lrintl \
     fi
     rm -f "musl-1.2.5/src/math/$(uname -m)/$f.c"
 done
+
+# tcc 0.9.27 has no C99 `_Complex`, and musl's src/complex *is* the generic
+# implementation (there is no src/complex/$(uname -m) override to delete), so
+# the 68 units cannot be routed to anything tcc can compile: measured
+# 2026-11-30, 0 of 68 compile. Upstream's remedy is to remove them
+# (live-bootstrap does; musl's FAQ names the same), so complex math leaves the
+# libc and the units are not host-compiled either. `include/complex.h` stays,
+# so a program that only includes it still builds, and one that calls a
+# complex function fails at link rather than being quietly wrong.
+complex_dir="musl-1.2.5/src/complex"
+if [ ! -d "$complex_dir" ]; then
+    echo "stage 2: no $complex_dir to remove" >&2
+    exit 1
+fi
+# No C unit outside src/complex may call one of these: such a unit would fail
+# to link below, and naming it here says which file, before anything is built.
+for f in "$complex_dir"/*.c; do
+    name=${f##*/}
+    name=${name%.c}
+    case "$name" in __*) continue;; esac
+    users=$(grep -rlw --include='*.c' -- "$name" musl-1.2.5/src \
+                musl-1.2.5/include musl-1.2.5/arch 2>/dev/null |
+            grep -v "^$complex_dir/" || true)
+    if [ -n "$users" ]; then
+        echo "stage 2: $name is called outside $complex_dir: $users" >&2
+        exit 1
+    fi
+done
+rm -rf "$complex_dir"
 
 # tcc has no `__builtin_va_list`; its x86_64 ABI is the SysV va_list struct,
 # and musl's `stdarg.h` spells the operations as `__builtin_va_*`, which tcc
@@ -58,9 +87,8 @@ fi
 # The policy wrapper. It counts *objects*: a link or a configure probe has no
 # `-c` and is not a compile the split is about. `.s/.S` is tcc-first (it
 # assembles almost all of musl's x86_64 assembly; the SSE/`.intel_syntax`
-# files it cannot are retried with the host assembler), `_Complex` stays with
-# the host cc (tcc has no complex types), and any other C file is tried with
-# tcc and retried with the host cc when tcc rejects it.
+# files it cannot are retried with the host assembler), and any other C file
+# is tried with tcc and retried with the host cc when tcc rejects it.
 cat >tcc-musl-cc <<'EOF'
 #!/bin/sh
 compile=0
@@ -96,9 +124,6 @@ if [ -n "$asm" ]; then
     record host-asm
     exec "${AVM_HOSTCC:-cc}" "$@"
 fi
-case "$src" in
-    */src/complex/*|src/complex/*) record host-complex; exec "${AVM_HOSTCC:-cc}" "$@";;
-esac
 if "$AVM_TCC" -include "$AVM_VA_H" "$@" 2>"$AVM_COUNT/tcc-last-error"; then
     record tcc
     exit 0
@@ -142,12 +167,11 @@ make install-libs TOOL_LIBS=lib/musl-gcc.specs AR=ar RANLIB=ranlib
 count() { wc -l <"$AVM_COUNT/used-$1" 2>/dev/null || echo 0; }
 tcc_objects=$(count tcc)
 host_asm=$(count host-asm)
-host_complex=$(count host-complex)
 host_va=$(count host-va)
 host_rejected=$(count host-rejected)
-host_objects=$((host_asm + host_complex + host_va + host_rejected))
-printf 'split: %s objects by tcc, %s by host cc (asm %s, complex %s, varargs %s, rejected %s)\n' \
-    "$tcc_objects" "$host_objects" "$host_asm" "$host_complex" "$host_va" "$host_rejected"
+host_objects=$((host_asm + host_va + host_rejected))
+printf 'split: %s objects by tcc, %s by host cc (asm %s, varargs %s, rejected %s)\n' \
+    "$tcc_objects" "$host_objects" "$host_asm" "$host_va" "$host_rejected"
 if [ -s "$AVM_COUNT/rejected.log" ]; then
     echo 'rejected classes (tcc error, object count):'
     cut -d'|' -f2- "$AVM_COUNT/rejected.log" | sort | uniq -c | sort -rn |

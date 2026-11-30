@@ -2245,16 +2245,17 @@ statically linked busybox and hello. Two findings changed the shape:
    `configure` still needs its target named (`$CC -nostdlib -shared` crashes
    tcc), so the probe wraps tcc in a policy compiler: `.s`/`.S` are tried
    with tcc first and only the SSE/`.intel_syntax` files go to the host
-   assembler, `src/complex/*` goes to the host `cc`, anything tcc rejects is
-   retried with the host `cc`, and everything else goes to tcc (the varargs
-   units joined tcc when the `va_list` shim widened in §9.14). Source
+   assembler, anything tcc rejects is retried with the host `cc`, and
+   everything else goes to tcc (the varargs units joined tcc when the
+   `va_list` shim widened in §9.14). `src/complex` is removed rather than
+   compiled by either compiler. Source
    adaptations widen what compiles: `[static N]` array parameters lose the
    keyword, the `va_list` shim names tcc's x86_64 syscall type and helpers,
    the syscall wrappers name their pinned registers `%r10`/`%r8`/`%r9` under
    `__TINYC__`, and the 16 x86_64 `src/math` overrides are removed so musl
    builds their portable C counterparts. The measured split is printed, so
    "musl built by tcc" is never claimed for work tcc did not do: **1279
-   objects by tcc, 71 by the host cc** (§9.14 has the buckets). The resulting
+   objects by tcc, 3 by the host cc** (§9.14 has the buckets). The resulting
    `musl-gcc` links and runs a static program, which is what stage 2 reports.
 3. **Stages 3 and 4 build and run.** Both are linked `-static` (musl's
    `musl-gcc` specs are `-nostdlib`, so otherwise `ld` would resolve against
@@ -2282,9 +2283,9 @@ What it takes, concretely (updated 2026-11-30):
   measured above (and no `PT_TLS` segment is needed);
 - ~~a compiler that can assemble musl's SSE `.s` files and parse the rest of
   its C~~ — the hybrid policy compiler described above, now at 1279 tcc /
-  71 host objects; the remaining host units are `_Complex` and three SSE
-  assembly files, the x86_64 math overrides build from musl's portable C
-  sources, and the varargs units compile through the shim (§9.14);
+  3 host objects; the remaining host units are three SSE assembly files, the
+  x86_64 math overrides build from musl's portable C sources, the varargs
+  units compile through the shim, and `_Complex` leaves the library (§9.14);
 
 The probe is reproducible (`scripts/pkg-bootstrap-probe [--work DIR]
 [--sysroot DIR]`), and a relative `--work` is resolved to an absolute path
@@ -2432,8 +2433,9 @@ shipped `*.h` files newer than `config.status`).
 
 Measured 2026-11-30, `scripts/pkg-bootstrap-chain` under
 `nix develop "git+file://$PWD#ocaml"` (all four stages `status: success`,
-`"hermetic": true`; the run shown rebuilt after the `va_list` shim, and a
-second run reported `"cached": true` for all four and the same digests).
+`"hermetic": true`; the run shown rebuilt after `src/complex` was removed,
+and a second run reported `"cached": true` for all four and the same
+digests).
 `avm-cli` runs the same invalidation rule in a hermetic variant:
 `build_chain_rebuilds_only_the_changed_stage_inside_the_hermetic_root` builds
 two stages with builtins-only scripts under `--hermetic`, re-runs to hydrate
@@ -2445,16 +2447,17 @@ records the degradation instead of asserting it away. `cargo test -p avm-cli`
 | stage | stored output | sh / tar |
 |---|---|---|
 | `bootstrap_seed` (tcc) | `fe411ab7…ee6c26` | host / host |
-| `musl` | `77b27112…cc002107` | host / host |
-| `busybox` | `82fe45ac…b4c4ad31` | host / host |
-| `hello` | `040ddc94…228494aa` | busybox / busybox |
+| `musl` | `16cc8a78…42c3db1a` | host / host |
+| `busybox` | `493f63a0…4c7dc98c` | host / host |
+| `hello` | `0de3b8f3…e83eafce` | busybox / busybox |
 
 Stage 2's split is counted strictly by **object**: a `-c` invocation whose
 `-o` target is under `obj/`. A link, or a configure probe that writes its
 throwaway file elsewhere, is not a unit of the library. The result is **1279
-objects by tcc, 71 by the host cc** — 68 `_Complex` units and 3
-SSE/`.intel_syntax` assembly files, with **no** varargs and **no** rejected
-units left.
+objects by tcc, 3 by the host cc** — three SSE/`.intel_syntax` assembly
+files, with **no** varargs and **no** rejected units left; the 68 `_Complex`
+units are removed from the library instead of being compiled by anything
+(`_Complex` below), so they are not in either bucket.
 `.s`/`.S` stays tcc-first: 28 of musl's 31 x86_64 assembly files assemble with
 tcc, and only `expl.s`, `fenv.s` and `sigsetjmp.s` fall back to the host
 assembler.
@@ -2496,22 +2499,30 @@ smoke test and fails on a mismatch; a compiler or runner that cannot be
 reached is exit 2 and reported as a gap. The host probe mirrors the call and
 prints the same `26 checks, 0 failures` line.
 
-The 68 host units left are `src/complex`, and they cannot move with tcc
-0.9.27 (measured 2026-11-30, not assumed). Unlike the math overrides there is
-no counterpart to route them to: `src/complex` *is* musl's generic
-implementation (there is no `src/complex/$(uname -m)` to delete, and
-`include/complex.h` is the only declaration), and every one of the 68 sources
-uses the C99 type. Compiled directly with tcc and musl's own include flags,
-**0 of 68 succeed**, the first failing at `./include/complex.h:16: error: ';'
-expected (got "cacos")`; the only remedy the upstream projects use is to
-remove `src/complex`, which removes complex math from the libc (live-bootstrap
-does that, and musl's FAQ names the same fix). A vector-type stand-in for
-`_Complex` was measured too and is not one: tcc's `vector_size` arithmetic
-fills only the first element (`(2,3) + (4,5)` gives `(6,0)`) and `v[0]` does
-not parse, so the operators a complex type needs are not there. The
-stage therefore keeps the 68 units on the host cc and reports them as
-`complex 68`; the split is unchanged, and no unit is claimed for tcc that it
-cannot compile.
+The 68 `_Complex` units are gone from the library, and nothing compiles them.
+They cannot move with tcc 0.9.27 (measured 2026-11-30, not assumed), and
+unlike the math overrides there is no counterpart to route them to:
+`src/complex` *is* musl's generic implementation (there is no
+`src/complex/$(uname -m)` to delete, and `include/complex.h` is the only
+declaration), and every one of the 68 sources uses the C99 type. Compiled
+directly with tcc and musl's own include flags, **0 of 68 succeed**, the first
+failing at `./include/complex.h:16: error: ';' expected (got "cacos")`; a
+vector-type stand-in was measured too and is not one: tcc's `vector_size`
+arithmetic fills only the first element (`(2,3) + (4,5)` gives `(6,0)`) and
+`v[0]` does not parse, so the operators a complex type needs are not there.
+The remedy the upstream projects use is to remove `src/complex`, which
+removes complex math from the libc (live-bootstrap does that, and musl's FAQ
+names the same fix), so stage 2 removes the directory and neither bucket
+counts it. The removal is guarded by a measurement made first: **0 of the
+1277 non-complex objects** in the built library referenced any of the 68
+symbols, and no `.c` file outside `src/complex` calls one or includes
+`complex.h` (only the headers declare them), so nothing in the libc, in
+busybox or in hello loses a symbol it needs; stage 2 re-checks the sources
+before deleting and names the file if one does, and the static smoke test
+links the result. `include/complex.h` stays, so a program that only includes
+it still builds while one that calls a complex function fails at link
+instead of being quietly wrong. This is the one place the stage is narrower
+than full musl: the stage's libc has no complex math.
 
 The last 16 host units were `src/math/x86_64`'s overrides for `fabs`,
 `fabsf`, `fabsl`, `fmodl`, `llrint`, `llrintf`, `llrintl`, `lrint`, `lrintf`,
@@ -2539,7 +2550,9 @@ Three fixes moved **55** units from the host bucket since §9.12's accounting:
   test links and runs through it.
 
 The stronger `va_list` shim moved the other **40** host units (the wrapper no
-longer pre-empts a varargs source), which is the 111 → 71 host drop.
+longer pre-empts a varargs source), which is the 111 → 71 host drop; removing
+`src/complex` is the final 71 → 3, since those units are deleted rather than
+handed to another compiler.
 
 The earlier “1222 tcc / 183 host” figure is not comparable: it also counted
 54 configure probes tcc compiled and one it rejected (configure runs through
