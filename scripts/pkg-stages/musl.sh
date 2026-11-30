@@ -28,83 +28,19 @@ for f in fabs fabsf fabsl fmodl llrint llrintf llrintl lrint lrintf lrintl \
     rm -f "musl-1.2.5/src/math/$(uname -m)/$f.c"
 done
 
-# tcc has no `__builtin_va_list`; its x86_64 ABI is the SysV va_list struct.
-# `--config-musl` (stage 1) makes tcc predefine `__DEFINED_va_list`,
-# `__DEFINED___isoc_va_list` and `__isoc_va_list` (`void *`), so musl's own
-# typedefs are skipped; undo those and name one type for both spellings its
-# headers declare with, or stdio's `v*printf` declarations and definitions
-# disagree.
-#
-# musl's `stdarg.h` expresses the operations as `__builtin_va_*`, which tcc
-# 0.9.27 implements only for arm64; its x86_64 backend instead has real
-# `__va_start`/`__va_arg` helpers in libtcc1.a, driven by
-# `__builtin_frame_address(0)`. Suppressing musl's header (`_STDARG_H`) and
-# mapping the operations onto the same helpers as `static inline` functions
-# keeps the calls inside each object, so a musl libc linked later by the host
-# compiler does not need tcc's libtcc1.a. The layout is tcc's own, which is the
-# SysV x86_64 va_list gcc's callers pass.
-cat >tcc-va.h <<'EOF'
-#ifndef _AVM_TCC_VA_H
-#define _AVM_TCC_VA_H
-#undef __DEFINED_va_list
-typedef struct {
-    unsigned int gp_offset;
-    unsigned int fp_offset;
-    union {
-        unsigned int overflow_offset;
-        char *overflow_arg_area;
-    };
-    char *reg_save_area;
-} __va_list_struct;
-typedef __va_list_struct va_list[1];
-#define __DEFINED_va_list 1
-#undef __isoc_va_list
-#define __isoc_va_list __va_list_struct *
-/* musl's stdarg.h would redefine these as builtins tcc does not have. */
-#define _STDARG_H 1
-enum __avm_va_arg_type { __avm_gen_reg, __avm_float_reg, __avm_stack };
-static inline void __avm_va_start(__va_list_struct *ap, void *fp)
-{
-    *ap = *(__va_list_struct *)((char *)fp - 16);
-    ap->overflow_arg_area = (char *)fp + ap->overflow_offset;
-    ap->reg_save_area = (char *)fp - 176 - 16;
-}
-static inline void *__avm_va_arg(__va_list_struct *ap, int arg_type, int size,
-                                 int align)
-{
-    size = (size + 7) & ~7;
-    align = (align + 7) & ~7;
-    switch (arg_type) {
-    case __avm_gen_reg:
-        if (ap->gp_offset + size <= 48) {
-            ap->gp_offset += size;
-            return ap->reg_save_area + ap->gp_offset - size;
-        }
-        goto use_overflow_area;
-    case __avm_float_reg:
-        if (ap->fp_offset < 128 + 48) {
-            ap->fp_offset += 16;
-            return ap->reg_save_area + ap->fp_offset - 16;
-        }
-        size = 8;
-        goto use_overflow_area;
-    case __avm_stack:
-    use_overflow_area:
-        ap->overflow_arg_area += size;
-        ap->overflow_arg_area =
-            (char *)((long long)(ap->overflow_arg_area + align - 1) & -align);
-        return ap->overflow_arg_area - size;
-    }
-    return 0;
-}
-#define va_start(ap, last) __avm_va_start(ap, __builtin_frame_address(0))
-#define va_arg(ap, type)                                                    \
-    (*(type *)(__avm_va_arg((ap), __builtin_va_arg_types(type),             \
-                            sizeof(type), __alignof__(type))))
-#define va_copy(dest, src) (*(dest) = *(src))
-#define va_end(ap)
-#endif
-EOF
+# tcc has no `__builtin_va_list`; its x86_64 ABI is the SysV va_list struct,
+# and musl's `stdarg.h` spells the operations as `__builtin_va_*`, which tcc
+# 0.9.27 implements only for arm64. `tcc-va.h` (a committed file, so this
+# script and the probe share one shim) names the type for both spellings
+# musl's headers declare with and maps the operations onto tcc's own
+# `__va_start`/`__va_arg` layout as `static inline` functions, so no object
+# needs libtcc1.a at link time. scripts/pkg-stages/va-abi-test checks that
+# layout against the linker's compiler in both directions.
+if [ -z "${AVM_STAGE_DIR:-}" ]; then
+    echo "stage 2: AVM_STAGE_DIR is unset; cannot find the stage support files" >&2
+    exit 1
+fi
+cp "$AVM_STAGE_DIR/tcc-va.h" tcc-va.h
 
 # tcc pins a `register ... __asm__("r10")` variable only when the name is
 # spelled `%r10`; musl's 5- and 6-argument syscall wrappers rely on the pin
@@ -231,9 +167,11 @@ echo "stage 2: musl-gcc links and runs a static program"
 # The math overrides removed above are portable C compiled by tcc now, so
 # their values are tcc's responsibility and are checked through the stage's
 # own musl-gcc, not the host compiler.
-if [ -z "${AVM_STAGE_DIR:-}" ]; then
-    echo "stage 2: AVM_STAGE_DIR is unset; cannot find libm-conformance" >&2
-    exit 1
-fi
 "$AVM_STAGE_DIR/libm-conformance" "$out/bin/musl-gcc" ${AVM_HOSTCC_LIB:+-L$AVM_HOSTCC_LIB}
 echo "stage 2: the generic libm functions conform"
+
+# The variadic units are tcc objects too, so their `va_list` is checked
+# against a caller built by the compiler that links this libc (both
+# directions, mixed register and stack arguments).
+"$AVM_STAGE_DIR/va-abi-test" "$AVM_TCC" "$out/bin/musl-gcc" ${AVM_HOSTCC_LIB:+-L$AVM_HOSTCC_LIB}
+echo "stage 2: the tcc va_list matches the SysV caller ABI"

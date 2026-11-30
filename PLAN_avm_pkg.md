@@ -2287,7 +2287,9 @@ What it takes, concretely (updated 2026-11-30):
   sources, and the varargs units compile through the shim (§9.14);
 
 The probe is reproducible (`scripts/pkg-bootstrap-probe [--work DIR]
-[--sysroot DIR]`). It attempts every stage in order, reports each as
+[--sysroot DIR]`), and a relative `--work` is resolved to an absolute path
+before any stage `cd`s into the tree, so the paths musl's configure and
+`make install` record point at the work root. It attempts every stage in order, reports each as
 `[ok]`/`[gap]` with the first error, exits 2 when the sources, host tools or
 the sysroot are missing and 1 when any stage stopped, and is deliberately
 **not** wired into `verify-invariants`: it needs host toolchain tools and the
@@ -2443,9 +2445,9 @@ records the degradation instead of asserting it away. `cargo test -p avm-cli`
 | stage | stored output | sh / tar |
 |---|---|---|
 | `bootstrap_seed` (tcc) | `fe411ab7…ee6c26` | host / host |
-| `musl` | `2ce1c920…09c64d3` | host / host |
-| `busybox` | `05b4ceba…ea8a8de` | host / host |
-| `hello` | `6a2af759…c58e18bd` | busybox / busybox |
+| `musl` | `77b27112…cc002107` | host / host |
+| `busybox` | `82fe45ac…b4c4ad31` | host / host |
+| `hello` | `040ddc94…228494aa` | busybox / busybox |
 
 Stage 2's split is counted strictly by **object**: a `-c` invocation whose
 `-o` target is under `obj/`. A link, or a configure probe that writes its
@@ -2470,9 +2472,15 @@ backend instead has `__va_start`/`__va_arg` helpers in `libtcc1.a`, driven by
 (`_STDARG_H`), declares the same SysV `__va_list_struct`, and provides those
 helpers as `static inline` functions, so every object carries its own copy
 and a libc linked later by the host compiler needs no `libtcc1.a`. All 40
-compile, and a mixed test (int, double, long, pointer, `long double`,
-`va_copy`, and ten ints that spill past the six register slots) returns the
-expected values when compiled by tcc and linked/called by gcc. The end-to-end
+compile. The layout is checked by the committed
+`scripts/pkg-stages/va-abi-test`, which compiles
+`scripts/pkg-stages/tcc-va-test.c` twice per direction (the variadic callee,
+then the caller) and links them into one static program: an int, a `double`, a
+`long long`, a pointer, a `long double` and eight more ints, so arguments land
+in both register save areas and in the overflow area, and `va_copy` must see
+the same first argument. One side is tcc with the shim, the other is the
+stage's `musl-gcc` with the real `<stdarg.h>`; both directions report
+`va_list ABI: 2 checks, 0 failures` in stage 2 and in the probe. The end-to-end
 proof is stage 4: GNU hello prints `Hello, world!` while its `printf` path,
 including `vfprintf`, is tcc-compiled code in this libc.
 
@@ -2487,6 +2495,23 @@ of `-0.0` keeping the sign clear, `sqrtl(2)` compared at `1e-18` so a
 smoke test and fails on a mismatch; a compiler or runner that cannot be
 reached is exit 2 and reported as a gap. The host probe mirrors the call and
 prints the same `26 checks, 0 failures` line.
+
+The 68 host units left are `src/complex`, and they cannot move with tcc
+0.9.27 (measured 2026-11-30, not assumed). Unlike the math overrides there is
+no counterpart to route them to: `src/complex` *is* musl's generic
+implementation (there is no `src/complex/$(uname -m)` to delete, and
+`include/complex.h` is the only declaration), and every one of the 68 sources
+uses the C99 type. Compiled directly with tcc and musl's own include flags,
+**0 of 68 succeed**, the first failing at `./include/complex.h:16: error: ';'
+expected (got "cacos")`; the only remedy the upstream projects use is to
+remove `src/complex`, which removes complex math from the libc (live-bootstrap
+does that, and musl's FAQ names the same fix). A vector-type stand-in for
+`_Complex` was measured too and is not one: tcc's `vector_size` arithmetic
+fills only the first element (`(2,3) + (4,5)` gives `(6,0)`) and `v[0]` does
+not parse, so the operators a complex type needs are not there. The
+stage therefore keeps the 68 units on the host cc and reports them as
+`complex 68`; the split is unchanged, and no unit is claimed for tcc that it
+cannot compile.
 
 The last 16 host units were `src/math/x86_64`'s overrides for `fabs`,
 `fabsf`, `fabsl`, `fmodl`, `llrint`, `llrintf`, `llrintl`, `lrint`, `lrintf`,
