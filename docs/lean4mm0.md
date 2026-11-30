@@ -6974,13 +6974,20 @@ the 30 GB the machine has: what is affordable at 47,000 rule applications is not
 2.7 million arguments, and no artifact means no verdict.
 
 The obvious next step — stop keeping a statement per rule and rebuild each one when the stream uses
-it — was implemented (`Resolver`: `args`, `derived` and `want` resolved on demand, memo dropped on
-return, nothing held across a descent) and then taken back out, because it was measured and it lost:
-`CtxOkP.extend` went from 6:35 to **at least 19 minutes with the same 1.12 GB peak**. The plan's
-retained statements were never what that row spent its memory on, and resolving each node's
-statement again in the layout, the counting pass, the stream and once more for a `Conv` costs about
-three times the wall clock. `renameCore` was not run under it for that reason: a version that is 3×
-slower on the row that already works cannot be how a 20× row gets its first artifact.
+it — is now implemented as `--resolve-on-demand` (`Resolver`: arguments, conclusion and the parent's
+demand resolved where they are used, memo dropped on return, nothing held across a descent). It does
+the job it was for: `EnvModelM.renameCore` under it peaked at **7.73 GB** instead of 24 GB and still
+climbing, so the plan no longer grows with the rule count. It is opt-in rather than the default
+because it costs about three times the wall clock on the rows that already work — `CtxOkP.extend`
+went from 6:35 to **at least 19 minutes at the same 1.12 GB peak**, resolving each node again in the
+layout, the counting pass, the stream, and once more for a `Conv` — while on a small row the two
+paths are indistinguishable (`declBasisPB_emptyK`: 2:40 on demand against 2:45 retained, the same
+26,679,440 B artifact, `mm0-c` accepting both).
+
+It does not give 4d an artifact either: `renameCore` with the flag hit a **60-minute timeout**
+(exit 124) at that 7.73 GB peak. So 4d needs the memory *and* the time, and with the memory solved
+the time is the wall — 770,595 rule applications, each resolved in the layout and again in both
+emission passes.
 
 Where that row's 18 GB above unification goes is now measured rather than guessed. `build` on the
 251 MB `.mm1` produces **770,595** rule applications at 5.0 GB; unification ends at 5.83 GB with

@@ -512,11 +512,81 @@ class Node:
     def __init__(self, rule: "Rule", kids: list["Node"], mvars: list,
                  label: str):
         self.rule, self.kids, self.mvars, self.label = rule, kids, mvars, label
+        # `derived` and `args` stay `None`/empty when the plan is built on
+        # demand (`Signature.on_demand`); a cut node keeps `want` in both modes,
+        # because it is the conclusion of its own local theorem and the parent
+        # has to say it again when it applies that theorem.
         self.want = None       # the statement the parent demands of this node
         self.derived = None    # the statement this application actually proves
         self.args = []         # one resolved expression per rule argument
         self.cut_kids = []     # children emitted as local theorems, not here
         self.thm_id = None     # set when this node is a local theorem itself
+
+
+class Resolver:
+    """Rebuild a solved node's statements when they are used.
+
+    Holding one solved statement per rule is what a large row cannot afford:
+    `EnvModelM.renameCore` has 770,595 rule applications and 2,727,667
+    arguments, and keeping 21 KB of statement per rule was 24 GB before an
+    artifact existed. So the plan keeps the substitution and nothing else:
+    `both` and `want` rebuild one statement at a time and drop their memo on
+    return.
+
+    The memo is there because the substitution is a DAG — a statement that
+    mentions the same subterm twice must resolve it once, or the rebuild is a
+    tree and a tree of a shared DAG is exponential (15 GB on `CtxOkP.extend`
+    alone) — and it is dropped because *keeping* it would accumulate every
+    statement, which is the thing being avoided.
+    """
+
+    __slots__ = ("subst", "def_bodies")
+
+    def __init__(self, subst: dict[int, tuple], def_bodies: dict[int, tuple]):
+        self.subst, self.def_bodies = subst, def_bodies
+
+    def _deref(self, e):
+        while e[0] == "meta":
+            v = self.subst.get(e[1])
+            if v is None:
+                return e
+            e = v
+        return e
+
+    def _resolve(self, e, memo: dict[int, tuple]) -> tuple:
+        key = id(e)
+        hit = memo.get(key)
+        if hit is not None:
+            return hit[1]
+        d = self._deref(e)
+        if d[0] == "term":
+            out = ("term", d[1], tuple(self._resolve(a, memo) for a in d[2]))
+        else:
+            out = d
+        # The entry holds its own key's input, so the id of a memoised node
+        # cannot be reused by a later tuple while the entry lives.
+        memo[key] = (e, out)
+        return out
+
+    def _inst(self, pattern, mvars: list) -> tuple:
+        if pattern[0] == "var":
+            return self._deref(mvars[pattern[1]])
+        return ("term", pattern[1],
+                tuple(self._inst(a, mvars) for a in pattern[2]))
+
+    def both(self, n: Node) -> tuple[list[tuple], tuple]:
+        """`(arguments, conclusion)` of `n`, resolved against one memo."""
+        memo: dict[int, tuple] = {}
+        args = [self._resolve(m, memo) for m in n.mvars]
+        return args, self._resolve(self._inst(n.rule.concl, n.mvars), memo)
+
+    def derived(self, n: Node) -> tuple:
+        """The statement `n`'s application proves."""
+        return self._resolve(self._inst(n.rule.concl, n.mvars), {})
+
+    def want(self, parent: Node, i: int) -> tuple:
+        """The statement `parent` demands of its `i`-th subproof."""
+        return self._resolve(self._inst(parent.rule.hyps[i], parent.mvars), {})
 
 
 class Chunk:
@@ -528,22 +598,23 @@ class Chunk:
     fragment.
     """
 
-    __slots__ = ("node", "decl", "hyps", "concl")
+    __slots__ = ("node", "decl", "hyps", "concl", "res")
 
     def __init__(self, node: Node, decl: "Decl", hyps: list[tuple[Node, tuple]],
                  concl: tuple):
         self.node, self.decl, self.hyps, self.concl = node, decl, hyps, concl
+        self.res = None            # the plan's resolver, set by `_plan_proof`
 
 
 class Plan:
     """One theorem's derivation: the root, the statement, and its chunks."""
 
-    __slots__ = ("decl", "root", "declared", "chunks")
+    __slots__ = ("decl", "root", "declared", "chunks", "res")
 
     def __init__(self, decl: "Decl", root: Node, declared: tuple,
-                 chunks: list[Chunk]):
+                 chunks: list[Chunk], res: "Resolver"):
         self.decl, self.root, self.declared = decl, root, declared
-        self.chunks = chunks
+        self.chunks, self.res = chunks, res
 
 
 class Stream:
@@ -555,8 +626,10 @@ class Stream:
     next statement does not inherit.
     """
 
-    def __init__(self, sig: "Signature", nargs: int, heap: int):
+    def __init__(self, sig: "Signature", nargs: int, heap: int,
+                 res: "Resolver | None" = None):
         self.sig = sig
+        self.res = res            # rebuilds statements as the stream uses them
         self.nargs = nargs        # binders of the enclosing declaration
         self.out = bytearray()
         self.slots: dict[tuple, int] = {}
@@ -615,17 +688,38 @@ class Stream:
             self.alloc(e[1])
             self.out += pack_cmd(CMD_PROOF_TERM, e[1])
 
+    def both(self, n: Node) -> tuple[list[tuple], tuple]:
+        """`n`'s arguments and conclusion: kept by the plan, or rebuilt."""
+        if n.derived is not None:
+            return n.args, n.derived
+        return self.res.both(n)
+
+    def derived_of(self, n: Node) -> tuple:
+        """The statement `n`'s application proves."""
+        return n.derived if n.derived is not None else self.res.derived(n)
+
+    def want_of(self, parent: Node, i: int) -> tuple:
+        """The statement `parent` demands of its `i`-th subproof."""
+        kid = parent.kids[i]
+        return kid.want if kid.want is not None else self.res.want(parent, i)
+
     def goal(self, n: Node, refs: dict[Node, int]) -> None:
-        """Emit the derivation of `n.derived` and apply `n`'s rule to it."""
-        for kid in n.kids:
-            self.subproof(kid, refs)
-        for a in n.args:
+        """Emit the derivation of `n`'s conclusion and apply `n`'s rule to it.
+
+        The rule's arguments and conclusion are resolved only after the
+        subproofs, so no statement is held across a descent: that, and not the
+        recursion, is what keeps the stream's peak independent of the row.
+        """
+        for i, kid in enumerate(n.kids):
+            self.subproof(kid, self.want_of(n, i), refs)
+        args, derived = self.both(n)
+        for a in args:
             self.emit(a)
-        self.emit(n.derived)
+        self.emit(derived)
         self.op(CMD_PROOF_THM, n.rule.id)
 
-    def subproof(self, kid: Node, refs: dict[Node, int]) -> None:
-        """Emit a proof of `kid.want` — the statement its parent demands."""
+    def subproof(self, kid: Node, want: tuple, refs: dict[Node, int]) -> None:
+        """Emit a proof of `want` — the statement the parent demands."""
         slot = refs.get(kid)
         if slot is not None:        # a hypothesis of the statement being built
             self.emit(("var", slot))
@@ -633,15 +727,15 @@ class Stream:
         if kid.thm_id is not None:  # cut: apply the local theorem instead
             self.apply(kid)
             return
-        if kid.want == kid.derived:
+        if want == self.derived_of(kid):
             self.goal(kid, refs)
             return
         # `Conv` pops the proof first and the expression second, so the
         # expression has to be on the stack before the subproof.
-        self.emit(kid.want)
+        self.emit(want)
         self.goal(kid, refs)
         self.op(CMD_PROOF_CONV)
-        self.prove_conv(kid.want, kid.derived)
+        self.prove_conv(want, self.derived_of(kid))
 
     def apply(self, kid: Node) -> None:
         """Apply `kid`'s local theorem, producing a proof of `kid.want`.
@@ -653,7 +747,7 @@ class Stream:
         for i in range(self.nargs):
             self.emit(("var", i))
         for grandchild in kid.cut_kids:
-            self.subproof(grandchild, {})
+            self.subproof(grandchild, grandchild.want, {})
         # `Thm` pops the target first, then the arguments, then the hypothesis
         # proofs in reverse declaration order — so the target goes on last.
         self.emit(kid.want)
@@ -703,11 +797,17 @@ class Signature:
     """Sorts, term table and theorem table as `mm0-c` indexes them."""
 
     def __init__(self, decls: list[Decl], proofs: dict[str, object] | None = None,
-                 explain: list[str] | None = None, chunk_bytes: int = 0):
+                 explain: list[str] | None = None, chunk_bytes: int = 0,
+                 on_demand: bool = False):
         self.decls = list(decls)
         self.proofs = proofs or {}          # theorem name → proof tree
         self.explain = explain              # collects the dry-run report
         self.chunk_bytes = chunk_bytes      # 0: one statement per theorem
+        # `on_demand`: resolve each rule's statements where they are used and
+        # drop them again, instead of resolving the whole plan once. Same bytes,
+        # about three times the wall clock, and a plan whose memory does not grow
+        # with the number of rules (see `Resolver`).
+        self.on_demand = on_demand
         self._tables()
         self.plans: dict[str, Plan] = {}
         self.encoded: dict[str, tuple] = {}   # name → (unify bytes, proof bytes)
@@ -847,9 +947,10 @@ class Signature:
             else:
                 self.rules[d.name].id = i
 
-    def _statement(self, nargs: int, heap: int, body) -> bytes:
+    def _statement(self, nargs: int, heap: int, body,
+                   res: "Resolver | None" = None) -> bytes:
         """Emit one statement: a counting pass, then the stream itself."""
-        st = Stream(self, nargs, heap)
+        st = Stream(self, nargs, heap, res)
         body(st)                       # count which nodes need saving
         st.counting = False
         del st.out[:]
@@ -894,22 +995,28 @@ class Signature:
 
     def _emit_theorem(self, plan: Plan) -> bytes:
         nargs = len(plan.decl.binders)
+        # One statement, resolved once: the root is emitted twice (count, then
+        # stream) and re-resolving it would cost the same twice for nothing.
+        root_derived = (plan.root.derived if plan.root.derived is not None
+                        else plan.res.derived(plan.root))
 
         def body(st: Stream) -> None:
-            if plan.declared == plan.root.derived:
+            if plan.declared == root_derived:
                 st.goal(plan.root, {})
             else:
                 st.emit(plan.declared)
                 st.goal(plan.root, {})
                 st.op(CMD_PROOF_CONV)
-                st.prove_conv(plan.declared, plan.root.derived)
+                st.prove_conv(plan.declared, root_derived)
 
-        data, store = self._statement(nargs, nargs, body)
+        data, store = self._statement(nargs, nargs, body, plan.res)
         self.stores[plan.decl.name] = store
         return data
 
     def _emit_chunk(self, chunk: Chunk) -> bytes:
         nargs = len(chunk.decl.binders)
+        derived = (chunk.node.derived if chunk.node.derived is not None
+                   else chunk.res.derived(chunk.node))
 
         def body(st: Stream) -> None:
             refs: dict[Node, int] = {}
@@ -920,15 +1027,15 @@ class Signature:
                 st.heap += 1
                 if not st.counting:
                     refs[kid] = slot
-            if chunk.concl == chunk.node.derived:
+            if chunk.concl == derived:
                 st.goal(chunk.node, refs)
             else:
                 st.emit(chunk.concl)
                 st.goal(chunk.node, refs)
                 st.op(CMD_PROOF_CONV)
-                st.prove_conv(chunk.concl, chunk.node.derived)
+                st.prove_conv(chunk.concl, derived)
 
-        data, store = self._statement(nargs, nargs, body)
+        data, store = self._statement(nargs, nargs, body, chunk.res)
         self.stores[chunk.decl.name] = store
         return data
 
@@ -984,35 +1091,46 @@ class Signature:
                 "differ by more than definition unfolding")
         return total
 
-    def _layout(self, n: Node, budget: int, cuts: set) -> tuple[int, int, int]:
+    def _layout(self, res: Resolver, n: Node, want: tuple, budget: int,
+                cuts: set) -> tuple[int, int, int]:
         """Greedy chunking: inline a child while the statement still fits.
 
         Returns `(body, frag, app)` in store bytes: `body` is what `n` costs as
         an inlined subproof, `frag` what it costs as a statement of its own
         (`body` plus its hypothesis prologue), and `app` what *applying* the
         local theorem costs its parent — its arguments, its target, and the
-        applications of its own hypotheses.
+        applications of its own hypotheses. `want` is the statement the parent
+        demands; a node's own statements are resolved here and dropped again, so
+        the layout holds one node's statements rather than the row's.
         """
+        args, derived = ((n.args, n.derived) if n.derived is not None
+                         else res.both(n))
         own_memo: dict = {}
-        own = (sum(self._cost(a, own_memo) for a in n.args)
-               + self._cost(n.derived, own_memo))
-        if n.want != n.derived:
-            own += (self._cost(n.want, own_memo)
-                    + self._conv_cost(n.want, n.derived, own_memo))
-        laid = [(kid,) + self._layout(kid, budget, cuts) for kid in n.kids]
+        own = (sum(self._cost(a, own_memo) for a in args)
+               + self._cost(derived, own_memo))
+        if want != derived:
+            own += (self._cost(want, own_memo)
+                    + self._conv_cost(want, derived, own_memo))
+        laid = []
+        for i, kid in enumerate(n.kids):
+            kwant = (kid.want if kid.want is not None else res.want(n, i))
+            laid.append((kid, kwant) + self._layout(res, kid, kwant, budget, cuts))
         total, n.cut_kids = own, []
-        for kid, kbody, _kfrag, kapp in laid:
+        for kid, kwant, kbody, _kfrag, kapp in laid:
             if total + kbody <= budget:
                 total += kbody
             else:
                 total += kapp
                 n.cut_kids.append(kid)
                 cuts.add(kid)
+                kid.want = kwant       # the only statement this node keeps
         prologue_memo: dict = {}
         prologue = sum(self._cost(kid.want, prologue_memo) for kid in n.cut_kids)
         n_frag = total + prologue
-        n_app = (sum(self._cost(a) for a in n.args) + self._cost(n.want)
-                 + sum(kid_app for kid, _b, _f, kid_app in laid
+        own_only_memo: dict = {}
+        n_app = (sum(self._cost(a, own_only_memo) for a in args)
+                 + self._cost(want, own_only_memo)
+                 + sum(kid_app for kid, _kw, _b, _f, kid_app in laid
                        if kid in n.cut_kids))
         return total, n_frag, n_app
 
@@ -1169,9 +1287,9 @@ class Signature:
         unify(inst(root.rule.concl, root.mvars), declared,
               f"{root.label} conclusion vs the declared statement")
 
-        # Every argument must now be fixed, and every application resolved: the
-        # leaves are the theorem's own binders, so a rule's arguments and its
-        # conclusion are ground expressions over variables `0 .. n-1`.
+        # Every argument must now be fixed: the leaves are the theorem's own
+        # binders, so a rule's arguments and its conclusion are ground
+        # expressions over variables `0 .. n-1`.
         stack = [root]
         while stack:
             n = stack.pop()
@@ -1180,16 +1298,25 @@ class Signature:
                 raise MathError(
                     f"{n.label}: argument {free[0]} is never fixed by any "
                     "subproof or by the statement being proved")
-            n.derived = resolve(inst(n.rule.concl, n.mvars))
-            n.args = [resolve(m) for m in n.mvars]
             stack.extend(n.kids)
-        root.want = declared
-        stack = [root]
-        while stack:
-            n = stack.pop()
-            for hyp, kid in zip(n.rule.hyps, n.kids):
-                kid.want = resolve(inst(hyp, n.mvars))
-                stack.append(kid)
+        if not self.on_demand:
+            # One resolution per node, kept, so the stream only looks statements
+            # up: the fast path, and what a sweep wants. It costs ~21 KB of
+            # store per rule application — fine at 47,000 rules, 16 GB at
+            # `EnvModelM.renameCore`'s 770,595.
+            stack = [root]
+            while stack:
+                n = stack.pop()
+                n.derived = resolve(inst(n.rule.concl, n.mvars))
+                n.args = [resolve(m) for m in n.mvars]
+                stack.extend(n.kids)
+            root.want = declared
+            stack = [root]
+            while stack:
+                n = stack.pop()
+                for hyp, kid in zip(n.rule.hyps, n.kids):
+                    kid.want = resolve(inst(hyp, n.mvars))
+                    stack.append(kid)
 
         if explain is not None:
             names = [dd.name for dd in self.terms]
@@ -1218,9 +1345,10 @@ class Signature:
             walk_explain(root)
 
         # ── chunking ───────────────────────────────────────────────────────
+        res = Resolver(subst, self.def_bodies)
         cuts: set[Node] = set()
         if self.chunk_bytes:
-            self._layout(root, self.chunk_bytes, cuts)
+            self._layout(res, root, declared, self.chunk_bytes, cuts)
         order: list[Node] = []
 
         def post(n: Node) -> None:
@@ -1236,11 +1364,12 @@ class Signature:
                         binders=d.binders, sort="Prop")
             decl.chunk = Chunk(n, decl,
                                [(kid, kid.want) for kid in n.cut_kids], n.want)
+            decl.chunk.res = res
             chunks.append(decl.chunk)
         if explain is not None and chunks:
             explain.append(f"chunking: {len(chunks)} local theorem(s), "
                            f"budget {self.chunk_bytes} B per statement")
-        return Plan(d, root, declared, chunks)
+        return Plan(d, root, declared, chunks, res)
 
     def _rule(self, name: str) -> Rule:
         rule = self.rules.get(name)
@@ -1477,7 +1606,7 @@ def theory_text() -> str:
 
 
 def artifact(dirpath: Path, dry_run: bool = False,
-             chunk_bytes: int = 0) -> int:
+             chunk_bytes: int = 0, on_demand: bool = False) -> int:
     """Emit `full.mmb` for an assembled artifact (`full.mm0` + `full.mm1`).
 
     This is the Phase 4 replacement for `mm0-rs compile`: the declaration
@@ -1502,7 +1631,7 @@ def artifact(dirpath: Path, dry_run: bool = False,
               f"{', '.join(missing[:3])}", file=sys.stderr)
         return 2
     explain: list[str] | None = [] if dry_run else None
-    sig = Signature(decls, proofs, explain, chunk_bytes)
+    sig = Signature(decls, proofs, explain, chunk_bytes, on_demand)
     if dry_run:
         print("\n".join(explain))
         print("dry run: every rule application is instantiated; nothing written")
@@ -1737,6 +1866,11 @@ def main() -> int:
                          "def/axiom statements and cutting theorem proofs "
                          "into local theorems (0: emit each declaration as "
                          "one statement, sharing only inside a theorem proof)")
+    ap.add_argument("--resolve-on-demand", action="store_true",
+                    help="with --artifact: rebuild each rule's statements "
+                         "where the stream uses them and keep none of them, "
+                         "which bounds the plan's memory on a very large proof "
+                         "at about three times the wall clock")
     ap.add_argument("--selftest", action="store_true",
                     help="emit and verify the theory prefix in a temp dir")
     args = ap.parse_args()
@@ -1749,7 +1883,7 @@ def main() -> int:
         return prefix(Path(args.prefix))
     if args.artifact:
         return artifact(Path(args.artifact), args.dry_run,
-                        args.chunk_store_bytes)
+                        args.chunk_store_bytes, args.resolve_on_demand)
     if args.selftest:
         return selftest()
     ap.print_help()
