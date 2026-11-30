@@ -38,10 +38,17 @@ the binary is synthesised from the `.mm1` directly (§14.8), and a proof that do
 not fit one `mm0-c` statement is shared and cut into local theorems until every
 statement is under N bytes of store. `mm0-c` still supplies the verdict.
 
+`--resolve-on-demand` (with `--chunk-store-bytes`) rebuilds each rule's
+statements where the emitter uses them instead of resolving the whole plan up
+front: same bytes, a plan whose memory does not grow with the number of rules,
+and the wall clock the emitter itself reports (§14.8). It is the path a row of
+`EnvModelM.renameCore`'s size needs; without it the emitter is bounded by the
+host, not by the budget.
+
 Usage: lean-proof-scan <export.ndjson> <module-prefix> <work-dir> [--defer-subst]
        [--memo=DIR | --no-memo] [--keep-proofs] [--adopt=DIR]
        [--audit-statements] [--rekey] [--no-compact] [--subprocess-emit]
-       [--chunk-store-bytes=N]
+       [--chunk-store-bytes=N [--resolve-on-demand]]
 
 Exit status is 0 when the scan itself ran (whatever it found), 1 when nothing
 in scope could be verified.
@@ -1029,6 +1036,7 @@ def main() -> int:
     # statement under N bytes of store; off means the sweep elaborates with
     # `mm0-rs` as it always has.
     chunk_bytes = 0
+    on_demand = False
     only: set[str] | None = None
     memo_arg: str | None = None
     adopt_arg: str | None = None
@@ -1044,6 +1052,11 @@ def main() -> int:
             adopt_arg = a.split("=", 1)[1]
         elif a.startswith("--chunk-store-bytes="):
             chunk_bytes = int(a.split("=", 1)[1])
+        elif a == "--resolve-on-demand":
+            on_demand = True
+    if on_demand and not chunk_bytes:
+        raise SystemExit("--resolve-on-demand is the direct emitter's path: "
+                         "it needs --chunk-store-bytes=N")
     if "--rekey" in sys.argv:
         # A ledger repair, not a scan: it needs the ledger and nothing else, and
         # scans the export only if a row's statement is missing from disk.
@@ -1244,7 +1257,8 @@ def main() -> int:
         # budgets are its own; both are bounds on the tool, not on the derivation.
         tool = "mmb_emit" if chunk_bytes else "mm0-rs"
         cmd = (([sys.executable, str(MMB_EMIT), "--artifact", str(out),
-                 "--chunk-store-bytes", str(chunk_bytes)])
+                 "--chunk-store-bytes", str(chunk_bytes)]
+                + (["--resolve-on-demand"] if on_demand else []))
                if chunk_bytes
                else ["mm0-rs", "compile", str(full1), str(out / "full.mmb")])
         bound_s, bound_gb_ = ((MMB_TIMEOUT, MMB_MEM_GB) if chunk_bytes
