@@ -110,12 +110,28 @@ impl From<RunnerError> for BuildError {
 pub trait BuildStore {
     fn read_source(&self, digest: &str) -> Result<Vec<u8>, BuildError>;
 
+    /// Store `archive` as a derivation's output. `drv_hash` is
+    /// [`BuildSpec::derivation_hash`], recorded on the manifest so
+    /// [`Self::find_output`] can tell whether the same derivation already
+    /// ran; return the manifest's identity digest.
     fn put_output(
         &self,
         _name: &str,
         _version: &str,
+        _drv_hash: &str,
         _archive: &[u8],
     ) -> Result<Option<String>, BuildError> {
+        Ok(None)
+    }
+
+    /// The stored output of the derivation whose inputs hash to `drv_hash`,
+    /// as `(manifest digest, archive)`. `None` when no such output exists.
+    fn find_output(
+        &self,
+        _name: &str,
+        _version: &str,
+        _drv_hash: &str,
+    ) -> Result<Option<(String, Vec<u8>)>, BuildError> {
         Ok(None)
     }
 }
@@ -141,12 +157,48 @@ impl BuildStore for avm_cas::ChunkStore {
         &self,
         name: &str,
         version: &str,
+        drv_hash: &str,
         archive: &[u8],
     ) -> Result<Option<String>, BuildError> {
+        let drv = avm_cas::engine::unhex(drv_hash).map_err(|e| BuildError::Source {
+            digest: drv_hash.to_string(),
+            message: e.to_string(),
+        })?;
         let manifest = self
-            .put_buffer(name, version, archive, None)
+            .put_buffer(name, version, archive, Some(drv))
             .map_err(|e| BuildError::Io(std::io::Error::other(e.to_string())))?;
         Ok(Some(avm_cas::engine::hex(&manifest.identity_digest())))
+    }
+
+    fn find_output(
+        &self,
+        name: &str,
+        version: &str,
+        drv_hash: &str,
+    ) -> Result<Option<(String, Vec<u8>)>, BuildError> {
+        let drv = avm_cas::engine::unhex(drv_hash).map_err(|e| BuildError::Source {
+            digest: drv_hash.to_string(),
+            message: e.to_string(),
+        })?;
+        let ids = self
+            .list_manifests()
+            .map_err(|e| BuildError::Io(std::io::Error::other(e.to_string())))?;
+        for id in ids {
+            let manifest = self
+                .get_manifest(&id)
+                .map_err(|e| BuildError::Io(std::io::Error::other(e.to_string())))?;
+            if manifest.name != name
+                || manifest.version != version
+                || manifest.drv_hash != Some(drv)
+            {
+                continue;
+            }
+            let archive = self
+                .read_assembled(&manifest)
+                .map_err(|e| BuildError::Io(std::io::Error::other(e.to_string())))?;
+            return Ok(Some((avm_cas::engine::hex(&id), archive)));
+        }
+        Ok(None)
     }
 }
 
@@ -181,6 +233,48 @@ impl BuildSpec {
             env_vars: Vec::new(),
             script,
         }
+    }
+
+    /// The derivation's input hash: BLAKE3 over the builder symbol, name,
+    /// version, source addresses (a dependency's stored output is one of
+    /// them), environment, stage script and — when the build runs in a
+    /// caller-chosen directory — that directory. It decides the build's
+    /// output, so it is recorded as the output manifest's `drv_hash` and a
+    /// later caller can look the output up with [`BuildStore::find_output`]
+    /// instead of running the script again. The path is part of it because a
+    /// tool may write it into generated files (musl-gcc names its own prefix
+    /// in `musl-gcc.specs`), so the same inputs at another path are a
+    /// different output. Host tools outside the spec (the compiler on `PATH`)
+    /// are not part of it, which is the same boundary the store's address has.
+    pub fn derivation_hash(&self) -> String {
+        self.derivation_hash_for(None)
+    }
+
+    /// [`Self::derivation_hash`] with the build directory included when the
+    /// caller chose one (`Builder::with_work_dir`).
+    pub fn derivation_hash_for(&self, work: Option<&Path>) -> String {
+        fn field(hasher: &mut blake3::Hasher, bytes: &[u8]) {
+            hasher.update(&(bytes.len() as u64).to_le_bytes());
+            hasher.update(bytes);
+        }
+        let mut hasher = blake3::Hasher::new();
+        field(&mut hasher, self.builder_symbol.as_bytes());
+        field(&mut hasher, self.name.as_bytes());
+        field(&mut hasher, self.version.as_bytes());
+        hasher.update(&(self.sources.len() as u64).to_le_bytes());
+        for source in &self.sources {
+            field(&mut hasher, source.as_bytes());
+        }
+        hasher.update(&(self.env_vars.len() as u64).to_le_bytes());
+        for (key, value) in &self.env_vars {
+            field(&mut hasher, key.as_bytes());
+            field(&mut hasher, value.as_bytes());
+        }
+        field(&mut hasher, self.script.as_bytes());
+        if let Some(work) = work {
+            field(&mut hasher, work.to_string_lossy().as_bytes());
+        }
+        hasher.finalize().to_hex().to_string()
     }
 
     /// Read the fields a derivation JSON carries (`name`, `version`,
@@ -257,7 +351,10 @@ pub struct BuildOutcome {
     pub stored_digest: Option<String>,
     /// The output directory; kept alive as long as the outcome.
     pub out_dir: PathBuf,
-    _work: tempfile::TempDir,
+    /// The temporary work tree, when the builder made one. A caller-chosen
+    /// work directory (`Builder::with_work_dir`) belongs to the caller and is
+    /// left in place.
+    _work: Option<tempfile::TempDir>,
 }
 
 impl BuildOutcome {
@@ -362,6 +459,13 @@ pub struct Builder<'a> {
     work_root: PathBuf,
     toolchain: Option<HostToolchain>,
     runtime: BuildRuntime,
+    /// A caller-chosen work directory instead of a fresh tempdir, so a stage's
+    /// output path is the same on every run. That matters for a tool that
+    /// bakes its own prefix into generated files (musl-gcc writes its output
+    /// directory into `musl-gcc.specs`): a cached output has to be
+    /// materialized at the path it was built at, or the files that name the
+    /// old path no longer resolve.
+    fixed_work: Option<PathBuf>,
 }
 
 impl<'a> Builder<'a> {
@@ -372,7 +476,15 @@ impl<'a> Builder<'a> {
             work_root,
             toolchain: None,
             runtime: BuildRuntime::default(),
+            fixed_work: None,
         }
+    }
+
+    /// Build in `dir` instead of a fresh tempdir. The directory is cleared
+    /// before the build and kept afterwards, which makes `out_dir` stable.
+    pub fn with_work_dir(mut self, dir: PathBuf) -> Self {
+        self.fixed_work = Some(dir);
+        self
     }
 
     /// Bind `toolchain` into a hermetic root, and put its directories on the
@@ -396,26 +508,41 @@ impl<'a> Builder<'a> {
             return Err(BuildError::UnsupportedBuilder(spec.builder_symbol.clone()));
         }
         std::fs::create_dir_all(&self.work_root)?;
-        let work = tempfile::Builder::new()
-            .prefix("avm-build-")
-            .tempdir_in(&self.work_root)?;
-        let src = work.path().join("src");
-        let inputs = work.path().join("inputs");
+        let (work_path, keep) = match &self.fixed_work {
+            Some(dir) => {
+                // A rebuild starts from an empty tree: a stage script that
+                // reuses the directory must not see a previous run's output.
+                if dir.exists() {
+                    std::fs::remove_dir_all(dir)?;
+                }
+                std::fs::create_dir_all(dir)?;
+                (dir.clone(), None)
+            }
+            None => {
+                let work = tempfile::Builder::new()
+                    .prefix("avm-build-")
+                    .tempdir_in(&self.work_root)?;
+                (work.path().to_path_buf(), Some(work))
+            }
+        };
+        let work = work_path.as_path();
+        let src = work.join("src");
+        let inputs = work.join("inputs");
         std::fs::create_dir_all(&src)?;
         std::fs::create_dir_all(&inputs)?;
 
         for (index, digest) in spec.sources.iter().enumerate() {
             let bytes = self.store.read_source(digest)?;
-            self.unpack(work.path(), &inputs, &src, index, digest, &bytes)?;
+            self.unpack(work, &inputs, &src, index, digest, &bytes)?;
         }
 
-        let out_dir = work.path().join("out");
+        let out_dir = work.join("out");
         std::fs::create_dir_all(&out_dir)?;
         let mut env = spec.env_vars.clone();
         env.push(("out".to_string(), out_dir.display().to_string()));
         env.push(("name".to_string(), spec.name.clone()));
         env.push(("version".to_string(), spec.version.clone()));
-        let binds = self.hermetic_binds(work.path());
+        let binds = self.hermetic_binds(work);
         if let Some(toolchain) = &self.toolchain {
             if self.runner.hermetic_active() {
                 // Applied by the pivot prelude after it has finished using the
@@ -436,12 +563,14 @@ impl<'a> Builder<'a> {
         )?;
 
         let (archive, files, bytes) = canonical_archive(&out_dir)?;
-        let tree_digest = blake3::hash(&archive).to_hex().to_string();
+        let tree_digest = archive_digest(&archive);
         // A failed script leaves a partial tree: it is reported and hashed so
         // the caller can see it, but it is not stored as the derivation's
         // output. Only a successful stage is addressable.
         let stored_digest = if output.status.success() {
-            self.store.put_output(&spec.name, &spec.version, &archive)?
+            let drv_hash = spec.derivation_hash_for(self.fixed_work.as_deref());
+            self.store
+                .put_output(&spec.name, &spec.version, &drv_hash, &archive)?
         } else {
             None
         };
@@ -455,8 +584,50 @@ impl<'a> Builder<'a> {
             tree_digest,
             stored_digest,
             out_dir,
-            _work: work,
+            _work: keep,
         })
+    }
+
+    /// Extract a stored output archive at `dest` with the same runtime `tar`
+    /// a build uses, returning the archive bytes. A caller that found the
+    /// derivation's output with [`BuildStore::find_output`] hydrates it this
+    /// way instead of running the stage script. `bind_root` is the directory
+    /// the hermetic root must carry so `dest` and the temporary archive file
+    /// are reachable; the caller passes the work directory containing it.
+    pub fn materialize(
+        &self,
+        digest: &str,
+        dest: &Path,
+        bind_root: &Path,
+    ) -> Result<Vec<u8>, BuildError> {
+        let bytes = self.store.read_source(digest)?;
+        std::fs::create_dir_all(dest)?;
+        let archive_path = bind_root.join(format!(".materialize-{digest}.tar"));
+        std::fs::write(&archive_path, &bytes)?;
+        let binds = self.hermetic_binds(bind_root);
+        let output = self.runner.run_in_with(
+            "Execute",
+            self.runtime.tar(bind_root),
+            &[
+                OsString::from("-x"),
+                OsString::from("-o"),
+                OsString::from("-f"),
+                archive_path.clone().into_os_string(),
+                OsString::from("-C"),
+                dest.as_os_str().to_os_string(),
+            ],
+            bind_root,
+            &[],
+            &binds,
+        )?;
+        let _ = std::fs::remove_file(&archive_path);
+        if !output.status.success() {
+            return Err(BuildError::Unpack {
+                source: digest.to_string(),
+                stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
+            });
+        }
+        Ok(bytes)
     }
 
     /// The binds a hermetic root needs for a build: the work tree at its own
@@ -520,6 +691,14 @@ impl<'a> Builder<'a> {
         }
         Ok(())
     }
+}
+
+/// The tree address of a canonical archive: BLAKE3 of the archive bytes, the
+/// digest [`Builder::build`] reports for an output tree. A caller that
+/// materialized a stored output reports the same address without walking the
+/// tree it just extracted.
+pub fn archive_digest(archive: &[u8]) -> String {
+    blake3::hash(archive).to_hex().to_string()
 }
 
 fn starts_with(bytes: &[u8], magic: &[u8]) -> bool {
@@ -738,6 +917,42 @@ mod tests {
         spec.sources.push("src-1".to_string());
         spec.env_vars.push(("GREETING".into(), "hi".into()));
         spec
+    }
+
+    /// The `drv_hash` an output manifest carries is what makes a later run's
+    /// [`BuildStore::find_output`] hit: the same inputs at the same build
+    /// directory find it, and a changed script, a different directory or a
+    /// different version each miss.
+    #[test]
+    fn an_output_is_found_only_by_its_derivation_hash() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = avm_cas::ChunkStore::open(dir.path().join("store")).unwrap();
+        let spec = build_spec(": > \"$out/hello\"\n");
+        let here = Path::new("/work/stage");
+        let drv = spec.derivation_hash_for(Some(here));
+        let manifest = store
+            .put_output("demo", "1", &drv, b"archive")
+            .unwrap()
+            .unwrap();
+
+        let (found, bytes) = store.find_output("demo", "1", &drv).unwrap().unwrap();
+        assert_eq!(found, manifest);
+        assert_eq!(bytes, b"archive");
+
+        let edited = build_spec(": > \"$out/other\"\n");
+        assert!(store
+            .find_output("demo", "1", &edited.derivation_hash_for(Some(here)))
+            .unwrap()
+            .is_none());
+        assert!(store
+            .find_output(
+                "demo",
+                "1",
+                &spec.derivation_hash_for(Some(Path::new("/work/else")))
+            )
+            .unwrap()
+            .is_none());
+        assert!(store.find_output("demo", "2", &drv).unwrap().is_none());
     }
 
     #[test]

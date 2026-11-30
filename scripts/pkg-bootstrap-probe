@@ -16,12 +16,12 @@
 # Stage 2's compiler is a *policy wrapper*, because tcc 0.9.27 cannot compile
 # all of musl 1.2.5's C:
 #
-#   .s / .S                -> the host assembler (tcc lacks `stmxcsr`)
+#   .s / .S                -> tcc first; 3 SSE/`.intel_syntax` files fall
+#                             back to the host assembler
 #   src/complex/*          -> host cc (tcc has no `_Complex`)
 #   units using va_start…  -> host cc (with musl's headers tcc emits calls to
 #                             `__builtin_va_start`, which its libtcc1 lacks)
-#   anything tcc rejects   -> host cc (e.g. syscall inline-asm register
-#                             constraints)
+#   anything tcc rejects   -> host cc (the remaining SSE/x87 asm constraints)
 #   everything else        -> tcc
 #
 # and one source patch (`[static N]` array parameters, C99 syntax tcc does not
@@ -159,9 +159,13 @@ TCC_MUSL_CC="$WORK/tcc-musl-cc"
 TCC_COUNT="$WORK/tcc-musl-count"
 # tcc has no `__builtin_va_list`; its x86_64 ABI is the SysV
 # __va_list_struct array, so this names that type for musl's headers.
+# `--config-musl` makes tcc predefine `__DEFINED_va_list` and
+# `__isoc_va_list` (`void *`), so those are undone first: one type has to
+# name both spellings musl's declarations use.
 cat >"$TCC_VA_H" <<'EOF'
 #ifndef _AVM_TCC_VA_H
 #define _AVM_TCC_VA_H
+#undef __DEFINED_va_list
 typedef struct {
     unsigned int gp_offset;
     unsigned int fp_offset;
@@ -173,18 +177,25 @@ typedef struct {
 } __va_list_struct;
 typedef __va_list_struct va_list[1];
 #define __DEFINED_va_list 1
-#define __DEFINED___isoc_va_list 1
+#undef __isoc_va_list
+#define __isoc_va_list __va_list_struct *
 #endif
 EOF
 cat >"$TCC_MUSL_CC" <<'EOF'
 #!/bin/sh
 src=""
+asm=""
 for a in "$@"; do
     case "$a" in
-        *.s|*.S) exec "${AVM_HOSTCC:-cc}" "$@";;
+        *.s|*.S) asm=$a;;
         *.c) src=$a;;
     esac
 done
+if [ -n "$asm" ]; then
+    if "$AVM_TCC" "$@" 2>/dev/null; then echo tcc >>"$AVM_COUNT/used-tcc"; exit 0; fi
+    echo host >>"$AVM_COUNT/used-host"
+    exec "${AVM_HOSTCC:-cc}" "$@"
+fi
 case "$src" in
     */src/complex/*|src/complex/*) exec "${AVM_HOSTCC:-cc}" "$@";;
 esac
@@ -207,12 +218,29 @@ if [ "$stage1_tool" -eq 0 ]; then
     stage_gap 2 "skipped" "stage 2 needs the stage-1 tcc, which was not built"
 elif ( cd "$WORK" && tar xzf "$SOURCES/musl-1.2.5.tar.gz" ) >"$LOGS/s2-unpack.log" 2>&1; then
     cd "$WORK/musl-1.2.5" || exit 1
-    # tcc does not parse C99 `char buf[static N]` parameters.
-    if sed -i 's/char __buf\[static 15+3\*sizeof(int)\]/char __buf[15+3*sizeof(int)]/' \
-           src/internal/syscall.h; then
-        stage_ok 2 "patched the one [static N] array parameter tcc cannot parse"
+    # tcc does not parse C99 `T buf[static N]` parameters (syscall.h,
+    # network/lookup.h); dropping the keyword keeps the parameter's type and
+    # meaning.
+    if find src include arch \( -name '*.c' -o -name '*.h' \) -print | while read -r f; do
+           if grep -q '\[static ' "$f"; then sed -i 's/\[static /[/g' "$f"; fi
+       done; then
+        stage_ok 2 "dropped the [static N] array-parameter hints tcc cannot parse"
     else
-        stage_gap 2 "patch src/internal/syscall.h" "sed failed"
+        stage_gap 2 "patch [static N] array parameters" "find/sed failed"
+    fi
+    # tcc honors a `register ... __asm__("rN")` pin only when the name starts
+    # with `%`; musl's 5-/6-argument syscall wrappers need the pin, or the 6th
+    # "r" operand exhausts tcc's asm registers. The macro leaves GCC's
+    # spelling unchanged.
+    syscall_arch="arch/$(uname -m)/syscall_arch.h"
+    if [ -f "$syscall_arch" ] \
+       && sed -i '1i #ifdef __TINYC__\n#define __AVM_ASM_REG(r) "%" r\n#else\n#define __AVM_ASM_REG(r) r\n#endif' "$syscall_arch" \
+       && sed -i -e 's/__asm__("r10")/__asm__(__AVM_ASM_REG("r10"))/' \
+                 -e 's/__asm__("r8")/__asm__(__AVM_ASM_REG("r8"))/' \
+                 -e 's/__asm__("r9")/__asm__(__AVM_ASM_REG("r9"))/' "$syscall_arch"; then
+        stage_ok 2 "named the syscall wrappers' pinned registers for tcc"
+    else
+        stage_gap 2 "patch $syscall_arch" "sed failed"
     fi
     # musl's target detection runs `$CC -nostdlib -shared`, which tcc crashes
     # on, so the target is named explicitly.

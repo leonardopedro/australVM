@@ -2243,16 +2243,17 @@ statically linked busybox and hello. Two findings changed the shape:
    Stage 2 no longer stops: see the next point.
 2. **Stage 2 builds musl with an explicit hybrid compiler.** musl's
    `configure` still needs its target named (`$CC -nostdlib -shared` crashes
-   tcc), and `make` would still stop at
-   `src/fenv/x86_64/fenv.s:11: error: unknown opcode 'stmxcsr'`, so the probe
-   wraps tcc in a policy compiler: `.s`/`.S` go to the host assembler,
-   `src/complex/*` and units using `va_start`/`va_arg`/`va_copy`/`va_end` go
-   to the host `cc`, anything tcc rejects is retried with the host `cc`, and
-   everything else goes to tcc. One source patch is still needed
-   (`char __buf[static 15+3*sizeof(int)]` in `src/internal/syscall.h`, C99
-   syntax tcc does not parse). The measured split is printed, so "musl built
-   by tcc" is never claimed for work tcc did not do: **1193 objects by tcc,
-   84 by the host cc**. The resulting `musl-gcc` links and runs a static
+   tcc), so the probe wraps tcc in a policy compiler: `.s`/`.S` are tried
+   with tcc first and only the SSE/`.intel_syntax` files go to the host
+   assembler, `src/complex/*` and units using `va_start`/`va_arg`/`va_copy`/
+   `va_end` go to the host `cc`, anything tcc rejects is retried with the host
+   `cc`, and everything else goes to tcc. Three source adaptations widen what
+   parses: `[static N]` array parameters lose the keyword, the `va_list` shim
+   undoes tcc's `--config-musl` predefines, and the syscall wrappers name
+   their pinned registers `%r10`/`%r8`/`%r9` under `__TINYC__`. The measured
+   split is printed, so "musl built by tcc" is never claimed for work tcc did
+   not do: **1223 objects by tcc, 127 by the host cc** (§9.14 has the
+   rejects by class). The resulting `musl-gcc` links and runs a static
    program, which is what stage 2 reports.
 3. **Stages 3 and 4 build and run.** Both are linked `-static` (musl's
    `musl-gcc` specs are `-nostdlib`, so otherwise `ld` would resolve against
@@ -2279,9 +2280,9 @@ What it takes, concretely (updated 2026-11-30):
 - ~~a tcc whose static link binds its PLT/GOT~~ — `scripts/pkg-stages/tcc-static-plt.patch`,
   measured above (and no `PT_TLS` segment is needed);
 - ~~a compiler that can assemble musl's SSE `.s` files and parse the rest of
-  its C~~ — the hybrid policy compiler described above, measured at 1193 tcc /
-  84 host objects; the honest next step is widening what tcc takes, not
-  hiding the split;
+  its C~~ — the hybrid policy compiler described above, now at 1223 tcc /
+  127 host objects; the 16 left are tcc's assembler gaps (x87/SSE inline-asm
+  constraints in `src/math/x86_64`), measured in §9.14;
 
 The probe is reproducible (`scripts/pkg-bootstrap-probe [--work DIR]
 [--sysroot DIR]`). It attempts every stage in order, reports each as
@@ -2390,6 +2391,18 @@ completes there. It is the executor from §9.13 plus three rules:
    this reason, which moved `hello`'s Merkle id to `81ad6f11…9a495`.
 3. **The report names the supplier per stage** (`"sh":"host"` or
    `"busybox"`, `"hermetic":true`) instead of leaving the decision implicit.
+4. **A stage already in the store is not rebuilt.** Each output manifest
+   records the derivation's input hash — builder symbol, name, version,
+   sources (a dependency's stored output is one), environment, stage script,
+   and the stage's build directory — as its `drv_hash`. `build-chain` asks
+   `BuildStore::find_output` before running the script and, on a hit,
+   materializes the stored archive and reports `"cached": true`. The build
+   directory is part of the hash because `musl-gcc` writes its own prefix
+   into `musl-gcc.specs`: an output built at another path is not the same
+   output, so stages build in a stable `--work`-relative directory rather
+   than a fresh tempdir, and a cached tree is hydrated at that same path.
+   Editing a stage script, changing `--env`, re-ingesting a source or moving
+   `--work` changes the hash and rebuilds.
 
 Four hermetic-only facts were found by running it, and each is why the run is
 now green rather than a claim:
@@ -2415,25 +2428,45 @@ shipped `*.h` files newer than `config.status`).
 
 Measured 2026-11-30, `scripts/pkg-bootstrap-chain` under
 `nix develop "git+file://$PWD#ocaml"` (all four stages `status: success`,
-`"hermetic": true`):
+`"hermetic": true`; the run shown rebuilt, and the next run reported
+`"cached": true` for all four and the same digests):
 
 | stage | stored output | sh / tar |
 |---|---|---|
-| `bootstrap_seed` (tcc) | `a301f5c6…60cb63` | host / host |
-| `musl` | `0abb6225…324e2b` | host / host |
-| `busybox` | `d9609413…706a67` | host / host |
-| `hello` | `5ed1ed10…e0ba71f` | busybox / busybox |
+| `bootstrap_seed` (tcc) | `fe411ab7…ee6c26` | host / host |
+| `musl` | `811ccf78…104ecbf` | host / host |
+| `busybox` | `bf36d1f0…952d4d45` | host / host |
+| `hello` | `23023986…672ff723` | busybox / busybox |
 
-Stage 2's split, now counted by **object** (a link or a configure probe is not
-a compile): **1222 objects by tcc, 183 by the host cc** — 68 `_Complex` units,
-40 varargs units, 3 SSE/`.intel_syntax` assembly files, and 72 units tcc
-rejects (mostly 35 inline-asm constraint files plus the varargs parses). The
-tcc count rose by 29 because `.s`/`.S` is now tcc-first: 28 of musl's 31
-x86_64 assembly files assemble with tcc, and only the 3 it cannot (`expl.s`,
-`fenv.s`, `sigsetjmp.s`) fall back to the host assembler. The old “1193 tcc /
-84 host” figure counted only the tcc-failure bucket and silently omitted the
-pre-routed complex/varargs/assembly objects; under that older accounting the
-rejected bucket is **72**, i.e. it did shrink, but 183 is the honest total.
+Stage 2's split is counted strictly by **object**: a `-c` invocation whose
+`-o` target is under `obj/`. A link, or a configure probe that writes its
+throwaway file elsewhere, is not a unit of the library. The result is **1223
+objects by tcc, 127 by the host cc** — 68 `_Complex` units, 40 varargs units,
+3 SSE/`.intel_syntax` assembly files, and 16 `src/math/x86_64` units whose
+inline asm tcc's assembler cannot express (8 x87 `"t"` constraints, 4 SSE
+`"x"`, 2 `"st"` clobber registers, 2 parse failures). `.s`/`.S` stays
+tcc-first: 28 of musl's 31 x86_64 assembly files assemble with tcc, and only
+`expl.s`, `fenv.s` and `sigsetjmp.s` fall back to the host assembler.
+
+Three fixes moved **55** units from the host bucket since §9.12's accounting:
+
+- the `va_list` shim now undoes tcc's `--config-musl` predefines and names
+  `__isoc_va_list` as the same array type, so stdio's `v*printf` declarations
+  and definitions agree (11 units);
+- `[static N]` array parameters are parsed after dropping the keyword (11
+  resolver units in `src/network/lookup.h` and its callers);
+- tcc honours a `register ... __asm__("rN")` pin only when the name starts
+  with `%`; musl's 5- and 6-argument syscall wrappers get `%r10`/`%r8`/`%r9`
+  under `__TINYC__`, so the header stops exhausting tcc's asm registers (33
+  units). The emitted `__syscall6` moves a4/a5/a6 into r10/r8/r9 before
+  `syscall` (checked by disassembly), and the stage's static-program smoke
+  test links and runs through it.
+
+The earlier “1222 tcc / 183 host” figure is not comparable: it also counted
+54 configure probes tcc compiled and one it rejected (configure runs through
+the same wrapper). Counted by object, that run was **1168 tcc / 182 host**, so
+these 55 units are exactly the movement; the rejected bucket went from 71 to
+**16**.
 
 ## §9.10 Task 9.2 — structurally descending self-recursion (2026-11-29)
 

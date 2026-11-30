@@ -30,8 +30,8 @@ pub mod loader;
 pub mod runner;
 
 pub use builder::{
-    canonical_archive, BuildError, BuildOutcome, BuildRuntime, BuildSpec, BuildStore, Builder,
-    HostToolchain, STDENV_BUILD,
+    archive_digest, canonical_archive, BuildError, BuildOutcome, BuildRuntime, BuildSpec,
+    BuildStore, Builder, HostToolchain, STDENV_BUILD,
 };
 pub use cell_builder::{
     build_cell, parse_avce, AvceDoc, AvceFn, AvceReloc, BuildCell, CellError, CellView, SymDef,

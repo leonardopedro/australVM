@@ -1607,6 +1607,124 @@ fn cmd_build_derivation(ctx: &Ctx, args: &[String]) -> Result<String, String> {
     }
 }
 
+/// One stage's outcome. A built stage keeps the [`avm_exec::BuildOutcome`]
+/// alive because its output tree lives in the outcome's work directory; a
+/// cached stage's tree was materialized under the chain's work directory and
+/// outlives the stage on its own.
+enum StageResult {
+    Built(avm_exec::BuildOutcome),
+    Cached {
+        manifest: String,
+        out_dir: PathBuf,
+        tree_digest: String,
+        files: usize,
+        bytes: u64,
+    },
+}
+
+impl StageResult {
+    fn stored_digest(&self) -> Option<&str> {
+        match self {
+            StageResult::Built(outcome) => outcome.stored_digest.as_deref(),
+            StageResult::Cached { manifest, .. } => Some(manifest),
+        }
+    }
+
+    fn out_dir(&self) -> &Path {
+        match self {
+            StageResult::Built(outcome) => &outcome.out_dir,
+            StageResult::Cached { out_dir, .. } => out_dir,
+        }
+    }
+
+    fn succeeded(&self) -> bool {
+        match self {
+            StageResult::Built(outcome) => outcome.succeeded(),
+            StageResult::Cached { .. } => true,
+        }
+    }
+
+    fn tree_digest(&self) -> &str {
+        match self {
+            StageResult::Built(outcome) => &outcome.tree_digest,
+            StageResult::Cached { tree_digest, .. } => tree_digest,
+        }
+    }
+
+    fn files(&self) -> usize {
+        match self {
+            StageResult::Built(outcome) => outcome.files,
+            StageResult::Cached { files, .. } => *files,
+        }
+    }
+
+    fn bytes(&self) -> u64 {
+        match self {
+            StageResult::Built(outcome) => outcome.bytes,
+            StageResult::Cached { bytes, .. } => *bytes,
+        }
+    }
+
+    fn cached(&self) -> bool {
+        matches!(self, StageResult::Cached { .. })
+    }
+
+    fn stdout_tail(&self) -> String {
+        match self {
+            StageResult::Built(outcome) => {
+                let chars: Vec<char> = outcome.stdout.chars().rev().take(1500).collect();
+                chars.into_iter().rev().collect()
+            }
+            StageResult::Cached { manifest, .. } => format!(
+                "cached: output manifest {manifest} is already in the store; \
+                 the stage script did not run"
+            ),
+        }
+    }
+
+    fn status(&self) -> String {
+        match self {
+            StageResult::Built(outcome) if outcome.succeeded() => "success".to_string(),
+            StageResult::Built(outcome) => format!("{}", outcome.status),
+            StageResult::Cached { .. } => "success".to_string(),
+        }
+    }
+
+    fn stderr(&self) -> &str {
+        match self {
+            StageResult::Built(outcome) => &outcome.stderr,
+            StageResult::Cached { .. } => "",
+        }
+    }
+}
+
+/// Regular files and their total bytes under `root`, matching how a build
+/// counts its output tree (directories and symlinks are entries, not files).
+fn tree_size(root: &Path) -> Result<(usize, u64), String> {
+    fn walk(dir: &Path, files: &mut usize, bytes: &mut u64) -> Result<(), String> {
+        for entry in std::fs::read_dir(dir).map_err(|e| format!("read {}: {e}", dir.display()))? {
+            let entry = entry.map_err(|e| format!("read {}: {e}", dir.display()))?;
+            let kind = entry
+                .file_type()
+                .map_err(|e| format!("stat {}: {e}", entry.path().display()))?;
+            if kind.is_dir() {
+                walk(&entry.path(), files, bytes)?;
+            } else if kind.is_file() {
+                *files += 1;
+                *bytes += entry
+                    .metadata()
+                    .map_err(|e| format!("stat {}: {e}", entry.path().display()))?
+                    .len();
+            }
+        }
+        Ok(())
+    }
+    let mut files = 0;
+    let mut bytes = 0;
+    walk(root, &mut files, &mut bytes)?;
+    Ok((files, bytes))
+}
+
 /// `build-chain <plan.json> --scripts DIR [--target NAME] ...` — run the
 /// plan's derivations dependency-first, threading each stage's stored output
 /// into its dependents.
@@ -1700,7 +1818,8 @@ fn cmd_build_chain(ctx: &Ctx, args: &[String]) -> Result<String, String> {
         common_env.push((key.to_string(), val.to_string()));
     }
 
-    let mut built: Vec<(String, avm_exec::BuildOutcome)> = Vec::new();
+    std::fs::create_dir_all(&work).map_err(|e| format!("create {}: {e}", work.display()))?;
+    let mut built: Vec<(String, StageResult)> = Vec::new();
     let mut report: Vec<serde_json::Value> = Vec::new();
     for name in &graph.order {
         let value = derivations
@@ -1746,7 +1865,7 @@ fn cmd_build_chain(ctx: &Ctx, args: &[String]) -> Result<String, String> {
                 .ok_or_else(|| {
                     format!("`{name}` depends on `{dependency}`, which the chain has not built")
                 })?;
-            let digest = outcome.stored_digest.clone().ok_or_else(|| {
+            let digest = outcome.stored_digest().map(str::to_string).ok_or_else(|| {
                 format!("`{dependency}` finished without a stored output to give `{name}`")
             })?;
             sources.push(digest);
@@ -1755,12 +1874,12 @@ fn cmd_build_chain(ctx: &Ctx, args: &[String]) -> Result<String, String> {
                     "AVM_{}_OUT",
                     dependency.to_uppercase().replace(['-', '.'], "_")
                 ),
-                outcome.out_dir.display().to_string(),
+                outcome.out_dir().display().to_string(),
             ));
-            toolchain.path.push(outcome.out_dir.clone());
+            toolchain.path.push(outcome.out_dir().to_path_buf());
             if runtime_supplier.is_none()
-                && outcome.out_dir.join("bin/sh").exists()
-                && outcome.out_dir.join("bin/tar").exists()
+                && outcome.out_dir().join("bin/sh").exists()
+                && outcome.out_dir().join("bin/tar").exists()
             {
                 runtime.sh = Some(PathBuf::from("bin/sh"));
                 runtime.tar = Some(PathBuf::from("bin/tar"));
@@ -1781,7 +1900,7 @@ fn cmd_build_chain(ctx: &Ctx, args: &[String]) -> Result<String, String> {
             Some(supplier) => built
                 .iter()
                 .find(|(built_name, _)| built_name == supplier)
-                .map(|(_, outcome)| outcome.out_dir.join("bin/sh")),
+                .map(|(_, outcome)| outcome.out_dir().join("bin/sh")),
             None => None,
         };
         let shell = match host_shell {
@@ -1797,39 +1916,67 @@ fn cmd_build_chain(ctx: &Ctx, args: &[String]) -> Result<String, String> {
         stage_toolchain
             .binds
             .push((shell, PathBuf::from("/bin/sh")));
+        // A stage builds in a stable directory, not a fresh tempdir: a cached
+        // output is materialized at the path it was built at, and a tool that
+        // bakes its own prefix into generated files (musl-gcc's specs) then
+        // still resolves through the dependency's `out`.
+        let stage_dir = work.join("stages").join(name);
         let builder = avm_exec::Builder::new(&runner, &store, work.clone())
             .with_host_toolchain(stage_toolchain)
-            .with_runtime(runtime.clone());
-        let outcome = builder.build(&spec).map_err(|e| format!("`{name}`: {e}"))?;
-        let stdout_tail: String = {
-            let chars: Vec<char> = outcome.stdout.chars().rev().take(1500).collect();
-            chars.into_iter().rev().collect()
+            .with_runtime(runtime.clone())
+            .with_work_dir(stage_dir.clone());
+        // The derivation's input hash decides its output, so a manifest
+        // stored under the same hash is this stage already built: hydrate it
+        // instead of running the script. The hash covers the sources (a
+        // dependency's stored output is one), the env and the stage script,
+        // so editing any of them rebuilds.
+        let drv_hash = spec.derivation_hash_for(Some(&stage_dir));
+        let found = avm_exec::BuildStore::find_output(&store, &spec.name, &spec.version, &drv_hash)
+            .map_err(|e| format!("`{name}`: {e}"))?;
+        let outcome = match found {
+            Some((manifest, archive)) => {
+                let out_dir = stage_dir.join("out");
+                // A previous run may have materialized a different output
+                // under the same stage name; the archive is the whole truth.
+                let _ = std::fs::remove_dir_all(&out_dir);
+                std::fs::create_dir_all(&out_dir)
+                    .map_err(|e| format!("`{name}`: create {}: {e}", out_dir.display()))?;
+                builder
+                    .materialize(&manifest, &out_dir, &work)
+                    .map_err(|e| format!("`{name}`: {e}"))?;
+                let (files, bytes) = tree_size(&out_dir)?;
+                StageResult::Cached {
+                    manifest,
+                    out_dir,
+                    tree_digest: avm_exec::archive_digest(&archive),
+                    files,
+                    bytes,
+                }
+            }
+            None => StageResult::Built(builder.build(&spec).map_err(|e| format!("`{name}`: {e}"))?),
         };
         let entry = serde_json::json!({
             "derivation": name,
             "version": spec.version,
             "dependencies": dependencies,
-            "status": if outcome.succeeded() {
-                "success".to_string()
-            } else {
-                format!("{}", outcome.status)
-            },
-            "tree_digest": outcome.tree_digest,
-            "stored_digest": outcome.stored_digest,
-            "files": outcome.files,
-            "bytes": outcome.bytes,
+            "status": outcome.status(),
+            "cached": outcome.cached(),
+            "tree_digest": outcome.tree_digest(),
+            "stored_digest": outcome.stored_digest(),
+            "files": outcome.files(),
+            "bytes": outcome.bytes(),
             "sh": runtime_supplier.clone().unwrap_or_else(|| "host".to_string()),
             "tar": runtime_supplier.unwrap_or_else(|| "host".to_string()),
-            "stdout_tail": stdout_tail,
+            "stdout_tail": outcome.stdout_tail(),
             "hermetic": runner.hermetic_active(),
         });
         report.push(entry);
         if !outcome.succeeded() {
             return Err(format!(
                 "stage `{name}` failed ({})\n{}\nstderr:\n{}",
-                outcome.status,
+                outcome.status(),
                 serde_json::Value::Array(report),
-                outcome.stderr
+                outcome.stderr()
             ));
         }
         built.push((name.clone(), outcome));
@@ -3314,6 +3461,34 @@ mod tests {
         perms.set_mode(0o755);
         std::fs::set_permissions(&p, perms).unwrap();
         p
+    }
+
+    /// ETXTBSY is what a script exec sees while the file is still open for
+    /// writing; the CLI's fake tools are written and run immediately, so a
+    /// fork between the two is enough to hit it. This forces the window
+    /// instead of hoping a parallel run lands in it: the inode stays open for
+    /// writing past the first exec, and `run_tool` must retry until it closes.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn run_tool_retries_a_script_open_for_writing() {
+        let dir = tempfile::tempdir().unwrap();
+        let tool = script(dir.path(), "busy-script", "#!/bin/sh\nexit 0\n");
+        // Opening for write is enough: execve refuses an inode with a live
+        // writer, even one held by this same process.
+        let held = std::fs::OpenOptions::new().write(true).open(&tool).unwrap();
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            drop(held);
+        });
+        let started = std::time::Instant::now();
+        let output = run_tool(None, &tool, &[], "run the fake tool")
+            .expect("the exec must succeed once the writer closes");
+        writer.join().unwrap();
+        assert!(output.status.success());
+        assert!(
+            started.elapsed() >= std::time::Duration::from_millis(50),
+            "the first exec did not see the open write fd, so the ETXTBSY path was not exercised"
+        );
     }
 
     /// A real `.avm` cell with its own capability table and declared calls —

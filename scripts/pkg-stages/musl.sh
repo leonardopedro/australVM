@@ -5,14 +5,24 @@
 # tcc did not do.
 set -eu
 
-# tcc does not parse C99 `char buf[static N]` parameters.
-sed -i 's/char __buf\[static 15+3\*sizeof(int)\]/char __buf[15+3*sizeof(int)]/' \
-    musl-1.2.5/src/internal/syscall.h
+# tcc does not parse C99 `T buf[static N]` parameters, which musl uses as an
+# optimisation hint in syscall.h and the resolver's lookup.h. Dropping the
+# `static` keyword leaves the parameter type and its meaning unchanged.
+find musl-1.2.5/src musl-1.2.5/include musl-1.2.5/arch \
+    \( -name '*.c' -o -name '*.h' \) -print | while read -r f; do
+    if grep -q '\[static ' "$f"; then sed -i 's/\[static /[/g' "$f"; fi
+done
 
 # tcc has no `__builtin_va_list`; its x86_64 ABI is the SysV va_list struct.
+# `--config-musl` (stage 1) makes tcc predefine `__DEFINED_va_list`,
+# `__DEFINED___isoc_va_list` and `__isoc_va_list` (`void *`), so musl's own
+# typedefs are skipped; undo those and name one type for both spellings its
+# headers declare with, or stdio's `v*printf` declarations and definitions
+# disagree.
 cat >tcc-va.h <<'EOF'
 #ifndef _AVM_TCC_VA_H
 #define _AVM_TCC_VA_H
+#undef __DEFINED_va_list
 typedef struct {
     unsigned int gp_offset;
     unsigned int fp_offset;
@@ -24,9 +34,23 @@ typedef struct {
 } __va_list_struct;
 typedef __va_list_struct va_list[1];
 #define __DEFINED_va_list 1
-#define __DEFINED___isoc_va_list 1
+#undef __isoc_va_list
+#define __isoc_va_list __va_list_struct *
 #endif
 EOF
+
+# tcc pins a `register ... __asm__("r10")` variable only when the name is
+# spelled `%r10`; musl's 5- and 6-argument syscall wrappers rely on the pin
+# (without it the 6th `"r"` operand exhausts tcc's asm registers). The macro
+# keeps the host compiler's spelling, which GCC requires without the `%`.
+syscall_arch="musl-1.2.5/arch/$(uname -m)/syscall_arch.h"
+if [ -f "$syscall_arch" ]; then
+    sed -i '1i #ifdef __TINYC__\n#define __AVM_ASM_REG(r) "%" r\n#else\n#define __AVM_ASM_REG(r) r\n#endif' \
+        "$syscall_arch"
+    sed -i -e 's/__asm__("r10")/__asm__(__AVM_ASM_REG("r10"))/' \
+           -e 's/__asm__("r8")/__asm__(__AVM_ASM_REG("r8"))/' \
+           -e 's/__asm__("r9")/__asm__(__AVM_ASM_REG("r9"))/' "$syscall_arch"
+fi
 
 # The policy wrapper. It counts *objects*: a link or a configure probe has no
 # `-c` and is not a compile the split is about. `.s/.S` is tcc-first (it
@@ -39,13 +63,24 @@ cat >tcc-musl-cc <<'EOF'
 compile=0
 src=""
 asm=""
+out=""
+prev=""
 for a in "$@"; do
     case "$a" in
         -c) compile=1;;
         *.s|*.S) asm=$a;;
         *.c) src=$a;;
     esac
+    [ "$prev" = "-o" ] && out=$a
+    prev=$a
 done
+# Only musl's own objects count: make writes them under `obj/`, while a
+# configure probe is `-c` too but produces a throwaway file and is not a unit
+# of the library the split is about.
+case "$out" in
+    obj/*) ;;
+    *) compile=0 ;;
+esac
 record() {
     [ "$compile" -eq 1 ] && echo "$1" >>"$AVM_COUNT/used-$1"
     return 0
@@ -68,6 +103,15 @@ fi
 if "$AVM_TCC" -include "$AVM_VA_H" "$@" 2>"$AVM_COUNT/tcc-last-error"; then
     record tcc
     exit 0
+fi
+# Record *why* tcc rejected the unit, so the host bucket is a measured
+# classification and the next widening starts from the classes, not a guess.
+# Only a counted object is classified: configure and link probes are not the
+# split's units, and counting their failures would make the classes outnumber
+# the `rejected` figure they explain.
+if [ "$compile" -eq 1 ]; then
+    err=$(sed -nE 's/^[^:]*:[0-9]+: error: //p' "$AVM_COUNT/tcc-last-error" | tail -1)
+    printf '%s|%s\n' "${src:-?}" "${err:-<no error line>}" >>"$AVM_COUNT/rejected.log"
 fi
 record host-rejected
 exec "${AVM_HOSTCC:-cc}" "$@"
@@ -105,6 +149,11 @@ host_rejected=$(count host-rejected)
 host_objects=$((host_asm + host_complex + host_va + host_rejected))
 printf 'split: %s objects by tcc, %s by host cc (asm %s, complex %s, varargs %s, rejected %s)\n' \
     "$tcc_objects" "$host_objects" "$host_asm" "$host_complex" "$host_va" "$host_rejected"
+if [ -s "$AVM_COUNT/rejected.log" ]; then
+    echo 'rejected classes (tcc error, object count):'
+    cut -d'|' -f2- "$AVM_COUNT/rejected.log" | sort | uniq -c | sort -rn |
+        sed 's/^ *\([0-9]*\) /  \1 /'
+fi
 
 # A static link may ask for the host compiler's `libatomic_asneeded` stub;
 # its directory is passed when the declared host compiler has one.
