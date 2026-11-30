@@ -12,7 +12,17 @@
 # `__cexp`, ...). Exit 0 when nothing came back, 1 when a removed unit or a
 # declared symbol is still defined, 2 when the libc, the header or the list is
 # missing (a census that cannot run is never a pass).
+#
+# The counts are pinned to musl 1.2.5, the one the stages build: 68 units in
+# `src/complex` and 66 functions declared by `include/complex.h`. A shorter
+# list would otherwise read as a *better* result (fewer units removed, fewer
+# symbols absent), so a mismatch exits 1 and asks for a re-measurement rather
+# than shrinking the record. A musl bump that changes either figure must update
+# these pins deliberately.
 set -eu
+
+pinned_units=68
+pinned_declared=66
 
 prefix=${1:-}
 units=${2:-}
@@ -63,6 +73,14 @@ fi
 
 n_units=$(lines "$units")
 n_back_units=$(printf '%s' "$back_units" | grep -c . || true)
+
+# Refuse a result the pins do not describe before writing a record of it: a
+# truncated unit list or a changed header is a finding about the input, not a
+# smaller narrowing.
+if [ "$n_units" -ne "$pinned_units" ] || [ "$n_declared" -ne "$pinned_declared" ]; then
+    echo "complex-census: pins say $pinned_units units / $pinned_declared declared symbols, measured $n_units / $n_declared; re-measure musl and update the pins" >&2
+    exit 1
+fi
 
 mkdir -p "$prefix/share/avm"
 {

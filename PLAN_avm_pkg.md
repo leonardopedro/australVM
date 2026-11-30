@@ -2524,7 +2524,12 @@ it: no removed member (`cabs.o`, `__cexp.o`, …) may appear in the installed
 `libc.a`, and none of the 66 functions the shipped `include/complex.h`
 declares may be defined there — it exits 1 naming whatever came back, and on
 a host with no `nm` it says `symbols-defined-in-libc.a: … (not measured (no nm
-on this host))` rather than claiming zero. Its record in
+on this host))` rather than claiming zero. Its two counts are pinned before a
+record is written (**68** units, **66** declared symbols, musl 1.2.5): a
+truncated unit list or a changed `<complex.h>` used to read as a *wider*
+narrowing, so a mismatch now exits 1 with `pins say 68 units / 66 declared
+symbols, measured X / Y; re-measure musl and update the pins`, and the probe
+reports it as `the stage-2 complex census does not hold`. Its record in
 `$out/share/avm/narrowing.txt` lists the 68 units and the 66 names. The removal is guarded by a measurement made first: **0 of the
 1277 non-complex objects** in the built library referenced any of the 68
 symbols, and no `.c` file outside `src/complex` calls one or includes

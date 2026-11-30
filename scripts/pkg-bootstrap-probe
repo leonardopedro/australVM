@@ -338,7 +338,7 @@ elif ( cd "$WORK" && tar xzf "$SOURCES/musl-1.2.5.tar.gz" ) >"$LOGS/s2-unpack.lo
                                     "$(tail -3 "$LOGS/s2-libm.log" | tr '\n' ' ')"
                             fi
                         else
-                            stage_gap 2 "the removed complex units are still in the stage-2 libc" \
+                            stage_gap 2 "the stage-2 complex census does not hold" \
                                 "$(tail -2 "$LOGS/s2-complex.log" | tr '\n' ' ')"
                         fi
                     else
