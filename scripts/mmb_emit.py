@@ -42,7 +42,27 @@ from __future__ import annotations
 import argparse
 import subprocess
 import sys
+import time
 from pathlib import Path
+
+# `--timing`: where a row's wall clock and memory actually go. A phase report is
+# the only thing that tells a 23-minute layout from a 23-minute emit, and the
+# memory column is what says whether a budget is the emitter's or the row's.
+_T0 = time.monotonic()
+TIMING = False
+
+
+def phase(label: str) -> None:
+    if not TIMING:
+        return
+    rss = 0
+    try:
+        with open("/proc/self/statm") as fh:
+            rss = int(fh.read().split()[1]) * 4096 >> 20
+    except OSError:
+        pass
+    print(f"[t] {label}: {time.monotonic() - _T0:.1f} s, rss {rss} MB",
+          file=sys.stderr, flush=True)
 
 ROOT = Path(__file__).resolve().parent.parent
 THEORIES = [ROOT / "docs" / "cic.mm0", ROOT / "docs" / "cic_typing.mm0"]
@@ -523,6 +543,9 @@ class Node:
         self.thm_id = None     # set when this node is a local theorem itself
 
 
+DEREFED_MAX = 400_000
+
+
 class Resolver:
     """Rebuild a solved node's statements when they are used.
 
@@ -536,14 +559,28 @@ class Resolver:
     The memo is there because the substitution is a DAG — a statement that
     mentions the same subterm twice must resolve it once, or the rebuild is a
     tree and a tree of a shared DAG is exponential (15 GB on `CtxOkP.extend`
-    alone) — and it is dropped because *keeping* it would accumulate every
-    statement, which is the thing being avoided.
+    alone) — and it is dropped after each statement because *keeping* the
+    statements is what this path exists to avoid.
+
+    What outlives a statement is one resolved expression per *metavariable*.
+    The substitution is fixed once the plan is solved, so dereferencing a
+    metavariable is a pure function of it, and every node whose pattern
+    mentions it resolves to the same tuple. Dropping that too re-expands the
+    same DAG for every one of the ~8 statements a rule application is asked
+    for (`_layout`, then the counting and streaming passes, each of which
+    resolves a node's conclusion twice), which is where the third of the fast
+    path's wall clock that this path used to spend went. The set of
+    metavariables is a property of the theory's instantiation — 2,727,667 on
+    `EnvModelM.renameCore` — and not of its 770,595 rule applications, so the
+    retained set is bounded the same way the plan is; the ~21 KB per rule
+    application that made the fast path 24 GB is never held here.
     """
 
-    __slots__ = ("subst", "def_bodies")
+    __slots__ = ("subst", "def_bodies", "derefed")
 
     def __init__(self, subst: dict[int, tuple], def_bodies: dict[int, tuple]):
         self.subst, self.def_bodies = subst, def_bodies
+        self.derefed: dict[int, tuple] = {}   # metavariable → its statement
 
     def _deref(self, e):
         while e[0] == "meta":
@@ -558,6 +595,28 @@ class Resolver:
         hit = memo.get(key)
         if hit is not None:
             return hit[1]
+        if e[0] == "meta":
+            # A metavariable's statement is the same in every node that mentions
+            # it, so it is kept past this statement (see the class docstring).
+            m = e[1]
+            out = self.derefed.get(m)
+            if out is not None:
+                memo[key] = (e, out)
+                return out
+            d = self._deref(e)
+            out = (("term", d[1], tuple(self._resolve(a, memo) for a in d[2]))
+                   if d[0] == "term" else d)
+            if len(self.derefed) >= DEREFED_MAX:
+                # Keeping every metavariable's statement is the whole expanded
+                # DAG: on `EnvModelM.renameCore` that is 2.4 GB on top of a
+                # 7.7 GB run, which is the difference between fitting and
+                # dying in `_layout`. The reuse that pays is between a node and
+                # its children — a parent's premise is a child's conclusion —
+                # so a bounded cache keeps the locality and not the row.
+                self.derefed.clear()
+            self.derefed[m] = out
+            memo[key] = (e, out)
+            return out
         d = self._deref(e)
         if d[0] == "term":
             out = ("term", d[1], tuple(self._resolve(a, memo) for a in d[2]))
@@ -809,12 +868,15 @@ class Signature:
         # with the number of rules (see `Resolver`).
         self.on_demand = on_demand
         self._tables()
+        phase("tables")
         self.plans: dict[str, Plan] = {}
         self.encoded: dict[str, tuple] = {}   # name → (unify bytes, proof bytes)
         self.proof_offsets: dict[str, int] = {}  # theorem → proof start in the file
         self.stores: dict[str, int] = {}      # statement → bytes of store
         self._plan()
+        phase("plan")
         self._encode()
+        phase("encode")
 
     def _tables(self) -> None:
         """Sort/term/theorem tables, and the rules a proof can apply."""
@@ -928,11 +990,13 @@ class Signature:
         checker reads on stdin.
         """
         final: list[Decl] = []
-        for d in self.decls:
+        for n, d in enumerate(self.decls):
             if d.kind == "theorem" and d.name in self.proofs:
                 plan = self._plan_proof(d, self.explain)
                 self.plans[d.name] = plan
                 final.extend(ch.decl for ch in plan.chunks)
+                if (n + 1) % 25 == 0:
+                    phase(f"plan {n + 1}/{len(self.decls)} {d.name}")
             final.append(d)
         self.decls = final
         self.thms = [d for d in self.decls
@@ -1623,7 +1687,9 @@ def artifact(dirpath: Path, dry_run: bool = False,
             print(f"mmb_emit: missing {p}", file=sys.stderr)
             return 2
     decls = parse_signature(mm0)
+    phase("parse .mm0")
     proofs = parse_proofs(mm1.read_text())
+    phase("parse .mm1")
     thms = [d for d in decls if d.kind == "theorem"]
     missing = [d.name for d in thms if d.name not in proofs]
     if missing:
@@ -1637,6 +1703,7 @@ def artifact(dirpath: Path, dry_run: bool = False,
         print("dry run: every rule application is instantiated; nothing written")
         return 0
     data = build(sig)
+    phase("build .mmb")
     mmb.write_bytes(data)
     nlocal = sum(1 for d in sig.thms if d.kind == "local_theorem")
     print(f"artifact: {len(sig.sorts)} sorts, {len(sig.terms)} terms/defs, "
@@ -1871,9 +1938,14 @@ def main() -> int:
                          "where the stream uses them and keep none of them, "
                          "which bounds the plan's memory on a very large proof "
                          "at about three times the wall clock")
+    ap.add_argument("--timing", action="store_true",
+                    help="report each phase's wall clock and resident memory on "
+                         "stderr, so a slow row says which phase is slow")
     ap.add_argument("--selftest", action="store_true",
                     help="emit and verify the theory prefix in a temp dir")
     args = ap.parse_args()
+    global TIMING
+    TIMING = args.timing
     # A statement nests as deep as the proof that builds it: `EnvModelM.renameCore`
     # reaches past the default 1,000 and stopped the parse with `RecursionError`.
     # From CPython 3.11 a Python-to-Python call no longer consumes C stack, so the
