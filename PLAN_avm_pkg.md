@@ -112,15 +112,17 @@ the totality pass shipped as a flat `lib/Totality.ml` — see §2 and §4.8.
 | Capability gating (`EPERM` w/o `NetworkCap`) | blocked at type + OS level | **live build path**: `build --policy` on a policy that does not permit `Execute` exits 1 with `EPERM: capability denied for action Execute` and no builder process exists (a marker-writing stand-in compiler never runs; nothing is recorded in the store); the permit control reaches the compiler, so the refusal is Cedar's. A permitted build's compiler runs in the granted namespaces, where an outbound connect finds no route (`sandboxed_child_cannot_reach_outside`). **Live load path**: `avm-pkg load --policy` asks `Execute`, then one `Call:<symbol>` per declared import, against the cell's own table — a cell that may run but may not call `au_alloc` exits 1 with `EPERM: capability denied for action "Call:au_alloc"` before relocation, and the permit control links the image and runs it through the runner | pass (both paths; the loader's executor is named by the caller, §4.14) |
 | Language totality | 100 % of unbounded constructs rejected at compile time | **pass for the shipped v1 rule set** (while / call cycles / foreign, embed, fptr): rejected at compile time under `--pkg-totality=true` — red probe `BadDrv.aum` (`rule 1`) leaves `rotten` absent from plan.json, control without the flag compiles and records `unproven` | pass |
 
-Suite: `cargo test --workspace` → **142 passed, 0 failed, 6 ignored**, exit 0
-(2026-11-26 re-run on this checkout; avm-vmm gained the `EINTR` retry test.
-The 2026-11-21 re-run recorded 141; the 2026-11-18 run recorded 137 with
-the same six ignored — avm-cli gained one test and avm-exec three. Per
-crate: avm-cas 31 + the `bootstrap_recipes` binary (1
-passed, 1 ignored), avm-cli 23, avm-eval 22, avm-exec 17, avm-virtio 19,
-avm-vmm 28; the six ignored are the heavy/timing acceptances: hot-store
-×4, the 5,000-node warm-eval, and the real-payload Bootstrap round trip,
-each exercised separately in release mode per the commands below). The CLI suite covers
+Suite: `cargo test --workspace` → **188 passed, 0 failed, 6 ignored**, exit 0
+(2026-11-27 re-run on this checkout; the Sprint 6 hardening added 16 tests and
+Sprint 7's manifest/trait seams added 8 — see §9.2 and §9.3. Earlier runs:
+158 after Sprint 6, 142 on 2026-11-26 (avm-vmm had gained the `EINTR`
+retry test), 141 on 2026-11-21, 137 on 2026-11-18. Per crate now:
+avm-cas 44 + the `bootstrap_recipes` binary (1 passed, 1 ignored), avm-cli
+25, avm-eval 25, avm-exec 17, avm-manifest 6, avm-virtio 19, avm-vmm 29;
+the six ignored
+are the heavy/timing acceptances: hot-store ×4, the 5,000-node warm-eval,
+and the real-payload Bootstrap round trip, each exercised separately in
+release mode per the commands below). The CLI suite covers
 `build` (signed cell, derivation + closure from `--plan`, refusal without
 `--sign`/`--drv`, and the Austral-source path against a stand-in compiler
 that records its argv: the CPS/plan/totality flags, the emitted plan's
@@ -844,7 +846,7 @@ No separate workflow was added (the spec adds none), but the existing
 `examples/nix-pkg/run.sh` against a bridge build (verify → package →
 round-trip → execute; §4.16) and an `avm-pkg` job — added after cross-project
 review round 4 found the engine's unit tests green and run by nobody. It
-runs `cargo test --workspace` (142 passed / 6 ignored, 7 binaries) and,
+runs `cargo test --workspace` (188 passed / 6 ignored, 8 binaries) and,
 since 2026-11-18, the two §3 hot-store rows as a smoke:
 `avm-pkg hot-bench --require` on a release build, which exits non-zero when
 either row regresses and attaches the measured report. Everything else in
@@ -1116,6 +1118,10 @@ Graft integration without breaking standalone CI:
    signature verification into a zero-heavy-dep crate usable by both
    `safestos/pkg` and `../graft/`, retiring the duplicated parser in
    `../graft/crates/avm-uploadd/src/main.rs:216-362`.
+   **Status (2026-11-27):** item 1 is realized as
+   `safestos/pkg/avm-manifest` (v1/v2/v3 + Ed25519, §9.3); the immutable
+   pack trailer parser lives in `../graft/crates/graft-avm` and
+   `avm-uploadd`'s copy is retired with 7.3.
 2. **Seam A — Out-of-process Graft driver (`graft-avm` in
    `../graft/crates/graft-avm/`).** Mirroring `cps2cell` (`AVM_GRAFT_DRIVER`
    or Unix-domain socket RPC), `avm-pkg` keeps zero external Cargo path
@@ -1246,3 +1252,261 @@ and 50 MiB fault-in < 15 ms). Sprints 6–9 add the following falsifiable gates:
 | **Remote Sync & Caching** | Latency & hit rate | Cold 50 MiB pull over 60 ms emulated RTT via pack-URI HTTP/2 + HTTP/3 range fetch improves materially over serial HTTP/1.1 baseline; regional consistent-hashing cache achieves **≥ 99 %** byte hit rate across repeated CI/fleet pulls. |
 | **Lazy Catalog Scale** | Edge metadata bytes | Cold edge `eval` of a single target against a 10,000-package Graft catalog pulls **< 512 KiB** of catalog/index pages via lazy `volume_pull`. |
 | **Bootstrap End-to-End** | Live hermetic build | `tcc` → `musl` → `busybox` → `hello` build cleanly inside the capability-gated runner (`Execute` + no `NetworkCap` after fetch), yielding verifiable signed `.avm` / output cells. |
+
+## §9.3 Sprint 7 record — started 2026-11-27
+
+**Task 7.2, storage half:** new crate `../graft/crates/graft-avm`
+(`0.1.0`) with the immutable L0 pack format — `GAVMPK01`, records laid
+out *and indexed* in hash order (so the bytes depend on the chunk set, not
+insertion order, and the pack id is a stable content address), a
+trailing sorted index `(hash, offset, len, codec)`, a `coverage` digest
+over the index's hashes, and an optional Ed25519 signature over every
+byte before the signature field. `Pack::open` refuses a bad magic, a
+trailer inconsistent with the length, an unsorted or out-of-range index,
+a record/index mismatch, an unknown codec, and a coverage mismatch;
+`verify_signature` refuses an unsigned pack rather than treating it as
+verified. 11 unit tests (round trip, dedup, order independence, coverage,
+truncation, edited index, edited chunk → different id, signature/wrong
+key/unsigned, file naming, arbitrary bytes), `cargo clippy -D warnings`
+clean.
+
+**Task 7.1 — shared manifest and the storage/transport seams.** New crate
+`safestos/pkg/avm-manifest` (`0.1.0`) owns the formats and the Ed25519
+checks. v3 adds `chunker_profile` (`CHUNKER_PROFILE_FASTCDC_2020 = 2`, i.e.
+`fastcdc-v2020-8-32-128`, matching `graft/crates/cdc-volume/src/chunker.rs`),
+and a v3 file that carries no profile is refused on read. A manifest
+re-encodes in the format it was read as, so a format-1 file keeps its
+byte-identical identity and its old address; signing is still over the
+unsigned encoding. `avm-cas` re-exports the type (`avm_cas::Manifest`), keeps
+its `crypto` API as a thin delegate, and maps `ManifestError` onto `CasError`,
+so every existing call site compiled unchanged.
+
+`avm-cas::backend` adds the two seams: `StoreBackend` (probe/read/write
+chunks, batch append, read/write manifests) and `RemoteTransport`
+(has/missing/push/pull, per object, with the store as a parameter rather
+than a field). `Remote`'s transfer methods are now generic over
+`S: StoreBackend`; a test pushes, fetches and pulls through a `HashMap`
+backend that is not a `ChunkStore`, so the loop provably never reaches into
+store internals. 6 manifest tests + 2 seam tests (avm-cas 44, workspace
+158 → **166 passed / 6 ignored, 8 binaries** as shipped by 7.1).
+
+**Task 7.2, catalog half:** `graft-avm` gained `sql/catalog.sql` (version 1,
+all tables `STRICT`: `refs`, `derivations`, `manifests`, `pack_covers`) and
+`catalog.rs`: manifest rows are recorded once and never reinterpreted,
+derivation lookups batch into one statement, `refs` moves by compare-and-set
+(create-once, then `UPDATE … WHERE revision = ?`; a stale writer gets
+`RefConflict` carrying the current revision, never a clobber), and
+`packs_may_cover` narrows by the recorded `first_hash`/`last_hash` range while
+documenting that a range hit is a candidate the caller confirms against pack
+bytes. `volume.rs` registers a per-open Graft VFS, opens the database under
+the `avm-catalog` tag, and `hydrate` pulls only when
+`snapshot_missing_pages` is non-empty; `open_catalog` refuses a tag the data
+directory does not hold instead of creating an empty catalog over a remote
+one. 13 catalog tests + 2 volume tests — 24 in the crate with the L0 pack
+suite — `cargo clippy -p graft-avm --all-targets --no-deps -D warnings`
+clean. The VFS path needs `LIBCLANG_PATH`/`LD_LIBRARY_PATH` because
+`sqlite-plugin`'s build script links libclang; on this host that is
+`/nix/store/7wxvhkgxnzarwzbc2vp1yzzwh2741xfn-clang-21.1.8-lib/lib`.
+
+**Task 7.3 — pack sync, locator routing, and atomic deployment.**
+
+`avm-cas::pack` is the L0 pack (`GAVMPK01`: sorted records + trailing sorted
+index, coverage digest, optional Ed25519 signature) — byte-for-byte the
+`graft-avm` layout, because a pack written by one side is read by the other
+and its name is the digest of its bytes. 11 tests (round trip, dedup, order
+independence, coverage, truncation, edited index/chunk, signature, wrong key,
+unsigned, file naming, arbitrary bytes).
+
+`avm-cas::pack_repo` is the repository a sync talks to. `PackRepo::open`
+routes `fs:<dir>`, `http://`, `https://`, `http2:`/`h2c:` (cleartext prior
+knowledge), and `quic:`/`h3:`/`https+quic:` (HTTP/3 over QUIC), with
+`--ca-file` adding a PEM CA for HTTPS/QUIC and `--token` sending
+`Authorization: Bearer` (the token never enters the URL). `s3:` was a named
+gap at 7.3 and is implemented in §9.4 (SigV4 object PUT/GET + range index
+reads). The
+wire adds `GET/PUT/HEAD /packs/<hex>`, `GET /packs`, `POST /packs/lookup`
+(which packs cover a chunk set, which chunks none does), and
+`GET/PUT /derivations/<hex>` + `POST /derivations/lookup`; manifests and
+derivations keep the Sprint 5/6 object layout, so `eval --remote` is one
+batched call as before.
+
+`avm-cas::deploy` is the deployment switch: immutable packs land once in
+`<root>/packs/`, a deployment is `deployments/<name>-<version>-<12 hex>/`
+with `manifest.mfx` and `.avm-deployment.json`, and `current`/`previous` are
+symlinks replaced by one `rename` — a reader sees the old tree or the new
+one, never a partial one. Redeploying a manifest reuses its directory and
+only downloads packs the root lacks. 3 tests (fetch/switch/read-back,
+rollback + reuse, refusal of a manifest no pack covers, id sanitising).
+
+CLI: `push`/`pull`/`eval --remote` route to a pack repository for `fs:`,
+`s3:`, `http2:`, `h2c:`, `quic:`, `h3:`, `https+quic:` locators, or for a
+bare `http(s)://` URL with `--packs`; a plain URL without it keeps the
+Sprint 5/6 chunk protocol (the deployed edge caches still speak it). New
+`deploy`, `rollback` and `deployment-status` commands. `push --pack-key`
+signs the pack. 3 CLI tests (pack push/pull travels only missing chunks and
+one pack, the derivation index is written, deploy/redeploy/rollback switch
+`current`).
+
+The workspace stays standalone: it does **not** path-depend on `../graft`
+(that would drag `opendal` and the graft graph into this workspace's lock and
+into the `avm-pkg` CI job, which checks out no siblings). The shared surface
+is the pack format plus the server: `../graft/crates/avm-uploadd` gained the
+pack, manifest, derivation and lookup endpoints, verifies every uploaded
+pack with `graft_avm::Pack` before writing it, and accepts either the legacy
+path token or a bearer header. Its suite is 10 tests (2 new).
+
+`avm-cas/tests/pack_http.rs` drives the same client over real sockets: a
+loopback HTTP server (asserting every request carried `Authorization:
+Bearer`, never a URL credential) and a loopback HTTPS server with a
+self-signed certificate, where `--ca-file` succeeds and the same repository
+opened without it is refused — the CA argument is tested, not assumed. 2
+tests. HTTP/3 shares the same request builder but has no loopback server
+here (no egress), so `quic:`/`h3:` remain compile-and-route only.
+
+Measured 2026-11-27, real server + real client: a 300 000-byte blob (6
+chunks) pushed to a loopback `avm-uploadd` as **one** pack, pulled into a
+fresh store as **one** pack fetch, `cmp` byte-identical. Workspace:
+`cargo test --workspace` → **188 passed / 6 ignored / 0 failed, 8 binaries**;
+`cargo clippy -p avm-cas --all-targets -D warnings` clean, and
+`cargo clippy -p avm-uploadd -p graft-avm --no-deps -D warnings` clean.
+`../graft` remains uncommitted by that repo's policy ("never commit without
+being asked").
+
+## §9.2 Sprint 6 execution record (2026-11-27)
+
+Sprint 6 is **shipped** in `safestos/pkg` + `lib/DerivAst.ml`. Sprints 8–9 are
+not started; Sprint 7's first slice is described in §9.3.
+
+### Task 6.1 — L3 `eval --remote` and runtime reuse
+
+* The L3 probe asks the cache's **derivation index**, not its manifests:
+  `POST /derivations/lookup` (batched, one round-trip for a whole plan),
+  `GET /derivations/<drv>` and `PUT /derivations/<drv>`. `push_manifest`
+  records the index entry after the manifest lands, so a push that failed
+  half-way cannot advertise a missing manifest. The old probe
+  (`HEAD /manifests/<drv_hash>`) could never answer: a manifest is
+  addressed by its identity digest, not by the derivation the plan
+  resolves. The old CLI test had hidden this by seeding the mock *under*
+  `drv_hash`; it is replaced by `eval_remote_reads_the_derivation_index_end_to_end`,
+  which does `put --drv` → `push` → `eval --remote` and also asserts the
+  mock never saw a `HEAD /manifests/<drv_hash>`.
+* `avm_cas::remote::block_on` now drives a process-wide `OnceLock<Runtime>`;
+  `cmd_eval` issues the whole plan's lookup in one `block_on` instead of
+  building and tearing down a multi-thread runtime per node.
+
+### Task 6.2 — crash-safe store and `gc`
+
+* Every mutating operation takes an advisory writer lock (`File::lock` on
+  `index/store.lock`) and **reloads `chunks.idx` from disk** first, so two
+  processes cannot pick the same pack id or clobber each other's index
+  (`concurrent_writers_keep_every_chunk`).
+* `atomic_write` uses a PID+sequence temp name and fsyncs the parent
+  directory after `rename`; new packs are `sync_data`'d and their directory
+  fsynced before the index names them.
+* `gc` copies live frames **raw** (no decompress/recompress), writes a fresh
+  `p-<id>.pack`, makes the index name it durably, and only then unlinks the
+  superseded packs. The fixed `.tmp-compaction.pack` path (which made a
+  crash permanently break every later `gc` with `EEXIST`) is gone.
+  `gc_crash_windows_are_recoverable` re-execs the test binary, aborts it at
+  `before-index` and `after-index`, and proves the manifest still reads and
+  the next compaction succeeds with no `.tmp` cleanup.
+* Consolidation also runs with `dead == 0` once the store holds more than
+  `MAX_LIVE_PACKS` (8) packs (`gc_consolidates_packs_without_dead_chunks`:
+  20 puts → 20 packs → 1).
+
+### Task 6.3 — HotStore singleflight, atomic budget, clock index, signer trust
+
+* Concurrent `acquire` of one uncached hash is a singleflight (`Flight`);
+  followers receive the leader's result, so `usage` is charged once and no
+  insert can overwrite another.
+* `reserve` charges `reserved` bytes atomically with eviction and waits on a
+  condvar when in-flight reservations hold the room; `usage` therefore never
+  exceeds `capacity` (`concurrent_acquires_keep_accounting_exact`: 16
+  threads × overlapping 1 MiB cells, `usage == Σresident`, 6 of 8 resident).
+* The O(N) victim scan is a CLOCK index: per-cell reference bit (one atomic
+  store on a hit, no lock), hand + ring + lazy deletion, O(1) eviction.
+  Release-mode fast path measured **31 ns** (100,000 acquisitions).
+* `TrustPolicy` is wired through `get`, `pull` and single-cell `load`
+  (`--allow-signer`, repeated, and `--require-signatures`): a configured
+  allowlist refuses unsigned cells and cells signed by another key, and
+  `load` verifies the owner even with no provider
+  (`get_and_pull_enforce_the_signer_allowlist`,
+  `allowed_signers_are_the_only_trusted_builders`).
+
+### Task 6.4 — streaming I/O, concurrent compressed transport, CLI/frontend fixes
+
+* `ChunkStore::put_reader` streams a payload with O(max-chunk) memory and
+  **byte-identical chunk boundaries** (`streaming_ingest_matches_buffer_ingest`
+  feeds it 4,093-byte reads); `put` uses it, so a 2 GiB cell no longer needs
+  2 GiB of RAM.
+* `pull_chunks` transfers bounded concurrent groups and persists each group
+  before requesting the next, so an interrupted transfer keeps what arrived
+  and the retry asks only for the gap
+  (`interrupted_pull_keeps_progress_and_resumes`); `push_chunks` uses the same
+  bounded concurrency.
+* Chunk bodies travel `Content-Encoding: zstd` (level 3) when smaller, and
+  `Accept-Encoding: zstd` on the way back; the receiver decodes and re-hashes
+  the **plaintext**, so a lying cache is still caught
+  (`wire_zstd_compresses_and_still_verifies_plaintext`). Raw bodies remain
+  legal, so an older cache interoperates.
+* Remote credentials are `Authorization: Bearer` (`--token` /
+  `AVM_REMOTE_TOKEN`), never a URL path segment (`bearer_token_authorizes_every_request`).
+  `--jobs` sets the concurrency.
+* CLI: `VALUE_FLAGS` now lists `--acquire`, `--fault-ins`, `--size`,
+  `--allow-signer`, `--token`, `--jobs`, `--lock`; `stat`/`get` read
+  `positionals(args)`; `put` reports `bad --sign seed`.
+* `Isolation::probe()` is cached in a `OnceLock` (it spawned up to three
+  throwaway `unshare` children per `Runner::new`).
+* `DerivAst.write_json` rejects a non-empty undecodable `plan.json` instead
+  of silently treating it as `[]` (which discarded earlier modules'
+  derivations), writes via same-directory temp + `rename`, and the field typo
+  `totalitity_status` is now `totality_status` (`test/DerivAstTest.ml`,
+  "malformed plan refused without data loss"). An *empty* existing file is
+  still accepted: it carries nothing to lose, and temp-file callers create
+  one.
+
+### Task 6.5 — multi-version closure index, shared memo, `plan.lock`
+
+* `ClosureIndex::lookup` returns **every** `(drv, closure)` record for a
+  name; the memo tries each instead of only the first (which used to break
+  L0 for whichever version lost the manifest-hex sort).
+  `every_record_for_a_name_is_tried`.
+* `MemoTable` shares one closure memo across the evaluation
+  (`Plan::closure_digest_with`), removing the O(N²) re-walk on deep DAGs.
+* `avm_eval::PlanLock` + `avm-pkg lock <plan> [target] [-o plan.lock]`
+  writes `(name, drv_hash, manifest_id, closure)` from the store, refusing a
+  derivation with two candidate cells. `eval --lock` consults it as an L0p
+  tier *before* the closure tier: the id is adopted without hashing or
+  walking the subtree, and the hits are reported separately as `lock_hits`
+  (a lock is the caller's assertion about inputs, like any lock file).
+  `lock_pins_a_derivation_and_eval_skips_its_subtree`,
+  `pinned_index_skips_the_walk_and_reports_lock_hits`,
+  `lock_round_trips_and_validates_digests`.
+
+### Sprint 6 measurements (this host, 2026-11-27)
+
+| check | result |
+|---|---|
+| `cargo test --workspace` | **158 passed, 0 failed, 6 ignored** (avm-cas 42 + bootstrap 1, avm-cli 25, avm-eval 25, avm-exec 17, avm-virtio 19, avm-vmm 29), 7 binaries; +16 tests vs the 2026-11-26 run |
+| `cargo clippy --workspace --all-targets -- -D warnings` | the four Sprint-6 files add no diagnostics; six pre-existing lints remain in `avm-cli` (lifetime elision, a redundant `try_into`, test-side `[x.clone()]`), untouched here |
+| release `--ignored --test-threads=1` (4 hot-store rows) | all ok: acquire **31 ns** (100k), 50 MiB fault-in median **6.353 ms** (5.42–7.44), 10.19 GiB churned through a 64 MiB budget (**326 evictions**, 41 rounds), 2 GiB over a 1 GiB budget with cold packs byte- and mtime-unchanged |
+| `avm-pkg hot-bench --require` (release, 50 MiB) | exit 0: `acquire_mean_ns` **28.85**, `fault_in_median_ms` **6.205**, both rows true |
+| warm eval 5,000 nodes (release) | **9.19 ms** store-warm / **2.85 ms** session-warm (budget 20 ms) |
+| `dune exec test/DerivAstTest.exe` | **12/12 ok** (11 existing + the malformed-plan case) |
+
+Not covered, and why: `dune build @runtest` / `make test` cannot run at this
+commit. `lib/Compiler_cps.ml:1135` binds `Store (ptr, v)` — a `cps_stmt`
+constructor — inside `convert_expr`, which returns `cps_expr`, so the compiler
+library does not build:
+
+```text
+File "lib/Compiler_cps.ml", line 1135, characters 41-46:
+Error: This variant expression is expected to have type cps_expr
+       There is no constructor Store within type cps_expr
+```
+
+That line predates this sprint (commit `d3578dab`, HEAD `e06dc319`) and was not
+touched here; `lib/DerivAst.ml` builds and its suite passes on its own. The
+full OCaml gate therefore stays a **gap** until that lowering is fixed (the
+store needs a statement position — `convert_stmt` — since `AU_STORE($1,$2)`
+cannot be an expression). Sprints 7–9 likewise stay unstarted.

@@ -1134,6 +1134,16 @@ let rec convert_expr (expr: Mt.mexpr): CpsGen.cps_expr =
           than an expression: `MDiscarding` lowers it below, since `store`
           always discards the embed's unit result. *)
        | "*($1)", [a] -> Deref a
+       (* `Store` is a CPS *statement*, not an expression, so the store is
+          lowered in `convert_stmt` where its result is discarded — the only
+          way `Memory.store` uses it. Reaching it here would mean the write's
+          Unit result is being consumed, which this lowering cannot express;
+          decide it loudly rather than dropping the write (an `__embed` call
+          the JIT cannot resolve) as the old fallback did. *)
+       | "AU_STORE($1, $2)", [_; _] ->
+           Error.err ("AU_STORE($1, $2) in a value position: the store is the "
+                      ^ "CPS statement `Store` (0x30) and needs a statement "
+                      ^ "context (see convert_stmt's MDiscarding case)")
        | "$1 + $2", [a; b] -> Add (a, b)
        | "$1 - $2", [a; b] -> Sub (a, b)
        | _ -> App ("__embed", cargs))

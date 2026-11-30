@@ -96,7 +96,17 @@ pub struct Isolation {
 impl Isolation {
     /// Probe by *trying*, one throwaway child per tier. A child that
     /// fails to start (no `unshare` on PATH) marks everything false.
+    ///
+    /// Cached process-wide (Sprint 6.4): the host's namespace grants cannot
+    /// change under us, and `Runner::new` runs on every builder spawn, so
+    /// probing each time cost up to three throwaway `unshare` children per
+    /// build step.
     pub fn probe() -> Self {
+        static PROBE: std::sync::OnceLock<Isolation> = std::sync::OnceLock::new();
+        *PROBE.get_or_init(Self::probe_uncached)
+    }
+
+    fn probe_uncached() -> Self {
         let base = ["--map-root-user"];
         let tier1 = ["--net", "--mount", "--ipc"];
         let tier2 = ["--pid", "--fork"];

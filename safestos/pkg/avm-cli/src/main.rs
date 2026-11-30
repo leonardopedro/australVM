@@ -16,11 +16,14 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 use avm_cas::crypto::{sign_manifest, signing_key_from_seed};
+use avm_cas::deploy::Deployment;
 use avm_cas::engine::{hex, unhex};
 use avm_cas::hot_store::{HotStats, HotStore};
+use avm_cas::pack::{Pack, PackWriter};
+use avm_cas::pack_repo::PackRepo;
 use avm_cas::remote::{block_on, Remote};
-use avm_cas::{ChunkStore, Manifest};
-use avm_eval::{ClosureIndex, Derivation, DerivationId, MemoTable, Plan, Presence};
+use avm_cas::{ChunkStore, Digest, Manifest, StoreBackend};
+use avm_eval::{ClosureIndex, Derivation, DerivationId, MemoTable, Plan, PlanLock, Presence};
 use avm_exec::{build_cell, parse_avce, BuildCell, Runner};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -58,9 +61,14 @@ COMMANDS (implemented over the real subsystems):
                                compact unreferenced chunks (v1: every
                                manifest is a root; --keep-roots is implicit)
   drv-hash <plan.json> [target]    derivation Merkle ids (deterministic)
-  eval <plan.json> [target] [--remote URL]
+  eval <plan.json> [target] [--remote URL] [--lock plan.lock]
                                memoized warm evaluation report (L1 + L2,
-                               plus L3 when a remote cache is named)
+                               plus L3 when a remote cache is named, and
+                               L0p pins when --lock names a plan.lock)
+  lock <plan.json> [target] [--for NAME] [-o plan.lock]
+                               write a plan.lock pinning (name, drv_hash,
+                               manifest_id, closure) from the store; a pin
+                               makes a later `eval --lock` skip the subtree
   build <source...> --sign <seed-hex32>
         [--drv <hex32> | --plan <plan.json> --for <name>]
         [--caps <cedar.json>] [--policy <cedar.txt>] [--name N] [--version V]
@@ -117,11 +125,21 @@ COMMANDS (implemented over the real subsystems):
                                their text is relocated too, then each is
                                mapped at base + 0x01000000, +0x02000000, …
                                by the executor.
-  push <manifest-hex> --remote URL  upload only the chunks the cache lacks,
-                               then the manifest
-  pull <manifest-hex> --remote URL [-o FILE]
-                               fetch only the chunks the store lacks, then
-                               the manifest (fail-closed order)
+  push <manifest-hex> --remote LOCATOR [--pack-key <seed-hex32>]
+                               upload only what the repository lacks. A pack
+                               locator (fs:, http2:, h2c:, quic:, h3:,
+                               https+quic:, or --packs) uploads one
+                               immutable L0 pack of the missing chunks,
+                               then the manifest; a plain http(s) URL uses
+                               the Sprint 5/6 chunk protocol.
+  pull <manifest-hex> --remote LOCATOR [-o FILE]
+                               fetch only the packs (or chunks) the store
+                               lacks, then the manifest (fail-closed order)
+  deploy <manifest-hex> --remote LOCATOR --root DIR [--ca-file PEM]
+                               materialize the manifest's immutable packs
+                               under DIR and atomically switch DIR/current
+  rollback --root DIR           switch DIR/current to the predecessor
+  deployment-status --root DIR  the active deployment as JSON
 ";
 
 /// Small shared context: where the store lives.
@@ -180,11 +198,15 @@ fn run(argv: &[String]) -> Result<Option<String>, i32> {
         "gc" => cmd_gc(&ctx, args),
         "drv-hash" => cmd_drv_hash(&ctx, args),
         "eval" => cmd_eval(&ctx, args),
+        "lock" => cmd_lock(&ctx, args),
         "get" => cmd_get(&ctx, args),
         "build" => cmd_build(&ctx, args),
         "load" => cmd_load(&ctx, args),
         "push" => cmd_push(&ctx, args),
         "pull" => cmd_pull(&ctx, args),
+        "deploy" => cmd_deploy(&ctx, args),
+        "rollback" => cmd_rollback(&ctx, args),
+        "deployment-status" => cmd_deployment_status(&ctx, args),
         "help" | "--help" | "-h" => {
             print!("{USAGE}");
             return Ok(None);
@@ -272,7 +294,17 @@ const VALUE_FLAGS: &[&str] = &[
     "--provider",
     "--exec",
     "--remote",
+    "--token",
+    "--jobs",
+    "--ca-file",
+    "--root",
+    "--pack-key",
+    "--allow-signer",
     "--hot-limit",
+    "--size",
+    "--acquire",
+    "--fault-ins",
+    "--lock",
     "-o",
 ];
 
@@ -320,13 +352,17 @@ fn cmd_put(ctx: &Ctx, args: &[String]) -> Result<String, String> {
         Some(h) => Some(unhex(h).map_err(|e| e.to_string())?),
         None => None,
     };
-    let data = std::fs::read(path).map_err(|e| format!("read {path}: {e}"))?;
+    // Streamed, not `fs::read`: ingesting a 2 GiB cell must not need 2 GiB
+    // of RAM (Sprint 6.4, §7.2 item 3). Chunk boundaries are identical to
+    // the buffered path (see `ChunkStore::put_reader`).
+    let file = std::fs::File::open(path).map_err(|e| format!("read {path}: {e}"))?;
     let store = open_store(ctx)?;
     let mut manifest = store
-        .put_buffer(&name, &version, &data, drv)
-        .map_err(|e| e.to_string())?;
+        .put_reader(&name, &version, std::io::BufReader::new(file), drv, None)
+        .map_err(|e| e.to_string())?
+        .0;
     if let Some(seed_hex) = flag(args, "--sign") {
-        let seed_bytes = unhex(seed_hex).map_err(|e| format!("bad --seed: {e}"))?;
+        let seed_bytes = unhex(seed_hex).map_err(|e| format!("bad --sign seed: {e}"))?;
         let key = signing_key_from_seed(&seed_bytes);
         sign_manifest(&mut manifest, &key);
         store.put_manifest(&manifest).map_err(|e| e.to_string())?;
@@ -348,7 +384,7 @@ fn cmd_put(ctx: &Ctx, args: &[String]) -> Result<String, String> {
 }
 
 fn cmd_stat(ctx: &Ctx, args: &[String]) -> Result<String, String> {
-    let id_hex = args
+    let id_hex = *positionals(args)
         .first()
         .ok_or_else(|| "stat needs a manifest hash".to_string())?;
     let id = unhex(id_hex).map_err(|e| e.to_string())?;
@@ -637,9 +673,9 @@ fn cmd_eval(ctx: &Ctx, args: &[String]) -> Result<String, String> {
     // L2 oracle: every manifest in the store that records a drv_hash.
     // L0 oracle: the (name -> drv_hash, closure) records the `build`
     // command writes; a format-1 manifest has no closure and can never
-    // serve as an L0 hit. Iterating sorted manifest ids and keeping the
-    // first record per name makes the choice deterministic.
-    let mut closures: std::collections::HashMap<String, (DerivationId, DerivationId)> =
+    // serve as an L0 hit. Every record is kept per name (Sprint 6.5): a
+    // store with two versions of one package must still serve L0 for both.
+    let mut closures: std::collections::HashMap<String, Vec<(DerivationId, DerivationId)>> =
         std::collections::HashMap::new();
     let presence: Option<Arc<dyn Presence>> = if let Ok(store) = open_store(ctx) {
         let mut ids = HashSet::new();
@@ -650,7 +686,7 @@ fn cmd_eval(ctx: &Ctx, args: &[String]) -> Result<String, String> {
                         ids.insert(d);
                     }
                     if let (Some(d), Some(c)) = (m.drv_hash, m.closure) {
-                        closures.entry(m.name.clone()).or_insert((d, c));
+                        closures.entry(m.name.clone()).or_default().push((d, c));
                     }
                 }
             }
@@ -660,26 +696,47 @@ fn cmd_eval(ctx: &Ctx, args: &[String]) -> Result<String, String> {
         None
     };
 
-    // L3 oracle: ask the remote cache about every id in the plan (spec
-    // §3.3). Ids are content-derived, so one HEAD per node is the whole
-    // protocol; resolved ids stay bit-identical whichever tier answers.
+    // L3 oracle (Sprint 6.1): ask the cache's *derivation index*, not its
+    // manifests. A manifest is addressed by its identity digest, while a
+    // plan resolves derivation hashes — the two are different keys, so the
+    // old `HEAD /manifests/<drv_hash>` probe could never answer. One
+    // batched lookup covers the whole plan on the shared runtime, and a
+    // node whose derivation the cache knows is a hit.
     let remote: Option<Arc<dyn Presence>> = match flag(args, "--remote") {
         Some(url) => {
-            let r = Remote::new(url);
             let graph = plan.resolve(None).map_err(|e| e.to_string())?;
-            let mut ids = HashSet::new();
-            for id in graph.ids.values() {
-                if block_on(r.has_manifest(id)).unwrap_or(false) {
-                    ids.insert(*id);
+            let drvs: Vec<[u8; 32]> = graph.ids.values().copied().collect();
+            let answers = if is_pack_locator(url, args) {
+                let repo = pack_repo_from(args)?;
+                block_on(repo.lookup_derivations(&drvs)).map_err(|e| e.to_string())?
+            } else {
+                let mut r = Remote::new(url);
+                if let Some(tok) = flag(args, "--token") {
+                    r = r.with_token(tok);
                 }
-            }
+                block_on(r.lookup_derivations(&drvs)).map_err(|e| e.to_string())?
+            };
+            let ids: HashSet<[u8; 32]> = answers
+                .into_iter()
+                .filter(|(_, manifest)| manifest.is_some())
+                .map(|(drv, _)| drv)
+                .collect();
             Some(Arc::new(StorePresence(ids)))
         }
         None => None,
     };
 
-    let memo = MemoTable::with_remote(presence, remote)
+    // L0p oracle: a `plan.lock` pin (Sprint 6.5). Consulted before the
+    // closure tier, and it answers without hashing anything.
+    let lock: Option<Arc<PlanLock>> = match flag(args, "--lock") {
+        Some(path) => Some(Arc::new(PlanLock::read(Path::new(path))?)),
+        None => None,
+    };
+    let mut memo = MemoTable::with_remote(presence, remote)
         .with_closure_index(Arc::new(StoreClosures(closures)));
+    if let Some(lock) = lock {
+        memo = memo.with_pinned_index(lock);
+    }
     let start = Instant::now();
     let report = memo.evaluate(&plan, target).map_err(|e| e.to_string())?;
     let dt = start.elapsed();
@@ -692,6 +749,7 @@ fn cmd_eval(ctx: &Ctx, args: &[String]) -> Result<String, String> {
         "store_hits": report.store_hits,
         "remote_hits": report.remote_hits,
         "closure_hits": report.closure_hits,
+        "lock_hits": report.lock_hits,
         "eval_us": dt.as_micros() as u64,
         "note": "closure_hits adopt a store build whose recorded input closure matches the plan; store_hits/remote_hits are id-keyed build skips (see PLAN_avm_pkg.md)",
     })
@@ -790,6 +848,65 @@ fn cps_to_avce(input: &Path, helper: &Path, runner: Option<&Runner>) -> Result<V
 /// Unlike `build`, there is no ungated mode: loading a cell *is* the moment
 /// its calls become reachable, so a missing policy is a usage error rather
 /// than an implicit allow.
+/// `lock` — write `plan.lock`: for every derivation the plan resolves (or
+/// just the `--for` subtree) record the id, the manifest that holds its
+/// build, and the closure it came from. Evaluation with `--lock` then adopts
+/// ids in O(1) without walking the plan (Sprint 6.5, §7.2 item 2).
+fn cmd_lock(ctx: &Ctx, args: &[String]) -> Result<String, String> {
+    let pos = positionals(args);
+    let plan_path = *pos
+        .first()
+        .ok_or_else(|| "lock needs <plan.json>".to_string())?;
+    let target = flag(args, "--for").or_else(|| pos.get(1).copied());
+    let plan = load_plan(plan_path)?;
+    let graph = plan.resolve(target).map_err(|e| e.to_string())?;
+    let store = open_store(ctx)?;
+
+    // Manifest lookup by the derivation id the plan resolved; more than one
+    // is ambiguous and refused rather than picked by directory order.
+    let mut by_drv: std::collections::HashMap<[u8; 32], Vec<(Digest, Option<Digest>)>> =
+        std::collections::HashMap::new();
+    for id in store.list_manifests().map_err(|e| e.to_string())? {
+        let m = store.get_manifest(&id).map_err(|e| e.to_string())?;
+        if let Some(d) = m.drv_hash {
+            by_drv.entry(d).or_default().push((id, m.closure));
+        }
+    }
+
+    let mut lock = PlanLock::new();
+    let mut missing = Vec::new();
+    for name in &graph.order {
+        let Some(drv) = graph.ids.get(name) else {
+            continue;
+        };
+        match by_drv.get(drv).map(Vec::as_slice) {
+            None => missing.push(name.clone()),
+            Some([(manifest, closure)]) => {
+                lock.insert(name, drv, manifest, closure.as_ref());
+            }
+            Some(hits) => {
+                return Err(format!(
+                    "the store holds {} cells for derivation `{name}` ({}) — refusing an \
+                     ambiguous lock entry",
+                    hits.len(),
+                    hex(drv)
+                ))
+            }
+        }
+    }
+    let out = flag(args, "-o").unwrap_or("plan.lock");
+    lock.write(Path::new(out))?;
+    Ok(serde_json::json!({
+        "lock": out,
+        "target": target,
+        "entries": lock.len(),
+        "names": lock.names(),
+        "missing": missing,
+        "note": "a lock pins ids; regenerate it when inputs change (eval --lock trusts the pin)",
+    })
+    .to_string())
+}
+
 fn cmd_load(ctx: &Ctx, args: &[String]) -> Result<String, String> {
     let pos = positionals(args);
     let input = *pos
@@ -936,6 +1053,17 @@ fn cmd_load(ctx: &Ctx, args: &[String]) -> Result<String, String> {
                 .to_string(),
         );
     }
+    // Sprint 6.3: `load` honours the same signer policy as `get`/`pull`,
+    // single-cell case included — the owner is no longer unverified just
+    // because no provider was passed.
+    let trust = trust_from(args)?;
+    if trust.require && key.is_none() && trust.signers.is_empty() {
+        return Err(
+            "--require-signatures needs --key or --allow-signer on `load`: there is no \
+             key to check the cell against"
+                .to_string(),
+        );
+    }
 
     let mut providers: Vec<(Vec<u8>, u64)> = Vec::with_capacity(sources.len());
     let mut provider_labels: Vec<String> = Vec::with_capacity(sources.len());
@@ -950,11 +1078,17 @@ fn cmd_load(ctx: &Ctx, args: &[String]) -> Result<String, String> {
                 (bytes, format!("store:{name}"))
             }
         };
-        if let Some(k) = &key {
+        if key.is_some() || !trust.signers.is_empty() {
             let view =
                 avm_exec::CellView::parse(&bytes).map_err(|e| format!("provider {label}: {e}"))?;
-            view.verify_signature(k)
-                .map_err(|e| format!("provider {label}: {e}"))?;
+            if let Some(k) = &key {
+                view.verify_signature(k)
+                    .map_err(|e| format!("provider {label}: {e}"))?;
+            }
+            if !trust.signers.is_empty() {
+                view.verify_signature_any(&trust.signers)
+                    .map_err(|e| format!("provider {label}: {e}"))?;
+            }
         }
         let pbase = base
             .checked_add((n as u64 + 1).saturating_mul(PROVIDER_STRIDE))
@@ -964,11 +1098,16 @@ fn cmd_load(ctx: &Ctx, args: &[String]) -> Result<String, String> {
     }
 
     let bytes = std::fs::read(input).map_err(|e| format!("read {input}: {e}"))?;
-    if let Some(k) = &key {
-        avm_exec::CellView::parse(&bytes)
-            .map_err(|e| format!("{input}: {e}"))?
-            .verify_signature(k)
-            .map_err(|e| format!("{input}: {e}"))?;
+    if key.is_some() || !trust.signers.is_empty() {
+        let view = avm_exec::CellView::parse(&bytes).map_err(|e| format!("{input}: {e}"))?;
+        if let Some(k) = &key {
+            view.verify_signature(k)
+                .map_err(|e| format!("{input}: {e}"))?;
+        }
+        if !trust.signers.is_empty() {
+            view.verify_signature_any(&trust.signers)
+                .map_err(|e| format!("{input}: {e}"))?;
+        }
     }
     if let Some((name, want)) = expected_owner {
         let view = avm_exec::CellView::parse(&bytes).map_err(|e| format!("{input}: {e}"))?;
@@ -1325,7 +1464,51 @@ fn compile_austral(
 fn remote_from(args: &[String]) -> Result<Remote, String> {
     let url =
         flag(args, "--remote").ok_or_else(|| "a --remote <base-url> is required".to_string())?;
-    Ok(Remote::new(url))
+    let mut remote = Remote::new(url);
+    // The bearer token never enters the URL (Sprint 6.4): a URL credential
+    // leaks through reports, proxies and shell history.
+    if let Some(tok) = flag(args, "--token").map(str::to_string).or_else(|| {
+        std::env::var("AVM_REMOTE_TOKEN").ok()
+    }) {
+        remote = remote.with_token(tok);
+    }
+    if let Some(jobs) = flag(args, "--jobs") {
+        let n: usize = jobs
+            .parse()
+            .map_err(|_| format!("bad --jobs `{jobs}` (want a positive integer)"))?;
+        remote = remote.with_concurrency(n);
+    }
+    Ok(remote)
+}
+
+// ── Sprint 7.3: the pack repository (`UpdateRepo` locators) ──────────
+
+/// Locators whose path is a pack repository rather than the Sprint 5/6
+/// chunk REST cache. A bare `http(s)://` URL keeps the chunk protocol (the
+/// deployed edge caches still speak it); `--packs` opts a bare URL in.
+fn is_pack_locator(spec: &str, args: &[String]) -> bool {
+    args.iter().any(|a| a == "--packs")
+        || spec.starts_with("fs:")
+        || spec.starts_with("s3:")
+        || spec.starts_with("http2:")
+        || spec.starts_with("h2c:")
+        || spec.starts_with("quic:")
+        || spec.starts_with("h3:")
+        || spec.starts_with("https+quic:")
+}
+
+fn pack_repo_from(args: &[String]) -> Result<PackRepo, String> {
+    let spec =
+        flag(args, "--remote").ok_or_else(|| "a --remote <locator> is required".to_string())?;
+    let mut repo = PackRepo::open_with_ca(spec, flag(args, "--ca-file").map(Path::new))
+        .map_err(|e| e.to_string())?;
+    if let Some(tok) = flag(args, "--token")
+        .map(str::to_string)
+        .or_else(|| std::env::var("AVM_REMOTE_TOKEN").ok())
+    {
+        repo = repo.with_token(tok);
+    }
+    Ok(repo)
 }
 
 fn cmd_push(ctx: &Ctx, args: &[String]) -> Result<String, String> {
@@ -1334,6 +1517,11 @@ fn cmd_push(ctx: &Ctx, args: &[String]) -> Result<String, String> {
         .copied()
         .ok_or_else(|| "push needs a manifest hash".to_string())?;
     let id = unhex(id_hex).map_err(|e| e.to_string())?;
+    let spec = flag(args, "--remote")
+        .ok_or_else(|| "a --remote <locator> is required".to_string())?;
+    if is_pack_locator(spec, args) {
+        return push_packs(ctx, args, &id);
+    }
     let remote = remote_from(args)?;
     let store = open_store(ctx)?;
     let manifest = store.get_manifest(&id).map_err(|e| e.to_string())?;
@@ -1352,18 +1540,72 @@ fn cmd_push(ctx: &Ctx, args: &[String]) -> Result<String, String> {
     .to_string())
 }
 
+/// Push through a pack repository: one immutable L0 pack of the chunks no
+/// pack covers, then the manifest and its derivation index entry. Nothing
+/// is re-chunked or copied out of the store.
+fn push_packs(ctx: &Ctx, args: &[String], id: &Digest) -> Result<String, String> {
+    let repo = pack_repo_from(args)?;
+    let store = open_store(ctx)?;
+    let manifest = store.get_manifest(id).map_err(|e| e.to_string())?;
+    let lookup = block_on(repo.lookup(&manifest.chunks)).map_err(|e| e.to_string())?;
+    let mut writer = PackWriter::new();
+    for chunk in &lookup.missing {
+        let bytes = store.get_chunk(chunk).map_err(|e| e.to_string())?;
+        writer.add(&bytes);
+    }
+    let signer = match flag(args, "--pack-key") {
+        Some(seed) => {
+            let raw = unhex(seed).map_err(|e| format!("bad --pack-key: {e}"))?;
+            Some(signing_key_from_seed(&raw))
+        }
+        None => None,
+    };
+    let pack_id = if writer.is_empty() {
+        None
+    } else {
+        let bytes = writer.finish(signer.as_ref());
+        Some(block_on(repo.put_pack(&bytes)).map_err(|e| e.to_string())?)
+    };
+    let manifest_bytes = manifest.to_bytes();
+    block_on(repo.put_manifest(id, &manifest_bytes)).map_err(|e| e.to_string())?;
+    if let Some(drv) = manifest.drv_hash {
+        block_on(repo.put_derivation(&drv, id)).map_err(|e| e.to_string())?;
+    }
+    Ok(serde_json::json!({
+        "manifest": hex(id),
+        "name": manifest.name,
+        "version": manifest.version,
+        "bytes": manifest.total_size,
+        "chunks_total": manifest.chunks.len(),
+        "chunks_sent": lookup.missing.len(),
+        "pack": pack_id.map(|p| hex(&p)),
+        "remote": repo.label(),
+        "signed": signer.is_some(),
+        "note": "one immutable L0 pack of the chunks no pack covered; no store copy, no re-chunking",
+    })
+    .to_string())
+}
+
 fn cmd_pull(ctx: &Ctx, args: &[String]) -> Result<String, String> {
     let id_hex = positionals(args)
         .first()
         .copied()
         .ok_or_else(|| "pull needs a manifest hash".to_string())?;
     let id = unhex(id_hex).map_err(|e| e.to_string())?;
+    let spec = flag(args, "--remote")
+        .ok_or_else(|| "a --remote <locator> is required".to_string())?;
+    if is_pack_locator(spec, args) {
+        return pull_packs(ctx, args, &id);
+    }
     let remote = remote_from(args)?;
     let store = open_store(ctx)?;
     // The manifest is fetched (not persisted) first: its chunk list is what
     // the missing-only fetch asks for. `put_manifest` then refuses if any
     // referenced chunk is still absent — fail-closed, chunks first.
     let manifest = block_on(remote.fetch_manifest(&id)).map_err(|e| e.to_string())?;
+    // Trust is decided before a byte is fetched: an untrusted manifest must
+    // not cause chunk downloads, and it never reaches the store.
+    check_manifest_trust(&manifest, &trust_from(args)?)?;
     let fetched =
         block_on(remote.pull_chunks(&store, &manifest.chunks)).map_err(|e| e.to_string())?;
     store.put_manifest(&manifest).map_err(|e| e.to_string())?;
@@ -1389,6 +1631,132 @@ fn cmd_pull(ctx: &Ctx, args: &[String]) -> Result<String, String> {
     .to_string())
 }
 
+/// Pull through a pack repository: ask which packs cover the manifest's
+/// chunks, download only those, extract the chunks the store lacks, and
+/// persist the manifest last (fail-closed).
+fn pull_packs(ctx: &Ctx, args: &[String], id: &Digest) -> Result<String, String> {
+    let repo = pack_repo_from(args)?;
+    let store = open_store(ctx)?;
+    let bytes = block_on(repo.get_manifest(id)).map_err(|e| e.to_string())?;
+    let manifest = Manifest::from_bytes(&bytes)
+        .map_err(|e| format!("remote manifest undecodable: {e}"))?;
+    if manifest.identity_digest() != *id {
+        return Err(format!("remote manifest {} does not hash to its identity", hex(id)));
+    }
+    // Trust is decided before a byte is fetched.
+    check_manifest_trust(&manifest, &trust_from(args)?)?;
+    let lookup = block_on(repo.lookup(&manifest.chunks)).map_err(|e| e.to_string())?;
+    if !lookup.missing.is_empty() {
+        return Err(format!(
+            "{} chunk(s) of manifest {} are in no repository pack (first {})",
+            lookup.missing.len(),
+            hex(id),
+            hex(&lookup.missing[0])
+        ));
+    }
+    let want: std::collections::HashSet<Digest> = manifest.chunks.iter().copied().collect();
+    let mut fetched = 0usize;
+    let mut raws: Vec<Vec<u8>> = Vec::new();
+    for pack_id in &lookup.packs {
+        let pack_bytes = block_on(repo.get_pack(pack_id)).map_err(|e| e.to_string())?;
+        let pack = Pack::open(&pack_bytes).map_err(|e| e.to_string())?;
+        for hash in pack.hashes() {
+            if !want.contains(&hash) || store.has_chunk(&hash) {
+                continue;
+            }
+            let chunk = pack
+                .chunk(&hash)
+                .ok_or_else(|| format!("pack {} lost chunk {}", hex(pack_id), hex(&hash)))?;
+            raws.push(chunk.to_vec());
+            fetched += 1;
+        }
+    }
+    store.put_chunks(raws).map_err(|e| e.to_string())?;
+    store.put_manifest(&manifest).map_err(|e| e.to_string())?;
+    let wrote = match flag(args, "-o") {
+        Some(out) => {
+            let bytes = store.read_assembled(&manifest).map_err(|e| e.to_string())?;
+            std::fs::write(out, &bytes).map_err(|e| format!("write {out}: {e}"))?;
+            Some(out.to_string())
+        }
+        None => None,
+    };
+    Ok(serde_json::json!({
+        "manifest": hex(id),
+        "name": manifest.name,
+        "version": manifest.version,
+        "bytes": manifest.total_size,
+        "chunks_total": manifest.chunks.len(),
+        "chunks_fetched": fetched,
+        "packs_fetched": lookup.packs.len(),
+        "remote": repo.label(),
+        "wrote": wrote,
+        "note": "only packs covering the wanted chunks were fetched; only chunks the store lacked were extracted",
+    })
+    .to_string())
+}
+
+// ── Sprint 7.3: atomic deployment over immutable packs ──────────────
+
+fn deployment_root(args: &[String]) -> Result<PathBuf, String> {
+    flag(args, "--root")
+        .map(PathBuf::from)
+        .ok_or_else(|| "a --root <dir> is required".to_string())
+}
+
+fn cmd_deploy(_ctx: &Ctx, args: &[String]) -> Result<String, String> {
+    let id_hex = positionals(args)
+        .first()
+        .copied()
+        .ok_or_else(|| "deploy needs a manifest hash".to_string())?;
+    let id = unhex(id_hex).map_err(|e| e.to_string())?;
+    let repo = pack_repo_from(args)?;
+    let deployment = Deployment::open(deployment_root(args)?);
+    let report = block_on(deployment.deploy(&repo, &id)).map_err(|e| e.to_string())?;
+    Ok(serde_json::json!({
+        "deployment": report.deployment,
+        "manifest": hex(&report.manifest),
+        "name": report.name,
+        "version": report.version,
+        "chunks": report.chunks,
+        "packs": report.packs,
+        "packs_fetched": report.packs_fetched,
+        "previous": report.previous,
+        "reused": report.reused,
+        "remote": repo.label(),
+        "note": "immutable packs are fetched once and shared; current is switched by one rename",
+    })
+    .to_string())
+}
+
+fn cmd_rollback(_ctx: &Ctx, args: &[String]) -> Result<String, String> {
+    let deployment = Deployment::open(deployment_root(args)?);
+    let report = deployment.rollback().map_err(|e| e.to_string())?;
+    Ok(serde_json::json!({
+        "from": report.from,
+        "to": report.to,
+        "note": "current was switched by one rename to the predecessor deployment",
+    })
+    .to_string())
+}
+
+fn cmd_deployment_status(_ctx: &Ctx, args: &[String]) -> Result<String, String> {
+    let deployment = Deployment::open(deployment_root(args)?);
+    let status = deployment.status().map_err(|e| e.to_string())?;
+    Ok(match status {
+        Some(info) => serde_json::json!({
+            "current": info.id,
+            "manifest": hex(&info.manifest),
+            "name": info.name,
+            "version": info.version,
+            "packs": info.packs,
+            "previous": info.previous,
+        })
+        .to_string(),
+        None => serde_json::json!({ "current": serde_json::Value::Null }).to_string(),
+    })
+}
+
 /// Store-derived presence: built-cell ids recorded by manifests.
 struct StorePresence(HashSet<[u8; 32]>);
 impl Presence for StorePresence {
@@ -1400,10 +1768,10 @@ impl Presence for StorePresence {
 /// Store-derived freshness records: `name -> (drv_hash, closure)` from
 /// manifests that carry both. The memo adopts a record only when the
 /// plan-side closure matches, so a stale record is inert.
-struct StoreClosures(std::collections::HashMap<String, (DerivationId, DerivationId)>);
+struct StoreClosures(std::collections::HashMap<String, Vec<(DerivationId, DerivationId)>>);
 impl ClosureIndex for StoreClosures {
-    fn lookup(&self, name: &str) -> Option<(DerivationId, DerivationId)> {
-        self.0.get(name).copied()
+    fn lookup(&self, name: &str) -> Vec<(DerivationId, DerivationId)> {
+        self.0.get(name).cloned().unwrap_or_default()
     }
 }
 
@@ -1430,7 +1798,8 @@ fn store_cell_by_derivation(ctx: &Ctx, name: &str, drv: &[u8; 32]) -> Result<Vec
         )),
         1 => {
             let limit = hot_limit_from_env()?;
-            hydrate_get(ctx, &hex(&hits[0]), limit).map(|(bytes, _, _)| bytes)
+            hydrate_get(ctx, &hex(&hits[0]), limit, &TrustOpts::default())
+                .map(|(bytes, _, _)| bytes)
         }
         n => Err(format!(
             "the store holds {n} cells for derivation `{name}` ({}) — refusing an \
@@ -1440,29 +1809,104 @@ fn store_cell_by_derivation(ctx: &Ctx, name: &str, drv: &[u8; 32]) -> Result<Vec
     }
 }
 
+/// Signature trust a command was asked to enforce (Sprint 6.3). `require`
+/// demands a valid signature; `signers` additionally demands that a listed
+/// Ed25519 key signed it. Empty + false is the legacy permissive mode.
+#[derive(Debug, Default, Clone)]
+struct TrustOpts {
+    require: bool,
+    signers: Vec<[u8; 32]>,
+}
+
+impl TrustOpts {
+    fn is_enforced(&self) -> bool {
+        self.require || !self.signers.is_empty()
+    }
+}
+
+fn trust_from(args: &[String]) -> Result<TrustOpts, String> {
+    let mut trust = TrustOpts {
+        require: args.iter().any(|a| a == "--require-signatures"),
+        signers: Vec::new(),
+    };
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--allow-signer" {
+            let h = args
+                .get(i + 1)
+                .ok_or_else(|| "--allow-signer needs a 32-byte hex public key".to_string())?;
+            let raw = unhex(h).map_err(|e| format!("bad --allow-signer: {e}"))?;
+            trust.signers.push(raw);
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    Ok(trust)
+}
+
+/// Apply a signature policy to a manifest *before* it may be stored or
+/// mapped locally (a pull and a provider lookup both pass through here).
+fn check_manifest_trust(manifest: &Manifest, trust: &TrustOpts) -> Result<(), String> {
+    match (&manifest.pubkey, &manifest.signature) {
+        (Some(_), Some(_)) => {
+            avm_cas::crypto::verify_manifest(manifest).map_err(|e| e.to_string())?;
+        }
+        (None, None) if !trust.is_enforced() => return Ok(()),
+        _ => {
+            return Err(format!(
+                "manifest {} is unsigned and a trusted signer is required",
+                hex(&manifest.identity_digest())
+            ))
+        }
+    }
+    if !trust.signers.is_empty() {
+        let pk = manifest.pubkey.expect("signed manifest carries its key");
+        if !trust.signers.contains(&pk) {
+            return Err(format!(
+                "manifest {} is signed by untrusted key {}",
+                hex(&manifest.identity_digest()),
+                hex(&pk)
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn hydrate_get(
     ctx: &Ctx,
     id_hex: &str,
     limit: u64,
+    trust: &TrustOpts,
 ) -> Result<(Vec<u8>, HotStats, Manifest), String> {
     let id = unhex(id_hex).map_err(|e| e.to_string())?;
     let store = Arc::new(open_store(ctx)?);
     let manifest = store.get_manifest(&id).map_err(|e| e.to_string())?;
-    let hot = HotStore::new(store.clone(), limit, hot_dir_from_env(), false)
-        .map_err(|e| e.to_string())?;
+    // The store enforces the same policy; checking here as well names the
+    // failure before any mapping is reserved.
+    check_manifest_trust(&manifest, trust)?;
+    let hot = HotStore::new(
+        store.clone(),
+        limit,
+        hot_dir_from_env(),
+        trust.require || !trust.signers.is_empty(),
+    )
+    .map_err(|e| e.to_string())?
+    .with_allowed_signers(trust.signers.clone());
     let bytes = hot.read_cell(&id).map_err(|e| e.to_string())?;
     Ok((bytes, hot.stats(), manifest))
 }
 
 fn cmd_get(ctx: &Ctx, args: &[String]) -> Result<String, String> {
-    let id_hex = args
+    let id_hex = *positionals(args)
         .first()
         .ok_or_else(|| "get needs a manifest hash".to_string())?;
     let limit = match flag(args, "--hot-limit") {
         Some(v) => parse_size(v)?,
         None => hot_limit_from_env()?,
     };
-    let (bytes, stats, manifest) = hydrate_get(ctx, id_hex, limit)?;
+    let trust = trust_from(args)?;
+    let (bytes, stats, manifest) = hydrate_get(ctx, id_hex, limit, &trust)?;
     match flag(args, "-o") {
         Some(out) => {
             std::fs::write(out, &bytes).map_err(|e| format!("write {out}: {e}"))?;
@@ -2364,8 +2808,41 @@ cp '{plan}' "$PLAN"
 
         // No policy at all is a usage error: loading is when calls become
         // reachable, so there is no implicit allow.
-        let err = cmd_load(&ts.ctx, &[path]).unwrap_err();
+        let err = cmd_load(&ts.ctx, &[path.clone()]).unwrap_err();
         assert!(err.contains("--policy"), "got: {err}");
+
+        // Sprint 6.3: the *owner* is signature-checked even with no
+        // provider. `cell_with_imports` is signed with seed 9; a different
+        // allowlist entry must be refused, and the real signer accepted.
+        let wrong = hex(&avm_cas::crypto::verifying_key_bytes(
+            &avm_cas::crypto::signing_key_from_seed(&[8u8; 32]),
+        ));
+        let err = cmd_load(
+            &ts.ctx,
+            &[
+                path.clone(),
+                "--policy".into(),
+                allow.display().to_string(),
+                "--allow-signer".into(),
+                wrong,
+            ],
+        )
+        .unwrap_err();
+        assert!(err.contains("signature"), "untrusted owner must be refused: {err}");
+        let right = hex(&avm_cas::crypto::verifying_key_bytes(
+            &avm_cas::crypto::signing_key_from_seed(&[9u8; 32]),
+        ));
+        cmd_load(
+            &ts.ctx,
+            &[
+                path.clone(),
+                "--policy".into(),
+                allow.display().to_string(),
+                "--allow-signer".into(),
+                right,
+            ],
+        )
+        .expect("the recorded signer must be accepted");
     }
 
     /// The image is linked against the runtime table and the executor runs
@@ -2555,9 +3032,13 @@ cp '{plan}' "$PLAN"
     /// Loopback REST mock of the binary cache (real sockets, real HTTP).
     struct MockCache {
         base: String,
-        manifests: Arc<std::sync::Mutex<std::collections::HashMap<String, Vec<u8>>>>,
+        derivations: Arc<std::sync::Mutex<std::collections::HashMap<String, String>>>,
         puts: Arc<std::sync::atomic::AtomicUsize>,
         gets: Arc<std::sync::atomic::AtomicUsize>,
+        /// `HEAD /manifests/<hex>` requests, by the requested key, so a test
+        /// can prove the L3 probe never guesses a manifest id from a
+        /// derivation hash.
+        manifest_heads: Arc<std::sync::Mutex<Vec<String>>>,
     }
 
     impl MockCache {
@@ -2588,6 +3069,9 @@ cp '{plan}' "$PLAN"
             let chunks: Arc<Mutex<std::collections::HashMap<String, Vec<u8>>>> =
                 Arc::new(Mutex::new(std::collections::HashMap::new()));
             let manifests = Arc::new(Mutex::new(std::collections::HashMap::new()));
+            let derivations: Arc<Mutex<std::collections::HashMap<String, String>>> =
+                Arc::new(Mutex::new(std::collections::HashMap::new()));
+            let manifest_heads: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
             let puts = Arc::new(AtomicUsize::new(0));
             let gets = Arc::new(AtomicUsize::new(0));
 
@@ -2597,6 +3081,7 @@ cp '{plan}' "$PLAN"
                 puts.clone(),
                 gets.clone(),
             );
+            let (d2, h2) = (derivations.clone(), manifest_heads.clone());
             std::thread::spawn(move || {
                 for stream in listener.incoming() {
                     let Ok(mut s) = stream else { continue };
@@ -2619,9 +3104,16 @@ cp '{plan}' "$PLAN"
                         .trim_start_matches('/')
                         .to_string();
                     let mut len = 0usize;
+                    let mut content_encoding = String::new();
+                    let mut accept_encoding = String::new();
                     for l in lines {
-                        if let Some(v) = l.to_ascii_lowercase().strip_prefix("content-length:") {
+                        let lower = l.to_ascii_lowercase();
+                        if let Some(v) = lower.strip_prefix("content-length:") {
                             len = v.trim().parse().unwrap_or(0);
+                        } else if let Some(v) = lower.strip_prefix("content-encoding:") {
+                            content_encoding = v.trim().to_string();
+                        } else if let Some(v) = lower.strip_prefix("accept-encoding:") {
+                            accept_encoding = v.trim().to_string();
                         }
                     }
                     let mut body = vec![0u8; len];
@@ -2648,23 +3140,93 @@ cp '{plan}' "$PLAN"
                         }
                         ("PUT", "chunks", h) => {
                             p2.fetch_add(1, Ordering::Relaxed);
-                            c2.lock().unwrap().insert(h.to_string(), body);
+                            // The digest a cache stores under is the
+                            // plaintext's, so decode the wire codec first.
+                            let plain = if content_encoding == "zstd" {
+                                match zstd::stream::decode_all(&body[..]) {
+                                    Ok(d) => d,
+                                    Err(_) => {
+                                        respond(&mut s, 400, b"");
+                                        continue;
+                                    }
+                                }
+                            } else {
+                                body.clone()
+                            };
+                            c2.lock().unwrap().insert(h.to_string(), plain);
                             respond(&mut s, 201, b"");
                         }
                         ("GET", "chunks", h) => {
                             g2.fetch_add(1, Ordering::Relaxed);
                             match c2.lock().unwrap().get(h).cloned() {
+                                Some(d) if accept_encoding.contains("zstd") => {
+                                    match zstd::bulk::compress(&d, 3) {
+                                        Ok(c) if c.len() < d.len() => {
+                                            // A compressed body needs its
+                                            // `Content-Encoding` header.
+                                            let head = format!(
+                                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\
+                                                 Content-Encoding: zstd\r\nConnection: close\r\n\r\n",
+                                                c.len()
+                                            );
+                                            let _ = s.write_all(head.as_bytes());
+                                            let _ = s.write_all(&c);
+                                            let _ = s.flush();
+                                        }
+                                        _ => respond(&mut s, 200, &d),
+                                    }
+                                }
                                 Some(d) => respond(&mut s, 200, &d),
                                 None => respond(&mut s, 404, b""),
                             }
                         }
                         ("HEAD", "manifests", h) => {
+                            h2.lock().unwrap().push(h.to_string());
                             let ok = m2.lock().unwrap().contains_key(h);
                             respond(&mut s, if ok { 200 } else { 404 }, b"");
                         }
                         ("PUT", "manifests", h) => {
+                            // Index the derivation exactly as a real cache
+                            // does: decode the manifest, record its drv_hash.
+                            if let Ok(m) = Manifest::from_bytes(&body) {
+                                if let Some(drv) = m.drv_hash {
+                                    d2.lock()
+                                        .unwrap()
+                                        .insert(hex(&drv), h.to_string());
+                                }
+                            }
                             m2.lock().unwrap().insert(h.to_string(), body);
                             respond(&mut s, 201, b"");
+                        }
+                        ("POST", "derivations", "lookup") => {
+                            let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                            let want = v["derivations"].as_array().unwrap();
+                            let index = d2.lock().unwrap();
+                            let mut out = serde_json::Map::new();
+                            for d in want.iter().filter_map(|d| d.as_str()) {
+                                out.insert(
+                                    d.to_string(),
+                                    match index.get(d) {
+                                        Some(m) => serde_json::Value::String(m.clone()),
+                                        None => serde_json::Value::Null,
+                                    },
+                                );
+                            }
+                            drop(index);
+                            let text = serde_json::json!({ "manifests": out }).to_string();
+                            respond(&mut s, 200, text.as_bytes());
+                        }
+                        ("PUT", "derivations", d) => {
+                            let id = String::from_utf8_lossy(&body).trim().to_string();
+                            d2.lock().unwrap().insert(d.to_string(), id);
+                            respond(&mut s, 201, b"");
+                        }
+                        ("GET", "derivations", d) => {
+                            let m = d2.lock().unwrap().get(d).cloned();
+                            match m {
+                                Some(id) => respond(&mut s, 200, id.as_bytes()),
+                                None => respond(&mut s, 404, b""),
+                            }
                         }
                         ("GET", "manifests", h) => match m2.lock().unwrap().get(h).cloned() {
                             Some(d) => respond(&mut s, 200, &d),
@@ -2676,17 +3238,11 @@ cp '{plan}' "$PLAN"
             });
             MockCache {
                 base,
-                manifests,
+                derivations,
                 puts,
                 gets,
+                manifest_heads,
             }
-        }
-
-        fn seed_manifest(&self, id_hex: &str, bytes: Vec<u8>) {
-            self.manifests
-                .lock()
-                .unwrap()
-                .insert(id_hex.to_string(), bytes);
         }
     }
 
@@ -2767,11 +3323,17 @@ cp '{plan}' "$PLAN"
         );
     }
 
+    /// Sprint 6.1: `put --drv` → `push` → `eval --remote` must find the
+    /// build through the cache's **derivation index**. The old test seeded
+    /// the mock under the derivation hash itself, which hid the real
+    /// mismatch: a manifest is addressed by its identity digest, not by the
+    /// derivation the plan resolves.
     #[test]
-    fn eval_consults_the_remote_tier() {
+    fn eval_remote_reads_the_derivation_index_end_to_end() {
         let mock = MockCache::start();
+        let src = TempStore::new();
         let ts = TempStore::new();
-        let plan_path = ts._dir.path().join("plan.json");
+        let plan_path = src._dir.path().join("plan.json");
         std::fs::write(
             &plan_path,
             r#"{"derivations":[
@@ -2781,12 +3343,45 @@ cp '{plan}' "$PLAN"
         )
         .unwrap();
         let hashes: serde_json::Value = serde_json::from_str(
-            &cmd_drv_hash(&ts.ctx, &[plan_path.display().to_string()]).unwrap(),
+            &cmd_drv_hash(&src.ctx, &[plan_path.display().to_string()]).unwrap(),
         )
         .unwrap();
-        let base_id = hashes["resolved"]["base"].as_str().unwrap().to_string();
-        // The remote already holds `base`'s built cell.
-        mock.seed_manifest(&base_id, b"remote-cell".to_vec());
+        let base_drv = hashes["resolved"]["base"].as_str().unwrap().to_string();
+
+        // A real build recorded under that derivation, pushed to the cache.
+        // The evaluating store is empty on purpose: a local manifest would
+        // be an L2 hit and the L3 tier would never be consulted.
+        let payload = vec![0x42u8; 300 * 1024];
+        let f = src._dir.path().join("base.bin");
+        write(&f, &payload);
+        let put = cmd_put(
+            &src.ctx,
+            &[
+                f.display().to_string(),
+                "--drv".into(),
+                base_drv.clone(),
+                "--name".into(),
+                "base".into(),
+                "--version".into(),
+                "1".into(),
+            ],
+        )
+        .unwrap();
+        let manifest_id = put.split_whitespace().next().unwrap().to_string();
+        assert_ne!(
+            manifest_id, base_drv,
+            "the fixture must exercise the key mismatch"
+        );
+        cmd_push(
+            &src.ctx,
+            &[manifest_id.clone(), "--remote".into(), mock.base.clone()],
+        )
+        .unwrap();
+        assert_eq!(
+            mock.derivations.lock().unwrap().get(&base_drv),
+            Some(&manifest_id),
+            "push records the derivation index"
+        );
 
         let json = cmd_eval(
             &ts.ctx,
@@ -2800,6 +3395,15 @@ cp '{plan}' "$PLAN"
         let v: serde_json::Value = serde_json::from_str(&json).unwrap();
         assert_eq!(v["remote_hits"], serde_json::json!(["base"]));
         assert_eq!(v["store_hits"], serde_json::json!([]));
+        assert!(
+            !mock
+                .manifest_heads
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|h| h == &base_drv),
+            "the L3 probe must never guess a manifest id from a derivation hash"
+        );
 
         // An explicit target still parses next to the `--remote URL` pair
         // (the URL value must not be mistaken for the target).
@@ -2943,6 +3547,8 @@ cp '{plan}' "$PLAN"
         assert_eq!(latency_regression(&small), None);
 
         // And the flag is wired end to end: a real synthetic run passes.
+        // Enough acquisitions that one scheduler preemption cannot move the
+        // mean (the row itself is measured in release by the CI smoke).
         let ts = TempStore::new();
         cmd_hot_bench(
             &ts.ctx,
@@ -2950,7 +3556,7 @@ cp '{plan}' "$PLAN"
                 "--size".into(),
                 "1M".into(),
                 "--acquire".into(),
-                "100".into(),
+                "2000".into(),
                 "--fault-ins".into(),
                 "2".into(),
                 "--require".into(),
@@ -2987,6 +3593,377 @@ cp '{plan}' "$PLAN"
         assert_eq!(v["size_bytes"], 256 * 1024);
         assert_eq!(v["fault_in_row_applies"], false);
         assert!(v["fault_in_median_ms"].as_f64().unwrap() > 0.0);
+    }
+
+    /// Sprint 6.3: `get`, `pull` and single-cell `load` all honour the
+    /// signer policy. Before this, `get` hydrated with
+    /// `enforce_signatures = false`, `pull` checked only the content
+    /// identity, and `load` verified the owner only when a provider was
+    /// present.
+    #[test]
+    fn get_and_pull_enforce_the_signer_allowlist() {
+        use avm_cas::crypto::{signing_key_from_seed, verifying_key_bytes};
+        let seed = [0x21u8; 32];
+        let trusted = hex(&verifying_key_bytes(&signing_key_from_seed(&seed)));
+        let other = hex(&verifying_key_bytes(&signing_key_from_seed(&[0x22u8; 32])));
+
+        let src = TempStore::new();
+        let f = src._dir.path().join("signed.bin");
+        write(&f, &vec![0x33u8; 200 * 1024]);
+        let put = cmd_put(
+            &src.ctx,
+            &[
+                f.display().to_string(),
+                "--sign".into(),
+                hex(&seed),
+                "--name".into(),
+                "signed".into(),
+            ],
+        )
+        .unwrap();
+        let id = put.split_whitespace().next().unwrap().to_string();
+
+        let err = cmd_get(
+            &src.ctx,
+            &[id.clone(), "--allow-signer".into(), other.clone()],
+        )
+        .unwrap_err();
+        assert!(err.contains("untrusted key"), "{err}");
+        cmd_get(
+            &src.ctx,
+            &[id.clone(), "--allow-signer".into(), trusted.clone()],
+        )
+        .expect("the recorded signer must be accepted");
+
+        let mock = MockCache::start();
+        cmd_push(
+            &src.ctx,
+            &[id.clone(), "--remote".into(), mock.base.clone()],
+        )
+        .unwrap();
+        let dst = TempStore::new();
+        let err = cmd_pull(
+            &dst.ctx,
+            &[
+                id.clone(),
+                "--remote".into(),
+                mock.base.clone(),
+                "--allow-signer".into(),
+                other.clone(),
+            ],
+        )
+        .unwrap_err();
+        assert!(err.contains("untrusted key"), "pull must refuse: {err}");
+        cmd_pull(
+            &dst.ctx,
+            &[
+                id.clone(),
+                "--remote".into(),
+                mock.base.clone(),
+                "--allow-signer".into(),
+                trusted,
+            ],
+        )
+        .expect("a trusted manifest must pull");
+
+        // An unsigned cell is refused when a signature is required.
+        let plain = dst._dir.path().join("plain.bin");
+        write(&plain, b"unsigned cell");
+        let plain_put = cmd_put(&dst.ctx, &[plain.display().to_string()]).unwrap();
+        let plain_id = plain_put.split_whitespace().next().unwrap().to_string();
+        let err = cmd_get(&dst.ctx, &[plain_id, "--require-signatures".into()]).unwrap_err();
+        assert!(err.contains("unsigned"), "{err}");
+    }
+
+    /// Sprint 6.5: `lock` writes the pin from the store, and `eval --lock`
+    /// adopts a pinned id without hashing the subtree. The pin is the
+    /// caller's assertion about inputs (as in any lock file), which is why
+    /// its hits are reported in their own `lock_hits` bucket.
+    #[test]
+    fn lock_pins_a_derivation_and_eval_skips_its_subtree() {
+        let ts = TempStore::new();
+        let plan_path = ts._dir.path().join("plan.json");
+        std::fs::write(
+            &plan_path,
+            r#"{"derivations":[
+                {"name":"base","version":"1","builder_symbol":"stdenv.build","dependencies":[],"sources":["aa"],"env_vars":[]},
+                {"name":"app","version":"1","builder_symbol":"stdenv.build","dependencies":["base"],"sources":[],"env_vars":[]}
+            ]}"#,
+        )
+        .unwrap();
+        let hashes: serde_json::Value = serde_json::from_str(
+            &cmd_drv_hash(&ts.ctx, &[plan_path.display().to_string()]).unwrap(),
+        )
+        .unwrap();
+        let base_id = hashes["resolved"]["base"].as_str().unwrap().to_string();
+        let app_id = hashes["resolved"]["app"].as_str().unwrap().to_string();
+
+        // Only `base` has a built cell; `app` has none yet.
+        let f = ts._dir.path().join("base.bin");
+        write(&f, &vec![0x77u8; 128 * 1024]);
+        cmd_put(
+            &ts.ctx,
+            &[
+                f.display().to_string(),
+                "--drv".into(),
+                base_id.clone(),
+                "--name".into(),
+                "base".into(),
+                "--version".into(),
+                "1".into(),
+            ],
+        )
+        .unwrap();
+
+        let lock_path = ts._dir.path().join("plan.lock");
+        let out = cmd_lock(
+            &ts.ctx,
+            &[
+                plan_path.display().to_string(),
+                "--for".into(),
+                "app".into(),
+                "-o".into(),
+                lock_path.display().to_string(),
+            ],
+        )
+        .unwrap();
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["entries"], 1, "only the built node can be pinned: {out}");
+        assert_eq!(v["missing"], serde_json::json!(["app"]));
+        assert_eq!(v["names"], serde_json::json!(["base"]));
+
+        let eval = cmd_eval(
+            &ts.ctx,
+            &[
+                plan_path.display().to_string(),
+                "app".into(),
+                "--lock".into(),
+                lock_path.display().to_string(),
+            ],
+        )
+        .unwrap();
+        let ev: serde_json::Value = serde_json::from_str(&eval).unwrap();
+        assert_eq!(ev["lock_hits"], serde_json::json!(["base"]));
+        assert_eq!(
+            ev["visited"],
+            serde_json::json!(["app"]),
+            "the pinned node must not be re-hashed: {eval}"
+        );
+
+        // A lock that pins the root too skips the whole plan.
+        let mut full = PlanLock::new();
+        let zero = [0u8; 32];
+        full.insert("app", &unhex(&app_id).unwrap(), &zero, None);
+        full.write(&lock_path).unwrap();
+        let eval = cmd_eval(
+            &ts.ctx,
+            &[
+                plan_path.display().to_string(),
+                "app".into(),
+                "--lock".into(),
+                lock_path.display().to_string(),
+            ],
+        )
+        .unwrap();
+        let ev: serde_json::Value = serde_json::from_str(&eval).unwrap();
+        assert_eq!(ev["lock_hits"], serde_json::json!(["app"]));
+        assert_eq!(ev["visited"], serde_json::json!([]));
+        assert_eq!(ev["target"], app_id);
+    }
+
+    /// Sprint 7.3: push/pull through an `fs:` pack repository travel only
+    /// the chunks no pack covers, and the pack is the unit that moves.
+    #[test]
+    fn pack_push_and_pull_move_only_missing_packs() {
+        let src = TempStore::new();
+        let payload = vec![0x3Cu8; 500 * 1024];
+        let f = src._dir.path().join("p.bin");
+        write(&f, &payload);
+        let id = cmd_put(&src.ctx, &[f.display().to_string()])
+            .unwrap()
+            .split_whitespace()
+            .next()
+            .unwrap()
+            .to_string();
+        let manifest = open_store(&src.ctx)
+            .unwrap()
+            .get_manifest(&unhex(&id).unwrap())
+            .unwrap();
+
+        let remote = tempfile::tempdir().unwrap();
+        let spec = format!("fs:{}", remote.path().display());
+        let pushed = cmd_push(
+            &src.ctx,
+            &[id.clone(), "--remote".into(), spec.clone()],
+        )
+        .unwrap();
+        let pv: serde_json::Value = serde_json::from_str(&pushed).unwrap();
+        assert_eq!(
+            pv["chunks_sent"].as_u64().unwrap() as usize,
+            manifest.chunks.len(),
+            "first push sends every chunk, in one pack"
+        );
+        assert!(pv["pack"].is_string(), "a pack was written: {pv}");
+        let packs: Vec<_> = std::fs::read_dir(remote.path().join("packs"))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        assert_eq!(packs.len(), 1, "one immutable pack, not one file per chunk");
+        assert!(remote.path().join("manifests").join(&id).is_file());
+
+        // Idempotent: a second push uploads no pack and no chunk.
+        let again = serde_json::from_str::<serde_json::Value>(
+            &cmd_push(&src.ctx, &[id.clone(), "--remote".into(), spec.clone()]).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(again["chunks_sent"], 0);
+        assert_eq!(again["pack"], serde_json::Value::Null);
+        assert_eq!(std::fs::read_dir(remote.path().join("packs")).unwrap().count(), 1);
+
+        // A fresh store pulls: one pack download, every chunk extracted.
+        let dst = TempStore::new();
+        let out = dst._dir.path().join("restored.bin");
+        let pulled = cmd_pull(
+            &dst.ctx,
+            &[
+                id.clone(),
+                "--remote".into(),
+                spec.clone(),
+                "-o".into(),
+                out.display().to_string(),
+            ],
+        )
+        .unwrap();
+        let ev: serde_json::Value = serde_json::from_str(&pulled).unwrap();
+        assert_eq!(
+            ev["chunks_fetched"].as_u64().unwrap() as usize,
+            manifest.chunks.len()
+        );
+        assert_eq!(ev["packs_fetched"], 1);
+        assert_eq!(std::fs::read(&out).unwrap(), payload);
+
+        // Nothing is fetched a second time.
+        let again = serde_json::from_str::<serde_json::Value>(
+            &cmd_pull(&dst.ctx, &[id.clone(), "--remote".into(), spec]).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(again["chunks_fetched"], 0);
+    }
+
+    #[test]
+    fn pack_push_records_the_derivation_index() {
+        let src = TempStore::new();
+        let f = src._dir.path().join("cell.bin");
+        write(&f, b"derived cell");
+        let drv_hex = "11".repeat(32);
+        let drv = unhex(&drv_hex).unwrap();
+        let id = cmd_put(
+            &src.ctx,
+            &[
+                f.display().to_string(),
+                "--drv".into(),
+                drv_hex.clone(),
+            ],
+        )
+        .unwrap()
+        .split_whitespace()
+        .next()
+        .unwrap()
+        .to_string();
+        let remote = tempfile::tempdir().unwrap();
+        let spec = format!("fs:{}", remote.path().display());
+        cmd_push(&src.ctx, &[id.clone(), "--remote".into(), spec.clone()]).unwrap();
+        let entry = std::fs::read_to_string(remote.path().join("derivations").join(hex(&drv)))
+            .unwrap();
+        assert_eq!(entry, id);
+    }
+
+    /// Sprint 7.3: `deploy` materializes immutable packs and switches
+    /// `current` by one rename; `rollback` returns to the predecessor.
+    #[test]
+    fn deploy_and_rollback_switch_current_atomically() {
+        let src = TempStore::new();
+        let mut ids = Vec::new();
+        for (name, body) in [("one.bin", b"first".as_slice()), ("two.bin", b"second".as_slice())]
+        {
+            let f = src._dir.path().join(name);
+            write(&f, body);
+            let id = cmd_put(&src.ctx, &[f.display().to_string()])
+                .unwrap()
+                .split_whitespace()
+                .next()
+                .unwrap()
+                .to_string();
+            ids.push(id);
+        }
+        let remote = tempfile::tempdir().unwrap();
+        let spec = format!("fs:{}", remote.path().display());
+        for id in &ids {
+            cmd_push(&src.ctx, &[id.clone(), "--remote".into(), spec.clone()]).unwrap();
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let first = cmd_deploy(
+            &src.ctx,
+            &[
+                ids[0].clone(),
+                "--remote".into(),
+                spec.clone(),
+                "--root".into(),
+                root.path().display().to_string(),
+            ],
+        )
+        .unwrap();
+        let first: serde_json::Value = serde_json::from_str(&first).unwrap();
+        let current = std::fs::read_link(root.path().join("current")).unwrap();
+        assert_eq!(
+            current,
+            Path::new("deployments").join(first["deployment"].as_str().unwrap())
+        );
+        assert_eq!(first["packs_fetched"], 1);
+
+        let second = cmd_deploy(
+            &src.ctx,
+            &[
+                ids[1].clone(),
+                "--remote".into(),
+                spec.clone(),
+                "--root".into(),
+                root.path().display().to_string(),
+            ],
+        )
+        .unwrap();
+        let second: serde_json::Value = serde_json::from_str(&second).unwrap();
+        assert_eq!(second["previous"], first["deployment"]);
+
+        let status: serde_json::Value = serde_json::from_str(
+            &cmd_deployment_status(
+                &src.ctx,
+                &["--root".into(), root.path().display().to_string()],
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(status["manifest"], ids[1]);
+
+        let rolled: serde_json::Value = serde_json::from_str(
+            &cmd_rollback(
+                &src.ctx,
+                &["--root".into(), root.path().display().to_string()],
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(rolled["to"], first["deployment"]);
+        let status: serde_json::Value = serde_json::from_str(
+            &cmd_deployment_status(
+                &src.ctx,
+                &["--root".into(), root.path().display().to_string()],
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(status["manifest"], ids[0]);
     }
 
     #[test]

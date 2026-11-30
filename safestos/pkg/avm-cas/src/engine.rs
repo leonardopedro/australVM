@@ -32,13 +32,10 @@ use std::sync::Mutex;
 /// 32-byte BLAKE3 digest: the store's address type (alias of the crate's).
 pub type Digest = Blake3Digest;
 
-const MANIFEST_MAGIC: [u8; 4] = *b"AVMM";
-/// Current manifest format. Format 2 adds the optional `closure` field
-/// (the freshness-carrying input-closure digest, PLAN_avm_pkg.md §4.2).
-/// Format-1 files remain readable and keep their byte-identical identity
-/// encoding: a `Manifest` remembers the format it was read as.
-const MANIFEST_FORMAT: u16 = 2;
-const MANIFEST_FORMAT_V1: u16 = 1;
+/// Re-exported so `avm_cas::Manifest` stays the one shared type; the formats
+/// and signature rules live in `avm-manifest`.
+pub use avm_manifest::{Manifest, ManifestError};
+
 const INDEX_MAGIC: [u8; 4] = *b"AVMI";
 const INDEX_FORMAT: u16 = 1;
 
@@ -72,205 +69,8 @@ pub fn unhex(s: &str) -> Result<Digest, CasError> {
     Ok(out)
 }
 
-/// A root manifest: the identity of one cell in the store.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Manifest {
-    pub name: String,
-    pub version: String,
-    pub total_size: u64,
-    /// Reassembly order.
-    pub chunks: Vec<Digest>,
-    /// Derivation input hash, when the cell came from `avm-eval`.
-    pub drv_hash: Option<Digest>,
-    /// Input-closure digest of the derivation subtree that produced this
-    /// cell (see `avm_eval::calculate_closure_digest`). Together with
-    /// `drv_hash` this lets a warm evaluation adopt this build under its
-    /// name without recomputing the subtree's id chain — the name-keyed
-    /// lookup is guarded by an exact closure match. Format-1 manifests
-    /// have no such record and therefore never serve as L0 hits.
-    pub closure: Option<Digest>,
-    pub pubkey: Option<[u8; 32]>,
-    pub signature: Option<[u8; 64]>,
-    /// Encoding format this manifest was read as (or should be written as).
-    /// New manifests are format 2; a decoded format-1 file keeps encoding
-    /// as format 1 so its identity digest still matches its filename.
-    format: u16,
-}
-
-impl Manifest {
-    pub fn new(name: &str, version: &str) -> Self {
-        Manifest {
-            name: name.to_string(),
-            version: version.to_string(),
-            total_size: 0,
-            chunks: Vec::new(),
-            drv_hash: None,
-            closure: None,
-            pubkey: None,
-            signature: None,
-            format: MANIFEST_FORMAT,
-        }
-    }
-
-    /// True for a manifest read from a format-1 file (no closure record).
-    pub fn is_legacy_format(&self) -> bool {
-        self.format == MANIFEST_FORMAT_V1
-    }
-
-    /// Canonical *unsigned* encoding — the signed and hashed message.
-    fn encode_unsigned(&self) -> Vec<u8> {
-        let mut b = Vec::new();
-        b.extend_from_slice(&MANIFEST_MAGIC);
-        b.extend_from_slice(&self.format.to_le_bytes());
-        for s in [&self.name, &self.version] {
-            b.extend_from_slice(&(s.len() as u32).to_le_bytes());
-            b.extend_from_slice(s.as_bytes());
-        }
-        b.extend_from_slice(&self.total_size.to_le_bytes());
-        match &self.drv_hash {
-            None => b.push(0),
-            Some(h) => {
-                b.push(1);
-                b.extend_from_slice(h);
-            }
-        }
-        if self.format >= 2 {
-            match &self.closure {
-                None => b.push(0),
-                Some(h) => {
-                    b.push(1);
-                    b.extend_from_slice(h);
-                }
-            }
-        }
-        b.extend_from_slice(&(self.chunks.len() as u32).to_le_bytes());
-        for c in &self.chunks {
-            b.extend_from_slice(c);
-        }
-        b
-    }
-
-    /// On-disk encoding: unsigned body plus key + signature (if any).
-    fn encode_signed(&self) -> Vec<u8> {
-        let mut b = self.encode_unsigned();
-        match &self.pubkey {
-            None => b.push(0),
-            Some(k) => {
-                b.push(1);
-                b.extend_from_slice(k);
-            }
-        }
-        match &self.signature {
-            None => b.push(0),
-            Some(s) => {
-                b.push(1);
-                b.extend_from_slice(s);
-            }
-        }
-        b
-    }
-
-    /// Content address of the manifest: BLAKE3 of the unsigned encoding,
-    /// so signing never changes a cell's identity.
-    pub fn identity_digest(&self) -> Digest {
-        *blake3::hash(&self.encode_unsigned()).as_bytes()
-    }
-
-    /// Canonical on-the-wire bytes for remote sync (Sprint 5.1): exactly
-    /// what `manifests/<id>.mfx` holds, so a pulled manifest re-verifies to
-    /// the same identity as a locally created one.
-    pub fn to_bytes(&self) -> Vec<u8> {
-        self.encode_signed()
-    }
-
-    /// Inverse of [`Self::to_bytes`]. Identity is content-derived, so the
-    /// caller compares `identity_digest()` against the id it actually
-    /// asked for — this only guarantees structural validity.
-    pub fn from_bytes(bytes: &[u8]) -> Result<Self, CasError> {
-        Self::decode(bytes)
-    }
-
-    fn decode(bytes: &[u8]) -> Result<Self, CasError> {
-        let mut r = Reader { b: bytes, i: 0 };
-        if r.take(4)? != MANIFEST_MAGIC {
-            return Err(CasError::Corrupt("manifest magic mismatch".into()));
-        }
-        let format = r.u16()?;
-        if format != MANIFEST_FORMAT && format != MANIFEST_FORMAT_V1 {
-            return Err(CasError::Corrupt(format!(
-                "manifest format {format} unsupported"
-            )));
-        }
-        let name = r.string()?;
-        let version = r.string()?;
-        let total_size = r.u64()?;
-        let drv_hash = match r.u8()? {
-            0 => None,
-            1 => Some(r.array32()?),
-            _ => return Err(CasError::Corrupt("drv_hash presence byte invalid".into())),
-        };
-        let closure = if format >= 2 {
-            match r.u8()? {
-                0 => None,
-                1 => Some(r.array32()?),
-                _ => return Err(CasError::Corrupt("closure presence byte invalid".into())),
-            }
-        } else {
-            None
-        };
-        let n = r.u32()? as usize;
-        if n > 1 << 24 {
-            return Err(CasError::Corrupt("manifest chunk count implausible".into()));
-        }
-        let mut chunks = Vec::with_capacity(n);
-        for _ in 0..n {
-            chunks.push(r.array32()?);
-        }
-        let pubkey = match r.u8()? {
-            0 => None,
-            1 => Some(r.array32()?),
-            _ => return Err(CasError::Corrupt("pubkey presence byte invalid".into())),
-        };
-        let signature = match r.u8()? {
-            0 => None,
-            1 => Some(r.array64()?),
-            _ => return Err(CasError::Corrupt("signature presence byte invalid".into())),
-        };
-        if r.i != bytes.len() {
-            return Err(CasError::Corrupt("trailing bytes after manifest".into()));
-        }
-        Ok(Manifest {
-            name,
-            version,
-            total_size,
-            chunks,
-            drv_hash,
-            closure,
-            pubkey,
-            signature,
-            format,
-        })
-    }
-
-    /// JSON view for the CLI (`stat`). Hex-encoded digests.
-    pub fn to_json(&self) -> String {
-        serde_json::json!({
-            "name": self.name,
-            "version": self.version,
-            "total_size": self.total_size,
-            "chunks": self.chunks.len(),
-            "drv_hash": self.drv_hash.map(|h| hex(&h)),
-            "closure": self.closure.map(|h| hex(&h)),
-            "identity": hex(&self.identity_digest()),
-            "signed": self.signature.is_some(),
-            "pubkey": self.pubkey.map(|k| hex(&k)),
-        })
-        .to_string()
-    }
-}
-
-/// Cursor over a byte slice for canonical decoding. Bounds-checked; any
-/// truncation is `Corrupt`, never a panic.
+/// Cursor over the index bytes. The manifest's decoder lives in
+/// `avm-manifest`; the index has its own fixed layout and only these reads.
 struct Reader<'a> {
     b: &'a [u8],
     i: usize,
@@ -279,7 +79,7 @@ struct Reader<'a> {
 impl<'a> Reader<'a> {
     fn take(&mut self, n: usize) -> Result<&'a [u8], CasError> {
         if self.i + n > self.b.len() {
-            return Err(CasError::Corrupt("manifest truncated".into()));
+            return Err(CasError::Corrupt("index truncated".into()));
         }
         let s = &self.b[self.i..self.i + n];
         self.i += n;
@@ -299,17 +99,6 @@ impl<'a> Reader<'a> {
     }
     fn array32(&mut self) -> Result<[u8; 32], CasError> {
         Ok(self.take(32)?.try_into().unwrap())
-    }
-    fn array64(&mut self) -> Result<[u8; 64], CasError> {
-        Ok(self.take(64)?.try_into().unwrap())
-    }
-    fn string(&mut self) -> Result<String, CasError> {
-        let n = self.u32()? as usize;
-        if n > 1 << 20 {
-            return Err(CasError::Corrupt("string length implausible".into()));
-        }
-        String::from_utf8(self.take(n)?.to_vec())
-            .map_err(|_| CasError::Corrupt("manifest string not utf-8".into()))
     }
 }
 
@@ -341,11 +130,55 @@ pub struct GcReport {
     pub bytes_reclaimed: u64,
 }
 
+/// Packs kept before a consolidation pass is worthwhile even with no dead
+/// chunks (Sprint 6.2, §7.2: append-heavy stores otherwise accumulate
+/// thousands of tiny L0 packfiles because `gc` used to return when
+/// `dead == 0`).
+pub const MAX_LIVE_PACKS: usize = 8;
+
 pub struct ChunkStore {
     root: PathBuf,
     state: Mutex<HashMap<Digest, ChunkEntry>>,
     chunker: ChunkerConfig,
     next_pack_id: Mutex<u32>,
+    /// Advisory writer lock (`flock` on `index/store.lock`). Every
+    /// mutating operation takes it exclusively and re-reads the on-disk
+    /// index first, so concurrent processes cannot race `scan_next_pack_id`
+    /// or clobber each other's `chunks.idx` (Sprint 6.2, §7.1 item 3).
+    lock_file: File,
+}
+
+/// A held writer lock plus the freshly-loaded index it protects. While it
+/// is alive no other process may mutate the store; dropping it writes
+/// nothing further and releases the OS lock.
+struct WriteTxn<'a> {
+    store: &'a ChunkStore,
+    state: std::sync::MutexGuard<'a, HashMap<Digest, ChunkEntry>>,
+}
+
+impl Drop for WriteTxn<'_> {
+    fn drop(&mut self) {
+        let _ = self.store.lock_file.unlock();
+    }
+}
+
+impl<'a> WriteTxn<'a> {
+    fn entries(&mut self) -> &mut HashMap<Digest, ChunkEntry> {
+        &mut self.state
+    }
+
+    /// Allocate the next pack id under the writer lock (the id is derived
+    /// from the directory, so a process that just appended is visible).
+    fn next_pack_id(&self) -> Result<u32, CasError> {
+        let mut guard = self.store.next_pack_id.lock().unwrap();
+        let id = *guard;
+        *guard += 1;
+        Ok(id)
+    }
+
+    fn persist(&self) -> Result<(), CasError> {
+        self.store.persist_index_locked(&self.state)
+    }
 }
 
 impl ChunkStore {
@@ -362,12 +195,38 @@ impl ChunkStore {
             HashMap::new()
         };
         let next_pack_id = Self::scan_next_pack_id(&root)?;
+        let lock_file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(root.join("index/store.lock"))?;
         Ok(ChunkStore {
             root,
             state: Mutex::new(state),
             chunker: ChunkerConfig::default(),
             next_pack_id: Mutex::new(next_pack_id),
+            lock_file,
         })
+    }
+
+    /// Take the exclusive writer lock and reload the index from disk, so a
+    /// writer always mutates the state another process actually persisted.
+    fn begin_write(&self) -> Result<WriteTxn<'_>, CasError> {
+        self.lock_file.lock()?;
+        let index_path = self.root.join("index/chunks.idx");
+        let fresh = if index_path.exists() {
+            Self::load_index(&index_path)?
+        } else {
+            HashMap::new()
+        };
+        let mut state = self.state.lock().unwrap();
+        *state = fresh;
+        {
+            let mut next = self.next_pack_id.lock().unwrap();
+            *next = Self::scan_next_pack_id(&self.root)?;
+        }
+        Ok(WriteTxn { store: self, state })
     }
 
     pub fn root(&self) -> &Path {
@@ -497,8 +356,8 @@ impl ChunkStore {
         };
         let mut packs: HashMap<u32, File> = HashMap::new();
         for (i, (hash, entry)) in hashes.iter().zip(&entries).enumerate() {
-            if !packs.contains_key(&entry.pack_id) {
-                packs.insert(entry.pack_id, File::open(self.pack_path(entry.pack_id))?);
+            if let std::collections::hash_map::Entry::Vacant(e) = packs.entry(entry.pack_id) {
+                e.insert(File::open(self.pack_path(entry.pack_id))?);
             }
             let fh = packs.get_mut(&entry.pack_id).expect("just inserted");
             let mut framed = vec![0u8; 5 + entry.comp_len as usize];
@@ -566,66 +425,72 @@ impl ChunkStore {
     ) -> Result<Manifest, CasError> {
         let chunks = chunk_payload(data, &self.chunker)?;
 
-        // Dedup pass: which chunk digests are genuinely new? First-appearance
-        // order per digest keeps the append deterministic.
-        let mut pending_new: Vec<(Digest, usize)> = Vec::new();
+        // Dedup pass and append happen under one writer transaction: the
+        // index this process mutates is the one on disk (another writer may
+        // have appended since this store was opened), and no other process
+        // can pick the same pack id or overwrite `chunks.idx` meanwhile.
         {
-            let map = self.state.lock().unwrap();
-            let mut seen: std::collections::HashSet<Digest> = std::collections::HashSet::new();
-            for c in &chunks {
-                if !map.contains_key(&c.hash) && seen.insert(c.hash) {
-                    pending_new.push((c.hash, c.len));
+            let mut txn = self.begin_write()?;
+            let mut pending_new: Vec<(Digest, usize)> = Vec::new();
+            {
+                let map = txn.entries();
+                let mut seen: std::collections::HashSet<Digest> = std::collections::HashSet::new();
+                for c in &chunks {
+                    if !map.contains_key(&c.hash) && seen.insert(c.hash) {
+                        pending_new.push((c.hash, c.len));
+                    }
                 }
             }
-        }
 
-        // Append the new (compressed) chunks to one fresh pack in one shot:
-        // a single file open and a single index write per put_buffer, so
-        // ingesting 2 GiB of cells does not turn into O(n²) index churn.
-        if !pending_new.is_empty() {
-            let pack_id = {
-                let mut guard = self.next_pack_id.lock().unwrap();
-                let id = *guard;
-                *guard += 1;
-                id
-            };
-            let mut pack = OpenOptions::new()
-                .create_new(true)
-                .write(true)
-                .open(self.pack_path(pack_id))?;
-            let mut new_entries: Vec<(Digest, ChunkEntry)> = Vec::with_capacity(pending_new.len());
-            let mut offset = 0u64;
-            // One pass to map digest -> byte range; avoids O(n²) scanning
-            // for large payloads (2 GiB cells have ~32k chunks).
-            let mut ranges: HashMap<Digest, (usize, usize)> = HashMap::with_capacity(chunks.len());
-            for c in &chunks {
-                ranges.entry(c.hash).or_insert((c.offset, c.len));
+            // Append the new (compressed) chunks to one fresh pack in one
+            // shot: a single file open and a single index write per
+            // put_buffer, so ingesting 2 GiB of cells does not turn into
+            // O(n²) index churn.
+            if !pending_new.is_empty() {
+                let pack_id = txn.next_pack_id()?;
+                let mut pack = OpenOptions::new()
+                    .create_new(true)
+                    .write(true)
+                    .open(self.pack_path(pack_id))?;
+                let mut new_entries: Vec<(Digest, ChunkEntry)> =
+                    Vec::with_capacity(pending_new.len());
+                let mut offset = 0u64;
+                // One pass to map digest -> byte range; avoids O(n²) scanning
+                // for large payloads (2 GiB cells have ~32k chunks).
+                let mut ranges: HashMap<Digest, (usize, usize)> =
+                    HashMap::with_capacity(chunks.len());
+                for c in &chunks {
+                    ranges.entry(c.hash).or_insert((c.offset, c.len));
+                }
+                for (digest, raw_len) in pending_new {
+                    let (start, _) = ranges[&digest];
+                    let raw = &data[start..start + raw_len];
+                    let (codec, comp) = compression::compress(raw);
+                    pack.write_all(&(comp.len() as u32).to_le_bytes())?;
+                    pack.write_all(&[codec])?;
+                    pack.write_all(&comp)?;
+                    new_entries.push((
+                        digest,
+                        ChunkEntry {
+                            pack_id,
+                            offset,
+                            comp_len: comp.len() as u32,
+                            raw_len: raw_len as u32,
+                            codec,
+                        },
+                    ));
+                    offset += 4 + 1 + comp.len() as u64;
+                }
+                pack.sync_data()?;
+                drop(pack);
+                // The directory entry has to be durable too, or a crash can
+                // lose the whole pack the index is about to reference.
+                fsync_dir(&self.root.join("packs"))?;
+                for (digest, entry) in new_entries {
+                    txn.entries().insert(digest, entry);
+                }
+                txn.persist()?;
             }
-            for (digest, raw_len) in pending_new {
-                let (start, _) = ranges[&digest];
-                let raw = &data[start..start + raw_len];
-                let (codec, comp) = compression::compress(raw);
-                pack.write_all(&(comp.len() as u32).to_le_bytes())?;
-                pack.write_all(&[codec])?;
-                pack.write_all(&comp)?;
-                new_entries.push((
-                    digest,
-                    ChunkEntry {
-                        pack_id,
-                        offset,
-                        comp_len: comp.len() as u32,
-                        raw_len: raw_len as u32,
-                        codec,
-                    },
-                ));
-                offset += 4 + 1 + comp.len() as u64;
-            }
-            pack.sync_data()?;
-            let mut map = self.state.lock().unwrap();
-            for (digest, entry) in new_entries {
-                map.insert(digest, entry);
-            }
-            self.persist_index_locked(&map)?;
         }
 
         let mut manifest = Manifest::new(name, version);
@@ -637,6 +502,109 @@ impl ChunkStore {
         Ok(manifest)
     }
 
+    /// Ingest a payload from a reader without buffering the whole thing
+    /// (Sprint 6.4, §7.2 item 3). The chunk boundaries are **identical** to
+    /// [`Self::put_buffer`]'s: the stream only cuts once at least `max`
+    /// bytes are buffered (or at EOF), and a cut decision only looks at the
+    /// first `max` bytes, so deferring never changes it. Memory stays
+    /// O(max chunk), not O(payload).
+    pub fn put_reader<R: Read>(
+        &self,
+        name: &str,
+        version: &str,
+        mut reader: R,
+        drv_hash: Option<Digest>,
+        closure: Option<Digest>,
+    ) -> Result<(Manifest, u64), CasError> {
+        let cfg = self.chunker;
+        if !cfg.validate() {
+            return Err(CasError::Corrupt(format!(
+                "invalid chunker config min={} avg={} max={}",
+                cfg.min, cfg.avg, cfg.max
+            )));
+        }
+        let mut txn = self.begin_write()?;
+        let mut pack: Option<(u32, File)> = None;
+        let mut new_entries: Vec<(Digest, ChunkEntry)> = Vec::new();
+        let mut chunks: Vec<Digest> = Vec::new();
+        let mut seen: std::collections::HashSet<Digest> = std::collections::HashSet::new();
+        let mut total: u64 = 0;
+        let mut pack_offset: u64 = 0;
+        let mut buf: Vec<u8> = Vec::with_capacity(cfg.max + 64 * 1024);
+        let mut io = vec![0u8; 64 * 1024];
+        loop {
+            let n = reader.read(&mut io)?;
+            buf.extend_from_slice(&io[..n]);
+            let eof = n == 0;
+            let mut consumed = 0usize;
+            loop {
+                let avail = &buf[consumed..];
+                if avail.is_empty() || (avail.len() < cfg.max && !eof) {
+                    break;
+                }
+                let len = crate::chunker::cut_point(avail, &cfg);
+                let hash = *blake3::hash(&avail[..len]).as_bytes();
+                chunks.push(hash);
+                total += len as u64;
+                let new = {
+                    let map = txn.entries();
+                    !map.contains_key(&hash) && seen.insert(hash)
+                };
+                if new {
+                    if pack.is_none() {
+                        let id = txn.next_pack_id()?;
+                        let f = OpenOptions::new()
+                            .create_new(true)
+                            .write(true)
+                            .open(self.pack_path(id))?;
+                        pack = Some((id, f));
+                    }
+                    let (pack_id, f) = pack.as_mut().expect("pack just opened");
+                    let (codec, comp) = compression::compress(&avail[..len]);
+                    f.write_all(&(comp.len() as u32).to_le_bytes())?;
+                    f.write_all(&[codec])?;
+                    f.write_all(&comp)?;
+                    new_entries.push((
+                        hash,
+                        ChunkEntry {
+                            pack_id: *pack_id,
+                            offset: pack_offset,
+                            comp_len: comp.len() as u32,
+                            raw_len: len as u32,
+                            codec,
+                        },
+                    ));
+                    pack_offset += 5 + comp.len() as u64;
+                }
+                consumed += len;
+            }
+            if consumed > 0 {
+                buf.drain(..consumed);
+            }
+            if eof {
+                break;
+            }
+        }
+        if let Some((_, f)) = pack.take() {
+            f.sync_data()?;
+            drop(f);
+            fsync_dir(&self.root.join("packs"))?;
+            for (digest, entry) in new_entries {
+                txn.entries().insert(digest, entry);
+            }
+            txn.persist()?;
+        }
+        drop(txn);
+
+        let mut manifest = Manifest::new(name, version);
+        manifest.total_size = total;
+        manifest.chunks = chunks;
+        manifest.drv_hash = drv_hash;
+        manifest.closure = closure;
+        self.put_manifest(&manifest)?;
+        Ok((manifest, total))
+    }
+
     /// Ingest already-addressed raw chunk bytes (remote pulls): hash each
     /// buffer, dedup against the store *and* within the batch, and append
     /// all genuinely new chunks to one fresh pack with a single index
@@ -645,55 +613,54 @@ impl ChunkStore {
     /// buffer's digest, in order.
     pub fn put_chunk_batch(&self, raws: Vec<Vec<u8>>) -> Result<Vec<Digest>, CasError> {
         let mut digests: Vec<Digest> = Vec::with_capacity(raws.len());
-        let mut pending: Vec<usize> = Vec::new();
         {
-            let map = self.state.lock().unwrap();
-            let mut seen: std::collections::HashSet<Digest> = std::collections::HashSet::new();
-            for (i, raw) in raws.iter().enumerate() {
-                let d = *blake3::hash(raw).as_bytes();
-                digests.push(d);
-                if !map.contains_key(&d) && seen.insert(d) {
-                    pending.push(i);
+            let mut txn = self.begin_write()?;
+            let mut pending: Vec<usize> = Vec::new();
+            {
+                let map = txn.entries();
+                let mut seen: std::collections::HashSet<Digest> = std::collections::HashSet::new();
+                for (i, raw) in raws.iter().enumerate() {
+                    let d = *blake3::hash(raw).as_bytes();
+                    digests.push(d);
+                    if !map.contains_key(&d) && seen.insert(d) {
+                        pending.push(i);
+                    }
                 }
             }
-        }
-        if !pending.is_empty() {
-            let pack_id = {
-                let mut guard = self.next_pack_id.lock().unwrap();
-                let id = *guard;
-                *guard += 1;
-                id
-            };
-            let mut pack = OpenOptions::new()
-                .create_new(true)
-                .write(true)
-                .open(self.pack_path(pack_id))?;
-            let mut new_entries: Vec<(Digest, ChunkEntry)> = Vec::with_capacity(pending.len());
-            let mut offset = 0u64;
-            for &i in &pending {
-                let raw = &raws[i];
-                let (codec, comp) = compression::compress(raw);
-                pack.write_all(&(comp.len() as u32).to_le_bytes())?;
-                pack.write_all(&[codec])?;
-                pack.write_all(&comp)?;
-                new_entries.push((
-                    digests[i],
-                    ChunkEntry {
-                        pack_id,
-                        offset,
-                        comp_len: comp.len() as u32,
-                        raw_len: raw.len() as u32,
-                        codec,
-                    },
-                ));
-                offset += 4 + 1 + comp.len() as u64;
+            if !pending.is_empty() {
+                let pack_id = txn.next_pack_id()?;
+                let mut pack = OpenOptions::new()
+                    .create_new(true)
+                    .write(true)
+                    .open(self.pack_path(pack_id))?;
+                let mut new_entries: Vec<(Digest, ChunkEntry)> = Vec::with_capacity(pending.len());
+                let mut offset = 0u64;
+                for &i in &pending {
+                    let raw = &raws[i];
+                    let (codec, comp) = compression::compress(raw);
+                    pack.write_all(&(comp.len() as u32).to_le_bytes())?;
+                    pack.write_all(&[codec])?;
+                    pack.write_all(&comp)?;
+                    new_entries.push((
+                        digests[i],
+                        ChunkEntry {
+                            pack_id,
+                            offset,
+                            comp_len: comp.len() as u32,
+                            raw_len: raw.len() as u32,
+                            codec,
+                        },
+                    ));
+                    offset += 4 + 1 + comp.len() as u64;
+                }
+                pack.sync_data()?;
+                drop(pack);
+                fsync_dir(&self.root.join("packs"))?;
+                for (digest, entry) in new_entries {
+                    txn.entries().insert(digest, entry);
+                }
+                txn.persist()?;
             }
-            pack.sync_data()?;
-            let mut map = self.state.lock().unwrap();
-            for (digest, entry) in new_entries {
-                map.insert(digest, entry);
-            }
-            self.persist_index_locked(&map)?;
         }
         Ok(digests)
     }
@@ -718,7 +685,7 @@ impl ChunkStore {
         let id = manifest.identity_digest();
         atomic_write(
             &self.root.join(format!("manifests/{}.mfx", hex(&id))),
-            &manifest.encode_signed(),
+            &manifest.to_bytes(),
         )?;
         Ok(id)
     }
@@ -728,7 +695,7 @@ impl ChunkStore {
         let mut f = File::open(&path).map_err(|_| CasError::NotFound(hex(id)))?;
         let mut buf = Vec::new();
         f.read_to_end(&mut buf)?;
-        let manifest = Manifest::decode(&buf)?;
+        let manifest = Manifest::from_bytes(&buf)?;
         if manifest.identity_digest() != *id {
             return Err(CasError::Corrupt(
                 "manifest file does not hash to its name".into(),
@@ -771,9 +738,30 @@ impl ChunkStore {
     }
 
     /// Compacting GC: keep chunks referenced by any manifest, rewrite the
-    /// rest away. Single-writer, documented crash window between the index
-    /// swap and pack removal (rebuild the index to recover).
+    /// rest away — **crash-safely** (Sprint 6.2).
+    ///
+    /// The old pass had two defects: it wrote the compacted pack to a fixed
+    /// `.tmp-compaction.pack` (a crash left it behind and every later `gc`
+    /// failed with `EEXIST`), and it made `chunks.idx` point at
+    /// `p-00000000.pack` *before* replacing that file, then unlinked the
+    /// other packs — so a crash in between left an index describing a pack
+    /// that was still the old one. Now:
+    ///
+    /// 1. live frames are copied **raw** (no decompress/recompress) into a
+    ///    fresh pack id, written and `sync_data`'d;
+    /// 2. `chunks.idx` atomically names the new pack (temp + rename + parent
+    ///    directory fsync);
+    /// 3. only then is every pack the new index does not reference
+    ///    unlinked. A crash before (2) leaves the old index pointing at
+    ///    untouched old packs; a crash after (2) leaves a durable new pack
+    ///    plus garbage that the next pass removes. No manual cleanup is
+    ///    ever needed.
+    ///
+    /// Pack consolidation runs even with no dead chunks once the store has
+    /// more than [`MAX_LIVE_PACKS`] packs, so append-heavy stores cannot
+    /// accumulate thousands of tiny L0 files.
     pub fn gc(&self) -> Result<GcReport, CasError> {
+        let mut txn = self.begin_write()?;
         let mut live: std::collections::HashSet<Digest> = std::collections::HashSet::new();
         for id in self.list_manifests()? {
             for c in self.get_manifest(&id)?.chunks {
@@ -788,7 +776,7 @@ impl ChunkStore {
             .sum();
 
         let (dead, mut keep): (usize, Vec<(Digest, ChunkEntry)>) = {
-            let map = self.state.lock().unwrap();
+            let map = txn.entries();
             let mut keep = Vec::new();
             let mut dead = 0;
             for (k, v) in map.iter() {
@@ -800,7 +788,7 @@ impl ChunkStore {
             }
             (dead, keep)
         };
-        if dead == 0 {
+        if dead == 0 && packs_before <= MAX_LIVE_PACKS {
             return Ok(GcReport {
                 live_chunks: live.len(),
                 dead_chunks: 0,
@@ -812,52 +800,67 @@ impl ChunkStore {
 
         // Deterministic compaction: live entries copied in digest order.
         keep.sort_by_key(|k| k.0);
-        let tmp_pack = self.root.join("packs/.tmp-compaction.pack");
+        let new_pack_id = txn.next_pack_id()?;
+        let new_pack = self.pack_path(new_pack_id);
         let mut new_map = HashMap::with_capacity(keep.len());
         {
             let mut pack = OpenOptions::new()
                 .create_new(true)
                 .write(true)
-                .open(&tmp_pack)?;
+                .open(&new_pack)?;
+            let mut sources: HashMap<u32, File> = HashMap::new();
             let mut offset = 0u64;
             for (digest, entry) in &keep {
-                let raw = self.get_chunk(digest)?;
-                let (codec, comp) = compression::compress(&raw);
-                pack.write_all(&(comp.len() as u32).to_le_bytes())?;
-                pack.write_all(&[codec])?;
-                pack.write_all(&comp)?;
+                if let std::collections::hash_map::Entry::Vacant(e) = sources.entry(entry.pack_id) {
+                    e.insert(File::open(self.pack_path(entry.pack_id))?);
+                }
+                // Raw framed copy: `[u32 comp_len][u8 codec][payload]`. A
+                // decompress/recompress round trip would cost a full pass
+                // over every live byte and could even change the codec.
+                let mut framed = vec![0u8; 5 + entry.comp_len as usize];
+                sources
+                    .get(&entry.pack_id)
+                    .expect("just inserted")
+                    .read_exact_at(&mut framed, entry.offset)?;
+                if u32::from_le_bytes(framed[..4].try_into().unwrap()) != entry.comp_len
+                    || framed[4] != entry.codec
+                {
+                    return Err(CasError::Corrupt(
+                        "pack framing disagrees with index during gc".into(),
+                    ));
+                }
+                pack.write_all(&framed)?;
                 new_map.insert(
                     *digest,
                     ChunkEntry {
-                        pack_id: 0,
+                        pack_id: new_pack_id,
                         offset,
-                        comp_len: comp.len() as u32,
+                        comp_len: entry.comp_len,
                         raw_len: entry.raw_len,
-                        codec,
+                        codec: entry.codec,
                     },
                 );
-                offset += 4 + 1 + comp.len() as u64;
+                offset += framed.len() as u64;
             }
             pack.sync_data()?;
         }
+        fsync_dir(&self.root.join("packs"))?;
 
-        // Swap: index first (points at pack id 0), then the pack file, then
-        // drop the old packs.
-        {
-            let mut map = self.state.lock().unwrap();
-            *map = new_map;
-            self.persist_index_locked(&map)?;
-        }
-        {
-            let mut id = self.next_pack_id.lock().unwrap();
-            *id = 1;
-        }
+        crash_point("before-index");
+        // Durable swap: the index now names the new pack, before any old
+        // pack is touched.
+        *txn.entries() = new_map;
+        txn.persist()?;
+        crash_point("after-index");
+
+        // Superseded packs (and any garbage a previous crash left) go only
+        // after the index that replaces them is durable.
         for p in self.pack_paths() {
-            if p != self.root.join("packs/p-00000000.pack") {
+            if p != new_pack {
                 let _ = fs::remove_file(p);
             }
         }
-        fs::rename(&tmp_pack, self.root.join("packs/p-00000000.pack"))?;
+        fsync_dir(&self.root.join("packs"))?;
 
         let bytes_after: u64 = self
             .pack_paths()
@@ -904,18 +907,54 @@ impl ChunkStore {
     }
 }
 
-/// Temp-file + fsync + rename: a manifest/index write is never observed
-/// half-written.
-fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), CasError> {
-    let tmp = path.with_extension("tmp-write");
-    {
-        let mut f = File::create(&tmp)?;
-        f.write_all(bytes)?;
-        f.sync_data()?;
-    }
-    fs::rename(&tmp, path)?;
+/// fsync a directory so a rename/create inside it survives a crash. Without
+/// this a `rename` can be lost even though the file it names was synced.
+fn fsync_dir(dir: &Path) -> Result<(), CasError> {
+    File::open(dir)?.sync_all()?;
     Ok(())
 }
+
+/// Temp-file (unique PID + sequence) + fsync + rename + parent fsync: a
+/// manifest or index write is never observed half-written, and two writers
+/// can never collide on the temp path (Sprint 6.2).
+fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), CasError> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let file_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "index".to_string());
+    let tmp = path.with_file_name(format!(".{file_name}.{}.{seq}.tmp", std::process::id()));
+    let written = (|| -> Result<(), CasError> {
+        let mut f = File::create(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = written {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    fs::rename(&tmp, path)?;
+    if let Some(parent) = path.parent() {
+        fsync_dir(parent)?;
+    }
+    Ok(())
+}
+
+/// Test-only crash injection (Sprint 6.2): the child re-runs a gc with
+/// `AVM_GC_CRASH_POINT=<name>` and aborts here, which is how the acceptance
+/// test proves the recovery window is empty rather than assuming it.
+#[cfg(test)]
+fn crash_point(name: &str) {
+    if std::env::var("AVM_GC_CRASH_POINT").ok().as_deref() == Some(name) {
+        std::process::abort();
+    }
+}
+
+#[cfg(not(test))]
+fn crash_point(_name: &str) {}
 
 #[cfg(test)]
 mod tests {
@@ -952,6 +991,69 @@ mod tests {
         assert_eq!(back, m);
         let bytes = store.read_assembled(&back).unwrap();
         assert_eq!(bytes, data, "reassembled payload must equal the original");
+    }
+
+    /// Sprint 6.4: a streamed ingest must chunk byte-identically to a
+    /// buffered one, whatever the read sizes — the chunker only cuts with a
+    /// full `max` window (or at EOF), so deferring a decision never changes
+    /// it.
+    #[test]
+    fn streaming_ingest_matches_buffer_ingest() {
+        /// A reader that hands out `step` bytes at a time, so buffering is
+        /// really exercised (a single `read` would hide boundary bugs).
+        struct Choppy<'a> {
+            data: &'a [u8],
+            pos: usize,
+            step: usize,
+        }
+        impl std::io::Read for Choppy<'_> {
+            fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+                let n = self.step.min(self.data.len() - self.pos).min(out.len());
+                out[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+                self.pos += n;
+                Ok(n)
+            }
+        }
+
+        let dir = tmpdir();
+        let buffered = ChunkStore::open(dir.path().join("buffered")).unwrap();
+        let streamed = ChunkStore::open(dir.path().join("streamed")).unwrap();
+        let data = filler(3 * 1024 * 1024 + 177, 71);
+        let m_buf = buffered.put_buffer("x", "1", &data, None).unwrap();
+        let (m_stream, total) = streamed
+            .put_reader(
+                "x",
+                "1",
+                Choppy {
+                    data: &data,
+                    pos: 0,
+                    step: 4093,
+                },
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(total, data.len() as u64);
+        assert_eq!(
+            m_stream.chunks, m_buf.chunks,
+            "streamed chunk boundaries must equal buffered ones"
+        );
+        assert_eq!(m_stream.identity_digest(), m_buf.identity_digest());
+        assert_eq!(streamed.read_assembled(&m_stream).unwrap(), data);
+
+        // Empty and sub-minimum payloads still produce exactly one chunk
+        // (or none) like `put_buffer`.
+        for size in [0usize, 1, 4095] {
+            let small = filler(size, 72);
+            let m1 = buffered
+                .put_buffer("s", &size.to_string(), &small, None)
+                .unwrap();
+            let (m2, n) = streamed
+                .put_reader("s", &size.to_string(), &small[..], None, None)
+                .unwrap();
+            assert_eq!(n as usize, size);
+            assert_eq!(m1.chunks, m2.chunks, "size {size}");
+        }
     }
 
     #[test]
@@ -1094,6 +1196,155 @@ mod tests {
         assert!(distinct < total, "some chunks must have been reused");
     }
 
+    /// Sprint 6.2: consolidation is not only about dead chunks. Twenty tiny
+    /// puts make twenty packs; with no dead chunks the old `gc` returned
+    /// immediately and left them all behind.
+    #[test]
+    fn gc_consolidates_packs_without_dead_chunks() {
+        let dir = tmpdir();
+        let store = ChunkStore::open(dir.path().join("store")).unwrap();
+        let mut live = Vec::new();
+        for i in 0..20u8 {
+            let data = filler(32 * 1024 + usize::from(i), 40 + i);
+            let m = store
+                .put_buffer("pkg", &format!("{i}"), &data, None)
+                .unwrap();
+            live.push((store.put_manifest(&m).unwrap(), data));
+        }
+        assert_eq!(store.stats().unwrap().packs, 20, "one pack per put");
+        let report = store.gc().unwrap();
+        assert_eq!(report.dead_chunks, 0, "nothing is dead here");
+        assert_eq!(report.packs_before, 20);
+        assert_eq!(report.packs_after, 1, "append-only packs must consolidate");
+        for (id, data) in &live {
+            let m = store.get_manifest(id).unwrap();
+            assert_eq!(&store.read_assembled(&m).unwrap(), data);
+        }
+        // Reopen from the compacted pack: the index really points at it.
+        drop(store);
+        let store = ChunkStore::open(dir.path().join("store")).unwrap();
+        for (id, data) in &live {
+            let m = store.get_manifest(id).unwrap();
+            assert_eq!(&store.read_assembled(&m).unwrap(), data);
+        }
+    }
+
+    /// Several processes (here: several store handles, each with its own
+    /// `flock` file description) appending at once must all land. Without
+    /// the writer lock each one rewrote `chunks.idx` from its own open-time
+    /// snapshot and the last writer dropped the others' chunks.
+    #[test]
+    fn concurrent_writers_keep_every_chunk() {
+        let dir = tmpdir();
+        let root = dir.path().join("store");
+        ChunkStore::open(&root).unwrap();
+        let payloads: Vec<Vec<u8>> = (0..4u8).map(|i| filler(512 * 1024, 90 + i)).collect();
+        let mut handles = Vec::new();
+        for (i, data) in payloads.iter().cloned().enumerate() {
+            let root = root.clone();
+            handles.push(std::thread::spawn(move || {
+                let store = ChunkStore::open(&root).unwrap();
+                let m = store
+                    .put_buffer("pkg", &format!("{i}"), &data, None)
+                    .unwrap();
+                store.put_manifest(&m).unwrap()
+            }));
+        }
+        let ids: Vec<Digest> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        let store = ChunkStore::open(&root).unwrap();
+        for (id, data) in ids.iter().zip(&payloads) {
+            let m = store.get_manifest(id).unwrap();
+            assert_eq!(&store.read_assembled(&m).unwrap(), data);
+            for c in &m.chunks {
+                assert!(
+                    store.has_chunk(c),
+                    "a concurrent writer's index entry was lost"
+                );
+            }
+        }
+    }
+
+    /// The crash child for [`gc_crash_windows_are_recoverable`]. It opens
+    /// the fixture store named by the parent, runs `gc`, and aborts at the
+    /// requested point.
+    #[test]
+    fn gc_crash_child() {
+        let Some(root) = std::env::var_os("AVM_GC_TEST_STORE") else {
+            return; // only meaningful when re-exec'd by the parent
+        };
+        let store = ChunkStore::open(root).unwrap();
+        let _ = store.gc();
+        panic!("the crash point never fired (AVM_GC_CRASH_POINT unset or misspelled)");
+    }
+
+    /// Sprint 6.2 acceptance: SIGKILL/abort at either window during `gc`
+    /// loses nothing, and the next open + compaction succeeds with no manual
+    /// `.tmp` cleanup. Run as a child process because the failure mode *is*
+    /// the process dying.
+    #[test]
+    fn gc_crash_windows_are_recoverable() {
+        for point in ["before-index", "after-index"] {
+            let dir = tmpdir();
+            let root = dir.path().join("store");
+            let live = filler(1024 * 1024, 120);
+            let dead = filler(1024 * 1024, 121);
+            let id_live = {
+                let store = ChunkStore::open(&root).unwrap();
+                let m_live = store.put_buffer("live", "1", &live, None).unwrap();
+                let id_live = store.put_manifest(&m_live).unwrap();
+                let m_dead = store.put_buffer("dead", "1", &dead, None).unwrap();
+                let id_dead = store.put_manifest(&m_dead).unwrap();
+                store.drop_manifest(&id_dead).unwrap();
+                id_live
+            };
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["engine::tests::gc_crash_child", "--exact", "--nocapture"])
+                .env("AVM_GC_TEST_STORE", &root)
+                .env("AVM_GC_CRASH_POINT", point)
+                .output()
+                .expect("spawn crash child");
+            assert!(
+                !child.status.success(),
+                "{point}: the child was supposed to die inside gc"
+            );
+
+            // The committed manifest still reads, and a later gc succeeds
+            // with no `.tmp` cleanup and no manual index repair.
+            let store = ChunkStore::open(&root).unwrap();
+            let m = store.get_manifest(&id_live).unwrap();
+            assert_eq!(
+                store.read_assembled(&m).unwrap(),
+                live,
+                "{point}: data lost"
+            );
+            store.gc().unwrap();
+            // Push the store past the consolidation threshold so the next
+            // pass must actually rewrite the pack set: whatever the crash
+            // left behind (a half-built pack, old superseded packs) goes.
+            for i in 0..MAX_LIVE_PACKS {
+                let data = filler(16 * 1024 + i, 130 + i as u8);
+                let m = store
+                    .put_buffer("filler", &format!("{i}"), &data, None)
+                    .unwrap();
+                store.put_manifest(&m).unwrap();
+            }
+            let report = store.gc().unwrap();
+            assert_eq!(report.packs_after, 1, "{point}: compaction must recover");
+            let m = store.get_manifest(&id_live).unwrap();
+            assert_eq!(store.read_assembled(&m).unwrap(), live, "{point}");
+            let leftovers: Vec<_> = fs::read_dir(root.join("packs"))
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .filter(|n| n.contains(".tmp"))
+                .collect();
+            assert!(
+                leftovers.is_empty(),
+                "{point}: temp packs left behind: {leftovers:?}"
+            );
+        }
+    }
+
     #[test]
     fn gc_prunes_dead_keeps_live() {
         let dir = tmpdir();
@@ -1166,8 +1417,8 @@ mod tests {
 
         // Format-1 unsigned body: no closure presence byte.
         let mut unsigned = Vec::new();
-        unsigned.extend_from_slice(&MANIFEST_MAGIC);
-        unsigned.extend_from_slice(&MANIFEST_FORMAT_V1.to_le_bytes());
+        unsigned.extend_from_slice(b"AVMM");
+        unsigned.extend_from_slice(&1u16.to_le_bytes());
         for s in [&m.name, &m.version] {
             unsigned.extend_from_slice(&(s.len() as u32).to_le_bytes());
             unsigned.extend_from_slice(s.as_bytes());

@@ -392,6 +392,27 @@ impl<'a> CellView<'a> {
 
     /// Verify the trailing Ed25519 signature against a builder key.
     /// Fail-closed: an unsigned or mis-signed cell is refused.
+    /// Verify against any key in `keys`: the cell trailer carries the
+    /// signature but not the signer's public key, so "trusted signers" is a
+    /// list to try rather than an identity to compare. All malformed-key
+    /// cases are still errors; only a *valid* signature from a listed key
+    /// counts as trusted.
+    pub fn verify_signature_any(&self, keys: &[[u8; 32]]) -> Result<(), CellError> {
+        if keys.is_empty() {
+            return Err(CellError::Sig(
+                "no trusted signer keys configured".to_string(),
+            ));
+        }
+        let mut last = None;
+        for k in keys {
+            match self.verify_signature(k) {
+                Ok(()) => return Ok(()),
+                Err(e) => last = Some(e),
+            }
+        }
+        Err(last.expect("keys is non-empty"))
+    }
+
     pub fn verify_signature(&self, verifying_key: &[u8; 32]) -> Result<(), CellError> {
         let vk = VerifyingKey::from_bytes(verifying_key)
             .map_err(|e| CellError::Sig(format!("bad verifying key: {e}")))?;

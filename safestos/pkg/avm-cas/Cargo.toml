@@ -12,6 +12,8 @@ publish.workspace = true
 #          (hot_store.rs) for active .avm cells.
 
 [dependencies]
+# Sprint 7.1 — shared v1/v2/v3 manifest parsing and Ed25519 checks.
+avm-manifest = { path = "../avm-manifest" }
 blake3.workspace = true
 dashmap.workspace = true
 ed25519-dalek.workspace = true
@@ -24,9 +26,27 @@ serde_json.workspace = true
 # Sprint 5.1 — remote.rs: async chunk/manifest sync against an S3/REST
 # binary cache (loopback-mock tested; no egress on this machine).
 reqwest.workspace = true
+zstd.workspace = true
 tokio.workspace = true
+# Sprint 7.3 — pack repositories over `http2:`/`https:`/`quic:`/`h3:`.
+bytes.workspace = true
+futures.workspace = true
+h3.workspace = true
+h3-quinn.workspace = true
+http.workspace = true
+quinn.workspace = true
+rustls.workspace = true
+rustls-pemfile.workspace = true
+url.workspace = true
+webpki-roots.workspace = true
+# Sprint 8.1 — `s3:` pack repositories sign every object request with SigV4.
+hmac.workspace = true
+sha2.workspace = true
 
 [dev-dependencies]
 # Test fixtures only: library code no longer touches the filesystem for
 # hydration (hot_store assembles anonymous mappings).
 tempfile.workspace = true
+# Sprint 7.3: a loopback HTTPS pack repository with a self-signed cert, so
+# the `--ca-file` path is a real TLS handshake rather than an assumption.
+rcgen.workspace = true

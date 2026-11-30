@@ -25,16 +25,126 @@ use crate::engine::{ChunkStore, Digest};
 use crate::{crypto, CasError};
 use dashmap::DashMap;
 use memmap2::{Mmap, MmapMut};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex};
 
-/// One resident cell: a page-aligned read-only mapping plus LRU bookkeeping.
+/// One resident cell: a page-aligned read-only mapping plus its size. Its
+/// recency lives in the shared clock, not in the cell, so a fast-path hit
+/// takes one small lock instead of scanning every resident cell.
 pub struct HotCell {
     pub manifest_hash: Digest,
     pub size: usize,
     pub mmap: Arc<Mmap>,
-    last_used: AtomicU64,
+    /// CLOCK reference bit: set on a hit, cleared by the eviction hand.
+    /// A hit stores one atomic, so recency tracking costs the fast path no
+    /// lock at all (and still no linear scan on eviction).
+    referenced: std::sync::atomic::AtomicBool,
+}
+
+/// A single hydration in progress for one manifest hash (Sprint 6.3).
+/// Followers wait for the leader's result instead of each allocating and
+/// copying the whole mapping: before this, N concurrent acquires of one
+/// uncached cell each incremented `usage`, and all but one inserted map
+/// was overwritten — leaking bytes in the budget forever.
+struct Flight {
+    done: Mutex<Option<Result<Arc<Mmap>, String>>>,
+    cv: Condvar,
+}
+
+impl Flight {
+    fn new() -> Self {
+        Flight {
+            done: Mutex::new(None),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn finish(&self, result: Result<Arc<Mmap>, String>) {
+        let mut slot = self.done.lock().unwrap();
+        *slot = Some(result);
+        self.cv.notify_all();
+    }
+
+    fn wait(&self) -> Result<Arc<Mmap>, String> {
+        let mut slot = self.done.lock().unwrap();
+        while slot.is_none() {
+            slot = self.cv.wait(slot).unwrap();
+        }
+        slot.clone().expect("done is Some")
+    }
+}
+
+/// Accounting + CLOCK eviction state, all under one lock so a reservation
+/// and the evictions that make room for it are one atomic step.
+///
+/// CLOCK is an O(1)-amortised approximation of LRU: a ring of resident
+/// cells with a reference bit, a hand that advances on each eviction, and
+/// an index from digest to ring position. The previous code scanned every
+/// resident cell for the smallest timestamp on every eviction.
+struct Budget {
+    usage: u64,
+    /// Bytes promised to hydrations that are in flight but not resident
+    /// yet; without this, concurrent hydrations each checked `usage` and
+    /// all proceeded past `capacity`.
+    reserved: u64,
+    ring: Vec<Digest>,
+    index: HashMap<Digest, usize>,
+    hand: usize,
+}
+
+impl Budget {
+    fn new() -> Self {
+        Budget {
+            usage: 0,
+            reserved: 0,
+            ring: Vec::new(),
+            index: HashMap::new(),
+            hand: 0,
+        }
+    }
+
+    fn add(&mut self, hash: Digest, size: u64) {
+        let i = self.ring.len();
+        self.ring.push(hash);
+        self.index.insert(hash, i);
+        self.usage += size;
+    }
+
+    fn del(&mut self, hash: &Digest, size: u64) {
+        // Lazy deletion: the ring entry becomes stale; `evict_one` skips it.
+        self.index.remove(hash);
+        self.usage = self.usage.saturating_sub(size);
+    }
+
+    /// Pick the next victim digest, if any: advance the hand, clear a set
+    /// reference bit and pass over it, evict the first cell whose bit is
+    /// clear. A ring entry whose digest is no longer resident is skipped
+    /// (lazy deletion), so a release needs no `Vec` surgery.
+    fn next_victim(&mut self, cells: &DashMap<Digest, Arc<HotCell>>) -> Option<Digest> {
+        if self.ring.is_empty() {
+            return None;
+        }
+        for _ in 0..self.ring.len().saturating_mul(2) {
+            let pos = self.hand % self.ring.len();
+            self.hand = (self.hand + 1) % self.ring.len();
+            let digest = self.ring[pos];
+            if self.index.get(&digest) != Some(&pos) {
+                continue; // stale entry from a release/eviction
+            }
+            if let Some(cell) = cells.get(&digest) {
+                if cell
+                    .referenced
+                    .swap(false, std::sync::atomic::Ordering::Relaxed)
+                {
+                    continue;
+                }
+                return Some(digest);
+            }
+        }
+        None
+    }
 }
 
 /// Snapshot for `avm-pkg hot-stats`.
@@ -54,12 +164,19 @@ pub struct HotStore {
     cold: Arc<ChunkStore>,
     cells: DashMap<Digest, Arc<HotCell>>,
     capacity: u64,
-    usage: AtomicU64,
-    tick: AtomicU64,
+    budget: Mutex<Budget>,
+    /// Wakes a hydration whose reservation could not be granted yet
+    /// because other hydrations' reservations hold the room.
+    budget_cv: Condvar,
+    inflight: DashMap<Digest, Arc<Flight>>,
     evictions: AtomicU64,
     evicted_bytes: AtomicU64,
     hot_dir: PathBuf,
     enforce_signatures: bool,
+    /// Ed25519 public keys this store trusts (Sprint 6.3). Empty means "no
+    /// allowlist configured"; when non-empty, a cell must be *both* signed
+    /// and signed by one of these keys, unsigned included.
+    allowed_signers: Vec<[u8; 32]>,
 }
 
 /// Split `lens` into at most `workers` contiguous index groups of roughly
@@ -100,13 +217,25 @@ impl HotStore {
             cold,
             cells: DashMap::new(),
             capacity,
-            usage: AtomicU64::new(0),
-            tick: AtomicU64::new(0),
+            budget: Mutex::new(Budget::new()),
+            budget_cv: Condvar::new(),
+            inflight: DashMap::new(),
             evictions: AtomicU64::new(0),
             evicted_bytes: AtomicU64::new(0),
             hot_dir,
             enforce_signatures,
+            allowed_signers: Vec::new(),
         })
+    }
+
+    /// Require every hydrated cell to be signed by one of `keys`.
+    pub fn with_allowed_signers(mut self, keys: Vec<[u8; 32]>) -> Self {
+        self.allowed_signers = keys;
+        self
+    }
+
+    pub fn allowed_signers(&self) -> &[[u8; 32]] {
+        &self.allowed_signers
     }
 
     pub fn hot_dir(&self) -> &Path {
@@ -116,7 +245,7 @@ impl HotStore {
     pub fn stats(&self) -> HotStats {
         HotStats {
             capacity: self.capacity,
-            usage: self.usage.load(Ordering::Relaxed),
+            usage: self.budget.lock().unwrap().usage,
             cells: self.cells.len(),
             evictions: self.evictions.load(Ordering::Relaxed),
             evicted_bytes: self.evicted_bytes.load(Ordering::Relaxed),
@@ -124,11 +253,11 @@ impl HotStore {
     }
 
     /// Demand-hydrate a cell; fast path is a map hit (an `Arc` clone and a
-    /// counter bump), slow path faults the cell in from the cold store.
+    /// clock-bit set), slow path faults the cell in from the cold store.
     pub fn acquire(&self, manifest_hash: &Digest) -> Result<Arc<Mmap>, CasError> {
         if let Some(cell) = self.cells.get(manifest_hash) {
-            cell.last_used
-                .store(self.tick.fetch_add(1, Ordering::Relaxed), Ordering::Relaxed);
+            cell.referenced
+                .store(true, std::sync::atomic::Ordering::Relaxed);
             return Ok(cell.mmap.clone());
         }
         self.hydrate(manifest_hash)
@@ -144,33 +273,65 @@ impl HotStore {
     /// spec §5 eviction accounting: a drop is a drop whether the caller
     /// asked for it or the budget forced it.
     pub fn release(&self, manifest_hash: &Digest) {
+        let mut budget = self.budget.lock().unwrap();
         if let Some((_, cell)) = self.cells.remove(manifest_hash) {
-            self.usage.fetch_sub(cell.size as u64, Ordering::Relaxed);
+            budget.del(manifest_hash, cell.size as u64);
             self.evictions.fetch_add(1, Ordering::Relaxed);
             self.evicted_bytes
                 .fetch_add(cell.size as u64, Ordering::Relaxed);
         }
     }
 
+    /// Hydrate with singleflight: concurrent acquires of the same uncached
+    /// cell wait for one hydration and all receive the same mapping, so the
+    /// cell is counted once (a second insert used to overwrite the first
+    /// entry while leaving its bytes in `usage` forever).
     fn hydrate(&self, manifest_hash: &Digest) -> Result<Arc<Mmap>, CasError> {
-        let manifest = self.cold.get_manifest(manifest_hash)?;
-        // Fail-closed signature policy:
-        //   * signed  -> must verify (tampering is a hard refusal),
-        //   * key-but-no-signature -> malformed/hostile, never hydrated,
-        //   * plain unsigned -> allowed unless this store enforces.
-        match (&manifest.pubkey, &manifest.signature) {
-            (Some(_), Some(_)) => crypto::verify_manifest(&manifest)?,
-            (None, None) if !self.enforce_signatures => {}
-            _ => {
-                return Err(CasError::Signature(format!(
-                    "manifest {} is unsigned and this hot store requires signatures",
-                    crate::engine::hex(manifest_hash)
-                )))
+        use dashmap::mapref::entry::Entry;
+        let (flight, leader) = match self.inflight.entry(*manifest_hash) {
+            Entry::Occupied(e) => (e.get().clone(), false),
+            Entry::Vacant(e) => {
+                let f = Arc::new(Flight::new());
+                e.insert(f.clone());
+                (f, true)
             }
+        };
+        if !leader {
+            return flight.wait().map_err(CasError::Hydration);
         }
-        let total = manifest.total_size as usize;
-        self.make_room(total as u64);
+        let result = self.hydrate_leader(manifest_hash);
+        match &result {
+            Ok(mmap) => flight.finish(Ok(mmap.clone())),
+            Err(e) => flight.finish(Err(e.to_string())),
+        }
+        self.inflight.remove(manifest_hash);
+        result
+    }
 
+    fn hydrate_leader(&self, manifest_hash: &Digest) -> Result<Arc<Mmap>, CasError> {
+        let manifest = self.cold.get_manifest(manifest_hash)?;
+        self.check_trust(&manifest, manifest_hash)?;
+        let total = manifest.total_size as usize;
+        // Reserve the bytes before touching the cold store: concurrent
+        // hydrations of *different* cells must not each measure `usage`
+        // against a budget the others are about to consume.
+        self.reserve(total as u64);
+        let result = self.assemble(&manifest, total, manifest_hash);
+        if result.is_err() {
+            let mut budget = self.budget.lock().unwrap();
+            budget.reserved = budget.reserved.saturating_sub(total as u64);
+            drop(budget);
+            self.budget_cv.notify_all();
+        }
+        result
+    }
+
+    fn assemble(
+        &self,
+        manifest: &crate::engine::Manifest,
+        total: usize,
+        manifest_hash: &Digest,
+    ) -> Result<Arc<Mmap>, CasError> {
         // Assemble the cell in one anonymous, page-aligned mapping, fill it
         // from the cold store, then freeze it read-only. An anonymous
         // mapping has no backing file at all: eviction drops clean-by-
@@ -264,39 +425,105 @@ impl HotStore {
         // documented.
         let mmap = Arc::new(map.make_read_only()?);
 
-        self.usage.fetch_add(total as u64, Ordering::Relaxed);
         let cell = Arc::new(HotCell {
             manifest_hash: *manifest_hash,
             size: total,
             mmap: mmap.clone(),
-            last_used: AtomicU64::new(self.tick.fetch_add(1, Ordering::Relaxed)),
+            referenced: std::sync::atomic::AtomicBool::new(true),
         });
-        self.cells.insert(*manifest_hash, cell);
+        {
+            let mut budget = self.budget.lock().unwrap();
+            budget.reserved = budget.reserved.saturating_sub(total as u64);
+            // Defensive: singleflight makes a duplicate insert impossible for
+            // one hash, but if one ever happened the accounting must not
+            // count the old mapping twice.
+            if let Some(prev) = self.cells.insert(*manifest_hash, cell) {
+                budget.del(manifest_hash, prev.size as u64);
+            }
+            budget.add(*manifest_hash, total as u64);
+        }
+        self.budget_cv.notify_all();
         Ok(mmap)
     }
 
-    /// Evict least-recently-used resident cells until `incoming` fits the
-    /// budget. Pure drops — no writeback is possible by construction.
-    fn make_room(&self, incoming: u64) {
-        while self.usage.load(Ordering::Relaxed) + incoming > self.capacity {
-            // Find the LRU victim without holding the iterator while
-            // removing (dashmap shard re-entrancy would deadlock).
-            let victim = self
-                .cells
-                .iter()
-                .reduce(|a, b| {
-                    if a.value().last_used.load(Ordering::Relaxed)
-                        <= b.value().last_used.load(Ordering::Relaxed)
-                    {
-                        a
+    /// Fail-closed signature policy:
+    ///   * signed -> must verify (tampering is a hard refusal),
+    ///   * key-but-no-signature -> malformed/hostile, never hydrated,
+    ///   * unsigned -> allowed unless the store requires signatures or an
+    ///     allowlist is configured,
+    ///   * configured allowlist -> the signer must be in it.
+    fn check_trust(&self, manifest: &crate::engine::Manifest, hash: &Digest) -> Result<(), CasError> {
+        let signed = match (&manifest.pubkey, &manifest.signature) {
+            (Some(_), Some(_)) => {
+                crypto::verify_manifest(manifest)?;
+                true
+            }
+            (None, None) => false,
+            // Half a signature is malformed or hostile, never "unsigned".
+            _ => {
+                return Err(CasError::Signature(format!(
+                    "manifest {} carries a public key without a signature (or the reverse)",
+                    crate::engine::hex(hash)
+                )))
+            }
+        };
+        if !signed && (self.enforce_signatures || !self.allowed_signers.is_empty()) {
+            return Err(CasError::Signature(format!(
+                "manifest {} is unsigned and this hot store requires a trusted signer",
+                crate::engine::hex(hash)
+            )));
+        }
+        if signed && !self.allowed_signers.is_empty() {
+            let pk = manifest.pubkey.expect("signed implies a key");
+            if !self.allowed_signers.contains(&pk) {
+                return Err(CasError::Signature(format!(
+                    "manifest {} is signed by untrusted key {}",
+                    crate::engine::hex(hash),
+                    crate::engine::hex(&pk)
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Atomically reserve `incoming` bytes, evicting clock victims until it
+    /// fits. On return the bytes are charged to `reserved`, so a second
+    /// hydration cannot slip past `capacity` in the window before the first
+    /// becomes resident.
+    fn reserve(&self, incoming: u64) {
+        let mut budget = self.budget.lock().unwrap();
+        loop {
+            if budget.usage + budget.reserved + incoming <= self.capacity {
+                budget.reserved += incoming;
+                return;
+            }
+            match budget.next_victim(&self.cells) {
+                Some(victim) => {
+                    if let Some((_, cell)) = self.cells.remove(&victim) {
+                        budget.del(&victim, cell.size as u64);
+                        self.evictions.fetch_add(1, Ordering::Relaxed);
+                        self.evicted_bytes
+                            .fetch_add(cell.size as u64, Ordering::Relaxed);
                     } else {
-                        b
+                        budget.del(&victim, 0);
                     }
-                })
-                .map(|e| *e.key());
-            match victim {
-                Some(k) => self.release(&k),
-                None => break, // nothing resident; caller decides
+                    continue;
+                }
+                None if incoming > self.capacity => {
+                    // A single cell larger than the whole budget can never
+                    // fit: hydrate it anyway, exactly as the old
+                    // `make_room` broke out of its loop, and keep the
+                    // accounting truthful.
+                    budget.reserved += incoming;
+                    return;
+                }
+                None => {
+                    // Nothing resident to evict, but the room is held by
+                    // hydrations that have not finished yet. Wait for one
+                    // to commit or fail rather than overshooting the
+                    // budget.
+                    budget = self.budget_cv.wait(budget).unwrap();
+                }
             }
         }
     }
@@ -409,6 +636,100 @@ mod tests {
         m.signature = None;
         let id = cold.put_manifest(&m).unwrap();
         assert!(matches!(hot.read_cell(&id), Err(CasError::Signature(_))));
+    }
+
+    /// Sprint 6.3: 16 threads acquiring overlapping uncached and evicting
+    /// cells must leave `usage == sum(resident cell sizes)` and
+    /// `usage <= capacity`. Before singleflight + atomic reservation, two
+    /// concurrent hydrations of one hash both charged the budget, and the
+    /// second insert leaked the first mapping's bytes permanently.
+    #[test]
+    fn concurrent_acquires_keep_accounting_exact() {
+        let (_d, cold, hot) = setup(6 * 1024 * 1024);
+        // Eight 1 MiB cells: more than the budget, so hydration must evict.
+        let ids: Vec<Digest> = (0..8u8)
+            .map(|i| {
+                let data = filler(1024 * 1024, 50 + i);
+                cold.put_buffer("cell", "1", &data, None)
+                    .unwrap()
+                    .identity_digest()
+            })
+            .collect();
+        assert_eq!(hot.stats().usage, 0);
+
+        std::thread::scope(|s| {
+            let mut handles = Vec::new();
+            for t in 0..16usize {
+                let hot = &hot;
+                let ids = ids.clone();
+                handles.push(s.spawn(move || {
+                    for round in 0..4usize {
+                        // Overlap: every thread walks the same id order.
+                        let id = ids[(t + round) % ids.len()];
+                        let map = hot.acquire(&id).unwrap();
+                        assert_eq!(map.len(), 1024 * 1024);
+                        std::hint::black_box(&map);
+                    }
+                }));
+            }
+            for h in handles {
+                h.join().unwrap();
+            }
+        });
+
+        let stats = hot.stats();
+        let resident: u64 = hot
+            .cells
+            .iter()
+            .map(|e| e.value().size as u64)
+            .sum();
+        assert_eq!(
+            stats.usage, resident,
+            "usage must be exactly the sum of resident cell sizes"
+        );
+        assert!(
+            stats.usage <= stats.capacity,
+            "usage {} exceeds capacity {} — concurrent hydrations overshot",
+            stats.usage,
+            stats.capacity
+        );
+        assert_eq!(stats.cells, 6, "6 MiB budget / 1 MiB cells, all faulted");
+    }
+
+    /// Sprint 6.3: a configured signer allowlist is mandatory trust — an
+    /// unsigned cell and a cell signed by another key are both refused.
+    #[test]
+    fn allowed_signers_are_the_only_trusted_builders() {
+        let dir = tempfile::tempdir().unwrap();
+        let cold = Arc::new(ChunkStore::open(dir.path().join("store")).unwrap());
+        let trusted = crypto::signing_key_from_seed(&[7u8; 32]);
+        let untrusted = crypto::signing_key_from_seed(&[8u8; 32]);
+        let hot = HotStore::new(cold.clone(), 64 * 1024 * 1024, dir.path().join("hot"), false)
+            .unwrap()
+            .with_allowed_signers(vec![trusted.verifying_key().to_bytes()]);
+
+        let data = filler(128 * 1024, 71);
+        let plain = cold.put_buffer("plain", "1", &data, None).unwrap();
+        let plain_id = cold.put_manifest(&plain).unwrap();
+        let err = hot.read_cell(&plain_id).unwrap_err();
+        assert!(
+            matches!(err, CasError::Signature(_)),
+            "unsigned must be refused when an allowlist exists: {err}"
+        );
+
+        let mut foreign = cold.put_buffer("foreign", "1", &data, None).unwrap();
+        crypto::sign_manifest(&mut foreign, &untrusted);
+        let foreign_id = cold.put_manifest(&foreign).unwrap();
+        let err = hot.read_cell(&foreign_id).unwrap_err();
+        assert!(
+            err.to_string().contains("untrusted key"),
+            "a foreign signer must name the refusal: {err}"
+        );
+
+        let mut mine = cold.put_buffer("mine", "1", &data, None).unwrap();
+        crypto::sign_manifest(&mut mine, &trusted);
+        let mine_id = cold.put_manifest(&mine).unwrap();
+        assert_eq!(hot.read_cell(&mine_id).unwrap(), data);
     }
 
     /// Task 1.4 acceptance: 2 GiB of *mapped* cell bytes against a 1 GiB
