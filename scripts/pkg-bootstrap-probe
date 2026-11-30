@@ -183,36 +183,55 @@ typedef __va_list_struct va_list[1];
 EOF
 cat >"$TCC_MUSL_CC" <<'EOF'
 #!/bin/sh
+compile=0
 src=""
 asm=""
+out=""
+prev=""
 for a in "$@"; do
     case "$a" in
+        -c) compile=1;;
         *.s|*.S) asm=$a;;
         *.c) src=$a;;
     esac
+    [ "$prev" = "-o" ] && out=$a
+    prev=$a
 done
+case "$out" in obj/*) ;; *) compile=0 ;; esac
+record() {
+    [ "$compile" -eq 1 ] && echo "$1" >>"$AVM_COUNT/used-$1"
+    return 0
+}
 if [ -n "$asm" ]; then
-    if "$AVM_TCC" "$@" 2>/dev/null; then echo tcc >>"$AVM_COUNT/used-tcc"; exit 0; fi
-    echo host >>"$AVM_COUNT/used-host"
+    if "$AVM_TCC" "$@" 2>/dev/null; then record tcc; exit 0; fi
+    record host
     exec "${AVM_HOSTCC:-cc}" "$@"
 fi
 case "$src" in
-    */src/complex/*|src/complex/*) exec "${AVM_HOSTCC:-cc}" "$@";;
+    */src/complex/*|src/complex/*) record host; exec "${AVM_HOSTCC:-cc}" "$@";;
 esac
 if [ -n "$src" ] && grep -qE 'va_(start|arg|copy|end)[^a-zA-Z_]' "$src"; then
+    record host
     exec "${AVM_HOSTCC:-cc}" "$@"
 fi
 if "$AVM_TCC" -include "$AVM_VA_H" "$@" 2>"$AVM_COUNT/tcc-last-error"; then
-    echo tcc >>"$AVM_COUNT/used-tcc"
+    record tcc
     exit 0
 fi
-echo host >>"$AVM_COUNT/used-host"
+record host
 exec "${AVM_HOSTCC:-cc}" "$@"
 EOF
 chmod +x "$TCC_MUSL_CC"
 rm -rf "$TCC_COUNT"; mkdir -p "$TCC_COUNT"
 export AVM_TCC="$STAGE1_TCC" AVM_VA_H="$TCC_VA_H" AVM_COUNT="$TCC_COUNT"
 export AVM_HOSTCC="${CC:-cc}"
+# GCC 16 links a static program against its `libatomic_asneeded` stub, which
+# lives outside the compiler's default search path once the environment is
+# scrubbed. Every static link below names that directory when it exists; GCC
+# 15 has no such marker and the variable stays empty.
+HOSTCC_LIB=""
+atomic=$("${CC:-cc}" -print-file-name=libatomic_asneeded.a 2>/dev/null || true)
+[ -f "$atomic" ] && HOSTCC_LIB=$(dirname "$atomic")
 
 if [ "$stage1_tool" -eq 0 ]; then
     stage_gap 2 "skipped" "stage 2 needs the stage-1 tcc, which was not built"
@@ -254,12 +273,15 @@ elif ( cd "$WORK" && tar xzf "$SOURCES/musl-1.2.5.tar.gz" ) >"$LOGS/s2-unpack.lo
             host_objects=$(wc -l <"$TCC_COUNT/used-host" 2>/dev/null || echo 0)
             stage_ok 2 "build musl ($tcc_objects objects by tcc, $host_objects by host cc: .s, complex, varargs, tcc-rejected)"
             if make install AR=ar RANLIB=ranlib >"$LOGS/s2-install.log" 2>&1 \
-               && make install-tools ALL_TOOLS=obj/musl-gcc >"$LOGS/s2-tools.log" 2>&1 \
+               && { rm -f obj/musl-gcc; \
+                    make install-tools ALL_TOOLS=obj/musl-gcc WRAPCC_GCC=gcc; } \
+                        >"$LOGS/s2-tools.log" 2>&1 \
                && make install-libs TOOL_LIBS=lib/musl-gcc.specs AR=ar RANLIB=ranlib >"$LOGS/s2-libs.log" 2>&1 \
                && [ -x "$MUSL_CC" ]
             then
                 printf 'int main(void){return 9;}\n' >"$WORK/s2-smoke.c"
-                if "$MUSL_CC" -static -o "$WORK/s2-smoke" "$WORK/s2-smoke.c" \
+                if "$MUSL_CC" -static ${HOSTCC_LIB:+-L$HOSTCC_LIB} \
+                        -o "$WORK/s2-smoke" "$WORK/s2-smoke.c" \
                         >"$LOGS/s2-smoke.log" 2>&1
                 then
                     "$WORK/s2-smoke"
@@ -313,7 +335,8 @@ elif ( cd "$WORK" && tar xjf "$SOURCES/busybox-1.36.1.tar.bz2" ) >"$LOGS/s3-unpa
         # musl-gcc's specs are -nostdlib, so -lc is not implicit; without
         # -static ld would take the host's glibc instead of this musl.
         if make -j"${JOBS:-4}" CC="$MUSL_CC -I$KERNEL_HEADERS" \
-                LDFLAGS=-static LDLIBS=-lc >"$LOGS/s3-make.log" 2>&1
+                LDFLAGS="-static${HOSTCC_LIB:+ -L$HOSTCC_LIB}" LDLIBS=-lc \
+                >"$LOGS/s3-make.log" 2>&1
         then
             if "$WORK/busybox-1.36.1/busybox" echo "busybox from stage 2" >"$LOGS/s3-run.log" 2>&1; then
                 stage_ok 3 "build busybox with musl-gcc, statically, and it runs"
@@ -336,8 +359,8 @@ if [ "$stage2_ok" -eq 0 ]; then
     stage_gap 4 "skipped" "stage 4 needs the stage-2 musl-gcc, which was not produced"
 elif ( cd "$WORK" && tar xzf "$SOURCES/hello-2.12.tar.gz" ) >"$LOGS/s4-unpack.log" 2>&1; then
     cd "$WORK/hello-2.12" || exit 1
-    if CC="$MUSL_CC" LDFLAGS=-static ./configure --prefix="$WORK/stage4" \
-            >"$LOGS/s4-configure.log" 2>&1
+    if CC="$MUSL_CC" LDFLAGS="-static${HOSTCC_LIB:+ -L$HOSTCC_LIB}" \
+            ./configure --prefix="$WORK/stage4" >"$LOGS/s4-configure.log" 2>&1
     then
         stage_ok 4 "configure hello (static: the link must use stage-2 musl, not host glibc)"
         if make -j"${JOBS:-4}" >"$LOGS/s4-make.log" 2>&1; then
