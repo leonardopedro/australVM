@@ -2195,13 +2195,15 @@ rejected). A real compile of a module whose constant is
 checker, the totality pass and the exporter, not only on hand-built AST.
 
 Still open in 9.2: the four-stage `tcc` → `musl` → `busybox` → `hello` build
-inside the hermetic runner. §9.12 records what was measured and what it
-takes; nothing above reports it as delivered.
+*inside the hermetic runner*. On the host it now runs end to end; §9.12
+records that measurement and what the pivot root would still need.
 
 ## §9.12 Task 9.2 — the four-stage bootstrap build, measured (2026-11-29)
 
-**It still does not run end to end, and the probe says where each stage stops.**
-The two original blockers have moved rather than vanished:
+**The chain now completes on the host; it still does not run inside the
+hermetic runner.** Measured 2026-11-30: stage 1 builds and runs tcc, stage 2
+builds musl with a hybrid compiler, and stages 3 and 4 build and run
+statically linked busybox and hello. Two findings changed the shape:
 
 1. **The executor now exists.** `avm-exec::builder` implements
    `builder_symbol = "stdenv.build"` — fetch each source by content address,
@@ -2219,21 +2221,42 @@ The two original blockers have moved rather than vanished:
    glibc-only and does not compile against musl headers) plus
    `--sysincludepaths`, `--libpaths` and `--crtprefix`, and stage 1 now reports
    `[ok] built tcc against the sysroot` and `[ok] tcc links a static program`.
-   Two limits remain, both measured:
-   - **The linked program does not run.** It exits 139 (SIGSEGV): tcc 0.9.27
-     emits no `PT_TLS` segment, and musl's static startup faults in
-     `__init_tp` without one. Linking is not executing.
-   - **Stage 2 stops in the assembler.** musl's `configure` runs
-     `$CC -nostdlib -shared` to detect the target and tcc crashes on that
-     link, so the probe names the target (`--target=$(uname -m)`) and says so.
-     `make` then stops at `src/fenv/x86_64/fenv.s:11: error: unknown opcode
-     'stmxcsr'` — tcc's assembler lacks that SSE form. A hybrid (host `as` for
-     musl's `.s` files, tcc for its C) is the next step; it is not pretended
-     to be part of the bootstrap.
-   Stages 3 and 4 report `[gap] skipped` with the missing prerequisite, so a
-   stopped stage is visible instead of silently absent.
+   The linked program *runs*, and the journal entry for why it did not before
+   is worth keeping because it was first read as a TLS failure: it exited 139
+   at a PLT stub, before `__init_tp` ran. The cause was tcc's static link, not
+   its missing `PT_TLS` segment: in `--config-musl` builds
+   `final_sections_reloc` skips `.got` relocation and `tcc_output_elf` only
+   calls `relocate_plt` when it emits a `.dynamic` section, so every PLT
+   slot stayed zero and the unadjusted rip-relative jump left the stub
+   pointing into the code it follows. `scripts/pkg-tcc-static-plt.patch`
+   (two hunks, applied by the probe before `configure`) restores both, after
+   which a static program runs — including one calling `printf` and reading
+   `errno`, which go through the thread pointer — and `readelf -l` still shows
+   **no** `PT_TLS` segment and no interpreter. The missing TLS segment is not
+   a blocker for a static musl program; musl's `static_init_tls` falls back to
+   `builtin_tls` and installs the thread pointer with `arch_prctl`.
+   Stage 2 no longer stops: see the next point.
+2. **Stage 2 builds musl with an explicit hybrid compiler.** musl's
+   `configure` still needs its target named (`$CC -nostdlib -shared` crashes
+   tcc), and `make` would still stop at
+   `src/fenv/x86_64/fenv.s:11: error: unknown opcode 'stmxcsr'`, so the probe
+   wraps tcc in a policy compiler: `.s`/`.S` go to the host assembler,
+   `src/complex/*` and units using `va_start`/`va_arg`/`va_copy`/`va_end` go
+   to the host `cc`, anything tcc rejects is retried with the host `cc`, and
+   everything else goes to tcc. One source patch is still needed
+   (`char __buf[static 15+3*sizeof(int)]` in `src/internal/syscall.h`, C99
+   syntax tcc does not parse). The measured split is printed, so "musl built
+   by tcc" is never claimed for work tcc did not do: **1193 objects by tcc,
+   84 by the host cc**. The resulting `musl-gcc` links and runs a static
+   program, which is what stage 2 reports.
+3. **Stages 3 and 4 build and run.** Both are linked `-static` (musl's
+   `musl-gcc` specs are `-nostdlib`, so otherwise `ld` would resolve against
+   host glibc), busybox is built with `LDLIBS=-lc` and the discovered kernel
+   headers on `-I`, and its `tc` applet is disabled because the available
+   kernel headers no longer carry the CBQ UAPI. busybox runs, and hello
+   prints `Hello, world!`; `readelf -l` shows no interpreter.
 
-What it takes, concretely (updated):
+What it takes, concretely (updated 2026-11-30):
 
 - ~~a sysroot with `crt1.o`, `crti.o`, `crtn.o`, `libc.a` and headers~~ —
   `scripts/pkg-bootstrap-sysroot`, measured above;
@@ -2247,8 +2270,12 @@ What it takes, concretely (updated):
 - `busybox`'s stage needs a `sh` and `tar` inside the root — the thing the
   stage itself produces — so the fourth stage's hermetic shape needs a
   decision about which stage supplies them;
-- a tcc that emits TLS and assembles musl's SSE `.s` files, or an explicit
-  hybrid: the two measured limits above are what stop stages 1 and 2.
+- ~~a tcc whose static link binds its PLT/GOT~~ — `scripts/pkg-tcc-static-plt.patch`,
+  measured above (and no `PT_TLS` segment is needed);
+- ~~a compiler that can assemble musl's SSE `.s` files and parse the rest of
+  its C~~ — the hybrid policy compiler described above, measured at 1193 tcc /
+  84 host objects; the honest next step is widening what tcc takes, not
+  hiding the split;
 
 The probe is reproducible (`scripts/pkg-bootstrap-probe [--work DIR]
 [--sysroot DIR]`). It attempts every stage in order, reports each as
@@ -2256,8 +2283,9 @@ The probe is reproducible (`scripts/pkg-bootstrap-probe [--work DIR]
 the sysroot are missing and 1 when any stage stopped, and is deliberately
 **not** wired into `verify-invariants`: it needs host toolchain tools and the
 cached tarballs, and its non-zero exit is today's expected finding, not a test
-failure. Its measurements above are from a run on 2026-11-29 (second
-measurement; the first recorded no sysroot and no executor).
+failure. Its measurements above are from a run on 2026-11-30 (third
+measurement; the first recorded no sysroot and no executor, the second a
+static link that did not run and a stage 2 that stopped at `stmxcsr`).
 
 ## §9.13 Task 9.2 — the `stdenv.build` executor (2026-11-29)
 

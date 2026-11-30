@@ -1,0 +1,37 @@
+tcc 0.9.27, built with --config-musl, cannot produce a static executable that
+runs: the musl configuration (the "gr" hunk in final_sections_reloc) skips
+relocating .got for every output, and tcc_output_elf only calls relocate_plt
+when it emitted a .dynamic section.  A static link therefore leaves each PLT
+slot's GOT entry zeroed and its rip-relative jump unadjusted, so the first call
+through a PLT stub -- crt1.o's call to __libc_start_main -- jumps through zero
+before any musl startup code runs.  Measured on the bootstrap probe: the linked
+program dies at the PLT stub with SIGSEGV and never reaches __init_tp, i.e. this
+is not tcc's missing PT_TLS segment (a static musl program linked this way runs
+fine once the patch is applied, still without a PT_TLS segment).
+
+Apply with `patch -p1` in the unpacked tcc-0.9.27 directory (see
+scripts/pkg-bootstrap-probe, stage 1).
+
+--- a/tccelf.c
++++ b/tccelf.c
+@@ -1833,7 +1833,7 @@
+     for(i = 1; i < s1->nb_sections; i++) {
+         s = s1->sections[i];
+ #if defined(TCC_TARGET_I386) || defined(TCC_MUSL)
+-        if (s->reloc && s != s1->got && (s->sh_flags & SHF_ALLOC)) //gr
++        if (s->reloc && (s != s1->got || s1->static_link) && (s->sh_flags & SHF_ALLOC)) //gr
+         /* On X86 gdb 7.3 works in any case but gdb 6.6 will crash if SHF_ALLOC
+         checking is removed */
+ #else
+@@ -2207,6 +2207,11 @@
+             }
+         }
+ 
++        /* a static executable has no dynamic loader to fill its PLT/GOT:
++           bind the PLT slots here, as tccrun does for -run. */
++        if (!dynamic && file_type == TCC_OUTPUT_EXE)
++            relocate_plt(s1);
++
+         /* if building executable or DLL, then relocate each section
+            except the GOT which is already relocated */
+         ret = final_sections_reloc(s1);
