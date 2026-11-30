@@ -1,0 +1,18 @@
+[package]
+name = "avm-adapter-rt"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# U10b — the pure adapter runtime the generated wrappers call. It carries no
+# Cranelift, Cedar, rustls or `unfer_*` dependency on purpose: a generated
+# adapter cdylib links this crate and nothing else, so it stays small and fast
+# to compile instead of pulling the whole bridge's dependency graph.
+[lib]
+name = "avm_adapter_rt"
+crate-type = ["rlib"]
+
+[dependencies]
+# `callbacks.rs` reads the calling thread id; libc is the only external dep,
+# and it is already in the bridge's lock.
+libc = "0.2"
