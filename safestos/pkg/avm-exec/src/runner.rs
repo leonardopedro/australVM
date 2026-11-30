@@ -560,7 +560,8 @@ root=$AVM_HERMETIC_ROOT
 stage=$AVM_HERMETIC_CWD
 program=$AVM_HERMETIC_PROGRAM
 binds=$AVM_HERMETIC_BINDS
-unset AVM_HERMETIC_ROOT AVM_HERMETIC_CWD AVM_HERMETIC_PROGRAM AVM_HERMETIC_BINDS
+chdir=${AVM_HERMETIC_CHDIR:-}
+unset AVM_HERMETIC_ROOT AVM_HERMETIC_CWD AVM_HERMETIC_PROGRAM AVM_HERMETIC_BINDS AVM_HERMETIC_CHDIR
 umount_bin=$(ls -d /nix/store/*-util-linux-*/bin/umount 2>/dev/null | head -n 1)
 [ -n "$umount_bin" ] || { echo "hermetic: no util-linux umount in /nix/store" >&2; exit 3; }
 mkdir -p "$root"
@@ -594,7 +595,7 @@ $binds
 EOF
 pivot_root "$root" "$root/oldroot"
 "$umount_bin" -l /oldroot
-cd "$stage"
+cd "${chdir:-$stage}"
 # The prelude itself needs the host's PATH (mount, umount, mkdir); a build's
 # toolchain PATH is only for the child, so it is applied here, after the
 # pivot, instead of replacing the PATH the prelude ran with.

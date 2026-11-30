@@ -2382,8 +2382,9 @@ completes there. It is the executor from §9.13 plus three rules:
    receives the manifest digest its dependency just stored, ahead of its own
    `sources`, so the dependency's output tree is unpacked into the build tree
    (`AVM_<NAME>_OUT` also names the bound output directory, because musl's
-   `musl-gcc` bakes its prefix into the generated specs and cannot be
-   relocated). The order is `Plan::resolve`, so `--target hello` builds
+   `musl-gcc` bakes its prefix into the generated specs: the tree is not
+   relocated into the dependent, it is bound at the path it was built with).
+   The order is `Plan::resolve`, so `--target hello` builds
    `bootstrap_seed` → `musl` → `busybox` → `hello`.
 2. **The first dependency output with `bin/sh` and `bin/tar` becomes the
    stage's userland.** That is the answer to which stage supplies them:
@@ -2405,10 +2406,12 @@ completes there. It is the executor from §9.13 plus three rules:
    `drv_hash`. `build-chain` asks
    `BuildStore::find_output` before running the script and, on a hit,
    materializes the stored archive and reports `"cached": true`. The build
-   directory is part of the hash because `musl-gcc` writes its own prefix
-   into `musl-gcc.specs`: an output built at another path is not the same
-   output, so stages build in a stable `--work`-relative directory rather
-   than a fresh tempdir, and a cached tree is hydrated at that same path.
+   directory stays part of the hash, so a stage's cache entry belongs to the
+   root it was built at and moving `--work` rebuilds instead of hydrating
+   another root's manifest; the rebuilt tree no longer depends on the path
+   (the work-root paragraph below), so it has the same `tree_digest`.
+   Stages build in a stable `--work`-relative directory rather than a fresh
+   tempdir, and a cached tree is hydrated at that same path.
    Editing a stage script, changing `--env`, re-ingesting a source or moving
    `--work` changes the hash and rebuilds.
    The support files are in it because the script text is not the stage's
@@ -2449,10 +2452,9 @@ prints the wall clock kconfig writes into `include/autoconf.h`
 inputs had different `tree_digest`s and a re-published cell got a new address
 every time. Its own `KCONFIG_NOTIMESTAMP` switch leaves the timestamp out, so
 the banner is `BusyBox v1.36.1` and two builds at different `--work` roots
-produce the same `tree_digest`. The other three stages already produced the
-same tree digest across the rebuild; the *manifest* digest (`stored_digest`)
-still changes whenever `drv_hash` does, because a stored output records the
-hash that produced it — that is the lookup key, not the output's address.
+produce the same `tree_digest`. The *manifest* digest (`stored_digest`) still
+changes whenever `drv_hash` does, because a stored output records the hash
+that produced it — that is the lookup key, not the output's address.
 
 That second root is also where a relative `--work` failed: `--work
 target/avm-build-chain-b` reached `mount` as `<tmpdir>target/avm-build-chain-b`
@@ -2474,23 +2476,40 @@ both from the store, edits the dependent's script, and asserts the dependency
 stays cached while the edited stage rebuilds. A host without the pivot tier
 records the degradation instead of asserting it away. `cargo test -p avm-cli`
 **38 passed** (2026-11-30; the new one is
-`build_chain_rebuilds_when_a_stage_support_file_changes`).
+`build_chain_rebuilds_when_a_stage_support_file_changes`), and
+`cargo test -p avm-exec` **31 passed** (the new one is
+`a_hermetic_build_is_addressed_independently_of_its_work_root`: two builds
+with the same inputs at two roots write `$out` and `$PWD` into the tree and
+must have the same address).
 
 | stage | stored output | tree digest | sh / tar |
 |---|---|---|---|
-| `bootstrap_seed` (tcc) | `cdf85781…93e29b` | `1dad5fc2…98439df` | host / host |
-| `musl` | `19986129…93cf01` | `c1127963…a9098efc` | host / host |
-| `busybox` | `94a0466d…4242b48a` | `c383ab38…ebc492c2` | host / host |
-| `hello` | `40c6129b…e6414696ea` | `31b28447…c46f3d6` | busybox / busybox |
+| `bootstrap_seed` (tcc) | `a3b43e4c…f9f385` | `e56996e7…73894a5` | host / host |
+| `musl` | `90f685dc…60f880` | `58b407af…707df8` | host / host |
+| `busybox` | `978594ad…d3675b` | `c383ab38…ebc492c2` | host / host |
+| `hello` | `ece0f4b3…9f25ea` | `f05a2d87…694f351e` | busybox / busybox |
 
-The stored digests moved when the support files entered the input hash (a
-stored output records the `drv_hash` that produced it), while all four tree
-digests stayed the same across a rebuild at the *same* `--work` root. At a
-second root only busybox reproduces: its output embeds neither a path nor a
-clock, whereas tcc, musl and hello name their build or `musl-gcc` prefix in
-generated files — which is why the work directory is part of the hash, and
-why “different path” is a different derivation rather than a different
-spelling of the same one.
+All four tree digests are the same at every `--work` root, not just across a
+rebuild at the same one. tcc, musl and hello had named their build or
+`musl-gcc` prefix in generated files (`tcc` embeds `$out/lib/tcc`,
+`musl-gcc.specs` names `$out/include` and `$out/lib`, hello embeds
+`$out/share/locale`), so the path leaked into the tree address. A hermetic
+build now binds the whole chain work tree at a fixed guest root
+(`builder::HERMETIC_WORK_ROOT`, `/avm/work`) in addition to its host path, and
+every path the child sees under it — `$out`, `$PWD`, `HOME`/`TMPDIR`, a
+dependency's `AVM_<NAME>_OUT`, the toolchain `PATH`, and the `tar` arguments
+`unpack`/`materialize` pass — is expressed at that root. The generated files
+therefore name `/avm/work/...` at any caller path, and no host work path
+appears in an output (checked with `grep -r` over the text files and
+`strings` on the binaries). The manifest key still includes the directory, so
+the second root rebuilds rather than reuses the first root's manifest; the
+rebuild is byte-identical, which is the property the table records.
+
+Measured 2026-11-30 at `--work target/avm-build-chain-c` and again at
+`target/avm-build-chain-d`: the four `tree_digest`s in the table above are
+identical at both roots, and a re-run at the first root hydrates all four (`cached: true`)
+and reports the same digests. The `stored_digest` column is the first root's,
+and moves with `--work` because the directory is in `drv_hash`.
 
 Stage 2's split is counted strictly by **object**: a `-c` invocation whose
 `-o` target is under `obj/`. A link, or a configure probe that writes its

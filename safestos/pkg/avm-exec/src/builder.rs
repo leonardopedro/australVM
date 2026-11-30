@@ -24,10 +24,13 @@
 //! An archive whose entries kept their mtimes or their host uid would not be.
 //!
 //! A build runs hermetically when the runner is hermetic *and* the caller
-//! named a [`HostToolchain`]: the work tree (sources and `$out`), the sysroot
-//! and every tool-path directory are bound into the pivot root at their own
-//! paths, so `cc`/`make`/`as` from the host still run while `/usr`, `/bin`,
-//! `/etc` and the host `/tmp` are not in that root. A host toolchain whose
+//! named a [`HostToolchain`]: the sysroot and every tool-path directory are
+//! bound into the pivot root at their own paths, so `cc`/`make`/`as` from the
+//! host still run while `/usr`, `/bin`, `/etc` and the host `/tmp` are not in
+//! that root. The work tree is bound at [`HERMETIC_WORK_ROOT`] as well as at
+//! its host path, and the child's `$out`/`$PWD`/dependency prefixes name the
+//! fixed root: a build environment that names the caller's `--work` would make
+//! the tree address depend on where the build ran. A host toolchain whose
 //! runtime closure is in `/nix/store` needs no separate closure bind — the
 //! pivot root already carries the store read-only. Without a declared
 //! toolchain the build keeps the namespace tier, and the root it *would* have
@@ -249,11 +252,14 @@ impl BuildSpec {
     /// directory — that directory. It decides the build's
     /// output, so it is recorded as the output manifest's `drv_hash` and a
     /// later caller can look the output up with [`BuildStore::find_output`]
-    /// instead of running the script again. The path is part of it because a
-    /// tool may write it into generated files (musl-gcc names its own prefix
-    /// in `musl-gcc.specs`), so the same inputs at another path are a
-    /// different output. Host tools outside the spec (the compiler on `PATH`)
-    /// are not part of it, which is the same boundary the store's address has.
+    /// instead of running the script again. The directory stays in the key so
+    /// a stage's cache entry belongs to the root it was built at: moving
+    /// `--work` rebuilds rather than hydrating another root's tree. The output
+    /// bytes no longer depend on it, because a hermetic build names every path
+    /// under the work tree at [`HERMETIC_WORK_ROOT`] — two roots are different
+    /// manifest keys with the same `tree_digest`. Host tools outside the spec
+    /// (the compiler on `PATH`) are not part of it, which is the same boundary
+    /// the store's address has.
     pub fn derivation_hash(&self) -> String {
         self.derivation_hash_for(None)
     }
@@ -378,6 +384,17 @@ impl BuildOutcome {
         self.status.success()
     }
 }
+
+/// The fixed path a hermetic build's work tree is bound at.
+///
+/// A stage's output records its own prefix (`tcc` embeds `$out/lib`, `musl-gcc`
+/// writes `$out/include` into `musl-gcc.specs`, `hello` names `$out/share`),
+/// so a build directory taken from the caller would make the tree address
+/// depend on where `--work` happened to be. Inside a hermetic root the whole
+/// work tree is therefore mounted here and every path the child sees under it
+/// is expressed relative to this root; the host directory is an implementation
+/// detail, so two `--work` roots produce the same output bytes.
+pub const HERMETIC_WORK_ROOT: &str = "/avm/work";
 
 /// The host toolchain a hermetic build may see: the sysroot to bind at its own
 /// path, the directories that go on the child's `PATH`, and explicit
@@ -569,6 +586,23 @@ impl<'a> Builder<'a> {
                 env.push(("PATH".to_string(), toolchain.path_value()));
             }
         }
+        if self.relocates() {
+            // The child sees the work tree at [`HERMETIC_WORK_ROOT`]: a value
+            // that names a path in it (the `$out` prefix, a dependency's
+            // `AVM_<NAME>_OUT`, a colon-separated PATH) is rewritten so the
+            // generated files name the fixed root, not the caller's `--work`.
+            for (_, value) in env.iter_mut() {
+                *value = self.guest_env_value(value);
+            }
+            // The prelude starts in the host path it bound; move the shell to
+            // the relocated tree so `$PWD`, `pwd` and relative includes use it.
+            let guest_src = self.guest(&src).display().to_string();
+            env.push(("AVM_HERMETIC_CHDIR".to_string(), guest_src.clone()));
+            // The runner defaults these to the host cwd; a generated file that
+            // records them must record the same path at every `--work` root.
+            env.push(("HOME".to_string(), guest_src.clone()));
+            env.push(("TMPDIR".to_string(), guest_src));
+        }
         let output = self.runner.run_in_with(
             "Execute",
             self.runtime.sh(&src),
@@ -621,6 +655,11 @@ impl<'a> Builder<'a> {
         let archive_path = bind_root.join(format!(".materialize-{digest}.tar"));
         std::fs::write(&archive_path, &bytes)?;
         let binds = self.hermetic_binds(bind_root);
+        // `tar` runs inside the pivot root, where the work tree is bound at
+        // the fixed root; the archive and its destination are arguments, so
+        // they are relocated here rather than relying on the host paths.
+        let archive_arg = self.guest(&archive_path);
+        let dest_arg = self.guest(dest);
         let output = self.runner.run_in_with(
             "Execute",
             self.runtime.tar(bind_root),
@@ -628,9 +667,9 @@ impl<'a> Builder<'a> {
                 OsString::from("-x"),
                 OsString::from("-o"),
                 OsString::from("-f"),
-                archive_path.clone().into_os_string(),
+                archive_arg.into_os_string(),
                 OsString::from("-C"),
-                dest.as_os_str().to_os_string(),
+                dest_arg.into_os_string(),
             ],
             bind_root,
             &[],
@@ -647,8 +686,9 @@ impl<'a> Builder<'a> {
     }
 
     /// The binds a hermetic root needs for a build: the work tree at its own
-    /// path (read-write, so both the sources and `$out` are reachable), plus
-    /// the declared toolchain. Empty on the non-pivot path.
+    /// path (read-write, so both the sources and `$out` are reachable) and at
+    /// [`HERMETIC_WORK_ROOT`], plus the declared toolchain. Empty on the
+    /// non-pivot path.
     fn hermetic_binds(&self, work: &Path) -> Vec<(PathBuf, PathBuf)> {
         if !self.runner.hermetic_active() {
             return Vec::new();
@@ -657,7 +697,59 @@ impl<'a> Builder<'a> {
         if let Some(toolchain) = &self.toolchain {
             binds.extend(toolchain.binds());
         }
+        if self.relocates() {
+            // The whole chain work tree is mounted once at the guest root, so
+            // a dependency's output resolves at the prefix it was built with.
+            binds.push((self.work_root.clone(), PathBuf::from(HERMETIC_WORK_ROOT)));
+            // A toolchain path under the work tree (a dependency's `out`) is
+            // reached through the guest root; everything else keeps its own
+            // absolute path.
+            binds = binds
+                .into_iter()
+                .map(|(source, target)| (source, self.guest(&target)))
+                .collect();
+        }
         binds
+    }
+
+    /// Whether child-visible paths under the work tree are being relocated.
+    /// Only a hermetic run has a bind to relocate them through.
+    fn relocates(&self) -> bool {
+        self.runner.hermetic_active()
+    }
+
+    /// The path the child sees for `path`: a path under the chain work tree is
+    /// expressed at [`HERMETIC_WORK_ROOT`], and anything else (the sysroot,
+    /// the scripts directory, `/nix/store`) keeps its absolute path.
+    fn guest(&self, path: &Path) -> PathBuf {
+        if !self.relocates() {
+            return path.to_path_buf();
+        }
+        match path.strip_prefix(&self.work_root) {
+            Ok(rest) => Path::new(HERMETIC_WORK_ROOT).join(rest),
+            Err(_) => path.to_path_buf(),
+        }
+    }
+
+    /// An environment value with every path under the work tree relocated.
+    /// A single path and a colon-separated list (`PATH`) are both handled;
+    /// values that are not paths, or name a path outside the tree, are kept.
+    fn guest_env_value(&self, value: &str) -> String {
+        if !self.relocates() {
+            return value.to_string();
+        }
+        value
+            .split(':')
+            .map(|part| {
+                let path = Path::new(part);
+                if path.starts_with(&self.work_root) {
+                    self.guest(path).display().to_string()
+                } else {
+                    part.to_string()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(":")
     }
 
     fn unpack(
@@ -679,6 +771,10 @@ impl<'a> Builder<'a> {
         let path = inputs.join(format!("{index}.{extension}"));
         std::fs::write(&path, bytes)?;
         let binds = self.hermetic_binds(work);
+        // The archive and destination are arguments, so a relocating build
+        // passes the guest paths the child can reach, not the host ones.
+        let archive_arg = self.guest(&path);
+        let src_arg = self.guest(src);
         let output = self.runner.run_in_with(
             "Execute",
             self.runtime.tar(src),
@@ -691,9 +787,9 @@ impl<'a> Builder<'a> {
                 OsString::from("-x"),
                 OsString::from("-o"),
                 OsString::from("-f"),
-                path.clone().into_os_string(),
+                archive_arg.into_os_string(),
                 OsString::from("-C"),
-                src.as_os_str().to_os_string(),
+                src_arg.into_os_string(),
             ],
             work,
             &[],
@@ -1111,6 +1207,54 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(outcome.out_dir.join("probe")).unwrap(),
             "ok"
+        );
+    }
+
+    /// The work tree is bound at [`HERMETIC_WORK_ROOT`], so the paths a stage
+    /// writes into its output (its `$out` prefix, its `$PWD`) are the same at
+    /// every `--work` root. Two builds with identical inputs therefore have
+    /// identical tree addresses, not just identical file names.
+    #[test]
+    fn a_hermetic_build_is_addressed_independently_of_its_work_root() {
+        let sandbox = Sandbox::new(
+            serde_json::json!([]),
+            "permit(principal, action, resource);",
+        )
+        .unwrap();
+        let runner = Runner::new(sandbox).hermetic(true);
+        if !runner.hermetic_active() {
+            eprintln!(
+                "host grants no pivot tier ({:?}); work-root independence not demonstrated here",
+                runner.isolation()
+            );
+            return;
+        }
+        let store = store_with("src-1", tar_of(&[("hello.txt", b"hi")]));
+        let script = "printf '%s\\n' \"$out\" > \"$out/out-path\"\n\
+                      printf '%s\\n' \"$PWD\" > \"$out/pwd\"\n";
+        let one = tempfile::tempdir().unwrap();
+        let two = tempfile::tempdir().unwrap();
+        // The chain builds each stage in `stages/<name>`, which is the part of
+        // the path that is the same at every root (a fresh tempdir name is
+        // not, and would make the guest path differ by construction).
+        let first = Builder::new(&runner, &store, one.path().to_path_buf())
+            .with_work_dir(one.path().join("stages/demo"))
+            .build(&build_spec(script))
+            .expect("build");
+        let second = Builder::new(&runner, &store, two.path().to_path_buf())
+            .with_work_dir(two.path().join("stages/demo"))
+            .build(&build_spec(script))
+            .expect("build");
+        assert!(first.succeeded(), "stderr={}", first.stderr);
+        assert!(second.succeeded(), "stderr={}", second.stderr);
+        assert_eq!(
+            first.tree_digest, second.tree_digest,
+            "the work root reached the output bytes"
+        );
+        let out_path = std::fs::read_to_string(first.out_dir.join("out-path")).unwrap();
+        assert!(
+            out_path.trim().starts_with(HERMETIC_WORK_ROOT),
+            "`$out` was not relocated: {out_path}"
         );
     }
 
