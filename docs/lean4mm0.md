@@ -6971,10 +6971,19 @@ to it: `build` (parsing the 251 MB `.mm1` beside the 243 MB `.mm0`) settles at *
 ends at **5.8 GB** with **2,727,667** metavariables against `extend`'s 132,244, and the resolve pass
 was at **24 GB after 9.5 minutes** with no artifact. It was stopped there rather than let it reach
 the 30 GB the machine has: what is affordable at 47,000 rule applications is not affordable at
-2.7 million arguments, and no artifact means no verdict. That is the case the DAG memo does not
-cover — it removes *copies* of a shared statement, not the statements themselves — so 4d needs the
-plan to resolve a statement when it is used instead of holding one per rule, trading its memory for
-a second resolution pass.
+2.7 million arguments, and no artifact means no verdict.
+
+The obvious next step — stop keeping a statement per rule and rebuild each one when the stream uses
+it — was implemented (`Resolver`: `args`, `derived` and `want` resolved on demand, memo dropped on
+return, nothing held across a descent) and then taken back out, because it was measured and it lost:
+`CtxOkP.extend` went from 6:35 to **at least 19 minutes with the same 1.12 GB peak**. The plan's
+retained statements were never what that row spent its memory on, and resolving each node's
+statement again in the layout, the counting pass, the stream and once more for a `Conv` costs about
+three times the wall clock. `renameCore` was not run under it for that reason: a version that is 3×
+slower on the row that already works cannot be how a 20× row gets its first artifact. So the next
+measurement to make is where `renameCore`'s 18 GB above unification actually goes — the substitution
+(2,727,667 metavariables), the retained statements, or the emitted stream — before choosing between
+freeing metavariables once a subproof is done and emitting bottom-up.
 
 `--chunk-store-bytes=N` is now wired into `scripts/lean-proof-scan`: it compiles the row with
 `mmb_emit.py --artifact … --chunk-store-bytes N` instead of `mm0-rs compile`, bounds the emitter on
