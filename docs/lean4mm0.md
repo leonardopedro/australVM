@@ -6967,7 +6967,7 @@ single rule application's own arguments and conclusion are one statement and can
 the default limit of 1,000 — a statement nests as deep as the proof that builds it — so the CLI now
 runs at 400,000 (from CPython 3.11 a Python-to-Python call no longer consumes C stack, so this is a
 depth budget). Past the parse, the row is twenty times `CtxOkP.extend` and the plan does not scale
-to it: `build` (parsing the 251 MB `.mm1` beside the 243 MB `.mm0`) settles at **4.6 GB**, unification
+to it: `build` (parsing the 251 MB `.mm1` beside the 243 MB `.mm0`) settles at **5.0 GB**, unification
 ends at **5.8 GB** with **2,727,667** metavariables against `extend`'s 132,244, and the resolve pass
 was at **24 GB after 9.5 minutes** with no artifact. It was stopped there rather than let it reach
 the 30 GB the machine has: what is affordable at 47,000 rule applications is not affordable at
@@ -6980,10 +6980,17 @@ return, nothing held across a descent) and then taken back out, because it was m
 retained statements were never what that row spent its memory on, and resolving each node's
 statement again in the layout, the counting pass, the stream and once more for a `Conv` costs about
 three times the wall clock. `renameCore` was not run under it for that reason: a version that is 3×
-slower on the row that already works cannot be how a 20× row gets its first artifact. So the next
-measurement to make is where `renameCore`'s 18 GB above unification actually goes — the substitution
-(2,727,667 metavariables), the retained statements, or the emitted stream — before choosing between
-freeing metavariables once a subproof is done and emitting bottom-up.
+slower on the row that already works cannot be how a 20× row gets its first artifact.
+
+Where that row's 18 GB above unification goes is now measured rather than guessed. `build` on the
+251 MB `.mm1` produces **770,595** rule applications at 5.0 GB; unification ends at 5.83 GB with
+2,727,667 metavariables; and the resolve pass then grows **21 MB per 1,000 rule applications**
+(≈21 KB each) — 6.56 GB at 5,000 and 9.76 GB at 155,000 of the 770,595. Extrapolated, that pass
+alone needs ≈22 GB and the run ≈28 GB, which is what the 24 GB at 9.5 minutes was on its way to. So
+here the plan's retained statements *are* the wall, at 770,595 × 21 KB, even though on `extend`
+streaming them away changed nothing measurable. The middle ground — retain a statement only while
+the layout or the stream is using it, and hold none across a descent — is the next thing to try,
+now that the price of the fully on-demand version (3× wall clock) is a number instead of a worry.
 
 `--chunk-store-bytes=N` is now wired into `scripts/lean-proof-scan`: it compiles the row with
 `mmb_emit.py --artifact … --chunk-store-bytes N` instead of `mm0-rs compile`, bounds the emitter on
