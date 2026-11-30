@@ -2397,7 +2397,13 @@ completes there. It is the executor from §9.13 plus three rules:
    `stdlib/pkg/Bootstrap.aum` gained the `hello → busybox` edge for exactly
    this reason, which moved `hello`'s Merkle id to `81ad6f11…9a495`.
 3. **The report names the supplier per stage** (`"sh":"host"` or
-   `"busybox"`, `"hermetic":true`) instead of leaving the decision implicit.
+   `"busybox"`, `"hermetic":true`) instead of leaving the decision implicit,
+   and carries `"support_digest"` — the value the stage's `drv_hash` folded in
+   — so a `"cached": false` entry can be read against the support files it was
+   hashed with without re-running anything.
+   `build_chain_rebuilds_when_a_stage_support_file_changes` asserts the
+   reported digest is the one `stage_support_digest` computed and that it
+   changes when the helper does.
 4. **A stage already in the store is not rebuilt.** Each output manifest
    records the derivation's input hash — builder symbol, name, version,
    sources (a dependency's stored output is one), environment, stage script,

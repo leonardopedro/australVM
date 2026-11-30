@@ -2033,6 +2033,10 @@ fn cmd_build_chain(ctx: &Ctx, args: &[String]) -> Result<String, String> {
             "cached": outcome.cached(),
             "tree_digest": outcome.tree_digest(),
             "stored_digest": outcome.stored_digest(),
+            // The digest this stage's hash folded in, so a reader of the
+            // report can tell an unchanged input from a cache that was not
+            // consulted (the hashed value is what a mismatch is compared to).
+            "support_digest": spec.support_digest,
             "files": outcome.files(),
             "bytes": outcome.bytes(),
             "sh": runtime_supplier.clone().unwrap_or_else(|| "host".to_string()),
@@ -3473,22 +3477,38 @@ mod tests {
             serde_json::from_str::<serde_json::Value>(&json).unwrap()
         };
 
+        let support = stage_support_digest(&scripts).unwrap();
         let first = run();
         assert_eq!(first[0]["cached"], false);
+        assert_eq!(
+            first[0]["support_digest"], support,
+            "the report names the digest the stage's hash folded in"
+        );
         assert_eq!(
             std::fs::read_to_string(work.join("stages/alpha/out/helper")).unwrap(),
             "first\n"
         );
 
         // Unchanged inputs, including the support file, are a cache hit.
-        assert_eq!(run()[0]["cached"], true);
+        let second = run();
+        assert_eq!(second[0]["cached"], true);
+        assert_eq!(second[0]["support_digest"], support);
 
         write(&helper, b"second\n");
+        let changed = stage_support_digest(&scripts).unwrap();
+        assert_ne!(
+            changed, support,
+            "editing the helper must change the digest"
+        );
         let third = run();
         assert_eq!(
             third[0]["cached"],
             false,
             "editing a support file must invalidate the stage that calls it"
+        );
+        assert_eq!(
+            third[0]["support_digest"], changed,
+            "the miss reports the digest that replaced the cached one"
         );
         assert_eq!(
             std::fs::read_to_string(work.join("stages/alpha/out/helper")).unwrap(),
