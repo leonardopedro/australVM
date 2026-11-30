@@ -1,57 +1,37 @@
-# rust_kv — capability demo status
+# rust_kv — a real capability workflow (U22)
 
-`examples/modules/rust_kv` is the cap-std capability fixture named in
-`docs/UMBRELLA_PRODUCTION_REVIEW.md` (UR01). It currently contains a manifest,
-granted data and this status demo. It has **no Rust implementation**, so it has
-no capability execution to demonstrate.
-
-## What `run_demo.sh` reports
-
-`./run_demo.sh` checks the manifest declarations (`name`, `archetype`, `entry`,
-`fs` grant) and then reports the capability stage as `UNSUPPORTED`, naming the
-path that remains uncovered:
+`run_demo.sh` drives `RustKv.aum` through `umbrella --project`. The module reads
+`data/store.jsonl` under a granted read root, hands those bytes to an ordinary
+Rust library (`kvlib.rs`: an owned `Vec<u64>`, an inherent method and a `Drop`),
+renders a `count=<n> total=<t>` summary into a caller buffer and writes it under
+a granted create/write root. It also attempts `../outside/sentinel.txt`; a
+non-negative answer means the grant was bypassed and the module fails instead of
+writing.
 
 ```
-UNSUPPORTED: capability execution is not implemented
-   uncovered path: examples/modules/rust_kv has no Rust cdylib, so no
-   read of data/store.jsonl, no RESOLVE_BENEATH traversal refusal and no
-   hot-swap grant decision was performed.
+./run_demo.sh
+granted: read data/store.jsonl through the granted root and wrote out/summary.txt matching the reference
+perturbation: changed input produced the changed reference summary
+denied: without the rs_cap_write grant the run is refused and writes nothing
+rust_kv workflow: granted read/write matched the oracle, traversal refused, perturbation tracked, ungranted call denied
 ```
 
-It exits **3** (not implemented). It never prints `PASS` or `ALL TESTS PASSED`
-while that stage is uncovered, and it does not build anything: the previous
-script's optional `modhost` build was not evidence of a capability operation and
-has been removed rather than kept as a stand-in.
+The oracle is `reference.rs`, a separate program compiled by `rustc` on every
+run; it shares no code with `kvlib.rs`. The staged instance is a scratch copy,
+so the committed `data/store.jsonl` is never modified.
 
-The previously printed transcript is kept in
-`fixtures/printed_success.txt`. It is not a success path: `HAR02` requires the
-guard to reject it.
+The project document is the authority: its `grants` gate the calls (including
+the generated `<symbol>__adapter` names, because mediated calls invoke those),
+and its `capabilities` block roots `data/` read-only and `out/` create+write.
+The ungranted case rewrites only the grant list, so it measures the gate rather
+than a different manifest.
 
-## Existing tests this demo references
+`RUST_KV_MARKER`, when set, is written only after every check above passes.
+`scripts/test-umbrella --case HAR02` uses that marker: the case requires exit 0,
+the measured lines, the marker, and that an `echo PASS` mutant produces neither
+the work nor the marker. The old printed transcript stays in
+`fixtures/printed_success.txt` so the success-claim oracle still has a fixture
+it must reject.
 
-These are real unit tests, and the demo does not run them, so they are not
-presented as demo execution:
-
-- `safestos/cranelift/tests/capstd_tests.rs` — `CapFs` reads and the
-  `RESOLVE_BENEATH` traversal refusal, with the `capstd` feature enabled
-  (`cargo test --features test-stubs,capstd --test capstd_tests`).
-- the umbrella manifest swap-grant set comparison (it compares grants; it does
-  not enforce IO).
-
-## The guard
-
-`scripts/test-umbrella --case HAR02` is the acceptance case:
-
-1. the real demo must exit nonzero, make no success claim, and name the
-   uncovered capability path;
-2. the printed-success fixture must be rejected by the same oracle;
-3. a mutated copy of the script whose uncovered-stage function is replaced by
-   `echo "PASS: capability execution"` must be caught — if the mutation stops
-   producing a success claim the guard itself fails, so it cannot pass vacuously.
-
-## What replaces this
-
-U22 supplies the real pipeline: a compiled module that reads `data/store.jsonl`
-through cap-std, refuses `../../etc/passwd`, and rejects a hot-swap that
-escalates the `fs`/`net` grant sets. That is what will make a success result
-mean something; adding a fake Rust implementation here would not.
+Exit codes: 0 all checks hold, 1 a check failed, 2 a required tool is absent.
+`KEEP=1` retains the scratch directory and prints its path.

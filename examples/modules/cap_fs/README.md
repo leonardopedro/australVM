@@ -66,20 +66,35 @@ That binary builds the grant itself and compares a granted read to a direct
 `CAP_ERR_REFUSED`, and checks the outside sentinel is unchanged. It covers the
 capability boundary without the module runtime.
 
+## The `--project` path (`run_project.sh`)
+
+The same module runs through the production driver:
+
+```
+./run_project.sh
+fs: --project read data/records.txt and wrote out/result.txt through the granted roots
+denied: without the rs_cap_write grant the --project run is refused and writes nothing
+net: --project dialed the granted loopback endpoint and read PONG
+net denied: with no network block the dial returns a refusal and the listener accepts 0 connections
+cap_fs project: fs workflow, ProviderSet admission, grant denial and loopback dial all measured
+```
+
+Here one project document is the whole policy source: its `grants` gate the
+calls (a project run builds its auth engine from them), its `capabilities`
+block supplies the roots and the network policy, and its `trusted` block pins
+the provider library. `NetProbe.aum` performs the capability-aware loopback
+dial (`rs_cap_net_*`); the denied case runs the same module with no network
+block and requires the listener to accept 0 connections. The port is fixed at
+39517 because an Austral entry takes no arguments; a busy port is a setup
+failure, never a skipped check.
+
 ## Remaining gaps
 
-- **The transform is a copy.** `CapFs.aum` could read and write bytes but not
-  alter them: the memory builtins that would reverse or rewrite a buffer
-  (`positiveOffset`/`load`/`store`) lower to an unresolved `__embed$2` in the
-  JIT, so they cannot be called from a compiled module yet. The copy is still
-  input-dependent (perturbation is measured), but it is not a transformation.
 - **No scoped callback.** U22's card also asks for a callback into the module
-  from the adapter; that path is U16's runtime, not wired into this example.
-- **No loopback network call.** U20 measures the network capability; this
-  example does not yet dial from the module.
-- **No umbrella project document.** This runs through `modhost` and a module
-  manifest. The umbrella's project-document path (`capabilities` in JSON) is
-  exercised separately by U19/U20 tests, not by this example.
-- `examples/modules/rust_kv` remains the unimplemented status demo guarded by
-  `scripts/test-umbrella --case HAR02`; this example does not replace or relax
-  that guard.
+  from the adapter; no module-facing callback ABI exists yet (the callback
+  machinery is adapter-rt's, exercised by the umbrella tests), so this example
+  does not pretend to measure one.
+- **Fixed loopback port.** See above: 39517 is compiled into `NetProbe.aum`.
+- `examples/modules/rust_kv` is now a real workflow of its own (`run_demo.sh`),
+  guarded by `scripts/test-umbrella --case HAR02`; it no longer reports
+  `UNSUPPORTED`, and the guard requires the marker only a completed run writes.

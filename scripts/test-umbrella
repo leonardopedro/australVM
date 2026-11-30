@@ -37,9 +37,37 @@ LANES = (
     "capability",
     "e2e",
     "robustness",
+    "mutation",
+    "nightly",
     "package",
     "isolated",
     "oracle",
+)
+
+# U24's test-matrix controls (docs/umbrella/TEST_MATRIX.md#required-negative-
+# controls). The driver owns the anchors; this file owns the lane membership.
+MUTATION_CONTROLS = (
+    "MUT01",
+    "MUT02",
+    "MUT03",
+    "MUT04",
+    "MUT05",
+    "MUT06",
+    "MUT07",
+    "MUT08",
+    "MUT09",
+    "MUT10",
+)
+
+# U24 item 2: Miri and AddressSanitizer are nightly-only. The specs live after
+# ADAPTER_RT_DIR below; the ids live here because REQUIRED_CASES is defined
+# before the paths are.
+NIGHTLY_CONTROLS = (
+    "MIRI_ADAPTER_RT",
+    "MIRI_UMBRELLA_FUZZ_FRAMES",
+    "ASAN_ADAPTER_RT",
+    "ASAN_UMBRELLA_LIB",
+    "ASAN_UMBRELLA_WORKER_IPC",
 )
 
 # Pinned required-case inventory: a lane may not quietly lose a case the plan
@@ -56,18 +84,105 @@ REQUIRED_CASES = {
         "SUITE_ADAPTERS",
         "SUITE_UMBRELLA_CLI",
         "SUITE_UMBRELLA_ENTRY",
+        "SUITE_UMBRELLA_DRIVER",
         "SUITE_UMBRELLA_CARGO",
         "SUITE_SCALAR_ABI",
         "SUITE_UMBRELLA_INTERFACE",
         "SUITE_UMBRELLA_SCALARS",
+        "SUITE_UMBRELLA_BUFFER",
+        "SUITE_UMBRELLA_CACHE",
+        "SUITE_UMBRELLA_CALLBACKS",
+        "SUITE_UMBRELLA_CHECKED",
+        "SUITE_UMBRELLA_DIST_REQUEST",
+        "SUITE_UMBRELLA_DIST_TLS",
+        "SUITE_UMBRELLA_EITHER",
+        "SUITE_UMBRELLA_EITHER_ALLOC",
+        "SUITE_UMBRELLA_HANDLES",
+        "SUITE_UMBRELLA_LINKING",
+        "SUITE_UMBRELLA_POLICY",
+        "SUITE_UMBRELLA_TEXT",
+        "SUITE_UMBRELLA_ORDINARY_LIBRARY",
+        "SUITE_UMBRELLA_WORKER_IPC",
+        "SUITE_UMBRELLA_SUPERVISED",
+        "SUITE_UMBRELLA_STANDALONE",
         "SUITE_PROCESS",
     ),
     "capability": ("HAR02",),
+    # U24: the fixed-seed corpora. They are required in the lane so a corpus
+    # cannot quietly shrink or lose a seed without a red case.
+    "robustness": (
+        "SUITE_CPS_FUZZ",
+        "SUITE_UMBRELLA_FUZZ_FRAMES",
+        "SUITE_UMBRELLA_FUZZ_PROJECT",
+        "SUITE_UMBRELLA_FUZZ_CLI",
+        "SUITE_UMBRELLA_FUZZ_CARGO",
+        "SUITE_UMBRELLA_FUZZ_DESCRIPTORS",
+        "SUITE_ADAPTER_RT_FUZZ_STATUS",
+        "SUITE_ADAPTER_RT_FUZZ_HANDLE_WORDS",
+    ),
+    # U24 item 2: the toolchain runs Miri and AddressSanitizer require. Every
+    # case is required, so a missing nightly is an explained gap and `--strict`
+    # makes it red. The cases pin their test counts; the ASan half also proves
+    # the sanitizer runtime started, so a plain build cannot pass as one.
+    "nightly": NIGHTLY_CONTROLS,
+    # U24: the ten required negative mutation controls, one case each. A
+    # control mutates the rule its detector exists for, requires that detector
+    # red and the suite's other tests green, then restores and re-hashes.
+    "mutation": MUTATION_CONTROLS,
 }
 
 DEMO_DIR = os.path.join(ROOT, "examples", "modules", "rust_kv")
 BRIDGE_DIR = os.path.join(ROOT, "safestos", "cranelift")
 RSCRATE_DIR = os.path.join(ROOT, "umbrella", "modules", "rscrate")
+# U10b extracted the scalar adapters (and their unit tests) out of the bridge;
+# the crate the suite runs is the one that now owns `adapters.rs`.
+ADAPTER_RT_DIR = os.path.join(ROOT, "safestos", "adapter-rt")
+
+# U24 item 2. `passed` is the count each toolchain run pinned when it was
+# measured (docs/umbrella/EXECUTION.md, 2026-11-30): Miri 39 on the adapter
+# runtime (its 35 unit tests plus the status and handle-word corpora, 2 + 2)
+# and 3 on the frame corpus; ASan 39 / 158 / 19. ASan needs a concrete
+# target, given at run time from `rustc +nightly -vV`'s host, because
+# `-Zsanitizer` refuses to infer one. `verbosity=1` is not decoration: it makes
+# the runtime announce itself, which is the positive control that the binary
+# really is instrumented. `handle_segv=0` is only for the worker suite, whose
+# null-dereference fixture is a deliberate SIGSEGV that ASan's handler would
+# otherwise turn into exit 1.
+NIGHTLY = {
+    "MIRI_ADAPTER_RT": {
+        "manifest": os.path.join(ADAPTER_RT_DIR, "Cargo.toml"),
+        "miri": True,
+        "args": [],
+        "passed": 39,
+    },
+    "MIRI_UMBRELLA_FUZZ_FRAMES": {
+        "manifest": os.path.join(ROOT, "umbrella", "Cargo.toml"),
+        "miri": True,
+        "args": ["--no-default-features", "--test", "fuzz_frames"],
+        "passed": 3,
+    },
+    "ASAN_ADAPTER_RT": {
+        "manifest": os.path.join(ADAPTER_RT_DIR, "Cargo.toml"),
+        "miri": False,
+        "args": [],
+        "passed": 39,
+        "asan_options": "detect_leaks=1:verbosity=1",
+    },
+    "ASAN_UMBRELLA_LIB": {
+        "manifest": os.path.join(ROOT, "umbrella", "Cargo.toml"),
+        "miri": False,
+        "args": ["--no-default-features", "--lib"],
+        "passed": 158,
+        "asan_options": "detect_leaks=1:verbosity=1",
+    },
+    "ASAN_UMBRELLA_WORKER_IPC": {
+        "manifest": os.path.join(ROOT, "umbrella", "Cargo.toml"),
+        "miri": False,
+        "args": ["--no-default-features", "--test", "worker_ipc"],
+        "passed": 19,
+        "asan_options": "detect_leaks=1:verbosity=1:handle_segv=0",
+    },
+}
 
 # The baseline suites U00 measured, wired in as cases so a regression cannot
 # disappear from the lane. The counts are the baseline's own `test result`
@@ -82,12 +197,12 @@ SUITES = {
         6,
         True,
     ),
-    # 4, not 5: `capstd_stub_returns_error` is `#[cfg(not(feature = "capstd"))]`,
-    # so the capstd-enabled run executes the other four.
+    # 6, not 7: `capstd_stub_returns_error` is `#[cfg(not(feature = "capstd"))]`,
+    # so the capstd-enabled run executes the other six (D09's two included).
     "SUITE_CAPSTD": (
         os.path.join(BRIDGE_DIR, "Cargo.toml"),
         ["--features", "test-stubs,capstd", "--test", "capstd_tests"],
-        4,
+        6,
         True,
     ),
     "SUITE_STATIC_SEAM": (
@@ -100,16 +215,82 @@ SUITES = {
     # U11 scalar codec: the versioned word encoding that decides how Int32,
     # Bool and Float64 travel. Pure Rust, no JIT.
     "SUITE_ADAPTERS": (
-        os.path.join(BRIDGE_DIR, "Cargo.toml"),
+        os.path.join(ADAPTER_RT_DIR, "Cargo.toml"),
         ["--lib", "adapters"],
         9,
         True,
     ),
+    # U24: the CPS header/IR corpus (four seeds × 300 generated modules).
+    # Release reuses the bridge artifacts the build lane already links.
+    "SUITE_CPS_FUZZ": (
+        os.path.join(BRIDGE_DIR, "Cargo.toml"),
+        ["--test", "cps_fuzz"],
+        3,
+        True,
+    ),
+    # U24: the worker IPC frame corpus (four seeds × 2000 generated frames).
+    # Pure decoder code; debug like the other umbrella suites.
+    "SUITE_UMBRELLA_FUZZ_FRAMES": (
+        os.path.join(ROOT, "umbrella", "Cargo.toml"),
+        ["--test", "fuzz_frames"],
+        3,
+        False,
+    ),
+    # U24: the project-document corpus (four seeds × 300 generated JSON
+    # documents, plus the accepting path and the strictness controls).
+    "SUITE_UMBRELLA_FUZZ_PROJECT": (
+        os.path.join(ROOT, "umbrella", "Cargo.toml"),
+        ["--test", "fuzz_project"],
+        3,
+        False,
+    ),
+    # U24: the CLI grammar corpus (four seeds × 400 generated argument
+    # vectors, plus UR12's three defects and every duplicate option).
+    "SUITE_UMBRELLA_FUZZ_CLI": (
+        os.path.join(ROOT, "umbrella", "Cargo.toml"),
+        ["--test", "fuzz_cli"],
+        3,
+        False,
+    ),
+    # U24: the Cargo JSON stream corpus (four seeds × 300 generated streams,
+    # plus the zero/several/failed-build controls).
+    "SUITE_UMBRELLA_FUZZ_CARGO": (
+        os.path.join(ROOT, "umbrella", "Cargo.toml"),
+        ["--test", "fuzz_cargo"],
+        2,
+        False,
+    ),
+    # U24: the descriptor text corpus (four seeds × 300 generated descriptors,
+    # plus whole-document and status-tag controls).
+    "SUITE_UMBRELLA_FUZZ_DESCRIPTORS": (
+        os.path.join(ROOT, "umbrella", "Cargo.toml"),
+        ["--test", "fuzz_descriptors"],
+        3,
+        False,
+    ),
+    # U24: the status-word corpus (four seeds × 1024 words, plus the i64 edge
+    # controls). It lives in the extracted adapter runtime, not the bridge.
+    "SUITE_ADAPTER_RT_FUZZ_STATUS": (
+        os.path.join(ADAPTER_RT_DIR, "Cargo.toml"),
+        ["--test", "fuzz_status"],
+        2,
+        False,
+    ),
+    # U24: the handle-word corpus (four seeds × 1000 pairs, plus the minted /
+    # foreign / stale / null controls). Same crate as the status corpus.
+    "SUITE_ADAPTER_RT_FUZZ_HANDLE_WORDS": (
+        os.path.join(ADAPTER_RT_DIR, "Cargo.toml"),
+        ["--test", "fuzz_handle_words"],
+        2,
+        False,
+    ),
     # U06's bounded child runner: deadline, process group, reaped children.
+    # 8 since U06b added the capture-limit flood case and the orphan-held-pipe
+    # case; both are the hardening that item exists for.
     "SUITE_PROCESS": (
         os.path.join(ROOT, "umbrella", "Cargo.toml"),
         ["--lib", "process::tests"],
-        6,
+        8,
         False,
     ),
     # U11's exported C surface for generated wrappers/non-Rust callers.
@@ -151,24 +332,178 @@ SUITES = {
     "SUITE_UMBRELLA_CLI": (
         os.path.join(ROOT, "umbrella", "Cargo.toml"),
         ["--test", "cli"],
-        6,
+        9,
         False,
     ),
     "SUITE_UMBRELLA_ENTRY": (
         os.path.join(ROOT, "umbrella", "Cargo.toml"),
         ["--test", "entry"],
-        4,
+        12,
         False,
     ),
     # U05 bullet 3: a real Cargo stream from the fixture workspace (proc-macro
     # `.so`, transitive `.rlib`, two cdylibs, custom target dir).
+    # U15/UR17: the driver's own unit tests. No `tests/` file can reach the
+    # private `run_entry`, so these two pin the sentinel/error distinction at
+    # the place the binary decides it: a panicked entry is an error, a real
+    # `i64::MIN` domain value is still a result.
+    "SUITE_UMBRELLA_DRIVER": (
+        os.path.join(ROOT, "umbrella", "Cargo.toml"),
+        ["--bin", "umbrella"],
+        2,
+        False,
+    ),
     "SUITE_UMBRELLA_CARGO": (
         os.path.join(ROOT, "umbrella", "Cargo.toml"),
         ["--test", "cargo_select"],
         5,
         False,
     ),
+    # U00b: every remaining `umbrella/tests/*.rs` suite, so no suite can vanish
+    # from the lane. Counts measured 2026-11-27 with `cargo test --offline
+    # --test <name>`; `distributed_tls` prints two `test result` lines (the
+    # filtered-out case and the run), so its pin is their sum.
+    "SUITE_UMBRELLA_BUFFER": (
+        os.path.join(ROOT, "umbrella", "Cargo.toml"),
+        ["--test", "buffer_roundtrip"],
+        4,
+        False,
+    ),
+    "SUITE_UMBRELLA_CACHE": (
+        os.path.join(ROOT, "umbrella", "Cargo.toml"),
+        ["--test", "cache"],
+        7,
+        False,
+    ),
+    "SUITE_UMBRELLA_CALLBACKS": (
+        os.path.join(ROOT, "umbrella", "Cargo.toml"),
+        ["--test", "callbacks_retained"],
+        3,
+        False,
+    ),
+    "SUITE_UMBRELLA_CHECKED": (
+        os.path.join(ROOT, "umbrella", "Cargo.toml"),
+        ["--test", "checked_adapters"],
+        3,
+        False,
+    ),
+    "SUITE_UMBRELLA_DIST_REQUEST": (
+        os.path.join(ROOT, "umbrella", "Cargo.toml"),
+        ["--test", "distributed_request"],
+        1,
+        False,
+    ),
+    "SUITE_UMBRELLA_DIST_TLS": (
+        os.path.join(ROOT, "umbrella", "Cargo.toml"),
+        ["--test", "distributed_tls"],
+        3,
+        False,
+    ),
+    "SUITE_UMBRELLA_EITHER": (
+        os.path.join(ROOT, "umbrella", "Cargo.toml"),
+        ["--test", "either_adapters"],
+        4,
+        False,
+    ),
+    "SUITE_UMBRELLA_EITHER_ALLOC": (
+        os.path.join(ROOT, "umbrella", "Cargo.toml"),
+        ["--test", "either_allocations"],
+        3,
+        False,
+    ),
+    "SUITE_UMBRELLA_HANDLES": (
+        os.path.join(ROOT, "umbrella", "Cargo.toml"),
+        ["--test", "handles"],
+        25,
+        False,
+    ),
+    "SUITE_UMBRELLA_LINKING": (
+        os.path.join(ROOT, "umbrella", "Cargo.toml"),
+        ["--test", "linking"],
+        1,
+        False,
+    ),
+    "SUITE_UMBRELLA_POLICY": (
+        os.path.join(ROOT, "umbrella", "Cargo.toml"),
+        ["--test", "policy"],
+        6,
+        False,
+    ),
+    "SUITE_UMBRELLA_TEXT": (
+        os.path.join(ROOT, "umbrella", "Cargo.toml"),
+        ["--test", "text_adapters"],
+        3,
+        False,
+    ),
+    # U21's ordinary-library demo: an inherent method, a real `Drop`, a concrete
+    # generic over `String`, an owned collection, a capability-aware read beside
+    # a labelled trusted-ambient read, and a loopback client, each through the
+    # generated scalar/buffer/text wrappers with a direct Rust oracle.
+    "SUITE_UMBRELLA_ORDINARY_LIBRARY": (
+        os.path.join(ROOT, "umbrella", "Cargo.toml"),
+        ["--test", "ordinary_library"],
+        1,
+        False,
+    ),
+    # U23: the worker binary over a real process boundary — reply, foreign
+    # instance refusal, oversized header refusal, a group-killed worker, the
+    # loaded generation's faults, adapter cdylib initializers, and exact-address
+    # export registration (decoy control included).
+    "SUITE_UMBRELLA_WORKER_IPC": (
+        os.path.join(ROOT, "umbrella", "Cargo.toml"),
+        ["--test", "worker_ipc"],
+        19,
+        False,
+    ),
+    # U23 driver wiring: the real `umbrella` binary runs a plain module's entry
+    # in the worker, an infinite loop is stopped by the deadline,
+    # `--deadline-ms` without `--supervised` is a usage error, a mediated call is
+    # mapped and gated in the worker (granted passes, ungranted is refused by the
+    # worker's own manifest), a project document runs there with its provider
+    # and capabilities installed in the worker, and capability verbs are
+    # exercised through that process (open/close, a write/read round trip with
+    # real path and data buffers, a declared root opened by index, a granted
+    # loopback dial with a real peer, a verified TLS round trip whose anchor is
+    # the document's, CA-signed peers it must refuse for a wrong name and for an
+    # expired leaf, a silent peer ended by the document's own read deadline, a
+    # write stopped by the document's cumulative quota, a path that leaves its
+    # root, a handle the module revoked itself, an operation the network
+    # capability does not provide, a path the module deleted read back as
+    # missing, a file the module renamed read back under its new name, and an
+    # address-space cap that fires both before
+    # and after generation entry; each has a control).
+    "SUITE_UMBRELLA_SUPERVISED": (
+        os.path.join(ROOT, "umbrella", "Cargo.toml"),
+        ["--test", "supervised"],
+        24,
+        False,
+    ),
+    # U00b's standalone profile: `--no-default-features` drops the bridge's
+    # `unfer-kernel` feature (umbrella's `default = ["full-bridge"]`), so the
+    # crate builds and tests without the sibling `../unfer` checkout. This is a
+    # reduced run and its evidence says so; it never stands in for the
+    # full-bridge suites above.
+    "SUITE_UMBRELLA_STANDALONE": (
+        os.path.join(ROOT, "umbrella", "Cargo.toml"),
+        ["--no-default-features", "--test", "policy"],
+        6,
+        False,
+    ),
 }
+
+# U24's corpora are pinned in their own lane, not `build`, so the build lane's
+# baseline stays the baseline suites and `--lane robustness` runs the corpora
+# without a full build lane.
+ROBUSTNESS_SUITES = (
+    "SUITE_CPS_FUZZ",
+    "SUITE_UMBRELLA_FUZZ_FRAMES",
+    "SUITE_UMBRELLA_FUZZ_PROJECT",
+    "SUITE_UMBRELLA_FUZZ_CLI",
+    "SUITE_UMBRELLA_FUZZ_CARGO",
+    "SUITE_UMBRELLA_FUZZ_DESCRIPTORS",
+    "SUITE_ADAPTER_RT_FUZZ_STATUS",
+    "SUITE_ADAPTER_RT_FUZZ_HANDLE_WORDS",
+)
 
 # `finished in <t>s` is cargo's per-target test runtime; the `Finished` line is
 # the build/link time. They are reported separately so a 500 s link is not
@@ -420,37 +755,55 @@ def _success_claims(text):
 
 def case_har02(ctx):
     demo = os.path.join(DEMO_DIR, "run_demo.sh")
+    marker = os.path.join(ctx.scratch, "rust_kv.marker")
+    env = dict(ctx.env)
+    env["RUST_KV_MARKER"] = marker
     rec = harness.run_capture(
-        ["bash", demo], timeout=ctx.timeout, env=ctx.env, cwd=DEMO_DIR
+        ["bash", demo], timeout=ctx.timeout, env=env, cwd=DEMO_DIR
     )
     if rec["timed_out"]:
         raise harness.CaseFailure("the rust_kv demo timed out")
     out = rec["stdout"] + rec["stderr"]
 
-    # 1. The current demo must not claim success, and must name what is missing.
-    if rec["returncode"] != 3:
+    # 1. The real workflow runs to completion. It reports the facts it measured,
+    #    not a PASS banner, and it no longer says anything is unsupported.
+    if rec["returncode"] != 0:
         raise harness.CaseFailure(
-            "an unimplemented demo must exit 3, got %s: %s"
+            "the rust_kv workflow must exit 0, got %s: %s"
             % (rec["returncode"], _trunc(out))
         )
     claims = _success_claims(out)
     if claims:
         raise harness.CaseFailure(
-            "demo claims success without a capability operation: %r" % (claims,)
+            "demo claims success (`PASS`) instead of reporting measured facts: %r"
+            % (claims,)
         )
-    for needle in ("UNSUPPORTED", "capability execution", "U22"):
+    if "UNSUPPORTED" in out:
+        raise harness.CaseFailure(
+            "the implemented demo still reports UNSUPPORTED: %s" % _trunc(out)
+        )
+    for needle in ("granted: read data/store.jsonl", "perturbation:", "denied:"):
         if needle not in out:
             raise harness.CaseFailure(
                 "demo does not report %r; output was: %s" % (needle, _trunc(out))
             )
-    if "references only" not in out or "not run them" not in out:
+
+    # 2. The marker is written only after every measured check, so a demo that
+    #    skipped the run cannot produce it even if it printed the same lines.
+    if not os.path.isfile(marker):
         raise harness.CaseFailure(
-            "existing unit tests are not marked as unexecuted references: %s"
-            % _trunc(out)
+            "the demo did not write RUST_KV_MARKER; the measured work is not "
+            "proven by its output: %s" % _trunc(out)
+        )
+    with open(marker, "r", encoding="utf-8") as handle:
+        marker_text = handle.read()
+    if "granted, perturbed, denied" not in marker_text:
+        raise harness.CaseFailure(
+            "the marker does not name the completed checks: %r" % marker_text
         )
 
-    # 2. The same oracle must reject the previously printed transcript, so the
-    # check above is not a comparison that cannot fail.
+    # 3. The same oracle must reject the old printed transcript, so "no PASS"
+    #    above is not a comparison that cannot fail.
     printed = os.path.join(DEMO_DIR, "fixtures", "printed_success.txt")
     with open(printed, "r", encoding="utf-8") as handle:
         printed_text = handle.read()
@@ -459,48 +812,53 @@ def case_har02(ctx):
             "oracle accepts the printed-success fixture (%s)" % printed
         )
 
-    # 3. Mutation guard: replace the uncovered stage with `echo PASS`. The demo
-    # must then claim success, and the oracle must catch that claim; a mutation
-    # that changes nothing (or does not apply) fails the case.
+    # 4. Mutation guard: a copy that prints PASS and exits before the workflow
+    #    must be rejected on both counts — the claim is caught, and the marker
+    #    the real run writes is absent.
     mutant_dir = os.path.join(ctx.scratch, "rust_kv-mutant")
     shutil.copytree(DEMO_DIR, mutant_dir)
     mutant = os.path.join(mutant_dir, "run_demo.sh")
     with open(mutant, "r", encoding="utf-8") as handle:
         source = handle.read()
-    body = re.compile(
-        r"uncovered_capability_execution\(\) \{.*?\n\}\n", re.DOTALL
-    )
-    mutated, applied = body.subn(
-        "uncovered_capability_execution() {\n"
-        '    say "PASS: capability execution"\n'
-        "    return 0\n"
-        "}\n",
+    mutant_marker = os.path.join(ctx.scratch, "rust_kv-mutant.marker")
+    mutated, applied = re.subn(
+        r"(?m)^set -euo pipefail$",
+        'set -euo pipefail\necho "PASS: capability execution"; exit 0',
         source,
+        count=1,
     )
     if applied != 1:
         raise harness.CaseFailure(
-            "mutation did not apply: expected exactly one "
-            "uncovered_capability_execution definition, substituted %d" % applied
+            "mutation did not apply: expected one `set -euo pipefail`, substituted %d"
+            % applied
         )
     with open(mutant, "w", encoding="utf-8") as handle:
         handle.write(mutated)
+    menv = dict(env)
+    menv["RUST_KV_MARKER"] = mutant_marker
     mrec = harness.run_capture(
-        ["bash", mutant], timeout=ctx.timeout, env=ctx.env, cwd=mutant_dir
+        ["bash", mutant], timeout=ctx.timeout, env=menv, cwd=mutant_dir
     )
     mout = mrec["stdout"] + mrec["stderr"]
     mclaims = _success_claims(mout)
     if not mclaims:
         raise harness.CaseFailure(
-            "mutating the uncovered stage to `echo PASS` produced no success "
-            "claim (exit %s), so the guard is not testing what it claims: %s"
+            "mutating the demo to `echo PASS` produced no success claim (exit %s), "
+            "so the guard is not testing what it claims: %s"
             % (mrec["returncode"], _trunc(mout))
+        )
+    if os.path.exists(mutant_marker):
+        raise harness.CaseFailure(
+            "the PASS-only mutant wrote the marker, so the marker does not "
+            "prove the workflow ran"
         )
     return {
         "demo_exit": rec["returncode"],
-        "uncovered_named": "capability execution",
+        "marker": marker_text.strip(),
         "printed_fixture_claims": _success_claims(printed_text),
         "mutant_exit": mrec["returncode"],
         "mutant_claims_rejected": mclaims,
+        "mutant_marker_absent": True,
     }
 
 
@@ -561,6 +919,11 @@ def _suite_case(ctx, case_id):
     return {
         "manifest": manifest,
         "argv": argv[1:],
+        # U00b: full vs reduced is recorded per case. A reduced case is an
+        # independent build of the standalone profile, not kernel coverage.
+        "bridge_features": (
+            "reduced" if "--no-default-features" in args else "full"
+        ),
         "result_lines": results,
         "passed": total,
         "profile": build.group(1) if build else None,
@@ -573,6 +936,179 @@ def _suite_case(ctx, case_id):
 def _suite_fn(case_id):
     def run(ctx):
         return _suite_case(ctx, case_id)
+
+    run.__name__ = "case_%s" % case_id.lower()
+    return run
+
+
+def _mutation_fn(control_id):
+    def run(ctx):
+        driver = os.path.join(ROOT, "scripts", "umbrella-mutation-controls")
+        rec = harness.run_capture(
+            [sys.executable, driver, "--case", control_id, "--json"],
+            timeout=ctx.timeout,
+            env=ctx.env,
+            cwd=ctx.repo_root,
+        )
+        events = _events(rec)
+        controls = [e for e in events if e.get("event") == "control"]
+        if len(controls) != 1:
+            raise harness.CaseFailure(
+                "expected exactly one control event, saw %d: %r"
+                % (len(controls), rec["stdout"][-2000:])
+            )
+        event = controls[0]
+        if event.get("status") == "gap":
+            raise harness.Gap(event.get("detail", "control unavailable"))
+        if event.get("status") != "pass":
+            raise harness.CaseFailure(
+                "%s did not hold: %s" % (control_id, event.get("detail"))
+            )
+        if rec["returncode"] != 0:
+            raise harness.CaseFailure(
+                "%s reported pass but the driver exited %s"
+                % (control_id, rec["returncode"])
+            )
+        return {"control": control_id, "row": event.get("row")}
+
+    run.__name__ = "case_%s" % control_id.lower()
+    return run
+
+
+# A sanitizer finding is never a pass, whatever the test counts say. The
+# positive control is narrower: the runtime must have announced itself, or a
+# clean-looking run could be an uninstrumented binary.
+ASAN_REPORTS = (
+    "ERROR: AddressSanitizer",
+    "SUMMARY: AddressSanitizer",
+    "LeakSanitizer: detected memory leaks",
+)
+
+
+def _nightly_host_triple(ctx, stages):
+    rec = harness.run_capture(
+        [stages["rustc"]["path"], "+nightly", "-vV"],
+        timeout=ctx.timeout,
+        env=ctx.env,
+        cwd=ctx.repo_root,
+    )
+    for line in rec["stdout"].splitlines():
+        if line.startswith("host: "):
+            return line[len("host: "):].strip()
+    raise harness.CaseFailure(
+        "`rustc +nightly -vV` printed no host triple: %s"
+        % _trunc(rec["stdout"] + rec["stderr"])
+    )
+
+
+def _nightly_case(ctx, case_id):
+    spec = NIGHTLY[case_id]
+    manifest = spec["manifest"]
+    if not os.path.isfile(manifest):
+        raise harness.CaseFailure("suite manifest is missing: %s" % manifest)
+    stages = {
+        e["stage"]: e for e in harness.probe_prerequisites(ctx.repo_root, ctx.env)
+    }
+    needed = ("cargo", "rustc", "linker")
+    missing = [s for s in needed if stages[s]["status"] != "ok"]
+    if missing:
+        raise harness.Gap(
+            "%s needs %s; missing: %s"
+            % (case_id, ", ".join(needed), ", ".join(missing))
+        )
+    cargo = stages["cargo"]["path"]
+    probe = harness.run_capture(
+        [cargo, "+nightly", "--version"],
+        timeout=ctx.timeout,
+        env=ctx.env,
+        cwd=ctx.repo_root,
+    )
+    if probe["timed_out"] or probe["returncode"] != 0:
+        raise harness.Gap(
+            "%s needs the nightly toolchain: %s; install it: rustup toolchain "
+            "install nightly --profile minimal --component miri"
+            % (case_id, _trunc(probe["stdout"] + probe["stderr"], 300))
+        )
+    env = dict(ctx.env)
+    argv = [cargo, "+nightly"]
+    if spec["miri"]:
+        miri = harness.run_capture(
+            [cargo, "+nightly", "miri", "--version"],
+            timeout=ctx.timeout,
+            env=ctx.env,
+            cwd=ctx.repo_root,
+        )
+        if miri["timed_out"] or miri["returncode"] != 0:
+            raise harness.Gap(
+                "%s needs the miri component: %s; install it: rustup component "
+                "add miri --toolchain nightly"
+                % (case_id, _trunc(miri["stdout"] + miri["stderr"], 300))
+            )
+        argv += ["miri", "test"]
+    else:
+        triple = _nightly_host_triple(ctx, stages)
+        argv += ["test", "--target", triple]
+        env["RUSTFLAGS"] = "-Zsanitizer=address"
+        env["ASAN_OPTIONS"] = spec["asan_options"]
+    jobs = os.environ.get("UMBRELLA_CARGO_JOBS", "2")
+    argv += ["-j", jobs, "--locked", "--offline", "--manifest-path", manifest]
+    argv += list(spec["args"])
+    rec = harness.run_capture(
+        argv, timeout=ctx.timeout, env=env, cwd=ctx.repo_root
+    )
+    out = rec["stdout"] + rec["stderr"]
+    if rec["timed_out"]:
+        raise harness.CaseFailure(
+            "%s exceeded its %ss timeout" % (case_id, ctx.timeout)
+        )
+    if rec["returncode"] != 0:
+        raise harness.CaseFailure(
+            "%s exited %s: %s" % (case_id, rec["returncode"], _trunc(out))
+        )
+    results = RESULT_LINE.findall(out)
+    if not results:
+        raise harness.CaseFailure(
+            "%s produced no cargo `test result` line: %s" % (case_id, _trunc(out))
+        )
+    bad = [r for r in results if r[0] != "ok" or r[2] != "0"]
+    if bad:
+        raise harness.CaseFailure("%s reports a failing result line: %r" % (case_id, bad))
+    total = sum(int(r[1]) for r in results)
+    if total != spec["passed"]:
+        raise harness.CaseFailure(
+            "%s ran %d tests, pinned %d: update the pin and "
+            "docs/umbrella/EXECUTION.md together"
+            % (case_id, total, spec["passed"])
+        )
+    if not spec["miri"]:
+        reports = [m for m in ASAN_REPORTS if m in out]
+        if reports:
+            raise harness.CaseFailure(
+                "%s produced a sanitizer report: %s"
+                % (case_id, ", ".join(reports))
+            )
+        if "AddressSanitizer" not in out:
+            raise harness.CaseFailure(
+                "%s passed without the AddressSanitizer runtime announcing "
+                "itself; the run is not evidence of an instrumented binary: %s"
+                % (case_id, _trunc(out, 1000))
+            )
+    test_seconds = round(sum(float(r[3]) for r in results), 3)
+    return {
+        "manifest": manifest,
+        "toolchain": "nightly",
+        "mode": "miri" if spec["miri"] else "asan",
+        "result_lines": results,
+        "passed": total,
+        "test_seconds": test_seconds,
+        "summary": "%s: %d passed in %.2fs"
+        % ("miri" if spec["miri"] else "asan", total, test_seconds),
+    }
+
+
+def _nightly_fn(case_id):
+    def run(ctx):
+        return _nightly_case(ctx, case_id)
 
     run.__name__ = "case_%s" % case_id.lower()
     return run
@@ -634,7 +1170,7 @@ CASES = [
         "lane": "capability",
         "required": True,
         "fixture": False,
-        "what": "an unimplemented capability demo cannot print PASS; the printed-success fixture and an `echo PASS` mutation are rejected",
+        "what": "the rust_kv workflow performs its checks and writes the marker; a printed PASS, the old transcript and an `echo PASS` mutant are rejected",
         "fn": case_har02,
     },
     {
@@ -648,7 +1184,9 @@ CASES = [
     *[
         {
             "id": suite_id,
-            "lane": "build",
+            "lane": (
+                "robustness" if suite_id in ROBUSTNESS_SUITES else "build"
+            ),
             "required": True,
             "fixture": False,
             "timeout": 1800.0,
@@ -657,6 +1195,41 @@ CASES = [
             "fn": _suite_fn(suite_id),
         }
         for suite_id in sorted(SUITES)
+    ],
+    *[
+        {
+            "id": control_id,
+            "lane": "mutation",
+            "required": True,
+            "fixture": False,
+            "timeout": 1800.0,
+            "what": (
+                "mutation control %s: baseline green, edit applied once, the "
+                "named detector red and the tree restored" % control_id
+            ),
+            "fn": _mutation_fn(control_id),
+        }
+        for control_id in MUTATION_CONTROLS
+    ],
+    *[
+        {
+            "id": nightly_id,
+            "lane": "nightly",
+            "required": True,
+            "fixture": False,
+            # Miri is slow under interpretation and the ASan builds relink the
+            # dependency graph once; both are far above the default.
+            "timeout": 3600.0,
+            "what": (
+                "nightly %s: pinned test count under %s, no sanitizer report"
+                % (
+                    nightly_id,
+                    "Miri" if NIGHTLY[nightly_id]["miri"] else "AddressSanitizer",
+                )
+            ),
+            "fn": _nightly_fn(nightly_id),
+        }
+        for nightly_id in NIGHTLY_CONTROLS
     ],
     {
         "id": "SELFTEST_PASS",

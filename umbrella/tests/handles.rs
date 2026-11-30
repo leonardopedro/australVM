@@ -341,7 +341,7 @@ fn scratch(name: &str) -> PathBuf {
     dir
 }
 
-fn bridge_rlib() -> PathBuf {
+fn adapter_rt_rlib() -> PathBuf {
     let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/debug");
     let mut found: Vec<PathBuf> = Vec::new();
     for dir in [target.join("deps"), target.clone()] {
@@ -352,7 +352,7 @@ fn bridge_rlib() -> PathBuf {
             let is_rlib = path
                 .file_name()
                 .and_then(|n| n.to_str())
-                .map(|n| n.starts_with("libaustral_cranelift_bridge") && n.ends_with(".rlib"))
+                .map(|n| n.starts_with("libavm_adapter_rt") && n.ends_with(".rlib"))
                 .unwrap_or(false);
             if is_rlib {
                 found.push(path);
@@ -362,7 +362,7 @@ fn bridge_rlib() -> PathBuf {
     found.sort();
     found.pop().unwrap_or_else(|| {
         panic!(
-            "no bridge rlib under {}; run `cargo test` first",
+            "no avm-adapter-rt rlib under {}; run `cargo test` first",
             target.display()
         )
     })
@@ -552,7 +552,7 @@ fn compiled_library() -> PathBuf {
             let file = dir.join("lib.rs");
             std::fs::write(&file, library_source()).expect("write library");
             let deps = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/debug/deps");
-            let rlib = bridge_rlib();
+            let rlib = adapter_rt_rlib();
             let out = dir.join("libhandles.so");
             let output = {
                 let _build = native_build_lock();
@@ -563,7 +563,7 @@ fn compiled_library() -> PathBuf {
                     .arg("-L")
                     .arg(format!("dependency={}", deps.display()))
                     .arg("--extern")
-                    .arg(format!("austral_cranelift_bridge={}", rlib.display()))
+                    .arg(format!("avm_adapter_rt={}", rlib.display()))
                     .arg("-o")
                     .arg(&out)
                     .arg(&file)
@@ -1156,7 +1156,7 @@ fn a_panic_abort_provider_aborts_the_worker_instead_of_reporting_a_status() {
     // never unwinds: the process aborts, which is the documented worker-crash
     // contract, not a `STATUS_PANIC` word.
     //
-    // The fixture is self-contained instead of linking the bridge rlib: this
+    // The fixture is self-contained instead of linking the avm-adapter-rt rlib: this
     // toolchain refuses to link a crate whose `crate-type` includes `cdylib`
     // into a `panic=abort` binary ("requires panic strategy `unwind`"). The
     // catch site below is the same `catch_unwind` the rendered wrapper uses.
@@ -1775,7 +1775,7 @@ fn a_module_running_across_a_reload_sees_the_next_generation() {
         // The front-end's own JIT attempt runs before the wrappers exist; the
         // test compiles the CPS itself with them loaded.
         .env("CPS_JIT_ADVISORY", "1");
-    if bridge_dir.join("libaustral_cranelift_bridge.so").exists() {
+    if bridge_dir.join("libavm_adapter_rt.so").exists() {
         let existing = std::env::var_os("LD_LIBRARY_PATH").unwrap_or_default();
         let joined = if existing.is_empty() {
             bridge_dir.display().to_string()

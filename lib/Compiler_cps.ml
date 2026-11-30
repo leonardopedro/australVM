@@ -1128,11 +1128,12 @@ let rec convert_expr (expr: Mt.mexpr): CpsGen.cps_expr =
           `__embed` call the JIT cannot resolve (`can't resolve symbol
           __embed$2`), so no compiled module could touch its own buffer. Each
           one is an instruction the machine already has: `*($1)` is `Deref`
-          (0x20), `AU_STORE($1, $2)` is `Store` (0x30), and the two pointer
-          offsets are the arithmetic opcodes. The JIT's values are 64-bit
-          words, so `load`/`store` move one word per call. *)
+          (0x20) and the two pointer offsets are the arithmetic opcodes. The
+          JIT's values are 64-bit words, so `load` moves one word per call.
+          `AU_STORE($1, $2)` is a `Store` (0x30), which is a statement rather
+          than an expression: `MDiscarding` lowers it below, since `store`
+          always discards the embed's unit result. *)
        | "*($1)", [a] -> Deref a
-       | "AU_STORE($1, $2)", [ptr; v] -> Store (ptr, v)
        | "$1 + $2", [a; b] -> Add (a, b)
        | "$1 - $2", [a; b] -> Sub (a, b)
        | _ -> App ("__embed", cargs))
@@ -1530,6 +1531,15 @@ let rec convert_stmt (stmt: Mt.mstmt): CpsGen.cps_stmt =
       let first = convert_stmt s1 in
       let second = convert_stmt s2 in
       Block (first, second)
+  | Mt.MDiscarding (Mt.MEmbed (_, code, args))
+    when String.trim code = "AU_STORE($1, $2)" && List.length args = 2 ->
+      (* `Memory.store` discards the embed's unit result, so the store is a
+         statement here. Lowering it as an expression left no way to emit
+         0x30: `Store` is a `cps_stmt`, and an `__embed` call is unresolvable
+         in the JIT. *)
+      (match List.map convert_expr args with
+       | [ptr; v] -> Store (ptr, v)
+       | _ -> Skip)
   | Mt.MDiscarding expr ->
       (match caller_release_setup expr with
        | Some (setup, _) -> Block (setup, Skip)

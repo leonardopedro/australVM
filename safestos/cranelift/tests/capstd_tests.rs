@@ -135,6 +135,8 @@ fn capstd_stub_returns_error() {
 
 mod d09 {
     use austral_cranelift_bridge::capstd_mod::caps::{InstanceCaps, Kind, MAX_FRAME};
+    use austral_cranelift_bridge::netstd_mod::NetPolicy;
+    use std::time::Duration;
 
     fn scratch(tag: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!("d09_caps_{tag}_{}", std::process::id()));
@@ -152,7 +154,22 @@ mod d09 {
     #[test]
     fn handles_are_instance_scoped_bounded_and_never_reach_a_denied_target() {
         let dir = scratch("main");
-        let caps = InstanceCaps::new("d09_mod", &dir, vec!["node-7".to_string()]).unwrap();
+        // A net handle is only issued under a host policy (`open(Kind::Net)`
+        // refuses without one), so the instance the rest of this test dials
+        // under gets the smallest grant that yields a handle. The dial itself
+        // is not exercised here — `send` checks the peer set, and the sink is
+        // the test's own `sink.log`.
+        let caps = InstanceCaps::new("d09_mod", &dir, vec!["node-7".to_string()])
+            .unwrap()
+            .with_net_policy(
+                NetPolicy::new(
+                    &["127.0.0.1:9".to_string()],
+                    &[],
+                    Vec::new(),
+                    Duration::from_millis(2000),
+                )
+                .unwrap(),
+            );
 
         // A directory capability is rooted in the state dir: a relative path
         // stays inside it, and the two ways out are refused before any I/O.

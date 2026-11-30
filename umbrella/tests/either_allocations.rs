@@ -42,7 +42,7 @@ fn scratch(name: &str) -> PathBuf {
 
 /// The bridge rlib the generated wrapper compiles against: the same lookup
 /// `umbrella::adapters` uses, because the wrapper calls its `encode`/`decode`.
-fn bridge_rlib() -> PathBuf {
+fn adapter_rt_rlib() -> PathBuf {
     let exe = std::env::current_exe().expect("current_exe");
     let profile = exe.parent().expect("profile dir").to_path_buf();
     let mut found = Vec::new();
@@ -52,13 +52,13 @@ fn bridge_rlib() -> PathBuf {
         };
         for path in entries.filter_map(|e| e.ok().map(|e| e.path())) {
             let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-            if name.starts_with("libaustral_cranelift_bridge") && name.ends_with(".rlib") {
+            if name.starts_with("libavm_adapter_rt") && name.ends_with(".rlib") {
                 found.push(path);
             }
         }
     }
     found.sort();
-    found.pop().expect("no bridge rlib next to the test executable")
+    found.pop().expect("no avm-adapter-rt rlib next to the test executable")
 }
 
 /// Compile `fixture` through the compile-only front-end and return its CPS and
@@ -258,7 +258,7 @@ fn the_free_path_balances_the_allocations_it_releases() {
     let crate_source = dir.join("counting_wrapper.rs");
     std::fs::write(&crate_source, source).expect("write the counting crate");
     let counted = dir.join("libeither_counted.so");
-    let rlib = bridge_rlib();
+    let rlib = adapter_rt_rlib();
     let deps = rlib.parent().expect("rlib directory");
     let out = Command::new("rustc")
         .arg("--crate-type=cdylib")
@@ -267,7 +267,7 @@ fn the_free_path_balances_the_allocations_it_releases() {
         .arg("-L")
         .arg(format!("dependency={}", deps.display()))
         .arg("--extern")
-        .arg(format!("austral_cranelift_bridge={}", rlib.display()))
+        .arg(format!("avm_adapter_rt={}", rlib.display()))
         .arg("-o")
         .arg(&counted)
         .arg(&crate_source)
@@ -409,7 +409,7 @@ fn a_concrete_method_releases_the_union_it_is_passed() {
     let crate_source = dir.join("counting_method.rs");
     std::fs::write(&crate_source, source).expect("write the counting crate");
     let counted = dir.join("libeither_method_counted.so");
-    let rlib = bridge_rlib();
+    let rlib = adapter_rt_rlib();
     let deps = rlib.parent().expect("rlib directory");
     let out = Command::new("rustc")
         .arg("--crate-type=cdylib")
@@ -418,7 +418,7 @@ fn a_concrete_method_releases_the_union_it_is_passed() {
         .arg("-L")
         .arg(format!("dependency={}", deps.display()))
         .arg("--extern")
-        .arg(format!("austral_cranelift_bridge={}", rlib.display()))
+        .arg(format!("avm_adapter_rt={}", rlib.display()))
         .arg("-o")
         .arg(&counted)
         .arg(&crate_source)
@@ -516,7 +516,7 @@ fn a_union_crossing_a_module_boundary_is_released_by_the_caller() {
     let crate_source = dir.join("counting_crossmodule.rs");
     std::fs::write(&crate_source, source).expect("write the counting crate");
     let counted = dir.join("libeither_crossmodule_counted.so");
-    let rlib = bridge_rlib();
+    let rlib = adapter_rt_rlib();
     let deps = rlib.parent().expect("rlib directory");
     let out = Command::new("rustc")
         .arg("--crate-type=cdylib")
@@ -525,7 +525,7 @@ fn a_union_crossing_a_module_boundary_is_released_by_the_caller() {
         .arg("-L")
         .arg(format!("dependency={}", deps.display()))
         .arg("--extern")
-        .arg(format!("austral_cranelift_bridge={}", rlib.display()))
+        .arg(format!("avm_adapter_rt={}", rlib.display()))
         .arg("-o")
         .arg(&counted)
         .arg(&crate_source)

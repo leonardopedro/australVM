@@ -23,12 +23,14 @@ orchestrator, and reconciles all shared seams with
   (`umbrella/modules/GpuService.aum`).
 - **Pending & open defects:** A 2026-11-27 source audit of `umbrella/` and
   `../rust` surfaced new findings **UR15–UR24** (§3) and three high-leverage
-  remediation cards (**U00b**, **U06b**, **U10b**). Cards **U23–U32** remain
+  remediation cards (**U00b**, **U06b**, **U10b**). Cards **U25–U32** remain
   pending.
-- **Explicit non-claim:** **Not production-ready.** U23 (supervised workers),
-  U24 (fuzz/sanitizers/mutations), U25 (locked packaging), U26 (isolation), U27
-  (multi-arch), U28 (CI), U29 (runbooks), and U30 (budgets/release gate) have
-  not been completed.
+- **Explicit non-claim:** **Not production-ready.** U25 (locked packaging),
+  U26 (isolation), U27 (multi-arch), U28 (CI), U29 (runbooks), and U30
+  (budgets/release gate) have not been completed. U24's acceptance is met
+  within the profile its evidence records (fixed-seed corpora, covered
+  sanitizer targets, 10/10 mutation controls); it is not a coverage-guided
+  fuzzing or whole-binary sanitizer claim.
 - **Paused work (Bend integration):** Per owner decision (2026-11-27), all
   Bend-language integration plans remain **paused** and excluded from this plan
   (§1.2). Only the purely Rust-side compiler-oracle design is absorbed into
@@ -57,7 +59,7 @@ APIs or arbitrary native binaries become safe to import automatically.
 | Area | Current implementation (measured 2026-11-27) | Production target |
 |---|---|---|
 | Build | `cargo.rs` selects exact package/target cdylib via `cargo metadata` + JSON stream; `--locked`/`--offline`/features/profile/target-dir CLI flags; JSON project schema (`schema: 1`, `deny_unknown_fields`). Gaps: raw `Command::output()` in driver, `build-finished` ignored, `RUSTFLAGS`/`.cargo/config.toml` logged not enforced | Explicit locked/offline build with bounded child supervision, `build-finished` + target/ELF checks, strict wrapper/config policy, and staged build/check/run |
-| Interop | Versioned descriptors (`abi scalar 1`, `abi buffer 1/2`, `abi handle 1`, `abi text 1`, checked `Option`/`Either`/`Result`). Gaps: `TextAdapter` not wired in driver run path; generated adapter crates link full `austral_cranelift_bridge` (~585 MB, ~20 min) | Extracted lightweight `avm-adapter-rt` (<1 MB, seconds); full descriptor parity across compiler, `interface.rs`, and driver; generated Austral declarations |
+| Interop | Versioned descriptors (`abi scalar 1`, `abi buffer 1/2`, `abi handle 1`, `abi text 1`, checked `Option`/`Either`/`Result`). Gaps: `TextAdapter` not wired in driver run path. Generated adapter crates now link `avm-adapter-rt` only (U10b: 559 KB, 0.23 s, measured 2026-11-27) | Extracted lightweight `avm-adapter-rt` (<1 MB, seconds); full descriptor parity across compiler, `interface.rs`, and driver; generated Austral declarations |
 | Calls | `compile_entry_i64` verifies zero-arg `Int64` entry; typed export pins (`trusted.signatures`) + descriptor pins (`descriptor_sha256`). Gap: `main.rs` prints `RESULT` without checking `JIT_PANIC`/`cranelift_last_error()`, and call denial exits `2` | Verified entry ABI, typed host status separated from all `i64` bit patterns, checked `JIT_PANIC`, multiple calls and declared argument shapes |
 | Values | Scalars (`Unit`/`Bool`/`Int32`/`Nat32`/`Int64`/`Nat64`/`Float32`/`Float64`), bounded byte buffers, `Option[T]`/`Either[L,R]`/`Result[T,E]` via `__checked`/`__free`, `abi text 1` (`&str` → `String`) in CLI wrapper builder, linear `WidgetHandle`/`View`. Gaps: `TextAdapter` compiler emission, aggregate payloads, methods/`Drop`/generics demo | Checked scalars, bytes/text, `Option`/`Result`/`Either`, opaque owned values, methods, `Drop`, owned collections and selected concrete generics |
 | Ownership | P1 group borrowing (erased pre-CPS); two-word generational `HandleRegistry<T>` + `ProviderValue` destructors; `Borrow` runtime claims + `View`; `__free` transfer tracking for checked unions. Gap: ordering of release vs dispose is runtime-checked | Linear local wrappers, allocator-specific destroy thunks, scoped borrows/invalidation, compile-negative + runtime ownership guarantees |
@@ -254,7 +256,7 @@ never authorization verdicts.
 
 | Finding | Original defect (`docs/UMBRELLA_PRODUCTION_REVIEW.md`) | Status on 2026-11-27 |
 |---|---|---|
-| UR01 | `cap-std` unwired; `rust_kv/run_demo.sh` printed fake PASS | **Partially closed.** `cap_fs` compiled demo + `openat` rights + quota + net policy work; `rust_kv` stays fail-closed exit 3 (`HAR02`) until U22 |
+| UR01 | `cap-std` unwired; `rust_kv/run_demo.sh` printed fake PASS | **Closed for the demo (2026-11-28).** `cap_fs` compiled demo + `openat` rights + quota + net policy work; `rust_kv` is now a real `--project` workflow (`RustKv.aum` + `kvlib.rs`) matched against `reference.rs`, with `HAR02` requiring the marker a completed run writes and still rejecting the old fake-PASS transcript |
 | UR02 | Accepted FFI types exceeded I64 word ABI | **Closed for scalars/buffers/unions.** `TypingPass.ml` + `U11`/`U12`/`U15` mediate via versioned wrappers; aggregates remain rejected |
 | UR03 | `Rust_Ownership` erased with free raw pointers | **Partially closed.** `U13`/`U14` linear `WidgetHandle`/`View` + `HandleRegistry`; static/negative view fixtures remain (U14) |
 | UR04 | Cargo picked first `.so`/`.dylib`/`.dll` | **Closed (`cargo.rs`), with minor stream gaps (UR19)** |
@@ -264,7 +266,7 @@ never authorization verdicts.
 | UR08 | Multi-module last-writer-wins; advisory C fallback | **Partially closed (`--emit-cps-only` + `--emit-cps-bundle` + Kahn order);** multi-package/duplicate short names remain (U17) |
 | UR09 | Predictable `/tmp/umbrella-<pid>.cps`; raw `Command::output()` | **Partially closed (`Staging` for front-end, `process.rs` for front-end);** `cargo_build`/`adapters.rs` still un-migrated (UR16) |
 | UR10 | Global `safestos_load_auth_manifest` merging | **Partially closed (`InstanceContext` + `auth::enter_caller`);** legacy global install & single-process state remain (UR20) |
-| UR11 | `JIT_PANIC` / last-error unchecked; no cdylib panic tests | **Partially closed (`__checked` + `STATUS_PANIC`);** `main.rs` `execute_function` still unchecked (UR17); no worker supervisor (U23) |
+| UR11 | `JIT_PANIC` / last-error unchecked; no cdylib panic tests | **Partially closed (`__checked` + `STATUS_PANIC`; driver refuses `JIT_PANIC` since U15 completion);** no worker supervisor (U23) |
 | UR12 | Prefix/lossy CLI parsing; wrong exit codes | **Mostly closed (`cli.rs`);** `main.rs:761` call-denial still exits `2` instead of `1` (UR18) |
 | UR13 | No `--locked`/offline; checkout path assumptions | **Partially closed (`--locked`/`--offline`/cache);** relocatable packaging & `doctor` pending (U25) |
 | UR14 | No umbrella test suite | **Partially closed (17 test files + `scripts/test-umbrella`);** 12 of 17 unwired and counts stale (UR21) |
@@ -286,11 +288,13 @@ never authorization verdicts.
   `temp_dir()/umbrella-adapters-<pid>-<gen>` via `create_dir_all` + `atexit`
   instead of `staging::Staging`. **Fix:** `U06b`.
 - **UR17 (P0 — `execute_function` / `JIT_PANIC` unchecked in driver):**
-  `umbrella/src/main.rs:1073-1102` prints `RESULT {result}` (and JSON `"done"`)
-  without checking `cranelift_last_error()` or `JIT_PANIC` (`i64::MIN`), so a
-  panicking helper or native fault becomes `RESULT -9223372036854775808`
-  instead of an error. That block is also duplicated between lines 1073 and
-  1091. **Fix:** `U15`.
+  `umbrella/src/main.rs` printed `RESULT {result}` (and JSON `"done"`) without
+  checking `cranelift_last_error()` or `JIT_PANIC` (`i64::MIN`), so a panicking
+  helper became `RESULT -9223372036854775808` instead of an error; that block
+  was duplicated. **Closed (`U15` completion, 2026-11-28):** both call sites run
+  through `run_entry`, which clears the error slot, calls `execute_function`,
+  and exits `1` with a typed error event when `JIT_PANIC` carries a message; a
+  legitimate `i64::MIN` domain result leaves the slot clear and is returned.
 - **UR18 (P1 — Call-denial exit code `2`, missing `TextAdapter` driver wiring & residual `RTLD_GLOBAL`):**
   `main.rs:761` exits with code `2` (reserved for usage errors) on runtime
   policy call denial instead of `1`. `main.rs:337-345,927-932` parses scalars,
@@ -328,10 +332,15 @@ never authorization verdicts.
   offline-missing `cap-std` crate (though `tests/capstd_tests.rs` still sits
   behind `capstd`). **Fix:** `U00b`, `U19`, `U25`.
 - **UR23 (P2 — JIT memory-builtin lowering gap):**
-  `examples/modules/cap_fs/CapFs.aum` is restricted to a byte-for-byte copy
-  because `positiveOffset`/`load`/`store` lower to unresolved `__embed$2` under
-  the JIT, blocking buffer transformation in U22 and replacement of
-  `examples/modules/rust_kv/`. **Fix:** `U22`.
+  `examples/modules/cap_fs/CapFs.aum` was restricted to a byte-for-byte copy
+  because `positiveOffset`/`load`/`store` lowered to unresolved `__embed$2`
+  under the JIT. **Closed (`U22`, 2026-11-28):** `Compiler_cps.ml` lowers the
+  three `Austral.Memory` embeds to `Deref` (0x20), `Store` (0x30, as an
+  `MDiscarding` statement) and `Add`, so the regenerated `module.cps` contains
+  no `__embed` and the module increments complete words in place; the run
+  matches the independent `reference.rs` oracle (23 bytes), tracks a perturbed
+  input (31 bytes), refuses `../outside/sentinel.txt` and the ungranted
+  `rs_cap_write` load (`UK-4001`).
 - **UR24 (P2 — Audit of `../rust` fork `c6f757802519a0fc2619dd79e0be879601899b06`):**
   Inspected directly at `/home/leo/Projects/rust` (branch `per-instance-mir`,
   unbuilt — no `build/` directory, 7 files, +95/-3 lines over Jan 2026 nightly
@@ -479,13 +488,32 @@ marked **new** do not exist yet.
 `scripts/test-umbrella`, `docs/umbrella/EXECUTION.md`.
 
 - **Done:** `scripts/test-umbrella` implements `--lane`/`--case`/`--all`/`--strict`/`--json`/`--list`/`--seed`, records setup/identity/build/test times separately, fails on unknown/empty selectors, wires `HAR01`–`HAR03`, `BLD08`, and 12 `SUITE_*` entries.
-- **Remaining:** Wire the remaining 12 `umbrella/tests/*.rs` suites and remaining 6 lanes via **U00b**; align `BLD08` version-mismatch detection with U25.
+- **Remaining:** Build the remaining 6 lanes' cases; align `BLD08` version-mismatch detection with U25. (The 12 unwired `umbrella/tests/*.rs` suites were wired by **U00b** on 2026-11-27, each pinned to its measured count.)
 - **Accept:** Unknown/empty selector exits 2; required gap fails `--strict`; failing child cannot report pass.
 
 ### U00b — Reconcile test harness inventory & decouple standalone umbrella features
-**Status:** `pending`. **Depends:** U00. **Findings:** UR21, UR22.
+**Status:** `passed within stated profile`. **Depends:** U00. **Findings:** UR21, UR22.
 **Cases:** HAR01/HAR03, AUT06, PKG06. **Files:** `scripts/test-umbrella`,
-`umbrella/Cargo.toml`, `docs/umbrella/EXECUTION.md`.
+`umbrella/Cargo.toml`, `umbrella/tests/support/harness.py`,
+`docs/umbrella/EXECUTION.md`.
+
+- **Done (2026-11-27):** all 17 `umbrella/tests/*.rs` suites are `SUITES`
+  entries and `REQUIRED_CASES["build"]` members, each pinned to a count measured
+  the same day (`buffer_roundtrip` 4, `cache` 7, `callbacks_retained` 3,
+  `checked_adapters` 3, `distributed_request` 1, `distributed_tls` 3,
+  `either_adapters` 4, `either_allocations` 3, `handles` 25, `linking` 1,
+  `policy` 6, `text_adapters` 3, plus the five already wired, re-pinned the same
+  day after U06b added tests: `interface` 7, `scalar_roundtrip` 3, `cli` 9,
+  `entry` 12, `cargo_select` 5). `umbrella/Cargo.toml`
+  now takes the bridge with `default-features = false, features = ["cedar",
+  "tier1-rs"]` and re-enables the kernel via `default = ["full-bridge"]`, so a
+  reduced `--no-default-features` build needs no `../unfer`; the standalone case
+  runs `policy` that way and its evidence records `bridge_features: reduced`.
+  `harness.record_identity` records umbrella's declared feature profiles next to
+  the bridge dependency spec, so the two are distinguishable in one JSON
+  identity.
+- **Remaining:** the six non-build lanes still have no cases (`U28`); the
+  standalone profile is exercised by one suite, not the whole matrix.
 
 1. Wire all 17 `umbrella/tests/*.rs` suites into `scripts/test-umbrella` across
    their proper lanes (`cli`, `build`, `abi`, `capability`, `e2e`) and update the
@@ -526,7 +554,7 @@ features are recorded distinctly in JSON identity.
 `umbrella/src/main.rs`, `umbrella/tests/cli.rs`.
 
 - **Done:** Exact `--name`/`--name=value` parsing over `OsString`, `--` delimiter, non-UTF-8 path preservation, exit 2 on usage error before spawning tools, `--json` NDJSON events with diagnostics on stderr, legacy demo compatibility.
-- **Remaining:** Fix `umbrella/src/main.rs:761` so runtime call-grant refusal exits `1` (operational failure) instead of `2` (usage error) (UR18); complete runtime-refusal JSON events (U15).
+- **Remaining:** Complete runtime-refusal JSON events (U15). (The call-grant refusal now exits `1`; U06b, 2026-11-27.)
 - **Accept:** All malformed invocations exit 2 without spawning Cargo/frontend; operational/policy denials exit 1; JSON stdout contains only protocol events.
 
 ### U04 — Close unchecked ABI and entry invocation immediately
@@ -559,11 +587,39 @@ features are recorded distinctly in JSON identity.
 - **Accept:** No unbounded buffering, pipe hang after leader exit, predictable `/tmp` adapter dirs, or orphaned grandchildren.
 
 ### U06b — Harden child supervision, pipe bounds, adapter staging & Cargo stream checks
-**Status:** `pending`. **Depends:** U05, U06. **Findings:** UR16, UR18, UR19.
+**Status:** `passed within stated profile`. **Depends:** U05, U06. **Findings:** UR16, UR18, UR19.
 **Cases:** BLD03/BLD05/BLD07, CPS02, RUN03, PKG07.
 **Files:** `umbrella/src/process.rs`, `umbrella/src/adapters.rs`,
 `umbrella/src/cargo.rs`, `umbrella/src/main.rs`, `umbrella/src/trust.rs`,
 `umbrella/src/cache.rs`.
+
+- **Done (2026-11-27):** `process::run` retains at most `CAPTURE_LIMIT` (8 MiB)
+  per stream while draining the rest, reports `stdout_truncated`/
+  `stderr_truncated`, and bounds pipe drain with `recv_timeout` (1 s grace,
+  then a second group kill and the captured prefix), so an orphan holding a
+  pipe cannot wedge the parent. `process::isolate_env` replaces the inherited
+  environment with a documented allowlist. `cargo_build` (metadata 120 s, build
+  1800 s), `adapters::build_at` (rustc, 600 s), `trust::exports` (`nm`, 60 s)
+  and `cache::toolchain_probe` (30 s) all run through `process::run` instead of
+  raw `Command::output()`. Adapter scratch uses `staging::Staging` (fresh,
+  never reused, pid-scoped; retained only while the mapped image lives, cleared
+  at exit) instead of a predictable path plus a directory scan.
+  `cargo::select_shared_artifact` refuses a stream whose `build-finished` is not
+  `success: true` and a shared filename whose target kind is not `cdylib`;
+  `cargo::validate_host_shared_library` refuses a non-ELF / foreign-`e_machine`
+  artifact before mapping. The runtime call denial exits `1`, not `2` (`UR18`).
+- **Remaining:** the `RUSTFLAGS`/`.cargo/config.toml` strict-mode policy (PKG07)
+  is recorded by `build_environment` but still not enforced; `adapters::bind`
+  keeps its `RTLD_GLOBAL` mapping for forwarding (U08).
+- **Measured (2026-11-28):** `bash scripts/verify-invariants` on the rebuilt
+  bridge → `207 passed, 11 explained gap(s), 0 failed`; `python3
+  scripts/test-umbrella --lane build --strict` → **26/26 pass**, exit 0. The
+  lane's first run caught three stale expectations (the adapter suite pointing
+  at the bridge crate after U10b's extraction, the process pin before U06b's two
+  new tests, and a D09 capstd test that predated `open(Kind::Net)` requiring a
+  net policy); all three were corrected against the code, not by loosening an
+  assertion. U15's `SUITE_UMBRELLA_DRIVER` joined the lane after that run, so a
+  full lane now selects 27; the new case was measured alone (1 pass, exit 0).
 
 1. Cap captured stdout/stderr per stream in `process::run` and enforce the
    deadline across pipe drain (`recv_timeout`) so a surviving grandchild holding
@@ -623,11 +679,14 @@ postorder dylib loading).
 - **Accept:** Signature/descriptor/provider mutations refuse before `dlopen` or native call.
 
 ### U10b — Extract lightweight `avm-adapter-rt` runtime crate
-**Status:** `pending`. **Depends:** U10, U13, U16. **Finding:** UR15 (P0).
+**Status:** `passed within stated profile`. **Depends:** U10, U13, U16. **Finding:** UR15 (P0).
 **Cases:** ABI03–ABI08, OWN03–OWN09, PKG01/PKG05.
 **Files:** **new** `safestos/adapter-rt/Cargo.toml`, `safestos/adapter-rt/src/{lib,adapters,handles,callbacks}.rs`,
 `safestos/cranelift/Cargo.toml`, `safestos/cranelift/src/lib.rs`,
 `umbrella/src/adapters.rs`, `umbrella/Cargo.toml`.
+
+- **Done:** the three modules moved to `avm_adapter_rt` (`crate-type = ["rlib"]`, deps: `libc` only) and are re-exported by `austral_cranelift_bridge`, so every existing path still resolves. The last-error channel moved with them, and `cranelift_last_error()` reads it. `build_at`/`build_cached` link `libavm_adapter_rt.rlib` resolved from `UMBRELLA_ADAPTER_RT_RLIB`, then the install prefix's `lib/`, then a dev `deps/libavm_adapter_rt-*.rlib`. Generated wrappers reference `avm_adapter_rt::{adapters,handles,callbacks}`. Measured 2026-11-27: cdylib **559 584 B**, build **0.232 s**; adapter-rt suite **35 passed**. All nine acceptance suites pass: `interface` 7, `checked_adapters` 3, `linking` 1, `text_adapters` 3, `callbacks_retained` 3, `either_adapters` 4, `scalar_roundtrip` 3, `either_allocations` 3, `buffer_roundtrip` 4. Reaching them required repairing a pre-existing front-end build break (HEAD was unbuildable): `lib/Compiler_cps.ml` lowered `Memory.store`'s `AU_STORE` embed in expression position to the `Store` *statement*; it now lowers under `MDiscarding`, where a store can be emitted, and the OCaml suite passes (`dune runtest --force`, exit 0).
+- **Remaining:** U25 install-prefix/`doctor` packaging; the dev `deps/` fallback is still a glob (pinned to the runtime's name).
 
 1. Move pure adapter runtime modules (`adapters.rs`, `handles.rs`, `callbacks.rs`,
    with no `cranelift`, `cedar-policy`, `rustls`, or `unfer_*` dependencies)
@@ -702,7 +761,7 @@ registration, validating local wrapper `catch_unwind` + U23 worker handling).
 
 - **Done:** `STATUS_OK`/`STATUS_REFUSED`/`STATUS_PANIC` ABI on handle & checked wrappers; `Option[T]`/`Either[L,R]`/`Result[T,E]` typed admission + `__checked` + `__free` ownership-transfer release (`5000/5000` alloc/free verified); `-C panic=abort` child fixture.
 - **Remaining:**
-  1. **Close UR17 (P0):** Check `cranelift_last_error()` / `JIT_PANIC` after `execute_function` in `umbrella/src/main.rs` (deduplicating the two call sites) so a panicked helper never emits `RESULT -9223372036854775808` or JSON `"done"`.
+  1. ~~**Close UR17 (P0):** Check `cranelift_last_error()` / `JIT_PANIC` after `execute_function` in `umbrella/src/main.rs`~~ **Closed 2026-11-28:** both call sites share `run_entry`, which exits `1` (typed error event) when a panicked entry reports `JIT_PANIC` plus a last-error message; a genuine `i64::MIN` result stays distinguishable. See `docs/umbrella/EXECUTION.md` §U15.
   2. Emit JSON structured stage/status failure events (`CLI06`).
   3. Support aggregate payloads beyond single scalar per case and handle non-matched/nested-expression transfer limits cleanly.
 - **Accept:** Every failure has a distinct stage/status; `i64::MIN` domain returns remain distinguishable from `JIT_PANIC` via `cranelift_last_error()`.
@@ -758,8 +817,9 @@ registration, validating local wrapper `catch_unwind` + U23 worker handling).
 **Cases:** API01–API03, ABI06. **Files:** `umbrella/src/{interface,cli,main}.rs`,
 generated Austral bindings, local adapter crates, `umbrella/tests/text_adapters.rs`.
 
-- **Done:** `--descriptor-document` with `--emit-wrappers` / `--build-wrappers --provider` builds loadable `libumbrella_adapters_1.so`; `abi text 1` (`TextAdapter`) verified in `text_adapters.rs`.
-- **Remaining:** Wire `TextAdapter` into compiler + `umbrella/src/main.rs` module run path (UR18); generate Austral `.aui`/`.aum` bindings from schema; build and test an ordinary Rust crate exercising free functions, inherent methods, `Drop`, concrete generic instantiations, owned collections, and one capability-aware fs/net client path with explicit trust classification (`capability-aware` vs `trusted-ambient`).
+- **Done:** `--descriptor-document` with `--emit-wrappers` / `--build-wrappers --provider` builds loadable `libumbrella_adapters_1.so`; `abi text 1` (`TextAdapter`) verified in `text_adapters.rs`; `TextAdapter` is parsed, reported (`kind: "text"`) and wrapped on the module run path (`front_end` + step 3.5), so the driver no longer drops an `abi text` block (UR18, 2026-11-28).
+- **Done (2026-11-28):** `umbrella/tests/ordinary_library.rs` (harness case `SUITE_UMBRELLA_ORDINARY_LIBRARY`) builds an ordinary Rust library behind generated scalar/buffer/text wrappers: a free function, an inherent method, a `Drop` that runs exactly once, a concrete generic over `String`, an owned `Vec<String>`, a capability-aware read (`rs_cap_read`) beside a labelled trusted-ambient read, and a trusted-ambient loopback client. Every value is compared with a direct Rust oracle; the traversal is refused and the wrapper-rendered float return crosses by bits.
+- **Remaining:** Emit `abi text` blocks from the compiler (Austral has no text type yet, so this needs a typed surface, not just a descriptor); generate Austral `.aui`/`.aum` bindings from schema (the demo drives the Rust wrapper half only).
 - **Accept:** Generated Austral + Rust wrappers perform genuine library calls matching a direct Rust oracle; all unsafe seams documented and boundary-tested.
 
 ### U22 — Replace the prototype demo with a real capability workflow
@@ -770,15 +830,428 @@ generated Austral bindings, local adapter crates, `umbrella/tests/text_adapters.
 
 - **Done:** `examples/modules/cap_fs/` executes `CapFs.aum` through `modhost` with `rs_cap_open_root`/`rs_cap_read`/`rs_cap_write`, matching an independent `rustc` oracle under input perturbation while refusing `../outside/sentinel.txt` and `UK-4001` missing grants.
 - **Remaining:**
-  1. **Fix UR23:** Lower `positiveOffset`/`load`/`store` memory builtins properly in the JIT (`__embed$2` resolution) so `CapFs.aum` performs real buffer transformations rather than raw copy.
-  2. Drive the full workflow through `umbrella --project` (exact Rust adapter build + `ProviderSet` + scoped callback + granted fs output + loopback net dial + perturbation).
-  3. Replace `examples/modules/rust_kv/run_demo.sh` with the real positive/negative e2e workflow and update `HAR02` accordingly.
+  1. **UR23 closed (2026-11-28):** `module.cps` is regenerated after the
+     lowering repair, contains no `__embed`, and `run.sh` passes all four
+     checks against the `rustc` oracle. The committed CPS had also gone stale
+     behind a new parse error (`while offset + 8 <= length` is not in this
+     grammar, whose comparison operands are atomic), fixed by parenthesising
+     the sum; `gen_cps.sh` now reproduces the artifact.
+  2. **`umbrella --project` closed (2026-11-28):** `examples/modules/cap_fs/run_project.sh` drives the same compiled module through the project document (pinned provider admitted by `ProviderSet`, granted fs read/write matching `reference.rs`, `UK-4001` grant denial) and runs `NetProbe.aum`'s capability-aware loopback dial, including a denied dial that the listener never accepts. Project `grants` now build the call-authority engine for a `--project` run (U08/U22). **Scoped callback remains:** no module-facing callback ABI exists, so it is not measurable from an Austral module yet.
+  3. **Closed (2026-11-28):** `examples/modules/rust_kv/run_demo.sh` is the real workflow (`RustKv.aum` + ordinary `kvlib.rs` provider through `umbrella --project`, matched against `reference.rs`, perturbed, traversal refused, `rs_cap_write` denial), and `HAR02` now requires exit 0, the measured lines and a marker written only after the checks — while still rejecting the old printed transcript and an `echo PASS` mutant.
 - **Accept:** One `rust_kv` / `umbrella` workflow executes real positive & negative fs/net/callback paths matching an independent Rust oracle under perturbed inputs.
 
 ### U23 — Supervise native workers and bound execution
-**Status:** `pending`. **Depends:** U06b/U09/U15. **Findings:** UR09/UR11/UR20.
+**Status:** `implemented with gaps`. **Depends:** U06b/U09/U15.
+**Findings:** UR09/UR11/UR20. Lane evidence (2026-11-29): `--lane build`
+30/30 cases, with `SUITE_CAPSTD` passing on the single re-run the harness's
+1800 s case cap forced on a cold release build (the case then takes 447 s).
+Gaps: the callback-deadlock fixture is unreachable (no module-facing callback
+ABI, U22), a multi-module bundle is refused (one generation per worker),
+`revoke_all` has no module-facing verb, and adapters/providers are not part of
+the generation identity.
 **Cases:** RUN01–RUN03/RUN06, API06. **Files:** **new** `umbrella/src/worker.rs`,
 worker binary/IPC framing, invocation state, crash/timeout fixtures.
+
+- **Done (step 1, 2026-11-28):** `umbrella/src/worker.rs` defines the IPC frame
+  contract — `AWKR` magic, version, kind, instance identity and a declared
+  payload length bounded by `MAX_PAYLOAD` (1 MiB) *before* allocation. `decode`
+  returns the consumed extent so a reader parses a sequence, distinguishes
+  `Incomplete` from invalid, and refuses a frame minted for another instance.
+  Seven unit tests cover round trip, every short prefix, the over-limit header
+  with no payload bytes, the exact boundary, bad magic/version/kind and identity
+  refusal in both directions.
+- **Done (step 2, 2026-11-28):** `worker::serve` is the worker-side loop over
+  `Read`/`Write`: one request gets one response under the same identity, a
+  heartbeat is answered without dispatch, a handler refusal is a `refused:`
+  response the loop survives, and a foreign frame never reaches the handler.
+  The declared length is refused before its payload is read and a reply above
+  `MAX_PAYLOAD` is refused with nothing written. 13 worker tests in total. The
+  parent-side deadline/group-kill/reap already exists as `process::run` (U06b).
+- **Done (step 3, 2026-11-28):** the client half, `worker::request`, sends a
+  `Request`/`Heartbeat` and reads its one matching reply, refusing a
+  client-sent `Response` before it reaches the wire and reporting a missing
+  reply as `Closed` rather than an empty answer. `read_frame` is shared by both
+  directions (a partial header/payload is an error, a clean EOF is `None`). The
+  error type is `WorkerError` now that both ends use it. A real
+  `UnixStream::pair` test drives client and `serve` together: 15 worker tests.
+- **Done (step 4, 2026-11-28):** `umbrella/src/bin/umbrella_worker.rs` is the
+  worker process (`--instance <u64>`, frames on stdin/stdout).
+  `umbrella/tests/worker_ipc.rs` starts it in its own process group and measures
+  a round trip, a handler refusal that keeps the worker up, a clean EOF exit 0,
+  a foreign-instance frame that exits non-zero with no reply, an oversized
+  header refused with no payload, and a group kill that leaves no worker. This
+  exposed a real bug: `serve` never flushed, so a line-buffered stdout withheld
+  reply frames; every reply is flushed now. Harness case
+  `SUITE_UMBRELLA_WORKER_IPC` (pin 4).
+- **Done (step 5, 2026-11-28):** `worker::call` is the parent half: it starts a
+  worker in its own process group with `--instance`, exchanges one authenticated
+  request under a hard deadline, kills the **group** on timeout and reaps it,
+  and reports a worker that dies without replying as `Exit { code, stderr }`.
+  A stuck worker is bounded (300 ms deadline, <5 s wall) and a crashing worker
+  reports its status and diagnostics. One request per process follows U23's
+  one-generation-per-worker rule; there is no session reuse. The suite is now
+  7 tests, harness pin 7.
+- **Done (step 6, 2026-11-28):** the worker loads **one** CPS generation before
+  its first frame (`--cps <file> --entry <name>`) and serves `invoke` through
+  the driver's own strict `compile_entry_i64` path and UR17's panic rule (a
+  `JIT_PANIC` with an error message is a failure; a bare `i64::MIN` is a
+  value). Without a generation, `invoke` is a refusal while `status` still
+  works. Measured with a hand-built CPS: `invoke` returns 42 twice through the
+  same generation. Suite now 9 tests, harness pin 9. Generation swap, native
+  crash/initializer fixtures and driver wiring remain (crash fixtures, effect
+  accounting and generation identity landed in steps 7–9).
+- **Done (step 7, 2026-11-28):** `call_with` passes worker arguments while the
+  parent still supplies the instance identity. Hand-built CPS modules measure
+  three native faults through a real worker: `while (1) {}` is a `Timeout`
+  (300 ms, parent returns <5 s), `i64::MIN - 1` aborts (`SIGABRT`, `code:
+  None`, never a wrapped value) and `*0` faults (`SIGSEGV`, `code: None`). No
+  fault becomes a reply or a hang. Suite now 12 tests, harness pin 12.
+- **Done (step 8, 2026-11-28):** failure before vs after an external effect is
+  accounted, since the parent cannot observe effects directly. The worker
+  flushes `umbrella-worker: entered generation` to stderr immediately before
+  native code runs (`ENTERED_MARKER`), and the parent reads stderr on the
+  timeout path as well; `Timeout`/`Exit` now carry `entered`. Measured: a
+  generation that fails to load is `Exit { code: Some(1), entered: false }` (no
+  effect possible, retryable), while the infinite loop is `Timeout { entered:
+  true }` and the abort/null-deref are `Exit { code: None, entered: true }` (an
+  effect may have been applied, so no retry). Suite now 13 tests, harness pin
+  13. The marker is a boundary, not proof: it is diagnostics, not authenticated
+  data, and providers are not installed in the worker yet, so "effect" today
+  means native entry.
+- **Done (step 9, 2026-11-28):** generation identity, which is what makes a
+  swap observable: `generation` answers `entry=<name> cps=<sha256>`, the digest
+  being the bridge's own `austral_cps_fingerprint` over the bytes it compiled
+  (not a parent-side hash of the file). Two different CPS modules give different
+  digests, and a worker without `--cps` answers `none`. The worker never reloads
+  in place, so a swap is a new process with a new digest. Suite now 14 tests,
+  harness pin 14. No driver-side consumer yet; adapters/providers are not   part of the identity because none are installed.
+- **Done (step 10, 2026-11-28):** driver wiring — `umbrella --supervised
+  [--deadline-ms N]` hands the entry's CPS to the worker beside it instead of
+  compiling and running it in-process. Measured with the real binary: `RESULT
+  7` from a real invocation, the in-process `entry … compiled, executing`
+  marker absent and `runs in a supervised worker` present; an infinite loop at
+  `--deadline-ms 300` exits non-zero with `did not reply within … after entering
+  its generation` in <5 s; `--deadline-ms` without `--supervised` is a usage
+  error (exit 2). A project document is refused (capabilities are installed
+  in-process only) and a multi-module bundle is refused (one generation per
+  worker); adapters/providers are not refused, so a module calling one fails at
+  worker load with the JIT's unresolved-symbol error. New harness case
+  `SUITE_UMBRELLA_SUPERVISED` (3 tests); `cli` suite 20 tests.
+- **Done (step 11, 2026-11-29):** the worker maps adapter cdylibs before it
+  loads its generation: repeatable `--adapter <cdylib>` goes through
+  `policy::dlopen` (`RTLD_NOW|RTLD_GLOBAL`, the driver's no-document mapping,
+  so the JIT's global resolver sees the same symbols), and a mapping failure
+  exits 1 before any frame is served. Three `rustc`-built fixtures measure it
+  through the worker's own load path: a `.init_array` initializer that writes a
+  marker file (positive control — the file exists only if the worker ran the
+  constructor), a constructor that never returns (`Timeout { entered: false }`
+  in <5 s, because the hang is inside `dlopen` and no generation exists yet),
+  and an absent library (`Exit { code: Some(1), entered: false }` naming the
+  path). Suite now 17 tests, harness pin 17. The driver does not pass
+  `--adapter` yet, and exports are mapped for their initializer/global symbols
+  rather than registered by exact address (`adapters::load_for_jit`), so a
+  capability-aware supervised run is still the next step; callback deadlocks
+  remain unreachable until a module-facing callback ABI exists (U22).
+- **Done (step 12, 2026-11-29):** the driver now hands the worker both the
+  authority and the mediated artifact. In a supervised run it builds the
+  adapter crate but does **not** map it (mapping it in the driver would run its
+  initializer in the process the worker exists to keep native code out of), and
+  `run_supervised` passes `--adapter <crate>` together with the run's
+  `--manifest`. The worker installs that manifest with
+  `safestos_load_auth_manifest` before it maps anything or compiles the
+  generation, so every gated call is decided by the document the driver
+  preflighted instead of by an absent engine (which denies); a manifest the
+  loader rejects exits 1 before serving. Measured end to end with a tiny
+  `rustc`-built provider crate and a hand-built CPS calling
+  `rs_narrow__adapter`: with the grant, `RESULT 7` and the driver's stderr says
+  the worker maps the wrappers (and never `built and loaded`); with a different
+  grant, the worker refuses the call (`UK-4001 … rs_narrow__adapter`) and the
+  run exits non-zero. Supervised harness case pin now 5; `worker_ipc` stays 17.
+  Project documents are still refused (capabilities are installed in-process
+  only), so grants reach the worker only as `--manifest`; exports are mapped
+  globally rather than registered by exact address, and for a no-document run
+  the driver still maps the provider before the front end, so that provider
+  initializer runs in both processes.
+- **Done (step 13, 2026-11-29):** exact-address adapter exports in the worker.
+  `adapters::register_exports` is the registration half of `load_for_jit`
+  (symbol list in, `dlsym` scoped to one image, collision check, then
+  `register_static_symbol`) now shared by both; the worker's `--adapter` entry
+  carries the exports named by the following `--adapter-exports`, and
+  `load_adapters` registers them after mapping and before the generation is
+  compiled. The driver's `build_adapters` returns the built crate's export list
+  and `run_supervised` passes `--adapter <crate> --adapter-exports <a,b,…>`.
+  Measured with a decoy control: two cdylibs export the same probe (99 / 7), the
+  decoy is mapped first, and the same CPS returns `99` without registration but
+  `7` with it — so the exact address, not global first-match, answers. A symbol
+  the image does not export exits 1 before serving; `--adapter-exports` without
+  a preceding `--adapter` and an empty symbol are usage errors. `worker_ipc`
+  suite now 19 tests (harness pin 19), supervised 5. Libraries stay mapped
+  globally because that scope is what lets a word-native `rs_*` call reach its
+  provider through the adapter's `DT_NEEDED`; the provider itself is not
+  registered by address, and the worker keeps no retirement/drain hooks since
+  it loads one generation by construction.
+- **Done (step 14, 2026-11-29):** a project document is supervised instead of
+  refused. `project::{auth_engine, bind_instance, install_capabilities}` are the
+  shared pieces (the in-process run now calls them too, so its transcript is
+  unchanged); the worker's `--project` loads the document, builds the grant
+  engine (a separate `--manifest` still wins, as in the driver), binds its
+  instance, enters the caller scope and installs the capability set before any
+  library is mapped or compiled; a failure exits 1 before serving. `--provider`
+  + `--provider-exports` maps the admitted cdylib with `ProviderSet::load`
+  (`RTLD_LOCAL`, exact-address registration). The driver no longer refuses
+  `--supervised` with a document, no longer maps the provider itself for such a
+  run, and passes `--project`/`--provider`/`--provider-exports`. Measured: a
+  document admitting a `rustc` cdylib by sha256, granting `rs_add` and declaring
+  capabilities yields `RESULT 7` from a supervised worker and creates the state
+  directory (proof the install ran there); a document whose network trust anchor
+  is absent parses and preflights but fails in the worker's
+  `install_capabilities` with `cannot construct capabilities`. Supervised suite
+  now 7 tests (harness pin 7); entry 12, policy 6 and the library's project tests
+  16 still pass. Multi-module bundles remain refused, and a no-project run still
+  maps its provider in the driver because it has no declared exports to hand
+  over.
+- **Done (step 15, 2026-11-29):** a capability verb is exercised through the
+  supervised worker, not just its installation. A hand-built CPS does
+  `{ let h = rs_cap_dir_open(); return rs_cap_close(h); }`; through the project
+  path it returns `RESULT 0`, so the worker's installed table answered the open
+  with a live handle and accepted its close. The control removes `capabilities`
+  from the same document while leaving both verbs granted: the calls compile and
+  the same CPS returns a negative code, so the success is the table and not any
+  installed-looking setup. Supervised suite now 8 tests (harness pin 8); no
+  production source changed. The pair takes no buffers, so `rs_cap_write`/
+  `rs_cap_read` with paths and a network verb remain fixtures to add.
+- **Done (step 16, 2026-11-29):** the supervised worker binds the provider from
+  the document's *declared ABI*, not the trusted pin list. `project::
+  declared_provider_abi` returns the `rs_*` grants that are not generated
+  wrappers and that the library defines; the driver passes only `--provider
+  <path>` and the worker computes the list itself, mapping through
+  `ProviderSet::load` when it is non-empty and through the new
+  `ProviderSet::map_only` (map, register nothing) when the document grants no
+  provider call. `provider_exports` in the driver composes the same function and
+  still includes the trusted pin list for the in-process path, whose behaviour
+  is unchanged. Measured by a unit test that feeds the ABI a pinned-but-ungranted
+  symbol, a bridge verb and a wrapper (only the granted provider symbols come
+  back), by a `map_only` unit test (mapping registers nothing), and end to end:
+  the capability-verb supervised test now grants no provider symbol (`rs_add` is
+  only the artifact pin), so it exercises `map_only`, and `RESULT 0` still comes
+  from the installed capability table. Lib 157, supervised 8, entry 12, policy 6,
+  harness pass.
+- **Done (step 17, 2026-11-29):** `rs_cap_write`/`rs_cap_read` with real path and
+  data buffers through the supervised worker. The hand-built CPS builds
+  `note.txt` as a `Span` constant (`0x21`), decomposes it with `__slot_get` into
+  data pointer and size, stores a known 64-bit word in an `au_calloc` buffer,
+  calls `rs_cap_write(handle, path_ptr, path_len, data_ptr, 8)`, then reads the
+  file back into a second buffer and returns that buffer's first word. Through
+  the project path the run returns `RESULT 72623859790382856`, the value only a
+  real read-back can produce, and the test independently compares
+  `state/note.txt` with `word.to_le_bytes()` via `std::fs` — the filesystem, not
+  the module, is the oracle for the write. The control removes `capabilities`
+  while leaving all three verbs granted: the same CPS then returns a different
+  value and creates no file, so the round trip needed the installed table.
+  Opening with `read,write` alone fails at creation (`-5`), which is the rights
+  check firing; the fixture grants `create,read,write`. Supervised suite now 9
+  tests (harness pin 9); no production source changed. One 8-byte word is
+  written (the JIT moves words, not bytes), and a network verb and root-index
+  open remain fixtures to add.
+- **Done (step 18, 2026-11-29):** a declared root is opened **by index** through
+  the supervised worker. The document declares
+  `roots: [{path: "data", rights: "create,read,write"}]`; the hand-built CPS
+  calls `rs_cap_open_root(1)` (no path crosses the boundary), writes a known
+  word to `note.txt` under it, reads it back and returns it, so the run prints
+  the word and the test compares `state/data/note.txt` with its little-endian
+  bytes. The inspection that made the test honest: an approved root lives
+  inside the instance's state directory (`state/data/`), not beside the
+  document, so the assertion is about the real containment boundary. Controls:
+  the same root with `read` only opens a handle but refuses the write (no file,
+  no round-trip word), and `rs_cap_open_root(9)` returns a negative code, so a
+  module can pick among approved roots but cannot invent one. Supervised suite
+  now 10 tests (harness pin 10); no production source changed. Only the
+  directory root kind is exercised; a network verb remains the next fixture.
+- **Done (step 19, 2026-11-29):** a granted loopback dial through the supervised
+  worker. The document's `capabilities.network` block approves
+  `127.0.0.1:<port>`; the hand-built CPS opens a net capability, dials that
+  endpoint, writes `PING`, reads the reply and returns its length. The test
+  binds a real listener before the run, asserts it received exactly `PING` and
+  replied `PONG`, and only then accepts `RESULT 4` — the peer, not the module,
+  is the oracle that bytes crossed the socket. The control removes only
+  `capabilities.network` while leaving all five verbs granted: the run returns
+  a negative code and a second non-blocking listener is never accepted, so the
+  refusal is the missing policy rather than a denied symbol. Supervised suite
+  now 11 tests (harness pin 11); no production source changed. Plain TCP only
+  (`tls = 0`); TLS, the peer/send/query verbs and non-loopback `allow_ips`
+  remain unexercised.
+- **Done (step 20, 2026-11-29):** the worker's address-space bound — the
+  `rlimit` half of requirement 2 that was missing entirely. `worker::Limits {
+  address_space_bytes }` is applied as `RLIMIT_AS` in a `pre_exec` hook (one
+  syscall between fork and exec, so the worker cannot raise it again), and
+  `--supervised --worker-memory-mb <n>` is the driver knob; the flag without
+  `--supervised` is a usage error (exit 2) and the worker line reports the bound
+  it applied. Measured with one generation that calls `au_calloc(1, 8 GiB)` and
+  reads the first word: unbound it prints `RESULT 0` (the control), under a
+  6144 MiB cap it exits without replying *after entering* its generation (the
+  allocation fails, the null read faults), and under 128 MiB it exits *before*
+  entering — because the JIT reserves 4 GiB of address space for its arena, a
+  finding worth keeping: any useful cap must exceed the arena, and a smaller one
+  is a load-time failure, not a runtime one. Both sides of the effect boundary
+  are therefore exercised by a limit rather than only by crashes. Supervised
+  suite now 12 tests (harness pin 12); `RLIMIT_CPU` is deliberately not set
+  (the deadline bounds time) and disk stays bounded by the state-dir quota.
+- **Done (step 21, 2026-11-29):** the peer allowlist and the `send`/`query`
+  pair through the supervised worker. The document states
+  `capabilities.peers: ["sink"]` (plus a `network` block, since that is what
+  makes `rs_cap_net_open` issue a `Net` handle at all); the hand-built CPS opens
+  the handle, builds the peer id and a `PING` payload as `Span` constants,
+  decomposes both with `__slot_get` and calls `rs_cap_send`, returning the
+  request id. The run prints `RESULT 1` — the first id a fresh handle assigns —
+  and `state/sink.log` does not exist, because nothing in a worker settles a
+  request: a queue entry is not a delivery. A second CPS returns
+  `rs_cap_query(net, id, 0, 0)` instead and prints `RESULT 0`, the pending
+  state. The control changes only the peer list (to `["other"]`): the same CPS
+  now names `sink`, which the document did not approve, and `send` refuses it
+  with `-4` (`CAP_ERR_BAD_ARG`) before any request exists, still with no sink
+  file. Supervised suite now 13 tests (harness pin 13); no production source
+  changed. TLS (`tls = 1`) and a non-loopback `allow_ips` refusal remain
+  unexercised, and a settled request (a transport, or the demo sink's
+  `settle`) is still only reachable from the bridge's own tests.
+- **Done (step 22, 2026-11-29):** the address-range half of the network
+  authority. A project document can approve an endpoint by name while the
+  address it resolves to lies outside every approved range, and the dial is
+  refused **before** a socket is opened: with
+  `endpoints: ["127.0.0.1:<port>"]` and `allow_ips: ["10.0.0.0/8"]` the
+  supervised run of `ping_loopback` returns `-5` (`CAP_ERR_REFUSED`) and a
+  non-blocking listener on that exact port is never accepted. The control
+  rewrites only the range list to `127.0.0.1`; the same CPS then completes the
+  ping (`RESULT 4`, listener saw `PING` and replied `PONG`), so the refusal is
+  the range and not a listener that never worked. The endpoint list is
+  unchanged between the two runs, and the endpoint-approval check and the
+  range check share the `Denied`/`-5` code, so the test's oracle for "which
+  check fired" is the document difference plus the unaccepted socket rather
+  than the code alone. Supervised suite now 14 tests (harness pin 14); no
+  production source changed. TLS (`tls = 1`) is the one network mode left
+  unexercised through the worker.
+- **Done (step 23, 2026-11-29):** the TLS mode, through the worker. The test
+  generates a CA and a server certificate for `127.0.0.1` with `rcgen` (already
+  a dev-dependency; the anchor is written as DER, which `certs_from_pem`
+  accepts), serves `PONG` from a `rustls` listener in the test process, and the
+  document points `capabilities.network.ca` at the anchor. The supervised run of
+  `ping_loopback(port, 1)` returns `RESULT 4`, and the listener only gets that
+  far by completing the handshake and reading `PING` through a
+  `rustls::StreamOwned`, so the value is a real encrypted round trip rather
+  than a plaintext one. The control drops only the anchor: `dial_only(port, 1)`
+  — a CPS that returns the dial's own code, because a full ping masks it behind
+  the refused read (found while writing this fixture: `-5` was the read, not
+  the dial) — reads `-10` (`CAP_ERR_TLS`), and a second non-blocking listener on
+  the approved port is never accepted, so a missing anchor is a refusal and
+  never a downgrade. Supervised suite now 15 tests (harness pin 15); no
+  production source changed. The fixture trusts one IP SAN; an expired chain is
+  not exercised through the worker, and mutual TLS through a project document is
+  still untried (name mismatch moved to step 24).
+- **Done (step 24, 2026-11-29):** hostname verification through the worker, the
+  other half of what a trust anchor means. The document from step 23 is reused
+  unchanged — same approved endpoint, same approved range, same verbs — and the
+  server certificate is still signed by the anchor's CA and still well-formed;
+  the only difference is its single SAN, `127.0.0.2`, while the module dials
+  `127.0.0.1`. `dial_only(port, 1)` returns `-10` (`CAP_ERR_TLS`) and the peer's
+  own `rustls::StreamOwned` sees the read fail, so the `-10` is the client's
+  hostname check refusing a CA-valid certificate rather than the listener being
+  unreachable. `tls_identity` now takes the SAN as a parameter (the step-23 test
+  passes `127.0.0.1`), which is what makes the two cases differ in one value;
+  the matched case still returns `RESULT 4`. Supervised suite now 16 tests
+  (harness pin 16); no production source changed. An expired chain and mutual
+  TLS remained the gaps left by this step; the chain moved to step 25.
+- **Done (step 25, 2026-11-29):** the validity half of certificate checking
+  through the worker. `tls_identity_with(dir, san, expired)` gives the server a
+  leaf whose name matches the dial (`127.0.0.1`) and whose chain ends in the
+  document's anchor, but whose window is 2020-01-01…2020-12-31; the CA stays
+  valid 2019–2031, so the leaf's expiry is the only defect. Date construction
+  uses `rcgen::date_time_ymd`, so no dependency was added. The supervised run of
+  `dial_only(port, 1)` returns `-10` (`CAP_ERR_TLS`) and the peer's read fails,
+  so validity is checked rather than inferred from chain presence; if rustls
+  ignored validity the handshake would succeed, the peer would read `PING`, and
+  the run would return a non-negative code. Supervised suite now 17 tests
+  (harness pin 17); no production source changed. Mutual TLS through a project
+  document is the one capability-adjacent transport path left untried, and it
+  needs a production change (the bridge builds its client config with
+  `with_no_client_auth()`), not a fixture.
+- **Done (step 26, 2026-11-29):** the per-operation network deadline, as a read
+  bound rather than a dial bound. The document's block carries
+  `timeout_ms: 300` (`project_with_timeout`); the test's listener accepts the
+  dial and then holds the socket for 1.5 s without reading or writing, so the
+  module's `rs_cap_net_read` hits the socket timeout. `ping_loopback(port, 0)`
+  returns `RESULT -9` (`CAP_ERR_TIMEOUT`) while the run's `--deadline-ms` is
+  30 s, so the code is the document's deadline inside the worker, not the
+  parent killing the process; a peer that closed instead would give a clean
+  zero-byte read (`RESULT 0`), and an unbounded read would leave no `RESULT` at
+  all. A loose elapsed assertion (< 10 s) only guards that boundary. Supervised
+  suite now 18 tests (harness pin 18); no production source changed. The dial
+  deadline and the write deadline share the same policy value and are not
+  separately exercised.
+- **Done (step 27, 2026-11-29):** the disk quota, through the worker. The
+  document's `quota_bytes` is set to 12 (`project_with_quota`); the module writes
+  the same 8-byte file twice, and `write_twice` returns the *second* write's
+  code, so `RESULT -6` (`CAP_ERR_TOO_LONG`) is the quota refusing after the first
+  write was charged. The charge precedes opening the descriptor, so the file
+  still holds the first word — checked with `std::fs`, not through the module.
+  Control: the same CPS against the same document with `quota_bytes: 4096`
+  returns `RESULT 8` and the file is written, so `-6` is the quota and not a
+  broken verb. Supervised suite now 19 tests (harness pin 19); no production
+  source changed. The quota is cumulative per capability set and never refunds a
+  delete; only the refusal path is exercised here, not that accounting across
+  several files.
+- **Done (step 28, 2026-11-29):** path confinement. The module hands
+  `rs_cap_write` the literal `../escaped.txt` through the directory capability;
+  the bridge's `components` check refuses any `..` component before opening
+  anything, so the answer is `RESULT -5` (`CAP_ERR_REFUSED`, `FsError::Escape`'s
+  code) and `dir/escaped.txt` — one level above the granted `state/` — does not
+  exist. The control writes `note.txt` through the same handle: `RESULT 8` and
+  the bytes land under `state/`, so the refusal is the path, not the verb.
+  Supervised suite now 20 tests (harness pin 20); no production source changed.
+  Absolute paths, NUL bytes and symlinks are refused by the same `components` /
+  `open_final` code and are not separately exercised through the worker.
+- **Done (step 29, 2026-11-29):** revocation of a handle the module holds. The
+  CPS writes `note.txt`, calls `rs_cap_revoke` on its own directory handle, then
+  writes again; the second write is `RESULT -8` (`CAP_ERR_REVOKED`, from
+  `with_fs_handle`'s `entry.revoked` branch) and the first write's bytes are
+  still on disk, because revoking withdraws the authority rather than undoing
+  the work. The control runs the same two writes without the revoke and gets
+  `RESULT 8`, so `-8` is the withdrawal and not the repeated write. Supervised
+  suite now 21 tests (harness pin 21); no production source changed. Only the
+  module-assisted handle revoke is exercised; `revoke_all` (the instance's whole
+  set, e.g. on unload or hot-swap) has no module-facing verb and would need a
+  driver-level event.
+- **Done (step 30, 2026-11-29):** an unprovided network operation. The module
+  calls `rs_cap_net_unsupported("udp")` against a document whose block grants
+  outbound TCP: `RESULT -11` (`CAP_ERR_UNSUPPORTED`), a named answer rather than
+  a library default. Two controls separate the three answers: an unknown word
+  (`smtp`) is refused as a non-operation (`-5`, `NetError::Denied`), and the same
+  CPS with the `network` block removed gets `-5` because there is no policy to
+  consult — so `-11` is a policy decision, not a blanket refusal. Supervised
+  suite now 22 tests (harness pin 22); no production source changed. The verb is
+  answered, not attempted: the test shows the documented refusal, not that a UDP
+  or listen request would otherwise have been served.
+- **Done (step 31, 2026-11-29):** a path the module deleted. One generation
+  writes `note.txt`, calls `rs_cap_delete` on the same handle, then reads the
+  name back: `RESULT -7` (`CAP_ERR_NOT_FOUND`, the code `FsError::NotFound`
+  maps to), so the delete is visible to the next verb instead of leaving a
+  cached copy. The oracle is the filesystem: `state/note.txt` does not exist
+  after the run and nothing else removed it. The control is the identical
+  write-and-read generation without the delete — `RESULT <word>` and the bytes
+  on disk — which is what attributes the `-7` to the removal rather than to a
+  document whose write or read right is missing. Supervised   suite now 23 tests (harness pin 23); no production source changed. Only the
+  missing-file answer is exercised: a delete of an already-deleted name and
+  delete-vs-refund quota accounting have no worker-level fixture yet.
+- **Done (step 32, 2026-11-29):** the `rename` verb, through the worker. One
+  generation writes `note.txt`, calls `rs_cap_rename` to `moved.txt`, then reads
+  `moved.txt` — a name it never wrote — so `RESULT <word>` is the file having
+  moved rather than a value read back from where it was written. The oracle is
+  the filesystem: `state/note.txt` is gone and `state/moved.txt` holds the exact
+  8 bytes. The control renames a name the capability does not hold; the answer
+  is `RESULT -7` (`CAP_ERR_NOT_FOUND` from `stat_at`'s `ENOENT`), which a verb
+  that reported success without touching the filesystem could not produce, and
+  the refused rename creates no target. Supervised suite now 24 tests (harness
+  pin 24); no production source changed. Only the move within one capability is
+  exercised: renaming into an existing name (`FsError::Exists` → `-5`) and a
+  rename across two declared roots have no worker-level fixture yet.
 
 1. Run **one loaded native generation per supervised worker process** for the
    production profile, containing legacy global auth/symbol/loader state.
@@ -794,14 +1267,290 @@ worker binary/IPC framing, invocation state, crash/timeout fixtures.
 (Lifecycle containment only; `U26` establishes sandbox/escape claims.)
 
 ### U24 — Fuzz, sanitize and mutation-test the boundaries
-**Status:** `pending`. **Depends:** U10b/U14/U15/U16/U19/U20/U23.
+**Status:** `passed within stated profile`. **Depends:** U10b/U14/U15/U16/U19/U20/U23.
 **Cases:** HAR04, CPS05 and matrix controls.
 **Files:** **new** parser/descriptor/CPS/IPC fuzz targets, regression corpus,
 `scripts/test-umbrella` `robustness` lane.
 
+- **Done (step 1, 2026-11-29):** the worker IPC frame decoder, under a
+  fixed-seed corpus. `umbrella/tests/fuzz_frames.rs` drives `worker::decode`
+  with 8000 generated inputs from four seeds, each case a seeded xorshift shape:
+  short input, a header of unconstrained fields, a header whose declared length
+  is one of the boundaries (0, uniform, `MAX_PAYLOAD`, `MAX_PAYLOAD + 1`,
+  `u32::MAX`), a valid frame truncated at a random point, and a valid frame with
+  one bit flipped. The test asserts the decoder's *invariants* for every answer,
+  not a table: a decoded frame consumes exactly its header plus the payload it
+  returned and never more than the input; `Incomplete` only for bytes the caller
+  has not supplied and never below `HEADER_LEN`; `TooLarge` only above
+  `MAX_PAYLOAD` and decidable from the header; `ForeignInstance` only for
+  another identity; `BadMagic`/`UnsupportedVersion`/`UnknownKind` only for
+  inputs that carry them. Two fixed cases keep the corpus honest: a well-formed
+  frame must decode, and `encode` must refuse a payload above the limit; the
+  loop also requires that more than 100 generated inputs were accepted, so it
+  cannot pass by only exercising refusals. A failure prints seed, iteration,
+  shape, expected identity and the input in hex — deterministic, so no corpus
+  directory is needed to reproduce it. 3 tests; no production source changed.
+  The corpus is not coverage-guided and covers one boundary only: steps 2, 5,
+  6 and 10 add the CPS header/IR, the JSON project, the CLI, the Cargo stream,
+  descriptor text, status tags and handle words. Since step 4 it is pinned as
+  `SUITE_UMBRELLA_FUZZ_FRAMES` in the `robustness` lane.
+
+- **Done (step 2, 2026-11-30):** the CPS header/IR boundary, under a fixed-seed
+  corpus. `safestos/cranelift/tests/cps_fuzz.rs` drives `cps::compile_cps_to_clif`
+  through `CaptureModule` with 1200 generated modules from four seeds, in seven
+  shapes: pure noise, a magic field with nothing behind it, valid magic with
+  hostile header fields (module-name length, function count), one function
+  header with a wrong body length, a generated body through the real emitter, a
+  valid module truncated at a random point, and a valid module with one bit
+  flipped. The body generator crosses `0x07`/`0x04` intrinsic calls at and below
+  their minimum arity in tail, value (`let`) and store positions, unknown
+  opcodes, string literals with declared lengths past the input, and arbitrary
+  bytes. Every input must return `Ok(CpsModule)` or `Err(String)`: a panic is
+  caught and reported as a corpus failure with seed, iteration, shape and hex
+  input, and an accepted module must have matching name and signature tables.
+  The corpus is not vacuous in either direction (at least 20 accepted, at least
+  500 refused).
+  The corpus immediately found a real panic: `__record_new` (and the other
+  intrinsics the emitter lowers by indexing `args`) indexed an empty argument
+  vector and aborted the compile at `cps.rs:392`. The fix is
+  `check_intrinsic_arity`, called in both `emit_expr` and `emit_stmt_list`
+  before operands are emitted: `__slot_get`/`__ptr_slot_get` need 2 operands,
+  `__deref`/`__record_new` need 1, `__union_new` needs 2, and anything short is
+  an `Err` naming the intrinsic and its declared count. That is the only
+  production change this step. 3 tests; `cargo test --offline --test cps_fuzz`
+  → 3 passed, and `--test cps_tests` still green.   The corpus is not
+  coverage-guided; nesting depth is bounded by the generator, so a
+  deeply-nested body is not exercised. Steps 5–6 cover the JSON project and the
+  CLI; step 10 covers the Cargo stream, descriptor text, status tags and handle
+  words. Since step 4 it is pinned as `SUITE_CPS_FUZZ` in the `robustness`
+  lane.
+
+- **Done (step 4, 2026-11-30):** the plan's `robustness` lane exists and pins
+  both corpora. `scripts/test-umbrella` gains `SUITE_CPS_FUZZ`
+  (`safestos/cranelift`, release, 3 tests) and `SUITE_UMBRELLA_FUZZ_FRAMES`
+  (`umbrella`, debug, 3 tests), both required, plus `ROBUSTNESS_SUITES` so the
+  suite-case comprehension assigns them to `robustness` rather than `build`;
+  `REQUIRED_CASES["robustness"]` pins both, and `_validate_inventory` already
+  refuses a required case missing, unrequired, or in another lane. The `build`
+  lane's inventory is unchanged (`--lane build` still selects its 30 cases, not
+  these two). `python3 scripts/test-umbrella --lane robustness --json` →
+  **2 pass, 0 fail, exit 0** (see `docs/umbrella/EXECUTION.md`). No test or
+  production source changed. Steps 5–6 added `SUITE_UMBRELLA_FUZZ_PROJECT` and
+  `SUITE_UMBRELLA_FUZZ_CLI` with the same wiring, so the lane now selects four
+  corpora; `--lane build` remains 30 cases.
+
+- **Done (step 5, 2026-11-30):** the project JSON boundary, under a
+  fixed-seed corpus. `umbrella/tests/fuzz_project.rs` drives
+  `project::parse` with 1200 generated documents from four seeds in nine
+  shapes: noise, a valid document truncated at a random byte, a valid document
+  with one byte replaced, a wholly valid document assembled from the schema's
+  own vocabulary (so the accepting path is exercised, not only refusals), an
+  unknown field in each section, a value of the wrong JSON type, 120–320-deep
+  nesting, a duplicate key, and numeric edges (`u64::MAX`, `u64::MAX + 1`,
+  `-1`, `1e400`, `null`). Every input must return `Ok(Project)` or `Err(String)`:
+  a panic is caught and reported with seed, iteration, shape and the document
+  text; an error must be non-empty and name the document path; an accepted
+  document must satisfy the invariants `validate` promises (schema 1, a named
+  module with sources, prefixed grant symbols, relative non-escaping roots, a
+  non-empty identity) and must still build an `auth_engine`, because the grant
+  list exists for that consumer. Non-vacuity in both directions (≥ 20 accepted,
+  ≥ 500 refused). Two further tests pin the accepting path (200 assembled
+  documents parse and re-check) and the strictness controls (an unknown field
+  in every top-level section is refused by name; 400-deep nesting is refused,
+  never overflowed). 3 tests; no production change.
+
+- **Done (step 6, 2026-11-30):** the CLI grammar, under a fixed-seed corpus.
+  `umbrella/tests/fuzz_cli.rs` drives `cli::parse` with 1600 generated argument
+  vectors from four seeds in nine shapes: noise over the interesting-token
+  alphabet, a valid prefix plus noise, a repeated single-valued option, a
+  repeated switch, a truncated/extended option name, an option in value
+  position, invalid UTF-8 in a path and in `--entry`, `--expect` at its i64
+  edges and malformed, and a `--` tail of option-shaped tokens. Every vector
+  must return `Ok` or `Err(UsageError)` and never panic; a usage error has a
+  non-empty message; `--help`/`--version` are an action only before `--`; an
+  accepted `Run` has a non-empty entry, no empty module, and preserves every
+  non-empty token after `--` as a module path in order. Two further tests
+  restate UR12's defects as controls (a prefix is not an option; `--entry
+  --expect 7` never consumes the flag; `--expect -7` is the one negative value;
+  `--` makes `--help` a path) and require every single-valued option and every
+  switch to refuse a repeat by name. 3 tests; no production change.
+
+- **Done (step 8, 2026-11-30 — plan item 2, ASan/LSan half):** the
+  same pure-Rust targets the Miri half covers, under AddressSanitizer (which
+  includes LeakSanitizer on this host). Nightly 1.102.0 (`2be539647`) already
+  carried `rust-src` from the Miri step.
+  `cd safestos/adapter-rt && RUSTFLAGS="-Zsanitizer=address" cargo +nightly
+  test --target aarch64-unknown-linux-gnu --offline` → **35 passed, 0 failed,
+  exit 0** (the adapter/handle/callback tests, unchanged from the Miri count),
+  and `cd umbrella && RUSTFLAGS="-Zsanitizer=address" cargo +nightly test
+  --target aarch64-unknown-linux-gnu --offline --no-default-features --lib
+  --test worker_ipc` → **lib: 158 passed, 0 failed**; `worker_ipc`: **18
+  passed, 1 failed**. The one failure is the suite's *deliberate*
+  null-dereference fixture (`a_null_dereference_is_a_worker_fault_not_a_result`):
+  it expects the worker to die by SIGSEGV, and ASan's SEGV handler catches the
+  intended fault first and exits 1, so the test sees an exit code where it
+  expects a signal. It is neither a sanitizer finding in the worker nor a test
+  regression: re-running with `ASAN_OPTIONS=detect_leaks=1:handle_segv=0` gives
+  **19 passed, 0 failed, exit 0**, which pins the cause to the ASan handler.
+  No `ERROR: AddressSanitizer`, `SUMMARY: AddressSanitizer` or LeakSanitizer
+  report appears in any run. ASan is verifiably active rather than assumed:
+  the test binary carries 447 `__asan*` symbols and prints the runtime's
+  initialisation banner (`verbose=1`), including its `__isoc99_*` interceptor
+  warnings on this glibc.
+  Two limits are recorded rather than hidden. `-Zbuild-std` (instrumenting
+  `std` too) produces a binary that **segfaults at startup on this host before
+  the test harness runs** (even `--list`), with no ASan report; the
+  crate-instrumented build above is the one used, so `std` itself is not
+  instrumented. Cranelift/JIT-generated code and the `supervised`/JIT suites
+  are not instrumented, so they are outside what this run covers.
+
+- **Done (step 9, 2026-11-30):** the `robustness` lane selects all four
+  corpora and holds them together. `python3 scripts/test-umbrella --lane
+  robustness --json` → **4 selected, 4 pass, 0 fail, 0 gap, exit 0**, cases
+  1 168 736.5 ms: `SUITE_CPS_FUZZ` 3 passed (1 035 311.7 ms, a release relink),
+  `SUITE_UMBRELLA_FUZZ_CLI` 3 passed (101 654.0 ms), `SUITE_UMBRELLA_FUZZ_FRAMES`
+  3 passed (16 271.3 ms), `SUITE_UMBRELLA_FUZZ_PROJECT` 3 passed (15 382.3 ms).
+  The two new suites are required cases, so a corpus that loses a test is red;
+  `--lane build` still selects its 30 cases.
+
+- **Done (step 7, 2026-11-30 — plan item 3):** all ten required negative
+  mutation controls exist as a `mutation` lane. **new**
+  `scripts/umbrella-mutation-controls` owns the anchors and the verdict; each
+  control records the matrix row it verifies, reads the target file, requires
+  its baseline command green, applies exactly one replacement (an anchor that
+  matches zero or more than one time is a failure, never a silent no-op),
+  requires the named detector tests to print `... FAILED` while a named
+  unaffected test still prints `... ok`, then restores the original bytes and
+  requires the sha256 to match. A killed run leaves a
+  `.umbrella-mutation-backup` beside the file; the next run (or `--restore`)
+  puts it back before reading the tree, which is how an interrupted run is
+  recoverable. `scripts/test-umbrella` gains the `mutation` lane, ten required
+  cases `MUT01`–`MUT10`, and `REQUIRED_CASES["mutation"]`; `--lane build`
+  remains its 30 cases.
+  `python3 scripts/test-umbrella --lane mutation --json` → **10 selected, 10
+  pass, 0 fail, 0 gap, exit 0**, cases 1 160 624.8 ms. The controls and the
+  detector that went red: MUT01 first-shared-library selection →
+  `cargo::tests::selects_the_wanted_target_and_ignores_other_shared_libraries`;
+  MUT02 signature comparison → `trust::tests::a_changed_typed_signature_is_refused`;
+  MUT03 generation reuse → `handles::tests::a_slot_whose_generation_would_wrap_is_retired_not_reused`;
+  MUT04 borrow invalidation → `handles::tests::a_live_borrow_blocks_mutation_and_destruction_until_released`;
+  MUT05 capability denial (`..` removal before `openat`) →
+  `d09::handles_are_instance_scoped_bounded_and_never_reach_a_denied_target`;
+  MUT06 native call authorization → `uk_call_denied_under_deny_all` and
+  `uk_call_denied_when_grant_missing`; MUT07 status decoding →
+  `a_status_word_is_checked_and_domain_edges_are_not_statuses`; MUT08 worker
+  deadline group kill → `process::tests::a_hanging_child_is_killed_at_the_deadline_and_reaped`;
+  MUT09 cache CPS digest → `cache::tests::a_stored_artifact_round_trips_and_a_shortened_cps_is_refused`;
+  MUT10 demo success claim → the harness `HAR02` case ("demo claims success
+  (`PASS`)"). MUT05 and MUT06 run the bridge's debug test binaries: the
+  control is about a decision, not optimized code, and release relinking cost
+  more than the rest of the lane.
+  **Deviation:** the matrix says "disposable worktree/copy". A separate
+  worktree would rebuild the crate per control (the bridge release link alone
+  is ~20 min on this host), so the driver mutates the file in place, keeps the
+  original bytes in memory and in a backup file, and re-hashes after restore.
+  The guarantee the wording is for — the tested sources are unchanged at the
+  end, and no control can leave a mutation behind — is asserted rather than
+  assumed; what is not provided is process isolation from a concurrent reader
+  of the tree while a control runs.
+
+- **Done (step 3, 2026-11-30 — plan item 2, Miri half):** Miri is not available
+  on the repo's pinned 1.99.0 stable toolchain (`the 'miri' component … is not
+  available`), so a minimal nightly was installed for this run only
+  (`rustup toolchain install nightly --profile minimal --component miri` →
+  rustc 1.102.0-nightly, `2be539647`, 2026-11-29). `cd safestos/adapter-rt &&
+  cargo +nightly miri test` → **35 passed, 0 failed**, exit 0: the scalar codec
+  in `adapters.rs` (9 — encode/decode roundtrips, float bit preservation,
+  checked narrowing, versioned encoding), `handles.rs` (14 — word pairs,
+  view/mutable tokens, generations, live-borrow refusal, drain), and
+  `callbacks.rs` (12 — affine call scopes and thread affinity); `libc` is the
+  crate's only dependency. `cd umbrella && cargo +nightly miri test
+  --no-default-features --test fuzz_frames` → **3 passed, 0 failed** (102.44 s),
+  exit 0: the worker IPC frame codec from step 1 under Miri, 8000 generated
+  inputs, kernel feature off. No production source changed this step.
+  Miri's own diagnostic is recorded rather than ignored: `callbacks.rs:362`
+  casts a stored integer back to `*mut c_void`, so Miri warns it may miss
+  pointer bugs behind exposed provenance. Cranelift/JIT code cannot run under
+  Miri at all. The ASan/LSan half of this item is step 8, below.
+
+- **Done (step 10, 2026-11-30):** the four remaining boundaries, each as a
+  fixed-seed corpus in the same style. **new** `umbrella/tests/fuzz_cargo.rs`
+  (2 tests) drives `cargo::select_shared_artifact` with 1200 streams from four
+  seeds in ten shapes — noise, truncation, one random JSON line, one matching
+  cdylib artifact (accepted), two distinct matches (refused), a matching target
+  that is not a cdylib, a matching artifact followed by
+  `build-finished success=false`, only another package/target, a malformed
+  artifact line, and the same artifact repeated. Every answer must be
+  `Ok(PathBuf)` or `Err(String)` and deterministic; an accepted path must be a
+  shared-library filename from a line naming the wanted `package_id`/target and
+  declaring `cdylib`, and no selection may survive a failed build. **new**
+  `umbrella/tests/fuzz_descriptors.rs` (3 tests) drives
+  `Adapter::parse_descriptor`/`parse_descriptors` with 1200 documents from four
+  seeds in ten shapes (noise, truncation, bit flip, valid with random tags and
+  union, unknown field, bad status tags, numeric edges, duplicate symbol,
+  missing line, untransportable value); an accepted descriptor must satisfy the
+  schema/ABI/Unit/tag/union invariants and round-trip through
+  `descriptor_text`, and whole documents keep one block per symbol. **new**
+  `safestos/adapter-rt/tests/fuzz_status.rs` (2 tests) sends 4096 words from
+  four seeds through `Status::from_word`: `0`/`1`/`2` decode and round-trip,
+  every other value is `Err(word)` carrying the word, and the i64 edges `-1`,
+  `MIN`, `MIN+1`, `MAX`, `MAX-1`, `3` stay domain results. **new**
+  `safestos/adapter-rt/tests/fuzz_handle_words.rs` (2 tests) sends 4000 word
+  pairs through a three-value `HandleRegistry`: a null pair is `Malformed`, a
+  foreign owner `ForeignOwner`, an unloaded provider `StaleProvider`, an
+  untouched or moved-on slot `Stale`, and only a pair minted for a live slot
+  reads that value; `handle_from_words` preserves both words exactly and a read
+  never changes the live count. All four are wired as required cases —
+  `SUITE_UMBRELLA_FUZZ_CARGO` (2), `SUITE_UMBRELLA_FUZZ_DESCRIPTORS` (3),
+  `SUITE_ADAPTER_RT_FUZZ_STATUS` (2), `SUITE_ADAPTER_RT_FUZZ_HANDLE_WORDS`
+  (2) — in `ROBUSTNESS_SUITES` and `REQUIRED_CASES["robustness"]`.
+  `cargo test --offline --manifest-path umbrella/Cargo.toml --test fuzz_cargo
+  --test fuzz_descriptors` → 2 + 3 passed; `cargo test --offline
+  --manifest-path safestos/adapter-rt/Cargo.toml --test fuzz_status --test
+  fuzz_handle_words` → 2 + 2 passed. `python3 scripts/test-umbrella --lane
+  robustness --json` → **8 selected, 8 pass, 0 fail, 0 gap, exit 0**, cases
+  4 349.5 ms (the release CPS binary was already built, so this run did not
+  relink it). No production source changed. Like the earlier corpora, a
+  failure prints its seed, iteration, shape and input instead of writing a
+  file; the corpus is still not coverage-guided.
+
+- **Done (step 11, 2026-11-30 — plan item 2 pinned):** the Miri and ASan runs
+  from steps 3 and 8 are now a required `nightly` lane, so they are performed
+  by a lane rather than remembered in prose. `scripts/test-umbrella` gains
+  `LANES` entry `nightly`, `NIGHTLY_CONTROLS`, `NIGHTLY`, `REQUIRED_CASES["nightly"]`,
+  `_nightly_case` and five cases: `MIRI_ADAPTER_RT` (39), `MIRI_UMBRELLA_FUZZ_FRAMES`
+  (3), `ASAN_ADAPTER_RT` (39), `ASAN_UMBRELLA_LIB` (158) and
+  `ASAN_UMBRELLA_WORKER_IPC` (19). Each case probes `cargo +nightly --version`
+  (and `cargo +nightly miri --version` for the Miri half) and raises an
+  explained `[gap]` naming the `rustup` command when the toolchain or component
+  is absent; `--strict` then fails the lane, so an unrunnable sanitizer case is
+  never a pass. The gap path was exercised with a PATH shim whose `cargo`
+  refuses only `+nightly`: the case reports the gap with the install line and
+  exits 0, and `--strict` exits 1. The ASan cases set `RUSTFLAGS=-Zsanitizer=address`, derive the
+  target from `rustc +nightly -vV`'s host (the sanitizer refuses to infer one),
+  use `ASAN_OPTIONS=…:verbosity=1` so the runtime must announce itself
+  (the positive control that the binary is instrumented), refuse any
+  `ERROR:`/`SUMMARY:`/LeakSanitizer report, and pass `handle_segv=0` only for
+  `worker_ipc`, whose deliberate null dereference is a SIGSEGV fixture.
+  `python3 scripts/test-umbrella --lane nightly --keep --json` → **5 selected,
+  5 pass, 0 fail, 0 gap, exit 0**, cases 181 208.2 ms: Miri adapter-rt 39
+  passed (59 734.1 ms, 39.14 s interpreted), Miri `fuzz_frames` 3 passed
+  (116 643.4 ms, 102.44 s), ASan adapter-rt 39 passed (310.7 ms), ASan umbrella
+  `--lib` 158 passed (2 812.0 ms), ASan `worker_ipc` 19 passed (1 705.1 ms).
+  The first run of the lane pinned the adapter count at 35 (the pre-corpus
+  figure) and was red at 39: the crate now has the status and handle-word
+  corpora, 2 + 2, and both Miri and ASan run them too. The pin was corrected to
+  39 and the lane re-run green; it is a count of the crate's own tests, so a new
+  adapter-rt integration test must update the pin and this record together.
+  Limits: nightly is not provisioned by the harness (the lane reports a gap and
+  names the install command), `std` is not instrumented (`-Zbuild-std`
+  segfaults at startup on this host), and Cranelift/JIT code cannot run under
+  Miri or ASan.
+
 1. Fuzz CLI, JSON project, Cargo stream, CPS header/IR, descriptor text, status
    tags, handle words, and worker IPC under size/depth limits; save minimized
-   reproducers.
+   reproducers. All eight boundaries now have a corpus (steps 1–2, 5–6, 10);
+   a failure prints its seed, shape and input rather than writing a file.
 2. Run pure Rust adapter/handle/codec crates under **Miri** and worker/adapter
    tests under **ASan/LSan** (recording JIT limitations explicitly rather than
    silently skipping).
@@ -811,7 +1560,10 @@ worker binary/IPC framing, invocation state, crash/timeout fixtures.
    for intended reason, copy cleaned.
 
 **Accept:** Fixed-seed fuzz corpus green, zero sanitizer errors on covered
-targets, 10/10 mutation controls verified.
+targets, 10/10 mutation controls verified. **Met (2026-11-30):** all eight
+boundaries have a fixed-seed corpus in the `robustness` lane (8/8), all ten
+mutation controls hold in the `mutation` lane (10/10), and the Miri/ASan runs
+are pinned as the required `nightly` lane (5/5, zero sanitizer reports).
 
 ### U25 — Lock artifact identity and package a relocatable toolchain
 **Status:** `pending`. **Depends:** U05/U06b/U07/U08/U10/U10b/U18.
@@ -979,7 +1731,7 @@ host's provider/capability boundary; ordinary projects never require it.
 2. **`U00b` (harness sync + standalone feature decoupling)** — wires all 17 `umbrella/tests/` suites and fixes stale pins (UR21, UR22).
 3. **`U06b` (child supervision, pipe bounds, staging, Cargo checks, exit code)** — closes UR16, UR18 (`2` → `1`), UR19.
 4. **`U15` completion (`JIT_PANIC` + `cranelift_last_error()` check in `main.rs`)** — closes UR17 (P0).
-5. **`U21` + `U22` completion (`TextAdapter` wiring, `__embed$2` JIT memory fix UR23, ordinary Rust library demo, real `rust_kv` e2e)** — closes R3 capability/interop gaps.
+5. **`U21` + `U22` completion (ordinary Rust library demo, real `rust_kv` e2e)** — closed (2026-11-28) except the scoped callback and compiler-emitted `abi text`/generated Austral bindings: UR23, the driver-side `TextAdapter` wiring, the ordinary-library demo (`SUITE_UMBRELLA_ORDINARY_LIBRARY`), the `--project` cap_fs + loopback workflow and the real `rust_kv` e2e are measured.
 6. **`U23` (supervised worker processes)** — contains UR20 global state and makes U24 crash/fuzz testing safe.
 7. **`U24` → `U25` (with D24 + `avm-pkg` seam) → `U27` → `U28` → `U29` → `U30` (R4 release gate)**.
 8. **Optional post-R4 tracks:** `U26` (`R4-isolated`), `U31` (async), `U32a` (stock `rustc_driver` descriptor oracle).
@@ -1014,33 +1766,35 @@ seams as of **2026-11-27**. Allowed statuses: `pending`; `reproducing`;
 | `PLAN_valen` P0–P1 (group borrowing) | `018-group-borrow` | passed within stated profile | `ATTRIBUTION.md`, `lib/AbstractionPass.ml`, `test-programs/suites/018-group-borrow` (5 cases) | `python3 test-programs/runner.py 018-group-borrow` | Nested linear borrow desugaring pre-CPS; negative escape/alias rejections pass | Does not authorize simultaneous Rust `&mut` across FFI |
 | `PLAN_valen` P2–P3 (`extern rust` + prototype) | `019-extern-rust`, `SUITE_TIER1`, `SUITE_RSCRATE` | passed within stated profile | `RS_FFI_SYMBOLS`, `safestos/rsffi`, `umbrella/modules/{Demo.aum,rscrate}`, `test-programs/suites/019-extern-rust` | `python3 test-programs/runner.py 019-extern-rust` (8/8); `tier1_extern_rust` (6/6); `rscrate` (2/2) | `Rust_Ownership` checked pre-CPS; `rs_*` manifest-gated (`UK-4001`); FNV-1a `"au!"` matches | Superseded on driver path by U02–U22 strict pipeline |
 | U00 harness & baseline | HAR01, HAR03, BLD08 | implemented with gaps | `scripts/test-umbrella`, `umbrella/tests/support/`, `docs/umbrella/EXECUTION.md` | `python3 scripts/test-umbrella --lane cli --strict --json` (0); `--lane build --strict --json` | Strict selection/gap/child-fail contracts verified; 12 `SUITE_*` pins wired | 12 of 17 `umbrella/tests/` suites unwired; counts stale (`U00b`) |
-| U00b harness sync & feature decoupling | HAR01/HAR03, AUT06, PKG06 | pending | — | — | — | UR21, UR22 |
+| U00b harness sync & feature decoupling | HAR01/HAR03, AUT06, PKG06 | passed within stated profile | `scripts/test-umbrella` (`SUITES`, `REQUIRED_CASES`), `umbrella/Cargo.toml` (`[features]`), `umbrella/tests/support/harness.py` | `python3 scripts/test-umbrella --list` → all 17 `umbrella/tests/*.rs` suites; `--case SUITE_UMBRELLA_POLICY --case SUITE_UMBRELLA_STANDALONE` → 2 pass (6 + 6 tests); counts measured 2026-11-27 with `cargo test --offline --test <name>` | Every measured suite keeps its pinned count; `default = ["full-bridge"]` re-enables the bridge's `unfer-kernel` through an explicit feature, and a `--no-default-features` case builds/tests standalone (recorded as `bridge_features: reduced`) | Six lanes still have no cases (U28); the reduced case is one suite (`policy`), not a second full matrix |
 | U01 demo honesty | HAR02 | implemented with gaps | `examples/modules/rust_kv/{run_demo.sh,fixtures/printed_success.txt}`, `scripts/test-umbrella` | `bash examples/modules/rust_kv/run_demo.sh` (exit 3); `scripts/test-umbrella --lane capability --strict --json` (0) | Refuses fake PASS; catches `echo PASS` mutant | Replaced by real e2e in U22 |
 | U02 strict schema & preflight | AUT01, BLD06, RUN06 | implemented with gaps | `umbrella/src/{project,policy,main}.rs`, `umbrella/tests/{policy.rs,fixtures/stageprobe}` | `cargo test --offline --lib --test policy` (5 + 6 passed) | Unknown fields named; `untrusted-native` refused; stage markers ordered | Grants still passed separately via `--manifest`; blocking initializers need U23 |
-| U03 CLI grammar & JSON mode | CLI01–CLI06 | implemented with gaps | `umbrella/src/{cli,main}.rs`, `umbrella/tests/cli.rs` | `cargo test --offline --lib --test cli` (20 + 9 passed as of U21) | Exact flags, non-UTF-8 paths, exit 2 on usage without spawning tools | `main.rs:761` call-denial exits 2 instead of 1 (UR18) |
+| U03 CLI grammar & JSON mode | CLI01–CLI06 | implemented with gaps | `umbrella/src/{cli,main}.rs`, `umbrella/tests/cli.rs` | `cargo test --offline --lib --test cli` (139 lib + 9 passed, 2026-11-27) | Exact flags, non-UTF-8 paths, exit 2 on usage without spawning tools; call denial exits 1 (U06b) | Runtime-refusal JSON events still incomplete (U15) |
 | U04 strict entry & compiler transport | ABI01/ABI02, BLD05 | passed within stated profile | `safestos/cranelift/src/{cps,lib}.rs` (`compile_entry_i64`), `lib/TypingPass.ml`, `019-extern-rust/008..009` | `strict_entry_*` (7 passed); `runner.py 019` (8/8); `test/entry` | Rejects empty/missing/wrong-arity/non-i64 entries & raw invalid scalar imports | Foreign ELF arch check before `dlopen` in `U06b`/`U27` |
 | U05 exact Cargo artifact selection | BLD01–BLD05, BLD09, PKG07 | implemented with gaps | `umbrella/src/{cargo,main,cli}.rs`, `umbrella/tests/cargo_select.rs`, `fixtures/cargo-workspace` | `cargo test --offline --test cargo_select` (5 passed); `SUITE_UMBRELLA_CARGO` | Proc-macros/deps ignored; verbatim `package_id` match; `RUSTC_WRAPPER` refused | `build-finished`, `target.kind`, ELF check, strict `RUSTFLAGS`/config policy (`U06b`) |
 | U06 bounded child & staging | BLD07, CPS02, RUN03 | implemented with gaps | `umbrella/src/{process,staging}.rs` | `cargo test --offline --lib process::tests` (6 passed); `staging` (2 passed) | `process_group(0)` + `SIGKILL` reaps grandchildren; private `Staging::create` | Raw `Command::output()` & `/tmp/umbrella-adapters-*` remain (`U06b`) |
-| U06b supervision/staging/Cargo hardening | BLD03/BLD05/BLD07, CPS02, RUN03, PKG07 | pending | — | — | — | UR16, UR18, UR19 |
+| U06b supervision/staging/Cargo hardening | BLD03/BLD05/BLD07, CPS02, RUN03, PKG07 | passed within stated profile | `umbrella/src/{process,adapters,cargo,main,trust,cache}.rs` | `cargo test --offline --lib` → 139 passed (incl. orphan-pipe, capture-cap, build-finished/kind, foreign-ELF); `--test {scalar_roundtrip,linking,checked_adapters,policy,cli}` → 3+1+3+6+9 passed | Orphan-held pipe returns inside the grace; capture is capped and flagged; non-ELF/foreign ELF and `build-finished:false` refuse before mapping; call denial exits 1 | `RUSTFLAGS`/`.cargo/config.toml` enforcement (PKG07) still logging-only; `adapters::bind` `RTLD_GLOBAL` (U08) |
 | U07 compile-only CPS artifact | CPS01/CPS02/CPS05–CPS07 | implemented with gaps | `lib/{Compiler,Compiler_cps,CliParser,CliEngine}.ml`, `umbrella/src/{frontend,staging,main}.rs` | `dune build`; `019/010` `--emit-cps-only` → 182 B CPS; `cargo test --lib frontend::` (22 passed as of U17) | Emit-only never initializes JIT; drops `--allow-all`/`CPS_JIT_ADVISORY`; threads `--liquid-required` | Adapter doc still read from last module only (U17) |
 | U08 explicit provider binding | LNK01–LNK04, AUT05 | implemented with gaps | `umbrella/src/{provider,adapters,policy,main}.rs`, `umbrella/tests/{entry,linking}.rs` | `cargo test --offline --test linking` (1 passed); `provider::tests` | `RTLD_LOCAL` + `dlsym(handle)` beats preloaded symbol; duplicate exports refused | Multi-provider per project; remove `RTLD_GLOBAL` fallback (`main.rs:744`, `adapters::bind`) |
 | U09 per-instance identity & policy | AUT02–AUT04, LNK03 | implemented with gaps | `safestos/cranelift/src/{auth,module,cps}.rs`, `umbrella/src/{project,main}.rs` | Reduced bridge `auth::tests` (13 passed); `project::tests` | A/B snapshots isolated; narrowed rebind refuses with `UK-4001` | Retire `safestos_load_auth_manifest` call (`main.rs:378`); concurrent worker tests (U23) |
-| U10 checked adapters & trust pins | ABI03, ABI06, API03 | implemented with gaps | `umbrella/src/{interface,adapters,trust,project,main}.rs`, `umbrella/tests/{interface,entry}.rs` | `cargo test --test interface` (7 passed); `trust::tests`; `--emit-trust-record` | Typed signatures & `descriptor_sha256` checked before `ProviderSet::load` | Comment-sensitive digest; no generated Austral bindings; ~585 MB link bloat (`U10b`) |
-| U10b `avm-adapter-rt` extraction | ABI03–ABI08, OWN03–OWN09, PKG01/PKG05 | pending | — | — | — | UR15 (P0 link bloat & `current_exe()/deps` globbing) |
+| U10 checked adapters & trust pins | ABI03, ABI06, API03 | implemented with gaps | `umbrella/src/{interface,adapters,trust,project,main}.rs`, `umbrella/tests/{interface,entry}.rs` | `cargo test --test interface` (7 passed); `trust::tests`; `--emit-trust-record` | Typed signatures & `descriptor_sha256` checked before `ProviderSet::load` | Comment-sensitive digest; no generated Austral bindings (link bloat closed by `U10b`) |
+| U10b `avm-adapter-rt` extraction | ABI03–ABI08, OWN03–OWN09, PKG01/PKG05 | passed within stated profile | `safestos/adapter-rt/` (`avm_adapter_rt`), re-exported by `safestos/cranelift/src/lib.rs`; `umbrella/src/{adapters,interface,cache}.rs`; `lib/Compiler_cps.ml` (front-end store-lowering repair) | `cargo test --manifest-path safestos/adapter-rt` (35 passed); `umbrella --descriptor-document … --build-wrappers …` → 559 584 B cdylib in 0.23 s; all nine acceptance suites pass (`interface` 7, `checked_adapters` 3, `linking` 1, `text_adapters` 3, `callbacks_retained` 3, `either_adapters` 4, `scalar_roundtrip` 3, `either_allocations` 3, `buffer_roundtrip` 4); `dune runtest --force` exit 0 | Generated adapters link `libavm_adapter_rt.rlib` only; error channel shared with `cranelift_last_error`; artifact 543 MB → 559 KB | `U25` still owns install-prefix/`doctor` packaging: the dev fallback scans `deps/` for `libavm_adapter_rt*.rlib` after `UMBRELLA_ADAPTER_RT_RLIB` and the prefix `lib/` |
 | U11 scalar conversions & JIT path | ABI04/ABI05 | passed within stated profile | `safestos/cranelift/src/adapters.rs`, `umbrella/src/interface.rs`, `lib/Compiler_cps.ml`, `umbrella/modules/AdapterLive.aum` | `cargo test --test scalar_roundtrip` (3 passed); `SUITE_ADAPTERS` (9); `SUITE_SCALAR_ABI` (6) | 8 scalars match direct Rust bit-for-bit (`-0.0`/NaN); bad widths refused | Linux `x86_64` measured; repeat natively on `aarch64` (U27) |
 | U12 buffers & `abi text 1` | OWN01/OWN02 | implemented with gaps | `umbrella/src/interface.rs`, `lib/{TypingPass,Compiler_cps}.ml`, `umbrella/tests/{buffer_roundtrip,text_adapters}.rs` | `buffer_roundtrip` (3 passed); `text_adapters` (3 passed); `check-adapter-descriptors` | Exact byte extent, NUL preservation, SIGABRT on bad length; `&str` → `String` | `TextAdapter` not wired in compiler/`main.rs` (UR18); capacity/UTF-8 error status |
 | U13 linear handles & destructors | OWN03–OWN05/OWN08/OWN09, LNK05 | implemented with gaps | `safestos/cranelift/src/handles.rs`, `umbrella/src/{interface,adapters}.rs`, `WidgetHandle.{aui,aum}`, `025-linear-handles` | Bridge `handles` (13); umbrella `handles` (24 as of U16); `025-linear-handles` (3/3) | Generational two-word handles; single Drop; generation bump refuses old handles | `__with` unused from modules; generation exhaustion edge test (`OWN05`) |
 | U14 borrowed views & aliasing | OWN06/OWN07 | implemented with gaps | `safestos/cranelift/src/handles.rs`, `umbrella/src/interface.rs`, `lib/*`, `WidgetHandle.{aui,aum}` | Bridge `handles` (13); umbrella `handles` (21+); `WidgetHandle` compiles | Shared immutable / exclusive mutable `Borrow`; live borrow blocks `__dispose` | Chest/Gem replacement fixture, negative view fixtures, multi-word views |
-| U15 checked unions, `__free`, panic ABI | ABI01/ABI06/ABI08, OWN08, CLI06 | implemented with gaps | `safestos/cranelift/src/handles.rs`, `umbrella/src/{interface,main}.rs`, `lib/{CheckedOptions,Compiler_cps,TypingPass,BuiltIn*}.ml` | `checked_adapters` (3); `either_adapters` (4); `either_allocations` (3: `5000/5000` alloc/free, `0` leaked) | `Option`/`Either`/`Result` `__checked` + `__free`; `STATUS_PANIC` in wrappers; `-C panic=abort` child | **`main.rs` omits `JIT_PANIC`/`cranelift_last_error()` check (UR17 P0)**; aggregate payloads |
+| U15 checked unions, `__free`, panic ABI | ABI01/ABI06/ABI08, OWN08, CLI06 | implemented with gaps | `safestos/cranelift/src/handles.rs`, `umbrella/src/{interface,main}.rs`, `lib/{CheckedOptions,Compiler_cps,TypingPass,BuiltIn*}.ml` | `checked_adapters` (3); `either_adapters` (4); `either_allocations` (3: `5000/5000` alloc/free, `0` leaked); `cargo test --offline --bin umbrella` (2: panic is an error, `i64::MIN` is not a panic) | `Option`/`Either`/`Result` `__checked` + `__free`; `STATUS_PANIC` in wrappers; `-C panic=abort` child; driver refuses `JIT_PANIC` (`run_entry`, exit 1) | Aggregate payloads; JSON stage events (UR17 closed 2026-11-28) |
 | U16 scoped & retained callbacks | API04–API07, OWN07 | implemented with gaps | `safestos/cranelift/src/callbacks.rs`, `umbrella/src/{interface,adapters}.rs`, `umbrella/tests/callbacks_retained.rs` | Bridge `callbacks` (12 passed); `callbacks_retained` (3 passed) | Call/instance lifetime, thread affinity, reentrancy, `subscribe`, generation retirement | Compiler pragma emission for `callback`/`subscribe`; first-class module callbacks |
 | U17 module graph & CPS bundling | CPS03/CPS04, API02 | implemented with gaps | `umbrella/src/{frontend,main}.rs`, `lib/{Compiler,CliParser,CliEngine,Vm_plugin}.ml`, `umbrella/tests/entry.rs` | `frontend::` (22 passed); `CliParserTest` (5); `entry` (11+); `either_allocations` (3) | Cycle/duplicate refusal; Kahn topological sort; single `--emit-cps-bundle` | Multi-crate qualified identity; aggregate adapter docs across all modules |
 | U18 run cache & generation drain | RUN07/RUN08, LNK04–LNK06, AUT04, OWN09, API05 | implemented with gaps | `umbrella/src/{cache,adapters,main}.rs`, `safestos/cranelift/src/handles.rs`, `umbrella/tests/cache.rs` | `cache::` (6); `test cache` (7); `test entry` (12); `draining` (1) | Content-addressed front-end/provider/adapter cache; drain before callback retire | JIT caching; concurrent cache locking (`RUN08`); path deps outside crate dir |
 | U19 rooted filesystem capabilities | FS01–FS08, AUT06 | implemented with gaps | `safestos/cranelift/src/{capstd_mod,module,lib}.rs`, `umbrella/src/{project,main}.rs` | Reduced bridge `fs_tests` (14 passed incl. 400-iter symlink race); `project::` (15) | `openat`/`O_NOFOLLOW` `RootDir`, per-root rights, quota, revocation, project schema | `openat2 RESOLVE_BENEATH` hardlinks; per-root quota; project binary run; `capstd_tests` offline link |
 | U20 bounded network capabilities | NET01, NET02, NET04, NET06 | implemented with gaps | `safestos/cranelift/src/{netstd_mod,capstd_mod,module,lib}.rs`, `umbrella/src/{project,main}.rs`, `tests/fixtures/tls/` | Reduced bridge `net` (14 passed); `project::` (15 passed) | Endpoint/CIDR/rustls verification, zero-accept denial, redirect re-check, UDP/listen refusal | Proxy-hop fixture, socket-token cross-instance reuse, project binary dial run |
-| U21 descriptor wrappers & text | API01–API03, ABI06 | implemented with gaps | `umbrella/src/{cli,main,interface}.rs`, `umbrella/tests/text_adapters.rs` | Reduced `cli` (20 + 9 passed incl. `build-wrappers` + `dlopen`); `text_adapters` (3 passed) | `--descriptor-document` `--emit-wrappers`/`--build-wrappers`; `abi text 1` | Wire `TextAdapter` in compiler/`main.rs` (UR18); methods/`Drop`/generics/collections/fs-net client demo |
-| U22 capability workflow demo | FS01/FS04, HAR02 | implemented with gaps | `examples/modules/cap_fs/` (`CapFs.aum`, `module.toml`, `reference.rs`, `run.sh`), `capfsdemo.rs` | `bash examples/modules/cap_fs/run.sh` (reduced bridge features → exit 0, perturbation + `UK-4001` verified) | Compiled Austral module reads/writes granted roots matching `rustc` oracle; traversal refused | Fix `__embed$2` JIT memory builtins (UR23); `umbrella --project` fs/net/callback e2e; replace `rust_kv` |
+| U21 descriptor wrappers & text | API01–API03, ABI06 | implemented with gaps | `umbrella/src/{cli,main,interface}.rs`, `umbrella/tests/text_adapters.rs` | Reduced `cli` (20 + 9 passed incl. `build-wrappers` + `dlopen`); `text_adapters` (3 passed); `cargo test --bin umbrella` 2 passed after the run-path wiring; `ordinary_library` 1 passed (harness case `SUITE_UMBRELLA_ORDINARY_LIBRARY`) | `--descriptor-document` `--emit-wrappers`/`--build-wrappers`; `abi text 1`; module run path parses/reports/wraps text blocks; ordinary library behind scalar/buffer/text wrappers with a direct oracle | Emit `abi text` from the compiler (no Austral text type yet); generate Austral bindings from schema |
+| U22 capability workflow demo | FS01/FS04, HAR02 | implemented with gaps | `examples/modules/cap_fs/` (`CapFs.aum`, `module.toml`, `reference.rs`, `run.sh`), `capfsdemo.rs` | `bash examples/modules/cap_fs/run.sh` → exit 0 (word increment matches `reference.rs` at 23 and 31 bytes, traversal refused, `UK-4001`); `bash examples/modules/cap_fs/run_project.sh` → exit 0 (project grants, pinned `ProviderSet`, loopback `PONG`, denied dial accepted 0 connections); `bash examples/modules/rust_kv/run_demo.sh` → exit 0 (granted read/write matches `reference.rs`, perturbed, denied); `python3 scripts/test-umbrella --case HAR02` 1 pass | Compiled Austral module reads/writes granted roots matching `rustc` oracle; traversal refused; real in-place word transform (no `__embed`); project document is the call and capability authority; `rust_kv` marker proves the workflow ran | Scoped callback (no module-facing ABI yet) |
 | Shared seams: Distributed (`D08`/`D09`/`D17`/`D18`) & GPU (`G14`) | — | verified within stated scope (`D24` pending) | `umbrella/modules/{distributed_io,DistributedRequest.aum,GpuService.aum}`, `umbrella/tests/distributed_{request,tls}.rs` | `distributed_request` (1); `distributed_tls` (2); `G14` via `gpu.yml`; `D18` via `check-verification-profile` | Per-instance identity, pinned build/load, mTLS linear remote handles, `--liquid-required`, GPU service | `D24` claim/artifact manifest integrates in U25 |
-| U23–U32 (excl. U32a/U32b) | RUN01–08, HAR04, PKG01–07, API08, ORC01–06 | pending | — | — | — | Remaining production & optional extension work |
+| U23 supervised workers | RUN01–RUN03/RUN06, API06 | implemented with gaps | `umbrella/src/worker.rs`, `umbrella/src/bin/umbrella_worker.rs`, `umbrella/tests/{worker_ipc,supervised}.rs` | `python3 scripts/test-umbrella --lane build --json` → 30/30 cases (2026-11-29; `SUITE_CAPSTD` re-run alone: 447 s) | One native generation per process; faults, deadlines, group kill, effects and capability verbs measured through the worker | Callback deadlock unreachable (no callback ABI); multi-module bundles refused; `revoke_all` has no module verb |
+| U24 fuzz, sanitize and mutation controls | HAR04, CPS05 | passed within stated profile | `umbrella/tests/fuzz_{frames,project,cli,cargo,descriptors}.rs`, `safestos/cranelift/tests/cps_fuzz.rs`, `safestos/adapter-rt/tests/fuzz_{status,handle_words}.rs`, `scripts/umbrella-mutation-controls`, `scripts/test-umbrella` (`robustness`/`mutation`/`nightly` lanes) | `python3 scripts/test-umbrella --lane robustness --json` → 8/8 cases (2026-11-30); `--lane mutation --json` → 10/10 (1 160 624.8 ms); `--lane nightly --json` → 5/5 (181 208.2 ms); `cargo +nightly miri test` adapter-rt 39 + `fuzz_frames` 3; ASan adapter-rt 39, umbrella lib 158, `worker_ipc` 19, no report | Fixed-seed corpora over IPC frames, CPS IR, project JSON, CLI, Cargo stream, descriptor text, status words and handle words; 10/10 mutation controls verify their detector and restore the tree; Miri/ASan are pinned lane cases with a runtime-announcement control | Not coverage-guided and no saved reproducer files (a failure prints seed/shape/input); `std` uninstrumented, Cranelift/JIT and `supervised` outside Miri/ASan; nightly is not provisioned by the harness (explained gap) |
+| U25–U32 (excl. U32a/U32b) | PKG01–07, API08, ORC01–06 | pending | — | — | — | Remaining production & optional extension work |
 
 Copyable assignment prompt for the next execution turn:
 

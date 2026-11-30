@@ -197,6 +197,18 @@ def record_identity(root):
             "default_features": dep.get("default-features", True),
             "features": dep.get("features", []),
         }
+        # U00b: the declared profiles. `default` names the production profile;
+        # a suite that runs with `--no-default-features` is evidence-recorded as
+        # reduced, so the two feature sets cannot be conflated in one run's
+        # identity.
+        uf = umb.get("features", {})
+        identity["umbrella"]["features"] = {
+            "default": list(uf.get("default", [])),
+            "available_features": {
+                name: list(value) for name, value in sorted(uf.items())
+                if name != "default"
+            },
+        }
 
     bridge = _toml(os.path.join(root, "safestos/cranelift/Cargo.toml"))
     if bridge is not None:
