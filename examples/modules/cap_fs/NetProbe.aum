@@ -1,0 +1,88 @@
+-- NetProbe — the U22 loopback dial through `umbrella --project`.
+--
+-- The module performs *only* a capability-aware network exchange: it asks for
+-- a `Net` handle, dials the endpoint the project's `capabilities.network`
+-- block grants, writes `PING`, reads the reply and returns its length. It has
+-- no ambient socket access, so a denied endpoint or a missing network block is
+-- a refusal at the verb, not a fallback.
+--
+-- The port is fixed because an Austral entry is called with no arguments and
+-- this fork has no runtime argument surface. `run_project.sh` binds it on
+-- loopback before the run and reports a busy port as a setup failure rather
+-- than silently skipping the dial.
+pragma Unsafe_Module;
+
+import Austral.Memory (
+    Address,
+    Pointer,
+    allocateBuffer
+);
+
+module body NetProbe is
+    pragma Foreign_Import(External_Name => "rs_cap_net_open");
+    pragma Rust_Ownership(Params => "", Return => "owned");
+    function rs_cap_net_open(): Int64 is
+    end;
+
+    pragma Foreign_Import(External_Name => "rs_cap_net_dial");
+    pragma Rust_Ownership(Params => "owned, owned, owned, owned, owned", Return => "owned");
+    function rs_cap_net_dial(
+        handle: Int64,
+        host_ptr: Int64,
+        host_len: Int64,
+        port: Int64,
+        tls: Int64
+    ): Int64 is
+    end;
+
+    pragma Foreign_Import(External_Name => "rs_cap_net_write");
+    pragma Rust_Ownership(Params => "owned, owned, owned", Return => "owned");
+    function rs_cap_net_write(handle: Int64, ptr: Int64, len: Int64): Int64 is
+    end;
+
+    pragma Foreign_Import(External_Name => "rs_cap_net_read");
+    pragma Rust_Ownership(Params => "owned, owned, owned", Return => "owned");
+    function rs_cap_net_read(handle: Int64, ptr: Int64, capacity: Int64): Int64 is
+    end;
+
+    pragma Foreign_Import(External_Name => "rs_cap_net_shutdown");
+    pragma Rust_Ownership(Params => "owned", Return => "owned");
+    function rs_cap_net_shutdown(handle: Int64): Int64 is
+    end;
+
+    function compute(): Int64 is
+        let net: Int64 := rs_cap_net_open();
+        if net < 0 then
+            return net;
+        end if;
+
+        let host: Span[Nat8, Static] := "127.0.0.1";
+        let host_ptr: Int64 := @embed(Int64, "$1.data", host);
+        let host_len: Int64 := @embed(Int64, "$1.size", host);
+        let dialed: Int64 := rs_cap_net_dial(net, host_ptr, host_len, 39517, 0);
+        if dialed < 0 then
+            return dialed;
+        end if;
+
+        let request: Span[Nat8, Static] := "PING";
+        let request_ptr: Int64 := @embed(Int64, "$1.data", request);
+        let request_len: Int64 := @embed(Int64, "$1.size", request);
+        let sent: Int64 := rs_cap_net_write(net, request_ptr, request_len);
+        if sent < 0 then
+            return sent;
+        end if;
+
+        let reply: Address[Nat8] := allocateBuffer(16);
+        let reply_ptr: Int64 := @embed(Int64, "$1", reply);
+        let read: Int64 := rs_cap_net_read(net, reply_ptr, 16);
+        if read < 0 then
+            return read;
+        end if;
+        let closed: Int64 := rs_cap_net_shutdown(net);
+        if closed < 0 then
+            return closed;
+        end if;
+        -- The reply length is the answer: the server sends `PONG`, four bytes.
+        return read;
+    end;
+end module body.

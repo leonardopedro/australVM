@@ -30,7 +30,7 @@ fn scratch(name: &str) -> PathBuf {
     dir
 }
 
-fn bridge_rlib() -> PathBuf {
+fn adapter_rt_rlib() -> PathBuf {
     let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/debug");
     let mut found: Vec<PathBuf> = Vec::new();
     for dir in [target.join("deps"), target.clone()] {
@@ -41,7 +41,7 @@ fn bridge_rlib() -> PathBuf {
             let is_rlib = path
                 .file_name()
                 .and_then(|n| n.to_str())
-                .map(|n| n.starts_with("libaustral_cranelift_bridge") && n.ends_with(".rlib"))
+                .map(|n| n.starts_with("libavm_adapter_rt") && n.ends_with(".rlib"))
                 .unwrap_or(false);
             if is_rlib {
                 found.push(path);
@@ -51,7 +51,7 @@ fn bridge_rlib() -> PathBuf {
     found.sort();
     found.pop().unwrap_or_else(|| {
         panic!(
-            "no bridge rlib under {}; run `cargo test` first",
+            "no avm-adapter-rt rlib under {}; run `cargo test` first",
             target.display()
         )
     })
@@ -123,7 +123,7 @@ fn compiled_library() -> PathBuf {
     let file = dir.join("lib.rs");
     std::fs::write(&file, source).expect("write library");
     let deps = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/debug/deps");
-    let rlib = bridge_rlib();
+    let rlib = adapter_rt_rlib();
     let out = dir.join("libchecked.so");
     let output = Command::new("rustc")
         .arg("--crate-type=cdylib")
@@ -132,7 +132,7 @@ fn compiled_library() -> PathBuf {
         .arg("-L")
         .arg(format!("dependency={}", deps.display()))
         .arg("--extern")
-        .arg(format!("austral_cranelift_bridge={}", rlib.display()))
+        .arg(format!("avm_adapter_rt={}", rlib.display()))
         .arg("-o")
         .arg(&out)
         .arg(&file)

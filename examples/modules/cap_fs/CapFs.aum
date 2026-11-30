@@ -67,7 +67,7 @@ module body CapFs is
     function transform(buffer: Address[Nat8], length: Int64): Unit is
         let base: Pointer[Int64] := @embed(Pointer[Int64], "$1", buffer);
         var offset: Int64 := 0;
-        while offset + 8 <= length do
+        while (offset + 8) <= length do
             let index: Index := @embed(Index, "$1", offset);
             let word: Pointer[Int64] := positiveOffset(base, index);
             let value: Int64 := load(word);

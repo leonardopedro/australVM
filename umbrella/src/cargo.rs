@@ -168,6 +168,89 @@ fn is_shared_library(path: &str) -> bool {
     path.ends_with(".so") || path.ends_with(".dylib") || path.ends_with(".dll")
 }
 
+/// U06b/BLD05: refuse an artifact this host cannot map *before* `dlopen`.
+///
+/// The extension is not evidence — a `.so` could be a Mach-O, a PE, or an ELF
+/// for another machine. The first bytes decide: an ELF header with the host's
+/// byte order and the host's `e_machine` is the only shape a Linux host can
+/// load. Other platforms get the same check against their format's magic, so
+/// the refusal is not Linux-only.
+pub fn validate_host_shared_library(path: &Path) -> Result<(), String> {
+    let bytes = std::fs::read(path).map_err(|e| {
+        format!(
+            "cannot read selected artifact {} before mapping it: {e}",
+            path.display()
+        )
+    })?;
+    let prefix = bytes.get(..64).unwrap_or(&bytes);
+    if cfg!(target_os = "linux") {
+        if prefix.get(..4) != Some(b"\x7fELF") {
+            return Err(format!(
+                "selected artifact {} is not an ELF shared library; refusing to map it",
+                path.display()
+            ));
+        }
+        if prefix.len() < 20 {
+            return Err(format!(
+                "selected artifact {} is too short to hold an ELF header; refusing to map it",
+                path.display()
+            ));
+        }
+        let machine = host_elf_machine().ok_or_else(|| {
+            format!(
+                "this host architecture has no ELF machine check for {}; refusing \
+                 to map an unverified artifact",
+                path.display()
+            )
+        })?;
+        let endian = prefix.get(5).copied().unwrap_or(0);
+        if endian != 1 {
+            return Err(format!(
+                "selected artifact {} is not a little-endian ELF; refusing to map it",
+                path.display()
+            ));
+        }
+        let got = u16::from_le_bytes([prefix[18], prefix[19]]);
+        if got != machine {
+            return Err(format!(
+                "selected artifact {} is built for ELF machine {}, this host is {} \
+                 ({}); refusing to map a foreign-architecture library",
+                path.display(),
+                got,
+                machine,
+                std::env::consts::ARCH
+            ));
+        }
+    } else if cfg!(target_os = "macos") {
+        let magic = prefix.get(..4).unwrap_or(&[]);
+        if magic != [0xcf, 0xfa, 0xed, 0xfe] && magic != [0xfe, 0xed, 0xfa, 0xcf] {
+            return Err(format!(
+                "selected artifact {} is not a Mach-O image; refusing to map it",
+                path.display()
+            ));
+        }
+    } else if cfg!(target_os = "windows") {
+        if prefix.get(..2) != Some(b"MZ") {
+            return Err(format!(
+                "selected artifact {} is not a PE image; refusing to map it",
+                path.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn host_elf_machine() -> Option<u16> {
+    match std::env::consts::ARCH {
+        "x86_64" => Some(62),
+        "aarch64" => Some(183),
+        "x86" => Some(3),
+        "arm" => Some(40),
+        "riscv64" => Some(243),
+        _ => None,
+    }
+}
+
 /// Read the crate directory's own identity from `cargo metadata --no-deps`
 /// output: exactly one package at that directory, and exactly one `cdylib`
 /// target in it.
@@ -272,6 +355,7 @@ pub fn select_shared_artifact(stream: &str, wanted: &Wanted) -> Result<PathBuf, 
     let mut selected: Vec<PathBuf> = Vec::new();
     let mut matched_target_without_library = false;
     let mut seen: Vec<String> = Vec::new();
+    let mut build_failed: Option<String> = None;
     for (index, line) in stream.lines().enumerate() {
         let line = line.trim();
         if line.is_empty() {
@@ -283,6 +367,18 @@ pub fn select_shared_artifact(stream: &str, wanted: &Wanted) -> Result<PathBuf, 
                 index + 1
             )
         })?;
+        if v["reason"] == "build-finished" {
+            // U06b: a stream that says the build failed cannot be evidence of
+            // an artifact, even if an artifact line appeared before it.
+            if v["success"].as_bool() != Some(true) {
+                build_failed = Some(format!(
+                    "cargo reported build-finished success={} on line {}",
+                    v["success"],
+                    index + 1
+                ));
+            }
+            continue;
+        }
         if v["reason"] != "compiler-artifact" {
             continue;
         }
@@ -305,12 +401,34 @@ pub fn select_shared_artifact(stream: &str, wanted: &Wanted) -> Result<PathBuf, 
         }
         match library {
             Some(path) => {
+                // U06b/UR19: a shared-library filename is not enough — the
+                // matched event must declare a `cdylib` target kind, or the
+                // artifact is not the one umbrella may map.
+                let is_cdylib = v["target"]["kind"]
+                    .as_array()
+                    .map(|kinds| kinds.iter().any(|k| k == "cdylib"))
+                    .unwrap_or(false);
+                if !is_cdylib {
+                    return Err(format!(
+                        "cargo's artifact for `{}`/`{}` names {} but does not declare a \
+                         `cdylib` target kind; refusing to select it",
+                        wanted.package,
+                        wanted.target,
+                        path.display()
+                    ));
+                }
                 if !selected.contains(&path) {
                     selected.push(path);
                 }
             }
             None => matched_target_without_library = true,
         }
+    }
+    if let Some(failure) = build_failed {
+        return Err(format!(
+            "cargo build did not finish successfully ({failure}); refusing to select an \
+             artifact from that stream"
+        ));
     }
     match selected.as_slice() {
         [one] => Ok(one.clone()),
@@ -423,6 +541,68 @@ mod tests {
         );
         let err = select_shared_artifact(&stream, &wanted()).unwrap_err();
         assert!(err.contains("no shared-library filename"), "{err}");
+    }
+
+    #[test]
+    fn refuses_a_stream_whose_build_finished_unsuccessfully() {
+        let stream = [
+            artifact(
+                "path+file:///w#rscrate@0.1.0",
+                "rscrate",
+                &["/w/target/release/librscrate.so"],
+            ),
+            r#"{"reason":"build-finished","success":false}"#.to_string(),
+        ]
+        .join("\n");
+        let err = select_shared_artifact(&stream, &wanted()).unwrap_err();
+        assert!(err.contains("did not finish successfully"), "{err}");
+    }
+
+    #[test]
+    fn refuses_a_matched_artifact_whose_target_kind_is_not_cdylib() {
+        let stream = r#"{"reason":"compiler-artifact","package_id":"path+file:///w#rscrate@0.1.0","target":{"name":"rscrate","kind":["bin"]},"filenames":["/w/librscrate.so"]}"#;
+        let err = select_shared_artifact(stream, &wanted()).unwrap_err();
+        assert!(err.contains("does not declare a `cdylib` target kind"), "{err}");
+    }
+
+    #[test]
+    fn a_non_elf_artifact_is_refused_before_mapping() {
+        let path = std::env::temp_dir().join(format!(
+            "umbrella-not-elf-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::write(&path, b"not an elf image at all").unwrap();
+        let err = validate_host_shared_library(&path).unwrap_err();
+        let _ = std::fs::remove_file(&path);
+        assert!(err.contains("not an ELF"), "{err}");
+    }
+
+    #[test]
+    fn a_foreign_architecture_elf_is_refused_before_mapping() {
+        if !cfg!(target_os = "linux") {
+            return;
+        }
+        let path = std::env::temp_dir().join(format!(
+            "umbrella-foreign-elf-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut header = vec![0u8; 64];
+        header[..4].copy_from_slice(b"\x7fELF");
+        header[5] = 1; // little-endian
+        let foreign: u16 = if cfg!(target_arch = "x86_64") { 183 } else { 62 };
+        header[18..20].copy_from_slice(&foreign.to_le_bytes());
+        std::fs::write(&path, &header).unwrap();
+        let err = validate_host_shared_library(&path).unwrap_err();
+        let _ = std::fs::remove_file(&path);
+        assert!(err.contains("foreign-architecture"), "{err}");
     }
 
     #[test]

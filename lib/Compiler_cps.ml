@@ -1128,9 +1128,11 @@ let rec convert_expr (expr: Mt.mexpr): CpsGen.cps_expr =
           `__embed` call the JIT cannot resolve (`can't resolve symbol
           __embed$2`), so no compiled module could touch its own buffer. Each
           one is an instruction the machine already has: `*($1)` is `Deref`
-          (0x20), `AU_STORE($1, $2)` is `Store` (0x30), and the two pointer
-          offsets are the arithmetic opcodes. The JIT's values are 64-bit
-          words, so `load`/`store` move one word per call. *)
+          (0x20) and the two pointer offsets are the arithmetic opcodes. The
+          JIT's values are 64-bit words, so `load` moves one word per call.
+          `AU_STORE($1, $2)` is a `Store` (0x30), which is a statement rather
+          than an expression: `MDiscarding` lowers it below, since `store`
+          always discards the embed's unit result. *)
        | "*($1)", [a] -> Deref a
        (* `Store` is a CPS *statement*, not an expression, so the store is
           lowered in `convert_stmt` where its result is discarded — the only
@@ -1539,20 +1541,19 @@ let rec convert_stmt (stmt: Mt.mstmt): CpsGen.cps_stmt =
       let first = convert_stmt s1 in
       let second = convert_stmt s2 in
       Block (first, second)
+  | Mt.MDiscarding (Mt.MEmbed (_, code, args))
+    when String.trim code = "AU_STORE($1, $2)" && List.length args = 2 ->
+      (* `Memory.store` discards the embed's unit result, so the store is a
+         statement here. Lowering it as an expression left no way to emit
+         0x30: `Store` is a `cps_stmt`, and an `__embed` call is unresolvable
+         in the JIT. *)
+      (match List.map convert_expr args with
+       | [ptr; v] -> Store (ptr, v)
+       | _ -> Skip)
   | Mt.MDiscarding expr ->
       (match caller_release_setup expr with
        | Some (setup, _) -> Block (setup, Skip)
-       | None ->
-           match expr with
-           | Mt.MEmbed (_, code, [ptr; v])
-             when String.trim code = "AU_STORE($1, $2)" ->
-               (* `Memory.store`'s body is `@embed(Unit, "AU_STORE($1, $2)",
-                  pointer, value);` — a statement whose value is discarded.
-                  That is exactly the store instruction (0x30); lowering it
-                  through `convert_expr` would need a store-shaped expression
-                  the IR does not have. *)
-               Store (convert_expr ptr, convert_expr v)
-           | _ -> Discard (convert_expr expr))
+       | None -> Discard (convert_expr expr))
   | Mt.MReturn expr ->
       (match caller_release_setup expr with
        | Some (setup, ret_name) -> Block (setup, Return (Var ret_name))

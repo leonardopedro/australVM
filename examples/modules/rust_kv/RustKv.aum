@@ -1,0 +1,133 @@
+-- RustKv — U22's replacement for the status-only rust_kv demo.
+--
+-- The workflow is the one the manifest names: read `data/store.jsonl` under a
+-- granted read root, hand those bytes to an ordinary Rust library (which keeps
+-- an owned collection and sums the `key=value` records), render a summary into
+-- a caller buffer and write it under the granted create/write root. A
+-- traversal is attempted as well; a non-negative result means the grant was
+-- bypassed and the module fails instead of writing.
+pragma Unsafe_Module;
+
+import Austral.Memory (
+    Address,
+    Pointer,
+    allocateBuffer
+);
+
+module body RustKv is
+    pragma Foreign_Import(External_Name => "rs_cap_open_root");
+    pragma Rust_Ownership(Params => "owned", Return => "owned");
+    function rs_cap_open_root(index: Int64): Int64 is
+    end;
+
+    pragma Foreign_Import(External_Name => "rs_cap_read");
+    pragma Rust_Ownership(Params => "owned, owned, owned, owned, owned", Return => "owned");
+    function rs_cap_read(
+        handle: Int64,
+        path_ptr: Int64,
+        path_len: Int64,
+        data_ptr: Int64,
+        data_len: Int64
+    ): Int64 is
+    end;
+
+    pragma Foreign_Import(External_Name => "rs_cap_write");
+    pragma Rust_Ownership(Params => "owned, owned, owned, owned, owned", Return => "owned");
+    function rs_cap_write(
+        handle: Int64,
+        path_ptr: Int64,
+        path_len: Int64,
+        data_ptr: Int64,
+        data_len: Int64
+    ): Int64 is
+    end;
+
+    pragma Foreign_Import(External_Name => "rs_kv_ingest");
+    pragma Rust_Ownership(Params => "owned, owned", Return => "owned");
+    function rs_kv_ingest(buffer: Address[Nat8], length: Int64): Int64 is
+    end;
+
+    pragma Foreign_Import(External_Name => "rs_kv_total");
+    pragma Rust_Ownership(Params => "", Return => "owned");
+    function rs_kv_total(): Int64 is
+    end;
+
+    pragma Foreign_Import(External_Name => "rs_kv_summary");
+    pragma Rust_Ownership(Params => "owned, owned", Return => "owned");
+    function rs_kv_summary(buffer: Address[Nat8], capacity: Int64): Int64 is
+    end;
+
+    function run(): Int64 is
+        let input_handle: Int64 := rs_cap_open_root(1);
+        if input_handle < 0 then
+            return input_handle;
+        end if;
+
+        let source: Span[Nat8, Static] := "store.jsonl";
+        let source_ptr: Int64 := @embed(Int64, "$1.data", source);
+        let source_len: Int64 := @embed(Int64, "$1.size", source);
+
+        let buffer: Address[Nat8] := allocateBuffer(4096);
+        let buffer_ptr: Int64 := @embed(Int64, "$1", buffer);
+        let read: Int64 := rs_cap_read(
+            input_handle,
+            source_ptr,
+            source_len,
+            buffer_ptr,
+            4096
+        );
+        if read < 0 then
+            return read;
+        end if;
+        if read = 0 then
+            return -70;
+        end if;
+
+        -- The boundary check: `../outside/sentinel.txt` leaves the granted
+        -- root, so a non-negative answer here is a grant bypass.
+        let escape: Span[Nat8, Static] := "../outside/sentinel.txt";
+        let escape_ptr: Int64 := @embed(Int64, "$1.data", escape);
+        let escape_len: Int64 := @embed(Int64, "$1.size", escape);
+        let escaped: Int64 := rs_cap_read(
+            input_handle,
+            escape_ptr,
+            escape_len,
+            buffer_ptr,
+            0
+        );
+        if escaped >= 0 then
+            return -80;
+        end if;
+
+        let count: Int64 := rs_kv_ingest(buffer, read);
+        if count < 0 then
+            return count;
+        end if;
+
+        let summary: Address[Nat8] := allocateBuffer(64);
+        let summary_ptr: Int64 := @embed(Int64, "$1", summary);
+        let written: Int64 := rs_kv_summary(summary, 64);
+        if written < 0 then
+            return written;
+        end if;
+
+        let out_handle: Int64 := rs_cap_open_root(2);
+        if out_handle < 0 then
+            return out_handle;
+        end if;
+        let target: Span[Nat8, Static] := "summary.txt";
+        let target_ptr: Int64 := @embed(Int64, "$1.data", target);
+        let target_len: Int64 := @embed(Int64, "$1.size", target);
+        let stored: Int64 := rs_cap_write(
+            out_handle,
+            target_ptr,
+            target_len,
+            summary_ptr,
+            written
+        );
+        if stored < 0 then
+            return stored;
+        end if;
+        return count;
+    end;
+end module body.

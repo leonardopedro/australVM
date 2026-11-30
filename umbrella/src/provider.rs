@@ -111,6 +111,30 @@ impl ProviderSet {
         })
     }
 
+    /// Map `paths` without binding any export.
+    ///
+    /// Used when the document authorizes loading the library but declares no
+    /// provider call: the initializer still runs in the process that executes
+    /// the generation, and nothing becomes resolvable by registration. The
+    /// handles are held for the same reason `load` holds them.
+    pub fn map_only(paths: &[PathBuf]) -> Result<Self, String> {
+        if paths.is_empty() {
+            return Err(
+                "no provider library is declared; refusing an undeclared binding".to_string(),
+            );
+        }
+        let paths = unique_paths(paths)?;
+        let mut handles = Vec::with_capacity(paths.len());
+        for path in &paths {
+            handles.push(open(path)?);
+        }
+        Ok(Self {
+            handles,
+            paths,
+            exports: Vec::new(),
+        })
+    }
+
     /// `(export, address)` pairs in declared order.
     pub fn exports(&self) -> &[(String, usize)] {
         &self.exports
@@ -391,6 +415,21 @@ mod tests {
         assert_eq!(
             check_registry(&selected, &[("rs_provider_collision".to_string(), 0x2000)]),
             Ok(())
+        );
+    }
+
+    #[test]
+    fn map_only_holds_the_mapping_without_registering_anything() {
+        let dir = scratch("map-only");
+        let library = shared(&dir, "mapped", 3);
+        let before = austral_cranelift_bridge::registered_static_symbols();
+        let set = ProviderSet::map_only(&[library]).expect("map without a declaration");
+        assert!(set.exports().is_empty());
+        assert_eq!(set.mapped(), 1);
+        assert_eq!(
+            austral_cranelift_bridge::registered_static_symbols(),
+            before,
+            "mapping only must not register an export"
         );
     }
 

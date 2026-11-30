@@ -9,6 +9,9 @@ edition = "2021"
 crate-type = ["cdylib", "staticlib", "rlib"]
 
 [dependencies]
+# U10b: the pure adapter runtime, shared with generated adapter cdylibs. It has
+# no Cranelift/Cedar/rustls/unfer dependency of its own.
+avm-adapter-rt = { path = "../adapter-rt" }
 # Use latest stable Cranelift (0.131)
 cranelift = "0.131"
 cranelift-jit = "0.131"

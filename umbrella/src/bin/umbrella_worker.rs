@@ -1,0 +1,380 @@
+// U23's worker process: one instance, at most one loaded native generation,
+// and one frame loop.
+//
+// The executable half of the IPC contract in `umbrella/src/worker.rs`. It
+// compiles its generation once at startup, before the first frame, so a
+// request never loads native code; the handler only invokes the pointer the
+// load produced. That is the containment U23 asks for: one loaded generation
+// per worker, and the generation's global JIT/auth/symbol state dies with the
+// process.
+//
+// Without `--cps`, the worker serves `status`/`echo:` only (the frame loop is
+// still measured through this binary). With `--cps <file> --entry <name>`, it
+// additionally serves `invoke`, which runs the entry as `fn() -> i64`.
+//
+// `--manifest <file>` installs the same grant document the driver read, so a
+// mediated call is decided by the manifest inside the worker rather than by an
+// absent engine (which denies). `--adapter <cdylib>` is repeatable and is mapped
+// before the generation, because the generation's imports resolve against the
+// symbols the mapping publishes.
+//
+// usage: umbrella_worker --instance <u64> [--manifest <file>] \
+//        [--adapter <cdylib>]… [--cps <file> --entry <name>]
+
+use std::ffi::{c_void, CStr};
+use std::io::Write;
+
+use austral_cranelift_bridge::{
+    cranelift_clear_error, cranelift_last_error, execute_function, compile_entry_i64, JIT_PANIC,
+};
+use umbrella::worker::{serve, ENTERED_MARKER};
+
+struct Options {
+    instance: u64,
+    cps: Option<String>,
+    entry: Option<String>,
+    /// Each mapped library and the exports to bind from it by exact address.
+    /// `--adapter` pushes an entry; a following `--adapter-exports` fills it in.
+    adapters: Vec<(String, Vec<String>)>,
+    manifest: Option<String>,
+    /// The project document the run must execute under. Loading it here rebuilds
+    /// the same grants and capability set rather than trusting a summary.
+    project: Option<String>,
+    /// The admitted provider library. The exports to bind come from the project
+    /// document's grants, not from a caller-supplied list.
+    provider: Option<String>,
+}
+
+fn parse_options() -> Result<Options, String> {
+    let mut args = std::env::args().skip(1);
+    let mut instance = None;
+    let mut cps = None;
+    let mut entry = None;
+    let mut adapters = Vec::new();
+    let mut manifest = None;
+    let mut project = None;
+    let mut provider = None;
+    while let Some(arg) = args.next() {
+        let mut take = |what: &str| args.next().ok_or(format!("{what} needs a value"));
+        match arg.as_str() {
+            "--instance" => {
+                let value = take("--instance")?;
+                instance = Some(
+                    value
+                        .parse::<u64>()
+                        .map_err(|_| format!("--instance `{value}` is not a u64"))?,
+                );
+            }
+            "--cps" => cps = Some(take("--cps")?),
+            "--entry" => entry = Some(take("--entry")?),
+            // Repeatable: every adapter is mapped before the generation is
+            // loaded, so the initializer's scope covers the JIT's symbols.
+            "--adapter" => adapters.push((take("--adapter")?, Vec::new())),
+            // Applies to the preceding `--adapter`: those symbols are resolved
+            // from that image and registered by address, so the JIT cannot bind
+            // them to a same-named export some other mapped library publishes.
+            "--adapter-exports" => {
+                let value = take("--adapter-exports")?;
+                let Some((_, exports)) = adapters.last_mut() else {
+                    return Err("--adapter-exports needs a preceding --adapter".to_string());
+                };
+                let parsed: Vec<String> = value
+                    .split(',')
+                    .map(str::trim)
+                    .map(str::to_string)
+                    .collect();
+                if parsed.iter().any(String::is_empty) {
+                    return Err(format!("--adapter-exports `{value}` names an empty symbol"));
+                }
+                *exports = parsed;
+            }
+            "--manifest" => manifest = Some(take("--manifest")?),
+            "--project" => project = Some(take("--project")?),
+            "--provider" => provider = Some(take("--provider")?),
+            other => return Err(format!("unknown argument `{other}`")),
+        }
+    }
+    let instance = instance.ok_or_else(|| {
+        "usage: umbrella_worker --instance <u64> [--manifest <file>] \
+         [--project <document> [--provider <cdylib>]] \
+         [--adapter <cdylib> [--adapter-exports <a,b,…>]]… \
+         [--cps <file> --entry <name>]"
+            .to_string()
+    })?;
+    match (&cps, &entry) {
+        (Some(_), Some(_)) | (None, None) => {}
+        _ => return Err("--cps and --entry must be given together".to_string()),
+    }
+    Ok(Options {
+        instance,
+        cps,
+        entry,
+        adapters,
+        manifest,
+        project,
+        provider,
+    })
+}
+
+/// Install the driver's grant document in this process, before any generation
+/// is compiled. Without it the worker's engine is [`DenyAll`], so a mediated
+/// call would fail here even though the driver's own preflight authorized it —
+/// the manifest is the authority, not a hint from the parent.
+fn load_manifest(path: &str) -> Result<austral_cranelift_bridge::auth::ManifestAuthEngine, String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("reading manifest {path}: {e}"))?;
+    let text = std::str::from_utf8(&bytes)
+        .map_err(|e| format!("manifest {path} is not UTF-8: {e}"))?;
+    // Parsed here as well as installed globally: a project document binds its own
+    // instance from the same engine value the gate uses, so the two cannot drift.
+    let engine = austral_cranelift_bridge::auth::ManifestAuthEngine::from_toml_str(text)
+        .map_err(|e| format!("manifest auth error for {path}: {e}"))?;
+    let rc = unsafe {
+        austral_cranelift_bridge::auth::safestos_load_auth_manifest(bytes.as_ptr(), bytes.len())
+    };
+    if rc == 1 {
+        Ok(engine)
+    } else {
+        Err(format!("the manifest loader rejected {path}"))
+    }
+}
+
+/// Map an adapter cdylib into the worker before it loads its generation.
+///
+/// `RTLD_NOW|RTLD_GLOBAL` is the driver's no-document mapping, so the JIT's
+/// global resolver sees the same symbols it would in-process. The handles are
+/// held for the process's life: the loaded generation calls into them.
+fn load_adapters(
+    adapters: &[(String, Vec<String>)],
+) -> Result<Vec<std::ptr::NonNull<c_void>>, String> {
+    let mut handles = Vec::with_capacity(adapters.len());
+    for (path, exports) in adapters {
+        let handle = umbrella::policy::dlopen(std::path::Path::new(path))
+            .map_err(|e| format!("mapping adapter {path}: {e}"))?;
+        // Registration, not just mapping: an export another mapped library also
+        // publishes must not answer this generation's import instead.
+        if !exports.is_empty() {
+            umbrella::adapters::register_exports(handle.as_ptr(), path, exports)?;
+        }
+        handles.push(handle);
+    }
+    Ok(handles)
+}
+
+/// Compile the generation once. `null` means the load failed and its reason is
+/// on the bridge's error channel, which the caller prints before exiting. The
+/// digest is the bridge's own sha256 of the bytes it compiled, so the parent can
+/// confirm which generation this worker is running without hashing the file
+/// itself (the identity is what makes a swap a *new process*, not a reload).
+fn load_generation(cps_path: &str, entry: &str) -> Result<(*const c_void, String), String> {
+    let bytes = std::fs::read(cps_path).map_err(|e| format!("read {cps_path}: {e}"))?;
+    let ptr = compile_entry_i64(bytes.as_ptr(), bytes.len(), entry.as_ptr(), entry.len(), 0);
+    if ptr.is_null() {
+        let reason = unsafe { CStr::from_ptr(cranelift_last_error()) }
+            .to_string_lossy()
+            .into_owned();
+        return Err(format!("loading {cps_path}: {reason}"));
+    }
+    Ok((ptr, fingerprint(&bytes)))
+}
+
+/// The bridge's digest of the exact bytes handed to the JIT.
+fn fingerprint(bytes: &[u8]) -> String {
+    let ptr = unsafe {
+        austral_cranelift_bridge::fingerprint::austral_cps_fingerprint(
+            bytes.as_ptr(),
+            bytes.len(),
+        )
+    };
+    if ptr.is_null() {
+        return String::new();
+    }
+    let hex = unsafe { CStr::from_ptr(ptr) }.to_string_lossy().into_owned();
+    austral_cranelift_bridge::cranelift_free_string(ptr);
+    hex
+}
+
+/// UR17's rule, in the worker: a panic sentinel carrying an error message is a
+/// failure, a genuine `i64::MIN` domain result is not. The slot is cleared
+/// first so the two stay distinguishable.
+fn execute(pointer: *const c_void) -> Result<i64, String> {
+    // The parent's before/after-effect boundary: written and flushed before
+    // any native code runs, so a call that faults after this line may have
+    // applied an effect. stderr is unbuffered here by construction (one line
+    // followed by a flush), because a fault would otherwise discard it.
+    {
+        let mut stderr = std::io::stderr().lock();
+        let _ = stderr.write_all(ENTERED_MARKER.as_bytes());
+        let _ = stderr.write_all(b"\n");
+        let _ = stderr.flush();
+    }
+    cranelift_clear_error();
+    let result = execute_function(pointer);
+    if result == JIT_PANIC && !cranelift_last_error().is_null() {
+        let reason = unsafe { CStr::from_ptr(cranelift_last_error()) }
+            .to_string_lossy()
+            .into_owned();
+        return Err(reason);
+    }
+    Ok(result)
+}
+
+fn main() {
+    let options = match parse_options() {
+        Ok(options) => options,
+        Err(e) => {
+            eprintln!("umbrella_worker: {e}");
+            std::process::exit(2);
+        }
+    };
+    // Authority first: a manifest that cannot be installed is a failure before
+    // anything is mapped or compiled.
+    let manifest_engine = match &options.manifest {
+        Some(path) => match load_manifest(path) {
+            Ok(engine) => Some(engine),
+            Err(e) => {
+                eprintln!("umbrella_worker: {e}");
+                std::process::exit(1);
+            }
+        },
+        None => None,
+    };
+    // The project's instance and capability set are built here, before anything
+    // native is mapped, from the same document the driver preflighted. The
+    // caller scope is held for the process's life, so every gated call is
+    // attributed to this instance.
+    let mut _project_scope = None;
+    let mut project_doc = None;
+    if let Some(path) = &options.project {
+        let doc = match umbrella::project::load(std::path::Path::new(path)) {
+            Ok(doc) => doc,
+            Err(e) => {
+                eprintln!("umbrella_worker: {e}");
+                std::process::exit(1);
+            }
+        };
+        let policy = match &manifest_engine {
+            Some(engine) => engine.clone(),
+            None => match umbrella::project::auth_engine(&doc) {
+                Ok(engine) => engine,
+                Err(e) => {
+                    eprintln!("umbrella_worker: project grants: {e}");
+                    std::process::exit(1);
+                }
+            },
+        };
+        let (context, scope) = umbrella::project::bind_instance(&doc, policy);
+        if let Some(caps) = &doc.capabilities {
+            let project_dir = std::path::Path::new(path)
+                .parent()
+                .unwrap_or_else(|| std::path::Path::new("."));
+            match umbrella::project::install_capabilities(
+                &doc.module.name,
+                caps,
+                project_dir,
+                context.instance,
+            ) {
+                Ok(report) => eprintln!("{report}"),
+                Err(e) => {
+                    eprintln!("umbrella_worker: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        _project_scope = Some(scope);
+        project_doc = Some(doc);
+    }
+    // The provider is admitted by name: mapped locally and exactly the exports
+    // the document's grants declare. A document that grants no provider call
+    // maps the library without binding a name, so a trusted pin list never
+    // becomes the binding source.
+    let _provider = match (&options.provider, &project_doc) {
+        (Some(path), Some(doc)) => {
+            let library = std::path::PathBuf::from(path);
+            let available = match umbrella::trust::exports(&library) {
+                Ok(exports) => exports,
+                Err(e) => {
+                    eprintln!("umbrella_worker: {e}");
+                    std::process::exit(1);
+                }
+            };
+            let declared = umbrella::project::declared_provider_abi(doc, &available);
+            let loaded = if declared.is_empty() {
+                umbrella::provider::ProviderSet::map_only(&[library])
+            } else {
+                umbrella::provider::ProviderSet::load(&[library], &declared)
+            };
+            match loaded {
+                Ok(set) => {
+                    eprintln!(
+                        "umbrella_worker: admitted provider {path} with {} declared export(s)",
+                        set.exports().len()
+                    );
+                    Some(set)
+                }
+                Err(e) => {
+                    eprintln!("umbrella_worker: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        (Some(_), None) => {
+            eprintln!(
+                "umbrella_worker: --provider needs --project, whose grants declare the ABI \
+                 to bind"
+            );
+            std::process::exit(1);
+        }
+        (None, _) => None,
+    };
+    // Adapters next: an initializer that blocks must hang before a generation
+    // exists, so the parent reads the failure as "no effect yet".
+    let _adapters = match load_adapters(&options.adapters) {
+        Ok(handles) => handles,
+        Err(e) => {
+            eprintln!("umbrella_worker: {e}");
+            std::process::exit(1);
+        }
+    };
+    let generation = match (&options.cps, &options.entry) {
+        (Some(cps), Some(entry)) => match load_generation(cps, entry) {
+            Ok((pointer, digest)) => Some((pointer, digest)),
+            Err(e) => {
+                eprintln!("umbrella_worker: {e}");
+                std::process::exit(1);
+            }
+        },
+        _ => None,
+    };
+
+    let stdin = std::io::stdin();
+    let stdout = std::io::stdout();
+    let handler = |payload: &[u8]| -> Result<Vec<u8>, String> {
+        match payload {
+            b"status" => Ok(b"ok".to_vec()),
+            b"invoke" => match generation {
+                Some((pointer, _)) => Ok(execute(pointer)?.to_string().into_bytes()),
+                None => Err("no generation loaded (start with --cps and --entry)".to_string()),
+            },
+            // The identity of what this worker runs: a caller compares the
+            // digest against the artifact it asked for, which is how a swap is
+            // observed (a different process, a different digest).
+            b"generation" => Ok(match (&generation, &options.entry) {
+                (Some((_, digest)), Some(entry)) => {
+                    format!("entry={entry} cps={digest}").into_bytes()
+                }
+                _ => b"none".to_vec(),
+            }),
+            rest => match rest.strip_prefix(b"echo:") {
+                Some(rest) => Ok(rest.to_vec()),
+                None => Err("worker serves `status`, `invoke` and `echo:<bytes>`".to_string()),
+            },
+        }
+    };
+    if let Err(e) = serve(stdin.lock(), stdout.lock(), options.instance, handler) {
+        eprintln!("umbrella_worker: {e}");
+        std::process::exit(1);
+    }
+    // A clean EOF is the parent's shutdown: exit 0 so supervision can tell it
+    // from a protocol or native failure.
+    let _ = stdout.lock().flush();
+}
