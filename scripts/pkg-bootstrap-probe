@@ -79,6 +79,10 @@ else
     WORK=$(cd "$WORK" && pwd)
     KEEP=1
 fi
+# Same reason as --work: a relative sysroot would otherwise be resolved
+# against whatever directory a later stage `cd`s into.
+mkdir -p "$SYSROOT"
+SYSROOT=$(cd "$SYSROOT" && pwd)
 LOGS="$WORK/logs"
 mkdir -p "$LOGS"
 
@@ -261,6 +265,10 @@ elif ( cd "$WORK" && tar xzf "$SOURCES/musl-1.2.5.tar.gz" ) >"$LOGS/s2-unpack.lo
                 grep -v '^src/complex/' || true
         done)
     if [ -d src/complex ] && [ -z "$complex_users" ]; then
+        for f in src/complex/*.c; do
+            n=${f##*/}
+            printf '%s\n' "${n%.c}"
+        done >"$WORK/complex-units.txt"
         rm -rf src/complex
         stage_ok 2 "removed src/complex (tcc has no _Complex and no other unit calls it)"
     else
@@ -308,18 +316,30 @@ elif ( cd "$WORK" && tar xzf "$SOURCES/musl-1.2.5.tar.gz" ) >"$LOGS/s2-unpack.lo
                     status=$?
                     if [ "$status" -eq 9 ]; then
                         stage_ok 2 "install musl (musl-gcc links and runs a static program)"
-                        if "$ROOT/scripts/pkg-stages/libm-conformance" "$MUSL_CC" ${HOSTCC_LIB:+-L$HOSTCC_LIB} >"$LOGS/s2-libm.log" 2>&1; then
-                            stage_ok 2 "$(cat "$LOGS/s2-libm.log")"
-                            if "$ROOT/scripts/pkg-stages/va-abi-test" "$STAGE1_TCC" "$MUSL_CC" ${HOSTCC_LIB:+-L$HOSTCC_LIB} >"$LOGS/s2-va.log" 2>&1; then
-                                stage_ok 2 "$(cat "$LOGS/s2-va.log")"
-                                stage2_ok=1
+                        # The removal is measured, not described: the installed
+                        # libc must define none of the removed units and none of
+                        # the names <complex.h> declares, and the list is written
+                        # into the stage output for a consumer of the cell.
+                        if "$ROOT/scripts/pkg-stages/complex-census" "$WORK/stage2" \
+                                "$WORK/complex-units.txt" >"$LOGS/s2-complex.log" 2>&1
+                        then
+                            stage_ok 2 "$(cat "$LOGS/s2-complex.log")"
+                            if "$ROOT/scripts/pkg-stages/libm-conformance" "$MUSL_CC" ${HOSTCC_LIB:+-L$HOSTCC_LIB} >"$LOGS/s2-libm.log" 2>&1; then
+                                stage_ok 2 "$(cat "$LOGS/s2-libm.log")"
+                                if "$ROOT/scripts/pkg-stages/va-abi-test" "$STAGE1_TCC" "$MUSL_CC" ${HOSTCC_LIB:+-L$HOSTCC_LIB} >"$LOGS/s2-va.log" 2>&1; then
+                                    stage_ok 2 "$(cat "$LOGS/s2-va.log")"
+                                    stage2_ok=1
+                                else
+                                    stage_gap 2 "the tcc va_list does not match the SysV caller ABI" \
+                                        "$(tail -3 "$LOGS/s2-va.log" | tr '\n' ' ')"
+                                fi
                             else
-                                stage_gap 2 "the tcc va_list does not match the SysV caller ABI" \
-                                    "$(tail -3 "$LOGS/s2-va.log" | tr '\n' ' ')"
+                                stage_gap 2 "the generic libm functions do not conform" \
+                                    "$(tail -3 "$LOGS/s2-libm.log" | tr '\n' ' ')"
                             fi
                         else
-                            stage_gap 2 "the generic libm functions do not conform" \
-                                "$(tail -3 "$LOGS/s2-libm.log" | tr '\n' ' ')"
+                            stage_gap 2 "the removed complex units are still in the stage-2 libc" \
+                                "$(tail -2 "$LOGS/s2-complex.log" | tr '\n' ' ')"
                         fi
                     else
                         stage_gap 2 "stage-2 musl-gcc's program exited $status, not 9" \

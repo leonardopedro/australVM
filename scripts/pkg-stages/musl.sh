@@ -55,6 +55,14 @@ for f in "$complex_dir"/*.c; do
         exit 1
     fi
 done
+# The unit names travel with the stage, so `complex-census` can check the
+# installed archive afterwards without the directory.
+complex_units="$PWD/complex-units.txt"
+: >"$complex_units"
+for f in "$complex_dir"/*.c; do
+    name=${f##*/}
+    printf '%s\n' "${name%.c}" >>"$complex_units"
+done
 rm -rf "$complex_dir"
 
 # tcc has no `__builtin_va_list`; its x86_64 ABI is the SysV va_list struct,
@@ -163,6 +171,13 @@ make install AR=ar RANLIB=ranlib
 rm -f obj/musl-gcc
 make install-tools ALL_TOOLS=obj/musl-gcc WRAPCC_GCC=gcc
 make install-libs TOOL_LIBS=lib/musl-gcc.specs AR=ar RANLIB=ranlib
+
+# Measure the narrowing instead of describing it: no removed unit and no
+# `include/complex.h` function may be defined by what this stage installed,
+# and the list is written into the output tree (`share/avm/narrowing.txt`), so
+# the store cell itself records what the libc does not have.
+complex_line=$("$AVM_STAGE_DIR/complex-census" "$out" "$complex_units")
+echo "stage 2: $complex_line"
 
 count() { wc -l <"$AVM_COUNT/used-$1" 2>/dev/null || echo 0; }
 tcc_objects=$(count tcc)

@@ -2288,9 +2288,10 @@ What it takes, concretely (updated 2026-11-30):
   units compile through the shim, and `_Complex` leaves the library (§9.14);
 
 The probe is reproducible (`scripts/pkg-bootstrap-probe [--work DIR]
-[--sysroot DIR]`), and a relative `--work` is resolved to an absolute path
-before any stage `cd`s into the tree, so the paths musl's configure and
-`make install` record point at the work root. It attempts every stage in order, reports each as
+[--sysroot DIR]`), and a relative `--work` *and* a relative `--sysroot` are
+both resolved to absolute paths before any stage `cd`s into the tree, so the
+paths musl's configure and `make install` record point at the work root and
+the sysroot is not re-resolved relative to a stage's source directory. It attempts every stage in order, reports each as
 `[ok]`/`[gap]` with the first error, exits 2 when the sources, host tools or
 the sysroot are missing and 1 when any stage stopped, and is deliberately
 **not** wired into `verify-invariants`: it needs host toolchain tools and the
@@ -2433,9 +2434,9 @@ shipped `*.h` files newer than `config.status`).
 
 Measured 2026-11-30, `scripts/pkg-bootstrap-chain` under
 `nix develop "git+file://$PWD#ocaml"` (all four stages `status: success`,
-`"hermetic": true`; the run shown rebuilt after `src/complex` was removed,
-and a second run reported `"cached": true` for all four and the same
-digests).
+`"hermetic": true`; the run shown rebuilt after the complex census was added
+to stage 2 — the removal, the census line and the record in the output tree
+are all in the stored cell, which is why musl's file count went 234 → 235).
 `avm-cli` runs the same invalidation rule in a hermetic variant:
 `build_chain_rebuilds_only_the_changed_stage_inside_the_hermetic_root` builds
 two stages with builtins-only scripts under `--hermetic`, re-runs to hydrate
@@ -2447,9 +2448,9 @@ records the degradation instead of asserting it away. `cargo test -p avm-cli`
 | stage | stored output | sh / tar |
 |---|---|---|
 | `bootstrap_seed` (tcc) | `fe411ab7…ee6c26` | host / host |
-| `musl` | `16cc8a78…42c3db1a` | host / host |
-| `busybox` | `493f63a0…4c7dc98c` | host / host |
-| `hello` | `0de3b8f3…e83eafce` | busybox / busybox |
+| `musl` | `f58cc08f…b250771c` | host / host |
+| `busybox` | `3fe04878…976c729d` | host / host |
+| `hello` | `aa16db5f…3b18a5af` | busybox / busybox |
 
 Stage 2's split is counted strictly by **object**: a `-c` invocation whose
 `-o` target is under `obj/`. A link, or a configure probe that writes its
@@ -2457,7 +2458,12 @@ throwaway file elsewhere, is not a unit of the library. The result is **1279
 objects by tcc, 3 by the host cc** — three SSE/`.intel_syntax` assembly
 files, with **no** varargs and **no** rejected units left; the 68 `_Complex`
 units are removed from the library instead of being compiled by anything
-(`_Complex` below), so they are not in either bucket.
+(`_Complex` below), so they are not in either bucket. The removal is checked
+by `scripts/pkg-stages/complex-census`, which stage 2 and the probe both run
+against the installed archive and which writes the list into the stage's own
+output (`share/avm/narrowing.txt`), so the store cell says what the libc does
+not have: `complex math: 68 units removed, 66 declared symbols absent` and
+`units-still-in-libc.a: 0`, `symbols-defined-in-libc.a: 0`.
 `.s`/`.S` stays tcc-first: 28 of musl's 31 x86_64 assembly files assemble with
 tcc, and only `expl.s`, `fenv.s` and `sigsetjmp.s` fall back to the host
 assembler.
@@ -2513,7 +2519,13 @@ arithmetic fills only the first element (`(2,3) + (4,5)` gives `(6,0)`) and
 The remedy the upstream projects use is to remove `src/complex`, which
 removes complex math from the libc (live-bootstrap does that, and musl's FAQ
 names the same fix), so stage 2 removes the directory and neither bucket
-counts it. The removal is guarded by a measurement made first: **0 of the
+counts it. `complex-census` then measures the result instead of describing
+it: no removed member (`cabs.o`, `__cexp.o`, …) may appear in the installed
+`libc.a`, and none of the 66 functions the shipped `include/complex.h`
+declares may be defined there — it exits 1 naming whatever came back, and on
+a host with no `nm` it says `symbols-defined-in-libc.a: … (not measured (no nm
+on this host))` rather than claiming zero. Its record in
+`$out/share/avm/narrowing.txt` lists the 68 units and the 66 names. The removal is guarded by a measurement made first: **0 of the
 1277 non-complex objects** in the built library referenced any of the 68
 symbols, and no `.c` file outside `src/complex` calls one or includes
 `complex.h` (only the headers declare them), so nothing in the libc, in
