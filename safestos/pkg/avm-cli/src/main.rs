@@ -1924,12 +1924,22 @@ fn cmd_build_chain(ctx: &Ctx, args: &[String]) -> Result<String, String> {
                 format!("`{dependency}` finished without a stored output to give `{name}`")
             })?;
             sources.push(digest);
+            // In a hermetic run the child reaches the dependency through the
+            // fixed guest root, and this value is part of the derivation's
+            // hashed environment: naming the guest path keeps the key the
+            // same at every `--work` root (so a second root hydrates the
+            // first root's output instead of rebuilding it).
+            let dependency_out = if runner.hermetic_active() {
+                avm_exec::hermetic_path(&work, &outcome.out_dir())
+            } else {
+                outcome.out_dir().to_path_buf()
+            };
             dependency_env.push((
                 format!(
                     "AVM_{}_OUT",
                     dependency.to_uppercase().replace(['-', '.'], "_")
                 ),
-                outcome.out_dir().display().to_string(),
+                dependency_out.display().to_string(),
             ));
             toolchain.path.push(outcome.out_dir().to_path_buf());
             if runtime_supplier.is_none()
@@ -1990,7 +2000,7 @@ fn cmd_build_chain(ctx: &Ctx, args: &[String]) -> Result<String, String> {
         // dependency's stored output is one), the env, the stage script and
         // the support files that script can call, so editing any of them
         // rebuilds.
-        let drv_hash = spec.derivation_hash_for(Some(&stage_dir));
+        let drv_hash = spec.derivation_hash();
         let found = avm_exec::BuildStore::find_output(&store, &spec.name, &spec.version, &drv_hash)
             .map_err(|e| format!("`{name}`: {e}"))?;
         let outcome = match found {

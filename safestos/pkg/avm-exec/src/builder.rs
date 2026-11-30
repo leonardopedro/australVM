@@ -247,26 +247,17 @@ impl BuildSpec {
 
     /// The derivation's input hash: BLAKE3 over the builder symbol, name,
     /// version, source addresses (a dependency's stored output is one of
-    /// them), environment, stage script, [`Self::support_digest`] when the
-    /// caller set one, and — when the build runs in a caller-chosen
-    /// directory — that directory. It decides the build's
-    /// output, so it is recorded as the output manifest's `drv_hash` and a
-    /// later caller can look the output up with [`BuildStore::find_output`]
-    /// instead of running the script again. The directory stays in the key so
-    /// a stage's cache entry belongs to the root it was built at: moving
-    /// `--work` rebuilds rather than hydrating another root's tree. The output
-    /// bytes no longer depend on it, because a hermetic build names every path
-    /// under the work tree at [`HERMETIC_WORK_ROOT`] — two roots are different
-    /// manifest keys with the same `tree_digest`. Host tools outside the spec
-    /// (the compiler on `PATH`) are not part of it, which is the same boundary
-    /// the store's address has.
+    /// them), environment, stage script, and [`Self::support_digest`] when the
+    /// caller set one. It decides the build's output, so it is recorded as the
+    /// output manifest's `drv_hash` and a later caller can look the output up
+    /// with [`BuildStore::find_output`] instead of running the script again.
+    /// The build directory is *not* an input: a hermetic build names every
+    /// path under the work tree at [`HERMETIC_WORK_ROOT`] (and the caller
+    /// normalizes dependency prefixes there before hashing), so the same
+    /// inputs at any `--work` root are the same derivation and hydrate the
+    /// same output. Host tools outside the spec (the compiler on `PATH`) are
+    /// not part of it, which is the same boundary the store's address has.
     pub fn derivation_hash(&self) -> String {
-        self.derivation_hash_for(None)
-    }
-
-    /// [`Self::derivation_hash`] with the build directory included when the
-    /// caller chose one (`Builder::with_work_dir`).
-    pub fn derivation_hash_for(&self, work: Option<&Path>) -> String {
         fn field(hasher: &mut blake3::Hasher, bytes: &[u8]) {
             hasher.update(&(bytes.len() as u64).to_le_bytes());
             hasher.update(bytes);
@@ -291,9 +282,6 @@ impl BuildSpec {
                 field(&mut hasher, digest.as_bytes());
             }
             None => field(&mut hasher, b"no-support"),
-        }
-        if let Some(work) = work {
-            field(&mut hasher, work.to_string_lossy().as_bytes());
         }
         hasher.finalize().to_hex().to_string()
     }
@@ -395,6 +383,19 @@ impl BuildOutcome {
 /// is expressed relative to this root; the host directory is an implementation
 /// detail, so two `--work` roots produce the same output bytes.
 pub const HERMETIC_WORK_ROOT: &str = "/avm/work";
+
+/// The path a hermetic child sees for `path`: a path under `work_root` is
+/// expressed at [`HERMETIC_WORK_ROOT`], and anything else keeps its absolute
+/// path. A caller that must put a work-tree path into a child's environment
+/// (a dependency's `AVM_<NAME>_OUT`) uses this so it agrees with the builder,
+/// and so the value — which is part of the derivation's hashed environment —
+/// does not depend on the caller's `--work`.
+pub fn hermetic_path(work_root: &Path, path: &Path) -> PathBuf {
+    match path.strip_prefix(work_root) {
+        Ok(rest) => Path::new(HERMETIC_WORK_ROOT).join(rest),
+        Err(_) => path.to_path_buf(),
+    }
+}
 
 /// The host toolchain a hermetic build may see: the sysroot to bind at its own
 /// path, the directories that go on the child's `PATH`, and explicit
@@ -618,7 +619,7 @@ impl<'a> Builder<'a> {
         // the caller can see it, but it is not stored as the derivation's
         // output. Only a successful stage is addressable.
         let stored_digest = if output.status.success() {
-            let drv_hash = spec.derivation_hash_for(self.fixed_work.as_deref());
+            let drv_hash = spec.derivation_hash();
             self.store
                 .put_output(&spec.name, &spec.version, &drv_hash, &archive)?
         } else {
@@ -725,10 +726,7 @@ impl<'a> Builder<'a> {
         if !self.relocates() {
             return path.to_path_buf();
         }
-        match path.strip_prefix(&self.work_root) {
-            Ok(rest) => Path::new(HERMETIC_WORK_ROOT).join(rest),
-            Err(_) => path.to_path_buf(),
-        }
+        hermetic_path(&self.work_root, path)
     }
 
     /// An environment value with every path under the work tree relocated.
@@ -1032,16 +1030,17 @@ mod tests {
     }
 
     /// The `drv_hash` an output manifest carries is what makes a later run's
-    /// [`BuildStore::find_output`] hit: the same inputs at the same build
-    /// directory find it, and a changed script, a different directory or a
-    /// different version each miss.
+    /// [`BuildStore::find_output`] hit: the same inputs find it, and a changed
+    /// script or a different version each miss. The build directory is not an
+    /// input, so two work roots with the same environment share the key (the
+    /// environment carries an `AVM_<NAME>_OUT` at [`HERMETIC_WORK_ROOT`] when
+    /// the build is hermetic, which the caller normalizes).
     #[test]
     fn an_output_is_found_only_by_its_derivation_hash() {
         let dir = tempfile::tempdir().unwrap();
         let store = avm_cas::ChunkStore::open(dir.path().join("store")).unwrap();
         let spec = build_spec(": > \"$out/hello\"\n");
-        let here = Path::new("/work/stage");
-        let drv = spec.derivation_hash_for(Some(here));
+        let drv = spec.derivation_hash();
         let manifest = store
             .put_output("demo", "1", &drv, b"archive")
             .unwrap()
@@ -1053,15 +1052,7 @@ mod tests {
 
         let edited = build_spec(": > \"$out/other\"\n");
         assert!(store
-            .find_output("demo", "1", &edited.derivation_hash_for(Some(here)))
-            .unwrap()
-            .is_none());
-        assert!(store
-            .find_output(
-                "demo",
-                "1",
-                &spec.derivation_hash_for(Some(Path::new("/work/else")))
-            )
+            .find_output("demo", "1", &edited.derivation_hash())
             .unwrap()
             .is_none());
         assert!(store.find_output("demo", "2", &drv).unwrap().is_none());
