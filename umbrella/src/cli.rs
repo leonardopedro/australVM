@@ -28,7 +28,8 @@ pub const USAGE: &str = "usage: umbrella [--project <json>] [--manifest <toml>] 
        \x20            [--cargo-package <name>] [--target-dir <dir>]\n\
        \x20            [--profile dev|release] [--features <list>]... [--locked] [--offline]\n\
        \x20            [--liquid-required] [--emit-trust-record <json>]\n\
-       \x20            [--cache-dir <dir>]\n\
+       \x20            [--cache-dir <dir>] [--supervised [--deadline-ms <n>]\n\
+       \x20             [--worker-memory-mb <n>]]\n\
        \x20            [--descriptor-document <file>] [--emit-wrappers <dir>]\n\
        \x20            [--build-wrappers <dir> --provider <lib>]\n\
        \x20            [--] <module.aum>...\n\
@@ -77,6 +78,20 @@ pub struct Cli {
     /// The provider image the built adapter crate links by absolute path.
     /// Only meaningful with `build_wrappers`.
     pub provider: Option<PathBuf>,
+    /// U23: run the entry in a supervised worker process instead of this one
+    /// (one generation per worker, hard deadline, process-group kill). Only a
+    /// plain module run is supported: project capabilities, adapters and
+    /// providers are installed in-process and are refused rather than silently
+    /// dropped.
+    pub supervised: bool,
+    /// The supervised run's deadline. `None` means the 5 s default.
+    pub deadline_ms: Option<u64>,
+    /// U23: an address-space cap for the worker, in MiB. `None` inherits the
+    /// host's limit. The deadline bounds elapsed time but cannot bound how much
+    /// memory a native generation maps, so this is the knob that does. The JIT
+    /// arena reserves 4 GiB, so below that the worker cannot load a generation
+    /// at all; that failure happens before any effect.
+    pub worker_memory_mb: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -303,6 +318,46 @@ where
                 once(&mut seen, "locked")?;
                 cli.locked = true;
             }
+            "supervised" => {
+                if inline.is_some() {
+                    return Err(UsageError::new("`--supervised` takes no value"));
+                }
+                once(&mut seen, "supervised")?;
+                cli.supervised = true;
+            }
+            "deadline-ms" => {
+                once(&mut seen, "deadline-ms")?;
+                let raw = take_value("deadline-ms", false)?;
+                let text = raw
+                    .to_str()
+                    .ok_or_else(|| UsageError::new("`--deadline-ms` must be valid UTF-8"))?;
+                let value = text.parse::<u64>().map_err(|_| {
+                    UsageError::new(format!("`--deadline-ms` wants a u64, got `{text}`"))
+                })?;
+                if value == 0 {
+                    return Err(UsageError::new("`--deadline-ms` must be at least 1"));
+                }
+                cli.deadline_ms = Some(value);
+            }
+            "worker-memory-mb" => {
+                once(&mut seen, "worker-memory-mb")?;
+                let raw = take_value("worker-memory-mb", false)?;
+                let text = raw
+                    .to_str()
+                    .ok_or_else(|| UsageError::new("`--worker-memory-mb` must be valid UTF-8"))?;
+                let value = text.parse::<u64>().map_err(|_| {
+                    UsageError::new(format!("`--worker-memory-mb` wants a u64, got `{text}`"))
+                })?;
+                if value == 0 {
+                    return Err(UsageError::new("`--worker-memory-mb` must be at least 1"));
+                }
+                if value.checked_mul(1024 * 1024).is_none() {
+                    return Err(UsageError::new(
+                        "`--worker-memory-mb` is too large to express in bytes",
+                    ));
+                }
+                cli.worker_memory_mb = Some(value);
+            }
             "offline" => {
                 if inline.is_some() {
                     return Err(UsageError::new("`--offline` takes no value"));
@@ -528,9 +583,42 @@ mod tests {
     }
 
     #[test]
+    /// U23: the supervised flag and its bound parse as one option, and a
+    /// zero deadline is refused rather than meaning "no bound".
+    #[test]
+    fn supervision_takes_an_optional_deadline() {
+        let cli = run(&["--supervised", "D.aum"]);
+        assert!(cli.supervised);
+        assert_eq!(cli.deadline_ms, None);
+        let cli = run(&["--supervised", "--deadline-ms", "250", "D.aum"]);
+        assert_eq!(cli.deadline_ms, Some(250));
+        let err = p(&["--supervised", "--deadline-ms", "0", "D.aum"]).expect_err("zero");
+        assert!(err.to_string().contains("at least 1"), "{err}");
+        let err = p(&["--supervised", "--deadline-ms", "soon", "D.aum"])
+            .expect_err("not a number");
+        assert!(err.to_string().contains("u64"), "{err}");
+    }
+
+    #[test]
+    /// U23: the worker's address-space cap is MiB in the grammar and refused
+    /// when it cannot mean a bound.
+    fn supervision_takes_an_optional_memory_cap() {
+        assert_eq!(run(&["--supervised", "D.aum"]).worker_memory_mb, None);
+        assert_eq!(
+            run(&["--supervised", "--worker-memory-mb", "256", "D.aum"]).worker_memory_mb,
+            Some(256)
+        );
+        let err = p(&["--supervised", "--worker-memory-mb", "0", "D.aum"]).expect_err("zero");
+        assert!(err.to_string().contains("at least 1"), "{err}");
+        let err = p(&["--supervised", "--worker-memory-mb", "lots", "D.aum"])
+            .expect_err("not a number");
+        assert!(err.to_string().contains("u64"), "{err}");
+    }
+
     fn a_negative_expectation_is_unambiguous() {
         let cli = run(&["--expect", "-7", "D.aum"]);
         assert_eq!(cli.expect, Some(-7));
+        assert!(!cli.supervised);
         let cli = run(&["--expect=-7", "D.aum"]);
         assert_eq!(cli.expect, Some(-7));
         let err = p(&["--expect", "-x", "D.aum"]).expect_err("not a number");

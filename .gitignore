@@ -385,5 +385,7 @@ mm0/pilot/ported_stmt.mm0
 # make test tree lock
 .tree.lock
 
+# libFuzzer crash inputs (fuzz/corpus/ seeds are committed)
+fuzz/artifacts/
 
 /output

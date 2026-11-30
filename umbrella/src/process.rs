@@ -19,8 +19,58 @@
 
 use std::io::Read;
 use std::process::{Command, Stdio};
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
+
+/// Per-stream capture cap (U06b). A noisy child is drained to the end of the
+/// pipe — so it can never block on a full pipe — but only this many bytes are
+/// retained. `Outcome` says when a stream was cut, so a truncated failure
+/// message can never read as the whole one.
+pub const CAPTURE_LIMIT: usize = 8 * 1024 * 1024;
+/// How long the parent waits for a pipe to reach EOF after the child exited.
+/// A grandchild that inherited the pipe keeps it open; after this grace the
+/// process group is killed and the captured prefix is returned instead of
+/// blocking `run` forever.
+const PIPE_GRACE: Duration = Duration::from_secs(1);
+
+/// Environment variables a build child may inherit (U06b). Everything else is
+/// dropped, so a tool cannot be steered by an unrelated variable this process
+/// happened to carry. Dynamic-loader variables are deliberately absent: these
+/// children consume files, they do not map this process's libraries.
+pub const CHILD_ENV_ALLOWLIST: &[&str] = &[
+    "PATH",
+    "HOME",
+    "TMPDIR",
+    "USER",
+    "LOGNAME",
+    "CARGO_HOME",
+    "RUSTUP_HOME",
+    "RUSTUP_TOOLCHAIN",
+    "RUSTC",
+    "RUSTDOC",
+    "RUSTFLAGS",
+    "CARGO_ENCODED_RUSTFLAGS",
+    "CARGO_TARGET_DIR",
+    "http_proxy",
+    "https_proxy",
+    "no_proxy",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "NO_PROXY",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+];
+
+/// Replace the child's inherited environment with the allowlist above.
+pub fn isolate_env(command: &mut Command) {
+    command.env_clear();
+    for name in CHILD_ENV_ALLOWLIST {
+        if let Some(value) = std::env::var_os(name) {
+            command.env(name, value);
+        }
+    }
+}
 
 /// How a child terminated.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,6 +87,9 @@ pub struct Outcome {
     pub stderr: Vec<u8>,
     /// The deadline fired and the child's process group was killed.
     pub timed_out: bool,
+    /// The stream exceeded [`CAPTURE_LIMIT`]; the retained bytes are a prefix.
+    pub stdout_truncated: bool,
+    pub stderr_truncated: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -54,14 +107,62 @@ impl std::fmt::Display for ChildError {
     }
 }
 
-fn drain(mut pipe: impl Read + Send + 'static) -> mpsc::Receiver<std::io::Result<Vec<u8>>> {
-    let (tx, rx) = mpsc::channel();
+/// Shared capture for one stream: the retained prefix, whether it was cut, and
+/// a completion signal. The reader keeps consuming after the cap so the child
+/// never blocks on a full pipe; the bytes past the cap are discarded.
+struct Capture {
+    bytes: Arc<Mutex<Vec<u8>>>,
+    truncated: Arc<AtomicBool>,
+    done: mpsc::Receiver<()>,
+}
+
+fn drain(mut pipe: impl Read + Send + 'static) -> Capture {
+    let bytes = Arc::new(Mutex::new(Vec::new()));
+    let truncated = Arc::new(AtomicBool::new(false));
+    let (tx, done) = mpsc::channel();
+    let shared = Arc::clone(&bytes);
+    let cut = Arc::clone(&truncated);
     std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let result = pipe.read_to_end(&mut buf).map(|_| buf);
-        let _ = tx.send(result);
+        let mut chunk = [0u8; 16 * 1024];
+        loop {
+            match pipe.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let mut buf = match shared.lock() {
+                        Ok(buf) => buf,
+                        Err(poisoned) => poisoned.into_inner(),
+                    };
+                    let room = CAPTURE_LIMIT.saturating_sub(buf.len());
+                    let keep = room.min(n);
+                    buf.extend_from_slice(&chunk[..keep]);
+                    if keep < n {
+                        cut.store(true, Ordering::Relaxed);
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        let _ = tx.send(());
     });
-    rx
+    Capture {
+        bytes,
+        truncated,
+        done,
+    }
+}
+
+impl Capture {
+    /// Wait for EOF, bounded by `grace`. On timeout the caller kills the
+    /// process group and the retained prefix is returned, so a grandchild
+    /// holding the pipe cannot wedge the parent.
+    fn finish(self, grace: Duration) -> (Vec<u8>, bool) {
+        let _ = self.done.recv_timeout(grace);
+        let bytes = match self.bytes.lock() {
+            Ok(buf) => buf.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        };
+        (bytes, self.truncated.load(Ordering::Relaxed))
+    }
 }
 
 /// Run `command` with a deadline, returning its exit and both streams.
@@ -113,14 +214,14 @@ pub fn run(mut command: Command, limit: Duration) -> Result<Outcome, ChildError>
         std::thread::sleep(Duration::from_millis(10));
     };
 
-    let stdout = out_rx
-        .recv()
-        .map_err(|_| ChildError::Io("stdout reader vanished".into()))?
-        .map_err(|e| ChildError::Io(e.to_string()))?;
-    let stderr = err_rx
-        .recv()
-        .map_err(|_| ChildError::Io("stderr reader vanished".into()))?
-        .map_err(|e| ChildError::Io(e.to_string()))?;
+    // The child is reaped, but a surviving grandchild can still hold either
+    // pipe open. Wait a bounded grace, then kill the group and take the
+    // captured prefix; `run` must return even if the pipe never reaches EOF.
+    let (stdout, stdout_truncated) = out_rx.finish(PIPE_GRACE);
+    let (stderr, stderr_truncated) = err_rx.finish(PIPE_GRACE);
+    // Nothing else in this group should outlive the leader. Killing again is
+    // harmless when the group is already gone.
+    let _ = kill_group(pid);
 
     use std::os::unix::process::ExitStatusExt;
     let exit = match status.code() {
@@ -132,6 +233,8 @@ pub fn run(mut command: Command, limit: Duration) -> Result<Outcome, ChildError>
         stdout,
         stderr,
         timed_out,
+        stdout_truncated,
+        stderr_truncated,
     })
 }
 
@@ -197,6 +300,24 @@ mod tests {
                     .expect("spawn grandchild");
                 write_fd(1, format!("grandchild={}\n", gc.id()).as_bytes());
                 std::thread::sleep(Duration::from_secs(60));
+            }
+            // Exit immediately, leaving a grandchild that inherited both pipes:
+            // the leader is reaped while the pipe stays open.
+            "pipe_orphan" => {
+                let gc = Command::new("sleep")
+                    .arg("60")
+                    .spawn()
+                    .expect("spawn orphan");
+                write_fd(1, format!("orphan={}\n", gc.id()).as_bytes());
+            }
+            "flood" => {
+                let chunk = "y".repeat(16 * 1024);
+                let total = CAPTURE_LIMIT + 16 * 1024;
+                let mut written = 0;
+                while written < total {
+                    write_fd(1, chunk.as_bytes());
+                    written += chunk.len();
+                }
             }
             "exit3" => std::process::exit(3),
             "abort" => std::process::abort(),
@@ -277,6 +398,56 @@ mod tests {
         let signalled = run(helper("abort"), Duration::from_secs(30)).expect("run");
         assert_eq!(signalled.exit, Exit::Signal(libc::SIGABRT));
         assert_ne!(code.exit, signalled.exit);
+    }
+
+    #[test]
+    fn an_orphan_holding_the_pipe_cannot_wedge_the_parent() {
+        let started = Instant::now();
+        let outcome = run(helper("pipe_orphan"), Duration::from_secs(30)).expect("run");
+        assert_eq!(outcome.exit, Exit::Code(0));
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "a surviving grandchild must not hold `run` past the grace, took {:?}",
+            started.elapsed()
+        );
+        let text = String::from_utf8_lossy(&outcome.stdout);
+        let pid: i32 = text
+            .split("orphan=")
+            .nth(1)
+            .unwrap_or_else(|| panic!("helper must print its orphan pid; stdout: {text:?}"))
+            .split(|c: char| !c.is_ascii_digit())
+            .next()
+            .unwrap_or("")
+            .parse()
+            .unwrap_or_else(|_| panic!("unreadable orphan pid; stdout: {text:?}"));
+        // The group was killed rather than left running behind the parent. A
+        // SIGKILL is delivered asynchronously, so poll briefly for the process
+        // to leave the run queue instead of sampling once.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+            let state = stat
+                .rsplit(')')
+                .next()
+                .and_then(|s| s.trim().chars().next());
+            if state.is_none() || state == Some('Z') {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the orphan is still running after the kill: {stat}"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn a_flooding_child_is_cut_at_the_capture_limit() {
+        let outcome = run(helper("flood"), Duration::from_secs(30)).expect("run");
+        assert_eq!(outcome.exit, Exit::Code(0));
+        assert!(outcome.stdout_truncated, "the cap must be reported");
+        assert_eq!(outcome.stdout.len(), CAPTURE_LIMIT, "capture must be bounded");
+        assert!(!outcome.stderr_truncated);
     }
 
     #[test]

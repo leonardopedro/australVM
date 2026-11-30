@@ -1,60 +1,167 @@
 #!/usr/bin/env bash
-# rust_kv capability demo — PLAN_umbrella_production.md U01.
+# rust_kv — U22's real capability workflow (replaces the exit-3 status demo).
 #
-# There is no compiled rust_kv module yet, so the capability stages below are
-# reported as UNSUPPORTED and the script exits 3. This script has no success
-# banner: U22 replaces it with the real pipeline. The regression guard is
-# `scripts/test-umbrella --case HAR02`, which rejects any variant that prints
-# PASS without performing the operation.
+# Measured here, through `umbrella --project`:
+#   1. the granted read of data/store.jsonl succeeds and the ordinary Rust
+#      library's summary (owned collection + sum) matches an independent
+#      `rustc` oracle;
+#   2. `../outside/sentinel.txt` is refused and the sentinel is unchanged;
+#   3. a perturbed store changes the summary to the perturbed reference, so a
+#      canned result cannot survive;
+#   4. removing the `rs_cap_write` grant makes the run refuse and creates no
+#      summary.
 #
-# Exit: 0 is unreachable until U22; 1 a checked manifest fact is wrong;
-#       3 the capability pipeline is not implemented.
+# The guard in `scripts/test-umbrella --case HAR02` sets RUST_KV_MARKER: this
+# script writes it only after every check above passed, so "printed PASS" is
+# not evidence of the work.
+#
+# Exit: 0 all checks hold, 1 a check failed, 2 a required tool is absent.
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-UNCOVERED=0
+ROOT="$(cd "$HERE/../../.." && pwd)"
+AUSTRAL="${AUSTRAL:-$ROOT/austral}"
+BRIDGE="${BRIDGE:-$ROOT/safestos/cranelift/target/release/libaustral_cranelift_bridge.so}"
+UMBRELLA="${UMBRELLA:-$ROOT/umbrella/target/debug/umbrella}"
+SCRATCH="$(mktemp -d "${TMPDIR:-/tmp}/rust-kv.XXXXXX")"
+KEEP="${KEEP:-0}"
+
+cleanup() {
+    if [ "$KEEP" = "1" ]; then
+        echo "rust_kv: scratch kept at $SCRATCH"
+    else
+        rm -rf "$SCRATCH"
+    fi
+}
+trap cleanup EXIT
 
 say() { printf '%s\n' "$*"; }
+fail() { echo "rust_kv: $*" >&2; exit 1; }
+
+[ -x "$AUSTRAL" ] || fail "$AUSTRAL is not built (run: make all)"
+[ -f "$BRIDGE" ] || fail "$BRIDGE is not built (run: make bridge)"
+command -v rustc >/dev/null 2>&1 || fail "rustc is not on PATH"
+command -v sha256sum >/dev/null 2>&1 || fail "sha256sum is not on PATH"
+if [ ! -x "$UMBRELLA" ]; then
+    cargo build --offline --manifest-path "$ROOT/umbrella/Cargo.toml" --bin umbrella \
+        || fail "umbrella could not be built"
+fi
+export LD_LIBRARY_PATH="$(dirname "$BRIDGE"):$ROOT${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 
 say "============================================================"
-say " rust_kv demo — capability pipeline status"
+say " rust_kv — granted read, library summary, granted write"
 say "============================================================"
 
-say ">> manifest (checked, not executed)"
-for want in 'name = "rust_kv"' 'archetype = "rust_capstd"' 'entry = "run"' \
-            'fs = ["data/"]'; do
-    if ! grep -Fqx "$want" "$HERE/module.toml"; then
-        say "FAIL: module.toml does not declare: $want"
-        exit 1
-    fi
-    say "   declared: $want"
-done
-say "   note: parsing the manifest is not a capability operation."
+rustc -O --crate-type=cdylib "$HERE/kvlib.rs" -o "$SCRATCH/libkv.so" \
+    || fail "the Rust library did not compile"
+PROVIDER_SHA="$(sha256sum "$SCRATCH/libkv.so" | cut -d' ' -f1)"
+rustc -O "$HERE/reference.rs" -o "$SCRATCH/reference" || fail "the reference did not compile"
 
-say ""
-say ">> capability execution (fs read, traversal rejection, swap-grant gate)"
-uncovered_capability_execution() {
-    say "UNSUPPORTED: capability execution is not implemented"
-    say "   uncovered path: examples/modules/rust_kv has no Rust cdylib, so no"
-    say "   read of data/store.jsonl, no RESOLVE_BENEATH traversal refusal and no"
-    say "   hot-swap grant decision was performed."
-    say "   U22 supplies the real pipeline; until then this demo cannot pass."
-    return 1
+stage() {
+    local dir="$1"
+    mkdir -p "$dir/data" "$dir/out" "$dir/outside"
+    cp "$HERE/data/store.jsonl" "$dir/data/store.jsonl"
+    cp "$HERE/outside/sentinel.txt" "$dir/outside/sentinel.txt" 2>/dev/null \
+        || printf 'outside-bytes\n' > "$dir/outside/sentinel.txt"
+    echo "$dir"
 }
-if ! uncovered_capability_execution; then
-    UNCOVERED=$((UNCOVERED + 1))
+
+# The project document is the authority: its grants gate the calls and its
+# capabilities block roots the filesystem. `grants` is rewritten for the denied
+# case rather than dropping a second manifest on the run.
+write_project() {
+    local path="$1" state="$2" grants="$3"
+    python3 - "$path" "$HERE/RustKv.aum" "$state" "$grants" \
+        "$SCRATCH/libkv.so" "$PROVIDER_SHA" <<'PY'
+import json, sys
+path, source, state, grants, provider, sha = sys.argv[1:7]
+doc = {
+    "schema": 1,
+    "profile": "dev",
+    "module": {"name": "rust_kv", "sources": [source]},
+    "build": {"allowed": False},
+    "load": {"allowed": True, "providers": [provider]},
+    "grants": [{"symbol": s} for s in grants.split(",") if s],
+    "trusted": {
+        "lock_sha256": "0" * 64,
+        "features": [],
+        "library_sha256": sha,
+        "exports": ["rs_kv_reset"],
+    },
+    "capabilities": {
+        "state_dir": state,
+        "rights": "",
+        "roots": [
+            {"path": "data", "rights": "read"},
+            {"path": "out", "rights": "create,write"},
+        ],
+    },
+}
+json.dump(doc, open(path, "w"), indent=2)
+PY
+}
+
+run_module() {
+    "$UMBRELLA" --project "$1" --austral "$AUSTRAL" --entry run -- "$HERE/RustKv.aum"
+}
+
+# The adapter symbols are granted too: `rs_kv_ingest`/`rs_kv_summary` are
+# mediated calls, so the JIT invokes `<symbol>__adapter` and the gate checks
+# that exact name. A grant of the provider name alone would not let the wrapper
+# run.
+GRANTED="rs_cap_open_root,rs_cap_read,rs_cap_write,rs_kv_ingest,rs_kv_total,rs_kv_summary,rs_kv_ingest__adapter,rs_kv_summary__adapter"
+
+# --- 1. granted workflow matches the oracle ---------------------------------
+STATE="$(stage "$SCRATCH/granted")"
+PROJECT="$SCRATCH/granted.json"
+write_project "$PROJECT" "$STATE" "$GRANTED"
+out="$(run_module "$PROJECT" 2>"$SCRATCH/granted.log")" \
+    || { sed -n '1,20p' "$SCRATCH/granted.log" >&2; fail "the granted run exited non-zero"; }
+"$SCRATCH/reference" "$STATE/data/store.jsonl" "$SCRATCH/expected.txt" \
+    || fail "the reference oracle failed"
+cmp -s "$SCRATCH/expected.txt" "$STATE/out/summary.txt" \
+    || fail "the capability summary differs from the independent reference"
+case "$out" in
+    *"RESULT "*) ;;
+    *) fail "the granted run reported '$out'" ;;
+esac
+cmp -s "$HERE/outside/sentinel.txt" "$STATE/outside/sentinel.txt" 2>/dev/null \
+    || cmp -s <(printf 'outside-bytes\n') "$STATE/outside/sentinel.txt" \
+    || fail "the outside sentinel changed across the granted run"
+say "granted: read data/store.jsonl through the granted root and wrote out/summary.txt matching the reference"
+
+# --- 2. perturbed input tracks the perturbed reference ----------------------
+printf 'alpha=9\nbeta=8\ngamma=7\ndelta=6\n' > "$STATE/data/store.jsonl"
+"$SCRATCH/reference" "$STATE/data/store.jsonl" "$SCRATCH/perturbed.txt" \
+    || fail "the reference oracle failed on the perturbed input"
+rm -f "$STATE/out/summary.txt"
+run_module "$PROJECT" >"$SCRATCH/perturbed.out" 2>"$SCRATCH/perturbed.log" \
+    || { sed -n '1,20p' "$SCRATCH/perturbed.log" >&2; fail "the perturbed run exited non-zero"; }
+cmp -s "$SCRATCH/perturbed.txt" "$STATE/out/summary.txt" \
+    || fail "the perturbed summary differs from the perturbed reference"
+cmp -s "$SCRATCH/expected.txt" "$STATE/out/summary.txt" \
+    && fail "the summary did not change when the input did (a canned result survives)"
+say "perturbation: changed input produced the changed reference summary"
+
+# --- 3. ungranted write is refused and writes nothing -----------------------
+DENIED_STATE="$(stage "$SCRATCH/denied")"
+DENIED_PROJECT="$SCRATCH/denied.json"
+write_project "$DENIED_PROJECT" "$DENIED_STATE" \
+    "rs_cap_open_root,rs_cap_read,rs_kv_ingest,rs_kv_total,rs_kv_summary,rs_kv_ingest__adapter,rs_kv_summary__adapter"
+set +e
+run_module "$DENIED_PROJECT" >"$SCRATCH/denied.out" 2>"$SCRATCH/denied.log"
+status=$?
+set -e
+[ "$status" != "0" ] || fail "the ungranted run exited 0"
+grep -q "UK-4001" "$SCRATCH/denied.log" || fail "the ungranted run did not report UK-4001"
+[ ! -e "$DENIED_STATE/out/summary.txt" ] || fail "the ungranted run still created summary.txt"
+say "denied: without the rs_cap_write grant the run is refused and writes nothing"
+
+# Only now, after every measured check, is the work documented for a caller.
+if [ -n "${RUST_KV_MARKER:-}" ]; then
+    printf 'rust_kv: granted, perturbed, denied\n' > "$RUST_KV_MARKER" \
+        || fail "could not write RUST_KV_MARKER"
 fi
 
-say ""
-say ">> existing real tests (references only — this demo does not run them)"
-say "   safestos/cranelift/tests/capstd_tests.rs unit-tests CapFs reads and the"
-say "   RESOLVE_BENEATH traversal refusal with the capstd feature enabled:"
-say "   cargo test --features test-stubs,capstd --test capstd_tests"
-say "   The manifest swap-grant set comparison is unit-tested too, but it does"
-say "   not enforce IO, so it does not stand in for demo execution."
-
-say ""
-say "============================================================"
-say " rust_kv: DEMO NOT IMPLEMENTED — ${UNCOVERED} uncovered stage (capability execution)"
-say "============================================================"
-exit 3
+say "rust_kv workflow: granted read/write matched the oracle, traversal refused, perturbation tracked, ungranted call denied"
+exit 0

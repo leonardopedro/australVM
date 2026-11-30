@@ -11,11 +11,13 @@ fn cps_debug(msg: &str) {
     }
 }
 
-pub mod adapters;
+/// U10b: the pure adapter runtime lives in `avm-adapter-rt` so a generated
+/// adapter cdylib can link it without this crate's dependency graph. The
+/// re-exports keep every `austral_cranelift_bridge::<module>` path valid.
+pub use avm_adapter_rt::{adapters, callbacks, handles};
 #[cfg(feature = "arctic-auth")]
 pub mod arctic_auth;
 pub mod auth;
-pub mod callbacks;
 pub mod capstd_mod;
 pub mod capture;
 pub mod channel_contracts;
@@ -25,7 +27,6 @@ pub mod distributed;
 pub mod ecma;
 pub mod federation;
 pub mod fingerprint;
-pub mod handles;
 pub mod isa;
 pub mod liquid_attest;
 pub mod module;
@@ -70,7 +71,6 @@ extern "C" fn unresolved_import_thunk() -> ! {
 
 thread_local! {
     static JIT: RefCell<Option<JITModule>> = const { RefCell::new(None) };
-    static LAST_ERROR: RefCell<Option<CString>> = const { RefCell::new(None) };
     static CURRENT_MODULE: RefCell<Option<CpsModule>> = const { RefCell::new(None) };
     /// X4a: export names this thread's engine has already defined.
     ///
@@ -141,27 +141,20 @@ pub fn claimed_export_symbol_count() -> usize {
     DEFINED_EXPORTS.with(|s| s.borrow().len())
 }
 
-fn set_last_error(msg: &str) {
-    LAST_ERROR.with(|e| {
-        *e.borrow_mut() = CString::new(msg).ok();
-    });
-}
+/// The error channel belongs to `avm-adapter-rt` (U10b), so the scalar adapter
+/// entry points and the bridge record into the same per-thread slot.
+pub(crate) use avm_adapter_rt::set_last_error;
 
 /// Returns a pointer to the last error string (valid until next call), or null if no error.
 #[no_mangle]
 pub extern "C" fn cranelift_last_error() -> *const std::ffi::c_char {
-    LAST_ERROR.with(|e| {
-        e.borrow()
-            .as_ref()
-            .map(|s| s.as_ptr())
-            .unwrap_or(std::ptr::null())
-    })
+    avm_adapter_rt::last_error_ptr()
 }
 
 /// Clear the last error.
 #[no_mangle]
 pub extern "C" fn cranelift_clear_error() {
-    LAST_ERROR.with(|e| *e.borrow_mut() = None);
+    avm_adapter_rt::clear_last_error();
 }
 
 extern "C" {

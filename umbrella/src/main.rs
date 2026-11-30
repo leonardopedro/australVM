@@ -32,9 +32,12 @@ use std::process::Command;
 use std::sync::OnceLock;
 
 use austral_cranelift_bridge::{
-    auth, compile_entry_i64, compile_to_function_named, cranelift_last_error, execute_function,
+    auth, compile_entry_i64, compile_to_function_named, cranelift_clear_error,
+    cranelift_last_error, execute_function, JIT_PANIC,
 };
-use umbrella::{cache, cargo, cli, frontend, interface, policy, project, provider, trust};
+use umbrella::{
+    cache, cargo, cli, frontend, interface, policy, process, project, provider, trust, worker,
+};
 
 /// U03's JSON event mode: stdout carries one typed event per line and human
 /// diagnostics stay on stderr. Set once, before any stage.
@@ -74,6 +77,137 @@ fn take_bridge_error() -> String {
             .to_string_lossy()
             .into_owned()
     }
+}
+
+/// UR17: run the compiled entry and refuse a JIT panic instead of printing the
+/// sentinel as a result. `execute_function` reports a panic as [`JIT_PANIC`]
+/// (`i64::MIN`) with an explanation on the last-error channel; a genuine
+/// `i64::MIN` domain value leaves that channel clear, so clearing it first keeps
+/// the two distinguishable. Both execution sites go through here.
+fn run_entry_checked(f: *const c_void) -> Result<i64, String> {
+    cranelift_clear_error();
+    let result = execute_function(f);
+    if result == JIT_PANIC && !cranelift_last_error().is_null() {
+        return Err(take_bridge_error());
+    }
+    Ok(result)
+}
+
+fn run_entry(f: *const c_void) -> i64 {
+    match run_entry_checked(f) {
+        Ok(result) => result,
+        Err(e) => die(format!("JIT-compiled entry failed: {e}")),
+    }
+}
+
+/// Report one completed run: the result line (or JSON event) plus the
+/// `--expect` check. Every execution site ends here, so the shape of a
+/// successful run cannot differ between in-process and supervised execution.
+fn report_result(result: i64, expect: Option<i64>) {
+    if json_mode() {
+        event(serde_json::json!({"event": "done", "result": result}));
+    } else {
+        println!("RESULT {result}");
+    }
+    if let Some(want) = expect {
+        if result != want {
+            die(format!("expected {want}, got {result}"));
+        }
+        eprintln!("umbrella: matches --expect {want}");
+    }
+}
+
+/// U23: the worker ships beside `umbrella`, so a supervised run never searches
+/// `PATH` for a program that might be a different build of the runtime.
+fn worker_program() -> PathBuf {
+    let mut path = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("umbrella"));
+    path.set_file_name("umbrella_worker");
+    path
+}
+
+/// U23: run `entry` in a supervised worker process and return its Int64.
+///
+/// The generation is written to a scratch file and handed over by path, so the
+/// worker compiles the same bytes this process would have; the call is bounded
+/// by `deadline`, and the error text already says whether the worker had
+/// entered the generation (an effect may have been applied) or not.
+fn run_supervised(
+    cps: &[u8],
+    entry: &str,
+    deadline: std::time::Duration,
+    memory_bytes: Option<u64>,
+    manifest: Option<&PathBuf>,
+    project: Option<&PathBuf>,
+    provider: Option<&PathBuf>,
+    adapter: Option<&(PathBuf, Vec<String>)>,
+) -> Result<i64, String> {
+    let program = worker_program();
+    if !program.exists() {
+        return Err(format!(
+            "--supervised needs the worker binary at {}; build it with \
+             `cargo build --bin umbrella_worker`",
+            program.display()
+        ));
+    }
+    let dir = std::env::temp_dir().join(format!("umbrella-supervised-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| format!("supervised scratch {}: {e}", dir.display()))?;
+    let cps_path = dir.join("entry.cps");
+    std::fs::write(&cps_path, cps)
+        .map_err(|e| format!("write {}: {e}", cps_path.display()))?;
+    // The instance identity is per call: a reply is attributed to this request,
+    // never to a worker another request started.
+    let instance = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(1);
+    let mut args = vec![
+        std::ffi::OsString::from("--cps"),
+        cps_path.as_os_str().to_owned(),
+        std::ffi::OsString::from("--entry"),
+        std::ffi::OsString::from(entry),
+    ];
+    // The grants travel with the generation: the worker decides every gated call
+    // in its own process, so it needs the same document the driver preflighted.
+    if let Some(manifest) = manifest {
+        args.push(std::ffi::OsString::from("--manifest"));
+        args.push(manifest.as_os_str().to_owned());
+    }
+    // The document travels with the generation: the worker rebuilds its own
+    // authority and capability set from it, so the supervised process runs under
+    // the project rather than under less authority than the driver preflighted.
+    if let Some(project) = project {
+        args.push(std::ffi::OsString::from("--project"));
+        args.push(project.as_os_str().to_owned());
+    }
+    // The admitted provider. The worker maps it locally and binds the exports the
+    // document's grants declare, so the binding cannot come from the pin list.
+    if let Some(path) = provider {
+        args.push(std::ffi::OsString::from("--provider"));
+        args.push(path.as_os_str().to_owned());
+    }
+    // The adapter crate is built here and mapped there; its exports travel with
+    // it so the worker binds the generation's imports to exact addresses rather
+    // than to whichever mapped library global scope resolves first.
+    if let Some((path, exports)) = adapter {
+        args.push(std::ffi::OsString::from("--adapter"));
+        args.push(path.as_os_str().to_owned());
+        if !exports.is_empty() {
+            args.push(std::ffi::OsString::from("--adapter-exports"));
+            args.push(std::ffi::OsString::from(exports.join(",")));
+        }
+    }
+    let limits = worker::Limits {
+        address_space_bytes: memory_bytes,
+    };
+    let reply = worker::call_bounded(&program, instance, &args, b"invoke", deadline, limits);
+    let _ = std::fs::remove_dir_all(&dir);
+    let frame = reply.map_err(|e| e.to_string())?;
+    let text = String::from_utf8(frame.payload)
+        .map_err(|_| "the worker replied with bytes that are not UTF-8".to_string())?;
+    text.parse::<i64>()
+        .map_err(|_| format!("the worker replied `{text}` instead of an Int64"))
 }
 
 /// Fill CLI defaults that depend on the checkout layout. Parsing itself is
@@ -239,14 +373,16 @@ fn cargo_build(request: &cargo::BuildRequest) -> Result<PathBuf, String> {
     if request.offline {
         metadata_cmd.arg("--offline");
     }
-    let metadata = metadata_cmd
-        .current_dir(crate_dir)
-        .output()
+    metadata_cmd.current_dir(crate_dir);
+    // U06b: every build child runs supervised — deadline, isolated
+    // environment, bounded capture — instead of a raw `Command::output()`.
+    process::isolate_env(&mut metadata_cmd);
+    let metadata = process::run(metadata_cmd, std::time::Duration::from_secs(120))
         .map_err(|e| format!("spawn cargo metadata: {e}"))?;
-    if !metadata.status.success() {
+    if metadata.exit != process::Exit::Code(0) {
         return Err(format!(
-            "cargo metadata failed: {}\n{}",
-            metadata.status,
+            "cargo metadata failed: {:?}\n{}",
+            metadata.exit,
             String::from_utf8_lossy(&metadata.stderr)
         ));
     }
@@ -262,19 +398,22 @@ fn cargo_build(request: &cargo::BuildRequest) -> Result<PathBuf, String> {
         request.profile.as_str()
     );
 
-    let out = Command::new("cargo")
-        .args(cargo::build_args(&request))
-        .current_dir(crate_dir)
-        .output()
+    let mut build_cmd = Command::new("cargo");
+    build_cmd.args(cargo::build_args(&request)).current_dir(crate_dir);
+    process::isolate_env(&mut build_cmd);
+    let out = process::run(build_cmd, std::time::Duration::from_secs(1800))
         .map_err(|e| format!("spawn cargo: {e}"))?;
-    if !out.status.success() {
+    if out.exit != process::Exit::Code(0) {
         return Err(format!(
-            "cargo build failed: {}\n{}",
-            out.status,
+            "cargo build failed: {:?}\n{}",
+            out.exit,
             String::from_utf8_lossy(&out.stderr)
         ));
     }
-    cargo::select_shared_artifact(&String::from_utf8_lossy(&out.stdout), &wanted)
+    let selected = cargo::select_shared_artifact(&String::from_utf8_lossy(&out.stdout), &wanted)?;
+    // BLD05: a foreign or non-ELF artifact is refused before anything maps it.
+    cargo::validate_host_shared_library(&selected)?;
+    Ok(selected)
 }
 
 // 2. `provider::ProviderSet::load` maps the admitted library RTLD_LOCAL and
@@ -296,6 +435,7 @@ fn front_end(
         Vec<frontend::Artifact>,
         Vec<interface::BufferAdapter>,
         Vec<interface::HandleAdapter>,
+        Vec<interface::TextAdapter>,
         Vec<interface::Adapter>,
         cache::Outcome,
     ),
@@ -342,7 +482,12 @@ fn front_end(
     // registries from 1, which is the owner tag the handle words carry.
     let handles = interface::HandleAdapter::parse_descriptors(&text)
         .map_err(|e| format!("adapter document: {e}"))?;
-    Ok((artifacts, buffers, handles, adapters, cache_outcome))
+    // U21/UR18: the module run path reads the same `abi text` blocks the
+    // `--descriptor-document` path does, so a text call gets its wrapper built
+    // rather than being silently dropped from the artifact's adapter set.
+    let texts = interface::TextAdapter::parse_descriptors(&text)
+        .map_err(|e| format!("adapter document: {e}"))?;
+    Ok((artifacts, buffers, handles, texts, adapters, cache_outcome))
 }
 
 /// 3.5. Generate the wrappers the front-end asked for and load them where the
@@ -357,16 +502,30 @@ fn build_adapters(
     adapters: &[interface::GeneratedAdapter<'_>],
     provider: &std::path::Path,
     cache: Option<(&std::path::Path, &str)>,
-) -> Result<PathBuf, String> {
+    load: bool,
+) -> Result<(PathBuf, Vec<String>), String> {
     let built = umbrella::adapters::build_cached(adapters, cache, Some(provider))?;
-    umbrella::adapters::load_for_jit(&built)?;
-    Ok(built.path)
+    // A supervised run hands the artifact and its export list to the worker
+    // instead: mapping it here would run its initializer in the driver, which is
+    // the process the worker exists to keep native code out of.
+    if load {
+        umbrella::adapters::load_for_jit(&built)?;
+    }
+    Ok((built.path, built.exports))
 }
 
 /// 4a. Authorizer state: with a manifest, the bridge's manifest engine
 ///     (stricter-loading path shared with deploy_hosts); without one, an
 ///     explicit DenyAll so the denied run is deterministic regardless of
 ///     feature configuration.
+/// The call authority a project document states. `grants` is already the
+/// source `provider_exports` reads and `preflight` reports, so the engine is
+/// built from that same list under the document's module name; a separate
+/// manifest would be a second, possibly different grant set for one run.
+fn project_auth_engine(doc: &project::Project) -> Result<auth::ManifestAuthEngine, String> {
+    project::auth_engine(doc)
+}
+
 fn install_auth(manifest: Option<&PathBuf>) -> Result<Option<auth::ManifestAuthEngine>, String> {
     match manifest {
         Some(p) => {
@@ -421,12 +580,9 @@ fn provider_exports(
         Some(trusted) => trusted.exports.clone(),
         None => Vec::new(),
     };
-    for grant in &doc.grants {
-        if !grant.symbol.starts_with("rs_") || grant.symbol.ends_with("__adapter") {
-            continue;
-        }
-        if available.iter().any(|s| s == &grant.symbol) && !declared.contains(&grant.symbol) {
-            declared.push(grant.symbol.clone());
+    for symbol in project::declared_provider_abi(doc, &available) {
+        if !declared.contains(&symbol) {
+            declared.push(symbol);
         }
     }
     Ok(declared)
@@ -465,6 +621,18 @@ fn main() {
         cli::Action::Run => {}
     }
     let cli = with_defaults(parsed.cli);
+    // A deadline only describes a supervised run; ignoring it would let the
+    // caller believe execution was bounded when it was not.
+    if cli.deadline_ms.is_some() && !cli.supervised {
+        eprintln!("umbrella: `--deadline-ms` requires `--supervised`");
+        eprintln!("{}", cli::USAGE);
+        std::process::exit(2);
+    }
+    if cli.worker_memory_mb.is_some() && !cli.supervised {
+        eprintln!("umbrella: `--worker-memory-mb` requires `--supervised`");
+        eprintln!("{}", cli::USAGE);
+        std::process::exit(2);
+    }
 
     // U21 bounded start: a descriptor document on its own is enough to render
     // the provider wrappers. No cargo, no front-end, no dlopen.
@@ -752,13 +920,25 @@ fn main() {
             None
         }
     };
+    // U23: a supervised run maps the provider in the worker (its initializer
+    // must run in the process that executes the generation), so the driver
+    // neither maps it below nor forgets which contract it admitted.
+    // Only the library path travels: the worker derives the ABI to bind from the
+    // document's grants, so the trusted pin list is not a second source of truth.
+    let supervised_provider = if cli.supervised {
+        admission.as_ref().map(|(paths, _)| paths[0].clone())
+    } else {
+        None
+    };
 
     // A denied call is a separate decision: build and load already ran, and
     // the report above says so instead of claiming containment.
     if let Some((_, pf)) = &planned {
         if !pf.call.allowed() {
             eprintln!("umbrella: {}", pf.call.reason());
-            die_with_code("call is not authorized; refusing to invoke the entry", 2);
+            // U06b/UR18: a runtime call denial is an operational failure (1);
+            // exit 2 is reserved for usage errors, before any tool runs.
+            die_with_code("call is not authorized; refusing to invoke the entry", 1);
         }
     }
 
@@ -769,7 +949,7 @@ fn main() {
     // 3. front-end subprocess → a checked compile-only artifact and the
     //    adapter descriptors. The staged outputs are gone by the time this
     //    returns; only the verified bytes and hash remain.
-    let (artifacts, buffers, handles, scalars, cache_outcome) =
+    let (artifacts, buffers, handles, texts, scalars, cache_outcome) =
         match front_end(&austral, &modules, liquid_required, cache_pair) {
             Ok(b) => b,
             Err(e) => die(e),
@@ -844,6 +1024,14 @@ fn main() {
                 "descriptor": a.descriptor_text(),
             })
         }))
+        .chain(texts.iter().map(|a| {
+            serde_json::json!({
+                "kind": "text",
+                "abi_version": a.abi_version,
+                "symbol": a.symbol,
+                "descriptor": a.canonical_text(),
+            })
+        }))
         .collect();
     let descriptors_sha256 = trust::sha256_bytes(descriptor_document.as_bytes());
     if let Some((doc, _)) = &planned {
@@ -881,19 +1069,21 @@ fn main() {
     //     bakes the registered addresses into code, so the mapping must outlive
     //     execution.
     let mut _provider: Option<provider::ProviderSet> = None;
-    if let Some((providers, declared)) = admission {
-        match provider::ProviderSet::load(&providers, &declared) {
-            Ok(set) => {
-                let names: Vec<&str> = set.exports().iter().map(|(n, _)| n.as_str()).collect();
-                eprintln!(
-                    "umbrella: admitted provider {} with {} declared export(s): {}",
-                    providers[0].display(),
-                    names.len(),
-                    names.join(", ")
-                );
-                _provider = Some(set);
+    if !cli.supervised {
+        if let Some((providers, declared)) = admission {
+            match provider::ProviderSet::load(&providers, &declared) {
+                Ok(set) => {
+                    let names: Vec<&str> = set.exports().iter().map(|(n, _)| n.as_str()).collect();
+                    eprintln!(
+                        "umbrella: admitted provider {} with {} declared export(s): {}",
+                        providers[0].display(),
+                        names.len(),
+                        names.join(", ")
+                    );
+                    _provider = Some(set);
+                }
+                Err(e) => die(e),
             }
-            Err(e) => die(e),
         }
     }
     event(serde_json::json!({
@@ -929,13 +1119,25 @@ fn main() {
         .map(interface::GeneratedAdapter::Scalar)
         .chain(buffers.iter().map(interface::GeneratedAdapter::Buffer))
         .chain(handles.iter().map(interface::GeneratedAdapter::Handle))
+        .chain(texts.iter().map(interface::GeneratedAdapter::Text))
         .collect();
+    let mut worker_adapter: Option<(PathBuf, Vec<String>)> = None;
     if adapters.is_empty() {
         eprintln!("umbrella: the module needs no adapters");
     } else {
         let names: Vec<&str> = adapters.iter().map(|a| a.symbol()).collect();
-        match build_adapters(&adapters, &cdylib, cache_pair) {
-            Ok(path) => eprintln!(
+        match build_adapters(&adapters, &cdylib, cache_pair, !cli.supervised) {
+            Ok((path, exports)) if cli.supervised => {
+                eprintln!(
+                    "umbrella: built {} adapter wrapper(s) ({}) at {}; the supervised worker \
+                     maps them and binds their exports by address",
+                    adapters.len(),
+                    names.join(", "),
+                    path.display()
+                );
+                worker_adapter = Some((path, exports));
+            }
+            Ok((path, _)) => eprintln!(
                 "umbrella: built and loaded {} adapter wrapper(s) ({}) from {}",
                 adapters.len(),
                 names.join(", "),
@@ -948,10 +1150,20 @@ fn main() {
     // 4. in-process gate + compile + execute. U09: every run is bound to one
     //    immutable instance whose own policy snapshot is the authority; the
     //    global manifest install above remains for legacy callers and capstd.
-    let policy = match install_auth(cli.manifest.as_ref()) {
-        Ok(Some(policy)) => policy,
-        Ok(None) => auth::ManifestAuthEngine::new(),
-        Err(e) => die(e),
+    //    U08/U22: a project document is a policy source too, so its `grants`
+    //    are the call authority rather than `deny all`. Without this a
+    //    `--project` run could not execute any gated `rs_*` call even though
+    //    `preflight` and `provider_exports` had already read those same grants.
+    let policy = match (&planned, cli.manifest.as_ref()) {
+        (Some((doc, _)), None) => match project_auth_engine(doc) {
+            Ok(engine) => engine,
+            Err(e) => die(format!("project grants: {e}")),
+        },
+        (_, manifest) => match install_auth(manifest) {
+            Ok(Some(policy)) => policy,
+            Ok(None) => auth::ManifestAuthEngine::new(),
+            Err(e) => die(e),
+        },
     };
     let module_name = planned
         .as_ref()
@@ -975,6 +1187,49 @@ fn main() {
         Some((entry, rest)) => (entry, rest),
         None => die("the front-end emitted no CPS".to_string()),
     };
+    // U23: a supervised run hands the worker everything the generation needs to
+    // run under this document: its grants, its provider and its capabilities.
+    // A multi-module bundle is still refused because one worker loads exactly one
+    // generation.
+    if cli.supervised {
+        if !dependencies.is_empty() {
+            die("--supervised runs one generation, so a multi-module bundle is refused");
+        }
+        let deadline = std::time::Duration::from_millis(cli.deadline_ms.unwrap_or(5000));
+        let memory_bytes = cli
+            .worker_memory_mb
+            .map(|mb| mb.saturating_mul(1024 * 1024));
+        let memory = match memory_bytes {
+            Some(bytes) => format!(", memory {} MiB", bytes / (1024 * 1024)),
+            None => String::new(),
+        };
+        match &planned {
+            Some((doc, _)) => eprintln!(
+                "umbrella: entry `{}` runs in a supervised worker for module `{}` \
+                 (deadline {deadline:?}{memory})",
+                cli.entry, doc.module.name
+            ),
+            None => eprintln!(
+                "umbrella: entry `{}` runs in a supervised worker (deadline {deadline:?}{memory})",
+                cli.entry
+            ),
+        }
+        let result = match run_supervised(
+            entry_cps,
+            &cli.entry,
+            deadline,
+            memory_bytes,
+            cli.manifest.as_ref(),
+            cli.project.as_ref(),
+            supervised_provider.as_ref(),
+            worker_adapter.as_ref(),
+        ) {
+            Ok(result) => result,
+            Err(e) => die(e),
+        };
+        report_result(result, cli.expect);
+        return;
+    }
     for cps in dependencies {
         if let Err(e) = jit_compile_module(cps) {
             die(e);
@@ -1002,102 +1257,52 @@ fn main() {
                 .as_ref()
                 .and_then(|p| p.parent())
                 .unwrap_or_else(|| std::path::Path::new("."));
-            let state_dir = if caps.state_dir.is_absolute() {
-                caps.state_dir.clone()
-            } else {
-                project_dir.join(&caps.state_dir)
-            };
-            // U19: the document's rights and roots are the capability set's
-            // authority. A malformed right is refused here, before anything is
-            // installed, rather than silently becoming a wider grant.
-            let state_rights = match caps.state_rights() {
-                Ok(rights) => rights,
-                Err(e) => die(format!("cannot construct capabilities: {e}")),
-            };
-            let roots = match caps.root_grants() {
-                Ok(roots) => roots,
-                Err(e) => die(format!("cannot construct capabilities: {e}")),
-            };
-            // U20: the document's network block becomes the dial policy. It is
-            // attached before installation, so the instance never exists for a
-            // moment with no policy and therefore no network authority.
-            let net_policy = match caps.net_policy(project_dir) {
-                Ok(policy) => policy,
-                Err(e) => die(format!("cannot construct capabilities: {e}")),
-            };
-            match austral_cranelift_bridge::capstd_mod::caps::InstanceCaps::new_with_grants(
-                doc.module.name.clone(),
-                &state_dir,
-                caps.peers.clone(),
-                state_rights,
-                roots,
-                caps.quota_bytes,
+            match project::install_capabilities(
+                &doc.module.name,
+                caps,
+                project_dir,
+                instance.instance,
             ) {
-                Ok(set) => {
-                    let set = match net_policy {
-                        Some(policy) => set.with_net_policy(policy),
-                        None => set,
-                    };
-                    austral_cranelift_bridge::capstd_mod::caps::install(instance.instance, set);
-                    let network = caps
-                        .network
-                        .as_ref()
-                        .map(|net| {
-                            format!(
-                                "{} endpoint(s) over {}, {}",
-                                net.endpoints.len(),
-                                net.allow_ips.join(","),
-                                if net.ca.is_some() {
-                                    "TLS anchor granted"
-                                } else {
-                                    "no TLS anchor"
-                                }
-                            )
-                        })
-                        .unwrap_or_else(|| "none".to_string());
-                    eprintln!(
-                        "umbrella: instance {} at {} with state rights [{}], {} root(s), \
-                         quota {:?}, peers {:?} and network {}",
-                        doc.module.name,
-                        state_dir.display(),
-                        state_rights,
-                        caps.roots.len(),
-                        caps.quota_bytes,
-                        caps.peers,
-                        network
-                    );
-                    // The compiled entry runs inside this identity, so every gated
-                    // call and every capability verb is attributed to *this*
-                    // instance rather than to whatever loaded last. The caller
-                    // scope was entered before compilation; it is still active.
-                    let result = execute_function(f);
-                    if json_mode() {
-                        event(serde_json::json!({"event": "done", "result": result}));
-                    } else {
-                        println!("RESULT {result}");
-                    }
-                    if let Some(want) = cli.expect {
-                        if result != want {
-                            die(format!("expected {want}, got {result}"));
-                        }
-                        eprintln!("umbrella: matches --expect {want}");
-                    }
-                    return;
-                }
-                Err(e) => die(format!("cannot construct capabilities: {e}")),
+                Ok(report) => eprintln!("{report}"),
+                Err(e) => die(e),
             }
+            // The compiled entry runs inside this identity, so every gated
+            // call and every capability verb is attributed to *this*
+            // instance rather than to whatever loaded last. The caller
+            // scope was entered before compilation; it is still active.
+            report_result(run_entry(f), cli.expect);
+            return;
         }
     }
-    let result = execute_function(f);
-    if json_mode() {
-        event(serde_json::json!({"event": "done", "result": result}));
-    } else {
-        println!("RESULT {result}");
+    report_result(run_entry(f), cli.expect);
+}
+
+#[cfg(test)]
+mod entry_tests {
+    use super::*;
+
+    fn entry_ptr(f: fn() -> i64) -> *const c_void {
+        f as *const () as *const c_void
     }
-    if let Some(want) = cli.expect {
-        if result != want {
-            die(format!("expected {want}, got {result}"));
+
+    /// UR17: a panicking helper must become an error, never the sentinel printed
+    /// as `RESULT -9223372036854775808`.
+    #[test]
+    fn panicking_entry_is_an_error_not_a_result() {
+        fn panicky() -> i64 {
+            panic!("UR17_TEST_MARKER");
         }
-        eprintln!("umbrella: matches --expect {want}");
+        let err = run_entry_checked(entry_ptr(panicky)).expect_err("a panic must not be a result");
+        assert!(err.contains("panicked"), "unexpected error text: {err}");
+    }
+
+    /// The acceptance's other half: an `i64::MIN` domain value leaves the error
+    /// channel clear, so it stays distinguishable from `JIT_PANIC`.
+    #[test]
+    fn i64_min_domain_value_is_not_a_panic() {
+        fn returns_min() -> i64 {
+            i64::MIN
+        }
+        assert_eq!(run_entry_checked(entry_ptr(returns_min)), Ok(i64::MIN));
     }
 }

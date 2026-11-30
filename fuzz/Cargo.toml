@@ -1,0 +1,45 @@
+[package]
+name = "umbrella-fuzz"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# cargo-fuzz reads this table to know the directory is a fuzz crate.
+[package.metadata]
+cargo-fuzz = true
+
+# U24: coverage-guided targets beside the fixed-seed corpora in
+# `umbrella/tests/fuzz_*.rs`. The fixed-seed suites stay the lane's
+# deterministic evidence; these targets explore with libFuzzer's coverage
+# feedback and turn each finding into a corpus entry under `corpus/<target>/`.
+# `default-features = false` keeps the build to the pure parsers: no Cranelift
+# bridge, no sibling `../unfer` checkout.
+[dependencies]
+libfuzzer-sys = "0.4"
+umbrella = { path = "../umbrella", default-features = false }
+
+[[bin]]
+name = "cargo_stream"
+path = "fuzz_targets/cargo_stream.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "descriptor"
+path = "fuzz_targets/descriptor.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "frames"
+path = "fuzz_targets/frames.rs"
+test = false
+doc = false
+bench = false
+
+[workspace]
+
+[profile.release]
+debug = 1

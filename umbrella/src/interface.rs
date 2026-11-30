@@ -16,7 +16,7 @@ use std::fmt::Write as _;
 /// Schema of the descriptor text produced here.
 pub const DESCRIPTOR_SCHEMA: u32 = 1;
 
-/// Must equal `austral_cranelift_bridge::adapters::SCALAR_ABI_VERSION`; the
+/// Must equal `avm_adapter_rt::adapters::SCALAR_ABI_VERSION`; the
 /// bridge test pins that equality so a rule change cannot leave descriptors
 /// claiming the old encoding.
 pub const ADAPTER_ABI_VERSION: u32 = 1;
@@ -1094,7 +1094,7 @@ pub fn render_wrapper(adapter: &Adapter) -> Result<String, String> {
     );
     let _ = writeln!(
         out,
-        "use austral_cranelift_bridge::adapters::{{decode, encode, ScalarType, ScalarValue}};"
+        "use avm_adapter_rt::adapters::{{decode, encode, ScalarType, ScalarValue}};"
     );
     let _ = writeln!(out);
     let native_params: Vec<String> = adapter
@@ -1175,11 +1175,11 @@ pub fn render_wrapper_checked(adapter: &Adapter) -> Result<String, String> {
     );
     let _ = writeln!(
         out,
-        "use austral_cranelift_bridge::adapters::{{decode, encode, ScalarType, ScalarValue}};"
+        "use avm_adapter_rt::adapters::{{decode, encode, ScalarType, ScalarValue}};"
     );
     let _ = writeln!(
         out,
-        "use austral_cranelift_bridge::handles::{{STATUS_OK, STATUS_PANIC, STATUS_REFUSED}};"
+        "use avm_adapter_rt::handles::{{STATUS_OK, STATUS_PANIC, STATUS_REFUSED}};"
     );
     let _ = writeln!(out);
     let native_params: Vec<String> = adapter
@@ -1279,7 +1279,7 @@ pub fn render_wrapper_checked_option(adapter: &Adapter) -> Result<String, String
     );
     let _ = writeln!(
         out,
-        "use austral_cranelift_bridge::adapters::{{decode, encode, ScalarType, ScalarValue}};"
+        "use avm_adapter_rt::adapters::{{decode, encode, ScalarType, ScalarValue}};"
     );
     let _ = writeln!(out);
     let _ = writeln!(
@@ -1397,7 +1397,7 @@ pub fn render_wrapper_checked_union(adapter: &Adapter) -> Result<String, String>
     );
     let _ = writeln!(
         out,
-        "use austral_cranelift_bridge::adapters::{{decode, encode, ScalarType, ScalarValue}};"
+        "use avm_adapter_rt::adapters::{{decode, encode, ScalarType, ScalarValue}};"
     );
     let _ = writeln!(out);
     let _ = writeln!(out, "static REFUSAL: [u64; 2] = [{failure}, 0];");
@@ -1578,7 +1578,7 @@ pub fn render_buffer_wrapper(adapter: &BufferAdapter) -> Result<String, String> 
     );
     let _ = writeln!(
         out,
-        "use austral_cranelift_bridge::adapters::{{encode, ScalarType, ScalarValue}};"
+        "use avm_adapter_rt::adapters::{{encode, ScalarType, ScalarValue}};"
     );
     let _ = writeln!(out);
 
@@ -1685,11 +1685,11 @@ pub fn render_buffer_wrapper_checked(adapter: &BufferAdapter) -> Result<String, 
     );
     let _ = writeln!(
         out,
-        "use austral_cranelift_bridge::adapters::{{encode, ScalarType, ScalarValue}};"
+        "use avm_adapter_rt::adapters::{{encode, ScalarType, ScalarValue}};"
     );
     let _ = writeln!(
         out,
-        "use austral_cranelift_bridge::handles::{{STATUS_OK, STATUS_PANIC, STATUS_REFUSED}};"
+        "use avm_adapter_rt::handles::{{STATUS_OK, STATUS_PANIC, STATUS_REFUSED}};"
     );
     let _ = writeln!(out);
 
@@ -2473,7 +2473,7 @@ pub fn render_handle_wrapper_at(
         adapter.abi_version, adapter.schema, adapter.owner
     ));
     out.push_str(
-        "use austral_cranelift_bridge::handles::{\n    HandleRegistry, Owner, ProviderValue, STATUS_OK, STATUS_PANIC, STATUS_REFUSED,\n    TypeTag,\n};\n\n",
+        "use avm_adapter_rt::handles::{\n    HandleRegistry, Owner, ProviderValue, STATUS_OK, STATUS_PANIC, STATUS_REFUSED,\n    TypeTag,\n};\n\n",
     );
     let words: Vec<String> = (0..adapter.params).map(|i| format!("w{i}: i64")).collect();
     let mut provider_calls = String::new();
@@ -2755,15 +2755,15 @@ pub fn render_handle_wrapper_at(
     };
     out.push_str(&format!(
         "static CALLBACKS: std::sync::OnceLock<\
-         austral_cranelift_bridge::callbacks::CallbackRegistry> =\n\
+         avm_adapter_rt::callbacks::CallbackRegistry> =\n\
          \x20   std::sync::OnceLock::new();\n\n\
-         fn callbacks() -> &'static austral_cranelift_bridge::callbacks::CallbackRegistry {{\n\
-         \x20   CALLBACKS.get_or_init(austral_cranelift_bridge::callbacks::CallbackRegistry::new)\n}}\n\n\
+         fn callbacks() -> &'static avm_adapter_rt::callbacks::CallbackRegistry {{\n\
+         \x20   CALLBACKS.get_or_init(avm_adapter_rt::callbacks::CallbackRegistry::new)\n}}\n\n\
          #[export_name = \"{with_symbol}__impl_{generation}\"]\nextern \"C-unwind\" fn {with_impl}(lo: i64, hi: i64,\n\
          \x20   callback: Option<unsafe extern \"C-unwind\" fn(ptr: *mut core::ffi::c_void) -> i64>,\n\
          \x20   out: *mut i64,\n\
          ) -> i64 {{\n\
-         \x20   use austral_cranelift_bridge::callbacks::{{\n        CallbackError, CallbackPolicy, ErrorPolicy, Lifetime, Reentrancy, ThreadAffinity,\n    }};\n\
+         \x20   use avm_adapter_rt::callbacks::{{\n        CallbackError, CallbackPolicy, ErrorPolicy, Lifetime, Reentrancy, ThreadAffinity,\n    }};\n\
          \x20   if out.is_null() {{\n        return STATUS_REFUSED;\n    }}\n\
          \x20   let Some(callback) = callback else {{\n        return STATUS_REFUSED;\n    }};\n\
          \x20   // The value is *claimed*, not locked: `borrow_to_words` takes an\n\
@@ -2849,7 +2849,7 @@ pub fn render_handle_wrapper_at(
         None => (String::new(), "    STATUS_OK\n".to_string()),
     };
     let retained = r#"
-type Retained = (u64, u64, u64, std::sync::Arc<austral_cranelift_bridge::callbacks::CallbackScope>, austral_cranelift_bridge::callbacks::CallbackToken);
+type Retained = (u64, u64, u64, std::sync::Arc<avm_adapter_rt::callbacks::CallbackScope>, avm_adapter_rt::callbacks::CallbackToken);
 
 static RETAINED: std::sync::Mutex<Vec<Retained>> = std::sync::Mutex::new(Vec::new());
 static NEXT_SLOT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -2883,7 +2883,7 @@ fn dispatch_slot(slot: u64, out: *mut i64) -> i64 {
             }
             STATUS_OK
         }
-        Err(austral_cranelift_bridge::callbacks::CallbackError::Panicked) => STATUS_PANIC,
+        Err(avm_adapter_rt::callbacks::CallbackError::Panicked) => STATUS_PANIC,
         Err(_) => STATUS_REFUSED,
     }
 }
@@ -2898,7 +2898,7 @@ unsafe extern "C-unwind" fn dispatch(slot: *mut core::ffi::c_void, out: *mut i64
 pub extern "C-unwind" fn @RETAIN_IMPL@(lo: i64, hi: i64,
     callback: Option<unsafe extern "C-unwind" fn(ptr: *mut core::ffi::c_void) -> i64>,
 ) -> i64 {
-    use austral_cranelift_bridge::callbacks::{
+    use avm_adapter_rt::callbacks::{
         CallbackPolicy, ErrorPolicy, Lifetime, Reentrancy, ThreadAffinity,
     };
     let Some(callback) = callback else {
@@ -3924,7 +3924,7 @@ mod tests {
             "{checked}"
         );
         assert!(checked.contains(
-            "use austral_cranelift_bridge::handles::{STATUS_OK, STATUS_PANIC, STATUS_REFUSED}"
+            "use avm_adapter_rt::handles::{STATUS_OK, STATUS_PANIC, STATUS_REFUSED}"
         ));
         assert!(
             checked.contains("return STATUS_REFUSED"),

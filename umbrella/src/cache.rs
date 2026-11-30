@@ -324,8 +324,13 @@ fn collect_crate_files(root: &Path, out: &mut Vec<PathBuf>) -> Result<(), String
 /// to an `unavailable` marker (the build fails later with its own message).
 fn toolchain_probe() -> String {
     let mut out = String::new();
+    // U06b: the probe is a supervised child with a short deadline and the
+    // build-child environment, so a wedged toolchain cannot hang a cache key.
     for (program, args) in [("cargo", vec!["--version"]), ("rustc", vec!["-vV"])] {
-        match std::process::Command::new(program).args(&args).output() {
+        let mut command = std::process::Command::new(program);
+        command.args(&args);
+        crate::process::isolate_env(&mut command);
+        match crate::process::run(command, std::time::Duration::from_secs(30)) {
             Ok(output) => {
                 out.push_str(program);
                 out.push('\n');
@@ -571,13 +576,13 @@ pub fn invalidate_provider(root: &Path, key: &str) -> Result<(), String> {
 
 /// The digest an adapter crate is stored under. It covers the rendered wrapper
 /// source, the generation its tables name, the provider image it links and the
-/// bridge rlib it compiles against — the provider path as well as its bytes,
-/// because that path is what the artifact records as `DT_NEEDED`.
+/// adapter runtime rlib it compiles against — the provider path as well as its
+/// bytes, because that path is what the artifact records as `DT_NEEDED`.
 pub fn adapter_digest(
     source: &str,
     generation: u32,
     provider: &Path,
-    bridge_rlib: &Path,
+    adapter_rlib: &Path,
 ) -> Result<String, String> {
     let mut h = Sha256::new();
     hash_field(&mut h, "schema", SCHEMA.as_bytes());
@@ -591,9 +596,9 @@ pub fn adapter_digest(
     let provider_bytes = std::fs::read(provider)
         .map_err(|e| format!("adapter cache: read provider {}: {e}", provider.display()))?;
     hash_field(&mut h, "provider", &provider_bytes);
-    let rlib = std::fs::read(bridge_rlib)
-        .map_err(|e| format!("adapter cache: read bridge {}: {e}", bridge_rlib.display()))?;
-    hash_field(&mut h, "bridge", &rlib);
+    let rlib = std::fs::read(adapter_rlib)
+        .map_err(|e| format!("adapter cache: read adapter rt {}: {e}", adapter_rlib.display()))?;
+    hash_field(&mut h, "adapter-rt", &rlib);
     Ok(sha256_hex(h.finalize().as_slice()))
 }
 

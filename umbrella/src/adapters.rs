@@ -1,5 +1,5 @@
 //! The host side of the generated adapter crate: render the wrappers the
-//! front-end asked for, compile them against the bridge, and load them where
+//! front-end asked for, compile them against `avm-adapter-rt`, and load them where
 //! the JIT can resolve them.
 //!
 //! This is a *build*, not a cache: every call renders at the next provider
@@ -10,8 +10,9 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
 
-use crate::interface;
+use crate::{interface, process};
 
 /// One built adapter crate: the artifact to load and the generation its handle
 /// tables were rendered at.
@@ -31,15 +32,45 @@ pub struct AdapterCrate {
     pub drain_symbols: Vec<String>,
 }
 
-/// The bridge rlib the generated wrappers compile against. The wrappers call
-/// the same `encode`/`decode` the JIT's scalar ABI implements, so it is linked
-/// rather than reimplemented; umbrella already links that crate, so its
-/// artifact is next to this executable.
-fn bridge_rlib() -> Result<PathBuf, String> {
+/// The `avm-adapter-rt` rlib the generated wrappers compile against. The
+/// wrappers call the same `encode`/`decode` the JIT's scalar ABI implements,
+/// so it is linked rather than reimplemented — and since U10b that is the
+/// *only* rlib an adapter needs, instead of the whole bridge's dependency
+/// graph.
+///
+/// Resolution is explicit and ordered, so a deployed toolchain never depends
+/// on where `cargo` happened to leave an artifact:
+///
+/// 1. `UMBRELLA_ADAPTER_RT_RLIB`, an absolute path an install or a test harness
+///    names directly;
+/// 2. the install prefix's `lib/libavm_adapter_rt.rlib` (the executable lives in
+///    `bin/`, so `../lib` is the layout `make install` produces);
+/// 3. a development cargo build's `deps/libavm_adapter_rt-*.rlib`. This last
+///    form is the only glob, and it is pinned to the adapter runtime's name, so
+///    the bridge's own rlib can never be selected by mistake.
+fn adapter_rt_rlib() -> Result<PathBuf, String> {
+    if let Some(path) = std::env::var_os("UMBRELLA_ADAPTER_RT_RLIB") {
+        let path = PathBuf::from(path);
+        if path.is_file() {
+            return Ok(path);
+        }
+        return Err(format!(
+            "UMBRELLA_ADAPTER_RT_RLIB names {}, which is not a file",
+            path.display()
+        ));
+    }
     let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
     let profile = exe
         .parent()
         .ok_or_else(|| "the umbrella executable has no directory".to_string())?;
+    let installed = profile
+        .parent()
+        .map(|prefix| prefix.join("lib").join("libavm_adapter_rt.rlib"));
+    if let Some(installed) = installed {
+        if installed.is_file() {
+            return Ok(installed);
+        }
+    }
     let mut found: Vec<PathBuf> = Vec::new();
     for dir in [profile.join("deps"), profile.to_path_buf()] {
         let Ok(entries) = std::fs::read_dir(&dir) else {
@@ -49,7 +80,7 @@ fn bridge_rlib() -> Result<PathBuf, String> {
             let is_rlib = path
                 .file_name()
                 .and_then(|n| n.to_str())
-                .map(|n| n.starts_with("libaustral_cranelift_bridge") && n.ends_with(".rlib"))
+                .map(|n| n.starts_with("libavm_adapter_rt") && n.ends_with(".rlib"))
                 .unwrap_or(false);
             if is_rlib {
                 found.push(path);
@@ -59,7 +90,8 @@ fn bridge_rlib() -> Result<PathBuf, String> {
     found.sort();
     found.pop().ok_or_else(|| {
         format!(
-            "no bridge rlib under {}; generate the wrappers from a cargo build of umbrella",
+            "no avm-adapter-rt rlib under {}; set UMBRELLA_ADAPTER_RT_RLIB or build \
+             umbrella so cargo stages the artifact",
             profile.display()
         )
     })
@@ -95,7 +127,7 @@ pub fn build_at(
     let source = render_source(adapters, generation)?;
     let file = dir.join(format!("adapters_{generation}.rs"));
     std::fs::write(&file, source).map_err(|e| format!("write {}: {e}", file.display()))?;
-    let rlib = bridge_rlib()?;
+    let rlib = adapter_rt_rlib()?;
     let deps = rlib.parent().unwrap_or(dir);
     let out = dir.join(format!("libumbrella_adapters_{generation}.so"));
     let mut command = Command::new("rustc");
@@ -103,10 +135,19 @@ pub fn build_at(
         .arg("--crate-type=cdylib")
         .arg("--edition=2021")
         .arg("--crate-name=umbrella_adapters")
+        // U10b: the wrappers are a handful of scalar/handle forwarders, so the
+        // cdylib is only as large as the linked rlib's sections make it. The
+        // adapters themselves are optimized and their (dependency-built) debug
+        // info is stripped; the exported symbols stay, because `strip=debuginfo`
+        // never touches the symbol table `dlsym` reads.
+        .arg("-C")
+        .arg("opt-level=2")
+        .arg("-C")
+        .arg("strip=debuginfo")
         .arg("-L")
         .arg(format!("dependency={}", deps.display()))
         .arg("--extern")
-        .arg(format!("austral_cranelift_bridge={}", rlib.display()));
+        .arg(format!("avm_adapter_rt={}", rlib.display()));
     if let Some(provider) = provider {
         // U10: link the admitted provider by absolute path. The dynamic loader
         // records that absolute path as `DT_NEEDED`, so it reuses the image
@@ -122,13 +163,14 @@ pub fn build_at(
             .arg("-C")
             .arg(format!("link-arg={}", provider.display()));
     }
-    let output = command
-        .arg("-o")
-        .arg(&out)
-        .arg(&file)
-        .output()
+    command.arg("-o").arg(&out).arg(&file);
+    // U06b: the adapter compile runs through the same supervised child path as
+    // the other build tools — a deadline, an isolated environment and a
+    // bounded capture — instead of an unbounded `Command::output`.
+    process::isolate_env(&mut command);
+    let output = process::run(command, Duration::from_secs(600))
         .map_err(|e| format!("spawn rustc: {e}"))?;
-    if !output.status.success() {
+    if output.exit != process::Exit::Code(0) {
         return Err(format!(
             "rustc refused the generated wrappers:\n{}",
             String::from_utf8_lossy(&output.stderr)
@@ -143,39 +185,43 @@ pub fn build_at(
     })
 }
 
-/// Prefix of every scratch directory this process mints. The pid is in the
-/// name, so a cleanup only ever removes directories its own process created.
-fn scratch_prefix() -> String {
-    format!("umbrella-adapters-{}-", std::process::id())
-}
+/// Adapter scratch directories that must outlive the build: the mapped image
+/// is used for the rest of the process's life, so its directory cannot be
+/// removed on the way back from `build_at`. Each is a private `Staging`
+/// directory (created fresh, never reused); the vector is cleared at process
+/// exit, which drops the guards and removes them. A SIGKILLed process can
+/// still leak one, which is why the names remain pid-scoped and unique.
+static SCRATCH: std::sync::Mutex<Vec<crate::staging::Staging>> = std::sync::Mutex::new(Vec::new());
 
-/// Remove this process's scratch directories when it exits.
-///
-/// Each generation is a whole cdylib build (~585 MB), and a binary that builds
-/// adapters and then exits — the CLI, most visibly when a test spawns it as a
-/// subprocess — would otherwise leave one behind per generation. Registering
-/// from the library, rather than in each binary, is what keeps the naming and
-/// the cleanup in one place. `atexit` runs on the normal exit *and* on
-/// `std::process::exit`; a SIGKILLed process can still leak, which is why the
-/// pid scoping matters.
 fn register_scratch_cleanup() {
     use std::sync::Once;
     static ONCE: Once = Once::new();
     ONCE.call_once(|| unsafe {
-        libc::atexit(remove_scratch_dirs);
+        libc::atexit(clear_scratch);
     });
 }
 
-extern "C" fn remove_scratch_dirs() {
-    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
-        return;
+extern "C" fn clear_scratch() {
+    let mut dirs = match SCRATCH.lock() {
+        Ok(dirs) => dirs,
+        Err(poisoned) => poisoned.into_inner(),
     };
-    let prefix = scratch_prefix();
-    for entry in entries.flatten() {
-        if entry.file_name().to_string_lossy().starts_with(&prefix) {
-            let _ = std::fs::remove_dir_all(entry.path());
-        }
+    dirs.clear();
+}
+
+/// Create a fresh staging directory for one adapter generation and retain it
+/// until process exit. Replaces the old predictable
+/// `temp_dir()/umbrella-adapters-<pid>-<gen>` path plus directory scan.
+fn staged_scratch() -> Result<PathBuf, String> {
+    let stage = crate::staging::Staging::create("adapters")
+        .map_err(|e| format!("create adapter staging directory: {e}"))?;
+    let path = stage.path().to_path_buf();
+    register_scratch_cleanup();
+    match SCRATCH.lock() {
+        Ok(mut dirs) => dirs.push(stage),
+        Err(poisoned) => poisoned.into_inner().push(stage),
     }
+    Ok(path)
 }
 
 /// Build the next provider generation into a fresh directory. The generation is
@@ -204,7 +250,7 @@ pub fn build_cached(
     };
     let generation = interface::next_provider_generation();
     let source = render_source(adapters, generation)?;
-    let rlib = bridge_rlib()?;
+    let rlib = adapter_rt_rlib()?;
     let provider = std::fs::canonicalize(provider).map_err(|e| {
         format!(
             "cannot resolve provider {} for adapter caching: {e}",
@@ -226,14 +272,13 @@ pub fn build_cached(
         Ok(None) => {}
         Err(reason) => eprintln!("umbrella: adapter cache entry refused: {reason}"),
     }
-    register_scratch_cleanup();
-    let scratch = std::env::temp_dir().join(format!(
-        "umbrella-adapters-{}-{generation}",
-        std::process::id()
-    ));
-    let built = build_at(adapters, &scratch, generation, Some(&provider))?;
+    // A cache store copies the artifact out, so this staging directory does
+    // not need to outlive the call: the guard removes it on drop.
+    let scratch = crate::staging::Staging::create("adapters")
+        .map_err(|e| format!("create adapter staging directory: {e}"))?;
+    let built = build_at(adapters, scratch.path(), generation, Some(&provider))?;
     let cached = crate::cache::store_adapter(root, key, &digest, &built.path, generation)?;
-    let _ = std::fs::remove_dir_all(&scratch);
+    drop(scratch);
     Ok(AdapterCrate {
         path: cached,
         ..built
@@ -247,12 +292,8 @@ pub fn build_next_against(
     adapters: &[interface::GeneratedAdapter<'_>],
     provider: Option<&Path>,
 ) -> Result<AdapterCrate, String> {
-    register_scratch_cleanup();
     let generation = interface::next_provider_generation();
-    let dir = std::env::temp_dir().join(format!(
-        "umbrella-adapters-{}-{generation}",
-        std::process::id()
-    ));
+    let dir = staged_scratch()?;
     build_at(adapters, &dir, generation, provider)
 }
 
@@ -261,6 +302,47 @@ pub fn build_next_against(
 /// wrappers directly. The driver uses [`load_for_jit`].
 pub fn load(built: &AdapterCrate) -> Result<(), String> {
     crate::policy::dlopen(&built.path).map(|_| ())
+}
+
+/// Resolve `symbols` from one mapped image and register each address with the
+/// bridge, so the JIT binds the import to *this* build instead of to whatever
+/// global scope resolves first. `source` names the image in errors.
+///
+/// Shared by [`load_for_jit`] and the supervised worker, which maps its
+/// libraries itself (they have to be mapped before its generation is compiled,
+/// in a process with no `AdapterCrate` of its own).
+pub fn register_exports(
+    image: *mut libc::c_void,
+    source: &str,
+    symbols: &[String],
+) -> Result<(), String> {
+    let existing = austral_cranelift_bridge::registered_static_symbols();
+    let mut resolved = Vec::with_capacity(symbols.len());
+    for symbol in symbols {
+        let name = std::ffi::CString::new(symbol.as_str()).map_err(|e| format!("{symbol}: {e}"))?;
+        let address = unsafe { libc::dlsym(image, name.as_ptr()) };
+        if address.is_null() {
+            return Err(format!(
+                "adapter crate {source} does not export `{symbol}`; the JIT import cannot \
+                 be bound to this build"
+            ));
+        }
+        if let Some((_, old)) = existing.iter().find(|(n, _)| n == symbol) {
+            if *old != address as usize {
+                return Err(format!(
+                    "adapter export `{symbol}` collides with an existing static \
+                     registration at 0x{old:x} (selected 0x{:x})",
+                    address as usize
+                ));
+            }
+        }
+        resolved.push((symbol, address));
+    }
+    for (symbol, address) in resolved {
+        austral_cranelift_bridge::register_static_symbol(symbol, address as *const u8)
+            .map_err(|e| format!("adapter export `{symbol}`: {e}"))?;
+    }
+    Ok(())
 }
 
 /// Map an adapter crate locally and register its exports by exact address, the
@@ -280,33 +362,11 @@ pub fn load_for_jit(built: &AdapterCrate) -> Result<(), String> {
     retire_older_than(built.generation)?;
     let handle = crate::policy::dlopen_local(&built.path)
         .map_err(|e| format!("map adapter crate {}: {e}", built.path.display()))?;
-    let existing = austral_cranelift_bridge::registered_static_symbols();
-    let mut resolved = Vec::with_capacity(built.exports.len());
-    for symbol in &built.exports {
-        let name = std::ffi::CString::new(symbol.as_str()).map_err(|e| format!("{symbol}: {e}"))?;
-        let address = unsafe { libc::dlsym(handle.as_ptr(), name.as_ptr()) };
-        if address.is_null() {
-            return Err(format!(
-                "adapter crate {} does not export `{symbol}`; the JIT import cannot \
-                 be bound to this build",
-                built.path.display()
-            ));
-        }
-        if let Some((_, old)) = existing.iter().find(|(n, _)| n == symbol) {
-            if *old != address as usize {
-                return Err(format!(
-                    "adapter export `{symbol}` collides with an existing static \
-                     registration at 0x{old:x} (selected 0x{:x})",
-                    address as usize
-                ));
-            }
-        }
-        resolved.push((symbol, address));
-    }
-    for (symbol, address) in resolved {
-        austral_cranelift_bridge::register_static_symbol(symbol, address as *const u8)
-            .map_err(|e| format!("adapter export `{symbol}`: {e}"))?;
-    }
+    register_exports(
+        handle.as_ptr(),
+        &built.path.display().to_string(),
+        &built.exports,
+    )?;
     // Keep the image (never unmapped: the forwarders still point into it) and
     // the hooks a later reload must call.
     let mut previous = match LOADED.lock() {

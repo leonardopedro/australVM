@@ -25,8 +25,18 @@ publish = false
 # `rs_demo_checksum__adapter` (a byte buffer is always mediated), and that
 # generated wrapper is what dlsyms the native symbol.
 
+# U00b: the bridge is taken without its defaults and the production kernel is
+# re-enabled through this crate's `full-bridge` feature. That keeps the
+# default build byte-for-byte the same feature set as before, while
+# `--no-default-features` gives a standalone profile that does not need the
+# sibling `../unfer` checkout at all. A reduced run is recorded as reduced in
+# the harness identity/evidence; it is never counted as kernel coverage.
+[features]
+default = ["full-bridge"]
+full-bridge = ["austral_cranelift_bridge/unfer-kernel"]
+
 [dependencies]
-austral_cranelift_bridge = { path = "../safestos/cranelift" }
+austral_cranelift_bridge = { path = "../safestos/cranelift", default-features = false, features = ["cedar", "tier1-rs"] }
 libc = "0.2"
 serde_json = "1"
 # U02's project schema: `deny_unknown_fields` is the strictness rule, so the
