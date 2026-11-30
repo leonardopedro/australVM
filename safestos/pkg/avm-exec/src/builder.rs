@@ -221,6 +221,12 @@ pub struct BuildSpec {
     pub env_vars: Vec<(String, String)>,
     /// Run with `sh -c` in the unpacked source tree; `$out` names the output.
     pub script: String,
+    /// Digest of the support files the script can reach (a helper it calls, a
+    /// header or patch it copies) when the caller has them. The script text
+    /// alone is not its whole input: a stage that runs `complex-census` or
+    /// copies `tcc-va.h` depends on those files, and a stricter helper must
+    /// not leave a cached output recorded by an older one.
+    pub support_digest: Option<String>,
 }
 
 impl BuildSpec {
@@ -232,13 +238,15 @@ impl BuildSpec {
             sources: Vec::new(),
             env_vars: Vec::new(),
             script,
+            support_digest: None,
         }
     }
 
     /// The derivation's input hash: BLAKE3 over the builder symbol, name,
     /// version, source addresses (a dependency's stored output is one of
-    /// them), environment, stage script and — when the build runs in a
-    /// caller-chosen directory — that directory. It decides the build's
+    /// them), environment, stage script, [`Self::support_digest`] when the
+    /// caller set one, and — when the build runs in a caller-chosen
+    /// directory — that directory. It decides the build's
     /// output, so it is recorded as the output manifest's `drv_hash` and a
     /// later caller can look the output up with [`BuildStore::find_output`]
     /// instead of running the script again. The path is part of it because a
@@ -271,6 +279,13 @@ impl BuildSpec {
             field(&mut hasher, value.as_bytes());
         }
         field(&mut hasher, self.script.as_bytes());
+        match &self.support_digest {
+            Some(digest) => {
+                field(&mut hasher, b"support");
+                field(&mut hasher, digest.as_bytes());
+            }
+            None => field(&mut hasher, b"no-support"),
+        }
         if let Some(work) = work {
             field(&mut hasher, work.to_string_lossy().as_bytes());
         }
@@ -327,6 +342,7 @@ impl BuildSpec {
             sources,
             env_vars,
             script,
+            support_digest: None,
         })
     }
 }

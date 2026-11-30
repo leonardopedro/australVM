@@ -2400,7 +2400,9 @@ completes there. It is the executor from §9.13 plus three rules:
 4. **A stage already in the store is not rebuilt.** Each output manifest
    records the derivation's input hash — builder symbol, name, version,
    sources (a dependency's stored output is one), environment, stage script,
-   and the stage's build directory — as its `drv_hash`. `build-chain` asks
+   the stage-support files that script can call (every file in `--scripts`
+   that is not a `<stage>.sh`), and the stage's build directory — as its
+   `drv_hash`. `build-chain` asks
    `BuildStore::find_output` before running the script and, on a hit,
    materializes the stored archive and reports `"cached": true`. The build
    directory is part of the hash because `musl-gcc` writes its own prefix
@@ -2409,6 +2411,14 @@ completes there. It is the executor from §9.13 plus three rules:
    than a fresh tempdir, and a cached tree is hydrated at that same path.
    Editing a stage script, changing `--env`, re-ingesting a source or moving
    `--work` changes the hash and rebuilds.
+   The support files are in it because the script text is not the stage's
+   whole input: stage 2 runs `complex-census`, `libm-conformance` and
+   `va-abi-test`, copies `tcc-va.h` and applies `tcc-static-plt.patch`, so a
+   stricter check must not leave a cached `success` standing for a build it
+   never ran on. Editing any one of them therefore invalidates every stage
+   that can reach it (`build_chain_rebuilds_when_a_stage_support_file_changes`
+   in `avm-cli`), while the stage scripts themselves stay per-stage inputs so
+   editing `busybox.sh` still leaves `musl` cached.
 
 Four hermetic-only facts were found by running it, and each is why the run is
 now green rather than a claim:
@@ -2432,6 +2442,26 @@ kept from re-running `aclocal`/`autoheader`/`gperf` after the canonical
 archive's zero mtimes (a uniform old time before `configure`, then the
 shipped `*.h` files newer than `config.status`).
 
+One stage output was not reproducible, which only showed once the hash above
+forced a rebuild and the old cell could be compared with the new one: busybox
+prints the wall clock kconfig writes into `include/autoconf.h`
+(`BusyBox v1.36.1 (2026-11-30 12:24:09 UTC)`), so two builds of identical
+inputs had different `tree_digest`s and a re-published cell got a new address
+every time. Its own `KCONFIG_NOTIMESTAMP` switch leaves the timestamp out, so
+the banner is `BusyBox v1.36.1` and two builds at different `--work` roots
+produce the same `tree_digest`. The other three stages already produced the
+same tree digest across the rebuild; the *manifest* digest (`stored_digest`)
+still changes whenever `drv_hash` does, because a stored output records the
+hash that produced it — that is the lookup key, not the output's address.
+
+That second root is also where a relative `--work` failed: `--work
+target/avm-build-chain-b` reached `mount` as `<tmpdir>target/avm-build-chain-b`
+inside the pivot root ("special device … does not exist"), the same class of
+bug the probe had. `build-chain` and `build-derivation` now pass the root
+through `absolute_work`, which creates and canonicalizes it before it names a
+directory or enters the hash, so the caller's spelling cannot change a
+stage's identity.
+
 Measured 2026-11-30, `scripts/pkg-bootstrap-chain` under
 `nix develop "git+file://$PWD#ocaml"` (all four stages `status: success`,
 `"hermetic": true`; the run shown rebuilt after the complex census was added
@@ -2443,14 +2473,24 @@ two stages with builtins-only scripts under `--hermetic`, re-runs to hydrate
 both from the store, edits the dependent's script, and asserts the dependency
 stays cached while the edited stage rebuilds. A host without the pivot tier
 records the degradation instead of asserting it away. `cargo test -p avm-cli`
-**37 passed** (2026-11-30).
+**38 passed** (2026-11-30; the new one is
+`build_chain_rebuilds_when_a_stage_support_file_changes`).
 
-| stage | stored output | sh / tar |
-|---|---|---|
-| `bootstrap_seed` (tcc) | `fe411ab7…ee6c26` | host / host |
-| `musl` | `f58cc08f…b250771c` | host / host |
-| `busybox` | `3fe04878…976c729d` | host / host |
-| `hello` | `aa16db5f…3b18a5af` | busybox / busybox |
+| stage | stored output | tree digest | sh / tar |
+|---|---|---|---|
+| `bootstrap_seed` (tcc) | `cdf85781…93e29b` | `1dad5fc2…98439df` | host / host |
+| `musl` | `19986129…93cf01` | `c1127963…a9098efc` | host / host |
+| `busybox` | `94a0466d…4242b48a` | `c383ab38…ebc492c2` | host / host |
+| `hello` | `40c6129b…e6414696ea` | `31b28447…c46f3d6` | busybox / busybox |
+
+The stored digests moved when the support files entered the input hash (a
+stored output records the `drv_hash` that produced it), while all four tree
+digests stayed the same across a rebuild at the *same* `--work` root. At a
+second root only busybox reproduces: its output embeds neither a path nor a
+clock, whereas tcc, musl and hello name their build or `musl-gcc` prefix in
+generated files — which is why the work directory is part of the hash, and
+why “different path” is a different derivation rather than a different
+spelling of the same one.
 
 Stage 2's split is counted strictly by **object**: a `-c` invocation whose
 `-o` target is under `obj/`. A link, or a configure probe that writes its

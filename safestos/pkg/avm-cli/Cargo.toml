@@ -21,8 +21,8 @@ avm-exec = { path = "../avm-exec" }
 serde.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
+blake3.workspace = true
 
 [dev-dependencies]
 zstd.workspace = true
 ed25519-dalek.workspace = true
-blake3.workspace = true

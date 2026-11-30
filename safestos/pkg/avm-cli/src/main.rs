@@ -1562,7 +1562,7 @@ fn cmd_build_derivation(ctx: &Ctx, args: &[String]) -> Result<String, String> {
     let hermetic = args.iter().any(|a| a == "--hermetic");
     let runner = Runner::new(sandbox).hermetic(hermetic);
     let store = open_store(ctx)?;
-    let work = PathBuf::from(flag(args, "--work").unwrap_or("target/avm-build"));
+    let work = absolute_work(flag(args, "--work").unwrap_or("target/avm-build"))?;
     let mut builder = avm_exec::Builder::new(&runner, &store, work);
     let tool_paths: Vec<PathBuf> = args
         .iter()
@@ -1725,6 +1725,53 @@ fn tree_size(root: &Path) -> Result<(usize, u64), String> {
     Ok((files, bytes))
 }
 
+/// The build root as an absolute, existing path. A relative `--work` is
+/// composed into paths *inside* the hermetic root, where it resolves against
+/// the pivot root and names nothing (measured: `--work target/x` reached
+/// `mount` as `<tmpdir>target/x`). The root is also part of the derivation
+/// hash, so the caller's spelling must not decide a stage's identity.
+fn absolute_work(path: &str) -> Result<PathBuf, String> {
+    let work = PathBuf::from(path);
+    std::fs::create_dir_all(&work).map_err(|e| format!("create {}: {e}", work.display()))?;
+    std::fs::canonicalize(&work).map_err(|e| format!("resolve {}: {e}", work.display()))
+}
+
+/// Digest of the stage-support files in `--scripts`: every regular file that
+/// is not a stage script (`<name>.sh`). A stage script calls these through
+/// `$AVM_STAGE_DIR` (`complex-census`, `libm-conformance`, `va-abi-test`),
+/// copies them into the build tree (`tcc-va.h`) or applies them
+/// (`tcc-static-plt.patch`), so they are inputs of every stage that can reach
+/// them. Folding them into each derivation's hash is what keeps a cached
+/// output from outliving a stricter helper: otherwise editing a check would
+/// leave a stored "success" for a build that check never ran on.
+fn stage_support_digest(dir: &Path) -> Result<String, String> {
+    let mut files: Vec<(String, Vec<u8>)> = Vec::new();
+    for entry in std::fs::read_dir(dir).map_err(|e| format!("read {}: {e}", dir.display()))? {
+        let entry = entry.map_err(|e| format!("read {}: {e}", dir.display()))?;
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.ends_with(".sh") {
+            continue;
+        }
+        let path = entry.path();
+        let meta = std::fs::symlink_metadata(&path)
+            .map_err(|e| format!("stat {}: {e}", path.display()))?;
+        if !meta.file_type().is_file() {
+            continue;
+        }
+        let bytes = std::fs::read(&path).map_err(|e| format!("read {}: {e}", path.display()))?;
+        files.push((name, bytes));
+    }
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut hasher = blake3::Hasher::new();
+    for (name, bytes) in &files {
+        hasher.update(&(name.len() as u64).to_le_bytes());
+        hasher.update(name.as_bytes());
+        hasher.update(&(bytes.len() as u64).to_le_bytes());
+        hasher.update(bytes);
+    }
+    Ok(hasher.finalize().to_hex().to_string())
+}
+
 /// `build-chain <plan.json> --scripts DIR [--target NAME] ...` — run the
 /// plan's derivations dependency-first, threading each stage's stored output
 /// into its dependents.
@@ -1753,6 +1800,7 @@ fn cmd_build_chain(ctx: &Ctx, args: &[String]) -> Result<String, String> {
     })?;
     let scripts_dir =
         std::fs::canonicalize(scripts).map_err(|e| format!("scripts dir {scripts}: {e}"))?;
+    let support_digest = stage_support_digest(&scripts_dir)?;
     let text = std::fs::read_to_string(plan_path).map_err(|e| format!("read {plan_path}: {e}"))?;
     let doc: serde_json::Value =
         serde_json::from_str(&text).map_err(|e| format!("parse {plan_path}: {e}"))?;
@@ -1774,7 +1822,7 @@ fn cmd_build_chain(ctx: &Ctx, args: &[String]) -> Result<String, String> {
     let hermetic = args.iter().any(|a| a == "--hermetic");
     let runner = Runner::new(sandbox).hermetic(hermetic);
     let store = open_store(ctx)?;
-    let work = PathBuf::from(flag(args, "--work").unwrap_or("target/avm-build"));
+    let work = absolute_work(flag(args, "--work").unwrap_or("target/avm-build"))?;
     let mut toolchain = avm_exec::HostToolchain {
         sysroot: flag(args, "--sysroot").map(PathBuf::from),
         path: args
@@ -1825,7 +1873,6 @@ fn cmd_build_chain(ctx: &Ctx, args: &[String]) -> Result<String, String> {
         common_env.push((key.to_string(), val.to_string()));
     }
 
-    std::fs::create_dir_all(&work).map_err(|e| format!("create {}: {e}", work.display()))?;
     let mut built: Vec<(String, StageResult)> = Vec::new();
     let mut report: Vec<serde_json::Value> = Vec::new();
     for name in &graph.order {
@@ -1855,6 +1902,7 @@ fn cmd_build_chain(ctx: &Ctx, args: &[String]) -> Result<String, String> {
         let script = std::fs::read_to_string(&script_path)
             .map_err(|e| format!("read {}: {e}", script_path.display()))?;
         let mut spec = avm_exec::BuildSpec::from_json(value, script).map_err(|e| e.to_string())?;
+        spec.support_digest = Some(support_digest.clone());
 
         // Dependency outputs first: the first dependency archive that carries
         // a shell is also this stage's unpacker, so an archive holding `tar`
@@ -1939,8 +1987,9 @@ fn cmd_build_chain(ctx: &Ctx, args: &[String]) -> Result<String, String> {
         // The derivation's input hash decides its output, so a manifest
         // stored under the same hash is this stage already built: hydrate it
         // instead of running the script. The hash covers the sources (a
-        // dependency's stored output is one), the env and the stage script,
-        // so editing any of them rebuilds.
+        // dependency's stored output is one), the env, the stage script and
+        // the support files that script can call, so editing any of them
+        // rebuilds.
         let drv_hash = spec.derivation_hash_for(Some(&stage_dir));
         let found = avm_exec::BuildStore::find_output(&store, &spec.name, &spec.version, &drv_hash)
             .map_err(|e| format!("`{name}`: {e}"))?;
@@ -3368,6 +3417,73 @@ mod tests {
             std::fs::read_to_string(work.join("stages/beta/out/marker")).unwrap(),
             "b2",
             "the rebuilt stage ran the edited script"
+        );
+    }
+
+    /// A stage's support files are inputs of its derivation: editing one
+    /// rebuilds the stage even though its script text did not change, so a
+    /// cached output cannot outlive the check that produced it.
+    #[test]
+    fn build_chain_rebuilds_when_a_stage_support_file_changes() {
+        let ts = TempStore::new();
+        cmd_init(&ts.ctx).unwrap();
+        let scripts = ts._dir.path().join("scripts");
+        std::fs::create_dir_all(&scripts).unwrap();
+        write(
+            &scripts.join("alpha.sh"),
+            b"mkdir -p \"$out\"\ncat \"$AVM_STAGE_DIR/helper\" > \"$out/helper\"\n",
+        );
+        let helper = scripts.join("helper");
+        write(&helper, b"first\n");
+        let plan = ts._dir.path().join("plan.json");
+        std::fs::write(
+            &plan,
+            serde_json::json!({
+                "derivations": [
+                    {"name": "alpha", "version": "1", "builder_symbol": "stdenv.build",
+                     "dependencies": [], "sources": [], "env_vars": []},
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let work = ts._dir.path().join("work");
+        let run = || {
+            let json = cmd_build_chain(
+                &ts.ctx,
+                &[
+                    plan.display().to_string(),
+                    "--scripts".into(),
+                    scripts.display().to_string(),
+                    "--work".into(),
+                    work.display().to_string(),
+                ],
+            )
+            .unwrap();
+            serde_json::from_str::<serde_json::Value>(&json).unwrap()
+        };
+
+        let first = run();
+        assert_eq!(first[0]["cached"], false);
+        assert_eq!(
+            std::fs::read_to_string(work.join("stages/alpha/out/helper")).unwrap(),
+            "first\n"
+        );
+
+        // Unchanged inputs, including the support file, are a cache hit.
+        assert_eq!(run()[0]["cached"], true);
+
+        write(&helper, b"second\n");
+        let third = run();
+        assert_eq!(
+            third[0]["cached"],
+            false,
+            "editing a support file must invalidate the stage that calls it"
+        );
+        assert_eq!(
+            std::fs::read_to_string(work.join("stages/alpha/out/helper")).unwrap(),
+            "second\n",
+            "the rebuilt stage reads the edited support file"
         );
     }
 

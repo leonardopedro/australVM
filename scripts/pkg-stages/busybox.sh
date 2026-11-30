@@ -19,6 +19,11 @@ fi
 
 MUSL_GCC="$AVM_MUSL_OUT/bin/musl-gcc"
 cd busybox-1.36.1
+# kconfig writes the wall clock into `include/autoconf.h` and the banner prints
+# it, so the same inputs would get a different address on every run. Its own
+# `KCONFIG_NOTIMESTAMP` leaves the timestamp out, which makes two builds of
+# this stage byte-identical (the other three stages already are).
+export KCONFIG_NOTIMESTAMP=1
 make defconfig
 # busybox 1.36.1's tc.c needs the CBQ UAPI, removed from these kernel headers.
 sed -i 's/^CONFIG_TC=y/# CONFIG_TC is not set/' .config
