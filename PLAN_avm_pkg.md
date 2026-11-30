@@ -1018,8 +1018,8 @@ none of the v2 work in §§8–9 is implemented yet.
    `DerivAst.ml` only decodes literal record constructors), `Totality.ml`
    v1 rejects all `while` loops and all recursion including structurally
    descending folds, and the four bootstrap C packages (`tcc` → `musl` →
-   `busybox` → `hello`) are not yet built end-to-end inside the hermetic
-   runner.
+   `busybox` → `hello`) build end to end on the host but are not yet driven
+   as one hermetic derivation chain.
 
 ---
 
@@ -1251,11 +1251,12 @@ Graft integration without breaking standalone CI:
   `HotStore` descriptor handoff, and implement `aarch64` relocations in
   `avm-exec/src/linker.rs`.
 - **Task 9.2: Helper-folded recipes, bounded recursion totality, and live bootstrap builds.**
-  *(2026-11-29: §9.9 helper folding, §9.10 structurally descending
+  *(2026-11-30: §9.9 helper folding, §9.10 structurally descending
   self-recursion, §9.11 counting loops (a variable bound with a step of 1
   included) and §9.13 the `stdenv.build` executor ship; §9.12 builds the
-  bootstrap sysroot so tcc links, and the live four-stage build is still
-  `[gap]` with the two remaining blockers measured there)*
+  bootstrap sysroot and measures the four stages completing on the host, and
+  §9.13 binds the sysroot and tool closure into the pivot root for a
+  `--hermetic` build)*
   Evaluate pure `Stdenv.stdenv(...)` helpers in `DerivAst.ml` (or a
   compile-time constant evaluator), add structurally descending fold /
   bounded-loop verification to `Totality.ml`, and execute the full
@@ -2119,8 +2120,8 @@ tmpfs root, a fresh `/proc`, `pivot_root` and the old root detached. It is
 the tier read false at first: pivoting into a bare tmpfs left the store
 `umount` unreachable, so the probe now binds `/nix/store` exactly as the
 prelude does. `Runner::hermetic(true)` is opt-in and can only turn on when
-the probe holds; `run_image` opts in, the build path does not (it expects
-habitually visible host tooling).
+the probe holds; `run_image` opts in, and so does a build that declares a
+host toolchain (§9.13).
 
 The prelude (`HERMETIC_PRELUDE`) is one `sh` script: a tmpfs root, `/nix/store`
 read-only, the staging directory mounted at its own path, the program and
@@ -2154,8 +2155,9 @@ are formatted. `cargo clippy --all-targets -- -D warnings` and `cargo fmt
 
 Still open, and why: the hermetic root exposes all of `/nix/store` read-only,
 not a per-cell closure — it is the runtime the executor needs, and computing a
-minimal closure is a different problem. The build path still uses the
-non-pivot runner, so a builder sees the host tree unless a later step opts in.
+minimal closure is a different problem. A build reaches the pivot tier only
+when the caller opts in (`--hermetic`) *and* names the toolchain it needs
+(§9.13); without that it keeps the non-pivot runner and sees the host tree.
 The probe leaves one throwaway temp directory per process (the tools that
 could remove it are inside the root being detached). And `aarch64` linking is
 still byte-level: nothing aarch64 executes on this host.
@@ -2262,11 +2264,10 @@ What it takes, concretely (updated 2026-11-30):
   `scripts/pkg-bootstrap-sysroot`, measured above;
 - ~~a builder that turns a derivation into commands~~ — `avm-exec::builder` and
   `avm-pkg build-derivation` (§9.13);
-- a way for the hermetic root to run that *host* toolchain: `Runner` maps a
-  cell image through `memfd`, and the pivot root binds `/nix/store` read-only,
-  so a build would need the sysroot bound beside it and an entry point that
-  execs a host ELF instead of a cell (the build path deliberately stays on the
-  namespace tier until this is decided);
+- ~~a way for the hermetic root to run that *host* toolchain~~ —
+  `Runner::run_in_with` binds the work tree, sysroot and tool directories into
+  the pivot root, and `avm-pkg build-derivation --hermetic --sysroot DIR
+  --tool-path DIR` is measured compiling a C program there (§9.13);
 - `busybox`'s stage needs a `sh` and `tar` inside the root — the thing the
   stage itself produces — so the fourth stage's hermetic shape needs a
   decision about which stage supplies them;
@@ -2312,11 +2313,44 @@ steps, each one visible to the caller:
 The executor borrows a `Runner`, so the build goes through the same capability
 gate as every other spawn; `Runner::run_in` is the new entry point for a
 caller-owned working directory (the existing `run` stages files into a
-throwaway cwd, which would hide the tree). It deliberately uses the non-pivot
-namespace tier: the pivot root binds only `/nix/store`, the program and its
-staging directory, so a caller-owned tree is not visible there.
+throwaway cwd, which would hide the tree).
 
-Measured 2026-11-29: `avm-exec` **27 tests** (six new in `builder`: unpack +
+**A hermetic build binds its toolchain (2026-11-30).** `Runner::run_in_with`
+takes extra `(source, target)` binds; on the pivot tier it binds the caller's
+`cwd` at its own path read-write (so `$out` and the sources are reachable),
+the program, and every extra path. `Builder::with_host_toolchain`
+(`HostToolchain { sysroot, path }`) supplies those: the work tree, the sysroot
+and each tool directory, with the tool directories becoming the child's
+`PATH`. Two details are load-bearing and were found by running it:
+
+- the prelude itself needs the host's `PATH` for `mount`, `umount` and
+  `mkdir`, so a toolchain `PATH` is carried as `AVM_HERMETIC_PATH` and applied
+  only after `pivot_root`, immediately before `exec`;
+- a bare program name (`tar`, `sh`) is resolved to its absolute path *before*
+  the child environment replaces `PATH` — std resolves the program to spawn
+  through the command's own environment, so an absolute `unshare` is what the
+  toolchain `PATH` cannot hide.
+
+The prelude also stopped `touch`ing bind targets that already exist inside an
+already-bound tree (`/nix/store` is mounted first), which failed read-only.
+A tool whose closure lives in `/nix/store` needs no extra bind: the pivot root
+already carries the store.
+
+Measured 2026-11-30: `cargo test -p avm-exec` **28 passed** (the new
+`a_hermetic_build_binds_its_toolchain` reads a marker through the bound
+sysroot, writes `$out`, and asserts `/usr` and `/etc` are absent; it records
+the degradation on a host without the tier), `cargo test -p avm-cli` **34
+passed**, `cargo clippy -p avm-exec --all-targets` clean. End to end,
+`avm-pkg build-derivation --hermetic --sysroot target/pkg-sources/sysroot`
+built a derivation whose script reads the sysroot and reports
+`"hermetic": true`, and with
+`--tool-path $(dirname $(command -v cc))` a script compiled and ran a C
+program **inside the pivot root** (`cc`, exit 7, `/usr` absent) and stored the
+output, so the host toolchain path is exercised by the real binary rather
+than a fixture.
+
+Measured 2026-11-29 (before the hermetic build path): `avm-exec` **27 tests**
+(six new in `builder`: unpack +
 script + address, deterministic/content-sensitive address, a failing script's
 status and stderr, a missing source, an unimplemented builder symbol, a plain
 source), `avm-cli` **34 tests** (one new end-to-end: `put` a tar source, run

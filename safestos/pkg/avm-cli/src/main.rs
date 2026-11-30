@@ -99,7 +99,8 @@ COMMANDS (implemented over the real subsystems):
                                denied for action Execute` and no tool
                                process ever existed.
   build-derivation <plan.json> --name <derivation> --script <file>
-        [--work <dir>] [--policy <cedar.txt>]
+        [--work <dir>] [--policy <cedar.txt>] [--hermetic]
+        [--sysroot <dir>] [--tool-path <dir>]...
                                run a `stdenv.build` derivation: fetch each
                                source by content address, unpack it, run the
                                script with `$out` naming a fresh output
@@ -109,6 +110,13 @@ COMMANDS (implemented over the real subsystems):
                                digest and the store manifest digest; a
                                non-zero script exit is a non-zero `avm-pkg`
                                exit, with the output tree not stored.
+                               --hermetic pivots when the host grants it;
+                               the work tree, `--sysroot` and each
+                               `--tool-path` directory are bound at their
+                               own paths and the tool directories become
+                               the child's PATH. A host that refuses the
+                               pivot tier keeps the namespace runner and
+                               the report says `hermetic: false`.
   load <cell.avm> --policy <cedar.txt> [--base <hex>] [--key <hex32>]
        [--provider <cell.avm>]... [--plan <plan.json> --for NAME]
        [--resolve SYM=HEX]... [--exec <program>]
@@ -385,6 +393,8 @@ const VALUE_FLAGS: &[&str] = &[
     "--lock",
     "--script",
     "--work",
+    "--sysroot",
+    "--tool-path",
     "-o",
 ];
 
@@ -1498,10 +1508,25 @@ fn cmd_build_derivation(ctx: &Ctx, args: &[String]) -> Result<String, String> {
     };
     let sandbox = avm_exec::Sandbox::new(serde_json::json!([]), &policy)
         .map_err(|e| format!("cedar: {e}"))?;
-    let runner = Runner::new(sandbox);
+    let hermetic = args.iter().any(|a| a == "--hermetic");
+    let runner = Runner::new(sandbox).hermetic(hermetic);
     let store = open_store(ctx)?;
     let work = PathBuf::from(flag(args, "--work").unwrap_or("target/avm-build"));
-    let builder = avm_exec::Builder::new(&runner, &store, work);
+    let mut builder = avm_exec::Builder::new(&runner, &store, work);
+    let tool_paths: Vec<PathBuf> = args
+        .iter()
+        .enumerate()
+        .filter(|(_, a)| a.as_str() == "--tool-path")
+        .filter_map(|(i, _)| args.get(i + 1))
+        .map(PathBuf::from)
+        .collect();
+    let sysroot = flag(args, "--sysroot").map(PathBuf::from);
+    if sysroot.is_some() || !tool_paths.is_empty() {
+        builder = builder.with_host_toolchain(avm_exec::HostToolchain {
+            sysroot,
+            path: tool_paths,
+        });
+    }
     let outcome = builder.build(&spec).map_err(|e| e.to_string())?;
     let report = serde_json::json!({
         "derivation": name,
@@ -1517,6 +1542,7 @@ fn cmd_build_derivation(ctx: &Ctx, args: &[String]) -> Result<String, String> {
         } else {
             format!("{}", outcome.status)
         },
+        "hermetic": runner.hermetic_active(),
     })
     .to_string();
     if outcome.succeeded() {

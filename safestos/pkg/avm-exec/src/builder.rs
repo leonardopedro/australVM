@@ -23,11 +23,15 @@
 //! built twice, on different hosts or at different times, is the same digest.
 //! An archive whose entries kept their mtimes or their host uid would not be.
 //!
-//! Honest limit: a build runs on the non-pivot runner. The hermetic tier
-//! binds only `/nix/store`, the program and its staging directory, so a
-//! caller-owned source tree is not visible in that root; the build path stays
-//! on the namespace tier until the sysroot and toolchain are declared inputs
-//! (§9.12 records the measurement).
+//! A build runs hermetically when the runner is hermetic *and* the caller
+//! named a [`HostToolchain`]: the work tree (sources and `$out`), the sysroot
+//! and every tool-path directory are bound into the pivot root at their own
+//! paths, so `cc`/`make`/`as` from the host still run while `/usr`, `/bin`,
+//! `/etc` and the host `/tmp` are not in that root. A host toolchain whose
+//! runtime closure is in `/nix/store` needs no separate closure bind — the
+//! pivot root already carries the store read-only. Without a declared
+//! toolchain the build keeps the namespace tier, and the root it *would* have
+//! had is not pretended (§9.12 records the measurement).
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -262,12 +266,48 @@ impl BuildOutcome {
     }
 }
 
+/// The host toolchain a hermetic build may see: the sysroot to bind at its own
+/// path, and the directories that go on the child's `PATH`. Their runtime
+/// closure is expected in `/nix/store`, which every hermetic root carries
+/// read-only; a tool whose interpreter or libraries live elsewhere needs that
+/// directory named in `path` (or bound by the caller) too.
+#[derive(Debug, Clone, Default)]
+pub struct HostToolchain {
+    pub sysroot: Option<PathBuf>,
+    pub path: Vec<PathBuf>,
+}
+
+impl HostToolchain {
+    /// The `PATH` value for the child: the tool directories, in order.
+    pub fn path_value(&self) -> String {
+        self.path
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect::<Vec<_>>()
+            .join(":")
+    }
+
+    /// The binds that make the toolchain visible: the sysroot and every tool
+    /// directory, each at its own path.
+    fn binds(&self) -> Vec<(PathBuf, PathBuf)> {
+        let mut binds = Vec::new();
+        if let Some(sysroot) = &self.sysroot {
+            binds.push((sysroot.clone(), sysroot.clone()));
+        }
+        for dir in &self.path {
+            binds.push((dir.clone(), dir.clone()));
+        }
+        binds
+    }
+}
+
 /// The executor. It borrows a [`Runner`] (so a build is gated by the same
 /// Cedar policy as every other spawn) and a [`BuildStore`].
 pub struct Builder<'a> {
     runner: &'a Runner,
     store: &'a dyn BuildStore,
     work_root: PathBuf,
+    toolchain: Option<HostToolchain>,
 }
 
 impl<'a> Builder<'a> {
@@ -276,7 +316,16 @@ impl<'a> Builder<'a> {
             runner,
             store,
             work_root,
+            toolchain: None,
         }
+    }
+
+    /// Bind `toolchain` into a hermetic root, and put its directories on the
+    /// child's `PATH`. Without a hermetic runner this changes nothing: the
+    /// build keeps the namespace tier, where the host tree is visible.
+    pub fn with_host_toolchain(mut self, toolchain: HostToolchain) -> Self {
+        self.toolchain = Some(toolchain);
+        self
     }
 
     pub fn build(&self, spec: &BuildSpec) -> Result<BuildOutcome, BuildError> {
@@ -303,12 +352,24 @@ impl<'a> Builder<'a> {
         env.push(("out".to_string(), out_dir.display().to_string()));
         env.push(("name".to_string(), spec.name.clone()));
         env.push(("version".to_string(), spec.version.clone()));
-        let output = self.runner.run_in(
+        let binds = self.hermetic_binds(work.path());
+        if let Some(toolchain) = &self.toolchain {
+            if self.runner.hermetic_active() {
+                // Applied by the pivot prelude after it has finished using the
+                // host PATH; setting PATH here would leave the prelude itself
+                // unable to find `mount`/`umount`/`mkdir`.
+                env.push(("AVM_HERMETIC_PATH".to_string(), toolchain.path_value()));
+            } else {
+                env.push(("PATH".to_string(), toolchain.path_value()));
+            }
+        }
+        let output = self.runner.run_in_with(
             "Execute",
             "sh",
             &[OsString::from("-c"), OsString::from(spec.script.clone())],
             &src,
             &env,
+            &binds,
         )?;
 
         let (archive, files, bytes) = canonical_archive(&out_dir)?;
@@ -335,6 +396,20 @@ impl<'a> Builder<'a> {
         })
     }
 
+    /// The binds a hermetic root needs for a build: the work tree at its own
+    /// path (read-write, so both the sources and `$out` are reachable), plus
+    /// the declared toolchain. Empty on the non-pivot path.
+    fn hermetic_binds(&self, work: &Path) -> Vec<(PathBuf, PathBuf)> {
+        if !self.runner.hermetic_active() {
+            return Vec::new();
+        }
+        let mut binds = vec![(work.to_path_buf(), work.to_path_buf())];
+        if let Some(toolchain) = &self.toolchain {
+            binds.extend(toolchain.binds());
+        }
+        binds
+    }
+
     fn unpack(
         &self,
         work: &Path,
@@ -353,7 +428,8 @@ impl<'a> Builder<'a> {
         let extension = archive_extension(bytes);
         let path = inputs.join(format!("{index}.{extension}"));
         std::fs::write(&path, bytes)?;
-        let output = self.runner.run_in(
+        let binds = self.hermetic_binds(work);
+        let output = self.runner.run_in_with(
             "Execute",
             "tar",
             &[
@@ -364,6 +440,7 @@ impl<'a> Builder<'a> {
             ],
             work,
             &[],
+            &binds,
         )?;
         if !output.status.success() {
             return Err(BuildError::Unpack {
@@ -683,6 +760,56 @@ mod tests {
             builder.build(&spec).unwrap_err(),
             BuildError::UnsupportedBuilder(_)
         ));
+    }
+
+    /// A hermetic build sees its sysroot and tool directory bound at their own
+    /// paths, while the host's `/usr` and `/etc` are absent from the root. On
+    /// a host that grants no pivot tier this records the degradation instead
+    /// of asserting it away.
+    #[test]
+    fn a_hermetic_build_binds_its_toolchain() {
+        let sandbox = Sandbox::new(
+            serde_json::json!([]),
+            "permit(principal, action, resource);",
+        )
+        .unwrap();
+        let runner = Runner::new(sandbox).hermetic(true);
+        if !runner.hermetic_active() {
+            eprintln!(
+                "host grants no pivot tier ({:?}); hermetic build not demonstrated here",
+                runner.isolation()
+            );
+            return;
+        }
+        let sysroot = tempfile::tempdir().unwrap();
+        std::fs::write(sysroot.path().join("marker"), b"from-the-sysroot").unwrap();
+        let tools = tempfile::tempdir().unwrap();
+        let store = store_with("src-1", tar_of(&[("hello.txt", b"hi")]));
+        let work = tempfile::tempdir().unwrap();
+        let builder = Builder::new(&runner, &store, work.path().to_path_buf()).with_host_toolchain(
+            HostToolchain {
+                sysroot: Some(sysroot.path().to_path_buf()),
+                path: vec![tools.path().to_path_buf()],
+            },
+        );
+        let script = format!(
+            "read -r found < {}/marker\n\
+             printf '%s' \"$found\" > \"$out/marker\"\n\
+             test ! -e /usr && test ! -e /etc && test -d /nix/store \\\n\
+               && printf ok > \"$out/probe\"\n",
+            sysroot.path().display()
+        );
+        let outcome = builder.build(&build_spec(&script)).expect("build");
+        assert!(outcome.succeeded(), "stderr={}", outcome.stderr);
+        assert_eq!(outcome.files, 2, "marker and probe");
+        assert_eq!(
+            std::fs::read_to_string(outcome.out_dir.join("marker")).unwrap(),
+            "from-the-sysroot"
+        );
+        assert_eq!(
+            std::fs::read_to_string(outcome.out_dir.join("probe")).unwrap(),
+            "ok"
+        );
     }
 
     #[test]
