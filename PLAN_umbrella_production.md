@@ -1702,6 +1702,12 @@ boundaries, and `.github/workflows/umbrella-weekly.yml`.
   replays clean, `project::tests` → 18 passed and `--test fuzz_project` → 3
   passed.
 
+  The run after that fix (id `46689770318`, head `d3b67d39`) is green: both jobs
+  succeeded. `fuzz` passed **all five** per-target 120 s steps
+  (`cargo_stream`, `descriptor`, `frames`, `project_json`, `cli`), and
+  `nightly-lane` passed 5/5 with `ASAN_UMBRELLA_LIB` at 162. So the weekly job
+  is now measured green on a runner, not inferred from local runs.
+
 1. Fuzz CLI, JSON project, Cargo stream, CPS header/IR, descriptor text, status
    tags, handle words, and worker IPC under size/depth limits; save minimized
    reproducers. All eight boundaries now have a corpus (steps 1–2, 5–6, 10);
