@@ -1662,7 +1662,8 @@ boundaries, and `.github/workflows/umbrella-weekly.yml`.
   `project::tests`. Reproduced locally — `python3 scripts/test-umbrella --lane
   nightly --strict --json` → 4 pass, 1 fail, exit 1, the failing detail being
   `ran 159 tests, pinned 158` — and the pin in `scripts/test-umbrella` now reads
-  159 (the other four cases were already green on the same run).
+  162 (it moved again with the two tests the fuzz findings below added; the
+  other four cases were green throughout).
 
   The fuzz loop was split into one step per target, because a single step can
   report only that *some* target failed and the job log is not readable here.
@@ -1684,6 +1685,22 @@ boundaries, and `.github/workflows/umbrella-weekly.yml`.
   fail in this shell for the pre-existing reason that `austral.exe` cannot load
   `libaustral_cranelift_bridge.so` (no `make bridge` here), which is unrelated
   to this change.
+
+  The run after that fix (id `46680971254`, head `2c56f213`) cleared
+  `cargo_stream`, `descriptor` and `frames`, and named the next one: `project_json`
+  failed its 120 s window. A 900 s local run reproduced it: the target's
+  external check ("an accepted grant has no surrounding whitespace") fired on
+  `uz_verify` stored as `" uz_verify"`. That is a **production defect**, not a
+  target assertion: `validate` prefix-checked the *trimmed* symbol but kept the
+  raw one, and both the authorization engine and `declared_provider_abi` compare
+  the exact string — so the document granted a symbol no call names, reading as
+  a grant and behaving as none (and an `rs_` grant with a leading space silently
+  left the provider-ABI pin). `validate` now refuses surrounding whitespace and
+  names the trimmed spelling to write
+  (`umbrella/src/project.rs`, test
+  `a_grant_symbol_with_surrounding_whitespace_is_refused`). The saved input
+  replays clean, `project::tests` → 18 passed and `--test fuzz_project` → 3
+  passed.
 
 1. Fuzz CLI, JSON project, Cargo stream, CPS header/IR, descriptor text, status
    tags, handle words, and worker IPC under size/depth limits; save minimized
