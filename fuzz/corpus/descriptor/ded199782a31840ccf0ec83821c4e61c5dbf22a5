@@ -1,0 +1,8 @@
+schema 1
+abi scalar 1
+symbol rs_scalarksum
+target demo_ch
+params Int64,Nat32
+returns Int64
+
+symbol

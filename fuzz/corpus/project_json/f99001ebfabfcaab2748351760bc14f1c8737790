@@ -1,0 +1,18 @@
+{
+  "module": 
+
+
+
+1,
+  "profile": "dev",
+  "module": {"name": "cap", "sources": ["Ca"]},
+  "grants": [{"symbol": "uk_version"}, {"symbol": "rs_uz_verify"}],
+  "capabilities": {
+    "state_dir": ".te",
+    "rights": "read,write",
+    "roots": [{"path": "cache", "rights": "read"}],
+    "quota_bytes": 93879,
+    "peers": ["peer-a"],
+    "network": {"endpoints": ["https://example.test:443"], "allow_ips": ["10.0.0.0/8"], "timeout_ms": 5000}
+  }
+}

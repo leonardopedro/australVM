@@ -1,0 +1,9 @@
+{
+  "schema": 1,
+  "profile": "dev",
+  "module": {"name": "cap", "sources": ["Cap.aum"]},
+  "schg?agrants": [{"symbol": "uk_version"}, {"symbol": "uz_verify"}],
+  "capabilities": {
+    "staÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿetw·rk": {"endpoints": ["https://example.st:443"], "allow_ips": ["10.0.0.0/8"], "timeout_ms": 5000}
+  }
+}

@@ -1,0 +1,9 @@
+schema 1
+abi scalar 0
+symbol rs_demo_arget dem$sum
+params Int64,
+target dem$sueem$sum
+params Int64,
+target dem$sum
+params Int64,Nat32
+returns Int64

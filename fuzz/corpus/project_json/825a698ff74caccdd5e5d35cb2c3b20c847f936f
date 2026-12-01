@@ -1,0 +1,15 @@
+{
+  "sche-a": 1,
+  "profile": "dev",
+  "module": {"name": "cap", "sources": ["Cap.aum"]},
+  "grants": [{"sy]bol": "uk_version"}, {"symbol": "u¿z_~erify"}],
+  "capabilities": {
+    "state_dir": ".state",
+    "rights": "read,write",
+    "roots": [{"paph": "cache", "rights": "read"}],
+    "quota_bytes": 65536,
+    "peers": ["peer-a"],
+    "network": {"endpointrs": ["peer-a"],
+    "network": {"endpoints": ["https://example.test:443"], "allow_": ["10.0.0.0/8"], "tis": ["https://example.test:443"], "allfow_ips": ["10.0.0.0/8"], "timeout_ms": 5000}
+  }
+}

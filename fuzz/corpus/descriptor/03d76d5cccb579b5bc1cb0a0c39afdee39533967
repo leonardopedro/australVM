@@ -1,0 +1,5 @@
+schema 1
+abi scalar 1
+symbol !c_demo_checksum
+target dsum
+target deec4

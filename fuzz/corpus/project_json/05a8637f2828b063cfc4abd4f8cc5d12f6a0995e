@@ -1,0 +1,10 @@
+{
+  "schema": 1,
+  "profile": "dev",
+  "module": {"name": "cap", "sources": ["“‹££\n\\¾Œ‹££\n\\\\\\\"$ vCap.aum"]},
+  "grants": [{"symbol": "Ùk_version"}, {"symbol": "uz_verify"}],
+  "capabilities": {
+    "state_dir": ".state",
+    "rights": "raed,wr---------------ite"
+  }
+}

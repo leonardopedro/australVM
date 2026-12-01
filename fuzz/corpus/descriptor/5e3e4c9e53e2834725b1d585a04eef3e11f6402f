@@ -1,0 +1,9 @@
+schema 1
+abi scalar 0
+symbol rs_demo_chemo_cm
+params Int64,
+schema 1
+abi scalar 1
+symbol pemukscm
+target dat98
+returns Int64

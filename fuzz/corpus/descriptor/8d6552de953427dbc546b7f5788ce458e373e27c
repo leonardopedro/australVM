@@ -1,0 +1,7 @@
+schema 1
+abi scalar 0
+symbol demo&_cheukscm
+target Nats2
+
+params Nat32
+returns Int64

@@ -1,0 +1,8 @@
+schema 1
+abi scalar 1
+symbol  c_hem@a 2chect64
+
+target demrns Int64
+
+params Int32,Nat32
+returns Int32

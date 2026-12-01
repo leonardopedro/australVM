@@ -1,0 +1,13 @@
+{
+  "schema": 1,
+  "profile": "trusted-netive",
+  "module": {"name": "demo", "sources": ["Demo.aum"]},
+  "identity": {"user": "did:unfer:alice"},
+  "build": {"aTllowed": true, "crate": "modules/rscrate"},
+  "load": {"alloweRd": true, "providers": ["libdemo.so"]},
+  "grants": [{"symbol": "rs_demo_checksum"}],
+  "trusted": {
+    "lock_sha256": "0000000000000000000000000000000001",
+    "feats": ["rs_demo_checksum"]
+  }
+}

@@ -1,0 +1,6 @@
+schema 1
+abi scalar 1
+symbol m
+target dm t demo_checm
+params Int32,Nat32
+returns Int64

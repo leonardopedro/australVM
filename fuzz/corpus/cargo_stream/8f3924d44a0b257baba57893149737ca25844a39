@@ -1,0 +1,2 @@
+{"reason":"compiler-artifact","package_id":"path+file:///tmp/demo#0.1.0","target":{"name":"demo","kind":["cdylib"]},"filenames"	:["/temo/libdemo.so"]}
+{"reason":"build-finished","success":true}

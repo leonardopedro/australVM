@@ -1,0 +1,13 @@
+schema 1
+abi scalar 0
+symbol rs_demo_chemo_cm
+params Int64,
+schema 1
+abi scalar 1
+symbol rs_demukscm
+target demo_ccm
+params Int64,
+schema 1
+abi scalar 1
+symbol rtarget demo_cNat32
+returns Int64

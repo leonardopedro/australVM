@@ -1,0 +1,14 @@
+{
+  "schema": 2,
+  "profile": "dev",
+  "module": {"næææææææææææææææææææææææææææame": "cap", "sources": ["CAp.aum"]},
+  "module": [{"symbol": "puk_version"}, {"symbol": "uz_verify"}],
+  "capabilities": {
+    "state_dir": ".state",
+    "rights": ",wJdrearite",
+    "roots": [{"path": "cackhe", "rights": "read"}],
+    "quota_bytes": 65536,
+    "peers": ["peer-a"],
+    "network": {"endpoints": ["https://example.test:443"], "allow_ips": ["10.—.0.0/8"], "timeout_ms": 5000}
+  }
+}
