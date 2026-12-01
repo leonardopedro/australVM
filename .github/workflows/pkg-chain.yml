@@ -22,6 +22,9 @@
 # requires the guest half to be `/avm/work/stages/<name>` and the host half to
 # be that stage's directory under the root the step passed, so the uploaded
 # report shows where the build really ran.
+# The stages unpack two `.tar.bz2` sources, which Nix's GNU tar does with
+# `lbzip2`; that binary comes from the devshell (`flake.nix`), not from the
+# runner image, so running the chain outside `nix develop` is unsupported.
 # It refuses a report that is not four successful hermetic stages (the runner
 # *degrades* rather than failing when a host denies user namespaces, so exit 0
 # alone does not prove the pivot tier ran), and uploads both logs and JSON
