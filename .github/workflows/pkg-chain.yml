@@ -124,23 +124,13 @@ jobs:
           set -eu
           mkdir -p target/pkg-sources
           cd target/pkg-sources
-          # The four hosts are upstream mirrors, so a run can be red on a
-          # transient 5xx or a dropped connection. Retry, and name the host and
-          # the HTTP status on failure: the step's own message is the only
-          # diagnostic when the job log is not reachable.
-          fetch() {
-            url=$1; out=$2
-            if ! curl -fsSL --retry 5 --retry-all-errors --retry-delay 10 \
-              -o "$out" "$url"; then
-              echo "::error::could not download $url after 5 retries"
-              curl -sS -o /dev/null -w "$url -> HTTP %{http_code}\n" "$url" || true
-              exit 1
-            fi
-          }
-          fetch https://download.savannah.gnu.org/releases/tinycc/tcc-0.9.27.tar.bz2 tcc-0.9.27.tar.bz2
-          fetch https://musl.libc.org/releases/musl-1.2.5.tar.gz musl-1.2.5.tar.gz
-          fetch https://busybox.net/downloads/busybox-1.36.1.tar.bz2 busybox-1.36.1.tar.bz2
-          fetch https://ftp.gnu.org/gnu/hello/hello-2.12.tar.gz hello-2.12.tar.gz
+          # The digests below are the identity check: a mirror serves the file
+          # only if it hashes to the pin, and a proxy's HTML page does not. The
+          # upstream hosts are themselves mirrors and rate-limit datacentre
+          # addresses, so each file with a second source is tried from both and
+          # a mismatch falls through instead of failing the step. The job log is
+          # only readable with repo credentials, so every refusal names the URL
+          # and what arrived.
           # The full digests; PLAN_avm_pkg.md pins their prefixes.
           cat > SHA256SUMS <<'EOF'
           de23af78fca90ce32dff2dd45b3432b2334740bb9bb7b05bf60fdbfc396ceb9c  tcc-0.9.27.tar.bz2
@@ -148,11 +138,41 @@ jobs:
           b8cc24c9574d809e7279c3be349795c5d5ceb6fdf19ca709f80cde50e47de314  busybox-1.36.1.tar.bz2
           cf04af86dc085268c5f4470fbae49b18afbc221b78096aab842d934a76bad0ab  hello-2.12.tar.gz
           EOF
-          if ! sha256sum -c SHA256SUMS; then
-            echo "::error::a pinned source does not match SHA256SUMS"
-            sha256sum ./*.tar.* || true
-            exit 1
-          fi
+          fetch() { # file url...
+            out=$1; shift
+            want=$(awk -v f="$out" '$2 == f { print $1 }' SHA256SUMS)
+            for url in "$@"; do
+              for attempt in 1 2 3; do
+                if curl -fsSL -A 'australVM CI (github.com/leonardopedro/australVM)' \
+                  --retry 3 --retry-all-errors --retry-delay 10 \
+                  -o "$out" "$url"; then
+                  got=$(sha256sum "$out" | cut -d' ' -f1)
+                  if [ "$got" = "$want" ]; then
+                    echo "fetched $out from $url"
+                    return 0
+                  fi
+                  echo "::warning::$url served $out with sha256 $got, not $want"
+                  rm -f "$out"
+                fi
+                sleep 10
+              done
+            done
+            echo "::error::no mirror served $out with the pinned digest"
+            return 1
+          }
+          fetch tcc-0.9.27.tar.bz2 \
+            https://download.savannah.gnu.org/releases/tinycc/tcc-0.9.27.tar.bz2
+          fetch musl-1.2.5.tar.gz \
+            https://musl.libc.org/releases/musl-1.2.5.tar.gz \
+            https://sources.buildroot.net/musl/musl-1.2.5.tar.gz
+          fetch busybox-1.36.1.tar.bz2 \
+            https://busybox.net/downloads/busybox-1.36.1.tar.bz2 \
+            https://sources.buildroot.net/busybox/busybox-1.36.1.tar.bz2
+          fetch hello-2.12.tar.gz \
+            https://ftp.gnu.org/gnu/hello/hello-2.12.tar.gz \
+            https://ftpmirror.gnu.org/hello/hello-2.12.tar.gz \
+            https://mirrors.kernel.org/gnu/hello/hello-2.12.tar.gz
+          sha256sum -c SHA256SUMS
 
       # The sysroot is a stage input (headers + crt objects from musl), and the
       # plan is emitted from the committed `stdlib/pkg` modules; both are the
