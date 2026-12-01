@@ -211,6 +211,19 @@ jobs:
           nix develop -c ./scripts/pkg-bootstrap-chain --work target/pkg-chain/work-b 2>&1 \
             | tee target/pkg-chain/chain-b.log
 
+      # The job log is behind repo credentials, but a step's annotations are
+      # not: when a stage fails, its last lines are published as error
+      # annotations so the reason is readable from the run's check suites.
+      - name: publish the chain failure
+        if: failure()
+        run: |
+          for f in target/pkg-chain/chain.log target/pkg-chain/chain-b.log; do
+            [ -s "$f" ] || continue
+            tail -n 40 "$f" | cut -c1-1200 | while IFS= read -r line; do
+              echo "::error title=$f::${line//::/[:]}"
+            done
+          done
+
       # The assertions live in scripts/pkg-chain-report-check so the gate can run
       # its selftest (the same checks over a mutated pair) rather than only
       # reading the workflow. It also writes the two uploaded envelopes.
