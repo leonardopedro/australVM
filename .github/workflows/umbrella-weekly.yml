@@ -116,16 +116,25 @@ jobs:
         run: cargo +nightly install cargo-fuzz --locked
 
       # Each target is bounded so the weekly job has a predictable cost. The
-      # committed seed corpus is used automatically; a crash exits non-zero
-      # and leaves `crash-*` under fuzz/artifacts/<target>/.
+      # committed seed corpus is used automatically; a crash exits non-zero.
       # Run from the repository root: cargo-fuzz looks for `fuzz/Cargo.toml`
       # under a cargo project, and the root is where this standalone fuzz
       # crate sits (the repository root is not itself a cargo package, so
       # `--fuzz-dir` names the crate explicitly).
-      - name: fuzz each boundary for two minutes
-        run: |
-          for target in cargo_stream descriptor frames project_json cli; do
-            echo "::group::$target"
-            cargo +nightly fuzz run "$target" --fuzz-dir fuzz -- -max_total_time=120 -print_final_stats=1
-            echo "::endgroup::"
-          done
+      #
+      # One step per target: the job's step list then names the target that
+      # failed, which the job log cannot be relied on to show here.
+      - name: fuzz cargo_stream for two minutes
+        run: cargo +nightly fuzz run cargo_stream --fuzz-dir fuzz -- -max_total_time=120 -print_final_stats=1
+
+      - name: fuzz descriptor for two minutes
+        run: cargo +nightly fuzz run descriptor --fuzz-dir fuzz -- -max_total_time=120 -print_final_stats=1
+
+      - name: fuzz frames for two minutes
+        run: cargo +nightly fuzz run frames --fuzz-dir fuzz -- -max_total_time=120 -print_final_stats=1
+
+      - name: fuzz project_json for two minutes
+        run: cargo +nightly fuzz run project_json --fuzz-dir fuzz -- -max_total_time=120 -print_final_stats=1
+
+      - name: fuzz cli for two minutes
+        run: cargo +nightly fuzz run cli --fuzz-dir fuzz -- -max_total_time=120 -print_final_stats=1
