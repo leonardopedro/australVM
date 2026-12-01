@@ -122,15 +122,25 @@ jobs:
       - name: fetch the pinned sources
         run: |
           set -eu
+          mkdir -p target/pkg-sources
           cd target/pkg-sources
-          curl -fsSL -o tcc-0.9.27.tar.bz2 \
-            https://download.savannah.gnu.org/releases/tinycc/tcc-0.9.27.tar.bz2
-          curl -fsSL -o musl-1.2.5.tar.gz \
-            https://musl.libc.org/releases/musl-1.2.5.tar.gz
-          curl -fsSL -o busybox-1.36.1.tar.bz2 \
-            https://busybox.net/downloads/busybox-1.36.1.tar.bz2
-          curl -fsSL -o hello-2.12.tar.gz \
-            https://ftp.gnu.org/gnu/hello/hello-2.12.tar.gz
+          # The four hosts are upstream mirrors, so a run can be red on a
+          # transient 5xx or a dropped connection. Retry, and name the host and
+          # the HTTP status on failure: the step's own message is the only
+          # diagnostic when the job log is not reachable.
+          fetch() {
+            url=$1; out=$2
+            if ! curl -fsSL --retry 5 --retry-all-errors --retry-delay 10 \
+              -o "$out" "$url"; then
+              echo "::error::could not download $url after 5 retries"
+              curl -sS -o /dev/null -w "$url -> HTTP %{http_code}\n" "$url" || true
+              exit 1
+            fi
+          }
+          fetch https://download.savannah.gnu.org/releases/tinycc/tcc-0.9.27.tar.bz2 tcc-0.9.27.tar.bz2
+          fetch https://musl.libc.org/releases/musl-1.2.5.tar.gz musl-1.2.5.tar.gz
+          fetch https://busybox.net/downloads/busybox-1.36.1.tar.bz2 busybox-1.36.1.tar.bz2
+          fetch https://ftp.gnu.org/gnu/hello/hello-2.12.tar.gz hello-2.12.tar.gz
           # The full digests; PLAN_avm_pkg.md pins their prefixes.
           cat > SHA256SUMS <<'EOF'
           de23af78fca90ce32dff2dd45b3432b2334740bb9bb7b05bf60fdbfc396ceb9c  tcc-0.9.27.tar.bz2
@@ -138,7 +148,11 @@ jobs:
           b8cc24c9574d809e7279c3be349795c5d5ceb6fdf19ca709f80cde50e47de314  busybox-1.36.1.tar.bz2
           cf04af86dc085268c5f4470fbae49b18afbc221b78096aab842d934a76bad0ab  hello-2.12.tar.gz
           EOF
-          sha256sum -c SHA256SUMS
+          if ! sha256sum -c SHA256SUMS; then
+            echo "::error::a pinned source does not match SHA256SUMS"
+            sha256sum ./*.tar.* || true
+            exit 1
+          fi
 
       # The sysroot is a stage input (headers + crt objects from musl), and the
       # plan is emitted from the committed `stdlib/pkg` modules; both are the
