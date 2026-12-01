@@ -1664,6 +1664,27 @@ boundaries, and `.github/workflows/umbrella-weekly.yml`.
   `ran 159 tests, pinned 158` — and the pin in `scripts/test-umbrella` now reads
   159 (the other four cases were already green on the same run).
 
+  The fuzz loop was split into one step per target, because a single step can
+  report only that *some* target failed and the job log is not readable here.
+  The next run (id `46666774297`, head `9e38db18`) then named it: `cargo_stream`
+  passed its 120 s window, `descriptor` failed, the other three were skipped.
+  A 900 s local `descriptor` run reproduced it after 74 104 execs, and the
+  finding is a **production defect in the canonical text**: a descriptor with an
+  empty parameter list parsed from `params ,` but `descriptor_text` rendered it
+  as `params ` — the line's only value was whitespace, which the parser trims
+  — so the adapter's own canonical text was refused (`descriptor line `params`
+  has no value`). That adapter is real: `foreign_needs_adapter` asks for one
+  whenever a function of *no arguments* returns a non-word-native type, and
+  `render_wrapper` already renders it (`fn target( ) -> f64`). The empty list
+  now has one spelling in both writers — the bare key `params` — in
+  `umbrella/src/interface.rs` (`descriptor_text`, `parse_descriptor`) and in
+  `lib/Compiler_cps.ml`'s emitter, so the compiler and the reader agree. The
+  crashing input replays clean, `umbrella --lib interface::tests` → 34 passed,
+  and `dune build lib/ bin/ test/` succeeds; the OCaml suite's LiquidVC cases
+  fail in this shell for the pre-existing reason that `austral.exe` cannot load
+  `libaustral_cranelift_bridge.so` (no `make bridge` here), which is unrelated
+  to this change.
+
 1. Fuzz CLI, JSON project, Cargo stream, CPS header/IR, descriptor text, status
    tags, handle words, and worker IPC under size/depth limits; save minimized
    reproducers. All eight boundaries now have a corpus (steps 1–2, 5–6, 10);
