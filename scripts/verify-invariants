@@ -4254,6 +4254,47 @@ check "CI: every workflow runner label is a hosted image or self-hosted ($_ci_ru
 check "CI: every workflow needs: names a job in the same file ($_ci_needs reference(s))" \
     test -z "$_ci_need_bad"
 
+# --- pkg: a degraded chain run is a failed chain run ------------------------
+# `avm-pkg build-chain --hermetic` *degrades* to host paths when the host denies
+# user namespaces and still exits 0, while scripts/pkg-bootstrap-chain's header
+# promises exit 1 there. Running the real chain needs the downloaded sources,
+# the built sysroot and the release avm-pkg, so a tree without them reports a
+# `[gap]` that names what is missing, never a pass. When they are present the
+# stages come from the store (the degraded run reuses the same keys), and a
+# failing `unshare` earlier on PATH forces exactly the branch under test.
+_pc_chain="$repo_root/scripts/pkg-bootstrap-chain"
+_pc_sources="$repo_root/target/pkg-sources"
+_pc_missing=""
+[ -x "$repo_root/safestos/pkg/target/release/avm-pkg" ] ||
+    _pc_missing="$_pc_missing avm-pkg"
+for _pc_f in tcc-0.9.27.tar.bz2 musl-1.2.5.tar.gz busybox-1.36.1.tar.bz2 \
+    hello-2.12.tar.gz plan.json; do
+    [ -f "$_pc_sources/$_pc_f" ] || _pc_missing="$_pc_missing $_pc_f"
+done
+[ -f "$_pc_sources/sysroot/.avm-sysroot-ok" ] || _pc_missing="$_pc_missing sysroot"
+if [ -n "$_pc_missing" ]; then
+    gap "pkg: a degraded chain run exits 1 (missing target/pkg-sources:$_pc_missing)"
+else
+    _pc_tmp="$(mktemp -d)"
+    mkdir -p "$_pc_tmp/bin"
+    printf '#!/bin/sh\nexit 1\n' > "$_pc_tmp/bin/unshare"
+    chmod +x "$_pc_tmp/bin/unshare"
+    _pc_status=0
+    PATH="$_pc_tmp/bin:$PATH" "$_pc_chain" --work "$_pc_tmp/work" \
+        >"$_pc_tmp/out.log" 2>&1 || _pc_status=$?
+    _pc_out="$(cat "$_pc_tmp/out.log" 2>/dev/null)"
+    if [ "$_pc_status" -eq 1 ] &&
+        printf '%s' "$_pc_out" | grep -q '"hermetic":false' &&
+        ! printf '%s' "$_pc_out" | grep -q 'completed hermetically'; then
+        check "pkg: a degraded chain run exits 1 and does not claim hermeticity" true
+    else
+        echo "  degraded chain run: exit $_pc_status, expected 1 with a degraded report" >&2
+        printf '%s\n' "$_pc_out" | tail -2 | sed 's/^/    /' >&2
+        check "pkg: a degraded chain run exits 1 and does not claim hermeticity" false
+    fi
+    rm -rf "$_pc_tmp"
+fi
+
 echo
 echo "verify-invariants: $PASSED passed, $GAPS explained gap(s), $FAILED failed"
 if [ "$FAILED" -gt 0 ]; then
