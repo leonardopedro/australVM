@@ -113,6 +113,13 @@ shell, so the `nix-shell -p python3 --run …` wrapper is part of each command:
   as an explained gap, never as a false failure.
 - `scripts/check-links` — relative markdown links resolve
   (CI: `.github/workflows/linkcheck.yml`).
+- `scripts/pkg-chain-report-check LOG_A LOG_B [--write DIR]` — the scheduled
+  two-root chain job's assertions: the first log must be a build and the second
+  a hydration at `work-a`/`work-b`, each stage's host and guest root must be its
+  own stage directory, and every digest must equal the `PLAN_avm_pkg.md` §9.14
+  pin. `--selftest` (run by `verify-invariants`) drifts a valid pair one field
+  at a time and requires each refusal. `scripts/pkg-bootstrap-chain` also
+  refuses a report whose run-level `work_root` is not the `--work` it passed.
 - `scripts/avm-test-census [--status N] <log>` — the avm-pkg CI step's test
   census (one `::notice`/`::error` annotation per test binary, the last 20
   failure lines as `::error` annotations on failure — `Compiling`, `Running`,

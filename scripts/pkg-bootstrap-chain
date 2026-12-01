@@ -14,9 +14,10 @@
 # stage 4's script, its hello unpack, and every `#!/bin/sh` it spawns run on
 # busybox's `sh`/`tar`. The report names the supplier per stage.
 #
-# Exit 0 when all four stages succeed hermetically; 1 when a stage fails or the
-# host refuses the pivot tier; 2 when the sources, sysroot, store or tools are
-# missing (never a silent skip).
+# Exit 0 when all four stages succeed hermetically at the `--work` root this
+# script passed; 1 when a stage fails, the host refuses the pivot tier, or the
+# report names a different work root; 2 when the sources, sysroot, store or
+# tools are missing (never a silent skip).
 #
 #   scripts/pkg-bootstrap-chain [--avm-pkg PATH] [--work DIR] [--jobs N]
 set -u
@@ -116,6 +117,20 @@ if [ -n "$report" ]; then
 fi
 if [ "$status" -ne 0 ]; then
     echo "[gap] the chain stopped (exit $status); its report is above" >&2
+    exit 1
+fi
+
+# The envelope's `work_root` is the run-level directory every stage path is
+# relative to; it is the JSON object's first field, and the per-stage entries
+# repeat the key later. Compare it with the directory this script handed to
+# `--work` (canonicalized by the CLI, so resolve ours the same way), because a
+# report about some other root must not read as this run's.
+reported_root=$(printf '%s\n' "$report" | grep -o '"work_root":"[^"]*"' | head -1 |
+    sed 's/^"work_root":"//; s/"$//')
+work_root=$(realpath -m "$WORK")
+if [ "$reported_root" != "$work_root" ]; then
+    echo "[gap] the report names work root '$reported_root', not the --work this" \
+        "script passed ('$work_root')" >&2
     exit 1
 fi
 

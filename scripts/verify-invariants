@@ -4295,6 +4295,16 @@ else
     rm -rf "$_pc_tmp"
 fi
 
+# The scheduled two-root job's own assertions are in
+# scripts/pkg-chain-report-check (the workflow runs it over the two logs).
+# `--selftest` hands it a valid build-then-hydrate pair, then drifts that pair
+# one field at a time — the run-level work root and guest root, a stage's host
+# and guest root — and requires the refusal each time, so the work-root checks
+# cannot pass by being unable to fail. It needs no chain run: the baseline is
+# built from the pinned measurement, and the mutations are what is under test.
+check_py "pkg: the two-root job's work-root assertions refuse every drift" \
+    python3 "$repo_root/scripts/pkg-chain-report-check" --selftest
+
 echo
 echo "verify-invariants: $PASSED passed, $GAPS explained gap(s), $FAILED failed"
 if [ "$FAILED" -gt 0 ]; then

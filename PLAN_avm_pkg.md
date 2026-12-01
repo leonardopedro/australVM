@@ -2546,6 +2546,16 @@ host roots differ), and each stage's `guest_work_root` must be
 directory. Both logs and the two extracted reports are uploaded as
 `pkg-chain-report`.
 
+The assertions are `scripts/pkg-chain-report-check`, not a heredoc inside the
+workflow: the step runs it over the two logs and it writes the uploaded
+envelopes. `scripts/verify-invariants` runs its `--selftest`, which hands it a
+valid build-then-hydrate pair and then drifts that pair one field at a time
+(the run-level host and guest roots, and a stage's host and guest roots) and
+requires each refusal, so the work-root checks cannot pass by being unable to
+fail. `scripts/pkg-bootstrap-chain` itself refuses a report whose run-level
+`work_root` is not the `--work` it passed (compared after `realpath -m`), so a
+report about some other directory cannot read as this run's.
+
 Stage 2's split is counted strictly by **object**: a `-c` invocation whose
 `-o` target is under `obj/`. A link, or a configure probe that writes its
 throwaway file elsewhere, is not a unit of the library. The result is **1279
