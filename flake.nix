@@ -46,6 +46,16 @@
           gmp
           python311
 
+          # The hermetic bootstrap chain (scripts/pkg-bootstrap-chain) unpacks
+          # its four pinned sources, two of them `.tar.bz2`. Nix's GNU tar
+          # spawns `lbzip2` for those, and a host profile that happens to have
+          # it is not the shell: the scheduled job runs `nix develop -c` on a
+          # runner where it is absent, and the chain then dies inside `tar`
+          # with "lbzip2: Cannot exec" before the first stage runs. `bzip2`
+          # alone does not satisfy tar's first choice, so both are here.
+          lbzip2
+          bzip2
+
           # Tooling
           ocamlPackages.ocaml
           ocamlPackages.dune_3
@@ -368,6 +378,10 @@
           buildInputs = with pkgs; [
             gmp
             python311
+            # The bootstrap chain's `.tar.bz2` sources (see the note on
+            # `buildInputs` above): this shell runs the chain too.
+            lbzip2
+            bzip2
             # Same toolchain as `default`: clippy/rustfmt pinned to this
             # shell's rustc, not to a host profile's (see the note there).
             rustc
