@@ -1707,7 +1707,10 @@ boundaries, and `.github/workflows/umbrella-weekly.yml`.
   succeeded. `fuzz` passed **all five** per-target 120 s steps
   (`cargo_stream`, `descriptor`, `frames`, `project_json`, `cli`), and
   `nightly-lane` passed 5/5 with `ASAN_UMBRELLA_LIB` at 162. So the weekly job
-  is now measured green on a runner, not inferred from local runs.
+  is now measured green on a runner, not inferred from local runs. The two
+  crash inputs were then committed as corpus seeds and the following run (id
+  `46694300873`, head `a85a4de3`) was green on both jobs again, so the seeds
+  replay inside the weekly window too.
 
 1. Fuzz CLI, JSON project, Cargo stream, CPS header/IR, descriptor text, status
    tags, handle words, and worker IPC under size/depth limits; save minimized
