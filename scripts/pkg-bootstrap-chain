@@ -96,7 +96,11 @@ if [ -f "$atomic" ]; then
 fi
 
 echo "== hermetic chain: $(basename "$PLAN") -> hello (work: $WORK)"
-"$AVM_PKG" --store "$STORE" build-chain "$PLAN" \
+# Capture the report so the caller's exit status reflects what actually ran:
+# `build-chain --hermetic` *degrades* to host paths when the host denies user
+# namespaces and still exits 0, so success alone is not the property this
+# script's header promises.
+report=$("$AVM_PKG" --store "$STORE" build-chain "$PLAN" \
     --target hello \
     --scripts "$SCRIPTS" \
     --work "$WORK" \
@@ -105,10 +109,25 @@ echo "== hermetic chain: $(basename "$PLAN") -> hello (work: $WORK)"
     "${TOOL_PATHS[@]}" \
     --env "JOBS=$JOBS" \
     --env "AVM_HOSTCC=$HOST_CC" \
-    --env "AVM_HOSTCC_LIB=$HOST_CC_LIB"
+    --env "AVM_HOSTCC_LIB=$HOST_CC_LIB")
 status=$?
+if [ -n "$report" ]; then
+    printf '%s\n' "$report"
+fi
 if [ "$status" -ne 0 ]; then
     echo "[gap] the chain stopped (exit $status); its report is above" >&2
+    exit 1
+fi
+
+# The report is one JSON object per stage. Counting the literal fields is
+# enough here (the output is compact JSON, not re-rendered), and it keeps this
+# script free of a python dependency it would otherwise need on a bare host.
+stages=$(printf '%s\n' "$report" | grep -o '"derivation":"[^"]*"' | wc -l)
+hermetic=$(printf '%s\n' "$report" | grep -o '"hermetic":true' | wc -l)
+degraded=$(printf '%s\n' "$report" | grep -o '"hermetic":false' | wc -l)
+if [ "$stages" -ne 4 ] || [ "$hermetic" -ne 4 ] || [ "$degraded" -ne 0 ]; then
+    echo "[gap] the host refused the pivot tier: report has $hermetic/4 hermetic" \
+        "stage(s), $degraded degraded, $stages total; nothing was measured" >&2
     exit 1
 fi
 echo "chain: tcc -> musl -> busybox -> hello completed hermetically"
