@@ -333,6 +333,87 @@ new source proof path on the same members of the corpus.
 
 ## 4. Reuse DeltaNet conversion without widening trust
 
+### Review of the total Austral → DeltaNet → Austral path (2026-12-01)
+
+The most urgent defect is a false witness. With the pre-change Logos CLI,
+`logos iso 'f(x)' 'g(x)'` reports equality. The symbolic readbacks still show
+the different callees. The canonical walk visits the application's auxiliary
+ports, but the callee is wired to port zero. A second example uses two
+declarations with bodies `return (x - y);`. Give the first parameters
+`(x: Int64, y: Int64)` and the second `(y: Int64, x: Int64)`. On inputs
+`(5,2)` they return 3 and −3. The declaration path strips both binders,
+and the CLI certifies the identical strings left behind. A third reproducer
+is `logos iso '(3 <= 3)' false`. These defects precede proof search.
+[Translation](../../unfer/logos/src/translate.rs),
+[net encoding](../../unfer/logos/src/deltanet/unf.rs),
+[subset parser](../../unfer/logos/src/austral_codegen/parser.rs).
+
+The iteration boundary can also be measured. The emitter prints
+`fold(step, seed, list)`, while the subset parser builds three applications
+of a free variable. With `Tag100()` (Nil), seed 3 and an unknown step,
+`logos iso` prints `(((fold step) 3) Tag100)` and finds no witness for 3.
+Even direct CoreIR lowering puts the list on auxiliary port 3, while the
+reducer's Nil/Cons clauses expect a principal interaction. On the Austral
+side, package totality already admits a structurally decreasing list sum.
+Its recursive union fixture is compile-only. Tail-call analysis addresses
+stack use. Termination requires a decreasing measure, and accumulator
+conversion requires a value-preservation argument for the chosen fold order.
+[Fold lowering](../../unfer/logos/src/deltanet/compiler.rs),
+[reduction rules](../../unfer/logos/src/deltanet/reducer.rs),
+[Austral fixture](../test-programs/suites/029-pkg-totality/001-recursive-fold/Test.aum).
+
+Define the intended theorem as equality of observable results for every
+input in a named typed domain. For a total value-returning profile, admit a
+trapping operation only after discharging its range or safety obligation.
+Logos word polynomials use arithmetic modulo 2⁶⁴. Austral trapping addition
+and U-SMK checked addition each need their own embedding. A net witness can
+explain a conversion. A different normal form leaves extensional equality
+open. Bounded exhaustive evaluation can decide a genuinely finite instance
+when the domain coverage and every evaluation can be replayed. A larger
+search or proof that runs out of budget returns unknown.
+
+The existing MM0 developments offer different premises. Logos's Kopperman
+and Mehler overlays give coordinate laws. Timepiece's tensor conversion
+explicitly imports analytic facts as axioms. Its finite Mehler feasibility
+chapter gives exact in-range arithmetic and bounds on approximate chains.
+The U-SMK work in the unfer checkout supplies bounded carriers and enclosures.
+Choose and pin the permitted axioms and their interpretation for each
+theorem. An enclosure or a nonzero error bound can certify an approximate
+claim. Exact equality needs an exact conclusion under the requested profile.
+[Logos overlay](../../unfer/logos/mm0/mehler.mm0),
+[timepiece MM0](../../timepiece/converted/mm0/kopperman_mehler.mm0),
+[finite feasibility](../../timepiece/BookProof/Ultrafinitism/ChapterMehlerFeasibility.lean).
+
+### Implementation sequence and acceptance criteria
+
+1. Repair the conversion boundary. Preserve the positional context of a
+   declaration, distinguish callee and destination ports in the witness, and
+   preserve non-strict comparison semantics. Exercise both orientations,
+   equality at a boundary, alpha-renaming, swapped arguments, and an existing
+   open arithmetic conversion through the public comparison path.
+2. Connect one bounded list fold. Specify `foldr(step, z, Cons(h,t)) =
+   step(h, foldr(step,z,t))`. Test Nil, a noncommutative step on two cells,
+   an open seed, and a changed element. Keep parser support, net evaluation,
+   source typechecking and replay separately observable. Lift this fragment
+   from the compiler's resolved typed tree with constructor identities and
+   a size bound. Admit an accumulator loop only with the corresponding
+   invariant. Subtraction is a negative control for accidental reassociation.
+3. Replay one bounded source equality in MM0. Bind the source pair, ordered
+   typed inputs, bound, arithmetic profile, and result to the statement.
+   Prove the source-to-core interpretation and the two reduction paths, or
+   list each outstanding premise explicitly. Compile the proof with
+   `mm0-rs`, check it with `mm0-c` against the independently held statement,
+   and require a changed operand, bound or axiom profile to fail. Reuse
+   L13.1 for open scalar arithmetic and share the finite theory with unfer.
+4. Export one verified definition as a compilable `.aui`/`.aum` pair.
+   Use one typed definition for VC generation and extraction. Keep Why3,
+   Lean and approximate methods available for finding proofs and bounds.
+   Compile with the real Austral frontend, run the result against the finite
+   reference semantics, then replay an MM0 theorem about that particular
+   output. The current Logos round trip extracts the text of one function
+   body from its own emitter. Compiling a whole exported module adds a
+   separate acceptance test. [Existing round trip](../../unfer/logos/src/translate.rs).
+
 ### L13.1 — Replay an admitted graph-assisted arithmetic conversion
 
 **Depends on L11d.1.** Reuse the existing `unfer/logos` reducer and its

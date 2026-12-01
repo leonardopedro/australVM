@@ -54,16 +54,9 @@ let rec to_austral (e : texpr) : string option =
       | Some s -> Some ("(not " ^ s ^ ")")
       | None -> None)
   | TComparison (op, a, b) -> (
-      (* The kernel's Austral subset has no `<>` and no non-strict comparison.
-         `logos/src/austral_codegen/parser.rs` rewrites `<=` to `<` and `>=` to
-         `>` on the way in, so `3 <= 3` compiled here as `true` and reduced on the
-         kernel side as `3 < 3` = `false` — a silent disagreement in exactly the
-         place this gate exists to catch. `<>` has no token at all, so
-         `uk_austral_unf` returned UK-4804 and a valid module was rejected with a
-         message blaming the kernel.
-
-         Only `=`, `<`, `>` survive unchanged, and `not (a = b)` is how the
-         kernel spells inequality. *)
+      (* Older kernel bridges silently lower non-strict comparisons to
+         strict ones. Keep using strict comparisons for ordered literals
+         so those bridge versions can check the same source. *)
       let op_s =
         match op with
         | Equal -> Some "="
@@ -80,7 +73,7 @@ let rec to_austral (e : texpr) : string option =
           | LessThanOrEqual, Some x, Some y ->
               Some ("(not (" ^ y ^ " < " ^ x ^ "))")
           | GreaterThanOrEqual, Some x, Some y ->
-              Some ("(not (" ^ x ^ " > " ^ y ^ "))")
+              Some ("(not (" ^ x ^ " < " ^ y ^ "))")
           | _ -> None))
   | _ -> None
 
@@ -121,7 +114,7 @@ and cmp op a b =
     | GreaterThanOrEqual -> Some (VBool (x >= y))
   in
   match (eval a, eval b) with
-  | Some (VInt x), Some (VInt y) -> cmp_num (Int64.to_float x) (Int64.to_float y)
+  | Some (VInt x), Some (VInt y) -> cmp_num x y
   | Some (VFloat x), Some (VFloat y) -> cmp_num x y
   | Some (VInt x), Some (VFloat y) -> cmp_num (Int64.to_float x) y
   | Some (VFloat x), Some (VInt y) -> cmp_num x (Int64.to_float y)
@@ -201,7 +194,8 @@ let verdict_on_missing_report ~module_name (id : Identifier.identifier)
            module_name (Identifier.ident_string id) msg)
   | None -> VerdictOk (* kernel/bridge unavailable: no-op *)
 
-(** The legacy value comparison: booleans against booleans, everything
+(** The legacy value comparison: booleans and integral Int64 reports compare
+    exactly, everything
     else through [value_to_number]/[kernel_number]. Kept as the fallback
     for when the kernel answers the UNF question but the conversion answer
     is unusable (a malformed defeq report, or a bridge without the defeq
@@ -218,11 +212,15 @@ let compare_values ~module_name (id : Identifier.identifier) (declared : value)
              reduces the emitted program to %b"
            module_name (Identifier.ident_string id) b kb))
   | _ ->
-      let dv = value_to_number declared in
-      let kv = kernel_number kernel_value in
-      if Float.is_nan dv || Float.is_nan kv then VerdictOk
-      else if dv = kv then VerdictOk
-      else
+      let agrees =
+        match declared, Int64.of_string_opt kernel_value with
+        | VInt x, Some y -> x = y
+        | _ ->
+            let dv = value_to_number declared in
+            let kv = kernel_number kernel_value in
+            Float.is_nan dv || Float.is_nan kv || dv = kv
+      in
+      if agrees then VerdictOk else
         VerdictReject
           (Printf.sprintf
              "module %s constant `%s` disagrees with the kernel's \

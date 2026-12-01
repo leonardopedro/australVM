@@ -6780,6 +6780,258 @@ sliding-window buffer refill in `mm0-c/parser.c`.
 
 ---
 
+### 14.8 Measured closing numbers for Phases 1–3 (2026-11-28)
+
+Every number below was measured on this host (30 GB RAM, 12 cores) against
+`../con-leche/_out/capstone.ndjson` (export tag `f862588e…`) with the theory tag `ef597f98…`
+unchanged, so the goal band and every `statement_sha256` in the existing ledger are untouched.
+Nothing here is an estimate: rows that could not be made to verify are reported as such.
+
+**Invariants.** `python3 scripts/check-lean-typing-proof` → `OK — 12 artifact(s) across 4 modes
+match lean-typing-proof.golden.tsv, and the split pass is byte-inert when its floor is off`.
+`docs/cic.mm0` and `docs/cic_typing.mm0` were not modified, and `--compact` stayed off in the
+emitter's default, so the golden artifacts are byte-identical; `--no-compact` reproduces the
+pre-§14.5 artifact for a diff, and `cmp` found zero differing bytes on the smoke row, on
+`renameCore`, and on a compact row (`LTP_CHK_MEMO=1` artifacts included).
+
+**Phase 3: artifact size (same declaration, `--spine --no-obligations`, compact off → on).**
+
+| Row | `.mm0` | `.mm1` |
+| --- | ---: | ---: |
+| `EnvModelM.renameCore` | 243,490,900 → **114,428,153 B** (−53.0%) | 251,426,434 → **122,329,687 B** (−51.3%) |
+| `blockTablesStage_of` | 1,051,712,658 → **377,393,846 B** (−64.1%) | — (not measured before) |
+| `abs_re_inner_pairVec_le` (smoke) | 334,821 → **244,288 B** (−27.0%) | — |
+
+The reduction comes from the three §14.5 mechanisms together — content-deduplicated `deq_ax`/
+`ax_type`/`ax_leaf` assumptions, `def cxK` context-spine interning, and 64 KiB `def`-body splits —
+not from the proof writer.
+
+**Phase 1: `--no-obligations` and disk hygiene (`renameCore`, `--compact`).**
+
+| | wall | emit phase | `.mm0` | obligations JSONL |
+| --- | ---: | ---: | ---: | ---: |
+| with obligations | 28.79 s | 23.7 s | 114,428,153 B | 631,633,500 B |
+| `--no-obligations` | **15.23 s** | **10.2 s** | 114,428,153 B | **0 B** |
+
+So the obligation stream the scan always deleted cost 13.6 s (47% of the emit) and 632 MB of disk
+per declaration. Peak RSS was 1.02 GB both ways: the win is I/O and formatting, not memory.
+With `--no-obligations`, the scan's per-declaration work directory is removed on success, leaving
+no `full.mm0`/`full.mm1`/`full.mmb` behind (previously ~17 GB accumulated across a sweep).
+
+**Phase 2: fork-after-index (`ConLeche.Model.no_proof_of_Empty_pure`, 35 rules).**
+
+| Scan mode | scan's own elapsed | process wall, max RSS |
+| --- | ---: | ---: |
+| forked (default) | **0.2 s** | 6.03 s, 191 MB |
+| `--subprocess-emit` | 5.1 s | 11.53 s, 195 MB |
+
+The 5.9 s difference is the `capstone.ndjson` index (SHA-256 off, counted offsets, `ind_decls`/
+`ind_types` reuse) being paid once per scan instead of once per declaration. On the planned 3,975
+declaration sweep that is the ~9 CPU-hours §14.4 named, minus the one index.
+
+**Phase 3: proof writer (linear tuples + iterative writer).** Honest result: no measurable win.
+The smoke row emitted in 37.7 s / 447 MB with the new writer against 36.3 s / 436 MB with the
+pre-change copy in `_build/p3`; `renameCore` 11.3 s / 1.02 GB against 10.1 s / 1.02 GB. Proof text
+was never the dominant copy at these sizes. What it does buy is the removal of the O(N²) worst
+case and, decisively, the `(head, arg, …)` tree that Phase 4 encodes directly.
+
+**The wall that did not move: `mm0-rs` elaboration on the largest rows.** Compact `renameCore`
+now compiles, and the frozen verifier accepts the result:
+
+| `renameCore` | `mm0-rs compile` | `.mmb` | `mm0-c` |
+| --- | ---: | ---: | ---: |
+| non-compact (§14.1) | 373 s, 17.1 GB | 29,966,736 B | 2.74 s, 313 MB |
+| compact | **3:13.4, 20.87 GB** | **10,719,208 B** | **1.32 s, 166 MB**, exit 0 |
+
+`blockTablesStage_of` remains out of reach on this host even idle and compact: `mm0-rs` aborts on
+an allocation after 6:14 at an 18 GiB address-space cap, 6:45 at 24 GiB (25.1 GB RSS), and 7:05 at
+27 GiB (27.5 GB RSS). The compact artifact (377 MB `.mm0`, 401 MB `.mm1`) is well under `mm0-c`'s
+512 MiB input limit; it is `mm0-rs`'s re-expansion of `def sdK` at every use during elaboration
+that is still the ceiling. That is exactly what §14.6's direct `.mmb` synthesis removes, which is
+why Phase 4 remains the plan's critical path.
+
+**Still open.** Phase 4 rungs 4a–4c have landed (4c is green on the one medium row that exists
+locally — see the rung-4c paragraphs below, which correct an earlier misreading of the same store
+measurement). `scripts/mmb_emit.py --prefix DIR` writes the
+theory prefix (3 sorts, 30 terms/defs, 21 axioms, 4,280 B `.mmb`) and `mm0-c prefix.mmb < prefix.mm0`
+exits 0; its tables agree field-for-field with `mm0-rs`'s own `.mmb` for the same theory (the only
+differences are mm0-rs's optional `Save`/`Ref` sharing), and a corrupted proof stream and a mutated
+axiom statement are both rejected.
+
+`--artifact DIR` now writes the capstone `no_proof_of_Empty_pure` binary: 3 sorts, 82 terms/defs,
+37 axioms/theorems, **18,184 B**, `mm0-c full.mmb < full.mm0` **exit 0**, byte-identical across runs,
+and a single flipped byte at the theorem's proof stream (offset 12,562) makes `mm0-c` exit 255
+(`stmt: 310F`). The earlier `ty_app` failure was not a unification bug but an *ordering* one: a rule's
+arguments live in its premises, not in its conclusion, so top-down instantiation had to invent them
+before the subproof that determines them ran. `compile_proof` now solves the whole derivation as one
+unification problem — a metavariable per argument, one equation per `hypothesis[parent] =
+conclusion[child]`, the root equated with the declared statement, and definitions opaque terms that
+may be unfolded on either side — and only then emits, wrapping each premise in `Conv` + `Unfold`/`Cong`
+where the child derived a different but definitionally equal statement. `--dry-run` prints each rule
+application's arguments and the equation that fixed each one (`arg 0 = tnil  fixed by ty_app#20
+premise 1 vs ax_const_0#21`), which is what made the ordering visible.
+
+`--selftest` now carries three positive controls and three negative ones: a bare rule application
+(`thm_proof`), a conclusion stated unfolded (`thm_unfold`, one `Unfold`), and a projection under a lift
+(`thm_proj`: `Unfold`, then `Cong` into the lift's argument, then the shared `tpr` nodes). Each
+theorem's proof stream is then corrupted at its recorded offset and must be refused, the dry run must
+write no file, the build must be byte-deterministic, and the theory prefix is re-checked.
+
+**Rung 4c: `declQuotPB_at` is green at the stock 2²⁷ cap** — but not for the reason an earlier
+reading of the same numbers gave. The row is `declQuotPB_at` (118,588,845 B `.mm0`, 118,596,405 B
+`.mm1`, 10,570 rules, 3,838 assumptions, 3 sorts, 1,523 terms/defs, 3,860 axioms/theorems).
+
+The first measurement — `mm0-c` refusing with `store overflow` at `Term 22` in a statement at
+`0x1C2E92E`, with a 146,300,828 B highwater — was attributed to conversion materialisation in the
+*theorem proof*. That attribution was wrong, and the way to see it is to account for the store
+per statement instead of per file. `g_store` is reset at the start of every statement
+(`verifier.c:verify`), so the highwater is the largest single statement, and decoding the emitted
+streams one statement at a time gives:
+
+| statement | stream | store |
+| --- | --- | --- |
+| `def sd1254` | 14,419,471 B | **146,300,816 B** |
+| `def sd1174` | 2,565,877 B | 26,049,656 B |
+| `thm_declQuotPB_at` (the whole proof) | 145,942 B | 128,676 B |
+
+The overflow was `sd1254` — one `def` body — not the proof, which is three orders of magnitude
+below it. `proof_expr` built every *occurrence* of a node and saved none, so a body whose text
+repeats a shape many times was materialised once per occurrence. The theorem proof, by contrast,
+was already sharing by need (`Stream.emit`) and had never been the problem, so cutting it into
+local theorems could not have fixed this row.
+
+The fix is one sharing pass for `def` and `axiom` statements too (`--chunk-store-bytes`, which is
+also the switch that turns on local-theorem chunking; the plain path is byte-for-byte unchanged,
+which keeps the 4b artifact at 18,128 B):
+
+| run | `.mmb` | largest statement | verdict at 2²⁷ | wall | peak RSS |
+| --- | --- | --- | --- | --- | --- |
+| no sharing | 58,694,704 B | 146,300,816 B (`sd1254`) | `store overflow` | 2:59 | 4.19 GB |
+| sharing only (`--chunk-store-bytes 100000000`) | 32,441,376 B | **128,676 B** (`thm_declQuotPB_at`) | **exit 0** | 2:43 | 3.75 GB |
+| + chunking (`--chunk-store-bytes 60000`) | 32,840,928 B | 120,540 B, 204 local theorems | exit 0 | 2:46 | — |
+
+The store model is exact, not estimated: `store_var` is 12 B, `store_term` is 16 + 4·arity, and
+`load_args` adds 12 B per binder. It reproduces the highwater of the 4b artifact byte for byte
+(7,772 B measured by a `-DHIGHWATER` build, 7,772 B predicted) and reproduces `sd1254`'s
+146,300,816 B, which is the 146,300,828 B highwater less the 12 B of its one binder.
+
+**The 87,780,488 B in the highwater column is the parser's, not the verifier's.** `parser.c` shares
+`g_store` with the verifier (`parse_term` nodes are allocated from the same buffer, and
+`parser.c:383` resets it per declaration), so the highwater includes the cost of parsing the `.mm0`
+that arrives on stdin — which is the same file for any `.mmb`. Measured directly: our `.mmb` and
+`mm0-rs`'s 6,051,136 B `.mmb` both report exactly 87,780,488 B against the same `full.mm0`, and
+ours reports 128,676 B for its largest *verification* statement. That number is 65% of the 2²⁷ cap
+and is not a property of the emitter.
+
+The chunking path itself is verified at scale: `--chunk-store-bytes 60000` on this row emits 204
+local theorems (4064 axioms/theorems in the table), `mm0-c` exit 0, and the largest statement falls
+to 120,540 B — the root rule's own conclusion expression, which no cut can split because it is a
+single term. `--selftest` carries the small-scale controls: a chunked artifact must verify, must
+emit at least one local theorem, must refuse a corrupted byte in *each* local theorem's stream, and
+must leave every statement smaller than the single-statement build.
+
+The other two 4c rows are now measured as well, and all three go through this emitter:
+
+| row | rules | `.mmb` | largest statement | local theorems | wall | peak RSS | verdict at 2²⁷ |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| `declQuotPB_at` | 10,570 | 32,441,376 B | 128,676 B | 0 | 2:44 | 3.70 GB | exit 0 |
+| `CtxOkP.extend` | 18,602 | 43,365,752 B | **85,032 B** | 88 | 6:35 | **1.12 GB** | exit 0 |
+| `TgtNodePres.kit._proof_1` | 65,334 | 68,992,840 B | 327,156 B | 897 | 24:35 | 6.54 GB | exit 0 |
+
+All three are `mmb_emit.py --artifact <dir> --chunk-store-bytes 100000000` on the `.mm0`/`.mm1` pair
+the sweep leaves behind, and `mm0-c` accepts each artifact. For the record, `mm0-rs compile` also
+accepts all three (126.2 s for the two that had no local `.mm1`, producing 1,825,952 B and
+10,140,336 B) — the direct path is bigger in bytes and smaller in memory, and it is the one that
+reports the store.
+
+**The 24 GB was a tree, not a plan.** The earlier note here blamed the plan's retention of one
+statement per rule ("Σ|statement|"), on the strength of a stack sample. Instrumenting the phases
+disproved it: on `CtxOkP.extend` (46,997 rules) the unification phase — the one the sample caught —
+never passes **335 MB**, and it is not slow (≈2.5 min for 132,244 metavariables). The pass that grew
+was the one right after it: `resolve()`, which rebuilds each rule's arguments and conclusion over
+the solved substitution. That substitution is a *DAG* — one subterm is reached from many
+metavariables — and `resolve` rebuilt it per path, so 335 MB of shared structure became a 15 GB tree
+in two minutes. One memo keyed by `id()` of the input node keeps the DAG, and the same pass now ends
+at **966 MB**, the whole plan at ≈1.0 GB. The memo holds each key's input so an id cannot be reused
+while its entry lives; it is what makes the three rows above possible at all.
+
+Two smaller things came out of the same measurements. `_cost`, the partitioner's model, now says
+plainly what `Stream.emit` allocates: one `store_term` per *distinct* expression, because a node
+that occurs twice is saved once and referred to after that (the stream's own share table is keyed
+by the expression, so distinctness is structural). And the budget is a floor as well as a ceiling: a
+single rule application's own arguments and conclusion are one statement and cannot be cut, so
+`declBasisPB_emptyK` emits a 210,380 B statement under a 60,000 B budget and the report now says
+`OVER` instead of implying it fit.
+
+**Rung 4d is not reached.** `EnvModelM.renameCore` first stopped the parse with `RecursionError` at
+the default limit of 1,000 — a statement nests as deep as the proof that builds it — so the CLI now
+runs at 400,000 (from CPython 3.11 a Python-to-Python call no longer consumes C stack, so this is a
+depth budget). Past the parse, the row is twenty times `CtxOkP.extend` and the plan does not scale
+to it: `build` (parsing the 251 MB `.mm1` beside the 243 MB `.mm0`) settles at **5.0 GB**, unification
+ends at **5.8 GB** with **2,727,667** metavariables against `extend`'s 132,244, and the resolve pass
+was at **24 GB after 9.5 minutes** with no artifact. It was stopped there rather than let it reach
+the 30 GB the machine has: what is affordable at 47,000 rule applications is not affordable at
+2.7 million arguments, and no artifact means no verdict.
+
+The obvious next step — stop keeping a statement per rule and rebuild each one when the stream uses
+it — is now implemented as `--resolve-on-demand` (`Resolver`: arguments, conclusion and the parent's
+demand resolved where they are used, memo dropped on return, nothing held across a descent). It does
+the job it was for: `EnvModelM.renameCore` under it peaked at **7.73 GB** instead of 24 GB and still
+climbing, so the plan no longer grows with the rule count. It is opt-in rather than the default
+because it costs about three times the wall clock on the rows that already work — `CtxOkP.extend`
+went from 6:35 to **at least 19 minutes at the same 1.12 GB peak**, resolving each node again in the
+layout, the counting pass, the stream, and once more for a `Conv` — while on a small row the two
+paths are indistinguishable (`declBasisPB_emptyK`: 2:40 on demand against 2:45 retained, the same
+26,679,440 B artifact, `mm0-c` accepting both).
+
+It does not give 4d an artifact either: `renameCore` with the flag hit a **60-minute timeout**
+(exit 124) at that 7.73 GB peak. So 4d needs the memory *and* the time, and with the memory solved
+the time is the wall — 770,595 rule applications, each resolved in the layout and again in both
+emission passes.
+
+**4e and 4f are started, not finished.** The 104 rows 4f asks for are the 79 that `mm0-rs` could
+not compile inside 10 GiB and the 25 that outlasted its 240 s (see `_build/conleche/sweep-exit-report.md`);
+the sweep log yields 92 names, of which **88** are in this export's scope. The sweep is running as
+
+```
+lean-proof-scan ../con-leche/_out/capstone.ndjson ConLeche.Model _build/conleche/sweep4f \
+  --only=<the 88 names> --chunk-store-bytes=30000000 \
+  --memo=_build/conleche/model.memo --record-failures
+```
+
+and the first row shows what the list is like: `admVal_kid`'s `.mm1` is **221 MB / 64,702 lines** —
+`renameCore` scale (88,838 lines for 770,595 rules) — and the emitter cleared its 900 s budget
+(`mmb_emit ⏱ .admVal_kid: over 900 s`) at 5.6 GB. A 60,000 B budget did the same thing before it
+for the same reason: the cost of a row that size is parsing and resolving a quarter of a gigabyte
+of derivation, not the number of cuts. So the sweep below that scale will report rows, and the
+rows above it need the on-demand path that `lean-proof-scan` does not yet pass through
+(`--resolve-on-demand` is an emitter flag only), plus a per-row budget of roughly an hour. 4e's
+five rows are inside this list, and their highwater counters need their artifacts, so they are
+**not measured** here: no artifact, no verdict, and this subsection says so rather than counting
+them either way.
+
+Where that row's 18 GB above unification goes is now measured rather than guessed. `build` on the
+251 MB `.mm1` produces **770,595** rule applications at 5.0 GB; unification ends at 5.83 GB with
+2,727,667 metavariables; and the resolve pass then grows **21 MB per 1,000 rule applications**
+(≈21 KB each) — 6.56 GB at 5,000 and 9.76 GB at 155,000 of the 770,595. Extrapolated, that pass
+alone needs ≈22 GB and the run ≈28 GB, which is what the 24 GB at 9.5 minutes was on its way to. So
+here the plan's retained statements *are* the wall, at 770,595 × 21 KB, even though on `extend`
+streaming them away changed nothing measurable. The middle ground — retain a statement only while
+the layout or the stream is using it, and hold none across a descent — is the next thing to try,
+now that the price of the fully on-demand version (3× wall clock) is a number instead of a worry.
+
+`--chunk-store-bytes=N` is now wired into `scripts/lean-proof-scan`: it compiles the row with
+`mmb_emit.py --artifact … --chunk-store-bytes N` instead of `mm0-rs compile`, bounds the emitter on
+its own budget (`SCAN_MMB_TIMEOUT`, `SCAN_MMB_MEM_GB`) and still takes the verdict from `mm0-c`.
+Measured on `declBasisPB_emptyK` (8,447 rules): 218.1 s, 9,870 local theorems at a 60,000 B budget,
+26,679,440 B `.mmb`, `pass ✓`, and re-emitting the same directory reproduces the same 26,679,440 B.
+
+Rungs 4d–4f are not started. The `scripts/verify-invariants` run and the full 3,975-row closure
+count are therefore not yet re-measured; the last recorded closure count remains **3,871 / 3,975**
+(`§13.62l`).
+
+---
+
 ## 15. Compositional proof-producing compilation in MM0 (`PC00`–`PC15`)
 
 *(Consolidated from the former `PLAN_proof_chain.md` into this single MM0 proof plan.)*
