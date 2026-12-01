@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+# Compile and run the actual Logos output through the Austral CPU pipeline.
+set -euo pipefail
+
+root=$(cd "$(dirname "$0")/.." && pwd)
+logos=${UNFER_LOGOS_BIN:-"$root/../unfer/target/debug/logos"}
+austral=${AUSTRAL_BIN:-"$root/austral"}
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+cd "$work"
+export LD_LIBRARY_PATH="$root${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+
+source_text='module body Probe is
+    function step(h: Int64, a: Int64): Int64 is return (h - a); end;
+    function main(s: Int64): Int64 is
+        return fold(step, s, Tag101(10, Tag101(4, Tag100)));
+    end;
+end module body.'
+
+"$logos" extract-word --interface "$source_text" > Extracted.aui
+"$logos" extract-word "$source_text" > Extracted.aum
+"$austral" compile Extracted.aui,Extracted.aum --target-type=tc --pkg-totality=true
+cat > Driver.aum <<'AUM'
+import Extracted (evaluate);
+module body Driver is
+    function main(): ExitCode is
+        printLn(evaluate(3));
+        printLn(evaluate(-10));
+        printLn(evaluate(9223372036854775807));
+        return ExitSuccess();
+    end;
+end module body.
+AUM
+"$austral" compile Extracted.aui,Extracted.aum Driver.aum --target-type=c \
+    --entrypoint=Driver:main --output=driver.c
+"${CC:-cc}" -fwrapv -Wno-builtin-declaration-mismatch driver.c -lm -o driver
+./driver > actual
+printf '%s\n' 9 -4 -9223372036854775803 > expected
+diff -u expected actual
+echo 'word export passed for seeds 3, -10 and Int64.max'
