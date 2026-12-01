@@ -2520,6 +2520,15 @@ the same `stored_digest` and `tree_digest` for each, which is the table below.
 A re-run at either root is also all-cached. Both columns are therefore
 properties of the inputs, not of `--work`.
 
+`.github/workflows/pkg-chain.yml` runs this chain weekly (and on changes to
+its own machinery): it builds the bridge and `avm-pkg`, verifies the four
+tarballs' full sha256 digests, builds the sysroot, emits `plan.json`, runs the
+chain, and then refuses a report that is not four `status: success` entries
+with `"hermetic": true` — the runner degrades to host paths instead of
+failing when a host denies user namespaces, so the report, not the exit
+status, is the evidence. The log and the extracted `report.json` are uploaded
+as `pkg-chain-report`.
+
 Stage 2's split is counted strictly by **object**: a `-c` invocation whose
 `-o` target is under `obj/`. A link, or a configure probe that writes its
 throwaway file elsewhere, is not a unit of the library. The result is **1279

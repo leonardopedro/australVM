@@ -1,0 +1,210 @@
+# The four-stage hermetic bootstrap chain (PLAN_avm_pkg.md §9.14): tcc ->
+# musl -> busybox -> hello, each stage built through the pivot-root tier from
+# the pinned tarballs.
+#
+# This is scheduled rather than a pull-request gate because it *builds four
+# compilers*: `make bridge` plus the chain is tens of minutes on a 2-core
+# runner, which would turn the PR signal into a queue. The weekly run is what
+# keeps the path-independent digest claim from drifting unnoticed, and the path
+# filters below are deliberately narrow — the workflow and the chain's own
+# machinery, not every crate the chain happens to build, so a direct commit
+# that changes how the chain runs still exercises it.
+#
+# The report is the JSON line `scripts/pkg-bootstrap-chain` prints: one object
+# per stage with `status`, `cached`, `hermetic`, `tree_digest`, `stored_digest`
+# and `support_digest`. The job extracts it, refuses a report that is not four
+# successful hermetic stages (the runner *degrades* rather than failing when a
+# host denies user namespaces, so exit 0 alone does not prove the pivot tier
+# ran), and uploads both the log and the extracted JSON — a red run still
+# leaves the evidence behind.
+name: pkg hermetic bootstrap chain
+
+on:
+  schedule:
+    - cron: "0 7 * * 1" # Mondays 07:00 UTC, an hour after the W9.1 run
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/pkg-chain.yml'
+      - 'scripts/pkg-bootstrap-chain'
+      - 'scripts/pkg-bootstrap-sysroot'
+      - 'scripts/pkg-stages/**'
+      - 'stdlib/pkg/**'
+  pull_request:
+    paths:
+      - '.github/workflows/pkg-chain.yml'
+      - 'scripts/pkg-bootstrap-chain'
+      - 'scripts/pkg-bootstrap-sysroot'
+      - 'scripts/pkg-stages/**'
+      - 'stdlib/pkg/**'
+
+concurrency:
+  group: pkg-chain-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  chain:
+    name: four stages build hermetically
+    runs-on: ubuntu-latest
+    # Warm, the bridge build dominates; cold, the devshell closure and the four
+    # stage builds add to it. The bound is a failure bound, not an expectation.
+    timeout-minutes: 120
+    # `make bridge` defaults to `cargo build --offline`, which cannot resolve a
+    # cold registry on a runner. An empty value must be *defined* for the
+    # Makefile's `?=` to see it (same reason as `.github/workflows/
+    # build-and-test.yml`).
+    env:
+      CARGO_FLAGS: ""
+
+    steps:
+      - name: checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # actions/checkout@v4
+
+      # The bridge's Cargo.toml path-depends on sibling `unfer`, which in turn
+      # path-depends on `dynamic-arctic`; both are needed by `make bridge`.
+      - name: checkout unfer as sibling (bridge path dep)
+        run: git clone --depth 1 --branch main https://github.com/leonardopedro/unfer.git ../unfer
+      - name: checkout dynamic-arctic as sibling (unfer_consensus dep)
+        run: git clone --depth 1 --branch main https://github.com/leonardopedro/dynamic-arctic.git ../dynamic-arctic
+
+      - name: install nix
+        uses: nixbuild/nix-quick-install-action@5bb6a3b3abe66fd09bbf250dce8ada94f856a703 # nixbuild/nix-quick-install-action@v30
+
+      - name: nix cache
+        uses: nix-community/cache-nix-action@d8cff2f74b9341e0d90fbf3c0c0212a161ceaef6 # nix-community/cache-nix-action@v6
+        with:
+          primary-key: nix-pkg-chain-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('**/*.nix', '**/flake.lock') }}
+          restore-prefixes-first-match: |
+            nix-pkg-chain-${{ runner.os }}-${{ runner.arch }}-
+            nix-
+
+      - name: free disk
+        run: df -h /
+
+      # The chain reports `"hermetic": false` when `unshare` cannot enter a user
+      # namespace, and keeps building; the assertion step below is what turns
+      # that degradation into a failure. Ubuntu 24.04 restricts unprivileged
+      # user namespaces through AppArmor, so lift that first where it exists.
+      - name: allow unprivileged user namespaces
+        run: |
+          if unshare --map-root-user --mount true 2>/dev/null; then
+            exit 0
+          fi
+          sudo sysctl -w kernel.unprivileged_userns_clone=1 >/dev/null 2>&1 || true
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 >/dev/null 2>&1 || true
+          if ! unshare --map-root-user --mount true; then
+            echo "unprivileged user namespaces are required by the pivot tier" >&2
+            exit 1
+          fi
+
+      # `make bridge` builds the cranelift bridge (whose .so the OCaml compiler
+      # links) and the `austral` binary; `avm-pkg` is the chain's driver. The
+      # plan's `.c`/`plan.json` outputs and the chain's report directory are
+      # created here so no later step depends on a previous side effect.
+      - name: build the compiler and avm-pkg
+        run: |
+          nix develop -c bash -c '
+            set -eu
+            make bridge
+            cargo build --release --manifest-path safestos/pkg/Cargo.toml -p avm-cli
+            mkdir -p target/pkg-sources target/pkg-chain
+          '
+
+      - name: fetch the pinned sources
+        run: |
+          set -eu
+          cd target/pkg-sources
+          curl -fsSL -o tcc-0.9.27.tar.bz2 \
+            https://download.savannah.gnu.org/releases/tinycc/tcc-0.9.27.tar.bz2
+          curl -fsSL -o musl-1.2.5.tar.gz \
+            https://musl.libc.org/releases/musl-1.2.5.tar.gz
+          curl -fsSL -o busybox-1.36.1.tar.bz2 \
+            https://busybox.net/downloads/busybox-1.36.1.tar.bz2
+          curl -fsSL -o hello-2.12.tar.gz \
+            https://ftp.gnu.org/gnu/hello/hello-2.12.tar.gz
+          # The full digests; PLAN_avm_pkg.md pins their prefixes.
+          cat > SHA256SUMS <<'EOF'
+          de23af78fca90ce32dff2dd45b3432b2334740bb9bb7b05bf60fdbfc396ceb9c  tcc-0.9.27.tar.bz2
+          a9a118bbe84d8764da0ea0d28b3ab3fae8477fc7e4085d90102b8596fc7c75e4  musl-1.2.5.tar.gz
+          b8cc24c9574d809e7279c3be349795c5d5ceb6fdf19ca709f80cde50e47de314  busybox-1.36.1.tar.bz2
+          cf04af86dc085268c5f4470fbae49b18afbc221b78096aab842d934a76bad0ab  hello-2.12.tar.gz
+          EOF
+          sha256sum -c SHA256SUMS
+
+      # The sysroot is a stage input (headers + crt objects from musl), and the
+      # plan is emitted from the committed `stdlib/pkg` modules; both are the
+      # same commands PLAN_avm_pkg.md documents for a local run.
+      - name: build the bootstrap sysroot
+        run: nix develop -c bash scripts/pkg-bootstrap-sysroot
+
+      - name: emit the derivation plan
+        run: |
+          nix develop -c bash -c '
+            set -eu
+            LD_LIBRARY_PATH=$PWD/safestos/cranelift/target/release \
+              ./austral compile \
+                stdlib/pkg/Derivation.aui,stdlib/pkg/Derivation.aum stdlib/pkg/Bootstrap.aum \
+                --target-type=c --no-entrypoint \
+                --output=target/pkg-sources/bootstrap.c \
+                --use-cps-jit --allow-all \
+                --emit-derivations=target/pkg-sources/plan.json \
+                --pkg-totality=true
+          '
+
+      # `tee` with pipefail keeps the chain's exit status, so a failed stage is
+      # a red step; the report line (if any) is still in the log for upload.
+      - name: run the chain
+        run: |
+          set -o pipefail
+          nix develop -c ./scripts/pkg-bootstrap-chain --work target/pkg-chain/work 2>&1 \
+            | tee target/pkg-chain/chain.log
+
+      - name: extract the report and require four hermetic stages
+        run: |
+          nix develop -c python3 - <<'PY'
+          import json
+          import pathlib
+          import sys
+
+          log = pathlib.Path("target/pkg-chain/chain.log").read_text()
+          lines = [line for line in log.splitlines() if line.startswith("[{")]
+          if not lines:
+              sys.exit("chain.log has no JSON report line")
+          report = json.loads(lines[-1])
+
+          expected = ["bootstrap_seed", "musl", "busybox", "hello"]
+          names = [entry.get("derivation") for entry in report]
+          if names != expected:
+              sys.exit(f"report names {names}, expected {expected}")
+
+          failed = [entry["derivation"] for entry in report if entry.get("status") != "success"]
+          if failed:
+              sys.exit(f"stages that did not succeed: {failed}")
+
+          degraded = [entry["derivation"] for entry in report if entry.get("hermetic") is not True]
+          if degraded:
+              sys.exit(f"stages ran outside the pivot tier (hermetic != true): {degraded}")
+
+          for entry in report:
+              for field in ("tree_digest", "stored_digest", "support_digest"):
+                  value = entry.get(field)
+                  if not isinstance(value, str) or len(value) != 64:
+                      sys.exit(f"{entry['derivation']}: {field} is not a sha256 ({value!r})")
+
+          pathlib.Path("target/pkg-chain/report.json").write_text(
+              json.dumps(report, indent=2, sort_keys=True) + "\n"
+          )
+          for entry in report:
+              print(entry["derivation"], entry["cached"], entry["tree_digest"], entry["support_digest"])
+          PY
+
+      - name: upload the chain report
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # actions/upload-artifact@v4
+        with:
+          name: pkg-chain-report
+          path: |
+            target/pkg-chain/chain.log
+            target/pkg-chain/report.json
+          if-no-files-found: warn
+          retention-days: 30
