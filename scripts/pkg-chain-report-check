@@ -1,0 +1,290 @@
+#!/usr/bin/env python3
+# Part of the Austral project, under the Apache License v2.0 with LLVM Exceptions.
+# See LICENSE file for details.
+#
+# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+#
+# Check the two report envelopes `scripts/pkg-bootstrap-chain` printed at two
+# work roots (`--work target/pkg-chain/work-a` then `work-b`) and require the
+# pair to show a real build followed by a hydration, not two independent runs.
+#
+#   scripts/pkg-chain-report-check LOG_A LOG_B [--write DIR]
+#   scripts/pkg-chain-report-check --selftest
+#
+# `.github/workflows/pkg-chain.yml` runs the first form after the two chain
+# runs; `scripts/verify-invariants` runs `--selftest`, which mutates a valid
+# pair and requires every mutation to be refused, so the work-root assertions
+# cannot pass by being unable to fail.
+#
+# Exit 0 when both reports hold; 1 when a report is absent, malformed, names the
+# wrong root, or disagrees with the other; 2 on a usage error.
+import json
+import pathlib
+import subprocess
+import sys
+import tempfile
+
+EXPECTED = ["bootstrap_seed", "musl", "busybox", "hello"]
+DIGESTS = ("tree_digest", "stored_digest", "support_digest")
+GUEST_ROOT = "/avm/work"
+
+# The output bytes themselves, from PLAN_avm_pkg.md §9.14's measured table.
+# Equal digests across two roots only prove the key ignores the directory; these
+# prove the tree still is the one that was measured, so a toolchain or
+# stage-script change that moves the bytes is red rather than merely a new key.
+# Update these (and the plan's table) only with a measured reason.
+PINNED_TREES = {
+    "bootstrap_seed": "e56996e70ba6858dd877170cb51218f36309cb820cd3f2aaac6eb481573894a5",
+    "musl": "58b407af72906385f6eaeb7be11f782455898da3f47febbdcc1be75540707df8",
+    "busybox": "c383ab38a26fa441231324e258854fead61632ca92b0042a0b919ed9ebc492c2",
+    "hello": "f05a2d87d990a0c3847ca7da097598aa868f3fd3714908f69bab8956694f351e",
+}
+PINNED_STORED = {
+    "bootstrap_seed": "7e0c14c3ff9d07c01aa27d3be5904948104834369f13375d5c131967c34e38ee",
+    "musl": "2449b5a6add204217c477dc164c55afb1e4f76eb274874e6f3170edf5e72a80c",
+    "busybox": "6c682f2ae09eb51bff32896f4cba42d1067e7bc2edb215a9484f505de0d49172",
+    "hello": "feff8c14fab23916bca4cdc551c3b96140237d072d37d3f0a814ceefd22b154c",
+}
+
+
+def read(name):
+    """Return the last report envelope in `name`, or exit naming the problem."""
+    log = pathlib.Path(name).read_text()
+    lines = [line for line in log.splitlines() if line.startswith('{"work_root"')]
+    if not lines:
+        sys.exit(f"{name} has no JSON report line")
+    doc = json.loads(lines[-1])
+    report = doc.get("stages")
+    if not isinstance(report, list):
+        sys.exit(f"{name}: the report has no `stages` array")
+    if doc.get("guest_work_root") != GUEST_ROOT:
+        sys.exit(
+            f"{name}: the run names guest root {doc.get('guest_work_root')!r}, "
+            f"expected {GUEST_ROOT}"
+        )
+    if not isinstance(doc.get("work_root"), str):
+        sys.exit(f"{name}: the run does not name its host work root")
+    for entry in report:
+        want = f"{GUEST_ROOT}/stages/{entry.get('derivation')}"
+        if entry.get("guest_work_root") != want:
+            sys.exit(
+                f"{name}: {entry.get('derivation')}: guest work root "
+                f"{entry.get('guest_work_root')!r}, expected {want}"
+            )
+        root = entry.get("work_root")
+        if not isinstance(root, str) or not root.endswith(
+            f"/stages/{entry['derivation']}"
+        ):
+            sys.exit(
+                f"{name}: {entry['derivation']}: host work root {root!r} "
+                "is not its stage directory"
+            )
+    names = [entry.get("derivation") for entry in report]
+    if names != EXPECTED:
+        sys.exit(f"{name} names {names}, expected {EXPECTED}")
+    failed = [entry["derivation"] for entry in report if entry.get("status") != "success"]
+    if failed:
+        sys.exit(f"{name}: stages that did not succeed: {failed}")
+    degraded = [entry["derivation"] for entry in report if entry.get("hermetic") is not True]
+    if degraded:
+        sys.exit(f"{name}: stages outside the pivot tier (hermetic != true): {degraded}")
+    for entry in report:
+        for field in DIGESTS:
+            value = entry.get(field)
+            if not isinstance(value, str) or len(value) != 64:
+                sys.exit(f"{name}: {entry['derivation']}: {field} is not a sha256 ({value!r})")
+    return doc
+
+
+def check(first_log, second_log):
+    """Exit unless the two logs are a build-then-hydrate pair at distinct roots."""
+    first_doc = read(first_log)
+    second_doc = read(second_log)
+    first, second = first_doc["stages"], second_doc["stages"]
+    # Each report must name the root its run was given. Two roots with distinct
+    # final components cannot be the same directory, so this one assertion per
+    # report also rules out both runs sharing a root.
+    for doc, suffix in ((first_doc, "work-a"), (second_doc, "work-b")):
+        if not doc["work_root"].endswith(f"/{suffix}"):
+            sys.exit(
+                f"the report names work root {doc['work_root']}, expected .../{suffix}"
+            )
+
+    built = [entry["derivation"] for entry in first if entry.get("cached") is not False]
+    if built:
+        sys.exit(f"the first root reused a manifest instead of building: {built}")
+
+    hydrated = [entry["derivation"] for entry in second if entry.get("cached") is not True]
+    if hydrated:
+        sys.exit(f"the second root rebuilt instead of hydrating: {hydrated}")
+
+    for a, b in zip(first, second):
+        if a["derivation"] != b["derivation"]:
+            sys.exit("the two reports are not in the same stage order")
+        for field in DIGESTS:
+            if a[field] != b[field]:
+                sys.exit(
+                    f"{a['derivation']}: {field} differs across roots "
+                    f"({a[field]} vs {b[field]})"
+                )
+
+    moved = [
+        f"{entry['derivation']}: {entry[field]} != {pins[entry['derivation']]}"
+        for entry in first
+        for field, pins in (("tree_digest", PINNED_TREES), ("stored_digest", PINNED_STORED))
+        if entry[field] != pins[entry["derivation"]]
+    ]
+    if moved:
+        sys.exit(
+            "digest moved from the pinned measurement "
+            "(update the pin and PLAN_avm_pkg.md §9.14 only with a reason): "
+            + "; ".join(moved)
+        )
+    return first_doc, second_doc
+
+
+def write_reports(out, docs):
+    path = pathlib.Path(out)
+    for name, doc in zip(("report.json", "report-second-root.json"), docs):
+        path.joinpath(name).write_text(json.dumps(doc, indent=2, sort_keys=True) + "\n")
+
+
+# A pair of envelopes that satisfies every assertion above. The digests are the
+# pinned ones, so the baseline is the measurement the job records.
+def baseline():
+    def stage(name, root, cached):
+        return {
+            "derivation": name,
+            "status": "success",
+            "cached": cached,
+            "hermetic": True,
+            "tree_digest": PINNED_TREES[name],
+            "stored_digest": PINNED_STORED[name],
+            "support_digest": "2e3ce235b3138d7e46cbaedf73e0e2b553ef83dd42db43bcded9d7a5b2d60c68",
+            "work_root": f"{root}/stages/{name}",
+            "guest_work_root": f"{GUEST_ROOT}/stages/{name}",
+        }
+
+    def envelope(root, cached):
+        return {
+            "work_root": root,
+            "guest_work_root": GUEST_ROOT,
+            "stages": [stage(name, root, cached) for name in EXPECTED],
+        }
+
+    return envelope("/tmp/avm-chain/work-a", False), envelope("/tmp/avm-chain/work-b", True)
+
+
+def selftest():
+    """Run the checker on a valid pair, then on copies with each root drifted."""
+    root = pathlib.Path(tempfile.mkdtemp(prefix="pkg-chain-report-selftest."))
+    try:
+        first, second = baseline()
+
+        def logs(a, b):
+            path_a, path_b = root / "chain.log", root / "chain-b.log"
+            path_a.write_text(json.dumps(a) + "\n")
+            path_b.write_text(json.dumps(b) + "\n")
+            return path_a, path_b
+
+        ok_a, ok_b = logs(first, second)
+        valid = subprocess.run(
+            [sys.executable, __file__, str(ok_a), str(ok_b)],
+            capture_output=True,
+            text=True,
+        )
+        failures = []
+        if valid.returncode != 0:
+            failures.append(
+                ("baseline", f"the baseline pair was refused: {valid.stderr.strip()}")
+            )
+
+        def drift(name, fragment, a_mut=None, b_mut=None):
+            a = json.loads(json.dumps(first))
+            b = json.loads(json.dumps(second))
+            if a_mut:
+                a_mut(a)
+            if b_mut:
+                b_mut(b)
+            path_a, path_b = logs(a, b)
+            run = subprocess.run(
+                [sys.executable, __file__, str(path_a), str(path_b)],
+                capture_output=True,
+                text=True,
+            )
+            out = (run.stdout + run.stderr).strip()
+            if run.returncode == 0:
+                failures.append((name, "accepted a report the job must refuse"))
+            elif fragment not in out:
+                failures.append((name, f"refused for the wrong reason: {out}"))
+
+        drift(
+            "run-level guest root",
+            "guest root '/work', expected /avm/work",
+            lambda d: d.update(guest_work_root="/work"),
+        )
+        drift(
+            "run-level host root",
+            "the report names work root /tmp/avm-chain/work-a/other, expected .../work-a",
+            lambda d: d.update(work_root="/tmp/avm-chain/work-a/other"),
+        )
+        drift(
+            "stage guest root",
+            "musl: guest work root '/avm/work/stages/busybox', "
+            "expected /avm/work/stages/musl",
+            lambda d: d["stages"][1].update(guest_work_root="/avm/work/stages/busybox"),
+        )
+        drift(
+            "stage host root",
+            "hello: host work root '/tmp/avm-chain/work-a/out' is not its stage directory",
+            lambda d: d["stages"][3].update(work_root="/tmp/avm-chain/work-a/out"),
+        )
+        for name, message in failures:
+            print(f"[FAIL] pkg: chain report control: {name}: {message}")
+        if failures:
+            print(f"[FAIL] pkg: {len(failures)} chain report control(s) were not refused")
+            return 1
+        print("[pass] pkg: the chain job's work-root assertions refuse every drift")
+        return 0
+    finally:
+        for path in root.iterdir():
+            path.unlink()
+        root.rmdir()
+
+
+def main(argv):
+    if "--selftest" in argv:
+        return selftest()
+    positional = []
+    out = None
+    i = 0
+    while i < len(argv):
+        if argv[i] == "--write":
+            if i + 1 >= len(argv):
+                print("--write wants a directory", file=sys.stderr)
+                return 2
+            out = argv[i + 1]
+            i += 2
+            continue
+        positional.append(argv[i])
+        i += 1
+    if len(positional) != 2:
+        print(f"usage: {sys.argv[0]} LOG_A LOG_B [--write DIR] | --selftest", file=sys.stderr)
+        return 2
+    docs = check(*positional)
+    if out:
+        write_reports(out, docs)
+    for doc in docs:
+        for entry in doc["stages"]:
+            print(
+                entry["derivation"],
+                entry["cached"],
+                entry["tree_digest"],
+                entry["stored_digest"],
+                entry["support_digest"],
+            )
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

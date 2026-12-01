@@ -1,0 +1,1 @@
+The compiler must accept a structurally descending self-call and write C.

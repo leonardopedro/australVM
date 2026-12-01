@@ -29,7 +29,7 @@ let test_to_austral_arithmetic _ =
   let open Common in
   let e = TComparison (Equal, TIntConstant "2", TIntConstant "3") in
   eq (Some "(2 = 3)") (Deltanet_plugin.to_austral e);
-  (* `<=` is emitted as its strict negation. The kernel's Austral subset has no
+  (* `<=` is emitted as its strict negation. Older kernel bridges have no
      non-strict comparison: `logos/src/austral_codegen/parser.rs` rewrites `<=`
      to `<` on the way in, so emitting `(2 <= 3)` produced `true` here and
      `false` there — a silent disagreement in the one place this gate exists to
@@ -37,7 +37,7 @@ let test_to_austral_arithmetic _ =
   let e2 = TComparison (LessThanOrEqual, TIntConstant "2", TIntConstant "3") in
   eq (Some "(not (3 < 2))") (Deltanet_plugin.to_austral e2);
   let e2b = TComparison (GreaterThanOrEqual, TIntConstant "2", TIntConstant "3") in
-  eq (Some "(not (2 > 3))") (Deltanet_plugin.to_austral e2b);
+  eq (Some "(not (2 < 3))") (Deltanet_plugin.to_austral e2b);
   (* `<>` has no token in the kernel's grammar at all, so it is spelled as a
      negated equality rather than as `<>` — which used to make
      `uk_austral_unf` return UK-4804 and reject a valid module. *)
@@ -48,42 +48,15 @@ let test_to_austral_arithmetic _ =
   let e4 = TNegation (TBoolConstant true) in
   eq (Some "(not true)") (Deltanet_plugin.to_austral e4)
 
-let contains needle haystack =
-  let n = String.length needle and h = String.length haystack in
-  let rec go i = i + n <= h && (String.sub haystack i n = needle || go (i + 1)) in
-  n = 0 || go 0
-
-(* The emitted program must not contain an operator the kernel cannot parse.
-   Every operator `to_austral` can emit is checked against the kernel's Austral
-   subset grammar, which is `== = <= >= < > and or + - * /` — of which `<=` and
-   `>=` are silently rewritten to strict forms, so only `=`, `<`, `>` are safe to
-   emit directly. *)
-let test_emitted_operators_are_in_the_kernels_subset _ =
-  let open Stages.Tast in
-  let open Common in
-  let ops =
-    [ (Equal, "="); (NotEqual, ""); (LessThan, "<"); (LessThanOrEqual, "");
-      (GreaterThan, ">"); (GreaterThanOrEqual, "") ]
+let test_fallback_keeps_adjacent_integers_distinct _ =
+  let id = Identifier.make_ident "large" in
+  let verdict =
+    Deltanet_plugin.compare_values ~module_name:"m" id
+      (Deltanet_plugin.VInt 9007199254740992L) "9007199254740993" "large"
   in
-  List.iter
-    (fun (op, forbidden) ->
-      let emitted =
-        Deltanet_plugin.to_austral (TComparison (op, TIntConstant "2", TIntConstant "3"))
-      in
-      match emitted with
-      | None -> ()
-      | Some text ->
-          List.iter
-            (fun bad ->
-              let needle = " " ^ bad ^ " " in
-              if forbidden = bad && contains needle text then
-                failwith
-                  (Printf.sprintf
-                     "%s emits %S, which the kernel's parser does not accept" text
-                     needle))
-            [ "<>"; "<="; ">=" ])
-    ops
-
+  match verdict with
+  | VerdictReject _ -> ()
+  | VerdictOk -> assert_failure "adjacent Int64 values rounded to the same float"
 
 (* ── the independent OCaml evaluator ─────────────────────────────────── *)
 
@@ -97,6 +70,8 @@ let test_eval_closed_expressions _ =
   eq (Some (Deltanet_plugin.VBool true)) (Deltanet_plugin.eval e);
   let e2 = TComparison (Equal, TIntConstant "2", TIntConstant "3") in
   eq (Some (Deltanet_plugin.VBool false)) (Deltanet_plugin.eval e2);
+  let large = TComparison (LessThan, TIntConstant "9007199254740992", TIntConstant "9007199254740993") in
+  eq (Some (Deltanet_plugin.VBool true)) (Deltanet_plugin.eval large);
   let e3 = TConjunction (TBoolConstant true, TBoolConstant false) in
   eq (Some (Deltanet_plugin.VBool false)) (Deltanet_plugin.eval e3);
   let e4 = TNegation (TBoolConstant false) in
@@ -228,12 +203,24 @@ let test_defeq_roundtrip_disagreement _ =
           assert_failure
             (Printf.sprintf "expected equivalent:false for (2 = 2) ≢ false, report: %s" json))
 
+let test_compiler_comparisons_against_kernel _ =
+  let open Stages.Tast in
+  let open Common in
+  List.iter (fun (op, x, y, expected) ->
+    let src = Deltanet_plugin.to_austral
+      (TComparison (op, TIntConstant x, TIntConstant y)) |> Option.get in
+    match defeq_or_skip src (string_of_bool expected) with
+    | `Unavailable -> skip_if true "kernel defeq unavailable"
+    | `Report json -> eq (Some true) (Deltanet_plugin.report_equivalent json))
+    [GreaterThanOrEqual, "2", "3", false; LessThanOrEqual, "3", "2", false;
+     GreaterThanOrEqual, "3", "3", true; LessThanOrEqual, "3", "3", true;
+     LessThan, "9007199254740992", "9007199254740993", true]
+
 let suite =
   "DeltanetPluginTest" >::: [
       "to_austral_literals" >:: test_to_austral_literals;
       "to_austral_arithmetic" >:: test_to_austral_arithmetic;
-      "emitted_operators_are_in_the_kernels_subset" >::
-        test_emitted_operators_are_in_the_kernels_subset;
+      "fallback_keeps_adjacent_integers_distinct" >:: test_fallback_keeps_adjacent_integers_distinct;
       "eval_closed_expressions" >:: test_eval_closed_expressions;
       "literal_source_is_the_kernels_subset" >::
         test_literal_source_is_the_kernels_subset;
@@ -244,6 +231,7 @@ let suite =
       "missing_report_without_error_is_noop" >:: test_missing_report_without_error_is_noop;      "missing_report_with_kernel_error_rejects" >::
         test_missing_report_with_kernel_error_rejects;
       "defeq_roundtrip_agreement" >:: test_defeq_roundtrip_agreement;
+      "compiler_comparisons_against_kernel" >:: test_compiler_comparisons_against_kernel;
       "defeq_roundtrip_disagreement" >:: test_defeq_roundtrip_disagreement;
     ]
 

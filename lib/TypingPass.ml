@@ -553,8 +553,11 @@ and is_constant = function
      false
   | TFunVar _ ->
      true
-  | TFuncall _ ->
-     false
+  | TFuncall (_, qid, args, _, _) ->
+     (* A package recipe may call the one pure helper whose body is the
+        `Derivation` record (lib/PkgHelper.ml); every argument must still
+        be constant, and every other call stays rejected. *)
+     (PkgHelper.is_pure qid) && (List.for_all is_constant args)
   | TMethodCall _ ->
      false
   | TVarMethodCall _ ->

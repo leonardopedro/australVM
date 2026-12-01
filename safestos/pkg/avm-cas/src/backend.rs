@@ -3,8 +3,9 @@
 //! [`StoreBackend`] is everything a sync needs from a local store, and
 //! [`RemoteTransport`] is everything it needs from a remote. `ChunkStore` and
 //! `Remote` implement them as their existing implementations, so the generic
-//! sync paths below run unchanged; Sprint 7.3 can substitute the Graft
-//! catalog and pack transport without touching the transfer logic.
+//! sync paths below run unchanged; `PackRepo` substitutes the pack transport
+//! without touching the transfer logic ([`crate::legacy::LegacyAdapter`] is
+//! that implementation of [`RemoteTransport`]).
 //!
 //! Signatures are deliberately object-shaped: a backend that only knows how
 //! to read and write addressed objects, and a transport that moves those

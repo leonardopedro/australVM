@@ -1,0 +1,9 @@
+module body Test is
+    function ping(n: Int64): Int64 is
+        return pong(n);
+    end;
+
+    function pong(n: Int64): Int64 is
+        return ping(n);
+    end;
+end module body.

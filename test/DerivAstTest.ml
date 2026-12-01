@@ -107,6 +107,94 @@ let test_empty_lists _ =
       ]}|}
     (DerivAst.to_json ds)
 
+(* ── the pure helper is folded, not interpreted ─────────────────────── *)
+
+(* `Stdenv.stdenv(name, version, sources, deps, env)` as the type checker
+   hands it over: a call, not a literal record. *)
+let stdenv_call
+    ~(name: string)
+    ~(version: string)
+    ~(deps: string list)
+    ~(sources: string list)
+    ~(env: (string * string) list)
+  : texpr =
+  TFuncall (
+      fresh_decl_id (),
+      make_qident (make_mod_name "Stdenv", sid "stdenv", sid "stdenv"),
+      [
+        str name;
+        str version;
+        list_of (List.map str sources);
+        list_of (List.map str deps);
+        list_of (List.map (fun (k, v) -> pair k v) env);
+      ],
+      derivation_ty,
+      TypeBindings.empty_bindings)
+
+let helper_constant (name: string) (init: texpr): typed_decl =
+  TConstant (fresh_decl_id (), VisPrivate, sid name, derivation_ty, init, Docstring "")
+
+let test_stdenv_helper_folds_to_the_literal_plan _ =
+  let call =
+    helper_constant "hello"
+      (stdenv_call ~name:"hello" ~version:"2.12" ~deps:["musl"]
+         ~sources:["aa"] ~env:[("CFLAGS", "-O2")])
+  in
+  let literal =
+    drv "hello" ~version:"2.12" ~deps:["musl"] ~sources:["aa"]
+      ~env:[("CFLAGS", "-O2")] ~builder:"stdenv.build"
+  in
+  let from_call = DerivAst.module_derivations (one_module [call]) in
+  let from_literal = DerivAst.module_derivations (one_module [literal]) in
+  assert_equal ~printer:DerivAst.to_json from_literal from_call
+    ~msg:"Stdenv.stdenv(...) must fold to exactly the record it returns";
+  json_equal
+    {|{"derivations":[
+        {"name":"hello","version":"2.12","builder_symbol":"stdenv.build",
+         "dependencies":["musl"],"sources":["aa"],
+         "env_vars":[["CFLAGS","-O2"]],"totality":"unproven"}
+      ]}|}
+    (DerivAst.to_json from_call)
+
+let test_stdenv_helper_arity_is_checked _ =
+  (* A call with the wrong number of arguments is a loud compilation error,
+     never a partially built derivation. *)
+  let short =
+    helper_constant "hello"
+      (TFuncall (
+           fresh_decl_id (),
+           make_qident (make_mod_name "Stdenv", sid "stdenv", sid "stdenv"),
+           [str "hello"; str "1"; list_of []; list_of []],
+           derivation_ty,
+           TypeBindings.empty_bindings))
+  in
+  (try
+     ignore (DerivAst.module_derivations (one_module [short]));
+     assert_failure "a Stdenv.stdenv call with four arguments must be rejected"
+   with
+   | Austral_error _ ->
+      ())
+
+let test_unknown_helper_is_rejected _ =
+  (* Only the known pure helper is folded: a call to anything else would
+     need an evaluator, and guessing its result is exactly what the exporter
+     must not do. *)
+  let other =
+    helper_constant "hello"
+      (TFuncall (
+           fresh_decl_id (),
+           make_qident (make_mod_name "Recipes", sid "mk", sid "mk"),
+           [str "hello"],
+           derivation_ty,
+           TypeBindings.empty_bindings))
+  in
+  (try
+     ignore (DerivAst.module_derivations (one_module [other]));
+     assert_failure "an unknown helper call must be rejected loudly"
+   with
+   | Austral_error _ ->
+      ())
+
 (* ── determinism: output is name-sorted regardless of declaration order ─ *)
 
 let test_sorted_by_name _ =
@@ -290,6 +378,9 @@ let test_malformed_plan_rejected _ =
 let suite =
   "DerivAst" >::: [
       "extraction + plan.json shape" >:: test_extraction_shape;
+      "Stdenv.stdenv folds to the literal plan" >:: test_stdenv_helper_folds_to_the_literal_plan;
+      "Stdenv.stdenv arity rejected" >:: test_stdenv_helper_arity_is_checked;
+      "unknown helper rejected" >:: test_unknown_helper_is_rejected;
       "empty lists" >:: test_empty_lists;
       "sorted by name" >:: test_sorted_by_name;
       "plain constants ignored" >:: test_plain_constants_ignored;

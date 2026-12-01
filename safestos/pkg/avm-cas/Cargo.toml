@@ -39,6 +39,17 @@ rustls.workspace = true
 rustls-pemfile.workspace = true
 url.workspace = true
 webpki-roots.workspace = true
+# Sprint 8.3 — `serve.rs`: the pack wire protocol over h2c, so a regional
+# cache answers a client's plan and range fetches through the ring.
+h2.workspace = true
+# Sprint 8.3 — `legacy.rs`: the same ring answering the v1 REST protocol over
+# HTTP/1.1, so a client that still speaks v1 reads and writes through it.
+hyper.workspace = true
+hyper-util.workspace = true
+http-body-util.workspace = true
+# Sprint 8.3 — `serve.rs`: TLS termination in front of the same h2 listener,
+# so an `https://` client reaches the ring (ALPN `h2`, one route table).
+tokio-rustls.workspace = true
 # Sprint 8.1 — `s3:` pack repositories sign every object request with SigV4.
 hmac.workspace = true
 sha2.workspace = true
@@ -50,3 +61,6 @@ tempfile.workspace = true
 # Sprint 7.3: a loopback HTTPS pack repository with a self-signed cert, so
 # the `--ca-file` path is a real TLS handshake rather than an assumption.
 rcgen.workspace = true
+# Sprint 8.3: a loopback h2c client/server pair is exercised end to end
+# (`pack_ranges.rs`, `pack_serve.rs`); `h2` itself is a normal dependency now
+# because `serve.rs` uses it.

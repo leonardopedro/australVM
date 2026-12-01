@@ -592,7 +592,10 @@ pub mod caps {
                 return Ok(());
             }
             let error = std::io::Error::last_os_error();
-            if matches!(error.raw_os_error(), Some(libc::ENOSYS) | Some(libc::EINVAL)) {
+            if matches!(
+                error.raw_os_error(),
+                Some(libc::ENOSYS) | Some(libc::EINVAL)
+            ) {
                 // Old kernels: no `renameat2`. The `fstatat` above is the only
                 // guard, so this path is documented as best-effort.
                 let rc = unsafe {
@@ -622,12 +625,12 @@ pub mod caps {
     fn system_error(context: &str, relative: &str, error: std::io::Error) -> FsError {
         match error.raw_os_error() {
             Some(libc::ENOENT) => FsError::NotFound(format!("{context} '{relative}': not found")),
-            Some(libc::ELOOP) => FsError::Escape(format!(
-                "{context} '{relative}': traverses a symlink"
-            )),
-            Some(libc::ENOTDIR) | Some(libc::EISDIR) => FsError::NotFile(format!(
-                "{context} '{relative}': not a regular file"
-            )),
+            Some(libc::ELOOP) => {
+                FsError::Escape(format!("{context} '{relative}': traverses a symlink"))
+            }
+            Some(libc::ENOTDIR) | Some(libc::EISDIR) => {
+                FsError::NotFile(format!("{context} '{relative}': not a regular file"))
+            }
             Some(libc::EEXIST) => FsError::Exists(format!("{context} '{relative}': exists")),
             Some(libc::EACCES) | Some(libc::EPERM) => {
                 FsError::Denied(format!("{context} '{relative}': {error}"))
@@ -638,9 +641,8 @@ pub mod caps {
 
     #[cfg(unix)]
     fn c_name(part: &str, relative: &str) -> Result<std::ffi::CString, FsError> {
-        std::ffi::CString::new(part).map_err(|_| {
-            FsError::Escape(format!("path '{relative}' contains a NUL byte"))
-        })
+        std::ffi::CString::new(part)
+            .map_err(|_| FsError::Escape(format!("path '{relative}' contains a NUL byte")))
     }
 
     #[cfg(unix)]
@@ -712,14 +714,8 @@ pub mod caps {
         relative: &str,
     ) -> Result<libc::stat, FsError> {
         let mut stat: libc::stat = unsafe { std::mem::zeroed() };
-        let rc = unsafe {
-            libc::fstatat(
-                dirfd,
-                name.as_ptr(),
-                &mut stat,
-                libc::AT_SYMLINK_NOFOLLOW,
-            )
-        };
+        let rc =
+            unsafe { libc::fstatat(dirfd, name.as_ptr(), &mut stat, libc::AT_SYMLINK_NOFOLLOW) };
         if rc == 0 {
             Ok(stat)
         } else {
@@ -773,9 +769,7 @@ pub mod caps {
 
     #[cfg(not(unix))]
     fn unsupported_host() -> FsError {
-        FsError::Io(
-            "descriptor-relative capability operations require a unix host".to_string(),
-        )
+        FsError::Io("descriptor-relative capability operations require a unix host".to_string())
     }
 
     /// One request that was accepted for delivery. It carries owned bytes — no
@@ -1071,10 +1065,7 @@ pub mod caps {
             #[cfg(unix)]
             {
                 let fd = state.dir.open_directory(relative_root)?;
-                let dir = Arc::new(RootDir::from_fd(
-                    fd,
-                    self.root.join(relative_root.trim()),
-                ));
+                let dir = Arc::new(RootDir::from_fd(fd, self.root.join(relative_root.trim())));
                 self.insert_handle(Kind::Dir, Some(dir), rights)
             }
             #[cfg(not(unix))]
@@ -1194,10 +1185,7 @@ pub mod caps {
                 return Err(format!("capability handle {handle} is revoked"));
             }
             if self.is_revoked() {
-                return Err(format!(
-                    "capabilities for '{}' are revoked",
-                    self.module
-                ));
+                return Err(format!("capabilities for '{}' are revoked", self.module));
             }
             f(entry)
         }
@@ -1247,9 +1235,7 @@ pub mod caps {
                 )));
             }
             let root = entry.root.as_ref().ok_or_else(|| {
-                FsError::Denied(format!(
-                    "capability handle {handle} has no directory root"
-                ))
+                FsError::Denied(format!("capability handle {handle} has no directory root"))
             })?;
             f(root, entry.rights)
         }
@@ -1318,9 +1304,8 @@ pub mod caps {
                     };
                     use std::io::Write;
                     let mut file = file;
-                    file.write_all(data).map_err(|e| {
-                        io_error(&format!("cannot write '{relative}'"), e)
-                    })?;
+                    file.write_all(data)
+                        .map_err(|e| io_error(&format!("cannot write '{relative}'"), e))?;
                     Ok(data.len() as u64)
                 })();
                 if written.is_err() {
@@ -1333,12 +1318,7 @@ pub mod caps {
         /// Read a regular file under a directory capability. A symlink is never
         /// followed, and a missing file is reported as `NotFound`, not as a
         /// rights refusal.
-        pub fn read(
-            &self,
-            handle: u64,
-            caller: &str,
-            relative: &str,
-        ) -> Result<Vec<u8>, FsError> {
+        pub fn read(&self, handle: u64, caller: &str, relative: &str) -> Result<Vec<u8>, FsError> {
             self.with_fs_handle(handle, caller, FsRights::READ, |root, _| {
                 root.read_file(relative, MAX_READ)
             })
@@ -1390,7 +1370,10 @@ pub mod caps {
             &self,
             handle: u64,
             caller: &str,
-            f: impl FnOnce(&mut Handle, &crate::netstd_mod::NetPolicy) -> Result<T, crate::netstd_mod::NetError>,
+            f: impl FnOnce(
+                &mut Handle,
+                &crate::netstd_mod::NetPolicy,
+            ) -> Result<T, crate::netstd_mod::NetError>,
         ) -> Result<T, crate::netstd_mod::NetError> {
             use crate::netstd_mod::NetError;
             if self.is_revoked() {
@@ -2072,11 +2055,7 @@ pub unsafe extern "C" fn rs_cap_net_read(handle: i64, out_ptr: *mut u8, out_cap:
 /// `data_ptr` must be null or point to `data_len` readable bytes, and the
 /// region must stay alive and unmodified across the call.
 #[no_mangle]
-pub unsafe extern "C" fn rs_cap_net_write(
-    handle: i64,
-    data_ptr: *const u8,
-    data_len: i64,
-) -> i64 {
+pub unsafe extern "C" fn rs_cap_net_write(handle: i64, data_ptr: *const u8, data_len: i64) -> i64 {
     contained(|| {
         let (caps, caller) = current()?;
         let data = bytes(data_ptr, data_len)?;
@@ -2146,11 +2125,7 @@ pub unsafe extern "C" fn rs_cap_list(
 /// `path_ptr` must be null or point to `path_len` readable bytes, and the region
 /// must stay alive and unmodified across the call.
 #[no_mangle]
-pub unsafe extern "C" fn rs_cap_delete(
-    handle: i64,
-    path_ptr: *const u8,
-    path_len: i64,
-) -> i64 {
+pub unsafe extern "C" fn rs_cap_delete(handle: i64, path_ptr: *const u8, path_len: i64) -> i64 {
     contained(|| {
         let (caps, caller) = current()?;
         let path = text(path_ptr, path_len)?;
@@ -2261,7 +2236,8 @@ mod fs_tests {
         // way round. Neither implies `read`.
         let create_only = caps.open_dir("", FsRights::CREATE).unwrap();
         assert_eq!(
-            caps.write(create_only, "fs_mod", "new.txt", b"made").unwrap(),
+            caps.write(create_only, "fs_mod", "new.txt", b"made")
+                .unwrap(),
             4
         );
         assert!(matches!(
@@ -2536,8 +2512,8 @@ mod fs_tests {
             }],
             None,
         )
-        .err()
-        .expect("a root above the state directory is not a capability");
+        .map(|_| ())
+        .expect_err("a root above the state directory is not a capability");
         assert!(err.contains("escapes"), "{err}");
 
         #[cfg(unix)]
@@ -2554,8 +2530,8 @@ mod fs_tests {
                 }],
                 None,
             )
-            .err()
-            .expect("a symlinked root is not a directory the host approved");
+            .map(|_| ())
+            .expect_err("a symlinked root is not a directory the host approved");
             assert!(err.contains("symlink"), "{err}");
         }
 
@@ -2577,10 +2553,7 @@ mod fs_tests {
         .unwrap();
         let handle = caps.open_root(0).unwrap();
 
-        assert_eq!(
-            caps.write(handle, "fs_mod", "a.txt", b"1234").unwrap(),
-            4
-        );
+        assert_eq!(caps.write(handle, "fs_mod", "a.txt", b"1234").unwrap(), 4);
         // Over quota: refused, and the target keeps its old bytes.
         assert!(matches!(
             caps.write(handle, "fs_mod", "a.txt", b"56"),
@@ -2847,9 +2820,7 @@ mod fs_tests {
         );
         assert_eq!(super::rs_cap_revoke(handle), 0);
         assert_eq!(
-            unsafe {
-                super::rs_cap_delete(handle, gone.as_ptr(), gone.len() as i64)
-            },
+            unsafe { super::rs_cap_delete(handle, gone.as_ptr(), gone.len() as i64) },
             super::CAP_ERR_REVOKED
         );
 
@@ -2874,10 +2845,7 @@ mod fs_tests {
         );
         assert_eq!(
             manifest.fs_root_rights[1],
-            (
-                "cache/".to_string(),
-                FsRights::READ.union(FsRights::LIST)
-            )
+            ("cache/".to_string(), FsRights::READ.union(FsRights::LIST))
         );
         assert_eq!(manifest.max_write_bytes, Some(1024));
 
@@ -2922,7 +2890,7 @@ mod net_tests {
     use crate::netstd_mod::{NetError, NetPolicy};
     use std::io::{Read, Write};
     use std::net::TcpListener;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
     use std::time::Duration;
@@ -2941,7 +2909,7 @@ mod net_tests {
         dir
     }
 
-    fn net_caps(state: &PathBuf, policy: NetPolicy, module: &str) -> InstanceCaps {
+    fn net_caps(state: &Path, policy: NetPolicy, module: &str) -> InstanceCaps {
         InstanceCaps::new(module, &state.join("state"), Vec::new())
             .unwrap()
             .with_net_policy(policy)
@@ -2957,7 +2925,10 @@ mod net_tests {
     /// Count accepted connections for `window`, then stop. The count is what
     /// decides a denied case: a client error alone does not prove the server
     /// was never reached.
-    fn count_accepts(listener: TcpListener, window: Duration) -> (Arc<AtomicUsize>, std::thread::JoinHandle<()>) {
+    fn count_accepts(
+        listener: TcpListener,
+        window: Duration,
+    ) -> (Arc<AtomicUsize>, std::thread::JoinHandle<()>) {
         let count = Arc::new(AtomicUsize::new(0));
         let seen = count.clone();
         let handle = std::thread::spawn(move || {
@@ -3003,12 +2974,20 @@ mod net_tests {
         let base = scratch("denied");
         let (listener, port) = listener();
         let (count, accepts) = count_accepts(listener, Duration::from_millis(200));
-        let caps = net_caps(&base, policy(port.wrapping_add(1).max(1), &["127.0.0.0/8"]), "net_denied");
+        let caps = net_caps(
+            &base,
+            policy(port.wrapping_add(1).max(1), &["127.0.0.0/8"]),
+            "net_denied",
+        );
         let handle = caps.open(Kind::Net).unwrap();
         let refused = caps.dial(handle, "net_denied", "127.0.0.1", port, false);
         assert!(matches!(refused, Err(NetError::Denied(_))), "{refused:?}");
         accepts.join().unwrap();
-        assert_eq!(count.load(Ordering::SeqCst), 0, "a denied endpoint must accept nothing");
+        assert_eq!(
+            count.load(Ordering::SeqCst),
+            0,
+            "a denied endpoint must accept nothing"
+        );
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -3027,7 +3006,9 @@ mod net_tests {
         });
         let caps = net_caps(&base, policy(port, &["127.0.0.0/8"]), "net_exchange");
         let handle = caps.open(Kind::Net).unwrap();
-        let peer = caps.dial(handle, "net_exchange", "127.0.0.1", port, false).unwrap();
+        let peer = caps
+            .dial(handle, "net_exchange", "127.0.0.1", port, false)
+            .unwrap();
         assert_eq!(peer.port(), port);
         assert_eq!(caps.net_write(handle, "net_exchange", b"ping").unwrap(), 4);
         let mut response = Vec::new();
@@ -3088,7 +3069,12 @@ mod net_tests {
     }
 
     /// Echo the request path back as an HTTP response, then close.
-    fn http_responder(listener: TcpListener, status: u16, body: &'static str, location: Option<String>) -> std::thread::JoinHandle<()> {
+    fn http_responder(
+        listener: TcpListener,
+        status: u16,
+        body: &'static str,
+        location: Option<String>,
+    ) -> std::thread::JoinHandle<()> {
         std::thread::spawn(move || {
             if let Ok((mut stream, _)) = listener.accept() {
                 let mut request = [0u8; 1024];
@@ -3115,7 +3101,10 @@ mod net_tests {
     fn a_redirect_is_a_new_checked_dial() {
         let parse_location = |location: String| {
             let rest = location.strip_prefix("http://").expect("plain http");
-            let (authority, path) = rest.split_once('/').map(|(a, p)| (a, format!("/{p}"))).unwrap_or((rest, "/".to_string()));
+            let (authority, path) = rest
+                .split_once('/')
+                .map(|(a, p)| (a, format!("/{p}")))
+                .unwrap_or((rest, "/".to_string()));
             let (host, port) = authority.split_once(':').unwrap();
             (host.to_string(), port.parse::<u16>().unwrap(), path)
         };
@@ -3145,12 +3134,21 @@ mod net_tests {
         .unwrap();
         let caps = net_caps(&base, policy, "net_redirect_ok");
         let handle = caps.open(Kind::Net).unwrap();
-        let (code, location, _) = http_get(&caps, "net_redirect_ok", handle, "127.0.0.1", first_port, "/start").unwrap();
+        let (code, location, _) = http_get(
+            &caps,
+            "net_redirect_ok",
+            handle,
+            "127.0.0.1",
+            first_port,
+            "/start",
+        )
+        .unwrap();
         assert_eq!(code, 302);
         let (host, port, path) = parse_location(location.expect("Location header"));
         caps.close(handle, "net_redirect_ok").unwrap();
         let handle = caps.open(Kind::Net).unwrap();
-        let (code, _, body) = http_get(&caps, "net_redirect_ok", handle, &host, port, &path).unwrap();
+        let (code, _, body) =
+            http_get(&caps, "net_redirect_ok", handle, &host, port, &path).unwrap();
         assert_eq!(code, 200);
         assert_eq!(body, b"ok");
         a.join().unwrap();
@@ -3179,7 +3177,15 @@ mod net_tests {
         .unwrap();
         let caps = net_caps(&base, policy, "net_redirect_denied");
         let handle = caps.open(Kind::Net).unwrap();
-        let (code, location, _) = http_get(&caps, "net_redirect_denied", handle, "127.0.0.1", first_port, "/start").unwrap();
+        let (code, location, _) = http_get(
+            &caps,
+            "net_redirect_denied",
+            handle,
+            "127.0.0.1",
+            first_port,
+            "/start",
+        )
+        .unwrap();
         assert_eq!(code, 302);
         let (host, port, _) = parse_location(location.expect("Location header"));
         caps.close(handle, "net_redirect_denied").unwrap();
@@ -3188,7 +3194,11 @@ mod net_tests {
         assert!(matches!(refused, Err(NetError::Denied(_))), "{refused:?}");
         a.join().unwrap();
         accepts.join().unwrap();
-        assert_eq!(count.load(Ordering::SeqCst), 0, "the redirect target must not be contacted");
+        assert_eq!(
+            count.load(Ordering::SeqCst),
+            0,
+            "the redirect target must not be contacted"
+        );
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -3247,10 +3257,7 @@ mod net_tests {
                 .with_safe_default_protocol_versions()
                 .unwrap()
                 .with_no_client_auth()
-                .with_single_cert(
-                    certs.into_iter().map(CertificateDer::from).collect(),
-                    key,
-                )
+                .with_single_cert(certs.into_iter().map(CertificateDer::from).collect(), key)
                 .unwrap();
             let server = std::thread::spawn(move || {
                 if let Ok((stream, _)) = listener.accept() {
@@ -3262,7 +3269,7 @@ mod net_tests {
                         }
                     }
                     let _ = stream.write_all(b"pong");
-                    let _ = stream.conn.send_close_notify();
+                    stream.conn.send_close_notify();
                     let _ = stream.conn.complete_io(&mut stream.sock);
                 }
             });
@@ -3282,7 +3289,10 @@ mod net_tests {
         let caps = net_caps(&base, policy, "net_tls_ok");
         let handle = caps.open(Kind::Net).unwrap();
         let dialed = caps.dial(handle, "net_tls_ok", "127.0.0.1", port, true);
-        assert!(dialed.is_ok(), "TLS dial to the granted identity failed: {dialed:?}");
+        assert!(
+            dialed.is_ok(),
+            "TLS dial to the granted identity failed: {dialed:?}"
+        );
         let mut response = Vec::new();
         while response.len() < 4 {
             response.extend(caps.net_read(handle, "net_tls_ok", 16).unwrap());
@@ -3363,7 +3373,11 @@ mod net_tests {
         );
 
         accepts.join().unwrap();
-        assert_eq!(count.load(Ordering::SeqCst), 1, "the granted dial reached the server once");
+        assert_eq!(
+            count.load(Ordering::SeqCst),
+            1,
+            "the granted dial reached the server once"
+        );
 
         super::caps::uninstall(context.instance);
         crate::auth::revoke_instance(context.instance);

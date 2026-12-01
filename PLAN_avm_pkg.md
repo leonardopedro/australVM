@@ -112,7 +112,7 @@ the totality pass shipped as a flat `lib/Totality.ml` — see §2 and §4.8.
 | Capability gating (`EPERM` w/o `NetworkCap`) | blocked at type + OS level | **live build path**: `build --policy` on a policy that does not permit `Execute` exits 1 with `EPERM: capability denied for action Execute` and no builder process exists (a marker-writing stand-in compiler never runs; nothing is recorded in the store); the permit control reaches the compiler, so the refusal is Cedar's. A permitted build's compiler runs in the granted namespaces, where an outbound connect finds no route (`sandboxed_child_cannot_reach_outside`). **Live load path**: `avm-pkg load --policy` asks `Execute`, then one `Call:<symbol>` per declared import, against the cell's own table — a cell that may run but may not call `au_alloc` exits 1 with `EPERM: capability denied for action "Call:au_alloc"` before relocation, and the permit control links the image and runs it through the runner | pass (both paths; the loader's executor is named by the caller, §4.14) |
 | Language totality | 100 % of unbounded constructs rejected at compile time | **pass for the shipped v1 rule set** (while / call cycles / foreign, embed, fptr): rejected at compile time under `--pkg-totality=true` — red probe `BadDrv.aum` (`rule 1`) leaves `rotten` absent from plan.json, control without the flag compiles and records `unproven` | pass |
 
-Suite: `cargo test --workspace` → **188 passed, 0 failed, 6 ignored**, exit 0
+Suite: `cargo test --workspace` → **199 passed, 0 failed, 6 ignored**, exit 0
 (2026-11-27 re-run on this checkout; the Sprint 6 hardening added 16 tests and
 Sprint 7's manifest/trait seams added 8 — see §9.2 and §9.3. Earlier runs:
 158 after Sprint 6, 142 on 2026-11-26 (avm-vmm had gained the `EINTR`
@@ -202,7 +202,8 @@ sha256 — all four match:
 Recompiling the recipes with `--emit-derivations --pkg-totality=true`
 yields a plan.json whose four entries carry those `sources` and
 `totality: proven`; `avm-pkg drv-hash plan.json hello` resolves the chain
-(`b073a1cc…cef98` for `hello`). The tarballs live in `target/pkg-sources/`
+(`81ad6f11…9a495` for `hello`; it moved when `hello` gained its `busybox`
+build dependency in §9.14). The tarballs live in `target/pkg-sources/`
 and the populated store in `target/pkg-store/` (both git-ignored); the
 cell digests are reproducible from the `put` commands because the
 identity covers name+version+content. Checked, not assumed: repeating the
@@ -287,8 +288,9 @@ negative control (`41 -> 42` reported different) exits 1.
 * Bootstrap `put`s into a **fresh** store (`/tmp/avm-fresh-store`) printed
   `55b85fce…e4da11`, `40532f98…bfcad3`, `bf28e188…9876d`, `3321eda4…04f1` —
   the four digests pinned in `Bootstrap.aum`, still byte-identical.
-* The §3 `build` command reproduces `drv_hash b073a1cc…cef98` (the
-table's `hello` plan hash). Its output cell is now **11,160 bytes**
+* The §3 `build` command reproduces `drv_hash 81ad6f11…9a495` (the
+table's `hello` plan hash, after `hello` gained its `busybox` dependency in
+§9.14). Its output cell is now **11,160 bytes**
 (`1 chunk`) against the 6,632 bytes recorded 2026-11-17: the CPS/JIT path
 changed since (memory opcodes lowered from source, the `uk_*` kernel
 symbols registered), so the size row is a dated measurement, not a
@@ -577,8 +579,9 @@ LD_LIBRARY_PATH=$PWD/safestos/cranelift/target/release \
 
 Swapping only the policy for `permit(principal, action, resource);` and the
 store path for a fresh one makes the same build succeed *inside* the
-runner: 4 functions, 1 import, 76 relocations, `drv_hash b073a1cc…` (the
-same derivation as the ungated bootstrap export, §4.10). The pair is the
+runner: 4 functions, 1 import, 76 relocations, `drv_hash 81ad6f11…` (the
+same derivation as the ungated bootstrap export, §4.10; the id moved when
+§9.14 made `hello` depend on `busybox`). The pair is the
 row: the gate is the only difference between the two runs.
 
 **4.14 The loader: gating a cell's own calls.** §4.13 fences the processes
@@ -599,11 +602,14 @@ that *build* a cell; a cell that is later loaded still has its own calls.
   with no entry is the linker's hard "unresolved symbol" error, never a
   silent zero. `linker::link_with` is the new entry point that takes that
   table (owner definitions win, then provider cells, then externs);
-* with `--exec <program>` the linked image is rendered to `cell.json` in
-  the runner's staging directory and the program is spawned **through the
+* with `--exec <program>` the linked image is rendered to JSON, written to
+  an anonymous `memfd` and handed to the program as `--image /dev/fd/<n>`
+  (nothing is staged on disk), and the program is spawned **through the
   runner**: granted namespaces, scrubbed environment, staging dir as cwd,
-  derivation hash in `AVM_IMAGE_DRV`. The program is named absolutely for
-  the same reason the gated build's tools are.
+  derivation hash in `AVM_IMAGE_DRV`. On a host with the pivot tier the
+  child is also hermetic (a tmpfs root with only `/nix/store`, the staging
+  dir, the program and its interpreter). The program is named absolutely
+  for the same reason the gated build's tools are.
 
 What it does *not* do, stated so nobody reads more into it: this crate has
 no `unsafe`, so the loader never jumps into the cell's machine code itself —
@@ -738,7 +744,7 @@ whole image and applies every cell's relocations — owner *and* providers —
 at each cell's base, which is what makes a provider that calls the owner or
 the runtime work; `link_with` remains the owner-only entry point. Bases are
 assigned deterministically by the CLI (owner base + 0x01000000, +0x02000000,
-…), recorded per provider in `cell.json`, and the executor maps each provider
+…), recorded per provider in the image document, and the executor maps each provider
 text there after checking it is page-aligned and does not overlap the owner
 or the stub page.
 
@@ -846,7 +852,7 @@ No separate workflow was added (the spec adds none), but the existing
 `examples/nix-pkg/run.sh` against a bridge build (verify → package →
 round-trip → execute; §4.16) and an `avm-pkg` job — added after cross-project
 review round 4 found the engine's unit tests green and run by nobody. It
-runs `cargo test --workspace` (188 passed / 6 ignored, 8 binaries) and,
+runs `cargo test --workspace` (199 passed / 6 ignored) and,
 since 2026-11-18, the two §3 hot-store rows as a smoke:
 `avm-pkg hot-bench --require` on a release build, which exits non-zero when
 either row regresses and attaches the measured report. Everything else in
@@ -998,9 +1004,11 @@ none of the v2 work in §§8–9 is implemented yet.
    visible rather than hidden behind `pivot_root` + minimal input bind
    mounts; `loader::render_image` hex-encodes machine code into
    `cell.json` (2× size + copy) instead of handing off `HotStore` /
-   `memfd` mappings; and `linker.rs` implements x86_64 relocations only
+   `memfd` mappings; and    `linker.rs` implements x86_64 relocations only
    (no `aarch64` relocation kinds despite `ARCH_AARCH64` in
    `cell_builder.rs:43`).
+   *(All three parts shipped 2026-11-29 — `aarch64` linking in §9.7, the
+   memfd handoff and `pivot_root` isolation in §9.8.)*
 3. **CLI flag parser quirks (`safestos/pkg/avm-cli/src/main.rs:257-277, 329, 351, 1458`).**
    `VALUE_FLAGS` omits `--acquire`, `--fault-ins`, and `--size`;
    `cmd_stat` and `cmd_get` read `args.first()` instead of
@@ -1013,8 +1021,8 @@ none of the v2 work in §§8–9 is implemented yet.
    `DerivAst.ml` only decodes literal record constructors), `Totality.ml`
    v1 rejects all `while` loops and all recursion including structurally
    descending folds, and the four bootstrap C packages (`tcc` → `musl` →
-   `busybox` → `hello`) are not yet built end-to-end inside the hermetic
-   runner.
+   `busybox` → `hello`) build end to end on the host but are not yet driven
+   as one hermetic derivation chain.
 
 ---
 
@@ -1205,18 +1213,30 @@ Graft integration without breaking standalone CI:
 
 ### Sprint 8 — Pando-inspired horizontal sync (per-ref concurrency, LSM covers, pack-URI caches)
 
-- **Task 8.1: Per-ref concurrency and causal closure validation.**
+- **Task 8.1: Per-ref concurrency and causal closure validation.** *(shipped
+  2026-11-28, §9.4)*
   Coordinate publishes per ref (`refs/<channel>/<pkg>`,
   `refs/agents/<id>/<pkg>`) with conditional CAS updates and causal
   closure verification (every referenced dependency manifest/pack must be
   committed before the ref moves), keeping ref advertisement scoped to
   subscribed channels + `plan.lock`.
 - **Task 8.2: Background LSM geometric pack compaction (`L0 → L1 → L2 → L3`).**
+  *(shipped 2026-11-28, §9.5)*
   Add an asynchronous compactor that merges L0 packs into geometrically
   sized zstd-compressed covers (`L1..L3`) with sorted chunk indexes,
   compact Bloom/XOR filters, and grace-period cleanup (`--grace-secs`),
   keeping lower covers available for $O(\log \Delta)$ fetch planning.
 - **Task 8.3: Fetch planner, `packfile-uris`-style range fetch, and Express cache.**
+  *(started 2026-11-28, §9.6: the server half — the range planner and
+  byte-range GETs — the client's cover reader with its HTTP/2 and HTTP/3
+  range fetch, parallel range streaming over one HTTP/2 connection, the
+  consistent-hashing regional cache proxy and its h2c listener (`avm-pkg
+  serve`), the legacy v1 transport with its HTTP/1.1 wire front
+  (`--legacy-listen`), the adapter's shipped CLI caller (`push|pull --legacy`),
+  TLS termination in the listener (`--tls-cert`/`--tls-key`), per-request
+  logging, a `GET /stats` scrape route, the manifest route a full pull
+  needs, and bearer-token authentication on both fronts
+  (`--token`/`AVM_FRONT_TOKEN`) are shipped)*
   Return minimal pack-cover URIs + byte ranges for a client's causal
   delta (`have`/`want` over ref versions); stream ranges in parallel over
   HTTP/2 and HTTP/3; add a consistent-hashing regional cache proxy
@@ -1225,12 +1245,21 @@ Graft integration without breaking standalone CI:
 ### Sprint 9 — Sandbox, multi-arch, and end-to-end bootstrap completion
 
 - **Task 9.1: Hermetic root isolation, zero-copy image handoff, and `aarch64` linking.**
+  *(shipped 2026-11-29: `aarch64` capture and `Arm64Call` linking in
+  §9.7; the memfd image handoff and probed `pivot_root` isolation in
+  §9.8)*
   Add `pivot_root` + minimal read-only input bind mounts inside the
   mount namespace (closing the `/usr`/`/bin`/`/tmp` visibility caveat in
   `runner.rs:21-28`), replace hex JSON `cell.json` with `memfd` /
   `HotStore` descriptor handoff, and implement `aarch64` relocations in
   `avm-exec/src/linker.rs`.
 - **Task 9.2: Helper-folded recipes, bounded recursion totality, and live bootstrap builds.**
+  *(2026-11-30: §9.9 helper folding, §9.10 structurally descending
+  self-recursion, §9.11 counting loops (a variable bound with a step of 1
+  included) and §9.13 the `stdenv.build` executor ship; §9.12 builds the
+  bootstrap sysroot and measures the four stages completing on the host, and
+  §9.13 binds the sysroot and tool closure into the pivot root for a
+  `--hermetic` build)*
   Evaluate pure `Stdenv.stdenv(...)` helpers in `DerivAst.ml` (or a
   compile-time constant evaluator), add structurally descending fold /
   bounded-loop verification to `Totality.ml`, and execute the full
@@ -1360,17 +1389,1424 @@ loopback HTTP server (asserting every request carried `Authorization:
 Bearer`, never a URL credential) and a loopback HTTPS server with a
 self-signed certificate, where `--ca-file` succeeds and the same repository
 opened without it is refused — the CA argument is tested, not assumed. 2
-tests. HTTP/3 shares the same request builder but has no loopback server
-here (no egress), so `quic:`/`h3:` remain compile-and-route only.
+tests. HTTP/3 had no loopback server at 7.3; §9.4 adds one (`pack_h3.rs`).
 
 Measured 2026-11-27, real server + real client: a 300 000-byte blob (6
 chunks) pushed to a loopback `avm-uploadd` as **one** pack, pulled into a
 fresh store as **one** pack fetch, `cmp` byte-identical. Workspace:
-`cargo test --workspace` → **188 passed / 6 ignored / 0 failed, 8 binaries**;
+`cargo test --workspace` → **199 passed / 6 ignored / 0 failed** (see §9.5);
 `cargo clippy -p avm-cas --all-targets -D warnings` clean, and
 `cargo clippy -p avm-uploadd -p graft-avm --no-deps -D warnings` clean.
 `../graft` remains uncommitted by that repo's policy ("never commit without
 being asked").
+
+## §9.4 Sprint 8.1 record — started 2026-11-28
+
+**Per-ref concurrency and causal closure (`graft-avm::catalog`).**
+
+`Catalog::publish_ref(name, expected, target, &Closure, updated_at)` verifies
+the closure and moves the ref **in one `BEGIN IMMEDIATE` transaction**: the
+target manifest, every manifest the closure names and every pack a client
+would fetch must be committed already, and the compare-and-set runs inside
+the same transaction, so a stale publisher rolls the whole move back. An
+advertisement therefore cannot show a ref naming a manifest the catalog
+lacks, which is the property the old `set_ref`-then-check order could not
+offer.
+
+Two things were measured rather than assumed:
+
+* `journal_mode = WAL` is **not** usable here: graft-sqlite's VFS panics with
+  `bug: invalid lock request Exclusive in state Shared` when the pragma asks
+  for the exclusive lock. The catalog keeps SQLite's rollback journal and
+  relies on `busy_timeout` plus the per-ref CAS.
+* a *deferred* transaction deadlocks the 16-publisher case: its first `SELECT`
+  takes SHARED and the later write cannot wait for RESERVED, so SQLite returns
+  `SQLITE_BUSY` without calling the busy handler. `BEGIN IMMEDIATE` at the top
+  is what makes `sixteen_agents_publish_distinct_refs_without_conflicts`
+  (16 threads, separate connections to one file catalog, released by a
+  barrier) pass with every ref created exactly once and no `RefConflict`.
+
+`Catalog::advertise(&prefixes)` unions the subscribed prefixes (path-prefix
+matched, so `refs/agents/a/` never matches `refs/agents/ab/`) and dedups by
+name — the §3 gate's "ref advertisement scoped to subscribed channels".
+`plan.lock` remains `avm_eval::PlanLock`'s pin file (§9.2 6.5); the catalog
+scopes by prefix only. graft-avm: **29 tests** (was 24).
+
+**`s3:` pack repositories (`avm-cas::sigv4`, `pack_repo::S3Store`).**
+
+`avm-cas::sigv4` is the S3 header-signing half of SigV4 as a pure function
+(`authorization(SigningRequest, &Credentials)`), pinned to AWS's published
+`GET Object` worked example: the signature must be
+`f0e8bdb8…6bdb41` for that request, so the test fails if the canonical
+request, the key derivation or the header ordering drifts. `--ca-file` is
+honoured, a session token is signed as `x-amz-security-token`, and
+`Debug for Credentials` redacts the secret.
+
+`S3Config::from_env` reads `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY`
+(+`AWS_SESSION_TOKEN`), `AWS_REGION`/`AWS_DEFAULT_REGION` (default
+`us-east-1`), `AWS_ENDPOINT_URL[_S3]` and `AWS_S3_FORCE_PATH_STYLE`; a custom
+endpoint implies path style. Missing credentials are a named refusal, not an
+anonymous request. `PackRepo::s3(config, ca)` takes the same configuration
+explicitly, so tests never mutate process environment.
+
+A lookup never downloads pack bodies: it lists `packs/` (ListObjectsV2),
+reads the last 109 bytes for the trailer, then the index region the trailer
+names, both by `Range` — two small signed requests per pack. A pack whose
+index cannot be read is skipped, because a lookup is a fetch plan and a
+false "missing" costs only a re-upload. `403` is an error, never "absent".
+3 tests against a loopback S3-shaped server (layout under the prefix, body
+payload hash, range reads, session-token and 403 handling).
+
+**HTTP/3 is now exercised, not just routed.** `avm-cas/tests/pack_h3.rs`
+serves the pack endpoints over a loopback QUIC endpoint (`quinn` + `h3`) with
+a self-signed certificate: PUT body, GET, list, lookup, manifests and
+derivations all round-trip; the same repository opened without `--ca-file`
+is refused. `pack_http.rs` and `pack_h3.rs` share `tests/support/mod.rs`, so
+the two transports serve one repository implementation.
+
+Measured 2026-11-28: `cargo test --workspace` → **199 passed / 6 ignored /
+0 failed** (avm-cas 67 + bootstrap 1, pack_h3 1, pack_http 2, pack_s3 3,
+avm-cli 28, avm-eval 25, avm-exec 17, avm-manifest 6, avm-virtio 19,
+avm-vmm 29); `cargo clippy -p avm-cas --all-targets -D warnings` clean;
+graft-avm **29 passed**, `cargo clippy -p graft-avm --all-targets --no-deps -D
+warnings` clean. Not covered: a real S3 endpoint (no credentials here) and a
+public HTTP/3 server; both are exercised only against loopback mocks, and the
+signer's correctness rests on the published vector.
+
+## §9.5 Sprint 8.2 record — started 2026-11-28
+
+**Geometric LSM compaction (`graft-avm::cover`, `graft-avm::compact`).**
+
+`GAVMCV01` is a leveled cover: the header names its level and chunk count,
+records are laid out in hash order and zstd-compressed, the index carries
+`(stored_len, raw_len, codec)`, and a compact Bloom filter (10 bits per chunk,
+3 probes) sits between the index and the trailer. `Cover::open` refuses a bad
+level, an index/filter layout that disagrees with the trailer, a filter that
+rejects a hash its own index holds (`FilterMissesOwnChunk` — a planner would
+otherwise skip the very cover holding the chunk), unsorted or out-of-range
+entries, an unknown codec, and a coverage mismatch. The trailer keeps a pack's
+signature discipline: an Ed25519 signature covers every byte before the
+signature field, and `verify_signature` refuses an unsigned cover. Chunks
+decompress on read (`Cover::chunk` borrows raw records, owns zstd ones).
+
+`compact::Policy` is size-tiered: the shallowest level holding `fanout`
+(default 8) covers merges its **oldest** run into one cover at the next level,
+and `MAX_LEVEL = 3` is never a source, so `level_span(n) = fanout^n`. Tests
+pin the geometry (8 L0 packs × 4 chunks → one 32-chunk L1 cover; two 2-pack
+L1 covers → one 4-chunk L2 cover), overlap dedup (9 chunks, not 16), and that a
+level one short of `fanout` plans nothing. `compact_once` reads level-0 inputs
+as packs and deeper inputs as covers, re-adds every chunk to a fresh writer,
+and returns the input ids without deleting them. `Compactor::step` is one
+background tick (a daemon drives it from its loop): at most one merge, then a
+sweep. Inputs are retired with the timestamp of their replacement and stay
+readable for `grace_secs` (default 3600; `--grace-secs` on a caller), so a
+client that resolved an old cover just before a merge can finish.
+
+Crash safety lives in the store: `DirStore::put` writes a hidden
+`.<id>.cover.tmp` and renames it into place, `ids()` ignores temp files, and
+`clean_tmp()` is the only restart cleanup — a killed compactor leaves garbage,
+never a truncated `<id>.cover`. A missing input is an error, not a skip.
+`DirStore` resolves an id to either form (an L0 `.pack` or a deeper `.cover`),
+which is what lets one store hold both levels.
+
+The crash window is injected for real, not inferred from the code shape: two
+`#[cfg(unix)]` tests re-exec the test binary (`AVM_COMPACT_CRASH=before-rename`
+or `after-rename`) and the child `kill -KILL`s itself inside `DirStore::put`;
+the parent asserts the child died by **signal 9**. Before the rename nothing
+becomes visible, exactly one temp file is left and `clean_tmp` removes it
+(idempotently), a committed ref in a separate SQLite catalog still reads back,
+and a retry produces a readable L1 cover. After the rename the cover is
+complete and visible, no temp is left, the catalog still reads, and the retry
+reproduces the **identical** cover id — output depends on the input set, not
+on how far the killed run got. The child exits cleanly if the hook never
+fires, so a no-op injection fails the signal assertion instead of passing.
+
+Catalog schema **v2**: `pack_covers.level` (0 = uploaded L0 pack, 1..=3 =
+cover) with a v1→v2 migration that leaves every existing row at level 0.
+`packs_at_level(level)` is the compactor's input and `remove_pack(id)` retires
+a row after the sweep. `Catalog::plan_fetch(hashes)` is the level-aware fetch
+planner: per hash it picks the **deepest** recorded object whose range covers
+it (then the largest), returns the union deepest-first, and lists an absent
+hash once. The range is candidate narrowing — the caller still confirms with
+the chosen cover's index/filter.
+
+**Daemon wiring.** After every verified pack PUT, `avm-uploadd` runs one
+compaction tick over its staged `packs/` and `covers/` (`--compact-fanout`,
+default 8; `--grace-secs`, default 3600), writing covers through the same
+atomic path and retiring inputs only after the grace period. `GET /covers`
+lists them (id, chunks, level), `GET /covers/<id>` serves one, and
+`POST /packs/lookup` answers covers **first** and offers an L0 pack only for
+hashes no cover answers, so a client never fetches both. A compaction failure
+is logged and never fails an upload: the L0 pack is already complete.
+
+Measured 2026-11-28: graft-avm **60 tests** (was 29), avm-uploadd **11** (was
+10), and `cargo clippy -p graft-avm -p avm-uploadd --all-targets --no-deps --
+-D warnings` clean.
+
+**The `s3:` backend against a real MinIO.** `avm-cas/tests/pack_minio.rs`
+starts `minio server` from `MINIO_BIN` (or `PATH`) on a loopback port, creates
+the bucket with a signed `PUT /<bucket>` built from `avm_cas::sigv4` itself,
+then exercises pack put/get/list, the trailer+index range lookup, manifest
+put/get, the derivation index and the absent answer. A wrong secret must be
+refused with **403** — MinIO verifies the signature, so this fails if the
+backend is only self-consistent. No binary prints a skip (a pass) unless
+`AVM_REQUIRE_MINIO=1`, which makes a missing MinIO a failure rather than a
+silent gap. Measured 2026-11-28 with nixpkgs
+`minio-2025-10-15T17-29-55Z` (insecure package, allowed explicitly): **1
+passed**, 0.35 s including bucket creation, and the loopback mock's three
+tests still pass unchanged. Workspace: **199 passed / 6 ignored / 0 failed** (graft-avm and avm-uploadd
+are `../graft` and counted separately, above).
+
+## §9.6 Sprint 8.3 record — started 2026-11-28
+
+**Pack-URI range fetch, server half (`graft-avm::{cover,pack}`,
+`avm-uploadd`).**
+
+A plan is only useful if the client can read the bytes it names, so the
+readers now expose where a chunk lives: `Cover::locate` and `Pack::locate`
+return a `ChunkSpan { offset, stored_len, raw_len, codec }` straight from the
+object's own index. Nothing is inferred from the layout — `chunk()` still
+decodes from a whole file, `locate()` is the same lookup without the read.
+
+`POST /packs/plan` is the range-carrying twin of `POST /packs/lookup`, with
+the same order: covers deepest-first, then an L0 pack only for hashes no
+cover answers, so a client never fetches the same chunk twice. Each object is
+reported once with its `kind`, `id`, `level`, a `uri` (`covers/<hex>` or
+`packs/<hex>`) and one range per chunk (`hash`, `offset`, `stored_len`,
+`raw_len`, `codec`); the cover's Bloom filter is only a cheap skip *before*
+the index, so a false positive falls through to the next candidate instead of
+mis-planning. `missing` lists hashes no stored object holds. The daemon's
+`lookup_packs` and `plan_packs` now share one body parser
+(`requested_hashes`), so the two answers cannot disagree about what a valid
+request is.
+
+`GET /packs/<hex>` and `GET /covers/<hex>` honour a single
+`Range: bytes=start-end` (or open-ended `bytes=start-`): a satisfiable range
+is `206` with `Content-Range`, a last byte past the end is clamped as
+RFC 7233 allows, and a first byte past the end is `416` with
+`Content-Range: bytes */<len>` rather than an empty `206`. `Accept-Ranges:
+bytes` is announced on the full-file answer too. Routing now returns a small
+`Response` (status, headers, body) instead of a bare tuple, because a range
+answer carries headers the old path had no way to send.
+
+Measured 2026-11-28: graft-avm **60 tests** (unchanged; the new locators are
+exercised through the daemon's HTTP tests), avm-uploadd **13 tests** (was 11),
+`cargo clippy -p graft-avm -p avm-uploadd --all-targets --no-deps --
+-D warnings` clean. The two new tests fetch, for a two-pack→L1-cover case,
+every range the plan names and compare the bytes with the cover file's own
+slice of that range, then check the 416; for an uncompacted pack (where
+records are raw) the fetched range must equal the chunk itself, so the plan's
+offset and length are measured against the payload rather than trusted.
+
+**Pack-URI range fetch, client half (`avm-cas::cover`, `pack_repo`).**
+
+`avm-cas` now reads the format the daemon writes. `cover::Cover::open`
+parses `GAVMCV01` and checks every invariant its writer guarantees — the
+trailer describes the file exactly, the index is sorted and points at records
+that agree with it, the Bloom filter admits every hash in the index, and
+`coverage` is the digest of the index's hashes — then `locate` answers the
+same `ChunkSpan` the plan is built from, `chunk` decodes one record, and
+`ChunkSpan::{range_header, decode}` is what a range fetch needs on the bytes
+it got back. `Pack::locate` is the L0 twin, so a plan can be checked against
+the object on either side. The format is defined in `../graft` and repeated
+here; §9.3's no-cross-repo-dependency rule still holds, so the reader is a
+second implementation rather than a link.
+
+`PackRepo::plan_fetch` asks the repository (`POST /packs/plan`) over
+`http:`/`https:`/`http2:`/`h3:`; `fs:` computes the same plan locally from
+its `covers/` and `packs/` directories, and `s3:` refuses by name — that
+backend has no plan endpoint and a guess would be worse than an error.
+`fetch_plan` then reads each range with one `Range` request and verifies every
+chunk against the digest it was planned for (and against its `raw_len`), so a
+wrong, short or substituted answer is a corrupt read rather than a silent
+substitution; `fetch_planned` is plan-plus-fetch in one call. On the transport
+side, `HttpStore`'s request path is split into a status-and-body `send` (with
+an extra-header slice) plus `request`/`request_with`, and `h3_send` now
+carries those headers too — one code path for a plain GET, a batched POST and
+a range.
+
+Measured 2026-11-28: `cargo test -p avm-cas` **79 passed, 0 failed, 5
+ignored** (was 75; the four new tests are in `tests/pack_ranges.rs`: the
+reader locates and decodes every record and rejects a flipped record byte; a
+plan over **h2c** (`http2:`, real HTTP/2 prior knowledge against a loopback
+`h2` server) names the ranges that hold each chunk and `fetch_plan` returns
+exactly those bytes, with the plan's spans compared against the cover's own
+index; `fetch_planned` does both in one call; and an endpoint that answers
+`200` instead of `206` is refused rather than sliced at the wrong offset).
+`cargo clippy -p avm-cas --all-targets --no-deps -- -D warnings` clean. The
+reader was also checked once against a cover written by `graft-avm`'s own
+`CoverWriter` (level 2, three zstd records: opened, located, decoded; that
+one-off check is not committed).
+
+**Consistent-hashing regional caches (`avm-cas::regional`).**
+
+`Ring` is the routing primitive: 256 virtual points per region at
+`blake3(name#replica)[..8]`, and an object's owner is the first point
+clockwise from `blake3(uri)`. Because the points do not depend on how many
+regions exist, a membership change only moves the keys the changed region
+owned — the property the test asserts key-by-key for 512 keys over
+`{alpha, beta, gamma}`, then over `{alpha, beta}` (a key may only move if
+`gamma` owned it) and over `{alpha, beta, gamma, delta}` (a key may only move
+*to* `delta`). `order` is the same walk restricted to distinct regions, and
+it is the failover order.
+
+`RegionalProxy` puts that ring in front of a set of regional repositories with
+one `origin` behind them. `get_object` asks the owner; a **miss** goes to the
+origin and the bytes are written into the owner with
+`PackRepo::put_object` — which verifies the bytes against their format *and*
+the id in the uri before they can become another client's hit — so a cold
+region is filled rather than shadowed by asking a neighbouring region. A
+**failure** (a transport error, not an absence) walks the ring, so one bad
+node costs a retry; that answer is counted as a fallback, not a hit on the
+owner. `get_pack` additionally re-parses the pack and checks it names its own
+digest. `fetch_planned` plans against the origin (the only party that knows
+every object) and reads each planned range from the owning region; on a
+region miss it fills the whole object once and slices from the verified bytes,
+so a second range in the same object is a region hit. A rejected fill is
+counted in `fill_failures` and the fetch still returns: a cache that cannot
+be warmed is a performance problem, not a failed read, but it is not silent
+either. `ProxyStats::{hits, fallbacks, misses, fills, fill_failures,
+lookup rate}` is the measured hit rate the acceptance criterion asks for.
+
+Measured 2026-11-28: `cargo test -p avm-cas` **84 passed, 0 failed, 5 ignored**
+(was 79; five new tests in `tests/pack_regional.rs`, over real `fs:`
+repositories): the ring's minimal-movement and failover-order properties; a
+miss filling only the owning region (`(hits, misses, fills) == (0, 1, 1)`,
+then `(1, 1, 1)` with `hit_rate == 0.5`, and the other two region directories
+still cold); a broken owner (a root that is a regular file, so an I/O error,
+not an absence) falling over to the next region with `fallbacks == 1` and a
+clean origin; a planned fetch filling one object for two ranges (one miss +
+one hit) and serving both from the region on the next call (three hits over
+four lookups); and absent hashes reported `missing` without a region lookup.
+`cargo clippy -p avm-cas --all-targets --no-deps -- -D warnings` clean.
+
+**The same plan travels over HTTP/3.** The h3 test server predated both
+endpoints, so the transport carried a `Range` header that nothing measured.
+The shareable mock (`tests/support/mod.rs`) now answers `POST /packs/plan` and
+a `Range` GET (206 with `content-range`, 416 when the range does not fit) from
+one implementation, and `pack_ranges.rs` (h2c) and `pack_h3.rs` both serve
+from it — so a protocol difference cannot hide behind a second repository.
+`a_plan_and_its_ranges_are_served_over_http3` plans two chunks of a level-2
+cover over `h3:`, asserts the plan names that cover at level 2 with two
+ranges, fetches both, and checks the decoded bytes equal the chunks (the
+records are zstd-compressed, so the range has to be sliced and decoded rather
+than returned whole) and that every request on that connection carried the
+bearer token. Measured 2026-11-28: `cargo test -p avm-cas` **85 passed, 0
+failed, 5 ignored**; clippy clean.
+
+**Planned ranges are streamed in parallel over one HTTP/2 connection
+(`PackRepo::fetch_plan_with`).** A plan is range-addressable, so the ranges do
+not have to be read one after another; they are now read up to
+`RANGE_CONCURRENCY` (8) at a time and, over `http2:`/`h2c:`, as concurrent
+streams on the one connection the plan request already opened — `reqwest`
+keeps one HTTP/2 connection per origin, and its `send` path takes only a
+`Range` header, so nothing client-side serialises them. `https://` gets the
+same treatment when ALPN yields HTTP/2. `fetch_plan` is the default entry
+point (`fetch_plan_with(plan, RANGE_CONCURRENCY)`); `fetch_plan_with` is the
+honest knob. At the time of this commit `concurrency` was a **ceiling, not a
+promise**: `h3:` still opened a QUIC connection per request in `h3_send` and
+the `fs:` store reads inline on the runtime thread, so both stayed at one lane
+(the H3 half was closed later in the sprint — see "The HTTP/3 range fetch is
+multiplexed too" below; `fs:` is still one lane by design). Verification is
+unchanged and still per range: each answer is decoded from its `ChunkSpan`
+and re-hashed against the digest it was planned for, and the first failure
+aborts the fetch, dropping the ranges still in flight (cancelling their
+streams) rather than storing an unverified chunk, so a corrupt answer cannot
+hide behind an earlier success.
+
+The measurement is structural rather than a wall-clock comparison, because a
+timing assertion would be a flake and an overlap counter is not: the h2c
+test server (`serve_h2_counted`, `pack_ranges.rs`) now counts accepted TCP
+connections and the peak number of `Range` responses it was writing at one
+moment, holding every range response for 100 ms so a sequential reader cannot
+overlap by scheduling luck. `planned_ranges_are_read_in_parallel_over_one_
+http2_connection` serves one 8-chunk L0 pack, plans all eight, fetches them,
+and requires `peak == 8` and `connections == 1` — the batch overlapped, and
+it did so without a connection per range. The same test then fetches the same
+plan from a second counted server with `fetch_plan_with(&plan, 1)` and
+requires `peak == 1`, so the counter is shown to be able to report the
+negative. The check bites: mutating `fetch_plan`'s default to one lane makes
+the test fail with `the ranges were not read in parallel` (`left: 1, right:
+8`), and restoring it passes. Measured 2026-11-28: `cargo test -p avm-cas`
+**86 passed, 0 failed, 5 ignored** (was 85); `cargo clippy -p avm-cas
+--all-targets --no-deps -- -D warnings` clean.
+
+**The ring answers the wire protocol (`avm-cas::serve`, `avm-pkg serve`).**
+The proxy was a library front with nothing listening; `RegionalServer` is now
+the listener. `bind(listen, Arc<RegionalProxy>)` returns the bound address
+(port `0` picks one) so a caller can print where to point a client before
+serving, and the proxy is shared rather than consumed so the daemon reads
+`ProxyStats` from the object it serves from. `serve()` is h2c prior knowledge
+— the same transport a `http2:`/`h2c:` locator speaks — and it routes the
+origin daemon's read surface: `POST /packs/plan`, `POST /packs/lookup`,
+`GET /packs`, and `GET`/`HEAD` on `packs/<hex>` and `covers/<hex>` with an
+optional `Range`. The *plan*, the *lookup* and the *listing* come from the
+origin, because only the origin knows every object (a region is a subset of
+it); the **bytes** come through `RegionalProxy`, so a cold owner is filled
+once and every later range is a region hit. Writes are refused: `PUT` and
+`DELETE` answer `405` naming the origin, since a regional cache is a fetch
+front, not a second place to publish packs (a fill is the proxy's own verified
+`put_object`).
+
+Ranges follow the origin daemon's RFC 7233 reading: `206` with `Content-Range`
+for a satisfiable single range, a last byte past the end clamped, a first byte
+past the end `416` with `Content-Range: bytes */<len>` (not an empty `206`),
+and a form this server does not implement — a multi-range list, another unit —
+*ignored* (`200`, the whole object) rather than answered wrongly, which is what
+the RFC allows and what a client can verify against its plan. Concurrent
+ranges of one object are serialised behind one object read (`ObjectLocks`, a
+per-uri async lock whose entry is dropped when nobody waits, so the map is
+bounded by objects in flight): a plan fans out to one range per chunk and the
+parallel client would otherwise start one cold read per range and fill the
+same object from the origin several times. Different objects still read in
+parallel. `avm-pkg serve --origin LOCATOR --region NAME=LOCATOR… [--listen
+HOST:PORT] [--ca-file PEM]` constructs exactly that and prints the bound
+address before blocking on `serve()`; it refuses a missing `--origin`, a
+missing `--region`, and a `--region` without `NAME=LOCATOR` before it binds.
+
+Measured 2026-11-28: `cargo test -p avm-cas` **91 passed, 0 failed, 5 ignored**
+(was 86; three integration tests in `tests/pack_serve.rs` over a real
+`http2://` client and three `fs:` regions, plus two unit tests for the `Range`
+parser and slicer), and `cargo test -p avm-cli` **29 passed** (was 28; the
+refusal test above). The serving test is deliberately measured against a
+broken origin: after the first plan-and-fetch fills the owner,
+`origin/packs` is renamed away and the *same* plan is fetched again — the
+bytes still arrive and the counters move from `(hits, misses, fills) ==
+(1, 1, 1)` to `(3, 1, 1)` with `hit_rate == 0.75`, which is only possible if
+the range answers came from the ring. Only the region the ring names holds
+the pack, which is the same claim from the filesystem's side; a write to the
+front is refused with `405` and leaves every region empty; a range starting
+at end-of-object is `416` and an absent object is `404` through the client's
+own `get_range`/`get_object`. `cargo clippy -p avm-cas --all-targets
+--no-deps -- -D warnings` clean (`avm-cli` still carries pre-existing lints at
+`main.rs:329`/`:1055` — this change adds none of them).
+
+**The legacy v1 transport runs on packs (`avm-cas::legacy`).** Sprint 7.1 put
+the v1 transfer logic behind `StoreBackend`/`RemoteTransport` *so that* the
+backing could be substituted, and `LegacyAdapter` is that substitution for the
+remote side: it implements `RemoteTransport` over a `PackRepo`, so
+`has_chunk`, `missing_chunks`, `push_chunks`, `pull_chunks`, `push_manifest`,
+`fetch_manifest` and `pull_manifest` keep their v1 contracts with the bytes in
+packs. Writes are read/write-through in one direction — the adapter asks
+`lookup` which ids no pack holds, reads only those from the store, refuses a
+local chunk that does not hash to its id, and writes **one immutable L0 pack**
+per push (a pack is the repository's write unit, so N chunks are one object,
+not N). Reads go through `fetch_planned`, so each chunk is decoded from its
+planned range and re-hashed against the digest it was planned for, and a chunk
+no pack holds fails the call (`chunk <hex> is in no pack`) instead of
+shortening it — the same refusal the v1 client makes when a chunk vanishes
+between listing and fetch. Manifests keep the v1 fail-closed order:
+`put_manifest` accepts bytes only if they reproduce the identity they are
+addressed by, the derivation-index entry is written *after* the manifest so a
+half-finished push cannot advertise a derivation, `pull_manifest` persists
+only after the identity check, and `StoreBackend::put_manifest` still refuses
+a manifest whose chunks are absent. `pull_chunks` needs a plan-capable
+repository (`fs:` or an HTTP endpoint); `push_*` works on every backend,
+`s3:` included.
+
+What it is not: a **v1 wire listener**. An old client process still speaks the
+REST protocol to a server; this is the transport seam, so the sync logic runs
+unmodified on packs in-process, and a network front for legacy clients is the
+remaining step (see below).
+
+Measured 2026-11-28: `cargo test -p avm-cas` **94 passed, 0 failed, 5 ignored**
+(was 91; three tests in `tests/pack_legacy.rs`). A two-chunk cell pushed into
+an `fs:` repository is exactly **one** `.pack` with **no `chunks/`
+directory**; pushing the same ids again travels nothing and writes nothing
+(the packs are the index); a **fresh** `ChunkStore` pulls both chunks and the
+manifest back through the plan, with the values, the chunk list and the
+`drv_hash` equal and `lookup_derivations` answering the manifest id; the
+probes agree with the packs before and after a push; and a chunk no pack holds
+fails the pull (as does an absent manifest, with `NotFound`).
+`cargo clippy -p avm-cas --all-targets --no-deps -- -D warnings` clean.
+
+**The HTTP/3 range fetch is multiplexed too (`H3Session`).** `h3_send` used to
+build a QUIC endpoint, handshake and driver task per *request* and close the
+connection when it answered — so a plan's ranges paid one handshake each and
+`range_lanes` deliberately kept `h3:` at one lane, which meant H3 was the one
+transport that could not stream a plan. The store now keeps **one session**
+behind a `futures::lock::Mutex<Option<Arc<H3Session>>>`: DNS, TLS, the QUIC
+handshake and the driver task happen once, and every request clones `h3`'s
+`SendRequest`, which opens its own bidirectional stream on that connection.
+The session struct holds the quinn `Endpoint` (the UDP socket must outlive the
+connection) and the `Connection`, so a session that has died is noticed with
+`close_reason()` before a request is sent into it; any request that still fails
+at the transport drops the cached session, so the next call handshakes again
+instead of a dead connection poisoning the repository for the process. Because
+the last `SendRequest` clone is what closes an h3 connection, the cached handle
+is also what keeps the session open between calls. `range_lanes` no longer
+excludes `H3`, so `h3:` gets the same `RANGE_CONCURRENCY` lanes as `http2:`, and
+`pack_ranges.rs`'s HTTP/2 measurement still stands as the h2 half.
+
+Measured 2026-11-28: the h3 test server (`pack_h3.rs`) now counts accepted QUIC
+connections and the peak number of `Range` responses it was writing at one
+moment, holding each for 100 ms so a sequential reader cannot overlap by
+scheduling luck. `planned_ranges_are_streamed_over_one_http3_connection`
+serves one 8-chunk L0 pack, plans all eight ranges, fetches them, and requires
+`peak == 8` and `connections == 1`. Both counters bite: excluding `H3` from
+`range_lanes` fails the peak assertion (`left: 1, right: 8`), and removing the
+session cache (a fresh `connect_h3` per request) fails the connection
+assertion (`left: 9, right: 1` — the plan plus eight ranges). With the change
+restored the test passes. `cargo test -p avm-cas` **95 passed, 0 failed, 5
+ignored** (was 94); `cargo clippy -p avm-cas --all-targets --no-deps --
+-D warnings` clean.
+
+**The v1 wire front: `LegacyServer`, on the same proxy
+(`--legacy-listen`).** The transport above moves bytes for code that calls
+`RemoteTransport` in process; a client *binary* from before the pack protocol
+still speaks the v1 REST protocol over the network, so `LegacyServer` answers
+that protocol from the *same* `RegionalProxy`. It listens on **HTTP/1.1**
+because that is what `Remote` and every older client speak (`reqwest` without
+prior knowledge), so the workspace gained `hyper`/`hyper-util`/`http-body-util`
+— all three were already in the lock as reqwest's own dependencies, no new
+transitive graph.
+
+The two directions are the ones the acceptance row names:
+
+* **Read-through.** `GET /chunks/<hex>` plans against the origin and reads the
+  range through the regions, exactly as a `http2:` client of `RegionalServer`
+  does, so the first pull fills the owner and the next one is a region hit.
+  `HEAD`/`POST /chunks/missing` answer from `lookup` (plus the spool, below);
+  manifests and derivations are the origin's, since regions cache pack bytes
+  only.
+* **Write-through.** `PUT /chunks/<hex>` decodes a `Content-Encoding: zstd`
+  body the way the v1 client sends it (raw bodies are legal too) and refuses a
+  body that does not hash to its id with `409` before anything is stored. The
+  chunk is then **spooled**: the v1 protocol has no batch write, and one pack
+  per chunk would make every small chunk an object, so spooled chunks become
+  **one immutable pack** at `FLUSH_CHUNKS` (64) / `FLUSH_BYTES` (8 MiB) or —
+  the load-bearing one — *before a manifest PUT is accepted*, which is the
+  point at which a v1 push is complete. A manifest therefore can only land
+  naming chunks the origin holds. A failed flush puts the chunks back in the
+  spool (the `201`s already sent describe bytes the front owes, so a retried
+  push must find them spooled, not acknowledged twice), a repeated PUT of a
+  chunk already in a pack is a `201` no-op, and `POST /chunks/missing` counts
+  the spool so a second push travels nothing. The window this leaves: a push
+  that stops before its manifest can leave spooled chunks behind, and a
+  restart drops them — the client's missing-only retry then re-sends them.
+
+`avm-pkg serve` grew `--legacy-listen HOST:PORT`, so one process fronts both
+protocols: plan/range over h2c on `--listen`, the v1 REST protocol on
+HTTP/1.1 on `--legacy-listen`, both over the same ring and origin.
+
+Measured 2026-11-28: `cargo test -p avm-cas` **98 passed, 0 failed, 5 ignored**
+(was 95; three tests in `tests/pack_v1.rs` driven by the real `Remote` v1
+client over plain HTTP/1.1, against three `fs:` regions and an `fs:` origin).
+A three-chunk cell pushed through the front is spooled (the origin still holds
+no pack) and can be **pulled from the spool** before it is flushed; pushing
+the manifest flushes it into **exactly one** `.pack`; a fresh store then pulls
+all three chunks through the ring with `(hits, misses, fills) == (2, 1, 1)`
+(one miss filled the owner, the next two were region hits) and only the ring's
+owner region holds the pack; `pull_manifest`, `derivation_manifest` and
+`lookup_derivations` all answer from the origin. A chunk body that does not
+hash to its id is `409` and is not stored, and an unknown v1 route is `404`
+rather than a silent success. `cargo clippy -p avm-cas --all-targets
+--no-deps -- -D warnings` clean. As a CLI smoke (not committed): `avm-pkg
+push --remote http://127.0.0.1:…` of a 200,000-byte, five-chunk cell wrote
+**one** pack to the origin and left both regions cold; `avm-pkg pull --remote
+http://…` into an empty store fetched all five and reproduced the file
+byte-for-byte, leaving the pack in exactly the region the ring names.
+
+**TLS terminates in the listener (`RegionalServer::bind_tls`).** The h2c front
+from before left an `https://` client to whatever reverse proxy happened to sit
+in front of the daemon; `avm-pkg serve --tls-cert PEM --tls-key PEM` now does
+the termination itself, so an `https://` client reaches the ring with nothing
+in the way. TLS is the *transport*, not a second front: `bind_tls` sets the
+rustls configuration on the same `RegionalServer`, the accept loop wraps each
+socket in a `tokio_rustls` acceptor and hands the resulting stream to the same
+`h2::server::handshake`, and the route table, `ObjectLocks`, ring lookups and
+range answers are unchanged — the connection function became generic over
+`AsyncRead + AsyncWrite` and nothing else moved. ALPN offers **`h2` only**:
+the pack routes have only ever been served over HTTP/2, and a front that also
+negotiated HTTP/1.1 would hand the pack protocol to a client that cannot read
+it. The pair is read (PEM chain, PEM private key) at bind time, so a missing or
+mismatched file is refused before a port is reported as ready, and the CLI
+refuses half a pair rather than starting on cleartext. `serve` reports the
+scheme it bound (`https://…`) from `RegionalServer::scheme()`.
+
+**`avm-pkg serve` logs every request and answers a `/stats` scrape.** The ring
+already counted `ProxyStats` (`hits`/`fallbacks`/`misses`/`fills`/
+`fill_failures`, and `hit_rate()`), but nothing read them while serving, and no
+listener counted connections — so "is this front doing its job" needed a
+profiler. Both listeners now share a `ServerStats`
+(`RegionalServer::stats()`, `LegacyServer::stats()`): accepted connections and
+open ones, two relaxed atomic counters behind a guard that decrements on drop,
+so a client whose TLS handshake fails is counted as taken and a closed
+connection is not left open. Each request is one stderr line — `avm serve:
+<peer> <METHOD> /<path> <status> <bytes>B <ms>ms` from the h2 front, `avm v1:
+…` from the v1 front — because a fetch front's traffic is what an operator
+looks at per request, not as a summary printed later. `GET /stats` answers the
+same numbers as JSON (`hits`, `fallbacks`, `misses`, `fills`, `fill_failures`,
+`lookups`, `hit_rate`, `pack_connections`, `pack_open`, `v1_connections`,
+`v1_open`): `hit_rate` is a fraction (or `null` before the first lookup) and
+the v1 pair is `null` when that front is not running. `RegionalServer::
+watch_v1()` shares the v1 counters, so one scrape of the pack listener covers
+both protocols. The route speaks the listener's transport — h2c, or h2 behind
+TLS — which is the only protocol this front serves.
+
+**A full pull goes through the front.** `GET /manifests/<hex>` answers the
+origin's manifest bytes: a manifest is identity-addressed metadata, not a pack
+or cover, so `put_object` refuses it and a ring lookup could only miss — the
+read goes to the origin deliberately, and no region gains a manifest. The
+front also maps the wire's extensionless object names onto the repository's
+stored form: a client's whole-object read asks `GET /packs/<hex>` (and
+`covers/<hex>`), while the repository holds `packs/<hex>.pack`
+(`covers/<hex>.cover`), so `read_object` derives the stored path; plans
+already name that stored form and both are answered. Without that mapping a
+whole-pack GET was a `404` even though the range path worked, and without the
+manifest route `avm-pkg pull --packs` reached the front, planned, and then
+could not fetch the manifest. `a_full_pull_is_answered_through_the_served_ring`
+now drives `cmd_pull` over `http2://` against a real `RegionalServer` and
+asserts three chunks and one pack, with every chunk in the store.
+
+**Both fronts can be closed with a bearer token.** `RegionalServer::
+require_token` and `LegacyServer::require_token` set one credential (CLI:
+`serve --token` or `AVM_FRONT_TOKEN`), and a request that does not carry
+exactly `Authorization: Bearer <token>` — an absent header, a wrong token, or
+another scheme — is answered `401` with `WWW-Authenticate: Bearer` before any
+route runs, `GET /stats` included. So a scraper needs the credential too, and
+no ring work (no plan, no region read, no fill) happens for an unauthorized
+request. The same setting closes both fronts, so `--legacy-listen` cannot stay
+open beside a closed pack listener; the whole header value is compared, so a
+URL or query credential is not a substitute, and the token is never echoed in
+the refusal or the log. Without `--token` the front is exactly what it was —
+open, which is what the existing tests and the demo use — and the startup line
+says which mode it is in (`auth: bearer token required` / `auth: open`).
+
+Measured 2026-11-29: `cargo test -p avm-cas -p avm-cli` **135 passed
+(102 + 33), 5 ignored**, 0 failed. `pack_serve.rs` gained
+`an_https_client_reaches_the_ring_through_the_tls_front`: a real rcgen
+self-signed certificate for `127.0.0.1`, served by `bind_tls`, and a real
+`https://` `PackRepo` — one plan, two ranges read through the ring with
+`(hits, misses, fills) == (1, 1, 1)`, then `(3, 1, 1)` after the origin's packs
+are parked (so the bytes are the ring's, not a pass-through). Three claims
+carry it: a client that does **not** trust the certificate never gets a plan
+(the CA file is load-bearing), the same port refuses an `http2://` client
+without any HTTP status (a cleartext client meets the handshake, not the
+routes), and making the ALPN list `http/1.1` fails the test at the trusted
+client's first request — so `h2` is measured rather than assumed. CLI smoke
+(not committed): `serve --tls-cert cert.pem --tls-key key.pem` printed
+`serving packs on https://127.0.0.1:18443`; `openssl s_client -alpn h2
+-CAfile ca.pem -verify_return_error` reported `Verification: OK`, `ALPN
+protocol: h2`; an `http2://` pull against that port failed as a transport
+error, and an `https://localhost` pull passed TLS and reached routing. The stats route is measured by
+`the_stats_route_answers_the_ring_and_connection_counters`: after one plan and
+its two ranges, `GET /stats` answered `hits: 1, misses: 1, fills: 1,
+lookups: 2, hit_rate: 0.5, pack_connections: 1, v1_connections: null` — the
+second range was a region hit, and the scrape rode the client's one h2
+connection rather than opening a second. The request log is the same run's
+stderr: one line per request, e.g. `avm serve: <peer> GET /manifests/<hex> 200
+135B 0ms`, then `POST /packs/lookup 200 91B 0ms` and `GET /packs/<hex> 200 …`
+— the manifest, lookup and pack a full pull asks for in order. Authentication
+is measured on both fronts:
+`a_front_with_a_token_refuses_a_request_that_does_not_carry_it` gets `401` for
+the scrape and for a plan with no header and with a wrong token, then a plan,
+its bytes and the scrape with the right one (`hits: 0, misses: 1, fills: 1`),
+and `a_v1_front_with_a_token_refuses_a_request_that_does_not_carry_it` checks a
+raw `GET /chunks/<hex>` is `401` with `WWW-Authenticate: Bearer`, then drives
+the real `Remote` client with the token through a push and a pull. CLI smoke
+(not committed): `serve --token s3cr3t` printed `auth: bearer token required`;
+`curl --http2-prior-knowledge /stats` was `401` with `www-authenticate: Bearer`,
+`Bearer nope` was `401`, and `Bearer s3cr3t` was `200` with the counters
+(`hit_rate: null`, no lookup yet), each logged as one `avm serve:` line.
+
+Nothing in 8.3 is left open in these listeners: the planner, the range fetch,
+the ring and its v1 transport, TLS, per-request logging, `GET /stats`, the
+manifest route and bearer authentication are all shipped above. What remains
+is outside them: `avm-uploadd`'s staging seam is in `../graft`, not here, and a
+shared bearer token is one secret for the whole front rather than per-client
+authorization, so an exposed front still wants a network boundary (and a
+secret with real rotation) in front of it. Nothing here reports those as
+delivered.
+
+**The adapter has a shipped caller: `avm-pkg push|pull --legacy`.** A trait
+implementation nobody calls is a seam with no evidence it fits, so the flag
+drives the same two commands through `LegacyAdapter` instead of the pack-native
+path. It is accepted only over a **pack** locator (`fs:`, `http2:`, `h2c:`,
+`quic:`, `h3:`, `https+quic:`, or `--packs`); a plain `http(s)` URL — which is
+the Sprint 5/6 chunk REST cache, not a pack repository — is refused with a
+message naming the pack locators rather than silently ignored, since running
+the v1 transport against the v1 protocol would prove nothing. `push --legacy`
+calls `push_chunks` and `push_manifest` on the adapter: the write is the same
+one immutable L0 pack the pack path writes, so the report keeps its keys and
+adds `via: legacy-adapter`; the adapter's inherent
+`push_chunks_reporting` returns the pack id alongside the count, so `--legacy`
+reports `pack` too instead of leaving it null. `--legacy` writes an **unsigned**
+pack (the v1 transport has no signing step), so `--legacy --pack-key` is
+refused rather than quietly dropping the key. `pull --legacy` calls
+`fetch_manifest` (the adapter verifies the manifest against the id it was
+asked for), then decides trust *before* a byte is fetched, then `pull_chunks`
+— planned ranges, missing chunks only — and persists the manifest last, the
+same fail-closed order as the pack path. Its report says `packs_fetched: null`
+because no whole pack is downloaded for a few wanted chunks; the bytes come
+from the ranges the plan named, which is the claim the `fs:`/`h2c:` counters in
+`pack_legacy.rs`/`pack_v1.rs` measure from the server side.
+
+Measured 2026-11-29: `cargo test -p avm-cli` **31 passed** (was 29).
+`legacy_flag_runs_the_v1_transport_over_a_pack_repository` puts a 300 KB cell,
+pushes it with `--legacy` (one `.pack` in the repository, `pack` non-null), and
+pushes again (`chunks_sent: 0` — the adapter asks before it reads); a fresh
+store then pulls with `--legacy` and reproduces the file byte-for-byte, and a
+second pull from the same store fetches nothing. The same test's
+`via: legacy-adapter` assertions are what fail if the branch ever falls through
+to the pack-native path.
+`legacy_flag_refuses_a_chunk_cache_url_and_pack_signing` pins the two refusals
+above. `cargo test -p avm-cas -p avm-cli` **129 passed (98 + 31), 5 ignored**
+across the suites; `cargo clippy -p avm-cas --all-targets --no-deps -- -D warnings`
+clean (`avm-cli`'s pre-existing lints are unchanged by this: the two files carry
+the same six test-lane lints before and after).
+
+## §9.7 Sprint 9.1 record — started 2026-11-29
+
+**aarch64 cells link: the one relocation they carry is measured, not
+imputed.** Cranelift's capture backend was host-only (`CaptureModule::new`
+takes `cranelift_native`), so no aarch64 cell could be produced and the linker
+could not be written against real kind names. `CaptureModule::for_target`
+builds the same backend for an explicit triple (`isa::lookup`, behind the
+`cranelift-codegen` `arm64` feature) and `cps2cell` takes an optional third
+argument for it. Capturing the CPS call fixture for
+`aarch64-unknown-linux-gnu` measures **`Arm64Call`**, addend **0**, at the `BL`
+site — that literal is what the cell's K region carries, and it is what the
+linker now applies (`arm64_call_is_a_bl_with_a_word_offset`): imm26 =
+(S + A − P)/4 with the `0x94` opcode preserved, the trailing `ret` untouched, a
+negative offset kept signed, and a target outside ±128 MiB refused rather than
+truncated (a veneer is not in the cell format).
+`aarch64_capture_emits_the_call_reloc_the_linker_applies` pins the producer
+side — the kind string and the `0x94` opcode in the captured bytes — with no
+aarch64 hardware involved.
+
+The header's `arch` is now load-bearing in the linker, not merely parsed. A
+kind belongs to one instruction set (`Abs4`/`Abs8` are neutral), so an x86 rule
+in an `aarch64` cell or `Arm64Call` in an `x86_64` cell is refused with both
+names in the message; patching bytes a rule does not describe would be a
+mis-link that only surfaces at run time. An unknown kind is still a hard error,
+so an aarch64 form this coverage does not know fails loudly instead of linking.
+
+Measured 2026-11-29: `cargo test -p avm-exec` **20 passed**, `cargo test
+--test cell_capture` (bridge) **4 passed**, both 0 failed; `cargo clippy -p
+avm-exec --all-targets --no-deps -- -D warnings` clean. CLI smoke (not
+committed): `cps2cell in.cps out.avce aarch64-unknown-linux-gnu` printed `arch
+aarch64` and wrote an AVCE whose arch field is `aarch64`, with 8 text bytes
+against the host's 14 for the same CPS — real cross codegen, not a relabelled
+host cell.
+
+Still open in 9.1, and why: the other two parts are untouched. `pivot_root`
+plus read-only input bind mounts need in-namespace mount surgery through
+`unshare(1)` (the runner keeps its zero-`unsafe` policy), and the mount
+namespace is still "host tree visible, scrubbed env + staged cwd"; a host that
+blocks userns degrades to capability gating and says so. The `cell.json`/memfd
+handoff is likewise unchanged — the builder still stages hex JSON. Nothing
+here reports those as delivered, and no aarch64 cell *runs* on this host:
+linking is measured on bytes, execution is not. The bridge change also means
+the release `.so` must be rebuilt (`make bridge`) before the OCaml `austral`
+binary picks up the new emission path.
+
+## §9.8 Task 9.1 continued — memfd handoff and `pivot_root` isolation (2026-11-29)
+
+**The image is a descriptor, not a staged file.** `run_image` renders the
+linked image, writes it to an anonymous `memfd` (`rustix::fs::memfd_create`,
+no `CLOEXEC`, so the child inherits it) and spawns the executor with
+`--image /dev/fd/<n>`; the loader keeps the descriptor open until the child
+exits, then drops it. There is no `cell.json` in the staging directory and no
+copy that outlives the run: the two tests that drive a real child now assert
+`--image /dev/fd/` **and** that a `cell.json` probe in the child's cwd finds
+nothing, so the absence is measured rather than assumed. The format is
+unchanged — `render_image` still emits the same JSON — so the executor
+contract (`exec-image.rs`, `examples/nix-pkg`) is untouched; only its
+transport changed.
+
+**A probed pivot tier makes the root hermetic.** `Isolation` gained
+`pivot_root`, probed by performing the same operations the runner will: the
+full namespace tier, `/nix/store`, a util-linux `umount` in the store, a
+tmpfs root, a fresh `/proc`, `pivot_root` and the old root detached. It is
+`false` unless all of that works, and the probe itself was the bug that made
+the tier read false at first: pivoting into a bare tmpfs left the store
+`umount` unreachable, so the probe now binds `/nix/store` exactly as the
+prelude does. `Runner::hermetic(true)` is opt-in and can only turn on when
+the probe holds; `run_image` opts in, and so does a build that declares a
+host toolchain (§9.13).
+
+The prelude (`HERMETIC_PRELUDE`) is one `sh` script: a tmpfs root, `/nix/store`
+read-only, the staging directory mounted at its own path, the program and
+(for a `#!` script) its interpreter resolved to its store path, `/proc` and a
+`/dev/fd` symlink, then `pivot_root("$root", "$root/oldroot")`, the old root
+detached, `cd` to the staging path and `exec`. `/usr`, `/etc`, `/home` and the
+host's `/tmp` are simply not in that root. Only the bound interpreter may
+live under `/bin`, which is what lets the same `#!/bin/sh` fixtures run in
+both modes.
+
+Measured 2026-11-29: `cargo test -p avm-exec` **21 passed**, `cargo test -p
+avm-cli` **33 passed**, both 0 failed; `cargo clippy -p avm-exec --all-targets
+--no-deps -- -D warnings` and `cargo fmt --check` clean. The new
+`a_hermetic_child_sees_no_host_tree` asserts `/usr=[/usr/*]`, `/etc=[/etc/*]`
+and `/home=[/home/*]` (absent), `bin=[/bin/sh]`, `store=yes`, the staged input
+readable from the cwd, and a marker file in the host's `/tmp` **absent** —
+while the staging directory (which lives under `/tmp`) is mounted by its own
+path. On a host without the tier it records the degradation instead of
+asserting. `examples/nix-pkg/run.sh` ran end to end: **13 cells executed**
+through `avm-pkg load --exec` (gate, relocation, memfd handoff, pivot, call),
+so the descriptor path is exercised by the real executor binary, not only by
+shell fixtures.
+
+**`make lint` is green again.** The four pre-existing clippy findings in
+`safestos/cranelift/src/capstd_mod.rs` (`err().expect(..)` twice, a `&PathBuf`
+argument, a `let _ =` on a unit value) are fixed for their own sake —
+`map(|_| ()).expect_err(..)`, `&Path`, a plain call — and the three files whose
+formatting had drifted (`capstd_mod.rs`, `module.rs`, `tests/capstd_tests.rs`)
+are formatted. `cargo clippy --all-targets -- -D warnings` and `cargo fmt
+--check` both pass for the bridge.
+
+Still open, and why: the hermetic root exposes all of `/nix/store` read-only,
+not a per-cell closure — it is the runtime the executor needs, and computing a
+minimal closure is a different problem. A build reaches the pivot tier only
+when the caller opts in (`--hermetic`) *and* names the toolchain it needs
+(§9.13); without that it keeps the non-pivot runner and sees the host tree.
+The probe leaves one throwaway temp directory per process (the tools that
+could remove it are inside the root being detached). And `aarch64` linking is
+still byte-level: nothing aarch64 executes on this host.
+
+## §9.9 Task 9.2 — helper-folded recipes (2026-11-29)
+
+**Folding the helper needs two passes, not one.** `DerivAst` could be taught
+to fold `Stdenv.stdenv(...)`, but a real compile never reached it: the typed
+constant-expression validator (`TypingPass.is_constant`) rejects every
+`TFuncall`, so the module failed with `The expression is not a valid constant
+expression` before the exporter ran. The fix is a single shared predicate,
+`PkgHelper.is_pure` (module `Stdenv`, name `stdenv`), used by both: the
+validator accepts a call only when the predicate holds **and** every argument
+is itself constant, and the exporter folds exactly that call. A second helper
+cannot be admitted by one and refused by the other, and any other call is
+still a hard error naming it.
+
+The fold decodes the helper's five positional arguments (`name`, `version`,
+`sources`, `deps`, `env`) into the same `derivation` a literal record builds,
+with `builder_symbol = "stdenv.build"` — the value `avm-eval` keys the
+standard build on, and the reason the stdlib helper and this fold must change
+together. Arity is checked, so a short call is a compilation error rather than
+a partially built recipe. `stdlib/pkg/Bootstrap.aum` keeps its literal records
+(the Rust text reader pins each field), and its docstring no longer says the
+call is impossible.
+
+Measured 2026-11-29: `dune runtest --force` **333 tests in 34 suites**, all
+passing; `test/DerivAstTest.exe` **15 tests** (three new: the fold equals the
+literal plan, a four-argument call is rejected, an unknown helper is
+rejected). A real compile of a module whose constant is
+`stdenv(name => "folded", version => "1.0", sources => Cons("aa11", Nil()), deps => Nil(), env => Cons(Pair("CFLAGS", "-O2"), Nil()))`
+— after `Derivation` and `Stdenv`, with `--pkg-totality=true
+--emit-derivations=plan.json` — exported exactly
+`{"name":"folded","version":"1.0","builder_symbol":"stdenv.build",
+"dependencies":[],"sources":["aa11"],"env_vars":[["CFLAGS","-O2"]],
+"totality":"proven"}`, so the relaxation is exercised through the type
+checker, the totality pass and the exporter, not only on hand-built AST.
+
+Still open in 9.2: the four-stage `tcc` → `musl` → `busybox` → `hello` build
+*inside the hermetic runner*. On the host it now runs end to end; §9.12
+records that measurement and what the pivot root would still need.
+
+## §9.12 Task 9.2 — the four-stage bootstrap build, measured (2026-11-29)
+
+**The chain now completes on the host; it still does not run inside the
+hermetic runner.** Measured 2026-11-30: stage 1 builds and runs tcc, stage 2
+builds musl with a hybrid compiler, and stages 3 and 4 build and run
+statically linked busybox and hello. Two findings changed the shape:
+
+1. **The executor now exists.** `avm-exec::builder` implements
+   `builder_symbol = "stdenv.build"` — fetch each source by content address,
+   unpack it, run the stage script with `$out`, and content-address the output
+   tree — and `avm-pkg build-derivation` drives it (§9.13). It cannot yet run
+   *this* bootstrap because the stages need a host toolchain, and the build
+   path is the non-pivot runner: the hermetic-root question below is
+   unchanged.
+2. **The sysroot exists and the tcc stage links.**
+   `scripts/pkg-bootstrap-sysroot` builds `musl-1.2.5` with the host `cc`
+   (15.3.0) into `target/pkg-sources/sysroot`: `crt1.o`, `crti.o`, `crtn.o`,
+   `libc.a`, the headers and a working `musl-gcc`. It checks itself by linking
+   and running a static program, so a directory is not reported as a sysroot
+   unless it works. The probe configures tcc with `--config-musl` (bcheck is
+   glibc-only and does not compile against musl headers) plus
+   `--sysincludepaths`, `--libpaths` and `--crtprefix`, and stage 1 now reports
+   `[ok] built tcc against the sysroot` and `[ok] tcc links a static program`.
+   The linked program *runs*, and the journal entry for why it did not before
+   is worth keeping because it was first read as a TLS failure: it exited 139
+   at a PLT stub, before `__init_tp` ran. The cause was tcc's static link, not
+   its missing `PT_TLS` segment: in `--config-musl` builds
+   `final_sections_reloc` skips `.got` relocation and `tcc_output_elf` only
+   calls `relocate_plt` when it emits a `.dynamic` section, so every PLT
+   slot stayed zero and the unadjusted rip-relative jump left the stub
+   pointing into the code it follows. `scripts/pkg-stages/tcc-static-plt.patch`
+   (two hunks, applied by the probe before `configure`) restores both, after
+   which a static program runs — including one calling `printf` and reading
+   `errno`, which go through the thread pointer — and `readelf -l` still shows
+   **no** `PT_TLS` segment and no interpreter. The missing TLS segment is not
+   a blocker for a static musl program; musl's `static_init_tls` falls back to
+   `builtin_tls` and installs the thread pointer with `arch_prctl`.
+   Stage 2 no longer stops: see the next point.
+2. **Stage 2 builds musl with an explicit hybrid compiler.** musl's
+   `configure` still needs its target named (`$CC -nostdlib -shared` crashes
+   tcc), so the probe wraps tcc in a policy compiler: `.s`/`.S` are tried
+   with tcc first and only the SSE/`.intel_syntax` files go to the host
+   assembler, anything tcc rejects is retried with the host `cc`, and
+   everything else goes to tcc (the varargs units joined tcc when the
+   `va_list` shim widened in §9.14). `src/complex` is removed rather than
+   compiled by either compiler. Source
+   adaptations widen what compiles: `[static N]` array parameters lose the
+   keyword, the `va_list` shim names tcc's x86_64 syscall type and helpers,
+   the syscall wrappers name their pinned registers `%r10`/`%r8`/`%r9` under
+   `__TINYC__`, and the 16 x86_64 `src/math` overrides are removed so musl
+   builds their portable C counterparts. The measured split is printed, so
+   "musl built by tcc" is never claimed for work tcc did not do: **1279
+   objects by tcc, 3 by the host cc** (§9.14 has the buckets). The resulting
+   `musl-gcc` links and runs a static program, which is what stage 2 reports.
+3. **Stages 3 and 4 build and run.** Both are linked `-static` (musl's
+   `musl-gcc` specs are `-nostdlib`, so otherwise `ld` would resolve against
+   host glibc), busybox is built with `LDLIBS=-lc` and the discovered kernel
+   headers on `-I`, and its `tc` applet is disabled because the available
+   kernel headers no longer carry the CBQ UAPI. busybox runs, and hello
+   prints `Hello, world!`; `readelf -l` shows no interpreter.
+
+What it takes, concretely (updated 2026-11-30):
+
+- ~~a sysroot with `crt1.o`, `crti.o`, `crtn.o`, `libc.a` and headers~~ —
+  `scripts/pkg-bootstrap-sysroot`, measured above;
+- ~~a builder that turns a derivation into commands~~ — `avm-exec::builder` and
+  `avm-pkg build-derivation` (§9.13);
+- ~~a way for the hermetic root to run that *host* toolchain~~ —
+  `Runner::run_in_with` binds the work tree, sysroot and tool directories into
+  the pivot root, and `avm-pkg build-derivation --hermetic --sysroot DIR
+  --tool-path DIR` is measured compiling a C program there (§9.13);
+- ~~`busybox`'s stage needs a `sh` and `tar` inside the root — the thing the
+  stage itself produces~~ — decided and measured in §9.14: **stage 3's
+  busybox supplies both to stage 4**, while stages 1–3 and every unpack of a
+  stage's own source use the declared host closure (a stage cannot unpack
+  itself with a tool it has not built yet);
+- ~~a tcc whose static link binds its PLT/GOT~~ — `scripts/pkg-stages/tcc-static-plt.patch`,
+  measured above (and no `PT_TLS` segment is needed);
+- ~~a compiler that can assemble musl's SSE `.s` files and parse the rest of
+  its C~~ — the hybrid policy compiler described above, now at 1279 tcc /
+  3 host objects; the remaining host units are three SSE assembly files, the
+  x86_64 math overrides build from musl's portable C sources, the varargs
+  units compile through the shim, and `_Complex` leaves the library (§9.14);
+
+The probe is reproducible (`scripts/pkg-bootstrap-probe [--work DIR]
+[--sysroot DIR]`), and a relative `--work` *and* a relative `--sysroot` are
+both resolved to absolute paths before any stage `cd`s into the tree, so the
+paths musl's configure and `make install` record point at the work root and
+the sysroot is not re-resolved relative to a stage's source directory. It attempts every stage in order, reports each as
+`[ok]`/`[gap]` with the first error, exits 2 when the sources, host tools or
+the sysroot are missing and 1 when any stage stopped, and is deliberately
+**not** wired into `verify-invariants`: it needs host toolchain tools and the
+cached tarballs, and its non-zero exit is today's expected finding, not a test
+failure. Its measurements above are from a run on 2026-11-30 (third
+measurement; the first recorded no sysroot and no executor, the second a
+static link that did not run and a stage 2 that stopped at `stmxcsr`).
+
+## §9.13 Task 9.2 — the `stdenv.build` executor (2026-11-29)
+
+`avm-exec::builder` is the thing `builder_symbol` names. A build is four
+steps, each one visible to the caller:
+
+1. **fetch** every source through a `BuildStore` — `ChunkStore` reads a root
+   manifest and reassembles its payload by content address;
+2. **unpack** it into a fresh tree: `tar -xf` for an archive (plain, gzip,
+   bzip2 or xz, detected by magic), a plain file under a digest-derived name
+   otherwise; the unpack runs through the Cedar-gated runner too;
+3. **run** the stage script with `sh -c`, cwd the unpacked tree, `$out`
+   naming a fresh output directory, and the derivation's `env_vars` exported;
+4. **content-address the output**: the tree is packed into a *canonical*
+   ustar archive — entries sorted by path, mtime/uid/gid zeroed, modes
+   reduced to 0644/0755 — and that archive is hashed with BLAKE3 (the
+   `tree_digest`) and, for a successful stage, stored as a new manifest (the
+   `stored_digest`, retrievable with `avm-pkg get`). Canonical form is what
+   makes the address meaningful: two builds of the same bytes at different
+   times are the same digest. A failed script still reports its exit status,
+   stdout/stderr, files and a (partial) tree digest, but its output is **not**
+   stored as the derivation's result.
+
+The executor borrows a `Runner`, so the build goes through the same capability
+gate as every other spawn; `Runner::run_in` is the new entry point for a
+caller-owned working directory (the existing `run` stages files into a
+throwaway cwd, which would hide the tree).
+
+**A hermetic build binds its toolchain (2026-11-30).** `Runner::run_in_with`
+takes extra `(source, target)` binds; on the pivot tier it binds the caller's
+`cwd` at its own path read-write (so `$out` and the sources are reachable),
+the program, and every extra path. `Builder::with_host_toolchain`
+(`HostToolchain { sysroot, path }`) supplies those: the work tree, the sysroot
+and each tool directory, with the tool directories becoming the child's
+`PATH`. Two details are load-bearing and were found by running it:
+
+- the prelude itself needs the host's `PATH` for `mount`, `umount` and
+  `mkdir`, so a toolchain `PATH` is carried as `AVM_HERMETIC_PATH` and applied
+  only after `pivot_root`, immediately before `exec`;
+- a bare program name (`tar`, `sh`) is resolved to its absolute path *before*
+  the child environment replaces `PATH` — std resolves the program to spawn
+  through the command's own environment, so an absolute `unshare` is what the
+  toolchain `PATH` cannot hide.
+
+The prelude also stopped `touch`ing bind targets that already exist inside an
+already-bound tree (`/nix/store` is mounted first), which failed read-only.
+A tool whose closure lives in `/nix/store` needs no extra bind: the pivot root
+already carries the store.
+
+Measured 2026-11-30: `cargo test -p avm-exec` **28 passed** (the new
+`a_hermetic_build_binds_its_toolchain` reads a marker through the bound
+sysroot, writes `$out`, and asserts `/usr` and `/etc` are absent; it records
+the degradation on a host without the tier), `cargo test -p avm-cli` **34
+passed**, `cargo clippy -p avm-exec --all-targets` clean. End to end,
+`avm-pkg build-derivation --hermetic --sysroot target/pkg-sources/sysroot`
+built a derivation whose script reads the sysroot and reports
+`"hermetic": true`, and with
+`--tool-path $(dirname $(command -v cc))` a script compiled and ran a C
+program **inside the pivot root** (`cc`, exit 7, `/usr` absent) and stored the
+output, so the host toolchain path is exercised by the real binary rather
+than a fixture.
+
+Measured 2026-11-29 (before the hermetic build path): `avm-exec` **27 tests**
+(six new in `builder`: unpack +
+script + address, deterministic/content-sensitive address, a failing script's
+status and stderr, a missing source, an unimplemented builder symbol, a plain
+source), `avm-cli` **34 tests** (one new end-to-end: `put` a tar source, run
+`build-derivation` against a plan, read the stored archive back, and rebuild
+to the same digest). `cargo clippy -p avm-exec --all-targets -- -D warnings`
+is clean; `avm-cli` still has two pre-existing clippy findings (`positionals`'
+needless lifetime, a `try_into` on an already-`[u8; 32]`) that this change did
+not introduce.
+
+## §9.14 Task 9.2 — the four-stage chain runs hermetically (2026-11-30)
+
+`avm-pkg build-chain <plan.json> --scripts DIR` runs the plan's derivations
+dependency-first in one hermetic session, and the four-stage bootstrap now
+completes there. It is the executor from §9.13 plus three rules:
+
+1. **A dependency edge is a content address.** Each dependent additionally
+   receives the manifest digest its dependency just stored, ahead of its own
+   `sources`, so the dependency's output tree is unpacked into the build tree
+   (`AVM_<NAME>_OUT` also names the bound output directory, because musl's
+   `musl-gcc` bakes its prefix into the generated specs: the tree is not
+   relocated into the dependent, it is bound at the path it was built with).
+   The order is `Plan::resolve`, so `--target hello` builds
+   `bootstrap_seed` → `musl` → `busybox` → `hello`.
+2. **The first dependency output with `bin/sh` and `bin/tar` becomes the
+   stage's userland.** That is the answer to which stage supplies them:
+   **stage 3 (busybox) supplies `sh` and `tar` to stage 4.** Stage 4's source
+   archive is unpacked by `bin/tar`, its script runs under `bin/sh`, and the
+   canonical busybox binary is bound at `/bin/sh` so the `#!/bin/sh` in
+   `configure`, `Makefile` recipes and `install.sh` all reach it. Stages 1–3
+   bind the host `/bin/sh`; every stage's *own* archive is unpacked by the
+   executor's host `tar`, since a stage cannot use a tool it has not built.
+   `stdlib/pkg/Bootstrap.aum` gained the `hello → busybox` edge for exactly
+   this reason, which moved `hello`'s Merkle id to `81ad6f11…9a495`.
+3. **The report names the supplier per stage** (`"sh":"host"` or
+   `"busybox"`, `"hermetic":true`) instead of leaving the decision implicit.
+   It is `{"work_root", "guest_work_root", "stages": [...]}`: the run names
+   its host and guest root once, and every stage names its own `work_root` and
+   `guest_work_root` (`/avm/work/stages/<name>` when hermetic, `null` when the
+   host degraded), so a reader can see where a build really ran rather than
+   inferring it from the digests,
+   and carries `"support_digest"` — the value the stage's `drv_hash` folded in
+   — so a `"cached": false` entry can be read against the support files it was
+   hashed with without re-running anything.
+   `build_chain_rebuilds_when_a_stage_support_file_changes` asserts the
+   reported digest is the one `stage_support_digest` computed and that it
+   changes when the helper does.
+4. **A stage already in the store is not rebuilt.** Each output manifest
+   records the derivation's input hash — builder symbol, name, version,
+   sources (a dependency's stored output is one), environment, stage script,
+   the stage-support files that script can call (every file in `--scripts`
+   that is not a `<stage>.sh`) — as its `drv_hash`; the build directory is
+   **not** an input. `build-chain` asks
+   `BuildStore::find_output` before running the script and, on a hit,
+   materializes the stored archive and reports `"cached": true`. A hermetic
+   run normalizes a dependency's `AVM_<NAME>_OUT` to the guest work root
+   before the environment enters the hash, so the same inputs at any `--work`
+   root are one derivation: the second root hydrates the first root's
+   manifest, and a rebuild (after a genuine input change) has the same
+   `tree_digest`. Stages build in a stable `--work`-relative directory rather
+   than a fresh tempdir, and a cached tree is hydrated at that same path.
+   Editing a stage script, changing `--env`, re-ingesting a source or adding a
+   support file changes the hash and rebuilds.
+   The support files are in it because the script text is not the stage's
+   whole input: stage 2 runs `complex-census`, `libm-conformance` and
+   `va-abi-test`, copies `tcc-va.h` and applies `tcc-static-plt.patch`, so a
+   stricter check must not leave a cached `success` standing for a build it
+   never ran on. Editing any one of them therefore invalidates every stage
+   that can reach it (`build_chain_rebuilds_when_a_stage_support_file_changes`
+   in `avm-cli`), while the stage scripts themselves stay per-stage inputs so
+   editing `busybox.sh` still leaves `musl` cached.
+
+Four hermetic-only facts were found by running it, and each is why the run is
+now green rather than a claim:
+
+- GNU tar restores the tarball's uid/gid and fails `EINVAL` as userns root,
+  so the executor extracts with `-o` (`--no-same-owner`; busybox tar spells
+  it the same way);
+- `configure`/`make` redirect to `/dev/null` (and `/dev/zero`), which a bare
+tmpfs root lacks; the prelude now binds those device nodes;
+- an absolute program path must keep the name it was invoked by: canonicalizing
+  `bin/tar` (a busybox symlink) made `argv[0]` the multiplexer and busybox
+  read `-xof` as an applet name. Absolute programs are now left as given.
+- the declared host compiler may carry a `libatomic_asneeded` stub outside its
+  search path (GCC 16 in this devshell), so the chain passes that directory
+  when it exists; GCC 15 has no such marker.
+
+Two relocatability fixes belong to the stages: `musl-gcc` must default to the
+host `gcc`, not the stage-2 policy wrapper (which lives under the stage's
+unpacked tree and is gone by stage 3), and GNU hello's release tarball must be
+kept from re-running `aclocal`/`autoheader`/`gperf` after the canonical
+archive's zero mtimes (a uniform old time before `configure`, then the
+shipped `*.h` files newer than `config.status`).
+
+One stage output was not reproducible, which only showed once the hash above
+forced a rebuild and the old cell could be compared with the new one: busybox
+prints the wall clock kconfig writes into `include/autoconf.h`
+(`BusyBox v1.36.1 (2026-11-30 12:24:09 UTC)`), so two builds of identical
+inputs had different `tree_digest`s and a re-published cell got a new address
+every time. Its own `KCONFIG_NOTIMESTAMP` switch leaves the timestamp out, so
+the banner is `BusyBox v1.36.1` and two builds at different `--work` roots
+produce the same `tree_digest`. The *manifest* digest (`stored_digest`) still
+changes whenever `drv_hash` does, because a stored output records the hash
+that produced it — that is the lookup key, not the output's address.
+
+That second root is also where a relative `--work` failed: `--work
+target/avm-build-chain-b` reached `mount` as `<tmpdir>target/avm-build-chain-b`
+inside the pivot root ("special device … does not exist"), the same class of
+bug the probe had. `build-chain` and `build-derivation` now pass the root
+through `absolute_work`, which creates and canonicalizes it before it names a
+directory or enters the hash, so the caller's spelling cannot change a
+stage's identity.
+
+Measured 2026-11-30, `scripts/pkg-bootstrap-chain` under
+`nix develop "git+file://$PWD#ocaml"` (all four stages `status: success`,
+`"hermetic": true`; the run shown rebuilt after the complex census was added
+to stage 2 — the removal, the census line and the record in the output tree
+are all in the stored cell, which is why musl's file count went 234 → 235).
+`avm-cli` runs the same invalidation rule in a hermetic variant:
+`build_chain_rebuilds_only_the_changed_stage_inside_the_hermetic_root` builds
+two stages with builtins-only scripts under `--hermetic`, re-runs to hydrate
+both from the store, edits the dependent's script, and asserts the dependency
+stays cached while the edited stage rebuilds. A host without the pivot tier
+records the degradation instead of asserting it away. `cargo test -p avm-cli`
+**38 passed** (2026-11-30; the new one is
+`build_chain_rebuilds_when_a_stage_support_file_changes`), and
+`cargo test -p avm-exec` **31 passed** (the new one is
+`a_hermetic_build_is_addressed_independently_of_its_work_root`: two builds
+with the same inputs at two roots write `$out` and `$PWD` into the tree and
+must have the same address).
+
+| stage | stored output | tree digest | sh / tar |
+|---|---|---|---|
+| `bootstrap_seed` (tcc) | `7e0c14c3…4e38ee` | `e56996e7…73894a5` | host / host |
+| `musl` | `2449b5a6…72a80c` | `58b407af…707df8` | host / host |
+| `busybox` | `6c682f2a…d49172` | `c383ab38…ebc492c2` | host / host |
+| `hello` | `feff8c14…2b154c` | `f05a2d87…694f351e` | busybox / busybox |
+
+All four tree digests are the same at every `--work` root, not just across a
+rebuild at the same one. tcc, musl and hello had named their build or
+`musl-gcc` prefix in generated files (`tcc` embeds `$out/lib/tcc`,
+`musl-gcc.specs` names `$out/include` and `$out/lib`, hello embeds
+`$out/share/locale`), so the path leaked into the tree address. A hermetic
+build now binds the whole chain work tree at a fixed guest root
+(`builder::HERMETIC_WORK_ROOT`, `/avm/work`) in addition to its host path, and
+every path the child sees under it — `$out`, `$PWD`, `HOME`/`TMPDIR`, a
+dependency's `AVM_<NAME>_OUT`, the toolchain `PATH`, and the `tar` arguments
+`unpack`/`materialize` pass — is expressed at that root. The generated files
+therefore name `/avm/work/...` at any caller path, and no host work path
+appears in an output (checked with `grep -r` over the text files and
+`strings` on the binaries). The derivation key then no longer needs the
+directory either: the caller normalizes `AVM_<NAME>_OUT` to the guest root
+before hashing, so the second root is a cache hit on the first root's
+manifest rather than a rebuild, with the same `stored_digest` and
+`tree_digest`.
+
+Measured 2026-11-30 at `--work target/avm-build-chain-e` and again at
+`target/avm-build-chain-f`: the first root builds all four
+(`cached: false`), the second hydrates all four (`cached: true`) and reports
+the same `stored_digest` and `tree_digest` for each, which is the table below.
+A re-run at either root is also all-cached. Both columns are therefore
+properties of the inputs, not of `--work`. Measured again with the store
+emptied: the first root built all four is genuinely a build (`cached: false`,
+no manifest to reuse), and the second root hydrated all four from it with the
+same digests, so the cached:false branch is exercised, not assumed.
+
+`.github/workflows/pkg-chain.yml` runs this chain weekly (and on changes to
+its own machinery): it builds the bridge and `avm-pkg`, verifies the four
+tarballs' full sha256 digests, builds the sysroot, emits `plan.json`, and runs
+the chain at **two** work roots. The first must build (`cached: false`), the
+second must hydrate (`cached: true`) with the same `stored_digest` and
+`tree_digest` — the paragraph above as a check, not a prose claim — and every
+`tree_digest` and `stored_digest` must equal the value pinned from the table
+below, so a stage whose output bytes move is a failure rather than a new key. Both
+reports must be four `status: success` entries with `"hermetic": true`; the
+runner degrades to host paths instead of failing when a host denies user
+namespaces, so the report, not the exit status, is the evidence. Each report's
+run half must name the root pair (`guest_work_root` is `/avm/work`, the host
+`work_root` ends in the `work-a`/`work-b` the step passed, and the two runs'
+host roots differ), and each stage's `guest_work_root` must be
+`/avm/work/stages/<name>` with a host `work_root` that is that stage's
+directory. Both logs and the two extracted reports are uploaded as
+`pkg-chain-report`.
+
+The assertions are `scripts/pkg-chain-report-check`, not a heredoc inside the
+workflow: the step runs it over the two logs and it writes the uploaded
+envelopes. `scripts/verify-invariants` runs its `--selftest`, which hands it a
+valid build-then-hydrate pair and then drifts that pair one field at a time
+(the run-level host and guest roots, and a stage's host and guest roots) and
+requires each refusal, so the work-root checks cannot pass by being unable to
+fail. `scripts/pkg-bootstrap-chain` itself refuses a report whose run-level
+`work_root` is not the `--work` it passed (compared after `realpath -m`), so a
+report about some other directory cannot read as this run's.
+
+Stage 2's split is counted strictly by **object**: a `-c` invocation whose
+`-o` target is under `obj/`. A link, or a configure probe that writes its
+throwaway file elsewhere, is not a unit of the library. The result is **1279
+objects by tcc, 3 by the host cc** — three SSE/`.intel_syntax` assembly
+files, with **no** varargs and **no** rejected units left; the 68 `_Complex`
+units are removed from the library instead of being compiled by anything
+(`_Complex` below), so they are not in either bucket. The removal is checked
+by `scripts/pkg-stages/complex-census`, which stage 2 and the probe both run
+against the installed archive and which writes the list into the stage's own
+output (`share/avm/narrowing.txt`), so the store cell says what the libc does
+not have: `complex math: 68 units removed, 66 declared symbols absent` and
+`units-still-in-libc.a: 0`, `symbols-defined-in-libc.a: 0`.
+`.s`/`.S` stays tcc-first: 28 of musl's 31 x86_64 assembly files assemble with
+tcc, and only `expl.s`, `fenv.s` and `sigsetjmp.s` fall back to the host
+assembler.
+
+The 40 varargs units moved to tcc with a stronger `va_list` shim. They were
+never rejected by tcc: the old policy wrapper sent any source matching
+`va_(start|arg|copy|end)` straight to the host `cc`. Measured directly, tcc
+accepts 23 of the 41 matching sources (40 counted objects; `ldso/dynlink.c`
+is not built for the static library) with the old shim but leaves
+`__builtin_va_start`/`__builtin_va_end` undefined, and the other 18 fail with
+`identifier expected` on `va_arg(ap, type)` — musl spells the operations as
+`__builtin_va_*`, which tcc 0.9.27 implements only for arm64. Its x86_64
+backend instead has `__va_start`/`__va_arg` helpers in `libtcc1.a`, driven by
+`__builtin_frame_address(0)`. The shim now suppresses musl's `stdarg.h`
+(`_STDARG_H`), declares the same SysV `__va_list_struct`, and provides those
+helpers as `static inline` functions, so every object carries its own copy
+and a libc linked later by the host compiler needs no `libtcc1.a`. All 40
+compile. The layout is checked by the committed
+`scripts/pkg-stages/va-abi-test`, which compiles
+`scripts/pkg-stages/tcc-va-test.c` twice per direction (the variadic callee,
+then the caller) and links them into one static program: an int, a `double`, a
+`long long`, a pointer, a `long double` and eight more ints, so arguments land
+in both register save areas and in the overflow area, and `va_copy` must see
+the same first argument. One side is tcc with the shim, the other is the
+stage's `musl-gcc` with the real `<stdarg.h>`; both directions report
+`va_list ABI: 2 checks, 0 failures` in stage 2 and in the probe. The end-to-end
+proof is stage 4: GNU hello prints `Hello, world!` while its `printf` path,
+including `vfprintf`, is tcc-compiled code in this libc.
+
+`scripts/pkg-stages/libm-conformance` is the value check for the math
+overrides removed above. It compiles a 26-check program with the stage's own
+`musl-gcc` (`-static`, the declared host compiler's stub directory when it has
+one) and runs it: exact values for the 16 generic functions, `fabs`/`fabsl`
+of `-0.0` keeping the sign clear, `sqrtl(2)` compared at `1e-18` so a
+`sqrtl` rounded through `double` fails, `remquol`'s quotient low bits,
+`rintl`/`llrint` half-to-even in both signs, and `rint`/`rintl` following
+`FE_UPWARD` when `fesetround` accepts it. Stage 2 runs it after its static
+smoke test and fails on a mismatch; a compiler or runner that cannot be
+reached is exit 2 and reported as a gap. The host probe mirrors the call and
+prints the same `26 checks, 0 failures` line.
+
+The 68 `_Complex` units are gone from the library, and nothing compiles them.
+They cannot move with tcc 0.9.27 (measured 2026-11-30, not assumed), and
+unlike the math overrides there is no counterpart to route them to:
+`src/complex` *is* musl's generic implementation (there is no
+`src/complex/$(uname -m)` to delete, and `include/complex.h` is the only
+declaration), and every one of the 68 sources uses the C99 type. Compiled
+directly with tcc and musl's own include flags, **0 of 68 succeed**, the first
+failing at `./include/complex.h:16: error: ';' expected (got "cacos")`; a
+vector-type stand-in was measured too and is not one: tcc's `vector_size`
+arithmetic fills only the first element (`(2,3) + (4,5)` gives `(6,0)`) and
+`v[0]` does not parse, so the operators a complex type needs are not there.
+The remedy the upstream projects use is to remove `src/complex`, which
+removes complex math from the libc (live-bootstrap does that, and musl's FAQ
+names the same fix), so stage 2 removes the directory and neither bucket
+counts it. `complex-census` then measures the result instead of describing
+it: no removed member (`cabs.o`, `__cexp.o`, …) may appear in the installed
+`libc.a`, and none of the 66 functions the shipped `include/complex.h`
+declares may be defined there — it exits 1 naming whatever came back, and on
+a host with no `nm` it says `symbols-defined-in-libc.a: … (not measured (no nm
+on this host))` rather than claiming zero. Its two counts are pinned before a
+record is written (**68** units, **66** declared symbols, musl 1.2.5): a
+truncated unit list or a changed `<complex.h>` used to read as a *wider*
+narrowing, so a mismatch now exits 1 with `pins say 68 units / 66 declared
+symbols, measured X / Y; re-measure musl and update the pins`, and the probe
+reports it as `the stage-2 complex census does not hold`. Its record in
+`$out/share/avm/narrowing.txt` lists the 68 units and the 66 names. The removal is guarded by a measurement made first: **0 of the
+1277 non-complex objects** in the built library referenced any of the 68
+symbols, and no `.c` file outside `src/complex` calls one or includes
+`complex.h` (only the headers declare them), so nothing in the libc, in
+busybox or in hello loses a symbol it needs; stage 2 re-checks the sources
+before deleting and names the file if one does, and the static smoke test
+links the result. `include/complex.h` stays, so a program that only includes
+it still builds while one that calls a complex function fails at link
+instead of being quietly wrong. This is the one place the stage is narrower
+than full musl: the stage's libc has no complex math.
+
+The last 16 host units were `src/math/x86_64`'s overrides for `fabs`,
+`fabsf`, `fabsl`, `fmodl`, `llrint`, `llrintf`, `llrintl`, `lrint`, `lrintf`,
+`lrintl`, `remainderl`, `rintl`, `sqrt`, `sqrtf`, `sqrtl` and `remquol`, whose
+inline asm needs x87 stack registers (`"t"`), SSE registers (`"x"`) or an `st`
+clobber — operand classes tcc's codegen has no instructions for. Each has a
+portable C implementation in `src/math`, and musl's Makefile drops that
+generic object only while the override exists (`REPLACED_OBJS`), so deleting
+the override compiles the generic source into the same symbol; the stage
+asserts the counterpart is present before removing anything and fails
+otherwise. They are ordinary tcc objects now, not a policy exception.
+
+Three fixes moved **55** units from the host bucket since §9.12's accounting:
+
+- the `va_list` shim now undoes tcc's `--config-musl` predefines and names
+  `__isoc_va_list` as the same array type, so stdio's `v*printf` declarations
+  and definitions agree (11 units);
+- `[static N]` array parameters are parsed after dropping the keyword (11
+  resolver units in `src/network/lookup.h` and its callers);
+- tcc honours a `register ... __asm__("rN")` pin only when the name starts
+  with `%`; musl's 5- and 6-argument syscall wrappers get `%r10`/`%r8`/`%r9`
+  under `__TINYC__`, so the header stops exhausting tcc's asm registers (33
+  units). The emitted `__syscall6` moves a4/a5/a6 into r10/r8/r9 before
+  `syscall` (checked by disassembly), and the stage's static-program smoke
+  test links and runs through it.
+
+The stronger `va_list` shim moved the other **40** host units (the wrapper no
+longer pre-empts a varargs source), which is the 111 → 71 host drop; removing
+`src/complex` is the final 71 → 3, since those units are deleted rather than
+handed to another compiler.
+
+The earlier “1222 tcc / 183 host” figure is not comparable: it also counted
+54 configure probes tcc compiled and one it rejected (configure runs through
+the same wrapper). Counted by object, that run was **1168 tcc / 182 host**, so
+the three fixes (55), the math-override removal (16) and the varargs shim (40)
+account for all 111 units: the rejected bucket went from 71 to 16, then to
+**0**.
+
+## §9.10 Task 9.2 — structurally descending self-recursion (2026-11-29)
+
+`Totality.ml` no longer rejects *every* self-call. A direct self-call is
+admitted when it is **structurally descending**: for every parameter position
+k the argument is either parameter k itself, or a `case`/`destructure`
+binding whose type is *equal* to parameter k's type (the inductive
+occurrence), and at least one position is a strict subterm. The argument
+vector then decreases componentwise in the subterm order with one strict
+decrease, and a value is a finite tree, so a chain of such calls cannot be
+infinite. Everything else keeps the old answer: mutual recursion, a method
+self-call (the dispatch slot is implicit, so an argument vector is not the
+parameter vector), and any call that passes a constructor, a call result, a
+record field, a cast, or an unchanged parameter where descent is needed.
+
+The subtlety worth recording is the shape the typed AST actually has. The
+parser rewrites `case xs of` as `let _t = xs; case _t of` (and an `if`
+condition the same way), so the scrutinee is a `TTemporary`, never the
+`TParamVar`. The checker therefore threads an environment through statements:
+`TLetTmp`/`TAssignTmp` bind a temporary to whatever its initialiser was,
+assignments (`TAssignTmp`, `TAssignVar`, `TInitialAssign`) replace that fact,
+a declaration (`TLet`, `TBorrow`, a `for` index) shadows it, and at every join
+(`if`, each `case` branch, a loop or borrow body) only facts both sides agree
+on survive. Without that last rule a branch could overwrite the subterm and
+the check would accept a growing call: the negative control below exists for
+exactly that, and it fails one test when the join is replaced by "keep the
+incoming environment". Types are compared structurally through their sexp
+form, not by printed name, so two instantiations cannot pass for each other.
+
+Measured 2026-11-29: `test/TotalityTest.ml` **20 tests** (from 10: the
+parser spill accepted, an unchanged parameter in a second position accepted,
+the same parameter rejected, a constructor argument rejected, second-position
+growth rejected, a shadowing declaration rejected, a branch reassignment
+rejected, a branch without assignment accepted, a method self-call rejected);
+the mutation control above fails exactly `branch reassignment drops the
+descent fact`; `dune runtest --force` **343 tests in 34 suites**. On a real
+module — `union IntList: Free { case Nil; case Cons(value: Bool, rest:
+IntList) }` with
+`any(xs) = case xs of Cons(value, rest) -> if value then true else any(rest)`
+— `austral compile … --pkg-totality=true --target-type=c` exits 0 and emits
+the C, while the same module with `any(xs)` in that position is rejected with
+`recursive call to `any` is not structurally descending: no argument is a
+case-bound subterm of its own parameter`; the stdlib
+`Derivation`/`Stdenv`/`Bootstrap` modules still compile and export their four
+derivations. `while` is no longer rejected outright: the counting-loop form
+is admitted, see §9.11.
+
+The rule now has an outside-the-unit-test measurement too. Suite
+`test-programs/suites/029-pkg-totality` compiles a package module with
+`--pkg-totality=true` end to end: `001-recursive-fold` is accepted and C is
+written, `002-refuse-same-parameter` and `003-refuse-mutual` are refused
+before codegen with their messages pinned. The acceptance fixture is
+*compile-only* — a new `compile-only.txt` mode in `test-programs/runner.py`
+that checks the compiler's exit status and that the output is non-empty, and
+refuses to be combined with an expected stdout or stderr. It has to be that
+way: a by-value recursive union has no C representation, so gcc rejects the
+emitted `typedef` (the same limit suite 027 records), and gcc's failure would
+read like a compiler result. The mode's own control was run — changing the
+fold to recurse on `xs` makes the fixture fail, and restoring it passes — and
+suites 027 and 028 still pass with the runner change in place.
+
+## §9.11 Task 9.2 — counting loops (2026-11-29)
+
+Rule 1 now admits one `while` shape. The compiler lifts `while e do s end`
+to `let t = e; while t do (s; t := e) end` (`lib/LiftControlPass.ml`), so the
+guard is the *last statement of the loop body* and `TWhile`'s condition is
+only the spilled temporary — a detail the pass has to follow rather than
+assume. A loop is admitted when:
+
+- the guard is `v < N` or `v <= N` with `N` an integer literal;
+- `v` is a fixed-width integer (`WidthByteSize`/`WidthIndex` are refused: the
+  width, and so the range, is machine-dependent);
+- exactly one statement on the body's spine assigns `v`, and its value is
+  `Austral.Pervasive::trappingAdd(v, k)` with `k` a positive literal — the
+  shape `v := v + k` types to, spill temporary and casts included;
+- no other spine statement assigns `v`, binds a name `v`, or performs a store
+  (`TAssign`, whose borrow could alias `v`);
+- `N + k` fits the integer's maximum.
+
+Then `v` strictly increases every iteration, cannot wrap before the guard
+fails, and the loop stops at the literal: a variant toward a fixed bound.
+Everything else keeps the old answer, and the refusal says which part failed
+(a variable bound, a zero step, an increment inside a branch, a wrap, a
+store). The narrowness is deliberate — a decrementing loop, a variable bound
+with `<=` or a step other than 1, or any store in the body would need aliasing
+or range reasoning this pass does not have, so they stay `[gap]` rather than
+become guesses. (The variable-bound case with a step of 1 was widened below,
+because the strict guard replaces the missing range reasoning.)
+
+Measured 2026-11-29: `test/TotalityTest.ml` **28 tests** (from 20: counting
+loop accepted, `<=` with a larger step accepted, no increment, zero step,
+bound-plus-step wrap, store in the body, variable bound, increment inside a
+branch rejected); the store guard has its own control — making `has_store`
+return `false` fails exactly `loop with a store rejected`, and the file was
+restored and re-run. On real modules: the counting loop compiles under
+`--pkg-totality=true` (exit 0), a variable bound was then refused with `the
+guard's upper bound is not an integer literal` (widened below), an `Int8` bound
+of 127 with a step of 2 is refused for the wrap, and an increment inside an
+`if` is refused as “not on the spine”. Suite `029-pkg-totality` grew
+`004-bounded-loop` (compiled, gcc'd and **run**: `main` fails unless the fold
+of 0..9 is 45; changing the bound to 9 makes the fixture fail, so the run is
+load-bearing) and `005-refuse-variable-bound`. `dune runtest --force` **351
+tests in 34 suites**, no failures.
+
+**Widened: a variable upper bound with a step of exactly 1.** A bound supplied
+by the caller is now admitted when the guard is strict (`<`) and the step is
+1. The argument is a variant toward the bound itself, not a static range: if
+`v < N` holds, then `v < N` and `N` is of `v`'s type, so `v + 1` fits the
+type — the increment cannot wrap on the iteration that leaves the loop,
+whatever `N` is. `<=` keeps being refused because `N` could be the type's
+maximum, where `v = N` passes the guard and `v + 1` wraps; a step larger than
+1 reopens the same gap between the last passing value and the bound. Two side
+conditions are load-bearing and checked: the bound must have *structurally the
+same type* as `v` (a narrower bound would compare by conversion), and the body
+must not reassign the bound (a widened bound would no longer count down; a
+store is already refused outright). `TParamVar` had to be recognised as a
+bound: a caller-supplied bound is a value parameter, and the earlier check
+only looked at locals and temporaries.
+
+Measured 2026-11-29: `test/TotalityTest.ml` **32 tests** (from 28: strict `<`
+with a parameter bound accepted; `<=`; a step of 2; a reassigned bound; a
+bound of another type rejected). Suite `029-pkg-totality` now has
+`006-variable-bound-loop` — the accepted loop is compiled, gcc'd and **run**,
+with `main` failing unless `sumTo(10)` is 45 — and `005-refuse-variable-bound`
+became the step-of-two refusal (its old variable-bound expectation would now
+be a pass). `python3 test-programs/runner.py 029` reports **6/6 pass**.
 
 ## §9.2 Sprint 6 execution record (2026-11-27)
 

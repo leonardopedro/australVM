@@ -21,8 +21,12 @@ use avm_cas::engine::{hex, unhex};
 use avm_cas::hot_store::{HotStats, HotStore};
 use avm_cas::pack::{Pack, PackWriter};
 use avm_cas::pack_repo::PackRepo;
+use avm_cas::regional::RegionalProxy;
 use avm_cas::remote::{block_on, Remote};
-use avm_cas::{ChunkStore, Digest, Manifest, StoreBackend};
+use avm_cas::{
+    ChunkStore, Digest, LegacyAdapter, LegacyServer, Manifest, RegionalServer, RemoteTransport,
+    StoreBackend,
+};
 use avm_eval::{ClosureIndex, Derivation, DerivationId, MemoTable, Plan, PlanLock, Presence};
 use avm_exec::{build_cell, parse_avce, BuildCell, Runner};
 use std::collections::HashSet;
@@ -94,6 +98,42 @@ COMMANDS (implemented over the real subsystems):
                                build exits 1 with `EPERM: capability
                                denied for action Execute` and no tool
                                process ever existed.
+  build-chain <plan.json> --scripts <dir> [--target NAME]
+        [--work <dir>] [--policy <cedar.txt>] [--hermetic]
+        [--sysroot <dir>] [--tool-path <dir>]... [--bind SRC[:DST]]...
+        [--env KEY=VALUE]...
+                               run a plan dependency-first. Each stage's own
+                               `sources` are fetched, and each dependency's
+                               stored output archive is added as a source, so
+                               `dependencies` is a real content-address edge,
+                               not just an ordering hint. A dependency's
+                               output directory is bound at its built path
+                               and exported as AVM_<NAME>_OUT.
+                               The first dependency output carrying bin/sh
+                               and bin/tar becomes the stage's shell and
+                               unpacker: that is how stage 3's busybox
+                               supplies `sh` and `tar` to stage 4, while
+                               stages 1-3 use the host toolchain. The report
+                               names the supplier per stage.
+  build-derivation <plan.json> --name <derivation> --script <file>
+        [--work <dir>] [--policy <cedar.txt>] [--hermetic]
+        [--sysroot <dir>] [--tool-path <dir>]...
+                               run a `stdenv.build` derivation: fetch each
+                               source by content address, unpack it, run the
+                               script with `$out` naming a fresh output
+                               directory and the derivation's env exported,
+                               then content-address the output tree (canonical
+                               ustar, BLAKE3) and store it. Prints the tree
+                               digest and the store manifest digest; a
+                               non-zero script exit is a non-zero `avm-pkg`
+                               exit, with the output tree not stored.
+                               --hermetic pivots when the host grants it;
+                               the work tree, `--sysroot` and each
+                               `--tool-path` directory are bound at their
+                               own paths and the tool directories become
+                               the child's PATH. A host that refuses the
+                               pivot tier keeps the namespace runner and
+                               the report says `hermetic: false`.
   load <cell.avm> --policy <cedar.txt> [--base <hex>] [--key <hex32>]
        [--provider <cell.avm>]... [--plan <plan.json> --for NAME]
        [--resolve SYM=HEX]... [--exec <program>]
@@ -104,9 +144,11 @@ COMMANDS (implemented over the real subsystems):
                                `EPERM: capability denied for action
                                \"Call:uk_…\"` before any relocation or
                                process. With --exec the linked image is
-                               staged as cell.json and the program runs it
-                               through avm-exec's runner (scrubbed env,
-                               granted namespaces). --resolve supplies the
+                               written to an anonymous memfd and handed to
+                               the program as `--image /dev/fd/<n>` (no
+                               file is staged); it runs through
+                               avm-exec's runner (scrubbed env, granted
+                               namespaces). --resolve supplies the
                                runtime symbol table the image links against
                                (the JIT's registered `uk_*` addresses).
                                --provider adds a cell whose exported symbols
@@ -125,16 +167,57 @@ COMMANDS (implemented over the real subsystems):
                                their text is relocated too, then each is
                                mapped at base + 0x01000000, +0x02000000, …
                                by the executor.
-  push <manifest-hex> --remote LOCATOR [--pack-key <seed-hex32>]
+  push <manifest-hex> --remote LOCATOR [--pack-key <seed-hex32>] [--legacy]
                                upload only what the repository lacks. A pack
                                locator (fs:, http2:, h2c:, quic:, h3:,
                                https+quic:, or --packs) uploads one
                                immutable L0 pack of the missing chunks,
                                then the manifest; a plain http(s) URL uses
-                               the Sprint 5/6 chunk protocol.
-  pull <manifest-hex> --remote LOCATOR [-o FILE]
+                               the Sprint 5/6 chunk protocol. --legacy runs
+                               the v1 transfer logic unchanged from
+                               avm-cas::LegacyAdapter (the RemoteTransport
+                               seam) over that pack repository.
+  pull <manifest-hex> --remote LOCATOR [-o FILE] [--legacy]
                                fetch only the packs (or chunks) the store
-                               lacks, then the manifest (fail-closed order)
+                               lacks, then the manifest (fail-closed order).
+                               --legacy reads the chunks the plan names as
+                               byte ranges through the same adapter instead
+                               of downloading whole packs
+  serve --origin LOCATOR --region NAME=LOCATOR [--region NAME=LOCATOR]...
+        [--listen HOST:PORT] [--legacy-listen HOST:PORT] [--ca-file PEM]
+        [--tls-cert PEM --tls-key PEM] [--token TOKEN]
+                               answer the pack wire protocol over h2c from a
+                               consistent-hashing ring of regional caches: a
+                               client's `http2://` plan and `Range` fetches
+                               are served by the owning region, and a cold
+                               owner is filled from the origin. Read-only: a
+                               PUT is refused, pushes go to the origin.
+                               --tls-cert/--tls-key terminate TLS in front of
+                               the same listener (ALPN h2), so an `https://`
+                               client reaches the ring directly; both are
+                               required together, and the certificate is a
+                               PEM chain with its PEM private key.
+                               every request is logged on stderr (method,
+                               path, status, bytes, milliseconds), and
+                               `GET /stats` answers the ring's hit rate and
+                               both fronts' connection counts as JSON for a
+                               scraper. A full pull (manifest, plan, packs)
+                               goes through this front.
+                               --token (or AVM_FRONT_TOKEN) closes both
+                               fronts: every request must then carry
+                               `Authorization: Bearer <token>`, and one
+                               that does not is answered 401 before any
+                               route — `GET /stats` included — so a
+                               scraper needs the token too. Without it
+                               the front authenticates nothing and needs
+                               a network boundary in front of it.
+                               --legacy-listen also answers the v1 REST
+                               protocol over HTTP/1.1 on that port, so a
+                               client binary from before the pack protocol
+                               reads through the ring and writes (chunks,
+                               manifests, derivations) through to the
+                               origin. Prints each bound address, then
+                               serves until interrupted.
   deploy <manifest-hex> --remote LOCATOR --root DIR [--ca-file PEM]
                                materialize the manifest's immutable packs
                                under DIR and atomically switch DIR/current
@@ -201,9 +284,12 @@ fn run(argv: &[String]) -> Result<Option<String>, i32> {
         "lock" => cmd_lock(&ctx, args),
         "get" => cmd_get(&ctx, args),
         "build" => cmd_build(&ctx, args),
+        "build-derivation" => cmd_build_derivation(&ctx, args),
+        "build-chain" => cmd_build_chain(&ctx, args),
         "load" => cmd_load(&ctx, args),
         "push" => cmd_push(&ctx, args),
         "pull" => cmd_pull(&ctx, args),
+        "serve" => cmd_serve(&ctx, args),
         "deploy" => cmd_deploy(&ctx, args),
         "rollback" => cmd_rollback(&ctx, args),
         "deployment-status" => cmd_deployment_status(&ctx, args),
@@ -229,6 +315,20 @@ fn run(argv: &[String]) -> Result<Option<String>, i32> {
 
 fn open_store(ctx: &Ctx) -> Result<ChunkStore, String> {
     ChunkStore::open(&ctx.store_dir).map_err(|e| format!("cannot open store: {e}"))
+}
+
+/// Writes the assembled cell to `-o`, if the caller asked for a file.
+fn write_out(
+    store: &ChunkStore,
+    manifest: &Manifest,
+    args: &[String],
+) -> Result<Option<String>, String> {
+    let Some(out) = flag(args, "-o") else {
+        return Ok(None);
+    };
+    let bytes = store.read_assembled(manifest).map_err(|e| e.to_string())?;
+    std::fs::write(out, &bytes).map_err(|e| format!("write {out}: {e}"))?;
+    Ok(Some(out.to_string()))
 }
 
 /// Size suffix parsing for budgets: `4096`, `256K`, `64M`, `1G` (binary units).
@@ -298,6 +398,10 @@ const VALUE_FLAGS: &[&str] = &[
     "--jobs",
     "--ca-file",
     "--root",
+    "--listen",
+    "--legacy-listen",
+    "--origin",
+    "--region",
     "--pack-key",
     "--allow-signer",
     "--hot-limit",
@@ -305,6 +409,10 @@ const VALUE_FLAGS: &[&str] = &[
     "--acquire",
     "--fault-ins",
     "--lock",
+    "--script",
+    "--work",
+    "--sysroot",
+    "--tool-path",
     "-o",
 ];
 
@@ -789,22 +897,55 @@ fn run_tool(
     hint: &str,
 ) -> Result<std::process::Output, String> {
     match runner {
-        None => Command::new(program)
-            .args(args)
-            .output()
-            .map_err(|e| format!("cannot run `{}` ({e}); {hint}", program.display())),
+        None => {
+            // A caller can write a tool and run it immediately (the CLI tests
+            // build fake `austral`/`cps2cell` scripts this way). In a parallel
+            // test process another thread may fork between the write and this
+            // exec, and the child briefly holds the write fd, which makes the
+            // exec fail with `ETXTBSY`. That is transient: retry instead of
+            // reporting "text file busy" as a build failure.
+            let mut attempts = 0;
+            loop {
+                match Command::new(program).args(args).output() {
+                    Err(e)
+                        if e.kind() == std::io::ErrorKind::ExecutableFileBusy && attempts < 20 =>
+                    {
+                        attempts += 1;
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                    other => {
+                        return other.map_err(|e| {
+                            format!("cannot run `{}` ({e}); {hint}", program.display())
+                        });
+                    }
+                }
+            }
+        }
         Some(runner) => {
             let env: Vec<(String, String)> = std::env::var("LD_LIBRARY_PATH")
                 .map(|v| vec![("LD_LIBRARY_PATH".to_string(), v)])
                 .unwrap_or_default();
-            runner
-                .run_with_env("Execute", program, args, &[], &env)
-                .map_err(|e| match e {
-                    // A refusal keeps its own `EPERM: …` text: wrapping it as
-                    // "cannot run …" would bury the errno class.
-                    avm_exec::RunnerError::Denied(_) => e.to_string(),
-                    _ => format!("cannot run `{}` ({e}); {hint}", program.display()),
-                })
+            let mut attempts = 0;
+            loop {
+                match runner.run_with_env("Execute", program, args, &[], &env) {
+                    Err(avm_exec::RunnerError::Io(e))
+                        if e.kind() == std::io::ErrorKind::ExecutableFileBusy && attempts < 20 =>
+                    {
+                        attempts += 1;
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                    Err(e) => {
+                        return Err(match e {
+                            // A refusal keeps its own `EPERM: …` text:
+                            // wrapping it as "cannot run …" would bury the
+                            // errno class.
+                            avm_exec::RunnerError::Denied(_) => e.to_string(),
+                            _ => format!("cannot run `{}` ({e}); {hint}", program.display()),
+                        });
+                    }
+                    Ok(output) => return Ok(output),
+                }
+            }
         }
     }
 }
@@ -1382,6 +1523,562 @@ fn cmd_build(ctx: &Ctx, args: &[String]) -> Result<String, String> {
     .to_string())
 }
 
+/// `stdenv.build`: the one command that runs a derivation's stage script.
+/// The derivation record comes from a plan JSON; its sources are read from
+/// the store by content address. The output is a canonical tar of `$out`,
+/// addressed by BLAKE3 and stored as a new manifest. Without `--policy` the
+/// Cedar gate is permissive, matching `build`'s documented stance; the
+/// namespace tier still applies as the host grants it.
+fn cmd_build_derivation(ctx: &Ctx, args: &[String]) -> Result<String, String> {
+    let pos = positionals(args);
+    let plan_path = *pos
+        .first()
+        .ok_or_else(|| "build-derivation needs a plan JSON".to_string())?;
+    let name = flag(args, "--name")
+        .ok_or_else(|| "build-derivation needs --name <derivation>".to_string())?;
+    let script_path = flag(args, "--script")
+        .ok_or_else(|| "build-derivation needs --script <file>".to_string())?;
+    let text = std::fs::read_to_string(plan_path).map_err(|e| format!("read {plan_path}: {e}"))?;
+    let plan: serde_json::Value =
+        serde_json::from_str(&text).map_err(|e| format!("parse {plan_path}: {e}"))?;
+    let derivations = plan
+        .get("derivations")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| format!("{plan_path} has no `derivations` array"))?;
+    let derivation = derivations
+        .iter()
+        .find(|d| d.get("name").and_then(|n| n.as_str()) == Some(name))
+        .ok_or_else(|| format!("{plan_path} has no derivation `{name}`"))?;
+    let script =
+        std::fs::read_to_string(script_path).map_err(|e| format!("read {script_path}: {e}"))?;
+    let spec = avm_exec::BuildSpec::from_json(derivation, script).map_err(|e| e.to_string())?;
+
+    let policy = match flag(args, "--policy") {
+        Some(path) => std::fs::read_to_string(path).map_err(|e| format!("read {path}: {e}"))?,
+        None => "permit(principal, action, resource);".to_string(),
+    };
+    let sandbox = avm_exec::Sandbox::new(serde_json::json!([]), &policy)
+        .map_err(|e| format!("cedar: {e}"))?;
+    let hermetic = args.iter().any(|a| a == "--hermetic");
+    let runner = Runner::new(sandbox).hermetic(hermetic);
+    let store = open_store(ctx)?;
+    let work = absolute_work(flag(args, "--work").unwrap_or("target/avm-build"))?;
+    let mut builder = avm_exec::Builder::new(&runner, &store, work);
+    let tool_paths: Vec<PathBuf> = args
+        .iter()
+        .enumerate()
+        .filter(|(_, a)| a.as_str() == "--tool-path")
+        .filter_map(|(i, _)| args.get(i + 1))
+        .map(PathBuf::from)
+        .collect();
+    let sysroot = flag(args, "--sysroot").map(PathBuf::from);
+    if sysroot.is_some() || !tool_paths.is_empty() {
+        builder = builder.with_host_toolchain(avm_exec::HostToolchain {
+            sysroot,
+            path: tool_paths,
+            binds: Vec::new(),
+        });
+    }
+    let outcome = builder.build(&spec).map_err(|e| e.to_string())?;
+    let report = serde_json::json!({
+        "derivation": name,
+        "version": spec.version,
+        "builder_symbol": spec.builder_symbol,
+        "sources": spec.sources.len(),
+        "tree_digest": outcome.tree_digest,
+        "stored_digest": outcome.stored_digest,
+        "files": outcome.files,
+        "bytes": outcome.bytes,
+        "status": if outcome.succeeded() {
+            "success".to_string()
+        } else {
+            format!("{}", outcome.status)
+        },
+        "hermetic": runner.hermetic_active(),
+    })
+    .to_string();
+    if outcome.succeeded() {
+        Ok(report)
+    } else {
+        Err(format!(
+            "build of `{name}` failed ({})\n{report}\nstderr:\n{}",
+            outcome.status, outcome.stderr
+        ))
+    }
+}
+
+/// One stage's outcome. A built stage keeps the [`avm_exec::BuildOutcome`]
+/// alive because its output tree lives in the outcome's work directory; a
+/// cached stage's tree was materialized under the chain's work directory and
+/// outlives the stage on its own.
+enum StageResult {
+    Built(avm_exec::BuildOutcome),
+    Cached {
+        manifest: String,
+        out_dir: PathBuf,
+        tree_digest: String,
+        files: usize,
+        bytes: u64,
+    },
+}
+
+impl StageResult {
+    fn stored_digest(&self) -> Option<&str> {
+        match self {
+            StageResult::Built(outcome) => outcome.stored_digest.as_deref(),
+            StageResult::Cached { manifest, .. } => Some(manifest),
+        }
+    }
+
+    fn out_dir(&self) -> &Path {
+        match self {
+            StageResult::Built(outcome) => &outcome.out_dir,
+            StageResult::Cached { out_dir, .. } => out_dir,
+        }
+    }
+
+    fn succeeded(&self) -> bool {
+        match self {
+            StageResult::Built(outcome) => outcome.succeeded(),
+            StageResult::Cached { .. } => true,
+        }
+    }
+
+    fn tree_digest(&self) -> &str {
+        match self {
+            StageResult::Built(outcome) => &outcome.tree_digest,
+            StageResult::Cached { tree_digest, .. } => tree_digest,
+        }
+    }
+
+    fn files(&self) -> usize {
+        match self {
+            StageResult::Built(outcome) => outcome.files,
+            StageResult::Cached { files, .. } => *files,
+        }
+    }
+
+    fn bytes(&self) -> u64 {
+        match self {
+            StageResult::Built(outcome) => outcome.bytes,
+            StageResult::Cached { bytes, .. } => *bytes,
+        }
+    }
+
+    fn cached(&self) -> bool {
+        matches!(self, StageResult::Cached { .. })
+    }
+
+    fn stdout_tail(&self) -> String {
+        match self {
+            StageResult::Built(outcome) => {
+                let chars: Vec<char> = outcome.stdout.chars().rev().take(1500).collect();
+                chars.into_iter().rev().collect()
+            }
+            StageResult::Cached { manifest, .. } => format!(
+                "cached: output manifest {manifest} is already in the store; \
+                 the stage script did not run"
+            ),
+        }
+    }
+
+    fn status(&self) -> String {
+        match self {
+            StageResult::Built(outcome) if outcome.succeeded() => "success".to_string(),
+            StageResult::Built(outcome) => format!("{}", outcome.status),
+            StageResult::Cached { .. } => "success".to_string(),
+        }
+    }
+
+    fn stderr(&self) -> &str {
+        match self {
+            StageResult::Built(outcome) => &outcome.stderr,
+            StageResult::Cached { .. } => "",
+        }
+    }
+}
+
+/// Regular files and their total bytes under `root`, matching how a build
+/// counts its output tree (directories and symlinks are entries, not files).
+fn tree_size(root: &Path) -> Result<(usize, u64), String> {
+    fn walk(dir: &Path, files: &mut usize, bytes: &mut u64) -> Result<(), String> {
+        for entry in std::fs::read_dir(dir).map_err(|e| format!("read {}: {e}", dir.display()))? {
+            let entry = entry.map_err(|e| format!("read {}: {e}", dir.display()))?;
+            let kind = entry
+                .file_type()
+                .map_err(|e| format!("stat {}: {e}", entry.path().display()))?;
+            if kind.is_dir() {
+                walk(&entry.path(), files, bytes)?;
+            } else if kind.is_file() {
+                *files += 1;
+                *bytes += entry
+                    .metadata()
+                    .map_err(|e| format!("stat {}: {e}", entry.path().display()))?
+                    .len();
+            }
+        }
+        Ok(())
+    }
+    let mut files = 0;
+    let mut bytes = 0;
+    walk(root, &mut files, &mut bytes)?;
+    Ok((files, bytes))
+}
+
+/// The build root as an absolute, existing path. A relative `--work` is
+/// composed into paths *inside* the hermetic root, where it resolves against
+/// the pivot root and names nothing (measured: `--work target/x` reached
+/// `mount` as `<tmpdir>target/x`). The root is also part of the derivation
+/// hash, so the caller's spelling must not decide a stage's identity.
+fn absolute_work(path: &str) -> Result<PathBuf, String> {
+    let work = PathBuf::from(path);
+    std::fs::create_dir_all(&work).map_err(|e| format!("create {}: {e}", work.display()))?;
+    std::fs::canonicalize(&work).map_err(|e| format!("resolve {}: {e}", work.display()))
+}
+
+/// Digest of the stage-support files in `--scripts`: every regular file that
+/// is not a stage script (`<name>.sh`). A stage script calls these through
+/// `$AVM_STAGE_DIR` (`complex-census`, `libm-conformance`, `va-abi-test`),
+/// copies them into the build tree (`tcc-va.h`) or applies them
+/// (`tcc-static-plt.patch`), so they are inputs of every stage that can reach
+/// them. Folding them into each derivation's hash is what keeps a cached
+/// output from outliving a stricter helper: otherwise editing a check would
+/// leave a stored "success" for a build that check never ran on.
+fn stage_support_digest(dir: &Path) -> Result<String, String> {
+    let mut files: Vec<(String, Vec<u8>)> = Vec::new();
+    for entry in std::fs::read_dir(dir).map_err(|e| format!("read {}: {e}", dir.display()))? {
+        let entry = entry.map_err(|e| format!("read {}: {e}", dir.display()))?;
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.ends_with(".sh") {
+            continue;
+        }
+        let path = entry.path();
+        let meta = std::fs::symlink_metadata(&path)
+            .map_err(|e| format!("stat {}: {e}", path.display()))?;
+        if !meta.file_type().is_file() {
+            continue;
+        }
+        let bytes = std::fs::read(&path).map_err(|e| format!("read {}: {e}", path.display()))?;
+        files.push((name, bytes));
+    }
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut hasher = blake3::Hasher::new();
+    for (name, bytes) in &files {
+        hasher.update(&(name.len() as u64).to_le_bytes());
+        hasher.update(name.as_bytes());
+        hasher.update(&(bytes.len() as u64).to_le_bytes());
+        hasher.update(bytes);
+    }
+    Ok(hasher.finalize().to_hex().to_string())
+}
+
+/// `build-chain <plan.json> --scripts DIR [--target NAME] ...` — run the
+/// plan's derivations dependency-first, threading each stage's stored output
+/// into its dependents.
+///
+/// A derivation's `sources` are its own content addresses; its `dependencies`
+/// are other derivations in the same plan, and each dependent additionally
+/// receives the dependency's *output* archive (the manifest digest the stage
+/// just stored), so the chain is content-addressed end to end rather than a
+/// sequence of builds that happen to share a work directory. A dependency's
+/// output directory is also bound at its built path (musl's `musl-gcc` bakes
+/// its prefix into the generated specs, so relocating the tree would break
+/// it) and named by an `AVM_<NAME>_OUT` variable.
+///
+/// The first dependency output that carries `bin/sh` and `bin/tar` becomes the
+/// stage's shell and unpacker (`BuildRuntime`). That is the bootstrap's own
+/// userland rule: stages 1–3 run on the declared host closure, stage 3 builds
+/// busybox, and stage 4 is the first stage unpacked and run by a tool it did
+/// not inherit. The report names which stage supplied each program.
+fn cmd_build_chain(ctx: &Ctx, args: &[String]) -> Result<String, String> {
+    let pos = positionals(args);
+    let plan_path = *pos
+        .first()
+        .ok_or_else(|| "build-chain needs a plan JSON".to_string())?;
+    let scripts = flag(args, "--scripts").ok_or_else(|| {
+        "build-chain needs --scripts <dir> (one <name>.sh per derivation)".to_string()
+    })?;
+    let scripts_dir =
+        std::fs::canonicalize(scripts).map_err(|e| format!("scripts dir {scripts}: {e}"))?;
+    let support_digest = stage_support_digest(&scripts_dir)?;
+    let text = std::fs::read_to_string(plan_path).map_err(|e| format!("read {plan_path}: {e}"))?;
+    let doc: serde_json::Value =
+        serde_json::from_str(&text).map_err(|e| format!("parse {plan_path}: {e}"))?;
+    let derivations = doc
+        .get("derivations")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| format!("{plan_path} has no `derivations` array"))?;
+    let plan = load_plan(plan_path)?;
+    let graph = plan
+        .resolve(flag(args, "--target"))
+        .map_err(|e| e.to_string())?;
+
+    let policy = match flag(args, "--policy") {
+        Some(path) => std::fs::read_to_string(path).map_err(|e| format!("read {path}: {e}"))?,
+        None => "permit(principal, action, resource);".to_string(),
+    };
+    let sandbox = avm_exec::Sandbox::new(serde_json::json!([]), &policy)
+        .map_err(|e| format!("cedar: {e}"))?;
+    let hermetic = args.iter().any(|a| a == "--hermetic");
+    let runner = Runner::new(sandbox).hermetic(hermetic);
+    let store = open_store(ctx)?;
+    let work = absolute_work(flag(args, "--work").unwrap_or("target/avm-build"))?;
+    // The pair every stage report names: the host directory the build ran in
+    // and the path its child saw. Only a hermetic run binds a guest root, so a
+    // degraded run reports `null` there rather than a path nothing mounted.
+    let guest_work_root = runner
+        .hermetic_active()
+        .then(|| PathBuf::from(avm_exec::HERMETIC_WORK_ROOT));
+    let mut toolchain = avm_exec::HostToolchain {
+        sysroot: flag(args, "--sysroot").map(PathBuf::from),
+        path: args
+            .iter()
+            .enumerate()
+            .filter(|(_, a)| a.as_str() == "--tool-path")
+            .filter_map(|(i, _)| args.get(i + 1))
+            .map(PathBuf::from)
+            .collect(),
+        binds: args
+            .iter()
+            .enumerate()
+            .filter(|(_, a)| a.as_str() == "--bind")
+            .filter_map(|(i, _)| args.get(i + 1))
+            .map(|value| match value.split_once(':') {
+                Some((source, target)) => (PathBuf::from(source), PathBuf::from(target)),
+                None => (PathBuf::from(value), PathBuf::from(value)),
+            })
+            .collect(),
+    };
+    // A declared toolchain narrows PATH to the closure the caller named. A
+    // non-hermetic run that names nothing keeps the host environment, the same
+    // way `build-derivation` does; otherwise `sh` alone would be unreachable.
+    let declares_toolchain = hermetic
+        || toolchain.sysroot.is_some()
+        || !toolchain.path.is_empty()
+        || !toolchain.binds.is_empty();
+    // The stage scripts and their support files (the tcc patch) are read by
+    // the scripts themselves; a hermetic root has no copy otherwise.
+    toolchain.path.push(scripts_dir.clone());
+
+    let mut common_env: Vec<(String, String)> = vec![(
+        "AVM_STAGE_DIR".to_string(),
+        scripts_dir.display().to_string(),
+    )];
+    if let Some(sysroot) = &toolchain.sysroot {
+        common_env.push(("AVM_SYSROOT".to_string(), sysroot.display().to_string()));
+    }
+    for value in args
+        .iter()
+        .enumerate()
+        .filter(|(_, a)| a.as_str() == "--env")
+        .filter_map(|(i, _)| args.get(i + 1))
+    {
+        let (key, val) = value
+            .split_once('=')
+            .ok_or_else(|| format!("--env wants KEY=VALUE, got `{value}`"))?;
+        common_env.push((key.to_string(), val.to_string()));
+    }
+
+    let mut built: Vec<(String, StageResult)> = Vec::new();
+    let mut report: Vec<serde_json::Value> = Vec::new();
+    let envelope = |stages: &[serde_json::Value]| {
+        serde_json::json!({
+            "work_root": work.display().to_string(),
+            "guest_work_root": guest_work_root.as_ref().map(|p| p.display().to_string()),
+            "stages": stages,
+        })
+    };
+    for name in &graph.order {
+        let value = derivations
+            .iter()
+            .find(|d| d.get("name").and_then(|n| n.as_str()) == Some(name.as_str()))
+            .ok_or_else(|| format!("plan JSON has no entry for `{name}`"))?;
+        let dependencies: Vec<String> = value
+            .get("dependencies")
+            .map(|d| {
+                d.as_array()
+                    .ok_or_else(|| format!("`{name}`: dependencies must be an array"))
+                    .and_then(|items| {
+                        items
+                            .iter()
+                            .map(|v| {
+                                v.as_str().map(str::to_string).ok_or_else(|| {
+                                    format!("`{name}`: dependencies must be strings")
+                                })
+                            })
+                            .collect::<Result<_, _>>()
+                    })
+            })
+            .transpose()?
+            .unwrap_or_default();
+        let script_path = scripts_dir.join(format!("{name}.sh"));
+        let script = std::fs::read_to_string(&script_path)
+            .map_err(|e| format!("read {}: {e}", script_path.display()))?;
+        let mut spec = avm_exec::BuildSpec::from_json(value, script).map_err(|e| e.to_string())?;
+        spec.support_digest = Some(support_digest.clone());
+
+        // Dependency outputs first: the first dependency archive that carries
+        // a shell is also this stage's unpacker, so an archive holding `tar`
+        // must be unpacked before the ones it will unpack.
+        let own_sources = std::mem::take(&mut spec.sources);
+        let mut sources = Vec::with_capacity(dependencies.len() + own_sources.len());
+        let mut runtime = avm_exec::BuildRuntime::default();
+        let mut runtime_supplier: Option<String> = None;
+        let mut dependency_env: Vec<(String, String)> = Vec::new();
+        for dependency in &dependencies {
+            let outcome = built
+                .iter()
+                .find(|(built_name, _)| built_name == dependency)
+                .map(|(_, outcome)| outcome)
+                .ok_or_else(|| {
+                    format!("`{name}` depends on `{dependency}`, which the chain has not built")
+                })?;
+            let digest = outcome.stored_digest().map(str::to_string).ok_or_else(|| {
+                format!("`{dependency}` finished without a stored output to give `{name}`")
+            })?;
+            sources.push(digest);
+            // In a hermetic run the child reaches the dependency through the
+            // fixed guest root, and this value is part of the derivation's
+            // hashed environment: naming the guest path keeps the key the
+            // same at every `--work` root (so a second root hydrates the
+            // first root's output instead of rebuilding it).
+            let dependency_out = if runner.hermetic_active() {
+                avm_exec::hermetic_path(&work, &outcome.out_dir())
+            } else {
+                outcome.out_dir().to_path_buf()
+            };
+            dependency_env.push((
+                format!(
+                    "AVM_{}_OUT",
+                    dependency.to_uppercase().replace(['-', '.'], "_")
+                ),
+                dependency_out.display().to_string(),
+            ));
+            toolchain.path.push(outcome.out_dir().to_path_buf());
+            if runtime_supplier.is_none()
+                && outcome.out_dir().join("bin/sh").exists()
+                && outcome.out_dir().join("bin/tar").exists()
+            {
+                runtime.sh = Some(PathBuf::from("bin/sh"));
+                runtime.tar = Some(PathBuf::from("bin/tar"));
+                runtime_supplier = Some(dependency.clone());
+            }
+        }
+        sources.extend(own_sources);
+        spec.sources = sources;
+        spec.env_vars.extend(common_env.iter().cloned());
+        spec.env_vars.extend(dependency_env);
+
+        // Nested scripts reach their own interpreter through the shebang at
+        // `/bin/sh`; a hermetic root has neither. Before a userland exists the
+        // declared host shell is the one that runs them, and once a dependency
+        // supplies a shell, that shell's binary is bound at `/bin/sh` instead.
+        let mut stage_toolchain = toolchain.clone();
+        let host_shell = match &runtime_supplier {
+            Some(supplier) => built
+                .iter()
+                .find(|(built_name, _)| built_name == supplier)
+                .map(|(_, outcome)| outcome.out_dir().join("bin/sh")),
+            None => None,
+        };
+        let shell = match host_shell {
+            Some(shell) => std::fs::canonicalize(&shell).map_err(|e| {
+                format!(
+                    "`{name}`: {} supplies bin/sh but it cannot be resolved: {e}",
+                    runtime_supplier.as_deref().unwrap_or("the stage")
+                )
+            })?,
+            None => std::fs::canonicalize("/bin/sh")
+                .map_err(|e| format!("`{name}`: no host /bin/sh to bind: {e}"))?,
+        };
+        stage_toolchain
+            .binds
+            .push((shell, PathBuf::from("/bin/sh")));
+        // A stage builds in a stable directory, not a fresh tempdir: a cached
+        // output is materialized at the path it was built at, and a tool that
+        // bakes its own prefix into generated files (musl-gcc's specs) then
+        // still resolves through the dependency's `out`.
+        let stage_dir = work.join("stages").join(name);
+        let stage_root = stage_dir.display().to_string();
+        let guest_stage_root = guest_work_root.as_ref().map(|_| {
+            avm_exec::hermetic_path(&work, &stage_dir)
+                .display()
+                .to_string()
+        });
+        let builder = avm_exec::Builder::new(&runner, &store, work.clone())
+            .with_runtime(runtime.clone())
+            .with_work_dir(stage_dir.clone());
+        let builder = if declares_toolchain {
+            builder.with_host_toolchain(stage_toolchain)
+        } else {
+            builder
+        };
+        // The derivation's input hash decides its output, so a manifest
+        // stored under the same hash is this stage already built: hydrate it
+        // instead of running the script. The hash covers the sources (a
+        // dependency's stored output is one), the env, the stage script and
+        // the support files that script can call, so editing any of them
+        // rebuilds.
+        let drv_hash = spec.derivation_hash();
+        let found = avm_exec::BuildStore::find_output(&store, &spec.name, &spec.version, &drv_hash)
+            .map_err(|e| format!("`{name}`: {e}"))?;
+        let outcome = match found {
+            Some((manifest, archive)) => {
+                let out_dir = stage_dir.join("out");
+                // A previous run may have materialized a different output
+                // under the same stage name; the archive is the whole truth.
+                let _ = std::fs::remove_dir_all(&out_dir);
+                std::fs::create_dir_all(&out_dir)
+                    .map_err(|e| format!("`{name}`: create {}: {e}", out_dir.display()))?;
+                builder
+                    .materialize(&manifest, &out_dir, &work)
+                    .map_err(|e| format!("`{name}`: {e}"))?;
+                let (files, bytes) = tree_size(&out_dir)?;
+                StageResult::Cached {
+                    manifest,
+                    out_dir,
+                    tree_digest: avm_exec::archive_digest(&archive),
+                    files,
+                    bytes,
+                }
+            }
+            None => StageResult::Built(builder.build(&spec).map_err(|e| format!("`{name}`: {e}"))?),
+        };
+        let entry = serde_json::json!({
+            "derivation": name,
+            "version": spec.version,
+            "dependencies": dependencies,
+            "status": outcome.status(),
+            "cached": outcome.cached(),
+            "tree_digest": outcome.tree_digest(),
+            "stored_digest": outcome.stored_digest(),
+            // The digest this stage's hash folded in, so a reader of the
+            // report can tell an unchanged input from a cache that was not
+            // consulted (the hashed value is what a mismatch is compared to).
+            "support_digest": spec.support_digest,
+            "work_root": stage_root,
+            "guest_work_root": guest_stage_root,
+            "files": outcome.files(),
+            "bytes": outcome.bytes(),
+            "sh": runtime_supplier.clone().unwrap_or_else(|| "host".to_string()),
+            "tar": runtime_supplier.unwrap_or_else(|| "host".to_string()),
+            "stdout_tail": outcome.stdout_tail(),
+            "hermetic": runner.hermetic_active(),
+        });
+        report.push(entry);
+        if !outcome.succeeded() {
+            return Err(format!(
+                "stage `{name}` failed ({})\n{}\nstderr:\n{}",
+                outcome.status(),
+                envelope(&report),
+                outcome.stderr()
+            ));
+        }
+        built.push((name.clone(), outcome));
+    }
+    Ok(envelope(&report).to_string())
+}
+
 /// Compile Austral source modules to an AVCE container, returning the
 /// container bytes and the plan the compiler exported (if any). Runs in a
 /// private temp dir, so a failed build leaves nothing behind.
@@ -1467,9 +2164,10 @@ fn remote_from(args: &[String]) -> Result<Remote, String> {
     let mut remote = Remote::new(url);
     // The bearer token never enters the URL (Sprint 6.4): a URL credential
     // leaks through reports, proxies and shell history.
-    if let Some(tok) = flag(args, "--token").map(str::to_string).or_else(|| {
-        std::env::var("AVM_REMOTE_TOKEN").ok()
-    }) {
+    if let Some(tok) = flag(args, "--token")
+        .map(str::to_string)
+        .or_else(|| std::env::var("AVM_REMOTE_TOKEN").ok())
+    {
         remote = remote.with_token(tok);
     }
     if let Some(jobs) = flag(args, "--jobs") {
@@ -1486,6 +2184,17 @@ fn remote_from(args: &[String]) -> Result<Remote, String> {
 /// Locators whose path is a pack repository rather than the Sprint 5/6
 /// chunk REST cache. A bare `http(s)://` URL keeps the chunk protocol (the
 /// deployed edge caches still speak it); `--packs` opts a bare URL in.
+/// `--legacy` runs the v1 transfer logic through
+/// [`avm_cas::LegacyAdapter`] instead of the pack-native path, so the same
+/// `RemoteTransport` calls those v1 caches drive are exercised against packs.
+fn legacy_flag(args: &[String]) -> bool {
+    args.iter().any(|argument| argument == "--legacy")
+}
+
+const LEGACY_NEEDS_PACKS: &str = "--legacy is the v1 transport over a pack \
+repository: give a pack locator (fs:, http2:, h2c:, quic:, h3:, https+quic:) \
+with --remote, not a plain http(s) chunk-cache URL";
+
 fn is_pack_locator(spec: &str, args: &[String]) -> bool {
     args.iter().any(|a| a == "--packs")
         || spec.starts_with("fs:")
@@ -1517,10 +2226,13 @@ fn cmd_push(ctx: &Ctx, args: &[String]) -> Result<String, String> {
         .copied()
         .ok_or_else(|| "push needs a manifest hash".to_string())?;
     let id = unhex(id_hex).map_err(|e| e.to_string())?;
-    let spec = flag(args, "--remote")
-        .ok_or_else(|| "a --remote <locator> is required".to_string())?;
+    let spec =
+        flag(args, "--remote").ok_or_else(|| "a --remote <locator> is required".to_string())?;
     if is_pack_locator(spec, args) {
         return push_packs(ctx, args, &id);
+    }
+    if legacy_flag(args) {
+        return Err(LEGACY_NEEDS_PACKS.to_string());
     }
     let remote = remote_from(args)?;
     let store = open_store(ctx)?;
@@ -1547,6 +2259,9 @@ fn push_packs(ctx: &Ctx, args: &[String], id: &Digest) -> Result<String, String>
     let repo = pack_repo_from(args)?;
     let store = open_store(ctx)?;
     let manifest = store.get_manifest(id).map_err(|e| e.to_string())?;
+    if legacy_flag(args) {
+        return push_legacy(repo, &store, id, &manifest, args);
+    }
     let lookup = block_on(repo.lookup(&manifest.chunks)).map_err(|e| e.to_string())?;
     let mut writer = PackWriter::new();
     for chunk in &lookup.missing {
@@ -1592,10 +2307,13 @@ fn cmd_pull(ctx: &Ctx, args: &[String]) -> Result<String, String> {
         .copied()
         .ok_or_else(|| "pull needs a manifest hash".to_string())?;
     let id = unhex(id_hex).map_err(|e| e.to_string())?;
-    let spec = flag(args, "--remote")
-        .ok_or_else(|| "a --remote <locator> is required".to_string())?;
+    let spec =
+        flag(args, "--remote").ok_or_else(|| "a --remote <locator> is required".to_string())?;
     if is_pack_locator(spec, args) {
         return pull_packs(ctx, args, &id);
+    }
+    if legacy_flag(args) {
+        return Err(LEGACY_NEEDS_PACKS.to_string());
     }
     let remote = remote_from(args)?;
     let store = open_store(ctx)?;
@@ -1609,14 +2327,7 @@ fn cmd_pull(ctx: &Ctx, args: &[String]) -> Result<String, String> {
     let fetched =
         block_on(remote.pull_chunks(&store, &manifest.chunks)).map_err(|e| e.to_string())?;
     store.put_manifest(&manifest).map_err(|e| e.to_string())?;
-    let wrote = match flag(args, "-o") {
-        Some(out) => {
-            let bytes = store.read_assembled(&manifest).map_err(|e| e.to_string())?;
-            std::fs::write(out, &bytes).map_err(|e| format!("write {out}: {e}"))?;
-            Some(out.to_string())
-        }
-        None => None,
-    };
+    let wrote = write_out(&store, &manifest, args)?;
     Ok(serde_json::json!({
         "manifest": hex(&id),
         "name": manifest.name,
@@ -1631,17 +2342,56 @@ fn cmd_pull(ctx: &Ctx, args: &[String]) -> Result<String, String> {
     .to_string())
 }
 
+/// The same push through [`avm_cas::LegacyAdapter`]: one pack of the chunks
+/// no pack covers plus the manifest and its derivation entry, written by the
+/// v1 transport calls rather than the pack-native ones.
+fn push_legacy(
+    repo: PackRepo,
+    store: &ChunkStore,
+    id: &Digest,
+    manifest: &Manifest,
+    args: &[String],
+) -> Result<String, String> {
+    if flag(args, "--pack-key").is_some() {
+        return Err("--legacy writes an unsigned pack; drop --pack-key".to_string());
+    }
+    let adapter = LegacyAdapter::new(repo);
+    let (sent, pack) = block_on(adapter.push_chunks_reporting(store, &manifest.chunks))
+        .map_err(|e| e.to_string())?;
+    block_on(adapter.push_manifest(store, id)).map_err(|e| e.to_string())?;
+    Ok(serde_json::json!({
+        "manifest": hex(id),
+        "name": manifest.name,
+        "version": manifest.version,
+        "bytes": manifest.total_size,
+        "chunks_total": manifest.chunks.len(),
+        "chunks_sent": sent,
+        "pack": pack.map(|pack| hex(&pack)),
+        "remote": adapter.repo().label(),
+        "signed": false,
+        "via": "legacy-adapter",
+        "note": "one immutable L0 pack written by avm-cas::LegacyAdapter (the v1 RemoteTransport over packs); every chunk re-checked against its digest on the way out",
+    })
+    .to_string())
+}
+
 /// Pull through a pack repository: ask which packs cover the manifest's
 /// chunks, download only those, extract the chunks the store lacks, and
 /// persist the manifest last (fail-closed).
 fn pull_packs(ctx: &Ctx, args: &[String], id: &Digest) -> Result<String, String> {
     let repo = pack_repo_from(args)?;
     let store = open_store(ctx)?;
+    if legacy_flag(args) {
+        return pull_legacy(repo, &store, id, args);
+    }
     let bytes = block_on(repo.get_manifest(id)).map_err(|e| e.to_string())?;
-    let manifest = Manifest::from_bytes(&bytes)
-        .map_err(|e| format!("remote manifest undecodable: {e}"))?;
+    let manifest =
+        Manifest::from_bytes(&bytes).map_err(|e| format!("remote manifest undecodable: {e}"))?;
     if manifest.identity_digest() != *id {
-        return Err(format!("remote manifest {} does not hash to its identity", hex(id)));
+        return Err(format!(
+            "remote manifest {} does not hash to its identity",
+            hex(id)
+        ));
     }
     // Trust is decided before a byte is fetched.
     check_manifest_trust(&manifest, &trust_from(args)?)?;
@@ -1673,14 +2423,7 @@ fn pull_packs(ctx: &Ctx, args: &[String], id: &Digest) -> Result<String, String>
     }
     store.put_chunks(raws).map_err(|e| e.to_string())?;
     store.put_manifest(&manifest).map_err(|e| e.to_string())?;
-    let wrote = match flag(args, "-o") {
-        Some(out) => {
-            let bytes = store.read_assembled(&manifest).map_err(|e| e.to_string())?;
-            std::fs::write(out, &bytes).map_err(|e| format!("write {out}: {e}"))?;
-            Some(out.to_string())
-        }
-        None => None,
-    };
+    let wrote = write_out(&store, &manifest, args)?;
     Ok(serde_json::json!({
         "manifest": hex(id),
         "name": manifest.name,
@@ -1696,12 +2439,151 @@ fn pull_packs(ctx: &Ctx, args: &[String], id: &Digest) -> Result<String, String>
     .to_string())
 }
 
+/// The same pull through [`avm_cas::LegacyAdapter`]: the adapter verifies the
+/// manifest's identity, and the chunks come back as the byte ranges the plan
+/// named — no whole pack is downloaded for a few wanted chunks.
+fn pull_legacy(
+    repo: PackRepo,
+    store: &ChunkStore,
+    id: &Digest,
+    args: &[String],
+) -> Result<String, String> {
+    let adapter = LegacyAdapter::new(repo);
+    let manifest = block_on(adapter.fetch_manifest(id)).map_err(|e| e.to_string())?;
+    // Trust is decided before a byte is fetched, as on the v1 path: an
+    // untrusted manifest must not cause chunk downloads.
+    check_manifest_trust(&manifest, &trust_from(args)?)?;
+    let fetched =
+        block_on(adapter.pull_chunks(store, &manifest.chunks)).map_err(|e| e.to_string())?;
+    store.put_manifest(&manifest).map_err(|e| e.to_string())?;
+    let wrote = write_out(store, &manifest, args)?;
+    Ok(serde_json::json!({
+        "manifest": hex(id),
+        "name": manifest.name,
+        "version": manifest.version,
+        "bytes": manifest.total_size,
+        "chunks_total": manifest.chunks.len(),
+        "chunks_fetched": fetched,
+        "packs_fetched": serde_json::Value::Null,
+        "remote": adapter.repo().label(),
+        "wrote": wrote,
+        "via": "legacy-adapter",
+        "note": "chunks fetched as the byte ranges the plan named, through avm-cas::LegacyAdapter; no whole pack was downloaded, and only chunks the store lacked were requested",
+    })
+    .to_string())
+}
+
 // ── Sprint 7.3: atomic deployment over immutable packs ──────────────
 
 fn deployment_root(args: &[String]) -> Result<PathBuf, String> {
     flag(args, "--root")
         .map(PathBuf::from)
         .ok_or_else(|| "a --root <dir> is required".to_string())
+}
+
+/// `serve`: answer the pack wire protocol from a regional ring.
+///
+/// The plan and every byte range are the same calls a client makes
+/// (`POST /packs/plan`, ranges out of `packs/` and `covers/`), but the bytes
+/// come from the region the ring picks, so a repeated pull is a region hit.
+fn cmd_serve(_ctx: &Ctx, args: &[String]) -> Result<String, String> {
+    let listen = flag(args, "--listen").unwrap_or("127.0.0.1:8080");
+    let origin_spec =
+        flag(args, "--origin").ok_or_else(|| "serve needs --origin <locator>".to_string())?;
+    let ca_file = flag(args, "--ca-file").map(PathBuf::from);
+    let open = |spec: &str| match &ca_file {
+        Some(ca) => PackRepo::open_with_ca(spec, Some(ca)),
+        None => PackRepo::open(spec),
+    };
+
+    let mut regions: Vec<(String, PackRepo)> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] != "--region" {
+            i += 1;
+            continue;
+        }
+        let spec = args
+            .get(i + 1)
+            .ok_or_else(|| "--region needs NAME=LOCATOR".to_string())?;
+        let (name, locator) = spec
+            .split_once('=')
+            .filter(|(name, locator)| !name.is_empty() && !locator.is_empty())
+            .ok_or_else(|| format!("--region {spec}: want NAME=LOCATOR"))?;
+        let repo = open(locator).map_err(|e| format!("region {name}: {e}"))?;
+        regions.push((name.to_string(), repo));
+        i += 2;
+    }
+    if regions.is_empty() {
+        return Err("serve needs at least one --region NAME=LOCATOR".to_string());
+    }
+    let origin = open(origin_spec).map_err(|e| format!("origin: {e}"))?;
+    let names: Vec<String> = regions.iter().map(|(name, _)| name.clone()).collect();
+
+    let proxy = Arc::new(RegionalProxy::new(regions, origin).map_err(|e| e.to_string())?);
+    // The credential a client must present, read from the flag or the
+    // environment so a token need not be visible in `ps`.
+    let token = flag(args, "--token")
+        .map(str::to_string)
+        .or_else(|| std::env::var("AVM_FRONT_TOKEN").ok());
+    let (tls_cert, tls_key) = (
+        flag(args, "--tls-cert").map(PathBuf::from),
+        flag(args, "--tls-key").map(PathBuf::from),
+    );
+    let (mut server, addr) = match (tls_cert.as_deref(), tls_key.as_deref()) {
+        (Some(cert), Some(key)) => RegionalServer::bind_tls(listen, proxy.clone(), cert, key),
+        (None, None) => RegionalServer::bind(listen, proxy.clone()),
+        // Half a pair is not a front: refuse before a port is bound, so a
+        // missing file cannot look like a successful start on cleartext.
+        (Some(_), None) => return Err("--tls-cert needs --tls-key".to_string()),
+        (None, Some(_)) => return Err("--tls-key needs --tls-cert".to_string()),
+    }
+    .map_err(|e| e.to_string())?;
+    if let Some(token) = &token {
+        server.require_token(token.clone());
+    }
+    // Printed before serving, so the address is readable while the process
+    // runs; stdout is flushed by `println!`'s newline only when buffered, so
+    // stderr is used deliberately for a line that must appear promptly.
+    eprintln!(
+        "avm-pkg: serving packs on {}://{addr} (origin: {origin_spec}; regions: {}; auth: {})",
+        server.scheme(),
+        names.join(", "),
+        if token.is_some() {
+            "bearer token required"
+        } else {
+            "open"
+        }
+    );
+    // Bound before the status line is set up, so the v1 front's connections
+    // are part of the same report.
+    let v1 = match flag(args, "--legacy-listen") {
+        Some(listen) => {
+            let (mut server, addr) =
+                LegacyServer::bind(listen, proxy.clone()).map_err(|e| e.to_string())?;
+            if let Some(token) = &token {
+                server.require_token(token.clone());
+            }
+            eprintln!("avm-pkg: serving the v1 protocol on http://{addr}");
+            Some(server)
+        }
+        None => None,
+    };
+    // The v1 front's counters join the pack front's on `GET /stats`, so one
+    // scrape of this listener reports both protocols; per-request traffic is
+    // logged by the listeners themselves.
+    if let Some(v1) = &v1 {
+        server.watch_v1(v1.stats());
+    }
+    if let Some(v1) = v1 {
+        std::thread::spawn(move || {
+            if let Err(error) = block_on(v1.serve()) {
+                eprintln!("avm-pkg: v1 front stopped: {error}");
+            }
+        });
+    }
+    block_on(server.serve()).map_err(|e| format!("serve {addr}: {e}"))?;
+    Ok(String::new())
 }
 
 fn cmd_deploy(_ctx: &Ctx, args: &[String]) -> Result<String, String> {
@@ -1959,6 +2841,277 @@ mod tests {
         std::fs::write(path, bytes).unwrap();
     }
 
+    /// `serve` is checked for what it refuses before it binds: the serving
+    /// itself is measured in `avm-cas`'s `pack_serve.rs`, against a real
+    /// `http2://` client, so a CLI test here would only re-assert the port.
+    #[test]
+    fn serve_refuses_a_missing_origin_or_region() {
+        let ts = TempStore::new();
+        let origin = ts._dir.path().join("origin");
+        let origin = format!("fs:{}", origin.display());
+
+        let error = cmd_serve(&ts.ctx, &[]).unwrap_err();
+        assert!(error.contains("--origin"), "{error}");
+
+        let error = cmd_serve(&ts.ctx, &["--origin".to_string(), origin.clone()]).unwrap_err();
+        assert!(error.contains("--region"), "{error}");
+
+        let error = cmd_serve(
+            &ts.ctx,
+            &[
+                "--origin".to_string(),
+                origin,
+                "--region".to_string(),
+                "nope".to_string(),
+            ],
+        )
+        .unwrap_err();
+        assert!(error.contains("NAME=LOCATOR"), "{error}");
+    }
+
+    /// A full pull through `avm-pkg serve`: the manifest, the lookup and the
+    /// pack all come from the regional front, which is what makes the front a
+    /// replacement for the origin rather than a byte cache beside it.
+    #[test]
+    fn a_full_pull_is_answered_through_the_served_ring() {
+        let ts = TempStore::new();
+        let root = ts._dir.path();
+        let origin = root.join("origin");
+        std::fs::create_dir_all(&origin).unwrap();
+        let region = root.join("region-a");
+        std::fs::create_dir_all(&region).unwrap();
+
+        let chunks: Vec<Vec<u8>> = (0..3)
+            .map(|index| format!("chunk-{index}:").repeat(64).into_bytes())
+            .collect();
+        let mut writer = PackWriter::new();
+        for chunk in &chunks {
+            writer.add(chunk);
+        }
+        let pack = writer.finish(None);
+        let origin_repo = PackRepo::open(&format!("fs:{}", origin.display())).unwrap();
+        block_on(origin_repo.put_pack(&pack)).unwrap();
+
+        let mut manifest = Manifest::new("demo", "1.0.0");
+        for chunk in &chunks {
+            manifest.chunks.push(*blake3::hash(chunk).as_bytes());
+        }
+        manifest.total_size = chunks.iter().map(|chunk| chunk.len() as u64).sum();
+        let id = manifest.identity_digest();
+        block_on(origin_repo.put_manifest(&id, &manifest.to_bytes())).unwrap();
+
+        let proxy = Arc::new(
+            RegionalProxy::new(
+                vec![(
+                    "a".to_string(),
+                    PackRepo::open(&format!("fs:{}", region.display())).unwrap(),
+                )],
+                origin_repo,
+            )
+            .unwrap(),
+        );
+        let (server, addr) = RegionalServer::bind("127.0.0.1:0", proxy).unwrap();
+        std::thread::spawn(move || {
+            let _ = block_on(server.serve());
+        });
+
+        let out = cmd_pull(
+            &ts.ctx,
+            &[hex(&id), "--remote".into(), format!("http2://{addr}")],
+        )
+        .expect("the regional front answers a full pull");
+        let report: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(report["chunks_fetched"], 3, "{out}");
+        assert_eq!(report["packs_fetched"], 1, "{out}");
+
+        let store = open_store(&ts.ctx).unwrap();
+        for chunk in &chunks {
+            assert!(
+                store.has_chunk(blake3::hash(chunk).as_bytes()),
+                "a chunk of the manifest is missing from the store"
+            );
+        }
+    }
+
+    /// `--legacy` is the shipped caller for `avm_cas::LegacyAdapter`: the same
+    /// push and pull as the pack-native path, driven through the v1
+    /// `RemoteTransport` calls, over a real `fs:` pack repository.
+    #[test]
+    fn legacy_flag_runs_the_v1_transport_over_a_pack_repository() {
+        let ts = TempStore::new();
+        let payload = vec![0x5Au8; 300 * 1024];
+        let file = ts._dir.path().join("cell.bin");
+        write(&file, &payload);
+        let put_out = cmd_put(
+            &ts.ctx,
+            &[file.display().to_string(), "--name".into(), "legacy".into()],
+        )
+        .unwrap();
+        let id = put_out.split_whitespace().next().unwrap().to_string();
+
+        let repo = ts._dir.path().join("repo");
+        let remote = format!("fs:{}", repo.display());
+        let push = cmd_push(
+            &ts.ctx,
+            &[
+                id.clone(),
+                "--remote".into(),
+                remote.clone(),
+                "--legacy".into(),
+            ],
+        )
+        .unwrap();
+        assert!(push.contains("\"via\":\"legacy-adapter\""), "{push}");
+        assert!(
+            push.contains("\"pack\":\"") && !push.contains("\"pack\":null"),
+            "the adapter reports the pack it wrote: {push}"
+        );
+        let packs: Vec<_> = std::fs::read_dir(repo.join("packs"))
+            .unwrap()
+            .filter_map(|entry| Some(entry.ok()?.file_name()))
+            .collect();
+        assert_eq!(packs.len(), 1, "one pack for the whole cell: {packs:?}");
+
+        // The repository now holds every chunk, so a second push travels
+        // nothing — the adapter asks before it reads.
+        let again = cmd_push(
+            &ts.ctx,
+            &[
+                id.clone(),
+                "--remote".into(),
+                remote.clone(),
+                "--legacy".into(),
+            ],
+        )
+        .unwrap();
+        assert!(again.contains("\"chunks_sent\":0"), "{again}");
+
+        // Read-through into a fresh store: the chunks come back as the ranges
+        // the plan named, and the manifest is persisted last (fail-closed).
+        let dst = Ctx {
+            store_dir: ts._dir.path().join("dst"),
+        };
+        let out = ts._dir.path().join("out.bin");
+        let pull = cmd_pull(
+            &dst,
+            &[
+                id.clone(),
+                "--remote".into(),
+                remote.clone(),
+                "--legacy".into(),
+                "-o".into(),
+                out.display().to_string(),
+            ],
+        )
+        .unwrap();
+        assert!(pull.contains("\"via\":\"legacy-adapter\""), "{pull}");
+        assert_eq!(
+            std::fs::read(&out).unwrap(),
+            payload,
+            "bytes must roundtrip"
+        );
+
+        // Pulling again into the same store lacks nothing.
+        let again = cmd_pull(&dst, &[id, "--remote".into(), remote, "--legacy".into()]).unwrap();
+        assert!(again.contains("\"chunks_fetched\":0"), "{again}");
+    }
+
+    #[test]
+    fn legacy_flag_refuses_a_chunk_cache_url_and_pack_signing() {
+        let ts = TempStore::new();
+        let error = cmd_push(
+            &ts.ctx,
+            &[
+                hex(&[1u8; 32]),
+                "--remote".into(),
+                "http://127.0.0.1:9".into(),
+                "--legacy".into(),
+            ],
+        )
+        .unwrap_err();
+        assert!(error.contains("pack locator"), "{error}");
+
+        let file = ts._dir.path().join("cell.bin");
+        write(&file, b"a cell to push");
+        let put_out = cmd_put(&ts.ctx, &[file.display().to_string()]).unwrap();
+        let id = put_out.split_whitespace().next().unwrap().to_string();
+        let repo = ts._dir.path().join("repo");
+        let error = cmd_push(
+            &ts.ctx,
+            &[
+                id,
+                "--remote".into(),
+                format!("fs:{}", repo.display()),
+                "--legacy".into(),
+                "--pack-key".into(),
+                hex(&[2u8; 32]),
+            ],
+        )
+        .unwrap_err();
+        assert!(error.contains("unsigned"), "{error}");
+    }
+
+    /// The TLS pair is all-or-nothing and is read before the port is bound:
+    /// half a pair, or a pair that does not load, must not look like a
+    /// successful start on cleartext. The front itself is measured against a
+    /// real `https://` client in `avm-cas`'s `pack_serve.rs`.
+    #[test]
+    fn serve_refuses_half_a_tls_pair_and_an_unreadable_certificate() {
+        let ts = TempStore::new();
+        let origin = format!("fs:{}", ts._dir.path().join("origin").display());
+        let region = format!("a={origin}");
+
+        let error = cmd_serve(
+            &ts.ctx,
+            &[
+                "--origin".into(),
+                origin.clone(),
+                "--region".into(),
+                region.clone(),
+                "--tls-cert".into(),
+                "/tmp/cert.pem".into(),
+            ],
+        )
+        .unwrap_err();
+        assert!(error.contains("--tls-key"), "{error}");
+
+        let error = cmd_serve(
+            &ts.ctx,
+            &[
+                "--origin".into(),
+                origin,
+                "--region".into(),
+                region,
+                "--tls-key".into(),
+                "/tmp/key.pem".into(),
+            ],
+        )
+        .unwrap_err();
+        assert!(error.contains("--tls-cert"), "{error}");
+
+        let missing = ts._dir.path().join("absent.pem");
+        let error = cmd_serve(
+            &ts.ctx,
+            &[
+                "--origin".into(),
+                format!("fs:{}", ts._dir.path().join("origin").display()),
+                "--region".into(),
+                "a=fs:unused".into(),
+                "--listen".into(),
+                "127.0.0.1:0".into(),
+                "--tls-cert".into(),
+                missing.display().to_string(),
+                "--tls-key".into(),
+                missing.display().to_string(),
+            ],
+        )
+        .unwrap_err();
+        assert!(
+            error.contains(&missing.display().to_string()),
+            "an unreadable certificate was not named: {error}"
+        );
+    }
+
     #[test]
     fn put_get_stat_roundtrip_through_commands() {
         let ts = TempStore::new();
@@ -2120,6 +3273,408 @@ mod tests {
         b.extend_from_slice(&0u32.to_le_bytes());
         b.extend_from_slice(&0u32.to_le_bytes());
         b
+    }
+
+    /// `stdenv.build` end to end: a source ingested through `put`, a stage
+    /// script that reads it and writes `$out`, and an output addressed by a
+    /// digest that a second run reproduces and the store can serve back.
+    #[test]
+    fn build_derivation_unpacks_runs_and_stores_the_output() {
+        let ts = TempStore::new();
+        cmd_init(&ts.ctx).unwrap();
+
+        // A real source archive, written by the executor's canonical writer.
+        let src_dir = ts._dir.path().join("src-tree");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::write(src_dir.join("hello.txt"), b"hello from a source").unwrap();
+        let (tar, _, _) = avm_exec::canonical_archive(&src_dir).unwrap();
+        let tar_path = ts._dir.path().join("src.tar");
+        write(&tar_path, &tar);
+        let put = cmd_put(
+            &ts.ctx,
+            &[
+                tar_path.display().to_string(),
+                "--name".into(),
+                "src".into(),
+                "--version".into(),
+                "1".into(),
+            ],
+        )
+        .unwrap();
+        let source_digest = put.split_whitespace().next().unwrap().to_string();
+
+        let plan = ts._dir.path().join("plan.json");
+        let plan_json = serde_json::json!({
+            "derivations": [{
+                "name": "demo",
+                "version": "1",
+                "builder_symbol": "stdenv.build",
+                "dependencies": [],
+                "sources": [source_digest],
+                "env_vars": [["GREETING", "hi"]],
+            }]
+        });
+        std::fs::write(&plan, plan_json.to_string()).unwrap();
+        let script = ts._dir.path().join("build.sh");
+        write(
+            &script,
+            b"mkdir -p \"$out/sub\"\ncat hello.txt > \"$out/hello\"\nprintf '%s' \"$GREETING\" > \"$out/sub/greeting\"\n",
+        );
+        let work = ts._dir.path().join("work");
+        let build = || {
+            let json = cmd_build_derivation(
+                &ts.ctx,
+                &[
+                    plan.display().to_string(),
+                    "--name".into(),
+                    "demo".into(),
+                    "--script".into(),
+                    script.display().to_string(),
+                    "--work".into(),
+                    work.display().to_string(),
+                ],
+            )
+            .unwrap();
+            serde_json::from_str::<serde_json::Value>(&json).unwrap()
+        };
+        let first = build();
+        assert_eq!(first["status"], "success");
+        assert_eq!(first["files"], 2);
+        assert_eq!(first["tree_digest"].as_str().unwrap().len(), 64);
+
+        // The output archive is in the store under the reported manifest.
+        let stored = first["stored_digest"].as_str().expect("stored output");
+        let store = open_store(&ts.ctx).unwrap();
+        let manifest = store.get_manifest(&unhex(stored).unwrap()).unwrap();
+        let archive = store.read_assembled(&manifest).unwrap();
+        assert_eq!(manifest.total_size as usize, archive.len());
+        assert!(
+            String::from_utf8_lossy(&archive).contains("sub/greeting"),
+            "the stored archive holds the output tree"
+        );
+
+        // A second build of the same stage produces the same address.
+        assert_eq!(first["tree_digest"], build()["tree_digest"]);
+    }
+
+    /// `build-chain` reuses an unchanged stage's stored output and rebuilds the
+    /// stage whose script changed, without disturbing its dependency.
+    #[test]
+    fn build_chain_rebuilds_only_the_stage_whose_script_changed() {
+        let ts = TempStore::new();
+        cmd_init(&ts.ctx).unwrap();
+        let scripts = ts._dir.path().join("scripts");
+        std::fs::create_dir_all(&scripts).unwrap();
+        write(
+            &scripts.join("alpha.sh"),
+            b"mkdir -p \"$out\"\nprintf 'a1' > \"$out/value\"\n",
+        );
+        let beta = scripts.join("beta.sh");
+        write(
+            &beta,
+            b"mkdir -p \"$out\"\ncat \"$AVM_ALPHA_OUT/value\" > \"$out/copy\"\nprintf 'b1' > \"$out/marker\"\n",
+        );
+        let plan = ts._dir.path().join("plan.json");
+        std::fs::write(
+            &plan,
+            serde_json::json!({
+                "derivations": [
+                    {"name": "alpha", "version": "1", "builder_symbol": "stdenv.build",
+                     "dependencies": [], "sources": [], "env_vars": []},
+                    {"name": "beta", "version": "1", "builder_symbol": "stdenv.build",
+                     "dependencies": ["alpha"], "sources": [], "env_vars": []},
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let work = ts._dir.path().join("work");
+        let run = || {
+            let json = cmd_build_chain(
+                &ts.ctx,
+                &[
+                    plan.display().to_string(),
+                    "--scripts".into(),
+                    scripts.display().to_string(),
+                    "--work".into(),
+                    work.display().to_string(),
+                ],
+            )
+            .unwrap();
+            serde_json::from_str::<serde_json::Value>(&json).unwrap()
+        };
+        let stage = |report: &serde_json::Value, name: &str| {
+            report["stages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|s| s["derivation"] == name)
+                .unwrap()
+                .clone()
+        };
+
+        let first = run();
+        assert_eq!(first["guest_work_root"], serde_json::Value::Null);
+        assert_eq!(
+            stage(&first, "alpha")["guest_work_root"],
+            serde_json::Value::Null,
+            "a degraded run has no guest root to name"
+        );
+        assert_eq!(
+            stage(&first, "alpha")["work_root"],
+            work.join("stages/alpha").display().to_string(),
+            "each stage names the host directory it ran in"
+        );
+        assert_eq!(stage(&first, "alpha")["cached"], false);
+        assert_eq!(stage(&first, "beta")["status"], "success");
+        assert_eq!(stage(&first, "beta")["cached"], false);
+
+        let second = run();
+        assert_eq!(stage(&second, "alpha")["cached"], true);
+        assert_eq!(stage(&second, "beta")["cached"], true);
+        assert_eq!(
+            stage(&second, "beta")["stored_digest"],
+            stage(&first, "beta")["stored_digest"],
+            "an unchanged stage resolves to the same stored output"
+        );
+
+        // Editing only beta's script must rebuild beta and leave alpha cached.
+        write(
+            &beta,
+            b"mkdir -p \"$out\"\ncat \"$AVM_ALPHA_OUT/value\" > \"$out/copy\"\nprintf 'b2' > \"$out/marker\"\n",
+        );
+        let third = run();
+        assert_eq!(
+            stage(&third, "alpha")["cached"],
+            true,
+            "alpha's script and inputs did not change"
+        );
+        assert_eq!(
+            stage(&third, "beta")["cached"],
+            false,
+            "editing beta.sh must invalidate beta's stored output"
+        );
+        assert_ne!(
+            stage(&third, "beta")["stored_digest"],
+            stage(&second, "beta")["stored_digest"],
+            "the rebuilt stage has a new stored output"
+        );
+        assert_eq!(
+            std::fs::read_to_string(work.join("stages/beta/out/marker")).unwrap(),
+            "b2",
+            "the rebuilt stage ran the edited script"
+        );
+    }
+
+    /// A stage's support files are inputs of its derivation: editing one
+    /// rebuilds the stage even though its script text did not change, so a
+    /// cached output cannot outlive the check that produced it.
+    #[test]
+    fn build_chain_rebuilds_when_a_stage_support_file_changes() {
+        let ts = TempStore::new();
+        cmd_init(&ts.ctx).unwrap();
+        let scripts = ts._dir.path().join("scripts");
+        std::fs::create_dir_all(&scripts).unwrap();
+        write(
+            &scripts.join("alpha.sh"),
+            b"mkdir -p \"$out\"\ncat \"$AVM_STAGE_DIR/helper\" > \"$out/helper\"\n",
+        );
+        let helper = scripts.join("helper");
+        write(&helper, b"first\n");
+        let plan = ts._dir.path().join("plan.json");
+        std::fs::write(
+            &plan,
+            serde_json::json!({
+                "derivations": [
+                    {"name": "alpha", "version": "1", "builder_symbol": "stdenv.build",
+                     "dependencies": [], "sources": [], "env_vars": []},
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let work = ts._dir.path().join("work");
+        let run = || {
+            let json = cmd_build_chain(
+                &ts.ctx,
+                &[
+                    plan.display().to_string(),
+                    "--scripts".into(),
+                    scripts.display().to_string(),
+                    "--work".into(),
+                    work.display().to_string(),
+                ],
+            )
+            .unwrap();
+            serde_json::from_str::<serde_json::Value>(&json).unwrap()
+        };
+
+        let support = stage_support_digest(&scripts).unwrap();
+        let first = run();
+        assert_eq!(first["stages"][0]["cached"], false);
+        assert_eq!(
+            first["stages"][0]["support_digest"], support,
+            "the report names the digest the stage's hash folded in"
+        );
+        assert_eq!(
+            std::fs::read_to_string(work.join("stages/alpha/out/helper")).unwrap(),
+            "first\n"
+        );
+
+        // Unchanged inputs, including the support file, are a cache hit.
+        let second = run();
+        assert_eq!(second["stages"][0]["cached"], true);
+        assert_eq!(second["stages"][0]["support_digest"], support);
+
+        write(&helper, b"second\n");
+        let changed = stage_support_digest(&scripts).unwrap();
+        assert_ne!(
+            changed, support,
+            "editing the helper must change the digest"
+        );
+        let third = run();
+        assert_eq!(
+            third["stages"][0]["cached"], false,
+            "editing a support file must invalidate the stage that calls it"
+        );
+        assert_eq!(
+            third["stages"][0]["support_digest"], changed,
+            "the miss reports the digest that replaced the cached one"
+        );
+        assert_eq!(
+            std::fs::read_to_string(work.join("stages/alpha/out/helper")).unwrap(),
+            "second\n",
+            "the rebuilt stage reads the edited support file"
+        );
+    }
+
+    /// The invalidation rule holds inside the hermetic root too: cached stages
+    /// are hydrated from the store by the runner's `tar`, an unchanged stage is
+    /// not re-run, and editing one script rebuilds only that stage. The stage
+    /// scripts use shell builtins only, since a hermetic root has no `cat` or
+    /// `mkdir` on its `PATH`; on a host that grants no pivot tier the
+    /// degradation is recorded instead of asserted away.
+    #[test]
+    fn build_chain_rebuilds_only_the_changed_stage_inside_the_hermetic_root() {
+        let probe = avm_exec::Runner::new(
+            avm_exec::Sandbox::new(
+                serde_json::json!([]),
+                "permit(principal, action, resource);",
+            )
+            .unwrap(),
+        )
+        .hermetic(true);
+        if !probe.hermetic_active() {
+            eprintln!(
+                "host grants no pivot tier ({:?}); hermetic chain reuse not demonstrated here",
+                probe.isolation()
+            );
+            return;
+        }
+        let ts = TempStore::new();
+        cmd_init(&ts.ctx).unwrap();
+        let scripts = ts._dir.path().join("scripts");
+        std::fs::create_dir_all(&scripts).unwrap();
+        write(
+            &scripts.join("alpha.sh"),
+            b"printf 'a1' > \"$out/value\"\n",
+        );
+        let beta = scripts.join("beta.sh");
+        write(
+            &beta,
+            b"read -r v < \"$AVM_ALPHA_OUT/value\"\nprintf '%s' \"$v\" > \"$out/copy\"\nprintf 'b1' > \"$out/marker\"\n",
+        );
+        let plan = ts._dir.path().join("plan.json");
+        std::fs::write(
+            &plan,
+            serde_json::json!({
+                "derivations": [
+                    {"name": "alpha", "version": "1", "builder_symbol": "stdenv.build",
+                     "dependencies": [], "sources": [], "env_vars": []},
+                    {"name": "beta", "version": "1", "builder_symbol": "stdenv.build",
+                     "dependencies": ["alpha"], "sources": [], "env_vars": []},
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let work = ts._dir.path().join("work");
+        let run = || {
+            let json = cmd_build_chain(
+                &ts.ctx,
+                &[
+                    plan.display().to_string(),
+                    "--scripts".into(),
+                    scripts.display().to_string(),
+                    "--work".into(),
+                    work.display().to_string(),
+                    "--hermetic".into(),
+                ],
+            )
+            .unwrap();
+            serde_json::from_str::<serde_json::Value>(&json).unwrap()
+        };
+        let stage = |report: &serde_json::Value, name: &str| {
+            report["stages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|s| s["derivation"] == name)
+                .unwrap()
+                .clone()
+        };
+
+        let first = run();
+        assert_eq!(first["guest_work_root"], avm_exec::HERMETIC_WORK_ROOT);
+        assert_eq!(
+            stage(&first, "alpha")["guest_work_root"],
+            format!("{}/stages/alpha", avm_exec::HERMETIC_WORK_ROOT),
+            "the stage names the path its child saw, not the caller's --work"
+        );
+        assert_eq!(stage(&first, "alpha")["hermetic"], true);
+        assert_eq!(stage(&first, "alpha")["cached"], false);
+        assert_eq!(stage(&first, "beta")["status"], "success");
+        assert_eq!(stage(&first, "beta")["cached"], false);
+        assert_eq!(
+            std::fs::read_to_string(work.join("stages/beta/out/copy")).unwrap(),
+            "a1",
+            "the dependent read its dependency's bound output inside the root"
+        );
+
+        let second = run();
+        assert_eq!(stage(&second, "alpha")["cached"], true);
+        assert_eq!(stage(&second, "beta")["cached"], true);
+        assert_eq!(
+            stage(&second, "beta")["stored_digest"],
+            stage(&first, "beta")["stored_digest"],
+            "a hydrated stage keeps the stored output it was built as"
+        );
+
+        write(
+            &beta,
+            b"read -r v < \"$AVM_ALPHA_OUT/value\"\nprintf '%s' \"$v\" > \"$out/copy\"\nprintf 'b2' > \"$out/marker\"\n",
+        );
+        let third = run();
+        assert_eq!(
+            stage(&third, "alpha")["cached"],
+            true,
+            "alpha's script and inputs did not change"
+        );
+        assert_eq!(
+            stage(&third, "beta")["cached"],
+            false,
+            "editing beta.sh inside the root must invalidate beta's stored output"
+        );
+        assert_ne!(
+            stage(&third, "beta")["stored_digest"],
+            stage(&second, "beta")["stored_digest"],
+            "the rebuilt stage has a new stored output"
+        );
+        assert_eq!(
+            std::fs::read_to_string(work.join("stages/beta/out/marker")).unwrap(),
+            "b2",
+            "the rebuilt stage ran the edited script inside the root"
+        );
     }
 
     #[test]
@@ -2321,6 +3876,34 @@ mod tests {
         perms.set_mode(0o755);
         std::fs::set_permissions(&p, perms).unwrap();
         p
+    }
+
+    /// ETXTBSY is what a script exec sees while the file is still open for
+    /// writing; the CLI's fake tools are written and run immediately, so a
+    /// fork between the two is enough to hit it. This forces the window
+    /// instead of hoping a parallel run lands in it: the inode stays open for
+    /// writing past the first exec, and `run_tool` must retry until it closes.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn run_tool_retries_a_script_open_for_writing() {
+        let dir = tempfile::tempdir().unwrap();
+        let tool = script(dir.path(), "busy-script", "#!/bin/sh\nexit 0\n");
+        // Opening for write is enough: execve refuses an inode with a live
+        // writer, even one held by this same process.
+        let held = std::fs::OpenOptions::new().write(true).open(&tool).unwrap();
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            drop(held);
+        });
+        let started = std::time::Instant::now();
+        let output = run_tool(None, &tool, &[], "run the fake tool")
+            .expect("the exec must succeed once the writer closes");
+        writer.join().unwrap();
+        assert!(output.status.success());
+        assert!(
+            started.elapsed() >= std::time::Duration::from_millis(50),
+            "the first exec did not see the open write fd, so the ETXTBSY path was not exercised"
+        );
     }
 
     /// A real `.avm` cell with its own capability table and declared calls —
@@ -2828,7 +4411,10 @@ cp '{plan}' "$PLAN"
             ],
         )
         .unwrap_err();
-        assert!(err.contains("signature"), "untrusted owner must be refused: {err}");
+        assert!(
+            err.contains("signature"),
+            "untrusted owner must be refused: {err}"
+        );
         let right = hex(&avm_cas::crypto::verifying_key_bytes(
             &avm_cas::crypto::signing_key_from_seed(&[9u8; 32]),
         ));
@@ -2846,8 +4432,8 @@ cp '{plan}' "$PLAN"
     }
 
     /// The image is linked against the runtime table and the executor runs
-    /// it through the runner: staged `cell.json`, resolved address in the
-    /// text, derivation hash in the child's environment.
+    /// it through the runner: an inherited `memfd` descriptor, resolved
+    /// address in the text, derivation hash in the child's environment.
     #[cfg(unix)]
     #[test]
     fn load_links_and_runs_the_image_through_the_runner() {
@@ -2867,11 +4453,13 @@ cp '{plan}' "$PLAN"
         );
         let allow = ts._dir.path().join("allow.cedar");
         write(&allow, b"permit(principal, action, resource);\n");
+        // Builtins only: a hermetic root has no `grep`/`cat` to call.
         let executor = script(
             ts._dir.path(),
             "executor.sh",
             "#!/bin/sh\necho \"argv=$*\"\necho \"drv=$AVM_IMAGE_DRV\"\n\
-             grep -o '\"text\": \"[0-9a-f]*\"' cell.json\n",
+             if [ -e cell.json ]; then echo staged-cell-json; fi\n\
+             while IFS= read -r line; do echo \"$line\"; done < \"$2\"\n",
         );
 
         let json = cmd_load(
@@ -2892,7 +4480,14 @@ cp '{plan}' "$PLAN"
         assert_eq!(v["exit"], 0);
         assert_eq!(v["calls"], serde_json::json!(["uk_version"]));
         let out = v["stdout"].as_str().unwrap();
-        assert!(out.contains("argv=--image cell.json"), "got: {out}");
+        assert!(
+            out.contains("argv=--image /dev/fd/"),
+            "the image is handed over as a descriptor: {out}"
+        );
+        assert!(
+            !out.contains("staged-cell-json"),
+            "nothing may be staged in the child's cwd: {out}"
+        );
         assert!(
             out.contains(&format!("drv={}", hex(&[0x33u8; 32]))),
             "the derivation reaches the executor: {out}"
@@ -3190,9 +4785,7 @@ cp '{plan}' "$PLAN"
                             // does: decode the manifest, record its drv_hash.
                             if let Ok(m) = Manifest::from_bytes(&body) {
                                 if let Some(drv) = m.drv_hash {
-                                    d2.lock()
-                                        .unwrap()
-                                        .insert(hex(&drv), h.to_string());
+                                    d2.lock().unwrap().insert(hex(&drv), h.to_string());
                                 }
                             }
                             m2.lock().unwrap().insert(h.to_string(), body);
@@ -3792,11 +5385,7 @@ cp '{plan}' "$PLAN"
 
         let remote = tempfile::tempdir().unwrap();
         let spec = format!("fs:{}", remote.path().display());
-        let pushed = cmd_push(
-            &src.ctx,
-            &[id.clone(), "--remote".into(), spec.clone()],
-        )
-        .unwrap();
+        let pushed = cmd_push(&src.ctx, &[id.clone(), "--remote".into(), spec.clone()]).unwrap();
         let pv: serde_json::Value = serde_json::from_str(&pushed).unwrap();
         assert_eq!(
             pv["chunks_sent"].as_u64().unwrap() as usize,
@@ -3818,7 +5407,12 @@ cp '{plan}' "$PLAN"
         .unwrap();
         assert_eq!(again["chunks_sent"], 0);
         assert_eq!(again["pack"], serde_json::Value::Null);
-        assert_eq!(std::fs::read_dir(remote.path().join("packs")).unwrap().count(), 1);
+        assert_eq!(
+            std::fs::read_dir(remote.path().join("packs"))
+                .unwrap()
+                .count(),
+            1
+        );
 
         // A fresh store pulls: one pack download, every chunk extracted.
         let dst = TempStore::new();
@@ -3859,11 +5453,7 @@ cp '{plan}' "$PLAN"
         let drv = unhex(&drv_hex).unwrap();
         let id = cmd_put(
             &src.ctx,
-            &[
-                f.display().to_string(),
-                "--drv".into(),
-                drv_hex.clone(),
-            ],
+            &[f.display().to_string(), "--drv".into(), drv_hex.clone()],
         )
         .unwrap()
         .split_whitespace()
@@ -3873,8 +5463,8 @@ cp '{plan}' "$PLAN"
         let remote = tempfile::tempdir().unwrap();
         let spec = format!("fs:{}", remote.path().display());
         cmd_push(&src.ctx, &[id.clone(), "--remote".into(), spec.clone()]).unwrap();
-        let entry = std::fs::read_to_string(remote.path().join("derivations").join(hex(&drv)))
-            .unwrap();
+        let entry =
+            std::fs::read_to_string(remote.path().join("derivations").join(hex(&drv))).unwrap();
         assert_eq!(entry, id);
     }
 
@@ -3884,8 +5474,10 @@ cp '{plan}' "$PLAN"
     fn deploy_and_rollback_switch_current_atomically() {
         let src = TempStore::new();
         let mut ids = Vec::new();
-        for (name, body) in [("one.bin", b"first".as_slice()), ("two.bin", b"second".as_slice())]
-        {
+        for (name, body) in [
+            ("one.bin", b"first".as_slice()),
+            ("two.bin", b"second".as_slice()),
+        ] {
             let f = src._dir.path().join(name);
             write(&f, body);
             let id = cmd_put(&src.ctx, &[f.display().to_string()])

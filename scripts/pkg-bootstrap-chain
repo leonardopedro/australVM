@@ -1,0 +1,149 @@
+#!/usr/bin/env bash
+# Part of the Austral project, under the Apache License v2.0 with LLVM Exceptions.
+# See LICENSE file for details.
+#
+# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+#
+# Drive the four-stage bootstrap (tcc -> musl -> busybox -> hello) as one
+# derivation chain through `avm-pkg build-chain`, inside the hermetic runner.
+#
+# The chain is the plan's `dependencies` graph: each stage's output manifest is
+# added as a source of the stages that depend on it, so the edge is a content
+# address, not an ordering hint. The userland rule is in PLAN_avm_pkg.md §9.14:
+# stages 1-3 run on the declared host closure, stage 3 builds busybox, and
+# stage 4's script, its hello unpack, and every `#!/bin/sh` it spawns run on
+# busybox's `sh`/`tar`. The report names the supplier per stage.
+#
+# Exit 0 when all four stages succeed hermetically at the `--work` root this
+# script passed; 1 when a stage fails, the host refuses the pivot tier, or the
+# report names a different work root; 2 when the sources, sysroot, store or
+# tools are missing (never a silent skip).
+#
+#   scripts/pkg-bootstrap-chain [--avm-pkg PATH] [--work DIR] [--jobs N]
+set -u
+
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+SOURCES="$ROOT/target/pkg-sources"
+STORE="$ROOT/target/pkg-store"
+SYSROOT="$SOURCES/sysroot"
+PLAN="$SOURCES/plan.json"
+SCRIPTS="$ROOT/scripts/pkg-stages"
+WORK="$ROOT/target/avm-build-chain"
+JOBS=${JOBS:-4}
+AVM_PKG=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --avm-pkg) AVM_PKG=${2:-}; shift 2 ;;
+        --work) WORK=${2:-}; shift 2 ;;
+        --jobs) JOBS=${2:-}; shift 2 ;;
+        -h|--help)
+            sed -n '2,25p' "$0" | sed 's/^# \{0,1\}//'
+            exit 0 ;;
+        *) echo "unknown argument: $1" >&2; exit 2 ;;
+    esac
+done
+if [ -z "$AVM_PKG" ]; then
+    AVM_PKG="$ROOT/safestos/pkg/target/release/avm-pkg"
+fi
+
+missing=0
+for f in tcc-0.9.27.tar.bz2 musl-1.2.5.tar.gz busybox-1.36.1.tar.bz2 hello-2.12.tar.gz; do
+    [ -f "$SOURCES/$f" ] || { echo "[gap] missing source: target/pkg-sources/$f" >&2; missing=1; }
+done
+[ -f "$PLAN" ] || { echo "[gap] missing plan: target/pkg-sources/plan.json" >&2; missing=1; }
+[ -x "$AVM_PKG" ] || {
+    echo "[gap] no avm-pkg at $AVM_PKG (cargo build --release -p avm-cli, or pass --avm-pkg)" >&2
+    missing=1
+}
+for tool in cc patch make tar; do
+    command -v "$tool" >/dev/null 2>&1 || { echo "[gap] missing host tool: $tool" >&2; missing=1; }
+done
+[ "$missing" -eq 0 ] || { echo "chain cannot run; nothing measured" >&2; exit 2; }
+
+if [ ! -f "$SYSROOT/.avm-sysroot-ok" ]; then
+    if ! "$ROOT/scripts/pkg-bootstrap-sysroot" --prefix "$SYSROOT"; then
+        echo "[gap] cannot build the bootstrap sysroot" >&2
+        exit 2
+    fi
+fi
+
+"$AVM_PKG" --store "$STORE" init >/dev/null || exit 2
+for spec in \
+    "tcc-0.9.27.tar.bz2 tcc 0.9.27" \
+    "musl-1.2.5.tar.gz musl 1.2.5" \
+    "busybox-1.36.1.tar.bz2 busybox 1.36.1" \
+    "hello-2.12.tar.gz hello 2.12"; do
+    set -- $spec
+    "$AVM_PKG" --store "$STORE" put "$SOURCES/$1" --name "$2" --version "$3" >/dev/null \
+        || { echo "[gap] cannot ingest $1" >&2; exit 2; }
+done
+
+TOOL_PATHS=()
+IFS=:
+for dir in $PATH; do
+    [ -d "$dir" ] && TOOL_PATHS+=(--tool-path "$dir")
+done
+unset IFS
+
+HOST_CC=$(command -v cc)
+# GCC 16 emits `-latomic_asneeded` for a static link and keeps the stub in its
+# prefix lib dir, which is outside the compiler's default search path once the
+# build environment is scrubbed. Passing that directory is a host-toolchain
+# fact, not a musl one; GCC 15 has no such marker and the variable stays empty.
+HOST_CC_LIB=""
+atomic=$("$HOST_CC" -print-file-name=libatomic_asneeded.a 2>/dev/null || true)
+if [ -f "$atomic" ]; then
+    HOST_CC_LIB=$(dirname "$atomic")
+fi
+
+echo "== hermetic chain: $(basename "$PLAN") -> hello (work: $WORK)"
+# Capture the report so the caller's exit status reflects what actually ran:
+# `build-chain --hermetic` *degrades* to host paths when the host denies user
+# namespaces and still exits 0, so success alone is not the property this
+# script's header promises.
+report=$("$AVM_PKG" --store "$STORE" build-chain "$PLAN" \
+    --target hello \
+    --scripts "$SCRIPTS" \
+    --work "$WORK" \
+    --hermetic \
+    --sysroot "$SYSROOT" \
+    "${TOOL_PATHS[@]}" \
+    --env "JOBS=$JOBS" \
+    --env "AVM_HOSTCC=$HOST_CC" \
+    --env "AVM_HOSTCC_LIB=$HOST_CC_LIB")
+status=$?
+if [ -n "$report" ]; then
+    printf '%s\n' "$report"
+fi
+if [ "$status" -ne 0 ]; then
+    echo "[gap] the chain stopped (exit $status); its report is above" >&2
+    exit 1
+fi
+
+# The envelope's `work_root` is the run-level directory every stage path is
+# relative to; it is the JSON object's first field, and the per-stage entries
+# repeat the key later. Compare it with the directory this script handed to
+# `--work` (canonicalized by the CLI, so resolve ours the same way), because a
+# report about some other root must not read as this run's.
+reported_root=$(printf '%s\n' "$report" | grep -o '"work_root":"[^"]*"' | head -1 |
+    sed 's/^"work_root":"//; s/"$//')
+work_root=$(realpath -m "$WORK")
+if [ "$reported_root" != "$work_root" ]; then
+    echo "[gap] the report names work root '$reported_root', not the --work this" \
+        "script passed ('$work_root')" >&2
+    exit 1
+fi
+
+# The report is an object whose `stages` array holds one JSON object per
+# stage. Counting the literal fields is enough here (the output is compact
+# JSON, not re-rendered), and it keeps this script free of a python dependency
+# it would otherwise need on a bare host.
+stages=$(printf '%s\n' "$report" | grep -o '"derivation":"[^"]*"' | wc -l)
+hermetic=$(printf '%s\n' "$report" | grep -o '"hermetic":true' | wc -l)
+degraded=$(printf '%s\n' "$report" | grep -o '"hermetic":false' | wc -l)
+if [ "$stages" -ne 4 ] || [ "$hermetic" -ne 4 ] || [ "$degraded" -ne 0 ]; then
+    echo "[gap] the host refused the pivot tier: report has $hermetic/4 hermetic" \
+        "stage(s), $degraded degraded, $stages total; nothing was measured" >&2
+    exit 1
+fi
+echo "chain: tcc -> musl -> busybox -> hello completed hermetically"

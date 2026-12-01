@@ -14,8 +14,14 @@
 //! the bridge): `Abs8`, `Abs4`, `X86PCRel4`, `X86CallPCRel4`,
 //! `X86CallPLTRel4` (treated as a direct rel32 call — correct in a single
 //! address space where the provider's VA is known, which is this system's
-//! invariant 5 model). GOT/PLT-style indirection and anything unknown are
-//! **hard errors**: a cell that needs a relocation table we cannot apply
+//! invariant 5 model) and, for `aarch64` cells, `Arm64Call` (a `BL`, imm26).
+//! `Arm64Call` is the name measured from Cranelift's own capture of a CPS
+//! call, not a guess: `cell_capture.rs` compiles the same module for
+//! `aarch64-unknown-linux-gnu` and pins it. The cell header names the
+//! architecture, so a kind is checked against it — an x86 relocation in an
+//! `aarch64` cell (or the reverse) is refused rather than applied to bytes
+//! it does not describe. GOT/PLT-style indirection and anything unknown are
+//! **hard errors** too: a cell that needs a relocation table we cannot apply
 //! must fail loudly rather than link wrong.
 
 use crate::cell_builder::{AvceReloc, CellError, CellView};
@@ -95,6 +101,33 @@ fn apply_one(text: &mut [u8], site_base: u64, r: &AvceReloc, target: u64) -> Res
             })?;
             write32(text, rel.to_le_bytes())
         }
+        // AArch64 `BL`: a 26-bit signed word offset from the instruction
+        // (`S + A - P`, then >> 2), the encoding the hardware branches on.
+        // The 4-byte word already holds the `BL` opcode (0x94…), written by
+        // Cranelift with a zero immediate, so only imm26 is replaced.
+        "Arm64Call" => {
+            let site = site_base
+                .checked_add(r.offset)
+                .ok_or_else(|| CellError::Link("site address overflow".into()))?;
+            let delta = (target as i128 + i128::from(r.addend)) - site as i128;
+            if delta % 4 != 0 {
+                return Err(CellError::Link(format!(
+                    "Arm64Call from {site:#x} to {target:#x} is not 4-byte aligned ({delta})"
+                )));
+            }
+            // 26 signed bits count words: ±128 MiB. A provider further away
+            // would need a veneer, which the cell format does not carry.
+            let words = delta / 4;
+            if !(-(1 << 25)..=(1 << 25) - 1).contains(&words) {
+                return Err(CellError::Link(format!(
+                    "Arm64Call distance {delta} from {site:#x} to {target:#x} is outside the \
+                     ±128 MiB a BL can reach"
+                )));
+            }
+            let imm26 = (words as i32 as u32) & 0x03FF_FFFF;
+            let word = 0x9400_0000u32 | imm26;
+            write32(text, word.to_le_bytes())
+        }
         "X86GOTPCRel4" | "X86GOTPCRel8" | "X86CallPLTRel4GOT" => Err(CellError::Link(format!(
             "relocation kind {} needs GOT/PLT indirection the cell format does not carry",
             r.kind
@@ -105,19 +138,36 @@ fn apply_one(text: &mut [u8], site_base: u64, r: &AvceReloc, target: u64) -> Res
     }
 }
 
-/// Refuse reloc kinds this linker cannot apply — checked *before* symbol
-/// resolution, so a format-level problem reports as itself even when the
-/// symbol table is also incomplete.
-fn check_kind(kind: &str) -> Result<(), CellError> {
-    match kind {
-        "Abs8" | "Abs4" | "X86PCRel4" | "X86CallPCRel4" | "X86CallPLTRel4" => Ok(()),
-        "X86GOTPCRel4" | "X86GOTPCRel8" | "X86CallPLTRel4GOT" => Err(CellError::Link(format!(
-            "relocation kind {kind} needs GOT/PLT indirection the cell format does not carry"
-        ))),
-        other => Err(CellError::Link(format!(
-            "unknown relocation kind {other:?}"
-        ))),
+/// Refuse reloc kinds this linker cannot apply, and kinds that do not belong
+/// to the cell's architecture — checked *before* symbol resolution, so a
+/// format-level problem reports as itself even when the symbol table is also
+/// incomplete.
+///
+/// `Abs4`/`Abs8` are architecture-neutral data patches; the rest describe one
+/// instruction set. An `aarch64` cell carrying an x86 rule (or the reverse)
+/// is a mislabelled cell, not a link that can be made to work.
+fn check_kind(kind: &str, arch: &str) -> Result<(), CellError> {
+    let owner = match kind {
+        "Abs4" | "Abs8" => return Ok(()),
+        "X86PCRel4" | "X86CallPCRel4" | "X86CallPLTRel4" => "x86_64",
+        "Arm64Call" => "aarch64",
+        "X86GOTPCRel4" | "X86GOTPCRel8" | "X86CallPLTRel4GOT" => {
+            return Err(CellError::Link(format!(
+                "relocation kind {kind} needs GOT/PLT indirection the cell format does not carry"
+            )))
+        }
+        other => {
+            return Err(CellError::Link(format!(
+                "unknown relocation kind {other:?}"
+            )))
+        }
+    };
+    if arch != owner {
+        return Err(CellError::Link(format!(
+            "relocation kind {kind} belongs to {owner} but the cell declares {arch}"
+        )));
     }
+    Ok(())
 }
 
 /// A multi-cell image: the owner's text plus one patched text per provider,
@@ -165,8 +215,9 @@ fn validate(view: &CellView<'_>) -> Result<(), CellError> {
     if view.code_len() > view.text.len() {
         return Err(CellError::Link("symdefs run past the text".into()));
     }
+    let arch = view.arch_str()?;
     for r in &view.relocs {
-        check_kind(&r.kind)?;
+        check_kind(&r.kind, arch)?;
     }
     Ok(())
 }
@@ -525,6 +576,141 @@ mod tests {
             *cells.providers[0].symbols.get("helper").unwrap(),
             owner_base,
             "the table is shared, so a provider sees the owner's symbols"
+        );
+    }
+
+    /// An `aarch64` cell's call is a `BL` with a 26-bit word offset: the
+    /// opcode stays, imm26 becomes `(S + A - P) >> 2`, and the trailing
+    /// `ret` is untouched. This is the relocation Cranelift's capture of a
+    /// CPS `App` really emits for that target (pinned by
+    /// `cell_capture.rs`), applied to the bytes it describes.
+    #[test]
+    fn arm64_call_is_a_bl_with_a_word_offset() {
+        let owner_avce = AvceDoc {
+            arch: "aarch64".into(),
+            functions: vec![AvceFn {
+                name: "caller".into(),
+                // bl #0 ; ret
+                body: vec![0x00, 0x00, 0x00, 0x94, 0xC0, 0x03, 0x5F, 0xD6],
+                relocs: vec![crate::cell_builder::AvceReloc {
+                    offset: 0,
+                    addend: 0,
+                    kind: "Arm64Call".into(),
+                    symbol: "callee".into(),
+                }],
+            }],
+            imports: vec!["callee".into()],
+        };
+        let provider_avce = AvceDoc {
+            arch: "aarch64".into(),
+            functions: vec![AvceFn {
+                name: "callee".into(),
+                // ret
+                body: vec![0xC0, 0x03, 0x5F, 0xD6],
+                relocs: vec![],
+            }],
+            imports: vec![],
+        };
+        let owner = make_cell(&owner_avce);
+        let provider = make_cell(&provider_avce);
+        let ov = CellView::parse(&owner).unwrap();
+        let pv = CellView::parse(&provider).unwrap();
+
+        // The call site and the callee are 8 bytes apart: imm26 = 2.
+        let image = link(
+            &ov,
+            0x1000,
+            &[Provider {
+                view: &pv,
+                base: 0x1008,
+            }],
+        )
+        .unwrap();
+        assert_eq!(
+            image.text[0..4],
+            [0x02, 0x00, 0x00, 0x94],
+            "BL with imm26 = 2"
+        );
+        assert_eq!(image.text[4..8], [0xC0, 0x03, 0x5F, 0xD6], "ret untouched");
+
+        // A backwards branch keeps its sign: 4 bytes before the site is
+        // imm26 = 0x3FF_FFFF, i.e. -1 in 26 signed bits.
+        let back = link(
+            &ov,
+            0x1000,
+            &[Provider {
+                view: &pv,
+                base: 0x0FFC,
+            }],
+        )
+        .unwrap();
+        assert_eq!(back.text[0..4], [0xFF, 0xFF, 0xFF, 0x97]);
+    }
+
+    /// The cell header says which instruction set its bytes are, so a rule
+    /// from the other architecture is refused instead of patched into them.
+    #[test]
+    fn a_reloc_kind_from_the_other_architecture_is_refused() {
+        for (arch, kind) in [("aarch64", "X86CallPCRel4"), ("x86_64", "Arm64Call")] {
+            let avce = AvceDoc {
+                arch: arch.into(),
+                functions: vec![AvceFn {
+                    name: "caller".into(),
+                    body: vec![0x00; 8],
+                    relocs: vec![crate::cell_builder::AvceReloc {
+                        offset: 0,
+                        addend: 0,
+                        kind: kind.into(),
+                        symbol: "callee".into(),
+                    }],
+                }],
+                imports: vec!["callee".into()],
+            };
+            let cell = make_cell(&avce);
+            let view = CellView::parse(&cell).unwrap();
+            let err = link(&view, 0x1000, &[]).unwrap_err();
+            let message = err.to_string();
+            assert!(
+                message.contains(kind) && message.contains(arch),
+                "{arch} cell with {kind} must name both: {message}"
+            );
+        }
+    }
+
+    /// `BL` reaches ±128 MiB; a provider further away would need a veneer
+    /// the cell format does not carry, so it is an error, not a truncated
+    /// branch.
+    #[test]
+    fn an_arm64_call_beyond_128_mib_is_a_hard_error() {
+        let avce = AvceDoc {
+            arch: "aarch64".into(),
+            functions: vec![AvceFn {
+                name: "caller".into(),
+                body: vec![0x00, 0x00, 0x00, 0x94],
+                relocs: vec![crate::cell_builder::AvceReloc {
+                    offset: 0,
+                    addend: 0,
+                    kind: "Arm64Call".into(),
+                    symbol: "callee".into(),
+                }],
+            }],
+            imports: vec!["callee".into()],
+        };
+        let cell = make_cell(&avce);
+        let view = CellView::parse(&cell).unwrap();
+        let err = link(&view, 0x1000, &[]).unwrap_err();
+        assert!(
+            err.to_string().contains("unresolved") || err.to_string().contains("unresolved symbol"),
+            "{err}"
+        );
+
+        // Resolve it at 128 MiB, one word past the reachable set.
+        let mut symbols = BTreeMap::new();
+        symbols.insert("callee".to_string(), 0x1000 + 0x0800_0000u64);
+        let err = super::patch_text(&view, 0x1000, &symbols, 0, 0).unwrap_err();
+        assert!(
+            err.to_string().contains("128 MiB"),
+            "an unreachable BL must say so: {err}"
         );
     }
 

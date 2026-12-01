@@ -17,7 +17,7 @@ cranelift = "0.131"
 cranelift-jit = "0.131"
 cranelift-module = "0.131"
 cranelift-native = "0.131"
-cranelift-codegen = "0.131"
+cranelift-codegen = { version = "0.131", features = ["arm64"] }
 cranelift-frontend = "0.131"
 # Capture backend (src/capture.rs): the Module trait's control-plane
 # parameter lives in this crate; already in the lock as a transitive dep.

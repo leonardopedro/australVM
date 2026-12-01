@@ -1,0 +1,98 @@
+#!/bin/sh
+# Part of the Austral project, under the Apache License v2.0 with LLVM Exceptions.
+# See LICENSE file for details.
+#
+# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+#
+# Check the tcc x86_64 `va_list` shim against the compiler that links the
+# libc: `scripts/pkg-stages/tcc-va-test.c` is compiled twice for each
+# direction, once as the variadic callee and once as the caller, and the two
+# objects are linked into one static program. The argument list mixes an int,
+# a double, a `long long`, a pointer, a `long double` and eight more ints, so
+# it covers the general-purpose and SSE register save areas, the overflow
+# area, and `va_copy`.
+#
+# The tcc side is compiled with `-include tcc-va.h`; the other side uses the
+# real `<stdarg.h>`. If the layouts disagree the callee's sum differs and the
+# program exits 1.
+#
+# Usage: va-abi-test <tcc> <musl-gcc> [extra link flags...]
+#
+# Exit status: 0 when both directions agree, 1 when a check or a compile
+# fails, 2 when a compiler is not there (the caller reports that as a gap).
+set -eu
+
+if [ "$#" -lt 2 ]; then
+    echo "usage: $0 <tcc> <musl-gcc> [extra link flags...]" >&2
+    exit 2
+fi
+tcc=$1
+cc=$2
+shift 2
+link_flags=$*
+
+here=$(cd "$(dirname "$0")" && pwd)
+src=$here/tcc-va-test.c
+shim=$here/tcc-va.h
+
+for tool in "$tcc" "$cc"; do
+    if [ ! -x "$tool" ]; then
+        echo "va_list ABI: $tool is not executable; nothing measured" >&2
+        exit 2
+    fi
+done
+
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/avm-va-abi.XXXXXX")
+trap 'rm -rf "$tmp"' EXIT
+
+compile() { # <out> <tcc:0|1> <main:0|1>
+    out=$1
+    with_tcc=$2
+    with_main=$3
+    if [ "$with_tcc" -eq 1 ]; then
+        set -- "$tcc" -include "$shim"
+    else
+        set -- "$cc"
+    fi
+    if [ "$with_main" -eq 1 ]; then
+        set -- "$@" -DAVM_VA_TEST_MAIN
+    fi
+    "$@" -c -o "$out" "$src"
+}
+
+checks=0
+failures=0
+check() { # <callee tcc:0|1> <caller tcc:0|1> <label>
+    checks=$((checks + 1))
+    rm -f "$tmp/callee.o" "$tmp/caller.o" "$tmp/run" "$tmp/log"
+    if ! compile "$tmp/callee.o" "$1" 0 >"$tmp/log" 2>&1; then
+        failures=$((failures + 1))
+        echo "va_list ABI: $3: the callee does not compile" >&2
+        sed 's/^/  /' "$tmp/log" >&2
+        return 0
+    fi
+    if ! compile "$tmp/caller.o" "$2" 1 >>"$tmp/log" 2>&1; then
+        failures=$((failures + 1))
+        echo "va_list ABI: $3: the caller does not compile" >&2
+        sed 's/^/  /' "$tmp/log" >&2
+        return 0
+    fi
+    # shellcheck disable=SC2086 # link_flags is a deliberately split flag list
+    if ! "$cc" -static $link_flags -o "$tmp/run" \
+            "$tmp/callee.o" "$tmp/caller.o" >>"$tmp/log" 2>&1; then
+        failures=$((failures + 1))
+        echo "va_list ABI: $3: cannot link the probe" >&2
+        sed 's/^/  /' "$tmp/log" >&2
+        return 0
+    fi
+    if ! "$tmp/run"; then
+        failures=$((failures + 1))
+        echo "va_list ABI: $3: the callee read different arguments than the caller passed" >&2
+    fi
+}
+
+check 1 0 "tcc callee, musl-gcc caller"
+check 0 1 "musl-gcc callee, tcc caller"
+
+printf 'va_list ABI: %s checks, %s failures\n' "$checks" "$failures"
+[ "$failures" -eq 0 ]

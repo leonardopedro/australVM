@@ -24,7 +24,7 @@ export UNFER_LOGOS_BIN=/path/to/unfer/target/debug/logos    # deltanet UNF gate
 
 dune build @install --profile release
 dune runtest --force          # 328 tests, 34 suites, all OK
-cargo test --manifest-path safestos/pkg/Cargo.toml --workspace   # 188 passed, 6 ignored, 0 failed
+cargo test --manifest-path safestos/pkg/Cargo.toml --workspace   # 199 passed, 6 ignored, 0 failed
 cargo test --manifest-path safestos/cranelift/Cargo.toml         # 167 passed, 1 ignored, 0 failed
 ./run-examples.sh
 python3 test-programs/runner.py   # "All tests passed" (331 programs)

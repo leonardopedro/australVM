@@ -1,0 +1,28 @@
+module body Test is
+    """
+    A package counting loop: `i` starts below the literal bound, the body
+    adds one without a branch, and the guard is recomputed last, so the
+    totality pass admits it. Unlike the recursive-union fixture this one is
+    also *run*: the C target represents the loop, and `main` fails unless
+    the fold of 0..9 is 45.
+    """
+    function sumToTen(): Int64 is
+        var i: Int64 := 0;
+        var total: Int64 := 0;
+        while i < 10 do
+            total := total + i;
+            i := i + 1;
+        end while;
+        return total;
+    end;
+
+    function main(): ExitCode is
+        let n : Int64 := sumToTen();
+        if n > 44 then
+            if n < 46 then
+                return ExitSuccess();
+            end if;
+        end if;
+        return ExitFailure();
+    end;
+end module body.

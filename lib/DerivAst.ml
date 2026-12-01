@@ -21,7 +21,9 @@
    This pass walks the typed module, recognizes every `TConstant` whose
    declared type is `Derivation`, structurally decodes the constant
    initializer (string fields, `List`-typed `Cons`/`Nil` chains, and
-   `Pair` records for env vars), and emits the exact `plan.json` shape
+   `Pair` records for env vars), constant-folds the one pure helper a
+   recipe may call instead (`Stdenv.stdenv(...)`, whose body is the same
+   record), and emits the exact `plan.json` shape
    `avm-eval`'s `Derivation` deserializes:
 
        {"derivations":[{"name":..,"version":..,"builder_symbol":..,
@@ -107,8 +109,45 @@ let as_pair (e: texpr): string * string =
   | _ ->
      err "Derivation env_vars entries must be Pair records with exactly two string fields"
 
+(* Constant-fold the pure helpers a recipe may call instead of spelling the
+   record out. v1 knows exactly one: `Stdenv.stdenv(name, version, sources,
+   deps, env)`, whose body (`stdlib/pkg/Stdenv.aum`) is the `Derivation`
+   record with `builder_symbol => "stdenv.build"`. Folding it here keeps the
+   package module readable without making the exporter interpret arbitrary
+   code: every other call is a hard error naming the helper it saw. If the
+   stdlib helper's `builder_symbol` ever changes, this fold must change with
+   it — the value is part of the contract the evaluator keys the standard
+   build on. *)
+let stdenv_derivation (cname: identifier) (args: texpr list): derivation =
+  let arity = 5 in
+  if List.length args <> arity then
+    err ("Derivation constant `" ^ ident_string cname ^ "` calls Stdenv.stdenv with "
+         ^ string_of_int (List.length args) ^ " argument(s); the helper takes "
+         ^ string_of_int arity ^ " (name, version, sources, deps, env)");
+  let arg n = List.nth args n in
+  {
+    name = as_string "name" (arg 0);
+    version = as_string "version" (arg 1);
+    sources = List.map (as_string "sources") (as_list "sources" (arg 2));
+    dependencies =
+      List.map (as_string "dependencies") (as_list "dependencies" (arg 3));
+    env_vars = List.map as_pair (as_list "env_vars" (arg 4));
+    builder_symbol = "stdenv.build";
+    totality_status = false;
+  }
+
 let derivation_of_initializer (cname: identifier) (e: texpr): derivation =
   match e with
+  | TFuncall (_, qid, args, _, _) ->
+     let called =
+       mod_name_string (source_module_name qid) ^ "."
+       ^ ident_string (original_name qid)
+     in
+     if PkgHelper.is_pure qid then stdenv_derivation cname args
+     else
+       err ("Derivation constant `" ^ ident_string cname
+            ^ "` must be a record constructor literal or a call to a known "
+            ^ "pure helper (`Stdenv.stdenv`); got `" ^ called ^ "`")
   | TRecordConstructor (_, fields) ->
      let slot n =
        match List.assoc_opt (make_ident n) fields with
@@ -136,7 +175,7 @@ let derivation_of_initializer (cname: identifier) (e: texpr): derivation =
      }
   | _ ->
      err ("Derivation constant `" ^ ident_string cname
-          ^ "` must be a record constructor literal")
+          ^ "` must be a record constructor literal or a `Stdenv.stdenv(...)` call")
 
 (** Extract every derivation declared by this module, sorted by name.
     [~totality:true] (pass `true` exactly when `!Compiler.pkg_totality`
