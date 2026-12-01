@@ -15,8 +15,13 @@
 # and `support_digest`. The job runs the chain at *two* work roots: the first
 # must build (`cached: false`), the second must hydrate (`cached: true`) with
 # the same `stored_digest` and `tree_digest` — the path-independence claim, not
-# just that the chain exits 0 — and each `tree_digest` must equal the value in
-# PLAN_avm_pkg.md §9.14's table, so output drift is red rather than a new key.
+# just that the chain exits 0 — and each `tree_digest`/`stored_digest` must
+# equal the value pinned from PLAN_avm_pkg.md §9.14's table, so output drift is
+# red rather than a new key. Each report also names the run's host/guest work
+# root pair and each stage's own `work_root`/`guest_work_root`; the extract
+# requires the guest half to be `/avm/work/stages/<name>` and the host half to
+# be that stage's directory under the root the step passed, so the uploaded
+# report shows where the build really ran.
 # It refuses a report that is not four successful hermetic stages (the runner
 # *degrades* rather than failing when a host denies user namespaces, so exit 0
 # alone does not prove the pivot tier ran), and uploads both logs and JSON
@@ -193,13 +198,44 @@ jobs:
               "busybox": "c383ab38a26fa441231324e258854fead61632ca92b0042a0b919ed9ebc492c2",
               "hello": "f05a2d87d990a0c3847ca7da097598aa868f3fd3714908f69bab8956694f351e",
           }
+          pinned_stored = {
+              "bootstrap_seed": "7e0c14c3ff9d07c01aa27d3be5904948104834369f13375d5c131967c34e38ee",
+              "musl": "2449b5a6add204217c477dc164c55afb1e4f76eb274874e6f3170edf5e72a80c",
+              "busybox": "6c682f2ae09eb51bff32896f4cba42d1067e7bc2edb215a9484f505de0d49172",
+              "hello": "feff8c14fab23916bca4cdc551c3b96140237d072d37d3f0a814ceefd22b154c",
+          }
 
           def read(name):
               log = pathlib.Path(name).read_text()
-              lines = [line for line in log.splitlines() if line.startswith("[{")]
+              lines = [line for line in log.splitlines() if line.startswith('{"work_root"')]
               if not lines:
                   sys.exit(f"{name} has no JSON report line")
-              report = json.loads(lines[-1])
+              doc = json.loads(lines[-1])
+              report = doc.get("stages")
+              if not isinstance(report, list):
+                  sys.exit(f"{name}: the report has no `stages` array")
+              if doc.get("guest_work_root") != "/avm/work":
+                  sys.exit(
+                      f"{name}: the run names guest root {doc.get('guest_work_root')!r}, "
+                      "expected /avm/work"
+                  )
+              if not isinstance(doc.get("work_root"), str):
+                  sys.exit(f"{name}: the run does not name its host work root")
+              for entry in report:
+                  want = f"/avm/work/stages/{entry.get('derivation')}"
+                  if entry.get("guest_work_root") != want:
+                      sys.exit(
+                          f"{name}: {entry.get('derivation')}: guest work root "
+                          f"{entry.get('guest_work_root')!r}, expected {want}"
+                      )
+                  root = entry.get("work_root")
+                  if not isinstance(root, str) or not root.endswith(
+                      f"/stages/{entry['derivation']}"
+                  ):
+                      sys.exit(
+                          f"{name}: {entry['derivation']}: host work root {root!r} "
+                          "is not its stage directory"
+                      )
               names = [entry.get("derivation") for entry in report]
               if names != expected:
                   sys.exit(f"{name} names {names}, expected {expected}")
@@ -214,10 +250,18 @@ jobs:
                       value = entry.get(field)
                       if not isinstance(value, str) or len(value) != 64:
                           sys.exit(f"{name}: {entry['derivation']}: {field} is not a sha256 ({value!r})")
-              return report
+              return doc
 
-          first = read("target/pkg-chain/chain.log")
-          second = read("target/pkg-chain/chain-b.log")
+          first_doc = read("target/pkg-chain/chain.log")
+          second_doc = read("target/pkg-chain/chain-b.log")
+          first, second = first_doc["stages"], second_doc["stages"]
+          for doc, suffix in ((first_doc, "work-a"), (second_doc, "work-b")):
+              if not doc["work_root"].endswith(f"/{suffix}"):
+                  sys.exit(
+                      f"the report names work root {doc['work_root']}, expected .../{suffix}"
+                  )
+          if first_doc["work_root"] == second_doc["work_root"]:
+              sys.exit("both runs report the same host work root")
 
           built = [entry["derivation"] for entry in first if entry.get("cached") is not False]
           if built:
@@ -238,22 +282,23 @@ jobs:
                       )
 
           moved = [
-              f"{entry['derivation']}: {entry['tree_digest']} != {pinned_trees[entry['derivation']]}"
+              f"{entry['derivation']}: {entry[field]} != {pins[entry['derivation']]}"
               for entry in first
-              if entry["tree_digest"] != pinned_trees[entry["derivation"]]
+              for field, pins in (("tree_digest", pinned_trees), ("stored_digest", pinned_stored))
+              if entry[field] != pins[entry["derivation"]]
           ]
           if moved:
               sys.exit(
-                  "tree digest moved from the pinned measurement "
+                  "digest moved from the pinned measurement "
                   "(update the pin and PLAN_avm_pkg.md §9.14 only with a reason): "
                   + "; ".join(moved)
               )
 
-          for name, report in (("report.json", first), ("report-second-root.json", second)):
+          for name, doc in (("report.json", first_doc), ("report-second-root.json", second_doc)):
               pathlib.Path("target/pkg-chain", name).write_text(
-                  json.dumps(report, indent=2, sort_keys=True) + "\n"
+                  json.dumps(doc, indent=2, sort_keys=True) + "\n"
               )
-              for entry in report:
+              for entry in doc["stages"]:
                   print(
                       entry["derivation"], entry["cached"],
                       entry["tree_digest"], entry["stored_digest"], entry["support_digest"],

@@ -1823,6 +1823,12 @@ fn cmd_build_chain(ctx: &Ctx, args: &[String]) -> Result<String, String> {
     let runner = Runner::new(sandbox).hermetic(hermetic);
     let store = open_store(ctx)?;
     let work = absolute_work(flag(args, "--work").unwrap_or("target/avm-build"))?;
+    // The pair every stage report names: the host directory the build ran in
+    // and the path its child saw. Only a hermetic run binds a guest root, so a
+    // degraded run reports `null` there rather than a path nothing mounted.
+    let guest_work_root = runner
+        .hermetic_active()
+        .then(|| PathBuf::from(avm_exec::HERMETIC_WORK_ROOT));
     let mut toolchain = avm_exec::HostToolchain {
         sysroot: flag(args, "--sysroot").map(PathBuf::from),
         path: args
@@ -1875,6 +1881,13 @@ fn cmd_build_chain(ctx: &Ctx, args: &[String]) -> Result<String, String> {
 
     let mut built: Vec<(String, StageResult)> = Vec::new();
     let mut report: Vec<serde_json::Value> = Vec::new();
+    let envelope = |stages: &[serde_json::Value]| {
+        serde_json::json!({
+            "work_root": work.display().to_string(),
+            "guest_work_root": guest_work_root.as_ref().map(|p| p.display().to_string()),
+            "stages": stages,
+        })
+    };
     for name in &graph.order {
         let value = derivations
             .iter()
@@ -1986,6 +1999,12 @@ fn cmd_build_chain(ctx: &Ctx, args: &[String]) -> Result<String, String> {
         // bakes its own prefix into generated files (musl-gcc's specs) then
         // still resolves through the dependency's `out`.
         let stage_dir = work.join("stages").join(name);
+        let stage_root = stage_dir.display().to_string();
+        let guest_stage_root = guest_work_root.as_ref().map(|_| {
+            avm_exec::hermetic_path(&work, &stage_dir)
+                .display()
+                .to_string()
+        });
         let builder = avm_exec::Builder::new(&runner, &store, work.clone())
             .with_runtime(runtime.clone())
             .with_work_dir(stage_dir.clone());
@@ -2037,6 +2056,8 @@ fn cmd_build_chain(ctx: &Ctx, args: &[String]) -> Result<String, String> {
             // report can tell an unchanged input from a cache that was not
             // consulted (the hashed value is what a mismatch is compared to).
             "support_digest": spec.support_digest,
+            "work_root": stage_root,
+            "guest_work_root": guest_stage_root,
             "files": outcome.files(),
             "bytes": outcome.bytes(),
             "sh": runtime_supplier.clone().unwrap_or_else(|| "host".to_string()),
@@ -2049,13 +2070,13 @@ fn cmd_build_chain(ctx: &Ctx, args: &[String]) -> Result<String, String> {
             return Err(format!(
                 "stage `{name}` failed ({})\n{}\nstderr:\n{}",
                 outcome.status(),
-                serde_json::Value::Array(report),
+                envelope(&report),
                 outcome.stderr()
             ));
         }
         built.push((name.clone(), outcome));
     }
-    Ok(serde_json::Value::Array(report).to_string())
+    Ok(envelope(&report).to_string())
 }
 
 /// Compile Austral source modules to an AVCE container, returning the
@@ -3383,7 +3404,7 @@ mod tests {
             serde_json::from_str::<serde_json::Value>(&json).unwrap()
         };
         let stage = |report: &serde_json::Value, name: &str| {
-            report
+            report["stages"]
                 .as_array()
                 .unwrap()
                 .iter()
@@ -3393,6 +3414,17 @@ mod tests {
         };
 
         let first = run();
+        assert_eq!(first["guest_work_root"], serde_json::Value::Null);
+        assert_eq!(
+            stage(&first, "alpha")["guest_work_root"],
+            serde_json::Value::Null,
+            "a degraded run has no guest root to name"
+        );
+        assert_eq!(
+            stage(&first, "alpha")["work_root"],
+            work.join("stages/alpha").display().to_string(),
+            "each stage names the host directory it ran in"
+        );
         assert_eq!(stage(&first, "alpha")["cached"], false);
         assert_eq!(stage(&first, "beta")["status"], "success");
         assert_eq!(stage(&first, "beta")["cached"], false);
@@ -3479,9 +3511,9 @@ mod tests {
 
         let support = stage_support_digest(&scripts).unwrap();
         let first = run();
-        assert_eq!(first[0]["cached"], false);
+        assert_eq!(first["stages"][0]["cached"], false);
         assert_eq!(
-            first[0]["support_digest"], support,
+            first["stages"][0]["support_digest"], support,
             "the report names the digest the stage's hash folded in"
         );
         assert_eq!(
@@ -3491,8 +3523,8 @@ mod tests {
 
         // Unchanged inputs, including the support file, are a cache hit.
         let second = run();
-        assert_eq!(second[0]["cached"], true);
-        assert_eq!(second[0]["support_digest"], support);
+        assert_eq!(second["stages"][0]["cached"], true);
+        assert_eq!(second["stages"][0]["support_digest"], support);
 
         write(&helper, b"second\n");
         let changed = stage_support_digest(&scripts).unwrap();
@@ -3502,12 +3534,11 @@ mod tests {
         );
         let third = run();
         assert_eq!(
-            third[0]["cached"],
-            false,
+            third["stages"][0]["cached"], false,
             "editing a support file must invalidate the stage that calls it"
         );
         assert_eq!(
-            third[0]["support_digest"], changed,
+            third["stages"][0]["support_digest"], changed,
             "the miss reports the digest that replaced the cached one"
         );
         assert_eq!(
@@ -3584,7 +3615,7 @@ mod tests {
             serde_json::from_str::<serde_json::Value>(&json).unwrap()
         };
         let stage = |report: &serde_json::Value, name: &str| {
-            report
+            report["stages"]
                 .as_array()
                 .unwrap()
                 .iter()
@@ -3594,6 +3625,12 @@ mod tests {
         };
 
         let first = run();
+        assert_eq!(first["guest_work_root"], avm_exec::HERMETIC_WORK_ROOT);
+        assert_eq!(
+            stage(&first, "alpha")["guest_work_root"],
+            format!("{}/stages/alpha", avm_exec::HERMETIC_WORK_ROOT),
+            "the stage names the path its child saw, not the caller's --work"
+        );
         assert_eq!(stage(&first, "alpha")["hermetic"], true);
         assert_eq!(stage(&first, "alpha")["cached"], false);
         assert_eq!(stage(&first, "beta")["status"], "success");

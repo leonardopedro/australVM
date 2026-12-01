@@ -2397,7 +2397,12 @@ completes there. It is the executor from §9.13 plus three rules:
    `stdlib/pkg/Bootstrap.aum` gained the `hello → busybox` edge for exactly
    this reason, which moved `hello`'s Merkle id to `81ad6f11…9a495`.
 3. **The report names the supplier per stage** (`"sh":"host"` or
-   `"busybox"`, `"hermetic":true`) instead of leaving the decision implicit,
+   `"busybox"`, `"hermetic":true`) instead of leaving the decision implicit.
+   It is `{"work_root", "guest_work_root", "stages": [...]}`: the run names
+   its host and guest root once, and every stage names its own `work_root` and
+   `guest_work_root` (`/avm/work/stages/<name>` when hermetic, `null` when the
+   host degraded), so a reader can see where a build really ran rather than
+   inferring it from the digests,
    and carries `"support_digest"` — the value the stage's `drv_hash` folded in
    — so a `"cached": false` entry can be read against the support files it was
    hashed with without re-running anything.
@@ -2518,7 +2523,10 @@ Measured 2026-11-30 at `--work target/avm-build-chain-e` and again at
 (`cached: false`), the second hydrates all four (`cached: true`) and reports
 the same `stored_digest` and `tree_digest` for each, which is the table below.
 A re-run at either root is also all-cached. Both columns are therefore
-properties of the inputs, not of `--work`.
+properties of the inputs, not of `--work`. Measured again with the store
+emptied: the first root built all four is genuinely a build (`cached: false`,
+no manifest to reuse), and the second root hydrated all four from it with the
+same digests, so the cached:false branch is exercised, not assumed.
 
 `.github/workflows/pkg-chain.yml` runs this chain weekly (and on changes to
 its own machinery): it builds the bridge and `avm-pkg`, verifies the four
@@ -2526,12 +2534,17 @@ tarballs' full sha256 digests, builds the sysroot, emits `plan.json`, and runs
 the chain at **two** work roots. The first must build (`cached: false`), the
 second must hydrate (`cached: true`) with the same `stored_digest` and
 `tree_digest` — the paragraph above as a check, not a prose claim — and every
-`tree_digest` must equal the value pinned in the table below, so a stage whose
-output bytes move is a failure rather than a new key. Both
+`tree_digest` and `stored_digest` must equal the value pinned from the table
+below, so a stage whose output bytes move is a failure rather than a new key. Both
 reports must be four `status: success` entries with `"hermetic": true`; the
 runner degrades to host paths instead of failing when a host denies user
-namespaces, so the report, not the exit status, is the evidence. Both logs and
-the two extracted reports are uploaded as `pkg-chain-report`.
+namespaces, so the report, not the exit status, is the evidence. Each report's
+run half must name the root pair (`guest_work_root` is `/avm/work`, the host
+`work_root` ends in the `work-a`/`work-b` the step passed, and the two runs'
+host roots differ), and each stage's `guest_work_root` must be
+`/avm/work/stages/<name>` with a host `work_root` that is that stage's
+directory. Both logs and the two extracted reports are uploaded as
+`pkg-chain-report`.
 
 Stage 2's split is counted strictly by **object**: a `-c` invocation whose
 `-o` target is under `obj/`. A link, or a configure probe that writes its

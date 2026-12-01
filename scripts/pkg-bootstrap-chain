@@ -119,9 +119,10 @@ if [ "$status" -ne 0 ]; then
     exit 1
 fi
 
-# The report is one JSON object per stage. Counting the literal fields is
-# enough here (the output is compact JSON, not re-rendered), and it keeps this
-# script free of a python dependency it would otherwise need on a bare host.
+# The report is an object whose `stages` array holds one JSON object per
+# stage. Counting the literal fields is enough here (the output is compact
+# JSON, not re-rendered), and it keeps this script free of a python dependency
+# it would otherwise need on a bare host.
 stages=$(printf '%s\n' "$report" | grep -o '"derivation":"[^"]*"' | wc -l)
 hermetic=$(printf '%s\n' "$report" | grep -o '"hermetic":true' | wc -l)
 degraded=$(printf '%s\n' "$report" | grep -o '"hermetic":false' | wc -l)
