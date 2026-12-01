@@ -2525,7 +2525,9 @@ its own machinery): it builds the bridge and `avm-pkg`, verifies the four
 tarballs' full sha256 digests, builds the sysroot, emits `plan.json`, and runs
 the chain at **two** work roots. The first must build (`cached: false`), the
 second must hydrate (`cached: true`) with the same `stored_digest` and
-`tree_digest` — the paragraph above as a check, not a prose claim. Both
+`tree_digest` — the paragraph above as a check, not a prose claim — and every
+`tree_digest` must equal the value pinned in the table below, so a stage whose
+output bytes move is a failure rather than a new key. Both
 reports must be four `status: success` entries with `"hermetic": true`; the
 runner degrades to host paths instead of failing when a host denies user
 namespaces, so the report, not the exit status, is the evidence. Both logs and

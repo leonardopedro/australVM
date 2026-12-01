@@ -15,10 +15,12 @@
 # and `support_digest`. The job runs the chain at *two* work roots: the first
 # must build (`cached: false`), the second must hydrate (`cached: true`) with
 # the same `stored_digest` and `tree_digest` — the path-independence claim, not
-# just that the chain exits 0. It refuses a report that is not four successful
-# hermetic stages (the runner *degrades* rather than failing when a host denies
-# user namespaces, so exit 0 alone does not prove the pivot tier ran), and
-# uploads both logs and JSON extracts — a red run still leaves the evidence.
+# just that the chain exits 0 — and each `tree_digest` must equal the value in
+# PLAN_avm_pkg.md §9.14's table, so output drift is red rather than a new key.
+# It refuses a report that is not four successful hermetic stages (the runner
+# *degrades* rather than failing when a host denies user namespaces, so exit 0
+# alone does not prove the pivot tier ran), and uploads both logs and JSON
+# extracts — a red run still leaves the evidence.
 name: pkg hermetic bootstrap chain
 
 on:
@@ -179,6 +181,18 @@ jobs:
 
           expected = ["bootstrap_seed", "musl", "busybox", "hello"]
           digests = ("tree_digest", "stored_digest", "support_digest")
+          # The output bytes themselves, from PLAN_avm_pkg.md §9.14's measured
+          # table. Equal digests across two roots only prove the key ignores the
+          # directory; these prove the tree still is the one that was measured,
+          # so a toolchain or stage-script change that moves the bytes is red
+          # rather than merely a new key. Update these (and the plan's table)
+          # only with a measured reason.
+          pinned_trees = {
+              "bootstrap_seed": "e56996e70ba6858dd877170cb51218f36309cb820cd3f2aaac6eb481573894a5",
+              "musl": "58b407af72906385f6eaeb7be11f782455898da3f47febbdcc1be75540707df8",
+              "busybox": "c383ab38a26fa441231324e258854fead61632ca92b0042a0b919ed9ebc492c2",
+              "hello": "f05a2d87d990a0c3847ca7da097598aa868f3fd3714908f69bab8956694f351e",
+          }
 
           def read(name):
               log = pathlib.Path(name).read_text()
@@ -222,6 +236,18 @@ jobs:
                           f"{a['derivation']}: {field} differs across roots "
                           f"({a[field]} vs {b[field]})"
                       )
+
+          moved = [
+              f"{entry['derivation']}: {entry['tree_digest']} != {pinned_trees[entry['derivation']]}"
+              for entry in first
+              if entry["tree_digest"] != pinned_trees[entry["derivation"]]
+          ]
+          if moved:
+              sys.exit(
+                  "tree digest moved from the pinned measurement "
+                  "(update the pin and PLAN_avm_pkg.md §9.14 only with a reason): "
+                  + "; ".join(moved)
+              )
 
           for name, report in (("report.json", first), ("report-second-root.json", second)):
               pathlib.Path("target/pkg-chain", name).write_text(
