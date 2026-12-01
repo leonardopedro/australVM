@@ -1650,6 +1650,20 @@ boundaries, and `.github/workflows/umbrella-weekly.yml`.
   nightly and `cargo-fuzz` are needed, and the sibling `../unfer` checkout
   must exist.
 
+  Pushed as `514ed2de` and merged as `b958179a`, which triggered the workflow's
+  first push run at that head (id `46653397368`, 2026-12-01, read through the
+  public API). The `--fuzz-dir fuzz` fix is visible in it: the fuzz step ran
+  7m29s instead of failing in its first second (the head before it, `518d17d29e`,
+  had failed at once with `Error: could not find a cargo project`), and it still
+  exited 1 with no log read here (the log endpoint needs admin rights on this
+  public repository). **`nightly-lane` failed on a count this step moved:**
+  `ASAN_UMBRELLA_LIB` ran 159 tests against a pinned 158, because
+  `a_control_character_in_a_name_still_builds_the_engine` joined
+  `project::tests`. Reproduced locally — `python3 scripts/test-umbrella --lane
+  nightly --strict --json` → 4 pass, 1 fail, exit 1, the failing detail being
+  `ran 159 tests, pinned 158` — and the pin in `scripts/test-umbrella` now reads
+  159 (the other four cases were already green on the same run).
+
 1. Fuzz CLI, JSON project, Cargo stream, CPS header/IR, descriptor text, status
    tags, handle words, and worker IPC under size/depth limits; save minimized
    reproducers. All eight boundaries now have a corpus (steps 1–2, 5–6, 10);
