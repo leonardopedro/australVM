@@ -25,7 +25,9 @@ on:
       - "umbrella/Cargo.toml"
       - "umbrella/Cargo.lock"
       - "umbrella/src/cargo.rs"
+      - "umbrella/src/cli.rs"
       - "umbrella/src/interface.rs"
+      - "umbrella/src/project.rs"
       - "umbrella/src/worker.rs"
       - "umbrella/tests/fuzz_*.rs"
       - "safestos/adapter-rt/**"
@@ -37,7 +39,9 @@ on:
       - "umbrella/Cargo.toml"
       - "umbrella/Cargo.lock"
       - "umbrella/src/cargo.rs"
+      - "umbrella/src/cli.rs"
       - "umbrella/src/interface.rs"
+      - "umbrella/src/project.rs"
       - "umbrella/src/worker.rs"
       - "umbrella/tests/fuzz_*.rs"
       - "safestos/adapter-rt/**"
@@ -114,11 +118,14 @@ jobs:
       # Each target is bounded so the weekly job has a predictable cost. The
       # committed seed corpus is used automatically; a crash exits non-zero
       # and leaves `crash-*` under fuzz/artifacts/<target>/.
+      # Run from the repository root: cargo-fuzz looks for `fuzz/Cargo.toml`
+      # under a cargo project, and the root is where this standalone fuzz
+      # crate sits (the repository root is not itself a cargo package, so
+      # `--fuzz-dir` names the crate explicitly).
       - name: fuzz each boundary for two minutes
-        working-directory: fuzz
         run: |
-          for target in cargo_stream descriptor frames; do
+          for target in cargo_stream descriptor frames project_json cli; do
             echo "::group::$target"
-            cargo +nightly fuzz run "$target" -- -max_total_time=120 -print_final_stats=1
+            cargo +nightly fuzz run "$target" --fuzz-dir fuzz -- -max_total_time=120 -print_final_stats=1
             echo "::endgroup::"
           done

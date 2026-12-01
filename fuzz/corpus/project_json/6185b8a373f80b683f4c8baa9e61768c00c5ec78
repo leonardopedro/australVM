@@ -1,0 +1,14 @@
+{
+  "schema": 1,
+  "profile": "trusted-native",
+  "module": {"name": "demo", "sources": ["Demo.aum"]},
+  "identity": {"user": "did:unfe",
+  "module": {"name": "demo", "sources": ["Demo.aum"]},
+  "identity": {"user": "did:unfer:alice"},
+  "build": {"allowed": true, "crate": "modules/rscrate"},
+  "load": {"allowed": true, "providerd": {"allowed": true, "crrate": "modules/rscrate"},
+  "load": {"allowed": true, "providerd": {"allowed": true, "crate": "modulesÙrscrate"},
+  "load": {"allowetrusted": {
+    "lock_sm"]
+  }
+}

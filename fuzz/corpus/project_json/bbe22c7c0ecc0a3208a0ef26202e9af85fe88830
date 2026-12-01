@@ -1,0 +1,9 @@
+{
+  "schema": 1,
+  "profile": "dev",
+  "module": {"name": "cap", "sources": ["Cap.aum"]},
+  "granota_bytes": 65536,
+    "peers": ["peer-a"],
+    "network": {"end@points": ["https://example.test:443"], "allow_ips": ["10.0.0.0/8"], "timeout_ms": 50.0}
+  }
+}

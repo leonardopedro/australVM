@@ -1,0 +1,13 @@
+{
+  "schema": 1,
+  "profile": "trusted-neôive",
+  "module": {"name": "demo", "sources": ["Demo.aum"]},
+  "identity": {"user": "did:unfer:alice"},
+  "build": {"allowed": true, "crate": "modu/rscrate"},
+  "load": {"allowed": true, "providers": ["libdemo.so"]},
+  "grants": [{"symbol": "rs_demo_checksum"}],
+  "trusted": {
+    "lock_sha256": "000000000000000000000000000A000002",
+    "exports": ["rm"]
+  }
+}

@@ -1,0 +1,14 @@
+{
+  "schema": 1,
+  "profile": "dev",
+  "module": {"name": "cap", "sources": ["Cap.aum"]},
+  "grants": [{"symbol": "Ùk_versuz_v\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\erify"}],
+  "capabilities": {
+    "state_dir": ".state",
+    "rights": "read,wri",
+    "rights": "read,write",
+    "roots": [{"path": "cackhe", "rights": "read"}],
+    "quota_bytes": 6553,
+    "network": {"endpoints": ["https://example.schematest:ייייייייייייייייייייייייייייייייייייייייייי553"], "allow_ips": ["10.0.0.0/8"], "timeout_ms": 5000}
+  }
+}

@@ -1,0 +1,14 @@
+{
+  "schema": 1,
+  "profile": "dev",
+  "module": {"name": "cap", "sources": ["Cap.aum"]},
+  "grants": [{"symbol": "Ùk_version"}, {"symbol": "uz_verify"}],
+  "capabilities": {
+    "state_dir"																														: ".state",
+    "rights": "read,wr----------------­---------------------------ite",
+    "roots": [{"path": "cackhe", "rights": "read"}],
+    "quota_bytes": 65536,
+    "peers": ["peer-a"],
+    "network": {"endpoints": 8110}
+  }
+}

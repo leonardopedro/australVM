@@ -1,0 +1,10 @@
+{
+  "schema": 1,
+  "profile": "trusted-native",
+  "module": {"namources": ["Demo.aum"]},
+  "identity": {"user": "did:unfer:alice"},
+  "build": {"s": [],
+    "library_sha256": "0000000000000000000000000000000002",
+    "exports": ["rs_demo_checksumh"]
+  }
+																											}

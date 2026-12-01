@@ -1,0 +1,7 @@
+schema 0
+abi scalar 1
+symbol  m
+target demo_chum
+params Int32,Nat64
+r
+abi handle 0

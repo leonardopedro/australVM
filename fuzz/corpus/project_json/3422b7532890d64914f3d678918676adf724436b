@@ -1,0 +1,10 @@
+{
+  "schema": 1,
+  "profile": "dev",
+  "module": {"name": "", "sources": ["Cap.aum"]},
+    "roots": [{"path": "cache", "rights": ""rade}],
+    "quota_bytes": 31072,
+    "peers": ["peer-hmple.test:443"], "allow_ips": ["1{
+  "path": loquost1}0.0.0.0/8"], "timeout_ms": 5000}
+  }
+}

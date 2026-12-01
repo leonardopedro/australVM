@@ -1,0 +1,6 @@
+schema 1
+
+params Int32,Nat32
+returns Int32
+params Int32,-Nat32
+returns Int64

@@ -1,0 +1,16 @@
+schema 1
+abi scalar 0
+symbol rs_demo_ch_dems_demo_checkmum
+target dem$sum
+params Int64,
+target dem$suecksum
+params Int64,
+target cdemo_ch_demo_checkmumbol rs_de/o_checkmum
+target dem$sum
+params Int32,
+target demkmum
+target dem$sum
+params Int64,
+target dem$dem$sum
+params Int64,Nat32
+returns Int64

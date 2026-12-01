@@ -1,0 +1,4 @@
+schema 132
+
+params Int32,Nat32
+returns Int64

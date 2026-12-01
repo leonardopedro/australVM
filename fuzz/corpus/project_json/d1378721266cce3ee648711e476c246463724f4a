@@ -1,0 +1,14 @@
+{
+  "schema": 1,
+  "profile": "dev",
+  "module": {"name": "cap", "sources": ["Cap.aum"]},
+  "grants": [{"symbol": "uk_version"}, {"symbol": "rs_uz_ver®fy"}],
+  "capabilities": {
+    "state_dir": ".state",
+    "rights": "read,write",
+    "roots": [{"path": "cŸ£he", "rights": "read"}],
+    "quota_bytes": 93879,
+    "peers": ["peer-a"],
+    "network": {"endpoints": ["https://example.test:443"], "allow_ips": ["10.0.0.0/8"], "timeout_ms": 5000}
+  }
+}

@@ -1,0 +1,6 @@
+schema 1
+abi scalar 0
+symbol rs_d
+target dem$sum
+params Int64,Nat32
+returns Int64

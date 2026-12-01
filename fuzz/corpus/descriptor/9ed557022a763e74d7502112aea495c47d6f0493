@@ -1,0 +1,6 @@
+schema 1
+abi scalar 1
+symbol ck
+target demo_chum
+params Int32,Nat64
+returns Int32

@@ -1,0 +1,11 @@
+{
+  "schema": 2,
+  "profile": {"name": "cap", "sources": ["CAp.aum"]},
+  "grants": [{"symbol": "uk_version"}, {"symbol": "uz_verify"}],
+  "capabilities": {
+    "state_dir": ".state",
+    "rights": "read,write",
+    "roots": [{"path": "cackhe", "rights": "read"}],
+  "network": {"endpoints": ["0.0.0/8"], "timeout_ms": 5000}
+  }
+}

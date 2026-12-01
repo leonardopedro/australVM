@@ -1,0 +1,8 @@
+{
+  "schema": 1,
+  "profile": "dev",
+  "module": {"name": "cap", "sources": ["Cap.aum"]},
+  "grants": [{"sy‹“": "uk_vers"}, {"symbots": "read"}],
+    "quota_bs": 5000}
+  }
+}

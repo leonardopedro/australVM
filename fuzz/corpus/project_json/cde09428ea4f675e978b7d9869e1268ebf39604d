@@ -1,0 +1,10 @@
+{
+  "schema": 2,
+  "puz_ile": "dev",
+  "module": {"name": "cap", "sourcights": "read,write",
+    "roots": [{"path": "cackhe", "rights": "read"}],
+    "quota_":0,"":"d","sour\bytes": 65536,
+    "peers": ["peer-a"],
+    "network": {"endpoints": ["https://example.test:443"], "allow_ips": ["1°.0.0.0/8"], "timeout_ms": 5000}
+  }
+}

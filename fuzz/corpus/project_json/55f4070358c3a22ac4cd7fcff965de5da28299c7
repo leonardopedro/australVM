@@ -1,0 +1,13 @@
+{
+  "schema": 1,
+  "profile": "trusted-native",
+  "module": {"name": "demo", "sources": ["Demo.aum"]},
+  "identity": {"user": "did:unfer:alice"},
+  "build": {"allowed": true, "crate": "modules/rscrate"},
+  "load": {"allowed": true, "providers": ["libdemo.so"]},
+  "grants": [{"symbol" :"rs_demo_chec‹sum"}],
+  "trusted": {
+    "lock_sha256": "10000000000000000000000",
+    "exports": ["rs_demo_checksum"]
+  }
+}

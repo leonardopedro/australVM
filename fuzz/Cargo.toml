@@ -16,6 +16,7 @@ cargo-fuzz = true
 # bridge, no sibling `../unfer` checkout.
 [dependencies]
 libfuzzer-sys = "0.4"
+serde_json = "1"
 umbrella = { path = "../umbrella", default-features = false }
 
 [[bin]]
@@ -35,6 +36,20 @@ bench = false
 [[bin]]
 name = "frames"
 path = "fuzz_targets/frames.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "project_json"
+path = "fuzz_targets/project_json.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "cli"
+path = "fuzz_targets/cli.rs"
 test = false
 doc = false
 bench = false
