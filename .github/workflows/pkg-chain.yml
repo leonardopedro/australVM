@@ -12,11 +12,13 @@
 #
 # The report is the JSON line `scripts/pkg-bootstrap-chain` prints: one object
 # per stage with `status`, `cached`, `hermetic`, `tree_digest`, `stored_digest`
-# and `support_digest`. The job extracts it, refuses a report that is not four
-# successful hermetic stages (the runner *degrades* rather than failing when a
-# host denies user namespaces, so exit 0 alone does not prove the pivot tier
-# ran), and uploads both the log and the extracted JSON — a red run still
-# leaves the evidence behind.
+# and `support_digest`. The job runs the chain at *two* work roots: the first
+# must build (`cached: false`), the second must hydrate (`cached: true`) with
+# the same `stored_digest` and `tree_digest` — the path-independence claim, not
+# just that the chain exits 0. It refuses a report that is not four successful
+# hermetic stages (the runner *degrades* rather than failing when a host denies
+# user namespaces, so exit 0 alone does not prove the pivot tier ran), and
+# uploads both logs and JSON extracts — a red run still leaves the evidence.
 name: pkg hermetic bootstrap chain
 
 on:
@@ -153,49 +155,83 @@ jobs:
 
       # `tee` with pipefail keeps the chain's exit status, so a failed stage is
       # a red step; the report line (if any) is still in the log for upload.
-      - name: run the chain
+      - name: run the chain at the first work root
         run: |
           set -o pipefail
-          nix develop -c ./scripts/pkg-bootstrap-chain --work target/pkg-chain/work 2>&1 \
+          nix develop -c ./scripts/pkg-bootstrap-chain --work target/pkg-chain/work-a 2>&1 \
             | tee target/pkg-chain/chain.log
 
-      - name: extract the report and require four hermetic stages
+      # Same inputs, different directory: the derivation key no longer names
+      # the work root, so this must be a cache hit that materializes the first
+      # root's output — the invariant the path-independent work root exists for.
+      - name: run the chain again at a second work root
+        run: |
+          set -o pipefail
+          nix develop -c ./scripts/pkg-bootstrap-chain --work target/pkg-chain/work-b 2>&1 \
+            | tee target/pkg-chain/chain-b.log
+
+      - name: extract both reports and require hydration with identical digests
         run: |
           nix develop -c python3 - <<'PY'
           import json
           import pathlib
           import sys
 
-          log = pathlib.Path("target/pkg-chain/chain.log").read_text()
-          lines = [line for line in log.splitlines() if line.startswith("[{")]
-          if not lines:
-              sys.exit("chain.log has no JSON report line")
-          report = json.loads(lines[-1])
-
           expected = ["bootstrap_seed", "musl", "busybox", "hello"]
-          names = [entry.get("derivation") for entry in report]
-          if names != expected:
-              sys.exit(f"report names {names}, expected {expected}")
+          digests = ("tree_digest", "stored_digest", "support_digest")
 
-          failed = [entry["derivation"] for entry in report if entry.get("status") != "success"]
-          if failed:
-              sys.exit(f"stages that did not succeed: {failed}")
+          def read(name):
+              log = pathlib.Path(name).read_text()
+              lines = [line for line in log.splitlines() if line.startswith("[{")]
+              if not lines:
+                  sys.exit(f"{name} has no JSON report line")
+              report = json.loads(lines[-1])
+              names = [entry.get("derivation") for entry in report]
+              if names != expected:
+                  sys.exit(f"{name} names {names}, expected {expected}")
+              failed = [entry["derivation"] for entry in report if entry.get("status") != "success"]
+              if failed:
+                  sys.exit(f"{name}: stages that did not succeed: {failed}")
+              degraded = [entry["derivation"] for entry in report if entry.get("hermetic") is not True]
+              if degraded:
+                  sys.exit(f"{name}: stages outside the pivot tier (hermetic != true): {degraded}")
+              for entry in report:
+                  for field in digests:
+                      value = entry.get(field)
+                      if not isinstance(value, str) or len(value) != 64:
+                          sys.exit(f"{name}: {entry['derivation']}: {field} is not a sha256 ({value!r})")
+              return report
 
-          degraded = [entry["derivation"] for entry in report if entry.get("hermetic") is not True]
-          if degraded:
-              sys.exit(f"stages ran outside the pivot tier (hermetic != true): {degraded}")
+          first = read("target/pkg-chain/chain.log")
+          second = read("target/pkg-chain/chain-b.log")
 
-          for entry in report:
-              for field in ("tree_digest", "stored_digest", "support_digest"):
-                  value = entry.get(field)
-                  if not isinstance(value, str) or len(value) != 64:
-                      sys.exit(f"{entry['derivation']}: {field} is not a sha256 ({value!r})")
+          built = [entry["derivation"] for entry in first if entry.get("cached") is not False]
+          if built:
+              sys.exit(f"the first root reused a manifest instead of building: {built}")
 
-          pathlib.Path("target/pkg-chain/report.json").write_text(
-              json.dumps(report, indent=2, sort_keys=True) + "\n"
-          )
-          for entry in report:
-              print(entry["derivation"], entry["cached"], entry["tree_digest"], entry["support_digest"])
+          hydrated = [entry["derivation"] for entry in second if entry.get("cached") is not True]
+          if hydrated:
+              sys.exit(f"the second root rebuilt instead of hydrating: {hydrated}")
+
+          for a, b in zip(first, second):
+              if a["derivation"] != b["derivation"]:
+                  sys.exit("the two reports are not in the same stage order")
+              for field in digests:
+                  if a[field] != b[field]:
+                      sys.exit(
+                          f"{a['derivation']}: {field} differs across roots "
+                          f"({a[field]} vs {b[field]})"
+                      )
+
+          for name, report in (("report.json", first), ("report-second-root.json", second)):
+              pathlib.Path("target/pkg-chain", name).write_text(
+                  json.dumps(report, indent=2, sort_keys=True) + "\n"
+              )
+              for entry in report:
+                  print(
+                      entry["derivation"], entry["cached"],
+                      entry["tree_digest"], entry["stored_digest"], entry["support_digest"],
+                  )
           PY
 
       - name: upload the chain report
@@ -205,6 +241,8 @@ jobs:
           name: pkg-chain-report
           path: |
             target/pkg-chain/chain.log
+            target/pkg-chain/chain-b.log
             target/pkg-chain/report.json
+            target/pkg-chain/report-second-root.json
           if-no-files-found: warn
           retention-days: 30
