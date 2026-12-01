@@ -4292,6 +4292,46 @@ else
         printf '%s\n' "$_pc_out" | tail -2 | sed 's/^/    /' >&2
         check "pkg: a degraded chain run exits 1 and does not claim hermeticity" false
     fi
+    # The chain script also refuses a report whose run-level `work_root` is not
+    # the `--work` it was given. A stub engine answers that question without a
+    # build: it prints a four-stage hermetic envelope for a directory the
+    # script never named (exit 1, naming both roots) and for the one it did
+    # (exit 0), so the comparison is exercised in both directions.
+    _pc_stub="$_pc_tmp/stub-avm-pkg"
+    cat >"$_pc_stub" <<'STUB'
+#!/bin/sh
+case "$*" in
+    *build-chain*)
+        printf '{"work_root":"%s","guest_work_root":"/avm/work","stages":[' "$STUB_ROOT"
+        i=0
+        while [ "$i" -lt 4 ]; do
+            [ "$i" -gt 0 ] && printf ','
+            printf '{"derivation":"s%s","hermetic":true}' "$i"
+            i=$((i + 1))
+        done
+        printf ']}\n'
+        ;;
+esac
+exit 0
+STUB
+    chmod +x "$_pc_stub"
+    _pc_root="$(realpath -m "$_pc_tmp/work-stub")"
+    _pc_mismatch=0
+    STUB_ROOT=/somewhere/else "$_pc_chain" --avm-pkg "$_pc_stub" --work "$_pc_root" \
+        >"$_pc_tmp/stub-bad.log" 2>&1 || _pc_mismatch=$?
+    _pc_match=0
+    STUB_ROOT="$_pc_root" "$_pc_chain" --avm-pkg "$_pc_stub" --work "$_pc_root" \
+        >"$_pc_tmp/stub-ok.log" 2>&1 || _pc_match=$?
+    if [ "$_pc_mismatch" -eq 1 ] &&
+        grep -q "not the --work this script passed ('$_pc_root')" "$_pc_tmp/stub-bad.log" &&
+        [ "$_pc_match" -eq 0 ] &&
+        grep -q 'completed hermetically' "$_pc_tmp/stub-ok.log"; then
+        check "pkg: the chain script refuses a report about another work root" true
+    else
+        echo "  stub report: mismatch exit $_pc_mismatch (want 1), match exit $_pc_match (want 0)" >&2
+        tail -2 "$_pc_tmp/stub-bad.log" | sed 's/^/    /' >&2
+        check "pkg: the chain script refuses a report about another work root" false
+    fi
     rm -rf "$_pc_tmp"
 fi
 
