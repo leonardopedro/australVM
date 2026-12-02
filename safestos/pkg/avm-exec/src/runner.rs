@@ -22,10 +22,12 @@
 //! grants the pivot tier — probed, never assumed — the child is moved into a
 //! fresh tmpfs root with `pivot_root`, the old root is detached, and only the
 //! declared runtime closure is visible: `/nix/store` read-only, the staging
-//! directory at its own path, the program and its `#!` interpreter, `/proc`
-//! and `/dev/fd`. `/usr`, `/bin`, `/etc`, `/home` and `/tmp` do not exist in
-//! that root, which is what makes "forbid /bin,/usr,/tmp" a mount fact rather
-//! than a scrubbed environment plus a staging cwd. The tier needs userns,
+//! directory at its own path, the program and its `#!` interpreter, the host's
+//! `/bin/sh`, `/proc` and `/dev/fd`. `/usr`, `/etc`, `/home` and `/tmp` do not
+//! exist in that root, and `/bin` holds only that shell — a script the child
+//! spawns names `#!/bin/sh` and the kernel resolves it inside the root, so the
+//! entry cannot be left out. That is what makes "forbid /bin,/usr,/tmp" a mount
+//! fact rather than a scrubbed environment plus a staging cwd. The tier needs userns,
 //! mount, pid and a store `umount`; a host that grants less keeps the
 //! non-pivot runner and says so in [`Isolation`].
 //!
@@ -355,10 +357,10 @@ impl Runner {
                 }
             }
             c.arg("--");
-            c.arg(exe);
+            c.arg(&exe);
             c
         } else {
-            Command::new(exe)
+            Command::new(&exe)
         };
         cmd.args(args);
         cmd.current_dir(cwd);
@@ -457,8 +459,16 @@ impl Runner {
         } else {
             None
         };
+        // A hermetic root has no host PATH, so a bare name (`sh`, `tar`) is
+        // resolved here and the absolute path is what gets bound and `exec`ed;
+        // handing the bare name to the bind layer would open it relative to
+        // this process and fail with ENOENT.
+        let exe: OsString = match &root {
+            Some(_) => resolve_program(exe)?.into_os_string(),
+            None => exe.to_os_string(),
+        };
         let binds = match &root {
-            Some(_) => hermetic_binds(exe)?,
+            Some(_) => hermetic_binds(&exe)?,
             None => Vec::new(),
         };
 
@@ -488,10 +498,10 @@ impl Runner {
                 }
             }
             c.arg("--");
-            c.arg(exe);
+            c.arg(&exe);
             c
         } else {
-            Command::new(exe)
+            Command::new(&exe)
         };
         cmd.args(args);
         cmd.current_dir(stage.path());
@@ -502,7 +512,7 @@ impl Runner {
         if let Some(root) = &root {
             cmd.env("AVM_HERMETIC_ROOT", root.path());
             cmd.env("AVM_HERMETIC_CWD", stage.path());
-            cmd.env("AVM_HERMETIC_PROGRAM", exe);
+            cmd.env("AVM_HERMETIC_PROGRAM", &exe);
             cmd.env("AVM_HERMETIC_BINDS", binds.join("\n"));
         }
         for (k, v) in extra_env {
@@ -553,8 +563,9 @@ fn resolve_program(program: &OsStr) -> Result<PathBuf, RunnerError> {
 /// runtime closure (`/nix/store`, the staging directory at its own path, the
 /// program and its `#!` interpreter), `/proc` and `/dev/fd`, then
 /// `pivot_root` into it, the old root detached, and the child `exec`ed from
-/// the staging directory. Everything else the host has — `/usr`, `/bin`,
-/// `/etc`, `/home`, `/tmp` — is simply not in the new root.
+/// the staging directory. Everything else the host has — `/usr`, `/etc`,
+/// `/home`, `/tmp`, and all of `/bin` but the shell a `#!` line names — is
+/// simply not in the new root.
 const HERMETIC_PRELUDE: &str = r#"set -e
 root=$AVM_HERMETIC_ROOT
 stage=$AVM_HERMETIC_CWD
@@ -625,7 +636,28 @@ fn hermetic_binds(program: &OsStr) -> Result<Vec<String>, RunnerError> {
             binds.push(format!("{}\n{}", resolved.display(), interp));
         }
     }
+    if let Some(shell) = host_shell_bind() {
+        if !binds.iter().any(|bind| bind == &shell) {
+            binds.push(shell);
+        }
+    }
     Ok(binds)
+}
+
+/// The host's `/bin/sh` bound at `/bin/sh`.
+///
+/// The program's own `#!` line is not the only one resolved inside the root: a
+/// build is a shell running `./configure`, and the *kernel* resolves that
+/// script's `#!/bin/sh` while the child is already in the pivot root, where the
+/// only shell is whatever this function binds. NixOS has `/bin/sh` as a store
+/// symlink and a conventional distribution has a `dash` outside the store, so
+/// the resolved target is what gets bound and the path stays `/bin/sh`.
+///
+/// Absence is not an error: the prelude itself is started as `/bin/sh`, so a
+/// host without one has already failed before any root exists.
+fn host_shell_bind() -> Option<String> {
+    let resolved = std::fs::canonicalize("/bin/sh").ok()?;
+    Some(format!("{}\n/bin/sh", resolved.display()))
 }
 
 #[cfg(test)]
@@ -766,8 +798,8 @@ mod tests {
 
     /// The pivot tier, measured: a hermetic child runs with `/nix/store`, its
     /// staged cwd and shell builtins, while the host's `/usr`, `/etc`, `/home`
-    /// and `/tmp` are not in its root at all (`/bin` holds only the bound
-    /// interpreter). On a host that grants no pivot tier this records the
+    /// and `/tmp` are not in its root at all and `/bin` holds only the bound
+    /// `/bin/sh`. On a host that grants no pivot tier this records the
     /// degradation instead of asserting it away.
     #[test]
     fn a_hermetic_child_sees_no_host_tree() {
@@ -827,5 +859,53 @@ mod tests {
         );
         assert!(stdout.contains("store=yes"), "{stdout}");
         assert!(stdout.contains("input=staged-bytes"), "{stdout}");
+    }
+
+    /// A `#!/bin/sh` script the child spawns must run inside the root.
+    ///
+    /// The program here is a bare `sh`, so the root carries the resolved
+    /// store bash and nothing else that answers `/bin/sh`: without that bind
+    /// the kernel cannot find the interpreter for the script the child runs and
+    /// the spawn fails with "bad interpreter", which is what a host whose
+    /// `/bin/sh` is not in `/nix/store` exposed in CI.
+    #[test]
+    fn a_hermetic_child_can_run_a_bin_sh_script() {
+        let sandbox = Sandbox::new(
+            serde_json::json!([]),
+            "permit(principal, action, resource);",
+        )
+        .unwrap();
+        let runner = Runner::new(sandbox).hermetic(true);
+        if !runner.hermetic_active() {
+            eprintln!(
+                "host grants no pivot tier ({:?}); the `/bin/sh` bind is not \
+                 demonstrated here",
+                runner.isolation()
+            );
+            return;
+        }
+        // The script is executable before the run and *spawned by path*, so the
+        // kernel, not the shell, resolves the `#!` line: the root carries no
+        // `chmod` to set that bit once it exists.
+        let tree = tempfile::tempdir().unwrap();
+        let script = tree.path().join("greet");
+        std::fs::write(&script, b"#!/bin/sh\nprintf 'SCRIPT_OK\\n'\n").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let out = runner
+            .run_in(
+                "Execute",
+                "sh",
+                &["-c".into(), "./greet".into()],
+                tree.path(),
+                &[],
+            )
+            .expect("permitted builder must run");
+        assert!(
+            out.status.success(),
+            "a `#!/bin/sh` script must run in the root: {out:?}"
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.contains("SCRIPT_OK"), "stdout: {stdout:?}");
     }
 }
