@@ -665,8 +665,8 @@ shell, so the `nix-shell -p python3 --run …` wrapper is part of each command:
   eight read-only scripts listed in `READ_ONLY_CONTROLS` — the four §W3/§W9.3
   cell controls, `w5-arch-gap-control`, `w3-approval-state-drift-control`, and
   the two L11 controls (`l11a-ordering`, `l11b-conversion`) — then
-  `obj-drift-control` alone, because
-  that one edits the tree and rebuilds. `make test` depends on it. The two
+  `obj-drift-control` and `subst-obligation-drift-control` serially, because
+  those edit the tree and rebuild. `make test` depends on it. The two
   parallel halves together measure 1h25m27s serial against 1h01m31s at two jobs
   (2026-11-18, before the two L11 controls joined the loop; the ~30% saving is
   the point, not the wall clock). It never

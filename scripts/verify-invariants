@@ -4023,6 +4023,12 @@ check "L12.3: the citation control points the gate at a scratch table" \
 check_py "L13.2: the scoped substitution obligation and its negative fixtures" \
     python3 "$repo_root/scripts/check-subst-obligation"
 
+check "L13.2: the substitution gate has a negative control" \
+    test -x "$repo_root/scripts/subst-obligation-drift-control"
+
+check "L13.2: the substitution control is wired into make drift-controls" \
+    grep -q 'subst-obligation-drift-control' "$repo_root/Makefile"
+
 # --- L11c: the range-wrapper pilot --------------------------------------------------
 #
 # The pilot is opt-in by shape (a `base`/`off`/`len` record, grounded measures, a

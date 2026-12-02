@@ -140,8 +140,8 @@ HOST_LOADER = /lib64/ld-linux-x86-64.so.2
 # Concurrency is sound because the controls are independent: each writes only
 # its own scratch copy, takes its own `TMPDIR` for the gate's `mktemp -d` roots,
 # and reads the repository without writing it. The exception is
-# `obj-drift-control`, which edits the tree and rebuilds the compiler, so it
-# stays last and serial. Measured 2026-11-18 on a two-core host, everything
+# `obj-drift-control` and `subst-obligation-drift-control`, which edit the tree
+# and rebuild, so they stay last and serial. Measured 2026-11-18 on a two-core host, everything
 # holding either way: the then-14 `w3-drift-controls` cases take 62m43s at -j 1
 # and 44m9s at -j 2 (`mm0-toolchain-gap` joined as the 15th afterwards; 15/15 in
 # 18m49s at -j 12 on 2026-11-20), the read-only controls 22m44s serial and
@@ -235,6 +235,8 @@ drift-controls: | check-bridge-fresh stage-bridge
 	    fi; \
 	  fi; \
 	  rm -f "$$obj_log" "$$obj_log.stripped"; exit "$$rc"
+	@echo "--- scripts/subst-obligation-drift-control (edits the tree, rebuilds: serial)"
+	@bash scripts/subst-obligation-drift-control
 
 # ── Drift controls in both shells ───────────────────────────────────────────
 # `drift-controls` runs in whatever shell it is invoked from, and one of its

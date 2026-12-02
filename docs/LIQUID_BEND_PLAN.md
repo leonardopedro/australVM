@@ -929,7 +929,13 @@ result, refused by the graph's verdict) and `shadow --naive` (substitution by
 spelling rewrites the inner binder of the same name; the scoped path is what
 discharges). `scripts/check-subst-obligation` pins all six, the export's four
 required pieces, and the witness; `verify-invariants` runs it, reporting a
-missing `netcert` as a `[gap]`.
+missing `netcert` as a `[gap]`. `scripts/subst-obligation-drift-control` is the
+gate's negative control: it mutates the checker's identity comparison to a
+spelling comparison (and stops it honouring a shadowing binder) in place,
+rebuilds, and requires the gate to refuse the `shadow` case by name while the
+positive case still passes; the source is restored and re-verified, and
+`make drift-controls` runs it serially beside `obj-drift-control`, since it
+edits the tree and rebuilds.
 
 This is not a conversion decision procedure: there is no second normalizer,
 and general Lean export, unknown primitive types and arbitrary λΠ conversion
