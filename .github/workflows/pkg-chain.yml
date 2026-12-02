@@ -22,11 +22,12 @@
 # requires the guest half to be `/avm/work/stages/<name>` and the host half to
 # be that stage's directory under the root the step passed, so the uploaded
 # report shows where the build really ran.
-# The stages unpack two `.tar.bz2` sources, which Nix's GNU tar does with
-# `lbzip2`; that binary comes from the devshell (`flake.nix`), not from the
-# runner image, so running the chain outside `nix develop` is unsupported. The
-# unpack itself runs with a scrubbed PATH, so `avm-exec` names the compressor's
-# directory explicitly rather than relying on the caller's environment. The
+# The stages unpack two `.tar.bz2` and two `.tar.gz` sources, which Nix's GNU
+# tar does with `lbzip2` and `gzip`; those binaries come from the devshell
+# (`flake.nix`), not from the runner image, so running the chain outside
+# `nix develop` is unsupported. The unpack itself runs with a scrubbed PATH, so
+# `avm-exec` names each compressor's directory explicitly rather than relying on
+# the caller's environment. The
 # pivot root carries only `/bin/sh` under `/bin`: tcc's `configure` is a
 # `#!/bin/sh` script the stage shell spawns, so the kernel resolves that line
 # inside the root and the bind is what it finds. The bound binary is the shell
