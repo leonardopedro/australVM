@@ -3999,6 +3999,21 @@ check "L11b: the conversion control mutates the rule LiquidIndex declares" \
 check "L11b: the conversion control re-checks the tree after restoring" \
     bash -c "grep -q 'sha256sum' '$repo_root/scripts/l11b-conversion-drift-control' && grep -q 'restore' '$repo_root/scripts/l11b-conversion-drift-control'"
 
+# --- L12.3: a cited rewrite rule names a proved theorem of the pairing theory ---
+#
+# A `Liquid_Rule` stays a *stated* rule unless it is an instance of a theorem of
+# `mm0/pairing/full2.mm0`, whose proof file `mm0-c` re-checks; then the evidence
+# labels it `cited`. What the compiler cannot see is whether that citation is
+# true of the artifact: the table in `LiquidFamily` and the `.mm0` are two
+# spellings of one statement, and only this check reads both. The script also
+# re-runs the proof pair when `mm0-rs`/`mm0-c` are here, and reports their
+# absence as a gap rather than a pass.
+check "L12.3: cited index laws have a citation check" \
+    test -x "$repo_root/scripts/check-index-law-citations"
+
+check_py "L12.3: every cited index law matches its artifact statement" \
+    python3 "$repo_root/scripts/check-index-law-citations"
+
 # --- L11c: the range-wrapper pilot --------------------------------------------------
 #
 # The pilot is opt-in by shape (a `base`/`off`/`len` record, grounded measures, a

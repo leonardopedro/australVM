@@ -543,16 +543,36 @@ remaining 3.3 ms against the fold fixture is a different module, not the
 proof. These are compile-time measurements on this host, not a proof of a
 runtime property.
 
-Trust boundary: a `Liquid_Rule` is **stated, not proved** — the derivation is
-relative to the rules the declaration lists, exactly as `Liquid_Assume` is
-relative to its abbreviation, and the evidence labels each rule `[stated, N
-use]`. The law itself is checked only by the shared conversion after the
-stated rewrites, so an obligation outside that fragment is a refusal. No MM0
-theory is cited here: `mm0/isa.mm0`'s ring laws are about the JIT's machine
-arithmetic, a different object from a source-level `Nat` index, and claiming
-them for this proof would widen trust rather than narrow it. Connecting these
-rules to an audited MM0 induction theory is open (W9), and the linear and
-erasure regressions are the checks this card does make.
+Trust boundary, and its MM0 connection. A `Liquid_Rule` is **stated, not
+proved by this card** — the derivation is relative to the rules the declaration
+lists, exactly as `Liquid_Assume` is relative to its abbreviation — and the law
+itself is checked only by the shared conversion after those rewrites, so an
+obligation outside that fragment is a refusal.
+
+The stated rules are connected to an audited theory rather than left as prose:
+`mm0/pairing/full2.mm0` is the Peano pairing artifact whose proof file `mm0-c`
+re-checks, and a rule that is an instance of one of its theorems is labelled
+`cited` in the evidence — `law-rule: app (+ v2 (+ 1 v3)) = (+ 1 (+ v2 v3))
+[cited mm0/pairing/full2.mm0#logos_index_shift, 1 use]` — while a rule that
+matches none stays `[stated]`. `logos_index_shift`
+(`teq (tadd (ts tz) (tadd v_a v_b)) (tadd v_a (tadd (ts tz) v_b))`) is the one
+theorem this card added to that artifact, and it is a composition of the
+theory's own `addS1`/`add11`/`addS` lemmas rather than a new induction; both
+sides are `suc (a + b)`. The match is the same schematic matcher the derivation
+uses, over either orientation, so the citation is an instance check and not a
+second normalizer. `scripts/check-index-law-citations` binds the table in
+`LiquidFamily` to the artifact (the theorem exists, is `pub`, and carries the
+exact statement the table writes) and re-runs the proof pair with
+`mm0-rs`/`mm0-c`; `verify-invariants` runs it, reporting absent tooling as a
+gap.
+
+What is still *not* claimed: `mm0/isa.mm0`'s ring laws are about the JIT's
+machine arithmetic, a different object from a source-level `Nat` index, and
+this card does not cite them; the pairing theory's own premises (`peano5`
+induction, `ax_*`, `add0`/`addS`) remain that theory's axioms; and a rule that
+is not an instance of a cited theorem is labelled `stated` rather than refused,
+because a declaration may legitimately need arithmetic the artifact does not
+carry. The linear and erasure regressions are the checks this card does make.
 
 ## 4. Reuse DeltaNet conversion without widening trust
 

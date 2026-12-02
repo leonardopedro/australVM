@@ -213,8 +213,8 @@ let suite =
                  v1 v4))";
                 "law-step: app case=Cons rhs rule:x + (1 + y) = 1 + (x + y) -> \
                  (+ v1 (+ 1 v4)) => (+ 1 (+ v1 v4))";
-                "law-rule: app (+ v2 (+ 1 v3)) = (+ 1 (+ v2 v3)) [stated, 1 \
-                 use]" ]);
+                "law-rule: app (+ v2 (+ 1 v3)) = (+ 1 (+ v2 v3)) [cited \
+                 mm0/pairing/full2.mm0#logos_index_shift, 1 use]" ]);
     expects_refusal "refuses a recursive call mutated off the inducted argument"
       (replace ~old:"app(tail, ys)" ~new_:"app(xs, ys)" accepted)
       ~needles:

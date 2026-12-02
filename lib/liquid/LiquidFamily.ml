@@ -658,6 +658,8 @@ type rule = {
   ru_lhs : LI.t;
   ru_rhs : LI.t;
   ru_text : string;  (** canonical `lhs = rhs` for the evidence *)
+  ru_cited : string option;
+  (** the `mm0/pairing/full2.mm0` theorem this rule is an instance of, if any *)
   mutable ru_uses : int;
 }
 
@@ -1608,6 +1610,26 @@ let ensures_result_ty ~(is_known_type : string -> bool) ~(fn : string)
       | _ -> None)
     pragmas
 
+(* ── cited index laws (L12.3) ───────────────────────────────────────────────
+   A stated rule may reuse arithmetic instead of only asserting it: each entry
+   is a `pub theorem` of `mm0/pairing/full2.mm0`, the audited Peano theory whose
+   proof file `mm0-c` re-checks. `scripts/check-index-law-citations` holds this
+   table to that artifact — the theorem must exist, be `pub`, and carry the
+   statement written here — so the citation cannot drift into a neighbour.
+   `mm0` is the artifact's spelling; `source` is the index fragment's, which is
+   what the checker parses and matches against a stated rule. A rule that
+   matches no entry is still legal, and is labelled `stated` rather than
+   `cited`: the distinction is the trust the evidence reports, not an
+   admission rule. *)
+let cited_index_laws = [
+  ( "mm0/pairing/full2.mm0#logos_index_shift",
+    "teq (tadd (ts tz) (tadd v_a v_b)) (tadd v_a (tadd (ts tz) v_b))",
+    "1 + (a + b) = a + (1 + b)" );
+  ( "mm0/pairing/full2.mm0#logos_cnl_addcom",
+    "teq (tadd v_a v_b) (tadd v_b v_a)",
+    "a + b = b + a" );
+]
+
 (* ── entry points ────────────────────────────────────────────────────────── *)
 
 type law_report = {
@@ -1623,7 +1645,8 @@ type function_report = {
   r_result : string;  (** canonical declared result index *)
   r_assumes : (string * string) list;  (** name, canonical term *)
   r_law : law_report option;
-  r_rules : (string * int) list;  (** canonical rule, its uses *)
+  r_rules : (string * string option * int) list;
+  (** canonical rule, its citing theorem, its uses *)
   r_returns : int;
   r_self_calls : int;
   r_calls : int;
@@ -1811,6 +1834,51 @@ let analyze (m : typed_module) : (summary option, string) result =
              "L12.3: `%s` states a rewrite rule but no `Liquid_Law`; a rule is \
               stated for the derivation that uses it"
              i.i_name;
+         (* The citation table, elaborated once per declaration: a rule is an
+            instance of a theorem when its two sides match the theorem's,
+            under the same schematic matcher the derivation uses. An equality
+            is symmetric, so either orientation is the same theorem. *)
+         let citations =
+           (* Only a declaration that states a rule needs the table; building it
+              allocates the citation's own binder ids, which a declaration
+              without rules should not pay for. *)
+           if rule_srcs = [] then [] else
+           List.map
+             (fun (name, _mm0, src) ->
+               match split_eq src with
+               | None -> assert false
+               | Some (lhs, rhs) ->
+                  let lt = parse_term "citation" i.i_name lhs in
+                  let rt = parse_term "citation" i.i_name rhs in
+                  let names =
+                    List.sort_uniq compare
+                      (LT.free_vars_term [] lt @ LT.free_vars_term [] rt)
+                  in
+                  let ids = List.map (fun n -> (n, alloc ())) names in
+                  let cenv = env_of_ids ~next_id:!next ids in
+                  let elab t =
+                    try LI.contract_term cenv t
+                    with LI.Contract_term why ->
+                      refuse
+                        "L12.3: the citation `%s` does not elaborate: %s"
+                        name why
+                  in
+                  (name, elab lt, elab rt))
+             cited_index_laws
+         in
+         let cites a b =
+           List.find_map
+             (fun (name, cl, cr) ->
+               (* One shared binding set across the two sides: a citation's
+                  variables must mean the same term on both sides of the rule. *)
+               let one (lhs, rhs) =
+                 let shared = ref [] in
+                 let ms p q = match_pattern ~schematic:true shared p q in
+                 ms lhs a && ms rhs b
+               in
+               if one (cl, cr) || one (cr, cl) then Some name else None)
+             citations
+         in
          let rules =
            List.map
              (fun (src, ids) ->
@@ -1841,6 +1909,7 @@ let analyze (m : typed_module) : (summary option, string) result =
                    | LI.Different _ -> ());
                   { ru_src = src; ru_lhs = a; ru_rhs = b;
                     ru_text = LI.canonical a ^ " = " ^ LI.canonical b;
+                    ru_cited = cites a b;
                     ru_uses = 0 })
              rule_names
          in
@@ -2021,7 +2090,7 @@ let analyze (m : typed_module) : (summary option, string) result =
                      lr_param =
                        (match i.i_binds with b :: _ -> b.b_param | [] -> "?");
                      lr_branches = List.rev ctx.law_branches });
-           r_rules = List.map (fun r -> (r.ru_text, r.ru_uses)) rules;
+           r_rules = List.map (fun r -> (r.ru_text, r.ru_cited, r.ru_uses)) rules;
            r_returns = ctx.returns;
            r_self_calls = ctx.self_calls;
            r_calls = ctx.calls }
@@ -2096,8 +2165,12 @@ let evidence (m : typed_module) : string =
                    b.lb_steps)
                l.lr_branches);
          List.iter
-           (fun (text, uses) ->
-             line "law-rule: %s %s [stated, %d use]" r.r_name text uses)
+           (fun (text, cited, uses) ->
+             line "law-rule: %s %s [%s, %d use]" r.r_name text
+               (match cited with
+                | Some name -> "cited " ^ name
+                | None -> "stated")
+               uses)
            r.r_rules)
        s.s_functions;
      Buffer.contents b

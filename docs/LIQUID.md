@@ -513,6 +513,17 @@ bytes with and without them.
   derivation tries the hypothesis and the stated rules in turn: forward on both
   sides before backward, never revisiting a goal, and it stops when the two
   sides convert.
+- **Cited rules.** A rule is an instance of a theorem of the audited Peano
+  theory `mm0/pairing/full2.mm0` — the artifact `mm0-c` re-checks — when its two
+  sides match that theorem's, schematic variables and either orientation
+  included. The evidence then reads `[cited
+  mm0/pairing/full2.mm0#<theorem>, <n> use]` instead of `[stated, <n> use]`, so
+  a reader can tell which steps rest on arithmetic the theory proved and which
+  rest on the declaration's own assertion. A rule that matches no theorem is
+  still legal and stays labelled `stated`. `scripts/check-index-law-citations`
+  holds the citation table to the artifact (the theorem exists, is `pub`, and
+  carries the statement the table writes), so a citation cannot drift onto a
+  neighbour.
 - **The derivation.** The evidence records each branch's goal, its hypothesis,
   and every step with its before/after terms; the checker re-applies the whole
   derivation from the recorded goal before it accepts, so the record is a
