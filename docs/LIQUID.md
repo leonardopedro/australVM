@@ -96,6 +96,7 @@ trl-term    ::= int-lit | real-lit | "true" | "false"
               | trl-term "+" trl-term | trl-term "-" trl-term
               | trl-term "*" trl-term                 -- Int/Nat only; Real only via measures
               | "-" trl-term
+              | "(" trl-term ")"                     -- grouping
               | "if" trl-term "then" trl-term "else" trl-term
               | fun-name "(" [trl-term ("," trl-term)*] ")"   -- measures, total fns
 
@@ -255,6 +256,8 @@ pragmas are threaded as `pragma list` through `Cst`/`Stages` to
 | `Liquid_Measure` | (none) | mark a total-fragment function as a measure (§4.3) |
 | `Liquid_Fold` | (none) | mark the designated `fold` combinator (§4.4) |
 | `Liquid_Trusted` | `Contract => "<trl-formula>"` | **assumed**, not checked (§7) |
+| `Liquid_Family` | `Index => "<element> <index>"` | declare one indexed family's element slot and index sort (§4.5) |
+| `Liquid_Indexed` | `Index => "<parameter> <index-name>"` | the result keeps this parameter's index; the index name is in scope for the declaration's contracts (§4.5) |
 
 Rules:
 
@@ -401,6 +404,52 @@ With that shape, §5.9 states all three of its halves — see §5.9's
 implementation status.
 
 ---
+
+### 4.5 Indexed families (L12.1)
+
+One immutable positive family may be declared explicitly, and the length of a
+value of that family checked at its constructors and its call sites.
+
+- `pragma Liquid_Family(Index => "<element> <index>")` on the family's
+  **measure**. The measure's one parameter is a union of that name; the union
+  has exactly one constructor with no recursive field and one with one
+  element slot of the declared primitive width plus one slot of the family's
+  own type. The measure **MUST** be a `case` on its parameter whose base arm
+  returns `0` and whose step arm returns `1 + measure(tail)` over the
+  constructor's own recursive binder. `<index>` is `Nat`; it is the only index
+  sort this fragment reads.
+- `pragma Liquid_Indexed(Index => "<parameter> <index-name>")` on a function.
+  The declaration's result has the same family type as `<parameter>`, and
+  `<index-name>` is the binder its `Requires`/`Ensures` use for that index:
+
+  ```austral
+  pragma Liquid_Indexed(Index => "xs n");
+  pragma Liquid_Requires(Contract => "xs : List[n]");
+  pragma Liquid_Ensures(Contract => "result : List[n]");
+  ```
+
+  The name is in scope for WF1 at that declaration and nowhere else.
+
+Checking (`LiquidFamily`):
+
+- annotations are parsed by `LiquidParse` and elaborated by
+  `LiquidIndex.contract_term`; the family table is the closed builtin list
+  plus the module's declared family, so the arity of `List[n]` is checked;
+- the `case` scrutinee resolves to the declared parameter (through the
+  temporaries typing introduces), the base arm refines the index to `0`, and
+  the step arm binds the constructor's own recursive binder to a fresh `m`
+  with the fact `n = 1 + m`;
+- a self-call **MUST** pass that binder; a rebound or rebuilt argument is
+  refused, and every `return` is compared with the declared index by
+  `LiquidIndex.convert`;
+- branch facts live only inside their arm. A later check that would need one
+  is refused as outside its scope, naming the branch.
+
+Refused: a wrong element width for the declared family, a wrong index arity,
+annotation terms that are out of scope (a constructor binder at declaration
+level is the branch case), and any index the fragment cannot read. Unknown is
+a refusal, never an acceptance. The pragmas are annotations: they change no
+runtime behaviour and erase to identical code.
 
 ## 5. The liquid judgment (normative)
 

@@ -104,6 +104,11 @@ fn check_call_permission(caller: &str, module_name: &str, callee: &str) -> Resul
 /// it here, before any operand is emitted, instead of panicking on the missing
 /// index (CPS05 — a malformed instruction is a bounded refusal, never a crash).
 fn check_intrinsic_arity(name: &str, arg_count: u32) -> Result<(), String> {
+    if name == "__word_sub64" && arg_count != 2 {
+        return Err(format!(
+            "__word_sub64 needs exactly 2 operands, got {arg_count}"
+        ));
+    }
     let min = match name {
         "__slot_get" | "__ptr_slot_get" => 2,
         "__deref" => 1,
@@ -387,7 +392,9 @@ fn emit_expr<M: Module>(
             // Authorization check (module_name threaded through call chain)
             check_call_permission(caller_name, module_name, &func_name)?;
 
-            if func_name == "__slot_get" {
+            if func_name == "__word_sub64" {
+                return Ok(mgr.builder.ins().isub(args[0], args[1]));
+            } else if func_name == "__slot_get" {
                 // (ptr, offset) -> val
                 let ptr = args[0];
                 let offset_val = args[1];
@@ -865,6 +872,11 @@ fn emit_stmt_list<M: Module>(
                     // Authorization check
                     check_call_permission(caller_name, module_name, &func_name)?;
 
+                    if func_name == "__word_sub64" {
+                        let diff = mgr.builder.ins().isub(args[0], args[1]);
+                        mgr.emit_return(&[diff]);
+                        return Ok(());
+                    }
                     if func_name == "__slot_get" || func_name == "__ptr_slot_get" {
                         let ptr = args[0];
                         let offset_val = args[1];

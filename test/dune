@@ -79,6 +79,16 @@
  (libraries ounit2 unix test_util)
  (deps ../bin/austral.exe))
 
+; L12.1: one explicitly indexed family, checked against its constructors and
+; its call sites. Same shape as the descent suite — the claim is the
+; diagnostic and the evidence a user sees — plus an erasure case comparing CPS
+; bytes with and without the pragmas.
+(tests
+ (names LiquidFamilyTest)
+ (modules LiquidFamilyTest)
+ (libraries ounit2 unix test_util)
+ (deps ../bin/austral.exe))
+
 ; L11a: the index-closure admissibility audit (WF3). Drives `austral.exe` at
 ; `--target-type=tc`, because the claim is about the diagnostic a user sees.
 (tests

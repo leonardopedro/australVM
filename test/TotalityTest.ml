@@ -276,22 +276,27 @@ let test_structural_descent_with_an_unchanged_parameter_accepted _ =
      position 0 decreases and position 1 is the same parameter. *)
   let id = fresh_decl_id () in
   let xs = sid "xs" and acc = sid "acc" and rest = sid "rest" in
-  let cons_body =
+  let cons_body seed_arg =
     TReturn (simplespan "r",
              TFuncall (id, qid "fold",
-                       [TLocalVar (rest, list_ty); TParamVar (acc, int_ty)],
+                       [TLocalVar (rest, list_ty); seed_arg],
                        unit_ty, bindings))
   in
-  let body =
-    TCase (simplespan "c", TParamVar (xs, list_ty),
-           [TypedWhen (sid "Cons", [binding "rest" list_ty], cons_body);
-            TypedWhen (sid "Nil", [], TReturn (simplespan "n", TParamVar (acc, int_ty)))],
-           CasePlain)
+  let fixture seed_arg =
+    let body =
+      TCase (simplespan "c", TParamVar (xs, list_ty),
+             [TypedWhen (sid "Cons", [binding "rest" list_ty], cons_body seed_arg);
+              TypedWhen (sid "Nil", [], TReturn (simplespan "n", TParamVar (acc, int_ty)))],
+             CasePlain)
+    in
+    module_of [fn_with_params id "fold"
+                 [Type.ValueParameter (xs, list_ty); Type.ValueParameter (acc, int_ty)] body]
   in
-  Totality.check_module
-    (module_of [fn_with_params id "fold"
-                  [Type.ValueParameter (xs, list_ty); Type.ValueParameter (acc, int_ty)]
-                  body])
+  let unchanged = TParamVar (acc, int_ty) in
+  Totality.check_module (fixture unchanged);
+  Totality.check_module (fixture (TCast (unchanged, int_ty)));
+  let narrowed = TCast (unchanged, Type.Integer (Type.Signed, Type.Width32)) in
+  expect_rejection (fixture (TCast (narrowed, int_ty))) "narrowing then widening the seed"
 
 let test_self_call_on_the_same_parameter_rejected _ =
   (* The recursion exists but never shrinks: `xs` is passed through. *)

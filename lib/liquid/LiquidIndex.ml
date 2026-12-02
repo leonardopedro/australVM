@@ -620,17 +620,18 @@ let machine_op ~(width : elem) (op : mop) (a : t) (b : t) : t =
     family arity/kinds" half of L11b: an unknown head, a wrong arity, an
     element position holding a nat, or a nat position holding a type is a
     refusal with the position named. *)
-let family_of_ty (t : LiquidTypes.ty) : (family * LiquidTypes.ty_arg list, diag) result =
+let family_of_ty ?(families : family list = builtin_families) (t : LiquidTypes.ty) :
+    (family * LiquidTypes.ty_arg list, diag) result =
   match t with
   | LiquidTypes.TySort _ ->
      fail "L11b: explicit family arity"
        "an index-carrying type is an applied family, not a bare sort"
   | LiquidTypes.TyApp (name, args, sp) -> (
-      match family_of_name name with
+      match List.find_opt (fun (f : family) -> f.name = name) families with
       | None ->
          fail_at "L11b: explicit family arity"
            (Printf.sprintf "`%s` is not an index family (known: %s)" name
-              (String.concat ", " (List.map (fun (f : family) -> f.name) builtin_families)))
+              (String.concat ", " (List.map (fun (f : family) -> f.name) families)))
            sp
       | Some f ->
          if List.length args <> List.length f.params then
@@ -676,3 +677,40 @@ let mod_ ?elem a b = { node = Mod (a, b); elem }
 let defn ?elem f args = { node = Def (f, args); elem }
 let machine ~(elem : elem) (op : mop) a b =
   { node = Machine (elem, op, a, b); elem = Some elem }
+
+(* ── L13.1: the typed view of an admitted open index term ─────────────────── *)
+
+(** A contract term translated against [env], so every variable is the
+    resolved binder id it names. This is the boundary L13.1 reflects over: the
+    identity of the resulting term is [canonical], never the spelling in the
+    pragma, so a renamed binder or a swapped operand cannot be mistaken for
+    the same subject. The fragment is deliberately narrow — literals, natural
+    variables and `+` — because it is exactly the one the Logos word dialect
+    and the MM0 Peano theory both interpret. A subtraction, product,
+    conditional, call or unbound name is refused with the reason, not widened
+    into a term whose meaning the proof lane does not share. *)
+exception Contract_term of string
+
+let contract_term (env : env) (t : LiquidTypes.term) : t =
+  let open LiquidTypes in
+  let rec go = function
+    | TInt (z, _) ->
+       if Z.sign z < 0 then
+         raise (Contract_term "a negative index literal (an index is natural)");
+       if not (Z.fits_int z) then
+         raise (Contract_term "an index literal that does not fit the host integer");
+       lit (Z.to_int z)
+    | TVar (name, _, _) -> (
+        match lookup env name with
+        | Some e when e.sort = SNat -> var e.id
+        | Some _ ->
+           raise (Contract_term (Printf.sprintf "`%s` is not a natural index" name))
+        | None ->
+           raise (Contract_term (Printf.sprintf "the unbound name `%s`" name)))
+    | TAdd (a, b, _) -> add (go a) (go b)
+    | TSub _ ->
+       raise (Contract_term "subtraction outside the natural-addition profile")
+    | TMul _ | TNeg _ | TIf _ | TReal _ | TBool _ | TCall _ ->
+       raise (Contract_term "a term outside the natural-addition profile")
+  in
+  go t

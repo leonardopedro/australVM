@@ -4,6 +4,16 @@
  (libraries austral_lib))
 
 (executable
+ (name deltanet_reflect_add)
+ (modules deltanet_reflect_add deltanet_fold)
+ (libraries austral_lib))
+
+(executable
+ (name deltanet_reflect_conversion)
+ (modules deltanet_reflect_conversion)
+ (libraries austral_lib))
+
+(executable
  (name test_jit)
  (modules test_jit)
  (libraries austral_lib austral_core austral_caml austral_cps_gen austral_rust_bridge))

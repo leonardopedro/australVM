@@ -855,6 +855,15 @@ let float_arith_call (q: qident) (ty: mono_ty) (a: CpsGen.cps_expr)
             (App ("au_f64_to_f32", [App ("au_f64_" ^ op, [widen a; widen b])]))
       | _ -> None)
 
+let scalar_method_call q ty a b =
+  if ty = MonoInteger (Signed, Width64)
+     && equal_module_name (source_module_name q) BuiltIn.pervasive_module_name then
+    match ident_string (original_name q) with
+    | "modularAdd" -> Some (Add (a, b))
+    | "modularSubtract" -> Some (App ("__word_sub64", [a; b]))
+    | _ -> None
+  else float_arith_call q ty a b
+
 (* A float literal has no width in the mono AST (`Mtast.MFloatConstant` is a
    string), so it crosses as f64 bits by default. Where the destination's
    declared type is `Float32` the word has to be the f32 bits instead: the
@@ -1048,7 +1057,7 @@ let rec convert_expr (expr: Mt.mexpr): CpsGen.cps_expr =
       (match args with
        | [a; b] ->
            let ca = convert_expr a and cb = convert_expr b in
-           (match float_arith_call q ty ca cb with
+           (match scalar_method_call q ty ca cb with
             | Some e -> e
             | None ->
               (match trapping_arith_op q with

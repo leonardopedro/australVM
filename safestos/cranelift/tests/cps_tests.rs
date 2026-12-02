@@ -917,6 +917,14 @@ fn a_tail_self_call_does_not_grow_the_stack() {
     assert_eq!(countdown(1_000_000), 0);
 }
 
+#[test]
+fn modular_subtract_requires_two_operands() {
+    let name = "modular_subtract_arity";
+    let cps = cps_v1_sig(name, 0, 0x01, &body_call_import("__word_sub64"));
+    assert!(checked(&cps, name, 0).is_null());
+    assert!(last_error().contains("__word_sub64 needs exactly 2 operands"));
+}
+
 // ── Function values ────────────────────────────────────────────────
 
 /// A CPS v1 module with two functions: `cb` and `entry`, both returning an
