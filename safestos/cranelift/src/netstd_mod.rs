@@ -667,7 +667,10 @@ mod tests {
         // as `host:port` at a colon.
         assert_eq!(Endpoint::parse("::1").unwrap().host, "::1");
         // A space before the port is the text's padding, not part of the host.
-        assert_eq!(Endpoint::parse("example.com :55").unwrap().host, "example.com");
+        assert_eq!(
+            Endpoint::parse("example.com :55").unwrap().host,
+            "example.com"
+        );
         assert!(Endpoint::parse(" :55").is_err());
         assert!(Endpoint::parse("[] :55").is_err());
         // A bare host may not carry a colon of its own: its canonical
