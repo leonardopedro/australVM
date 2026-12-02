@@ -99,6 +99,16 @@
  (libraries ounit2 unix test_util)
  (deps ../bin/austral.exe))
 
+; L12.3: one inductive law at source level, checked per constructor branch
+; with the structural self-call as the induction hypothesis and a stated
+; `Liquid_Rule` for the step case. Compiler-driven like L12.2, plus the
+; erasure comparison.
+(tests
+ (names LiquidLawTest)
+ (modules LiquidLawTest)
+ (libraries ounit2 unix test_util)
+ (deps ../bin/austral.exe))
+
 ; L11a: the index-closure admissibility audit (WF3). Drives `austral.exe` at
 ; `--target-type=tc`, because the claim is about the diagnostic a user sees.
 (tests

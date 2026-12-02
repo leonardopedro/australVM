@@ -1,0 +1,12 @@
+{
+  "module": "Test",
+  "kind": "Type Error",
+  "text": [
+    {
+      "type": "text",
+      "content": "L12.3: `app` states the rule `x + (1 + 1) = 1 + (x + 1)` but no branch uses it; a rule that changes no step is not stated before a use"
+    }
+  ],
+  "span": null,
+  "context": null
+}

@@ -1,0 +1,47 @@
+"""
+L12.3: one inductive law at source level. `app` declares its dependent
+result index (`List[n + m]`, L12.2) and states the law `n + m = m + n`,
+proved by induction on `n`: the `Nil` branch closes by conversion, and the
+`Cons` branch uses the structural self-call as the induction hypothesis plus
+the one `Liquid_Rule` the declaration states before using it.
+
+A by-value recursive union has no C representation, so this fixture is
+`compile-only`.
+"""
+module body Test is
+    union List: Free is
+        case Nil;
+        case Cons is
+            head: Int64;
+            tail: List;
+    end;
+
+    pragma Liquid_Descent;
+    pragma Liquid_Family(Index => "Int64 Nat");
+    function length(xs: List): Int64 is
+        case xs of
+            when Nil do
+                return 0;
+            when Cons(head: Int64, tail: List) do
+                let one: Int64 := 1;
+                return one + length(tail);
+        end case;
+    end;
+
+    pragma Liquid_Descent;
+    pragma Liquid_Indexed(Index => "xs n, ys m");
+    pragma Liquid_Requires(Contract => "xs : List[n]");
+    pragma Liquid_Requires(Contract => "ys : List[m]");
+    pragma Liquid_Ensures(Contract => "result : List[n + m]");
+    pragma Liquid_Law(Index => "n + m = m + n");
+    pragma Liquid_Rule(Index => "x + (1 + y) = 1 + (x + y)");
+    pragma Liquid_Rule(Index => "x + (1 + 1) = 1 + (x + 1)");
+    function app(xs: List, ys: List): List is
+        case xs of
+            when Nil do
+                return ys;
+            when Cons(head: Int64, tail: List) do
+                return Cons(head => head, tail => app(tail, ys));
+        end case;
+    end;
+end module body.

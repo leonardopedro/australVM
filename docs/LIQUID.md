@@ -260,6 +260,8 @@ pragmas are threaded as `pragma list` through `Cst`/`Stages` to
 | `Liquid_Indexed` | `Index => "<parameter> <index-name>[, ...]"` | the result index is written over these parameters' index names, which are in scope for the declaration's contracts (§4.5, §4.6) |
 | `Liquid_Eq` | `Index => "<lhs> = <rhs>"` | an explicit equality the shared index conversion must decide (§4.6) |
 | `Liquid_Assume` | `Index => "<name> = <term>"` | a labelled abbreviation for a non-definitional equality (§4.6) |
+| `Liquid_Law` | `Index => "<lhs> = <rhs>"` | one inductive law over the declaration's index binders, checked per constructor branch (§4.7) |
+| `Liquid_Rule` | `Index => "<lhs> = <rhs>"` | an additional rewrite rule the law's derivation may apply, stated before use (§4.7) |
 
 Rules:
 

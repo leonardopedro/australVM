@@ -23,11 +23,17 @@
    or time bound" — the evidence line reports the checker's observed depth and
    the evaluator's step budget as *measurements*, never as a proof.
 
-   WHAT IS NOT ADMITTED (first version): self-calls on the original argument,
-   on a rebuilt value, or outside such a `case`; mutual recursion; higher-order
-   or foreign calls; assignment, loops and mutable borrows. Keeping fragment
-   small is what makes the exemption safe. An inability to prove a decrease
-   leaves the definition outside the fragment, exactly as the card says.
+   WHAT IS NOT ADMITTED: self-calls on the original argument, on a rebuilt
+   value, or outside such a `case`; mutual recursion; higher-order or foreign
+   calls; assignment, loops and mutable borrows. Keeping fragment small is
+   what makes the exemption safe. An inability to prove a decrease leaves the
+   definition outside the fragment, exactly as the card says.
+
+   L12.3 widened the *call* shape, not the fragment: a definition with several
+   parameters recurses on the parameter the `case` inducts on, so the proper
+   subterm must be at that parameter's position in the self-call
+   (`app(tail, ys)`). The other arguments are carried through and are not part
+   of the decrease; a second decreasing argument would be.
 *)
 open Stages.Tast
 
@@ -93,7 +99,7 @@ let describe = function
 
 type observation = {
   o_name : string;
-  o_arg : string option;      (** the binder the recursive argument resolves to *)
+  o_arg : string option;      (** the binder the inductive argument resolves to *)
   o_calls : int;              (** self-calls found *)
   o_depth : int;              (** deepest nested case on a subterm *)
 }
@@ -133,6 +139,13 @@ let observe ~(name : string) ~(entry : Id.decl_id) ~(params : Type.value_paramet
   let temps = collect_aliases [] body in
   let calls = ref 0 and depth = ref 0 and worst : finding option ref = ref None
   and arg : string option ref = ref None in
+  (* The parameter the descent `case`s on. A self-call must pass its proper
+     subterm *at that parameter's position*; the other arguments are not part
+     of the decrease (L12.3's dependent `append` is the two-argument case, and
+     its second argument is carried through unchanged). Nothing is set until a
+     `case` on a parameter is seen, so a self-call before it is refused by the
+     existing shape rule. *)
+  let ind_pos : int option ref = ref None in
   let note f = if !worst = None then worst := Some f in
   let rec walk_expr ~temps ~subterms (e : texpr) : unit =
     match e with
@@ -140,15 +153,28 @@ let observe ~(name : string) ~(entry : Id.decl_id) ~(params : Type.value_paramet
        let k = match id with Id.DeclId i -> i in
        if k = self then begin
          incr calls;
-         (match args with
-          | [ a ] ->
-             (match named_var ~temps subterms a with
-              | Some s -> arg := Some s
-              | None ->
-                 if named_var ~temps params_names a <> None then note Original
-                 else if is_constructed a then note Rebuilt
-                 else note Outside)
-          | _ -> note Shape)
+         let classify (a : texpr) =
+           match named_var ~temps subterms a with
+           | Some s -> arg := Some s
+           | None ->
+              if named_var ~temps params_names a <> None then note Original
+              else if is_constructed a then note Rebuilt
+              else note Outside
+         in
+         (match !ind_pos with
+          | Some p -> (
+              match List.nth_opt args p with
+              | Some a -> classify a
+              | None -> note Shape)
+          | None -> (
+              (* No `case` on a parameter yet. The single-argument shape is
+                 what the original fragment read; a bare multi-argument call is
+                 classified by its first argument, which cannot be a subterm
+                 before the `case` and is therefore refused as original or
+                 rebuilt. *)
+              match args with
+              | [] -> note Shape
+              | a :: _ -> classify a))
        end;
        List.iter (walk_expr ~temps ~subterms) args
     (* `+` and friends are elaborated to `TMethodCall` on `Austral.Pervasive`;
@@ -195,6 +221,16 @@ let observe ~(name : string) ~(entry : Id.decl_id) ~(params : Type.value_paramet
        walk_stmt ~temps ~subterms ~level t;
        walk_stmt ~temps ~subterms ~level f
     | TCase (_, scrutinee, whens, _) ->
+       (match (!ind_pos, named_var ~temps params_names scrutinee) with
+        | None, Some s ->
+           ind_pos :=
+             (let rec go i = function
+                | [] -> None
+                | x :: _ when x = s -> Some i
+                | _ :: rest -> go (i + 1) rest
+              in
+              go 0 params_names)
+        | _ -> ());
        let descend =
          named_var ~temps (params_names @ subterms) scrutinee <> None
        in

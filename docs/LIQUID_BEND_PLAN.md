@@ -471,6 +471,89 @@ erasure regressions stay green. A mutated recursive call or modified
 implementation must break its held-out proof. Time the old fold path and the
 new source proof path on the same members of the corpus.
 
+**Landed (L12.3, 2026-12-02).** The first source-level induction: list
+append's index law, proved over the fragment L12.1 and L12.2 built, with the
+structural self-call as the hypothesis.
+
+Two pragmas carry it, both on a `Liquid_Indexed` declaration:
+
+- `Liquid_Law(Index => "<lhs> = <rhs>")` states one law over the
+declaration's index binders. It must mention the binder the declaration's
+`case` inducts on, and must **not** be a definitional equality (that is
+L12.2's `Liquid_Eq` and needs no induction). The law is checked *separately in
+each constructor branch*: the branch's fact (`n = 0` / `n = 1 + t`)
+instantiates it, so each arm carries its own goal.
+- `Liquid_Rule(Index => "<lhs> = <rhs>")` is an additional rewrite rule,
+schematic over its own variables and oriented left-to-right (the search may
+use it backwards if no forward step closes, and the step records which
+direction). A rule the definitional conversion already decides, and a rule no
+branch applies, are refused: a rule is stated *before* its use.
+
+The step branch's structural self-call states the induction hypothesis
+(`n := t`). A step branch with no self-call is refused, as is one that closes
+without using the hypothesis, so the induction is load-bearing. The search is
+deterministic: hypothesis and stated rules, forward on both sides before
+backward, never revisiting a goal, stopping when `LiquidIndex.convert` says
+the sides agree. The derivation (goal, hypothesis, each step's before/after)
+is re-applied by `replay_branch` before the branch is accepted, so the record
+the evidence prints is a proof rather than a transcript, and it is what a
+refusal quotes when a step does not apply.
+
+L12.2's two measured limits are now one: L11e's reader fixed the recursive
+argument's position at the first `case` on a parameter, so a two-argument
+dependent definition recurses on the inducted parameter (`app(tail, ys)`) and
+carries the rest through. That extension is what lets `append`/`List[n + m]`
+carry the marker at all; a *second* decreasing argument is still not admitted.
+Fixing it exposed a latent L12.2 bug: the call-site substitution folded
+`subst_var` per binder, so substituting `m := n` and then `n := t` rewrote the
+replacement too. It is now one simultaneous pass (`subst_all`), which is what
+the two-binder cases always meant.
+
+Measured: `test/LiquidLawTest.ml` (10 cases) accepts `app` and pins its
+evidence — `law: app (+ v0 v1) = (+ v1 v0) [induction on n over xs]`, the
+`Nil` branch closing by conversion (`v1 = v1`), and the `Cons` branch
+`(+ 1 (+ v4 v1)) = (+ v1 (+ 1 v4))` with hypothesis `(+ v4 v1) = (+ v1 v4)`
+and two steps (`IH`, then the stated rule). It refuses a mutated recursive
+call (`app(xs, ys)`, L11e's original-argument finding), a modified
+implementation (`return ys`, the L12.2 result index), a law the step case
+cannot close, a step case with no stated rule, a definitional law, a law about
+an index the induction does not move, a stated rule no branch uses, and a
+rule stated with no law for it to take part in.
+`test-programs/suites/032-liquid-law` carries the accepted compile-only
+fixture and three of the refusals.
+
+Erasure: the accepted program compiled with and without every pragma emits
+identical CPS bytes (asserted, capture non-empty); both runs stop at the same
+C limit (a by-value recursive union has no C representation).
+
+Commands: `nix develop "git+file://$PWD#ocaml" -c dune build lib/ bin/ test/`,
+`LD_LIBRARY_PATH=$PWD ./_build/default/test/LiquidLawTest.exe` (through the
+shell, since the erasure half needs the shell's `cc`), and
+`python3 test-programs/runner.py 032-liquid-law`. Every other liquid suite and
+suite 031 stayed green.
+
+Timing (the card's last sentence), 5 runs each of
+`./austral compile <src> --target-type=c --no-entrypoint`, median wall clock:
+the old fold path (`test-programs/suites/029-pkg-totality/001-recursive-fold`)
+**93.1 ms**, the new source proof path
+(`test-programs/suites/032-liquid-law/001-append-law`) **96.9 ms**, and the
+same law fixture with only `Liquid_Law`/`Liquid_Rule` removed **96.4 ms**. The
+proof path costs about **0.5 ms (0.5 %)** over the same module without it; the
+remaining 3.3 ms against the fold fixture is a different module, not the
+proof. These are compile-time measurements on this host, not a proof of a
+runtime property.
+
+Trust boundary: a `Liquid_Rule` is **stated, not proved** — the derivation is
+relative to the rules the declaration lists, exactly as `Liquid_Assume` is
+relative to its abbreviation, and the evidence labels each rule `[stated, N
+use]`. The law itself is checked only by the shared conversion after the
+stated rewrites, so an obligation outside that fragment is a refusal. No MM0
+theory is cited here: `mm0/isa.mm0`'s ring laws are about the JIT's machine
+arithmetic, a different object from a source-level `Nat` index, and claiming
+them for this proof would widen trust rather than narrow it. Connecting these
+rules to an audited MM0 induction theory is open (W9), and the linear and
+erasure regressions are the checks this card does make.
+
 ## 4. Reuse DeltaNet conversion without widening trust
 
 ### Review of the total Austral → DeltaNet → Austral path (2026-12-01)

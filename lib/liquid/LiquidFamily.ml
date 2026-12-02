@@ -38,6 +38,11 @@
    parameter, a declared result index, call-site substitution), the explicit
    equality `Liquid_Eq` and the labelled abbreviation `Liquid_Assume`.
 
+   L12.3 adds one inductive law: `Liquid_Law` states it, each constructor
+   branch checks its own instance, the structural self-call is the induction
+   hypothesis, and `Liquid_Rule` is an additional rewrite rule the derivation
+   may apply. The derivation (goal, hypothesis, steps) is recorded in the
+   evidence and replayed before the branch is accepted. A rule is *stated*, not
    proved; the evidence labels it.
 *)
 
@@ -63,7 +68,7 @@ let words (s : string) : string list =
   String.split_on_char ' ' (String.trim s) |> List.filter (fun w -> w <> "")
 
 let is_index_pragma = function
-  | "Family" | "Indexed" | "Eq" | "Assume" -> true
+  | "Family" | "Indexed" | "Eq" | "Assume" | "Law" | "Rule" -> true
   | _ -> false
 
 (** Split an explicit equality at its single `=`. A second `=` is not an
@@ -198,6 +203,20 @@ let check_pragma (kind : string) (src : string) : (unit, string) result =
          Error
            "L12.2: `Liquid_Assume(Index => \"<name> = <term>\")` takes one \
             equality with a name on the left")
+  | "Law", _ -> (
+      match split_eq src with
+      | Some (lhs, rhs) when lhs <> "" && rhs <> "" -> Ok ()
+      | _ ->
+         Error
+           "L12.3: `Liquid_Law(Index => \"<lhs> = <rhs>\")` takes one equality \
+            with two non-empty sides")
+  | "Rule", _ -> (
+      match split_eq src with
+      | Some (lhs, rhs) when lhs <> "" && rhs <> "" -> Ok ()
+      | _ ->
+         Error
+           "L12.3: `Liquid_Rule(Index => \"<lhs> = <rhs>\")` takes one equality \
+            with two non-empty sides")
   | _ -> Ok ()
 
 (* ── typed-tree helpers ──────────────────────────────────────────────────── *)
@@ -629,6 +648,44 @@ let indexed_functions (decls : typed_decl list) : indexed list =
 
 (* ── the walk ────────────────────────────────────────────────────────────── *)
 
+(** A rewrite rule as stated: two *normalized* patterns over the rule's own
+    binder ids. Every `Var` in a pattern is a pattern variable (a rule has no
+    other kind), so matching binds it. A rule is stated before it is used: it
+    is a pragma on the declaration whose proof may apply it, and a rule no
+    branch uses is refused. *)
+type rule = {
+  ru_src : string;  (** the stated text, which labels its steps *)
+  ru_lhs : LI.t;
+  ru_rhs : LI.t;
+  ru_text : string;  (** canonical `lhs = rhs` for the evidence *)
+  mutable ru_uses : int;
+}
+
+(** The law: two index terms over the declaration's binder ids, and the binder
+    the proof inducts on. *)
+type law = { la_lhs : LI.t; la_rhs : LI.t; la_ind : int }
+
+type law_step = {
+  st_side : string;  (** "lhs" or "rhs" *)
+  st_rule : string;  (** "IH" or the rule's stated text *)
+  st_dir : string;  (** "->" or "<-" *)
+  st_before : string;  (** canonical term before the step *)
+  st_after : string;  (** canonical term after the step *)
+  st_after_t : LI.t;
+}
+
+(** One constructor branch's derivation: the obligation after the branch's
+    fact, the induction hypothesis when the branch has the structural
+    self-call, and the steps that close it. [replay_branch] re-applies the
+    steps, so the record is a derivation rather than a transcript. *)
+type law_branch = {
+  lb_case : string;
+  lb_lhs : LI.t;
+  lb_rhs : LI.t;
+  lb_ih : (LI.t * LI.t) option;
+  lb_steps : law_step list;  (** oldest first *)
+}
+
 type ctx = {
   fam : fam;
   indexed : indexed list;
@@ -642,11 +699,16 @@ type ctx = {
   mutable shadowed : string list;
   mutable fn : string;
   mutable param : string;
+  mutable param_pos : int;
   mutable param_id : int;
   mutable params : string list;
   mutable index_ids : (string * int) list;
   mutable branch : string list;
   mutable rec_target : (string * LI.t) option;
+  mutable law : law option;
+  mutable rules : rule list;
+  mutable law_cases : int;  (** `case`s on the inducted parameter *)
+  mutable law_branches : law_branch list;  (** newest first *)
   mutable returned : bool;
   mutable returns : int;
   mutable self_calls : int;
@@ -672,6 +734,22 @@ let rec rewrite (facts : (int * LI.t) list) (t : LI.t) : LI.t =
   | (id, r) :: rest -> rewrite rest (LI.subst_var id r t)
 
 let rewrite_ctx (ctx : ctx) (t : LI.t) : LI.t = rewrite ctx.facts t
+
+(** Simultaneous substitution over resolved ids. Sequential [LI.subst_var]
+    calls are *not* the same thing: replacing `m` with `n` and then `n` with a
+    term would rewrite the replacement too. An index term has no inner
+    binders, so a single pass is capture-free. *)
+let rec subst_all (subs : (int * LI.t) list) (t : LI.t) : LI.t =
+  match t.LI.node with
+  | LI.Var id -> ( match List.assoc_opt id subs with Some r -> r | None -> t)
+  | LI.Lit _ -> t
+  | LI.Add (a, b) -> { t with LI.node = LI.Add (subst_all subs a, subst_all subs b) }
+  | LI.NatSub (a, b) ->
+     { t with LI.node = LI.NatSub (subst_all subs a, subst_all subs b) }
+  | LI.Mod (a, b) -> { t with LI.node = LI.Mod (subst_all subs a, subst_all subs b) }
+  | LI.Def (f, args) -> { t with LI.node = LI.Def (f, List.map (subst_all subs) args) }
+  | LI.Machine (w, o, a, b) ->
+     { t with LI.node = LI.Machine (w, o, subst_all subs a, subst_all subs b) }
 
 let lit (n : int) : LI.t = LI.lit n
 
@@ -775,10 +853,7 @@ let rec index_expr (ctx : ctx) (e : texpr) : (LI.t, string) result =
             | Error m -> Error m
             | Ok subs ->
                ctx.calls <- ctx.calls + 1;
-               Ok
-                 (List.fold_left
-                    (fun acc (id, t) -> LI.subst_var id t acc)
-                    callee.i_result subs)))
+               Ok (subst_all subs callee.i_result)))
   | _ ->
      Error
        (Printf.sprintf
@@ -804,8 +879,16 @@ let check_self_call (ctx : ctx) (args : texpr list) : unit =
         recursive call is only read as that branch's induction hypothesis"
        ctx.fn ctx.fam.f_step
   | Some (tail, mvar) -> (
-      match args with
-      | [ arg ] ->
+      (* The induction hypothesis is stated for the case subject's own
+         position: a dependent self-call may pass other arguments freely, but
+         the subject's argument must be the constructor's subterm. *)
+      match List.nth_opt args ctx.param_pos with
+      | None ->
+         refuse
+           "L12.1: `%s` calls itself with %d argument(s); the case subject `%s` \
+            is at position %d, so the call has no induction-hypothesis argument"
+           ctx.fn (List.length args) ctx.param ctx.param_pos
+      | Some arg ->
          let same =
            match index_expr ctx arg with
            | Ok t -> LI.convert ctx.env t mvar = LI.Convertible
@@ -830,12 +913,7 @@ let check_self_call (ctx : ctx) (args : texpr list) : unit =
                refuse
                  "L12.1: `%s`'s recursive call passes a rebuilt value; no \
                   index induction hypothesis applies"
-                 ctx.fn)
-      | _ ->
-         refuse
-           "L12.1: `%s` calls itself with %d arguments; the family fragment \
-            reads a one-argument self-call"
-           ctx.fn (List.length args))
+                 ctx.fn))
 
 (** [check_expr] visits every expression the walk binds or returns so that a
     self-call cannot hide inside a constructor argument or a `let`
@@ -862,6 +940,227 @@ let rec check_expr (ctx : ctx) (e : texpr) : unit =
      check_expr ctx b;
      check_expr ctx c
   | _ -> ()
+
+(* ── L12.3: one inductive law and the rewrite rules it may use ───────────── *)
+
+let normalize_in (env : LI.env) (t : LI.t) : LI.t =
+  (* An exhausted normalizer leaves the term as-is; [convert] reports the same
+     exhaustion as [Unknown], which no branch accepts. *)
+  try LI.normalize env t with LI.Exhausted _ -> t
+
+let rec match_pattern ~(schematic : bool) (subs : (int * LI.t) list ref)
+    (pat : LI.t) (t : LI.t) : bool =
+  match (pat.node, t.node) with
+  | LI.Var i, LI.Var j when not schematic ->
+     (* A ground equation (the induction hypothesis) matches its own binders
+        only; binding here is how an `n + m = m + n` hypothesis would match the
+        goal's own addition. *)
+     i = j
+  | LI.Var _, _ when not schematic -> false
+  | LI.Var id, _ -> (
+      (* A schematic pattern binds its variables. *)
+      match List.assoc_opt id !subs with
+      | Some prev -> LI.canonical prev = LI.canonical t
+      | None ->
+         subs := (id, t) :: !subs;
+         true)
+  | LI.Lit x, LI.Lit y -> x = y
+  | LI.Add (a, b), LI.Add (c, d)
+  | LI.NatSub (a, b), LI.NatSub (c, d)
+  | LI.Mod (a, b), LI.Mod (c, d) ->
+     match_pattern ~schematic subs a c && match_pattern ~schematic subs b d
+  | LI.Machine (w, o, a, b), LI.Machine (w', o', c, d) ->
+     w = w' && o = o'
+     && match_pattern ~schematic subs a c
+     && match_pattern ~schematic subs b d
+  | LI.Def (f, xs), LI.Def (g, ys) ->
+     f = g
+     && List.length xs = List.length ys
+     && List.for_all2 (match_pattern ~schematic subs) xs ys
+  | _ -> false
+
+let instantiate (subs : (int * LI.t) list) (t : LI.t) : LI.t = subst_all subs t
+
+(** One rewrite at the first (top-down, left-to-right) matching subterm. *)
+let rec rewrite_once ~(schematic : bool) ~(pat : LI.t) ~(rep : LI.t) (t : LI.t) :
+    LI.t option =
+  let subs = ref [] in
+  if match_pattern ~schematic subs pat t then Some (instantiate !subs rep)
+  else
+    match t.node with
+    | LI.Add (a, b) -> (
+        match rewrite_once ~schematic ~pat ~rep a with
+        | Some a' -> Some { t with LI.node = LI.Add (a', b) }
+        | None ->
+           (match rewrite_once ~schematic ~pat ~rep b with
+            | Some b' -> Some { t with LI.node = LI.Add (a, b') }
+            | None -> None))
+    | LI.NatSub (a, b) -> (
+        match rewrite_once ~schematic ~pat ~rep a with
+        | Some a' -> Some { t with LI.node = LI.NatSub (a', b) }
+        | None ->
+           (match rewrite_once ~schematic ~pat ~rep b with
+            | Some b' -> Some { t with LI.node = LI.NatSub (a, b') }
+            | None -> None))
+    | LI.Mod (a, b) -> (
+        match rewrite_once ~schematic ~pat ~rep a with
+        | Some a' -> Some { t with LI.node = LI.Mod (a', b) }
+        | None ->
+           (match rewrite_once ~schematic ~pat ~rep b with
+            | Some b' -> Some { t with LI.node = LI.Mod (a, b') }
+            | None -> None))
+    | LI.Machine (w, o, a, b) -> (
+        match rewrite_once ~schematic ~pat ~rep a with
+        | Some a' -> Some { t with LI.node = LI.Machine (w, o, a', b) }
+        | None ->
+           (match rewrite_once ~schematic ~pat ~rep b with
+            | Some b' -> Some { t with LI.node = LI.Machine (w, o, a, b') }
+            | None -> None))
+    | LI.Def (f, args) ->
+       let rec go acc = function
+         | [] -> None
+         | x :: rest -> (
+             match rewrite_once ~schematic ~pat ~rep x with
+             | Some x' -> Some { t with LI.node = LI.Def (f, List.rev_append acc (x' :: rest)) }
+             | None -> go (x :: acc) rest)
+       in
+       go [] args
+    | LI.Lit _ | LI.Var _ -> None
+
+(** [schematic] says whether the equation's `Var`s are pattern variables (a
+    stated rule) or the declaration's own binders (the induction hypothesis).
+    Without the distinction an `n + m = m + n` hypothesis would match any
+    addition, including the goal itself. *)
+let equations (rules : rule list) ~(ih : (LI.t * LI.t) option) :
+    (string * LI.t * LI.t * bool) list =
+  (match ih with None -> [] | Some (a, b) -> [ ("IH", a, b, false) ])
+  @ List.map (fun r -> ("rule:" ^ r.ru_src, r.ru_lhs, r.ru_rhs, true)) rules
+
+(** Close [lhs = rhs] with the induction hypothesis and the declared rules.
+    One step is a single rule application (either orientation) at the first
+    matching subterm; steps are tried forward on both sides before backward,
+    and a step that revisits a goal is skipped, so the derivation is finite and
+    deterministic. Anything that does not close is a refusal, never a
+    "probably". *)
+let close_goal ~(env : LI.env) ~(rules : rule list)
+    ~(ih : (LI.t * LI.t) option) (lhs : LI.t) (rhs : LI.t) :
+    (law_step list, string) result =
+  let eqs = equations rules ~ih in
+  let lhs = ref (normalize_in env lhs) and rhs = ref (normalize_in env rhs) in
+  let goal_id l r = LI.canonical l ^ " = " ^ LI.canonical r in
+  let seen = ref [ goal_id !lhs !rhs ] in
+  let steps = ref [] in
+  let budget = ref 24 in
+  let rec loop () : (law_step list, string) result =
+    if LI.convert env !lhs !rhs = LI.Convertible then Ok (List.rev !steps)
+    else if !budget = 0 then
+      Error
+        (Printf.sprintf "%s is not closed by the stated rules within the step \
+                         budget (residual: %s)"
+           (goal_id !lhs !rhs)
+           (match LI.convert env !lhs !rhs with
+            | LI.Different why -> why
+            | LI.Unknown why -> "conversion unknown: " ^ why
+            | LI.Convertible -> ""))
+    else
+      (* Forward orientations on both sides before any backward one. The
+         backward half exists because a rule may be stated in the direction
+         that avoids a second rule; trying it last keeps the derivation a
+         reader can follow (the induction hypothesis first, then one rule). *)
+      let sides =
+        [ ("lhs", (fun () -> !lhs), fun t -> lhs := t);
+          ("rhs", (fun () -> !rhs), fun t -> rhs := t) ]
+      in
+      let rec dir_loop = function
+        | [] ->
+           Error
+             (Printf.sprintf
+                "no stated rule or induction hypothesis applies to the \
+                 residual goal `%s`"
+                (goal_id !lhs !rhs))
+        | dir :: dirs ->
+           let rec side_loop = function
+             | [] -> dir_loop dirs
+             | (side, get, set) :: rest_sides ->
+                let rec eq_loop = function
+                  | [] -> side_loop rest_sides
+                  | (label, a, b, schematic) :: rest ->
+                     let pat, rep = if dir = "->" then (a, b) else (b, a) in
+                     (match rewrite_once ~schematic ~pat ~rep (get ()) with
+                      | None -> eq_loop rest
+                      | Some raw ->
+                         let t' = normalize_in env raw in
+                         let before = get () in
+                         let next =
+                           if side = "lhs" then goal_id t' !rhs
+                           else goal_id !lhs t'
+                         in
+                         if List.mem next !seen then eq_loop rest
+                         else begin
+                           seen := next :: !seen;
+                           decr budget;
+                           steps :=
+                             { st_side = side; st_rule = label; st_dir = dir;
+                               st_before = LI.canonical before;
+                               st_after = LI.canonical t'; st_after_t = t' }
+                             :: !steps;
+                           set t';
+                           loop ()
+                         end)
+                in
+                eq_loop eqs
+           in
+           side_loop sides
+      in
+      dir_loop [ "->"; "<-" ]
+  in
+  loop ()
+
+(** Re-apply a recorded derivation from its own goal. Each step must name a
+    stated equation, must apply at the recorded side, and must produce the
+    recorded term; the final pair must convert. A record that does not replay
+    is a failure of the proof, not a formatting detail. *)
+let replay_branch ~(env : LI.env) ~(rules : rule list) (b : law_branch) :
+    (unit, string) result =
+  let eqs = equations rules ~ih:b.lb_ih in
+  let lhs = ref b.lb_lhs and rhs = ref b.lb_rhs in
+  let rec go n = function
+    | [] ->
+       if LI.convert env !lhs !rhs = LI.Convertible then Ok ()
+       else
+         Error
+           (Printf.sprintf "the replay ends at `%s = %s`, which does not convert"
+              (LI.canonical !lhs) (LI.canonical !rhs))
+    | (s : law_step) :: rest -> (
+        match List.find_opt (fun (label, _, _, _) -> label = s.st_rule) eqs with
+        | None ->
+           Error
+             (Printf.sprintf "step %d names `%s`, which the declaration does \
+                              not state"
+                n s.st_rule)
+        | Some (_, a, b', schematic) ->
+           let pat, rep = if s.st_dir = "->" then (a, b') else (b', a) in
+           let current = if s.st_side = "lhs" then !lhs else !rhs in
+           (match rewrite_once ~schematic ~pat ~rep current with
+            | None ->
+               Error
+                 (Printf.sprintf
+                    "step %d (`%s` %s) does not apply to `%s`" n s.st_rule
+                    s.st_dir (LI.canonical current))
+            | Some raw ->
+               let t' = normalize_in env raw in
+               if LI.canonical t' <> s.st_after then
+                 Error
+                   (Printf.sprintf
+                      "step %d (`%s` %s) produces `%s`, but the record says \
+                       `%s`"
+                      n s.st_rule s.st_dir (LI.canonical t') s.st_after)
+               else begin
+                 if s.st_side = "lhs" then lhs := t' else rhs := t';
+                 go (n + 1) rest
+               end))
+  in
+  go 1 b.lb_steps
 
 let reject_index (ctx : ctx) (what : string) (expected : LI.t)
     (actual : LI.t) : unit =
@@ -1029,6 +1328,8 @@ let set_params (ctx : ctx) (i : indexed) : unit =
   ctx.index_ids <- i.i_ids;
   ctx.param <-
     (match i.i_binds with b :: _ -> b.b_param | [] -> assert false);
+  ctx.param_pos <-
+    (match i.i_binds with b :: _ -> b.b_pos | [] -> 0);
   ctx.param_id <-
     (match i.i_binds with
      | b :: _ -> ( match List.assoc_opt b.b_index i.i_ids with Some id -> id | None -> 0)
@@ -1049,6 +1350,61 @@ let bind_value (ctx : ctx) (name : string) (e : texpr) : unit =
   match index_expr ctx e with
   | Ok t -> ctx.bindings <- (name, t) :: ctx.bindings
   | Error _ -> ()
+
+(** One constructor branch's law obligation. The branch's own fact
+    (`n = 0` in the base arm, `n = 1 + t` in the step arm) instantiates the
+    law, and the structural self-call states the induction hypothesis
+    (`n := t`). Both are read from the branch, never assumed: a step branch
+    with no self-call has no hypothesis, and a step branch that closes without
+    using it is refused, so the induction is load-bearing rather than
+    decorative. *)
+let check_law_branch (ctx : ctx) (l : law) ~(case : string)
+    ~(had_self_call : bool) : law_branch =
+  let lhs = normalize_in ctx.env (rewrite_ctx ctx l.la_lhs) in
+  let rhs = normalize_in ctx.env (rewrite_ctx ctx l.la_rhs) in
+  let ih =
+    match ctx.rec_target with
+    | Some (_, tail) ->
+       Some
+         ( normalize_in ctx.env (LI.subst_var l.la_ind tail l.la_lhs),
+           normalize_in ctx.env (LI.subst_var l.la_ind tail l.la_rhs) )
+    | None -> None
+  in
+  (match (ih, had_self_call) with
+   | Some _, false ->
+      refuse
+        "L12.3: `%s`'s `%s` branch has no structural self-call, so the \
+         induction hypothesis the law's step case needs is not stated"
+        ctx.fn case
+   | _ -> ());
+  match close_goal ~env:ctx.env ~rules:ctx.rules ~ih lhs rhs with
+  | Error why ->
+     refuse "L12.3: `%s`'s `%s` branch does not prove the law `%s = %s`: %s"
+       ctx.fn case (LI.canonical l.la_lhs) (LI.canonical l.la_rhs) why
+  | Ok steps ->
+     (if ih <> None && not (List.exists (fun s -> s.st_rule = "IH") steps) then
+        refuse
+          "L12.3: `%s`'s `%s` branch closes without the induction hypothesis, \
+           so the stated law is not proved by induction on it"
+          ctx.fn case);
+     let b =
+       { lb_case = case; lb_lhs = lhs; lb_rhs = rhs; lb_ih = ih;
+         lb_steps = steps }
+     in
+     (match replay_branch ~env:ctx.env ~rules:ctx.rules b with
+      | Ok () -> ()
+      | Error why ->
+         refuse
+           "L12.3: `%s`'s recorded derivation for the `%s` branch does not \
+            replay: %s"
+           ctx.fn case why);
+     List.iter
+       (fun (s : law_step) ->
+         match List.find_opt (fun r -> "rule:" ^ r.ru_src = s.st_rule) ctx.rules with
+         | Some r -> r.ru_uses <- r.ru_uses + 1
+         | None -> ())
+       steps;
+     b
 
 let rec walk (ctx : ctx) ~(expected : LI.t) (s : tstmt) : unit =
   match s with
@@ -1114,6 +1470,7 @@ let rec walk (ctx : ctx) ~(expected : LI.t) (s : tstmt) : unit =
            Printf.sprintf "the `%s` branch of `%s`" cname ctx.fn
          in
          ctx.shadowed <- [];
+         let calls_before = ctx.self_calls in
          (if cname = ctx.fam.f_base then begin
             ctx.rec_target <- None;
             ctx.facts <- (ctx.param_id, lit 0) :: ctx.facts
@@ -1148,6 +1505,14 @@ let rec walk (ctx : ctx) ~(expected : LI.t) (s : tstmt) : unit =
                neither its base nor its step constructor"
               ctx.fn cname ctx.fam.f_name);
          walk ctx ~expected body;
+         (match ctx.law with
+          | Some l when subject = ctx.param ->
+             ctx.law_cases <- ctx.law_cases + 1;
+             ctx.law_branches <-
+               check_law_branch ctx l ~case:cname
+                 ~had_self_call:(ctx.self_calls > calls_before)
+               :: ctx.law_branches
+          | _ -> ());
          ctx.dropped <-
            List.map (fun f -> (label, f)) ctx.facts @ ctx.dropped;
          ctx.bindings <- saved_bindings;
@@ -1175,6 +1540,30 @@ let check_indexed (ctx : ctx) (i : indexed) ~(body : tstmt)
   let contracts = parsed_contracts ctx pragmas in
   List.iter (fun (_, f) -> check_formula ctx f) contracts;
   walk ctx ~expected:i.i_result body;
+  (* L12.3: the law must have been checked once per branch, and every rule the
+     declaration stated must have been used. An induction that never happens
+     and a rule nobody applies are both statements without a derivation. *)
+  (match ctx.law with
+   | None -> ()
+   | Some _ ->
+      if ctx.law_cases = 0 then
+        refuse
+          "L12.3: `%s` states a law but never `case`s on its family parameter \
+           `%s`; the law has no constructor branches to check"
+          i.i_name ctx.param;
+      if List.length ctx.law_branches <> 2 then
+        refuse
+          "L12.3: `%s` states a law but its `case` produced %d branch(es); the \
+           law is checked once per constructor, so both are needed"
+          i.i_name (List.length ctx.law_branches));
+  List.iter
+    (fun (r : rule) ->
+      if r.ru_uses = 0 then
+        refuse
+          "L12.3: `%s` states the rule `%s` but no branch uses it; a rule \
+           that changes no step is not stated before a use"
+          i.i_name r.ru_src)
+    ctx.rules;
   if not ctx.returned then
     refuse
       "L12.1: `%s` is declared indexed but never returns a value; there is no \
@@ -1221,11 +1610,20 @@ let ensures_result_ty ~(is_known_type : string -> bool) ~(fn : string)
 
 (* ── entry points ────────────────────────────────────────────────────────── *)
 
+type law_report = {
+  lr_law : string;  (** canonical `lhs = rhs` *)
+  lr_ind : string;  (** the index name inducted on *)
+  lr_param : string;  (** the value parameter it measures *)
+  lr_branches : law_branch list;  (** oldest first *)
+}
+
 type function_report = {
   r_name : string;
   r_binders : string;  (** `xs:n,ys:m` *)
   r_result : string;  (** canonical declared result index *)
   r_assumes : (string * string) list;  (** name, canonical term *)
+  r_law : law_report option;
+  r_rules : (string * int) list;  (** canonical rule, its uses *)
   r_returns : int;
   r_self_calls : int;
   r_calls : int;
@@ -1260,11 +1658,14 @@ let analyze (m : typed_module) : (summary option, string) result =
              when family_pragma pragmas <> None || index_pragma pragmas <> None
                   || all_of_pragma "Eq" pragmas <> []
                   || all_of_pragma "Assume" pragmas <> []
+                  || all_of_pragma "Law" pragmas <> []
+                  || all_of_pragma "Rule" pragmas <> []
              ->
               refuse
                 "L12.1: `%s` is a foreign function; `Liquid_Family`, \
-                 `Liquid_Indexed`, `Liquid_Eq` and `Liquid_Assume` describe \
-                 an Austral definition"
+                 `Liquid_Indexed`, `Liquid_Eq`, `Liquid_Assume`, \
+                 `Liquid_Law` and `Liquid_Rule` describe an Austral \
+                 definition"
                 (ident_name n)
            | TFunction (_, _, n, _, _, _, _, _, pragmas)
              when index_pragma pragmas = None
@@ -1278,6 +1679,17 @@ let analyze (m : typed_module) : (summary option, string) result =
                 "L12.2: `%s` declares an index equality but no \
                  `Liquid_Indexed` binder; the equality has no motive to \
                  transport"
+                (ident_name n)
+           | TFunction (_, _, n, _, _, _, _, _, pragmas)
+             when index_pragma pragmas = None
+                  && (all_of_pragma "Law" pragmas <> []
+                      || all_of_pragma "Rule" pragmas <> []) ->
+              (* A law is stated over the declaration's index binders, and a
+                 rule rewrites those indices; without `Liquid_Indexed` the
+                 names have no binder to be a statement about. *)
+              refuse
+                "L12.3: `%s` declares a law but no `Liquid_Indexed` binder; a \
+                 law is stated over the declaration's index binders"
                 (ident_name n)
            | _ -> ())
          decls;
@@ -1347,6 +1759,25 @@ let analyze (m : typed_module) : (summary option, string) result =
            assume_srcs;
          let bind_ids = List.map (fun b -> (b.b_index, alloc ())) i.i_binds in
          let assume_ids = List.map (fun (n, _) -> (n, alloc ())) assume_srcs in
+         (* A rule's pattern variables get ids from the same module-wide
+            space, so a pattern can never be the same binder as a declared
+            index by accident. They are allocated before the declaration's env
+            is built, which is what keeps a branch binder above them. *)
+         let rule_srcs = all_of_pragma "Rule" pragmas in
+         let rule_names =
+           List.map
+             (fun src ->
+               match split_eq src with
+               | None -> assert false
+               | Some (lhs, rhs) ->
+                  let names =
+                    List.sort_uniq compare
+                      (LT.free_vars_term [] (parse_term "rule" i.i_name lhs)
+                       @ LT.free_vars_term [] (parse_term "rule" i.i_name rhs))
+                  in
+                  (src, List.map (fun n -> (n, alloc ())) names))
+             rule_srcs
+         in
          i.i_ids <- bind_ids @ assume_ids;
          let env = env_of_ids ~next_id:!next i.i_ids in
          let check_term where t =
@@ -1371,6 +1802,99 @@ let analyze (m : typed_module) : (summary option, string) result =
              (List.combine assume_srcs assume_ids)
          in
          i.i_assumes <- assumes;
+         (* L12.3's rules. Each is schematic over its own pattern variables and
+            must be *stated* to be used: a rule the conversion already decides
+            changes nothing, so it is refused rather than carried along. A
+            rule with no law has no derivation to take part in. *)
+         if rule_srcs <> [] && all_of_pragma "Law" pragmas = [] then
+           refuse
+             "L12.3: `%s` states a rewrite rule but no `Liquid_Law`; a rule is \
+              stated for the derivation that uses it"
+             i.i_name;
+         let rules =
+           List.map
+             (fun (src, ids) ->
+               match split_eq src with
+               | None -> assert false
+               | Some (lhs, rhs) ->
+                  let renv = env_of_ids ~next_id:!next ids in
+                  let elab t =
+                    try LI.contract_term renv t
+                    with LI.Contract_term why ->
+                      refuse "L12.3: `%s`'s rule `%s` does not elaborate: %s"
+                        i.i_name src why
+                  in
+                  let a = normalize_in env (elab (parse_term "rule" i.i_name lhs)) in
+                  let b = normalize_in env (elab (parse_term "rule" i.i_name rhs)) in
+                  (match LI.convert renv a b with
+                   | LI.Convertible ->
+                      refuse
+                        "L12.3: `%s`'s rule `%s` is already decided by the \
+                         definitional conversion; a rule that changes nothing \
+                         is not stated before a use"
+                        i.i_name src
+                   | LI.Unknown why ->
+                      refuse
+                        "L12.3: `%s`'s rule `%s` exceeded the conversion budget \
+                         (%s); unknown is not a rule"
+                        i.i_name src why
+                   | LI.Different _ -> ());
+                  { ru_src = src; ru_lhs = a; ru_rhs = b;
+                    ru_text = LI.canonical a ^ " = " ^ LI.canonical b;
+                    ru_uses = 0 })
+             rule_names
+         in
+         (* L12.3's law. It is stated over the declaration's index binders,
+            must concern the binder the `case` inducts on, and must not be a
+            definitional equality: one of those needs no induction and is
+            L12.2's `Liquid_Eq`. *)
+         let law =
+           match all_of_pragma "Law" pragmas with
+           | [] -> None
+           | [ src ] -> (
+               match split_eq src with
+               | None -> assert false
+               | Some (lhs, rhs) ->
+                  let l = make_term "law" lhs in
+                  let r = make_term "law" rhs in
+                  let ind =
+                    match i.i_binds with
+                    | b :: _ -> (
+                        match List.assoc_opt b.b_index i.i_ids with
+                        | Some id -> id
+                        | None -> 0)
+                    | [] -> 0
+                  in
+                  if not (LI.occurs ind l || LI.occurs ind r) then
+                    refuse
+                      "L12.3: `%s`'s law `%s = %s` does not mention `%s`, the \
+                       binder its `case` inducts on; a law about another index \
+                       is not this induction"
+                      i.i_name (LI.canonical l) (LI.canonical r)
+                      (match i.i_binds with b :: _ -> b.b_index | [] -> "?");
+                  (match LI.convert env l r with
+                   | LI.Convertible ->
+                      refuse
+                        "L12.3: `%s`'s law `%s = %s` is already decided by the \
+                         definitional conversion, so there is nothing to prove \
+                         by induction; a definitional equality is L12.2's \
+                         `Liquid_Eq`"
+                        i.i_name (LI.canonical l) (LI.canonical r)
+                   | LI.Unknown why ->
+                      refuse
+                        "L12.3: `%s`'s law `%s = %s` exceeded the conversion \
+                         budget (%s); unknown is not a statement this proof \
+                         can carry"
+                        i.i_name (LI.canonical l) (LI.canonical r) why
+                   | LI.Different _ -> ());
+                  Some { la_lhs = l; la_rhs = r; la_ind = ind })
+           | many ->
+              refuse
+                "L12.3: `%s` states %d laws; one declaration proves one law, \
+                 because a second statement would have no derivation of its \
+                 own"
+                i.i_name (List.length many)
+         in
          (* The checked half of L12.2's equality: `Eq` is decided by the
             shared conversion, so a pair that needs symbolic arithmetic is
             refused rather than assumed. *)
@@ -1472,8 +1996,10 @@ let analyze (m : typed_module) : (summary option, string) result =
          let ctx =
            { fam; indexed; decls; is_known_type; env;
              values = []; bindings = []; facts = []; dropped = [];
-             shadowed = []; fn = ""; param = ""; param_id = 0; params = [];
-             index_ids = []; branch = []; rec_target = None; returned = false;
+             shadowed = []; fn = ""; param = ""; param_pos = 0; param_id = 0;
+             params = []; index_ids = []; branch = []; rec_target = None;
+             law; rules; law_cases = 0; law_branches = [];
+             returned = false;
              returns = 0; self_calls = 0; calls = 0 }
          in
          check_indexed ctx i ~body ~pragmas ~params:param_names ~branch;
@@ -1484,6 +2010,18 @@ let analyze (m : typed_module) : (summary option, string) result =
                   i.i_binds);
            r_result = LI.canonical result;
            r_assumes = List.map (fun a -> (a.a_name, LI.canonical a.a_term)) assumes;
+           r_law =
+             (match law with
+              | None -> None
+              | Some l ->
+                 Some
+                   { lr_law = LI.canonical l.la_lhs ^ " = " ^ LI.canonical l.la_rhs;
+                     lr_ind =
+                       (match i.i_binds with b :: _ -> b.b_index | [] -> "?");
+                     lr_param =
+                       (match i.i_binds with b :: _ -> b.b_param | [] -> "?");
+                     lr_branches = List.rev ctx.law_branches });
+           r_rules = List.map (fun r -> (r.ru_text, r.ru_uses)) rules;
            r_returns = ctx.returns;
            r_self_calls = ctx.self_calls;
            r_calls = ctx.calls }
@@ -1530,7 +2068,37 @@ let evidence (m : typed_module) : string =
            (fun (name, term) ->
              line "assume: %s %s = %s [trusted: unfolds in the result index]"
                r.r_name name term)
-           r.r_assumes)
+           r.r_assumes;
+         (* L12.3. The branches and the steps are the derivation the checker
+            replayed; the rule lines say which stated rules took part. *)
+         (match r.r_law with
+          | None -> ()
+          | Some l ->
+             line "law: %s %s [induction on %s over %s]" r.r_name l.lr_law
+               l.lr_ind l.lr_param;
+             List.iter
+               (fun (b : law_branch) ->
+                 line
+                   "law-branch: %s case=%s goal=%s = %s ih=%s steps=%d \
+                    verdict=convertible"
+                   r.r_name b.lb_case (LI.canonical b.lb_lhs)
+                   (LI.canonical b.lb_rhs)
+                   (match b.lb_ih with
+                    | None -> "none"
+                    | Some (a, c) ->
+                       LI.canonical a ^ " = " ^ LI.canonical c)
+                   (List.length b.lb_steps);
+                 List.iter
+                   (fun (s : law_step) ->
+                     line "law-step: %s case=%s %s %s %s %s => %s" r.r_name
+                       b.lb_case s.st_side s.st_rule s.st_dir s.st_before
+                       s.st_after)
+                   b.lb_steps)
+               l.lr_branches);
+         List.iter
+           (fun (text, uses) ->
+             line "law-rule: %s %s [stated, %d use]" r.r_name text uses)
+           r.r_rules)
        s.s_functions;
      Buffer.contents b
   | _ -> ""

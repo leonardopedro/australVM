@@ -380,6 +380,10 @@ DEFAULT_SUITES: tuple[str, ...] = (
     # substitution, the conversion-checked `Liquid_Eq` and the labelled
     # `Liquid_Assume`, plus the three refusals that keep them honest.
     "031-liquid-dependent",
+    # 032-liquid-law: L12.3's inductive law, checked per constructor branch
+    # with the structural self-call as the induction hypothesis and one stated
+    # rewrite rule for the step case.
+    "032-liquid-law",
 )
 
 
