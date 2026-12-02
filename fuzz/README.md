@@ -51,9 +51,9 @@ cargo +nightly fuzz run <target> --fuzz-dir fuzz artifacts/<target>/<crash-file>
 `corpus/<target>/` carries the minimized output of a longer local run — one
 coverage-equivalent set per target, produced with `cargo +nightly fuzz cmin
 <target> --fuzz-dir fuzz` after 180 s of fuzzing each target, plus 120 s
-re-runs of the two targets a crash changed (6 584 files, 741 328 B in total
-after `project_json` was re-minimized on 2026-12-02 — see "Coverage
-determinism"). A second `cmin` pass after the two later crashes left their inputs in the set
+re-runs of the two targets a crash changed (6 518 files, 723 263 B after every
+corpus was re-minimized to the deterministic build on 2026-12-02 — see
+"Coverage determinism"). A second `cmin` pass after the two later crashes left their inputs in the set
 and dropped 17 files whose features other seeds already cover — 498 files for
 `descriptor`, 930 for `project_json`. The two capability targets were harvested
 the same way: 180 s each, then `cmin` to a fixed point (1 021 → 1 015 and
@@ -141,23 +141,47 @@ Measured fixes (2026-12-02, x86_64 host):
   uses. The edge total is lower than before (3 606 → 2 630) because the target
   no longer executes the TOML parser at all.
 
-The corpus was re-minimized against that build: `project_json` went from 930
-files / 153 247 B to **834 files / 111 698 B**, three `-merge=1` passes reached
-a fixed point (834 files, and two further passes added 0 files / 0 features / 0
-edges), and the symmetric test — each set merged into the other — reports 0 new
-files, 0 features and 0 edges in both directions. The set replays clean
-(`-runs=0`: 834 seeds, 2 630 edges).
+Every corpus was re-minimized against that build to a fixed point (three
+`-merge=1` passes; the last two add 0 files / 0 features / 0 edges), then the
+symmetric test — each set merged into the other — reports **0 new coverage edges
+in both directions** for all ten, and each set replays clean:
 
-The other `serde_json`-based targets show no edge wobble at all — only counter
-and corpus bookkeeping, which is why a handful of differing feature counters is
-treated as noise above. Over 8 runs each (after the change): `descriptor` 676
-edges and 497 merged files every time with `ft` stable at 2 648, `cli` 711 / 335
-and `cache_key` 245 edges with 18–19 merged files, whose `ft` varies (it has
-ranged 256–297). The earlier build of these three, with Cedar still linked, was
-stable in edges the same way (676, 721, 245) while `ft` already varied. `ft` counts hit-count buckets and `corp` counts
-libFuzzer's deduplicated set, so both move when an edge is exercised with a
-different count pattern; the edge total is the number the equivalence argument
-rests on.
+| target | before (files / B) | now (files / B) | edges |
+|---|---|---|---|
+| `project_json` | 930 / 153 247 | 834 / 111 698 | 2 630 |
+| `cargo_stream` | 834 / 107 028 | 800 / 90 215 | 1 402 |
+| `capabilities` | 1 009 / 52 897 | 1 006 / 52 880 | 1 306 |
+| `net_policy` | 1 598 / 301 789 | 1 586 / 301 493 | 1 832 |
+| `preflight` | 1 287 / 52 173 | 1 281 / 52 112 | 1 302 |
+| `descriptor` | 498 / 56 028 | 497 / 56 018 | 665 |
+| `cli` | 336 / 47 529 | 335 / 47 505 | 700 |
+| `trust_record` | 153 / 8 580 | 151 / 8 577 | 491 |
+| `cache_key` | 26 / 3 437 | 19 / 2 596 | 219 |
+| `frames` | 9 / 169 | 9 / 169 | 66 |
+
+The one residue is a feature counter: merging the old `cargo_stream` set into
+the new one adds one file with one feature and 0 edges, the same class as the
+`trust_record` counters noted above. The two *named* `net_policy` regression
+seeds (`bare-ipv4-endpoint`, `bare-host-with-colon`) cover no edge another seed
+does not, so a greedy merge drops them; they are restored by name afterwards,
+which is why that row is 1 586 and not 1 584.
+
+What still moves is `ft` (hit-count buckets) and `corp` (libFuzzer's
+deduplicated set), never the edge total. Two causes were measured, both outside
+the parsers. `cli` reports 700 edges every time but `ft` 1 700 or 1 701; with
+`setarch -R` (ASLR off) it is 1 700 in 20/20, and `cli.rs` has no hash
+containers, so that is libFuzzer's address-layout-dependent bookkeeping — the
+same effect accounts for `project_json`'s last ±1 (5 428 in 10/10 with ASLR
+off).
+
+`cache_key` has a different, removable cause that is not worth removing: its
+scratch directory embeds the process id, and `cache::key` hashes each module's
+*path* as well as its bytes, so every process hashed a different string. A
+process-independent path gives 219 edges / `ft` 265 in 40/40 runs; the PID path
+moves `ft` over 257–272 with the edge total fixed at 219. The PID stays because
+the directory is per-process isolation: concurrent `-jobs` workers would
+otherwise rewrite each other's inputs. As everywhere above, the edge total is
+the number the equivalence argument rests on, and it does not move.
 
 ## CI
 
