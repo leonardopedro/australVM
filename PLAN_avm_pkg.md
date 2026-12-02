@@ -2500,6 +2500,20 @@ must have the same address).
 | `busybox` | `6c682f2a…d49172` | `c383ab38…ebc492c2` | host / host |
 | `hello` | `feff8c14…2b154c` | `f05a2d87…694f351e` | busybox / busybox |
 
+Both columns are the **reference host's** measurement, and only that host can
+reproduce them, because two of the chain's inputs are not machine-independent:
+every `stored_digest` is a manifest identity over the derivation key, and the
+key carries `AVM_HOSTCC`/`AVM_HOSTCC_LIB` — absolute paths from the calling
+environment — so a stage whose output bytes are identical still addresses
+differently elsewhere; and the `bootstrap_seed` tree contains the `bin/tcc` the
+host compiler produced, while `hello`'s `configure` probes the running host.
+Measured 2026-12-02 on the CI runner (GitHub's `ubuntu-latest`): run 11 built
+four hermetic stages, `cached: false` then `cached: true`, agreed with itself at
+both work roots, and disagreed with the table in every pinned cell; its tree
+digests for `musl` and `busybox` *did* match, which is the same finding from the
+other side — those two trees are the chain's own compilers' output over the
+same sources. Run 12, `--non-reference-host`, was green.
+
 All four tree digests are the same at every `--work` root, not just across a
 rebuild at the same one. tcc, musl and hello had named their build or
 `musl-gcc` prefix in generated files (`tcc` embeds `$out/lib/tcc`,
@@ -2533,9 +2547,16 @@ its own machinery): it builds the bridge and `avm-pkg`, verifies the four
 tarballs' full sha256 digests, builds the sysroot, emits `plan.json`, and runs
 the chain at **two** work roots. The first must build (`cached: false`), the
 second must hydrate (`cached: true`) with the same `stored_digest` and
-`tree_digest` — the paragraph above as a check, not a prose claim — and every
-`tree_digest` and `stored_digest` must equal the value pinned from the table
-below, so a stage whose output bytes move is a failure rather than a new key. Both
+`tree_digest` — the paragraph above as a check, not a prose claim. The job runs
+`scripts/pkg-chain-report-check` with `--non-reference-host`, because the
+runner is not the host the table below was measured on: that mode keeps every
+assertion the chain makes on any machine (four hermetic stages, a build then a
+hydrate, equal digests across the two roots) and drops only the comparison
+against the pinned cells, which it prints instead of asserting, so the job
+records what it measured and the table stays the reference measurement. The
+default mode — no flag — is what asserts the table, and `--selftest` proves the
+flag cannot disable the cross-root claim: a digest that differs between
+`work-a` and `work-b` is still refused under it. Both
 reports must be four `status: success` entries with `"hermetic": true`; the
 runner degrades to host paths instead of failing when a host denies user
 namespaces, so the report, not the exit status, is the evidence. Each report's
@@ -2552,7 +2573,8 @@ envelopes. `scripts/verify-invariants` runs its `--selftest`, which hands it a
 valid build-then-hydrate pair and then drifts that pair one field at a time
 (the run-level host and guest roots, and a stage's host and guest roots) and
 requires each refusal, so the work-root checks cannot pass by being unable to
-fail. `scripts/pkg-bootstrap-chain` itself refuses a report whose run-level
+fail; it also requires `--non-reference-host` to refuse a digest that differs
+across the two roots while accepting a pair whose digests moved *together*. `scripts/pkg-bootstrap-chain` itself refuses a report whose run-level
 `work_root` is not the `--work` it passed (compared after `realpath -m`), so a
 report about some other directory cannot read as this run's.
 
