@@ -13,7 +13,10 @@ cargo-fuzz = true
 # deterministic evidence; these targets explore with libFuzzer's coverage
 # feedback and turn each finding into a corpus entry under `corpus/<target>/`.
 # `default-features = false` keeps the build to the pure parsers: no Cranelift
-# bridge, no sibling `../unfer` checkout.
+# bridge, no sibling `../unfer` checkout. It also leaves umbrella's `cedar`
+# feature out, which keeps `serde_json/preserve_order` (and its random-hash
+# `IndexMap`) out of the graph, so the instrumented counters are stable between
+# runs — see "Coverage determinism" in `README.md`.
 [dependencies]
 libfuzzer-sys = "0.4"
 serde_json = "1"

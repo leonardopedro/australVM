@@ -1,7 +1,0 @@
-{
-  "schema": 1,
-  "profiledugraants": [{"symbol": "uk_version"}, {"symbol": "uz_feivry"}],
-  "capabilities": {
- "mndulenetwork": {"endpoints": [".test:221"], "allow_i":5000}
-  }
-}

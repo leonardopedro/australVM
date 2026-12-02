@@ -51,8 +51,9 @@ cargo +nightly fuzz run <target> --fuzz-dir fuzz artifacts/<target>/<crash-file>
 `corpus/<target>/` carries the minimized output of a longer local run — one
 coverage-equivalent set per target, produced with `cargo +nightly fuzz cmin
 <target> --fuzz-dir fuzz` after 180 s of fuzzing each target, plus 120 s
-re-runs of the two targets a crash changed (6 680 files, 782 877 B in total).
-A second `cmin` pass after the two later crashes left their inputs in the set
+re-runs of the two targets a crash changed (6 584 files, 741 328 B in total
+after `project_json` was re-minimized on 2026-12-02 — see "Coverage
+determinism"). A second `cmin` pass after the two later crashes left their inputs in the set
 and dropped 17 files whose features other seeds already cover — 498 files for
 `descriptor`, 930 for `project_json`. The two capability targets were harvested
 the same way: 180 s each, then `cmin` to a fixed point (1 021 → 1 015 and
@@ -94,6 +95,69 @@ the rule itself), a bare IPv4 host (`10.0.0.1`) and a bare host with a colon
 (`66: :606`).
 New corpus entries found locally are safe to commit;
 `artifacts/` is ignored.
+
+## Coverage determinism
+
+A coverage signal is only useful if the same bytes produce the same counters.
+`project_json` did not: repeated merges of the unchanged corpus reported
+3 764–3 768 edges and 7 640–7 654 features, and one 8-byte input (`{\n"c ":5`)
+flipped an edge in about 40 % of processes (`-merge=1 <empty>
+corpus/project_json`, 2026-12-02).
+
+The cause is a hash seed, not a parser defect. `cedar-policy-core` 4.15 declares
+`serde_json = { features = ["preserve_order"] }` unconditionally, and the bridge's
+`cedar` feature — which `umbrella` requested in its dependency spec — pulled that
+crate in. With `preserve_order`, `serde_json::Map` is an `IndexMap`, i.e.
+`hashbrown` under a per-process `RandomState`; the probe loops inside it are
+instrumented, so which branches run varies with the seed even when the parse
+result does not. The same argument applied to the grant tables in
+`ManifestAuthEngine` and the signature-name set in `validate`.
+
+Measured fixes (2026-12-02, x86_64 host):
+
+- `umbrella/Cargo.toml` names `cedar` as its own feature and keeps it in
+  `default`, so the production profile is unchanged; this crate already builds
+  umbrella with `default-features = false`, so the fuzz build no longer compiles
+  `cedar-policy-core` at all (`cargo tree | grep cedar` is empty and
+  `serde_json` has no `preserve_order`). The reduced umbrella profile therefore
+  uses the bridge's `AllowAll` authorizer, which is why `project_json`
+  instruments 455 697 PCs where the earlier build instrumented about 1.07 M.
+- The grant/effect tables and the duplicate-name set are `BTreeMap`/`BTreeSet`:
+  tiny, and sorted iteration is stable (it also makes `primary_principal` pick
+  the same module name in every process).
+- Effect: one accepted document reports 1 701 edges in 10/10 runs (from
+  1 738–1 740), the corpus reports 3 606 edges in 11 of 12 runs, and all 12
+  merges select the same 847 files.
+- `auth_engine` used to render the document as TOML and call
+  `from_toml_str`, whose `toml` 0.8.23 → `toml_edit` 0.22.27 tables
+  (`KeyValuePairs = IndexMap<Key, Item>`) also use the default `RandomState`.
+  It now calls the new `ManifestAuthEngine::from_grants`, which takes the
+  principal and the already-validated symbol list; `from_toml_str` remains the
+  manifest-file entry point. That removed the last hash-seeded parse from the
+  accepted path, and after it the same input reports 966 edges in 100/100 runs,
+  the corpus reports 2 630 edges in 12/12, and 12/12 merges select the same 834
+  files with 2 641 edges. Only `ft` still moves, by one in 6 of 12 corpus runs:
+  libFuzzer's hit-count buckets, not the edge set the equivalence argument
+  uses. The edge total is lower than before (3 606 → 2 630) because the target
+  no longer executes the TOML parser at all.
+
+The corpus was re-minimized against that build: `project_json` went from 930
+files / 153 247 B to **834 files / 111 698 B**, three `-merge=1` passes reached
+a fixed point (834 files, and two further passes added 0 files / 0 features / 0
+edges), and the symmetric test — each set merged into the other — reports 0 new
+files, 0 features and 0 edges in both directions. The set replays clean
+(`-runs=0`: 834 seeds, 2 630 edges).
+
+The other `serde_json`-based targets show no edge wobble at all — only counter
+and corpus bookkeeping, which is why a handful of differing feature counters is
+treated as noise above. Over 8 runs each (after the change): `descriptor` 676
+edges and 497 merged files every time with `ft` stable at 2 648, `cli` 711 / 335
+and `cache_key` 245 edges with 18–19 merged files, whose `ft` varies (it has
+ranged 256–297). The earlier build of these three, with Cedar still linked, was
+stable in edges the same way (676, 721, 245) while `ft` already varied. `ft` counts hit-count buckets and `corp` counts
+libFuzzer's deduplicated set, so both move when an edge is exercised with a
+different count pattern; the edge total is the number the equivalence argument
+rests on.
 
 ## CI
 

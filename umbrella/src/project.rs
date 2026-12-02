@@ -201,48 +201,23 @@ pub fn declared_provider_abi(doc: &Project, available: &[String]) -> Vec<String>
     declared
 }
 
-/// Render `value` as a TOML basic string. `{:?}` is Rust's escaping, not TOML's:
-/// a control character becomes `\u{7f}`, which TOML refuses, so a document
-/// `validate` accepted would then fail to reach the engine at all. Escaping the
-/// characters TOML requires keeps the two views of the same document equal, and
-/// every accepted document remains usable — which is what the corpus asserts.
-fn toml_string(value: &str) -> String {
-    let mut out = String::with_capacity(value.len() + 2);
-    out.push('"');
-    for c in value.chars() {
-        match c {
-            '\\' => out.push_str("\\\\"),
-            '"' => out.push_str("\\\""),
-            '\u{8}' => out.push_str("\\b"),
-            '\t' => out.push_str("\\t"),
-            '\n' => out.push_str("\\n"),
-            '\u{c}' => out.push_str("\\f"),
-            '\r' => out.push_str("\\r"),
-            c if (c as u32) < 0x20 || c == '\u{7f}' => {
-                out.push_str(&format!("\\u{:04X}", c as u32));
-            }
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
-}
-
 /// The call authority a document states, as a per-instance engine: `grants` is
 /// the same list `provider_exports` reads and `preflight` reports, so the engine
 /// and those checks cannot describe different sets.
 pub fn auth_engine(
     doc: &Project,
 ) -> Result<austral_cranelift_bridge::auth::ManifestAuthEngine, String> {
-    let mut text = format!(
-        "[module]\nname = {}\n\n[grants]\nkernel = [\n",
-        toml_string(&doc.module.name)
-    );
-    for grant in &doc.grants {
-        text.push_str(&format!("  {},\n", toml_string(&grant.symbol)));
-    }
-    text.push_str("]\n");
-    austral_cranelift_bridge::auth::ManifestAuthEngine::from_toml_str(&text)
+    // Built from the validated grant list rather than by rendering a TOML
+    // manifest and parsing it back. The round trip checked nothing the document
+    // had not already been through (`validate` owns the prefix and whitespace
+    // rules), and `toml`'s hash-seeded tables made the instrumented coverage of
+    // an accepted document vary between processes (`fuzz/README.md`).
+    Ok(
+        austral_cranelift_bridge::auth::ManifestAuthEngine::from_grants(
+            doc.module.name.clone(),
+            doc.grants.iter().map(|grant| grant.symbol.clone()),
+        ),
+    )
 }
 
 /// Bind the document's instance and enter its caller scope. The scope attributes
@@ -725,7 +700,9 @@ fn validate(path: &Path, p: &Project) -> Result<(), String> {
                 ));
             }
         }
-        let mut names = std::collections::HashSet::new();
+        // Sorted, not hashed: this set is tiny and a hashed one made the
+        // fuzz signal depend on a per-process hash seed (`fuzz/README.md`).
+        let mut names = std::collections::BTreeSet::new();
         for (i, signature) in t.signatures.iter().enumerate() {
             if signature.name.trim().is_empty() {
                 problems.push(format!("`trusted.signatures[{i}].name` is empty"));
@@ -851,11 +828,22 @@ mod tests {
     /// A document that parses but cannot build its engine is not usable.
     #[test]
     fn a_control_character_in_a_name_still_builds_the_engine() {
+        use austral_cranelift_bridge::auth::{AuthorizationEngine, Decision};
         let text = r#"{"schema":1,"profile":"dev",
             "module":{"name":"de\u007fmo","sources":["D.aum"]},
             "grants":[{"symbol":"uk_ver\u007fsion"}]}"#;
         let doc = parse(p(), text).expect("a control character is still a string");
-        auth_engine(&doc).expect("an accepted document must build its engine");
+        // The engine is built from the parsed list, not from a rendered TOML
+        // document, so the exact bytes of the name and symbol are the keys.
+        let engine = auth_engine(&doc).expect("an accepted document must build its engine");
+        assert_eq!(
+            engine.authorize("de\u{7f}mo", "Call", "uk_ver\u{7f}sion"),
+            Ok(Decision::Allow)
+        );
+        assert_eq!(
+            engine.authorize("de\u{7f}mo", "Call", "uk_version"),
+            Ok(Decision::Deny)
+        );
     }
 
     /// U24 (fuzz finding): a grant symbol with surrounding whitespace passed
