@@ -51,14 +51,14 @@ cargo +nightly fuzz run <target> --fuzz-dir fuzz artifacts/<target>/<crash-file>
 `corpus/<target>/` carries the minimized output of a longer local run — one
 coverage-equivalent set per target, produced with `cargo +nightly fuzz cmin
 <target> --fuzz-dir fuzz` after 180 s of fuzzing each target, plus 120 s
-re-runs of the two targets a crash changed (6 599 files, 760 069 B in total).
+re-runs of the two targets a crash changed (6 680 files, 782 877 B in total).
 A second `cmin` pass after the two later crashes left their inputs in the set
 and dropped 17 files whose features other seeds already cover — 498 files for
 `descriptor`, 930 for `project_json`. The two capability targets were harvested
 the same way: 180 s each, then `cmin` to a fixed point (1 021 → 1 015 and
 964 → 953; two further passes drop nothing) at identical feature and edge
 counts (a final pass leaves 1 009 files / 52 897 B for `capabilities` and
-1 517 / 278 981 B for `net_policy` — which the seed sweep had re-grown to
+1 598 / 301 789 B for `net_policy` — which the seed sweep had re-grown to
 2 579 files before that pass); re-merging either set into the other adds 0 files / 0 features /
 0 edges in both directions. The last three boundaries were harvested at 120–180 s
 and minimized to a fixed point: `cache_key` 26 files / 3 437 B, `preflight`
@@ -75,17 +75,23 @@ selection recovers; the symmetric union test (each set merged into the other)
 then adds **0 new coverage edges in both directions**, and the remaining
 difference is only 3–14 feature counters.
 
-`net_policy` earned its size: the weekly runner failed it twice (see
-`docs/umbrella/EXECUTION.md`, step 14), first on a bare `::1` endpoint and then
-on `[]`, which `Endpoint::parse` accepted as an endpoint with an empty host.
-That second one is a parser defect, fixed in `netstd_mod.rs` (the bracket form
-must bracket an IPv6 address), and the corpus now carries the regression
-inputs: a bare IPv6 literal, `[]`, `[]:80`, `[example.com]:443`, a host with a
+`net_policy` earned its size: the weekly runner failed it four times (see
+`docs/umbrella/EXECUTION.md`, step 14), first on a bare `::1` endpoint, then on
+`[]` (accepted as an endpoint with an empty host), then on an untrimmed host
+(`example.com :55`), and then twice on a new one after the corpora were
+re-minimized: the target's own oracle bracketed an IPv4 host as `[10.0.0.1]:443`,
+which the parser rightly refuses, and the parser accepted a bare host carrying a
+colon (`66: :606`), whose canonical spelling `66::606` is an unrelated IPv6
+literal. The first three were parser defects, fixed in `netstd_mod.rs` (the
+bracket form must bracket an IPv6 address; the host is trimmed; a bare host may
+not contain a colon), and the fourth was an oracle defect in the target, which
+now brackets only an IPv6 host. The corpus carries every regression input: a bare IPv6 literal, `[]`, `[]:80`, `[example.com]:443`, a host with a
 space before its port (`example.com :55` granted a host that could never match
 itself, and ` :55` smuggled an empty host past the guard), and a document
 granting `*.*` next to `*` (where a policy-wide question about the bare suffix
 would be answered by the other rule, so the wildcard claims are made against
-the rule itself).
+the rule itself), a bare IPv4 host (`10.0.0.1`) and a bare host with a colon
+(`66: :606`).
 New corpus entries found locally are safe to commit;
 `artifacts/` is ignored.
 

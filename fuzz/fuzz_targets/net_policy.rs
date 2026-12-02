@@ -45,10 +45,13 @@ fn check_endpoint(text: &str) {
             if !trimmed.contains(':') {
                 assert_eq!(endpoint.port, 443, "a bare host must mean port 443");
             }
-            // The parsed endpoint is its own canonical spelling. An IPv6
-            // host must be bracketed: `::1:443` is a different address, so
-            // the bare host's spelling would not round-trip.
-            let canonical = if endpoint.host.parse::<IpAddr>().is_ok() {
+            // The parsed endpoint is its own canonical spelling. Only an
+            // IPv6 host is bracketed: `::1:443` is a different address, so
+            // the bare host's spelling would not round-trip, while
+            // `[10.0.0.1]:443` is refused (the bracket form is for an
+            // IPv6 literal), so bracketing an IPv4 host would not re-parse
+            // either.
+            let canonical = if endpoint.host.parse::<Ipv6Addr>().is_ok() {
                 format!("[{}]:{}", endpoint.host, endpoint.port)
             } else {
                 format!("{}:{}", endpoint.host, endpoint.port)

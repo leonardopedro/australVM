@@ -1793,7 +1793,7 @@ descriptor pin is `sha256_bytes` of the admitted document). Harvested at
 120–180 s and minimized to a fixed point, then re-minimized with the seed
 sweep's units folded back in: `cache_key` 26 files / 3 437 B,
 `preflight` 1 287 / 52 173 B and `trust_record` 153 / 8 580 B (`capabilities`
-1 009 / 52 897 B and `net_policy` 1 517 / 278 981 B); a second
+1 009 / 52 897 B and `net_policy` 1 598 / 301 789 B); a second
 `preflight` harvest found 63 edges the committed set lacked, so the union was
 minimized and now absorbs that harvest with 0 new edges. The same pass over
 the three pure parse boundaries settles them at `cargo_stream` 834 files /
@@ -1802,8 +1802,8 @@ symmetric union test adds 0 new coverage edges in both directions, with only 3�
 feature counters differing between the sets. The boundaries
 the coverage layer cannot reach (`adapters`, `frontend`, `staging`, `process`,
 `provider::load` needing `dlopen` or a writable tree) keep fixed-seed suites
-only, which the robustness lane still measures. Totals: **10 corpora, 6 599 files
-/ 760 069 B**, each set re-merged against a fresh harvest in both directions.
+only, which the robustness lane still measures. Totals: **10 corpora, 6 680 files
+/ 782 877 B**, each set re-merged against a fresh harvest in both directions.
 
 **Runner finding (2026-12-02):** the weekly `fuzz` job failed at `net_policy` on
 two push runs (`46851636584` at `6c159ce2`, `46868361394` at `4d0a29ba`; steps 13–15
@@ -1822,10 +1822,19 @@ a seed sweep found a second parser defect: the host component was not trimmed,
 so `example.com :55` granted a host with a trailing space that could never match
 itself, and ` :55` passed the non-empty guard with a blank host. Both branches
 now trim the host (with unit asserts for `example.com :55`, ` :55`, `[] :55`).
+The re-minimized corpus then re-opened the boundary twice: the target's own
+oracle bracketed a bare IPv4 host (`[10.0.0.1]:443`), which the parser rightly
+refuses (an oracle defect — it now brackets only an IPv6 host), and the parser
+accepted a bare host carrying a colon (`66: :606`), whose canonical spelling
+`66::606` is an unrelated IPv6 literal (a bare host with a colon is now refused,
+with unit asserts). With both fixed, `net_policy` ran 180 s clean (1 043 588
+execs) and its corpus settled at 1 598 / 301 789 B, covering everything the
+previously pushed set covered (0 lost edges) and adding the new paths' edges.
 `net_policy` then ran 180 s clean (1 125 848 execs) plus four 90 s windows under
 different seeds (2.07 M execs), and its corpus was 1 505 files / 297 612 B before
 the seed sweep grew it to 2 579; a re-minimization brought it to 1 517 / 278 981 B
-with coverage intact in both directions. The regression inputs are included. **Runner verified (2026-12-02):** run `46895707833` at
+with coverage intact in both directions, and the two findings it re-opened then
+settled it at 1 598 / 301 789 B. The regression inputs are included. **Runner verified (2026-12-02):** run `46895707833` at
 `d3d3a591` — the re-minimized corpora — both jobs **success**, all ten fuzz
 steps (6–15) `success` in 13:50:36–14:16:54, `coverage-guided fuzz targets`
 27m03s and `Miri and AddressSanitizer lane` 5m08s. Run `46889201689` at

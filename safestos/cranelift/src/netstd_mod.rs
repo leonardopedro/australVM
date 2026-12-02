@@ -79,12 +79,26 @@ impl Endpoint {
             // The host is trimmed here too: `example.com :55` must grant
             // `example.com`, not a host with a space that can never match
             // itself, and ` :55` must not smuggle an empty host past the
-            // non-empty guard.
-            Some((host, port))
-                if !host.trim().is_empty() && port.chars().all(|c| c.is_ascii_digit()) =>
-            {
+            // non-empty guard. A bare host must not carry a `:` of its own:
+            // `66: :606` would otherwise grant the host `66:`, and its own
+            // canonical spelling `66::606` re-parses as an IPv6 literal with
+            // port 443, so only the bracket form may carry a colon.
+            Some((host, port)) if !host.trim().is_empty() => {
+                let host = host.trim();
+                if host.contains(':') {
+                    return Err(format!(
+                        "endpoint `{text}` has a `:` in a bare host; an IPv6 \
+                         literal must be bracketed"
+                    ));
+                }
+                if !port.chars().all(|c| c.is_ascii_digit()) {
+                    return Err(format!(
+                        "endpoint `{text}` must be `host:port` (a non-numeric port is refused rather \
+                         than silently defaulted)"
+                    ));
+                }
                 Ok(Endpoint {
-                    host: host.trim().to_ascii_lowercase(),
+                    host: host.to_ascii_lowercase(),
                     port: parse_port(port, text)?,
                 })
             }
@@ -656,6 +670,12 @@ mod tests {
         assert_eq!(Endpoint::parse("example.com :55").unwrap().host, "example.com");
         assert!(Endpoint::parse(" :55").is_err());
         assert!(Endpoint::parse("[] :55").is_err());
+        // A bare host may not carry a colon of its own: its canonical
+        // spelling would be a different endpoint (`66::606` is an IPv6
+        // literal at port 443).
+        assert!(Endpoint::parse("66: :606").is_err());
+        assert!(Endpoint::parse("example.com:443:8080").is_err());
+        assert!(Endpoint::parse("[::1]:993").unwrap().matches("::1", 993));
     }
 
     #[test]
