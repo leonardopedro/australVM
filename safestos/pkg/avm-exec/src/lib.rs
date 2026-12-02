@@ -40,4 +40,4 @@ pub use linker::{link, link_cells, link_with, LinkedCells, LinkedImage, Provider
 pub use loader::{
     load, load_with, render_image, run_image, LoadError, LoadedImage, LoadedProvider,
 };
-pub use runner::{Isolation, Runner, RunnerError, Sandbox};
+pub use runner::{host_shell, Isolation, Runner, RunnerError, Sandbox};

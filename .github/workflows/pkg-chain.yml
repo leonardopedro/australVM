@@ -27,10 +27,12 @@
 # runner image, so running the chain outside `nix develop` is unsupported. The
 # unpack itself runs with a scrubbed PATH, so `avm-exec` names the compressor's
 # directory explicitly rather than relying on the caller's environment. The
-# pivot root carries only `/bin/sh` under `/bin`, and that entry is the host
-# shell's resolved target: tcc's `configure` is a `#!/bin/sh` script the stage
-# shell spawns, so on a host whose shell is not in `/nix/store` (this runner's
-# `dash`) the kernel finds the interpreter only through that bind.
+# pivot root carries only `/bin/sh` under `/bin`: tcc's `configure` is a
+# `#!/bin/sh` script the stage shell spawns, so the kernel resolves that line
+# inside the root and the bind is what it finds. The bound binary is the shell
+# the caller's PATH names, not this runner's `/bin/sh` — Ubuntu's is a `dash`
+# linked against `/lib/x86_64-linux-gnu`, which the root does not carry, and the
+# kernel reports that missing loader as "bad interpreter".
 # It refuses a report that is not four successful hermetic stages (the runner
 # *degrades* rather than failing when a host denies user namespaces, so exit 0
 # alone does not prove the pivot tier ran), and uploads both logs and JSON
