@@ -239,11 +239,24 @@ jobs:
       # The assertions live in scripts/pkg-chain-report-check so the gate can run
       # its selftest (the same checks over a mutated pair) rather than only
       # reading the workflow. It also writes the two uploaded envelopes.
+      # Its verdict is published the same way the chain's is: the checker exits
+      # with one line naming what disagreed (a digest that moved, a root that
+      # rebuilt), and that line is the whole diagnosis when the same job log is
+      # unreadable.
       - name: extract both reports and require hydration with identical digests
         run: |
-          nix develop -c python3 scripts/pkg-chain-report-check \
-            target/pkg-chain/chain.log target/pkg-chain/chain-b.log \
-            --write target/pkg-chain
+          verdict=target/pkg-chain/verdict.txt
+          if nix develop -c python3 scripts/pkg-chain-report-check \
+              target/pkg-chain/chain.log target/pkg-chain/chain-b.log \
+              --write target/pkg-chain >"$verdict" 2>&1; then
+            cat "$verdict"
+            exit 0
+          fi
+          cat "$verdict"
+          while IFS= read -r line; do
+            echo "::error title=report-check::${line//::/[:]}"
+          done <"$verdict"
+          exit 1
 
       - name: upload the chain report
         if: always()
@@ -255,5 +268,6 @@ jobs:
             target/pkg-chain/chain-b.log
             target/pkg-chain/report.json
             target/pkg-chain/report-second-root.json
+            target/pkg-chain/verdict.txt
           if-no-files-found: warn
           retention-days: 30
