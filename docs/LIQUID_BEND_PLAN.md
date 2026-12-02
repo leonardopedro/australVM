@@ -904,6 +904,39 @@ input, checked steps, exact residual premises and proof dependency. A
 same-spelling variable from a different context, capture in a negative
 fixture, or an incorrect β result fails. Add no second generic reducer.
 
+**Landed (2026-12-02).** `bin/subst_obligation.ml` closes the obligation in the
+card's simpler reference shape: a small typed core over `Nat` and `->`, with
+binders carried by identity (name **and** a fresh id), a stated context, and
+the obligation `tdefeq (tsubst body x) expected` over a redex. It performs
+capture-avoiding substitution, records one `beta` step (the redex) and one
+`alpha` step per binder it must rename, and **replays** the record — the
+substitution is re-run and its step list compared — before it reports a
+discharge; a record that does not replay is a failure, not a note.
+
+The scalar half is the graph's: when the substituted body and the expected term
+are both in the arithmetic profile, `netcert` (the kernel's `uk_austral_defeq`
+face) decides the pair and the export carries the kernel's own report, witness
+included, as the proof dependency. Outside that profile the terms are compared
+structurally (alpha-equivalence) and a mismatch is a refutation — the tool
+never calls a skip a discharge. `--json` emits the input (context and term),
+the checked steps, the residual premises and the dependency.
+
+The cases are `positive` ((\x. x + 1) 2 = 3, discharged with the netcert
+witness), `open` (an outer `n`), `capture` (a binder that shares the
+argument's spelling, discharged with the scope kept), and the three negative
+fixtures: `capture-claimed` (the capturing result), `wrong-beta` (an incorrect
+result, refused by the graph's verdict) and `shadow --naive` (substitution by
+spelling rewrites the inner binder of the same name; the scoped path is what
+discharges). `scripts/check-subst-obligation` pins all six, the export's four
+required pieces, and the witness; `verify-invariants` runs it, reporting a
+missing `netcert` as a `[gap]`.
+
+This is not a conversion decision procedure: there is no second normalizer,
+and general Lean export, unknown primitive types and arbitrary λΠ conversion
+stay outside the card. Trusted here: the front end's typing of the core (the
+tool's own `infer`), alpha-equivalence as term identity, and `netcert`'s
+normal-form comparison — its witness is recorded, not proved.
+
 ## 5. Optional direct support for the BendTT trio
 
 Keep this profile independently selectable from ordinary Liquid. The project

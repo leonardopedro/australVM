@@ -13,6 +13,13 @@
  (modules deltanet_reflect_conversion)
  (libraries austral_lib))
 
+; L13.2: one scoped substitution obligation, replayed under its context and
+; with its scalar premise decided by the kernel's `netcert`.
+(executable
+ (name subst_obligation)
+ (modules subst_obligation)
+ (libraries unix))
+
 (executable
  (name test_jit)
  (modules test_jit)
