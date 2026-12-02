@@ -417,11 +417,14 @@ value of that family checked at its constructors and its call sites.
 - `pragma Liquid_Family(Index => "<element> <index>")` on the family's
   **measure**. The measure's one parameter is a union of that name; the union
   has exactly one constructor with no recursive field and one with one
-  element slot of the declared primitive width plus one slot of the family's
-  own type. The measure **MUST** be a `case` on its parameter whose base arm
-  returns `0` and whose step arm returns `1 + measure(tail)` over the
-  constructor's own recursive binder. `<index>` is `Nat`; it is the only index
-  sort this fragment reads.
+  element slot of the declared primitive width plus one or more slots of the
+  family's own type. The measure **MUST** be a `case` on its parameter whose
+  base arm returns `0` and whose step arm returns
+  `1 + <sum of measure(slot) over every recursive slot>`, in either
+  association: `1 + measure(tail)` for a one-slot family, or
+  `1 + (measure(left) + measure(right))` for a binary one. A measure that
+  reads only some of the recursive slots is refused. `<index>` is `Nat`; it is
+  the only index sort this fragment reads.
 - `pragma Liquid_Indexed(Index => "<parameter> <index-name>")` on a function.
   The declaration's result has the same family type as `<parameter>`, and
   `<index-name>` is the binder its `Requires`/`Ensures` use for that index:
@@ -441,11 +444,11 @@ Checking (`LiquidFamily`):
   plus the module's declared family, so the arity of `List[n]` is checked;
 - the `case` scrutinee resolves to the declared parameter (through the
   temporaries typing introduces), the base arm refines the index to `0`, and
-  the step arm binds the constructor's own recursive binder to a fresh `m`
-  with the fact `n = 1 + m`;
-- a self-call **MUST** pass that binder; a rebound or rebuilt argument is
-  refused, and every `return` is compared with the declared index by
-  `LiquidIndex.convert`;
+  the step arm binds every recursive binder to its own fresh index `m1, …`
+  with the fact `n = 1 + (m1 + …)`;
+- a self-call **MUST** pass one of those binders; a rebound or rebuilt
+  argument is refused, and every `return` is compared with the declared index
+  by `LiquidIndex.convert`;
 - branch facts live only inside their arm. A later check that would need one
   is refused as outside its scope, naming the branch.
 
@@ -496,15 +499,20 @@ bytes with and without them.
   one of those has nothing to prove and is §4.6's `Liquid_Eq`.
 - **Per-branch obligations.** The law is checked **separately in each
   constructor branch** of the `case` on the inducted parameter. The branch's own
-  fact (`n = 0`, `n = 1 + t`) instantiates it, so the obligation is the law at
-  that constructor's index.
+  fact (`n = 0`, `n = 1 + t`, `n = 1 + (l + r)`) instantiates it, so the
+  obligation is the law at that constructor's index.
 - **The induction hypothesis.** The branch's structural self-call states the
-  law at the subterm's index (`n := t`). A step branch with no self-call has no
-  hypothesis and is refused; a step branch that closes without using the
-  hypothesis is refused too, so the induction is load-bearing rather than
-  decorative. L11e reads that self-call at the *inducted parameter's* position,
-  so a two-argument dependent definition (`app(xs, ys)`) recurses on `tail`
-  while carrying the second argument through.
+  law at the subterm's index (`n := t`). A constructor with several recursive
+  slots states one hypothesis per slot, labelled `IH` for a single slot and
+  `IH:<slot>` otherwise. A step branch with no self-call has no hypothesis and
+  is refused; a step branch that closes without using any of its stated
+  hypotheses is refused too, so the induction is load-bearing rather than
+  decorative. The requirement is per branch, not per slot: a binary tree's
+  derivation may need only one subtree's hypothesis, and the evidence records
+  every hypothesis the branch states. L11e reads the self-call at the
+  *inducted parameter's* position, so a two-argument dependent definition
+  (`app(xs, ys)`) recurses on `tail` while carrying the second argument
+  through.
 - **Stated rules.** `Liquid_Rule(Index => "<lhs> = <rhs>")` is a rewrite rule,
   schematic over its own variables and oriented left-to-right (the checker may
   also apply it backwards when a forward step would not close, and records
@@ -524,10 +532,10 @@ bytes with and without them.
   holds the citation table to the artifact (the theorem exists, is `pub`, and
   carries the statement the table writes), so a citation cannot drift onto a
   neighbour.
-- **The derivation.** The evidence records each branch's goal, its hypothesis,
-  and every step with its before/after terms; the checker re-applies the whole
-  derivation from the recorded goal before it accepts, so the record is a
-  proof rather than a transcript.
+- **The derivation.** The evidence records each branch's goal, its
+  hypotheses (one per recursive slot), and every step with its before/after
+  terms; the checker re-applies the whole derivation from the recorded goal
+  before it accepts, so the record is a proof rather than a transcript.
 - **Refused.** A law the branches cannot close, a definitional law, a law about
   a binder the induction does not move, a step case with no self-call, a step
   case that ignores its hypothesis, an unused rule, and a law or rule on a

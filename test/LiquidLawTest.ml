@@ -121,6 +121,54 @@ let accepted =
 end module body.
 |}
 
+(* The binary-tree half of the family model: `Node` has two recursive slots,
+   so the index is `1 + (left + right)` and the step branch states one
+   induction hypothesis per slot. `copy` recurses on both slots; the law
+   `n + 1 = 1 + n` closes in the `Node` branch with the right slot's hypothesis
+   and the cited index-shift rule. *)
+let tree_accepted =
+  {|module body TreeLaw is
+    union Tree: Free is
+        case Leaf;
+        case Node is
+            value: Int64;
+            left: Tree;
+            right: Tree;
+    end;
+
+    pragma Liquid_Descent;
+    pragma Liquid_Family(Index => "Int64 Nat");
+    function size(t: Tree): Int64 is
+        case t of
+            when Leaf do
+                return 0;
+            when Node(value: Int64, left: Tree, right: Tree) do
+                let one: Int64 := 1;
+                return one + (size(left) + size(right));
+        end case;
+    end;
+
+    pragma Liquid_Descent;
+    pragma Liquid_Indexed(Index => "t n");
+    pragma Liquid_Requires(Contract => "t : Tree[n]");
+    pragma Liquid_Ensures(Contract => "result : Tree[n]");
+    pragma Liquid_Law(Index => "n + 1 = 1 + n");
+    pragma Liquid_Rule(Index => "x + (1 + y) = 1 + (x + y)");
+    function copy(t: Tree): Tree is
+        case t of
+            when Leaf do
+                return Leaf();
+            when Node(value: Int64, left: Tree, right: Tree) do
+                return Node(value => value, left => copy(left), right => copy(right));
+        end case;
+    end;
+
+    function main(): ExitCode is
+        return ExitSuccess();
+    end;
+end module body.
+|}
+
 let compile ~(name : string) ?(evidence : bool = false) (source : string) :
     int * string * string =
   let dir = workdir () in
@@ -214,6 +262,39 @@ let suite =
                 "law-step: app case=Cons rhs rule:x + (1 + y) = 1 + (x + y) -> \
                  (+ v1 (+ 1 v4)) => (+ 1 (+ v1 v4))";
                 "law-rule: app (+ v2 (+ 1 v3)) = (+ 1 (+ v2 v3)) [cited \
+                 mm0/pairing/full2.mm0#logos_index_shift, 1 use]" ]);
+    "checks a binary tree's law with one hypothesis per recursive slot"
+      >:: (fun _ ->
+            let rc, err, ev =
+              compile ~name:"ok_tree" ~evidence:true tree_accepted
+            in
+            assert_bool
+              (Printf.sprintf "the tree should compile, but exited %d:\n%s" rc
+                 err)
+              (rc = 0);
+            List.iter
+              (fun needle ->
+                assert_bool
+                  (Printf.sprintf "tree evidence does not contain %S:\n%s"
+                     needle ev)
+                  (contains ~needle ev))
+              [ "family: Tree element=Int64 index=Nat measure=size";
+                "constructor: Node index=1+(left+right) payload=value \
+                 recursive=left,right [checked]";
+                "measure: size Node => 1+(size(left) + size(right)) [checked]";
+                "indexed: copy binders=t:n result=v0 returns=2 self-calls=2 \
+                 indexed-calls=2 [checked: preserves]";
+                "law: copy (+ v0 1) = (+ 1 v0) [induction on n over t]";
+                "law-branch: copy case=Node goal=(+ 1 (+ v3 (+ v4 1))) = (+ 2 \
+                 (+ v3 v4)) ih=IH:left:(+ v3 1) = (+ 1 v3),IH:right:(+ v4 1) \
+                 = (+ 1 v4) steps=2 verdict=convertible";
+                "law-branch: copy case=Leaf goal=1 = 1 ih=none steps=0 \
+                 verdict=convertible";
+                "law-step: copy case=Node lhs IH:right -> (+ 1 (+ v3 (+ v4 1))) \
+                 => (+ 1 (+ v3 (+ 1 v4)))";
+                "law-step: copy case=Node lhs rule:x + (1 + y) = 1 + (x + y) -> \
+                 (+ 1 (+ v3 (+ 1 v4))) => (+ 2 (+ v3 v4))";
+                "law-rule: copy (+ v1 (+ 1 v2)) = (+ 1 (+ v1 v2)) [cited \
                  mm0/pairing/full2.mm0#logos_index_shift, 1 use]" ]);
     expects_refusal "refuses a recursive call mutated off the inducted argument"
       (replace ~old:"app(tail, ys)" ~new_:"app(xs, ys)" accepted)

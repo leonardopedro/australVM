@@ -312,23 +312,26 @@ so `Requires "xs : List[n]"` is not "not a parameter".
 
 The declarations the checker accepts are structural: exactly one constructor
 with no recursive field and one with one element slot of the declared
-primitive width plus one slot of the family's own type; the measure must be a
-`case` on its parameter returning `0` on the base arm and `1 + measure(tail)`
-on the step arm (`let one: Int64 := 1;` on the arm's spine is read as the
-literal). That is what ties the type-level length to the constructors rather
-than to a naming convention. Nothing here is a second reducer: annotations are
+primitive width plus one or more slots of the family's own type; the measure
+must be a `case` on its parameter returning `0` on the base arm and
+`1 + <sum of measure(slot) over every recursive slot>` on the step arm, in
+either association (`let one: Int64 := 1;` on the arm's spine is read as the
+literal). A one-slot family keeps the original `1 + measure(tail)` shape; a
+two-slot family writes `1 + (measure(left) + measure(right))`, and a measure
+that reads only some of the slots is refused. That is what ties the
+type-level length to the constructors rather than to a naming convention. Nothing here is a second reducer: annotations are
 parsed by `LiquidParse` and elaborated by `LiquidIndex.contract_term`, and
 every obligation is decided by the existing `LiquidIndex.convert`. The family
 table is the closed builtin list with this module's declared family added
 (`family_of_ty ?families`), so an undeclared family name is still an error.
 
 The walk follows the tree typing builds: the `case` scrutinee is resolved
-through the `TLetTmp` aliases, the step arm binds the constructor's own
-recursive binder to a fresh index `m`, a self-call must pass that binder (a
-rebound or rebuilt argument is refused), and each `return` is compared with
-the declared index. Branch facts (`n = 0` in the base arm, `n = 1 + m` in the
-step arm) live only inside the arm; a later check that would need one is
-refused as outside its scope, naming the branch.
+through the `TLetTmp` aliases, the step arm binds every recursive binder to
+its own fresh index, a self-call must pass one of those binders (a rebound or
+rebuilt argument is refused), and each `return` is compared with the declared
+index. Branch facts (`n = 0` in the base arm, `n = 1 + (m1 + …)` in the step
+arm) live only inside the arm; a later check that would need one is refused as
+outside its scope, naming the branch.
 
 Evidence is written when `AUSTRAL_LIQUID_FAMILY_EVIDENCE=<path>` is set: the
 family, its two constructors with their indices, both measured arms, and one
@@ -490,8 +493,13 @@ direction). A rule the definitional conversion already decides, and a rule no
 branch applies, are refused: a rule is stated *before* its use.
 
 The step branch's structural self-call states the induction hypothesis
-(`n := t`). A step branch with no self-call is refused, as is one that closes
-without using the hypothesis, so the induction is load-bearing. The search is
+(`n := t`; a constructor with several recursive slots states one hypothesis
+per slot, labelled `IH` for a single slot and `IH:<slot>` otherwise). A step
+branch with no self-call is refused, as is one that closes without using any
+of the stated hypotheses, so the induction is load-bearing. The check is
+per branch, not per slot: a tree derivation may need only one subtree's
+hypothesis, and the evidence still records every hypothesis the branch
+states. The search is
 deterministic: hypothesis and stated rules, forward on both sides before
 backward, never revisiting a goal, stopping when `LiquidIndex.convert` says
 the sides agree. The derivation (goal, hypothesis, each step's before/after)
@@ -509,8 +517,8 @@ Fixing it exposed a latent L12.2 bug: the call-site substitution folded
 replacement too. It is now one simultaneous pass (`subst_all`), which is what
 the two-binder cases always meant.
 
-Measured: `test/LiquidLawTest.ml` (10 cases) accepts `app` and pins its
-evidence — `law: app (+ v0 v1) = (+ v1 v0) [induction on n over xs]`, the
+Measured: `test/LiquidLawTest.ml` (11 cases) accepts `app` — and, below, the
+binary tree — and pins its evidence — `law: app (+ v0 v1) = (+ v1 v0) [induction on n over xs]`, the
 `Nil` branch closing by conversion (`v1 = v1`), and the `Cons` branch
 `(+ 1 (+ v4 v1)) = (+ v1 (+ 1 v4))` with hypothesis `(+ v4 v1) = (+ v1 v4)`
 and two steps (`IH`, then the stated rule). It refuses a mutated recursive
@@ -521,6 +529,26 @@ an index the induction does not move, a stated rule no branch uses, and a
 rule stated with no law for it to take part in.
 `test-programs/suites/032-liquid-law` carries the accepted compile-only
 fixture and three of the refusals.
+
+**Tree extension (2026-12-02).** The family model is not limited to one
+recursive slot: a step constructor may carry several, its index is one plus
+the sum of their indices, and each slot contributes a branch fact and an
+induction hypothesis. `test/LiquidLawTest.ml` adds a binary
+`Tree` — `Leaf` and `Node(value, left, right)` measuring
+`1 + (size(left) + size(right))` — whose `copy` recurses on both slots and
+whose law `n + 1 = 1 + n` is checked in both branches. The `Leaf` branch
+closes by conversion; the `Node` branch states `IH:left` and `IH:right`, uses
+the right slot's hypothesis (the two-slot goal is `(+ 1 (+ v3 (+ v4 1))) =
+(+ 2 (+ v3 v4))`), and applies the cited
+`mm0/pairing/full2.mm0#logos_index_shift` rule. The evidence records the
+two-slot constructor and measure
+(`constructor: Node index=1+(left+right) … recursive=left,right`,
+`measure: size Node => 1+(size(left) + size(right))`).
+`test-programs/suites/033-liquid-tree-law` carries the accepted compile-only
+fixture and a refusal whose measure reads only the left slot
+(`size` returns `1 + size(left)`), so the multi-slot coverage is measured
+rather than assumed. The one-slot `app` fixture and its evidence are
+unchanged.
 
 Erasure: the accepted program compiled with and without every pragma emits
 identical CPS bytes (asserted, capture non-empty); both runs stop at the same

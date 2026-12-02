@@ -384,6 +384,10 @@ DEFAULT_SUITES: tuple[str, ...] = (
     # with the structural self-call as the induction hypothesis and one stated
     # rewrite rule for the step case.
     "032-liquid-law",
+    # 033-liquid-tree-law: the same law on a binary family whose step
+    # constructor has two recursive slots — one index hypothesis per slot,
+    # an index of `1 + (left + right)`, and a measure that must read both.
+    "033-liquid-tree-law",
 )
 
 

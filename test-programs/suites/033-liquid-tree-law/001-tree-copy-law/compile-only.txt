@@ -1,0 +1,7 @@
+The compiler accepts a binary family whose step constructor has two recursive
+slots (`Node`), the measure `1 + (size(left) + size(right))`, and the law
+`n + 1 = 1 + n`, checked separately in each branch with one induction
+hypothesis per recursive slot. The `Node` branch uses the right slot's
+hypothesis and the cited `Liquid_Rule x + (1 + y) = 1 + (x + y)`. A by-value
+recursive union has no C representation, so the fixture stops at codegen
+instead of running.

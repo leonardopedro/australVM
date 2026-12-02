@@ -312,7 +312,7 @@ type fam = {
   f_elem : string;              (** the declared primitive element type *)
   f_base : string;
   f_step : string;
-  f_rec : string;               (** the step case's recursive slot *)
+  f_recs : string list;         (** the step case's recursive slots, in field order *)
   f_payload : string;           (** the step case's element slot *)
 }
 
@@ -393,8 +393,7 @@ let recognize (decls : typed_decl list) : fam option =
                           let (Stages.Linked.LCase (_, bname, _)) = base in
                           let (Stages.Linked.LCase (_, sname, _)) = step in
                           match (payloads step, recs step) with
-                          | [ Type.TypedSlot (pname, pty) ],
-                            [ Type.TypedSlot (rname, _) ] ->
+                          | [ Type.TypedSlot (pname, pty) ], (_ :: _ as rs) ->
                              (match primitive_of_ty pty with
                               | Some prim when prim = elem -> ()
                               | Some prim ->
@@ -416,14 +415,18 @@ let recognize (decls : typed_decl list) : fam option =
                                  f_measure_id = mid; f_union_id = uid;
                                  f_elem = elem; f_base = ident_name bname;
                                  f_step = ident_name sname;
-                                 f_rec = ident_name rname;
+                                 f_recs =
+                                   List.map
+                                     (fun (Type.TypedSlot (r, _)) ->
+                                       ident_name r)
+                                     rs;
                                  f_payload = ident_name pname }
                           | _ ->
                              refuse
                                "L12.1: the `%s` constructor of `%s` must carry \
-                                exactly one element slot and one recursive slot \
-                                (`%s`); the initial family is a cons over one \
-                                payload"
+                                exactly one element slot and at least one \
+                                recursive slot (`%s`); the initial family is a \
+                                cons over one payload"
                                (ident_name sname) fam_name fam_name)
                       | [], _ ->
                          refuse
@@ -514,41 +517,67 @@ let check_measure (decls : typed_decl list) (f : fam) : unit =
            int_literal e = Some 1
            || match var_name e with Some v -> List.mem v ones | None -> false
          in
-         let tail =
-           List.find_map
+         let tails =
+           List.filter_map
              (fun (TypedBinding { ty; rename; _ }) ->
                if ty_is_family f.f_name ty then Some (ident_name rename)
                else None)
              bindings
          in
-         match (tail, spine_return body) with
-         | Some tail, Some ret -> (
-             match strip_cast ret with
-             | TMethodCall (_, q, _, [ a; b ], _, _) when qname q = "trappingAdd"
-               -> (
-                 match (is_one a, strip_cast b) with
-                 | true, TFuncall (_, fn, [ arg ], _, _)
-                   when qname fn = f.f_measure
-                        && var_name arg = Some tail ->
-                    ()
-                 | _ ->
-                    refuse
-                      "L12.1: `%s`'s `%s` arm must return `1 + %s(tail)` over \
-                       the constructor's own recursive slot; anything else is \
-                       not this family's length"
-                      f.f_measure f.f_step f.f_measure)
-             | _ ->
-                refuse
-                  "L12.1: `%s`'s `%s` arm must return `1 + %s(tail)` over the \
-                   constructor's own recursive slot; anything else is not this \
-                   family's length"
-                  f.f_measure f.f_step f.f_measure)
-         | None, _ ->
+         let expected =
+           match tails with
+           | [ t ] -> Printf.sprintf "1 + %s(%s)" f.f_measure t
+           | ts ->
+              Printf.sprintf "1 + (%s)"
+                (String.concat " + "
+                   (List.map (fun t -> Printf.sprintf "%s(%s)" f.f_measure t) ts))
+         in
+         (* `trappingAdd` is flattened in either association, so a two-slot
+            constructor's measure may be written `1 + (size(l) + size(r))` or
+            `(1 + size(l)) + size(r)`; both are the same right-nested sum. *)
+         let rec summands (e : texpr) : texpr list =
+           match strip_cast e with
+           | TMethodCall (_, q, _, [ a; b ], _, _) when qname q = "trappingAdd"
+             ->
+              summands a @ summands b
+           | other -> [ other ]
+         in
+         match (tails, spine_return body) with
+         | [], _ ->
             refuse
               "L12.1: the `%s` arm of `%s` binds no field of `%s`'s type"
               f.f_step f.f_measure f.f_name
-         | Some _, None ->
-            refuse "L12.1: `%s`'s `%s` arm never returns" f.f_measure f.f_step)
+         | _, None ->
+            refuse "L12.1: `%s`'s `%s` arm never returns" f.f_measure f.f_step
+         | ts, Some ret -> (
+             let measured =
+               match summands ret with
+               | one :: rest when is_one one ->
+                  let seen = ref [] in
+                  let ok =
+                    List.for_all
+                      (fun e ->
+                        match strip_cast e with
+                        | TFuncall (_, fn, [ arg ], _, _)
+                          when qname fn = f.f_measure -> (
+                            match var_name arg with
+                            | Some v
+                              when List.mem v ts && not (List.mem v !seen) ->
+                               seen := v :: !seen;
+                               true
+                            | _ -> false)
+                        | _ -> false)
+                      rest
+                  in
+                  ok && List.sort compare !seen = List.sort compare ts
+               | _ -> false
+             in
+             if not measured then
+               refuse
+                 "L12.1: `%s`'s `%s` arm must return `%s` over the \
+                  constructor's own recursive slot(s); anything else is not \
+                  this family's length"
+                 f.f_measure f.f_step expected))
 
 (* ── the indexed functions ───────────────────────────────────────────────── *)
 
@@ -684,7 +713,9 @@ type law_branch = {
   lb_case : string;
   lb_lhs : LI.t;
   lb_rhs : LI.t;
-  lb_ih : (LI.t * LI.t) option;
+  lb_ihs : (string * LI.t * LI.t) list;
+  (** the induction hypotheses the step branch states, one per recursive
+      slot (labelled `IH` for a single slot, `IH:<slot>` otherwise) *)
   lb_steps : law_step list;  (** oldest first *)
 }
 
@@ -706,7 +737,7 @@ type ctx = {
   mutable params : string list;
   mutable index_ids : (string * int) list;
   mutable branch : string list;
-  mutable rec_target : (string * LI.t) option;
+  mutable rec_targets : (string * LI.t) list;
   mutable law : law option;
   mutable rules : rule list;
   mutable law_cases : int;  (** `case`s on the inducted parameter *)
@@ -755,6 +786,14 @@ let rec subst_all (subs : (int * LI.t) list) (t : LI.t) : LI.t =
 
 let lit (n : int) : LI.t = LI.lit n
 
+(** The index of a constructor's recursive fields: one plus their sum, built
+    right-nested so a single-slot family keeps the `1 + t` shape a one-slot
+    measure states. *)
+let sum_indices (ts : LI.t list) : LI.t =
+  match ts with
+  | [] -> lit 0
+  | t :: rest -> List.fold_left (fun acc t -> LI.add acc t) t rest
+
 (** The index of an expression, or the reason it has none. This is the one
     place the family fragment reads syntax; `LiquidIndex.contract_term` reads
     the declaration-level terms, so there is no second normalizer. *)
@@ -793,19 +832,25 @@ let rec index_expr (ctx : ctx) (e : texpr) : (LI.t, string) result =
       let cname = ident_name c in
       if cname = ctx.fam.f_base then Ok (lit 0)
       else if cname = ctx.fam.f_step then
-        match
-          List.find_opt (fun (n, _) -> ident_name n = ctx.fam.f_rec) fields
-        with
-        | Some (_, e') -> (
-            match index_expr ctx e' with
-            | Ok t -> Ok (LI.add (lit 1) t)
-            | Error m -> Error m)
-        | None ->
-           Error
-             (Printf.sprintf
-                "`%s` builds `%s` without its `%s` field; the step \
-                 constructor's index is one plus that field's index"
-                ctx.fn ctx.fam.f_step ctx.fam.f_rec)
+        let rec fields_of acc = function
+          | [] -> Ok (List.rev acc)
+          | r :: rest -> (
+              match List.find_opt (fun (n, _) -> ident_name n = r) fields with
+              | None ->
+                 Error
+                   (Printf.sprintf
+                      "`%s` builds `%s` without its `%s` field; the step \
+                       constructor's index is one plus the sum of its \
+                       recursive fields' indices"
+                      ctx.fn ctx.fam.f_step r)
+              | Some (_, e') -> (
+                  match index_expr ctx e' with
+                  | Ok t -> fields_of (t :: acc) rest
+                  | Error m -> Error m))
+        in
+        (match fields_of [] ctx.fam.f_recs with
+         | Error m -> Error m
+         | Ok ts -> Ok (LI.add (lit 1) (sum_indices ts)))
       else
         Error
           (Printf.sprintf "`%s` builds `%s`, which is not a constructor of `%s`"
@@ -874,13 +919,14 @@ let index_of_expr (ctx : ctx) (e : texpr) : LI.t =
     rather than as an ordinary index mismatch. *)
 let check_self_call (ctx : ctx) (args : texpr list) : unit =
   ctx.self_calls <- ctx.self_calls + 1;
-  match ctx.rec_target with
-  | None ->
+  match ctx.rec_targets with
+  | [] ->
      refuse
        "L12.1: `%s` calls itself outside the `%s` constructor branch; a \
         recursive call is only read as that branch's induction hypothesis"
        ctx.fn ctx.fam.f_step
-  | Some (tail, mvar) -> (
+  | targets -> (
+      let tail = String.concat "/" (List.map fst targets) in
       (* The induction hypothesis is stated for the case subject's own
          position: a dependent self-call may pass other arguments freely, but
          the subject's argument must be the constructor's subterm. *)
@@ -891,10 +937,14 @@ let check_self_call (ctx : ctx) (args : texpr list) : unit =
             is at position %d, so the call has no induction-hypothesis argument"
            ctx.fn (List.length args) ctx.param ctx.param_pos
       | Some arg ->
+         let idx = match index_expr ctx arg with Ok t -> Some t | Error _ -> None in
          let same =
-           match index_expr ctx arg with
-           | Ok t -> LI.convert ctx.env t mvar = LI.Convertible
-           | Error _ -> false
+           match idx with
+           | Some t ->
+              List.exists
+                (fun (_, mvar) -> LI.convert ctx.env t mvar = LI.Convertible)
+                targets
+           | None -> false
          in
          if not same then
            (match var_name arg with
@@ -1033,9 +1083,9 @@ let rec rewrite_once ~(schematic : bool) ~(pat : LI.t) ~(rep : LI.t) (t : LI.t) 
     stated rule) or the declaration's own binders (the induction hypothesis).
     Without the distinction an `n + m = m + n` hypothesis would match any
     addition, including the goal itself. *)
-let equations (rules : rule list) ~(ih : (LI.t * LI.t) option) :
+let equations (rules : rule list) ~(ihs : (string * LI.t * LI.t) list) :
     (string * LI.t * LI.t * bool) list =
-  (match ih with None -> [] | Some (a, b) -> [ ("IH", a, b, false) ])
+  List.map (fun (label, a, b) -> (label, a, b, false)) ihs
   @ List.map (fun r -> ("rule:" ^ r.ru_src, r.ru_lhs, r.ru_rhs, true)) rules
 
 (** Close [lhs = rhs] with the induction hypothesis and the declared rules.
@@ -1045,9 +1095,9 @@ let equations (rules : rule list) ~(ih : (LI.t * LI.t) option) :
     deterministic. Anything that does not close is a refusal, never a
     "probably". *)
 let close_goal ~(env : LI.env) ~(rules : rule list)
-    ~(ih : (LI.t * LI.t) option) (lhs : LI.t) (rhs : LI.t) :
+    ~(ihs : (string * LI.t * LI.t) list) (lhs : LI.t) (rhs : LI.t) :
     (law_step list, string) result =
-  let eqs = equations rules ~ih in
+  let eqs = equations rules ~ihs in
   let lhs = ref (normalize_in env lhs) and rhs = ref (normalize_in env rhs) in
   let goal_id l r = LI.canonical l ^ " = " ^ LI.canonical r in
   let seen = ref [ goal_id !lhs !rhs ] in
@@ -1124,7 +1174,7 @@ let close_goal ~(env : LI.env) ~(rules : rule list)
     is a failure of the proof, not a formatting detail. *)
 let replay_branch ~(env : LI.env) ~(rules : rule list) (b : law_branch) :
     (unit, string) result =
-  let eqs = equations rules ~ih:b.lb_ih in
+  let eqs = equations rules ~ihs:b.lb_ihs in
   let lhs = ref b.lb_lhs and rhs = ref b.lb_rhs in
   let rec go n = function
     | [] ->
@@ -1364,33 +1414,40 @@ let check_law_branch (ctx : ctx) (l : law) ~(case : string)
     ~(had_self_call : bool) : law_branch =
   let lhs = normalize_in ctx.env (rewrite_ctx ctx l.la_lhs) in
   let rhs = normalize_in ctx.env (rewrite_ctx ctx l.la_rhs) in
-  let ih =
-    match ctx.rec_target with
-    | Some (_, tail) ->
-       Some
-         ( normalize_in ctx.env (LI.subst_var l.la_ind tail l.la_lhs),
-           normalize_in ctx.env (LI.subst_var l.la_ind tail l.la_rhs) )
-    | None -> None
+  let single = List.length ctx.rec_targets = 1 in
+  let ihs =
+    List.map
+      (fun (slot, tail) ->
+        ( (if single then "IH" else "IH:" ^ slot),
+          normalize_in ctx.env (LI.subst_var l.la_ind tail l.la_lhs),
+          normalize_in ctx.env (LI.subst_var l.la_ind tail l.la_rhs) ))
+      ctx.rec_targets
   in
-  (match (ih, had_self_call) with
-   | Some _, false ->
+  (match (ihs, had_self_call) with
+   | (_ :: _), false ->
       refuse
         "L12.3: `%s`'s `%s` branch has no structural self-call, so the \
          induction hypothesis the law's step case needs is not stated"
         ctx.fn case
    | _ -> ());
-  match close_goal ~env:ctx.env ~rules:ctx.rules ~ih lhs rhs with
+  match close_goal ~env:ctx.env ~rules:ctx.rules ~ihs lhs rhs with
   | Error why ->
      refuse "L12.3: `%s`'s `%s` branch does not prove the law `%s = %s`: %s"
        ctx.fn case (LI.canonical l.la_lhs) (LI.canonical l.la_rhs) why
   | Ok steps ->
-     (if ih <> None && not (List.exists (fun s -> s.st_rule = "IH") steps) then
+     (if
+        ihs <> []
+        && not
+             (List.exists
+                (fun s -> List.exists (fun (l, _, _) -> l = s.st_rule) ihs)
+                steps)
+      then
         refuse
           "L12.3: `%s`'s `%s` branch closes without the induction hypothesis, \
            so the stated law is not proved by induction on it"
           ctx.fn case);
      let b =
-       { lb_case = case; lb_lhs = lhs; lb_rhs = rhs; lb_ih = ih;
+       { lb_case = case; lb_lhs = lhs; lb_rhs = rhs; lb_ihs = ihs;
          lb_steps = steps }
      in
      (match replay_branch ~env:ctx.env ~rules:ctx.rules b with
@@ -1466,7 +1523,7 @@ let rec walk (ctx : ctx) ~(expected : LI.t) (s : tstmt) : unit =
          let saved_bindings = ctx.bindings in
          let saved_facts = ctx.facts in
          let saved_shadowed = ctx.shadowed in
-         let saved_target = ctx.rec_target in
+         let saved_targets = ctx.rec_targets in
          let cname = ident_name c in
          let label =
            Printf.sprintf "the `%s` branch of `%s`" cname ctx.fn
@@ -1474,33 +1531,44 @@ let rec walk (ctx : ctx) ~(expected : LI.t) (s : tstmt) : unit =
          ctx.shadowed <- [];
          let calls_before = ctx.self_calls in
          (if cname = ctx.fam.f_base then begin
-            ctx.rec_target <- None;
+            ctx.rec_targets <- [];
             ctx.facts <- (ctx.param_id, lit 0) :: ctx.facts
           end
           else if cname = ctx.fam.f_step then
-            match
-              List.find_map
+            let slots =
+              List.filter_map
                 (fun (TypedBinding { name; ty; rename }) ->
                   if ty_is_family ctx.fam.f_name ty then
                     Some (ident_name name, ident_name rename)
                   else None)
                 bindings
-            with
-            | None ->
-               refuse
-                 "L12.1: the `%s` arm of `%s` binds no `%s` field; its \
-                  successors have no subterm index"
-                 ctx.fam.f_step ctx.fn ctx.fam.f_name
-            | Some (slot, rename) ->
-               let env, m =
-                 LI.bind ctx.env ~name:(rename ^ "_index") ~sort:LT.SNat
-               in
-               ctx.env <- env;
-               let mvar = LI.var m in
-               ctx.bindings <- (rename, mvar) :: (slot, mvar) :: ctx.bindings;
-               ctx.values <- (rename, rename) :: (slot, slot) :: ctx.values;
-               ctx.facts <- (ctx.param_id, LI.add (lit 1) mvar) :: ctx.facts;
-               ctx.rec_target <- Some (rename, mvar)
+            in
+            (match slots with
+             | [] ->
+                refuse
+                  "L12.1: the `%s` arm of `%s` binds no `%s` field; its \
+                   successors have no subterm index"
+                  ctx.fam.f_step ctx.fn ctx.fam.f_name
+             | slots ->
+                let targets =
+                  List.map
+                    (fun (slot, rename) ->
+                      let env, m =
+                        LI.bind ctx.env ~name:(rename ^ "_index") ~sort:LT.SNat
+                      in
+                      ctx.env <- env;
+                      let mvar = LI.var m in
+                      ctx.bindings <-
+                        (rename, mvar) :: (slot, mvar) :: ctx.bindings;
+                      ctx.values <-
+                        (rename, rename) :: (slot, slot) :: ctx.values;
+                      (rename, mvar))
+                    slots
+                in
+                let sum = sum_indices (List.map snd targets) in
+                ctx.facts <-
+                  (ctx.param_id, LI.add (lit 1) sum) :: ctx.facts;
+                ctx.rec_targets <- targets)
           else
             refuse
               "L12.1: `%s` matches the constructor `%s` of `%s`, which is \
@@ -1520,7 +1588,7 @@ let rec walk (ctx : ctx) ~(expected : LI.t) (s : tstmt) : unit =
          ctx.bindings <- saved_bindings;
          ctx.facts <- saved_facts;
          ctx.shadowed <- saved_shadowed;
-         ctx.rec_target <- saved_target)
+         ctx.rec_targets <- saved_targets)
        whens
   | TBorrow _ ->
      refuse
@@ -2069,7 +2137,7 @@ let analyze (m : typed_module) : (summary option, string) result =
            { fam; indexed; decls; is_known_type; env;
              values = []; bindings = []; facts = []; dropped = [];
              shadowed = []; fn = ""; param = ""; param_pos = 0; param_id = 0;
-             params = []; index_ids = []; branch = []; rec_target = None;
+             params = []; index_ids = []; branch = []; rec_targets = [];
              law; rules; law_cases = 0; law_branches = [];
              returned = false;
              returns = 0; self_calls = 0; calls = 0 }
@@ -2124,11 +2192,22 @@ let evidence (m : typed_module) : string =
      line "family: %s element=%s index=Nat measure=%s" f.f_name f.f_elem
        f.f_measure;
      line "constructor: %s index=0 [checked]" f.f_base;
-     line "constructor: %s index=1+%s payload=%s recursive=%s [checked]"
-       f.f_step f.f_rec f.f_payload f.f_rec;
+     (match f.f_recs with
+      | [ r ] ->
+         line "constructor: %s index=1+%s payload=%s recursive=%s [checked]"
+           f.f_step r f.f_payload r
+      | rs ->
+         line "constructor: %s index=1+(%s) payload=%s recursive=%s [checked]"
+           f.f_step (String.concat "+" rs) f.f_payload (String.concat "," rs));
      line "measure: %s %s => 0 [checked]" f.f_measure f.f_base;
-     line "measure: %s %s => 1+%s(%s) [checked]" f.f_measure f.f_step
-       f.f_measure f.f_rec;
+     (match f.f_recs with
+      | [ r ] ->
+         line "measure: %s %s => 1+%s(%s) [checked]" f.f_measure f.f_step
+           f.f_measure r
+      | rs ->
+         line "measure: %s %s => 1+(%s) [checked]" f.f_measure f.f_step
+           (String.concat " + "
+              (List.map (fun r -> f.f_measure ^ "(" ^ r ^ ")") rs)));
      List.iter
        (fun (r : function_report) ->
          line
@@ -2155,10 +2234,17 @@ let evidence (m : typed_module) : string =
                     verdict=convertible"
                    r.r_name b.lb_case (LI.canonical b.lb_lhs)
                    (LI.canonical b.lb_rhs)
-                   (match b.lb_ih with
-                    | None -> "none"
-                    | Some (a, c) ->
-                       LI.canonical a ^ " = " ^ LI.canonical c)
+                   (match b.lb_ihs with
+                    | [] -> "none"
+                    | [ (_, a, c) ] ->
+                       LI.canonical a ^ " = " ^ LI.canonical c
+                    | ihs ->
+                       String.concat ","
+                         (List.map
+                            (fun (label, a, c) ->
+                              label ^ ":" ^ LI.canonical a ^ " = "
+                              ^ LI.canonical c)
+                            ihs))
                    (List.length b.lb_steps);
                  List.iter
                    (fun (s : law_step) ->
