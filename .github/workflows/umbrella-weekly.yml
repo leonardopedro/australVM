@@ -33,6 +33,9 @@ on:
       - "safestos/adapter-rt/**"
       - "safestos/cranelift/src/netstd_mod.rs"
       - "safestos/cranelift/src/capstd_mod.rs"
+      - "umbrella/src/cache.rs"
+      - "umbrella/src/trust.rs"
+      - "umbrella/src/policy.rs"
   pull_request:
     paths:
       - ".github/workflows/umbrella-weekly.yml"
@@ -49,6 +52,9 @@ on:
       - "safestos/adapter-rt/**"
       - "safestos/cranelift/src/netstd_mod.rs"
       - "safestos/cranelift/src/capstd_mod.rs"
+      - "umbrella/src/cache.rs"
+      - "umbrella/src/trust.rs"
+      - "umbrella/src/policy.rs"
 
 permissions:
   contents: read
@@ -148,3 +154,12 @@ jobs:
 
       - name: fuzz net_policy for two minutes
         run: cargo +nightly fuzz run net_policy --fuzz-dir fuzz -- -max_total_time=120 -print_final_stats=1
+
+      - name: fuzz cache_key for two minutes
+        run: cargo +nightly fuzz run cache_key --fuzz-dir fuzz -- -max_total_time=120 -print_final_stats=1
+
+      - name: fuzz preflight for two minutes
+        run: cargo +nightly fuzz run preflight --fuzz-dir fuzz -- -max_total_time=120 -print_final_stats=1
+
+      - name: fuzz trust_record for two minutes
+        run: cargo +nightly fuzz run trust_record --fuzz-dir fuzz -- -max_total_time=120 -print_final_stats=1

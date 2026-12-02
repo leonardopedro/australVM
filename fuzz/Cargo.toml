@@ -73,6 +73,27 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "cache_key"
+path = "fuzz_targets/cache_key.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "preflight"
+path = "fuzz_targets/preflight.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "trust_record"
+path = "fuzz_targets/trust_record.rs"
+test = false
+doc = false
+bench = false
+
 [workspace]
 
 [profile.release]
