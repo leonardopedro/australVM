@@ -873,7 +873,7 @@ def _suite_case(ctx, case_id):
     missing = [s for s in needed if stages[s]["status"] != "ok"]
     if missing:
         raise harness.Gap(
-            "%s needs %s; missing: %s"
+            "%s needs %s; not usable here: %s"
             % (case_id, ", ".join(needed), ", ".join(missing))
         )
     # The bridge links a cdylib + staticlib + test binaries over the candle
@@ -1013,7 +1013,7 @@ def _nightly_case(ctx, case_id):
     missing = [s for s in needed if stages[s]["status"] != "ok"]
     if missing:
         raise harness.Gap(
-            "%s needs %s; missing: %s"
+            "%s needs %s; not usable here: %s"
             % (case_id, ", ".join(needed), ", ".join(missing))
         )
     cargo = stages["cargo"]["path"]
@@ -1137,13 +1137,40 @@ def case_bld08(ctx):
             )
         if not entry.get("remedy"):
             raise harness.CaseFailure("%r missing with no remedy" % entry["stage"])
+    # A stage that resolves on PATH but cannot run is `unavailable`, not `ok`.
+    # The host profile on 2026-12-02 had exactly that shape: `cargo` resolved
+    # through a shim and answered `--version` with `error: command failed:
+    # 'cargo': No such file or directory (os error 2)`. Reporting it `ok` made
+    # every case that needed it fail its own oracle instead of gapping, so this
+    # control is the shim itself rather than a claim about it.
+    shim_dir = os.path.join(ctx.scratch, "dead-toolchain")
+    os.makedirs(shim_dir, exist_ok=True)
+    shim = os.path.join(shim_dir, "cargo")
+    with open(shim, "w") as handle:
+        handle.write("#!/bin/sh\nexit 1\n")
+    os.chmod(shim, 0o755)
+    broken = harness.probe_prerequisites(
+        os.path.join(ctx.scratch, "no-such-root"),
+        {"PATH": shim_dir, "HOME": ctx.scratch},
+    )
+    dead = [e for e in broken if e["stage"] == "cargo"][0]
+    if dead["status"] != harness.PREREQ_UNAVAILABLE or dead["version"] is not None:
+        raise harness.CaseFailure(
+            "a cargo on PATH that exits 1 reported status %r / version %r, "
+            "expected %r / None"
+            % (dead["status"], dead["version"], harness.PREREQ_UNAVAILABLE)
+        )
+    if not dead["remedy"]:
+        raise harness.CaseFailure("an unavailable stage reported no remedy")
     report = os.path.join(ctx.scratch, "prerequisites.json")
-    harness.write_json(report, {"real": real, "controlled_missing": empty})
-    missing = [e["stage"] for e in real if e["status"] != "ok"]
-    if missing:
+    harness.write_json(
+        report, {"real": real, "controlled_missing": empty, "controlled_dead": broken}
+    )
+    unavailable = [e["stage"] for e in real if e["status"] != harness.PREREQ_OK]
+    if unavailable:
         raise harness.Gap(
-            "prerequisite stages missing: %s (details in %s)"
-            % (", ".join(missing), report)
+            "prerequisite stages not usable: %s (details in %s)"
+            % (", ".join(unavailable), report)
         )
     return {"prerequisites": real}
 
