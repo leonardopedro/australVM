@@ -243,12 +243,20 @@ jobs:
       # with one line naming what disagreed (a digest that moved, a root that
       # rebuilt), and that line is the whole diagnosis when the same job log is
       # unreadable.
+      #
+      # `--non-reference-host` is what this runner is: the pinned table is the
+      # reference host's measurement (see the checker), and a stage's stored
+      # digest names this environment's `AVM_HOSTCC` in its derivation key, so
+      # the pins cannot hold here. Everything the chain promises on *any* host
+      # stays asserted — four hermetic stages, a build at work-a and a hydrate
+      # at work-b, and identical digests across the two roots; the digests this
+      # runner measured are printed and uploaded.
       - name: extract both reports and require hydration with identical digests
         run: |
           verdict=target/pkg-chain/verdict.txt
           if nix develop -c python3 scripts/pkg-chain-report-check \
               target/pkg-chain/chain.log target/pkg-chain/chain-b.log \
-              --write target/pkg-chain >"$verdict" 2>&1; then
+              --write target/pkg-chain --non-reference-host >"$verdict" 2>&1; then
             cat "$verdict"
             exit 0
           fi
