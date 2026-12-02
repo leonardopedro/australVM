@@ -140,6 +140,19 @@ jobs:
           set -eu
           mkdir -p target/pkg-sources
           cd target/pkg-sources
+          # Which mirror served each tarball is the provenance of the build's
+          # inputs, and the step summary is readable without the repo
+          # credentials the job log needs, so every success records it there.
+          note() { # text...
+            if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+              printf '%s\n' "$*" >>"$GITHUB_STEP_SUMMARY"
+            fi
+            return 0
+          }
+          note '### pinned sources'
+          note ''
+          note '| file | served by |'
+          note '| --- | --- |'
           # The digests below are the identity check: a mirror serves the file
           # only if it hashes to the pin, and a proxy's HTML page does not. The
           # upstream hosts are themselves mirrors and rate-limit datacentre
@@ -174,6 +187,7 @@ jobs:
                   got=$(sha256sum "$out" | cut -d' ' -f1)
                   if [ "$got" = "$want" ]; then
                     echo "fetched $out from $url"
+                    note "| \`$out\` | \`$url\` |"
                     return 0
                   fi
                   why="$url served sha256 $got, not $want"
@@ -271,6 +285,10 @@ jobs:
       # rebuilt), and that line is the whole diagnosis when the same job log is
       # unreadable.
       #
+      # `--annotations` echoes the digests this runner measured as `::notice`
+      # lines, which (like the failure annotations) need no repo credentials to
+      # read: the artifact and the job log both do.
+      #
       # `--non-reference-host` is what this runner is: the pinned table is the
       # reference host's measurement (see the checker), and a stage's stored
       # digest names this environment's `AVM_HOSTCC` in its derivation key, so
@@ -283,7 +301,8 @@ jobs:
           verdict=target/pkg-chain/verdict.txt
           if nix develop -c python3 scripts/pkg-chain-report-check \
               target/pkg-chain/chain.log target/pkg-chain/chain-b.log \
-              --write target/pkg-chain --non-reference-host >"$verdict" 2>&1; then
+              --write target/pkg-chain --non-reference-host --annotations \
+              >"$verdict" 2>&1; then
             cat "$verdict"
             exit 0
           fi

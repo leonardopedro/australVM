@@ -8,7 +8,7 @@
 # work roots (`--work target/pkg-chain/work-a` then `work-b`) and require the
 # pair to show a real build followed by a hydration, not two independent runs.
 #
-#   scripts/pkg-chain-report-check LOG_A LOG_B [--write DIR]
+#   scripts/pkg-chain-report-check LOG_A LOG_B [--write DIR] [--annotations]
 #   scripts/pkg-chain-report-check --selftest
 #
 # `.github/workflows/pkg-chain.yml` runs the first form after the two chain
@@ -163,6 +163,33 @@ def check(first_log, second_log, pins=True):
     return first_doc, second_doc
 
 
+def annotate(docs, pins):
+    """Print the measured table as GitHub annotations.
+
+    The job log needs repo credentials and the uploaded artifact needs one
+    too, but a step's annotations can be read without either. So the digests
+    this runner measured are published the same way the failure path
+    publishes its verdict: one `::notice` per stage, plus one saying whether
+    the pinned reference table was asserted or only the cross-root equality.
+    """
+    for entry in docs[0]["stages"]:
+        print(
+            f"::notice title=pkg-chain {entry['derivation']}::"
+            f"cached={entry['cached']} tree_digest={entry['tree_digest']} "
+            f"stored_digest={entry['stored_digest']} "
+            f"support_digest={entry['support_digest']}"
+        )
+    print(
+        "::notice title=pkg-chain roots::both work roots agree on every digest; "
+        + (
+            "the pinned reference-host table is asserted"
+            if pins
+            else "the pinned reference-host table is not asserted here (this "
+            "is not the reference host)"
+        )
+    )
+
+
 def write_reports(out, docs):
     path = pathlib.Path(out)
     for name, doc in zip(("report.json", "report-second-root.json"), docs):
@@ -209,7 +236,7 @@ def selftest():
 
         ok_a, ok_b = logs(first, second)
         valid = subprocess.run(
-            [sys.executable, __file__, str(ok_a), str(ok_b)],
+            [sys.executable, __file__, str(ok_a), str(ok_b), "--annotations"],
             capture_output=True,
             text=True,
         )
@@ -217,6 +244,22 @@ def selftest():
         if valid.returncode != 0:
             failures.append(
                 ("baseline", f"the baseline pair was refused: {valid.stderr.strip()}")
+            )
+        # The annotation channel is the only one readable without a token, so
+        # losing it would silently return this job to "digests only in the
+        # artifact". One notice per stage, plus the roots line.
+        notices = [
+            line
+            for line in valid.stdout.splitlines()
+            if line.startswith("::notice title=pkg-chain ")
+        ]
+        if valid.returncode == 0 and len(notices) != len(EXPECTED) + 1:
+            failures.append(
+                (
+                    "annotations",
+                    f"expected {len(EXPECTED) + 1} measured-digest notice(s), "
+                    f"got {len(notices)}",
+                )
             )
 
         def drift(name, fragment, a_mut=None, b_mut=None):
@@ -317,10 +360,15 @@ def main(argv):
     positional = []
     out = None
     pins = True
+    show_annotations = False
     i = 0
     while i < len(argv):
         if argv[i] == "--non-reference-host":
             pins = False
+            i += 1
+            continue
+        if argv[i] == "--annotations":
+            show_annotations = True
             i += 1
             continue
         if argv[i] == "--write":
@@ -335,7 +383,7 @@ def main(argv):
     if len(positional) != 2:
         print(
             f"usage: {sys.argv[0]} LOG_A LOG_B [--write DIR] "
-            "[--non-reference-host] | --selftest",
+            "[--non-reference-host] [--annotations] | --selftest",
             file=sys.stderr,
         )
         return 2
@@ -358,6 +406,8 @@ def main(argv):
             "the derivation key names this host's compiler and stages 1 and 4 "
             "embed host-built bytes"
         )
+    if show_annotations:
+        annotate(docs, pins)
     return 0
 
 
