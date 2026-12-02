@@ -51,7 +51,7 @@ cargo +nightly fuzz run <target> --fuzz-dir fuzz artifacts/<target>/<crash-file>
 `corpus/<target>/` carries the minimized output of a longer local run — one
 coverage-equivalent set per target, produced with `cargo +nightly fuzz cmin
 <target> --fuzz-dir fuzz` after 180 s of fuzzing each target, plus 120 s
-re-runs of the two targets a crash changed (6 616 files, 764 038 B in total).
+re-runs of the two targets a crash changed (6 599 files, 760 069 B in total).
 A second `cmin` pass after the two later crashes left their inputs in the set
 and dropped 17 files whose features other seeds already cover — 498 files for
 `descriptor`, 930 for `project_json`. The two capability targets were harvested
@@ -67,7 +67,13 @@ union was minimized and now absorbs that harvest with 0 new edges) and
 `trust_record` 153 / 8 580 B. Every minimized set was checked for coverage
 equivalence against the set it replaced, in both directions: 0 new files / 0 new
 edges (three files in `trust_record` differ only in feature counters, which are
-not stable).
+not stable). The three pure parse boundaries were re-minimized the same way to a
+fixed point: `cargo_stream` 848 → 834 files / 107 028 B, `frames` 9 / 169 B
+(unchanged) and `cli` 339 → 336 / 47 529 B. Their per-set round trips show a
+few residual edges, because the greedy merge can drop a file whose edge another
+selection recovers; the symmetric union test (each set merged into the other)
+then adds **0 new coverage edges in both directions**, and the remaining
+difference is only 3–14 feature counters.
 
 `net_policy` earned its size: the weekly runner failed it twice (see
 `docs/umbrella/EXECUTION.md`, step 14), first on a bare `::1` endpoint and then

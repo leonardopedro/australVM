@@ -1795,11 +1795,15 @@ sweep's units folded back in: `cache_key` 26 files / 3 437 B,
 `preflight` 1 287 / 52 173 B and `trust_record` 153 / 8 580 B (`capabilities`
 1 009 / 52 897 B and `net_policy` 1 517 / 278 981 B); a second
 `preflight` harvest found 63 edges the committed set lacked, so the union was
-minimized and now absorbs that harvest with 0 new edges. The boundaries
+minimized and now absorbs that harvest with 0 new edges. The same pass over
+the three pure parse boundaries settles them at `cargo_stream` 834 files /
+107 028 B, `cli` 336 / 47 529 B and `frames` 9 / 169 B unchanged; the
+symmetric union test adds 0 new coverage edges in both directions, with only 3–14
+feature counters differing between the sets. The boundaries
 the coverage layer cannot reach (`adapters`, `frontend`, `staging`, `process`,
 `provider::load` needing `dlopen` or a writable tree) keep fixed-seed suites
-only, which the robustness lane still measures. Totals: **10 corpora, 6 616 files
-/ 764 038 B**, each set re-merged against a fresh harvest in both directions.
+only, which the robustness lane still measures. Totals: **10 corpora, 6 599 files
+/ 760 069 B**, each set re-merged against a fresh harvest in both directions.
 
 **Runner finding (2026-12-02):** the weekly `fuzz` job failed at `net_policy` on
 two push runs (`46851636584` at `6c159ce2`, `46868361394` at `4d0a29ba`; steps 13–15
