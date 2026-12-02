@@ -24,6 +24,14 @@ if ! command -v gcc >/dev/null 2>&1; then
     echo "check-distributed-wrappers: gcc not found on PATH" >&2
     exit 2
 fi
+# The authority tests below run `cargo`, and being on PATH is not being
+# usable: a shim can resolve and then fail to start (the host profile on
+# 2026-12-02). That is "cannot check here", so it exits 2 like an absent gcc
+# rather than reading as a failed authority test.
+if ! cargo --version >/dev/null 2>&1; then
+    echo "check-distributed-wrappers: cargo not found on PATH or on PATH but cannot run" >&2
+    exit 2
+fi
 
 export LD_LIBRARY_PATH="$ROOT:$ROOT/safestos/cranelift/target/release:${LD_LIBRARY_PATH:-}"
 

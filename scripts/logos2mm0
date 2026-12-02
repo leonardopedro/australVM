@@ -97,6 +97,16 @@ else
         gap "cargo absent (Rust toolchain not installed) — skipping"
         exit 0
     fi
+    # On PATH is not the same as runnable: the host profile on 2026-12-02 has a
+    # cargo whose toolchain is gone (`cargo --version` → `error: command failed:
+    # 'cargo': No such file or directory (os error 2)`), which says nothing about
+    # the emitter, so it is the same "cannot check here" as an absent cargo.
+    if ! cargo_version="$(cargo --version 2>&1)"; then
+        gap "cargo is on PATH but cannot run — no usable Rust toolchain in this shell, so the emitter cannot be built here:"
+        printf '%s\n' "$cargo_version" | sed -n '1,3p' | sed 's/^/      /'
+        echo "logos2mm0: $PASSED passed, $FAILED failed, $GAPS gapped"
+        exit 2
+    fi
     build_log="$(cd "$unfer" && cargo build -q -p logos 2>&1)"
     build_rc=$?
     if [ "$build_rc" -ne 0 ]; then

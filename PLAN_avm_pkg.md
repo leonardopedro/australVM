@@ -218,6 +218,11 @@ reported `ok` by the harness, which would record an unrun check as a pass.
 ```sh
 # from the repo root
 mkdir -p target/pkg-sources target/pkg-store
+# tcc is savannah-only upstream. Two of savannah's own mirrors carry the same
+# file and were checked against the pinned sha256 on 2026-12-02, when
+# download.savannah.gnu.org itself was answering 502/504:
+#   https://ftp.acc.umu.se/mirror/gnu.org/savannah/tinycc/tcc-0.9.27.tar.bz2
+#   https://www.mirrorservice.org/sites/download.savannah.gnu.org/releases/tinycc/tcc-0.9.27.tar.bz2
 curl -sSL -o target/pkg-sources/tcc-0.9.27.tar.bz2 \
   https://download.savannah.gnu.org/releases/tinycc/tcc-0.9.27.tar.bz2
 curl -sSL -o target/pkg-sources/musl-1.2.5.tar.gz \
