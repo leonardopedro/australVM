@@ -48,6 +48,7 @@ impl Endpoint {
             // The bracket form exists for an IPv6 literal, so a bracketed
             // name that is not one is refused: `[]` and `[example.com]`
             // would otherwise grant an endpoint with no address.
+            let host = host.trim();
             if host.parse::<std::net::Ipv6Addr>().is_err() {
                 return Err(format!(
                     "endpoint `{text}` must bracket an IPv6 address, not `{host}`"
@@ -75,9 +76,15 @@ impl Endpoint {
             });
         }
         match text.rsplit_once(':') {
-            Some((host, port)) if !host.is_empty() && port.chars().all(|c| c.is_ascii_digit()) => {
+            // The host is trimmed here too: `example.com :55` must grant
+            // `example.com`, not a host with a space that can never match
+            // itself, and ` :55` must not smuggle an empty host past the
+            // non-empty guard.
+            Some((host, port))
+                if !host.trim().is_empty() && port.chars().all(|c| c.is_ascii_digit()) =>
+            {
                 Ok(Endpoint {
-                    host: host.to_ascii_lowercase(),
+                    host: host.trim().to_ascii_lowercase(),
                     port: parse_port(port, text)?,
                 })
             }
@@ -645,6 +652,10 @@ mod tests {
         // A bare IPv6 literal keeps its own spelling rather than being read
         // as `host:port` at a colon.
         assert_eq!(Endpoint::parse("::1").unwrap().host, "::1");
+        // A space before the port is the text's padding, not part of the host.
+        assert_eq!(Endpoint::parse("example.com :55").unwrap().host, "example.com");
+        assert!(Endpoint::parse(" :55").is_err());
+        assert!(Endpoint::parse("[] :55").is_err());
     }
 
     #[test]
