@@ -1796,8 +1796,22 @@ descriptor pin is `sha256_bytes` of the admitted document). Harvested at
 minimized and now absorbs that harvest with 0 new edges. The boundaries
 the coverage layer cannot reach (`adapters`, `frontend`, `staging`, `process`,
 `provider::load` needing `dlopen` or a writable tree) keep fixed-seed suites
-only, which the robustness lane still measures. Totals: **10 corpora, 6 099 files
-/ 528 777 B**, each set re-merged against a fresh harvest in both directions.
+only, which the robustness lane still measures. Totals: **10 corpora, 6 542 files
+/ 728 868 B**, each set re-merged against a fresh harvest in both directions.
+
+**Runner finding (2026-12-02):** the weekly `fuzz` job failed at `net_policy` on
+two push runs (`46851636584` at `6c159ce2`, `46868361394` at `4d0a29ba`; steps 13–15
+skipped in the second), both times on an assertion this host's aarch64
+exploration had not reached. Reproduced as `{"endpoints":["::1"],"allow_ips":[]}` —
+the target's canonical-spelling oracle was wrong for a bare IPv6 literal — then,
+after fixing that, as `{"endpoints":["[]"],"allow_ips":["::/0"]}`, which exposed a
+real parser defect: the bracket form accepted an empty host, so an endpoint
+could be granted with no address. `Endpoint::parse` now requires a bracketed
+IPv6 address (`[]`, `[]:80`, `[example.com]:443` refused, with unit asserts).
+A third finding was the oracle again: with `*.*` and `*` both granted, the bare
+suffix is approved by the other rule, so the wildcard claims are now made
+against the rule itself. `net_policy` then ran 180 s clean (1 055 759 execs) and
+its corpus grew to 1 396 files / 243 204 B, the regression inputs included.
 
 ### U25 — Lock artifact identity and package a relocatable toolchain
 **Status:** `pending`. **Depends:** U05/U06b/U07/U08/U10/U10b/U18.

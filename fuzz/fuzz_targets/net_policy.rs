@@ -45,8 +45,14 @@ fn check_endpoint(text: &str) {
             if !trimmed.contains(':') {
                 assert_eq!(endpoint.port, 443, "a bare host must mean port 443");
             }
-            // The parsed endpoint is its own canonical spelling.
-            let canonical = format!("{}:{}", endpoint.host, endpoint.port);
+            // The parsed endpoint is its own canonical spelling. An IPv6
+            // host must be bracketed: `::1:443` is a different address, so
+            // the bare host's spelling would not round-trip.
+            let canonical = if endpoint.host.parse::<IpAddr>().is_ok() {
+                format!("[{}]:{}", endpoint.host, endpoint.port)
+            } else {
+                format!("{}:{}", endpoint.host, endpoint.port)
+            };
             assert_eq!(
                 Endpoint::parse(&canonical).ok(),
                 Some(endpoint),
@@ -112,30 +118,33 @@ fn check(net: &NetworkCapability) {
         "the policy's rules are not the block's endpoints"
     );
 
+    // Each claim is about the rule itself: another rule in the same document
+    // may legitimately admit what this one must refuse (`[`*.*`, `*`]`), so a
+    // policy-wide question would not test the wildcard.
     for rule in policy.endpoints() {
         match rule.host.strip_prefix("*.") {
             Some(suffix) => {
                 assert!(
-                    policy.approves_endpoint(&format!("api.{suffix}"), rule.port),
+                    rule.matches(&format!("api.{suffix}"), rule.port),
                     "`{}` did not admit a subdomain",
                     rule.host
                 );
                 assert!(
-                    !policy.approves_endpoint(suffix, rule.port),
+                    !rule.matches(suffix, rule.port),
                     "`{}` admitted the bare suffix",
                     rule.host
                 );
             }
             None => {
                 assert!(
-                    policy.approves_endpoint(&rule.host, rule.port),
+                    rule.matches(&rule.host, rule.port),
                     "`{}:{}` did not admit itself",
                     rule.host,
                     rule.port
                 );
                 // Host matching is exact and case-insensitive.
                 assert!(
-                    policy.approves_endpoint(&rule.host.to_ascii_uppercase(), rule.port),
+                    rule.matches(&rule.host.to_ascii_uppercase(), rule.port),
                     "`{}` was matched case-sensitively",
                     rule.host
                 );
