@@ -164,10 +164,22 @@ jobs:
       - name: fuzz trust_record for two minutes
         run: cargo +nightly fuzz run trust_record --fuzz-dir fuzz -- -max_total_time=120 -print_final_stats=1
 
-      # Step logs need admin rights, but artifacts do not: a failed fuzz step
-      # uploads the input libFuzzer saved under `fuzz/artifacts/<target>/`, so
-      # the failing case can be reproduced from the run itself instead of from
-      # a re-run that has to guess the same seed.
+      # Step logs need admin rights, so a failed fuzz step publishes the input
+      # it saved as an `::error` annotation, which the check-run API serves
+      # read-only: `printf %s '<base64>' | base64 -d > crash-<target>` then
+      # `cargo +nightly fuzz run <target> --fuzz-dir fuzz crash-<target>`.
+      - name: publish saved crash inputs
+        if: always()
+        shell: bash
+        run: |
+          shopt -s nullglob
+          for target in fuzz/artifacts/*/*; do
+            [ -f "$target" ] || continue
+            echo "::error title=fuzz ${target##*/}::$(base64 -w0 "$target")"
+          done
+
+      # The same inputs as a downloadable artifact, for anyone with the rights
+      # to read the step log that is red.
       - name: upload crash artifacts
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # actions/upload-artifact@v4
