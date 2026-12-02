@@ -163,3 +163,15 @@ jobs:
 
       - name: fuzz trust_record for two minutes
         run: cargo +nightly fuzz run trust_record --fuzz-dir fuzz -- -max_total_time=120 -print_final_stats=1
+
+      # Step logs need admin rights, but artifacts do not: a failed fuzz step
+      # uploads the input libFuzzer saved under `fuzz/artifacts/<target>/`, so
+      # the failing case can be reproduced from the run itself instead of from
+      # a re-run that has to guess the same seed.
+      - name: upload crash artifacts
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # actions/upload-artifact@v4
+        with:
+          name: umbrella-fuzz-artifacts
+          path: fuzz/artifacts/
+          if-no-files-found: ignore
