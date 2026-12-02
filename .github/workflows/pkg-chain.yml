@@ -24,7 +24,9 @@
 # report shows where the build really ran.
 # The stages unpack two `.tar.bz2` sources, which Nix's GNU tar does with
 # `lbzip2`; that binary comes from the devshell (`flake.nix`), not from the
-# runner image, so running the chain outside `nix develop` is unsupported.
+# runner image, so running the chain outside `nix develop` is unsupported. The
+# unpack itself runs with a scrubbed PATH, so `avm-exec` names the compressor's
+# directory explicitly rather than relying on the caller's environment.
 # It refuses a report that is not four successful hermetic stages (the runner
 # *degrades* rather than failing when a host denies user namespaces, so exit 0
 # alone does not prove the pivot tier ran), and uploads both logs and JSON

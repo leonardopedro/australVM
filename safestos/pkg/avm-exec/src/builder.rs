@@ -37,7 +37,7 @@
 //! had is not pretended (§9.12 records the measurement).
 
 use std::collections::BTreeMap;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::path::{Path, PathBuf};
 
@@ -480,6 +480,52 @@ impl BuildRuntime {
         self.program(tree, self.sh.as_ref(), "sh")
     }
 
+    /// The `PATH` a `.tar.*` unpack's child needs: the directories of the
+    /// compressor candidates and of `tar` itself, then the defaults.
+    ///
+    /// Only store directories can be reached inside a hermetic root, and the
+    /// child's `PATH` is otherwise the scrubbed default, so leaving this to
+    /// the default is what makes a `.tar.bz2` fail with "lbzip2: Cannot exec"
+    /// on a host whose compressor is not in `/usr/bin`.
+    fn unpack_env(tar: &OsStr) -> Option<(String, String)> {
+        let mut dirs: Vec<PathBuf> = [OsStr::new("lbzip2"), OsStr::new("bzip2"), tar]
+            .into_iter()
+            .filter_map(Self::program_dir)
+            .collect();
+        dirs.sort();
+        dirs.dedup();
+        if dirs.is_empty() {
+            return None;
+        }
+        let mut path = dirs
+            .iter()
+            .map(|dir| dir.display().to_string())
+            .collect::<Vec<_>>()
+            .join(":");
+        // The runner's own default PATH comes last: it is where `unshare`
+        // lives, and the unpack is spawned through it.
+        path.push_str(":/usr/bin:/bin:/run/current-system/sw/bin");
+        Some(("PATH".to_string(), path))
+    }
+
+    /// The directory `program` resolves to on the host `PATH`.
+    ///
+    /// A child's `PATH` is scrubbed, so a program that spawns a companion by
+    /// name — `tar` does for a `.tar.bz2`, where it looks for `lbzip2` and then
+    /// `bzip2` — cannot find one in a directory it was never told about. The
+    /// devshell keeps those companions beside the program itself.
+    fn program_dir(program: &OsStr) -> Option<PathBuf> {
+        let path = Path::new(program);
+        if path.is_absolute() {
+            return path.parent().map(Path::to_path_buf);
+        }
+        let dirs = std::env::var_os("PATH")?;
+        std::env::split_paths(&dirs)
+            .map(|dir| dir.join(path))
+            .find(|candidate| candidate.is_file())
+            .and_then(|found| found.parent().map(Path::to_path_buf))
+    }
+
     fn tar(&self, tree: &Path) -> OsString {
         self.program(tree, self.tar.as_ref(), "tar")
     }
@@ -773,9 +819,29 @@ impl<'a> Builder<'a> {
         // passes the guest paths the child can reach, not the host ones.
         let archive_arg = self.guest(&path);
         let src_arg = self.guest(src);
+        let tar = self.runtime.tar(src);
+        // `tar` decompresses a `.tar.bz2` with a companion program it looks up
+        // on the child's `PATH`, which is the scrubbed default — and a
+        // devshell keeps `tar`, `lbzip2` and `bzip2` in three different store
+        // directories, none of them `/usr/bin`. `/nix/store` is bound into
+        // every hermetic root, so naming those directories is what makes the
+        // lookup land somewhere the child can reach. Without it a host that
+        // has `tar` but no compressor on the scrubbed path fails the unpack
+        // with "lbzip2: Cannot exec", which reads as a broken source rather
+        // than a missing tool.
+        // A scrubbed child gets `PATH` after the pivot through
+        // `AVM_HERMETIC_PATH`; overriding `PATH` instead would also replace the
+        // prelude's own, which is what finds `mount`/`mkdir` before the pivot.
+        let env: Vec<(String, String)> = match BuildRuntime::unpack_env(&tar) {
+            Some((_, path)) if self.runner.hermetic_active() => {
+                vec![("AVM_HERMETIC_PATH".to_string(), path)]
+            }
+            Some((key, path)) => vec![(key, path)],
+            None => Vec::new(),
+        };
         let output = self.runner.run_in_with(
             "Execute",
-            self.runtime.tar(src),
+            tar,
             &[
                 // `-o` (no-same-owner): the child is userns root, whose id
                 // map does not contain the tarball's uid/gid, so restoring
@@ -790,7 +856,7 @@ impl<'a> Builder<'a> {
                 src_arg.into_os_string(),
             ],
             work,
-            &[],
+            &env,
             &binds,
         )?;
         if !output.status.success() {
@@ -1014,6 +1080,33 @@ mod tests {
             std::fs::write(path, bytes).unwrap();
         }
         canonical_archive(dir.path()).unwrap().0
+    }
+
+    /// A `.tar.bz2` unpack makes `tar` spawn a compressor by name, and the
+    /// child's `PATH` is otherwise the scrubbed default — which names no
+    /// directory a devshell's `lbzip2`/`bzip2` live in. The unpacked `PATH`
+    /// must name both, or a host whose compressor is outside `/usr/bin` fails
+    /// the unpack with "lbzip2: Cannot exec".
+    #[test]
+    fn unpack_path_names_the_tar_and_compressor_directories() {
+        let tar = OsStr::new("tar");
+        let tar_dir = BuildRuntime::program_dir(tar).expect("tar resolves on the host PATH");
+        let (key, path) = BuildRuntime::unpack_env(tar).expect("the host has tar");
+        assert_eq!(key, "PATH");
+        let entries: Vec<&Path> = path.split(':').map(Path::new).collect();
+        assert!(
+            entries.contains(&tar_dir.as_path()),
+            "the unpack PATH {path:?} does not name tar's directory {tar_dir:?}"
+        );
+        for name in ["lbzip2", "bzip2"] {
+            if let Some(dir) = BuildRuntime::program_dir(OsStr::new(name)) {
+                assert!(
+                    entries.contains(&dir.as_path()),
+                    "the unpack PATH {path:?} does not name {name}'s directory {dir:?}"
+                );
+            }
+        }
+        assert!(path.ends_with(":/usr/bin:/bin:/run/current-system/sw/bin"));
     }
 
     fn store_with(digest: &str, bytes: Vec<u8>) -> BTreeMap<String, Vec<u8>> {
