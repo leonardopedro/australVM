@@ -1,6 +1,6 @@
 # Coverage-guided fuzz targets (U24)
 
-These five libFuzzer targets complement — they do not replace — the
+These seven libFuzzer targets complement — they do not replace — the
 fixed-seed corpora under `umbrella/tests/fuzz_*.rs` and
 `safestos/adapter-rt/tests/fuzz_*.rs`. The fixed-seed suites are the
 deterministic lane evidence; these targets use coverage feedback to reach
@@ -13,6 +13,8 @@ shapes the generators do not name.
 | `frames` | `umbrella::worker::decode` | a decoded frame consumes exactly header+payload and re-decodes from that extent; every refusal is decidable from the bytes |
 | `project_json` | `umbrella::project::parse` | `Ok`/`Err` only, deterministic, a refusal names the document path, an accepted document satisfies `validate`'s invariants and still builds its `auth_engine` |
 | `cli` | `umbrella::cli::parse` | `Ok`/`Err` only, deterministic, non-empty diagnostics, `--help`/`--version` win only before `--`, tokens after `--` stay module paths |
+| `capabilities` | `umbrella::project::Capabilities` and its derived views (`state_rights`, `root_grants`, `net_policy`) | one grant per root from the same rights parser, `state_rights` is what `rights` names (absent = all), an unreadable `ca` is a refusal, the built policy is exactly the block's endpoints |
+| `net_policy` | `umbrella::project::NetworkCapability` → `NetPolicy::new` | `new` accepts exactly what its element parsers accept, one rule per distinct spelling in document order, a wildcard admits a subdomain and not the bare suffix, a range admits its own network address and not the other address family, `udp`/`listen`/`raw` are `Unsupported` and `tcp` is `Denied` |
 
 The crate builds `umbrella` with `default-features = false` (no kernel feature),
 but `umbrella` still takes the Cranelift bridge unconditionally, so the bridge's
@@ -29,6 +31,8 @@ cargo +nightly fuzz run descriptor   --fuzz-dir fuzz
 cargo +nightly fuzz run frames       --fuzz-dir fuzz
 cargo +nightly fuzz run project_json --fuzz-dir fuzz
 cargo +nightly fuzz run cli          --fuzz-dir fuzz
+cargo +nightly fuzz run capabilities --fuzz-dir fuzz
+cargo +nightly fuzz run net_policy   --fuzz-dir fuzz
 ```
 
 A crash writes `crash-*` under `fuzz/artifacts/<target>/` and the input is
@@ -41,16 +45,19 @@ cargo +nightly fuzz run <target> --fuzz-dir fuzz artifacts/<target>/<crash-file>
 `corpus/<target>/` carries the minimized output of a longer local run — one
 coverage-equivalent set per target, produced with `cargo +nightly fuzz cmin
 <target> --fuzz-dir fuzz` after 180 s of fuzzing each target, plus 120 s
-re-runs of the two targets a crash changed (2 624 files, 367 970 B in total).
+re-runs of the two targets a crash changed (4 642 files, 464 760 B in total).
 A second `cmin` pass after the two later crashes left their inputs in the set
 and dropped 17 files whose features other seeds already cover — 498 files for
-`descriptor`, 930 for `project_json`.
+`descriptor`, 930 for `project_json`. The two capability targets were harvested
+the same way: 180 s each, then `cmin`, leaving 1 037 files / 53 317 B for
+`capabilities` and 981 / 43 473 B for `net_policy`; re-merging either set into
+the other adds 0 files / 0 features / 0 edges in both directions.
 New corpus entries found locally are safe to commit;
 `artifacts/` is ignored.
 
 ## CI
 
-`.github/workflows/umbrella-weekly.yml` runs each of the five targets for 120 s
+`.github/workflows/umbrella-weekly.yml` runs each of the seven targets for 120 s
 weekly and on changes to this directory or the parsers. It is a bounded smoke
 run, not a claim of exhaustive coverage: a green weekly job says no crash was
 found in that window.

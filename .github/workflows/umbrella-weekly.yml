@@ -31,6 +31,8 @@ on:
       - "umbrella/src/worker.rs"
       - "umbrella/tests/fuzz_*.rs"
       - "safestos/adapter-rt/**"
+      - "safestos/cranelift/src/netstd_mod.rs"
+      - "safestos/cranelift/src/capstd_mod.rs"
   pull_request:
     paths:
       - ".github/workflows/umbrella-weekly.yml"
@@ -45,6 +47,8 @@ on:
       - "umbrella/src/worker.rs"
       - "umbrella/tests/fuzz_*.rs"
       - "safestos/adapter-rt/**"
+      - "safestos/cranelift/src/netstd_mod.rs"
+      - "safestos/cranelift/src/capstd_mod.rs"
 
 permissions:
   contents: read
