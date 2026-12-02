@@ -45,13 +45,14 @@ cargo +nightly fuzz run <target> --fuzz-dir fuzz artifacts/<target>/<crash-file>
 `corpus/<target>/` carries the minimized output of a longer local run — one
 coverage-equivalent set per target, produced with `cargo +nightly fuzz cmin
 <target> --fuzz-dir fuzz` after 180 s of fuzzing each target, plus 120 s
-re-runs of the two targets a crash changed (4 642 files, 464 760 B in total).
+re-runs of the two targets a crash changed (4 609 files, 464 235 B in total).
 A second `cmin` pass after the two later crashes left their inputs in the set
 and dropped 17 files whose features other seeds already cover — 498 files for
 `descriptor`, 930 for `project_json`. The two capability targets were harvested
-the same way: 180 s each, then `cmin`, leaving 1 037 files / 53 317 B for
-`capabilities` and 981 / 43 473 B for `net_policy`; re-merging either set into
-the other adds 0 files / 0 features / 0 edges in both directions.
+the same way: 180 s each, then `cmin`, leaving 1 021 files / 53 051 B for
+`capabilities` and 964 / 43 214 B for `net_policy` (a second `cmin` pass dropped
+16 and 17 more files at identical feature and edge counts); re-merging either set
+into the other adds 0 files / 0 features / 0 edges in both directions.
 New corpus entries found locally are safe to commit;
 `artifacts/` is ignored.
 

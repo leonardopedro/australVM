@@ -1739,10 +1739,11 @@ boundaries, and `.github/workflows/umbrella-weekly.yml`.
   about the other address family, and `udp`/`listen`/`raw` are `Unsupported`
   while `tcp` is `Denied`. Both are bounded smoke windows, not a coverage claim.
   Each ran 180 s from an empty corpus and exited 0: `capabilities` 1 310 651
-  execs / 3 136 units, `net_policy` 1 320 218 / 2 791. `cmin` then left 1 037
-  files / 53 317 B and 981 / 43 473 B; re-merging each set into the other adds
+  execs / 3 136 units, `net_policy` 1 320 218 / 2 791. `cmin` then left 1 021
+  files / 53 051 B and 964 / 43 214 B (a second pass dropped 16 and 17 more
+  files at identical feature and edge counts); re-merging each set into the other adds
   0 files / 0 features / 0 edges in both directions, so the committed corpora are
-  coverage-equivalent, and `-runs=0` replays 1 037 and 981 seeds clean. The
+  coverage-equivalent, and `-runs=0` replays 1 021 and 964 seeds clean. The
   weekly job gained one step per target (seven total). Nothing was found in
   these windows; that is the absence of a crash, not evidence of one.
 
@@ -1777,7 +1778,7 @@ that is now decoded from the stream, after which both targets reran clean for
 the two crash inputs included) are the committed seeds. **Extended (2026-12-02):**
 `capabilities` and `net_policy` targets cover the capability and network-grant
 blocks directly; 180 s each, exit 0 (1 310 651 and 1 320 218 execs), minimized to
-1 037 / 981 files — 4 642 files / 464 760 B of seeds in total, each set verified
+1 021 / 964 files — 4 609 files / 464 235 B of seeds in total, each set verified
 coverage-equivalent to its harvest by re-merging in both directions.
 
 ### U25 — Lock artifact identity and package a relocatable toolchain
