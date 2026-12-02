@@ -1818,7 +1818,12 @@ itself, and ` :55` passed the non-empty guard with a blank host. Both branches
 now trim the host (with unit asserts for `example.com :55`, ` :55`, `[] :55`).
 `net_policy` then ran 180 s clean (1 125 848 execs) plus four 90 s windows under
 different seeds (2.07 M execs), and its corpus is 1 505 files / 297 612 B, the
-regression inputs included.
+regression inputs included. **Runner verified (2026-12-02):** run `46889201689` at
+`4cf72626` — both jobs **success**, all ten fuzz steps (6–15) `success`,
+`coverage-guided fuzz targets` 25m39s and `Miri and AddressSanitizer lane` 5m27s.
+`workflow_dispatch` still cannot be exercised from here (no `gh`, no token; the
+dispatch API answers 401), and the next scheduled slot is Monday 2026-12-07 04:00
+UTC.
 
 ### U25 — Lock artifact identity and package a relocatable toolchain
 **Status:** `pending`. **Depends:** U05/U06b/U07/U08/U10/U10b/U18.
