@@ -1846,6 +1846,7 @@ dependencies = [
 name = "umbrella-fuzz"
 version = "0.1.0"
 dependencies = [
+ "austral_cranelift_bridge",
  "libfuzzer-sys",
  "serde_json",
  "umbrella",

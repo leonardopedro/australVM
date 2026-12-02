@@ -138,3 +138,9 @@ jobs:
 
       - name: fuzz cli for two minutes
         run: cargo +nightly fuzz run cli --fuzz-dir fuzz -- -max_total_time=120 -print_final_stats=1
+
+      - name: fuzz capabilities for two minutes
+        run: cargo +nightly fuzz run capabilities --fuzz-dir fuzz -- -max_total_time=120 -print_final_stats=1
+
+      - name: fuzz net_policy for two minutes
+        run: cargo +nightly fuzz run net_policy --fuzz-dir fuzz -- -max_total_time=120 -print_final_stats=1
