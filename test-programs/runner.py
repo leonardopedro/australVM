@@ -376,6 +376,10 @@ DEFAULT_SUITES: tuple[str, ...] = (
     # a branch binder at declaration level, a branch equality used after its
     # `case`).
     "030-liquid-family",
+    # 031-liquid-dependent: L12.2's dependent result index with its call-site
+    # substitution, the conversion-checked `Liquid_Eq` and the labelled
+    # `Liquid_Assume`, plus the three refusals that keep them honest.
+    "031-liquid-dependent",
 )
 
 

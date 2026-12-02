@@ -390,6 +390,73 @@ the wrong equality orientation or motive, capture under a binder, evidence
 from a closed branch, and use of a ghost measurement to read a moved buffer.
 No proof-only argument changes the runtime calling convention.
 
+**Landed (L12.2, 2026-12-02).** The dependent core sits on L12.1's family
+fragment and reuses its terms: no binder, lambda or second normalizer was
+added, and the contract surface is still Austral's pragma seam.
+
+Three pieces:
+
+- `Liquid_Indexed` now takes one pair per family parameter
+  (`"xs n, ys m"`). The declaration's `Ensures "result : <family>[<term>]"`
+  is its result index, which may mention any of those binders; that is the
+  dependent result. A single-binder declaration still defaults to its own
+  index, and a several-binder declaration must write the index down.
+- A call site substitutes each actual's index for the callee's binder at that
+  parameter's position. Binder ids are allocated once for the whole module, so
+  the substitution is capture-free by construction: a caller local with the
+  same name is a different id, and a branch binder allocated through the
+  declaration's env cannot collide with a declared one.
+- `Liquid_Eq(Index => "<lhs> = <rhs>")` is the explicit equality the shared
+  `LiquidIndex.convert` decides — reflexivity after successful conversion.
+  A pair that is not definitional (`n + 1 = 1 + n`) is refused with the
+  direction a fix belongs in: a proof rule or a lemma, not a definitional
+  equality.
+- `Liquid_Assume(Index => "<name> = <term>")` is the non-definitional case:
+  an abbreviation, oriented name-to-term, unfolded only in the declaration's
+  result index. The evidence records it as trusted
+  (`assume: pad m = (+ 1 v7) [trusted: unfolds in the result index]`), and an
+  abbreviation the result index does not mention is refused so a stated
+  equality cannot be decorative.
+
+Measured: `test/LiquidDependentTest.ml` (9 cases) accepts `prepend`
+(`List[1 + n]`), `cons_zero` (the call site substitutes `n`), `second`/`pick`
+(two binders), `widen` (declared `List[n + 0]`, returns `xs`, with
+`Liquid_Eq "n + 0 = n"`), and `pad` (the labelled abbreviation), and pins the
+refusals the card names: a non-definitional `Eq`, an assumption written with
+the term on the left (orientation), an equality with no motive, a term naming
+a value parameter (capture — the ghost read of a value that may have moved), an
+assumption nothing uses, and an index naming a constructor binder (branch
+evidence outside its case). `test-programs/suites/031-liquid-dependent`
+carries the accepted compile-only fixture and three of those refusals, and
+`030-liquid-family`'s branch-equality fixture was re-recorded because the
+diagnostic's binder id moved (ids are module-wide now: that message reads
+`v1 = 0` where it read `v0 = 0`).
+
+Erasure: the accepted program compiled with and without every pragma emits
+identical CPS bytes (asserted, capture non-empty); both runs reach the same C
+limit, since a by-value recursive union has no C representation.
+
+Commands: `nix develop "git+file://$PWD#ocaml" -c dune build lib/ bin/ test/`,
+`LD_LIBRARY_PATH=$PWD ./_build/default/test/LiquidDependentTest.exe`, and
+`python3 test-programs/runner.py 031-liquid-dependent`. Measured
+2026-12-02: a forced `dune runtest --force` passes `374 tests` across
+`36 suites` (the L12.1 block's 365/35 predates this suite), and
+`scripts/verify-invariants` stays green.
+
+Trust boundary: `Liquid_Eq` is checked only by definitional conversion, so an
+equality outside that fragment is a refusal rather than a proof; a
+`Liquid_Assume` is an unproved, explicitly labelled abbreviation, and only its
+*uses* are checked. There is no lambda, Π, Σ or proof term yet — a dependent
+pair's second component mentioning the first, and a real equality proof, are
+L12.3/L13.2. No pragma is an argument, so the calling convention is unchanged.
+Two measured limits: L11e refused a two-argument self-call at the time of
+this block, so a recursive dependent `append` (`List[n + m]`) could not carry
+its marker and the dependent fixtures were non-recursive — L12.3 extends the
+descent reader to the inducted parameter's position, which is what makes
+today's `app` legal; and capture is refused in its only reachable form (a
+value parameter in a term), the representation making the abstract capture
+case impossible.
+
 ### L12.3 — Prove one inductive law at source level
 
 **Depends on L11e and L12.2.** Pick list append length or a pure tree map law.

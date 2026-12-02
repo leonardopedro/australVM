@@ -33,6 +33,12 @@
    expected index by `LiquidIndex.convert`. Anything it cannot read is a
    refusal, never a skip: a module that names a family has asked for this
    check.
+
+   L12.2 adds dependent application (`Liquid_Indexed` with one bind per family
+   parameter, a declared result index, call-site substitution), the explicit
+   equality `Liquid_Eq` and the labelled abbreviation `Liquid_Assume`.
+
+   proved; the evidence labels it.
 *)
 
 open Stages.Tast
@@ -78,6 +84,13 @@ let all_of_pragma (kind : string) (pragmas : Common.pragma list) : string list =
       | _ -> None)
     pragmas
 
+let is_ident (s : string) : bool =
+  s <> ""
+  && (match s.[0] with 'a' .. 'z' | 'A' .. 'Z' | '_' -> true | _ -> false)
+  && String.for_all
+       (function 'a' .. 'z' | 'A' .. 'Z' | '0' .. '9' | '_' -> true | _ -> false)
+       s
+
 (** Every index name a declaration introduces: the `Liquid_Indexed` binders and
     the names an `Liquid_Assume` abbreviates. They are what `LiquidCheck`'s
     WF1 scope has to admit. Unvalidated on purpose: the declaration-level
@@ -93,7 +106,9 @@ let index_names_of_pragmas (pragmas : Common.pragma list) : string list =
     (all_of_pragma "Indexed" pragmas)
   @ List.filter_map
       (fun src ->
-        match split_eq src with Some (name, _) -> Some name | None -> None)
+        match split_eq src with
+        | Some (name, _) when is_ident name -> Some name
+        | _ -> None)
       (all_of_pragma "Assume" pragmas)
 
 let family_pragma (pragmas : Common.pragma list) : string option =
@@ -1296,6 +1311,17 @@ let analyze (m : typed_module) : (summary option, string) result =
              params
          in
          let branch = branch_binders body in
+         (* The pragma's orientation and shape are validated before anything is
+            elaborated, so a reversed equality reads as an orientation error
+            rather than as a missing binder. *)
+         List.iter
+           (function
+             | Common.LiquidPragma ("Assume", src) -> (
+                 match check_pragma "Assume" src with
+                 | Ok () -> ()
+                 | Error e -> refuse "%s" e)
+             | _ -> ())
+           pragmas;
          let assume_srcs =
            List.filter_map
              (function

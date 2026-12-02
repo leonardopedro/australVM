@@ -1,0 +1,6 @@
+The compiler accepts the dependent result index (`prepend`: `List[1 + n]`,
+`cons_zero`: the call site substitutes `n`), the two-binder declarations
+(`second`, `pick`), the checked equality `n + 0 = n` with the transport it
+licenses on `widen`, and the labelled abbreviation `m = 1 + n` on `pad`.
+A by-value recursive union has no C representation, so the fixture stops at
+codegen instead of running the program.

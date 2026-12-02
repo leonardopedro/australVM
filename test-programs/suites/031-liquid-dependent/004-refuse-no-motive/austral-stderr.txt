@@ -1,0 +1,12 @@
+{
+  "module": "Test",
+  "kind": "Type Error",
+  "text": [
+    {
+      "type": "text",
+      "content": "L12.2: `pad` declares an index equality but no `Liquid_Indexed` binder; the equality has no motive to transport"
+    }
+  ],
+  "span": null,
+  "context": null
+}
