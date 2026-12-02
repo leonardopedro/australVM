@@ -154,30 +154,53 @@ jobs:
           b8cc24c9574d809e7279c3be349795c5d5ceb6fdf19ca709f80cde50e47de314  busybox-1.36.1.tar.bz2
           cf04af86dc085268c5f4470fbae49b18afbc221b78096aab842d934a76bad0ab  hello-2.12.tar.gz
           EOF
+          # Every refusal is recorded, not just printed: the step log is behind
+          # repo credentials, so the failing step's annotation has to say which
+          # mirror was tried and why it was not good enough (transport error,
+          # or a digest that is not the pins).
           fetch() { # file url...
             out=$1; shift
             want=$(awk -v f="$out" '$2 == f { print $1 }' SHA256SUMS)
+            # One record per mirror, so the summary names each one once even
+            # though it was tried three times.
+            refused=()
+            n=0
             for url in "$@"; do
+              n=$((n + 1))
               for attempt in 1 2 3; do
-                if curl -fsSL -A 'australVM CI (github.com/leonardopedro/australVM)' \
+                if err=$(curl -fsSL -A 'australVM CI (github.com/leonardopedro/australVM)' \
                   --retry 3 --retry-all-errors --retry-delay 10 \
-                  -o "$out" "$url"; then
+                  -o "$out" "$url" 2>&1); then
                   got=$(sha256sum "$out" | cut -d' ' -f1)
                   if [ "$got" = "$want" ]; then
                     echo "fetched $out from $url"
                     return 0
                   fi
-                  echo "::warning::$url served $out with sha256 $got, not $want"
+                  why="$url served sha256 $got, not $want"
                   rm -f "$out"
+                else
+                  rc=$?
+                  # curl repeats the same line for each of its own retries.
+                  detail=$(printf '%s\n' "$err" | awk '!seen[$0]++' | tr '\n' ' ' \
+                    | sed 's/ *$//' | cut -c1-300)
+                  why="$url: curl exit $rc: $detail"
                 fi
+                echo "::warning title=fetch $out::${why//::/[:]} (attempt $attempt)"
+                refused[$n]="$why"
                 sleep 10
               done
             done
-            echo "::error::no mirror served $out with the pinned digest"
+            summary=""
+            for why in "${refused[@]}"; do
+              summary="$summary${summary:+; }$why"
+            done
+            echo "::error title=fetch $out::no mirror served $out with the pinned digest: ${summary//::/[:]}"
             return 1
           }
           fetch tcc-0.9.27.tar.bz2 \
-            https://download.savannah.gnu.org/releases/tinycc/tcc-0.9.27.tar.bz2
+            https://download.savannah.gnu.org/releases/tinycc/tcc-0.9.27.tar.bz2 \
+            https://ftp.acc.umu.se/mirror/gnu.org/savannah/tinycc/tcc-0.9.27.tar.bz2 \
+            https://www.mirrorservice.org/sites/download.savannah.gnu.org/releases/tinycc/tcc-0.9.27.tar.bz2
           fetch musl-1.2.5.tar.gz \
             https://musl.libc.org/releases/musl-1.2.5.tar.gz \
             https://sources.buildroot.net/musl/musl-1.2.5.tar.gz
