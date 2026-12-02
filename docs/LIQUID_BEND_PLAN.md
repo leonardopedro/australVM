@@ -564,7 +564,11 @@ second normalizer. `scripts/check-index-law-citations` binds the table in
 `LiquidFamily` to the artifact (the theorem exists, is `pub`, and carries the
 exact statement the table writes) and re-runs the proof pair with
 `mm0-rs`/`mm0-c`; `verify-invariants` runs it, reporting absent tooling as a
-gap.
+gap. The table carries three theorems — `logos_index_shift`, `logos_cnl_addcom`
+and `logos_cnl_addS1` — and `scripts/index-law-citation-drift-control` perturbs
+one statement in a scratch copy of the table (read through
+`AUSTRALVM_FAMILY`): the drifted citation must be refused by name while the
+other two stay `[ok]`, so a gate that broke wholesale cannot pass as a control.
 
 What is still *not* claimed: `mm0/isa.mm0`'s ring laws are about the JIT's
 machine arithmetic, a different object from a source-level `Nat` index, and

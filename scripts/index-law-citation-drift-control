@@ -1,0 +1,97 @@
+#!/usr/bin/env bash
+# index-law-citation-drift-control — the L12.3 citation gate's negative control.
+#
+# `scripts/check-index-law-citations` holds the `cited_index_laws` table in
+# `LiquidFamily` to `mm0/pairing/full2.mm0`. A comparison that cannot fail is
+# not a check, so this copies the table into a scratch file (the gate reads it
+# through `AUSTRALVM_FAMILY`, a read-only override), perturbs one cited
+# statement, and requires the gate to refuse *that* citation.
+#
+# Both directions are required, and the unaffected entries are named: the
+# unmutated copy must report every citation `[ok]` and no `[FAIL]`, and the
+# mutated copy must fail on the perturbed entry while the untouched one stays
+# green. Requiring only the failure would let a gate that broke wholesale pass.
+#
+# The perturbation is a *statement* edit, not a rename: it is the drift the
+# table's `mm0` column exists to catch (a citation slipping onto a neighbour).
+set -uo pipefail
+
+repo_root="$(cd "$(dirname "$0")/.." && pwd)"
+gate="$repo_root/scripts/check-index-law-citations"
+tmp="$(mktemp -d)"
+trap 'rm -rf "$tmp"' EXIT
+
+if [ ! -x "$gate" ]; then
+    echo "index-law-citation-drift-control: $gate is not executable" >&2
+    exit 1
+fi
+
+cp "$repo_root/lib/liquid/LiquidFamily.ml" "$tmp/LiquidFamily.ml"
+
+run() {
+    AUSTRALVM_FAMILY="$tmp/LiquidFamily.ml" python3 "$gate"
+}
+
+# 1. The unmutated copy: every citation is ok, and nothing failed.
+if ! run >"$tmp/clean.log" 2>&1; then
+    echo "index-law-citation-drift-control: the unmutated table was refused:" >&2
+    cat "$tmp/clean.log" >&2
+    exit 1
+fi
+for name in logos_index_shift logos_cnl_addcom logos_cnl_addS1; do
+    if ! grep -qxF "[ok] mm0/pairing/full2.mm0#$name: the artifact declares the statement the table cites" \
+            "$tmp/clean.log"; then
+        echo "index-law-citation-drift-control: the clean run did not report $name" >&2
+        cat "$tmp/clean.log" >&2
+        exit 1
+    fi
+done
+if grep -qF '[FAIL]' "$tmp/clean.log"; then
+    echo "index-law-citation-drift-control: the clean run printed a [FAIL]" >&2
+    cat "$tmp/clean.log" >&2
+    exit 1
+fi
+
+# 2. Perturb the second cited theorem's statement in the scratch copy. The
+#    text is the table's own, so the edit is a statement drift and not a typo
+#    the reader has to identify by line number.
+python3 - "$tmp/LiquidFamily.ml" <<'PY' || exit 1
+import sys
+p = sys.argv[1]
+s = open(p).read()
+old = '"teq (tadd (ts v_a) v_b) (ts (tadd v_a v_b))"'
+new = '"teq (tadd (ts v_a) v_b) (ts (tadd v_b v_a))"'
+if s.count(old) != 1:
+    print("index-law-citation-drift-control: the mutation did not apply — "
+          "the addS1 statement is not in the table exactly once", file=sys.stderr)
+    sys.exit(1)
+open(p, "w").write(s.replace(old, new))
+PY
+
+# 3. The mutated copy must fail on that citation, and keep the other two green.
+if run >"$tmp/drift.log" 2>&1; then
+    echo "index-law-citation-drift-control: the drifted table was accepted" >&2
+    cat "$tmp/drift.log" >&2
+    exit 1
+fi
+if ! grep -qF '[FAIL] citation `mm0/pairing/full2.mm0#logos_cnl_addS1`' "$tmp/drift.log"; then
+    echo "index-law-citation-drift-control: the refusal did not name the drifted citation" >&2
+    cat "$tmp/drift.log" >&2
+    exit 1
+fi
+for name in logos_index_shift logos_cnl_addcom; do
+    if ! grep -qxF "[ok] mm0/pairing/full2.mm0#$name: the artifact declares the statement the table cites" \
+            "$tmp/drift.log"; then
+        echo "index-law-citation-drift-control: the drift also broke $name" >&2
+        cat "$tmp/drift.log" >&2
+        exit 1
+    fi
+done
+if grep -qF '[ok] mm0/pairing/full2.mm0#logos_cnl_addS1' "$tmp/drift.log"; then
+    echo "index-law-citation-drift-control: the drifted citation still printed [ok]" >&2
+    cat "$tmp/drift.log" >&2
+    exit 1
+fi
+
+echo "index-law-citation-drift-control: held (3 citations, 1 drifted, 2 unaffected)"
+exit 0

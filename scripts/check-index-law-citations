@@ -21,6 +21,7 @@ The `source` column is what `LiquidFamily` parses and matches against a stated
 rule; `LiquidLawTest` pins that match, so nothing here re-reads OCaml syntax.
 """
 
+import os
 import pathlib
 import re
 import shutil
@@ -29,7 +30,9 @@ import sys
 import tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-FAMILY = ROOT / "lib" / "liquid" / "LiquidFamily.ml"
+# `AUSTRALVM_FAMILY` lets the drift control point the gate at a scratch copy of
+# the table, the same read-only override the L11a control uses.
+FAMILY = pathlib.Path(os.environ.get("AUSTRALVM_FAMILY", ROOT / "lib" / "liquid" / "LiquidFamily.ml"))
 
 
 def fail(msg: str) -> None:
@@ -42,7 +45,7 @@ def entries():
     src = FAMILY.read_text()
     block = re.search(r"let cited_index_laws = \[(.*?)\n\]", src, re.S)
     if not block:
-        fail("lib/liquid/LiquidFamily.ml has no `cited_index_laws` table")
+        fail(f"{FAMILY} has no `cited_index_laws` table")
     rows = re.findall(
         r'\(\s*"([^"]*)",\s*"([^"]*)",\s*\n?\s*"([^"]*)"\s*\)', block.group(1)
     )

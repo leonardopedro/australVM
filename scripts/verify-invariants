@@ -4014,6 +4014,12 @@ check "L12.3: cited index laws have a citation check" \
 check_py "L12.3: every cited index law matches its artifact statement" \
     python3 "$repo_root/scripts/check-index-law-citations"
 
+check "L12.3: the citation gate has a negative control" \
+    test -x "$repo_root/scripts/index-law-citation-drift-control"
+
+check "L12.3: the citation control points the gate at a scratch table" \
+    bash -c "grep -q 'AUSTRALVM_FAMILY=' '$repo_root/scripts/index-law-citation-drift-control' && grep -q 'AUSTRALVM_FAMILY' '$repo_root/scripts/check-index-law-citations'"
+
 # --- L11c: the range-wrapper pilot --------------------------------------------------
 #
 # The pilot is opt-in by shape (a `base`/`off`/`len` record, grounded measures, a

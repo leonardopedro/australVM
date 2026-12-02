@@ -1628,6 +1628,9 @@ let cited_index_laws = [
   ( "mm0/pairing/full2.mm0#logos_cnl_addcom",
     "teq (tadd v_a v_b) (tadd v_b v_a)",
     "a + b = b + a" );
+  ( "mm0/pairing/full2.mm0#logos_cnl_addS1",
+    "teq (tadd (ts v_a) v_b) (ts (tadd v_a v_b))",
+    "(a + 1) + b = 1 + (a + b)" );
 ]
 
 (* ── entry points ────────────────────────────────────────────────────────── *)
