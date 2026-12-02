@@ -1,0 +1,18 @@
+module body FoldSource is
+  union Cells: Free is
+    case Empty;
+    case More is
+      head: Int64;
+      tail: Cells;
+  end;
+  function reduce(xs: Cells, seed: Int64): Int64 is
+    case xs of
+      when Empty do return seed;
+      when More(head: Int64, tail: Cells) do
+        return modularAdd(head, reduce(tail, seed));
+    end case;
+  end;
+  function evaluate(h: Int64, z: Int64): Int64 is
+    return reduce(More(head => h, tail => Empty()), z);
+  end;
+end module body.

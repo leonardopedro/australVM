@@ -1,0 +1,281 @@
+#!/usr/bin/env python3
+"""Replay the bounded-integer projections of singleton and two-cell Austral folds."""
+import argparse
+import hashlib
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+UNFER = ROOT.parent / "unfer"
+REFLECT = Path(os.getenv("DELTANET_REFLECT_BIN", ROOT / "_build/default/bin/deltanet_reflect_add.exe"))
+THEORY = UNFER / "logos/mm0/ultrafinitist_usmk.mm0"
+THEORY_SHA256 = "5b2c1732e2b1e1097029ae94d6da954b3bc44eeb452fc348e0d991e0a99e84bb"
+
+FOLD_SOURCE = ROOT / "examples/deltanet/FoldSource"
+SWAPPED = "function swapped(h: Int64, z: Int64): Int64 is return modularAdd(z, h); end;"
+DIRECT_INTERFACE = "module Direct is function swapped(h: Int64, z: Int64): Int64; end module."
+DIRECT_BODY = f"module body Direct is\n{SWAPPED}\nend module body."
+
+# The held statement is independent of the exporter and of the projection.
+HEADER = "theorem singleton_fold_swap (h z: B):"
+EXPECTED = "$ beq (badd h z) (badd z h) $"
+HELD_RANGES = """
+theorem singleton_fold_range (h z: B) (ok: $ bAddChecked h z (badd h z) $):
+  $ bOk (badd h z) $;
+theorem swapped_range (h z: B) (ok: $ bAddChecked z h (badd z h) $):
+  $ bOk (badd z h) $;
+"""
+
+# The source updates are specified independently of the fold translator.
+UPDATES = b"""
+def acc_update (head acc: B): B = $ badd head acc $;
+def acc_two (x y seed: B): B = $ acc_update y (acc_update x seed) $;
+"""
+TWO_HEADER = "theorem acc_two_export (p0 p1 p2: B):"
+TWO_EXPECTED = "$ beq (acc_two p0 p1 p2) (badd p1 (badd p0 p2)) $"
+
+
+def reflect(stem, entry, mode, *, capture_errors=False):
+    paths = [str(ROOT), os.environ.get("LD_LIBRARY_PATH", "")]
+    env = dict(os.environ, LD_LIBRARY_PATH=os.pathsep.join(filter(None, paths)))
+    return subprocess.run([REFLECT, mode, stem.with_suffix(".aui"), stem.with_suffix(".aum"), entry],
+                          env=env, text=True, stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE if capture_errors else None)
+
+
+def project(stem, interface, body, entry, *, expect_outside=False):
+    stem.with_suffix(".aui").write_text(interface)
+    stem.with_suffix(".aum").write_text(body)
+    result = reflect(stem, entry, "operands", capture_errors=expect_outside)
+    if expect_outside:
+        if result.returncode != 3:
+            raise SystemExit(f"{stem.name}: expected rejection of a typechecked function, got {result.returncode}: {result.stderr}")
+        return
+    result.check_returncode()
+    fields = result.stdout.split()
+    if len(fields) != 2 or any(value not in ("0", "1") for value in fields):
+        raise SystemExit(f"unexpected typed projection: {result.stdout!r}")
+    return tuple(("h", "z")[int(value)] for value in fields)
+
+
+def compile_proof(stem, forms):
+    terms = [f"(badd {left} {right})" for left, right in forms]
+    actual = f"$ beq {terms[0]} {terms[1]} $"
+    proofs = f"\npub {HEADER}\n  {actual} = '(badd_comm);\n"
+    for name, (left, right), term in zip(("singleton_fold_range", "swapped_range"), forms, terms):
+        proofs += (f"pub theorem {name} (h z: B) (ok: $ bAddChecked {left} {right} {term} $):\n"
+                   f"  $ bOk {term} $ = '(badd_guard ok);\n")
+    mm1, mmb = stem.with_suffix(".mm1"), stem.with_suffix(".mmb")
+    mm1.write_bytes(THEORY.with_suffix(".mm1").read_bytes() + proofs.encode())
+    subprocess.run([os.getenv("MM0_RS", "mm0-rs"), "compile", mm1, mmb], check=True)
+    return [os.getenv("MM0_C", "mm0-c"), mmb]
+
+
+def two_cell_replay(out, base, logos):
+    fixture = ROOT / "examples/deltanet/Accumulator"
+    worker = fixture.with_suffix(".aum").read_text().replace("modularSubtract(head, seed)", "modularAdd(head, seed)")
+
+    def export_term(work, body):
+        source = work / "Accumulator"
+        source.with_suffix(".aui").write_bytes(fixture.with_suffix(".aui").read_bytes())
+        source.with_suffix(".aum").write_text(body)
+        lowered = reflect(source, "evaluate", "fold")
+        lowered.check_returncode()
+        source.with_suffix(".logos").write_text(lowered.stdout)
+        exported = work / "acc_export"
+        for suffix, options in [(".aui", ["--interface"]), (".aum", [])]:
+            data = subprocess.check_output([logos, "extract-word", *options, lowered.stdout])
+            exported.with_suffix(suffix).write_bytes(data)
+        projection = reflect(exported, "evaluate", "mm0")
+        projection.check_returncode()
+        arity, term = projection.stdout.strip().split("\t")
+        if arity != "3":
+            raise SystemExit("two-cell export changed its input signature")
+        return term
+
+    def compile_two(work, call, term):
+        mm1, mmb = work / "two_cells.mm1", work / "two_cells.mmb"
+        theorem = f"pub {TWO_HEADER} $ beq ({call}) {term} $ = '(beq_refl);\n"
+        mm1.write_bytes(THEORY.with_suffix(".mm1").read_bytes() + UPDATES + theorem.encode())
+        subprocess.run([os.getenv("MM0_RS", "mm0-rs"), "compile", mm1, mmb], check=True)
+        return [os.getenv("MM0_C", "mm0-c"), mmb]
+
+    held = base + UPDATES + f"{TWO_HEADER} {TWO_EXPECTED};\n".encode()
+    (out / "two_cells.mm0").write_bytes(held)
+    checker = compile_two(out, "acc_two p0 p1 p2", export_term(out, worker))
+    subprocess.run(checker, input=held, check=True)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        work = Path(tmp)
+        swapped = worker.replace("head => x, tail => More(head => y", "head => y, tail => More(head => x")
+        checker = compile_two(work, "acc_two p1 p0 p2", export_term(work, swapped))
+        reverse_claim = b"$ beq (acc_two p1 p0 p2) (badd p0 (badd p1 p2)) $"
+        subprocess.run(checker, input=held.replace(TWO_EXPECTED.encode(), reverse_claim), check=True)
+        if subprocess.run(checker, input=held, capture_output=True).returncode == 0:
+            raise SystemExit("the reversed source traversal passed the original two-cell statement")
+
+
+def fold_controls(work, logos, original):
+    stem = work / "FoldSource"
+    pair = "h: Int64, z: Int64"
+    def lower(body, status=0, params=pair):
+        if body == original:
+            raise SystemExit("fold mutation did not change the source")
+        stem.with_suffix(".aui").write_text(FOLD_SOURCE.with_suffix(".aui").read_text().replace(pair, params))
+        stem.with_suffix(".aum").write_text(body.replace(pair, params))
+        result = reflect(stem, "evaluate", "fold", capture_errors=True)
+        if result.returncode != status:
+            raise SystemExit(f"fold control expected status {status}, got {result.returncode}: {result.stderr}")
+        if status == 1 and "is not structurally descending" not in result.stderr:
+            raise SystemExit(f"wrong reason for rejecting recursive call: {result.stderr}")
+        return result.stdout
+
+    def compare(source, expression, names, expected=0):
+        params = ", ".join(f"{n}: Int64" for n in names)
+        held = f"function f({params}): Int64 is return {expression}; end;"
+        result = subprocess.run([logos, "iso", source, held], stdout=subprocess.PIPE)
+        if result.returncode != expected:
+            raise SystemExit(f"unexpected iso result for {expression}: {result.stdout!r}")
+
+    singleton = "More(head => h, tail => Empty())"
+    compare(lower(original.replace(singleton, "Empty()"), params="z: Int64"), "y", ["y"])
+    renamed = original.replace("head: Int64, tail: Cells", "head as item: Int64, tail as rest: Cells")
+    renamed = renamed.replace("modularAdd(head, reduce(tail,", "modularAdd(item, reduce(rest,")
+    compare(lower(renamed), "modularAdd(x, y)", ["x", "y"])
+    two_cells = "More(head => h, tail => More(head => k, tail => Empty()))"
+    two = original.replace(singleton, two_cells)
+    two = two.replace("modularAdd(head, reduce(tail, seed))", "modularSubtract(head, reduce(tail, seed))")
+    triple = "h: Int64, k: Int64, z: Int64"
+    source = lower(two, params=triple)
+    compare(source, "modularSubtract(x, modularSubtract(y, z))", ["x", "y", "z"])
+    compare(source, "modularSubtract(modularSubtract(x, y), z)", ["x", "y", "z"], expected=2)
+    reversed_step = two.replace("modularSubtract(head, reduce(tail, seed))",
+                                "modularSubtract(reduce(tail, seed), head)")
+    compare(lower(reversed_step, params=triple), "modularSubtract(modularSubtract(z, y), x)", ["x", "y", "z"])
+    tail_step = two.replace("modularSubtract(head, reduce(tail, seed))",
+                            "reduce(tail, modularSubtract(head, seed))")
+    left = lower(tail_step, params=triple)
+    compare(left, "modularSubtract(y, modularSubtract(x, z))", ["x", "y", "z"])
+    compare(left, "modularSubtract(x, modularSubtract(y, z))", ["x", "y", "z"], expected=2)
+    acc_first = tail_step.replace("modularSubtract(head, seed)", "modularSubtract(seed, head)")
+    compare(lower(acc_first, params=triple), "modularSubtract(modularSubtract(z, x), y)", ["x", "y", "z"])
+    compare(lower(tail_step.replace(two_cells, "Empty()"),
+                  params="z: Int64"), "z", ["z"])
+    lower(tail_step.replace("reduce(tail, modularSubtract", "reduce(xs, modularSubtract"), status=1, params=triple)
+    lower(tail_step.replace("modularSubtract(head, seed)", "modularSubtract(reduce(xs, seed), seed)"),
+          status=1, params=triple)
+    lower(tail_step.replace("modularSubtract(head, seed)", "modularSubtract(seed, seed)"), status=3, params=triple)
+
+    lower(original.replace(singleton, "Empty()"), status=3)
+    lower(original.replace("head => h", "head => z"), status=3)
+    lower(original.replace("reduce(tail, seed)", "reduce(xs, seed)"), status=1)
+    lower(original.replace("reduce(tail, seed)", "reduce(tail, modularAdd(seed, head))"), status=1)
+    lower(original.replace("return seed;", "return 0;"), status=3)
+    lower(original.replace("modularAdd(head, reduce(tail, seed))", "modularAdd(head, seed)"), status=3)
+    lower(original.replace("modularAdd(head", "trappingAdd(head"), status=3)
+
+
+def replay(out):
+    base = THEORY.read_bytes()
+    if hashlib.sha256(base).hexdigest() != THEORY_SHA256:
+        raise SystemExit("U-SMK statement digest differs from the reviewed theory")
+    if not REFLECT.is_file():
+        raise SystemExit('build the reflector with nix develop "git+file://$PWD#ocaml" -c dune build bin/deltanet_reflect_add.exe')
+    logos = os.getenv("UNFER_LOGOS_BIN", str(UNFER / "target/debug/logos"))
+    direct_stem = out / "direct"
+    direct = project(direct_stem, DIRECT_INTERFACE, DIRECT_BODY, "swapped")
+    lowered = reflect(direct_stem, "swapped", "logos")
+    lowered.check_returncode()
+    (out / "direct.logos").write_text(lowered.stdout)
+    fold_stem = out / "FoldSource"
+    for suffix in (".aui", ".aum"):
+        fold_stem.with_suffix(suffix).write_bytes(FOLD_SOURCE.with_suffix(suffix).read_bytes())
+    fold = reflect(fold_stem, "evaluate", "fold")
+    fold.check_returncode()
+    fold_stem.with_suffix(".logos").write_text(fold.stdout)
+    tail_stem = out / "TailSource"
+    tail_stem.with_suffix(".aui").write_bytes(fold_stem.with_suffix(".aui").read_bytes())
+    tail_stem.with_suffix(".aum").write_text(fold_stem.with_suffix(".aum").read_text().replace(
+        "modularAdd(head, reduce(tail, seed))", "reduce(tail, modularAdd(seed, head))"))
+    tail = reflect(tail_stem, "evaluate", "fold")
+    tail.check_returncode()
+    tail_stem.with_suffix(".logos").write_text(tail.stdout)
+    forms = []
+    for name, source in [("fold", fold.stdout), ("tail", tail.stdout), ("swapped", lowered.stdout)]:
+        args = [logos, "extract-word"]
+        interface = subprocess.check_output([*args, "--interface", source], text=True)
+        body = subprocess.check_output([*args, source], text=True)
+        forms.append(project(out / name, interface, body, "evaluate"))
+    if not direct == forms[1] == forms[2]:
+        raise SystemExit("the accumulator export, direct source, and direct export disagree on operands")
+
+    mm0 = out / "singleton.mm0"
+    held = base + f"\n{HEADER}\n  {EXPECTED};\n{HELD_RANGES}".encode()
+    mm0.write_bytes(held)
+    checker = compile_proof(out / "singleton", forms[:2])
+    subprocess.run(checker, input=held, check=True)
+    two_cell_replay(out, base, logos)
+
+    # Keep the binary proof fixed while changing its external contract.
+    for before, after in [
+        (EXPECTED.encode(), b"$ beq (badd h z) (badd z z) $"),
+        (b" (ok: $ bAddChecked z h (badd z h) $)", b""),
+    ]:
+        changed = held.replace(before, after)
+        if changed == held:
+            raise SystemExit("mutation did not change the held statement")
+        if subprocess.run(checker, input=changed, capture_output=True).returncode == 0:
+            raise SystemExit("checker accepted the changed statement")
+
+    with tempfile.TemporaryDirectory() as work:
+        fold_controls(Path(work), logos, fold_stem.with_suffix(".aum").read_text())
+        stem = Path(work) / "control"
+        def direct_case(body, interface=DIRECT_INTERFACE, **kwargs):
+            return project(stem, interface, body, "swapped", **kwargs)
+
+        renamed = direct_case(DIRECT_BODY.replace("h:", "lhs:").replace(", h)", ", lhs)"),
+                              DIRECT_INTERFACE.replace("h:", "lhs:"))
+        if renamed != direct:
+            raise SystemExit("renaming a parameter changed the projection")
+        aliased = DIRECT_BODY.replace("modularAdd(", "sum(")
+        if direct_case("import Austral.Pervasive (modularAdd as sum);\n" + aliased) != direct:
+            raise SystemExit("importing the builtin under an alias changed the projection")
+        direct_case("import Austral.Pervasive (modularSubtract as sum);\n" + aliased,
+                    expect_outside=True)
+        for operation in ("modularSubtract", "trappingAdd"):
+            direct_case(DIRECT_BODY.replace("modularAdd", operation), expect_outside=True)
+        direct_case(DIRECT_BODY.replace("modularAdd(z, h)", "z + h"), expect_outside=True)
+        direct_case(DIRECT_BODY.replace("Int64", "Nat64"),
+                    DIRECT_INTERFACE.replace("Int64", "Nat64"), expect_outside=True)
+        direct_case(DIRECT_BODY.replace("return modularAdd", "let v: Int64 := 0; return modularAdd"),
+                    expect_outside=True)
+
+        # A repeated parameter is a valid typed addition.
+        repeated = direct_case(DIRECT_BODY.replace("modularAdd(z, h)", "modularAdd(z, z)"))
+        if repeated != ("z", "z"):
+            raise SystemExit("repeated operand lost in typed reflection")
+        if reflect(stem, "swapped", "logos").returncode != 3:
+            raise SystemExit("a repeated parameter passed the linear Logos input check")
+        # Both expressions still use both inputs. Commutativity checks in the
+        # reverse orientation too, but the held interface distinguishes them.
+        flipped = direct_case(DIRECT_BODY.replace("modularAdd(z, h)", "modularAdd(h, z)"))
+        changed_checker = compile_proof(stem, [direct, flipped])
+        if subprocess.run(changed_checker, input=held, capture_output=True).returncode == 0:
+            raise SystemExit("checker accepted the proof from changed source operands")
+    print("MM0 checked singleton_fold_swap, both conditional range theorems, and acc_two_export.")
+    print("Typed source and export agree. Renaming preserved operands. Source and statement mutations rejected.")
+    print("Recursive Austral fold checked on empty, singleton and two-cell spines in both step orientations.")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--out", type=Path, help="retain the artifacts in a new directory")
+    args = parser.parse_args()
+    if args.out:
+        args.out.mkdir()
+        replay(args.out)
+    else:
+        with tempfile.TemporaryDirectory() as work:
+            replay(Path(work))

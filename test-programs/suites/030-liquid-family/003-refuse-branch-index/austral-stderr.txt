@@ -1,0 +1,12 @@
+{
+  "module": "Test",
+  "kind": "Type Error",
+  "text": [
+    {
+      "type": "text",
+      "content": "L12.1: `map`'s `annotation` names `tail`, a constructor binder; that binding is only in scope inside its `case` branch, so a declaration-level contract cannot use the branch's index equality"
+    }
+  ],
+  "span": null,
+  "context": null
+}

@@ -1,0 +1,20 @@
+module body Accumulator is
+    union Cells: Free is
+        case Empty;
+        case More is
+            head: Int64;
+            tail: Cells;
+    end;
+
+    function consume(xs: Cells, seed: Int64): Int64 is
+        case xs of
+            when Empty do return seed;
+            when More(head: Int64, tail: Cells) do
+                return consume(tail, modularSubtract(head, seed));
+        end case;
+    end;
+
+    function evaluate(x: Int64, y: Int64, seed: Int64): Int64 is
+        return consume(More(head => x, tail => More(head => y, tail => Empty())), seed);
+    end;
+end module body.
