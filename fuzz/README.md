@@ -51,20 +51,23 @@ cargo +nightly fuzz run <target> --fuzz-dir fuzz artifacts/<target>/<crash-file>
 `corpus/<target>/` carries the minimized output of a longer local run — one
 coverage-equivalent set per target, produced with `cargo +nightly fuzz cmin
 <target> --fuzz-dir fuzz` after 180 s of fuzzing each target, plus 120 s
-re-runs of the two targets a crash changed (6 651 files, 783 276 B in total).
+re-runs of the two targets a crash changed (6 616 files, 764 038 B in total).
 A second `cmin` pass after the two later crashes left their inputs in the set
 and dropped 17 files whose features other seeds already cover — 498 files for
 `descriptor`, 930 for `project_json`. The two capability targets were harvested
 the same way: 180 s each, then `cmin` to a fixed point (1 021 → 1 015 and
 964 → 953; two further passes drop nothing) at identical feature and edge
-counts, leaving 1 015 files / 52 972 B for `capabilities` and 953 / 43 113 B for
-`net_policy` — which later runner failures re-grew to 1 505 / 297 612 B (see
-below); re-merging either set into the other adds 0 files / 0 features /
+counts (a final pass leaves 1 009 files / 52 897 B for `capabilities` and
+1 517 / 278 981 B for `net_policy` — which the seed sweep had re-grown to
+2 579 files before that pass); re-merging either set into the other adds 0 files / 0 features /
 0 edges in both directions. The last three boundaries were harvested at 120–180 s
 and minimized to a fixed point: `cache_key` 26 files / 3 437 B, `preflight`
-1 318 / 52 483 B (a second harvest found 63 edges the first pass lacked, so the
+1 287 / 52 173 B (a second harvest found 63 edges the first pass lacked, so the
 union was minimized and now absorbs that harvest with 0 new edges) and
-`trust_record` 163 / 8 802 B.
+`trust_record` 153 / 8 580 B. Every minimized set was checked for coverage
+equivalence against the set it replaced, in both directions: 0 new files / 0 new
+edges (three files in `trust_record` differ only in feature counters, which are
+not stable).
 
 `net_policy` earned its size: the weekly runner failed it twice (see
 `docs/umbrella/EXECUTION.md`, step 14), first on a bare `::1` endpoint and then

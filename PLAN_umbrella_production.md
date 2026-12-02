@@ -1790,14 +1790,16 @@ accepted one decides `build`/`load` as stated and `call` as its grants do, and
 the report carries each decision and U02's scope sentence) and `trust_record`
 covers `trust::trust_record` (one signature per export sorted by name, the
 descriptor pin is `sha256_bytes` of the admitted document). Harvested at
-120–180 s and minimized to a fixed point: `cache_key` 26 files / 3 437 B,
-`preflight` 1 318 / 52 483 B and `trust_record` 163 / 8 802 B; a second
+120–180 s and minimized to a fixed point, then re-minimized with the seed
+sweep's units folded back in: `cache_key` 26 files / 3 437 B,
+`preflight` 1 287 / 52 173 B and `trust_record` 153 / 8 580 B (`capabilities`
+1 009 / 52 897 B and `net_policy` 1 517 / 278 981 B); a second
 `preflight` harvest found 63 edges the committed set lacked, so the union was
 minimized and now absorbs that harvest with 0 new edges. The boundaries
 the coverage layer cannot reach (`adapters`, `frontend`, `staging`, `process`,
 `provider::load` needing `dlopen` or a writable tree) keep fixed-seed suites
-only, which the robustness lane still measures. Totals: **10 corpora, 6 651 files
-/ 783 276 B**, each set re-merged against a fresh harvest in both directions.
+only, which the robustness lane still measures. Totals: **10 corpora, 6 616 files
+/ 764 038 B**, each set re-merged against a fresh harvest in both directions.
 
 **Runner finding (2026-12-02):** the weekly `fuzz` job failed at `net_policy` on
 two push runs (`46851636584` at `6c159ce2`, `46868361394` at `4d0a29ba`; steps 13–15
@@ -1817,8 +1819,9 @@ so `example.com :55` granted a host with a trailing space that could never match
 itself, and ` :55` passed the non-empty guard with a blank host. Both branches
 now trim the host (with unit asserts for `example.com :55`, ` :55`, `[] :55`).
 `net_policy` then ran 180 s clean (1 125 848 execs) plus four 90 s windows under
-different seeds (2.07 M execs), and its corpus is 1 505 files / 297 612 B, the
-regression inputs included. **Runner verified (2026-12-02):** run `46889201689` at
+different seeds (2.07 M execs), and its corpus was 1 505 files / 297 612 B before
+the seed sweep grew it to 2 579; a re-minimization brought it to 1 517 / 278 981 B
+with coverage intact in both directions. The regression inputs are included. **Runner verified (2026-12-02):** run `46889201689` at
 `4cf72626` — both jobs **success**, all ten fuzz steps (6–15) `success`,
 `coverage-guided fuzz targets` 25m39s and `Miri and AddressSanitizer lane` 5m27s.
 `workflow_dispatch` still cannot be exercised from here (no `gh`, no token; the
