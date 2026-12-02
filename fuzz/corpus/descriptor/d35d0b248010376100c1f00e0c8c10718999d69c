@@ -1,0 +1,4 @@
+schema 1
+abi scalar 1
+params Int64,Nat32
+returns Int64

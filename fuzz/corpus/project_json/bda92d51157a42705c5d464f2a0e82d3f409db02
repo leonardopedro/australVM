@@ -1,0 +1,7 @@
+{
+  "schema": 1,
+  "profile": "trusted-native",
+  "momule": {"name": "00000000000000000000000000000000000002",
+    "exoprts": ["rs_demo_checksumr"]
+  }
+								:											}

@@ -1,0 +1,12 @@
+{
+  "schema": 2,
+  "profile": "dev",
+  "module": {"name": "cap", "sources": ["CAp.aum"]},
+  "grants": "00000000000000000000'0000000000000000000000000000000000000000002",
+    "expor": [{"symbol": "uk_version"}, {"symbol": "uz_verify"}],
+  "capabilities": {
+    "state_dir": ".state",
+    "rights": "read,write",
+    "quota_bytes": ["peer-a"]
+  }
+}

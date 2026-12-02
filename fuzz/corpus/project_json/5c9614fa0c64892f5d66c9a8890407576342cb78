@@ -1,0 +1,9 @@
+{
+  "schema": 1,
+  "profile": "dev",
+  "module": {"name": "", "sources": ["Cap.aum"]},
+    "roots": [{"path": "cache", "rights": "read"}],
+    "quota_bytes": 31072,
+    "peers": ["peer-hmple.test:443"], "allow_ips": ["10.0.0.0/8"], "timeout_ms": 5000}
+  }
+}

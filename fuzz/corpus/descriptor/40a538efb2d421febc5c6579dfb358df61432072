@@ -1,0 +1,7 @@
+schema 2
+abi scalar 1
+symbol ol 64,Nat32
+returns Int64
+
+target demomnt64,Nat32
+returns Int64

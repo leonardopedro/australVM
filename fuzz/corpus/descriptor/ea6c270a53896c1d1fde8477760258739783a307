@@ -1,0 +1,12 @@
+schema 1
+abi scalar 0
+symbol rs_demo_ch_demo_chrs_demo_checkmum
+target dem$sum
+params Int64,
+target dbol rs_demo_check$sum
+params Int64,
+target dem$suedem$sum
+params Int64,
+target dem$sum
+params Int64,Nat32
+returns EInt64

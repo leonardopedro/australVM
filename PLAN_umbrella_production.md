@@ -1270,7 +1270,9 @@ worker binary/IPC framing, invocation state, crash/timeout fixtures.
 **Status:** `passed within stated profile`. **Depends:** U10b/U14/U15/U16/U19/U20/U23.
 **Cases:** HAR04, CPS05 and matrix controls.
 **Files:** **new** parser/descriptor/CPS/IPC fuzz targets, regression corpus,
-`scripts/test-umbrella` `robustness` lane.
+`scripts/test-umbrella` `robustness`/`nightly` lanes, **new** coverage-guided
+`fuzz/` targets for the Cargo stream, descriptor, frame, project JSON and CLI
+boundaries, and `.github/workflows/umbrella-weekly.yml`.
 
 - **Done (step 1, 2026-11-29):** the worker IPC frame decoder, under a
   fixed-seed corpus. `umbrella/tests/fuzz_frames.rs` drives `worker::decode`
@@ -1547,10 +1549,211 @@ worker binary/IPC framing, invocation state, crash/timeout fixtures.
   segfaults at startup on this host), and Cranelift/JIT code cannot run under
   Miri or ASan.
 
+- **Done (step 12, 2026-12-01 — coverage-guided targets):** the fixed-seed
+  corpora say *what* each parser must do; a coverage-guided target lets
+  libFuzzer find the inputs they do not name. **New** `fuzz/` crate
+  (`umbrella-fuzz`, its own `[workspace]`, `libfuzzer-sys` 0.4.13 and
+  `umbrella` with `default-features = false`) with three bins:
+  `cargo_stream` (`select_shared_artifact`: deterministic answer, accepted path
+  is a `.so`/`.dylib`/`.dll` the stream offered), `descriptor`
+  (`Adapter::parse_descriptor`/`parse_descriptors`: schema/ABI/Unit/tag/union
+  invariants, canonical `descriptor_text` round-trip, one block per symbol) and
+  `frames` (`worker::decode`: a decoded frame consumes exactly header+payload
+  and re-decodes from that extent; every refusal is decidable from the bytes
+  seen). One committed seed per target under `fuzz/corpus/<target>/base` at the
+  time (step 14 replaced the single seeds with minimized corpora);
+  `fuzz/artifacts/` (crash inputs) is ignored. `cargo check --manifest-path
+  fuzz/Cargo.toml --bins` → all three compile. Measured runs from the repo root
+  (`cargo +nightly fuzz run <target> --fuzz-dir fuzz -- -max_total_time=30`):
+  `cargo_stream` 200 986 execs / 2 283 new units, `descriptor` 223 068 / 760,
+  `frames` 231 396 / 29 — **0 crashes**, exit 0; a 11 s `descriptor` probe ran
+  70 860 execs and added 956 units, so the coverage feedback (not just the
+  process) is exercised. Limits: these are bounded smoke runs, not a coverage
+  claim; they need nightly and `cargo-fuzz` (`cargo install cargo-fuzz
+  --locked`), and `umbrella` still takes the bridge unconditionally, so the
+  bridge's sibling `../unfer` checkout must exist.
+
+- **Done (step 13, 2026-12-01 — weekly CI):** **new**
+  `.github/workflows/umbrella-weekly.yml` runs the nightly work where a green
+  local lane cannot: `schedule: cron "0 4 * * 1"` (Mondays 04:00 UTC, before
+  W9.1's 06:00 job) plus `workflow_dispatch`, and push/pull-request path
+  triggers for the lane, the fuzz crate and the five parsers it fuzzes. Job
+  `nightly-lane` installs `nightly` with `miri,rust-src`, checks out the
+  bridge's `unfer`/`dynamic-arctic` siblings, prefetches both `--locked`
+  manifests (the lane builds `--offline`), and runs `python3
+  scripts/test-umbrella --lane nightly --strict --json`, so a runner without
+  nightly/miri is red instead of a silent gap. Job `fuzz` installs nightly and
+  `cargo-fuzz` and gives each target a bounded 120 s run. The YAML parses
+  (`yaml.safe_load`: both jobs, all four triggers) and every command in it was
+  run locally in this session.
+
+  The workflow's first real runner result is a `push` run (id `46456682893`,
+  2026-11-30, head `518d17d29e`): `nightly-lane` **passed** (5m16s, so the
+  pinned Miri/ASan cases hold on a GitHub runner with `--strict`), and `fuzz`
+  **failed** at its fuzz step. The cause is the committed loop's invocation:
+  `cargo +nightly fuzz run "$target" -- -max_total_time=120` without
+  `--fuzz-dir fuzz` exits immediately with `Error: could not find a cargo
+  project` (reproduced locally, exit 1) because the repository root is not a
+  cargo package. The working tree adds `--fuzz-dir fuzz` (and the two new
+  targets); the fix is uncommitted, so the failure is still what the runner
+  last saw. `workflow_dispatch` could not be exercised from this environment:
+  the repository is public but there is no `gh` and no `GITHUB_TOKEN`, and the
+  dispatch API is authenticated-only.
+
+- **Done (step 14, 2026-12-01 — project JSON and CLI targets, longer run,
+  minimized corpora):** **new** `fuzz/fuzz_targets/project_json.rs` and
+  `fuzz/fuzz_targets/cli.rs`, two bins in `fuzz/Cargo.toml`, and the weekly
+  `fuzz` job now runs all ten targets (the path triggers also name
+  `umbrella/src/project.rs`, `umbrella/src/cli.rs` and, for the capability
+  targets of the extension below, the bridge's `netstd_mod`/`capstd_mod`). The project target
+  asserts `Ok`/`Err` for every document, that a diagnostic names the document
+  path, the `validate` invariants for an accepted document (schema 1, named
+  module with sources, `rs_`/`uk_`/`uz_` grant symbols without surrounding
+  whitespace, relative non-`..` roots, a non-empty identity) and that
+  `auth_engine` accepts it. The CLI target treats the input as a NUL-separated
+  argv, so paths keep invalid UTF-8, and asserts a non-empty diagnostic, the
+  `--`/`--help`/`--version` precedence, that tokens after `--` stay module paths
+  in order, and that the profile is `dev`/`release`.
+
+  A 180 s run per target (from the repo root, `cargo +nightly fuzz run <target>
+  --fuzz-dir fuzz -- -max_total_time=180 -print_final_stats=1`) measured
+  1 169 929 execs for `descriptor`, 1 377 318 for `frames` and 824 397 for
+  `cli`, all exit 0, but found two crashes:
+
+  * `project_json` (287 762 execs before the crash) accepted a document whose
+    grant symbol holds a control character, then `auth_engine` refused it: the
+    engine rendered TOML with Rust's `{:?}`, and TOML does not accept the
+    `\u{7f}` form Rust emits. A document `parse` accepts but the deployment
+    cannot use is the inconsistency the fixed-seed suite already forbids, so
+    this was a **production fix** in `umbrella/src/project.rs`: `auth_engine`
+    now renders names and grant symbols through `toml_string`, a TOML basic
+    string escaper (`\\`, `\"`, `\b`, `\t`, `\n`, `\f`, `\r`, and `\uXXXX`
+    for C0/DEL), and a unit test (`a_control_character_in_a_name_still_builds_the_engine`)
+    pins it. `cargo test --offline --manifest-path umbrella/Cargo.toml --lib
+    project::tests` → 17 passed, 0 failed; the crashing input reproduces as
+    passing.
+  * `cargo_stream` (668 663 execs) tripped the target's own assertion, not the
+    selector: the selected path was offered in a line where JSON escaped a
+    character (`\b`), so `text.contains(path)` was false for a legitimately
+    selected file. The **target** now decodes each artifact line with
+    `serde_json` and requires the path among the matching `cdylib` line's
+    `filenames`; `serde_json` joined the fuzz crate's dependencies for it. The
+    crashing input passes, and the assertion is stronger, not weaker.
+
+  Re-ran the two changed targets for 120 s each after the fixes: `cargo_stream`
+  713 897 execs / 1 347 new units and `project_json` 565 946 / 1 591, **both
+  exit 0, no crash, no `fuzz/artifacts/` entry**. The harvested corpora were
+  then minimized with `cargo +nightly fuzz cmin <target> --fuzz-dir fuzz` and
+  committed as seeds: `cargo_stream` 848 files / 110 930 B, `descriptor`
+  510 / 56 871 B, `frames` 9 / 169 B, `project_json` 935 / 154 726 B and `cli`
+  339 / 47 596 B — 2 641 files, 370 292 B, replacing the five single `base`
+  seeds. A second `cmin` pass then took in the saved inputs of the two
+  findings below, kept both of them as seeds and dropped 17 files whose
+  features other seeds already cover: 2 624 files / 367 970 B (`descriptor`
+  498 / 56 028 B, `project_json` 930 / 153 247 B). That pass was verified
+  rather than assumed: a merge adds a file only when it contributes
+  coverage, and the minimized set adds 0 files / 0 features / 0 edges on top
+  of the original in both directions for `descriptor`, and 0 / 0 / 0 in three
+  runs for the 5 removed `project_json` files against a base without them
+  (exact absolute counts are not comparable there: `project_json`'s own totals
+  move by a few features between runs on unchanged input). Limits unchanged: these are bounded windows, not a coverage claim;
+  nightly and `cargo-fuzz` are needed, and the sibling `../unfer` checkout
+  must exist.
+
+  Pushed as `514ed2de` and merged as `b958179a`, which triggered the workflow's
+  first push run at that head (id `46653397368`, 2026-12-01, read through the
+  public API). The `--fuzz-dir fuzz` fix is visible in it: the fuzz step ran
+  7m29s instead of failing in its first second (the head before it, `518d17d29e`,
+  had failed at once with `Error: could not find a cargo project`), and it still
+  exited 1 with no log read here (the log endpoint needs admin rights on this
+  public repository). **`nightly-lane` failed on a count this step moved:**
+  `ASAN_UMBRELLA_LIB` ran 159 tests against a pinned 158, because
+  `a_control_character_in_a_name_still_builds_the_engine` joined
+  `project::tests`. Reproduced locally — `python3 scripts/test-umbrella --lane
+  nightly --strict --json` → 4 pass, 1 fail, exit 1, the failing detail being
+  `ran 159 tests, pinned 158` — and the pin in `scripts/test-umbrella` now reads
+  162 (it moved again with the two tests the fuzz findings below added; the
+  other four cases were green throughout).
+
+  The fuzz loop was split into one step per target, because a single step can
+  report only that *some* target failed and the job log is not readable here.
+  The next run (id `46666774297`, head `9e38db18`) then named it: `cargo_stream`
+  passed its 120 s window, `descriptor` failed, the other three were skipped.
+  A 900 s local `descriptor` run reproduced it after 74 104 execs, and the
+  finding is a **production defect in the canonical text**: a descriptor with an
+  empty parameter list parsed from `params ,` but `descriptor_text` rendered it
+  as `params ` — the line's only value was whitespace, which the parser trims
+  — so the adapter's own canonical text was refused (`descriptor line `params`
+  has no value`). That adapter is real: `foreign_needs_adapter` asks for one
+  whenever a function of *no arguments* returns a non-word-native type, and
+  `render_wrapper` already renders it (`fn target( ) -> f64`). The empty list
+  now has one spelling in both writers — the bare key `params` — in
+  `umbrella/src/interface.rs` (`descriptor_text`, `parse_descriptor`) and in
+  `lib/Compiler_cps.ml`'s emitter, so the compiler and the reader agree. The
+  crashing input replays clean, `umbrella --lib interface::tests` → 34 passed,
+  and `dune build lib/ bin/ test/` succeeds; the OCaml suite's LiquidVC cases
+  fail in this shell for the pre-existing reason that `austral.exe` cannot load
+  `libaustral_cranelift_bridge.so` (no `make bridge` here), which is unrelated
+  to this change.
+
+  The run after that fix (id `46680971254`, head `2c56f213`) cleared
+  `cargo_stream`, `descriptor` and `frames`, and named the next one: `project_json`
+  failed its 120 s window. A 900 s local run reproduced it: the target's
+  external check ("an accepted grant has no surrounding whitespace") fired on
+  `uz_verify` stored as `" uz_verify"`. That is a **production defect**, not a
+  target assertion: `validate` prefix-checked the *trimmed* symbol but kept the
+  raw one, and both the authorization engine and `declared_provider_abi` compare
+  the exact string — so the document granted a symbol no call names, reading as
+  a grant and behaving as none (and an `rs_` grant with a leading space silently
+  left the provider-ABI pin). `validate` now refuses surrounding whitespace and
+  names the trimmed spelling to write
+  (`umbrella/src/project.rs`, test
+  `a_grant_symbol_with_surrounding_whitespace_is_refused`). The saved input
+  replays clean, `project::tests` → 18 passed and `--test fuzz_project` → 3
+  passed.
+
+  The run after that fix (id `46689770318`, head `d3b67d39`) is green: both jobs
+  succeeded. `fuzz` passed **all five** per-target 120 s steps
+  (`cargo_stream`, `descriptor`, `frames`, `project_json`, `cli`), and
+  `nightly-lane` passed 5/5 with `ASAN_UMBRELLA_LIB` at 162. So the weekly job
+  is now measured green on a runner, not inferred from local runs. The two
+  crash inputs were then committed as corpus seeds and the following run (id
+  `46694300873`, head `a85a4de3`) was green on both jobs again, so the seeds
+  replay inside the weekly window too.
+
+  **Extension — the capability boundaries (2026-12-02):** two more targets,
+  `fuzz/fuzz_targets/capabilities.rs` and `fuzz/fuzz_targets/net_policy.rs`,
+  take the blocks `project_json` could only reach by mutating a whole document.
+  `capabilities` feeds a `capabilities` block straight to
+  `umbrella::project::Capabilities` and holds every derived view to the block it
+  came from: `state_rights` is `FsRights::parse` of `rights` (absent is the
+  all-rights grant), `root_grants` accepts exactly the roots whose path is UTF-8
+  and whose rights parse, one grant per root in document order, and `net_policy`
+  succeeds exactly when the block's spellings parse and its `ca` is readable. An
+  absolute `ca` is skipped rather than read, so a fuzz input cannot choose a file
+  on the host. `net_policy` feeds the `network` block to `NetPolicy::new` and
+  asserts the dialect: `new` is exactly as permissive as its element parsers, the
+  policy carries one rule per distinct spelling in document order, a wildcard
+  admits `api.<suffix>` and not `<suffix>`, an exact host is matched
+  case-insensitively, a range admits its own network address and says nothing
+  about the other address family, and `udp`/`listen`/`raw` are `Unsupported`
+  while `tcp` is `Denied`. Both are bounded smoke windows, not a coverage claim.
+  Each ran 180 s from an empty corpus and exited 0: `capabilities` 1 310 651
+  execs / 3 136 units, `net_policy` 1 320 218 / 2 791. `cmin` then left 1 021
+  files / 53 051 B and 964 / 43 214 B, and two more passes dropped 6 and 11
+  more at identical feature and edge counts before a pass dropped nothing
+  (1 015 / 52 972 B and 953 / 43 113 B); re-merging each set into the other adds
+  0 files / 0 features / 0 edges in both directions, so the committed corpora are
+  coverage-equivalent, and `-runs=0` replays 1 015 and 953 seeds clean. The
+  weekly job gained one step per target (seven total). Nothing was found in
+  these windows; that is the absence of a crash, not evidence of one.
+
 1. Fuzz CLI, JSON project, Cargo stream, CPS header/IR, descriptor text, status
    tags, handle words, and worker IPC under size/depth limits; save minimized
    reproducers. All eight boundaries now have a corpus (steps 1–2, 5–6, 10);
-   a failure prints its seed, shape and input rather than writing a file.
+   a fixed-seed failure prints its seed, shape and input, while the
+   coverage-guided targets (step 12) keep `fuzz/corpus/<target>/` and save a
+   crash input under `fuzz/artifacts/`.
 2. Run pure Rust adapter/handle/codec crates under **Miri** and worker/adapter
    tests under **ASan/LSan** (recording JIT limitations explicitly rather than
    silently skipping).
@@ -1564,6 +1767,51 @@ targets, 10/10 mutation controls verified. **Met (2026-11-30):** all eight
 boundaries have a fixed-seed corpus in the `robustness` lane (8/8), all ten
 mutation controls hold in the `mutation` lane (10/10), and the Miri/ASan runs
 are pinned as the required `nightly` lane (5/5, zero sanitizer reports).
+**Extended (2026-12-01):** coverage-guided targets for the Cargo, descriptor
+and frame parsers ran 200 986 / 223 068 / 231 396 execs in 30 s windows with
+no crash (step 12), and the nightly lane plus those targets are scheduled
+weekly in CI (step 13; the workflow itself has not yet run on a GitHub
+runner). **Extended again (2026-12-01):** project JSON and CLI targets joined
+them (step 14); a 180 s per-target run found a real `auth_engine` defect that
+is now fixed (`toml_string`) and a too-strong assertion in the Cargo target
+that is now decoded from the stream, after which both targets reran clean for
+120 s, and the minimized corpora (2 624 files after the second `cmin` pass,
+the two crash inputs included) are the committed seeds. **Extended (2026-12-02):**
+`capabilities` and `net_policy` targets cover the capability and network-grant
+blocks directly; 180 s each, exit 0 (1 310 651 and 1 320 218 execs), minimized to
+1 015 / 953 files — 4 592 files / 464 055 B of seeds in total, each set verified
+coverage-equivalent to its harvest by re-merging in both directions.
+**Extended (2026-12-02, remaining boundaries):** `cache_key` covers
+`cache::key` (compiler bytes, each module source, the liquid flag and the
+provider half; the target varies file *contents* in its own scratch dir, so an
+input cannot choose a path), `preflight` covers `policy::preflight` (a reserved
+profile or a document authorizing neither stage is refused with a reason; an
+accepted one decides `build`/`load` as stated and `call` as its grants do, and
+the report carries each decision and U02's scope sentence) and `trust_record`
+covers `trust::trust_record` (one signature per export sorted by name, the
+descriptor pin is `sha256_bytes` of the admitted document). Harvested at
+120–180 s and minimized to a fixed point: `cache_key` 26 files / 3 437 B,
+`preflight` 1 318 / 52 483 B and `trust_record` 163 / 8 802 B; a second
+`preflight` harvest found 63 edges the committed set lacked, so the union was
+minimized and now absorbs that harvest with 0 new edges. The boundaries
+the coverage layer cannot reach (`adapters`, `frontend`, `staging`, `process`,
+`provider::load` needing `dlopen` or a writable tree) keep fixed-seed suites
+only, which the robustness lane still measures. Totals: **10 corpora, 6 542 files
+/ 728 868 B**, each set re-merged against a fresh harvest in both directions.
+
+**Runner finding (2026-12-02):** the weekly `fuzz` job failed at `net_policy` on
+two push runs (`46851636584` at `6c159ce2`, `46868361394` at `4d0a29ba`; steps 13–15
+skipped in the second), both times on an assertion this host's aarch64
+exploration had not reached. Reproduced as `{"endpoints":["::1"],"allow_ips":[]}` —
+the target's canonical-spelling oracle was wrong for a bare IPv6 literal — then,
+after fixing that, as `{"endpoints":["[]"],"allow_ips":["::/0"]}`, which exposed a
+real parser defect: the bracket form accepted an empty host, so an endpoint
+could be granted with no address. `Endpoint::parse` now requires a bracketed
+IPv6 address (`[]`, `[]:80`, `[example.com]:443` refused, with unit asserts).
+A third finding was the oracle again: with `*.*` and `*` both granted, the bare
+suffix is approved by the other rule, so the wildcard claims are now made
+against the rule itself. `net_policy` then ran 180 s clean (1 055 759 execs) and
+its corpus grew to 1 396 files / 243 204 B, the regression inputs included.
 
 ### U25 — Lock artifact identity and package a relocatable toolchain
 **Status:** `pending`. **Depends:** U05/U06b/U07/U08/U10/U10b/U18.
@@ -1793,7 +2041,7 @@ seams as of **2026-11-27**. Allowed statuses: `pending`; `reproducing`;
 | U22 capability workflow demo | FS01/FS04, HAR02 | implemented with gaps | `examples/modules/cap_fs/` (`CapFs.aum`, `module.toml`, `reference.rs`, `run.sh`), `capfsdemo.rs` | `bash examples/modules/cap_fs/run.sh` → exit 0 (word increment matches `reference.rs` at 23 and 31 bytes, traversal refused, `UK-4001`); `bash examples/modules/cap_fs/run_project.sh` → exit 0 (project grants, pinned `ProviderSet`, loopback `PONG`, denied dial accepted 0 connections); `bash examples/modules/rust_kv/run_demo.sh` → exit 0 (granted read/write matches `reference.rs`, perturbed, denied); `python3 scripts/test-umbrella --case HAR02` 1 pass | Compiled Austral module reads/writes granted roots matching `rustc` oracle; traversal refused; real in-place word transform (no `__embed`); project document is the call and capability authority; `rust_kv` marker proves the workflow ran | Scoped callback (no module-facing ABI yet) |
 | Shared seams: Distributed (`D08`/`D09`/`D17`/`D18`) & GPU (`G14`) | — | verified within stated scope (`D24` pending) | `umbrella/modules/{distributed_io,DistributedRequest.aum,GpuService.aum}`, `umbrella/tests/distributed_{request,tls}.rs` | `distributed_request` (1); `distributed_tls` (2); `G14` via `gpu.yml`; `D18` via `check-verification-profile` | Per-instance identity, pinned build/load, mTLS linear remote handles, `--liquid-required`, GPU service | `D24` claim/artifact manifest integrates in U25 |
 | U23 supervised workers | RUN01–RUN03/RUN06, API06 | implemented with gaps | `umbrella/src/worker.rs`, `umbrella/src/bin/umbrella_worker.rs`, `umbrella/tests/{worker_ipc,supervised}.rs` | `python3 scripts/test-umbrella --lane build --json` → 30/30 cases (2026-11-29; `SUITE_CAPSTD` re-run alone: 447 s) | One native generation per process; faults, deadlines, group kill, effects and capability verbs measured through the worker | Callback deadlock unreachable (no callback ABI); multi-module bundles refused; `revoke_all` has no module verb |
-| U24 fuzz, sanitize and mutation controls | HAR04, CPS05 | passed within stated profile | `umbrella/tests/fuzz_{frames,project,cli,cargo,descriptors}.rs`, `safestos/cranelift/tests/cps_fuzz.rs`, `safestos/adapter-rt/tests/fuzz_{status,handle_words}.rs`, `scripts/umbrella-mutation-controls`, `scripts/test-umbrella` (`robustness`/`mutation`/`nightly` lanes) | `python3 scripts/test-umbrella --lane robustness --json` → 8/8 cases (2026-11-30); `--lane mutation --json` → 10/10 (1 160 624.8 ms); `--lane nightly --json` → 5/5 (181 208.2 ms); `cargo +nightly miri test` adapter-rt 39 + `fuzz_frames` 3; ASan adapter-rt 39, umbrella lib 158, `worker_ipc` 19, no report | Fixed-seed corpora over IPC frames, CPS IR, project JSON, CLI, Cargo stream, descriptor text, status words and handle words; 10/10 mutation controls verify their detector and restore the tree; Miri/ASan are pinned lane cases with a runtime-announcement control | Not coverage-guided and no saved reproducer files (a failure prints seed/shape/input); `std` uninstrumented, Cranelift/JIT and `supervised` outside Miri/ASan; nightly is not provisioned by the harness (explained gap) |
+| U24 fuzz, sanitize and mutation controls | HAR04, CPS05 | passed within stated profile | `umbrella/tests/fuzz_{frames,project,cli,cargo,descriptors}.rs`, `safestos/cranelift/tests/cps_fuzz.rs`, `safestos/adapter-rt/tests/fuzz_{status,handle_words}.rs`, `scripts/umbrella-mutation-controls`, `scripts/test-umbrella` (`robustness`/`mutation`/`nightly` lanes), `fuzz/fuzz_targets/{cargo_stream,descriptor,frames,project_json,cli,capabilities,net_policy,cache_key,preflight,trust_record}.rs` | `python3 scripts/test-umbrella --lane robustness --json` → 8/8 cases (2026-11-30); `--lane mutation --json` → 10/10 (1 160 624.8 ms); `--lane nightly --json` → 5/5 (181 208.2 ms); `--lane build --json` → 30/30, 0 fail, 0 gap, 3 426 921.4 ms (2026-12-01, identity `8dc6dfa9f18f`; an earlier attempt hit a full disk and a later one the lock entry `ef816085` deleted, both rerun green after restoring `unfer_protocol` in the bridge lock); `cargo +nightly fuzz run {cargo_stream,descriptor,frames} --fuzz-dir fuzz` → 200 986 / 223 068 / 231 396 execs, 0 crashes; 180 s runs (2026-12-01) → `descriptor` 1 169 929, `frames` 1 377 318 and `cli` 824 397 execs clean, `project_json` and `cargo_stream` crashed on real findings (fixed: TOML escaping in `auth_engine`; the cargo target's assertion decoded from the stream), then 120 s reruns of both → 565 946 / 713 897 execs, 0 crashes; minimized seed corpora 4 592 files (the `capabilities` and `net_policy` targets added 180 s / 1 310 651 and 1 320 218 exec runs, exit 0, minimized to a fixed point of 1 015 and 953 files); `cargo +nightly miri test` adapter-rt 39 + `fuzz_frames` 3; ASan adapter-rt 39, umbrella lib 158, `worker_ipc` 19, no report | Fixed-seed corpora over IPC frames, CPS IR, project JSON, CLI, Cargo stream, descriptor text, status words and handle words; 10/10 mutation controls verify their detector and restore the tree; Miri/ASan are pinned lane cases with a runtime-announcement control | The fixed-seed corpora are not coverage-guided (a failure prints seed/shape/input); the coverage-guided `fuzz/` targets are bounded smoke runs with minimized committed corpora and saved crash inputs, and the weekly CI workflow's first runner run (push `46456682893`) passed `nightly-lane` but failed `fuzz` because the committed loop omitted `--fuzz-dir fuzz` (`Error: could not find a cargo project`), a fix that is in the working tree but uncommitted; a dispatch was not possible here (no `gh`/token); `std` uninstrumented, Cranelift/JIT and `supervised` outside Miri/ASan; nightly is not provisioned by the harness (explained gap) |
 | U25–U32 (excl. U32a/U32b) | PKG01–07, API08, ORC01–06 | pending | — | — | — | Remaining production & optional extension work |
 
 Copyable assignment prompt for the next execution turn:

@@ -1,0 +1,6 @@
+schema 1
+abi scalar 1
+symbol  c_desu
+target dchecksum
+params Int32,Nat32
+returns Int32

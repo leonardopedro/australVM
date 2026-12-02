@@ -1,0 +1,4 @@
+schema 1
+abi scalar 2
+params Int64
+returns Int65

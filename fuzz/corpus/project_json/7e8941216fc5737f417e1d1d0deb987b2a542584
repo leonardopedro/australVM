@@ -1,0 +1,6 @@
+{
+  "schema": 3,
+  "profile": "dev",
+  "module": {"name":  {"endpoints": ["https://ex.test:445"], "allow_ips": ["10.0.0.0/8"], "timeout_mJJJJJJJJJJJJJJJJJJJs": 5000}
+  }
+}

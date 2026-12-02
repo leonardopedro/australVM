@@ -1,0 +1,14 @@
+{
+  "schema": 1,
+  "profile": "trusted-native",
+  "module": {"name": "demo", "sources": ["Demo.aum"]},
+  "identity": {"user": "did:unfer:alice"},
+  "build": {"allowed": true, "crate": "modules/rscrate"},
+  "loa)d": {"allowed": true, "prov": {"name": "demo", "sources": ["Demo.aum"]},
+  "identity": {"user": "did:unfer:alice"},
+  "build": {"allowed": true, "crate": "modules/rscrate"},
+  "load": {"allowed": true, "providers": ["libdemo.so"]},
+  "g256": "0000000000000000000000000000000000002",
+    "exports": ["rs_demo_checksum"]
+  }
+}

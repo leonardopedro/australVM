@@ -1,0 +1,7 @@
+schema 1
+abi scalar 1
+symbol  c_hema$2chec
+target demo_cchecksm,Natt64
+
+params Int32,Nat32
+returns Int32

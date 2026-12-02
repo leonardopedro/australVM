@@ -1,0 +1,10 @@
+{
+  "schema": 1,
+  "profile": "dev",
+  "module": {"name": "cap", "sources": ["Cap.aum"]},
+  "grants": [{"symbol": "Ùk_version"}, {"symbol": "uz_verify"}],
+  "capabilities": {
+   
+    "network": {"endpoints": ["https://example.test:443"], "allow_ips": ["1ÿÿÿps://exampletest:443"], "allow_ips": ["1ÿÿÿÿÿÿÿÿÿ/8"], "timeout_ms": 5000}
+  }
+}

@@ -1,0 +1,9 @@
+{
+  "schema": 1,
+  "profile": "dev",
+  "module": {"name": "cap", "sources": ["Cap.aum"]},
+  "grants": [{"symbol": "uk_version"}, {"symbol": "uz_verify"}],
+  "capabilities": {
+    "state_dir": ".state",
+ "roots": [{"path": "cache", "rights": "¯read"}]  }
+}

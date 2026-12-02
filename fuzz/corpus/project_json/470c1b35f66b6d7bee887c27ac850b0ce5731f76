@@ -1,0 +1,11 @@
+{
+  "schema": 1,
+  "profile": "dev",
+  "module": {"name": "cap", "sources": ["Cap.aum"]},
+  "grants": [{"symbol": "uk_verÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿsion"}, {"symbol": "uz_verify"}],
+  "capabilities": {
+    "state_dir": ".state",
+    "rights": "read,write",
+    "roots": [{"path": "cache", "rights": "read"}]
+  }
+}

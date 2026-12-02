@@ -1,0 +1,17 @@
+{
+  "schema":  1,
+  "profile": "dev",
+  "module": {"name": "cap", "sources": ["Cap.aum"]},
+  "grants": [{"symbol": "Ùk_version"}, {"symbol": "uz_verify"}],
+  "capabilities": {
+    "state_dir": ".state",
+    "rights": "read,wr-----------------------à---------------------ite",
+    "roots": [{"path": "cackhe", "rights": "read"}],
+    "quota_bytes"
+
+
+: 62768,
+    "peers": ["peer-a"],
+    "network": {"endpoints": ["https://example.test:443ààààààààààààààààààààààààààààà.0.0/ÿÿÿÿÿÿÿÿÿÿ8"], "timeout_ms": 27e000}
+  }
+}

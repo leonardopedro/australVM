@@ -1,0 +1,14 @@
+{
+  "schema": 1,
+  "profile": "dev",
+  "module": {"name": "capÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄ", "sources": ["Cap.aum"]},
+  "grants": [{"symbol": "uk_ver}ÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿ(ÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿsion"}, {"symbol": "uz_verify"}],
+  "capabilities": {
+    "state_dir": ".state",
+    "rights": "read,write",
+    "roots": [{"path": "cache", "rights": "read"}],
+    "quota_bytes": 93880,
+    "peers": ["peer-a"],
+    "network": {"endpoints": ["https://example.test:445"], "allow_ips": ["10.0.0.0/8"], "timeout_ms": 5000}
+  }
+}

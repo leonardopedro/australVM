@@ -1,0 +1,6 @@
+schema 2
+abi scalar 1
+symbol  c_demo_checksum
+target dum
+params Int32,Nat32
+returns Int32

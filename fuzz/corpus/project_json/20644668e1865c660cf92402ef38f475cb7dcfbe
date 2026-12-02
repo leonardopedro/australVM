@@ -1,0 +1,8 @@
+{
+  "schema": 1,
+  "profile": "dev",
+  "mostate_dir": ".state", "rights": "read,write",
+    "roots": [{"path": "cache", "rights": "read"}],
+    "quotอออออออออออออออa_bytes": 65536,
+    "peers": ["peer-a"],
+  }

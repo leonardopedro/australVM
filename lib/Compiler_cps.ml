@@ -493,10 +493,19 @@ let adapter_block (req: adapter_requirement): (string, string) result =
                 %s\nsuccess-case %s\nfailure-payload %s\n"
                failure success union fcase scase fpayload
          in
+         (* A zero-parameter adapter is legal (a function with no arguments
+            and a non-word-native result), and its `params` line cannot carry a
+            value: `params ` would be read back as a value-less line, so the
+            canonical form is the bare key. *)
+         let params_line =
+           match names with
+           | [] -> "params"
+           | names -> "params " ^ String.concat "," names
+         in
          Ok (Printf.sprintf
-               "schema 1\nabi scalar 1\nsymbol %s\ntarget %s\nparams %s\nreturns \
+               "schema 1\nabi scalar 1\nsymbol %s\ntarget %s\n%s\nreturns \
                 %s\n%s"
-               req.ar_symbol req.ar_target (String.concat "," names) returns
+               req.ar_symbol req.ar_target params_line returns
                status_lines))
 
 (* Canonical text: fixed field order, one fact per line, descriptors sorted by

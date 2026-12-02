@@ -1,0 +1,5 @@
+{
+  "schgma": 1,
+  "ild": {"alowed": true, "providers": ["libdemo.so"]},
+  "grants": [{"uap",
+}

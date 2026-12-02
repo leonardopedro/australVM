@@ -1,0 +1,4 @@
+{
+  "le": {"name": "cap", "sources": ["Cap.aum"]},
+  "grants": [{"symbol": "uk_version"}, 
+ {

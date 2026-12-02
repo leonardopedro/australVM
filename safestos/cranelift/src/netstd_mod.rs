@@ -45,6 +45,14 @@ impl Endpoint {
             let (host, tail) = rest
                 .split_once(']')
                 .ok_or_else(|| format!("endpoint `{text}` has no closing `]`"))?;
+            // The bracket form exists for an IPv6 literal, so a bracketed
+            // name that is not one is refused: `[]` and `[example.com]`
+            // would otherwise grant an endpoint with no address.
+            if host.parse::<std::net::Ipv6Addr>().is_err() {
+                return Err(format!(
+                    "endpoint `{text}` must bracket an IPv6 address, not `{host}`"
+                ));
+            }
             let port = match tail.strip_prefix(':') {
                 Some(port) => parse_port(port, text)?,
                 None if tail.is_empty() => 443,
@@ -630,6 +638,13 @@ mod tests {
         assert_eq!(Endpoint::parse("api.example.com").unwrap().port, 443);
         assert!(Endpoint::parse("").is_err());
         assert!(Endpoint::parse("host:notaport").is_err());
+        assert!(Endpoint::parse("[]").is_err());
+        assert!(Endpoint::parse("[]:80").is_err());
+        assert!(Endpoint::parse("[example.com]:443").is_err());
+        assert_eq!(Endpoint::parse("[::1]").unwrap().port, 443);
+        // A bare IPv6 literal keeps its own spelling rather than being read
+        // as `host:port` at a colon.
+        assert_eq!(Endpoint::parse("::1").unwrap().host, "::1");
     }
 
     #[test]

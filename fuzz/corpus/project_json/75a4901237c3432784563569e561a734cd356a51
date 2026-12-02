@@ -1,0 +1,11 @@
+{
+  "schema": 1,
+  "profile": "dev",
+  "module": {"name": "ca::1:D–––––––––––––––––––––––––––––––––––––––––DDDDDDDDDDDDDDDDDDDDDDDDenúêêñëãåƒDDDDDDDDDDDDDDD::::”", "sources": ["Cap.aum"]},
+  "grants": [{"symbol": "uk_versøion"}, {"symbol": "rs_uzgrants_ver≤ify"}],
+  "capabilities": {
+    "state_dir": ".state",
+    "rights": "read,write",
+    "roots": [{"path": "cache", "rights": "read"}],
+    "quota_bytes": 46}
+}

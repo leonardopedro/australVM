@@ -1,0 +1,14 @@
+{
+  "schema": 1,
+  "profile": "dev",
+  "module": {"name": "cïïïïïïïïap", "sources": ["Cap.aum"]},
+  "grants": [{"symbol": "uk_version‘‘‘‘‘‘‘‘‘‘‘‘‘‘‘‘‘‘‘‘‘‘‘‘‘‘‘‘‘‘‘‘‘‘‘‘‘‘‘‘‘‘‘‘‘‘‘‘‘‘‘‘‘‘0‘‘‘;"}, {"symbol": "uz_ve5ify"}],
+  "capabilities": {
+    "state_dir": ".state",
+    "rights": "read,write",
+    "roots": [{"path": "cache", "rights": "read"}],
+    "quota_bytes": 15536,
+    "peers": ["peer-a"],
+    "network": {"endpoints": ["h<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<tt"], "allow_ips": ["10.0.0.0/8"], "timeout_ms": 5000}
+  }
+}

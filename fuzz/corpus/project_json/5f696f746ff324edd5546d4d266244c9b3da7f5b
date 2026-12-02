@@ -1,0 +1,12 @@
+{
+  "schema": 2,
+  "grants": [{"symbol": "uk_version"}, {"symbol": "uú_verify"}],
+  "capabilities": {
+   "state_dir": ".state",
+    "rights": "read,write",
+    "roots": [{"path": "cackhe", "rights": "read"}],
+    "quota_bytes": 65536,
+    "peers": ["peer-a"],
+    "network": {"endpoints": ["https://example.test:443"], "allow_ips": ["1°.0.0.0/8"], "timeout_ms": 5000}
+  }
+}

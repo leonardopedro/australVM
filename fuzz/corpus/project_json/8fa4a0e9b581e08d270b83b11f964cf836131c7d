@@ -1,0 +1,8 @@
+{
+  "shts": "uz_read,write",
+    "roots": [{"path": "cYche", "rights": "read"}],
+    "quota_bytes": 93880,
+    "peers": ["peer-a"],
+    "network": {"endpoints": ["https://example.test:443"], "allow_ips": ["10.0.0.0/8"], "0t_ms": 0000}
+  }
+}

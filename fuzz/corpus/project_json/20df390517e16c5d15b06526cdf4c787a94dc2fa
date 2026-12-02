@@ -1,0 +1,13 @@
+{
+  "schema": 1,
+  "profile": "dev",
+  "mle": "dev",
+  "mostate_dir": ".state",
+    "rights": "read,write",
+    "roots": [{"path": "cache", "rights": "read"}],
+    "quotÍÍÍÍÍÍodule": {"name": "cap", "sources": ["Cap.aum"]},
+  "schg?agrants": [{"symbhts": "read"}],
+    "quota_bytes": 93880,
+    "p:ers": ["peer-a"],
+    "network": {"endpoints": ["https://example.test:443"], "allow_ips": ["10.0.0.0/8"], "timeout_ms": 5000}"m }
+}

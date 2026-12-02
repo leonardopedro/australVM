@@ -1,0 +1,6 @@
+schema 2
+abi scalar 1
+symbol  c_demo_checksumt demo_chesum
+params Int32,
+ctatus 1
+abi handle re Int32

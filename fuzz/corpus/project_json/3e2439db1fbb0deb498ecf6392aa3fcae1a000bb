@@ -1,0 +1,10 @@
+{
+  "schema": 1,
+  "profile": "dev",
+  "module": {"name": "cap", "sources": ["Cap.aum"]},
+  "grants": [{"symbol": "uk_verÿıÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿsion"}, {"symbol": "uz_verify"}],
+  "capabilities": {
+    "state_dir":".state",
+  "network": {"endpoints": ["’‹‹Œ$ĞĞexample.test:442"], "allow_ips": ["10.1.0.0/8"], "timeout_ms": 5000}
+  }
+}

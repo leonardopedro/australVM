@@ -1,0 +1,10 @@
+{
+  "schema": 1,
+  "profile": "dev",
+  "module": [{"symbol": "uk_version"}, {"symbol": "uz_verify"}],
+  "capabilities" :{
+    "state_dir": ".stave",
+"network":
+ {"endpoints": ["tes4t4:3"], "endpoints": ["10.0.0.0:8"], "timeout_ms": 5000}
+  }
+}

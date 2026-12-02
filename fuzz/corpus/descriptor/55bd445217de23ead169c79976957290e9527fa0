@@ -1,0 +1,7 @@
+schema 1
+abi scalar 1
+symbol rs_deheuks
+target Nats2
+
+params Nat32
+returns Int64

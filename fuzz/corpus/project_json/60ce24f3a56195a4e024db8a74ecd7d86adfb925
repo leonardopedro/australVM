@@ -1,0 +1,14 @@
+{
+  "schema": 1,
+  "profile": "dev",
+  "module": {"name": "cap", "sources": ["Cap.aum"]},
+  "grants": [{"symbol": "йk_version"}, {"symbol": "uz_verify"}],
+  "capabilities": {
+    "state_dir": ".state",
+    "rights": "read,write",
+    "roots": [{"path": "cackhe", "rights": "read"}],
+    "quota_bytes": 65537,
+    "peers": ["peer-a"],
+    "network": {"endpoints": ["httpsИИИИИИИИИИИИИИИИ0ИИИИИИИИИИИИИИИИИИИИИИИИ10ИИИИИИИИИИИИИИИИИИИИИИИИИИИИИИИИИИИИИИИИИИлллллллллллллллллллллллллллллллллллллллллллллллллллллллллллллллллллллллллллллллллллллллллллллллллллллллллллллллллллллллИИИИИИИИample.test:443"], "allow_ips": ["1џџџџџџџ/8"], "timeout_ms": 2500}
+  }
+}

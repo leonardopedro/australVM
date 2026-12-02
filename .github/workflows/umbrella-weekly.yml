@@ -25,10 +25,17 @@ on:
       - "umbrella/Cargo.toml"
       - "umbrella/Cargo.lock"
       - "umbrella/src/cargo.rs"
+      - "umbrella/src/cli.rs"
       - "umbrella/src/interface.rs"
+      - "umbrella/src/project.rs"
       - "umbrella/src/worker.rs"
       - "umbrella/tests/fuzz_*.rs"
       - "safestos/adapter-rt/**"
+      - "safestos/cranelift/src/netstd_mod.rs"
+      - "safestos/cranelift/src/capstd_mod.rs"
+      - "umbrella/src/cache.rs"
+      - "umbrella/src/trust.rs"
+      - "umbrella/src/policy.rs"
   pull_request:
     paths:
       - ".github/workflows/umbrella-weekly.yml"
@@ -37,10 +44,17 @@ on:
       - "umbrella/Cargo.toml"
       - "umbrella/Cargo.lock"
       - "umbrella/src/cargo.rs"
+      - "umbrella/src/cli.rs"
       - "umbrella/src/interface.rs"
+      - "umbrella/src/project.rs"
       - "umbrella/src/worker.rs"
       - "umbrella/tests/fuzz_*.rs"
       - "safestos/adapter-rt/**"
+      - "safestos/cranelift/src/netstd_mod.rs"
+      - "safestos/cranelift/src/capstd_mod.rs"
+      - "umbrella/src/cache.rs"
+      - "umbrella/src/trust.rs"
+      - "umbrella/src/policy.rs"
 
 permissions:
   contents: read
@@ -112,13 +126,40 @@ jobs:
         run: cargo +nightly install cargo-fuzz --locked
 
       # Each target is bounded so the weekly job has a predictable cost. The
-      # committed seed corpus is used automatically; a crash exits non-zero
-      # and leaves `crash-*` under fuzz/artifacts/<target>/.
-      - name: fuzz each boundary for two minutes
-        working-directory: fuzz
-        run: |
-          for target in cargo_stream descriptor frames; do
-            echo "::group::$target"
-            cargo +nightly fuzz run "$target" -- -max_total_time=120 -print_final_stats=1
-            echo "::endgroup::"
-          done
+      # committed seed corpus is used automatically; a crash exits non-zero.
+      # Run from the repository root: cargo-fuzz looks for `fuzz/Cargo.toml`
+      # under a cargo project, and the root is where this standalone fuzz
+      # crate sits (the repository root is not itself a cargo package, so
+      # `--fuzz-dir` names the crate explicitly).
+      #
+      # One step per target: the job's step list then names the target that
+      # failed, which the job log cannot be relied on to show here.
+      - name: fuzz cargo_stream for two minutes
+        run: cargo +nightly fuzz run cargo_stream --fuzz-dir fuzz -- -max_total_time=120 -print_final_stats=1
+
+      - name: fuzz descriptor for two minutes
+        run: cargo +nightly fuzz run descriptor --fuzz-dir fuzz -- -max_total_time=120 -print_final_stats=1
+
+      - name: fuzz frames for two minutes
+        run: cargo +nightly fuzz run frames --fuzz-dir fuzz -- -max_total_time=120 -print_final_stats=1
+
+      - name: fuzz project_json for two minutes
+        run: cargo +nightly fuzz run project_json --fuzz-dir fuzz -- -max_total_time=120 -print_final_stats=1
+
+      - name: fuzz cli for two minutes
+        run: cargo +nightly fuzz run cli --fuzz-dir fuzz -- -max_total_time=120 -print_final_stats=1
+
+      - name: fuzz capabilities for two minutes
+        run: cargo +nightly fuzz run capabilities --fuzz-dir fuzz -- -max_total_time=120 -print_final_stats=1
+
+      - name: fuzz net_policy for two minutes
+        run: cargo +nightly fuzz run net_policy --fuzz-dir fuzz -- -max_total_time=120 -print_final_stats=1
+
+      - name: fuzz cache_key for two minutes
+        run: cargo +nightly fuzz run cache_key --fuzz-dir fuzz -- -max_total_time=120 -print_final_stats=1
+
+      - name: fuzz preflight for two minutes
+        run: cargo +nightly fuzz run preflight --fuzz-dir fuzz -- -max_total_time=120 -print_final_stats=1
+
+      - name: fuzz trust_record for two minutes
+        run: cargo +nightly fuzz run trust_record --fuzz-dir fuzz -- -max_total_time=120 -print_final_stats=1

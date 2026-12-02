@@ -1,0 +1,9 @@
+{
+  "schema": 1,
+  "profile": "dev",
+  "modutehts": "read,write",
+    "roots": [{"path": "cacead"}],
+    "quota_bytes": 65536,
+    k": {"endpoints": ["25}00
+  }
+}

@@ -47,7 +47,7 @@ if [ -z "$PREFIX" ]; then
 fi
 
 missing=0
-for tool in cc make tar mktemp; do
+for tool in cc ar make tar mktemp; do
     command -v "$tool" >/dev/null 2>&1 || { echo "[gap] missing host tool: $tool" >&2; missing=1; }
 done
 [ -f "$SOURCES/musl-1.2.5.tar.gz" ] || {
@@ -95,6 +95,17 @@ for f in lib/crt1.o lib/crti.o lib/crtn.o lib/libc.a include/stdio.h include/std
     fi
 done
 [ "$FAILED" -eq 0 ] || exit 1
+
+# Nix's gcc-16 asks for `-latomic_asneeded` on every link that does not pass
+# `-fno-link-libatomic`, and ships that library only as a shared object, so a
+# `-static` link cannot resolve it (`cannot find -latomic_asneeded`). An empty
+# archive in the sysroot's own lib directory — the one musl-gcc puts on the
+# link line — answers the flag; nothing is linked from it, and musl's libc
+# supplies the atomics a static program in this sysroot uses.
+if cc -dumpspecs 2>/dev/null | grep -q 'atomic_asneeded'; then
+    ar rc "$PREFIX/lib/libatomic_asneeded.a" >>"$LOGS/install.log" 2>&1 \
+        || { fail "sysroot shim" "cannot create libatomic_asneeded.a" "$LOGS/install.log"; exit 1; }
+fi
 
 # Check the sysroot by using it: musl-gcc carries the prefix in its specs, so a
 # static link and a run prove the crt objects, headers and libc fit together.

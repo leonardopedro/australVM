@@ -1,0 +1,11 @@
+{
+  "schema": 2,
+  "profile": "dev",
+  "module": {"name": "cap", "sources": ["CAp.aum"]},
+  "grants": [{"symbol": "uk_version"}, {"s+ymbol": "uz_verify"}],
+  "cule": {"name": "cap", "sources": ["CAp.aum"]},
+  "grants": [{"symbol": "uk_version"}, {"s+ymbol": "uz_verify"}],
+  ", "rights": "read"}],
+    : ["1°.0.0.0/8"], "timeout_ms": 5000}
+  }
+}

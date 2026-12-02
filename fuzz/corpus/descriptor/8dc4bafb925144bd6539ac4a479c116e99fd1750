@@ -1,0 +1,9 @@
+#x%; 
+   schema 1
+abi scalar 1
+symbol r_scalarksum
+target dem
+params Int64,Nat32
+returns Int64
+
+symbol  rg	

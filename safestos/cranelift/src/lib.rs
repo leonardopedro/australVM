@@ -2382,9 +2382,10 @@ mod compile_guard_tests {
     /// IR that is structurally parseable but semantically malformed: a call
     /// to `__slot_get` (or `__record_new`) with ZERO arguments. The codegen
     /// reads `args[0]` / `args[1]` unconditionally for these primitives, so
-    /// the empty arg list is an index-out-of-bounds panic — not a clean
-    /// `Err`. This is the genuine panic the guard must convert into a
-    /// fail-closed null + explanation.
+    /// before CPS05 the empty arg list was an index-out-of-bounds panic — not
+    /// a clean `Err`. `check_intrinsic_arity` now refuses this shape up front,
+    /// which is the better outcome; the IR is kept because it is still the
+    /// shortest malformed body that reaches the intrinsic lowering.
     fn zero_arg_slot_get_ir() -> Vec<u8> {
         let mut ir: Vec<u8> = Vec::new();
         ir.extend_from_slice(&0x43505332u32.to_le_bytes()); // magic v2
@@ -2408,12 +2409,18 @@ mod compile_guard_tests {
         ir
     }
 
-    /// REGRESSION (fails on pre-fix code): before the guard, compiling this
-    /// IR panicked and unwound across the extern "C" boundary (UB / process
-    /// abort in the OCaml host). Now it must surface as null + a last-error
-    /// explanation containing "panicked", never a crash.
+    /// REGRESSION (fails on pre-fix code): malformed IR must never escape as a
+    /// pointer, and the reason must reach the caller on the last-error channel.
+    ///
+    /// The layer that refuses it has moved: it used to be the panic guard
+    /// (`catch_unwind` around a codegen index-out-of-bounds), and since CPS05
+    /// it is `check_intrinsic_arity`, which names the offending intrinsic. The
+    /// contract asserted here is the outcome both layers owe the OCaml host —
+    /// null plus an explanation, never a crash — not which layer produced it;
+    /// pinning "panicked" here would fail the moment a malformed shape is
+    /// refused earlier, which is exactly what CPS05 did.
     #[test]
-    fn malformed_codegen_panic_fails_closed_not_unwind() {
+    fn malformed_intrinsic_arity_fails_closed_with_explanation() {
         cranelift_clear_error();
         let ir = zero_arg_slot_get_ir();
         let ptr = compile_to_function_named(ir.as_ptr(), ir.len(), std::ptr::null(), 0);
@@ -2426,8 +2433,28 @@ mod compile_guard_tests {
             .to_string_lossy()
             .to_string();
         assert!(
-            msg.contains("panicked"),
-            "last_error must explain the codegen panic, got: {msg}"
+            msg.contains("__slot_get needs at least 2"),
+            "last_error must name the malformed intrinsic, got: {msg}"
+        );
+    }
+
+    /// The panic guard itself: any panic raised inside the compile — the arity
+    /// check above now prevents this IR from causing one, but a future codegen
+    /// path can still raise — must leave a null result and carry its reason on
+    /// the last-error channel instead of unwinding across the `extern "C"`
+    /// boundary. Driven through `compile_guarded` directly so the guard keeps a
+    /// real panic to convert now that no known IR shape reaches one.
+    #[test]
+    fn compile_guard_converts_a_panic_into_a_null_with_its_reason() {
+        cranelift_clear_error();
+        let ptr = compile_guarded("unit-test", || panic!("boom from codegen"));
+        assert!(ptr.is_null(), "a panicking compile must fail closed");
+        let msg = unsafe { std::ffi::CStr::from_ptr(cranelift_last_error()) }
+            .to_string_lossy()
+            .to_string();
+        assert!(
+            msg.contains("unit-test: JIT panicked: boom from codegen"),
+            "the guard must record the panic and its entry point, got: {msg}"
         );
     }
 

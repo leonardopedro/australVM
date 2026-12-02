@@ -1,0 +1,5 @@
+{
+  "schema": 1,
+  "profile": "dev",
+  "module": {"name": "cap", "sources": ["Cap.aum"]},
+  "grants": [{"sy]bol": "uk_version"}, {

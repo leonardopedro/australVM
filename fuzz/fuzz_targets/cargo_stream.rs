@@ -4,11 +4,14 @@
 //! evidence; this target asks libFuzzer's coverage feedback to reach streams
 //! the generator does not think of. The assertions are the selector's contract:
 //! no panic, the same bytes answer the same way, and an accepted path is a
-//! shared-library filename that appears in the input. A crash is a finding and
-//! libFuzzer writes the input under `fuzz/corpus/cargo_stream/`.
+//! shared-library filename the matching artifact line actually offered. A crash
+//! is a finding and libFuzzer writes the input under `fuzz/corpus/cargo_stream/`.
 #![no_main]
 
+use std::path::Path;
+
 use libfuzzer_sys::fuzz_target;
+use serde_json::Value;
 use umbrella::cargo::{select_shared_artifact, Wanted};
 
 fn wanted() -> Wanted {
@@ -17,6 +20,36 @@ fn wanted() -> Wanted {
         package: "demo".to_string(),
         target: "demo".to_string(),
     }
+}
+
+/// The filenames the stream's artifact lines offered. The selector answers a
+/// path from this set, so the target checks against the decoded JSON rather
+/// than a substring of the raw text: a path with an escaped character is
+/// offered by a line that does not spell it literally.
+fn offered(stream: &str, wanted: &Wanted) -> Vec<String> {
+    stream
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line.trim()).ok())
+        .filter(|v| v["reason"] == "compiler-artifact")
+        .filter(|v| {
+            v["package_id"].as_str() == Some(wanted.package_id.as_str())
+                && v["target"]["name"].as_str() == Some(wanted.target.as_str())
+                && v["target"]["kind"]
+                    .as_array()
+                    .is_some_and(|kinds| kinds.iter().any(|k| k == "cdylib"))
+        })
+        .flat_map(|v| {
+            v["filenames"]
+                .as_array()
+                .map(|names| {
+                    names
+                        .iter()
+                        .filter_map(|name| name.as_str().map(str::to_string))
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default()
+        })
+        .collect()
 }
 
 fuzz_target!(|data: &[u8]| {
@@ -40,9 +73,10 @@ fuzz_target!(|data: &[u8]| {
             path.ends_with(".so") || path.ends_with(".dylib") || path.ends_with(".dll"),
             "selected {path:?}, which is not a shared library"
         );
+        let offered = offered(text, &wanted());
         assert!(
-            text.contains(path),
-            "selected {path:?}, which the stream never offered"
+            offered.iter().any(|name| Path::new(name) == Path::new(path)),
+            "selected {path:?}, which no matching artifact line offered (offered: {offered:?})"
         );
     }
 });

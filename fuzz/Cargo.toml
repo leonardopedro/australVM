@@ -16,7 +16,13 @@ cargo-fuzz = true
 # bridge, no sibling `../unfer` checkout.
 [dependencies]
 libfuzzer-sys = "0.4"
+serde_json = "1"
 umbrella = { path = "../umbrella", default-features = false }
+# The capability targets name the same parsers the project schema derives its
+# rights and network policy from, so the boundary under test is the production
+# one instead of a copy. `umbrella` already takes this crate; the path dep only
+# makes the types nameable here.
+austral_cranelift_bridge = { path = "../safestos/cranelift", default-features = false }
 
 [[bin]]
 name = "cargo_stream"
@@ -35,6 +41,55 @@ bench = false
 [[bin]]
 name = "frames"
 path = "fuzz_targets/frames.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "project_json"
+path = "fuzz_targets/project_json.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "cli"
+path = "fuzz_targets/cli.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "capabilities"
+path = "fuzz_targets/capabilities.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "net_policy"
+path = "fuzz_targets/net_policy.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "cache_key"
+path = "fuzz_targets/cache_key.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "preflight"
+path = "fuzz_targets/preflight.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "trust_record"
+path = "fuzz_targets/trust_record.rs"
 test = false
 doc = false
 bench = false
