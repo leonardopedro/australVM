@@ -29,6 +29,15 @@ if [[ ! -d $unfer_dir/unfer_consensus ]]; then
     exit 2
 fi
 
+# A cargo on PATH that cannot start (a shim whose toolchain is gone, measured
+# 2026-12-02: `error: command failed: 'cargo': No such file or directory (os
+# error 2)`) would otherwise read as "the matrix failed", which is a verdict
+# about the tests rather than about this shell.
+if ! cargo --version >/dev/null 2>&1; then
+    echo "distributed-recovery: cargo is not usable in this shell — the matrix cannot be built here" >&2
+    exit 2
+fi
+
 mkdir -p "$evidence_dir"
 tmp=$(mktemp)
 trap 'rm -f "$tmp"' EXIT
