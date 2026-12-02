@@ -26,8 +26,9 @@
 //! A build runs hermetically when the runner is hermetic *and* the caller
 //! named a [`HostToolchain`]: the sysroot and every tool-path directory are
 //! bound into the pivot root at their own paths, so `cc`/`make`/`as` from the
-//! host still run while `/usr`, `/bin`, `/etc` and the host `/tmp` are not in
-//! that root. The work tree is bound at [`HERMETIC_WORK_ROOT`] as well as at
+//! host still run while `/usr`, `/etc`, the host `/tmp` and all of `/bin` but
+//! the bound `/bin/sh` are not in that root. The work tree is bound at
+//! [`HERMETIC_WORK_ROOT`] as well as at
 //! its host path, and the child's `$out`/`$PWD`/dependency prefixes name the
 //! fixed root: a build environment that names the caller's `--work` would make
 //! the tree address depend on where the build ran. A host toolchain whose
