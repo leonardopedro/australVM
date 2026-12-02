@@ -15,9 +15,13 @@
 # and `support_digest`. The job runs the chain at *two* work roots: the first
 # must build (`cached: false`), the second must hydrate (`cached: true`) with
 # the same `stored_digest` and `tree_digest` — the path-independence claim, not
-# just that the chain exits 0 — and each `tree_digest`/`stored_digest` must
-# equal the value pinned from PLAN_avm_pkg.md §9.14's table, so output drift is
-# red rather than a new key. Each report also names the run's host/guest work
+# just that the chain exits 0. The pinned cells in PLAN_avm_pkg.md §9.14 are the
+# *reference host's* measurement and are not asserted here: a stage's
+# `stored_digest` is a manifest identity over a key that names this
+# environment's `AVM_HOSTCC`, and stages 1 and 4 embed host-built bytes, so the
+# report checker runs with `--non-reference-host` — every check the chain makes
+# on any machine, plus the digests it measured, printed and uploaded. Each
+# report also names the run's host/guest work
 # root pair and each stage's own `work_root`/`guest_work_root`; the extract
 # requires the guest half to be `/avm/work/stages/<name>` and the host half to
 # be that stage's directory under the root the step passed, so the uploaded
