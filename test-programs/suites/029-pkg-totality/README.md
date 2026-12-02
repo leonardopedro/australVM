@@ -7,7 +7,9 @@ admitted shape:
 - **rule 2**, structural descent: a direct self-call is admitted when, for
   every parameter position, the argument is that parameter or a `case`-bound
   field whose type is the parameter's type, and at least one position is a
-  strict subterm;
+  strict subterm. A two-argument worker can also tail-call on a strict
+  first subterm while updating its Int64 accumulator with builtin modular
+  addition or subtraction. The first parameter measures every recursive call;
 - **rule 1**, a counting loop: `while v < N` (or `v <= N`) whose body
   increments `v` by a positive literal without a branch, stores nothing, and
   ends by recomputing the guard. A literal `N` admits any positive step within

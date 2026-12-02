@@ -62,6 +62,14 @@ let check_decl ~(bound : string list) ~(is_known_type : string -> bool) (name : 
     | [] -> None
     | p :: rest ->
        (match p with
+        | Common.LiquidPragma (kind_name, src)
+          when LiquidFamily.is_index_pragma kind_name ->
+           (* L12.1's two pragmas carry an index declaration, not a formula:
+              `contract_kind_of_string` does not know them, and the family
+              checker is the one that reads their argument. *)
+           (match LiquidFamily.check_pragma kind_name src with
+            | Ok () -> go rest
+            | Error e -> fail (LiquidTypes.span_of_string src) e)
         | Common.LiquidPragma (kind_name, src) ->
            (match LiquidTypes.contract_kind_of_string kind_name with
             | None ->
@@ -116,8 +124,15 @@ let check_module ~(bound : string list) (m : typed_module) : string option =
        (match d with
         | TFunction (_, _, name, _, params, _, _, _, pragmas) ->
            (* WF1: *this* declaration's parameters, and `result`, and nothing
-               else (§2.2). Not seeded with the module's other parameters. *)
-           let here = "result" :: param_names params in
+               else (§2.2). Not seeded with the module's other parameters.
+               An `Liquid_Indexed` declaration also introduces its index name
+               (`Requires "xs : List[n]"`), which is the binder the pragma
+               declares — the family checker holds it to a natural index. *)
+           let here =
+             "result"
+             :: param_names params
+             @ LiquidFamily.index_names_of_pragmas pragmas
+           in
            (match
                 check_decl ~bound:here ~is_known_type (Identifier.ident_string name)
                   pragmas
@@ -331,9 +346,18 @@ let check (m : typed_module) : Compiler_plugin.verdict =
      off the same typed tree the checker saw. *)
   let descent_rejection = LiquidDescent.check m in
   LiquidDescent.dump_evidence m;
+  (* L12.1: the indexed-family fragment. It runs before the contract and
+     totality passes so a module that declared a family gets the family
+     diagnostic, and the evidence dump is written off the same typed tree the
+     checker saw. Inert for a module with no `Liquid_Family` pragma. *)
+  let family_rejection = LiquidFamily.check_module m in
+  LiquidFamily.dump_evidence m;
   match descent_rejection with
   | Some msg -> Compiler_plugin.VerdictReject msg
   | None ->
+  (match family_rejection with
+   | Some msg -> Compiler_plugin.VerdictReject msg
+   | None ->
   (* WF1's scope is per-declaration, exactly as `check_module` builds it below:
      `result` plus *this* function's own parameters. It used to be seeded with
      every parameter of every function in the module, which made the free-variable
@@ -395,4 +419,4 @@ let check (m : typed_module) : Compiler_plugin.verdict =
              verdicts
          with
          | Some v -> v
-         | None -> Compiler_plugin.VerdictOk)
+         | None -> Compiler_plugin.VerdictOk))

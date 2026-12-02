@@ -1,0 +1,140 @@
+#!/usr/bin/env python3
+"""Compare the source accumulator and its DeltaNet export, then run a long list on the CPS JIT."""
+import ctypes
+import os
+from pathlib import Path
+import resource
+import subprocess
+import sys
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+BRIDGE = ROOT / "libaustral_cranelift_bridge.so"
+SOURCE = ROOT / "examples/deltanet/Accumulator"
+STACK = 256 * 1024
+COUNT = 100_000
+CASES = [(10, 4, 3), (4, 10, 3), (-5, 2, -11), (0, 0, -(1 << 63)), (0, (1 << 63) - 1, 1)]
+PROBE = """
+    function addWords(a: Int64, b: Int64): Int64 is
+        return modularAdd(a, b);
+    end;
+    function probe(n: Int64, seed: Int64): Int64 is
+        var xs: Cells := Empty();
+        var i: Int64 := 0;
+        while i < n do
+            xs := More(head => i, tail => xs);
+            i := i + 1;
+        end while;
+        return consume(xs, seed);
+    end;
+"""
+
+
+def expected(heads, seed):
+    for head in heads:
+        seed = ctypes.c_int64(head - seed).value
+    return seed
+
+
+def run_native(cps, entry):
+    if resource.getrlimit(resource.RLIMIT_STACK)[0] != STACK:
+        raise SystemExit("child stack limit differs from the requested value")
+    bridge = ctypes.CDLL(str(BRIDGE))
+    compile_entry = bridge.compile_entry_i64
+    compile_entry.argtypes = [ctypes.c_char_p, ctypes.c_size_t, ctypes.c_char_p, ctypes.c_size_t, ctypes.c_uint32]
+    compile_entry.restype = ctypes.c_void_p
+    data = cps.read_bytes()
+    name = entry.encode()
+    arity = 3 if entry == "evaluate" else 2
+    ptr = compile_entry(data, len(data), name, len(name), arity)
+    if not ptr:
+        bridge.cranelift_last_error.restype = ctypes.c_char_p
+        raise SystemExit(f"JIT refused {entry}: {bridge.cranelift_last_error()!r}")
+    fn = ctypes.CFUNCTYPE(ctypes.c_int64, *([ctypes.c_int64] * arity))(ptr)
+    if entry == "probe":
+        # At each cut, the source builder reconstructs the remaining suffix
+        # [n-1, ..., 0]. The seed contains the already consumed heads.
+        seed = 19
+        want = expected(reversed(range(32)), seed)
+        for n in range(32, -1, -1):
+            got = fn(n, seed)
+            if got != want:
+                raise SystemExit(f"{entry}({n}, {seed}) returned {got}, expected {want}")
+            if n:
+                seed = expected([n - 1], seed)
+        if fn(COUNT, 19) != expected(reversed(range(COUNT)), 19):
+            raise SystemExit(f"long fold differs at {COUNT} cells")
+    elif entry == "addWords":
+        for a, b in [((1 << 63) - 1, 1), (-(1 << 63), -1), (12, -9)]:
+            want = ctypes.c_int64(a + b).value
+            if fn(a, b) != want:
+                raise SystemExit(f"JIT modularAdd({a}, {b}) differs from {want}")
+    else:
+        for x, y, seed in CASES:
+            got = fn(x, y, seed)
+            want = expected([x, y], seed)
+            if got != want:
+                raise SystemExit(f"{entry}({x}, {y}, {seed}) returned {got}, expected {want}")
+
+
+def cap_stack():
+    resource.setrlimit(resource.RLIMIT_STACK, (STACK, STACK))
+
+
+def check(work):
+    logos = os.getenv("UNFER_LOGOS_BIN", str(ROOT.parent / "unfer/target/debug/logos"))
+    reflect = os.getenv("DELTANET_REFLECT_BIN", str(ROOT / "_build/default/bin/deltanet_reflect_add.exe"))
+    env = dict(os.environ, LD_LIBRARY_PATH=os.pathsep.join(filter(None, [str(ROOT), os.getenv("LD_LIBRARY_PATH")])))
+    def run(*cmd):
+        return subprocess.check_output(cmd, cwd=work, env=env, text=True)
+
+    def compile_cps(stem):
+        path = work / (stem + ".cps")
+        run(os.getenv("AUSTRAL_BIN", str(ROOT / "austral")), "compile", f"{stem}.aui,{stem}.aum",
+            "--pkg-totality=true", "--target-type=tc", "--use-cps-jit", "--emit-cps-only", f"--emit-cps={path}")
+        return path
+
+    def execute(cps, entry):
+        subprocess.run([sys.executable, __file__, "--native", cps, entry], env=env,
+                       check=True, timeout=30, preexec_fn=cap_stack)
+
+    lowered = run(reflect, "fold", SOURCE.with_suffix(".aui"), SOURCE.with_suffix(".aum"), "evaluate")
+    for suffix, options in [(".aui", ["--interface"]), (".aum", [])]:
+        (work / ("Extracted" + suffix)).write_text(run(logos, "extract-word", *options, lowered))
+    execute(compile_cps("Extracted"), "evaluate")
+
+    # Compile the original worker once together with a source-level builder.
+    # All union allocation and field layout go through the normal compiler.
+    (work / "Accumulator.aui").write_bytes(SOURCE.with_suffix(".aui").read_bytes())
+    body = SOURCE.with_suffix(".aum").read_text().rstrip()
+    if not body.endswith("end module body."):
+        raise SystemExit("could not append runtime-list probe")
+    (work / "Accumulator.aum").write_text(body.removesuffix("end module body.") + PROBE + "end module body.")
+    source_cps = compile_cps("Accumulator")
+    dump = run(ROOT / "safestos/cranelift/target/release/clif_dump", source_cps)
+    ops = []
+    for line in dump.splitlines():
+        fields = line.split()
+        if fields[:1] == ["inst"]:
+            ops.append(fields[1])
+        elif fields[:2] == ["func", "consume"]:
+            break
+        elif fields[:1] == ["func"]:
+            ops.clear()
+    else:
+        raise SystemExit("missing consume function in CLIF dump")
+    if "isub" not in ops or "jump" not in ops or any(op.startswith("call") for op in ops):
+        raise SystemExit(f"expected subtraction and a jump in the call-free worker: {ops}")
+    execute(source_cps, "evaluate")
+    execute(source_cps, "probe")
+    execute(source_cps, "addWords")
+    print(f"Accumulator and extracted Austral agree on {len(CASES)} vectors. "
+          f"The JIT worker traversed {COUNT} cells with a {STACK // 1024} KiB stack limit.")
+
+
+if __name__ == "__main__":
+    if len(sys.argv) == 4 and sys.argv[1] == "--native":
+        run_native(Path(sys.argv[2]), sys.argv[3])
+    else:
+        with tempfile.TemporaryDirectory() as work:
+            check(Path(work))

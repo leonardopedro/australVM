@@ -156,6 +156,17 @@ and parse_unary_term (st : state) : LiquidTypes.term =
     let t = parse_unary_term st in
     LiquidTypes.TNeg (t, { LiquidTypes.start = start; stop = st.pos })
   end
+  else if eat st "(" then begin
+    (* Grouping. The grammar is inside `parse_term`'s precedence levels, so a
+       parenthesized term is a primary: `(2 + 3)` is the right operand of a
+       `+` exactly as a literal would be. Without this production the plan's
+       `n + (2 + 3)` had no spelling at all, which made a ground subexpression
+       expressible only in the associativity the parser happened to choose. *)
+    let t = parse_term st in
+    skip_ws st;
+    if not (eat st ")") then err_at st start st.pos "expected `)`";
+    t
+  end
   else if eat st "if" then begin
     let c = parse_term st in
     skip_ws st; expect st "then" (LiquidTypes.span_of_term c).LiquidTypes.start;
@@ -442,6 +453,20 @@ let parse_formula ?(is_known_type = fun _ -> false) (src : string)
   if not (at_end st) then
     err_at st st.pos (len st) "unexpected trailing input after the formula";
   f
+
+(** Parse a bare term, consuming the whole string. L12.2's explicit equality
+    pragmas take terms rather than formulas, and this is the same parser the
+    formulas use — there is no second syntax for the same first-order
+    indices. *)
+let parse_term_source (src : string) : LiquidTypes.term =
+  let st = { src; pos = 0; is_known_type = (fun _ -> false) } in
+  skip_ws st;
+  if at_end st then err_at st 0 0 "empty term: expected an index term";
+  let t = parse_term st in
+  skip_ws st;
+  if not (at_end st) then
+    err_at st st.pos (len st) "unexpected trailing input after the term";
+  t
 
 (** Parse the contract of a pragma kind. Marker kinds ([KMeasure], [KFold],
     [KDescent]) carry no formula and so reject any non-empty contract string. *)

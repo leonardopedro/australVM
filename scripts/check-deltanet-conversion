@@ -1,0 +1,247 @@
+#!/usr/bin/env python3
+"""L13.1: replay one admitted graph-assisted arithmetic conversion.
+
+The subject is a real Austral contract — `n <= 1024 && n + (2 + 3) == n + 5`
+on one `Int64` parameter. `deltanet_reflect_conversion` compiles the module,
+resolves the pragma's binders with LiquidIndex's own identities and decides the
+pair with the local index checker. The same reflected pair is then handed to
+the Logos reducer (`logos iso`, the existing public comparison path) and to the
+MM0 Peano theory (`logos mm0 ask`), and this script replays the written artifact
+with `mm0-rs compile` + `mm0-c` rather than trusting a verdict.
+
+The `1024` cap is not decoration. The reducer's `+` is `Add64` (modular) while
+the MM0 theory's `+` is Peano addition; on `n <= 1024` with these constants the
+two agree, so the reflection's `max` line is the embedding premise. A change of
+binder, literal, width, arithmetic profile or cap is a refusal, and a bare
+digest is never accepted in place of a checked witness.
+"""
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+UNFER = ROOT.parent / "unfer"
+REFLECT = ROOT / "_build/default/bin/deltanet_reflect_conversion.exe"
+
+POSITIVE = ("n: Int64", "n <= 1024 && n + (2 + 3) == n + 5")
+ATOMS = {0, 1, 5}  # the two operands and the literal both sides contract to
+
+
+class Failure(Exception):
+    pass
+
+
+def run(command, **kwargs):
+    # mm0-c writes the binary proof's diagnostics; decoding them leniently keeps
+    # a rejection reportable instead of turning it into a traceback.
+    return subprocess.run(command, text=True, errors="replace",
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, **kwargs)
+
+
+def tool(name, env, default=None):
+    value = os.environ.get(env)
+    if value:
+        return value
+    if default and Path(default).is_file():
+        return str(default)
+    found = shutil.which(name)
+    if found:
+        return found
+    raise Failure(f"{name} is not on PATH (set {env} to override)")
+
+
+def write_module(where, name, params, contract):
+    stem = where / name
+    stem.with_suffix(".aui").write_text(
+        f"module {name} is\n    function f({params}): Int64;\nend module.\n")
+    stem.with_suffix(".aum").write_text(
+        f"module body {name} is\n"
+        f'    pragma Liquid_Requires(Contract => "{contract}");\n'
+        f"    function f({params}): Int64 is\n        return 0;\n    end;\n"
+        "end module body.\n")
+    return stem
+
+
+def view(stem, *, max_steps=None):
+    command = [str(REFLECT), "view"]
+    if max_steps is not None:
+        command += ["--max-steps", str(max_steps)]
+    command += [str(stem.with_suffix(".aui")), str(stem.with_suffix(".aum")), "f"]
+    env = dict(os.environ, LD_LIBRARY_PATH=os.pathsep.join(
+        p for p in (str(ROOT), os.environ.get("LD_LIBRARY_PATH", "")) if p))
+    result = subprocess.run(command, text=True, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, env=env)
+    fields = {}
+    for line in result.stdout.splitlines():
+        parts = line.split("\t")
+        if parts and parts[0] not in fields:
+            fields[parts[0]] = parts[1:]
+    return result.returncode, fields, result.stderr.strip()
+
+
+def expect(condition, message):
+    if not condition:
+        raise Failure(message)
+
+
+def witness_ok(witness):
+    """A witness is a bijective mapping of the endpoints that is *actually*
+    present. A digest says two graphs hash alike; it does not say which nodes
+    were matched, so it is not accepted here."""
+    if not isinstance(witness, list) or not witness:
+        return False
+    left, right = set(), set()
+    for pair in witness:
+        if not (isinstance(pair, list) and len(pair) == 2):
+            return False
+        a, b = pair
+        if type(a) is not int or type(b) is not int:
+            return False
+        if a in left or b in right:
+            return False
+        left.add(a)
+        right.add(b)
+    return ATOMS <= left
+
+
+def iso(logos, lhs, rhs, *, equivalent):
+    result = run([logos, "iso", lhs, rhs, "--json"])
+    try:
+        data = json.loads(result.stdout)
+    except json.JSONDecodeError as exc:
+        raise Failure(f"logos iso printed no JSON: {exc}\n{result.stdout}{result.stderr}")
+    expect(data.get("equivalent") is equivalent,
+           f"logos iso expected equivalent={equivalent}, got {data}")
+    if equivalent:
+        expect(result.returncode == 0, f"logos iso exited {result.returncode} on an equivalence")
+        expect(witness_ok(data.get("witness")), f"witness does not cover {sorted(ATOMS)}: {data}")
+        expect(data.get("sym_expr_a") == data.get("sym_expr_b"),
+               f"normal forms differ: {data}")
+    else:
+        expect(result.returncode == 2, f"logos iso exited {result.returncode} on a difference")
+    return data
+
+
+def replay_mm0(logos, lhs, rhs, out):
+    result = run([logos, "mm0", "ask", f"{lhs} = {rhs}", "--out", str(out), "--json"])
+    expect(result.returncode == 0, f"logos mm0 ask failed:\n{result.stdout}{result.stderr}")
+    data = json.loads(result.stdout)
+    expect(data.get("verdict") in ("proved", "true"), f"unexpected verdict: {data}")
+    theorem = data.get("theorem")
+    expect(theorem and theorem.startswith("theorem "),
+           f"the export carries no statement: {data}")
+    stem = out / data["name"]
+    mm0, mm1 = stem.with_suffix(".mm0"), stem.with_suffix(".mm1")
+    expect(mm0.is_file() and mm1.is_file(), "the export wrote no .mm0/.mm1 pair")
+    expect(theorem in mm0.read_text(), "the held statement is not the exported theorem")
+    # The reflection's two `+` nodes on the left and its one on the right.
+    goal = data.get("goal", "")
+    expect(goal.count("tprim_add") == 3,
+           f"the held goal does not name the reflected pair: {goal}")
+    expect("(ts (ts (ts (ts (ts tz)))))" in goal,
+           f"the held goal does not name the contracted constant: {goal}")
+
+    mmb = out / "replayed.mmb"
+    compiled = run([tool("mm0-rs", "MM0_RS"), "compile", str(mm1), str(mmb)])
+    expect(compiled.returncode == 0, f"mm0-rs rejected the replay:\n{compiled.stdout}{compiled.stderr}")
+    checked = run([tool("mm0-c", "MM0_C"), str(mmb)], input=mm0.read_text())
+    expect(checked.returncode == 0, f"mm0-c rejected the replay:\n{checked.stdout}{checked.stderr}")
+
+    # Keep the proof and change the statement it must prove.
+    drifted = out / "drifted.mm0"
+    lines = []
+    for line in mm0.read_text().splitlines():
+        if line.startswith("theorem "):
+            before = "(ts (ts (ts (ts (ts tz)))))"
+            expect(before in line, f"the five-successor literal is not in the held statement: {line}")
+            line = line.replace(before, "(ts (ts (ts (ts (ts (ts tz))))))", 1)
+        lines.append(line)
+    drifted.write_text("\n".join(lines) + "\n")
+    refuse = run([tool("mm0-c", "MM0_C"), str(mmb)], input=drifted.read_text())
+    expect(refuse.returncode != 0, "mm0-c accepted a proof of a changed statement")
+
+
+def check(toolchain):
+    logos, reflect_ready = toolchain
+    expect(reflect_ready, f"build the reflector: {REFLECT}")
+    with tempfile.TemporaryDirectory() as work:
+        where = Path(work)
+
+        # ── the positive fixture ────────────────────────────────────────────
+        stem = write_module(where, "Conv", *POSITIVE)
+        code, fields, stderr = view(stem)
+        expect(code == 0, f"the positive fixture was refused ({code}): {stderr}")
+        expect(fields.get("binder") == ["0", "n", "1024"],
+               f"binder reflection changed: {fields.get('binder')}")
+        expect(fields.get("profile") == ["natural-add"], f"profile: {fields.get('profile')}")
+        expect(fields.get("verdict") == ["convertible"], f"verdict: {fields.get('verdict')}")
+        expect(fields.get("max") == ["1029", "1029"],
+               f"the Int64 embedding premise moved: {fields.get('max')}")
+        lhs, rhs = fields["lhs"][1], fields["rhs"][1]
+        expect(lhs == "(n + (2 + 3))" and rhs == "(n + 5)",
+               f"the reflected Logos spelling changed: {lhs!r} vs {rhs!r}")
+        expect(fields["lhs"][0] == "(+ v0 (+ 2 3))" and fields["rhs"][0] == "(+ v0 5)",
+               "the typed terms are not the resolved binder pair")
+
+        # The reducer and the local index checker must agree on the pair...
+        data = iso(logos, lhs, rhs, equivalent=True)
+        expect(data["sym_expr_a"] == "(Add64 n 5)", f"normal form: {data['sym_expr_a']}")
+        # ...and a bare digest is not evidence: the witness is what licenses it.
+        expect(not witness_ok(None), "a missing witness was accepted")
+        tampered = [[0, 0], [1, 1], [5, 1]]
+        expect(not witness_ok(tampered), "a non-injective witness was accepted")
+
+        replay_mm0(logos, lhs, rhs, where / "mm0")
+
+        # ── drift controls ─────────────────────────────────────────────────
+        binder = write_module(where, "Binder", "n: Int64, m: Int64",
+                              "n <= 1024 && n + (2 + 3) == m + 5")
+        code, fields, _ = view(binder)
+        expect(code == 4 and fields["verdict"][0].startswith("different"),
+               f"a changed binder was not refused: {code} {fields.get('verdict')}")
+        iso(logos, fields["lhs"][1], fields["rhs"][1], equivalent=False)
+
+        literal = write_module(where, "Literal", "n: Int64",
+                               "n <= 1024 && n + (2 + 4) == n + 5")
+        code, fields, _ = view(literal)
+        expect(code == 4 and fields["verdict"][0].startswith("different"),
+               f"a changed literal was not refused: {code} {fields.get('verdict')}")
+        iso(logos, fields["lhs"][1], fields["rhs"][1], equivalent=False)
+
+        profile = write_module(where, "Profile", "n: Int64",
+                               "n <= 1024 && n + (2 + 3) == (n + 5) - 1")
+        code, _, stderr = view(profile)
+        expect(code == 3 and "natural-addition profile" in stderr,
+               f"the arithmetic profile was not refused: {code} {stderr}")
+
+        cap = write_module(where, "Cap", "n: Int64",
+                           "n <= 2048 && n + (2 + 3) == n + 5")
+        code, _, stderr = view(cap)
+        expect(code == 3 and "cap 1024" in stderr,
+               f"a bound above the profile cap was not refused: {code} {stderr}")
+
+        width = write_module(where, "Width", "n: Nat64",
+                             "n <= 1024 && n + (2 + 3) == n + 5")
+        code, _, stderr = view(width)
+        expect(code == 3 and "not an Int64 parameter" in stderr,
+               f"a changed width was not refused: {code} {stderr}")
+
+        # Exhaustion is unknown, not a pass and not a verdict of difference.
+        code, fields, _ = view(stem, max_steps=2)
+        expect(code == 5 and fields["verdict"][0].startswith("unknown: budget exhausted"),
+               f"budget exhaustion was not unknown: {code} {fields.get('verdict')}")
+
+    print("L13.1: the typed reflection, the Logos witness and the MM0 replay agree on n + (2 + 3) = n + 5.")
+    print("Binder, literal, profile, cap and width drifts refused; exhaustion stayed unknown; a bare digest was not evidence.")
+
+
+if __name__ == "__main__":
+    try:
+        logos = tool("logos", "UNFER_LOGOS_BIN", UNFER / "target/debug/logos")
+        check((logos, REFLECT.is_file()))
+    except Failure as exc:
+        print(f"[FAIL] {exc}")
+        raise SystemExit(1)

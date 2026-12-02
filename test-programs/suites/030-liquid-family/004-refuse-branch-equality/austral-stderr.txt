@@ -1,0 +1,12 @@
+{
+  "module": "Test",
+  "kind": "Type Error",
+  "text": [
+    {
+      "type": "text",
+      "content": "L12.1: `leak`'s return needs the index equality `v0 = 0`, which is only justified inside the `Nil` branch of `leak`; a branch equality does not survive its `case`, so this check is outside its scope"
+    }
+  ],
+  "span": null,
+  "context": null
+}

@@ -1,0 +1,12 @@
+{
+  "module": "Test",
+  "kind": "Type Error",
+  "text": [
+    {
+      "type": "text",
+      "content": "L12.1: `length` declares element type `Int32`, but the `Cons` constructor's `head` slot is `Int64`; wrong element width for this family"
+    }
+  ],
+  "span": null,
+  "context": null
+}

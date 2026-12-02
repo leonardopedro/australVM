@@ -1,0 +1,5 @@
+The compiler accepts the checked family: `length`'s two arms tie the index to
+the constructors (`0`, `1 + length(tail)`), `map`'s `Cons` arm is checked
+against the branch-local successor index, and `copy` preserves the parameter's
+index through its call to `id`. A by-value recursive union has no C
+representation, so the fixture stops at codegen instead of running it.

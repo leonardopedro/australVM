@@ -31,4 +31,4 @@
  (flags :standard -w -39-50)
  (modules LiquidTypes LiquidParse LiquidConstraints LiquidInfer LiquidWhy3
           TotalityCheck LiquidIndexClosure LiquidIndex LiquidSplitPilot LiquidCheck
-          LiquidMeasure LiquidSubset LiquidDescent))
+          LiquidMeasure LiquidSubset LiquidDescent LiquidFamily))

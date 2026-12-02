@@ -25,8 +25,7 @@
    2. No recursion *within the module*, with one exception: a function's
       direct self-call is admitted when it is *structurally descending*
       (see the rule 2 section below). Mutual recursion, a method
-      self-call, and every self-call that grows or keeps an argument are
-      rejected by cycle detection over the intra-module call graph.
+      self-call, and calls without evidence of descent are rejected.
       Cross-module recursion is impossible (Austral's module import graph
       is acyclic, so a function can only call functions in
       already-compiled modules or in its own module), which makes
@@ -519,8 +518,7 @@ let rec stmt_edges (module_name: module_name) (s: tstmt): node list =
 
 (* ── rule 2: structural descent ───────────────────────────────────────
 
-   A direct self-call is admitted only when it is structurally
-   descending: for every parameter position k, the argument at k is
+   Under the componentwise rule, for every parameter position k the argument is
    either that parameter itself or a case-bound field of it, and at least
    one position is a strict subterm. A value is a finite tree, so such a
    call hands the next invocation a strictly smaller tuple in the
@@ -532,13 +530,15 @@ let rec stmt_edges (module_name: module_name) (s: tstmt): node list =
      whose type is *equal* to the parameter's type at that position — the
      inductive occurrence — bound to an immutable slot, so a later
      assignment cannot make the value bigger again;
-   * every other expression (a call result, a constructor, a field of a
-     record, a cast) is not a subterm, so a self-call that passes one is
-     rejected even if it might descend.
+   * integer identity casts preserve provenance. A constructor, a method
+     result or a width-changing cast supplies no evidence of descent.
 
    A parameter that is passed unchanged is only `≤`; a call whose
-   arguments are all `≤` and none `<` is rejected, and so is a call that
-   passes a subterm at one position while growing another. Instance
+   arguments are all `≤` and none `<` is rejected. A two-parameter worker
+   can also tail-call on a strict first subterm with a modular Int64 update
+   to its accumulator. Every call in such a worker decreases the first
+   measure: an integer parameter has no recursive fields, so a call using
+   the componentwise rule must decrease the first position too. Instance
    methods are not admitted: their dispatch slot is implicit, so the
    position of the argument vector is not the parameter vector. *)
 
@@ -582,9 +582,12 @@ let param_index (ctx: descent_ctx) (name: identifier): int option =
    `TParamVar`; a local/temporary is whatever its nearest binding said
    (`None` after a shadowing declaration, so a fact never leaks past a
    name that now means something else). *)
-let expr_origin (ctx: descent_ctx) (env: descent_env) (e: texpr)
+let rec expr_origin (ctx: descent_ctx) (env: descent_env) (e: texpr)
   : (int * descent_origin) option =
   match e with
+  | TCast (inner, (Type.Integer _ as ty)) when same_type (TastUtil.get_type inner) ty ->
+     (* Call typing can coerce an unchanged integer argument to its own type. *)
+     expr_origin ctx env inner
   | TParamVar (name, _) ->
      (match param_index ctx name with
       | Some i -> Some (i, OriginParam)
@@ -625,7 +628,7 @@ let descent_failure (ctx: descent_ctx) (detail: string): 'a =
   violation ctx.dc_module "rule 2"
     ("recursive call to `" ^ ctx.dc_name ^ "` is not structurally descending: "
      ^ detail
-     ^ " — a self-call is admitted only when every argument is the parameter at its position or a case-bound subterm of it, and at least one is a strict subterm")
+     ^ " — expected componentwise descent, or a tail call on a strict first subterm with an Int64 modular accumulator")
 
 (* Rule 2 over one function body: walk every expression, reject any
    construct the walkers did not learn about above, and check each direct
@@ -633,6 +636,23 @@ let descent_failure (ctx: descent_ctx) (detail: string): 'a =
    unprovable targets, so those arms are unreachable here and kept only to
    make the match total. *)
 let check_self_recursion (ctx: descent_ctx) (body: tstmt): unit =
+  (* For this two-argument worker the first parameter is a fixed measure.
+     The accumulator can change at a direct tail call on its strict subterm.
+     The regular expression walk below still checks calls inside the update. *)
+  let word = Type.Integer (Type.Signed, Type.Width64) in
+  let rec word_update = function
+    | TCast (inner, ty) when ty = word && TastUtil.get_type inner = word -> word_update inner
+    | TMethodCall (_, q, _, [_; _], ty, _) when ty = word ->
+       equal_module_name (source_module_name q) BuiltIn.pervasive_module_name &&
+       List.mem (ident_string (original_name q)) ["modularAdd"; "modularSubtract"]
+    | _ -> false
+  in
+  let descends_with_accumulator env rest update =
+    match ctx.dc_params with
+    | [(_, _, Type.NamedType _); (_, _, ty)] when ty = word ->
+       expr_origin ctx env rest = Some (0, OriginSubterm) && word_update update
+    | _ -> false
+  in
   let rec expr (env: descent_env) (e: texpr): unit =
     match e with
     | TNilConstant
@@ -758,6 +778,11 @@ let check_self_recursion (ctx: descent_ctx) (body: tstmt): unit =
     | TAssignTmp (name, e) ->
        expr env e;
        (ident_string name, expr_origin ctx env e) :: env
+    | TReturn (_, TFuncall (id, _, [rest; update], _, _))
+      when id = ctx.dc_self && descends_with_accumulator env rest update ->
+       expr env rest;
+       expr env update;
+       env
     | TDiscarding (_, e)
     | TReturn (_, e) ->
        expr env e;
@@ -848,7 +873,7 @@ let check_acyclic
       let names = String.concat " -> " (List.map (node_name defs) cycle_path) in
       violation module_name "rule 2"
         ("recursive call cycle: " ^ names
-         ^ " — mutual recursion is rejected in package modules, and a direct self-call is admitted only when it is structurally descending (every argument is its own parameter or a case-bound subterm of it, at least one strictly smaller)")
+         ^ " — mutual recursion is rejected in package modules; direct self-calls require structural descent")
     end
     else if Hashtbl.mem visited n then
       ()

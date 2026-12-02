@@ -370,6 +370,12 @@ DEFAULT_SUITES: tuple[str, ...] = (
     # recursive union has no C representation), and the two refusals that
     # keep the rule strict (the original argument, and a mutual cycle).
     "029-pkg-totality",
+    # 030-liquid-family: L12.1's explicit index sorts — one accepted
+    # length-preserving `map`/`copy` pair (compile-only: a by-value recursive
+    # union has no C representation) and three refusals (wrong element width,
+    # a branch binder at declaration level, a branch equality used after its
+    # `case`).
+    "030-liquid-family",
 )
 
 

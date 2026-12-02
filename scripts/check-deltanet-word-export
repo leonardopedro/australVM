@@ -5,28 +5,48 @@ set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 logos=${UNFER_LOGOS_BIN:-"$root/../unfer/target/debug/logos"}
 austral=${AUSTRAL_BIN:-"$root/austral"}
+reflect=${DELTANET_REFLECT_BIN:-"$root/_build/default/bin/deltanet_reflect_add.exe"}
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 cd "$work"
 export LD_LIBRARY_PATH="$root${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 
-source_text='module body Probe is
-    function step(h: Int64, a: Int64): Int64 is return (h - a); end;
-    function main(s: Int64): Int64 is
-        return fold(step, s, Tag101(10, Tag101(4, Tag100)));
+cat > Difference.aui <<'AUI'
+module Difference is
+    function evaluate(a: Int64, b: Int64, s: Int64): Int64;
+end module.
+AUI
+cat > Difference.aum <<'AUM'
+module body Difference is
+    union Cells: Free is
+        case Empty;
+        case More is head: Int64; tail: Cells;
     end;
-end module body.'
+    function difference(xs: Cells, s: Int64): Int64 is
+        case xs of
+            when Empty do return s;
+            when More(head: Int64, tail: Cells) do
+                return modularSubtract(head, difference(tail, s));
+        end case;
+    end;
+    function evaluate(a: Int64, b: Int64, s: Int64): Int64 is
+        return difference(More(head => a, tail => More(head => b, tail => Empty())), s);
+    end;
+end module body.
+AUM
+source_text=$("$reflect" fold Difference.aui Difference.aum evaluate)
 
 "$logos" extract-word --interface "$source_text" > Extracted.aui
 "$logos" extract-word "$source_text" > Extracted.aum
+"$logos" iso "$source_text" "$(cat Extracted.aum)" > /dev/null
 "$austral" compile Extracted.aui,Extracted.aum --target-type=tc --pkg-totality=true
 cat > Driver.aum <<'AUM'
 import Extracted (evaluate);
 module body Driver is
     function main(): ExitCode is
-        printLn(evaluate(3));
-        printLn(evaluate(-10));
-        printLn(evaluate(9223372036854775807));
+        printLn(evaluate(10, 4, 3));
+        printLn(evaluate(10, 4, -10));
+        printLn(evaluate(10, 4, 9223372036854775807));
         return ExitSuccess();
     end;
 end module body.

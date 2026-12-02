@@ -298,6 +298,79 @@ the resolved binder. Preserve existing source diagnostics and byte erasure
 when evidence annotations are added. Where indices affect runtime layout,
 check the representation bridge separately.
 
+**Landed (L12.1, 2026-12-02).** One immutable positive family is declared and
+checked end to end. Two pragmas carry the declaration, both read from the
+typed tree: `pragma Liquid_Family(Index => "<element> <index>")` on the
+measure (`Int64 Nat` here — `Nat` is the only index sort this fragment reads),
+and `pragma Liquid_Indexed(Index => "<parameter> <index-name>")` on a function
+whose result keeps that parameter's index. `lib/liquid/LiquidFamily.ml`
+recognises the family from the constructors, reads the measure, and checks
+every marked function; `LiquidCheck.check` runs it after L11e and before the
+contract and totality passes, and `check_decl` validates each pragma's
+argument by span. WF1's per-declaration scope gains the declared index name,
+so `Requires "xs : List[n]"` is not "not a parameter".
+
+The declarations the checker accepts are structural: exactly one constructor
+with no recursive field and one with one element slot of the declared
+primitive width plus one slot of the family's own type; the measure must be a
+`case` on its parameter returning `0` on the base arm and `1 + measure(tail)`
+on the step arm (`let one: Int64 := 1;` on the arm's spine is read as the
+literal). That is what ties the type-level length to the constructors rather
+than to a naming convention. Nothing here is a second reducer: annotations are
+parsed by `LiquidParse` and elaborated by `LiquidIndex.contract_term`, and
+every obligation is decided by the existing `LiquidIndex.convert`. The family
+table is the closed builtin list with this module's declared family added
+(`family_of_ty ?families`), so an undeclared family name is still an error.
+
+The walk follows the tree typing builds: the `case` scrutinee is resolved
+through the `TLetTmp` aliases, the step arm binds the constructor's own
+recursive binder to a fresh index `m`, a self-call must pass that binder (a
+rebound or rebuilt argument is refused), and each `return` is compared with
+the declared index. Branch facts (`n = 0` in the base arm, `n = 1 + m` in the
+step arm) live only inside the arm; a later check that would need one is
+refused as outside its scope, naming the branch.
+
+Evidence is written when `AUSTRAL_LIQUID_FAMILY_EVIDENCE=<path>` is set: the
+family, its two constructors with their indices, both measured arms, and one
+line per indexed declaration with the numbers of checked returns, self-calls
+and indexed calls. Those are measurements of the checker, not a proof.
+
+Measured: `test/LiquidFamilyTest.ml` (9 cases) admits the length-preserving
+`map` and the call-site `copy` through a non-recursive `id`, writes the
+evidence above, refuses a wrong element width (`Int32` family, `Int64` slot),
+a wrong index arity (`List[n, n]`), a branch binder at declaration level
+(`result : List[tail]`), a branch equality used after its `case` (the `Nil`
+fact on a trailing return), a non-preserving return (`tail => xs`) and a
+measure that does not read the constructors, and pins the preserved
+`push_var: var with the name xs already exists` diagnostic for a source-level
+shadowing attempt. `test-programs/suites/030-liquid-family` carries the four
+fixtures (one accepted compile-only case plus the three refusals).
+
+Erasure: the accepted module compiled with and without every pragma emits
+identical CPS bytes (asserted, and the capture must be non-empty). Both runs
+stop at the same C limit — a by-value recursive union has no C representation
+— which is why the fixture is `--target-type=c --no-entrypoint` and
+compile-only, and why the card's "where indices affect runtime layout" half
+stays with the representation bridge instead of this check.
+
+Commands: `nix develop "git+file://$PWD#ocaml" -c dune build lib/ bin/ test/`,
+`LD_LIBRARY_PATH=$PWD ./_build/default/test/LiquidFamilyTest.exe`,
+`python3 test-programs/runner.py 030-liquid-family`, and a forced
+`dune runtest --force` (measured 2026-12-02: `365 tests` across `35 suites`, all
+`OK` — the previous record of 356/34 predates this suite).
+
+Trust boundary: the family's shape, the measure's two arms and each
+function's preservation are read syntactically; there is no prover, and an
+unknown index is a refusal rather than an acceptance. Termination is L11e's,
+not this card's. Two limitations are measured rather than papered over: a
+contracted function that calls a *recursive* marked function is still rejected
+by L3's T1 (the carve-out removes only the marked function's own self edge),
+so the external call site is exercised through the non-recursive `id`; and
+shadowing a family binder is refused by the front end's scope rule before this
+check sees a tree, so the checker's binder-id resolution is a defence on a
+tree source cannot currently produce. Dependent application, explicit
+equality and transport are L12.2.
+
 ### L12.2 — Add explicit equality and dependent application
 
 **Depends on L12.1.** Start with a small explicit core over inherited sorted
@@ -348,19 +421,22 @@ is `logos iso '(3 <= 3)' false`. These defects precede proof search.
 [net encoding](../../unfer/logos/src/deltanet/unf.rs),
 [subset parser](../../unfer/logos/src/austral_codegen/parser.rs).
 
-The iteration boundary can also be measured. The emitter prints
-`fold(step, seed, list)`, while the subset parser builds three applications
-of a free variable. With `Tag100()` (Nil), seed 3 and an unknown step,
-`logos iso` prints `(((fold step) 3) Tag100)` and finds no witness for 3.
-Even direct CoreIR lowering puts the list on auxiliary port 3, while the
+Before the repair, the emitter printed `fold(step, seed, list)` and the
+subset parser built three applications of a free variable. With `Tag100()`
+(Nil), seed 3 and an unknown step, `logos iso` printed `(((fold step) 3) Tag100)` and found no witness for 3.
+The generic CoreIR lowering puts the list on auxiliary port 3, while the
 reducer's Nil/Cons clauses expect a principal interaction. On the Austral
 side, package totality already admits a structurally decreasing list sum.
-Its recursive union fixture is compile-only. Tail-call analysis addresses
-stack use. Termination requires a decreasing measure, and accumulator
+Its recursive union fixture is compile-only. The C renderer knows
+`CReturnTail`, but the tail-analysis integration hook returns its input
+declarations and no producer of that return node appeared in the compiler
+search. Backend tail-call elimination needs a generated-code or stack-use
+test. Termination requires a decreasing measure, and accumulator
 conversion requires a value-preservation argument for the chosen fold order.
 [Fold lowering](../../unfer/logos/src/deltanet/compiler.rs),
 [reduction rules](../../unfer/logos/src/deltanet/reducer.rs),
-[Austral fixture](../test-programs/suites/029-pkg-totality/001-recursive-fold/Test.aum).
+[Austral fixture](../test-programs/suites/029-pkg-totality/001-recursive-fold/Test.aum),
+[tail-call analysis hook](../lib/TailCallAnalysis.ml).
 
 Define the intended theorem as equality of observable results for every
 input in a named typed domain. For a total value-returning profile, admit a
@@ -370,7 +446,12 @@ and U-SMK checked addition each need their own embedding. A net witness can
 explain a conversion. A different normal form leaves extensional equality
 open. Bounded exhaustive evaluation can decide a genuinely finite instance
 when the domain coverage and every evaluation can be replayed. A larger
-search or proof that runs out of budget returns unknown.
+search or proof that runs out of budget returns unknown. There is a reason
+to put the bound in the theorem. If an unbounded list fold can simulate
+one machine step per element, the total Boolean function “halted within
+this list's length” equals constant false on every list exactly when the
+machine never halts. A complete equality decision procedure for that
+fragment would decide nonhalting.
 
 The existing MM0 developments offer different premises. Logos's Kopperman
 and Mehler overlays give coordinate laws. Timepiece's tensor conversion
@@ -383,6 +464,13 @@ claim. Exact equality needs an exact conclusion under the requested profile.
 [Logos overlay](../../unfer/logos/mm0/mehler.mm0),
 [timepiece MM0](../../timepiece/converted/mm0/kopperman_mehler.mm0),
 [finite feasibility](../../timepiece/BookProof/Ultrafinitism/ChapterMehlerFeasibility.lean).
+
+For the Why3-style interface, keep an executable definition beside its
+verification conditions. This lets a caller supply an algorithm, search
+for proofs using several backends, and extract Austral from the same
+definition. A proof of an existence claim in an approximate theory supplies
+executable code only when it also gives a realizable witness and a checked
+translation for the requested arithmetic profile.
 
 ### Implementation sequence and acceptance criteria
 
@@ -397,7 +485,13 @@ claim. Exact equality needs an exact conclusion under the requested profile.
    source typechecking and replay separately observable. Lift this fragment
    from the compiler's resolved typed tree with constructor identities and
    a size bound. Admit an accumulator loop only with the corresponding
-   invariant. Subtraction is a negative control for accidental reassociation.
+   invariant. Start with `go(acc, Nil) = acc` and
+   `go(acc, Cons(h,t)) = go(step(acc,h), t)`. Use simultaneous parameter
+   updates at the loop back-edge. Check the accumulator and remaining suffix
+   at every step on a bounded list, inspect the generated back-edge, and
+   execute a long input with a fixed stack budget. A right-fold conversion
+   also needs a reversed traversal or a proved algebraic law. Subtraction
+   is a negative control for accidental reassociation.
 3. Replay one bounded source equality in MM0. Bind the source pair, ordered
    typed inputs, bound, arithmetic profile, and result to the statement.
    Prove the source-to-core interpretation and the two reduction paths, or
@@ -410,9 +504,134 @@ claim. Exact equality needs an exact conclusion under the requested profile.
    Lean and approximate methods available for finding proofs and bounds.
    Compile with the real Austral frontend, run the result against the finite
    reference semantics, then replay an MM0 theorem about that particular
-   output. The current Logos round trip extracts the text of one function
-   body from its own emitter. Compiling a whole exported module adds a
+   output. The pre-existing Logos round trip extracts the text of one
+   function body from its own emitter. Compiling a whole exported module adds a
    separate acceptance test. [Existing round trip](../../unfer/logos/src/translate.rs).
+
+### Review and plan for typed reflection
+
+The initial singleton replay recognizes the printer's exact parameter names
+and call spelling. This couples a mathematical claim to formatting and omits
+the compiler's resolution of the primitive. The checked frontend already
+exposes the typed module used by the backends. Reuse that boundary before
+extending the proof to more operations or recursive programs.
+
+1. Typecheck the exported interface and body together. Reflect a public
+   function returning one resolved Int64 modular addition of its two
+   positional parameters. Require the exact signature and body shape.
+2. Derive the MM1 operands from this reflection and keep the external MM0
+   statement fixed. Compare the direct swapped Austral source with its export.
+3. Exercise parameter renaming, operation substitution, and an operand
+   mutation in real Austral. Replay the range and equality theorems and run
+   the executable fold smoke check.
+4. For this same two-operand fragment, expose the typed lowering as an input
+   to Logos. Emit a canonical positional declaration, run it through word
+   extraction, and compare the rechecked Austral export to the original typed
+   function. Austral infix addition dispatches to trapping arithmetic. The
+   Logos word dialect admits modular primitives, so resolving the source
+   operation before translation matters at the overflow boundary.
+
+### Review and plan for a recursive Austral source
+
+The hand-written Logos fold bypasses the compiler's case analysis. A real
+two-parameter Austral fold also exposes a gap in package totality. The typed
+self-call on the tail carries an identity Int64 cast around the unchanged
+seed. Rule 2 loses its provenance through that cast. Preserve the existing
+per-position descent rule and recognize same-type integer casts.
+
+1. Exercise an unchanged seed and a changed seed through the package frontend.
+2. Lower a private structural right fold called by a public Int64
+   function on a finite constructor spine. Check the scrutinee, cases, field
+   bindings, recursive declaration identity, primitive and seed in the typed
+   module. Derive the bound from the actual constructor expression.
+3. Use this lowered input in the singleton MM0 replay. Exercise the empty
+   spine, two-cell subtraction, renamed fields and rejected changes to the
+   recursion. Report the scope of source correspondence and stack evidence.
+
+### Review and plan for a tail-recursive accumulator
+
+The C tail-analysis hook is inert, but the CPS JIT already evaluates the
+arguments of a direct self-tail call, updates the parameters and jumps to a
+restart block. Its countdown test starts at hand-built CPS. Compiling a real
+accumulator worker exposed two earlier gaps. Package totality rejects the
+changed seed, and the standalone CPS artifact calls an unresolved
+`Austral.Pervasive::modularSubtract`. Reuse the JIT back-edge and compare
+the dynamic worker with the statically specialized net on the same inputs.
+
+1. Admit a direct tail call on a proven strict subterm of argument zero
+   with an Int64 arithmetic method update in argument one. Check every
+   argument expression and every other self-call by the existing rules.
+2. Recognize accumulator-first and element-first modular steps in the typed
+   translator. Encode left folds as right folds over the reversed finite
+   spine, preserving the operand order of the step. Subtraction makes both
+   mistakes observable.
+3. Lower the two resolved Int64 word operations through CPS with wrapping
+   semantics. Compile and execute the source worker with a long runtime list
+   and a fixed stack limit. Check empty, two-cell, wraparound and invalid
+   descent cases, and replay the singleton addition statement with MM0.
+
+The singleton equality cannot detect a reversed traversal. For a second
+certificate, fix two symbolic cells and the update `acc := head + acc`.
+Define the expected result in MM0 by two applications of that update. Read
+the nested additions and binder positions from the recompiled export, replay
+their equality by definitional unfolding, and reverse the source cells as a
+negative control. The U-SMK bounded-integer axioms give reflexivity and
+commutativity. This case needs neither associativity nor an extra axiom.
+
+### Measured implementation (2026-12-02)
+
+| Boundary | Evidence and scope |
+| --- | --- |
+| Source comparison | `logos iso` and `uk_austral_defeq` use the same source comparison. Alpha-renamed subtraction agrees, swapped parameters and different callees lose their witnesses, and incompatible declaration signatures return a context error. A successful witness is checked against the root and every mapped port endpoint. Recompute old identities for graphs containing affected wiring before reusing them. |
+| Right fold | In the Logos source dialect, `fold(step, s, Tag101(10, Tag101(4, Tag100)))` with `step(h,a) = h-a` agrees with `10-(4-s)`. Changing the element, list order or association breaks the witness. The finite constructor spine sets the bound. Current specialization accepts a closed binary primitive on the two step parameters, in either operand order. Open spines can remain symbolic. A recursive reference through a fold step is rejected. |
+| Executable output | `logos extract-word` emits the body of `Extracted.evaluate`. With `--interface` it emits the matching interface. Its input is a reduced Int64 word function. Addition, subtraction and multiplication use explicit Austral modular primitives. The smoke check reimports the complete generated body into Logos, checks its witness against the fold, typechecks the package with Austral, and executes the C target on seeds 3, −10 and Int64.max. The expected outputs are 9, −4 and −9223372036854775803. [Executable check](../scripts/check-deltanet-word-export) |
+| Checked Austral input | The reflector compiles an interface and body with `Compiler.prepare_module` and package totality. For a module containing one public two-Int64 function, it recognizes a single return of the builtin `ModularArithmetic(Int64).modularAdd` by its resolved instance method ID. It maps parameter references to declaration positions. In `logos` mode it emits a declaration that `logos extract-word` accepts. The direct swapped function and its recompiled export agree on both positions. [Typed reflector](../bin/deltanet_reflect_add.ml) |
+| Recursive Austral input | In `fold` mode the entry calls a private worker on a finite constructor spine and a scalar seed. The worker matches its list, returns the seed for the empty case, and applies builtin modular addition or subtraction to the head and the result of recurring on the tail. Either operand order is supported. Each entry parameter supplies exactly one element or the seed, satisfying the Logos input validator. Package totality accepts the compiler's identity cast on the seed and rejects recursion on the original list or a computed seed. Empty, singleton and two-cell instances pass. On three independent inputs the two-cell subtraction graph agrees with `x - (y - z)`; comparing it with `(x - y) - z` yields no witness. The executable smoke now starts from that recursive definition and runs its extracted straight-line body. [Source fixture](../examples/deltanet/FoldSource.aum), [fold translation](../bin/deltanet_fold.ml) |
+| Tail-recursive Austral input | The worker can recur on the case-bound tail with a modular Int64 accumulator update. For a finite constructor spine the translator reverses the cells before emitting the Logos right fold. For the source update `seed := head - seed`, the exported result on `[x,y]` is `y - (x - seed)`. Reversing the traversal loses the graph witness. [Source fixture](../examples/deltanet/Accumulator.aum), [translator](../bin/deltanet_fold.ml) |
+| CPS JIT execution | The compiled subtraction worker contains an `isub` and jumps, with no CLIF call instruction. Its runtime-list traversal agrees with an independent word calculation for lengths 0 through 32 and 100,000, in a child with a 256 KiB stack limit. Source and extracted Austral agree on five two-cell input vectors including overflow. The bridge's existing direct self-tail back-edge handles this worker. [Runtime and CLIF check](../scripts/check-deltanet-tail-fold) |
+| MM0 replay | On one cell, the right fold and accumulator use opposite addition operand orders. The U-SMK proof checks commutativity and derives each result's range from its checked-sum premise. On two cells, `acc_two_export` checks the recompiled export against two successive source updates by unfolding definitions and using `beq_refl`. It adds no axiom. Compiling a proof for reversed traversal, then checking it against the original statement, fails. Changing a singleton operand or removing a range premise also fails. [Replay and artifact generator](../scripts/check-deltanet-fold-mm0) |
+
+To reproduce from the australVM checkout with a sibling unfer checkout,
+build the debug Logos CLI, the reflector and the Austral compiler. The export smoke uses the
+built Austral compiler and the devshell C compiler. The MM0 check requires
+`mm0-rs` and `mm0-c`. Its optional `--out NEW_DIRECTORY` retains the Austral
+sources and exports, lowered Logos inputs and both sets of MM0 artifacts
+(`singleton` and `two_cells`).
+
+```sh
+nix develop "git+file://$PWD#ocaml" -c bash -c 'cd ../unfer && cargo build --locked -p logos --bin logos'
+nix develop "git+file://$PWD#ocaml" -c make bridge
+nix develop "git+file://$PWD#ocaml" -c make all
+nix develop "git+file://$PWD#ocaml" -c dune build bin/deltanet_reflect_add.exe
+nix develop "git+file://$PWD#ocaml" -c scripts/check-deltanet-word-export
+scripts/check-deltanet-fold-mm0
+scripts/check-deltanet-tail-fold
+```
+
+To lower another function in this fragment, run
+`LD_LIBRARY_PATH="$PWD" _build/default/bin/deltanet_reflect_add.exe logos Module.aui Module.aum entry`
+and pass its stdout to `logos extract-word`. To translate the recursive
+example, use `fold examples/deltanet/FoldSource.aui examples/deltanet/FoldSource.aum evaluate`
+as the arguments to the same reflector.
+
+The shared checkout built with `make all` in the OCaml devshell. A forced
+`dune runtest` passed 356 tests across 34 suites. The six package-totality
+fixtures and all three fold checks passed.
+The exported subtraction body ran on the C backend for seeds 3, −10 and
+Int64.max. Its source list has two cells at translation time, so that run
+measures specialization to a straight-line expression. The stack measurement
+above exercises the original worker on the CPS JIT with a runtime-built list.
+
+The MM0 conclusion is about the bounded-arithmetic interpretation of the
+exported addition terms. The two-cell reference defines precisely two
+successive updates with symbolic inputs. The checked frontend, recognition of
+the source fold equations, typed reflection, and the connection between
+in-range modular execution and U-SMK addition remain trusted. The range proofs
+consume checked-sum premises supplied by a caller. The subtraction tests cover
+wraparound outside this bounded profile. An MM0 proof for arbitrary list
+length, a certified stack bound and the full source-to-output theorem
+remain open. The timepiece tensor theory and U-SMK base each independently
+replayed with `mm0-rs` and `mm0-c`; this pilot uses the U-SMK base.
 
 ### L13.1 — Replay an admitted graph-assisted arithmetic conversion
 
@@ -441,6 +660,58 @@ supported input, and an independently replayed derivation checks the actual
 term pair. Change one binder, literal, wire, or arithmetic profile and check
 the intended refusal. Budget exhaustion stays unknown. The existing opt-in
 constant check keeps its compatibility behavior.
+
+**Landed (L13.1, 2026-12-01).** The subject is a real Austral contract,
+`n <= 1024 && n + (2 + 3) == n + 5` on one `Int64` parameter.
+`bin/deltanet_reflect_conversion.ml view` compiles it with
+`Compiler.prepare_module` (package totality included), reads the typed pragma,
+and resolves every variable to the binder id `LiquidIndex.bind` assigned — the
+reflected subject is `canonical`, not the pragma's spelling. `LiquidIndex`
+gained `contract_term`, the typed view of one contract term: literals, natural
+variables and `+` only, with subtraction, products, conditionals, calls,
+negative or oversized literals and unbound names refused. The reflection
+prints the binder/cap, both typed terms and their Logos spelling, the
+largest value each side takes under the cap (`1029` on the fixture, the
+Int64-embedding premise), the profile, and the local verdict.
+
+The contract grammar had no grouping production, so `n + (2 + 3)` had no
+spelling at all; `LiquidParse` now reads `( trl-term )` as a primary (and
+`docs/LIQUID.md` §2.2 records it). This is the existing parser, not a second
+syntax path: the same `LiquidTypes.term` reaches the same normalizer.
+
+`scripts/check-deltanet-conversion` runs the whole lane. It reflects the
+fixture (`binder 0 n 1024`, `(+ v0 (+ 2 3))` vs `(+ v0 5)`, `1029`/`1029`,
+`convertible`), requires `logos iso` to agree with a normal form `(Add64 n 5)`
+and a witness that is injective and covers endpoints `{0,1,5}`, then asks
+`logos mm0 ask` for the open sentence and replays the written `.mm0`/`.mm1`
+itself with `mm0-rs compile` and `mm0-c` (both exit 0). A missing witness and
+a non-injective one are refused, so a bare digest is never evidence.
+
+Drift controls, each a real source change: a second parameter `m` instead of
+`n` (`different`; `logos iso` exit 2), the literal `2 + 4` (`different`), a
+subtraction on the right (`outside the natural-addition profile`), a cap of
+`2048` (`exceeds this profile's cap 1024`), a `Nat64` parameter (`not an Int64
+parameter`), and `--max-steps 2` (`unknown: budget exhausted: steps`, exit 5 —
+not a pass and not a difference). Changing the held statement to `n + 6` while
+keeping the compiled proof makes `mm0-c` reject it.
+
+The card's `netcert` differential probe is `logos iso`: that binary no longer
+exists in `unfer`, and `iso` is the same public source comparison §4 repaired,
+so the legacy surface is exercised by the command a user actually has.
+
+Commands: `nix develop "git+file://$PWD#ocaml" -c dune build
+bin/deltanet_reflect_conversion.exe` and `scripts/check-deltanet-conversion`
+(sibling `unfer` with `target/debug/logos`, plus `mm0-rs`/`mm0-c`).
+
+Trust boundary: the checked Austral front end and totality, LiquidIndex's
+binder resolution and conversion, the Logos reducer's `iso` relation (its
+witness is checked for cover and injectivity, not proved), and the Peano
+reading of `+` in `logos_math.mm0` are still trusted steps. The `1024` cap is
+what licenses reading the reducer's modular `Add64` and the theory's Peano `+`
+as the same operation here; a term outside that profile is refused before any
+proof is reused. General offsets, folds and a full source-to-output theorem
+remain open. No opt-in compiler path changed; `LiquidIndexTest` and
+`LiquidIndexTypesTest` stay green.
 
 ### L13.2 — Close one real scoped substitution obligation
 

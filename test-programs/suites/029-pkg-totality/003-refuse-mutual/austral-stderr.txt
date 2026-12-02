@@ -4,7 +4,7 @@
   "text": [
     {
       "type": "text",
-      "content": "Package totality violation in module `Test` (rule 2): recursive call cycle: ping -> pong -> ping — mutual recursion is rejected in package modules, and a direct self-call is admitted only when it is structurally descending (every argument is its own parameter or a case-bound subterm of it, at least one strictly smaller)"
+      "content": "Package totality violation in module `Test` (rule 2): recursive call cycle: ping -> pong -> ping — mutual recursion is rejected in package modules; direct self-calls require structural descent"
     }
   ],
   "span": null,

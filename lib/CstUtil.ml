@@ -271,10 +271,26 @@ let make_pragma name args =
                LiquidPragma (liquid_kind, "")
             | _ ->
                raise_err ()
+          and liquid_with_index () =
+            let raise_err () =
+              Errors.pragma_argument_error
+                ~pragma_name:s
+                ~argument:(Some "Index")
+            in
+            match args with
+            | ConcreteNamedArgs [(a, CStringConstant (_, c))] ->
+               if equal_identifier a (make_ident "Index") then
+                 LiquidPragma (liquid_kind, c)
+               else
+                 raise_err ()
+            | _ ->
+               raise_err ()
           in
           (match liquid_kind with
            | "Requires" | "Ensures" | "Invariant" | "Trusted" ->
               liquid_with_contract ()
+           | "Family" | "Indexed" | "Eq" | "Assume" ->
+              liquid_with_index ()
            | "Measure" | "Fold" | "Descent" ->
               liquid_marker ()
            | _ ->

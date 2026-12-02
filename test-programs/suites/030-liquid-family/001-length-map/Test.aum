@@ -1,0 +1,56 @@
+module body Test is
+    """
+    L12.1: one length-indexed family, declared with explicit index sorts, checked
+    against its constructors and at every call site. `map` preserves the length of
+    its parameter by the induction hypothesis on the constructor's own subterm;
+    `copy` preserves it through a call to the non-recursive `id`.
+
+    A by-value recursive union has no C representation, so this fixture is
+    `compile-only` at `--target-type=tc`.
+    """
+    union List: Free is
+        case Nil;
+        case Cons is
+            head: Int64;
+            tail: List;
+    end;
+
+    pragma Liquid_Descent;
+    pragma Liquid_Family(Index => "Int64 Nat");
+    function length(xs: List): Int64 is
+        case xs of
+            when Nil do
+                return 0;
+            when Cons(head: Int64, tail: List) do
+                let one: Int64 := 1;
+                return one + length(tail);
+        end case;
+    end;
+
+    pragma Liquid_Descent;
+    pragma Liquid_Indexed(Index => "xs n");
+    pragma Liquid_Requires(Contract => "xs : List[n]");
+    pragma Liquid_Ensures(Contract => "result : List[n]");
+    function map(xs: List): List is
+        case xs of
+            when Nil do
+                return Nil();
+            when Cons(head: Int64, tail: List) do
+                return Cons(head => head, tail => map(tail));
+        end case;
+    end;
+
+    pragma Liquid_Indexed(Index => "xs n");
+    pragma Liquid_Requires(Contract => "xs : List[n]");
+    pragma Liquid_Ensures(Contract => "result : List[n]");
+    function id(xs: List): List is
+        return xs;
+    end;
+
+    pragma Liquid_Indexed(Index => "xs n");
+    pragma Liquid_Requires(Contract => "xs : List[n]");
+    pragma Liquid_Ensures(Contract => "result : List[n]");
+    function copy(xs: List): List is
+        return id(xs);
+    end;
+end module body.

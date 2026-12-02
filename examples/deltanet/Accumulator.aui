@@ -1,0 +1,3 @@
+module Accumulator is
+    function evaluate(x: Int64, y: Int64, seed: Int64): Int64;
+end module.
