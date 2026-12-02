@@ -104,6 +104,19 @@ pub struct CheckedUnion {
     pub failure_payload: Scalar,
 }
 
+/// A name is rendered one per line, so a line break inside one would come back
+/// as a second field: `symbol a\nreturns Int64` parses as a symbol and a
+/// `returns` line, and the canonical text cannot reproduce its own document.
+/// The break is refused rather than rendered into an ambiguous line.
+fn no_line_break(what: &str, value: &str) -> Result<(), String> {
+    if value.contains(['\n', '\r']) {
+        return Err(format!(
+            "{what} holds a line break, which the descriptor format renders as a field"
+        ));
+    }
+    Ok(())
+}
+
 impl Adapter {
     pub fn new(
         symbol: impl Into<String>,
@@ -143,6 +156,8 @@ impl Adapter {
         if self.symbol.is_empty() || self.target.is_empty() {
             return Err("descriptor needs a non-empty symbol and target".to_string());
         }
+        no_line_break("symbol", &self.symbol)?;
+        no_line_break("target", &self.target)?;
         for (index, param) in self.params.iter().enumerate() {
             if *param == Scalar::Unit {
                 return Err(format!(
@@ -193,6 +208,9 @@ impl Adapter {
             {
                 return Err("a `union` block needs a name and both case names".to_string());
             }
+            no_line_break("union", &union.union_name)?;
+            no_line_break("failure-case", &union.failure_case)?;
+            no_line_break("success-case", &union.success_case)?;
             if union.failure_case == union.success_case {
                 return Err(format!(
                     "`union` names the same case `{}` for failure and success",
@@ -219,7 +237,14 @@ impl Adapter {
         let _ = writeln!(out, "symbol {}", self.symbol);
         let _ = writeln!(out, "target {}", self.target);
         let params: Vec<&str> = self.params.iter().map(|p| p.name()).collect();
-        let _ = writeln!(out, "params {}", params.join(","));
+        // A zero-parameter adapter is legal; `params ` would end in the only
+        // whitespace on the line and be read back as a value-less line, so the
+        // empty list renders as the bare key.
+        if params.is_empty() {
+            let _ = writeln!(out, "params");
+        } else {
+            let _ = writeln!(out, "params {}", params.join(","));
+        }
         let _ = writeln!(out, "returns {}", self.returns.name());
         if let Some((failure, success)) = self.checked_tags {
             let _ = writeln!(out, "status checked");
@@ -294,6 +319,13 @@ impl Adapter {
         for line in text.lines() {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            // `params` is the one field whose value may be absent: an adapter
+            // with no parameters (a function of no arguments) has an empty
+            // list, and this is the only spelling that survives a round trip.
+            if line == "params" {
+                params = Some(Vec::new());
                 continue;
             }
             let (key, value) = line
@@ -3164,6 +3196,32 @@ mod tests {
             text,
             "roundtrip must be byte-identical"
         );
+    }
+
+    /// U24 (fuzz finding): an empty parameter list parsed as `params ,` and
+    /// rendered as `params ` — the line's only value was whitespace, which the
+    /// parser trims — so the canonical text was refused by its own parser. A
+    /// function of no arguments with a non-word-native result is exactly this
+    /// adapter, so the bare key is the canonical spelling and both agree.
+    #[test]
+    fn a_zero_parameter_adapter_round_trips_through_the_bare_params_line() {
+        let adapter = Adapter::new("rs_now__adapter", "rs_now", vec![], Scalar::F64);
+        let text = adapter.descriptor_text();
+        assert!(text.contains("\nparams\n"), "{text:?}");
+        let parsed = Adapter::parse_descriptor(&text).expect("roundtrip");
+        assert_eq!(parsed, adapter);
+        assert_eq!(parsed.descriptor_text(), text);
+
+        // The comma-only spelling the parser used to accept still means the
+        // same adapter, so an existing document keeps parsing.
+        let comma_only = text.replace("params\n", "params ,\n");
+        assert_eq!(Adapter::parse_descriptor(&comma_only).unwrap(), adapter);
+    }
+
+    #[test]
+    fn a_bare_key_other_than_params_is_still_refused() {
+        let err = Adapter::parse_descriptor("symbol").unwrap_err();
+        assert!(err.contains("has no value"), "{err}");
     }
 
     #[test]

@@ -749,6 +749,15 @@ fn validate(path: &Path, p: &Project) -> Result<(), String> {
         let sym = g.symbol.trim();
         if sym.is_empty() {
             problems.push(format!("grant {i}: `symbol` is empty"));
+        } else if sym != g.symbol {
+            // The grant is matched against the symbol the call names and against
+            // the provider's exports, both exactly: a stored leading or trailing
+            // space would make the document grant a symbol that never matches,
+            // which reads as a grant and behaves as none.
+            problems.push(format!(
+                "grant {i}: `{}` has surrounding whitespace; write `{sym}`",
+                g.symbol
+            ));
         } else if !(sym.starts_with("rs_") || sym.starts_with("uk_") || sym.starts_with("uz_")) {
             problems.push(format!(
                 "grant {i}: `{}` is not an extern symbol (expected an rs_/uk_/uz_ prefix)",
@@ -847,6 +856,23 @@ mod tests {
             "grants":[{"symbol":"uk_ver\u007fsion"}]}"#;
         let doc = parse(p(), text).expect("a control character is still a string");
         auth_engine(&doc).expect("an accepted document must build its engine");
+    }
+
+    /// U24 (fuzz finding): a grant symbol with surrounding whitespace passed
+    /// `validate` because only the trimmed form was prefix-checked, and was
+    /// then stored untrimmed: the authorization engine and the provider-ABI
+    /// pin compare the raw string, so the document granted nothing while
+    /// reading as a grant. Refusing the whitespace keeps the two views equal.
+    #[test]
+    fn a_grant_symbol_with_surrounding_whitespace_is_refused() {
+        let text = r#"{"schema":1,"profile":"dev",
+            "module":{"name":"d","sources":["D.aum"]},
+            "grants":[{"symbol":" uz_verify"}]}"#;
+        let err = parse(p(), text).expect_err("an untrimmed grant is not a grant");
+        assert!(
+            err.contains("grant 0: ` uz_verify` has surrounding whitespace; write `uz_verify`"),
+            "{err}"
+        );
     }
 
     #[test]
