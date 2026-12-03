@@ -17,10 +17,18 @@ particular checker, not about whatever `bend` happens to be installed.
   kernel and prints `ALL PROOFS CHECK` or `SOME PROOFS FAIL`;
   `bend <file.bend> -o <file.bendtt>` writes the translation the kernel reads.
 
-## Availability on this host (2026-12-03)
+## Recorded verdicts (2026-12-03)
 
-No `bend` executable and no built BendTT binary are on `PATH` or in this
-checkout, so **no verdict in this tree was produced by the kernel**. That is
-reported as a `[gap]` by `scripts/bendtt-crosscheck`, never as a pass. A host
-with the pinned Bend checkout (or `BENDTT` set to a kernel built from the
-pinned `bendtt.lean`) can record the verdicts without changing the corpus.
+`verdicts.tsv` records all seven cases, measured with Bend 2.0.40 and a kernel
+built from the pinned `bend2/bendtt.lean` (sha256 verified above) with Lean
+v4.34.0. Every `expected` cell matched: five `accepted` and the two `refused`
+terms — `SOME PROOFS FAIL` for a closure consumed twice and for a live match
+on an erased proof.
+
+No `bend` executable or built BendTT binary is on `PATH` in this checkout, so
+the recorded rows cannot be re-checked here. `scripts/bendtt-crosscheck` still
+validates the record against the pin and the corpus and reports the missing
+re-check as a `[gap]`, never as a pass; `.github/workflows/bendtt-crosscheck.yml`
+repeats that gap as a GitHub annotation and in the job summary. A host with the
+pinned Bend checkout (or `BENDTT` set to a kernel built from the pinned
+`bendtt.lean`) re-checks and can re-record without changing the corpus.

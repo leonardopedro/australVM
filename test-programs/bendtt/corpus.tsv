@@ -1,8 +1,8 @@
 id	case	axis	expected	source	status	note
-dependent-case-transport	dependent case and equality transport	ghost	accepted	-	pending-source	a motive refines in each case and rewrites along a checked equality
+dependent-case-transport	dependent case and equality transport	ghost	accepted	dependent-case-transport.bend	written	a motive refines in each case and rewrites along a checked equality
 identity-at-own-type	polymorphic identity applied at its own type	ghost	accepted	identity.bend	written	a closed equality proof of `id(U32, 7) == 7`
-negative-recursive-r	negative recursive family R with a field R -> Empty	ghost	accepted	-	pending-source	the family is legal; its recursion does not build an Empty
-unpack-once	unpack returns the field exactly once	ghost	accepted	-	pending-source	one affine use of the packed field
+negative-recursive-r	negative recursive family R with a field R -> Empty	ghost	accepted	negative-recursive-r.bend	written	the family is legal; its recursion does not build an Empty
+unpack-once	unpack returns the field exactly once	ghost	accepted	unpack-once.bend	written	one affine use of the packed field
 self-application-copies	self-application trying to copy a closure	live	refused	self-application.bend	written	a closure is Type (affine), so applying it twice is refused
-erased-only-stress	erased-only proof term under repeated use	ghost	accepted	-	pending-source	reuse of a `&0`/`-A` term costs no live use
-live-escape	an erased proof term escaping into live code	live	refused	-	pending-source	live code cannot inspect or duplicate the erased term
+erased-only-stress	erased-only proof term under repeated use	ghost	accepted	erased-only-stress.bend	written	reuse of a `&0`/`-A` term costs no live use
+live-escape	an erased proof term escaping into live code	live	refused	live-escape.bend	written	live code cannot inspect or duplicate the erased term

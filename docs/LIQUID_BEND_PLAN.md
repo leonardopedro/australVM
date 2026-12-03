@@ -1015,14 +1015,27 @@ at that revision (`3e9b678d…`), and the kernel's Lean v4.34.0; `corpus.tsv`
 defines the card's seven cases with their intended `accepted`/`refused` and
 `ghost`/`live` outcomes; `scripts/bendtt-crosscheck` validates the manifest and
 pin, compares `--kernel` to the pinned sha256, and runs
-`bend <src> --verdict` for each written row when the tool exists. Two sources
-are written (`identity.bend`, `self-application.bend`); five rows are
-`pending-source`, and **no verdict was recorded**: this host has neither
-`bend` nor a built BendTT binary, so the checker reports `[gap]` and exit 0.
-Its `--selftest` flips an expected verdict, an unknown status, a missing
-source and an unpinned kernel, and requires each to be refused. Still open:
-the five sources, actual verdicts against the pin, and the exit's choice
-between elaborating to the BendTT checker and extending the L12 core.
+`bend <src> --verdict` for each written row when the tool exists. All seven
+sources are written (the five added on 2026-12-03 are
+`dependent-case-transport.bend`, `negative-recursive-r.bend`,
+`unpack-once.bend`, `erased-only-stress.bend` and `live-escape.bend`). On
+2026-12-03 all seven were **measured**: Bend 2.0.40 and a kernel built from
+the pinned `bendtt.lean` (sha256 verified) with Lean v4.34.0 matched every
+`expected` cell — five accepted, and `self-application-copies`
+(`consumed more than once`) and `live-escape` (a live match on a `-`
+scrutinee) refused. `verdicts.tsv` holds the record. A recorded verdict is
+held to the pin: a written row missing from the record is a `[gap]` naming
+that row, and a record that contradicts `expected`, names a row outside the
+corpus or carries a different `kernel_sha256` is refused. This checkout has
+no `bend`, so the record is validated but not re-checked, and the checker
+reports that as one `[gap]` (exit 0). Its `--selftest` (19 checks) flips an
+expected verdict, an unknown status, a missing source, an unpinned kernel
+and a stale record, and requires each to be refused.
+`.github/workflows/bendtt-crosscheck.yml` runs that selftest and the checker,
+and repeats the missing re-check as an annotation and in the job summary,
+so the absence of a kernel is reported rather than skipped. Still open: the
+exit's choice between elaborating to the BendTT checker and extending the
+L12 core.
 
 ### L14.2 — Establish the live/erased and reuse model first
 

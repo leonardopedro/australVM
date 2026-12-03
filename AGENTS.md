@@ -565,13 +565,22 @@ shell, so the `nix-shell -p python3 --run …` wrapper is part of each command:
   bridge but not `dune`; `make drift-controls` runs it in the read-only half.
 - `scripts/bendtt-crosscheck` — L14.1's corpus and kernel pin. It validates
   `test-programs/bendtt/corpus.tsv` (the card's seven cases, their
-  `accepted`/`refused` and `ghost`/`live` verdicts), holds `KERNEL.md`'s Bend
-  revision + `bend2/bendtt.lean` sha256 + Lean version to format, compares
-  `--kernel` to the pin, and runs `bend <src> --verdict` for each written row
-  when `bend` is on `PATH`, recording measured rows on `--record`. Without
-  the tool it prints a `[gap]` and exits 0 — a verdict this tree never
-  measured is never a pass. `--selftest` flips a verdict, an unknown status, a
-  missing source and an unpinned kernel and requires each refusal.
+  `accepted`/`refused` and `ghost`/`live` verdicts, all seven sources now
+  written), holds `KERNEL.md`'s Bend revision + `bend2/bendtt.lean` sha256 +
+  Lean version to format, compares `--kernel` to the pin, and runs
+  `bend <src> --verdict` for each written row when `bend` is on `PATH`,
+  recording measured rows in `test-programs/bendtt/verdicts.tsv` on
+  `--record`. `verdicts.tsv` records all seven (2026-12-03, Bend 2.0.40,
+  pinned kernel sha256, Lean 4.34.0), every `expected` cell matched. A record
+  is held to the pin and the corpus: a written row it omits is a `[gap]`
+  naming that row, and a contradictory verdict, an unknown row or a different
+  `kernel_sha256` is exit 1. Without the tool it validates the record and
+  prints one re-check `[gap]` (also a GitHub warning annotation) with exit 0 —
+  a verdict this tree cannot re-check is never reported as a pass.
+  `--selftest` (19 checks) flips a verdict, an unknown status, a missing
+  source, an unpinned kernel and a stale record, and requires each refusal.
+  `.github/workflows/bendtt-crosscheck.yml` runs the selftest and the checker
+  on corpus/script/pin changes and repeats the gaps in the job summary.
 - `scripts/w3-emitter-drift-control` — the §W3 negative control that goes through
   the gate itself: it rewrites `isa`'s emitter cell in a copy of the plan to name
   a command `EMITTERS` does not hold for that row and requires

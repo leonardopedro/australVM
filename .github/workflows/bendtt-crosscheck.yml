@@ -1,0 +1,63 @@
+# L14.1: the BendTT corpus, its kernel pin and any recorded verdicts.
+#
+# This runner carries neither `bend` nor a built BendTT kernel, and building the
+# pinned Lean kernel here would make the job about a toolchain download rather
+# than about the corpus. So the job does not pretend to re-run verdicts: on a
+# missing kernel `scripts/bendtt-crosscheck` validates the committed record and
+# prints the re-check `[gap]` (also a GitHub warning annotation) with exit 0,
+# and the step summary repeats it. A broken manifest, a pin that does not
+# parse, or a recorded verdict that contradicts the corpus, names an unknown
+# row or cites a different kernel exits 1 and fails the job. A host with the
+# pinned checkout re-checks and records with `--record`; this job keeps the
+# missing re-check visible instead of letting the job read as a pass.
+name: BendTT cross-check
+
+on:
+  push:
+    paths:
+      - '.github/workflows/bendtt-crosscheck.yml'
+      - 'scripts/bendtt-crosscheck'
+      - 'test-programs/bendtt/**'
+  pull_request:
+    paths:
+      - '.github/workflows/bendtt-crosscheck.yml'
+      - 'scripts/bendtt-crosscheck'
+      - 'test-programs/bendtt/**'
+  workflow_dispatch:
+
+jobs:
+  corpus:
+    name: corpus, pin and recorded verdicts
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # actions/checkout@v4
+
+      # The comparator's own control: flipped verdicts, stale manifests,
+      # missing sources, an unpinned kernel and a stale recorded verdict must
+      # each be refused before the real corpus is read.
+      - name: selftest the comparator
+        run: python3 scripts/bendtt-crosscheck --selftest
+
+      # `pipefail` keeps the script's exit status through `tee`, so a red
+      # corpus fails the step even though the log is also collected for the
+      # summary. The `[gap]` lines are what the summary renders: on this runner
+      # they are the honest result, not a skipped check.
+      - name: check the corpus against the pin
+        run: |
+          set -o pipefail
+          python3 scripts/bendtt-crosscheck | tee /tmp/bendtt-crosscheck.log
+          {
+            echo "### BendTT cross-check"
+            echo
+            if grep -q '^\[gap\]' /tmp/bendtt-crosscheck.log; then
+              echo "The pinned kernel is not on this runner: the recorded verdicts are validated against the pin but not re-checked, as the \`[gap]\` below says."
+              echo
+              echo '```'
+              grep '^\[gap\]' /tmp/bendtt-crosscheck.log
+              echo '```'
+            else
+              echo "Every written fixture was re-checked against the pinned kernel."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
