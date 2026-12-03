@@ -157,7 +157,7 @@ in both directions** for all ten, and each set replays clean:
 | `descriptor` | 498 / 56 028 | 497 / 56 018 | 665 |
 | `cli` | 336 / 47 529 | 335 / 47 505 | 700 |
 | `trust_record` | 153 / 8 580 | 151 / 8 577 | 491 |
-| `cache_key` | 26 / 3 437 | 14 / 2 127 | 229 |
+| `cache_key` | 26 / 3 437 | 14 / 2 127 | 234 |
 | `frames` | 9 / 169 | 9 / 169 | 66 |
 
 The one residue is a feature counter: merging the old `cargo_stream` set into
@@ -169,10 +169,16 @@ which is why that row is 1 586 and not 1 584.
 
 Re-measured 2026-12-03 after only docs and CI-pin commits had landed (nothing
 under `fuzz/`, `umbrella/src`, `umbrella/Cargo.toml` or
-`safestos/cranelift/src` since the 2026-12-02 re-minimization): every row is
-byte-identical — 6 513 files / 722 794 B and 10 623 edges across the ten. The
-rule is to run this again after any change that touches a fuzz signal, i.e. the
-targets, the crates they call, the bridge or their dependencies: the replay is
+`safestos/cranelift/src` since the 2026-12-02 re-minimization): every row was
+byte-identical — 6 513 files / 722 794 B and 10 623 edges across the ten. Then
+the contended-lock self-check was added to `cache_key` itself, which is a target
+change: that one row's edge count rose 229 → 234 and `ft` 273 → 278 (the new
+`contended_once` path is instrumented and is hit by every input), so the table
+above and the 10 628-edge total are the post-change numbers. The corpus needed
+no change — every input reaches the self-check, so the 14 files still cover the
+new edges. The rule is to run this again after any change that touches a fuzz
+signal, i.e. the targets, the crates they call, the bridge or their
+dependencies: the replay is
 `setarch -R <target> -runs=0 corpus/<target>` and must reproduce the table, or
 the changed signal is the finding.
 
@@ -198,9 +204,14 @@ one fixed directory and isolates workers with an exclusive lock (`Lock`, an
 advisory `flock` held across each check's writes and key derivations), so
 concurrent `-jobs` workers take turns instead of rewriting each other's files
 mid-read: four concurrent replays of the corpus all report the same totals.
-Measured with the default flags: 229 edges / `ft` 273 / `corp` 14/2 127 B in
-40/40 runs, and every input alone is stable in 12/12. The edge total rose from
-219 because the lock path is instrumented. Re-minimizing the corpus against the
+Measured with the default flags: 234 edges / `ft` 278 / `corp` 14/2 127 B in
+40/40 runs (and in four concurrent replays), and every input alone is stable in
+12/12. The edge total rose from 219 because the lock path is instrumented, and
+again from 229 when the contended-lock self-check (`contended_once`) was added to
+the target: while the lock is held a second handle must `WouldBlock`, and an
+unlocked `std::fs::write` must still succeed, which is the executable statement
+of the lock being advisory rather than mandatory. The 14-file corpus still covers
+that path (every input runs the self-check), so the re-minimization did not move. Re-minimizing the corpus against the
 new signal drops five seeds that now add no feature any other seed does (0 new
 files / 0 new features / 0 edges, both directions; no two of the old 19 files
 were byte-identical, so the drop is redundancy, not duplication). The ten units

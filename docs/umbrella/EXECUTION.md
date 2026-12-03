@@ -2786,10 +2786,20 @@ The last movable counter was removed (commit `30acba8b`, 2026-12-03): `cache_key
 scratch directory no longer embeds the process id, so the module paths `cache::key`
 hashes are the same bytes in every process, and workers are isolated by an
 exclusive advisory lock held across each check's writes and key derivations. The
-target replays `229` edges / `ft` 273 / `corp` 14/2 127 B in 40/40 runs and in
-four concurrent replays, and every input alone is stable in 12/12; the corpus was
+target replays `234` edges / `ft` 278 / `corp` 14/2 127 B in 40/40 runs and in
+four concurrent replays, and every input alone is stable in 12/12 (the edge total
+rose 229 → 234 when the lock's self-check landed: see below); the corpus was
 re-minimized to that signal (19 → 14 files, 0 new files / 0 new features / 0 edges
-against the set it replaced, both directions). The push that landed it ran the
+against the set it replaced, both directions). The lock's two halves are now an
+executable self-check (`contended_once`, run once per process before the first
+check): while the lock is held a second handle must fail with
+`TryLockError::WouldBlock`, and an unlocked `std::fs::write` must still succeed.
+That is the statement of the lock being *advisory*: it serialises the `-jobs`
+workers, which cooperate, and deliberately does not stop a process that never
+locks, since the fixed scratch path holds no durable state or secrets. Adding the
+self-check to the target moved `cache_key`'s own signal 229 → 234 edges and
+`ft` 273 → 278; the corpus still covers the new path (14 files, unchanged), and
+no other row moved. The push that landed it ran the
 weekly workflow on the new head: run `47049659030` (created 06:23:27Z, head
 `cdb954f7`) is green — `coverage-guided fuzz targets` 06:23:30Z→06:49:24Z
 (19 steps: the ten per-target 120 s windows, `publish saved crash inputs`,

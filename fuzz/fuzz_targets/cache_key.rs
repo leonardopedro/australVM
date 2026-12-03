@@ -33,17 +33,34 @@ fn scratch() -> &'static Path {
 }
 
 /// The scratch directory's exclusive lock, released by [`Drop`].
+///
+/// It is an **advisory** `flock`: the kernel only makes other `lock` /
+/// `try_lock` callers on the same file wait, and it does not stop a process
+/// that never locks from opening and rewriting these files. That is enough,
+/// and all that is wanted, here: the directory is a fixed path under the
+/// system temp dir, and every writer whose bytes can reach a key is a `-jobs`
+/// worker of this binary, which always takes the lock. A mandatory lock would
+/// need privileges (`F_MANDLOCK`) and would still not bind a process that
+/// writes the files directly; per-process directories were the alternative,
+/// and they broke determinism by putting a different path into every key. So
+/// determinism is defined over cooperating workers only: the scratch dir holds
+/// no durable state or secrets, just per-check inputs regenerated from the
+/// fuzz input, and [`contended_once`] pins both halves of that contract.
 struct Lock(File);
 
 impl Lock {
-    fn acquire() -> Lock {
+    fn open() -> File {
         let path = scratch().join("lock");
-        let file = std::fs::OpenOptions::new()
+        std::fs::OpenOptions::new()
             .create(true)
             .write(true)
             .truncate(false)
             .open(&path)
-            .expect("open the fuzz scratch lock");
+            .expect("open the fuzz scratch lock")
+    }
+
+    fn acquire() -> Lock {
+        let file = Lock::open();
         file.lock().expect("lock the fuzz scratch directory");
         Lock(file)
     }
@@ -53,6 +70,34 @@ impl Drop for Lock {
     fn drop(&mut self) {
         let _ = self.0.unlock();
     }
+}
+
+/// Checks the lock's two properties once per process, before the first check:
+/// while it is held a second handle contends (so `-jobs` workers serialise
+/// rather than interleave), and an unlocked `std::fs::write` still succeeds
+/// (so the lock is advisory, not mandatory). This is the documented contract
+/// the comment on [`Lock`] states, made executable: a lock that stopped
+/// contending would let workers corrupt each other, and a lock that blocked
+/// plain writers would be mandatory, which this design does not rely on.
+fn contended_once() {
+    static ONCE: OnceLock<()> = OnceLock::new();
+    ONCE.get_or_init(|| {
+        let held = Lock::acquire();
+        // A second `open` is a second open file description, so `flock`
+        // contends with it even inside this process.
+        let rival = Lock::open();
+        match rival.try_lock() {
+            Err(std::fs::TryLockError::WouldBlock) => {}
+            other => panic!("a second handle did not contend for the scratch lock: {other:?}"),
+        }
+        let probe = scratch().join("advisory-probe");
+        std::fs::write(&probe, b"advisory, not mandatory")
+            .expect("the lock is advisory: an unlocked write must still be allowed");
+        drop(held);
+        rival
+            .try_lock()
+            .expect("the released scratch lock must not contend");
+    });
 }
 
 fn write(name: &str, bytes: &[u8]) -> PathBuf {
@@ -73,6 +118,7 @@ fn key_of(compiler: &Path, modules: &[PathBuf], liquid: bool) -> Result<String, 
 }
 
 fn check(data: &[u8]) {
+    contended_once();
     let _lock = Lock::acquire();
     let (compiler, module) = data.split_at(data.len() / 2);
     let liquid = data.first().is_some_and(|b| b & 1 == 1);
