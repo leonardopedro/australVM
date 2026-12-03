@@ -16,7 +16,10 @@
 #
 # Requirements: dnx-verify (../dnx), avm-pkg + austral + cps2cell (this
 # repo), rustc (for the executor). Paths can be overridden with DNX_VERIFY,
-# AVM_PKG, AVM_AUSTRAL, AVM_CPS2CELL, AVM_NIXPKG_WORK, AVM_NIXPKG_STORE.
+# AVM_PKG, AVM_AUSTRAL, AVM_CPS2CELL, AVM_NIXPKG_WORK, AVM_NIXPKG_STORE. The
+# digest table is also written as TSV (AVM_NIXPKG_DIGESTS, default
+# target/nix-pkg/digests.tsv), so a CI run's numbers are readable from its
+# artifacts instead of only from the job log.
 #
 #   examples/nix-pkg/run.sh
 #
@@ -107,10 +110,17 @@ digest() { # name, side; print the digest, or `error` when it cannot compare
     sed -n 's/.*"unf_hash":"\([0-9a-f]\{64\}\)".*/\1/p' | head -n1)
   printf '%s' "${d:-error}"
 }
+DIGESTS=${AVM_NIXPKG_DIGESTS:-$WORK/digests.tsv}
+printf 'pair\tnix\taustral\tequal\n' > "$DIGESTS"
 for name in "${names[@]}" precedence; do
-  printf '  %-10s nix=%s austral=%s\n' "$name" \
-    "$(digest "$name" nix)" "$(digest "$name" austral)"
+  nix_digest=$(digest "$name" nix)
+  austral_digest=$(digest "$name" austral)
+  printf '  %-10s nix=%s austral=%s\n' "$name" "$nix_digest" "$austral_digest"
+  equal=no
+  [ "$nix_digest" = "$austral_digest" ] && equal=yes
+  printf '%s\t%s\t%s\t%s\n' "$name" "$nix_digest" "$austral_digest" "$equal" >> "$DIGESTS"
 done
+echo "  digest table: $DIGESTS"
 
 echo "== equivalence (dnx-verify, shared kernel UNF serializer)"
 "$DNX_VERIFY" check --manifest "$DIR/pairs.json"

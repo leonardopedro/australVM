@@ -4,6 +4,15 @@ on:
   push:
     branches:
       - master
+  # One-off measurement: a dispatch may name another dnx commit, so a
+  # candidate converter can be measured against this tree without committing
+  # a pin bump. The scheduled/push path always uses the pinned commit below.
+  workflow_dispatch:
+    inputs:
+      dnx_pin:
+        description: "dnx commit to check out instead of the pin (40 lowercase hex)"
+        required: false
+        type: string
 
 # `make bridge` defaults to `cargo build --offline` (see the Makefile: on the
 # development host a crates.io index refresh never completes). A CI runner has
@@ -483,7 +492,20 @@ jobs:
       # Plain git, not actions/checkout: the paths are outside
       # $GITHUB_WORKSPACE, which actions/checkout refuses.
       - name: Checkout unfer, dynamic-arctic and dnx as siblings
+        env:
+          # Empty on push/PR/schedule, which must use the pin below.
+          DNX_PIN_INPUT: ${{ github.event.inputs.dnx_pin }}
         run: |
+          dnx_pin=${DNX_PIN_INPUT:-543830401c6af4249f87230307e5457019d0ed02}
+          case "$dnx_pin" in
+            *[!0-9a-f]*|?)
+              echo "::error::dnx_pin must be 40 lowercase hex characters (got '$dnx_pin')"
+              exit 1 ;;
+          esac
+          [ "${#dnx_pin}" -eq 40 ] || {
+            echo "::error::dnx_pin must be 40 lowercase hex characters (got '$dnx_pin')"
+            exit 1
+          }
           # `dnx-verify` translates the Austral side with `../unfer/logos` (a
           # path dependency), so the pair digests move with unfer, not only with
           # dnx. unfer `f85c0a5` ("gate Austral emission on the SKU") changed that
@@ -506,7 +528,7 @@ jobs:
           # every pair's Austral digest and made the batch read all-different
           # (the run.sh digest table names each pair's two hashes).
           git clone --filter=blob:none https://github.com/leonardopedro/dnx.git ../dnx
-          git -C ../dnx checkout 543830401c6af4249f87230307e5457019d0ed02
+          git -C ../dnx checkout "$dnx_pin"
 
           # The pins are evidence only if the checkouts are those commits: a
           # clone that silently kept a branch tip would still let every later
@@ -514,8 +536,8 @@ jobs:
           # dnx-verify/unfer. Assert both and name them in the log, so the
           # run that produced a measurement records what it measured.
           test "$(git -C ../unfer rev-parse HEAD)" = 26c292c2208a15ad5d2976063251984d97f7564d
-          test "$(git -C ../dnx rev-parse HEAD)" = 543830401c6af4249f87230307e5457019d0ed02
-          echo "provenance: unfer $(git -C ../unfer rev-parse HEAD) dnx $(git -C ../dnx rev-parse HEAD)"
+          test "$(git -C ../dnx rev-parse HEAD)" = "$dnx_pin"
+          echo "provenance: unfer $(git -C ../unfer rev-parse HEAD) dnx $(git -C ../dnx rev-parse HEAD) dnx_pin=$dnx_pin"
 
       - name: install nix
         uses: nixbuild/nix-quick-install-action@5bb6a3b3abe66fd09bbf250dce8ada94f856a703  # nixbuild/nix-quick-install-action@v30
@@ -551,6 +573,17 @@ jobs:
       # included, as an IEEE-754 bit pattern in the CPS one-word ABI.
       - name: Verify, package and execute the translation pairs
         run: nix develop -c bash ./examples/nix-pkg/run.sh
+
+      # The digest table is the evidence a moved encoding is attributable to a
+      # pair, and a failed run's log is not always retrievable. Upload the TSV
+      # unconditionally: the failing run is the one whose numbers matter.
+      - name: Upload pair digests
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # actions/upload-artifact@v4
+        with:
+          name: nix-pkg-digests
+          path: target/nix-pkg/digests.tsv
+          if-no-files-found: warn
 
       # The execution step above is only meaningful if a broken linker fails
       # it. This control reverts the rel32 fix, rebuilds avm-pkg, and requires

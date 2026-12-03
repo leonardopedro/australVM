@@ -67,7 +67,10 @@ The script, in order:
    (`dnx-verify nix-hash` / `austral-hash`), including `precedence`, before
    the gate runs: when the pinned translator's encoding moves, the table
    names the digest that moved instead of the batch only reporting that all
-   pairs are now different.
+   pairs are now different. The same rows are written as TSV to
+   `target/nix-pkg/digests.tsv` (`pair`, `nix`, `austral`, `equal`), which the
+   `nix-pkg` CI job uploads as the `nix-pkg-digests` artifact, so a run's
+   numbers stay readable without its job log.
 2. **Verifies.** `dnx-verify check --manifest pairs.json` must meet every
    pair's expectation (13 equivalent, `precedence` different). Any mismatch,
    or any pair it cannot compare, aborts.
