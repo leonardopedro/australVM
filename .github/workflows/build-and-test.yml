@@ -484,7 +484,15 @@ jobs:
       # $GITHUB_WORKSPACE, which actions/checkout refuses.
       - name: Checkout unfer, dynamic-arctic and dnx as siblings
         run: |
-          git clone --depth 1 --branch main https://github.com/leonardopedro/unfer.git ../unfer
+          # `dnx-verify` translates the Austral side with `../unfer/logos` (a
+          # path dependency), so the pair digests move with unfer, not only with
+          # dnx. unfer `f85c0a5` ("gate Austral emission on the SKU") changed that
+          # translation: every pair then read `different` (measured 2026-12-03,
+          # 0 equivalent where this commit gives 13), so pin the commit these
+          # pairs were measured against instead of tracking `main` — same reason
+          # as the dnx pin below, and the bridge still builds at this commit.
+          git clone --filter=blob:none https://github.com/leonardopedro/unfer.git ../unfer
+          git -C ../unfer checkout 26c292c2208a15ad5d2976063251984d97f7564d
           git clone --depth 1 --branch main https://github.com/leonardopedro/dynamic-arctic.git ../dynamic-arctic
           # `dnx-verify` is not on dnx's `main` — the path returns 404 there and
           # the crate lives on `feat/dnx-verify` (measured 2026-11-23), so a
