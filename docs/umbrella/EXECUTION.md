@@ -2825,9 +2825,14 @@ targets` 09:27:41Z→09:52:20Z (19 steps: the ten per-target 120 s windows,
 `publish saved crash inputs`, `upload crash artifacts`) and `Miri and
 AddressSanitizer lane` 09:27:42Z→09:32:41Z (8 steps, `run the nightly lane`
 included), both `success`, no failed/cancelled/skipped step. This is the
-measured cost of a `fuzz/**` docs edit: it re-runs the whole weekly lane.
+measured cost of a `fuzz/**` docs edit: it re-runs the whole weekly lane. The
+contended-lock self-check (`f9ab465e`) ran it a sixth time: run
+`47085060935` (created 10:20:30Z) is green — `coverage-guided fuzz targets`
+10:20:32Z→10:46:24Z (19 steps) and `Miri and AddressSanitizer lane`
+10:20:32Z→10:24:19Z (8 steps), both `success`, no
+failed/cancelled/skipped step, so `contended_once` holds on the runner too.
 
-The workflow has 25 runs so far and **every one is a `push` run: no `schedule`
+The workflow has 26 runs so far and **every one is a `push` run: no `schedule`
 event has fired yet** (`?event=schedule` → `total_count` 0), so the scheduled
 lane itself is still unverified and the first possible one is Monday 2026-12-07
 04:00 UTC (the workflow landed after Monday 2026-11-30 04:00 UTC, and the
