@@ -2834,9 +2834,14 @@ contended-lock self-check (`f9ab465e`) ran it a sixth time: run
 `47085060935` (created 10:20:30Z) is green — `coverage-guided fuzz targets`
 10:20:32Z→10:46:24Z (19 steps) and `Miri and AddressSanitizer lane`
 10:20:32Z→10:24:19Z (8 steps), both `success`, no
-failed/cancelled/skipped step, so `contended_once` holds on the runner too.
+failed/cancelled/skipped step, so `contended_once` holds on the runner too. The
+fuzz-README measurement (`c4de1724`) ran it a seventh time: run
+`47091757717` (created 11:00:55Z) is green — `coverage-guided fuzz targets`
+11:00:58Z→11:26:45Z (19 steps) and `Miri and AddressSanitizer lane`
+11:00:58Z→11:04:44Z (8 steps), both `success`, no
+failed/cancelled/skipped step.
 
-The workflow has 26 runs so far and **every one is a `push` run: no `schedule`
+The workflow has 27 runs so far and **every one is a `push` run: no `schedule`
 event has fired yet** (`?event=schedule` → `total_count` 0), so the scheduled
 lane itself is still unverified and the first possible one is Monday 2026-12-07
 04:00 UTC (the workflow landed after Monday 2026-11-30 04:00 UTC, and the
