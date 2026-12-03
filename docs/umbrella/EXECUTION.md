@@ -2796,11 +2796,15 @@ weekly workflow on the new head: run `47049659030` (created 06:23:27Z, head
 `upload crash artifacts`) and `Miri and AddressSanitizer lane`
 06:23:30Z→06:27:05Z (8 steps, `run the nightly lane` included), both `success`
 with no failed, cancelled or skipped step; the two `Node.js 20 is deprecated`
-warnings come from the workflow's own actions. The next *scheduled* run (Monday
+warnings come from the workflow's own actions. The docs commit `18cfe939` ran
+the same workflow again: run `47053417021` (created 06:52:43Z) is green as
+well — `coverage-guided fuzz targets` 06:52:46Z→07:17:34Z and `Miri and
+AddressSanitizer lane` 06:52:46Z→06:56:11Z, both `success`, no
+failed/cancelled/skipped step. The next *scheduled* run (Monday
 2026-12-07 04:00 UTC) cannot be observed before it happens: `workflow_dispatch`
-needs a token this environment does not have (HTTP 401), so this same-workflow
-push run on the pushed head is the evidence that it runs green, not the scheduled
-run itself.
+needs a token this environment does not have (HTTP 401), so these same-workflow
+push runs on the pushed head are the evidence that it runs green, not the
+scheduled run itself.
 
 ## U24 — full `build` lane verification (2026-12-01)
 
