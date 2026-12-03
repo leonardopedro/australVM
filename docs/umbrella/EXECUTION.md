@@ -2870,15 +2870,19 @@ change: `cargo +nightly fuzz run cache_key --fuzz-dir fuzz --
 -max_total_time=60 -print_final_stats=1` → **20 366 units in 61 s**, `cov: 235`
 (the committed edge total, so the shorter window still reaches the full
 committed signal) and 46 new units, which were removed again so the committed
-corpus stays the minimized fixed point. The expected `fuzz` job cost falls from
-~24 to ~14 minutes; that figure is arithmetic, not a runner measurement — no
-run at the new budget has been observed yet, so the `yaml.safe_load` parse is
-the only check on it so far. The trade is explicit: a defect needing more than 60 s
-of exploration is now reachable only from a longer local run.
+corpus stays the minimized fixed point. The push that landed it (`40d33531`) ran
+the lane at the new budget: run `47132904212` (created 14:58:23Z) is green —
+`coverage-guided fuzz targets` 14:58:26Z→15:13:11Z (**14m45s**, down from
+~24 minutes; the first window takes 4m45s because it compiles the targets and the rest are ~62 s each; the steps are the ten one-minute windows plus
+`publish saved crash inputs` and `upload crash artifacts`) and `Miri and
+AddressSanitizer lane`
+14:58:26Z→15:02:59Z, both `success` with no failed, cancelled or skipped step.
+The trade is explicit: a defect needing more than 60 s of exploration is now
+reachable only from a longer local run.
 
-The workflow has 29 runs so far and **all of them are `push` runs, including
+The workflow has 30 runs so far and **all of them are `push` runs, including
 the parse failure above; no `schedule` event has fired yet** (`?event=schedule`
-→ `total_count` 0, re-checked 2026-12-03 12:33 UTC). The Monday 2026-12-07
+→ `total_count` 0, re-checked 2026-12-03 15:15 UTC). The Monday 2026-12-07
 04:00 UTC scheduled run the request asked about **cannot exist yet**: today is
 2026-12-03, so no scheduled run can be observed or recorded until Monday.
 The earliest run it could have had is 2026-11-30T15:59:43Z (the workflow

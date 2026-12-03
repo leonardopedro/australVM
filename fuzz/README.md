@@ -253,7 +253,9 @@ that window. The window was 120 s while docs-only pushes still bought runs; at
 60 s `cache_key` runs 20 366 units in 61 s, reaches the full committed signal
 (`cov: 235`, the table's edge total) and adds 46 units, which are dropped from
 the committed set rather than appended — the committed corpus stays the
-minimized fixed point.
+minimized fixed point. The first runner run at the new budget
+(`47132904212`, 2026-12-03) is green: all ten windows `success` and the `fuzz`
+job takes 14m45s, down from ~24 minutes.
 
 Remaining known limit: halving the window halves the inputs libFuzzer draws, so a
 defect that needs more than 60 s of exploration can now be found only by a longer

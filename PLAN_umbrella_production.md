@@ -1611,10 +1611,13 @@ boundaries, and `.github/workflows/umbrella-weekly.yml`.
   on this host: `cache_key` at 60 s reports **20 366 units in 61 s**, `cov: 235`
   — the full committed edge total, so the shorter window still reaches the
   signal the corpus was minimized against — and 46 new units, dropped
-  afterwards so the committed corpus stays the minimized fixed point. Expected
-  job cost ~14 minutes, arithmetic rather than a runner measurement: no run at
-  the new budget has been observed yet. Trade: a defect that needs more than
-  60 s of exploration is now reachable only from a longer local run.
+  afterwards so the committed corpus stays the minimized fixed point. The push
+  that landed it (`40d33531`) ran the lane green at the new budget: run
+  `47132904212` has `fuzz` 14:58:26Z→15:13:11Z = **14m45s** (its first window
+  takes 4m45s because it compiles the targets; the nine after it are ~62 s
+  each) against ~24 minutes before, and `nightly-lane` green at 14:58:26Z→
+  15:02:59Z. Trade: a defect that needs more than 60 s of exploration is now
+  reachable only from a longer local run.
 
 - **Done (step 14, 2026-12-01 — project JSON and CLI targets, longer run,
   minimized corpora):** **new** `fuzz/fuzz_targets/project_json.rs` and
