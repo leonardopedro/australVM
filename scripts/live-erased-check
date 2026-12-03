@@ -1,0 +1,978 @@
+#!/usr/bin/env python3
+"""live-erased-check — L14.2's live/erased rules, executable.
+
+`docs/LIVE_ERASED.md` states the model: quantities `0`/`1`/`+`, a lambda's
+capture set, packs transparent to the field's quantity, match arms joined
+rather than added, a proof match that is a dead region, and structural
+descent on live self-calls. This script decides that model over a small core
+and carries a built-in suite with an accepted and a refused program for
+every rule.
+
+It also decides the same cases under `LinearityCheck`'s exact-consumption
+permission (`exact=True`, `docs/LIVE_ERASED.md` "Relation to
+`LinearityCheck`") and asserts which cases move. Those two directions are
+what make the relation a measurement rather than a claim: the model must
+accept every case exact consumption accepts, and the cases where it accepts
+more must be exactly the two the relation names.
+
+The suite is the control: each accepted case must check, each refused case
+must be refused, and each refusal is asserted to fail for the *named* rule,
+so a checker that accepted everything fails the refusals and one that refused
+everything fails the acceptances. Run with no arguments; `--list` prints the
+cases.
+
+This is the declarative half of L14.2, not the card's whole exit. Runtime
+erasure and foreign models are still open and are named in the plan.
+"""
+
+import argparse
+import sys
+
+Q0, Q1, QM = "0", "1", "+"
+QORDER = {Q0: 0, Q1: 1, QM: 2}
+
+U32 = ("u32",)
+BOOL = ("bool",)
+NAT = ("nat",)
+EQ = ("proof", "eq")
+EMPTY = ("proof", "empty")
+PPAIR = ("proof", "pair")
+
+
+def fn(a, b):
+    return ("fn", a, b)
+
+
+def pack(a):
+    return ("pack", a)
+
+
+def is_proof(t):
+    return t[0] == "proof"
+
+
+def qty(t):
+    """The quantity a type fixes for its binders."""
+    if is_proof(t):
+        return Q0
+    if t[0] in ("fn", "pack"):
+        return Q1
+    return QM
+
+
+# `LinearityCheck`'s exact-consumption mode (L14.2's relation). Off by
+# default: the model states at-most-once uses.
+EXACT = False
+
+# The descent control: when this is set, every argument counts as smaller.
+DESCENT_PERMISSIVE = False
+
+# The erasure mutation: when this is set, a use in a dead position is counted
+# as a live use. The erasure invariant below must then fail.
+DEAD_COUNTS = False
+
+# The foreign-admission mutation: when this is set, an affine argument may
+# enter a parameter the foreign model declares duplicable.
+ADMIT_COPY = False
+
+# The usage map of the most recent case's body, before the top-level binders
+# are closed. `None` until a case has been decided.
+LAST_BODY = None
+
+# The admitted foreign models of the case being decided: name -> (q, A, B),
+# where `q` is the quantity the foreign declaration promises for its
+# parameter. An opaque call is checked against this table and nothing else.
+FOREIGN = {}
+
+# The recursion frames, innermost last. Each is the `fix` being checked: the
+# function's name, the recursive parameter, and the names known structurally
+# smaller than that parameter.
+FRAMES = []
+
+
+class Refused(Exception):
+    def __init__(self, rule, message):
+        super().__init__(message)
+        self.rule = rule
+        self.message = message
+
+
+def type_name(t):
+    if t[0] == "proof":
+        return {"eq": "Eq", "empty": "Empty", "pair": "proof pair"}[t[1]]
+    if t[0] == "fn":
+        return f"({type_name(t[1])} -> {type_name(t[2])})"
+    if t[0] == "pack":
+        return f"Pack {type_name(t[1])}"
+    return {"u32": "U32", "bool": "Bool", "nat": "Nat"}[t[0]]
+
+
+def add(*maps):
+    out = {}
+    for m in maps:
+        for k, v in m.items():
+            out[k] = min(2, out.get(k, 0) + v)
+    return out
+
+
+def join(*maps):
+    out = {}
+    for m in maps:
+        for k, v in m.items():
+            out[k] = max(out.get(k, 0), v)
+    return out
+
+
+def close(us, name, q, t):
+    """Hold one binder's measured usage to its declared quantity."""
+    measured = us.get(name, 0)
+    if q == Q0 and measured > 0:
+        raise Refused(
+            "live-use-of-erased",
+            f"{name} is erased but used {measured} time(s) in live code",
+        )
+    if q == Q1 and measured > 1:
+        rule = "closure-copied" if t[0] == "fn" else "quantity-exceeded"
+        raise Refused(rule, f"{name} is affine but used {measured} times")
+    if q == Q1 and EXACT and measured == 0:
+        raise Refused(
+            "unconsumed-live",
+            f"{name} is affine but never used on this path",
+        )
+    out = dict(us)
+    out.pop(name, None)
+    return out
+
+
+def expect(actual, wanted, what):
+    if actual != wanted:
+        raise Refused(
+            "type-mismatch",
+            f"{what}: expected {type_name(wanted)}, got {type_name(actual)}",
+        )
+
+
+def infer(term, ctx):
+    """The type of the term forms the suite needs as a scrutinee/callee."""
+    tag = term[0]
+    if tag == "var":
+        if term[1] not in ctx:
+            raise Refused("type-mismatch", f"{term[1]} is not in scope")
+        return ctx[term[1]][0]
+    if tag == "u32":
+        return U32
+    if tag == "bool":
+        return BOOL
+    if tag == "proof":
+        return {"eq": EQ, "empty": EMPTY, "pair": PPAIR}[term[1]]
+    if tag == "zero":
+        return NAT
+    if tag == "fix":
+        return fn(term[3], term[4])
+    if tag == "fapp":
+        if term[1] not in FOREIGN:
+            raise Refused("foreign-unmodelled",
+                          f"{term[1]} has no admitted model")
+        return FOREIGN[term[1]][2]
+    raise Refused("type-mismatch", f"{tag} has no inferred type in this core")
+
+
+def smaller(term):
+    """Is `term` known structurally smaller than the recursive parameter?"""
+    if DESCENT_PERMISSIVE:
+        return True
+    frame = FRAMES[-1]
+    return term[0] == "var" and term[1] in frame["small"]
+
+
+def descend(scrutinee, binder):
+    """A match on the parameter or on a smaller value yields a smaller value."""
+    frame = FRAMES[-1]
+    if scrutinee[0] != "var":
+        return
+    if scrutinee[1] == frame["param"] or scrutinee[1] in frame["small"]:
+        frame["small"].add(binder)
+
+
+def arms_consistent(maps, ctx, what):
+    """`LinearityCheck`'s per-arm state consistency, in exact mode only.
+
+    The model joins the arms' usage, which is what makes branch duplication
+    legal; it says nothing about a binder used on one path and not the other.
+    Ordinary `LinearityCheck` does: the arms must leave every linear-ish
+    binder in the same state, so one-sided use is refused.
+    """
+    if not EXACT:
+        return
+    for name, (_, q) in ctx.items():
+        if q != Q1:
+            continue
+        seen = sorted({m.get(name, 0) for m in maps})
+        if seen[-1] > 1:
+            # `LinearityCheck` refuses a repeated appearance inside an arm
+            # while it checks that arm, before it compares the arms; that is
+            # `close`'s refusal here, and it wins over this one.
+            continue
+        if len(seen) > 1:
+            raise Refused(
+                "branch-inconsistent",
+                f"{name} is used differently in the arms of {what}: {seen}",
+            )
+
+
+def check(term, ty, demand, ctx):
+    """`Γ ⊢ term : ty ~ u`, returning the usage map.
+
+    `demand` is "live" or "dead". A proof result type is a dead region: every
+    term checked at a proof type is checked dead, which is why a proof binder
+    costs nothing there.
+    """
+    if is_proof(ty):
+        demand = "dead"
+    tag = term[0]
+
+    if tag == "var":
+        name = term[1]
+        if name not in ctx:
+            raise Refused("type-mismatch", f"{name} is not in scope")
+        t, q = ctx[name]
+        expect(t, ty, name)
+        if demand == "live" and q == Q0:
+            raise Refused(
+                "live-use-of-erased", f"{name} is an erased proof used live"
+            )
+        if q == Q0:
+            # Runtime erasure: an erased binder is never a runtime use. It is
+            # not counted, so lowering it to nothing is the identity.
+            return {name: 1 if DEAD_COUNTS else 0}
+        return {name: 1 if demand == "live" else 0}
+
+    if tag == "u32":
+        expect(U32, ty, "literal")
+        return {}
+
+    if tag == "bool":
+        expect(BOOL, ty, "literal")
+        return {}
+
+    if tag == "proof":
+        expect({"eq": EQ, "empty": EMPTY}[term[1]], ty, "proof term")
+        return {}
+
+    if tag == "ppair":
+        expect(PPAIR, ty, "proof pair")
+        return add(
+            check(term[1], infer(term[1], ctx), "dead", ctx),
+            check(term[2], infer(term[2], ctx), "dead", ctx),
+        )
+
+    if tag == "lam":
+        _, name, A, body = term
+        if ty[0] != "fn":
+            raise Refused("type-mismatch", f"a lambda checked at {type_name(ty)}")
+        expect(ty[1], A, "lambda parameter")
+        q = qty(A)
+        inner = dict(ctx)
+        inner[name] = (A, q)
+        us = check(body, ty[2], "live", inner)
+        return close(us, name, q, A)
+
+    if tag == "fix":
+        _, fname, xname, A, B, body = term
+        expect(fn(A, B), ty, "recursive definition")
+        inner = dict(ctx)
+        inner[xname] = (A, qty(A))
+        inner[fname] = (fn(A, B), QM)
+        FRAMES.append({"name": fname, "param": xname, "small": set()})
+        try:
+            us = check(body, B, "live", inner)
+        finally:
+            FRAMES.pop()
+        us = close(us, xname, qty(A), A)
+        return close(us, fname, QM, fn(A, B))
+
+    if tag == "nmatch":
+        _, scrutinee, zero_body, kname, succ_body = term
+        us = check(scrutinee, NAT, "live", ctx)
+        u0 = check(zero_body, ty, demand, ctx)
+        inner = dict(ctx)
+        inner[kname] = (NAT, QM)
+        if FRAMES:
+            descend(scrutinee, kname)
+        u1 = check(succ_body, ty, demand, inner)
+        u1 = close(u1, kname, QM, NAT)
+        return add(us, join(u0, u1))
+
+    if tag == "fapp":
+        _, name, arg = term
+        if name not in FOREIGN:
+            raise Refused(
+                "foreign-unmodelled",
+                f"{name} is called with no separately admitted model",
+            )
+        pq, pty, rty = FOREIGN[name]
+        expect(rty, ty, f"{name}'s declared result")
+        # Admission: an affine value may not be handed to a parameter the
+        # foreign model declares duplicable, because the model is then
+        # entitled to copy it.
+        if not ADMIT_COPY and pq == QM and arg[0] == "var" and arg[1] in ctx:
+            _, aq = ctx[arg[1]]
+            if aq == Q1:
+                raise Refused(
+                    "foreign-copy-admission",
+                    f"{arg[1]} is affine but {name} declares a `+` parameter",
+                )
+        return check(arg, pty, "dead" if pq == Q0 else "live", ctx)
+
+    if tag == "app":
+        _, callee, arg = term
+        if FRAMES and callee == FRAMES[-1]["name"]:
+            # A self-call is a code pointer, not a resource: only the argument
+            # is counted. The recursion's own condition is structural descent,
+            # and it binds live calls only, because an erased call is never
+            # evaluated.
+            ft = ctx[FRAMES[-1]["name"]][0]
+            expect(ft[2], ty, f"{callee}'s result")
+            ua = check(arg, ft[1], "live", ctx)
+            if demand == "live" and not smaller(arg):
+                raise Refused(
+                    "live-call-without-descent",
+                    f"{callee} is called on {arg!r}, which is not known "
+                    "structurally smaller than its parameter",
+                )
+            return ua
+        # The core restricts the callee to a variable, so its type is in scope.
+        ct = infer(("var", callee), ctx)
+        if ct[0] != "fn":
+            raise Refused("type-mismatch", f"{callee} is not a function")
+        expect(ct[2], ty, f"{callee}'s result")
+        uf = check(("var", callee), ct, "live", ctx)
+        ua = check(arg, ct[1], "live", ctx)
+        return add(uf, ua)
+
+    if tag == "pack":
+        if ty[0] != "pack":
+            raise Refused("type-mismatch", f"a pack checked at {type_name(ty)}")
+        field = ty[1]
+        d = "dead" if is_proof(field) else "live"
+        return check(term[1], field, d, ctx)
+
+    if tag == "unpack":
+        _, name, x, body = term
+        pty = infer(("var", name), ctx)
+        if pty[0] != "pack":
+            raise Refused("type-mismatch", f"{name} is not a pack")
+        field = pty[1]
+        up = check(("var", name), pty, "live", ctx)
+        q = qty(field)
+        inner = dict(ctx)
+        inner[x] = (field, q)
+        ub = check(body, ty, demand, inner)
+        ub = close(ub, x, q, field)
+        return add(up, ub)
+
+    if tag == "match":
+        _, scrut, arms = term
+        sty = infer(scrut, ctx)
+        if is_proof(sty):
+            if not is_proof(ty):
+                raise Refused(
+                    "live-match-on-erased",
+                    "a proof scrutinee matched at a live result "
+                    f"({type_name(ty)})",
+                )
+            us = check(scrut, sty, "dead", ctx)
+            outs = []
+            for field, body in arms:
+                inner = dict(ctx)
+                if field is not None:
+                    inner["_field"] = (field, qty(field))
+                ub = check(body, ty, "dead", inner)
+                if field is not None:
+                    ub = close(ub, "_field", qty(field), field)
+                outs.append(ub)
+            return add(us, join_arms(outs, ctx, "a match"))
+        us = check(scrut, sty, "live", ctx)
+        outs = []
+        for field, body in arms:
+            inner = dict(ctx)
+            if field is not None:
+                inner["_field"] = (field, qty(field))
+            ub = check(body, ty, demand, inner)
+            if field is not None:
+                ub = close(ub, "_field", qty(field), field)
+            outs.append(ub)
+        return add(us, join_arms(outs, ctx, "a proof match"))
+
+    if tag == "let":
+        _, name, A, e1, e2 = term
+        d = "dead" if is_proof(A) else "live"
+        u1 = check(e1, A, d, ctx)
+        q = qty(A)
+        inner = dict(ctx)
+        inner[name] = (A, q)
+        u2 = check(e2, ty, demand, inner)
+        u2 = close(u2, name, q, A)
+        return add(u1, u2)
+
+    raise Refused("type-mismatch", f"unknown term {tag}")
+
+
+def join_arms(outs, ctx, what):
+    arms_consistent(outs, ctx, what)
+    return join(*outs) if outs else {}
+
+
+def decide(case, exact=False):
+    """Decide one case. `exact` selects `LinearityCheck`'s permission."""
+    global EXACT, LAST_BODY, FOREIGN
+    EXACT = exact
+    FOREIGN = dict(case.get("foreign", {}))
+    FRAMES.clear()
+    ctx = {name: (t, qty(t)) for name, t in case["params"]}
+    try:
+        us = check(case["body"], case["result"], "live", ctx)
+        LAST_BODY = (dict(us), ctx)
+        for name in ctx:
+            us = close(us, name, ctx[name][1], ctx[name][0])
+    except Refused as e:
+        return "refused", e.rule, e.message
+    finally:
+        EXACT = False
+    return "accepted", None, None
+
+
+def u32(n):
+    return ("u32", n)
+
+
+def eq():
+    return ("proof", "eq")
+
+
+def var(n):
+    return ("var", n)
+
+
+def app(f, arg):
+    return ("app", f, arg)
+
+
+CASES = [
+    {
+        "name": "data-copied-twice",
+        "why": "a `+` binder may be read many times, even on one path",
+        "params": [("x", U32)],
+        "body": ("let", "a", U32, var("x"),
+                 ("let", "b", U32, var("x"), u32(1))),
+        "result": U32,
+        "expected": "accepted",
+    },
+    {
+        "name": "branch-duplication-allowed",
+        "why": "one closure use in each arm joins to one use, not two",
+        "params": [("b", BOOL), ("f", fn(U32, U32)), ("x", U32)],
+        "body": ("match", var("b"),
+                 [(None, app("f", var("x"))), (None, app("f", var("x")))]),
+        "result": U32,
+        "expected": "accepted",
+    },
+    {
+        "name": "branch-duplication-refused",
+        "why": "two uses inside one arm add, and an affine closure cannot pay",
+        "params": [("b", BOOL), ("f", fn(U32, U32)), ("x", U32)],
+        "body": ("match", var("b"),
+                 [(None, app("f", app("f", var("x")))), (None, var("x"))]),
+        "result": U32,
+        "expected": "refused",
+        "rule": "closure-copied",
+    },
+    {
+        "name": "pack-closure-once",
+        "why": "a pack does not change the field's quantity; one use is paid",
+        "params": [("p", pack(fn(U32, U32)))],
+        "body": ("unpack", "p", "f", app("f", u32(1))),
+        "result": U32,
+        "expected": "accepted",
+    },
+    {
+        "name": "pack-closure-copy",
+        "why": "the closure from a pack is still affine, so two uses are refused",
+        "params": [("p", pack(fn(U32, U32)))],
+        "body": ("unpack", "p", "f", app("f", app("f", u32(1)))),
+        "result": U32,
+        "expected": "refused",
+        "rule": "closure-copied",
+    },
+    {
+        "name": "pack-data-copied",
+        "why": "a pack of `U32` yields duplicable data, not an affine value",
+        "params": [("p", pack(U32))],
+        "body": ("unpack", "p", "k",
+                 ("let", "a", U32, var("k"),
+                  ("let", "b", U32, var("k"), u32(1)))),
+        "result": U32,
+        "expected": "accepted",
+    },
+    {
+        "name": "live-escape",
+        "why": "a proof scrutinee may not be matched at a live result type",
+        "params": [("p", EQ)],
+        "body": ("match", var("p"), [(None, u32(1))]),
+        "result": U32,
+        "expected": "refused",
+        "rule": "live-match-on-erased",
+    },
+    {
+        "name": "proof-match-dead",
+        "why": "the same proof match is legal when the result is a proof",
+        "params": [("p", EMPTY)],
+        "body": ("match", var("p"), []),
+        "result": EQ,
+        "expected": "accepted",
+    },
+    {
+        "name": "erased-argument",
+        "why": "a proof argument sits in a dead position, so passing it costs nothing",
+        "params": [("p", EQ), ("g", fn(EQ, U32))],
+        "body": app("g", var("p")),
+        "result": U32,
+        "expected": "accepted",
+    },
+    {
+        "name": "erased-reuse",
+        "why": "two dead uses of one proof cost nothing, as the corpus records",
+        "params": [("p", EQ)],
+        "body": ("ppair", var("p"), var("p")),
+        "result": PPAIR,
+        "expected": "accepted",
+    },
+    {
+        "name": "capture-once",
+        "why": "a closure may capture a live value once when it is built",
+        "params": [("x", U32)],
+        "body": ("lam", "y", U32,
+                 ("let", "z", U32, var("x"),
+                  ("let", "w", U32, var("y"), u32(1)))),
+        "result": fn(U32, U32),
+        "expected": "accepted",
+    },
+    {
+        "name": "capture-twice",
+        "why": "capturing the same affine closure twice is a copied capture",
+        "params": [("x", fn(U32, U32))],
+        "body": ("lam", "y", U32,
+                 ("let", "z", U32, app("x", var("y")),
+                  ("let", "w", U32, app("x", var("y")), u32(1)))),
+        "result": fn(U32, U32),
+        "expected": "refused",
+        "rule": "closure-copied",
+    },
+    {
+        "name": "struct-descent-accepted",
+        "why": "a live self-call on the matched predecessor descends",
+        "params": [],
+        "body": ("fix", "f", "n", NAT, U32,
+                 ("nmatch", var("n"), u32(0), "k", app("f", var("k")))),
+        "result": fn(NAT, U32),
+        "expected": "accepted",
+    },
+    {
+        "name": "struct-descent-refused",
+        "why": "a live self-call on the parameter itself does not descend",
+        "params": [],
+        "body": ("fix", "f", "n", NAT, U32,
+                 ("nmatch", var("n"), u32(0), "k", app("f", var("n")))),
+        "result": fn(NAT, U32),
+        "expected": "refused",
+        "rule": "live-call-without-descent",
+    },
+    {
+        "name": "struct-descent-unrelated",
+        "why": "a live self-call on an unrelated `Nat` does not descend",
+        "params": [("m", NAT)],
+        "body": ("fix", "f", "n", NAT, U32,
+                 ("nmatch", var("n"), u32(0), "k", app("f", var("m")))),
+        "result": fn(NAT, U32),
+        "expected": "refused",
+        "rule": "live-call-without-descent",
+    },
+    {
+        "name": "struct-descent-nested",
+        "why": "descent composes: matching the predecessor's predecessor",
+        "params": [],
+        "body": ("fix", "f", "n", NAT, U32,
+                 ("nmatch", var("n"), u32(0), "k",
+                  ("nmatch", var("k"), u32(1), "kk",
+                   app("f", var("kk"))))),
+        "result": fn(NAT, U32),
+        "expected": "accepted",
+    },
+    {
+        "name": "struct-descent-erased-call",
+        "why": "an erased self-call is never evaluated, so it needs no descent",
+        "params": [],
+        "body": ("fix", "f", "n", NAT, EQ,
+                 ("nmatch", var("n"), eq(), "k", app("f", var("n")))),
+        "result": fn(NAT, EQ),
+        "expected": "accepted",
+    },
+    {
+        "name": "branch-one-sided-use",
+        "why": "one arm uses the closure, the other does not",
+        "params": [("b", BOOL), ("f", fn(U32, U32)), ("x", U32)],
+        "body": ("match", var("b"),
+                 [(None, app("f", var("x"))), (None, var("x"))]),
+        "result": U32,
+        "expected": "accepted",
+    },
+    {
+        "name": "live-drop",
+        "why": "an at-most-once binder may be dropped; exact use may not",
+        "params": [("f", fn(U32, U32))],
+        "body": u32(1),
+        "result": U32,
+        "expected": "accepted",
+    },
+    {
+        "name": "foreign-admitted-affine",
+        "why": "an opaque call is checked against its declared `1` parameter",
+        "params": [("f", fn(U32, U32))],
+        "foreign": {"run": (Q1, fn(U32, U32), U32)},
+        "body": ("fapp", "run", var("f")),
+        "result": U32,
+        "expected": "accepted",
+    },
+    {
+        "name": "foreign-unmodelled",
+        "why": "a foreign call with no separately admitted model is refused",
+        "params": [("f", fn(U32, U32))],
+        "body": ("fapp", "run", var("f")),
+        "result": U32,
+        "expected": "refused",
+        "rule": "foreign-unmodelled",
+    },
+    {
+        "name": "foreign-copy-admission",
+        "why": "an affine value cannot enter a declared duplicable parameter",
+        "params": [("f", fn(U32, U32))],
+        "foreign": {"dup": (QM, fn(U32, U32), U32)},
+        "body": ("fapp", "dup", var("f")),
+        "result": U32,
+        "expected": "refused",
+        "rule": "foreign-copy-admission",
+    },
+    {
+        "name": "foreign-erased-dead",
+        "why": "a declared `0` parameter is a dead position, so a proof is free",
+        "params": [("p", EQ)],
+        "foreign": {"check": (Q0, EQ, U32)},
+        "body": ("fapp", "check", var("p")),
+        "result": U32,
+        "expected": "accepted",
+    },
+    {
+        "name": "foreign-result-affine",
+        "why": "an affine foreign result is affine, so two uses are refused",
+        "params": [("x", U32)],
+        "foreign": {"mk": (QM, U32, fn(U32, U32))},
+        "body": ("let", "g", fn(U32, U32), ("fapp", "mk", var("x")),
+                 ("let", "a", U32, app("g", u32(1)),
+                  ("let", "b", U32, app("g", u32(2)), u32(0)))),
+        "result": U32,
+        "expected": "refused",
+        "rule": "closure-copied",
+    },
+]
+
+# The relation to `LinearityCheck`'s exact-consumption permission, stated as
+# a verdict table: the model accepts every case the exact rule accepts, and
+# accepts more in exactly the cases below. A missing row or a wrong row fails.
+RELATION = {
+    "data-copied-twice": ("accepted", None),
+    "branch-duplication-allowed": ("accepted", None),
+    "branch-duplication-refused": ("refused", "closure-copied"),
+    "pack-closure-once": ("accepted", None),
+    "pack-closure-copy": ("refused", "closure-copied"),
+    "pack-data-copied": ("accepted", None),
+    "live-escape": ("refused", "live-match-on-erased"),
+    "proof-match-dead": ("accepted", None),
+    "erased-argument": ("accepted", None),
+    "erased-reuse": ("accepted", None),
+    "capture-once": ("accepted", None),
+    "capture-twice": ("refused", "closure-copied"),
+    "struct-descent-accepted": ("accepted", None),
+    "struct-descent-refused": ("refused", "live-call-without-descent"),
+    "struct-descent-unrelated": ("refused", "live-call-without-descent"),
+    "struct-descent-nested": ("accepted", None),
+    "struct-descent-erased-call": ("accepted", None),
+    "branch-one-sided-use": ("refused", "branch-inconsistent"),
+    "live-drop": ("refused", "unconsumed-live"),
+    "foreign-admitted-affine": ("accepted", None),
+    "foreign-unmodelled": ("refused", "foreign-unmodelled"),
+    "foreign-copy-admission": ("refused", "foreign-copy-admission"),
+    "foreign-erased-dead": ("accepted", None),
+    "foreign-result-affine": ("refused", "closure-copied"),
+}
+
+# Cases where the model accepts and exact consumption refuses. This is the
+# measurable difference: the model is at-most-once, so it permits a live binder
+# to be dropped and a closure used on only one arm path.
+MODEL_ONLY = {"branch-one-sided-use", "live-drop"}
+
+
+def cases():
+    out = []
+    for case in CASES:
+        c = dict(case)
+        c["params"] = list(case["params"]) + list(case.get("params_extra", []))
+        out.append(c)
+    return out
+
+
+COPY_CASES = {
+    "branch-duplication-refused",
+    "pack-closure-copy",
+    "capture-twice",
+}
+
+
+def falsification_control() -> None:
+    """A permissive usage rule must flip the copy refusals, and only them.
+
+    A suite that only checks its own verdicts cannot tell a checker from one
+    that refuses nothing, so the same cases are re-decided with `close` made
+    permissive (every binder may be used any number of times). The three
+    affine-copy refusals must become accepted; restoring the rule must refuse
+    them again. `live-escape` is not a usage case and must stay refused.
+    """
+    global close
+    real = close
+
+    def permissive(us, name, q, t):
+        out = dict(us)
+        out.pop(name, None)
+        return out
+
+    close = permissive
+    try:
+        loose = {c["name"]: decide(c)[0] for c in cases()
+                 if c["name"] in COPY_CASES | {"live-escape"}}
+    finally:
+        close = real
+
+    bad = [n for n in COPY_CASES if loose.get(n) != "accepted"]
+    if bad:
+        print(f"[FAIL] control: a permissive close did not accept {', '.join(bad)}")
+        sys.exit(1)
+    if loose.get("live-escape") != "refused":
+        print("[FAIL] control: a permissive close also accepted the live escape")
+        sys.exit(1)
+    bad = [c["name"] for c in cases()
+           if c["name"] in COPY_CASES and decide(c)[0] != "refused"]
+    if bad:
+        print(f"[FAIL] control: restoring close did not refuse {', '.join(bad)}")
+        sys.exit(1)
+    print("[pass] control: a permissive close flips exactly the three copy refusals")
+
+
+def relation_control() -> None:
+    """The verdicts against `LinearityCheck`'s exact-consumption rule.
+
+    Every case in `CASES` must have a row in `RELATION`, so a new case cannot
+    be added without stating how it relates. The model must agree with the exact
+    rule on every other case, accept the exact rule's acceptances, and differ
+    only in `MODEL_ONLY` — with the exact rule refusing each one by its named
+    rule. The reverse direction is checked too: a case exact accepts and the
+    model refuses is a relation the model does not claim.
+    """
+    names = {c["name"] for c in cases()}
+    missing = sorted(names - set(RELATION))
+    if missing:
+        print(f"[FAIL] relation: no row for {', '.join(missing)}")
+        sys.exit(1)
+    extra = sorted(set(RELATION) - names)
+    if extra:
+        print(f"[FAIL] relation: row names no case: {', '.join(extra)}")
+        sys.exit(1)
+
+    differ = set()
+    for c in cases():
+        model = decide(c)[0]
+        exact, rule = decide(c, exact=True)[0], decide(c, exact=True)[1]
+        want_exact, want_rule = RELATION[c["name"]]
+        if exact != want_exact:
+            print(f"[FAIL] relation: {c['name']} exact is {exact}, "
+                  f"the table says {want_exact}")
+            sys.exit(1)
+        if exact == "refused" and rule != want_rule:
+            print(f"[FAIL] relation: {c['name']} exact refused for {rule}, "
+                  f"the table says {want_rule}")
+            sys.exit(1)
+        if model != exact:
+            differ.add(c["name"])
+    if differ != MODEL_ONLY:
+        print(f"[FAIL] relation: the model and exact consumption differ on "
+              f"{sorted(differ)}, expected {sorted(MODEL_ONLY)}")
+        sys.exit(1)
+    print("[pass] relation: the model is exact consumption plus "
+          f"{', '.join(sorted(MODEL_ONLY))}")
+
+
+def erasure_control() -> None:
+    """Runtime erasure: no erased binder is ever a runtime use.
+
+    The claim `docs/LIVE_ERASED.md` makes is that an erased position costs
+    nothing at runtime, and the model can only mean that the usage it computes
+    for a `0` binder is zero. If it were not, lowering cannot drop the binder
+    and the expected erasure would be a claim with no check behind it. The
+    mutation makes a dead use count as one and requires this check to fail, so
+    the invariant is measured rather than assumed.
+    """
+    global DEAD_COUNTS, LAST_BODY
+
+    def leaked():
+        for case in cases():
+            try:
+                decide(case)
+            except Refused as e:
+                # A counted dead use can also surface as a refusal, which is
+                # the same finding: the erased position was not free.
+                return case["name"], f"refused for {e.rule}", None
+            us, ctx = LAST_BODY
+            for name, measured in us.items():
+                if measured > 0 and ctx[name][1] == Q0:
+                    return case["name"], name, measured
+        return None
+
+    bad = leaked()
+    if bad:
+        if bad[2] is None:
+            print(f"[FAIL] erasure: an erased use was not free in {bad[0]} "
+                  f"({bad[1]})")
+        else:
+            print(f"[FAIL] erasure: {bad[1]} is erased but counted "
+                  f"{bad[2]} time(s) in {bad[0]}")
+        sys.exit(1)
+
+    DEAD_COUNTS = True
+    try:
+        flipped = leaked()
+    finally:
+        DEAD_COUNTS = False
+        LAST_BODY = None
+    if flipped is None:
+        print("[FAIL] control: counting dead uses did not break erasure "
+              "in any case")
+        sys.exit(1)
+    print("[pass] control: counting a dead use breaks erasure in "
+          f"{flipped[0]}")
+    if leaked() is not None:
+        print("[FAIL] control: restoring the rule did not restore erasure")
+        sys.exit(1)
+    print("[pass] erasure: no erased binder is counted in any of the "
+          f"{len(cases())} cases")
+
+
+def foreign_control() -> None:
+    """Foreign admission is a check, not a convention.
+
+    A separately admitted model is what makes an opaque call checkable. If the
+    copy-admission rule is made permissive, exactly `foreign-copy-admission`
+    must flip; an unmodelled call must stay refused, because admission does not
+    mean "assume a signature when none was declared".
+    """
+    global ADMIT_COPY
+    names = ["foreign-admitted-affine", "foreign-unmodelled",
+             "foreign-copy-admission", "foreign-erased-dead",
+             "foreign-result-affine"]
+    by_name = {c["name"]: c for c in cases()}
+    ADMIT_COPY = True
+    try:
+        loose = {n: decide(by_name[n])[0] for n in names}
+    finally:
+        ADMIT_COPY = False
+    if loose["foreign-copy-admission"] != "accepted":
+        print("[FAIL] control: a permissive admission did not accept the "
+              "copied affine argument")
+        sys.exit(1)
+    if loose["foreign-unmodelled"] != "refused":
+        print("[FAIL] control: a permissive admission also admitted an "
+              "unmodelled call")
+        sys.exit(1)
+    again = decide(by_name["foreign-copy-admission"])[0]
+    if again != "refused":
+        print("[FAIL] control: restoring admission did not refuse the "
+              "copied affine argument")
+        sys.exit(1)
+    print("[pass] control: a permissive foreign admission flips exactly the "
+          "copy-admission refusal")
+
+
+def descent_control() -> None:
+    """A permissive descent rule must flip the two descent refusals, and only
+    them. A suite that only checked its own verdicts could not tell a working
+    descent rule from one that accepts every call."""
+    global DESCENT_PERMISSIVE
+    descent = [c for c in cases() if c["name"].startswith("struct-descent-")]
+    try:
+        DESCENT_PERMISSIVE = True
+        loose = {c["name"]: decide(c)[0] for c in descent}
+    finally:
+        DESCENT_PERMISSIVE = False
+
+    flipped = {n for n, v in loose.items() if v == "accepted"}
+    want = {"struct-descent-accepted", "struct-descent-refused",
+            "struct-descent-unrelated", "struct-descent-nested",
+            "struct-descent-erased-call"}
+    if flipped != want:
+        print(f"[FAIL] control: a permissive descent accepted "
+              f"{sorted(flipped)}, expected {sorted(want)}")
+        sys.exit(1)
+    again = [c["name"] for c in descent
+             if c["expected"] == "refused" and decide(c)[0] != "refused"]
+    if again:
+        print(f"[FAIL] control: restoring descent did not refuse "
+              f"{', '.join(again)}")
+        sys.exit(1)
+    print("[pass] control: a permissive descent accepts exactly the two "
+          "descent refusals")
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--list", action="store_true", help="print the cases and exit")
+    args = ap.parse_args()
+
+    if args.list:
+        for c in cases():
+            print(f"{c['name']}\t{c['expected']}\t{c['why']}")
+        return
+
+    failures = 0
+    for c in cases():
+        verdict, rule, message = decide(c)
+        if verdict != c["expected"]:
+            print(f"[FAIL] {c['name']}: expected {c['expected']}, got {verdict}"
+                  + (f" ({rule}: {message})" if rule else ""))
+            failures += 1
+        elif verdict == "refused" and rule != c["rule"]:
+            print(f"[FAIL] {c['name']}: refused for {rule}, expected {c['rule']}")
+            failures += 1
+        else:
+            detail = f"refused ({rule})" if verdict == "refused" else "accepted"
+            print(f"[pass] {c['name']}: {detail}")
+
+    if failures:
+        print(f"live-erased-check: {failures} case(s) failed")
+        sys.exit(1)
+    falsification_control()
+    descent_control()
+    erasure_control()
+    foreign_control()
+    relation_control()
+    print(f"live-erased-check: {len(CASES)} case(s) held, no refusal escaped")
+
+
+if __name__ == "__main__":
+    main()

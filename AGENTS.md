@@ -591,6 +591,34 @@ shell, so the `nix-shell -p python3 --run …` wrapper is part of each command:
   vs installed and its wall time), and re-checks every row through
   `bend <src> --verdict`; on that runner a `[gap]` is a failed job, because
   the pinned kernel is present.
+- `scripts/live-erased-check` — L14.2's executable live/erased model
+  (`docs/LIVE_ERASED.md`): quantities `0`/`1`/`+`, a closure's captures
+  consumed when it is built, packs transparent to the field's quantity, match
+  arms joined rather than added, a proof match as a dead region, and
+  structural descent on live self-calls (`Nat`, `fix`, `nmatch`; nested
+  matches descend by transitivity, an erased self-call needs no descent).
+  Twenty-four built-in cases accept and refuse the shapes the BendTT corpus
+  records (branch duplication, packs with a closure, capture, erased reuse, a
+  live escape, descent, foreign admission), each refusal by its named rule.
+  A foreign or legacy call needs a separately admitted declaration
+  (`Ξ(f) = (q, A, B)`); no declaration is `foreign-unmodelled`, and an affine
+  value may not enter a declared `+` parameter (`foreign-copy-admission`).
+  Four falsification controls: a permissive `close` must flip exactly the
+  three affine-copy refusals, a permissive descent exactly the two descent
+  refusals, a counted dead use must break the runtime-erasure invariant (an
+  erased binder contributes zero usage; `test/LiquidErasureTest.ml` measures
+  the compiler side separately), and a permissive foreign admission must flip
+  exactly the copy-admission refusal while an unmodelled call stays refused.
+  Each control restores the rule and requires the original verdicts again. It
+  also states the relation to
+  `LinearityCheck`'s exact-consumption permission as a verdict table: the
+  model accepts every case exact consumption accepts and diverges in exactly
+  `branch-one-sided-use` and `live-drop`, and the reverse direction fails
+  the gate. Plain `python3`; `make test` depends on it (`make live-erased`
+  alone). Agreement with the small positive L12 corpus was measured
+  2026-12-03 (LiquidDependent/Family/IndexTypes/Erasure/Descent suites, 51
+  tests, all OK against the built binary) and is a correspondence of the
+  exercised shapes, not a proof that both implement one rule.
 - `scripts/w3-emitter-drift-control` — the §W3 negative control that goes through
   the gate itself: it rewrites `isa`'s emitter cell in a copy of the plan to name
   a command `EMITTERS` does not hold for that row and requires

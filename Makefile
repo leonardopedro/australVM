@@ -277,12 +277,21 @@ drift-controls-all: | check-bridge-fresh stage-bridge
 # lock; obj-drift-control reuses it when the suite hands it over.
 TREE_LOCK := .tree.lock
 
+# ── L14.2's live/erased model ───────────────────────────────────────────────
+# Plain python3, no dune and no bridge, so it runs on any host. `make test`
+# depends on it: a model that is only described in docs and never executed is
+# the failure mode this script exists to avoid. It decides its own cases, two
+# controls and the relation to `LinearityCheck`'s exact-consumption rule.
+.PHONY: live-erased
+live-erased:
+	@python3 scripts/live-erased-check
+
 .PHONY: test
 test:
 	@flock --timeout 3600 $(TREE_LOCK) $(MAKE) --no-print-directory test-locked
 
 .PHONY: test-locked
-test-locked: $(BIN) drift-controls-all | check-bridge-fresh stage-bridge
+test-locked: live-erased $(BIN) drift-controls-all | check-bridge-fresh stage-bridge
 	@LD_LIBRARY_PATH=$(BRIDGE_DIR) dune build @runtest
 	@if LD_LIBRARY_PATH=$(BRIDGE_DIR) ./_build/default/test/JitTest.exe >/dev/null 2>&1; then \
 	  echo "loader: dev-shell loader can load the bridge (LD_LIBRARY_PATH)"; \
