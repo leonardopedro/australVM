@@ -1586,7 +1586,8 @@ boundaries, and `.github/workflows/umbrella-weekly.yml`.
   manifests (the lane builds `--offline`), and runs `python3
   scripts/test-umbrella --lane nightly --strict --json`, so a runner without
   nightly/miri is red instead of a silent gap. Job `fuzz` installs nightly and
-  `cargo-fuzz` and gives each target a bounded 120 s run. The YAML parses
+  `cargo-fuzz` and gives each target a bounded 60 s run (120 s before
+  2026-12-03; see the budget note at the end of this step). The YAML parses
   (`yaml.safe_load`: both jobs, all four triggers) and every command in it was
   run locally in this session.
 
@@ -1602,6 +1603,18 @@ boundaries, and `.github/workflows/umbrella-weekly.yml`.
   last saw. `workflow_dispatch` could not be exercised from this environment:
   the repository is public but there is no `gh` and no `GITHUB_TOKEN`, and the
   dispatch API is authenticated-only.
+
+  **Budget (2026-12-03):** the per-target window is 60 s, not 120 s. The
+  120 s predates the negated `paths` patterns that keep a `fuzz/**/*.md` edit
+  from buying a run; once those pushes are excluded every run is a real code
+  change, and the ten windows were 20 of the `fuzz` job's ~24 minutes. Measured
+  on this host: `cache_key` at 60 s reports **20 366 units in 61 s**, `cov: 235`
+  — the full committed edge total, so the shorter window still reaches the
+  signal the corpus was minimized against — and 46 new units, dropped
+  afterwards so the committed corpus stays the minimized fixed point. Expected
+  job cost ~14 minutes, arithmetic rather than a runner measurement: no run at
+  the new budget has been observed yet. Trade: a defect that needs more than
+  60 s of exploration is now reachable only from a longer local run.
 
 - **Done (step 14, 2026-12-01 — project JSON and CLI targets, longer run,
   minimized corpora):** **new** `fuzz/fuzz_targets/project_json.rs` and

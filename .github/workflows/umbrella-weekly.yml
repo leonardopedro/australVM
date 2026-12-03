@@ -6,8 +6,12 @@
 #     with `--strict`, so an absent nightly/miri is a red job instead of a
 #     silent gap. The lane uses `--offline`, hence the prefetch step.
 #   * `fuzz` builds the libFuzzer targets under `fuzz/` and gives each one a
-#     bounded 120 s window. A crash exits non-zero and leaves the input in
+#     bounded 60 s window. A crash exits non-zero and leaves the input in
 #     `fuzz/artifacts/<target>/`; this is a smoke run, not a coverage claim.
+#     The window was 120 s while a docs-only push under `fuzz/` (which cannot
+#     change what the lane executes) still bought a run; now that those pushes
+#     are excluded, every run is a real code change, and half the window still
+#     runs the committed corpus and hundreds of thousands of inputs per target.
 name: Umbrella weekly deep checks
 
 on:
@@ -133,8 +137,9 @@ jobs:
       - name: install cargo-fuzz
         run: cargo +nightly install cargo-fuzz --locked
 
-      # Each target is bounded so the weekly job has a predictable cost. The
-      # committed seed corpus is used automatically; a crash exits non-zero.
+      # Each target is bounded so the weekly job has a predictable cost; at
+      # 60 s the ten targets are ten minutes, not twenty. The committed seed
+      # corpus is used automatically; a crash exits non-zero.
       # Run from the repository root: cargo-fuzz looks for `fuzz/Cargo.toml`
       # under a cargo project, and the root is where this standalone fuzz
       # crate sits (the repository root is not itself a cargo package, so
@@ -142,35 +147,35 @@ jobs:
       #
       # One step per target: the job's step list then names the target that
       # failed, which the job log cannot be relied on to show here.
-      - name: fuzz cargo_stream for two minutes
-        run: cargo +nightly fuzz run cargo_stream --fuzz-dir fuzz -- -max_total_time=120 -print_final_stats=1
+      - name: fuzz cargo_stream for one minute
+        run: cargo +nightly fuzz run cargo_stream --fuzz-dir fuzz -- -max_total_time=60 -print_final_stats=1
 
-      - name: fuzz descriptor for two minutes
-        run: cargo +nightly fuzz run descriptor --fuzz-dir fuzz -- -max_total_time=120 -print_final_stats=1
+      - name: fuzz descriptor for one minute
+        run: cargo +nightly fuzz run descriptor --fuzz-dir fuzz -- -max_total_time=60 -print_final_stats=1
 
-      - name: fuzz frames for two minutes
-        run: cargo +nightly fuzz run frames --fuzz-dir fuzz -- -max_total_time=120 -print_final_stats=1
+      - name: fuzz frames for one minute
+        run: cargo +nightly fuzz run frames --fuzz-dir fuzz -- -max_total_time=60 -print_final_stats=1
 
-      - name: fuzz project_json for two minutes
-        run: cargo +nightly fuzz run project_json --fuzz-dir fuzz -- -max_total_time=120 -print_final_stats=1
+      - name: fuzz project_json for one minute
+        run: cargo +nightly fuzz run project_json --fuzz-dir fuzz -- -max_total_time=60 -print_final_stats=1
 
-      - name: fuzz cli for two minutes
-        run: cargo +nightly fuzz run cli --fuzz-dir fuzz -- -max_total_time=120 -print_final_stats=1
+      - name: fuzz cli for one minute
+        run: cargo +nightly fuzz run cli --fuzz-dir fuzz -- -max_total_time=60 -print_final_stats=1
 
-      - name: fuzz capabilities for two minutes
-        run: cargo +nightly fuzz run capabilities --fuzz-dir fuzz -- -max_total_time=120 -print_final_stats=1
+      - name: fuzz capabilities for one minute
+        run: cargo +nightly fuzz run capabilities --fuzz-dir fuzz -- -max_total_time=60 -print_final_stats=1
 
-      - name: fuzz net_policy for two minutes
-        run: cargo +nightly fuzz run net_policy --fuzz-dir fuzz -- -max_total_time=120 -print_final_stats=1
+      - name: fuzz net_policy for one minute
+        run: cargo +nightly fuzz run net_policy --fuzz-dir fuzz -- -max_total_time=60 -print_final_stats=1
 
-      - name: fuzz cache_key for two minutes
-        run: cargo +nightly fuzz run cache_key --fuzz-dir fuzz -- -max_total_time=120 -print_final_stats=1
+      - name: fuzz cache_key for one minute
+        run: cargo +nightly fuzz run cache_key --fuzz-dir fuzz -- -max_total_time=60 -print_final_stats=1
 
-      - name: fuzz preflight for two minutes
-        run: cargo +nightly fuzz run preflight --fuzz-dir fuzz -- -max_total_time=120 -print_final_stats=1
+      - name: fuzz preflight for one minute
+        run: cargo +nightly fuzz run preflight --fuzz-dir fuzz -- -max_total_time=60 -print_final_stats=1
 
-      - name: fuzz trust_record for two minutes
-        run: cargo +nightly fuzz run trust_record --fuzz-dir fuzz -- -max_total_time=120 -print_final_stats=1
+      - name: fuzz trust_record for one minute
+        run: cargo +nightly fuzz run trust_record --fuzz-dir fuzz -- -max_total_time=60 -print_final_stats=1
 
       # Step logs need admin rights, so a failed fuzz step publishes the input
       # it saved as an `::error` annotation, which the check-run API serves

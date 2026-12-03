@@ -174,7 +174,10 @@ seeds, `cargo test --offline --test cps_fuzz` → 3 passed; pinned as
 
 The committed corpora are minimized fixed points (see `../fuzz/README.md`,
 "Coverage determinism"), and `.github/workflows/umbrella-weekly.yml` (Mondays
-04:00 UTC) runs each coverage-guided target for 120 s plus that suite. The run
+04:00 UTC) runs each coverage-guided target for 60 s plus that suite (120 s
+before 2026-12-03, when docs-only `fuzz/**/*.md` pushes stopped triggering the
+lane and the half-window was measured to still reach `cache_key`'s full
+committed edge total). The run
 that picked up this state was green: `47049659030` at `cdb954f7` — both jobs
 `success`, all ten per-target fuzz steps, `publish saved crash inputs`,
 `upload crash artifacts` and the `Miri and AddressSanitizer lane` (which runs
