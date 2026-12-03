@@ -293,7 +293,9 @@ Done:
 - What is still the executor's job: linking a cell that calls runtime helpers
   needs the loader's `--resolve` addresses, and the executor installs no
   arena — a `--lfi-sandbox` cell carries its region as an immediate, so x21 is
-  not needed until regions become per-module (L6 remaining).
+  not needed for a self-contained cell; it becomes necessary only for a cell
+  compiled once and entered against several per-module regions (L6), which
+  the executor does not load today.
 - The W5 certificate was re-pinned for the new backend in the same change:
   `mm0/flux1d_certificate.mm0` now records `obj=9d4f9b62… arch=aarch64` (the
   CPS digest is unchanged, `d6141e8a…`, because the OCaml lowering did not
@@ -366,7 +368,7 @@ Remaining:
 - `svc` is forbidden by the CPS symbol gate (`Cps_audit` deny-list), not by
   an ISA flag: cranelift has no setting that removes the instruction.
 
-### L6 — unfer manifest and host policy (arena done)
+### L6 — unfer manifest and host policy (arena and per-module regions done)
 Done:
 - **The arena.** `cps::install_arena(bytes)` reserves one anonymous mapping
   (`MAP_NORESERVE`, page-rounded) and installs it both as the sandbox region
@@ -376,10 +378,12 @@ Done:
   the region `__sandbox_load`/`__sandbox_store` bound — without that, checked
   memory was not merely unimplemented, an in-bounds-looking malloc pointer was
   *outside* the region and the clamp redirected it to the base.
-  - One arena per process, because the region and the pinned register are
-    process-wide. A second install shares the first when it fits and is refused
-    (`LFI-6001`) when it asks for more, rather than silently getting less than
-    its manifest says.
+  - One arena per module. Each hosted compile reserves its own region and
+    carries the base with the module (`IrRuntime::Jit { arena_base }`); entry
+    (`enter_jit_in`) installs that base in x21 and makes it the active
+    allocation arena, so `au_alloc` hands a module addresses inside its own
+    region. A second module never shares the first one's heap and never
+    receives a smaller region than its manifest asked for.
   - `au_free` is a no-op inside the arena (a bump arena has no free list) and
     still `free`s a system allocation, so the compiler path and the unit tests
     keep their behaviour. `au_calloc` keeps its zeroing contract, which arena
@@ -399,20 +403,22 @@ Done:
   hosted demo now runs checked end to end: `tests/distributed_io` asserts the
   capability wrote the expected bytes, which a span clamped out of the region
   could not produce.
-- Tests: `tests/arena.rs` (heap routing, shared/refused second install,
+- Tests: `tests/arena.rs` (heap routing, one region per module,
+  `set_active_arena` switching and refusing an uninstalled base,
   exhaustion as a child process asserting `LFI-6001` + SIGABRT),
   `module::tests::the_manifest_sizes_the_arena`,
   `module::tests::a_hosted_module_cannot_disable_checked_memory`.
 - Fuel and the manifest decision are unchanged: `auth.rs` stays the principal
   for `uk_*`/`uz_*`/`rs_*`, and the LFI gate cannot grant what it denies.
 Remaining:
-- Per-module regions: `set_sandbox_region` and the pinned register are one
-  pair for the process, so two hosted modules share one arena and one base.
-  A `CpsModule` carrying `(base, limit)` and `enter_jit` taking the base per
-  module is the next step (L5 already supplies the register to carry it).
-- Site isolation: the arena is one mapping for every hosted module, so a
-  module cannot read another's heap by address *if* the region were narrowed
-  per module — today it can.
+- What per-module regions do not give: address-space isolation. Two modules
+  now have disjoint mappings and each clamp bounds its own region, but the
+  regions live in one address space, so a module that *computed* a neighbour's
+  address and passed its own clamp would still reach it — the check is one-
+  sided, not a page-table boundary. `PROT_NONE` guards between regions (L7's
+  isolated worker) are what turn disjointness into unreadability.
+- `[limits] arena_bytes` is enforced at the clamp, which bounds each access;
+  the mapping is exactly that size, so the budget is also the region.
 - The wall-clock watchdog (SIGKILL of the isolated worker) as the backstop for
   fuel bugs is still L7's: `AVM_FUEL_BUDGET` bounds iterations, not time.
 - Optionally an allowlist file in `[limits]`; `modhost` reports the decision
@@ -481,5 +487,7 @@ nix-shell -p python3 --run "bash scripts/verify-invariants"
 3. L2: fuel units. The implementation counts **loop back edges and self-tail
    restarts**, so runtime is proportional to iterations, not instructions.
    Confirm that is the intended accounting before shipping a default budget.
-4. L6: whether the arena limit is per-module or per-instance in `unfer`'s
-   manifest model.
+4. L6: **answered** — per module. Each hosted compile reserves its own region
+   from `[limits] arena_bytes` and carries the base with the module; a
+   per-instance split would need the region inside the instance's own address
+   space, which is L7's isolated worker.

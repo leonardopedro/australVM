@@ -423,6 +423,10 @@ pub enum IrRuntime {
         functions: HashMap<String, usize>,
         /// Raw compiled CPS bytes (retained for introspection / rebuilds).
         cps_data: Vec<u8>,
+        /// L6: the arena this module's compile reserved, if it compiled checked.
+        /// The entry trampoline installs it as x21 and as the allocation heap,
+        /// so a module never runs against a neighbour's region.
+        arena_base: Option<u64>,
     },
     /// ECMAScript module served by a workerd sidecar (S1). Calls are JSON-RPC over a
     /// capability loopback rather than a native function pointer.
@@ -445,6 +449,15 @@ impl IrRuntime {
     pub fn function_ptr(&self, name: &str) -> Option<usize> {
         match self {
             IrRuntime::Jit { functions, .. } => functions.get(name).copied(),
+            #[cfg(feature = "ecmascript")]
+            IrRuntime::Ecma(_) => None,
+        }
+    }
+
+    /// L6: this module's own arena, or `None` for a compile that reserved none.
+    pub fn arena_base(&self) -> Option<u64> {
+        match self {
+            IrRuntime::Jit { arena_base, .. } => *arena_base,
             #[cfg(feature = "ecmascript")]
             IrRuntime::Ecma(_) => None,
         }
@@ -662,9 +675,9 @@ impl ModuleHost {
                             manifest.sandbox,
                             arena_bytes_for(&manifest),
                         )
-                            .map(|functions| (cps_data, functions))
+                            .map(|(functions, arena_base)| (cps_data, functions, arena_base))
                     })
-                    .map(|(cps_data, functions)| {
+                    .map(|(cps_data, functions, arena_base)| {
                         let name = manifest.name.clone();
                         (
                             name,
@@ -673,6 +686,7 @@ impl ModuleHost {
                                 runtime: IrRuntime::Jit {
                                     functions,
                                     cps_data,
+                                    arena_base,
                                 },
                                 call_count: 0,
                                 context,
@@ -867,7 +881,7 @@ impl ModuleHost {
             }
         }
 
-        let (ptr, fuel) = {
+        let (ptr, fuel, arena_base) = {
             let handle = self
                 .modules
                 .get(module_name)
@@ -875,7 +889,7 @@ impl ModuleHost {
             let ptr = handle.runtime.function_ptr(entrypoint).ok_or_else(|| {
                 format!("entrypoint '{entrypoint}' not found in module '{module_name}'")
             })?;
-            (ptr, fuel_budget_for(&handle.manifest))
+            (ptr, fuel_budget_for(&handle.manifest), handle.runtime.arena_base())
         };
         // L2: the shared call budget is thread-local and was armed by the
         // compile, so without this every entry after the first would inherit
@@ -883,10 +897,14 @@ impl ModuleHost {
         // budget it never spent). Re-arm it per invocation: one entry gets one
         // budget, and repeated entries do not multiply.
         crate::cps::set_global_fuel(Some(fuel));
-        // L5: the arena base is installed in x21 by the entry trampoline, so
-        // the checked-memory lowering reads the live base instead of a
-        // per-compile constant. Without the opt-in this is a plain call.
-        let result = unsafe { crate::enter_jit(ptr, args) };
+        // L5/L6: this module's arena base is installed in x21 by the entry
+        // trampoline and made the active allocation arena, so the checked
+        // lowering and `au_alloc` both use *this* module's region. Without the
+        // opt-in this is a plain call.
+        let result = match arena_base {
+            Some(base) => unsafe { crate::enter_jit_in(base, ptr, args) },
+            None => unsafe { crate::enter_jit(ptr, args) },
+        };
         if let Some(handle) = self.modules.get_mut(module_name) {
             handle.call_count += 1;
         }
@@ -1098,12 +1116,13 @@ impl ModuleHost {
                     new_manifest.sandbox,
                     arena_bytes_for(&new_manifest),
                 )
-                .map(|functions| {
+                .map(|(functions, arena_base)| {
                     ModuleHandle {
                         manifest: new_manifest,
                         runtime: IrRuntime::Jit {
                             functions,
                             cps_data: new_cps_data,
+                            arena_base,
                         },
                         call_count: 0,
                         context: current_context.clone(),
@@ -1367,20 +1386,27 @@ fn arena_bytes_for(manifest: &ModuleManifest) -> usize {
         .unwrap_or(crate::cps::DEFAULT_ARENA_BYTES)
 }
 
+/// `(name -> entry pointer, arena base)`: the base is `None` only when the
+/// caller asked for an unchecked compile, which the manifest parser no longer
+/// allows for a hosted module.
 fn compile_cps_binary(
     data: &[u8],
     fuel: i64,
     require_sandbox: bool,
     arena_bytes: usize,
-) -> Result<HashMap<String, usize>, String> {
+) -> Result<(HashMap<String, usize>, Option<u64>), String> {
     use cranelift_jit::{JITBuilder, JITModule};
 
     // L6: the checked lowering reads the region at emission time, so the arena
     // has to exist before the CLIF is built. Installing it is also what makes
     // `au_alloc` hand out addresses inside the region the clamp bounds.
-    if require_sandbox {
-        crate::cps::install_arena(arena_bytes)?;
-    }
+    // L6: each compile reserves its own region; the returned base travels with
+    // the module so entry can install exactly this one.
+    let arena_base = if require_sandbox {
+        Some(crate::cps::install_arena(arena_bytes)?)
+    } else {
+        None
+    };
 
     let mut target_builder =
         cranelift_native::builder().map_err(|e| format!("native builder: {e}"))?;
@@ -1463,7 +1489,7 @@ fn compile_cps_binary(
     // Leak the JIT module so function pointers remain valid.
     std::mem::forget(jit);
 
-    Ok(functions)
+    Ok((functions, arena_base))
 }
 
 /// The plain dispatch, with no register setup. Callers go through

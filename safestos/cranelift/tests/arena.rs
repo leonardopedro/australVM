@@ -14,11 +14,22 @@
 
 use austral_cranelift_bridge::cps;
 
+/// Installing an arena makes it the active one, and the active one is a
+/// process-wide fact shared by every test thread. These two tests allocate,
+/// so they take turns; otherwise one test's install could switch the arena
+/// another test is allocating from.
+static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn serial() -> std::sync::MutexGuard<'static, ()> {
+    SERIAL.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 /// The arena is the module's heap: `au_alloc`/`au_calloc` hand out addresses
 /// inside it, `au_free` accepts them without returning them to the system
 /// allocator, and the region the checked load clamps against is the same one.
 #[test]
 fn the_arena_is_the_module_heap() {
+    let _guard = serial();
     let base = cps::install_arena(64 * 1024).expect("reserve an arena");
     assert_ne!(base, 0, "an installed arena has a real base");
     assert_eq!(
@@ -58,22 +69,36 @@ fn the_arena_is_the_module_heap() {
     assert!(cps::arena_owns(ptr as u64));
 }
 
-/// One arena per process: a second module shares it when it fits, and is
-/// refused when it asks for more instead of silently getting less than its
-/// manifest says. The size matches the other test's, because tests in one
-/// binary share the process's single arena and either may install it first.
+/// L6: one arena per module. A second install reserves a *different* region —
+/// never the first module's, and never a smaller one than its own manifest
+/// asked for — and `au_alloc` follows the active arena, so each module's heap
+/// lies in its own region and a neighbour's addresses are outside it.
 #[test]
-fn a_second_installation_shares_or_is_refused() {
-    let base = cps::install_arena(64 * 1024).expect("reserve");
-    assert_eq!(
-        cps::install_arena(1024).expect("a smaller request shares"),
-        base
-    );
-    let err = cps::install_arena(4096 * 4096).expect_err("a larger request is refused");
+fn each_module_gets_its_own_region() {
+    let _guard = serial();
+    let a = cps::install_arena(64 * 1024).expect("first module arena");
+    let b = cps::install_arena(128 * 1024).expect("second module arena");
+    assert_ne!(a, b, "a second module gets its own region, not the first one");
+    assert_eq!(cps::arena_size(), Some(128 * 1024), "the newer install is active");
+
+    assert!(cps::set_active_arena(a), "the first region is still installed");
+    let from_a = unsafe { austral_cranelift_bridge::au_alloc(16) } as u64;
     assert!(
-        err.contains("LFI-6001") && err.contains("already installed"),
-        "the refusal must name the existing arena, got: {err}"
+        cps::arena_contains(a, from_a) && !cps::arena_contains(b, from_a),
+        "an allocation for module a lands in a, not in b"
     );
+
+    assert!(cps::set_active_arena(b));
+    let from_b = unsafe { austral_cranelift_bridge::au_alloc(16) } as u64;
+    assert!(
+        cps::arena_contains(b, from_b) && !cps::arena_contains(a, from_b),
+        "an allocation for module b lands in b, not in a"
+    );
+
+    // A base nothing was installed at is refused, never silently adopted.
+    assert!(!cps::set_active_arena(0xdead_0000));
+    assert!(!cps::set_active_arena(0));
+    assert!(cps::arena_contains(b, from_b), "a refused switch changes nothing");
 }
 
 /// A full arena stops the process with a visible reason. It replaces "null

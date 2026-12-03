@@ -4014,10 +4014,21 @@ check "LFI: the hosted arena is installed before a checked compile and backs au_
         && grep -q 'set_sandbox_region(base, len as u64)' '$repo_root/safestos/cranelift/src/cps.rs'"
 
 check "LFI: the arena base is installed at entry and read by the sandbox clamp (L5)" \
-    bash -c "awk '/pub unsafe fn enter_jit/,/^}/' '$repo_root/safestos/cranelift/src/lib.rs' | grep -q 'pinned_entry_call' \
+    bash -c "awk '/pub unsafe fn enter_jit_in/,/^}/' '$repo_root/safestos/cranelift/src/lib.rs' | grep -q 'pinned_entry_call' \
         && awk '/unsafe fn pinned_entry_call/,/^}/' '$repo_root/safestos/cranelift/src/lib.rs' | grep -q "mov x21, {base}" \
         && awk '/fn sandbox_clamp_addr/,/^}/' '$repo_root/safestos/cranelift/src/cps.rs' | grep -q 'get_pinned_reg' \
-        && grep -q 'enter_jit(ptr, args)' '$repo_root/safestos/cranelift/src/module.rs'"
+        && grep -q 'enter_jit_in(base, ptr, args)' '$repo_root/safestos/cranelift/src/module.rs'"
+
+# L6 per-module regions: the compile's own base travels with the module, and
+# entry makes it both the pinned register and the active allocation arena. A
+# module that shared the first module's heap would fail this (one install base
+# was the old shape), and the isolation test is how the split is measured.
+check "LFI: every hosted module runs against its own arena (L6)" \
+    bash -c "grep -q 'arena_base: Option<u64>' '$repo_root/safestos/cranelift/src/module.rs' \
+        && grep -q 'runtime.arena_base()' '$repo_root/safestos/cranelift/src/module.rs' \
+        && grep -q 'Some(crate::cps::install_arena(arena_bytes)?)' '$repo_root/safestos/cranelift/src/module.rs' \
+        && grep -q 'pub fn set_active_arena(base: u64) -> bool' '$repo_root/safestos/cranelift/src/cps.rs' \
+        && grep -q 'fn each_module_gets_its_own_region' '$repo_root/safestos/cranelift/tests/arena.rs'"
 
 # --- Liquid Cycle B: the production wiring for the extracted pass ---
 #

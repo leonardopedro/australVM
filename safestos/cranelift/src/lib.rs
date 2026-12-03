@@ -598,10 +598,24 @@ pub fn pinned_reg_entry_base() -> i64 {
 /// Without `AVM_LFI_PINNED_REG=1` this is the ordinary dispatch, untouched, so
 /// the pinned CPS/obj digests do not move.
 pub unsafe fn enter_jit(ptr: usize, args: &[i64]) -> i64 {
+    unsafe { enter_jit_in(pinned_reg_entry_base() as u64, ptr, args) }
+}
+
+/// Enter compiled code with `base` as the module's arena (L6).
+///
+/// `base` is the region [`crate::cps::install_arena`] reserved for *this*
+/// module's compile, so two hosted modules never run against one heap: x21 (and
+/// the unpinned immediate, which was compiled from the same base) is this
+/// module's region, and `au_alloc` allocates from it because it is made active
+/// here. A `base` of 0 means "no arena" and leaves the active one alone.
+pub unsafe fn enter_jit_in(base: u64, ptr: usize, args: &[i64]) -> i64 {
+    if base != 0 {
+        crate::cps::set_active_arena(base);
+    }
     #[cfg(target_arch = "aarch64")]
     {
         if pinned_reg_requested() {
-            return unsafe { pinned_entry_call(ptr, args) };
+            return unsafe { pinned_entry_call(base as i64, ptr, args) };
         }
     }
     unsafe { crate::module::raw_call_jit_function(ptr, args) }
@@ -622,8 +636,7 @@ pub unsafe fn enter_jit(ptr: usize, args: &[i64]) -> i64 {
 /// clobber it before `blr`. Restoring x21 afterwards is also what keeps the
 /// trampoline correct while treating x21 as clobbered.
 #[cfg(target_arch = "aarch64")]
-unsafe fn pinned_entry_call(ptr: usize, args: &[i64]) -> i64 {
-    let base = pinned_reg_entry_base();
+unsafe fn pinned_entry_call(base: i64, ptr: usize, args: &[i64]) -> i64 {
     let a = |i: usize| args.get(i).copied().unwrap_or(0);
     match args.len() {
         0 => {

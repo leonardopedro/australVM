@@ -84,10 +84,11 @@ pub const DEFAULT_FUEL_BUDGET: i64 = 10_000_000;
 // not merely unimplemented: an in-bounds-looking pointer to malloc'd memory is
 // outside the region, and the clamp redirects it to the base.
 //
-// One arena per process, because `set_sandbox_region` and the pinned register
-// are process-wide (the per-module region is noted as remaining work in L3).
-// A second install returns the first arena: sharing it is correct, asking for
-// a larger one is refused rather than silently under-provisioning.
+// One arena per hosted module (L6): every `install_arena` reserves a fresh
+// region, and the entry trampoline names which one is live (the base goes into
+// the pinned register, L5). `au_alloc` therefore hands a module addresses
+// inside *its* region, not inside whichever module happened to load first, and
+// the checked clamp bounds it by its own manifest's `arena_bytes`.
 const ARENA_ALIGN: usize = 16;
 
 /// The arena a hosted module gets when its manifest says nothing.
@@ -112,27 +113,40 @@ struct Arena {
 unsafe impl Send for Arena {}
 unsafe impl Sync for Arena {}
 
-static ARENA: std::sync::OnceLock<Arena> = std::sync::OnceLock::new();
+/// Every arena this process has installed, newest last. Boxed and leaked, so
+/// the pointers stay valid for the life of the process (a module may still
+/// point into its arena after another module loads).
+static ARENAS: std::sync::Mutex<Vec<&'static Arena>> = std::sync::Mutex::new(Vec::new());
 
-/// Reserve `bytes` and install it as the process sandbox region.
+/// The arena `au_alloc` hands memory from. Set by every install and switched by
+/// [`set_active_arena`] at entry, so an allocation made by a running module
+/// lands in that module's region. Null before any install.
+static ACTIVE: std::sync::atomic::AtomicPtr<Arena> =
+    std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+
+fn arenas() -> std::sync::MutexGuard<'static, Vec<&'static Arena>> {
+    ARENAS.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn active_arena() -> Option<&'static Arena> {
+    let ptr = ACTIVE.load(std::sync::atomic::Ordering::Acquire);
+    if ptr.is_null() {
+        return None;
+    }
+    // SAFETY: every arena is leaked, so the pointer outlives the process state.
+    Some(unsafe { &*ptr })
+}
+
+/// Reserve `bytes` as a new module arena and make it the region the checked
+/// lowering clamps against.
 ///
 /// Called by the hosted compile before the CLIF is emitted, because the checked
-/// lowering reads the base and limit at emission time. A second call returns
-/// the installed base when it fits in the existing arena, and is refused when
-/// it asks for more.
+/// lowering reads the base and limit at emission time. Each call reserves its
+/// own mapping: two hosted modules do not share a heap, and a module asking for
+/// more never silently receives another module's smaller region.
 pub fn install_arena(bytes: usize) -> Result<u64, String> {
     if bytes == 0 {
         return Err("arena size must be positive".to_string());
-    }
-    if let Some(arena) = ARENA.get() {
-        if bytes > arena.len {
-            return Err(format!(
-                "LFI-6001: an arena of {} bytes is already installed; a second module \
-                 asking for {} bytes cannot be given a larger one in this process",
-                arena.len, bytes
-            ));
-        }
-        return Ok(arena.base);
     }
     let len = bytes.next_multiple_of(4096);
     // NORESERVE because most modules never touch most of their arena; the pages
@@ -153,36 +167,47 @@ pub fn install_arena(bytes: usize) -> Result<u64, String> {
             std::io::Error::last_os_error()
         ));
     }
-    let arena = Arena {
+    let arena: &'static Arena = Box::leak(Box::new(Arena {
         base: base as u64,
         len,
         used: std::sync::atomic::AtomicUsize::new(0),
-    };
+    }));
     let base = arena.base;
-    if ARENA.set(arena).is_err() {
-        // Another thread installed one first; keep the mapping (leaking it is
-        // better than unmapping memory a module may already point into).
-        return Ok(ARENA.get().expect("set failed means it is present").base);
-    }
+    arenas().push(arena);
+    ACTIVE.store(arena as *const Arena as *mut Arena, std::sync::atomic::Ordering::Release);
     set_sandbox_region(base, len as u64);
     Ok(base)
 }
 
-/// The arena installed for this process, if any.
+/// Make `base` the arena `au_alloc` hands memory from. Returns `false` (and
+/// leaves the current one in place) when no arena with that base is installed.
+pub fn set_active_arena(base: u64) -> bool {
+    if base == 0 {
+        return false;
+    }
+    let found = arenas().iter().copied().find(|a| a.base == base);
+    match found {
+        Some(arena) => {
+            ACTIVE.store(arena as *const Arena as *mut Arena, std::sync::atomic::Ordering::Release);
+            true
+        }
+        None => false,
+    }
+}
+
+/// The size of the active module's arena, if one is installed.
 pub fn arena_size() -> Option<usize> {
-    ARENA.get().map(|a| a.len)
+    active_arena().map(|a| a.len)
 }
 
-/// How many bytes of the installed arena have been handed out.
+/// How many bytes of the active arena have been handed out.
 pub fn arena_used() -> Option<usize> {
-    ARENA
-        .get()
-        .map(|a| a.used.load(std::sync::atomic::Ordering::Acquire))
+    active_arena().map(|a| a.used.load(std::sync::atomic::Ordering::Acquire))
 }
 
-/// Allocate from the arena, if one is installed.
+/// Allocate from the active module's arena, if one is installed.
 pub fn arena_alloc(size: usize) -> ArenaAlloc {
-    let Some(arena) = ARENA.get() else {
+    let Some(arena) = active_arena() else {
         return ArenaAlloc::NotInstalled;
     };
     use std::sync::atomic::Ordering;
@@ -210,12 +235,22 @@ pub fn arena_alloc(size: usize) -> ArenaAlloc {
     }
 }
 
-/// Is `addr` inside the installed arena?
+/// Is `addr` inside any installed arena? `au_free` asks this to tell an arena
+/// pointer (nothing to do) from a system allocation (really `free` it), and a
+/// module may still free a pointer its own arena handed out after another
+/// module installed its region.
 pub fn arena_owns(addr: u64) -> bool {
-    match ARENA.get() {
-        Some(arena) => addr >= arena.base && addr < arena.base + arena.len as u64,
-        None => false,
-    }
+    arenas()
+        .iter()
+        .any(|arena| addr >= arena.base && addr < arena.base + arena.len as u64)
+}
+
+/// Is `addr` inside the arena at `base`? Tests use this to prove a module's
+/// allocation lands in its own region and not in a neighbour's.
+pub fn arena_contains(base: u64, addr: u64) -> bool {
+    arenas().iter().any(|arena| {
+        arena.base == base && addr >= arena.base && addr < arena.base + arena.len as u64
+    })
 }
 
 // PLAN_lfi.md L3: the configured sandbox arena. `limit == 0` means no arena
