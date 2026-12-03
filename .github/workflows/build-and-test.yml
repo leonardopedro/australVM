@@ -500,8 +500,13 @@ jobs:
           # "package ID specification did not match any packages". Pin the
           # commit the example was verified against instead of tracking a
           # branch: this job should measure australVM, not dnx's tip.
+          #
+          # `54383040` is that commit plus the converter fix: a scalar value's
+          # principal used to be emitted as a kernel self-loop, which moved
+          # every pair's Austral digest and made the batch read all-different
+          # (the run.sh digest table names each pair's two hashes).
           git clone --filter=blob:none https://github.com/leonardopedro/dnx.git ../dnx
-          git -C ../dnx checkout 51f2fd75aa0a559a6f34c158c1e59d3d69b41350
+          git -C ../dnx checkout 543830401c6af4249f87230307e5457019d0ed02
 
       - name: install nix
         uses: nixbuild/nix-quick-install-action@5bb6a3b3abe66fd09bbf250dce8ada94f856a703  # nixbuild/nix-quick-install-action@v30
