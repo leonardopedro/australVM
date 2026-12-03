@@ -2851,15 +2851,28 @@ fuzz-README measurement (`c4de1724`) ran it a seventh time: run
 `47091757717` (created 11:00:55Z) is green — `coverage-guided fuzz targets`
 11:00:58Z→11:26:45Z (19 steps) and `Miri and AddressSanitizer lane`
 11:00:58Z→11:04:44Z (8 steps), both `success`, no
-failed/cancelled/skipped step.
+failed/cancelled/skipped step. The release-half race fix and two-process
+self-check (`6c386dca`) ran it an eighth time: run `47106710322` **failed at
+parse time with no jobs** — `paths` and `paths-ignore` cannot be declared on the
+same event, which is how the docs-only cost fix was written. Switched to negated
+`paths` patterns (`6aabf4f2`); run `47106939960` (created 12:34:24Z) is green —
+`coverage-guided fuzz targets` 12:58:45Z→13:23:35Z (19 steps) and `Miri and
+AddressSanitizer lane` 12:36:54Z→12:40:38Z (8 steps), both `success`, no
+failed/cancelled/skipped step, so the blocking release half and the two-process
+`held, released, held, released` check pass on the runner, and a run that parses
+has two jobs. That failed run is the measured statement that the `paths-ignore`
+written first was invalid, not a step failure.
 
-The workflow has 27 runs so far and **every one is a `push` run: no `schedule`
-event has fired yet** (`?event=schedule` → `total_count` 0), so the scheduled
-lane itself is still unverified and the first possible one is Monday 2026-12-07
-04:00 UTC (the workflow landed after Monday 2026-11-30 04:00 UTC, and the
-earliest run is 2026-11-30T15:59:43Z). Checked on 2026-12-03 09:22 UTC, when
-the newest run was `47063864209` (08:08:25Z): still no scheduled run, so
-there is no result to record yet. That next run cannot be observed before it
+The workflow has 29 runs so far and **all of them are `push` runs, including
+the parse failure above; no `schedule` event has fired yet** (`?event=schedule`
+→ `total_count` 0, re-checked 2026-12-03 12:33 UTC). The Monday 2026-12-07
+04:00 UTC scheduled run the request asked about **cannot exist yet**: today is
+2026-12-03, so no scheduled run can be observed or recorded until Monday.
+The earliest run it could have had is 2026-11-30T15:59:43Z (the workflow
+landed that day, after Monday's 04:00 UTC), and the first possible scheduled
+one is 2026-12-07 04:00 UTC. Checked on 2026-12-03 09:22 UTC, when the newest
+run was `47063864209` (08:08:25Z): still no scheduled run, so there is no
+result to record yet. That next run cannot be observed before it
 happens: `workflow_dispatch` needs a token this environment does not have
 (HTTP 401), so these same-workflow push runs on the pushed head are the evidence
 that it runs green, not the scheduled run itself.
