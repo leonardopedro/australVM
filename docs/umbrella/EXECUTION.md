@@ -2805,6 +2805,10 @@ totals (`73d5eaa6`, 6 513 files / 722 794 B) ran it a third time: run
 `47057960318` (created 07:26:38Z) is green — `coverage-guided fuzz targets`
 07:26:40Z→07:52:57Z and `Miri and AddressSanitizer lane`
 07:26:40Z→07:30:45Z, both `success`, no failed/cancelled/skipped step. The
+inventory re-measurement (`ca04ef46`) ran it a fourth time: run
+`47063864209` (created 08:08:25Z) is green — `coverage-guided fuzz targets`
+08:08:28Z→08:33:15Z and `Miri and AddressSanitizer lane`
+08:08:28Z→08:12:28Z, both `success`, no failed/cancelled/skipped step. The
 The workflow has 23 runs so far and **every one is a `push` run: no `schedule`
 event has fired yet**, so the scheduled lane itself is still unverified and the
 first possible one is Monday 2026-12-07 04:00 UTC (the workflow landed after
