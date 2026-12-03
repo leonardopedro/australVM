@@ -547,8 +547,20 @@ two-slot constructor and measure
 `test-programs/suites/033-liquid-tree-law` carries the accepted compile-only
 fixture and a refusal whose measure reads only the left slot
 (`size` returns `1 + size(left)`), so the multi-slot coverage is measured
-rather than assumed. The one-slot `app` fixture and its evidence are
-unchanged.
+rather than assumed. `scripts/tree-law-drift-control` is that gate's negative
+control: the accepted fixture must print both hypotheses and the cited rule,
+and two scratch drifts — a measure that skips `right`, and a law false at
+`Leaf` — must each be refused by name.
+
+Both hypotheses are stated and pinned, while this law's derivation uses
+`IH:right` only. That is the shape of the conversion, not a missing check: the
+step fact is right-nested (`n = 1 + (l + r)`), so a hypothesis can match as a
+subterm only where its slot index heads a suffix of that sum — `r + 1 = 1 + r`
+does, and `l + 1 = 1 + l` would need the siblings reassociated, which
+`LiquidIndex.normalize` right-associates again after every rewrite. The
+checker therefore requires a branch to use *at least one* stated hypothesis;
+requiring both would refuse a valid tree proof. The one-slot `app` fixture and
+its evidence are unchanged.
 
 Erasure: the accepted program compiled with and without every pragma emits
 identical CPS bytes (asserted, capture non-empty); both runs stop at the same

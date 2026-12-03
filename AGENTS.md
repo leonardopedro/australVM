@@ -555,6 +555,14 @@ shell, so the `nix-shell -p python3 --run …` wrapper is part of each command:
   rule in `LiquidIndex.ml` without updating the control and the control exits
   early on its own "expected exactly one conversion rule" check, which nothing
   on the default path would run — the gate now says so instead.
+- `scripts/tree-law-drift-control` — the L12.3 two-slot gate's negative
+  control. The accepted binary-tree fixture must compile and print the
+  `Node` index `1+(left+right)`, the measure `1+(size(left) + size(right))`,
+  both `IH:left`/`IH:right` and the cited `logos_index_shift` rule; a scratch
+  measure that skips `right` must be refused by its two-slot message, and a
+  scratched law (`n + 1 = 1 + n + 1`, false at `Leaf`) must be refused by
+  name. It compiles at `--target-type=tc`, so it needs `./austral` and the
+  bridge but not `dune`; `make drift-controls` runs it in the read-only half.
 - `scripts/w3-emitter-drift-control` — the §W3 negative control that goes through
   the gate itself: it rewrites `isa`'s emitter cell in a copy of the plan to name
   a command `EMITTERS` does not hold for that row and requires
@@ -662,9 +670,10 @@ shell, so the `nix-shell -p python3 --run …` wrapper is part of each command:
   `drift-controls` under `nix develop .#ocaml` (where the `default` shell that
   carries why3 does not build).
   `make drift-controls` runs it at `DRIFT_JOBS` (default `nproc`) plus the
-  eight read-only scripts listed in `READ_ONLY_CONTROLS` — the four §W3/§W9.3
-  cell controls, `w5-arch-gap-control`, `w3-approval-state-drift-control`, and
-  the two L11 controls (`l11a-ordering`, `l11b-conversion`) — then
+  nine read-only scripts listed in `READ_ONLY_CONTROLS` — the four §W3/§W9.3
+  cell controls, `w5-arch-gap-control`, `w3-approval-state-drift-control`, the
+  two L11 controls (`l11a-ordering`, `l11b-conversion`) and
+  `tree-law-drift-control` — then
   `obj-drift-control` and `subst-obligation-drift-control` serially, because
   those edit the tree and rebuild. `make test` depends on it. The two
   parallel halves together measure 1h25m27s serial against 1h01m31s at two jobs

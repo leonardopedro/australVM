@@ -509,7 +509,12 @@ bytes with and without them.
   hypotheses is refused too, so the induction is load-bearing rather than
   decorative. The requirement is per branch, not per slot: a binary tree's
   derivation may need only one subtree's hypothesis, and the evidence records
-  every hypothesis the branch states. L11e reads the self-call at the
+  every hypothesis the branch states. The conversion explains why: the step
+  fact is right-nested (`n = 1 + (l + r)`), so a hypothesis matches as a
+  subterm only where its slot index heads a suffix of that sum; the last
+  slot's does, and an earlier one would need a reassociation that
+  `LiquidIndex.normalize` immediately undoes. Requiring every stated
+  hypothesis to be used would refuse a valid tree proof. L11e reads the self-call at the
   *inducted parameter's* position, so a two-argument dependent definition
   (`app(xs, ys)`) recurses on `tail` while carrying the second argument
   through.
