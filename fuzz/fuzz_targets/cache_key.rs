@@ -9,20 +9,50 @@
 //! writes the input under `fuzz/corpus/cache_key/`.
 #![no_main]
 
+use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use libfuzzer_sys::fuzz_target;
 use umbrella::cache::{self, KeyInputs};
 
-/// One scratch directory per process; the files are rewritten per input.
+/// One scratch directory for every process, not one per process. `cache::key`
+/// hashes each module's *path* as well as its bytes, so a process-named
+/// directory gave every run a different string, and therefore different hit
+/// counts in sha2's inner loops. Workers are isolated by an exclusive lock
+/// instead: each `check` holds [`Lock`] across its writes and key
+/// derivations, so concurrent `-jobs` workers take turns rather than rewrite
+/// each other's files mid-read.
 fn scratch() -> &'static Path {
     static DIR: OnceLock<PathBuf> = OnceLock::new();
     DIR.get_or_init(|| {
-        let dir = std::env::temp_dir().join(format!("umbrella_fuzz_cache_key_{}", std::process::id()));
+        let dir = std::env::temp_dir().join("umbrella_fuzz_cache_key");
         std::fs::create_dir_all(&dir).expect("create the fuzz scratch directory");
         dir
     })
+}
+
+/// The scratch directory's exclusive lock, released by [`Drop`].
+struct Lock(File);
+
+impl Lock {
+    fn acquire() -> Lock {
+        let path = scratch().join("lock");
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(&path)
+            .expect("open the fuzz scratch lock");
+        file.lock().expect("lock the fuzz scratch directory");
+        Lock(file)
+    }
+}
+
+impl Drop for Lock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
 }
 
 fn write(name: &str, bytes: &[u8]) -> PathBuf {
@@ -43,6 +73,7 @@ fn key_of(compiler: &Path, modules: &[PathBuf], liquid: bool) -> Result<String, 
 }
 
 fn check(data: &[u8]) {
+    let _lock = Lock::acquire();
     let (compiler, module) = data.split_at(data.len() / 2);
     let liquid = data.first().is_some_and(|b| b & 1 == 1);
     let austral = write("austral", compiler);

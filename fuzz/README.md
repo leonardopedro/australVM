@@ -156,7 +156,7 @@ in both directions** for all ten, and each set replays clean:
 | `descriptor` | 498 / 56 028 | 497 / 56 018 | 665 |
 | `cli` | 336 / 47 529 | 335 / 47 505 | 700 |
 | `trust_record` | 153 / 8 580 | 151 / 8 577 | 491 |
-| `cache_key` | 26 / 3 437 | 19 / 2 596 | 219 |
+| `cache_key` | 26 / 3 437 | 14 / 2 127 | 229 |
 | `frames` | 9 / 169 | 9 / 169 | 66 |
 
 The one residue is a feature counter: merging the old `cargo_stream` set into
@@ -174,14 +174,26 @@ containers, so that is libFuzzer's address-layout-dependent bookkeeping — the
 same effect accounts for `project_json`'s last ±1 (5 428 in 10/10 with ASLR
 off).
 
-`cache_key` has a different, removable cause that is not worth removing: its
-scratch directory embeds the process id, and `cache::key` hashes each module's
-*path* as well as its bytes, so every process hashed a different string. A
-process-independent path gives 219 edges / `ft` 265 in 40/40 runs; the PID path
-moves `ft` over 257–272 with the edge total fixed at 219. The PID stays because
-the directory is per-process isolation: concurrent `-jobs` workers would
-otherwise rewrite each other's inputs. As everywhere above, the edge total is
-the number the equivalence argument rests on, and it does not move.
+`cache_key` had a removable cause, and it is removed (2026-12-02): its scratch
+directory embedded the process id, and `cache::key` hashes each module's *path*
+as well as its bytes, so every process hashed a different string, and sha2's
+instrumented loops took different hit counts over it. The target now writes into
+one fixed directory and isolates workers with an exclusive lock (`Lock`, an
+advisory `flock` held across each check's writes and key derivations), so
+concurrent `-jobs` workers take turns instead of rewriting each other's files
+mid-read: four concurrent replays of the corpus all report the same totals.
+Measured with the default flags: 229 edges / `ft` 273 / `corp` 14/2 127 B in
+40/40 runs, and every input alone is stable in 12/12. The edge total rose from
+219 because the lock path is instrumented. Re-minimizing the corpus against the
+new signal drops five seeds that now add no feature any other seed does (0 new
+files / 0 new features / 0 edges, both directions; no two of the old 19 files
+were byte-identical, so the drop is redundancy, not duplication). The ten units
+found by a 30 s window while fixing this are not committed: they add no coverage
+edge (314 features / 252 edges against 296 / 252 for the 14) and, in a set, they
+make libFuzzer's `ft`/`corp` move by one, because a seed that adds no new
+coverage is not kept. As everywhere above, the edge total is the number the
+equivalence argument rests on; for `cache_key` the other counters now agree with
+it.
 
 ## CI
 
