@@ -75,15 +75,19 @@ pub struct ModuleManifest {
     /// module-host load is untrusted, so a missing value gets
     /// `cps::DEFAULT_FUEL_BUDGET`; the compiler's own path stays unmetered.
     pub fuel: Option<u64>,
-    /// PLAN_lfi.md L3: `[limits] sandbox` — compile this module with checked
-    /// memory. `true` makes the hosted compile refuse raw `Deref`/`Store`,
-    /// `__slot_get` and `__deref` (`LFI-3002`) and requires an arena
-    /// (`cps::set_sandbox_region`); absent means the historical unchecked
-    /// lowering, because the arena the checked form clamps against is L6 work
-    /// and a checked module without it cannot load at all. The default flips
-    /// to `true` when L6 lands — a manifest cannot weaken the default, it can
-    /// only ask for the stricter form.
+    /// PLAN_lfi.md L3/L6: `[limits] sandbox` — compile this module with
+    /// checked memory. `true` (the default) makes the hosted compile refuse
+    /// raw `Deref`/`Store`, `__slot_get` and `__deref` (`LFI-3002`) and run the
+    /// module's heap out of the arena (`[limits] arena_bytes`). `false` is
+    /// refused rather than read as "unchecked": a manifest author cannot opt
+    /// out of the boundary, and the arena makes the checked form usable.
     pub sandbox: bool,
+    /// PLAN_lfi.md L6: `[limits] arena_bytes` — the module's whole heap. Every
+    /// `au_alloc`/`au_calloc` the module makes comes from this one bump arena,
+    /// which is also the region the checked load clamps against, so the value
+    /// bounds memory growth and the address range in one number. Absent uses
+    /// `cps::DEFAULT_ARENA_BYTES`.
+    pub arena_bytes: Option<u64>,
     /// S19 (F18): `[gatekeeper] mode` — side-effect provisioning for gatekeeper modules.
     pub gatekeeper_mode: GatekeeperMode,
     /// D08: `[module] profile = "strict"`. In the strict profile a gated call is
@@ -216,10 +220,35 @@ impl ModuleManifest {
             }
         }
         let sandbox = match v.get("limits").and_then(|l| l.get("sandbox")) {
-            None | Some(toml::Value::Boolean(false)) => false,
-            Some(toml::Value::Boolean(true)) => true,
+            None | Some(toml::Value::Boolean(true)) => true,
+            Some(toml::Value::Boolean(false)) => {
+                return Err(
+                    "[limits] sandbox cannot be false: a hosted module compiles with \
+                     checked memory only"
+                        .to_string(),
+                )
+            }
             Some(_) => return Err("[limits] sandbox must be a boolean".to_string()),
         };
+        let arena_bytes = match v.get("limits").and_then(|l| l.get("arena_bytes")) {
+            None => None,
+            Some(toml::Value::Integer(a)) => Some(*a),
+            // A string or float must not read as "absent": that would silently
+            // give the module the default budget it did not ask for.
+            Some(_) => {
+                return Err("[limits] arena_bytes must be an integer byte count".to_string())
+            }
+        };
+        if let Some(a) = arena_bytes {
+            if a <= 0 {
+                return Err(
+                    "[limits] arena_bytes must be a positive byte count (absent means \
+                     the host default)"
+                        .to_string(),
+                );
+            }
+        }
+        let arena_bytes = arena_bytes.map(|a| a as u64);
         let gatekeeper_mode = v
             .get("gatekeeper")
             .and_then(|g| g.get("mode"))
@@ -375,6 +404,7 @@ impl ModuleManifest {
             memory_max_bytes,
             fuel: fuel.map(|f| f as u64),
             sandbox,
+            arena_bytes,
             gatekeeper_mode,
             strict,
             node,
@@ -630,6 +660,7 @@ impl ModuleHost {
                             &cps_data,
                             fuel_budget_for(&manifest),
                             manifest.sandbox,
+                            arena_bytes_for(&manifest),
                         )
                             .map(|functions| (cps_data, functions))
                     })
@@ -1065,6 +1096,7 @@ impl ModuleHost {
                     &new_cps_data,
                     fuel_budget_for(&new_manifest),
                     new_manifest.sandbox,
+                    arena_bytes_for(&new_manifest),
                 )
                 .map(|functions| {
                     ModuleHandle {
@@ -1328,12 +1360,27 @@ fn fuel_budget_for(manifest: &ModuleManifest) -> i64 {
     }
 }
 
+fn arena_bytes_for(manifest: &ModuleManifest) -> usize {
+    manifest
+        .arena_bytes
+        .and_then(|a| usize::try_from(a).ok())
+        .unwrap_or(crate::cps::DEFAULT_ARENA_BYTES)
+}
+
 fn compile_cps_binary(
     data: &[u8],
     fuel: i64,
     require_sandbox: bool,
+    arena_bytes: usize,
 ) -> Result<HashMap<String, usize>, String> {
     use cranelift_jit::{JITBuilder, JITModule};
+
+    // L6: the checked lowering reads the region at emission time, so the arena
+    // has to exist before the CLIF is built. Installing it is also what makes
+    // `au_alloc` hand out addresses inside the region the clamp bounds.
+    if require_sandbox {
+        crate::cps::install_arena(arena_bytes)?;
+    }
 
     let mut target_builder =
         cranelift_native::builder().map_err(|e| format!("native builder: {e}"))?;
@@ -1566,25 +1613,48 @@ memory_bytes = 134217728
         let body: [u8; 11] = [0x07, 0x20, 0x01, 8, 0, 0, 0, 0, 0, 0, 0];
         cps.extend_from_slice(&(body.len() as u32).to_le_bytes());
         cps.extend_from_slice(&body);
-        let reason =
-            super::compile_cps_binary(&cps, 0, true).expect_err("raw Deref is refused");
+        let reason = super::compile_cps_binary(
+            &cps,
+            0,
+            true,
+            crate::cps::DEFAULT_ARENA_BYTES,
+        )
+        .expect_err("raw Deref is refused");
         assert!(reason.contains("LFI-3002"), "got: {reason}");
     }
 
-    /// `[limits] sandbox = true` is the request the check hangs on: it selects
-    /// the checked lowering, and a non-boolean is refused rather than read as
-    /// "absent". Absent is the pre-arena (L6) behaviour, recorded as such.
+    /// Checked memory is the default again now that L6 gives the checked form
+    /// an arena to clamp against, and a manifest still cannot switch it off.
     #[test]
-    fn the_manifest_selects_checked_memory() {
+    fn a_hosted_module_cannot_disable_checked_memory() {
         let manifest = |limits: &str| {
             ModuleManifest::from_toml_str(&format!("[module]\nname = \"m\"\n\n[limits]\n{limits}"))
         };
-        assert!(!manifest("").expect("absent sandbox").sandbox);
+        assert!(manifest("").expect("absent sandbox").sandbox);
         assert!(manifest("sandbox = true").expect("explicit true").sandbox);
-        assert!(!manifest("sandbox = false")
-            .expect("explicit false is the same as absent")
-            .sandbox);
+        let reason = manifest("sandbox = false").expect_err("false is refused");
+        assert!(reason.contains("checked memory only"), "got: {reason}");
         assert!(manifest("sandbox = \"no\"").is_err());
+    }
+
+    /// `[limits] arena_bytes` is the module's whole heap: absent means the
+    /// host default, and a non-positive value is refused rather than read as
+    /// "unlimited".
+    #[test]
+    fn the_manifest_sizes_the_arena() {
+        let manifest = |limits: &str| {
+            ModuleManifest::from_toml_str(&format!("[module]\nname = \"m\"\n\n[limits]\n{limits}"))
+        };
+        let dflt = manifest("").expect("manifest parses");
+        assert_eq!(dflt.arena_bytes, None);
+        assert_eq!(
+            super::arena_bytes_for(&dflt),
+            crate::cps::DEFAULT_ARENA_BYTES
+        );
+        let sized = manifest("arena_bytes = 65536").expect("manifest parses");
+        assert_eq!(super::arena_bytes_for(&sized), 65536);
+        assert!(manifest("arena_bytes = 0").is_err());
+        assert!(manifest("arena_bytes = \"64k\"").is_err());
     }
 
     #[test]

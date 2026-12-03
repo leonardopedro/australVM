@@ -214,12 +214,38 @@ pub extern "C" fn austral_set_sandbox_region(base: u64, limit: u64) {
     crate::cps::set_sandbox_region(base, limit);
 }
 
+/// PLAN_lfi.md L6: the module heap.
+///
+/// Every record, union and span a CPS module allocates comes through here, so
+/// when a hosted compile has installed an arena this is what makes those
+/// pointers live inside the region `__sandbox_load`/`__sandbox_store` clamp
+/// against. With no arena (the compiler's own path, every unit test) is it the
+/// same `malloc` it always was, so nothing that never asked for checked memory
+/// changes behaviour.
 #[no_mangle]
 pub extern "C" fn au_alloc(size: i64) -> *mut u8 {
     if size <= 0 {
         return std::ptr::null_mut();
     }
-    unsafe { libc::malloc(size as usize) as *mut u8 }
+    match crate::cps::arena_alloc(size as usize) {
+        crate::cps::ArenaAlloc::NotInstalled => unsafe { libc::malloc(size as usize) as *mut u8 },
+        crate::cps::ArenaAlloc::Ok(ptr) => ptr,
+        crate::cps::ArenaAlloc::Exhausted => arena_exhausted(size as usize),
+    }
+}
+
+/// The arena is a hard budget, so exhaustion is a visible refusal rather than
+/// a null pointer the lowering would store through. A module cannot catch
+/// this: the CPS lowering has no null check after `__record_new`, and a
+/// half-written record is worse than a stopped process.
+fn arena_exhausted(size: usize) -> ! {
+    let total = crate::cps::arena_size().unwrap_or(0);
+    let used = crate::cps::arena_used().unwrap_or(0);
+    eprintln!(
+        "Austral: LFI-6001: arena exhausted ({used} of {total} bytes used); a module \
+         cannot allocate {size} more bytes"
+    );
+    std::process::abort();
 }
 
 /// `au_calloc(element_size, count)` — the target of the `allocateBuffer`
@@ -235,14 +261,28 @@ pub extern "C" fn au_calloc(elem_size: i64, count: i64) -> *mut u8 {
         Some(total) if total > 0 => total,
         _ => return std::ptr::null_mut(),
     };
-    unsafe { libc::calloc(1, total as usize) as *mut u8 }
+    match crate::cps::arena_alloc(total as usize) {
+        crate::cps::ArenaAlloc::NotInstalled => unsafe { libc::calloc(1, total as usize) as *mut u8 },
+        crate::cps::ArenaAlloc::Ok(ptr) => {
+            // Arena pages are zeroed only on first touch, and a slot reused after
+            // a free would hand back stale bytes: `calloc`'s contract is grown
+            // here rather than assumed.
+            unsafe { std::ptr::write_bytes(ptr, 0, total as usize) };
+            ptr
+        }
+        crate::cps::ArenaAlloc::Exhausted => arena_exhausted(total as usize),
+    }
 }
 
+/// Arena memory is never returned to the allocator (a bump arena has no free
+/// list); a pointer outside the arena is still the system allocator's, which is
+/// what keeps the compiler path and the unit tests' `au_free` correct.
 #[no_mangle]
 pub extern "C" fn au_free(ptr: *mut u8) {
-    if !ptr.is_null() {
-        unsafe { libc::free(ptr as *mut libc::c_void) };
+    if ptr.is_null() || crate::cps::arena_owns(ptr as u64) {
+        return;
     }
+    unsafe { libc::free(ptr as *mut libc::c_void) }
 }
 
 // The `Austral.Pervasive::trapping*` arithmetic intrinsics. The CPS compiler

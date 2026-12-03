@@ -168,18 +168,17 @@ Done (core + front end):
   form `AVM_LFI_SANDBOX=1` still works and is additive). It requires
   `--use-cps-jit`; skipping it on a memory module leaves raw `Deref`/`Store`
   in the artifact.
-- The **hosted** compile passes the manifest's request:
-  `[limits] sandbox = true` compiles through
-  `compile_cps_to_clif_checked(..., require_sandbox = true)`, so a CPS
-  artifact with `0x20`, `0x30`, `__slot_get` or `__deref` fails with
-  `LFI-3002` instead of loading. Absent means the historical unchecked
-  lowering — corrected 2026-12-03: making it unconditional broke
-  `tests/distributed_io`, whose spans are read through `__slot_get` and whose
-  addresses are not in any arena, so a checked load would clamp them to a
-  region that does not contain them. Checked memory needs the arena (L6) to
-  mean anything; until then the request is the manifest's to make and the
-  default is the old lowering. A non-boolean value is refused, and no
-  manifest value can weaken a `true` the host enforces later.
+- The **hosted** compile is checked by default (`[limits] sandbox` absent or
+  `true`), passing `require_sandbox = true` to
+  `compile_cps_to_clif_checked`, so a CPS artifact with `0x20`, `0x30`,
+  `__slot_get` or `__deref` fails with `LFI-3002` instead of loading. `false`
+  is refused at parse: a manifest author cannot opt out of the boundary. This
+  was briefly inverted (2026-12-03) because the unconditional form broke
+  `tests/distributed_io`: its spans were read through `__slot_get` at
+  addresses outside any region, and the clamp redirected them to the base.
+  L6's arena fixes the cause rather than the symptom — the module's heap now
+  comes from the region (§L6), and the fixture is regenerated with
+  `--lfi-sandbox` so its artifact names the checked intrinsics.
 - With the switch on, `Compiler_cps` emits the checked forms:
   `MDeref` → `__sandbox_load`, a pointer-like `MAssign` → `__sandbox_store`,
   and every `__slot_get(ptr, off)` → `__sandbox_load(ptr + off)`. The default
@@ -211,11 +210,10 @@ Remaining:
   barrier on AArch64, but whether that is `csdb` in this backend is checked in
   L4 via `clif_dump`, not assumed.
 - A sandboxed CpsModule should carry `(base, limit)` per region rather than a
-  process-global setting. `au_alloc` is replaced by an arena bump allocator in
-  L6, and that is also what lets `[limits] sandbox` default to `true`: today a
-  module's spans and records are `au_alloc`/static addresses outside any
-  region, so the checked form cannot be the default without an arena that
-  contains them.
+  process-global setting. `au_alloc` is now the arena bump allocator (L6),
+  which is what let the checked form become the default again; the *region*
+  is still one per process, so two hosted modules share it and see each
+  other's heap.
 
 ### L4 — AArch64 hardening and the second net (started)
 Done:
@@ -271,10 +269,31 @@ Done:
   Tests: `loader::tests::an_aarch64_cell_with_landing_pads_is_marked_for_bti`,
   `an_unpadded_aarch64_entry_is_refused_under_the_opt_in` and
   `a_non_aarch64_cell_is_neither_refused_nor_marked`.
-- What is still the executor's job: the in-tree executor
-  (`examples/nix-pkg/exec-image.rs`) is x86_64-only, so no in-tree mapping
-  consumes `AVM_CELL_BTI` yet. An AArch64 executor that ignores it leaves the
-  pads advisory, and the loader cannot detect that from this side.
+- **The executor's half is in the tree.** `examples/nix-pkg/exec-image-aarch64.rs`
+  maps the loader's image at its recorded base, maps each provider at its own,
+  and — when `AVM_CELL_BTI=1` (or the document's `"bti": true`) — maps the text
+  `PROT_READ | PROT_EXEC | PROT_BTI`, so the kernel makes every indirect branch
+  into the page land on a `bti`. It does not trust the flag: every declared
+  symbol's first word must be `bti c` or it exits 3 with `LFI-4002` (mapping
+  `PROT_BTI` over an unpadded entry would fault at its first instruction
+  instead), and a kernel that refuses `PROT_BTI` fails closed. It reads the
+  page's real flags back from `/proc/self/smaps` and prints `bti=on|off`, then
+  exits 3 if the flag was requested and the page does not carry `bt`.
+  Two things a first draft missed and the measurement caught: AArch64 has no
+  coherent I-cache, so freshly written text needs the `dc cvau`/`ic ivau`/
+  `dsb ish`/`isb` sequence before the call (SIGILL otherwise — x86 hides
+  this), and the executor is compiled with plain `rustc`, so the sequence is
+  written out rather than calling libgcc's `__clear_cache`.
+  `examples/nix-pkg/bti-exec-selfcheck.sh` runs four cases against real
+  AArch64 text (`bti c; movz w0, #42; ret`): enforced (`x0=42`, `bti=on`),
+  unclaimed (`bti=off`), the document's own field, and unpadded text refused
+  with exit 3. `verify-invariants` runs it on an AArch64 host with `rustc` and
+  reports an explained `[gap]` elsewhere, so "the pads are enforced" is an
+  observation (the `bt` flag in smaps), not a promise.
+- What is still the executor's job: linking a cell that calls runtime helpers
+  needs the loader's `--resolve` addresses, and the executor installs no
+  arena — a `--lfi-sandbox` cell carries its region as an immediate, so x21 is
+  not needed until regions become per-module (L6 remaining).
 - The W5 certificate was re-pinned for the new backend in the same change:
   `mm0/flux1d_certificate.mm0` now records `obj=9d4f9b62… arch=aarch64` (the
   CPS digest is unchanged, `d6141e8a…`, because the OCaml lowering did not
@@ -347,15 +366,57 @@ Remaining:
 - `svc` is forbidden by the CPS symbol gate (`Cps_audit` deny-list), not by
   an ISA flag: cranelift has no setting that removes the instruction.
 
-### L6 — unfer manifest and host policy
-- Extend `[limits]` with `fuel`, `arena_bytes`, and (optionally) an allowlist
-  file; `ModuleManifest` parses them, `modhost` reports the decision.
-- Keep `auth.rs` as the principal for `uk_*`/`uz_*`/`rs_*`; the LFI gate is
-  independent and cannot grant what the manifest denies.
-- Wall-clock watchdog in the host runtime (SIGKILL of the isolated worker) as
-  the backstop for fuel bugs.
-- Gate: `cargo test` for the manifest parser; `modhost` e2e case that refuses
-  a module whose CPS calls a forbidden symbol even with a permissive manifest.
+### L6 — unfer manifest and host policy (arena done)
+Done:
+- **The arena.** `cps::install_arena(bytes)` reserves one anonymous mapping
+  (`MAP_NORESERVE`, page-rounded) and installs it both as the sandbox region
+  the checked lowering clamps against and as the bump allocator behind
+  `au_alloc`/`au_calloc`. Every record, union and string/span struct a CPS
+  module makes goes through `au_alloc`, so the module's whole heap now lies in
+  the region `__sandbox_load`/`__sandbox_store` bound — without that, checked
+  memory was not merely unimplemented, an in-bounds-looking malloc pointer was
+  *outside* the region and the clamp redirected it to the base.
+  - One arena per process, because the region and the pinned register are
+    process-wide. A second install shares the first when it fits and is refused
+    (`LFI-6001`) when it asks for more, rather than silently getting less than
+    its manifest says.
+  - `au_free` is a no-op inside the arena (a bump arena has no free list) and
+    still `free`s a system allocation, so the compiler path and the unit tests
+    keep their behaviour. `au_calloc` keeps its zeroing contract, which arena
+    pages only provide on first touch.
+  - Exhaustion aborts with `LFI-6001: arena exhausted (used of total bytes
+    used)` rather than returning null: the CPS has no null check after
+    `__record_new`, and a half-written record is worse than a stopped process.
+- `[limits] arena_bytes` sizes it (absent → `cps::DEFAULT_ARENA_BYTES`, 8 MiB);
+  a non-positive or non-integer value is refused, never read as "unlimited" or
+  as "absent". The hosted compile installs the arena *before* the CLIF is
+  emitted, because the lowering reads the region at emission time.
+- `[limits] sandbox` defaults to `true` again, now that the checked form has an
+  arena to clamp against; `false` is refused at parse. The demo fixture
+  `umbrella/modules/distributed_io/module.cps` is regenerated with
+  `--lfi-sandbox` (its `gen_cps.sh` passes the flag and a region description,
+  since emission reads the region even when nothing is executed), so the
+  hosted demo now runs checked end to end: `tests/distributed_io` asserts the
+  capability wrote the expected bytes, which a span clamped out of the region
+  could not produce.
+- Tests: `tests/arena.rs` (heap routing, shared/refused second install,
+  exhaustion as a child process asserting `LFI-6001` + SIGABRT),
+  `module::tests::the_manifest_sizes_the_arena`,
+  `module::tests::a_hosted_module_cannot_disable_checked_memory`.
+- Fuel and the manifest decision are unchanged: `auth.rs` stays the principal
+  for `uk_*`/`uz_*`/`rs_*`, and the LFI gate cannot grant what it denies.
+Remaining:
+- Per-module regions: `set_sandbox_region` and the pinned register are one
+  pair for the process, so two hosted modules share one arena and one base.
+  A `CpsModule` carrying `(base, limit)` and `enter_jit` taking the base per
+  module is the next step (L5 already supplies the register to carry it).
+- Site isolation: the arena is one mapping for every hosted module, so a
+  module cannot read another's heap by address *if* the region were narrowed
+  per module — today it can.
+- The wall-clock watchdog (SIGKILL of the isolated worker) as the backstop for
+  fuel bugs is still L7's: `AVM_FUEL_BUDGET` bounds iterations, not time.
+- Optionally an allowlist file in `[limits]`; `modhost` reports the decision
+  today through its own manifest output.
 
 ### L7 — termux-app isolated worker
 Reuse `OpenShellSandboxService`'s pattern (isolated UID, SELinux

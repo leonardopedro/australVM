@@ -3992,6 +3992,27 @@ check "LFI: the pinned register is reserved in the shared flags every JIT builde
 # must put the arena base there (inline asm, because LLVM does not know x21 is
 # reserved), ModuleHost must enter through it, and the sandbox clamp must read
 # the register instead of a per-compile immediate.
+# L4: the executor's half of BTI. The script is behavioural (it maps real
+# AArch64 text and reads the page's flags back from smaps), so it is skipped
+# only where it cannot run at all: a non-AArch64 host, or no rustc (which the
+# script reports as exit 2, the gate as an explained gap).
+if [ "$(uname -m)" = "aarch64" ] && command -v rustc >/dev/null 2>&1; then
+    check "LFI: the AArch64 executor maps cell text PROT_BTI and refuses unpadded entries (L4)" \
+        "$repo_root/examples/nix-pkg/bti-exec-selfcheck.sh"
+else
+    gap "LFI: the AArch64 executor BTI self-check needs an AArch64 host and rustc"
+fi
+
+# L6: the arena is what makes checked memory usable — the module's heap has to
+# live inside the region the clamp bounds. The hosted compile installs it
+# before the IR is emitted (the lowering reads the region then), and the
+# allocator the lowering calls is what hands out arena addresses.
+check "LFI: the hosted arena is installed before a checked compile and backs au_alloc (L6)" \
+    bash -c "awk '/if require_sandbox/,/^    }/' '$repo_root/safestos/cranelift/src/module.rs' | grep -q 'install_arena(arena_bytes)' \
+        && grep -q 'crate::cps::arena_alloc(size as usize)' '$repo_root/safestos/cranelift/src/lib.rs' \
+        && grep -q 'pub fn install_arena(bytes: usize)' '$repo_root/safestos/cranelift/src/cps.rs' \
+        && grep -q 'set_sandbox_region(base, len as u64)' '$repo_root/safestos/cranelift/src/cps.rs'"
+
 check "LFI: the arena base is installed at entry and read by the sandbox clamp (L5)" \
     bash -c "awk '/pub unsafe fn enter_jit/,/^}/' '$repo_root/safestos/cranelift/src/lib.rs' | grep -q 'pinned_entry_call' \
         && awk '/unsafe fn pinned_entry_call/,/^}/' '$repo_root/safestos/cranelift/src/lib.rs' | grep -q "mov x21, {base}" \

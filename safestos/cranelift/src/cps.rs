@@ -77,6 +77,147 @@ static FUEL_BUDGET: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64:
 /// `AVM_FUEL_BUDGET` asks otherwise (the pinned digests depend on that).
 pub const DEFAULT_FUEL_BUDGET: i64 = 10_000_000;
 
+// PLAN_lfi.md L6: the hosted arena. Every allocation a CPS module makes goes
+// through `au_alloc` (records, unions, and the string/span structs at opcode
+// 0x21), so routing that allocator here is what puts the module's heap inside
+// the region the checked load clamps against. Without it, checked memory is
+// not merely unimplemented: an in-bounds-looking pointer to malloc'd memory is
+// outside the region, and the clamp redirects it to the base.
+//
+// One arena per process, because `set_sandbox_region` and the pinned register
+// are process-wide (the per-module region is noted as remaining work in L3).
+// A second install returns the first arena: sharing it is correct, asking for
+// a larger one is refused rather than silently under-provisioning.
+const ARENA_ALIGN: usize = 16;
+
+/// The arena a hosted module gets when its manifest says nothing.
+pub const DEFAULT_ARENA_BYTES: usize = 8 << 20;
+
+pub enum ArenaAlloc {
+    /// No arena installed: the caller falls back to the system allocator.
+    NotInstalled,
+    Ok(*mut u8),
+    /// The arena is installed and full. The caller fails visibly.
+    Exhausted,
+}
+
+struct Arena {
+    base: u64,
+    len: usize,
+    used: std::sync::atomic::AtomicUsize,
+}
+
+// SAFETY: the arena is a fixed mapping; `used` is only ever bumped, and every
+// returned pointer is below `base + len`.
+unsafe impl Send for Arena {}
+unsafe impl Sync for Arena {}
+
+static ARENA: std::sync::OnceLock<Arena> = std::sync::OnceLock::new();
+
+/// Reserve `bytes` and install it as the process sandbox region.
+///
+/// Called by the hosted compile before the CLIF is emitted, because the checked
+/// lowering reads the base and limit at emission time. A second call returns
+/// the installed base when it fits in the existing arena, and is refused when
+/// it asks for more.
+pub fn install_arena(bytes: usize) -> Result<u64, String> {
+    if bytes == 0 {
+        return Err("arena size must be positive".to_string());
+    }
+    if let Some(arena) = ARENA.get() {
+        if bytes > arena.len {
+            return Err(format!(
+                "LFI-6001: an arena of {} bytes is already installed; a second module \
+                 asking for {} bytes cannot be given a larger one in this process",
+                arena.len, bytes
+            ));
+        }
+        return Ok(arena.base);
+    }
+    let len = bytes.next_multiple_of(4096);
+    // NORESERVE because most modules never touch most of their arena; the pages
+    // are committed on first store, so an 8 MiB budget costs nothing up front.
+    let base = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            len,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE,
+            -1,
+            0,
+        )
+    };
+    if base == libc::MAP_FAILED {
+        return Err(format!(
+            "LFI-6001: cannot reserve a {len}-byte arena: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    let arena = Arena {
+        base: base as u64,
+        len,
+        used: std::sync::atomic::AtomicUsize::new(0),
+    };
+    let base = arena.base;
+    if ARENA.set(arena).is_err() {
+        // Another thread installed one first; keep the mapping (leaking it is
+        // better than unmapping memory a module may already point into).
+        return Ok(ARENA.get().expect("set failed means it is present").base);
+    }
+    set_sandbox_region(base, len as u64);
+    Ok(base)
+}
+
+/// The arena installed for this process, if any.
+pub fn arena_size() -> Option<usize> {
+    ARENA.get().map(|a| a.len)
+}
+
+/// How many bytes of the installed arena have been handed out.
+pub fn arena_used() -> Option<usize> {
+    ARENA
+        .get()
+        .map(|a| a.used.load(std::sync::atomic::Ordering::Acquire))
+}
+
+/// Allocate from the arena, if one is installed.
+pub fn arena_alloc(size: usize) -> ArenaAlloc {
+    let Some(arena) = ARENA.get() else {
+        return ArenaAlloc::NotInstalled;
+    };
+    use std::sync::atomic::Ordering;
+    let mut cur = arena.used.load(Ordering::Acquire);
+    loop {
+        let start = cur.next_multiple_of(ARENA_ALIGN);
+        let Some(end) = start.checked_add(size) else {
+            return ArenaAlloc::Exhausted;
+        };
+        if end > arena.len {
+            return ArenaAlloc::Exhausted;
+        }
+        match arena.used.compare_exchange_weak(
+            cur,
+            end,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => {
+                // SAFETY: `end <= len`, so the offset is inside the mapping.
+                return ArenaAlloc::Ok((arena.base as usize + start) as *mut u8);
+            }
+            Err(actual) => cur = actual,
+        }
+    }
+}
+
+/// Is `addr` inside the installed arena?
+pub fn arena_owns(addr: u64) -> bool {
+    match ARENA.get() {
+        Some(arena) => addr >= arena.base && addr < arena.base + arena.len as u64,
+        None => false,
+    }
+}
+
 // PLAN_lfi.md L3: the configured sandbox arena. `limit == 0` means no arena
 // is configured, in which case the sandbox intrinsics refuse to compile
 // (fail-closed) rather than silently degrade to unchecked accesses.
