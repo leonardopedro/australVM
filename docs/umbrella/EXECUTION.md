@@ -2809,12 +2809,20 @@ inventory re-measurement (`ca04ef46`) ran it a fourth time: run
 `47063864209` (created 08:08:25Z) is green — `coverage-guided fuzz targets`
 08:08:28Z→08:33:15Z and `Miri and AddressSanitizer lane`
 08:08:28Z→08:12:28Z, both `success`, no failed/cancelled/skipped step. The
-The workflow has 24 runs so far and **every one is a `push` run: no `schedule`
+corpus re-measurement record (`7bebbaac`, a `fuzz/**` edit) ran it a fifth
+time: run `47076230587` (created 09:27:38Z) is green — `coverage-guided fuzz
+targets` 09:27:41Z→09:52:20Z (19 steps: the ten per-target 120 s windows,
+`publish saved crash inputs`, `upload crash artifacts`) and `Miri and
+AddressSanitizer lane` 09:27:42Z→09:32:41Z (8 steps, `run the nightly lane`
+included), both `success`, no failed/cancelled/skipped step. This is the
+measured cost of a `fuzz/**` docs edit: it re-runs the whole weekly lane.
+
+The workflow has 25 runs so far and **every one is a `push` run: no `schedule`
 event has fired yet** (`?event=schedule` → `total_count` 0), so the scheduled
 lane itself is still unverified and the first possible one is Monday 2026-12-07
 04:00 UTC (the workflow landed after Monday 2026-11-30 04:00 UTC, and the
-earliest run is 2026-11-30T15:59:43Z). Checked again on 2026-12-03 09:22 UTC,
-when the newest run was `47063864209` (08:08:25Z): still no scheduled run, so
+earliest run is 2026-11-30T15:59:43Z). Checked on 2026-12-03 09:22 UTC, when
+the newest run was `47063864209` (08:08:25Z): still no scheduled run, so
 there is no result to record yet. That next run cannot be observed before it
 happens: `workflow_dispatch` needs a token this environment does not have
 (HTTP 401), so these same-workflow push runs on the pushed head are the evidence
