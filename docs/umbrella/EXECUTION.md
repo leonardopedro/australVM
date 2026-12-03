@@ -2809,14 +2809,16 @@ inventory re-measurement (`ca04ef46`) ran it a fourth time: run
 `47063864209` (created 08:08:25Z) is green — `coverage-guided fuzz targets`
 08:08:28Z→08:33:15Z and `Miri and AddressSanitizer lane`
 08:08:28Z→08:12:28Z, both `success`, no failed/cancelled/skipped step. The
-The workflow has 23 runs so far and **every one is a `push` run: no `schedule`
-event has fired yet**, so the scheduled lane itself is still unverified and the
-first possible one is Monday 2026-12-07 04:00 UTC (the workflow landed after
-Monday 2026-11-30 04:00 UTC, and the earliest run is 2026-11-30T15:59:43Z). That
-next run cannot be observed before it happens: `workflow_dispatch`
-needs a token this environment does not have (HTTP 401), so these same-workflow
-push runs on the pushed head are the evidence that it runs green, not the
-scheduled run itself.
+The workflow has 24 runs so far and **every one is a `push` run: no `schedule`
+event has fired yet** (`?event=schedule` → `total_count` 0), so the scheduled
+lane itself is still unverified and the first possible one is Monday 2026-12-07
+04:00 UTC (the workflow landed after Monday 2026-11-30 04:00 UTC, and the
+earliest run is 2026-11-30T15:59:43Z). Checked again on 2026-12-03 09:22 UTC,
+when the newest run was `47063864209` (08:08:25Z): still no scheduled run, so
+there is no result to record yet. That next run cannot be observed before it
+happens: `workflow_dispatch` needs a token this environment does not have
+(HTTP 401), so these same-workflow push runs on the pushed head are the evidence
+that it runs green, not the scheduled run itself.
 
 ## U24 — full `build` lane verification (2026-12-01)
 
