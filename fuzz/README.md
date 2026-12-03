@@ -173,7 +173,13 @@ the parsers. `cli` reports 700 edges every time but `ft` 1 700 or 1 701; with
 `setarch -R` (ASLR off) it is 1 700 in 20/20, and `cli.rs` has no hash
 containers, so that is libFuzzer's address-layout-dependent bookkeeping — the
 same effect accounts for `project_json`'s last ±1 (5 428 in 10/10 with ASLR
-off).
+off). Re-measured 2026-12-03: it is not the hit-count buckets and not the value
+profile, since `-use_counters=0` still gives `ft` 1 700/1 701 (`cli`) and
+2 658/2 659 (`project_json`), and `-use_value_profile=0` still gives
+1 700/1 701 and 5 427/5 428, while `setarch -R` pins each at 1 700 and
+5 428 in 20/20. Neither target reads a path, a pid or a hash container, so
+unlike `cache_key` there is no byte in the input to fix: nothing in the target
+can remove it, and the edge total (700 / 2 630) is stable either way.
 
 `cache_key` had a removable cause, and it is removed (2026-12-02): its scratch
 directory embedded the process id, and `cache::key` hashes each module's *path*

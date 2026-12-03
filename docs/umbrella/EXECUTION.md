@@ -2805,8 +2805,11 @@ totals (`73d5eaa6`, 6 513 files / 722 794 B) ran it a third time: run
 `47057960318` (created 07:26:38Z) is green — `coverage-guided fuzz targets`
 07:26:40Z→07:52:57Z and `Miri and AddressSanitizer lane`
 07:26:40Z→07:30:45Z, both `success`, no failed/cancelled/skipped step. The
-next *scheduled* run (Monday
-2026-12-07 04:00 UTC) cannot be observed before it happens: `workflow_dispatch`
+The workflow has 23 runs so far and **every one is a `push` run: no `schedule`
+event has fired yet**, so the scheduled lane itself is still unverified and the
+first possible one is Monday 2026-12-07 04:00 UTC (the workflow landed after
+Monday 2026-11-30 04:00 UTC, and the earliest run is 2026-11-30T15:59:43Z). That
+next run cannot be observed before it happens: `workflow_dispatch`
 needs a token this environment does not have (HTTP 401), so these same-workflow
 push runs on the pushed head are the evidence that it runs green, not the
 scheduled run itself.

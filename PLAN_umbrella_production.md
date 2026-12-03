@@ -1782,8 +1782,8 @@ that is now decoded from the stream, after which both targets reran clean for
 the two crash inputs included) are the committed seeds. **Extended (2026-12-02):**
 `capabilities` and `net_policy` targets cover the capability and network-grant
 blocks directly; 180 s each, exit 0 (1 310 651 and 1 320 218 execs), minimized to
-1 015 / 953 files — 4 592 files / 464 055 B of seeds in total, each set verified
-coverage-equivalent to its harvest by re-merging in both directions.
+1 015 / 953 files — then 4 592 files / 464 055 B of seeds in total, each set
+verified coverage-equivalent to its harvest by re-merging in both directions.
 **Extended (2026-12-02, remaining boundaries):** `cache_key` covers
 `cache::key` (compiler bytes, each module source, the liquid flag and the
 provider half; the target varies file *contents* in its own scratch dir, so an
@@ -1802,7 +1802,15 @@ minimized and now absorbs that harvest with 0 new edges. The same pass over
 the three pure parse boundaries settles them at `cargo_stream` 834 files /
 107 028 B, `cli` 336 / 47 529 B and `frames` 9 / 169 B unchanged; the
 symmetric union test adds 0 new coverage edges in both directions, with only 3–14
-feature counters differing between the sets. The boundaries
+feature counters differing between the sets.
+**Committed inventory (2026-12-03, re-measured):** after `cache_key` was
+re-minimized to its own fixed-point signal (the PID-free scratch directory, see
+`fuzz/README.md`), the ten committed sets are **6 513 files / 722 794 B**:
+`net_policy` 1 586 / 301 493 B, `preflight` 1 281 / 52 112 B, `capabilities`
+1 006 / 52 880 B, `project_json` 834 / 111 698 B, `cargo_stream` 800 / 90 215 B,
+`descriptor` 497 / 56 018 B, `cli` 335 / 47 505 B, `trust_record` 151 / 8 577 B,
+`cache_key` 14 / 2 127 B and `frames` 9 / 169 B; their replay edge totals are
+2 630 / 1 302 / 1 306 / 2 630 / 1 402 / 665 / 700 / 491 / 229 / 66. The boundaries
 the coverage layer cannot reach (`adapters`, `frontend`, `staging`, `process`,
 `provider::load` needing `dlopen` or a writable tree) keep fixed-seed suites
 only, which the robustness lane still measures. Totals: **10 corpora, 6 680 files
