@@ -1221,13 +1221,16 @@ the artifact, so `mm0-c` checks them too.
 
   **Which checks have no measured failure.** Every check in the gate was counted
   against the evidence, and the counter is `scripts/check-census` — the numbers
-  below are its output on this tree, not a hand count. Of 243 `check` statements,
-  149 distinct texts remain once a trailing count parenthetical (`($n name(s))`,
+  below are its output on this tree, not a hand count. Of 336 `check` statements,
+  194 distinct texts remain once a trailing count parenthetical (`($n name(s))`,
   `($_w3_rows row(s), …)`, `(9 structural / 0 grounded)`) is dropped: it reports a
-  number, not a different claim. 25 of those 149 have a measured perturbed-tree
-  run (`probes.tsv`, one whole-gate run each) and every one of the rest carries a
-  row in the table below, so `scripts/check-census` reports 0 distinct texts with
-  neither: no check in the gate is unread now, and there are no `copy` rows —
+  number, not a different claim. 25 of those 194 have a measured perturbed-tree
+  run (`probes.tsv`, one whole-gate run each), and `scripts/check-census` reports
+  45 distinct texts with neither: `scripts/check-census -v` names them and they
+  are the CI, GPU, distributed-trace and LFI checks added by later plans, which
+  this table has not absorbed. The count is quoted rather than rounded to zero
+  because a check this table does not name is exactly what the census exists to
+  show, not a fact to hide. There are no `copy` rows —
   the last one, `W3: $_stem matches its approved statements`, is measured by
   `w3-approved-row` from a scratch approved root rather than by an approval in
   the tree. Every `copy` row (thirteen perturbed-tree runs, one per row,
