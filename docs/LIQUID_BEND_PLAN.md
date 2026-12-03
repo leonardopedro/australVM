@@ -1012,30 +1012,76 @@ the admissible terms. Keep either path off the default build.
 `test-programs/bendtt/`. `KERNEL.md` pins Bend revision
 `9c586f094f4fc88bef440dc8b4d77a2f92c257cc`, the sha256 of `bend2/bendtt.lean`
 at that revision (`3e9b678d…`), and the kernel's Lean v4.34.0; `corpus.tsv`
-defines the card's seven cases with their intended `accepted`/`refused` and
+defines the card's cases with their intended `accepted`/`refused` and
 `ghost`/`live` outcomes; `scripts/bendtt-crosscheck` validates the manifest and
 pin, compares `--kernel` to the pinned sha256, and runs
-`bend <src> --verdict` for each written row when the tool exists. All seven
+`bend <src> --verdict` for each written row when the tool exists. All
 sources are written (the five added on 2026-12-03 are
 `dependent-case-transport.bend`, `negative-recursive-r.bend`,
 `unpack-once.bend`, `erased-only-stress.bend` and `live-escape.bend`). On
-2026-12-03 all seven were **measured**: Bend 2.0.40 and a kernel built from
+2026-12-03 the corpus was **measured**: Bend 2.0.40 and a kernel built from
 the pinned `bendtt.lean` (sha256 verified) with Lean v4.34.0 matched every
-`expected` cell — five accepted, and `self-application-copies`
-(`consumed more than once`) and `live-escape` (a live match on a `-`
-scrutinee) refused. `verdicts.tsv` holds the record. A recorded verdict is
-held to the pin: a written row missing from the record is a `[gap]` naming
-that row, and a record that contradicts `expected`, names a row outside the
-corpus or carries a different `kernel_sha256` is refused. This checkout has
-no `bend`, so the record is validated but not re-checked, and the checker
-reports that as one `[gap]` (exit 0). Its `--selftest` (19 checks) flips an
-expected verdict, an unknown status, a missing source, an unpinned kernel
-and a stale record, and requires each to be refused.
-`.github/workflows/bendtt-crosscheck.yml` runs that selftest and the checker,
-and repeats the missing re-check as an annotation and in the job summary,
-so the absence of a kernel is reported rather than skipped. Still open: the
-exit's choice between elaborating to the BendTT checker and extending the
-L12 core.
+`expected` cell — the five ghost cases accepted, and
+`self-application-copies` (`consumed more than once`) and `live-escape` (a
+live match on a `-` scrutinee) refused. `verdicts.tsv` holds the record. A
+recorded verdict is held to the pin: a written row missing from the record
+is a `[gap]` naming that row, and a record that contradicts `expected`,
+names a row outside the corpus or carries a different `kernel_sha256` is
+refused. This checkout has no `bend`, so the record is validated but not
+re-checked here, and the checker reports that as one `[gap]` (exit 0). Its
+`--selftest` (19 checks) flips an expected verdict, an unknown status, a
+missing source, an unpinned kernel and a stale record, and requires each to
+be refused. `.github/workflows/bendtt-crosscheck.yml` runs that selftest and
+a `--tamper-control` step that copies the corpus, flips one written row's
+`expected` cell and requires the comparator to exit 1 naming that row, so a
+check that stopped reading its files fails the job. It also checks out the
+pinned Bend, holds `bend2/bendtt.lean` to the pinned sha256, installs Lean
+v4.34.0 and Bun, and caches `~/.elan`, Bun (`~/.bun`, keyed by its version)
+and safe.ts's own kernel cache (`~/.bend/bendtt`, keyed by Lean version and
+kernel digest); the install step reports whether Bun came from the cache and
+how long it took in the job summary (measured on this host: 19 s cold, 4 ms
+cached). It then re-checks every recorded row, so a `[gap]` there is a
+failure rather than the expected result.
+
+**Extended for L14.2's boundary (2026-12-03).** Four more written cases
+measure the shapes L14.2's exit names. `branch-duplication-allowed` (one
+live closure used once in each match arm) is accepted: the arms are
+alternative paths, and `bend2` joins their usage rather than adding it
+(`pmap_union … quant_join`), so `Lone` on both sides stays `Lone`.
+`branch-duplication-refused` (`f(f(x))` in one arm) is refused as
+`f (consumed more than once)`. `pack-closure` (a pack holding a live closure
+beside a copyable `U32`, unpacked once and applied once) is accepted, and
+`pack-closure-copy` (the closure from the pack applied twice) is refused — a
+pack does not launder affinity. All four were measured against the pinned
+kernel and recorded, so `verdicts.tsv` now holds all eleven rows and the
+checker re-checks every one.
+
+**Decision (2026-12-03): elaborate the shared proof-only subset to BendTT.**
+The corpus points this way on the evidence the exit asks for. Every ghost
+case is accepted by the pinned kernel — dependent case/equality transport,
+the identity at its own type, the negative recursive family, the one-use
+unpack and erased reuse — so the proof-only subset is inside BendTT's
+calculus, and none of the intended ghost restrictions is refused there. The
+refusals fall exactly on the live boundary, and they are rules
+`bendtt.lean` itself states (a `q=1` variable used at most once, a `q=0` one
+never; the case tree must descend on live self-calls), so the checker's
+semantics agree with L14.2's `live`/`ghost` split across the whole corpus in
+both directions. The card prefers a faithful elaboration of the existing
+proven core where it covers the admissible terms, and no measured ghost case
+falls outside it.
+
+The scope is the **proof-only** subset. Austral's live terms are not
+elaborated to Bend and stay with `LinearityCheck`: BendTT can confirm the
+ghost half, but a Bend verdict cannot license copying a live Austral
+resource, so L14.2's live rules (closure capture information, case
+quantities, no live elimination of a proof) are stated and checked on the
+L12 side and related to `LinearityCheck`, not inferred from BendTT. The
+corpus is the differential gate on the shared boundary, the elaboration
+stays off the default build as the card requires, and the CI job above is
+where it is measured. This choice would be revisited if a required ghost
+term needed something BendTT cannot express (a foreign or effectful live
+definition, an opaque model): such a term is outside the shared subset and
+stays on the L12 path; it does not move the checker.
 
 ### L14.2 — Establish the live/erased and reuse model first
 
@@ -1054,6 +1100,83 @@ grant a live resource, copies of live closures are refused, and a permitted
 data value can be copied. Exercise branch duplication and packs containing a
 closure. Show expected runtime erasure and agreement on the small positive
 L12 corpus.
+
+**Started (2026-12-03).** The declarative half is `docs/LIVE_ERASED.md`: the
+quantity judgment (`0`, `1`, `+`), a lambda's capture set, packs transparent
+to the field's quantity, match arms **joined** rather than added, and a proof
+match that is a dead region. `scripts/live-erased-check` decides those rules
+over a small core (`U32`, `Bool`, `A → B`, `Pack A`, proofs; application whose
+callee is a variable; `let`, `pack`/`unpack`, matches) with a twelve-case
+suite. It accepts the permitted copies the corpus records — a closure used
+once in each match arm, a pack holding a closure unpacked and applied once, a
+`+` data value read twice, erased reuse, one capture — and refuses the same
+two uses on one path, the same closure through a pack, a captured affine
+value used twice, and a proof scrutinee matched at a live result, each by its
+named rule. Its control makes `close` permissive and requires exactly the
+three affine-copy refusals to flip (the live escape must not), then restores
+the rule and requires them refused again, so the suite is not a checker that
+accepts or refuses everything.
+
+This is the L12-side executable model, not a second Bend checker: the Bend
+side of the same shapes is already measured in `test-programs/bendtt/`
+(`branch-duplication-*`, `pack-closure*`, `live-escape`), and the model here
+is what the relation to `LinearityCheck` is stated against.
+
+**Extended (2026-12-03) with descent and the relation.** The core now has
+`Nat`, `fix` and `nmatch`: a live self-call may only pass a variable the
+match made structurally smaller (nested matches by transitivity), while an
+erased self-call on the parameter itself needs no descent, because it is
+never evaluated. The suite grew to nineteen cases, each refusal by its named
+rule, plus a consenting control that makes descent permissive and requires
+exactly the two descent refusals to flip and then be refused again.
+
+The relation to `LinearityCheck`'s exact-consumption permission is stated
+and measured, not claimed: `decide(case, exact=True)` enforces exactly one
+use of every `1` binder on the path and equal arm states for live binders,
+every case has a row in the `RELATION` verdict table, and the gate requires
+the divergent set to be exactly `branch-one-sided-use` and `live-drop`. The
+model accepts every case exact consumption accepts — the reverse direction
+is a failure, so the weakening only goes one way.
+
+**Runtime erasure (2026-12-03).** The model's erasure claim is executable:
+a `0` binder contributes exactly zero usage, so closing it is free and a
+lowering that drops it is the identity on the live program. The gate
+captures the body usage of every case and fails if any erased binder is
+counted, then makes a dead use count as one and requires that check to
+fail; a counted dead use surfacing as a leaked count or as a refusal is
+the same finding. That is the model's half only — the compiler half is
+already `test/LiquidErasureTest.ml`, which compiles the same module with
+and without its dependent/index annotations and requires byte-identical
+CPS, and neither check implies the other.
+
+**Foreign models (2026-12-03).** A foreign or legacy function is admitted
+through a declared quantity signature (`Ξ(f) = (q, A, B)`), never assumed:
+an unmodelled call is `foreign-unmodelled`, an affine value passed to a
+declared duplicable parameter is `foreign-copy-admission`, and a declared
+`0` parameter is a dead position. The suite has five such cases, including
+an affine foreign result that cannot be used twice, and a control makes
+admission permissive and requires exactly the copy-admission refusal to flip
+while an unmodelled call stays refused. `python3
+scripts/live-erased-check` runs the suite, four controls and the relation,
+and `make test` depends on it.
+
+**Agreement with the small positive L12 corpus (2026-12-03, measured).** The
+model's accepted shapes are the ones the compiler's dependent/index suites
+take, and those suites pass against the built binary here:
+`_build/default/test/LiquidDependentTest.exe` (9 tests, OK),
+`LiquidFamilyTest.exe` (9, OK), `LiquidIndexTypesTest.exe` (25, OK),
+`LiquidErasureTest.exe` (2, OK — the byte-identical CPS probe) and
+`LiquidDescentTest.exe` (6, OK), all `LD_LIBRARY_PATH=$HOME/.local/lib`.
+This is a correspondence of the exercised shapes and a green positive
+corpus, not a proof that the model and the compiler implement one rule:
+the model decides its own terms, `make test` runs the compiler's suites, and
+neither derives the other. The exit's three confirmations are the cases and
+controls above (erased proof not live-inspectable, copied live closures
+refused, permitted data copyable, branch duplication, packs with a closure),
+with runtime erasure stated as the zero-usage invariant and the compiler's
+half measured by the erasure probe.
+
+What remains after this card is L14.3, which depends on this model.
 
 ### L14.3 — Add the three features as separately checked changes
 

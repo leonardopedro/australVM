@@ -19,16 +19,23 @@ particular checker, not about whatever `bend` happens to be installed.
 
 ## Recorded verdicts (2026-12-03)
 
-`verdicts.tsv` records all seven cases, measured with Bend 2.0.40 and a kernel
+`verdicts.tsv` records all eleven cases, measured with Bend 2.0.40 and a kernel
 built from the pinned `bend2/bendtt.lean` (sha256 verified above) with Lean
-v4.34.0. Every `expected` cell matched: five `accepted` and the two `refused`
-terms — `SOME PROOFS FAIL` for a closure consumed twice and for a live match
-on an erased proof.
+v4.34.0. Every `expected` cell matched: seven `accepted`, and the four
+`refused` terms — `SOME PROOFS FAIL` for a closure consumed twice
+(`self-application-copies`, `branch-duplication-refused`,
+`pack-closure-copy`) and for a live match on an erased proof (`live-escape`).
+The branch-duplication and pack cases are the boundary shapes L14.2's exit
+names; the refused ones all report `f (consumed more than once)`.
 
 No `bend` executable or built BendTT binary is on `PATH` in this checkout, so
 the recorded rows cannot be re-checked here. `scripts/bendtt-crosscheck` still
 validates the record against the pin and the corpus and reports the missing
-re-check as a `[gap]`, never as a pass; `.github/workflows/bendtt-crosscheck.yml`
-repeats that gap as a GitHub annotation and in the job summary. A host with the
+re-check as a `[gap]`, never as a pass. CI does not leave it there:
+`.github/workflows/bendtt-crosscheck.yml` checks out `bendlang/bend` at the
+pinned revision, verifies this kernel's sha256, installs Lean v4.34.0 and Bun,
+and caches `~/.elan` plus `safe.ts`'s own kernel cache (`~/.bend/bendtt`, keyed
+by Lean version and kernel digest), then runs `bend <source> --verdict` for
+every row. A `[gap]` or a changed verdict fails that job. A host with the
 pinned Bend checkout (or `BENDTT` set to a kernel built from the pinned
-`bendtt.lean`) re-checks and can re-record without changing the corpus.
+`bendtt.lean`) can re-check and re-record the same way.

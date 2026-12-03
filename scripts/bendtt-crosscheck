@@ -241,6 +241,67 @@ def compare(written, actuals):
     return errors
 
 
+def tamper_control() -> None:
+    """Require one flipped `expected` cell to fail against the real pipeline.
+
+    The scratch copy is the corpus, the pin and the record with exactly one
+    written row's `expected` flipped. The comparator is re-run as a child
+    process over that copy (`--corpus`), so the control exercises the same
+    files, record cross-check and exit status the CI job reads, rather than
+    only the in-memory mutations `--selftest` builds.
+    """
+    with tempfile.TemporaryDirectory() as td:
+        td = pathlib.Path(td)
+        for name in ("corpus.tsv", "KERNEL.md", "verdicts.tsv"):
+            src = CORPUS / name
+            if src.is_file():
+                shutil.copyfile(src, td / name)
+        for src in CORPUS.glob("*.bend"):
+            shutil.copyfile(src, td / src.name)
+        if not (td / "verdicts.tsv").is_file():
+            fail("tamper control: no verdicts.tsv to contradict")
+        rows, errors = read_rows(td / "corpus.tsv")
+        if errors or not rows:
+            fail("tamper control: the copied corpus does not load")
+        row = next((r for r in rows if r["status"] == "written"), None)
+        if row is None:
+            fail("tamper control: no written row to flip")
+        row["expected"] = (
+            "refused" if row["expected"] == "accepted" else "accepted"
+        )
+        with (td / "corpus.tsv").open("w", newline="") as f:
+            w = csv.DictWriter(
+                f, fieldnames=HEADER, delimiter="\t", lineterminator="\n"
+            )
+            w.writeheader()
+            w.writerows(rows)
+        run = subprocess.run(
+            [
+                sys.executable,
+                str(pathlib.Path(__file__).resolve()),
+                "--corpus",
+                str(td),
+            ],
+            capture_output=True,
+            text=True,
+        )
+        out = run.stdout + run.stderr
+        if run.returncode == 0:
+            fail(
+                f"tamper control: {row['id']}'s flipped expected verdict was "
+                "accepted"
+            )
+        if f"{row['id']}: recorded" not in out:
+            fail(
+                "tamper control: the refusal does not name "
+                f"{row['id']}: {out.strip()}"
+            )
+    print(
+        f"bendtt-crosscheck: tamper control held ({row['id']} flipped, "
+        f"exit {run.returncode})"
+    )
+
+
 def selftest() -> None:
     checks = 0
 
@@ -383,7 +444,17 @@ def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--kernel", metavar="PATH", help="a bendtt.lean to hold to the pin")
     ap.add_argument("--record", metavar="PATH", help="write the measured verdicts here")
+    ap.add_argument(
+        "--corpus",
+        metavar="DIR",
+        help="read the corpus (sources, manifest, pin and record) from DIR",
+    )
     ap.add_argument("--selftest", action="store_true")
+    ap.add_argument(
+        "--tamper-control",
+        action="store_true",
+        help="require one flipped expected verdict to fail the real pipeline",
+    )
     ap.add_argument("--list", action="store_true", help="print the corpus and exit")
     args = ap.parse_args()
 
@@ -391,13 +462,18 @@ def main() -> None:
         selftest()
         return
 
-    rows, errors = read_rows(TSV)
+    if args.tamper_control:
+        tamper_control()
+        return
+
+    corpus = pathlib.Path(args.corpus) if args.corpus else CORPUS
+    rows, errors = read_rows(corpus / "corpus.tsv")
     if errors or rows is None:
         fail("; ".join(errors or ["the corpus does not load"]))
-    errors, written = validate(rows, CORPUS)
-    pin, pin_errors = read_pin(KERNEL)
+    errors, written = validate(rows, corpus)
+    pin, pin_errors = read_pin(corpus / "KERNEL.md")
     errors += pin_errors
-    recorded, record_errors = read_verdicts(VERDICTS, pin)
+    recorded, record_errors = read_verdicts(corpus / "verdicts.tsv", pin)
     errors += record_errors
     if args.kernel:
         mismatch = kernel_mismatch(pathlib.Path(args.kernel), pin)
@@ -441,7 +517,7 @@ def main() -> None:
     actuals = {}
     inconclusive = []
     for row in written:
-        src = CORPUS / row["source"]
+        src = corpus / row["source"]
         run = subprocess.run(
             [bend, str(src), "--verdict"], capture_output=True, text=True
         )

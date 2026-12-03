@@ -6,3 +6,7 @@ unpack-once	unpack returns the field exactly once	ghost	accepted	unpack-once.ben
 self-application-copies	self-application trying to copy a closure	live	refused	self-application.bend	written	a closure is Type (affine), so applying it twice is refused
 erased-only-stress	erased-only proof term under repeated use	ghost	accepted	erased-only-stress.bend	written	reuse of a `&0`/`-A` term costs no live use
 live-escape	an erased proof term escaping into live code	live	refused	live-escape.bend	written	live code cannot inspect or duplicate the erased term
+branch-duplication-allowed	a live closure used once in each match arm	live	accepted	branch-duplication-allowed.bend	written	the arms are alternative paths, so the usage joins instead of adding
+branch-duplication-refused	the same closure used twice on one match path	live	refused	branch-duplication-refused.bend	written	`f(f(x))` in one arm measures `Many` against a `Lone` binder
+pack-closure	a pack holding a live closure and copyable data	live	accepted	pack-closure.bend	written	unpack returns both fields once and the closure is applied once
+pack-closure-copy	the closure from a pack applied twice	live	refused	pack-closure-copy.bend	written	a pack does not launder affinity; the second application is refused

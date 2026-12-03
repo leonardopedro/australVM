@@ -6,3 +6,7 @@ unpack-once	accepted	bend 2.0.40	3e9b678d00a754fc6f4281584e470f7c677093b03eccfc2
 self-application-copies	refused	bend 2.0.40	3e9b678d00a754fc6f4281584e470f7c677093b03eccfc244085afdee8e020a6	2026-12-03
 erased-only-stress	accepted	bend 2.0.40	3e9b678d00a754fc6f4281584e470f7c677093b03eccfc244085afdee8e020a6	2026-12-03
 live-escape	refused	bend 2.0.40	3e9b678d00a754fc6f4281584e470f7c677093b03eccfc244085afdee8e020a6	2026-12-03
+branch-duplication-allowed	accepted	bend 2.0.40	3e9b678d00a754fc6f4281584e470f7c677093b03eccfc244085afdee8e020a6	2026-12-03
+branch-duplication-refused	refused	bend 2.0.40	3e9b678d00a754fc6f4281584e470f7c677093b03eccfc244085afdee8e020a6	2026-12-03
+pack-closure	accepted	bend 2.0.40	3e9b678d00a754fc6f4281584e470f7c677093b03eccfc244085afdee8e020a6	2026-12-03
+pack-closure-copy	refused	bend 2.0.40	3e9b678d00a754fc6f4281584e470f7c677093b03eccfc244085afdee8e020a6	2026-12-03

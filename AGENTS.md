@@ -564,13 +564,14 @@ shell, so the `nix-shell -p python3 --run …` wrapper is part of each command:
   name. It compiles at `--target-type=tc`, so it needs `./austral` and the
   bridge but not `dune`; `make drift-controls` runs it in the read-only half.
 - `scripts/bendtt-crosscheck` — L14.1's corpus and kernel pin. It validates
-  `test-programs/bendtt/corpus.tsv` (the card's seven cases, their
-  `accepted`/`refused` and `ghost`/`live` verdicts, all seven sources now
-  written), holds `KERNEL.md`'s Bend revision + `bend2/bendtt.lean` sha256 +
-  Lean version to format, compares `--kernel` to the pin, and runs
-  `bend <src> --verdict` for each written row when `bend` is on `PATH`,
-  recording measured rows in `test-programs/bendtt/verdicts.tsv` on
-  `--record`. `verdicts.tsv` records all seven (2026-12-03, Bend 2.0.40,
+  `test-programs/bendtt/corpus.tsv` (the card's seven cases plus the four
+  L14.2 boundary cases — branch duplication allowed/refused and packs with a
+  closure, accepted/refused — their `accepted`/`refused` and `ghost`/`live`
+  verdicts, every source written), holds `KERNEL.md`'s Bend revision +
+  `bend2/bendtt.lean` sha256 + Lean version to format, compares `--kernel` to
+  the pin, and runs `bend <src> --verdict` for each written row when `bend`
+  is on `PATH`, recording measured rows in `test-programs/bendtt/verdicts.tsv`
+  on `--record`. `verdicts.tsv` records all eleven (2026-12-03, Bend 2.0.40,
   pinned kernel sha256, Lean 4.34.0), every `expected` cell matched. A record
   is held to the pin and the corpus: a written row it omits is a `[gap]`
   naming that row, and a contradictory verdict, an unknown row or a different
@@ -579,8 +580,17 @@ shell, so the `nix-shell -p python3 --run …` wrapper is part of each command:
   a verdict this tree cannot re-check is never reported as a pass.
   `--selftest` (19 checks) flips a verdict, an unknown status, a missing
   source, an unpinned kernel and a stale record, and requires each refusal.
-  `.github/workflows/bendtt-crosscheck.yml` runs the selftest and the checker
-  on corpus/script/pin changes and repeats the gaps in the job summary.
+  `--tamper-control` copies the corpus, flips one written row's `expected`
+  cell and re-runs the real CLI with `--corpus`, requiring exit 1 that names
+  the row; `--corpus DIR` reads sources, manifest, pin and record from a
+  scratch copy. `.github/workflows/bendtt-crosscheck.yml` runs the selftest
+  and the control, then checks out `bendlang/bend` at the pin, holds
+  `bend2/bendtt.lean` to the sha256, installs Lean v4.34.0 and Bun, caches
+  `~/.elan`, `~/.bun` and safe.ts's kernel cache `~/.bend/bendtt` under keys
+  naming the tool versions and kernel digest (the install step reports cached
+  vs installed and its wall time), and re-checks every row through
+  `bend <src> --verdict`; on that runner a `[gap]` is a failed job, because
+  the pinned kernel is present.
 - `scripts/w3-emitter-drift-control` — the §W3 negative control that goes through
   the gate itself: it rewrites `isa`'s emitter cell in a copy of the plan to name
   a command `EMITTERS` does not hold for that row and requires
