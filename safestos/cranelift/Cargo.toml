@@ -12,16 +12,18 @@ crate-type = ["cdylib", "staticlib", "rlib"]
 # U10b: the pure adapter runtime, shared with generated adapter cdylibs. It has
 # no Cranelift/Cedar/rustls/unfer dependency of its own.
 avm-adapter-rt = { path = "../adapter-rt" }
-# Use latest stable Cranelift (0.131)
-cranelift = "0.131"
-cranelift-jit = "0.131"
-cranelift-module = "0.131"
-cranelift-native = "0.131"
-cranelift-codegen = { version = "0.131", features = ["arm64"] }
-cranelift-frontend = "0.131"
+# Cranelift 0.138: carries the AArch64 `use_bti` ISA setting L4 needs.
+# (`use_bti` sits in the ISA settings group, set on the IsaBuilder, not
+# `settings::builder()`.)
+cranelift = "0.138"
+cranelift-jit = "0.138"
+cranelift-module = "0.138"
+cranelift-native = "0.138"
+cranelift-codegen = { version = "0.138", features = ["arm64"] }
+cranelift-frontend = "0.138"
 # Capture backend (src/capture.rs): the Module trait's control-plane
 # parameter lives in this crate; already in the lock as a transitive dep.
-cranelift-control = "0.131"
+cranelift-control = "0.138"
 target-lexicon = "0.13"
 cedar-policy = { version = "4.11.2", optional = true }
 serde = { version = "1", features = ["derive"] }

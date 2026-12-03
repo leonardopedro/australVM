@@ -49,6 +49,23 @@ fn body_return_const(val: i64) -> Vec<u8> {
     body
 }
 
+/// A v2 module (explicit module name) with two zero-arg functions. Used by
+/// the shared tail-call budget test, where the two bodies call each other.
+fn cps_v2_two(module: &str, a: &str, body_a: &[u8], b: &str, body_b: &[u8]) -> Vec<u8> {
+    let mut buf = Vec::new();
+    write_u32(&mut buf, 0x43505332); // magic v2
+    write_str(&mut buf, module);
+    write_u32(&mut buf, 2);
+    for (name, body) in [(a, body_a), (b, body_b)] {
+        write_str(&mut buf, name);
+        write_u32(&mut buf, 0); // param_count
+        buf.push(0); // ret_type
+        write_u32(&mut buf, body.len() as u32);
+        buf.extend_from_slice(body);
+    }
+    buf
+}
+
 /// Body that tail-calls a 0-arg import and returns its result.
 fn body_call_import(name: &str) -> Vec<u8> {
     let mut body = Vec::new();
@@ -136,6 +153,43 @@ fn execute(ptr: *const std::ffi::c_void) -> i64 {
     }
     let f: fn() -> i64 = unsafe { std::mem::transmute(ptr) };
     f()
+}
+
+/// Compile a body that must be refused; returns the bridge's error text.
+fn compile_error(cps: &[u8]) -> String {
+    let _lock = COMPILE_LOCK.lock().unwrap();
+    austral_cranelift_bridge::auth::set_allow_all();
+    let ptr = austral_cranelift_bridge::compile_to_function_named(
+        cps.as_ptr(),
+        cps.len(),
+        ptr::null(),
+        0,
+    );
+    if !ptr.is_null() {
+        panic!("expected a refusal, got a compiled function");
+    }
+    let err = austral_cranelift_bridge::cranelift_last_error();
+    if err.is_null() {
+        "unknown error".to_string()
+    } else {
+        unsafe { std::ffi::CStr::from_ptr(err) }
+            .to_string_lossy()
+            .to_string()
+    }
+}
+
+/// Body `return f(a0, a1, …)` for an intrinsic or import.
+fn body_call_args(name: &str, args: &[i64]) -> Vec<u8> {
+    let mut body = Vec::new();
+    body.push(0x07);
+    body.push(0x04);
+    write_str(&mut body, name);
+    write_u32(&mut body, args.len() as u32);
+    for a in args {
+        body.push(0x01);
+        write_i64(&mut body, *a);
+    }
+    body
 }
 
 // ── Opcode round-trip tests ────────────────────────────────────────
@@ -416,6 +470,405 @@ fn sub_opcode_traps_on_overflow() {
 fn mul_opcode_traps_on_overflow() {
     let out = run_trap_child("mul", "over");
     assert_trapped(&out, "Overflow in trappingMultiply (Int64)");
+}
+
+// ── L3: checked memory ─────────────────────────────────────────────
+
+/// One test for all the sandbox shapes: the region is process-global, so
+/// splitting them would let two tests swap the arena under each other. The
+/// address arithmetic is the point — an in-bounds address reads the buffer,
+/// an out-of-bounds address is redirected to the base (never dereferenced),
+/// and a store through an out-of-bounds address lands at the base instead.
+#[test]
+fn sandbox_intrinsics_clamp_to_the_configured_region() {
+    use austral_cranelift_bridge::cps::{clear_sandbox_region, set_sandbox_region};
+
+    let buf: &'static mut [i64] = Box::leak(vec![11i64, 22, 33, 44].into_boxed_slice());
+    let base = buf.as_ptr() as u64;
+
+    // No region: the intrinsics fail closed, they do not degrade to a raw
+    // load/store.
+    let refused = compile_error(&cps_v1_named(
+        "sandbox_no_region",
+        &body_call_args("__sandbox_load", &[base as i64]),
+    ));
+    assert!(
+        refused.contains("LFI-3001"),
+        "an unconfigured sandbox must refuse with LFI-3001, got: {refused}"
+    );
+
+    set_sandbox_region(base, 32);
+
+    let in_bounds = compile(&cps_v1_named(
+        "sandbox_load_in",
+        &body_call_args("__sandbox_load", &[base as i64 + 8]),
+    ));
+    assert_eq!(execute(in_bounds), 22, "an in-arena load reads the cell");
+
+    let out_of_bounds = compile(&cps_v1_named(
+        "sandbox_load_oob",
+        &body_call_args("__sandbox_load", &[base as i64 + 1024]),
+    ));
+    assert_eq!(
+        execute(out_of_bounds),
+        11,
+        "an out-of-arena load must be clamped to the arena base"
+    );
+
+    let store_oob = compile(&cps_v1_named(
+        "sandbox_store_oob",
+        &body_call_args("__sandbox_store", &[base as i64 + 1024, 99]),
+    ));
+    let _ = execute(store_oob);
+    assert_eq!(
+        buf[0], 99,
+        "an out-of-arena store must land at the arena base, not past the limit"
+    );
+
+    clear_sandbox_region();
+}
+
+// ── L2: fuel metering ──────────────────────────────────────────────
+
+/// A body that can only terminate by exhausting its budget: `while (1) {}`
+/// followed by an unreachable `return 0`. Without metering this spins
+/// forever, so it is only ever run in a child process.
+fn body_forever_loop() -> Vec<u8> {
+    let mut body = Vec::new();
+    body.push(0x09); // While
+    body.push(0x01); // condition: IntLit 1
+    write_i64(&mut body, 1);
+    write_u32(&mut body, 0); // empty body
+    body.push(0x07); // unreachable return 0 after the loop
+    body.push(0x01);
+    write_i64(&mut body, 0);
+    body
+}
+
+/// The child re-exec for the fuel test. `AVM_FUEL_BUDGET` is inherited from
+/// the parent (`run_fuel_child`), because `cps::fuel_budget` reads it at
+/// emission time.
+#[test]
+fn loop_traps_when_fuel_is_exhausted() {
+    let out = std::process::Command::new(std::env::current_exe().expect("test binary path"))
+        .args([
+            "--exact",
+            "fuel_trap_child_exit",
+            "--nocapture",
+            "--ignored",
+            "--test-threads=1",
+        ])
+        .env("AVM_FUEL_BUDGET", "5")
+        .output()
+        .expect("re-exec the test binary");
+    assert_trapped(&out, "Fuel budget exhausted");
+}
+
+/// The per-function counter cannot see a chain of calls (each callee is a
+/// fresh frame), so `au_fuel_step` spends a shared budget on every call. Five
+/// calls into a mutual recursion must abort, not recurse until the stack dies.
+#[test]
+fn tail_calls_are_bounded_by_the_shared_budget() {
+    let out = std::process::Command::new(std::env::current_exe().expect("test binary path"))
+        .args([
+            "--exact",
+            "fuel_tail_child_exit",
+            "--nocapture",
+            "--ignored",
+            "--test-threads=1",
+        ])
+        .env("AVM_FUEL_BUDGET", "5")
+        .output()
+        .expect("re-exec the test binary");
+    assert_trapped(&out, "Fuel budget exhausted (calls)");
+}
+
+/// L4: `AVM_LFI_BTI=1` puts a `bti` landing pad at function entry. Since
+/// cranelift-codegen 0.138 the setting exists (as an ISA setting), so a
+/// successful compile without a pad is the case this test forbids; an older
+/// pinned Cranelift that lacks the setting refuses the compile instead, and
+/// that refusal is reported with the child's own message. A fresh child is
+/// required because the JIT is process-global and initialized once.
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn bti_opt_in_emits_a_landing_pad() {
+    let out = std::process::Command::new(std::env::current_exe().expect("test binary path"))
+        .args([
+            "--exact",
+            "bti_child_pad",
+            "--nocapture",
+            "--ignored",
+            "--test-threads=1",
+        ])
+        .env("AVM_LFI_BTI", "1")
+        .output()
+        .expect("re-exec the test binary");
+    assert!(
+        out.status.success(),
+        "bti child failed: status {:?}\nstderr: {}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[cfg(target_arch = "aarch64")]
+#[test]
+#[ignore]
+fn bti_child_pad() {
+    let cps = cps_v1_named("bti_pad", &body_return_const(7));
+    let ptr = compile(&cps);
+    // `bti c` is 0xD503245F, little-endian: 5F 24 03 D5.
+    let code = unsafe { std::slice::from_raw_parts(ptr as *const u8, 32) };
+    let pad = code.windows(4).any(|w| w == [0x5f, 0x24, 0x03, 0xd5]);
+    assert!(pad, "no bti landing pad in {code:02x?}");
+}
+
+/// L5: the reservation is a shared setting, so it must be set where every JIT
+/// builder's flags are made — `IsaBuilder::set` rejects it with
+/// `BadName("enable_pinned_reg")`, which would leave x21 allocatable again.
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn pinned_reg_opt_in_compiles_and_runs() {
+    let out = std::process::Command::new(std::env::current_exe().expect("test binary path"))
+        .args([
+            "--exact",
+            "pinned_reg_child_runs",
+            "--nocapture",
+            "--ignored",
+            "--test-threads=1",
+        ])
+        .env("AVM_LFI_PINNED_REG", "1")
+        .output()
+        .expect("re-exec the test binary");
+    assert!(
+        out.status.success(),
+        "pinned-reg child failed: status {:?}\nstderr: {}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[cfg(target_arch = "aarch64")]
+#[test]
+#[ignore]
+fn pinned_reg_child_runs() {
+    let cps = cps_v1_named("pinned_run", &body_return_const(42));
+    let ptr = compile(&cps);
+    let f: unsafe extern "C" fn() -> i64 = unsafe { std::mem::transmute(ptr) };
+    assert_eq!(unsafe { f() }, 42);
+}
+
+/// L5 wiring: the sandbox base is no longer a compile-time immediate. With
+/// `AVM_LFI_PINNED_REG=1` the lowering reads x21, and the entry trampoline is
+/// what puts the arena base there — so this is the end-to-end shape of the
+/// ABI: host maps an arena, entry sets x21, checked access clamps from it.
+/// A raw call would leave x21 holding whatever the host last used, and the
+/// result would not be the cell.
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn pinned_reg_entry_installs_the_arena_base() {
+    let out = std::process::Command::new(std::env::current_exe().expect("test binary path"))
+        .args([
+            "--exact",
+            "pinned_reg_child_reads_the_arena_base",
+            "--nocapture",
+            "--ignored",
+            "--test-threads=1",
+        ])
+        .env("AVM_LFI_PINNED_REG", "1")
+        .output()
+        .expect("re-exec the test binary");
+    assert!(
+        out.status.success(),
+        "pinned-entry child failed: status {:?}\nstderr: {}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[cfg(target_arch = "aarch64")]
+#[test]
+#[ignore]
+fn pinned_reg_child_reads_the_arena_base() {
+    use austral_cranelift_bridge::cps::{clear_sandbox_region, set_sandbox_region};
+    use austral_cranelift_bridge::enter_jit;
+
+    let buf: &'static mut [i64] = Box::leak(vec![11i64, 22, 33, 44].into_boxed_slice());
+    let base = buf.as_ptr() as u64;
+    set_sandbox_region(base, 32);
+
+    let cps = cps_v1_named(
+        "pinned_sandbox_load",
+        &body_call_args("__sandbox_load", &[base as i64 + 8]),
+    );
+    let ptr = compile(&cps);
+    let got = unsafe { enter_jit(ptr as usize, &[]) };
+    assert_eq!(
+        got, 22,
+        "the clamp must read the base the entry installed in x21, not a stale register"
+    );
+    clear_sandbox_region();
+}
+
+/// L4 enforcement: pads in the code are only *enforced* when the page they
+/// live on was mapped with `PROT_BTI`. cranelift-jit 0.138 does that from the
+/// same `use_bti` ISA flag (its `finalize_definitions` passes
+/// `BranchProtection::BTI`), so the assurance is checkable: the kernel reports
+/// the flag as `bt` in `/proc/self/smaps` VmFlags. Without this, the previous
+/// test would show pads that the CPU is still free to skip over.
+#[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+#[test]
+fn bti_opt_in_marks_the_jit_code_page_bti() {
+    let out = std::process::Command::new(std::env::current_exe().expect("test binary path"))
+        .args([
+            "--exact",
+            "bti_child_page_flags",
+            "--nocapture",
+            "--ignored",
+            "--test-threads=1",
+        ])
+        .env("AVM_LFI_BTI", "1")
+        .output()
+        .expect("re-exec the test binary");
+    assert!(
+        out.status.success(),
+        "bti page child failed: status {:?}\nstderr: {}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// `/proc/self/smaps` VmFlags for the mapping containing `addr`.
+#[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+fn vm_flags_for(addr: usize) -> Option<String> {
+    let smaps = std::fs::read_to_string("/proc/self/smaps").ok()?;
+    let mut range: Option<(usize, usize)> = None;
+    for line in smaps.lines() {
+        let is_header = line
+            .split_once(' ')
+            .and_then(|(r, _)| r.split_once('-'))
+            .and_then(|(a, b)| Some((usize::from_str_radix(a, 16).ok()?, usize::from_str_radix(b, 16).ok()?)));
+        if let Some((a, b)) = is_header {
+            range = Some((a, b));
+        } else if let Some(flags) = line.strip_prefix("VmFlags:") {
+            if let Some((a, b)) = range {
+                if (a..b).contains(&addr) {
+                    return Some(flags.trim().to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+#[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+#[test]
+#[ignore]
+fn bti_child_page_flags() {
+    // A CPU without BTI cannot enforce anything; cranelift-jit then skips
+    // PROT_BTI by design, so the assertion below would be the wrong claim.
+    if !std::arch::is_aarch64_feature_detected!("bti") {
+        eprintln!("this CPU does not advertise BTI; nothing to enforce");
+        return;
+    }
+    let cps = cps_v1_named("bti_page", &body_return_const(9));
+    let ptr = compile(&cps);
+    let flags = vm_flags_for(ptr as usize).expect("the JIT code page must be in smaps");
+    eprintln!("JIT code page VmFlags: {flags}");
+    assert!(
+        flags.split(' ').any(|f| f == "bt"),
+        "JIT code page is not BTI-enabled (VmFlags: {flags})"
+    );
+    assert!(
+        flags.split(' ').any(|f| f == "ex"),
+        "expected an executable mapping, got VmFlags: {flags}"
+    );
+}
+
+/// L4 end to end: the JIT test above only sees the first function's entry.
+/// The *capture* path is what `.avm` cells are built from (`cps2cell`), so a
+/// pad on one function would still leave every other cell entry unguarded.
+/// This re-execs with the opt-in on and requires every captured body to open
+/// with a BTI hint — checked on more than one function, because a single
+/// function would not distinguish "all entries" from "the first entry".
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn bti_opt_in_puts_a_pad_at_every_captured_entry() {
+    let out = std::process::Command::new(std::env::current_exe().expect("test binary path"))
+        .args([
+            "--exact",
+            "bti_child_every_entry",
+            "--nocapture",
+            "--ignored",
+            "--test-threads=1",
+        ])
+        .env("AVM_LFI_BTI", "1")
+        .output()
+        .expect("re-exec the test binary");
+    assert!(
+        out.status.success(),
+        "bti capture child failed: status {:?}\nstderr: {}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[cfg(target_arch = "aarch64")]
+#[test]
+#[ignore]
+fn bti_child_every_entry() {
+    let cps = cps_v2_two(
+        "bti_capture",
+        "alpha",
+        &body_return_const(1),
+        "beta",
+        &body_return_const(2),
+    );
+    let mut cap = austral_cranelift_bridge::capture::CaptureModule::new()
+        .expect("capture module with the opt-in on");
+    austral_cranelift_bridge::cps::compile_cps_to_clif(&mut cap, &cps)
+        .expect("compile the two-function module");
+    let defined = cap.defined();
+    assert_eq!(defined.len(), 2, "expected both functions defined");
+    // BTI hint encodings, little-endian u32: `bti`, `bti c`, `bti j`, `bti jc`.
+    const PADS: [u32; 4] = [0xD503_241F, 0xD503_245F, 0xD503_249F, 0xD503_24DF];
+    for (name, body) in &defined {
+        assert!(
+            body.bytes.len() >= 4,
+            "{name}: captured body shorter than one instruction"
+        );
+        let entry = u32::from_le_bytes(body.bytes[..4].try_into().unwrap());
+        assert!(
+            PADS.contains(&entry),
+            "{name}: entry is {entry:08x}, not a bti pad ({:02x?})",
+            &body.bytes[..body.bytes.len().min(16)]
+        );
+    }
+}
+
+/// Child half of the tail-call budget test.
+#[test]
+#[ignore]
+fn fuel_tail_child_exit() {
+    let cps = cps_v2_two(
+        "tailfuel",
+        "run",
+        &body_call_import("fuel_ping"),
+        "fuel_ping",
+        &body_call_import("run"),
+    );
+    let _ = execute(compile(&cps));
+    panic!("the mutual recursion escaped its shared budget");
+}
+
+/// Not a test of its own: the child half of the fuel test. The budget is in
+/// the environment; this process is expected to abort after five back edges.
+#[test]
+#[ignore]
+fn fuel_trap_child_exit() {
+    let cps = cps_v1_named("child_fuel_loop", &body_forever_loop());
+    let _ = execute(compile(&cps));
+    panic!("the child left the metered loop instead of exhausting its budget");
 }
 
 /// Not a test of its own: the child half of the two tests above. Ignored so it

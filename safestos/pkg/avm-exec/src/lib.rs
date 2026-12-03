@@ -38,6 +38,7 @@ pub use cell_builder::{
 };
 pub use linker::{link, link_cells, link_with, LinkedCells, LinkedImage, Provider};
 pub use loader::{
-    load, load_with, render_image, run_image, LoadError, LoadedImage, LoadedProvider,
+    load, load_with, load_with_bti, render_image, run_image, LoadError, LoadedImage,
+    LoadedProvider,
 };
 pub use runner::{Isolation, Runner, RunnerError, Sandbox};

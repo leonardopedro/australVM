@@ -30,7 +30,7 @@
 //! behind. The process that maps and executes the image is sandboxed, and
 //! the call gate above is what makes a forbidden call impossible to reach.
 
-use crate::cell_builder::{CellError, CellView};
+use crate::cell_builder::{CellError, CellView, ARCH_AARCH64};
 use crate::linker::{link_cells, LinkedImage, Provider};
 use crate::runner::{Runner, RunnerError, Sandbox};
 use std::collections::BTreeMap;
@@ -50,6 +50,11 @@ pub enum LoadError {
     Denied(String),
     Runner(RunnerError),
     Io(std::io::Error),
+    /// `AVM_LFI_BTI=1` asked for branch-target identification and a cell's
+    /// text has an entry without the landing pad that makes it meaningful
+    /// (`LFI-4002`). Fail closed: the executor must not be handed text it
+    /// would map `PROT_BTI` over a pad the compiler never wrote.
+    Bti(String),
 }
 
 impl std::fmt::Display for LoadError {
@@ -60,6 +65,7 @@ impl std::fmt::Display for LoadError {
             LoadError::Denied(a) => write!(f, "EPERM: capability denied for action {a:?}"),
             LoadError::Runner(e) => write!(f, "{e}"),
             LoadError::Io(e) => write!(f, "loader i/o: {e}"),
+            LoadError::Bti(m) => write!(f, "{m}"),
         }
     }
 }
@@ -114,6 +120,62 @@ pub struct LoadedImage {
     /// The cell's own capability table, kept so the run step judges with the
     /// same table the load step did — never a second copy read from disk.
     pub capability_table: serde_json::Value,
+    /// Every declared entry of the owner *and* of each provider begins with
+    /// `bti c`, so the text is safe to map `PROT_BTI` (PLAN_lfi.md L4). False
+    /// for a non-AArch64 cell, where the pad does not exist and the flag has
+    /// no meaning. The executor is told this is required by
+    /// [`run_image`]; it is one flag for the whole image because mapping any
+    /// part of it `PROT_BTI` requires every part to conform.
+    pub bti: bool,
+}
+
+/// `bti c` — `0xD503245F`, little-endian.
+const BTI_C: [u8; 4] = [0x5f, 0x24, 0x03, 0xd5];
+
+/// `AVM_LFI_BTI=1`: the same opt-in the bridge reads when it puts a pad at
+/// every function entry. This is the cell side of that promise — the loader
+/// refuses text that would make the promise false at the mapping.
+fn bti_required() -> bool {
+    std::env::var("AVM_LFI_BTI").as_deref() == Ok("1")
+}
+
+/// Which declared entries of `view` lack the `bti c` pad.
+fn entries_without_bti(view: &CellView<'_>) -> Vec<String> {
+    view.symdefs
+        .iter()
+        .filter(|s| {
+            let off = s.offset as usize;
+            view.text.get(off..off + BTI_C.len()) != Some(&BTI_C[..])
+        })
+        .map(|s| s.name.clone())
+        .collect()
+}
+
+/// Admission for the executable mapping (PLAN_lfi.md L4).
+///
+/// A cell whose arch is AArch64 reports whether every entry carries the pad.
+/// Under the opt-in an unpadded entry is refused: marking such a page
+/// `PROT_BTI` would make an indirect branch *into* it fault at the first
+/// instruction, and leaving the page unmarked would make the pads decoration.
+/// Either way the cell cannot be both run and enforced, so it is refused at
+/// the load boundary rather than at the executor's mapping call.
+fn bti_admission(view: &CellView<'_>, require_bti: bool) -> Result<bool, LoadError> {
+    if view.arch != ARCH_AARCH64 {
+        return Ok(false);
+    }
+    let missing = entries_without_bti(view);
+    if require_bti && !missing.is_empty() {
+        return Err(LoadError::Bti(format!(
+            "LFI-4002: AVM_LFI_BTI=1 is set but {} of {} entry point(s) have no `bti c` pad \
+             (first: {:?}); build the cell with AVM_LFI_BTI=1 so cps2cell emits landing pads, \
+             or unset it — a PROT_BTI mapping over an unpadded entry faults at the first \
+             instruction",
+            missing.len(),
+            view.symdefs.len(),
+            missing.first(),
+        )));
+    }
+    Ok(missing.is_empty())
 }
 
 /// Gate one cell's `Execute` and each declared call against its own table.
@@ -170,13 +232,35 @@ pub fn load_with(
     base: u64,
     externs: &BTreeMap<String, u64>,
 ) -> Result<LoadedImage, LoadError> {
+    load_with_bti(
+        cell_bytes,
+        providers,
+        policy_src,
+        base,
+        externs,
+        bti_required(),
+    )
+}
+
+/// [`load_with`] with the BTI requirement made explicit, so a test can
+/// exercise the refusal without mutating the process environment.
+pub fn load_with_bti(
+    cell_bytes: &[u8],
+    providers: &[(&[u8], u64)],
+    policy_src: &str,
+    base: u64,
+    externs: &BTreeMap<String, u64>,
+    require_bti: bool,
+) -> Result<LoadedImage, LoadError> {
     let view = CellView::parse(cell_bytes)?;
+    let mut bti = bti_admission(&view, require_bti)?;
     let calls = gate(&view, policy_src)?;
 
     let mut provider_views = Vec::with_capacity(providers.len());
     let mut provider_calls: Vec<Vec<String>> = Vec::with_capacity(providers.len());
     for (bytes, provider_base) in providers {
         let pview = CellView::parse(bytes)?;
+        bti &= bti_admission(&pview, require_bti)?;
         provider_calls.push(gate(&pview, policy_src)?);
         provider_views.push((pview, *provider_base));
     }
@@ -207,6 +291,7 @@ pub fn load_with(
         drv_hash: view.drv_hash,
         providers: loaded_providers,
         capability_table: view.capability_table.clone(),
+        bti,
     })
 }
 
@@ -242,6 +327,8 @@ pub fn render_image(loaded: &LoadedImage) -> Vec<u8> {
         "text": hex(&loaded.image.text),
         "symbols": symbols,
         "calls": loaded.calls,
+        // L4: whether the executor must map this text `PROT_BTI`.
+        "bti": loaded.bti,
         "providers": providers,
     });
     let mut out = serde_json::to_vec_pretty(&doc).expect("image JSON is serializable");
@@ -264,6 +351,14 @@ pub fn render_image(loaded: &LoadedImage) -> Vec<u8> {
 /// a fresh empty directory (so `exec` must be an absolute path — the same
 /// constraint the gated build has), and its environment is scrubbed except
 /// for PATH/HOME/TMPDIR and the image's derivation hash.
+///
+/// PLAN_lfi.md L4: when the image's text carries a `bti c` pad at every
+/// declared entry ([`LoadedImage::bti`]), the child also receives
+/// `AVM_CELL_BTI=1` and must map the text with `PROT_BTI`. The loader cannot
+/// set that protection itself — the cell mapping this crate owns is the
+/// read-only *data* mapping a provider's bytes live in, and `PROT_BTI` on a
+/// non-executable page enforces nothing — so the requirement travels with
+/// the hand-off to the process that does map it executable.
 pub fn run_image(
     exec: &Path,
     policy_src: &str,
@@ -288,13 +383,11 @@ pub fn run_image(
         "--image".into(),
         format!("/dev/fd/{}", image_file.as_raw_fd()).into(),
     ];
-    let out = runner.run_with_env(
-        "Execute",
-        exec,
-        &args,
-        &[],
-        &[("AVM_IMAGE_DRV".to_string(), drv)],
-    )?;
+    let mut env: Vec<(String, String)> = vec![("AVM_IMAGE_DRV".to_string(), drv)];
+    if loaded.bti {
+        env.push(("AVM_CELL_BTI".to_string(), "1".to_string()));
+    }
+    let out = runner.run_with_env("Execute", exec, &args, &[], &env)?;
     drop(image_file);
     Ok(out)
 }
@@ -347,6 +440,76 @@ mod tests {
 
     fn externs(pairs: &[(&str, u64)]) -> BTreeMap<String, u64> {
         pairs.iter().map(|(k, v)| (k.to_string(), *v)).collect()
+    }
+
+    /// An AArch64 cell whose single entry is `body`.
+    fn aarch64_cell(name: &str, body: Vec<u8>) -> Vec<u8> {
+        let doc = AvceDoc {
+            arch: "aarch64".into(),
+            functions: vec![AvceFn {
+                name: name.into(),
+                body,
+                relocs: vec![],
+            }],
+            imports: vec![],
+        };
+        let caps = serde_json::json!([
+            { "uid": { "type": "ExecCap", "id": "exec" }, "attrs": {}, "parents": [] }
+        ]);
+        build_cell(&BuildCell {
+            drv_hash: [0x11u8; 32],
+            capability_table: &caps,
+            avce: &doc,
+            signing_seed: &[5u8; 32],
+        })
+        .unwrap()
+    }
+
+    /// L4: the loader cannot mark anything itself — its own mapping of a cell
+    /// is read-only data. What it can do is refuse to hand an executor text
+    /// that would make `PROT_BTI` a trap, and tell the executor when the text
+    /// conforms. A padded entry is accepted and marked.
+    #[test]
+    fn an_aarch64_cell_with_landing_pads_is_marked_for_bti() {
+        // `bti c` then `mov w0, #7; ret`.
+        let mut body = BTI_C.to_vec();
+        body.extend_from_slice(&[0xE0, 0x00, 0x80, 0x52, 0xC0, 0x03, 0x5F, 0xD6]);
+        let bytes = aarch64_cell("run", body);
+        let policy = "permit(principal, action, resource);";
+        let loaded = load_with_bti(&bytes, &[], policy, 0, &externs(&[]), true)
+            .expect("every entry carries a pad");
+        assert!(loaded.bti, "the image must be marked for a PROT_BTI mapping");
+        assert_eq!(loaded.bti, load(&bytes, policy, 0, &externs(&[])).unwrap().bti);
+    }
+
+    /// And an unpadded entry is a refusal, not a silently unprotected page.
+    /// The same cell is admitted when the opt-in is off — BTI is then not
+    /// claimed, and the flag says so.
+    #[test]
+    fn an_unpadded_aarch64_entry_is_refused_under_the_opt_in() {
+        // `mov w0, #7; ret` and nothing else: no landing pad.
+        let bytes = aarch64_cell("run", vec![0xE0, 0x00, 0x80, 0x52, 0xC0, 0x03, 0x5F, 0xD6]);
+        let policy = "permit(principal, action, resource);";
+        let err = load_with_bti(&bytes, &[], policy, 0, &externs(&[]), true)
+            .expect_err("an unpadded entry must be refused when BTI is required");
+        assert!(
+            matches!(&err, LoadError::Bti(m) if m.starts_with("LFI-4002: ") && m.contains("\"run\"")),
+            "want LFI-4002 naming the entry, got: {err}"
+        );
+        let loaded = load_with_bti(&bytes, &[], policy, 0, &externs(&[]), false)
+            .expect("without the opt-in the cell still loads");
+        assert!(!loaded.bti, "and it is not marked as BTI-compatible");
+    }
+
+    /// BTI is an AArch64 property: an x86_64 cell is neither refused nor
+    /// marked, whatever the opt-in says.
+    #[test]
+    fn a_non_aarch64_cell_is_neither_refused_nor_marked() {
+        let bytes = cell(&[], vec![]);
+        let policy = "permit(principal, action, resource);";
+        let loaded = load_with_bti(&bytes, &[], policy, 0, &externs(&[]), true)
+            .expect("the pad does not exist on x86_64");
+        assert!(!loaded.bti);
     }
 
     /// The first question: a cell that may not run is refused before its

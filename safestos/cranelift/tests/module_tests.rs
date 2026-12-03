@@ -36,6 +36,21 @@ fn body_return_const(val: i64) -> Vec<u8> {
     body
 }
 
+fn cps_v2_two(module: &str, a: &str, body_a: &[u8], b: &str, body_b: &[u8]) -> Vec<u8> {
+    let mut buf = Vec::new();
+    write_u32(&mut buf, 0x43505332);
+    write_str(&mut buf, module);
+    write_u32(&mut buf, 2);
+    for (name, body) in [(a, body_a), (b, body_b)] {
+        write_str(&mut buf, name);
+        write_u32(&mut buf, 0); // param_count
+        buf.push(0); // ret_type
+        write_u32(&mut buf, body.len() as u32);
+        buf.extend_from_slice(body);
+    }
+    buf
+}
+
 fn make_module_dir(dir: &Path, name: &str, grants: &[&str], cps_data: &[u8]) {
     std::fs::create_dir_all(dir).unwrap();
     let grants_toml: Vec<String> = grants.iter().map(|g| format!("    \"{g}\",")).collect();
@@ -118,6 +133,66 @@ fn load_and_call_multiple_times() {
 
     let handle = host.get("test_load").unwrap();
     assert_eq!(handle.call_count, 5);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// L2: the shared call budget is reset per entry, so five entries with a
+/// two-call budget each succeed. Without the reset the third entry would abort
+/// on fuel the previous entries spent. The work happens in a child process
+/// because exhaustion is `std::process::abort`.
+#[test]
+fn each_entry_gets_its_own_shared_fuel_budget() {
+    let out = std::process::Command::new(std::env::current_exe().expect("test binary path"))
+        .args([
+            "--exact",
+            "per_entry_fuel_child",
+            "--nocapture",
+            "--ignored",
+            "--test-threads=1",
+        ])
+        .output()
+        .expect("re-exec the test binary");
+    assert!(
+        out.status.success(),
+        "per-entry fuel child failed: status {:?}\nstderr: {}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// Child half of `each_entry_gets_its_own_shared_fuel_budget`.
+#[test]
+#[ignore]
+fn per_entry_fuel_child() {
+    use austral_cranelift_bridge::module::ModuleHost;
+
+    let dir = std::env::temp_dir().join(format!(
+        "modhost_test_per_entry_fuel_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    // `run` spends one call per entry; a budget of 2 leaves the second entry
+    // intact but not a third one if the counter is not re-armed.
+    let cps = cps_v2_two(
+        "per_entry_fuel",
+        "run",
+        &body_call_import("ping"),
+        "ping",
+        &body_return_const(5),
+    );
+    make_module_dir(&dir, "per_entry_fuel", &[], &cps);
+    let text = std::fs::read_to_string(dir.join("module.toml"))
+        .expect("manifest")
+        .replace("\n[grants]", "\n[limits]\nfuel = 2\n\n[grants]");
+    std::fs::write(dir.join("module.toml"), text).unwrap();
+
+    let mut host = ModuleHost::new();
+    host.load(&dir).unwrap();
+    for entry in 0..5 {
+        host.call("per_entry_fuel", "run", &[])
+            .unwrap_or_else(|e| panic!("entry {entry} failed: {e}"));
+    }
 
     let _ = std::fs::remove_dir_all(&dir);
 }

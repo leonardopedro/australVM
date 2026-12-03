@@ -38,6 +38,7 @@ let test_compile_default _ =
                             error_reporting_mode = ErrorReportPlain;
                             use_cps_jit = false;
                             jit_server = false;
+                            lfi_sandbox = false;
                             allow_all = false;
                             auth_manifest = None;
                             emit_cps_path = None;

@@ -182,6 +182,38 @@ pub extern "C" fn au_exit(code: i64) {
     eprintln!("Austral: Exit with code {code}");
 }
 
+/// PLAN_lfi.md L2: the metered path's terminal. A module that exhausts its
+/// fuel is not allowed to continue, and the abort is deliberate: it is the
+/// same uncatchable failure the arithmetic traps use, so a guest cannot
+/// turn a budget into a recoverable branch and spin on it.
+#[no_mangle]
+pub extern "C" fn au_fuel_exhausted() {
+    eprintln!("Austral: Fuel budget exhausted");
+    std::process::abort();
+}
+
+/// PLAN_lfi.md L2: the shared tail-call budget's runtime step.
+#[no_mangle]
+pub extern "C" fn au_fuel_step() {
+    crate::cps::global_fuel_step();
+}
+
+/// PLAN_lfi.md L2: re-arm the shared call budget at an entry point. A host
+/// that invokes an entry more than once calls this before each invocation;
+/// `budget <= 0` disarms it (the compiler's own path).
+#[no_mangle]
+pub extern "C" fn austral_reset_fuel(budget: i64) {
+    crate::cps::set_global_fuel(if budget > 0 { Some(budget) } else { None });
+}
+
+/// PLAN_lfi.md L3: install the arena `__sandbox_load`/`__sandbox_store`
+/// clamp against. `limit` is a byte count; zero clears the region and makes
+/// the intrinsics refuse to compile.
+#[no_mangle]
+pub extern "C" fn austral_set_sandbox_region(base: u64, limit: u64) {
+    crate::cps::set_sandbox_region(base, limit);
+}
+
 #[no_mangle]
 pub extern "C" fn au_alloc(size: i64) -> *mut u8 {
     if size <= 0 {
@@ -480,6 +512,212 @@ pub(crate) fn use_arena_memory(builder: &mut JITBuilder) -> Result<(), String> {
     Ok(())
 }
 
+/// PLAN_lfi.md L4: `AVM_LFI_BTI=1` asks for AArch64 branch-target
+/// identification (a `bti c` landing pad at every function entry).
+pub fn bti_requested() -> bool {
+    std::env::var("AVM_LFI_BTI").as_deref() == Ok("1")
+}
+
+/// PLAN_lfi.md L5: `AVM_LFI_PINNED_REG=1` reserves the AArch64 sandbox base
+/// register instead of asking `regalloc2` to avoid it.
+///
+/// L5's decided route is **neither** a vendored Cranelift nor a post-codegen
+/// rewriter: cranelift-codegen 0.138 already exposes the two seams the
+/// adaptation needs. `enable_pinned_reg` removes x21 from register allocation
+/// (`create_reg_env`), and x18 is not allocatable at all in the AArch64 machine
+/// environment ("x18 could be used by the platform to carry inter-procedural
+/// state"). What is left is to *use* x21 as the arena base through
+/// `set_pinned_reg`/`get_pinned_reg`, which the L3 checked-memory lowering can
+/// reach without touching regalloc. This function starts the ABI work at its
+/// safe end: reserve x21 so no compiled function can allocate, spill or clobber
+/// it. Until the host sets x21 at entry, the base still comes from a CLIF
+/// constant, so enabling this reserves the register without changing the code
+/// the unpinned path emits.
+pub fn pinned_reg_requested() -> bool {
+    std::env::var("AVM_LFI_PINNED_REG").as_deref() == Ok("1")
+}
+
+/// PLAN_lfi.md L5: the arena base a JIT entry puts in x21.
+///
+/// `None` when no region is configured; the entry then leaves 0 in x21, which
+/// is a value no checked access can reach because the L3 intrinsics refuse to
+/// compile without a region.
+pub fn pinned_reg_entry_base() -> i64 {
+    crate::cps::sandbox_arena_base().unwrap_or(0)
+}
+
+/// PLAN_lfi.md L5: enter compiled code at `ptr` with the sandbox base in x21.
+///
+/// This is what makes reserving x21 useful: the sandbox base stops being a
+/// per-compile constant and becomes a value the host supplies at entry, so one
+/// compiled cell can serve any arena the host maps. The call is a trampoline
+/// in inline assembly because x21 has to be set *after* the last Rust-emitted
+/// instruction and before the first compiled one — LLVM does not know x21 is
+/// reserved and may use it as an ordinary register anywhere in between.
+///
+/// Without `AVM_LFI_PINNED_REG=1` this is the ordinary dispatch, untouched, so
+/// the pinned CPS/obj digests do not move.
+pub unsafe fn enter_jit(ptr: usize, args: &[i64]) -> i64 {
+    #[cfg(target_arch = "aarch64")]
+    {
+        if pinned_reg_requested() {
+            return unsafe { pinned_entry_call(ptr, args) };
+        }
+    }
+    unsafe { crate::module::raw_call_jit_function(ptr, args) }
+}
+
+/// Set x21 to `base`, call, restore the caller's x21.
+///
+/// The arity ladder mirrors the plain dispatch: AArch64 passes i64 arguments
+/// in x0…x3, which are exactly the registers named here. `clobber_abi("C")`
+/// covers everything else the callee may use, so LLVM cannot keep a live value
+/// in a register the compiled function overwrites. The host's own x21 is held
+/// on the stack rather than in a register, so the trampoline needs no scratch
+/// register.
+///
+/// The operands are pinned to x9/x10 and x21 is declared written, because
+/// LLVM does not know x21 is reserved: with a generic `reg` operand the
+/// allocator may put the call target in x21, and `mov x21, {base}` would
+/// clobber it before `blr`. Restoring x21 afterwards is also what keeps the
+/// trampoline correct while treating x21 as clobbered.
+#[cfg(target_arch = "aarch64")]
+unsafe fn pinned_entry_call(ptr: usize, args: &[i64]) -> i64 {
+    let base = pinned_reg_entry_base();
+    let a = |i: usize| args.get(i).copied().unwrap_or(0);
+    match args.len() {
+        0 => {
+            let ret: i64;
+            unsafe {
+                core::arch::asm!(
+                    "str x21, [sp, #-16]!",
+                    "mov x21, x9",
+                    "blr x10",
+                    "ldr x21, [sp], #16",
+                    in("x9") base,
+                    in("x10") ptr,
+                    lateout("x0") ret,
+                    lateout("x21") _,
+                    clobber_abi("C"),
+                )
+            };
+            ret
+        }
+        1 => {
+            let ret: i64;
+            unsafe {
+                core::arch::asm!(
+                    "str x21, [sp, #-16]!",
+                    "mov x21, x9",
+                    "blr x10",
+                    "ldr x21, [sp], #16",
+                    in("x9") base,
+                    in("x10") ptr,
+                    inout("x0") a(0) => ret,
+                    lateout("x21") _,
+                    clobber_abi("C"),
+                )
+            };
+            ret
+        }
+        2 => {
+            let ret: i64;
+            unsafe {
+                core::arch::asm!(
+                    "str x21, [sp, #-16]!",
+                    "mov x21, x9",
+                    "blr x10",
+                    "ldr x21, [sp], #16",
+                    in("x9") base,
+                    in("x10") ptr,
+                    inout("x0") a(0) => ret,
+                    in("x1") a(1),
+                    lateout("x21") _,
+                    clobber_abi("C"),
+                )
+            };
+            ret
+        }
+        _ => {
+            let ret: i64;
+            unsafe {
+                core::arch::asm!(
+                    "str x21, [sp, #-16]!",
+                    "mov x21, x9",
+                    "blr x10",
+                    "ldr x21, [sp], #16",
+                    in("x9") base,
+                    in("x10") ptr,
+                    inout("x0") a(0) => ret,
+                    in("x1") a(1),
+                    in("x2") a(2),
+                    in("x3") a(3),
+                    lateout("x21") _,
+                    clobber_abi("C"),
+                )
+            };
+            ret
+        }
+    }
+}
+
+/// PLAN_lfi.md L4/L5: apply the ISA-level settings before `finish`.
+///
+/// Since cranelift-codegen 0.138 `use_bti` belongs to the *ISA* settings
+/// group, not the shared one: `settings::builder()` is target-agnostic and
+/// rejects it (`BadName("use_bti")`), so it has to be set on the target's own
+/// `IsaBuilder`. `bti_applies` is the caller's statement that this ISA has the
+/// setting (it is only meaningful for AArch64), which keeps the opt-in
+/// fail-closed instead of silently compiling without pads.
+///
+/// `enable_pinned_reg` is a *shared* setting, so it goes through the same
+/// `Configurable` seam; it is only meaningful for AArch64, and asking for it
+/// on any other ISA is refused rather than silently ignored.
+pub fn apply_isa_hardening<T>(
+    builder: &mut cranelift_codegen::isa::IsaBuilder<T>,
+    bti_applies: bool,
+) -> Result<(), String> {
+    if pinned_reg_requested() && !bti_applies {
+        return Err("AVM_LFI_PINNED_REG=1 is only defined for AArch64; refusing to \
+                    reserve x21 on a non-AArch64 target"
+            .to_string());
+    }
+    if !(bti_applies && bti_requested()) {
+        return Ok(());
+    }
+    cranelift_codegen::settings::Configurable::set(builder, "use_bti", "true").map_err(|e| {
+        format!(
+            "AVM_LFI_BTI=1 is set but this Cranelift build has no use_bti ISA setting \
+             ({e:?}); refuse rather than run without landing pads"
+        )
+    })
+}
+
+/// PLAN_lfi.md L4/L5: the shared flags every JIT builder uses.
+///
+/// The pinned-register reservation lives here, not on the ISA builder:
+/// `enable_pinned_reg` is a *shared* setting, so `IsaBuilder::set` rejects
+/// it with `BadName("enable_pinned_reg")` and silently building the flags
+/// would drop the reservation. Setting it before `Flags::new` is what makes
+/// the refusal an error rather than a no-op.
+pub fn hardened_flags() -> Result<cranelift_codegen::settings::Flags, String> {
+    let mut builder = cranelift_codegen::settings::builder();
+    if pinned_reg_requested() {
+        cranelift_codegen::settings::Configurable::set(
+            &mut builder,
+            "enable_pinned_reg",
+            "true",
+        )
+        .map_err(|e| {
+            format!(
+                "AVM_LFI_PINNED_REG=1 is set but this Cranelift build cannot reserve \
+                 the pinned register ({e:?}); refuse rather than promise it"
+            )
+        })?;
+    }
+    Ok(cranelift_codegen::settings::Flags::new(builder))
+}
+
 #[no_mangle]
 pub extern "C" fn cranelift_init() -> i64 {
     JIT.with(|cell| {
@@ -488,11 +726,11 @@ pub extern "C" fn cranelift_init() -> i64 {
         }
 
         match (|| -> Result<JITModule, String> {
-            let target_builder =
+            let mut target_builder =
                 cranelift_native::builder().map_err(|e| format!("Native builder failed: {}", e))?;
-            let flag_builder = cranelift_codegen::settings::builder();
+            apply_isa_hardening(&mut target_builder, cfg!(target_arch = "aarch64"))?;
             let isa = target_builder
-                .finish(cranelift_codegen::settings::Flags::new(flag_builder))
+                .finish(hardened_flags()?)
                 .map_err(|e| format!("ISA finish failed: {}", e))?;
             let mut builder = JITBuilder::with_isa(isa, cranelift_module::default_libcall_names());
             use_arena_memory(&mut builder)?;
@@ -512,6 +750,8 @@ pub extern "C" fn cranelift_init() -> i64 {
             // Register runtime primitives
             builder.symbol("au_print_int", au_print_int as *const u8);
             builder.symbol("au_exit", au_exit as *const u8);
+            builder.symbol("au_fuel_exhausted", au_fuel_exhausted as *const u8);
+            builder.symbol("au_fuel_step", au_fuel_step as *const u8);
             builder.symbol("au_alloc", au_alloc as *const u8);
             builder.symbol("au_calloc", au_calloc as *const u8);
             builder.symbol("au_free", au_free as *const u8);
@@ -1696,16 +1936,18 @@ fn cranelift_swap_binary_impl(ir_ptr: *const u8, ir_len: usize) -> *const c_void
 
     // Build a fresh JIT — same as cranelift_init() but forced.
     let mut new_jit = match (|| -> Result<JITModule, String> {
-        let target_builder =
+        let mut target_builder =
             cranelift_native::builder().map_err(|e| format!("Native builder failed: {}", e))?;
-        let flag_builder = cranelift_codegen::settings::builder();
+        apply_isa_hardening(&mut target_builder, cfg!(target_arch = "aarch64"))?;
         let isa = target_builder
-            .finish(cranelift_codegen::settings::Flags::new(flag_builder))
+            .finish(hardened_flags()?)
             .map_err(|e| format!("ISA finish failed: {}", e))?;
         let mut builder = JITBuilder::with_isa(isa, cranelift_module::default_libcall_names());
         use_arena_memory(&mut builder)?;
         builder.symbol("au_print_int", au_print_int as *const u8);
         builder.symbol("au_exit", au_exit as *const u8);
+        builder.symbol("au_fuel_exhausted", au_fuel_exhausted as *const u8);
+        builder.symbol("au_fuel_step", au_fuel_step as *const u8);
         builder.symbol("au_alloc", au_alloc as *const u8);
         builder.symbol("au_free", au_free as *const u8);
         builder.symbol("__union_new", au_exit as *const u8);
@@ -2044,8 +2286,8 @@ pub extern "C" fn execute_function(ptr: *const c_void) -> i64 {
     if ptr.is_null() {
         return -1;
     }
-    let f: fn() -> i64 = unsafe { std::mem::transmute(ptr) };
-    run_guarded(f)
+    // L5: enter through the trampoline so a pinned build sees the arena base.
+    run_guarded(|| unsafe { enter_jit(ptr as usize, &[]) })
 }
 
 #[no_mangle]
@@ -2054,8 +2296,7 @@ pub extern "C" fn execute_function_1(ptr: *const c_void, arg1: i64) -> i64 {
     if ptr.is_null() {
         return -1;
     }
-    let f: fn(i64) -> i64 = unsafe { std::mem::transmute(ptr) };
-    run_guarded(|| f(arg1))
+    run_guarded(|| unsafe { enter_jit(ptr as usize, &[arg1]) })
 }
 
 #[no_mangle]
@@ -2064,8 +2305,7 @@ pub extern "C" fn execute_function_2(ptr: *const c_void, arg1: i64, arg2: i64) -
     if ptr.is_null() {
         return -1;
     }
-    let f: fn(i64, i64) -> i64 = unsafe { std::mem::transmute(ptr) };
-    run_guarded(|| f(arg1, arg2))
+    run_guarded(|| unsafe { enter_jit(ptr as usize, &[arg1, arg2]) })
 }
 
 #[cfg(feature = "cedar")]
@@ -2669,5 +2909,73 @@ mod hotswap_tests {
         );
         reclaim(&old);
         reclaim(&new);
+    }
+}
+
+/// PLAN_lfi.md L5: the pinned-register seam itself.
+///
+/// L5 chose *no* vendored Cranelift and *no* post-codegen rewriter: the
+/// `enable_pinned_reg` setting already removes x21 from register allocation,
+/// and `get_pinned_reg` reads it explicitly. The verifier refuses the read
+/// without the setting
+/// (`GetPinnedReg/SetPinnedReg cannot be used without enable_pinned_reg`),
+/// which is what makes the reservation fail-closed rather than advisory.
+#[cfg(all(test, target_arch = "aarch64"))]
+mod pinned_reg_tests {
+    use cranelift_codegen::ir::{types, AbiParam, InstBuilder};
+    use cranelift_codegen::settings::{Configurable, Flags};
+    use cranelift_codegen::Context;
+    use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
+
+    /// Compile a CLIF function that reads the pinned register, with the
+    /// setting either on or off.
+    fn compile_reading_pinned_reg(enable: bool) -> Result<(), String> {
+        let mut target_builder =
+            cranelift_native::builder().map_err(|e| format!("native builder: {e}"))?;
+        let mut flags = cranelift_codegen::settings::builder();
+        if enable {
+            Configurable::set(&mut flags, "enable_pinned_reg", "true")
+                .map_err(|e| format!("set enable_pinned_reg: {e:?}"))?;
+        }
+        let isa = target_builder
+            .finish(Flags::new(flags))
+            .map_err(|e| format!("isa finish: {e}"))?;
+
+        let mut ctx = Context::new();
+        ctx.func.signature.returns.push(AbiParam::new(types::I64));
+        {
+            let mut fctx = FunctionBuilderContext::new();
+            let mut builder = FunctionBuilder::new(&mut ctx.func, &mut fctx);
+            let entry = builder.create_block();
+            builder.append_block_params_for_function_params(entry);
+            builder.switch_to_block(entry);
+            let base = builder.ins().get_pinned_reg(types::I64);
+            builder.ins().return_(&[base]);
+            builder.seal_block(entry);
+            builder.finalize(isa.frontend_config());
+        }
+        ctx.verify(&*isa).map_err(|e| format!("{e:?}"))?;
+        let mut ctrl = cranelift_control::ControlPlane::default();
+        ctx.compile(&*isa, &mut ctrl)
+            .map_err(|e| format!("{e:?}"))?;
+        Ok(())
+    }
+
+    #[test]
+    fn pinned_reg_read_needs_the_reservation() {
+        let refused = compile_reading_pinned_reg(false)
+            .expect_err("reading x21 without enable_pinned_reg must be refused");
+        assert!(
+            refused.contains("enable_pinned_reg"),
+            "the refusal must name the setting, got: {refused}"
+        );
+        compile_reading_pinned_reg(true).expect("reading x21 is valid once x21 is reserved");
+    }
+
+    /// The env opt-in is the seam the JIT builders call, and it is
+    /// fail-closed off by default (the setting is not silently enabled).
+    #[test]
+    fn pinned_reg_opt_in_is_the_environment_witness() {
+        assert!(!super::pinned_reg_requested());
     }
 }

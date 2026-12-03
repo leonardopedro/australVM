@@ -255,6 +255,7 @@ type cmd =
       error_reporting_mode: error_reporting_mode;
       use_cps_jit: bool;
       jit_server: bool;
+      lfi_sandbox: bool;
       allow_all: bool;
       auth_manifest: string option;
       emit_cps_path: string option;
@@ -483,6 +484,13 @@ let parse_compile_command' (arglist: arglist): (arglist * cmd) =
     | Some arglist -> (true, arglist)
     | None -> (false, arglist)
   in
+  (* PLAN_lfi.md L3: make checked memory a compiler input rather than an
+     ambient environment variable. A hosted module must be emitted with it. *)
+  let (lfi_sandbox, arglist) =
+    match pop_bool_flag arglist "lfi-sandbox" with
+    | Some arglist -> (true, arglist)
+    | None -> (false, arglist)
+  in
   (* Parse --jit-server flag (implies --use-cps-jit) *)
   let (jit_server, arglist) =
     match pop_bool_flag arglist "jit-server" with
@@ -578,7 +586,7 @@ let parse_compile_command' (arglist: arglist): (arglist * cmd) =
   else
     (* Parse the target type. *)
     let (arglist, target): (arglist * target) = parse_target_type arglist in
-    (arglist, WholeProgramCompile { modules = modules; target = target; error_reporting_mode = error_reporting_mode; use_cps_jit = use_cps_jit || jit_server; jit_server = jit_server; allow_all = allow_all; auth_manifest = auth_manifest; emit_cps_path = emit_cps_path; emit_cps_only = emit_cps_only; emit_cps_bundle = emit_cps_bundle; emit_adapters_path = emit_adapters_path; pkg_totality = pkg_totality; liquid_required = liquid_required; emit_derivations = emit_derivations; emit_linearity_ledger = emit_linearity_ledger; })
+    (arglist, WholeProgramCompile { modules = modules; target = target; error_reporting_mode = error_reporting_mode; use_cps_jit = use_cps_jit || jit_server; jit_server = jit_server; lfi_sandbox = lfi_sandbox; allow_all = allow_all; auth_manifest = auth_manifest; emit_cps_path = emit_cps_path; emit_cps_only = emit_cps_only; emit_cps_bundle = emit_cps_bundle; emit_adapters_path = emit_adapters_path; pkg_totality = pkg_totality; liquid_required = liquid_required; emit_derivations = emit_derivations; emit_linearity_ledger = emit_linearity_ledger; })
 
 let parse_compile_command (arglist: arglist): (arglist * cmd) =
   match pop_bool_flag arglist "help" with

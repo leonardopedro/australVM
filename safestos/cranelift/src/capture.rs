@@ -16,7 +16,6 @@
 use cranelift_codegen::binemit::Reloc;
 use cranelift_codegen::ir;
 use cranelift_codegen::isa;
-use cranelift_codegen::settings::Flags;
 use cranelift_codegen::Context;
 use cranelift_control::ControlPlane;
 use cranelift_module::{
@@ -61,10 +60,11 @@ pub struct CaptureModule {
 
 impl CaptureModule {
     pub fn new() -> Result<Self, String> {
-        let target_builder =
+        let mut target_builder =
             cranelift_native::builder().map_err(|e| format!("native builder: {e}"))?;
+        crate::apply_isa_hardening(&mut target_builder, cfg!(target_arch = "aarch64"))?;
         let isa = target_builder
-            .finish(Flags::new(cranelift_codegen::settings::builder()))
+            .finish(crate::hardened_flags()?)
             .map_err(|e| format!("isa finish: {e}"))?;
         Ok(Self::with_isa(isa))
     }
@@ -78,9 +78,11 @@ impl CaptureModule {
         let target: target_lexicon::Triple = triple
             .parse()
             .map_err(|e| format!("target triple {triple:?}: {e}"))?;
-        let isa = isa::lookup(target)
-            .map_err(|e| format!("target {triple}: {e}"))?
-            .finish(Flags::new(cranelift_codegen::settings::builder()))
+        let mut target_builder =
+            isa::lookup(target).map_err(|e| format!("target {triple}: {e}"))?;
+        crate::apply_isa_hardening(&mut target_builder, triple.starts_with("aarch64"))?;
+        let isa = target_builder
+            .finish(crate::hardened_flags()?)
             .map_err(|e| format!("isa finish: {e}"))?;
         Ok(Self::with_isa(isa))
     }
@@ -281,8 +283,10 @@ impl Module for CaptureModule {
 
         // Same two calls the JIT backend makes — then, instead of copying
         // into executable memory, keep the finalized bytes and relocs.
-        let res = ctx.compile(&*self.isa, ctrl_plane)?;
-        let _alignment = res.buffer.alignment;
+        // 0.138 moved the code-buffer alignment off `MachBufferFinalized`; the
+        // capture backend stores bytes and relocs only, so it is not needed
+        // here (`define_function_bytes` below is deliberately unsupported).
+        let _ = ctx.compile(&*self.isa, ctrl_plane)?;
         let compiled_code = ctx.compiled_code().ok_or_else(|| {
             ModuleError::Compilation(cranelift_codegen::CodegenError::Unsupported(
                 "compiled code unavailable after compile".into(),

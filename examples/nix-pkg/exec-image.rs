@@ -20,6 +20,13 @@
 //! rax=<i64> f64_bits=<float from those bits>
 //! ```
 //!
+//! AArch64 note (PLAN_lfi.md L4): the loader passes `AVM_CELL_BTI=1` when the
+//! image's text has a `bti c` pad at every declared entry, and an AArch64
+//! executor mapping that image must then ask for `PROT_BTI` (0x10) — with
+//! `mmap`/`mprotect` on the text, or the ELF
+//! `GNU_PROPERTY_AARCH64_FEATURE_1_BTI` note — or the pads are advisory. This
+//! file maps x86_64 only, so it never sees that variable.
+//!
 //! x86_64-linux only. The stubs do not trap on overflow — these cells
 //! compute small constants; `cps2cell`'s own trapping path is unchanged and
 //! tested in the bridge. Compile with plain `rustc` (no cargo, no deps).

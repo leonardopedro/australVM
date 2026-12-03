@@ -46,7 +46,11 @@
   (public_name austral.austral_cps_gen)
   (libraries austral_core austral_caml)
   (wrapped false)
-  (modules CpsGen Cps_codec Compiler_cps))
+  ; PLAN_lfi.md L2.1: Cps_gate is the Why3 extraction whose source is
+  ; why3_plugin/cps_gate.mlw; Cps_audit classifies names and walks the IR,
+  ; and Compiler_cps refuses a module the gate does not admit. Same shape as
+  ; the S36 authorize_gate cycle.
+  (modules CpsGen Cps_codec Cps_audit Cps_gate Compiler_cps))
 
 ; Rust Cranelift Bridge
 (library
