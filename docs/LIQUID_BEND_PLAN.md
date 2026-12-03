@@ -1008,6 +1008,22 @@ BendTT checker or extend the L12 core with a mechanically checked model.
 Prefer a faithful elaboration to the existing proven core where it covers
 the admissible terms. Keep either path off the default build.
 
+**Started (2026-12-03).** The corpus and its kernel pin are defined in
+`test-programs/bendtt/`. `KERNEL.md` pins Bend revision
+`9c586f094f4fc88bef440dc8b4d77a2f92c257cc`, the sha256 of `bend2/bendtt.lean`
+at that revision (`3e9b678d…`), and the kernel's Lean v4.34.0; `corpus.tsv`
+defines the card's seven cases with their intended `accepted`/`refused` and
+`ghost`/`live` outcomes; `scripts/bendtt-crosscheck` validates the manifest and
+pin, compares `--kernel` to the pinned sha256, and runs
+`bend <src> --verdict` for each written row when the tool exists. Two sources
+are written (`identity.bend`, `self-application.bend`); five rows are
+`pending-source`, and **no verdict was recorded**: this host has neither
+`bend` nor a built BendTT binary, so the checker reports `[gap]` and exit 0.
+Its `--selftest` flips an expected verdict, an unknown status, a missing
+source and an unpinned kernel, and requires each to be refused. Still open:
+the five sources, actual verdicts against the pin, and the exit's choice
+between elaborating to the BendTT checker and extending the L12 core.
+
 ### L14.2 — Establish the live/erased and reuse model first
 
 **Depends on L12.2 and L14.1.** Write the declarative rules and an executable

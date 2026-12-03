@@ -1,0 +1,305 @@
+#!/usr/bin/env python3
+"""bendtt-crosscheck — L14.1's corpus, kernel pin and verdict run.
+
+`test-programs/bendtt/corpus.tsv` defines the seven cross-check cases the card
+names (dependent case/equality transport, a polymorphic identity at its own
+type, a negative recursive family `R` with a field `R -> Empty`, an
+unpack-once operation, a self-application that copies a closure, an
+erased-only stress case and an attempted live escape), each with its intended
+BendTT verdict. `KERNEL.md` pins the kernel revision, the `bend2/bendtt.lean`
+sha256 and the Lean version; a verdict is only meaningful against that pin.
+
+This script does the half that needs no Bend:
+
+  * holds the manifest to its own shape (exact header, unique ids, known
+    `expected`/`status`, a source present exactly for a `written` row);
+  * checks the kernel pin's shape, and compares it to a real kernel source
+    when `--kernel PATH` names one;
+  * when `bend` is on PATH, runs `bend <src> --verdict` for every written
+    fixture, compares the verdict with `expected`, and can record the measured
+    rows with `--record`;
+  * otherwise reports the missing kernel as a `[gap]` (exit 0), never a pass.
+
+`--selftest` exercises the comparator in both directions: a flipped expected
+verdict must be reported, a manifest with an unknown status or a missing
+source must be refused, and the verdict classifier must read both kernel
+outputs. The corpus and pin are read-only inputs.
+"""
+
+import argparse
+import csv
+import datetime
+import hashlib
+import pathlib
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+CORPUS = ROOT / "test-programs" / "bendtt"
+TSV = CORPUS / "corpus.tsv"
+KERNEL = CORPUS / "KERNEL.md"
+HEADER = ["id", "case", "axis", "expected", "source", "status", "note"]
+EXPECTED = {"accepted", "refused"}
+STATUSES = {"written", "pending-source"}
+AXES = {"ghost", "live"}
+
+
+def fail(msg: str, code: int = 1) -> None:
+    print(f"[FAIL] bendtt-crosscheck: {msg}")
+    sys.exit(code)
+
+
+def read_rows(path: pathlib.Path):
+    with path.open(newline="") as f:
+        reader = csv.DictReader(f, delimiter="\t")
+        if reader.fieldnames != HEADER:
+            return None, [f"header is {reader.fieldnames}, expected {HEADER}"]
+        return list(reader), []
+
+
+def validate(rows, corpus_dir: pathlib.Path):
+    """Every rule the manifest can break, as a list of messages."""
+    errors = []
+    seen = set()
+    written = []
+    for n, row in enumerate(rows, start=2):
+        rid = row.get("id") or ""
+        if not rid:
+            errors.append(f"row {n}: empty id")
+            continue
+        if rid in seen:
+            errors.append(f"{rid}: duplicate id")
+        seen.add(rid)
+        if row.get("axis") not in AXES:
+            errors.append(f"{rid}: unknown axis {row.get('axis')!r}")
+        if row.get("expected") not in EXPECTED:
+            errors.append(f"{rid}: unknown expected {row.get('expected')!r}")
+        status = row.get("status")
+        if status not in STATUSES:
+            errors.append(f"{rid}: unknown status {status!r}")
+        src = row.get("source") or ""
+        if status == "written":
+            if src in ("", "-"):
+                errors.append(f"{rid}: a written row needs a source")
+            elif not (corpus_dir / src).is_file():
+                errors.append(f"{rid}: source {src} does not exist")
+            else:
+                written.append(row)
+        elif status == "pending-source" and src != "-":
+            errors.append(f"{rid}: a pending row must name its source as '-'")
+    if not written:
+        errors.append("no written fixture: the corpus has nothing to check")
+    return errors, written
+
+
+def read_pin(path: pathlib.Path):
+    text = path.read_text()
+    rev = re.search(r"Bend revision:\s*`([0-9a-f]{40})`", text)
+    sha = re.search(r"Kernel sha256:\s*`([0-9a-f]{64})`", text)
+    lean = re.search(r"Kernel toolchain:\s*Lean v([0-9]+(?:\.[0-9]+)+)", text)
+    errors = []
+    if rev is None:
+        errors.append("KERNEL.md has no 40-hex `Bend revision:` pin")
+    if sha is None:
+        errors.append("KERNEL.md has no `Kernel sha256:` pin")
+    if lean is None:
+        errors.append("KERNEL.md has no `Kernel toolchain: Lean v…` pin")
+    return {
+        "revision": rev.group(1) if rev else None,
+        "sha256": sha.group(1) if sha else None,
+        "lean": lean.group(1) if lean else None,
+    }, errors
+
+
+def classify(rc: int, output: str):
+    """The kernel's verdict, or None when the run is inconclusive.
+
+    A silent non-zero exit is a broken invocation, not a refused term: it is
+    reported as inconclusive so a tool failure cannot read as a refusal.
+    """
+    if "ALL PROOFS CHECK" in output and rc == 0:
+        return "accepted"
+    if "SOME PROOFS FAIL" in output:
+        return "refused"
+    if rc != 0 and output.strip():
+        return "refused"
+    return None
+
+
+def kernel_mismatch(path: pathlib.Path, pin):
+    """The message for a kernel source that is not the pinned one, else None."""
+    if not path.is_file():
+        return f"--kernel {path} does not exist"
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    if pin["sha256"] and digest != pin["sha256"]:
+        return f"kernel {path} has sha256 {digest[:12]}…, pinned {pin['sha256'][:12]}…"
+    return None
+
+
+def compare(written, actuals):
+    errors = []
+    for row in written:
+        rid = row["id"]
+        actual = actuals.get(rid)
+        if actual is None:
+            errors.append(f"{rid}: no verdict was produced")
+        elif actual != row["expected"]:
+            errors.append(f"{rid}: expected {row['expected']}, got {actual}")
+    return errors
+
+
+def selftest() -> None:
+    rows, errors = read_rows(TSV)
+    if errors or rows is None:
+        fail("selftest: the real corpus does not load: " + "; ".join(errors))
+    errors, written = validate(rows, CORPUS)
+    if errors:
+        fail("selftest: the real corpus does not validate: " + "; ".join(errors))
+    pin, pin_errors = read_pin(KERNEL)
+    if pin_errors:
+        fail("selftest: the real pin does not parse: " + "; ".join(pin_errors))
+
+    # 1. The classifier reads both kernel outputs and refuses to guess.
+    checks = [
+        (classify(0, "ALL PROOFS CHECK") == "accepted", "ALL PROOFS CHECK"),
+        (classify(0, "SOME PROOFS FAIL") == "refused", "SOME PROOFS FAIL"),
+        (classify(1, "type error: expected U32") == "refused", "a non-zero refusal"),
+        (classify(1, "") is None, "a silent non-zero exit"),
+        (classify(0, "something else") is None, "an inconclusive run"),
+    ]
+    for ok, what in checks:
+        if not ok:
+            fail(f"selftest: the classifier did not read {what}")
+
+    # 2. A flipped expected verdict is caught, in both directions.
+    flipped = [dict(r) for r in written]
+    flipped[0]["expected"] = (
+        "refused" if flipped[0]["expected"] == "accepted" else "accepted"
+    )
+    bad = compare(flipped, {flipped[0]["id"]: written[0]["expected"]})
+    if not bad:
+        fail("selftest: a flipped expected verdict was accepted")
+    bad2 = compare([written[0]], {written[0]["id"]: "refused" if written[0]["expected"] == "accepted" else "accepted"})
+    if not bad2:
+        fail("selftest: a flipped actual verdict was accepted")
+
+    # 3. An unknown status and a missing source are refused.
+    mut = [dict(r) for r in rows]
+    mut[0]["status"] = "guessed"
+    e1, _ = validate(mut, CORPUS)
+    if not any("unknown status" in e for e in e1):
+        fail("selftest: an unknown status was accepted")
+    mut = [dict(r) for r in rows]
+    mut[0]["status"] = "written"
+    mut[0]["source"] = "does-not-exist.bend"
+    e2, _ = validate(mut, CORPUS)
+    if not any("does not exist" in e for e in e2):
+        fail("selftest: a missing source was accepted")
+
+    # 4. A kernel whose hash differs from the pin is refused, and the unmuted
+    #    scratch kernel is refused too (a comparison that cannot fail is not a
+    #    check).
+    with tempfile.TemporaryDirectory() as td:
+        fake = pathlib.Path(td) / "bendtt.lean"
+        fake.write_text("-- not the pinned kernel\n")
+        if kernel_mismatch(fake, pin) is None:
+            fail("selftest: an unpinned kernel was accepted")
+        if kernel_mismatch(pathlib.Path(td) / "absent.lean", pin) is None:
+            fail("selftest: a missing kernel was accepted")
+    print("bendtt-crosscheck: selftest held (5 cases)")
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--kernel", metavar="PATH", help="a bendtt.lean to hold to the pin")
+    ap.add_argument("--record", metavar="PATH", help="write the measured verdicts here")
+    ap.add_argument("--selftest", action="store_true")
+    ap.add_argument("--list", action="store_true", help="print the corpus and exit")
+    args = ap.parse_args()
+
+    if args.selftest:
+        selftest()
+        return
+
+    rows, errors = read_rows(TSV)
+    if errors or rows is None:
+        fail("; ".join(errors or ["the corpus does not load"]))
+    errors, written = validate(rows, CORPUS)
+    pin, pin_errors = read_pin(KERNEL)
+    errors += pin_errors
+    if args.kernel:
+        mismatch = kernel_mismatch(pathlib.Path(args.kernel), pin)
+        if mismatch:
+            errors.append(mismatch)
+    if errors:
+        for e in errors:
+            print(f"[FAIL] bendtt-crosscheck: {e}")
+        sys.exit(1)
+
+    if args.list:
+        for row in rows:
+            print(
+                f"{row['id']}\t{row['axis']}\t{row['expected']}\t{row['status']}"
+            )
+        return
+
+    print(
+        f"bendtt-crosscheck: {len(rows)} case(s), {len(written)} written, "
+        f"pinned Bend {pin['revision'][:12]}… kernel sha256 {pin['sha256'][:12]}… "
+        f"(Lean {pin['lean']})"
+    )
+
+    bend = shutil.which("bend")
+    if bend is None:
+        print(
+            "[gap] bendtt-crosscheck: `bend --verdict` is not on PATH (no verdict "
+            f"recorded; {len(written)}/{len(rows)} written fixture(s) unmeasured)"
+        )
+        return
+
+    actuals = {}
+    inconclusive = []
+    for row in written:
+        src = CORPUS / row["source"]
+        run = subprocess.run(
+            [bend, str(src), "--verdict"], capture_output=True, text=True
+        )
+        output = run.stdout + run.stderr
+        actual = classify(run.returncode, output)
+        if actual is None:
+            inconclusive.append(row["id"])
+        else:
+            actuals[row["id"]] = actual
+
+    errors = compare(written, actuals)
+    if inconclusive:
+        errors.append("inconclusive run(s): " + ", ".join(inconclusive))
+    if errors:
+        for e in errors:
+            print(f"[FAIL] bendtt-crosscheck: {e}")
+        sys.exit(1)
+
+    version = subprocess.run(
+        [bend, "version"], capture_output=True, text=True
+    ).stdout.strip()
+    print(f"bendtt-crosscheck: {len(written)} verdict(s) match (bend: {version or 'unknown'})")
+
+    if args.record:
+        out = pathlib.Path(args.record)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        today = datetime.date.today().isoformat()
+        with out.open("w", newline="") as f:
+            w = csv.writer(f, delimiter="\t", lineterminator="\n")
+            w.writerow(["id", "verdict", "bend", "kernel_sha256", "date"])
+            for row in written:
+                w.writerow(
+                    [row["id"], actuals[row["id"]], version, pin["sha256"], today]
+                )
+        print(f"bendtt-crosscheck: recorded {len(written)} verdict(s) in {out}")
+
+
+if __name__ == "__main__":
+    main()

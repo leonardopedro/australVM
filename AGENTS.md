@@ -563,6 +563,15 @@ shell, so the `nix-shell -p python3 --run …` wrapper is part of each command:
   scratched law (`n + 1 = 1 + n + 1`, false at `Leaf`) must be refused by
   name. It compiles at `--target-type=tc`, so it needs `./austral` and the
   bridge but not `dune`; `make drift-controls` runs it in the read-only half.
+- `scripts/bendtt-crosscheck` — L14.1's corpus and kernel pin. It validates
+  `test-programs/bendtt/corpus.tsv` (the card's seven cases, their
+  `accepted`/`refused` and `ghost`/`live` verdicts), holds `KERNEL.md`'s Bend
+  revision + `bend2/bendtt.lean` sha256 + Lean version to format, compares
+  `--kernel` to the pin, and runs `bend <src> --verdict` for each written row
+  when `bend` is on `PATH`, recording measured rows on `--record`. Without
+  the tool it prints a `[gap]` and exits 0 — a verdict this tree never
+  measured is never a pass. `--selftest` flips a verdict, an unknown status, a
+  missing source and an unpinned kernel and requires each refusal.
 - `scripts/w3-emitter-drift-control` — the §W3 negative control that goes through
   the gate itself: it rewrites `isa`'s emitter cell in a copy of the plan to name
   a command `EMITTERS` does not hold for that row and requires
