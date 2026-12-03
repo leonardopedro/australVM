@@ -36,13 +36,12 @@ on:
       - "umbrella/src/cache.rs"
       - "umbrella/src/trust.rs"
       - "umbrella/src/policy.rs"
-    # Markdown under `fuzz/` records measurements; editing it cannot change
-    # what the lane executes, and a docs-only push used to buy a 26-minute
-    # rebuild for nothing. A change to a target, a corpus file or this
-    # workflow still runs it.
-    paths-ignore:
-      - "fuzz/*.md"
-      - "fuzz/**/*.md"
+      # Markdown under `fuzz/` records measurements; editing it cannot change
+      # what the lane executes, and a docs-only push used to buy a 26-minute
+      # rebuild for nothing. Negated `paths` patterns are the supported form:
+      # GitHub rejects `paths` together with `paths-ignore` on one event.
+      - "!fuzz/*.md"
+      - "!fuzz/**/*.md"
   pull_request:
     paths:
       - ".github/workflows/umbrella-weekly.yml"
@@ -62,9 +61,8 @@ on:
       - "umbrella/src/cache.rs"
       - "umbrella/src/trust.rs"
       - "umbrella/src/policy.rs"
-    paths-ignore:
-      - "fuzz/*.md"
-      - "fuzz/**/*.md"
+      - "!fuzz/*.md"
+      - "!fuzz/**/*.md"
 
 permissions:
   contents: read
