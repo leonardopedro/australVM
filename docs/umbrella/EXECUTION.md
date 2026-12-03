@@ -2786,9 +2786,10 @@ The last movable counter was removed (commit `30acba8b`, 2026-12-03): `cache_key
 scratch directory no longer embeds the process id, so the module paths `cache::key`
 hashes are the same bytes in every process, and workers are isolated by an
 exclusive advisory lock held across each check's writes and key derivations. The
-target replays `234` edges / `ft` 278 / `corp` 14/2 127 B in 40/40 runs and in
-four concurrent replays, and every input alone is stable in 12/12 (the edge total
-rose 229 → 234 when the lock's self-check landed: see below); the corpus was
+target replays `235` edges / `ft` 279 / `corp` 14/2 127 B in 20/20 runs, in
+`-jobs=8` and `-jobs=16` runs (exit 0, no diagnostic), and every input alone is
+stable in 12/12 (the edge total rose 229 → 235 as the lock checks landed: see
+below); the corpus was
 re-minimized to that signal (19 → 14 files, 0 new files / 0 new features / 0 edges
 against the set it replaced, both directions). The lock's two halves are now an
 executable self-check (`contended_once`, run once per process before the first
@@ -2796,10 +2797,21 @@ check): while the lock is held a second handle must fail with
 `TryLockError::WouldBlock`, and an unlocked `std::fs::write` must still succeed.
 That is the statement of the lock being *advisory*: it serialises the `-jobs`
 workers, which cooperate, and deliberately does not stop a process that never
-locks, since the fixed scratch path holds no durable state or secrets. Adding the
-self-check to the target moved `cache_key`'s own signal 229 → 234 edges and
-`ft` 273 → 278; the corpus still covers the new path (14 files, unchanged), and
-no other row moved. Re-checked as a fixed point after the change: merging the 14
+locks, since the fixed scratch path holds no durable state or secrets. The check
+also runs across **processes** (`two_processes_once`): it spawns this binary
+twice, each child records a hold and a release under `AVM_CACHE_KEY_PROBE`, and
+the log must read `held, released, held, released` from two different pids. The
+in-process pair cannot show that, because an advisory `flock` is per open file
+description. Eight simultaneous `-jobs` processes exposed a defect in the first
+version: the release half asserted that `try_lock` succeeds immediately, but
+another process can legitimately take the lock in the gap, so the check itself
+aborted (`the released scratch lock must not contend: "WouldBlock"`). The
+release half now blocks until the lock is free, which still fails on a real
+non-release; each parent logs to a pid-named file so concurrent parents cannot
+interleave their pairs, and a child's probe runs once per process because the
+child replays the whole corpus at startup. Adding the checks to the target moved
+`cache_key`'s own signal 229 → 235 edges and `ft` 273 → 279; the corpus still
+covers the new path (14 files, unchanged), and no other row moved. Re-checked as a fixed point after the change: merging the 14
 files into a populated copy reports `0 new files with 0 new features added; 0 new
 coverage edges`, in both directions, so the set is still a fixed point under the
 new signal. (A merge into an *empty* directory reports 273 edges because every

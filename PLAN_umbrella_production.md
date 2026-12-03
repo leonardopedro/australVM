@@ -1810,7 +1810,7 @@ re-minimized to its own fixed-point signal (the PID-free scratch directory, see
 1 006 / 52 880 B, `project_json` 834 / 111 698 B, `cargo_stream` 800 / 90 215 B,
 `descriptor` 497 / 56 018 B, `cli` 335 / 47 505 B, `trust_record` 151 / 8 577 B,
 `cache_key` 14 / 2 127 B and `frames` 9 / 169 B; their replay edge totals are
-2 630 / 1 302 / 1 306 / 2 630 / 1 402 / 665 / 700 / 491 / 234 / 66. The boundaries
+2 630 / 1 302 / 1 306 / 2 630 / 1 402 / 665 / 700 / 491 / 235 / 66. The boundaries
 the coverage layer cannot reach (`adapters`, `frontend`, `staging`, `process`,
 `provider::load` needing `dlopen` or a writable tree) keep fixed-seed suites
 only, which the robustness lane still measures. Totals: **10 corpora, 6 680 files

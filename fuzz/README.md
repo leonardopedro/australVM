@@ -157,7 +157,7 @@ in both directions** for all ten, and each set replays clean:
 | `descriptor` | 498 / 56 028 | 497 / 56 018 | 665 |
 | `cli` | 336 / 47 529 | 335 / 47 505 | 700 |
 | `trust_record` | 153 / 8 580 | 151 / 8 577 | 491 |
-| `cache_key` | 26 / 3 437 | 14 / 2 127 | 234 |
+| `cache_key` | 26 / 3 437 | 14 / 2 127 | 235 |
 | `frames` | 9 / 169 | 9 / 169 | 66 |
 
 The one residue is a feature counter: merging the old `cargo_stream` set into
@@ -172,9 +172,10 @@ under `fuzz/`, `umbrella/src`, `umbrella/Cargo.toml` or
 `safestos/cranelift/src` since the 2026-12-02 re-minimization): every row was
 byte-identical — 6 513 files / 722 794 B and 10 623 edges across the ten. Then
 the contended-lock self-check was added to `cache_key` itself, which is a target
-change: that one row's edge count rose 229 → 234 and `ft` 273 → 278 (the new
-`contended_once` path is instrumented and is hit by every input), so the table
-above and the 10 628-edge total are the post-change numbers. The corpus needed
+change: that one row's edge count rose 229 → 235 and `ft` 273 → 279 (the new
+`contended_once` and `two_processes_once` paths are instrumented and are hit by
+every process), so the table above and the 10 629-edge total are the post-change
+numbers. The corpus needed
 no change, measured rather than assumed: a `-merge=1` of the 14 files into a
 populated copy reports `0 new files with 0 new features added; 0 new coverage
 edges`, in both directions, and a second pass leaves 14 files. (A merge into an
@@ -207,13 +208,30 @@ one fixed directory and isolates workers with an exclusive lock (`Lock`, an
 advisory `flock` held across each check's writes and key derivations), so
 concurrent `-jobs` workers take turns instead of rewriting each other's files
 mid-read: four concurrent replays of the corpus all report the same totals.
-Measured with the default flags: 234 edges / `ft` 278 / `corp` 14/2 127 B in
-40/40 runs (and in four concurrent replays), and every input alone is stable in
-12/12. The edge total rose from 219 because the lock path is instrumented, and
+Measured with the default flags: 235 edges / `ft` 279 / `corp` 14/2 127 B in
+20/20 runs, in `-jobs=8` and `-jobs=16` runs (exit 0, no diagnostic), and every
+input alone is stable in 12/12. The edge total rose from 219 because the lock path is instrumented, and
 again from 229 when the contended-lock self-check (`contended_once`) was added to
 the target: while the lock is held a second handle must `WouldBlock`, and an
 unlocked `std::fs::write` must still succeed, which is the executable statement
-of the lock being advisory rather than mandatory. The 14-file corpus still covers
+of the lock being advisory rather than mandatory.
+
+That self-check originally asserted that a released lock can be `try_lock`ed
+immediately, and eight simultaneous processes showed the assertion itself was
+the crash (`the released scratch lock must not contend: "WouldBlock"`): another
+process can legitimately take the lock between the `drop` and the retry. The
+release half now **blocks** until the lock is free, so a real non-release still
+fails while ordinary contention does not. Each process also checks the
+cross-process half directly: `two_processes_once` spawns this same binary twice
+(child mode is the `AVM_CACHE_KEY_PROBE` variable, and each child records the
+hold and release it takes), then requires the log to read strictly
+`held, released, held, released` with two different pids. Two handles in one
+process cannot show that, because an advisory `flock` is per open file
+description; two processes can. The child replays the committed corpus at
+startup, so its probe is guarded to run once per process, and each parent logs
+to its own file so simultaneous `-jobs` parents cannot interleave their pairs.
+
+The 14-file corpus still covers
 that path (every input runs the self-check), so the re-minimization did not move. Re-minimizing the corpus against the
 new signal drops five seeds that now add no feature any other seed does (0 new
 files / 0 new features / 0 edges, both directions; no two of the old 19 files
