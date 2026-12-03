@@ -51,9 +51,10 @@ cargo +nightly fuzz run <target> --fuzz-dir fuzz artifacts/<target>/<crash-file>
 `corpus/<target>/` carries the minimized output of a longer local run — one
 coverage-equivalent set per target, produced with `cargo +nightly fuzz cmin
 <target> --fuzz-dir fuzz` after 180 s of fuzzing each target, plus 120 s
-re-runs of the two targets a crash changed (6 518 files, 723 263 B after every
-corpus was re-minimized to the deterministic build on 2026-12-02 — see
-"Coverage determinism"). A second `cmin` pass after the two later crashes left their inputs in the set
+re-runs of the two targets a crash changed (6 513 files, 722 794 B after every
+corpus was re-minimized to the deterministic build on 2026-12-02, and
+`cache_key` re-minimized again against its own fixed-point signal on
+2026-12-03 — see "Coverage determinism"). A second `cmin` pass after the two later crashes left their inputs in the set
 and dropped 17 files whose features other seeds already cover — 498 files for
 `descriptor`, 930 for `project_json`. The two capability targets were harvested
 the same way: 180 s each, then `cmin` to a fixed point (1 021 → 1 015 and
