@@ -167,6 +167,15 @@ seeds (`bare-ipv4-endpoint`, `bare-host-with-colon`) cover no edge another seed
 does not, so a greedy merge drops them; they are restored by name afterwards,
 which is why that row is 1 586 and not 1 584.
 
+Re-measured 2026-12-03 after only docs and CI-pin commits had landed (nothing
+under `fuzz/`, `umbrella/src`, `umbrella/Cargo.toml` or
+`safestos/cranelift/src` since the 2026-12-02 re-minimization): every row is
+byte-identical — 6 513 files / 722 794 B and 10 623 edges across the ten. The
+rule is to run this again after any change that touches a fuzz signal, i.e. the
+targets, the crates they call, the bridge or their dependencies: the replay is
+`setarch -R <target> -runs=0 corpus/<target>` and must reproduce the table, or
+the changed signal is the finding.
+
 What still moves is `ft` (hit-count buckets) and `corp` (libFuzzer's
 deduplicated set), never the edge total. Two causes were measured, both outside
 the parsers. `cli` reports 700 edges every time but `ft` 1 700 or 1 701; with
