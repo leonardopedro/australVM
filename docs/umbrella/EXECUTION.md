@@ -2799,7 +2799,11 @@ workers, which cooperate, and deliberately does not stop a process that never
 locks, since the fixed scratch path holds no durable state or secrets. Adding the
 self-check to the target moved `cache_key`'s own signal 229 → 234 edges and
 `ft` 273 → 278; the corpus still covers the new path (14 files, unchanged), and
-no other row moved. The push that landed it ran the
+no other row moved. Re-checked as a fixed point after the change: merging the 14
+files into a populated copy reports `0 new files with 0 new features added; 0 new
+coverage edges`, in both directions, so the set is still a fixed point under the
+new signal. (A merge into an *empty* directory reports 273 edges because every
+input is new to it; that number is not the signal, only the "0 new" line is.) The push that landed it ran the
 weekly workflow on the new head: run `47049659030` (created 06:23:27Z, head
 `cdb954f7`) is green — `coverage-guided fuzz targets` 06:23:30Z→06:49:24Z
 (19 steps: the ten per-target 120 s windows, `publish saved crash inputs`,
