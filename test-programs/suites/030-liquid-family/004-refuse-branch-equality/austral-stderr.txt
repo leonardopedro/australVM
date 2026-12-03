@@ -4,7 +4,7 @@
   "text": [
     {
       "type": "text",
-      "content": "L12.1: `leak`'s return needs the index equality `v1 = 0`, which is only justified inside the `Nil` branch of `leak`; a branch equality does not survive its `case`, so this check is outside its scope"
+      "content": "L12.1: `leak`'s return needs the index equality `n = 0`, which is only justified inside the `Nil` branch of `leak`; a branch equality does not survive its `case`, so this check is outside its scope"
     }
   ],
   "span": null,

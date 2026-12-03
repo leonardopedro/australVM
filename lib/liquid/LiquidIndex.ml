@@ -161,22 +161,37 @@ and node =
           an identity and can be rendered. *)
   | Machine of elem * mop * t * t
 
-(** Canonical identity: binder ids, no spans, no names. Two terms are the same
-    term exactly when this string is the same string, which is what
-    [convert]'s [Convertible] case reports. *)
-let rec canonical (t : t) : string =
+(** [render_with name_of] has the shape of [canonical], but a binder is
+    printed by [name_of] when it has a source-side name and by its id
+    otherwise. Diagnostics use it to quote the binder the program wrote; a
+    source name is never part of identity, so nothing here is compared. *)
+let rec render_with (name_of : int -> string option) (t : t) : string =
   match t.node with
   | Lit n -> string_of_int n
-  | Var id -> "v" ^ string_of_int id
-  | Add (a, b) -> "(+ " ^ canonical a ^ " " ^ canonical b ^ ")"
-  | NatSub (a, b) -> "(- " ^ canonical a ^ " " ^ canonical b ^ ")"
-  | Mod (a, b) -> "(mod " ^ canonical a ^ " " ^ canonical b ^ ")"
+  | Var id -> (
+     match name_of id with
+     | Some name -> name
+     | None -> "v" ^ string_of_int id)
+  | Add (a, b) ->
+     "(+ " ^ render_with name_of a ^ " " ^ render_with name_of b ^ ")"
+  | NatSub (a, b) ->
+     "(- " ^ render_with name_of a ^ " " ^ render_with name_of b ^ ")"
+  | Mod (a, b) ->
+     "(mod " ^ render_with name_of a ^ " " ^ render_with name_of b ^ ")"
   | Def (f, args) ->
-     "(" ^ f ^ (if args = [] then "" else " " ^ String.concat " " (List.map canonical args)) ^ ")"
+     "(" ^ f
+     ^ (if args = [] then ""
+        else " " ^ String.concat " " (List.map (render_with name_of) args))
+     ^ ")"
   | Machine (w, op, a, b) ->
      Printf.sprintf "(#%s %s %s %s)" (string_of_elem w)
        (match op with MAdd -> "+" | MSub -> "-")
-       (canonical a) (canonical b)
+       (render_with name_of a) (render_with name_of b)
+
+(** Canonical identity: binder ids, no spans, no names. Two terms are the same
+    term exactly when this string is the same string, which is what
+    [convert]'s [Convertible] case reports. *)
+let canonical (t : t) : string = render_with (fun _ -> None) t
 
 (** The Why3 rendering of a term. Binders become `v0`, `v1`, …: an Austral
     identifier is a legal Why3 identifier too, but two binders that print the
