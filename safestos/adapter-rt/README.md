@@ -32,7 +32,7 @@ The suites are not coverage-guided: a failure prints seed, iteration, shape and
 the input. The coverage-guided targets in `../fuzz/` are bounded smoke runs, and
 `.github/workflows/umbrella-weekly.yml` (Mondays 04:00 UTC) also runs this
 crate under Miri for its UB check. The run that picked up this state was green:
-`46994008259` at `fa3cf7cd` — both jobs `success`, including the `Miri and
-AddressSanitizer lane` (4 pass, 0 fail in its own run) and all ten per-target
-120 s fuzz steps. `workflow_dispatch` is unexercised here: the dispatch API
+`47049659030` at `cdb954f7` — both jobs `success`, including the run of the
+`Miri and AddressSanitizer lane` (which runs this crate's Miri suites) and all
+ten per-target 120 s fuzz steps. `workflow_dispatch` is unexercised here: the dispatch API
 needs a token this environment does not have (HTTP 401).

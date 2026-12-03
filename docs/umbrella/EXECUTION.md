@@ -2782,6 +2782,26 @@ A real defect surfaced here and was fixed rather than worked around: `serve` wro
 
 The weekly lane was confirmed again once every corpus was re-minimized against the deterministic build (commit `fa3cf7cd`): run `46994008259` (created 23:22:27Z) is green — `coverage-guided fuzz targets` 23:22:29Z→23:46:30Z (ten per-target 120 s steps plus `publish saved crash inputs` and `upload crash artifacts`) and `Miri and AddressSanitizer lane` 23:22:29Z→23:46:31Z (its `run the nightly lane` step 23:23:50Z→23:26:55Z), both `success`; the run carries only two `Node.js 20 is deprecated` warnings from the workflow's own actions, not from the crates or the corpora. The `ft`/`corp` counters still move between runs (see `fuzz/README.md`, "Coverage determinism"); every reported edge total is stable.
 
+The last movable counter was removed (commit `30acba8b`, 2026-12-03): `cache_key`'s
+scratch directory no longer embeds the process id, so the module paths `cache::key`
+hashes are the same bytes in every process, and workers are isolated by an
+exclusive advisory lock held across each check's writes and key derivations. The
+target replays `229` edges / `ft` 273 / `corp` 14/2 127 B in 40/40 runs and in
+four concurrent replays, and every input alone is stable in 12/12; the corpus was
+re-minimized to that signal (19 → 14 files, 0 new files / 0 new features / 0 edges
+against the set it replaced, both directions). The push that landed it ran the
+weekly workflow on the new head: run `47049659030` (created 06:23:27Z, head
+`cdb954f7`) is green — `coverage-guided fuzz targets` 06:23:30Z→06:49:24Z
+(19 steps: the ten per-target 120 s windows, `publish saved crash inputs`,
+`upload crash artifacts`) and `Miri and AddressSanitizer lane`
+06:23:30Z→06:27:05Z (8 steps, `run the nightly lane` included), both `success`
+with no failed, cancelled or skipped step; the two `Node.js 20 is deprecated`
+warnings come from the workflow's own actions. The next *scheduled* run (Monday
+2026-12-07 04:00 UTC) cannot be observed before it happens: `workflow_dispatch`
+needs a token this environment does not have (HTTP 401), so this same-workflow
+push run on the pushed head is the evidence that it runs green, not the scheduled
+run itself.
+
 ## U24 — full `build` lane verification (2026-12-01)
 
 | Case | Status | Identity | Command / evidence | Oracle | Limits |

@@ -175,7 +175,7 @@ seeds, `cargo test --offline --test cps_fuzz` → 3 passed; pinned as
 The committed corpora are minimized fixed points (see `../fuzz/README.md`,
 "Coverage determinism"), and `.github/workflows/umbrella-weekly.yml` (Mondays
 04:00 UTC) runs each coverage-guided target for 120 s plus that suite. The run
-that picked up this state was green: `46994008259` at `fa3cf7cd` — both jobs
+that picked up this state was green: `47049659030` at `cdb954f7` — both jobs
 `success`, all ten per-target fuzz steps, `publish saved crash inputs`,
 `upload crash artifacts` and the `Miri and AddressSanitizer lane` (which runs
 `cargo +nightly miri test` for `avm-adapter-rt` and `umbrella`); the only
