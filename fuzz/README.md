@@ -175,10 +175,13 @@ the contended-lock self-check was added to `cache_key` itself, which is a target
 change: that one row's edge count rose 229 → 234 and `ft` 273 → 278 (the new
 `contended_once` path is instrumented and is hit by every input), so the table
 above and the 10 628-edge total are the post-change numbers. The corpus needed
-no change — every input reaches the self-check, so the 14 files still cover the
-new edges. The rule is to run this again after any change that touches a fuzz
-signal, i.e. the targets, the crates they call, the bridge or their
-dependencies: the replay is
+no change, measured rather than assumed: a `-merge=1` of the 14 files into a
+populated copy reports `0 new files with 0 new features added; 0 new coverage
+edges`, in both directions, and a second pass leaves 14 files. (A merge into an
+*empty* directory reports 273 edges because every input is new to it; that number
+is not the signal, only the "0 new" line is.) The rule is to run this again
+after any change that touches a fuzz signal, i.e. the targets, the crates they
+call, the bridge or their dependencies: the replay is
 `setarch -R <target> -runs=0 corpus/<target>` and must reproduce the table, or
 the changed signal is the finding.
 
