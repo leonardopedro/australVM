@@ -3211,7 +3211,12 @@ graph compiled and tested with them, and one harness suite through the
 harness's own argv. The first CI `make test` on the fix (run `47349728170`)
 was killed by the runner running out of disk at 15:27:58Z (the only annotation
 is the agent's `No space left on device`), so it is not a verdict on this
-tree; `f615ce5fa` adds a disk-reclaim step before the nix/cargo work. That
+tree; `f615ce5fa` adds a disk-reclaim step before the nix/cargo work. The
+re-run with that reclaim (run `47364852907`, head `d39b7a78b`) is **green at
+`make test`**: 15:48:06Z→16:46:56Z, **58m50s**, after a 15m50s bridge/compiler
+build, and the run then failed at the following `end-to-end tests` step
+(`python test-programs/runner.py`, exit 255, the annotation's only detail),
+which is the OCaml e2e runner, not this lane. That
 lock push also ran the umbrella weekly lane (`47349728090`, head `21d105ec2`),
 which is **red**: `run the nightly lane` failed after 4m13s (the job's only
 annotation is exit code 1, and the step log needs admin rights). The same lane
