@@ -2925,15 +2925,20 @@ The first run with the cache (run `47308845290`, head `459881877`) is the
 measured miss: `restore the fuzz build` takes **0 s**, the first window is
 **445 s** and the job **17m44s** (against 16m03s without the cache), and the
 post-job save takes **6 s**. That first window is *longer* than the 357 s
-earlier run, so the compile varies between runs (297–385 s) and the hit's
-saving is a range, not one number: 297–385 s of a 16–18-minute job, roughly
-**28%**. The hit itself is still not measured. A second miss, after the
-lockfile fix below changed the key (run `47349728030`, head `21d105ec2`),
-reproduces the miss path on the new key: `restore the fuzz build` **0 s**, the
-first window **426 s**, the job **17m17s** (14:02:27→14:19:44), and the post-job
-save **5 s**. That run's size notice reads `fuzz build size::1.8G` (the same
-directory as the 2.1 GB above; `du` on the runner counts it lower). The
-Monday scheduled run with that key is the first that can hit. The nightly toolchain
+earlier run, so the compile varies between runs (297–385 s). A second miss,
+after the lockfile fix below changed the key (run `47349728030`, head
+`21d105ec2`), reproduces that path on the new key: `restore the fuzz build`
+**0 s**, the first window **426 s**, the job **17m17s** (14:02:27→14:19:44), and
+the post-job save **5 s**; its size notice reads `fuzz build size::1.8G` (the
+same directory as the 2.1 GB above; `du` on the runner counts it lower).
+
+The hit is now measured too: run `47353568403` (head `18a7bf2eb`, 2026-12-04,
+the same key as that miss) is **12m05s** (14:29:52→14:41:57), with `restore the
+fuzz build` **8 s**, the first window **109 s** (the 60 s run plus ~49 s of
+cargo revalidating the restored tree), the other nine 62–65 s, and the
+post-job save step **0 s** (a hit is not re-saved). Against the 17m17s miss
+that is **5m12s (30%)** off the job; the compile is ~317 s of the first window
+(426 s − 109 s), of which the restore costs 8 s. The nightly toolchain
 (**585 MB**, 10 s) and `cargo-fuzz`'s **2.5 MB**
 binary (21 s) stay uncached — 2% of the job. The sibling checkouts are
 load-bearing rather than redundant: the fuzz graph enables no feature that
@@ -3187,8 +3192,9 @@ umbrella graph compiled and tested with them. The push touches `fuzz/**` and
 `umbrella/Cargo.lock`, so it ran the fuzz workflow (run `47349728030`, green,
 17m17s) and Build and Test on `master`. Because the cache key hashes both
 lockfiles, that run was a **miss** (restore 0 s) that saved the new key (5 s);
-the next run with the same key is the one that can measure the hit (the Monday
-2026-12-07 04:00 UTC slot, or a later push that does not touch these files).
+the next run with that key (run `47353568403`, head `18a7bf2eb`) hit it in
+**8 s** and finished in **12m05s** — the measurement is in the cache paragraph
+above.
 The disk was at 100% before the build, so the gitignored
 `fuzz/target` (14 GB, a local build cache) was removed to make room; the CI
 cache is unaffected.
