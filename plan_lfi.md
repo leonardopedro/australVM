@@ -4,9 +4,11 @@
 **Executed:** L1 (the verified CPS admission gate), L2 (fuel metering, the
 manifest budget, and the shared tail-call budget), and L3 (checked
 `__sandbox_load`/`__sandbox_store`, `select_spectre_guard`, front-end emission).
-**Next executable stage:** L4's object-level second net (`lfi-verify`) and L6
-(host policy). L5's ABI decision is answered and its entry path is wired
-(`enter_jit` installs the arena base in x21, the sandbox clamp reads it).
+**Next executable stage:** L7's worker half (sealed arena descriptor, W^X,
+speculation control, watchdog). L5's ABI decision is answered and its entry path
+is wired (`enter_jit_in` installs the arena base in x21, the sandbox clamp reads
+it), L6 gives each module its own region, and L7's guards half is in: every
+arena is mapped `guard | arena | guard` with `PROT_NONE` edges.
 **Repositories in scope:** `australVM` (this tree), `../unfer` (probability
 kernel + grants), `../termux-app` (Android host shell).
 
@@ -411,12 +413,20 @@ Done:
 - Fuel and the manifest decision are unchanged: `auth.rs` stays the principal
   for `uk_*`/`uz_*`/`rs_*`, and the LFI gate cannot grant what it denies.
 Remaining:
-- What per-module regions do not give: address-space isolation. Two modules
-  now have disjoint mappings and each clamp bounds its own region, but the
-  regions live in one address space, so a module that *computed* a neighbour's
-  address and passed its own clamp would still reach it — the check is one-
-  sided, not a page-table boundary. `PROT_NONE` guards between regions (L7's
-  isolated worker) are what turn disjointness into unreadability.
+- What per-module regions plus guards still do not give: address-space
+  isolation. Each arena is mapped `guard | arena | guard` created `PROT_NONE`
+  and opened with `PROT_READ|PROT_WRITE` only in the middle
+  (`cps::install_arena`, `cps::arena_guards`), so a store one byte outside the
+  region faults and the region's own bounds are unreadable — but the regions
+  themselves share one address space and one page table, so a module that
+  *computed* a neighbour's arena base and stayed inside its own clamp would
+  still reach it. A separate address space is L7's isolated process; the guards
+  are the in-process part of that boundary, not a substitute for it.
+- `tests/arena.rs` measures both halves: `the_arena_is_flanked_by_prot_none_guards`
+  reads the pages' flags back from `/proc/self/maps` (`---p` outside, `rw-p`
+  inside, and the last arena byte still usable), and
+  `a_store_outside_the_arena_faults` re-execs itself and requires SIGSEGV for a
+  store to either side.
 - `[limits] arena_bytes` is enforced at the clamp, which bounds each access;
   the mapping is exactly that size, so the budget is also the region.
 - The wall-clock watchdog (SIGKILL of the isolated worker) as the backstop for
@@ -435,6 +445,19 @@ Reuse `OpenShellSandboxService`'s pattern (isolated UID, SELinux
 - a watchdog thread that kills a worker which outlives its wall-clock budget.
 - Tests live in `../termux-app/scripts/` (shell-level, no Android device in CI
   here); the Java service unit is `OpenShellSandboxService`-shaped.
+
+Done (guards half, in this tree): `cps::install_arena` maps
+`guard | arena | guard` — the whole span `PROT_NONE`, the middle opened
+`PROT_READ|PROT_WRITE` — so the arena's first outside byte on either side is an
+unreadable page. `cps::arena_guards` names the two pages, and
+`tests/arena.rs` proves the flags from `/proc/self/maps` and the SIGSEGV from a
+child process; `scripts/verify-invariants` pins both. This closes the L6 hole
+"a computed neighbour address is still readable *within the region's edges*"
+for overruns, not for a module that stays inside its own clamp.
+Remaining: the worker half — sealed FD handoff, the W^X transition for any
+loaded text, `PR_SET_SPECULATION_CTRL`, affinity, the watchdog, and the
+`../termux-app` service/test wiring. `../termux-app/openshell-android/` is an
+untracked work-in-progress tree, so nothing here was written into it.
 
 ### L8 — End-to-end acceptance
 A module that (a) computes a real workload, (b) attempts a forbidden symbol

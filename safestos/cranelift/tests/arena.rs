@@ -101,6 +101,87 @@ fn each_module_gets_its_own_region() {
     assert!(cps::arena_contains(b, from_b), "a refused switch changes nothing");
 }
 
+/// L7: the region's own bounds are unreadable. The mapping is
+/// `guard | arena | guard`, so the first address outside the arena on either
+/// side is a `PROT_NONE` page rather than whatever mapping the kernel placed
+/// next to it.
+#[test]
+fn the_arena_is_flanked_by_prot_none_guards() {
+    let _guard = serial();
+    let base = cps::install_arena(4096).expect("reserve an arena");
+    let (before, after) = cps::arena_guards(base).expect("an installed arena has guards");
+    assert_eq!(after - base, 4096, "the arena is its own page here");
+
+    let maps = std::fs::read_to_string("/proc/self/maps").expect("/proc/self/maps");
+    let perms = |addr: u64| -> String {
+        maps.lines()
+            .find_map(|line| {
+                let (range, rest) = line.split_once(' ')?;
+                let (start, end) = range.split_once('-')?;
+                let start = u64::from_str_radix(start, 16).ok()?;
+                let end = u64::from_str_radix(end, 16).ok()?;
+                (start <= addr && addr < end)
+                    .then(|| rest.split_whitespace().next().unwrap_or("").to_string())
+            })
+            .unwrap_or_else(|| panic!("no mapping covers {addr:#x}"))
+    };
+    assert_eq!(perms(before), "---p", "the page before the arena is a guard");
+    assert_eq!(perms(after), "---p", "the page after the arena is a guard");
+    assert_eq!(perms(base), "rw-p", "the arena itself is writable");
+
+    // The guard starts exactly one byte past the end: the last arena address is
+    // still usable, so the guards bound the region rather than shrink it.
+    unsafe { ((base + 4095) as *mut u8).write_volatile(0x5a) };
+    assert_eq!(cps::arena_size(), Some(4096));
+}
+
+/// A store outside the arena faults instead of reaching whatever the kernel
+/// mapped next — the page-table half of what the clamp bounds in software.
+/// SIGSEGV is uncatchable from inside the test process, so each side re-execs
+/// the binary as a child and checks the signal.
+#[test]
+fn a_store_outside_the_arena_faults() {
+    for side in ["before", "after"] {
+        let out = std::process::Command::new(std::env::current_exe().expect("test binary path"))
+            .args([
+                "--exact",
+                "guard_fault_child",
+                "--nocapture",
+                "--ignored",
+                "--test-threads=1",
+            ])
+            .env("AVM_GUARD_SIDE", side)
+            .output()
+            .expect("re-exec the test binary");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success(),
+            "a store {side} the arena must not return normally (stderr: {stderr})"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::ExitStatusExt;
+            assert_eq!(
+                out.status.signal(),
+                Some(11),
+                "a store {side} the arena must fault (SIGSEGV), not exit {:?}: {stderr}",
+                out.status
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore]
+fn guard_fault_child() {
+    let base = cps::install_arena(4096).expect("reserve");
+    let (before, after) = cps::arena_guards(base).expect("an installed arena has guards");
+    let side = std::env::var("AVM_GUARD_SIDE").expect("AVM_GUARD_SIDE");
+    let addr = if side == "before" { before } else { after };
+    unsafe { (addr as *mut u8).write_volatile(0x5a) };
+    panic!("a store at {addr:#x} ({side} the arena) returned instead of faulting");
+}
+
 /// A full arena stops the process with a visible reason. It replaces "null
 /// pointer the lowering stores through" because the CPS has no null check
 /// after `__record_new`, and a half-written record is worse than a stop.

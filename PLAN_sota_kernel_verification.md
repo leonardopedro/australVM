@@ -357,23 +357,24 @@ verify-invariants: 157 passed, 8 explained gap(s), 0 failed
   [gap]  W3: slot_layout has no approved statements (run scripts/mm0-comparator approve slot_layout, then commit mm0/approved/)
   [gap]  W3: store_projection has no approved statements (run scripts/mm0-comparator approve store_projection, then commit mm0/approved/)
   [gap]  W3: store_projection_toy has no approved statements (run scripts/mm0-comparator approve store_projection_toy, then commit mm0/approved/)
-w3-pending: isa(193 stmt) slot_layout(23 stmt) store_projection(11 stmt) store_projection_toy(70 stmt)
+  [gap]  W3: liquid_split has no approved statements (run scripts/mm0-comparator approve liquid_split, then commit mm0/approved/)
+w3-pending: isa(193 stmt) liquid_split(91 stmt) slot_layout(23 stmt) store_projection(11 stmt) store_projection_toy(70 stmt)
 w3-approved: flux1d_certificate(100 stmt) gap_certificate(107 stmt) layout_certificate(69 stmt) linearity_certificate(67 stmt) linearity_certificate_spans(71 stmt) quasi_rh_7_8(3 stmt) quasi_rh_certificate(99 stmt) service_isolation_certificate(44 stmt)
-  [pass] W3: the plan's §W3 stmts column matches what each artifact holds (4 row(s), 0 approved)
-  [pass] W3: every pending §W3 row's artifact re-derives into a staging (4 row(s))
+  [pass] W3: the plan's §W3 stmts column matches what each artifact holds (5 row(s), 0 approved)
+  [pass] W3: every pending §W3 row's artifact re-derives into a staging (5 row(s))
   [pass] W3: an approved §W3 row passes when the approved copy holds what it says
   [pass] W3: a §W3 row that disagrees with mm0/approved/ is refused
-  [pass] W3: the plan's §W3 digest column matches the file it describes (4 row(s), 0 approved)
+  [pass] W3: the plan's §W3 digest column matches the file it describes (5 row(s), 0 approved)
   [pass] W3: one altered statement makes the comparator refuse the approved copy
   [pass] W3: a quoted statements-sha256 that does not hash the statements is refused
-  [pass] W3: every §W3 emitter cell names a real command (4 row(s))
+  [pass] W3: every §W3 emitter cell names a real command (5 row(s))
   [pass] W3: every approved §W3 row's emitter still produces its approved copy (0 row(s))
   [pass] W3: an approved §W3 row whose emitter left the registry is refused
   [pass] W3: the recorded probe evidence still names live gate lines (21 row(s))
-  [pass] W3: every §W3 state cell says whether the row is approved or still waiting on the owner (4 row(s))
+  [pass] W3: every §W3 state cell says whether the row is approved or still waiting on the owner (5 row(s))
   [pass] W3: stage-approvals answers an unknown artifact name with exit 64
-  [pass] W3: stage-approvals' artifact list is the §W3 table's rows (4 name(s))
-  [pass] W3: stage-approvals stages exactly §W3's 4 pending row(s) (exit 0)
+  [pass] W3: stage-approvals' artifact list is the §W3 table's rows (5 name(s))
+  [pass] W3: stage-approvals stages exactly §W3's 5 pending row(s) (exit 0)
   [pass] W3: stage-approvals stops staging an artifact once its approved copy exists
   [pass] W3: stage-approvals refuses a named artifact that is already approved
   [pass] W3: stage-approvals refuses an artifact that equals its approved copy
@@ -1221,12 +1222,12 @@ the artifact, so `mm0-c` checks them too.
 
   **Which checks have no measured failure.** Every check in the gate was counted
   against the evidence, and the counter is `scripts/check-census` — the numbers
-  below are its output on this tree, not a hand count. Of 341 `check` statements,
-  199 distinct texts remain once a trailing count parenthetical (`($n name(s))`,
+  below are its output on this tree, not a hand count. Of 342 `check` statements,
+  200 distinct texts remain once a trailing count parenthetical (`($n name(s))`,
   `($_w3_rows row(s), …)`, `(9 structural / 0 grounded)`) is dropped: it reports a
-  number, not a different claim. 25 of those 199 have a measured perturbed-tree
+  number, not a different claim. 25 of those 200 have a measured perturbed-tree
   run (`probes.tsv`, one whole-gate run each), and `scripts/check-census` reports
-  50 distinct texts with neither: `scripts/check-census -v` names them and they
+  51 distinct texts with neither: `scripts/check-census -v` names them and they
   are the CI, GPU, distributed-trace and LFI checks added by later plans, which
   this table has not absorbed. The count is quoted rather than rounded to zero
   because a check this table does not name is exactly what the census exists to

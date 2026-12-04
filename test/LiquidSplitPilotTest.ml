@@ -103,6 +103,63 @@ let contains ~(needle : string) (hay : string) : bool =
   in
   n = 0 || at 0
 
+let width4 =
+  "function element_width(): Int64 is\n        return 4;\n    end;"
+
+(* L11d.2: the split lane, end to end through the compiler. `AUSTRAL_LIQUID_SPLIT_DUMP`
+   names where the `.mlw` goes; `~verify` additionally asks the prover, with
+   `WHY3_CLI` pointed at a path that cannot exist so the "missing engine"
+   verdict is deterministic on every host. *)
+let compile_lane ?(verify = false) ?(why3_cli : string option = None)
+    ~(name : string) (source : string) : int * string * string * string =
+  let dir = workdir () in
+  (try Unix.mkdir dir 0o755 with _ -> ());
+  let vcs = Filename.concat dir (name ^ "-vcs") in
+  (try Unix.mkdir vcs 0o755 with _ -> ());
+  let ev = Filename.concat dir (name ^ ".evidence") in
+  (try Sys.remove ev with _ -> ());
+  let src = Filename.concat dir (name ^ ".aum") in
+  let err = Filename.concat dir (name ^ ".err") in
+  write_file src source;
+  let cli =
+    match why3_cli with
+    | Some p -> p
+    | None -> Filename.concat dir "no-such-why3"
+  in
+  let verify_env =
+    if verify then
+      Printf.sprintf "AUSTRAL_LIQUID_SPLIT_VERIFY=%s WHY3_CLI=%s "
+        (Filename.quote vcs) (Filename.quote cli)
+    else ""
+  in
+  let cmd =
+    Printf.sprintf
+      "AUSTRAL_LIQUID_SPLIT_DUMP=%s AUSTRAL_LIQUID_EVIDENCE=%s %s%s compile \
+       %s --target-type=tc 2>%s"
+      (Filename.quote vcs) (Filename.quote ev) verify_env
+      (Filename.quote (compiler ()))
+      (Filename.quote src) (Filename.quote err)
+  in
+  let rc = Sys.command cmd in
+  let stderr = try read_file err with _ -> "" in
+  let evidence = try read_file ev with _ -> "" in
+  let mlw =
+    match
+      Sys.readdir vcs |> Array.to_list
+      |> List.filter (fun f -> Filename.check_suffix f ".mlw")
+    with
+    | f :: _ -> ( try read_file (Filename.concat vcs f) with _ -> "" )
+    | [] -> ""
+  in
+  (rc, stderr, evidence, mlw)
+
+let prover_available () : bool =
+  Sys.command
+    "why3 --version >/dev/null 2>&1 && grep -q alt-ergo \"$HOME/.why3.conf\" >/dev/null 2>&1" = 0
+
+let line_with ~(needle : string) (text : string) : string option =
+  String.split_on_char '\n' text |> List.find_opt (contains ~needle)
+
 let expects_ok name source =
   name >:: fun _ ->
   let rc, err = compile ~name source in
@@ -521,7 +578,125 @@ let suite =
                 "element ranges: left [10,13) len=3, right [13,18) len=5";
                 "conservation: 3 + 5 = 8 [checked]";
                 "disjoint: 13 <= 13 [checked]";
-                "byte ranges: left [80,104) len=24, right [104,144) len=40" ])
+                "byte ranges: left [80,104) len=24, right [104,144) len=40" ]);
+    (* L11d.2: the Why3 lane's VCs come from the held-out law and from the spans
+       the analyser read. The guard is in the premise, which is what makes the
+       natural-subtraction goal true; a lane that dropped it would state a
+       false theorem. *)
+    "emits the split VCs with the guard in the premise"
+      >:: (fun _ ->
+            let rc, err, _, mlw =
+              compile_lane ~name:"vc_law"
+                (widened ~module_name:"PlanVC" ~width:width8 ~rbase:"w.base"
+                   ~ret:"Both(left => l, right => r)" ~k:3)
+            in
+            assert_bool
+              (Printf.sprintf "the module should compile, but exited %d:\n%s" rc
+                 err)
+              (rc = 0);
+            assert_bool
+              (Printf.sprintf
+                 "the law's binder is not Why3 syntax:\n%s" mlw)
+              (contains ~needle:"forall off n k width: int." mlw);
+            assert_bool
+              (Printf.sprintf "the VCs repeat a binder name:\n%s" mlw)
+              (not (contains ~needle:"w_len w_len" mlw));
+            assert_bool
+              (Printf.sprintf
+                 "the guard is not in split_right_len_nonneg's premise:\n%s" mlw)
+              (contains
+                 ~needle:"(0 <= k /\\ k <= n) -> 0 <= n - k" mlw);
+            List.iter
+              (fun needle ->
+                assert_bool
+                  (Printf.sprintf "the VCs do not contain %S:\n%s" needle mlw)
+                  (contains ~needle mlw))
+              [ "goal split_conservation";
+                "goal split_right_within";
+                "goal split_bytes";
+                "goal split_module_contiguous";
+                "goal split_module_conservation";
+                "goal split_module_right_len_nonneg";
+                "goal split_module_bytes" ]);
+    (* A missing engine is a structured gap, never a pass. `WHY3_CLI` points at
+       a path that cannot exist, so the verdict is the same on a host that has
+       why3 installed. *)
+    "reports a missing prover as a gap, not a proof"
+      >:: (fun _ ->
+            let rc, err, ev, _ =
+              compile_lane ~verify:true ~name:"vc_gap"
+                (widened ~module_name:"PlanGap" ~width:width8 ~rbase:"w.base"
+                   ~ret:"Both(left => l, right => r)" ~k:3)
+            in
+            assert_bool
+              (Printf.sprintf "the module should compile, but exited %d:\n%s" rc
+                 err)
+              (rc = 0);
+            assert_bool
+              (Printf.sprintf "the evidence does not record the lane's gap:\n%s"
+                 ev)
+              (contains ~needle:"lane: why3 [gap]" ev));
+    (* The positive half, measured only where the engine exists. A host without
+       why3 must not turn this into a pass: it prints a visible gap instead. *)
+    "proves all split VCs when the engine is available"
+      >:: (fun _ ->
+            if not (prover_available ()) then
+              print_endline
+                "[gap] split VCs: why3/alt-ergo not configured on this host"
+            else
+              let rc, err, ev, _ =
+                compile_lane ~verify:true ~why3_cli:(Some "why3")
+                  ~name:"vc_valid"
+                  (widened ~module_name:"PlanValid" ~width:width8
+                     ~rbase:"w.base" ~ret:"Both(left => l, right => r)" ~k:3)
+              in
+              assert_bool
+                (Printf.sprintf "the module should compile, but exited %d:\n%s"
+                   rc err)
+                (rc = 0);
+              assert_bool
+                (Printf.sprintf
+                   "the engine did not discharge every split VC:\n%s" ev)
+                (contains ~needle:"lane: why3 valid (8 goal(s))" ev));
+    (* The card's sharing criterion: two launch plans (different module name,
+       record binding and element width) instantiate the same law's VCs. The
+       law goals must be byte-identical; the binding goal carries the width, so
+       it must differ — otherwise the second module would be proving the first
+       one's binding. *)
+    "two launch plans share the law's VCs"
+      >:: (fun _ ->
+            let compile_one name width =
+              let rc, err, _, mlw =
+                compile_lane ~name
+                  (widened ~module_name:name ~width ~rbase:"w.base"
+                     ~ret:"Both(left => l, right => r)" ~k:3)
+              in
+              assert_bool
+                (Printf.sprintf "%s should compile, but exited %d:\n%s" name rc
+                   err)
+                (rc = 0);
+              mlw
+            in
+            let eight = compile_one "PlanEight" width8 in
+            let four = compile_one "PlanFour" width4 in
+            List.iter
+              (fun goal ->
+                let a = line_with ~needle:goal eight
+                and b = line_with ~needle:goal four in
+                assert_bool
+                  (Printf.sprintf
+                     "the law goal %S is not identical across the two plans:\n\
+                      eight: %s\nfour:  %s" goal
+                     (Option.value ~default:"<absent>" a)
+                     (Option.value ~default:"<absent>" b))
+                  (a <> None && a = b))
+              [ "goal split_conservation";
+                "goal split_right_len_nonneg";
+                "goal split_right_within" ];
+            assert_bool
+              "the binding goal did not carry the module's width"
+              (line_with ~needle:"goal split_module_bytes" eight
+               <> line_with ~needle:"goal split_module_bytes" four))
   ]
 
 let () = run_test_tt_main suite
