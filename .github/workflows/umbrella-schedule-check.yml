@@ -10,27 +10,40 @@
 #   * exit 2 when the API cannot be asked, so a refused request is a gap in
 #     this check, not a claim that the lane is fine.
 #
-# The daily 08:00 UTC cron is four hours after the lane's Monday 04:00, so the
-# check is not racing the run it checks. Pushes run it too: a red scheduled
-# run is then flagged by the next push instead of up to a day later. The job is
-# under two minutes (checkout and one API request; measured 9 s, 10 s and 71 s),
-# so unlike the weekly lane it does not need docs-only `paths` exclusions.
+# There are two weekly lanes since the cost split (the Miri/ASan lane in
+# `umbrella-weekly.yml` and the fuzz job in `umbrella-fuzz.yml`), so both
+# schedules are checked; one cron per file is the only way each job's
+# trigger names what it reads, and an unchecked second cron is exactly the
+# silence this check exists to catch.
+#
+# The daily 08:00 UTC cron is four hours after the lanes' Monday 04:00, so the
+# check is not racing the runs it checks. A `master` push runs it too: a red
+# scheduled run is then flagged by the next push instead of up to a day later
+# (a PR branch's push is excluded, because the schedule it checks is the
+# default branch's and its answer is branch-independent). The job is under two
+# minutes (checkout and two API requests; measured 9 s, 10 s and 71 s for one
+# request), so unlike the weekly lanes it does not need docs-only `paths`
+# exclusions.
 #
 # `workflow_run` is the third trigger: it runs the check as soon as a lane run
 # *completes*, so a red scheduled run is flagged minutes after it ends rather
 # than at the next push or 08:00. That event fires for every lane run, and only
 # a scheduled run's completion is the flag's trigger, so the job skips the
-# lane's push and pull-request completions instead of re-checking.
+# lanes' push and pull-request completions instead of re-checking.
 name: Umbrella schedule check
 
 on:
   schedule:
-    - cron: "0 8 * * *" # daily 08:00 UTC, four hours after the lane
+    - cron: "0 8 * * *" # daily 08:00 UTC, four hours after the lanes
   workflow_run:
-    workflows: ["Umbrella weekly deep checks"]
+    workflows: ["Umbrella weekly deep checks", "Umbrella fuzz smoke"]
     types: [completed]
   workflow_dispatch:
+  # `master` only: the answer is branch-independent, and a same-repo PR commit
+  # used to run this on the PR branch where nothing it checks can change.
   push:
+    branches:
+      - master
 
 permissions:
   contents: read
@@ -55,14 +68,21 @@ jobs:
       # which is what the runs and commits endpoints need. Without a token the
       # script still answers (60 unauthenticated requests an hour), so the job
       # would exhaust the limit only if it ran far more often than this.
-      # The step log needs admin rights, so the verdict is also published as an
+      # The step log needs admin rights, so each verdict is also published as an
       # annotation, which the check-run API serves read-only (the same reason
       # the lane's fuzz fix publishes saved inputs as `::error`).
-      - name: check the scheduled umbrella run
+      - name: check both scheduled umbrella lanes
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          verdict=$(python3 scripts/check-umbrella-schedule --pending-ok) && status=0 || status=$?
-          echo "$verdict"
-          echo "::notice title=umbrella schedule::${verdict//$'\n'/ }"
+          status=0
+          for workflow in \
+            .github/workflows/umbrella-weekly.yml \
+            .github/workflows/umbrella-fuzz.yml
+          do
+            verdict=$(python3 scripts/check-umbrella-schedule \
+              --workflow "$workflow" --pending-ok) || status=$?
+            echo "$workflow: $verdict"
+            echo "::notice title=umbrella schedule ($workflow)::${verdict//$'\n'/ }"
+          done
           exit "$status"

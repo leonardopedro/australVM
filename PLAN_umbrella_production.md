@@ -1275,7 +1275,7 @@ worker binary/IPC framing, invocation state, crash/timeout fixtures.
 **Files:** **new** parser/descriptor/CPS/IPC fuzz targets, regression corpus,
 `scripts/test-umbrella` `robustness`/`nightly` lanes, **new** coverage-guided
 `fuzz/` targets for the Cargo stream, descriptor, frame, project JSON and CLI
-boundaries, and `.github/workflows/umbrella-weekly.yml`.
+boundaries, and `.github/workflows/umbrella-{weekly,fuzz}.yml`.
 
 - **Done (step 1, 2026-11-29):** the worker IPC frame decoder, under a
   fixed-seed corpus. `umbrella/tests/fuzz_frames.rs` drives `worker::decode`

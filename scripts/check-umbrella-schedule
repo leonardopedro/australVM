@@ -1,22 +1,25 @@
 #!/usr/bin/env python3
-"""check-umbrella-schedule — flag a scheduled weekly run that never fired or is red.
+"""check-umbrella-schedule — flag a scheduled weekly lane that never fired or is red.
 
-`umbrella-weekly.yml` is the lane that proves the fuzz corpora and the nightly
-lane keep working as the tree moves, and it is triggered by a Monday cron. A lane
-whose `schedule` trigger silently stops firing looks exactly like a lane that
-keeps passing: there is no failed run to notice. This check asks the one question
-that tells them apart — is there a scheduled run, and did it pass?
+The two weekly lanes (`umbrella-weekly.yml`'s Miri/ASan job and
+`umbrella-fuzz.yml`'s fuzz job) prove the nightly toolchain and the fuzz corpora
+keep working as the tree moves, and each is triggered by its own Monday cron. A
+lane whose `schedule` trigger silently stops firing looks exactly like a lane
+that keeps passing: there is no failed run to notice. This check asks the one
+question that tells them apart — is there a scheduled run, and did it pass? It
+checks one workflow at a time, so the daily job runs it once per lane.
 
     scripts/check-umbrella-schedule                     # origin's repository
     scripts/check-umbrella-schedule --repo OWNER/NAME
+    scripts/check-umbrella-schedule --workflow .github/workflows/umbrella-fuzz.yml
     scripts/check-umbrella-schedule --json saved.json    # offline replay
     scripts/check-umbrella-schedule --pending-ok          # a running run is not a failure
     scripts/check-umbrella-schedule --selftest
 
-`.github/workflows/umbrella-schedule-check.yml` runs it daily (08:00 UTC,
-four hours after the lane's cron) and on every push with `--pending-ok`, so a
-red or missing scheduled run fails a job within a day instead of waiting to be
-noticed.
+`.github/workflows/umbrella-schedule-check.yml` runs it for both lanes daily
+(08:00 UTC, four hours after their cron) and on every push with `--pending-ok`,
+so a red or missing scheduled run fails a job within a day instead of waiting
+to be noticed.
 
 Verdicts:
     0  the newest scheduled run completed successfully, or the schedule is not

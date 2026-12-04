@@ -2903,14 +2903,10 @@ one joins its group (`cancel-in-progress` is about a run already in flight);
 sharing with `push` could let a push drop the scheduled run while it waits
 for a runner, and that run is the weekly evidence.
 
-Costs deliberately left: `nightly-lane` and `fuzz` each install nightly
-(~15 s), `cargo-fuzz` compiles from source once per run, and the two jobs
-share one path set, so a `fuzz/**`-only change still runs the `nightly-lane`
-(2m56s last, 5m16s first) and a `scripts/test-umbrella` change still runs the ~15m
-`fuzz` job (separating those needs a changed-files action or two
-workflows). Their `timeout-minutes` (90 and 60 against 5m16 and 14m45
-measured) are failure bounds, so lowering them would cap a hang, not the
-typical cost.
+Costs deliberately left: the two lanes still install nightly (~15 s) and
+the fuzz job compiles `cargo-fuzz` from source once per run. Their
+`timeout-minutes` (90 and 60 against 3m06 and 14m17 measured) are failure
+bounds, so lowering them would cap a hang, not the typical cost.
 
 The cache option is measured and rejected for the compiled targets:
 `fuzz/target` is **14 GB** here (**9.5 GB** of it the release directory),
@@ -2925,13 +2921,23 @@ uses `arctic`, yet a probe on a synthetic crate shows `cargo metadata` fails
 on an absent optional path dependency (`no matching package named 'gone'
 found`), because Cargo resolves the manifest before any feature selects it —
 so `../dynamic-arctic` is still required and the comment in the job is right.
-The remaining >10% lever is the path split: a `fuzz/**`-only change still
-runs the 2m56s `nightly-lane` and a `scripts/test-umbrella` change still
-runs the 15m39s `fuzz` job, so two workflows would save one of those per
-change — but that moves the weekly evidence out of `umbrella-weekly.yml`, and
-`scripts/check-umbrella-schedule` would then have to ask about two
-workflows, which is a decision rather than a cleanup (and every edit to the
-lane costs a lane run to verify: the trigger change above was one).
+The remaining >10% lever was the path split, and it was taken on
+2026-12-04: the lane and the fuzz job are now two workflows
+(`umbrella-weekly.yml` and `umbrella-fuzz.yml`), each with a `paths` list
+that names only what its job reads. A `scripts/test-umbrella` change now runs
+only the Miri/ASan lane, and a `fuzz/**` change only the fuzz job; an
+`umbrella/src/*.rs` change still runs both, as before. Measured on the change
+that landed it — run `47254767321`, whose only lane-relevant file was the
+harness: `Miri and AddressSanitizer lane` 02:51:14Z→02:54:20Z (**3m06s**,
+8 steps) `success` and `coverage-guided fuzz targets`
+02:51:14Z→03:05:31Z (**14m17s**, 18 steps) `success`, so the old shared
+path set really did run the fuzz job for a file it never reads. Both files
+keep the Monday `0 4 * * 1` cron, so the weekly evidence is unchanged —
+two scheduled runs instead of one run with two jobs, the same two jobs.
+`umbrella-schedule-check.yml` now checks each lane with
+`scripts/check-umbrella-schedule --workflow <file>` and listens to both
+workflow names in `workflow_run`, so neither cron can stop firing unnoticed
+(the older single-workflow check could only watch one).
 
 The push that landed the trigger change (`969d7bf2`) ran the
 lane once, on `master` (run `47244462538`, 01:33:22Z→01:49:04Z, **15m42s**):
@@ -2940,13 +2946,15 @@ and `Miri and AddressSanitizer lane` 01:33:24Z→01:36:20Z (**2m56s**, 8
 steps), both `success` with no failed, cancelled or skipped step, so the
 branch filter and the concurrency block parse and leave the lane intact.
 
-One cost is still in the `umbrella-schedule-check.yml` lane itself: its `push:`
-has no branch filter, so a same-repo PR commit runs it on the PR branch, where
-it checks the same default-branch schedule a `master` run would (its answer is
-branch-independent). Restricting it to `master` would halve those runs; left
-for a review of that lane.
+One cost was still in the `umbrella-schedule-check.yml` lane itself: its
+`push:` had no branch filter, so a same-repo PR commit ran it on the PR branch,
+where it checks the same default-branch schedule a `master` run would (its
+answer is branch-independent). It now names `master` only, and since the split
+it checks both workflow files in one job (two API requests, still under a
+minute).
 
-The workflow has **31 runs so far and all of them are `push` runs**, including
+The workflow has **32 runs so far and all of them are `push` runs** (the split
+is the newest, run `47254767321`), including
 the parse failure above and the trigger change's run `47244462538`; **no
 `schedule` event has fired yet** (`?event=schedule` → `total_count` 0,
 re-checked 2026-12-04 02:15 UTC). The Monday 2026-12-07

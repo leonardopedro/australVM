@@ -1,0 +1,170 @@
+# The libFuzzer targets under `fuzz/` build the umbrella parsers and run each
+# one for a bounded window. This job used to live in
+# `.github/workflows/umbrella-weekly.yml` with the Miri/ASan lane; one workflow
+# gave the two jobs one shared `paths` list, so a `scripts/test-umbrella`
+# change (a harness this job never reads) still ran this ~15-minute job.
+# Measured on the change that separated them (run `47254767321`, a
+# harness-only push): the Miri/ASan lane finished in 3m06s while this job was
+# still running. Its `paths` now name only what the targets read, and the
+# Monday cron keeps the weekly evidence.
+#
+# Each target has a bounded 60 s window. A crash exits non-zero and leaves the
+# input in `fuzz/artifacts/<target>/`; this is a smoke run, not a coverage
+# claim. The window was 120 s while a docs-only push under `fuzz/` (which
+# cannot change what the job executes) still bought a run; with those pushes
+# excluded every run is a real code change, and half the window still runs the
+# committed corpus and hundreds of thousands of inputs per target.
+name: Umbrella fuzz smoke
+
+on:
+  schedule:
+    - cron: "0 4 * * 1" # Mondays 04:00 UTC
+  workflow_dispatch:
+  # `master` only, like `.github/workflows/build-and-test.yml`: a same-repo PR
+  # commit fires `push` *and* `pull_request`, so without this filter one commit
+  # runs the job twice. `pull_request` below is what checks a PR branch.
+  push:
+    branches:
+      - master
+    paths:
+      - ".github/workflows/umbrella-fuzz.yml"
+      - "fuzz/**"
+      - "umbrella/Cargo.toml"
+      - "umbrella/Cargo.lock"
+      - "umbrella/src/cargo.rs"
+      - "umbrella/src/cli.rs"
+      - "umbrella/src/interface.rs"
+      - "umbrella/src/project.rs"
+      - "safestos/adapter-rt/**"
+      - "safestos/cranelift/src/netstd_mod.rs"
+      - "safestos/cranelift/src/capstd_mod.rs"
+      - "umbrella/src/cache.rs"
+      - "umbrella/src/trust.rs"
+      - "umbrella/src/policy.rs"
+      # Markdown under `fuzz/` records measurements; editing it cannot change
+      # what the job executes, and a docs-only push used to buy a 26-minute
+      # rebuild for nothing. Negated `paths` patterns are the supported form:
+      # GitHub rejects `paths` together with `paths-ignore` on one event.
+      - "!fuzz/*.md"
+      - "!fuzz/**/*.md"
+  pull_request:
+    paths:
+      - ".github/workflows/umbrella-fuzz.yml"
+      - "fuzz/**"
+      - "umbrella/Cargo.toml"
+      - "umbrella/Cargo.lock"
+      - "umbrella/src/cargo.rs"
+      - "umbrella/src/cli.rs"
+      - "umbrella/src/interface.rs"
+      - "umbrella/src/project.rs"
+      - "safestos/adapter-rt/**"
+      - "safestos/cranelift/src/netstd_mod.rs"
+      - "safestos/cranelift/src/capstd_mod.rs"
+      - "umbrella/src/cache.rs"
+      - "umbrella/src/trust.rs"
+      - "umbrella/src/policy.rs"
+      - "!fuzz/*.md"
+      - "!fuzz/**/*.md"
+
+# The same trade as `.github/workflows/umbrella-weekly.yml`: a superseded PR
+# run is cancelled, a `master` push queues instead so the weekly evidence
+# completes, and the event name is in the group so a push cannot drop the
+# pending scheduled run.
+concurrency:
+  group: umbrella-fuzz-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  fuzz:
+    name: coverage-guided fuzz targets
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # actions/checkout@v4
+
+      # umbrella takes the bridge unconditionally (the `full-bridge` feature
+      # only gates the kernel), so the bridge's sibling checkouts are needed
+      # even for the fuzz crate's `default-features = false` build.
+      - name: checkout unfer and dynamic-arctic as siblings
+        run: |
+          git clone --depth 1 --branch main https://github.com/leonardopedro/unfer.git ../unfer
+          git clone --depth 1 --branch main https://github.com/leonardopedro/dynamic-arctic.git ../dynamic-arctic
+
+      - name: install nightly
+        run: |
+          rustup toolchain install nightly --profile minimal
+          cargo +nightly --version
+
+      # cargo-fuzz supplies the sancov/libFuzzer link flags; it is not
+      # vendored, so the runner installs it once.
+      - name: install cargo-fuzz
+        run: cargo +nightly install cargo-fuzz --locked
+
+      # Each target is bounded so the weekly job has a predictable cost; at
+      # 60 s the ten targets are ten minutes, not twenty. The committed seed
+      # corpus is used automatically; a crash exits non-zero.
+      # Run from the repository root: cargo-fuzz looks for `fuzz/Cargo.toml`
+      # under a cargo project, and the root is where this standalone fuzz
+      # crate sits (the repository root is not itself a cargo package, so
+      # `--fuzz-dir` names the crate explicitly).
+      #
+      # One step per target: the job's step list then names the target that
+      # failed, which the job log cannot be relied on to show here.
+      - name: fuzz cargo_stream for one minute
+        run: cargo +nightly fuzz run cargo_stream --fuzz-dir fuzz -- -max_total_time=60 -print_final_stats=1
+
+      - name: fuzz descriptor for one minute
+        run: cargo +nightly fuzz run descriptor --fuzz-dir fuzz -- -max_total_time=60 -print_final_stats=1
+
+      - name: fuzz frames for one minute
+        run: cargo +nightly fuzz run frames --fuzz-dir fuzz -- -max_total_time=60 -print_final_stats=1
+
+      - name: fuzz project_json for one minute
+        run: cargo +nightly fuzz run project_json --fuzz-dir fuzz -- -max_total_time=60 -print_final_stats=1
+
+      - name: fuzz cli for one minute
+        run: cargo +nightly fuzz run cli --fuzz-dir fuzz -- -max_total_time=60 -print_final_stats=1
+
+      - name: fuzz capabilities for one minute
+        run: cargo +nightly fuzz run capabilities --fuzz-dir fuzz -- -max_total_time=60 -print_final_stats=1
+
+      - name: fuzz net_policy for one minute
+        run: cargo +nightly fuzz run net_policy --fuzz-dir fuzz -- -max_total_time=60 -print_final_stats=1
+
+      - name: fuzz cache_key for one minute
+        run: cargo +nightly fuzz run cache_key --fuzz-dir fuzz -- -max_total_time=60 -print_final_stats=1
+
+      - name: fuzz preflight for one minute
+        run: cargo +nightly fuzz run preflight --fuzz-dir fuzz -- -max_total_time=60 -print_final_stats=1
+
+      - name: fuzz trust_record for one minute
+        run: cargo +nightly fuzz run trust_record --fuzz-dir fuzz -- -max_total_time=60 -print_final_stats=1
+
+      # Step logs need admin rights, so a failed fuzz step publishes the input
+      # it saved as an `::error` annotation, which the check-run API serves
+      # read-only: `printf %s '<base64>' | base64 -d > crash-<target>` then
+      # `cargo +nightly fuzz run <target> --fuzz-dir fuzz crash-<target>`.
+      - name: publish saved crash inputs
+        if: always()
+        shell: bash
+        run: |
+          shopt -s nullglob
+          for target in fuzz/artifacts/*/*; do
+            [ -f "$target" ] || continue
+            echo "::error title=fuzz ${target##*/}::$(base64 -w0 "$target")"
+          done
+
+      # The same inputs as a downloadable artifact, for anyone with the rights
+      # to read the step log that is red.
+      - name: upload crash artifacts
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # actions/upload-artifact@v4
+        with:
+          name: umbrella-fuzz-artifacts
+          path: fuzz/artifacts/
+          if-no-files-found: ignore

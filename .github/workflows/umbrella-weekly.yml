@@ -1,38 +1,37 @@
-# U24's toolchain runs are nightly-only and slow, so they are checked weekly
-# (and on changes to the machinery they exercise) rather than on every pull
-# request. Two jobs:
+# U24's toolchain run is nightly-only and slow, so it is checked weekly (and
+# on changes to the machinery it exercises) rather than on every pull request.
 #
-#   * `nightly-lane` runs the pinned Miri/ASan cases in `scripts/test-umbrella`
-#     with `--strict`, so an absent nightly/miri is a red job instead of a
-#     silent gap. The lane uses `--offline`, hence the prefetch step.
-#   * `fuzz` builds the libFuzzer targets under `fuzz/` and gives each one a
-#     bounded 60 s window. A crash exits non-zero and leaves the input in
-#     `fuzz/artifacts/<target>/`; this is a smoke run, not a coverage claim.
-#     The window was 120 s while a docs-only push under `fuzz/` (which cannot
-#     change what the lane executes) still bought a run; now that those pushes
-#     are excluded, every run is a real code change, and half the window still
-#     runs the committed corpus and hundreds of thousands of inputs per target.
+# This lane and `.github/workflows/umbrella-fuzz.yml` used to be two jobs of
+# one workflow, which meant one shared `paths` list: a `scripts/test-umbrella`
+# change (the harness this job runs) also bought the ~15-minute fuzz job that
+# never reads it, and a `fuzz/**` change bought this ~3-minute lane. Measured
+# on the change that separated them (run `47254767321`, a harness-only push):
+# this lane ran 02:51:14Z→02:54:20Z (3m06s) while the fuzz job was still
+# running after 15 minutes. Each workflow now names only what its job reads,
+# and both keep the Monday cron, so the weekly evidence is unchanged.
+#
+# The lane runs the pinned Miri/ASan cases in `scripts/test-umbrella` with
+# `--strict`, so an absent nightly/miri is a red job instead of a silent gap.
+# The lane uses `--offline`, hence the prefetch step.
 name: Umbrella weekly deep checks
 
 on:
   schedule:
     - cron: "0 4 * * 1" # Mondays 04:00 UTC
   workflow_dispatch:
-  # A change to the lane, the targets or the parsers they fuzz should be
+  # A change to the lane, its harness or the code its suites run should be
   # checked where it lands. The weekly run is what watches for drift in the
-  # toolchain and the parsers between such changes.
+  # nightly toolchain between such changes.
   #
   # `master` only, like `.github/workflows/build-and-test.yml`: a same-repo PR
   # commit fires `push` *and* `pull_request`, so without this filter one commit
-  # run the lane twice (~20 minutes, the nightly-lane 5m16s plus the fuzz job's
-  # ~15 minutes). `pull_request` below is what checks a PR branch.
+  # run the lane twice. `pull_request` below is what checks a PR branch.
   push:
     branches:
       - master
     paths:
       - ".github/workflows/umbrella-weekly.yml"
       - "scripts/test-umbrella"
-      - "fuzz/**"
       - "umbrella/Cargo.toml"
       - "umbrella/Cargo.lock"
       - "umbrella/src/cargo.rs"
@@ -47,17 +46,10 @@ on:
       - "umbrella/src/cache.rs"
       - "umbrella/src/trust.rs"
       - "umbrella/src/policy.rs"
-      # Markdown under `fuzz/` records measurements; editing it cannot change
-      # what the lane executes, and a docs-only push used to buy a 26-minute
-      # rebuild for nothing. Negated `paths` patterns are the supported form:
-      # GitHub rejects `paths` together with `paths-ignore` on one event.
-      - "!fuzz/*.md"
-      - "!fuzz/**/*.md"
   pull_request:
     paths:
       - ".github/workflows/umbrella-weekly.yml"
       - "scripts/test-umbrella"
-      - "fuzz/**"
       - "umbrella/Cargo.toml"
       - "umbrella/Cargo.lock"
       - "umbrella/src/cargo.rs"
@@ -72,8 +64,6 @@ on:
       - "umbrella/src/cache.rs"
       - "umbrella/src/trust.rs"
       - "umbrella/src/policy.rs"
-      - "!fuzz/*.md"
-      - "!fuzz/**/*.md"
 
 # The same trade as `.github/workflows/build-and-test.yml` and
 # `.github/workflows/pkg-chain.yml`: one run per tree, and a PR's newest commit
@@ -132,94 +122,3 @@ jobs:
 
       - name: run the nightly lane
         run: python3 scripts/test-umbrella --lane nightly --strict --json
-
-  fuzz:
-    name: coverage-guided fuzz targets
-    runs-on: ubuntu-latest
-    timeout-minutes: 60
-
-    steps:
-      - name: checkout
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # actions/checkout@v4
-
-      # umbrella takes the bridge unconditionally (the `full-bridge` feature
-      # only gates the kernel), so the bridge's sibling checkouts are needed
-      # even for the fuzz crate's `default-features = false` build.
-      - name: checkout unfer and dynamic-arctic as siblings
-        run: |
-          git clone --depth 1 --branch main https://github.com/leonardopedro/unfer.git ../unfer
-          git clone --depth 1 --branch main https://github.com/leonardopedro/dynamic-arctic.git ../dynamic-arctic
-
-      - name: install nightly
-        run: |
-          rustup toolchain install nightly --profile minimal
-          cargo +nightly --version
-
-      # cargo-fuzz supplies the sancov/libFuzzer link flags; it is not
-      # vendored, so the runner installs it once.
-      - name: install cargo-fuzz
-        run: cargo +nightly install cargo-fuzz --locked
-
-      # Each target is bounded so the weekly job has a predictable cost; at
-      # 60 s the ten targets are ten minutes, not twenty. The committed seed
-      # corpus is used automatically; a crash exits non-zero.
-      # Run from the repository root: cargo-fuzz looks for `fuzz/Cargo.toml`
-      # under a cargo project, and the root is where this standalone fuzz
-      # crate sits (the repository root is not itself a cargo package, so
-      # `--fuzz-dir` names the crate explicitly).
-      #
-      # One step per target: the job's step list then names the target that
-      # failed, which the job log cannot be relied on to show here.
-      - name: fuzz cargo_stream for one minute
-        run: cargo +nightly fuzz run cargo_stream --fuzz-dir fuzz -- -max_total_time=60 -print_final_stats=1
-
-      - name: fuzz descriptor for one minute
-        run: cargo +nightly fuzz run descriptor --fuzz-dir fuzz -- -max_total_time=60 -print_final_stats=1
-
-      - name: fuzz frames for one minute
-        run: cargo +nightly fuzz run frames --fuzz-dir fuzz -- -max_total_time=60 -print_final_stats=1
-
-      - name: fuzz project_json for one minute
-        run: cargo +nightly fuzz run project_json --fuzz-dir fuzz -- -max_total_time=60 -print_final_stats=1
-
-      - name: fuzz cli for one minute
-        run: cargo +nightly fuzz run cli --fuzz-dir fuzz -- -max_total_time=60 -print_final_stats=1
-
-      - name: fuzz capabilities for one minute
-        run: cargo +nightly fuzz run capabilities --fuzz-dir fuzz -- -max_total_time=60 -print_final_stats=1
-
-      - name: fuzz net_policy for one minute
-        run: cargo +nightly fuzz run net_policy --fuzz-dir fuzz -- -max_total_time=60 -print_final_stats=1
-
-      - name: fuzz cache_key for one minute
-        run: cargo +nightly fuzz run cache_key --fuzz-dir fuzz -- -max_total_time=60 -print_final_stats=1
-
-      - name: fuzz preflight for one minute
-        run: cargo +nightly fuzz run preflight --fuzz-dir fuzz -- -max_total_time=60 -print_final_stats=1
-
-      - name: fuzz trust_record for one minute
-        run: cargo +nightly fuzz run trust_record --fuzz-dir fuzz -- -max_total_time=60 -print_final_stats=1
-
-      # Step logs need admin rights, so a failed fuzz step publishes the input
-      # it saved as an `::error` annotation, which the check-run API serves
-      # read-only: `printf %s '<base64>' | base64 -d > crash-<target>` then
-      # `cargo +nightly fuzz run <target> --fuzz-dir fuzz crash-<target>`.
-      - name: publish saved crash inputs
-        if: always()
-        shell: bash
-        run: |
-          shopt -s nullglob
-          for target in fuzz/artifacts/*/*; do
-            [ -f "$target" ] || continue
-            echo "::error title=fuzz ${target##*/}::$(base64 -w0 "$target")"
-          done
-
-      # The same inputs as a downloadable artifact, for anyone with the rights
-      # to read the step log that is red.
-      - name: upload crash artifacts
-        if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # actions/upload-artifact@v4
-        with:
-          name: umbrella-fuzz-artifacts
-          path: fuzz/artifacts/
-          if-no-files-found: ignore
