@@ -2921,6 +2921,16 @@ workflow was edited too recently for a run`, exit **0** (the workflow file is
 newer than eight days), while the saved failure response still reads `red: run 7
 (failure, cafebabe0000, …) did not succeed`, exit **1**.
 
+The enforcing job is green (run `47237975510`, head `5756b202`, job
+`144721861333` 00:41:17Z→00:41:26Z, **9 s**), and the step log needs admin
+rights, so the step also publishes its verdict as an `::notice title=umbrella
+schedule::` annotation — the public check-runs API reads it back:
+`check-umbrella-schedule: not due yet: the workflow was edited too recently for
+a run …`, which is the step actually having run, not a job that ran nothing.
+(The jobs API reports `steps: []` for it, so the annotation is the evidence;
+the same step's `::warning` about `actions/checkout@v4`'s Node 20 being forced
+to Node 24 is the pin every workflow here shares.)
+
 ## U24 — full `build` lane verification (2026-12-01)
 
 | Case | Status | Identity | Command / evidence | Oracle | Limits |
