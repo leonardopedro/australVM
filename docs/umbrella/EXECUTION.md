@@ -2908,14 +2908,22 @@ the fuzz job compiles `cargo-fuzz` from source once per run. Their
 `timeout-minutes` (90 and 60 against 3m06 and 14m17 measured) are failure
 bounds, so lowering them would cap a hang, not the typical cost.
 
-The cache option is measured and rejected for the compiled targets:
-`fuzz/target` is **14 GB** here (**9.5 GB** of it the release directory),
-against GitHub's default **10 GB** per-repository cache limit (raising it is
-billed since 2025-11-20), so that cache would evict other entries or bill
-for storage, and the 4m45s first-window compile is what it would save. The
-nightly toolchain (**585 MB**) and `cargo-fuzz`'s **2.5 MB** binary are small
-enough to cache, but together they save about a minute of the 15m39s job and
-`actions/cache` would be a new action. The sibling checkouts are
+The cache option was re-measured on 2026-12-04 and taken for the compiled
+targets. The **14 GB** figure above is this host's `fuzz/target`, which also
+holds a `release` directory (**9.5 GB**) and an older triple build; a clean
+build of just the ten targets — `CARGO_TARGET_DIR=/tmp/fuzz-ci-target cargo
++nightly fuzz build --fuzz-dir fuzz`, the shape CI produces — is **2.1 GB** and
+took **12m50s** on this 2-core host, under GitHub's **10 GB** per-repository
+limit. In CI that compile is the first fuzz window minus its minute:
+357 s - 60 s ≈ **297 s** of the 16m03 job, so a hit replaces about **28%** of
+the job with a restore. The job now restores `fuzz/target` with
+`actions/cache`, keyed on the nightly version (`cargo +nightly --version`,
+because a toolchain move invalidates every fingerprint and a key that ignored
+it would go stale rather than save) and both lockfiles, and prints
+`fuzz/target`'s size as a notice so a build that outgrows the limit is seen.
+The hit itself is not yet measured: the first run is a miss that saves the
+entry. The nightly toolchain (**585 MB**, 10 s) and `cargo-fuzz`'s **2.5 MB**
+binary (21 s) stay uncached — 2% of the job. The sibling checkouts are
 load-bearing rather than redundant: the fuzz graph enables no feature that
 uses `arctic`, yet a probe on a synthetic crate shows `cargo metadata` fails
 on an absent optional path dependency (`no matching package named 'gone'
