@@ -133,4 +133,14 @@ jobs:
       # with the default features. Kept as a step rather than a case so the
       # lane's pinned counts stay the sanitizer lane's counts.
       - name: umbrella doctor (end to end)
-        run: cargo +nightly test --locked --offline --manifest-path umbrella/Cargo.toml --test doctor
+        run: |
+          # `pipefail` is load-bearing: without it `tee`'s 0 would report a
+          # failing test as a green step. The census turns the failure into
+          # `::error` annotations, because a step's log needs admin rights to
+          # read (`scripts/ci-logs` documents the same limit).
+          set -o pipefail
+          log="$RUNNER_TEMP/umbrella-doctor.log"
+          status=0
+          cargo +nightly test --locked --offline --manifest-path umbrella/Cargo.toml \
+            --test doctor 2>&1 | tee "$log" || status=$?
+          python3 scripts/avm-test-census --status "$status" "$log"
