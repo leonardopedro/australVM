@@ -909,7 +909,12 @@ shell, so the `nix-shell -p python3 --run …` wrapper is part of each command:
   instead of reported as gaps. (It ran in `nix-pkg` until 2026-12-04; that job
   keeps unfer at the pair-digest pin `26c292c2`, which predates
   `prob_kernel::buildgate`, so its `make bridge` failed with `error[E0432]` in
-  `safestos/cranelift/src/hardware_gate.rs`.) The standalone `verify-invariants` job was upgraded to the
+  `safestos/cranelift/src/hardware_gate.rs`. That job no longer builds a bridge
+  at all: the pair gates (`examples/nix-pkg/run.sh` plus its three controls)
+  moved with it, because they compile each pair with `austral`/`cps2cell` —
+  `dnx-verify` is built there from a second, pinned sibling checkout under
+  `$RUNNER_TEMP`, so the verifier stays at the digest pin while the compiler is
+  this job's `main`.) The standalone `verify-invariants` job was upgraded to the
   same shape: it installs nix and Rust, runs `make bridge`, and then runs the
   gate without staging a root `.so` — the gate, `scripts/cps-corpus` and
   `scripts/check-adapter-descriptors` resolve the bridge at the repo root when

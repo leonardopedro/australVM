@@ -209,8 +209,10 @@ new check does, and its line is in both logs.
 These transcripts are produced locally, but the same counts are what CI's
 `verify-invariants` job re-derives, so the two can be read side by side — with
 one trap. GitHub cancels a run's still-running jobs when a new push supersedes
-it, and `nix-pkg` is by far the longest job in `Build and Test` (it builds the
-bridge, then runs the OCaml suite under `make test`). Measured 2026-11-23: on
+it, and `nix-pkg` was then by far the longest job in `Build and Test` (it built
+the bridge, then ran the OCaml suite under `make test`; since 2026-12-04 both
+are `build-and-test-linux`'s and `nix-pkg` only publishes the pair digests).
+Measured 2026-11-23: on
 three consecutive commits it read `cancelled` in the `OCaml suite (build,
 typecheck, tests)` step, each time within a minute of a new upstream commit,
 while `avm-pkg`, `verify-invariants` and `build-and-test-linux` in the same run
