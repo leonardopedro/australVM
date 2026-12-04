@@ -2938,7 +2938,11 @@ fuzz build` **8 s**, the first window **109 s** (the 60 s run plus ~49 s of
 cargo revalidating the restored tree), the other nine 62–65 s, and the
 post-job save step **0 s** (a hit is not re-saved). Against the 17m17s miss
 that is **5m12s (30%)** off the job; the compile is ~317 s of the first window
-(426 s − 109 s), of which the restore costs 8 s. The nightly toolchain
+(426 s − 109 s), of which the restore costs 8 s. The cache restores the
+*dependency* build, not edits: a push that changes `umbrella/src/cli.rs` (run
+`47388319628`, 2026-12-04) restores in 1 s but still rebuilds that crate and
+the ten targets, so its first window is **417 s** — which is why the `paths`
+split matters more than the cache for edits. The nightly toolchain
 (**585 MB**, 10 s) and `cargo-fuzz`'s **2.5 MB**
 binary (21 s) stay uncached — 2% of the job. The sibling checkouts are
 load-bearing rather than redundant: the fuzz graph enables no feature that
@@ -3223,9 +3227,9 @@ annotation is exit code 1, and the step log needs admin rights). The same lane
 passes **5/5** locally on the current tree (`identity 6b969129ca60`: Miri
 adapter-rt 39, Miri `fuzz_frames` 3, ASan adapter-rt 39, ASan umbrella lib
 162 (the pin is 168 after `doctor`), ASan `worker_ipc` 19), so this is not the lock: the workflow installs the
-day's latest nightly while this host has 2026-11-27. Which case the runner
-failed is not readable from here, so the lane's next run is the one that names
-it. The push touches `fuzz/**` and
+day's latest nightly while this host has 2026-11-27. The next push-triggered
+run (`47388319256`, head `5fe892b4a`, the `doctor` change) is **green**, so the
+`21d105ec2` red was transient (runner nightly), not the tree. The push touches `fuzz/**` and
 `umbrella/Cargo.lock`, so it ran the fuzz workflow (run `47349728030`, green,
 17m17s) and Build and Test on `master`. Because the cache key hashes both
 lockfiles, that run was a **miss** (restore 0 s) that saved the new key (5 s);
