@@ -137,6 +137,17 @@ fn active_arena() -> Option<&'static Arena> {
     Some(unsafe { &*ptr })
 }
 
+/// The host page size. Guard pages have to be page-aligned whatever the host
+/// uses (4 KiB, 16 KiB and 64 KiB are all real), so nothing here assumes 4096.
+fn page_size() -> usize {
+    let size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    if size > 0 {
+        size as usize
+    } else {
+        4096
+    }
+}
+
 /// Reserve `bytes` as a new module arena and make it the region the checked
 /// lowering clamps against.
 ///
@@ -144,28 +155,49 @@ fn active_arena() -> Option<&'static Arena> {
 /// lowering reads the base and limit at emission time. Each call reserves its
 /// own mapping: two hosted modules do not share a heap, and a module asking for
 /// more never silently receives another module's smaller region.
+///
+/// The mapping is `guard | arena | guard` with both guards `PROT_NONE`, so the
+/// region's own bounds are unreadable and unwritable (L7): a module that runs a
+/// store past its clamp — or computes a neighbour's address — faults at the
+/// page boundary instead of reaching the next mapping. The guards cost one page
+/// each and are never committed.
 pub fn install_arena(bytes: usize) -> Result<u64, String> {
     if bytes == 0 {
         return Err("arena size must be positive".to_string());
     }
-    let len = bytes.next_multiple_of(4096);
+    let page = page_size();
+    let len = bytes.next_multiple_of(page);
+    let span = len
+        .checked_add(2 * page)
+        .ok_or_else(|| format!("LFI-6001: {bytes}-byte arena does not fit an address space"))?;
+    // One mapping so the guards cannot be stolen by an intervening allocation,
     // NORESERVE because most modules never touch most of their arena; the pages
     // are committed on first store, so an 8 MiB budget costs nothing up front.
-    let base = unsafe {
+    let map = unsafe {
         libc::mmap(
             std::ptr::null_mut(),
-            len,
-            libc::PROT_READ | libc::PROT_WRITE,
+            span,
+            libc::PROT_NONE,
             libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE,
             -1,
             0,
         )
     };
-    if base == libc::MAP_FAILED {
+    if map == libc::MAP_FAILED {
         return Err(format!(
-            "LFI-6001: cannot reserve a {len}-byte arena: {}",
+            "LFI-6001: cannot reserve a {span}-byte arena: {}",
             std::io::Error::last_os_error()
         ));
+    }
+    // Only the middle becomes the arena; the guards keep the PROT_NONE the whole
+    // mapping was created with.
+    let base = map as usize + page;
+    if unsafe { libc::mprotect(base as *mut libc::c_void, len, libc::PROT_READ | libc::PROT_WRITE) }
+        != 0
+    {
+        let error = std::io::Error::last_os_error();
+        unsafe { libc::munmap(map, span) };
+        return Err(format!("LFI-6001: cannot make the arena writable: {error}"));
     }
     let arena: &'static Arena = Box::leak(Box::new(Arena {
         base: base as u64,
@@ -177,6 +209,18 @@ pub fn install_arena(bytes: usize) -> Result<u64, String> {
     ACTIVE.store(arena as *const Arena as *mut Arena, std::sync::atomic::Ordering::Release);
     set_sandbox_region(base, len as u64);
     Ok(base)
+}
+
+/// The `PROT_NONE` pages flanking the arena at `base`, as
+/// `(page_before, page_after)`: each is one page, and each covers exactly the
+/// first address outside the arena on that side. `None` when no arena has that
+/// base.
+pub fn arena_guards(base: u64) -> Option<(u64, u64)> {
+    let page = page_size() as u64;
+    arenas()
+        .iter()
+        .find(|arena| arena.base == base)
+        .map(|arena| (arena.base - page, arena.base + arena.len as u64))
 }
 
 /// Make `base` the arena `au_alloc` hands memory from. Returns `false` (and

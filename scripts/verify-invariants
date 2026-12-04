@@ -4030,6 +4030,20 @@ check "LFI: every hosted module runs against its own arena (L6)" \
         && grep -q 'pub fn set_active_arena(base: u64) -> bool' '$repo_root/safestos/cranelift/src/cps.rs' \
         && grep -q 'fn each_module_gets_its_own_region' '$repo_root/safestos/cranelift/tests/arena.rs'"
 
+# L7 (guards half): disjoint regions are not yet unreadable — a module that
+# computed a neighbour's base could still read it. Each arena is therefore
+# mapped as `guard | arena | guard`, created PROT_NONE and opened in the middle
+# only, so the first address outside the region faults instead of landing in
+# whatever mapping the kernel put next. The behavioural half is the test: it
+# reads the guard pages' flags back from /proc/self/maps and re-execs itself to
+# require SIGSEGV on a store to either side.
+check "LFI: each arena is bounded by PROT_NONE guard pages (L7)" \
+    bash -c "awk '/pub fn install_arena/,/^}/' '$repo_root/safestos/cranelift/src/cps.rs' | grep -q 'libc::PROT_NONE' \
+        && awk '/pub fn install_arena/,/^}/' '$repo_root/safestos/cranelift/src/cps.rs' | grep -q 'libc::mprotect' \
+        && grep -q 'pub fn arena_guards(base: u64)' '$repo_root/safestos/cranelift/src/cps.rs' \
+        && grep -q 'fn the_arena_is_flanked_by_prot_none_guards' '$repo_root/safestos/cranelift/tests/arena.rs' \
+        && grep -q 'fn a_store_outside_the_arena_faults' '$repo_root/safestos/cranelift/tests/arena.rs'"
+
 # --- Liquid Cycle B: the production wiring for the extracted pass ---
 #
 # LiquidSubsetTest registers the pass itself, because Vm_plugin.boot does not run
