@@ -13,8 +13,8 @@
 # The daily 08:00 UTC cron is four hours after the lane's Monday 04:00, so the
 # check is not racing the run it checks. Pushes run it too: a red scheduled
 # run is then flagged by the next push instead of up to a day later. The job is
-# ~30 s (checkout and one API request), so unlike the weekly lane it does not
-# need docs-only `paths` exclusions.
+# under two minutes (checkout and one API request; measured 9 s and 71 s), so
+# unlike the weekly lane it does not need docs-only `paths` exclusions.
 name: Umbrella schedule check
 
 on:

@@ -2929,7 +2929,9 @@ schedule::` annotation — the public check-runs API reads it back:
 a run …`, which is the step actually having run, not a job that ran nothing.
 (The jobs API reports `steps: []` for it, so the annotation is the evidence;
 the same step's `::warning` about `actions/checkout@v4`'s Node 20 being forced
-to Node 24 is the pin every workflow here shares.)
+to Node 24 is the pin every workflow here shares.) A docs-only push then ran
+it again (run `47239198833`, 00:52:38Z→00:53:49Z, **71 s**) with the same
+`not due yet` notice, so the check is a push-time cost of ~1 minute.
 
 ## U24 — full `build` lane verification (2026-12-01)
 
