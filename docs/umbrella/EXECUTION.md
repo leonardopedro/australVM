@@ -2987,10 +2987,18 @@ re-checked 2026-12-04 02:15 UTC). The Monday 2026-12-07
 scheduled run can be observed or recorded until Monday. The trigger is verified
 against GitHub's own syntax: `"0 4 * * 1"` is minute 0, hour 4, any day of
 month, any month, day-of-week 1, and GitHub's example (`1-5` is Monday through
-Friday) fixes 1 as Monday. None of the four workflows has a `timezone:` key,
-and the `schedule` event defaults to UTC, so "Mondays 04:00 UTC" is what GitHub
-runs (`pkg-chain` 07:00, `w9-isa-model` 06:00 and the daily check 08:00 are UTC
-the same way). GitHub reads the trigger only from the file on the **default
+Friday) fixes 1 as Monday (POSIX five fields, the 5-minute floor and no
+`@weekly`/`L`/`#`/seconds field, which GitHub's reference lists as
+unsupported). None of the **five** workflows with a schedule has a `timezone:`
+key (re-counted 2026-12-04 after the split: `umbrella-weekly` 04:00,
+`umbrella-fuzz` 04:00, `w9-isa-model` 06:00, `pkg-chain` 07:00 and the daily
+`umbrella-schedule-check` 08:00), and the `schedule` event defaults to UTC, so
+"Mondays 04:00 UTC" is what GitHub runs. GitHub added an optional IANA
+`timezone:` next to `cron` in March 2026; it is deliberately unused here
+because UTC has no DST transition (a local-time schedule in a DST zone can skip
+an hour, and GitHub's own example moves a 02:30 schedule to 03:00), and every
+margin in the check (the four hours, `--since-days` 8) is stated in UTC.
+GitHub reads the trigger only from the file on the **default
 branch** and runs scheduled workflows only there, so the file's
 2026-11-30T14:46:03Z landing (`cd9ab76f`, a Monday whose 04:00 UTC had already
 passed) makes the first possible scheduled run 2026-12-07 04:00 UTC; the
@@ -2999,11 +3007,22 @@ workflow's first run ever was a `push` run, `46456682893`,
 2026-11-30T15:59:41Z (`updated_at` 2026-12-03T12:34:22Z). Checked on
 2026-12-03 09:22 UTC, when the newest run was `47063864209`
 (08:08:25Z): still no scheduled run, so there is no result to record yet.
+Re-verified on 2026-12-04 (about 04:10 UTC), after the split: both lanes are
+`active` with `?event=schedule` → `total_count` 0, and their workflow objects'
+`created_at` are the clock the check uses — `umbrella-weekly`
+2026-11-30T15:59:41Z (due 2026-12-08T15:59:41Z) and `umbrella-fuzz`
+2026-12-04T03:18:55Z (due 2026-12-12T03:18:55Z) — so the first Monday run on
+2026-12-07 04:00 UTC arrives before either is due and cannot be flagged
+`missing`. The daily check's own next fire is 2026-12-04T08:00Z; with both
+lanes younger than `--since-days` 8 and no scheduled run, it reports "not due
+yet" and exits 0.
+
 Three documented failures are not about the cron expression and belong to the
 same reading: GitHub delays scheduled runs under load — the start of every hour
-is the busiest minute, which is the minute all four crons pick — and may drop
+is the busiest minute, which is the minute all five crons pick — and may drop
 queued jobs; a public repository's schedule is auto-disabled after 60 days with
-no repository activity, and a commit that changes the cron reactivates it. So a
+no repository activity, and a commit that changes the cron reactivates it (a
+cron edit is the documented re-enable, a push alone is not). So a
 `missing` verdict can mean a dropped or disabled run, not a wrong cron; the
 check flags that the run did not happen, and `--since-days` 8 is the 7-day
 period plus a day, so a dropped run is caught after about a week.
