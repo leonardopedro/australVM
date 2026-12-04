@@ -77,7 +77,7 @@ let make_module_body (name: module_name) (imports: concrete_import_list list) (p
   in
   let kind = kind_from_pragmas pragmas
   in
-  ConcreteModuleBody (name, kind, docstring, imports, defs)
+  ConcreteModuleBody (name, kind, docstring, imports, defs, pragmas)
 
 let concrete_decl_name = function
   | ConcreteConstantDecl (_, n, _, _) -> Some n
@@ -106,7 +106,7 @@ let get_concrete_decl (ConcreteModuleInterface (_, _, _, decls)) name =
   in
   List.find_opt pred decls
 
-let get_concrete_def (ConcreteModuleBody (_, _, _, _, defs)) name =
+let get_concrete_def (ConcreteModuleBody (_, _, _, _, defs, _)) name =
   let pred def =
     match def_name def with
     | (Some name') ->
@@ -125,7 +125,7 @@ let has_instance_decl (ConcreteModuleInterface (_, _, _, decls)) (name: identifi
   in
   List.exists pred decls
 
-let get_instance_def (ConcreteModuleBody (_, _, _, _, defs)) (name: identifier) (typarams: concrete_type_param list) (ty: typespec): concrete_instance option =
+let get_instance_def (ConcreteModuleBody (_, _, _, _, defs, _)) (name: identifier) (typarams: concrete_type_param list) (ty: typespec): concrete_instance option =
   let filter = function
     | ConcreteInstanceDef ci -> Some ci
     | _ -> None
@@ -271,6 +271,26 @@ let make_pragma name args =
                LiquidPragma (liquid_kind, "")
             | _ ->
                raise_err ()
+          and liquid_with_profile () =
+            (* UL1: the module's hardware lane, declared where it is true of
+               the module rather than in the environment of whoever runs the
+               compiler. One positional argument, a bare lane name
+               (`Liquid_Profile(Sirk)`) or the same name quoted. The
+               vocabulary is checked by the gate — the one place that knows
+               what a lane means — so a misspelling is an `E6001` at the
+               build rather than a parse error here. *)
+            let raise_err () =
+              Errors.pragma_argument_error
+                ~pragma_name:s
+                ~argument:(Some "Lane")
+            in
+            match args with
+            | ConcretePositionalArgs [ CVariable (_, lane) ] ->
+               LiquidPragma (liquid_kind, ident_string lane)
+            | ConcretePositionalArgs [ CStringConstant (_, lane) ] ->
+               LiquidPragma (liquid_kind, lane)
+            | _ ->
+               raise_err ()
           and liquid_with_index () =
             let raise_err () =
               Errors.pragma_argument_error
@@ -293,6 +313,8 @@ let make_pragma name args =
               liquid_with_index ()
            | "Measure" | "Fold" | "Descent" ->
               liquid_marker ()
+           | "Profile" ->
+              liquid_with_profile ()
            | _ ->
               Errors.unknown_pragma s)
 
@@ -301,7 +323,7 @@ let mod_int_name (inter: concrete_module_interface): module_name =
   name
 
 let mod_body_name (body: concrete_module_body): module_name =
-  let (ConcreteModuleBody (name, _, _, _, _)) = body in
+  let (ConcreteModuleBody (name, _, _, _, _, _)) = body in
   name
 
 let rec typespec_string (ts: typespec): string =

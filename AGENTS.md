@@ -117,8 +117,16 @@ in-process via native `uk_*` symbols registered in the JIT.
   writes `<module>.cnf`/`<module>.lrat` (`AUSTRAL_HW_CERT_DIR`, default a
   per-process directory under `$TMPDIR` — a shared `<module>.cnf` is a suite of
   parallel compilers truncating each other's proof).
-  **Lanes and seams.** `AUSTRAL_HW_LANE` declares the lowering lane (`emit` by
-  default; also `standalone`, `sirk`, `pcnl`), and the walk reports the step
+  **The lane is the module's own (UL1).** `pragma Liquid_Profile(<lane>)` before
+  `module body` declares the lowering lane (`emit` by default; also
+  `standalone`, `sirk`, `pcnl`) — the module-level pragmas are kept on the
+  concrete module body and arrive as `prepared_module.prepared_pragmas`, so the
+  declaration travels with the module instead of with the shell that builds it.
+  `AUSTRAL_HW_LANE` stays the fallback for an unannotated tree, and the
+  module's own declaration wins when both are present. A module that names two
+  different lanes is refused (`E6001`), and `test/hw_lane_pragma/` drives the
+  real compiler for the declared/undeclared/precedence/conflict cases.
+  The walk reports the step
   numbers of the loops it lowered as steps. The hops of that lane's path are
   **not** restated in OCaml: `hardware_gate.rs` appends
   `prob_kernel::buildgate::lane_seams`, which comes from

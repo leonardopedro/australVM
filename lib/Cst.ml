@@ -15,7 +15,12 @@ type concrete_module_interface =
   ConcreteModuleInterface of module_name * docstring * concrete_import_list list * concrete_decl list
 
 and concrete_module_body =
-  ConcreteModuleBody of module_name * module_kind * docstring * concrete_import_list list * concrete_def list
+  (* The module-level pragmas are kept, not just read for the module kind:
+     UL1's `pragma Liquid_Profile(<lane>)` is a declaration *about this
+     module* — its hardware lane — and the build gate reads it by name. A
+     module-level pragma that were dropped here could only be restated in the
+     environment, which is exactly what this replaces. *)
+  ConcreteModuleBody of module_name * module_kind * docstring * concrete_import_list list * concrete_def list * pragma list
 
 and concrete_import_list =
   ConcreteImportList of module_name * concrete_import list

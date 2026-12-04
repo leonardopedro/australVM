@@ -36,6 +36,11 @@ type prepared_module = {
   prepared_name : module_name;
   prepared_typed : Stages.Tast.typed_module;
   prepared_mono : Stages.Mtast.mono_module;
+  (** The module-level pragmas the body declared — UL1's
+      [pragma Liquid_Profile(<lane>)] among them. Kept because no later stage
+      has a slot for a declaration that is true of the module rather than of a
+      definition inside it. *)
+  prepared_pragmas : Common.pragma list;
 }
 
 (** Run the shared checked-frontend stages once. [after_typing] runs between
