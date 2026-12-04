@@ -264,7 +264,9 @@ pub extern "C" fn au_calloc(elem_size: i64, count: i64) -> *mut u8 {
         _ => return std::ptr::null_mut(),
     };
     match crate::cps::arena_alloc(total as usize) {
-        crate::cps::ArenaAlloc::NotInstalled => unsafe { libc::calloc(1, total as usize) as *mut u8 },
+        crate::cps::ArenaAlloc::NotInstalled => unsafe {
+            libc::calloc(1, total as usize) as *mut u8
+        },
         crate::cps::ArenaAlloc::Ok(ptr) => {
             // Arena pages are zeroed only on first touch, and a slot reused after
             // a free would hand back stale bytes: `calloc`'s contract is grown
@@ -599,6 +601,14 @@ pub fn pinned_reg_entry_base() -> i64 {
 ///
 /// Without `AVM_LFI_PINNED_REG=1` this is the ordinary dispatch, untouched, so
 /// the pinned CPS/obj digests do not move.
+///
+/// # Safety
+///
+/// `ptr` must be the entry of a finalized cell from this process's JIT
+/// (`compile_cps_to_clif` keeps those alive by leaking the module), and `args`
+/// must match that entry's declared parameter list. Calling through a pointer
+/// from a module that has been dropped, or with the wrong arity, is undefined
+/// behaviour: the callee reads registers the caller never set.
 pub unsafe fn enter_jit(ptr: usize, args: &[i64]) -> i64 {
     unsafe { enter_jit_in(pinned_reg_entry_base() as u64, ptr, args) }
 }
@@ -610,6 +620,15 @@ pub unsafe fn enter_jit(ptr: usize, args: &[i64]) -> i64 {
 /// the unpinned immediate, which was compiled from the same base) is this
 /// module's region, and `au_alloc` allocates from it because it is made active
 /// here. A `base` of 0 means "no arena" and leaves the active one alone.
+///
+/// # Safety
+///
+/// All of [`enter_jit`]'s obligations hold for `ptr` and `args`. In addition,
+/// a non-zero `base` must be a region this process reserved through
+/// [`crate::cps::install_arena`], of the size the compiled cell was built for,
+/// and it must stay mapped and exclusively this cell's for the whole call —
+/// every allocation the cell makes comes out of it, and a region that is
+/// freed or shared underneath the callee is undefined behaviour.
 pub unsafe fn enter_jit_in(base: u64, ptr: usize, args: &[i64]) -> i64 {
     if base != 0 {
         crate::cps::set_active_arena(base);
@@ -733,9 +752,11 @@ pub fn apply_isa_hardening<T>(
     bti_applies: bool,
 ) -> Result<(), String> {
     if pinned_reg_requested() && !bti_applies {
-        return Err("AVM_LFI_PINNED_REG=1 is only defined for AArch64; refusing to \
+        return Err(
+            "AVM_LFI_PINNED_REG=1 is only defined for AArch64; refusing to \
                     reserve x21 on a non-AArch64 target"
-            .to_string());
+                .to_string(),
+        );
     }
     if !(bti_applies && bti_requested()) {
         return Ok(());
@@ -758,12 +779,8 @@ pub fn apply_isa_hardening<T>(
 pub fn hardened_flags() -> Result<cranelift_codegen::settings::Flags, String> {
     let mut builder = cranelift_codegen::settings::builder();
     if pinned_reg_requested() {
-        cranelift_codegen::settings::Configurable::set(
-            &mut builder,
-            "enable_pinned_reg",
-            "true",
-        )
-        .map_err(|e| {
+        cranelift_codegen::settings::Configurable::set(&mut builder, "enable_pinned_reg", "true")
+            .map_err(|e| {
             format!(
                 "AVM_LFI_PINNED_REG=1 is set but this Cranelift build cannot reserve \
                  the pinned register ({e:?}); refuse rather than promise it"
@@ -2985,7 +3002,7 @@ mod pinned_reg_tests {
     /// Compile a CLIF function that reads the pinned register, with the
     /// setting either on or off.
     fn compile_reading_pinned_reg(enable: bool) -> Result<(), String> {
-        let mut target_builder =
+        let target_builder =
             cranelift_native::builder().map_err(|e| format!("native builder: {e}"))?;
         let mut flags = cranelift_codegen::settings::builder();
         if enable {

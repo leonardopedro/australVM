@@ -125,7 +125,9 @@ static ACTIVE: std::sync::atomic::AtomicPtr<Arena> =
     std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
 
 fn arenas() -> std::sync::MutexGuard<'static, Vec<&'static Arena>> {
-    ARENAS.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    ARENAS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 fn active_arena() -> Option<&'static Arena> {
@@ -192,8 +194,13 @@ pub fn install_arena(bytes: usize) -> Result<u64, String> {
     // Only the middle becomes the arena; the guards keep the PROT_NONE the whole
     // mapping was created with.
     let base = map as usize + page;
-    if unsafe { libc::mprotect(base as *mut libc::c_void, len, libc::PROT_READ | libc::PROT_WRITE) }
-        != 0
+    if unsafe {
+        libc::mprotect(
+            base as *mut libc::c_void,
+            len,
+            libc::PROT_READ | libc::PROT_WRITE,
+        )
+    } != 0
     {
         let error = std::io::Error::last_os_error();
         unsafe { libc::munmap(map, span) };
@@ -206,7 +213,10 @@ pub fn install_arena(bytes: usize) -> Result<u64, String> {
     }));
     let base = arena.base;
     arenas().push(arena);
-    ACTIVE.store(arena as *const Arena as *mut Arena, std::sync::atomic::Ordering::Release);
+    ACTIVE.store(
+        arena as *const Arena as *mut Arena,
+        std::sync::atomic::Ordering::Release,
+    );
     set_sandbox_region(base, len as u64);
     Ok(base)
 }
@@ -232,7 +242,10 @@ pub fn set_active_arena(base: u64) -> bool {
     let found = arenas().iter().copied().find(|a| a.base == base);
     match found {
         Some(arena) => {
-            ACTIVE.store(arena as *const Arena as *mut Arena, std::sync::atomic::Ordering::Release);
+            ACTIVE.store(
+                arena as *const Arena as *mut Arena,
+                std::sync::atomic::Ordering::Release,
+            );
             true
         }
         None => false,
@@ -264,12 +277,10 @@ pub fn arena_alloc(size: usize) -> ArenaAlloc {
         if end > arena.len {
             return ArenaAlloc::Exhausted;
         }
-        match arena.used.compare_exchange_weak(
-            cur,
-            end,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        ) {
+        match arena
+            .used
+            .compare_exchange_weak(cur, end, Ordering::AcqRel, Ordering::Acquire)
+        {
             Ok(_) => {
                 // SAFETY: `end <= len`, so the offset is inside the mapping.
                 return ArenaAlloc::Ok((arena.base as usize + start) as *mut u8);

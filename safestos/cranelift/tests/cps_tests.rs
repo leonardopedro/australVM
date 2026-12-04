@@ -747,7 +747,12 @@ fn vm_flags_for(addr: usize) -> Option<String> {
         let is_header = line
             .split_once(' ')
             .and_then(|(r, _)| r.split_once('-'))
-            .and_then(|(a, b)| Some((usize::from_str_radix(a, 16).ok()?, usize::from_str_radix(b, 16).ok()?)));
+            .and_then(|(a, b)| {
+                Some((
+                    usize::from_str_radix(a, 16).ok()?,
+                    usize::from_str_radix(b, 16).ok()?,
+                ))
+            });
         if let Some((a, b)) = is_header {
             range = Some((a, b));
         } else if let Some(flags) = line.strip_prefix("VmFlags:") {
