@@ -109,7 +109,20 @@ say "detail:    isa(says approved, but …/isa.stmts does not exist)"
 # ── 4. exactly the lines the missing copy feeds moved ──────────────────────
 # The row is what the numbers come from, so the checks that read the copy it
 # names are expected to follow it. Spelled out so a run that moves *more* fails.
-grep '^\[FAIL\] ' "$work/gate.log" | sed 's/^\[FAIL\] //' > "$work/fails.txt"
+#
+# "Nothing else" is measured against the *same host*, not against an ideal one:
+# the gate has documented environmental failures (e.g. the Sail-backed W9.3
+# check when the pinned model source is unavailable) that are red before any
+# perturbation. A baseline run records those; the perturbed run must add
+# exactly the four lines the cell feeds. Comparing against a fixed list made
+# this control red on an otherwise healthy tree whenever a prover or model was
+# absent — a false negative about the approval cell.
+say "baseline:  running the unperturbed gate to record this host's failures"
+( cd "$ROOT" && bash scripts/verify-invariants ) >"$work/baseline.log" 2>&1 || true
+grep '^\[FAIL\] ' "$work/baseline.log" | sed 's/^\[FAIL\] //' \
+    | sort -u > "$work/baseline-fails.txt"
+grep '^\[FAIL\] ' "$work/gate.log" | sed 's/^\[FAIL\] //' \
+    | sort -u > "$work/fails.txt"
 cat > "$work/expected.txt" <<'EXPECTED'
 W9.3: certification state matches mm0/approved/
 W3: the plan's §W3 stmts column matches what each artifact holds
@@ -117,7 +130,8 @@ W3: the plan's §W3 digest column matches the file it describes
 W3: every approved §W3 row's emitter still produces its approved copy
 W3: stage-approvals stages exactly §W3's pending rows (exit 0)
 EXPECTED
-if ! diff -u "$work/expected.txt" "$work/fails.txt" > "$work/fails.diff"; then
+sort -u "$work/baseline-fails.txt" "$work/expected.txt" > "$work/expected-all.txt"
+if ! diff -u "$work/expected-all.txt" "$work/fails.txt" > "$work/fails.diff"; then
     sed 's/^/  /' "$work/fails.diff" >&2
     fail "the run did not fail exactly the checks the missing copy feeds"
     exit 1
