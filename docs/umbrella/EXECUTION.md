@@ -3278,7 +3278,11 @@ end-to-end properties — a complete layout exits 0 with the four checks in orde
 a missing front-end exits 1 and names the path, the human report goes to stderr
 with `MISSING`, and `doctor.aum` is still a module path — so the grammar and the
 exit status are measured through the shipped command, not only through
-`diagnose`; `cargo test --test doctor` → **4 passed** (these do not move
+`diagnose`. The complete-layout case names its adapter runtime through
+`UMBRELLA_ADAPTER_RT_RLIB` rather than trusting cargo to have staged one under
+`target/debug/deps`: on a fresh runner that staging is not guaranteed, and the
+first CI run of the test read the optional check as missing (exit 101 at the
+checks comparison). `cargo test --test doctor` → **4 passed** (these do not move
 `ASAN_UMBRELLA_LIB`, which counts the library's tests).
 
 The weekly lane runs that file as its own step ("umbrella doctor (end to

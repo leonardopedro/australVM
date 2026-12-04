@@ -43,6 +43,17 @@ impl Scratch {
     fn austral(&self) -> PathBuf {
         self.dir.join("austral")
     }
+
+    /// A file to name through `UMBRELLA_ADAPTER_RT_RLIB`. The test pins the
+    /// optional check through the env var rather than trusting cargo to have
+    /// staged an rlib under `target/debug/deps` — the installed layout the
+    /// variable exists for, and the only way the expectation is the same on a
+    /// developer tree and a fresh runner.
+    fn adapter_rt(&self) -> PathBuf {
+        let path = self.dir.join("libavm_adapter_rt.rlib");
+        std::fs::write(&path, b"an rlib at the named path").unwrap();
+        path
+    }
 }
 
 impl Drop for Scratch {
@@ -52,10 +63,16 @@ impl Drop for Scratch {
 }
 
 fn doctor(args: &[&str]) -> (i32, String, String) {
-    let out = Command::new(env!("CARGO_BIN_EXE_umbrella"))
-        .args(args)
-        .output()
-        .expect("spawn umbrella");
+    doctor_with_env(args, &[])
+}
+
+fn doctor_with_env(args: &[&str], envs: &[(&str, &str)]) -> (i32, String, String) {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_umbrella"));
+    command.args(args);
+    for (key, value) in envs {
+        command.env(key, value);
+    }
+    let out = command.output().expect("spawn umbrella");
     (
         out.status.code().unwrap_or(-1),
         String::from_utf8_lossy(&out.stdout).into_owned(),
@@ -82,7 +99,11 @@ fn checks(event: &serde_json::Value) -> Vec<(String, bool, bool)> {
 fn a_complete_layout_exits_zero_and_reports_every_check() {
     let scratch = Scratch::new();
     let austral = scratch.austral().to_string_lossy().into_owned();
-    let (code, stdout, stderr) = doctor(&["--json", "--austral", &austral, "doctor"]);
+    let adapter_rt = scratch.adapter_rt().to_string_lossy().into_owned();
+    let (code, stdout, stderr) = doctor_with_env(
+        &["--json", "--austral", &austral, "doctor"],
+        &[("UMBRELLA_ADAPTER_RT_RLIB", &adapter_rt)],
+    );
     assert_eq!(code, 0, "stderr: {stderr}");
     let event: serde_json::Value = serde_json::from_str(stdout.trim()).expect("one JSON event");
     assert_eq!(event["event"], "doctor");
@@ -96,6 +117,7 @@ fn a_complete_layout_exits_zero_and_reports_every_check() {
             ("abi".to_string(), true, false),
         ]
     );
+    assert_eq!(event["checks"][2]["detail"], adapter_rt.as_str());
 }
 
 #[test]
