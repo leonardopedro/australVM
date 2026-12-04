@@ -33,6 +33,7 @@ pub const USAGE: &str = "usage: umbrella [--project <json>] [--manifest <toml>] 
        \x20            [--descriptor-document <file>] [--emit-wrappers <dir>]\n\
        \x20            [--build-wrappers <dir> --provider <lib>]\n\
        \x20            [--] <module.aum>...\n\
+       \x20      umbrella doctor [--austral <bin>] [--json]\n\
        \x20      umbrella --help | --version";
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -99,6 +100,9 @@ pub enum Action {
     Run,
     Help,
     Version,
+    /// U25: report the front-end, bridge and adapter runtime `umbrella` would
+    /// use, without spawning any of them.
+    Doctor,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -200,8 +204,19 @@ where
                     arg.to_string_lossy()
                 )));
             }
+                        // `umbrella doctor` is a subcommand, not a module path. Only the
+            // last token and only before any module is named, so
+            // `doctor.aum`, `./doctor` and `mods/doctor` stay paths and
+            // `doctor extra` is a module run rather than a silent truncation.
+            if arg == OsStr::new("doctor") && cli.modules.is_empty() && i + 1 == args.len() {
+                return Ok(Parsed {
+                    action: Action::Doctor,
+                    cli,
+                });
+            }
             push_module(&mut cli, arg)?;
             i += 1;
+
             continue;
         };
 
@@ -561,6 +576,37 @@ mod tests {
         // After `--` they are paths, not actions.
         let cli = run(&["--", "--help"]);
         assert_eq!(cli.modules, vec![PathBuf::from("--help")]);
+    }
+
+    #[test]
+    fn doctor_is_a_subcommand_only_as_the_last_token() {
+        assert_eq!(p(&["doctor"]).unwrap().action, Action::Doctor);
+        assert_eq!(
+            p(&["--json", "doctor"]).unwrap().action,
+            Action::Doctor
+        );
+        assert_eq!(
+            p(&["--austral", "/opt/austral", "doctor"])
+                .unwrap()
+                .cli
+                .austral,
+            Some(PathBuf::from("/opt/austral"))
+        );
+        // A module path that merely reads like the subcommand is still one,
+        // and `doctor extra` is not truncated to a diagnosis.
+        for path in ["doctor.aum", "./doctor", "mods/doctor"] {
+            let parsed = p(&[path]).unwrap();
+            assert_eq!(parsed.action, Action::Run, "{path}");
+            assert_eq!(parsed.cli.modules, vec![PathBuf::from(path)]);
+        }
+        let parsed = p(&["doctor", "extra.aum"]).unwrap();
+        assert_eq!(parsed.action, Action::Run);
+        assert_eq!(
+            parsed.cli.modules,
+            vec![PathBuf::from("doctor"), PathBuf::from("extra.aum")]
+        );
+        // After `--` the word is a module path even as the last token.
+        assert_eq!(p(&["--", "doctor"]).unwrap().action, Action::Run);
     }
 
     #[test]

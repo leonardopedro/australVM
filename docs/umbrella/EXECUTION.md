@@ -3222,7 +3222,7 @@ which is **red**: `run the nightly lane` failed after 4m13s (the job's only
 annotation is exit code 1, and the step log needs admin rights). The same lane
 passes **5/5** locally on the current tree (`identity 6b969129ca60`: Miri
 adapter-rt 39, Miri `fuzz_frames` 3, ASan adapter-rt 39, ASan umbrella lib
-162, ASan `worker_ipc` 19), so this is not the lock: the workflow installs the
+162 (the pin is 168 after `doctor`), ASan `worker_ipc` 19), so this is not the lock: the workflow installs the
 day's latest nightly while this host has 2026-11-27. Which case the runner
 failed is not readable from here, so the lane's next run is the one that names
 it. The push touches `fuzz/**` and
@@ -3235,3 +3235,49 @@ above.
 The disk was at 100% before the build, so the gitignored
 `fuzz/target` (14 GB, a local build cache) was removed to make room; the CI
 cache is unaffected.
+
+## U25 — `umbrella doctor` (2026-12-04)
+
+U25 item 2 asks for `umbrella doctor`: diagnose missing or version-mismatched
+tools/libs without running target code. Its first half is in — `umbrella/src/
+doctor.rs`, `Action::Doctor` in `cli.rs`, and the branch in `main.rs` — and it
+stats, in the order a run resolves them:
+
+| Check | Required | What it decides |
+|---|---|---|
+| `front-end` | yes | the executable at `--austral` / `AUSTRAL_BIN` / `../austral` exists and has an executable bit |
+| `bridge` | yes | `<front-end dir>/safestos/cranelift/target/release/libaustral_cranelift_bridge.so` exists — the same path `frontend::compile` adds to `LD_LIBRARY_PATH` |
+| `adapter-runtime` | no | the `avm-adapter-rt` rlib `adapters::adapter_rt_rlib()` would link (env, install-prefix `lib/`, then dev `deps/`); missing is a warning because only `--build-wrappers` needs it |
+| `abi` | no | the compiled `ADAPTER_ABI_VERSION` (1) and `BUFFER_ABI_VERSION` (2) |
+
+It spawns nothing — not the front-end, not cargo, not target code — so the
+answer is available on exactly the machine whose toolchain is in doubt.
+Required pieces decide the exit status (1 when one is missing), and `--json`
+prints one `doctor` event carrying every check. `doctor` is accepted only as
+the last argument, so `doctor.aum`, `./doctor`, `mods/doctor` and
+`doctor extra.aum` stay module paths; the CLI test
+`doctor_is_a_subcommand_only_as_the_last_token` pins that, and the module has
+five tests for a complete layout, a missing front-end, a missing bridge, a
+missing adapter runtime (reported but not required) and the ABI line. The two
+CLI fuzzers that match on `Action` (`fuzz/fuzz_targets/cli.rs` and
+`umbrella/tests/fuzz_cli.rs`) gained a `Doctor` arm and assert the subcommand
+only appears as the last token with no module recorded, so the match stays
+exhaustive and the property is fuzzed rather than assumed.
+
+Measured 2026-12-04: `cargo check --offline --locked --manifest-path
+umbrella/Cargo.toml --bins --lib` → exit 0; `cargo test --offline --locked
+--manifest-path umbrella/Cargo.toml --lib doctor::` → **5 passed**; the CLI test
+→ **1 passed**; `cargo check --offline --locked --manifest-path fuzz/Cargo.toml
+--bins` → exit **0** (the new `Doctor` arm compiles in the fuzz target). The lib count is now **168** under both the default and
+`--no-default-features` (`cargo test --no-default-features --lib -- --list` →
+`168 tests, 0 benchmarks`), so the nightly lane's `ASAN_UMBRELLA_LIB` pin moved
+from 162 to 168 in the same change, and the case was re-measured through the
+harness: `python3 scripts/test-umbrella --case ASAN_UMBRELLA_LIB --strict
+--json` → **1 pass, 0 fail, 0 gap, exit 0** (`asan: 168 passed in 2.48s`).
+
+Limits: version *mismatch* is reported, not detected. Neither the bridge nor
+the rlib carries a version symbol to compare against, so the report names the
+versions compiled into this binary; a real comparison needs a versioned
+artifact on the other side, and that stays a U25 gap rather than a faked check.
+Relocatable packaging (the rest of item 2) and item 3's tampering/prefix tests
+are still pending.

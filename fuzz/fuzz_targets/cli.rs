@@ -49,6 +49,19 @@ fn check_accepted(args: &[OsString], parsed: &Parsed) {
             before_double_dash.iter().any(|a| a == "--version"),
             "action is Version but no `--version` precedes `--`"
         ),
+        Action::Doctor => {
+            // `doctor` is a subcommand only as the last token, and only when
+            // no module has been named; a Doctor with a module recorded would
+            // mean the subcommand swallowed a path.
+            assert!(
+                parsed.cli.modules.is_empty(),
+                "action is Doctor but a module was recorded"
+            );
+            assert!(
+                args.last().map(|a| a == "doctor").unwrap_or(false),
+                "action is Doctor but `doctor` is not the last token"
+            );
+        }
         Action::Run => {
             // A `--help`/`--version` before `--` always wins, so a Run with one
             // in option position would mean the parser accepted and ignored it.

@@ -8,6 +8,7 @@ pub mod adapters;
 pub mod cache;
 pub mod cargo;
 pub mod cli;
+pub mod doctor;
 pub mod frontend;
 pub mod handles;
 pub mod interface;
