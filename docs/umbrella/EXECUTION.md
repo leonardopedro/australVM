@@ -3185,10 +3185,18 @@ Verified after the fix on this host:
   **162 passed, 0 failed**; the test profile compiled in **12m02s** (the 0.138
   rebuild) on this 2-core host, and the tests themselves ran in 2.22s. This is
   the harness's own locked/offline form, not a relaxed command.
+- `python3 scripts/test-umbrella --case SUITE_UMBRELLA_CLI --strict --json` →
+  **1 selected, 1 pass, 0 fail, 0 gap, exit 0** (`build time unknown, tests
+  1.18s, 9 passed`), i.e. the harness's own `--locked --offline` argv compiles
+  and runs a suite again, not just the raw cargo command above.
 
 Limits: the `build` lane (30 cases, ~57 min) and the `fuzz` job's 2.1 GB build
-were not run here; what is measured is the resolve for both locks and the
-umbrella graph compiled and tested with them. The push touches `fuzz/**` and
+were not run here; what is measured is the resolve for both locks, the umbrella
+graph compiled and tested with them, and one harness suite through the
+harness's own argv. The first CI `make test` on the fix (run `47349728170`)
+was killed by the runner running out of disk at 15:27:58Z (the only annotation
+is the agent's `No space left on device`), so it is not a verdict on this
+tree; `f615ce5fa` adds a disk-reclaim step before the nix/cargo work. The push touches `fuzz/**` and
 `umbrella/Cargo.lock`, so it ran the fuzz workflow (run `47349728030`, green,
 17m17s) and Build and Test on `master`. Because the cache key hashes both
 lockfiles, that run was a **miss** (restore 0 s) that saved the new key (5 s);
