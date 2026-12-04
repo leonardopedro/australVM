@@ -132,6 +132,71 @@ jobs:
       - name: make test
         run: nix develop -c bash -c 'export UNFER_LOGOS_BIN=$PWD/../unfer/target/release/logos; make test'
 
+      # ── The translation pairs (`examples/nix-pkg/`) ──────────────────
+      # They are verified by `dnx-verify` and packaged/executed by `avm-pkg`,
+      # and `run.sh` compiles every pair with the `austral`/`cps2cell` this job
+      # just built — so they cannot run in `nix-pkg` (measured 2026-12-04, run
+      # 47377933508: `run.sh: no austral found`, step "Verify, package and
+      # execute the translation pairs", exit 1).
+      #
+      # But the verifier itself has to stay at the *pin*, not this job's
+      # `main`: `dnx-verify` path-depends on `../unfer/logos`, and unfer
+      # `f85c0a5` ("gate Austral emission on the SKU") moved every pair to
+      # `different` (measured 2026-12-03, 0 equivalent where the pin gives 13).
+      # The pin cannot build the compiler either — `26c292c2` predates
+      # `prob_kernel::buildgate`, which `src/hardware_gate.rs` imports
+      # (`error[E0432]`, run 47364852907) — so build the verifier from its own
+      # pinned sibling pair under `$RUNNER_TEMP` instead of moving this job's
+      # checkout: the compiler under test and the verifier must not share one
+      # tree.
+      - name: dnx-verify at the pair-digest pin
+        run: |
+          mkdir -p "$RUNNER_TEMP/pin"
+          git clone --filter=blob:none https://github.com/leonardopedro/unfer.git "$RUNNER_TEMP/pin/unfer"
+          git -C "$RUNNER_TEMP/pin/unfer" checkout 26c292c2208a15ad5d2976063251984d97f7564d
+          git clone --depth 1 --branch main https://github.com/leonardopedro/dynamic-arctic.git "$RUNNER_TEMP/pin/dynamic-arctic"
+          git clone --filter=blob:none https://github.com/leonardopedro/dnx.git "$RUNNER_TEMP/pin/dnx"
+          git -C "$RUNNER_TEMP/pin/dnx" checkout 543830401c6af4249f87230307e5457019d0ed02
+          # The pins are evidence only if the checkouts are those commits.
+          test "$(git -C "$RUNNER_TEMP/pin/unfer" rev-parse HEAD)" = 26c292c2208a15ad5d2976063251984d97f7564d
+          test "$(git -C "$RUNNER_TEMP/pin/dnx" rev-parse HEAD)" = 543830401c6af4249f87230307e5457019d0ed02
+          nix develop -c cargo build --release --manifest-path "$RUNNER_TEMP/pin/dnx/Cargo.toml" -p dnx-verify
+
+      # Standalone workspace, no path deps outside `safestos/pkg`.
+      - name: Build avm-pkg (pair packaging and execution)
+        run: nix develop -c cargo build --release -p avm-cli
+        working-directory: safestos/pkg
+
+      # The pairs must all meet their expectations (13 equivalent, the
+      # declared-mismatch control different), every cell must round-trip,
+      # and all thirteen cells must return their Nix value — Float64
+      # included, as an IEEE-754 bit pattern in the CPS one-word ABI. The
+      # pinned table is published again by this run (its notice is the same
+      # rows as `nix-pkg`'s: the digests follow the verifier's pin, not the
+      # bridge this job built).
+      - name: Verify, package and execute the translation pairs
+        env:
+          DNX_VERIFY: ${{ runner.temp }}/pin/dnx/target/release/dnx-verify
+        run: nix develop -c bash ./examples/nix-pkg/run.sh
+
+      # The execution step above is only meaningful if a broken linker fails
+      # it. This control reverts the rel32 fix, rebuilds avm-pkg, and requires
+      # the cell to stop returning 42; it also requires the Cedar Execute gate
+      # to refuse a denied cell. It restores the source and rebuilds afterwards.
+      - name: Negative control (broken linker, dead gate)
+        run: nix develop -c bash ./examples/nix-pkg/linker-control.sh
+
+      # Provider-cell linking: the owner cell imports `double`, so it must not
+      # link alone; with --provider it resolves into the second image and runs.
+      - name: Multi-cell image with a provider cell
+        run: nix develop -c bash ./examples/nix-pkg/multi-cell.sh
+
+      # The plan closure is resolved from the store by derivation id (there is
+      # no --cells directory). A dependency that was never built must be
+      # refused by derivation name and id, before any owner cell is read.
+      - name: Negative control (never-built plan dependency)
+        run: nix develop -c bash ./examples/nix-pkg/missing-provider.sh
+
       # The standalone `verify-invariants` job runs in a bare shell, so the
       # checks that need built artifacts (W2/W5/W6 re-emit and the object
       # digest, the symbol census against unfer) report as gaps there. This is
@@ -533,10 +598,12 @@ jobs:
     # Both moved to `build-and-test-linux` (2026-12-04) because the bridge now
     # imports `prob_kernel::buildgate`, which the digest pin below predates:
     # the pin is what makes the pair hashes meaningful, so the job keeps it and
-    # the bridge goes where unfer `main` is. What remains here is two cargo
-    # builds (`dnx-verify`, `avm-pkg`), two `run.sh` passes and three controls,
-    # measured at ~17 min on the runs that got this far — the 90-minute bound is
-    # slack now rather than a budget.
+    # the bridge goes where unfer `main` is. What remains here is one cargo
+    # build (`dnx-verify`) and the `run.sh --digests-only` pass over the pinned
+    # pairs: the pair *gates* moved too (2026-12-04), because `run.sh` compiles
+    # each pair with `austral`/`cps2cell` and this job no longer builds them —
+    # that run's step failed with `run.sh: no austral found`. The 90-minute
+    # bound is slack now rather than a budget.
     #
     # Caching the cargo half does not fit the cache budget (measured
     # 2026-12-04). The release target tree — `safestos/cranelift/target/release`,
@@ -669,7 +736,7 @@ jobs:
       # `build-and-test-linux`'s, which checks unfer out at `main`.
       #
       # `rustflags: ""` — see the sibling-warning note in verify-invariants.
-      - name: Install Rust toolchain (dnx-verify + avm-pkg)
+      - name: Install Rust toolchain (dnx-verify)
         uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659  # actions-rust-lang/setup-rust-toolchain@v1
         with:
           rustflags: ""
@@ -684,25 +751,14 @@ jobs:
 
       # The pair digests come from dnx-verify's hashes of the pair *sources*, so
       # they need neither `austral` nor the bridge. Run them as their own
-      # `always()` step so a failed bridge step cannot leave the job with no
-      # digest table at all: this writes `target/nix-pkg/digests.tsv` (the
-      # artifact below) and publishes the same rows to the job summary and as
-      # an annotation. The full run below recomputes the table but does not
-      # publish it a second time.
+      # `always()` step: this writes `target/nix-pkg/digests.tsv` (the artifact
+      # below) and publishes the same rows to the job summary and as an
+      # annotation. `build-and-test-linux`'s pair gates recompute the same table
+      # with the same pinned verifier and publish their own copy; the rows are
+      # the pin's, so the two notices agreeing is the expected state.
       - name: Pair digests (independent of the bridge build)
         if: always()
         run: nix develop -c bash ./examples/nix-pkg/run.sh --digests-only
-
-      - name: Build avm-pkg
-        run: cargo build --release -p avm-cli
-        working-directory: safestos/pkg
-
-      # The pairs must all meet their expectations (13 equivalent, the
-      # declared-mismatch control different), every cell must round-trip,
-      # and all thirteen cells must return their Nix value — Float64
-      # included, as an IEEE-754 bit pattern in the CPS one-word ABI.
-      - name: Verify, package and execute the translation pairs
-        run: nix develop -c bash ./examples/nix-pkg/run.sh
 
       # The digest table is the evidence a moved encoding is attributable to a
       # pair, and a failed run's log is not always retrievable. Upload the TSV
@@ -715,27 +771,8 @@ jobs:
           path: target/nix-pkg/digests.tsv
           if-no-files-found: warn
 
-      # The execution step above is only meaningful if a broken linker fails
-      # it. This control reverts the rel32 fix, rebuilds avm-pkg, and requires
-      # the cell to stop returning 42; it also requires the Cedar Execute gate
-      # to refuse a denied cell. It restores the source and rebuilds afterwards.
-      - name: Negative control (broken linker, dead gate)
-        run: bash ./examples/nix-pkg/linker-control.sh
-
-      # Provider-cell linking: the owner cell imports `double`, so it must not
-      # link alone; with --provider it resolves into the second image and runs.
-      - name: Multi-cell image with a provider cell
-        run: nix develop -c bash ./examples/nix-pkg/multi-cell.sh
-
-      # The plan closure is resolved from the store by derivation id (there is
-      # no --cells directory). A dependency that was never built must be
-      # refused by derivation name and id, before any owner cell is read.
-      - name: Negative control (never-built plan dependency)
-        run: bash ./examples/nix-pkg/missing-provider.sh
-
-      # The OCaml suite and the built-tree `verify-invariants` used to run here,
-      # against a bridge this job built. Both are `build-and-test-linux`'s now,
-      # for the reason above: they need unfer `main`, and this job's unfer is
-      # the digest pin. Nothing is lost — that job runs `make test` (which is
-      # `test-suite` plus the drift controls) against the bridge it builds, and
-      # the gate against its built tree.
+      # Everything that needs built artifacts is `build-and-test-linux`'s:
+      # the bridge, the OCaml suite, the built-tree `verify-invariants`, and
+      # the rest of the pair gates (`run.sh` compiles each pair with `austral`
+      # and packages it with `avm-pkg`, which this job has no compiler to
+      # build). This job is the pair *digests*: pin, verifier, table.
