@@ -212,6 +212,16 @@ jobs:
       - name: Run scripts/verify-invariants against the built tree (H1)
         run: nix develop "git+file://$PWD#ocaml" -c bash scripts/verify-invariants
 
+      # The capability workflow is the production property: a granted Austral
+      # module call runs against a prebuilt native provider, a perturbed input
+      # changes the result, and a denied call is refused with no side effect.
+      # It needs the `austral` and release bridge `make bridge` just built plus
+      # Rust for the demo's provider and oracle. `--strict` makes a missing
+      # prerequisite a red step instead of a silent skip, which is why it runs
+      # here, where every prerequisite exists.
+      - name: umbrella capability lane (rust_kv, strict)
+        run: nix develop "git+file://$PWD#ocaml" -c bash -c 'export LD_LIBRARY_PATH=$PWD/safestos/cranelift/target/release; python3 scripts/test-umbrella --lane capability --strict --json'
+
   jit-stack:
     runs-on: ubuntu-latest
 

@@ -754,6 +754,27 @@ def _success_claims(text):
 
 
 def case_har02(ctx):
+    # The demo needs the stock front-end, the release bridge, cargo and rustc.
+    # When one cannot run here that is a prerequisite gap, not a failed
+    # check: the demo's own exit 2 says so, and the skip must be reported as
+    # explained (`--strict` turns it into an error), never as a pass.
+    stages = {
+        e["stage"]: e for e in harness.probe_prerequisites(ctx.repo_root, ctx.env)
+    }
+    needed = ("cargo", "rustc", "linker", "frontend", "bridge")
+    unusable = [stages[s] for s in needed if stages[s]["status"] != harness.PREREQ_OK]
+    if unusable:
+        raise harness.Gap(
+            "HAR02 needs %s; not usable here: %s"
+            % (
+                ", ".join(needed),
+                "; ".join(
+                    "%s %s (%s; %s)"
+                    % (e["stage"], e["status"], e["detail"], e["remedy"])
+                    for e in unusable
+                ),
+            )
+        )
     demo = os.path.join(DEMO_DIR, "run_demo.sh")
     marker = os.path.join(ctx.scratch, "rust_kv.marker")
     env = dict(ctx.env)

@@ -76,11 +76,18 @@ with `--manifest`), `--manifest <toml>`, `--entry <name>` (default `compute`),
 - **In-process execution (`U23` / UR20):** No supervised worker process or hard
   native execution deadline yet; legacy global manifest/symbol registry state
   remains in-process.
-- **Unfinished driver & supervision wiring (`U06b`, `U15`, `U21`):** `cargo_build`
-  and `adapters::build_at` still use raw `Command::output()`; `main.rs` does
-  not yet inspect `cranelift_last_error()`/`JIT_PANIC` after `execute_function`;
-  `TextAdapter` is not yet wired into the module run path; call-grant refusal
-  at `main.rs:761` still exits `2` instead of `1`.
-- **Capability demo & isolation (`U22`, `U26`):** `../examples/modules/rust_kv/`
-  remains stubbed at exit 3 (`HAR02`); `untrusted-native` remains refused until
+- **Unfinished driver & supervision wiring (`U06b`, `U15`):** `cargo_build`
+  and `adapters::build_at` still buffer their child's output instead of
+  streaming it, so a long build reports nothing until it finishes.
+- **Capability isolation (`U26`):** `untrusted-native` remains refused until
   U26 escape controls pass.
+
+Implemented and covered since (kept out of the list above so it cannot be
+re-read as a gap): UR17's `run_entry_checked` clears the bridge error slot
+before `execute_function` and refuses `JIT_PANIC`, so a JIT panic is an error
+and a genuine `i64::MIN` result is still a result; `TextAdapter` descriptors
+are parsed and wired into the run path (`DescriptorDocument::adapters`); and a
+runtime call-grant denial exits `1` (operational failure), leaving `2` for
+usage errors. `../examples/modules/rust_kv/run_demo.sh` implements the
+capability workflow and exits `2` when a required tool cannot run, which
+`HAR02` reports as an explained gap.

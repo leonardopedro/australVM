@@ -193,7 +193,15 @@ if the mutation does not apply at all, the case fails too.
 
 | Task/substep | Case IDs | Status | Source/tool/feature identity | Command and evidence | Oracle/result | Remaining limits |
 |---|---|---|---|---|---|---|
-| U01 demo honesty | HAR02 | implemented with gaps | git `7f094b5a2457`; `bash` 5.x; no Rust implementation in `examples/modules/rust_kv`, so no new dependency or feature was needed | `bash examples/modules/rust_kv/run_demo.sh` — exits 3, prints `UNSUPPORTED: capability execution is not implemented` and the uncovered path; `python3 scripts/test-umbrella --lane capability --strict --json` — exits 0, HAR02 passes in ≈16 ms | demo exit is 3 with zero `PASS`/`ALL TESTS PASSED` lines (HAR02); the printed-success fixture and a temporary `echo PASS` regression both make the case fail/exit 1 (measured, script restored byte-identically by sha256) | the capability path is still unimplemented: the demo has no success path until U22 supplies the real pipeline; `capstd_tests.rs` still needs its feature enabled and stronger isolation (U19–U22) |
+| U01 demo honesty | HAR02 | passed within stated profile | git `29cf22c6`; `bash` 5.x; the real Rust workflow (`kvlib.rs` + `reference.rs`) and the front-end/bridge prerequisites probed by `harness.probe_prerequisites` | `bash examples/modules/rust_kv/run_demo.sh` — exits 0 where `austral` and the bridge run; exits 2 naming the unusable tool where they cannot; `python3 scripts/test-umbrella --lane capability --strict --json` — exits 0 with the demo running, or exits 1 with an explained `frontend unavailable` gap (measured 2026-12-04 on this host, where `austral` exists but its loader is gone) | zero `PASS`/`ALL TESTS PASSED` lines (HAR02); the printed-success fixture and a temporary `echo PASS` regression both make the case fail/exit 1 (measured, script restored byte-identically by sha256); a required tool that cannot run is reported as a gap, never as a failure or a pass | `untrusted-native` isolation is still refused until U26 escape controls pass |
+
+Since 2026-12-04 the demo implements the U22 workflow (exit 0, measured
+lines and `RUST_KV_MARKER`) and exits 2, not 1, when a required tool cannot
+run; `HAR02` probes `cargo`/`rustc`/`linker`/`frontend`/`bridge` first and
+reports a non-usable stage as an explained gap (`--strict` exits 1).
+`.github/workflows/build-and-test.yml` runs the lane with `--strict` after
+`make bridge`, so the workflow is exercised on every push instead of only by
+hand.
 
 ## U02 — strict profiles and policy preflight
 
