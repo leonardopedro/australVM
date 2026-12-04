@@ -154,9 +154,11 @@ avm_binary_stale_note() {
 #                          W9.3 witness and memsafe edge checks read
 #   AUSTRALVM_LIQUID_GOLDEN the extracted OCaml the Liquid subset check diffs
 #   AUSTRALVM_LIQUID_CHECK  the Liquid pass source the L11a ordering pin reads
+#   AUSTRALVM_LFI_TIER_SRC  the module source the L9 ring-grant pin reads
 _mm0="${AUSTRALVM_MM0_DIR:-$repo_root/mm0}"
 _liquid_golden="${AUSTRALVM_LIQUID_GOLDEN:-$repo_root/lib/liquid/LiquidMeasure.ml}"
 _liquid_check="${AUSTRALVM_LIQUID_CHECK:-$repo_root/lib/liquid/LiquidCheck.ml}"
+_lfi_tier_src="${AUSTRALVM_LFI_TIER_SRC:-$repo_root/safestos/cranelift/src/module.rs}"
 # The approved copies the per-artifact lines and the table's approved rows are
 # compared with. Overridable only so the controls can point at a scratch copy — it
 # is the same `--approved-root` the comparator already takes, and it grants
@@ -4143,14 +4145,14 @@ check "LFI: the L9 transport is pointer-free and bounded (L9)" \
 # default flip to `true` and the message stay green, so the default is pinned
 # too.
 check "LFI: ring mode is granted by the host, not claimed by the manifest (L9)" \
-    bash -c "grep -q 'pub ipc_ring: bool' '$repo_root/safestos/cranelift/src/module.rs' \
-        && grep -q 'self.check_ipc_tier(&manifest)?' '$repo_root/safestos/cranelift/src/module.rs' \
-        && grep -q 'self.check_ipc_tier(&new_manifest)?' '$repo_root/safestos/cranelift/src/module.rs' \
-        && grep -q 'LFI-7102' '$repo_root/safestos/cranelift/src/module.rs' \
-        && awk '/fn check_ipc_tier/,/^    }/' '$repo_root/safestos/cranelift/src/module.rs' | grep -q 'manifest.ipc_ring && !self.ring_allowed' \
-        && grep -q 'ring_allowed: false' '$repo_root/safestos/cranelift/src/module.rs' \
-        && grep -q 'fn set_ring_allowed(&mut self, allowed: bool)' '$repo_root/safestos/cranelift/src/module.rs' \
-        && grep -q 'new_manifest.ipc_ring && !old_handle.manifest.ipc_ring' '$repo_root/safestos/cranelift/src/module.rs' \
+    bash -c "grep -q 'pub ipc_ring: bool' '$_lfi_tier_src' \
+        && grep -q 'self.check_ipc_tier(&manifest)?' '$_lfi_tier_src' \
+        && grep -q 'self.check_ipc_tier(&new_manifest)?' '$_lfi_tier_src' \
+        && grep -q 'LFI-7102' '$_lfi_tier_src' \
+        && awk '/fn check_ipc_tier/,/^    }/' '$_lfi_tier_src' | grep -q 'manifest.ipc_ring && !self.ring_allowed' \
+        && grep -q 'ring_allowed: false' '$_lfi_tier_src' \
+        && grep -q 'fn set_ring_allowed(&mut self, allowed: bool)' '$_lfi_tier_src' \
+        && grep -q 'new_manifest.ipc_ring && !old_handle.manifest.ipc_ring' '$_lfi_tier_src' \
         && grep -q -- '--allow-ring' '$repo_root/safestos/cranelift/src/bin/modhost.rs'"
 
 # --- Liquid Cycle B: the production wiring for the extracted pass ---

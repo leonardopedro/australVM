@@ -13,7 +13,8 @@
 # Two of the overrides are read-only relocations: `AUSTRALVM_MM0_DIR` names the
 # model directory (Phase D trust splits and coverage, the W8 hypothesis pin, the
 # W9.3 witness and the memsafe edge census), `AUSTRALVM_LIQUID_GOLDEN` names the
-# extracted OCaml the subset check diffs. `AUSTRALVM_CLIF`, `AUSTRALVM_PLAN` and
+# extracted OCaml the subset check diffs, and `AUSTRALVM_LFI_TIER_SRC` the module
+# source the L9 ring-grant pin reads. `AUSTRALVM_CLIF`, `AUSTRALVM_PLAN` and
 # `AUSTRALVM_APPROVED_ROOT` are the ones the gate already had.
 #
 # The cases are independent: each has its own scratch tree, its own `TMPDIR`
@@ -325,6 +326,31 @@ PY
     expect_pass "W3: every §W3 state cell says whether the row is approved or still waiting on the owner" "$cw/g"
 }
 
+# L9's tier half: the ring is granted by the host, never claimed by the manifest.
+# The refusal is one condition in `check_ipc_tier`, so the drift is that
+# condition inverted — a host that refuses exactly the ring it was told to allow
+# and loads the one it was told to refuse — rather than the message deleted (a
+# `grep LFI-7102` would still be green with the check gone wrong). The gate reads
+# the source through `AUSTRALVM_LFI_TIER_SRC`, the same read-only relocation the
+# Liquid pin has, so only `module.rs` is copied; the transport pin beside it
+# reads `ipc.rs` and its tests, and must stay green.
+case_lfi-tier-refusal() {
+    cp "$ROOT/safestos/cranelift/src/module.rs" "$cw/module.rs" || exit 2
+    python3 - "$cw/module.rs" <<'PY'
+import pathlib, sys
+p = pathlib.Path(sys.argv[1])
+text = p.read_text()
+drifted = text.replace("manifest.ipc_ring && !self.ring_allowed",
+                       "manifest.ipc_ring && self.ring_allowed", 1)
+if drifted == text:
+    raise SystemExit("the tier condition did not move")
+p.write_text(drifted)
+PY
+    gate_run "$cw/g" AUSTRALVM_LFI_TIER_SRC="$cw/module.rs" || true
+    expect_fail "LFI: ring mode is granted by the host, not claimed by the manifest (L9)" "$cw/g" &&
+    expect_pass "LFI: the L9 transport is pointer-free and bounded (L9)" "$cw/g"
+}
+
 case_liquid-golden() {
     # The gate's own condition, quoted rather than guessed: without why3 it
     # reports both golden checks as explained gaps, so the drifted copy produces
@@ -415,7 +441,7 @@ PY
 CASES="phase-d-trust-split-gap phase-d-trust-split-layout phase-d-theory-coverage
 phase-d-imported-theory phase-d-self-vocabulary phase-d-measured-coverage
 isa-hypothesis-pin clif-vocabulary clif-citations witness-axiom memsafe-edge
-liquid-golden cert-approved w3-approved-row"
+lfi-tier-refusal liquid-golden cert-approved w3-approved-row"
 
 # One case, in its own scratch dir and temporary root. Runs in a subshell: the
 # report lands in `$work/<case>/report` and the status in `$work/<case>/status`,

@@ -1,31 +1,49 @@
 # PLAN_avm_pkg — `avm-pkg`, the content-addressed package engine
 
-**Status (2026-11-18): Sprints 1–5 shipped and measured. The capability
-row is live on both halves: `avm-pkg build --policy` Cedar-authorizes the
-cell's capability table and dies with `EPERM` before any tool process
-exists (§4.13), and `avm-pkg load` gates a cell's *own* calls — `Execute`,
-then one `Call:<symbol>` request per import it declares, against the
-cell's own table — before relocating or spawning anything (§4.14).
-Task 2.1 (OCaml totality pass + derivation export), the freshness-carrying
-manifest / closure-guarded warm-path tier (§4.2, §5 item 2), the
-end-to-end `build` (Austral source → plan.json + CPS → `cps2cell` → signed
-`.avm` cell in the store, §4.9), the bootstrap payload digests (§4.10), the
-hot-store latency probes and the Nix comparison (§4.12) all shipped.**
+**Status (2026-12-04): Sprints 1–5 shipped and Sprints 6–9 substantially
+shipped (`§9.2`–`§9.14`).** Landed across Sprints 6–9:
+- **Sprint 6 (`§9.2`):** L3 `eval --remote` derivation-index lookup, crash-safe
+  `gc`/flock, `HotStore` singleflight/atomic budget/clock index/mandatory
+  `--allow-signer` allowlist checks, streaming I/O + zstd, and `plan.lock`.
+- **Sprint 7 (`§9.3`):** `safestos/pkg/avm-manifest` (v1/v2/v3 + Ed25519 +
+  `CHUNKER_PROFILE_FASTCDC_2020 = 2`), `StoreBackend`/`RemoteTransport`,
+  immutable `GAVMPK01` packfile support (`avm-cas/src/pack.rs`), `deploy.rs`,
+  and SigV4.
+- **Sprint 8 (`§9.4`–`§9.6`):** per-ref causal concurrency, LSM pack covers
+  (`avm-cas/src/cover.rs`), HTTP/2 + HTTP/3 range fetch, and regional cache
+  proxy (`serve.rs`, `regional.rs`, `legacy.rs`).
+- **Sprint 9 (`§9.7`–`§9.14`):** `CaptureModule::for_target` + `Arm64Call`,
+  `memfd` `--image /dev/fd/<n>` handoff + probed `pivot_root` hermetic runner,
+  helper folding (`PkgHelper.is_pure`), structural self-recursion & bounded
+  counting loops in `lib/Totality.ml`, `stdenv.build` executor, and the
+  hermetic four-stage bootstrap chain (`tcc` → `musl` → `busybox` → `hello`,
+  `.github/workflows/pkg-chain.yml`, `scripts/pkg-chain-report-check`).
+- **Cross-plan status & checkout sync caveats:**
+  1. `avm-exec/src/loader.rs` carries LFI L4 BTI admission (`load_with_bti`,
+     `LoadError::Bti`, `LFI-4002`, `AVM_CELL_BTI=1`) exercised by
+     `examples/nix-pkg/exec-image-aarch64.rs` and `bti-exec-selfcheck.sh`
+     ([`plan_lfi.md`](plan_lfi.md) L4; see §10). Under the 2026-12-04 cross-plan
+     simplification, `.avm` cells + `avm-exec` (`linker.rs`, `loader.rs`,
+     Cedar `Execute`/`Call:<symbol>`) act as the **WASM-analogous module-linking
+     plane** connecting Austral CPS cells and LFI-sandboxed Rust+`cap-std` cells
+     through AustralVM, removing any need for a general umbrella compiler
+     ([`PLAN_umbrella_production.md`](PLAN_umbrella_production.md) §2.7,
+     [`plan_lfi.md`](plan_lfi.md) §2c).
+  2. The current local `../graft` checkout is at `74f4a2e` (2026-11-24), which
+     predates the `../graft/crates/graft-avm` commits recorded in `§9.3`–`§9.6`.
+     `safestos/pkg/avm-cas/src/{pack,cover}.rs` carry the matching `GAVMPK01`
+     pack/cover codec locally; exercising live Seam A against `graft-avm`
+     requires syncing `../graft` to the newer `graft-avm` commits.
 
-**Review & v2 direction (2026-11-27):** A full code review of the
-Sprints 1–5 implementation (§7) surfaced concrete correctness,
-crash-safety, concurrency, and transport defects (including an L3
-`eval --remote` key mismatch, a GC crash-window ordering bug,
-multi-process pack/index races, `HotStore` concurrent accounting leaks,
-and serial uncompressed plain-HTTP transfers), as well as
-double-chunking and store-copy friction in the current
-`../graft/integrations/openshell/` shell wrapper. Sections §8–§9 specify
-the v2 architecture and Sprints 6–9 roadmap: unifying cold storage,
-transactional metadata, and immutable sync onto `../graft/` (`graft`,
-`cdc-volume`, `graft-workspace`), shaped by the decoupled control/data
-plane, per-ref causal consistency, LSM pack covers, and regional pack-URI
-caching of OpenAI's Pando
-(["Scaling Git at OpenAI"](https://openai.com/index/scaling-git-at-openai/)).
+**Historical milestone baselines (preserved below):** On 2026-11-18 Sprints 1–5
+shipped the capability row (`avm-pkg build --policy` Cedar preflight and
+`avm-pkg load` per-symbol `Execute` / `Call:<symbol>` checks), `lib/Totality.ml`,
+manifest v2 closures, `cps2cell` → signed `.avm` cells, bootstrap payload
+digests, hot-store latency probes, and Nix comparisons (§3–§4). On 2026-11-27
+a full code review (§7) designed the v2 Graft-backed & Pando-inspired
+architecture (§8–§9) unifying cold storage onto `../graft/` (`graft`,
+`cdc-volume`, `graft-workspace`, shaped by OpenAI's Pando
+["Scaling Git at OpenAI"](https://openai.com/index/scaling-git-at-openai/)).
 
 This document is the execution record for the owner's avm-pkg engineering
 spec (received 2026-10-17). It tracks what was built, what was measured,
@@ -45,28 +63,30 @@ the gear table (§4.1).
 
 ## §1 What exists
 
-```
+```text
 safestos/pkg/                    cargo workspace (offline-only deps; own Cargo.lock)
-├── avm-cas/    dual-tier storage: cold CAS + ephemeral hot store
+├── avm-manifest/ shared root manifest v1/v2/v3 + Ed25519 sign/verify + chunker profile
+├── avm-cas/      dual-tier storage: cold CAS + ephemeral hot store
 │   ├── chunker.rs     FastCDC-style CDC, min 16K/avg 64K/max 256K, deterministic gear table
-│   ├── engine.rs      append-only packfiles, canonical manifests, atomic index, compacting GC
-│   ├── compression.rs LZ4 (size-prefixed) with STORE fallback; unknown codec = hard error
-│   ├── crypto.rs      Ed25519 manifest signatures over canonical unsigned encodings
+│   ├── engine.rs      append-only packfiles, manifests (via avm-manifest), atomic index, GC
+│   ├── pack.rs        immutable GAVMPK01 pack codec (byte-compatible with graft-avm)
+│   ├── cover.rs       LSM pack covers
+│   ├── compression.rs LZ4 / zstd (size-prefixed) with STORE fallback; unknown codec = hard error
+│   ├── crypto.rs      delegates Ed25519 signing/allowlist checks to avm-manifest
 │   ├── hot_store.rs   mmap-backed "read-only swap" page cache, LRU, zero-writeback eviction
-│   └── remote.rs      Sprint 5.1 REST/S3-shaped binary cache: missing-only push/pull,
-│                      client-side digest re-verification, fail-closed manifest order
-├── avm-eval/    pure derivation-DAG evaluation
+│   └── remote.rs      REST/S3/SigV4/HTTP2+HTTP3 range binary cache + regional cache (`serve`/`regional`)
+├── avm-eval/     pure derivation-DAG evaluation
 │   ├── hash.rs        BLAKE3 input-hash calculus (length-prefixed, sorted fields)
 │   ├── graph.rs       Plan / Merkle resolution / topo order / cycle detection
 │   └── memo.rs        L0 closure-guarded name lookup + L1 session memo
-│                      + L2 id-keyed store presence + L3 remote tier
-├── avm-exec/    Sprint 3 executor
+│                      + L2 id-keyed store presence + L3 remote derivation-index tier
+├── avm-exec/     Sprint 3 / Sprint 9 executor
 │   ├── cell_builder.rs AVCE -> `.avm` (AVMC) serialize/parse/verify, §3.4 layout
-│   ├── runner.rs       Cedar-gated, `unshare`-isolated builder spawn (task 3.1)
-│   └── linker.rs       relocations resolved against hot-store-mapped provider cells
-└── avm-cli/     `avm-pkg` binary: init, put, get, stat, store-stats, hot-stats,
-                 gc, drv-hash, eval, build, push, pull — all 12 spec
-                 subcommands wired (see §4.9)
+│   ├── loader.rs       Cedar Execute / Call:<symbol> gate + LFI L4 BTI admission (`load_with_bti`, `LFI-4002`)
+│   ├── runner.rs       Cedar-gated, `unshare` + probed `pivot_root` + `memfd` builder/executor spawn
+│   └── linker.rs       relocations resolved against hot-store-mapped provider cells (incl. Arm64Call)
+└── avm-cli/      `avm-pkg` binary: init, put, get, stat, store-stats, hot-stats,
+                  gc, drv-hash, eval, build, push, pull, load, hot-bench, serve, pack-repo, deploy
 ```
 
 Also in this tree but not part of this plan's surface: `avm-virtio` and
@@ -824,10 +844,10 @@ puts the callee in another cell. CI runs the script after the linker control.
 4. ~~**Hermetic runner (task 3.1)**~~ **DONE** — `avm-exec/src/runner.rs`
    probes namespace availability instead of assuming it and reports the
    exact isolation it entered; Cedar refusal surfaces a real `EPERM`
-   before any process exists. Monitored caveat: inside the mount namespace
-   the host tree stays visible (unmounting `/usr`,`/bin`,`/tmp` needs
-   in-namespace mount surgery), so "forbid host paths" is still enforced
-   by a scrubbed environment and staged cwd, not by unmounting.
+   before any process exists. *(Update 2026-11-29: the non-pivot mount-namespace
+   caveat was closed on capable hosts in `§9.8`/`§9.14` by probed `pivot_root` +
+   tmpfs root + `memfd` handoff; hosts lacking user/mount/umount capability
+   degrade explicitly via `Isolation` rather than silently.)*
 5. ~~**Remote sync (5.1)**~~ **DONE (HTTP shape)** — `avm-cas/src/remote.rs`
    plus the CLI `push`/`pull`/`eval --remote` wiring; TLS/SigV4 and zstd
    remain deferred (§4.5, §4.11).
@@ -852,17 +872,16 @@ puts the callee in another cell. CI runs the script after the linker control.
 
 ## §6 CI
 
-No separate workflow was added (the spec adds none), but the existing
-`build-and-test.yml` carries a `nix-pkg` job that runs
-`examples/nix-pkg/run.sh` against a bridge build (verify → package →
-round-trip → execute; §4.16) and an `avm-pkg` job — added after cross-project
-review round 4 found the engine's unit tests green and run by nobody. It
-runs `cargo test --workspace` (199 passed / 6 ignored) and,
-since 2026-11-18, the two §3 hot-store rows as a smoke:
-`avm-pkg hot-bench --require` on a release build, which exits non-zero when
-either row regresses and attaches the measured report. Everything else in
-this plan stays a local-gate claim with the reproduction commands in §3;
-the workspace aggregate gate covers this tree's docs.
+`build-and-test.yml` carries a `nix-pkg` job (`examples/nix-pkg/run.sh`: verify →
+package → round-trip → execute, §4.16) and an `avm-pkg` job running
+`cargo test --workspace`, `scripts/avm-test-census` (pinned by `selftest` +
+`scripts/avm-test-census.golden`), `avm-pkg hot-bench --require`, and
+`scripts/avm-hot-bench-report` (pinned by `selftest` +
+`scripts/avm-hot-bench-report.golden`). Additionally `.github/workflows/pkg-chain.yml`
+runs the scheduled two-root four-stage bootstrap chain (`scripts/pkg-bootstrap-chain`)
+checked by `scripts/pkg-chain-report-check`. Everything else in this plan stays a
+local-gate claim with the reproduction commands in §3 and §9; the workspace
+aggregate gate covers this tree's docs.
 
 ## §7 Implementation review (2026-11-27)
 
@@ -1155,6 +1174,21 @@ Graft integration without breaking standalone CI:
 ---
 
 ## §9 Phased v2 execution roadmap (Sprints 6–9) & acceptance gates
+
+### Sprint 6–9 Execution Index (2026-12-04)
+
+Note: sections `§9.2`–`§9.14` below were appended chronologically as each task
+landed (leaving `§9.3`..`§9.9`, `§9.12`..`§9.14`, `§9.10`..`§9.11`, `§9.2` in
+execution order rather than strict numerical order). All section anchors are
+preserved; use this index to jump directly:
+
+| Sprint / Scope | Section(s) | Status (2026-12-04) | Notes / remaining gaps |
+|---|---|---|---|
+| **Sprint 6** (L3 `eval --remote`, crash-safe `gc`/flock, `HotStore` accounting + signer allowlist, streaming/zstd, `plan.lock`) | [`§9.2`](#92-sprint-6-execution-record-2026-11-27) | **Shipped** | Original commit predated the `Compiler_cps.ml` store fix; fixed subsequently in `U10b`/`U22` |
+| **Sprint 7** (`avm-manifest` v1–v3, `StoreBackend`/`RemoteTransport`, `GAVMPK01` pack codec, `deploy`, SigV4) | [`§9.3`](#93-sprint-7-record--started-2026-11-27) | **Shipped (local `avm-cas` / `avm-manifest` / `avm-cli`)** | Local `../graft` checkout on this host (`74f4a2e`, 2026-11-24) predates `crates/graft-avm`; sync `../graft` before running live Seam A cross-repo checks |
+| **Sprint 8** (per-ref causal concurrency, LSM pack covers, pack-URI HTTP/2+3 range fetch, regional cache proxy) | [`§9.4`](#94-sprint-81-record--started-2026-11-28), [`§9.5`](#95-sprint-82-record--started-2026-11-28), [`§9.6`](#96-sprint-83-record--started-2026-11-28) | **Shipped** | Cross-crate `graft-avm` interop checks depend on syncing `../graft` |
+| **Sprint 9.1** (`CaptureModule::for_target` + `Arm64Call`, `memfd` handoff + probed `pivot_root` runner) | [`§9.7`](#97-sprint-91-record--started-2026-11-29), [`§9.8`](#98-task-91-continued--memfd-handoff-and-pivot_root-isolation-2026-11-29) | **Shipped** | Cross-arch cell load/link also carries LFI L4 `load_with_bti` (§10) |
+| **Sprint 9.2** (`Totality.ml` helper folding, structural recursion, counting loops, `stdenv.build`, hermetic 4-stage chain) | [`§9.9`](#99-task-92--helper-folded-recipes-2026-11-29), [`§9.10`](#910-task-92--structurally-descending-self-recursion-2026-11-29), [`§9.11`](#911-task-92--counting-loops-2026-11-29), [`§9.12`](#912-task-92--the-four-stage-bootstrap-build-measured-2026-11-29), [`§9.13`](#913-task-92--the-stdenvbuild-executor-2026-11-29), [`§9.14`](#914-task-92--the-four-stage-chain-runs-hermetically-2026-11-30) | **Shipped** | Wired into `.github/workflows/pkg-chain.yml` (`scripts/pkg-chain-report-check`) |
 
 ### Sprint 6 — Correctness, crash-safety, and security hardening (standalone `safestos/pkg` + `lib/DerivAst.ml`)
 
@@ -2972,4 +3006,67 @@ That line predates this sprint (commit `d3578dab`, HEAD `e06dc319`) and was not
 touched here; `lib/DerivAst.ml` builds and its suite passes on its own. The
 full OCaml gate therefore stays a **gap** until that lowering is fixed (the
 store needs a statement position — `convert_stmt` — since `AU_STORE($1,$2)`
-cannot be an expression). Sprints 7–9 likewise stay unstarted.
+cannot be an expression). Sprints 7–9 likewise stay unstarted. *(Resolved in
+subsequent commits: `Compiler_cps.ml` store lowering was fixed and Sprints 7–9
+landed in `§9.3`–`§9.14` above.)*
+
+---
+
+## §10 Cross-plan compatibility (`plan_lfi.md` & `PLAN_umbrella_production.md`)
+
+1. **WASM-analogous Rust+`cap-std` LFI cell linking through AustralVM (2026-12-04 convergence):**
+   Because no general umbrella compiler is needed and `cap-std` suffices in Rust
+   ([`PLAN_umbrella_production.md`](PLAN_umbrella_production.md) §2.7,
+   [`plan_lfi.md`](plan_lfi.md) §2c), `.avm` cells + `avm-exec` serve as the
+   shared linking plane between Austral CPS modules (`cps2cell`) and
+   LFI-sandboxed Rust+`cap-std` modules:
+   - Both sides distribute signed `.avm` cells (`avm-manifest` Ed25519 + Cedar
+     capability table + declared imports/exports).
+   - `avm-exec` verifies signer allowlists (`--allow-signer`), enforces BTI and
+     LFI admission (`load_with_bti` `LFI-4002` + `lfi-verify` when wired) and
+     Cedar `Execute`/`Call:<symbol>` (`EPERM`), links cells across the hot store
+     (`linker.rs`: `x86_64` relocations + `Arm64Call`), and hands the relocated
+     image via `memfd` (`AVM_CELL_BTI=1`) into `Runner::hermetic` (`pivot_root`)
+     or LFI's `cps_worker`, with `cap-std` capabilities mediated across the
+     boundary as opaque host handles (analogous to WASI descriptors).
+2. **LFI L4 BTI cell-loader seam (landed):** `safestos/pkg/avm-exec/src/loader.rs`
+   implements LFI L4 Branch Target Identification admission for `.avm` cells via
+   `load_with_bti` / `LoadError::Bti`: when `AVM_LFI_BTI=1` is active (or
+   `require_bti = true`), every declared AArch64 entry in the cell and its
+   providers must begin with `bti c` (`0xD503245F`) or fail closed with
+   `LFI-4002` before any execution image is rendered. Accepted BTI images emit
+   `bti: true` in JSON and pass `AVM_CELL_BTI=1` into the child environment so
+   the executor maps text pages with `PROT_BTI` (`examples/nix-pkg/exec-image-aarch64.rs`
+   and `bti-exec-selfcheck.sh`; see [`plan_lfi.md`](plan_lfi.md) L4).
+3. **Shared Ed25519 signing identity (`avm-manifest`):**
+   `safestos/pkg/avm-manifest` (v1/v2/v3) + `--allow-signer` allowlist checks
+   provide the single Ed25519 signature layer in `australVM`.
+   [`PLAN_umbrella_production.md`](PLAN_umbrella_production.md) `U25` aligns
+   signed bundle manifests and `D24` claim identity with `avm-manifest` +
+   `.avm` cells rather than creating a second signing system, and
+   [`plan_lfi.md`](plan_lfi.md) (§2c, Open Decision 6) reuses `avm-manifest`
+   keys if optional third-party trust-tier attestation is added beyond
+   host-enforced `[limits] ipc`.
+4. **Layered isolation roles (distinct processes; `U26` simplified):**
+   - `avm-exec` `Runner` (`runner.rs`): zero-`unsafe` `unshare(1)` + probed
+     `pivot_root` + Cedar `EPERM` + `memfd` (`--image /dev/fd/<n>`) for hermetic
+     package derivations (`stdenv.build`, four-stage bootstrap) and `.avm` cell execution.
+   - [`plan_lfi.md`](plan_lfi.md) `cps_worker` (L7) + `ipc.rs` (`LFIM` port/ring):
+     fd-only fresh-image `exec` with fixed-base sealed memfd arena (`SHARED_ARENA_BASE`)
+     and fuel/`--lfi-sandbox`/BTI/`x21` guards for untrusted Austral CPS cells
+     and LFI-sandboxed Rust+`cap-std` `.avm` cells.
+   - [`PLAN_umbrella_production.md`](PLAN_umbrella_production.md) `umbrella_worker`
+     (`U23` `AWKR`) stays scoped to existing `trusted-native` adapters with
+     `cap-std`; `U26` routes untrusted Rust through LFI+`cap-std` `.avm` cells
+     rather than building a general untrusted-Cargo/arbitrary-cdylib sandbox, and
+     `U32` (`rustc_driver` direct-import oracle) / `U31` are descoped. `sandbox.rs`
+     and [`docs/spectrum_plan.md`](docs/spectrum_plan.md) VMs remain optional
+     OS/hypervisor defense-in-depth.
+5. **Workspace decoupling, Cranelift 0.138, & compiler-flag cache keys:**
+   `safestos/pkg` retains its own `Cargo.lock` and stays independent of Cranelift
+   (spawning `cps2cell` out-of-process), so the Cranelift 0.131 → 0.138 bump in
+   `safestos/cranelift` (LFI L4, synced in Umbrella `U25` via `scripts/check-lockfiles`)
+   does not break `safestos/pkg` resolution. If [`PLAN_umbrella_production.md`](PLAN_umbrella_production.md)
+   `umbrella/src/{frontend,cache}.rs` invokes `--pkg-totality` or
+   `--lfi-sandbox`, it must pass those flags explicitly and bump `cache::SCHEMA`
+   so totality-/LFI-hardened CPS artifacts cannot collide with ordinary cached CPS.

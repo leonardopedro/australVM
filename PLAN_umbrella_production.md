@@ -1,36 +1,68 @@
 # Umbrella / Rust Interop & Capability Runtime: Unified Production Plan
 
-**Status: in progress, 2026-11-27.** This document merges
+**Status: in progress, 2026-12-04.** This document merges
 [`PLAN_umbrella_production.md`](PLAN_umbrella_production.md) and
 [`PLAN_valen.md`](PLAN_valen.md) into one authoritative plan for AustralVM's
 Rust interop, adapter runtime, capability enforcement, and Umbrella
 orchestrator, and reconciles all shared seams with
 [`PLAN_distributed_security.md`](PLAN_distributed_security.md),
 [`PLAN_gpu_kernels.md`](PLAN_gpu_kernels.md),
-[`PLAN_avm_pkg.md`](PLAN_avm_pkg.md), and
+[`PLAN_avm_pkg.md`](PLAN_avm_pkg.md),
+[`plan_lfi.md`](plan_lfi.md), and
 [`docs/spectrum_plan.md`](docs/spectrum_plan.md).
 
 - **Foundation shipped (`PLAN_valen.md` P0–P3):** P1 group borrowing
   (`lib/AbstractionPass.ml`, `test-programs/suites/018-group-borrow`), P2
   `extern rust` Tier 1 (`RS_FFI_SYMBOLS`, `test-programs/suites/019-extern-rust`),
   and P3 `umbrella/` orchestrator (`umbrella/`).
-- **Umbrella cards (`U00`–`U22`):** `U00`–`U22` all have measured
-  implementations (recorded in [the execution record](docs/umbrella/EXECUTION.md)
-  and §8 below), mostly `implemented with gaps` or `passed within stated profile`.
+- **Umbrella cards (`U00`–`U24`):** `U00`–`U24` (plus remediation cards
+  `U00b`, `U06b`, `U10b`) all have measured implementations recorded in
+  [the execution record](docs/umbrella/EXECUTION.md) and §8 below: `U10b`
+  (`safestos/adapter-rt`, 559 KB / 0.23 s), `U00b`, `U06b`, `U15` (UR17), `U21`
+  (`TextAdapter` + `ordinary_library`), `U22` (`cap_fs` + real `rust_kv`),
+  `U23` (`umbrella_worker`, `implemented with gaps`), and `U24` (8 fixed-seed
+  corpora, 10/10 mutation controls, Miri/ASan nightly lane, and 10
+  coverage-guided `fuzz/` targets with minimized corpora; `passed within
+  stated profile`).
+- **U25 (`implemented with gaps`, started 2026-12-04):** `scripts/check-lockfiles`
+  (re-locking `umbrella/Cargo.lock` and `fuzz/Cargo.lock` after the Cranelift
+  0.131 → 0.138 bump, wired into `verify-invariants`) and `umbrella doctor`
+  (`umbrella/src/doctor.rs`) have landed; ABI version symbols, sha256/`DT_NEEDED`/open-fd
+  pinning, `avm-manifest` integration, relocatable packaging, and tampering
+  tests remain open.
 - **Shared seams shipped:** Distributed D08/D09/D17/D18 (`umbrella/src/{project,trust,frontend,main}.rs`,
   `umbrella/modules/{distributed_io,DistributedRequest.aum}`,
   `umbrella/tests/{distributed_request,distributed_tls}.rs`) and GPU G14
   (`umbrella/modules/GpuService.aum`).
-- **Pending & open defects:** A 2026-11-27 source audit of `umbrella/` and
-  `../rust` surfaced new findings **UR15–UR24** (§3) and three high-leverage
-  remediation cards (**U00b**, **U06b**, **U10b**). Cards **U25–U32** remain
-  pending.
-- **Explicit non-claim:** **Not production-ready.** U25 (locked packaging),
-  U26 (isolation), U27 (multi-arch), U28 (CI), U29 (runbooks), and U30
-  (budgets/release gate) have not been completed. U24's acceptance is met
-  within the profile its evidence records (fixed-seed corpora, covered
-  sanitizer targets, 10/10 mutation controls); it is not a coverage-guided
-  fuzzing or whole-binary sanitizer claim.
+- **Owner scope simplification (2026-12-04):**
+  - **No general umbrella compiler is needed.** Shipped `umbrella/` work
+    (`U00`–`U25` partial) stays verified for existing `trusted-native` host
+    adapters, while general cross-language compiler expansion (`U32` type
+    oracle/direct import, `U31` async host integration, arbitrary Rust
+    methods/`Drop`/generics/compiler-emitted callbacks, and building a general
+    untrusted-Cargo/arbitrary-cdylib sandbox in `U26`) is **descoped**.
+  - **In Rust, `cap-std` is sufficient** for capability-based FS/net coupling
+    (`safestos/cranelift/src/capstd_mod.rs`, `--features capstd`), simplifying
+    `U19`/`U20` instead of expanding bespoke host POSIX/FS/net layers.
+  - **Portable / untrusted Rust interop uses LFI-sandboxed Rust+`cap-std`
+    modules linked through AustralVM (analogous to WASM/WASI):** packaged as
+    signed `.avm` cells ([`PLAN_avm_pkg.md`](PLAN_avm_pkg.md)), verified at
+    load ([`plan_lfi.md`](plan_lfi.md) `lfi-verify` + `avm-exec`
+    `load_with_bti`), and linked alongside Austral cells through `avm-exec` /
+    AustralVM rather than compiled by a general umbrella compiler.
+- **Remaining work:** Finishing minimal **U25** (`check-lockfiles`, `doctor`,
+  `avm-manifest` Ed25519 `.avm` alignment, relocatable cell toolchain),
+  retargeting **U26** to LFI-linked Rust+`cap-std` `.avm` cells, and
+  completing focused **U27–U30** over the reduced surface. **U31** and **U32**
+  are descoped.
+- **Explicit non-claim:** **Not production-ready.** U25 packaging/identity
+  completion, U26 (isolation), U27 (multi-arch), U28 (PR CI), U29 (runbooks),
+  and U30 (budgets/release gate) have not been completed. U24's acceptance is
+  met within its stated profile (fixed-seed corpora, bounded coverage-guided
+  `fuzz/` smoke runs with minimized seed corpora, 10/10 mutation controls, and
+  covered pure-Rust Miri/ASan targets — with the `--fuzz-dir fuzz` weekly CI
+  fix in the working tree/uncommitted and `std`/Cranelift/JIT/`supervised`
+  outside Miri/ASan).
 - **Paused work (Bend integration):** Per owner decision (2026-11-27), all
   Bend-language integration plans remain **paused** and excluded from this plan
   (§1.2). Only the purely Rust-side compiler-oracle design is absorbed into
@@ -44,32 +76,29 @@ Companion deliverables: [source review](docs/UMBRELLA_PRODUCTION_REVIEW.md),
 
 ## 1. Production scope, plan consolidation & paused work
 
-The product is a lightweight Austral CPS/Cranelift compiler plus an `umbrella`
-orchestrator that builds trusted Rust adapters, resolves their typed exports,
-and runs mixed modules with explicit capabilities. Existing Rust libraries
-should be reusable through generated, Rust-checked wrappers, including useful
-owned types and methods. Users need a strict project manifest, repeatable
-builds, fast lightweight adapter linking, clear diagnostics, installation,
-supervised workers, and real filesystem/network capability enforcement.
+The product is a lightweight Austral CPS/Cranelift compiler plus a focused
+`umbrella` host orchestrator for existing `trusted-native` Rust adapters, paired
+with **LFI-sandboxed Rust+`cap-std` modules linked through AustralVM**
+(analogous to WASM/WASI) for portable/untrusted Rust code. **No general
+umbrella compiler is needed** (owner decision 2026-12-04): `cap-std` in Rust
+suffices for capability coupling, and arbitrary Rust layouts, macros, lifetimes,
+trait objects, compiler-synthesized generics/methods/`Drop`, or arbitrary
+untrusted native binaries are outside target scope.
 
-“Full featured” means the supported surface below is complete and tested. It
-does not mean arbitrary Rust layouts, macros, lifetimes, trait objects, unsafe
-APIs or arbitrary native binaries become safe to import automatically.
-
-| Area | Current implementation (measured 2026-11-27) | Production target |
+| Area | Current implementation (measured 2026-12-04) | Production target |
 |---|---|---|
-| Build | `cargo.rs` selects exact package/target cdylib via `cargo metadata` + JSON stream; `--locked`/`--offline`/features/profile/target-dir CLI flags; JSON project schema (`schema: 1`, `deny_unknown_fields`). Gaps: raw `Command::output()` in driver, `build-finished` ignored, `RUSTFLAGS`/`.cargo/config.toml` logged not enforced | Explicit locked/offline build with bounded child supervision, `build-finished` + target/ELF checks, strict wrapper/config policy, and staged build/check/run |
-| Interop | Versioned descriptors (`abi scalar 1`, `abi buffer 1/2`, `abi handle 1`, `abi text 1`, checked `Option`/`Either`/`Result`). Gaps: `TextAdapter` not wired in driver run path. Generated adapter crates now link `avm-adapter-rt` only (U10b: 559 KB, 0.23 s, measured 2026-11-27) | Extracted lightweight `avm-adapter-rt` (<1 MB, seconds); full descriptor parity across compiler, `interface.rs`, and driver; generated Austral declarations |
-| Calls | `compile_entry_i64` verifies zero-arg `Int64` entry; typed export pins (`trusted.signatures`) + descriptor pins (`descriptor_sha256`). Gap: `main.rs` prints `RESULT` without checking `JIT_PANIC`/`cranelift_last_error()`, and call denial exits `2` | Verified entry ABI, typed host status separated from all `i64` bit patterns, checked `JIT_PANIC`, multiple calls and declared argument shapes |
-| Values | Scalars (`Unit`/`Bool`/`Int32`/`Nat32`/`Int64`/`Nat64`/`Float32`/`Float64`), bounded byte buffers, `Option[T]`/`Either[L,R]`/`Result[T,E]` via `__checked`/`__free`, `abi text 1` (`&str` → `String`) in CLI wrapper builder, linear `WidgetHandle`/`View`. Gaps: `TextAdapter` compiler emission, aggregate payloads, methods/`Drop`/generics demo | Checked scalars, bytes/text, `Option`/`Result`/`Either`, opaque owned values, methods, `Drop`, owned collections and selected concrete generics |
-| Ownership | P1 group borrowing (erased pre-CPS); two-word generational `HandleRegistry<T>` + `ProviderValue` destructors; `Borrow` runtime claims + `View`; `__free` transfer tracking for checked unions. Gap: ordering of release vs dispose is runtime-checked | Linear local wrappers, allocator-specific destroy thunks, scoped borrows/invalidation, compile-negative + runtime ownership guarantees |
-| Callbacks | `CallbackRegistry` (`Call`/`Instance` lifetime, `Caller`/`Any` thread, `Forbid`/`Allow` reentrancy, `ErrorPolicy`), `__with`, `__retain`/`__invoke_retained`/`__retire_callbacks`, `subscribe` protocol. Gap: compiler does not emit `callback`/`subscribe` from pragmas | Scoped synchronous callbacks with compiler pragma emission, lifetime/thread/reentrancy enforcement, and generation retirement |
-| Filesystem | Descriptor-relative `RootDir` (`openat`/`O_NOFOLLOW`), per-root `FsRights`, cumulative write quota, `revoke`/`revoke_all`, `rs_cap_*` verbs, `cap_fs` compiled demo. Gaps: `openat2 RESOLVE_BENEATH` hardlink check, per-root quota, project-document binary run, `rust_kv` still stubbed | Host-created rooted handles with enforced operation rights, hardlink defense, per-root quotas, and real `rust_kv`/project e2e |
-| Network | `netstd_mod.rs` (`NetPolicy`, CIDR `IpNet`, `rustls`+`ring` TLS, deadline, revocation, UDP/listen/raw refusal, project `capabilities.network`). Gaps: proxy-hop & cross-instance socket-token reuse fixtures, project-document dial run | Explicit bounded dial capability, actual resolved-target/redirect checks, TLS and timeout/error contract |
-| Modules | Kahn topological source ordering + `--emit-cps-bundle` in `frontend.rs` / `Compiler.ml`, content-addressed `cache.rs`. Gaps: multi-provider refused, adapter doc still last module's, duplicate short names across packages | Explicit mixed module graph, qualified names across packages, per-provider ABI records, dependency/link validation |
-| Runtime | Per-instance `InstanceContext` + `auth::enter_caller`, generation drain + callback retirement on adapter reload. Gaps: `safestos_load_auth_manifest` + static symbol registry + `LOADED` still process-global; no worker supervisor | Instance/generation ownership, one-generation-per-supervised-worker IPC, hard deadlines, deterministic failure status and cleanup |
-| Isolation | `trusted-native` / `dev` profiles active; `untrusted-native` explicitly refused at preflight. Bridge has Linux `sandbox.rs` (user/net/ipc ns + seccomp + Landlock) and `docs/spectrum_plan.md` VMs not yet wired to Umbrella | Clearly separated `trusted-native` and verified `untrusted-native` profiles; untrusted mode disabled until U26 escape controls pass |
-| Tooling | `scripts/test-umbrella` (13 cases in 3 lanes), 17 integration test files in `umbrella/tests/`, `--json` events. Gaps: 12 of 17 suites unwired, stale counts pinned, 6 lanes empty, no fuzz/sanitizers/mutations/packaging/runbooks | All lanes populated and synchronized, JSON diagnostics, traceable artifacts, fuzz/Miri/ASan/mutation controls, relocatable packaging & runbooks |
+| Build | `cargo.rs` selects exact package/target cdylib via `cargo metadata` + JSON stream (`build-finished`, `cdylib`, ELF arch validated in `U06b`); `process::run` bounded (8 MiB capture cap, 1 s pipe-drain grace); adapter builds use `Staging`; `--locked`/`--offline`/features/profile/target-dir CLI flags; JSON project schema (`schema: 1`, `deny_unknown_fields`); `scripts/check-lockfiles` guards Cranelift 0.138 lock alignment (`U25`). Gap: `RUSTFLAGS`/`.cargo/config.toml` logged not enforced in strict mode (`PKG07`) | Explicit locked/offline build with bounded child supervision, `build-finished` + target/ELF checks, strict wrapper/config policy, and staged build/check/run |
+| Interop | Versioned descriptors (`abi scalar 1`, `abi buffer 1/2`, `abi handle 1`, `abi text 1`, checked `Option`/`Either`/`Result`). Generated adapter crates link `safestos/adapter-rt` (`avm-adapter-rt`, `U10b`: 559 KB, 0.23 s). `TextAdapter` wired in driver run path and `ordinary_library` demo passes (`U21`). General compiler-side Rust direct-import/type-oracle (`U32`) descoped | Lightweight `avm-adapter-rt` (<1 MB, seconds) for `trusted-native` wrappers; cell-level LFI ABI (`load_with_bti`, `linker.rs`) for Rust+`cap-std` modules linked through AustralVM |
+| Calls | `compile_entry_i64` verifies zero-arg `Int64` entry; typed export pins (`trusted.signatures`) + descriptor pins (`descriptor_sha256`); `run_entry` checks `JIT_PANIC` + `cranelift_last_error()` (`U15`/UR17 closed); call denial exits `1` (`U06b`). Gaps: JSON stage events incomplete, residual `RTLD_GLOBAL` fallback in no-project/legacy `bind` | Verified entry ABI, typed host status separated from all `i64` bit patterns, checked `JIT_PANIC`, multiple calls and declared argument shapes |
+| Values | Scalars (`Unit`/`Bool`/`Int32`/`Nat32`/`Int64`/`Nat64`/`Float32`/`Float64`), bounded byte buffers, `Option[T]`/`Either[L,R]`/`Result[T,E]` via `__checked`/`__free`, `abi text 1` (`&str` → `String`) in CLI + driver run path, linear `WidgetHandle`/`View`. General Rust methods/`Drop`/generics/compiler-emitted `abi text` descoped (no general umbrella compiler) | Checked scalars, bytes/text, `Option`/`Result`/`Either`, linear handles/views, and WASI-style opaque capability handles across AustralVM |
+| Ownership | P1 group borrowing (erased pre-CPS); two-word generational `HandleRegistry<T>` + `ProviderValue` destructors; `Borrow` runtime claims + `View`; `__free` transfer tracking for checked unions. Gap: ordering of release vs dispose is runtime-checked; LFI bump arena stays disjoint from Rust adapter heap (§2.7) | Linear local wrappers, allocator-specific destroy thunks, scoped borrows/invalidation, compile-negative + runtime ownership guarantees |
+| Callbacks | `CallbackRegistry` (`Call`/`Instance` lifetime, `Caller`/`Any` thread, `Forbid`/`Allow` reentrancy, `ErrorPolicy`), `__with`, `__retain`/`__invoke_retained`/`__retire_callbacks`, `subscribe` protocol. Compiler pragma emission for arbitrary callbacks descoped | Host-checked synchronous callback/adapter seams where already present; pointer-free TLV messages (`LFIM` IPC) across LFI cells |
+| Filesystem | `capstd_mod.rs` supports `--features capstd` (`cap-std` `Dir`) plus `openat`/`O_NOFOLLOW` `RootDir`, per-root `FsRights`, cumulative write quota, `revoke`/`revoke_all`, `rs_cap_*` verbs, `cap_fs` (`run.sh` + `run_project.sh`), real `rust_kv` e2e (`U22`), and 24 worker fixtures (`U23`). **`cap-std` in Rust suffices** (no need for custom `openat2` expansion) | `cap-std`-coupled host capability handles (WASI-analogous) passed cleanly to `trusted-native` adapters and LFI Rust+`cap-std` cells |
+| Network | `netstd_mod.rs` (`NetPolicy`, CIDR `IpNet`, `rustls`+`ring` TLS, deadline, revocation, UDP/listen/raw refusal, project `capabilities.network`); loopback dial, CIDR `allow_ips`, TLS SAN + cert validity, timeout, `send`/`query` peer allowlist, and unsupported-verb refusals measured through `umbrella_worker` (`U23`) | Bounded `cap-std` / policy-gated network capability handles (WASI-analogous) without bespoke proxy-hop/general protocol expansion |
+| Modules | Kahn topological source ordering + `--emit-cps-bundle` in `frontend.rs` / `Compiler.ml`, content-addressed `cache.rs`. Gaps: multi-provider refused, adapter doc still last module's, `cache.rs` does not yet key LFI/totality compiler flags (§2.7) | Explicit mixed module graph and `.avm` cell linking (`avm-exec` `linker.rs`) for Austral + LFI Rust+`cap-std` modules |
+| Runtime | Per-instance `InstanceContext` + `auth::enter_caller`, generation drain + callback retirement; supervised `umbrella_worker` (`U23`: `AWKR` framing, one generation per process, `--project`/`--provider`/`--adapter`, `RLIMIT_AS`, deadlines, `kill(-pgid, SIGKILL)`, `ENTERED_MARKER`) implemented with gaps (multi-module bundles refused in worker; in-process path still uses legacy globals) | One-generation-per-supervised-worker (`umbrella_worker` for `trusted-native`; `cps_worker` + `LFIM` IPC for LFI cells), hard deadlines, deterministic cleanup |
+| Isolation | `trusted-native` / `dev` profiles active (`cap-std` defines coupling); `untrusted-native` explicitly refused at preflight. Bridge/pkg carry LFI L1–L7/L9 (`cps_worker` + `ipc.rs`), `avm-exec` (`load_with_bti`, `linker.rs`, probed `pivot_root`), `sandbox.rs`, and `docs/spectrum_plan.md` VMs (§2.7) | `trusted-native` (`umbrella_worker` + `cap-std`) and **LFI-sandboxed Rust+`cap-std` cells linked through AustralVM** (WASM/WASI model); no general untrusted-Cargo umbrella compiler required |
+| Tooling | `scripts/test-umbrella` (`build` 30/30, `robustness` 8/8, `mutation` 10/10, `nightly` 5/5 Miri/ASan), 10 coverage-guided `fuzz/` targets (minimized corpora), `--json` events, `scripts/check-lockfiles`, `umbrella doctor` (`U25` started). Gaps: PR CI (`U28`), native `aarch64` parity (`U27`), packaging (`U25`), runbooks (`U29`), budgets (`U30`) | All lanes populated and synchronized, JSON diagnostics, traceable artifacts, fuzz/Miri/ASan/mutation controls, relocatable packaging & runbooks |
 
 Initial native release platforms: Linux `aarch64` and `x86_64`, each tested
 natively. The current loader does not implement Windows support just because
@@ -80,14 +109,15 @@ advertised.
 
 ### 1.1 Plan lineage and shared-seam ownership
 
-| Plan | Relationship to this document | Shared seams & current state (2026-11-27) |
+| Plan | Relationship to this document | Shared seams & current state (2026-12-04) |
 |---|---|---|
 | [`PLAN_valen.md`](PLAN_valen.md) | **Merged here.** Historical P0–P3 record preserved with a superseded banner | P0 (`ATTRIBUTION.md`), P1 group borrowing (`018-group-borrow`), P2 `extern rust` Tier 1 (`019-extern-rust`), P3 (`umbrella/`). Architectural constraint, tiers, group borrowing, Valen/`../rust` analysis, and attribution absorbed |
 | [`PLAN_distributed_security.md`](PLAN_distributed_security.md) | **Shared seams reconciled**; consensus/QuePaxa/crypto remain there | **D08 ↔ U09/U18** (verified: `InstanceContext` + `bind_instance_with_identity`), **D09 ↔ U08/U19–U22** (verified: `trust.rs` + `distributed_io`), **D17 ↔ U13/U14** (verified: `Distributed.{aui,aum}`, `umbrella/tests/distributed_{request,tls}.rs`), **D18 ↔ U07/U28** (verified: `--liquid-required`, `verification.rs`), **D24 ↔ U10/U25** (open: claim manifest + artifact identity) |
 | [`PLAN_gpu_kernels.md`](PLAN_gpu_kernels.md) | **Shared seam**; WGSL/MLIR kernel compilation remains there | **G14** (`umbrella/modules/GpuService.aum`, manifest-gated `rs_gpu_*` service client) |
-| [`docs/spectrum_plan.md`](docs/spectrum_plan.md) & `safestos/cranelift/src/sandbox.rs` | **Isolation backends for U26** | `sandbox.rs` (Linux user/net/ipc namespaces + `no_new_privs` + seccomp-bpf + Landlock) and Cloud-Hypervisor / Uhyve / Hermit unikernels |
-| [`PLAN_avm_pkg.md`](PLAN_avm_pkg.md) | **Packaging / CAS seam for U25** | Signed `.avm` cell format, `cps2cell`, and content-addressed store (`safestos/pkg/`) |
-| [`PLAN_umbrella_bend.md`](PLAN_umbrella_bend.md) (UB01 only) | **Non-Bend compiler-oracle pinning absorbed into U32**; all Bend work paused | Pinning an opt-in `RUSTC` oracle lane without Bend; `../rust` kept read-only |
+| [`plan_lfi.md`](plan_lfi.md) | **Primary untrusted/portable Rust+`cap-std` sandbox (`L1`–`L7`, `L9`); cross-plan contract in §2.7** | **L1–L7/L9 shipped** (Why3 `Cps_gate`, fuel, `--lfi-sandbox`, Cranelift 0.138 BTI, `x21` pinned arena, `PROT_NONE`-guarded bump arena, `cps_worker` exec child, `LFIM` port/ring IPC). WASM-analogous model: LFI-sandboxed Rust+`cap-std` modules link through AustralVM (`avm-exec` + `lfi-verify` + `cps_worker`). Shared seams: `U18` (`cache.rs` key), `U23`/`U26` (worker/cell linking), `U12`/`U15` (arena vs host handles), `U25` (`check-lockfiles` & `doctor`) |
+| [`PLAN_avm_pkg.md`](PLAN_avm_pkg.md) | **Packaging / CAS / signing / cell-linking plane for U25 & U26** | Sprints 6–9 shipped (`avm-manifest` v1–v3 Ed25519 signing + `--allow-signer`, `.avm` cells, `cps2cell`, `avm-exec` `linker.rs` + `load_with_bti` `LFI-4002` + probed `pivot_root`, four-stage hermetic bootstrap). Links both Austral CPS cells and LFI Rust+`cap-std` cells through AustralVM |
+| [`docs/spectrum_plan.md`](docs/spectrum_plan.md) & `safestos/cranelift/src/sandbox.rs` | **Optional defense-in-depth OS / hypervisor isolation for U26** | `sandbox.rs` (Linux user/net/ipc namespaces + `no_new_privs` + seccomp-bpf + Landlock) and Cloud-Hypervisor / Uhyve / Hermit unikernels |
+| [`PLAN_umbrella_bend.md`](PLAN_umbrella_bend.md) (UB01 only) | **Descoped (2026-12-04); all Bend work paused** | Non-Bend `U32` compiler-oracle card descoped (no general umbrella compiler needed); `../rust` kept read-only |
 
 ### 1.2 Paused / excluded: Bend language integration
 
@@ -181,15 +211,15 @@ compilation:
   `Result[T, E]` via out-pair `[tag, payload]` read from `union_layouts`, with
   static refusal sentinel recognition and `Compiler_cps.ml` release tracking.
 
-**Critical architectural improvement (`U10b` / UR15):** Currently, generated
-adapter crates compile with `rustc --extern austral_cranelift_bridge=...`
-resolved via `current_exe().parent()/deps/*.rlib`. That pulls Cranelift, Cedar,
-rustls, and `unfer_ffi` into every adapter cdylib (~585 MB per generation,
-~20 min test link times). Extract the pure adapter runtime (`adapters.rs`,
-`handles.rs`, `callbacks.rs`) into a zero-heavy-dependency crate
-**`safestos/adapter-rt` (`avm-adapter-rt`)**, re-exported by
-`austral_cranelift_bridge`, and pass its explicit staged/installed `.rlib` path
-to `rustc`. Target size per adapter cdylib: **< 1 MB**, compile time **< 2 s**.
+**Adapter runtime split (`U10b` / UR15, shipped 2026-11-27):** Generated
+adapter crates previously pulled the full `austral_cranelift_bridge`
+dependency graph (~543 MB per cdylib). The pure adapter runtime
+(`adapters.rs`, `handles.rs`, `callbacks.rs`) now lives in the `libc`-only
+crate **`safestos/adapter-rt` (`avm-adapter-rt`)**, re-exported by
+`austral_cranelift_bridge`. Generated adapter crates compile against
+`libavm_adapter_rt.rlib` alone (measured **559 KB** cdylib in **0.23 s**).
+Install-prefix discovery and ABI-version symbol checking across the bridge and
+`avm-adapter-rt` remain owned by `U25`.
 
 Generated descriptor, Rust wrapper and Austral declaration should come from one
 schema with independent golden vectors and direct Rust call tests. Unsupported
@@ -237,6 +267,13 @@ never authorization verdicts.
 
 ### 2.6 Considered and not adopted (from `PLAN_valen.md` §6)
 
+- **General cross-language umbrella compiler (owner decision 2026-12-04):** Not
+  needed. In Rust, `cap-std` (`capstd_mod.rs`, `--features capstd`) is
+  sufficient for capability coupling, and portable/untrusted Rust+`cap-std`
+  modules are compiled as LFI-sandboxed `.avm` cells and linked through
+  AustralVM (analogous to WASM/WASI) instead of building a general umbrella
+  compiler, `rustc_driver` direct-import oracle (`U32`), async host integration
+  (`U31`), or compiler-synthesized methods/`Drop`/generics/callbacks.
 - **Patched `rustc` / `per-instance-mir` in the default stable path:** Not
   adopted; we do not maintain a fork of `valen-lang/rust` (`../rust` is a
   read-only reference only, §3.3 & `U32`).
@@ -248,99 +285,129 @@ never authorization verdicts.
 - **`.valen` source compatibility:** Design ideas are adapted cleanly; no source
   code is copied from `../Valen` or `../rust`.
 
+### 2.7 Cross-plan compatibility contract (`PLAN_avm_pkg.md` & `plan_lfi.md`)
+
+1. **Single cryptographic identity layer (`avm-manifest` Ed25519 + SHA-256 trust pins):**
+   `safestos/pkg/avm-manifest` (v1/v2/v3) and `avm-cas/src/crypto.rs` already
+   implement canonical unsigned hashing, Ed25519 signatures, and `--allow-signer`
+   allowlist verification for manifests, `.avm` cells, and `GAVMPK01` packs.
+   `U25` aligns signed bundle manifests (`trusted.library_sha256`,
+   `descriptor_sha256`, `D24`) with `avm-manifest` v3 + `.avm` cells rather than
+   inventing a second signing format, and [`plan_lfi.md`](plan_lfi.md) (§2c, Open
+   Decision 6) reuses `avm-manifest` keys if third-party trust-tier attestation is
+   ever added alongside deployer-enforced `[limits] ipc`.
+2. **Unified layered isolation & worker stack (reconciling existing processes):**
+   - **Layer 0 (Admission):** LFI L1 (`lib/Cps_audit.ml` + Why3 `lib/Cps_gate.ml`,
+     `LFI-2001`/`LFI-2002`), `avm-pkg` `lib/Totality.ml` (`--pkg-totality`),
+     `HardwareBoundsGate` (UL4b), LFI L4 `audit_direct_calls` (`LFI-4001`), and
+     `avm-exec` Cedar `Execute`/`Call:<symbol>` pre-load checks (`EPERM`).
+   - **Layer 1 (In-code bounds & metering — pure/kernel Austral CPS):** LFI L2
+     fuel (`[limits] fuel`), L3 checked memory (`--lfi-sandbox` + `select_spectre_guard`),
+     L4 BTI (`AVM_LFI_BTI=1`, `bti c` + `PROT_BTI`, `avm-exec` `load_with_bti`
+     `LFI-4002` + `AVM_CELL_BTI=1`), L5 `x21` pinned arena base, and L6 per-module
+     `PROT_NONE`-guarded bump arena (`[limits] arena_bytes`, `LFI-6001`).
+   - **Layer 2 & WASM-analogous Rust+`cap-std` linking (reconciling existing processes):**
+     - **Primary untrusted/portable Rust path (analogous to WASM/WASI):**
+       Rust+`cap-std` modules compile to LFI-sandboxed native code packaged as
+       signed `.avm` cells (`avm-manifest` Ed25519 + Cedar capability table),
+       verified at load (`lfi-verify` + `avm-exec` `load_with_bti` `LFI-4002` +
+       Cedar `Execute`/`Call:<symbol>`), and linked alongside Austral `.avm`
+       cells through AustralVM (`avm-exec/src/linker.rs` +
+       `safestos/cranelift/src/bin/cps_worker.rs` fd 3/4/5 + `ipc.rs` `LFIM`
+       port/ring). Just as WASI gives WASM modules capability handles while WASM
+       enforces linear-memory and control-flow safety, `cap-std` (`capstd_mod.rs`,
+       `--features capstd`) provides the Rust capability coupling while LFI
+       enforces memory bounds (`x21` + `PROT_NONE` guards), CFI (`bti c` +
+       `lfi-verify`), and fuel/call mediation (`UK-4001`).
+     - **`trusted-native` adapter path (`umbrella_worker`):**
+       `umbrella/src/bin/umbrella_worker.rs` (U23 `AWKR` framing) remains the
+       one-generation-per-process supervisor for existing mixed Austral +
+       trusted Rust provider/adapter cdylibs (`--project`, `--provider`,
+       `--adapter`, `cap-std`/`rs_cap_*` handles, `RLIMIT_AS` 4 GiB JIT virtual
+       window, deadlines, `kill(-pgid, SIGKILL)`).
+     - **OS / hypervisor defense-in-depth:**
+       `safestos/pkg/avm-exec/src/runner.rs` (zero-`unsafe` `unshare(1)` + probed
+       `pivot_root` + Cedar `EPERM` + `memfd` `--image /dev/fd/<n>`),
+       `safestos/cranelift/src/sandbox.rs` (Linux namespaces + `no_new_privs` +
+       seccomp-bpf + Landlock), and [`docs/spectrum_plan.md`](docs/spectrum_plan.md)
+       VMs/unikernels wrap workers where stronger OS/VM containment is desired.
+   - **U26 convergence rule:** Do **not** build a general umbrella compiler or
+     a general untrusted-Cargo/arbitrary-cdylib sandbox. `U26` routes untrusted
+     Austral and Rust+`cap-std` modules through **LFI-sandboxed `.avm` cells
+     linked through AustralVM** (`cps_worker` + `LFIM` port mode + `avm-exec`
+     `linker.rs`/`load_with_bti` + `lfi-verify` + `cap-std` host handles), with
+     optional `pivot_root` / `sandbox.rs` / VM defense-in-depth.
+3. **Compiler flags & `cache.rs` key integrity:** `umbrella/src/frontend.rs`
+   presently invokes `compile --use-cps-jit --emit-cps-only --emit-cps-bundle
+   --target-type=tc` (+ `--liquid-required`) and `umbrella/src/cache.rs`
+   (`SCHEMA = "umbrella.frontend-cache/1"`) hashes only those inputs. Before
+   enabling any LFI-hardened or totality-checked Umbrella profile (`U25`/`U26`),
+   `frontend.rs` must pass `--lfi-sandbox` / `--pkg-totality` explicitly and
+   scrub ambient `AVM_LFI_*` env vars when unrequested (mirroring D18), and
+   `cache.rs` must bump `SCHEMA` and hash `--lfi-sandbox`, `AVM_LFI_ALLOW`/`DENY`,
+   `AVM_LFI_BTI`, `AVM_LFI_PINNED_REG`, `AVM_FUEL_BUDGET`, and `--pkg-totality`
+   so hardened and unhardened CPS bundles can never collide in cache.
+4. **Memory model boundary (LFI guest bump arena vs `avm-adapter-rt` Rust heap):**
+   Under LFI L6, `au_alloc`/`au_calloc` bump-allocate in the guest arena with
+   **`au_free` as a no-op** (`LFI-6001` on exhaustion), whereas Umbrella wrappers
+   allocate on the Rust heap (`HandleRegistry<T>`, checked-union `Box<[u64; 2]>`
+   released via `<symbol>__free`, owned `String`). The two allocators are strictly
+   disjoint: neither may free the other's allocations. Combining `--lfi-sandbox`
+   with Rust adapters requires checking guest `(ptr, len)` spans against
+   `[arena_base, arena_base + arena_len)` (or copying over IPC), copying
+   `<symbol>__checked` out-pairs into the guest arena (sandboxed code cannot
+   `__sandbox_load` a Rust-heap box), and sizing `arena_bytes` / worker lifetime
+   for no-op `au_free`.
+5. **Toolchain, Cranelift 0.138 & lockfile hygiene:** LFI L4 bumped
+   `safestos/cranelift` to Cranelift **0.138.0**; `umbrella/Cargo.lock` and
+   `fuzz/Cargo.lock` are synced and guarded by `scripts/check-lockfiles` (`U25`).
+   `safestos/pkg` remains Cranelift-free (spawning `cps2cell`), and `safestos/adapter-rt`
+   remains `libc`-only (`U10b`).
+
 ---
 
-## 3. Implementation audit (2026-11-27): `umbrella/` & `../rust`
+## 3. Implementation audit (2026-11-27, reconciled 2026-12-04): `umbrella/` & `../rust`
 
 ### 3.1 Historical findings (`UR01`–`UR14`) reconciliation
 
-| Finding | Original defect (`docs/UMBRELLA_PRODUCTION_REVIEW.md`) | Status on 2026-11-27 |
+| Finding | Original defect (`docs/UMBRELLA_PRODUCTION_REVIEW.md`) | Status on 2026-12-04 |
 |---|---|---|
-| UR01 | `cap-std` unwired; `rust_kv/run_demo.sh` printed fake PASS | **Closed for the demo (2026-11-28).** `cap_fs` compiled demo + `openat` rights + quota + net policy work; `rust_kv` is now a real `--project` workflow (`RustKv.aum` + `kvlib.rs`) matched against `reference.rs`, with `HAR02` requiring the marker a completed run writes and still rejecting the old fake-PASS transcript |
-| UR02 | Accepted FFI types exceeded I64 word ABI | **Closed for scalars/buffers/unions.** `TypingPass.ml` + `U11`/`U12`/`U15` mediate via versioned wrappers; aggregates remain rejected |
+| UR01 | `cap-std` unwired; `rust_kv/run_demo.sh` printed fake PASS | **Closed (`U22`, 2026-11-28).** `cap_fs` + `run_project.sh` + real `--project` `rust_kv` (`RustKv.aum` + `kvlib.rs`) matched against `reference.rs`, with `HAR02` rejecting the old fake-PASS transcript |
+| UR02 | Accepted FFI types exceeded I64 word ABI | **Closed for scalars/buffers/text/unions.** `TypingPass.ml` + `U11`/`U12`/`U15`/`U21` mediate via versioned wrappers; aggregates remain rejected |
 | UR03 | `Rust_Ownership` erased with free raw pointers | **Partially closed.** `U13`/`U14` linear `WidgetHandle`/`View` + `HandleRegistry`; static/negative view fixtures remain (U14) |
-| UR04 | Cargo picked first `.so`/`.dylib`/`.dll` | **Closed (`cargo.rs`), with minor stream gaps (UR19)** |
-| UR05 | `RTLD_GLOBAL` + process-global symbol resolution | **Closed for driver/adapters (`RTLD_LOCAL` + `ProviderSet` + absolute `DT_NEEDED`);** legacy global fallback & `bind` remain (UR18/UR20) |
+| UR04 | Cargo picked first `.so`/`.dylib`/`.dll` | **Closed (`cargo.rs` + `U06b` `build-finished`/`cdylib`/ELF checks)** |
+| UR05 | `RTLD_GLOBAL` + process-global symbol resolution | **Closed for project/supervised/adapter paths (`RTLD_LOCAL` + `ProviderSet` + `adapters::register_exports`);** legacy no-project fallback & `adapters::bind` remain (UR18/UR20) |
 | UR06 | Cargo/dlopen ran before manifest checks | **Closed (`project.rs` + `policy::preflight` + `trust::verify_*`)** |
 | UR07 | Entry names unchecked; empty fallback | **Closed (`compile_entry_i64`)** |
-| UR08 | Multi-module last-writer-wins; advisory C fallback | **Partially closed (`--emit-cps-only` + `--emit-cps-bundle` + Kahn order);** multi-package/duplicate short names remain (U17) |
-| UR09 | Predictable `/tmp/umbrella-<pid>.cps`; raw `Command::output()` | **Partially closed (`Staging` for front-end, `process.rs` for front-end);** `cargo_build`/`adapters.rs` still un-migrated (UR16) |
-| UR10 | Global `safestos_load_auth_manifest` merging | **Partially closed (`InstanceContext` + `auth::enter_caller`);** legacy global install & single-process state remain (UR20) |
-| UR11 | `JIT_PANIC` / last-error unchecked; no cdylib panic tests | **Partially closed (`__checked` + `STATUS_PANIC`; driver refuses `JIT_PANIC` since U15 completion);** no worker supervisor (U23) |
-| UR12 | Prefix/lossy CLI parsing; wrong exit codes | **Mostly closed (`cli.rs`);** `main.rs:761` call-denial still exits `2` instead of `1` (UR18) |
-| UR13 | No `--locked`/offline; checkout path assumptions | **Partially closed (`--locked`/`--offline`/cache);** relocatable packaging & `doctor` pending (U25) |
-| UR14 | No umbrella test suite | **Partially closed (17 test files + `scripts/test-umbrella`);** 12 of 17 unwired and counts stale (UR21) |
+| UR08 | Multi-module last-writer-wins; advisory C fallback | **Partially closed (`--emit-cps-only` + `--emit-cps-bundle` + Kahn order);** multi-package/duplicate short names & worker multi-module bundles remain (`U17`/`U23`) |
+| UR09 | Predictable `/tmp/umbrella-<pid>.cps`; raw `Command::output()` | **Closed (`U06b`, 2026-11-28).** `process::run` (8 MiB capture cap, pipe-drain grace) and `Staging` now wrap `cargo_build`, `adapters::build_at`, `nm`, `toolchain_probe`, and adapter build dirs |
+| UR10 | Global `safestos_load_auth_manifest` merging | **Contained in production profile (`U23`, 2026-11-29).** Supervised `umbrella_worker` runs one generation per process with isolated manifest/provider/capability install; legacy in-process path still calls `safestos_load_auth_manifest` (UR20) |
+| UR11 | `JIT_PANIC` / last-error unchecked; no cdylib panic tests | **Closed (`U15` completion, 2026-11-28 + `U23`, 2026-11-29).** `run_entry` checks `JIT_PANIC` + `cranelift_last_error()`; native traps/hangs/crashes are isolated per worker in `umbrella_worker` |
+| UR12 | Prefix/lossy CLI parsing; wrong exit codes | **Closed (`cli.rs` + `U06b`, 2026-11-28).** Call denial now exits `1`, leaving exit `2` for usage errors |
+| UR13 | No `--locked`/offline; checkout path assumptions | **In progress (`U25`, started 2026-12-04).** `--locked`/`--offline`/cache, `scripts/check-lockfiles` (Cranelift 0.138 sync), and `umbrella doctor` landed; ABI version detection, `DT_NEEDED`/open-fd pinning, `avm-manifest` signing, and relocatable packaging remain |
+| UR14 | No umbrella test suite | **Closed (`U00b`, 2026-11-27 + `U24`, 2026-12-01).** All `umbrella/tests/*.rs` wired in `scripts/test-umbrella`; `build` (30/30), `robustness` (8/8), `mutation` (10/10), `nightly` (5/5 Miri/ASan), and 10 coverage-guided `fuzz/` targets active |
 
-### 3.2 New findings (`UR15`–`UR24`) from the 2026-11-27 code audit
+### 3.2 Findings (`UR15`–`UR24`) from the 2026-11-27 audit — reconciled 2026-12-04
 
 - **UR15 (P0 — Adapter link bloat & non-relocatable discovery):**
-  `umbrella/src/adapters.rs:38-66` (`bridge_rlib()`) globs
-  `current_exe().parent()/deps/libaustral_cranelift_bridge*.rlib`, linking the
-  entire Cranelift/Cedar/rustls/`unfer` dependency graph into every generated
-  adapter cdylib (~585 MB per generation, noted at `adapters.rs:154`; ~20 min
-  per `cargo test` run in `umbrella`). **Fix:** `U10b`, `U25`.
+  `umbrella/src/adapters.rs:38-66` (`bridge_rlib()`) pulled the full Cranelift/Cedar/rustls/`unfer` graph (~585 MB per generation, ~20 min `cargo test` link time).
+  **Partially closed (`U10b` 2026-11-27 + `U25` `umbrella doctor` 2026-12-04):** generated adapters link `safestos/adapter-rt` (`avm-adapter-rt`, 559 KB in 0.23 s); relocatable install prefix packaging, ABI version symbols, and open-fd pinning remain in **U25**.
 - **UR16 (P1 — Unwired child supervision, unbounded pipe drain & predictable adapter scratch):**
-  `umbrella/src/main.rs:242,268` (`cargo_build`), `adapters.rs:129`
-  (`build_at`), `trust.rs:108` (`nm`), and `cache.rs:328` (`toolchain_probe`)
-  still use raw `Command::output()`. `process.rs:57-65,116-123` uses unbounded
-  `read_to_end` and blocks in `out_rx.recv()` after the deadline loop if a
-  grandchild kept the pipe open. `adapters.rs:230,252` writes to
-  `temp_dir()/umbrella-adapters-<pid>-<gen>` via `create_dir_all` + `atexit`
-  instead of `staging::Staging`. **Fix:** `U06b`.
+  **Closed (`U06b`, 2026-11-28):** `cargo_build`, `build_at`, `nm`, and `toolchain_probe` migrated to `process::run` (8 MiB capture limit, 1 s pipe-drain grace), and adapter builds use `Staging`.
 - **UR17 (P0 — `execute_function` / `JIT_PANIC` unchecked in driver):**
-  `umbrella/src/main.rs` printed `RESULT {result}` (and JSON `"done"`) without
-  checking `cranelift_last_error()` or `JIT_PANIC` (`i64::MIN`), so a panicking
-  helper became `RESULT -9223372036854775808` instead of an error; that block
-  was duplicated. **Closed (`U15` completion, 2026-11-28):** both call sites run
-  through `run_entry`, which clears the error slot, calls `execute_function`,
-  and exits `1` with a typed error event when `JIT_PANIC` carries a message; a
-  legitimate `i64::MIN` domain result leaves the slot clear and is returned.
+  **Closed (`U15` completion, 2026-11-28):** both call sites run through `run_entry`, which clears the error slot, calls `execute_function`, and exits `1` with a typed error event when `JIT_PANIC` carries a message; a legitimate `i64::MIN` domain result leaves the slot clear and is returned.
 - **UR18 (P1 — Call-denial exit code `2`, missing `TextAdapter` driver wiring & residual `RTLD_GLOBAL`):**
-  `main.rs:761` exits with code `2` (reserved for usage errors) on runtime
-  policy call denial instead of `1`. `main.rs:337-345,927-932` parses scalars,
-  buffers, and handles, omitting `TextAdapter` (`abi text 1`) on the module run
-  path (`read_descriptor_document` includes it only for `--descriptor-document`).
-  `main.rs:744-753` (no-project path) and `adapters.rs:431-432` (`adapters::bind`)
-  still call `policy::dlopen` (`RTLD_GLOBAL`). **Fix:** `U03`, `U06b`, `U08`, `U21`.
+  **Substantially closed (`U06b` + `U21`, 2026-11-28):** call denial now exits `1`, and `TextAdapter` (`abi text 1`) is wired in the driver run path with `ordinary_library`. Only legacy no-project `policy::dlopen` (`main.rs`) and `adapters::bind` (`RTLD_GLOBAL`) remain (`U08`/`U23`).
 - **UR19 (P1 — Cargo stream & target validation gaps):**
-  `cargo.rs:271-344` ignores `build-finished.success`, does not verify
-  `target.kind` contains `"cdylib"` on matched stream events, matches
-  `.dll`/`.dylib` without host ELF/arch validation (`BLD05`), and logs rather
-  than enforces `RUSTFLAGS`/`.cargo/config.toml` policy in strict mode (`PKG07`).
-  **Fix:** `U05`/`U06b`, `U25`, `U27`.
+  **Substantially closed (`U06b`, 2026-11-28):** `build-finished.success`, `target.kind` `"cdylib"`, and host ELF/arch checks before mapping are enforced. Only strict `RUSTFLAGS`/`.cargo/config.toml` enforcement (`PKG07`, `U25`) and full `x86_64`/`aarch64` cross-target matrix (`U27`) remain.
 - **UR20 (P1 — Residual process-global state & in-process execution):**
-  `main.rs:378` still calls process-global `safestos_load_auth_manifest`;
-  `provider.rs:100` and `adapters.rs:307` mutate the global static symbol
-  registry; `adapters.rs:328` keeps global `LOADED`; no supervised worker
-  process exists yet. **Fix:** `U09`, `U23`.
+  **Contained in supervised profile (`U23`, 2026-11-29):** `umbrella_worker` runs one generation per worker process (`AWKR` IPC, `RLIMIT_AS`, deadlines, `kill(-pgid, SIGKILL)`, `--project`/`--provider`/`--adapter`); legacy in-process runs still touch global state (`safestos_load_auth_manifest` / `LOADED`) when `--supervised` is not selected.
 - **UR21 (P1 — Test harness drift):**
-  `umbrella/tests/` contains 17 integration test files (`buffer_roundtrip`,
-  `cache`, `callbacks_retained`, `cargo_select`, `checked_adapters`, `cli`,
-  `distributed_request`, `distributed_tls`, `either_adapters`,
-  `either_allocations`, `entry`, `handles`, `interface`, `linking`, `policy`,
-  `scalar_roundtrip`, `text_adapters`), yet `scripts/test-umbrella` wires only
-  5 of them, pins stale test counts (`SUITE_UMBRELLA_CLI` at 6 vs 9 in U21;
-  `SUITE_UMBRELLA_ENTRY` at 4 vs 12 in U18), and leaves 6 of 9 lanes empty.
-  **Fix:** `U00b`, `U28`.
-- **UR22 (P1 — Sibling `../unfer` build coupling):**
-  `umbrella/Cargo.toml` pulls default bridge features (`unfer-kernel` →
-  `../../../unfer/unfer_ffi`) and `safestos/cranelift/Cargo.toml` unconditionally
-  depends on `unfer_protocol`. When `../unfer` is dirty/mid-merge, default
-  umbrella builds fail, forcing ad-hoc reduced-feature commands
-  (`cedar,tier1-rs`). Meanwhile `safestos/cranelift/src/capstd_mod.rs` now
-  implements Linux `openat`/`O_NOFOLLOW` directly without requiring the
-  offline-missing `cap-std` crate (though `tests/capstd_tests.rs` still sits
-  behind `capstd`). **Fix:** `U00b`, `U19`, `U25`.
+  **Closed (`U00b`, 2026-11-27 + `U24`, 2026-12-01):** all integration suites and pinned counts are wired in `scripts/test-umbrella` (`build` 30/30, `robustness` 8/8, `mutation` 10/10, `nightly` 5/5); PR CI scheduling (`U28`) remains.
+- **UR22 (P1 — Sibling `../unfer` build coupling & lockfile drift):**
+  **Partially closed (`U00b` 2026-11-27 + `U25` `check-lockfiles` 2026-12-04):** `umbrella/Cargo.toml` isolates `--no-default-features` standalone builds while keeping `default = ["full-bridge", "cedar"]`; `scripts/check-lockfiles` catches `umbrella`/`fuzz` lock drift after bridge updates (`0.131 → 0.138`); `U25` packaging / `DT_NEEDED` binding and full `safestos/pkg` / `adapter-rt` lock awareness remain.
 - **UR23 (P2 — JIT memory-builtin lowering gap):**
-  `examples/modules/cap_fs/CapFs.aum` was restricted to a byte-for-byte copy
-  because `positiveOffset`/`load`/`store` lowered to unresolved `__embed$2`
-  under the JIT. **Closed (`U22`, 2026-11-28):** `Compiler_cps.ml` lowers the
-  three `Austral.Memory` embeds to `Deref` (0x20), `Store` (0x30, as an
-  `MDiscarding` statement) and `Add`, so the regenerated `module.cps` contains
-  no `__embed` and the module increments complete words in place; the run
-  matches the independent `reference.rs` oracle (23 bytes), tracks a perturbed
-  input (31 bytes), refuses `../outside/sentinel.txt` and the ungranted
-  `rs_cap_write` load (`UK-4001`).
+  **Closed (`U22`, 2026-11-28):** `Compiler_cps.ml` lowers `positiveOffset`/`load`/`store` to `Add`, `Deref` (0x20), and `Store` (0x30), so `examples/modules/cap_fs` increments complete words in place without `__embed` and matches the independent `reference.rs` oracle.
 - **UR24 (P2 — Audit of `../rust` fork `c6f757802519a0fc2619dd79e0be879601899b06`):**
   Inspected directly at `/home/leo/Projects/rust` (branch `per-instance-mir`,
   unbuilt — no `build/` directory, 7 files, +95/-3 lines over Jan 2026 nightly
@@ -1882,13 +1949,23 @@ mismatch, relocatable packaging, and item 3's tampering/prefix tests remain).
 **Files:** **new** `umbrella doctor` command, bundle/install layout,
 `safestos/pkg/` (`PLAN_avm_pkg.md`) & `D24` claim manifest integration.
 
-1. Bind `Cargo.lock`/features/target, compiler/bridge/`avm-adapter-rt`/schema
-   ABI versions, provider sha256, and relevant transitive native `DT_NEEDED`
-   identities; close TOCTOU replace windows via immutable staging/open-fd pinning.
-2. Package into a fresh relocatable prefix (removing `../austral` and
-   `current_exe()/deps` assumptions); add `umbrella doctor` to diagnose missing
-   or version-mismatched tools/libs without running target code. Align signed
-   bundle manifests with `PLAN_avm_pkg.md` (`.avm` cells) and `PLAN_distributed_security.md` D24.
+1. Bind `Cargo.lock`/features/target (extending `scripts/check-lockfiles`
+   awareness to `safestos/adapter-rt` and standalone `safestos/pkg` alongside
+   Cranelift 0.138, and keeping `capstd` / `cap-std` enabled where Rust
+   capability handles are needed), compiler/bridge/`avm-adapter-rt`/schema ABI
+   versions, provider sha256, and relevant transitive native `DT_NEEDED`
+   identities; close TOCTOU replace windows via immutable staging/open-fd
+   pinning. Also thread and hash LFI (`--lfi-sandbox`, `AVM_LFI_*`,
+   `AVM_FUEL_BUDGET`) and `--pkg-totality` compiler flags in `frontend.rs` /
+   `cache.rs` (`SCHEMA` bump, §2.7) before enabling any LFI-hardened profile.
+2. Package into a fresh relocatable prefix for the Austral + LFI cell-linking
+   toolchain (removing `../austral` and `current_exe()/deps` assumptions);
+   extend `umbrella doctor` to detect version mismatches (reading compiled
+   bridge/`avm-adapter-rt` version symbols) and optionally report `cps_worker`
+   (`plan_lfi.md` L7) and `cps2cell` (`PLAN_avm_pkg.md`) without running target
+   code. Align signed bundle manifests with `safestos/pkg/avm-manifest` Ed25519
+   + `.avm` cells (`PLAN_avm_pkg.md`, single signing format) and
+   `PLAN_distributed_security.md` D24.
 3. Test offline locked rebuilds, moved install prefix, `RUSTFLAGS`/`LD_PRELOAD`
    tampering, and mismatched bridge/`avm-adapter-rt` handshake refusals.
 
@@ -1915,22 +1992,35 @@ See [`docs/umbrella/EXECUTION.md`](docs/umbrella/EXECUTION.md#u25--umbrella-doct
 **Accept:** Installed demo runs outside the source checkout; wrong versions or
 tampered transitive dependencies fail handshake before execution.
 
-### U26 — Validate an untrusted-native/build isolation profile
-**Status:** `pending`. **Depends:** U02/U19/U20/U23.
-**Cases:** RUN02/RUN04/RUN05/RUN06. **Files:** `safestos/cranelift/src/sandbox.rs`,
-`cloud_hypervisor_vm/` / [`docs/spectrum_plan.md`](docs/spectrum_plan.md),
-untrusted build & runtime escape fixtures.
+### U26 — Link LFI-sandboxed Rust+`cap-std` modules through AustralVM (WASM-analogous isolation)
+**Status:** `pending` (reframed 2026-12-04: replaces general untrusted-Cargo/cdylib umbrella sandbox). **Depends:** U02/U19/U20/U23 (`plan_lfi.md` L1–L7/L9, `PLAN_avm_pkg.md` `avm-exec` `linker`/`loader`/`Runner`).
+**Cases:** RUN02/RUN04/RUN06. **Files:** `safestos/cranelift/src/bin/cps_worker.rs`,
+`safestos/cranelift/src/ipc.rs`, `safestos/cranelift/src/capstd_mod.rs`,
+`safestos/cranelift/src/sandbox.rs`, `safestos/pkg/avm-exec/src/{linker,loader,runner}.rs`,
+`umbrella/src/{frontend,cache}.rs`, [`docs/spectrum_plan.md`](docs/spectrum_plan.md).
 
-1. Wire explicit isolation tiers for `untrusted-native`: OS confinement via
-   `safestos/cranelift/src/sandbox.rs` (user/net/ipc namespaces, `no_new_privs`,
-   seccomp-bpf, Landlock) and/or hypervisor VM/unikernel isolation via
-   [`docs/spectrum_plan.md`](docs/spectrum_plan.md) (Cloud-Hypervisor / Uhyve /
-   Hermit). Specify mounts, network proxy, resource caps, and capability RPC.
-2. Isolate **both** Cargo build scripts/proc macros (`RUN05`) and runtime native
-   execution (`RUN04`); test ambient `std::fs`, raw sockets, `.init_array`
-   escapes, fork bombs, and memory exhaustion.
-3. Keep `untrusted-native` disabled in preflight until its escape suite passes
-   on the target host.
+1. **Primary untrusted Rust path (analogous to WASM/WASI, §2.7):** link
+   **LFI-sandboxed Rust+`cap-std` `.avm` cells through AustralVM** rather than
+   building a general umbrella compiler or arbitrary-cdylib sandbox:
+   - Rust+`cap-std` modules compile to LFI-sandboxed `.avm` cells signed via
+     `avm-manifest` Ed25519 with declared imports/exports and Cedar capabilities.
+   - AustralVM verifies LFI invariants (`lfi-verify` / `Cps_audit` + `load_with_bti`
+     `LFI-4002` + Cedar `Execute`/`Call:<symbol>`), links cells through
+     `avm-exec/src/linker.rs` / bridge, and runs in `cps_worker` (`L7`) + `LFIM`
+     `port` IPC (`ipc.rs`), passing `cap-std` host capability handles across the
+     boundary (analogous to WASI file descriptors).
+   - Ensure `frontend.rs` / `cache.rs` thread and hash LFI flags (`--lfi-sandbox`,
+     `AVM_LFI_*`, `AVM_FUEL_BUDGET`) and keep the disjoint-allocator contract
+     between LFI's bump arena and host `cap-std` / adapter handles.
+2. **Optional OS / VM defense-in-depth:** wrap `cps_worker` or legacy native
+   workers in `avm-exec` `Runner::hermetic` (probed `pivot_root`),
+   `safestos/cranelift/src/sandbox.rs` (namespaces + `no_new_privs` + seccomp-bpf +
+   Landlock), or [`docs/spectrum_plan.md`](docs/spectrum_plan.md) VMs when
+   multi-tenant VM isolation is required. General untrusted Cargo build-script
+   sandboxing (`RUN05` for arbitrary un-LFI'd `build.rs`/proc-macros) is not
+   required once untrusted Rust arrives as pre-built, LFI-verified `.avm` cells.
+3. Keep raw `untrusted-native` `dlopen` disabled in preflight; admit untrusted
+   Rust modules only through the verified LFI `.avm` cell path.
 
 **Accept:** Every promised escape fixture executes and has its marker blocked.
 
@@ -2002,7 +2092,7 @@ paths or unverified claims.
 regression budgets.
 
 ### U31 — Optional asynchronous host integration
-**Status:** `pending` (extension). **Depends:** U16/U20/U23.
+**Status:** `descoped` (owner decision 2026-12-04 — no general umbrella compiler needed). **Depends:** U16/U20/U23.
 **Cases:** API08. **Files:** future/task handle adapter, worker protocol, cancel tests.
 
 1. Keep Rust futures/executor state inside the host; expose linear pending/result
@@ -2014,7 +2104,7 @@ regression budgets.
 product supports synchronous adapters only.
 
 ### U32 — Optional pinned Rust type-oracle/direct-import plugin
-**Status:** `pending` (extension). **Depends:** U10/U10b/U14/U17/U25/U27.
+**Status:** `descoped` (owner decision 2026-12-04 — no general umbrella compiler needed; portable/untrusted Rust+`cap-std` modules link through AustralVM as LFI-sandboxed `.avm` cells instead of direct `rustc_driver` MIR/ABI import). **Depends:** U10/U10b/U14/U17/U25/U27.
 **Cases:** ORC01–ORC06. **References (strictly read-only):** `../Valen`
 (`b2aa19bd`), `../rust` (`c6f757802519a0fc2619dd79e0be879601899b06`, UR24 &
 §3.3); keep both reference checkouts strictly read-only and unmodified.
@@ -2056,16 +2146,31 @@ host's provider/capability boundary; ordinary projects never require it.
 
 ## 7. Debugging order, recommended execution queue and stop rules
 
-### 7.1 Prioritized execution queue (from 2026-11-27 state)
+### 7.1 Prioritized execution queue (from 2026-12-04 state)
 
-1. **`U10b` (`avm-adapter-rt` extraction)** — fixes P0 link bloat (UR15: ~585 MB → <1 MB, ~20 min → <2 s) and unblocks fast iteration + U25.
-2. **`U00b` (harness sync + standalone feature decoupling)** — wires all 17 `umbrella/tests/` suites and fixes stale pins (UR21, UR22).
-3. **`U06b` (child supervision, pipe bounds, staging, Cargo checks, exit code)** — closes UR16, UR18 (`2` → `1`), UR19.
-4. **`U15` completion (`JIT_PANIC` + `cranelift_last_error()` check in `main.rs`)** — closes UR17 (P0).
-5. **`U21` + `U22` completion (ordinary Rust library demo, real `rust_kv` e2e)** — closed (2026-11-28) except the scoped callback and compiler-emitted `abi text`/generated Austral bindings: UR23, the driver-side `TextAdapter` wiring, the ordinary-library demo (`SUITE_UMBRELLA_ORDINARY_LIBRARY`), the `--project` cap_fs + loopback workflow and the real `rust_kv` e2e are measured.
-6. **`U23` (supervised worker processes)** — contains UR20 global state and makes U24 crash/fuzz testing safe.
-7. **`U24` → `U25` (with D24 + `avm-pkg` seam) → `U27` → `U28` → `U29` → `U30` (R4 release gate)**.
-8. **Optional post-R4 tracks:** `U26` (`R4-isolated`), `U31` (async), `U32a` (stock `rustc_driver` descriptor oracle).
+1. **Completed 2026-11-27..2026-12-01 (`U10b`, `U00b`, `U06b`, `U15`, `U21`/`U22`, `U23`, `U24`):**
+   - `U10b` (`avm-adapter-rt`: 559 KB cdylib, 0.23 s) — done.
+   - `U00b` (all 17+ `umbrella/tests/` suites wired + standalone `--no-default-features` decoupled) — done.
+   - `U06b` (child supervision, pipe-drain bounds, `Staging`, Cargo checks, exit code `1`) — done (strict `PKG07` `RUSTFLAGS`/`.cargo/config.toml` enforcement deferred to `U25`).
+   - `U15` UR17 (`run_entry` checks `JIT_PANIC` + `cranelift_last_error()`) — done.
+   - `U21` + `U22` (`TextAdapter` driver wiring, `ordinary_library`, UR23 memory lowering, `cap_fs` `--project` + loopback, real `rust_kv` e2e) — done (compiler `abi text`/callback pragmas remain).
+   - `U23` (`umbrella_worker`, `AWKR` framing, `RLIMIT_AS`, deadlines, 24 supervised capability fixtures) — `implemented with gaps` (multi-module bundles in worker, `revoke_all` verb, mTLS client auth).
+   - `U24` (8 fixed-seed corpora, 10/10 mutation controls, Miri/ASan nightly lane, 10 coverage-guided `fuzz/` targets with minimized corpora) — `passed within stated profile` (commit `--fuzz-dir fuzz` weekly CI fix).
+2. **`U25` completion (`implemented with gaps`, started 2026-12-04):** build on
+   landed `scripts/check-lockfiles` (Cranelift 0.138) + `umbrella doctor` to
+   finish ABI version symbols & mismatch detection, sha256/`DT_NEEDED`/open-fd
+   pinning, `avm-manifest` Ed25519 + `D24` bundle alignment, relocatable
+   install prefix, `cap-std` default/test alignment, and tampering/prefix tests.
+3. **Core cross-plan milestone (`U26` + `plan_lfi.md` + `PLAN_avm_pkg.md`):**
+   LFI-sandboxed Rust+`cap-std` module linking through AustralVM (WASM/WASI
+   model): finish `lfi-verify` (`plan_lfi.md` L4), `.avm` cell linking
+   (`avm-exec/src/linker.rs` + `load_with_bti` + `cps_worker` + `LFIM` port
+   IPC), `cap-std` opaque capability handles across AustralVM, and
+   `frontend.rs`/`cache.rs` LFI key threading.
+4. **Focused `U27` (`x86_64` + `aarch64` parity) → `U28` (PR CI & coverage
+   inventory) → `U29` (runbooks) → `U30` (budgets & R4 release gate)** over the
+   reduced surface (`trusted-native` + LFI Rust+`cap-std` cell linking).
+   `U31`, `U32`, and general umbrella compiler expansion are **descoped**.
 
 ### 7.2 Debugging order and stop rules
 
@@ -2088,9 +2193,10 @@ the task rather than expanding into a compiler rewrite.
 ## 8. Master execution record & copyable assignment
 
 Reconciled across `PLAN_valen.md` (P0–P3), `docs/umbrella/EXECUTION.md`
-(`U00`–`U22`), and `PLAN_distributed_security.md` / `PLAN_gpu_kernels.md` shared
-seams as of **2026-11-27**. Allowed statuses: `pending`; `reproducing`;
-`implemented with gaps`; `passed within stated profile`; `experimental/unsupported`.
+(`U00`–`U25`), and `PLAN_distributed_security.md` / `PLAN_gpu_kernels.md` /
+`PLAN_avm_pkg.md` / `plan_lfi.md` shared seams as of **2026-12-04**. Allowed
+statuses: `pending`; `reproducing`; `implemented with gaps`; `passed within
+stated profile`; `experimental/unsupported`.
 
 | Task/substep | Case IDs | Status | Source/tool/feature identity | Command and evidence | Oracle/result | Remaining limits |
 |---|---|---|---|---|---|---|
@@ -2165,6 +2271,7 @@ Stop at the next bounded patch.
   [review](docs/DISTRIBUTED_SECURITY_REVIEW.md)),
   [`PLAN_gpu_kernels.md`](PLAN_gpu_kernels.md),
   [`PLAN_avm_pkg.md`](PLAN_avm_pkg.md),
+  [`plan_lfi.md`](plan_lfi.md),
   [`docs/spectrum_plan.md`](docs/spectrum_plan.md),
   [`PLAN_liquid_types.md`](PLAN_liquid_types.md),
   [`PLAN_sota_kernel_verification.md`](PLAN_sota_kernel_verification.md).

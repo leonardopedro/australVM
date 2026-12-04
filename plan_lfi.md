@@ -1,26 +1,53 @@
 # LFI Execution Plan — AustralVM + unfer + termux-app
 
-**Status:** adapted from the original architecture sketch on 2026-12-02, and
-from the dual-mode-IPC / reactive-UI / scaling sketch on 2026-12-04 (§L9–L11).
-**Executed:** L1 (the verified CPS admission gate), L2 (fuel metering, the
-manifest budget, and the shared tail-call budget), L3 (checked
-`__sandbox_load`/`__sandbox_store`, `select_spectre_guard`, front-end emission),
-L7's three halves, the last of which is the exec'd worker, and L9's two
-halves: the host-granted tier (`[limits] ipc`, `LFI-7102`) and the pointer-free
-transport behind it (`src/ipc.rs`: the ring, the port slot table and the wire
-format).
-**Next executable stage:** a device run of the L7 worker (an end-to-end
-`exec` through the sealed arena on hardware), and the Austral-side bindings
-that hand a module its ring (`Address[Nat8]` + role, linear) — the transport
-they would call is in place and measured; L5's ABI decision is answered and its entry path
-is wired (`enter_jit_in` installs the arena base in x21, the sandbox clamp
-reads it), L6 gives each module its own region, and L7 now has: every arena
-mapped `guard | arena | guard` with `PROT_NONE` edges; `[limits] isolate =
-"process"` running each entry in an `exec`'d worker that inherits no host
-address space, mapping only that module's sealed arena; and the termux worker
-with the sealed descriptor, W^X, speculation control, affinity and watchdog.
+**Status:** adapted from the original architecture sketch on 2026-12-02, from
+the dual-mode-IPC / reactive-UI / scaling sketch on 2026-12-04 (§L9–L11), and
+reconciled with [`PLAN_umbrella_production.md`](PLAN_umbrella_production.md) and
+[`PLAN_avm_pkg.md`](PLAN_avm_pkg.md) on 2026-12-04 (§2c).
+- **Owner scope alignment (2026-12-04):** LFI is the execution and sandboxing
+  substrate not only for untrusted Austral CPS modules, but also for **Rust +
+  `cap-std` modules linked through AustralVM (analogous to WASM/WASI)**:
+  `cap-std` defines Rust's capability coupling (like WASI handles), while LFI +
+  `.avm` cell verification (`lfi-verify` + `avm-exec` `load_with_bti` + Cedar
+  `Execute`/`Call:<symbol>`) enforce memory, CFI, fuel, and syscall containment.
+  This replaces the need for a general umbrella compiler or direct-import MIR
+  oracle (`PLAN_umbrella_production.md` `U32` descoped).
+- **Executed:**
+  - **L0 / L1:** Why3-proved CPS admission gate (`lib/why3_plugin/cps_gate.mlw` →
+    `lib/Cps_gate.ml`, `lib/Cps_audit.ml`, `LFI-2001`/`LFI-2002`).
+  - **L2 / L3:** deterministic fuel metering (`[limits] fuel`, `au_fuel_step` /
+    `au_fuel_exhausted`, `austral_reset_fuel`) and checked memory (`--lfi-sandbox`,
+    `__sandbox_load`/`__sandbox_store` with `select_spectre_guard`, `LFI-3001`/`LFI-3002`).
+  - **L4 / L5:** `audit_direct_calls` (`LFI-4001`), Cranelift bump 0.131 → **0.138**
+    for `AVM_LFI_BTI=1` (`bti c` + `PROT_BTI` in JIT, `CaptureModule`/`cps2cell`,
+    `avm-exec` `load_with_bti` `LFI-4002` + `AVM_CELL_BTI=1`, `exec-image-aarch64.rs`),
+    and `x21` pinned arena register (`enable_pinned_reg` + `x18` exclusion +
+    `enter_jit_in` + `sandbox_clamp_addr` via `get_pinned_reg()`).
+  - **L6 / L7:** per-module `PROT_NONE`-guarded bump arena (`guard | arena | guard`,
+    `[limits] arena_bytes`, `LFI-6001`), exec'd worker `safestos/cranelift/src/bin/cps_worker.rs`
+    (`isolation::call_exec`, fd 3 CPS, fd 4 fixed-base sealed memfd arena, fd 5
+    result pipe, `LFI-7001`..`LFI-7004`), and `../termux-app` worker hardening
+    (W^X, `PR_SET_SPECULATION_CTRL`, affinity, watchdog).
+  - **L9:** host-granted tier (`[limits] ipc`, `LFI-7102`) and pointer-free `LFIM`
+    transport (`safestos/cranelift/src/ipc.rs`: `PortTable`, `RingLayout`,
+    `MAX_DEPTH=32`, `MAX_NODES=4096`).
+- **Next executable stages:**
+  - **L4 (elevated priority):** `lfi-verify` / `scripts/lfi-object-check` load-time
+    verification (the WASM-validation equivalent for externally compiled
+    Rust+`cap-std` LFI `.avm` cells linked through AustralVM).
+  - **L7:** linking Rust+`cap-std` + Austral `.avm` cells into `cps_worker` +
+    `avm-exec` `linker.rs`, on-device Android run of `cps_worker` / termux host,
+    and staging `cps_worker` beside the root `austral` binary (`worker_path`
+    already probes `safestos/cranelift/target/release/`).
+  - **L8:** end-to-end acceptance script covering (a)–(e) transcripts.
+  - **L9:** Austral-side linear ring bindings (`Address[Nat8]` + role in
+    `*.aui`/`*.aum`). The tier's negative control now exists
+    (`scripts/w3-drift-controls lfi-tier-refusal`).
+  - **L10–L11:** Android UI / scaling measurements on device.
 **Repositories in scope:** `australVM` (this tree), `../unfer` (probability
 kernel + grants), `../termux-app` (Android host shell).
+**Sibling plans reconciled:** [`PLAN_umbrella_production.md`](PLAN_umbrella_production.md),
+[`PLAN_avm_pkg.md`](PLAN_avm_pkg.md) (§2c).
 
 This document replaces the previous `plan_lfi.md`. It keeps the original
 goal — execute untrusted Austral at near-native speed with defense against
@@ -37,7 +64,7 @@ that makes it true or the stage that would.
 | "The OCaml compiler lowers Austral directly to CLIF, then a Why3-extracted OCaml pass verifies the CLIF." | OCaml lowers to the compact **CPS IR** in `lib/CpsGen.ml` (opcode table `lib/Cps_codec.ml`). The Rust bridge decodes those bytes and builds CLIF in `safestos/cranelift/src/cps.rs`. No CLIF exists in the OCaml process. | Run the verified gate **over CPS IR**, in OCaml, before any artifact is written. Treat the Rust lowering as a second, separately measured gate (cranelift verifier + ISA census + fuzz). |
 | "Why3 is used only by the proposal." | Why3 is already a production seam: `lib/why3_plugin/authorize_gate.mlw` → pinned `lib/authorize_gate.ml` (S36), `npu_dma_gate.mlw` → `npu_dma_gate.ml`, `lib/liquid/LiquidWhy3.ml` (subprocess VC proving), `lib/liquid/subset/liquid_measure.mlw` → `LiquidMeasure`, driver `lib/why3_plugin/unfer_ocaml.drv`, gates in `scripts/verify-invariants`. | Reuse that exact pattern. The new gate is `lib/why3_plugin/cps_gate.mlw` → `lib/Cps_gate.ml` + `lib/Cps_gate.mli`, and the gate re-extracts and re-proves it. |
 | "TCO is already `return_call` / `return_call_indirect`." | Only a **self** tail call becomes a loop (`CpsGen.body_has_self_tail`, `cps.rs::self_tail_target`). `BlockManager::emit_return_call` emits `call` followed by `return`, and the comment says so. | TCO for non-self calls is L4 work, tied to the LFI frame layout; it is not assumed here. |
-| "Reserve x21/x18 and emit `[x21, wN, uxtw]`." | The bridge uses crates.io `cranelift 0.138`; no register pinning, no LFI addressing, no `lfi-verify`. | L3/L5 decide between a vendored Cranelift fork and a post-codegen rewrite. Neither is silently assumed. |
+| "Reserve x21/x18 and emit `[x21, wN, uxtw]`." | Baseline had crates.io `cranelift 0.131` with no register pinning; L4/L5 bumped `safestos/cranelift` to crates.io **`cranelift 0.138`**, enabling `enable_pinned_reg` (`x21`), `x18` exclusion, `enter_jit_in`, and `get_pinned_reg()` clamping (with 64-bit arena window, not 32-bit `uxtw`), while `lfi-verify` remains unimplemented. | Keep 64-bit `x21` pinning + `select_spectre_guard` on Cranelift 0.138 (synced across Umbrella lockfiles via `scripts/check-lockfiles`); complete `lfi-verify` / `scripts/lfi-object-check` in L4. |
 | "Android `isolatedProcess` service must be built." | `../termux-app` already ships `OpenShellSandboxService` with `android:isolatedProcess="true"` (`app/src/main/AndroidManifest.xml`), and its worker only receives a socket FD from the daemon. | Reuse that service shape for the LFI arena host; the missing piece is the sealed-memory/arena handoff and watchdog, not process isolation itself. |
 | "The allowlist is a new subsystem." | `../unfer` supplies the grant model: 18 `uk_*` + 5 `uz_*` symbols, `ManifestAuthEngine`, `check_call_permission`, UK-4001 in `src/auth.rs`, `modhost`. | The LFI gate is the ambient-authority floor *beneath* the manifest engine: it removes clocks/syscalls/threads/raw I/O from the reachable surface; `uk_*`/`uz_*`/`rs_*` remain manifest-granted. |
 
@@ -566,7 +593,7 @@ measure on a host in this tree, and both say so where they sit.
 
 | Sketch premise | What these trees have | Adapted decision |
 | --- | --- | --- |
-| Trusted vs untrusted by **signing key** (`KEY_TRUSTED`/`KEY_UNTRUSTED`) | `src/auth.rs` grants (`ManifestAuthEngine`, UK-4001) per module manifest; no signing system in `australVM`, `../unfer` or `../termux-app` | The tier is a **manifest cell the host enforces** (`[limits] ipc`), not a proof carried by a signature. A signature would be a new key system; it is open decision 6, not assumed here. |
+| Trusted vs untrusted by **signing key** (`KEY_TRUSTED`/`KEY_UNTRUSTED`) | `src/auth.rs` grants (`ManifestAuthEngine`, UK-4001) per module manifest; `safestos/pkg/avm-manifest` ([`PLAN_avm_pkg.md`](PLAN_avm_pkg.md)) already ships Ed25519 manifest/cell signing + mandatory `--allow-signer` allowlists in `australVM` | Keep `[limits] ipc` as a **host-enforced manifest cell** (deployer authority, matching `unfer`). If optional third-party attestation for trust-tier grants is added later (Open Decision 6), reuse `avm-manifest` Ed25519 keys instead of inventing a second signing system. |
 | 32-bit LFI window `[x21, x21 + 4 GiB)` | The clamp is 64-bit: `cps::Arena { base, len }`, and `x21` holds a 64-bit base in `enter_jit_in` | Keep 64-bit. A 32-bit window would widen every lowered offset and is not assumed. |
 | `lfi-verify` as the verifier | This tree's equivalents are the L1 CPS gate (`lib/Cps_audit.ml`, `Cps_gate`), `cranelift_codegen::verify_function`, and the ISA census | No new verifier name; the ring's index checks are `select_spectre_guard` obligations (L3), stated where they are enforced. |
 | `gpui-mobile`, `ratex`, `Slint`, `Bevy` | None of the three repos contains them | L10 specifies the **boundary only** (a module describes, the host draws); the renderer choice belongs to the Android host and is out of scope here. L11's “tiers” are a policy over which modules are resident and how they are scheduled, not an engine import. |
@@ -687,6 +714,12 @@ one.
 the_ring_tier_is_granted_by_the_host_not_claimed_by_the_manifest` loads
 `ipc = "ring"` on a port-only host and requires `LFI-7102`, then grants the
 tier with `set_ring_allowed(true)` and requires the load to succeed.
+   Gate 5 is the one with a negative control as well: `scripts/w3-drift-controls
+   lfi-tier-refusal` inverts `check_ipc_tier`'s condition in a scratch copy of
+   `module.rs` (read through `AUSTRALVM_LFI_TIER_SRC`, the same read-only
+   relocation the Liquid pin has) and requires the gate to fail that pin while
+   the transport pin stays green — measured 2026-12-04, `f73d43b3c`: gate `232
+   passed, 13 explained gap(s), 1 failed`.
 
 ### L10 — The UI boundary (specified; implementation is the host's)
 
@@ -726,6 +759,78 @@ a claim.
 
 ---
 
+## 2c. Cross-plan compatibility (`PLAN_umbrella_production.md` & `PLAN_avm_pkg.md`)
+
+1. **WASM-analogous Rust+`cap-std` linking through AustralVM (replaces general umbrella compiler):**
+   - `cap-std` (`safestos/cranelift/src/capstd_mod.rs`, `--features capstd`,
+     `Dir` / host capability handles) defines the Rust capability coupling
+     (analogous to WASI file descriptors/handles), while LFI enforces the hard
+     sandbox boundary (memory clamp + `PROT_NONE` guards, `x21` pinning,
+     `bti c`/`PROT_BTI` + `lfi-verify` machine-code validation, fuel metering,
+     and `UK-4001` / Cedar `Call:<symbol>` mediation).
+   - Externally compiled Rust+`cap-std` LFI modules are packaged as signed
+     `.avm` cells ([`PLAN_avm_pkg.md`](PLAN_avm_pkg.md), `avm-manifest` Ed25519
+     + Cedar capability table + declared imports/exports), verified at load
+     (`lfi-verify` + `avm-exec` `load_with_bti` `LFI-4002` + Cedar `Execute`/
+     `Call:<symbol>`), and linked alongside Austral `.avm` cells through
+     AustralVM (`avm-exec/src/linker.rs` + `cps_worker` / `LFIM` IPC).
+   - Because this covers untrusted/portable Rust without cross-language MIR/ABI
+     synthesis, [`PLAN_umbrella_production.md`](PLAN_umbrella_production.md)
+     descopes `U32` (`rustc_driver` direct-import oracle), `U31` (async), and
+     general untrusted-Cargo/arbitrary-cdylib umbrella sandboxing; `umbrella_worker`
+     + `cap-std` remains scoped to the existing `trusted-native` adapter path.
+2. **Worker and OS isolation boundaries (distinct roles):**
+   - `safestos/cranelift/src/bin/cps_worker.rs` (L7) + `ipc.rs` (`LFIM` port/ring)
+     host **untrusted Austral CPS cells and LFI-sandboxed Rust+`cap-std` cells**
+     in an fd-only fresh `exec` with fixed-base sealed arena memfd
+     (`SHARED_ARENA_BASE`), no arbitrary unverified `dlopen` cdylib loading, and
+     Android `OpenShellSandboxService` hosting.
+   - `umbrella/src/bin/umbrella_worker.rs` (`PLAN_umbrella_production.md` `U23`,
+     `AWKR` IPC) stays focused on **existing `trusted-native` host adapters**
+     (`--project`, `--provider`, `--adapter`, `cap-std`/`rs_cap_*`) one
+     generation per process. Note its 4 GiB virtual JIT window reservation
+     (`U23` step 20 `RLIMIT_AS`) vs LFI L6/L7's bounded fixed-base arena (default
+     8 MiB + `PROT_NONE` guards).
+   - `safestos/pkg/avm-exec/src/runner.rs` (`PLAN_avm_pkg.md`) provides
+     zero-`unsafe` `unshare(1)` + probed `pivot_root` + Cedar `EPERM` + `memfd`
+     (`--image /dev/fd/<n>`) for hermetic package derivations and `.avm` cell
+     execution; `safestos/cranelift/src/sandbox.rs` and
+     [`docs/spectrum_plan.md`](docs/spectrum_plan.md) VMs remain available as
+     optional OS/hypervisor defense-in-depth (`U26`).
+3. **Umbrella front-end & `cache.rs` key contract:** `umbrella/src/frontend.rs`
+   presently invokes `compile --use-cps-jit --emit-cps-only --emit-cps-bundle
+   --target-type=tc` (+ `--liquid-required`) and `umbrella/src/cache.rs`
+   (`SCHEMA = "umbrella.frontend-cache/1"`) hashes only those inputs. Before any
+   LFI-hardened profile runs through Umbrella (`U25`/`U26`), `frontend.rs` must
+   explicitly thread `--lfi-sandbox` and scrub ambient `AVM_LFI_*` env vars when
+   unrequested (matching `--liquid-required`), and `cache.rs` must bump
+   `SCHEMA` and hash `--lfi-sandbox`, `AVM_LFI_ALLOW`/`DENY`, `AVM_LFI_BTI`,
+   `AVM_LFI_PINNED_REG`, and `AVM_FUEL_BUDGET` so sandboxed and unsandboxed CPS
+   artifacts never collide in cache.
+4. **Memory-model boundary with host `cap-std` & adapter handles (`avm-adapter-rt`):**
+   Under L6, `au_alloc`/`au_calloc` bump-allocate in `[arena_base, arena_base + arena_len)`
+   with **`au_free` as a no-op** (`LFI-6001` on exhaustion). Host `cap-std`
+   handles and Umbrella's existing `trusted-native` wrappers (`U10b`–`U15`)
+   allocate on the host Rust heap (`HandleRegistry<T>`, `cap-std` `Dir`,
+   checked-union `Box<[u64; 2]>` freed via `<symbol>__free`, owned `String`).
+   The two allocators are strictly disjoint: LFI-sandboxed cells (Austral or
+   Rust+`cap-std`) access host `cap-std` resources only via opaque integer
+   handles and length-checked copies / `LFIM` TLV messages, verifying guest
+   `(ptr, len)` spans lie inside `[arena_base, arena_base + arena_len)` rather
+   than passing raw host pointers into `__sandbox_load`.
+5. **`avm-pkg` BTI & signing seams:** L4 BTI admission is already live in
+   `safestos/pkg/avm-exec/src/loader.rs` (`load_with_bti`, `LoadError::Bti`,
+   `LFI-4002`, `AVM_CELL_BTI=1`) and `examples/nix-pkg/exec-image-aarch64.rs`
+   (`bti-exec-selfcheck.sh`). `safestos/pkg/avm-manifest` Ed25519 + `--allow-signer`
+   is the repo's single cryptographic signing layer for manifests and `.avm` cells
+   ([`PLAN_avm_pkg.md`](PLAN_avm_pkg.md) §10).
+6. **Cranelift 0.138 & lockfile hygiene:** L4's Cranelift 0.138 bump requires
+   keeping `umbrella/Cargo.lock` and `fuzz/Cargo.lock` synchronized (`scripts/check-lockfiles`,
+   wired into `scripts/verify-invariants` in Umbrella `U25`); `safestos/pkg`
+   stays independent of Cranelift by calling `cps2cell` out-of-process.
+
+---
+
 ## 3. Threat model and non-goals
 
 - **In scope:** capability escalation through host symbols, unbounded CPU,
@@ -759,12 +864,15 @@ nix-shell -p python3 --run "bash scripts/verify-invariants"
 
 ## 5. Open decisions
 
-1. L3: the front end now emits `__sandbox_*` under `AVM_LFI_SANDBOX=1`.
-   Should that switch become a manifest/CLI input (and therefore mandatory for
-   hosted modules) rather than an environment variable?
-2. L5: **answered** — neither. The pinned register (x21) plus Cranelift's
-   existing x18 exclusion is the seam; what remains is host setup and using
-   `get_pinned_reg` as the base (see L5).
+1. L3: **answered** — `--lfi-sandbox` is now an explicit compiler CLI flag and
+   `[limits] sandbox = true` is mandatory on hosted compiles (L3). Remaining
+   Umbrella integration seam: threading `--lfi-sandbox` explicitly through
+   `umbrella/src/frontend.rs` and keying LFI flags in `umbrella/src/cache.rs`
+   (§2c).
+2. L5: **answered & implemented** — `enable_pinned_reg` (`x21`) plus `x18`
+   exclusion on Cranelift 0.138, `enter_jit` / `pinned_entry_call`, and
+   `sandbox_clamp_addr` reading `get_pinned_reg()` are landed in L5. Only
+   `lfi-verify` / `scripts/lfi-object-check` verification remains in L4/L5.
 3. L2: fuel units. The implementation counts **loop back edges and self-tail
    restarts**, so runtime is proportional to iterations, not instructions.
    Confirm that is the intended accounting before shipping a default budget.
@@ -777,17 +885,20 @@ nix-shell -p python3 --run "bash scripts/verify-invariants"
    that cannot be placed at a fixed address; should it be deleted once the
    fixed-base reservation is the only path?
 6. L9: does the trust tier stay a manifest cell (`[limits] ipc`, host-enforced),
-   or does it need a signing system (`KEY_TRUSTED`/`KEY_UNTRUSTED`) that none of
-   the three trees has? A signature would let a *third party* vouch for a
-   module; a manifest cell only lets the deployer. The current design assumes
-   the deployer is the authority, which matches `unfer`'s grant model.
+   or does it need a third-party Ed25519 signature check reusing
+   `safestos/pkg/avm-manifest` + `--allow-signer` (`PLAN_avm_pkg.md`)? A
+   signature lets a *third party* vouch for a module; a manifest cell only lets
+   the deployer. The current design keeps `[limits] ipc` as deployer authority
+   (matching `unfer`'s grant model) and avoids introducing any second signing
+   system if third-party attestation is added later.
 7. L9: ring mode for first-party modules from the start, or port-only until the
    ring has a control in `scripts/w3-drift-controls` (a rule with no negative
-   control is not yet a rule here)? **Answered for the transport, open for the
-   grant.** The transport now exists and its five gates are `tests/ipc.rs` tests
-   pinned by two gate checks, so the code a ring would run is measured; what a
-   module still lacks is the Austral-side binding (`Address[Nat8]` + role as a
-   linear value), and a `w3-drift-controls` case that perturbs the tier refusal
-   the way the other cell controls do. Until both land the default stays
-   port-only ("granted", never "assumed"; a manifest cannot widen its own
-   tier and a swap may not widen it either).
+   control is not yet a rule here)? **Answered for the transport and the
+   grant.** The transport's five gates are `tests/ipc.rs` tests pinned by two
+   gate checks, and the grant has its control: `scripts/w3-drift-controls
+   lfi-tier-refusal` inverts the refusal condition in a scratch `module.rs` and
+   requires the gate to fail the ring-grant pin. What a module still lacks is
+   the Austral-side binding (`Address[Nat8]` + role as a linear value). Until it
+   lands the default stays port-only for manifests that do not ask
+   ("granted", never "assumed": a manifest cannot widen its own tier and a swap
+   may not widen it either).
