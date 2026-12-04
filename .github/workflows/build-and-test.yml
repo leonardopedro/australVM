@@ -589,6 +589,13 @@ jobs:
             } >> "$GITHUB_STEP_SUMMARY"
           fi
 
+          # A job summary still needs a GitHub session to open, and this repo's
+          # runs are read without one (a failed run's log answers 403, the
+          # artifact 401). An annotation is the one surface readable
+          # anonymously (`check-runs/<id>/annotations`), so the same asserted
+          # line goes out there too.
+          echo "::notice title=nix-pkg provenance::unfer $unfer_head dnx $dnx_head dnx_pin=$dnx_pin"
+
       - name: install nix
         uses: nixbuild/nix-quick-install-action@5bb6a3b3abe66fd09bbf250dce8ada94f856a703  # nixbuild/nix-quick-install-action@v30
 
