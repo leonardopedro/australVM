@@ -71,6 +71,23 @@ pub struct ModuleManifest {
     pub max_write_bytes: Option<u64>,
     /// `[limits] memory_bytes` — optional memory cap applied via cgroup where writable.
     pub memory_max_bytes: Option<u64>,
+    /// PLAN_lfi.md L2: `[limits] fuel` — loop/self-tail iteration budget. A
+    /// module-host load is untrusted, so a missing value gets
+    /// `cps::DEFAULT_FUEL_BUDGET`; the compiler's own path stays unmetered.
+    pub fuel: Option<u64>,
+    /// PLAN_lfi.md L3/L6: `[limits] sandbox` — compile this module with
+    /// checked memory. `true` (the default) makes the hosted compile refuse
+    /// raw `Deref`/`Store`, `__slot_get` and `__deref` (`LFI-3002`) and run the
+    /// module's heap out of the arena (`[limits] arena_bytes`). `false` is
+    /// refused rather than read as "unchecked": a manifest author cannot opt
+    /// out of the boundary, and the arena makes the checked form usable.
+    pub sandbox: bool,
+    /// PLAN_lfi.md L6: `[limits] arena_bytes` — the module's whole heap. Every
+    /// `au_alloc`/`au_calloc` the module makes comes from this one bump arena,
+    /// which is also the region the checked load clamps against, so the value
+    /// bounds memory growth and the address range in one number. Absent uses
+    /// `cps::DEFAULT_ARENA_BYTES`.
+    pub arena_bytes: Option<u64>,
     /// S19 (F18): `[gatekeeper] mode` — side-effect provisioning for gatekeeper modules.
     pub gatekeeper_mode: GatekeeperMode,
     /// D08: `[module] profile = "strict"`. In the strict profile a gated call is
@@ -189,6 +206,49 @@ impl ModuleManifest {
             .and_then(|l| l.get("memory_bytes"))
             .and_then(|m| m.as_integer())
             .map(|m| m as u64);
+        let fuel = v
+            .get("limits")
+            .and_then(|l| l.get("fuel"))
+            .and_then(|f| f.as_integer());
+        if let Some(f) = fuel {
+            if f <= 0 {
+                return Err(
+                    "[limits] fuel must be a positive iteration count (0/absent means the \
+                     host default, not unlimited for a hosted module)"
+                        .to_string(),
+                );
+            }
+        }
+        let sandbox = match v.get("limits").and_then(|l| l.get("sandbox")) {
+            None | Some(toml::Value::Boolean(true)) => true,
+            Some(toml::Value::Boolean(false)) => {
+                return Err(
+                    "[limits] sandbox cannot be false: a hosted module compiles with \
+                     checked memory only"
+                        .to_string(),
+                )
+            }
+            Some(_) => return Err("[limits] sandbox must be a boolean".to_string()),
+        };
+        let arena_bytes = match v.get("limits").and_then(|l| l.get("arena_bytes")) {
+            None => None,
+            Some(toml::Value::Integer(a)) => Some(*a),
+            // A string or float must not read as "absent": that would silently
+            // give the module the default budget it did not ask for.
+            Some(_) => {
+                return Err("[limits] arena_bytes must be an integer byte count".to_string())
+            }
+        };
+        if let Some(a) = arena_bytes {
+            if a <= 0 {
+                return Err(
+                    "[limits] arena_bytes must be a positive byte count (absent means \
+                     the host default)"
+                        .to_string(),
+                );
+            }
+        }
+        let arena_bytes = arena_bytes.map(|a| a as u64);
         let gatekeeper_mode = v
             .get("gatekeeper")
             .and_then(|g| g.get("mode"))
@@ -342,6 +402,9 @@ impl ModuleManifest {
             max_ms,
             max_write_bytes,
             memory_max_bytes,
+            fuel: fuel.map(|f| f as u64),
+            sandbox,
+            arena_bytes,
             gatekeeper_mode,
             strict,
             node,
@@ -360,6 +423,10 @@ pub enum IrRuntime {
         functions: HashMap<String, usize>,
         /// Raw compiled CPS bytes (retained for introspection / rebuilds).
         cps_data: Vec<u8>,
+        /// L6: the arena this module's compile reserved, if it compiled checked.
+        /// The entry trampoline installs it as x21 and as the allocation heap,
+        /// so a module never runs against a neighbour's region.
+        arena_base: Option<u64>,
     },
     /// ECMAScript module served by a workerd sidecar (S1). Calls are JSON-RPC over a
     /// capability loopback rather than a native function pointer.
@@ -382,6 +449,15 @@ impl IrRuntime {
     pub fn function_ptr(&self, name: &str) -> Option<usize> {
         match self {
             IrRuntime::Jit { functions, .. } => functions.get(name).copied(),
+            #[cfg(feature = "ecmascript")]
+            IrRuntime::Ecma(_) => None,
+        }
+    }
+
+    /// L6: this module's own arena, or `None` for a compile that reserved none.
+    pub fn arena_base(&self) -> Option<u64> {
+        match self {
+            IrRuntime::Jit { arena_base, .. } => *arena_base,
             #[cfg(feature = "ecmascript")]
             IrRuntime::Ecma(_) => None,
         }
@@ -593,9 +669,15 @@ impl ModuleHost {
                 Ok(_) => std::fs::read(&cps_path)
                     .map_err(|e| format!("cannot read {}: {e}", cps_path.display()))
                     .and_then(|cps_data| {
-                        compile_cps_binary(&cps_data).map(|functions| (cps_data, functions))
+                        compile_cps_binary(
+                            &cps_data,
+                            fuel_budget_for(&manifest),
+                            manifest.sandbox,
+                            arena_bytes_for(&manifest),
+                        )
+                            .map(|(functions, arena_base)| (cps_data, functions, arena_base))
                     })
-                    .map(|(cps_data, functions)| {
+                    .map(|(cps_data, functions, arena_base)| {
                         let name = manifest.name.clone();
                         (
                             name,
@@ -604,6 +686,7 @@ impl ModuleHost {
                                 runtime: IrRuntime::Jit {
                                     functions,
                                     cps_data,
+                                    arena_base,
                                 },
                                 call_count: 0,
                                 context,
@@ -798,16 +881,30 @@ impl ModuleHost {
             }
         }
 
-        let ptr = {
+        let (ptr, fuel, arena_base) = {
             let handle = self
                 .modules
                 .get(module_name)
                 .ok_or_else(|| format!("module '{module_name}' not loaded"))?;
-            handle.runtime.function_ptr(entrypoint).ok_or_else(|| {
+            let ptr = handle.runtime.function_ptr(entrypoint).ok_or_else(|| {
                 format!("entrypoint '{entrypoint}' not found in module '{module_name}'")
-            })?
+            })?;
+            (ptr, fuel_budget_for(&handle.manifest), handle.runtime.arena_base())
         };
-        let result = unsafe { call_jit_function(ptr, args) };
+        // L2: the shared call budget is thread-local and was armed by the
+        // compile, so without this every entry after the first would inherit
+        // whatever the previous entry left behind (and eventually abort on a
+        // budget it never spent). Re-arm it per invocation: one entry gets one
+        // budget, and repeated entries do not multiply.
+        crate::cps::set_global_fuel(Some(fuel));
+        // L5/L6: this module's arena base is installed in x21 by the entry
+        // trampoline and made the active allocation arena, so the checked
+        // lowering and `au_alloc` both use *this* module's region. Without the
+        // opt-in this is a plain call.
+        let result = match arena_base {
+            Some(base) => unsafe { crate::enter_jit_in(base, ptr, args) },
+            None => unsafe { crate::enter_jit(ptr, args) },
+        };
         if let Some(handle) = self.modules.get_mut(module_name) {
             handle.call_count += 1;
         }
@@ -920,6 +1017,23 @@ impl ModuleHost {
         // different set of peers trusted under the same name.
         net_grants_do_not_escalate(&old_handle.manifest, &new_manifest)?;
 
+        // L2: fuel is a DoS bound, so a swap may narrow it but never widen
+        // it or drop it back to the (finite) host default.
+        match (old_handle.manifest.fuel, new_manifest.fuel) {
+            (Some(old), None) => {
+                return Err(format!(
+                    "UK-4001 swap rejected: new module drops the {old}-iteration fuel budget"
+                ))
+            }
+            (Some(old), Some(new)) if new > old => {
+                return Err(format!(
+                    "UK-4001 swap rejected: new module widens the fuel budget from {old} to \
+                     {new} iterations"
+                ))
+            }
+            _ => {}
+        }
+
         // D08: a hot-swap may not relax the authority profile either. The new
         // binary keeps the identity it was loaded under, so a manifest that asks
         // for a different profile is a re-load, not a swap.
@@ -996,14 +1110,23 @@ impl ModuleHost {
                     )
                 }
             } else {
-                compile_cps_binary(&new_cps_data).map(|functions| ModuleHandle {
-                    manifest: new_manifest,
-                    runtime: IrRuntime::Jit {
-                        functions,
-                        cps_data: new_cps_data,
-                    },
-                    call_count: 0,
-                    context: current_context.clone(),
+                compile_cps_binary(
+                    &new_cps_data,
+                    fuel_budget_for(&new_manifest),
+                    new_manifest.sandbox,
+                    arena_bytes_for(&new_manifest),
+                )
+                .map(|(functions, arena_base)| {
+                    ModuleHandle {
+                        manifest: new_manifest,
+                        runtime: IrRuntime::Jit {
+                            functions,
+                            cps_data: new_cps_data,
+                            arena_base,
+                        },
+                        call_count: 0,
+                        context: current_context.clone(),
+                    }
                 })
             }
         };
@@ -1245,13 +1368,51 @@ fn read_kernel_error(ret: i64) -> String {
     format!("UK-{code}")
 }
 
-fn compile_cps_binary(data: &[u8]) -> Result<HashMap<String, usize>, String> {
+/// The budget a hosted module compiles with. A manifest that names `fuel`
+/// gets exactly that; one that says nothing is still untrusted, so it gets
+/// [crate::cps::DEFAULT_FUEL_BUDGET] rather than the compiler's unmetered
+/// default.
+fn fuel_budget_for(manifest: &ModuleManifest) -> i64 {
+    match manifest.fuel {
+        Some(n) => i64::try_from(n).unwrap_or(i64::MAX),
+        None => crate::cps::DEFAULT_FUEL_BUDGET,
+    }
+}
+
+fn arena_bytes_for(manifest: &ModuleManifest) -> usize {
+    manifest
+        .arena_bytes
+        .and_then(|a| usize::try_from(a).ok())
+        .unwrap_or(crate::cps::DEFAULT_ARENA_BYTES)
+}
+
+/// `(name -> entry pointer, arena base)`: the base is `None` only when the
+/// caller asked for an unchecked compile, which the manifest parser no longer
+/// allows for a hosted module.
+fn compile_cps_binary(
+    data: &[u8],
+    fuel: i64,
+    require_sandbox: bool,
+    arena_bytes: usize,
+) -> Result<(HashMap<String, usize>, Option<u64>), String> {
     use cranelift_jit::{JITBuilder, JITModule};
 
-    let target_builder = cranelift_native::builder().map_err(|e| format!("native builder: {e}"))?;
-    let flag_builder = cranelift_codegen::settings::builder();
+    // L6: the checked lowering reads the region at emission time, so the arena
+    // has to exist before the CLIF is built. Installing it is also what makes
+    // `au_alloc` hand out addresses inside the region the clamp bounds.
+    // L6: each compile reserves its own region; the returned base travels with
+    // the module so entry can install exactly this one.
+    let arena_base = if require_sandbox {
+        Some(crate::cps::install_arena(arena_bytes)?)
+    } else {
+        None
+    };
+
+    let mut target_builder =
+        cranelift_native::builder().map_err(|e| format!("native builder: {e}"))?;
+    crate::apply_isa_hardening(&mut target_builder, cfg!(target_arch = "aarch64"))?;
     let isa = target_builder
-        .finish(cranelift_codegen::settings::Flags::new(flag_builder))
+        .finish(crate::hardened_flags()?)
         .map_err(|e| format!("ISA finish: {e}"))?;
     let mut builder = JITBuilder::with_isa(isa, cranelift_module::default_libcall_names());
     crate::use_arena_memory(&mut builder)?;
@@ -1262,8 +1423,16 @@ fn compile_cps_binary(data: &[u8]) -> Result<HashMap<String, usize>, String> {
         fn au_alloc(size: i64) -> *mut u8;
         fn au_calloc(elem_size: i64, count: i64) -> *mut u8;
         fn au_free(ptr: *mut u8);
+        fn au_fuel_step();
+        fn au_fuel_exhausted();
     }
     builder.symbol("au_print_int", au_print_int as *const u8);
+    // L2: the hosted path always compiles metered, so both halves of the
+    // budget (`au_fuel_step` per call, `au_fuel_exhausted` per loop back edge)
+    // must resolve here; without them a hosted module failed to finalize with
+    // `can't resolve symbol au_fuel_step`.
+    builder.symbol("au_fuel_step", au_fuel_step as *const u8);
+    builder.symbol("au_fuel_exhausted", au_fuel_exhausted as *const u8);
     builder.symbol("au_exit", au_exit as *const u8);
     builder.symbol("au_alloc", au_alloc as *const u8);
     builder.symbol("au_calloc", au_calloc as *const u8);
@@ -1302,7 +1471,12 @@ fn compile_cps_binary(data: &[u8]) -> Result<HashMap<String, usize>, String> {
     }
 
     let mut jit = JITModule::new(builder);
-    let module: CpsModule = crate::cps::compile_cps_to_clif(&mut jit, data)?;
+    // The manifest decides: `[limits] sandbox = true` compiles checked, so raw
+    // Deref/Store fail with LFI-3002 rather than running unguarded. It is a
+    // request the manifest can make, not one it can drop — absent means the
+    // unchecked lowering only until the L6 arena makes checked the default.
+    let module: CpsModule =
+        crate::cps::compile_cps_to_clif_checked(&mut jit, data, fuel, require_sandbox)?;
     jit.finalize_definitions()
         .map_err(|e| format!("finalize: {e}"))?;
 
@@ -1315,10 +1489,12 @@ fn compile_cps_binary(data: &[u8]) -> Result<HashMap<String, usize>, String> {
     // Leak the JIT module so function pointers remain valid.
     std::mem::forget(jit);
 
-    Ok(functions)
+    Ok((functions, arena_base))
 }
 
-unsafe fn call_jit_function(ptr: usize, args: &[i64]) -> i64 {
+/// The plain dispatch, with no register setup. Callers go through
+/// [`crate::enter_jit`], which is this plus the L5 x21 installation.
+pub(crate) unsafe fn raw_call_jit_function(ptr: usize, args: &[i64]) -> i64 {
     match args.len() {
         0 => {
             let f: unsafe extern "C" fn() -> i64 = std::mem::transmute(ptr);
@@ -1435,6 +1611,86 @@ memory_bytes = 134217728
         let m = ModuleManifest::from_toml_str(toml).expect("parse");
         assert_eq!(m.max_ms, Some(2500));
         assert_eq!(m.memory_max_bytes, Some(134217728));
+        assert_eq!(m.fuel, None, "an absent fuel key stays absent");
+    }
+
+    #[test]
+    fn parses_fuel_and_refuses_a_non_positive_budget() {
+        let manifest = |limits: &str| {
+            ModuleManifest::from_toml_str(&format!("[module]\nname = \"m\"\n\n[limits]\n{limits}"))
+        };
+        let ok = manifest("fuel = 5000").expect("positive fuel parses");
+        assert_eq!(ok.fuel, Some(5000));
+        let reason = manifest("fuel = 0").expect_err("zero is not a budget");
+        assert!(reason.contains("positive iteration count"), "got: {reason}");
+        assert!(manifest("fuel = -1").is_err());
+    }
+
+    #[test]
+    fn a_hosted_compile_refuses_raw_memory() {
+        // v1 CPS, one function `run`, body: return *(i64*)8 (raw Deref 0x20).
+        let mut cps = Vec::new();
+        cps.extend_from_slice(&0x43505331u32.to_le_bytes());
+        cps.extend_from_slice(&1u32.to_le_bytes());
+        cps.extend_from_slice(&3u32.to_le_bytes());
+        cps.extend_from_slice(b"run");
+        cps.extend_from_slice(&0u32.to_le_bytes()); // param_count
+        cps.push(0); // ret_type
+        let body: [u8; 11] = [0x07, 0x20, 0x01, 8, 0, 0, 0, 0, 0, 0, 0];
+        cps.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        cps.extend_from_slice(&body);
+        let reason = super::compile_cps_binary(
+            &cps,
+            0,
+            true,
+            crate::cps::DEFAULT_ARENA_BYTES,
+        )
+        .expect_err("raw Deref is refused");
+        assert!(reason.contains("LFI-3002"), "got: {reason}");
+    }
+
+    /// Checked memory is the default again now that L6 gives the checked form
+    /// an arena to clamp against, and a manifest still cannot switch it off.
+    #[test]
+    fn a_hosted_module_cannot_disable_checked_memory() {
+        let manifest = |limits: &str| {
+            ModuleManifest::from_toml_str(&format!("[module]\nname = \"m\"\n\n[limits]\n{limits}"))
+        };
+        assert!(manifest("").expect("absent sandbox").sandbox);
+        assert!(manifest("sandbox = true").expect("explicit true").sandbox);
+        let reason = manifest("sandbox = false").expect_err("false is refused");
+        assert!(reason.contains("checked memory only"), "got: {reason}");
+        assert!(manifest("sandbox = \"no\"").is_err());
+    }
+
+    /// `[limits] arena_bytes` is the module's whole heap: absent means the
+    /// host default, and a non-positive value is refused rather than read as
+    /// "unlimited".
+    #[test]
+    fn the_manifest_sizes_the_arena() {
+        let manifest = |limits: &str| {
+            ModuleManifest::from_toml_str(&format!("[module]\nname = \"m\"\n\n[limits]\n{limits}"))
+        };
+        let dflt = manifest("").expect("manifest parses");
+        assert_eq!(dflt.arena_bytes, None);
+        assert_eq!(
+            super::arena_bytes_for(&dflt),
+            crate::cps::DEFAULT_ARENA_BYTES
+        );
+        let sized = manifest("arena_bytes = 65536").expect("manifest parses");
+        assert_eq!(super::arena_bytes_for(&sized), 65536);
+        assert!(manifest("arena_bytes = 0").is_err());
+        assert!(manifest("arena_bytes = \"64k\"").is_err());
+    }
+
+    #[test]
+    fn a_hosted_module_without_fuel_gets_the_default_budget() {
+        let m = ModuleManifest::from_toml_str("[module]\nname = \"m\"").expect("manifest parses");
+        assert_eq!(super::fuel_budget_for(&m), crate::cps::DEFAULT_FUEL_BUDGET);
+        let bounded =
+            ModuleManifest::from_toml_str("[module]\nname = \"m\"\n\n[limits]\nfuel = 77")
+                .expect("manifest parses");
+        assert_eq!(super::fuel_budget_for(&bounded), 77);
     }
 
     #[test]

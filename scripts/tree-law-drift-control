@@ -1,0 +1,122 @@
+#!/usr/bin/env bash
+# tree-law-drift-control — the L12.3 two-slot gate's negative control.
+#
+# The accepted binary-tree fixture (`test-programs/suites/033-liquid-tree-law`)
+# is the claim: a `Node` with two recursive slots has index
+# `1 + (size(left) + size(right))`, the step branch states one induction
+# hypothesis per slot, and the law `n + 1 = 1 + n` closes with the right slot's
+# hypothesis and the cited `logos_index_shift` rule. A check that only ever sees
+# this program cannot show that the two-slot half is load-bearing, so this
+# control drifts one claim in each of two scratch copies and requires the
+# compiler to refuse it:
+#
+#   1. the measure reads only `left`, so `right` no longer contributes to the
+#      index (the multi-slot coverage the card added);
+#   2. the law is changed to one that is false at `Leaf` (`1` vs `2`), so the
+#      first branch the checker reaches (`Node`) cannot close; the stated law
+#      and the hypotheses derived from it are refused.
+#
+# Both directions are required: the unmutated copy must compile and print the
+# two-slot constructor/measure lines, both hypotheses and the cited rule, and
+# each drifted copy must name the claim it broke. Requiring only the refusal
+# would let a compiler that broke wholesale pass as a control.
+#
+# The fixture is compiled at `--target-type=tc` (a by-value recursive union has
+# no C representation), so no native toolchain is needed. The repository is
+# only read; every copy lives in a scratch directory.
+set -uo pipefail
+
+repo_root="$(cd "$(dirname "$0")/.." && pwd)"
+austral="${AUSTRAL_BIN:-$repo_root/austral}"
+fixture="$repo_root/test-programs/suites/033-liquid-tree-law/001-tree-copy-law/Test.aum"
+tmp="$(mktemp -d)"
+trap 'rm -rf "$tmp"' EXIT
+
+if [ ! -x "$austral" ]; then
+    echo "tree-law-drift-control: $austral is not executable (run make all)" >&2
+    exit 1
+fi
+if [ ! -f "$fixture" ]; then
+    echo "tree-law-drift-control: $fixture is missing" >&2
+    exit 1
+fi
+
+# compile <source> <evidence> <stderr>: the compiler reads the bridge from the
+# repository root, the way every other control invokes `./austral`.
+compile() {
+    LD_LIBRARY_PATH="${repo_root}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+        AUSTRAL_LIQUID_FAMILY_EVIDENCE="$2" \
+        "$austral" compile "$1" --target-type=tc >/dev/null 2>"$3"
+}
+
+# 1. The unmutated fixture: accepted, with the two-slot evidence.
+cp "$fixture" "$tmp/clean.aum"
+if ! compile "$tmp/clean.aum" "$tmp/clean.evidence" "$tmp/clean.err"; then
+    echo "tree-law-drift-control: the unmutated tree fixture was refused:" >&2
+    cat "$tmp/clean.err" >&2
+    exit 1
+fi
+for needle in \
+    "constructor: Node index=1+(left+right) payload=value recursive=left,right [checked]" \
+    "measure: size Node => 1+(size(left) + size(right)) [checked]" \
+    "ih=IH:left:" \
+    ",IH:right:" \
+    "[cited mm0/pairing/full2.mm0#logos_index_shift"; do
+    if ! grep -qF "$needle" "$tmp/clean.evidence"; then
+        echo "tree-law-drift-control: the clean evidence does not contain $needle" >&2
+        cat "$tmp/clean.evidence" >&2
+        exit 1
+    fi
+done
+
+# 2. Drift the measure: only `left` is measured, so the index is not tied to
+#    both recursive slots. The replacement is asserted to apply exactly once.
+python3 - "$fixture" "$tmp/measure.aum" <<'PY' || exit 1
+import sys
+src, dst = sys.argv[1], sys.argv[2]
+s = open(src).read()
+old = "return one + (size(left) + size(right));"
+new = "return one + size(left);"
+if s.count(old) != 1:
+    print("tree-law-drift-control: the measure mutation did not apply — "
+          "the two-slot return is not in the fixture exactly once", file=sys.stderr)
+    sys.exit(1)
+open(dst, "w").write(s.replace(old, new))
+PY
+if compile "$tmp/measure.aum" "$tmp/measure.evidence" "$tmp/measure.err"; then
+    echo "tree-law-drift-control: a measure that skips `right` was accepted" >&2
+    exit 1
+fi
+if ! grep -qF 'must return `1 + (size(left) + size(right))`' "$tmp/measure.err"; then
+    echo "tree-law-drift-control: the measure refusal did not name the two-slot index" >&2
+    cat "$tmp/measure.err" >&2
+    exit 1
+fi
+
+# 3. Drift the law: `n + 1 = 1 + n + 1` is false at `Leaf` (`1` vs `2`), so the
+#    branch the checker reaches first cannot close and the hypotheses the law
+#    would state are not derivable.
+python3 - "$fixture" "$tmp/law.aum" <<'PY' || exit 1
+import sys
+src, dst = sys.argv[1], sys.argv[2]
+s = open(src).read()
+old = 'Index => "n + 1 = 1 + n"'
+new = 'Index => "n + 1 = 1 + n + 1"'
+if s.count(old) != 1:
+    print("tree-law-drift-control: the law mutation did not apply — "
+          "the tree law is not in the fixture exactly once", file=sys.stderr)
+    sys.exit(1)
+open(dst, "w").write(s.replace(old, new))
+PY
+if compile "$tmp/law.aum" "$tmp/law.evidence" "$tmp/law.err"; then
+    echo "tree-law-drift-control: a law false at `Leaf` was accepted" >&2
+    exit 1
+fi
+if ! grep -qF "branch does not prove the law \`(+ v0 1) = (+ (+ 1 v0) 1)\`" "$tmp/law.err"; then
+    echo "tree-law-drift-control: the law refusal did not name the drifted law" >&2
+    cat "$tmp/law.err" >&2
+    exit 1
+fi
+
+echo "tree-law-drift-control: held (1 accepted, 2 drifted and refused)"
+exit 0

@@ -89,6 +89,26 @@
  (libraries ounit2 unix test_util)
  (deps ../bin/austral.exe))
 
+; L12.2: dependent result indices, their call-site substitution, and the two
+; explicit equality forms (`Liquid_Eq` is decided by the shared conversion,
+; `Liquid_Assume` is a labelled abbreviation). Same compiler-driven shape as
+; L12.1, plus the erasure comparison.
+(tests
+ (names LiquidDependentTest)
+ (modules LiquidDependentTest)
+ (libraries ounit2 unix test_util)
+ (deps ../bin/austral.exe))
+
+; L12.3: one inductive law at source level, checked per constructor branch
+; with the structural self-call as the induction hypothesis and a stated
+; `Liquid_Rule` for the step case. Compiler-driven like L12.2, plus the
+; erasure comparison.
+(tests
+ (names LiquidLawTest)
+ (modules LiquidLawTest)
+ (libraries ounit2 unix test_util)
+ (deps ../bin/austral.exe))
+
 ; L11a: the index-closure admissibility audit (WF3). Drives `austral.exe` at
 ; `--target-type=tc`, because the claim is about the diagnostic a user sees.
 (tests
@@ -213,3 +233,11 @@
   ../examples/gpu/bounded-fold/Fold.aum
   ../mm0/proof_chain/clamp_source.mm0
   ../mm0/proof_chain/clamp_source.mm1))
+
+; PLAN_lfi.md L2.1: the CPS admission gate. Links `austral_cps_gen` directly so
+; the walk is tested without a full compile; `Cps_gate` is the pinned Why3
+; extraction and the empty/forbidden cases keep the decision load-bearing.
+(tests
+ (names CpsAuditTest)
+ (modules CpsAuditTest)
+ (libraries austral_cps_gen ounit2 str))

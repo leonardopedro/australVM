@@ -32,10 +32,20 @@ fi
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 
+# `--lfi-sandbox` (PLAN_lfi.md L3/L6): the hosted loader compiles this module
+# with checked memory, so the artifact has to name `__sandbox_load` rather than
+# the raw `__slot_get`. The pointer it loads from still comes from `au_alloc`,
+# which the host runs out of the arena the clamp bounds.
+# The *emission* also needs a region description, because the checked lowering
+# reads the base and limit when it builds the IR. This step never executes the
+# module, so the address is not dereferenced — the host installs the real arena
+# (`[limits] arena_bytes`) before it compiles and runs the cell.
+AVM_SANDBOX_BASE="${AVM_SANDBOX_BASE:-4294967296}" \
+AVM_SANDBOX_LIMIT="${AVM_SANDBOX_LIMIT:-8388608}" \
 LD_LIBRARY_PATH="$(dirname "$BRIDGE"):$ROOT${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
     "$AUSTRAL" compile "$HERE/DistributedIo.aum" \
     --entrypoint=DistributedIo:main \
-    --use-cps-jit --allow-all --target-type=c \
+    --use-cps-jit --allow-all --lfi-sandbox --target-type=c \
     --emit-cps="$HERE/module.cps" \
     --emit-adapters="$HERE/module.adapters" \
     --output="$tmp/module.c" > "$tmp/compile.log" 2>&1 || {

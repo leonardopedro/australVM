@@ -1,0 +1,77 @@
+"""
+L12.2: a dependent result index, its call-site substitution, and the two
+explicit equality forms. `prepend` declares `List[1 + n]` and `cons_zero`
+gets that index by substituting the actual argument; `second`/`pick` carry two
+index binders; `widen` transports `n + 0` to `n` with a `Liquid_Eq` the shared
+conversion decides; `pad` uses a labelled `Liquid_Assume` for a
+non-definitional equality.
+
+A by-value recursive union has no C representation, so this fixture is
+`compile-only`.
+"""
+module body Test is
+    union List: Free is
+        case Nil;
+        case Cons is
+            head: Int64;
+            tail: List;
+    end;
+
+    pragma Liquid_Descent;
+    pragma Liquid_Family(Index => "Int64 Nat");
+    function length(xs: List): Int64 is
+        case xs of
+            when Nil do
+                return 0;
+            when Cons(head: Int64, tail: List) do
+                let one: Int64 := 1;
+                return one + length(tail);
+        end case;
+    end;
+
+    pragma Liquid_Indexed(Index => "xs n");
+    pragma Liquid_Requires(Contract => "xs : List[n]");
+    pragma Liquid_Ensures(Contract => "result : List[1 + n]");
+    function prepend(head: Int64, xs: List): List is
+        return Cons(head => head, tail => xs);
+    end;
+
+    pragma Liquid_Indexed(Index => "xs n");
+    pragma Liquid_Requires(Contract => "xs : List[n]");
+    pragma Liquid_Ensures(Contract => "result : List[1 + n]");
+    function cons_zero(xs: List): List is
+        return prepend(0, xs);
+    end;
+
+    pragma Liquid_Indexed(Index => "xs n, ys m");
+    pragma Liquid_Requires(Contract => "xs : List[n]");
+    pragma Liquid_Requires(Contract => "ys : List[m]");
+    pragma Liquid_Ensures(Contract => "result : List[m]");
+    function second(xs: List, ys: List): List is
+        return ys;
+    end;
+
+    pragma Liquid_Indexed(Index => "xs n, ys m");
+    pragma Liquid_Requires(Contract => "xs : List[n]");
+    pragma Liquid_Requires(Contract => "ys : List[m]");
+    pragma Liquid_Ensures(Contract => "result : List[m]");
+    function pick(xs: List, ys: List): List is
+        return second(xs, ys);
+    end;
+
+    pragma Liquid_Eq(Index => "n + 1 = 1 + n");
+    pragma Liquid_Indexed(Index => "xs n");
+    pragma Liquid_Requires(Contract => "xs : List[n]");
+    pragma Liquid_Ensures(Contract => "result : List[n + 0]");
+    function widen(xs: List): List is
+        return xs;
+    end;
+
+    pragma Liquid_Assume(Index => "m = 1 + n");
+    pragma Liquid_Indexed(Index => "xs n");
+    pragma Liquid_Requires(Contract => "xs : List[n]");
+    pragma Liquid_Ensures(Contract => "result : List[m]");
+    function pad(xs: List): List is
+        return Cons(head => 0, tail => xs);
+    end;
+end module body.

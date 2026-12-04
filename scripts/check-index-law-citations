@@ -1,0 +1,122 @@
+#!/usr/bin/env python3
+"""check-index-law-citations — hold L12.3's cited rules to their MM0 artifact.
+
+`Liquid_Rule` states a rewrite rule the source law's derivation may apply. A
+rule that is an instance of a theorem of the audited pairing theory
+(`mm0/pairing/full2.mm0`, whose proof file `mm0-c` re-checks) is labelled
+`cited` in the evidence; a rule that is not stays `stated`. The table lives in
+`lib/liquid/LiquidFamily.ml` as `cited_index_laws`, with two spellings of each
+statement: the artifact's (`mm0`) and the index fragment's (`source`).
+
+This script checks the half the compiler cannot see:
+
+  * every cited name is `<artifact>#<theorem>` and names a `theorem` the
+    artifact declares;
+  * that theorem's statement is the table's `mm0` text (whitespace collapsed),
+    so a citation cannot drift onto a neighbouring theorem;
+  * the artifact's own proof pair still checks, when `mm0-rs`/`mm0-c` are on
+    PATH. Absent tooling is reported as a gap, never as a pass.
+
+The `source` column is what `LiquidFamily` parses and matches against a stated
+rule; `LiquidLawTest` pins that match, so nothing here re-reads OCaml syntax.
+"""
+
+import os
+import pathlib
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+# `AUSTRALVM_FAMILY` lets the drift control point the gate at a scratch copy of
+# the table, the same read-only override the L11a control uses.
+FAMILY = pathlib.Path(os.environ.get("AUSTRALVM_FAMILY", ROOT / "lib" / "liquid" / "LiquidFamily.ml"))
+
+
+def fail(msg: str) -> None:
+    print(f"[FAIL] {msg}")
+    sys.exit(1)
+
+
+def entries():
+    """The `cited_index_laws` table, as (name, mm0 statement, source text)."""
+    src = FAMILY.read_text()
+    block = re.search(r"let cited_index_laws = \[(.*?)\n\]", src, re.S)
+    if not block:
+        fail(f"{FAMILY} has no `cited_index_laws` table")
+    rows = re.findall(
+        r'\(\s*"([^"]*)",\s*"([^"]*)",\s*\n?\s*"([^"]*)"\s*\)', block.group(1)
+    )
+    if not rows:
+        fail("`cited_index_laws` holds no entries this script can read")
+    return rows
+
+
+def statement_of(text: str, name: str):
+    """The `$ ... $` statement of theorem [name] in an `.mm0` file."""
+    m = re.search(
+        r"^theorem\s+" + re.escape(name) + r"\b.*?\$\s*(.*?)\s*\$",
+        text,
+        re.S | re.M,
+    )
+    return None if m is None else " ".join(m.group(1).split())
+
+
+def recheck_pair(artifact: pathlib.Path) -> str:
+    """Compile the `.mm1` and cross-check the `.mm0`; a gap when tools are out."""
+    mm0rs, mm0c = shutil.which("mm0-rs"), shutil.which("mm0-c")
+    if mm0rs is None or mm0c is None:
+        return f"[gap] {artifact.name}: mm0-rs/mm0-c not on PATH — proof not re-checked here"
+    mm1 = artifact.with_suffix(".mm1")
+    mmb = artifact.with_suffix(".mmb")
+    with tempfile.TemporaryDirectory() as td:
+        out = pathlib.Path(td) / "pair.mmb"
+        v = subprocess.run(
+            [mm0rs, "compile", str(mm1), str(out)], capture_output=True, text=True
+        )
+        if v.returncode != 0 or "warning:" in (v.stdout + v.stderr):
+            return f"[FAIL] {artifact.name}: mm0-rs refused {mm1.name}:\n{(v.stderr + v.stdout).strip()[:400]}"
+        with open(artifact) as spec:
+            c = subprocess.run([mm0c, str(out)], stdin=spec, capture_output=True, text=True)
+        if c.returncode != 0:
+            return f"[FAIL] {artifact.name}: mm0-c refused the pair (exit {c.returncode}):\n{(c.stderr + c.stdout).strip()[:400]}"
+    if not mmb.exists():
+        return f"[FAIL] {artifact.name}: the committed .mmb is missing"
+    return f"[ok] {artifact.name}: mm0-rs compiled and mm0-c accepted the pair"
+
+
+def main() -> int:
+    rows = entries()
+    artifacts = {}
+    for name, mm0_text, _source in rows:
+        if "#" not in name:
+            fail(f"citation `{name}` is not `<artifact>#<theorem>`")
+        rel, theorem = name.split("#", 1)
+        artifact = ROOT / rel
+        if not artifact.is_file():
+            fail(f"citation `{name}`: {rel} does not exist")
+        text = artifact.read_text()
+        artifacts[artifact] = text
+        stmt = statement_of(text, theorem)
+        if stmt is None:
+            fail(f"citation `{name}`: {rel} declares no theorem `{theorem}`")
+        if stmt != " ".join(mm0_text.split()):
+            print(f"  [detail] artifact says: {stmt}")
+            print(f"  [detail] table says:    {' '.join(mm0_text.split())}")
+            fail(f"citation `{name}`: the table's statement is not the artifact's")
+        print(f"[ok] {name}: the artifact declares the statement the table cites")
+
+    for artifact in artifacts:
+        line = recheck_pair(artifact)
+        print(line)
+        if line.startswith("[FAIL]"):
+            return 1
+
+    print(f"{len(rows)} citation(s) checked")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

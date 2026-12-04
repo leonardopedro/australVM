@@ -89,7 +89,7 @@ let rec exec (cmd: cmd): unit =
      print_version ()
   | CompileHelp ->
      print_compile_usage ()
-  | WholeProgramCompile { modules; target; error_reporting_mode; use_cps_jit; jit_server; allow_all; auth_manifest; emit_cps_path; emit_cps_only; emit_cps_bundle; emit_adapters_path; pkg_totality; liquid_required; emit_derivations; emit_linearity_ledger } ->
+  | WholeProgramCompile { modules; target; error_reporting_mode; use_cps_jit; jit_server; lfi_sandbox; allow_all; auth_manifest; emit_cps_path; emit_cps_only; emit_cps_bundle; emit_adapters_path; pkg_totality; liquid_required; emit_derivations; emit_linearity_ledger } ->
      if emit_cps_only && emit_cps_path = None then
        err "--emit-cps-only requires --emit-cps=<path>.";
      if emit_cps_bundle && not emit_cps_only then
@@ -97,6 +97,11 @@ let rec exec (cmd: cmd): unit =
             compile-only artifact mode).";
      if emit_cps_only && (not use_cps_jit) && (not jit_server) then
        err "--emit-cps-only requires --use-cps-jit (the CPS lowering).";
+     if lfi_sandbox && not use_cps_jit && not jit_server then
+       err "--lfi-sandbox requires --use-cps-jit (the CPS lowering).";
+     (* The flag turns checked memory on; it never turns it off, so the
+        documented AVM_LFI_SANDBOX path keeps working for hosted builds. *)
+     if lfi_sandbox then Compiler_cps.sandbox_enabled := true;
      validate_jit_server_target jit_server target;
      (match target with
       | WgslBundle _ | MlirBundle _ ->
@@ -191,6 +196,8 @@ and compile_help_lines (): string list =
     "    --no-entrypoint  Don't compile an entrypoint. Incompatible with";
     "                    the `exe` target.";
     "    --use-cps-jit   Use CPS JIT compilation pipeline.";
+    "    --lfi-sandbox   Emit checked memory (__sandbox_load/__sandbox_store)";
+    "                    instead of raw Deref/Store; required for hosted modules.";
     "    --jit-server    JIT REPL server: stay resident and serve `call|swap|exit`";
     "                    commands on stdin. Implies --use-cps-jit; requires";
     "                    `--target-type=tc` (the server only runs on the tc target).";

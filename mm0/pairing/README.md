@@ -31,7 +31,7 @@ one-for-one.
 |---|---|
 | `gen_mm0.py` | generates an `.mm0` from an `.mm1` (public statements only, stream order) |
 | `verify_pairing.py` | one-shot runner: regen + positive + rebuild-from-source + 10 negative controls + 1 tolerated variant |
-| `full2.mm1` / `full2.mmb` / `full2.mm0` | the verified pair: 61 public statements (2 sort, 32 term/def, 22 axiom, 5 theorem), 563 local thms, 2 local defs. The 5 theorems are `ifppos`/`ifpneg` plus the 3 `pub theorem logos_cnl_*` certificate claims, which are proved entirely by local `addcom`/`add01`/`addS1` induction proofs |
+| `full2.mm1` / `full2.mmb` / `full2.mm0` | the verified pair: 62 public statements (2 sort, 32 term/def, 22 axiom, 6 theorem), 563 local thms, 2 local defs. The 6 theorems are `ifppos`/`ifpneg`, the 3 `pub theorem logos_cnl_*` certificate claims (proved entirely by local `addcom`/`add01`/`addS1` induction proofs), and `logos_index_shift`, the L12.3 step rule `1 + (a + b) = a + (1 + b)` composed from `addS1`/`add11`/`addS` |
 | `head2.mm1`, `prelude.mm1`, `build_prelude.py` | provenance: the parts `full2.mm1` was assembled from |
 | `cnl_goal.mm1`, `ind_test.mm1` / `.mmb` | CNL goal shape and the induction-proof variants (their theorems stay local inside `full2.mm1`) |
 | `peano_ref.mmb` | `mm0-rs compile` of upstream `examples/peano.mm1` (ground-truth reference) |

@@ -16,8 +16,34 @@ open MonoType
 module Mt = Mtast
 
 (******************************************************************************)
-(* UTILITY FUNCTIONS *)
+(* UTILITY FUNCTIONS                                                          *)
 (******************************************************************************)
+
+(* PLAN_lfi.md L3: when a host has installed a sandbox arena
+   (`AVM_LFI_SANDBOX=1`), the explicit memory lowerings emit the checked
+   intrinsics instead of raw `Deref`/`Store`. The switch is read here rather
+   than in the bridge because the *shape* of the IR is what changes; the
+   region itself is a bridge/JIT input. Default off keeps every existing
+   artifact byte-identical. *)
+let sandbox_enabled =
+  ref
+    (match Sys.getenv_opt "AVM_LFI_SANDBOX" with
+    | Some ("1" | "true" | "required") -> true
+    | _ -> false)
+
+let sandbox_lowering () = !sandbox_enabled
+
+(* Pure lowering shapes, so the mapping is testable without an AST. *)
+let deref_expr ~sandbox (e: cps_expr) : cps_expr =
+  if sandbox then App ("__sandbox_load", [ e ]) else Deref e
+
+let store_stmt ~sandbox (dest: cps_expr) (value: cps_expr) : cps_stmt =
+  if sandbox then Discard (App ("__sandbox_store", [ dest; value ]))
+  else Store (dest, value)
+
+let slot_load_expr ~sandbox (ptr: cps_expr) (offset: cps_expr) : cps_expr =
+  if sandbox then App ("__sandbox_load", [ Add (ptr, offset) ])
+  else App ("__slot_get", [ ptr; offset ])
 
 let qident_to_string q =
   Identifier.qident_debug_name q
@@ -1132,8 +1158,8 @@ let rec convert_expr (expr: Mt.mexpr): CpsGen.cps_expr =
          {data@0, size@8} struct (see the 0x21 string-constant lowering in
          cps.rs), so `$1.data`/`$1.size` are slot loads. *)
       (match String.trim code, cargs with
-       | "$1.data", [a] -> App ("__slot_get", [a; IntLit 0L])
-       | "$1.size", [a] -> App ("__slot_get", [a; IntLit 8L])
+       | "$1.data", [a] -> slot_load_expr ~sandbox:(sandbox_lowering ()) a (IntLit 0L)
+       | "$1.size", [a] -> slot_load_expr ~sandbox:(sandbox_lowering ()) a (IntLit 8L)
        | "NULL", [] -> IntLit 0L
        | "$1", [a] -> a
        (* The memory intrinsics the linear buffer wrappers use. Both are real
@@ -1178,7 +1204,7 @@ let rec convert_expr (expr: Mt.mexpr): CpsGen.cps_expr =
          from the pointer — `__deref` survives in `cps.rs` for binaries emitted
          before this line existed. Emitting the instruction rather than a call
          is what lets `scripts/isa-census` see memory traffic at all. *)
-      Deref (convert_expr e)
+      deref_expr ~sandbox:(sandbox_lowering ()) (convert_expr e)
   | Mt.MTypecast (e, _) -> convert_expr e
   | Mt.MSizeOf ty -> IntLit (Int64.of_int (size_of_mono_ty ty))
   | Mt.MSlotAccessor (e, name, _) -> 
@@ -1188,7 +1214,8 @@ let rec convert_expr (expr: Mt.mexpr): CpsGen.cps_expr =
         | MonoNamedType id -> find_record_slot_offset id name
         | _ -> 0
       in
-      App ("__slot_get", [convert_expr e; IntLit (Int64.of_int offset)])
+      slot_load_expr ~sandbox:(sandbox_lowering ()) (convert_expr e)
+        (IntLit (Int64.of_int offset))
   | Mt.MPointerSlotAccessor (e, name, _) -> 
       let offset = match pointee_type (get_expr_type e) with
         | MonoNamedType id -> find_record_slot_offset id name
@@ -1393,7 +1420,9 @@ let rec convert_stmt (stmt: Mt.mstmt): CpsGen.cps_stmt =
           | MonoNamedType id -> find_record_slot_offset id name
           | _ -> 0
         in
-        Let (ident_string rename, App ("__slot_get", [Var tmp_name; IntLit (Int64.of_int offset)]), Skip)
+        Let (ident_string rename,
+           slot_load_expr ~sandbox:(sandbox_lowering ()) (Var tmp_name)
+             (IntLit (Int64.of_int offset)), Skip)
       ) bindings in
       let body_stmt = convert_stmt body in
       let combined = List.fold_right (fun s acc -> Block (s, acc)) binding_stmts body_stmt in
@@ -1412,7 +1441,7 @@ let rec convert_stmt (stmt: Mt.mstmt): CpsGen.cps_stmt =
               to a variable named `__assign_target` that nothing reads — the
               store was silently dropped, which is why the census never saw
               0x30. *)
-           Store (dest_expr, src_expr)
+           store_stmt ~sandbox:(sandbox_lowering ()) dest_expr src_expr
        | Var name -> Assign (name, src_expr)
        | _ -> Assign ("__assign_target", src_expr))
   | Mt.MAssignVar (q, src) ->
@@ -1444,7 +1473,9 @@ let rec convert_stmt (stmt: Mt.mstmt): CpsGen.cps_stmt =
       let tag_load = match scrutinee_ty with
         | MonoNamedType _ ->
             (* Union pointer: load tag from offset 0 *)
-            Let (tag_name, App ("__slot_get", [Var tmp_name; IntLit 0L]), Skip)
+            Let (tag_name,
+                 slot_load_expr ~sandbox:(sandbox_lowering ()) (Var tmp_name)
+                   (IntLit 0L), Skip)
         | _ ->
             (* Primitive: compare directly *)
             Let (tag_name, Var tmp_name, Skip)
@@ -1468,7 +1499,8 @@ let rec convert_stmt (stmt: Mt.mstmt): CpsGen.cps_stmt =
       ) whens in
       let dispatch fetch = Match (Var tag_name, case_stmts fetch, Skip) in
       let slot j =
-        App ("__slot_get", [Var tmp_name; IntLit (Int64.of_int ((j + 1) * 8))])
+        slot_load_expr ~sandbox:(sandbox_lowering ()) (Var tmp_name)
+          (IntLit (Int64.of_int ((j + 1) * 8)))
       in
       (* U15c: a checked adapter call returns a union the wrapper allocated
          (`Box::into_raw`). Copy the tag and every slot a case binds into
@@ -1934,6 +1966,11 @@ let compile_module_cps (mono_module: Mt.mono_module): (CpsGen.function_def list 
 (******************************************************************************)
 
 let write_cps_binary (funcs: CpsGen.function_def list) (module_name: string) (output_path: string): unit =
+  (* PLAN_lfi.md L2.1: no CPS artifact is written that the admission gate
+     refuses. This is the artifact seam (compile-only, bundle flush and the
+     JIT path all pass through it or through the same check in Compiler.ml),
+     so a refusal cannot leave a runnable file behind. *)
+  Cps_audit.enforce ~module_name funcs;
   let binary = CpsGen.serialize_functions ~module_name funcs in
   let oc = open_out_bin output_path in
   output_string oc binary;

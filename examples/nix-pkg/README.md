@@ -69,8 +69,10 @@ The script, in order:
    names the digest that moved instead of the batch only reporting that all
    pairs are now different. The same rows are written as TSV to
    `target/nix-pkg/digests.tsv` (`pair`, `nix`, `austral`, `equal`), which the
-   `nix-pkg` CI job uploads as the `nix-pkg-digests` artifact, so a run's
-   numbers stay readable without its job log.
+   `nix-pkg` CI job uploads as the `nix-pkg-digests` artifact. When the runner
+   sets `GITHUB_STEP_SUMMARY` (as Actions does) the same rows are appended to
+   the job summary as a markdown table, so a run's numbers are readable
+   without the artifact download or the job log.
 2. **Verifies.** `dnx-verify check --manifest pairs.json` must meet every
    pair's expectation (13 equivalent, `precedence` different). Any mismatch,
    or any pair it cannot compare, aborts.

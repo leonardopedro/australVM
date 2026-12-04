@@ -1,0 +1,119 @@
+#!/usr/bin/env bash
+# subst-obligation-drift-control — the L13.2 negative control.
+#
+# `scripts/check-subst-obligation` pins the scoped substitution obligation. A
+# gate that cannot fail is not a check, so this mutates the *checker* itself:
+# it replaces the identity-based variable comparison with a spelling-based one,
+# rebuilds `bin/subst_obligation.exe`, and requires the gate to refuse the
+# `shadow` case (the inner binder of the same spelling is rewritten, so the
+# substitution turns `\x. x + 1` into `\x. 7 + 1`).
+#
+# The mutation is in place because the checker is a compiled `bin/` tool; the
+# restore is done in a trap and *asserted* — the tree is re-hashed and the gate
+# re-run after the restore, so a control that left the source mutated is a red
+# control rather than a silent corruption.
+#
+# Needs `dune`: run it under `nix develop "git+file://$PWD#ocaml"`, which is
+# where `make drift-controls` runs.
+set -uo pipefail
+
+repo_root="$(cd "$(dirname "$0")/.." && pwd)"
+src="$repo_root/bin/subst_obligation.ml"
+gate="$repo_root/scripts/check-subst-obligation"
+
+if [ ! -f "$src" ] || [ ! -x "$gate" ]; then
+    echo "subst-obligation-drift-control: $src or $gate is missing" >&2
+    exit 1
+fi
+
+backup="$(mktemp)"
+cp "$src" "$backup"
+restored=0
+cleanup() {
+    if [ "$restored" -eq 0 ]; then
+        cp "$backup" "$src"
+        ( cd "$repo_root" && dune build bin/subst_obligation.exe ) >/dev/null 2>&1
+    fi
+    rm -f "$backup"
+}
+trap cleanup EXIT
+
+before="$(sha256sum "$src" | cut -d' ' -f1)"
+
+build() {
+    ( cd "$repo_root" && dune build bin/subst_obligation.exe )
+}
+
+# 1. The unmutated checker must pass the gate.
+if ! ( cd "$repo_root" && python3 "$gate" ) >/dev/null 2>&1; then
+    echo "subst-obligation-drift-control: the unmutated checker failed its own gate" >&2
+    ( cd "$repo_root" && python3 "$gate" ) >&2
+    exit 1
+fi
+
+# 2. Mutate: substitute by spelling instead of by binder identity.
+python3 - "$src" <<'PY' || exit 1
+import sys
+path = sys.argv[1]
+text = open(path).read()
+mutations = [
+    # Compare by spelling instead of by binder identity ...
+    ("if naive then w.name = x.name else w.id = x.id", "w.name = x.name"),
+    # ... and do not stop at a binder that shadows the spelling, which is what
+    # turns the scoped substitution into the capturing one.
+    ("if not naive && same w then t", "if false then t"),
+]
+for old, new in mutations:
+    if text.count(old) != 1:
+        print("subst-obligation-drift-control: the mutation did not apply — "
+              f"{old!r} is not in the checker exactly once", file=sys.stderr)
+        sys.exit(1)
+    text = text.replace(old, new)
+open(path, "w").write(text)
+PY
+
+if [ "$(sha256sum "$src" | cut -d' ' -f1)" = "$before" ]; then
+    echo "subst-obligation-drift-control: the mutation left the source unchanged" >&2
+    exit 1
+fi
+if ! build; then
+    echo "subst-obligation-drift-control: the mutated checker did not build" >&2
+    exit 1
+fi
+
+# 3. The gate must fail, and it must fail on the scoped case by name.
+if ( cd "$repo_root" && python3 "$gate" ) >/tmp/subst-drift.log 2>&1; then
+    echo "subst-obligation-drift-control: the spelling-based checker passed the gate" >&2
+    cat /tmp/subst-drift.log >&2
+    exit 1
+fi
+if ! grep -qF '[FAIL] L13.2: shadow was not discharged' /tmp/subst-drift.log; then
+    echo "subst-obligation-drift-control: the refusal did not name the shadow case" >&2
+    cat /tmp/subst-drift.log >&2
+    exit 1
+fi
+if grep -qF '[ok] L13.2: (\\x. x + 1) 2 is discharged' /tmp/subst-drift.log; then
+    echo "subst-obligation-drift-control: the mutation also broke the positive case" >&2
+    cat /tmp/subst-drift.log >&2
+    exit 1
+fi
+
+# 4. Restore, and assert it: the tree is back and the gate is green again.
+cp "$backup" "$src"
+restored=1
+if [ "$(sha256sum "$src" | cut -d' ' -f1)" != "$before" ]; then
+    echo "subst-obligation-drift-control: the source was not restored" >&2
+    exit 1
+fi
+if ! build; then
+    echo "subst-obligation-drift-control: the restored checker did not build" >&2
+    exit 1
+fi
+if ! ( cd "$repo_root" && python3 "$gate" ) >/dev/null 2>&1; then
+    echo "subst-obligation-drift-control: the gate is not green after the restore" >&2
+    exit 1
+fi
+
+rm -f /tmp/subst-drift.log
+echo "subst-obligation-drift-control: held (identity comparison mutated, shadow refused, tree restored)"
+exit 0

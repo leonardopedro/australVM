@@ -312,23 +312,26 @@ so `Requires "xs : List[n]"` is not "not a parameter".
 
 The declarations the checker accepts are structural: exactly one constructor
 with no recursive field and one with one element slot of the declared
-primitive width plus one slot of the family's own type; the measure must be a
-`case` on its parameter returning `0` on the base arm and `1 + measure(tail)`
-on the step arm (`let one: Int64 := 1;` on the arm's spine is read as the
-literal). That is what ties the type-level length to the constructors rather
-than to a naming convention. Nothing here is a second reducer: annotations are
+primitive width plus one or more slots of the family's own type; the measure
+must be a `case` on its parameter returning `0` on the base arm and
+`1 + <sum of measure(slot) over every recursive slot>` on the step arm, in
+either association (`let one: Int64 := 1;` on the arm's spine is read as the
+literal). A one-slot family keeps the original `1 + measure(tail)` shape; a
+two-slot family writes `1 + (measure(left) + measure(right))`, and a measure
+that reads only some of the slots is refused. That is what ties the
+type-level length to the constructors rather than to a naming convention. Nothing here is a second reducer: annotations are
 parsed by `LiquidParse` and elaborated by `LiquidIndex.contract_term`, and
 every obligation is decided by the existing `LiquidIndex.convert`. The family
 table is the closed builtin list with this module's declared family added
 (`family_of_ty ?families`), so an undeclared family name is still an error.
 
 The walk follows the tree typing builds: the `case` scrutinee is resolved
-through the `TLetTmp` aliases, the step arm binds the constructor's own
-recursive binder to a fresh index `m`, a self-call must pass that binder (a
-rebound or rebuilt argument is refused), and each `return` is compared with
-the declared index. Branch facts (`n = 0` in the base arm, `n = 1 + m` in the
-step arm) live only inside the arm; a later check that would need one is
-refused as outside its scope, naming the branch.
+through the `TLetTmp` aliases, the step arm binds every recursive binder to
+its own fresh index, a self-call must pass one of those binders (a rebound or
+rebuilt argument is refused), and each `return` is compared with the declared
+index. Branch facts (`n = 0` in the base arm, `n = 1 + (m1 + …)` in the step
+arm) live only inside the arm; a later check that would need one is refused as
+outside its scope, naming the branch.
 
 Evidence is written when `AUSTRAL_LIQUID_FAMILY_EVIDENCE=<path>` is set: the
 family, its two constructors with their indices, both measured arms, and one
@@ -390,6 +393,73 @@ the wrong equality orientation or motive, capture under a binder, evidence
 from a closed branch, and use of a ghost measurement to read a moved buffer.
 No proof-only argument changes the runtime calling convention.
 
+**Landed (L12.2, 2026-12-02).** The dependent core sits on L12.1's family
+fragment and reuses its terms: no binder, lambda or second normalizer was
+added, and the contract surface is still Austral's pragma seam.
+
+Three pieces:
+
+- `Liquid_Indexed` now takes one pair per family parameter
+  (`"xs n, ys m"`). The declaration's `Ensures "result : <family>[<term>]"`
+  is its result index, which may mention any of those binders; that is the
+  dependent result. A single-binder declaration still defaults to its own
+  index, and a several-binder declaration must write the index down.
+- A call site substitutes each actual's index for the callee's binder at that
+  parameter's position. Binder ids are allocated once for the whole module, so
+  the substitution is capture-free by construction: a caller local with the
+  same name is a different id, and a branch binder allocated through the
+  declaration's env cannot collide with a declared one.
+- `Liquid_Eq(Index => "<lhs> = <rhs>")` is the explicit equality the shared
+  `LiquidIndex.convert` decides — reflexivity after successful conversion.
+  A pair that is not definitional (`n + 1 = 1 + n`) is refused with the
+  direction a fix belongs in: a proof rule or a lemma, not a definitional
+  equality.
+- `Liquid_Assume(Index => "<name> = <term>")` is the non-definitional case:
+  an abbreviation, oriented name-to-term, unfolded only in the declaration's
+  result index. The evidence records it as trusted
+  (`assume: pad m = (+ 1 v7) [trusted: unfolds in the result index]`), and an
+  abbreviation the result index does not mention is refused so a stated
+  equality cannot be decorative.
+
+Measured: `test/LiquidDependentTest.ml` (9 cases) accepts `prepend`
+(`List[1 + n]`), `cons_zero` (the call site substitutes `n`), `second`/`pick`
+(two binders), `widen` (declared `List[n + 0]`, returns `xs`, with
+`Liquid_Eq "n + 0 = n"`), and `pad` (the labelled abbreviation), and pins the
+refusals the card names: a non-definitional `Eq`, an assumption written with
+the term on the left (orientation), an equality with no motive, a term naming
+a value parameter (capture — the ghost read of a value that may have moved), an
+assumption nothing uses, and an index naming a constructor binder (branch
+evidence outside its case). `test-programs/suites/031-liquid-dependent`
+carries the accepted compile-only fixture and three of those refusals, and
+`030-liquid-family`'s branch-equality fixture was re-recorded because the
+diagnostic's binder id moved (ids are module-wide now: that message reads
+`v1 = 0` where it read `v0 = 0`).
+
+Erasure: the accepted program compiled with and without every pragma emits
+identical CPS bytes (asserted, capture non-empty); both runs reach the same C
+limit, since a by-value recursive union has no C representation.
+
+Commands: `nix develop "git+file://$PWD#ocaml" -c dune build lib/ bin/ test/`,
+`LD_LIBRARY_PATH=$PWD ./_build/default/test/LiquidDependentTest.exe`, and
+`python3 test-programs/runner.py 031-liquid-dependent`. Measured
+2026-12-02: a forced `dune runtest --force` passes `374 tests` across
+`36 suites` (the L12.1 block's 365/35 predates this suite), and
+`scripts/verify-invariants` stays green.
+
+Trust boundary: `Liquid_Eq` is checked only by definitional conversion, so an
+equality outside that fragment is a refusal rather than a proof; a
+`Liquid_Assume` is an unproved, explicitly labelled abbreviation, and only its
+*uses* are checked. There is no lambda, Π, Σ or proof term yet — a dependent
+pair's second component mentioning the first, and a real equality proof, are
+L12.3/L13.2. No pragma is an argument, so the calling convention is unchanged.
+Two measured limits: L11e refused a two-argument self-call at the time of
+this block, so a recursive dependent `append` (`List[n + m]`) could not carry
+its marker and the dependent fixtures were non-recursive — L12.3 extends the
+descent reader to the inducted parameter's position, which is what makes
+today's `app` legal; and capture is refused in its only reachable form (a
+value parameter in a term), the representation making the abstract capture
+case impossible.
+
 ### L12.3 — Prove one inductive law at source level
 
 **Depends on L11e and L12.2.** Pick list append length or a pure tree map law.
@@ -403,6 +473,150 @@ using them. Keep qualifier inference separate from checking an explicit proof.
 erasure regressions stay green. A mutated recursive call or modified
 implementation must break its held-out proof. Time the old fold path and the
 new source proof path on the same members of the corpus.
+
+**Landed (L12.3, 2026-12-02).** The first source-level induction: list
+append's index law, proved over the fragment L12.1 and L12.2 built, with the
+structural self-call as the hypothesis.
+
+Two pragmas carry it, both on a `Liquid_Indexed` declaration:
+
+- `Liquid_Law(Index => "<lhs> = <rhs>")` states one law over the
+declaration's index binders. It must mention the binder the declaration's
+`case` inducts on, and must **not** be a definitional equality (that is
+L12.2's `Liquid_Eq` and needs no induction). The law is checked *separately in
+each constructor branch*: the branch's fact (`n = 0` / `n = 1 + t`)
+instantiates it, so each arm carries its own goal.
+- `Liquid_Rule(Index => "<lhs> = <rhs>")` is an additional rewrite rule,
+schematic over its own variables and oriented left-to-right (the search may
+use it backwards if no forward step closes, and the step records which
+direction). A rule the definitional conversion already decides, and a rule no
+branch applies, are refused: a rule is stated *before* its use.
+
+The step branch's structural self-call states the induction hypothesis
+(`n := t`; a constructor with several recursive slots states one hypothesis
+per slot, labelled `IH` for a single slot and `IH:<slot>` otherwise). A step
+branch with no self-call is refused, as is one that closes without using any
+of the stated hypotheses, so the induction is load-bearing. The check is
+per branch, not per slot: a tree derivation may need only one subtree's
+hypothesis, and the evidence still records every hypothesis the branch
+states. The search is
+deterministic: hypothesis and stated rules, forward on both sides before
+backward, never revisiting a goal, stopping when `LiquidIndex.convert` says
+the sides agree. The derivation (goal, hypothesis, each step's before/after)
+is re-applied by `replay_branch` before the branch is accepted, so the record
+the evidence prints is a proof rather than a transcript, and it is what a
+refusal quotes when a step does not apply.
+
+L12.2's two measured limits are now one: L11e's reader fixed the recursive
+argument's position at the first `case` on a parameter, so a two-argument
+dependent definition recurses on the inducted parameter (`app(tail, ys)`) and
+carries the rest through. That extension is what lets `append`/`List[n + m]`
+carry the marker at all; a *second* decreasing argument is still not admitted.
+Fixing it exposed a latent L12.2 bug: the call-site substitution folded
+`subst_var` per binder, so substituting `m := n` and then `n := t` rewrote the
+replacement too. It is now one simultaneous pass (`subst_all`), which is what
+the two-binder cases always meant.
+
+Measured: `test/LiquidLawTest.ml` (11 cases) accepts `app` — and, below, the
+binary tree — and pins its evidence — `law: app (+ v0 v1) = (+ v1 v0) [induction on n over xs]`, the
+`Nil` branch closing by conversion (`v1 = v1`), and the `Cons` branch
+`(+ 1 (+ v4 v1)) = (+ v1 (+ 1 v4))` with hypothesis `(+ v4 v1) = (+ v1 v4)`
+and two steps (`IH`, then the stated rule). It refuses a mutated recursive
+call (`app(xs, ys)`, L11e's original-argument finding), a modified
+implementation (`return ys`, the L12.2 result index), a law the step case
+cannot close, a step case with no stated rule, a definitional law, a law about
+an index the induction does not move, a stated rule no branch uses, and a
+rule stated with no law for it to take part in.
+`test-programs/suites/032-liquid-law` carries the accepted compile-only
+fixture and three of the refusals.
+
+**Tree extension (2026-12-02).** The family model is not limited to one
+recursive slot: a step constructor may carry several, its index is one plus
+the sum of their indices, and each slot contributes a branch fact and an
+induction hypothesis. `test/LiquidLawTest.ml` adds a binary
+`Tree` — `Leaf` and `Node(value, left, right)` measuring
+`1 + (size(left) + size(right))` — whose `copy` recurses on both slots and
+whose law `n + 1 = 1 + n` is checked in both branches. The `Leaf` branch
+closes by conversion; the `Node` branch states `IH:left` and `IH:right`, uses
+the right slot's hypothesis (the two-slot goal is `(+ 1 (+ v3 (+ v4 1))) =
+(+ 2 (+ v3 v4))`), and applies the cited
+`mm0/pairing/full2.mm0#logos_index_shift` rule. The evidence records the
+two-slot constructor and measure
+(`constructor: Node index=1+(left+right) … recursive=left,right`,
+`measure: size Node => 1+(size(left) + size(right))`).
+`test-programs/suites/033-liquid-tree-law` carries the accepted compile-only
+fixture and a refusal whose measure reads only the left slot
+(`size` returns `1 + size(left)`), so the multi-slot coverage is measured
+rather than assumed. `scripts/tree-law-drift-control` is that gate's negative
+control: the accepted fixture must print both hypotheses and the cited rule,
+and two scratch drifts — a measure that skips `right`, and a law false at
+`Leaf` — must each be refused by name.
+
+Both hypotheses are stated and pinned, while this law's derivation uses
+`IH:right` only. That is the shape of the conversion, not a missing check: the
+step fact is right-nested (`n = 1 + (l + r)`), so a hypothesis can match as a
+subterm only where its slot index heads a suffix of that sum — `r + 1 = 1 + r`
+does, and `l + 1 = 1 + l` would need the siblings reassociated, which
+`LiquidIndex.normalize` right-associates again after every rewrite. The
+checker therefore requires a branch to use *at least one* stated hypothesis;
+requiring both would refuse a valid tree proof. The one-slot `app` fixture and
+its evidence are unchanged.
+
+Erasure: the accepted program compiled with and without every pragma emits
+identical CPS bytes (asserted, capture non-empty); both runs stop at the same
+C limit (a by-value recursive union has no C representation).
+
+Commands: `nix develop "git+file://$PWD#ocaml" -c dune build lib/ bin/ test/`,
+`LD_LIBRARY_PATH=$PWD ./_build/default/test/LiquidLawTest.exe` (through the
+shell, since the erasure half needs the shell's `cc`), and
+`python3 test-programs/runner.py 032-liquid-law`. Every other liquid suite and
+suite 031 stayed green.
+
+Timing (the card's last sentence), 5 runs each of
+`./austral compile <src> --target-type=c --no-entrypoint`, median wall clock:
+the old fold path (`test-programs/suites/029-pkg-totality/001-recursive-fold`)
+**93.1 ms**, the new source proof path
+(`test-programs/suites/032-liquid-law/001-append-law`) **96.9 ms**, and the
+same law fixture with only `Liquid_Law`/`Liquid_Rule` removed **96.4 ms**. The
+proof path costs about **0.5 ms (0.5 %)** over the same module without it; the
+remaining 3.3 ms against the fold fixture is a different module, not the
+proof. These are compile-time measurements on this host, not a proof of a
+runtime property.
+
+Trust boundary, and its MM0 connection. A `Liquid_Rule` is **stated, not
+proved by this card** — the derivation is relative to the rules the declaration
+lists, exactly as `Liquid_Assume` is relative to its abbreviation — and the law
+itself is checked only by the shared conversion after those rewrites, so an
+obligation outside that fragment is a refusal.
+
+The stated rules are connected to an audited theory rather than left as prose:
+`mm0/pairing/full2.mm0` is the Peano pairing artifact whose proof file `mm0-c`
+re-checks, and a rule that is an instance of one of its theorems is labelled
+`cited` in the evidence — `law-rule: app (+ v2 (+ 1 v3)) = (+ 1 (+ v2 v3))
+[cited mm0/pairing/full2.mm0#logos_index_shift, 1 use]` — while a rule that
+matches none stays `[stated]`. `logos_index_shift`
+(`teq (tadd (ts tz) (tadd v_a v_b)) (tadd v_a (tadd (ts tz) v_b))`) is the one
+theorem this card added to that artifact, and it is a composition of the
+theory's own `addS1`/`add11`/`addS` lemmas rather than a new induction; both
+sides are `suc (a + b)`. The match is the same schematic matcher the derivation
+uses, over either orientation, so the citation is an instance check and not a
+second normalizer. `scripts/check-index-law-citations` binds the table in
+`LiquidFamily` to the artifact (the theorem exists, is `pub`, and carries the
+exact statement the table writes) and re-runs the proof pair with
+`mm0-rs`/`mm0-c`; `verify-invariants` runs it, reporting absent tooling as a
+gap. The table carries three theorems — `logos_index_shift`, `logos_cnl_addcom`
+and `logos_cnl_addS1` — and `scripts/index-law-citation-drift-control` perturbs
+one statement in a scratch copy of the table (read through
+`AUSTRALVM_FAMILY`): the drifted citation must be refused by name while the
+other two stay `[ok]`, so a gate that broke wholesale cannot pass as a control.
+
+What is still *not* claimed: `mm0/isa.mm0`'s ring laws are about the JIT's
+machine arithmetic, a different object from a source-level `Nat` index, and
+this card does not cite them; the pairing theory's own premises (`peano5`
+induction, `ax_*`, `add0`/`addS`) remain that theory's axioms; and a rule that
+is not an instance of a cited theorem is labelled `stated` rather than refused,
+because a declaration may legitimately need arithmetic the artifact does not
+carry. The linear and erasure regressions are the checks this card does make.
 
 ## 4. Reuse DeltaNet conversion without widening trust
 
@@ -730,6 +944,45 @@ input, checked steps, exact residual premises and proof dependency. A
 same-spelling variable from a different context, capture in a negative
 fixture, or an incorrect β result fails. Add no second generic reducer.
 
+**Landed (2026-12-02).** `bin/subst_obligation.ml` closes the obligation in the
+card's simpler reference shape: a small typed core over `Nat` and `->`, with
+binders carried by identity (name **and** a fresh id), a stated context, and
+the obligation `tdefeq (tsubst body x) expected` over a redex. It performs
+capture-avoiding substitution, records one `beta` step (the redex) and one
+`alpha` step per binder it must rename, and **replays** the record — the
+substitution is re-run and its step list compared — before it reports a
+discharge; a record that does not replay is a failure, not a note.
+
+The scalar half is the graph's: when the substituted body and the expected term
+are both in the arithmetic profile, `netcert` (the kernel's `uk_austral_defeq`
+face) decides the pair and the export carries the kernel's own report, witness
+included, as the proof dependency. Outside that profile the terms are compared
+structurally (alpha-equivalence) and a mismatch is a refutation — the tool
+never calls a skip a discharge. `--json` emits the input (context and term),
+the checked steps, the residual premises and the dependency.
+
+The cases are `positive` ((\x. x + 1) 2 = 3, discharged with the netcert
+witness), `open` (an outer `n`), `capture` (a binder that shares the
+argument's spelling, discharged with the scope kept), and the three negative
+fixtures: `capture-claimed` (the capturing result), `wrong-beta` (an incorrect
+result, refused by the graph's verdict) and `shadow --naive` (substitution by
+spelling rewrites the inner binder of the same name; the scoped path is what
+discharges). `scripts/check-subst-obligation` pins all six, the export's four
+required pieces, and the witness; `verify-invariants` runs it, reporting a
+missing `netcert` as a `[gap]`. `scripts/subst-obligation-drift-control` is the
+gate's negative control: it mutates the checker's identity comparison to a
+spelling comparison (and stops it honouring a shadowing binder) in place,
+rebuilds, and requires the gate to refuse the `shadow` case by name while the
+positive case still passes; the source is restored and re-verified, and
+`make drift-controls` runs it serially beside `obj-drift-control`, since it
+edits the tree and rebuilds.
+
+This is not a conversion decision procedure: there is no second normalizer,
+and general Lean export, unknown primitive types and arbitrary λΠ conversion
+stay outside the card. Trusted here: the front end's typing of the core (the
+tool's own `infer`), alpha-equivalence as term identity, and `netcert`'s
+normal-form comparison — its witness is recorded, not proved.
+
 ## 5. Optional direct support for the BendTT trio
 
 Keep this profile independently selectable from ordinary Liquid. The project
@@ -755,6 +1008,81 @@ BendTT checker or extend the L12 core with a mechanically checked model.
 Prefer a faithful elaboration to the existing proven core where it covers
 the admissible terms. Keep either path off the default build.
 
+**Started (2026-12-03).** The corpus and its kernel pin are defined in
+`test-programs/bendtt/`. `KERNEL.md` pins Bend revision
+`9c586f094f4fc88bef440dc8b4d77a2f92c257cc`, the sha256 of `bend2/bendtt.lean`
+at that revision (`3e9b678d…`), and the kernel's Lean v4.34.0; `corpus.tsv`
+defines the card's cases with their intended `accepted`/`refused` and
+`ghost`/`live` outcomes; `scripts/bendtt-crosscheck` validates the manifest and
+pin, compares `--kernel` to the pinned sha256, and runs
+`bend <src> --verdict` for each written row when the tool exists. All
+sources are written (the five added on 2026-12-03 are
+`dependent-case-transport.bend`, `negative-recursive-r.bend`,
+`unpack-once.bend`, `erased-only-stress.bend` and `live-escape.bend`). On
+2026-12-03 the corpus was **measured**: Bend 2.0.40 and a kernel built from
+the pinned `bendtt.lean` (sha256 verified) with Lean v4.34.0 matched every
+`expected` cell — the five ghost cases accepted, and
+`self-application-copies` (`consumed more than once`) and `live-escape` (a
+live match on a `-` scrutinee) refused. `verdicts.tsv` holds the record. A
+recorded verdict is held to the pin: a written row missing from the record
+is a `[gap]` naming that row, and a record that contradicts `expected`,
+names a row outside the corpus or carries a different `kernel_sha256` is
+refused. This checkout has no `bend`, so the record is validated but not
+re-checked here, and the checker reports that as one `[gap]` (exit 0). Its
+`--selftest` (19 checks) flips an expected verdict, an unknown status, a
+missing source, an unpinned kernel and a stale record, and requires each to
+be refused. `.github/workflows/bendtt-crosscheck.yml` runs that selftest and
+a `--tamper-control` step that copies the corpus, flips one written row's
+`expected` cell and requires the comparator to exit 1 naming that row, so a
+check that stopped reading its files fails the job. It also checks out the
+pinned Bend, holds `bend2/bendtt.lean` to the pinned sha256, installs Lean
+v4.34.0 and Bun, and caches `~/.elan`, Bun (`~/.bun`, keyed by its version)
+and safe.ts's own kernel cache (`~/.bend/bendtt`, keyed by Lean version and
+kernel digest); the install step reports whether Bun came from the cache and
+how long it took in the job summary (measured on this host: 19 s cold, 4 ms
+cached). It then re-checks every recorded row, so a `[gap]` there is a
+failure rather than the expected result.
+
+**Extended for L14.2's boundary (2026-12-03).** Four more written cases
+measure the shapes L14.2's exit names. `branch-duplication-allowed` (one
+live closure used once in each match arm) is accepted: the arms are
+alternative paths, and `bend2` joins their usage rather than adding it
+(`pmap_union … quant_join`), so `Lone` on both sides stays `Lone`.
+`branch-duplication-refused` (`f(f(x))` in one arm) is refused as
+`f (consumed more than once)`. `pack-closure` (a pack holding a live closure
+beside a copyable `U32`, unpacked once and applied once) is accepted, and
+`pack-closure-copy` (the closure from the pack applied twice) is refused — a
+pack does not launder affinity. All four were measured against the pinned
+kernel and recorded, so `verdicts.tsv` now holds all eleven rows and the
+checker re-checks every one.
+
+**Decision (2026-12-03): elaborate the shared proof-only subset to BendTT.**
+The corpus points this way on the evidence the exit asks for. Every ghost
+case is accepted by the pinned kernel — dependent case/equality transport,
+the identity at its own type, the negative recursive family, the one-use
+unpack and erased reuse — so the proof-only subset is inside BendTT's
+calculus, and none of the intended ghost restrictions is refused there. The
+refusals fall exactly on the live boundary, and they are rules
+`bendtt.lean` itself states (a `q=1` variable used at most once, a `q=0` one
+never; the case tree must descend on live self-calls), so the checker's
+semantics agree with L14.2's `live`/`ghost` split across the whole corpus in
+both directions. The card prefers a faithful elaboration of the existing
+proven core where it covers the admissible terms, and no measured ghost case
+falls outside it.
+
+The scope is the **proof-only** subset. Austral's live terms are not
+elaborated to Bend and stay with `LinearityCheck`: BendTT can confirm the
+ghost half, but a Bend verdict cannot license copying a live Austral
+resource, so L14.2's live rules (closure capture information, case
+quantities, no live elimination of a proof) are stated and checked on the
+L12 side and related to `LinearityCheck`, not inferred from BendTT. The
+corpus is the differential gate on the shared boundary, the elaboration
+stays off the default build as the card requires, and the CI job above is
+where it is measured. This choice would be revisited if a required ghost
+term needed something BendTT cannot express (a foreign or effectful live
+definition, an opaque model): such a term is outside the shared subset and
+stays on the L12 path; it does not move the checker.
+
 ### L14.2 — Establish the live/erased and reuse model first
 
 **Depends on L12.2 and L14.1.** Write the declarative rules and an executable
@@ -773,6 +1101,83 @@ data value can be copied. Exercise branch duplication and packs containing a
 closure. Show expected runtime erasure and agreement on the small positive
 L12 corpus.
 
+**Started (2026-12-03).** The declarative half is `docs/LIVE_ERASED.md`: the
+quantity judgment (`0`, `1`, `+`), a lambda's capture set, packs transparent
+to the field's quantity, match arms **joined** rather than added, and a proof
+match that is a dead region. `scripts/live-erased-check` decides those rules
+over a small core (`U32`, `Bool`, `A → B`, `Pack A`, proofs; application whose
+callee is a variable; `let`, `pack`/`unpack`, matches) with a twelve-case
+suite. It accepts the permitted copies the corpus records — a closure used
+once in each match arm, a pack holding a closure unpacked and applied once, a
+`+` data value read twice, erased reuse, one capture — and refuses the same
+two uses on one path, the same closure through a pack, a captured affine
+value used twice, and a proof scrutinee matched at a live result, each by its
+named rule. Its control makes `close` permissive and requires exactly the
+three affine-copy refusals to flip (the live escape must not), then restores
+the rule and requires them refused again, so the suite is not a checker that
+accepts or refuses everything.
+
+This is the L12-side executable model, not a second Bend checker: the Bend
+side of the same shapes is already measured in `test-programs/bendtt/`
+(`branch-duplication-*`, `pack-closure*`, `live-escape`), and the model here
+is what the relation to `LinearityCheck` is stated against.
+
+**Extended (2026-12-03) with descent and the relation.** The core now has
+`Nat`, `fix` and `nmatch`: a live self-call may only pass a variable the
+match made structurally smaller (nested matches by transitivity), while an
+erased self-call on the parameter itself needs no descent, because it is
+never evaluated. The suite grew to nineteen cases, each refusal by its named
+rule, plus a consenting control that makes descent permissive and requires
+exactly the two descent refusals to flip and then be refused again.
+
+The relation to `LinearityCheck`'s exact-consumption permission is stated
+and measured, not claimed: `decide(case, exact=True)` enforces exactly one
+use of every `1` binder on the path and equal arm states for live binders,
+every case has a row in the `RELATION` verdict table, and the gate requires
+the divergent set to be exactly `branch-one-sided-use` and `live-drop`. The
+model accepts every case exact consumption accepts — the reverse direction
+is a failure, so the weakening only goes one way.
+
+**Runtime erasure (2026-12-03).** The model's erasure claim is executable:
+a `0` binder contributes exactly zero usage, so closing it is free and a
+lowering that drops it is the identity on the live program. The gate
+captures the body usage of every case and fails if any erased binder is
+counted, then makes a dead use count as one and requires that check to
+fail; a counted dead use surfacing as a leaked count or as a refusal is
+the same finding. That is the model's half only — the compiler half is
+already `test/LiquidErasureTest.ml`, which compiles the same module with
+and without its dependent/index annotations and requires byte-identical
+CPS, and neither check implies the other.
+
+**Foreign models (2026-12-03).** A foreign or legacy function is admitted
+through a declared quantity signature (`Ξ(f) = (q, A, B)`), never assumed:
+an unmodelled call is `foreign-unmodelled`, an affine value passed to a
+declared duplicable parameter is `foreign-copy-admission`, and a declared
+`0` parameter is a dead position. The suite has five such cases, including
+an affine foreign result that cannot be used twice, and a control makes
+admission permissive and requires exactly the copy-admission refusal to flip
+while an unmodelled call stays refused. `python3
+scripts/live-erased-check` runs the suite, the controls (seven since L14.3)
+and the relation, and `make test` depends on it.
+
+**Agreement with the small positive L12 corpus (2026-12-03, measured).** The
+model's accepted shapes are the ones the compiler's dependent/index suites
+take, and those suites pass against the built binary here:
+`_build/default/test/LiquidDependentTest.exe` (9 tests, OK),
+`LiquidFamilyTest.exe` (9, OK), `LiquidIndexTypesTest.exe` (25, OK),
+`LiquidErasureTest.exe` (2, OK — the byte-identical CPS probe) and
+`LiquidDescentTest.exe` (6, OK), all `LD_LIBRARY_PATH=$HOME/.local/lib`.
+This is a correspondence of the exercised shapes and a green positive
+corpus, not a proof that the model and the compiler implement one rule:
+the model decides its own terms, `make test` runs the compiler's suites, and
+neither derives the other. The exit's three confirmations are the cases and
+controls above (erased proof not live-inspectable, copied live closures
+refused, permitted data copyable, branch duplication, packs with a closure),
+with runtime erasure stated as the zero-usage invariant and the compiler's
+half measured by the erasure probe.
+
+What remains after this card is L14.3, which depends on this model.
+
 ### L14.3 — Add the three features as separately checked changes
 
 **Depends on L14.2.** First check explicitly typed impredicative dependent
@@ -790,6 +1195,63 @@ type inhabiting its own universe as specified, and `R` with a valid one-use
 consumer. It refuses repeated closure use, a live witness of `Empty`, an
 unsupported opaque model and a required conversion that runs out of budget.
 The ordinary Liquid/v1 kernel build exercises the unchanged profile.
+
+**Started and measured (2026-12-03).** The three changes are in
+`scripts/live-erased-check`'s model, each admitted only by a declaration on
+the case, so the ordinary profile is the absence of those declarations:
+`scope: "impredicative"` forms the type-level `∀`, `type_in_type` adds the
+`Type : Type` rule to that scope, and `datatypes: {R: …}` admits the negative
+family whose field is `R → Empty`. Eleven cases were added (thirty-five in
+total, before L14.4's case below): `impredicative-id-self-instantiated` instantiates the polymorphic
+identity `∀a:Type 0. a → a` at its own quantified type and is accepted,
+`impredicative-id-copied` applies it twice and is `closure-copied`,
+`impredicative-outside-scope` forms the `∀` without the declaration and is
+refused, `universe-in-own-universe` is accepted under the declared rule while
+`universe-stratified` is refused without it, `conversion-within-budget`
+converts a 2-step erased index against the 4-step budget while
+`conversion-budget-exhausted` refuses a 9-step one, `negative-r-consumer`
+applies the family's field closure once and is accepted, `negative-r-copied`
+applies it twice (`closure-copied`), `empty-live-witness` eliminates a proof
+at a live result (`live-match-on-erased`), and `negative-r-unadmitted` uses
+the family with no declaration. Three more controls join the four: granting
+the scope must flip exactly the outside-scope refusal and not the universe
+rule, granting `Type : Type` must flip exactly the stratification refusal,
+and removing the budget must accept both conversions; each restores the
+rule. `python3 scripts/live-erased-check` exits 0 with `36 case(s) held, no
+refusal escaped` (the 36th is L14.4's wrong-erasure case, below), and each new
+case carries a `RELATION` row with its
+exact-consumption verdict, which agrees with the model's (so the divergent set
+stays the two named shapes).
+
+This is the L12-side model, not new BendTT coverage: L14.1's decision
+elaborates only the shared proof-only subset, and nothing here claims the
+pinned kernel checks these terms. What the conversion rule models is a
+*deterministic step count* through erased indices — not a normalizer, not a
+proof of conversion — and `rmatch` models the negative family's elimination
+rule, not a compiled constructor layout.
+
+**The BendTT corpus took the same two features (2026-12-03).** Three sources
+join `test-programs/bendtt/`, copied from the pinned guide's own measured
+examples rather than retyped: `identity-self-instantiated.bend` (the guide's
+`idid`, `id` applied at `@-A: Type -> @_: A -> A`), `negative-r-consumer.bend`
+(the family's field applied exactly once) and `negative-r-paradox.bend` (the
+guide's Curry `app`, refused because `f` is called and also used to rebuild its
+argument). `python3 scripts/bendtt-crosscheck` now reports 14 cases, 14 written,
+11 recorded, and `[gap]`s naming the three new rows: this checkout has no
+`bend`, so their expected verdicts are the guide's measured results for the
+same definitions and are not recorded here. The selftest (19 checks) and
+tamper control still hold, and `verdicts.tsv` is unchanged — recording stays a
+`--record` on a runner with the pinned kernel, never a hand edit. That runner
+now produces the record instead of only re-checking one: the workflow's last
+step runs `--record` into `$RUNNER_TEMP` and prints the exact table in the job
+summary with the rows the committed table lacks named, because writing
+`verdicts.tsv` is still an owner commit.
+
+**The ordinary profile was re-measured unchanged on 2026-12-03**, after these
+additions: `LiquidDependentTest` 9 OK, `LiquidErasureTest` 2 OK (the
+byte-identical CPS probe) and `LiquidDescentTest` 6 OK, each built before this
+card and unaffected by it. That is the kernel-side half of the exit's last
+sentence; L14.4 is where any of it becomes a guarantee.
 
 ### L14.4 — Prove the checker boundary before making the profile a guarantee
 
@@ -811,6 +1273,52 @@ executable subset it advertises. The corpus includes a minimal paradox-style
 live escape, one capture error and a wrong erased layout check. The retained
 proof does not claim host progress or native semantics that are outside its
 model. Longer compiler proof chains proceed through PC05–PC15 as applicable.
+
+**Started and measured (2026-12-03).** Step 1 mechanizes the half the refusals
+rest on — the usage rule — in `mm0/live_erased/Boundary.lean` (Lean 4.30, no
+Mathlib): `uses` counts live occurrences with a `tapp` argument as the dead
+position it is, `accepts` states the quantity rule (`dead` = zero live uses,
+`live` ≤ 1, `many` unbound; `rmatch` binds the negative family's field as
+`live`), and `erase` drops dead arguments. Eleven theorems are pinned:
+`curry_refused` and `curry_copies_the_field` (the field occurs twice in
+`match r { Fold f => f(Fold f) }`), `capture_refused`, `id_at_own_type_accepted`,
+`erase_preserves_live_uses`, `erase_preserves_acceptance` (the erasure
+correspondence for this core), `dead_argument_is_uncounted`,
+`many_binder_may_copy`, `erased_binder_may_not_be_used_live`, `id_accepted` and
+`erased_id_at_own_type`. `scripts/check-live-erased-lean` runs the file, holds
+every theorem to `#print axioms` (only `propext`, reached through structural
+induction), and its `--selftest` requires a dropped audit line and an injected
+`sorry` to be refused; absent lean and nix it is a `[gap]`. `make live-erased`
+(and so `make test`) now runs it after the model.
+
+**Step 2 (2026-12-03)** adds the typed core's operational half in the same
+file, `namespace Typed`: a first-order type language (`data`, `fn q A B`,
+`proof`), De Bruijn terms, the judgment `Has`, `Value`, call-by-value `Step`,
+and the substitution machinery the two theorems need — `get_append_left` /
+`get_append_right`, `ren`/`lift`, `has_append_shift` (weakening), `substAt` and
+`subst_has` — then `value_of_fn_type`, `progress` and `preservation`, with the
+identity's `id_has` / `id_applied_has` / `id_progress` / `id_preservation`.
+Terms are De Bruijn indexed, so substitution is capture-free by construction
+and `subst_has` needs no freshness side condition; `#print axioms` shows only
+`propext`/`Quot.sound`. The gate pins **twenty-three** theorems (eleven usage,
+twelve typed). The two halves are not composed: `Has` carries no quantity, so
+nothing here says an `accepts` term is typable.
+
+**The wrong-erasure case (2026-12-03)** is the lowering half of the exit, in
+`scripts/live-erased-check`: `erase_with` drops every type binder (`tlam`),
+type argument (`tapp`) and proof-typed `lam`/`let`, so the lowered term's
+runtime binder count equals the source's non-`0` binders and no `tyarg`
+reaches live code. A lowering that keeps only a dead argument's *binding* is
+refuted by the first measure, one that keeps only its *value* by the second,
+and both agree with the correct lowering on a term with no dead binder. The
+new accepted case is `erased-argument-applied` (one dead binder, one live
+one): the suite is now **36 cases and 8 controls**. **Not claimed:** the
+composition of typed and usage judgments; no live termination; no consistency
+statement beyond the Curry refusal; and no statement about the parser, the
+foreign models or CPS/Cranelift. The corpus now carries the exit's three
+shapes — the paradox (`negative-r-copied`, `negative-r-paradox`), the capture
+error (`capture-twice`) and the wrong erased layout — and the remaining
+recording work is the three BendTT rows on a runner with the pinned kernel.
 
 ## 6. Runtime features that can reuse AustralVM's host
 

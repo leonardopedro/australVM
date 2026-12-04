@@ -555,6 +555,120 @@ shell, so the `nix-shell -p python3 --run …` wrapper is part of each command:
   rule in `LiquidIndex.ml` without updating the control and the control exits
   early on its own "expected exactly one conversion rule" check, which nothing
   on the default path would run — the gate now says so instead.
+- `scripts/tree-law-drift-control` — the L12.3 two-slot gate's negative
+  control. The accepted binary-tree fixture must compile and print the
+  `Node` index `1+(left+right)`, the measure `1+(size(left) + size(right))`,
+  both `IH:left`/`IH:right` and the cited `logos_index_shift` rule; a scratch
+  measure that skips `right` must be refused by its two-slot message, and a
+  scratched law (`n + 1 = 1 + n + 1`, false at `Leaf`) must be refused by
+  name. It compiles at `--target-type=tc`, so it needs `./austral` and the
+  bridge but not `dune`; `make drift-controls` runs it in the read-only half.
+- `scripts/bendtt-crosscheck` — L14.1's corpus and kernel pin. It validates
+  `test-programs/bendtt/corpus.tsv` (the card's seven cases plus the four
+  L14.2 boundary cases — branch duplication allowed/refused and packs with a
+  closure, accepted/refused — their `accepted`/`refused` and `ghost`/`live`
+  verdicts, every source written), holds `KERNEL.md`'s Bend revision +
+  `bend2/bendtt.lean` sha256 + Lean version to format, compares `--kernel` to
+  the pin, and runs `bend <src> --verdict` for each written row when `bend`
+  is on `PATH`, recording measured rows in `test-programs/bendtt/verdicts.tsv`
+  on `--record`. `verdicts.tsv` records all eleven (2026-12-03, Bend 2.0.40,
+  pinned kernel sha256, Lean 4.34.0), every `expected` cell matched. A record
+  is held to the pin and the corpus: a written row it omits is a `[gap]`
+  naming that row, and a contradictory verdict, an unknown row or a different
+  `kernel_sha256` is exit 1. Without the tool it validates the record and
+  prints one re-check `[gap]` (also a GitHub warning annotation) with exit 0 —
+  a verdict this tree cannot re-check is never reported as a pass.
+  `--selftest` (19 checks) flips a verdict, an unknown status, a missing
+  source, an unpinned kernel and a stale record, and requires each refusal.
+  `--tamper-control` copies the corpus, flips one written row's `expected`
+  cell and re-runs the real CLI with `--corpus`, requiring exit 1 that names
+  the row; `--corpus DIR` reads sources, manifest, pin and record from a
+  scratch copy. `.github/workflows/bendtt-crosscheck.yml` runs the selftest
+  and the control, then checks out `bendlang/bend` at the pin, holds
+  `bend2/bendtt.lean` to the sha256, installs Lean v4.34.0 and Bun, caches
+  `~/.elan`, `~/.bun` and safe.ts's kernel cache `~/.bend/bendtt` under keys
+  naming the tool versions and kernel digest (the install step reports cached
+  vs installed and its wall time), and re-checks every row through
+  `bend <src> --verdict`; on that runner a `[gap]` is a failed job, because
+  the pinned kernel is present. Its last step runs `--record` into
+  `$RUNNER_TEMP` (recording is an owner commit, so the job never writes into
+  the checkout) and prints the exact table in the job summary with the rows
+  the committed `verdicts.tsv` lacks named, so the pinned-kernel runner
+  produces a verdict for a written-but-unrecorded row instead of leaving the
+  corpus author's expectation in its place. Since 2026-12-03 the corpus has 14 rows:
+  L14.3 added `identity-self-instantiated` (the guide's `idid`, instantiated
+  at its own quantified type), `negative-r-consumer` (the family's field used
+  once) and `negative-r-paradox` (the guide's Curry `app`, refused). Their
+  sources are the guide's measured definitions; this checkout has no `bend`,
+  so the record still holds 11 rows and the checker names the three as
+  `[gap]`s until `--record` runs with the pinned kernel.
+- `scripts/live-erased-check` — L14.2's executable live/erased model
+  (`docs/LIVE_ERASED.md`): quantities `0`/`1`/`+`, a closure's captures
+  consumed when it is built, packs transparent to the field's quantity, match
+  arms joined rather than added, a proof match as a dead region, and
+  structural descent on live self-calls (`Nat`, `fix`, `nmatch`; nested
+  matches descend by transitivity, an erased self-call needs no descent).
+  Thirty-six built-in cases accept and refuse the shapes the BendTT corpus
+  records (branch duplication, packs with a closure, capture, erased reuse, a
+  live escape, descent, foreign admission), each refusal by its named rule,
+  plus L14.3's three changes behind a declaration: the impredicative `∀` with
+  self-instantiation (`impredicative-*`; outside the declared scope it is
+  `impredicative-outside-scope`), `Type : Type` for that scope with a
+  deterministic conversion budget (`universe-*`, `conversion-*`), and the
+  negative family `R` whose `R → Empty` field is consumed once
+  (`negative-r-*`, `empty-live-witness`). The declarative rules are
+  `docs/LIVE_ERASED.md`.
+  A foreign or legacy call needs a separately admitted declaration
+  (`Ξ(f) = (q, A, B)`); no declaration is `foreign-unmodelled`, and an affine
+  value may not enter a declared `+` parameter (`foreign-copy-admission`).
+  Eight falsification controls: a permissive `close` must flip exactly the
+  five affine-copy refusals, a permissive descent exactly the two descent
+  refusals, a granted impredicative scope exactly the outside-scope refusal
+  (not the universe rule), a granted `Type : Type` exactly the
+  stratification refusal, a removed conversion budget both conversions, a
+  counted dead use must break the runtime-erasure invariant (an erased binder
+  contributes zero usage; `test/LiquidErasureTest.ml` measures the compiler
+  side separately), and a permissive foreign admission must flip exactly the
+  copy-admission refusal while an unmodelled call stays refused.
+  The wrong-erasure control (`erase_with`) is the lowering the erasure rule
+  owes, measured over every case: a type binder (`tlam`), a type argument
+  (`tapp`) and a proof-typed `lam`/`let` must all be gone from the lowered
+  term, so its runtime binder count equals the source's non-`0` binders and
+  no `tyarg` reaches live code. Keeping only the dead argument's *binding*
+  trips the first measure and keeping only its *value* trips the second, each
+  independently, on `erased-argument-applied` (one dead binder, one live one);
+  a term with no dead binder is the control for the control and the two wrong
+  lowerings agree with the correct one there.
+  Each control restores the rule and requires the original verdicts again. It
+  also states the relation to
+  `LinearityCheck`'s exact-consumption permission as a verdict table: the
+  model accepts every case exact consumption accepts and diverges in exactly
+  `branch-one-sided-use` and `live-drop`, and the reverse direction fails
+  the gate. Plain `python3`; `make test` depends on it (`make live-erased`
+  alone). Agreement with the small positive L12 corpus was measured
+  2026-12-03 (LiquidDependent/Family/IndexTypes/Erasure/Descent suites, 51
+  tests, all OK against the built binary) and is a correspondence of the
+  exercised shapes, not a proof that both implement one rule.
+- `scripts/check-live-erased-lean` — L14.4: runs
+  `mm0/live_erased/Boundary.lean`, the Lean mechanization of the model's
+  *usage* core (`uses`, `accepts`, `erase`) and of the typed core's
+  operational half (`namespace Typed`: `Ty`/`Tm`, `Has`, `Value`, `Step`, the
+  `ren`/`lift` + `substAt` substitution with `subst_has`, and
+  `progress`/`preservation` over De Bruijn terms). It pins twenty-three
+  theorems by name, requires `#print axioms` to hold each to Lean's standard
+  axioms, and its `--selftest` requires a dropped audit line and an injected
+  `sorry` to be refused. The usage half's findings are `curry_refused` /
+  `curry_copies_the_field`, `capture_refused`, `id_at_own_type_accepted`, and
+  `erase_preserves_live_uses` / `erase_preserves_acceptance`; the typed half's
+  are `get_append_left`/`get_append_right`, `ren_has`, `has_append_shift`,
+  `subst_has`, `value_of_fn_type`, `progress`, `preservation` and the identity
+  instances `id_has`/`id_applied_has`/`id_progress`/`id_preservation`. The two
+  halves are **not** composed: `Has` carries no quantity, so nothing yet says
+  an accepted term is typable; termination, the remaining consistency
+  statement and the parser/foreign/CPS boundaries are also **not** mechanized
+  and are listed as trusted imports in `docs/LIVE_ERASED.md`. Uses `lean` from
+  PATH or `nix build .#lean`; absent both it is a `[gap]`, never a pass. `make
+  live-erased` runs it after the Python model.
 - `scripts/w3-emitter-drift-control` — the §W3 negative control that goes through
   the gate itself: it rewrites `isa`'s emitter cell in a copy of the plan to name
   a command `EMITTERS` does not hold for that row and requires
@@ -662,11 +776,12 @@ shell, so the `nix-shell -p python3 --run …` wrapper is part of each command:
   `drift-controls` under `nix develop .#ocaml` (where the `default` shell that
   carries why3 does not build).
   `make drift-controls` runs it at `DRIFT_JOBS` (default `nproc`) plus the
-  eight read-only scripts listed in `READ_ONLY_CONTROLS` — the four §W3/§W9.3
-  cell controls, `w5-arch-gap-control`, `w3-approval-state-drift-control`, and
-  the two L11 controls (`l11a-ordering`, `l11b-conversion`) — then
-  `obj-drift-control` alone, because
-  that one edits the tree and rebuilds. `make test` depends on it. The two
+  nine read-only scripts listed in `READ_ONLY_CONTROLS` — the four §W3/§W9.3
+  cell controls, `w5-arch-gap-control`, `w3-approval-state-drift-control`, the
+  two L11 controls (`l11a-ordering`, `l11b-conversion`) and
+  `tree-law-drift-control` — then
+  `obj-drift-control` and `subst-obligation-drift-control` serially, because
+  those edit the tree and rebuild. `make test` depends on it. The two
   parallel halves together measure 1h25m27s serial against 1h01m31s at two jobs
   (2026-11-18, before the two L11 controls joined the loop; the ~30% saving is
   the point, not the wall clock). It never

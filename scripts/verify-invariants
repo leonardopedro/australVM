@@ -3922,6 +3922,114 @@ else
     gap "Liquid subset extraction check (why3 not on PATH)"
 fi
 
+# --- LFI (plan_lfi.md L2.1): the CPS gate's extraction is the pinned module ---
+#
+# `lib/Cps_gate.ml` is checked in because `Cps_audit` compiles it, and the
+# `austral_cps_gen` artifact writer calls it. A checked-in extraction is a
+# second implementation the moment someone edits it by hand, so this gate
+# re-extracts the Why3 source and requires byte identity — the same contract
+# `lib/liquid/subset/liquid_measure.mlw` has, and the reason `Cps_gate.ml`
+# carries no hand-written header.
+#
+# The proof is re-run too. Extraction is semantics-preserving only for a
+# source whose obligations hold; a `Valid` result here is what makes the
+# contract in `Cps_gate.mli` a proved one rather than a comment.
+if command -v why3 >/dev/null 2>&1; then
+    mlw="$repo_root/lib/why3_plugin/cps_gate.mlw"
+    golden="$repo_root/lib/Cps_gate.ml"
+    tmp="$(mktemp -d)"
+    if why3 extract -D "$repo_root/lib/why3_plugin/unfer_ocaml.drv" "$mlw" -o "$tmp/out.ml" >"$tmp/log" 2>&1; then
+        check "LFI: the CPS gate extracts with the existing driver" true
+        if diff -u "$golden" "$tmp/out.ml" >"$tmp/diff" 2>&1; then
+            check "LFI: the CPS gate extraction matches its pinned module" true
+        else
+            echo "  [detail] CPS gate extraction drifted from lib/Cps_gate.ml:" >&2
+            head -20 "$tmp/diff" >&2
+            check "LFI: the CPS gate extraction matches its pinned module" false
+        fi
+    else
+        echo "  [detail] CPS gate extraction failed:" >&2
+        head -5 "$tmp/log" >&2
+        check "LFI: the CPS gate extracts with the existing driver" false
+        check "LFI: the CPS gate extraction matches its pinned module" false
+    fi
+    if why3 prove -P alt-ergo "$mlw" >"$tmp/prove" 2>&1; then
+        check "LFI: the CPS gate's proof goals are Valid under alt-ergo" true
+    else
+        echo "  [detail] CPS gate proof did not conclude:" >&2
+        grep -E "Goal|Valid|Invalid|Unknown|Error" "$tmp/prove" | head -8 >&2
+        check "LFI: the CPS gate's proof goals are Valid under alt-ergo" false
+    fi
+    rm -rf "$tmp"
+else
+    gap "LFI CPS gate extraction and proof (why3 not on PATH)"
+fi
+
+# --- LFI (plan_lfi.md L3/L4): the hosted path's two fail-closed refusals ---
+#
+# These are wiring pins, not behaviour tests: the refusals themselves are
+# exercised by the Rust suites (`module::tests::a_hosted_compile_refuses_raw_memory`
+# and `cps_tests`). What the gate can check without a cargo build is that the
+# *hosted* entry point still asks for checked memory and that the admission walk
+# still audits indirect calls, so neither refusal can quietly become reachable
+# only from a test.
+check "LFI: the hosted compile path passes the manifest's checked-memory request (LFI-3002)" \
+    bash -c "grep -q 'compile_cps_to_clif_checked(&mut jit, data, fuel, require_sandbox)' '$repo_root/safestos/cranelift/src/module.rs' \
+        && grep -q 'manifest.sandbox,' '$repo_root/safestos/cranelift/src/module.rs' \
+        && grep -q 'LFI-3002' '$repo_root/safestos/cranelift/src/cps.rs'"
+
+check "LFI: the admission walk refuses indirect dispatch (LFI-4001)" \
+    bash -c "grep -q 'audit_direct_calls(&ctx.func, &name)?' '$repo_root/safestos/cranelift/src/cps.rs' && grep -q 'LFI-4001' '$repo_root/safestos/cranelift/src/cps.rs'"
+
+# L5: `enable_pinned_reg` is a *shared* setting. Setting it on the target's
+# `IsaBuilder` fails with `BadName` and the build would then silently keep x21
+# allocatable, so the gate checks the reservation sits in `hardened_flags()` —
+# the function every JIT builder passes to `finish`.
+check "LFI: the pinned register is reserved in the shared flags every JIT builder uses (L5)" \
+    bash -c "awk '/pub fn hardened_flags/,/^}/' '$repo_root/safestos/cranelift/src/lib.rs' | grep -q 'enable_pinned_reg'"
+
+# L5 wiring: reserving x21 is only half the adaptation. The entry trampoline
+# must put the arena base there (inline asm, because LLVM does not know x21 is
+# reserved), ModuleHost must enter through it, and the sandbox clamp must read
+# the register instead of a per-compile immediate.
+# L4: the executor's half of BTI. The script is behavioural (it maps real
+# AArch64 text and reads the page's flags back from smaps), so it is skipped
+# only where it cannot run at all: a non-AArch64 host, or no rustc (which the
+# script reports as exit 2, the gate as an explained gap).
+if [ "$(uname -m)" = "aarch64" ] && command -v rustc >/dev/null 2>&1; then
+    check "LFI: the AArch64 executor maps cell text PROT_BTI and refuses unpadded entries (L4)" \
+        "$repo_root/examples/nix-pkg/bti-exec-selfcheck.sh"
+else
+    gap "LFI: the AArch64 executor BTI self-check needs an AArch64 host and rustc"
+fi
+
+# L6: the arena is what makes checked memory usable — the module's heap has to
+# live inside the region the clamp bounds. The hosted compile installs it
+# before the IR is emitted (the lowering reads the region then), and the
+# allocator the lowering calls is what hands out arena addresses.
+check "LFI: the hosted arena is installed before a checked compile and backs au_alloc (L6)" \
+    bash -c "awk '/if require_sandbox/,/^    }/' '$repo_root/safestos/cranelift/src/module.rs' | grep -q 'install_arena(arena_bytes)' \
+        && grep -q 'crate::cps::arena_alloc(size as usize)' '$repo_root/safestos/cranelift/src/lib.rs' \
+        && grep -q 'pub fn install_arena(bytes: usize)' '$repo_root/safestos/cranelift/src/cps.rs' \
+        && grep -q 'set_sandbox_region(base, len as u64)' '$repo_root/safestos/cranelift/src/cps.rs'"
+
+check "LFI: the arena base is installed at entry and read by the sandbox clamp (L5)" \
+    bash -c "awk '/pub unsafe fn enter_jit_in/,/^}/' '$repo_root/safestos/cranelift/src/lib.rs' | grep -q 'pinned_entry_call' \
+        && awk '/unsafe fn pinned_entry_call/,/^}/' '$repo_root/safestos/cranelift/src/lib.rs' | grep -q "mov x21, {base}" \
+        && awk '/fn sandbox_clamp_addr/,/^}/' '$repo_root/safestos/cranelift/src/cps.rs' | grep -q 'get_pinned_reg' \
+        && grep -q 'enter_jit_in(base, ptr, args)' '$repo_root/safestos/cranelift/src/module.rs'"
+
+# L6 per-module regions: the compile's own base travels with the module, and
+# entry makes it both the pinned register and the active allocation arena. A
+# module that shared the first module's heap would fail this (one install base
+# was the old shape), and the isolation test is how the split is measured.
+check "LFI: every hosted module runs against its own arena (L6)" \
+    bash -c "grep -q 'arena_base: Option<u64>' '$repo_root/safestos/cranelift/src/module.rs' \
+        && grep -q 'runtime.arena_base()' '$repo_root/safestos/cranelift/src/module.rs' \
+        && grep -q 'Some(crate::cps::install_arena(arena_bytes)?)' '$repo_root/safestos/cranelift/src/module.rs' \
+        && grep -q 'pub fn set_active_arena(base: u64) -> bool' '$repo_root/safestos/cranelift/src/cps.rs' \
+        && grep -q 'fn each_module_gets_its_own_region' '$repo_root/safestos/cranelift/tests/arena.rs'"
+
 # --- Liquid Cycle B: the production wiring for the extracted pass ---
 #
 # LiquidSubsetTest registers the pass itself, because Vm_plugin.boot does not run
@@ -3998,6 +4106,36 @@ check "L11b: the conversion control mutates the rule LiquidIndex declares" \
 
 check "L11b: the conversion control re-checks the tree after restoring" \
     bash -c "grep -q 'sha256sum' '$repo_root/scripts/l11b-conversion-drift-control' && grep -q 'restore' '$repo_root/scripts/l11b-conversion-drift-control'"
+
+# --- L12.3: a cited rewrite rule names a proved theorem of the pairing theory ---
+#
+# A `Liquid_Rule` stays a *stated* rule unless it is an instance of a theorem of
+# `mm0/pairing/full2.mm0`, whose proof file `mm0-c` re-checks; then the evidence
+# labels it `cited`. What the compiler cannot see is whether that citation is
+# true of the artifact: the table in `LiquidFamily` and the `.mm0` are two
+# spellings of one statement, and only this check reads both. The script also
+# re-runs the proof pair when `mm0-rs`/`mm0-c` are here, and reports their
+# absence as a gap rather than a pass.
+check "L12.3: cited index laws have a citation check" \
+    test -x "$repo_root/scripts/check-index-law-citations"
+
+check_py "L12.3: every cited index law matches its artifact statement" \
+    python3 "$repo_root/scripts/check-index-law-citations"
+
+check "L12.3: the citation gate has a negative control" \
+    test -x "$repo_root/scripts/index-law-citation-drift-control"
+
+check "L12.3: the citation control points the gate at a scratch table" \
+    bash -c "grep -q 'AUSTRALVM_FAMILY=' '$repo_root/scripts/index-law-citation-drift-control' && grep -q 'AUSTRALVM_FAMILY' '$repo_root/scripts/check-index-law-citations'"
+
+check_py "L13.2: the scoped substitution obligation and its negative fixtures" \
+    python3 "$repo_root/scripts/check-subst-obligation"
+
+check "L13.2: the substitution gate has a negative control" \
+    test -x "$repo_root/scripts/subst-obligation-drift-control"
+
+check "L13.2: the substitution control is wired into make drift-controls" \
+    grep -q 'subst-obligation-drift-control' "$repo_root/Makefile"
 
 # --- L11c: the range-wrapper pilot --------------------------------------------------
 #

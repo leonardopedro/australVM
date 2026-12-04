@@ -1,0 +1,573 @@
+#!/usr/bin/env python3
+"""bendtt-crosscheck — L14.1's corpus, kernel pin and verdict run.
+
+`test-programs/bendtt/corpus.tsv` defines the seven cross-check cases the card
+names (dependent case/equality transport, a polymorphic identity at its own
+type, a negative recursive family `R` with a field `R -> Empty`, an
+unpack-once operation, a self-application that copies a closure, an
+erased-only stress case and an attempted live escape), each with its intended
+BendTT verdict. `KERNEL.md` pins the kernel revision, the `bend2/bendtt.lean`
+sha256 and the Lean version; a verdict is only meaningful against that pin.
+
+This script does the half that needs no Bend:
+
+  * holds the manifest to its own shape (exact header, unique ids, known
+    `expected`/`status`, a source present exactly for a `written` row);
+  * checks the kernel pin's shape, and compares it to a real kernel source
+    when `--kernel PATH` names one;
+  * reads `verdicts.tsv` back when it exists: a written row the record omits
+    is a `[gap]` naming that row, and a verdict that contradicts `expected`,
+    an id outside the corpus or a `kernel_sha256` other than the pin is an
+    error, so a stale or hand-edited record cannot stand in for a run;
+  * when `bend` is on PATH, runs `bend <src> --verdict` for every written
+    fixture, compares the verdict with `expected` and with any record, and can
+    write the measured rows with `--record`;
+  * otherwise validates the record and reports the missing re-check as a
+    `[gap]` (exit 0), never a pass.
+
+`--selftest` exercises the comparator in both directions: a flipped expected
+verdict must be reported, a manifest with an unknown status or a missing
+source must be refused, the verdict classifier must read both kernel outputs,
+and a record with a stale kernel, a missing row, a contradictory verdict or
+an unknown id must be refused or reported as a gap. The corpus and pin are
+read-only inputs.
+"""
+
+import argparse
+import csv
+import datetime
+import hashlib
+import os
+import pathlib
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+CORPUS = ROOT / "test-programs" / "bendtt"
+TSV = CORPUS / "corpus.tsv"
+KERNEL = CORPUS / "KERNEL.md"
+VERDICTS = CORPUS / "verdicts.tsv"
+HEADER = ["id", "case", "axis", "expected", "source", "status", "note"]
+VERDICT_HEADER = ["id", "verdict", "bend", "kernel_sha256", "date"]
+DATE_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
+EXPECTED = {"accepted", "refused"}
+STATUSES = {"written", "pending-source"}
+AXES = {"ghost", "live"}
+
+
+def fail(msg: str, code: int = 1) -> None:
+    print(f"[FAIL] bendtt-crosscheck: {msg}")
+    sys.exit(code)
+
+
+def gap(msg: str) -> None:
+    print(f"[gap] bendtt-crosscheck: {msg}")
+    if os.environ.get("GITHUB_ACTIONS") == "true":
+        print(f"::warning title=bendtt-crosscheck::missing kernel verdict: {msg}")
+
+
+def read_rows(path: pathlib.Path):
+    with path.open(newline="") as f:
+        reader = csv.DictReader(f, delimiter="\t")
+        if reader.fieldnames != HEADER:
+            return None, [f"header is {reader.fieldnames}, expected {HEADER}"]
+        return list(reader), []
+
+
+def validate(rows, corpus_dir: pathlib.Path):
+    """Every rule the manifest can break, as a list of messages."""
+    errors = []
+    seen = set()
+    written = []
+    for n, row in enumerate(rows, start=2):
+        rid = row.get("id") or ""
+        if not rid:
+            errors.append(f"row {n}: empty id")
+            continue
+        if rid in seen:
+            errors.append(f"{rid}: duplicate id")
+        seen.add(rid)
+        if row.get("axis") not in AXES:
+            errors.append(f"{rid}: unknown axis {row.get('axis')!r}")
+        if row.get("expected") not in EXPECTED:
+            errors.append(f"{rid}: unknown expected {row.get('expected')!r}")
+        status = row.get("status")
+        if status not in STATUSES:
+            errors.append(f"{rid}: unknown status {status!r}")
+        src = row.get("source") or ""
+        if status == "written":
+            if src in ("", "-"):
+                errors.append(f"{rid}: a written row needs a source")
+            elif not (corpus_dir / src).is_file():
+                errors.append(f"{rid}: source {src} does not exist")
+            else:
+                written.append(row)
+        elif status == "pending-source" and src != "-":
+            errors.append(f"{rid}: a pending row must name its source as '-'")
+    if not written:
+        errors.append("no written fixture: the corpus has nothing to check")
+    return errors, written
+
+
+def read_pin(path: pathlib.Path):
+    text = path.read_text()
+    rev = re.search(r"Bend revision:\s*`([0-9a-f]{40})`", text)
+    sha = re.search(r"Kernel sha256:\s*`([0-9a-f]{64})`", text)
+    lean = re.search(r"Kernel toolchain:\s*Lean v([0-9]+(?:\.[0-9]+)+)", text)
+    errors = []
+    if rev is None:
+        errors.append("KERNEL.md has no 40-hex `Bend revision:` pin")
+    if sha is None:
+        errors.append("KERNEL.md has no `Kernel sha256:` pin")
+    if lean is None:
+        errors.append("KERNEL.md has no `Kernel toolchain: Lean v…` pin")
+    return {
+        "revision": rev.group(1) if rev else None,
+        "sha256": sha.group(1) if sha else None,
+        "lean": lean.group(1) if lean else None,
+    }, errors
+
+
+def classify(rc: int, output: str):
+    """The kernel's verdict, or None when the run is inconclusive.
+
+    A silent non-zero exit is a broken invocation, not a refused term: it is
+    reported as inconclusive so a tool failure cannot read as a refusal.
+    """
+    if "ALL PROOFS CHECK" in output and rc == 0:
+        return "accepted"
+    if "SOME PROOFS FAIL" in output:
+        return "refused"
+    if rc != 0 and output.strip():
+        return "refused"
+    return None
+
+
+def kernel_mismatch(path: pathlib.Path, pin):
+    """The message for a kernel source that is not the pinned one, else None."""
+    if not path.is_file():
+        return f"--kernel {path} does not exist"
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    if pin["sha256"] and digest != pin["sha256"]:
+        return f"kernel {path} has sha256 {digest[:12]}…, pinned {pin['sha256'][:12]}…"
+    return None
+
+
+def read_verdicts(path: pathlib.Path, pin):
+    """A recorded verdict file, or (None, []) when it does not exist."""
+    if not path.is_file():
+        return None, []
+    with path.open(newline="") as f:
+        reader = csv.DictReader(f, delimiter="\t")
+        if reader.fieldnames != VERDICT_HEADER:
+            return None, [
+                f"verdicts header is {reader.fieldnames}, expected {VERDICT_HEADER}"
+            ]
+        rows = list(reader)
+    errors = []
+    seen = set()
+    for n, row in enumerate(rows, start=2):
+        rid = row.get("id") or ""
+        if not rid:
+            errors.append(f"verdict row {n}: empty id")
+            continue
+        if rid in seen:
+            errors.append(f"{rid}: duplicate recorded verdict")
+        seen.add(rid)
+        if row.get("verdict") not in EXPECTED:
+            errors.append(
+                f"{rid}: recorded verdict {row.get('verdict')!r} is not a kernel verdict"
+            )
+        digest = row.get("kernel_sha256") or ""
+        if pin["sha256"] and digest != pin["sha256"]:
+            errors.append(
+                f"{rid}: recorded against kernel {digest[:12]}…, "
+                f"pinned {pin['sha256'][:12]}…"
+            )
+        if DATE_RE.fullmatch(row.get("date") or "") is None:
+            errors.append(
+                f"{rid}: recorded date {row.get('date')!r} is not YYYY-MM-DD"
+            )
+    return rows, errors
+
+
+def check_recorded(written, recorded):
+    """Compare a recorded verdict file with the corpus: (errors, gaps).
+
+    A written row without a record is a gap, never a pass: the expected
+    verdict is then the corpus author's claim, not something the kernel
+    answered. A record that contradicts the corpus or names a row outside it
+    is an error, so a stale or hand-edited record cannot quietly stand in for
+    a measurement.
+    """
+    if recorded is None:
+        return [], [
+            f"{row['id']}: unmeasured (expected {row['expected']}, {row['axis']})"
+            for row in written
+        ]
+    by_id = {row["id"]: row for row in recorded}
+    written_ids = {row["id"] for row in written}
+    errors = []
+    for rid in by_id:
+        if rid not in written_ids:
+            errors.append(f"{rid}: records a verdict for a row that is not written")
+    gaps = []
+    for row in written:
+        rec = by_id.get(row["id"])
+        if rec is None:
+            gaps.append(
+                f"{row['id']}: unmeasured (expected {row['expected']}, {row['axis']})"
+            )
+        elif rec["verdict"] != row["expected"]:
+            errors.append(
+                f"{row['id']}: recorded {rec['verdict']}, "
+                f"corpus expects {row['expected']}"
+            )
+    return errors, gaps
+
+
+def compare(written, actuals):
+    errors = []
+    for row in written:
+        rid = row["id"]
+        actual = actuals.get(rid)
+        if actual is None:
+            errors.append(f"{rid}: no verdict was produced")
+        elif actual != row["expected"]:
+            errors.append(f"{rid}: expected {row['expected']}, got {actual}")
+    return errors
+
+
+def tamper_control() -> None:
+    """Require one flipped `expected` cell to fail against the real pipeline.
+
+    The scratch copy is the corpus, the pin and the record with exactly one
+    written row's `expected` flipped. The comparator is re-run as a child
+    process over that copy (`--corpus`), so the control exercises the same
+    files, record cross-check and exit status the CI job reads, rather than
+    only the in-memory mutations `--selftest` builds.
+    """
+    with tempfile.TemporaryDirectory() as td:
+        td = pathlib.Path(td)
+        for name in ("corpus.tsv", "KERNEL.md", "verdicts.tsv"):
+            src = CORPUS / name
+            if src.is_file():
+                shutil.copyfile(src, td / name)
+        for src in CORPUS.glob("*.bend"):
+            shutil.copyfile(src, td / src.name)
+        if not (td / "verdicts.tsv").is_file():
+            fail("tamper control: no verdicts.tsv to contradict")
+        rows, errors = read_rows(td / "corpus.tsv")
+        if errors or not rows:
+            fail("tamper control: the copied corpus does not load")
+        row = next((r for r in rows if r["status"] == "written"), None)
+        if row is None:
+            fail("tamper control: no written row to flip")
+        row["expected"] = (
+            "refused" if row["expected"] == "accepted" else "accepted"
+        )
+        with (td / "corpus.tsv").open("w", newline="") as f:
+            w = csv.DictWriter(
+                f, fieldnames=HEADER, delimiter="\t", lineterminator="\n"
+            )
+            w.writeheader()
+            w.writerows(rows)
+        run = subprocess.run(
+            [
+                sys.executable,
+                str(pathlib.Path(__file__).resolve()),
+                "--corpus",
+                str(td),
+            ],
+            capture_output=True,
+            text=True,
+        )
+        out = run.stdout + run.stderr
+        if run.returncode == 0:
+            fail(
+                f"tamper control: {row['id']}'s flipped expected verdict was "
+                "accepted"
+            )
+        if f"{row['id']}: recorded" not in out:
+            fail(
+                "tamper control: the refusal does not name "
+                f"{row['id']}: {out.strip()}"
+            )
+    print(
+        f"bendtt-crosscheck: tamper control held ({row['id']} flipped, "
+        f"exit {run.returncode})"
+    )
+
+
+def selftest() -> None:
+    checks = 0
+
+    def require(ok, what):
+        nonlocal checks
+        if not ok:
+            fail(f"selftest: {what}")
+        checks += 1
+
+    rows, errors = read_rows(TSV)
+    if errors or rows is None:
+        fail("selftest: the real corpus does not load: " + "; ".join(errors))
+    errors, written = validate(rows, CORPUS)
+    if errors:
+        fail("selftest: the real corpus does not validate: " + "; ".join(errors))
+    pin, pin_errors = read_pin(KERNEL)
+    if pin_errors:
+        fail("selftest: the real pin does not parse: " + "; ".join(pin_errors))
+
+    # 1. The classifier reads both kernel outputs and refuses to guess.
+    require(classify(0, "ALL PROOFS CHECK") == "accepted",
+            "the classifier did not read ALL PROOFS CHECK")
+    require(classify(0, "SOME PROOFS FAIL") == "refused",
+            "the classifier did not read SOME PROOFS FAIL")
+    require(classify(1, "type error: expected U32") == "refused",
+            "the classifier did not read a non-zero refusal")
+    require(classify(1, "") is None,
+            "the classifier guessed at a silent non-zero exit")
+    require(classify(0, "something else") is None,
+            "the classifier guessed at an inconclusive run")
+
+    # 2. A flipped expected verdict is caught, in both directions.
+    flipped = [dict(r) for r in written]
+    flipped[0]["expected"] = (
+        "refused" if flipped[0]["expected"] == "accepted" else "accepted"
+    )
+    bad = compare(flipped, {flipped[0]["id"]: written[0]["expected"]})
+    require(bool(bad), "a flipped expected verdict was accepted")
+    bad2 = compare([written[0]], {written[0]["id"]: "refused" if written[0]["expected"] == "accepted" else "accepted"})
+    require(bool(bad2), "a flipped actual verdict was accepted")
+
+    # 3. An unknown status and a missing source are refused.
+    mut = [dict(r) for r in rows]
+    mut[0]["status"] = "guessed"
+    e1, _ = validate(mut, CORPUS)
+    require(any("unknown status" in e for e in e1),
+            "an unknown status was accepted")
+    mut = [dict(r) for r in rows]
+    mut[0]["status"] = "written"
+    mut[0]["source"] = "does-not-exist.bend"
+    e2, _ = validate(mut, CORPUS)
+    require(any("does not exist" in e for e in e2),
+            "a missing source was accepted")
+
+    # 4. A kernel whose hash differs from the pin is refused, and a missing
+    #    kernel is refused too (a comparison that cannot fail is not a check).
+    with tempfile.TemporaryDirectory() as td:
+        fake = pathlib.Path(td) / "bendtt.lean"
+        fake.write_text("-- not the pinned kernel\n")
+        require(kernel_mismatch(fake, pin) is not None,
+                "an unpinned kernel was accepted")
+        require(kernel_mismatch(pathlib.Path(td) / "absent.lean", pin) is not None,
+                "a missing kernel was accepted")
+
+    # 5. A recorded verdict file is held to the pin and the corpus. The good
+    #    record is built from the corpus so this block tests the comparator,
+    #    not a second copy of the expectations.
+    def record(rid, verdict):
+        return {
+            "id": rid,
+            "verdict": verdict,
+            "bend": "selftest",
+            "kernel_sha256": pin["sha256"],
+            "date": "2026-12-03",
+        }
+
+    good = [record(row["id"], row["expected"]) for row in written]
+    errs, gaps = check_recorded(written, good)
+    require(not errs and not gaps, "a complete matching record was not accepted")
+
+    errs, gaps = check_recorded(written, None)
+    require(not errs and len(gaps) == len(written),
+            "a missing record did not make every written row a gap")
+
+    partial = good[:-1]
+    missing = written[-1]
+    errs, gaps = check_recorded(written, partial)
+    require(
+        not errs
+        and gaps
+        == [
+            f"{missing['id']}: unmeasured "
+            f"(expected {missing['expected']}, {missing['axis']})"
+        ],
+        "an unmeasured written row was not reported as a gap by name",
+    )
+
+    contradict = [dict(r) for r in good]
+    contradict[0]["verdict"] = (
+        "refused" if good[0]["verdict"] == "accepted" else "accepted"
+    )
+    errs, _ = check_recorded(written, contradict)
+    require(
+        any(written[0]["id"] in e and "corpus expects" in e for e in errs),
+        "a recorded verdict that contradicts the corpus was accepted",
+    )
+
+    alien = good + [record("not-a-corpus-row", "accepted")]
+    errs, _ = check_recorded(written, alien)
+    require(any("not-a-corpus-row" in e for e in errs),
+            "a verdict for a row outside the corpus was accepted")
+
+    with tempfile.TemporaryDirectory() as td:
+        td = pathlib.Path(td)
+        stale = td / "verdicts.tsv"
+        with stale.open("w", newline="") as f:
+            w = csv.writer(f, delimiter="\t", lineterminator="\n")
+            w.writerow(VERDICT_HEADER)
+            bad = dict(good[0])
+            bad["kernel_sha256"] = "0" * 64
+            w.writerow([bad[k] for k in VERDICT_HEADER])
+        _, e = read_verdicts(stale, pin)
+        require(any("recorded against kernel" in x for x in e),
+                "a record against a different kernel was accepted")
+
+        wrong_header = td / "bad.tsv"
+        wrong_header.write_text("id\tverdict\n")
+        _, e = read_verdicts(wrong_header, pin)
+        require(any("verdicts header" in x for x in e),
+                "a verdict file with the wrong header was accepted")
+
+        absent, e = read_verdicts(td / "absent.tsv", pin)
+        require(absent is None and not e,
+                "a missing verdict file was not reported as absent")
+
+    print(f"bendtt-crosscheck: selftest held ({checks} checks)")
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--kernel", metavar="PATH", help="a bendtt.lean to hold to the pin")
+    ap.add_argument("--record", metavar="PATH", help="write the measured verdicts here")
+    ap.add_argument(
+        "--corpus",
+        metavar="DIR",
+        help="read the corpus (sources, manifest, pin and record) from DIR",
+    )
+    ap.add_argument("--selftest", action="store_true")
+    ap.add_argument(
+        "--tamper-control",
+        action="store_true",
+        help="require one flipped expected verdict to fail the real pipeline",
+    )
+    ap.add_argument("--list", action="store_true", help="print the corpus and exit")
+    args = ap.parse_args()
+
+    if args.selftest:
+        selftest()
+        return
+
+    if args.tamper_control:
+        tamper_control()
+        return
+
+    corpus = pathlib.Path(args.corpus) if args.corpus else CORPUS
+    rows, errors = read_rows(corpus / "corpus.tsv")
+    if errors or rows is None:
+        fail("; ".join(errors or ["the corpus does not load"]))
+    errors, written = validate(rows, corpus)
+    pin, pin_errors = read_pin(corpus / "KERNEL.md")
+    errors += pin_errors
+    recorded, record_errors = read_verdicts(corpus / "verdicts.tsv", pin)
+    errors += record_errors
+    if args.kernel:
+        mismatch = kernel_mismatch(pathlib.Path(args.kernel), pin)
+        if mismatch:
+            errors.append(mismatch)
+    if errors:
+        for e in errors:
+            print(f"[FAIL] bendtt-crosscheck: {e}")
+        sys.exit(1)
+
+    record_errors, record_gaps = check_recorded(written, recorded)
+    if record_errors:
+        for e in record_errors:
+            print(f"[FAIL] bendtt-crosscheck: {e}")
+        sys.exit(1)
+
+    if args.list:
+        for row in rows:
+            print(
+                f"{row['id']}\t{row['axis']}\t{row['expected']}\t{row['status']}"
+            )
+        return
+
+    measured = len(recorded) if recorded is not None else 0
+    print(
+        f"bendtt-crosscheck: {len(rows)} case(s), {len(written)} written, "
+        f"{measured} recorded against pinned Bend {pin['revision'][:12]}… "
+        f"kernel sha256 {pin['sha256'][:12]}… (Lean {pin['lean']})"
+    )
+
+    bend = shutil.which("bend")
+    if bend is None:
+        for g in record_gaps:
+            gap(g)
+        gap(
+            "`bend --verdict` is not on PATH (no verdict re-checked; "
+            f"{len(written)} written fixture(s), {measured} recorded)"
+        )
+        return
+
+    actuals = {}
+    inconclusive = []
+    for row in written:
+        src = corpus / row["source"]
+        run = subprocess.run(
+            [bend, str(src), "--verdict"], capture_output=True, text=True
+        )
+        output = run.stdout + run.stderr
+        actual = classify(run.returncode, output)
+        if actual is None:
+            inconclusive.append(row["id"])
+        else:
+            actuals[row["id"]] = actual
+
+    errors = compare(written, actuals)
+    if recorded is not None:
+        by_id = {rec["id"]: rec for rec in recorded}
+        for row in written:
+            rec = by_id.get(row["id"])
+            actual = actuals.get(row["id"])
+            if rec is not None and actual is not None and rec["verdict"] != actual:
+                errors.append(
+                    f"{row['id']}: kernel now says {actual}, "
+                    f"recorded {rec['verdict']}; re-record"
+                )
+    if inconclusive:
+        errors.append("inconclusive run(s): " + ", ".join(inconclusive))
+    if errors:
+        for e in errors:
+            print(f"[FAIL] bendtt-crosscheck: {e}")
+        sys.exit(1)
+
+    version = subprocess.run(
+        [bend, "version"], capture_output=True, text=True
+    ).stdout.strip()
+    print(f"bendtt-crosscheck: {len(written)} verdict(s) match (bend: {version or 'unknown'})")
+
+    if args.record:
+        out = pathlib.Path(args.record)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        today = datetime.date.today().isoformat()
+        with out.open("w", newline="") as f:
+            w = csv.writer(f, delimiter="\t", lineterminator="\n")
+            w.writerow(VERDICT_HEADER)
+            for row in written:
+                w.writerow(
+                    [row["id"], actuals[row["id"]], version, pin["sha256"], today]
+                )
+        just_written, e = read_verdicts(out, pin)
+        e += check_recorded(written, just_written)[0]
+        if e:
+            fail("the record just written does not validate: " + "; ".join(e))
+        print(f"bendtt-crosscheck: recorded {len(written)} verdict(s) in {out}")
+
+
+if __name__ == "__main__":
+    main()

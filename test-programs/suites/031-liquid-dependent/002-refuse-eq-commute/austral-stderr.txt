@@ -1,0 +1,12 @@
+{
+  "module": "Test",
+  "kind": "Type Error",
+  "text": [
+    {
+      "type": "text",
+      "content": "L12.2: `widen`'s equality `(+ v6 1) = (+ 1 v6)` is not definitional; a symbolic arithmetic identity is a proof rule or a lemma, not a definitional equality — state it as `Liquid_Assume` if it is to be trusted"
+    }
+  ],
+  "span": null,
+  "context": null
+}

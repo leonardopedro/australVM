@@ -140,8 +140,8 @@ HOST_LOADER = /lib64/ld-linux-x86-64.so.2
 # Concurrency is sound because the controls are independent: each writes only
 # its own scratch copy, takes its own `TMPDIR` for the gate's `mktemp -d` roots,
 # and reads the repository without writing it. The exception is
-# `obj-drift-control`, which edits the tree and rebuilds the compiler, so it
-# stays last and serial. Measured 2026-11-18 on a two-core host, everything
+# `obj-drift-control` and `subst-obligation-drift-control`, which edit the tree
+# and rebuild, so they stay last and serial. Measured 2026-11-18 on a two-core host, everything
 # holding either way: the then-14 `w3-drift-controls` cases take 62m43s at -j 1
 # and 44m9s at -j 2 (`mm0-toolchain-gap` joined as the 15th afterwards; 15/15 in
 # 18m49s at -j 12 on 2026-11-20), the read-only controls 22m44s serial and
@@ -159,7 +159,8 @@ READ_ONLY_CONTROLS = scripts/w3-emitter-drift-control \
                      scripts/w93-certification-drift-control \
                      scripts/w3-approval-state-drift-control \
                      scripts/l11a-ordering-drift-control \
-                     scripts/l11b-conversion-drift-control
+                     scripts/l11b-conversion-drift-control \
+                     scripts/tree-law-drift-control
 
 # ── Emitter byte-identity gate (docs/lean4mm0.md §13.39) ─────────────────────
 # Every rewrite since §13.30 is justified by "the artifacts do not move", and
@@ -235,6 +236,8 @@ drift-controls: | check-bridge-fresh stage-bridge
 	    fi; \
 	  fi; \
 	  rm -f "$$obj_log" "$$obj_log.stripped"; exit "$$rc"
+	@echo "--- scripts/subst-obligation-drift-control (edits the tree, rebuilds: serial)"
+	@bash scripts/subst-obligation-drift-control
 
 # ── Drift controls in both shells ───────────────────────────────────────────
 # `drift-controls` runs in whatever shell it is invoked from, and one of its
@@ -274,12 +277,55 @@ drift-controls-all: | check-bridge-fresh stage-bridge
 # lock; obj-drift-control reuses it when the suite hands it over.
 TREE_LOCK := .tree.lock
 
+# ── L14.2's live/erased model ───────────────────────────────────────────────
+# Plain python3, no dune and no bridge, so it runs on any host. `make test`
+# depends on it: a model that is only described in docs and never executed is
+# the failure mode this script exists to avoid. It decides its own cases, two
+# controls and the relation to `LinearityCheck`'s exact-consumption rule.
+.PHONY: live-erased
+# The model decides its cases and its falsification controls; the Lean prototype
+# (`mm0/live_erased/Boundary.lean`) mechanizes the usage core, the erasure step,
+# and the typed core's progress and preservation. Both run here: a model that is
+# only described in docs and never executed is the failure mode the script
+# exists to avoid, and a prototype that is never checked is the same failure one
+# level down. `check-live-erased-lean` reports a `[gap]` when no lean and no nix
+# can be found, never a pass.
+live-erased:
+	@python3 scripts/live-erased-check
+	@scripts/check-live-erased-lean
+
 .PHONY: test
 test:
 	@flock --timeout 3600 $(TREE_LOCK) $(MAKE) --no-print-directory test-locked
 
+# The OCaml half of `make test`, on its own: the compiler, `@runtest` and the
+# 18 suites, with none of the drift controls.
+#
+# This exists because "the OCaml suite" and `make test` are not the same cost:
+# the controls are 23 whole `verify-invariants` runs (each ~5 min; the 15-case
+# W3 half alone measured 62m43s at -j 1, 44m9s at -j 2 on a two-core host — see
+# scripts/w3-drift-controls) plus `obj-drift-control`'s two compiler rebuilds,
+# while a cold `dune build lib/ bin/ test/` measured 4.8 s on 12 cores (2026-12-04).
+# A job that only needs the suite green against its own compiler — `nix-pkg` in
+# CI — used to get the controls too, and that is what let a cold-cache run sit
+# past a 50-minute step bound with no defect behind it. The controls are the
+# gate's self-tests; `build-and-test-linux` runs them through plain `make test`.
+.PHONY: test-suite
+test-suite:
+	@flock --timeout 3600 $(TREE_LOCK) $(MAKE) --no-print-directory test-suite-locked
+
+.PHONY: test-suite-locked
+test-suite-locked: $(BIN) | check-bridge-fresh stage-bridge
+	@$(MAKE) --no-print-directory run-suites
+
 .PHONY: test-locked
-test-locked: $(BIN) drift-controls-all | check-bridge-fresh stage-bridge
+test-locked: live-erased $(BIN) drift-controls-all | check-bridge-fresh stage-bridge
+	@$(MAKE) --no-print-directory run-suites
+
+# The suite body itself: one place, so `make test` and `make test-suite` cannot
+# drift apart on what "the suite" is.
+.PHONY: run-suites
+run-suites:
 	@LD_LIBRARY_PATH=$(BRIDGE_DIR) dune build @runtest
 	@if LD_LIBRARY_PATH=$(BRIDGE_DIR) ./_build/default/test/JitTest.exe >/dev/null 2>&1; then \
 	  echo "loader: dev-shell loader can load the bridge (LD_LIBRARY_PATH)"; \

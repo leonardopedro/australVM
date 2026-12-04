@@ -1607,3 +1607,12 @@ theorem cnl_addcom_b (v_a v_b: Term): $ teq (tadd v_a v_b) (tadd v_b v_a) $ =
 pub theorem logos_cnl_addcom (v_a v_b: Term): $ teq (tadd v_a v_b) (tadd v_b v_a) $ = '(addcom);
 pub theorem logos_cnl_add01 (v_a: Term): $ teq (tadd tz v_a) v_a $ = '(add01);
 pub theorem logos_cnl_addS1 (v_a v_b: Term): $ teq (tadd (ts v_a) v_b) (ts (tadd v_a v_b)) $ = '(addS1);
+
+-- L12.3's step rule: `1 + (a + b) = a + (1 + b)`. Both sides are `suc (a + b)`
+-- (add11 on the left, addS on the right with `1 + b = suc b` inside), which is
+-- why this is a composition of the addition lemmas rather than a new induction.
+-- The source index fragment has no definitional unfolding for it, so L12.3
+-- states it as a rewrite rule; this theorem is what makes that rule cited.
+pub theorem logos_index_shift (v_a v_b: Term):
+  $ teq (tadd (ts tz) (tadd v_a v_b)) (tadd v_a (tadd (ts tz) v_b)) $
+  = '(eqtr add11 (eqtr (eqcom addS) (eqcom (addeq eqid add11))));

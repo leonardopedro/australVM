@@ -1,0 +1,51 @@
+"""
+L12.3 on a binary tree: the family model's step constructor carries two
+recursive slots, so the index is `1 + (left + right)` and the step branch
+states one induction hypothesis per slot. `copy` preserves the index, and the
+law `n + 1 = 1 + n` is checked in both branches: the `Leaf` branch closes by
+conversion, and the `Node` branch uses the right slot's hypothesis plus the
+cited `x + (1 + y) = 1 + (x + y)`.
+
+A by-value recursive union has no C representation, so this fixture is
+`compile-only`.
+"""
+module body Test is
+    union Tree: Free is
+        case Leaf;
+        case Node is
+            value: Int64;
+            left: Tree;
+            right: Tree;
+    end;
+
+    pragma Liquid_Descent;
+    pragma Liquid_Family(Index => "Int64 Nat");
+    function size(t: Tree): Int64 is
+        case t of
+            when Leaf do
+                return 0;
+            when Node(value: Int64, left: Tree, right: Tree) do
+                let one: Int64 := 1;
+                return one + (size(left) + size(right));
+        end case;
+    end;
+
+    pragma Liquid_Descent;
+    pragma Liquid_Indexed(Index => "t n");
+    pragma Liquid_Requires(Contract => "t : Tree[n]");
+    pragma Liquid_Ensures(Contract => "result : Tree[n]");
+    pragma Liquid_Law(Index => "n + 1 = 1 + n");
+    pragma Liquid_Rule(Index => "x + (1 + y) = 1 + (x + y)");
+    function copy(t: Tree): Tree is
+        case t of
+            when Leaf do
+                return Leaf();
+            when Node(value: Int64, left: Tree, right: Tree) do
+                return Node(value => value, left => copy(left), right => copy(right));
+        end case;
+    end;
+
+    function main(): ExitCode is
+        return ExitSuccess();
+    end;
+end module body.

@@ -1,0 +1,114 @@
+#!/usr/bin/env python3
+"""L13.2: the scoped substitution obligation and its negative fixtures.
+
+`bin/subst_obligation.ml` performs one capture-avoiding beta substitution over
+binder identities, replays the recorded derivation, and asks the kernel's
+`netcert` for the admitted scalar subterm pair. This gate pins the export the
+card requires (input, checked steps, residual premise with its witness, proof
+dependency) and requires every negative fixture to fail:
+
+  * a same-spelling variable from a different context (`shadow --naive`),
+  * a capturing result (`capture-claimed`),
+  * an incorrect beta result (`wrong-beta`).
+
+A missing `netcert` is an explained `[gap]`: the obligation's structural half
+still runs, but the discharged case cannot be claimed.
+"""
+import json
+import os
+import pathlib
+import subprocess
+import sys
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+EXE = ROOT / "_build" / "default" / "bin" / "subst_obligation.exe"
+
+
+def run(*args):
+    return subprocess.run(
+        [str(EXE), *args], capture_output=True, text=True, cwd=ROOT
+    )
+
+
+def fail(msg):
+    print(f"[FAIL] L13.2: {msg}", file=sys.stderr)
+    sys.exit(1)
+
+
+def main():
+    if not EXE.exists():
+        print(f"[gap] L13.2: {EXE.relative_to(ROOT)} is not built")
+        return 0
+
+    # The discharged case: the export must carry all four required pieces.
+    p = run("positive", "--json")
+    if p.returncode == 3:
+        print("[gap] L13.2: netcert is absent, so the scalar premise is unchecked")
+        return 0
+    if p.returncode != 0:
+        fail(f"the positive obligation was not discharged: {p.stderr.strip()}")
+    try:
+        ex = json.loads(p.stdout)
+    except json.JSONDecodeError as e:
+        fail(f"the export is not JSON: {e}")
+
+    if ex.get("verdict") != "discharged":
+        fail(f"the positive case read verdict {ex.get('verdict')!r}")
+    if not ex.get("obligation", "").startswith("tdefeq (tsubst "):
+        fail(f"the export's obligation is not tdefeq-shaped: {ex.get('obligation')!r}")
+    if ex.get("reduct") != "(2 + 1)" or ex.get("expected") != "3":
+        fail(f"the export's terms moved: reduct={ex.get('reduct')!r}")
+    steps = ex.get("steps") or []
+    if len(steps) != 1 or steps[0].get("rule") != "beta":
+        fail(f"the recorded step is not the beta redex: {steps!r}")
+    premises = ex.get("premises") or []
+    if len(premises) != 1:
+        fail(f"expected one scalar premise, got {premises!r}")
+    prem = premises[0]
+    if prem.get("kind") != "netcert" or prem.get("checked") is not True:
+        fail(f"the scalar premise was not checked by netcert: {prem!r}")
+    report = prem.get("report") or {}
+    if report.get("equivalent") is not True or not report.get("witness"):
+        fail(f"netcert's report does not carry an equivalent verdict and witness: {report!r}")
+    if ex.get("dependency") != "netcert":
+        fail(f"the proof dependency is {ex.get('dependency')!r}, not netcert")
+    print("[ok] L13.2: (\\x. x + 1) 2 is discharged with one beta step and a netcert witness")
+
+    # The clean cases: a scoped substitution and an open argument.
+    for case in ("open", "capture", "shadow"):
+        p = run(case)
+        if p.returncode != 0:
+            fail(f"{case} was not discharged: {p.stderr.strip()}")
+        if "verdict   discharged" not in p.stdout:
+            fail(f"{case} did not read `discharged`")
+    print("[ok] L13.2: the open, capture and shadow cases discharge under their contexts")
+
+    # Negative fixture 1: the capturing result a name-based substitution gives.
+    p = run("capture-claimed")
+    if p.returncode != 0 or "verdict   refuted" not in p.stdout:
+        fail("a capturing result was accepted")
+    print("[ok] L13.2: a capturing result is refused")
+
+    # Negative fixture 2: an incorrect beta result.
+    p = run("wrong-beta")
+    if p.returncode != 0 or "verdict   refuted" not in p.stdout:
+        fail("an incorrect beta result was accepted")
+    if "not equivalent" not in p.stderr and "not the same term" not in p.stderr:
+        fail(f"the refutation did not name the graph's verdict: {p.stderr.strip()}")
+    print("[ok] L13.2: an incorrect beta result is refused by the graph's verdict")
+
+    # Negative fixture 3: substitution by spelling rewrites the inner binder
+    # with the outer variable's name. The scoped path must be what discharges,
+    # so the spelling-based run has to fail.
+    p = run("shadow", "--naive")
+    if p.returncode == 0:
+        fail("name-based substitution rewrote a binder from a different context and passed")
+    if "(7 + 1)" not in p.stderr:
+        fail(f"the refusal did not show the captured rewrite: {p.stderr.strip()}")
+    print("[ok] L13.2: a same-spelling variable from a different context fails")
+
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

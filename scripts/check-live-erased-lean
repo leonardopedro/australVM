@@ -1,0 +1,180 @@
+#!/usr/bin/env bash
+# L14.4 step 1: the Lean prototype of the live/erased boundary.
+#
+# `mm0/live_erased/Boundary.lean` mechanizes the *usage* half of the model that
+# `scripts/live-erased-check` decides (the live-occurrence count, the quantity
+# rule, the erasure step, and the two named refusals: a copied closure and a
+# live use of an erased binder) and the typed core's operational half (a typing
+# judgment, a substitution lemma, progress and preservation). This gate runs the
+# file and holds it to its claims:
+# Lean must accept it, every pinned theorem must appear in the `#print axioms`
+# output, and no theorem may rest on anything beyond Lean's three standard
+# axioms. A skipped theorem, a dropped audit line, or a `sorry` is a failure.
+#
+# Lean is an optional toolchain: the `lean` shell carries it, but this gate only
+# needs the `lean` binary, so when it is not on PATH a `nix` that can build
+# `.#lean` is used. Absent both, the run is an explained gap, never a pass.
+#
+# Usage: scripts/check-live-erased-lean [--selftest]
+# Exit codes: 0 every theorem checked (or toolchain absent), 1 a check failed.
+
+set -uo pipefail
+
+root=$(cd "$(dirname "$0")/.." && pwd)
+theory="$root/mm0/live_erased/Boundary.lean"
+
+# What the file claims, exactly. A missing entry is a failure, so deleting a
+# theorem or its audit line shrinks a check rather than the claim.
+theorems=(
+    LiveErased.erase_preserves_live_uses
+    LiveErased.erase_preserves_acceptance
+    LiveErased.id_accepted
+    LiveErased.id_at_own_type_accepted
+    LiveErased.curry_copies_the_field
+    LiveErased.curry_refused
+    LiveErased.capture_refused
+    LiveErased.dead_argument_is_uncounted
+    LiveErased.many_binder_may_copy
+    LiveErased.erased_binder_may_not_be_used_live
+    LiveErased.erased_id_at_own_type
+    LiveErased.Typed.get_append_left
+    LiveErased.Typed.get_append_right
+    LiveErased.Typed.ren_has
+    LiveErased.Typed.has_append_shift
+    LiveErased.Typed.subst_has
+    LiveErased.Typed.value_of_fn_type
+    LiveErased.Typed.progress
+    LiveErased.Typed.preservation
+    LiveErased.Typed.id_has
+    LiveErased.Typed.id_applied_has
+    LiveErased.Typed.id_progress
+    LiveErased.Typed.id_preservation
+)
+
+# Lean's standard axioms: propositional extensionality, quotient soundness, and
+# classical choice (which `simp` reaches through decidability). None is a
+# statement about the boundary.
+allowed="propext Quot.sound Classical.choice"
+
+find_lean() {
+    if command -v lean >/dev/null 2>&1; then
+        command -v lean
+        return 0
+    fi
+    if command -v nix >/dev/null 2>&1; then
+        out=$(nix build "$root#lean" --no-link --print-out-paths 2>/dev/null)
+        if [ -n "$out" ] && [ -x "$out/bin/lean" ]; then
+            printf '%s\n' "$out/bin/lean"
+            return 0
+        fi
+    fi
+    return 1
+}
+
+# check_file FILE — run Lean on FILE and hold it to the pin.
+check_file() {
+    local file=$1 lean=$2
+    local output status fail thm line axioms ax
+
+    if [ ! -f "$file" ]; then
+        echo "FAIL: theory missing: $file"
+        return 1
+    fi
+
+    output=$("$lean" "$file" 2>&1)
+    status=$?
+    printf '%s\n' "$output"
+
+    if [ "$status" -ne 0 ]; then
+        echo "FAIL: lean exited $status"
+        return 1
+    fi
+
+    if printf '%s\n' "$output" | grep -q "declaration uses .sorry."; then
+        echo "FAIL: a declaration still uses sorry"
+        return 1
+    fi
+
+    fail=0
+    for thm in "${theorems[@]}"; do
+        line=$(printf '%s\n' "$output" | grep -F "'$thm' " | head -1)
+        if [ -z "$line" ]; then
+            echo "FAIL: no axiom report for $thm (theorem removed or its audit line deleted?)"
+            fail=1
+            continue
+        fi
+        if printf '%s\n' "$line" | grep -q 'does not depend on any axioms'; then
+            continue
+        fi
+        axioms=$(printf '%s\n' "$line" | sed 's/.*\[\(.*\)\].*/\1/' | tr ',' ' ')
+        for ax in $axioms; do
+            case " $allowed " in
+                *" $ax "*) ;;
+                *)
+                    echo "FAIL: $thm depends on disallowed axiom '$ax'"
+                    fail=1
+                    ;;
+            esac
+        done
+    done
+    return "$fail"
+}
+
+if [ "${1:-}" = "--selftest" ]; then
+    lean=$(find_lean) || {
+        echo "[gap] check-live-erased-lean: no lean and no nix on PATH"
+        echo "PASS: selftest skipped (toolchain absent)"
+        exit 0
+    }
+    tmp=$(mktemp -d)
+    trap 'rm -rf "$tmp"' EXIT
+    rc=0
+
+    # 1. The unmutated file passes.
+    if ! check_file "$theory" "$lean" >"$tmp/clean.log" 2>&1; then
+        echo "FAIL: the unmutated file did not pass its own gate"
+        sed 's/^/    /' "$tmp/clean.log"
+        rc=1
+    fi
+
+    # 2. Deleting one audit line must be refused, not silently accepted.
+    grep -v "#print axioms LiveErased.curry_refused" "$theory" > "$tmp/no-audit.lean"
+    if check_file "$tmp/no-audit.lean" "$lean" >"$tmp/no-audit.log" 2>&1; then
+        echo "FAIL: a dropped axiom report was accepted"
+        rc=1
+    elif ! grep -q "no axiom report for LiveErased.curry_refused" "$tmp/no-audit.log"; then
+        echo "FAIL: the dropped-audit mutation failed for the wrong reason"
+        sed 's/^/    /' "$tmp/no-audit.log"
+        rc=1
+    fi
+
+    # 3. A `sorry` must be refused even when the theorem list survives.
+    sed 's/theorem capture_refused : accepts capture = false := by decide/theorem capture_refused : accepts capture = false := by sorry/' \
+        "$theory" > "$tmp/sorry.lean"
+    if check_file "$tmp/sorry.lean" "$lean" >"$tmp/sorry.log" 2>&1; then
+        echo "FAIL: a sorry was accepted"
+        rc=1
+    elif ! grep -qi "sorry" "$tmp/sorry.log"; then
+        echo "FAIL: the sorry mutation failed for the wrong reason"
+        sed 's/^/    /' "$tmp/sorry.log"
+        rc=1
+    fi
+
+    if [ "$rc" -eq 0 ]; then
+        echo "PASS: selftest held (clean pass, dropped audit refused, sorry refused)"
+    fi
+    exit "$rc"
+fi
+
+lean=$(find_lean) || {
+    echo "[gap] check-live-erased-lean: the Lean prototype was not checked (tooling absent: neither lean nor nix on PATH)"
+    exit 0
+}
+
+if check_file "$theory" "$lean"; then
+    total=${#theorems[@]}
+    echo "PASS: $total/$total live/erased theorems checked; trusted base limited to {propext, Quot.sound, Classical.choice} (lean $("$lean" --version 2>/dev/null | sed 's/^Lean (version \([^,]*\).*/\1/'))"
+    echo "      scope: the usage core, the erasure of dead arguments, and the typed core's progress and preservation; composing usage with typing, termination and the compiler are not mechanized yet"
+else
+    exit 1
+fi

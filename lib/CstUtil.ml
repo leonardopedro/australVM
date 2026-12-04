@@ -289,7 +289,7 @@ let make_pragma name args =
           (match liquid_kind with
            | "Requires" | "Ensures" | "Invariant" | "Trusted" ->
               liquid_with_contract ()
-           | "Family" | "Indexed" | "Eq" | "Assume" ->
+           | "Family" | "Indexed" | "Eq" | "Assume" | "Law" | "Rule" ->
               liquid_with_index ()
            | "Measure" | "Fold" | "Descent" ->
               liquid_marker ()

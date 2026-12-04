@@ -1,0 +1,229 @@
+# L14.1: the BendTT corpus, its kernel pin and the recorded verdicts.
+#
+# This job measures, it does not just validate. It checks out `bendlang/bend`
+# at the revision `test-programs/bendtt/KERNEL.md` pins, verifies
+# `bend2/bendtt.lean` against the pinned sha256, installs the Lean version
+# `bend2/safe.ts` demands (v4.34.0) and Bun, and then runs
+# `scripts/bendtt-crosscheck`, which executes `bend <fixture> --verdict` for
+# every written row and fails on a verdict that disagrees with `expected` or
+# with `verdicts.tsv`, on an inconclusive run, or on a kernel that is not the
+# pinned one.
+#
+# Two caches keep that affordable. `~/.elan` holds the Lean toolchain, and
+# `~/.bend/bendtt` is `safe.ts`'s own kernel cache (keyed there by Lean version
+# and kernel source), so a hit restores the exact kernel built from the pinned
+# `bendtt.lean` rather than trusting a binary from somewhere else. Both keys
+# name the Lean version and kernel digest, so a moved pin is a fresh build
+# instead of a stale hit.
+#
+# A missing toolchain, a kernel that does not build, or any verdict drift is a
+# red job. The recorded-verdict `[gap]` the checker prints on a host without
+# `bend` is deliberately not reachable here: this runner installs the pinned
+# toolchain, so the job's result is the measurement.
+#
+# Recording is still an owner commit, so the job does not write into the
+# checkout. Its last step runs `--record` on this runner and prints the exact
+# table, with the rows the committed `verdicts.tsv` lacks named: that is how a
+# written-but-unrecorded row gets its verdict from the pinned kernel instead of
+# from the corpus author's expectation, and the summary is the artifact.
+name: BendTT cross-check
+
+on:
+  push:
+    paths:
+      - '.github/workflows/bendtt-crosscheck.yml'
+      - 'scripts/bendtt-crosscheck'
+      - 'test-programs/bendtt/**'
+  pull_request:
+    paths:
+      - '.github/workflows/bendtt-crosscheck.yml'
+      - 'scripts/bendtt-crosscheck'
+      - 'test-programs/bendtt/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  # The pin from test-programs/bendtt/KERNEL.md; the checker re-reads that file
+  # and refuses a checkout whose kernel digest is not this one.
+  BEND_REVISION: 9c586f094f4fc88bef440dc8b4d77a2f92c257cc
+  KERNEL_SHA256: 3e9b678d00a754fc6f4281584e470f7c677093b03eccfc244085afdee8e020a6
+  LEAN_VERSION: 4.34.0
+  BUN_VERSION: 1.4.5
+
+jobs:
+  corpus:
+    name: pinned-kernel verdicts
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # actions/checkout@v4
+
+      # The comparator's own control: flipped verdicts, stale manifests,
+      # missing sources and a stale record must each be refused before the real
+      # corpus is read.
+      - name: selftest the comparator
+        run: python3 scripts/bendtt-crosscheck --selftest
+
+      # The wiring control: a scratch copy with one `expected` cell flipped
+      # must make the comparator exit 1 and name that row. It runs before the
+      # toolchain work, so a check that is no longer reading the corpus fails
+      # fast instead of after a kernel build.
+      - name: "control: a flipped expected verdict fails"
+        run: python3 scripts/bendtt-crosscheck --tamper-control
+
+      - name: checkout the pinned Bend
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # actions/checkout@v4
+        with:
+          repository: bendlang/bend
+          ref: ${{ env.BEND_REVISION }}
+          path: _bend
+          persist-credentials: false
+
+      # A moved pin or a rewritten upstream checkout must fail here, before
+      # the toolchain download, rather than after a slow build.
+      - name: verify the pinned kernel source
+        run: |
+          got=$(sha256sum _bend/bend2/bendtt.lean | cut -d' ' -f1)
+          if [ "$got" != "$KERNEL_SHA256" ]; then
+            echo "::error title=BendTT kernel pin::_bend/bend2/bendtt.lean is $got, pinned $KERNEL_SHA256"
+            exit 1
+          fi
+          echo "pinned kernel: sha256 $got"
+          grep -n 'LEAN_VERSION =' _bend/bend2/safe.ts
+
+      - name: cache the Lean toolchain
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830  # actions/cache@v4
+        with:
+          path: ~/.elan
+          key: elan-${{ runner.os }}-v${{ env.LEAN_VERSION }}-v1
+
+      - name: cache the pinned BendTT kernel
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830  # actions/cache@v4
+        with:
+          path: ~/.bend/bendtt
+          key: bendtt-${{ runner.os }}-lean${{ env.LEAN_VERSION }}-${{ env.KERNEL_SHA256 }}
+
+      # Bun is only the host for `bend2/main.ts`; caching it keeps a warm run
+      # from paying a ~100 MB download on every corpus change. The install step
+      # below skips the installer when the cached binary is present and reports
+      # which path was taken, with its wall time, in the job summary.
+      - name: cache Bun
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830  # actions/cache@v4
+        with:
+          path: ~/.bun
+          key: bun-${{ runner.os }}-v${{ env.BUN_VERSION }}-v1
+
+      - name: install Lean and Bun
+        run: |
+          set -euo pipefail
+          if [ ! -x "$HOME/.elan/bin/elan" ]; then
+            curl -fsSL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh \
+              -o /tmp/elan-init.sh
+            sh /tmp/elan-init.sh -y --default-toolchain none --no-modify-path
+          fi
+          "$HOME/.elan/bin/elan" toolchain install "leanprover/lean4:v${LEAN_VERSION}"
+          "$HOME/.elan/bin/elan" default "leanprover/lean4:v${LEAN_VERSION}"
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+
+          start=$SECONDS
+          if [ -x "$HOME/.bun/bin/bun" ]; then
+            bun_state=cached
+          else
+            bun_state=installed
+            curl -fsSL https://bun.sh/install | bash -s "bun-v${BUN_VERSION}"
+          fi
+          echo "$HOME/.bun/bin" >> "$GITHUB_PATH"
+          echo "BUN_SETUP=$bun_state in $((SECONDS - start))s" >> "$GITHUB_ENV"
+          "$HOME/.bun/bin/bun" --version
+
+      # The checker invokes `bend`; on a checkout the command is Bun running
+      # the pinned entry point, which resolves its own directory for
+      # base.bend/effs, so a shim anywhere on PATH is the same tool.
+      - name: put the pinned bend on PATH
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/bendbin"
+          cat > "$RUNNER_TEMP/bendbin/bend" <<EOF
+          #!/usr/bin/env bash
+          exec bun "$GITHUB_WORKSPACE/_bend/bend2/main.ts" "\$@"
+          EOF
+          chmod +x "$RUNNER_TEMP/bendbin/bend"
+          echo "$RUNNER_TEMP/bendbin" >> "$GITHUB_PATH"
+          echo "bend -> bun $GITHUB_WORKSPACE/_bend/bend2/main.ts"
+
+      # One accepted fixture builds the kernel (`safe.ts` caches it under
+      # ~/.bend/bendtt) before the full corpus, so a toolchain or build failure
+      # is reported as that and not as seven inconclusive verdicts.
+      - name: build the pinned kernel
+        run: |
+          set -euo pipefail
+          bend version
+          lean --version
+          out=$(bend test-programs/bendtt/identity.bend --verdict 2>&1)
+          printf '%s\n' "$out"
+          grep -q 'ALL PROOFS CHECK' <<<"$out"
+          ls -l "$HOME"/.bend/bendtt/*/bendtt
+
+      - name: re-check every recorded verdict
+        run: |
+          set -euo pipefail
+          python3 scripts/bendtt-crosscheck | tee /tmp/bendtt-crosscheck.log
+          if grep -q '^\[gap\]' /tmp/bendtt-crosscheck.log; then
+            echo "::error title=BendTT cross-check::a verdict was not re-checked on a runner that has the pinned kernel"
+            exit 1
+          fi
+          {
+            echo "### BendTT cross-check"
+            echo
+            grep 'verdict(s) match' /tmp/bendtt-crosscheck.log
+            echo
+            echo "Kernel: \`bend2/bendtt.lean\` sha256 \`$KERNEL_SHA256\`, Lean v$LEAN_VERSION, Bend revision \`$BEND_REVISION\`."
+            echo
+            echo "Bun: ${BUN_SETUP:-unknown}."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # The record is an owner commit, so this runner does not write into the
+      # checkout. It does produce the table on the runner the pin describes:
+      # `--record` re-measures every written row, refuses a row whose verdict
+      # disagrees with `expected`, and validates the file it just wrote. The
+      # result goes to the job summary, with the rows the committed table is
+      # missing named, because a row that exists only in the summary has still
+      # not been recorded.
+      - name: record the verdicts the committed table is missing
+        run: |
+          set -euo pipefail
+          python3 scripts/bendtt-crosscheck --record "$RUNNER_TEMP/bendtt-verdicts.tsv"
+          committed=test-programs/bendtt/verdicts.tsv
+          missing=$(comm -23 \
+            <(tail -n +2 "$RUNNER_TEMP/bendtt-verdicts.tsv" | cut -f1 | sort) \
+            <(tail -n +2 "$committed" | cut -f1 | sort) || true)
+          extra=$(comm -13 \
+            <(tail -n +2 "$RUNNER_TEMP/bendtt-verdicts.tsv" | cut -f1 | sort) \
+            <(tail -n +2 "$committed" | cut -f1 | sort) || true)
+          {
+            echo
+            echo "### BendTT verdict record (measured on this runner)"
+            echo
+            echo 'Commit this file as `test-programs/bendtt/verdicts.tsv` to record the verdicts; the run above only measures them.'
+            echo
+            echo '```tsv'
+            cat "$RUNNER_TEMP/bendtt-verdicts.tsv"
+            echo '```'
+            echo
+            if [ -n "$missing" ]; then
+              echo "Rows measured but missing from the committed table: $(echo $missing | tr ' ' ',')"
+            else
+              echo 'The committed table holds every written row.'
+            fi
+            if [ -n "$extra" ]; then
+              echo
+              echo "Rows in the committed table with no written source: $(echo $extra | tr ' ' ',')"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ -n "$extra" ]; then
+            echo "::error title=BendTT verdict record::the committed table names rows with no written source: $extra"
+            exit 1
+          fi

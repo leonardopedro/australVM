@@ -1,0 +1,12 @@
+{
+  "module": "Test",
+  "kind": "Type Error",
+  "text": [
+    {
+      "type": "text",
+      "content": "L12.2: `Liquid_Assume(Index => \"<name> = <term>\")` abbreviates a name; an equality written the other way round has no orientation this checker reads"
+    }
+  ],
+  "span": null,
+  "context": null
+}

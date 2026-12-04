@@ -71,6 +71,9 @@ type cmd =
       error_reporting_mode: error_reporting_mode;
       use_cps_jit: bool;
       jit_server: bool;
+      (** PLAN_lfi.md L3: lower explicit memory to the checked
+          `__sandbox_*` intrinsics instead of raw `Deref`/`Store`. *)
+      lfi_sandbox: bool;
       allow_all: bool;
       auth_manifest: string option;
       emit_cps_path: string option;

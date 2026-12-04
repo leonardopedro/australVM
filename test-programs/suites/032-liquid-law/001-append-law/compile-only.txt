@@ -1,0 +1,5 @@
+The compiler accepts `app`'s dependent result index (`List[n + m]`), its
+recursive self-call at the inducted parameter's position, the stated law
+`n + m = m + n` checked separately in each constructor branch, and the one
+`Liquid_Rule` the step case uses. A by-value recursive union has no C
+representation, so the fixture stops at codegen instead of running.

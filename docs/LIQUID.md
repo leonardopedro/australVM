@@ -257,7 +257,11 @@ pragmas are threaded as `pragma list` through `Cst`/`Stages` to
 | `Liquid_Fold` | (none) | mark the designated `fold` combinator (§4.4) |
 | `Liquid_Trusted` | `Contract => "<trl-formula>"` | **assumed**, not checked (§7) |
 | `Liquid_Family` | `Index => "<element> <index>"` | declare one indexed family's element slot and index sort (§4.5) |
-| `Liquid_Indexed` | `Index => "<parameter> <index-name>"` | the result keeps this parameter's index; the index name is in scope for the declaration's contracts (§4.5) |
+| `Liquid_Indexed` | `Index => "<parameter> <index-name>[, ...]"` | the result index is written over these parameters' index names, which are in scope for the declaration's contracts (§4.5, §4.6) |
+| `Liquid_Eq` | `Index => "<lhs> = <rhs>"` | an explicit equality the shared index conversion must decide (§4.6) |
+| `Liquid_Assume` | `Index => "<name> = <term>"` | a labelled abbreviation for a non-definitional equality (§4.6) |
+| `Liquid_Law` | `Index => "<lhs> = <rhs>"` | one inductive law over the declaration's index binders, checked per constructor branch (§4.7) |
+| `Liquid_Rule` | `Index => "<lhs> = <rhs>"` | an additional rewrite rule the law's derivation may apply, stated before use (§4.7) |
 
 Rules:
 
@@ -413,11 +417,14 @@ value of that family checked at its constructors and its call sites.
 - `pragma Liquid_Family(Index => "<element> <index>")` on the family's
   **measure**. The measure's one parameter is a union of that name; the union
   has exactly one constructor with no recursive field and one with one
-  element slot of the declared primitive width plus one slot of the family's
-  own type. The measure **MUST** be a `case` on its parameter whose base arm
-  returns `0` and whose step arm returns `1 + measure(tail)` over the
-  constructor's own recursive binder. `<index>` is `Nat`; it is the only index
-  sort this fragment reads.
+  element slot of the declared primitive width plus one or more slots of the
+  family's own type. The measure **MUST** be a `case` on its parameter whose
+  base arm returns `0` and whose step arm returns
+  `1 + <sum of measure(slot) over every recursive slot>`, in either
+  association: `1 + measure(tail)` for a one-slot family, or
+  `1 + (measure(left) + measure(right))` for a binary one. A measure that
+  reads only some of the recursive slots is refused. `<index>` is `Nat`; it is
+  the only index sort this fragment reads.
 - `pragma Liquid_Indexed(Index => "<parameter> <index-name>")` on a function.
   The declaration's result has the same family type as `<parameter>`, and
   `<index-name>` is the binder its `Requires`/`Ensures` use for that index:
@@ -437,11 +444,11 @@ Checking (`LiquidFamily`):
   plus the module's declared family, so the arity of `List[n]` is checked;
 - the `case` scrutinee resolves to the declared parameter (through the
   temporaries typing introduces), the base arm refines the index to `0`, and
-  the step arm binds the constructor's own recursive binder to a fresh `m`
-  with the fact `n = 1 + m`;
-- a self-call **MUST** pass that binder; a rebound or rebuilt argument is
-  refused, and every `return` is compared with the declared index by
-  `LiquidIndex.convert`;
+  the step arm binds every recursive binder to its own fresh index `m1, …`
+  with the fact `n = 1 + (m1 + …)`;
+- a self-call **MUST** pass one of those binders; a rebound or rebuilt
+  argument is refused, and every `return` is compared with the declared index
+  by `LiquidIndex.convert`;
 - branch facts live only inside their arm. A later check that would need one
   is refused as outside its scope, naming the branch.
 
@@ -450,6 +457,98 @@ annotation terms that are out of scope (a constructor binder at declaration
 level is the branch case), and any index the fragment cannot read. Unknown is
 a refusal, never an acceptance. The pragmas are annotations: they change no
 runtime behaviour and erase to identical code.
+
+### 4.6 Dependent application and explicit equalities (L12.2)
+
+- **Several index binders.** `Liquid_Indexed` may name one pair per family
+  parameter (`"xs n, ys m"`). The declaration's
+  `Ensures "result : <family>[<term>]"` is its result index and may mention
+  any of them; a call site substitutes each actual's index for the binder at
+  that parameter's position. The substitution is over resolved binder ids,
+  allocated once per module, so a caller-side local with the same name is a
+  different binder and cannot be captured.
+- **Checked equality.** `Liquid_Eq(Index => "<lhs> = <rhs>")` states an
+  equality that the shared `LiquidIndex` conversion must decide. A
+  definitional pair (`n + 0 = n`) is accepted in either orientation because
+  conversion is symmetric; a pair that needs symbolic arithmetic
+  (`n + 1 = 1 + n`) is refused — a fix for symbolic arithmetic is a proof
+  rule or a lemma, not a definitional equality.
+- **Assumed equality.** `Liquid_Assume(Index => "<name> = <term>")` is a
+  non-definitional equality written as an abbreviation. The name is a fresh
+  index binder, replaced by the term in the declaration's result index and
+  **only** in that direction; the evidence records it as trusted
+  (`assume: <fn> <name> = <term> [trusted: unfolds in the result index]`).
+  An abbreviation the result index does not mention is refused, so a stated
+  equality always changes something.
+- **Refused.** An equality that is not definitional; an assumption written
+  with the term on the left (no orientation this checker reads); an equality
+  with no motive (no `Liquid_Indexed` binder); a term naming a value
+  parameter (an index cannot capture a runtime value — the ghost read of a
+  value that may have moved); and any index naming a constructor binder
+  (branch evidence outside its `case`).
+
+None of these pragmas is a proof argument, so the runtime calling convention
+is unchanged, and the forms erase: the fixture set compares the emitted CPS
+bytes with and without them.
+
+### 4.7 An inductive law at source level (L12.3)
+
+- **The statement.** `Liquid_Law(Index => "<lhs> = <rhs>")` states one law
+  over a declaration's `Liquid_Indexed` binders. It must mention the binder the
+  declaration's `case` inducts on, and it must not be a definitional equality:
+  one of those has nothing to prove and is §4.6's `Liquid_Eq`.
+- **Per-branch obligations.** The law is checked **separately in each
+  constructor branch** of the `case` on the inducted parameter. The branch's own
+  fact (`n = 0`, `n = 1 + t`, `n = 1 + (l + r)`) instantiates it, so the
+  obligation is the law at that constructor's index.
+- **The induction hypothesis.** The branch's structural self-call states the
+  law at the subterm's index (`n := t`). A constructor with several recursive
+  slots states one hypothesis per slot, labelled `IH` for a single slot and
+  `IH:<slot>` otherwise. A step branch with no self-call has no hypothesis and
+  is refused; a step branch that closes without using any of its stated
+  hypotheses is refused too, so the induction is load-bearing rather than
+  decorative. The requirement is per branch, not per slot: a binary tree's
+  derivation may need only one subtree's hypothesis, and the evidence records
+  every hypothesis the branch states. The conversion explains why: the step
+  fact is right-nested (`n = 1 + (l + r)`), so a hypothesis matches as a
+  subterm only where its slot index heads a suffix of that sum; the last
+  slot's does, and an earlier one would need a reassociation that
+  `LiquidIndex.normalize` immediately undoes. Requiring every stated
+  hypothesis to be used would refuse a valid tree proof. L11e reads the self-call at the
+  *inducted parameter's* position, so a two-argument dependent definition
+  (`app(xs, ys)`) recurses on `tail` while carrying the second argument
+  through.
+- **Stated rules.** `Liquid_Rule(Index => "<lhs> = <rhs>")` is a rewrite rule,
+  schematic over its own variables and oriented left-to-right (the checker may
+  also apply it backwards when a forward step would not close, and records
+  which direction it used). A rule the definitional conversion already decides
+  is a decoration and is refused; so is a rule no branch applies. The
+  derivation tries the hypothesis and the stated rules in turn: forward on both
+  sides before backward, never revisiting a goal, and it stops when the two
+  sides convert.
+- **Cited rules.** A rule is an instance of a theorem of the audited Peano
+  theory `mm0/pairing/full2.mm0` — the artifact `mm0-c` re-checks — when its two
+  sides match that theorem's, schematic variables and either orientation
+  included. The evidence then reads `[cited
+  mm0/pairing/full2.mm0#<theorem>, <n> use]` instead of `[stated, <n> use]`, so
+  a reader can tell which steps rest on arithmetic the theory proved and which
+  rest on the declaration's own assertion. A rule that matches no theorem is
+  still legal and stays labelled `stated`. `scripts/check-index-law-citations`
+  holds the citation table to the artifact (the theorem exists, is `pub`, and
+  carries the statement the table writes), so a citation cannot drift onto a
+  neighbour.
+- **The derivation.** The evidence records each branch's goal, its
+  hypotheses (one per recursive slot), and every step with its before/after
+  terms; the checker re-applies the whole derivation from the recorded goal
+  before it accepts, so the record is a proof rather than a transcript.
+- **Refused.** A law the branches cannot close, a definitional law, a law about
+  a binder the induction does not move, a step case with no self-call, a step
+  case that ignores its hypothesis, an unused rule, and a law or rule on a
+  declaration with no `Liquid_Indexed` binder.
+
+No `Liquid_Law` or `Liquid_Rule` is an argument, so the calling convention is
+unchanged, and the forms erase: the fixture set compares the emitted CPS bytes
+with and without them.
 
 ## 5. The liquid judgment (normative)
 

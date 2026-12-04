@@ -376,6 +376,18 @@ DEFAULT_SUITES: tuple[str, ...] = (
     # a branch binder at declaration level, a branch equality used after its
     # `case`).
     "030-liquid-family",
+    # 031-liquid-dependent: L12.2's dependent result index with its call-site
+    # substitution, the conversion-checked `Liquid_Eq` and the labelled
+    # `Liquid_Assume`, plus the three refusals that keep them honest.
+    "031-liquid-dependent",
+    # 032-liquid-law: L12.3's inductive law, checked per constructor branch
+    # with the structural self-call as the induction hypothesis and one stated
+    # rewrite rule for the step case.
+    "032-liquid-law",
+    # 033-liquid-tree-law: the same law on a binary family whose step
+    # constructor has two recursive slots — one index hypothesis per slot,
+    # an index of `1 + (left + right)`, and a measure that must read both.
+    "033-liquid-tree-law",
 )
 
 

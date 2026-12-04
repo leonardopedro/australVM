@@ -1,0 +1,39 @@
+"""
+L12.3 refusal: a binary family's measure must read every recursive slot. This
+`size` returns `1 + size(left)` and ignores `right`, so the index is not tied
+to the constructors the checker reads and the module is refused.
+"""
+module body Test is
+    union Tree: Free is
+        case Leaf;
+        case Node is
+            value: Int64;
+            left: Tree;
+            right: Tree;
+    end;
+
+    pragma Liquid_Descent;
+    pragma Liquid_Family(Index => "Int64 Nat");
+    function size(t: Tree): Int64 is
+        case t of
+            when Leaf do
+                return 0;
+            when Node(value: Int64, left: Tree, right: Tree) do
+                let one: Int64 := 1;
+                return one + size(left);
+        end case;
+    end;
+
+    pragma Liquid_Descent;
+    pragma Liquid_Indexed(Index => "t n");
+    pragma Liquid_Requires(Contract => "t : Tree[n]");
+    pragma Liquid_Ensures(Contract => "result : Tree[n]");
+    function copy(t: Tree): Tree is
+        case t of
+            when Leaf do
+                return Leaf();
+            when Node(value: Int64, left: Tree, right: Tree) do
+                return Node(value => value, left => copy(left), right => copy(right));
+        end case;
+    end;
+end module body.

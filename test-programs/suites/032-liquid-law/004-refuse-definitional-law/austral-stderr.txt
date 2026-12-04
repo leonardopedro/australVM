@@ -1,0 +1,12 @@
+{
+  "module": "Test",
+  "kind": "Type Error",
+  "text": [
+    {
+      "type": "text",
+      "content": "L12.3: `app`'s law `(+ v0 0) = v0` is already decided by the definitional conversion, so there is nothing to prove by induction; a definitional equality is L12.2's `Liquid_Eq`"
+    }
+  ],
+  "span": null,
+  "context": null
+}

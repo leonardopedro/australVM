@@ -1,7 +1,9 @@
 use cranelift::prelude::*;
-use cranelift_codegen::ir::FuncRef;
+// 0.138 moved memory flags to a `MemFlagsData` value (the old `MemFlags`
+// index is no longer constructible without a `MemFlagsSet`).
+use cranelift_codegen::ir::{FuncRef, MemFlagsData};
 use cranelift_module::{FuncId, Linkage, Module};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 
 // The restart block and parameter names of the function currently being
@@ -10,6 +12,335 @@ use std::collections::HashMap;
 // of in every signature; it is set for one function at a time.
 thread_local! {
     static SELF_TAIL: RefCell<Option<(Block, Vec<String>)>> = const { RefCell::new(None) };
+}
+
+// PLAN_lfi.md L2: the fuel counter of the function currently being emitted.
+// `None` is the historic unmetered path, and it must stay byte-identical: the
+// W5 object digest is pinned against it. A budget is opt-in per compile
+// (`AVM_FUEL_BUDGET`, or the host's `set_fuel_budget`), and only then is a
+// decrement inserted at loop back edges and self-tail restarts.
+thread_local! {
+    static FUEL: RefCell<Option<Variable>> = const { RefCell::new(None) };
+    // L2: the budget shared by every function in this thread. The per-function
+    // SSA counter bounds a loop; this one bounds a *chain* of calls, which the
+    // SSA counter cannot see because each callee gets a fresh function frame.
+    // Every call spends it, tail or not. `None` means unmetered.
+    static GLOBAL_FUEL: RefCell<Option<i64>> = const { RefCell::new(None) };
+    // L3: a hosted module compiles with checked memory only. Raw `Deref`
+    // (0x20), `Store` (0x30), `__slot_get` and `__deref` are refused, so a
+    // module cannot be admitted through the host without the front end's
+    // `__sandbox_*` rewriting.
+    static REQUIRE_SANDBOX: Cell<bool> = const { Cell::new(false) };
+}
+
+fn sandbox_required() -> bool {
+    REQUIRE_SANDBOX.with(|flag| flag.get())
+}
+
+fn require_checked_memory(what: &str) -> Result<(), String> {
+    if sandbox_required() {
+        return Err(format!(
+            "LFI-3002: {what} requires checked memory; recompile with --lfi-sandbox \
+             (AVM_LFI_SANDBOX=1) so it lowers to __sandbox_load/__sandbox_store"
+        ));
+    }
+    Ok(())
+}
+
+/// Arm or disarm the shared call budget. Called by the budgeted compile path
+/// and by `austral_reset_fuel`; the runtime `au_fuel_step` decrements it.
+pub fn set_global_fuel(budget: Option<i64>) {
+    GLOBAL_FUEL.with(|slot| *slot.borrow_mut() = budget);
+}
+
+/// The runtime half of the shared budget: one decrement per call.
+/// Returning when the budget is exhausted would let a guest recurse forever
+/// one call per decrement, so exhaustion aborts.
+pub fn global_fuel_step() {
+    GLOBAL_FUEL.with(|slot| {
+        let mut left = slot.borrow_mut();
+        if let Some(n) = *left {
+            if n <= 0 {
+                eprintln!("Austral: Fuel budget exhausted (calls)");
+                std::process::abort();
+            }
+            *left = Some(n - 1);
+        }
+    });
+}
+
+static FUEL_BUDGET: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+
+/// The budget a module-host compile uses when its manifest says nothing.
+/// Module-host loads are untrusted by construction, so they are metered by
+/// default; the compiler's own `austral` path stays unmetered unless
+/// `AVM_FUEL_BUDGET` asks otherwise (the pinned digests depend on that).
+pub const DEFAULT_FUEL_BUDGET: i64 = 10_000_000;
+
+// PLAN_lfi.md L6: the hosted arena. Every allocation a CPS module makes goes
+// through `au_alloc` (records, unions, and the string/span structs at opcode
+// 0x21), so routing that allocator here is what puts the module's heap inside
+// the region the checked load clamps against. Without it, checked memory is
+// not merely unimplemented: an in-bounds-looking pointer to malloc'd memory is
+// outside the region, and the clamp redirects it to the base.
+//
+// One arena per hosted module (L6): every `install_arena` reserves a fresh
+// region, and the entry trampoline names which one is live (the base goes into
+// the pinned register, L5). `au_alloc` therefore hands a module addresses
+// inside *its* region, not inside whichever module happened to load first, and
+// the checked clamp bounds it by its own manifest's `arena_bytes`.
+const ARENA_ALIGN: usize = 16;
+
+/// The arena a hosted module gets when its manifest says nothing.
+pub const DEFAULT_ARENA_BYTES: usize = 8 << 20;
+
+pub enum ArenaAlloc {
+    /// No arena installed: the caller falls back to the system allocator.
+    NotInstalled,
+    Ok(*mut u8),
+    /// The arena is installed and full. The caller fails visibly.
+    Exhausted,
+}
+
+struct Arena {
+    base: u64,
+    len: usize,
+    used: std::sync::atomic::AtomicUsize,
+}
+
+// SAFETY: the arena is a fixed mapping; `used` is only ever bumped, and every
+// returned pointer is below `base + len`.
+unsafe impl Send for Arena {}
+unsafe impl Sync for Arena {}
+
+/// Every arena this process has installed, newest last. Boxed and leaked, so
+/// the pointers stay valid for the life of the process (a module may still
+/// point into its arena after another module loads).
+static ARENAS: std::sync::Mutex<Vec<&'static Arena>> = std::sync::Mutex::new(Vec::new());
+
+/// The arena `au_alloc` hands memory from. Set by every install and switched by
+/// [`set_active_arena`] at entry, so an allocation made by a running module
+/// lands in that module's region. Null before any install.
+static ACTIVE: std::sync::atomic::AtomicPtr<Arena> =
+    std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+
+fn arenas() -> std::sync::MutexGuard<'static, Vec<&'static Arena>> {
+    ARENAS.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn active_arena() -> Option<&'static Arena> {
+    let ptr = ACTIVE.load(std::sync::atomic::Ordering::Acquire);
+    if ptr.is_null() {
+        return None;
+    }
+    // SAFETY: every arena is leaked, so the pointer outlives the process state.
+    Some(unsafe { &*ptr })
+}
+
+/// Reserve `bytes` as a new module arena and make it the region the checked
+/// lowering clamps against.
+///
+/// Called by the hosted compile before the CLIF is emitted, because the checked
+/// lowering reads the base and limit at emission time. Each call reserves its
+/// own mapping: two hosted modules do not share a heap, and a module asking for
+/// more never silently receives another module's smaller region.
+pub fn install_arena(bytes: usize) -> Result<u64, String> {
+    if bytes == 0 {
+        return Err("arena size must be positive".to_string());
+    }
+    let len = bytes.next_multiple_of(4096);
+    // NORESERVE because most modules never touch most of their arena; the pages
+    // are committed on first store, so an 8 MiB budget costs nothing up front.
+    let base = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            len,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE,
+            -1,
+            0,
+        )
+    };
+    if base == libc::MAP_FAILED {
+        return Err(format!(
+            "LFI-6001: cannot reserve a {len}-byte arena: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    let arena: &'static Arena = Box::leak(Box::new(Arena {
+        base: base as u64,
+        len,
+        used: std::sync::atomic::AtomicUsize::new(0),
+    }));
+    let base = arena.base;
+    arenas().push(arena);
+    ACTIVE.store(arena as *const Arena as *mut Arena, std::sync::atomic::Ordering::Release);
+    set_sandbox_region(base, len as u64);
+    Ok(base)
+}
+
+/// Make `base` the arena `au_alloc` hands memory from. Returns `false` (and
+/// leaves the current one in place) when no arena with that base is installed.
+pub fn set_active_arena(base: u64) -> bool {
+    if base == 0 {
+        return false;
+    }
+    let found = arenas().iter().copied().find(|a| a.base == base);
+    match found {
+        Some(arena) => {
+            ACTIVE.store(arena as *const Arena as *mut Arena, std::sync::atomic::Ordering::Release);
+            true
+        }
+        None => false,
+    }
+}
+
+/// The size of the active module's arena, if one is installed.
+pub fn arena_size() -> Option<usize> {
+    active_arena().map(|a| a.len)
+}
+
+/// How many bytes of the active arena have been handed out.
+pub fn arena_used() -> Option<usize> {
+    active_arena().map(|a| a.used.load(std::sync::atomic::Ordering::Acquire))
+}
+
+/// Allocate from the active module's arena, if one is installed.
+pub fn arena_alloc(size: usize) -> ArenaAlloc {
+    let Some(arena) = active_arena() else {
+        return ArenaAlloc::NotInstalled;
+    };
+    use std::sync::atomic::Ordering;
+    let mut cur = arena.used.load(Ordering::Acquire);
+    loop {
+        let start = cur.next_multiple_of(ARENA_ALIGN);
+        let Some(end) = start.checked_add(size) else {
+            return ArenaAlloc::Exhausted;
+        };
+        if end > arena.len {
+            return ArenaAlloc::Exhausted;
+        }
+        match arena.used.compare_exchange_weak(
+            cur,
+            end,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => {
+                // SAFETY: `end <= len`, so the offset is inside the mapping.
+                return ArenaAlloc::Ok((arena.base as usize + start) as *mut u8);
+            }
+            Err(actual) => cur = actual,
+        }
+    }
+}
+
+/// Is `addr` inside any installed arena? `au_free` asks this to tell an arena
+/// pointer (nothing to do) from a system allocation (really `free` it), and a
+/// module may still free a pointer its own arena handed out after another
+/// module installed its region.
+pub fn arena_owns(addr: u64) -> bool {
+    arenas()
+        .iter()
+        .any(|arena| addr >= arena.base && addr < arena.base + arena.len as u64)
+}
+
+/// Is `addr` inside the arena at `base`? Tests use this to prove a module's
+/// allocation lands in its own region and not in a neighbour's.
+pub fn arena_contains(base: u64, addr: u64) -> bool {
+    arenas().iter().any(|arena| {
+        arena.base == base && addr >= arena.base && addr < arena.base + arena.len as u64
+    })
+}
+
+// PLAN_lfi.md L3: the configured sandbox arena. `limit == 0` means no arena
+// is configured, in which case the sandbox intrinsics refuse to compile
+// (fail-closed) rather than silently degrade to unchecked accesses.
+static SANDBOX_BASE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static SANDBOX_LIMIT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Install the region `__sandbox_load`/`__sandbox_store` clamp against. The
+/// host calls this once per arena before compiling a module that uses the
+/// intrinsics; `limit` is a byte count.
+pub fn set_sandbox_region(base: u64, limit: u64) {
+    SANDBOX_BASE.store(base, std::sync::atomic::Ordering::Relaxed);
+    SANDBOX_LIMIT.store(limit, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn clear_sandbox_region() {
+    set_sandbox_region(0, 0);
+}
+
+/// The base the pinned register carries at entry (L5). Public so the entry
+/// trampoline installs exactly the value the lowering clamps against.
+pub fn sandbox_arena_base() -> Option<i64> {
+    sandbox_region().map(|(base, _)| base)
+}
+
+fn sandbox_region() -> Option<(i64, i64)> {
+    let limit = SANDBOX_LIMIT.load(std::sync::atomic::Ordering::Relaxed);
+    if limit != 0 {
+        let base = SANDBOX_BASE.load(std::sync::atomic::Ordering::Relaxed);
+        return Some((base as i64, limit as i64));
+    }
+    // A launcher that cannot call the FFI (a test driver, the termux worker)
+    // can name the arena in the environment: `AVM_SANDBOX_BASE` /
+    // `AVM_SANDBOX_LIMIT`. The explicit setter still wins when both are set.
+    let base = std::env::var("AVM_SANDBOX_BASE")
+        .ok()?
+        .parse::<u64>()
+        .ok()?;
+    let limit = std::env::var("AVM_SANDBOX_LIMIT")
+        .ok()?
+        .parse::<u64>()
+        .ok()?;
+    if limit == 0 {
+        None
+    } else {
+        Some((base as i64, limit as i64))
+    }
+}
+
+/// Set the default fuel budget (0 = unmetered). A host that runs untrusted
+/// modules sets this once; `AVM_FUEL_BUDGET` overrides it per compile and is
+/// what the tests use, because the budget is read at emission time.
+pub fn set_fuel_budget(budget: i64) {
+    FUEL_BUDGET.store(budget, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn fuel_budget() -> i64 {
+    match std::env::var("AVM_FUEL_BUDGET") {
+        Ok(v) => v.parse().unwrap_or(0),
+        Err(_) => FUEL_BUDGET.load(std::sync::atomic::Ordering::Relaxed),
+    }
+}
+
+/// The checked address form: subtract the arena base, compare the unsigned
+/// offset against the byte limit, and feed the clamped pair through
+/// `select_spectre_guard`. That instruction is what keeps the *speculated*
+/// address in the arena on cores that bypass the branch, not just the
+/// committed one. With no region configured the caller refuses before this
+/// is reached.
+fn sandbox_clamp_addr<'a, 'b>(mgr: &mut BlockManager<'a, 'b>, addr: Value) -> Value {
+    let (base, limit) = sandbox_region().expect("caller checked the region");
+    // L5: with x21 reserved, the base comes from the pinned register, which
+    // the host sets at entry (`enter_jit`). That is what lets one compiled
+    // cell serve any arena, and it costs no instruction. Without the opt-in
+    // the base stays an immediate, so the pinned digests do not move.
+    let base_v = if crate::pinned_reg_requested() {
+        mgr.builder.ins().get_pinned_reg(types::I64)
+    } else {
+        mgr.builder.ins().iconst(types::I64, base)
+    };
+    let limit_v = mgr.builder.ins().iconst(types::I64, limit);
+    let offset = mgr.builder.ins().isub(addr, base_v);
+    let in_bounds = mgr
+        .builder
+        .ins()
+        .icmp(IntCC::UnsignedLessThan, offset, limit_v);
+    mgr.builder
+        .ins()
+        .select_spectre_guard(in_bounds, addr, base_v)
 }
 
 fn self_tail_target(caller: &str, callee: &str, argc: usize) -> Option<Block> {
@@ -114,6 +445,8 @@ fn check_intrinsic_arity(name: &str, arg_count: u32) -> Result<(), String> {
         "__deref" => 1,
         "__record_new" => 1,
         "__union_new" => 2,
+        "__sandbox_load" => 1,
+        "__sandbox_store" => 2,
         _ => return Ok(()),
     };
     if (arg_count as usize) < min {
@@ -309,6 +642,20 @@ impl<'a, 'b> BlockManager<'a, 'b> {
         }
     }
 
+    /// L2: one shared-budget step before a call. Emitted only when this
+    /// compile is metered (the same condition that installed the SSA fuel
+    /// counter), so the unmetered path stays byte-identical.
+    fn emit_global_fuel_step<M: Module>(&mut self, jit: &mut M) -> Result<(), String> {
+        let metered = FUEL.with(|slot| slot.borrow().is_some());
+        if !metered {
+            return Ok(());
+        }
+        let fid = declare_import(jit, "au_fuel_step", 0)?;
+        let fref = jit.declare_func_in_func(fid, self.builder.func);
+        self.builder.ins().call(fref, &[]);
+        Ok(())
+    }
+
     fn emit_return_call(&mut self, func: FuncRef, args: &[Value]) {
         if !self.terminated {
             let call = self.builder.ins().call(func, args);
@@ -325,6 +672,42 @@ impl<'a, 'b> BlockManager<'a, 'b> {
         }
     }
 
+    /// One metered step: decrement the fuel SSA value and branch to a trap
+    /// block when it reaches zero. The trap block calls the runtime's
+    /// `au_fuel_exhausted` (which aborts with a stable message) and then
+    /// traps, so the verifier sees a terminated block even though the call
+    /// is expected never to return. With no budget installed this emits
+    /// nothing, keeping the historic code path byte-identical.
+    fn emit_fuel_step<M: Module>(&mut self, jit: &mut M) -> Result<(), String> {
+        let fuel = FUEL.with(|slot| *slot.borrow());
+        let Some(var) = fuel else {
+            return Ok(());
+        };
+        let one = self.builder.ins().iconst(types::I64, 1);
+        let old = self.builder.use_var(var);
+        let next = self.builder.ins().isub(old, one);
+        self.builder.def_var(var, next);
+        let zero = self.builder.ins().iconst(types::I64, 0);
+        let exhausted = self
+            .builder
+            .ins()
+            .icmp(IntCC::SignedLessThanOrEqual, next, zero);
+        let trap_block = self.create_block();
+        let ok_block = self.create_block();
+        self.builder
+            .ins()
+            .brif(exhausted, trap_block, &[], ok_block, &[]);
+        self.switch_to_block(trap_block);
+        let fid = declare_import(jit, "au_fuel_exhausted", 0)?;
+        let fref = jit.declare_func_in_func(fid, self.builder.func);
+        self.builder.ins().call(fref, &[]);
+        self.builder
+            .ins()
+            .trap(cranelift::codegen::ir::TrapCode::unwrap_user(1));
+        self.switch_to_block(ok_block);
+        Ok(())
+    }
+
     fn ensure_terminated(&mut self, merge_block: Option<Block>) {
         if !self.terminated {
             if let Some(target) = merge_block {
@@ -335,6 +718,24 @@ impl<'a, 'b> BlockManager<'a, 'b> {
             }
         }
     }
+}
+
+/// L4: refuse a function whose body contains an indirect call. The lowering
+/// emits only direct `call`s, so a computed target can only arrive from a bug
+/// or a smuggled pointer; it is not something the sandbox may execute.
+fn audit_direct_calls(func: &cranelift_codegen::ir::Function, name: &str) -> Result<(), String> {
+    use cranelift_codegen::ir::InstructionData;
+    for block in func.layout.blocks() {
+        for inst in func.layout.block_insts(block) {
+            if matches!(func.dfg.insts[inst], InstructionData::CallIndirect { .. }) {
+                return Err(format!(
+                    "LFI-4001: function '{name}' contains an indirect call; the sandbox \
+                     admits direct calls only"
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)] // threaded through the whole CPS emit chain
@@ -395,11 +796,15 @@ fn emit_expr<M: Module>(
             if func_name == "__word_sub64" {
                 return Ok(mgr.builder.ins().isub(args[0], args[1]));
             } else if func_name == "__slot_get" {
+                require_checked_memory("__slot_get")?;
                 // (ptr, offset) -> val
                 let ptr = args[0];
                 let offset_val = args[1];
                 let addr = mgr.builder.ins().iadd(ptr, offset_val);
-                return Ok(mgr.builder.ins().load(types::I64, MemFlags::new(), addr, 0));
+                return Ok(mgr
+                    .builder
+                    .ins()
+                    .load(types::I64, MemFlagsData::new(), addr, 0));
             } else if func_name == "__ptr_slot_get" {
                 // (ptr, offset) -> address of the slot. `MPointerSlotAccessor`
                 // denotes the *address* (the C backend wraps it in `AddressOf`)
@@ -410,12 +815,39 @@ fn emit_expr<M: Module>(
                 let offset_val = args[1];
                 return Ok(mgr.builder.ins().iadd(ptr, offset_val));
             } else if func_name == "__deref" {
+                require_checked_memory("__deref")?;
                 // (ptr) -> val: `MDeref` lowers to this. Every value in this JIT is
                 // one 64-bit word, so a dereference is a load of the pointee.
                 return Ok(mgr
                     .builder
                     .ins()
-                    .load(types::I64, MemFlags::new(), args[0], 0));
+                    .load(types::I64, MemFlagsData::new(), args[0], 0));
+            } else if func_name == "__sandbox_load" {
+                // L3: (addr) -> value, with the address clamped into the
+                // configured arena through `select_spectre_guard`.
+                if sandbox_region().is_none() {
+                    return Err("LFI-3001: __sandbox_load compiled with no sandbox \
+                                region configured (call set_sandbox_region first)"
+                        .to_string());
+                }
+                let addr = sandbox_clamp_addr(mgr, args[0]);
+                return Ok(mgr
+                    .builder
+                    .ins()
+                    .load(types::I64, MemFlagsData::new(), addr, 0));
+            } else if func_name == "__sandbox_store" {
+                // L3: (addr, value) -> unit. An out-of-arena address is
+                // redirected to the arena base, never dereferenced.
+                if sandbox_region().is_none() {
+                    return Err("LFI-3001: __sandbox_store compiled with no sandbox \
+                                region configured (call set_sandbox_region first)"
+                        .to_string());
+                }
+                let addr = sandbox_clamp_addr(mgr, args[0]);
+                mgr.builder
+                    .ins()
+                    .store(MemFlagsData::new(), args[1], addr, 0);
+                return Ok(mgr.builder.ins().iconst(types::I64, 0));
             } else if func_name == "__record_new" {
                 // (size, field1, field2, ...) -> ptr
                 let size_val = args[0];
@@ -434,7 +866,7 @@ fn emit_expr<M: Module>(
                     let offset = (i - 1) * 8;
                     mgr.builder
                         .ins()
-                        .store(MemFlags::new(), *field_val, ptr, offset as i32);
+                        .store(MemFlagsData::new(), *field_val, ptr, offset as i32);
                 }
                 return Ok(ptr);
             } else if func_name == "__union_new" {
@@ -454,14 +886,16 @@ fn emit_expr<M: Module>(
                 let ptr = mgr.builder.inst_results(call)[0];
 
                 // Store tag at offset 0
-                mgr.builder.ins().store(MemFlags::new(), tag_val, ptr, 0);
+                mgr.builder
+                    .ins()
+                    .store(MemFlagsData::new(), tag_val, ptr, 0);
 
                 // Store fields starting at offset 8
                 for (i, field_val) in args.iter().enumerate().skip(2) {
                     let offset = (i - 1) * 8;
                     mgr.builder
                         .ins()
-                        .store(MemFlags::new(), *field_val, ptr, offset as i32);
+                        .store(MemFlagsData::new(), *field_val, ptr, offset as i32);
                 }
                 return Ok(ptr);
             }
@@ -481,6 +915,9 @@ fn emit_expr<M: Module>(
                 let fid = declare_import(jit, &func_name, args.len())?;
                 jit.declare_func_in_func(fid, mgr.builder.func)
             };
+            // L2: every call spends the shared budget, not only tail calls, so
+            // a call chain (including ordinary recursion) is bounded too.
+            mgr.emit_global_fuel_step(jit)?;
             let call = mgr.builder.ins().call(func_ref, &args);
             let results = mgr.builder.inst_results(call);
             Ok(if results.is_empty() {
@@ -775,6 +1212,7 @@ fn emit_expr<M: Module>(
             Ok(mgr.builder.ins().bxor(a, one))
         }
         0x20 => {
+            require_checked_memory("Deref")?;
             let ptr = emit_expr(
                 jit,
                 reader,
@@ -785,7 +1223,10 @@ fn emit_expr<M: Module>(
                 caller_name,
                 module_name,
             )?;
-            Ok(mgr.builder.ins().load(types::I64, MemFlags::new(), ptr, 0))
+            Ok(mgr
+                .builder
+                .ins()
+                .load(types::I64, MemFlagsData::new(), ptr, 0))
         }
         0x21 => {
             // String/byte constant. Embed the bytes in heap memory and yield a
@@ -813,7 +1254,7 @@ fn emit_expr<M: Module>(
                 let bv = mgr.builder.ins().iconst(types::I8, b as i64);
                 mgr.builder
                     .ins()
-                    .store(MemFlags::new(), bv, data_ptr, i as i32);
+                    .store(MemFlagsData::new(), bv, data_ptr, i as i32);
             }
             // Span struct {data, size}.
             let span_size = mgr.builder.ins().iconst(types::I64, 16);
@@ -822,10 +1263,10 @@ fn emit_expr<M: Module>(
             let len_val = mgr.builder.ins().iconst(types::I64, len as i64);
             mgr.builder
                 .ins()
-                .store(MemFlags::new(), data_ptr, span_ptr, 0);
+                .store(MemFlagsData::new(), data_ptr, span_ptr, 0);
             mgr.builder
                 .ins()
-                .store(MemFlags::new(), len_val, span_ptr, 8);
+                .store(MemFlagsData::new(), len_val, span_ptr, 8);
             Ok(span_ptr)
         }
         _ => Err(format!("Unknown opcode: 0x{:02x}", opcode)),
@@ -886,18 +1327,50 @@ fn emit_stmt_list<M: Module>(
                         let val = if func_name == "__ptr_slot_get" {
                             addr
                         } else {
-                            mgr.builder.ins().load(types::I64, MemFlags::new(), addr, 0)
+                            mgr.builder
+                                .ins()
+                                .load(types::I64, MemFlagsData::new(), addr, 0)
                         };
                         mgr.builder.ins().return_(&[val]);
                         mgr.terminated = true;
                         return Ok(());
                     } else if func_name == "__deref" {
                         // Same intrinsic as the emit_expr arm; see the comment there.
+                        let val =
+                            mgr.builder
+                                .ins()
+                                .load(types::I64, MemFlagsData::new(), args[0], 0);
+                        mgr.builder.ins().return_(&[val]);
+                        mgr.terminated = true;
+                        return Ok(());
+                    } else if func_name == "__sandbox_load" {
+                        if sandbox_region().is_none() {
+                            return Err("LFI-3001: __sandbox_load compiled with no \
+                                        sandbox region configured (call \
+                                        set_sandbox_region first)"
+                                .to_string());
+                        }
+                        let addr = sandbox_clamp_addr(mgr, args[0]);
                         let val = mgr
                             .builder
                             .ins()
-                            .load(types::I64, MemFlags::new(), args[0], 0);
+                            .load(types::I64, MemFlagsData::new(), addr, 0);
                         mgr.builder.ins().return_(&[val]);
+                        mgr.terminated = true;
+                        return Ok(());
+                    } else if func_name == "__sandbox_store" {
+                        if sandbox_region().is_none() {
+                            return Err("LFI-3001: __sandbox_store compiled with no \
+                                        sandbox region configured (call \
+                                        set_sandbox_region first)"
+                                .to_string());
+                        }
+                        let addr = sandbox_clamp_addr(mgr, args[0]);
+                        mgr.builder
+                            .ins()
+                            .store(MemFlagsData::new(), args[1], addr, 0);
+                        let zero = mgr.builder.ins().iconst(types::I64, 0);
+                        mgr.builder.ins().return_(&[zero]);
                         mgr.terminated = true;
                         return Ok(());
                     } else if func_name == "__record_new" {
@@ -916,7 +1389,7 @@ fn emit_stmt_list<M: Module>(
                         for (i, field_val) in args.iter().enumerate().skip(1) {
                             let offset = (i - 1) * 8;
                             mgr.builder.ins().store(
-                                MemFlags::new(),
+                                MemFlagsData::new(),
                                 *field_val,
                                 ptr,
                                 offset as i32,
@@ -946,11 +1419,13 @@ fn emit_stmt_list<M: Module>(
                         let alloc_fref = jit.declare_func_in_func(alloc_fid, mgr.builder.func);
                         let call = mgr.builder.ins().call(alloc_fref, &[size_val]);
                         let ptr = mgr.builder.inst_results(call)[0];
-                        mgr.builder.ins().store(MemFlags::new(), tag_val, ptr, 0);
+                        mgr.builder
+                            .ins()
+                            .store(MemFlagsData::new(), tag_val, ptr, 0);
                         for (i, field_val) in args.iter().enumerate().skip(2) {
                             let offset = (i - 1) * 8;
                             mgr.builder.ins().store(
-                                MemFlags::new(),
+                                MemFlagsData::new(),
                                 *field_val,
                                 ptr,
                                 offset as i32,
@@ -974,6 +1449,8 @@ fn emit_stmt_list<M: Module>(
                                 mgr.builder.def_var(var, *val);
                             }
                         }
+                        // L2: a self tail chain is a loop; meter every turn.
+                        mgr.emit_fuel_step(jit)?;
                         mgr.builder.ins().jump(loop_block, &[]);
                         mgr.terminated = true;
                         return Ok(());
@@ -989,6 +1466,7 @@ fn emit_stmt_list<M: Module>(
                         let fid = declare_import(jit, &func_name, args.len())?;
                         jit.declare_func_in_func(fid, mgr.builder.func)
                     };
+                    mgr.emit_global_fuel_step(jit)?;
                     mgr.emit_return_call(func_ref, &args);
                 } else {
                     let val = emit_expr(
@@ -1109,6 +1587,8 @@ fn emit_stmt_list<M: Module>(
                     caller_name,
                     module_name,
                 )?;
+                // L2: the back edge is the loop's metering point.
+                mgr.emit_fuel_step(jit)?;
                 mgr.emit_jump(header_block);
 
                 // Seal header only after back-edge is added
@@ -1211,6 +1691,7 @@ fn emit_stmt_list<M: Module>(
                 mgr.builder.def_var(var, val);
             }
             Some(0x30) => {
+                require_checked_memory("Store")?;
                 crate::isa::note(reader.read_u8()?);
                 let ptr = emit_expr(
                     jit,
@@ -1232,7 +1713,7 @@ fn emit_stmt_list<M: Module>(
                     caller_name,
                     module_name,
                 )?;
-                mgr.builder.ins().store(MemFlags::new(), val, ptr, 0);
+                mgr.builder.ins().store(MemFlagsData::new(), val, ptr, 0);
             }
             Some(_) => {
                 let _ = emit_expr(
@@ -1253,6 +1734,35 @@ fn emit_stmt_list<M: Module>(
 }
 
 pub fn compile_cps_to_clif<M: Module>(jit: &mut M, data: &[u8]) -> Result<CpsModule, String> {
+    compile_cps_to_clif_with_budget(jit, data, fuel_budget())
+}
+
+/// [compile_cps_to_clif_with_budget] is the explicit-budget form. A
+/// module-host load passes the manifest's `[limits] fuel` (or
+/// [DEFAULT_FUEL_BUDGET]); 0 means unmetered.
+pub fn compile_cps_to_clif_with_budget<M: Module>(
+    jit: &mut M,
+    data: &[u8],
+    budget: i64,
+) -> Result<CpsModule, String> {
+    compile_cps_to_clif_checked(jit, data, budget, false)
+}
+
+/// [compile_cps_to_clif_checked] is the hosted form: with
+/// `require_sandbox`, any raw memory operation in the artifact is refused
+/// (`LFI-3002`) instead of being lowered unguarded.
+pub fn compile_cps_to_clif_checked<M: Module>(
+    jit: &mut M,
+    data: &[u8],
+    budget: i64,
+    require_sandbox: bool,
+) -> Result<CpsModule, String> {
+    REQUIRE_SANDBOX.with(|flag| flag.set(require_sandbox));
+    // Arm the shared tail-call budget for this compile. A budget of 0 means
+    // unmetered and clears any budget left by a previous compile in this
+    // thread.
+    set_global_fuel(if budget > 0 { Some(budget) } else { None });
+
     let mut reader = CpsReader::new(data);
     let magic = reader.read_u32()?;
 
@@ -1330,6 +1840,18 @@ pub fn compile_cps_to_clif<M: Module>(jit: &mut M, data: &[u8]) -> Result<CpsMod
                 vars.insert(pname, var);
             }
 
+            // L2: install this function's fuel counter. Zero leaves
+            // `CURRENT_FUEL` as `None`, so no instruction is emitted and the
+            // pinned unmetered path is untouched.
+            if budget > 0 {
+                let fuel_var = mgr.builder.declare_var(types::I64);
+                let initial = mgr.builder.ins().iconst(types::I64, budget);
+                mgr.builder.def_var(fuel_var, initial);
+                FUEL.with(|slot| *slot.borrow_mut() = Some(fuel_var));
+            } else {
+                FUEL.with(|slot| *slot.borrow_mut() = None);
+            }
+
             // A restart block so a tail self call can jump back instead of
             // recursing (see `self_tail_target`). Only when the body really
             // contains one: every other function keeps its exact previous
@@ -1358,15 +1880,28 @@ pub fn compile_cps_to_clif<M: Module>(jit: &mut M, data: &[u8]) -> Result<CpsMod
             if restart_block.is_some() {
                 SELF_TAIL.with(|slot| *slot.borrow_mut() = None);
             }
+            FUEL.with(|slot| *slot.borrow_mut() = None);
             emitted?;
 
             mgr.ensure_terminated(None);
             mgr.seal_all();
         }
-        builder.finalize();
+        // 0.138's `finalize` takes the target's frontend config explicitly.
+        builder.finalize(jit.target_config());
 
-        let flags = cranelift_codegen::settings::Flags::new(cranelift_codegen::settings::builder());
-        if let Err(errors) = cranelift_codegen::verify_function(&ctx.func, &flags) {
+        // L4: the generated code may not dispatch through a computed target.
+        // Every call the lowering can produce is direct and named, so an
+        // indirect call here would be a lowering bug (or a smuggled escape),
+        // and the object is refused rather than executed.
+        audit_direct_calls(&ctx.func, &name)?;
+
+        // Verified against the *ISA*, not just the shared flags: the pinned
+        // register (L5) is an ISA-level fact, and a flags-only verifier
+        // reports `GetPinnedReg/SetPinnedReg need an ISA!` for the sandbox
+        // clamp. This is also what `define_function` re-checks, so the audit
+        // here sees the same rules the compiler will.
+        let isa = jit.isa();
+        if let Err(errors) = cranelift_codegen::verify_function(&ctx.func, isa) {
             return Err(format!(
                 "Verifier failed for function '{}':\n{}",
                 name, errors

@@ -93,6 +93,19 @@ let emit_adapters_path = ref (None: string option)
    remove. *)
 exception Jit_compile_failed of string
 
+(* PLAN_lfi.md L2.1: the CPS admission gate's refusal. It is a distinct
+   exception so the JIT path's catch-all (which falls back to the C backend)
+   cannot turn a policy rejection into a successful build. *)
+exception Lfi_rejected of string
+
+(* Admit or raise. The gate lives in `austral_cps_gen` so the artifact writer
+   enforces it too; this wrapper keeps the diagnostics and the exit path in
+   one place. *)
+let admit_cps ~(module_name: string) (funcs: CpsGen.function_def list): unit =
+  match Cps_audit.check ~module_name funcs with
+  | Ok _ -> ()
+  | Error msg -> raise (Lfi_rejected msg)
+
 (* avm-pkg (PLAN_avm_pkg.md): package-module totality gate + derivation
    JSON export. Both are opt-in per invocation — `--pkg-totality` and
    `--emit-derivations <path>` — so ordinary compilation is untouched. *)
@@ -348,6 +361,7 @@ let rec compile_mod (c: compiler) (source: module_source): compiler =
               (if Sys.getenv_opt "CPS_DEBUG" <> None then
                  Compiler_cps.debug_print_cps_functions funcs);
               if List.length funcs > 0 then begin
+                admit_cps ~module_name funcs;
                 let binary = CpsGen.serialize_functions ~module_name funcs in
                 (match !emit_cps_path with
                  | Some path ->
@@ -411,8 +425,23 @@ let rec compile_mod (c: compiler) (source: module_source): compiler =
                                  symbol table: an `rs_*` import needs the generated \
                                  adapter wrapper loaded first, a `uk_*`/`uz_*` call \
                                  needs the kernel registered in the bridge build, \
-                                 and `au_*` names are the bridge's own primitives."
+                                 `au_*` names are the bridge's own primitives, and \
+                                 an `__sandbox_*` intrinsic needs an arena installed \
+                                 before compilation (`set_sandbox_region` or \
+                                 `AVM_SANDBOX_BASE`+`AVM_SANDBOX_LIMIT`)."
                ]
+            | Lfi_rejected msg ->
+              (* A policy refusal is not a lowering failure: no C fallback,
+                 because the C backend is not subject to the CPS gate. *)
+              austral_raise GenericError [
+                ErrorText.Text "The CPS admission gate refused this module, so \
+                                it was not compiled: ";
+                ErrorText.Text msg;
+                ErrorText.Break;
+                ErrorText.Text "Nothing from this module may run until the \
+                                deployment admits the call, or the module stops \
+                                making it."
+              ]
             | exn ->
               Printf.eprintf "CPS JIT: Unhandled exception (%s) — falling back to C\n%!"
                 (Printexc.to_string exn);
@@ -504,6 +533,7 @@ let rec cps_jit_swap_modules (mods: module_source list): bool =
       all_funcs := !all_funcs @ funcs
     ) mods;
     if List.length !all_funcs > 0 then begin
+      admit_cps ~module_name:!swap_module_name !all_funcs;
       let binary = CpsGen.serialize_functions ~module_name:!swap_module_name !all_funcs in
       if Some binary = !last_swapped_binary then begin
         (* Identical function set: the JIT already holds these exact bytes
