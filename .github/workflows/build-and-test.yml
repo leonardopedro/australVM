@@ -616,9 +616,24 @@ jobs:
         with:
           rustflags: ""
 
+      # `always()` for the same reason as the digest step below: dnx-verify is a
+      # sibling checkout plus cargo, and the pair digests must be readable even
+      # when `make bridge` failed before this point.
       - name: Build dnx-verify
+        if: always()
         run: cargo build --release -p dnx-verify
         working-directory: ../dnx
+
+      # The pair digests come from dnx-verify's hashes of the pair *sources*, so
+      # they need neither `austral` nor the bridge. Run them as their own
+      # `always()` step so a failed bridge step cannot leave the job with no
+      # digest table at all: this writes `target/nix-pkg/digests.tsv` (the
+      # artifact below) and publishes the same rows to the job summary and as
+      # an annotation. The full run below recomputes the table but does not
+      # publish it a second time.
+      - name: Pair digests (independent of the bridge build)
+        if: always()
+        run: nix develop -c bash ./examples/nix-pkg/run.sh --digests-only
 
       - name: Build avm-pkg
         run: cargo build --release -p avm-cli
