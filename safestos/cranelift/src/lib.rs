@@ -27,6 +27,8 @@ pub mod distributed;
 pub mod ecma;
 pub mod federation;
 pub mod fingerprint;
+#[cfg(feature = "hardware-gate")]
+pub mod hardware_gate;
 pub mod isa;
 pub mod liquid_attest;
 pub mod module;

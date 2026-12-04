@@ -102,6 +102,42 @@ in-process via native `uk_*` symbols registered in the JIT.
   `dune: command not found` arriving after `make bridge` had already rebuilt
   cargo.
 
+- **UL4b hardware build gate (`hardware-gate`, on by default).** `Compiler.ml`
+  calls `gate_hardware_bounds` before it lowers a module, so a build that has no
+  certificate does not happen. `lib/HardwareBoundsGate.ml` walks the monomorphic
+  AST into a `PlacementPlan` (parameters, `let`s, destructured bindings and
+  temporaries are one word each with half-open live intervals, plus the pass's
+  own per-node arena — N10); `safestos/cranelift/src/hardware_gate.rs` hands it
+  to `prob_kernel::buildgate::gate_build`, which derives the
+  `E6002`/`E6003`/`E6009`/`E6010`/`E6029`/`E6033` obligations and consumes a
+  DIMACS/LRAT certificate. A refusal is `E6009`/`E6029`/`E6034` on stderr with no
+  source; `E6035` means the plan itself could not be read. `AUSTRAL_HW_MACHINE`
+  and `AUSTRAL_HW_HOST` select the profiles (a JSON path or the JSON text;
+  default is the kernel's shipped H100 + host SKUs) and `AUSTRAL_HW_CERT_DIR`
+  writes `<module>.cnf`/`<module>.lrat` (`AUSTRAL_HW_CERT_DIR`, default a
+  per-process directory under `$TMPDIR` — a shared `<module>.cnf` is a suite of
+  parallel compilers truncating each other's proof).
+  **Lanes and seams.** `AUSTRAL_HW_LANE` declares the lowering lane (`emit` by
+  default; also `standalone`, `sirk`, `pcnl`), and the walk reports the step
+  numbers of the loops it lowered as steps. The hops of that lane's path are
+  **not** restated in OCaml: `hardware_gate.rs` appends
+  `prob_kernel::buildgate::lane_seams`, which comes from
+  `logos::austral_codegen::hardware::seam_paths`, so this side and the kernel's
+  emitter cannot disagree. A lane with no step loop claims no seam; an unknown
+  lane is refused (`E6001`) rather than silently dropping the claim. Exercised
+  end to end: `AUSTRAL_HW_LANE=pcnl` refuses a module with a `for` loop on the
+  H100 with `E6029 … npu_sram` and exit 255, while `sirk` admits it with the
+  step loop's goals in the certificate.
+  **The certificate is re-checked in process.** After admission
+  `lib/LratBvCheck.ml` (an OCaml RUP checker with `prob_kernel::lrat`'s
+  semantics: positive hints only, deletions honoured, the proof must end in the
+  empty clause) reads the two files and re-derives the refutation; a pair that
+  does not re-check refuses the build `E6034` and the `HW GATE:` line carries
+  the checked counts. No external `lrat_check` is needed (the `unfer` example
+  stays as the independent cross-check). `tests/hardware_gate.rs` covers
+  admission, a capacity refusal, an unawaited seam, a bad plan, an unknown lane,
+  the lane seams in and out, a lane without a step loop, and the written pair.
+
 ## Scripts & gates
 
 Everything under `scripts/`; `python3` is not on `PATH` in a bare NixOS

@@ -33,6 +33,11 @@ toml = "0.8"
 # rather than adding a crate the build did not already compile.
 sha2 = "0.10"
 unfer_ffi = { path = "../../../unfer/unfer_ffi", optional = true }
+# UL4b: the hardware build gate. `unfer_ffi` already path-deps `prob_kernel`, so
+# naming it directly promotes a tree entry the default build compiles anyway;
+# `logos` is the Austral backend whose footprint walk the gate consumes.
+prob_kernel = { path = "../../../unfer/prob_kernel", optional = true }
+logos = { path = "../../../unfer/logos", optional = true }
 # PLAN_valen §4 Tier 1: the reference `extern rust` crate. Its rs_* symbols
 # are registered under the rs_ namespace (RS_FFI_SYMBOLS), gated by the
 # module manifest like uk_*. On by default, same as unfer-kernel: the tier's
@@ -65,9 +70,11 @@ unfer_protocol = { path = "../../../unfer/unfer_protocol" }
 # tidepool-repr = { git = "https://github.com/tidepool-heavy-industries/tidepool", rev = "ac0a95ddb07cbb996ba2b5bf1fd0772ca9315ef1", optional = true }
 
 [features]
-default = ["cedar", "unfer-kernel", "tier1-rs"]
+default = ["cedar", "unfer-kernel", "tier1-rs", "hardware-gate"]
 cedar = ["dep:cedar-policy"]
 unfer-kernel = ["dep:unfer_ffi"]
+# UL4b: refuse an Austral build whose module has no UL4b certificate.
+hardware-gate = ["dep:prob_kernel", "dep:logos"]
 # PLAN_valen §4 Tier 1: extern rust declarations (rs_* namespace).
 tier1-rs = ["dep:rsffi"]
 zenodo-store = ["dep:unfer_ffi", "unfer_ffi/zenodo"]
@@ -102,3 +109,7 @@ required-features = ["ecmascript"]
 [[test]]
 name = "tier1_extern_rust"
 required-features = ["tier1-rs"]
+
+[[test]]
+name = "hardware_gate"
+required-features = ["hardware-gate"]

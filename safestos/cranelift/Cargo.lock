@@ -224,6 +224,8 @@ dependencies = [
  "frunk",
  "hex",
  "libc",
+ "logos 0.1.0",
+ "prob_kernel",
  "rsffi",
  "rustls",
  "serde",

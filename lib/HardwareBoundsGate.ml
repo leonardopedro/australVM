@@ -1,0 +1,374 @@
+(* HardwareBoundsGate.ml — UL4b in the compiler.
+
+   An Austral module is emitted only when the placement plan the lowering
+   actually implies certifies against the declared SKU. The plan is built here,
+   from the monomorphic AST: the compiler is the only thing that knows what it
+   places. The gate itself (`prob_kernel::buildgate::gate_build`) is the Rust
+   pass behind `CamlCompiler_rust_bridge.hardware_gate`, and it returns a
+   DIMACS/LRAT certificate whose hash this module reports.
+
+   What is placed, and why every value is one word: the CPS lowering is
+   word-oriented (every value is an `i64` at this level, buffers are an address
+   plus a length), so a parameter, a `let`, a destructured binding and a
+   temporary are each one machine word. Live intervals are half-open
+   `[first, last)` in this walk's step numbering, so two sequential `let`s do not
+   overlap and an enclosing binding does. The pass's own arena is charged per
+   visited node (`ARENA_PER_NODE` in `logos`), which is what keeps the compiler
+   from being exempt from the hardware it targets (N10).
+
+   Stage seams: a lane is a claim about loops, so the walk reports the step
+   numbers of the loops it lowered as steps (`MFor`/`MWhile`) and the lane it was
+   declared in (`AUSTRAL_HW_LANE`, default `emit`). The hops of that lane's path
+   are *not* restated here — they come from `logos::austral_codegen::hardware`
+   through `prob_kernel::buildgate::lane_seams`, so this side and the kernel's
+   own emitter cannot disagree about what a SIRK/PCNL step crosses. A lane with
+   no step loop claims no seam, and `emit`/`standalone` claim none at all.
+
+   Certificate: after admission the DIMACS/LRAT pair is re-checked by
+   {!LratBvCheck} in this process. The hardware gate is the writer; a build does
+   not take its writer's word for the proof. *)
+
+open Id
+open Stages.Mtast
+open Identifier
+
+(* Bytes per lowered value: the CPS level is word-oriented. *)
+let word_bytes = 8
+
+(* Compiler working set charged per visited node; the same bound the in-kernel
+   footprint walk charges (`logos::austral_codegen::hardware::ARENA_PER_NODE`). *)
+let arena_per_node = 96
+
+type placement = {
+  p_name: string;
+  p_bytes: int;
+  p_first: int;
+  p_last: int;
+}
+
+type refusal = {
+  r_code: string;
+  r_what: string;
+}
+
+type verdict = {
+  v_module: string;
+  v_lane: string;
+  v_admitted: bool;
+  v_goals: int;
+  v_refusals: refusal list;
+  v_sha256: string option;
+  v_dimacs: string option;
+  v_lrat: string option;
+  (* Set only when the pair re-checked in-process; a module that places nothing
+     has no certificate and none to check. *)
+  v_lrat_checked: LratBvCheck.checked option;
+}
+
+type walk = {
+  mutable step: int;
+  mutable nodes: int;
+  mutable out: placement list; (* reversed *)
+  mutable loops: int list; (* step numbers of the loops, reversed *)
+  seen_temps: (string, unit) Hashtbl.t;
+}
+
+let new_walk () =
+  { step = 0; nodes = 0; out = []; loops = []; seen_temps = Hashtbl.create 16 }
+
+let bump (w: walk) : int =
+  w.step <- w.step + 1;
+  w.nodes <- w.nodes + 1;
+  w.step
+
+let place (w: walk) (name: string) ~(first: int) ~(last: int) : unit =
+  w.out <- { p_name = name; p_bytes = word_bytes; p_first = first; p_last = last } :: w.out
+
+let place_param (w: walk) (MValueParameter (name, _ty)) ~(last: int) : unit =
+  place w ("param " ^ ident_string name) ~first:1 ~last:(last + 1)
+
+let rec walk_stmt (w: walk) (s: mstmt) : int =
+  let start = bump w in
+  match s with
+  | MSkip -> start
+  | MLet (name, _ty, body) ->
+      let last = walk_stmt w body in
+      place w ("local " ^ ident_string name) ~first:start ~last:(last + 1);
+      last
+  | MDestructure (bindings, value, body) ->
+      let _ = walk_expr w value in
+      let last = walk_stmt w body in
+      List.iter
+        (fun (MonoBinding { name; ty = _; rename = _ }) ->
+          place w ("local " ^ ident_string name) ~first:start ~last:(last + 1))
+        bindings;
+      last
+  | MAssign (left, right) -> max (walk_expr w left) (walk_expr w right)
+  | MAssignVar (_, value) | MInitialAssign (_, value) -> walk_expr w value
+  | MIf (condition, then_branch, else_branch) ->
+      let _ = walk_expr w condition in
+      max (walk_stmt w then_branch) (walk_stmt w else_branch)
+  | MCase (scrutinee, whens, _) ->
+      let after = walk_expr w scrutinee in
+      List.fold_left
+        (fun acc (MTypedWhen (_, bindings, body)) ->
+          List.iter
+            (fun (MonoBinding { name; ty = _; rename = _ }) ->
+              place w ("case " ^ ident_string name) ~first:start ~last:(after + 1))
+            bindings;
+          max acc (walk_stmt w body))
+        after whens
+  | MWhile (condition, body) ->
+      let _ = walk_expr w condition in
+      (* A loop is the shape a lane stages a step through: its iteration is a
+         step across the lane's seam, so the walk reports where it begins. *)
+      w.loops <- start :: w.loops;
+      walk_stmt w body
+  | MFor (index, from_value, to_value, body) ->
+      let _ = walk_expr w from_value in
+      let _ = walk_expr w to_value in
+      w.loops <- start :: w.loops;
+      let last = walk_stmt w body in
+      place w ("for " ^ ident_string index) ~first:start ~last:(last + 1);
+      last
+  | MBorrow { original = _; rename; region = _; orig_type = _; ref_type = _; body; mode = _ } ->
+      let last = walk_stmt w body in
+      place w ("borrow " ^ ident_string rename) ~first:start ~last:(last + 1);
+      last
+  | MBlock (first, second) ->
+      let _ = walk_stmt w first in
+      walk_stmt w second
+  | MDiscarding value -> walk_expr w value
+  | MReturn value -> walk_expr w value
+  | MLetTmp (name, _ty, value) ->
+      let key = ident_string name in
+      if not (Hashtbl.mem w.seen_temps key) then begin
+        Hashtbl.add w.seen_temps key ();
+        place w ("temp " ^ key) ~first:start ~last:(start + 1)
+      end;
+      walk_expr w value
+  | MAssignTmp (_, value) -> walk_expr w value
+
+and walk_expr (w: walk) (e: mexpr) : int =
+  let start = bump w in
+  match e with
+  | MNilConstant | MBoolConstant _ | MIntConstant _ | MFloatConstant _
+  | MStringConstant _ | MConstVar _ | MParamVar _ | MLocalVar _ | MTemporary _
+  | MGenericFunVar _ | MConcreteFunVar _ | MSizeOf _ -> start
+  | MConcreteFuncall (_, _, args, _)
+  | MGenericFuncall (_, args, _)
+  | MConcreteMethodCall (_, _, args, _)
+  | MGenericMethodCall (_, _, args, _)
+  | MFptrCall (_, args, _)
+  | MEmbed (_, _, args) ->
+      List.fold_left (fun acc arg -> max acc (walk_expr w arg)) start args
+  | MCast (inner, _) | MNegation inner | MDeref inner | MTypecast (inner, _) ->
+      walk_expr w inner
+  | MComparison (_, left, right)
+  | MConjunction (left, right)
+  | MDisjunction (left, right)
+  | MArrayIndex (left, right, _)
+  | MSpanIndex (left, right, _) ->
+      max (walk_expr w left) (walk_expr w right)
+  | MIfExpression (condition, then_value, else_value) ->
+      let _ = walk_expr w condition in
+      max (walk_expr w then_value) (walk_expr w else_value)
+  | MRecordConstructor (_, fields) | MUnionConstructor (_, _, fields) ->
+      List.fold_left (fun acc (_, field) -> max acc (walk_expr w field)) start fields
+  | MSlotAccessor (inner, _, _) | MPointerSlotAccessor (inner, _, _) ->
+      walk_expr w inner
+
+let mono_label (MonoId n) = Printf.sprintf "mono#%d" n
+
+let json_of_placement (p: placement) : Yojson.Basic.t =
+  `Assoc
+    [ ("name", `String p.p_name);
+      ("lane", `String "emit");
+      ("space", `String "cpu_dram");
+      ("scope", `String "host");
+      ("bytes", `Int p.p_bytes);
+      ("first", `Int p.p_first);
+      ("last", `Int p.p_last) ]
+
+(* The placement plan the Rust pass reads: the placements this walk found, the
+   lane the build declared, and the step numbers of its loops. `seams` is empty
+   on purpose — the plan claims *which* loops are steps, the lane's hops are
+   derived from `logos` by the bridge, so a path is never written twice.
+   Empty `registers` is a claim of "no array stays resident", true of this
+   lowering, which stages values through the CPS calling convention. *)
+let plan_json ?(lane = "emit") (MonoModule (module_name, decls) : mono_module) : string =
+  let w = new_walk () in
+  List.iter
+    (fun decl ->
+      match decl with
+      | MFunction (_, _name, params, _rt, body) ->
+          let last = walk_stmt w body in
+          List.iter (fun param -> place_param w param ~last) params
+      | MFunctionMonomorph (id, params, _rt, body) ->
+          let last = walk_stmt w body in
+          let name = mono_label id in
+          List.iter
+            (fun (MValueParameter (param, _)) ->
+              place w ("param " ^ ident_string param ^ "@" ^ name) ~first:1 ~last:(last + 1))
+            params
+      | MMethodMonomorph (id, params, _rt, body) ->
+          let last = walk_stmt w body in
+          let name = mono_label id in
+          List.iter
+            (fun (MValueParameter (param, _)) ->
+              place w ("param " ^ ident_string param ^ "@" ^ name) ~first:1 ~last:(last + 1))
+            params
+      | MConstant (_, name, _ty, value) ->
+          let _ = walk_expr w value in
+          let last = w.step in
+          place w ("constant " ^ ident_string name) ~first:1 ~last:(last + 1)
+      | MRecord _ | MRecordMonomorph _ | MUnion _ | MUnionMonomorph _
+      | MForeignFunction _ | MConcreteInstance _ -> ())
+    decls;
+  let placements = List.rev_map json_of_placement w.out in
+  let step_loops = List.rev_map (fun step -> `Int step) w.loops in
+  Yojson.Basic.to_string
+    (`Assoc
+      [ ("module", `String (mod_name_string module_name));
+        ("lane", `String lane);
+        ("step_loops", `List step_loops);
+        ("placements", `List placements);
+        ("seams", `List []);
+        ("registers", `List []);
+        ("arena_bytes", `Int (w.nodes * arena_per_node)) ])
+
+let string_member key (json: Yojson.Basic.t) : string option =
+  match json with
+  | `Assoc fields -> (
+      match List.assoc_opt key fields with Some (`String s) -> Some s | _ -> None)
+  | _ -> None
+
+let int_member key (json: Yojson.Basic.t) : int =
+  match json with
+  | `Assoc fields -> (
+      match List.assoc_opt key fields with Some (`Int n) -> n | _ -> 0)
+  | _ -> 0
+
+let bool_member key (json: Yojson.Basic.t) : bool =
+  match json with
+  | `Assoc fields -> (
+      match List.assoc_opt key fields with Some (`Bool b) -> b | _ -> false)
+  | _ -> false
+
+let refusals_of (json: Yojson.Basic.t) : refusal list =
+  match json with
+  | `Assoc fields -> (
+      match List.assoc_opt "refusals" fields with
+      | Some (`List items) ->
+          List.map
+            (fun item ->
+              { r_code = Option.value ~default:"E6034" (string_member "code" item);
+                r_what = Option.value ~default:"(no detail)" (string_member "what" item) })
+            items
+      | _ -> [])
+  | _ -> []
+
+let verdict_of_json (json: Yojson.Basic.t) : verdict =
+  let certificate =
+    match json with
+    | `Assoc fields -> ( match List.assoc_opt "certificate" fields with Some c -> Some c | None -> None)
+    | _ -> None
+  in
+  { v_module = Option.value ~default:"Module" (string_member "module" json);
+    v_lane = Option.value ~default:"emit" (string_member "lane" json);
+    v_admitted = bool_member "admitted" json;
+    v_goals = int_member "goals" json;
+    v_refusals = refusals_of json;
+    v_sha256 = Option.bind certificate (string_member "sha256");
+    v_dimacs = Option.bind certificate (string_member "dimacs");
+    v_lrat = Option.bind certificate (string_member "lrat");
+    v_lrat_checked = None }
+
+(** The lane this build declares. `emit` is the Austral backend itself and
+    crosses no seam; a SIRK/PCNL build says so here, and a name that is not a
+    lane refuses the build rather than silently dropping the seam claim (which
+    would admit a module whose path was never checked). *)
+let lanes = [ "emit"; "standalone"; "sirk"; "pcnl" ]
+
+let declared_lane () : string =
+  match Sys.getenv_opt "AUSTRAL_HW_LANE" with
+  | None -> "emit"
+  | Some value ->
+      let value = String.lowercase_ascii (String.trim value) in
+      if value = "" then "emit" else value
+
+(** Where the DIMACS/LRAT pair is written. The certificate is a build artifact,
+    so it is always written: a proof that only ever existed in the writer's
+    memory is not one this process could check. `AUSTRAL_HW_CERT_DIR` overrides
+    the default, which is a temporary directory *per process*: the suite runs
+    several compilers at once, and a shared `<module>.cnf` would have one
+    process reading the file another is truncating. *)
+let certificate_dir () : string =
+  match Sys.getenv_opt "AUSTRAL_HW_CERT_DIR" with
+  | Some dir when String.trim dir <> "" -> dir
+  | _ ->
+      Filename.concat (Filename.get_temp_dir_name ())
+        (Printf.sprintf "austral-hw-certs-%d" (Unix.getpid ()))
+
+(** Re-check the pair this process just wrote. An admitted build whose proof
+    does not re-check is refused: the certificate is the admission, so a
+    certificate that does not hold leaves nothing to admit. *)
+let verify_certificate (verdict: verdict) : verdict =
+  match verdict.v_dimacs, verdict.v_lrat with
+  | Some dimacs, Some lrat -> (
+      match LratBvCheck.verify_files ~dimacs ~lrat with
+      | Ok checked -> { verdict with v_lrat_checked = Some checked }
+      | Error why ->
+          { verdict with
+            v_admitted = false;
+            v_refusals =
+              verdict.v_refusals
+              @ [ { r_code = "E6034";
+                    r_what =
+                      Printf.sprintf "%s: the certificate does not re-check: %s"
+                        verdict.v_module why } ] })
+  | _ -> verdict
+
+(** Gate a monomorphic module. `None` means the bridge did not answer — which is
+    a refusal, not a pass: the caller has no certificate to link. `outdir`
+    receives `<module>.cnf` and `<module>.lrat`. *)
+let gate ?(outdir = "") (mono: mono_module) : verdict option =
+  let lane = declared_lane () in
+  if not (List.mem lane lanes) then
+    let module_name = match mono with MonoModule (name, _) -> mod_name_string name in
+    Some
+      { v_module = module_name;
+        v_lane = lane;
+        v_admitted = false;
+        v_goals = 0;
+        v_refusals =
+          [ { r_code = "E6001";
+              r_what =
+                Printf.sprintf
+                  "`%s` is not a lowering lane; AUSTRAL_HW_LANE declares `emit` \
+                   (the default), `standalone`, `sirk` or `pcnl`" lane } ];
+        v_sha256 = None;
+        v_dimacs = None;
+        v_lrat = None;
+        v_lrat_checked = None }
+  else
+    let outdir = if outdir = "" then certificate_dir () else outdir in
+    match CamlCompiler_rust_bridge.hardware_gate (plan_json ~lane mono) outdir with
+    | None -> None
+    | Some json -> (
+        try
+          Some
+            (verify_certificate (verdict_of_json (Yojson.Basic.from_string json)))
+        with _ -> None)
+
+(** The refusal text a compiler can print: the codes and what each one refused. *)
+let describe (verdict: verdict) : string =
+  let buffer = Buffer.create 128 in
+  Buffer.add_string buffer
+    (Printf.sprintf "the hardware build gate refused module %s (%d goal(s) derived):"
+       verdict.v_module verdict.v_goals);
+  List.iter
+    (fun refusal ->
+      Buffer.add_string buffer (Printf.sprintf "\n  %s %s" refusal.r_code refusal.r_what))
+    verdict.v_refusals;
+  Buffer.contents buffer

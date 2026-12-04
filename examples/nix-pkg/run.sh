@@ -25,6 +25,18 @@
 #
 #   examples/nix-pkg/run.sh
 #
+# `--digests-only` stops after the pair-digest table, which is computed from the
+# pair *sources* by dnx-verify and needs neither `austral` nor the bridge. That
+# is the mode CI runs before the bridge build, so a failed `make bridge` still
+# leaves the table in the job summary and the annotation (`target/nix-pkg/
+# digests.tsv` is what the artifact upload then picks up).
+DIGESTS_ONLY=0
+case ${1:-} in
+  --digests-only) DIGESTS_ONLY=1 ;;
+  "") ;;
+  *) echo "usage: run.sh [--digests-only]" >&2; exit 64 ;;
+esac
+
 set -euo pipefail
 
 DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -47,17 +59,24 @@ DNX_ROOT=${DNX_ROOT:-$(cd "$ROOT/.." && pwd)/dnx}
 DNX_VERIFY=${DNX_VERIFY:-$(pick dnx-verify \
   "$DNX_ROOT/target/release/dnx-verify" \
   "$DNX_ROOT/target/debug/dnx-verify")}
-AVM_PKG=${AVM_PKG:-$(pick avm-pkg \
-  "$ROOT/safestos/pkg/target/release/avm-pkg" \
-  "$ROOT/safestos/pkg/target/debug/avm-pkg")}
-AVM_AUSTRAL=${AVM_AUSTRAL:-$(pick austral "$ROOT/austral")}
-AVM_CPS2CELL=${AVM_CPS2CELL:-$(pick cps2cell \
-  "$ROOT/safestos/cranelift/target/release/cps2cell" \
-  "$ROOT/safestos/cranelift/target/debug/cps2cell")}
+# The three package/execute tools are resolved only in full mode: in
+# `--digests-only` mode their absence (a bridge that did not build) is the
+# normal case, not a reason to stop before the table.
+if [ "$DIGESTS_ONLY" = 0 ]; then
+  AVM_PKG=${AVM_PKG:-$(pick avm-pkg \
+    "$ROOT/safestos/pkg/target/release/avm-pkg" \
+    "$ROOT/safestos/pkg/target/debug/avm-pkg")}
+  AVM_AUSTRAL=${AVM_AUSTRAL:-$(pick austral "$ROOT/austral")}
+  AVM_CPS2CELL=${AVM_CPS2CELL:-$(pick cps2cell \
+    "$ROOT/safestos/cranelift/target/release/cps2cell" \
+    "$ROOT/safestos/cranelift/target/debug/cps2cell")}
 
-for tool in "$DNX_VERIFY" "$AVM_PKG" "$AVM_AUSTRAL" "$AVM_CPS2CELL"; do
-  [ -x "$tool" ] || { echo "run.sh: not executable: $tool" >&2; exit 1; }
-done
+  for tool in "$DNX_VERIFY" "$AVM_PKG" "$AVM_AUSTRAL" "$AVM_CPS2CELL"; do
+    [ -x "$tool" ] || { echo "run.sh: not executable: $tool" >&2; exit 1; }
+  done
+else
+  [ -x "$DNX_VERIFY" ] || { echo "run.sh: not executable: $DNX_VERIFY" >&2; exit 1; }
+fi
 
 WORK=${AVM_NIXPKG_WORK:-$ROOT/target/nix-pkg}
 STORE=${AVM_NIXPKG_STORE:-$WORK/store}
@@ -65,9 +84,9 @@ SEED=${AVM_NIXPKG_SIGN_SEED:-111111111111111111111111111111111111111111111111111
 POLICY=$ROOT/safestos/pkg/policies/allow.cedar
 
 export LD_LIBRARY_PATH=$ROOT/safestos/cranelift/target/release${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
-export AVM_AUSTRAL AVM_CPS2CELL
+export AVM_AUSTRAL=${AVM_AUSTRAL:-} AVM_CPS2CELL=${AVM_CPS2CELL:-}
 
-mkdir -p "$WORK/cells" "$WORK/hydrated" "$WORK/negative"
+[ "$DIGESTS_ONLY" = 1 ] || mkdir -p "$WORK/cells" "$WORK/hydrated" "$WORK/negative"
 
 # Packages, in build order. Keep in step with pairs.json (which also carries
 # `precedence`, the declared mismatch that is never packaged).
@@ -113,6 +132,13 @@ digest() { # name, side; print the digest, or `error` when it cannot compare
   printf '%s' "${d:-error}"
 }
 DIGESTS=${AVM_NIXPKG_DIGESTS:-$WORK/digests.tsv}
+mkdir -p "$(dirname "$DIGESTS")"
+# CI runs the digests as their own step before the bridge build, and then the
+# full run below recomputes the same table. Publish only the first copy: a
+# table already on disk is this job's digests step, already in the summary and
+# the annotations, and a second identical block would only read as two runs.
+had_table=0
+[ -s "$DIGESTS" ] && had_table=1
 printf 'pair\tnix\taustral\tequal\n' > "$DIGESTS"
 for name in "${names[@]}" precedence; do
   nix_digest=$(digest "$name" nix)
@@ -127,7 +153,7 @@ echo "  digest table: $DIGESTS"
 # The artifact and the log are both gated in CI (a download, or admin rights for
 # a failed run's log), so put the table where a reader already lands. Same rows
 # as the TSV, read back from it — not a second computation that could disagree.
-if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+if [ "$had_table" = 0 ] && [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
   {
     echo '## nix-pkg pair digests'
     echo
@@ -143,10 +169,15 @@ fi
 # anonymously (`check-runs/<id>/annotations`). Same rows, read back from the
 # TSV again, one `pair=nix|austral|equal` per line (`%0A` is the annotation
 # newline escape; a literal newline would end the workflow command).
-if [ -n "${GITHUB_ACTIONS:-}" ]; then
+if [ "$had_table" = 0 ] && [ -n "${GITHUB_ACTIONS:-}" ]; then
   rows=$(tail -n +2 "$DIGESTS" |
     awk -F'\t' '{printf "%s%s=%s|%s|%s", (NR>1?"%0A":""), $1, $2, $3, $4}')
   echo "::notice title=nix-pkg pair digests ($(( $(wc -l < "$DIGESTS") - 1 )) rows)::$rows"
+fi
+
+if [ "$DIGESTS_ONLY" = 1 ]; then
+  echo "run.sh: --digests-only, stopping after the table"
+  exit 0
 fi
 
 echo "== equivalence (dnx-verify, shared kernel UNF serializer)"
