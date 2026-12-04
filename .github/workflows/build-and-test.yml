@@ -568,9 +568,27 @@ jobs:
           # step pass, and the pair verdicts would be attributed to the wrong
           # dnx-verify/unfer. Assert both and name them in the log, so the
           # run that produced a measurement records what it measured.
-          test "$(git -C ../unfer rev-parse HEAD)" = 26c292c2208a15ad5d2976063251984d97f7564d
-          test "$(git -C ../dnx rev-parse HEAD)" = "$dnx_pin"
-          echo "provenance: unfer $(git -C ../unfer rev-parse HEAD) dnx $(git -C ../dnx rev-parse HEAD) dnx_pin=$dnx_pin"
+          unfer_head=$(git -C ../unfer rev-parse HEAD)
+          dnx_head=$(git -C ../dnx rev-parse HEAD)
+          test "$unfer_head" = 26c292c2208a15ad5d2976063251984d97f7564d
+          test "$dnx_head" = "$dnx_pin"
+          echo "provenance: unfer $unfer_head dnx $dnx_head dnx_pin=$dnx_pin"
+
+          # The same line in the job summary: every digest row below is
+          # attributable to these two commits, and the summary is readable
+          # without the log (which a failed run needs admin rights for). Read
+          # back from the asserted checkouts, so the two cannot disagree.
+          if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+            {
+              echo '## nix-pkg provenance'
+              echo
+              echo '| input | commit |'
+              echo '| --- | --- |'
+              echo "| unfer | `$unfer_head` |"
+              echo "| dnx | `$dnx_head` |"
+              echo "| dnx_pin | `$dnx_pin` |"
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
 
       - name: install nix
         uses: nixbuild/nix-quick-install-action@5bb6a3b3abe66fd09bbf250dce8ada94f856a703  # nixbuild/nix-quick-install-action@v30
