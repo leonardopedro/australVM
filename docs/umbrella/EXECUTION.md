@@ -3272,7 +3272,14 @@ Measured 2026-12-04: `cargo check --offline --locked --manifest-path
 umbrella/Cargo.toml --bins --lib` → exit 0; `cargo test --offline --locked
 --manifest-path umbrella/Cargo.toml --lib doctor::` → **5 passed**; the CLI test
 → **1 passed**; `cargo check --offline --locked --manifest-path fuzz/Cargo.toml
---bins` → exit **0** (the new `Doctor` arm compiles in the fuzz target). The lib count is now **168** under both the default and
+--bins` → exit **0** (the new `Doctor` arm compiles in the fuzz target).
+`umbrella/tests/doctor.rs` spawns the built binary on a scratch layout for four
+end-to-end properties — a complete layout exits 0 with the four checks in order,
+a missing front-end exits 1 and names the path, the human report goes to stderr
+with `MISSING`, and `doctor.aum` is still a module path — so the grammar and the
+exit status are measured through the shipped command, not only through
+`diagnose`; `cargo test --test doctor` → **4 passed** (these do not move
+`ASAN_UMBRELLA_LIB`, which counts the library's tests). The lib count is now **168** under both the default and
 `--no-default-features` (`cargo test --no-default-features --lib -- --list` →
 `168 tests, 0 benchmarks`), so the nightly lane's `ASAN_UMBRELLA_LIB` pin moved
 from 162 to 168 in the same change, and the case was re-measured through the
