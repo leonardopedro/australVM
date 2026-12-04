@@ -21,7 +21,14 @@ on:
   # A change to the lane, the targets or the parsers they fuzz should be
   # checked where it lands. The weekly run is what watches for drift in the
   # toolchain and the parsers between such changes.
+  #
+  # `master` only, like `.github/workflows/build-and-test.yml`: a same-repo PR
+  # commit fires `push` *and* `pull_request`, so without this filter one commit
+  # run the lane twice (~20 minutes, the nightly-lane 5m16s plus the fuzz job's
+  # ~15 minutes). `pull_request` below is what checks a PR branch.
   push:
+    branches:
+      - master
     paths:
       - ".github/workflows/umbrella-weekly.yml"
       - "scripts/test-umbrella"
@@ -67,6 +74,22 @@ on:
       - "umbrella/src/policy.rs"
       - "!fuzz/*.md"
       - "!fuzz/**/*.md"
+
+# The same trade as `.github/workflows/build-and-test.yml` and
+# `.github/workflows/pkg-chain.yml`: one run per tree, and a PR's newest commit
+# is the verdict that matters, so a superseded PR run is cancelled (a
+# `cancelled` job carries no verdict). `master` is never cancelled: a push
+# queues behind the in-flight run instead, so the weekly evidence window still
+# completes.
+#
+# The event name is in the group, unlike those two, because GitHub cancels a
+# *pending* run whenever a new one joins its group — `cancel-in-progress` only
+# decides about a run already in flight. Sharing a group with `push` would let a
+# push drop the scheduled run while it waits for a runner, which is the weekly
+# evidence; separate groups leave the one run that must complete alone.
+concurrency:
+  group: umbrella-weekly-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read

@@ -2880,6 +2880,30 @@ AddressSanitizer lane`
 The trade is explicit: a defect needing more than 60 s of exploration is now
 reachable only from a longer local run.
 
+Two more costs in the lane were left uncut by both of those changes. The
+`push` trigger had no `branches:` filter, and GitHub fires `push` *and*
+`pull_request` for a commit on a same-repo PR branch, so one such commit ran
+the whole lane twice — the measured cost of one lane run is 5m16s
+(`nightly-lane`) plus 14m45s (`fuzz`), so ~20 minutes. `push` now names
+`master`, the filter `build-and-test.yml` and `pkg-chain.yml` already use,
+and the `pull_request` block below is what checks a PR branch. A superseded
+PR run was not cancelled either: `concurrency` now cancels it
+(`cancel-in-progress` for `pull_request` only, as in both of those
+workflows), so the newest commit's verdict is the one that runs. The event
+name is in the group because GitHub cancels a *pending* run whenever a new
+one joins its group (`cancel-in-progress` is about a run already in flight);
+sharing with `push` could let a push drop the scheduled run while it waits
+for a runner, and that run is the weekly evidence.
+
+Costs deliberately left: `nightly-lane` and `fuzz` each install nightly
+(~15 s), `cargo-fuzz` compiles from source once per run, and the two jobs
+share one path set, so a `fuzz/**`-only change still runs the 5m16s
+`nightly-lane` and a `scripts/test-umbrella` change still runs the ~15m
+`fuzz` job (separating those needs a changed-files action or two
+workflows). Their `timeout-minutes` (90 and 60 against 5m16 and 14m45
+measured) are failure bounds, so lowering them would cap a hang, not the
+typical cost.
+
 The workflow has 30 runs so far and **all of them are `push` runs, including
 the parse failure above; no `schedule` event has fired yet** (`?event=schedule`
 → `total_count` 0, re-checked 2026-12-04 01:10 UTC). The Monday 2026-12-07
