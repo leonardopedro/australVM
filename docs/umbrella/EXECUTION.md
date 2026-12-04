@@ -3203,7 +3203,7 @@ a bumped path dependency's version is refused as drift (exit 1, the lock
 named), and a crates.io name the offline index lacks is a gap (exit 3).
 Measured 2026-12-04: `bash scripts/check-lockfiles` → both `[pass]`, exit 0;
 `--selftest` → `selftest 3/3`, exit 0; the census rows are classed `control`
-(`346 check statements, 202 distinct, 51 with neither, control 42, copy 0`).
+(`347 check statements, 202 distinct, 51 with neither, control 42, copy 0`).
 
 Limits: the `build` lane (30 cases, ~57 min) and the `fuzz` job's 2.1 GB build
 were not run here; what is measured is the resolve for both locks, the umbrella
