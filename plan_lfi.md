@@ -1,14 +1,24 @@
 # LFI Execution Plan — AustralVM + unfer + termux-app
 
-**Status:** adapted from the original architecture sketch on 2026-12-02.
+**Status:** adapted from the original architecture sketch on 2026-12-02, and
+from the dual-mode-IPC / reactive-UI / scaling sketch on 2026-12-04 (§L9–L11).
 **Executed:** L1 (the verified CPS admission gate), L2 (fuel metering, the
-manifest budget, and the shared tail-call budget), and L3 (checked
-`__sandbox_load`/`__sandbox_store`, `select_spectre_guard`, front-end emission).
-**Next executable stage:** L7's worker half (sealed arena descriptor, W^X,
-speculation control, watchdog). L5's ABI decision is answered and its entry path
-is wired (`enter_jit_in` installs the arena base in x21, the sandbox clamp reads
-it), L6 gives each module its own region, and L7's guards half is in: every
-arena is mapped `guard | arena | guard` with `PROT_NONE` edges.
+manifest budget, and the shared tail-call budget), L3 (checked
+`__sandbox_load`/`__sandbox_store`, `select_spectre_guard`, front-end emission),
+L7's three halves, the last of which is the exec'd worker, and L9's two
+halves: the host-granted tier (`[limits] ipc`, `LFI-7102`) and the pointer-free
+transport behind it (`src/ipc.rs`: the ring, the port slot table and the wire
+format).
+**Next executable stage:** a device run of the L7 worker (an end-to-end
+`exec` through the sealed arena on hardware), and the Austral-side bindings
+that hand a module its ring (`Address[Nat8]` + role, linear) — the transport
+they would call is in place and measured; L5's ABI decision is answered and its entry path
+is wired (`enter_jit_in` installs the arena base in x21, the sandbox clamp
+reads it), L6 gives each module its own region, and L7 now has: every arena
+mapped `guard | arena | guard` with `PROT_NONE` edges; `[limits] isolate =
+"process"` running each entry in an `exec`'d worker that inherits no host
+address space, mapping only that module's sealed arena; and the termux worker
+with the sealed descriptor, W^X, speculation control, affinity and watchdog.
 **Repositories in scope:** `australVM` (this tree), `../unfer` (probability
 kernel + grants), `../termux-app` (Android host shell).
 
@@ -413,15 +423,13 @@ Done:
 - Fuel and the manifest decision are unchanged: `auth.rs` stays the principal
   for `uk_*`/`uz_*`/`rs_*`, and the LFI gate cannot grant what it denies.
 Remaining:
-- What per-module regions plus guards still do not give: address-space
-  isolation. Each arena is mapped `guard | arena | guard` created `PROT_NONE`
-  and opened with `PROT_READ|PROT_WRITE` only in the middle
-  (`cps::install_arena`, `cps::arena_guards`), so a store one byte outside the
-  region faults and the region's own bounds are unreadable — but the regions
-  themselves share one address space and one page table, so a module that
-  *computed* a neighbour's arena base and stayed inside its own clamp would
-  still reach it. A separate address space is L7's isolated process; the guards
-  are the in-process part of that boundary, not a substitute for it.
+- Address-space isolation is L7's `[limits] isolate = "process"` (see §L7), not
+  something per-module regions can give alone: the guards make a region's own
+  edges unreadable, but every arena normally shares one page table, so a module
+  that *computed* a neighbour's base and stayed inside its own clamp would
+  reach it. With `isolate = "process"` the entry runs in a forked address space
+  whose other arena spans are unmapped; a module compiled without it keeps the
+  in-process behaviour and its neighbours' mappings.
 - `tests/arena.rs` measures both halves: `the_arena_is_flanked_by_prot_none_guards`
   reads the pages' flags back from `/proc/self/maps` (`---p` outside, `rw-p`
   inside, and the last arena byte still usable), and
@@ -454,10 +462,87 @@ unreadable page. `cps::arena_guards` names the two pages, and
 child process; `scripts/verify-invariants` pins both. This closes the L6 hole
 "a computed neighbour address is still readable *within the region's edges*"
 for overruns, not for a module that stays inside its own clamp.
-Remaining: the worker half — sealed FD handoff, the W^X transition for any
-loaded text, `PR_SET_SPECULATION_CTRL`, affinity, the watchdog, and the
-`../termux-app` service/test wiring. `../termux-app/openshell-android/` is an
-untracked work-in-progress tree, so nothing here was written into it.
+
+Done (address-space half, in this tree — first implementation, now the fallback;
+see the exec'd-worker paragraph below for what a hosted module gets): `[limits]
+isolate = "process"` makes the entry run in a forked child with its own page
+table (`src/isolation.rs`). The arena is installed `MAP_SHARED|MAP_ANONYMOUS`
+(`cps::install_shared_arena`), so the module's heap writes are still visible to
+the host; the parent collects every *other* arena's guard-inclusive span before
+`fork` and the child `munmap`s them, so a running module cannot reach a
+neighbour even by computing its base. The bump pointer starts where the
+module's last call left it and the child reports the value it reached, which
+the parent publishes (`cps::set_arena_used`), so allocation state survives the
+boundary. A fault or a `std::process::abort` in the module kills the child, not
+the host, and comes back as `LFI-7002`/`LFI-7003` with the child's signal or
+exit status; a wall-clock budget (`DEFAULT_ISOLATION_BUDGET`, 30 s) SIGKILLs an
+entry that outlives it. `tests/isolation.rs` proves the four properties — a
+child write lands in the shared arena, a faulting entry is reported and the
+host survives, a sleeping entry is killed at its budget, and a neighbour arena
+is unmapped in the child while the host's copy stays intact — and
+`tests/module_tests.rs` loads and calls a module with `isolate = "process"`.
+`scripts/verify-invariants` pins both. The child takes no lock after `fork`
+(`cps::enter_child_no_locks`), because another thread may have held any lock at
+that moment.
+
+Done (worker half, in `../termux-app/openshell-android/src/sandbox.rs`): the
+daemon creates the arena as a sealed `memfd_create` descriptor
+(`F_SEAL_SHRINK|F_SEAL_GROW|F_SEAL_SEAL`, no write seal so the shared mapping
+stays possible); `sandbox.enter` re-reads the seals and file size rather than
+trusting the frame, refuses an unsealed or mismatched descriptor, maps it
+`guard | arena | guard` with `sysconf(_SC_PAGESIZE)` page sizes, and reports the
+base, guards, seals, speculation verdicts and pinned CPU. `sandbox.harden`
+applies `PR_SET_SPECULATION_CTRL` for store bypass and indirect branch
+(`DISABLE_NOEXEC`, then `DISABLE`, reported as `unsupported`/`refused` when the
+kernel will not) and pins the worker to the lowest allowed CPU. `WxImage` is
+written `PROT_READ|PROT_WRITE` and transitioned to `PROT_READ|PROT_EXEC`, never
+both. Every `exec` arms a watchdog thread (`budget_ms`, default 30 s) that
+writes `LFI-7001` to the daemon and SIGKILLs the process on overrun; an `exec`
+whose watchdog cannot be armed is refused instead of run unbounded.
+`tests/sandbox.rs` covers the seals, the guards (`/proc/self/maps` plus a
+SIGSEGV child on each side), the W^X flags, the hardening report and the SIGKILL
+child; `tests/worker.rs` drives `sandbox.enter` over the real socket with an
+`SCM_RIGHTS` descriptor, and `scripts/test-openshell-lfi.sh` runs both.
+
+Wired end to end on the host side: `policy.arena_bytes` (default 8 MiB) is
+what the daemon seals, the host-only `sandbox.enter` request creates the sealed
+arena, sends it with `SCM_RIGHTS`, and answers with the worker's reply
+(`src/daemon.rs`); the worker's reply is routed to the waiting host request the
+same way `exec` frames are. `tests/daemon.rs` drives a real worker-shaped peer:
+it receives the descriptor, the worker-side constructor accepts the seals and
+size, and the host gets the base/bytes back.
+
+On device the host side is wired too: `OpenShellDaemonService` reacts to
+`sandbox.ready` by calling `sandbox.enter` on a host connection and logging the
+arena layout, and stops the session if the call fails rather than letting it run
+without an arena.
+
+Done (exec'd worker half, in this tree): `[limits] isolate = "process"` no
+longer forks. `isolation::call_exec` spawns `cps_worker`
+(`src/bin/cps_worker.rs`) and passes everything by descriptor — the CPS bytes on
+fd 3, the arena memfd on fd 4, the result pipe on fd 5 — so the worker inherits
+nothing of the host image: no heap, no JIT, no other module's mapping. The
+worker maps the arena at the parent's address, compiles the module's CPS for
+itself (`module::run_guest_in_arena`), runs the entry and returns
+`(result, used)`, which the parent publishes with `cps::set_arena_used`. Two
+properties make the handoff possible and are pinned by tests: a shared arena is
+backed by a memfd (`cps::arena_shared_fd`) instead of `MAP_ANONYMOUS`, and it
+is reserved in a fixed low region (`SHARED_ARENA_BASE`, 256 MiB slots) rather
+than wherever `mmap(NULL)` lands — a fresh process needs the *same* address,
+because the clamp's base is baked into the CLIF and guest pointers name
+absolute addresses. A worker that cannot map it refuses (`LFI-7004`); a missing
+worker refuses (`LFI-7003`); the budget still SIGKILLs (`LFI-7002`).
+`tests/isolation.rs` covers the fresh-image run (a value written to the arena
+before the call is still there afterwards) and the missing-worker refusal;
+`tests/module_tests.rs` now exercises the exec path through a real manifest.
+The fork path (`isolation::call`) remains as the lower-level primitive its own
+tests use and as the fallback when an arena cannot be placed at a fixed
+address; it is no longer what a hosted module gets.
+
+Remaining: an end-to-end run on a device (`scripts/test-openshell-lfi.sh` is
+host-only), and staging `cps_worker` beside the root `austral` binary wherever a
+hosted module uses `isolate = "process"` (`worker_path` already looks in
+`safestos/cranelift/target/release/`).
 
 ### L8 — End-to-end acceptance
 A module that (a) computes a real workload, (b) attempts a forbidden symbol
@@ -465,6 +550,179 @@ and is refused at L1, (c) overruns fuel and is killed at L2/L6, (d) attempts an
 out-of-bounds access and stays in its arena at L3, (e) runs as an isolated
 worker with a sealed arena at L7. Each failure mode gets its diagnostic code in
 the transcript.
+
+---
+
+---
+
+## 2b. Extension: dual-mode IPC, UI boundary and scaling tiers
+
+A second sketch (2026-12-04) proposed a HaikuOS-shaped message layer, a
+unified GPU text pipeline and Bevy-scale tiers. Its *shape* is worth adopting;
+several of its premises are not true of these trees, and this section keeps the
+first and corrects the second. L9's tier and transport are implemented and
+tested; L10 is a boundary specification and L11 is a policy with no evidence to
+measure on a host in this tree, and both say so where they sit.
+
+| Sketch premise | What these trees have | Adapted decision |
+| --- | --- | --- |
+| Trusted vs untrusted by **signing key** (`KEY_TRUSTED`/`KEY_UNTRUSTED`) | `src/auth.rs` grants (`ManifestAuthEngine`, UK-4001) per module manifest; no signing system in `australVM`, `../unfer` or `../termux-app` | The tier is a **manifest cell the host enforces** (`[limits] ipc`), not a proof carried by a signature. A signature would be a new key system; it is open decision 6, not assumed here. |
+| 32-bit LFI window `[x21, x21 + 4 GiB)` | The clamp is 64-bit: `cps::Arena { base, len }`, and `x21` holds a 64-bit base in `enter_jit_in` | Keep 64-bit. A 32-bit window would widen every lowered offset and is not assumed. |
+| `lfi-verify` as the verifier | This tree's equivalents are the L1 CPS gate (`lib/Cps_audit.ml`, `Cps_gate`), `cranelift_codegen::verify_function`, and the ISA census | No new verifier name; the ring's index checks are `select_spectre_guard` obligations (L3), stated where they are enforced. |
+| `gpui-mobile`, `ratex`, `Slint`, `Bevy` | None of the three repos contains them | L10 specifies the **boundary only** (a module describes, the host draws); the renderer choice belongs to the Android host and is out of scope here. L11's “tiers” are a policy over which modules are resident and how they are scheduled, not an engine import. |
+| `ASharedMemory` | L7's sealed `memfd` arena (`cps::arena_shared_fd`, `../termux-app/.../src/sandbox.rs`) | The ring is placed **inside the module's own arena memfd**, so it needs no second mechanism and no second descriptor. |
+
+### L9 — Two IPC modes: the fast ring and the mediated port
+
+The two modes are kept, because they answer different threats: a first-party
+module that owns the machine's CPU budget can be trusted with a shared ring; a
+community mod cannot. What changes is where the decision lives.
+
+```toml
+[limits]
+ipc = "port"     # default: every message is copied and mediated by the host
+# ipc = "ring"   # opt-in: zero-copy ring in this module's sealed arena
+```
+
+**Mode A — ring (`ipc = "ring"`).** The module's arena already is a sealed
+memfd shared with the host (L7), so the ring is a reservation inside it: one
+control page (`head`, `tail`, slot count, a generation counter) followed by
+fixed-size slots. The module's capability is an Austral linear value holding the
+control page's `Address[Nat8]` plus its role; linear typing is what makes
+duplication or use-after-close a type error in `*.aui`/`*.aum`, the same way
+the kernel bindings already work (`examples/kernel/UnferKernel.aui`). The host
+does **not** trust `head`/`tail`: each index is bounds-checked through
+`select_spectre_guard` before use, an out-of-range index is `LFI-7101`, and the
+generation counter refuses a slot written by an earlier run of the same module.
+Ring mode is only granted to a module whose manifest asks for it *and* whose
+policy permits the tier; a `port`-only host refuses `ipc = "ring"` at load
+(`LFI-7102`) rather than degrading silently.
+
+**Mode B — port (`ipc = "port"`).** Copy-on-send, copy-on-receive, no shared
+mutable memory at all. The handle is an opaque `Int64` slot in the host's
+table; the daemon maps slot → session and refuses a foreign or retired slot
+(`LFI-7110`). This is the transport the Android worker already speaks
+(`exec`, `sandbox.enter`, `file.open`, `net.request` in
+`../termux-app/openshell-android/src/{worker,daemon}.rs`); the addition is the
+slot table and a bounded queue per direction, not a new channel.
+
+**Wire format (both modes).** A message is a pointer-free TLV payload: a length
+and a tag per field, integers little-endian, no addresses, no `Int64` that the
+host will dereference. It lives inside the arena region, so a message cannot
+name memory outside it; a payload whose declared length exceeds the remaining
+arena is refused before any field is read. Trees (UI descriptions, per-tick
+commands) are validated structurally before interpretation: depth and node caps
+are host constants, and exceeding either is a refusal, not a truncation.
+
+**Side channels.** Port mode removes the shared-mutable-memory channel
+entirely. What remains is timing, and the plan's existing defences apply: no
+clocks inside a module (L1/L4), a wall-clock watchdog outside it (L7), and — new
+here — the router strips high-resolution send timestamps from messages and
+quantizes delivery, so a module cannot use arrival jitter as a clock. Bounded
+queues mean a receiver that stops reading applies back-pressure instead of
+letting one guest grow the host's memory.
+
+**Fuel per message.** Every dispatch arms a fresh budget
+(`cps::set_global_fuel`); a message that exhausts its own budget is a refusal of
+that message (`LFI-7120`), not of the instance — unless it does so repeatedly,
+which the instance's budget accounts for. The per-entry arming in
+`module.rs::call` is the pattern.
+
+Done (tier half, in this tree): `[limits] ipc` is parsed in
+`ModuleManifest::from_toml_str` (`ipc_ring`), and the decision is the host's:
+`ModuleHost::set_ring_allowed` defaults to `false`, so a manifest asking for a
+ring on a port-only host is refused at load with `LFI-7102` and is *not* loaded
+at all — never quietly served as a port. A value the loader does not know
+(`ipc = "shared"`, `ipc = true`) is a parse error, not the default. The same
+rule guards a hot-swap: a replacement may narrow ring → port but not widen
+port → ring (`UK-4001 swap rejected`), because widening needs the grant, which
+a manifest cannot give itself. `modhost host --allow-ring` is the deployment's
+grant; without the flag the default policy is what runs.
+
+Done (transport half, in this tree): `safestos/cranelift/src/ipc.rs` is the one
+place a message is framed, and both modes use the same framing. The wire is
+`Message`/`Wire`: a `LFIM` header, then fields of tag + kind + declared length +
+body, integers little-endian, no addresses and no value the host dereferences.
+Every read goes through a length-checked `take`, so a declared length past the
+payload is refused before any of it is read (`LFI-7130`); trees are checked
+against `MAX_DEPTH` (32) and `MAX_NODES` (4096) while decoding, and the refusal
+names the depth. Mode B is `PortTable`: an opaque `i64` handle, one bounded
+`VecDeque` per slot, a session check on every operation (a foreign or retired
+slot is `LFI-7110`), and a full queue is back-pressure (`LFI-7111`) rather than
+an unbounded push. Mode A is `RingLayout` + `ring_init`/`ring_push`/`ring_pop`
+over the arena's first pages: a 4 KiB control page (`head`, `tail`, slot count,
+slot size, generation) followed by fixed-size slots. The host re-checks the
+control page against the layout *it* installed (`LFI-7105`), bounds-checks
+every index before it is used (`LFI-7101`), refuses a slot whose declared
+length exceeds the slot (`LFI-7103`), and refuses a page from an earlier run
+(`LFI-7106`). `ipc::copies()` is the counter gate 1 reads: ring traffic does
+not move it, a port send and receive move it twice. This is the transport the
+plan's gates were written for; the remaining L9 work is the Austral-side
+binding (`*.aui`/`*.aum`) that hands a module the control page's
+`Address[Nat8]` as a linear value, so a duplicate or use-after-close is a type
+error rather than a host check.
+
+Acceptance gates for L9 (each is a test in the tree, and both halves are pinned
+by `scripts/verify-invariants` as `LFI: the L9 transport is pointer-free and
+bounded (L9)` and `LFI: ring mode is granted by the host, not claimed by the
+manifest (L9)`):
+1. *A ring message copies nothing.* `tests/ipc.rs::
+a_ring_message_copies_nothing_and_a_port_message_copies_twice` sends the same
+payload through both modes and requires `ipc::copies()` to stand still for the
+ring and move twice for the port. The counter is the evidence, not the claim.
+2. *A corrupt index is refused, not followed.* `tests/ipc.rs::
+a_corrupt_ring_index_is_refused_and_leaves_the_arena_unchanged` sets `tail` to
+64 past eight slots and requires `LFI-7101` with the whole ring region
+byte-identical afterwards.
+3. *A foreign port slot is refused.* `tests/ipc.rs::
+a_foreign_port_slot_is_refused` sends session B's slot on session A's
+connection and requires `LFI-7110`, then retires A's slot and requires the same
+for the retired handle.
+4. *A tree past the caps is refused.* `tests/ipc.rs::
+a_tree_past_the_caps_is_refused_naming_its_depth` decodes a hand-built 40-deep
+node chain and requires `LFI-7130` naming `depth 33 exceeds the cap of 32`; the
+encoder refuses the same tree, so a sender inside this process cannot build
+one.
+5. *Ring mode is a manifest cell, not a client claim.* `tests/module_tests.rs::
+the_ring_tier_is_granted_by_the_host_not_claimed_by_the_manifest` loads
+`ipc = "ring"` on a port-only host and requires `LFI-7102`, then grants the
+tier with `set_ring_allowed(true)` and requires the load to succeed.
+
+### L10 — The UI boundary (specified; implementation is the host's)
+
+The sketch's renderer stack does not exist here, and importing it would not be
+LFI work. What belongs in this plan is the contract that keeps an untrusted
+module away from the renderer:
+
+- a module may **describe** a UI/LaTeX tree, never draw: the tree is a Mode B
+  payload, validated against the depth/node caps before anything is batched;
+- a trusted (`ipc = "ring"`) module may write pre-positioned instance arrays
+  into its own ring — the host reads them as data with the same bounds checks
+  as any other ring slot;
+- no pointer from the host's compositor, GPU device or glyph atlas is ever
+  placed in a module's arena, and the host never follows a pointer it read from
+  one.
+
+That is all this plan needs from a UI toolkit, and it is testable without one:
+the caps and the "no pointer crosses" rule are the acceptance gates (L9 gates 1
+and 4).
+
+### L11 — Scaling tiers (planned; measurable only on a device)
+
+“Tiers” here are a policy over which modules are resident and how they are
+scheduled — not an engine import:
+
+| Tier | Resident | IPC | Scheduler |
+| --- | --- | --- | --- |
+| 0 | none; daemon only | — | event-driven: the daemon wakes on a connection or a message, never on a timer |
+| 1 | one module, per-event entries | `port` | one entry per message, fresh fuel, watchdog per dispatch |
+| 2 | a module that needs a tick loop | `ring` + `tick_begin`/`tick_end` | fixed step (60/120 Hz), a frame budget per tick; a tick that overruns is killed and the instance is retired, not the host |
+
+Tier 2's `tick_end` returns *commands* (the same pointer-free TLV as L9), never
+a closure and never a pointer; the host applies them under its own policy. The
+acceptance evidence for tiers is memory and idle CPU on a device, which no host
+in this tree can measure — so it is a stated gap until a device run exists, not
+a claim.
 
 ---
 
@@ -514,3 +772,22 @@ nix-shell -p python3 --run "bash scripts/verify-invariants"
    from `[limits] arena_bytes` and carries the base with the module; a
    per-instance split would need the region inside the instance's own address
    space, which is L7's isolated worker.
+5. L7: **answered** — `isolate = "process"` now means an exec'd worker, not a
+   fork. The fork path stays as the primitive and as the fallback for an arena
+   that cannot be placed at a fixed address; should it be deleted once the
+   fixed-base reservation is the only path?
+6. L9: does the trust tier stay a manifest cell (`[limits] ipc`, host-enforced),
+   or does it need a signing system (`KEY_TRUSTED`/`KEY_UNTRUSTED`) that none of
+   the three trees has? A signature would let a *third party* vouch for a
+   module; a manifest cell only lets the deployer. The current design assumes
+   the deployer is the authority, which matches `unfer`'s grant model.
+7. L9: ring mode for first-party modules from the start, or port-only until the
+   ring has a control in `scripts/w3-drift-controls` (a rule with no negative
+   control is not yet a rule here)? **Answered for the transport, open for the
+   grant.** The transport now exists and its five gates are `tests/ipc.rs` tests
+   pinned by two gate checks, so the code a ring would run is measured; what a
+   module still lacks is the Austral-side binding (`Address[Nat8]` + role as a
+   linear value), and a `w3-drift-controls` case that perturbs the tier refusal
+   the way the other cell controls do. Until both land the default stays
+   port-only ("granted", never "assumed"; a manifest cannot widen its own
+   tier and a swap may not widen it either).

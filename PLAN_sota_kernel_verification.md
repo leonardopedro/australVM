@@ -1222,12 +1222,12 @@ the artifact, so `mm0-c` checks them too.
 
   **Which checks have no measured failure.** Every check in the gate was counted
   against the evidence, and the counter is `scripts/check-census` — the numbers
-  below are its output on this tree, not a hand count. Of 342 `check` statements,
-  200 distinct texts remain once a trailing count parenthetical (`($n name(s))`,
+  below are its output on this tree, not a hand count. Of 346 `check` statements,
+  204 distinct texts remain once a trailing count parenthetical (`($n name(s))`,
   `($_w3_rows row(s), …)`, `(9 structural / 0 grounded)`) is dropped: it reports a
-  number, not a different claim. 25 of those 200 have a measured perturbed-tree
+  number, not a different claim. 25 of those 204 have a measured perturbed-tree
   run (`probes.tsv`, one whole-gate run each), and `scripts/check-census` reports
-  51 distinct texts with neither: `scripts/check-census -v` names them and they
+  54 distinct texts with neither: `scripts/check-census -v` names them and they
   are the CI, GPU, distributed-trace and LFI checks added by later plans, which
   this table has not absorbed. The count is quoted rather than rounded to zero
   because a check this table does not name is exactly what the census exists to
@@ -1364,7 +1364,8 @@ the artifact, so `mm0-c` checks them too.
   | `W3: the plan's §W3 stmts column not compared (no table row carries a count)` | none | fires when no §W3 row carries a count — a table defect, so it fails |
   | `W5 (checked): the certificate's cps digest is the bridge's digest of the emitted bytes` | derived | recomputes the CPS digest through the bridge and compares the recorded one; also mutates a CPS copy |
   | `W5 (checked): the certificate's obj digest is the bridge's digest of the emitted object` | derived | recomputes the object digest through the bridge |
-  | `W5 (checked): the bridge the gate loads is the release artifact it was built from` | derived | compares the repo-root copy against the one `make bridge` writes; a stale root copy measuring the kernel with an old bridge is the silent pass `scripts/obj-drift-control` found once |
+  | `W5 (checked): the bridge the gate loads is the release artifact it was built from` | derived | compares the repo-root copy against the release artifact as it stood at gate start *or* as it stands now — a rebuild that lands mid-run cannot have contributed a digest this run compared, so it is noted rather than failed; a copy matching neither predates both, and that stale root copy measuring the kernel with an old bridge is the silent pass `scripts/obj-drift-control` found once |
+  | `W5: the bridge-identity check accepts a copy current at start or now, and refuses one that is neither` | control | exercises the digest rule in both directions, including an empty digest |
   | `W6: no certificate claims a float path is proved` | none | scans the committed artifacts for the claim; testing it means editing one |
   | `W7: a certificate with a flipped coefficient is refused` | control | flips one coefficient in a scratch certificate and requires the refusal |
   | `W8: a table entry moved off its byte breaks its proof` | control | moves an `enc_add` entry to another byte in a scratch `.mm1` |

@@ -111,6 +111,102 @@ fn manifest_defaults() {
     assert!(m.grants.is_empty());
 }
 
+/// L7: `[limits] isolate = "process"` is an explicit choice; `"thread"` and
+/// absence keep the in-process entry, and any other value is refused rather
+/// than silently read as one of them.
+#[test]
+fn manifest_parses_the_isolation_choice() {
+    use austral_cranelift_bridge::module::ModuleManifest;
+
+    let absent = ModuleManifest::from_toml_str("[module]\nname = \"m\"\n").unwrap();
+    assert!(!absent.isolate_process);
+
+    let thread = ModuleManifest::from_toml_str(
+        "[module]\nname = \"m\"\n[limits]\nisolate = \"thread\"\n",
+    )
+    .unwrap();
+    assert!(!thread.isolate_process);
+
+    let process = ModuleManifest::from_toml_str(
+        "[module]\nname = \"m\"\n[limits]\nisolate = \"process\"\n",
+    )
+    .unwrap();
+    assert!(process.isolate_process);
+
+    for bad in ["[limits]\nisolate = \"worker\"\n", "[limits]\nisolate = true\n"] {
+        let toml = format!("[module]\nname = \"m\"\n{bad}");
+        let error = ModuleManifest::from_toml_str(&toml).unwrap_err();
+        assert!(error.contains("isolate"), "{error}");
+    }
+}
+
+/// L7: a module with `isolate = "process"` still loads and returns its value;
+/// the entry runs in a forked address space instead of on the caller's thread.
+#[test]
+fn an_isolated_module_runs_in_its_own_address_space() {
+    use austral_cranelift_bridge::module::ModuleHost;
+
+    let dir = std::env::temp_dir().join("modhost_test_isolated_call");
+    let _ = std::fs::remove_dir_all(&dir);
+    let cps = cps_v1_with_name("run", &body_return_const(42));
+    make_module_dir(&dir, "isolated_call", &[], &cps);
+    let manifest = std::fs::read_to_string(dir.join("module.toml"))
+        .unwrap()
+        .replace("\n[grants]", "\n[limits]\nisolate = \"process\"\n\n[grants]");
+    std::fs::write(dir.join("module.toml"), manifest).unwrap();
+
+    let mut host = ModuleHost::new();
+    let handle = host.load(&dir).unwrap();
+    assert!(handle.manifest.isolate_process);
+    for _ in 0..3 {
+        assert_eq!(host.call("isolated_call", "run", &[]).unwrap(), 42);
+    }
+    assert_eq!(host.get("isolated_call").unwrap().call_count, 3);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// L9: the IPC tier is a manifest *request* and a host *grant*. A port-only
+/// host refuses `ipc = "ring"` at load (it never runs it as a port), and the
+/// same manifest loads once the host grants the ring.
+#[test]
+fn the_ring_tier_is_granted_by_the_host_not_claimed_by_the_manifest() {
+    use austral_cranelift_bridge::module::{ModuleHost, ModuleManifest};
+
+    let base = "[module]\nname = \"ring_mod\"\nversion = \"0.1.0\"\n";
+    assert!(!ModuleManifest::from_toml_str(base).unwrap().ipc_ring);
+    let port = format!("{base}\n[limits]\nipc = \"port\"\n");
+    assert!(!ModuleManifest::from_toml_str(&port).unwrap().ipc_ring);
+    let ring = format!("{base}\n[limits]\nipc = \"ring\"\n");
+    assert!(ModuleManifest::from_toml_str(&ring).unwrap().ipc_ring);
+    // A value the loader does not know is refused, not read as the default.
+    assert!(ModuleManifest::from_toml_str(&format!("{base}\n[limits]\nipc = \"shared\"\n")).is_err());
+    assert!(ModuleManifest::from_toml_str(&format!("{base}\n[limits]\nipc = true\n")).is_err());
+
+    let dir = std::env::temp_dir().join("modhost_test_ipc_tier");
+    let _ = std::fs::remove_dir_all(&dir);
+    let cps = cps_v1_with_name("run", &body_return_const(7));
+    make_module_dir(&dir, "ring_mod", &[], &cps);
+    let manifest = std::fs::read_to_string(dir.join("module.toml"))
+        .unwrap()
+        .replace("\n[grants]", "\n[limits]\nipc = \"ring\"\n\n[grants]");
+    std::fs::write(dir.join("module.toml"), manifest).unwrap();
+
+    let mut host = ModuleHost::new();
+    let error = match host.load(&dir) {
+        Ok(_) => panic!("a port-only host cannot grant a ring"),
+        Err(error) => error,
+    };
+    assert!(error.starts_with("LFI-7102"), "{error}");
+    assert!(host.get("ring_mod").is_none(), "a refused module is not loaded");
+
+    host.set_ring_allowed(true);
+    assert!(host.load(&dir).unwrap().manifest.ipc_ring);
+    assert_eq!(host.call("ring_mod", "run", &[]).unwrap(), 7);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn load_and_call_multiple_times() {
     use austral_cranelift_bridge::module::ModuleHost;

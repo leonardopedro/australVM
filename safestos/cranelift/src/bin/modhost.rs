@@ -40,7 +40,7 @@ const USAGE_AUTHORIZE: &str =
     "usage: modhost authorize <manifest.toml> <module> <uk_symbol> [--json]";
 const USAGE_HOST: &str = "usage: modhost host <module-dir> --call <ep> [--args ...] \
                            [--args-json <json>] [--repeat N] [--swap <dir>] \
-                           [--peer <node>] [--json]";
+                           [--peer <node>] [--allow-ring] [--json]";
 const USAGE_VERIFY: &str = "usage: modhost verify <module-dir> [--json]";
 const USAGE_LEGACY: &str =
     "usage: modhost host-legacy <austral-path> <module-src>... -- <entrypoint>...";
@@ -232,6 +232,7 @@ fn cmd_host(args: &[String]) -> ExitCode {
     let mut repeat: u64 = 1;
     let mut swap_dir: Option<String> = None;
     let mut peer: Option<String> = None;
+    let mut allow_ring = false;
     let mut json = false;
 
     let mut i = 3;
@@ -289,6 +290,9 @@ fn cmd_host(args: &[String]) -> ExitCode {
                 Ok(v) => peer = Some(v),
                 Err(code) => return code,
             },
+            // L9: grant the zero-copy ring tier to a module whose manifest asks
+            // for it (`[limits] ipc = "ring"`). Off by default.
+            "--allow-ring" => allow_ring = true,
             "--json" => json = true,
             other => return usage_error(&format!("unknown option '{other}'"), USAGE_HOST),
         }
@@ -296,6 +300,10 @@ fn cmd_host(args: &[String]) -> ExitCode {
     }
 
     let mut host = ModuleHost::new();
+    // L9: the ring tier is the host's to grant. `modhost` grants it only when the
+    // caller says so on the command line, so a manifest that asks for
+    // `ipc = "ring"` is refused (LFI-7102) under the default policy.
+    host.set_ring_allowed(allow_ring);
 
     match host.load(module_dir) {
         Ok(handle) => {

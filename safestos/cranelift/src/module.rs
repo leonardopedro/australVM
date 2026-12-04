@@ -88,6 +88,21 @@ pub struct ModuleManifest {
     /// bounds memory growth and the address range in one number. Absent uses
     /// `cps::DEFAULT_ARENA_BYTES`.
     pub arena_bytes: Option<u64>,
+    /// PLAN_lfi.md L7: `[limits] isolate = "process"` — run every entry in a
+    /// fresh forked address space with its arena shared, instead of on this
+    /// thread's. The module keeps its heap and its result; it cannot write the
+    /// host's memory or reach another module's arena, and a fault it causes
+    /// kills the child, not the host. Absent or `"thread"` keeps the in-process
+    /// entry. Any other value is refused rather than read as "thread".
+    pub isolate_process: bool,
+    /// PLAN_lfi.md L9: `[limits] ipc = "ring"` — this module may exchange
+    /// messages through a zero-copy ring inside its own sealed arena instead of
+    /// the host's copy-on-send port (the default, `"port"`). The cell is the
+    /// request; the host's policy is the grant, and a port-only host refuses a
+    /// ring request at load (`LFI-7102`) rather than degrading it silently.
+    /// Any value other than `"port"`/`"ring"` is refused, never read as the
+    /// default.
+    pub ipc_ring: bool,
     /// S19 (F18): `[gatekeeper] mode` — side-effect provisioning for gatekeeper modules.
     pub gatekeeper_mode: GatekeeperMode,
     /// D08: `[module] profile = "strict"`. In the strict profile a gated call is
@@ -249,6 +264,30 @@ impl ModuleManifest {
             }
         }
         let arena_bytes = arena_bytes.map(|a| a as u64);
+        let isolate_process = match v.get("limits").and_then(|l| l.get("isolate")) {
+            None => false,
+            Some(toml::Value::String(s)) if s == "thread" => false,
+            Some(toml::Value::String(s)) if s == "process" => true,
+            Some(toml::Value::String(_)) => {
+                return Err("[limits] isolate must be \"thread\" or \"process\"".to_string())
+            }
+            Some(_) => {
+                return Err(
+                    "[limits] isolate must be a string (\"thread\" or \"process\")".to_string()
+                )
+            }
+        };
+        let ipc_ring = match v.get("limits").and_then(|l| l.get("ipc")) {
+            None => false,
+            Some(toml::Value::String(s)) if s == "port" => false,
+            Some(toml::Value::String(s)) if s == "ring" => true,
+            Some(toml::Value::String(_)) => {
+                return Err("[limits] ipc must be \"port\" or \"ring\"".to_string())
+            }
+            Some(_) => {
+                return Err("[limits] ipc must be a string (\"port\" or \"ring\")".to_string())
+            }
+        };
         let gatekeeper_mode = v
             .get("gatekeeper")
             .and_then(|g| g.get("mode"))
@@ -405,6 +444,8 @@ impl ModuleManifest {
             fuel: fuel.map(|f| f as u64),
             sandbox,
             arena_bytes,
+            isolate_process,
+            ipc_ring,
             gatekeeper_mode,
             strict,
             node,
@@ -458,6 +499,16 @@ impl IrRuntime {
     pub fn arena_base(&self) -> Option<u64> {
         match self {
             IrRuntime::Jit { arena_base, .. } => *arena_base,
+            #[cfg(feature = "ecmascript")]
+            IrRuntime::Ecma(_) => None,
+        }
+    }
+
+    /// L7: the CPS bytes this handle was compiled from, which is what the
+    /// exec'd worker compiles for itself instead of inheriting the host's JIT.
+    pub fn cps_data(&self) -> Option<&[u8]> {
+        match self {
+            IrRuntime::Jit { cps_data, .. } => Some(cps_data),
             #[cfg(feature = "ecmascript")]
             IrRuntime::Ecma(_) => None,
         }
@@ -517,6 +568,9 @@ pub struct ModuleHost {
     /// kernel `Session` handle (from `instantiate_from_blueprint` / `restore_instance`).
     #[cfg(feature = "ecmascript")]
     instances: HashMap<String, ModuleInstance>,
+    /// PLAN_lfi.md L9: whether this host grants the zero-copy ring tier. Off by
+    /// default; the manifest asks, `set_ring_allowed` answers.
+    ring_allowed: bool,
 }
 
 /// One isolated instance of a module: a dedicated workerd sidecar + (optionally) a kernel
@@ -550,7 +604,28 @@ impl ModuleHost {
             modules: HashMap::new(),
             #[cfg(feature = "ecmascript")]
             instances: HashMap::new(),
+            ring_allowed: false,
         }
+    }
+
+    /// PLAN_lfi.md L9: permit `[limits] ipc = "ring"` on this host. The default
+    /// is port-only, so a manifest cannot grant itself the zero-copy tier; a
+    /// deployment that wants it says so here (`modhost` passes its policy).
+    pub fn set_ring_allowed(&mut self, allowed: bool) {
+        self.ring_allowed = allowed;
+    }
+
+    /// The L9 tier decision, in one place: a ring request is refused (`LFI-7102`)
+    /// on a port-only host, and never silently downgraded to a port.
+    fn check_ipc_tier(&self, manifest: &ModuleManifest) -> Result<(), String> {
+        if manifest.ipc_ring && !self.ring_allowed {
+            return Err(format!(
+                "LFI-7102: module '{}' asks for [limits] ipc = \"ring\", but this host is \
+                 port-only; the ring tier is granted by the host, not claimed by the manifest",
+                manifest.name
+            ));
+        }
+        Ok(())
     }
 
     /// H8: resolve the module's runtime archetype through the registered
@@ -593,6 +668,7 @@ impl ModuleHost {
         let toml_str = std::fs::read_to_string(&manifest_path)
             .map_err(|e| format!("cannot read {}: {e}", manifest_path.display()))?;
         let manifest = ModuleManifest::from_toml_str(&toml_str)?;
+        self.check_ipc_tier(&manifest)?;
         // D18: a versioned distributed profile is load-bearing. A required
         // profile without matching `verification.ok` fails before any code is
         // compiled, and an optional one leaves a loggable gap.
@@ -674,6 +750,8 @@ impl ModuleHost {
                             fuel_budget_for(&manifest),
                             manifest.sandbox,
                             arena_bytes_for(&manifest),
+                            manifest.isolate_process,
+                            None,
                         )
                             .map(|(functions, arena_base)| (cps_data, functions, arena_base))
                     })
@@ -881,7 +959,7 @@ impl ModuleHost {
             }
         }
 
-        let (ptr, fuel, arena_base) = {
+        let (ptr, fuel, arena_base, isolate) = {
             let handle = self
                 .modules
                 .get(module_name)
@@ -889,7 +967,12 @@ impl ModuleHost {
             let ptr = handle.runtime.function_ptr(entrypoint).ok_or_else(|| {
                 format!("entrypoint '{entrypoint}' not found in module '{module_name}'")
             })?;
-            (ptr, fuel_budget_for(&handle.manifest), handle.runtime.arena_base())
+            (
+                ptr,
+                fuel_budget_for(&handle.manifest),
+                handle.runtime.arena_base(),
+                handle.manifest.isolate_process,
+            )
         };
         // L2: the shared call budget is thread-local and was armed by the
         // compile, so without this every entry after the first would inherit
@@ -901,9 +984,39 @@ impl ModuleHost {
         // trampoline and made the active allocation arena, so the checked
         // lowering and `au_alloc` both use *this* module's region. Without the
         // opt-in this is a plain call.
-        let result = match arena_base {
-            Some(base) => unsafe { crate::enter_jit_in(base, ptr, args) },
-            None => unsafe { crate::enter_jit(ptr, args) },
+        // L7: with `[limits] isolate = "process"` the entry runs in a fresh
+        // address space whose only reachable module mapping is this module's
+        // shared arena; the result and the bump pointer come back over a pipe.
+        let result = match (arena_base, isolate) {
+            (Some(base), true) => {
+                let (base, len, used) = crate::cps::arena_state(base).ok_or_else(|| {
+                    format!("module '{module_name}' has no installed arena")
+                })?;
+                // L7: the entry runs in an exec'd worker, which compiles this
+                // module's CPS for itself and maps the arena memfd at the
+                // parent's address — no address space of the host's is
+                // inherited at all, only the arena's pages.
+                let cps = self
+                    .modules
+                    .get(module_name)
+                    .and_then(|handle| handle.runtime.cps_data())
+                    .ok_or_else(|| {
+                        format!("module '{module_name}' has no CPS image to hand its worker")
+                    })?;
+                let (result, _) = crate::isolation::call_exec(
+                    cps,
+                    entrypoint,
+                    base,
+                    len,
+                    used,
+                    args,
+                    fuel.max(0) as usize,
+                    crate::isolation::DEFAULT_ISOLATION_BUDGET,
+                )?;
+                result
+            }
+            (Some(base), false) => unsafe { crate::enter_jit_in(base, ptr, args) },
+            (None, _) => unsafe { crate::enter_jit(ptr, args) },
         };
         if let Some(handle) = self.modules.get_mut(module_name) {
             handle.call_count += 1;
@@ -1064,6 +1177,18 @@ impl ModuleHost {
             );
         }
 
+        // L9: the IPC tier is posture like fuel and the authority profile — a
+        // replacement may narrow it (ring → port) but not widen it (port →
+        // ring), because widening needs the host's grant, not just a manifest.
+        self.check_ipc_tier(&new_manifest)?;
+        if new_manifest.ipc_ring && !old_handle.manifest.ipc_ring {
+            return Err(
+                "UK-4001 swap rejected: the replacement widens the IPC tier from a port to a \
+                 ring (unload and load it again instead)"
+                    .to_string(),
+            );
+        }
+
         let new_cps_data = std::fs::read(&cps_path)
             .map_err(|e| format!("cannot read {}: {e}", cps_path.display()))?;
 
@@ -1115,6 +1240,8 @@ impl ModuleHost {
                     fuel_budget_for(&new_manifest),
                     new_manifest.sandbox,
                     arena_bytes_for(&new_manifest),
+                    new_manifest.isolate_process,
+                    None,
                 )
                 .map(|(functions, arena_base)| {
                     ModuleHandle {
@@ -1389,11 +1516,41 @@ fn arena_bytes_for(manifest: &ModuleManifest) -> usize {
 /// `(name -> entry pointer, arena base)`: the base is `None` only when the
 /// caller asked for an unchecked compile, which the manifest parser no longer
 /// allows for a hosted module.
+/// L7's exec'd-worker entry point: compile `cps` in *this* process against the
+/// arena already mapped at `arena_base`, run `entry`, and report the bump
+/// pointer the run reached.
+///
+/// The worker is a fresh image, so it installs nothing of the host's: the
+/// arena arrives as a sealed memfd (mapped by the caller), the module's code is
+/// re-emitted from its CPS bytes, and the result goes back over a pipe. The
+/// only state carried across the boundary is what this returns.
+pub fn run_guest_in_arena(
+    cps: &[u8],
+    entry: &str,
+    arena_base: u64,
+    args: &[i64],
+    fuel: i64,
+) -> Result<(i64, usize), String> {
+    let (functions, base) = compile_cps_binary(cps, fuel, true, 0, false, Some(arena_base))?;
+    let base = base.ok_or_else(|| "LFI-7004: the worker's arena was not installed".to_string())?;
+    let ptr = functions.get(entry).copied().ok_or_else(|| {
+        format!("LFI-7004: entrypoint '{entry}' not found in the worker's compile")
+    })?;
+    crate::cps::set_global_fuel(Some(fuel));
+    let result = unsafe { crate::enter_jit_in(base, ptr, args) };
+    let used = crate::cps::arena_state(base)
+        .map(|(_, _, used)| used)
+        .unwrap_or(0);
+    Ok((result, used))
+}
+
 fn compile_cps_binary(
     data: &[u8],
     fuel: i64,
     require_sandbox: bool,
     arena_bytes: usize,
+    arena_shared: bool,
+    pre_installed: Option<u64>,
 ) -> Result<(HashMap<String, usize>, Option<u64>), String> {
     use cranelift_jit::{JITBuilder, JITModule};
 
@@ -1402,10 +1559,20 @@ fn compile_cps_binary(
     // `au_alloc` hand out addresses inside the region the clamp bounds.
     // L6: each compile reserves its own region; the returned base travels with
     // the module so entry can install exactly this one.
-    let arena_base = if require_sandbox {
-        Some(crate::cps::install_arena(arena_bytes)?)
-    } else {
-        None
+    // L7: a module whose entries run in their own address space needs its
+    // arena shared across the fork; every other module keeps a private one.
+    // L7's exec'd worker maps the parent's sealed arena *before* it compiles:
+    // the clamp's base is baked into the CLIF, so the mapping has to exist (at
+    // the parent's address) before emission. `pre_installed` is that handoff;
+    // a hosted compile installs its own region as before.
+    let arena_base = match pre_installed {
+        Some(base) => Some(base),
+        None if require_sandbox => Some(if arena_shared {
+            crate::cps::install_shared_arena(arena_bytes)?
+        } else {
+            crate::cps::install_arena(arena_bytes)?
+        }),
+        None => None,
     };
 
     let mut target_builder =
@@ -1644,6 +1811,8 @@ memory_bytes = 134217728
             0,
             true,
             crate::cps::DEFAULT_ARENA_BYTES,
+            false,
+            None,
         )
         .expect_err("raw Deref is refused");
         assert!(reason.contains("LFI-3002"), "got: {reason}");

@@ -43,6 +43,27 @@ check_py() {
 }
 
 repo_root="$(cd "$(dirname "$0")/.." && pwd)"
+
+# W5's bridge identity is judged against the release artifact as it stood when
+# this run started, not only as it stands when the check is reached. `make
+# bridge` writes target/release/ and stages the repo-root copy, so the two are
+# equal on a healthy tree — but a build that lands *during* a gate run (another
+# session in the same checkout, a control's rebuild) moves the release copy
+# while the root copy this run loads stays put, and comparing only against the
+# new bytes turned a healthy run red (measured 2026-12-04: a 13:33 rebuild
+# failed a gate that started at 13:23). One digest, taken here.
+_cl_rel="safestos/cranelift/target/release/libaustral_cranelift_bridge.so"
+_cl_built_start=""
+if [ -f "$repo_root/$_cl_rel" ]; then
+    _cl_built_start="$(sha256sum "$repo_root/$_cl_rel" | awk '{print $1}')"
+fi
+
+# The verdict itself, so the rule has a control that does not need two bridges:
+# a loaded copy matching either the start-time or the current release copy is
+# one this tree produced; matching neither means it predates both.
+bridge_identity_verdict() {
+    [ -n "${1:-}" ] && { [ "$1" = "${2:-}" ] || [ "$1" = "${3:-}" ]; }
+}
 # `. "$repo_root/scripts/lib/arch.sh"` holds the recorded-vs-host arch check
 # shared with `scripts/obj-drift-control`.
 . "$repo_root/scripts/lib/arch.sh"
@@ -402,14 +423,23 @@ fi
 # LD_LIBRARY_PATH=$repo_root puts the repo-root copy first while `make bridge`
 # writes only target/release/. A stale root copy measures the kernel with an old
 # bridge and is then compared against a pin written with that same old bridge —
-# a silent pass, found once by scripts/obj-drift-control. Byte-identity between
-# the two copies is the condition that rules it out; an absent copy is a gap.
-_cl_built="$repo_root/safestos/cranelift/target/release/libaustral_cranelift_bridge.so"
+# a silent pass, found once by scripts/obj-drift-control. Equality with the
+# release artifact is the condition that rules it out; an absent copy is a gap.
+# "The release artifact" is the one this run started with or the one on disk now
+# (see `bridge_identity_verdict`): a rebuild that lands mid-run cannot have
+# contributed to any digest this run compares, so it must not fail the run.
+_cl_built="$repo_root/$_cl_rel"
 _cl_loaded="$repo_root/libaustral_cranelift_bridge.so"
 if [ -f "$_cl_built" ] && [ -f "$_cl_loaded" ]; then
-    if cmp -s "$_cl_loaded" "$_cl_built"; then
+    _cl_loaded_sha="$(sha256sum "$_cl_loaded" | awk '{print $1}')"
+    _cl_built_now="$(sha256sum "$_cl_built" | awk '{print $1}')"
+    if bridge_identity_verdict "$_cl_loaded_sha" "$_cl_built_start" "$_cl_built_now"; then
+        if [ "$_cl_built_now" != "$_cl_built_start" ]; then
+            echo "      note: the release bridge was rebuilt during this run; the loaded copy is the one this run started with, and its digests were taken with it" >&2
+        fi
         check "W5 (checked): the bridge the gate loads is the release artifact it was built from" true
     else
+        echo "      received: $_cl_loaded_sha  start: $_cl_built_start  now: $_cl_built_now" >&2
         echo "      refresh it: cp safestos/cranelift/target/release/libaustral_cranelift_bridge.so ." >&2
         check "W5 (checked): the bridge the gate loads is the release artifact it was built from" false
     fi
@@ -434,6 +464,17 @@ _stale_loud="$(avm_stale_note "$_stale_probe/artifact" "$_stale_probe/binary")"
 rm -rf "$_stale_probe"
 check "W5: the staleness note is silent when the artifact is newest, and names the newer binary" \
     test -n "$_stale_loud" -a -z "$_stale_quiet" -a "${_stale_loud#*binary}" != "$_stale_loud"
+
+# The identity rule above is a comparison too, so it is exercised in both
+# directions: a copy matching the start-time build and one matching the
+# current build pass (the two halves of the concurrent-rebuild fix), and a
+# copy matching neither, or an empty digest, is refused.
+check "W5: the bridge-identity check accepts a copy current at start or now, and refuses one that is neither" \
+    test -n "$(bridge_identity_verdict aa aa bb && echo yes)" \
+       -a -n "$(bridge_identity_verdict bb aa bb && echo yes)" \
+       -a -z "$(bridge_identity_verdict cc aa bb && echo yes)" \
+       -a -z "$(bridge_identity_verdict '' aa bb && echo yes)" \
+       -a -z "$(bridge_identity_verdict aa '' '' && echo yes)"
 
 # Same rule for the mirror question: a binary newest than every compiler source
 # says nothing; a binary older than one names that source. Without the quiet
@@ -4026,7 +4067,7 @@ check "LFI: the arena base is installed at entry and read by the sandbox clamp (
 check "LFI: every hosted module runs against its own arena (L6)" \
     bash -c "grep -q 'arena_base: Option<u64>' '$repo_root/safestos/cranelift/src/module.rs' \
         && grep -q 'runtime.arena_base()' '$repo_root/safestos/cranelift/src/module.rs' \
-        && grep -q 'Some(crate::cps::install_arena(arena_bytes)?)' '$repo_root/safestos/cranelift/src/module.rs' \
+        && grep -q 'crate::cps::install_arena(arena_bytes)?' '$repo_root/safestos/cranelift/src/module.rs' \
         && grep -q 'pub fn set_active_arena(base: u64) -> bool' '$repo_root/safestos/cranelift/src/cps.rs' \
         && grep -q 'fn each_module_gets_its_own_region' '$repo_root/safestos/cranelift/tests/arena.rs'"
 
@@ -4038,11 +4079,79 @@ check "LFI: every hosted module runs against its own arena (L6)" \
 # reads the guard pages' flags back from /proc/self/maps and re-execs itself to
 # require SIGSEGV on a store to either side.
 check "LFI: each arena is bounded by PROT_NONE guard pages (L7)" \
-    bash -c "awk '/pub fn install_arena/,/^}/' '$repo_root/safestos/cranelift/src/cps.rs' | grep -q 'libc::PROT_NONE' \
-        && awk '/pub fn install_arena/,/^}/' '$repo_root/safestos/cranelift/src/cps.rs' | grep -q 'libc::mprotect' \
+    bash -c "awk '/fn install_arena_mapping/,/^}/' '$repo_root/safestos/cranelift/src/cps.rs' | grep -q 'libc::PROT_NONE' \
+        && awk '/fn install_arena_mapping/,/^}/' '$repo_root/safestos/cranelift/src/cps.rs' | grep -q 'libc::mprotect' \
         && grep -q 'pub fn arena_guards(base: u64)' '$repo_root/safestos/cranelift/src/cps.rs' \
         && grep -q 'fn the_arena_is_flanked_by_prot_none_guards' '$repo_root/safestos/cranelift/tests/arena.rs' \
         && grep -q 'fn a_store_outside_the_arena_faults' '$repo_root/safestos/cranelift/tests/arena.rs'"
+
+# L7 (address-space half): guards bound one region, but every arena still
+# shared one page table, so a module that computed a neighbour's base could
+# reach it. With `[limits] isolate = "process"` each entry runs in a forked
+# address space: its arena is `MAP_SHARED` (so the heap survives), every other
+# arena's span is unmapped in the child, and a fault or an overrun comes back
+# as `LFI-7002` instead of killing the host. The behavioural half is
+# `tests/isolation.rs`.
+# L7 also has to be the *hosted* path, not only a primitive: `isolate =
+# "process"` dispatches to `call_exec`, which needs an arena that is a memfd at a
+# fixed address (the worker maps it there), a worker binary, and the CPS bytes
+# to compile in it. Pinning only the fork would let the hosted path regress to
+# inheriting the host's address space while the pin stayed green.
+check "LFI: an isolated module runs in its own address space (L7)" \
+    bash -c "grep -q 'pub fn install_shared_arena' '$repo_root/safestos/cranelift/src/cps.rs' \
+        && grep -q 'pub fn arena_mappings' '$repo_root/safestos/cranelift/src/cps.rs' \
+        && grep -q 'pub fn enter_child_no_locks' '$repo_root/safestos/cranelift/src/cps.rs' \
+        && grep -q 'pub fn arena_shared_fd' '$repo_root/safestos/cranelift/src/cps.rs' \
+        && grep -q 'pub fn install_arena_from_fd' '$repo_root/safestos/cranelift/src/cps.rs' \
+        && grep -q 'libc::fork()' '$repo_root/safestos/cranelift/src/isolation.rs' \
+        && grep -q 'libc::munmap' '$repo_root/safestos/cranelift/src/isolation.rs' \
+        && grep -q 'pub fn call_exec' '$repo_root/safestos/cranelift/src/isolation.rs' \
+        && grep -q 'WORKER_ARENA_FD' '$repo_root/safestos/cranelift/src/isolation.rs' \
+        && grep -q 'crate::isolation::call_exec' '$repo_root/safestos/cranelift/src/module.rs' \
+        && grep -q 'fn run_guest_in_arena' '$repo_root/safestos/cranelift/src/module.rs' \
+        && grep -q 'fn a_fault_in_the_module_does_not_reach_the_host' '$repo_root/safestos/cranelift/tests/isolation.rs' \
+        && grep -q 'fn a_neighbour_arena_is_unmapped_in_the_child' '$repo_root/safestos/cranelift/tests/isolation.rs' \
+        && grep -q 'fn an_exec_worker_runs_in_a_fresh_image' '$repo_root/safestos/cranelift/tests/isolation.rs'"
+
+# L9 (transport half): the two modes exist in one place, and the properties
+# the plan's acceptance gates name are measured by `tests/ipc.rs` rather than
+# asserted here. The pin holds the *shape* the tests exercise: a pointer-free
+# capped wire format, a ring whose indices are checked against the layout the
+# host installed, and a port table that refuses a foreign or retired slot.
+# Each of the five L9 gates is named, so deleting the test that makes a gate
+# true fails this check instead of leaving the gate as prose.
+check "LFI: the L9 transport is pointer-free and bounded (L9)" \
+    bash -c "grep -q 'pub mod ipc;' '$repo_root/safestos/cranelift/src/lib.rs' \
+        && grep -q 'pub const MAX_DEPTH: usize = 32' '$repo_root/safestos/cranelift/src/ipc.rs' \
+        && grep -q 'pub enum Wire' '$repo_root/safestos/cranelift/src/ipc.rs' \
+        && grep -q 'fn take(&mut self, len: usize)' '$repo_root/safestos/cranelift/src/ipc.rs' \
+        && grep -q 'pub struct PortTable' '$repo_root/safestos/cranelift/src/ipc.rs' \
+        && grep -q 'LFI-7110' '$repo_root/safestos/cranelift/src/ipc.rs' \
+        && grep -q 'LFI-7101' '$repo_root/safestos/cranelift/src/ipc.rs' \
+        && grep -q 'pub fn ring_init' '$repo_root/safestos/cranelift/src/ipc.rs' \
+        && grep -q 'pub fn ring_pop' '$repo_root/safestos/cranelift/src/ipc.rs' \
+        && grep -q 'fn a_ring_message_copies_nothing_and_a_port_message_copies_twice' '$repo_root/safestos/cranelift/tests/ipc.rs' \
+        && grep -q 'fn a_corrupt_ring_index_is_refused_and_leaves_the_arena_unchanged' '$repo_root/safestos/cranelift/tests/ipc.rs' \
+        && grep -q 'fn a_foreign_port_slot_is_refused' '$repo_root/safestos/cranelift/tests/ipc.rs' \
+        && grep -q 'fn a_tree_past_the_caps_is_refused_naming_its_depth' '$repo_root/safestos/cranelift/tests/ipc.rs' \
+        && grep -q 'fn the_ring_tier_is_granted_by_the_host_not_claimed_by_the_manifest' '$repo_root/safestos/cranelift/tests/module_tests.rs'"
+
+# L9 (tier half): the ring is not a client claim. `check_ipc_tier` refuses a
+# manifest that asks for it on a port-only host (`LFI-7102`) before the module
+# is compiled, `set_ring_allowed` defaults to false, and a hot-swap may narrow
+# ring -> port but not widen it. Pinning only the refusal message would let the
+# default flip to `true` and the message stay green, so the default is pinned
+# too.
+check "LFI: ring mode is granted by the host, not claimed by the manifest (L9)" \
+    bash -c "grep -q 'pub ipc_ring: bool' '$repo_root/safestos/cranelift/src/module.rs' \
+        && grep -q 'self.check_ipc_tier(&manifest)?' '$repo_root/safestos/cranelift/src/module.rs' \
+        && grep -q 'self.check_ipc_tier(&new_manifest)?' '$repo_root/safestos/cranelift/src/module.rs' \
+        && grep -q 'LFI-7102' '$repo_root/safestos/cranelift/src/module.rs' \
+        && awk '/fn check_ipc_tier/,/^    }/' '$repo_root/safestos/cranelift/src/module.rs' | grep -q 'manifest.ipc_ring && !self.ring_allowed' \
+        && grep -q 'ring_allowed: false' '$repo_root/safestos/cranelift/src/module.rs' \
+        && grep -q 'fn set_ring_allowed(&mut self, allowed: bool)' '$repo_root/safestos/cranelift/src/module.rs' \
+        && grep -q 'new_manifest.ipc_ring && !old_handle.manifest.ipc_ring' '$repo_root/safestos/cranelift/src/module.rs' \
+        && grep -q -- '--allow-ring' '$repo_root/safestos/cranelift/src/bin/modhost.rs'"
 
 # --- Liquid Cycle B: the production wiring for the extracted pass ---
 #

@@ -29,7 +29,9 @@ pub mod federation;
 pub mod fingerprint;
 #[cfg(feature = "hardware-gate")]
 pub mod hardware_gate;
+pub mod ipc;
 pub mod isa;
+pub mod isolation;
 pub mod liquid_attest;
 pub mod module;
 pub mod netstd_mod;
@@ -638,7 +640,7 @@ pub unsafe fn enter_jit_in(base: u64, ptr: usize, args: &[i64]) -> i64 {
 /// clobber it before `blr`. Restoring x21 afterwards is also what keeps the
 /// trampoline correct while treating x21 as clobbered.
 #[cfg(target_arch = "aarch64")]
-unsafe fn pinned_entry_call(base: i64, ptr: usize, args: &[i64]) -> i64 {
+pub(crate) unsafe fn pinned_entry_call(base: i64, ptr: usize, args: &[i64]) -> i64 {
     let a = |i: usize| args.get(i).copied().unwrap_or(0);
     match args.len() {
         0 => {

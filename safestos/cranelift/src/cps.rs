@@ -106,6 +106,11 @@ struct Arena {
     base: u64,
     len: usize,
     used: std::sync::atomic::AtomicUsize,
+    /// L7: a shared arena is backed by a memfd and this is that descriptor, so
+    /// an exec'd worker can map the *same* pages at the same base instead of
+    /// inheriting a copy-on-write view of the host (
+    /// [`arena_shared_fd`] / [`install_arena_from_fd`]).
+    fd: Option<libc::c_int>,
 }
 
 // SAFETY: the arena is a fixed mapping; `used` is only ever bumped, and every
@@ -162,6 +167,19 @@ fn page_size() -> usize {
 /// page boundary instead of reaching the next mapping. The guards cost one page
 /// each and are never committed.
 pub fn install_arena(bytes: usize) -> Result<u64, String> {
+    install_arena_mapping(bytes, false)
+}
+
+/// The arena an isolated module (L7) runs against: the same guarded layout,
+/// but `MAP_SHARED|MAP_ANONYMOUS`, so when the module runs in its own forked
+/// address space the pages it writes stay visible to the host. Only the module
+/// whose arena this is inherits it: every other module's mappings are dropped
+/// in the child before the entry runs.
+pub fn install_shared_arena(bytes: usize) -> Result<u64, String> {
+    install_arena_mapping(bytes, true)
+}
+
+fn install_arena_mapping(bytes: usize, shared: bool) -> Result<u64, String> {
     if bytes == 0 {
         return Err("arena size must be positive".to_string());
     }
@@ -173,15 +191,58 @@ pub fn install_arena(bytes: usize) -> Result<u64, String> {
     // One mapping so the guards cannot be stolen by an intervening allocation,
     // NORESERVE because most modules never touch most of their arena; the pages
     // are committed on first store, so an 8 MiB budget costs nothing up front.
-    let map = unsafe {
-        libc::mmap(
-            std::ptr::null_mut(),
-            span,
-            libc::PROT_NONE,
-            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE,
-            -1,
-            0,
-        )
+    //
+    // A shared arena is reserved in the dedicated region below rather than at
+    // whatever `mmap(NULL)` returns: an exec'd worker (L7) maps the same memfd
+    // at the same address, and the loader's own mappings sit exactly where the
+    // parent's `mmap(NULL)` would have put it. A private arena keeps the plain
+    // anonymous reservation.
+    let kind = if shared {
+        libc::MAP_SHARED
+    } else {
+        libc::MAP_PRIVATE
+    };
+    let map = if shared {
+        let hint = shared_arena_hint(span);
+        let fixed = unsafe {
+            libc::mmap(
+                hint,
+                span,
+                libc::PROT_NONE,
+                kind | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE | libc::MAP_FIXED_NOREPLACE,
+                -1,
+                0,
+            )
+        };
+        if fixed != libc::MAP_FAILED {
+            fixed
+        } else {
+            // The region was not free after all; fall back to a free address.
+            // Fork isolation still works there, and `call_exec` refuses an
+            // arena whose address a worker cannot take, rather than running it
+            // somewhere the module's guest pointers would mean something else.
+            unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    span,
+                    libc::PROT_NONE,
+                    kind | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE,
+                    -1,
+                    0,
+                )
+            }
+        }
+    } else {
+        unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                span,
+                libc::PROT_NONE,
+                kind | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE,
+                -1,
+                0,
+            )
+        }
     };
     if map == libc::MAP_FAILED {
         return Err(format!(
@@ -192,10 +253,48 @@ pub fn install_arena(bytes: usize) -> Result<u64, String> {
     // Only the middle becomes the arena; the guards keep the PROT_NONE the whole
     // mapping was created with.
     let base = map as usize + page;
-    if unsafe { libc::mprotect(base as *mut libc::c_void, len, libc::PROT_READ | libc::PROT_WRITE) }
-        != 0
-    {
+    // A shared arena is backed by a memfd rather than MAP_ANONYMOUS, so an
+    // exec'd worker (L7) maps the same pages instead of inheriting a private
+    // copy-on-write view of the host. The descriptor is kept for that handoff;
+    // a private arena has no fd and keeps the anonymous mapping.
+    let fd = if shared {
+        match shared_arena_fd(len) {
+            Ok(fd) => Some(fd),
+            Err(e) => {
+                unsafe { libc::munmap(map, span) };
+                return Err(e);
+            }
+        }
+    } else {
+        None
+    };
+    let armed = match fd {
+        Some(fd) => {
+            let mapped = unsafe {
+                libc::mmap(
+                    base as *mut libc::c_void,
+                    len,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_SHARED | libc::MAP_FIXED,
+                    fd,
+                    0,
+                )
+            };
+            mapped != libc::MAP_FAILED
+        }
+        None => unsafe {
+            libc::mprotect(
+                base as *mut libc::c_void,
+                len,
+                libc::PROT_READ | libc::PROT_WRITE,
+            ) == 0
+        },
+    };
+    if !armed {
         let error = std::io::Error::last_os_error();
+        if let Some(fd) = fd {
+            unsafe { libc::close(fd) };
+        }
         unsafe { libc::munmap(map, span) };
         return Err(format!("LFI-6001: cannot make the arena writable: {error}"));
     }
@@ -203,10 +302,128 @@ pub fn install_arena(bytes: usize) -> Result<u64, String> {
         base: base as u64,
         len,
         used: std::sync::atomic::AtomicUsize::new(0),
+        fd,
     }));
     let base = arena.base;
     arenas().push(arena);
     ACTIVE.store(arena as *const Arena as *mut Arena, std::sync::atomic::Ordering::Release);
+    set_sandbox_region(base, len as u64);
+    Ok(base)
+}
+
+/// Where shared arenas are reserved: a low, fixed region that the dynamic
+/// loader, the PIE image, the stack and the general `mmap` arena all leave
+/// alone, so a fresh process can map the same address. Slots are strided so a
+/// process with several isolated modules has several distinct bases.
+const SHARED_ARENA_BASE: usize = 0x2_0000_0000;
+const SHARED_ARENA_STRIDE: usize = 0x1000_0000; // 256 MiB per slot
+const SHARED_ARENA_SLOTS: usize = 64;
+static SHARED_ARENA_ORDINAL: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+fn shared_arena_hint(span: usize) -> *mut libc::c_void {
+    if span > SHARED_ARENA_STRIDE {
+        // Too large for the strided region: let the kernel place it.
+        return std::ptr::null_mut();
+    }
+    let slot = SHARED_ARENA_ORDINAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        % SHARED_ARENA_SLOTS;
+    (SHARED_ARENA_BASE + slot * SHARED_ARENA_STRIDE) as *mut libc::c_void
+}
+
+/// A memfd of exactly `len` bytes, for a shared arena's pages.
+fn shared_arena_fd(len: usize) -> Result<libc::c_int, String> {
+    let name = c"avm-arena";
+    // CLOEXEC by default: the isolation parent re-arms the descriptor on the
+    // one child it spawns, so no unrelated exec inherits a writable region.
+    let fd = unsafe { libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC) };
+    if fd < 0 {
+        return Err(format!(
+            "LFI-6001: cannot create the arena's memfd: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    let sized = unsafe { libc::ftruncate(fd, len as libc::off_t) };
+    if sized != 0 {
+        let error = std::io::Error::last_os_error();
+        unsafe { libc::close(fd) };
+        return Err(format!("LFI-6001: cannot size the arena's memfd: {error}"));
+    }
+    Ok(fd)
+}
+
+/// The memfd and length behind the shared arena at `base`, if it has one.
+///
+/// L7's exec'd worker receives this descriptor and maps it at `base` with
+/// [`install_arena_from_fd`], which is what makes the module's heap the same
+/// memory in both processes without the child inheriting the host's image.
+pub fn arena_shared_fd(base: u64) -> Option<(libc::c_int, usize)> {
+    arenas()
+        .iter()
+        .find(|arena| arena.base == base)
+        .and_then(|arena| arena.fd.map(|fd| (fd, arena.len)))
+}
+
+/// Map an already-sealed arena memfd at `base` in this process (the exec'd
+/// worker's half of [`arena_shared_fd`]).
+///
+/// The address is fixed: guest pointers stored in the arena and the clamp the
+/// JIT baked into the code both name absolute addresses, so a worker that
+/// mapped the same bytes somewhere else would silently reinterpret them. A
+/// different address is therefore a refusal (`LFI-7004`), not a remap.
+pub fn install_arena_from_fd(
+    fd: libc::c_int,
+    base: u64,
+    len: usize,
+    used: usize,
+) -> Result<u64, String> {
+    let page = page_size();
+    let span = len
+        .checked_add(2 * page)
+        .ok_or_else(|| format!("LFI-7004: {len}-byte arena does not fit an address space"))?;
+    if base < page as u64 || base % page as u64 != 0 {
+        return Err(format!("LFI-7004: arena base {base:#x} is not a page"));
+    }
+    let start = (base as usize - page) as *mut libc::c_void;
+    let reserved = unsafe {
+        libc::mmap(
+            start,
+            span,
+            libc::PROT_NONE,
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE | libc::MAP_FIXED_NOREPLACE,
+            -1,
+            0,
+        )
+    };
+    if reserved == libc::MAP_FAILED {
+        return Err(format!(
+            "LFI-7004: the arena's address ({base:#x}) is not free in the worker: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    let mapped = unsafe {
+        libc::mmap(
+            base as *mut libc::c_void,
+            len,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_SHARED | libc::MAP_FIXED,
+            fd,
+            0,
+        )
+    };
+    if mapped == libc::MAP_FAILED {
+        let error = std::io::Error::last_os_error();
+        unsafe { libc::munmap(reserved, span) };
+        return Err(format!("LFI-7004: cannot map the arena in the worker: {error}"));
+    }
+    let arena: &'static Arena = Box::leak(Box::new(Arena {
+        base,
+        len,
+        used: std::sync::atomic::AtomicUsize::new(used),
+        fd: None,
+    }));
+    arenas().push(arena);
+    set_active_arena(base);
     set_sandbox_region(base, len as u64);
     Ok(base)
 }
@@ -221,6 +438,103 @@ pub fn arena_guards(base: u64) -> Option<(u64, u64)> {
         .iter()
         .find(|arena| arena.base == base)
         .map(|arena| (arena.base - page, arena.base + arena.len as u64))
+}
+
+/// `(base, len, used)` of the installed arena at `base`.
+///
+/// L7: the isolation parent reads this before `fork` so the child can start
+/// from the module's real bump pointer (its changes are private to its own
+/// address space), and writes the returned `used` back afterwards.
+pub fn arena_state(base: u64) -> Option<(u64, usize, usize)> {
+    arenas()
+        .iter()
+        .find(|arena| arena.base == base)
+        .map(|arena| {
+            (
+                arena.base,
+                arena.len,
+                arena.used.load(std::sync::atomic::Ordering::Acquire),
+            )
+        })
+}
+
+/// Guard-inclusive `(start, span)` of every installed arena.
+///
+/// Collected in the parent before `fork`: the isolation child must not take
+/// the registry lock, which a thread that forked away might already hold.
+/// `span` includes both `PROT_NONE` pages, so unmapping it leaves nothing of
+/// the module's region reachable.
+pub fn arena_mappings() -> Vec<(u64, usize)> {
+    let page = page_size();
+    arenas()
+        .iter()
+        .map(|arena| {
+            (
+                arena.base - page as u64,
+                arena.len as usize + 2 * page,
+            )
+        })
+        .collect()
+}
+
+/// Publish the bump pointer a child's isolated run reached.
+///
+/// The child's writes to the arena are shared, but its copy of the counter is
+/// not, so the parent stores the value the child reported before the next call
+/// can see the allocations it made.
+pub fn set_arena_used(base: u64, used: usize) -> bool {
+    let found = arenas().iter().copied().find(|arena| arena.base == base);
+    match found {
+        Some(arena) => {
+            arena.used.store(used, std::sync::atomic::Ordering::Release);
+            true
+        }
+        None => false,
+    }
+}
+
+/// Run one entry against an arena described by value, taking no lock.
+///
+/// This is the isolation child's entry path (L7): after `fork` a thread can
+/// hold any of this process's locks, so the child may not touch the arena
+/// registry, the allocator or anything else that locks. It installs a local
+/// [`Arena`] as ACTIVE, arms the fuel budget, and calls the function; the
+/// returned `used` is what the parent publishes with [`set_arena_used`].
+pub fn enter_child_no_locks(
+    base: u64,
+    len: usize,
+    used: usize,
+    ptr: usize,
+    args: &[i64],
+    fuel: usize,
+) -> (i64, usize) {
+    let mut arena = Arena {
+        base,
+        len,
+        used: std::sync::atomic::AtomicUsize::new(used),
+        fd: None,
+    };
+    if base != 0 {
+        ACTIVE.store(
+            &mut arena as *mut Arena,
+            std::sync::atomic::Ordering::Release,
+        );
+    }
+    set_global_fuel(Some(fuel as i64));
+    #[cfg(target_arch = "aarch64")]
+    let result = if base != 0 && crate::pinned_reg_requested() {
+        unsafe { crate::pinned_entry_call(base as i64, ptr, args) }
+    } else {
+        unsafe { crate::module::raw_call_jit_function(ptr, args) }
+    };
+    #[cfg(not(target_arch = "aarch64"))]
+    let result = unsafe { crate::module::raw_call_jit_function(ptr, args) };
+    (
+        result,
+        arena
+            .used
+            .load(std::sync::atomic::Ordering::Acquire),
+    )
 }
 
 /// Make `base` the arena `au_alloc` hands memory from. Returns `false` (and
