@@ -583,9 +583,9 @@ jobs:
               echo
               echo '| input | commit |'
               echo '| --- | --- |'
-              echo "| unfer | `$unfer_head` |"
-              echo "| dnx | `$dnx_head` |"
-              echo "| dnx_pin | `$dnx_pin` |"
+              printf '| unfer | `%s` |\n' "$unfer_head"
+              printf '| dnx | `%s` |\n' "$dnx_head"
+              printf '| dnx_pin | `%s` |\n' "$dnx_pin"
             } >> "$GITHUB_STEP_SUMMARY"
           fi
 
