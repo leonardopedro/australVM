@@ -31,10 +31,12 @@ Verdicts:
 
 An empty `?event=schedule` is not proof the lane broke on the day the workflow
 landed: the first scheduled run is up to a week away. So `missing` is only
-reported once the workflow's own last commit (`/commits?path=...`) is at least
-`--since-days` old (default 8 = one period plus a day). A red run is red at any
-age. The cost is a delay: a lane whose cron silently stops firing is flagged a
-week after its last edit, not the moment it misses.
+reported once the workflow is at least `--since-days` old (default 8 = one
+period plus a day), by its own `created_at` (`/actions/workflows/<id>`) — not
+the file's last commit, which would restart the clock on every lane edit. A red
+run is red at any age. The cost is a delay: a lane whose cron silently stops
+firing is flagged a week after the workflow was created, not the moment it
+misses.
 
 `--json` reads a saved list response (the shape of
 `.../runs?event=schedule`), so a recorded run can be re-read without the
@@ -121,28 +123,36 @@ def describe(run):
 def workflow_is_due(repo, workflow, token, since_days):
     """A workflow younger than its period has not had a chance to fire yet.
 
-    The age is the workflow file's own last commit, so a red run is still red
-    at any age and only an empty `event=schedule` waits.
+    The age is the workflow's own `created_at`, not its file's last commit:
+    every lane edit would otherwise restart the clock and delay a `missing`
+    flag by up to `since_days` (`created_at` was 2026-11-30T15:59:41Z, a
+    minute before the workflow's first run). A red run is still red at any
+    age; only an empty `event=schedule` waits.
     """
     path = urllib.parse.quote(workflow, safe="")
-    data = get_json(f"{API}/repos/{repo}/commits?path={path}&per_page=1", token)
-    if not isinstance(data, list) or not data:
-        die(2, f"check-umbrella-schedule: no commit for {workflow} in {repo}")
-    stamp = data[0].get("commit", {}).get("committer", {}).get("date")
+    data = get_json(f"{API}/repos/{repo}/actions/workflows/{path}", token)
+    if not isinstance(data, dict):
+        die(2, f"check-umbrella-schedule: the workflow object is not an object")
+    stamp = data.get("created_at")
+    if not stamp:
+        die(2, f"check-umbrella-schedule: the workflow object has no `created_at`")
     try:
-        committed = datetime.datetime.fromisoformat(str(stamp).replace("Z", "+00:00"))
+        created = datetime.datetime.fromisoformat(str(stamp).replace("Z", "+00:00"))
     except ValueError:
-        die(2, f"check-umbrella-schedule: commit date {stamp!r} is not ISO 8601")
-    age = datetime.datetime.now(datetime.timezone.utc) - committed
-    return age >= datetime.timedelta(days=since_days)
+        die(2, f"check-umbrella-schedule: created_at {stamp!r} is not ISO 8601")
+    age = datetime.datetime.now(datetime.timezone.utc) - created
+    due = age >= datetime.timedelta(days=since_days)
+    note = (f"the workflow was created {created:%Y-%m-%dT%H:%M}Z, "
+            f"less than {since_days} day(s) ago")
+    return due, note
 
 
-def verdict(data, due=True):
+def verdict(data, due=True, why=None):
     """The whole decision, so `--selftest` can exercise it without the network.
 
     Returns (exit code, message). `data` is one page of the list endpoint;
     `due` says whether the workflow is old enough for a scheduled run to have
-    been expected.
+    been expected, and `why` is the sentence for when it is not.
     """
     if not isinstance(data, dict):
         return 2, "cannot check: the response is not an object"
@@ -152,7 +162,7 @@ def verdict(data, due=True):
         return 2, "cannot check: the response has no `total_count`/`workflow_runs`"
     if total == 0 or not runs:
         if not due:
-            return 0, "not due yet: the workflow was edited too recently for a run"
+            return 0, "not due yet: " + (why or "the workflow is younger than its period")
         return 1, (
             "missing: no scheduled run has fired since the workflow was due "
             "(?event=schedule -> total_count 0)"
@@ -252,7 +262,7 @@ def main():
         source = args.json
         # The file has no workflow age in it, so a saved response decides
         # `missing` as missing (see the docstring).
-        due = True
+        due, note = True, None
     else:
         repo = args.repo or origin_repo()
         if not repo or "/" not in repo:
@@ -265,9 +275,10 @@ def main():
                f"/runs?event=schedule&per_page=1")
         data = get_json(url, token)
         source = url
-        due = workflow_is_due(repo, args.workflow, token, args.since_days)
+        due, why = workflow_is_due(repo, args.workflow, token, args.since_days)
+        note = why
 
-    code, msg = verdict(data, due)
+    code, msg = verdict(data, due, note)
     print(f"check-umbrella-schedule: {msg}  [{source}]")
     if code == 3 and args.pending_ok:
         return 0

@@ -2938,9 +2938,10 @@ it checks the same default-branch schedule a `master` run would (its answer is
 branch-independent). Restricting it to `master` would halve those runs; left
 for a review of that lane.
 
-The workflow has 30 runs so far and **all of them are `push` runs, including
-the parse failure above; no `schedule` event has fired yet** (`?event=schedule`
-→ `total_count` 0, re-checked 2026-12-04 01:10 UTC). The Monday 2026-12-07
+The workflow has **31 runs so far and all of them are `push` runs**, including
+the parse failure above and the trigger change's run `47244462538`; **no
+`schedule` event has fired yet** (`?event=schedule` → `total_count` 0,
+re-checked 2026-12-04 02:15 UTC). The Monday 2026-12-07
 04:00 UTC scheduled run **cannot exist yet**: today is 2026-12-04, so no
 scheduled run can be observed or recorded until Monday. The trigger is verified
 against GitHub's own syntax: `"0 4 * * 1"` is minute 0, hour 4, any day of
@@ -2952,8 +2953,10 @@ the same way). GitHub reads the trigger only from the file on the **default
 branch** and runs scheduled workflows only there, so the file's
 2026-11-30T14:46:03Z landing (`cd9ab76f`, a Monday whose 04:00 UTC had already
 passed) makes the first possible scheduled run 2026-12-07 04:00 UTC; the
-workflow's first run ever was a `push` run, `46456682893`, 2026-11-30T15:59:43Z.
-Checked on 2026-12-03 09:22 UTC, when the newest run was `47063864209`
+workflow's first run ever was a `push` run, `46456682893`,
+2026-11-30T15:59:43Z, and the workflow object's own `created_at` is
+2026-11-30T15:59:41Z (`updated_at` 2026-12-03T12:34:22Z). Checked on
+2026-12-03 09:22 UTC, when the newest run was `47063864209`
 (08:08:25Z): still no scheduled run, so there is no result to record yet.
 Three documented failures are not about the cron expression and belong to the
 same reading: GitHub delays scheduled runs under load — the start of every hour
@@ -2962,14 +2965,23 @@ queued jobs; a public repository's schedule is auto-disabled after 60 days with
 no repository activity, and a commit that changes the cron reactivates it. So a
 `missing` verdict can mean a dropped or disabled run, not a wrong cron; the
 check flags that the run did not happen, and `--since-days` 8 is the 7-day
-period plus a day, so a dropped run is caught after about a week. That next run cannot be observed before it
+period plus a day, so a dropped run is caught after about a week.
+
+The check's age is the workflow's own `created_at` (2026-11-30T15:59:41Z), not
+its file's last commit: an edit would otherwise restart the clock, and today's
+trigger commit (`969d7bf2`, 2026-12-04T01:33:18Z) would move the first
+`missing` flag from 2026-12-08T15:59:41Z — about 1.5 days after the first
+scheduled run — to 2026-12-12.
+
+That next run cannot be observed before it
 happens: `workflow_dispatch` needs a token this environment does not have
 (HTTP 401), so these same-workflow push runs on the pushed head are the evidence
 that it runs green, not the scheduled run itself.
 
 `scripts/check-umbrella-schedule` is the check for that gap: it asks the runs
-endpoint for `event=schedule` and exits **1** when no scheduled run has ever
-fired (*missing*) or when the newest one's conclusion is not `success` (*red* —
+endpoint for `event=schedule` and exits **1** when none has fired since the
+workflow was due (*missing*: `created_at` + 8 days) or when the newest one's
+conclusion is not `success` (*red* —
 `failure`, `cancelled` and `timed_out` all count), **3** while it is still
 queued or in progress, **2** when the request cannot be made (refused, rate
 limited, not a runs list), and **0** only on a completed `success`. A token is
@@ -2977,10 +2989,10 @@ not needed (60 unauthenticated requests an hour); `--json` replays a saved list
 response and `--selftest` exercises all eleven verdicts offline (`11/11`, exit
 0), including the due rule. Measured 2026-12-04 00:02 UTC, **before the due
 rule**: live → `missing: no scheduled run has ever fired ... total_count 0`,
-exit **1**; after the rule (00:15 UTC) → `not due yet: the workflow was edited
-too recently for a run`, exit **0**, which is the verdict until the lane's file
-is eight days old; a saved failure response → `red: run 7 (failure,
-cafebabe0000, …) did not succeed`, exit **1**. Kept out of `scripts/verify-invariants` because that gate
+exit **1**; after the rule (00:15 UTC) → `not due yet: ...`, exit **0**, which
+is the verdict until the workflow is eight days old (2026-12-08T15:59:41Z);
+a saved failure response → `red: run 7 (failure, cafebabe0000, …) did not
+succeed`, exit **1**. Kept out of `scripts/verify-invariants` because that gate
 makes no network requests (see the CI-surface notes above).
 `.github/workflows/umbrella-schedule-check.yml` is where it is enforced: a
 job of under two minutes (9 s and 71 s measured) on every push and a daily
@@ -2989,21 +3001,25 @@ run it checks; that cron is on the busiest minute too, so it can itself be
 delayed by minutes, which no verdict depends on), running it with
 `--pending-ok` so a queued or running run is a wait (exit 3 → 0) rather than a
 failure, and the job's `actions: read` token for the runs and commits
-endpoints. An empty schedule is `not due yet` (exit 0) until the lane's own file
-is `--since-days` old (default 8: one weekly period plus a day), so the days
-before the first scheduled run cannot red every push; the cost is that a lane
-which stops firing is flagged a week after its last edit, not the moment it
-misses. Measured 2026-12-04 00:15 UTC: the live check → `not due yet: the
-workflow was edited too recently for a run`, exit **0** (the workflow file is
-newer than eight days), while the saved failure response still reads `red: run 7
-(failure, cafebabe0000, …) did not succeed`, exit **1**.
+endpoints. An empty schedule is `not due yet` (exit 0) until the workflow's own
+`created_at` is `--since-days` old (default 8: one weekly period plus a day;
+2026-12-08T15:59:41Z here), so the days before the first scheduled run
+cannot red every push; the cost is that a lane which stops firing is flagged
+a week after the workflow was created, not the moment it misses. Measured
+2026-12-04 02:15 UTC: the live check → `not due yet: the workflow was
+created 2026-11-30T15:59Z, less than 8 day(s) ago`, exit **0**, while
+`--since-days 3` makes it due and reads `missing: no scheduled run has fired
+since the workflow was due`, exit **1** — the missing path against the real
+API; the saved failure response still reads `red: run 7 (failure,
+cafebabe0000, …) did not succeed`, exit **1**.
 
 The enforcing job is green (run `47237975510`, head `5756b202`, job
 `144721861333` 00:41:17Z→00:41:26Z, **9 s**), and the step log needs admin
 rights, so the step also publishes its verdict as an `::notice title=umbrella
 schedule::` annotation — the public check-runs API reads it back:
-`check-umbrella-schedule: not due yet: the workflow was edited too recently for
-a run …`, which is the step actually having run, not a job that ran nothing.
+`check-umbrella-schedule: not due yet: the workflow was edited too recently
+for a run …` (that run's wording; the message now names `created_at`), which
+is the step actually having run, not a job that ran nothing.
 (The jobs API reports `steps: []` for it, so the annotation is the evidence;
 the same step's `::warning` about `actions/checkout@v4`'s Node 20 being forced
 to Node 24 is the pin every workflow here shares.) A docs-only push then ran
