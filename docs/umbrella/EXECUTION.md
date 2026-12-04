@@ -2939,6 +2939,16 @@ two scheduled runs instead of one run with two jobs, the same two jobs.
 workflow names in `workflow_run`, so neither cron can stop firing unnoticed
 (the older single-workflow check could only watch one).
 
+Verified after the split (head `1e321216`): run `47258237622` is the
+Miri/ASan lane alone, 03:18:57Z→03:21:58Z (**3m01s**, 8 steps) `success`,
+and run `47258237681` is the fuzz job alone, 03:18:59Z→03:33:19Z
+(**14m20s**, 18 steps) `success` with all fifteen fuzz steps green, so each
+workflow runs exactly the job whose trigger fired. The fuzz list drops only
+`scripts/test-umbrella`, the harness the targets never import;
+`umbrella/src/frontend.rs` and `umbrella/src/worker.rs` stay, because
+`trust_record` imports `frontend::Export` and `frames` imports `worker`.
+The schedule check (`47258237701`) passed in 10 s while checking both files.
+
 The push that landed the trigger change (`969d7bf2`) ran the
 lane once, on `master` (run `47244462538`, 01:33:22Z→01:49:04Z, **15m42s**):
 `coverage-guided fuzz targets` 01:33:24Z→01:49:03Z (**15m39s**, 18 steps)
