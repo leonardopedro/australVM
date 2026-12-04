@@ -2939,6 +2939,21 @@ two scheduled runs instead of one run with two jobs, the same two jobs.
 workflow names in `workflow_run`, so neither cron can stop firing unnoticed
 (the older single-workflow check could only watch one).
 
+The capability lane was added to the gate's own job on 2026-12-04 and
+reverted the same day: run `47292689780` (head `a35cf96a`) reached step 10
+with every prerequisite built (`make bridge` and `verify-invariants` green)
+and `HAR02` reported **`fail: 1, gap: 0`** after 120 s, so the demo itself
+failed a check on a runner. The step log needs admin rights, so the failing
+check is not identifiable from the run, and the step was reverted rather
+than left red on an unidentified check. The first attempt
+(`47260898470`, head `e8ed67b3`) ran under `#ocaml` and was red too, but its
+step log also needed admin rights, so whether it was a gap or a failure is
+not known; it was moved to the shell that built the bridge on the guess that
+the offline registry was the difference, and the second run shows that guess
+was not the whole story. A next attempt needs the case's `detail` published
+as an annotation, and the runner's bridge features / umbrella profile
+compared with the local configuration that passed.
+
 Verified after the split (head `1e321216`): run `47258237622` is the
 Miri/ASan lane alone, 03:18:57Z→03:21:58Z (**3m01s**, 8 steps) `success`,
 and run `47258237681` is the fuzz job alone, 03:18:59Z→03:33:19Z
