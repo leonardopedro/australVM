@@ -2921,8 +2921,14 @@ the job with a restore. The job now restores `fuzz/target` with
 because a toolchain move invalidates every fingerprint and a key that ignored
 it would go stale rather than save) and both lockfiles, and prints
 `fuzz/target`'s size as a notice so a build that outgrows the limit is seen.
-The hit itself is not yet measured: the first run is a miss that saves the
-entry. The nightly toolchain (**585 MB**, 10 s) and `cargo-fuzz`'s **2.5 MB**
+The first run with the cache (run `47308845290`, head `459881877`) is the
+measured miss: `restore the fuzz build` takes **0 s**, the first window is
+**445 s** and the job **17m44s** (against 16m03s without the cache), and the
+post-job save takes **6 s**. That first window is *longer* than the 357 s
+earlier run, so the compile varies between runs (297–385 s) and the hit's
+saving is a range, not one number: 297–385 s of a 16–18-minute job, roughly
+**28%**. The hit itself is still not measured. The nightly toolchain
+(**585 MB**, 10 s) and `cargo-fuzz`'s **2.5 MB**
 binary (21 s) stay uncached — 2% of the job. The sibling checkouts are
 load-bearing rather than redundant: the fuzz graph enables no feature that
 uses `arctic`, yet a probe on a synthetic crate shows `cargo metadata` fails
