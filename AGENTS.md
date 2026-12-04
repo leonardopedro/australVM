@@ -590,25 +590,55 @@ shell, so the `nix-shell -p python3 --run …` wrapper is part of each command:
   naming the tool versions and kernel digest (the install step reports cached
   vs installed and its wall time), and re-checks every row through
   `bend <src> --verdict`; on that runner a `[gap]` is a failed job, because
-  the pinned kernel is present.
+  the pinned kernel is present. Its last step runs `--record` into
+  `$RUNNER_TEMP` (recording is an owner commit, so the job never writes into
+  the checkout) and prints the exact table in the job summary with the rows
+  the committed `verdicts.tsv` lacks named, so the pinned-kernel runner
+  produces a verdict for a written-but-unrecorded row instead of leaving the
+  corpus author's expectation in its place. Since 2026-12-03 the corpus has 14 rows:
+  L14.3 added `identity-self-instantiated` (the guide's `idid`, instantiated
+  at its own quantified type), `negative-r-consumer` (the family's field used
+  once) and `negative-r-paradox` (the guide's Curry `app`, refused). Their
+  sources are the guide's measured definitions; this checkout has no `bend`,
+  so the record still holds 11 rows and the checker names the three as
+  `[gap]`s until `--record` runs with the pinned kernel.
 - `scripts/live-erased-check` — L14.2's executable live/erased model
   (`docs/LIVE_ERASED.md`): quantities `0`/`1`/`+`, a closure's captures
   consumed when it is built, packs transparent to the field's quantity, match
   arms joined rather than added, a proof match as a dead region, and
   structural descent on live self-calls (`Nat`, `fix`, `nmatch`; nested
   matches descend by transitivity, an erased self-call needs no descent).
-  Twenty-four built-in cases accept and refuse the shapes the BendTT corpus
+  Thirty-six built-in cases accept and refuse the shapes the BendTT corpus
   records (branch duplication, packs with a closure, capture, erased reuse, a
-  live escape, descent, foreign admission), each refusal by its named rule.
+  live escape, descent, foreign admission), each refusal by its named rule,
+  plus L14.3's three changes behind a declaration: the impredicative `∀` with
+  self-instantiation (`impredicative-*`; outside the declared scope it is
+  `impredicative-outside-scope`), `Type : Type` for that scope with a
+  deterministic conversion budget (`universe-*`, `conversion-*`), and the
+  negative family `R` whose `R → Empty` field is consumed once
+  (`negative-r-*`, `empty-live-witness`). The declarative rules are
+  `docs/LIVE_ERASED.md`.
   A foreign or legacy call needs a separately admitted declaration
   (`Ξ(f) = (q, A, B)`); no declaration is `foreign-unmodelled`, and an affine
   value may not enter a declared `+` parameter (`foreign-copy-admission`).
-  Four falsification controls: a permissive `close` must flip exactly the
-  three affine-copy refusals, a permissive descent exactly the two descent
-  refusals, a counted dead use must break the runtime-erasure invariant (an
-  erased binder contributes zero usage; `test/LiquidErasureTest.ml` measures
-  the compiler side separately), and a permissive foreign admission must flip
-  exactly the copy-admission refusal while an unmodelled call stays refused.
+  Eight falsification controls: a permissive `close` must flip exactly the
+  five affine-copy refusals, a permissive descent exactly the two descent
+  refusals, a granted impredicative scope exactly the outside-scope refusal
+  (not the universe rule), a granted `Type : Type` exactly the
+  stratification refusal, a removed conversion budget both conversions, a
+  counted dead use must break the runtime-erasure invariant (an erased binder
+  contributes zero usage; `test/LiquidErasureTest.ml` measures the compiler
+  side separately), and a permissive foreign admission must flip exactly the
+  copy-admission refusal while an unmodelled call stays refused.
+  The wrong-erasure control (`erase_with`) is the lowering the erasure rule
+  owes, measured over every case: a type binder (`tlam`), a type argument
+  (`tapp`) and a proof-typed `lam`/`let` must all be gone from the lowered
+  term, so its runtime binder count equals the source's non-`0` binders and
+  no `tyarg` reaches live code. Keeping only the dead argument's *binding*
+  trips the first measure and keeping only its *value* trips the second, each
+  independently, on `erased-argument-applied` (one dead binder, one live one);
+  a term with no dead binder is the control for the control and the two wrong
+  lowerings agree with the correct one there.
   Each control restores the rule and requires the original verdicts again. It
   also states the relation to
   `LinearityCheck`'s exact-consumption permission as a verdict table: the
@@ -619,6 +649,26 @@ shell, so the `nix-shell -p python3 --run …` wrapper is part of each command:
   2026-12-03 (LiquidDependent/Family/IndexTypes/Erasure/Descent suites, 51
   tests, all OK against the built binary) and is a correspondence of the
   exercised shapes, not a proof that both implement one rule.
+- `scripts/check-live-erased-lean` — L14.4: runs
+  `mm0/live_erased/Boundary.lean`, the Lean mechanization of the model's
+  *usage* core (`uses`, `accepts`, `erase`) and of the typed core's
+  operational half (`namespace Typed`: `Ty`/`Tm`, `Has`, `Value`, `Step`, the
+  `ren`/`lift` + `substAt` substitution with `subst_has`, and
+  `progress`/`preservation` over De Bruijn terms). It pins twenty-three
+  theorems by name, requires `#print axioms` to hold each to Lean's standard
+  axioms, and its `--selftest` requires a dropped audit line and an injected
+  `sorry` to be refused. The usage half's findings are `curry_refused` /
+  `curry_copies_the_field`, `capture_refused`, `id_at_own_type_accepted`, and
+  `erase_preserves_live_uses` / `erase_preserves_acceptance`; the typed half's
+  are `get_append_left`/`get_append_right`, `ren_has`, `has_append_shift`,
+  `subst_has`, `value_of_fn_type`, `progress`, `preservation` and the identity
+  instances `id_has`/`id_applied_has`/`id_progress`/`id_preservation`. The two
+  halves are **not** composed: `Has` carries no quantity, so nothing yet says
+  an accepted term is typable; termination, the remaining consistency
+  statement and the parser/foreign/CPS boundaries are also **not** mechanized
+  and are listed as trusted imports in `docs/LIVE_ERASED.md`. Uses `lean` from
+  PATH or `nix build .#lean`; absent both it is a `[gap]`, never a pass. `make
+  live-erased` runs it after the Python model.
 - `scripts/w3-emitter-drift-control` — the §W3 negative control that goes through
   the gate itself: it rewrites `isa`'s emitter cell in a copy of the plan to name
   a command `EMITTERS` does not hold for that row and requires

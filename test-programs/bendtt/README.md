@@ -19,17 +19,26 @@ BendTT kernel is expected to answer, against one pinned kernel, so a future
   measure branch duplication and packs containing a closure: duplication in
   both match arms is accepted, duplication on one path is refused, a pack
   holding a live closure is accepted, and applying the closure from a pack
-  twice is refused.
-- All eleven sources are written against the pinned guide's surface.
+  twice is refused. Three cases added for L14.3's features take their sources
+  from the pinned guide's own measured examples: the polymorphic identity
+  instantiated at its own quantified type (`identity-self-instantiated`), the
+  negative family `R` with a valid one-use consumer (`negative-r-consumer`),
+  and the same family's Curry-paradox consumer (`negative-r-paradox`, refused
+  because `f` is used twice).
+- All fourteen sources are written against the pinned guide's surface.
 - `verdicts.tsv` is the measured record, written by `--record`: Bend 2.0.40 and
   a kernel built from the pinned `bendtt.lean` with Lean v4.34.0. All eleven
-  rows matched `expected` — seven `accepted`, and the four refusals
+  recorded rows matched `expected` — seven `accepted`, and the four refusals
   `self-application-copies`, `live-escape`, `branch-duplication-refused` and
   `pack-closure-copy` (`consumed more than once`, or a live match on a `-`
-  scrutinee for the escape). The checker still reads the record back: a row
-  missing from it is a `[gap]` naming that row, and a record that contradicts
-  `expected`, names a row outside the corpus, or carries a `kernel_sha256`
-  other than the pin is refused.
+  scrutinee for the escape). The three L14.3 rows are written but **not
+  recorded**: this checkout has no `bend`, so their expected verdicts are the
+  guide's measured results for the same definitions, and the checker reports
+  each as a `[gap]` naming it until a runner with the pinned kernel re-records
+  them. The checker still reads the record back: a row missing from it is a
+  `[gap]` naming that row, and a record that contradicts `expected`, names a
+  row outside the corpus, or carries a `kernel_sha256` other than the pin is
+  refused.
 
 ## Running it
 
@@ -59,13 +68,19 @@ cache `~/.bend/bendtt` under keys naming the Lean and Bun versions and the
 kernel digest. The install step reports cached vs installed, with its wall
 time, in the job summary. It then re-checks every recorded row through
 `bend <source> --verdict`; a `[gap]` on that runner fails the job, because the
-pinned kernel is present, and a changed verdict fails it too. The tamper
+pinned kernel is present, and a changed verdict fails it too. Its last step
+runs `--record` into the runner's temporary directory — recording is an owner
+commit, so the job never writes into the checkout — and prints the exact table
+in the job summary, naming the rows the committed `verdicts.tsv` is missing.
+That is how the three L14.3 rows get a verdict from the pinned kernel rather
+than from the corpus author's expectation. The tamper
 control flips one `expected` cell in a scratch copy and requires exit 1 naming
 that row, so a check that stopped reading the corpus fails the job.
 
 ## What is still open in L14.1
 
-The verdicts are recorded, every expected row matched, and the card's choice is
+The eleven L14.1/L14.2 verdicts are recorded and every expected row matched;
+the three L14.3 rows await a runner with the pinned kernel. The card's choice is
 made: elaborate the shared **proof-only** subset to the BendTT checker. The
 corpus supports it — every ghost case is accepted and the refusals fall exactly
 on the live boundary rules `bendtt.lean` states — while Austral's live terms

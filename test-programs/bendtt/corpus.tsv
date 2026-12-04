@@ -2,6 +2,9 @@ id	case	axis	expected	source	status	note
 dependent-case-transport	dependent case and equality transport	ghost	accepted	dependent-case-transport.bend	written	a motive refines in each case and rewrites along a checked equality
 identity-at-own-type	polymorphic identity applied at its own type	ghost	accepted	identity.bend	written	a closed equality proof of `id(U32, 7) == 7`
 negative-recursive-r	negative recursive family R with a field R -> Empty	ghost	accepted	negative-recursive-r.bend	written	the family is legal; its recursion does not build an Empty
+identity-self-instantiated	the polymorphic identity instantiated at its own type	ghost	accepted	identity-self-instantiated.bend	written	`id` is applied at `@-A: Type -> @_: A -> A`, the type of `id` itself
+negative-r-consumer	negative family R with a valid one-use consumer	ghost	accepted	negative-r-consumer.bend	written	the field closure `f` is applied once to a once-used argument
+negative-r-paradox	Curry's paradox for the negative family	live	refused	negative-r-paradox.bend	written	`f` is called and also used to rebuild its argument (`consumed more than once`)
 unpack-once	unpack returns the field exactly once	ghost	accepted	unpack-once.bend	written	one affine use of the packed field
 self-application-copies	self-application trying to copy a closure	live	refused	self-application.bend	written	a closure is Type (affine), so applying it twice is refused
 erased-only-stress	erased-only proof term under repeated use	ghost	accepted	erased-only-stress.bend	written	reuse of a `&0`/`-A` term costs no live use

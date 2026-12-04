@@ -283,8 +283,16 @@ TREE_LOCK := .tree.lock
 # the failure mode this script exists to avoid. It decides its own cases, two
 # controls and the relation to `LinearityCheck`'s exact-consumption rule.
 .PHONY: live-erased
+# The model decides its cases and its falsification controls; the Lean prototype
+# (`mm0/live_erased/Boundary.lean`) mechanizes the usage core, the erasure step,
+# and the typed core's progress and preservation. Both run here: a model that is
+# only described in docs and never executed is the failure mode the script
+# exists to avoid, and a prototype that is never checked is the same failure one
+# level down. `check-live-erased-lean` reports a `[gap]` when no lean and no nix
+# can be found, never a pass.
 live-erased:
 	@python3 scripts/live-erased-check
+	@scripts/check-live-erased-lean
 
 .PHONY: test
 test:

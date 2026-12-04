@@ -20,6 +20,12 @@
 # red job. The recorded-verdict `[gap]` the checker prints on a host without
 # `bend` is deliberately not reachable here: this runner installs the pinned
 # toolchain, so the job's result is the measurement.
+#
+# Recording is still an owner commit, so the job does not write into the
+# checkout. Its last step runs `--record` on this runner and prints the exact
+# table, with the rows the committed `verdicts.tsv` lacks named: that is how a
+# written-but-unrecorded row gets its verdict from the pinned kernel instead of
+# from the corpus author's expectation, and the summary is the artifact.
 name: BendTT cross-check
 
 on:
@@ -178,3 +184,46 @@ jobs:
             echo
             echo "Bun: ${BUN_SETUP:-unknown}."
           } >> "$GITHUB_STEP_SUMMARY"
+
+      # The record is an owner commit, so this runner does not write into the
+      # checkout. It does produce the table on the runner the pin describes:
+      # `--record` re-measures every written row, refuses a row whose verdict
+      # disagrees with `expected`, and validates the file it just wrote. The
+      # result goes to the job summary, with the rows the committed table is
+      # missing named, because a row that exists only in the summary has still
+      # not been recorded.
+      - name: record the verdicts the committed table is missing
+        run: |
+          set -euo pipefail
+          python3 scripts/bendtt-crosscheck --record "$RUNNER_TEMP/bendtt-verdicts.tsv"
+          committed=test-programs/bendtt/verdicts.tsv
+          missing=$(comm -23 \
+            <(tail -n +2 "$RUNNER_TEMP/bendtt-verdicts.tsv" | cut -f1 | sort) \
+            <(tail -n +2 "$committed" | cut -f1 | sort) || true)
+          extra=$(comm -13 \
+            <(tail -n +2 "$RUNNER_TEMP/bendtt-verdicts.tsv" | cut -f1 | sort) \
+            <(tail -n +2 "$committed" | cut -f1 | sort) || true)
+          {
+            echo
+            echo "### BendTT verdict record (measured on this runner)"
+            echo
+            echo 'Commit this file as `test-programs/bendtt/verdicts.tsv` to record the verdicts; the run above only measures them.'
+            echo
+            echo '```tsv'
+            cat "$RUNNER_TEMP/bendtt-verdicts.tsv"
+            echo '```'
+            echo
+            if [ -n "$missing" ]; then
+              echo "Rows measured but missing from the committed table: $(echo $missing | tr ' ' ',')"
+            else
+              echo 'The committed table holds every written row.'
+            fi
+            if [ -n "$extra" ]; then
+              echo
+              echo "Rows in the committed table with no written source: $(echo $extra | tr ' ' ',')"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ -n "$extra" ]; then
+            echo "::error title=BendTT verdict record::the committed table names rows with no written source: $extra"
+            exit 1
+          fi

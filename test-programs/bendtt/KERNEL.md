@@ -19,9 +19,12 @@ particular checker, not about whatever `bend` happens to be installed.
 
 ## Recorded verdicts (2026-12-03)
 
-`verdicts.tsv` records all eleven cases, measured with Bend 2.0.40 and a kernel
-built from the pinned `bend2/bendtt.lean` (sha256 verified above) with Lean
-v4.34.0. Every `expected` cell matched: seven `accepted`, and the four
+`verdicts.tsv` records eleven of the fourteen written cases, measured with Bend
+2.0.40 and a kernel built from the pinned `bend2/bendtt.lean` (sha256 verified
+above) with Lean v4.34.0; the three L14.3 rows
+(`identity-self-instantiated`, `negative-r-consumer`, `negative-r-paradox`)
+are written from the guide's measured definitions and are reported as `[gap]`s
+naming them until re-recorded. Every recorded `expected` cell matched: seven `accepted`, and the four
 `refused` terms — `SOME PROOFS FAIL` for a closure consumed twice
 (`self-application-copies`, `branch-duplication-refused`,
 `pack-closure-copy`) and for a live match on an erased proof (`live-escape`).
@@ -36,6 +39,9 @@ re-check as a `[gap]`, never as a pass. CI does not leave it there:
 pinned revision, verifies this kernel's sha256, installs Lean v4.34.0 and Bun,
 and caches `~/.elan` plus `safe.ts`'s own kernel cache (`~/.bend/bendtt`, keyed
 by Lean version and kernel digest), then runs `bend <source> --verdict` for
-every row. A `[gap]` or a changed verdict fails that job. A host with the
-pinned Bend checkout (or `BENDTT` set to a kernel built from the pinned
-`bendtt.lean`) can re-check and re-record the same way.
+every row. A `[gap]` or a changed verdict fails that job. Its last step runs
+`--record` on that runner and prints the exact table, with the rows the
+committed `verdicts.tsv` lacks named; writing the file remains an owner commit,
+so the job never touches the checkout. A host with the pinned Bend checkout (or
+`BENDTT` set to a kernel built from the pinned `bendtt.lean`) can re-check and
+re-record the same way.

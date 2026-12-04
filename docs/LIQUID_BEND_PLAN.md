@@ -1157,8 +1157,8 @@ declared duplicable parameter is `foreign-copy-admission`, and a declared
 an affine foreign result that cannot be used twice, and a control makes
 admission permissive and requires exactly the copy-admission refusal to flip
 while an unmodelled call stays refused. `python3
-scripts/live-erased-check` runs the suite, four controls and the relation,
-and `make test` depends on it.
+scripts/live-erased-check` runs the suite, the controls (seven since L14.3)
+and the relation, and `make test` depends on it.
 
 **Agreement with the small positive L12 corpus (2026-12-03, measured).** The
 model's accepted shapes are the ones the compiler's dependent/index suites
@@ -1196,6 +1196,63 @@ consumer. It refuses repeated closure use, a live witness of `Empty`, an
 unsupported opaque model and a required conversion that runs out of budget.
 The ordinary Liquid/v1 kernel build exercises the unchanged profile.
 
+**Started and measured (2026-12-03).** The three changes are in
+`scripts/live-erased-check`'s model, each admitted only by a declaration on
+the case, so the ordinary profile is the absence of those declarations:
+`scope: "impredicative"` forms the type-level `∀`, `type_in_type` adds the
+`Type : Type` rule to that scope, and `datatypes: {R: …}` admits the negative
+family whose field is `R → Empty`. Eleven cases were added (thirty-five in
+total, before L14.4's case below): `impredicative-id-self-instantiated` instantiates the polymorphic
+identity `∀a:Type 0. a → a` at its own quantified type and is accepted,
+`impredicative-id-copied` applies it twice and is `closure-copied`,
+`impredicative-outside-scope` forms the `∀` without the declaration and is
+refused, `universe-in-own-universe` is accepted under the declared rule while
+`universe-stratified` is refused without it, `conversion-within-budget`
+converts a 2-step erased index against the 4-step budget while
+`conversion-budget-exhausted` refuses a 9-step one, `negative-r-consumer`
+applies the family's field closure once and is accepted, `negative-r-copied`
+applies it twice (`closure-copied`), `empty-live-witness` eliminates a proof
+at a live result (`live-match-on-erased`), and `negative-r-unadmitted` uses
+the family with no declaration. Three more controls join the four: granting
+the scope must flip exactly the outside-scope refusal and not the universe
+rule, granting `Type : Type` must flip exactly the stratification refusal,
+and removing the budget must accept both conversions; each restores the
+rule. `python3 scripts/live-erased-check` exits 0 with `36 case(s) held, no
+refusal escaped` (the 36th is L14.4's wrong-erasure case, below), and each new
+case carries a `RELATION` row with its
+exact-consumption verdict, which agrees with the model's (so the divergent set
+stays the two named shapes).
+
+This is the L12-side model, not new BendTT coverage: L14.1's decision
+elaborates only the shared proof-only subset, and nothing here claims the
+pinned kernel checks these terms. What the conversion rule models is a
+*deterministic step count* through erased indices — not a normalizer, not a
+proof of conversion — and `rmatch` models the negative family's elimination
+rule, not a compiled constructor layout.
+
+**The BendTT corpus took the same two features (2026-12-03).** Three sources
+join `test-programs/bendtt/`, copied from the pinned guide's own measured
+examples rather than retyped: `identity-self-instantiated.bend` (the guide's
+`idid`, `id` applied at `@-A: Type -> @_: A -> A`), `negative-r-consumer.bend`
+(the family's field applied exactly once) and `negative-r-paradox.bend` (the
+guide's Curry `app`, refused because `f` is called and also used to rebuild its
+argument). `python3 scripts/bendtt-crosscheck` now reports 14 cases, 14 written,
+11 recorded, and `[gap]`s naming the three new rows: this checkout has no
+`bend`, so their expected verdicts are the guide's measured results for the
+same definitions and are not recorded here. The selftest (19 checks) and
+tamper control still hold, and `verdicts.tsv` is unchanged — recording stays a
+`--record` on a runner with the pinned kernel, never a hand edit. That runner
+now produces the record instead of only re-checking one: the workflow's last
+step runs `--record` into `$RUNNER_TEMP` and prints the exact table in the job
+summary with the rows the committed table lacks named, because writing
+`verdicts.tsv` is still an owner commit.
+
+**The ordinary profile was re-measured unchanged on 2026-12-03**, after these
+additions: `LiquidDependentTest` 9 OK, `LiquidErasureTest` 2 OK (the
+byte-identical CPS probe) and `LiquidDescentTest` 6 OK, each built before this
+card and unaffected by it. That is the kernel-side half of the exit's last
+sentence; L14.4 is where any of it becomes a guarantee.
+
 ### L14.4 — Prove the checker boundary before making the profile a guarantee
 
 **Depends on L14.3.** Either prove source elaboration preserves typing,
@@ -1216,6 +1273,52 @@ executable subset it advertises. The corpus includes a minimal paradox-style
 live escape, one capture error and a wrong erased layout check. The retained
 proof does not claim host progress or native semantics that are outside its
 model. Longer compiler proof chains proceed through PC05–PC15 as applicable.
+
+**Started and measured (2026-12-03).** Step 1 mechanizes the half the refusals
+rest on — the usage rule — in `mm0/live_erased/Boundary.lean` (Lean 4.30, no
+Mathlib): `uses` counts live occurrences with a `tapp` argument as the dead
+position it is, `accepts` states the quantity rule (`dead` = zero live uses,
+`live` ≤ 1, `many` unbound; `rmatch` binds the negative family's field as
+`live`), and `erase` drops dead arguments. Eleven theorems are pinned:
+`curry_refused` and `curry_copies_the_field` (the field occurs twice in
+`match r { Fold f => f(Fold f) }`), `capture_refused`, `id_at_own_type_accepted`,
+`erase_preserves_live_uses`, `erase_preserves_acceptance` (the erasure
+correspondence for this core), `dead_argument_is_uncounted`,
+`many_binder_may_copy`, `erased_binder_may_not_be_used_live`, `id_accepted` and
+`erased_id_at_own_type`. `scripts/check-live-erased-lean` runs the file, holds
+every theorem to `#print axioms` (only `propext`, reached through structural
+induction), and its `--selftest` requires a dropped audit line and an injected
+`sorry` to be refused; absent lean and nix it is a `[gap]`. `make live-erased`
+(and so `make test`) now runs it after the model.
+
+**Step 2 (2026-12-03)** adds the typed core's operational half in the same
+file, `namespace Typed`: a first-order type language (`data`, `fn q A B`,
+`proof`), De Bruijn terms, the judgment `Has`, `Value`, call-by-value `Step`,
+and the substitution machinery the two theorems need — `get_append_left` /
+`get_append_right`, `ren`/`lift`, `has_append_shift` (weakening), `substAt` and
+`subst_has` — then `value_of_fn_type`, `progress` and `preservation`, with the
+identity's `id_has` / `id_applied_has` / `id_progress` / `id_preservation`.
+Terms are De Bruijn indexed, so substitution is capture-free by construction
+and `subst_has` needs no freshness side condition; `#print axioms` shows only
+`propext`/`Quot.sound`. The gate pins **twenty-three** theorems (eleven usage,
+twelve typed). The two halves are not composed: `Has` carries no quantity, so
+nothing here says an `accepts` term is typable.
+
+**The wrong-erasure case (2026-12-03)** is the lowering half of the exit, in
+`scripts/live-erased-check`: `erase_with` drops every type binder (`tlam`),
+type argument (`tapp`) and proof-typed `lam`/`let`, so the lowered term's
+runtime binder count equals the source's non-`0` binders and no `tyarg`
+reaches live code. A lowering that keeps only a dead argument's *binding* is
+refuted by the first measure, one that keeps only its *value* by the second,
+and both agree with the correct lowering on a term with no dead binder. The
+new accepted case is `erased-argument-applied` (one dead binder, one live
+one): the suite is now **36 cases and 8 controls**. **Not claimed:** the
+composition of typed and usage judgments; no live termination; no consistency
+statement beyond the Curry refusal; and no statement about the parser, the
+foreign models or CPS/Cranelift. The corpus now carries the exit's three
+shapes — the paradox (`negative-r-copied`, `negative-r-paradox`), the capture
+error (`capture-twice`) and the wrong erased layout — and the remaining
+recording work is the three BendTT rows on a runner with the pinned kernel.
 
 ## 6. Runtime features that can reuse AustralVM's host
 
