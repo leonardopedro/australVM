@@ -29,6 +29,7 @@ extern char* list_compiled_function_names(void);
 extern void cranelift_free_string(char* s);
 extern char* austral_unf_translate(const char* src);
 extern char* austral_defeq_translate(const char* src_a, const char* src_b);
+extern char* hardware_bounds_gate(const char* plan_json, const char* outdir);
 extern void set_allow_all(void);
 extern void set_link_time_imports(int on);
 extern int64_t safestos_load_auth_manifest(const unsigned char* ptr, size_t len);
@@ -122,6 +123,23 @@ CAMLprim value ocaml_austral_defeq(value src_a, value src_b) {
     CAMLparam2(src_a, src_b);
     CAMLlocal2(some, str);
     char* json = austral_defeq_translate(String_val(src_a), String_val(src_b));
+    if (json == NULL) {
+        CAMLreturn(Val_int(0)); /* None */
+    }
+    str = caml_copy_string(json);
+    cranelift_free_string(json);
+    some = caml_alloc(1, 0);
+    Store_field(some, 0, str);
+    CAMLreturn(some); /* Some json */
+}
+
+/* UL4b: gate a placement plan the compiler built from its own lowering.
+   Returns the verdict JSON as an OCaml string option, or None when the bridge
+   could not answer (a refusal, never a pass). */
+CAMLprim value ocaml_hardware_gate(value plan_json, value outdir) {
+    CAMLparam2(plan_json, outdir);
+    CAMLlocal2(some, str);
+    char* json = hardware_bounds_gate(String_val(plan_json), String_val(outdir));
     if (json == NULL) {
         CAMLreturn(Val_int(0)); /* None */
     }

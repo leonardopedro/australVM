@@ -102,6 +102,24 @@ in-process via native `uk_*` symbols registered in the JIT.
   `dune: command not found` arriving after `make bridge` had already rebuilt
   cargo.
 
+- **UL4b hardware build gate (`hardware-gate`, on by default).** `Compiler.ml`
+  calls `gate_hardware_bounds` before it lowers a module, so a build that has no
+  certificate does not happen. `lib/HardwareBoundsGate.ml` walks the monomorphic
+  AST into a `PlacementPlan` (parameters, `let`s, destructured bindings and
+  temporaries are one word each with half-open live intervals, plus the pass's
+  own per-node arena — N10); `safestos/cranelift/src/hardware_gate.rs` hands it
+  to `prob_kernel::buildgate::gate_build`, which derives the
+  `E6002`/`E6003`/`E6009`/`E6010`/`E6029`/`E6033` obligations and consumes a
+  DIMACS/LRAT certificate. A refusal is `E6009`/`E6029`/`E6034` on stderr with no
+  source; `E6035` means the plan itself could not be read. `AUSTRAL_HW_MACHINE`
+  and `AUSTRAL_HW_HOST` select the profiles (a JSON path or the JSON text;
+  default is the kernel's shipped H100 + host SKUs) and `AUSTRAL_HW_CERT_DIR`
+  writes `<module>.cnf`/`<module>.lrat` next to the build — re-check them with
+  `unfer`'s `cargo run -p prob_kernel --example lrat_check -- <cnf> <lrat>`.
+  That walk claims **no** stage seam (seams belong to a declared SIRK/PCNL lane,
+  derived by the kernel's emitter); `tests/hardware_gate.rs` covers admission, a
+  capacity refusal, an unawaited seam, a bad plan, and the written pair.
+
 ## Scripts & gates
 
 Everything under `scripts/`; `python3` is not on `PATH` in a bare NixOS

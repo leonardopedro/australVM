@@ -20,6 +20,7 @@ external c_execute_function_2 : int64 -> int64 -> int64 -> int64 = "ocaml_execut
 external c_last_error : unit -> string option = "ocaml_cranelift_last_error"
 external c_austral_unf : string -> string option = "ocaml_austral_unf"
 external c_austral_defeq : string -> string -> string option = "ocaml_austral_defeq"
+external c_hardware_gate : string -> string -> string option = "ocaml_hardware_gate"
 external c_lookup_function : string -> int64 = "ocaml_lookup_function"
 external c_list_function_names : unit -> string = "ocaml_list_function_names"
 external c_set_allow_all : unit -> unit = "ocaml_set_allow_all"
@@ -173,3 +174,10 @@ let austral_unf_json (src: string) : string option =
     the certificate Deltanet_plugin's conversion gate acts on. *)
 let austral_defeq_json (src_a: string) (src_b: string) : string option =
   c_austral_defeq src_a src_b
+
+(** UL4b: the hardware build gate. `json` is the `PlacementPlan` the compiler
+    built from its own lowering (`HardwareBoundsGate.plan_json`); `outdir`, when
+    non-empty, receives the DIMACS/LRAT certificate next to the module. `None`
+    means the bridge did not answer, which is a refusal. *)
+let hardware_gate (plan_json: string) (outdir: string) : string option =
+  c_hardware_gate plan_json outdir

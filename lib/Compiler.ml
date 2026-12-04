@@ -255,6 +255,59 @@ let prepare_module ?(after_typing = fun (_: typed_module) -> ())
               prepared_typed = typed;
               prepared_mono = mono }))
 
+(* UL4b: a module is emitted only with a hardware certificate.
+
+   `HardwareBoundsGate` builds the placement plan from the monomorphic AST (the
+   only stage that knows what the lowering places) and the Rust pass gates it
+   against the declared SKU, returning a DIMACS/LRAT certificate. A refusal is
+   not a warning: there is no source and no certificate, so the build stops
+   here. `AUSTRAL_HW_MACHINE`/`AUSTRAL_HW_HOST` select the profiles (a JSON path
+   or the JSON itself); `AUSTRAL_HW_CERT_DIR` is where the pair is written. *)
+let gate_hardware_bounds (mono: mono_module) : unit =
+  let outdir =
+    match Sys.getenv_opt "AUSTRAL_HW_CERT_DIR" with
+    | Some dir -> dir
+    | None -> ""
+  in
+  match HardwareBoundsGate.gate ~outdir mono with
+  | None ->
+    let reason =
+      match CamlCompiler_rust_bridge.last_jit_error () with
+      | Some message -> message
+      | None -> "the Rust bridge is unavailable"
+    in
+    austral_raise GenericError [
+      ErrorText.Text "The hardware build gate did not answer, so this module has no \
+                      UL4b certificate: ";
+      ErrorText.Text reason;
+      ErrorText.Break;
+      ErrorText.Text "No module was emitted. A build is admitted only with a \
+                      certificate; a tree without the bridge cannot produce one." ]
+  | Some verdict when verdict.HardwareBoundsGate.v_admitted ->
+    if verdict.HardwareBoundsGate.v_goals > 0 then begin
+      let certificate =
+        match verdict.HardwareBoundsGate.v_sha256 with
+        | Some sha -> Printf.sprintf "sha256 %s" sha
+        | None -> "no certificate (the module places nothing)"
+      in
+      let artifacts =
+        match verdict.HardwareBoundsGate.v_lrat with
+        | Some path -> Printf.sprintf ", LRAT %s" path
+        | None -> ""
+      in
+      Printf.eprintf "HW GATE: %s admitted (%d goal(s), %s%s)\n%!"
+        verdict.HardwareBoundsGate.v_module
+        verdict.HardwareBoundsGate.v_goals certificate artifacts
+    end
+  | Some verdict ->
+    austral_raise GenericError [
+      ErrorText.Text "The hardware build gate refused this module, so no source and \
+                      no certificate exist for it: ";
+      ErrorText.Text (HardwareBoundsGate.describe verdict);
+      ErrorText.Break;
+      ErrorText.Text "The declared SKU does not meet the bound this lowering \
+                      claims; nothing is emitted and nothing is certified." ]
+
 let rec compile_mod (c: compiler) (source: module_source): compiler =
   with_frame "Compile module"
     (fun _ ->
@@ -275,6 +328,8 @@ let rec compile_mod (c: compiler) (source: module_source): compiler =
       let (env, prepared) = prepare_module ~after_typing env source in
       let mono: mono_module = prepared.prepared_mono in
       (fun () ->
+          (* UL4b: no certificate, no emission. *)
+          gate_hardware_bounds mono;
           (* Phase 7: CPS JIT Integration Path *)
           if !use_cps_jit then begin
             if !emit_cps_only then begin
