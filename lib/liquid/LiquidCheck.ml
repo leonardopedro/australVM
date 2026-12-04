@@ -402,6 +402,16 @@ let check (m : typed_module) : Compiler_plugin.verdict =
     | Some o ->
        Some (LiquidWhy3.verdict ~where_:"the L11d.2 split VCs" o)
   in
+  (* L11d.2: the split lane's verdict is reported but never upgrades the MM0
+     artifact — they are different claims over different vocabularies. Only a
+     refusal/unknown is a compiler verdict here; a missing engine is the
+     structured skip `LiquidWhy3.verdict` already words. *)
+  let split_verdict =
+    match why3_split with
+    | None -> None
+    | Some o ->
+       Some (LiquidWhy3.verdict ~where_:"the L11d.2 split VCs" o)
+  in
   match check_module ~bound:[ "result" ] m with
   | Some msg -> Compiler_plugin.VerdictReject msg
   | None ->
