@@ -2992,12 +2992,12 @@ Friday) fixes 1 as Monday (POSIX five fields, the 5-minute floor and no
 unsupported). None of the **five** workflows with a schedule has a `timezone:`
 key (re-counted 2026-12-04 after the split: `umbrella-weekly` 04:00,
 `umbrella-fuzz` 04:00, `w9-isa-model` 06:00, `pkg-chain` 07:00 and the daily
-`umbrella-schedule-check` 08:00), and the `schedule` event defaults to UTC, so
+`umbrella-schedule-check` 20:00), and the `schedule` event defaults to UTC, so
 "Mondays 04:00 UTC" is what GitHub runs. GitHub added an optional IANA
 `timezone:` next to `cron` in March 2026; it is deliberately unused here
 because UTC has no DST transition (a local-time schedule in a DST zone can skip
 an hour, and GitHub's own example moves a 02:30 schedule to 03:00), and every
-margin in the check (the four hours, `--since-days` 8) is stated in UTC.
+margin in the check (the sixteen hours, `--since-days` 8) is stated in UTC.
 GitHub reads the trigger only from the file on the **default
 branch** and runs scheduled workflows only there, so the file's
 2026-11-30T14:46:03Z landing (`cd9ab76f`, a Monday whose 04:00 UTC had already
@@ -3013,16 +3013,26 @@ Re-verified on 2026-12-04 (about 04:10 UTC), after the split: both lanes are
 2026-11-30T15:59:41Z (due 2026-12-08T15:59:41Z) and `umbrella-fuzz`
 2026-12-04T03:18:55Z (due 2026-12-12T03:18:55Z) — so the first Monday run on
 2026-12-07 04:00 UTC arrives before either is due and cannot be flagged
-`missing`. The daily check's own next fire is 2026-12-04T08:00Z; with both
-lanes younger than `--since-days` 8 and no scheduled run, it reports "not due
-yet" and exits 0.
+`missing`. Re-verified again at 08:55 UTC the same day: the weekly lane has
+**33** runs (the newest is the split's `47258237622`, 03:18:57Z, still a
+`push`), `?event=schedule` is still 0 for both lanes, and the check's own
+08:00 slot had **not** fired by then (55 minutes late). The daily slot is now
+20:00 UTC, sixteen hours after the lanes' 04:00.
 
 Three documented failures are not about the cron expression and belong to the
 same reading: GitHub delays scheduled runs under load — the start of every hour
 is the busiest minute, which is the minute all five crons pick — and may drop
-queued jobs; a public repository's schedule is auto-disabled after 60 days with
-no repository activity, and a commit that changes the cron reactivates it (a
-cron edit is the documented re-enable, a push alone is not). So a
+queued jobs. Measured on this repository's own scheduled history: the
+`w9-isa-model` 06:00 Monday cron fired at 15:19Z (2026-11-16), 17:45Z
+(2026-11-23) and 18:48Z (2026-11-30) — 9h19m, 11h45m and 12h48m late, with
+`0 6 * * 1` unchanged in the file since before all three (`f812b46fa`), and
+the check's 08:00 slot above is 55 minutes late so far. So "four hours after"
+was inside the delay, and the check's daily slot moved to 20:00 (04:00 + the
+largest observed 12h48m = 16:48) so a delayed lane run is not read as
+`missing` on a due week; no cron time rules out a longer delay. A public
+repository's schedule is auto-disabled after 60 days with no repository
+activity, and a commit that changes the cron reactivates it (a cron edit is
+the documented re-enable, a push alone is not). So a
 `missing` verdict can mean a dropped or disabled run, not a wrong cron; the
 check flags that the run did not happen, and `--since-days` 8 is the 7-day
 period plus a day, so a dropped run is caught after about a week.
@@ -3066,11 +3076,12 @@ failed`, the ten being the pre-existing PC08/PC11/W9/W1/memsafe/LFI host gaps;
 counts `check "…"` and this is a `check_py`.
 `.github/workflows/umbrella-schedule-check.yml` is where it is enforced: a
 job of under two minutes (9 s, 10 s and 71 s measured) on every push, a daily
-08:00 UTC cron (four hours after the lane's 04:00, so it is not racing the
-run it checks; that cron is on the busiest minute too, so it can itself be
-delayed by minutes, which no verdict depends on), and a `workflow_run` trigger
-on `Umbrella weekly deep checks`'s `completed` type, so a red scheduled run
-is flagged minutes after it ends rather than at the next push or 08:00. That
+20:00 UTC cron (sixteen hours after the lanes' 04:00 slot, because the
+repository's own scheduled runs have landed up to 12h48m late, so four hours
+was inside the delay; that cron is on the busiest minute too, so it can itself
+be delayed, which no verdict depends on), and a `workflow_run` trigger
+on both lanes' `completed` type, so a red scheduled run
+is flagged minutes after it ends rather than at the next push or 20:00. That
 event fires for every lane run, so the job's `if:` (`github.event_name !=
 'workflow_run' || github.event.workflow_run.event == 'schedule'`) skips the
 lane's push and pull-request completions instead of re-checking; the name is
