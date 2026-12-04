@@ -10,25 +10,40 @@ that tells them apart — is there a scheduled run, and did it pass?
     scripts/check-umbrella-schedule                     # origin's repository
     scripts/check-umbrella-schedule --repo OWNER/NAME
     scripts/check-umbrella-schedule --json saved.json    # offline replay
+    scripts/check-umbrella-schedule --pending-ok          # a running run is not a failure
     scripts/check-umbrella-schedule --selftest
 
+`.github/workflows/umbrella-schedule-check.yml` runs it daily (08:00 UTC,
+four hours after the lane's cron) and on every push with `--pending-ok`, so a
+red or missing scheduled run fails a job within a day instead of waiting to be
+noticed.
+
 Verdicts:
-    0  the newest scheduled run completed successfully
-    1  missing (no scheduled run has ever fired) or red (its conclusion is not
-       `success`) — this is the flag the check exists for
+    0  the newest scheduled run completed successfully, or the schedule is not
+       due yet (see below)
+    1  missing (no scheduled run has fired once it was due) or red (the newest
+       one's conclusion is not `success`) — this is the flag the check exists
+       for
     3  the newest scheduled run has not finished yet (queued / in progress), so
        it is neither green nor red
     2  cannot check: a refused request, a rate limit, or a response that is not
        a workflow runs list
 
-No token is required: the runs endpoint is public and GitHub allows 60
-unauthenticated requests an hour. `GH_TOKEN`/`GITHUB_TOKEN`, when exported, only
-raise that limit; they are never written or printed. `--json` reads a saved list
-response (the shape of `.../runs?event=schedule`), so a recorded run can be
-re-read without the network and the verdicts above can be exercised offline.
+An empty `?event=schedule` is not proof the lane broke on the day the workflow
+landed: the first scheduled run is up to a week away. So `missing` is only
+reported once the workflow's own last commit (`/commits?path=...`) is at least
+`--since-days` old (default 8 = one period plus a day). A red run is red at any
+age. The cost is a delay: a lane whose cron silently stops firing is flagged a
+week after its last edit, not the moment it misses.
+
+`--json` reads a saved list response (the shape of
+`.../runs?event=schedule`), so a recorded run can be re-read without the
+network and the verdicts above can be exercised offline; a saved response
+decides `missing` as missing, because the workflow's age is not in it.
 """
 
 import argparse
+import datetime
 import json
 import os
 import subprocess
@@ -103,10 +118,31 @@ def describe(run):
     )
 
 
-def verdict(data):
+def workflow_is_due(repo, workflow, token, since_days):
+    """A workflow younger than its period has not had a chance to fire yet.
+
+    The age is the workflow file's own last commit, so a red run is still red
+    at any age and only an empty `event=schedule` waits.
+    """
+    path = urllib.parse.quote(workflow, safe="")
+    data = get_json(f"{API}/repos/{repo}/commits?path={path}&per_page=1", token)
+    if not isinstance(data, list) or not data:
+        die(2, f"check-umbrella-schedule: no commit for {workflow} in {repo}")
+    stamp = data[0].get("commit", {}).get("committer", {}).get("date")
+    try:
+        committed = datetime.datetime.fromisoformat(str(stamp).replace("Z", "+00:00"))
+    except ValueError:
+        die(2, f"check-umbrella-schedule: commit date {stamp!r} is not ISO 8601")
+    age = datetime.datetime.now(datetime.timezone.utc) - committed
+    return age >= datetime.timedelta(days=since_days)
+
+
+def verdict(data, due=True):
     """The whole decision, so `--selftest` can exercise it without the network.
 
-    Returns (exit code, message). `data` is one page of the list endpoint.
+    Returns (exit code, message). `data` is one page of the list endpoint;
+    `due` says whether the workflow is old enough for a scheduled run to have
+    been expected.
     """
     if not isinstance(data, dict):
         return 2, "cannot check: the response is not an object"
@@ -115,8 +151,10 @@ def verdict(data):
     if not isinstance(total, int) or not isinstance(runs, list):
         return 2, "cannot check: the response has no `total_count`/`workflow_runs`"
     if total == 0 or not runs:
+        if not due:
+            return 0, "not due yet: the workflow was edited too recently for a run"
         return 1, (
-            "missing: no scheduled run has ever fired "
+            "missing: no scheduled run has fired since the workflow was due "
             "(?event=schedule -> total_count 0)"
         )
     run = runs[0]
@@ -131,8 +169,8 @@ def verdict(data):
     return 0, f"green: {describe(run)} concluded success"
 
 
-def run_case(name, data, want, needle):
-    code, msg = verdict(data)
+def run_case(name, data, want, needle, due=True):
+    code, msg = verdict(data, due)
     ok = code == want and needle in msg
     print(f"[{'pass' if ok else 'FAIL'}] {name}: {msg}")
     if not ok:
@@ -170,9 +208,13 @@ def selftest():
         ("a response without runs cannot be checked", {"message": "Not Found"}, 2, "cannot check"),
         ("a run without a status cannot be checked",
          {"total_count": 1, "workflow_runs": [{"id": 3}]}, 2, "cannot check"),
+        ("a fresh workflow's empty schedule is not due yet",
+         {"total_count": 0, "workflow_runs": []}, 0, "not due yet", False),
+        ("a red run is red even on a fresh workflow",
+         red("failure"), 1, "did not succeed", False),
     ]
-    failed = [name for name, data, want, needle in cases
-              if not run_case(name, data, want, needle)]
+    failed = [name for name, data, want, needle, *rest in cases
+              if not run_case(name, data, want, needle, *rest)]
     print(f"[{'pass' if not failed else 'FAIL'}] {len(cases) - len(failed)}/{len(cases)} "
           f"verdict(s) as expected")
     return 1 if failed else 0
@@ -187,6 +229,11 @@ def main():
     parser.add_argument("--workflow", default=WORKFLOW,
                         help=f"workflow path (default {WORKFLOW})")
     parser.add_argument("--json", help="read a saved runs list response instead of the API")
+    parser.add_argument("--pending-ok", action="store_true",
+                        help="a queued/in-progress run is not a failure (exit 3 -> 0)")
+    parser.add_argument("--since-days", type=int, default=8,
+                        help="days a workflow file must be old before an empty "
+                             "schedule is missing (default 8)")
     parser.add_argument("--selftest", action="store_true",
                         help="exercise every verdict on fixtures, without the network")
     args = parser.parse_args()
@@ -203,6 +250,9 @@ def main():
         except ValueError as e:
             die(2, f"check-umbrella-schedule: {args.json} -> not JSON: {e}")
         source = args.json
+        # The file has no workflow age in it, so a saved response decides
+        # `missing` as missing (see the docstring).
+        due = True
     else:
         repo = args.repo or origin_repo()
         if not repo or "/" not in repo:
@@ -215,9 +265,12 @@ def main():
                f"/runs?event=schedule&per_page=1")
         data = get_json(url, token)
         source = url
+        due = workflow_is_due(repo, args.workflow, token, args.since_days)
 
-    code, msg = verdict(data)
+    code, msg = verdict(data, due)
     print(f"check-umbrella-schedule: {msg}  [{source}]")
+    if code == 3 and args.pending_ok:
+        return 0
     return code
 
 

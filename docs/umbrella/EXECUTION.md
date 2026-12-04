@@ -2907,6 +2907,19 @@ fired ... total_count 0`, exit **1**, which is the intended verdict until
 Monday; a saved failure response → `red: run 7 (failure, cafebabe0000, …) did not
 succeed`, exit **1**. Kept out of `scripts/verify-invariants` because that gate
 makes no network requests (see the CI-surface notes above).
+`.github/workflows/umbrella-schedule-check.yml` is where it is enforced: a
+~30 s job on every push and a daily 08:00 UTC cron (four hours after the
+lane's 04:00, so it is not racing the run it checks), running it with
+`--pending-ok` so a queued or running run is a wait (exit 3 → 0) rather than a
+failure, and the job's `actions: read` token for the runs and commits
+endpoints. An empty schedule is `not due yet` (exit 0) until the lane's own file
+is `--since-days` old (default 8: one weekly period plus a day), so the days
+before the first scheduled run cannot red every push; the cost is that a lane
+which stops firing is flagged a week after its last edit, not the moment it
+misses. Measured 2026-12-04 00:15 UTC: the live check → `not due yet: the
+workflow was edited too recently for a run`, exit **0** (the workflow file is
+newer than eight days), while the saved failure response still reads `red: run 7
+(failure, cafebabe0000, …) did not succeed`, exit **1**.
 
 ## U24 — full `build` lane verification (2026-12-01)
 

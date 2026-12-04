@@ -1,0 +1,47 @@
+# A scheduled lane that stops firing leaves no failed run to notice: every
+# following week looks like a quiet one. `scripts/check-umbrella-schedule`
+# asks the runs API the question that tells it apart (`?event=schedule`), and
+# this workflow is what makes the answer fail a job:
+#
+#   * exit 1 when no scheduled run has fired and the lane's own file is at
+#     least `--since-days` old, or when the newest one is not `success`;
+#   * exit 3 while it is queued or running, which `--pending-ok` reads as a
+#     wait rather than a failure (a run right after the 04:00 Monday start);
+#   * exit 2 when the API cannot be asked, so a refused request is a gap in
+#     this check, not a claim that the lane is fine.
+#
+# The daily 08:00 UTC cron is four hours after the lane's Monday 04:00, so the
+# check is not racing the run it checks. Pushes run it too: a red scheduled
+# run is then flagged by the next push instead of up to a day later. The job is
+# ~30 s (checkout and one API request), so unlike the weekly lane it does not
+# need docs-only `paths` exclusions.
+name: Umbrella schedule check
+
+on:
+  schedule:
+    - cron: "0 8 * * *" # daily 08:00 UTC, four hours after the lane
+  workflow_dispatch:
+  push:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  schedule-check:
+    name: scheduled umbrella run fired and passed
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # actions/checkout@v4
+
+      # `github.token` carries `actions: read` from this file's `permissions:`,
+      # which is what the runs and commits endpoints need. Without a token the
+      # script still answers (60 unauthenticated requests an hour), so the job
+      # would exhaust the limit only if it ran far more often than this.
+      - name: check the scheduled umbrella run
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/check-umbrella-schedule --pending-ok
