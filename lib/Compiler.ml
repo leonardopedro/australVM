@@ -264,12 +264,7 @@ let prepare_module ?(after_typing = fun (_: typed_module) -> ())
    here. `AUSTRAL_HW_MACHINE`/`AUSTRAL_HW_HOST` select the profiles (a JSON path
    or the JSON itself); `AUSTRAL_HW_CERT_DIR` is where the pair is written. *)
 let gate_hardware_bounds (mono: mono_module) : unit =
-  let outdir =
-    match Sys.getenv_opt "AUSTRAL_HW_CERT_DIR" with
-    | Some dir -> dir
-    | None -> ""
-  in
-  match HardwareBoundsGate.gate ~outdir mono with
+  match HardwareBoundsGate.gate mono with
   | None ->
     let reason =
       match CamlCompiler_rust_bridge.last_jit_error () with
@@ -295,9 +290,17 @@ let gate_hardware_bounds (mono: mono_module) : unit =
         | Some path -> Printf.sprintf ", LRAT %s" path
         | None -> ""
       in
-      Printf.eprintf "HW GATE: %s admitted (%d goal(s), %s%s)\n%!"
+      (* The pair is checked here, not by the writer: this process re-derives
+         the refutation from the two files it just wrote. *)
+      let rechecked =
+        match verdict.HardwareBoundsGate.v_lrat_checked with
+        | Some checked -> ", " ^ LratBvCheck.describe checked
+        | None -> ""
+      in
+      Printf.eprintf "HW GATE: %s admitted in the %s lane (%d goal(s), %s%s%s)\n%!"
         verdict.HardwareBoundsGate.v_module
-        verdict.HardwareBoundsGate.v_goals certificate artifacts
+        verdict.HardwareBoundsGate.v_lane
+        verdict.HardwareBoundsGate.v_goals certificate artifacts rechecked
     end
   | Some verdict ->
     austral_raise GenericError [

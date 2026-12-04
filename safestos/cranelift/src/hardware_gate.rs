@@ -19,7 +19,10 @@ use std::ffi::{CStr, CString};
 use std::os::raw::c_char;
 use std::path::{Path, PathBuf};
 
-use prob_kernel::buildgate::{gate_build, write_certificate, BuildVerdict, PlacementPlan};
+use logos::austral_codegen::hardware::Lane as WalkLane;
+use prob_kernel::buildgate::{
+    gate_build, lane_seams, write_certificate, BuildVerdict, PlacementPlan,
+};
 use prob_kernel::hwprofile::{
     HostProfile, MachineProfile, E_SCHEMA, H100_PROFILE_JSON, HOST_PROFILE_JSON,
 };
@@ -44,6 +47,9 @@ pub struct Certificate {
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct PlanReport {
     pub module: String,
+    /// The lowering lane the plan declared, echoed back so the evidence line
+    /// names what the seam obligations were derived for.
+    pub lane: String,
     pub admitted: bool,
     pub goals: usize,
     /// Every refusal, so one build reports every bound it misses.
@@ -55,6 +61,7 @@ impl PlanReport {
     fn refused(module: &str, code: &str, what: String) -> PlanReport {
         PlanReport {
             module: module.to_string(),
+            lane: "emit".to_string(),
             admitted: false,
             goals: 0,
             refusals: vec![Refusal {
@@ -77,6 +84,46 @@ fn refusals_of(verdict: &BuildVerdict) -> Vec<Refusal> {
         .collect()
 }
 
+/// The lane a plan declares. `emit` is the Austral backend itself (it stages
+/// nothing through a device and crosses no seam); `standalone` is the kernel's
+/// name for the same no-lane case; `sirk`/`pcnl` are the lanes whose step loops
+/// cross a declared path, and the hops come from `logos` rather than from the
+/// plan so the compiler cannot restate them differently.
+fn declared_lane(value: &serde_json::Value) -> Result<(String, Option<WalkLane>), String> {
+    let name = value
+        .get("lane")
+        .and_then(|lane| lane.as_str())
+        .unwrap_or("emit");
+    match name {
+        "emit" | "standalone" => Ok((name.to_string(), Some(WalkLane::Standalone))),
+        other => match WalkLane::from_name(other) {
+            Some(lane) => Ok((other.to_string(), Some(lane))),
+            None => Err(format!(
+                "`{other}` is not a lowering lane; a build declares `emit`, \
+                 `standalone`, `sirk` or `pcnl`"
+            )),
+        },
+    }
+}
+
+/// The step loops a plan declares: the lowering's own step numbers for the
+/// loops whose iteration is a step across the lane's seam.
+fn declared_step_loops(value: &serde_json::Value) -> Result<Vec<u64>, String> {
+    let Some(loops) = value.get("step_loops") else {
+        return Ok(Vec::new());
+    };
+    let Some(loops) = loops.as_array() else {
+        return Err("`step_loops` must be an array of step numbers".to_string());
+    };
+    loops
+        .iter()
+        .map(|step| match step.as_u64() {
+            Some(step) => Ok(step),
+            None => Err(format!("`step_loops` holds a non-step: {step}")),
+        })
+        .collect()
+}
+
 /// Gate a placement plan the compiler built from its own lowering. `outdir`
 /// (when given) receives the DIMACS/LRAT pair on admission.
 pub fn gate_plan(
@@ -85,7 +132,25 @@ pub fn gate_plan(
     host_json: &str,
     outdir: Option<&Path>,
 ) -> PlanReport {
-    let plan: PlacementPlan = match serde_json::from_str(plan_json) {
+    let value: serde_json::Value = match serde_json::from_str(plan_json) {
+        Ok(value) => value,
+        Err(e) => {
+            return PlanReport::refused(
+                "Module",
+                E_SCHEMA,
+                format!("the placement plan could not be read: {e}"),
+            );
+        }
+    };
+    let (lane_name, lane) = match declared_lane(&value) {
+        Ok(lane) => lane,
+        Err(what) => return PlanReport::refused("Module", E_SCHEMA, what),
+    };
+    let steps = match declared_step_loops(&value) {
+        Ok(steps) => steps,
+        Err(what) => return PlanReport::refused("Module", E_SCHEMA, what),
+    };
+    let mut plan: PlacementPlan = match serde_json::from_value(value) {
         Ok(plan) => plan,
         Err(e) => {
             return PlanReport::refused(
@@ -95,6 +160,11 @@ pub fn gate_plan(
             );
         }
     };
+    // A lane's step loops are the seams it crosses; the walk reports which loops
+    // are steps, `logos` owns what the path is.
+    if let Some(lane) = lane {
+        plan.seams.extend(lane_seams(lane, &steps));
+    }
     let machine = match MachineProfile::from_json(machine_json) {
         Ok(machine) => machine,
         Err(e) => return PlanReport::refused(&plan.module, E_SCHEMA, e.what.clone()),
@@ -108,6 +178,7 @@ pub fn gate_plan(
     if !verdict.admitted {
         return PlanReport {
             module: plan.module.clone(),
+            lane: lane_name,
             admitted: false,
             goals: verdict.goals,
             refusals: refusals_of(&verdict),
@@ -121,6 +192,7 @@ pub fn gate_plan(
     let Some(sha256) = verdict.certificate.as_ref().map(|c| c.sha256.clone()) else {
         return PlanReport {
             module: plan.module,
+            lane: lane_name,
             admitted: true,
             goals: 0,
             refusals: Vec::new(),
@@ -144,6 +216,7 @@ pub fn gate_plan(
                 // a success with a missing artifact.
                 return PlanReport {
                     module: plan.module,
+                    lane: lane_name,
                     admitted: false,
                     goals: verdict.goals,
                     refusals: vec![Refusal {
@@ -160,6 +233,7 @@ pub fn gate_plan(
     }
     PlanReport {
         module: plan.module,
+        lane: lane_name,
         admitted: true,
         goals: verdict.goals,
         refusals: Vec::new(),
@@ -175,7 +249,7 @@ fn path_string(path: PathBuf) -> String {
 pub fn report_json(report: &PlanReport) -> String {
     serde_json::to_string(report).unwrap_or_else(|e| {
         format!(
-            "{{\"module\":\"Module\",\"admitted\":false,\"goals\":0,\"refusals\":[{{\"code\":\"{E_SCHEMA}\",\"what\":\"the gate report could not be serialised: {e}\"}}],\"certificate\":null}}"
+            "{{\"module\":\"Module\",\"lane\":\"emit\",\"admitted\":false,\"goals\":0,\"refusals\":[{{\"code\":\"{E_SCHEMA}\",\"what\":\"the gate report could not be serialised: {e}\"}}],\"certificate\":null}}"
         )
     })
 }
@@ -230,7 +304,7 @@ pub extern "C" fn hardware_bounds_gate(
             return Ok(None);
         }
         match unsafe { CStr::from_ptr(ptr) }.to_str() {
-            Ok(s) if s.is_empty() => Ok(None),
+            Ok("") => Ok(None),
             Ok(s) => Ok(Some(s.to_string())),
             Err(e) => Err(format!("{what} is not valid UTF-8: {e}")),
         }

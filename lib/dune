@@ -73,7 +73,10 @@
 (library
   (name austral_lib)
   (public_name austral.austral_lib)
-  (libraries austral_core austral_liquid austral_rust_bridge austral_gpu)
+  ; `unix` is for `Unix.getpid` in HardwareBoundsGate: the default certificate
+  ; directory is per process, so parallel compilers cannot truncate each
+  ; other's DIMACS/LRAT pair.
+  (libraries unix austral_core austral_liquid austral_rust_bridge austral_gpu)
   (wrapped false)
   (flags :standard -w -39-50)
   ; S36: the WhyML cycle. authorize_gate.ml (the Why3 extraction, source in
@@ -83,6 +86,8 @@
   ; why3_plugin/npu_dma_gate.mlw) + npu_dma_plugin.ml (its compiler pass) + the
   ; Vm_plugin registry (the compiler itself as a plugin of the application/VM)
   ; live in this directory so dune picks them up with the explicit list below.
-  (modules Authorize_gate Compiler HardwareBoundsGate Cli CliEngine CliParser CliUtil Deltanet_plugin Formalize_plugin Npu_dma_gate Npu_dma_plugin Vm_plugin Why3_plugin))
+  ; UL4b: LratBvCheck is the in-process LRAT checker HardwareBoundsGate
+  ; re-verifies the certificate it wrote with (no external checker needed).
+  (modules Authorize_gate Compiler HardwareBoundsGate LratBvCheck Cli CliEngine CliParser CliUtil Deltanet_plugin Formalize_plugin Npu_dma_gate Npu_dma_plugin Vm_plugin Why3_plugin))
 
 (documentation)

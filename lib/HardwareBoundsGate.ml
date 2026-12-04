@@ -16,10 +16,17 @@
    visited node (`ARENA_PER_NODE` in `logos`), which is what keeps the compiler
    from being exempt from the hardware it targets (N10).
 
-   Not claimed here: stage seams. A SIRK/PCNL step loop's seam path is derived
-   by the in-kernel emitter (`prob_kernel::buildgate::HardwareBoundsGate::
-   emit_for`), which is where a lane is declared; a module gated from this side
-   places its buffers and makes no seam claim it cannot back. *)
+   Stage seams: a lane is a claim about loops, so the walk reports the step
+   numbers of the loops it lowered as steps (`MFor`/`MWhile`) and the lane it was
+   declared in (`AUSTRAL_HW_LANE`, default `emit`). The hops of that lane's path
+   are *not* restated here — they come from `logos::austral_codegen::hardware`
+   through `prob_kernel::buildgate::lane_seams`, so this side and the kernel's
+   own emitter cannot disagree about what a SIRK/PCNL step crosses. A lane with
+   no step loop claims no seam, and `emit`/`standalone` claim none at all.
+
+   Certificate: after admission the DIMACS/LRAT pair is re-checked by
+   {!LratBvCheck} in this process. The hardware gate is the writer; a build does
+   not take its writer's word for the proof. *)
 
 open Id
 open Stages.Mtast
@@ -46,23 +53,28 @@ type refusal = {
 
 type verdict = {
   v_module: string;
+  v_lane: string;
   v_admitted: bool;
   v_goals: int;
   v_refusals: refusal list;
   v_sha256: string option;
   v_dimacs: string option;
   v_lrat: string option;
+  (* Set only when the pair re-checked in-process; a module that places nothing
+     has no certificate and none to check. *)
+  v_lrat_checked: LratBvCheck.checked option;
 }
 
 type walk = {
   mutable step: int;
   mutable nodes: int;
   mutable out: placement list; (* reversed *)
+  mutable loops: int list; (* step numbers of the loops, reversed *)
   seen_temps: (string, unit) Hashtbl.t;
 }
 
 let new_walk () =
-  { step = 0; nodes = 0; out = []; seen_temps = Hashtbl.create 16 }
+  { step = 0; nodes = 0; out = []; loops = []; seen_temps = Hashtbl.create 16 }
 
 let bump (w: walk) : int =
   w.step <- w.step + 1;
@@ -108,10 +120,14 @@ let rec walk_stmt (w: walk) (s: mstmt) : int =
         after whens
   | MWhile (condition, body) ->
       let _ = walk_expr w condition in
+      (* A loop is the shape a lane stages a step through: its iteration is a
+         step across the lane's seam, so the walk reports where it begins. *)
+      w.loops <- start :: w.loops;
       walk_stmt w body
   | MFor (index, from_value, to_value, body) ->
       let _ = walk_expr w from_value in
       let _ = walk_expr w to_value in
+      w.loops <- start :: w.loops;
       let last = walk_stmt w body in
       place w ("for " ^ ident_string index) ~first:start ~last:(last + 1);
       last
@@ -174,10 +190,13 @@ let json_of_placement (p: placement) : Yojson.Basic.t =
       ("first", `Int p.p_first);
       ("last", `Int p.p_last) ]
 
-(* The placement plan the Rust pass reads. Empty `seams`/`registers` are a claim
-   of "nothing crosses a seam and no array stays resident" — true of this
+(* The placement plan the Rust pass reads: the placements this walk found, the
+   lane the build declared, and the step numbers of its loops. `seams` is empty
+   on purpose — the plan claims *which* loops are steps, the lane's hops are
+   derived from `logos` by the bridge, so a path is never written twice.
+   Empty `registers` is a claim of "no array stays resident", true of this
    lowering, which stages values through the CPS calling convention. *)
-let plan_json (MonoModule (module_name, decls) : mono_module) : string =
+let plan_json ?(lane = "emit") (MonoModule (module_name, decls) : mono_module) : string =
   let w = new_walk () in
   List.iter
     (fun decl ->
@@ -207,9 +226,12 @@ let plan_json (MonoModule (module_name, decls) : mono_module) : string =
       | MForeignFunction _ | MConcreteInstance _ -> ())
     decls;
   let placements = List.rev_map json_of_placement w.out in
+  let step_loops = List.rev_map (fun step -> `Int step) w.loops in
   Yojson.Basic.to_string
     (`Assoc
       [ ("module", `String (mod_name_string module_name));
+        ("lane", `String lane);
+        ("step_loops", `List step_loops);
         ("placements", `List placements);
         ("seams", `List []);
         ("registers", `List []);
@@ -253,22 +275,91 @@ let verdict_of_json (json: Yojson.Basic.t) : verdict =
     | _ -> None
   in
   { v_module = Option.value ~default:"Module" (string_member "module" json);
+    v_lane = Option.value ~default:"emit" (string_member "lane" json);
     v_admitted = bool_member "admitted" json;
     v_goals = int_member "goals" json;
     v_refusals = refusals_of json;
     v_sha256 = Option.bind certificate (string_member "sha256");
     v_dimacs = Option.bind certificate (string_member "dimacs");
-    v_lrat = Option.bind certificate (string_member "lrat") }
+    v_lrat = Option.bind certificate (string_member "lrat");
+    v_lrat_checked = None }
+
+(** The lane this build declares. `emit` is the Austral backend itself and
+    crosses no seam; a SIRK/PCNL build says so here, and a name that is not a
+    lane refuses the build rather than silently dropping the seam claim (which
+    would admit a module whose path was never checked). *)
+let lanes = [ "emit"; "standalone"; "sirk"; "pcnl" ]
+
+let declared_lane () : string =
+  match Sys.getenv_opt "AUSTRAL_HW_LANE" with
+  | None -> "emit"
+  | Some value ->
+      let value = String.lowercase_ascii (String.trim value) in
+      if value = "" then "emit" else value
+
+(** Where the DIMACS/LRAT pair is written. The certificate is a build artifact,
+    so it is always written: a proof that only ever existed in the writer's
+    memory is not one this process could check. `AUSTRAL_HW_CERT_DIR` overrides
+    the default, which is a temporary directory *per process*: the suite runs
+    several compilers at once, and a shared `<module>.cnf` would have one
+    process reading the file another is truncating. *)
+let certificate_dir () : string =
+  match Sys.getenv_opt "AUSTRAL_HW_CERT_DIR" with
+  | Some dir when String.trim dir <> "" -> dir
+  | _ ->
+      Filename.concat (Filename.get_temp_dir_name ())
+        (Printf.sprintf "austral-hw-certs-%d" (Unix.getpid ()))
+
+(** Re-check the pair this process just wrote. An admitted build whose proof
+    does not re-check is refused: the certificate is the admission, so a
+    certificate that does not hold leaves nothing to admit. *)
+let verify_certificate (verdict: verdict) : verdict =
+  match verdict.v_dimacs, verdict.v_lrat with
+  | Some dimacs, Some lrat -> (
+      match LratBvCheck.verify_files ~dimacs ~lrat with
+      | Ok checked -> { verdict with v_lrat_checked = Some checked }
+      | Error why ->
+          { verdict with
+            v_admitted = false;
+            v_refusals =
+              verdict.v_refusals
+              @ [ { r_code = "E6034";
+                    r_what =
+                      Printf.sprintf "%s: the certificate does not re-check: %s"
+                        verdict.v_module why } ] })
+  | _ -> verdict
 
 (** Gate a monomorphic module. `None` means the bridge did not answer — which is
-    a refusal, not a pass: the caller has no certificate to link. `outdir`, when
-    non-empty, receives `<module>.cnf` and `<module>.lrat`. *)
+    a refusal, not a pass: the caller has no certificate to link. `outdir`
+    receives `<module>.cnf` and `<module>.lrat`. *)
 let gate ?(outdir = "") (mono: mono_module) : verdict option =
-  match CamlCompiler_rust_bridge.hardware_gate (plan_json mono) outdir with
-  | None -> None
-  | Some json -> (
-      try Some (verdict_of_json (Yojson.Basic.from_string json))
-      with _ -> None)
+  let lane = declared_lane () in
+  if not (List.mem lane lanes) then
+    let module_name = match mono with MonoModule (name, _) -> mod_name_string name in
+    Some
+      { v_module = module_name;
+        v_lane = lane;
+        v_admitted = false;
+        v_goals = 0;
+        v_refusals =
+          [ { r_code = "E6001";
+              r_what =
+                Printf.sprintf
+                  "`%s` is not a lowering lane; AUSTRAL_HW_LANE declares `emit` \
+                   (the default), `standalone`, `sirk` or `pcnl`" lane } ];
+        v_sha256 = None;
+        v_dimacs = None;
+        v_lrat = None;
+        v_lrat_checked = None }
+  else
+    let outdir = if outdir = "" then certificate_dir () else outdir in
+    match CamlCompiler_rust_bridge.hardware_gate (plan_json ~lane mono) outdir with
+    | None -> None
+    | Some json -> (
+        try
+          Some
+            (verify_certificate (verdict_of_json (Yojson.Basic.from_string json)))
+        with _ -> None)
 
 (** The refusal text a compiler can print: the codes and what each one refused. *)
 let describe (verdict: verdict) : string =

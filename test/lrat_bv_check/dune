@@ -1,0 +1,7 @@
+; UL4b: the in-process LRAT checker (`lib/LratBvCheck.ml`). Its own directory so
+; the shared `test/dune` keeps one stanza per existing suite and this one does
+; not have to be threaded through an explicit module list.
+(tests
+ (names LratBvCheckTest)
+ (modules LratBvCheckTest)
+ (libraries austral_lib ounit2 str))
