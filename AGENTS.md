@@ -903,10 +903,13 @@ shell, so the `nix-shell -p python3 --run …` wrapper is part of each command:
   names a real command` and `Phase D: gap_certificate pins its trust split` —
   because the expected W5 `[FAIL]` alone would also appear if the gate had
   broken elsewhere. The
-  `nix-pkg` CI job also runs `verify-invariants` inside `.#ocaml` after the
-  OCaml suite, against the built `austral`/bridge and the sibling `unfer`
-  checkout, so the checks that need artifacts are measured there instead of
-  reported as gaps. The standalone `verify-invariants` job was upgraded to the
+  `build-and-test-linux` CI job also runs `verify-invariants` inside `.#ocaml`
+  after its `make test`, against the built `austral`/bridge and the sibling
+  `unfer` checkout, so the checks that need artifacts are measured there
+  instead of reported as gaps. (It ran in `nix-pkg` until 2026-12-04; that job
+  keeps unfer at the pair-digest pin `26c292c2`, which predates
+  `prob_kernel::buildgate`, so its `make bridge` failed with `error[E0432]` in
+  `safestos/cranelift/src/hardware_gate.rs`.) The standalone `verify-invariants` job was upgraded to the
   same shape: it installs nix and Rust, runs `make bridge`, and then runs the
   gate without staging a root `.so` — the gate, `scripts/cps-corpus` and
   `scripts/check-adapter-descriptors` resolve the bridge at the repo root when
