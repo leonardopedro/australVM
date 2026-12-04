@@ -216,11 +216,25 @@ jobs:
       # module call runs against a prebuilt native provider, a perturbed input
       # changes the result, and a denied call is refused with no side effect.
       # It needs the `austral` and release bridge `make bridge` just built plus
-      # Rust for the demo's provider and oracle. `--strict` makes a missing
-      # prerequisite a red step instead of a silent skip, which is why it runs
-      # here, where every prerequisite exists.
+      # the Rust crates the demo builds the umbrella binary from. So it runs in
+      # the same devshell as `make bridge`, not `#ocaml`: the demo's own
+      # `cargo build --offline` needs that shell's fetched registry. The
+      # first run (run `47260898470`, step 10) was red, and the step log needs
+      # admin rights, so the verdict is also published as an annotation that
+      # the check-run API serves read-only.
+      # `--strict` is what makes a genuinely missing prerequisite red instead
+      # of a silent skip.
       - name: umbrella capability lane (rust_kv, strict)
-        run: nix develop "git+file://$PWD#ocaml" -c bash -c 'export LD_LIBRARY_PATH=$PWD/safestos/cranelift/target/release; python3 scripts/test-umbrella --lane capability --strict --json'
+        shell: bash
+        run: |
+          set +e
+          out=$(nix develop -c bash -c 'export LD_LIBRARY_PATH=$PWD/safestos/cranelift/target/release; python3 scripts/test-umbrella --lane capability --strict --json' 2>&1)
+          status=$?
+          printf '%s\n' "$out"
+          if [ "$status" -ne 0 ]; then
+            echo "::error title=umbrella capability::$(printf '%s' "$out" | tail -n 3 | tr '\n' ' ')"
+          fi
+          exit "$status"
 
   jit-stack:
     runs-on: ubuntu-latest
