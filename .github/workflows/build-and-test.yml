@@ -607,8 +607,26 @@ jobs:
 
       # Builds the bridge .so and cps2cell, then the `austral` binary
       # against them (the script needs both).
+      #
+      # A failure here is reported as an annotation as well as in the log: this
+      # job's log needs admin rights on a failed run (measured: the logs
+      # endpoint answers 403 for the whole run), and the sibling
+      # `build-and-test-linux` job runs the same `make bridge` — so the one
+      # question this job has to answer by itself is *why* it differed, and
+      # that has to be readable without the log. Same escape rules as the
+      # digest notice (`%` first, then `%0A` for newlines).
       - name: make bridge (compiler + JIT bridge + cps2cell)
-        run: nix develop -c bash -c 'make bridge'
+        run: |
+          set +e
+          out=$(nix develop -c bash -c 'make bridge' 2>&1)
+          status=$?
+          printf '%s\n' "$out"
+          if [ $status -ne 0 ]; then
+            reason=$(printf '%s\n' "$out" | tail -n 20 | sed 's/%/%25/g' |
+              awk '{printf "%s%s", (NR>1?"%0A":""), $0}')
+            echo "::error title=make bridge failed (exit $status)::$reason"
+          fi
+          exit $status
 
       # `rustflags: ""` — see the sibling-warning note in verify-invariants.
       - name: Install Rust toolchain (dnx-verify + avm-pkg)
