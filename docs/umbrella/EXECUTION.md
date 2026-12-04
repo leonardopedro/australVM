@@ -2894,6 +2894,20 @@ happens: `workflow_dispatch` needs a token this environment does not have
 (HTTP 401), so these same-workflow push runs on the pushed head are the evidence
 that it runs green, not the scheduled run itself.
 
+`scripts/check-umbrella-schedule` is the check for that gap: it asks the runs
+endpoint for `event=schedule` and exits **1** when no scheduled run has ever
+fired (*missing*) or when the newest one's conclusion is not `success` (*red* —
+`failure`, `cancelled` and `timed_out` all count), **3** while it is still
+queued or in progress, **2** when the request cannot be made (refused, rate
+limited, not a runs list), and **0** only on a completed `success`. A token is
+not needed (60 unauthenticated requests an hour); `--json` replays a saved list
+response and `--selftest` exercises all nine verdicts offline (`9/9`, exit 0).
+Measured 2026-12-04 00:02 UTC: live → `missing: no scheduled run has ever
+fired ... total_count 0`, exit **1**, which is the intended verdict until
+Monday; a saved failure response → `red: run 7 (failure, cafebabe0000, …) did not
+succeed`, exit **1**. Kept out of `scripts/verify-invariants` because that gate
+makes no network requests (see the CI-surface notes above).
+
 ## U24 — full `build` lane verification (2026-12-01)
 
 | Case | Status | Identity | Command / evidence | Oracle | Limits |
