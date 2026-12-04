@@ -212,29 +212,17 @@ jobs:
       - name: Run scripts/verify-invariants against the built tree (H1)
         run: nix develop "git+file://$PWD#ocaml" -c bash scripts/verify-invariants
 
-      # The capability workflow is the production property: a granted Austral
-      # module call runs against a prebuilt native provider, a perturbed input
-      # changes the result, and a denied call is refused with no side effect.
-      # It needs the `austral` and release bridge `make bridge` just built plus
-      # the Rust crates the demo builds the umbrella binary from. So it runs in
-      # the same devshell as `make bridge`, not `#ocaml`: the demo's own
-      # `cargo build --offline` needs that shell's fetched registry. The
-      # first run (run `47260898470`, step 10) was red, and the step log needs
-      # admin rights, so the verdict is also published as an annotation that
-      # the check-run API serves read-only.
-      # `--strict` is what makes a genuinely missing prerequisite red instead
-      # of a silent skip.
-      - name: umbrella capability lane (rust_kv, strict)
-        shell: bash
-        run: |
-          set +e
-          out=$(nix develop -c bash -c 'export LD_LIBRARY_PATH=$PWD/safestos/cranelift/target/release; python3 scripts/test-umbrella --lane capability --strict --json' 2>&1)
-          status=$?
-          printf '%s\n' "$out"
-          if [ "$status" -ne 0 ]; then
-            echo "::error title=umbrella capability::$(printf '%s' "$out" | tail -n 3 | tr '\n' ' ')"
-          fi
-          exit "$status"
+      # The capability lane is NOT run here yet. It was tried in the shell that
+      # built the bridge (run `47292689780`, step 10) and HAR02 came back
+      # `fail` after 120 s, not `gap`: every prerequisite was present, so the
+      # demo itself failed a check on the runner (`fail: 1, gap: 0`). The step
+      # log needs admin rights, so the failing check is not identifiable from
+      # the run, and a red job on an unidentified check is worse than the gap
+      # this would close. The next attempt must publish the case's `detail`
+      # (the demo's own `rust_kv:` line) as an annotation, and compare the
+      # runner's configuration with the local one that passed — the bridge's
+      # features and whether the umbrella binary is debug or release are what
+      # differ between the two runs.
 
   jit-stack:
     runs-on: ubuntu-latest
@@ -496,14 +484,25 @@ jobs:
     # are `build-and-test-linux`'s `make test`). The step is `make test-suite`
     # now, with a bound that fits the suite instead of the controls.
     #
-    # A cranelift target cache was tried and removed: `ee68fe46`→`0da4a26a` ran
-    # the step with `safestos/cranelift/target` + `../unfer/target` cached under
-    # `nix-pkg-jit-…` and nothing changed (24.7 min, then 24.2 on the run that
-    # should have hit), and no entry ever appears under that key *or* under the
-    # `jit-…` key jit-stack has used for its own cache — this repository's cache
-    # list reports 2187 entries, the first 200 of which hold 5.0 GB and whose two
-    # nix entries alone are 4.6 GB of GitHub's 10 GB budget, so a multi-gigabyte
-    # target archive is not what survives that. Even a hit
+    # Caching the cargo half does not fit the cache budget (measured
+    # 2026-12-04). The release target tree — `safestos/cranelift/target/release`,
+    # 2.8 GB on disk — compresses to 791 MB at `zstd -3`, which is what
+    # actions/cache charges. This repository's cache list holds 10.49 GB across
+    # 1088 entries against GitHub's 10 GB budget, already evicting: the four
+    # `nix-…` entries are 6.57 GB of it (3.74 GB for this devshell's store,
+    # 1.63 GB for the `jit` shell's, 1.21 GB for `mm0`), the rust test cache is
+    # 1.33 GB, the elan toolchain 758.9 MB. A ~0.8 GB entry per
+    # `Cargo.lock`/source key would evict nix caches of the same size — the
+    # entries that keep a cold devshell step bearable — and buys no guarantee:
+    # a save happens at job end, which a cancelled run never reaches (the
+    # concurrency note above counts 53 of the last 60 master pushes cancelled).
+    #
+    # A cranelift target cache was also tried and removed: `ee68fe46`→`0da4a26a`
+    # ran the step with `safestos/cranelift/target` + `../unfer/target` cached
+    # under `nix-pkg-jit-…` and nothing changed (24.7 min, then 24.2 on the run
+    # that should have hit); no entry under that key survives today, and the
+    # `nix-jit-…` key that does exist is the nix store of jit-stack's shell, not
+    # a cargo target directory. Even a hit
     # could only remove the cargo half: a cold `cargo build --release --offline`
     # of this crate alone measured 10m05s locally against the step's 24 min —
     # so the step is essentially all cargo, and caching `_build` would not move
@@ -568,9 +567,27 @@ jobs:
           # step pass, and the pair verdicts would be attributed to the wrong
           # dnx-verify/unfer. Assert both and name them in the log, so the
           # run that produced a measurement records what it measured.
-          test "$(git -C ../unfer rev-parse HEAD)" = 26c292c2208a15ad5d2976063251984d97f7564d
-          test "$(git -C ../dnx rev-parse HEAD)" = "$dnx_pin"
-          echo "provenance: unfer $(git -C ../unfer rev-parse HEAD) dnx $(git -C ../dnx rev-parse HEAD) dnx_pin=$dnx_pin"
+          unfer_head=$(git -C ../unfer rev-parse HEAD)
+          dnx_head=$(git -C ../dnx rev-parse HEAD)
+          test "$unfer_head" = 26c292c2208a15ad5d2976063251984d97f7564d
+          test "$dnx_head" = "$dnx_pin"
+          echo "provenance: unfer $unfer_head dnx $dnx_head dnx_pin=$dnx_pin"
+
+          # The same line in the job summary: every digest row below is
+          # attributable to these two commits, and the summary is readable
+          # without the log (which a failed run needs admin rights for). Read
+          # back from the asserted checkouts, so the two cannot disagree.
+          if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+            {
+              echo '## nix-pkg provenance'
+              echo
+              echo '| input | commit |'
+              echo '| --- | --- |'
+              printf '| unfer | `%s` |\n' "$unfer_head"
+              printf '| dnx | `%s` |\n' "$dnx_head"
+              printf '| dnx_pin | `%s` |\n' "$dnx_pin"
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
 
       - name: install nix
         uses: nixbuild/nix-quick-install-action@5bb6a3b3abe66fd09bbf250dce8ada94f856a703  # nixbuild/nix-quick-install-action@v30

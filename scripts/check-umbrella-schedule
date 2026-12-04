@@ -17,9 +17,10 @@ checks one workflow at a time, so the daily job runs it once per lane.
     scripts/check-umbrella-schedule --selftest
 
 `.github/workflows/umbrella-schedule-check.yml` runs it for both lanes daily
-(08:00 UTC, four hours after their cron) and on every push with `--pending-ok`,
-so a red or missing scheduled run fails a job within a day instead of waiting
-to be noticed.
+(20:00 UTC, sixteen hours after their 04:00 cron: this repository's own
+scheduled runs have landed up to 12h48m late, so four hours was inside the
+delay) and on every push with `--pending-ok`, so a red or missing scheduled
+run fails a job within a day instead of waiting to be noticed.
 
 Verdicts:
     0  the newest scheduled run completed successfully, or the schedule is not

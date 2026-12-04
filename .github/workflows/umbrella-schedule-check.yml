@@ -16,25 +16,33 @@
 # trigger names what it reads, and an unchecked second cron is exactly the
 # silence this check exists to catch.
 #
-# The daily 08:00 UTC cron is four hours after the lanes' Monday 04:00, so the
-# check is not racing the runs it checks. A `master` push runs it too: a red
-# scheduled run is then flagged by the next push instead of up to a day later
-# (a PR branch's push is excluded, because the schedule it checks is the
-# default branch's and its answer is branch-independent). The job is under two
-# minutes (checkout and two API requests; measured 9 s, 10 s and 71 s for one
-# request), so unlike the weekly lanes it does not need docs-only `paths`
-# exclusions.
+# The daily 20:00 UTC cron is sixteen hours after the lanes' Monday 04:00
+# slot. Four hours was not enough: this repository's own scheduled runs are
+# hours late. `w9-isa-model.yml`'s 06:00 cron fired at 15:19Z on 2026-11-16,
+# 17:45Z on 2026-11-23 and 18:48Z on 2026-11-30 (9h19m, 11h45m and 12h48m
+# late), and that cron has been `0 6 * * 1` since before all three, so the
+# delay is the scheduler's. At 08:00 the check would evaluate before a
+# delayed 04:00 lane run whenever `--since-days` had passed, and read
+# `missing` for a run that was still coming; 20:00 is after the largest of
+# those delays (04:00 + 12h48m = 16:48). A delay longer than sixteen hours
+# still reads `missing` after the due week, which no cron time can rule out.
+# A `master` push runs it too: a red scheduled run is then flagged by the
+# next push instead of up to a day later (a PR branch's push is excluded,
+# because the schedule it checks is the default branch's and its answer is
+# branch-independent). The job is under two minutes (checkout and two API
+# requests; measured 9 s, 10 s and 71 s for one request), so unlike the
+# weekly lanes it does not need docs-only `paths` exclusions.
 #
 # `workflow_run` is the third trigger: it runs the check as soon as a lane run
 # *completes*, so a red scheduled run is flagged minutes after it ends rather
-# than at the next push or 08:00. That event fires for every lane run, and only
+# than at the next push or 20:00. That event fires for every lane run, and only
 # a scheduled run's completion is the flag's trigger, so the job skips the
 # lanes' push and pull-request completions instead of re-checking.
 name: Umbrella schedule check
 
 on:
   schedule:
-    - cron: "0 8 * * *" # daily 08:00 UTC, four hours after the lanes
+    - cron: "0 20 * * *" # daily 20:00 UTC, sixteen hours after the lanes' slot
   workflow_run:
     workflows: ["Umbrella weekly deep checks", "Umbrella fuzz smoke"]
     types: [completed]
