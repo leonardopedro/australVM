@@ -3279,7 +3279,13 @@ a missing front-end exits 1 and names the path, the human report goes to stderr
 with `MISSING`, and `doctor.aum` is still a module path — so the grammar and the
 exit status are measured through the shipped command, not only through
 `diagnose`; `cargo test --test doctor` → **4 passed** (these do not move
-`ASAN_UMBRELLA_LIB`, which counts the library's tests). The lib count is now **168** under both the default and
+`ASAN_UMBRELLA_LIB`, which counts the library's tests).
+
+The weekly lane runs that file as its own step ("umbrella doctor (end to
+end)") after the pinned sanitizer cases, with the default features, because
+no harness case covers a command that spawns the binary; the lane's trigger
+list now includes `umbrella/src/doctor.rs` and `umbrella/tests/doctor.rs`, so an
+edit to either re-runs it. The lib count is now **168** under both the default and
 `--no-default-features` (`cargo test --no-default-features --lib -- --list` →
 `168 tests, 0 benchmarks`), so the nightly lane's `ASAN_UMBRELLA_LIB` pin moved
 from 162 to 168 in the same change, and the case was re-measured through the
