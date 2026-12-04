@@ -70,6 +70,24 @@ jobs:
       - name: Checkout dynamic-arctic as sibling (unfer_consensus dep)
         run: git clone --depth 1 --branch main https://github.com/leonardopedro/dynamic-arctic.git ../dynamic-arctic
 
+      # The runner image ships toolchains this repository never uses, and the nix
+      # store (6.57 GB of caches across the three devshells) plus a cold cargo
+      # target (~3 GB) grow on top of them. Measured 2026-12-04: `make test` in
+      # `build-and-test-linux` died as a runner-agent IOException, "No space
+      # left on device" (the run's only annotation, check-run 145074476763),
+      # which leaves that step's conclusion empty; `nix-pkg`'s `make bridge`
+      # failed on the same image at 9m42s, while `verify-invariants` spent
+      # 27m42s on the bridge and passed on the same commit — so the space, not
+      # the build, is what a job here cannot afford. Reclaim before the
+      # nix/cargo work.
+      - name: Reclaim runner disk (unused preinstalled toolchains)
+        run: |
+          df -h / | tail -1
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+            /usr/local/share/boost /opt/hostedtoolcache/CodeQL
+          sudo apt-get clean
+          df -h / | tail -1
+
       - name: install nix
         uses: nixbuild/nix-quick-install-action@5bb6a3b3abe66fd09bbf250dce8ada94f856a703  # nixbuild/nix-quick-install-action@v30
 
@@ -178,6 +196,24 @@ jobs:
       # package named `arctic` found" before any crate is compiled.
       - name: Checkout dynamic-arctic as sibling (unfer_consensus dep)
         run: git clone --depth 1 --branch main https://github.com/leonardopedro/dynamic-arctic.git ../dynamic-arctic
+
+      # The runner image ships toolchains this repository never uses, and the nix
+      # store (6.57 GB of caches across the three devshells) plus a cold cargo
+      # target (~3 GB) grow on top of them. Measured 2026-12-04: `make test` in
+      # `build-and-test-linux` died as a runner-agent IOException, "No space
+      # left on device" (the run's only annotation, check-run 145074476763),
+      # which leaves that step's conclusion empty; `nix-pkg`'s `make bridge`
+      # failed on the same image at 9m42s, while `verify-invariants` spent
+      # 27m42s on the bridge and passed on the same commit — so the space, not
+      # the build, is what a job here cannot afford. Reclaim before the
+      # nix/cargo work.
+      - name: Reclaim runner disk (unused preinstalled toolchains)
+        run: |
+          df -h / | tail -1
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+            /usr/local/share/boost /opt/hostedtoolcache/CodeQL
+          sudo apt-get clean
+          df -h / | tail -1
 
       - name: install nix
         uses: nixbuild/nix-quick-install-action@5bb6a3b3abe66fd09bbf250dce8ada94f856a703  # nixbuild/nix-quick-install-action@v30
@@ -595,6 +631,18 @@ jobs:
           # anonymously (`check-runs/<id>/annotations`), so the same asserted
           # line goes out there too.
           echo "::notice title=nix-pkg provenance::unfer $unfer_head dnx $dnx_head dnx_pin=$dnx_pin"
+
+      # Same reclaim as the sibling jobs: this job's `make bridge` failed at
+      # 9m42s on the image that ran `build-and-test-linux` out of disk on the
+      # same commit (`No space left on device`, check-run 145074476763), while
+      # `verify-invariants` built the same bridge in 27m42s and passed.
+      - name: Reclaim runner disk (unused preinstalled toolchains)
+        run: |
+          df -h / | tail -1
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+            /usr/local/share/boost /opt/hostedtoolcache/CodeQL
+          sudo apt-get clean
+          df -h / | tail -1
 
       - name: install nix
         uses: nixbuild/nix-quick-install-action@5bb6a3b3abe66fd09bbf250dce8ada94f856a703  # nixbuild/nix-quick-install-action@v30
