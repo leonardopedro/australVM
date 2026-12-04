@@ -2902,7 +2902,18 @@ share one path set, so a `fuzz/**`-only change still runs the 5m16s
 `fuzz` job (separating those needs a changed-files action or two
 workflows). Their `timeout-minutes` (90 and 60 against 5m16 and 14m45
 measured) are failure bounds, so lowering them would cap a hang, not the
-typical cost.
+typical cost. The push that landed the trigger change (`969d7bf2`) ran the
+lane once, on `master` (run `47244462538`, 01:33:22Z→01:49:04Z, **15m42s**):
+`coverage-guided fuzz targets` 01:33:24Z→01:49:03Z (**15m39s**, 18 steps)
+and `Miri and AddressSanitizer lane` 01:33:24Z→01:36:20Z (**2m56s**, 8
+steps), both `success` with no failed, cancelled or skipped step, so the
+branch filter and the concurrency block parse and leave the lane intact.
+
+One cost is still in the `umbrella-schedule-check.yml` lane itself: its `push:`
+has no branch filter, so a same-repo PR commit runs it on the PR branch, where
+it checks the same default-branch schedule a `master` run would (its answer is
+branch-independent). Restricting it to `master` would halve those runs; left
+for a review of that lane.
 
 The workflow has 30 runs so far and **all of them are `push` runs, including
 the parse failure above; no `schedule` event has fired yet** (`?event=schedule`
