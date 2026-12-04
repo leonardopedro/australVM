@@ -4392,6 +4392,19 @@ check "CI: every workflow runner label is a hosted image or self-hosted ($_ci_ru
 check "CI: every workflow needs: names a job in the same file ($_ci_needs reference(s))" \
     test -z "$_ci_need_bad"
 
+# --- CI: the scheduled umbrella run is flagged when it is missing or red ------
+# The live question is asked of the runs API by
+# `.github/workflows/umbrella-schedule-check.yml`, and this gate makes no
+# network requests by design. What a saved response can decide is the verdict
+# table that flag is read through: an empty `?event=schedule` is `missing` once
+# the workflow is due, a completed run whose conclusion is not `success` is
+# `red`, a queued/running one is `pending`, and `--strict` turns the explained
+# gap into exit 1. So a change that folded `missing` or `red` into a pass, or
+# that dropped the strict exit, fails here without a token; the live run is the
+# workflow's job, not this one's.
+check_py "CI: the umbrella schedule flag reports a missing run as missing and a red one as red" \
+    python3 scripts/check-umbrella-schedule --selftest
+
 # --- pkg: a degraded chain run is a failed chain run ------------------------
 # `avm-pkg build-chain --hermetic` *degrades* to host paths when the host denies
 # user namespaces and still exits 0, while scripts/pkg-bootstrap-chain's header
