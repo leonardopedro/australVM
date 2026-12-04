@@ -139,6 +139,16 @@ if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
   } >> "$GITHUB_STEP_SUMMARY"
 fi
 
+# The summary is still behind a GitHub session, while an annotation is readable
+# anonymously (`check-runs/<id>/annotations`). Same rows, read back from the
+# TSV again, one `pair=nix|austral|equal` per line (`%0A` is the annotation
+# newline escape; a literal newline would end the workflow command).
+if [ -n "${GITHUB_ACTIONS:-}" ]; then
+  rows=$(tail -n +2 "$DIGESTS" |
+    awk -F'\t' '{printf "%s%s=%s|%s|%s", (NR>1?"%0A":""), $1, $2, $3, $4}')
+  echo "::notice title=nix-pkg pair digests ($(( $(wc -l < "$DIGESTS") - 1 )) rows)::$rows"
+fi
+
 echo "== equivalence (dnx-verify, shared kernel UNF serializer)"
 "$DNX_VERIFY" check --manifest "$DIR/pairs.json"
 
