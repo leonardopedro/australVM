@@ -19,7 +19,9 @@
 # AVM_PKG, AVM_AUSTRAL, AVM_CPS2CELL, AVM_NIXPKG_WORK, AVM_NIXPKG_STORE. The
 # digest table is also written as TSV (AVM_NIXPKG_DIGESTS, default
 # target/nix-pkg/digests.tsv), so a CI run's numbers are readable from its
-# artifacts instead of only from the job log.
+# artifacts instead of only from the job log; when the runner sets
+# GITHUB_STEP_SUMMARY the same table is appended there as markdown, which is
+# the copy readable without downloading the artifact or the run's log.
 #
 #   examples/nix-pkg/run.sh
 #
@@ -121,6 +123,21 @@ for name in "${names[@]}" precedence; do
   printf '%s\t%s\t%s\t%s\n' "$name" "$nix_digest" "$austral_digest" "$equal" >> "$DIGESTS"
 done
 echo "  digest table: $DIGESTS"
+
+# The artifact and the log are both gated in CI (a download, or admin rights for
+# a failed run's log), so put the table where a reader already lands. Same rows
+# as the TSV, read back from it — not a second computation that could disagree.
+if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+  {
+    echo '## nix-pkg pair digests'
+    echo
+    echo '| pair | nix | austral | equal |'
+    echo '| --- | --- | --- | --- |'
+    tail -n +2 "$DIGESTS" | while IFS=$'\t' read -r pair nix aus equal; do
+      printf '| %s | `%s` | `%s` | %s |\n' "$pair" "$nix" "$aus" "$equal"
+    done
+  } >> "$GITHUB_STEP_SUMMARY"
+fi
 
 echo "== equivalence (dnx-verify, shared kernel UNF serializer)"
 "$DNX_VERIFY" check --manifest "$DIR/pairs.json"
