@@ -1222,10 +1222,10 @@ the artifact, so `mm0-c` checks them too.
 
   **Which checks have no measured failure.** Every check in the gate was counted
   against the evidence, and the counter is `scripts/check-census` — the numbers
-  below are its output on this tree, not a hand count. Of 342 `check` statements,
-  200 distinct texts remain once a trailing count parenthetical (`($n name(s))`,
+  below are its output on this tree, not a hand count. Of 346 `check` statements,
+  202 distinct texts remain once a trailing count parenthetical (`($n name(s))`,
   `($_w3_rows row(s), …)`, `(9 structural / 0 grounded)`) is dropped: it reports a
-  number, not a different claim. 25 of those 200 have a measured perturbed-tree
+  number, not a different claim. 25 of those 202 have a measured perturbed-tree
   run (`probes.tsv`, one whole-gate run each), and `scripts/check-census` reports
   51 distinct texts with neither: `scripts/check-census -v` names them and they
   are the CI, GPU, distributed-trace and LFI checks added by later plans, which
@@ -1401,6 +1401,8 @@ the artifact, so `mm0-c` checks them too.
   | `W9.3: the witness's verdicts do not change when the domain grows` | derived | runs the witness at 4 and 5 atoms and compares the verdicts |
   | `W9: a form the lowering does not emit is refused` | control | appends a form the lowering does not emit to a scratch model and requires the refusal |
   | `W9: mm0/clif.mm0 is what the corpus lowering measures` | derived | regenerates the model from `clif_dump` and compares it with the committed file |
+  | `U25: the umbrella and fuzz lockfiles resolve against their manifests` | control | runs the suites' `--locked --offline` resolve and refuses a lock its manifest no longer satisfies |
+  | `U25: the lockfile check refuses drift and treats an undecidable host as a gap` | control | bumps a scratch path dependency's version and adds a crate the offline index lacks, requiring verdicts 1 and 3 |
   | `memsafe: $ledger_stem in sync with its fixture and the checker` | derived | recomputes each ledger from its fixture and compares it with the checker's |
 
   The **state column is checked too**, and for the same reason: "`[gap]`" is a

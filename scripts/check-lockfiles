@@ -1,0 +1,162 @@
+#!/usr/bin/env bash
+# U25: the umbrella and fuzz lockfiles still bind their manifests.
+#
+# Every umbrella suite reaches cargo through `scripts/test-umbrella`, and that
+# argv is `--locked --offline` (lines 907 and 1075). A dependency bump that
+# regenerates only the bumped workspace's lock therefore stops the whole lane
+# at the next suite with a resolve error ("cannot update the lock file …
+# because --locked was passed"), far from the commit that caused it — which is
+# what the bridge's cranelift 0.131 -> 0.138 bump (`7d3e98d81`) did to
+# `umbrella/Cargo.lock` and `fuzz/Cargo.lock`.
+#
+# This asks the two downstream workspaces the question cargo asks when a suite
+# runs, without compiling anything: `cargo metadata --locked --offline`
+# resolves the whole graph (all target platforms) against the committed lock.
+# It is deliberately the same `--locked --offline` form the harness uses, so a
+# pass here is the suite's precondition, not a weaker one.
+#
+# Exit codes:
+#   0  both locks resolve against their manifests
+#   1  drift: a lock no longer satisfies its manifest
+#   3  undecidable here (cargo absent, or the offline registry lacks a package)
+#      with a `[gap]` line naming the reason — never a pass and never a
+#      failure. A CI runner has the registry; a bare host may not.
+#
+# `--selftest` builds three scratch path-only packages and requires all three
+# verdicts (a consistent pair passes, a bumped version is refused as drift, and
+# a registry crate the offline index does not have is a gap), so this checker
+# cannot pass by being unable to fail.
+set -u
+
+root="$(cd "$(dirname "$0")/.." && pwd)"
+manifests=(
+    "umbrella:$root/umbrella/Cargo.toml"
+    "fuzz:$root/fuzz/Cargo.toml"
+)
+
+# check_manifest <label> <manifest> [cwd]
+# Prints one `[pass]`/`[FAIL]`/`[gap]` line and returns 0, 1 or 3.
+check_manifest() {
+    local label="$1" manifest="$2" cwd="${3:-$root}"
+    local out status=0
+    out="$(cd "$cwd" && cargo metadata --offline --locked \
+        --format-version 1 --manifest-path "$manifest" 2>&1)" || status=$?
+    case $status in
+        0)
+            echo "[pass] $label"
+            return 0
+            ;;
+        *)
+            if grep -qE 'cannot (update|create) the lock file' <<<"$out"; then
+                echo "[FAIL] $label"
+                grep -E 'cannot (update|create) the lock file' <<<"$out" |
+                    head -n 1 | sed 's/^/  /'
+                echo "  regenerate it from its manifest: cargo metadata --offline --manifest-path $manifest"
+                return 1
+            fi
+            echo "[gap] $label: cargo could not resolve offline here ($(grep -m1 -E '^error: ' <<<"$out" | sed 's/^error: //'))"
+            return 3
+            ;;
+    esac
+}
+
+selftest() {
+    local tmp failures=0 got
+    tmp="$(mktemp -d)"
+    # shellcheck disable=SC2064
+    trap "rm -rf '$tmp'" EXIT
+    mkdir -p "$tmp/app/src" "$tmp/dep/src" "$tmp/missing/src"
+
+    cat >"$tmp/dep/Cargo.toml" <<'EOF'
+[package]
+name = "dep"
+version = "0.1.0"
+edition = "2021"
+EOF
+    echo 'pub fn f() {}' >"$tmp/dep/src/lib.rs"
+
+    cat >"$tmp/app/Cargo.toml" <<'EOF'
+[package]
+name = "app"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+dep = { path = "../dep" }
+EOF
+    echo 'fn main() {}' >"$tmp/app/src/main.rs"
+
+    # 1. A consistent pair resolves. The lock is written without --locked
+    #    first, which is exactly the state a deliberate bump should leave.
+    ( cd "$tmp/app" && cargo metadata --offline --format-version 1 >/dev/null 2>&1 ) ||
+        { echo "selftest: could not create the scratch lock" >&2; return 1; }
+    check_manifest "selftest: a consistent lock resolves" "$tmp/app/Cargo.toml" "$tmp/app"
+    got=$?
+    [ "$got" -eq 0 ] || { echo "selftest: expected 0, got $got" >&2; failures=$((failures + 1)); }
+
+    # 2. Bumping the path dependency's version without regenerating the lock
+    #    is drift, and the check has to name it as such rather than as a gap.
+    sed -i 's/version = "0.1.0"/version = "0.2.0"/' "$tmp/dep/Cargo.toml"
+    check_manifest "selftest: a bumped manifest is refused" "$tmp/app/Cargo.toml" "$tmp/app"
+    got=$?
+    [ "$got" -eq 1 ] || { echo "selftest: expected 1, got $got" >&2; failures=$((failures + 1)); }
+
+    # 3. A registry crate the offline index does not have is undecidable, not
+    #    drift: the checker has to say so with exit 3 instead of failing the
+    #    gate on every host without a warm registry.
+    cat >"$tmp/missing/Cargo.toml" <<'EOF'
+[package]
+name = "missing"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+this-crate-does-not-exist-zzz = "9.9.9"
+EOF
+    echo 'fn main() {}' >"$tmp/missing/src/main.rs"
+    check_manifest "selftest: an unresolvable registry crate is a gap" \
+        "$tmp/missing/Cargo.toml" "$tmp/missing"
+    got=$?
+    [ "$got" -eq 3 ] || { echo "selftest: expected 3, got $got" >&2; failures=$((failures + 1)); }
+
+    if [ "$failures" -ne 0 ]; then
+        echo "check-lockfiles: selftest $((3 - failures))/3 (expected verdicts: 0, 1, 3)" >&2
+        return 1
+    fi
+    echo "check-lockfiles: selftest 3/3 (resolves, drift refused, undecidable is a gap)"
+    return 0
+}
+
+if [ "${1:-}" = "--selftest" ]; then
+    selftest
+    exit $?
+fi
+if [ $# -ne 0 ]; then
+    echo "usage: $0 [--selftest]" >&2
+    exit 64
+fi
+if ! command -v cargo >/dev/null 2>&1; then
+    echo "[gap] U25: lockfile identity not checked (tooling absent: cargo not on PATH)"
+    exit 3
+fi
+
+failed=0
+undecided=0
+for entry in "${manifests[@]}"; do
+    label="${entry%%:*}"
+    manifest="${entry#*:}"
+    check_manifest "U25: $label/Cargo.lock resolves against $label/Cargo.toml" "$manifest"
+    case $? in
+        0) ;;
+        1) failed=$((failed + 1)) ;;
+        *) undecided=$((undecided + 1)) ;;
+    esac
+done
+
+if [ "$failed" -ne 0 ]; then
+    exit 1
+fi
+if [ "$undecided" -ne 0 ]; then
+    exit 3
+fi
+exit 0

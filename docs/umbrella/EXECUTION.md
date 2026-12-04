@@ -3190,6 +3190,21 @@ Verified after the fix on this host:
   1.18s, 9 passed`), i.e. the harness's own `--locked --offline` argv compiles
   and runs a suite again, not just the raw cargo command above.
 
+The regression check is **`scripts/check-lockfiles`** (U25 item 1's lockfile
+half), wired into `scripts/verify-invariants` as a live check plus its selftest
+control, so `make test` reaches it through the drift controls and the
+verify-invariants CI job runs it directly. It asks `cargo metadata --locked
+--offline` of `umbrella/Cargo.toml` and `fuzz/Cargo.toml` — the same form the
+suites use, no compile — and on drift it names the lock and the regeneration
+command. Exit 3 (cargo absent, or the offline registry lacks a package) is an
+explained gap, never a pass or a failure. `--selftest` builds three scratch
+path-only packages and requires all three verdicts: a consistent pair resolves,
+a bumped path dependency's version is refused as drift (exit 1, the lock
+named), and a crates.io name the offline index lacks is a gap (exit 3).
+Measured 2026-12-04: `bash scripts/check-lockfiles` → both `[pass]`, exit 0;
+`--selftest` → `selftest 3/3`, exit 0; the census rows are classed `control`
+(`346 check statements, 202 distinct, 51 with neither, control 42, copy 0`).
+
 Limits: the `build` lane (30 cases, ~57 min) and the `fuzz` job's 2.1 GB build
 were not run here; what is measured is the resolve for both locks, the umbrella
 graph compiled and tested with them, and one harness suite through the
