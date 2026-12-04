@@ -15,22 +15,29 @@
 # and `support_digest`. The job runs the chain at *two* work roots: the first
 # must build (`cached: false`), the second must hydrate (`cached: true`) with
 # the same `stored_digest` and `tree_digest` — the path-independence claim, not
-# just that the chain exits 0 — and each `tree_digest`/`stored_digest` must
-# equal the value pinned from PLAN_avm_pkg.md §9.14's table, so output drift is
-# red rather than a new key. Each report also names the run's host/guest work
+# just that the chain exits 0. The pinned cells in PLAN_avm_pkg.md §9.14 are the
+# *reference host's* measurement and are not asserted here: a stage's
+# `stored_digest` is a manifest identity over a key that names this
+# environment's `AVM_HOSTCC`, and stages 1 and 4 embed host-built bytes, so the
+# report checker runs with `--non-reference-host` — every check the chain makes
+# on any machine, plus the digests it measured, printed and uploaded. Each
+# report also names the run's host/guest work
 # root pair and each stage's own `work_root`/`guest_work_root`; the extract
 # requires the guest half to be `/avm/work/stages/<name>` and the host half to
 # be that stage's directory under the root the step passed, so the uploaded
 # report shows where the build really ran.
-# The stages unpack two `.tar.bz2` sources, which Nix's GNU tar does with
-# `lbzip2`; that binary comes from the devshell (`flake.nix`), not from the
-# runner image, so running the chain outside `nix develop` is unsupported. The
-# unpack itself runs with a scrubbed PATH, so `avm-exec` names the compressor's
-# directory explicitly rather than relying on the caller's environment. The
-# pivot root carries only `/bin/sh` under `/bin`, and that entry is the host
-# shell's resolved target: tcc's `configure` is a `#!/bin/sh` script the stage
-# shell spawns, so on a host whose shell is not in `/nix/store` (this runner's
-# `dash`) the kernel finds the interpreter only through that bind.
+# The stages unpack two `.tar.bz2` and two `.tar.gz` sources, which Nix's GNU
+# tar does with `lbzip2` and `gzip`; those binaries come from the devshell
+# (`flake.nix`), not from the runner image, so running the chain outside
+# `nix develop` is unsupported. The unpack itself runs with a scrubbed PATH, so
+# `avm-exec` names each compressor's directory explicitly rather than relying on
+# the caller's environment. The
+# pivot root carries only `/bin/sh` under `/bin`: tcc's `configure` is a
+# `#!/bin/sh` script the stage shell spawns, so the kernel resolves that line
+# inside the root and the bind is what it finds. The bound binary is the shell
+# the caller's PATH names, not this runner's `/bin/sh` — Ubuntu's is a `dash`
+# linked against `/lib/x86_64-linux-gnu`, which the root does not carry, and the
+# kernel reports that missing loader as "bad interpreter".
 # It refuses a report that is not four successful hermetic stages (the runner
 # *degrades* rather than failing when a host denies user namespaces, so exit 0
 # alone does not prove the pivot tier ran), and uploads both logs and JSON
@@ -133,6 +140,19 @@ jobs:
           set -eu
           mkdir -p target/pkg-sources
           cd target/pkg-sources
+          # Which mirror served each tarball is the provenance of the build's
+          # inputs, and the step summary is readable without the repo
+          # credentials the job log needs, so every success records it there.
+          note() { # text...
+            if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+              printf '%s\n' "$*" >>"$GITHUB_STEP_SUMMARY"
+            fi
+            return 0
+          }
+          note '### pinned sources'
+          note ''
+          note '| file | served by |'
+          note '| --- | --- |'
           # The digests below are the identity check: a mirror serves the file
           # only if it hashes to the pin, and a proxy's HTML page does not. The
           # upstream hosts are themselves mirrors and rate-limit datacentre
@@ -147,30 +167,54 @@ jobs:
           b8cc24c9574d809e7279c3be349795c5d5ceb6fdf19ca709f80cde50e47de314  busybox-1.36.1.tar.bz2
           cf04af86dc085268c5f4470fbae49b18afbc221b78096aab842d934a76bad0ab  hello-2.12.tar.gz
           EOF
+          # Every refusal is recorded, not just printed: the step log is behind
+          # repo credentials, so the failing step's annotation has to say which
+          # mirror was tried and why it was not good enough (transport error,
+          # or a digest that is not the pins).
           fetch() { # file url...
             out=$1; shift
             want=$(awk -v f="$out" '$2 == f { print $1 }' SHA256SUMS)
+            # One record per mirror, so the summary names each one once even
+            # though it was tried three times.
+            refused=()
+            n=0
             for url in "$@"; do
+              n=$((n + 1))
               for attempt in 1 2 3; do
-                if curl -fsSL -A 'australVM CI (github.com/leonardopedro/australVM)' \
+                if err=$(curl -fsSL -A 'australVM CI (github.com/leonardopedro/australVM)' \
                   --retry 3 --retry-all-errors --retry-delay 10 \
-                  -o "$out" "$url"; then
+                  -o "$out" "$url" 2>&1); then
                   got=$(sha256sum "$out" | cut -d' ' -f1)
                   if [ "$got" = "$want" ]; then
                     echo "fetched $out from $url"
+                    note "| \`$out\` | \`$url\` |"
                     return 0
                   fi
-                  echo "::warning::$url served $out with sha256 $got, not $want"
+                  why="$url served sha256 $got, not $want"
                   rm -f "$out"
+                else
+                  rc=$?
+                  # curl repeats the same line for each of its own retries.
+                  detail=$(printf '%s\n' "$err" | awk '!seen[$0]++' | tr '\n' ' ' \
+                    | sed 's/ *$//' | cut -c1-300)
+                  why="$url: curl exit $rc: $detail"
                 fi
+                echo "::warning title=fetch $out::${why//::/[:]} (attempt $attempt)"
+                refused[$n]="$why"
                 sleep 10
               done
             done
-            echo "::error::no mirror served $out with the pinned digest"
+            summary=""
+            for why in "${refused[@]}"; do
+              summary="$summary${summary:+; }$why"
+            done
+            echo "::error title=fetch $out::no mirror served $out with the pinned digest: ${summary//::/[:]}"
             return 1
           }
           fetch tcc-0.9.27.tar.bz2 \
-            https://download.savannah.gnu.org/releases/tinycc/tcc-0.9.27.tar.bz2
+            https://download.savannah.gnu.org/releases/tinycc/tcc-0.9.27.tar.bz2 \
+            https://ftp.acc.umu.se/mirror/gnu.org/savannah/tinycc/tcc-0.9.27.tar.bz2 \
+            https://www.mirrorservice.org/sites/download.savannah.gnu.org/releases/tinycc/tcc-0.9.27.tar.bz2
           fetch musl-1.2.5.tar.gz \
             https://musl.libc.org/releases/musl-1.2.5.tar.gz \
             https://sources.buildroot.net/musl/musl-1.2.5.tar.gz
@@ -236,11 +280,37 @@ jobs:
       # The assertions live in scripts/pkg-chain-report-check so the gate can run
       # its selftest (the same checks over a mutated pair) rather than only
       # reading the workflow. It also writes the two uploaded envelopes.
+      # Its verdict is published the same way the chain's is: the checker exits
+      # with one line naming what disagreed (a digest that moved, a root that
+      # rebuilt), and that line is the whole diagnosis when the same job log is
+      # unreadable.
+      #
+      # `--annotations` echoes the digests this runner measured as `::notice`
+      # lines, which (like the failure annotations) need no repo credentials to
+      # read: the artifact and the job log both do.
+      #
+      # `--non-reference-host` is what this runner is: the pinned table is the
+      # reference host's measurement (see the checker), and a stage's stored
+      # digest names this environment's `AVM_HOSTCC` in its derivation key, so
+      # the pins cannot hold here. Everything the chain promises on *any* host
+      # stays asserted — four hermetic stages, a build at work-a and a hydrate
+      # at work-b, and identical digests across the two roots; the digests this
+      # runner measured are printed and uploaded.
       - name: extract both reports and require hydration with identical digests
         run: |
-          nix develop -c python3 scripts/pkg-chain-report-check \
-            target/pkg-chain/chain.log target/pkg-chain/chain-b.log \
-            --write target/pkg-chain
+          verdict=target/pkg-chain/verdict.txt
+          if nix develop -c python3 scripts/pkg-chain-report-check \
+              target/pkg-chain/chain.log target/pkg-chain/chain-b.log \
+              --write target/pkg-chain --non-reference-host --annotations \
+              >"$verdict" 2>&1; then
+            cat "$verdict"
+            exit 0
+          fi
+          cat "$verdict"
+          while IFS= read -r line; do
+            echo "::error title=report-check::${line//::/[:]}"
+          done <"$verdict"
+          exit 1
 
       - name: upload the chain report
         if: always()
@@ -252,5 +322,6 @@ jobs:
             target/pkg-chain/chain-b.log
             target/pkg-chain/report.json
             target/pkg-chain/report-second-root.json
+            target/pkg-chain/verdict.txt
           if-no-files-found: warn
           retention-days: 30

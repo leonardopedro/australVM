@@ -63,13 +63,23 @@ examples/nix-pkg/run.sh
 
 The script, in order:
 
-1. **Verifies.** `dnx-verify check --manifest pairs.json` must meet every
+1. **Prints the digests.** For every pair, both sides' canonical net digest
+   (`dnx-verify nix-hash` / `austral-hash`), including `precedence`, before
+   the gate runs: when the pinned translator's encoding moves, the table
+   names the digest that moved instead of the batch only reporting that all
+   pairs are now different. The same rows are written as TSV to
+   `target/nix-pkg/digests.tsv` (`pair`, `nix`, `austral`, `equal`), which the
+   `nix-pkg` CI job uploads as the `nix-pkg-digests` artifact. When the runner
+   sets `GITHUB_STEP_SUMMARY` (as Actions does) the same rows are appended to
+   the job summary as a markdown table, so a run's numbers are readable
+   without the artifact download or the job log.
+2. **Verifies.** `dnx-verify check --manifest pairs.json` must meet every
    pair's expectation (13 equivalent, `precedence` different). Any mismatch,
    or any pair it cannot compare, aborts.
-2. **Runs a second negative control.** `Apply.aum` with its literal `41`
+3. **Runs a second negative control.** `Apply.aum` with its literal `41`
    changed to `42` must be reported *different* with exit 1 (a real
    mismatch, not the exit-2 "could not compare" path).
-3. **Writes derivations.** For each packaged pair it asks
+4. **Writes derivations.** For each packaged pair it asks
    `dnx-verify nix-hash` for the Nix side's canonical net digest and emits
    `target/nix-pkg/plan.json` with one derivation per package: `name`,
    `version = 1.0.0`, `builder_symbol = austral.translate`, and `sources =
@@ -77,13 +87,13 @@ The script, in order:
    net the translation was verified against*; `avm-pkg drv-hash` / `build
    --plan --for` compute the Merkle id from it with the engine's own
    calculus (nothing is hand-hashed).
-4. **Builds packages.** `avm-pkg build <module>.aum --plan … --for <name>
+5. **Builds packages.** `avm-pkg build <module>.aum --plan … --for <name>
    --sign <demo seed>` compiles the module (`--use-cps-jit`, totality pass
    on) and `cps2cell`, producing a signed cell stored under the derivation,
    with the input-closure digest recorded beside it.
-5. **Round-trips.** Every cell is hydrated back through the hot store with
+6. **Round-trips.** Every cell is hydrated back through the hot store with
    `avm-pkg get` and compared byte for byte with the built image.
-6. **Executes.** `exec-image.rs` (compiled by the script with plain `rustc`)
+7. **Executes.** `exec-image.rs` (compiled by the script with plain `rustc`)
    is handed to `avm-pkg load --exec`: the loader gates `Execute` and every
    declared call against the cell's own table, relocates the image at
    `0x10000000`, and spawns the executor in the runner's sandbox with the

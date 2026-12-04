@@ -162,6 +162,30 @@ let compile_for_jit code =
 | Tail call | Recursive demo | 📋 Pending |
 | Full pipeline | OCaml → CLIF → load | 📋 Design |
 
+### Fuzzing and the weekly run
+
+This crate's parsers are fuzzed from `../fuzz/` with libFuzzer's coverage
+feedback: `net_policy` calls `netstd_mod::NetPolicy` (`Endpoint::parse`, the
+wildcard and range rules), `capabilities` calls `capstd_mod::caps`
+(`FsRights`/`state_rights`/`root_grants`), and the CPS header/IR boundary is
+held by the fixed-seed `tests/cps_fuzz.rs` (1 200 generated modules from four
+seeds, `cargo test --offline --test cps_fuzz` → 3 passed; pinned as
+`SUITE_CPS_FUZZ` in the `robustness` lane).
+
+The committed corpora are minimized fixed points (see `../fuzz/README.md`,
+"Coverage determinism"), and `.github/workflows/umbrella-weekly.yml` (Mondays
+04:00 UTC) runs each coverage-guided target for 60 s plus that suite (120 s
+before 2026-12-03, when docs-only `fuzz/**/*.md` pushes stopped triggering the
+lane and the half-window was measured to still reach `cache_key`'s full
+committed edge total). The run
+that picked up this state was green: `47049659030` at `cdb954f7` — both jobs
+`success`, all ten per-target fuzz steps, `publish saved crash inputs`,
+`upload crash artifacts` and the `Miri and AddressSanitizer lane` (which runs
+`cargo +nightly miri test` for `avm-adapter-rt` and `umbrella`); the only
+warnings were `Node.js 20 is deprecated` from the workflow's own actions.
+`workflow_dispatch` is unexercised here: the dispatch API needs a token this
+environment does not have (HTTP 401).
+
 ## 🚀 Next Commands To Run
 
 After making code changes:

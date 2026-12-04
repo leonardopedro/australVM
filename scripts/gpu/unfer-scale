@@ -44,6 +44,26 @@ FIXTURE = ROOT / "examples/gpu/unfer-scale"
 BUNDLE_CHECKER = ROOT / "safestos/gpu/target/release/avm-gpu"
 
 
+def cargo_runs() -> bool:
+    """Whether `cargo` is usable here, not merely on PATH.
+
+    A shim can resolve and then fail to start — the host profile on 2026-12-02
+    answered `cargo --version` with `error: command failed: 'cargo': No such
+    file or directory (os error 2)` — which says nothing about the feature-off
+    build, so it is the same `[gap]` as an absent cargo. The probe is the one
+    `scripts/logos2mm0` and `scripts/toy-witness` use.
+    """
+    if shutil.which("cargo") is None:
+        return False
+    try:
+        probe = subprocess.run(
+            ["cargo", "--version"], capture_output=True, timeout=60
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return probe.returncode == 0
+
+
 def env(bridge: bool = False) -> dict:
     """The environment for a child process.
 
@@ -113,8 +133,9 @@ def main() -> int:
         if not path.exists():
             print(f"[gap] G18: {what} not found at {path}", file=sys.stderr)
             return 3
-    if shutil.which("cargo") is None and not args.skip_cargo:
-        print("[gap] G18: cargo not found", file=sys.stderr)
+    if not args.skip_cargo and not cargo_runs():
+        print("[gap] G18: cargo not found, or on PATH but not runnable here",
+              file=sys.stderr)
         return 3
 
     with tempfile.TemporaryDirectory(prefix="unfer-scale-") as tmpname:

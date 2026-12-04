@@ -8,13 +8,26 @@
 # gate reports a gap instead of a failure. A `rustc` that cannot *link* — a rustup
 # shim whose cc points at a garbage-collected store path is the case measured in
 # the `lean` shell on 2026-11-21 — is the same "cannot check here", so it exits 2
-# too: a linker error says nothing about the axioms the file checks.
+# too: a linker error says nothing about the axioms the file checks. So is a
+# `rustc` that resolves on PATH but cannot start at all (the host profile on
+# 2026-12-02: `error: command failed: 'rustc': No such file or directory`).
 set -uo pipefail
 
 here="$(cd "$(dirname "$0")" && pwd)"
 
 if ! command -v rustc >/dev/null 2>&1; then
     echo "toy-witness: rustc not on PATH — cannot build the witness checker here" >&2
+    exit 2
+fi
+
+# A `rustc` that resolves on PATH but cannot start is not a verdict about the
+# checker's source: the host profile on 2026-12-02 carries a launcher whose
+# toolchain is gone, and `rustc --version` is what says so (`error: command
+# failed: 'rustc': No such file or directory (os error 2)`). Probe it before the
+# compile, so this case gaps like an absent rustc instead of failing.
+if ! rustc_version="$(rustc --version 2>&1)"; then
+    echo "toy-witness: rustc is on PATH but cannot run — no usable Rust toolchain in this shell, so the witness cannot be built here:" >&2
+    printf '%s\n' "$rustc_version" | sed -n '1,3p' >&2
     exit 2
 fi
 

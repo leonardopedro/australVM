@@ -37,14 +37,22 @@ trap cleanup EXIT
 
 say() { printf '%s\n' "$*"; }
 fail() { echo "rust_kv: $*" >&2; exit 1; }
+# A required tool that is absent (or present but unusable) is not a failed
+# check: it exits 2, so the harness can report the explained gap instead of a
+# red run. `[ -x ]` alone is not enough — a binary whose loader is gone is
+# executable on paper and unusable in practice.
+missing() { echo "rust_kv: $*" >&2; exit 2; }
 
-[ -x "$AUSTRAL" ] || fail "$AUSTRAL is not built (run: make all)"
-[ -f "$BRIDGE" ] || fail "$BRIDGE is not built (run: make bridge)"
-command -v rustc >/dev/null 2>&1 || fail "rustc is not on PATH"
-command -v sha256sum >/dev/null 2>&1 || fail "sha256sum is not on PATH"
+"$AUSTRAL" --version >/dev/null 2>&1 \
+    || missing "$AUSTRAL cannot run (run: make all)"
+[ -f "$BRIDGE" ] || missing "$BRIDGE is not built (run: make bridge)"
+command -v rustc >/dev/null 2>&1 && rustc --version >/dev/null 2>&1 \
+    || missing "rustc is not usable"
+command -v sha256sum >/dev/null 2>&1 \
+    || missing "sha256sum is not on PATH"
 if [ ! -x "$UMBRELLA" ]; then
     cargo build --offline --manifest-path "$ROOT/umbrella/Cargo.toml" --bin umbrella \
-        || fail "umbrella could not be built"
+        || missing "umbrella could not be built (cargo/rustc unusable)"
 fi
 export LD_LIBRARY_PATH="$(dirname "$BRIDGE"):$ROOT${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 

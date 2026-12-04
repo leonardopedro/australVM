@@ -14,6 +14,15 @@ if ! command -v rustc >/dev/null 2>&1; then
     echo "check-request-state: rustc not found on PATH" >&2
     exit 2
 fi
+# Being on PATH is not being usable: a shim can resolve and then fail to start
+# (the host profile on 2026-12-02: `error: command failed: 'rustc': No such
+# file or directory (os error 2)`). That says nothing about the two
+# implementations agreeing, so it exits 2 like an absent rustc instead of
+# reading as a disagreement below.
+if ! rustc --version >/dev/null 2>&1; then
+    echo "check-request-state: rustc is on PATH but cannot run — no usable Rust toolchain in this shell" >&2
+    exit 2
+fi
 if [ ! -x "$ROOT/austral" ]; then
     echo "check-request-state: $ROOT/austral is not executable" >&2
     exit 2

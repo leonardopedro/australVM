@@ -4,6 +4,15 @@ on:
   push:
     branches:
       - master
+  # One-off measurement: a dispatch may name another dnx commit, so a
+  # candidate converter can be measured against this tree without committing
+  # a pin bump. The scheduled/push path always uses the pinned commit below.
+  workflow_dispatch:
+    inputs:
+      dnx_pin:
+        description: "dnx commit to check out instead of the pin (40 lowercase hex)"
+        required: false
+        type: string
 
 # `make bridge` defaults to `cargo build --offline` (see the Makefile: on the
 # development host a crates.io index refresh never completes). A CI runner has
@@ -202,6 +211,30 @@ jobs:
       # `.so` and `austral` in place.
       - name: Run scripts/verify-invariants against the built tree (H1)
         run: nix develop "git+file://$PWD#ocaml" -c bash scripts/verify-invariants
+
+      # The capability workflow is the production property: a granted Austral
+      # module call runs against a prebuilt native provider, a perturbed input
+      # changes the result, and a denied call is refused with no side effect.
+      # It needs the `austral` and release bridge `make bridge` just built plus
+      # the Rust crates the demo builds the umbrella binary from. So it runs in
+      # the same devshell as `make bridge`, not `#ocaml`: the demo's own
+      # `cargo build --offline` needs that shell's fetched registry. The
+      # first run (run `47260898470`, step 10) was red, and the step log needs
+      # admin rights, so the verdict is also published as an annotation that
+      # the check-run API serves read-only.
+      # `--strict` is what makes a genuinely missing prerequisite red instead
+      # of a silent skip.
+      - name: umbrella capability lane (rust_kv, strict)
+        shell: bash
+        run: |
+          set +e
+          out=$(nix develop -c bash -c 'export LD_LIBRARY_PATH=$PWD/safestos/cranelift/target/release; python3 scripts/test-umbrella --lane capability --strict --json' 2>&1)
+          status=$?
+          printf '%s\n' "$out"
+          if [ "$status" -ne 0 ]; then
+            echo "::error title=umbrella capability::$(printf '%s' "$out" | tail -n 3 | tr '\n' ' ')"
+          fi
+          exit "$status"
 
   jit-stack:
     runs-on: ubuntu-latest
@@ -451,8 +484,17 @@ jobs:
     runs-on: ubuntu-latest
     # `make bridge` is the step whose cost varies: 17.6 min on `3e63054b`,
     # 24.9 min on `6c8591b3`, 25.2 on `ee68fe46`, 24.7 on `0da4a26a`, 24.2 on
-    # `fcc99fec` (measured 2026-11-23/24). The OCaml suite is the long pole and
-    # `verify-invariants` is ~3 (~31/39.5 min measured on the same runs).
+    # `fcc99fec` (measured 2026-11-23/24). `verify-invariants` is ~3 min
+    # (~31/39.5 min measured on the same runs).
+    #
+    # The "OCaml suite" step used to run `make test`, and that — not the OCaml
+    # build — was the other long pole: `make test` is `test-suite` plus
+    # `drift-controls-all`, i.e. 23 more whole `verify-invariants` runs and
+    # `obj-drift-control`'s two compiler rebuilds. A cold `dune build lib/ bin/
+    # test/` measures 4.8 s on 12 cores (2026-12-04), so no cache of `_build`
+    # moves that step; the controls were simply being run a second time (they
+    # are `build-and-test-linux`'s `make test`). The step is `make test-suite`
+    # now, with a bound that fits the suite instead of the controls.
     #
     # A cranelift target cache was tried and removed: `ee68fe46`→`0da4a26a` ran
     # the step with `safestos/cranelift/target` + `../unfer/target` cached under
@@ -463,13 +505,13 @@ jobs:
     # nix entries alone are 4.6 GB of GitHub's 10 GB budget, so a multi-gigabyte
     # target archive is not what survives that. Even a hit
     # could only remove the cargo half: a cold `cargo build --release --offline`
-    # of this crate alone measured 10m05s locally against the step's 24 min, and
-    # the rest is the OCaml compiler build in the same recipe (`dune build lib/
-    # bin/`), which a cargo cache cannot touch. Caching `_build` instead is the
-    # change that would move this number; it is not this step's to make.
+    # of this crate alone measured 10m05s locally against the step's 24 min —
+    # so the step is essentially all cargo, and caching `_build` would not move
+    # it either: the `dune build lib/ bin/` in the same recipe measured 4.4 s
+    # cold on 12 cores (2026-12-04).
     #
     # The 90-minute job bound is the outer net: a 25-minute cold bridge plus the
-    # suite's own 50-minute step bound plus the remaining ~7 leaves room for the
+    # suite's own 20-minute step bound plus the remaining ~7 leaves room for the
     # step bound to fire first, with its own annotation, in every case. A
     # genuinely hung step still stops at 90, and a `cancelled` conclusion here
     # has twice been a timeout rather than a superseded run (started 08:34:14Z,
@@ -483,8 +525,29 @@ jobs:
       # Plain git, not actions/checkout: the paths are outside
       # $GITHUB_WORKSPACE, which actions/checkout refuses.
       - name: Checkout unfer, dynamic-arctic and dnx as siblings
+        env:
+          # Empty on push/PR/schedule, which must use the pin below.
+          DNX_PIN_INPUT: ${{ github.event.inputs.dnx_pin }}
         run: |
-          git clone --depth 1 --branch main https://github.com/leonardopedro/unfer.git ../unfer
+          dnx_pin=${DNX_PIN_INPUT:-543830401c6af4249f87230307e5457019d0ed02}
+          case "$dnx_pin" in
+            *[!0-9a-f]*|?)
+              echo "::error::dnx_pin must be 40 lowercase hex characters (got '$dnx_pin')"
+              exit 1 ;;
+          esac
+          [ "${#dnx_pin}" -eq 40 ] || {
+            echo "::error::dnx_pin must be 40 lowercase hex characters (got '$dnx_pin')"
+            exit 1
+          }
+          # `dnx-verify` translates the Austral side with `../unfer/logos` (a
+          # path dependency), so the pair digests move with unfer, not only with
+          # dnx. unfer `f85c0a5` ("gate Austral emission on the SKU") changed that
+          # translation: every pair then read `different` (measured 2026-12-03,
+          # 0 equivalent where this commit gives 13), so pin the commit these
+          # pairs were measured against instead of tracking `main` — same reason
+          # as the dnx pin below, and the bridge still builds at this commit.
+          git clone --filter=blob:none https://github.com/leonardopedro/unfer.git ../unfer
+          git -C ../unfer checkout 26c292c2208a15ad5d2976063251984d97f7564d
           git clone --depth 1 --branch main https://github.com/leonardopedro/dynamic-arctic.git ../dynamic-arctic
           # `dnx-verify` is not on dnx's `main` — the path returns 404 there and
           # the crate lives on `feat/dnx-verify` (measured 2026-11-23), so a
@@ -492,8 +555,22 @@ jobs:
           # "package ID specification did not match any packages". Pin the
           # commit the example was verified against instead of tracking a
           # branch: this job should measure australVM, not dnx's tip.
+          #
+          # `54383040` is that commit plus the converter fix: a scalar value's
+          # principal used to be emitted as a kernel self-loop, which moved
+          # every pair's Austral digest and made the batch read all-different
+          # (the run.sh digest table names each pair's two hashes).
           git clone --filter=blob:none https://github.com/leonardopedro/dnx.git ../dnx
-          git -C ../dnx checkout 51f2fd75aa0a559a6f34c158c1e59d3d69b41350
+          git -C ../dnx checkout "$dnx_pin"
+
+          # The pins are evidence only if the checkouts are those commits: a
+          # clone that silently kept a branch tip would still let every later
+          # step pass, and the pair verdicts would be attributed to the wrong
+          # dnx-verify/unfer. Assert both and name them in the log, so the
+          # run that produced a measurement records what it measured.
+          test "$(git -C ../unfer rev-parse HEAD)" = 26c292c2208a15ad5d2976063251984d97f7564d
+          test "$(git -C ../dnx rev-parse HEAD)" = "$dnx_pin"
+          echo "provenance: unfer $(git -C ../unfer rev-parse HEAD) dnx $(git -C ../dnx rev-parse HEAD) dnx_pin=$dnx_pin"
 
       - name: install nix
         uses: nixbuild/nix-quick-install-action@5bb6a3b3abe66fd09bbf250dce8ada94f856a703  # nixbuild/nix-quick-install-action@v30
@@ -530,6 +607,17 @@ jobs:
       - name: Verify, package and execute the translation pairs
         run: nix develop -c bash ./examples/nix-pkg/run.sh
 
+      # The digest table is the evidence a moved encoding is attributable to a
+      # pair, and a failed run's log is not always retrievable. Upload the TSV
+      # unconditionally: the failing run is the one whose numbers matter.
+      - name: Upload pair digests
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # actions/upload-artifact@v4
+        with:
+          name: nix-pkg-digests
+          path: target/nix-pkg/digests.tsv
+          if-no-files-found: warn
+
       # The execution step above is only meaningful if a broken linker fails
       # it. This control reverts the rel32 fix, rebuilds avm-pkg, and requires
       # the cell to stop returning 42; it also requires the Cedar Execute gate
@@ -548,20 +636,23 @@ jobs:
       - name: Negative control (never-built plan dependency)
         run: bash ./examples/nix-pkg/missing-provider.sh
 
-      # The OCaml suite is the slow half of the tree (build, typecheck and 18
-      # test suites), so it gets its own step with a budget larger than the
-      # local default; the elapsed seconds are printed for the job log.
-      #
-      # 40 minutes was exactly the green run's spend on `53422dfe` (39.9), so the
-      # next contended run died on this bound instead of on a defect: step 15
-      # ran 12:04:45Z→12:44:49Z on `ee68fe46` and the job's annotation reads "has
-      # timed out after 40 minutes". 50 keeps ~10 minutes over the worst measured
-      # run and still leaves the job bound the one that fires later.
+      # The suite this job needs: build the compiler against the bridge built
+      # above, run `@runtest` and the 18 suites — `make test-suite`, not
+      # `make test`. The difference is the drift controls (23 whole
+      # `verify-invariants` runs; the 15-case W3 half alone measured 62m43s at
+      # -j 1 and 44m9s at -j 2 on a two-core host). Those are the gate's own
+      # self-tests, and `build-and-test-linux` already runs them via plain
+      # `make test`; a second copy here is what made a cold-cache run exceed the
+      # old 50-minute bound with no defect behind it (`47166537611`: step 15
+      # timed out, every other nix-pkg step green). A cold `dune build lib/ bin/
+      # test/` is 4.8 s (12 cores, 2026-12-04), so the bound below fits the
+      # store fetch on a cache miss, not a 40-minute build. The elapsed seconds
+      # are printed for the job log.
       - name: OCaml suite (build, typecheck, tests)
-        timeout-minutes: 50
+        timeout-minutes: 20
         run: |
           start=$(date +%s)
-          nix develop "git+file://$PWD#ocaml" -c make test
+          nix develop "git+file://$PWD#ocaml" -c make test-suite
           echo "ocaml-suite: $(( $(date +%s) - start ))s"
 
       # The standalone `verify-invariants` job runs in a bare shell, so the

@@ -1214,6 +1214,16 @@ let replay_branch ~(env : LI.env) ~(rules : rule list) (b : law_branch) :
   in
   go 1 b.lb_steps
 
+(** The source name of an index binder, for a diagnostic. Elaboration keeps
+    ids and not names, which is what makes identity stable; a message for a
+    person quotes the name the declaration wrote ([n]), never the module-wide
+    id ([v1]), because the id moves with unrelated declarations. *)
+let index_name (ctx : ctx) (id : int) : string option =
+  List.find_map
+    (fun (name, i) -> if i = id then Some name else None)
+    ctx.index_ids
+
+
 let reject_index (ctx : ctx) (what : string) (expected : LI.t)
     (actual : LI.t) : unit =
   let expected = rewrite_ctx ctx expected and actual = rewrite_ctx ctx actual in
@@ -1235,7 +1245,10 @@ let reject_index (ctx : ctx) (what : string) (expected : LI.t)
            "L12.1: `%s`'s %s needs the index equality `%s = %s`, which is only \
             justified inside %s; a branch equality does not survive its \
             `case`, so this check is outside its scope"
-           ctx.fn what (LI.canonical expected) (LI.canonical actual) label
+           ctx.fn what
+             (LI.render_with (index_name ctx) expected)
+             (LI.render_with (index_name ctx) actual)
+             label
       | None ->
          refuse
            "L12.1: `%s`'s %s has index `%s`, but the declared index is `%s`; \

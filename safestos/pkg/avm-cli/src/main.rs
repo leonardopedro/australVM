@@ -1971,8 +1971,10 @@ fn cmd_build_chain(ctx: &Ctx, args: &[String]) -> Result<String, String> {
 
         // Nested scripts reach their own interpreter through the shebang at
         // `/bin/sh`; a hermetic root has neither. Before a userland exists the
-        // declared host shell is the one that runs them, and once a dependency
-        // supplies a shell, that shell's binary is bound at `/bin/sh` instead.
+        // shell the host `PATH` names is bound there — a distribution's
+        // `/bin/sh` is a `dash` whose loader is not in the root, so binding that
+        // binary alone fails the shebang with "bad interpreter" — and once a
+        // dependency supplies a shell, that shell's binary is bound instead.
         let mut stage_toolchain = toolchain.clone();
         let host_shell = match &runtime_supplier {
             Some(supplier) => built
@@ -1988,8 +1990,8 @@ fn cmd_build_chain(ctx: &Ctx, args: &[String]) -> Result<String, String> {
                     runtime_supplier.as_deref().unwrap_or("the stage")
                 )
             })?,
-            None => std::fs::canonicalize("/bin/sh")
-                .map_err(|e| format!("`{name}`: no host /bin/sh to bind: {e}"))?,
+            None => avm_exec::host_shell()
+                .ok_or_else(|| format!("`{name}`: no shell to bind at /bin/sh"))?,
         };
         stage_toolchain
             .binds
@@ -3575,10 +3577,7 @@ mod tests {
         cmd_init(&ts.ctx).unwrap();
         let scripts = ts._dir.path().join("scripts");
         std::fs::create_dir_all(&scripts).unwrap();
-        write(
-            &scripts.join("alpha.sh"),
-            b"printf 'a1' > \"$out/value\"\n",
-        );
+        write(&scripts.join("alpha.sh"), b"printf 'a1' > \"$out/value\"\n");
         let beta = scripts.join("beta.sh");
         write(
             &beta,

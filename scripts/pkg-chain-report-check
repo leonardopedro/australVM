@@ -8,7 +8,7 @@
 # work roots (`--work target/pkg-chain/work-a` then `work-b`) and require the
 # pair to show a real build followed by a hydration, not two independent runs.
 #
-#   scripts/pkg-chain-report-check LOG_A LOG_B [--write DIR]
+#   scripts/pkg-chain-report-check LOG_A LOG_B [--write DIR] [--annotations]
 #   scripts/pkg-chain-report-check --selftest
 #
 # `.github/workflows/pkg-chain.yml` runs the first form after the two chain
@@ -33,6 +33,18 @@ GUEST_ROOT = "/avm/work"
 # prove the tree still is the one that was measured, so a toolchain or
 # stage-script change that moves the bytes is red rather than merely a new key.
 # Update these (and the plan's table) only with a measured reason.
+#
+# They are the *reference host's* measurement, and only that host can assert
+# them, because the chain's own inputs are not machine-independent:
+#   * every `stored_digest` is a manifest identity over the derivation key,
+#     and the key carries `AVM_HOSTCC`/`AVM_HOSTCC_LIB` — absolute paths from
+#     the calling environment — so a stage whose output bytes are identical
+#     still addresses differently on another machine;
+#   * stage 1's tree contains the tcc binary the host compiler produced, and
+#     stage 4's configure probes the running host, so those two trees move.
+# A run on another machine passes `--non-reference-host`, which keeps every
+# other assertion (hermetic, build-then-hydrate, equal digests across the two
+# roots) and prints the digests it measured instead of comparing them here.
 PINNED_TREES = {
     "bootstrap_seed": "e56996e70ba6858dd877170cb51218f36309cb820cd3f2aaac6eb481573894a5",
     "musl": "58b407af72906385f6eaeb7be11f782455898da3f47febbdcc1be75540707df8",
@@ -96,8 +108,13 @@ def read(name):
     return doc
 
 
-def check(first_log, second_log):
-    """Exit unless the two logs are a build-then-hydrate pair at distinct roots."""
+def check(first_log, second_log, pins=True):
+    """Exit unless the two logs are a build-then-hydrate pair at distinct roots.
+
+    `pins=False` is the non-reference-host mode: the digests are still required
+    to agree across the two roots, and only the comparison against the
+    reference host's table is dropped.
+    """
     first_doc = read(first_log)
     second_doc = read(second_log)
     first, second = first_doc["stages"], second_doc["stages"]
@@ -129,18 +146,48 @@ def check(first_log, second_log):
                 )
 
     moved = [
-        f"{entry['derivation']}: {entry[field]} != {pins[entry['derivation']]}"
+        f"{entry['derivation']}: {entry[field]} != {table[entry['derivation']]}"
         for entry in first
-        for field, pins in (("tree_digest", PINNED_TREES), ("stored_digest", PINNED_STORED))
-        if entry[field] != pins[entry["derivation"]]
+        for field, table in (
+            ("tree_digest", PINNED_TREES),
+            ("stored_digest", PINNED_STORED),
+        )
+        if entry[field] != table[entry["derivation"]]
     ]
-    if moved:
+    if moved and pins:
         sys.exit(
             "digest moved from the pinned measurement "
             "(update the pin and PLAN_avm_pkg.md §9.14 only with a reason): "
             + "; ".join(moved)
         )
     return first_doc, second_doc
+
+
+def annotate(docs, pins):
+    """Print the measured table as GitHub annotations.
+
+    The job log needs repo credentials and the uploaded artifact needs one
+    too, but a step's annotations can be read without either. So the digests
+    this runner measured are published the same way the failure path
+    publishes its verdict: one `::notice` per stage, plus one saying whether
+    the pinned reference table was asserted or only the cross-root equality.
+    """
+    for entry in docs[0]["stages"]:
+        print(
+            f"::notice title=pkg-chain {entry['derivation']}::"
+            f"cached={entry['cached']} tree_digest={entry['tree_digest']} "
+            f"stored_digest={entry['stored_digest']} "
+            f"support_digest={entry['support_digest']}"
+        )
+    print(
+        "::notice title=pkg-chain roots::both work roots agree on every digest; "
+        + (
+            "the pinned reference-host table is asserted"
+            if pins
+            else "the pinned reference-host table is not asserted here (this "
+            "is not the reference host)"
+        )
+    )
 
 
 def write_reports(out, docs):
@@ -189,7 +236,7 @@ def selftest():
 
         ok_a, ok_b = logs(first, second)
         valid = subprocess.run(
-            [sys.executable, __file__, str(ok_a), str(ok_b)],
+            [sys.executable, __file__, str(ok_a), str(ok_b), "--annotations"],
             capture_output=True,
             text=True,
         )
@@ -197,6 +244,22 @@ def selftest():
         if valid.returncode != 0:
             failures.append(
                 ("baseline", f"the baseline pair was refused: {valid.stderr.strip()}")
+            )
+        # The annotation channel is the only one readable without a token, so
+        # losing it would silently return this job to "digests only in the
+        # artifact". One notice per stage, plus the roots line.
+        notices = [
+            line
+            for line in valid.stdout.splitlines()
+            if line.startswith("::notice title=pkg-chain ")
+        ]
+        if valid.returncode == 0 and len(notices) != len(EXPECTED) + 1:
+            failures.append(
+                (
+                    "annotations",
+                    f"expected {len(EXPECTED) + 1} measured-digest notice(s), "
+                    f"got {len(notices)}",
+                )
             )
 
         def drift(name, fragment, a_mut=None, b_mut=None):
@@ -239,6 +302,45 @@ def selftest():
             "hello: host work root '/tmp/avm-chain/work-a/out' is not its stage directory",
             lambda d: d["stages"][3].update(work_root="/tmp/avm-chain/work-a/out"),
         )
+        # The non-reference-host mode must drop only the pin comparison: a
+        # cross-root disagreement is the job's real claim and stays refused.
+        stale = json.loads(json.dumps(first))
+        stale["stages"][2]["tree_digest"] = "f" * 64
+        path_a, path_b = logs(stale, second)
+        run = subprocess.run(
+            [sys.executable, __file__, str(path_a), str(path_b), "--non-reference-host"],
+            capture_output=True,
+            text=True,
+        )
+        out = (run.stdout + run.stderr).strip()
+        if run.returncode == 0:
+            failures.append(
+                ("non-reference host", "accepted a digest that differs across roots")
+            )
+        elif "busybox: tree_digest differs across roots" not in out:
+            failures.append(
+                ("non-reference host", f"refused for the wrong reason: {out}")
+            )
+        drifted = json.loads(json.dumps(first))
+        drifted["stages"][0]["tree_digest"] = "a" * 64
+        drifted_second = json.loads(json.dumps(second))
+        drifted_second["stages"][0]["tree_digest"] = "a" * 64
+        path_a, path_b = logs(drifted, drifted_second)
+        run = subprocess.run(
+            [sys.executable, __file__, str(path_a), str(path_b), "--non-reference-host"],
+            capture_output=True,
+            text=True,
+        )
+        # The pin still disagrees here, but this mode compares nothing to it;
+        # the second root carries the same mutated value, so the pair passes.
+        if run.returncode != 0:
+            failures.append(
+                (
+                    "non-reference host",
+                    "did not accept a pair whose digests moved together: "
+                    + (run.stdout + run.stderr).strip(),
+                )
+            )
         for name, message in failures:
             print(f"[FAIL] pkg: chain report control: {name}: {message}")
         if failures:
@@ -257,8 +359,18 @@ def main(argv):
         return selftest()
     positional = []
     out = None
+    pins = True
+    show_annotations = False
     i = 0
     while i < len(argv):
+        if argv[i] == "--non-reference-host":
+            pins = False
+            i += 1
+            continue
+        if argv[i] == "--annotations":
+            show_annotations = True
+            i += 1
+            continue
         if argv[i] == "--write":
             if i + 1 >= len(argv):
                 print("--write wants a directory", file=sys.stderr)
@@ -269,9 +381,13 @@ def main(argv):
         positional.append(argv[i])
         i += 1
     if len(positional) != 2:
-        print(f"usage: {sys.argv[0]} LOG_A LOG_B [--write DIR] | --selftest", file=sys.stderr)
+        print(
+            f"usage: {sys.argv[0]} LOG_A LOG_B [--write DIR] "
+            "[--non-reference-host] [--annotations] | --selftest",
+            file=sys.stderr,
+        )
         return 2
-    docs = check(*positional)
+    docs = check(*positional, pins=pins)
     if out:
         write_reports(out, docs)
     for doc in docs:
@@ -283,6 +399,15 @@ def main(argv):
                 entry["stored_digest"],
                 entry["support_digest"],
             )
+    if not pins:
+        print(
+            "[measured] this host is not the reference host: digests agree across "
+            "both work roots, and the pinned table is not asserted here because "
+            "the derivation key names this host's compiler and stages 1 and 4 "
+            "embed host-built bytes"
+        )
+    if show_annotations:
+        annotate(docs, pins)
     return 0
 
 

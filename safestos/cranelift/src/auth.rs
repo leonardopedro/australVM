@@ -1,5 +1,5 @@
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 
@@ -29,8 +29,13 @@ impl AuthorizationEngine for AllowAll {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ManifestAuthEngine {
-    grants: HashMap<String, HashSet<String>>,
-    effects: HashMap<String, HashSet<String>>,
+    // Sorted, not hashed: the grant tables are tiny, and a `HashMap`'s
+    // per-process random seed made the branches in `hashbrown`'s probe loops
+    // differ between runs, which showed up as a wobbling libFuzzer edge count
+    // on an unchanged input (`fuzz/README.md`). Sorted maps also make
+    // `primary_principal` and `merge` order stable instead of arbitrary.
+    grants: BTreeMap<String, BTreeSet<String>>,
+    effects: BTreeMap<String, BTreeSet<String>>,
     /// PLAN_liquid_types.md L8: the `[verify]` posture, carried alongside the
     /// grants rather than in a second parse of the same file.
     liquid: LiquidMode,
@@ -40,8 +45,8 @@ pub struct ManifestAuthEngine {
 impl ManifestAuthEngine {
     pub fn new() -> Self {
         Self {
-            grants: HashMap::new(),
-            effects: HashMap::new(),
+            grants: BTreeMap::new(),
+            effects: BTreeMap::new(),
             liquid: LiquidMode::Off,
             qualifiers: Vec::new(),
         }
@@ -52,14 +57,14 @@ impl ManifestAuthEngine {
             toml::from_str(s).map_err(|e| format!("TOML parse error: {}", e))?;
         let module_name = manifest.module.name.clone();
         let mut engine = Self::new();
-        let mut callables: HashSet<String> = manifest.grants.kernel.into_iter().collect();
+        let mut callables: BTreeSet<String> = manifest.grants.kernel.into_iter().collect();
         // Fold `[grants] zenodo = [...]` (`uz_*` calls) into the module's grant
         // set: they are ordinary Call actions on the kernel-interface boundary,
         // exactly like `uk_*` symbols. Without this the zenodo module's positive
         // test can never pass (uz_init/uz_manifest_json would be ungranted).
         callables.extend(manifest.grants.zenodo);
         engine.grants.insert(module_name.clone(), callables);
-        let effects: HashSet<String> = manifest.grants.effects.into_iter().collect();
+        let effects: BTreeSet<String> = manifest.grants.effects.into_iter().collect();
         engine.effects.insert(module_name, effects);
         // `[verify]` is additive and defaults to `off`; a malformed value is a
         // hard error rather than a silent downgrade, because silently
@@ -71,6 +76,29 @@ impl ManifestAuthEngine {
         };
         engine.qualifiers = manifest.verify.qualifiers;
         Ok(engine)
+    }
+
+    /// Build an engine for one principal from symbols already in memory, rather
+    /// than rendering and re-parsing a TOML manifest. `from_toml_str` stays the
+    /// entry point for a manifest file; this is for a caller that holds the
+    /// validated grant list (the project schema). Besides skipping a redundant
+    /// parse, it keeps the build free of `toml`'s `IndexMap`, whose per-process
+    /// hash seed made the instrumented coverage of an accepted document vary
+    /// between processes (`fuzz/README.md`).
+    pub fn from_grants(
+        principal: impl Into<String>,
+        symbols: impl IntoIterator<Item = String>,
+    ) -> Self {
+        let principal = principal.into();
+        let mut engine = Self::new();
+        engine
+            .grants
+            .insert(principal.clone(), symbols.into_iter().collect());
+        // An empty effect set, not an absent entry: `from_toml_str` inserts the
+        // principal's effects table even when the manifest lists none, and the
+        // two constructors must describe the same engine.
+        engine.effects.insert(principal, BTreeSet::new());
+        engine
     }
 
     /// The `[verify] liquid` posture of this manifest.
@@ -86,8 +114,9 @@ impl ManifestAuthEngine {
     }
 
     /// The principal this parsed manifest grants to. A single manifest names one
-    /// module; a merged engine's first key is the oldest loaded one, which is
-    /// only used as a fallback by a host that has no module document.
+    /// module; a merged engine's first key is the lexicographically smallest
+    /// module name (the table is sorted), which is only used as a fallback by a
+    /// host that has no module document.
     pub fn primary_principal(&self) -> Option<&str> {
         self.grants.keys().next().map(String::as_str)
     }

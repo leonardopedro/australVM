@@ -16,7 +16,12 @@
 #
 # Requirements: dnx-verify (../dnx), avm-pkg + austral + cps2cell (this
 # repo), rustc (for the executor). Paths can be overridden with DNX_VERIFY,
-# AVM_PKG, AVM_AUSTRAL, AVM_CPS2CELL, AVM_NIXPKG_WORK, AVM_NIXPKG_STORE.
+# AVM_PKG, AVM_AUSTRAL, AVM_CPS2CELL, AVM_NIXPKG_WORK, AVM_NIXPKG_STORE. The
+# digest table is also written as TSV (AVM_NIXPKG_DIGESTS, default
+# target/nix-pkg/digests.tsv), so a CI run's numbers are readable from its
+# artifacts instead of only from the job log; when the runner sets
+# GITHUB_STEP_SUMMARY the same table is appended there as markdown, which is
+# the copy readable without downloading the artifact or the run's log.
 #
 #   examples/nix-pkg/run.sh
 #
@@ -72,14 +77,14 @@ nix_file() { case $1 in
   float) echo float.nix ;; let) echo let.nix ;; version) echo version.nix ;;
   sub) echo sub.nix ;; mul) echo mul.nix ;; nested) echo nested.nix ;;
   not) echo not.nix ;; and) echo and.nix ;; multilet) echo multilet.nix ;;
-  neg) echo neg.nix ;;
+  neg) echo neg.nix ;; precedence) echo precedence.nix ;;
 esac; }
 aum_file() { case $1 in
   arith) echo Arith.aum ;; apply) echo Apply.aum ;; bool) echo BoolCheck.aum ;;
   float) echo FloatSum.aum ;; let) echo LetExpr.aum ;; version) echo Version.aum ;;
   sub) echo Sub.aum ;; mul) echo Mul.aum ;; nested) echo Add2.aum ;;
   not) echo Not.aum ;; and) echo And.aum ;; multilet) echo MultiLet.aum ;;
-  neg) echo Neg.aum ;;
+  neg) echo Neg.aum ;; precedence) echo Precedence.aum ;;
 esac; }
 # The value `main` must return. Int64/Bool are read from `rax=`; Float64 is
 # carried as its IEEE bit pattern in the same word under the engine's
@@ -91,6 +96,48 @@ expected() { case $1 in
   not) echo 0 ;; and) echo 1 ;; multilet) echo 3 ;; neg) echo -2 ;;
   float) echo 3.75 ;;
 esac; }
+
+# The digests come before the gate on purpose: when the pinned translator's
+# encoding moves, the batch reports every pair as different and this table is
+# what says which digest moved and to what, pair by pair, in the log.
+echo "== digests (canonical nets, per pair)"
+digest() { # name, side; print the digest, or `error` when it cannot compare
+  local name=$1 side=$2 out d
+  if [ "$side" = nix ]; then
+    out=$("$DNX_VERIFY" nix-hash --file "$DIR/$(nix_file "$name")" --json 2>&1)
+  else
+    out=$("$DNX_VERIFY" austral-hash --file "$DIR/$(aum_file "$name")" --json 2>&1)
+  fi
+  d=$(printf '%s' "$out" |
+    sed -n 's/.*"unf_hash":"\([0-9a-f]\{64\}\)".*/\1/p' | head -n1)
+  printf '%s' "${d:-error}"
+}
+DIGESTS=${AVM_NIXPKG_DIGESTS:-$WORK/digests.tsv}
+printf 'pair\tnix\taustral\tequal\n' > "$DIGESTS"
+for name in "${names[@]}" precedence; do
+  nix_digest=$(digest "$name" nix)
+  austral_digest=$(digest "$name" austral)
+  printf '  %-10s nix=%s austral=%s\n' "$name" "$nix_digest" "$austral_digest"
+  equal=no
+  [ "$nix_digest" = "$austral_digest" ] && equal=yes
+  printf '%s\t%s\t%s\t%s\n' "$name" "$nix_digest" "$austral_digest" "$equal" >> "$DIGESTS"
+done
+echo "  digest table: $DIGESTS"
+
+# The artifact and the log are both gated in CI (a download, or admin rights for
+# a failed run's log), so put the table where a reader already lands. Same rows
+# as the TSV, read back from it — not a second computation that could disagree.
+if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+  {
+    echo '## nix-pkg pair digests'
+    echo
+    echo '| pair | nix | austral | equal |'
+    echo '| --- | --- | --- | --- |'
+    tail -n +2 "$DIGESTS" | while IFS=$'\t' read -r pair nix aus equal; do
+      printf '| %s | `%s` | `%s` | %s |\n' "$pair" "$nix" "$aus" "$equal"
+    done
+  } >> "$GITHUB_STEP_SUMMARY"
+fi
 
 echo "== equivalence (dnx-verify, shared kernel UNF serializer)"
 "$DNX_VERIFY" check --manifest "$DIR/pairs.json"

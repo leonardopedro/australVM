@@ -193,7 +193,15 @@ if the mutation does not apply at all, the case fails too.
 
 | Task/substep | Case IDs | Status | Source/tool/feature identity | Command and evidence | Oracle/result | Remaining limits |
 |---|---|---|---|---|---|---|
-| U01 demo honesty | HAR02 | implemented with gaps | git `7f094b5a2457`; `bash` 5.x; no Rust implementation in `examples/modules/rust_kv`, so no new dependency or feature was needed | `bash examples/modules/rust_kv/run_demo.sh` — exits 3, prints `UNSUPPORTED: capability execution is not implemented` and the uncovered path; `python3 scripts/test-umbrella --lane capability --strict --json` — exits 0, HAR02 passes in ≈16 ms | demo exit is 3 with zero `PASS`/`ALL TESTS PASSED` lines (HAR02); the printed-success fixture and a temporary `echo PASS` regression both make the case fail/exit 1 (measured, script restored byte-identically by sha256) | the capability path is still unimplemented: the demo has no success path until U22 supplies the real pipeline; `capstd_tests.rs` still needs its feature enabled and stronger isolation (U19–U22) |
+| U01 demo honesty | HAR02 | passed within stated profile | git `29cf22c6`; `bash` 5.x; the real Rust workflow (`kvlib.rs` + `reference.rs`) and the front-end/bridge prerequisites probed by `harness.probe_prerequisites` | `bash examples/modules/rust_kv/run_demo.sh` — exits 0 where `austral` and the bridge run; exits 2 naming the unusable tool where they cannot; `python3 scripts/test-umbrella --lane capability --strict --json` — exits 0 with the demo running, or exits 1 with an explained `frontend unavailable` gap (measured 2026-12-04 on this host, where `austral` exists but its loader is gone) | zero `PASS`/`ALL TESTS PASSED` lines (HAR02); the printed-success fixture and a temporary `echo PASS` regression both make the case fail/exit 1 (measured, script restored byte-identically by sha256); a required tool that cannot run is reported as a gap, never as a failure or a pass | `untrusted-native` isolation is still refused until U26 escape controls pass |
+
+Since 2026-12-04 the demo implements the U22 workflow (exit 0, measured
+lines and `RUST_KV_MARKER`) and exits 2, not 1, when a required tool cannot
+run; `HAR02` probes `cargo`/`rustc`/`linker`/`frontend`/`bridge` first and
+reports a non-usable stage as an explained gap (`--strict` exits 1).
+`.github/workflows/build-and-test.yml` runs the lane with `--strict` after
+`make bridge`, so the workflow is exercised on every push instead of only by
+hand.
 
 ## U02 — strict profiles and policy preflight
 
@@ -2446,7 +2454,7 @@ unapproved in `mm0/approved/`.
 Limitations: the `RUSTFLAGS`/`.cargo/config.toml` strict-mode policy (PKG07) is
 recorded by `build_environment` but still not enforced, and `adapters::bind`
 keeps its `RTLD_GLOBAL` mapping for forwarding (U08).
-| U00b standalone profile | passed within stated profile | `umbrella/Cargo.toml`: bridge dependency `default-features = false, features = ["cedar", "tier1-rs"]`, `default = ["full-bridge"]`, `full-bridge = ["austral_cranelift_bridge/unfer-kernel"]` | `cargo check --offline --no-default-features --lib` exit 0 (65 s); `python3 scripts/test-umbrella --case SUITE_UMBRELLA_POLICY --case SUITE_UMBRELLA_STANDALONE --keep --json` → **2 pass**, 6 + 6 tests, exit 0; evidence shows `bridge_features: full` / `reduced`, and `identity.json` records the dependency spec and umbrella's declared profiles | The reduced run is its own build (`--no-default-features` in its recorded argv) and is never reported as `unfer-kernel` coverage | One suite (`policy`) exercises the reduced profile; the rest of the matrix is full-bridge only |
+| U00b standalone profile | passed within stated profile | `umbrella/Cargo.toml`: bridge dependency `default-features = false, features = ["tier1-rs"]`, `default = ["full-bridge", "cedar"]`, `full-bridge = ["austral_cranelift_bridge/unfer-kernel"]`, `cedar = ["austral_cranelift_bridge/cedar"]` (Cedar became a separate feature on 2026-12-02 so a fuzz build can leave `cedar-policy-core` out — it hard-enables `serde_json/preserve_order`, whose `IndexMap` hash seed wobbles libFuzzer's counters; the reduced profile therefore builds with the bridge's `AllowAll` authorizer) | `cargo check --offline --no-default-features --lib` exit 0 (65 s); `python3 scripts/test-umbrella --case SUITE_UMBRELLA_POLICY --case SUITE_UMBRELLA_STANDALONE --keep --json` → **2 pass**, 6 + 6 tests, exit 0; evidence shows `bridge_features: full` / `reduced`, and `identity.json` records the dependency spec and umbrella's declared profiles | The reduced run is its own build (`--no-default-features` in its recorded argv) and is never reported as `unfer-kernel` coverage | One suite (`policy`) exercises the reduced profile; the rest of the matrix is full-bridge only |
 
 ## U22 / UR23 — real buffer transform in the compiled module (2026-11-28)
 
@@ -2766,7 +2774,7 @@ A real defect surfaced here and was fixed rather than worked around: `serve` wro
 
 | Case | Status | Identity | Command / evidence | Oracle | Limits |
 |---|---|---|---|---|---|
-| The nightly lane and the coverage-guided targets run weekly in CI | implemented, first runner run pending | **new** `.github/workflows/umbrella-weekly.yml` (`nightly-lane` and `fuzz` jobs); triggers `schedule: cron "0 4 * * 1"`, `workflow_dispatch`, and push/pull-request paths for the workflow, `scripts/test-umbrella`, `fuzz/**`, the five parser sources and `safestos/adapter-rt/**` | `yaml.safe_load` parses the workflow: jobs `nightly-lane`, `fuzz`; triggers `schedule`, `workflow_dispatch`, `push`, `pull_request`. `nightly-lane` installs `nightly` with `miri,rust-src`, clones the `unfer`/`dynamic-arctic` siblings, runs `cargo +nightly fetch --locked` for both manifests and then `python3 scripts/test-umbrella --lane nightly --strict --json`, so a missing toolchain or component is red. `fuzz` installs nightly and `cargo-fuzz` and runs each of the ten targets for 120 s from the repo root with `--fuzz-dir fuzz` (step 14 extended the loop from three to five, and the capability/cache/policy/trust extensions to ten) | The lane command is the same `--lane nightly --strict --json` measured 5/5 locally (step 11); `--strict` turns each explained toolchain gap into a failure, which is what makes an absent nightly visible on the runner. The fuzz loop is the same `cargo +nightly fuzz run <target> --fuzz-dir fuzz` invocation measured in step 12 The first real runner result is a `push` run (id `46456682893`, 2026-11-30, head `518d17d29e`, read through the public API): `nightly-lane` **passed** (5m16s, so `--strict` found no toolchain gap on the runner), while `fuzz` **failed** at the fuzz step because the committed loop ran `cargo +nightly fuzz run "$target" -- …` without `--fuzz-dir fuzz`; that invocation exits 1 with `Error: could not find a cargo project` (reproduced locally), since the repo root is not a cargo package. The fix (`--fuzz-dir fuzz` plus the two new targets) was committed as `514ed2de`, merged as `b958179a` and pushed, and a second `push` run at that head (id `46653397368`, 2026-12-01) shows it: the fuzz step ran 7m29s rather than failing in its first second, and still exited 1, with the failing log unreadable here (the job-log endpoint needs admin rights). On that same run `nightly-lane` failed on a count step 14 moved — `ASAN_UMBRELLA_LIB` ran 159 tests against a pinned 158 — reproduced locally (`--lane nightly --strict --json` → 4 pass, 1 fail) and the pin corrected to 159. `workflow_dispatch` was not exercised: the repository is public, but this environment has no `gh` and no `GITHUB_TOKEN`, and the dispatch endpoint is authenticated-only. The workflow only bounds each fuzz target at 120 s (a smoke run, not exhaustive coverage) |
+| The nightly lane and the coverage-guided targets run weekly in CI | implemented, first runner run pending | **new** `.github/workflows/umbrella-weekly.yml` (`nightly-lane` and `fuzz` jobs); triggers `schedule: cron "0 4 * * 1"`, `workflow_dispatch`, and push/pull-request paths for the workflow, `scripts/test-umbrella`, `fuzz/**`, the five parser sources and `safestos/adapter-rt/**` | `yaml.safe_load` parses the workflow: jobs `nightly-lane`, `fuzz`; triggers `schedule`, `workflow_dispatch`, `push`, `pull_request`. `nightly-lane` installs `nightly` with `miri,rust-src`, clones the `unfer`/`dynamic-arctic` siblings, runs `cargo +nightly fetch --locked` for both manifests and then `python3 scripts/test-umbrella --lane nightly --strict --json`, so a missing toolchain or component is red. `fuzz` installs nightly and `cargo-fuzz` and runs each of the ten targets for 60 s from the repo root with `--fuzz-dir fuzz` (halved from 120 s on 2026-12-03, once docs-only `fuzz/**/*.md` pushes stopped buying runs, so every run is a real code change; step 14 extended the loop from three to five, and the capability/cache/policy/trust extensions to ten) | The lane command is the same `--lane nightly --strict --json` measured 5/5 locally (step 11); `--strict` turns each explained toolchain gap into a failure, which is what makes an absent nightly visible on the runner. The fuzz loop is the same `cargo +nightly fuzz run <target> --fuzz-dir fuzz` invocation measured in step 12 The first real runner result is a `push` run (id `46456682893`, 2026-11-30, head `518d17d29e`, read through the public API): `nightly-lane` **passed** (5m16s, so `--strict` found no toolchain gap on the runner), while `fuzz` **failed** at the fuzz step because the committed loop ran `cargo +nightly fuzz run "$target" -- …` without `--fuzz-dir fuzz`; that invocation exits 1 with `Error: could not find a cargo project` (reproduced locally), since the repo root is not a cargo package. The fix (`--fuzz-dir fuzz` plus the two new targets) was committed as `514ed2de`, merged as `b958179a` and pushed, and a second `push` run at that head (id `46653397368`, 2026-12-01) shows it: the fuzz step ran 7m29s rather than failing in its first second, and still exited 1, with the failing log unreadable here (the job-log endpoint needs admin rights). On that same run `nightly-lane` failed on a count step 14 moved — `ASAN_UMBRELLA_LIB` ran 159 tests against a pinned 158 — reproduced locally (`--lane nightly --strict --json` → 4 pass, 1 fail) and the pin corrected to 159. `workflow_dispatch` was not exercised: the repository is public, but this environment has no `gh` and no `GITHUB_TOKEN`, and the dispatch endpoint is authenticated-only. The workflow only bounds each fuzz target at 60 s (a smoke run, not exhaustive coverage) |
 
 ## U24 — project JSON and CLI targets, a longer run and minimized corpora (step 14, 2026-12-01)
 
@@ -2778,7 +2786,280 @@ A real defect surfaced here and was fixed rather than worked around: `serve` wro
 
 | Case | Status | Identity | Command / evidence | Oracle | Limits |
 |---|---|---|---|---|---|
-| The weekly `fuzz` job runs every coverage-guided target | fixed, runner re-run pending | `net_policy`’s oracle and `safestos/cranelift/src/netstd_mod.rs`’s bracket branch | Two push runs read through the public API: `46851636584` (head `6c159ce2`, 2026-12-02T09:30Z) and `46868361394` (head `4d0a29ba`, 11:09Z). In both, `Miri and AddressSanitizer lane` **passed** and `coverage-guided fuzz targets` **failed at step 12 `fuzz net_policy`** (45 s, then 13 `cache_key`, 14 `preflight` and 15 `trust_record` skipped); steps 6–11 (`cargo_stream`, `descriptor`, `frames`, `project_json`, `cli`, `capabilities`) passed. Step logs need admin rights (403), so the failures were reproduced locally: `{"endpoints":["::1"],"allow_ips":[]}` tripped the canonical-spelling assertion (`::1:443` is a different address and must be bracketed), and after that fix `{"endpoints":["[]"],"allow_ips":["::/0"]}` tripped it again — `Endpoint::parse("[]")` returned an endpoint with an **empty host**. `netstd_mod.rs` now requires a bracketed IPv6 literal; `cargo test --release --lib endpoint_patterns` → 1 passed (with new asserts for `[]`, `[]:80`, `[example.com]:443`, `[::1]` and bare `::1`). A third finding was the target’s own oracle: with `*.*` and `*` both granted, the bare suffix is approved by the other rule, so the wildcard claims are now made against the rule (`rule.matches`). `net_policy` then ran 180 s from the corpus, **exit 0, 1 055 759 execs, 1 184 new units**; `cmin` to a fixed point left 1 396 files / 243 204 B and `-runs=0` replays them, exit 0 | The runner failure is the finding: an assertion the aarch64 host’s exploration had not reached, and behind it a parser that accepted an address-less endpoint. The unit asserts pin the refusals, the corpus carries the inputs (`::1`, `[]`, `[]:80`, `[example.com]:443`, `*.*` next to `*`), and the 180 s window is measured | The fix and the new corpus have not run on a GitHub runner yet (next push). Job logs are not readable from this account, so the runner’s exact line came from local reproduction, not from the log |
+| The weekly `fuzz` job runs every coverage-guided target | passed on a runner (2026-12-02, run `46889201689` at `4cf72626`) | `net_policy`’s oracle and `safestos/cranelift/src/netstd_mod.rs`’s bracket branch | Two push runs read through the public API: `46851636584` (head `6c159ce2`, 2026-12-02T09:30Z) and `46868361394` (head `4d0a29ba`, 11:09Z). In both, `Miri and AddressSanitizer lane` **passed** and `coverage-guided fuzz targets` **failed at step 12 `fuzz net_policy`** (45 s, then 13 `cache_key`, 14 `preflight` and 15 `trust_record` skipped); steps 6–11 (`cargo_stream`, `descriptor`, `frames`, `project_json`, `cli`, `capabilities`) passed. Step logs need admin rights (403), so the failures were reproduced locally: `{"endpoints":["::1"],"allow_ips":[]}` tripped the canonical-spelling assertion (`::1:443` is a different address and must be bracketed), and after that fix `{"endpoints":["[]"],"allow_ips":["::/0"]}` tripped it again — `Endpoint::parse("[]")` returned an endpoint with an **empty host**. `netstd_mod.rs` now requires a bracketed IPv6 literal; `cargo test --release --lib endpoint_patterns` → 1 passed (with new asserts for `[]`, `[]:80`, `[example.com]:443`, `[::1]` and bare `::1`). A third finding was the target’s own oracle: with `*.*` and `*` both granted, the bare suffix is approved by the other rule, so the wildcard claims are now made against the rule (`rule.matches`). `net_policy` then ran 180 s from the corpus, **exit 0, 1 055 759 execs, 1 184 new units**; a third push run (`46877728417` at `38aa7e21`) failed the step again, and a seed sweep (`-seed=6`) found a second parser defect: the host was not trimmed, so `example.com :55` granted a host that can never match itself and ` :55` passed the non-empty guard with a blank host. Both branches trim the host now, with unit asserts for `example.com :55`, ` :55` and `[] :55`; `net_policy` then ran 180 s clean (**1 125 848 execs**) plus four 90 s windows at seeds 11–14 (**2.07 M execs, exit 0**), `cmin` left 1 505 files / 297 612 B, the seed sweep grew that to 2 579, and a re-minimization to a fixed point left 1 517 / 278 981 B with `-runs=0` replaying them, exit 0; that set then re-opened the boundary twice — the target's oracle bracketed a bare IPv4 host (`[10.0.0.1]:443`, which the parser refuses; oracle defect, fixed to bracket only an IPv6 host) and the parser accepted `66: :606`, whose canonical spelling `66::606` is an IPv6 literal (a bare host with a colon is refused now, unit asserts included) — and after both fixes it ran 180 s clean (1 043 588 execs) with the corpus at 1 598 / 301 789 B, losing no edge of the set it replaced (the other four minimized sets: `capabilities` 1 009 / 52 897 B, `preflight` 1 287 / 52 173 B, `trust_record` 153 / 8 580 B, `cache_key` 26 / 3 437 B; every set adds 0 files / 0 edges to and from the set it replaced). Re-minimized the same way, the three pure parse boundaries settle at `cargo_stream` 848 → 834 / 107 028 B, `cli` 339 → 336 / 47 529 B and `frames` 9 / 169 B unchanged (their earlier per-set round trips reported a few residual edges because the greedy merge drops a file whose edge another selection recovers; the symmetric union test — each set merged into the other — then adds **0 new coverage edges in both directions**, and the only differences are 3–14 feature counters, which are not stable) | The runner failure is the finding: an assertion the aarch64 host’s exploration had not reached, and behind it a parser that accepted an address-less endpoint. The unit asserts pin the refusals, the corpus carries the inputs (`::1`, `[]`, `[]:80`, `[example.com]:443`, `*.*` next to `*`), and the 180 s window is measured | All ten steps and both jobs then passed on a runner again at `d3d3a591` (`46895707833`: `coverage-guided fuzz targets` 13:49:55Z→14:16:58Z and `Miri and AddressSanitizer lane` 13:49:54Z→13:55:02Z, steps 6–15 all `success`), so the weekly run is green on the re-minimized corpora, not only on the pre-minimization set (`46889201689`). After the two boundary defects that set re-opened were fixed the run passed again at `ffc928e9` (`46927308306`: `coverage-guided fuzz targets` 16:42:46Z→17:07:41Z, ten steps all `success`, `Miri and AddressSanitizer lane` 16:43:23Z→16:48:59Z), publishing steps included. `workflow_dispatch` remains unexercised: the dispatch API is authenticated-only and this environment has no token (HTTP 401) |
+
+The weekly lane was confirmed again once every corpus was re-minimized against the deterministic build (commit `fa3cf7cd`): run `46994008259` (created 23:22:27Z) is green — `coverage-guided fuzz targets` 23:22:29Z→23:46:30Z (ten per-target 120 s steps plus `publish saved crash inputs` and `upload crash artifacts`) and `Miri and AddressSanitizer lane` 23:22:29Z→23:46:31Z (its `run the nightly lane` step 23:23:50Z→23:26:55Z), both `success`; the run carries only two `Node.js 20 is deprecated` warnings from the workflow's own actions, not from the crates or the corpora. The `ft`/`corp` counters still move between runs (see `fuzz/README.md`, "Coverage determinism"); every reported edge total is stable.
+
+The last movable counter was removed (commit `30acba8b`, 2026-12-03): `cache_key`'s
+scratch directory no longer embeds the process id, so the module paths `cache::key`
+hashes are the same bytes in every process, and workers are isolated by an
+exclusive advisory lock held across each check's writes and key derivations. The
+target replays `235` edges / `ft` 279 / `corp` 14/2 127 B in 20/20 runs, in
+`-jobs=8` and `-jobs=16` runs (exit 0, no diagnostic), and every input alone is
+stable in 12/12 (the edge total rose 229 → 235 as the lock checks landed: see
+below); the corpus was
+re-minimized to that signal (19 → 14 files, 0 new files / 0 new features / 0 edges
+against the set it replaced, both directions). The lock's two halves are now an
+executable self-check (`contended_once`, run once per process before the first
+check): while the lock is held a second handle must fail with
+`TryLockError::WouldBlock`, and an unlocked `std::fs::write` must still succeed.
+That is the statement of the lock being *advisory*: it serialises the `-jobs`
+workers, which cooperate, and deliberately does not stop a process that never
+locks, since the fixed scratch path holds no durable state or secrets. The check
+also runs across **processes** (`two_processes_once`): it spawns this binary
+twice, each child records a hold and a release under `AVM_CACHE_KEY_PROBE`, and
+the log must read `held, released, held, released` from two different pids. The
+in-process pair cannot show that, because an advisory `flock` is per open file
+description. Eight simultaneous `-jobs` processes exposed a defect in the first
+version: the release half asserted that `try_lock` succeeds immediately, but
+another process can legitimately take the lock in the gap, so the check itself
+aborted (`the released scratch lock must not contend: "WouldBlock"`). The
+release half now blocks until the lock is free, which still fails on a real
+non-release; each parent logs to a pid-named file so concurrent parents cannot
+interleave their pairs, and a child's probe runs once per process because the
+child replays the whole corpus at startup. Adding the checks to the target moved
+`cache_key`'s own signal 229 → 235 edges and `ft` 273 → 279; the corpus still
+covers the new path (14 files, unchanged), and no other row moved. Re-checked as a fixed point after the change: merging the 14
+files into a populated copy reports `0 new files with 0 new features added; 0 new
+coverage edges`, in both directions, so the set is still a fixed point under the
+new signal. (A merge into an *empty* directory reports 273 edges because every
+input is new to it; that number is not the signal, only the "0 new" line is.) The push that landed it ran the
+weekly workflow on the new head: run `47049659030` (created 06:23:27Z, head
+`cdb954f7`) is green — `coverage-guided fuzz targets` 06:23:30Z→06:49:24Z
+(19 steps: the ten per-target 120 s windows, `publish saved crash inputs`,
+`upload crash artifacts`) and `Miri and AddressSanitizer lane`
+06:23:30Z→06:27:05Z (8 steps, `run the nightly lane` included), both `success`
+with no failed, cancelled or skipped step; the two `Node.js 20 is deprecated`
+warnings come from the workflow's own actions. The docs commit `18cfe939` ran
+the same workflow again: run `47053417021` (created 06:52:43Z) is green as
+well — `coverage-guided fuzz targets` 06:52:46Z→07:17:34Z and `Miri and
+AddressSanitizer lane` 06:52:46Z→06:56:11Z, both `success`, no
+failed/cancelled/skipped step. The commit that corrected the committed seed
+totals (`73d5eaa6`, 6 513 files / 722 794 B) ran it a third time: run
+`47057960318` (created 07:26:38Z) is green — `coverage-guided fuzz targets`
+07:26:40Z→07:52:57Z and `Miri and AddressSanitizer lane`
+07:26:40Z→07:30:45Z, both `success`, no failed/cancelled/skipped step. The
+inventory re-measurement (`ca04ef46`) ran it a fourth time: run
+`47063864209` (created 08:08:25Z) is green — `coverage-guided fuzz targets`
+08:08:28Z→08:33:15Z and `Miri and AddressSanitizer lane`
+08:08:28Z→08:12:28Z, both `success`, no failed/cancelled/skipped step. The
+corpus re-measurement record (`7bebbaac`, a `fuzz/**` edit) ran it a fifth
+time: run `47076230587` (created 09:27:38Z) is green — `coverage-guided fuzz
+targets` 09:27:41Z→09:52:20Z (19 steps: the ten per-target 120 s windows,
+`publish saved crash inputs`, `upload crash artifacts`) and `Miri and
+AddressSanitizer lane` 09:27:42Z→09:32:41Z (8 steps, `run the nightly lane`
+included), both `success`, no failed/cancelled/skipped step. This is the
+measured cost of a `fuzz/**` docs edit: it re-runs the whole weekly lane. The
+contended-lock self-check (`f9ab465e`) ran it a sixth time: run
+`47085060935` (created 10:20:30Z) is green — `coverage-guided fuzz targets`
+10:20:32Z→10:46:24Z (19 steps) and `Miri and AddressSanitizer lane`
+10:20:32Z→10:24:19Z (8 steps), both `success`, no
+failed/cancelled/skipped step, so `contended_once` holds on the runner too. The
+fuzz-README measurement (`c4de1724`) ran it a seventh time: run
+`47091757717` (created 11:00:55Z) is green — `coverage-guided fuzz targets`
+11:00:58Z→11:26:45Z (19 steps) and `Miri and AddressSanitizer lane`
+11:00:58Z→11:04:44Z (8 steps), both `success`, no
+failed/cancelled/skipped step. The release-half race fix and two-process
+self-check (`6c386dca`) ran it an eighth time: run `47106710322` **failed at
+parse time with no jobs** — `paths` and `paths-ignore` cannot be declared on the
+same event, which is how the docs-only cost fix was written. Switched to negated
+`paths` patterns (`6aabf4f2`); run `47106939960` (created 12:34:24Z) is green —
+`coverage-guided fuzz targets` 12:58:45Z→13:23:35Z (19 steps) and `Miri and
+AddressSanitizer lane` 12:36:54Z→12:40:38Z (8 steps), both `success`, no
+failed/cancelled/skipped step, so the blocking release half and the two-process
+`held, released, held, released` check pass on the runner, and a run that parses
+has two jobs. That failed run is the measured statement that the `paths-ignore`
+written first was invalid, not a step failure.
+
+The same day the per-target window was halved to 60 s: with docs-only pushes
+excluded, every run of the lane is a change to what it executes, and the ten
+windows were 20 of the job's ~24 minutes. Measured on this host before the
+change: `cargo +nightly fuzz run cache_key --fuzz-dir fuzz --
+-max_total_time=60 -print_final_stats=1` → **20 366 units in 61 s**, `cov: 235`
+(the committed edge total, so the shorter window still reaches the full
+committed signal) and 46 new units, which were removed again so the committed
+corpus stays the minimized fixed point. The push that landed it (`40d33531`) ran
+the lane at the new budget: run `47132904212` (created 14:58:23Z) is green —
+`coverage-guided fuzz targets` 14:58:26Z→15:13:11Z (**14m45s**, down from
+~24 minutes; the first window takes 4m45s because it compiles the targets and the rest are ~62 s each; the steps are the ten one-minute windows plus
+`publish saved crash inputs` and `upload crash artifacts`) and `Miri and
+AddressSanitizer lane`
+14:58:26Z→15:02:59Z, both `success` with no failed, cancelled or skipped step.
+The trade is explicit: a defect needing more than 60 s of exploration is now
+reachable only from a longer local run.
+
+Two more costs in the lane were left uncut by both of those changes. The
+`push` trigger had no `branches:` filter, and GitHub fires `push` *and*
+`pull_request` for a commit on a same-repo PR branch, so one such commit ran
+the whole lane twice — the measured cost of one lane run is 5m16s
+(`nightly-lane`) plus 14m45s (`fuzz`), so ~20 minutes. `push` now names
+`master`, the filter `build-and-test.yml` and `pkg-chain.yml` already use,
+and the `pull_request` block below is what checks a PR branch. A superseded
+PR run was not cancelled either: `concurrency` now cancels it
+(`cancel-in-progress` for `pull_request` only, as in both of those
+workflows), so the newest commit's verdict is the one that runs. The event
+name is in the group because GitHub cancels a *pending* run whenever a new
+one joins its group (`cancel-in-progress` is about a run already in flight);
+sharing with `push` could let a push drop the scheduled run while it waits
+for a runner, and that run is the weekly evidence.
+
+Costs deliberately left: the two lanes still install nightly (~15 s) and
+the fuzz job compiles `cargo-fuzz` from source once per run. Their
+`timeout-minutes` (90 and 60 against 3m06 and 14m17 measured) are failure
+bounds, so lowering them would cap a hang, not the typical cost.
+
+The cache option is measured and rejected for the compiled targets:
+`fuzz/target` is **14 GB** here (**9.5 GB** of it the release directory),
+against GitHub's default **10 GB** per-repository cache limit (raising it is
+billed since 2025-11-20), so that cache would evict other entries or bill
+for storage, and the 4m45s first-window compile is what it would save. The
+nightly toolchain (**585 MB**) and `cargo-fuzz`'s **2.5 MB** binary are small
+enough to cache, but together they save about a minute of the 15m39s job and
+`actions/cache` would be a new action. The sibling checkouts are
+load-bearing rather than redundant: the fuzz graph enables no feature that
+uses `arctic`, yet a probe on a synthetic crate shows `cargo metadata` fails
+on an absent optional path dependency (`no matching package named 'gone'
+found`), because Cargo resolves the manifest before any feature selects it —
+so `../dynamic-arctic` is still required and the comment in the job is right.
+The remaining >10% lever was the path split, and it was taken on
+2026-12-04: the lane and the fuzz job are now two workflows
+(`umbrella-weekly.yml` and `umbrella-fuzz.yml`), each with a `paths` list
+that names only what its job reads. A `scripts/test-umbrella` change now runs
+only the Miri/ASan lane, and a `fuzz/**` change only the fuzz job; an
+`umbrella/src/*.rs` change still runs both, as before. Measured on the change
+that landed it — run `47254767321`, whose only lane-relevant file was the
+harness: `Miri and AddressSanitizer lane` 02:51:14Z→02:54:20Z (**3m06s**,
+8 steps) `success` and `coverage-guided fuzz targets`
+02:51:14Z→03:05:31Z (**14m17s**, 18 steps) `success`, so the old shared
+path set really did run the fuzz job for a file it never reads. Both files
+keep the Monday `0 4 * * 1` cron, so the weekly evidence is unchanged —
+two scheduled runs instead of one run with two jobs, the same two jobs.
+`umbrella-schedule-check.yml` now checks each lane with
+`scripts/check-umbrella-schedule --workflow <file>` and listens to both
+workflow names in `workflow_run`, so neither cron can stop firing unnoticed
+(the older single-workflow check could only watch one).
+
+Verified after the split (head `1e321216`): run `47258237622` is the
+Miri/ASan lane alone, 03:18:57Z→03:21:58Z (**3m01s**, 8 steps) `success`,
+and run `47258237681` is the fuzz job alone, 03:18:59Z→03:33:19Z
+(**14m20s**, 18 steps) `success` with all fifteen fuzz steps green, so each
+workflow runs exactly the job whose trigger fired. The fuzz list drops only
+`scripts/test-umbrella`, the harness the targets never import;
+`umbrella/src/frontend.rs` and `umbrella/src/worker.rs` stay, because
+`trust_record` imports `frontend::Export` and `frames` imports `worker`.
+The schedule check (`47258237701`) passed in 10 s while checking both files.
+
+The push that landed the trigger change (`969d7bf2`) ran the
+lane once, on `master` (run `47244462538`, 01:33:22Z→01:49:04Z, **15m42s**):
+`coverage-guided fuzz targets` 01:33:24Z→01:49:03Z (**15m39s**, 18 steps)
+and `Miri and AddressSanitizer lane` 01:33:24Z→01:36:20Z (**2m56s**, 8
+steps), both `success` with no failed, cancelled or skipped step, so the
+branch filter and the concurrency block parse and leave the lane intact.
+
+One cost was still in the `umbrella-schedule-check.yml` lane itself: its
+`push:` had no branch filter, so a same-repo PR commit ran it on the PR branch,
+where it checks the same default-branch schedule a `master` run would (its
+answer is branch-independent). It now names `master` only, and since the split
+it checks both workflow files in one job (two API requests, still under a
+minute).
+
+The workflow has **32 runs so far and all of them are `push` runs** (the split
+is the newest, run `47254767321`), including
+the parse failure above and the trigger change's run `47244462538`; **no
+`schedule` event has fired yet** (`?event=schedule` → `total_count` 0,
+re-checked 2026-12-04 02:15 UTC). The Monday 2026-12-07
+04:00 UTC scheduled run **cannot exist yet**: today is 2026-12-04, so no
+scheduled run can be observed or recorded until Monday. The trigger is verified
+against GitHub's own syntax: `"0 4 * * 1"` is minute 0, hour 4, any day of
+month, any month, day-of-week 1, and GitHub's example (`1-5` is Monday through
+Friday) fixes 1 as Monday. None of the four workflows has a `timezone:` key,
+and the `schedule` event defaults to UTC, so "Mondays 04:00 UTC" is what GitHub
+runs (`pkg-chain` 07:00, `w9-isa-model` 06:00 and the daily check 08:00 are UTC
+the same way). GitHub reads the trigger only from the file on the **default
+branch** and runs scheduled workflows only there, so the file's
+2026-11-30T14:46:03Z landing (`cd9ab76f`, a Monday whose 04:00 UTC had already
+passed) makes the first possible scheduled run 2026-12-07 04:00 UTC; the
+workflow's first run ever was a `push` run, `46456682893`,
+2026-11-30T15:59:43Z, and the workflow object's own `created_at` is
+2026-11-30T15:59:41Z (`updated_at` 2026-12-03T12:34:22Z). Checked on
+2026-12-03 09:22 UTC, when the newest run was `47063864209`
+(08:08:25Z): still no scheduled run, so there is no result to record yet.
+Three documented failures are not about the cron expression and belong to the
+same reading: GitHub delays scheduled runs under load — the start of every hour
+is the busiest minute, which is the minute all four crons pick — and may drop
+queued jobs; a public repository's schedule is auto-disabled after 60 days with
+no repository activity, and a commit that changes the cron reactivates it. So a
+`missing` verdict can mean a dropped or disabled run, not a wrong cron; the
+check flags that the run did not happen, and `--since-days` 8 is the 7-day
+period plus a day, so a dropped run is caught after about a week.
+
+The check's age is the workflow's own `created_at` (2026-11-30T15:59:41Z), not
+its file's last commit: an edit would otherwise restart the clock, and today's
+trigger commit (`969d7bf2`, 2026-12-04T01:33:18Z) would move the first
+`missing` flag from 2026-12-08T15:59:41Z — about 1.5 days after the first
+scheduled run — to 2026-12-12.
+
+That next run cannot be observed before it
+happens: `workflow_dispatch` needs a token this environment does not have
+(HTTP 401), so these same-workflow push runs on the pushed head are the evidence
+that it runs green, not the scheduled run itself.
+
+`scripts/check-umbrella-schedule` is the check for that gap: it asks the runs
+endpoint for `event=schedule` and exits **1** when none has fired since the
+workflow was due (*missing*: `created_at` + 8 days) or when the newest one's
+conclusion is not `success` (*red* —
+`failure`, `cancelled` and `timed_out` all count), **3** while it is still
+queued or in progress, **2** when the request cannot be made (refused, rate
+limited, not a runs list), and **0** only on a completed `success`. A token is
+not needed (60 unauthenticated requests an hour); `--json` replays a saved list
+response and `--selftest` exercises all eleven verdicts offline (`11/11`, exit
+0), including the due rule. Measured 2026-12-04 00:02 UTC, **before the due
+rule**: live → `missing: no scheduled run has ever fired ... total_count 0`,
+exit **1**; after the rule (00:15 UTC) → `not due yet: ...`, exit **0**, which
+is the verdict until the workflow is eight days old (2026-12-08T15:59:41Z);
+a saved failure response → `red: run 7 (failure, cafebabe0000, …) did not
+succeed`, exit **1**. Kept out of `scripts/verify-invariants` because that gate
+makes no network requests (see the CI-surface notes above).
+`.github/workflows/umbrella-schedule-check.yml` is where it is enforced: a
+job of under two minutes (9 s, 10 s and 71 s measured) on every push, a daily
+08:00 UTC cron (four hours after the lane's 04:00, so it is not racing the
+run it checks; that cron is on the busiest minute too, so it can itself be
+delayed by minutes, which no verdict depends on), and a `workflow_run` trigger
+on `Umbrella weekly deep checks`'s `completed` type, so a red scheduled run
+is flagged minutes after it ends rather than at the next push or 08:00. That
+event fires for every lane run, so the job's `if:` (`github.event_name !=
+'workflow_run' || github.event.workflow_run.event == 'schedule'`) skips the
+lane's push and pull-request completions instead of re-checking; the name is
+matched exactly against the workflow's own `name` (`Umbrella weekly deep
+checks`, active). That trigger has not fired yet — the next lane run will
+exercise the skip branch, and the next scheduled completion the flag branch —
+so it is wired and parsed, not run. The job runs with
+`--pending-ok` so a queued or running run is a wait (exit 3 → 0) rather than a
+failure, and the job's `actions: read` token for the runs and commits
+endpoints. An empty schedule is `not due yet` (exit 0) until the workflow's own
+`created_at` is `--since-days` old (default 8: one weekly period plus a day;
+2026-12-08T15:59:41Z here), so the days before the first scheduled run
+cannot red every push; the cost is that a lane which stops firing is flagged
+a week after the workflow was created, not the moment it misses. Measured
+2026-12-04 02:15 UTC: the live check → `not due yet: the workflow was
+created 2026-11-30T15:59Z, less than 8 day(s) ago`, exit **0**, while
+`--since-days 3` makes it due and reads `missing: no scheduled run has fired
+since the workflow was due`, exit **1** — the missing path against the real
+API; the saved failure response still reads `red: run 7 (failure,
+cafebabe0000, …) did not succeed`, exit **1**.
+
+The enforcing job is green (run `47237975510`, head `5756b202`, job
+`144721861333` 00:41:17Z→00:41:26Z, **9 s**), and the step log needs admin
+rights, so the step also publishes its verdict as an `::notice title=umbrella
+schedule::` annotation — the public check-runs API reads it back:
+`check-umbrella-schedule: not due yet: the workflow was edited too recently
+for a run …` (that run's wording; the message now names `created_at`), which
+is the step actually having run, not a job that ran nothing.
+(The jobs API reports `steps: []` for it, so the annotation is the evidence;
+the same step's `::warning` about `actions/checkout@v4`'s Node 20 being forced
+to Node 24 is the pin every workflow here shares.) A docs-only push then ran
+it again (run `47239198833`, 00:52:38Z→00:53:49Z, **71 s**) with the same
+`not due yet` notice, so the check is a push-time cost of ~1 minute.
 
 ## U24 — full `build` lane verification (2026-12-01)
 

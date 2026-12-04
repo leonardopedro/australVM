@@ -221,6 +221,7 @@ impl EcmaSidecar {
             .map_err(|e| format!("write harness: {e}"))?;
 
         let main_sock = staging.join("main.sock");
+        check_unix_socket_path("workerd main", &main_sock)?;
         let config = config_source(manifest, &loopback_sock, &main_sock);
         std::fs::write(staging.join("config.capnp"), config)
             .map_err(|e| format!("write config: {e}"))?;
@@ -541,6 +542,35 @@ impl Drop for EcmaSidecar {
     }
 }
 
+/// Longest usable unix-socket path: `sockaddr_un.sun_path` is 108 bytes on Linux and 104 on
+/// macOS, each including the trailing NUL that `bind`/`connect` require.
+#[cfg(target_os = "macos")]
+const UNIX_SOCKET_PATH_MAX: usize = 103;
+#[cfg(not(target_os = "macos"))]
+const UNIX_SOCKET_PATH_MAX: usize = 107;
+
+/// Refuse an over-long socket path before `bind` does.
+///
+/// The kernel's own failure is `path must be shorter than SUN_LEN` (EINVAL on macOS), which
+/// names neither the path nor anything to do about it. Both sockets this module materializes
+/// live under the caller's staging dir — normally `<tmp>/<module>_<pid>` — so running the
+/// e2e suites with a deep `TMPDIR` (or from a deep checkout) is the usual cause, and the fix
+/// is to shorten that parent. Report it as such, with the measured length and the limit.
+fn check_unix_socket_path(what: &str, path: &Path) -> Result<(), String> {
+    let len = path.as_os_str().len();
+    if len <= UNIX_SOCKET_PATH_MAX {
+        return Ok(());
+    }
+    Err(format!(
+        "{what} unix-socket path is {len} bytes, over the {UNIX_SOCKET_PATH_MAX}-byte limit \
+         (sockaddr_un.sun_path holds {} bytes including its NUL): {} — the socket lives in the \
+         module's staging directory, so shorten that parent (e.g. run with TMPDIR=/tmp, or move \
+         the checkout to a shorter path)",
+        UNIX_SOCKET_PATH_MAX + 1,
+        path.display()
+    ))
+}
+
 /// Minimal host-side kernel loopback: accepts `POST /kernel/<symbol>` from the workerd worker,
 /// re-validates the grant against the module's own grants snapshot, and dispatches onto the
 /// `uk_*` C ABI. The grants are captured per-sidecar at spawn time, NOT via the global auth
@@ -571,8 +601,10 @@ impl KernelLoopback {
         max_ms: Option<u64>,
         sock_path: &Path,
     ) -> Result<Self, String> {
+        check_unix_socket_path("capability loopback", sock_path)?;
         let _ = std::fs::remove_file(sock_path);
-        let listener = UnixListener::bind(sock_path).map_err(|e| format!("loopback bind: {e}"))?;
+        let listener = UnixListener::bind(sock_path)
+            .map_err(|e| format!("loopback bind {}: {e}", sock_path.display()))?;
         listener
             .set_nonblocking(true)
             .map_err(|e| format!("loopback nonblocking: {e}"))?;
@@ -2428,6 +2460,31 @@ mod tests {
     /// concurrently (parallel tests would observe each other's state).
     static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+    /// The e2e suites stage their sockets under `$TMPDIR`, so a deep temp path used to fail
+    /// inside `bind` as "path must be shorter than SUN_LEN" — no path, no remedy. The check
+    /// must pass at the limit and name the path, its length and the fix above it.
+    #[test]
+    fn overlong_socket_path_is_refused_with_the_path_and_a_remedy() {
+        assert!(check_unix_socket_path("t", Path::new("/tmp/x.sock")).is_ok());
+
+        let at_limit = PathBuf::from(format!("/tmp/{}", "a".repeat(UNIX_SOCKET_PATH_MAX - 5)));
+        assert_eq!(at_limit.as_os_str().len(), UNIX_SOCKET_PATH_MAX);
+        assert!(
+            check_unix_socket_path("t", &at_limit).is_ok(),
+            "a path of exactly the limit must still bind"
+        );
+
+        let long = PathBuf::from(format!("/tmp/{}", "a".repeat(UNIX_SOCKET_PATH_MAX)));
+        let err = check_unix_socket_path("capability loopback", &long).unwrap_err();
+        assert!(err.contains("capability loopback"), "{err}");
+        assert!(err.contains(long.to_str().unwrap()), "{err}");
+        assert!(
+            err.contains(&format!("{} bytes", UNIX_SOCKET_PATH_MAX + 1)),
+            "{err}"
+        );
+        assert!(err.contains("TMPDIR"), "{err}");
+    }
+
     #[test]
     fn harness_exposes_only_granted_symbols() {
         // F5: the kernel capability object must be built strictly from the granted service
@@ -2473,6 +2530,9 @@ mod tests {
             max_write_bytes: None,
             memory_max_bytes: None,
             gatekeeper_mode: crate::module::GatekeeperMode::Enabled,
+            strict: false,
+            node: None,
+            verification: crate::verification::VerificationRequirements::default(),
         };
         let cfg = config_source(
             &manifest,
@@ -4655,6 +4715,9 @@ mod tests {
             max_write_bytes: None,
             memory_max_bytes: None,
             gatekeeper_mode: crate::module::GatekeeperMode::Enabled,
+            strict: false,
+            node: None,
+            verification: crate::verification::VerificationRequirements::default(),
         };
         let cfg = config_source(
             &manifest,
@@ -4698,6 +4761,9 @@ mod tests {
             max_write_bytes: None,
             memory_max_bytes: None,
             gatekeeper_mode: crate::module::GatekeeperMode::Enabled,
+            strict: false,
+            node: None,
+            verification: crate::verification::VerificationRequirements::default(),
         };
         let cfg = config_source(
             &manifest,

@@ -486,13 +486,19 @@ impl BuildRuntime {
     ///
     /// Only store directories can be reached inside a hermetic root, and the
     /// child's `PATH` is otherwise the scrubbed default, so leaving this to
-    /// the default is what makes a `.tar.bz2` fail with "lbzip2: Cannot exec"
-    /// on a host whose compressor is not in `/usr/bin`.
+    /// the default is what makes an unpack fail with "lbzip2: Cannot exec" (or
+    /// "gzip: Cannot exec" for a `.tar.gz`) on a host whose compressor is not
+    /// in `/usr/bin`.
     fn unpack_env(tar: &OsStr) -> Option<(String, String)> {
-        let mut dirs: Vec<PathBuf> = [OsStr::new("lbzip2"), OsStr::new("bzip2"), tar]
-            .into_iter()
-            .filter_map(Self::program_dir)
-            .collect();
+        let mut dirs: Vec<PathBuf> = [
+            OsStr::new("lbzip2"),
+            OsStr::new("bzip2"),
+            OsStr::new("gzip"),
+            tar,
+        ]
+        .into_iter()
+        .filter_map(Self::program_dir)
+        .collect();
         dirs.sort();
         dirs.dedup();
         if dirs.is_empty() {
@@ -1083,11 +1089,12 @@ mod tests {
         canonical_archive(dir.path()).unwrap().0
     }
 
-    /// A `.tar.bz2` unpack makes `tar` spawn a compressor by name, and the
+    /// A `.tar.*` unpack makes `tar` spawn a compressor by name, and the
     /// child's `PATH` is otherwise the scrubbed default — which names no
-    /// directory a devshell's `lbzip2`/`bzip2` live in. The unpacked `PATH`
-    /// must name both, or a host whose compressor is outside `/usr/bin` fails
-    /// the unpack with "lbzip2: Cannot exec".
+    /// directory a devshell's `lbzip2`/`bzip2`/`gzip` live in. The unpacked
+    /// `PATH` must name each of them, or a host whose compressor is outside
+    /// `/usr/bin` fails the unpack with "lbzip2: Cannot exec" (respectively
+    /// "gzip: Cannot exec").
     #[test]
     fn unpack_path_names_the_tar_and_compressor_directories() {
         let tar = OsStr::new("tar");
@@ -1099,7 +1106,7 @@ mod tests {
             entries.contains(&tar_dir.as_path()),
             "the unpack PATH {path:?} does not name tar's directory {tar_dir:?}"
         );
-        for name in ["lbzip2", "bzip2"] {
+        for name in ["lbzip2", "bzip2", "gzip"] {
             if let Some(dir) = BuildRuntime::program_dir(OsStr::new(name)) {
                 assert!(
                     entries.contains(&dir.as_path()),

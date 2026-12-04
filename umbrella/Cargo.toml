@@ -32,11 +32,18 @@ publish = false
 # sibling `../unfer` checkout at all. A reduced run is recorded as reduced in
 # the harness identity/evidence; it is never counted as kernel coverage.
 [features]
-default = ["full-bridge"]
+# `cedar` is its own feature rather than part of the unconditional dependency
+# spec so a `--no-default-features` build (the fuzz targets) leaves Cedar out
+# of the graph. `cedar-policy-core` hard-enables `serde_json/preserve_order`,
+# which switches `serde_json::Map` to an `IndexMap` whose per-process random
+# hash seed makes libFuzzer's instrumented counters wobble between runs on the
+# same input (see `fuzz/README.md`). The default profile still names both.
+default = ["full-bridge", "cedar"]
 full-bridge = ["austral_cranelift_bridge/unfer-kernel"]
+cedar = ["austral_cranelift_bridge/cedar"]
 
 [dependencies]
-austral_cranelift_bridge = { path = "../safestos/cranelift", default-features = false, features = ["cedar", "tier1-rs"] }
+austral_cranelift_bridge = { path = "../safestos/cranelift", default-features = false, features = ["tier1-rs"] }
 libc = "0.2"
 serde_json = "1"
 # U02's project schema: `deny_unknown_fields` is the strictness rule, so the

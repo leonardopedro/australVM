@@ -34,6 +34,15 @@ PREREQ_REMEDY = {
     "bridge": 'build the release bridge: nix develop "git+file://$PWD#ocaml" -c make bridge',
 }
 
+# `status` is one of the following. `unavailable` is the stage that resolves on
+# PATH but cannot run — a shim whose toolchain is gone (measured 2026-12-02:
+# `cargo --version` answered `error: command failed: 'cargo': No such file or
+# directory (os error 2)`). Reading that as `ok` made every case that needed it
+# fail its own oracle instead of reporting the gap it is.
+PREREQ_OK = "ok"
+PREREQ_MISSING = "missing"
+PREREQ_UNAVAILABLE = "unavailable"
+
 
 class CaseFailure(Exception):
     """The case ran and its stated oracle did not hold."""
@@ -116,49 +125,62 @@ def probe_prerequisites(root, env=None):
     env = dict(os.environ if env is None else env)
     report = []
 
-    def entry(stage, path, version=None):
-        ok = path is not None and os.path.exists(path)
+    def entry(stage, path, version=None, probed=False):
+        present = path is not None and os.path.exists(path)
+        if not present:
+            status = PREREQ_MISSING
+            detail = "%s not found: %s" % (
+                stage,
+                {
+                    "cargo": "no `cargo` on PATH",
+                    "rustc": "no `rustc` on PATH",
+                    "linker": "no native `cc` on PATH",
+                    "frontend": "no stock `austral` front-end at %s"
+                    % os.path.join(root, "austral"),
+                    "bridge": "no release bridge at %s"
+                    % os.path.join(root, BRIDGE_LIB),
+                }[stage],
+            )
+        elif probed and version is None:
+            # On PATH, but the stage's own `--version` did not work: reporting
+            # `ok` here is what let a dead toolchain surface as a case failure.
+            status = PREREQ_UNAVAILABLE
+            detail = "%s found at %s but cannot run (its own --version failed)" % (
+                stage,
+                path,
+            )
+        else:
+            status = PREREQ_OK
+            detail = "%s found at %s" % (stage, path)
         report.append(
             {
                 "stage": stage,
-                "status": "ok" if ok else "missing",
+                "status": status,
                 "path": str(path) if path is not None else None,
-                "version": version if ok else None,
-                "detail": (
-                    "%s found at %s" % (stage, path)
-                    if ok
-                    else "%s not found: %s"
-                    % (
-                        stage,
-                        {
-                            "cargo": "no `cargo` on PATH",
-                            "rustc": "no `rustc` on PATH",
-                            "linker": "no native `cc` on PATH",
-                            "frontend": "no stock `austral` front-end at %s"
-                            % os.path.join(root, "austral"),
-                            "bridge": "no release bridge at %s"
-                            % os.path.join(root, BRIDGE_LIB),
-                        }[stage],
-                    )
-                ),
-                "remedy": None if ok else PREREQ_REMEDY[stage],
+                "version": version if status == PREREQ_OK else None,
+                "detail": detail,
+                "remedy": None if status == PREREQ_OK else PREREQ_REMEDY[stage],
             }
         )
 
     cargo = _which("cargo", env)
-    entry("cargo", cargo, _version_of([cargo, "--version"], env) if cargo else None)
+    entry("cargo", cargo, _version_of([cargo, "--version"], env) if cargo else None,
+          probed=True)
 
     rustc = _which("rustc", env)
-    entry("rustc", rustc, _version_of([rustc, "--version"], env) if rustc else None)
+    entry("rustc", rustc, _version_of([rustc, "--version"], env) if rustc else None,
+          probed=True)
 
     linker = _which("cc", env)
-    entry("linker", linker, _version_of([linker, "--version"], env) if linker else None)
+    entry("linker", linker, _version_of([linker, "--version"], env) if linker else None,
+          probed=True)
 
     frontend = os.path.join(root, "austral")
     entry(
         "frontend",
         frontend if os.path.isfile(frontend) else None,
         _version_of([frontend, "--version"], env) if os.path.isfile(frontend) else None,
+        probed=True,
     )
 
     bridge = os.path.join(root, BRIDGE_LIB)

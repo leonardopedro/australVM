@@ -41,4 +41,4 @@ pub use loader::{
     load, load_with, load_with_bti, render_image, run_image, LoadError, LoadedImage,
     LoadedProvider,
 };
-pub use runner::{Isolation, Runner, RunnerError, Sandbox};
+pub use runner::{host_shell, Isolation, Runner, RunnerError, Sandbox};

@@ -298,8 +298,34 @@ live-erased:
 test:
 	@flock --timeout 3600 $(TREE_LOCK) $(MAKE) --no-print-directory test-locked
 
+# The OCaml half of `make test`, on its own: the compiler, `@runtest` and the
+# 18 suites, with none of the drift controls.
+#
+# This exists because "the OCaml suite" and `make test` are not the same cost:
+# the controls are 23 whole `verify-invariants` runs (each ~5 min; the 15-case
+# W3 half alone measured 62m43s at -j 1, 44m9s at -j 2 on a two-core host — see
+# scripts/w3-drift-controls) plus `obj-drift-control`'s two compiler rebuilds,
+# while a cold `dune build lib/ bin/ test/` measured 4.8 s on 12 cores (2026-12-04).
+# A job that only needs the suite green against its own compiler — `nix-pkg` in
+# CI — used to get the controls too, and that is what let a cold-cache run sit
+# past a 50-minute step bound with no defect behind it. The controls are the
+# gate's self-tests; `build-and-test-linux` runs them through plain `make test`.
+.PHONY: test-suite
+test-suite:
+	@flock --timeout 3600 $(TREE_LOCK) $(MAKE) --no-print-directory test-suite-locked
+
+.PHONY: test-suite-locked
+test-suite-locked: $(BIN) | check-bridge-fresh stage-bridge
+	@$(MAKE) --no-print-directory run-suites
+
 .PHONY: test-locked
 test-locked: live-erased $(BIN) drift-controls-all | check-bridge-fresh stage-bridge
+	@$(MAKE) --no-print-directory run-suites
+
+# The suite body itself: one place, so `make test` and `make test-suite` cannot
+# drift apart on what "the suite" is.
+.PHONY: run-suites
+run-suites:
 	@LD_LIBRARY_PATH=$(BRIDGE_DIR) dune build @runtest
 	@if LD_LIBRARY_PATH=$(BRIDGE_DIR) ./_build/default/test/JitTest.exe >/dev/null 2>&1; then \
 	  echo "loader: dev-shell loader can load the bridge (LD_LIBRARY_PATH)"; \

@@ -250,7 +250,7 @@ let suite =
     end;
 |})
       ~needles:
-        [ "L12.1: `leak`'s return needs the index equality";
+        [ "L12.1: `leak`'s return needs the index equality `n = 0`";
           "only justified inside the `Nil` branch of `leak`";
           "a branch equality does not survive its `case`" ];
     expects_refusal "refuses a return that does not preserve the index"

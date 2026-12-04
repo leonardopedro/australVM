@@ -649,15 +649,34 @@ fn hermetic_binds(program: &OsStr) -> Result<Vec<String>, RunnerError> {
 /// The program's own `#!` line is not the only one resolved inside the root: a
 /// build is a shell running `./configure`, and the *kernel* resolves that
 /// script's `#!/bin/sh` while the child is already in the pivot root, where the
-/// only shell is whatever this function binds. NixOS has `/bin/sh` as a store
-/// symlink and a conventional distribution has a `dash` outside the store, so
-/// the resolved target is what gets bound and the path stays `/bin/sh`.
+/// only shell is whatever this function binds. The path stays `/bin/sh` because
+/// that is what the line says; the binary is the resolved target.
 ///
 /// Absence is not an error: the prelude itself is started as `/bin/sh`, so a
 /// host without one has already failed before any root exists.
 fn host_shell_bind() -> Option<String> {
-    let resolved = std::fs::canonicalize("/bin/sh").ok()?;
+    let resolved = host_shell()?;
     Some(format!("{}\n/bin/sh", resolved.display()))
+}
+
+/// The shell a hermetic root should carry at `/bin/sh`, resolved.
+///
+/// `sh` on the caller's `PATH` wins over `/bin/sh`, because a distribution's
+/// `/bin/sh` is a dynamically linked `dash` whose loader lives in `/lib` — a
+/// root that carries only `/nix/store` cannot run it, and the kernel reports
+/// the missing loader as "bad interpreter: No such file or directory". The
+/// shell the caller's environment names is the one the caller's `cc`, `make`
+/// and `tar` were reached through, and inside a Nix shell that is a store bash
+/// whose closure the root already carries. `/bin/sh` is the fallback for a
+/// caller whose `PATH` has no `sh` at all.
+pub fn host_shell() -> Option<PathBuf> {
+    let from_path = std::env::var_os("PATH")
+        .into_iter()
+        .flat_map(|dirs| std::env::split_paths(&dirs).collect::<Vec<_>>())
+        .map(|dir| dir.join("sh"))
+        .find(|candidate| candidate.is_file())
+        .and_then(|found| std::fs::canonicalize(found).ok());
+    from_path.or_else(|| std::fs::canonicalize("/bin/sh").ok())
 }
 
 #[cfg(test)]
