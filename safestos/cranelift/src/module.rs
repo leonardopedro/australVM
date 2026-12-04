@@ -235,9 +235,7 @@ impl ModuleManifest {
             Some(toml::Value::Integer(a)) => Some(*a),
             // A string or float must not read as "absent": that would silently
             // give the module the default budget it did not ask for.
-            Some(_) => {
-                return Err("[limits] arena_bytes must be an integer byte count".to_string())
-            }
+            Some(_) => return Err("[limits] arena_bytes must be an integer byte count".to_string()),
         };
         if let Some(a) = arena_bytes {
             if a <= 0 {
@@ -675,7 +673,7 @@ impl ModuleHost {
                             manifest.sandbox,
                             arena_bytes_for(&manifest),
                         )
-                            .map(|(functions, arena_base)| (cps_data, functions, arena_base))
+                        .map(|(functions, arena_base)| (cps_data, functions, arena_base))
                     })
                     .map(|(cps_data, functions, arena_base)| {
                         let name = manifest.name.clone();
@@ -889,7 +887,11 @@ impl ModuleHost {
             let ptr = handle.runtime.function_ptr(entrypoint).ok_or_else(|| {
                 format!("entrypoint '{entrypoint}' not found in module '{module_name}'")
             })?;
-            (ptr, fuel_budget_for(&handle.manifest), handle.runtime.arena_base())
+            (
+                ptr,
+                fuel_budget_for(&handle.manifest),
+                handle.runtime.arena_base(),
+            )
         };
         // L2: the shared call budget is thread-local and was armed by the
         // compile, so without this every entry after the first would inherit
@@ -1116,17 +1118,15 @@ impl ModuleHost {
                     new_manifest.sandbox,
                     arena_bytes_for(&new_manifest),
                 )
-                .map(|(functions, arena_base)| {
-                    ModuleHandle {
-                        manifest: new_manifest,
-                        runtime: IrRuntime::Jit {
-                            functions,
-                            cps_data: new_cps_data,
-                            arena_base,
-                        },
-                        call_count: 0,
-                        context: current_context.clone(),
-                    }
+                .map(|(functions, arena_base)| ModuleHandle {
+                    manifest: new_manifest,
+                    runtime: IrRuntime::Jit {
+                        functions,
+                        cps_data: new_cps_data,
+                        arena_base,
+                    },
+                    call_count: 0,
+                    context: current_context.clone(),
                 })
             }
         };
@@ -1639,13 +1639,8 @@ memory_bytes = 134217728
         let body: [u8; 11] = [0x07, 0x20, 0x01, 8, 0, 0, 0, 0, 0, 0, 0];
         cps.extend_from_slice(&(body.len() as u32).to_le_bytes());
         cps.extend_from_slice(&body);
-        let reason = super::compile_cps_binary(
-            &cps,
-            0,
-            true,
-            crate::cps::DEFAULT_ARENA_BYTES,
-        )
-        .expect_err("raw Deref is refused");
+        let reason = super::compile_cps_binary(&cps, 0, true, crate::cps::DEFAULT_ARENA_BYTES)
+            .expect_err("raw Deref is refused");
         assert!(reason.contains("LFI-3002"), "got: {reason}");
     }
 
