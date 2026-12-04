@@ -41,7 +41,14 @@ jobs:
       # which is what the runs and commits endpoints need. Without a token the
       # script still answers (60 unauthenticated requests an hour), so the job
       # would exhaust the limit only if it ran far more often than this.
+      # The step log needs admin rights, so the verdict is also published as an
+      # annotation, which the check-run API serves read-only (the same reason
+      # the lane's fuzz fix publishes saved inputs as `::error`).
       - name: check the scheduled umbrella run
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python3 scripts/check-umbrella-schedule --pending-ok
+        run: |
+          verdict=$(python3 scripts/check-umbrella-schedule --pending-ok) && status=0 || status=$?
+          echo "$verdict"
+          echo "::notice title=umbrella schedule::${verdict//$'\n'/ }"
+          exit "$status"
