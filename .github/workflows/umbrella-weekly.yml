@@ -143,4 +143,4 @@ jobs:
           status=0
           cargo +nightly test --locked --offline --manifest-path umbrella/Cargo.toml \
             --test doctor 2>&1 | tee "$log" || status=$?
-          python3 scripts/avm-test-census --status "$status" "$log"
+          bash scripts/avm-test-census --status "$status" "$log"
