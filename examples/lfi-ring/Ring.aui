@@ -1,0 +1,82 @@
+import Austral.Memory (
+    Address
+);
+
+module Ring is
+    """
+    L9: the module's half of the ring transport — the host's ring control page as
+    a **linear** value.
+
+    The host installs a ring in the module's sealed arena (`safestos/cranelift/
+    src/ipc.rs::ring_init`: one 4096-byte control page followed by `slots` slots
+    of `slot_bytes` bytes) and hands the module the page's address. Wrapping that
+    address in `Ring`, a value in the `Linear` universe, is what makes the
+    capability the module's: the value can be moved but not duplicated, so two
+    copies of one control page cannot exist, and `detachRing` — the only
+    consumer — must run exactly once. Forgetting it is a leak the compiler
+    rejects; using the page after detaching is a use-after-consume the compiler
+    rejects. Neither is a host check that a module could talk its way past.
+
+    The layout is carried *in* the value rather than read back from the page:
+    the host already validated it (`RingLayout::validate` refuses a zero-slot
+    ring, a slot that cannot hold its own length, and a slot past the message
+    cap), and `ringValid` restates the two bounds a guest can check without
+    trusting the page. A page whose control fields disagree with what the host
+    installed is refused by the host when it reads (`LFI-7105`), never
+    reinterpreted by the module.
+    """
+    type Ring: Linear;
+
+    """
+    Wrap the host-installed control page as a linear `Ring`. Called once, by the
+    entry the host hands the page to; copying the resulting value is a type
+    error, which is the whole point.
+    """
+    function attachRing(base: Address[Nat8], slots: Int64, slotBytes: Int64, generation: Int64): Ring;
+
+    """
+    The control page's address (the arena offset the host installed the ring at),
+    borrowed so a push or pop can name it without consuming the `Ring`.
+    """
+    generic [R: Region]
+    function ringBase(ring: &[Ring, R]): Address[Nat8];
+
+    """
+    The slot count the host installed. Borrowed, like `ringBase`.
+    """
+    generic [R: Region]
+    function ringSlots(ring: &[Ring, R]): Int64;
+
+    """
+    The slot size the host installed, header included.
+    """
+    generic [R: Region]
+    function ringSlotBytes(ring: &[Ring, R]): Int64;
+
+    """
+    The host's run counter for this ring. The host refuses a page carrying any
+    other generation (`LFI-7106`), so a slot left over from an earlier run of the
+    same module cannot be read as a message of the current one.
+    """
+    generic [R: Region]
+    function ringGeneration(ring: &[Ring, R]): Int64;
+
+    """
+    Whether the layout a guest was handed can describe a ring at all: at least
+    one slot, and a slot larger than the 4-byte length every slot carries. These
+    are the same two bounds `RingLayout::validate` applies on the host, restated
+    so a module can refuse a binding it was handed wrongly without asking the
+    host.
+    """
+    generic [R: Region]
+    function ringValid(ring: &[Ring, R]): Bool;
+
+    """
+    Consume the linear `Ring` and give the control page back. The only consumer
+    of the value, so the type system makes returning the page an obligation
+    rather than a convention; the returned `Int64` is the generation the ring was
+    attached at, so a host that records it can tell a stale handoff from a fresh
+    one.
+    """
+    function detachRing(ring: Ring): Int64;
+end module.

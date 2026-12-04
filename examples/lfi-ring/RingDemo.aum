@@ -1,0 +1,42 @@
+-- RingDemo — a module that receives the host's ring control page as a linear
+-- value (`Ring.attachRing`), borrows its layout, and gives the page back
+-- (`Ring.detachRing`) exactly once. Compiled and run by the surroundings tests;
+-- there is no second path in which the page is duplicated or used after
+-- `detachRing`, because the type checker refuses one — an early `return` that
+-- skipped `detachRing` is a linearity error, not a leak the host has to catch.
+pragma Unsafe_Module;
+
+import Austral.Memory (
+    Address
+);
+
+import Ring (
+    Ring, attachRing, ringBase, ringSlots, ringSlotBytes, ringGeneration,
+    ringValid, detachRing
+);
+
+module body Example.RingDemo is
+    function main(): ExitCode is
+        -- A stand-in for the arena offset the host installs the ring at: the
+        -- demo never dereferences it, it only carries it through the type.
+        let page: Address[Nat8] := @embed(Address[Nat8], "0", 0);
+        let ring: Ring := attachRing(page, 8, 64, 3);
+        -- Every check is decided before the page is handed back, so the one
+        -- unavoidable `detachRing` is on every path out of this function.
+        let layout_ok: Bool := ringValid(&ring);
+        let slots_ok: Bool := ringSlots(&ring) = 8;
+        let width_ok: Bool := ringSlotBytes(&ring) = 64;
+        let generation_ok: Bool := ringGeneration(&ring) = 3;
+        let generation: Int64 := detachRing(ring);
+        let fresh_ok: Bool := generation = 3;
+        let left_ok: Bool := layout_ok and slots_ok;
+        let right_ok: Bool := width_ok and generation_ok;
+        let all_ok: Bool := left_ok and right_ok;
+        let every_ok: Bool := all_ok and fresh_ok;
+        if every_ok then
+            return ExitSuccess();
+        else
+            return ExitFailure();
+        end if;
+    end;
+end module body.

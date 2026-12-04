@@ -1,0 +1,63 @@
+pragma Unsafe_Module;
+
+import Austral.Memory (
+    Address
+);
+
+module body Ring is
+    -- The linear carrier. Four scalars and one address: the address is the
+    -- module's own arena offset (never another module's — L6 gives each module
+    -- its own region), and the other three are the layout the host installed,
+    -- copied into the value so a push or pop does not have to trust the page to
+    -- describe itself.
+    record Ring: Linear is
+        base: Address[Nat8];
+        slots: Int64;
+        slotBytes: Int64;
+        generation: Int64;
+    end;
+
+    function attachRing(base: Address[Nat8], slots: Int64, slotBytes: Int64, generation: Int64): Ring is
+        return Ring(base => base, slots => slots, slotBytes => slotBytes, generation => generation);
+    end;
+
+    generic [R: Region]
+    function ringBase(ring: &[Ring, R]): Address[Nat8] is
+        return ring->base;
+    end;
+
+    generic [R: Region]
+    function ringSlots(ring: &[Ring, R]): Int64 is
+        return ring->slots;
+    end;
+
+    generic [R: Region]
+    function ringSlotBytes(ring: &[Ring, R]): Int64 is
+        return ring->slotBytes;
+    end;
+
+    generic [R: Region]
+    function ringGeneration(ring: &[Ring, R]): Int64 is
+        return ring->generation;
+    end;
+
+    generic [R: Region]
+    function ringValid(ring: &[Ring, R]): Bool is
+        -- The 4-byte slot length header, restated from `ipc.rs`
+        -- (`RING_SLOT_HEADER_BYTES`); a slot that only just holds its header
+        -- cannot hold a message body, which is why the host refuses it too.
+        if ring->slots < 1 then
+            return false;
+        end if;
+        return ring->slotBytes > 4;
+    end;
+
+    function detachRing(ring: Ring): Int64 is
+        -- Destructuring the linear record is what discharges the linear
+        -- obligation, exactly as `UnferKernel.freeModel` does for a `Model`:
+        -- the page's address goes back to the host with the record, and the
+        -- generation lets the host tell a fresh handoff from a stale one.
+        let { base: Address[Nat8], slots: Int64, slotBytes: Int64, generation: Int64 } := ring;
+        return generation;
+    end;
+end module body.
