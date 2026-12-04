@@ -1888,6 +1888,13 @@ UTC.
 3. Test offline locked rebuilds, moved install prefix, `RUSTFLAGS`/`LD_PRELOAD`
    tampering, and mismatched bridge/`avm-adapter-rt` handshake refusals.
 
+**Prerequisite fixed (2026-12-04):** the bridge's 0.131 → 0.138 bump
+(`7d3e98d81`) regenerated only the bridge's own lock, so `umbrella/Cargo.lock`
+and `fuzz/Cargo.lock` no longer resolved against it and every harness suite
+(`--locked --offline`) refused to run. Both locks are regenerated; see
+[`docs/umbrella/EXECUTION.md`](docs/umbrella/EXECUTION.md#lockfile-drift-after-the-cranelift-0138-bump-2026-12-04).
+This is item 1's lock identity, not the packaging work below.
+
 **Accept:** Installed demo runs outside the source checkout; wrong versions or
 tampered transitive dependencies fail handshake before execution.
 

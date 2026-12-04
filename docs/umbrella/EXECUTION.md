@@ -3135,3 +3135,53 @@ it again (run `47239198833`, 00:52:38Z→00:53:49Z, **71 s**) with the same
 | Case | Status | Identity | Command / evidence | Oracle | Limits |
 |---|---|---|---|---|---|
 | The whole build lane is green after the new robustness/nightly wiring | passed | lane identity `8dc6dfa9f18f`; 30 cases; no source change beyond the bridge lock repair described below | `python3 scripts/test-umbrella --lane build --json` → **30 selected, 30 pass, 0 fail, 0 gap, exit 0**, cases 3 426 921.4 ms (setup 222.1 ms). Earlier attempts: a run that reached 100% disk and reported linker/`rustc` failures, and a run whose four release suites refused because commit `ef816085` had deleted `unfer_protocol` from `safestos/cranelift/Cargo.lock` while `Cargo.toml:55` still requires it. `cargo metadata --offline --manifest-path safestos/cranelift/Cargo.toml` restored that one line; the four suites and the three not-yet-run cases then passed, and the final whole-lane run above was made on the restored lock | Every case reports `pass`; the lane exits 0 only when all 30 do | The failing attempts are infrastructure, not verdicts: disk exhaustion produced bogus test failures and the committed lock deletion produced `--locked` refusals. Each was rerun; the final transcript is a single invocation. The lane takes ~57 min on this 2-core host because the release feature suites rebuild the bridge |
+
+## Lockfile drift after the Cranelift 0.138 bump (2026-12-04)
+
+`7d3e98d81` (2026-12-03) moved the bridge from Cranelift 0.131 to 0.138 — the
+version that carries AArch64 `use_bti` for L4/LFi — and regenerated only
+`safestos/cranelift/Cargo.lock`. `umbrella/Cargo.lock` and `fuzz/Cargo.lock`
+kept `cranelift 0.131.3`, so the umbrella workspace's lock no longer satisfied
+the bridge path dependency (`umbrella/Cargo.toml:46`). `make bridge` cannot see
+it (it builds only the bridge manifest), but every umbrella suite reaches cargo
+through `scripts/test-umbrella`, and that argv is `--locked --offline`
+(`scripts/test-umbrella:907` and `:1075`) — so the resolve refuses to run.
+
+Pre-fix, reproduced on this host (aarch64, 2026-12-04):
+
+- `cargo test --offline --locked --manifest-path umbrella/Cargo.toml --lib --no-run`
+  → exit 101, `error: cannot update the lock file … because --locked was passed to prevent this`.
+- `cargo metadata --offline --locked --manifest-path umbrella/Cargo.toml` → exit 101, same message.
+- `cargo metadata --offline --locked --manifest-path fuzz/Cargo.toml` (against the
+  committed lock) → exit 101, same message.
+
+`cargo metadata --offline` regenerated `umbrella/Cargo.lock`: 19 packages locked
+(`cranelift*` 0.131.3 → 0.138.0, `hashbrown 0.16.1` → 0.17.2,
+`wasmtime-internal-core`/`wasmtime-internal-jit-icache-coherence` 44.0.3 → 51.0.0),
+adding `mach2 0.6.0` and `memmap2 0.9.12`. The same command reproduced the
+local `fuzz/Cargo.lock` byte for byte (`diff` → 0 lines; a local fuzz build had
+already regenerated it), so the two commits change exactly the same graph.
+`mach2` is a macOS-only dependency that was not in the cargo cache, so the
+locked resolve still failed offline until `cargo fetch --manifest-path
+umbrella/Cargo.toml` downloaded it. A Linux build does not need it (the
+dependency is target-gated); `cargo metadata` describes every target, which is
+why it did.
+
+Verified after the fix on this host:
+
+- `cargo metadata --offline --locked` for both manifests → exit **0**.
+- `cargo test --offline --locked --manifest-path umbrella/Cargo.toml --lib` →
+  **162 passed, 0 failed**; the test profile compiled in **12m02s** (the 0.138
+  rebuild) on this 2-core host, and the tests themselves ran in 2.22s. This is
+  the harness's own locked/offline form, not a relaxed command.
+
+Limits: the `build` lane (30 cases, ~57 min) and the `fuzz` job's 2.1 GB build
+were not run here; what is measured is the resolve for both locks and the
+umbrella graph compiled and tested with them. The push touches `fuzz/**` and
+`umbrella/Cargo.lock`, so it runs the fuzz workflow (and Build and Test on
+`master`). Because the cache key hashes both lockfiles, that run is a **miss**
+and saves the new key; the next run with the same key is the one that can measure
+the hit (the Monday 2026-12-07 04:00 UTC slot, or a later push that does not
+touch these files). The disk was at 100% before the build, so the gitignored
+`fuzz/target` (14 GB, a local build cache) was removed to make room; the CI
+cache is unaffected.
