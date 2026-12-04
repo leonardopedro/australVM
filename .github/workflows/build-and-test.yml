@@ -484,14 +484,25 @@ jobs:
     # are `build-and-test-linux`'s `make test`). The step is `make test-suite`
     # now, with a bound that fits the suite instead of the controls.
     #
-    # A cranelift target cache was tried and removed: `ee68fe46`→`0da4a26a` ran
-    # the step with `safestos/cranelift/target` + `../unfer/target` cached under
-    # `nix-pkg-jit-…` and nothing changed (24.7 min, then 24.2 on the run that
-    # should have hit), and no entry ever appears under that key *or* under the
-    # `jit-…` key jit-stack has used for its own cache — this repository's cache
-    # list reports 2187 entries, the first 200 of which hold 5.0 GB and whose two
-    # nix entries alone are 4.6 GB of GitHub's 10 GB budget, so a multi-gigabyte
-    # target archive is not what survives that. Even a hit
+    # Caching the cargo half does not fit the cache budget (measured
+    # 2026-12-04). The release target tree — `safestos/cranelift/target/release`,
+    # 2.8 GB on disk — compresses to 791 MB at `zstd -3`, which is what
+    # actions/cache charges. This repository's cache list holds 10.49 GB across
+    # 1088 entries against GitHub's 10 GB budget, already evicting: the four
+    # `nix-…` entries are 6.57 GB of it (3.74 GB for this devshell's store,
+    # 1.63 GB for the `jit` shell's, 1.21 GB for `mm0`), the rust test cache is
+    # 1.33 GB, the elan toolchain 758.9 MB. A ~0.8 GB entry per
+    # `Cargo.lock`/source key would evict nix caches of the same size — the
+    # entries that keep a cold devshell step bearable — and buys no guarantee:
+    # a save happens at job end, which a cancelled run never reaches (the
+    # concurrency note above counts 53 of the last 60 master pushes cancelled).
+    #
+    # A cranelift target cache was also tried and removed: `ee68fe46`→`0da4a26a`
+    # ran the step with `safestos/cranelift/target` + `../unfer/target` cached
+    # under `nix-pkg-jit-…` and nothing changed (24.7 min, then 24.2 on the run
+    # that should have hit); no entry under that key survives today, and the
+    # `nix-jit-…` key that does exist is the nix store of jit-stack's shell, not
+    # a cargo target directory. Even a hit
     # could only remove the cargo half: a cold `cargo build --release --offline`
     # of this crate alone measured 10m05s locally against the step's 24 min —
     # so the step is essentially all cargo, and caching `_build` would not move
