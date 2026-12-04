@@ -3052,8 +3052,18 @@ rule**: live → `missing: no scheduled run has ever fired ... total_count 0`,
 exit **1**; after the rule (00:15 UTC) → `not due yet: ...`, exit **0**, which
 is the verdict until the workflow is eight days old (2026-12-08T15:59:41Z);
 a saved failure response → `red: run 7 (failure, cafebabe0000, …) did not
-succeed`, exit **1**. Kept out of `scripts/verify-invariants` because that gate
-makes no network requests (see the CI-surface notes above).
+succeed`, exit **1**. The live question stays out of `scripts/verify-invariants`,
+which makes no network requests (see the CI-surface notes above); since
+2026-12-04 the gate checks the verdict table it is read through instead, with
+`check_py "CI: the umbrella schedule flag reports a missing run as missing and
+a red one as red" python3 scripts/check-umbrella-schedule --selftest` — so
+folding `missing` or `red` into a pass, or dropping `--strict`'s exit 1, fails
+a local gate run without a token. Measured in a full gate run on this host:
+`[pass] CI: the umbrella schedule flag reports a missing run as missing and a
+red one as red` (line 553 of the log), `210 passed, 15 explained gap(s), 10
+failed`, the ten being the pre-existing PC08/PC11/W9/W1/memsafe/LFI host gaps;
+`bash scripts/check-census` is unchanged at 341 statements because the census
+counts `check "…"` and this is a `check_py`.
 `.github/workflows/umbrella-schedule-check.yml` is where it is enforced: a
 job of under two minutes (9 s, 10 s and 71 s measured) on every push, a daily
 08:00 UTC cron (four hours after the lane's 04:00, so it is not racing the
