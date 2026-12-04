@@ -182,7 +182,7 @@ let plan_json (MonoModule (module_name, decls) : mono_module) : string =
   List.iter
     (fun decl ->
       match decl with
-      | MFunction (_, name, params, _rt, body) ->
+      | MFunction (_, _name, params, _rt, body) ->
           let last = walk_stmt w body in
           List.iter (fun param -> place_param w param ~last) params
       | MFunctionMonomorph (id, params, _rt, body) ->
