@@ -138,11 +138,11 @@ let append_import_to_interface (ci: concrete_module_interface) (import: concrete
     ConcreteModuleInterface (mn, docstring, import :: imports, decls)
 
 let append_import_to_body (cb: concrete_module_body) (import: concrete_import_list): concrete_module_body =
-  let (ConcreteModuleBody (mn, kind, docstring, imports, decls)) = cb in
+  let (ConcreteModuleBody (mn, kind, docstring, imports, decls, pragmas)) = cb in
   if equal_module_name mn pervasive_module_name then
     cb
   else
-    ConcreteModuleBody (mn, kind, docstring, import :: imports, decls)
+    ConcreteModuleBody (mn, kind, docstring, import :: imports, decls, pragmas)
 
 type compiler = Compiler of env * string
 
@@ -175,7 +175,7 @@ type module_source =
       body_code: string
     }
 
-let parse_and_combine (env: env) (source: module_source): (env * module_name * Combined.combined_module * file_id option * file_id) =
+let parse_and_combine (env: env) (source: module_source): (env * module_name * Combined.combined_module * file_id option * file_id * Common.pragma list) =
   match source with
   | TwoFileModuleSource { int_filename; int_code; body_filename; body_code } ->
      let (env, int_file_id) = add_file env { path = int_filename; contents = int_code } in
@@ -187,8 +187,10 @@ let parse_and_combine (env: env) (source: module_source): (env * module_name * C
          let cb: concrete_module_body = parse_module_body body_code body_filename in
          let ci: concrete_module_interface = append_import_to_interface ci pervasive_imports
          and cb: concrete_module_body = append_import_to_body cb pervasive_imports in
+         let (ConcreteModuleBody (_, _, _, _, defs, pragmas)) = cb in
+         let _ = defs in
          let combined: Combined.combined_module = combine env ci cb in
-         (env, name, combined, Some int_file_id, body_file_id))
+         (env, name, combined, Some int_file_id, body_file_id, pragmas))
   | BodyModuleSource { body_filename; body_code } ->
      let (env, body_file_id) = add_file env { path = body_filename; contents = body_code } in
      let cb: concrete_module_body = parse_module_body body_code body_filename in
@@ -196,8 +198,10 @@ let parse_and_combine (env: env) (source: module_source): (env * module_name * C
      adorn_error_with_module_name name
        (fun _ ->
          let cb: concrete_module_body = append_import_to_body cb pervasive_imports in
+         let (ConcreteModuleBody (_, _, _, _, defs, pragmas)) = cb in
+         let _ = defs in
          let combined: Combined.combined_module = body_as_combined env cb in
-         (env, name, combined, None, body_file_id))
+         (env, name, combined, None, body_file_id, pragmas))
 
 (** A module that passed the ordinary frontend: its environment, name, typed
     AST and monomorphic AST. Backends that need the checked program (the GPU
@@ -209,6 +213,11 @@ type prepared_module = {
   prepared_name: module_name;
   prepared_typed: typed_module;
   prepared_mono: mono_module;
+  (* The module-level pragmas the body declared (UL1's lane among them). They
+     are kept here because no later stage has a slot for them: the monomorphic
+     AST is decls only, and a module-level declaration is true of the module,
+     not of a definition inside it. *)
+  prepared_pragmas: Common.pragma list;
 }
 
 (** Run the parse/combine, return check, desugaring, extraction, typing,
@@ -219,7 +228,8 @@ type prepared_module = {
 let prepare_module ?(after_typing = fun (_: typed_module) -> ())
     (env: env) (source: module_source)
     : env * prepared_module =
-  let (env, name, combined, int_file_id, body_file_id) = parse_and_combine env source in
+  let (env, name, combined, int_file_id, body_file_id, pragmas) =
+    parse_and_combine env source in
   adorn_error_with_module_name name
     (fun _ ->
       let _ = check_ends_in_return combined in
@@ -253,7 +263,8 @@ let prepare_module ?(after_typing = fun (_: typed_module) -> ())
       (env, { prepared_env = env;
               prepared_name = name;
               prepared_typed = typed;
-              prepared_mono = mono }))
+              prepared_mono = mono;
+              prepared_pragmas = pragmas }))
 
 (* UL4b: a module is emitted only with a hardware certificate.
 
@@ -262,9 +273,15 @@ let prepare_module ?(after_typing = fun (_: typed_module) -> ())
    against the declared SKU, returning a DIMACS/LRAT certificate. A refusal is
    not a warning: there is no source and no certificate, so the build stops
    here. `AUSTRAL_HW_MACHINE`/`AUSTRAL_HW_HOST` select the profiles (a JSON path
-   or the JSON itself); `AUSTRAL_HW_CERT_DIR` is where the pair is written. *)
-let gate_hardware_bounds (mono: mono_module) : unit =
-  match HardwareBoundsGate.gate mono with
+   or the JSON itself); `AUSTRAL_HW_CERT_DIR` is where the pair is written.
+
+   The lane is the module's own: `pragma Liquid_Profile(<lane>)` says where its
+   lowering runs (`AUSTRAL_HW_LANE` is the fallback for an unannotated tree). *)
+let gate_hardware_bounds (prepared: prepared_module) : unit =
+  match
+    HardwareBoundsGate.gate ~pragmas:prepared.prepared_pragmas
+      prepared.prepared_mono
+  with
   | None ->
     let reason =
       match CamlCompiler_rust_bridge.last_jit_error () with
@@ -332,7 +349,7 @@ let rec compile_mod (c: compiler) (source: module_source): compiler =
       let mono: mono_module = prepared.prepared_mono in
       (fun () ->
           (* UL4b: no certificate, no emission. *)
-          gate_hardware_bounds mono;
+          gate_hardware_bounds prepared;
           (* Phase 7: CPS JIT Integration Path *)
           if !use_cps_jit then begin
             if !emit_cps_only then begin
@@ -536,7 +553,7 @@ let rec cps_jit_swap_modules (mods: module_source list): bool =
     let env = ref empty_env in
     let code = ref prelude_c in
     let compile_mod_to_env (source: module_source) =
-      let (new_env, _name, combined, int_file_id, body_file_id) =
+      let (new_env, _name, combined, int_file_id, body_file_id, _pragmas) =
         parse_and_combine !env source in
       env := new_env;
       let _ = check_ends_in_return combined in
@@ -564,7 +581,7 @@ let rec cps_jit_swap_modules (mods: module_source list): bool =
     let all_funcs = ref [] in
     let swap_module_name = ref "" in
     List.iter (fun source ->
-      let (new_env, _name, combined, int_file_id, body_file_id) =
+      let (new_env, _name, combined, int_file_id, body_file_id, _pragmas) =
         parse_and_combine !env source in
       env := new_env;
       let _ = check_ends_in_return combined in

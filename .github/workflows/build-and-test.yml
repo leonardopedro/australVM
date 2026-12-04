@@ -26,8 +26,9 @@ env:
 # One run per tree, so the long jobs (both build the bridge from source on a
 # 2-core runner) never compete with a copy of themselves: measured 2026-11-24,
 # three runs on `master` (08:34, 08:48, 09:07) were in flight together, and
-# `nix-pkg`'s `make bridge` step took 24.9 min where the same step took 17.6 min
-# on a quiet branch — which is what pushed it past its timeout.
+# the bridge step (then `nix-pkg`'s, `build-and-test-linux`'s since 2026-12-04)
+# took 24.9 min where the same step took 17.6 min on a quiet branch — which is
+# what pushed it past its timeout.
 #
 # PRs cancel their superseded run: the verdict that matters is the newest
 # commit's, and a `cancelled` job carries no verdict about the tree (see
@@ -70,6 +71,22 @@ jobs:
       - name: Checkout dynamic-arctic as sibling (unfer_consensus dep)
         run: git clone --depth 1 --branch main https://github.com/leonardopedro/dynamic-arctic.git ../dynamic-arctic
 
+      # The runner image ships toolchains this repository never uses, and the nix
+      # store (6.57 GB of caches across the three devshells) plus a cold cargo
+      # target (~3 GB) grow on top of them. Measured 2026-12-04: `make test` died
+      # as a runner-agent IOException, "No space left on device" (the run's only
+      # annotation, check-run 145074476763), which leaves that step's conclusion
+      # empty even though the bridge build on the same runner had passed. Space,
+      # not the build, is what a job here cannot afford. Reclaim before the
+      # nix/cargo work.
+      - name: Reclaim runner disk (unused preinstalled toolchains)
+        run: |
+          df -h / | tail -1
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+            /usr/local/share/boost /opt/hostedtoolcache/CodeQL
+          sudo apt-get clean
+          df -h / | tail -1
+
       - name: install nix
         uses: nixbuild/nix-quick-install-action@5bb6a3b3abe66fd09bbf250dce8ada94f856a703  # nixbuild/nix-quick-install-action@v30
 
@@ -83,8 +100,24 @@ jobs:
       # the OCaml compiler against it, and regenerates the gitignored
       # lib/BuiltInModules.ml (concat_builtins.py) on the way. A plain `make`
       # cannot work: the fork's dune files link the .so unconditionally.
+      #
+      # A failure here is reported as an annotation as well as in the log: this
+      # run's logs need admin rights (measured 2026-12-04: the logs endpoint
+      # answers 403 for the whole run), so the one thing a red bridge step has
+      # to say has to be readable without them. Same escape rules as the
+      # digest notice (`%` first, then `%0A` for newlines).
       - name: make (build bridge + compiler)
-        run: nix develop -c bash -c 'make bridge'
+        run: |
+          set +e
+          out=$(nix develop -c bash -c 'make bridge' 2>&1)
+          status=$?
+          printf '%s\n' "$out"
+          if [ $status -ne 0 ]; then
+            reason=$(printf '%s\n' "$out" | tail -n 20 | sed 's/%/%25/g' |
+              awk '{printf "%s%s", (NR>1?"%0A":""), $0}')
+            echo "::error title=make bridge failed (exit $status)::$reason"
+          fi
+          exit $status
 
       # `FormalizePluginTest` is the only thing that exercises the `logos unf`
       # compile-time gate added for the kernel work, and six of its sixteen cases
@@ -98,6 +131,82 @@ jobs:
 
       - name: make test
         run: nix develop -c bash -c 'export UNFER_LOGOS_BIN=$PWD/../unfer/target/release/logos; make test'
+
+      # ── The translation pairs (`examples/nix-pkg/`) ──────────────────
+      # They are verified by `dnx-verify` and packaged/executed by `avm-pkg`,
+      # and `run.sh` compiles every pair with the `austral`/`cps2cell` this job
+      # just built — so they cannot run in `nix-pkg` (measured 2026-12-04, run
+      # 47377933508: `run.sh: no austral found`, step "Verify, package and
+      # execute the translation pairs", exit 1).
+      #
+      # But the verifier itself has to stay at the *pin*, not this job's
+      # `main`: `dnx-verify` path-depends on `../unfer/logos`, and unfer
+      # `f85c0a5` ("gate Austral emission on the SKU") moved every pair to
+      # `different` (measured 2026-12-03, 0 equivalent where the pin gives 13).
+      # The pin cannot build the compiler either — `26c292c2` predates
+      # `prob_kernel::buildgate`, which `src/hardware_gate.rs` imports
+      # (`error[E0432]`, run 47364852907) — so build the verifier from its own
+      # pinned sibling pair under `$RUNNER_TEMP` instead of moving this job's
+      # checkout: the compiler under test and the verifier must not share one
+      # tree.
+      - name: dnx-verify at the pair-digest pin
+        run: |
+          mkdir -p "$RUNNER_TEMP/pin"
+          git clone --filter=blob:none https://github.com/leonardopedro/unfer.git "$RUNNER_TEMP/pin/unfer"
+          git -C "$RUNNER_TEMP/pin/unfer" checkout 26c292c2208a15ad5d2976063251984d97f7564d
+          git clone --depth 1 --branch main https://github.com/leonardopedro/dynamic-arctic.git "$RUNNER_TEMP/pin/dynamic-arctic"
+          git clone --filter=blob:none https://github.com/leonardopedro/dnx.git "$RUNNER_TEMP/pin/dnx"
+          git -C "$RUNNER_TEMP/pin/dnx" checkout 543830401c6af4249f87230307e5457019d0ed02
+          # The pins are evidence only if the checkouts are those commits.
+          test "$(git -C "$RUNNER_TEMP/pin/unfer" rev-parse HEAD)" = 26c292c2208a15ad5d2976063251984d97f7564d
+          test "$(git -C "$RUNNER_TEMP/pin/dnx" rev-parse HEAD)" = 543830401c6af4249f87230307e5457019d0ed02
+          nix develop -c cargo build --release --manifest-path "$RUNNER_TEMP/pin/dnx/Cargo.toml" -p dnx-verify
+
+      # Standalone workspace, no path deps outside `safestos/pkg`.
+      - name: Build avm-pkg (pair packaging and execution)
+        run: nix develop -c cargo build --release -p avm-cli
+        working-directory: safestos/pkg
+
+      # The pairs must all meet their expectations (13 equivalent, the
+      # declared-mismatch control different), every cell must round-trip,
+      # and all thirteen cells must return their Nix value — Float64
+      # included, as an IEEE-754 bit pattern in the CPS one-word ABI. The
+      # pinned table is published again by this run (its notice is the same
+      # rows as `nix-pkg`'s: the digests follow the verifier's pin, not the
+      # bridge this job built).
+      - name: Verify, package and execute the translation pairs
+        env:
+          DNX_VERIFY: ${{ runner.temp }}/pin/dnx/target/release/dnx-verify
+        run: nix develop -c bash ./examples/nix-pkg/run.sh
+
+      # The execution step above is only meaningful if a broken linker fails
+      # it. This control reverts the rel32 fix, rebuilds avm-pkg, and requires
+      # the cell to stop returning 42; it also requires the Cedar Execute gate
+      # to refuse a denied cell. It restores the source and rebuilds afterwards.
+      - name: Negative control (broken linker, dead gate)
+        run: nix develop -c bash ./examples/nix-pkg/linker-control.sh
+
+      # Provider-cell linking: the owner cell imports `double`, so it must not
+      # link alone; with --provider it resolves into the second image and runs.
+      - name: Multi-cell image with a provider cell
+        run: nix develop -c bash ./examples/nix-pkg/multi-cell.sh
+
+      # The plan closure is resolved from the store by derivation id (there is
+      # no --cells directory). A dependency that was never built must be
+      # refused by derivation name and id, before any owner cell is read.
+      - name: Negative control (never-built plan dependency)
+        run: nix develop -c bash ./examples/nix-pkg/missing-provider.sh
+
+      # The standalone `verify-invariants` job runs in a bare shell, so the
+      # checks that need built artifacts (W2/W5/W6 re-emit and the object
+      # digest, the symbol census against unfer) report as gaps there. This is
+      # the gate against the tree this job just built, with python3 from the
+      # shell and unfer checked out at `main` as a sibling. It used to live in
+      # `nix-pkg`, which cannot run it: that job keeps unfer at the digest pin
+      # and never builds the bridge.
+      - name: verify-invariants (against the built tree)
+        timeout-minutes: 15
+        run: nix develop "git+file://$PWD#ocaml" -c bash scripts/verify-invariants
 
       # The default run compiles `DEFAULT_SUITES`, and the collector refuses a
       # suite directory that list does not name. This is the unit test for that
@@ -178,6 +287,22 @@ jobs:
       # package named `arctic` found" before any crate is compiled.
       - name: Checkout dynamic-arctic as sibling (unfer_consensus dep)
         run: git clone --depth 1 --branch main https://github.com/leonardopedro/dynamic-arctic.git ../dynamic-arctic
+
+      # The runner image ships toolchains this repository never uses, and the nix
+      # store (6.57 GB of caches across the three devshells) plus a cold cargo
+      # target (~3 GB) grow on top of them. Measured 2026-12-04: `make test` died
+      # as a runner-agent IOException, "No space left on device" (the run's only
+      # annotation, check-run 145074476763), which leaves that step's conclusion
+      # empty even though the bridge build on the same runner had passed. Space,
+      # not the build, is what a job here cannot afford. Reclaim before the
+      # nix/cargo work.
+      - name: Reclaim runner disk (unused preinstalled toolchains)
+        run: |
+          df -h / | tail -1
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+            /usr/local/share/boost /opt/hostedtoolcache/CodeQL
+          sudo apt-get clean
+          df -h / | tail -1
 
       - name: install nix
         uses: nixbuild/nix-quick-install-action@5bb6a3b3abe66fd09bbf250dce8ada94f856a703  # nixbuild/nix-quick-install-action@v30
@@ -461,28 +586,24 @@ jobs:
   # ── Nix → AustralVM translations end to end (examples/nix-pkg) ─────
   # The pairs are verified by dnx-verify (../dnx), packaged by avm-pkg, and
   # then executed through `avm-pkg load --exec`. That needs three siblings:
-  # unfer and dynamic-arctic because the bridge path-depends on them (the
-  # same clones `build-and-test-linux` makes), and dnx because dnx-verify
-  # path-depends on `../../../unfer/logos`. The job builds the compiler and
-  # bridge inside the flake (`austral` has no rpath and must run under the
-  # devshell), builds the two Rust binaries with the host toolchain, and
-  # runs the script inside the devshell (it compiles the executor with
-  # `rustc` and sets LD_LIBRARY_PATH itself).
+  # unfer at the digest pin and dnx (dnx-verify path-depends on
+  # `../../../unfer/logos`), plus dynamic-arctic, which unfer_consensus needs.
+  # The job builds the two Rust binaries with the host toolchain and runs the
+  # script inside the devshell (it compiles the executor with `rustc` and sets
+  # LD_LIBRARY_PATH itself); it does not build the bridge — see the note where
+  # that step used to be.
   nix-pkg:
     runs-on: ubuntu-latest
-    # `make bridge` is the step whose cost varies: 17.6 min on `3e63054b`,
-    # 24.9 min on `6c8591b3`, 25.2 on `ee68fe46`, 24.7 on `0da4a26a`, 24.2 on
-    # `fcc99fec` (measured 2026-11-23/24). `verify-invariants` is ~3 min
-    # (~31/39.5 min measured on the same runs).
-    #
-    # The "OCaml suite" step used to run `make test`, and that — not the OCaml
-    # build — was the other long pole: `make test` is `test-suite` plus
-    # `drift-controls-all`, i.e. 23 more whole `verify-invariants` runs and
-    # `obj-drift-control`'s two compiler rebuilds. A cold `dune build lib/ bin/
-    # test/` measures 4.8 s on 12 cores (2026-12-04), so no cache of `_build`
-    # moves that step; the controls were simply being run a second time (they
-    # are `build-and-test-linux`'s `make test`). The step is `make test-suite`
-    # now, with a bound that fits the suite instead of the controls.
+    # This job used to build the bridge and run the OCaml suite against it.
+    # Both moved to `build-and-test-linux` (2026-12-04) because the bridge now
+    # imports `prob_kernel::buildgate`, which the digest pin below predates:
+    # the pin is what makes the pair hashes meaningful, so the job keeps it and
+    # the bridge goes where unfer `main` is. What remains here is one cargo
+    # build (`dnx-verify`) and the `run.sh --digests-only` pass over the pinned
+    # pairs: the pair *gates* moved too (2026-12-04), because `run.sh` compiles
+    # each pair with `austral`/`cps2cell` and this job no longer builds them —
+    # that run's step failed with `run.sh: no austral found`. The 90-minute
+    # bound is slack now rather than a budget.
     #
     # Caching the cargo half does not fit the cache budget (measured
     # 2026-12-04). The release target tree — `safestos/cranelift/target/release`,
@@ -509,12 +630,9 @@ jobs:
     # it either: the `dune build lib/ bin/` in the same recipe measured 4.4 s
     # cold on 12 cores (2026-12-04).
     #
-    # The 90-minute job bound is the outer net: a 25-minute cold bridge plus the
-    # suite's own 20-minute step bound plus the remaining ~7 leaves room for the
-    # step bound to fire first, with its own annotation, in every case. A
-    # genuinely hung step still stops at 90, and a `cancelled` conclusion here
-    # has twice been a timeout rather than a superseded run (started 08:34:14Z,
-    # cancelled 09:34:33Z).
+    # A `cancelled` conclusion here has twice been a timeout rather than a
+    # superseded run (started 08:34:14Z, cancelled 09:34:33Z), so the bound
+    # stays as the outer net even with the bridge gone.
     timeout-minutes: 90
 
     steps:
@@ -605,13 +723,20 @@ jobs:
           primary-key: nix-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('**/*.nix', '**/flake.lock') }}
           restore-prefixes-first-match: nix-${{ runner.os }}-${{ runner.arch }}
 
-      # Builds the bridge .so and cps2cell, then the `austral` binary
-      # against them (the script needs both).
-      - name: make bridge (compiler + JIT bridge + cps2cell)
-        run: nix develop -c bash -c 'make bridge'
-
+      # No `make bridge` here, and that is deliberate: this job checks unfer
+      # out at the digest pin (`26c292c2`), which predates
+      # `prob_kernel::buildgate` and `logos::austral_codegen::hardware` — the
+      # two imports `safestos/cranelift/src/hardware_gate.rs` needs — so the
+      # bridge cannot compile against it (measured 2026-12-04, run
+      # 47364852907: `error[E0432]` twice in `src/hardware_gate.rs`, exit 2).
+      # Moving unfer forward for the bridge and back for the pairs is not an
+      # option either: `dnx-verify` path-depends on `../unfer/logos`, so the
+      # pair hashes below are only the pinned ones while the whole job keeps
+      # that checkout. The bridge and the OCaml suite are
+      # `build-and-test-linux`'s, which checks unfer out at `main`.
+      #
       # `rustflags: ""` — see the sibling-warning note in verify-invariants.
-      - name: Install Rust toolchain (dnx-verify + avm-pkg)
+      - name: Install Rust toolchain (dnx-verify)
         uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659  # actions-rust-lang/setup-rust-toolchain@v1
         with:
           rustflags: ""
@@ -626,25 +751,14 @@ jobs:
 
       # The pair digests come from dnx-verify's hashes of the pair *sources*, so
       # they need neither `austral` nor the bridge. Run them as their own
-      # `always()` step so a failed bridge step cannot leave the job with no
-      # digest table at all: this writes `target/nix-pkg/digests.tsv` (the
-      # artifact below) and publishes the same rows to the job summary and as
-      # an annotation. The full run below recomputes the table but does not
-      # publish it a second time.
+      # `always()` step: this writes `target/nix-pkg/digests.tsv` (the artifact
+      # below) and publishes the same rows to the job summary and as an
+      # annotation. `build-and-test-linux`'s pair gates recompute the same table
+      # with the same pinned verifier and publish their own copy; the rows are
+      # the pin's, so the two notices agreeing is the expected state.
       - name: Pair digests (independent of the bridge build)
         if: always()
         run: nix develop -c bash ./examples/nix-pkg/run.sh --digests-only
-
-      - name: Build avm-pkg
-        run: cargo build --release -p avm-cli
-        working-directory: safestos/pkg
-
-      # The pairs must all meet their expectations (13 equivalent, the
-      # declared-mismatch control different), every cell must round-trip,
-      # and all thirteen cells must return their Nix value — Float64
-      # included, as an IEEE-754 bit pattern in the CPS one-word ABI.
-      - name: Verify, package and execute the translation pairs
-        run: nix develop -c bash ./examples/nix-pkg/run.sh
 
       # The digest table is the evidence a moved encoding is attributable to a
       # pair, and a failed run's log is not always retrievable. Upload the TSV
@@ -657,48 +771,8 @@ jobs:
           path: target/nix-pkg/digests.tsv
           if-no-files-found: warn
 
-      # The execution step above is only meaningful if a broken linker fails
-      # it. This control reverts the rel32 fix, rebuilds avm-pkg, and requires
-      # the cell to stop returning 42; it also requires the Cedar Execute gate
-      # to refuse a denied cell. It restores the source and rebuilds afterwards.
-      - name: Negative control (broken linker, dead gate)
-        run: bash ./examples/nix-pkg/linker-control.sh
-
-      # Provider-cell linking: the owner cell imports `double`, so it must not
-      # link alone; with --provider it resolves into the second image and runs.
-      - name: Multi-cell image with a provider cell
-        run: nix develop -c bash ./examples/nix-pkg/multi-cell.sh
-
-      # The plan closure is resolved from the store by derivation id (there is
-      # no --cells directory). A dependency that was never built must be
-      # refused by derivation name and id, before any owner cell is read.
-      - name: Negative control (never-built plan dependency)
-        run: bash ./examples/nix-pkg/missing-provider.sh
-
-      # The suite this job needs: build the compiler against the bridge built
-      # above, run `@runtest` and the 18 suites — `make test-suite`, not
-      # `make test`. The difference is the drift controls (23 whole
-      # `verify-invariants` runs; the 15-case W3 half alone measured 62m43s at
-      # -j 1 and 44m9s at -j 2 on a two-core host). Those are the gate's own
-      # self-tests, and `build-and-test-linux` already runs them via plain
-      # `make test`; a second copy here is what made a cold-cache run exceed the
-      # old 50-minute bound with no defect behind it (`47166537611`: step 15
-      # timed out, every other nix-pkg step green). A cold `dune build lib/ bin/
-      # test/` is 4.8 s (12 cores, 2026-12-04), so the bound below fits the
-      # store fetch on a cache miss, not a 40-minute build. The elapsed seconds
-      # are printed for the job log.
-      - name: OCaml suite (build, typecheck, tests)
-        timeout-minutes: 20
-        run: |
-          start=$(date +%s)
-          nix develop "git+file://$PWD#ocaml" -c make test-suite
-          echo "ocaml-suite: $(( $(date +%s) - start ))s"
-
-      # The standalone `verify-invariants` job runs in a bare shell, so the
-      # checks that need built artifacts (W2/W5/W6 re-emit and the object
-      # digest, the symbol census against unfer) report as gaps there. This
-      # step runs the same gate against the tree this job just built, with
-      # python3 from the shell and unfer already checked out as a sibling.
-      - name: verify-invariants (against the built tree)
-        timeout-minutes: 15
-        run: nix develop "git+file://$PWD#ocaml" -c bash scripts/verify-invariants
+      # Everything that needs built artifacts is `build-and-test-linux`'s:
+      # the bridge, the OCaml suite, the built-tree `verify-invariants`, and
+      # the rest of the pair gates (`run.sh` compiles each pair with `austral`
+      # and packages it with `avm-pkg`, which this job has no compiler to
+      # build). This job is the pair *digests*: pin, verifier, table.

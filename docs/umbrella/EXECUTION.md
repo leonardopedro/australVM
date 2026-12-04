@@ -2925,9 +2925,24 @@ The first run with the cache (run `47308845290`, head `459881877`) is the
 measured miss: `restore the fuzz build` takes **0 s**, the first window is
 **445 s** and the job **17m44s** (against 16m03s without the cache), and the
 post-job save takes **6 s**. That first window is *longer* than the 357 s
-earlier run, so the compile varies between runs (297–385 s) and the hit's
-saving is a range, not one number: 297–385 s of a 16–18-minute job, roughly
-**28%**. The hit itself is still not measured. The nightly toolchain
+earlier run, so the compile varies between runs (297–385 s). A second miss,
+after the lockfile fix below changed the key (run `47349728030`, head
+`21d105ec2`), reproduces that path on the new key: `restore the fuzz build`
+**0 s**, the first window **426 s**, the job **17m17s** (14:02:27→14:19:44), and
+the post-job save **5 s**; its size notice reads `fuzz build size::1.8G` (the
+same directory as the 2.1 GB above; `du` on the runner counts it lower).
+
+The hit is now measured too: run `47353568403` (head `18a7bf2eb`, 2026-12-04,
+the same key as that miss) is **12m05s** (14:29:52→14:41:57), with `restore the
+fuzz build` **8 s**, the first window **109 s** (the 60 s run plus ~49 s of
+cargo revalidating the restored tree), the other nine 62–65 s, and the
+post-job save step **0 s** (a hit is not re-saved). Against the 17m17s miss
+that is **5m12s (30%)** off the job; the compile is ~317 s of the first window
+(426 s − 109 s), of which the restore costs 8 s. The cache restores the
+*dependency* build, not edits: a push that changes `umbrella/src/cli.rs` (run
+`47388319628`, 2026-12-04) restores in 1 s but still rebuilds that crate and
+the ten targets, so its first window is **417 s** — which is why the `paths`
+split matters more than the cache for edits. The nightly toolchain
 (**585 MB**, 10 s) and `cargo-fuzz`'s **2.5 MB**
 binary (21 s) stay uncached — 2% of the job. The sibling checkouts are
 load-bearing rather than redundant: the fuzz graph enables no feature that
@@ -3135,3 +3150,155 @@ it again (run `47239198833`, 00:52:38Z→00:53:49Z, **71 s**) with the same
 | Case | Status | Identity | Command / evidence | Oracle | Limits |
 |---|---|---|---|---|---|
 | The whole build lane is green after the new robustness/nightly wiring | passed | lane identity `8dc6dfa9f18f`; 30 cases; no source change beyond the bridge lock repair described below | `python3 scripts/test-umbrella --lane build --json` → **30 selected, 30 pass, 0 fail, 0 gap, exit 0**, cases 3 426 921.4 ms (setup 222.1 ms). Earlier attempts: a run that reached 100% disk and reported linker/`rustc` failures, and a run whose four release suites refused because commit `ef816085` had deleted `unfer_protocol` from `safestos/cranelift/Cargo.lock` while `Cargo.toml:55` still requires it. `cargo metadata --offline --manifest-path safestos/cranelift/Cargo.toml` restored that one line; the four suites and the three not-yet-run cases then passed, and the final whole-lane run above was made on the restored lock | Every case reports `pass`; the lane exits 0 only when all 30 do | The failing attempts are infrastructure, not verdicts: disk exhaustion produced bogus test failures and the committed lock deletion produced `--locked` refusals. Each was rerun; the final transcript is a single invocation. The lane takes ~57 min on this 2-core host because the release feature suites rebuild the bridge |
+
+## Lockfile drift after the Cranelift 0.138 bump (2026-12-04)
+
+`7d3e98d81` (2026-12-03) moved the bridge from Cranelift 0.131 to 0.138 — the
+version that carries AArch64 `use_bti` for L4/LFi — and regenerated only
+`safestos/cranelift/Cargo.lock`. `umbrella/Cargo.lock` and `fuzz/Cargo.lock`
+kept `cranelift 0.131.3`, so the umbrella workspace's lock no longer satisfied
+the bridge path dependency (`umbrella/Cargo.toml:46`). `make bridge` cannot see
+it (it builds only the bridge manifest), but every umbrella suite reaches cargo
+through `scripts/test-umbrella`, and that argv is `--locked --offline`
+(`scripts/test-umbrella:907` and `:1075`) — so the resolve refuses to run.
+
+Pre-fix, reproduced on this host (aarch64, 2026-12-04):
+
+- `cargo test --offline --locked --manifest-path umbrella/Cargo.toml --lib --no-run`
+  → exit 101, `error: cannot update the lock file … because --locked was passed to prevent this`.
+- `cargo metadata --offline --locked --manifest-path umbrella/Cargo.toml` → exit 101, same message.
+- `cargo metadata --offline --locked --manifest-path fuzz/Cargo.toml` (against the
+  committed lock) → exit 101, same message.
+
+`cargo metadata --offline` regenerated `umbrella/Cargo.lock`: 19 packages locked
+(`cranelift*` 0.131.3 → 0.138.0, `hashbrown 0.16.1` → 0.17.2,
+`wasmtime-internal-core`/`wasmtime-internal-jit-icache-coherence` 44.0.3 → 51.0.0),
+adding `mach2 0.6.0` and `memmap2 0.9.12`. The same command reproduced the
+local `fuzz/Cargo.lock` byte for byte (`diff` → 0 lines; a local fuzz build had
+already regenerated it), so the two commits change exactly the same graph.
+`mach2` is a macOS-only dependency that was not in the cargo cache, so the
+locked resolve still failed offline until `cargo fetch --manifest-path
+umbrella/Cargo.toml` downloaded it. A Linux build does not need it (the
+dependency is target-gated); `cargo metadata` describes every target, which is
+why it did.
+
+Verified after the fix on this host:
+
+- `cargo metadata --offline --locked` for both manifests → exit **0**.
+- `cargo test --offline --locked --manifest-path umbrella/Cargo.toml --lib` →
+  **162 passed, 0 failed**; the test profile compiled in **12m02s** (the 0.138
+  rebuild) on this 2-core host, and the tests themselves ran in 2.22s. This is
+  the harness's own locked/offline form, not a relaxed command.
+- `python3 scripts/test-umbrella --case SUITE_UMBRELLA_CLI --strict --json` →
+  **1 selected, 1 pass, 0 fail, 0 gap, exit 0** (`build time unknown, tests
+  1.18s, 9 passed`), i.e. the harness's own `--locked --offline` argv compiles
+  and runs a suite again, not just the raw cargo command above.
+
+The regression check is **`scripts/check-lockfiles`** (U25 item 1's lockfile
+half), wired into `scripts/verify-invariants` as a live check plus its selftest
+control, so `make test` reaches it through the drift controls and the
+verify-invariants CI job runs it directly. It asks `cargo metadata --locked
+--offline` of `umbrella/Cargo.toml` and `fuzz/Cargo.toml` — the same form the
+suites use, no compile — and on drift it names the lock and the regeneration
+command. Exit 3 (cargo absent, or the offline registry lacks a package) is an
+explained gap, never a pass or a failure. `--selftest` builds three scratch
+path-only packages and requires all three verdicts: a consistent pair resolves,
+a bumped path dependency's version is refused as drift (exit 1, the lock
+named), and a crates.io name the offline index lacks is a gap (exit 3).
+Measured 2026-12-04: `bash scripts/check-lockfiles` → both `[pass]`, exit 0;
+`--selftest` → `selftest 3/3`, exit 0; the census rows are classed `control`
+(`347 check statements, 202 distinct, 51 with neither, control 42, copy 0`).
+
+Limits: the `build` lane (30 cases, ~57 min) and the `fuzz` job's 2.1 GB build
+were not run here; what is measured is the resolve for both locks, the umbrella
+graph compiled and tested with them, and one harness suite through the
+harness's own argv. The first CI `make test` on the fix (run `47349728170`)
+was killed by the runner running out of disk at 15:27:58Z (the only annotation
+is the agent's `No space left on device`), so it is not a verdict on this
+tree; `f615ce5fa` adds a disk-reclaim step before the nix/cargo work. The
+re-run with that reclaim (run `47364852907`, head `d39b7a78b`) is **green at
+`make test`**: 15:48:06Z→16:46:56Z, **58m50s**, after a 15m50s bridge/compiler
+build, and the run then failed at the following `end-to-end tests` step
+(`python test-programs/runner.py`, exit 255, the annotation's only detail),
+which is the OCaml e2e runner, not this lane. That
+lock push also ran the umbrella weekly lane (`47349728090`, head `21d105ec2`),
+which is **red**: `run the nightly lane` failed after 4m13s (the job's only
+annotation is exit code 1, and the step log needs admin rights). The same lane
+passes **5/5** locally on the current tree (`identity 6b969129ca60`: Miri
+adapter-rt 39, Miri `fuzz_frames` 3, ASan adapter-rt 39, ASan umbrella lib
+162 (the pin is 168 after `doctor`), ASan `worker_ipc` 19), so this is not the lock: the workflow installs the
+day's latest nightly while this host has 2026-11-27. The next push-triggered
+run (`47388319256`, head `5fe892b4a`, the `doctor` change) is **green**, so the
+`21d105ec2` red was transient (runner nightly), not the tree. The push touches `fuzz/**` and
+`umbrella/Cargo.lock`, so it ran the fuzz workflow (run `47349728030`, green,
+17m17s) and Build and Test on `master`. Because the cache key hashes both
+lockfiles, that run was a **miss** (restore 0 s) that saved the new key (5 s);
+the next run with that key (run `47353568403`, head `18a7bf2eb`) hit it in
+**8 s** and finished in **12m05s** — the measurement is in the cache paragraph
+above.
+The disk was at 100% before the build, so the gitignored
+`fuzz/target` (14 GB, a local build cache) was removed to make room; the CI
+cache is unaffected.
+
+## U25 — `umbrella doctor` (2026-12-04)
+
+U25 item 2 asks for `umbrella doctor`: diagnose missing or version-mismatched
+tools/libs without running target code. Its first half is in — `umbrella/src/
+doctor.rs`, `Action::Doctor` in `cli.rs`, and the branch in `main.rs` — and it
+stats, in the order a run resolves them:
+
+| Check | Required | What it decides |
+|---|---|---|
+| `front-end` | yes | the executable at `--austral` / `AUSTRAL_BIN` / `../austral` exists and has an executable bit |
+| `bridge` | yes | `<front-end dir>/safestos/cranelift/target/release/libaustral_cranelift_bridge.so` exists — the same path `frontend::compile` adds to `LD_LIBRARY_PATH` |
+| `adapter-runtime` | no | the `avm-adapter-rt` rlib `adapters::adapter_rt_rlib()` would link (env, install-prefix `lib/`, then dev `deps/`); missing is a warning because only `--build-wrappers` needs it |
+| `abi` | no | the compiled `ADAPTER_ABI_VERSION` (1) and `BUFFER_ABI_VERSION` (2) |
+
+It spawns nothing — not the front-end, not cargo, not target code — so the
+answer is available on exactly the machine whose toolchain is in doubt.
+Required pieces decide the exit status (1 when one is missing), and `--json`
+prints one `doctor` event carrying every check. `doctor` is accepted only as
+the last argument, so `doctor.aum`, `./doctor`, `mods/doctor` and
+`doctor extra.aum` stay module paths; the CLI test
+`doctor_is_a_subcommand_only_as_the_last_token` pins that, and the module has
+five tests for a complete layout, a missing front-end, a missing bridge, a
+missing adapter runtime (reported but not required) and the ABI line. The two
+CLI fuzzers that match on `Action` (`fuzz/fuzz_targets/cli.rs` and
+`umbrella/tests/fuzz_cli.rs`) gained a `Doctor` arm and assert the subcommand
+only appears as the last token with no module recorded, so the match stays
+exhaustive and the property is fuzzed rather than assumed.
+
+Measured 2026-12-04: `cargo check --offline --locked --manifest-path
+umbrella/Cargo.toml --bins --lib` → exit 0; `cargo test --offline --locked
+--manifest-path umbrella/Cargo.toml --lib doctor::` → **5 passed**; the CLI test
+→ **1 passed**; `cargo check --offline --locked --manifest-path fuzz/Cargo.toml
+--bins` → exit **0** (the new `Doctor` arm compiles in the fuzz target).
+`umbrella/tests/doctor.rs` spawns the built binary on a scratch layout for four
+end-to-end properties — a complete layout exits 0 with the four checks in order,
+a missing front-end exits 1 and names the path, the human report goes to stderr
+with `MISSING`, and `doctor.aum` is still a module path — so the grammar and the
+exit status are measured through the shipped command, not only through
+`diagnose`. The complete-layout case names its adapter runtime through
+`UMBRELLA_ADAPTER_RT_RLIB` rather than trusting cargo to have staged one under
+`target/debug/deps`: on a fresh runner that staging is not guaranteed, and the
+first CI run of the test read the optional check as missing (exit 101 at the
+checks comparison). `cargo test --test doctor` → **4 passed** (these do not move
+`ASAN_UMBRELLA_LIB`, which counts the library's tests).
+
+The weekly lane runs that file as its own step ("umbrella doctor (end to
+end)") after the pinned sanitizer cases, with the default features, because
+no harness case covers a command that spawns the binary; the lane's trigger
+list now includes `umbrella/src/doctor.rs` and `umbrella/tests/doctor.rs`, so an
+edit to either re-runs it. The lib count is now **168** under both the default and
+`--no-default-features` (`cargo test --no-default-features --lib -- --list` →
+`168 tests, 0 benchmarks`), so the nightly lane's `ASAN_UMBRELLA_LIB` pin moved
+from 162 to 168 in the same change, and the case was re-measured through the
+harness: `python3 scripts/test-umbrella --case ASAN_UMBRELLA_LIB --strict
+--json` → **1 pass, 0 fail, 0 gap, exit 0** (`asan: 168 passed in 2.48s`).
+
+Limits: version *mismatch* is reported, not detected. Neither the bridge nor
+the rlib carries a version symbol to compare against, so the report names the
+versions compiled into this binary; a real comparison needs a versioned
+artifact on the other side, and that stays a U25 gap rather than a faked check.
+Relocatable packaging (the rest of item 2) and item 3's tampering/prefix tests
+are still pending.

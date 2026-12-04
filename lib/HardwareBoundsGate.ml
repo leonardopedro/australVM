@@ -31,6 +31,7 @@
 open Id
 open Stages.Mtast
 open Identifier
+open Common
 
 (* Bytes per lowered value: the CPS level is word-oriented. *)
 let word_bytes = 8
@@ -290,12 +291,41 @@ let verdict_of_json (json: Yojson.Basic.t) : verdict =
     would admit a module whose path was never checked). *)
 let lanes = [ "emit"; "standalone"; "sirk"; "pcnl" ]
 
-let declared_lane () : string =
-  match Sys.getenv_opt "AUSTRAL_HW_LANE" with
-  | None -> "emit"
-  | Some value ->
-      let value = String.lowercase_ascii (String.trim value) in
-      if value = "" then "emit" else value
+(** UL1: the lanes a module declares for itself. `pragma
+    Liquid_Profile(<lane>)` is a statement about the module — where its lowering
+    runs — so it belongs beside the module's other claims, not in the shell of
+    whoever invokes the compiler. The pragma may appear more than once only if
+    every occurrence names the same lane; two different lanes are a conflict,
+    not a last-one-wins. *)
+let declared_profiles (pragmas: pragma list) : string list =
+  List.filter_map
+    (function
+      | LiquidPragma (kind, lane)
+        when String.lowercase_ascii (String.trim kind) = "profile" ->
+          Some (String.lowercase_ascii (String.trim lane))
+      | _ -> None)
+    pragmas
+
+(** A module that names one lane, plus the conflict text when it names more. *)
+let profile_lane (profiles: string list) : (string option * string option) =
+  match profiles with
+  | [] -> (None, None)
+  | first :: rest ->
+      if List.for_all (( = ) first) rest then (Some first, None)
+      else (None, Some (String.concat "`, `" profiles))
+
+(** The lane this build is executed in: the module's own declaration when it has
+    one, else `AUSTRAL_HW_LANE` (which stays for a tree that has not been
+    annotated yet, and for the gate's own controls), else `emit`. *)
+let declared_lane ?(profile : string option = None) () : string =
+  match profile with
+  | Some lane -> lane
+  | None -> (
+      match Sys.getenv_opt "AUSTRAL_HW_LANE" with
+      | None -> "emit"
+      | Some value ->
+          let value = String.lowercase_ascii (String.trim value) in
+          if value = "" then "emit" else value)
 
 (** Where the DIMACS/LRAT pair is written. The certificate is a build artifact,
     so it is always written: a proof that only ever existed in the writer's
@@ -332,26 +362,38 @@ let verify_certificate (verdict: verdict) : verdict =
 (** Gate a monomorphic module. `None` means the bridge did not answer — which is
     a refusal, not a pass: the caller has no certificate to link. `outdir`
     receives `<module>.cnf` and `<module>.lrat`. *)
-let gate ?(outdir = "") (mono: mono_module) : verdict option =
-  let lane = declared_lane () in
-  if not (List.mem lane lanes) then
+let gate ?(outdir = "") ?(pragmas : pragma list = []) (mono: mono_module)
+    : verdict option =
+  let profile, conflict = profile_lane (declared_profiles pragmas) in
+  let lane = declared_lane ~profile () in
+  let unadmitted code what =
     let module_name = match mono with MonoModule (name, _) -> mod_name_string name in
     Some
       { v_module = module_name;
         v_lane = lane;
         v_admitted = false;
         v_goals = 0;
-        v_refusals =
-          [ { r_code = "E6001";
-              r_what =
-                Printf.sprintf
-                  "`%s` is not a lowering lane; AUSTRAL_HW_LANE declares `emit` \
-                   (the default), `standalone`, `sirk` or `pcnl`" lane } ];
+        v_refusals = [ { r_code = code; r_what = what } ];
         v_sha256 = None;
         v_dimacs = None;
         v_lrat = None;
         v_lrat_checked = None }
-  else
+  in
+  match conflict with
+  | Some declared ->
+      unadmitted "E6001"
+        (Printf.sprintf
+           "this module declares conflicting hardware lanes (`%s`): \
+            `pragma Liquid_Profile(<lane>)` names where the module's lowering \
+            runs, so it may not say two different things"
+           declared)
+  | None when not (List.mem lane lanes) ->
+      unadmitted "E6001"
+        (Printf.sprintf
+           "`%s` is not a lowering lane; `pragma Liquid_Profile(<lane>)` and \
+            AUSTRAL_HW_LANE declare `emit` (the default), `standalone`, `sirk` \
+            or `pcnl`" lane)
+  | None ->
     let outdir = if outdir = "" then certificate_dir () else outdir in
     match CamlCompiler_rust_bridge.hardware_gate (plan_json ~lane mono) outdir with
     | None -> None

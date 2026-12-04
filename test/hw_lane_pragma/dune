@@ -1,0 +1,9 @@
+; UL1: `pragma Liquid_Profile(<lane>)` — the module declares where its lowering
+; runs. A suite of its own (like test/lrat_bv_check) so the shared `test/dune`
+; does not grow a stanza on every UL4b addition; it drives the real compiler
+; binary, so the `austral.exe` dependency is explicit for `dune runtest`.
+(tests
+ (names HwLanePragmaTest)
+ (modules HwLanePragmaTest)
+ (libraries austral_lib ounit2 unix)
+ (deps ../../bin/austral.exe))

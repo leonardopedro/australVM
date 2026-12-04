@@ -116,9 +116,11 @@ jobs:
       # compiling the ten targets: the windows after it are 62-65 s. A cache
       # hit replaces that compile with a restore. The fresh build is **2.1 GB**
       # (measured 2026-12-04, a clean `CARGO_TARGET_DIR` build of all ten
-      # targets, 12m50s on this 2-core host), well under GitHub's 10 GB
-      # per-repository limit; the 14 GB this was rejected on before was a
-      # local `fuzz/target` that also holds `release` and old triple builds.
+      # targets, 12m50s on this 2-core host; the runner's own `du -sh` notice
+      # reads `1.8G` for the same directory, run `47349728030`), well under
+      # GitHub's 10 GB per-repository limit; the 14 GB this was rejected on
+      # before was a local `fuzz/target` that also holds `release` and old
+      # triple builds.
       # One entry per nightly version and lockfile pair: a hit is the whole
       # compile, a miss rebuilds and saves, and old entries are evicted LRU.
       - name: restore the fuzz build

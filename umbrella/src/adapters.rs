@@ -48,7 +48,11 @@ pub struct AdapterCrate {
 /// 3. a development cargo build's `deps/libavm_adapter_rt-*.rlib`. This last
 ///    form is the only glob, and it is pinned to the adapter runtime's name, so
 ///    the bridge's own rlib can never be selected by mistake.
-fn adapter_rt_rlib() -> Result<PathBuf, String> {
+///
+/// Public as well as used by the wrapper build: `umbrella doctor` reports the
+/// same path (and the same refusal) a `--build-wrappers` run would hit, without
+/// compiling anything.
+pub fn adapter_rt_rlib() -> Result<PathBuf, String> {
     if let Some(path) = std::env::var_os("UMBRELLA_ADAPTER_RT_RLIB") {
         let path = PathBuf::from(path);
         if path.is_file() {

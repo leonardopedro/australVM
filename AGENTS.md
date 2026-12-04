@@ -117,8 +117,16 @@ in-process via native `uk_*` symbols registered in the JIT.
   writes `<module>.cnf`/`<module>.lrat` (`AUSTRAL_HW_CERT_DIR`, default a
   per-process directory under `$TMPDIR` — a shared `<module>.cnf` is a suite of
   parallel compilers truncating each other's proof).
-  **Lanes and seams.** `AUSTRAL_HW_LANE` declares the lowering lane (`emit` by
-  default; also `standalone`, `sirk`, `pcnl`), and the walk reports the step
+  **The lane is the module's own (UL1).** `pragma Liquid_Profile(<lane>)` before
+  `module body` declares the lowering lane (`emit` by default; also
+  `standalone`, `sirk`, `pcnl`) — the module-level pragmas are kept on the
+  concrete module body and arrive as `prepared_module.prepared_pragmas`, so the
+  declaration travels with the module instead of with the shell that builds it.
+  `AUSTRAL_HW_LANE` stays the fallback for an unannotated tree, and the
+  module's own declaration wins when both are present. A module that names two
+  different lanes is refused (`E6001`), and `test/hw_lane_pragma/` drives the
+  real compiler for the declared/undeclared/precedence/conflict cases.
+  The walk reports the step
   numbers of the loops it lowered as steps. The hops of that lane's path are
   **not** restated in OCaml: `hardware_gate.rs` appends
   `prob_kernel::buildgate::lane_seams`, which comes from
@@ -903,10 +911,18 @@ shell, so the `nix-shell -p python3 --run …` wrapper is part of each command:
   names a real command` and `Phase D: gap_certificate pins its trust split` —
   because the expected W5 `[FAIL]` alone would also appear if the gate had
   broken elsewhere. The
-  `nix-pkg` CI job also runs `verify-invariants` inside `.#ocaml` after the
-  OCaml suite, against the built `austral`/bridge and the sibling `unfer`
-  checkout, so the checks that need artifacts are measured there instead of
-  reported as gaps. The standalone `verify-invariants` job was upgraded to the
+  `build-and-test-linux` CI job also runs `verify-invariants` inside `.#ocaml`
+  after its `make test`, against the built `austral`/bridge and the sibling
+  `unfer` checkout, so the checks that need artifacts are measured there
+  instead of reported as gaps. (It ran in `nix-pkg` until 2026-12-04; that job
+  keeps unfer at the pair-digest pin `26c292c2`, which predates
+  `prob_kernel::buildgate`, so its `make bridge` failed with `error[E0432]` in
+  `safestos/cranelift/src/hardware_gate.rs`. That job no longer builds a bridge
+  at all: the pair gates (`examples/nix-pkg/run.sh` plus its three controls)
+  moved with it, because they compile each pair with `austral`/`cps2cell` —
+  `dnx-verify` is built there from a second, pinned sibling checkout under
+  `$RUNNER_TEMP`, so the verifier stays at the digest pin while the compiler is
+  this job's `main`.) The standalone `verify-invariants` job was upgraded to the
   same shape: it installs nix and Rust, runs `make bridge`, and then runs the
   gate without staging a root `.so` — the gate, `scripts/cps-corpus` and
   `scripts/check-adapter-descriptors` resolve the bridge at the repo root when

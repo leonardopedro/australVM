@@ -250,9 +250,7 @@ impl ModuleManifest {
             Some(toml::Value::Integer(a)) => Some(*a),
             // A string or float must not read as "absent": that would silently
             // give the module the default budget it did not ask for.
-            Some(_) => {
-                return Err("[limits] arena_bytes must be an integer byte count".to_string())
-            }
+            Some(_) => return Err("[limits] arena_bytes must be an integer byte count".to_string()),
         };
         if let Some(a) = arena_bytes {
             if a <= 0 {
@@ -753,7 +751,7 @@ impl ModuleHost {
                             manifest.isolate_process,
                             None,
                         )
-                            .map(|(functions, arena_base)| (cps_data, functions, arena_base))
+                        .map(|(functions, arena_base)| (cps_data, functions, arena_base))
                     })
                     .map(|(cps_data, functions, arena_base)| {
                         let name = manifest.name.clone();
@@ -1243,17 +1241,15 @@ impl ModuleHost {
                     new_manifest.isolate_process,
                     None,
                 )
-                .map(|(functions, arena_base)| {
-                    ModuleHandle {
-                        manifest: new_manifest,
-                        runtime: IrRuntime::Jit {
-                            functions,
-                            cps_data: new_cps_data,
-                            arena_base,
-                        },
-                        call_count: 0,
-                        context: current_context.clone(),
-                    }
+                .map(|(functions, arena_base)| ModuleHandle {
+                    manifest: new_manifest,
+                    runtime: IrRuntime::Jit {
+                        functions,
+                        cps_data: new_cps_data,
+                        arena_base,
+                    },
+                    call_count: 0,
+                    context: current_context.clone(),
                 })
             }
         };

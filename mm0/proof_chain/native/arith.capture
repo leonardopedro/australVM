@@ -11,7 +11,7 @@ source = "examples/native-fragment/ArithFragment.aum"
 module = "ArithFragment"
 subject = "sub"
 cps_sha256 = "a35b02de9d4954b1bbd84232d4e4cae27318dbd418f71899644ced353d92316f"
-avce_sha256 = "57152966cb505c7a6b102416e6cd53b65078025c4e30f6548e79a8a404e3dbb9"
+avce_sha256 = "ded8efc4e5e792be3adeb2c730a63ef0d8c53273d4da361e852e6ee3fdf335c7"
 clif = ["inst ssub_overflow 2 2 i64,i64 -> i64,i8", "inst brif 1 0 i8 -> none", "inst call 2 1 i64,i64 -> i64", "inst jump 0 0 none -> none", "inst return 1 0 i64 -> none"]
 [[import]]
 name = "Austral.Pervasive::trappingMultiply"
@@ -21,9 +21,9 @@ name = "Austral.Pervasive::trappingSubtract"
 name = "au_alloc"
 [[function]]
 name = "sub"
-bytes = "554889e54883ec104c8924244989fc4c2be6410f90c04584c00f85080000004c89e0e91000000049b9000000000000000041ffd14c89e04c8b24244883c4104889ec5dc3"
+bytes = "554889e54883ec104c8924244989fc4c2be60f80080000004c89e0e91000000049b8000000000000000041ffd04c89e04c8b24244883c4104889ec5dc3"
 [[function.reloc]]
-offset = 41
+offset = 34
 addend = 0
 kind = "Abs8"
 symbol = "Austral.Pervasive::trappingSubtract"
@@ -53,61 +53,53 @@ bytes = "4c2be6"
 form = "sub r12, rsi"
 [[function.insn]]
 offset = 18
-bytes = "410f90c0"
-form = "seto r8b"
+bytes = "0f8008000000"
+form = "jo rel32 0x8"
 [[function.insn]]
-offset = 22
-bytes = "4584c0"
-form = "test r8b, r8b"
-[[function.insn]]
-offset = 25
-bytes = "0f8508000000"
-form = "jne rel32 0x8"
-[[function.insn]]
-offset = 31
+offset = 24
 bytes = "4c89e0"
 form = "mov rax, r12"
 [[function.insn]]
-offset = 34
+offset = 27
 bytes = "e910000000"
 form = "jmp rel32 0x10"
 [[function.insn]]
-offset = 39
-bytes = "49b90000000000000000"
-form = "movabs r9, imm64 @Austral.Pervasive::trappingSubtract"
+offset = 32
+bytes = "49b80000000000000000"
+form = "movabs r8, imm64 @Austral.Pervasive::trappingSubtract"
 [[function.insn]]
-offset = 49
-bytes = "41ffd1"
-form = "call r9"
+offset = 42
+bytes = "41ffd0"
+form = "call r8"
 [[function.insn]]
-offset = 52
+offset = 45
 bytes = "4c89e0"
 form = "mov rax, r12"
 [[function.insn]]
-offset = 55
+offset = 48
 bytes = "4c8b2424"
 form = "mov r12, [rsp]"
 [[function.insn]]
-offset = 59
+offset = 52
 bytes = "4883c410"
 form = "add rsp, 0x10"
 [[function.insn]]
-offset = 63
+offset = 56
 bytes = "4889ec"
 form = "mov rsp, rbp"
 [[function.insn]]
-offset = 66
+offset = 59
 bytes = "5d"
 form = "pop rbp"
 [[function.insn]]
-offset = 67
+offset = 60
 bytes = "c3"
 form = "ret"
 [[function]]
 name = "mul"
-bytes = "554889e54883ec104c8924244889f848f7ee4989c4410f90c04584c00f85080000004c89e0e91000000049b9000000000000000041ffd14c89e04c8b24244883c4104889ec5dc3"
+bytes = "554889e54883ec104c8924244889f848f7ee4989c40f80080000004c89e0e91000000049b8000000000000000041ffd04c89e04c8b24244883c4104889ec5dc3"
 [[function.reloc]]
-offset = 44
+offset = 37
 addend = 0
 kind = "Abs8"
 symbol = "Austral.Pervasive::trappingMultiply"
@@ -141,54 +133,46 @@ bytes = "4989c4"
 form = "mov r12, rax"
 [[function.insn]]
 offset = 21
-bytes = "410f90c0"
-form = "seto r8b"
+bytes = "0f8008000000"
+form = "jo rel32 0x8"
 [[function.insn]]
-offset = 25
-bytes = "4584c0"
-form = "test r8b, r8b"
-[[function.insn]]
-offset = 28
-bytes = "0f8508000000"
-form = "jne rel32 0x8"
-[[function.insn]]
-offset = 34
+offset = 27
 bytes = "4c89e0"
 form = "mov rax, r12"
 [[function.insn]]
-offset = 37
+offset = 30
 bytes = "e910000000"
 form = "jmp rel32 0x10"
 [[function.insn]]
-offset = 42
-bytes = "49b90000000000000000"
-form = "movabs r9, imm64 @Austral.Pervasive::trappingMultiply"
+offset = 35
+bytes = "49b80000000000000000"
+form = "movabs r8, imm64 @Austral.Pervasive::trappingMultiply"
 [[function.insn]]
-offset = 52
-bytes = "41ffd1"
-form = "call r9"
+offset = 45
+bytes = "41ffd0"
+form = "call r8"
 [[function.insn]]
-offset = 55
+offset = 48
 bytes = "4c89e0"
 form = "mov rax, r12"
 [[function.insn]]
-offset = 58
+offset = 51
 bytes = "4c8b2424"
 form = "mov r12, [rsp]"
 [[function.insn]]
-offset = 62
+offset = 55
 bytes = "4883c410"
 form = "add rsp, 0x10"
 [[function.insn]]
-offset = 66
+offset = 59
 bytes = "4889ec"
 form = "mov rsp, rbp"
 [[function.insn]]
-offset = 69
+offset = 62
 bytes = "5d"
 form = "pop rbp"
 [[function.insn]]
-offset = 70
+offset = 63
 bytes = "c3"
 form = "ret"
 [[function]]

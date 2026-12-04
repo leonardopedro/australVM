@@ -220,6 +220,16 @@ fn check_accepted(case: &Case, parsed: &Parsed) {
                 case.fail("action is Version but no `--version` precedes `--`".to_string());
             }
         }
+        Action::Doctor => {
+            // `doctor` is a subcommand only as the last token with no module
+            // named; anything else would mean the subcommand swallowed a path.
+            if !parsed.cli.modules.is_empty() {
+                case.fail("action is Doctor but a module was recorded".to_string());
+            }
+            if !case.args.last().map(|a| a == "doctor").unwrap_or(false) {
+                case.fail("action is Doctor but `doctor` is not the last token".to_string());
+            }
+        }
         Action::Run => {
             // A `--help`/`--version` before `--` always wins, so a Run with one
             // in option position would mean the parser accepted and ignored it.

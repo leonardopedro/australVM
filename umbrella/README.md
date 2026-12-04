@@ -57,6 +57,10 @@ cargo run --release -- \
 
 # Denied target-call path: exits 1; stderr names UK-4001
 cargo run --release -- modules/Demo.aum
+
+# Diagnose the pieces a run needs: front-end, bridge, adapter runtime, ABI
+# versions. Nothing is spawned; a missing required piece exits 1.
+cargo run --release -- doctor
 ```
 
 Key flags: `--project <json>` (strict deployment document, mutually exclusive
@@ -67,6 +71,11 @@ with `--manifest`), `--manifest <toml>`, `--entry <name>` (default `compute`),
 `--offline`, `--liquid-required`, `--cache-dir <dir>`, `--emit-trust-record <json>`,
 `--descriptor-document <file>` (`--emit-wrappers <dir>` | `--build-wrappers <dir> --provider <lib>`),
 `--expect <i64>`, `--json`.
+
+`umbrella doctor` is a subcommand, accepted only as the last argument (so
+`doctor.aum`, `./doctor` and `mods/doctor` remain module paths); `--austral`,
+`AUSTRAL_BIN` and `--json` apply to it. It reports the installed ABI/schema
+versions, not just paths, and never runs the front-end, cargo or target code.
 
 ## Known remaining limits (see `../PLAN_umbrella_production.md` §3 & §6)
 

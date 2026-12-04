@@ -420,7 +420,7 @@ let rec combine (env: env) (cmi: concrete_module_interface) (cmb: concrete_modul
   with_frame "Module combining pass: combining .aui and .aum files"
     (fun _ ->
       let (ConcreteModuleInterface (mn, interface_docstring, interface_imports, decls)) = cmi
-      and (ConcreteModuleBody (mn', kind, body_docstring, body_imports, defs)) = cmb
+      and (ConcreteModuleBody (mn', kind, body_docstring, body_imports, defs, _)) = cmb
       in
       ps ("Module name", (mod_name_string mn));
       if mn <> mn' then
@@ -542,7 +542,7 @@ let as_public (def: combined_definition): combined_definition =
 let body_as_combined (env: env) (body: concrete_module_body): combined_module =
   with_frame "Module combining pass: module body without interface"
     (fun _ ->
-      let (ConcreteModuleBody (mn, kind, body_docstring, body_imports, defs)) = body in
+      let (ConcreteModuleBody (mn, kind, body_docstring, body_imports, defs, _)) = body in
       ps ("Module name", (mod_name_string mn));
       (* We fake an empty module interface. *)
       let cmi: concrete_module_interface = ConcreteModuleInterface (mn, Docstring "", [], []) in

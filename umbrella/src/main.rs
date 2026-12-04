@@ -618,6 +618,46 @@ fn main() {
             println!("umbrella {}", env!("CARGO_PKG_VERSION"));
             return;
         }
+        cli::Action::Doctor => {
+            // U25: stat the pieces a run resolves and report them. Nothing is
+            // spawned — not the front-end, not cargo, not target code — so the
+            // answer is available on exactly the machine whose toolchain is in
+            // doubt. Required pieces decide the exit status.
+            let cli = with_defaults(parsed.cli);
+            let austral = cli.austral.clone().expect("default front-end path");
+            let report = umbrella::doctor::diagnose(
+                &austral,
+                umbrella::adapters::adapter_rt_rlib(),
+            );
+            event(serde_json::json!({
+                "event": "doctor",
+                "ok": report.ok(),
+                "checks": report
+                    .checks
+                    .iter()
+                    .map(|check| serde_json::json!({
+                        "name": check.name,
+                        "required": check.required,
+                        "ok": check.ok,
+                        "detail": check.detail,
+                    }))
+                    .collect::<Vec<_>>(),
+            }));
+            for check in &report.checks {
+                let verdict = if check.ok {
+                    "ok     "
+                } else if check.required {
+                    "MISSING"
+                } else {
+                    "missing"
+                };
+                eprintln!("{verdict} {:<15} {}", check.name, check.detail);
+            }
+            if !report.ok() {
+                std::process::exit(1);
+            }
+            return;
+        }
         cli::Action::Run => {}
     }
     let cli = with_defaults(parsed.cli);

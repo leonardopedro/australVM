@@ -1873,7 +1873,11 @@ dispatch API answers 401), and the next scheduled slot is Monday 2026-12-07 04:0
 UTC.
 
 ### U25 — Lock artifact identity and package a relocatable toolchain
-**Status:** `pending`. **Depends:** U05/U06b/U07/U08/U10/U10b/U18.
+**Status:** `implemented with gaps` (started 2026-12-04: item 1's lockfile
+identity half and item 2's `umbrella doctor` diagnosis are in;
+version/sha256/`DT_NEEDED` binding, open-fd pinning, *detected* version
+mismatch, relocatable packaging, and item 3's tampering/prefix tests remain).
+**Depends:** U05/U06b/U07/U08/U10/U10b/U18.
 **Findings:** UR13/UR15/UR22. **Cases:** PKG01–PKG03/PKG07, AUT05.
 **Files:** **new** `umbrella doctor` command, bundle/install layout,
 `safestos/pkg/` (`PLAN_avm_pkg.md`) & `D24` claim manifest integration.
@@ -1887,6 +1891,26 @@ UTC.
    bundle manifests with `PLAN_avm_pkg.md` (`.avm` cells) and `PLAN_distributed_security.md` D24.
 3. Test offline locked rebuilds, moved install prefix, `RUSTFLAGS`/`LD_PRELOAD`
    tampering, and mismatched bridge/`avm-adapter-rt` handshake refusals.
+
+**Landed (2026-12-04, item 1's lockfile half):** the bridge's 0.131 → 0.138
+bump (`7d3e98d81`) regenerated only the bridge's own lock, so
+`umbrella/Cargo.lock` and `fuzz/Cargo.lock` no longer resolved against it and
+every harness suite (`--locked --offline`) refused to run. Both locks are
+regenerated, and `scripts/check-lockfiles` (with a three-verdict `--selftest`)
+is wired into `scripts/verify-invariants` so the same drift fails the gate; see
+[`docs/umbrella/EXECUTION.md`](docs/umbrella/EXECUTION.md#lockfile-drift-after-the-cranelift-0138-bump-2026-12-04).
+This is item 1's lock identity, not the packaging work below.
+
+**Landed (2026-12-04, item 2's diagnosis half):** `umbrella doctor`
+(`umbrella/src/doctor.rs`, `Action::Doctor`, the `main.rs` branch) stats the
+front-end, its bridge library and the `avm-adapter-rt` rlib, and reports the
+compiled `ADAPTER_ABI_VERSION`/`BUFFER_ABI_VERSION` without spawning the
+front-end, cargo or target code; a missing required piece exits 1, a missing
+adapter runtime is a warning. `doctor` is a subcommand only as the last token,
+so a `doctor.aum` path stays a path. The lib test count moved 162 → 168
+(`ASAN_UMBRELLA_LIB`'s pin and this record together). Version **mismatch** is
+not detected yet: neither artifact carries a version symbol to compare against.
+See [`docs/umbrella/EXECUTION.md`](docs/umbrella/EXECUTION.md#u25--umbrella-doctor-2026-12-04).
 
 **Accept:** Installed demo runs outside the source checkout; wrong versions or
 tampered transitive dependencies fail handshake before execution.
@@ -2101,7 +2125,8 @@ seams as of **2026-11-27**. Allowed statuses: `pending`; `reproducing`;
 | Shared seams: Distributed (`D08`/`D09`/`D17`/`D18`) & GPU (`G14`) | — | verified within stated scope (`D24` pending) | `umbrella/modules/{distributed_io,DistributedRequest.aum,GpuService.aum}`, `umbrella/tests/distributed_{request,tls}.rs` | `distributed_request` (1); `distributed_tls` (2); `G14` via `gpu.yml`; `D18` via `check-verification-profile` | Per-instance identity, pinned build/load, mTLS linear remote handles, `--liquid-required`, GPU service | `D24` claim/artifact manifest integrates in U25 |
 | U23 supervised workers | RUN01–RUN03/RUN06, API06 | implemented with gaps | `umbrella/src/worker.rs`, `umbrella/src/bin/umbrella_worker.rs`, `umbrella/tests/{worker_ipc,supervised}.rs` | `python3 scripts/test-umbrella --lane build --json` → 30/30 cases (2026-11-29; `SUITE_CAPSTD` re-run alone: 447 s) | One native generation per process; faults, deadlines, group kill, effects and capability verbs measured through the worker | Callback deadlock unreachable (no callback ABI); multi-module bundles refused; `revoke_all` has no module verb |
 | U24 fuzz, sanitize and mutation controls | HAR04, CPS05 | passed within stated profile | `umbrella/tests/fuzz_{frames,project,cli,cargo,descriptors}.rs`, `safestos/cranelift/tests/cps_fuzz.rs`, `safestos/adapter-rt/tests/fuzz_{status,handle_words}.rs`, `scripts/umbrella-mutation-controls`, `scripts/test-umbrella` (`robustness`/`mutation`/`nightly` lanes), `fuzz/fuzz_targets/{cargo_stream,descriptor,frames,project_json,cli,capabilities,net_policy,cache_key,preflight,trust_record}.rs` | `python3 scripts/test-umbrella --lane robustness --json` → 8/8 cases (2026-11-30); `--lane mutation --json` → 10/10 (1 160 624.8 ms); `--lane nightly --json` → 5/5 (181 208.2 ms); `--lane build --json` → 30/30, 0 fail, 0 gap, 3 426 921.4 ms (2026-12-01, identity `8dc6dfa9f18f`; an earlier attempt hit a full disk and a later one the lock entry `ef816085` deleted, both rerun green after restoring `unfer_protocol` in the bridge lock); `cargo +nightly fuzz run {cargo_stream,descriptor,frames} --fuzz-dir fuzz` → 200 986 / 223 068 / 231 396 execs, 0 crashes; 180 s runs (2026-12-01) → `descriptor` 1 169 929, `frames` 1 377 318 and `cli` 824 397 execs clean, `project_json` and `cargo_stream` crashed on real findings (fixed: TOML escaping in `auth_engine`; the cargo target's assertion decoded from the stream), then 120 s reruns of both → 565 946 / 713 897 execs, 0 crashes; minimized seed corpora 4 592 files (the `capabilities` and `net_policy` targets added 180 s / 1 310 651 and 1 320 218 exec runs, exit 0, minimized to a fixed point of 1 015 files; `net_policy`'s two runner failures found two parser defects (empty bracketed host, untrimmed host) and its corpus is now 1 505 files); `cargo +nightly miri test` adapter-rt 39 + `fuzz_frames` 3; ASan adapter-rt 39, umbrella lib 158, `worker_ipc` 19, no report | Fixed-seed corpora over IPC frames, CPS IR, project JSON, CLI, Cargo stream, descriptor text, status words and handle words; 10/10 mutation controls verify their detector and restore the tree; Miri/ASan are pinned lane cases with a runtime-announcement control | The fixed-seed corpora are not coverage-guided (a failure prints seed/shape/input); the coverage-guided `fuzz/` targets are bounded smoke runs with minimized committed corpora and saved crash inputs, and the weekly CI workflow's first runner run (push `46456682893`) passed `nightly-lane` but failed `fuzz` because the committed loop omitted `--fuzz-dir fuzz` (`Error: could not find a cargo project`), a fix that is in the working tree but uncommitted; a dispatch was not possible here (no `gh`/token); `std` uninstrumented, Cranelift/JIT and `supervised` outside Miri/ASan; nightly is not provisioned by the harness (explained gap) |
-| U25–U32 (excl. U32a/U32b) | PKG01–07, API08, ORC01–06 | pending | — | — | — | Remaining production & optional extension work |
+| U25 lockfile identity (item 1, first half) | PKG01–03/PKG07, AUT05 | implemented with gaps | `umbrella/Cargo.lock`, `fuzz/Cargo.lock` regenerated to cranelift 0.138; `scripts/check-lockfiles`; `umbrella/src/doctor.rs`, `Action::Doctor` | `bash scripts/check-lockfiles` (2 pass, exit 0); `--selftest` (3/3); gate `[pass] U25: …`; `cargo test --locked --offline --lib doctor::` (5 passed) and the CLI test (1); `cargo test --no-default-features --lib -- --list` (168 tests) | A lock that no longer satisfies its manifest is refused; a missing front-end/bridge fails `doctor`, a missing adapter runtime warns | Version/ABI/sha256/`DT_NEEDED` binding, detected version mismatch, open-fd pinning, packaging and item 3's tests are still pending |
+| U25 remaining + U26–U32 (excl. U32a/U32b) | PKG04–07, API08, ORC01–06 | pending | — | — | — | Remaining production & optional extension work |
 
 Copyable assignment prompt for the next execution turn:
 

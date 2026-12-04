@@ -21,7 +21,9 @@ use austral_cranelift_bridge::cps;
 static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn serial() -> std::sync::MutexGuard<'static, ()> {
-    SERIAL.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    SERIAL
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 /// The arena is the module's heap: `au_alloc`/`au_calloc` hand out addresses
@@ -39,7 +41,7 @@ fn the_arena_is_the_module_heap() {
     );
 
     let before = cps::arena_used().expect("installed");
-    let ptr = unsafe { austral_cranelift_bridge::au_alloc(32) };
+    let ptr = austral_cranelift_bridge::au_alloc(32);
     assert!(!ptr.is_null());
     assert!(
         cps::arena_owns(ptr as u64),
@@ -52,7 +54,7 @@ fn the_arena_is_the_module_heap() {
     );
 
     // `au_calloc` keeps its zeroing contract on arena memory.
-    let zeroed = unsafe { austral_cranelift_bridge::au_calloc(8, 4) };
+    let zeroed = austral_cranelift_bridge::au_calloc(8, 4);
     assert!(!zeroed.is_null());
     assert!(cps::arena_owns(zeroed as u64));
     let bytes = unsafe { std::slice::from_raw_parts(zeroed, 32) };
@@ -62,10 +64,8 @@ fn the_arena_is_the_module_heap() {
     );
 
     // Freeing arena memory is a no-op, not a crash or a system free.
-    unsafe {
-        austral_cranelift_bridge::au_free(ptr);
-        austral_cranelift_bridge::au_free(zeroed);
-    }
+    austral_cranelift_bridge::au_free(ptr);
+    austral_cranelift_bridge::au_free(zeroed);
     assert!(cps::arena_owns(ptr as u64));
 }
 
@@ -78,18 +78,28 @@ fn each_module_gets_its_own_region() {
     let _guard = serial();
     let a = cps::install_arena(64 * 1024).expect("first module arena");
     let b = cps::install_arena(128 * 1024).expect("second module arena");
-    assert_ne!(a, b, "a second module gets its own region, not the first one");
-    assert_eq!(cps::arena_size(), Some(128 * 1024), "the newer install is active");
+    assert_ne!(
+        a, b,
+        "a second module gets its own region, not the first one"
+    );
+    assert_eq!(
+        cps::arena_size(),
+        Some(128 * 1024),
+        "the newer install is active"
+    );
 
-    assert!(cps::set_active_arena(a), "the first region is still installed");
-    let from_a = unsafe { austral_cranelift_bridge::au_alloc(16) } as u64;
+    assert!(
+        cps::set_active_arena(a),
+        "the first region is still installed"
+    );
+    let from_a = austral_cranelift_bridge::au_alloc(16) as u64;
     assert!(
         cps::arena_contains(a, from_a) && !cps::arena_contains(b, from_a),
         "an allocation for module a lands in a, not in b"
     );
 
     assert!(cps::set_active_arena(b));
-    let from_b = unsafe { austral_cranelift_bridge::au_alloc(16) } as u64;
+    let from_b = austral_cranelift_bridge::au_alloc(16) as u64;
     assert!(
         cps::arena_contains(b, from_b) && !cps::arena_contains(a, from_b),
         "an allocation for module b lands in b, not in a"
@@ -98,7 +108,10 @@ fn each_module_gets_its_own_region() {
     // A base nothing was installed at is refused, never silently adopted.
     assert!(!cps::set_active_arena(0xdead_0000));
     assert!(!cps::set_active_arena(0));
-    assert!(cps::arena_contains(b, from_b), "a refused switch changes nothing");
+    assert!(
+        cps::arena_contains(b, from_b),
+        "a refused switch changes nothing"
+    );
 }
 
 /// L7: the region's own bounds are unreadable. The mapping is
@@ -125,7 +138,11 @@ fn the_arena_is_flanked_by_prot_none_guards() {
             })
             .unwrap_or_else(|| panic!("no mapping covers {addr:#x}"))
     };
-    assert_eq!(perms(before), "---p", "the page before the arena is a guard");
+    assert_eq!(
+        perms(before),
+        "---p",
+        "the page before the arena is a guard"
+    );
     assert_eq!(perms(after), "---p", "the page after the arena is a guard");
     assert_eq!(perms(base), "rw-p", "the arena itself is writable");
 
@@ -223,6 +240,6 @@ fn arena_exhaustion_is_a_visible_refusal() {
 fn arena_exhausts_child() {
     cps::install_arena(4096).expect("reserve");
     // Larger than the whole arena.
-    let ptr = unsafe { austral_cranelift_bridge::au_alloc(1 << 20) };
+    let ptr = austral_cranelift_bridge::au_alloc(1 << 20);
     panic!("au_alloc returned {ptr:?} past the end of a 4096-byte arena");
 }
