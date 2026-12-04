@@ -2995,10 +2995,19 @@ a saved failure response → `red: run 7 (failure, cafebabe0000, …) did not
 succeed`, exit **1**. Kept out of `scripts/verify-invariants` because that gate
 makes no network requests (see the CI-surface notes above).
 `.github/workflows/umbrella-schedule-check.yml` is where it is enforced: a
-job of under two minutes (9 s and 71 s measured) on every push and a daily
+job of under two minutes (9 s, 10 s and 71 s measured) on every push, a daily
 08:00 UTC cron (four hours after the lane's 04:00, so it is not racing the
 run it checks; that cron is on the busiest minute too, so it can itself be
-delayed by minutes, which no verdict depends on), running it with
+delayed by minutes, which no verdict depends on), and a `workflow_run` trigger
+on `Umbrella weekly deep checks`'s `completed` type, so a red scheduled run
+is flagged minutes after it ends rather than at the next push or 08:00. That
+event fires for every lane run, so the job's `if:` (`github.event_name !=
+'workflow_run' || github.event.workflow_run.event == 'schedule'`) skips the
+lane's push and pull-request completions instead of re-checking; the name is
+matched exactly against the workflow's own `name` (`Umbrella weekly deep
+checks`, active). That trigger has not fired yet — the next lane run will
+exercise the skip branch, and the next scheduled completion the flag branch —
+so it is wired and parsed, not run. The job runs with
 `--pending-ok` so a queued or running run is a wait (exit 3 → 0) rather than a
 failure, and the job's `actions: read` token for the runs and commits
 endpoints. An empty schedule is `not due yet` (exit 0) until the workflow's own

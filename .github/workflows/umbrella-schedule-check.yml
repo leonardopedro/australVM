@@ -3,8 +3,8 @@
 # asks the runs API the question that tells it apart (`?event=schedule`), and
 # this workflow is what makes the answer fail a job:
 #
-#   * exit 1 when no scheduled run has fired and the lane's own file is at
-#     least `--since-days` old, or when the newest one is not `success`;
+#   * exit 1 when none has fired since the workflow was due (its `created_at`
+#     plus `--since-days`), or when the newest one is not `success`;
 #   * exit 3 while it is queued or running, which `--pending-ok` reads as a
 #     wait rather than a failure (a run right after the 04:00 Monday start);
 #   * exit 2 when the API cannot be asked, so a refused request is a gap in
@@ -13,13 +13,22 @@
 # The daily 08:00 UTC cron is four hours after the lane's Monday 04:00, so the
 # check is not racing the run it checks. Pushes run it too: a red scheduled
 # run is then flagged by the next push instead of up to a day later. The job is
-# under two minutes (checkout and one API request; measured 9 s and 71 s), so
-# unlike the weekly lane it does not need docs-only `paths` exclusions.
+# under two minutes (checkout and one API request; measured 9 s, 10 s and 71 s),
+# so unlike the weekly lane it does not need docs-only `paths` exclusions.
+#
+# `workflow_run` is the third trigger: it runs the check as soon as a lane run
+# *completes*, so a red scheduled run is flagged minutes after it ends rather
+# than at the next push or 08:00. That event fires for every lane run, and only
+# a scheduled run's completion is the flag's trigger, so the job skips the
+# lane's push and pull-request completions instead of re-checking.
 name: Umbrella schedule check
 
 on:
   schedule:
     - cron: "0 8 * * *" # daily 08:00 UTC, four hours after the lane
+  workflow_run:
+    workflows: ["Umbrella weekly deep checks"]
+    types: [completed]
   workflow_dispatch:
   push:
 
@@ -30,6 +39,11 @@ permissions:
 jobs:
   schedule-check:
     name: scheduled umbrella run fired and passed
+    # Short-circuit: only a `workflow_run` event reaches the second operand,
+    # where `github.event.workflow_run.event` exists.
+    if: >-
+      github.event_name != 'workflow_run' ||
+      github.event.workflow_run.event == 'schedule'
     runs-on: ubuntu-latest
     timeout-minutes: 5
 
