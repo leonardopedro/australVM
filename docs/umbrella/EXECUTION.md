@@ -3211,7 +3211,16 @@ graph compiled and tested with them, and one harness suite through the
 harness's own argv. The first CI `make test` on the fix (run `47349728170`)
 was killed by the runner running out of disk at 15:27:58Z (the only annotation
 is the agent's `No space left on device`), so it is not a verdict on this
-tree; `f615ce5fa` adds a disk-reclaim step before the nix/cargo work. The push touches `fuzz/**` and
+tree; `f615ce5fa` adds a disk-reclaim step before the nix/cargo work. That
+lock push also ran the umbrella weekly lane (`47349728090`, head `21d105ec2`),
+which is **red**: `run the nightly lane` failed after 4m13s (the job's only
+annotation is exit code 1, and the step log needs admin rights). The same lane
+passes **5/5** locally on the current tree (`identity 6b969129ca60`: Miri
+adapter-rt 39, Miri `fuzz_frames` 3, ASan adapter-rt 39, ASan umbrella lib
+162, ASan `worker_ipc` 19), so this is not the lock: the workflow installs the
+day's latest nightly while this host has 2026-11-27. Which case the runner
+failed is not readable from here, so the lane's next run is the one that names
+it. The push touches `fuzz/**` and
 `umbrella/Cargo.lock`, so it ran the fuzz workflow (run `47349728030`, green,
 17m17s) and Build and Test on `master`. Because the cache key hashes both
 lockfiles, that run was a **miss** (restore 0 s) that saved the new key (5 s);
