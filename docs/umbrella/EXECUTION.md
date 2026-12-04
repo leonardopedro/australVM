@@ -2897,12 +2897,35 @@ for a runner, and that run is the weekly evidence.
 
 Costs deliberately left: `nightly-lane` and `fuzz` each install nightly
 (~15 s), `cargo-fuzz` compiles from source once per run, and the two jobs
-share one path set, so a `fuzz/**`-only change still runs the 5m16s
-`nightly-lane` and a `scripts/test-umbrella` change still runs the ~15m
+share one path set, so a `fuzz/**`-only change still runs the `nightly-lane`
+(2m56s last, 5m16s first) and a `scripts/test-umbrella` change still runs the ~15m
 `fuzz` job (separating those needs a changed-files action or two
 workflows). Their `timeout-minutes` (90 and 60 against 5m16 and 14m45
 measured) are failure bounds, so lowering them would cap a hang, not the
-typical cost. The push that landed the trigger change (`969d7bf2`) ran the
+typical cost.
+
+The cache option is measured and rejected for the compiled targets:
+`fuzz/target` is **14 GB** here (**9.5 GB** of it the release directory),
+against GitHub's default **10 GB** per-repository cache limit (raising it is
+billed since 2025-11-20), so that cache would evict other entries or bill
+for storage, and the 4m45s first-window compile is what it would save. The
+nightly toolchain (**585 MB**) and `cargo-fuzz`'s **2.5 MB** binary are small
+enough to cache, but together they save about a minute of the 15m39s job and
+`actions/cache` would be a new action. The sibling checkouts are
+load-bearing rather than redundant: the fuzz graph enables no feature that
+uses `arctic`, yet a probe on a synthetic crate shows `cargo metadata` fails
+on an absent optional path dependency (`no matching package named 'gone'
+found`), because Cargo resolves the manifest before any feature selects it —
+so `../dynamic-arctic` is still required and the comment in the job is right.
+The remaining >10% lever is the path split: a `fuzz/**`-only change still
+runs the 2m56s `nightly-lane` and a `scripts/test-umbrella` change still
+runs the 15m39s `fuzz` job, so two workflows would save one of those per
+change — but that moves the weekly evidence out of `umbrella-weekly.yml`, and
+`scripts/check-umbrella-schedule` would then have to ask about two
+workflows, which is a decision rather than a cleanup (and every edit to the
+lane costs a lane run to verify: the trigger change above was one).
+
+The push that landed the trigger change (`969d7bf2`) ran the
 lane once, on `master` (run `47244462538`, 01:33:22Z→01:49:04Z, **15m42s**):
 `coverage-guided fuzz targets` 01:33:24Z→01:49:03Z (**15m39s**, 18 steps)
 and `Miri and AddressSanitizer lane` 01:33:24Z→01:36:20Z (**2m56s**, 8
