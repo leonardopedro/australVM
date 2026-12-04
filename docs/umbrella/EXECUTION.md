@@ -2882,14 +2882,29 @@ reachable only from a longer local run.
 
 The workflow has 30 runs so far and **all of them are `push` runs, including
 the parse failure above; no `schedule` event has fired yet** (`?event=schedule`
-→ `total_count` 0, re-checked 2026-12-03 15:15 UTC). The Monday 2026-12-07
-04:00 UTC scheduled run the request asked about **cannot exist yet**: today is
-2026-12-03, so no scheduled run can be observed or recorded until Monday.
-The earliest run it could have had is 2026-11-30T15:59:43Z (the workflow
-landed that day, after Monday's 04:00 UTC), and the first possible scheduled
-one is 2026-12-07 04:00 UTC. Checked on 2026-12-03 09:22 UTC, when the newest
-run was `47063864209` (08:08:25Z): still no scheduled run, so there is no
-result to record yet. That next run cannot be observed before it
+→ `total_count` 0, re-checked 2026-12-04 01:10 UTC). The Monday 2026-12-07
+04:00 UTC scheduled run **cannot exist yet**: today is 2026-12-04, so no
+scheduled run can be observed or recorded until Monday. The trigger is verified
+against GitHub's own syntax: `"0 4 * * 1"` is minute 0, hour 4, any day of
+month, any month, day-of-week 1, and GitHub's example (`1-5` is Monday through
+Friday) fixes 1 as Monday. None of the four workflows has a `timezone:` key,
+and the `schedule` event defaults to UTC, so "Mondays 04:00 UTC" is what GitHub
+runs (`pkg-chain` 07:00, `w9-isa-model` 06:00 and the daily check 08:00 are UTC
+the same way). GitHub reads the trigger only from the file on the **default
+branch** and runs scheduled workflows only there, so the file's
+2026-11-30T14:46:03Z landing (`cd9ab76f`, a Monday whose 04:00 UTC had already
+passed) makes the first possible scheduled run 2026-12-07 04:00 UTC; the
+workflow's first run ever was a `push` run, `46456682893`, 2026-11-30T15:59:43Z.
+Checked on 2026-12-03 09:22 UTC, when the newest run was `47063864209`
+(08:08:25Z): still no scheduled run, so there is no result to record yet.
+Three documented failures are not about the cron expression and belong to the
+same reading: GitHub delays scheduled runs under load — the start of every hour
+is the busiest minute, which is the minute all four crons pick — and may drop
+queued jobs; a public repository's schedule is auto-disabled after 60 days with
+no repository activity, and a commit that changes the cron reactivates it. So a
+`missing` verdict can mean a dropped or disabled run, not a wrong cron; the
+check flags that the run did not happen, and `--since-days` 8 is the 7-day
+period plus a day, so a dropped run is caught after about a week. That next run cannot be observed before it
 happens: `workflow_dispatch` needs a token this environment does not have
 (HTTP 401), so these same-workflow push runs on the pushed head are the evidence
 that it runs green, not the scheduled run itself.
@@ -2901,15 +2916,19 @@ fired (*missing*) or when the newest one's conclusion is not `success` (*red* �
 queued or in progress, **2** when the request cannot be made (refused, rate
 limited, not a runs list), and **0** only on a completed `success`. A token is
 not needed (60 unauthenticated requests an hour); `--json` replays a saved list
-response and `--selftest` exercises all nine verdicts offline (`9/9`, exit 0).
-Measured 2026-12-04 00:02 UTC: live → `missing: no scheduled run has ever
-fired ... total_count 0`, exit **1**, which is the intended verdict until
-Monday; a saved failure response → `red: run 7 (failure, cafebabe0000, …) did not
-succeed`, exit **1**. Kept out of `scripts/verify-invariants` because that gate
+response and `--selftest` exercises all eleven verdicts offline (`11/11`, exit
+0), including the due rule. Measured 2026-12-04 00:02 UTC, **before the due
+rule**: live → `missing: no scheduled run has ever fired ... total_count 0`,
+exit **1**; after the rule (00:15 UTC) → `not due yet: the workflow was edited
+too recently for a run`, exit **0**, which is the verdict until the lane's file
+is eight days old; a saved failure response → `red: run 7 (failure,
+cafebabe0000, …) did not succeed`, exit **1**. Kept out of `scripts/verify-invariants` because that gate
 makes no network requests (see the CI-surface notes above).
 `.github/workflows/umbrella-schedule-check.yml` is where it is enforced: a
-~30 s job on every push and a daily 08:00 UTC cron (four hours after the
-lane's 04:00, so it is not racing the run it checks), running it with
+job of under two minutes (9 s and 71 s measured) on every push and a daily
+08:00 UTC cron (four hours after the lane's 04:00, so it is not racing the
+run it checks; that cron is on the busiest minute too, so it can itself be
+delayed by minutes, which no verdict depends on), running it with
 `--pending-ok` so a queued or running run is a wait (exit 3 → 0) rather than a
 failure, and the job's `actions: read` token for the runs and commits
 endpoints. An empty schedule is `not due yet` (exit 0) until the lane's own file
