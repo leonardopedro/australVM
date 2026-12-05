@@ -62,6 +62,11 @@ entries=(
     "examples/identity:Example.Identity"
     "examples/kernel:TestKernel:UnferKernel.aui,UnferKernel.aum TestKernel.aum"
     "examples/memory-ops:Example.MemoryOps"
+    # L9's module-side ring binding: `Ring` carries the host's control page as a
+    # linear value, and `RingDemo` is the module that receives it. Two modules in
+    # one entry, so the corpus measures the accessor calls and the comparison
+    # the linearity-checked demo makes, not just the record's construction.
+    "examples/lfi-ring:Example.RingDemo:Ring.aui,Ring.aum RingDemo.aum"
     # W9.2 coverage entries: these three are in the corpus for the opcodes only
     # *they* emit, not for what they compute. `control-flow` is the deliberate
     # one (`while`, `cmp_gt`/`cmp_lte`/`cmp_gte`/`cmp_neq`, `or`, `not`, and the

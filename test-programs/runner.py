@@ -388,6 +388,11 @@ DEFAULT_SUITES: tuple[str, ...] = (
     # constructor has two recursive slots — one index hypothesis per slot,
     # an index of `1 + (left + right)`, and a measure that must read both.
     "033-liquid-tree-law",
+    # 034-lfi-ring: L9's module-side binding, whose `Ring` is a linear value
+    # over the host's ring control page. The accepted fixture attaches and
+    # detaches once; the two refusals are the use-after-consume and the leak
+    # the linearity checker has to catch rather than leave to the host.
+    "034-lfi-ring",
 )
 
 
@@ -747,6 +752,22 @@ def trim_lines(text):
     )
 
 
+def strip_run_varying(text: str) -> str:
+    """Drop diagnostic lines that cannot be pinned, from compiler stderr.
+
+    The hardware build gate prints one `HW GATE: <module> admitted …` line per
+    admitted module, and that line names the run's own scratch path
+    (`LRAT /tmp/austral-hw-certs-<pid>/…`). A fixture cannot carry it — the path
+    belongs to one process — so comparing stderr verbatim would make every
+    refusal fixture that reaches the emit lane red for a reason that says
+    nothing about the refusal. Expected fixtures therefore hold the error alone
+    and this strips the gate's own chatter before the comparison.
+    """
+    return "\n".join(
+        line for line in text.split("\n") if not line.startswith("HW GATE: ")
+    )
+
+
 def _run_failure_test(test: TestFailure, replace_stderr: bool) -> TestResult:
     suite_name: str = test.suite_name
     test_name: str = test.name
@@ -771,11 +792,11 @@ def _run_failure_test(test: TestFailure, replace_stderr: bool) -> TestResult:
     # Compilation failed. Does the actual stderr match expected?
     if replace_stderr:
         # If replace_stderr is true, just take the actual stderr and overwrite the expected stderr.
-        stderr: str = trim_lines(result.stderr.decode("utf-8"))
+        stderr: str = trim_lines(strip_run_varying(result.stderr.decode("utf-8")))
         with open(test.directory + "/austral-stderr.txt", "w") as stream:
             stream.write(stderr)
     else:
-        stderr: str = trim_lines(result.stderr.decode("utf-8"))
+        stderr: str = trim_lines(strip_run_varying(result.stderr.decode("utf-8")))
         if stderr != trim_lines(test.expected_compiler_error):
             return TestFail(
                 test=test,

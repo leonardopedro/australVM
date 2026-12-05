@@ -28,9 +28,11 @@ reconciled with [`PLAN_umbrella_production.md`](PLAN_umbrella_production.md) and
     (`isolation::call_exec`, fd 3 CPS, fd 4 fixed-base sealed memfd arena, fd 5
     result pipe, `LFI-7001`..`LFI-7004`), and `../termux-app` worker hardening
     (W^X, `PR_SET_SPECULATION_CTRL`, affinity, watchdog).
-  - **L9:** host-granted tier (`[limits] ipc`, `LFI-7102`) and pointer-free `LFIM`
+  - **L9:** host-granted tier (`[limits] ipc`, `LFI-7102`), pointer-free `LFIM`
     transport (`safestos/cranelift/src/ipc.rs`: `PortTable`, `RingLayout`,
-    `MAX_DEPTH=32`, `MAX_NODES=4096`).
+    `MAX_DEPTH=32`, `MAX_NODES=4096`), the module-side linear binding
+    (`examples/lfi-ring/Ring.aui`/`.aum` + `RingDemo.aum`), and the tier's
+    negative control (`scripts/w3-drift-controls lfi-tier-refusal`).
 - **Next executable stages:**
   - **L4 (elevated priority):** `lfi-verify` / `scripts/lfi-object-check` load-time
     verification (the WASM-validation equivalent for externally compiled
@@ -40,9 +42,6 @@ reconciled with [`PLAN_umbrella_production.md`](PLAN_umbrella_production.md) and
     and staging `cps_worker` beside the root `austral` binary (`worker_path`
     already probes `safestos/cranelift/target/release/`).
   - **L8:** end-to-end acceptance script covering (a)–(e) transcripts.
-  - **L9:** Austral-side linear ring bindings (`Address[Nat8]` + role in
-    `*.aui`/`*.aum`). The tier's negative control now exists
-    (`scripts/w3-drift-controls lfi-tier-refusal`).
   - **L10–L11:** Android UI / scaling measurements on device.
 **Repositories in scope:** `australVM` (this tree), `../unfer` (probability
 kernel + grants), `../termux-app` (Android host shell).
@@ -684,10 +683,26 @@ every index before it is used (`LFI-7101`), refuses a slot whose declared
 length exceeds the slot (`LFI-7103`), and refuses a page from an earlier run
 (`LFI-7106`). `ipc::copies()` is the counter gate 1 reads: ring traffic does
 not move it, a port send and receive move it twice. This is the transport the
-plan's gates were written for; the remaining L9 work is the Austral-side
-binding (`*.aui`/`*.aum`) that hands a module the control page's
-`Address[Nat8]` as a linear value, so a duplicate or use-after-close is a type
-error rather than a host check.
+plan's gates were written for.
+
+Done (module side, in this tree): `examples/lfi-ring/Ring.aui` + `Ring.aum` are
+the binding that hands a module the control page as a **linear** value. `Ring`
+is a record in the `Linear` universe holding the page's `Address[Nat8]` and the
+layout the host installed (`slots`, `slotBytes`, `generation`), so a push or a
+pop does not have to trust the page to describe itself; `attachRing` is the one
+constructor and `detachRing` the one consumer, which makes both failure modes a
+compile error rather than a host check. `ringValid` restates the host's two
+bounds (`RingLayout::validate`: at least one slot, a slot larger than its 4-byte
+length header) so a module can refuse a binding it was handed wrongly.
+`examples/lfi-ring/RingDemo.aum` is the receiving module, compiled and run
+measured 2026-12-04 (`./austral compile … --entrypoint=Example.RingDemo:main`
+exit 0, the binary exit 0). Both directions of the linear rule are measured on
+this tree: moving the `detachRing` call after the layout checks and adding a
+second `detachRing(ring)` is refused with `The variable `ring` has already been
+consumed.`, and an early `return ExitFailure()` above `detachRing` is refused
+with `The variable `ring` is not consumed by the time of the return statement.`
+(The generic linearity rules those refusals rest on are suite `006-linearity`'s;
+this module adds the case where the capability is the host's page.)
 
 Acceptance gates for L9 (each is a test in the tree, and both halves are pinned
 by `scripts/verify-invariants` as `LFI: the L9 transport is pointer-free and
@@ -897,8 +912,10 @@ nix-shell -p python3 --run "bash scripts/verify-invariants"
    grant.** The transport's five gates are `tests/ipc.rs` tests pinned by two
    gate checks, and the grant has its control: `scripts/w3-drift-controls
    lfi-tier-refusal` inverts the refusal condition in a scratch `module.rs` and
-   requires the gate to fail the ring-grant pin. What a module still lacks is
-   the Austral-side binding (`Address[Nat8]` + role as a linear value). Until it
-   lands the default stays port-only for manifests that do not ask
-   ("granted", never "assumed": a manifest cannot widen its own tier and a swap
-   may not widen it either).
+   requires the gate to fail the ring-grant pin, and the module side exists too
+   (`examples/lfi-ring`: `Ring.aui`/`Ring.aum` carry the control page's
+   `Address[Nat8]` as a linear value, with both refusal directions measured).
+   The default still stays port-only for manifests that do not ask ("granted",
+   never "assumed": a manifest cannot widen its own tier and a swap may not
+   widen it either); what is still missing is a host entry that *hands* the
+   page over — `attachRing` is the module's half of that ABI, not the host's.
