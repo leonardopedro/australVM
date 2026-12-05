@@ -25,4 +25,10 @@ val make_ctx : module_name -> env -> region_map -> typarams -> lexenv -> expr_ct
     expressions. *)
 val augment_expr : expr_ctx -> ty option -> aexpr -> texpr
 
+(** Type an assignment target. It differs from {!augment_expr} in one case: a
+    raw pointer index (`a[k] := v` on an `Address[T]`, in an unsafe module) is
+    a place with no reference to assign through, so it is typed as the write
+    form of the index rather than as a value. *)
+val augment_assign_lvalue : expr_ctx -> aexpr -> texpr
+
 val cast_arguments : type_bindings -> value_parameter list -> texpr list -> texpr list

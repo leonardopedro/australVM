@@ -48,6 +48,12 @@ let augment_expr (module_name: module_name) (env: env) (rm: region_map) (typaram
   let ctx: TypeCheckExpr.expr_ctx = TypeCheckExpr.make_ctx module_name env rm typarams lexenv in
   TypeCheckExpr.augment_expr ctx asserted_ty expr
 
+(* An assignment target, which types a raw pointer index as a place (see
+   [TypeCheckExpr.augment_assign_lvalue]). *)
+let augment_lvalue (module_name: module_name) (env: env) (rm: region_map) (typarams: typarams) (lexenv: lexenv) (lvalue: aexpr): texpr =
+  let ctx: TypeCheckExpr.expr_ctx = TypeCheckExpr.make_ctx module_name env rm typarams lexenv in
+  TypeCheckExpr.augment_assign_lvalue ctx lvalue
+
 (** Copied from TypeCheckExpr *)
 let get_record_definition (env: env) (name: qident) (ty: ty): (module_name * type_vis * typarams * typed_slot list) =
   match get_decl_by_name env (qident_to_sident name) with
@@ -191,8 +197,9 @@ let rec augment_stmt (ctx: stmt_ctx) (stmt: astmt): tstmt =
       | AAssign (span, lvalue, rvalue) ->
          adorn_error_with_span span
            (fun _ ->
-             (* Augment both sides. *)
-             let lvalue: texpr = augment_expr module_name env rm typarams lexenv None lvalue
+             (* Augment both sides. The left side goes through [augment_lvalue]
+                so `a[k] := v` on an `Address` types as a store. *)
+             let lvalue: texpr = augment_lvalue module_name env rm typarams lexenv lvalue
              and rvalue: texpr = augment_expr module_name env rm typarams lexenv None rvalue in
              (* The type of the lvalue must be a read reference. *)
              let lvalue_ty: ty = get_type lvalue in
