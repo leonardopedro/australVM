@@ -129,8 +129,26 @@ jobs:
       - name: build logos (kernel gate binary)
         run: cargo build --release --manifest-path ../unfer/Cargo.toml -p logos
 
+      # `make test` is the OCaml suite plus the drift controls (23 whole gate
+      # runs and two compiler rebuilds), so its failure is one line in an hour
+      # of output and the log answers 403. Publish the tail and the control
+      # lines that reported a failure as an annotation, same escape rules as
+      # the `make bridge` step, and keep the step's own exit status.
       - name: make test
-        run: nix develop -c bash -c 'export UNFER_LOGOS_BIN=$PWD/../unfer/target/release/logos; make test'
+        run: |
+          set +e
+          out=$(nix develop -c bash -c 'export UNFER_LOGOS_BIN=$PWD/../unfer/target/release/logos; make test' 2>&1)
+          status=$?
+          printf '%s\n' "$out"
+          if [ $status -ne 0 ]; then
+            fails=$(printf '%s\n' "$out" | grep -E '(^|[[:space:]])[Ff][Aa][Ii][Ll]' | tail -n 10)
+            tail_lines=$(printf '%s\n' "$out" | tail -n 25)
+            reason=$(printf '%s\n---- tail ----\n%s\n' "$fails" "$tail_lines" |
+              sed 's/%/%25/g' |
+              awk '{printf "%s%s", (NR>1?"%0A":""), $0}')
+            echo "::error title=make test failed (exit $status)::$reason"
+          fi
+          exit $status
 
       # ── The translation pairs (`examples/nix-pkg/`) ──────────────────
       # They are verified by `dnx-verify` and packaged/executed by `avm-pkg`,
