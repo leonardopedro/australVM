@@ -526,8 +526,8 @@ report_case() {  # print a finished case's report, return its status
         # reach it; the lines below are what names the drift.
         for log in "$RUN_DIR/$c"/*.log; do
             [ -f "$log" ] || continue
-            grep -E '^  \[(FAIL|gap|detail)\]' "$log" | head -20 \
-                | sed "s|^  |  $(basename "$log"): |"
+            grep -E '^  \[(FAIL|gap)\]' "$log" | head -20 \
+                | sed "s|^  |  $c/$(basename "$log"): |"
         done
         fail "$c: the control did not hold — logs: $RUN_DIR/$c"
     fi

@@ -141,7 +141,7 @@ jobs:
           status=$?
           printf '%s\n' "$out"
           if [ $status -ne 0 ]; then
-            fails=$(printf '%s\n' "$out" | grep -E '(^|[[:space:]])[Ff][Aa][Ii][Ll]' | tail -n 10)
+            fails=$(printf '%s\n' "$out" | grep -E '(^|[[:space:]])[Ff][Aa][Ii][Ll]' | tail -n 40)
             tail_lines=$(printf '%s\n' "$out" | tail -n 25)
             reason=$(printf '%s\n---- tail ----\n%s\n' "$fails" "$tail_lines" |
               sed 's/%/%25/g' |
