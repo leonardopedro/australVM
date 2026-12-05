@@ -6,12 +6,17 @@
 //! honesty over coverage). Every command is exercised by the tests at the
 //! bottom of this file.
 //!
-//! Environment: `AVM_PKG_STORE` (store dir, default `./avm-store`),
-//! `AVM_HOT_DIR` (hydration scratch, default system temp), `AVM_HOT_LIMIT`
-//! (hot-store budget, default `1G`, suffixes K/M/G), `AVM_CPS2CELL`
-//! (bridge helper used by `build`, default `cps2cell` on `PATH`),
-//! `AVM_AUSTRAL` (compiler used by `build` for Austral sources, default
-//! `austral` on `PATH`).
+//! Environment: `AVM_PREFIX` (the install prefix, §11.1), `AVM_PROFILE`
+//! (the target profile `--profile` selects), `AVM_PKG_STORE` (store dir,
+//! default `<prefix>/store`), `AVM_HOT_DIR` (hydration scratch, default
+//! system temp), `AVM_HOT_LIMIT` (hot-store budget, default `1G`, suffixes
+//! K/M/G), `AVM_CPS2CELL` (bridge helper used by `build`, default `cps2cell`
+//! on `PATH`), `AVM_AUSTRAL` (compiler used by `build` for Austral sources,
+//! default `austral` on `PATH`).
+//!
+//! §11.1's precedence is `--prefix` > `AVM_PREFIX` > the plan's `"prefix"` >
+//! the profile's default, resolved once in `run`; the store follows the
+//! prefix unless `--store`/`AVM_PKG_STORE` names one.
 
 #![deny(unsafe_op_in_unsafe_fn)]
 
@@ -28,6 +33,7 @@ use avm_cas::{
     StoreBackend,
 };
 use avm_eval::{ClosureIndex, Derivation, DerivationId, MemoTable, Plan, PlanLock, Presence};
+use avm_exec::elf_audit::{self, Target};
 use avm_exec::{build_cell, parse_avce, BuildCell, Runner};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -39,15 +45,25 @@ const USAGE: &str = "\
 avm-pkg — content-addressed package engine for australVM
 
 USAGE:
-  avm-pkg [--store <dir>] <command> [args]
+  avm-pkg [--store <dir>] [--prefix <dir>] [--profile <name>] <command> [args]
 
 COMMANDS (implemented over the real subsystems):
-  init                         create the store layout
+  init                         create the store and prefix layout
   put <file> [--name N] [--version V] [--sign <seed-hex32>] [--drv <hex32>]
                                ingest a file as a cell; prints its manifest hash
   get <manifest-hex> [-o FILE] [--hot-limit SZ]
                                hydrate through the ephemeral hot store
   stat <manifest-hex>          manifest as JSON
+  install <manifest-hex> [--name N] [--prefix <dir>] [--profile <name>]
+                               project a cell into the prefix (§11.2): the
+                               payload under lib/avm/, an ELF payload into
+                               bin/<name> at mode 0700 (audited against the
+                               target profile: PT_INTERP, non-zero entry,
+                               p_align, no absolute RPATH), the manifest
+                               under share/avm/, and a record in
+                               etc/avm/installed.toml. A payload that the
+                               profile would not start is refused before
+                               anything is projected.
   store-stats                  cold-store counters as JSON
   hot-stats                    hot-store budget, dir, and scratch usage
   hot-bench [<manifest-hex>] [--size SZ] [--acquire N] [--fault-ins R]
@@ -225,9 +241,92 @@ COMMANDS (implemented over the real subsystems):
   deployment-status --root DIR  the active deployment as JSON
 ";
 
-/// Small shared context: where the store lives.
+/// Small shared context: where the store lives and which prefix a command
+/// installs into. Both are resolved once, in `run` (§11.1).
 struct Ctx {
     store_dir: PathBuf,
+    prefix: PathBuf,
+    /// Which rule chose the prefix (`flag`, `env`, `plan`, `profile`), so a
+    /// report can say why a package landed where it did.
+    prefix_source: &'static str,
+    profile: Target,
+}
+
+impl Ctx {
+    /// The shape the tests build: a store and a prefix side by side.
+    #[cfg(test)]
+    fn at(store_dir: PathBuf, prefix: PathBuf) -> Ctx {
+        Ctx {
+            store_dir,
+            prefix,
+            prefix_source: "flag",
+            profile: Target::PosixGeneric,
+        }
+    }
+}
+
+/// §11.2's directories, created by `init` and by `install`.
+const LAYOUT_DIRS: &[&str] = &[
+    "bin", "lib", "libexec", "include", "share", "etc", "var", "tmp", "home",
+];
+
+/// `--prefix` > `AVM_PREFIX` > the plan's `"prefix"` > the profile default.
+fn resolve_prefix(
+    cli: Option<PathBuf>,
+    env: Option<PathBuf>,
+    plan: Option<PathBuf>,
+    profile: Target,
+) -> (PathBuf, &'static str) {
+    if let Some(path) = cli {
+        return (path, "flag");
+    }
+    if let Some(path) = env {
+        return (path, "env");
+    }
+    if let Some(path) = plan {
+        return (path, "plan");
+    }
+    (PathBuf::from(profile.default_prefix()), "profile")
+}
+
+/// `--store`/`AVM_PKG_STORE` win; otherwise the store is `<prefix>/store`, so
+/// no command's result depends on the shell's cwd.
+fn resolve_store(explicit: Option<PathBuf>, prefix: &Path) -> PathBuf {
+    explicit.unwrap_or_else(|| prefix.join("store"))
+}
+
+/// A `"prefix"` at the top of the plan a command was given. Only the commands
+/// that take a plan are consulted: a `put` of a JSON payload is a file to
+/// store, not a deployment description.
+fn plan_prefix(cmd: &str, args: &[String]) -> Option<PathBuf> {
+    if !matches!(cmd, "eval" | "lock" | "drv-hash" | "build") {
+        return None;
+    }
+    let path = flag(args, "--plan")
+        .map(str::to_string)
+        .or_else(|| {
+            positionals(args)
+                .into_iter()
+                .find(|p| p.ends_with(".json"))
+                .map(str::to_string)
+        })?;
+    let text = std::fs::read_to_string(&path).ok()?;
+    let plan: serde_json::Value = serde_json::from_str(&text).ok()?;
+    plan.get("prefix")
+        .and_then(|v| v.as_str())
+        .map(PathBuf::from)
+}
+
+/// Reads the value of a global `--flag value` or `--flag=value` option and
+/// advances `i` past it.
+fn global_value(argv: &[String], i: &mut usize) -> Option<String> {
+    if let Some((_, value)) = argv[*i].split_once('=') {
+        *i += 1;
+        return Some(value.to_string());
+    }
+    let value = argv.get(*i + 1)?.clone();
+    *i += 2;
+    Some(value)
 }
 
 fn main() {
@@ -242,39 +341,81 @@ fn main() {
 /// Command dispatcher. `Ok(Some(text))` = print; `Ok(None)` = command
 /// already wrote what it needed; `Err(code)` = message already printed.
 fn run(argv: &[String]) -> Result<Option<String>, i32> {
-    // Global: [--store DIR]
+    // Global: [--store DIR] [--prefix DIR] [--profile NAME]. These accept
+    // both `--flag value` and `--flag=value`; per-command flags keep the
+    // older single spelling.
+    let mut store: Option<PathBuf> = std::env::var_os("AVM_PKG_STORE").map(PathBuf::from);
+    let mut prefix_env: Option<PathBuf> = std::env::var_os("AVM_PREFIX").map(PathBuf::from);
+    let mut prefix_flag: Option<PathBuf> = None;
+    let mut profile = match std::env::var("AVM_PROFILE") {
+        Ok(name) => match Target::parse(&name) {
+            Some(target) => target,
+            None => {
+                eprintln!("avm-pkg: unknown AVM_PROFILE `{name}`");
+                return Err(2);
+            }
+        },
+        Err(_) => Target::PosixGeneric,
+    };
     let mut i = 0;
-    let mut store_dir = std::env::var_os("AVM_PKG_STORE")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("./avm-store"));
     while i < argv.len() {
-        if argv[i] == "--store" {
-            match argv.get(i + 1) {
-                Some(d) => {
-                    store_dir = PathBuf::from(d);
-                    i += 2;
-                }
+        let name = argv[i].split('=').next().unwrap_or("");
+        match name {
+            "--store" => match global_value(argv, &mut i) {
+                Some(dir) => store = Some(PathBuf::from(dir)),
                 None => {
                     eprintln!("avm-pkg: --store needs a directory");
                     return Err(2);
                 }
-            }
-        } else {
-            break;
+            },
+            "--prefix" => match global_value(argv, &mut i) {
+                Some(dir) => prefix_flag = Some(PathBuf::from(dir)),
+                None => {
+                    eprintln!("avm-pkg: --prefix needs a directory");
+                    return Err(2);
+                }
+            },
+            "--profile" => match global_value(argv, &mut i) {
+                Some(name) => match Target::parse(&name) {
+                    Some(target) => profile = target,
+                    None => {
+                        eprintln!("avm-pkg: unknown --profile `{name}`");
+                        return Err(2);
+                    }
+                },
+                None => {
+                    eprintln!("avm-pkg: --profile needs a name");
+                    return Err(2);
+                }
+            },
+            _ => break,
         }
     }
-    let ctx = Ctx { store_dir };
     let rest = &argv[i..];
     let Some(cmd) = rest.first() else {
         eprint!("{USAGE}");
         return Err(2);
     };
     let args = &rest[1..];
+    let (prefix, prefix_source) = resolve_prefix(
+        prefix_flag,
+        prefix_env.take(),
+        plan_prefix(cmd, args),
+        profile,
+    );
+    let store_dir = resolve_store(store, &prefix);
+    let ctx = Ctx {
+        store_dir,
+        prefix,
+        prefix_source,
+        profile,
+    };
 
     let result = match cmd.as_str() {
         "init" => cmd_init(&ctx),
         "put" => cmd_put(&ctx, args),
         "stat" => cmd_stat(&ctx, args),
+        "install" => cmd_install(&ctx, args),
         "store-stats" => cmd_store_stats(&ctx),
         "hot-stats" => cmd_hot_stats(&ctx, args),
         "hot-bench" => cmd_hot_bench(&ctx, args),
@@ -363,8 +504,172 @@ fn hot_dir_from_env() -> PathBuf {
 // ── commands ─────────────────────────────────────────────────────────
 
 fn cmd_init(ctx: &Ctx) -> Result<String, String> {
+    ensure_layout(&ctx.prefix)?;
     ChunkStore::open(&ctx.store_dir).map_err(|e| e.to_string())?;
-    Ok(format!("initialized store at {}", ctx.store_dir.display()))
+    Ok(format!(
+        "initialized store at {} (prefix {}, profile {}, prefix from {})",
+        ctx.store_dir.display(),
+        ctx.prefix.display(),
+        ctx.profile.name(),
+        ctx.prefix_source
+    ))
+}
+
+/// Creates §11.2's directories. Idempotent: `init` and every `install` call it.
+fn ensure_layout(prefix: &Path) -> Result<(), String> {
+    for dir in LAYOUT_DIRS {
+        let path = prefix.join(dir);
+        std::fs::create_dir_all(&path).map_err(|e| format!("create {}: {e}", path.display()))?;
+    }
+    Ok(())
+}
+
+/// `install`: project a stored cell into the prefix (§11.2).
+///
+/// The payload lands under `lib/avm/<name>-<version>`; an ELF payload that
+/// the target profile accepts is linked into `bin/<name>` at mode `0700`
+/// (Android executes only from the app's own directory, and only with the
+/// exec bit set); the manifest goes under `share/avm/<name>/manifest.json`; and
+/// the record under `etc/avm/installed.toml` names the identity, so a prefix
+/// can be audited against the store it came from. A payload the profile would
+/// refuse is refused before anything is written.
+fn cmd_install(ctx: &Ctx, args: &[String]) -> Result<String, String> {
+    let id_hex = *positionals(args)
+        .first()
+        .ok_or_else(|| "install needs a manifest hash".to_string())?;
+    let id = unhex(id_hex).map_err(|e| e.to_string())?;
+    let prefix = flag(args, "--prefix")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| ctx.prefix.clone());
+    let profile = match flag(args, "--profile") {
+        Some(name) => Target::parse(name).ok_or_else(|| format!("unknown --profile `{name}`"))?,
+        None => ctx.profile,
+    };
+    let store = open_store(ctx)?;
+    let manifest = store.get_manifest(&id).map_err(|e| e.to_string())?;
+    let name = flag(args, "--name")
+        .map(str::to_string)
+        .unwrap_or_else(|| manifest.name.clone());
+    let payload = store
+        .read_assembled(&manifest)
+        .map_err(|e| e.to_string())?;
+
+    // Audit before writing: a refused image must not leave a half-installed
+    // package behind.
+    let audit = if payload.starts_with(b"\x7fELF") {
+        Some(
+            elf_audit::check(&payload, profile)
+                .map_err(|e| format!("{name}: {e}"))?,
+        )
+    } else {
+        None
+    };
+
+    ensure_layout(&prefix)?;
+    let lib_rel = Path::new("lib")
+        .join("avm")
+        .join(format!("{}-{}", name, manifest.version));
+    let lib_path = prefix.join(&lib_rel);
+    if let Some(parent) = lib_path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
+    }
+    std::fs::write(&lib_path, &payload).map_err(|e| format!("write {}: {e}", lib_path.display()))?;
+
+    let mut bin_rel: Option<PathBuf> = None;
+    if audit.is_some() {
+        // §11.4: the executable is mode 0700 inside the app directory.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&lib_path, std::fs::Permissions::from_mode(0o700))
+                .map_err(|e| format!("chmod {}: {e}", lib_path.display()))?;
+        }
+        let bin_path = prefix.join("bin").join(&name);
+        if bin_path.symlink_metadata().is_ok() {
+            std::fs::remove_file(&bin_path)
+                .map_err(|e| format!("replace {}: {e}", bin_path.display()))?;
+        }
+        // Relative, so the prefix can move (§11.3 rule 2).
+        let target = Path::new("..").join(&lib_rel);
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&target, &bin_path)
+            .map_err(|e| format!("link {}: {e}", bin_path.display()))?;
+        bin_rel = Some(Path::new("bin").join(&name));
+    }
+
+    let share_rel = Path::new("share")
+        .join("avm")
+        .join(&name)
+        .join("manifest.json");
+    let share_path = prefix.join(&share_rel);
+    if let Some(parent) = share_path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
+    }
+    std::fs::write(&share_path, manifest.to_json())
+        .map_err(|e| format!("write {}: {e}", share_path.display()))?;
+
+    record_install(
+        &prefix,
+        &name,
+        &manifest,
+        &lib_rel,
+        bin_rel.as_deref(),
+        &share_rel,
+    )?;
+
+    Ok(serde_json::json!({
+        "prefix": prefix.display().to_string(),
+        "profile": profile.name(),
+        "name": name,
+        "version": manifest.version,
+        "identity": hex(&manifest.identity_digest()),
+        "lib": lib_rel.display().to_string(),
+        "bin": bin_rel.as_ref().map(|p| p.display().to_string()),
+        "share": share_rel.display().to_string(),
+        "elf": audit.map(|a| serde_json::json!({
+            "class": a.class,
+            "entry": a.entry,
+            "interp": a.interp,
+            "page_align": a.page_align,
+        })),
+    })
+    .to_string())
+}
+
+/// Rewrites `<prefix>/etc/avm/installed.toml`, replacing a record with the
+/// same identity. A plain `[[installed]]` block per projection keeps the
+/// file readable without a TOML dependency (every value is a string).
+fn record_install(
+    prefix: &Path,
+    name: &str,
+    manifest: &Manifest,
+    lib_rel: &Path,
+    bin_rel: Option<&Path>,
+    share_rel: &Path,
+) -> Result<(), String> {
+    let path = prefix.join("etc").join("avm").join("installed.toml");
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
+    }
+    let identity = hex(&manifest.identity_digest());
+    let existing = std::fs::read_to_string(&path).unwrap_or_default();
+    let mut kept = String::from("# written by `avm-pkg install` (PLAN_avm_pkg.md §11.2)\n");
+    for block in existing.split("[[installed]]").skip(1) {
+        if !block.contains(&format!("identity = \"{identity}\"")) {
+            kept.push_str("[[installed]]");
+            kept.push_str(block);
+        }
+    }
+    kept.push_str("[[installed]]\n");
+    kept.push_str(&format!("name = \"{name}\"\n"));
+    kept.push_str(&format!("version = \"{}\"\n", manifest.version));
+    kept.push_str(&format!("identity = \"{identity}\"\n"));
+    kept.push_str(&format!("lib = \"{}\"\n", lib_rel.display()));
+    if let Some(bin) = bin_rel {
+        kept.push_str(&format!("bin = \"{}\"\n", bin.display()));
+    }
+    kept.push_str(&format!("share = \"{}\"\n", share_rel.display()));
+    std::fs::write(&path, kept).map_err(|e| format!("write {}: {e}", path.display()))
 }
 
 fn flag<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
@@ -378,6 +683,8 @@ fn flag<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
 /// not used by this CLI, so a value is always the next argv element.
 const VALUE_FLAGS: &[&str] = &[
     "--store",
+    "--prefix",
+    "--profile",
     "--name",
     "--version",
     "--sign",
@@ -2832,9 +3139,7 @@ mod tests {
     impl TempStore {
         fn new() -> Self {
             let dir = tempfile::tempdir().expect("tempdir");
-            let ctx = Ctx {
-                store_dir: dir.path().join("store"),
-            };
+            let ctx = Ctx::at(dir.path().join("store"), dir.path().join("prefix"));
             TempStore { _dir: dir, ctx }
         }
     }
@@ -2990,9 +3295,10 @@ mod tests {
 
         // Read-through into a fresh store: the chunks come back as the ranges
         // the plan named, and the manifest is persisted last (fail-closed).
-        let dst = Ctx {
-            store_dir: ts._dir.path().join("dst"),
-        };
+        let dst = Ctx::at(
+            ts._dir.path().join("dst"),
+            ts._dir.path().join("prefix"),
+        );
         let out = ts._dir.path().join("out.bin");
         let pull = cmd_pull(
             &dst,
@@ -5563,5 +5869,217 @@ cp '{plan}' "$PLAN"
         assert_eq!(parse_size("256K").unwrap(), 256 * 1024);
         assert_eq!(parse_size("1G").unwrap(), 1024 * 1024 * 1024);
         assert!(parse_size("bogus").is_err());
+    }
+
+    // ── §11.1/§11.2: the prefix, the store default, and `install` ────
+
+    /// The smallest ELF the audit reads: a `PT_LOAD` over the data and an
+    /// optional `PT_INTERP`. No dynamic segment, so no RPATH to parse.
+    fn elf64(interp: Option<&str>, load_align: u64, entry: u64) -> Vec<u8> {
+        let phnum = 1 + usize::from(interp.is_some());
+        let phoff = 64usize;
+        let data_off = phoff + phnum * 56;
+        let mut out = vec![0u8; data_off];
+        if let Some(text) = interp {
+            out.extend_from_slice(text.as_bytes());
+            out.push(0);
+        } else {
+            out.push(0);
+        }
+        let base = 0x400000u64;
+        out[0..4].copy_from_slice(b"\x7fELF");
+        out[4] = 2; // ELFCLASS64
+        out[5] = 1; // little endian
+        out[6] = 1;
+        let put16 = |out: &mut Vec<u8>, at: usize, v: u16| out[at..at + 2].copy_from_slice(&v.to_le_bytes());
+        let put32 = |out: &mut Vec<u8>, at: usize, v: u32| out[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        let put64 = |out: &mut Vec<u8>, at: usize, v: u64| out[at..at + 8].copy_from_slice(&v.to_le_bytes());
+        put16(&mut out, 16, 2); // ET_EXEC
+        put64(&mut out, 24, entry);
+        put64(&mut out, 32, phoff as u64);
+        put16(&mut out, 52, 64);
+        put16(&mut out, 54, 56);
+        put16(&mut out, 56, phnum as u16);
+        put32(&mut out, 64, 1); // PT_LOAD
+        put64(&mut out, 64 + 8, data_off as u64);
+        put64(&mut out, 64 + 16, base + data_off as u64);
+        let data_len = out.len() as u64 - data_off as u64;
+        put64(&mut out, 64 + 32, data_len);
+        put64(&mut out, 64 + 48, load_align);
+        if let Some(text) = interp {
+            let ph = 64 + 56;
+            put32(&mut out, ph, 3); // PT_INTERP
+            put64(&mut out, ph + 8, data_off as u64);
+            put64(&mut out, ph + 16, base + data_off as u64);
+            put64(&mut out, ph + 32, text.len() as u64 + 1);
+            put64(&mut out, ph + 48, 1);
+        }
+        out
+    }
+
+    fn store_file(ctx: &Ctx, bytes: &[u8], name: &str, version: &str) -> String {
+        let path = ctx.store_dir.join(format!("{name}-{version}.cell"));
+        std::fs::create_dir_all(&ctx.store_dir).unwrap();
+        std::fs::write(&path, bytes).unwrap();
+        let out = cmd_put(
+            ctx,
+            &[
+                path.display().to_string(),
+                "--name".into(),
+                name.into(),
+                "--version".into(),
+                version.into(),
+            ],
+        )
+        .unwrap();
+        out.split_whitespace().next().unwrap().to_string()
+    }
+
+    /// §11.1: the four rules in order, each one shadowing the next.
+    #[test]
+    fn prefix_precedence_is_flag_then_env_then_plan_then_profile() {
+        let flag = Some(PathBuf::from("/flag"));
+        let env = Some(PathBuf::from("/env"));
+        let plan = Some(PathBuf::from("/plan"));
+        assert_eq!(
+            resolve_prefix(flag.clone(), env.clone(), plan.clone(), Target::PosixGeneric),
+            (PathBuf::from("/flag"), "flag")
+        );
+        assert_eq!(
+            resolve_prefix(None, env.clone(), plan.clone(), Target::PosixGeneric),
+            (PathBuf::from("/env"), "env")
+        );
+        assert_eq!(
+            resolve_prefix(None, None, plan, Target::PosixGeneric),
+            (PathBuf::from("/plan"), "plan")
+        );
+        assert_eq!(
+            resolve_prefix(None, None, None, Target::PosixGeneric),
+            (PathBuf::from("/usr/local"), "profile")
+        );
+        assert_eq!(
+            resolve_prefix(None, None, None, Target::AndroidAarch64),
+            (PathBuf::from("/data/data/com.termux/files/usr"), "profile")
+        );
+    }
+
+    /// §11.1: the store is `<prefix>/store` unless a store is named.
+    #[test]
+    fn store_follows_the_prefix_unless_it_is_named() {
+        assert_eq!(
+            resolve_store(None, Path::new("/pre")),
+            PathBuf::from("/pre/store")
+        );
+        assert_eq!(
+            resolve_store(Some(PathBuf::from("/elsewhere")), Path::new("/pre")),
+            PathBuf::from("/elsewhere")
+        );
+    }
+
+    /// A plan's top-level `"prefix"` is read for the commands that take one,
+    /// and ignored for a command that merely stores a JSON file.
+    #[test]
+    fn a_plans_prefix_is_read_only_where_a_plan_is_meant() {
+        let dir = tempfile::tempdir().unwrap();
+        let plan = dir.path().join("plan.json");
+        write(&plan, br#"{"prefix":"/from/plan","derivations":[]}"#);
+        let args = vec![plan.display().to_string()];
+        assert_eq!(
+            plan_prefix("eval", &args),
+            Some(PathBuf::from("/from/plan"))
+        );
+        assert_eq!(plan_prefix("put", &args), None);
+        let missing = vec!["/nope/absent.json".to_string()];
+        assert_eq!(plan_prefix("eval", &missing), None);
+    }
+
+    /// `init` creates §11.2's directories as well as the store, and names the
+    /// prefix rule that chose the location.
+    #[test]
+    fn init_creates_the_prefix_layout() {
+        let ts = TempStore::new();
+        let text = cmd_init(&ts.ctx).unwrap();
+        assert!(text.contains("prefix"), "{text}");
+        assert!(text.contains("prefix from flag"), "{text}");
+        for dir in LAYOUT_DIRS {
+            assert!(ts.ctx.prefix.join(dir).is_dir(), "{dir} missing");
+        }
+        assert!(ts.ctx.store_dir.is_dir());
+    }
+
+    /// A payload that is not an ELF still installs: the `lib` and `share`
+    /// projections are how a prefix records what it holds, and only an
+    /// executable can be projected into `bin`.
+    #[test]
+    fn install_writes_lib_and_share_for_a_cell_payload() {
+        let ts = TempStore::new();
+        let id = store_file(&ts.ctx, b"AVMC cell bytes", "greet", "1.0");
+        let report: serde_json::Value =
+            serde_json::from_str(&cmd_install(&ts.ctx, std::slice::from_ref(&id)).unwrap()).unwrap();
+        assert_eq!(report["name"], "greet");
+        assert_eq!(report["identity"], id);
+        assert!(report["bin"].is_null(), "{report}");
+        assert!(ts.ctx.prefix.join("lib/avm/greet-1.0").is_file());
+        assert!(ts
+            .ctx
+            .prefix
+            .join("share/avm/greet/manifest.json")
+            .is_file());
+        let record = std::fs::read_to_string(ts.ctx.prefix.join("etc/avm/installed.toml")).unwrap();
+        assert!(record.contains(&format!("identity = \"{id}\"")), "{record}");
+    }
+
+    /// An ELF the profile accepts is projected into `bin` as a relative link
+    /// to a mode-`0700` payload — the shape Android will execute.
+    #[test]
+    #[cfg(unix)]
+    fn install_projects_an_elf_into_bin_at_0700() {
+        use std::os::unix::fs::PermissionsExt;
+        let ts = TempStore::new();
+        let id = store_file(&ts.ctx, &elf64(None, 0x1000, 0x401000), "hello", "2.12");
+        let report: serde_json::Value =
+            serde_json::from_str(&cmd_install(&ts.ctx, &[id]).unwrap()).unwrap();
+        assert_eq!(report["bin"], "bin/hello");
+        assert_eq!(report["elf"]["entry"], 0x401000u64);
+        let link = ts.ctx.prefix.join("bin/hello");
+        assert_eq!(
+            std::fs::read_link(&link).unwrap(),
+            PathBuf::from("../lib/avm/hello-2.12")
+        );
+        let mode = std::fs::metadata(ts.ctx.prefix.join("lib/avm/hello-2.12"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o700);
+    }
+
+    /// The profile is the target's, so an Android install refuses a host
+    /// loader — before anything is projected.
+    #[test]
+    fn install_refuses_an_android_image_built_for_the_host_loader() {
+        let ts = TempStore::new();
+        let payload = elf64(Some("/lib64/ld-linux-x86-64.so.2"), 0x4000, 0x401000);
+        let id = store_file(&ts.ctx, &payload, "hello", "2.12");
+        let error = cmd_install(
+            &ts.ctx,
+            &[id, "--profile".into(), "android-aarch64".into()],
+        )
+        .unwrap_err();
+        assert!(error.contains("/system/bin/linker64"), "{error}");
+        assert!(!ts.ctx.prefix.join("bin/hello").exists());
+        assert!(!ts.ctx.prefix.join("lib/avm/hello-2.12").exists());
+    }
+
+    /// Re-installing the same identity rewrites its record instead of
+    /// appending a second one.
+    #[test]
+    fn install_replaces_its_record_for_the_same_identity() {
+        let ts = TempStore::new();
+        let id = store_file(&ts.ctx, b"AVMC cell bytes", "greet", "1.0");
+        cmd_install(&ts.ctx, std::slice::from_ref(&id)).unwrap();
+        cmd_install(&ts.ctx, std::slice::from_ref(&id)).unwrap();
+        let record = std::fs::read_to_string(ts.ctx.prefix.join("etc/avm/installed.toml")).unwrap();
+        assert_eq!(record.matches("[[installed]]").count(), 1, "{record}");
     }
 }
