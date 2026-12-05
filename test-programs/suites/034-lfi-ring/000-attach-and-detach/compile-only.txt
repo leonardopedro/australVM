@@ -1,0 +1,5 @@
+The compiler accepts the L9 module-side binding: `attachRing` wraps the host's
+control page as a value in the `Linear` universe, the layout accessors borrow it
+without consuming, and `detachRing` discharges the obligation once on the single
+path out of `main`. Codegen stops at C: the page address this fixture hands over
+is a stand-in, not a real arena offset.

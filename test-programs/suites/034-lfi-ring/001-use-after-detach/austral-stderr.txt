@@ -1,0 +1,26 @@
+{
+  "module": "Test",
+  "kind": "Linearity Error",
+  "text": [
+    { "type": "text", "content": "The variable " },
+    { "type": "code", "content": "ring" },
+    { "type": "text", "content": " has already been consumed." }
+  ],
+  "span": {
+    "filename": "test-programs/suites/034-lfi-ring/001-use-after-detach/Test.aum",
+    "startp": { "line": 18, "column": 8 },
+    "end": { "line": 18, "column": 46 }
+  },
+  "context": [
+    [
+      16,
+      "        -- The page was handed back above; using the linear value again is a"
+    ],
+    [
+      17, "        -- use-after-consume, which the type checker must refuse."
+    ],
+    [ 18, "        let second: Int64 := detachRing(ring);" ],
+    [ 19, "        return ExitSuccess();" ],
+    [ 20, "    end;" ]
+  ]
+}

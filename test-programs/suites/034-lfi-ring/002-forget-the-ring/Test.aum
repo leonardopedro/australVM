@@ -1,0 +1,19 @@
+pragma Unsafe_Module;
+
+import Austral.Memory (
+    Address
+);
+
+import Ring (
+    Ring, attachRing
+);
+
+module body Test is
+    function main(): ExitCode is
+        let page: Address[Nat8] := @embed(Address[Nat8], "0", 0);
+        let ring: Ring := attachRing(page, 8, 64, 1);
+        -- `detachRing` never runs: the host's page is never given back, which
+        -- the linearity checker must refuse rather than leave to the host.
+        return ExitSuccess();
+    end;
+end module body.

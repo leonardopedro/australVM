@@ -1,0 +1,21 @@
+pragma Unsafe_Module;
+
+import Austral.Memory (
+    Address
+);
+
+import Ring (
+    Ring, attachRing, detachRing
+);
+
+module body Test is
+    function main(): ExitCode is
+        let page: Address[Nat8] := @embed(Address[Nat8], "0", 0);
+        let ring: Ring := attachRing(page, 8, 64, 1);
+        let first: Int64 := detachRing(ring);
+        -- The page was handed back above; using the linear value again is a
+        -- use-after-consume, which the type checker must refuse.
+        let second: Int64 := detachRing(ring);
+        return ExitSuccess();
+    end;
+end module body.

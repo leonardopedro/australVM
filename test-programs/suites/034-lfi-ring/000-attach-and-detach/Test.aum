@@ -1,0 +1,25 @@
+pragma Unsafe_Module;
+
+import Austral.Memory (
+    Address
+);
+
+import Ring (
+    Ring, attachRing, ringSlots, ringValid, detachRing
+);
+
+module body Test is
+    function main(): ExitCode is
+        let page: Address[Nat8] := @embed(Address[Nat8], "0", 0);
+        let ring: Ring := attachRing(page, 8, 64, 1);
+        let layout_ok: Bool := ringValid(&ring);
+        let slots: Int64 := ringSlots(&ring);
+        -- The page is given back exactly once, on the only path out.
+        let generation: Int64 := detachRing(ring);
+        if layout_ok then
+            return ExitSuccess();
+        else
+            return ExitFailure();
+        end if;
+    end;
+end module body.

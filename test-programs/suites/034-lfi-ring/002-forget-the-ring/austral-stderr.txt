@@ -1,0 +1,30 @@
+{
+  "module": "Test",
+  "kind": "Linearity Error",
+  "text": [
+    { "type": "text", "content": "The variable " },
+    { "type": "code", "content": "ring" },
+    {
+      "type": "text",
+      "content": " is not consumed by the time of the return statement. Did you forget to call a destructor, or destructure the contents?"
+    }
+  ],
+  "span": {
+    "filename": "test-programs/suites/034-lfi-ring/002-forget-the-ring/Test.aum",
+    "startp": { "line": 17, "column": 8 },
+    "end": { "line": 17, "column": 29 }
+  },
+  "context": [
+    [
+      15,
+      "        -- `detachRing` never runs: the host's page is never given back, which"
+    ],
+    [
+      16,
+      "        -- the linearity checker must refuse rather than leave to the host."
+    ],
+    [ 17, "        return ExitSuccess();" ],
+    [ 18, "    end;" ],
+    [ 19, "end module body." ]
+  ]
+}
