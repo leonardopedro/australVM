@@ -207,10 +207,53 @@ let test_pilot_facts_are_erased () =
        (String.length plain) (String.length checked))
     (plain = checked)
 
+(* UL5, zero-cost half: a declared hardware lane is a claim about *placement*,
+   so it may reach the hardware gate and must not reach codegen. Two builds of
+   one program, one of them declaring `Liquid_Profile(standalone)` — a lane the
+   emit SKU admits and that claims no seam — must emit the same CPS bytes. If
+   the declaration ever became a runtime value (a tag, a dispatch, a widened
+   signature), this is where it would show. *)
+let lane_source ~(pragmas : string) : string =
+  Printf.sprintf
+    {|%s
+module body Probe is
+    function countDown(n: Int64): Int64 is
+        var i: Int64 := n;
+        var steps: Int64 := 0;
+        while i > 0 do
+            steps := steps + 1;
+            i := i - 1;
+        end while;
+        return steps;
+    end;
+
+    function main(): ExitCode is
+        printLn(countDown(3));
+        return ExitSuccess();
+    end;
+end module body.
+|}
+    pragmas
+
+let test_a_declared_lane_is_erased () =
+  let work = workdir () in
+  (try Unix.mkdir work 0o755 with _ -> ());
+  let plain = compile_to_cps ~work "lane_plain" (lane_source ~pragmas:"") in
+  let declared =
+    compile_to_cps ~work "lane_declared"
+      (lane_source ~pragmas:"pragma Liquid_Profile(Standalone);")
+  in
+  assert_bool
+    (Printf.sprintf
+       "the lane declaration changed codegen: %d vs %d CPS bytes"
+       (String.length plain) (String.length declared))
+    (plain = declared)
+
 let suite =
   "LiquidErasureTest" >::: [
     "refinements_and_indices_are_erased" >:: (fun _ -> test_refinements_and_indices_are_erased ());
     "l11c_pilot_facts_are_erased" >:: (fun _ -> test_pilot_facts_are_erased ());
+    "ul5_a_declared_lane_is_erased" >:: (fun _ -> test_a_declared_lane_is_erased ());
   ]
 
 let () = run_test_tt_main suite
