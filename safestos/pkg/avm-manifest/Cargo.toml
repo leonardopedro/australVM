@@ -9,6 +9,7 @@ description = "Shared avm-pkg manifest formats (v1/v2/v3) and Ed25519 signatures
 
 [dependencies]
 blake3.workspace = true
+ml-dsa.workspace = true
 ed25519-dalek.workspace = true
 serde.workspace = true
 serde_json.workspace = true

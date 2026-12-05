@@ -25,6 +25,11 @@ publish = false
 [workspace.dependencies]
 blake3 = "1.8"
 dashmap = "6"
+# D24's claim envelope: ML-DSA (FIPS 204) is the post-quantum signature the
+# deployment gate verifies. Elliptic-curve signatures are deliberately not
+# accepted by the new envelope, so `ed25519-dalek` stays for the legacy
+# binary manifest only.
+ml-dsa = "0.1"
 ed25519-dalek = "2"
 lz4_flex = "0.11"
 # Sprint 6.4 — zstd is the wire codec for remote chunk bodies (level 3),
