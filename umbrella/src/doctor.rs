@@ -15,6 +15,11 @@
 //! status; the adapter runtime is reported but is only needed for
 //! `--build-wrappers`, so its absence is a warning, not a failure.
 //!
+//! Two helpers the plan names are reported the same way — `cps_worker`
+//! (`plan_lfi.md` L7's exec child) and `cps2cell` (`PLAN_avm_pkg.md`'s CPS
+//! converter) — but only by presence: `doctor` never spawns either, because
+//! the worker runs target code and `cps2cell` builds a cell.
+//!
 //! Version identity compares two *crates*, not a file: the scalar ABI this
 //! binary writes into descriptors must equal the one the adapter runtime it
 //! links encodes with (`avm_adapter_rt::adapters::SCALAR_ABI_VERSION`, through
@@ -98,6 +103,41 @@ fn bridge_path(austral: &Path) -> PathBuf {
         .find(|candidate| candidate.is_file())
         .cloned()
         .unwrap_or_else(|| candidates.last().cloned().unwrap_or_default())
+}
+
+/// A helper binary a run may spawn, reported by presence only.
+///
+/// `cps_worker` is `plan_lfi.md` L7's exec child: it runs target code.
+/// `cps2cell` is `PLAN_avm_pkg.md`'s CPS converter: it builds a cell. A
+/// diagnostic that ran either would be the thing it is meant to check before,
+/// so this stats and stops — it never spawns them (the module doc's promise).
+fn helper_check(name: &'static str, candidates: Vec<PathBuf>, hint: &'static str) -> Check {
+    match candidates.iter().find(|candidate| is_executable(candidate)) {
+        Some(path) => Check {
+            name,
+            required: false,
+            ok: true,
+            detail: path.display().to_string(),
+        },
+        None => Check {
+            name,
+            required: false,
+            ok: false,
+            detail: format!(
+                "not found ({}; only needed when this run spawns it)",
+                hint
+            ),
+        },
+    }
+}
+
+/// A helper found on the caller's `PATH`, the way the spawning stage finds
+/// one (`cps2cell`: "flag, `AVM_CPS2CELL`, or `PATH`").
+fn on_path(name: &str) -> Option<PathBuf> {
+    let paths = std::env::var_os("PATH")?;
+    std::env::split_paths(&paths)
+        .map(|dir| dir.join(name))
+        .find(|candidate| is_executable(candidate))
 }
 
 /// One on-disk artifact the `abi-on-disk` check reads, and the command that
@@ -335,6 +375,44 @@ pub fn diagnose(austral: &Path, adapter_rt: Result<PathBuf, String>) -> Report {
         ));
     }
 
+    // U25/U26: the two helpers a run may spawn, resolved in the order the
+    // spawning stages resolve them, and reported without being run. The release
+    // directory is the bridge's own (`layout::bridge_candidates`), which is
+    // where `make bridge` puts both helpers.
+    let release = layout::bridge_candidates(austral)
+        .last()
+        .and_then(|bridge| bridge.parent().map(Path::to_path_buf));
+    let mut worker = Vec::new();
+    if let Some(bin) = austral.parent() {
+        worker.push(bin.join("cps_worker"));
+    }
+    if let Some(dir) = &release {
+        worker.push(dir.join("cps_worker"));
+    }
+    if let Some(path) = on_path("cps_worker") {
+        worker.push(path);
+    }
+    checks.push(helper_check(
+        "cps-worker",
+        worker,
+        "build it beside the front-end or in safestos/cranelift/target/release",
+    ));
+    let mut cps2cell = Vec::new();
+    if let Some(path) = std::env::var_os("AVM_CPS2CELL") {
+        cps2cell.push(PathBuf::from(path));
+    }
+    if let Some(path) = on_path("cps2cell") {
+        cps2cell.push(path);
+    }
+    if let Some(dir) = &release {
+        cps2cell.push(dir.join("cps2cell"));
+    }
+    checks.push(helper_check(
+        "cps2cell",
+        cps2cell,
+        "set AVM_CPS2CELL or run make bridge",
+    ));
+
     let abi_agrees = ADAPTER_ABI_VERSION == RUNTIME_SCALAR_ABI_VERSION;
     checks.push(Check {
         name: "abi",
@@ -439,6 +517,8 @@ mod tests {
                 "bridge-freshness",
                 "adapter-runtime",
                 "adapter-freshness",
+                "cps-worker",
+                "cps2cell",
                 "abi",
                 "abi-on-disk"
             ]
@@ -456,6 +536,16 @@ mod tests {
             .checks
             .iter()
             .any(|c| c.name == "adapter-runtime" && c.detail.contains("libavm_adapter_rt.rlib")));
+        // Neither helper is in the scratch layout, so both are reported as
+        // absent without deciding the status, and neither is ever run.
+        for name in ["cps-worker", "cps2cell"] {
+            let check = report.checks.iter().find(|c| c.name == name).unwrap();
+            assert!(!check.required, "{name}: {check:?}");
+            assert!(
+                !check.detail.is_empty(),
+                "{name} must say where it looked"
+            );
+        }
         // No checkout sources beside the scratch artifacts, so freshness is
         // explained rather than claimed.
         for name in ["bridge-freshness", "adapter-freshness"] {
@@ -463,6 +553,33 @@ mod tests {
             assert!(check.ok && !check.required, "{name}: {check:?}");
             assert!(check.detail.contains("not comparable"), "{}", check.detail);
         }
+    }
+
+    #[test]
+    fn a_present_helper_is_reported_by_path_and_a_missing_one_by_absence() {
+        let scratch = Scratch::new();
+        let helper = scratch.dir.join("cps_worker");
+        std::fs::write(&helper, "#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&helper).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&helper, perms).unwrap();
+        }
+
+        let found = helper_check(
+            "cps-worker",
+            vec![scratch.dir.join("absent"), helper.clone()],
+            "hint",
+        );
+        assert!(found.ok && !found.required, "{found:?}");
+        assert_eq!(found.detail, helper.display().to_string());
+
+        let absent = helper_check("cps-worker", vec![scratch.dir.join("absent")], "build it");
+        assert!(!absent.ok && !absent.required, "{absent:?}");
+        assert!(absent.detail.contains("not found"), "{}", absent.detail);
+        assert!(absent.detail.contains("build it"), "{}", absent.detail);
     }
 
     /// The one-on-disk failure this check exists for: the bridge predates the

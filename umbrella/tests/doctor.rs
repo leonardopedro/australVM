@@ -118,6 +118,10 @@ fn a_complete_layout_exits_zero_and_reports_every_check() {
             ("bridge-freshness".to_string(), true, false),
             ("adapter-runtime".to_string(), true, false),
             ("adapter-freshness".to_string(), true, false),
+            // Neither helper is in the scratch layout, and neither is run to
+            // find out: absence is reported and does not decide the status.
+            ("cps-worker".to_string(), false, false),
+            ("cps2cell".to_string(), false, false),
             ("abi".to_string(), true, true),
             // The scratch bridge/rlib are not ELF images or archives, so the
             // on-disk ABI comparison is an explained gap in the report.

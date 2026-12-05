@@ -83,7 +83,12 @@ installed prefix, which has no sources, says freshness is not comparable.
 `abi-on-disk` reads the `au_scalar_abi_v<n>` marker out of the bridge and the
 adapter-runtime rlib without mapping either: a different version, or an
 artifact that predates the marker, exits 1 naming the rebuild, and a file that
-is neither ELF nor an archive is reported as not comparable.
+is neither ELF nor an archive is reported as not comparable. It also reports the
+two helpers a run may spawn — `cps-worker` (`plan_lfi.md` L7's exec child) and
+`cps2cell` (the CPS converter) — resolved beside the front-end, in the bridge's
+release directory, on `PATH`, or through `AVM_CPS2CELL`, by presence only: it
+never runs either, because the worker executes target code and `cps2cell`
+builds a cell.
 
 A run checks the same marker before it uses an artifact, not just in `doctor`:
 the adapter-runtime rlib is checked before `rustc` links it, and the bridge the

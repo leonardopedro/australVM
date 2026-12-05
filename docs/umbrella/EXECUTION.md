@@ -3602,3 +3602,29 @@ freshness, `--allow-signer`). Those remain `D24` / `PLAN_avm_pkg.md` work, and
 `safestos/pkg` could not even resolve offline on this host (its lock pins
 `blake3 1.8.9`, which the local registry index lacks), so a signing integration
 could not have been verified here.
+
+### U25 — doctor reports the two helpers without running them (2026-12-05)
+
+`U25` item 2 names `cps_worker` (`plan_lfi.md` L7's exec child) and
+`cps2cell` (`PLAN_avm_pkg.md`'s CPS converter) as an *optional* report,
+"without running target code". `doctor` reported the front-end, bridge and
+adapter runtime only.
+
+It now reports both, resolved in the order the spawning stages resolve them:
+`cps_worker` beside the front-end, then in the bridge's release directory, then
+on `PATH`; `cps2cell` through `AVM_CPS2CELL`, then `PATH`, then the release
+directory. Both are **presence only** — `helper_check` stats and stops — because
+running either would contradict the report's own promise: the worker executes
+target code and `cps2cell` builds a cell. Both are non-required, so a missing
+one is a warning (`missing`) and does not decide the exit status.
+
+Measured 2026-12-05: `cargo test --locked --offline --lib` → **206 passed**
+(205 + the present/missing-helper test); `--lib -- doctor::` → **12 passed**;
+`cargo test --locked --offline --test doctor` → **4 passed**, its
+complete-layout expectation now naming `cps-worker` and `cps2cell` as
+reported-but-absent; `ASAN_UMBRELLA_LIB` → **1 pass, exit 0**
+(`asan: 206 passed`). The ASan pin moved 205 → 206.
+
+**Limit:** presence, not identity. It cannot tell whether a found `cps_worker`
+is the one this tree built, still less whether a found `cps2cell` matches the
+bridge beside it; neither carries a version marker this check reads.
