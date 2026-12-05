@@ -3290,9 +3290,10 @@ The weekly lane runs that file as its own step ("umbrella doctor (end to
 end)") after the pinned sanitizer cases, with the default features, because
 no harness case covers a command that spawns the binary; the lane's trigger
 list now includes `umbrella/src/doctor.rs` and `umbrella/tests/doctor.rs`, so an
-edit to either re-runs it. The lib count is now **170** under both the default and
+edit to either re-runs it. The lib count was **170** at that change under both the default and
 `--no-default-features` (`cargo test --no-default-features --lib -- --list` →
-`170 tests, 0 benchmarks`), so the nightly lane's `ASAN_UMBRELLA_LIB` pin moved
+`170 tests, 0 benchmarks`; it is **185** since the 2026-12-05 U25 patch below),
+so the nightly lane's `ASAN_UMBRELLA_LIB` pin moved
 from 162 to 170 (162 → 168 with `doctor`, 169 with the ABI comparison, 170 with
 the strict build-override policy), and the case was re-measured through the
 harness after each change: `python3 scripts/test-umbrella --case
@@ -3365,3 +3366,67 @@ adapters (a different argv, already environment-isolated the same way), and it
 is opt-in, so a run without the flag still records rather than refuses. The
 remaining PKG07 policy — binding the artifact's sha256/`DT_NEEDED` identity — is
 still U25 work.
+
+## U25 — provider identity, stale on-disk artifacts, and a relocatable prefix (2026-12-05)
+
+**Provider identity (item 1).** A selected artifact used to be a path plus the
+ELF/arch check, so nothing named the bytes a run would map or the native
+libraries those bytes pull in. `umbrella/src/elf.rs` reads both without clever
+trust in the loader: the SHA-256 of the file, and the `DT_NEEDED` names from the
+program headers' `PT_DYNAMIC` section (no section table, no mapping — mapping
+runs the library's initializer). `cargo_build` identifies the artifact after
+`validate_host_shared_library` and before anything maps it; the summary is
+printed (`sha256 …, DT_NEEDED: libc.so.6, …`) and carried in the `artifact`
+JSON event as `provider{path,sha256,needed}`.
+
+The binding is enforced at the cache boundary: `provider_build_cached` reads the
+identity from the copy a cache hit will map, and after `store_provider` re-reads
+the stored copy and refuses (invalidating the entry) when its identity differs
+from the built bytes. A build that is not authorized identifies its prebuilt
+provider the same way. Unit tests synthesize an ELF64 (string table plus
+`DT_NEEDED`), assert the parsed names, the digest and the refusals for
+non-ELF/truncated images.
+
+Limit: the dependency list is recorded, not resolved against a pinned loader
+search path, and open-fd pinning (the window between identity and `dlopen`)
+remains open.
+
+**Stale on-disk artifacts (item 2).** `doctor` used to only stat the bridge and
+adapter runtime, so a checkout holding an artifact older than its sources read
+as healthy. It now resolves the bridge at `[prefix]/lib/` first, then
+`safestos/cranelift/target/release`, then beside the front-end, and reports
+`bridge-freshness` and `adapter-freshness`: the artifact's mtime against the
+newest file under `safestos/cranelift/src` (or `safestos/adapter-rt/src`) plus
+the crate's `Cargo.toml`/`Cargo.lock`. A stale artifact is a required failure
+that names the newer source and the rebuild command (`make bridge`,
+`cargo build --manifest-path safestos/adapter-rt/Cargo.toml`). In an installed
+prefix the sources do not exist, so the check says "freshness not comparable"
+instead of claiming fresh. Limit: mtime-based by design, because no on-disk
+artifact carries a versioned symbol to read yet; a rebuild of unchanged sources
+leaves an artifact whose mtime is new, which is correctly fresh.
+
+**Relocatable prefix (item 2).** `scripts/install-umbrella --prefix DIR` stages
+the four pieces (`bin/umbrella`, `bin/austral`,
+`lib/libaustral_cranelift_bridge.so`, `lib/libavm_adapter_rt.rlib`) and exits 3
+naming the first missing one. The driver's default front-end is now resolved
+from the running executable (`<prefix>/bin/austral`) before the compile-time
+`CARGO_MANIFEST_DIR/../austral` fallback (`umbrella/src/layout.rs`), the
+front-end's `LD_LIBRARY_PATH` includes the prefix's `lib/`, and `doctor` reads
+the prefix bridge. `umbrella/tests/install_prefix.rs` installs a prefix, renames
+it, and runs the moved driver's `doctor` with `AUSTRAL_BIN` and
+`UMBRELLA_ADAPTER_RT_RLIB` removed: exit 0, every check detail under the new
+location, and no mention of the old one. The installer's refusals (missing
+front-end, missing `--prefix`) are separate cases. The suite is wired into the
+harness as the required `SUITE_UMBRELLA_INSTALL_PREFIX` case (3 tests).
+
+Measured 2026-12-05: `cargo test --locked --offline --lib` → **185 passed**
+(170 + elf 6 + layout 6 + doctor freshness 3); `cargo test --locked --offline
+--test doctor` → **4 passed**; `cargo test --locked --offline --test cli` →
+**10 passed**; `cargo test --locked --offline --test install_prefix` → **3
+passed**; `python3 scripts/test-umbrella --case SUITE_UMBRELLA_INSTALL_PREFIX
+--strict --json` → **1 pass, exit 0**; `python3 scripts/test-umbrella --case
+ASAN_UMBRELLA_LIB --strict --json` → **1 pass, exit 0** (`asan: 185 passed`).
+`ASAN_UMBRELLA_LIB`'s pin moved 170 → 185.
+
+Limit: the prefix carries no LFI `cps_worker`/`cps2cell`, no `avm-manifest`
+signing, and no `../austral`-free `--cratedir` default; those remain U25/U26.

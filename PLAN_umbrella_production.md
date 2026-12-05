@@ -28,10 +28,11 @@ orchestrator, and reconciles all shared seams with
   (re-locking `umbrella/Cargo.lock` and `fuzz/Cargo.lock` after the Cranelift
   0.131 → 0.138 bump, wired into `verify-invariants`) and `umbrella doctor`
   (`umbrella/src/doctor.rs`, now with the descriptor/runtime ABI comparison)
-  and the `PKG07` strict build policy (`--deny-build-overrides`) have landed;
-  sha256/`DT_NEEDED`/open-fd pinning, stale-artifact version detection,
-  `avm-manifest` integration, relocatable packaging, and tampering tests remain
-  open.
+  and the `PKG07` strict build policy (`--deny-build-overrides`) have landed,
+  as have provider sha256/`DT_NEEDED` identity, stale-on-disk artifact
+  detection in `doctor`, and a relocatable install prefix
+  (`scripts/install-umbrella`); open-fd pinning, `avm-manifest` integration,
+  and item 3's `RUSTFLAGS`/`LD_PRELOAD` tampering tests remain open.
 - **Shared seams shipped:** Distributed D08/D09/D17/D18 (`umbrella/src/{project,trust,frontend,main}.rs`,
   `umbrella/modules/{distributed_io,DistributedRequest.aum}`,
   `umbrella/tests/{distributed_request,distributed_tls}.rs`) and GPU G14
@@ -89,7 +90,7 @@ untrusted native binaries are outside target scope.
 
 | Area | Current implementation (measured 2026-12-04) | Production target |
 |---|---|---|
-| Build | `cargo.rs` selects exact package/target cdylib via `cargo metadata` + JSON stream (`build-finished`, `cdylib`, ELF arch validated in `U06b`); `process::run` bounded (8 MiB capture cap, 1 s pipe-drain grace); adapter builds use `Staging`; `--locked`/`--offline`/features/profile/target-dir CLI flags; JSON project schema (`schema: 1`, `deny_unknown_fields`); `scripts/check-lockfiles` guards Cranelift 0.138 lock alignment (`U25`); `--deny-build-overrides` refuses `RUSTFLAGS`/`RUSTC`/`CARGO_BUILD_TARGET` and `.cargo/config{,.toml}` before cargo (`PKG07`). Gap: no sha256/`DT_NEEDED` artifact-identity binding yet (`U25`) | Explicit locked/offline build with bounded child supervision, `build-finished` + target/ELF checks, strict wrapper/config policy, and staged build/check/run |
+| Build | `cargo.rs` selects exact package/target cdylib via `cargo metadata` + JSON stream (`build-finished`, `cdylib`, ELF arch validated in `U06b`); `process::run` bounded (8 MiB capture cap, 1 s pipe-drain grace); adapter builds use `Staging`; `--locked`/`--offline`/features/profile/target-dir CLI flags; JSON project schema (`schema: 1`, `deny_unknown_fields`); `scripts/check-lockfiles` guards Cranelift 0.138 lock alignment (`U25`); `--deny-build-overrides` refuses `RUSTFLAGS`/`RUSTC`/`CARGO_BUILD_TARGET` and `.cargo/config{,.toml}` before cargo (`PKG07`); the selected artifact's sha256 and `DT_NEEDED` names are read and reported (`U25`). Gap: no open-fd pinning between identity and `dlopen` yet (`U25`) | Explicit locked/offline build with bounded child supervision, `build-finished` + target/ELF checks, strict wrapper/config policy, and staged build/check/run |
 | Interop | Versioned descriptors (`abi scalar 1`, `abi buffer 1/2`, `abi handle 1`, `abi text 1`, checked `Option`/`Either`/`Result`). Generated adapter crates link `safestos/adapter-rt` (`avm-adapter-rt`, `U10b`: 559 KB, 0.23 s). `TextAdapter` wired in driver run path and `ordinary_library` demo passes (`U21`). General compiler-side Rust direct-import/type-oracle (`U32`) descoped | Lightweight `avm-adapter-rt` (<1 MB, seconds) for `trusted-native` wrappers; cell-level LFI ABI (`load_with_bti`, `linker.rs`) for Rust+`cap-std` modules linked through AustralVM |
 | Calls | `compile_entry_i64` verifies zero-arg `Int64` entry; typed export pins (`trusted.signatures`) + descriptor pins (`descriptor_sha256`); `run_entry` checks `JIT_PANIC` + `cranelift_last_error()` (`U15`/UR17 closed); call denial exits `1` (`U06b`). Gaps: JSON stage events incomplete, residual `RTLD_GLOBAL` fallback in no-project/legacy `bind` | Verified entry ABI, typed host status separated from all `i64` bit patterns, checked `JIT_PANIC`, multiple calls and declared argument shapes |
 | Values | Scalars (`Unit`/`Bool`/`Int32`/`Nat32`/`Int64`/`Nat64`/`Float32`/`Float64`), bounded byte buffers, `Option[T]`/`Either[L,R]`/`Result[T,E]` via `__checked`/`__free`, `abi text 1` (`&str` → `String`) in CLI + driver run path, linear `WidgetHandle`/`View`. General Rust methods/`Drop`/generics/compiler-emitted `abi text` descoped (no general umbrella compiler) | Checked scalars, bytes/text, `Option`/`Result`/`Either`, linear handles/views, and WASI-style opaque capability handles across AustralVM |
@@ -386,15 +387,15 @@ never authorization verdicts.
 | UR10 | Global `safestos_load_auth_manifest` merging | **Contained in production profile (`U23`, 2026-11-29).** Supervised `umbrella_worker` runs one generation per process with isolated manifest/provider/capability install; legacy in-process path still calls `safestos_load_auth_manifest` (UR20) |
 | UR11 | `JIT_PANIC` / last-error unchecked; no cdylib panic tests | **Closed (`U15` completion, 2026-11-28 + `U23`, 2026-11-29).** `run_entry` checks `JIT_PANIC` + `cranelift_last_error()`; native traps/hangs/crashes are isolated per worker in `umbrella_worker` |
 | UR12 | Prefix/lossy CLI parsing; wrong exit codes | **Closed (`cli.rs` + `U06b`, 2026-11-28).** Call denial now exits `1`, leaving exit `2` for usage errors |
-| UR13 | No `--locked`/offline; checkout path assumptions | **In progress (`U25`, started 2026-12-04).** `--locked`/`--offline`/cache, `scripts/check-lockfiles` (Cranelift 0.138 sync), and `umbrella doctor` (with the descriptor/runtime ABI comparison) landed;
-  stale-artifact version detection, `DT_NEEDED`/open-fd pinning, `avm-manifest` signing, and relocatable packaging remain |
+| UR13 | No `--locked`/offline; checkout path assumptions | **In progress (`U25`, started 2026-12-04).** `--locked`/`--offline`/cache, `scripts/check-lockfiles` (Cranelift 0.138 sync), and `umbrella doctor` (with the descriptor/runtime ABI comparison) landed, as have provider sha256/`DT_NEEDED` identity, stale-on-disk artifact detection, and a relocatable install prefix;
+  open-fd pinning, `avm-manifest` signing, and versioned on-disk ABI symbols remain |
 | UR14 | No umbrella test suite | **Closed (`U00b`, 2026-11-27 + `U24`, 2026-12-01).** All `umbrella/tests/*.rs` wired in `scripts/test-umbrella`; `build` (30/30), `robustness` (8/8), `mutation` (10/10), `nightly` (5/5 Miri/ASan), and 10 coverage-guided `fuzz/` targets active |
 
 ### 3.2 Findings (`UR15`–`UR24`) from the 2026-11-27 audit — reconciled 2026-12-04
 
 - **UR15 (P0 — Adapter link bloat & non-relocatable discovery):**
   `umbrella/src/adapters.rs:38-66` (`bridge_rlib()`) pulled the full Cranelift/Cedar/rustls/`unfer` graph (~585 MB per generation, ~20 min `cargo test` link time).
-  **Partially closed (`U10b` 2026-11-27 + `U25` `umbrella doctor` 2026-12-04):** generated adapters link `safestos/adapter-rt` (`avm-adapter-rt`, 559 KB in 0.23 s); relocatable install prefix packaging, stale-artifact ABI version detection (the descriptor/runtime comparison has landed), and open-fd pinning remain in **U25**.
+  **Partially closed (`U10b` 2026-11-27 + `U25` `umbrella doctor` 2026-12-04):** generated adapters link `safestos/adapter-rt` (`avm-adapter-rt`, 559 KB in 0.23 s); the relocatable install prefix (`scripts/install-umbrella` + `umbrella/src/layout.rs`) and stale-on-disk detection (`bridge-freshness`/`adapter-freshness`) landed on 2026-12-05, while versioned on-disk ABI symbols and open-fd pinning remain in **U25**.
 - **UR16 (P1 — Unwired child supervision, unbounded pipe drain & predictable adapter scratch):**
   **Closed (`U06b`, 2026-11-28):** `cargo_build`, `build_at`, `nm`, and `toolchain_probe` migrated to `process::run` (8 MiB capture limit, 1 s pipe-drain grace), and adapter builds use `Staging`.
 - **UR17 (P0 — `execute_function` / `JIT_PANIC` unchecked in driver):**
@@ -408,7 +409,7 @@ never authorization verdicts.
 - **UR21 (P1 — Test harness drift):**
   **Closed (`U00b`, 2026-11-27 + `U24`, 2026-12-01):** all integration suites and pinned counts are wired in `scripts/test-umbrella` (`build` 30/30, `robustness` 8/8, `mutation` 10/10, `nightly` 5/5); PR CI scheduling (`U28`) remains.
 - **UR22 (P1 — Sibling `../unfer` build coupling & lockfile drift):**
-  **Partially closed (`U00b` 2026-11-27 + `U25` `check-lockfiles` 2026-12-04):** `umbrella/Cargo.toml` isolates `--no-default-features` standalone builds while keeping `default = ["full-bridge", "cedar"]`; `scripts/check-lockfiles` catches `umbrella`/`fuzz` lock drift after bridge updates (`0.131 → 0.138`); `U25` packaging / `DT_NEEDED` binding and full `safestos/pkg` / `adapter-rt` lock awareness remain.
+  **Partially closed (`U00b` 2026-11-27 + `U25` `check-lockfiles` 2026-12-04):** `umbrella/Cargo.toml` isolates `--no-default-features` standalone builds while keeping `default = ["full-bridge", "cedar"]`; `scripts/check-lockfiles` catches `umbrella`/`fuzz` lock drift after bridge updates (`0.131 → 0.138`); `U25`'s `DT_NEEDED` identity and relocatable prefix landed on 2026-12-05; full `safestos/pkg` / `adapter-rt` lock awareness remains.
 - **UR23 (P2 — JIT memory-builtin lowering gap):**
   **Closed (`U22`, 2026-11-28):** `Compiler_cps.ml` lowers `positiveOffset`/`load`/`store` to `Add`, `Deref` (0x20), and `Store` (0x30), so `examples/modules/cap_fs` increments complete words in place without `__embed` and matches the independent `reference.rs` oracle.
 - **UR24 (P2 — Audit of `../rust` fork `c6f757802519a0fc2619dd79e0be879601899b06`):**
@@ -1946,9 +1947,11 @@ UTC.
 
 ### U25 — Lock artifact identity and package a relocatable toolchain
 **Status:** `implemented with gaps` (started 2026-12-04: item 1's lockfile
-identity half and strict build policy, and item 2's `umbrella doctor` diagnosis
-are in; version/sha256/`DT_NEEDED` binding, open-fd pinning, *detected* version
-mismatch, relocatable packaging, and item 3's tampering/prefix tests remain).
+identity half, provider sha256/`DT_NEEDED` identity and strict build policy, and
+item 2's `umbrella doctor` diagnosis, stale-on-disk detection and relocatable
+prefix are in; open-fd pinning, `avm-manifest`/`D24` alignment, versioned
+on-disk ABI symbols, and item 3's `RUSTFLAGS`/`LD_PRELOAD` tampering tests
+remain).
 **Depends:** U05/U06b/U07/U08/U10/U10b/U18.
 **Findings:** UR13/UR15/UR22. **Cases:** PKG01–PKG03/PKG07, AUT05.
 **Files:** **new** `umbrella doctor` command, bundle/install layout,
@@ -2022,6 +2025,52 @@ passed`, exit 0); `SUITE_UMBRELLA_CLI` pin 9 → 10. **Limit:** the policy is
 opt-in and covers only umbrella's own crate build, not generated-adapter
 `rustc` invocations; artifact sha256/`DT_NEEDED` binding remains open.
 See [`docs/umbrella/EXECUTION.md`](docs/umbrella/EXECUTION.md#u25--strict-build-override-policy-pkg07-2026-12-04).
+
+**Landed (2026-12-05, item 1's provider identity):** the selected path is no
+longer the identity. `umbrella/src/elf.rs` reads an ELF image's SHA-256 and its
+`DT_NEEDED` names from the dynamic section without mapping the library (mapping
+runs its initializer), and `cargo_build` identifies the artifact it selected
+before anything maps it. The identity is printed, carried in the `artifact`
+JSON event as `provider{path,sha256,needed}`, and read from the *copy* a cache
+hit will map; `store_provider` re-reads the stored copy and refuses when its
+identity differs from the built bytes, so a swap between build and store is a
+refusal rather than a mislabelled entry. A prebuilt provider (build not
+authorized) is identified the same way. Measured: `cargo test --locked --offline
+--lib -- elf::` 6 passed; full `--lib` 185 passed. **Limit:** the list is
+recorded, not resolved against a pinned loader path, and open-fd pinning (the
+TOCTOU window between identity and `dlopen`) is still open.
+
+**Landed (2026-12-05, item 2's stale-artifact detection):** `doctor` resolved
+the bridge only as `safestos/cranelift/target/release/…`, so a prefix or a
+stale checkout copy was invisible. It now resolves `[prefix]/lib/`, then the
+checkout path, then beside the front-end, and adds `bridge-freshness` and
+`adapter-freshness`: each compares the artifact's mtime with the newest source
+in `safestos/cranelift/src` or `safestos/adapter-rt/src` (plus `Cargo.toml` and
+`Cargo.lock`). An artifact older than its tree is a required failure naming the
+newer source and the rebuild command; in an installed prefix, where no sources
+exist, the check reports "freshness not comparable" instead of claiming fresh.
+Measured: the three new doctor tests (`a_bridge_older_than_its_sources_fails_the_report`,
+`a_bridge_newer_than_its_sources_is_fresh`,
+`an_adapter_runtime_older_than_its_sources_is_stale`) pass in the 185-test lib
+run. **Limit:** this is mtime-based, so a rebuild of unchanged sources leaves an
+older-looking artifact; it deliberately does not fail that case, because no
+cryptographic version symbol exists to read on disk yet.
+
+**Landed (2026-12-05, item 2's relocatable prefix):** `scripts/install-umbrella
+--prefix DIR` stages `bin/umbrella`, `bin/austral`,
+`lib/libaustral_cranelift_bridge.so` and `lib/libavm_adapter_rt.rlib`, and
+refuses (exit 3) a missing piece by name. The driver now resolves its front-end
+from the running executable (`<prefix>/bin/austral`) before the compile-time
+`CARGO_MANIFEST_DIR/../austral` fallback (`umbrella/src/layout.rs`), the
+front-end's `LD_LIBRARY_PATH` includes the prefix's `lib/`, and `doctor` reads
+the prefix bridge. `umbrella/tests/install_prefix.rs` installs a prefix, moves
+it, and runs the moved driver's `doctor` with `AUSTRAL_BIN` and
+`UMBRELLA_ADAPTER_RT_RLIB` removed: exit 0, every detail under the new path,
+and no mention of the old location; the installer's missing-piece and
+no-prefix refusals are separate cases (3 passed). The suite is wired as
+`SUITE_UMBRELLA_INSTALL_PREFIX` (required, 3 tests) in `scripts/test-umbrella`.
+**Limit:** the prefix carries no LFI `cps_worker`/`cps2cell`, `avm-manifest`
+signing, or `../austral`-free `--cratedir` default; those stay in U25/U26.
 
 **Accept:** Installed demo runs outside the source checkout; wrong versions or
 tampered transitive dependencies fail handshake before execution.
@@ -2266,7 +2315,7 @@ stated profile`; `experimental/unsupported`.
 | Shared seams: Distributed (`D08`/`D09`/`D17`/`D18`) & GPU (`G14`) | — | verified within stated scope (`D24` pending) | `umbrella/modules/{distributed_io,DistributedRequest.aum,GpuService.aum}`, `umbrella/tests/distributed_{request,tls}.rs` | `distributed_request` (1); `distributed_tls` (2); `G14` via `gpu.yml`; `D18` via `check-verification-profile` | Per-instance identity, pinned build/load, mTLS linear remote handles, `--liquid-required`, GPU service | `D24` claim/artifact manifest integrates in U25 |
 | U23 supervised workers | RUN01–RUN03/RUN06, API06 | implemented with gaps | `umbrella/src/worker.rs`, `umbrella/src/bin/umbrella_worker.rs`, `umbrella/tests/{worker_ipc,supervised}.rs` | `python3 scripts/test-umbrella --lane build --json` → 30/30 cases (2026-11-29; `SUITE_CAPSTD` re-run alone: 447 s) | One native generation per process; faults, deadlines, group kill, effects and capability verbs measured through the worker | Callback deadlock unreachable (no callback ABI); multi-module bundles refused; `revoke_all` has no module verb |
 | U24 fuzz, sanitize and mutation controls | HAR04, CPS05 | passed within stated profile | `umbrella/tests/fuzz_{frames,project,cli,cargo,descriptors}.rs`, `safestos/cranelift/tests/cps_fuzz.rs`, `safestos/adapter-rt/tests/fuzz_{status,handle_words}.rs`, `scripts/umbrella-mutation-controls`, `scripts/test-umbrella` (`robustness`/`mutation`/`nightly` lanes), `fuzz/fuzz_targets/{cargo_stream,descriptor,frames,project_json,cli,capabilities,net_policy,cache_key,preflight,trust_record}.rs` | `python3 scripts/test-umbrella --lane robustness --json` → 8/8 cases (2026-11-30); `--lane mutation --json` → 10/10 (1 160 624.8 ms); `--lane nightly --json` → 5/5 (181 208.2 ms); `--lane build --json` → 30/30, 0 fail, 0 gap, 3 426 921.4 ms (2026-12-01, identity `8dc6dfa9f18f`; an earlier attempt hit a full disk and a later one the lock entry `ef816085` deleted, both rerun green after restoring `unfer_protocol` in the bridge lock); `cargo +nightly fuzz run {cargo_stream,descriptor,frames} --fuzz-dir fuzz` → 200 986 / 223 068 / 231 396 execs, 0 crashes; 180 s runs (2026-12-01) → `descriptor` 1 169 929, `frames` 1 377 318 and `cli` 824 397 execs clean, `project_json` and `cargo_stream` crashed on real findings (fixed: TOML escaping in `auth_engine`; the cargo target's assertion decoded from the stream), then 120 s reruns of both → 565 946 / 713 897 execs, 0 crashes; minimized seed corpora 4 592 files (the `capabilities` and `net_policy` targets added 180 s / 1 310 651 and 1 320 218 exec runs, exit 0, minimized to a fixed point of 1 015 files; `net_policy`'s two runner failures found two parser defects (empty bracketed host, untrimmed host) and its corpus is now 1 505 files); `cargo +nightly miri test` adapter-rt 39 + `fuzz_frames` 3; ASan adapter-rt 39, umbrella lib 158, `worker_ipc` 19, no report | Fixed-seed corpora over IPC frames, CPS IR, project JSON, CLI, Cargo stream, descriptor text, status words and handle words; 10/10 mutation controls verify their detector and restore the tree; Miri/ASan are pinned lane cases with a runtime-announcement control | The fixed-seed corpora are not coverage-guided (a failure prints seed/shape/input); the coverage-guided `fuzz/` targets are bounded smoke runs with minimized committed corpora and saved crash inputs, and the weekly CI workflow's first runner run (push `46456682893`) passed `nightly-lane` but failed `fuzz` because the committed loop omitted `--fuzz-dir fuzz` (`Error: could not find a cargo project`), a fix that is in the working tree but uncommitted; a dispatch was not possible here (no `gh`/token); `std` uninstrumented, Cranelift/JIT and `supervised` outside Miri/ASan; nightly is not provisioned by the harness (explained gap) |
-| U25 lockfile identity + strict build policy (item 1, first half) | PKG01–03/PKG07, AUT05 | implemented with gaps | `umbrella/Cargo.lock`, `fuzz/Cargo.lock` regenerated to cranelift 0.138; `scripts/check-lockfiles`; `umbrella/src/doctor.rs` (`Action::Doctor`, the ABI comparison), `umbrella/src/interface.rs`'s equality test; `umbrella/src/cargo.rs` `deny_build_overrides`, `umbrella/src/{cli,main}.rs`, `umbrella/tests/cli.rs` | `bash scripts/check-lockfiles` (2 pass, exit 0); `--selftest` (3/3); gate `[pass] U25: …`; `cargo test --locked --offline --lib doctor::` (6 passed), the CLI test (1) and the ABI test (1); `cargo test --locked --offline --lib -- cargo:: cli::` (41 passed); `cargo test --locked --offline --test cli` (10 passed); `cargo test --no-default-features --lib -- --list` (170 tests); `python3 scripts/test-umbrella --case ASAN_UMBRELLA_LIB --strict --json` (1 pass, `asan: 170 passed`) | A lock that no longer satisfies its manifest is refused; a missing front-end/bridge fails `doctor`, a missing adapter runtime warns; a descriptor ABI that disagrees with the linked encoder exits 1; `--deny-build-overrides` refuses `RUSTFLAGS`/`RUSTC`/`CARGO_BUILD_TARGET` and `.cargo/config{,.toml}` before cargo spawns | sha256/`DT_NEEDED` binding, stale-on-disk version detection, open-fd pinning, packaging and item 3's tests are still pending |
+| U25 lockfile/provider identity, stale detection & relocatable prefix | PKG01–03/PKG07, AUT05 | implemented with gaps | `umbrella/Cargo.lock`, `fuzz/Cargo.lock` regenerated to cranelift 0.138; `scripts/check-lockfiles`; `umbrella/src/doctor.rs` (`Action::Doctor`, the ABI comparison), `umbrella/src/interface.rs`'s equality test; `umbrella/src/cargo.rs` `deny_build_overrides`, `umbrella/src/{cli,main}.rs`, `umbrella/tests/cli.rs`; `umbrella/src/{elf,layout,doctor}.rs`, `umbrella/tests/install_prefix.rs`, `scripts/install-umbrella` | `bash scripts/check-lockfiles` (2 pass, exit 0); `--selftest` (3/3); gate `[pass] U25: …`; `cargo test --locked --offline --lib doctor::` (6 passed), the CLI test (1) and the ABI test (1); `cargo test --locked --offline --lib -- cargo:: cli::` (41 passed); `cargo test --locked --offline --test cli` (10 passed); `cargo test --locked --offline --test install_prefix` (3 passed: the moved prefix finds every piece, and the installer refuses a missing front-end and a missing `--prefix`); `cargo test --no-default-features --lib -- --list` (185 tests); `python3 scripts/test-umbrella --case SUITE_UMBRELLA_INSTALL_PREFIX --strict --json` (1 pass, 3 tests); `python3 scripts/test-umbrella --case ASAN_UMBRELLA_LIB --strict --json` (1 pass, `asan: 185 passed`) | A lock that no longer satisfies its manifest is refused; a missing front-end/bridge fails `doctor`, a missing adapter runtime warns; a descriptor ABI that disagrees with the linked encoder exits 1; `--deny-build-overrides` refuses `RUSTFLAGS`/`RUSTC`/`CARGO_BUILD_TARGET` and `.cargo/config{,.toml}` before cargo spawns | open-fd pinning, versioned on-disk ABI symbols, `avm-manifest`/D24 alignment and item 3's `RUSTFLAGS`/`LD_PRELOAD` tampering tests are still pending |
 | U25 remaining + U26–U32 (excl. U32a/U32b) | PKG04–07, API08, ORC01–06 | pending | — | — | — | Remaining production & optional extension work |
 
 Copyable assignment prompt for the next execution turn:

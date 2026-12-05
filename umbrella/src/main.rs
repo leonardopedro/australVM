@@ -36,7 +36,8 @@ use austral_cranelift_bridge::{
     cranelift_last_error, execute_function, JIT_PANIC,
 };
 use umbrella::{
-    cache, cargo, cli, frontend, interface, policy, process, project, provider, trust, worker,
+    cache, cargo, cli, elf, frontend, interface, layout, policy, process, project, provider, trust,
+    worker,
 };
 
 /// U03's JSON event mode: stdout carries one typed event per line and human
@@ -217,15 +218,18 @@ fn with_defaults(cli: umbrella::cli::Cli) -> umbrella::cli::Cli {
     let here = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let mut cli = cli;
     if cli.austral.is_none() {
-        cli.austral = Some(
-            std::env::var_os("AUSTRAL_BIN")
-                .map(PathBuf::from)
-                // The stock front-end is the dune-built binary at the
-                // australVM root (the same one test-programs/runner.py
-                // invokes as "./austral"). Since umbrella is a submodule
-                // inside australVM, that root is one level up.
-                .unwrap_or_else(|| here.join("../austral")),
-        );
+        // U25: an installed prefix must not depend on where umbrella was
+        // compiled. The front-end is resolved from the running executable
+        // first (`<prefix>/bin/austral`), and only then from the checkout's
+        // compile-time path.
+        let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("umbrella"));
+        cli.austral = Some(layout::front_end(
+            None,
+            std::env::var_os("AUSTRAL_BIN").as_deref(),
+            &exe,
+            &here,
+            |path| path.is_file(),
+        ));
     }
     if cli.crate_dir.is_none() {
         cli.crate_dir = Some(here.join("modules/rscrate"));
@@ -343,24 +347,44 @@ fn build_wrapper_document(
 fn provider_build_cached(
     request: &cargo::BuildRequest,
     cache: Option<(&std::path::Path, &str)>,
-) -> Result<(PathBuf, bool), String> {
+) -> Result<(PathBuf, elf::Identity, bool), String> {
     let Some((root, key)) = cache else {
-        return cargo_build(request).map(|path| (path, false));
+        let (path, identity) = cargo_build(request)?;
+        return Ok((path, identity, false));
     };
     match cache::load_provider(root, key) {
-        Ok(Some(path)) => return Ok((path, true)),
+        Ok(Some(path)) => {
+            // The copy is what this run maps, so its identity is read from the
+            // copy rather than from the build that first produced it.
+            let identity = elf::identity(&path)?;
+            return Ok((path, identity, true));
+        }
         Ok(None) => {}
         Err(reason) => {
             eprintln!("umbrella: provider cache entry refused: {reason}");
             cache::invalidate_provider(root, key)?;
         }
     }
-    let built = cargo_build(request)?;
+    let (built, identity) = cargo_build(request)?;
     let cached = cache::store_provider(root, key, &built)?;
-    Ok((cached, false))
+    // The copy is what later runs map, so the bytes that were identified must
+    // be the bytes that were stored (a swap between the two is refused, not
+    // recorded under the earlier digest).
+    let stored = elf::identity(&cached)?;
+    if stored != identity {
+        let _ = cache::invalidate_provider(root, key);
+        return Err(format!(
+            "provider cache refused: {} was stored with sha256 {} but the built artifact was \
+             {}; the copy is not the artifact that was identified",
+            cached.display(),
+            stored.sha256,
+            identity.sha256
+        ));
+    }
+    Ok((cached, identity, false))
 }
 
-fn cargo_build(request: &cargo::BuildRequest) -> Result<PathBuf, String> {
+fn cargo_build(request: &cargo::BuildRequest) -> Result<(PathBuf, elf::Identity), String> {
     let crate_dir = &request.crate_dir;
     let mut metadata_cmd = Command::new("cargo");
     metadata_cmd
@@ -413,7 +437,12 @@ fn cargo_build(request: &cargo::BuildRequest) -> Result<PathBuf, String> {
     let selected = cargo::select_shared_artifact(&String::from_utf8_lossy(&out.stdout), &wanted)?;
     // BLD05: a foreign or non-ELF artifact is refused before anything maps it.
     cargo::validate_host_shared_library(&selected)?;
-    Ok(selected)
+    // U25: the selected path is not the identity. The digest and the native
+    // dependency list are read from the bytes that will be mapped, so the run
+    // names the artifact and its transitive native inputs instead of
+    // discovering them at load time.
+    let identity = elf::identity(&selected)?;
+    Ok((selected, identity))
 }
 
 // 2. `provider::ProviderSet::load` maps the admitted library RTLD_LOCAL and
@@ -866,7 +895,7 @@ fn main() {
     };
 
     // 1. cargo subprocess → artifact path (only when build is authorized).
-    let (cdylib, provider_cached) = if build_allowed {
+    let (cdylib, artifact_identity, provider_cached) = if build_allowed {
         // D09: the build is only attempted for the pinned dependency graph and
         // feature set. A mismatch is a refusal *here*, with no cargo process
         // started — building an arbitrary crate is executing its build scripts.
@@ -891,19 +920,37 @@ fn main() {
                     "umbrella: build not authorized; using prebuilt provider {}",
                     p.display()
                 );
-                (p, false)
+                // The prebuilt artifact is identified too: the identity is a
+                // property of the bytes a run would map, however they arrived.
+                let identity = match elf::identity(&p) {
+                    Ok(identity) => identity,
+                    Err(e) => die(e),
+                };
+                (p, identity, false)
             }
             None => die("build is not authorized and no prebuilt provider is declared"),
         }
     };
     if build_allowed {
         if provider_cached {
-            eprintln!("umbrella: provider cache hit; using {}", cdylib.display());
+            eprintln!(
+                "umbrella: provider cache hit; using {} ({})",
+                cdylib.display(),
+                artifact_identity.summary()
+            );
         } else {
-            eprintln!("umbrella: built {}", cdylib.display());
+            eprintln!(
+                "umbrella: built {} ({})",
+                cdylib.display(),
+                artifact_identity.summary()
+            );
         }
     } else {
-        eprintln!("umbrella: build not authorized; using {}", cdylib.display());
+        eprintln!(
+            "umbrella: build not authorized; using {} ({})",
+            cdylib.display(),
+            artifact_identity.summary()
+        );
     }
 
     // 2. explicit provider admission → declared exports bound to the exact
@@ -1139,6 +1186,13 @@ fn main() {
     }
     event(serde_json::json!({
         "event": "artifact",
+        // U25: the provider's identity, not just its path: the digest a
+        // project can pin and the native libraries it declares.
+        "provider": {
+            "path": cdylib.display().to_string(),
+            "sha256": artifact_identity.sha256,
+            "needed": artifact_identity.needed,
+        },
         "modules": artifacts.iter().map(|a| a.modules.iter().map(|p| p.display().to_string()).collect::<Vec<_>>()).collect::<Vec<_>>(),
         "module_names": module_names,
         "exports": exports,

@@ -101,17 +101,25 @@ pub fn compile(
 
     let mut cmd = Command::new(austral);
     // The dune-built front-end links libaustral_cranelift_bridge.so even in
-    // emit-only mode; the loader still has to find it.
-    if let Some(dir) = austral.parent() {
-        let bridge_dir = dir.join("safestos/cranelift/target/release");
-        if bridge_dir.join("libaustral_cranelift_bridge.so").exists() {
-            let mut lp = bridge_dir.display().to_string();
-            if let Some(old) = std::env::var_os("LD_LIBRARY_PATH") {
-                lp.push(':');
-                lp.push_str(&old.to_string_lossy());
-            }
-            cmd.env("LD_LIBRARY_PATH", lp);
+    // emit-only mode; the loader still has to find it. Both layouts answer:
+    // the checkout's `safestos/cranelift/target/release` and an installed
+    // prefix's `lib/` beside `bin/`.
+    let bridge_dirs = crate::layout::bridge_dirs(austral);
+    if !bridge_dirs.is_empty() {
+        let mut lp = std::env::join_paths(bridge_dirs.iter().map(|dir| dir.as_os_str()))
+            .map(|paths| paths.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| {
+                bridge_dirs
+                    .iter()
+                    .map(|dir| dir.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join(":")
+            });
+        if let Some(old) = std::env::var_os("LD_LIBRARY_PATH") {
+            lp.push(':');
+            lp.push_str(&old.to_string_lossy());
         }
+        cmd.env("LD_LIBRARY_PATH", lp);
     }
     // This mode must not depend on the advisory opt-out at all. Removing it
     // means an ambient value cannot turn a lowering failure into a pass.

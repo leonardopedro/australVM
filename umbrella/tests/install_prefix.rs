@@ -1,0 +1,192 @@
+//! A packaged umbrella prefix is relocatable (PLAN_umbrella_production U25,
+//! item 2).
+//!
+//! `scripts/install-umbrella` stages `bin/umbrella`, `bin/austral`,
+//! `lib/libaustral_cranelift_bridge.so` and `lib/libavm_adapter_rt.rlib`. The
+//! driver used to default its front-end to the compile-time checkout
+//! (`CARGO_MANIFEST_DIR/../austral`), so a copied prefix still pointed at the
+//! build machine. These tests package a prefix, *move* it, and run the moved
+//! driver with no `AUSTRAL_BIN`/`UMBRELLA_ADAPTER_RT_RLIB` in the environment:
+//! `doctor` must find every piece under the new location and exit 0.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+static NEXT: AtomicUsize = AtomicUsize::new(0);
+
+struct Scratch {
+    dir: PathBuf,
+}
+
+impl Scratch {
+    fn new() -> Self {
+        let dir = std::env::temp_dir().join(format!(
+            "umbrella-prefix-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        Scratch { dir }
+    }
+
+    /// The pieces the installer copies, in a directory that is not the prefix.
+    fn sources(&self) -> (PathBuf, PathBuf, PathBuf) {
+        let src = self.dir.join("sources");
+        std::fs::create_dir_all(&src).unwrap();
+        let austral = src.join("austral");
+        std::fs::write(&austral, "#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&austral).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&austral, perms).unwrap();
+        }
+        let bridge = src.join("libaustral_cranelift_bridge.so");
+        std::fs::write(&bridge, b"a staged bridge image").unwrap();
+        let rlib = src.join("libavm_adapter_rt.rlib");
+        std::fs::write(&rlib, b"a staged adapter runtime").unwrap();
+        (austral, bridge, rlib)
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn installer() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../scripts/install-umbrella")
+        .canonicalize()
+        .expect("scripts/install-umbrella")
+}
+
+fn install(prefix: &Path, scratch: &Scratch) -> std::process::Output {
+    let (austral, bridge, rlib) = scratch.sources();
+    Command::new("bash")
+        .arg(installer())
+        .arg("--prefix")
+        .arg(prefix)
+        .arg("--umbrella")
+        .arg(env!("CARGO_BIN_EXE_umbrella"))
+        .arg("--austral")
+        .arg(&austral)
+        .arg("--bridge")
+        .arg(&bridge)
+        .arg("--adapter-rt")
+        .arg(&rlib)
+        .output()
+        .expect("run the installer")
+}
+
+fn doctor(prefix: &Path) -> std::process::Output {
+    Command::new(prefix.join("bin/umbrella"))
+        .arg("--json")
+        .arg("doctor")
+        // The point of the test: no ambient path may substitute for the
+        // prefix's own layout.
+        .env_remove("AUSTRAL_BIN")
+        .env_remove("UMBRELLA_ADAPTER_RT_RLIB")
+        .output()
+        .expect("run the moved driver")
+}
+
+fn check<'a>(event: &'a serde_json::Value, name: &str) -> &'a serde_json::Value {
+    event["checks"]
+        .as_array()
+        .expect("checks")
+        .iter()
+        .find(|check| check["name"] == name)
+        .unwrap_or_else(|| panic!("no `{name}` check in {event}"))
+}
+
+#[test]
+fn a_moved_prefix_finds_every_piece_under_its_new_location() {
+    let scratch = Scratch::new();
+    let staged = scratch.dir.join("stage");
+    let out = install(&staged, &scratch);
+    assert!(
+        out.status.success(),
+        "installer failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    for relative in [
+        "bin/umbrella",
+        "bin/austral",
+        "lib/libaustral_cranelift_bridge.so",
+        "lib/libavm_adapter_rt.rlib",
+    ] {
+        assert!(staged.join(relative).is_file(), "missing {relative}");
+    }
+
+    let moved = scratch.dir.join("relocated/elsewhere");
+    std::fs::create_dir_all(moved.parent().unwrap()).unwrap();
+    std::fs::rename(&staged, &moved).expect("move the prefix");
+
+    let out = doctor(&moved);
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert_eq!(out.status.code(), Some(0), "stderr: {stderr}\nstdout: {stdout}");
+    let event: serde_json::Value = serde_json::from_str(stdout.trim()).expect("one JSON event");
+    assert_eq!(event["event"], "doctor");
+    assert_eq!(event["ok"], true);
+    assert_eq!(
+        check(&event, "front-end")["detail"],
+        moved.join("bin/austral").display().to_string()
+    );
+    assert_eq!(
+        check(&event, "bridge")["detail"],
+        moved.join("lib/libaustral_cranelift_bridge.so").display().to_string()
+    );
+    assert_eq!(
+        check(&event, "adapter-runtime")["detail"],
+        moved.join("lib/libavm_adapter_rt.rlib").display().to_string()
+    );
+
+    // Relocatable means no reference to where it was staged survives, in the
+    // report or on any path it names.
+    assert!(
+        !stdout.contains(&staged.display().to_string()),
+        "the moved prefix still names its old location: {stdout}"
+    );
+    assert!(!stderr.contains(&staged.display().to_string()), "{stderr}");
+}
+
+#[test]
+fn the_installer_refuses_a_missing_front_end_by_name() {
+    let scratch = Scratch::new();
+    let (austral, bridge, rlib) = scratch.sources();
+    std::fs::remove_file(&austral).unwrap();
+    let prefix = scratch.dir.join("broken");
+    let out = Command::new("bash")
+        .arg(installer())
+        .arg("--prefix")
+        .arg(&prefix)
+        .arg("--umbrella")
+        .arg(env!("CARGO_BIN_EXE_umbrella"))
+        .arg("--austral")
+        .arg(&austral)
+        .arg("--bridge")
+        .arg(&bridge)
+        .arg("--adapter-rt")
+        .arg(&rlib)
+        .output()
+        .expect("run the installer");
+    assert_eq!(out.status.code(), Some(3));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("austral front-end"), "{stderr}");
+    assert!(!prefix.join("bin/umbrella").exists(), "a refused install wrote nothing");
+}
+
+#[test]
+fn the_installer_requires_a_prefix() {
+    let out = Command::new("bash")
+        .arg(installer())
+        .output()
+        .expect("run the installer");
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("--prefix DIR is required"));
+}

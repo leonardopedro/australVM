@@ -76,6 +76,17 @@ with `--manifest`), `--manifest <toml>`, `--entry <name>` (default `compute`),
 `doctor.aum`, `./doctor` and `mods/doctor` remain module paths); `--austral`,
 `AUSTRAL_BIN` and `--json` apply to it. It reports the installed ABI/schema
 versions, not just paths, and never runs the front-end, cargo or target code.
+It also resolves the bridge at `<prefix>/lib/` first and reports
+`bridge-freshness`/`adapter-freshness`: an on-disk artifact older than the
+sources beside it fails (naming the newer source and the rebuild), while an
+installed prefix, which has no sources, says freshness is not comparable.
+
+A run prints the selected provider's identity — `sha256` and `DT_NEEDED` — and
+carries it in the `artifact` JSON event as `provider{path,sha256,needed}`.
+`scripts/install-umbrella --prefix DIR` stages a relocatable prefix
+(`bin/umbrella`, `bin/austral`, `lib/libaustral_cranelift_bridge.so`,
+`lib/libavm_adapter_rt.rlib`); the driver finds its front-end beside itself, so
+the prefix keeps working after it is moved.
 
 ## Known remaining limits (see `../PLAN_umbrella_production.md` §3 & §6)
 

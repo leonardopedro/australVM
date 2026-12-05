@@ -86,6 +86,7 @@ REQUIRED_CASES = {
         "SUITE_UMBRELLA_ENTRY",
         "SUITE_UMBRELLA_DRIVER",
         "SUITE_UMBRELLA_CARGO",
+        "SUITE_UMBRELLA_INSTALL_PREFIX",
         "SUITE_SCALAR_ABI",
         "SUITE_UMBRELLA_INTERFACE",
         "SUITE_UMBRELLA_SCALARS",
@@ -141,7 +142,7 @@ ADAPTER_RT_DIR = os.path.join(ROOT, "safestos", "adapter-rt")
 # U24 item 2. `passed` is the count each toolchain run pinned when it was
 # measured (docs/umbrella/EXECUTION.md, 2026-11-30): Miri 39 on the adapter
 # runtime (its 35 unit tests plus the status and handle-word corpora, 2 + 2)
-# and 3 on the frame corpus; ASan 39 / 170 / 19. ASan needs a concrete
+# and 3 on the frame corpus; ASan 39 / 185 / 19. ASan needs a concrete
 # target, given at run time from `rustc +nightly -vV`'s host, because
 # `-Zsanitizer` refuses to infer one. `verbosity=1` is not decoration: it makes
 # the runtime announce itself, which is the positive control that the binary
@@ -173,9 +174,11 @@ NIGHTLY = {
         "miri": False,
         "args": ["--no-default-features", "--lib"],
         # 162 at U24, plus U25 doctor's 5 module tests and its CLI test,
-        # plus the descriptor/runtime ABI comparison test (169) and the
-        # strict build-override policy test (170).
-        "passed": 170,
+        # plus the descriptor/runtime ABI comparison test (169), the
+        # strict build-override policy test (170), the U25 ELF identity
+        # (6) and layout (6) modules, and doctor's three freshness tests
+        # (185).
+        "passed": 185,
         "asan_options": "detect_leaks=1:verbosity=1",
     },
     "ASAN_UMBRELLA_WORKER_IPC": {
@@ -354,6 +357,15 @@ SUITES = {
         os.path.join(ROOT, "umbrella", "Cargo.toml"),
         ["--bin", "umbrella"],
         2,
+        False,
+    ),
+    # U25 item 2: `scripts/install-umbrella` stages a prefix, the test moves it
+    # and runs the moved driver's `doctor` with no ambient paths — the packaging
+    # claim, measured rather than asserted.
+    "SUITE_UMBRELLA_INSTALL_PREFIX": (
+        os.path.join(ROOT, "umbrella", "Cargo.toml"),
+        ["--test", "install_prefix"],
+        3,
         False,
     ),
     "SUITE_UMBRELLA_CARGO": (

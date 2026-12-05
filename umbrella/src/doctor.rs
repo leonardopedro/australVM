@@ -20,14 +20,20 @@
 //! links encodes with (`avm_adapter_rt::adapters::SCALAR_ABI_VERSION`, through
 //! the bridge's re-export), so a binary linked against a different runtime
 //! says so instead of writing wrappers the encoder cannot decode. The buffer
-//! transport has no runtime counterpart — its version is this binary's — and
-//! a check against *on-disk* artifacts (a stale `.so`) would need a versioned
-//! symbol to read, which none of them carries; that seam stays a U25 gap
-//! rather than being faked here.
+//! transport has no runtime counterpart — its version is this binary's.
+//!
+//! An on-disk artifact can also be *stale*: `safestos/cranelift/target/release`
+//! can hold a `.so` older than the sources beside it, and the run then executes
+//! a build the tree no longer describes. `bridge-freshness` and
+//! `adapter-freshness` compare the artifact's mtime with the newest file of the
+//! crate that should have produced it. In an installed prefix those sources do
+//! not exist, and the check says freshness is not comparable instead of
+//! claiming it.
 
 use std::path::{Path, PathBuf};
 
 use crate::interface::{ADAPTER_ABI_VERSION, BUFFER_ABI_VERSION};
+use crate::layout::{self, Freshness};
 
 /// The scalar ABI number the *linked* adapter runtime encodes with. Reading it
 /// from the crate rather than retyping it is the point of the `abi` check.
@@ -74,14 +80,72 @@ fn is_executable(path: &Path) -> bool {
 }
 
 /// The bridge shared library the front-end links, resolved the way
-/// `frontend::compile` resolves it: beside the front-end binary, under
+/// `frontend::compile` resolves it: the prefix's `lib/` first, then under
 /// `safestos/cranelift/target/release`. That is the layout `make bridge`
-/// leaves in a checkout and `make install` produces in a prefix.
+/// leaves in a checkout and `scripts/install-umbrella` produces in a prefix.
 fn bridge_path(austral: &Path) -> PathBuf {
-    austral
-        .parent()
-        .unwrap_or_else(|| Path::new("."))
-        .join("safestos/cranelift/target/release/libaustral_cranelift_bridge.so")
+    let candidates = layout::bridge_candidates(austral);
+    candidates
+        .iter()
+        .find(|candidate| candidate.is_file())
+        .cloned()
+        .unwrap_or_else(|| candidates.last().cloned().unwrap_or_default())
+}
+
+/// A staleness check: an on-disk artifact that is older than the sources it
+/// should have been built from is the silent failure this diagnosis exists for
+/// — the build looks present and runs code that predates the tree. An
+/// installed prefix has no sources to compare, which is reported instead of
+/// being read as fresh.
+fn freshness_check(
+    name: &'static str,
+    artifact: &Path,
+    sources: Option<Vec<PathBuf>>,
+    rebuild: &str,
+) -> Check {
+    match sources {
+        None => Check {
+            name,
+            required: false,
+            ok: true,
+            detail: format!(
+                "{} has no checkout sources beside it (installed prefix); freshness not comparable",
+                artifact.display()
+            ),
+        },
+        Some(sources) => match layout::freshness(artifact, &sources) {
+            Freshness::NoSources => Check {
+                name,
+                required: false,
+                ok: true,
+                detail: format!(
+                    "no source files to compare with {}; freshness not comparable",
+                    artifact.display()
+                ),
+            },
+            Freshness::Fresh => Check {
+                name,
+                required: true,
+                ok: true,
+                detail: format!(
+                    "{} is at least as new as its sources",
+                    artifact.display()
+                ),
+            },
+            Freshness::Stale { source, modified } => Check {
+                name,
+                required: true,
+                ok: false,
+                detail: format!(
+                    "{} predates {} ({}); the on-disk artifact is older than the tree it 
+                     should have been built from — rebuild: {rebuild}",
+                    artifact.display(),
+                    source.display(),
+                    layout::display_time(modified)
+                ),
+            },
+        },
+    }
 }
 
 /// Diagnose a layout. `adapter_rt` is `adapters::adapter_rt_rlib()`'s result:
@@ -125,8 +189,16 @@ pub fn diagnose(austral: &Path, adapter_rt: Result<PathBuf, String>) -> Report {
             )
         },
     });
+    if bridge_present {
+        checks.push(freshness_check(
+            "bridge-freshness",
+            &bridge,
+            layout::bridge_sources(&bridge),
+            "make bridge",
+        ));
+    }
 
-    checks.push(match adapter_rt {
+    checks.push(match &adapter_rt {
         Ok(path) => Check {
             name: "adapter-runtime",
             required: false,
@@ -140,6 +212,14 @@ pub fn diagnose(austral: &Path, adapter_rt: Result<PathBuf, String>) -> Report {
             detail: format!("{reason} (only needed for --build-wrappers)"),
         },
     });
+    if let Ok(path) = &adapter_rt {
+        checks.push(freshness_check(
+            "adapter-freshness",
+            path,
+            layout::adapter_rt_sources(path),
+            "cargo build --manifest-path safestos/adapter-rt/Cargo.toml",
+        ));
+    }
 
     let abi_agrees = ADAPTER_ABI_VERSION == RUNTIME_SCALAR_ABI_VERSION;
     checks.push(Check {
@@ -220,11 +300,108 @@ mod tests {
         let report = diagnose(&scratch.austral(), Ok(rlib.clone()));
         assert!(report.ok(), "{report:?}");
         let names: Vec<_> = report.checks.iter().map(|c| c.name).collect();
-        assert_eq!(names, vec!["front-end", "bridge", "adapter-runtime", "abi"]);
+        assert_eq!(
+            names,
+            vec![
+                "front-end",
+                "bridge",
+                "bridge-freshness",
+                "adapter-runtime",
+                "adapter-freshness",
+                "abi"
+            ]
+        );
         assert!(report
             .checks
             .iter()
             .any(|c| c.name == "adapter-runtime" && c.detail.contains("libavm_adapter_rt.rlib")));
+        // No checkout sources beside the scratch artifacts, so freshness is
+        // explained rather than claimed.
+        for name in ["bridge-freshness", "adapter-freshness"] {
+            let check = report.checks.iter().find(|c| c.name == name).unwrap();
+            assert!(check.ok && !check.required, "{name}: {check:?}");
+            assert!(check.detail.contains("not comparable"), "{}", check.detail);
+        }
+    }
+
+    /// The one-on-disk failure this check exists for: the bridge predates the
+    /// sources beside it, so the run would execute a build the tree no longer
+    /// describes.
+    #[test]
+    fn a_bridge_older_than_its_sources_fails_the_report() {
+        let scratch = Scratch::new();
+        let source = scratch.dir.join("safestos/cranelift/src/lib.rs");
+        std::fs::create_dir_all(source.parent().unwrap()).unwrap();
+        std::fs::write(&source, b"fn main() {}").unwrap();
+        let bridge = scratch
+            .dir
+            .join("safestos/cranelift/target/release/libaustral_cranelift_bridge.so");
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+        let file = std::fs::File::options().write(true).open(&bridge).unwrap();
+        file.set_times(std::fs::FileTimes::new().set_modified(old))
+            .unwrap();
+        drop(file);
+
+        let report = diagnose(&scratch.austral(), Ok(scratch.dir.join("libavm_adapter_rt.rlib")));
+        assert!(!report.ok(), "a stale bridge must decide the status");
+        let check = report
+            .checks
+            .iter()
+            .find(|c| c.name == "bridge-freshness")
+            .unwrap();
+        assert!(check.required && !check.ok, "{check:?}");
+        assert!(check.detail.contains("safestos/cranelift/src/lib.rs"), "{}", check.detail);
+        assert!(check.detail.contains("make bridge"), "{}", check.detail);
+    }
+
+    #[test]
+    fn a_bridge_newer_than_its_sources_is_fresh() {
+        let scratch = Scratch::new();
+        let source = scratch.dir.join("safestos/cranelift/src/lib.rs");
+        std::fs::create_dir_all(source.parent().unwrap()).unwrap();
+        std::fs::write(&source, b"fn main() {}").unwrap();
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+        let file = std::fs::File::options().write(true).open(&source).unwrap();
+        file.set_times(std::fs::FileTimes::new().set_modified(old))
+            .unwrap();
+        drop(file);
+
+        let report = diagnose(&scratch.austral(), Ok(scratch.dir.join("libavm_adapter_rt.rlib")));
+        assert!(report.ok(), "{report:?}");
+        let check = report
+            .checks
+            .iter()
+            .find(|c| c.name == "bridge-freshness")
+            .unwrap();
+        assert!(check.ok && check.required, "{check:?}");
+        assert!(check.detail.contains("at least as new"), "{}", check.detail);
+    }
+
+    #[test]
+    fn an_adapter_runtime_older_than_its_sources_is_stale() {
+        let scratch = Scratch::new();
+        let rlib = scratch.dir.join("libavm_adapter_rt.rlib");
+        let source = scratch.dir.join("safestos/adapter-rt/src/lib.rs");
+        std::fs::create_dir_all(source.parent().unwrap()).unwrap();
+        std::fs::write(&source, b"pub fn a() {}").unwrap();
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+        let file = std::fs::File::options().write(true).open(&rlib).unwrap();
+        file.set_times(std::fs::FileTimes::new().set_modified(old))
+            .unwrap();
+        drop(file);
+
+        let report = diagnose(&scratch.austral(), Ok(rlib));
+        let check = report
+            .checks
+            .iter()
+            .find(|c| c.name == "adapter-freshness")
+            .unwrap();
+        assert!(!check.ok && check.required, "{check:?}");
+        assert!(
+            check.detail.contains("safestos/adapter-rt/src/lib.rs"),
+            "{}",
+            check.detail
+        );
     }
 
     #[test]

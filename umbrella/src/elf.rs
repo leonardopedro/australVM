@@ -1,0 +1,390 @@
+//! Artifact identity for a built provider (PLAN_umbrella_production U25,
+//! item 1).
+//!
+//! A path and a filename are not an identity: cargo can rebuild the same
+//! `librscrate.so` path from different sources, a cache entry can be replaced
+//! between the build and the mapping, and a shared library carries native
+//! dependencies the rest of the evidence never names. This module reads the
+//! two facts that make the artifact identifiable:
+//!
+//! * its SHA-256, the same digest `trust::verify_library` pins; and
+//! * its `DT_NEEDED` entries, read from the ELF's dynamic section *without*
+//!   mapping the library (mapping runs its initializer).
+//!
+//! The digest alone is what a project pins; the dependency list is recorded
+//! beside it so a run names the native code the artifact will pull in instead
+//! of discovering it at load time. Neither is a signature: they say which
+//! bytes and which native dependencies were admitted, not that the code is
+//! safe to call.
+
+use std::path::{Path, PathBuf};
+
+use crate::trust::sha256_bytes;
+
+/// What an artifact is: the digest of its bytes and the native libraries it
+/// declares. `needed` is empty on a platform without ELF dynamic sections.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Identity {
+    pub sha256: String,
+    pub needed: Vec<String>,
+}
+
+impl Identity {
+    /// A one-line, JSON-free rendering for the run's stderr.
+    pub fn summary(&self) -> String {
+        let needed = if self.needed.is_empty() {
+            "no ELF DT_NEEDED entries".to_string()
+        } else {
+            format!("DT_NEEDED: {}", self.needed.join(", "))
+        };
+        format!("sha256 {}, {needed}", self.sha256)
+    }
+}
+
+/// Read an artifact's identity. On Linux the file must be an ELF image whose
+/// dynamic section can be parsed: a library whose dependencies cannot be read
+/// has not been identified, so this refuses rather than returning an empty
+/// list. Other platforms record the digest only — they have no `DT_NEEDED`.
+pub fn identity(path: &Path) -> Result<Identity, String> {
+    let bytes = std::fs::read(path)
+        .map_err(|e| format!("cannot read artifact {}: {e}", path.display()))?;
+    let sha256 = sha256_bytes(&bytes);
+    if cfg!(target_os = "linux") {
+        let needed = needed(&bytes).map_err(|e| {
+            format!(
+                "cannot read the native dependencies of {}: {e}",
+                path.display()
+            )
+        })?;
+        Ok(Identity { sha256, needed })
+    } else {
+        Ok(Identity {
+            sha256,
+            needed: Vec::new(),
+        })
+    }
+}
+
+/// The `DT_NEEDED` names of an ELF image, in dynamic-section order.
+///
+/// Only the header, the program headers and the two dynamic segments are read;
+/// no section table is consulted, so a stripped library still answers.
+pub fn needed(bytes: &[u8]) -> Result<Vec<String>, String> {
+    let image = Image::parse(bytes)?;
+    image.needed()
+}
+
+struct Image<'a> {
+    bytes: &'a [u8],
+    /// `(p_type, p_offset, p_vaddr, p_filesz)` for every program header.
+    segments: Vec<(u32, u64, u64, u64)>,
+}
+
+const PT_LOAD: u32 = 1;
+const PT_DYNAMIC: u32 = 2;
+const DT_NULL: i64 = 0;
+const DT_NEEDED: i64 = 1;
+const DT_STRTAB: i64 = 5;
+const DT_STRSZ: i64 = 10;
+
+fn read_u16(bytes: &[u8], at: usize) -> Result<u16, String> {
+    bytes
+        .get(at..at + 2)
+        .map(|s| u16::from_le_bytes([s[0], s[1]]))
+        .ok_or_else(|| "ELF header is truncated".to_string())
+}
+
+fn read_u32(bytes: &[u8], at: usize) -> Result<u32, String> {
+    bytes
+        .get(at..at + 4)
+        .map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+        .ok_or_else(|| "ELF header is truncated".to_string())
+}
+
+fn read_u64(bytes: &[u8], at: usize) -> Result<u64, String> {
+    bytes
+        .get(at..at + 8)
+        .map(|s| {
+            u64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]])
+        })
+        .ok_or_else(|| "ELF header is truncated".to_string())
+}
+
+/// Read an unsigned field of `width` bytes (4 for ELF32, 8 for ELF64).
+fn read_word(bytes: &[u8], at: usize, width: usize) -> Result<u64, String> {
+    match width {
+        4 => read_u32(bytes, at).map(u64::from),
+        8 => read_u64(bytes, at),
+        _ => Err(format!("unsupported ELF word width {width}")),
+    }
+}
+
+fn read_tag(word: &[u8]) -> Result<i64, String> {
+    match word.len() {
+        4 => Ok(i32::from_le_bytes([word[0], word[1], word[2], word[3]]) as i64),
+        8 => Ok(i64::from_le_bytes([
+            word[0], word[1], word[2], word[3], word[4], word[5], word[6], word[7],
+        ])),
+        _ => Err("truncated dynamic entry".to_string()),
+    }
+}
+
+impl<'a> Image<'a> {
+    fn parse(bytes: &'a [u8]) -> Result<Self, String> {
+        if bytes.get(..4) != Some(b"\x7fELF") {
+            return Err("not an ELF image".to_string());
+        }
+        let class = *bytes.get(4).ok_or("ELF header is truncated")?;
+        if class != 1 && class != 2 {
+            return Err(format!("unknown ELF class {class}"));
+        }
+        if bytes.get(5) != Some(&1) {
+            return Err("not a little-endian ELF image".to_string());
+        }
+        let (phoff_at, phentsize_at, phnum_at) = match class {
+            1 => (28, 42, 44),
+            _ => (32, 54, 56),
+        };
+        let phoff = read_word(bytes, phoff_at, if class == 1 { 4 } else { 8 })? as usize;
+        let phentsize = read_u16(bytes, phentsize_at)? as usize;
+        let phnum = read_u16(bytes, phnum_at)? as usize;
+        let mut segments = Vec::with_capacity(phnum);
+        for index in 0..phnum {
+            let at = phoff + index * phentsize;
+            let p_type = read_u32(bytes, at)?;
+            let (offset_at, vaddr_at, filesz_at) = if class == 1 {
+                (4, 8, 16)
+            } else {
+                (8, 16, 32)
+            };
+            let width = if class == 1 { 4 } else { 8 };
+            let p_offset = read_word(bytes, at + offset_at, width)?;
+            let p_vaddr = read_word(bytes, at + vaddr_at, width)?;
+            let p_filesz = read_word(bytes, at + filesz_at, width)?;
+            segments.push((p_type, p_offset, p_vaddr, p_filesz));
+        }
+        Ok(Image { bytes, segments })
+    }
+
+    fn file_offset(&self, vaddr: u64) -> Option<u64> {
+        for &(p_type, p_offset, p_vaddr, p_filesz) in &self.segments {
+            if p_type == PT_LOAD && vaddr >= p_vaddr && vaddr < p_vaddr + p_filesz {
+                return Some(p_offset + (vaddr - p_vaddr));
+            }
+        }
+        None
+    }
+
+    fn dynamic(&self) -> Option<(usize, usize)> {
+        self.segments
+            .iter()
+            .find(|(p_type, ..)| *p_type == PT_DYNAMIC)
+            .map(|&(_, offset, _, filesz)| (offset as usize, filesz as usize))
+    }
+
+    fn needed(&self) -> Result<Vec<String>, String> {
+        let Some((start, size)) = self.dynamic() else {
+            // A static image (or one with no dynamic section) declares no
+            // native dependencies; that is an answer, not a parse failure.
+            return Ok(Vec::new());
+        };
+        let end = start
+            .checked_add(size)
+            .filter(|end| *end <= self.bytes.len())
+            .ok_or_else(|| "dynamic section runs past the end of the file".to_string())?;
+        let width = 8;
+        let entry = width * 2;
+        let mut strtab: Option<(u64, u64)> = None;
+        let mut wanted: Vec<u64> = Vec::new();
+        let mut cursor = start;
+        // A no-op second pass is avoided by reading DT_STRTAB first; it is
+        // always written before the entries that use it, and the loop below
+        // resolves them after it has the whole table.
+        while cursor + entry <= end {
+            let tag = read_tag(&self.bytes[cursor..cursor + width])?;
+            let value = read_word(self.bytes, cursor + width, width)?;
+            cursor += entry;
+            if tag == DT_NULL {
+                break;
+            }
+            match tag {
+                DT_NEEDED => wanted.push(value),
+                DT_STRTAB => {
+                    let (_, current) = strtab.unwrap_or((0, 0));
+                    strtab = Some((value, current));
+                }
+                DT_STRSZ => {
+                    let (current, _) = strtab.unwrap_or((0, value));
+                    strtab = Some((current, value));
+                }
+                _ => {}
+            }
+        }
+        if wanted.is_empty() {
+            return Ok(Vec::new());
+        }
+        let (address, size) = strtab.ok_or_else(|| {
+            "dynamic section names DT_NEEDED entries but no DT_STRTAB/DT_STRSZ".to_string()
+        })?;
+        let table_offset = self
+            .file_offset(address)
+            .ok_or_else(|| "DT_STRTAB address is not inside a loadable segment".to_string())?
+            as usize;
+        let table_end = table_offset
+            .checked_add(size as usize)
+            .filter(|end| *end <= self.bytes.len())
+            .ok_or_else(|| "DT_STRTAB runs past the end of the file".to_string())?;
+        let mut names = Vec::with_capacity(wanted.len());
+        for offset in wanted {
+            let at = table_offset + offset as usize;
+            if at >= table_end {
+                return Err(format!(
+                    "DT_NEEDED name offset {offset} is outside DT_STRTAB"
+                ));
+            }
+            let rest = &self.bytes[at..table_end];
+            let len = rest
+                .iter()
+                .position(|byte| *byte == 0)
+                .ok_or_else(|| "DT_NEEDED name is not NUL-terminated in DT_STRTAB".to_string())?;
+            names.push(String::from_utf8_lossy(&rest[..len]).into_owned());
+        }
+        Ok(names)
+    }
+}
+
+/// Locate the checkout that owns an artifact, if any: the nearest ancestor
+/// holding a bridge or adapter-runtime source tree (both artifacts live in the
+/// same checkout). An installed prefix has no such ancestor, which is how
+/// `doctor` tells "no sources to compare" from "fresh".
+pub fn checkout_root(artifact: &Path) -> Option<PathBuf> {
+    for ancestor in artifact.ancestors().take(8) {
+        if ancestor.join("safestos/cranelift/src").is_dir()
+            || ancestor.join("safestos/adapter-rt/src").is_dir()
+        {
+            return Some(ancestor.to_path_buf());
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn put(bytes: &mut [u8], at: usize, value: u64, width: usize) {
+        let raw = value.to_le_bytes();
+        bytes[at..at + width].copy_from_slice(&raw[..width]);
+    }
+
+    /// A minimal ELF64 with one PT_LOAD holding the string table and a
+    /// PT_DYNAMIC naming two libraries. Layout: header (64), two program
+    /// headers (56 each), then `.dynstr` and `.dynamic` inside the load.
+    fn image() -> Vec<u8> {
+        let phoff = 64usize;
+        let dynstr_at = 64 + 2 * 56; // 176
+        let dynstr = b"libc.so.6\0libgcc_s.so.1\0";
+        let dynamic_at = dynstr_at + dynstr.len();
+        let dynamic_len = 5 * 16; // NEEDED, NEEDED, STRTAB, STRSZ, NULL
+        let total = dynamic_at + dynamic_len;
+        let mut bytes = vec![0u8; total];
+        bytes[..4].copy_from_slice(b"\x7fELF");
+        bytes[4] = 2; // ELF64
+        bytes[5] = 1; // little-endian
+        bytes[6] = 1; // version
+        put(&mut bytes, 16, 3, 2); // e_type = ET_DYN
+        put(&mut bytes, 18, 62, 2); // e_machine = x86-64
+        put(&mut bytes, 20, 1, 4); // e_version
+        put(&mut bytes, 32, phoff as u64, 8); // e_phoff
+        put(&mut bytes, 52, 64, 2); // e_ehsize
+        put(&mut bytes, 54, 56, 2); // e_phentsize
+        put(&mut bytes, 56, 2, 2); // e_phnum
+
+        // PT_LOAD: offset 0, vaddr 0, filesize = total.
+        put(&mut bytes, phoff, PT_LOAD as u64, 4);
+        put(&mut bytes, phoff + 8, 0, 8);
+        put(&mut bytes, phoff + 16, 0, 8);
+        put(&mut bytes, phoff + 32, total as u64, 8);
+        put(&mut bytes, phoff + 40, total as u64, 8);
+
+        // PT_DYNAMIC: offset/size of the dynamic array.
+        let ph = phoff + 56;
+        put(&mut bytes, ph, PT_DYNAMIC as u64, 4);
+        put(&mut bytes, ph + 8, dynamic_at as u64, 8);
+        put(&mut bytes, ph + 16, dynamic_at as u64, 8);
+        put(&mut bytes, ph + 32, dynamic_len as u64, 8);
+        put(&mut bytes, ph + 40, dynamic_len as u64, 8);
+
+        bytes[dynstr_at..dynstr_at + dynstr.len()].copy_from_slice(dynstr);
+        let mut at = dynamic_at;
+        let mut entry = |tag: i64, value: u64| {
+            bytes[at..at + 8].copy_from_slice(&tag.to_le_bytes());
+            bytes[at + 8..at + 16].copy_from_slice(&value.to_le_bytes());
+            at += 16;
+        };
+        entry(DT_NEEDED, 0);
+        entry(DT_NEEDED, "libc.so.6\0".len() as u64);
+        entry(DT_STRTAB, dynstr_at as u64);
+        entry(DT_STRSZ, dynstr.len() as u64);
+        entry(DT_NULL, 0);
+        bytes
+    }
+
+    #[test]
+    fn reads_the_declared_native_dependencies() {
+        assert_eq!(
+            needed(&image()).expect("a well-formed ELF"),
+            vec!["libc.so.6".to_string(), "libgcc_s.so.1".to_string()]
+        );
+    }
+
+    #[test]
+    fn an_image_without_a_dynamic_section_declares_no_dependencies() {
+        let mut bytes = image();
+        // Turn the PT_DYNAMIC header into a PT_LOAD so no dynamic section is
+        // found; the string table stays loadable.
+        put(&mut bytes, 64 + 56, PT_LOAD as u64, 4);
+        assert!(needed(&bytes).expect("static image").is_empty());
+    }
+
+    #[test]
+    fn refuses_bytes_that_are_not_elf() {
+        let err = needed(b"not an elf image at all").unwrap_err();
+        assert!(err.contains("not an ELF"), "{err}");
+    }
+
+    #[test]
+    fn refuses_a_truncated_image_instead_of_guessing() {
+        let bytes = image();
+        let err = needed(&bytes[..100]).unwrap_err();
+        assert!(err.contains("truncated") || err.contains("past the end"), "{err}");
+    }
+
+    #[test]
+    fn identity_records_the_digest_and_the_dependency_list() {
+        let dir = std::env::temp_dir().join(format!(
+            "umbrella-elf-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("libdemo.so");
+        let bytes = image();
+        std::fs::write(&path, &bytes).unwrap();
+        let found = identity(&path).expect("identity");
+        assert_eq!(found.sha256, sha256_bytes(&bytes));
+        assert_eq!(found.needed, vec!["libc.so.6", "libgcc_s.so.1"]);
+        assert!(found.summary().contains(&found.sha256));
+        assert!(found.summary().contains("libc.so.6"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_missing_artifact_is_refused_rather_than_identified() {
+        let err = identity(Path::new("/nonexistent/umbrella/libx.so")).unwrap_err();
+        assert!(err.contains("cannot read artifact"), "{err}");
+    }
+}
