@@ -42,6 +42,73 @@ fn message(fields: &[(u16, ipc::Wire)]) -> ipc::Message {
     ipc::Message::new(fields.to_vec())
 }
 
+/// L9's host half of the `attachRing` ABI: the host allocates the page inside
+/// the module's own arena, installs the layout and the run's generation, and
+/// hands back the address the module's `attachRing` wraps as a linear `Ring`.
+/// Both directions of the tier decision are refusals: a port-only host will not
+/// hand a page to a manifest that asked for one, and a ring host will not hand
+/// one to a manifest that did not ask.
+#[test]
+fn the_host_hands_a_granted_module_its_ring_page() {
+    use austral_cranelift_bridge::module::{ModuleHost, ModuleManifest};
+
+    let _serial = serial();
+    let (base, len) = arena();
+    let layout = ipc::RingLayout::new(4, 128);
+    let ring = ModuleManifest::from_toml_str(
+        "[module]\nname = \"ring_mod\"\nversion = \"0.1.0\"\n\n[limits]\nipc = \"ring\"\n",
+    )
+    .expect("a ring manifest");
+    let port = ModuleManifest::from_toml_str(
+        "[module]\nname = \"port_mod\"\nversion = \"0.1.0\"\n\n[limits]\nipc = \"port\"\n",
+    )
+    .expect("a port manifest");
+
+    let mut host = ModuleHost::new();
+    let refused = host
+        .hand_ring_page(&ring, layout, 1)
+        .expect_err("a port-only host cannot hand out a ring page");
+    assert!(refused.starts_with("LFI-7102"), "{refused}");
+    assert!(refused.contains("port-only"), "{refused}");
+
+    host.set_ring_allowed(true);
+    let unasked = host
+        .hand_ring_page(&port, layout, 1)
+        .expect_err("a manifest that did not ask for the tier gets no page");
+    assert!(unasked.starts_with("LFI-7102"), "{unasked}");
+    assert!(unasked.contains("does not ask"), "{unasked}");
+
+    let page = host
+        .hand_ring_page(&ring, layout, 7)
+        .expect("a granted module gets a page");
+    assert_eq!(page.layout, layout);
+    assert_eq!(page.generation, 7);
+    assert!(
+        cps::arena_contains(base, page.base),
+        "the page {} must sit inside the module's arena at {base}",
+        page.base
+    );
+    assert!(page.base >= base && (page.base as usize) < base as usize + len);
+
+    // The page the host built is the page the module gets: a message pushed on
+    // it comes back unchanged, with the generation the host stamped. A host that
+    // returned an address without initialising the page would fail at the first
+    // push (no control page to read).
+    let bytes = unsafe { std::slice::from_raw_parts_mut(page.base as *mut u8, page.layout.span()) };
+    let payload = message(&[(1, int(41)), (2, ipc::Wire::Text("page".into()))]);
+    ipc::ring_push(bytes, layout, &payload).expect("push on the handed page");
+    let popped = ipc::ring_pop(bytes, layout, page.generation)
+        .expect("pop")
+        .expect("the message the host's page carried");
+    assert_eq!(popped, payload);
+    // The generation is the host's, not zero: a page stamped for another run is
+    // refused by `ring_pop` (`LFI-7106`), which is what makes it a page of this
+    // run rather than whatever bytes were in the arena.
+    let stale = ipc::ring_pop(bytes, layout, 6).expect_err("a stale generation is refused");
+    assert!(stale.contains("LFI-7106"), "{stale}");
+    assert!(stale.contains("run 7"), "{stale}");
+}
+
 /// Gate 1: "a ring message copies nothing" — the host's copy counter is the
 /// evidence. A port send is one copy and its receive is a second, so the same
 /// payload costs two on the mediated path and zero on the ring.

@@ -1,9 +1,14 @@
 # LFI Execution Plan — AustralVM + unfer + termux-app
 
 **Status:** adapted from the original architecture sketch on 2026-12-02, from
-the dual-mode-IPC / reactive-UI / scaling sketch on 2026-12-04 (§L9–L11), and
-reconciled with [`PLAN_umbrella_production.md`](PLAN_umbrella_production.md) and
-[`PLAN_avm_pkg.md`](PLAN_avm_pkg.md) on 2026-12-04 (§2c).
+the dual-mode-IPC / reactive-UI / scaling sketch on 2026-12-04 (§L9–L11), from
+the retained-tree UI sketch on 2026-12-05 (§L10 rewritten as a contract), from
+the **SpectrumOS-style GPU-sharing sketch on 2026-12-05** (§L12 added: a module
+submits a validated batch through the existing `rs_gpu_*` surface, never a
+device), and reconciled with
+[`PLAN_umbrella_production.md`](PLAN_umbrella_production.md),
+[`PLAN_avm_pkg.md`](PLAN_avm_pkg.md) and
+[`PLAN_gpu_kernels.md`](PLAN_gpu_kernels.md) on 2026-12-04 (§2c).
 - **Owner scope alignment (2026-12-04):** LFI is the execution and sandboxing
   substrate not only for untrusted Austral CPS modules, but also for **Rust +
   `cap-std` modules linked through AustralVM (analogous to WASM/WASI)**:
@@ -23,25 +28,72 @@ reconciled with [`PLAN_umbrella_production.md`](PLAN_umbrella_production.md) and
     `avm-exec` `load_with_bti` `LFI-4002` + `AVM_CELL_BTI=1`, `exec-image-aarch64.rs`),
     and `x21` pinned arena register (`enable_pinned_reg` + `x18` exclusion +
     `enter_jit_in` + `sandbox_clamp_addr` via `get_pinned_reg()`).
+  - **L4 (verification):** `lfi-verify` (`avm_exec::verify::verify_cell`, called
+    by `load_with_bti` before `link_cells`, `LFI-4003`), its binary
+    (`avm-exec/src/bin/lfi-verify.rs`, `--selftest`), and
+    `scripts/lfi-object-check` wired into `verify-invariants`.
   - **L6 / L7:** per-module `PROT_NONE`-guarded bump arena (`guard | arena | guard`,
     `[limits] arena_bytes`, `LFI-6001`), exec'd worker `safestos/cranelift/src/bin/cps_worker.rs`
     (`isolation::call_exec`, fd 3 CPS, fd 4 fixed-base sealed memfd arena, fd 5
     result pipe, `LFI-7001`..`LFI-7004`), and `../termux-app` worker hardening
     (W^X, `PR_SET_SPECULATION_CTRL`, affinity, watchdog).
+  - **L10 stages A–B:** the host side of the UI boundary (`safestos/cranelift/src/ui.rs`:
+    a closed `Kind` vocabulary, `set` tokens resolved against a host `Policy`
+    *after* the module's rules, `mount` → the ordered `Mounted` list a backend
+    consumes, and `Patch` restricted to node ids the mount issued), plus the
+    stage B frame (`describe_message`/`patch_message`, one `ipc::Message` field)
+    and its two sinks — `mount_from_ring`/`patch_from_ring` through the page
+    `ModuleHost::hand_ring_page` hands out (`ModuleHost::mount_ui`/`patch_ui`)
+    and `mount_from_port`/`patch_from_port`. `tests/ui.rs` (11 tests), the gate
+    pins `LFI: the UI boundary is a table, not a callback (L10)` and `LFI: the
+    mount boundary is the last writer, in walk's order (L10)`, and the negative
+    control `scripts/w3-drift-controls l10-mount-order`. Stage C (the renderer)
+    is not built, and the Austral-side frame encoder is not either.
+  - **L12 stage A:** host-side admission of a module's GPU batch
+    (`safestos/gpu/src/batch.rs`: one `Message` field, `GPU_TAG_BATCH`, an
+    artifact digest that must name a bundle `Artifacts::admit` validated through
+    `validate_wgsl`/`wrapper::audit`, input words with explicit lengths, and a
+    dispatch shape; refusals `LFI-7150`–`LFI-7154`), with
+    `safestos/gpu/tests/batch.rs` (9 tests) deciding every one of them on a CPU
+    host, the gate pin `LFI: a GPU batch's digest is validated before the host
+    trusts it (L12)` (the `validate_wgsl` line above the `by_digest.insert`
+    line), and the negative control
+    `scripts/w3-drift-controls l12-admission-order`. It admits and returns an
+    `AdmittedBatch`; it submits
+    nothing, and the transport glue and per-batch budgets are stage B.
   - **L9:** host-granted tier (`[limits] ipc`, `LFI-7102`), pointer-free `LFIM`
     transport (`safestos/cranelift/src/ipc.rs`: `PortTable`, `RingLayout`,
     `MAX_DEPTH=32`, `MAX_NODES=4096`), the module-side linear binding
     (`examples/lfi-ring/Ring.aui`/`.aum` + `RingDemo.aum`), and the tier's
     negative control (`scripts/w3-drift-controls lfi-tier-refusal`).
 - **Next executable stages:**
-  - **L4 (elevated priority):** `lfi-verify` / `scripts/lfi-object-check` load-time
-    verification (the WASM-validation equivalent for externally compiled
-    Rust+`cap-std` LFI `.avm` cells linked through AustralVM).
+  - **L4 (elevated priority, executed 2026-12-05):** `lfi-verify` /
+    `scripts/lfi-object-check` load-time verification (the WASM-validation
+    equivalent for externally compiled Rust+`cap-std` LFI `.avm` cells linked
+    through AustralVM): `avm_exec::verify::verify_cell`
+    (`safestos/pkg/avm-exec/src/verify.rs`) runs inside `load_with_bti` before
+    linking, refusing `LFI-4003`, with the binary command and the script above.
+  - **L4 (remaining):** widen the supervisor-call scan (system-register forms,
+    helper reachability) and compare `lfi-verify` against an independent
+    AArch64 object checker rather than the word scan alone.
   - **L7:** linking Rust+`cap-std` + Austral `.avm` cells into `cps_worker` +
     `avm-exec` `linker.rs`, on-device Android run of `cps_worker` / termux host,
     and staging `cps_worker` beside the root `austral` binary (`worker_path`
     already probes `safestos/cranelift/target/release/`).
   - **L8:** end-to-end acceptance script covering (a)–(e) transcripts.
+  - **L10 stage B (remaining):** an Austral-side encoder on `examples/lfi-ring`
+    that writes the `UI_TAG_DESCRIBE` / `UI_TAG_PATCH` frames into the page
+    `ModuleHost::hand_ring_page` hands out, so the demo shows a module pushing
+    its own tree instead of the test pushing the same bytes from the host side.
+  - **L12 (stage A executed 2026-12-05; B/C remaining):** GPU access from a
+    sandboxed module — a validated batch (WGSL artifact digest + buffer words +
+    dispatch shape) over L9's `Message`, admitted by `safestos/gpu`'s existing
+    `validate_wgsl`/`wrapper::audit` and measured against the coordinator budget;
+    module-facing calls stay the manifest-gated `rs_gpu_*` in
+    `safestos/gpu/src/service.rs`. Still unbuilt: the transport glue that reads
+    the field from a ring slot or a port inbox and calls `batch::admit`, the
+    per-batch budgets and `[limits] gpu` grant (§L12 stage B), timing suppression
+    and the replayer process split (§L12 stage C, device work).
   - **L10–L11:** Android UI / scaling measurements on device.
 **Repositories in scope:** `australVM` (this tree), `../unfer` (probability
 kernel + grants), `../termux-app` (Android host shell).
@@ -349,10 +401,41 @@ Blocked:
   CPS name gate is the only timer-side control today.
 - `scripts/clif2mm0` and `clif_dump` still need the width/flag checks; the
   object digest certificate (`W5`) stays the drift alarm.
-- Static verification: integrate `lfi-verify` (or an equivalent AArch64 object
-  checker) on the emitted ELF. Absent tool = `[gap]`, never a pass.
-- Gate: `make w9` plus a new `scripts/lfi-object-check` wired into
-  `verify-invariants`.
+Done (elevated, 2026-12-05):
+- **`lfi-verify` is the load-time admission gate**, and it runs inside the
+  loader rather than beside it: `avm_exec::verify::verify_cell`
+  (`safestos/pkg/avm-exec/src/verify.rs`) decides four properties on the cell
+  bytes, `avm_exec::loader::load_with_bti` calls it for the cell *and* for every
+  provider **before** `link_cells`, and a refusal is `LoadError::Verify`
+  (`LFI-4003`). The properties, each with its own suite case:
+  (1) every symdef is a call target, so every entry carries `bti c` when the
+  admission asks for BTI — the loader's `LFI-4002` only inspected the declared
+  entry; (2) every relocation lands inside some function body, so no reloc can
+  patch the header, capability table or signature trailer, and its symbol is a
+  symdef or a declared import; (3) symdef bodies are pairwise disjoint and each
+  is at least one instruction; (4) the text carries no supervisor call (`svc`,
+  `hvc`, `smc` on aarch64; `syscall`, `sysenter`, `int 0x80` on x86_64).
+  Property 4 is a scan over the forms it names, not a disassembler, and the
+  module documentation says so.
+- **`safestos/pkg/avm-exec/src/bin/lfi-verify.rs`** is the same code as a command
+  (`lfi-verify [--no-bti] <cell>…`, `--selftest`). `--selftest` synthesizes
+  cells with `build_cell` and requires two admissions and five refusals (pad
+  missing, `svc`, x86 `syscall`, reloc outside every body, reloc naming no
+  provider), so a verifier that admitted everything — or refused everything —
+  fails its own check.
+- **`scripts/lfi-object-check`** runs that binary over `$LFI_VERIFY`, the
+  release or debug build, plus `--selftest` and every `*.avm` cell in the tree;
+  with no binary it exits 2 and the gate reports a `[gap]`, never a pass.
+  `verify-invariants` pins the shape (`LFI: the loader admits a .avm cell
+  through lfi-verify before relocating it (L4)`) and runs the script
+  (`LFI: lfi-object-check admits its cells and refuses its controls (L4)`).
+- Not claimed: the scan does not decode arbitrary instruction encodings, does
+  not prove the text cannot reach a syscall through a helper it links, and does
+  not check embedded `mrs`/`msr` forms; those are named in the module docs and
+  would be the next L4 increment.
+Blocked:
+- Nothing in this item; the remaining L4 work is the wider instruction coverage
+  above.
 
 ### L5 — LFI register/ABI adaptation (started)
 **Decision (2026-12-03): neither A nor B as stated — use Cranelift's own
@@ -587,16 +670,20 @@ A second sketch (2026-12-04) proposed a HaikuOS-shaped message layer, a
 unified GPU text pipeline and Bevy-scale tiers. Its *shape* is worth adopting;
 several of its premises are not true of these trees, and this section keeps the
 first and corrects the second. L9's tier and transport are implemented and
-tested; L10 is a boundary specification and L11 is a policy with no evidence to
-measure on a host in this tree, and both say so where they sit.
+tested; L10 (stages A–B) is a working boundary, L11 is a policy with no
+evidence to measure on a host in this tree, and L12 (the fourth sketch, GPU
+sharing) is a confinement specification whose host-side half already exists in
+`safestos/gpu`. Each says so where it sits.
 
 | Sketch premise | What these trees have | Adapted decision |
 | --- | --- | --- |
 | Trusted vs untrusted by **signing key** (`KEY_TRUSTED`/`KEY_UNTRUSTED`) | `src/auth.rs` grants (`ManifestAuthEngine`, UK-4001) per module manifest; `safestos/pkg/avm-manifest` ([`PLAN_avm_pkg.md`](PLAN_avm_pkg.md)) already ships Ed25519 manifest/cell signing + mandatory `--allow-signer` allowlists in `australVM` | Keep `[limits] ipc` as a **host-enforced manifest cell** (deployer authority, matching `unfer`). If optional third-party attestation for trust-tier grants is added later (Open Decision 6), reuse `avm-manifest` Ed25519 keys instead of inventing a second signing system. |
 | 32-bit LFI window `[x21, x21 + 4 GiB)` | The clamp is 64-bit: `cps::Arena { base, len }`, and `x21` holds a 64-bit base in `enter_jit_in` | Keep 64-bit. A 32-bit window would widen every lowered offset and is not assumed. |
 | `lfi-verify` as the verifier | This tree's equivalents are the L1 CPS gate (`lib/Cps_audit.ml`, `Cps_gate`), `cranelift_codegen::verify_function`, and the ISA census | No new verifier name; the ring's index checks are `select_spectre_guard` obligations (L3), stated where they are enforced. |
-| `gpui-mobile`, `ratex`, `Slint`, `Bevy` | None of the three repos contains them | L10 specifies the **boundary only** (a module describes, the host draws); the renderer choice belongs to the Android host and is out of scope here. L11's “tiers” are a policy over which modules are resident and how they are scheduled, not an engine import. |
+| `gpui-mobile`, `ratex`, `Slint`, `Bevy`; (2026-12-05) `fynix` | None of the three repos contains them, and no dependency in these trees names any of them | L10 specifies the **boundary only** (a module describes, the host draws); the renderer choice belongs to the host and is out of scope here. The `fynix` sketch's *shape* — a retained tree with fine-grained patches and Typst-style `set`/`show` rules — is adopted as the contract, because scoped styling is a confinement rule before it is a rendering one; the crate is not vendored and pinned by nothing (Open Decision 8). L11's “tiers” are a policy over which modules are resident and how they are scheduled, not an engine import. |
 | `ASharedMemory` | L7's sealed `memfd` arena (`cps::arena_shared_fd`, `../termux-app/.../src/sandbox.rs`) | The ring is placed **inside the module's own arena memfd**, so it needs no second mechanism and no second descriptor. |
+| (2026-12-05 GPU sketch) `virtio-gpu` + Venus/virglrenderer as the only safe GPU path | No guest kernel exists to hang a virtio device on, and the tree already has a module-facing GPU ABI that is *not* a device: `stdlib/gpu/Jobs.aui` → `rs_gpu_*` in `safestos/gpu/src/service.rs` (opaque ids, lengths, typed outcomes), checked by `safestos/gpu/src/validate.rs` (`naga` WGSL + `wrapper::audit`) | §L12 keeps the batch-is-data rule and adopts the sketch's four cautions (copy before validate, complexity budgets, no timing queries, replayer process), but the transport is L9's `Message` and the validator is the existing one. A virtio/Venus path would only be needed for an actual VM workload (`docs/spectrum_plan.md`) and is not planned. |
+| (2026-12-05 GPU sketch) `!SharedRingCap` / `!PortCap`, `AHardwareBuffer`, DMA-BUF, timestamp queries | The tree's capability units are the manifest cell (`[limits] ipc`, host-granted via `check_ipc_tier`) and integer handles; no module holds an OS buffer handle or a query object | §L12 maps the two caps to `[limits] ipc` (port copied/mediated, ring first-party) and states that a module never receives a texture/`AHardwareBuffer`/DMA-BUF or a timestamp query. |
 
 ### L9 — Two IPC modes: the fast ring and the mediated port
 
@@ -685,7 +772,7 @@ length exceeds the slot (`LFI-7103`), and refuses a page from an earlier run
 not move it, a port send and receive move it twice. This is the transport the
 plan's gates were written for.
 
-Done (module side, in this tree): `examples/lfi-ring/Ring.aui` + `Ring.aum` are
+Done (both sides, in this tree): `examples/lfi-ring/Ring.aui` + `Ring.aum` are
 the binding that hands a module the control page as a **linear** value. `Ring`
 is a record in the `Linear` universe holding the page's `Address[Nat8]` and the
 layout the host installed (`slots`, `slotBytes`, `generation`), so a push or a
@@ -703,6 +790,20 @@ consumed.`, and an early `return ExitFailure()` above `detachRing` is refused
 with `The variable `ring` is not consumed by the time of the return statement.`
 (The generic linearity rules those refusals rest on are suite `006-linearity`'s;
 this module adds the case where the capability is the host's page.)
+
+The host half is `ModuleHost::hand_ring_page` (`safestos/cranelift/src/
+module.rs`, returning `RingPage { base, layout, generation }`): it allocates the
+page inside the module's own installed arena, installs the layout and the run's
+generation through `ipc::ring_init`, and returns the address the module's
+`attachRing` takes. Both directions of the tier decision are refusals, not
+defaults — a port-only host will not hand a page to a manifest that asked
+(`LFI-7102`, the same message the load path emits), and a ring host will not
+hand one to a manifest that never asked. `tests/ipc.rs::
+the_host_hands_a_granted_module_its_ring_page` measures the whole handshake:
+the page lies inside the arena, a message pushed on **those bytes** pops back
+unchanged with the host's generation, and a page read with another run's
+generation is refused (`LFI-7106`). What a deployment still has to do is call
+it — `modhost` answers the grant question and no CLI passes a page today.
 
 Acceptance gates for L9 (each is a test in the tree, and both halves are pinned
 by `scripts/verify-invariants` as `LFI: the L9 transport is pointer-free and
@@ -736,24 +837,112 @@ tier with `set_ring_allowed(true)` and requires the load to succeed.
    the transport pin stays green — measured 2026-12-04, `f73d43b3c`: gate `232
    passed, 13 explained gap(s), 1 failed`.
 
-### L10 — The UI boundary (specified; implementation is the host's)
+### L10 — The UI boundary (revised 2026-12-05: a retained-tree contract)
 
 The sketch's renderer stack does not exist here, and importing it would not be
 LFI work. What belongs in this plan is the contract that keeps an untrusted
-module away from the renderer:
+module away from the renderer — and a third sketch (2026-12-05, the `fynix`
+retained element tree: `no_std` + alloc, backend-agnostic, Typst-style `set` and
+`show` rules, fine-grained retained patches) is useful for exactly that, because
+"who may restyle a subtree" is a confinement question before it is a rendering
+one. Its *shape* is adopted; the crate is not — `fynix` is in none of these
+trees, is pinned by nothing here, and is a dependency of nothing in this plan
+(Open Decision 8).
+
+The boundary, in four rules:
 
 - a module may **describe** a UI/LaTeX tree, never draw: the tree is a Mode B
-  payload, validated against the depth/node caps before anything is batched;
+  payload, validated against the depth/node caps before anything is batched
+  (`ipc::Message`, `MAX_DEPTH=32`, `MAX_NODES=4096`);
 - a trusted (`ipc = "ring"`) module may write pre-positioned instance arrays
   into its own ring — the host reads them as data with the same bounds checks
   as any other ring slot;
 - no pointer from the host's compositor, GPU device or glyph atlas is ever
   placed in a module's arena, and the host never follows a pointer it read from
-  one.
+  one;
+- **the mount boundary is the last writer.** A described subtree carries its own
+  style tokens and `show`-style substitutions *of its own element kinds*, and
+  the host applies its rules to the mounted subtree **after** the module's, so a
+  tree cannot name a font, atlas, shader, window handle or fd: it asks for a
+  token by name and the host resolves it or refuses the whole mount. An unknown
+  token is a refusal, never a default — the same rule as `[limits] ipc`, which
+  is never silently downgraded.
 
-That is all this plan needs from a UI toolkit, and it is testable without one:
-the caps and the "no pointer crosses" rule are the acceptance gates (L9 gates 1
-and 4).
+Two consequences worth stating, because the sketch is wrong about them for this
+tree:
+
+- a `show` rule here is a **syntactic table lookup over the decoded TLV**, keyed
+  by element kind, never a callback into module code. The sketch's rules are
+  Rust closures and proc-macro-generated prop getters bound to a host world;
+  nothing like that can cross a process boundary, which is why the retained tree
+  is entirely host-side and a Mode B module only sends the description its port
+  binding can encode.
+- an update is a **patch**, not a redraw: `(node id, changed fields)` pairs,
+  where every id was issued by the host when it mounted the tree. A patch naming
+  an id the host never issued is refused in the `LFI-71xx` IPC family, next to
+  the existing tree caps, so a module cannot address a node it does not own.
+
+On the Linux ARM64 target the same split holds for a Wayland shell: the
+compositor (smithay or otherwise) and its retained scene graph are host-side,
+client windows enter as imported textures, and a module tree describes chrome,
+panels and widgets only — it never names a `WlSurface`, a DMA-BUF fd or a DRM
+handle. The ring stays the only region shared, and it is the module's own arena
+(`cps::arena_shared_fd`). On unrooted Android the display belongs to
+SurfaceFlinger, so any compositor is *nested* inside the app's surface; L10
+promises no system-wide display ownership.
+
+**Staging** (none of this is built; each stage names the file and test that
+would make it true, so the gap is specific rather than "UI work"):
+
+- **A. Vocabulary and rule application, host side, no renderer. *Built
+  2026-12-05.*** `safestos/cranelift/src/ui.rs`: a closed `Kind`
+  (`panel`/`label`/`button`/`math`), `set` tokens resolved against a host
+  `Policy` whose entries are `Host(value)` (pinned: the module's `set` is
+  shadowed) or `Themed` (the subtree's value stands and its children inherit),
+  `mount` returning the ordered `Mounted` list with host-issued ids, and
+  `Patch` applied only to a token the host left `Themed` and an id the mount
+  issued (`LFI-7140`/`LFI-7141`). `tests/ui.rs` measures all seven properties
+  (mount order, host shadowing, themed inheritance, unknown token refuses the
+  whole mount, patch on an unissued id, patch cannot move a pinned token, depth
+  cap), and `scripts/verify-invariants` pins the shape — including that the file
+  carries no `unsafe` block and no raw pointer type — as `LFI: the UI boundary
+  is a table, not a callback (L10)`. Like the L9 pins this one is shape-only and
+  names each test, so deleting a property fails the gate. The ordering half is
+  its own pin — `LFI: the mount boundary is the last writer, in walk's order
+  (L10)` compares the line numbers of the subtree `set` loop and the host token
+  loop inside `walk`, because either grep alone stays green with the loops
+  swapped — and it has the negative control `scripts/w3-drift-controls
+  l10-mount-order`, which swaps the loops in a copy of `ui.rs` (read through
+  `AUSTRALVM_LFI_UI_SRC`) and requires the ordering pin to fail while the table
+  pin stays green.
+- **B. The module-side half. *Built 2026-12-05 (frames and host sinks).*** A
+  description is one `ipc::Message` field: `UI_TAG_DESCRIBE` carrying
+  `[kind, [[token, value] …], [child …]]`, and a patch is `UI_TAG_PATCH`
+  carrying `[node_id, [[token, value] …]]`. `ui::describe_message`/`patch_message`
+  frame them, `ui::Mount::from_message`/`apply_message` consume them, and the
+  two transports are `mount_from_ring`/`patch_from_ring` (a `ring_pop` from the
+  page `ModuleHost::hand_ring_page` handed out, wrapped by `ModuleHost::mount_ui`
+  / `patch_ui`) and `mount_from_port`/`patch_from_port` (a `PortTable` receive),
+  so both modes land on the same host functions and the same bytes. The grammar
+  refuses a frame of another shape (`LFI-7143`) and an element kind outside the
+  closed set (`LFI-7142`); a two-field frame is refused, so nothing rides along
+  with a tree. `tests/ui.rs` drives the ring with `ipc::ring_push` — the same
+  bytes a module's `push` writes — and requires the ring mount to equal a direct
+  `mount`, a ring patch to move only themed tokens and issued ids, and the port
+  path to mount and patch identically. What is **not** built: an Austral-side
+  encoder (a `pushTree` on `examples/lfi-ring`), so the module's half of the
+  frame is measured from the host's side of the same bytes, and the demo still
+  only attaches and detaches its page.
+- **C. The renderer.** gpui-mobile / ratex / Bevy / smithay adapters are the host
+  repository's work, not this plan's, and nothing here measures them. If a
+  retained-tree crate is ever adopted it enters at this stage, vendored at a
+  pinned revision behind the host boundary — never inside `cps_worker` and never
+  in a Mode B sandbox, whose modules are Austral and hold no Rust closures.
+
+Stages A and B are gates now; C is still a specification. Nothing on the host
+side draws, no crate is vendored, and the renderer half remains the host
+repository's work, so L10's *confinement* rules are measured while L10's
+*rendering* claims are not made at all.
 
 ### L11 — Scaling tiers (planned; measurable only on a device)
 
@@ -767,14 +956,146 @@ scheduled — not an engine import:
 | 2 | a module that needs a tick loop | `ring` + `tick_begin`/`tick_end` | fixed step (60/120 Hz), a frame budget per tick; a tick that overruns is killed and the instance is retired, not the host |
 
 Tier 2's `tick_end` returns *commands* (the same pointer-free TLV as L9), never
-a closure and never a pointer; the host applies them under its own policy. The
-acceptance evidence for tiers is memory and idle CPU on a device, which no host
-in this tree can measure — so it is a stated gap until a device run exists, not
-a claim.
+a closure and never a pointer; the host applies them under its own policy. A
+command may name a GPU batch (§L12), which is submitted by the host, never by
+the module.
+
+The acceptance evidence for tiers is memory and idle CPU on a device, which no
+host in this tree can measure — so it is a stated gap until a device run exists,
+not a claim.
+
+### L12 — GPU access from a sandboxed module (planned; a command batch, never a device)
+
+A fourth sketch (2026-12-05, SpectrumOS-style GPU sharing) proposes giving
+sandboxes the GPU through a paravirtualized command stream — `virtio-gpu` +
+Venus/virglrenderer in a VM — instead of raw MMIO or device handles. The
+adaptation is smaller than the sketch assumes, because **this tree already has
+the module-facing half**: `stdlib/gpu/Jobs.aui`/`.aum` calls `rs_gpu_open`,
+`rs_gpu_buffer_*`, `rs_gpu_submit`, `rs_gpu_poll`, `rs_gpu_result`,
+`rs_gpu_cancel`, whose implementations are `safestos/gpu/src/service.rs`
+(`pub extern "C" fn rs_gpu_*`) — opaque integer context/job/buffer identities,
+explicit element counts, typed outcomes. No `wgpu` type, `VkDevice`,
+`wgpu::Buffer`, `AHardwareBuffer`, DMA-BUF fd or device pointer crosses that
+ABI, and the calls are gated by the manifest engine like any other `rs_*`
+symbol (`src/cps.rs::check_call_permission`), so a module without the grant is
+refused before it opens an adapter. On the host side the checker is
+`safestos/gpu`: `validate::validate_wgsl` (Naga parse, then
+`ValidationFlags::all()` with `Capabilities::empty()`), `wrapper::audit` (the
+fixed memory-wrapper shape: one compute entry at workgroup size 64, a
+dominating bounds guard, exactly one output store — loops, switches, barriers,
+atomics and image stores are refused), `reduce_audit::audit_for`, the
+`target::Tier` order (`wgsl < spirv < ptx < native`, so a WGSL artifact can
+never stand in for native bytes), and the `service`/`coordinator` budget per
+device (outstanding jobs and reserved bytes; `LIMIT_REFUSED`, `DEVICE_LOST`,
+`STALE`).
+
+The sketch's four rules survive, restated in these names and with the part it
+gets wrong for this tree:
+
+- **A module submits a batch, never a queue.** A GPU job is (a) a validated
+  kernel artifact (the existing `schema::KernelBundle`, WGSL + canonical IR
+  digest), (b) buffer *bytes* with explicit lengths, and (c) a dispatch shape —
+  the same data a port message carries. Zero-copy shared GPU memory would put a
+  TOCTOU window between the host's validation and the driver's read, and a
+  timing path beside it, so it is not offered to any grade; the L9 ring, where
+  a first-party module has it, may carry the *bytes* of a batch but the host
+  still decodes and re-checks them before submission.
+- **The mode split is L9's, not a second one.** `[limits] ipc = "port"` is the
+  only tier for an untrusted module's GPU batches (every message copied and
+  mediated); `="ring"` is a first-party grant that avoids the copy, and the
+  host's permission check is unchanged. There is no `!SharedRingCap` or
+  `!PortCap` here: the manifest cell and `check_ipc_tier` are those names.
+- **Validation is the existing checker, and it is narrow on purpose.** A batch's
+  shader goes through `validate_wgsl` + `wrapper::audit` exactly as a host-built
+  bundle does; `wrapper.rs` states what it is not (a general shader verifier,
+  or a proof that the scalar computation implements `KernelIR`), and this plan
+  does not claim otherwise. New for L12: **per-batch budgets** — maximum
+  dispatch workgroups, storage bytes and shader instruction/sample counts —
+  refused before submission, because a mobile GPU that spends seconds in one
+  dispatch can reset the device (`VK_ERROR_DEVICE_LOST`) or freeze the phone.
+  Those limits are not in `service.rs` today; that is L12 stage B.
+- **The replayer is its own process.** The coordinator's worker thread model
+  (`coordinator.rs`: one worker per device, admission budget) is the host-side
+  command replayer. On Android the vendor driver (`libvulkan_adreno.so`,
+  `libvulkan_mali.so`) is large closed-source C++; it belongs in a dedicated
+  process, not the process holding user credentials — a requirement on the host
+  repository, not something this tree can measure.
+
+Where the sketch is wrong for these trees, and what replaces it:
+
+- **There is no guest kernel to hang a virtio device on.** Venus/virgl are a
+  VM's paravirtual GPU: a guest Mesa driver turns Vulkan calls into a serialized
+  stream for `virglrenderer` in the host. A CPS module is not a VM — it has no
+  Mesa, no `vkQueueSubmit`, and no device it could name — so the portable unit
+  here is the *batch description* above, and `lfi-verify` (`LFI-4003`) already
+  keeps the module's text free of supervisor calls, which is the syscall-side
+  half a guest driver would otherwise need. A virtio/venus transport would enter
+  only if an actual VM workload (`docs/spectrum_plan.md`) needed one, and is not
+  in this plan.
+- **"Validate SPIR-V with naga" is not what naga does here.** Naga's front end
+  used by this tree is `naga::front::wgsl::parse_str`; the artifact is WGSL at
+  `Tier::Wgsl`, and a SPIR-V artifact would be a different front end and a
+  different tier claim. The batch names its schema and digest, so a module
+  cannot pass off bytes that were never validated as the artifact that was.
+- **`fynix`/`smithay` compositing is not assumed.** L10 keeps the compositor
+  host-side and, on unrooted Android, nested under SurfaceFlinger; a GPU batch's
+  output is the host's buffer, and no sandbox reads another's pixels because no
+  sandbox ever holds a texture handle (the same rule as L10's node ids).
+
+Gaps this section states instead of promising: GPU timing (`VK_QUERY_TYPE_TIMESTAMP`,
+frame-completion fences) is **never** exposed to a module — present notifications
+are quantized by the host clock, and that policy has no implementation here yet;
+per-sandbox VRAM quotas are stage B; mobile preemption behaviour, device-reset
+recovery and the credit for "a hung dispatch does not take the UI down" are
+device measurements (L11's gap, same device run). `PLAN_gpu_kernels.md` G14 is the
+general module-facing GPU adapter and G15 the asynchronous job lifecycle; L12 is
+the confinement half — what a sandboxed module may send, and what the host
+refuses — and neither plan claims the other's evidence.
+
+**Staging:**
+- **A. Batch admission, host side, no device (executed 2026-12-05).**
+  `safestos/gpu/src/batch.rs` decodes the body of one `ipc::Message` field
+  (`GPU_TAG_BATCH = 0x7601`): version, schema, canonical-IR digest, one length
+  and byte run per input, and a workgroup count. `Artifacts::admit` is the only
+  door into the digest table `admit` reads, and it refuses a bundle whose
+  `ir_sha256`/`wgsl_sha256` do not reproduce from its own bytes or whose shader
+  fails `validate_wgsl` (Naga + `wrapper::audit`), so *a digest in the table is a
+  digest this host validated* — there is no path by which unvalidated shader
+  bytes reach a driver through this module. `admit` then refuses a schema or
+  digest it does not hold (`LFI-7151`), an input set that disagrees with the
+  artifact or fails the host's own `run::preflight` (`LFI-7152`), a workgroup
+  count other than the `ceil(n / 64)` the artifact's shape implies
+  (`LFI-7153`), and a reservation over the byte ceiling the caller passes (the
+  coordinator's `Budget::max_bytes`; `LFI-7154`); a body outside the grammar —
+  wrong version, a length past what remains, a buffer count or size past its
+  cap, trailing bytes, or more than one message field's 64 KiB (`LFI-7150`).
+  `safestos/gpu/tests/batch.rs` (9 tests) decides every one of those on a CPU
+  host with the same add-kernel fixture `tests/service.rs` opens: an admitted
+  batch, a batch that survives the wire body unchanged, an unvalidated digest, a
+  shader that never reaches the table, a bundle whose digest does not reproduce,
+  buffer mismatches, dispatch mismatches (including 65 elements asked to run in
+  one workgroup), the byte ceiling, and the grammar refusals. It returns an
+  `AdmittedBatch` and never submits: the transport glue that reads the field from
+  a ring slot or a port inbox, and the submission itself, are stage B/host work.
+  The gate pins that order — `LFI: a GPU batch's digest is validated before the
+  host trusts it (L12)` compares the `validate_wgsl` line with the
+  `by_digest.insert` line by position, because either grep alone stays green
+  with the insert moved above the check — and
+  `scripts/w3-drift-controls l12-admission-order` is its negative control: it
+  moves the insert above the validation in a copy of `batch.rs` (read through
+  `AUSTRALVM_LFI_GPU_SRC`) and requires that pin to fail while the L10 and L9
+  pins stay green (held 2026-12-05, 424 s;
+  `docs/data/gate/2026-12-05-w3-drift-controls-l12-admission-order.log`).
+- **B. Per-batch budgets and the port-only rule.** Dispatch/sample/byte limits
+  before submission; a manifest cell (`[limits] gpu`, off by default) alongside
+  `[limits] ipc` so the tier is host-granted, not claimed. Tests name each
+  refusal (`LIMIT_REFUSED`) plus the module's grant denial.
+- **C. Device.** The replayer process split and the Android vendor-driver
+  isolation, measured only on a device — a stated gap until then.
 
 ---
 
-## 2c. Cross-plan compatibility (`PLAN_umbrella_production.md` & `PLAN_avm_pkg.md`)
+## 2c. Cross-plan compatibility (`PLAN_umbrella_production.md`, `PLAN_avm_pkg.md` & `PLAN_gpu_kernels.md`)
 
 1. **WASM-analogous Rust+`cap-std` linking through AustralVM (replaces general umbrella compiler):**
    - `cap-std` (`safestos/cranelift/src/capstd_mod.rs`, `--features capstd`,
@@ -839,7 +1160,16 @@ a claim.
    (`bti-exec-selfcheck.sh`). `safestos/pkg/avm-manifest` Ed25519 + `--allow-signer`
    is the repo's single cryptographic signing layer for manifests and `.avm` cells
    ([`PLAN_avm_pkg.md`](PLAN_avm_pkg.md) §10).
-6. **Cranelift 0.138 & lockfile hygiene:** L4's Cranelift 0.138 bump requires
+6. **GPU: `PLAN_gpu_kernels.md` G14/G15 are the adapter, L12 is the confinement:**
+   the module-facing GPU surface is the `rs_gpu_*` ABI implemented in
+   `safestos/gpu/src/service.rs` and declared in `stdlib/gpu/Jobs.aui`/`.aum`
+   (G14's "no `wgpu` Rust layout or device pointers cross the FFI"), with G15's
+   linear job lifecycle. §L12 is the LFI half: which messages a sandboxed
+   module may send, the budgets checked before submission, and the rule that
+   timing/query objects never leave the host. Neither plan claims the other's
+   evidence: G14 is about the adapter contract, L12 about what a *sandboxed*
+   module is allowed to describe.
+7. **Cranelift 0.138 & lockfile hygiene:** L4's Cranelift 0.138 bump requires
    keeping `umbrella/Cargo.lock` and `fuzz/Cargo.lock` synchronized (`scripts/check-lockfiles`,
    wired into `scripts/verify-invariants` in Umbrella `U25`); `safestos/pkg`
    stays independent of Cranelift by calling `cps2cell` out-of-process.
@@ -886,8 +1216,10 @@ nix-shell -p python3 --run "bash scripts/verify-invariants"
    (§2c).
 2. L5: **answered & implemented** — `enable_pinned_reg` (`x21`) plus `x18`
    exclusion on Cranelift 0.138, `enter_jit` / `pinned_entry_call`, and
-   `sandbox_clamp_addr` reading `get_pinned_reg()` are landed in L5. Only
-   `lfi-verify` / `scripts/lfi-object-check` verification remains in L4/L5.
+   `sandbox_clamp_addr` reading `get_pinned_reg()` are landed in L5.
+   `lfi-verify` / `scripts/lfi-object-check` landed in L4 on 2026-12-05
+   (`avm_exec::verify::verify_cell` inside `load_with_bti`, `LFI-4003`); the
+   open part there is the scan's instruction coverage, not a missing tool.
 3. L2: fuel units. The implementation counts **loop back edges and self-tail
    restarts**, so runtime is proportional to iterations, not instructions.
    Confirm that is the intended accounting before shipping a default budget.
@@ -917,5 +1249,24 @@ nix-shell -p python3 --run "bash scripts/verify-invariants"
    `Address[Nat8]` as a linear value, with both refusal directions measured).
    The default still stays port-only for manifests that do not ask ("granted",
    never "assumed": a manifest cannot widen its own tier and a swap may not
-   widen it either); what is still missing is a host entry that *hands* the
-   page over — `attachRing` is the module's half of that ABI, not the host's.
+   widen it either). The host entry that *hands* the page over is now
+   `ModuleHost::hand_ring_page`, with `tests/ipc.rs::
+   the_host_hands_a_granted_module_its_ring_page`; what remains is a deployment
+   that calls it, since no CLI in this tree passes a page to an entry point yet.
+8. L10: is a retained-tree crate (the `fynix` shape: `no_std` + alloc, `set`/
+   `show` rules, fine-grained patches) vendored behind the host boundary, or is
+   §L10's contract implemented as a thin host-side table with no crate at all?
+   The current decision is **contract only, no crate**: no tree here carries
+   `fynix`, so vendoring it would add a dependency that is unpinned in this
+   repository and whose footprint/redraw numbers would still have to be
+   measured on a device. Revisit at L10 stage C, with a pinned revision, if the
+   host repository actually adopts that renderer.
+9. L12: is a sandboxed module's GPU batch a new message kind, or an ordinary
+   `ipc::Message` whose payload is the existing `schema::KernelBundle` artifact
+   (WGSL + canonical-IR digest) plus buffer bytes and a dispatch shape? The
+   current decision is **the existing artifact in an ordinary message**: a
+   second wire format would need a second validator and a second set of pins,
+   and the sketch's virtio/Venus stream is a VM transport this tree has no
+   guest to host. Revisit only if an actual VM workload (`docs/spectrum_plan.md`)
+   asks for paravirtual GPU access, which would be `Tier::Spirv`/Venus work in
+   the host repository, not a module ABI here.

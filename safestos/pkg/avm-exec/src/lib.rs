@@ -28,6 +28,7 @@ pub mod cell_builder;
 pub mod linker;
 pub mod loader;
 pub mod runner;
+pub mod verify;
 
 pub use builder::{
     archive_digest, canonical_archive, hermetic_path, BuildError, BuildOutcome, BuildRuntime,
@@ -38,7 +39,7 @@ pub use cell_builder::{
 };
 pub use linker::{link, link_cells, link_with, LinkedCells, LinkedImage, Provider};
 pub use loader::{
-    load, load_with, load_with_bti, render_image, run_image, LoadError, LoadedImage,
-    LoadedProvider,
+    load, load_with, load_with_bti, render_image, run_image, LoadError, LoadedImage, LoadedProvider,
 };
 pub use runner::{host_shell, Isolation, Runner, RunnerError, Sandbox};
+pub use verify::{verify_cell, Report as VerifyReport, VerifyOptions, LFI_VERIFY};

@@ -55,6 +55,10 @@ pub enum LoadError {
     /// (`LFI-4002`). Fail closed: the executor must not be handed text it
     /// would map `PROT_BTI` over a pad the compiler never wrote.
     Bti(String),
+    /// PLAN_lfi.md L4: the cell failed load-time verification (`LFI-4003`) —
+    /// a relocation outside every body, an entry without its pad, or a
+    /// supervisor call in the text. Refused before anything is relocated.
+    Verify(String),
 }
 
 impl std::fmt::Display for LoadError {
@@ -66,6 +70,7 @@ impl std::fmt::Display for LoadError {
             LoadError::Runner(e) => write!(f, "{e}"),
             LoadError::Io(e) => write!(f, "loader i/o: {e}"),
             LoadError::Bti(m) => write!(f, "{m}"),
+            LoadError::Verify(m) => write!(f, "{m}"),
         }
     }
 }
@@ -253,7 +258,16 @@ pub fn load_with_bti(
     require_bti: bool,
 ) -> Result<LoadedImage, LoadError> {
     let view = CellView::parse(cell_bytes)?;
+    // The declared entry is the loader's own admission (`LFI-4002`), so it is
+    // judged first: that code names the entry the cell *declared*, while
+    // `LFI-4003` below covers every other function, the relocation layout and
+    // the supervisor-call scan. Both precede `link_cells` and any mapping.
     let mut bti = bti_admission(&view, require_bti)?;
+    // PLAN_lfi.md L4: admit the cell before anything is relocated. This is the
+    // `lfi-verify` decision (`scripts/lfi-object-check` runs the same code as a
+    // binary), so a cell this refuses never reaches `link_cells` or a mapping.
+    crate::verify::verify_cell(cell_bytes, &crate::verify::VerifyOptions { require_bti })
+        .map_err(LoadError::Verify)?;
     let calls = gate(&view, policy_src)?;
 
     let mut provider_views = Vec::with_capacity(providers.len());
@@ -261,6 +275,8 @@ pub fn load_with_bti(
     for (bytes, provider_base) in providers {
         let pview = CellView::parse(bytes)?;
         bti &= bti_admission(&pview, require_bti)?;
+        crate::verify::verify_cell(bytes, &crate::verify::VerifyOptions { require_bti })
+            .map_err(LoadError::Verify)?;
         provider_calls.push(gate(&pview, policy_src)?);
         provider_views.push((pview, *provider_base));
     }
@@ -478,8 +494,14 @@ mod tests {
         let policy = "permit(principal, action, resource);";
         let loaded = load_with_bti(&bytes, &[], policy, 0, &externs(&[]), true)
             .expect("every entry carries a pad");
-        assert!(loaded.bti, "the image must be marked for a PROT_BTI mapping");
-        assert_eq!(loaded.bti, load(&bytes, policy, 0, &externs(&[])).unwrap().bti);
+        assert!(
+            loaded.bti,
+            "the image must be marked for a PROT_BTI mapping"
+        );
+        assert_eq!(
+            loaded.bti,
+            load(&bytes, policy, 0, &externs(&[])).unwrap().bti
+        );
     }
 
     /// And an unpadded entry is a refusal, not a silently unprotected page.

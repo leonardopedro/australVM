@@ -590,6 +590,18 @@ impl ModuleInstance {
     }
 }
 
+/// PLAN_lfi.md L9: the page the host hands a module, and the address its
+/// `attachRing` takes. `layout` and `generation` are the ones the host installed
+/// in the page's first [`crate::ipc::RING_CONTROL_BYTES`] bytes; a module that
+/// reads a different layout is refused (`LFI-7105`), not trusted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RingPage {
+    /// The page's address inside the module's arena — what `attachRing` wraps.
+    pub base: u64,
+    pub layout: crate::ipc::RingLayout,
+    pub generation: u64,
+}
+
 impl Default for ModuleHost {
     fn default() -> Self {
         Self::new()
@@ -624,6 +636,107 @@ impl ModuleHost {
             ));
         }
         Ok(())
+    }
+
+    /// PLAN_lfi.md L9, host half of the `attachRing` ABI: hand `manifest`'s
+    /// module its ring control page.
+    ///
+    /// The page is allocated inside the module's own installed arena (so it is
+    /// the module's sealed region, not host heap the guest would have to trust),
+    /// initialised with `layout` and stamped with `generation` by
+    /// [`crate::ipc::ring_init`], and returned as the address the module's
+    /// `attachRing(page, …)` receives — `examples/lfi-ring/Ring.aui` wraps that
+    /// address as a linear `Ring`, whose `detachRing` is the module's half of
+    /// the same handshake.
+    ///
+    /// Both directions of the tier decision are refusals rather than defaults: a
+    /// manifest that did not ask for the tier does not get a page, and a
+    /// port-only host does not hand one to a manifest that did (`LFI-7102`).
+    pub fn hand_ring_page(
+        &self,
+        manifest: &ModuleManifest,
+        layout: crate::ipc::RingLayout,
+        generation: u64,
+    ) -> Result<RingPage, String> {
+        if !manifest.ipc_ring {
+            return Err(format!(
+                "LFI-7102: module '{}' does not ask for [limits] ipc = \"ring\", so this host \
+                 does not hand it a ring page; the tier is a grant the manifest requests",
+                manifest.name
+            ));
+        }
+        self.check_ipc_tier(manifest)?;
+        let span = layout.span();
+        let base = match crate::cps::arena_alloc(span) {
+            crate::cps::ArenaAlloc::Ok(ptr) => ptr as u64,
+            crate::cps::ArenaAlloc::NotInstalled => {
+                return Err(format!(
+                    "LFI-7102: module '{}' has no installed arena, so there is no sealed \
+                     region to place its ring page in",
+                    manifest.name
+                ))
+            }
+            crate::cps::ArenaAlloc::Exhausted => {
+                return Err(format!(
+                    "LFI-7102: the arena behind module '{}' has no room for a {span}-byte \
+                     ring page",
+                    manifest.name
+                ))
+            }
+        };
+        // SAFETY: `arena_alloc` handed out exactly `span` bytes at `base` inside
+        // the installed arena and does not hand the same range out again, so the
+        // page is unaliased for as long as the module holds it. The module's
+        // `Ring` is linear, so `detachRing` is the only place it comes back.
+        let page = unsafe { std::slice::from_raw_parts_mut(base as *mut u8, span) };
+        if let Err(error) = crate::ipc::ring_init(page, layout, generation) {
+            return Err(format!(
+                "LFI-7102: module '{}' cannot be given a {}x{} ring page: {error}",
+                manifest.name, layout.slots, layout.slot_bytes
+            ));
+        }
+        Ok(RingPage {
+            base,
+            layout,
+            generation,
+        })
+    }
+
+    /// PLAN_lfi.md L10 stage B: pop and mount the UI subtree a ring module
+    /// pushed into the page [`Self::hand_ring_page`] gave it.
+    ///
+    /// The page is the one the host installed: `page.base`/`page.layout` are
+    /// the host's own values, and `page.generation` is checked by
+    /// [`crate::ipc::ring_pop`] against the page's counter, so a stale slot
+    /// from an earlier run is refused rather than mounted as this run's tree.
+    pub fn mount_ui(
+        &self,
+        page: &RingPage,
+        policy: &crate::ui::Policy,
+    ) -> Result<crate::ui::Mount, String> {
+        // SAFETY: `hand_ring_page` allocated exactly `layout.span()` bytes at
+        // `base` inside the module's installed arena and returned them only as
+        // this `RingPage`; the module's `Ring` is linear, so no other reference
+        // to the range exists while the host reads a message out of it.
+        let arena =
+            unsafe { std::slice::from_raw_parts_mut(page.base as *mut u8, page.layout.span()) };
+        crate::ui::mount_from_ring(arena, page.layout, page.generation, policy)
+    }
+
+    /// PLAN_lfi.md L10 stage B: pop and apply one patch a ring module pushed
+    /// into its page. The patch names only ids `mount` issued, so a module
+    /// cannot address a node it does not own.
+    pub fn patch_ui(
+        &self,
+        page: &RingPage,
+        mount: &crate::ui::Mount,
+        policy: &crate::ui::Policy,
+    ) -> Result<crate::ui::Mounted, String> {
+        // SAFETY: as in `mount_ui` — this `RingPage` is the only reference to
+        // the page's range, and it is the range `hand_ring_page` allocated.
+        let arena =
+            unsafe { std::slice::from_raw_parts_mut(page.base as *mut u8, page.layout.span()) };
+        crate::ui::patch_from_ring(arena, page.layout, page.generation, mount, policy)
     }
 
     /// H8: resolve the module's runtime archetype through the registered

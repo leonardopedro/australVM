@@ -155,10 +155,12 @@ avm_binary_stale_note() {
 #   AUSTRALVM_LIQUID_GOLDEN the extracted OCaml the Liquid subset check diffs
 #   AUSTRALVM_LIQUID_CHECK  the Liquid pass source the L11a ordering pin reads
 #   AUSTRALVM_LFI_TIER_SRC  the module source the L9 ring-grant pin reads
+#   AUSTRALVM_LFI_GPU_SRC   the GPU batch source the L12 admission-order pin reads
 _mm0="${AUSTRALVM_MM0_DIR:-$repo_root/mm0}"
 _liquid_golden="${AUSTRALVM_LIQUID_GOLDEN:-$repo_root/lib/liquid/LiquidMeasure.ml}"
 _liquid_check="${AUSTRALVM_LIQUID_CHECK:-$repo_root/lib/liquid/LiquidCheck.ml}"
 _lfi_tier_src="${AUSTRALVM_LFI_TIER_SRC:-$repo_root/safestos/cranelift/src/module.rs}"
+_lfi_gpu_src="${AUSTRALVM_LFI_GPU_SRC:-$repo_root/safestos/gpu/src/batch.rs}"
 # The approved copies the per-artifact lines and the table's approved rows are
 # compared with. Overridable only so the controls can point at a scratch copy — it
 # is the same `--approved-root` the comparator already takes, and it grants
@@ -4154,6 +4156,120 @@ check "LFI: ring mode is granted by the host, not claimed by the manifest (L9)" 
         && grep -q 'fn set_ring_allowed(&mut self, allowed: bool)' '$_lfi_tier_src' \
         && grep -q 'new_manifest.ipc_ring && !old_handle.manifest.ipc_ring' '$_lfi_tier_src' \
         && grep -q -- '--allow-ring' '$repo_root/safestos/cranelift/src/bin/modhost.rs'"
+
+# L10: the order inside `walk` *is* the boundary. The subtree's `set` rules are
+# applied first and every host-pinned token is overwritten after them, so the
+# mount is the last writer. Written as an order between the two loops rather
+# than as two greps, because either grep alone stays green with the loops
+# swapped — which is the drift `scripts/w3-drift-controls l10-mount-order`
+# inserts. `AUSTRALVM_LFI_UI_SRC` is the read-only relocation that control reads.
+check "LFI: the mount boundary is the last writer, in walk's order (L10)" \
+    bash -c "src=\"\${AUSTRALVM_LFI_UI_SRC:-$repo_root/safestos/cranelift/src/ui.rs}\"; \
+        body=\$(awk '/^fn walk\\(/,/^}/' \"\$src\"); \
+        subtree=\$(printf '%s\\n' \"\$body\" | grep -n 'for (token, value) in &element.set' | cut -d: -f1); \
+        host=\$(printf '%s\\n' \"\$body\" | grep -n 'mount boundary is the last writer' | cut -d: -f1); \
+        test -n \"\$subtree\" && test -n \"\$host\" && test \"\$host\" -gt \"\$subtree\""
+
+# L10 (stage A): the UI boundary is a *table*, not a callback. A description
+# names a closed element kind and style tokens; the host resolves the tokens
+# after the module's `set` rules (the order pinned above), so an unknown token
+# or an unissued node id refuses instead of defaulting. The pin holds the shape
+# `tests/ui.rs` exercises, and names every property the plan's stage A lists —
+# a deleted test fails here rather than in a plan line.
+# It also holds that the tree is host-side and value-shaped: `src/ui.rs` carries
+# no `unsafe` block and no raw pointer type, because a Mode B module can send
+# neither a pointer nor a closure across the boundary.
+check "LFI: the UI boundary is a table, not a callback (L10)" \
+    bash -c "grep -q 'pub mod ui;' '$repo_root/safestos/cranelift/src/lib.rs' \
+        && grep -q 'pub fn mount(tree: &Element, policy: &Policy)' '$repo_root/safestos/cranelift/src/ui.rs' \
+        && grep -q 'pub struct Patch' '$repo_root/safestos/cranelift/src/ui.rs' \
+        && grep -q 'LFI-7140' '$repo_root/safestos/cranelift/src/ui.rs' \
+        && grep -q 'LFI-7141' '$repo_root/safestos/cranelift/src/ui.rs' \
+        && grep -q 'pub enum TokenRule' '$repo_root/safestos/cranelift/src/ui.rs' \
+        && grep -q 'the mount boundary is the last writer' '$repo_root/safestos/cranelift/src/ui.rs' \
+        && grep -q 'crate::ipc::MAX_DEPTH' '$repo_root/safestos/cranelift/src/ui.rs' \
+        && grep -q 'LFI_UI_KIND' '$repo_root/safestos/cranelift/src/ui.rs' \
+        && grep -q 'LFI-7142' '$repo_root/safestos/cranelift/src/ui.rs' \
+        && grep -q 'pub fn describe_message(tree: &Element) -> Message' '$repo_root/safestos/cranelift/src/ui.rs' \
+        && grep -q 'pub fn mount_from_ring(' '$repo_root/safestos/cranelift/src/ui.rs' \
+        && grep -q 'pub fn patch_from_ring(' '$repo_root/safestos/cranelift/src/ui.rs' \
+        && grep -q 'pub fn mount_from_port(' '$repo_root/safestos/cranelift/src/ui.rs' \
+        && grep -q 'pub fn apply_message(&self, policy: &Policy, message: &Message)' '$repo_root/safestos/cranelift/src/ui.rs' \
+        && grep -q 'pub fn mount_ui(' '$repo_root/safestos/cranelift/src/module.rs' \
+        && grep -q 'pub fn patch_ui(' '$repo_root/safestos/cranelift/src/module.rs' \
+        && ! grep -q 'unsafe' '$repo_root/safestos/cranelift/src/ui.rs' \
+        && ! grep -q -- '\*mut\|\*const' '$repo_root/safestos/cranelift/src/ui.rs' \
+        && grep -q 'fn a_described_tree_mounts_flat_and_in_order' '$repo_root/safestos/cranelift/tests/ui.rs' \
+        && grep -q 'fn a_host_rule_shadows_the_modules_set' '$repo_root/safestos/cranelift/tests/ui.rs' \
+        && grep -q 'fn a_themed_token_the_module_sets_survives_into_its_subtree' '$repo_root/safestos/cranelift/tests/ui.rs' \
+        && grep -q 'fn an_unknown_style_token_refuses_the_whole_mount' '$repo_root/safestos/cranelift/tests/ui.rs' \
+        && grep -q 'fn a_patch_may_only_address_a_node_the_mount_issued_and_a_themed_token' '$repo_root/safestos/cranelift/tests/ui.rs' \
+        && grep -q 'fn a_tree_past_the_depth_cap_is_refused' '$repo_root/safestos/cranelift/tests/ui.rs' \
+        && grep -q 'fn a_ring_module_mounts_by_pushing_one_description_frame' '$repo_root/safestos/cranelift/tests/ui.rs' \
+        && grep -q 'fn a_ring_module_patches_a_node_it_owns_through_the_same_page' '$repo_root/safestos/cranelift/tests/ui.rs' \
+        && grep -q 'fn a_port_message_mounts_and_patches_the_same_tree' '$repo_root/safestos/cranelift/tests/ui.rs' \
+        && grep -q 'fn a_frame_outside_the_grammar_or_the_kind_vocabulary_is_refused' '$repo_root/safestos/cranelift/tests/ui.rs'"
+
+# L4 (elevated): a `.avm` cell is admitted by `lfi-verify` *before* the loader
+# relocates or maps it. The shape pin holds the wiring even where the binary is
+# not built — the verifier exists, the loader calls it on the cell and on every
+# provider, and the refusals are named — while the run itself is gated below
+# and reported as a `[gap]` when `lfi-verify` is absent, never as a pass.
+check "LFI: the loader admits a .avm cell through lfi-verify before relocating it (L4)" \
+    bash -c "grep -q 'pub const LFI_VERIFY: &str = \"LFI-4003\"' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'pub fn verify_cell(bytes: &\[u8\], options: &VerifyOptions)' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'a cell has no kernel entry point' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'crate::verify::verify_cell(' '$repo_root/safestos/pkg/avm-exec/src/loader.rs' \
+        && grep -q 'Verify(String),' '$repo_root/safestos/pkg/avm-exec/src/loader.rs' \
+        && grep -q 'fn a_supervisor_call_in_the_text_is_refused' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'fn a_relocation_outside_every_body_or_naming_an_unknown_symbol_is_refused' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && test -x '$repo_root/scripts/lfi-object-check'"
+
+if _lfi_object_report=$(bash "$repo_root/scripts/lfi-object-check" 2>&1); then
+    check "LFI: lfi-object-check admits its cells and refuses its controls (L4)" true
+else
+    _lfi_object_rc=$?
+    if [ "$_lfi_object_rc" -eq 2 ]; then
+        gap "LFI: lfi-object-check needs a built lfi-verify (${_lfi_object_report##*$'\n'})"
+    else
+        echo "$_lfi_object_report" | sed 's/^/    /'
+        check "LFI: lfi-object-check admits its cells and refuses its controls (L4)" false
+    fi
+fi
+
+# L12 (stage A): a module's GPU batch is a *description* admitted against an
+# artifact this host validated, with no device involved. The ordering pin is the
+# load-bearing one: `Artifacts::admit` must run `validate_wgsl` (Naga plus the
+# wrapper audit) *before* the digest goes into the table, because the free
+# `admit` trusts that table for "this digest was validated". A table insert that
+# moved above the check would make every later batch trusted without its shader
+# having been read, and the batch names its digest rather than its bytes — so
+# the two lines are compared by position, not by presence. That order is the
+# drift `scripts/w3-drift-controls l12-admission-order` inserts, through the
+# read-only relocation `AUSTRALVM_LFI_GPU_SRC`.
+check "LFI: a GPU batch's digest is validated before the host trusts it (L12)" \
+    bash -c "src='$_lfi_gpu_src'; \
+        body=\$(awk '/pub fn admit\\(&mut self, bundle: KernelBundle/,/^    \\}/' \"\$src\"); \
+        validated=\$(printf '%s\\n' \"\$body\" | grep -n 'crate::validate::validate_wgsl' | cut -d: -f1); \
+        inserted=\$(printf '%s\\n' \"\$body\" | grep -n 'self.by_digest.insert' | cut -d: -f1); \
+        test -n \"\$validated\" && test -n \"\$inserted\" && test \"\$inserted\" -gt \"\$validated\" \
+        && grep -q 'pub mod batch;' '$repo_root/safestos/gpu/src/lib.rs' \
+        && grep -q 'pub const GPU_TAG_BATCH: u16 = 0x7601;' \"\$src\" \
+        && grep -q 'pub const LFI_GPU_FRAME: &str = \"LFI-7150\";' \"\$src\" \
+        && grep -q 'pub const LFI_GPU_ARTIFACT: &str = \"LFI-7151\";' \"\$src\" \
+        && grep -q 'pub const LFI_GPU_INPUTS: &str = \"LFI-7152\";' \"\$src\" \
+        && grep -q 'pub const LFI_GPU_DISPATCH: &str = \"LFI-7153\";' \"\$src\" \
+        && grep -q 'pub const LFI_GPU_BUDGET: &str = \"LFI-7154\";' \"\$src\" \
+        && grep -q 'let flight = preflight(&artifact.bundle, &words, limits)' \"\$src\" \
+        && ! grep -q 'rs_gpu_' \"\$src\" \
+        && grep -q 'fn an_admitted_artifact_and_a_well_formed_batch_are_admitted' '$repo_root/safestos/gpu/tests/batch.rs' \
+        && grep -q 'fn a_batch_naming_an_unvalidated_digest_is_refused' '$repo_root/safestos/gpu/tests/batch.rs' \
+        && grep -q 'fn a_shader_that_does_not_validate_never_reaches_the_table' '$repo_root/safestos/gpu/tests/batch.rs' \
+        && grep -q 'fn a_bundle_whose_digest_does_not_reproduce_is_refused' '$repo_root/safestos/gpu/tests/batch.rs' \
+        && grep -q 'fn buffers_that_do_not_match_the_artifact_are_refused' '$repo_root/safestos/gpu/tests/batch.rs' \
+        && grep -q 'fn a_dispatch_shape_that_disagrees_with_the_artifact_is_refused' '$repo_root/safestos/gpu/tests/batch.rs' \
+        && grep -q 'fn a_batch_over_the_byte_ceiling_is_refused' '$repo_root/safestos/gpu/tests/batch.rs' \
+        && grep -q 'fn a_body_outside_the_grammar_is_refused_before_it_is_interpreted' '$repo_root/safestos/gpu/tests/batch.rs'"
 
 # --- Liquid Cycle B: the production wiring for the extracted pass ---
 #

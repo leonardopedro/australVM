@@ -5,6 +5,7 @@
 //! the validated KernelIR. `device` is reserved for wgpu dispatch (G09/G10).
 
 pub mod artifact;
+pub mod batch;
 #[cfg(feature = "device")]
 pub mod device;
 pub mod nvlaunch;

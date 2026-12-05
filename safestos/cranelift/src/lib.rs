@@ -40,6 +40,7 @@ pub mod policy;
 #[cfg(feature = "sandbox")]
 pub mod sandbox;
 pub mod tidepool_mod;
+pub mod ui;
 pub mod verification;
 
 #[cfg(feature = "cedar")]

@@ -13,8 +13,10 @@
 # Two of the overrides are read-only relocations: `AUSTRALVM_MM0_DIR` names the
 # model directory (Phase D trust splits and coverage, the W8 hypothesis pin, the
 # W9.3 witness and the memsafe edge census), `AUSTRALVM_LIQUID_GOLDEN` names the
-# extracted OCaml the subset check diffs, and `AUSTRALVM_LFI_TIER_SRC` the module
-# source the L9 ring-grant pin reads. `AUSTRALVM_CLIF`, `AUSTRALVM_PLAN` and
+# extracted OCaml the subset check diffs, `AUSTRALVM_LFI_TIER_SRC` the module
+# source the L9 ring-grant pin reads, `AUSTRALVM_LFI_UI_SRC` the tree the L10
+# ordering pin reads, and `AUSTRALVM_LFI_GPU_SRC` the batch source the L12
+# admission-order pin reads. `AUSTRALVM_CLIF`, `AUSTRALVM_PLAN` and
 # `AUSTRALVM_APPROVED_ROOT` are the ones the gate already had.
 #
 # The cases are independent: each has its own scratch tree, its own `TMPDIR`
@@ -351,6 +353,36 @@ PY
     expect_pass "LFI: the L9 transport is pointer-free and bounded (L9)" "$cw/g"
 }
 
+# L10: the pin is an *order* inside `walk` — the subtree's `set` rules first,
+# the host's pinned tokens after them, so the mount is the last writer. The
+# drift swaps the two blocks, which is the plausible edit that keeps every
+# individual grep green (both loops still exist, both still say what they said)
+# while the module becomes the last writer. The table pin beside it reads the
+# same file and must stay green, so the case shows the ordering pin is the one
+# that moved. `AUSTRALVM_LFI_UI_SRC` relocates the read; nothing else is
+# copied, because nothing else is what this pin reads.
+case_l10-mount-order() {
+    cp "$ROOT/safestos/cranelift/src/ui.rs" "$cw/ui.rs" || exit 2
+    python3 - "$cw/ui.rs" <<'PY'
+import pathlib, sys
+p = pathlib.Path(sys.argv[1])
+text = p.read_text()
+subtree = "    for (token, value) in &element.set {"
+host = "    // The mount boundary is the last writer"
+start = text.index(host)
+end = text.index("\n    }\n", start) + len("\n    }\n")
+block = text[start:end]
+without = text[:start] + text[end:]
+drifted = without.replace(subtree, block + "\n" + subtree, 1)
+if drifted == text or drifted.count(host) != 1:
+    raise SystemExit("the walk blocks did not move")
+p.write_text(drifted)
+PY
+    gate_run "$cw/g" AUSTRALVM_LFI_UI_SRC="$cw/ui.rs" || true
+    expect_fail "LFI: the mount boundary is the last writer, in walk's order (L10)" "$cw/g" &&
+    expect_pass "LFI: the UI boundary is a table, not a callback (L10)" "$cw/g"
+}
+
 case_liquid-golden() {
     # The gate's own condition, quoted rather than guessed: without why3 it
     # reports both golden checks as explained gaps, so the drifted copy produces
@@ -366,6 +398,37 @@ case_liquid-golden() {
     gate_run "$cw/g" AUSTRALVM_LIQUID_GOLDEN="$cw/LiquidMeasure.ml" || true
     expect_fail "Liquid subset extraction matches its pinned golden" "$cw/g" &&
     expect_pass "Liquid subset library extracts with the existing driver" "$cw/g"
+}
+
+# L12 (stage A): admission is an *order* inside `Artifacts::admit` — the shader
+# is validated (`validate_wgsl`, Naga plus the wrapper audit) and only then is
+# its digest inserted, because the free `admit` trusts that table for "this was
+# validated". The drift moves the insert above the check: every grep still finds
+# both lines, the table stays the same shape, and a digest whose shader was
+# never read becomes trusted. `AUSTRALVM_LFI_GPU_SRC` relocates the read; the
+# UI and L9 pins beside it read other files and must stay green.
+case_l12-admission-order() {
+    cp "$ROOT/safestos/gpu/src/batch.rs" "$cw/batch.rs" || exit 2
+    python3 - "$cw/batch.rs" <<'PY'
+import pathlib, sys
+p = pathlib.Path(sys.argv[1])
+text = p.read_text()
+validate = "        crate::validate::validate_wgsl(wgsl, &bundle)\n"
+start = text.index("        self.by_digest.insert(\n")
+end = text.index("        );\n", start) + len("        );\n")
+block = text[start:end]
+without = text[:start] + text[end:]
+if validate not in without:
+    raise SystemExit("the validation line did not survive the move")
+drifted = without.replace(validate, block + validate, 1)
+if drifted == text:
+    raise SystemExit("the admission order did not move")
+p.write_text(drifted)
+PY
+    gate_run "$cw/g" AUSTRALVM_LFI_GPU_SRC="$cw/batch.rs" || true
+    expect_fail "LFI: a GPU batch's digest is validated before the host trusts it (L12)" "$cw/g" &&
+    expect_pass "LFI: the mount boundary is the last writer, in walk's order (L10)" "$cw/g" &&
+    expect_pass "LFI: ring mode is granted by the host, not claimed by the manifest (L9)" "$cw/g"
 }
 
 # The certificate's *approved* branch: an approval exists, so a `[gap]` line is
@@ -441,7 +504,8 @@ PY
 CASES="phase-d-trust-split-gap phase-d-trust-split-layout phase-d-theory-coverage
 phase-d-imported-theory phase-d-self-vocabulary phase-d-measured-coverage
 isa-hypothesis-pin clif-vocabulary clif-citations witness-axiom memsafe-edge
-lfi-tier-refusal liquid-golden cert-approved w3-approved-row"
+lfi-tier-refusal l10-mount-order l12-admission-order liquid-golden cert-approved
+w3-approved-row"
 
 # One case, in its own scratch dir and temporary root. Runs in a subshell: the
 # report lands in `$work/<case>/report` and the status in `$work/<case>/status`,

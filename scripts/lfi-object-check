@@ -1,0 +1,79 @@
+#!/usr/bin/env bash
+# lfi-object-check — the L4 load-time gate for `.avm` cells.
+#
+# Runs `lfi-verify` (`safestos/pkg/avm-exec/src/bin/lfi-verify.rs`, the binary
+# form of `avm_exec::verify::verify_cell`) over `.avm` cells. The verifier is the
+# same code `avm_exec::loader::load_with_bti` calls before it relocates anything,
+# so what this script measures is the decision the loader makes, not a second
+# opinion about it.
+#
+#   scripts/lfi-object-check               # selftest + every *.avm in the tree
+#   scripts/lfi-object-check cell.avm …    # named cells only
+#   scripts/lfi-object-check --selftest    # no cell needed (the verifier's own
+#                                          # accept/refuse cases)
+#
+# Exit: 0 all admitted (and every selftest case held), 1 a refusal, 2 the
+# verifier is not built here — reported as a `[gap]`, never as a pass.
+#
+# The binary is looked up in `$LFI_VERIFY`, then
+# `safestos/pkg/target/{release,debug}/lfi-verify`; build it with
+# `cargo build -p avm-exec --bin lfi-verify` in `safestos/pkg`.
+set -u
+
+root="$(cd "$(dirname "$0")/.." && pwd)"
+mode="all"
+args=()
+for arg in "$@"; do
+    case "$arg" in
+        --selftest) mode="selftest" ;;
+        --all) mode="all" ;;
+        -h|--help)
+            sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'
+            exit 0
+            ;;
+        --*) echo "lfi-object-check: unknown flag $arg" >&2; exit 2 ;;
+        *) args+=("$arg") ;;
+    esac
+done
+
+verify="${LFI_VERIFY:-}"
+if [ -z "$verify" ]; then
+    for candidate in \
+        "$root/safestos/pkg/target/release/lfi-verify" \
+        "$root/safestos/pkg/target/debug/lfi-verify"; do
+        if [ -x "$candidate" ]; then verify="$candidate"; break; fi
+    done
+fi
+if [ -z "$verify" ] || [ ! -x "$verify" ]; then
+    echo "[gap] lfi-object-check: lfi-verify is not built in this tree (build it with: cd safestos/pkg && cargo build -p avm-exec --bin lfi-verify)" >&2
+    exit 2
+fi
+
+status=0
+case "$mode" in
+    selftest)
+        "$verify" --selftest || status=1
+        ;;
+    all)
+        # The verifier's own cases first: a verifier that admitted everything
+        # would pass every cell below, so its refusals are the evidence that
+        # the cell verdicts mean anything.
+        "$verify" --selftest || status=1
+        cells=()
+        if [ "${#args[@]}" -gt 0 ]; then
+            cells=("${args[@]}")
+        else
+            while IFS= read -r cell; do cells+=("$cell"); done < <(
+                find "$root" -path "$root/safestos/pkg/target" -prune -o \
+                    -path "$root/_build" -prune -o -path "$root/.git" -prune -o \
+                    -name '*.avm' -type f -print | sort
+            )
+        fi
+        if [ "${#cells[@]}" -eq 0 ]; then
+            echo "lfi-object-check: no .avm cell in the tree; the verifier's selftest is the whole check" >&2
+        else
+            "$verify" "${cells[@]}" || status=1
+        fi
+        ;;
+esac
+exit "$status"
