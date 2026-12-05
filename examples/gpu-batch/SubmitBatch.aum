@@ -1,0 +1,27 @@
+-- SubmitBatch — the module half of the L12 batch path.
+--
+-- The host stages the batch bytes in this module's own arena and passes
+-- `(address, length)`; `submit` hands exactly those bytes to `au_gpu_submit`,
+-- the JIT symbol that frames them as one `GPU_TAG_BATCH` message and leaves it
+-- in the host's inbox. The bytes are never inspected here: the module is not a
+-- parser, and the host is the one that validates the artifact and applies the
+-- budget.
+--
+-- The return value is the transport's answer (`0` accepted, `-1` no inbox
+-- installed, `-2` a pointer/length the host refuses, `-3` the sink is full),
+-- never an admission verdict: admission is the host's drain.
+
+pragma Unsafe_Module;
+
+import Austral.Memory (
+    Address
+);
+
+module body Example.SubmitBatch is
+    pragma Foreign_Import(External_Name => "au_gpu_submit");
+    function au_gpu_submit(data: Address[Nat8], length: Int64): Int64 is end;
+
+    function submit(data: Address[Nat8], length: Int64): Int64 is
+        return au_gpu_submit(data, length);
+    end;
+end module body.
