@@ -60,6 +60,9 @@ done
 
 WORK=${AVM_NIXPKG_WORK:-$ROOT/target/nix-pkg}/multi-cell
 STORE=${AVM_NIXPKG_STORE:-$WORK/store}
+# `init` creates the prefix layout too (§11.2); `/usr/local` is the profile
+# default and is not this script's to write.
+PREFIX=${AVM_NIXPKG_PREFIX:-$WORK/prefix}
 SEED=${AVM_NIXPKG_SIGN_SEED:-1111111111111111111111111111111111111111111111111111111111111111}
 POLICY=$ROOT/safestos/pkg/policies/allow.cedar
 BASE=0x10000000
@@ -95,7 +98,7 @@ echo "== derivations (owner depends on the provider)"
 } > "$WORK/plan.json"
 
 echo "== images (avm-pkg build from each CPS image)"
-"$AVM_PKG" --store "$STORE" init >/dev/null
+"$AVM_PKG" --store "$STORE" --prefix "$PREFIX" init >/dev/null
 # The build report names the public half of the signing key. `load` verifies
 # provider cells against it, so a provider cannot be swapped by layout alone.
 math_out=$("$AVM_PKG" --store "$STORE" build "$WORK/math.cps" \
@@ -183,7 +186,7 @@ echo "== negative control (a provider signed by another builder is refused)"
 # A separate store holding the same derivation signed by a different builder:
 # the lookup by id finds it, and the signature check refuses it.
 OTHER=$WORK/other/store
-"$AVM_PKG" --store "$OTHER" init >/dev/null
+"$AVM_PKG" --store "$OTHER" --prefix "$WORK/other/prefix" init >/dev/null
 "$AVM_PKG" --store "$OTHER" build "$WORK/math.cps" \
   --plan "$WORK/plan.json" --for mathlib \
   --sign 2222222222222222222222222222222222222222222222222222222222222222 \

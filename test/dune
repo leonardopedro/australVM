@@ -171,6 +171,14 @@
  (modules CpsLoopLoweringTest)
  (libraries austral_lib austral_cps_gen austral_rust_bridge ounit2))
 
+; UL5 §9: the falsification table (`docs/UL5_REFINEMENT.md`), as cases that
+; compile a program the relation forbids and require the named refusal. The
+; frontend is `Compiler.prepare_module`, so these are the real checks.
+(tests
+ (names RefinementCounterexamplesTest)
+ (modules RefinementCounterexamplesTest)
+ (libraries austral_lib ounit2 str))
+
 ; The CPS opcode table: the encoder (lib/Cps_codec.ml, used by CpsGen) and the
 ; decoder must be one table, and that table must be the one `mm0/isa.mm0`
 ; declares, since the ISA model's encdec theorem is about those bytes. The
