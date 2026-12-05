@@ -101,8 +101,10 @@ A run prints the selected provider's identity — `sha256` and `DT_NEEDED` — a
 carries it in the `artifact` JSON event as `provider{path,sha256,needed}`. It
 maps that identity from a read-only, content-addressed copy (`<sha256>.so` under
 `<cache>/providers/`, or private staging without a cache) rather than the build
-path, so a replacement between identification and `dlopen` is refused or not
-seen.
+path, and maps it through a descriptor held open on the bytes it verified, so a
+rename over the copy between identification and loading cannot change the image.
+The generated adapters still record the copy's path in `DT_NEEDED`, so their
+binding of the provider remains name-based.
 `scripts/install-umbrella --prefix DIR` stages a relocatable prefix
 (`bin/umbrella`, `bin/austral`, `lib/libaustral_cranelift_bridge.so`,
 `lib/libavm_adapter_rt.rlib`); the driver finds its front-end beside itself, so

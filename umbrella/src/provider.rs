@@ -27,8 +27,10 @@
 
 use std::collections::HashSet;
 use std::ffi::{c_void, CString};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::ptr::NonNull;
+
+use crate::elf;
 
 /// A library that was admitted and whose declared exports were registered.
 ///
@@ -37,6 +39,12 @@ use std::ptr::NonNull;
 #[derive(Debug)]
 pub struct ProviderSet {
     handles: Vec<NonNull<c_void>>,
+    /// The pinned descriptors the handles were mapped through. They are held
+    /// for the life of the set on purpose: the loader caches an image under
+    /// the name it was opened with (`/proc/self/fd/<n>`), and a closed
+    /// descriptor's number can be reused by another pin, which would make the
+    /// second `dlopen` return the *first* image by name.
+    images: Vec<elf::PinnedImage>,
     paths: Vec<PathBuf>,
     exports: Vec<(String, usize)>,
 }
@@ -56,7 +64,36 @@ impl ProviderSet {
                 "no provider library is declared; refusing an undeclared binding".to_string(),
             );
         }
+        // The declaration is checked before a path is opened: "no exports" is
+        // a refusal about the *binding*, not a missing artifact.
+        if declared.is_empty() {
+            return Err(
+                "no provider exports are declared; refusing to map an undeclared library"
+                    .to_string(),
+            );
+        }
         let paths = unique_paths(paths)?;
+        let mut images = Vec::with_capacity(paths.len());
+        for path in &paths {
+            images.push(elf::PinnedImage::open(path, None)?);
+        }
+        Self::load_pinned(images, declared)
+    }
+
+    /// Map images already held open by descriptor (`elf::PinnedImage`).
+    ///
+    /// The driver hands the pinned copy here: the mapping goes through the
+    /// descriptor whose bytes were verified, so the rename window the
+    /// content-addressed copy narrowed is closed rather than left open.
+    pub fn load_pinned(
+        images: Vec<elf::PinnedImage>,
+        declared: &[String],
+    ) -> Result<Self, String> {
+        if images.is_empty() {
+            return Err(
+                "no provider library is declared; refusing an undeclared binding".to_string(),
+            );
+        }
         for name in declared {
             validate_export_name(name)?;
         }
@@ -76,9 +113,10 @@ impl ProviderSet {
             );
         }
 
-        let mut handles = Vec::with_capacity(paths.len());
-        for path in &paths {
-            handles.push(open(path)?);
+        let paths: Vec<PathBuf> = images.iter().map(|i| i.path().to_path_buf()).collect();
+        let mut handles = Vec::with_capacity(images.len());
+        for image in &images {
+            handles.push(open(image)?);
         }
 
         let selected = select_from(handles.len(), declared, |provider, name| {
@@ -103,6 +141,7 @@ impl ProviderSet {
 
         Ok(Self {
             handles,
+            images,
             paths,
             exports: selected
                 .into_iter()
@@ -124,12 +163,34 @@ impl ProviderSet {
             );
         }
         let paths = unique_paths(paths)?;
-        let mut handles = Vec::with_capacity(paths.len());
+        let mut images = Vec::with_capacity(paths.len());
         for path in &paths {
-            handles.push(open(path)?);
+            images.push(elf::PinnedImage::open(path, None)?);
+        }
+        Self::map_only_pinned(images)
+    }
+
+    /// Number of held descriptors behind the mappings (test-visible so the
+    /// aliasing rule above cannot regress silently).
+    pub fn descriptors(&self) -> usize {
+        self.images.len()
+    }
+
+    /// Map images already held open by descriptor, binding nothing.
+    pub fn map_only_pinned(images: Vec<elf::PinnedImage>) -> Result<Self, String> {
+        if images.is_empty() {
+            return Err(
+                "no provider library is declared; refusing an undeclared binding".to_string(),
+            );
+        }
+        let paths: Vec<PathBuf> = images.iter().map(|i| i.path().to_path_buf()).collect();
+        let mut handles = Vec::with_capacity(images.len());
+        for image in &images {
+            handles.push(open(image)?);
         }
         Ok(Self {
             handles,
+            images,
             paths,
             exports: Vec::new(),
         })
@@ -195,13 +256,17 @@ where
     Ok(selected)
 }
 
-fn open(path: &Path) -> Result<NonNull<c_void>, String> {
+fn open(image: &elf::PinnedImage) -> Result<NonNull<c_void>, String> {
     // RTLD_NOW: every undefined symbol must resolve now. RTLD_LOCAL: the
     // provider is reachable only through this handle. Adapter crates link the
     // provider explicitly (U10), so nothing needs it in the global scope; the
     // identity guarantee for JIT imports is the explicit registration above.
-    crate::policy::dlopen_local(path)
-        .map_err(|detail| format!("cannot map provider {}: {detail}", path.display()))
+    //
+    // The mapping goes through the held descriptor (`dlopen_held`), so what is
+    // mapped is the inode whose bytes were identified, not the path's current
+    // target.
+    crate::policy::dlopen_held(image)
+        .map_err(|detail| format!("cannot map provider {}: {detail}", image.path().display()))
 }
 
 /// `dlsym` scoped to one image, so a same-named export in another mapped
@@ -277,6 +342,7 @@ fn validate_export_name(name: &str) -> Result<(), String> {
 mod tests {
     use super::*;
     use std::io::Write;
+    use std::path::Path;
     use std::process::Command;
 
     fn scratch(name: &str) -> PathBuf {
@@ -288,12 +354,20 @@ mod tests {
     }
 
     fn shared(dir: &Path, stem: &str, value: i64) -> PathBuf {
+        shared_named(dir, stem, "rs_umbrella_pick", value)
+    }
+
+    /// A fixture exporting `symbol` with a value of its own. Tests that need
+    /// not disturb the process-global registry of another test use a name of
+    /// their own: registration is global, and two tests registering one name
+    /// at different addresses collide.
+    fn shared_named(dir: &Path, stem: &str, symbol: &str, value: i64) -> PathBuf {
         let source = dir.join(format!("{stem}.c"));
         let mut f = std::fs::File::create(&source).expect("write fixture source");
         writeln!(
             f,
             "#include <stdint.h>\n\
-             int64_t rs_umbrella_pick(void) {{ return {value}; }}"
+             int64_t {symbol}(void) {{ return {value}; }}"
         )
         .expect("fixture body");
         let library = dir.join(format!("lib{stem}.so"));
@@ -340,6 +414,33 @@ mod tests {
         let err = ProviderSet::load(&[first, second], &declaration)
             .expect_err("two definitions are refused, not ordered");
         assert!(err.contains("more than one admitted library"), "{err}");
+    }
+
+    #[test]
+    fn a_rename_over_the_pinned_path_cannot_change_the_mapped_image() {
+        // The window the content-addressed copy narrowed: a writer with access
+        // to the pinned directory renames another file over `<sha256>.so`
+        // between the digest check and `dlopen`. Mapping through the held
+        // descriptor must still map the verified inode.
+        let dir = scratch("fd-pin");
+        let symbol = "rs_fd_pin_probe";
+        let library = shared_named(&dir, "pinned", symbol, 1);
+        let identity = crate::elf::identity(&library).expect("identity");
+        let image = crate::elf::PinnedImage::open(&library, Some(&identity)).expect("hold");
+
+        // A different build at the same path, exactly what a rename installs.
+        let replacement = shared_named(&dir, "replacement", symbol, 99);
+        std::fs::rename(&replacement, &library).expect("replace the path");
+
+        let declared = vec![symbol.to_string()];
+        let set = ProviderSet::load_pinned(vec![image], &declared)
+            .expect("the held descriptor still maps its own bytes");
+        let pick: extern "C" fn() -> i64 = unsafe { std::mem::transmute(set.exports()[0].1) };
+        assert_eq!(
+            pick(),
+            1,
+            "the mapped image is the one the descriptor held, not the path's new target"
+        );
     }
 
     #[test]
@@ -421,16 +522,30 @@ mod tests {
     #[test]
     fn map_only_holds_the_mapping_without_registering_anything() {
         let dir = scratch("map-only");
-        let library = shared(&dir, "mapped", 3);
-        let before = austral_cranelift_bridge::registered_static_symbols();
+        // A symbol no other test registers: the registry is process-global, so
+        // "mapping registered nothing" is asserted about this test's own name
+        // rather than about a snapshot another thread can legitimately move.
+        let library = shared_named(&dir, "mapped", "rs_map_only_probe", 3);
         let set = ProviderSet::map_only(&[library]).expect("map without a declaration");
         assert!(set.exports().is_empty());
         assert_eq!(set.mapped(), 1);
-        assert_eq!(
-            austral_cranelift_bridge::registered_static_symbols(),
-            before,
-            "mapping only must not register an export"
+        assert!(
+            !austral_cranelift_bridge::registered_static_symbols()
+                .iter()
+                .any(|(name, _)| name == "rs_map_only_probe"),
+            "mapping only must not register this library's export"
         );
+    }
+
+    #[test]
+    fn an_image_that_is_not_the_pinned_artifact_is_refused() {
+        let dir = scratch("fd-pin-mismatch");
+        let library = shared_named(&dir, "mismatch", "rs_fd_pin_mismatch", 7);
+        let mut identity = crate::elf::identity(&library).expect("identity");
+        identity.sha256 = "00".repeat(32);
+        let err = crate::elf::PinnedImage::open(&library, Some(&identity))
+            .expect_err("a different digest is a different artifact");
+        assert!(err.contains("not the admitted artifact"), "{err}");
     }
 
     #[test]

@@ -342,7 +342,7 @@ fn pin_provider(
     provider: &std::path::Path,
     identity: &elf::Identity,
     cache_root: Option<&std::path::Path>,
-) -> Result<PathBuf, String> {
+) -> Result<elf::PinnedImage, String> {
     match cache_root {
         Some(root) => elf::stage_pinned(provider, &root.join("providers"), identity),
         None => {
@@ -990,10 +990,11 @@ fn main() {
     //     identity read and `dlopen`, and the adapter crate links that same
     //     pinned path, so the loader reuses this image rather than a second
     //     copy under the build path.
-    let cdylib = match pin_provider(&cdylib, &artifact_identity, cache_root.as_deref()) {
-        Ok(path) => path,
+    let pinned_provider = match pin_provider(&cdylib, &artifact_identity, cache_root.as_deref()) {
+        Ok(image) => image,
         Err(e) => die(e),
     };
+    let cdylib = pinned_provider.path().to_path_buf();
 
     // 2. explicit provider admission → declared exports bound to the exact
     //    admitted image and registered before the JIT initializes. The identity
@@ -1018,12 +1019,24 @@ fn main() {
     }
     // What step 2b will map, decided here so every refusal that does not need
     // the artifact still happens before the front-end runs.
-    let admission: Option<(Vec<PathBuf>, Vec<String>)> = match &planned {
+    let admission: Option<(Vec<elf::PinnedImage>, Vec<String>)> = match &planned {
         Some((doc, _)) => {
             let providers = if build_allowed {
-                vec![cdylib.clone()]
+                // The pinned copy, moved in: it is the image whose descriptor
+                // is mapped, and `cdylib` keeps its path for the adapter link.
+                vec![pinned_provider]
             } else {
-                doc.load.providers.clone()
+                let mut images = Vec::with_capacity(doc.load.providers.len());
+                for path in &doc.load.providers {
+                    // A project document names a path, not a digest, so there
+                    // is no identity to compare: the descriptor still fixes
+                    // which bytes are mapped, which is what this closes.
+                    match elf::PinnedImage::open(path, None) {
+                        Ok(image) => images.push(image),
+                        Err(e) => die(e),
+                    }
+                }
+                images
             };
             if providers.len() != 1 {
                 die(format!(
@@ -1033,7 +1046,7 @@ fn main() {
                     providers.len()
                 ));
             }
-            let declared = match provider_exports(doc, &providers[0]) {
+            let declared = match provider_exports(doc, providers[0].path()) {
                 Ok(exports) => exports,
                 Err(e) => die(e),
             };
@@ -1050,7 +1063,7 @@ fn main() {
         // prototype's global mapping for that explicit DenyAll path; there is
         // nothing to bind by name.
         None => {
-            if let Err(e) = policy::dlopen(&cdylib) {
+            if let Err(e) = policy::dlopen_held(&pinned_provider) {
                 die(e);
             }
             eprintln!(
@@ -1066,7 +1079,9 @@ fn main() {
     // Only the library path travels: the worker derives the ABI to bind from the
     // document's grants, so the trusted pin list is not a second source of truth.
     let supervised_provider = if cli.supervised {
-        admission.as_ref().map(|(paths, _)| paths[0].clone())
+        admission
+            .as_ref()
+            .map(|(images, _)| images[0].path().to_path_buf())
     } else {
         None
     };
@@ -1268,14 +1283,17 @@ fn main() {
     let mut _provider: Option<provider::ProviderSet> = None;
     if !cli.supervised {
         if let Some((providers, declared)) = admission {
-            match provider::ProviderSet::load(&providers, &declared) {
+            let admitted_path = providers[0].path().to_path_buf();
+            match provider::ProviderSet::load_pinned(providers, &declared) {
                 Ok(set) => {
                     let names: Vec<&str> = set.exports().iter().map(|(n, _)| n.as_str()).collect();
                     eprintln!(
-                        "umbrella: admitted provider {} with {} declared export(s): {}",
-                        providers[0].display(),
+                        "umbrella: admitted provider {} with {} declared export(s): {} \
+                         (mapped through {} held descriptor(s))",
+                        admitted_path.display(),
                         names.len(),
-                        names.join(", ")
+                        names.join(", "),
+                        set.descriptors()
                     );
                     _provider = Some(set);
                 }

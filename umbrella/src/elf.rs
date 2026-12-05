@@ -64,8 +64,68 @@ fn identity_of(bytes: &[u8]) -> Result<Identity, String> {
     }
 }
 
+/// A pinned copy held open, so the loader maps the bytes that were verified
+/// rather than whatever the path names when it is opened.
+///
+/// The copy is opened once and its digest read through *that* descriptor; the
+/// loader is then handed `/proc/self/fd/<n>` (`policy::dlopen_held`), so a
+/// writer able to rename another file over the pinned path maps nothing of
+/// ours. Renaming still cannot change what this descriptor refers to: it holds
+/// an inode, not a name.
+#[derive(Debug)]
+pub struct PinnedImage {
+    path: PathBuf,
+    file: std::fs::File,
+}
+
+impl PinnedImage {
+    /// Open `path` and read its digest through the descriptor that is kept.
+    ///
+    /// `expected` is the identity the project pinned; `None` is an unpinned
+    /// path (a project document's provider), where the descriptor still fixes
+    /// *which* bytes are mapped even though nothing says which were
+    /// approved.
+    pub fn open(path: &Path, expected: Option<&Identity>) -> Result<Self, String> {
+        let mut file = std::fs::File::open(path)
+            .map_err(|e| format!("cannot open artifact {}: {e}", path.display()))?;
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut file, &mut bytes)
+            .map_err(|e| format!("cannot read artifact {}: {e}", path.display()))?;
+        let identity = identity_of(&bytes)
+            .map_err(|e| format!("cannot read the identity of {}: {e}", path.display()))?;
+        if let Some(expected) = expected {
+            if identity.sha256 != expected.sha256 {
+                return Err(format!(
+                    "{} is not the admitted artifact (pinned sha256 {}, on disk {}); \
+                     refusing to map it",
+                    path.display(),
+                    expected.sha256,
+                    identity.sha256
+                ));
+            }
+        }
+        Ok(Self {
+            path: path.to_path_buf(),
+            file,
+        })
+    }
+
+    /// The name this image was opened from, for `DT_NEEDED` and reports.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// The descriptor the mapping goes through. Only Unix has one; other
+    /// platforms map by path and say so in `policy::dlopen_held`.
+    #[cfg(unix)]
+    pub fn descriptor(&self) -> std::os::unix::io::RawFd {
+        use std::os::unix::io::AsRawFd;
+        self.file.as_raw_fd()
+    }
+}
+
 /// Copy `source` into `dir` under its own digest and make the copy read-only,
-/// returning the path to map.
+/// returning it held open so the loader maps the verified bytes.
 ///
 /// This closes the window between reading an identity and mapping the bytes:
 /// the path the loader opens is our own content-addressed copy, created in a
@@ -77,7 +137,7 @@ pub fn stage_pinned(
     source: &Path,
     dir: &Path,
     expected: &Identity,
-) -> Result<PathBuf, String> {
+) -> Result<PinnedImage, String> {
     let mut file = std::fs::File::open(source)
         .map_err(|e| format!("cannot open artifact {}: {e}", source.display()))?;
     let mut bytes = Vec::new();
@@ -108,7 +168,7 @@ pub fn stage_pinned(
                 identity.sha256
             ));
         }
-        return Ok(target);
+        return PinnedImage::open(&target, Some(expected));
     }
     let tmp = dir.join(format!(
         ".tmp-{}-{}",
@@ -133,7 +193,9 @@ pub fn stage_pinned(
         let _ = std::fs::remove_file(&tmp);
         format!("cannot publish pinned artifact {}: {e}", target.display())
     })?;
-    Ok(target)
+    // Re-open the published copy and identify *that* descriptor: the bytes the
+    // loader maps are read here, not the ones this call wrote.
+    PinnedImage::open(&target, Some(expected))
 }
 
 /// The `DT_NEEDED` names of an ELF image, in dynamic-section order.
@@ -809,18 +871,23 @@ mod tests {
         let identity = identity(&source).unwrap();
 
         let first = stage_pinned(&source, &pinned_dir, &identity).expect("stage");
+        let first_path = first.path().to_path_buf();
         assert_eq!(
-            first.file_name().unwrap().to_str().unwrap(),
+            first_path.file_name().unwrap().to_str().unwrap(),
             format!("{}.so", sha256_bytes(&bytes))
         );
-        assert_eq!(std::fs::read(&first).unwrap(), bytes);
+        assert_eq!(std::fs::read(&first_path).unwrap(), bytes);
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(&first).unwrap().permissions().mode();
+            let mode = std::fs::metadata(&first_path).unwrap().permissions().mode();
             assert_eq!(mode & 0o777, 0o444, "the pinned copy is read-only");
         }
-        assert_eq!(stage_pinned(&source, &pinned_dir, &identity).unwrap(), first);
+        assert_eq!(
+            stage_pinned(&source, &pinned_dir, &identity).unwrap().path(),
+            first.path(),
+            "staging the same bytes reuses the copy"
+        );
 
         // Bytes that do not match the identity that was read are refused: the
         // window between identification and staging is exactly where a
@@ -837,6 +904,7 @@ mod tests {
         {
             use std::os::unix::fs::PermissionsExt;
             let forged = stage_pinned(&source, &dir.join("forged"), &identity).unwrap();
+            let forged = forged.path().to_path_buf();
             std::fs::set_permissions(&forged, std::fs::Permissions::from_mode(0o644)).unwrap();
             std::fs::write(&forged, b"different bytes").unwrap();
             let err = stage_pinned(&source, &dir.join("forged"), &identity).unwrap_err();

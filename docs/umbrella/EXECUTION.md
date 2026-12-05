@@ -3401,8 +3401,8 @@ without one it lives in a private staging directory retained for the process.
 
 Limit: the dependency list is recorded, not resolved against a pinned loader
 search path; a writer able to write the pinned directory could still rename
-over the target, which holding the mapping by fd (`/proc/self/fd/<n>`) would
-close too.
+over the target. Holding the mapping by fd closes that — landed later the same
+day, see the fd-held mapping section at the end of this file.
 
 **Stale on-disk artifacts (item 2).** `doctor` used to only stat the bridge and
 adapter runtime, so a checkout holding an artifact older than its sources read
@@ -3628,3 +3628,43 @@ reported-but-absent; `ASAN_UMBRELLA_LIB` → **1 pass, exit 0**
 **Limit:** presence, not identity. It cannot tell whether a found `cps_worker`
 is the one this tree built, still less whether a found `cps2cell` matches the
 bridge beside it; neither carries a version marker this check reads.
+
+### U25 — the pinned provider is mapped through a held descriptor (2026-12-05)
+
+Immutable staging narrowed the replace window but did not close it: the loader
+still opened `<sha256>.so` by name after the digest was read, so a writer with
+access to the pinned directory could rename over it in between.
+
+`elf::PinnedImage` now opens the copy once and reads the digest through *that*
+descriptor (`open` takes the optional pinned `Identity` and refuses a
+disagreement). `stage_pinned` publishes the copy and then re-opens it, so the
+identified bytes are the descriptor's, not the bytes the call just wrote.
+`policy::dlopen_held` maps that descriptor, `main` threads the image through
+admission, and `ProviderSet::load_pinned` keeps the descriptors alive for the
+life of the set.
+
+Two details came out of measurement rather than design:
+
+- The name given to `dlopen` is a symlink in a private `0700` directory pointing
+  at `/proc/self/fd/<n>`, **not** that path directly. The loader caches an image
+  under the requested name for the life of the process and never forgets it,
+  while descriptor numbers are reused after a pin is dropped — two mappings both
+  named `/proc/self/fd/3` made the second library resolve the first one's
+  symbols. The existing preload test caught it by reading the wrong value.
+- The descriptors are held by `ProviderSet` for the same reason: freeing the
+  number invites exactly the alias above.
+
+Measured 2026-12-05: `cargo test --locked --offline --lib` → **208 passed**
+(206 + the rename test, which replaces the pinned path with a different build
+and asserts the mapped image still returns its own value, and the
+identity-mismatch test); `--lib -- provider::` → 12 passed;
+`cargo test --locked --offline --test scalar_roundtrip` → **3 passed** (the live
+JIT run still maps and links); `--test linking` → 1 passed;
+`ASAN_UMBRELLA_LIB` → **1 pass** (`asan: 208 passed`). The ASan pin moved
+206 → 208.
+
+**Limit:** this closes the driver's own mapping. The generated adapter cdylib
+records the pinned copy's *path* in `DT_NEEDED`, so when the adapter is mapped
+the loader resolves that name; a rename after our mapping can still give the
+adapter a different image. Nothing in the ABI handshake covers a provider, so
+that residual binding remains open.
