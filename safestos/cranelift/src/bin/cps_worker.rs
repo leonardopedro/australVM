@@ -57,7 +57,11 @@ fn main() {
         eprintln!("{error}");
         // 70/71 are the two refusals the parent words differently; everything
         // else is a crash and reaches it as "exited with status N".
-        let code = if error.starts_with("LFI-7004") { 70 } else { 71 };
+        let code = if error.starts_with("LFI-7004") {
+            70
+        } else {
+            71
+        };
         std::process::exit(code);
     }
 }
@@ -105,7 +109,10 @@ fn run() -> Result<(), String> {
 
     let payload = [result as u64, reached as u64];
     let bytes = unsafe {
-        std::slice::from_raw_parts(payload.as_ptr().cast::<u8>(), std::mem::size_of_val(&payload))
+        std::slice::from_raw_parts(
+            payload.as_ptr().cast::<u8>(),
+            std::mem::size_of_val(&payload),
+        )
     };
     let mut written = 0;
     while written < bytes.len() {

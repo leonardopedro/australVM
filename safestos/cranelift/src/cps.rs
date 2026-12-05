@@ -386,7 +386,7 @@ pub fn install_arena_from_fd(
     let span = len
         .checked_add(2 * page)
         .ok_or_else(|| format!("LFI-7004: {len}-byte arena does not fit an address space"))?;
-    if base < page as u64 || base % page as u64 != 0 {
+    if base < page as u64 || !base.is_multiple_of(page as u64) {
         return Err(format!("LFI-7004: arena base {base:#x} is not a page"));
     }
     let start = (base as usize - page) as *mut libc::c_void;
@@ -395,7 +395,10 @@ pub fn install_arena_from_fd(
             start,
             span,
             libc::PROT_NONE,
-            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE | libc::MAP_FIXED_NOREPLACE,
+            libc::MAP_PRIVATE
+                | libc::MAP_ANONYMOUS
+                | libc::MAP_NORESERVE
+                | libc::MAP_FIXED_NOREPLACE,
             -1,
             0,
         )
@@ -419,7 +422,9 @@ pub fn install_arena_from_fd(
     if mapped == libc::MAP_FAILED {
         let error = std::io::Error::last_os_error();
         unsafe { libc::munmap(reserved, span) };
-        return Err(format!("LFI-7004: cannot map the arena in the worker: {error}"));
+        return Err(format!(
+            "LFI-7004: cannot map the arena in the worker: {error}"
+        ));
     }
     let arena: &'static Arena = Box::leak(Box::new(Arena {
         base,
@@ -473,12 +478,7 @@ pub fn arena_mappings() -> Vec<(u64, usize)> {
     let page = page_size();
     arenas()
         .iter()
-        .map(|arena| {
-            (
-                arena.base - page as u64,
-                arena.len as usize + 2 * page,
-            )
-        })
+        .map(|arena| (arena.base - page as u64, arena.len + 2 * page))
         .collect()
 }
 
@@ -536,9 +536,7 @@ pub fn enter_child_no_locks(
     let result = unsafe { crate::module::raw_call_jit_function(ptr, args) };
     (
         result,
-        arena
-            .used
-            .load(std::sync::atomic::Ordering::Acquire),
+        arena.used.load(std::sync::atomic::Ordering::Acquire),
     )
 }
 

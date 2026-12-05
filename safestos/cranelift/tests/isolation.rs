@@ -43,7 +43,9 @@ fn cps_return_const(value: i64) -> Vec<u8> {
 static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn serial() -> std::sync::MutexGuard<'static, ()> {
-    SERIAL.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    SERIAL
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 fn arena() -> (u64, usize) {
@@ -138,10 +140,7 @@ fn an_exec_worker_runs_in_a_fresh_image() {
     let _guard = serial();
     // The worker is a sibling cargo binary; without this the call would fail
     // closed (LFI-7003), which the next test covers.
-    std::env::set_var(
-        "AUSTRALVM_CPS_WORKER",
-        env!("CARGO_BIN_EXE_cps_worker"),
-    );
+    std::env::set_var("AUSTRALVM_CPS_WORKER", env!("CARGO_BIN_EXE_cps_worker"));
     let base = cps::install_shared_arena(64 * 1024).expect("install a shared arena");
     let (base, len, used) = cps::arena_state(base).expect("installed");
     // A guest pointer stored in the arena before the call: the worker must see
@@ -149,8 +148,10 @@ fn an_exec_worker_runs_in_a_fresh_image() {
     unsafe { *(base as *mut i64) = 0x5151 };
     let cps = cps_return_const(42);
     let (result, reached) = isolation::call_exec(
-        &cps,
-        "run",
+        isolation::WorkerImage {
+            cps: &cps,
+            entry: "run",
+        },
         base,
         len,
         used,
@@ -174,8 +175,10 @@ fn an_exec_worker_that_is_missing_is_refused() {
     let base = cps::install_shared_arena(64 * 1024).expect("install a shared arena");
     let (base, len, used) = cps::arena_state(base).expect("installed");
     let error = isolation::call_exec(
-        &cps_return_const(1),
-        "run",
+        isolation::WorkerImage {
+            cps: &cps_return_const(1),
+            entry: "run",
+        },
         base,
         len,
         used,

@@ -271,7 +271,7 @@ impl ModuleManifest {
             }
             Some(_) => {
                 return Err(
-                    "[limits] isolate must be a string (\"thread\" or \"process\")".to_string()
+                    "[limits] isolate must be a string (\"thread\" or \"process\")".to_string(),
                 )
             }
         };
@@ -987,9 +987,8 @@ impl ModuleHost {
         // shared arena; the result and the bump pointer come back over a pipe.
         let result = match (arena_base, isolate) {
             (Some(base), true) => {
-                let (base, len, used) = crate::cps::arena_state(base).ok_or_else(|| {
-                    format!("module '{module_name}' has no installed arena")
-                })?;
+                let (base, len, used) = crate::cps::arena_state(base)
+                    .ok_or_else(|| format!("module '{module_name}' has no installed arena"))?;
                 // L7: the entry runs in an exec'd worker, which compiles this
                 // module's CPS for itself and maps the arena memfd at the
                 // parent's address — no address space of the host's is
@@ -1002,8 +1001,10 @@ impl ModuleHost {
                         format!("module '{module_name}' has no CPS image to hand its worker")
                     })?;
                 let (result, _) = crate::isolation::call_exec(
-                    cps,
-                    entrypoint,
+                    crate::isolation::WorkerImage {
+                        cps,
+                        entry: entrypoint,
+                    },
                     base,
                     len,
                     used,
@@ -1802,15 +1803,9 @@ memory_bytes = 134217728
         let body: [u8; 11] = [0x07, 0x20, 0x01, 8, 0, 0, 0, 0, 0, 0, 0];
         cps.extend_from_slice(&(body.len() as u32).to_le_bytes());
         cps.extend_from_slice(&body);
-        let reason = super::compile_cps_binary(
-            &cps,
-            0,
-            true,
-            crate::cps::DEFAULT_ARENA_BYTES,
-            false,
-            None,
-        )
-        .expect_err("raw Deref is refused");
+        let reason =
+            super::compile_cps_binary(&cps, 0, true, crate::cps::DEFAULT_ARENA_BYTES, false, None)
+                .expect_err("raw Deref is refused");
         assert!(reason.contains("LFI-3002"), "got: {reason}");
     }
 

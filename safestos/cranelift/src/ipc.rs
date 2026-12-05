@@ -151,7 +151,12 @@ impl Message {
     }
 }
 
-fn encode_wire(wire: &Wire, depth: usize, nodes: &mut usize, out: &mut Vec<u8>) -> Result<(), String> {
+fn encode_wire(
+    wire: &Wire,
+    depth: usize,
+    nodes: &mut usize,
+    out: &mut Vec<u8>,
+) -> Result<(), String> {
     if depth > MAX_DEPTH {
         return Err(format!(
             "{LFI_MESSAGE}: message tree depth {depth} exceeds the cap of {MAX_DEPTH}"
@@ -231,7 +236,10 @@ fn decode_wire(reader: &mut Reader<'_>, depth: usize, nodes: &mut usize) -> Resu
                     "{LFI_MESSAGE}: message holds more than {MAX_NODES} tree nodes"
                 ));
             }
-            let mut inner = Reader { bytes: body, pos: 0 };
+            let mut inner = Reader {
+                bytes: body,
+                pos: 0,
+            };
             let count = u32::from_le_bytes(inner.take(4)?.try_into().unwrap()) as usize;
             let mut children = Vec::with_capacity(count.min(MAX_NODES));
             for _ in 0..count {
@@ -297,7 +305,9 @@ impl RingLayout {
 
     fn validate(&self) -> Result<(), String> {
         if self.slots == 0 {
-            return Err(format!("{LFI_RING_CONTROL}: a ring needs at least one slot"));
+            return Err(format!(
+                "{LFI_RING_CONTROL}: a ring needs at least one slot"
+            ));
         }
         if self.slot_bytes <= RING_SLOT_HEADER_BYTES as u32 {
             return Err(format!(
@@ -490,7 +500,8 @@ pub fn ring_pop(
             "{LFI_RING_SLOT_LENGTH}: slot {tail} declares {declared} byte(s), the slot holds {room}"
         ));
     }
-    let message = Message::decode(&slot[RING_SLOT_HEADER_BYTES..RING_SLOT_HEADER_BYTES + declared])?;
+    let message =
+        Message::decode(&slot[RING_SLOT_HEADER_BYTES..RING_SLOT_HEADER_BYTES + declared])?;
     set_control_u64(arena, RING_TAIL, tail + 1);
     Ok(Some(message))
 }
@@ -543,7 +554,7 @@ impl PortTable {
         Ok(handle)
     }
 
-    fn slot<'a>(&'a self, handle: PortHandle, session: u64) -> Result<&'a PortSlot, String> {
+    fn slot(&self, handle: PortHandle, session: u64) -> Result<&PortSlot, String> {
         let slot = self.slots.get(&handle.0).ok_or_else(|| {
             format!(
                 "{LFI_PORT_SLOT}: port slot {} is not open (foreign or retired)",
@@ -561,7 +572,12 @@ impl PortTable {
 
     /// Copy a message into the host's queue for `handle`. The copy is counted;
     /// a full queue is back-pressure, and the message is *not* enqueued.
-    pub fn send(&mut self, handle: PortHandle, session: u64, message: &Message) -> Result<(), String> {
+    pub fn send(
+        &mut self,
+        handle: PortHandle,
+        session: u64,
+        message: &Message,
+    ) -> Result<(), String> {
         self.slot(handle, session)?;
         let framed = message.encode()?;
         let slot = self.slots.get_mut(&handle.0).expect("checked above");
@@ -583,7 +599,10 @@ impl PortTable {
         self.slot(handle, session)?;
         let slot = self.slots.get_mut(&handle.0).expect("checked above");
         let framed = slot.inbox.pop_front().ok_or_else(|| {
-            format!("{LFI_PORT_FULL}: port slot {} has no unread message", handle.0)
+            format!(
+                "{LFI_PORT_FULL}: port slot {} has no unread message",
+                handle.0
+            )
         })?;
         note_copy();
         Message::decode(&framed)
