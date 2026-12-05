@@ -334,8 +334,29 @@ jobs:
       # the bridge, so it runs against the tree just built. The `ocaml` shell
       # provides python3, mm0 and dune; `make bridge` above is what put the
       # `.so` and `austral` in place.
+      #
+      # A failed run's log answers 403 for this repository (measured
+      # 2026-12-04/05), and this step has twice been the only red one with
+      # nothing readable (runs 47461937229 and 47490913175: "Process completed
+      # with exit code 1" and no line). So the lines that made it red go out as
+      # an annotation too: the `[FAIL]` lines and the tail of the output. Same
+      # escape rules as the `make bridge` step (`%` first, then `%0A`), and the
+      # step's own exit status is what the job reports.
       - name: Run scripts/verify-invariants against the built tree (H1)
-        run: nix develop "git+file://$PWD#ocaml" -c bash scripts/verify-invariants
+        run: |
+          set +e
+          out=$(nix develop "git+file://$PWD#ocaml" -c bash scripts/verify-invariants 2>&1)
+          status=$?
+          printf '%s\n' "$out"
+          if [ $status -ne 0 ]; then
+            fails=$(printf '%s\n' "$out" | grep -E '^[[:space:]]*\[FAIL\]' | head -n 10)
+            tail_lines=$(printf '%s\n' "$out" | tail -n 25)
+            reason=$(printf '%s\n---- tail ----\n%s\n' "$fails" "$tail_lines" |
+              sed 's/%/%25/g' |
+              awk '{printf "%s%s", (NR>1?"%0A":""), $0}')
+            echo "::error title=verify-invariants failed (exit $status)::$reason"
+          fi
+          exit $status
 
       # The capability lane is NOT run here yet. It was tried in the shell that
       # built the bridge (run `47292689780`, step 10) and HAR02 came back
