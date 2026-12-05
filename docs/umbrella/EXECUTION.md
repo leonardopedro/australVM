@@ -3419,14 +3419,26 @@ location, and no mention of the old one. The installer's refusals (missing
 front-end, missing `--prefix`) are separate cases. The suite is wired into the
 harness as the required `SUITE_UMBRELLA_INSTALL_PREFIX` case (3 tests).
 
-Measured 2026-12-05: `cargo test --locked --offline --lib` → **185 passed**
-(170 + elf 6 + layout 6 + doctor freshness 3); `cargo test --locked --offline
---test doctor` → **4 passed**; `cargo test --locked --offline --test cli` →
-**10 passed**; `cargo test --locked --offline --test install_prefix` → **3
-passed**; `python3 scripts/test-umbrella --case SUITE_UMBRELLA_INSTALL_PREFIX
---strict --json` → **1 pass, exit 0**; `python3 scripts/test-umbrella --case
-ASAN_UMBRELLA_LIB --strict --json` → **1 pass, exit 0** (`asan: 185 passed`).
-`ASAN_UMBRELLA_LIB`'s pin moved 170 → 185.
+**Loader tampering (item 3).** The child environment allowlist is now a named
+predicate (`process::inherited`), unit tested to refuse `LD_PRELOAD`,
+`LD_LIBRARY_PATH`, `LD_AUDIT`, `AUSTRAL_BIN`, `UMBRELLA_ADAPTER_RT_RLIB`,
+`CARGO_BUILD_TARGET` and `RUSTC_WRAPPER` while keeping `PATH`, `HOME`,
+`RUSTFLAGS` and `CARGO_HOME`. The end-to-end half is
+`umbrella/tests/cli.rs::loader_tampering_does_not_reach_a_build_child`: a fake
+`cargo` records its environment and exits 1, and a run with a missing (so
+loader-ignored) `LD_PRELOAD`, `/evil/lib` on `LD_LIBRARY_PATH` and
+`AUSTRAL_BIN` set still reaches `cargo metadata` — the recorded environment
+contains none of the three and does contain `PATH`.
+
+Measured 2026-12-05: `cargo test --locked --offline --lib` → **186 passed**
+(170 + elf 6 + layout 6 + doctor freshness 3 + the loader predicate); `cargo
+test --locked --offline --test doctor` → **4 passed**; `cargo test --locked
+--offline --test cli` → **11 passed**; `cargo test --locked --offline --test
+install_prefix` → **3 passed**; `python3 scripts/test-umbrella --case
+SUITE_UMBRELLA_INSTALL_PREFIX --strict --json` → **1 pass, exit 0**;
+`python3 scripts/test-umbrella --case ASAN_UMBRELLA_LIB --strict --json` → **1
+pass, exit 0** (`asan: 186 passed`). `ASAN_UMBRELLA_LIB`'s pin moved 170 → 186
+and `SUITE_UMBRELLA_CLI`'s 10 → 11.
 
 Limit: the prefix carries no LFI `cps_worker`/`cps2cell`, no `avm-manifest`
 signing, and no `../austral`-free `--cratedir` default; those remain U25/U26.

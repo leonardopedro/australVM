@@ -132,6 +132,51 @@ fn strict_build_policy_refuses_an_override_before_cargo_is_spawned() {
 }
 
 #[test]
+fn loader_tampering_does_not_reach_a_build_child() {
+    // Item 3's `LD_PRELOAD` half: a preload is a loader instruction for *this*
+    // process, but it must not become one for cargo/the front-end/rustc. The
+    // fake cargo records its environment instead of building; a missing
+    // preload object is ignored by the loader, so umbrella still starts.
+    let dir = scratch("ld-preload");
+    let tools = dir.join("tools");
+    std::fs::create_dir_all(&tools).expect("tools dir");
+    let dump = dir.join("cargo-env");
+    executable(
+        &tools.join("cargo"),
+        &format!("#!/bin/sh\nenv > '{}'\nexit 1\n", dump.display()),
+    );
+    let crate_dir = dir.join("crate");
+    std::fs::create_dir_all(&crate_dir).expect("crate dir");
+
+    let mut cmd = bin();
+    cmd.env("LD_PRELOAD", dir.join("absent-preload.so"))
+        .env("LD_LIBRARY_PATH", "/evil/lib")
+        .env("AUSTRAL_BIN", "/evil/austral")
+        .arg("--cratedir")
+        .arg(&crate_dir)
+        .arg("D.aum");
+    let out = run_with_path(&mut cmd, &tools);
+    assert_eq!(out.status.code(), Some(1), "cargo metadata fails, umbrella exits 1");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("cargo metadata failed"),
+        "the child must have been spawned to be tested: {stderr}"
+    );
+    let recorded = std::fs::read_to_string(&dump)
+        .unwrap_or_else(|e| panic!("cargo did not record its environment: {e}"));
+    for refused in ["LD_PRELOAD=", "LD_LIBRARY_PATH=", "AUSTRAL_BIN="] {
+        assert!(
+            !recorded.contains(refused),
+            "{refused} reached the build child: {recorded}"
+        );
+    }
+    assert!(
+        recorded.contains("PATH="),
+        "the allowlisted environment must still reach the child: {recorded}"
+    );
+}
+
+#[test]
 fn json_mode_prints_one_typed_event_and_diagnostics_on_stderr() {
     let dir = scratch("json");
     let missing = dir.join("absent-project.json");
