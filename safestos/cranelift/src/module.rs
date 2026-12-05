@@ -103,6 +103,13 @@ pub struct ModuleManifest {
     /// Any value other than `"port"`/`"ring"` is refused, never read as the
     /// default.
     pub ipc_ring: bool,
+    /// PLAN_lfi.md L12: `[limits] gpu = "batch"` — this module may send GPU
+    /// batches (one L9 message field, decoded by `safestos/gpu/src/batch.rs`).
+    /// The cell is the request; the host's policy is the grant, and a host that
+    /// did not grant the tier refuses the manifest at load (`LFI-7155`) rather
+    /// than leaving a batch path reachable. `"none"` (the default) states no
+    /// GPU access; any other value is refused, never read as the default.
+    pub gpu_batch: bool,
     /// S19 (F18): `[gatekeeper] mode` — side-effect provisioning for gatekeeper modules.
     pub gatekeeper_mode: GatekeeperMode,
     /// D08: `[module] profile = "strict"`. In the strict profile a gated call is
@@ -286,6 +293,17 @@ impl ModuleManifest {
                 return Err("[limits] ipc must be a string (\"port\" or \"ring\")".to_string())
             }
         };
+        let gpu_batch = match v.get("limits").and_then(|l| l.get("gpu")) {
+            None => false,
+            Some(toml::Value::String(s)) if s == "none" => false,
+            Some(toml::Value::String(s)) if s == "batch" => true,
+            Some(toml::Value::String(_)) => {
+                return Err("[limits] gpu must be \"none\" or \"batch\"".to_string())
+            }
+            Some(_) => {
+                return Err("[limits] gpu must be a string (\"none\" or \"batch\")".to_string())
+            }
+        };
         let gatekeeper_mode = v
             .get("gatekeeper")
             .and_then(|g| g.get("mode"))
@@ -444,6 +462,7 @@ impl ModuleManifest {
             arena_bytes,
             isolate_process,
             ipc_ring,
+            gpu_batch,
             gatekeeper_mode,
             strict,
             node,
@@ -569,6 +588,9 @@ pub struct ModuleHost {
     /// PLAN_lfi.md L9: whether this host grants the zero-copy ring tier. Off by
     /// default; the manifest asks, `set_ring_allowed` answers.
     ring_allowed: bool,
+    /// PLAN_lfi.md L12: whether this host grants GPU batches. Off by default;
+    /// the manifest asks (`[limits] gpu = "batch"`), `set_gpu_allowed` answers.
+    gpu_allowed: bool,
 }
 
 /// One isolated instance of a module: a dedicated workerd sidecar + (optionally) a kernel
@@ -615,6 +637,7 @@ impl ModuleHost {
             #[cfg(feature = "ecmascript")]
             instances: HashMap::new(),
             ring_allowed: false,
+            gpu_allowed: false,
         }
     }
 
@@ -623,6 +646,30 @@ impl ModuleHost {
     /// deployment that wants it says so here (`modhost` passes its policy).
     pub fn set_ring_allowed(&mut self, allowed: bool) {
         self.ring_allowed = allowed;
+    }
+
+    /// PLAN_lfi.md L12: permit `[limits] gpu = "batch"` on this host. Off by
+    /// default, so a manifest cannot grant itself the GPU tier; a deployment
+    /// that has a device and wants the batch path says so here (`modhost`
+    /// passes its policy).
+    pub fn set_gpu_allowed(&mut self, allowed: bool) {
+        self.gpu_allowed = allowed;
+    }
+
+    /// The L12 GPU tier decision, in one place: a batch request is refused
+    /// (`LFI-7155`) on a host that did not grant it, and never silently
+    /// ignored — a loaded module whose manifest asked for GPU access it will
+    /// not get is a policy error, not a module that quietly has no GPU.
+    fn check_gpu_grant(&self, manifest: &ModuleManifest) -> Result<(), String> {
+        if manifest.gpu_batch && !self.gpu_allowed {
+            return Err(format!(
+                "LFI-7155: module '{}' asks for [limits] gpu = \"batch\", but this host \
+                 does not grant GPU batches; the GPU tier is granted by the host, not \
+                 claimed by the manifest",
+                manifest.name
+            ));
+        }
+        Ok(())
     }
 
     /// The L9 tier decision, in one place: a ring request is refused (`LFI-7102`)
@@ -780,6 +827,7 @@ impl ModuleHost {
             .map_err(|e| format!("cannot read {}: {e}", manifest_path.display()))?;
         let manifest = ModuleManifest::from_toml_str(&toml_str)?;
         self.check_ipc_tier(&manifest)?;
+        self.check_gpu_grant(&manifest)?;
         // D18: a versioned distributed profile is load-bearing. A required
         // profile without matching `verification.ok` fails before any code is
         // compiled, and an optional one leaves a loggable gap.
@@ -1293,6 +1341,14 @@ impl ModuleHost {
         // replacement may narrow it (ring → port) but not widen it (port →
         // ring), because widening needs the host's grant, not just a manifest.
         self.check_ipc_tier(&new_manifest)?;
+        self.check_gpu_grant(&new_manifest)?;
+        if new_manifest.gpu_batch && !old_handle.manifest.gpu_batch {
+            return Err(
+                "UK-4001 swap rejected: the replacement widens GPU access from none to a \
+                 batch tier (unload and load it again instead)"
+                    .to_string(),
+            );
+        }
         if new_manifest.ipc_ring && !old_handle.manifest.ipc_ring {
             return Err(
                 "UK-4001 swap rejected: the replacement widens the IPC tier from a port to a \

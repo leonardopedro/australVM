@@ -60,7 +60,8 @@ device), and reconciled with
     line), and the negative control
     `scripts/w3-drift-controls l12-admission-order`. It admits and returns an
     `AdmittedBatch`; it submits
-    nothing, and the transport glue and per-batch budgets are stage B.
+    nothing. Stage B (executed) adds the per-batch budgets, the host-granted
+    `[limits] gpu` tier and the ring/port transport glue.
   - **L9:** host-granted tier (`[limits] ipc`, `LFI-7102`), pointer-free `LFIM`
     transport (`safestos/cranelift/src/ipc.rs`: `PortTable`, `RingLayout`,
     `MAX_DEPTH=32`, `MAX_NODES=4096`), the module-side linear binding
@@ -85,15 +86,17 @@ device), and reconciled with
     that writes the `UI_TAG_DESCRIBE` / `UI_TAG_PATCH` frames into the page
     `ModuleHost::hand_ring_page` hands out, so the demo shows a module pushing
     its own tree instead of the test pushing the same bytes from the host side.
-  - **L12 (stage A executed 2026-12-05; B/C remaining):** GPU access from a
+  - **L12 (stages A–B executed 2026-12-05; C remaining):** GPU access from a
     sandboxed module — a validated batch (WGSL artifact digest + buffer words +
     dispatch shape) over L9's `Message`, admitted by `safestos/gpu`'s existing
-    `validate_wgsl`/`wrapper::audit` and measured against the coordinator budget;
+    `validate_wgsl`/`wrapper::audit` and measured against a host
+    `BatchBudget` (dispatch, sample and byte caps, all `LIMIT_REFUSED`);
     module-facing calls stay the manifest-gated `rs_gpu_*` in
-    `safestos/gpu/src/service.rs`. Still unbuilt: the transport glue that reads
-    the field from a ring slot or a port inbox and calls `batch::admit`, the
-    per-batch budgets and `[limits] gpu` grant (§L12 stage B), timing suppression
-    and the replayer process split (§L12 stage C, device work).
+    `safestos/gpu/src/service.rs`. The tier is host-granted (`[limits] gpu`,
+    `LFI-7155`) and the transport glue (`src/gpu_batch.rs`, feature `gpu-batch`)
+    pops the field from a ring slot or a port inbox and calls `batch::admit`.
+    Still unbuilt: timing suppression and the replayer process split (§L12
+    stage C, device work).
   - **L10–L11:** Android UI / scaling measurements on device.
 **Repositories in scope:** `australVM` (this tree), `../unfer` (probability
 kernel + grants), `../termux-app` (Android host shell).
@@ -834,7 +837,9 @@ tier with `set_ring_allowed(true)` and requires the load to succeed.
    lfi-tier-refusal` inverts `check_ipc_tier`'s condition in a scratch copy of
    `module.rs` (read through `AUSTRALVM_LFI_TIER_SRC`, the same read-only
    relocation the Liquid pin has) and requires the gate to fail that pin while
-   the transport pin stays green — measured 2026-12-04, `f73d43b3c`: gate `232
+   the transport pin stays green. The same copy also inverts `check_gpu_grant`,
+   so the L12 GPU-tier pin is measured by it too (§L12 stage B). Measured
+   2026-12-04, `f73d43b3c`: gate `232
    passed, 13 explained gap(s), 1 failed`.
 
 ### L10 — The UI boundary (revised 2026-12-05: a retained-tree contract)
@@ -1010,10 +1015,12 @@ gets wrong for this tree:
   bundle does; `wrapper.rs` states what it is not (a general shader verifier,
   or a proof that the scalar computation implements `KernelIR`), and this plan
   does not claim otherwise. New for L12: **per-batch budgets** — maximum
-  dispatch workgroups, storage bytes and shader instruction/sample counts —
-  refused before submission, because a mobile GPU that spends seconds in one
-  dispatch can reset the device (`VK_ERROR_DEVICE_LOST`) or freeze the phone.
-  Those limits are not in `service.rs` today; that is L12 stage B.
+  dispatch workgroups, invocations (samples) and storage bytes — refused before
+  submission, because a mobile GPU that spends seconds in one dispatch can
+  reset the device (`VK_ERROR_DEVICE_LOST`) or freeze the phone. They live in
+  `batch::BatchBudget` (stage B), not in `service.rs`: the `rs_gpu_*` service
+  has its own element/limit contract, and a batch is admitted before it reaches
+  that path.
 - **The replayer is its own process.** The coordinator's worker thread model
   (`coordinator.rs`: one worker per device, admission budget) is the host-side
   command replayer. On Android the vendor driver (`libvulkan_adreno.so`,
@@ -1045,7 +1052,8 @@ Where the sketch is wrong for these trees, and what replaces it:
 Gaps this section states instead of promising: GPU timing (`VK_QUERY_TYPE_TIMESTAMP`,
 frame-completion fences) is **never** exposed to a module — present notifications
 are quantized by the host clock, and that policy has no implementation here yet;
-per-sandbox VRAM quotas are stage B; mobile preemption behaviour, device-reset
+a per-sandbox *running* VRAM quota is not implemented (the stage B budget bounds
+one batch, and the coordinator's budget bounds one device); mobile preemption behaviour, device-reset
 recovery and the credit for "a hung dispatch does not take the UI down" are
 device measurements (L11's gap, same device run). `PLAN_gpu_kernels.md` G14 is the
 general module-facing GPU adapter and G15 the asynchronous job lifecycle; L12 is
@@ -1086,10 +1094,36 @@ refuses — and neither plan claims the other's evidence.
   `AUSTRALVM_LFI_GPU_SRC`) and requires that pin to fail while the L10 and L9
   pins stay green (held 2026-12-05, 424 s;
   `docs/data/gate/2026-12-05-w3-drift-controls-l12-admission-order.log`).
-- **B. Per-batch budgets and the port-only rule.** Dispatch/sample/byte limits
-  before submission; a manifest cell (`[limits] gpu`, off by default) alongside
-  `[limits] ipc` so the tier is host-granted, not claimed. Tests name each
-  refusal (`LIMIT_REFUSED`) plus the module's grant denial.
+- **B. Per-batch budgets, the `[limits] gpu` grant and the transport (executed
+  2026-12-05).** `batch::BatchBudget` carries three caps — `max_workgroups`,
+  `max_samples` (one sample is one workgroup lane) and `max_bytes` (inputs plus
+  output) — and `admit` refuses each as `LFI-7154` before any device exists. The
+  default is frame-scale (64 workgroups / 4,096 samples / 256 KiB) and a
+  deployment raises it per host; `safestos/gpu/tests/batch.rs` decides each cap
+  with its own test, and the module-visible status is G14's `LIMIT_REFUSED`
+  (-4) whichever cap fired (`batch::service_status`; an unvalidated artifact is
+  `BUNDLE_REFUSED`, a malformed batch `INVALID_ARGUMENT`). The tier is the
+  manifest's request and the host's grant: `[limits] gpu = "none" | "batch"`
+  (default `none`) in `ModuleManifest`, `ModuleHost::set_gpu_allowed` (false by
+  default) and `check_gpu_grant` refusing `LFI-7155` at load, a hot-swap
+  refusing to widen none → batch, and `modhost --allow-gpu` as the operator's
+  grant; `tests/module_tests.rs` decides the parse, the refusal and the granted
+  load. The transport is `safestos/cranelift/src/gpu_batch.rs` (feature
+  `gpu-batch`, so the default JIT build does not link Naga): `batch_message`
+  frames a batch as the one `GPU_TAG_BATCH` field, and `admit_from_ring` /
+  `admit_from_port` pop from the same two sinks `ui.rs` reads, require exactly
+  one bytes field, decode, and call `batch::admit` with the host's budget;
+  `tests/gpu_batch.rs` admits one batch over both sinks, refuses an extra field
+  and an empty ring, and checks a budget refusal arrives as `LIMIT_REFUSED`.
+  The gate pins the grant (`LFI: the GPU batch tier is granted by the host, not
+  claimed by the manifest (L12)`) and the three caps plus the transport (`LFI:
+  a GPU batch's dispatch, sample and byte budgets are enforced (L12)`);
+  `scripts/w3-drift-controls lfi-tier-refusal` is the negative control and now
+  inverts both tier conditions (ring and GPU) in one copy of `module.rs`,
+  requiring both tier pins to fail while the transport pin stays green (held
+  2026-12-05, 404 s: gate `238 passed, 12 explained gap(s), 2 failed`, the two
+  tier pins;
+  `docs/data/gate/2026-12-05-w3-drift-controls-lfi-tier-refusal.log`).
 - **C. Device.** The replayer process split and the Android vendor-driver
   isolation, measured only on a device — a stated gap until then.
 
@@ -1243,8 +1277,9 @@ nix-shell -p python3 --run "bash scripts/verify-invariants"
    control is not yet a rule here)? **Answered for the transport and the
    grant.** The transport's five gates are `tests/ipc.rs` tests pinned by two
    gate checks, and the grant has its control: `scripts/w3-drift-controls
-   lfi-tier-refusal` inverts the refusal condition in a scratch `module.rs` and
-   requires the gate to fail the ring-grant pin, and the module side exists too
+   lfi-tier-refusal` inverts the refusal conditions in a scratch `module.rs`
+   (ring and, since stage B, GPU) and
+   requires the gate to fail both tier pins, and the module side exists too
    (`examples/lfi-ring`: `Ring.aui`/`Ring.aum` carry the control page's
    `Address[Nat8]` as a linear value, with both refusal directions measured).
    The default still stays port-only for manifests that do not ask ("granted",

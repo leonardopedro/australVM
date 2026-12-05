@@ -40,7 +40,7 @@ const USAGE_AUTHORIZE: &str =
     "usage: modhost authorize <manifest.toml> <module> <uk_symbol> [--json]";
 const USAGE_HOST: &str = "usage: modhost host <module-dir> --call <ep> [--args ...] \
                            [--args-json <json>] [--repeat N] [--swap <dir>] \
-                           [--peer <node>] [--allow-ring] [--json]";
+                           [--peer <node>] [--allow-ring] [--allow-gpu] [--json]";
 const USAGE_VERIFY: &str = "usage: modhost verify <module-dir> [--json]";
 const USAGE_LEGACY: &str =
     "usage: modhost host-legacy <austral-path> <module-src>... -- <entrypoint>...";
@@ -233,6 +233,7 @@ fn cmd_host(args: &[String]) -> ExitCode {
     let mut swap_dir: Option<String> = None;
     let mut peer: Option<String> = None;
     let mut allow_ring = false;
+    let mut allow_gpu = false;
     let mut json = false;
 
     let mut i = 3;
@@ -293,6 +294,9 @@ fn cmd_host(args: &[String]) -> ExitCode {
             // L9: grant the zero-copy ring tier to a module whose manifest asks
             // for it (`[limits] ipc = "ring"`). Off by default.
             "--allow-ring" => allow_ring = true,
+            // L12: grant the GPU batch tier to a module whose manifest asks for
+            // it (`[limits] gpu = "batch"`). Off by default.
+            "--allow-gpu" => allow_gpu = true,
             "--json" => json = true,
             other => return usage_error(&format!("unknown option '{other}'"), USAGE_HOST),
         }
@@ -304,6 +308,9 @@ fn cmd_host(args: &[String]) -> ExitCode {
     // caller says so on the command line, so a manifest that asks for
     // `ipc = "ring"` is refused (LFI-7102) under the default policy.
     host.set_ring_allowed(allow_ring);
+    // L12: the GPU batch tier is the host's to grant too. A manifest that asks
+    // for `gpu = "batch"` is refused (LFI-7155) under the default policy.
+    host.set_gpu_allowed(allow_gpu);
 
     match host.load(module_dir) {
         Ok(handle) => {

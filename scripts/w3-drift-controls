@@ -14,7 +14,7 @@
 # model directory (Phase D trust splits and coverage, the W8 hypothesis pin, the
 # W9.3 witness and the memsafe edge census), `AUSTRALVM_LIQUID_GOLDEN` names the
 # extracted OCaml the subset check diffs, `AUSTRALVM_LFI_TIER_SRC` the module
-# source the L9 ring-grant pin reads, `AUSTRALVM_LFI_UI_SRC` the tree the L10
+# source the L9 ring-grant and L12 GPU-grant pins read, `AUSTRALVM_LFI_UI_SRC` the tree the L10
 # ordering pin reads, and `AUSTRALVM_LFI_GPU_SRC` the batch source the L12
 # admission-order pin reads. `AUSTRALVM_CLIF`, `AUSTRALVM_PLAN` and
 # `AUSTRALVM_APPROVED_ROOT` are the ones the gate already had.
@@ -329,13 +329,15 @@ PY
 }
 
 # L9's tier half: the ring is granted by the host, never claimed by the manifest.
-# The refusal is one condition in `check_ipc_tier`, so the drift is that
-# condition inverted — a host that refuses exactly the ring it was told to allow
-# and loads the one it was told to refuse — rather than the message deleted (a
-# `grep LFI-7102` would still be green with the check gone wrong). The gate reads
-# the source through `AUSTRALVM_LFI_TIER_SRC`, the same read-only relocation the
-# Liquid pin has, so only `module.rs` is copied; the transport pin beside it
-# reads `ipc.rs` and its tests, and must stay green.
+# L12's GPU tier is the same decision for the batch path, so this case drifts
+# both conditions in one copy: `check_ipc_tier` and `check_gpu_grant` are each
+# inverted — a host that refuses exactly the tier it was told to allow and loads
+# the one it was told to refuse — rather than the messages deleted (a `grep
+# LFI-7102` or `LFI-7155` would still be green with a check gone wrong). The gate
+# reads the source through `AUSTRALVM_LFI_TIER_SRC`, the same read-only
+# relocation the Liquid pin has, so only `module.rs` is copied; the L9 transport
+# and L12 budget/transport pins beside them read `ipc.rs`, `gpu_batch.rs` and the
+# tests, and must stay green.
 case_lfi-tier-refusal() {
     cp "$ROOT/safestos/cranelift/src/module.rs" "$cw/module.rs" || exit 2
     python3 - "$cw/module.rs" <<'PY'
@@ -344,13 +346,19 @@ p = pathlib.Path(sys.argv[1])
 text = p.read_text()
 drifted = text.replace("manifest.ipc_ring && !self.ring_allowed",
                        "manifest.ipc_ring && self.ring_allowed", 1)
-if drifted == text:
-    raise SystemExit("the tier condition did not move")
+drifted = drifted.replace("manifest.gpu_batch && !self.gpu_allowed",
+                          "manifest.gpu_batch && self.gpu_allowed", 1)
+if drifted.count("manifest.ipc_ring && self.ring_allowed") != 1:
+    raise SystemExit("the ring tier condition did not move")
+if drifted.count("manifest.gpu_batch && self.gpu_allowed") != 1:
+    raise SystemExit("the GPU tier condition did not move")
 p.write_text(drifted)
 PY
     gate_run "$cw/g" AUSTRALVM_LFI_TIER_SRC="$cw/module.rs" || true
     expect_fail "LFI: ring mode is granted by the host, not claimed by the manifest (L9)" "$cw/g" &&
-    expect_pass "LFI: the L9 transport is pointer-free and bounded (L9)" "$cw/g"
+    expect_fail "LFI: the GPU batch tier is granted by the host, not claimed by the manifest (L12)" "$cw/g" &&
+    expect_pass "LFI: the L9 transport is pointer-free and bounded (L9)" "$cw/g" &&
+    expect_pass "LFI: a GPU batch's dispatch, sample and byte budgets are enforced (L12)" "$cw/g"
 }
 
 # L10: the pin is an *order* inside `walk` — the subtree's `set` rules first,

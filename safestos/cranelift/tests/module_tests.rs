@@ -216,6 +216,52 @@ fn the_ring_tier_is_granted_by_the_host_not_claimed_by_the_manifest() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// L12: the GPU batch tier is a manifest *request* and a host *grant*. A host
+/// that did not grant it refuses `gpu = "batch"` at load (LFI-7155) and loads
+/// nothing; the same manifest loads once the host grants the tier. An unknown
+/// value is refused rather than read as the default.
+#[test]
+fn the_gpu_tier_is_granted_by_the_host_not_claimed_by_the_manifest() {
+    use austral_cranelift_bridge::module::{ModuleHost, ModuleManifest};
+
+    let base = "[module]\nname = \"gpu_mod\"\nversion = \"0.1.0\"\n";
+    assert!(!ModuleManifest::from_toml_str(base).unwrap().gpu_batch);
+    let none = format!("{base}\n[limits]\ngpu = \"none\"\n");
+    assert!(!ModuleManifest::from_toml_str(&none).unwrap().gpu_batch);
+    let batch = format!("{base}\n[limits]\ngpu = \"batch\"\n");
+    assert!(ModuleManifest::from_toml_str(&batch).unwrap().gpu_batch);
+    assert!(
+        ModuleManifest::from_toml_str(&format!("{base}\n[limits]\ngpu = \"device\"\n")).is_err()
+    );
+    assert!(ModuleManifest::from_toml_str(&format!("{base}\n[limits]\ngpu = true\n")).is_err());
+
+    let dir = std::env::temp_dir().join("modhost_test_gpu_tier");
+    let _ = std::fs::remove_dir_all(&dir);
+    let cps = cps_v1_with_name("run", &body_return_const(7));
+    make_module_dir(&dir, "gpu_mod", &[], &cps);
+    let manifest = std::fs::read_to_string(dir.join("module.toml"))
+        .unwrap()
+        .replace("\n[grants]", "\n[limits]\ngpu = \"batch\"\n\n[grants]");
+    std::fs::write(dir.join("module.toml"), manifest).unwrap();
+
+    let mut host = ModuleHost::new();
+    let error = match host.load(&dir) {
+        Ok(_) => panic!("a host that did not grant GPU batches cannot grant this module"),
+        Err(error) => error,
+    };
+    assert!(error.starts_with("LFI-7155"), "{error}");
+    assert!(
+        host.get("gpu_mod").is_none(),
+        "a refused module is not loaded"
+    );
+
+    host.set_gpu_allowed(true);
+    assert!(host.load(&dir).unwrap().manifest.gpu_batch);
+    assert_eq!(host.call("gpu_mod", "run", &[]).unwrap(), 7);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn load_and_call_multiple_times() {
     use austral_cranelift_bridge::module::ModuleHost;

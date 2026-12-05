@@ -44,6 +44,7 @@ line is the summary the plan quotes.
 | [`2026-11-19-ocaml-shell.log`](2026-11-19-ocaml-shell.log) | `nix develop "git+file://$PWD#ocaml" -c bash scripts/verify-invariants` | 2026-11-19, after the W5 object re-pin and the bridge-copy check | `165 passed, 6 explained gap(s), 0 failed` |
 | [`2026-11-19-lean-shell.log`](2026-11-19-lean-shell.log) | `nix develop "git+file://$PWD#lean" -c bash scripts/verify-invariants` | 2026-11-19, same tree as the row above | `174 passed, 4 explained gap(s), 0 failed` |
 | [`2026-11-19-obj-drift-control.log`](2026-11-19-obj-drift-control.log) | `nix develop "git+file://$PWD#ocaml" -c bash scripts/obj-drift-control` | 2026-11-19, after the W5 object re-pin | `obj-drift-control: held` |
+| [`2026-12-05-w3-drift-controls-lfi-tier-refusal.log`](2026-12-05-w3-drift-controls-lfi-tier-refusal.log) | `nix-shell -p python3 --run "bash scripts/w3-drift-controls lfi-tier-refusal"` | 2026-12-05, `028cff7e6` plus the L12 stage B budgets, `[limits] gpu` grant and transport (uncommitted) | `lfi-tier-refusal: holds` — gate `238 passed, 12 explained gap(s), 2 failed`, the L9 ring-grant and L12 GPU-grant pins, while the L9 transport and L12 budget/transport pins stay `[pass]` |
 
 The 2026-11-22 set re-runs the gate once per shell on `892b83bc` — the merges of
 `origin/master` `79b29839`, the Lean-typing work and the capability-handle

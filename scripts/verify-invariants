@@ -4271,6 +4271,49 @@ check "LFI: a GPU batch's digest is validated before the host trusts it (L12)" \
         && grep -q 'fn a_batch_over_the_byte_ceiling_is_refused' '$repo_root/safestos/gpu/tests/batch.rs' \
         && grep -q 'fn a_body_outside_the_grammar_is_refused_before_it_is_interpreted' '$repo_root/safestos/gpu/tests/batch.rs'"
 
+# L12 (stage B, tier half): the GPU batch tier is host-granted exactly like the
+# ring (L9). `[limits] gpu = "batch"` is the manifest's *request*; `gpu_allowed`
+# is the host's answer, and a host that did not grant it refuses the manifest at
+# load (`LFI-7155`) instead of loading a module whose GPU path would be
+# unreachable. The default is pinned so it cannot flip to `true` while the
+# refusal message stays green, and the swap check is pinned so a replacement
+# cannot widen none -> batch without a fresh load.
+check "LFI: the GPU batch tier is granted by the host, not claimed by the manifest (L12)" \
+    bash -c "grep -q 'pub gpu_batch: bool' '$_lfi_tier_src' \
+        && grep -q 'self.check_gpu_grant(&manifest)?' '$_lfi_tier_src' \
+        && grep -q 'self.check_gpu_grant(&new_manifest)?' '$_lfi_tier_src' \
+        && grep -q 'LFI-7155' '$_lfi_tier_src' \
+        && awk '/fn check_gpu_grant/,/^    }/' '$_lfi_tier_src' | grep -q 'manifest.gpu_batch && !self.gpu_allowed' \
+        && grep -q 'gpu_allowed: false' '$_lfi_tier_src' \
+        && grep -q 'fn set_gpu_allowed(&mut self, allowed: bool)' '$_lfi_tier_src' \
+        && grep -q 'new_manifest.gpu_batch && !old_handle.manifest.gpu_batch' '$_lfi_tier_src' \
+        && grep -q -- '--allow-gpu' '$repo_root/safestos/cranelift/src/bin/modhost.rs' \
+        && grep -q 'fn the_gpu_tier_is_granted_by_the_host_not_claimed_by_the_manifest' '$repo_root/safestos/cranelift/tests/module_tests.rs'"
+
+# L12 (stage B, admission half): every budget is checked inside `admit` before
+# the decision is returned, and the transport is the door those budgets are
+# reached through — one message field, decoded, then `admit` with the host's
+# `BatchBudget`. The three caps are pinned separately because they are three
+# different refusals; a pin that only saw `max_bytes` would stay green with the
+# dispatch and sample checks deleted. Every budget refusal is the module-visible
+# `LIMIT_REFUSED`, so the test that names it on the transport path is pinned too.
+check "LFI: a GPU batch's dispatch, sample and byte budgets are enforced (L12)" \
+    bash -c "src='$_lfi_gpu_src'; \
+        grep -q 'batch.workgroups > budget.max_workgroups' \"\$src\" \
+        && grep -q 'samples > budget.max_samples' \"\$src\" \
+        && grep -q 'bytes > budget.max_bytes' \"\$src\" \
+        && grep -q 'pub struct BatchBudget' \"\$src\" \
+        && grep -q 'pub fn service_status' \"\$src\" \
+        && grep -q 'pub fn admit_from_ring' '$repo_root/safestos/cranelift/src/gpu_batch.rs' \
+        && grep -q 'pub fn admit_from_port' '$repo_root/safestos/cranelift/src/gpu_batch.rs' \
+        && grep -q 'ipc::ring_pop(arena, layout, generation)' '$repo_root/safestos/cranelift/src/gpu_batch.rs' \
+        && grep -q 'table.recv(handle, session)' '$repo_root/safestos/cranelift/src/gpu_batch.rs' \
+        && grep -q 'admit(artifacts, &batch, limits, budget)' '$repo_root/safestos/cranelift/src/gpu_batch.rs' \
+        && grep -q 'fn a_message_that_is_not_exactly_one_batch_field_is_refused' '$repo_root/safestos/cranelift/tests/gpu_batch.rs' \
+        && grep -q 'fn a_batch_over_the_dispatch_budget_is_refused' '$repo_root/safestos/gpu/tests/batch.rs' \
+        && grep -q 'fn a_batch_over_the_sample_budget_is_refused' '$repo_root/safestos/gpu/tests/batch.rs' \
+        && grep -q 'fn a_transported_batch_over_the_hosts_budget_is_limit_refused' '$repo_root/safestos/cranelift/tests/gpu_batch.rs'"
+
 # --- Liquid Cycle B: the production wiring for the extracted pass ---
 #
 # LiquidSubsetTest registers the pass itself, because Vm_plugin.boot does not run

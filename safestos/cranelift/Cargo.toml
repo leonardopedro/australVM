@@ -12,6 +12,11 @@ crate-type = ["cdylib", "staticlib", "rlib"]
 # U10b: the pure adapter runtime, shared with generated adapter cdylibs. It has
 # no Cranelift/Cedar/rustls/unfer dependency of its own.
 avm-adapter-rt = { path = "../adapter-rt" }
+# L12 stage B: the transport glue from an L9 message to GPU batch admission.
+# Optional because the GPU crate's default build carries Naga for shader
+# validation, which the JIT itself does not need; a host that admits GPU
+# batches enables `gpu-batch`.
+avm-gpu = { path = "../gpu", optional = true }
 # Cranelift 0.138: carries the AArch64 `use_bti` ISA setting L4 needs.
 # (`use_bti` sits in the ISA settings group, set on the IsaBuilder, not
 # `settings::builder()`.)
@@ -93,6 +98,9 @@ sandbox = ["ecmascript"]
 # so integration tests can link without the real safestos C runtime.
 # Active only when explicitly requested (e.g. `cargo test --features test-stubs`).
 test-stubs = []
+# L12 stage B: `src/gpu_batch.rs` — pop a GPU batch from a ring slot or a port
+# inbox and admit it through `avm_gpu::batch`. Off by default.
+gpu-batch = ["dep:avm-gpu"]
 
 [build-dependencies]
 cc = "1.0"
@@ -113,3 +121,7 @@ required-features = ["tier1-rs"]
 [[test]]
 name = "hardware_gate"
 required-features = ["hardware-gate"]
+
+[[test]]
+name = "gpu_batch"
+required-features = ["gpu-batch"]

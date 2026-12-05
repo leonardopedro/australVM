@@ -18,13 +18,19 @@
 //! shader bytes reach a driver.
 //!
 //! Nothing here submits. The returned [`AdmittedBatch`] is the *decision*, and
-//! the ceiling it is measured against is the coordinator's admission budget
-//! (`coordinator::Budget::max_bytes`, passed in, because the
-//! coordinator is only built with the `service` feature). Per-batch dispatch,
-//! sample and byte budgets, the `[limits] gpu` manifest grant, timing
-//! suppression and the replayer-process split are L12 stages B and C; the
-//! transport glue that reads the field out of a ring slot or a port inbox and
-//! calls [`admit`] belongs to the host binary, and is not in this crate.
+//! it is measured against a [`BatchBudget`]: the workgroups one dispatch may
+//! ask for, the invocations (samples) it may run, and the bytes it may reserve.
+//! All three are checked before submission because a mobile GPU that spends
+//! seconds in one dispatch can reset the device or freeze the phone. A refusal
+//! is `LFI-7154` here and `LIMIT_REFUSED` (-4) in the module-visible GPU
+//! service convention ([`service_status`]), whichever cap was crossed.
+//!
+//! The tier itself is host-granted, not claimed: `[limits] gpu = "batch"` in
+//! the module manifest is a *request*, and `ModuleHost::check_gpu_grant`
+//! (`safestos/cranelift/src/module.rs`, `LFI-7155`) refuses it on a host that
+//! did not grant it. Timing suppression and the replayer-process split are
+//! L12 stage C; the transport glue that reads the field out of a ring slot or a
+//! port inbox and calls [`admit`] is the bridge's, not this crate's.
 //!
 //! Refusals, in the `LFI-71xx` IPC family:
 //! - `LFI-7150` — the bytes are not a batch: wrong version, a length past the
@@ -38,13 +44,14 @@
 //! - `LFI-7153` — the dispatch shape disagrees with the artifact's element
 //!   count (`ceil(n / 64)`), so a batch cannot ask for less work than the
 //!   inputs need and be admitted silently.
-//! - `LFI-7154` — the batch's buffers (inputs plus the output) exceed the
-//!   admitted byte ceiling.
+//! - `LFI-7154` — the batch exceeds a per-batch budget: more workgroups than the
+//!   dispatch budget, more invocations than the sample budget, or more bytes
+//!   (inputs plus the output) than the byte budget.
 
 use std::collections::HashMap;
 
 use crate::run::{preflight, LimitsView};
-use crate::schema::{sha256_hex, KernelBundle, MAX_ELEMENTS, SCHEMA};
+use crate::schema::{sha256_hex, KernelBundle, MAX_ELEMENTS, SCHEMA, WORKGROUP_SIZE};
 
 /// The bytes are not a batch body this grammar admits.
 pub const LFI_GPU_FRAME: &str = "LFI-7150";
@@ -54,8 +61,64 @@ pub const LFI_GPU_ARTIFACT: &str = "LFI-7151";
 pub const LFI_GPU_INPUTS: &str = "LFI-7152";
 /// The dispatch shape disagrees with the artifact.
 pub const LFI_GPU_DISPATCH: &str = "LFI-7153";
-/// The batch exceeds the admission byte ceiling.
+/// The batch exceeds a per-batch dispatch, sample or byte budget.
 pub const LFI_GPU_BUDGET: &str = "LFI-7154";
+
+/// The GPU service status a budget refusal reports
+/// (`service::LIMIT_REFUSED`).
+/// Declared here so admission is decidable without the `service` feature; the
+/// `batch_status_codes_match_the_service` test holds the two equal when it is
+/// on.
+pub const LIMIT_REFUSED: i64 = -4;
+/// The GPU service status for a batch naming an artifact this host has not
+/// validated (`service::BUNDLE_REFUSED`).
+pub const BUNDLE_REFUSED: i64 = -2;
+/// The GPU service status for a batch outside the grammar or its artifact's
+/// inputs (`service::INVALID_ARGUMENT`).
+pub const INVALID_ARGUMENT: i64 = -1;
+
+/// The module-visible status for a refused batch. A transport reports what
+/// [`admit`] and [`GpuBatch::decode`] refused as this, so a module learns the
+/// class of refusal without the host's message text: budgets are
+/// `LIMIT_REFUSED`, an artifact the host has not validated is `BUNDLE_REFUSED`,
+/// and everything else is `INVALID_ARGUMENT`.
+pub fn service_status(error: &str) -> i64 {
+    if error.starts_with(LFI_GPU_BUDGET) {
+        LIMIT_REFUSED
+    } else if error.starts_with(LFI_GPU_ARTIFACT) {
+        BUNDLE_REFUSED
+    } else {
+        INVALID_ARGUMENT
+    }
+}
+
+/// The per-batch budgets a deployment grants. A batch is measured against all
+/// three before it is admitted; the refusal names the cap it crossed while the
+/// module sees the same `LIMIT_REFUSED` status whichever one it was.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BatchBudget {
+    /// Workgroups in one dispatch.
+    pub max_workgroups: u32,
+    /// Invocations in one dispatch. One sample is one workgroup lane, so a
+    /// dispatch of `g` workgroups runs `g * WORKGROUP_SIZE` samples.
+    pub max_samples: u64,
+    /// Inputs plus output: the bytes a submission reserves.
+    pub max_bytes: u64,
+}
+
+impl Default for BatchBudget {
+    /// A frame-scale batch for a mobile device: 64 workgroups (4,096 samples)
+    /// inside 256 KiB of storage. A deployment that knows its adapter can raise
+    /// any of the three; the release caps still bound a batch (an input is at
+    /// most [`MAX_ELEMENTS`] elements and its body at most [`MAX_BATCH_BYTES`]).
+    fn default() -> Self {
+        Self {
+            max_workgroups: 64,
+            max_samples: 4_096,
+            max_bytes: 256 * 1024,
+        }
+    }
+}
 
 /// The `ipc::Message` field tag carrying a GPU batch (L12 stage A). The outer
 /// framing is L9's (`safestos/cranelift/src/ipc.rs`); this tag and the body
@@ -324,12 +387,12 @@ pub struct AdmittedBatch {
 }
 
 /// Decide one batch against the validated artifacts, the adapter facts the
-/// host's own preflight uses, and the byte ceiling.
+/// host's own preflight uses, and the per-batch budgets.
 pub fn admit(
     artifacts: &Artifacts,
     batch: &GpuBatch,
     limits: &LimitsView,
-    max_bytes: u64,
+    budget: &BatchBudget,
 ) -> Result<AdmittedBatch, String> {
     let artifact = artifacts.by_digest.get(&batch.ir_sha256).ok_or_else(|| {
         format!(
@@ -376,13 +439,27 @@ pub fn admit(
             batch.workgroups, batch.ir_sha256, flight.groups, flight.n
         ));
     }
+    if batch.workgroups > budget.max_workgroups {
+        return Err(format!(
+            "{LFI_GPU_BUDGET}: the batch asks for {} workgroup(s), the dispatch budget is {}",
+            batch.workgroups, budget.max_workgroups
+        ));
+    }
+    let samples = flight.groups as u64 * WORKGROUP_SIZE as u64;
+    if samples > budget.max_samples {
+        return Err(format!(
+            "{LFI_GPU_BUDGET}: the batch runs {samples} sample(s), the sample budget is {}",
+            budget.max_samples
+        ));
+    }
     let bytes = flight
         .bytes
         .checked_mul(arity as u64 + 1)
         .ok_or_else(|| format!("{LFI_GPU_BUDGET}: the batch's size overflows"))?;
-    if bytes > max_bytes {
+    if bytes > budget.max_bytes {
         return Err(format!(
-            "{LFI_GPU_BUDGET}: the batch reserves {bytes} byte(s), the ceiling is {max_bytes}"
+            "{LFI_GPU_BUDGET}: the batch reserves {bytes} byte(s), the ceiling is {}",
+            budget.max_bytes
         ));
     }
     Ok(AdmittedBatch {
@@ -430,6 +507,14 @@ mod tests {
         body[0] = BATCH_VERSION + 1;
         let error = GpuBatch::decode(&body).unwrap_err();
         assert!(error.contains("version"), "{error}");
+    }
+
+    #[cfg(feature = "service")]
+    #[test]
+    fn batch_status_codes_match_the_service() {
+        assert_eq!(LIMIT_REFUSED, crate::service::LIMIT_REFUSED);
+        assert_eq!(BUNDLE_REFUSED, crate::service::BUNDLE_REFUSED);
+        assert_eq!(INVALID_ARGUMENT, crate::service::INVALID_ARGUMENT);
     }
 
     #[test]

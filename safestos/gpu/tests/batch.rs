@@ -1,14 +1,16 @@
-//! L12 stage A: a GPU batch is decided on the CPU host — the artifact digest
-//! must be one this host validated, the buffers must match that artifact, the
-//! dispatch must be the one the artifact's shape implies, and the bytes must
-//! fit the admission ceiling. No device, no queue, no timing.
+//! L12 stages A–B: a GPU batch is decided on the CPU host — the artifact
+//! digest must be one this host validated, the buffers must match that
+//! artifact, the dispatch must be the one the artifact's shape implies, and
+//! the batch must fit the per-batch dispatch, sample and byte budgets. Every
+//! budget refusal is the module-visible `LIMIT_REFUSED`. No device, no queue,
+//! no timing.
 //!
 //! The bundle built here is the same add-kernel fixture `tests/service.rs`
 //! opens: two inputs, one output, `ceil(n / 64)` workgroups.
 
 use avm_gpu::batch::{
-    admit, Artifacts, GpuBatch, LFI_GPU_ARTIFACT, LFI_GPU_BUDGET, LFI_GPU_DISPATCH, LFI_GPU_INPUTS,
-    MAX_BATCH_BUFFERS,
+    admit, service_status, Artifacts, BatchBudget, GpuBatch, LFI_GPU_ARTIFACT, LFI_GPU_BUDGET,
+    LFI_GPU_DISPATCH, LFI_GPU_INPUTS, LIMIT_REFUSED, MAX_BATCH_BUFFERS, MAX_BATCH_BYTES,
 };
 use avm_gpu::run::LimitsView;
 use avm_gpu::schema::*;
@@ -29,6 +31,13 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     output0[i] = scalar_entry(input0[i], input1[i]);
 }
 "#;
+
+/// The budget every non-budget test uses: the deployment default byte ceiling
+/// (the dispatch and sample caps are the defaults too, and no fixture here is
+/// near them).
+fn budget() -> BatchBudget {
+    BatchBudget::default()
+}
 
 fn limits() -> LimitsView {
     LimitsView {
@@ -136,7 +145,7 @@ fn an_admitted_artifact_and_a_well_formed_batch_are_admitted() {
     let (artifacts, digest) = artifacts();
     assert_eq!(artifacts.len(), 1);
     let batch = add_batch(&digest, 8);
-    let admitted = admit(&artifacts, &batch, &limits(), 1 << 20).unwrap();
+    let admitted = admit(&artifacts, &batch, &limits(), &budget()).unwrap();
     assert_eq!(admitted.ir_sha256, digest);
     assert_eq!(admitted.wgsl_sha256, sha256_hex(ADD_WGSL.as_bytes()));
     assert_eq!(admitted.n, 8);
@@ -153,7 +162,7 @@ fn an_admitted_artifact_and_a_well_formed_batch_are_admitted() {
     let body = batch.encode().unwrap();
     let decoded = GpuBatch::decode(&body).unwrap();
     assert_eq!(
-        admit(&artifacts, &decoded, &limits(), 1 << 20),
+        admit(&artifacts, &decoded, &limits(), &budget()),
         Ok(admitted)
     );
 }
@@ -163,7 +172,7 @@ fn a_batch_naming_an_unvalidated_digest_is_refused() {
     let (artifacts, digest) = artifacts();
     let mut batch = add_batch(&digest, 8);
     batch.ir_sha256 = "c".repeat(64);
-    let error = admit(&artifacts, &batch, &limits(), 1 << 20).unwrap_err();
+    let error = admit(&artifacts, &batch, &limits(), &budget()).unwrap_err();
     assert!(error.starts_with(LFI_GPU_ARTIFACT), "{error}");
     assert!(error.contains("has not validated"), "{error}");
 
@@ -171,7 +180,7 @@ fn a_batch_naming_an_unvalidated_digest_is_refused() {
     // when its digest is one the host holds.
     let mut batch = add_batch(&digest, 8);
     batch.schema = "austral.gpu.kernel.v2".to_string();
-    let error = admit(&artifacts, &batch, &limits(), 1 << 20).unwrap_err();
+    let error = admit(&artifacts, &batch, &limits(), &budget()).unwrap_err();
     assert!(error.starts_with(LFI_GPU_ARTIFACT), "{error}");
 }
 
@@ -228,19 +237,19 @@ fn buffers_that_do_not_match_the_artifact_are_refused() {
 
     let mut batch = add_batch(&digest, 8);
     batch.inputs.pop();
-    let error = admit(&artifacts, &batch, &limits(), 1 << 20).unwrap_err();
+    let error = admit(&artifacts, &batch, &limits(), &budget()).unwrap_err();
     assert!(error.starts_with(LFI_GPU_INPUTS), "{error}");
     assert!(error.contains("takes 2 input(s)"), "{error}");
 
     let mut batch = add_batch(&digest, 8);
     batch.inputs[1] = vec![0; 4 * 4];
-    let error = admit(&artifacts, &batch, &limits(), 1 << 20).unwrap_err();
+    let error = admit(&artifacts, &batch, &limits(), &budget()).unwrap_err();
     assert!(error.starts_with(LFI_GPU_INPUTS), "{error}");
     assert!(error.contains("unequal lengths"), "{error}");
 
     let mut batch = add_batch(&digest, 8);
     batch.inputs[0].push(0);
-    let error = admit(&artifacts, &batch, &limits(), 1 << 20).unwrap_err();
+    let error = admit(&artifacts, &batch, &limits(), &budget()).unwrap_err();
     assert!(error.starts_with(LFI_GPU_INPUTS), "{error}");
     assert!(error.contains("whole 32-bit words"), "{error}");
 }
@@ -251,7 +260,7 @@ fn a_dispatch_shape_that_disagrees_with_the_artifact_is_refused() {
 
     let mut batch = add_batch(&digest, 8);
     batch.workgroups = 0;
-    let error = admit(&artifacts, &batch, &limits(), 1 << 20).unwrap_err();
+    let error = admit(&artifacts, &batch, &limits(), &budget()).unwrap_err();
     assert!(error.starts_with(LFI_GPU_DISPATCH), "{error}");
     assert!(error.contains("implies 1 for N = 8"), "{error}");
 
@@ -260,13 +269,13 @@ fn a_dispatch_shape_that_disagrees_with_the_artifact_is_refused() {
     // admitted as "less work".
     let mut batch = add_batch(&digest, 65);
     batch.workgroups = 1;
-    let error = admit(&artifacts, &batch, &limits(), 1 << 20).unwrap_err();
+    let error = admit(&artifacts, &batch, &limits(), &budget()).unwrap_err();
     assert!(error.starts_with(LFI_GPU_DISPATCH), "{error}");
 
     let mut batch = add_batch(&digest, 65);
     batch.workgroups = 2;
     assert_eq!(
-        admit(&artifacts, &batch, &limits(), 1 << 20)
+        admit(&artifacts, &batch, &limits(), &budget())
             .unwrap()
             .groups,
         2
@@ -278,16 +287,113 @@ fn a_batch_over_the_byte_ceiling_is_refused() {
     let (artifacts, digest) = artifacts();
     let batch = add_batch(&digest, 8);
     let ceiling = 8 * 4 * 3 - 1;
-    let error = admit(&artifacts, &batch, &limits(), ceiling).unwrap_err();
+    let error = admit(
+        &artifacts,
+        &batch,
+        &limits(),
+        &BatchBudget {
+            max_bytes: ceiling,
+            ..budget()
+        },
+    )
+    .unwrap_err();
     assert!(error.starts_with(LFI_GPU_BUDGET), "{error}");
     assert!(error.contains("the ceiling is 95"), "{error}");
+    assert_eq!(service_status(&error), LIMIT_REFUSED, "{error}");
     // One byte more is enough: the decision is the reservation, not a guess.
     assert_eq!(
-        admit(&artifacts, &batch, &limits(), ceiling + 1)
-            .unwrap()
-            .bytes,
+        admit(
+            &artifacts,
+            &batch,
+            &limits(),
+            &BatchBudget {
+                max_bytes: ceiling + 1,
+                ..budget()
+            }
+        )
+        .unwrap()
+        .bytes,
         96
     );
+}
+
+#[test]
+fn a_batch_over_the_dispatch_budget_is_refused() {
+    let (artifacts, digest) = artifacts();
+    // 65 elements need two workgroups; a budget of one refuses the larger
+    // dispatch even though the artifact's shape agrees with it.
+    let batch = add_batch(&digest, 65);
+    assert_eq!(batch.workgroups, 2);
+    let tight = BatchBudget {
+        max_workgroups: 1,
+        ..budget()
+    };
+    let error = admit(&artifacts, &batch, &limits(), &tight).unwrap_err();
+    assert!(error.starts_with(LFI_GPU_BUDGET), "{error}");
+    assert!(error.contains("the dispatch budget is 1"), "{error}");
+    assert_eq!(service_status(&error), LIMIT_REFUSED, "{error}");
+    // The same batch fits a budget of two, so the cap is the decision.
+    assert_eq!(
+        admit(
+            &artifacts,
+            &batch,
+            &limits(),
+            &BatchBudget {
+                max_workgroups: 2,
+                ..budget()
+            }
+        )
+        .unwrap()
+        .groups,
+        2
+    );
+}
+
+#[test]
+fn a_batch_over_the_sample_budget_is_refused() {
+    let (artifacts, digest) = artifacts();
+    // Two workgroups of 64 lanes are 128 samples, on any adapter.
+    let batch = add_batch(&digest, 65);
+    let tight = BatchBudget {
+        max_samples: 127,
+        ..budget()
+    };
+    let error = admit(&artifacts, &batch, &limits(), &tight).unwrap_err();
+    assert!(error.starts_with(LFI_GPU_BUDGET), "{error}");
+    assert!(error.contains("runs 128 sample(s)"), "{error}");
+    assert!(error.contains("the sample budget is 127"), "{error}");
+    assert_eq!(service_status(&error), LIMIT_REFUSED, "{error}");
+    assert!(
+        admit(
+            &artifacts,
+            &batch,
+            &limits(),
+            &BatchBudget {
+                max_samples: 128,
+                ..budget()
+            }
+        )
+        .is_ok()
+    );
+}
+
+#[test]
+fn the_default_budget_admits_a_frame_sized_batch_and_refuses_past_it() {
+    let (artifacts, digest) = artifacts();
+    let default = BatchBudget::default();
+    // 1,024 elements are 16 workgroups of 64 lanes: inside all three caps.
+    let admitted = admit(&artifacts, &add_batch(&digest, 1_024), &limits(), &default).unwrap();
+    assert_eq!(admitted.groups, 16);
+    assert!(admitted.bytes <= default.max_bytes);
+
+    // 4,097 elements need 65 workgroups, one past the default dispatch budget;
+    // that body is still under one message field, so the batch could arrive.
+    let batch = add_batch(&digest, 4_097);
+    assert_eq!(batch.workgroups, 65);
+    assert!(batch.encode().unwrap().len() <= MAX_BATCH_BYTES);
+    let error = admit(&artifacts, &batch, &limits(), &default).unwrap_err();
+    assert!(error.contains("the dispatch budget is 64"), "{error}");
+    assert_eq!(service_status(&error), LIMIT_REFUSED, "{error}");
 }
 
 #[test]
@@ -329,7 +435,7 @@ fn the_admitted_words_are_the_module_bytes_in_little_endian_order() {
         0x01, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80,
     ];
     batch.inputs[1] = vec![0; 12];
-    let admitted = admit(&artifacts, &batch, &limits(), 1 << 20).unwrap();
+    let admitted = admit(&artifacts, &batch, &limits(), &budget()).unwrap();
     assert_eq!(admitted.inputs[0], vec![1, 2, 0x8000_0000]);
     assert_eq!(admitted.groups, 1, "3 elements still need one workgroup");
 }
