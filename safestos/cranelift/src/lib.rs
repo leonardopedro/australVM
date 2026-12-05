@@ -27,6 +27,8 @@ pub mod distributed;
 pub mod ecma;
 pub mod federation;
 pub mod fingerprint;
+#[cfg(feature = "gpu-batch")]
+pub mod gpu_batch;
 #[cfg(feature = "hardware-gate")]
 pub mod hardware_gate;
 pub mod ipc;
@@ -40,8 +42,6 @@ pub mod policy;
 #[cfg(feature = "sandbox")]
 pub mod sandbox;
 pub mod tidepool_mod;
-#[cfg(feature = "gpu-batch")]
-pub mod gpu_batch;
 pub mod ui;
 pub mod verification;
 
@@ -854,6 +854,16 @@ pub extern "C" fn cranelift_init() -> i64 {
             // without them.
             register_trapping_symbols(&mut builder);
             register_float_symbols(&mut builder);
+
+            // L12 stage B: the module's batch submission. Registered only
+            // under `gpu-batch`, because without the GPU crate there is no
+            // inbox to submit into and a module that calls it must fail to
+            // resolve rather than reach a silent no-op.
+            #[cfg(feature = "gpu-batch")]
+            builder.symbol(
+                "au_gpu_submit",
+                crate::gpu_batch::au_gpu_submit as *const u8,
+            );
 
             // Register unfer kernel symbols (uk_*) for JIT-compiled modules.
             // Access is gated by the manifest auth engine — uk_ is NOT in the
@@ -2033,6 +2043,11 @@ fn cranelift_swap_binary_impl(ir_ptr: *const u8, ir_len: usize) -> *const c_void
         register_distributed_symbols(&mut builder);
         register_trapping_symbols(&mut builder);
         register_float_symbols(&mut builder);
+        #[cfg(feature = "gpu-batch")]
+        builder.symbol(
+            "au_gpu_submit",
+            crate::gpu_batch::au_gpu_submit as *const u8,
+        );
         #[cfg(feature = "unfer-kernel")]
         register_unfer_symbols(&mut builder);
         #[cfg(feature = "zenodo-store")]

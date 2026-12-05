@@ -4313,6 +4313,15 @@ check "LFI: a GPU batch's dispatch, sample and byte budgets are enforced (L12)" 
         && grep -q 'crate::gpu_batch::admit_from_ring' '$repo_root/safestos/cranelift/src/module.rs' \
         && grep -q 'fn a_message_that_is_not_exactly_one_batch_field_is_refused' '$repo_root/safestos/cranelift/tests/gpu_batch.rs' \
         && grep -q 'fn a_gpu_batch_is_admitted_from_the_hosts_own_ring_page' '$repo_root/safestos/cranelift/tests/module_tests.rs' \
+        && grep -q 'fn au_gpu_submit' '$repo_root/safestos/cranelift/src/gpu_batch.rs' \
+        && grep -q 'fn drain_inbox' '$repo_root/safestos/cranelift/src/gpu_batch.rs' \
+        && grep -q 'gpu_batch::install_ring_inbox' '$repo_root/safestos/cranelift/src/bin/modhost.rs' \
+        && grep -q 'gpu_batch::install_port_inbox' '$repo_root/safestos/cranelift/src/bin/modhost.rs' \
+        && grep -q 'drain_gpu_batches(&gpu_tier, json, call_idx + 1, repeat)' '$repo_root/safestos/cranelift/src/bin/modhost.rs' \
+        && grep -q -- '--batch-file' '$repo_root/safestos/cranelift/src/bin/modhost.rs' \
+        && grep -q 'au_gpu_submit' '$repo_root/examples/gpu-batch/SubmitBatch.aum' \
+        && grep -q 'fn a_modules_submission_is_admitted_from_the_hosts_ring_inbox' '$repo_root/safestos/cranelift/tests/gpu_batch.rs' \
+        && grep -q 'fn a_modules_submission_is_admitted_from_the_hosts_port_inbox' '$repo_root/safestos/cranelift/tests/gpu_batch.rs' \
         && grep -q 'fn a_batch_over_the_dispatch_budget_is_refused' '$repo_root/safestos/gpu/tests/batch.rs' \
         && grep -q 'fn a_batch_over_the_sample_budget_is_refused' '$repo_root/safestos/gpu/tests/batch.rs' \
         && grep -q 'fn a_transported_batch_over_the_hosts_budget_is_limit_refused' '$repo_root/safestos/cranelift/tests/gpu_batch.rs'"

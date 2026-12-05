@@ -40,7 +40,33 @@ const USAGE_AUTHORIZE: &str =
     "usage: modhost authorize <manifest.toml> <module> <uk_symbol> [--json]";
 const USAGE_HOST: &str = "usage: modhost host <module-dir> --call <ep> [--args ...] \
                            [--args-json <json>] [--repeat N] [--swap <dir>] \
-                           [--peer <node>] [--allow-ring] [--allow-gpu] [--json]";
+                           [--peer <node>] [--allow-ring] [--allow-gpu] \
+                           [--gpu-bundle <bundle.json> --gpu-wgsl <shader.wgsl>] \
+                           [--batch-file <bytes>] [--json]";
+
+/// L12: the ring page a GPU module's submissions land in. Four slots of the
+/// message cap is one frame's worth of batches in flight; a host that wants
+/// more raises this, and a module that fills the ring gets
+/// `SUBMIT_TRANSPORT_REFUSED` (back-pressure), not a silent drop.
+#[cfg(feature = "gpu-batch")]
+const GPU_RING_SLOTS: u32 = 4;
+/// L12: the port queue a GPU module's submissions land in, when its manifest
+/// asks for `[limits] ipc = "port"`.
+#[cfg(feature = "gpu-batch")]
+const GPU_PORT_CAPACITY: usize = 4;
+/// L12: the run counter the host stamps on the ring page it hands out.
+#[cfg(feature = "gpu-batch")]
+const GPU_RING_GENERATION: u64 = 1;
+/// L12: the adapter facts admission decides against. `modhost` opens no device
+/// — it admits and reports, and submission is the coordinator's job — so these
+/// are the host's declared preflight limits, not a queried adapter's.
+#[cfg(feature = "gpu-batch")]
+const GPU_HOST_LIMITS: avm_gpu::run::LimitsView = avm_gpu::run::LimitsView {
+    max_buffer_size: 1 << 30,
+    max_storage_buffer_binding_size: 1 << 28,
+    max_compute_workgroups_per_dimension: 65_535,
+    max_compute_workgroup_size_x: 256,
+};
 const USAGE_VERIFY: &str = "usage: modhost verify <module-dir> [--json]";
 const USAGE_LEGACY: &str =
     "usage: modhost host-legacy <austral-path> <module-src>... -- <entrypoint>...";
@@ -234,6 +260,11 @@ fn cmd_host(args: &[String]) -> ExitCode {
     let mut peer: Option<String> = None;
     let mut allow_ring = false;
     let mut allow_gpu = false;
+    // L12: the artifact the host has validated (bundle + shader), the batch
+    // bytes staged into the module's arena, and the tier's report mode.
+    let mut gpu_bundle: Option<String> = None;
+    let mut gpu_wgsl: Option<String> = None;
+    let mut batch_file: Option<String> = None;
     let mut json = false;
 
     let mut i = 3;
@@ -297,6 +328,25 @@ fn cmd_host(args: &[String]) -> ExitCode {
             // L12: grant the GPU batch tier to a module whose manifest asks for
             // it (`[limits] gpu = "batch"`). Off by default.
             "--allow-gpu" => allow_gpu = true,
+            // L12: the artifact the host validated (a `KernelBundle` JSON and
+            // its WGSL). Without one, a submitted batch is refused as naming an
+            // artifact this host has not validated — the same answer a host
+            // that validated nothing would give, not a skipped check.
+            "--gpu-bundle" => match opt_value(args, &mut i, "--gpu-bundle", USAGE_HOST) {
+                Ok(v) => gpu_bundle = Some(v),
+                Err(code) => return code,
+            },
+            "--gpu-wgsl" => match opt_value(args, &mut i, "--gpu-wgsl", USAGE_HOST) {
+                Ok(v) => gpu_wgsl = Some(v),
+                Err(code) => return code,
+            },
+            // L12: the bytes the module submits, staged into its own arena and
+            // handed to the call as `(address, length)`. The module decides to
+            // submit; the host only gives it the data to submit.
+            "--batch-file" => match opt_value(args, &mut i, "--batch-file", USAGE_HOST) {
+                Ok(v) => batch_file = Some(v),
+                Err(code) => return code,
+            },
             "--json" => json = true,
             other => return usage_error(&format!("unknown option '{other}'"), USAGE_HOST),
         }
@@ -445,6 +495,42 @@ fn cmd_host(args: &[String]) -> ExitCode {
         h[0].to_string()
     };
 
+    // L12 stage B: the tier's host loop. The sink the module's `au_gpu_submit`
+    // writes is installed here — the ring page this host hands out, or a port
+    // queue — and every call is followed by a drain that admits whatever the
+    // module submitted, through the same `admit_from_ring`/`admit_from_port`
+    // path a message from anywhere else takes.
+    #[cfg(not(feature = "gpu-batch"))]
+    if gpu_bundle.is_some() || gpu_wgsl.is_some() || batch_file.is_some() {
+        return usage_error(
+            "--gpu-bundle/--gpu-wgsl/--batch-file require a build with the 'gpu-batch' feature",
+            USAGE_HOST,
+        );
+    }
+    #[cfg(feature = "gpu-batch")]
+    let gpu_tier = match install_gpu_tier(
+        &host,
+        &module_name,
+        gpu_bundle.as_deref(),
+        gpu_wgsl.as_deref(),
+        batch_file.as_deref(),
+        &mut call_args,
+        json,
+    ) {
+        Ok(tier) => tier,
+        Err(e) => {
+            emit(
+                json,
+                serde_json::json!({
+                    "event": "error", "kind": "gpu_tier_failed",
+                    "detail": format!("gpu tier failed: {e}"),
+                }),
+            );
+            eprintln!("modhost: gpu tier failed: {e}");
+            return ExitCode::from(1);
+        }
+    };
+
     for call_idx in 0..repeat {
         if repeat > 1 && !json {
             println!("--- call {}/{} ---", call_idx + 1, repeat);
@@ -501,9 +587,192 @@ fn cmd_host(args: &[String]) -> ExitCode {
                 return ExitCode::from(1);
             }
         }
+        // L12: the module may have submitted batches during that call. They
+        // are admitted now, from the sink the host installed, with the host's
+        // budget — a refusal fails the run rather than being swallowed.
+        #[cfg(feature = "gpu-batch")]
+        if let Err(e) = drain_gpu_batches(&gpu_tier, json, call_idx + 1, repeat) {
+            emit(
+                json,
+                serde_json::json!({
+                    "event": "error", "kind": "batch_refused",
+                    "detail": &e, "iteration": call_idx + 1, "repeat": repeat,
+                }),
+            );
+            eprintln!("modhost: batch refused: {e}");
+            return ExitCode::from(1);
+        }
     }
 
+    #[cfg(feature = "gpu-batch")]
+    austral_cranelift_bridge::gpu_batch::remove_inbox();
+
     ExitCode::SUCCESS
+}
+
+/// L12 stage B: what the host loop needs to admit a batch.
+#[cfg(feature = "gpu-batch")]
+struct GpuTier {
+    artifacts: avm_gpu::batch::Artifacts,
+    limits: avm_gpu::run::LimitsView,
+    budget: avm_gpu::batch::BatchBudget,
+}
+
+/// L12 stage B: validate the artifact the host is told about, stage the batch
+/// bytes into the module's arena, and install the submission sink the module's
+/// `au_gpu_submit` writes to.
+///
+/// The sink is the module's own tier: a ring manifest gets the page this host
+/// hands out (the same `hand_ring_page` the L9 ABI defines), and a port
+/// manifest gets a bounded queue. A module whose manifest did not ask for the
+/// tier gets no sink at all, so a call to `au_gpu_submit` answers
+/// `SUBMIT_NO_INBOX` instead of a host that quietly accepts one.
+#[cfg(feature = "gpu-batch")]
+fn install_gpu_tier(
+    host: &ModuleHost,
+    module_name: &str,
+    gpu_bundle: Option<&str>,
+    gpu_wgsl: Option<&str>,
+    batch_file: Option<&str>,
+    call_args: &mut Vec<i64>,
+    json: bool,
+) -> Result<GpuTier, String> {
+    use austral_cranelift_bridge::gpu_batch;
+
+    if gpu_bundle.is_some() != gpu_wgsl.is_some() {
+        return Err("--gpu-bundle and --gpu-wgsl name one artifact and are given together".into());
+    }
+    let mut artifacts = avm_gpu::batch::Artifacts::new();
+    if let (Some(bundle_path), Some(wgsl_path)) = (gpu_bundle, gpu_wgsl) {
+        let json_text = std::fs::read_to_string(bundle_path)
+            .map_err(|e| format!("cannot read {bundle_path}: {e}"))?;
+        let bundle: avm_gpu::schema::KernelBundle = serde_json::from_str(&json_text)
+            .map_err(|e| format!("{bundle_path} is not a KernelBundle: {e}"))?;
+        let wgsl = std::fs::read_to_string(wgsl_path)
+            .map_err(|e| format!("cannot read {wgsl_path}: {e}"))?;
+        let digest = artifacts
+            .admit(bundle, &wgsl)
+            .map_err(|e| format!("artifact refused: {e}"))?;
+        emit(
+            json,
+            serde_json::json!({"event": "artifact", "ir_sha256": &digest}),
+        );
+        if !json {
+            println!("modhost: validated GPU artifact {digest}");
+        }
+    }
+
+    let manifest = host
+        .get(module_name)
+        .map(|handle| handle.manifest.clone())
+        .ok_or_else(|| format!("module '{module_name}' is not loaded"))?;
+
+    if let Some(path) = batch_file {
+        let bytes = std::fs::read(path).map_err(|e| format!("cannot read {path}: {e}"))?;
+        let base = host
+            .get(module_name)
+            .and_then(|handle| handle.runtime.arena_base())
+            .ok_or_else(|| {
+                format!("module '{module_name}' has no installed arena to stage {path} in")
+            })?;
+        let staged = match austral_cranelift_bridge::cps::arena_alloc(bytes.len()) {
+            austral_cranelift_bridge::cps::ArenaAlloc::Ok(ptr) => ptr,
+            austral_cranelift_bridge::cps::ArenaAlloc::NotInstalled => {
+                return Err("no arena is installed, so there is nowhere to stage the batch".into())
+            }
+            austral_cranelift_bridge::cps::ArenaAlloc::Exhausted => {
+                return Err(format!(
+                    "the module's arena has no room for the {}-byte batch",
+                    bytes.len()
+                ))
+            }
+        };
+        if !austral_cranelift_bridge::cps::arena_contains(base, staged as u64) {
+            return Err(format!(
+                "the allocation for {path} did not land in module '{module_name}'s arena, so the \
+                 module could not read it"
+            ));
+        }
+        // SAFETY: `arena_alloc` handed out `bytes.len()` bytes at `staged`
+        // inside the module's own arena and the host holds the only reference
+        // to that range until the call returns.
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), staged, bytes.len());
+        }
+        call_args.push(staged as i64);
+        call_args.push(bytes.len() as i64);
+        if !json {
+            println!(
+                "modhost: staged {} batch byte(s) at {staged:p} for the module to submit",
+                bytes.len()
+            );
+        }
+    }
+
+    if manifest.gpu_batch {
+        if manifest.ipc_ring {
+            let layout = austral_cranelift_bridge::ipc::RingLayout::new(
+                GPU_RING_SLOTS,
+                austral_cranelift_bridge::ipc::MAX_MESSAGE_BYTES as u32,
+            );
+            let page = host.hand_ring_page(&manifest, layout, GPU_RING_GENERATION)?;
+            gpu_batch::install_ring_inbox(page.base, layout.span(), layout, page.generation)?;
+            if !json {
+                println!(
+                    "modhost: the module's batch inbox is its ring page at {:#x} ({}x{} bytes)",
+                    page.base, layout.slots, layout.slot_bytes
+                );
+            }
+        } else {
+            gpu_batch::install_port_inbox(1, GPU_PORT_CAPACITY)?;
+            if !json {
+                println!(
+                    "modhost: the module's batch inbox is a port queue (capacity {GPU_PORT_CAPACITY})"
+                );
+            }
+        }
+    }
+
+    Ok(GpuTier {
+        artifacts,
+        limits: GPU_HOST_LIMITS,
+        budget: avm_gpu::batch::BatchBudget::default(),
+    })
+}
+
+/// L12 stage B: admit every batch the module submitted during one call.
+#[cfg(feature = "gpu-batch")]
+fn drain_gpu_batches(
+    tier: &GpuTier,
+    json: bool,
+    iteration: u64,
+    repeat: u64,
+) -> Result<(), String> {
+    let batches = austral_cranelift_bridge::gpu_batch::drain_inbox(
+        &tier.artifacts,
+        &tier.limits,
+        &tier.budget,
+    )?;
+    for batch in batches {
+        emit(
+            json,
+            serde_json::json!({
+                "event": "batch", "iteration": iteration, "repeat": repeat,
+                "ir_sha256": &batch.ir_sha256, "wgsl_sha256": &batch.wgsl_sha256,
+                "elements": batch.n, "workgroups": batch.groups, "bytes": batch.bytes,
+            }),
+        );
+        if !json {
+            println!(
+                "batch: admitted {} element(s) in {} workgroup(s), {} byte(s) (artifact {})",
+                batch.n,
+                batch.groups,
+                batch.bytes,
+                &batch.ir_sha256[..batch.ir_sha256.len().min(12)],
+            );
+        }
+    }
+    Ok(())
 }
 
 fn spawn_jit_server(austral_path: &str, module_args: &[String], call_args: &[String]) -> ExitCode {

@@ -96,8 +96,27 @@ device), and reconciled with
     `LFI-7155`) and the transport glue (`src/gpu_batch.rs`, feature `gpu-batch`)
     pops the field from a ring slot or a port inbox and calls `batch::admit`,
     reached from the host through `ModuleHost::admit_gpu_batch`.
-    Still unbuilt: timing suppression and the replayer process split (§L12
-    stage C, device work).
+    **The module side and the host loop are wired too.** A module calls
+    `au_gpu_submit(ptr, len)`, the JIT symbol `cranelift_init` registers under
+    `gpu-batch` (`src/lib.rs`, and the hosted builders in `src/module.rs`); it
+    copies the bytes out of the module's arena (`cps::arena_owns`), frames the
+    one `GPU_TAG_BATCH` field, and leaves the message in the host-installed
+    sink — ring page or port queue — answering `SUBMIT_ACCEPTED`,
+    `SUBMIT_NO_INBOX`, `SUBMIT_BAD_BUFFER` or `SUBMIT_TRANSPORT_REFUSED`,
+    never an admission verdict. `drain_inbox` is the host loop: it admits every
+    pending message through `admit_from_ring`/`admit_from_port` until the sink
+    is empty. `examples/gpu-batch/SubmitBatch.aum` is the compiling module (it
+    declares `au_gpu_submit` as a `Foreign_Import`), and `modhost host …
+    --allow-gpu --gpu-bundle … --gpu-wgsl … --batch-file …` is the
+    deployment: it validates the artifact, stages the bytes in the module's arena
+    and appends `(address, length)` to the call arguments, installs the sink the
+    manifest's `[limits] gpu`/`ipc` ask for, and drains after every call.
+    Measured 2026-12-05 with `SubmitBatch` compiled to CPS (`Generated 1
+    functions`, export `submit	Int64,Int64	Int64`) over both sinks: the port
+    queue and the ring page each answered `submit: 0`, then
+    `batch: admitted 8 element(s) in 1 workgroup(s), 96 byte(s) (artifact
+    5b20d8c9d117)`, exit 0. Still unbuilt: timing suppression and the
+    replayer process split (§L12 stage C, device work).
   - **L10–L11:** Android UI / scaling measurements on device.
 **Repositories in scope:** `australVM` (this tree), `../unfer` (probability
 kernel + grants), `../termux-app` (Android host shell).

@@ -592,20 +592,33 @@ impl PortTable {
         Ok(())
     }
 
+    /// Take the oldest message from `handle`'s queue, or `Ok(None)` when the
+    /// queue is empty. An empty queue is the host loop's "nothing to do"; a
+    /// foreign or retired handle is still `LFI-7110`, never an empty queue.
+    pub fn try_recv(
+        &mut self,
+        handle: PortHandle,
+        session: u64,
+    ) -> Result<Option<Message>, String> {
+        self.slot(handle, session)?;
+        let slot = self.slots.get_mut(&handle.0).expect("checked above");
+        let Some(framed) = slot.inbox.pop_front() else {
+            return Ok(None);
+        };
+        note_copy();
+        Message::decode(&framed).map(Some)
+    }
+
     /// Take the oldest message from `handle`'s queue. Decoding is the second
     /// copy of a port message, which is what makes a ring's zero copies
     /// measurable rather than asserted.
     pub fn recv(&mut self, handle: PortHandle, session: u64) -> Result<Message, String> {
-        self.slot(handle, session)?;
-        let slot = self.slots.get_mut(&handle.0).expect("checked above");
-        let framed = slot.inbox.pop_front().ok_or_else(|| {
+        self.try_recv(handle, session)?.ok_or_else(|| {
             format!(
                 "{LFI_PORT_FULL}: port slot {} has no unread message",
                 handle.0
             )
-        })?;
-        note_copy();
-        Message::decode(&framed)
+        })
     }
 
     /// Retire a slot. A later send or receive on it is `LFI-7110`, and so is any

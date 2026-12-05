@@ -1821,6 +1821,16 @@ fn compile_cps_binary(
     // finalize (the compiler's own JIT path already registers them).
     crate::register_trapping_symbols(&mut builder);
 
+    // L12 stage B: a hosted module's batch submission. Registration is not
+    // permission — the tier was granted at load (`LFI-7155`) and the sink was
+    // installed by the host — but without the symbol the module cannot
+    // finalize at all, so this builder needs it as much as the compiler's.
+    #[cfg(feature = "gpu-batch")]
+    builder.symbol(
+        "au_gpu_submit",
+        crate::gpu_batch::au_gpu_submit as *const u8,
+    );
+
     #[cfg(feature = "unfer-kernel")]
     {
         for sym in crate::UNFER_SYMBOLS {

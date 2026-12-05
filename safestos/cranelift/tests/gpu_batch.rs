@@ -7,8 +7,11 @@
 //! The bundle is the same add-kernel fixture `safestos/gpu/tests/batch.rs`
 //! uses: two inputs, one output, `ceil(n / 64)` workgroups.
 
+use austral_cranelift_bridge::cps;
 use austral_cranelift_bridge::gpu_batch::{
-    admit_from_port, admit_from_ring, admit_message, batch_message,
+    admit_from_port, admit_from_ring, admit_message, au_gpu_submit, batch_message, drain_inbox,
+    install_port_inbox, install_ring_inbox, remove_inbox, SUBMIT_ACCEPTED, SUBMIT_BAD_BUFFER,
+    SUBMIT_NO_INBOX,
 };
 use austral_cranelift_bridge::ipc::{self, Message, PortTable, RingLayout, Wire};
 use avm_gpu::batch::{
@@ -167,7 +170,9 @@ fn a_batch_pushed_to_the_ring_is_admitted() {
     assert_eq!(admitted.groups, 1);
     assert_eq!(admitted.inputs[0], (0..8).collect::<Vec<u32>>());
     // The ring is empty again: one slot, one admission.
-    assert!(ipc::ring_pop(&mut arena, layout, generation).unwrap().is_none());
+    assert!(ipc::ring_pop(&mut arena, layout, generation)
+        .unwrap()
+        .is_none());
 }
 
 /// Mode B: the same frame over the copy-on-send port is the same decision.
@@ -282,9 +287,16 @@ fn a_transported_batch_over_the_hosts_budget_is_limit_refused() {
         ..BatchBudget::default()
     };
     assert_eq!(
-        admit_from_ring(&mut arena, layout, generation, &artifacts, &limits(), &raised)
-            .unwrap()
-            .groups,
+        admit_from_ring(
+            &mut arena,
+            layout,
+            generation,
+            &artifacts,
+            &limits(),
+            &raised
+        )
+        .unwrap()
+        .groups,
         65
     );
 }
@@ -292,3 +304,138 @@ fn a_transported_batch_over_the_hosts_budget_is_limit_refused() {
 /// The tag the glue accepts, spelled here so a drift in the constant is a
 /// compile error in this file too rather than a silently different frame.
 const GPU_TAG_BATCH_FIELD: u16 = 0x7601;
+
+// ---------------------------------------------------------------------------
+// L12 stage B, module side + host loop: `au_gpu_submit` writes the sink the
+// host installed, and `drain_inbox` admits from it until it is empty.
+// ---------------------------------------------------------------------------
+
+/// The inbox is process-global (the JIT symbol has no argument to carry it), so
+/// a test that installs one owns it for the length of its run.
+static INBOX_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn inbox_serial() -> std::sync::MutexGuard<'static, ()> {
+    let guard = INBOX_SERIAL
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    remove_inbox();
+    guard
+}
+
+/// The module's own memory: `au_gpu_submit` only accepts bytes that live in an
+/// installed arena, so the tests put the batch there rather than in a `Vec` the
+/// module could never hold.
+fn module_bytes(body: &[u8]) -> i64 {
+    let base = cps::install_arena(1 << 20).expect("install a module arena");
+    let ptr = match cps::arena_alloc(body.len()) {
+        cps::ArenaAlloc::Ok(ptr) => ptr,
+        cps::ArenaAlloc::NotInstalled => panic!("the test's arena was not installed"),
+        cps::ArenaAlloc::Exhausted => panic!("the arena refused a {}-byte allocation", body.len()),
+    };
+    assert!(
+        cps::arena_contains(base, ptr as u64),
+        "the staged bytes must be the module's memory"
+    );
+    // SAFETY: `arena_alloc` handed out `body.len()` bytes at `ptr`.
+    unsafe {
+        std::ptr::copy_nonoverlapping(body.as_ptr(), ptr, body.len());
+    }
+    ptr as i64
+}
+
+/// Mode A, end to end: the module submits, the host's ring page holds the
+/// frame, and draining admits it with the artifact, bytes and dispatch the
+/// batch named. A second drain finds nothing, because admission consumed it.
+#[test]
+fn a_modules_submission_is_admitted_from_the_hosts_ring_inbox() {
+    let _serial = inbox_serial();
+    let (artifacts, digest) = artifacts();
+    let batch = add_batch(&digest, 8);
+    let body = batch.encode().unwrap();
+
+    let layout = RingLayout::new(4, 48 * 1024);
+    let mut page = vec![0u8; layout.span()];
+    ipc::ring_init(&mut page, layout, 5).expect("the host installs the ring page");
+    install_ring_inbox(page.as_mut_ptr() as u64, page.len(), layout, 5)
+        .expect("the ring page becomes the inbox");
+
+    let ptr = module_bytes(&body);
+    assert_eq!(au_gpu_submit(ptr, body.len() as i64), SUBMIT_ACCEPTED);
+
+    let admitted = drain_inbox(&artifacts, &limits(), &BatchBudget::default()).unwrap();
+    assert_eq!(admitted.len(), 1);
+    assert_eq!(admitted[0].ir_sha256, digest);
+    assert_eq!(admitted[0].n, 8);
+    assert_eq!(admitted[0].groups, 1);
+    assert_eq!(admitted[0].inputs[0], (0..8).collect::<Vec<u32>>());
+
+    assert!(
+        drain_inbox(&artifacts, &limits(), &BatchBudget::default())
+            .unwrap()
+            .is_empty(),
+        "the submission was consumed, not re-admitted"
+    );
+    remove_inbox();
+}
+
+/// Mode B, end to end: the same submission over the port inbox is the same
+/// admission. The frame made two copies on the way (send and receive), which is
+/// the port's contract, and none of that changes the decision.
+#[test]
+fn a_modules_submission_is_admitted_from_the_hosts_port_inbox() {
+    let _serial = inbox_serial();
+    let (artifacts, digest) = artifacts();
+    let batch = add_batch(&digest, 65);
+    let body = batch.encode().unwrap();
+
+    install_port_inbox(7, 4).expect("the port queue becomes the inbox");
+    let ptr = module_bytes(&body);
+    assert_eq!(au_gpu_submit(ptr, body.len() as i64), SUBMIT_ACCEPTED);
+
+    let admitted = drain_inbox(&artifacts, &limits(), &BatchBudget::default()).unwrap();
+    assert_eq!(admitted.len(), 1);
+    assert_eq!(admitted[0].ir_sha256, digest);
+    assert_eq!(admitted[0].n, 65);
+    assert_eq!(admitted[0].groups, 2);
+    assert!(drain_inbox(&artifacts, &limits(), &BatchBudget::default())
+        .unwrap()
+        .is_empty());
+    remove_inbox();
+}
+
+/// The submission path refuses what the host would: no sink (the tier was not
+/// granted), a pointer outside the module's arena, and a body past the batch
+/// cap. Each is an answer the module sees, not a host-side panic.
+#[test]
+fn a_submission_outside_the_hosts_inbox_or_arena_is_refused() {
+    let _serial = inbox_serial();
+    let (artifacts, digest) = artifacts();
+    let body = add_batch(&digest, 8).encode().unwrap();
+
+    let ptr = module_bytes(&body);
+    assert_eq!(au_gpu_submit(ptr, body.len() as i64), SUBMIT_NO_INBOX);
+
+    install_port_inbox(1, 2).expect("the port queue becomes the inbox");
+    assert_eq!(
+        au_gpu_submit(0x10, body.len() as i64),
+        SUBMIT_BAD_BUFFER,
+        "a pointer outside any arena is not a batch"
+    );
+    assert_eq!(
+        au_gpu_submit(ptr, 0),
+        SUBMIT_ACCEPTED,
+        "the empty body is a frame the host will refuse, not a bad pointer"
+    );
+    assert_eq!(
+        au_gpu_submit(ptr, (avm_gpu::batch::MAX_BATCH_BYTES + 1) as i64),
+        SUBMIT_BAD_BUFFER
+    );
+    assert!(
+        install_port_inbox(2, 2).is_err(),
+        "a second sink cannot silently redirect a live module"
+    );
+    remove_inbox();
+    assert!(drain_inbox(&artifacts, &limits(), &BatchBudget::default())
+        .unwrap()
+        .is_empty());
+}
