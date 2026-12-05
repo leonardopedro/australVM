@@ -869,6 +869,14 @@ puts the callee in another cell. CI runs the script after the linker control.
 8. ~~**Nix comparison (5.3)**~~ **DONE** — 1,000-node warm evaluation
    4.33 ms vs Nix's 36.68 ms (8.5×), ten rebuilds 1.77 MB vs 10.49 MB
    (83.1 % less); method and caveats in §4.12, rows in §3.
+9. **One configurable install prefix, Android-compatible layout (§11)** — the
+   store root is still a per-shell choice (`--store`, else `AVM_PKG_STORE`,
+   else `./avm-store`; `avm-cli/src/main.rs:245-249`), so a package cannot
+   name another at a fixed path and nothing can be installed where Android
+   allows it (the app's private directory; `/usr`, `/tmp` and shared storage
+   do not work there). §11 fixes one prefix per deployment, keeps that path
+   out of the hashed bytes, and adds the `android-*` profiles with their ELF
+   audits, measured against the `../termux-app` installer's own checks.
 
 ## §6 CI
 
@@ -3070,3 +3078,167 @@ landed in `§9.3`–`§9.14` above.)*
    `umbrella/src/{frontend,cache}.rs` invokes `--pkg-totality` or
    `--lfi-sandbox`, it must pass those flags explicitly and bump `cache::SCHEMA`
    so totality-/LFI-hardened CPS artifacts cannot collide with ordinary cached CPS.
+
+## §11 Install prefix: one fixed, configurable location (and the Android profile)
+
+**Why.** The store root is whatever the caller passed: `--store`, else
+`AVM_PKG_STORE`, else `./avm-store` (`avm-cli/src/main.rs:245-249`). A
+package's location is therefore a property of the shell that built it, and the
+four-stage chain writes into a scratch `target/pkg-sources/…` tree. Two
+consequences matter for anything beyond this repository's own measurements:
+
+1. **Packages cannot name each other at a stable path.** A `hello` cell that
+   wants the `busybox` `sh` has no fixed path to record, so every consumer has
+   to be told where the tree landed — which is why `examples/nix-pkg/*.sh` and
+   `scripts/pkg-bootstrap-chain` each carry their own `--store`/`--work`
+   threading.
+2. **Android has exactly one usable location: the app's private data
+   directory.** `/usr`, `/usr/local`, `/opt`, `/bin`, `/etc` and `/tmp` do not
+   exist or are not writable for an app, and shared storage is mounted
+   `noexec`, so a binary placed there cannot run at all.
+
+The reference for (2) is the sibling `../termux-app` checkout.
+`TermuxConstants` derives every path from `TERMUX_PACKAGE_NAME`
+(`com.termux`), giving `TERMUX_FILES_DIR_PATH = /data/data/com.termux/files`
+and `TERMUX_PREFIX_DIR_PATH = …/files/usr`; the bootstrap zip is unpacked into
+`$PREFIX` and executables live in `$PREFIX/bin`. The app's own installer stages
+a binary at `$PREFIX/bin/herdr` at **mode `0700`** only after checking that the
+ELF has a `/system/bin/linker*` interpreter and a non-zero entry point —
+Android's loader refuses anything else (`../termux-app/README.md`, "Running the
+built assets"). The same README makes the configuration point explicit:
+changing the package name means rebuilding the bootstrap *and* every package
+with the new `$PREFIX`, so the prefix is fixed per deployment and configurable
+per fork, never per shell.
+
+### §11.1 One resolved prefix (three knobs, one precedence order)
+
+`prefix` is resolved once, before any build or load:
+
+| precedence | source | notes |
+|---|---|---|
+| 1 | `--prefix DIR` | wins over everything; `--prefix=DIR` also accepted |
+| 2 | `AVM_PREFIX` | what a container or the Termux app exports |
+| 3 | `plan.json` → `"prefix"` | a plan that must land somewhere specific |
+| 4 | the target profile's default (§11.4) | so a bare `avm-pkg` needs no flag |
+
+`--store` keeps its meaning and still wins for the store alone; when neither it
+nor `AVM_PKG_STORE` is set, the store is `<prefix>/store`, so `init` no longer
+depends on the cwd. The resolved prefix is pushed into the build sandbox as
+`$PREFIX` (with `$HOME=$PREFIX/home` and `$TMPDIR=$PREFIX/tmp`), named in every
+run report, and is the only path a package may resolve at install time.
+
+### §11.2 Layout inside the prefix
+
+| path | content |
+|---|---|
+| `<prefix>/store/` | the content-addressed store (unchanged: `chunks/`, `manifests/`, LSM covers) |
+| `<prefix>/bin/`, `<prefix>/libexec/` | projections of a cell's `bin/` entries (symlinks into the store) |
+| `<prefix>/lib/` | shared objects a cell links; what `$ORIGIN/../lib` resolves to |
+| `<prefix>/include/`, `<prefix>/share/` | headers and data a `stdenv.build` recipe installs |
+| `<prefix>/etc/` | configuration; read at load, never written at load |
+| `<prefix>/var/`, `<prefix>/tmp/` | writable state and scratch (Android has no `/tmp`) |
+| `<prefix>/home/` | `$HOME` for the sandbox when the host has none |
+
+`lib` and not `lib64`: Android has no `lib64` under `$PREFIX`, and one `lib`
+keeps a single layout for every target. Symlinked projections are the default
+(`--layout=linked`) so the store stays immutable; `--layout=merged` copies, for
+filesystems where symlinks are undesirable.
+
+### §11.3 The prefix is deployment, not identity
+
+A package's id must not depend on where it is installed, or the same recipe
+built for `/usr/local` and for `$PREFIX` would be two artifacts and a cache
+would never hit across them.
+
+1. **Hashed bytes carry `@PREFIX@`, not the path.** Text a recipe emits
+   (shebangs, `.pc` files, generated specs, `musl-gcc`'s prefix baked into
+   specs — §9.12) uses the placeholder; substitution happens at projection,
+   exactly as termux-packages rewrites its own prefixes. This is the analogue
+   of the store-path rewriting Nix does, done once instead of per output.
+2. **ELF is relocatable by construction.** `DT_RUNPATH=$ORIGIN/../lib` at link
+   time; `install` refuses an absolute `RPATH`/`RUNPATH`.
+3. **The target profile is part of the derivation, the prefix is not.** An
+   `android-aarch64` binary has a different `PT_INTERP` and is a different
+   artifact; the same artifact installed at two prefixes is the same id.
+4. **`Manifest` format 4 adds `prefix_profile`.** The field names the profile
+   (`posix-generic`, `linux-aarch64`, `android-aarch64`, …), never a path;
+   v1–v3 keep reading as they do today and v4 is only written when a profile
+   is set.
+
+### §11.4 Target profiles
+
+| profile | default prefix | `PT_INTERP` | notes |
+|---|---|---|---|
+| `posix-generic` | `/usr/local` | host default | what `make`-style recipes assume today |
+| `linux-x86_64`, `linux-aarch64` | `/usr/local` | `/lib64/ld-linux-x86-64.so.2`, `/lib/ld-linux-aarch64.so.1` | glibc; libraries under the prefix `lib` |
+| `android-aarch64`, `android-x86_64` | `/data/data/<package>/files/usr` | `/system/bin/linker64` | `<package>` is `TERMUX_PACKAGE_NAME`; 32-bit variants use `linker` |
+| `termux-host` | `$PREFIX` as the app exports it | as the device reports | no `/bin`, `/usr`, `/tmp`, `/etc`; no setuid |
+
+Each Android rule is a refusal, not a warning:
+
+- **Interpreter and entry point.** `PT_INTERP` must be `/system/bin/linker` or
+  `/system/bin/linker64` and `e_entry` non-zero — the check `../termux-app`'s
+  installer already makes on the binary it ships.
+- **The executable lives inside the app directory.** Projections are mode
+  `0700`; a cell staged outside the app's private directory is refused,
+  because shared storage is `noexec`.
+- **No setuid, no `/bin/sh`, no `/tmp`, no `/etc`.** Anything a recipe needs
+  from those resolves to `$PREFIX/…` or fails at install time; `$HOME` may be
+  unset and is then `$PREFIX/home`.
+- **Page size.** Newer Android arm64 builds require 16 KiB-aligned segments
+  (`p_align = 0x4000`); the profile audits `p_align` and refuses 4 KiB-aligned
+  text.
+
+### §11.5 Where it lands
+
+- `avm-cli/src/main.rs` — the global-option loop (`run`, `Ctx { store_dir }`,
+  line 243) grows `prefix` and `profile`; `USAGE` documents `--prefix`,
+  `--profile` and `install`; `install` resolves the prefix, opens the store,
+  projects `bin/`, `lib/`, `share/` and writes `<prefix>/etc/avm/installed.toml`
+  (each projection with its manifest id).
+- `avm-manifest` — format 4's `prefix_profile`, an optional field that leaves
+  v1–v3 byte-compatible.
+- `avm-exec/src/loader.rs` — resolve a cell's recorded relative paths against
+  the prefix it is loaded into.
+- `plan.json` — an optional top-level `"prefix"`; `--for`/`--drv` unchanged.
+- `scripts/pkg-bootstrap-chain` — `--work` stays the scratch root, but the
+  sysroot and the four stages are projected under `<work>/prefix`, so the chain
+  exercises the layout instead of a flat directory; the report gains
+  `prefix=` beside `work_root=`.
+- `scripts/pkg-chain-report-check` — one more refusal: two logs produced with
+  the same profile must name the same `prefix`.
+
+### §11.6 Acceptance gates
+
+| # | Gate | Command / evidence |
+|---|---|---|
+| 11.1 | Prefix independence | `avm-pkg --prefix /tmp/a build … -o a.avm` and `--prefix /tmp/b … -o b.avm` print the same `identity`; a differing id names the field that differed |
+| 11.2 | One resolved prefix | `--prefix` beats `AVM_PREFIX` beats `plan.json` beats the profile default, in that order, each case reporting `prefix=` |
+| 11.3 | Store follows the prefix | with no `--store`/`AVM_PKG_STORE`, `init` creates `<prefix>/store` whatever the cwd, and `--store` still overrides |
+| 11.4 | Projection | `install` writes `<prefix>/bin/<name>` at mode `0700` as a symlink into the store, and `$PREFIX/bin/hello` runs |
+| 11.5 | Relocation | the same cell installed at two prefixes runs from both; `readelf -d` shows `$ORIGIN/../lib` and no absolute `RPATH` |
+| 11.6 | Placeholder rewrite | a recipe emitting `#!@PREFIX@/bin/sh` is projected with the resolved prefix while the stored bytes still say `@PREFIX@` |
+| 11.7 | Android audit | a host binary relabelled `android-aarch64` is refused for its `PT_INTERP`; a `linker64` binary is accepted; `p_align` 0x4000 is required on arm64 |
+| 11.8 | No baked prefix | a recursive search of a projected store for the resolved prefix finds it only in `etc/avm/installed.toml` and symlink targets |
+| 11.9 | Chain under the layout | the four-stage chain builds and runs with `--profile posix-generic --prefix <work>/prefix`, and the report's `prefix=` is the one passed |
+
+### §11.7 Sprint 10 — the prefix and the Android profile
+
+- **Task 10.1 (prefix resolution and layout).** `--prefix`/`AVM_PREFIX`/
+  `plan.json` precedence, `<prefix>/store` default, `init` and `install`
+  creating §11.2, `--store` and `AVM_PKG_STORE` unchanged. Gates 11.1–11.4.
+- **Task 10.2 (identity under relocation).** `@PREFIX@` substitution at
+  projection, `$ORIGIN/../lib`, `Manifest` format 4's `prefix_profile`.
+  Gates 11.5, 11.6, 11.8.
+- **Task 10.3 (Android profile).** the `android-*` and `termux-host` profiles,
+  the ELF audit of §11.4 and the app-private-directory rule, measured against
+  the check `../termux-app`'s installer makes. Gate 11.7.
+- **Task 10.4 (chain and CI).** `scripts/pkg-bootstrap-chain` projects under
+  `<work>/prefix`, the chain report carries `prefix=`, and
+  `scripts/pkg-chain-report-check` refuses two logs that disagree. Gate 11.9,
+  plus the scheduled `pkg-chain.yml` run.
+
+Not claimed here: a run on a device. This host has no Android runtime, so 11.7
+is measured on the ELF the profile ships — the same substitution
+`../termux-app`'s `run-herdr-vm.sh` makes when it runs a staged asset on a
+same-architecture Linux kernel instead of a device.
