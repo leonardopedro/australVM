@@ -493,7 +493,15 @@ gate_logs() {  # case — how many gate transcripts this case produced
 
 report_case() {  # print a finished case's report, return its status
     local c="$1" cw="$work/$1" rc=1 secs=0
-    [ -f "$cw/status" ] && read -r rc secs <"$cw/status"
+    # `read` on an empty or truncated status file (a case killed mid-write)
+    # leaves `rc` empty, and `return ""` is the shell's "numeric argument
+    # required" — a red run reported as a broken script. Missing evidence is a
+    # failed case, not a missing number.
+    if [ -s "$cw/status" ]; then
+        read -r rc secs <"$cw/status"
+        rc="${rc:-1}"
+        case "$rc" in *[!0-9]*|"") rc=1 ;; esac
+    fi
     say ""
     say "== $c (${secs}s)"
     cat "$cw/report" 2>/dev/null
@@ -512,6 +520,15 @@ report_case() {  # print a finished case's report, return its status
         touch "$cw/died"
         fail "$c: died before the gate ran, so nothing was measured — no log under: $RUN_DIR/$c"
     else
+        # Which claims moved, read out of the gate's own log. "did not hold"
+        # alone leaves the cause in a file under the runner's /tmp, where a CI
+        # annotation (the only surface a run without log access has) cannot
+        # reach it; the lines below are what names the drift.
+        for log in "$RUN_DIR/$c"/*.log; do
+            [ -f "$log" ] || continue
+            grep -E '^  \[(FAIL|gap|detail)\]' "$log" | head -20 \
+                | sed "s|^  |  $(basename "$log"): |"
+        done
         fail "$c: the control did not hold — logs: $RUN_DIR/$c"
     fi
     return "$rc"
