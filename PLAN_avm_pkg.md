@@ -3051,7 +3051,10 @@ landed in `§9.3`–`§9.14` above.)*
    provide the single Ed25519 signature layer in `australVM`.
    [`PLAN_umbrella_production.md`](PLAN_umbrella_production.md) `U25` aligns
    signed bundle manifests and `D24` claim identity with `avm-manifest` +
-   `.avm` cells rather than creating a second signing system, and
+   `.avm` cells rather than creating a second signing system; since 2026-12-05
+   `umbrella --emit-bundle-manifest` produces that canonical claim payload and
+   deliberately carries no signature, so `avm-manifest` remains the only
+   format that signs it, and
    [`plan_lfi.md`](plan_lfi.md) (§2c, Open Decision 6) reuses `avm-manifest`
    keys if optional third-party trust-tier attestation is added beyond
    host-enforced `[limits] ipc`.

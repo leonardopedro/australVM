@@ -298,6 +298,148 @@ pub fn trust_record(exports: &[Export], descriptor_document: &[u8]) -> serde_jso
     })
 }
 
+/// The facts one admitted bundle pins, as `D24` item 1 names them.
+///
+/// A field the run did not measure is listed in [`BundleFacts::unbound`] rather
+/// than omitted: `D24` requires an absent claim to be named, so a reader cannot
+/// mistake silence for evidence.
+pub struct BundleFacts<'a> {
+    pub schema: u32,
+    pub profile: &'a str,
+    pub module: &'a str,
+    pub sources: &'a [(String, String)],
+    pub features: &'a [String],
+    pub grants: &'a [String],
+    pub cps_sha256: &'a str,
+    pub cps_bytes: usize,
+    pub provider_sha256: &'a str,
+    pub provider_needed: &'a [String],
+    pub scalar_abi: u32,
+    pub descriptor_sha256: &'a str,
+    pub exports: &'a [Export],
+}
+
+/// The `D24` identity fields this run does **not** measure. `unbound` in every
+/// emitted document is exactly this list, so a reader can see what the digest
+/// leaves out without consulting the plan.
+pub const UNBOUND: [&str; 5] = [
+    "approved_statements",
+    "object_capture_sha256",
+    "policy_epoch",
+    "proof_artifacts",
+    "theory",
+];
+
+/// One canonical JSON object with sorted keys, including under
+/// `serde_json/preserve_order` (Cedar enables it, which makes a plain `Map`
+/// insertion-ordered).
+fn object(pairs: Vec<(&str, serde_json::Value)>) -> serde_json::Value {
+    let sorted: BTreeMap<String, serde_json::Value> = pairs
+        .into_iter()
+        .map(|(key, value)| (key.to_string(), value))
+        .collect();
+    serde_json::Value::Object(sorted.into_iter().collect())
+}
+
+fn sorted_strings<'a, I: Iterator<Item = &'a str>>(items: I) -> serde_json::Value {
+    let mut sorted: Vec<&str> = items.collect();
+    sorted.sort_unstable();
+    serde_json::Value::Array(sorted.into_iter().map(|s| serde_json::json!(s)).collect())
+}
+
+/// The `D24` claim identity of one admitted bundle, as canonical bytes.
+///
+/// This is *not* a signature and does not try to be one: `australVM` has one
+/// Ed25519 layer (`safestos/pkg/avm-manifest`), so the document names that layer
+/// in `signing` and states `signed: false` until an `.avm` cell carries it. Its
+/// digest is the bundle identity a deployment can pin, and re-emitting the same
+/// facts must produce the same bytes — which is why every object is rebuilt from
+/// a `BTreeMap` and every set is sorted here rather than by the caller.
+pub fn bundle_manifest(facts: &BundleFacts<'_>) -> serde_json::Value {
+    let mut sources: Vec<(String, String)> = facts.sources.to_vec();
+    sources.sort();
+    let sources = serde_json::Value::Array(
+        sources
+            .into_iter()
+            .map(|(path, digest)| object(vec![("path", serde_json::json!(path)), ("sha256", serde_json::json!(digest))]))
+            .collect(),
+    );
+    let mut exports: Vec<&Export> = facts.exports.iter().collect();
+    exports.sort_by(|a, b| a.name.cmp(&b.name));
+    let exports = serde_json::Value::Array(
+        exports
+            .into_iter()
+            .map(|export| {
+                object(vec![
+                    ("name", serde_json::json!(export.name)),
+                    ("params", serde_json::json!(export.params)),
+                    ("returns", serde_json::json!(export.returns)),
+                ])
+            })
+            .collect(),
+    );
+    object(vec![
+        ("format", serde_json::json!("umbrella-bundle/1")),
+        ("schema", serde_json::json!(facts.schema)),
+        ("profile", serde_json::json!(facts.profile)),
+        ("module", serde_json::json!(facts.module)),
+        ("sources", sources),
+        (
+            "features",
+            sorted_strings(facts.features.iter().map(|s| s.as_str())),
+        ),
+        (
+            "grants",
+            sorted_strings(facts.grants.iter().map(|s| s.as_str())),
+        ),
+        (
+            "cps",
+            object(vec![
+                ("sha256", serde_json::json!(facts.cps_sha256)),
+                ("bytes", serde_json::json!(facts.cps_bytes)),
+            ]),
+        ),
+        (
+            "provider",
+            object(vec![
+                ("sha256", serde_json::json!(facts.provider_sha256)),
+                (
+                    "needed",
+                    sorted_strings(facts.provider_needed.iter().map(|s| s.as_str())),
+                ),
+                ("scalar_abi", serde_json::json!(facts.scalar_abi)),
+            ]),
+        ),
+        (
+            "adapters",
+            object(vec![(
+                "descriptor_sha256",
+                serde_json::json!(facts.descriptor_sha256),
+            )]),
+        ),
+        ("exports", exports),
+        (
+            "signing",
+            object(vec![
+                ("format", serde_json::json!("avm-manifest")),
+                ("signed", serde_json::json!(false)),
+            ]),
+        ),
+        // D24 item 1 names more than this run measures. Naming them is the
+        // point: the document must not read as if it bound them.
+        ("unbound", sorted_strings(UNBOUND.iter().copied())),
+    ])
+}
+
+/// The canonical bytes of a bundle manifest, as written to disk and hashed.
+///
+/// Compact and key-sorted on purpose: a pretty-printed or map-ordered document
+/// would give the same facts different identities.
+pub fn bundle_bytes(facts: &BundleFacts<'_>) -> Result<Vec<u8>, String> {
+    serde_json::to_vec(&bundle_manifest(facts))
+        .map_err(|e| format!("cannot render the bundle manifest: {e}"))
+}
+
 /// Both U10 artifact pins, before descriptor-driven native work.
 pub fn verify_artifact(
     project: &Project,
@@ -318,6 +460,139 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    fn bundle_facts<'a>(
+        grants: &'a [String],
+        features: &'a [String],
+        needed: &'a [String],
+        sources: &'a [(String, String)],
+        exports: &'a [Export],
+        cps: &'a str,
+        provider: &'a str,
+        descriptors: &'a str,
+    ) -> BundleFacts<'a> {
+        BundleFacts {
+            schema: 1,
+            profile: "trusted-native",
+            module: "demo",
+            sources,
+            features,
+            grants,
+            cps_sha256: cps,
+            cps_bytes: 128,
+            provider_sha256: provider,
+            provider_needed: needed,
+            scalar_abi: 1,
+            descriptor_sha256: descriptors,
+            exports,
+        }
+    }
+
+    #[test]
+    fn the_bundle_manifest_is_canonical_and_its_digest_is_stable() {
+        let grants_a = vec!["rs_b".to_string(), "rs_a".to_string()];
+        let grants_b = vec!["rs_a".to_string(), "rs_b".to_string()];
+        let features = vec!["fast".to_string()];
+        let needed_a = vec!["libz.so.1".to_string(), "libc.so.6".to_string()];
+        let needed_b = vec!["libc.so.6".to_string(), "libz.so.1".to_string()];
+        let sources_a = vec![
+            ("b.aum".to_string(), "1".repeat(64)),
+            ("a.aum".to_string(), "2".repeat(64)),
+        ];
+        let sources_b = vec![sources_a[1].clone(), sources_a[0].clone()];
+        let exports = vec![
+            Export {
+                name: "zeta".to_string(),
+                params: vec!["Int64".to_string()],
+                returns: "Int64".to_string(),
+            },
+            Export {
+                name: "alpha".to_string(),
+                params: Vec::new(),
+                returns: "Int64".to_string(),
+            },
+        ];
+
+        let cps = "a".repeat(64);
+        let provider = "b".repeat(64);
+        let descriptors = "c".repeat(64);
+        let first = bundle_bytes(&bundle_facts(
+            &grants_a,
+            &features,
+            &needed_a,
+            &sources_a,
+            &exports,
+            &cps,
+            &provider,
+            &descriptors,
+        ))
+        .expect("canonical bytes");
+        let second = bundle_bytes(&bundle_facts(
+            &grants_b,
+            &features,
+            &needed_b,
+            &sources_b,
+            &exports,
+            &cps,
+            &provider,
+            &descriptors,
+        ))
+        .expect("canonical bytes");
+        assert_eq!(
+            first, second,
+            "the same facts in another order must give the same identity"
+        );
+        assert_eq!(sha256_bytes(&first), sha256_bytes(&second));
+
+        let parsed: serde_json::Value = serde_json::from_slice(&first).expect("valid JSON");
+        assert_eq!(parsed["format"], "umbrella-bundle/1");
+        assert_eq!(parsed["module"], "demo");
+        assert_eq!(parsed["cps"]["sha256"], "a".repeat(64));
+        assert_eq!(parsed["provider"]["scalar_abi"], 1);
+        assert_eq!(parsed["provider"]["needed"][0], "libc.so.6");
+        assert_eq!(parsed["sources"][0]["path"], "a.aum");
+        assert_eq!(parsed["exports"][0]["name"], "alpha");
+        assert_eq!(parsed["grants"][0], "rs_a");
+        // The document names the one signing layer and does not claim a
+        // signature it does not have.
+        assert_eq!(parsed["signing"]["format"], "avm-manifest");
+        assert_eq!(parsed["signing"]["signed"], false);
+    }
+
+    #[test]
+    fn every_d24_field_the_run_does_not_measure_is_named_in_the_document() {
+        let no_strings: Vec<String> = Vec::new();
+        let no_sources: Vec<(String, String)> = Vec::new();
+        let no_exports: Vec<Export> = Vec::new();
+        let cps = "a".repeat(64);
+        let provider = "b".repeat(64);
+        let descriptors = "c".repeat(64);
+        let bytes = bundle_bytes(&bundle_facts(
+            &no_strings,
+            &no_strings,
+            &no_strings,
+            &no_sources,
+            &no_exports,
+            &cps,
+            &provider,
+            &descriptors,
+        ))
+        .expect("canonical bytes");
+        let parsed: serde_json::Value = serde_json::from_slice(&bytes).expect("valid JSON");
+        let named: Vec<&str> = parsed["unbound"]
+            .as_array()
+            .expect("unbound is a list")
+            .iter()
+            .map(|v| v.as_str().expect("strings"))
+            .collect();
+        let mut expected = UNBOUND.to_vec();
+        expected.sort();
+        assert_eq!(named, expected);
+        assert!(
+            named.contains(&"theory") && named.contains(&"approved_statements"),
+            "the W3-owned fields are named: {named:?}"
+        );
     }
 
     fn project_with(trusted: &str) -> Project {

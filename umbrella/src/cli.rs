@@ -28,7 +28,7 @@ pub const USAGE: &str = "usage: umbrella [--project <json>] [--manifest <toml>] 
        \x20            [--cargo-package <name>] [--target-dir <dir>]\n\
        \x20            [--profile dev|release] [--features <list>]... [--locked] [--offline]\n\
        \x20            [--deny-build-overrides] [--liquid-required]\n\
-       \x20            [--emit-trust-record <json>]\n\
+       \x20            [--emit-trust-record <json>] [--emit-bundle-manifest <json>]\n\
        \x20            [--cache-dir <dir>] [--supervised [--deadline-ms <n>]\n\
        \x20             [--worker-memory-mb <n>]]\n\
        \x20            [--descriptor-document <file>] [--emit-wrappers <dir>]\n\
@@ -69,6 +69,11 @@ pub struct Cli {
     /// implies, so a project document can be generated instead of copied by
     /// hand.
     pub emit_trust_record: Option<PathBuf>,
+    /// U25/D24: the canonical claim-identity document for the admitted bundle
+    /// (sources, CPS, provider, features, grants, exports). `avm-manifest` is
+    /// the only signature layer, so this file is the payload an `.avm` cell
+    /// carries rather than a second signed format.
+    pub emit_bundle_manifest: Option<PathBuf>,
     /// U18: where the run's derived artifacts live. Left unset, a project
     /// document defaults it to `<project dir>/.umbrella-cache`; a run with no
     /// project document keeps the cache off. The key is derived from every
@@ -408,6 +413,13 @@ where
                 cli.emit_trust_record = Some(path_value(
                     take_value("emit-trust-record", false)?,
                     "emit-trust-record",
+                )?);
+            }
+            "emit-bundle-manifest" => {
+                once(&mut seen, "emit-bundle-manifest")?;
+                cli.emit_bundle_manifest = Some(path_value(
+                    take_value("emit-bundle-manifest", false)?,
+                    "emit-bundle-manifest",
                 )?);
             }
             "cache-dir" => {
@@ -801,6 +813,32 @@ mod tests {
         .0
         .contains("duplicate option `--emit-trust-record`"));
         assert!(p(&["--emit-trust-record=", "D.aum"])
+            .unwrap_err()
+            .0
+            .contains("non-empty path"));
+    }
+
+    #[test]
+    fn a_bundle_manifest_path_is_single_valued_and_never_empty() {
+        assert_eq!(
+            run(&["--emit-bundle-manifest", "bundle.json", "D.aum"]).emit_bundle_manifest,
+            Some(PathBuf::from("bundle.json"))
+        );
+        assert_eq!(
+            run(&["--emit-bundle-manifest=bundle.json", "D.aum"]).emit_bundle_manifest,
+            Some(PathBuf::from("bundle.json"))
+        );
+        assert!(p(&[
+            "--emit-bundle-manifest",
+            "a.json",
+            "--emit-bundle-manifest",
+            "b.json",
+            "D.aum"
+        ])
+        .unwrap_err()
+        .0
+        .contains("duplicate option `--emit-bundle-manifest`"));
+        assert!(p(&["--emit-bundle-manifest=", "D.aum"])
             .unwrap_err()
             .0
             .contains("non-empty path"));

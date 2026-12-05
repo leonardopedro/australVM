@@ -725,6 +725,14 @@ fn main() {
         eprintln!("{}", cli::USAGE);
         std::process::exit(2);
     }
+    // U25/D24: the claim binds the project's schema, profile and grants, so a
+    // run that has no project document cannot describe what it would claim.
+    // Refuse here, before cargo or the front-end, rather than after a build.
+    if cli.emit_bundle_manifest.is_some() && cli.project.is_none() {
+        eprintln!("umbrella: `--emit-bundle-manifest` requires `--project <json>`");
+        eprintln!("{}", cli::USAGE);
+        std::process::exit(2);
+    }
 
     // U21 bounded start: a descriptor document on its own is enough to render
     // the provider wrappers. No cargo, no front-end, no dlopen.
@@ -1192,6 +1200,63 @@ fn main() {
             "umbrella: wrote trust record for {} export(s) to {}",
             typed_exports.len(),
             path.display()
+        );
+    }
+
+    // U25/D24: the canonical claim identity of the admitted bundle. It names
+    // the modules' source digests, the CPS and provider identities, the feature
+    // set, the grants and the export signatures, and lists the D24 fields this
+    // run does not measure instead of omitting them. `avm-manifest` is the one
+    // Ed25519 layer, so this document is the payload an `.avm` cell carries;
+    // umbrella does not sign it and says so in its `signing` object.
+    if let Some(path) = &cli.emit_bundle_manifest {
+        let Some((doc, _)) = &planned else {
+            die(format!(
+                "--emit-bundle-manifest needs a project document: the schema, profile \
+                 and grants it records are part of the claim {} would pin",
+                path.display()
+            ));
+        };
+        let mut sources: Vec<(String, String)> = Vec::new();
+        for artifact in &artifacts {
+            for module in &artifact.modules {
+                let digest = match trust::sha256_file(module) {
+                    Ok(digest) => digest,
+                    Err(e) => die(format!("cannot identify a bundle source: {e}")),
+                };
+                sources.push((module.display().to_string(), digest));
+            }
+        }
+        let grants: Vec<String> = doc.grants.iter().map(|g| g.symbol.clone()).collect();
+        let facts = trust::BundleFacts {
+            schema: doc.schema,
+            profile: doc.profile.as_str(),
+            module: &doc.module.name,
+            sources: &sources,
+            features: &cli.features,
+            grants: &grants,
+            cps_sha256: &cps_sha256,
+            cps_bytes,
+            provider_sha256: &artifact_identity.sha256,
+            provider_needed: &artifact_identity.needed,
+            scalar_abi: austral_cranelift_bridge::adapters::SCALAR_ABI_VERSION,
+            descriptor_sha256: &descriptors_sha256,
+            exports: &typed_exports,
+        };
+        let bytes = match trust::bundle_bytes(&facts) {
+            Ok(bytes) => bytes,
+            Err(e) => die(e),
+        };
+        if let Err(e) = std::fs::write(path, &bytes) {
+            die(format!(
+                "cannot write the bundle manifest {}: {e}",
+                path.display()
+            ));
+        }
+        eprintln!(
+            "umbrella: wrote bundle manifest {} (sha256 {})",
+            path.display(),
+            trust::sha256_bytes(&bytes)
         );
     }
 

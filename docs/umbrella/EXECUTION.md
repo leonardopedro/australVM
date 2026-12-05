@@ -3548,3 +3548,57 @@ The gate's check text moved from "the umbrella and fuzz lockfiles" to "the four
 downstream lockfiles" and the plan's census table row was updated with it;
 `scripts/check-census` re-measured **351 statements, 206 distinct, 144 table rows
 (144 matched), 152 covered** afterwards.
+
+### U25 — the D24 claim-identity payload (2026-12-05)
+
+`U25` item 2 asks umbrella's signed bundle manifests to align with
+`safestos/pkg/avm-manifest` and `PLAN_distributed_security.md` `D24`, and §2.7
+fixes the direction: there is **one** Ed25519 layer in `australVM`, so umbrella
+must not grow a second signed format. Umbrella had no signed manifest at all —
+only `--emit-trust-record`, a `trusted`-block fragment.
+
+`umbrella --emit-bundle-manifest FILE` now writes the canonical claim document
+`D24` item 1 describes, built only from facts the run measured:
+
+- `module`, `profile`, `schema`, `sources` (`{path, sha256}` per compiled file);
+- `cps` (`sha256`, `bytes`), `provider` (`sha256`, sorted `needed`, `scalar_abi`);
+- `adapters.descriptor_sha256`, sorted `features` and `grants`, and the typed
+  `exports` (`name`, `params`, `returns`).
+
+Canonicality is enforced, not hoped for: every object is rebuilt from a
+`BTreeMap` and every set is sorted in `trust::bundle_manifest`, so the same facts
+give byte-identical output and the `sha256` the run prints is a stable bundle
+identity. That matters here because Cedar enables
+`serde_json/preserve_order`, which makes a plain `serde_json::Map`
+insertion-ordered — two runs assembling the same facts in another order would
+otherwise pin different identities.
+
+The document states what it is not. `signing: {format: "avm-manifest", signed:
+false}` names the single signature layer and does not claim a signature, and
+`unbound` lists the `D24` fields this run cannot measure —
+`approved_statements`, `object_capture_sha256`, `policy_epoch`,
+`proof_artifacts`, `theory` — because `D24` requires an absent claim to be named
+rather than implied by silence.
+
+The flag's prerequisite is checked before anything runs: without `--project`
+`--emit-bundle-manifest` is a usage error (exit 2) — the claim binds the
+project's schema, profile and grants, so a run that has no document cannot
+describe what it would claim, and a build it could not use must not start.
+
+Measured 2026-12-05: `cargo test --locked --offline --lib` → **205 passed** (202
++ the canonical-bytes test, the unbound-field test and the CLI parser test);
+`cargo test --locked --offline --lib -- trust:: cli::` → **33 passed**;
+`cargo test --locked --offline --test cli` → **12 passed** (11 + the
+bundle-without-project refusal, whose fake `cargo` never runs);
+`cargo build --locked --offline --bin umbrella` → exit 0;
+`python3 scripts/test-umbrella --case ASAN_UMBRELLA_LIB --strict --json` → **1
+pass, exit 0** (`asan: 205 passed`), and `--case SUITE_UMBRELLA_CLI` → **1 pass,
+12 passed**. The ASan pin moved 202 → 205, the CLI pin 11 → 12.
+
+**Limit, stated plainly:** this is the payload, not the signature. Umbrella does
+not sign it, does not pack it into an `.avm` cell (`avm-cli pack` / `cps2cell`),
+and does not implement `D24` step 3's deployment gate (required evidence class,
+freshness, `--allow-signer`). Those remain `D24` / `PLAN_avm_pkg.md` work, and
+`safestos/pkg` could not even resolve offline on this host (its lock pins
+`blake3 1.8.9`, which the local registry index lacks), so a signing integration
+could not have been verified here.
