@@ -1402,8 +1402,8 @@ the artifact, so `mm0-c` checks them too.
   | `W9.3: the witness's verdicts do not change when the domain grows` | derived | runs the witness at 4 and 5 atoms and compares the verdicts |
   | `W9: a form the lowering does not emit is refused` | control | appends a form the lowering does not emit to a scratch model and requires the refusal |
   | `W9: mm0/clif.mm0 is what the corpus lowering measures` | derived | regenerates the model from `clif_dump` and compares it with the committed file |
-  | `U25: the umbrella and fuzz lockfiles resolve against their manifests` | control | runs the suites' `--locked --offline` resolve and refuses a lock its manifest no longer satisfies |
-  | `U25: the lockfile check refuses drift and treats an undecidable host as a gap` | control | bumps a scratch path dependency's version and adds a crate the offline index lacks, requiring verdicts 1 and 3 |
+  | `U25: the four downstream lockfiles resolve against their manifests` | control | runs the suites' `--locked --offline` resolve over umbrella, fuzz, `safestos/adapter-rt` and `safestos/pkg` and refuses a lock its manifest no longer satisfies |
+  | `U25: the lockfile check refuses drift and treats an undecidable host as a gap` | control | bumps a scratch path dependency's version, bumps a standalone workspace member's version, and adds a crate the offline index lacks, requiring verdicts 1, 1 and 3 |
   | `memsafe: $ledger_stem in sync with its fixture and the checker` | derived | recomputes each ledger from its fixture and compares it with the checker's |
 
   The **state column is checked too**, and for the same reason: "`[gap]`" is a

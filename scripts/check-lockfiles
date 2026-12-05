@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# U25: the umbrella and fuzz lockfiles still bind their manifests.
+# U25: every downstream lockfile still binds its manifest.
 #
 # Every umbrella suite reaches cargo through `scripts/test-umbrella`, and that
 # argv is `--locked --offline` (lines 907 and 1075). A dependency bump that
@@ -9,14 +9,22 @@
 # what the bridge's cranelift 0.131 -> 0.138 bump (`7d3e98d81`) did to
 # `umbrella/Cargo.lock` and `fuzz/Cargo.lock`.
 #
-# This asks the two downstream workspaces the question cargo asks when a suite
-# runs, without compiling anything: `cargo metadata --locked --offline`
-# resolves the whole graph (all target platforms) against the committed lock.
-# It is deliberately the same `--locked --offline` form the harness uses, so a
-# pass here is the suite's precondition, not a weaker one.
+# This asks each workspace the question cargo asks when its suite runs, without
+# compiling anything: `cargo metadata --locked --offline` resolves the whole
+# graph (all target platforms) against the committed lock. It is deliberately
+# the same `--locked --offline` form the suites use, so a pass here is the
+# suite's precondition, not a weaker one.
+#
+# The four entries are the four lanes that build `--locked` from their own
+# manifest: `umbrella` and `fuzz` (the harness), and the two standalone
+# workspaces `safestos/adapter-rt` (tested with `cargo test --manifest-path`)
+# and `safestos/pkg` (the avm-pkg job). The last two were unchecked until
+# 2026-12-05, so a bump inside `safestos/pkg`'s seven members could regenerate
+# nothing and still leave umbrella green -- the mirror of the drift this file
+# already caught for the bridge bump.
 #
 # Exit codes:
-#   0  both locks resolve against their manifests
+#   0  every lock resolves against its manifest
 #   1  drift: a lock no longer satisfies its manifest
 #   3  undecidable here (cargo absent, or the offline registry lacks a package)
 #      with a `[gap]` line naming the reason — never a pass and never a
@@ -32,6 +40,8 @@ root="$(cd "$(dirname "$0")/.." && pwd)"
 manifests=(
     "umbrella:$root/umbrella/Cargo.toml"
     "fuzz:$root/fuzz/Cargo.toml"
+    "adapter-rt:$root/safestos/adapter-rt/Cargo.toml"
+    "pkg:$root/safestos/pkg/Cargo.toml"
 )
 
 # check_manifest <label> <manifest> [cwd]
@@ -101,7 +111,34 @@ EOF
     got=$?
     [ "$got" -eq 1 ] || { echo "selftest: expected 1, got $got" >&2; failures=$((failures + 1)); }
 
-    # 3. A registry crate the offline index does not have is undecidable, not
+    # 3. A standalone workspace (the `safestos/pkg` shape) resolves its members
+    #    from one lock, so bumping a member's version without regenerating that
+    #    lock is the same drift. This is the shape the two new entries have, and
+    #    a member manifest is not a path dependency, so case 2 does not cover it.
+    mkdir -p "$tmp/ws/member/src"
+    cat >"$tmp/ws/Cargo.toml" <<'EOF'
+[workspace]
+resolver = "2"
+members = ["member"]
+EOF
+    cat >"$tmp/ws/member/Cargo.toml" <<'EOF'
+[package]
+name = "member"
+version = "0.1.0"
+edition = "2021"
+EOF
+    echo 'pub fn f() {}' >"$tmp/ws/member/src/lib.rs"
+    ( cd "$tmp/ws" && cargo metadata --offline --format-version 1 >/dev/null 2>&1 ) ||
+        { echo "selftest: could not create the workspace lock" >&2; return 1; }
+    check_manifest "selftest: a consistent workspace resolves" "$tmp/ws/Cargo.toml" "$tmp/ws"
+    got=$?
+    [ "$got" -eq 0 ] || { echo "selftest: expected 0, got $got" >&2; failures=$((failures + 1)); }
+    sed -i 's/version = "0.1.0"/version = "0.2.0"/' "$tmp/ws/member/Cargo.toml"
+    check_manifest "selftest: a bumped workspace member is refused" "$tmp/ws/Cargo.toml" "$tmp/ws"
+    got=$?
+    [ "$got" -eq 1 ] || { echo "selftest: expected 1, got $got" >&2; failures=$((failures + 1)); }
+
+    # 4. A registry crate the offline index does not have is undecidable, not
     #    drift: the checker has to say so with exit 3 instead of failing the
     #    gate on every host without a warm registry.
     cat >"$tmp/missing/Cargo.toml" <<'EOF'
@@ -120,10 +157,10 @@ EOF
     [ "$got" -eq 3 ] || { echo "selftest: expected 3, got $got" >&2; failures=$((failures + 1)); }
 
     if [ "$failures" -ne 0 ]; then
-        echo "check-lockfiles: selftest $((3 - failures))/3 (expected verdicts: 0, 1, 3)" >&2
+        echo "check-lockfiles: selftest $((5 - failures))/5 (expected verdicts: 0, 1, 0, 1, 3)" >&2
         return 1
     fi
-    echo "check-lockfiles: selftest 3/3 (resolves, drift refused, undecidable is a gap)"
+    echo "check-lockfiles: selftest 5/5 (resolves, drift refused, workspace drift refused, undecidable is a gap)"
     return 0
 }
 

@@ -3524,3 +3524,27 @@ The bridge refusal test writes a synthetic ELF naming `au_scalar_abi_v9` where
 the loader would look, then asserts the error names both versions and that the
 fake front-end never ran. The checkout's release bridge still predates the
 marker, so it is the unversioned case here; `doctor` reports it as such.
+
+### U25 — the two standalone locks are checked too (2026-12-05)
+
+`scripts/check-lockfiles` guarded `umbrella` and `fuzz` only, so the two
+standalone workspaces own locks no lane checked. Both were already building
+`--locked` from their own manifest: `safestos/adapter-rt` (`cargo test
+--manifest-path safestos/adapter-rt`) and `safestos/pkg`, whose seven members
+resolve from one workspace lock. A bump inside a member of `safestos/pkg` that
+regenerated only that member — or that workspace's own lock — would therefore
+have left every other lane green and failed the avm-pkg job instead.
+
+The checker now resolves all four, and its selftest covers the shape the new
+entries have: a workspace whose *member* version bumps without regenerating the
+workspace lock (`5/5`: resolves, path-dep drift refused, workspace-member drift
+refused, undecidable is a gap). Measured on this bare host: `umbrella`, `fuzz`
+and `adapter-rt` `[pass]`; `safestos/pkg` is a `[gap]` — the offline index
+lacks `blake3 1.8.9`, the version its lock pins — so the gate reports the gap
+and exits 0, which is exactly the "a bare host may have no registry" branch the
+checker was built for, not a missing check.
+
+The gate's check text moved from "the umbrella and fuzz lockfiles" to "the four
+downstream lockfiles" and the plan's census table row was updated with it;
+`scripts/check-census` re-measured **351 statements, 206 distinct, 144 table rows
+(144 matched), 152 covered** afterwards.
