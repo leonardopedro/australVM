@@ -297,6 +297,22 @@ pub extern "C" fn au_scalar_abi_version() -> u32 {
     SCALAR_ABI_VERSION
 }
 
+/// A version marker whose *name* carries the version, so `umbrella doctor` can
+/// read an on-disk bridge or adapter runtime without mapping or calling it: it
+/// scans the file's symbol tables for `au_scalar_abi_v<n>` and refuses one that
+/// names a different version than this binary writes. Bumping the encoding
+/// means renaming the marker; the assertion below keeps the two from drifting
+/// apart silently.
+#[no_mangle]
+pub extern "C" fn au_scalar_abi_v1() -> u32 {
+    SCALAR_ABI_VERSION
+}
+
+const _: () = assert!(
+    SCALAR_ABI_VERSION == 1,
+    "rename the on-disk marker au_scalar_abi_v1 when the scalar ABI version changes"
+);
+
 /// Encode a logical value as its transport word.
 ///
 /// `payload` is the value's bits: the integer for `Bool` (0/1), `I32`/`I64`

@@ -15,19 +15,38 @@
 //! status; the adapter runtime is reported but is only needed for
 //! `--build-wrappers`, so its absence is a warning, not a failure.
 //!
+//! Two helpers the plan names are reported the same way — `cps_worker`
+//! (`plan_lfi.md` L7's exec child) and `cps2cell` (`PLAN_avm_pkg.md`'s CPS
+//! converter) — but only by presence: `doctor` never spawns either, because
+//! the worker runs target code and `cps2cell` builds a cell.
+//!
 //! Version identity compares two *crates*, not a file: the scalar ABI this
 //! binary writes into descriptors must equal the one the adapter runtime it
 //! links encodes with (`avm_adapter_rt::adapters::SCALAR_ABI_VERSION`, through
 //! the bridge's re-export), so a binary linked against a different runtime
 //! says so instead of writing wrappers the encoder cannot decode. The buffer
-//! transport has no runtime counterpart — its version is this binary's — and
-//! a check against *on-disk* artifacts (a stale `.so`) would need a versioned
-//! symbol to read, which none of them carries; that seam stays a U25 gap
-//! rather than being faked here.
+//! transport has no runtime counterpart — its version is this binary's.
+//!
+//! Comparing crates cannot see the file a run will actually load, so the
+//! `abi-on-disk` check reads the version marker's *name* out of the on-disk
+//! bridge and adapter runtime (`au_scalar_abi_v<n>`, see
+//! `avm_adapter_rt::adapters`) without mapping either: an artifact built from
+//! another version names it, and one built before the marker existed is
+//! reported as needing a rebuild rather than read as agreeing.
+//!
+//! An on-disk artifact can also be *stale*: `safestos/cranelift/target/release`
+//! can hold a `.so` older than the sources beside it, and the run then executes
+//! a build the tree no longer describes. `bridge-freshness` and
+//! `adapter-freshness` compare the artifact's mtime with the newest file of the
+//! crate that should have produced it. In an installed prefix those sources do
+//! not exist, and the check says freshness is not comparable instead of
+//! claiming it.
 
 use std::path::{Path, PathBuf};
 
+use crate::elf;
 use crate::interface::{ADAPTER_ABI_VERSION, BUFFER_ABI_VERSION};
+use crate::layout::{self, Freshness};
 
 /// The scalar ABI number the *linked* adapter runtime encodes with. Reading it
 /// from the crate rather than retyping it is the point of the `abi` check.
@@ -74,14 +93,213 @@ fn is_executable(path: &Path) -> bool {
 }
 
 /// The bridge shared library the front-end links, resolved the way
-/// `frontend::compile` resolves it: beside the front-end binary, under
+/// `frontend::compile` resolves it: the prefix's `lib/` first, then under
 /// `safestos/cranelift/target/release`. That is the layout `make bridge`
-/// leaves in a checkout and `make install` produces in a prefix.
+/// leaves in a checkout and `scripts/install-umbrella` produces in a prefix.
 fn bridge_path(austral: &Path) -> PathBuf {
-    austral
-        .parent()
-        .unwrap_or_else(|| Path::new("."))
-        .join("safestos/cranelift/target/release/libaustral_cranelift_bridge.so")
+    let candidates = layout::bridge_candidates(austral);
+    candidates
+        .iter()
+        .find(|candidate| candidate.is_file())
+        .cloned()
+        .unwrap_or_else(|| candidates.last().cloned().unwrap_or_default())
+}
+
+/// A helper binary a run may spawn, reported by presence only.
+///
+/// `cps_worker` is `plan_lfi.md` L7's exec child: it runs target code.
+/// `cps2cell` is `PLAN_avm_pkg.md`'s CPS converter: it builds a cell. A
+/// diagnostic that ran either would be the thing it is meant to check before,
+/// so this stats and stops — it never spawns them (the module doc's promise).
+fn helper_check(name: &'static str, candidates: Vec<PathBuf>, hint: &'static str) -> Check {
+    match candidates.iter().find(|candidate| is_executable(candidate)) {
+        Some(path) => Check {
+            name,
+            required: false,
+            ok: true,
+            detail: path.display().to_string(),
+        },
+        None => Check {
+            name,
+            required: false,
+            ok: false,
+            detail: format!(
+                "not found ({}; only needed when this run spawns it)",
+                hint
+            ),
+        },
+    }
+}
+
+/// A helper found on the caller's `PATH`, the way the spawning stage finds
+/// one (`cps2cell`: "flag, `AVM_CPS2CELL`, or `PATH`").
+fn on_path(name: &str) -> Option<PathBuf> {
+    let paths = std::env::var_os("PATH")?;
+    std::env::split_paths(&paths)
+        .map(|dir| dir.join(name))
+        .find(|candidate| is_executable(candidate))
+}
+
+/// One on-disk artifact the `abi-on-disk` check reads, and the command that
+/// rebuilds it.
+struct AbiArtifact<'a> {
+    label: &'static str,
+    path: &'a Path,
+    rebuild: &'static str,
+}
+
+/// Compare the version each on-disk artifact names with the one this binary
+/// writes. An installed prefix has no sources to compare, but it does have
+/// these markers, so freshness is not the only on-disk question answered.
+fn on_disk_abi_check(artifacts: &[AbiArtifact<'_>]) -> Check {
+    if artifacts.is_empty() {
+        return Check {
+            name: "abi-on-disk",
+            required: false,
+            ok: true,
+            detail: "no on-disk artifact to read; on-disk ABI not comparable".to_string(),
+        };
+    }
+    let mut compared = Vec::new();
+    let mut problems = Vec::new();
+    let mut unreadable = Vec::new();
+    for artifact in artifacts {
+        // The same reader the load-time refusal uses (`elf::on_disk_abi`), so
+        // `doctor` and a run cannot classify an artifact differently.
+        match elf::scalar_abi_versions(artifact.path) {
+            Ok(versions) if versions.is_empty() => problems.push(format!(
+                "{} {} carries no versioned scalar ABI symbol ({}<n>); it predates \
+                 the marker — rebuild: {}",
+                artifact.label,
+                artifact.path.display(),
+                elf::SCALAR_ABI_SYMBOL_PREFIX,
+                artifact.rebuild
+            )),
+            Ok(versions) => {
+                let matches = versions.iter().all(|version| *version == ADAPTER_ABI_VERSION);
+                if !matches {
+                    problems.push(format!(
+                        "{} {} exports scalar ABI {} but this binary writes {ADAPTER_ABI_VERSION}; \
+                         wrappers generated here would not match it — rebuild: {}",
+                        artifact.label,
+                        artifact.path.display(),
+                        versions
+                            .iter()
+                            .map(|version| version.to_string())
+                            .collect::<Vec<_>>()
+                            .join("/"),
+                        artifact.rebuild
+                    ));
+                }
+                compared.push(format!(
+                    "{} {} exports scalar ABI {}",
+                    artifact.label,
+                    artifact.path.display(),
+                    versions
+                        .iter()
+                        .map(|version| version.to_string())
+                        .collect::<Vec<_>>()
+                        .join("/")
+                ));
+            }
+            Err(reason) => unreadable.push(format!(
+                "{} {}: {reason}",
+                artifact.label,
+                artifact.path.display()
+            )),
+        }
+    }
+    if !problems.is_empty() {
+        let mut detail = problems.join("; ");
+        if !compared.is_empty() {
+            detail.push_str(&format!("; read: {}", compared.join("; ")));
+        }
+        return Check {
+            name: "abi-on-disk",
+            required: true,
+            ok: false,
+            detail,
+        };
+    }
+    if compared.is_empty() {
+        // No artifact could be read: there is nothing to compare, which is an
+        // explained gap and never a claim that the on-disk ABI agrees.
+        return Check {
+            name: "abi-on-disk",
+            required: false,
+            ok: true,
+            detail: format!(
+                "on-disk ABI not comparable: {}",
+                unreadable.join("; ")
+            ),
+        };
+    }
+    let mut detail = compared.join("; ");
+    if !unreadable.is_empty() {
+        detail.push_str(&format!("; not comparable: {}", unreadable.join("; ")));
+    }
+    Check {
+        name: "abi-on-disk",
+        required: true,
+        ok: true,
+        detail,
+    }
+}
+
+/// A staleness check: an on-disk artifact that is older than the sources it
+/// should have been built from is the silent failure this diagnosis exists for
+/// — the build looks present and runs code that predates the tree. An
+/// installed prefix has no sources to compare, which is reported instead of
+/// being read as fresh.
+fn freshness_check(
+    name: &'static str,
+    artifact: &Path,
+    sources: Option<Vec<PathBuf>>,
+    rebuild: &str,
+) -> Check {
+    match sources {
+        None => Check {
+            name,
+            required: false,
+            ok: true,
+            detail: format!(
+                "{} has no checkout sources beside it (installed prefix); freshness not comparable",
+                artifact.display()
+            ),
+        },
+        Some(sources) => match layout::freshness(artifact, &sources) {
+            Freshness::NoSources => Check {
+                name,
+                required: false,
+                ok: true,
+                detail: format!(
+                    "no source files to compare with {}; freshness not comparable",
+                    artifact.display()
+                ),
+            },
+            Freshness::Fresh => Check {
+                name,
+                required: true,
+                ok: true,
+                detail: format!(
+                    "{} is at least as new as its sources",
+                    artifact.display()
+                ),
+            },
+            Freshness::Stale { source, modified } => Check {
+                name,
+                required: true,
+                ok: false,
+                detail: format!(
+                    "{} predates {} ({}); the on-disk artifact is older than the tree it 
+                     should have been built from — rebuild: {rebuild}",
+                    artifact.display(),
+                    source.display(),
+                    layout::display_time(modified)
+                ),
+            },
+        },
+    }
 }
 
 /// Diagnose a layout. `adapter_rt` is `adapters::adapter_rt_rlib()`'s result:
@@ -125,8 +343,16 @@ pub fn diagnose(austral: &Path, adapter_rt: Result<PathBuf, String>) -> Report {
             )
         },
     });
+    if bridge_present {
+        checks.push(freshness_check(
+            "bridge-freshness",
+            &bridge,
+            layout::bridge_sources(&bridge),
+            "make bridge",
+        ));
+    }
 
-    checks.push(match adapter_rt {
+    checks.push(match &adapter_rt {
         Ok(path) => Check {
             name: "adapter-runtime",
             required: false,
@@ -140,6 +366,52 @@ pub fn diagnose(austral: &Path, adapter_rt: Result<PathBuf, String>) -> Report {
             detail: format!("{reason} (only needed for --build-wrappers)"),
         },
     });
+    if let Ok(path) = &adapter_rt {
+        checks.push(freshness_check(
+            "adapter-freshness",
+            path,
+            layout::adapter_rt_sources(path),
+            "cargo build --manifest-path safestos/adapter-rt/Cargo.toml",
+        ));
+    }
+
+    // U25/U26: the two helpers a run may spawn, resolved in the order the
+    // spawning stages resolve them, and reported without being run. The release
+    // directory is the bridge's own (`layout::bridge_candidates`), which is
+    // where `make bridge` puts both helpers.
+    let release = layout::bridge_candidates(austral)
+        .last()
+        .and_then(|bridge| bridge.parent().map(Path::to_path_buf));
+    let mut worker = Vec::new();
+    if let Some(bin) = austral.parent() {
+        worker.push(bin.join("cps_worker"));
+    }
+    if let Some(dir) = &release {
+        worker.push(dir.join("cps_worker"));
+    }
+    if let Some(path) = on_path("cps_worker") {
+        worker.push(path);
+    }
+    checks.push(helper_check(
+        "cps-worker",
+        worker,
+        "build it beside the front-end or in safestos/cranelift/target/release",
+    ));
+    let mut cps2cell = Vec::new();
+    if let Some(path) = std::env::var_os("AVM_CPS2CELL") {
+        cps2cell.push(PathBuf::from(path));
+    }
+    if let Some(path) = on_path("cps2cell") {
+        cps2cell.push(path);
+    }
+    if let Some(dir) = &release {
+        cps2cell.push(dir.join("cps2cell"));
+    }
+    checks.push(helper_check(
+        "cps2cell",
+        cps2cell,
+        "set AVM_CPS2CELL or run make bridge",
+    ));
 
     let abi_agrees = ADAPTER_ABI_VERSION == RUNTIME_SCALAR_ABI_VERSION;
     checks.push(Check {
@@ -161,6 +433,23 @@ pub fn diagnose(austral: &Path, adapter_rt: Result<PathBuf, String>) -> Report {
             )
         },
     });
+
+    let mut artifacts = vec![AbiArtifact {
+        label: "bridge",
+        path: &bridge,
+        rebuild: "make bridge",
+    }];
+    if let Ok(path) = &adapter_rt {
+        artifacts.push(AbiArtifact {
+            label: "adapter runtime",
+            path,
+            rebuild: "cargo build --manifest-path safestos/adapter-rt/Cargo.toml",
+        });
+    }
+    // A missing piece has already been reported above; there is no file whose
+    // markers could disagree.
+    artifacts.retain(|artifact| artifact.path.is_file());
+    checks.push(on_disk_abi_check(&artifacts));
 
     Report { checks }
 }
@@ -220,11 +509,157 @@ mod tests {
         let report = diagnose(&scratch.austral(), Ok(rlib.clone()));
         assert!(report.ok(), "{report:?}");
         let names: Vec<_> = report.checks.iter().map(|c| c.name).collect();
-        assert_eq!(names, vec!["front-end", "bridge", "adapter-runtime", "abi"]);
+        assert_eq!(
+            names,
+            vec![
+                "front-end",
+                "bridge",
+                "bridge-freshness",
+                "adapter-runtime",
+                "adapter-freshness",
+                "cps-worker",
+                "cps2cell",
+                "abi",
+                "abi-on-disk"
+            ]
+        );
+        // The scratch bridge is not an image the symbol tables can be read
+        // from, so the on-disk comparison is an explained gap here.
+        let on_disk = report
+            .checks
+            .iter()
+            .find(|c| c.name == "abi-on-disk")
+            .unwrap();
+        assert!(on_disk.ok && !on_disk.required, "{on_disk:?}");
+        assert!(on_disk.detail.contains("not comparable"), "{}", on_disk.detail);
         assert!(report
             .checks
             .iter()
             .any(|c| c.name == "adapter-runtime" && c.detail.contains("libavm_adapter_rt.rlib")));
+        // Neither helper is in the scratch layout, so both are reported as
+        // absent without deciding the status, and neither is ever run.
+        for name in ["cps-worker", "cps2cell"] {
+            let check = report.checks.iter().find(|c| c.name == name).unwrap();
+            assert!(!check.required, "{name}: {check:?}");
+            assert!(
+                !check.detail.is_empty(),
+                "{name} must say where it looked"
+            );
+        }
+        // No checkout sources beside the scratch artifacts, so freshness is
+        // explained rather than claimed.
+        for name in ["bridge-freshness", "adapter-freshness"] {
+            let check = report.checks.iter().find(|c| c.name == name).unwrap();
+            assert!(check.ok && !check.required, "{name}: {check:?}");
+            assert!(check.detail.contains("not comparable"), "{}", check.detail);
+        }
+    }
+
+    #[test]
+    fn a_present_helper_is_reported_by_path_and_a_missing_one_by_absence() {
+        let scratch = Scratch::new();
+        let helper = scratch.dir.join("cps_worker");
+        std::fs::write(&helper, "#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&helper).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&helper, perms).unwrap();
+        }
+
+        let found = helper_check(
+            "cps-worker",
+            vec![scratch.dir.join("absent"), helper.clone()],
+            "hint",
+        );
+        assert!(found.ok && !found.required, "{found:?}");
+        assert_eq!(found.detail, helper.display().to_string());
+
+        let absent = helper_check("cps-worker", vec![scratch.dir.join("absent")], "build it");
+        assert!(!absent.ok && !absent.required, "{absent:?}");
+        assert!(absent.detail.contains("not found"), "{}", absent.detail);
+        assert!(absent.detail.contains("build it"), "{}", absent.detail);
+    }
+
+    /// The one-on-disk failure this check exists for: the bridge predates the
+    /// sources beside it, so the run would execute a build the tree no longer
+    /// describes.
+    #[test]
+    fn a_bridge_older_than_its_sources_fails_the_report() {
+        let scratch = Scratch::new();
+        let source = scratch.dir.join("safestos/cranelift/src/lib.rs");
+        std::fs::create_dir_all(source.parent().unwrap()).unwrap();
+        std::fs::write(&source, b"fn main() {}").unwrap();
+        let bridge = scratch
+            .dir
+            .join("safestos/cranelift/target/release/libaustral_cranelift_bridge.so");
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+        let file = std::fs::File::options().write(true).open(&bridge).unwrap();
+        file.set_times(std::fs::FileTimes::new().set_modified(old))
+            .unwrap();
+        drop(file);
+
+        let report = diagnose(&scratch.austral(), Ok(scratch.dir.join("libavm_adapter_rt.rlib")));
+        assert!(!report.ok(), "a stale bridge must decide the status");
+        let check = report
+            .checks
+            .iter()
+            .find(|c| c.name == "bridge-freshness")
+            .unwrap();
+        assert!(check.required && !check.ok, "{check:?}");
+        assert!(check.detail.contains("safestos/cranelift/src/lib.rs"), "{}", check.detail);
+        assert!(check.detail.contains("make bridge"), "{}", check.detail);
+    }
+
+    #[test]
+    fn a_bridge_newer_than_its_sources_is_fresh() {
+        let scratch = Scratch::new();
+        let source = scratch.dir.join("safestos/cranelift/src/lib.rs");
+        std::fs::create_dir_all(source.parent().unwrap()).unwrap();
+        std::fs::write(&source, b"fn main() {}").unwrap();
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+        let file = std::fs::File::options().write(true).open(&source).unwrap();
+        file.set_times(std::fs::FileTimes::new().set_modified(old))
+            .unwrap();
+        drop(file);
+
+        let report = diagnose(&scratch.austral(), Ok(scratch.dir.join("libavm_adapter_rt.rlib")));
+        assert!(report.ok(), "{report:?}");
+        let check = report
+            .checks
+            .iter()
+            .find(|c| c.name == "bridge-freshness")
+            .unwrap();
+        assert!(check.ok && check.required, "{check:?}");
+        assert!(check.detail.contains("at least as new"), "{}", check.detail);
+    }
+
+    #[test]
+    fn an_adapter_runtime_older_than_its_sources_is_stale() {
+        let scratch = Scratch::new();
+        let rlib = scratch.dir.join("libavm_adapter_rt.rlib");
+        let source = scratch.dir.join("safestos/adapter-rt/src/lib.rs");
+        std::fs::create_dir_all(source.parent().unwrap()).unwrap();
+        std::fs::write(&source, b"pub fn a() {}").unwrap();
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+        let file = std::fs::File::options().write(true).open(&rlib).unwrap();
+        file.set_times(std::fs::FileTimes::new().set_modified(old))
+            .unwrap();
+        drop(file);
+
+        let report = diagnose(&scratch.austral(), Ok(rlib));
+        let check = report
+            .checks
+            .iter()
+            .find(|c| c.name == "adapter-freshness")
+            .unwrap();
+        assert!(!check.ok && check.required, "{check:?}");
+        assert!(
+            check.detail.contains("safestos/adapter-rt/src/lib.rs"),
+            "{}",
+            check.detail
+        );
     }
 
     #[test]
@@ -251,6 +686,103 @@ mod tests {
         assert!(!report.ok());
         let check = report.checks.iter().find(|c| c.name == "bridge").unwrap();
         assert!(!check.ok);
+        assert!(check.detail.contains("make bridge"), "{}", check.detail);
+    }
+
+    fn write_artifact(path: &Path, bytes: &[u8]) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    /// The check the marker exists for: an on-disk artifact that names another
+    /// scalar ABI is refused before anything maps it.
+    #[test]
+    fn an_on_disk_artifact_naming_another_abi_fails_the_report() {
+        let scratch = Scratch::new();
+        let bridge = scratch
+            .dir
+            .join("safestos/cranelift/target/release/libaustral_cranelift_bridge.so");
+        write_artifact(
+            &bridge,
+            &crate::elf::fixture::elf_with_symbols(&["au_scalar_abi_v9"]),
+        );
+        let rlib = scratch.dir.join("libavm_adapter_rt.rlib");
+        write_artifact(
+            &rlib,
+            &crate::elf::fixture::ar_with(&crate::elf::fixture::elf_with_symbols(&[
+                "au_scalar_abi_v1",
+            ])),
+        );
+
+        let report = diagnose(&scratch.austral(), Ok(rlib));
+        assert!(!report.ok(), "a disagreeing on-disk ABI must decide the status");
+        let check = report
+            .checks
+            .iter()
+            .find(|c| c.name == "abi-on-disk")
+            .unwrap();
+        assert!(check.required && !check.ok, "{check:?}");
+        assert!(check.detail.contains("exports scalar ABI 9"), "{}", check.detail);
+        assert!(
+            check.detail.contains(&format!("this binary writes {ADAPTER_ABI_VERSION}")),
+            "{}",
+            check.detail
+        );
+        assert!(check.detail.contains("adapter runtime"), "{}", check.detail);
+        assert!(check.detail.contains("exports scalar ABI 1"), "{}", check.detail);
+    }
+
+    #[test]
+    fn agreeing_on_disk_markers_are_reported_as_read() {
+        let scratch = Scratch::new();
+        let bridge = scratch
+            .dir
+            .join("safestos/cranelift/target/release/libaustral_cranelift_bridge.so");
+        write_artifact(
+            &bridge,
+            &crate::elf::fixture::elf_with_symbols(&["au_scalar_abi_v1", "cranelift_init"]),
+        );
+        let rlib = scratch.dir.join("libavm_adapter_rt.rlib");
+        write_artifact(
+            &rlib,
+            &crate::elf::fixture::ar_with(&crate::elf::fixture::elf_with_symbols(&[
+                "au_scalar_abi_v1",
+            ])),
+        );
+        let report = diagnose(&scratch.austral(), Ok(rlib));
+        assert!(report.ok(), "{report:?}");
+        let check = report
+            .checks
+            .iter()
+            .find(|c| c.name == "abi-on-disk")
+            .unwrap();
+        assert!(check.ok && check.required, "{check:?}");
+        assert!(check.detail.contains("bridge"), "{}", check.detail);
+        assert!(check.detail.contains("adapter runtime"), "{}", check.detail);
+    }
+
+    /// An artifact that predates the marker cannot be read as agreeing: it is a
+    /// required failure naming the rebuild, not a silent pass.
+    #[test]
+    fn an_on_disk_artifact_without_the_marker_is_reported_for_rebuild() {
+        let scratch = Scratch::new();
+        let bridge = scratch
+            .dir
+            .join("safestos/cranelift/target/release/libaustral_cranelift_bridge.so");
+        write_artifact(
+            &bridge,
+            &crate::elf::fixture::elf_with_symbols(&["cranelift_init"]),
+        );
+        let report = diagnose(&scratch.austral(), Ok(scratch.dir.join("libavm_adapter_rt.rlib")));
+        assert!(!report.ok(), "an unmarked bridge must decide the status");
+        let check = report
+            .checks
+            .iter()
+            .find(|c| c.name == "abi-on-disk")
+            .unwrap();
+        assert!(check.required && !check.ok, "{check:?}");
+        assert!(check.detail.contains("carries no versioned scalar ABI symbol"));
+        assert!(check.detail.contains("au_scalar_abi_v<n>"), "{}", check.detail);
         assert!(check.detail.contains("make bridge"), "{}", check.detail);
     }
 

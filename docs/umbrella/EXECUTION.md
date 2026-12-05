@@ -3290,13 +3290,14 @@ The weekly lane runs that file as its own step ("umbrella doctor (end to
 end)") after the pinned sanitizer cases, with the default features, because
 no harness case covers a command that spawns the binary; the lane's trigger
 list now includes `umbrella/src/doctor.rs` and `umbrella/tests/doctor.rs`, so an
-edit to either re-runs it. The lib count is now **169** under both the default and
+edit to either re-runs it. The lib count was **170** at that change under both the default and
 `--no-default-features` (`cargo test --no-default-features --lib -- --list` →
-`169 tests, 0 benchmarks`), so the nightly lane's `ASAN_UMBRELLA_LIB` pin moved
-from 162 to 169 (162 → 168 with `doctor`, 169 with the ABI comparison), and the
-case was re-measured through the harness: `python3 scripts/test-umbrella --case
-ASAN_UMBRELLA_LIB --strict --json` → **1 pass, 0 fail, 0 gap, exit 0**
-(`asan: 169 passed`, 66 s).
+`170 tests, 0 benchmarks`; it is **185** since the 2026-12-05 U25 patch below),
+so the nightly lane's `ASAN_UMBRELLA_LIB` pin moved
+from 162 to 170 (162 → 168 with `doctor`, 169 with the ABI comparison, 170 with
+the strict build-override policy), and the case was re-measured through the
+harness after each change: `python3 scripts/test-umbrella --case
+ASAN_UMBRELLA_LIB --strict --json` → **1 pass, 0 fail, 0 gap, exit 0**.
 
 **ABI version detection (2026-12-04).** The scalar ABI number this binary writes
 into every descriptor must be the number the adapter runtime it links encodes
@@ -3318,4 +3319,390 @@ versioned symbol to read, and reading one would need an ELF/archive parser that
 none of them has yet. The buffer transport has no runtime counterpart to
 compare against. A stale on-disk artifact therefore stays a U25 gap; relocatable
 packaging (the rest of item 2) and item 3's tampering/prefix tests are still
-pending.
+pending. (The on-disk half was closed on 2026-12-05 by the
+`au_scalar_abi_v1` marker and the `abi-on-disk` check below; the crate
+comparison is unchanged and still decides the `abi` line.)
+
+## U25 — strict build-override policy (PKG07, 2026-12-04)
+
+`build_environment` recorded `RUSTFLAGS`, `CARGO_ENCODED_RUSTFLAGS`,
+`CARGO_BUILD_TARGET` and `CARGO_BUILD_RUSTFLAGS` into the cache key and printed
+them, and `cargo_config_files` printed every `.cargo/config{,.toml}` above the
+crate directory, but a run proceeded with either in effect. That is enough to
+*separate* two builds in the cache; it is not enough for a run that must
+reproduce a named toolchain, which is what PKG07 asks for. The variables are
+not inert: `RUSTFLAGS`/`RUSTC` are on `process::isolate_env`'s allowlist, so they
+reach `rustc`, and a cargo config changes the build from disk without appearing
+in the environment at all.
+
+`umbrella --deny-build-overrides` (with the app): `cargo::deny_build_overrides` is
+called with the same recorded pairs and config list the run already reports,
+*inside* the `build_allowed` branch and **before** `cargo metadata`, the build or
+the front-end. It refuses the first recorded pair (sorted, so the message is
+deterministic) naming variable and value, or the first config naming its path,
+and exits 1; a clean environment with no config prints `build policy: strict
+(no environment override, no cargo config in effect)` and continues. Without the
+flag nothing changes — the values stay recorded and part of the key, which is
+the intended non-strict behavior. Compiler wrappers are refused with or without
+the flag, as before, because they replace the compiler itself.
+
+The CLI unit tests pin the flag (takes no value, duplicate refused, off by
+default), the fuzzer's `BOOLEAN` list includes it, and the policy function has
+its own test over three variables, a config path and the clean case. The
+end-to-end property is `umbrella/tests/cli.rs`'s
+`strict_build_policy_refuses_an_override_before_cargo_is_spawned`: with a fake
+`cargo` on PATH that would leave a marker, `RUSTFLAGS=-Cdebuginfo=1` plus the
+flag exits 1, the stderr names `RUSTFLAGS=-Cdebuginfo=1`, and the marker stays
+absent.
+
+Measured 2026-12-04: `cargo test --locked --offline --lib -- cargo:: cli::` →
+**41 passed** (the new policy test included); `cargo test --locked --offline
+--test cli` → **10 passed** (9 before); full `--lib` → **170 passed**;
+`python3 scripts/test-umbrella --case ASAN_UMBRELLA_LIB --strict --json` →
+**1 pass, exit 0** (`asan: 170 passed in 2.43s`). `scripts/test-umbrella`'s
+`SUITE_UMBRELLA_CLI` pin moved 9 → 10 and `ASAN_UMBRELLA_LIB` 169 → 170.
+
+Limit: this covers only the crate build umbrella performs itself. It does not
+refuse a `RUSTFLAGS`/config override in the `rustc` invocation for generated
+adapters (a different argv, already environment-isolated the same way), and it
+is opt-in, so a run without the flag still records rather than refuses. The
+remaining PKG07 policy — binding the artifact's sha256/`DT_NEEDED` identity — is
+still U25 work.
+
+## U25 — provider identity, stale on-disk artifacts, and a relocatable prefix (2026-12-05)
+
+**Provider identity (item 1).** A selected artifact used to be a path plus the
+ELF/arch check, so nothing named the bytes a run would map or the native
+libraries those bytes pull in. `umbrella/src/elf.rs` reads both without clever
+trust in the loader: the SHA-256 of the file, and the `DT_NEEDED` names from the
+program headers' `PT_DYNAMIC` section (no section table, no mapping — mapping
+runs the library's initializer). `cargo_build` identifies the artifact after
+`validate_host_shared_library` and before anything maps it; the summary is
+printed (`sha256 …, DT_NEEDED: libc.so.6, …`) and carried in the `artifact`
+JSON event as `provider{path,sha256,needed}`.
+
+The binding is enforced at the cache boundary: `provider_build_cached` reads the
+identity from the copy a cache hit will map, and after `store_provider` re-reads
+the stored copy and refuses (invalidating the entry) when its identity differs
+from the built bytes. A build that is not authorized identifies its prebuilt
+provider the same way. Unit tests synthesize an ELF64 (string table plus
+`DT_NEEDED`), assert the parsed names, the digest and the refusals for
+non-ELF/truncated images.
+
+Identity alone still left the window between the digest read and `dlopen`
+open, so `elf::stage_pinned` copies the identified bytes into a directory this
+process owns under `<sha256>.so`, read-only, published by atomic rename; an
+existing name is re-read and a name that does not hold its bytes is a refusal.
+`main` maps that path and the adapter crate links it, so the loader opens our
+copy rather than the build or cache path a second writer could replace. Bytes
+that change between identification and staging are refused by digest. With a
+cache root the copy lives under `<cache>/providers/` (stable across runs);
+without one it lives in a private staging directory retained for the process.
+
+Limit: the dependency list is recorded, not resolved against a pinned loader
+search path; a writer able to write the pinned directory could still rename
+over the target. Holding the mapping by fd closes that — landed later the same
+day, see the fd-held mapping section at the end of this file.
+
+**Stale on-disk artifacts (item 2).** `doctor` used to only stat the bridge and
+adapter runtime, so a checkout holding an artifact older than its sources read
+as healthy. It now resolves the bridge at `[prefix]/lib/` first, then
+`safestos/cranelift/target/release`, then beside the front-end, and reports
+`bridge-freshness` and `adapter-freshness`: the artifact's mtime against the
+newest file under `safestos/cranelift/src` (or `safestos/adapter-rt/src`) plus
+the crate's `Cargo.toml`/`Cargo.lock`. A stale artifact is a required failure
+that names the newer source and the rebuild command (`make bridge`,
+`cargo build --manifest-path safestos/adapter-rt/Cargo.toml`). In an installed
+prefix the sources do not exist, so the check says "freshness not comparable"
+instead of claiming fresh. Limit: mtime-based by design, because no on-disk
+artifact carries a versioned symbol to read yet; a rebuild of unchanged sources
+leaves an artifact whose mtime is new, which is correctly fresh.
+
+**Relocatable prefix (item 2).** `scripts/install-umbrella --prefix DIR` stages
+the four pieces (`bin/umbrella`, `bin/austral`,
+`lib/libaustral_cranelift_bridge.so`, `lib/libavm_adapter_rt.rlib`) and exits 3
+naming the first missing one. The driver's default front-end is now resolved
+from the running executable (`<prefix>/bin/austral`) before the compile-time
+`CARGO_MANIFEST_DIR/../austral` fallback (`umbrella/src/layout.rs`), the
+front-end's `LD_LIBRARY_PATH` includes the prefix's `lib/`, and `doctor` reads
+the prefix bridge. `umbrella/tests/install_prefix.rs` installs a prefix, renames
+it, and runs the moved driver's `doctor` with `AUSTRAL_BIN` and
+`UMBRELLA_ADAPTER_RT_RLIB` removed: exit 0, every check detail under the new
+location, and no mention of the old one. The installer's refusals (missing
+front-end, missing `--prefix`) are separate cases. The suite is wired into the
+harness as the required `SUITE_UMBRELLA_INSTALL_PREFIX` case (3 tests).
+
+**On-disk ABI marker (item 2).** The `abi` check compares two crates compiled
+into the binary, so the file a run will actually load could still be from
+another version. `avm_adapter-rt` now exports `au_scalar_abi_v1`: the symbol's
+name carries the version, so a reader never has to map or call the library, and a
+`const` assertion in `adapters.rs` refuses to build when `SCALAR_ABI_VERSION`
+moves without the marker being renamed. `umbrella/src/elf.rs::symbol_names`
+reads an artifact's defined symbols with no `nm` and no mapping — `.dynsym` and
+`.symtab` for an ELF image, and each object member for an `ar` archive (the
+shape of the `avm-adapter-rt` rlib). `doctor`'s `abi-on-disk` check scans the
+bridge and the adapter runtime for `au_scalar_abi_v<n>`: matching versions are
+reported as read (with the buffer ABI staying this binary's), a different one
+is a required failure naming both numbers and the rebuild, and a readable
+artifact with no marker is a required failure saying it predates the marker and
+naming `make bridge`. A file that is neither ELF nor an archive is reported as
+"on-disk ABI not comparable" — an explained gap, because the prefix test stages
+synthetic pieces — and never as agreement.
+
+**Loader tampering (item 3).** The child environment allowlist is now a named
+predicate (`process::inherited`), unit tested to refuse `LD_PRELOAD`,
+`LD_LIBRARY_PATH`, `LD_AUDIT`, `AUSTRAL_BIN`, `UMBRELLA_ADAPTER_RT_RLIB`,
+`CARGO_BUILD_TARGET` and `RUSTC_WRAPPER` while keeping `PATH`, `HOME`,
+`RUSTFLAGS` and `CARGO_HOME`. The end-to-end half is
+`umbrella/tests/cli.rs::loader_tampering_does_not_reach_a_build_child`: a fake
+`cargo` records its environment and exits 1, and a run with a missing (so
+loader-ignored) `LD_PRELOAD`, `/evil/lib` on `LD_LIBRARY_PATH` and
+`AUSTRAL_BIN` set still reaches `cargo metadata` — the recorded environment
+contains none of the three and does contain `PATH`.
+
+Measured 2026-12-05: `cargo test --locked --offline --lib` → **194 passed**
+(170 + elf 11 + layout 6 + doctor freshness 3 + three on-disk ABI tests + the
+loader predicate; the earlier patch measured 187, and the four symbol-reader
+tests plus the three `abi-on-disk` tests moved it to 194); `cargo test --locked
+--offline --test scalar_roundtrip` → **3 passed** (the live JIT run goes through
+the pinned provider); `cargo test --locked --offline --test doctor` → **4
+passed**, its complete-layout expectation naming `abi-on-disk` as an explained
+gap on the scratch layout; `cargo test --locked --offline --test cli` → **11
+passed**; `cargo test --locked --offline --test install_prefix` → **3 passed**;
+`python3 scripts/test-umbrella --case SUITE_UMBRELLA_INSTALL_PREFIX --strict
+--json` → **1 pass, exit 0**; `python3 scripts/test-umbrella --case
+ASAN_UMBRELLA_LIB --strict --json` → **1 pass, exit 0** (`asan: 194 passed`).
+`ASAN_UMBRELLA_LIB`'s pin moved 170 → 187 → 194 and `SUITE_UMBRELLA_CLI`'s 10
+→ 11.
+
+Limit: the prefix carries no LFI `cps_worker`/`cps2cell`, no `avm-manifest`
+signing, and no `../austral`-free `--cratedir` default; those remain U25/U26.
+`readelf --dyn-syms` on this checkout's pre-change release bridge finds no
+`au_scalar_abi_v1`, and the release rebuild would have recompiled the whole
+bridge for the host's `rustc` with ~3 GB free disk, so it was not run here:
+`umbrella doctor` on this tree reports the bridge as predating the marker and
+names `make bridge`. The adapter-runtime rlib built from the changed source
+does contain the marker.
+
+### U25 — load-time ABI handshake (2026-12-05)
+
+`doctor` named a bad artifact; it did not stop a run from using one. The
+handshake now does, and it shares the reader so the two cannot disagree:
+`elf::scalar_abi_versions` is the one symbol-table reader, `elf::on_disk_abi`
+classifies a file (`Agrees` / `Unversioned` / `Mismatch(versions)` /
+`NotComparable`), and `elf::require_scalar_abi` turns a provable mismatch into a
+refusal before the artifact is linked or spawned.
+
+Two call sites, each immediately before the artifact would be used:
+
+- `adapters::build_at` checks the resolved `avm-adapter-rt` rlib **before**
+  `rustc` is spawned, so wrappers are never compiled (and the resulting crate
+  never mapped) against an encoder of another version;
+- `frontend::compile` checks the first existing entry of
+  `layout::bridge_candidates` — the bridge the loader will actually find —
+  **before** the `austral` child is spawned, because loading the bridge runs its
+  initializer.
+
+The refusal names the piece, its path, the version it exports, the version this
+binary writes, and the rebuild (`cargo build -p avm-adapter-rt (or make bridge)`
+for the rlib, `make bridge` for the bridge). An artifact that predates the
+marker is *unversioned*, not mismatched: load cannot prove a disagreement from
+silence, so it proceeds and `doctor`'s required `abi-on-disk` check is what
+fails it (with freshness beside it). A file that is neither ELF nor an archive
+is `not comparable` for the same reason.
+
+Measured 2026-12-05: `cargo test --locked --offline --lib` → **202 passed**
+(194 + four `on_disk_abi` verdict tests + three adapter-runtime handshake tests
++ one front-end refusal test); `cargo test --locked --offline --test doctor` →
+**4 passed**; `cargo test --locked --offline --test scalar_roundtrip` → **3
+passed** (the live JIT run still builds its adapters against this checkout's
+pre-marker rlib, which is exactly the unversioned case); `cargo test --locked
+--offline --test install_prefix` → **3 passed**; `python3
+scripts/test-umbrella --case ASAN_UMBRELLA_LIB --strict --json` → **1 pass,
+exit 0** (`asan: 202 passed`). `ASAN_UMBRELLA_LIB`'s pin moved 194 → 202.
+The bridge refusal test writes a synthetic ELF naming `au_scalar_abi_v9` where
+the loader would look, then asserts the error names both versions and that the
+fake front-end never ran. The checkout's release bridge still predates the
+marker, so it is the unversioned case here; `doctor` reports it as such.
+
+### U25 — the two standalone locks are checked too (2026-12-05)
+
+`scripts/check-lockfiles` guarded `umbrella` and `fuzz` only, so the two
+standalone workspaces own locks no lane checked. Both were already building
+`--locked` from their own manifest: `safestos/adapter-rt` (`cargo test
+--manifest-path safestos/adapter-rt`) and `safestos/pkg`, whose seven members
+resolve from one workspace lock. A bump inside a member of `safestos/pkg` that
+regenerated only that member — or that workspace's own lock — would therefore
+have left every other lane green and failed the avm-pkg job instead.
+
+The checker now resolves all four, and its selftest covers the shape the new
+entries have: a workspace whose *member* version bumps without regenerating the
+workspace lock (`5/5`: resolves, path-dep drift refused, workspace-member drift
+refused, undecidable is a gap). Measured on this bare host: `umbrella`, `fuzz`
+and `adapter-rt` `[pass]`; `safestos/pkg` is a `[gap]` — the offline index
+lacks `blake3 1.8.9`, the version its lock pins — so the gate reports the gap
+and exits 0, which is exactly the "a bare host may have no registry" branch the
+checker was built for, not a missing check.
+
+The gate's check text moved from "the umbrella and fuzz lockfiles" to "the four
+downstream lockfiles" and the plan's census table row was updated with it;
+`scripts/check-census` re-measured **351 statements, 206 distinct, 144 table rows
+(144 matched), 152 covered** afterwards.
+
+### U25 — the D24 claim-identity payload (2026-12-05)
+
+`U25` item 2 asks umbrella's signed bundle manifests to align with
+`safestos/pkg/avm-manifest` and `PLAN_distributed_security.md` `D24`, and §2.7
+fixes the direction: there is **one** Ed25519 layer in `australVM`, so umbrella
+must not grow a second signed format. Umbrella had no signed manifest at all —
+only `--emit-trust-record`, a `trusted`-block fragment.
+
+`umbrella --emit-bundle-manifest FILE` now writes the canonical claim document
+`D24` item 1 describes, built only from facts the run measured:
+
+- `module`, `profile`, `schema`, `sources` (`{path, sha256}` per compiled file);
+- `cps` (`sha256`, `bytes`), `provider` (`sha256`, sorted `needed`, `scalar_abi`);
+- `adapters.descriptor_sha256`, sorted `features` and `grants`, and the typed
+  `exports` (`name`, `params`, `returns`).
+
+Canonicality is enforced, not hoped for: every object is rebuilt from a
+`BTreeMap` and every set is sorted in `trust::bundle_manifest`, so the same facts
+give byte-identical output and the `sha256` the run prints is a stable bundle
+identity. That matters here because Cedar enables
+`serde_json/preserve_order`, which makes a plain `serde_json::Map`
+insertion-ordered — two runs assembling the same facts in another order would
+otherwise pin different identities.
+
+The document states what it is not. `signing: {format: "avm-manifest", signed:
+false}` names the single signature layer and does not claim a signature, and
+`unbound` lists the `D24` fields this run cannot measure —
+`approved_statements`, `object_capture_sha256`, `policy_epoch`,
+`proof_artifacts`, `theory` — because `D24` requires an absent claim to be named
+rather than implied by silence.
+
+The flag's prerequisite is checked before anything runs: without `--project`
+`--emit-bundle-manifest` is a usage error (exit 2) — the claim binds the
+project's schema, profile and grants, so a run that has no document cannot
+describe what it would claim, and a build it could not use must not start.
+
+Measured 2026-12-05: `cargo test --locked --offline --lib` → **205 passed** (202
++ the canonical-bytes test, the unbound-field test and the CLI parser test);
+`cargo test --locked --offline --lib -- trust:: cli::` → **33 passed**;
+`cargo test --locked --offline --test cli` → **12 passed** (11 + the
+bundle-without-project refusal, whose fake `cargo` never runs);
+`cargo build --locked --offline --bin umbrella` → exit 0;
+`python3 scripts/test-umbrella --case ASAN_UMBRELLA_LIB --strict --json` → **1
+pass, exit 0** (`asan: 205 passed`), and `--case SUITE_UMBRELLA_CLI` → **1 pass,
+12 passed**. The ASan pin moved 202 → 205, the CLI pin 11 → 12.
+
+**Limit, stated plainly:** this is the payload, not the signature. Umbrella does
+not sign it, does not pack it into an `.avm` cell (`avm-cli pack` / `cps2cell`),
+and does not implement `D24` step 3's deployment gate (required evidence class,
+freshness, `--allow-signer`). Those remain `D24` / `PLAN_avm_pkg.md` work, and
+`safestos/pkg` could not even resolve offline on this host (its lock pins
+`blake3 1.8.9`, which the local registry index lacks), so a signing integration
+could not have been verified here.
+
+### U25 — doctor reports the two helpers without running them (2026-12-05)
+
+`U25` item 2 names `cps_worker` (`plan_lfi.md` L7's exec child) and
+`cps2cell` (`PLAN_avm_pkg.md`'s CPS converter) as an *optional* report,
+"without running target code". `doctor` reported the front-end, bridge and
+adapter runtime only.
+
+It now reports both, resolved in the order the spawning stages resolve them:
+`cps_worker` beside the front-end, then in the bridge's release directory, then
+on `PATH`; `cps2cell` through `AVM_CPS2CELL`, then `PATH`, then the release
+directory. Both are **presence only** — `helper_check` stats and stops — because
+running either would contradict the report's own promise: the worker executes
+target code and `cps2cell` builds a cell. Both are non-required, so a missing
+one is a warning (`missing`) and does not decide the exit status.
+
+Measured 2026-12-05: `cargo test --locked --offline --lib` → **206 passed**
+(205 + the present/missing-helper test); `--lib -- doctor::` → **12 passed**;
+`cargo test --locked --offline --test doctor` → **4 passed**, its
+complete-layout expectation now naming `cps-worker` and `cps2cell` as
+reported-but-absent; `ASAN_UMBRELLA_LIB` → **1 pass, exit 0**
+(`asan: 206 passed`). The ASan pin moved 205 → 206.
+
+**Limit:** presence, not identity. It cannot tell whether a found `cps_worker`
+is the one this tree built, still less whether a found `cps2cell` matches the
+bridge beside it; neither carries a version marker this check reads.
+
+### U25 — the pinned provider is mapped through a held descriptor (2026-12-05)
+
+Immutable staging narrowed the replace window but did not close it: the loader
+still opened `<sha256>.so` by name after the digest was read, so a writer with
+access to the pinned directory could rename over it in between.
+
+`elf::PinnedImage` now opens the copy once and reads the digest through *that*
+descriptor (`open` takes the optional pinned `Identity` and refuses a
+disagreement). `stage_pinned` publishes the copy and then re-opens it, so the
+identified bytes are the descriptor's, not the bytes the call just wrote.
+`policy::dlopen_held` maps that descriptor, `main` threads the image through
+admission, and `ProviderSet::load_pinned` keeps the descriptors alive for the
+life of the set.
+
+Two details came out of measurement rather than design:
+
+- The name given to `dlopen` is a symlink in a private `0700` directory pointing
+  at `/proc/self/fd/<n>`, **not** that path directly. The loader caches an image
+  under the requested name for the life of the process and never forgets it,
+  while descriptor numbers are reused after a pin is dropped — two mappings both
+  named `/proc/self/fd/3` made the second library resolve the first one's
+  symbols. The existing preload test caught it by reading the wrong value.
+- The descriptors are held by `ProviderSet` for the same reason: freeing the
+  number invites exactly the alias above.
+
+Measured 2026-12-05: `cargo test --locked --offline --lib` → **208 passed**
+(206 + the rename test, which replaces the pinned path with a different build
+and asserts the mapped image still returns its own value, and the
+identity-mismatch test); `--lib -- provider::` → 12 passed;
+`cargo test --locked --offline --test scalar_roundtrip` → **3 passed** (the live
+JIT run still maps and links); `--test linking` → 1 passed;
+`ASAN_UMBRELLA_LIB` → **1 pass** (`asan: 208 passed`). The ASan pin moved
+206 → 208.
+
+The adapter's binding closes the same way, as far as a path can be checked:
+`PinnedImage::names_held_image` compares the path's device and inode with the
+held descriptor, and `build_adapters` requires it before the crate is built
+(the path it writes into `DT_NEEDED` must be the admitted copy) and again after
+`load_for_jit` — at that point every `DT_NEEDED` name has been resolved, so a
+path that no longer names the held image means the adapter bound something this
+run never identified, and the run is refused. A supervised run checks before
+handing the path to the worker.
+
+Measured 2026-12-05 as well: `cargo test --locked --offline --lib` → **209
+passed**, adding the held-name test (rename over the pinned path, require the
+refusal and the phase it names); `--test scalar_roundtrip` → 3 passed;
+`ASAN_UMBRELLA_LIB` → `asan: 209 passed`; the ASan pin moved 208 → 209.
+
+**Limit:** the check is detection, not prevention. A writer that restores the
+original name after the adapter has been mapped leaves the check green — the
+mapping already resolved is unaffected, but the window is not made impossible.
+The worker maps its adapter in its own process, so only the driver's hand-off
+is checked there.
+
+### U25 — the supervised worker pins the provider itself (2026-12-05)
+
+Only the provider's path crosses the process boundary, so the worker's pin
+begins where the driver's ends. `umbrella_worker` now opens the image once
+(`elf::PinnedImage::open`) and maps that descriptor through
+`ProviderSet::load_pinned`/`map_only_pinned`, rather than calling `load`/`map_only`
+again on the name it was handed; its admission line reports the descriptor
+count it holds.
+
+Two tests cover it. `provider::the_workers_admission_maps_its_own_held_descriptor`
+is the worker's sequence with a replacement injected between the open and the
+map: it requires the held value (lib total **210 passed**, measured).
+`supervised::the_supervised_worker_maps_the_provider_through_its_own_held_descriptor`
+drives the real worker with a deliberately ungranted call, so the worker exits
+and its captured stderr — where the admission line is written — is surfaced;
+the test requires `(mapped through 1 held descriptor(s))`. The
+`SUITE_UMBRELLA_SUPERVISED` pin moves 24 → 25, and `ASAN_UMBRELLA_LIB`'s moves
+209 → 210.
+
+The supervised case and the 210 ASan run were **not executed** where this was
+written (no terminal available); the last measured ASan run was 209. The other
+assertions in that case — non-zero exit for the ungranted call — follow the
+existing adapter-denial case in the same file.

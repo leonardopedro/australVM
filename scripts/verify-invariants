@@ -4701,7 +4701,7 @@ check "CI: every workflow needs: names a job in the same file ($_ci_needs refere
 check_py "CI: the umbrella schedule flag reports a missing run as missing and a red one as red" \
     python3 scripts/check-umbrella-schedule --selftest
 
-# --- U25: the umbrella and fuzz lockfiles bind their manifests --------------
+# --- U25: the four downstream lockfiles bind their manifests ----------------
 # Every umbrella suite reaches cargo through `scripts/test-umbrella`, and that
 # argv is `--locked --offline` (lines 907 and 1075). A dependency bump that
 # regenerates only the bumped workspace's lock therefore leaves the downstream
@@ -4709,7 +4709,10 @@ check_py "CI: the umbrella schedule flag reports a missing run as missing and a 
 # file" instead of compiling — what the bridge's cranelift 0.131 -> 0.138 bump
 # did on 2026-12-03. The checker runs the same locked/offline resolve the suite
 # runs (no compile) and exits 3 when it cannot decide here, because a bare host
-# without the registry must be a gap: neither a pass nor a failure.
+# without the registry must be a gap: neither a pass nor a failure. Since
+# 2026-12-05 it covers the two standalone workspaces too (`safestos/adapter-rt`
+# and `safestos/pkg`), whose own lanes build `--locked` without passing through
+# umbrella's lock.
 if command -v cargo >/dev/null 2>&1; then
     _lock_out="$(mktemp)"
     _lock_status=0
@@ -4717,16 +4720,16 @@ if command -v cargo >/dev/null 2>&1; then
     case $_lock_status in
         0)
             sed 's/^/  /' "$_lock_out" >&2
-            check "U25: the umbrella and fuzz lockfiles resolve against their manifests" true
+            check "U25: the four downstream lockfiles resolve against their manifests" true
             ;;
         3)
             sed 's/^/  /' "$_lock_out" >&2
             gap "$(sed -n 's/^\[gap\] //p' "$_lock_out" | head -n 1)"
-            check "U25: the umbrella and fuzz lockfiles resolve against their manifests" true
+            check "U25: the four downstream lockfiles resolve against their manifests" true
             ;;
         *)
             sed 's/^/  /' "$_lock_out" >&2
-            check "U25: the umbrella and fuzz lockfiles resolve against their manifests" false
+            check "U25: the four downstream lockfiles resolve against their manifests" false
             ;;
     esac
     rm -f "$_lock_out"

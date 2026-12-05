@@ -113,11 +113,22 @@ fn a_complete_layout_exits_zero_and_reports_every_check() {
         vec![
             ("front-end".to_string(), true, true),
             ("bridge".to_string(), true, true),
+            // No checkout sources beside the scratch artifacts, so freshness is
+            // an explained gap in the report, not a claim.
+            ("bridge-freshness".to_string(), true, false),
             ("adapter-runtime".to_string(), true, false),
+            ("adapter-freshness".to_string(), true, false),
+            // Neither helper is in the scratch layout, and neither is run to
+            // find out: absence is reported and does not decide the status.
+            ("cps-worker".to_string(), false, false),
+            ("cps2cell".to_string(), false, false),
             ("abi".to_string(), true, true),
+            // The scratch bridge/rlib are not ELF images or archives, so the
+            // on-disk ABI comparison is an explained gap in the report.
+            ("abi-on-disk".to_string(), true, false),
         ]
     );
-    assert_eq!(event["checks"][2]["detail"], adapter_rt.as_str());
+    assert_eq!(event["checks"][3]["detail"], adapter_rt.as_str());
 }
 
 #[test]

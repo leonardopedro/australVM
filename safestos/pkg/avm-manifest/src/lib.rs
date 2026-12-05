@@ -24,6 +24,8 @@ use std::fmt;
 
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 
+pub mod claim;
+
 /// A 32-byte BLAKE3 digest.
 pub type Digest = [u8; 32];
 

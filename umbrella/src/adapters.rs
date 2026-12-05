@@ -101,6 +101,20 @@ pub fn adapter_rt_rlib() -> Result<PathBuf, String> {
     })
 }
 
+/// U25: the rlib is what the wrappers encode with, so an on-disk version this
+/// binary cannot write is refused *before* rustc links it and long before the
+/// resulting crate is mapped. An rlib that predates the versioned marker names
+/// nothing to compare; `umbrella doctor` reports that as its own failure.
+fn require_runtime_handshake(rlib: &Path) -> Result<(), String> {
+    crate::elf::require_scalar_abi(
+        rlib,
+        "adapter runtime",
+        interface::ADAPTER_ABI_VERSION,
+        "cargo build -p avm-adapter-rt (or make bridge)",
+    )?;
+    Ok(())
+}
+
 /// Render `adapters` at `generation` and compile them into a new cdylib under
 /// `dir`. Nothing is loaded here: the caller decides when the artifact becomes
 /// visible.
@@ -132,6 +146,7 @@ pub fn build_at(
     let file = dir.join(format!("adapters_{generation}.rs"));
     std::fs::write(&file, source).map_err(|e| format!("write {}: {e}", file.display()))?;
     let rlib = adapter_rt_rlib()?;
+    require_runtime_handshake(&rlib)?;
     let deps = rlib.parent().unwrap_or(dir);
     let out = dir.join(format!("libumbrella_adapters_{generation}.so"));
     let mut command = Command::new("rustc");
@@ -520,4 +535,47 @@ pub fn bind(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rlib_holding(name: &str, symbols: &[&str]) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "umbrella-adapters-{name}-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("libavm_adapter_rt.rlib");
+        let object = crate::elf::fixture::elf_with_symbols(symbols);
+        std::fs::write(&path, crate::elf::fixture::ar_with(&object)).unwrap();
+        path
+    }
+
+    #[test]
+    fn an_runtime_naming_another_scalar_abi_is_refused_before_it_is_linked() {
+        let rlib = rlib_holding("mismatch", &["au_scalar_abi_v2"]);
+        let err = require_runtime_handshake(&rlib).unwrap_err();
+        assert!(err.contains("adapter runtime"), "{err}");
+        assert!(err.contains("exports scalar ABI 2"), "{err}");
+        assert!(err.contains("this binary writes 1"), "{err}");
+        assert!(err.contains("refusing before it is loaded"), "{err}");
+    }
+
+    #[test]
+    fn an_runtime_naming_this_scalar_abi_passes_the_handshake() {
+        let rlib = rlib_holding("agree", &["au_scalar_abi_v1"]);
+        assert_eq!(require_runtime_handshake(&rlib), Ok(()));
+    }
+
+    #[test]
+    fn a_pre_marker_runtime_passes_the_handshake_and_is_left_to_doctor() {
+        // The checkout's own staged rlib can be older than the marker. Load
+        // cannot prove a mismatch from its silence, so it proceeds; `doctor`'s
+        // `abi-on-disk` is the required check that names the rebuild.
+        let rlib = rlib_holding("unversioned", &["au_scalar_abi_version"]);
+        assert_eq!(require_runtime_handshake(&rlib), Ok(()));
+    }
 }

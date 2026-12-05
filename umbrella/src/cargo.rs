@@ -136,6 +136,35 @@ where
     Ok(recorded)
 }
 
+/// PKG07: the strict build policy. Recording a build-affecting variable keys
+/// the cache, but does not make the build reproducible against a named
+/// toolchain: `RUSTFLAGS`, `CARGO_BUILD_TARGET` and `RUSTC` reach the compiler
+/// through `process::isolate_env`'s allowlist, and a `.cargo/config{,.toml}`
+/// changes the build without appearing in the environment at all. With
+/// `--deny-build-overrides` the run refuses either one before cargo is spawned;
+/// without it the values stay recorded and reported.
+pub fn deny_build_overrides(
+    recorded: &[(String, String)],
+    configs: &[PathBuf],
+) -> Result<(), String> {
+    if let Some((name, value)) = recorded.first() {
+        return Err(format!(
+            "{name}={value} changes what rustc receives, and --deny-build-overrides \
+             refuses a build whose compiler inputs come from the environment; unset it \
+             (or drop the flag to record it instead)"
+        ));
+    }
+    if let Some(config) = configs.first() {
+        return Err(format!(
+            "{} is a cargo config that can change the build, and \
+             --deny-build-overrides refuses it; remove it (or drop the flag to record \
+             it instead)",
+            config.display()
+        ));
+    }
+    Ok(())
+}
+
 /// Cargo config files that would silently change the build: every
 /// `.cargo/config{,.toml}` from the crate directory up to the filesystem
 /// root, nearest first. Cargo merges them, so all of them are reported.
@@ -712,6 +741,35 @@ mod tests {
             let err = build_environment([(wrapper, "sccache")]).unwrap_err();
             assert!(err.contains(wrapper) && err.contains("sccache"), "{err}");
         }
+    }
+
+    #[test]
+    fn the_strict_build_policy_refuses_environment_and_cargo_config_overrides() {
+        // Nothing to refuse: no build-affecting variable, no cargo config.
+        deny_build_overrides(&[], &[]).expect("a clean build is accepted");
+
+        for (name, value) in [
+            ("RUSTFLAGS", "-Cdebuginfo=1"),
+            ("CARGO_BUILD_TARGET", "x86_64-unknown-linux-gnu"),
+            ("RUSTC", "/opt/rustc"),
+        ] {
+            let recorded = build_environment([(name, value)]).expect("no wrapper");
+            let err = deny_build_overrides(&recorded, &[]).unwrap_err();
+            assert!(
+                err.contains(&format!("{name}={value}")),
+                "{name} must be named with its value: {err}"
+            );
+            assert!(err.contains("--deny-build-overrides"), "{err}");
+        }
+
+        let config = PathBuf::from("/w/.cargo/config.toml");
+        let err = deny_build_overrides(&[], std::slice::from_ref(&config)).unwrap_err();
+        assert!(err.contains("/w/.cargo/config.toml"), "{err}");
+        assert!(err.contains("--deny-build-overrides"), "{err}");
+
+        // A wrapper is refused before the strict policy is even asked: it
+        // replaces the compiler, so recording it would name the wrong one.
+        assert!(build_environment([("RUSTC_WRAPPER", "sccache")]).is_err());
     }
 
     #[test]

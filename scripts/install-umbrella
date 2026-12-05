@@ -1,0 +1,127 @@
+#!/usr/bin/env bash
+# install-umbrella — stage a relocatable umbrella prefix (PLAN_umbrella_production U25).
+#
+# A prefix has one shape and no reference to the checkout it was built in:
+#
+#   <prefix>/bin/umbrella                       the driver
+#   <prefix>/bin/austral                        the CPS front-end
+#   <prefix>/lib/libaustral_cranelift_bridge.so the library the front-end links
+#   <prefix>/lib/libavm_adapter_rt.rlib         the adapter runtime wrappers build against
+#
+# umbrella resolves the front-end from its own executable (`<prefix>/bin/austral`)
+# and `umbrella doctor` resolves the bridge from the prefix's `lib/`, so the
+# staged tree keeps working after it is moved. Nothing is compiled here and no
+# path is recorded: the copy is the product.
+#
+# Usage:
+#   scripts/install-umbrella --prefix DIR [--umbrella BIN] [--austral BIN]
+#                            [--bridge SO] [--adapter-rt RLIB]
+#
+# Exit: 0 installed, 2 usage, 3 a required piece is missing.
+set -euo pipefail
+
+usage() {
+  sed -n '2,20p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+}
+
+root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+prefix=""
+umbrella=""
+austral=""
+bridge=""
+adapter_rt=""
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --prefix|-p)
+      [ $# -ge 2 ] || { echo "install-umbrella: $1 needs a value" >&2; exit 2; }
+      prefix=$2; shift 2 ;;
+    --umbrella)
+      [ $# -ge 2 ] || { echo "install-umbrella: $1 needs a value" >&2; exit 2; }
+      umbrella=$2; shift 2 ;;
+    --austral)
+      [ $# -ge 2 ] || { echo "install-umbrella: $1 needs a value" >&2; exit 2; }
+      austral=$2; shift 2 ;;
+    --bridge)
+      [ $# -ge 2 ] || { echo "install-umbrella: $1 needs a value" >&2; exit 2; }
+      bridge=$2; shift 2 ;;
+    --adapter-rt)
+      [ $# -ge 2 ] || { echo "install-umbrella: $1 needs a value" >&2; exit 2; }
+      adapter_rt=$2; shift 2 ;;
+    -h|--help)
+      usage; exit 0 ;;
+    --*)
+      echo "install-umbrella: unknown option $1" >&2; exit 2 ;;
+    *)
+      echo "install-umbrella: unexpected argument $1 (pass --prefix DIR)" >&2; exit 2 ;;
+  esac
+done
+
+if [ -z "$prefix" ]; then
+  echo "install-umbrella: --prefix DIR is required" >&2
+  exit 2
+fi
+
+first_file() {
+  for candidate in "$@"; do
+    if [ -f "$candidate" ]; then
+      printf '%s\n' "$candidate"
+      return 0
+    fi
+  done
+  return 1
+}
+
+if [ -z "$umbrella" ]; then
+  umbrella=$(first_file \
+    "$root/umbrella/target/release/umbrella" \
+    "$root/umbrella/target/debug/umbrella") || {
+    echo "install-umbrella: no umbrella binary under $root/umbrella/target; run: make umbrella (or pass --umbrella)" >&2
+    exit 3
+  }
+fi
+if [ -z "$austral" ]; then
+  austral=$root/austral
+fi
+if [ -z "$bridge" ]; then
+  bridge=$(first_file \
+    "$root/libaustral_cranelift_bridge.so" \
+    "$root/safestos/cranelift/target/release/libaustral_cranelift_bridge.so") || {
+    echo "install-umbrella: no bridge shared library under $root; run: make bridge (or pass --bridge)" >&2
+    exit 3
+  }
+fi
+if [ -z "$adapter_rt" ]; then
+  if [ -n "${UMBRELLA_ADAPTER_RT_RLIB:-}" ]; then
+    adapter_rt=$UMBRELLA_ADAPTER_RT_RLIB
+  else
+    adapter_rt=$(first_file \
+      "$root"/safestos/adapter-rt/target/release/deps/libavm_adapter_rt-*.rlib \
+      "$root"/safestos/adapter-rt/target/debug/deps/libavm_adapter_rt-*.rlib \
+      "$root"/umbrella/target/release/deps/libavm_adapter_rt-*.rlib \
+      "$root"/umbrella/target/debug/deps/libavm_adapter_rt-*.rlib) || {
+      echo "install-umbrella: no libavm_adapter_rt rlib under $root; run: cargo build --manifest-path safestos/adapter-rt/Cargo.toml (or pass --adapter-rt)" >&2
+      exit 3
+    }
+  fi
+fi
+
+for piece in "$umbrella:umbrella" "$austral:austral front-end" "$bridge:bridge" "$adapter_rt:adapter runtime"; do
+  path=${piece%%:*}
+  name=${piece#*:}
+  if [ ! -f "$path" ]; then
+    echo "install-umbrella: required $name is missing: $path" >&2
+    exit 3
+  fi
+done
+
+install -D -m 755 "$umbrella" "$prefix/bin/umbrella"
+install -D -m 755 "$austral" "$prefix/bin/austral"
+install -D -m 755 "$bridge" "$prefix/lib/libaustral_cranelift_bridge.so"
+install -D -m 644 "$adapter_rt" "$prefix/lib/libavm_adapter_rt.rlib"
+
+echo "install-umbrella: installed prefix $prefix"
+echo "  front-end       $prefix/bin/austral"
+echo "  driver          $prefix/bin/umbrella"
+echo "  bridge          $prefix/lib/libaustral_cranelift_bridge.so"
+echo "  adapter runtime $prefix/lib/libavm_adapter_rt.rlib"

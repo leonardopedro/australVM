@@ -827,6 +827,15 @@ loader; **new** `docs/distributed/CLAIMS.md`, claim manifest and CI job.
    refuse profiles requiring their evidence. Preserve existing W3 pending counts
    and approved statements; do not mark approval as implementation completion.
 
+**Landed half (U25, 2026-12-05):** `umbrella --emit-bundle-manifest FILE`
+emits canonical claim bytes for one admitted bundle — module/profile/schema,
+per-source SHA-256, CPS digest and size, provider SHA-256 + `DT_NEEDED` +
+scalar ABI, descriptor digest, features, grants and typed exports — with the
+`D24` fields it cannot measure named in `unbound` and no signature of its own
+(`signing: {format: "avm-manifest", signed: false}`). That is item 1's payload
+only: item 1's signing, item 2's evidence classes, item 3's deployment gate and
+item 4's claim-manifest CI remain open, so this does **not** close `D24`.
+
 **Accept:** one command builds/checks an example deployment and prints its exact
 claim set; all required negative controls refuse; uncertified examples never
 silently inherit stronger claims. Document key trust, rollback/policy-epoch

@@ -241,6 +241,55 @@ pub fn dlopen_local(path: &Path) -> Result<NonNull<c_void>, String> {
     open(path, libc::RTLD_LOCAL)
 }
 
+/// Map the image an open descriptor refers to, so the loader maps the bytes
+/// that were identified rather than whatever the path names now.
+///
+/// The loader is given a symlink of its own, created in a private directory
+/// and pointing at `/proc/self/fd/<n>`: resolving it opens the inode this
+/// process holds, so a writer able to rename another file over the pinned path
+/// cannot substitute bytes between the digest check and the mapping. The link
+/// is not the descriptor's path used directly because `dlopen` caches an image
+/// under the *name* it was given and never forgets it, while descriptor numbers
+/// are reused once an earlier pin is dropped — `/proc/self/fd/3` mapped twice
+/// would return the first image for the second library. A fresh name per
+/// mapping cannot alias that way.
+#[cfg(unix)]
+pub fn dlopen_held(image: &crate::elf::PinnedImage) -> Result<NonNull<c_void>, String> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "umbrella-fd-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| format!("cannot create a mapping directory {}: {e}", dir.display()))?;
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // Only this process may create the name the loader is handed.
+        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+    }
+    let link = dir.join("image.so");
+    std::os::unix::fs::symlink(format!("/proc/self/fd/{}", image.descriptor()), &link)
+        .map_err(|e| format!("cannot prepare the mapping of {}: {e}", image.path().display()))?;
+    let mapped = open(&link, libc::RTLD_LOCAL);
+    // The loader has opened the inode; the link's work is done. A failure here
+    // is not a mapping failure.
+    let _ = std::fs::remove_dir_all(&dir);
+    mapped.map_err(|detail| {
+        format!(
+            "cannot map {} through its held descriptor: {detail}",
+            image.path().display()
+        )
+    })
+}
+
+#[cfg(not(unix))]
+pub fn dlopen_held(image: &crate::elf::PinnedImage) -> Result<NonNull<c_void>, String> {
+    dlopen_local(image.path())
+}
+
 fn open(path: &Path, scope: libc::c_int) -> Result<NonNull<c_void>, String> {
     let cpath = CString::new(path.as_os_str().as_encoded_bytes())
         .map_err(|e| format!("path is not a valid CString: {e}"))?;

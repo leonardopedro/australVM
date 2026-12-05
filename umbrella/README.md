@@ -68,7 +68,7 @@ with `--manifest`), `--manifest <toml>`, `--entry <name>` (default `compute`),
 `--austral <bin>` (defaults to `../austral` or `AUSTRAL_BIN`), `--cratedir <dir>`
 (default `modules/rscrate`), `--cargo-package <name>`, `--target-dir <dir>`,
 `--profile dev|release`, `--features <list>` (repeatable), `--locked`,
-`--offline`, `--liquid-required`, `--cache-dir <dir>`, `--emit-trust-record <json>`,
+`--offline`, `--deny-build-overrides`, `--liquid-required`, `--cache-dir <dir>`, `--emit-trust-record <json>`,
 `--descriptor-document <file>` (`--emit-wrappers <dir>` | `--build-wrappers <dir> --provider <lib>`),
 `--expect <i64>`, `--json`.
 
@@ -76,6 +76,40 @@ with `--manifest`), `--manifest <toml>`, `--entry <name>` (default `compute`),
 `doctor.aum`, `./doctor` and `mods/doctor` remain module paths); `--austral`,
 `AUSTRAL_BIN` and `--json` apply to it. It reports the installed ABI/schema
 versions, not just paths, and never runs the front-end, cargo or target code.
+It also resolves the bridge at `<prefix>/lib/` first and reports
+`bridge-freshness`/`adapter-freshness`: an on-disk artifact older than the
+sources beside it fails (naming the newer source and the rebuild), while an
+installed prefix, which has no sources, says freshness is not comparable.
+`abi-on-disk` reads the `au_scalar_abi_v<n>` marker out of the bridge and the
+adapter-runtime rlib without mapping either: a different version, or an
+artifact that predates the marker, exits 1 naming the rebuild, and a file that
+is neither ELF nor an archive is reported as not comparable. It also reports the
+two helpers a run may spawn — `cps-worker` (`plan_lfi.md` L7's exec child) and
+`cps2cell` (the CPS converter) — resolved beside the front-end, in the bridge's
+release directory, on `PATH`, or through `AVM_CPS2CELL`, by presence only: it
+never runs either, because the worker executes target code and `cps2cell`
+builds a cell.
+
+A run checks the same marker before it uses an artifact, not just in `doctor`:
+the adapter-runtime rlib is checked before `rustc` links it, and the bridge the
+loader will find is checked before the `austral` child is spawned. A version
+that disagrees with this binary's is refused there and names the rebuild. An
+artifact that predates the marker names no version to disagree with, so the run
+proceeds and `doctor` remains the check that fails it.
+
+A run prints the selected provider's identity — `sha256` and `DT_NEEDED` — and
+carries it in the `artifact` JSON event as `provider{path,sha256,needed}`. It
+maps that identity from a read-only, content-addressed copy (`<sha256>.so` under
+`<cache>/providers/`, or private staging without a cache) rather than the build
+path, and maps it through a descriptor held open on the bytes it verified, so a
+rename over the copy between identification and loading cannot change the image.
+The generated adapters record the copy's path in `DT_NEEDED`; the path's device
+and inode are checked against the held image before the adapter is built and
+after it is mapped, so a replacement is refused rather than quietly bound.
+`scripts/install-umbrella --prefix DIR` stages a relocatable prefix
+(`bin/umbrella`, `bin/austral`, `lib/libaustral_cranelift_bridge.so`,
+`lib/libavm_adapter_rt.rlib`); the driver finds its front-end beside itself, so
+the prefix keeps working after it is moved.
 
 ## Known remaining limits (see `../PLAN_umbrella_production.md` §3 & §6)
 

@@ -36,7 +36,8 @@ use austral_cranelift_bridge::{
     cranelift_last_error, execute_function, JIT_PANIC,
 };
 use umbrella::{
-    cache, cargo, cli, frontend, interface, policy, process, project, provider, trust, worker,
+    cache, cargo, cli, elf, frontend, interface, layout, policy, process, project, provider, trust,
+    worker,
 };
 
 /// U03's JSON event mode: stdout carries one typed event per line and human
@@ -217,15 +218,18 @@ fn with_defaults(cli: umbrella::cli::Cli) -> umbrella::cli::Cli {
     let here = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let mut cli = cli;
     if cli.austral.is_none() {
-        cli.austral = Some(
-            std::env::var_os("AUSTRAL_BIN")
-                .map(PathBuf::from)
-                // The stock front-end is the dune-built binary at the
-                // australVM root (the same one test-programs/runner.py
-                // invokes as "./austral"). Since umbrella is a submodule
-                // inside australVM, that root is one level up.
-                .unwrap_or_else(|| here.join("../austral")),
-        );
+        // U25: an installed prefix must not depend on where umbrella was
+        // compiled. The front-end is resolved from the running executable
+        // first (`<prefix>/bin/austral`), and only then from the checkout's
+        // compile-time path.
+        let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("umbrella"));
+        cli.austral = Some(layout::front_end(
+            None,
+            std::env::var_os("AUSTRAL_BIN").as_deref(),
+            &exe,
+            &here,
+            |path| path.is_file(),
+        ));
     }
     if cli.crate_dir.is_none() {
         cli.crate_dir = Some(here.join("modules/rscrate"));
@@ -330,6 +334,29 @@ fn build_wrapper_document(
     Ok((adapters.len(), built.path, built.exports))
 }
 
+/// Copy the identified provider into an immutable, content-addressed location
+/// and return the path to map. With a cache root the copy lives under
+/// `<cache>/providers/`, so its path is stable across runs; without one it goes
+/// into a private staging directory retained for the rest of the process.
+fn pin_provider(
+    provider: &std::path::Path,
+    identity: &elf::Identity,
+    cache_root: Option<&std::path::Path>,
+) -> Result<elf::PinnedImage, String> {
+    match cache_root {
+        Some(root) => elf::stage_pinned(provider, &root.join("providers"), identity),
+        None => {
+            let mut stage = umbrella::staging::Staging::create("provider-pin")
+                .map_err(|e| format!("cannot stage the pinned provider: {e}"))?;
+            let pinned = elf::stage_pinned(provider, stage.path(), identity)?;
+            // Retain the directory: the mapping must outlive every use for the
+            // whole process, not just this call.
+            stage.retain();
+            Ok(pinned)
+        }
+    }
+}
+
 /// 1. cargo build the crate and hand back its cdylib path.
 ///
 /// U05: the artifact is identified, not guessed. `cargo metadata --no-deps`
@@ -343,24 +370,44 @@ fn build_wrapper_document(
 fn provider_build_cached(
     request: &cargo::BuildRequest,
     cache: Option<(&std::path::Path, &str)>,
-) -> Result<(PathBuf, bool), String> {
+) -> Result<(PathBuf, elf::Identity, bool), String> {
     let Some((root, key)) = cache else {
-        return cargo_build(request).map(|path| (path, false));
+        let (path, identity) = cargo_build(request)?;
+        return Ok((path, identity, false));
     };
     match cache::load_provider(root, key) {
-        Ok(Some(path)) => return Ok((path, true)),
+        Ok(Some(path)) => {
+            // The copy is what this run maps, so its identity is read from the
+            // copy rather than from the build that first produced it.
+            let identity = elf::identity(&path)?;
+            return Ok((path, identity, true));
+        }
         Ok(None) => {}
         Err(reason) => {
             eprintln!("umbrella: provider cache entry refused: {reason}");
             cache::invalidate_provider(root, key)?;
         }
     }
-    let built = cargo_build(request)?;
+    let (built, identity) = cargo_build(request)?;
     let cached = cache::store_provider(root, key, &built)?;
-    Ok((cached, false))
+    // The copy is what later runs map, so the bytes that were identified must
+    // be the bytes that were stored (a swap between the two is refused, not
+    // recorded under the earlier digest).
+    let stored = elf::identity(&cached)?;
+    if stored != identity {
+        let _ = cache::invalidate_provider(root, key);
+        return Err(format!(
+            "provider cache refused: {} was stored with sha256 {} but the built artifact was \
+             {}; the copy is not the artifact that was identified",
+            cached.display(),
+            stored.sha256,
+            identity.sha256
+        ));
+    }
+    Ok((cached, identity, false))
 }
 
-fn cargo_build(request: &cargo::BuildRequest) -> Result<PathBuf, String> {
+fn cargo_build(request: &cargo::BuildRequest) -> Result<(PathBuf, elf::Identity), String> {
     let crate_dir = &request.crate_dir;
     let mut metadata_cmd = Command::new("cargo");
     metadata_cmd
@@ -413,7 +460,12 @@ fn cargo_build(request: &cargo::BuildRequest) -> Result<PathBuf, String> {
     let selected = cargo::select_shared_artifact(&String::from_utf8_lossy(&out.stdout), &wanted)?;
     // BLD05: a foreign or non-ELF artifact is refused before anything maps it.
     cargo::validate_host_shared_library(&selected)?;
-    Ok(selected)
+    // U25: the selected path is not the identity. The digest and the native
+    // dependency list are read from the bytes that will be mapped, so the run
+    // names the artifact and its transitive native inputs instead of
+    // discovering them at load time.
+    let identity = elf::identity(&selected)?;
+    Ok((selected, identity))
 }
 
 // 2. `provider::ProviderSet::load` maps the admitted library RTLD_LOCAL and
@@ -500,16 +552,25 @@ fn front_end(
 ///      `adapters`), which lets a provider reload build a second crate here.
 fn build_adapters(
     adapters: &[interface::GeneratedAdapter<'_>],
-    provider: &std::path::Path,
+    provider: &elf::PinnedImage,
     cache: Option<(&std::path::Path, &str)>,
     load: bool,
 ) -> Result<(PathBuf, Vec<String>), String> {
-    let built = umbrella::adapters::build_cached(adapters, cache, Some(provider))?;
+    // Before the build: the path the crate records in `DT_NEEDED` must be the
+    // admitted copy, not a later replacement.
+    provider.require_names_held_image("before the adapter crate was built")?;
+    let built = umbrella::adapters::build_cached(adapters, cache, Some(provider.path()))?;
     // A supervised run hands the artifact and its export list to the worker
     // instead: mapping it here would run its initializer in the driver, which is
     // the process the worker exists to keep native code out of.
     if load {
         umbrella::adapters::load_for_jit(&built)?;
+        // After the mapping: every `DT_NEEDED` name has been resolved by now,
+        // so if the path moved, the adapter is bound to an image this run did
+        // not admit — refuse rather than execute through it.
+        provider.require_names_held_image("after the adapter crate was mapped")?;
+    } else {
+        provider.require_names_held_image("before the adapter path was handed to the worker")?;
     }
     Ok((built.path, built.exports))
 }
@@ -673,6 +734,14 @@ fn main() {
         eprintln!("{}", cli::USAGE);
         std::process::exit(2);
     }
+    // U25/D24: the claim binds the project's schema, profile and grants, so a
+    // run that has no project document cannot describe what it would claim.
+    // Refuse here, before cargo or the front-end, rather than after a build.
+    if cli.emit_bundle_manifest.is_some() && cli.project.is_none() {
+        eprintln!("umbrella: `--emit-bundle-manifest` requires `--project <json>`");
+        eprintln!("{}", cli::USAGE);
+        std::process::exit(2);
+    }
 
     // U21 bounded start: a descriptor document on its own is enough to render
     // the provider wrappers. No cargo, no front-end, no dlopen.
@@ -816,8 +885,19 @@ fn main() {
                 eprintln!("umbrella: build environment: {name}={value}");
             }
         }
-        for config in cargo::cargo_config_files(&krate) {
+        let configs = cargo::cargo_config_files(&krate);
+        for config in &configs {
             eprintln!("umbrella: cargo config in effect: {}", config.display());
+        }
+        // PKG07: the recorded values above key the cache; in strict mode they
+        // are refused outright, before cargo metadata or a build is spawned.
+        if cli.deny_build_overrides {
+            if let Err(e) = cargo::deny_build_overrides(&recorded, &configs) {
+                die(e);
+            }
+            eprintln!(
+                "umbrella: build policy: strict (no environment override, no cargo config in effect)"
+            );
         }
         recorded
     } else {
@@ -855,7 +935,7 @@ fn main() {
     };
 
     // 1. cargo subprocess → artifact path (only when build is authorized).
-    let (cdylib, provider_cached) = if build_allowed {
+    let (cdylib, artifact_identity, provider_cached) = if build_allowed {
         // D09: the build is only attempted for the pinned dependency graph and
         // feature set. A mismatch is a refusal *here*, with no cargo process
         // started — building an arbitrary crate is executing its build scripts.
@@ -880,20 +960,50 @@ fn main() {
                     "umbrella: build not authorized; using prebuilt provider {}",
                     p.display()
                 );
-                (p, false)
+                // The prebuilt artifact is identified too: the identity is a
+                // property of the bytes a run would map, however they arrived.
+                let identity = match elf::identity(&p) {
+                    Ok(identity) => identity,
+                    Err(e) => die(e),
+                };
+                (p, identity, false)
             }
             None => die("build is not authorized and no prebuilt provider is declared"),
         }
     };
     if build_allowed {
         if provider_cached {
-            eprintln!("umbrella: provider cache hit; using {}", cdylib.display());
+            eprintln!(
+                "umbrella: provider cache hit; using {} ({})",
+                cdylib.display(),
+                artifact_identity.summary()
+            );
         } else {
-            eprintln!("umbrella: built {}", cdylib.display());
+            eprintln!(
+                "umbrella: built {} ({})",
+                cdylib.display(),
+                artifact_identity.summary()
+            );
         }
     } else {
-        eprintln!("umbrella: build not authorized; using {}", cdylib.display());
+        eprintln!(
+            "umbrella: build not authorized; using {} ({})",
+            cdylib.display(),
+            artifact_identity.summary()
+        );
     }
+
+    // 1b. U25: map the bytes that were identified, not whatever the path holds
+    //     when the loader opens it. A content-addressed, read-only copy in a
+    //     directory this process owns closes the replace window between the
+    //     identity read and `dlopen`, and the adapter crate links that same
+    //     pinned path, so the loader reuses this image rather than a second
+    //     copy under the build path.
+    let pinned_provider = match pin_provider(&cdylib, &artifact_identity, cache_root.as_deref()) {
+        Ok(image) => image,
+        Err(e) => die(e),
+    };
+    let cdylib = pinned_provider.path().to_path_buf();
 
     // 2. explicit provider admission → declared exports bound to the exact
     //    admitted image and registered before the JIT initializes. The identity
@@ -918,12 +1028,27 @@ fn main() {
     }
     // What step 2b will map, decided here so every refusal that does not need
     // the artifact still happens before the front-end runs.
-    let admission: Option<(Vec<PathBuf>, Vec<String>)> = match &planned {
+    let admission: Option<(Vec<elf::PinnedImage>, Vec<String>)> = match &planned {
         Some((doc, _)) => {
             let providers = if build_allowed {
-                vec![cdylib.clone()]
+                // A second descriptor on the same pinned copy, so the pin
+                // itself stays available for the adapter checks below.
+                match elf::PinnedImage::open(cdylib.as_path(), Some(&artifact_identity)) {
+                    Ok(image) => vec![image],
+                    Err(e) => die(e),
+                }
             } else {
-                doc.load.providers.clone()
+                let mut images = Vec::with_capacity(doc.load.providers.len());
+                for path in &doc.load.providers {
+                    // A project document names a path, not a digest, so there
+                    // is no identity to compare: the descriptor still fixes
+                    // which bytes are mapped, which is what this closes.
+                    match elf::PinnedImage::open(path, None) {
+                        Ok(image) => images.push(image),
+                        Err(e) => die(e),
+                    }
+                }
+                images
             };
             if providers.len() != 1 {
                 die(format!(
@@ -933,7 +1058,7 @@ fn main() {
                     providers.len()
                 ));
             }
-            let declared = match provider_exports(doc, &providers[0]) {
+            let declared = match provider_exports(doc, providers[0].path()) {
                 Ok(exports) => exports,
                 Err(e) => die(e),
             };
@@ -950,7 +1075,7 @@ fn main() {
         // prototype's global mapping for that explicit DenyAll path; there is
         // nothing to bind by name.
         None => {
-            if let Err(e) = policy::dlopen(&cdylib) {
+            if let Err(e) = policy::dlopen_held(&pinned_provider) {
                 die(e);
             }
             eprintln!(
@@ -966,7 +1091,9 @@ fn main() {
     // Only the library path travels: the worker derives the ABI to bind from the
     // document's grants, so the trusted pin list is not a second source of truth.
     let supervised_provider = if cli.supervised {
-        admission.as_ref().map(|(paths, _)| paths[0].clone())
+        admission
+            .as_ref()
+            .map(|(images, _)| images[0].path().to_path_buf())
     } else {
         None
     };
@@ -1103,6 +1230,63 @@ fn main() {
         );
     }
 
+    // U25/D24: the canonical claim identity of the admitted bundle. It names
+    // the modules' source digests, the CPS and provider identities, the feature
+    // set, the grants and the export signatures, and lists the D24 fields this
+    // run does not measure instead of omitting them. `avm-manifest` is the one
+    // Ed25519 layer, so this document is the payload an `.avm` cell carries;
+    // umbrella does not sign it and says so in its `signing` object.
+    if let Some(path) = &cli.emit_bundle_manifest {
+        let Some((doc, _)) = &planned else {
+            die(format!(
+                "--emit-bundle-manifest needs a project document: the schema, profile \
+                 and grants it records are part of the claim {} would pin",
+                path.display()
+            ));
+        };
+        let mut sources: Vec<(String, String)> = Vec::new();
+        for artifact in &artifacts {
+            for module in &artifact.modules {
+                let digest = match trust::sha256_file(module) {
+                    Ok(digest) => digest,
+                    Err(e) => die(format!("cannot identify a bundle source: {e}")),
+                };
+                sources.push((module.display().to_string(), digest));
+            }
+        }
+        let grants: Vec<String> = doc.grants.iter().map(|g| g.symbol.clone()).collect();
+        let facts = trust::BundleFacts {
+            schema: doc.schema,
+            profile: doc.profile.as_str(),
+            module: &doc.module.name,
+            sources: &sources,
+            features: &cli.features,
+            grants: &grants,
+            cps_sha256: &cps_sha256,
+            cps_bytes,
+            provider_sha256: &artifact_identity.sha256,
+            provider_needed: &artifact_identity.needed,
+            scalar_abi: austral_cranelift_bridge::adapters::SCALAR_ABI_VERSION,
+            descriptor_sha256: &descriptors_sha256,
+            exports: &typed_exports,
+        };
+        let bytes = match trust::bundle_bytes(&facts) {
+            Ok(bytes) => bytes,
+            Err(e) => die(e),
+        };
+        if let Err(e) = std::fs::write(path, &bytes) {
+            die(format!(
+                "cannot write the bundle manifest {}: {e}",
+                path.display()
+            ));
+        }
+        eprintln!(
+            "umbrella: wrote bundle manifest {} (sha256 {})",
+            path.display(),
+            trust::sha256_bytes(&bytes)
+        );
+    }
+
     // 2b. The typed contract is admitted above, so only now may the provider be
     //     mapped: its initializer must not run for a contract the project has
     //     not approved. `ProviderSet` is retained to the end of `main`: the JIT
@@ -1111,14 +1295,17 @@ fn main() {
     let mut _provider: Option<provider::ProviderSet> = None;
     if !cli.supervised {
         if let Some((providers, declared)) = admission {
-            match provider::ProviderSet::load(&providers, &declared) {
+            let admitted_path = providers[0].path().to_path_buf();
+            match provider::ProviderSet::load_pinned(providers, &declared) {
                 Ok(set) => {
                     let names: Vec<&str> = set.exports().iter().map(|(n, _)| n.as_str()).collect();
                     eprintln!(
-                        "umbrella: admitted provider {} with {} declared export(s): {}",
-                        providers[0].display(),
+                        "umbrella: admitted provider {} with {} declared export(s): {} \
+                         (mapped through {} held descriptor(s))",
+                        admitted_path.display(),
                         names.len(),
-                        names.join(", ")
+                        names.join(", "),
+                        set.descriptors()
                     );
                     _provider = Some(set);
                 }
@@ -1128,6 +1315,13 @@ fn main() {
     }
     event(serde_json::json!({
         "event": "artifact",
+        // U25: the provider's identity, not just its path: the digest a
+        // project can pin and the native libraries it declares.
+        "provider": {
+            "path": cdylib.display().to_string(),
+            "sha256": artifact_identity.sha256,
+            "needed": artifact_identity.needed,
+        },
         "modules": artifacts.iter().map(|a| a.modules.iter().map(|p| p.display().to_string()).collect::<Vec<_>>()).collect::<Vec<_>>(),
         "module_names": module_names,
         "exports": exports,
@@ -1166,7 +1360,7 @@ fn main() {
         eprintln!("umbrella: the module needs no adapters");
     } else {
         let names: Vec<&str> = adapters.iter().map(|a| a.symbol()).collect();
-        match build_adapters(&adapters, &cdylib, cache_pair, !cli.supervised) {
+        match build_adapters(&adapters, &pinned_provider, cache_pair, !cli.supervised) {
             Ok((path, exports)) if cli.supervised => {
                 eprintln!(
                     "umbrella: built {} adapter wrapper(s) ({}) at {}; the supervised worker \

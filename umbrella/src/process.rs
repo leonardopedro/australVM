@@ -62,11 +62,21 @@ pub const CHILD_ENV_ALLOWLIST: &[&str] = &[
     "SSL_CERT_DIR",
 ];
 
+/// Whether a child may inherit `name`. Public so the rule can be tested
+/// without mutating this process's environment: a loader variable such as
+/// `LD_PRELOAD` or `LD_LIBRARY_PATH` is refused here, which is what keeps an
+/// ambient preload from reaching `cargo`, the front-end or `rustc`.
+pub fn inherited(name: &std::ffi::OsStr) -> bool {
+    name.to_str()
+        .map(|name| CHILD_ENV_ALLOWLIST.contains(&name))
+        .unwrap_or(false)
+}
+
 /// Replace the child's inherited environment with the allowlist above.
 pub fn isolate_env(command: &mut Command) {
     command.env_clear();
-    for name in CHILD_ENV_ALLOWLIST {
-        if let Some(value) = std::env::var_os(name) {
+    for (name, value) in std::env::vars_os() {
+        if inherited(&name) {
             command.env(name, value);
         }
     }
@@ -255,7 +265,29 @@ fn kill_group(pid: i32) -> Result<(), ChildError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ffi::OsStr;
     use std::process::Command;
+
+    /// The tampering variables U25's item 3 names never reach a child. This is
+    /// a predicate test rather than an environment mutation, so it cannot race
+    /// another test in the same process.
+    #[test]
+    fn loader_and_run_variables_are_not_inherited_but_build_inputs_are() {
+        for refused in [
+            "LD_PRELOAD",
+            "LD_LIBRARY_PATH",
+            "LD_AUDIT",
+            "AUSTRAL_BIN",
+            "UMBRELLA_ADAPTER_RT_RLIB",
+            "CARGO_BUILD_TARGET",
+            "RUSTC_WRAPPER",
+        ] {
+            assert!(!inherited(OsStr::new(refused)), "{refused} must be dropped");
+        }
+        for allowed in ["PATH", "HOME", "TMPDIR", "RUSTFLAGS", "CARGO_HOME"] {
+            assert!(inherited(OsStr::new(allowed)), "{allowed} must be inherited");
+        }
+    }
 
     /// Write straight to a file descriptor: libtest's output capture sits in
     /// `print!`, so a helper that used it would be buffered until its test

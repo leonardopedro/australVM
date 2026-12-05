@@ -95,23 +95,47 @@ pub fn compile(
     if modules.is_empty() {
         return Err("compile-only artifact: no modules".to_string());
     }
+    // U25: the front-end loads the bridge from whichever candidate the loader
+    // will find first, so an on-disk version this binary cannot write is
+    // refused before the child is spawned (mapping the bridge runs its
+    // initializer). An artifact that predates the versioned marker names
+    // nothing to compare; `umbrella doctor` is where that fails.
+    if let Some(bridge) = crate::layout::bridge_candidates(austral)
+        .into_iter()
+        .find(|candidate| candidate.is_file())
+    {
+        crate::elf::require_scalar_abi(
+            &bridge,
+            "bridge",
+            crate::interface::ADAPTER_ABI_VERSION,
+            "make bridge",
+        )?;
+    }
     let staging = Staging::create("front").map_err(|e| format!("staging: {e}"))?;
     let cps_path = staging.fresh_path("module.cps")?;
     let adapters_path = staging.fresh_path("module.adapters")?;
 
     let mut cmd = Command::new(austral);
     // The dune-built front-end links libaustral_cranelift_bridge.so even in
-    // emit-only mode; the loader still has to find it.
-    if let Some(dir) = austral.parent() {
-        let bridge_dir = dir.join("safestos/cranelift/target/release");
-        if bridge_dir.join("libaustral_cranelift_bridge.so").exists() {
-            let mut lp = bridge_dir.display().to_string();
-            if let Some(old) = std::env::var_os("LD_LIBRARY_PATH") {
-                lp.push(':');
-                lp.push_str(&old.to_string_lossy());
-            }
-            cmd.env("LD_LIBRARY_PATH", lp);
+    // emit-only mode; the loader still has to find it. Both layouts answer:
+    // the checkout's `safestos/cranelift/target/release` and an installed
+    // prefix's `lib/` beside `bin/`.
+    let bridge_dirs = crate::layout::bridge_dirs(austral);
+    if !bridge_dirs.is_empty() {
+        let mut lp = std::env::join_paths(bridge_dirs.iter().map(|dir| dir.as_os_str()))
+            .map(|paths| paths.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| {
+                bridge_dirs
+                    .iter()
+                    .map(|dir| dir.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join(":")
+            });
+        if let Some(old) = std::env::var_os("LD_LIBRARY_PATH") {
+            lp.push(':');
+            lp.push_str(&old.to_string_lossy());
         }
+        cmd.env("LD_LIBRARY_PATH", lp);
     }
     // This mode must not depend on the advisory opt-out at all. Removing it
     // means an ambient value cannot turn a lowering failure into a pass.
@@ -685,6 +709,33 @@ mod tests {
             name: Some(name.to_string()),
             imports: imports.iter().map(|s| s.to_string()).collect(),
         }
+    }
+
+    #[test]
+    fn a_bridge_naming_another_scalar_abi_is_refused_before_the_front_end_runs() {
+        let fixture = Fixture::new("exit 0");
+        let bridge = fixture
+            .austral
+            .parent()
+            .unwrap()
+            .join("safestos/cranelift/target/release")
+            .join("libaustral_cranelift_bridge.so");
+        fs::create_dir_all(bridge.parent().unwrap()).unwrap();
+        fs::write(
+            &bridge,
+            crate::elf::fixture::elf_with_symbols(&["au_scalar_abi_v9"]),
+        )
+        .unwrap();
+        let err = compile(&fixture.austral, &fixture.modules(), false).unwrap_err();
+        assert!(err.contains("bridge"), "{err}");
+        assert!(err.contains("exports scalar ABI 9"), "{err}");
+        assert!(err.contains("this binary writes 1"), "{err}");
+        // The refusal is the load handshake, not a child that failed: the fake
+        // front-end never ran, so it wrote no argv record.
+        assert!(
+            !fixture.args.exists(),
+            "the front-end ran despite the handshake refusal"
+        );
     }
 
     #[test]

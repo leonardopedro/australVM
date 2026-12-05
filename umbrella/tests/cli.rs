@@ -109,6 +109,106 @@ fn malformed_invocations_exit_2_and_spawn_nothing() {
 }
 
 #[test]
+fn strict_build_policy_refuses_an_override_before_cargo_is_spawned() {
+    let dir = scratch("strict-build");
+    let (tools, cargo_marker) = fake_cargo(&dir);
+    let out = run_with_path(
+        bin()
+            .env("RUSTFLAGS", "-Cdebuginfo=1")
+            .args(["--deny-build-overrides", "D.aum"]),
+        &tools,
+    );
+    assert_eq!(out.status.code(), Some(1), "an operational refusal exits 1");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("RUSTFLAGS=-Cdebuginfo=1"),
+        "the variable and its value must be named: {stderr}"
+    );
+    assert!(stderr.contains("--deny-build-overrides"), "{stderr}");
+    assert!(
+        !cargo_marker.exists(),
+        "strict mode refuses before spawning cargo"
+    );
+}
+
+#[test]
+fn loader_tampering_does_not_reach_a_build_child() {
+    // Item 3's `LD_PRELOAD` half: a preload is a loader instruction for *this*
+    // process, but it must not become one for cargo/the front-end/rustc. The
+    // fake cargo records its environment instead of building; a missing
+    // preload object is ignored by the loader, so umbrella still starts.
+    let dir = scratch("ld-preload");
+    let tools = dir.join("tools");
+    std::fs::create_dir_all(&tools).expect("tools dir");
+    let dump = dir.join("cargo-env");
+    executable(
+        &tools.join("cargo"),
+        &format!("#!/bin/sh\nenv > '{}'\nexit 1\n", dump.display()),
+    );
+    let crate_dir = dir.join("crate");
+    std::fs::create_dir_all(&crate_dir).expect("crate dir");
+
+    let mut cmd = bin();
+    cmd.env("LD_PRELOAD", dir.join("absent-preload.so"))
+        .env("LD_LIBRARY_PATH", "/evil/lib")
+        .env("AUSTRAL_BIN", "/evil/austral")
+        .arg("--cratedir")
+        .arg(&crate_dir)
+        .arg("D.aum");
+    let out = run_with_path(&mut cmd, &tools);
+    assert_eq!(out.status.code(), Some(1), "cargo metadata fails, umbrella exits 1");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("cargo metadata failed"),
+        "the child must have been spawned to be tested: {stderr}"
+    );
+    let recorded = std::fs::read_to_string(&dump)
+        .unwrap_or_else(|e| panic!("cargo did not record its environment: {e}"));
+    for refused in ["LD_PRELOAD=", "LD_LIBRARY_PATH=", "AUSTRAL_BIN="] {
+        assert!(
+            !recorded.contains(refused),
+            "{refused} reached the build child: {recorded}"
+        );
+    }
+    assert!(
+        recorded.contains("PATH="),
+        "the allowlisted environment must still reach the child: {recorded}"
+    );
+}
+
+#[test]
+fn a_bundle_manifest_without_a_project_is_refused_before_any_build() {
+    // U25/D24: the claim binds the project's schema, profile and grants, so a
+    // run without one cannot describe what it would claim. The refusal is a
+    // usage error (2) and must happen before cargo is spawned, not after a
+    // build the caller cannot use.
+    let dir = scratch("bundle-no-project");
+    let tools = dir.join("tools");
+    std::fs::create_dir_all(&tools).expect("tools dir");
+    let marker = dir.join("cargo-ran");
+    executable(
+        &tools.join("cargo"),
+        &format!("#!/bin/sh\ntouch '{}'\nexit 1\n", marker.display()),
+    );
+
+    let mut cmd = bin();
+    cmd.arg("--emit-bundle-manifest")
+        .arg(dir.join("bundle.json"))
+        .arg("D.aum");
+    let out = run_with_path(&mut cmd, &tools);
+    assert_eq!(out.status.code(), Some(2), "a usage error exits 2");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("`--emit-bundle-manifest` requires `--project <json>`"),
+        "the refusal names the missing prerequisite: {stderr}"
+    );
+    assert!(
+        !marker.exists(),
+        "cargo must not run for a claim that cannot be described"
+    );
+}
+
+#[test]
 fn json_mode_prints_one_typed_event_and_diagnostics_on_stderr() {
     let dir = scratch("json");
     let missing = dir.join("absent-project.json");

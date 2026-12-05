@@ -298,16 +298,29 @@ fn main() {
                 }
             };
             let declared = umbrella::project::declared_provider_abi(doc, &available);
+            // Open the image the worker is handed once and map *that*
+            // descriptor: the driver's pin ends at the path it passes, so this
+            // process must not re-open the name between checking it and using
+            // it.
+            let image = match umbrella::elf::PinnedImage::open(&library, None) {
+                Ok(image) => image,
+                Err(e) => {
+                    eprintln!("umbrella_worker: {e}");
+                    std::process::exit(1);
+                }
+            };
             let loaded = if declared.is_empty() {
-                umbrella::provider::ProviderSet::map_only(&[library])
+                umbrella::provider::ProviderSet::map_only_pinned(vec![image])
             } else {
-                umbrella::provider::ProviderSet::load(&[library], &declared)
+                umbrella::provider::ProviderSet::load_pinned(vec![image], &declared)
             };
             match loaded {
                 Ok(set) => {
                     eprintln!(
-                        "umbrella_worker: admitted provider {path} with {} declared export(s)",
-                        set.exports().len()
+                        "umbrella_worker: admitted provider {path} with {} declared export(s) \
+                         (mapped through {} held descriptor(s))",
+                        set.exports().len(),
+                        set.descriptors()
                     );
                     Some(set)
                 }
