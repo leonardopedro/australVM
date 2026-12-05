@@ -1063,6 +1063,54 @@ fn a_supervised_project_run_installs_capabilities_and_maps_the_provider() {
     );
 }
 
+/// The worker's pin begins where the driver's ends: only the provider's path
+/// crosses the process boundary, so the worker opens the image once and maps
+/// that descriptor (`PinnedImage::open` + `load_pinned`). Its admission line
+/// reports the descriptor count, and the worker's stderr is surfaced when it
+/// exits — so the call below is deliberately one the document does not grant:
+/// the run must fail *after* admission, which is what makes the line readable
+/// from outside the process.
+#[test]
+fn the_supervised_worker_maps_the_provider_through_its_own_held_descriptor() {
+    let dir = scratch("provider-held");
+    let provider = provider_library(
+        &dir,
+        "held",
+        "#[no_mangle]\n\
+         pub extern \"C\" fn rs_add(a: i64, b: i64) -> i64 { a + b }\n",
+    );
+    let project = project_document(
+        &dir,
+        "HeldProvider",
+        &provider,
+        &["rs_add"],
+        &["rs_add"],
+        "read,write",
+    );
+    let austral = fake_front_end(&dir, &cps("compute", calls("rs_other", 7)));
+    let out = run_script(
+        &dir,
+        &austral,
+        &[
+            "--supervised",
+            "--deadline-ms",
+            "30000",
+            "--project",
+            project.to_str().expect("project path"),
+        ],
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success(),
+        "an ungranted call is not success: {stderr}"
+    );
+    assert!(
+        stderr.contains("umbrella_worker: admitted provider")
+            && stderr.contains("(mapped through 1 held descriptor(s))"),
+        "the worker must open the provider once and map that descriptor: {stderr}"
+    );
+}
+
 /// A supervised project run that performs a real capability operation: the
 /// module opens and closes its directory capability. The capability table
 /// belongs to the worker process, so `RESULT 0` cannot be produced by a driver

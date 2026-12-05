@@ -417,6 +417,27 @@ mod tests {
     }
 
     #[test]
+    fn the_workers_admission_maps_its_own_held_descriptor() {
+        // `umbrella_worker` opens the provider it is handed once and maps that
+        // image (`load_pinned`/`map_only_pinned`). This is that sequence, with
+        // the path replaced in between: the value must be the one the
+        // descriptor holds, because the worker's pin begins where the driver's
+        // ends and only the image it opens is the image it admitted.
+        let dir = scratch("worker-admission");
+        let symbol = "rs_worker_held_probe";
+        let library = shared_named(&dir, "admitted", symbol, 5);
+        let image = crate::elf::PinnedImage::open(&library, None).expect("worker open");
+        let replacement = shared_named(&dir, "replacement", symbol, 6);
+        std::fs::rename(&replacement, &library).expect("replace the path");
+
+        let set = ProviderSet::load_pinned(vec![image], &[symbol.to_string()])
+            .expect("the worker's held image is still the admitted one");
+        assert_eq!(set.descriptors(), 1);
+        let pick: extern "C" fn() -> i64 = unsafe { std::mem::transmute(set.exports()[0].1) };
+        assert_eq!(pick(), 5, "the held image, not the path's new target");
+    }
+
+    #[test]
     fn a_rename_over_the_pinned_path_cannot_change_the_mapped_image() {
         // The window the content-addressed copy narrowed: a writer with access
         // to the pinned directory renames another file over `<sha256>.so`

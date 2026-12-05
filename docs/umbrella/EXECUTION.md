@@ -3682,3 +3682,27 @@ original name after the adapter has been mapped leaves the check green — the
 mapping already resolved is unaffected, but the window is not made impossible.
 The worker maps its adapter in its own process, so only the driver's hand-off
 is checked there.
+
+### U25 — the supervised worker pins the provider itself (2026-12-05)
+
+Only the provider's path crosses the process boundary, so the worker's pin
+begins where the driver's ends. `umbrella_worker` now opens the image once
+(`elf::PinnedImage::open`) and maps that descriptor through
+`ProviderSet::load_pinned`/`map_only_pinned`, rather than calling `load`/`map_only`
+again on the name it was handed; its admission line reports the descriptor
+count it holds.
+
+Two tests cover it. `provider::the_workers_admission_maps_its_own_held_descriptor`
+is the worker's sequence with a replacement injected between the open and the
+map: it requires the held value (lib total **210 passed**, measured).
+`supervised::the_supervised_worker_maps_the_provider_through_its_own_held_descriptor`
+drives the real worker with a deliberately ungranted call, so the worker exits
+and its captured stderr — where the admission line is written — is surfaced;
+the test requires `(mapped through 1 held descriptor(s))`. The
+`SUITE_UMBRELLA_SUPERVISED` pin moves 24 → 25, and `ASAN_UMBRELLA_LIB`'s moves
+209 → 210.
+
+The supervised case and the 210 ASan run were **not executed** where this was
+written (no terminal available); the last measured ASan run was 209. The other
+assertions in that case — non-zero exit for the ungranted call — follow the
+existing adapter-denial case in the same file.
