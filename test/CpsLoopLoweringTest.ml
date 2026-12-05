@@ -119,11 +119,128 @@ let test_hand_built_for_lowers_to_cmplte _ =
        ("MFor did not lower to a While with a comparison: "
         ^ CpsGen.string_of_stmt other)
 
+(* E6033 / design (a): a static tile is `length` CPS variables, not a heap
+   buffer. `RegTile` is the recognizer both the lowering and the placement walk
+   obey, so these tests pin both halves of the claim: the lowering allocates
+   nothing, and the plan reports the tile as a register array instead of
+   charging the pointer to memory. *)
+let contains haystack needle =
+  let n = String.length haystack and m = String.length needle in
+  let rec go i = i + m <= n && (String.sub haystack i m = needle || go (i + 1)) in
+  m = 0 || go 0
+
+let tile_module_name = Identifier.make_mod_name "Tiles"
+
+let qid name =
+  Identifier.make_qident
+    (tile_module_name, Identifier.make_ident name, Identifier.make_ident name)
+
+let tile_ty = MonoType.MonoAddress MonoType.MonoDoubleFloat
+
+(* `let t: Address[F64] := @embed(Address[F64], "au_calloc($1, $2)",
+   sizeof(F64), 4)`, one constant-index store and one constant-index load. *)
+let tile_body ?(len = "4") ?(index = "3") () =
+  let open Stages.Mtast in
+  let local = MLocalVar (Identifier.make_ident "t", MonoType.MonoDoubleFloat) in
+  MBlock
+    ( MLetTmp
+        ( Identifier.make_ident "alloc_tmp",
+          tile_ty,
+          MEmbed (tile_ty, "au_calloc($1, $2)", [ MSizeOf MonoType.MonoDoubleFloat; MIntConstant len ]) ),
+      MLet
+        ( Identifier.make_ident "t",
+          tile_ty,
+          MBlock
+            ( MInitialAssign
+                (qid "t", MTemporary (Identifier.make_ident "alloc_tmp", tile_ty)),
+              MBlock
+                ( MAssign (MArrayIndex (local, MIntConstant "0", MonoType.MonoDoubleFloat),
+                           MFloatConstant "1.5"),
+                  MReturn (MArrayIndex (local, MIntConstant index, MonoType.MonoDoubleFloat)) ) ) ) )
+
+let test_a_static_tile_is_recognized _ =
+  match RegTile.tiles (tile_body ()) with
+  | [ tile ] ->
+      assert_equal "f64" tile.RegTile.t_dtype;
+      assert_equal 4 tile.RegTile.t_len;
+      assert_equal [ 0; 3 ] tile.RegTile.t_indices
+  | other ->
+      assert_failure ("expected one tile, got " ^ string_of_int (List.length other))
+
+(* One index the lowering cannot resolve and the buffer stays in memory: the
+   lowering keeps the whole tile or nothing, never a partial claim. *)
+let test_a_dynamic_index_is_not_a_tile _ =
+  assert_equal 0 (List.length (RegTile.tiles (tile_body ~index:"n" ())))
+
+let test_an_out_of_range_index_is_not_a_tile _ =
+  assert_equal 0 (List.length (RegTile.tiles (tile_body ~index:"9" ())))
+
+let test_the_lowering_keeps_the_tile_in_variables _ =
+  (* The contract the function builders follow: the tiles are registered for a
+     body before that body is converted. *)
+  let body = tile_body () in
+  Compiler_cps.prepare_tiles body;
+  let lowered = CpsGen.string_of_stmt (Compiler_cps.convert_stmt body) in
+  assert_bool ("the tile's allocation survived: " ^ lowered)
+    (not (contains lowered "au_calloc"));
+  assert_bool ("no element variable was declared: " ^ lowered)
+    (contains lowered "__tile_t_0");
+  assert_bool ("the load was not lowered to the element: " ^ lowered)
+    (contains lowered "__tile_t_3")
+
+let test_the_plan_reports_the_tile_as_a_register_array _ =
+  let open Stages.Mtast in
+  let decl =
+    MFunction
+      ( Id.fresh_decl_id (),
+        Identifier.make_ident "tileFn",
+        [],
+        MonoType.MonoDoubleFloat,
+        tile_body () )
+  in
+  let json = HardwareBoundsGate.plan_json (MonoModule (tile_module_name, [ decl ])) in
+  assert_bool json
+    (contains json
+       "\"registers\":[{\"name\":\"reg t\",\"dtype\":\"f64\",\"len\":4,\"indices\":[0,3]}]");
+  (* The elements are registers, so the pointer must not also be charged to
+     memory: one buffer, one placement. *)
+  assert_bool json (not (contains json "\"local t\""))
+
+(* Reachability, pinned: the recognizer's shape is not writable from Austral
+   source today, because `augment_array_index` accepts only a `Span`/`SpanMut`
+   value or a read/write reference *to* one (`cant_index_not_span` otherwise).
+   So the lowering half above is a precondition, not yet a feature a program can
+   reach; when this test starts failing, the surface exists and the tile path
+   becomes live. *)
+let test_a_raw_address_cannot_be_indexed _ =
+  let aum =
+    "module body Tiles is\n"
+    ^ "    function tileSum(): F64 is\n"
+    ^ "        let t: Address[F64] := @embed(Address[F64], \"au_calloc($1, $2)\", sizeof(F64), 4);\n"
+    ^ "        t[0] := 1.5;\n"
+    ^ "        return t[0];\n"
+    ^ "    end;\n"
+    ^ "end module body.\n"
+  in
+  let env = Compiler.cenv Compiler.empty_compiler in
+  let source = Compiler.BodyModuleSource { body_filename = "Tiles.aum"; body_code = aum } in
+  match Compiler.prepare_module env source with
+  | _ -> assert_failure "an Address was indexable: the tile surface now exists"
+  | exception Error.Austral_error _ -> ()
+
 let suite =
   "CpsLoopLowering" >::: [
       "a bound of 0 executes once (inclusive)" >:: test_zero_bound_loop_is_inclusive;
       "a bounded loop keeps the inclusive endpoint" >:: test_bounded_loop_is_inclusive;
       "MFor lowers to CmpLte" >:: test_hand_built_for_lowers_to_cmplte;
+      "a static tile is recognized" >:: test_a_static_tile_is_recognized;
+      "a dynamic index is not a tile" >:: test_a_dynamic_index_is_not_a_tile;
+      "an out-of-range index is not a tile" >:: test_an_out_of_range_index_is_not_a_tile;
+      "the lowering keeps a tile in variables" >:: test_the_lowering_keeps_the_tile_in_variables;
+      "the plan reports a tile as a register array"
+      >:: test_the_plan_reports_the_tile_as_a_register_array;
+      "a raw Address cannot be indexed (the surface gap)"
+      >:: test_a_raw_address_cannot_be_indexed;
     ]
 
 let () = run_test_tt_main suite
