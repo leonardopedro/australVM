@@ -100,25 +100,6 @@ fn bridge_path(austral: &Path) -> PathBuf {
         .unwrap_or_else(|| candidates.last().cloned().unwrap_or_default())
 }
 
-/// The name prefix of the on-disk scalar ABI marker. The number after it *is*
-/// the version, so a file can be classified without mapping or calling it.
-const SCALAR_ABI_SYMBOL_PREFIX: &str = "au_scalar_abi_v";
-
-/// The scalar ABI versions an artifact's own symbol tables name. An artifact
-/// that cannot be read as ELF or an archive is an error ("not comparable"); a
-/// readable one with no marker is an empty list ("predates the marker").
-fn on_disk_scalar_abis(path: &Path) -> Result<Vec<u32>, String> {
-    let names = elf::symbol_names(path)?;
-    let mut versions: Vec<u32> = names
-        .iter()
-        .filter_map(|name| name.strip_prefix(SCALAR_ABI_SYMBOL_PREFIX))
-        .filter_map(|version| version.parse::<u32>().ok())
-        .collect();
-    versions.sort_unstable();
-    versions.dedup();
-    Ok(versions)
-}
-
 /// One on-disk artifact the `abi-on-disk` check reads, and the command that
 /// rebuilds it.
 struct AbiArtifact<'a> {
@@ -143,13 +124,15 @@ fn on_disk_abi_check(artifacts: &[AbiArtifact<'_>]) -> Check {
     let mut problems = Vec::new();
     let mut unreadable = Vec::new();
     for artifact in artifacts {
-        match on_disk_scalar_abis(artifact.path) {
+        // The same reader the load-time refusal uses (`elf::on_disk_abi`), so
+        // `doctor` and a run cannot classify an artifact differently.
+        match elf::scalar_abi_versions(artifact.path) {
             Ok(versions) if versions.is_empty() => problems.push(format!(
                 "{} {} carries no versioned scalar ABI symbol ({}<n>); it predates \
                  the marker — rebuild: {}",
                 artifact.label,
                 artifact.path.display(),
-                SCALAR_ABI_SYMBOL_PREFIX,
+                elf::SCALAR_ABI_SYMBOL_PREFIX,
                 artifact.rebuild
             )),
             Ok(versions) => {

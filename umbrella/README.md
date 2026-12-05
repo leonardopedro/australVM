@@ -85,6 +85,13 @@ adapter-runtime rlib without mapping either: a different version, or an
 artifact that predates the marker, exits 1 naming the rebuild, and a file that
 is neither ELF nor an archive is reported as not comparable.
 
+A run checks the same marker before it uses an artifact, not just in `doctor`:
+the adapter-runtime rlib is checked before `rustc` links it, and the bridge the
+loader will find is checked before the `austral` child is spawned. A version
+that disagrees with this binary's is refused there and names the rebuild. An
+artifact that predates the marker names no version to disagree with, so the run
+proceeds and `doctor` remains the check that fails it.
+
 A run prints the selected provider's identity — `sha256` and `DT_NEEDED` — and
 carries it in the `artifact` JSON event as `provider{path,sha256,needed}`. It
 maps that identity from a read-only, content-addressed copy (`<sha256>.so` under

@@ -95,6 +95,22 @@ pub fn compile(
     if modules.is_empty() {
         return Err("compile-only artifact: no modules".to_string());
     }
+    // U25: the front-end loads the bridge from whichever candidate the loader
+    // will find first, so an on-disk version this binary cannot write is
+    // refused before the child is spawned (mapping the bridge runs its
+    // initializer). An artifact that predates the versioned marker names
+    // nothing to compare; `umbrella doctor` is where that fails.
+    if let Some(bridge) = crate::layout::bridge_candidates(austral)
+        .into_iter()
+        .find(|candidate| candidate.is_file())
+    {
+        crate::elf::require_scalar_abi(
+            &bridge,
+            "bridge",
+            crate::interface::ADAPTER_ABI_VERSION,
+            "make bridge",
+        )?;
+    }
     let staging = Staging::create("front").map_err(|e| format!("staging: {e}"))?;
     let cps_path = staging.fresh_path("module.cps")?;
     let adapters_path = staging.fresh_path("module.adapters")?;
@@ -693,6 +709,33 @@ mod tests {
             name: Some(name.to_string()),
             imports: imports.iter().map(|s| s.to_string()).collect(),
         }
+    }
+
+    #[test]
+    fn a_bridge_naming_another_scalar_abi_is_refused_before_the_front_end_runs() {
+        let fixture = Fixture::new("exit 0");
+        let bridge = fixture
+            .austral
+            .parent()
+            .unwrap()
+            .join("safestos/cranelift/target/release")
+            .join("libaustral_cranelift_bridge.so");
+        fs::create_dir_all(bridge.parent().unwrap()).unwrap();
+        fs::write(
+            &bridge,
+            crate::elf::fixture::elf_with_symbols(&["au_scalar_abi_v9"]),
+        )
+        .unwrap();
+        let err = compile(&fixture.austral, &fixture.modules(), false).unwrap_err();
+        assert!(err.contains("bridge"), "{err}");
+        assert!(err.contains("exports scalar ABI 9"), "{err}");
+        assert!(err.contains("this binary writes 1"), "{err}");
+        // The refusal is the load handshake, not a child that failed: the fake
+        // front-end never ran, so it wrote no argv record.
+        assert!(
+            !fixture.args.exists(),
+            "the front-end ran despite the handshake refusal"
+        );
     }
 
     #[test]

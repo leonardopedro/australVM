@@ -355,6 +355,79 @@ fn symbol_names_of(bytes: &[u8]) -> Result<Vec<String>, String> {
     }
 }
 
+/// The name prefix of the versioned scalar ABI marker the adapter runtime
+/// exports (`au_scalar_abi_v1`). The number after it *is* the version, so a
+/// file can be classified without mapping or calling it.
+pub const SCALAR_ABI_SYMBOL_PREFIX: &str = "au_scalar_abi_v";
+
+/// Every scalar ABI version an artifact's own symbol tables name. Empty for a
+/// readable artifact that predates the marker; an error when the file is
+/// neither an ELF image nor an archive ("not comparable").
+pub fn scalar_abi_versions(path: &Path) -> Result<Vec<u32>, String> {
+    let names = symbol_names(path)?;
+    let mut versions: Vec<u32> = names
+        .iter()
+        .filter_map(|name| name.strip_prefix(SCALAR_ABI_SYMBOL_PREFIX))
+        .filter_map(|version| version.parse::<u32>().ok())
+        .collect();
+    versions.sort_unstable();
+    versions.dedup();
+    Ok(versions)
+}
+
+/// What an on-disk artifact's marker says about a handshake with `expected`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OnDiskAbi {
+    /// The artifact names exactly `expected`.
+    Agrees,
+    /// A readable artifact with no marker: it predates the marker, so its
+    /// version cannot be read and must not be guessed.
+    Unversioned,
+    /// The artifact names version(s) other than `expected`.
+    Mismatch(Vec<u32>),
+    /// The file is neither an ELF image nor an archive, so there is nothing to
+    /// compare.
+    NotComparable(String),
+}
+
+/// Classify an artifact's on-disk marker against the version this binary
+/// writes, without mapping or executing it.
+pub fn on_disk_abi(path: &Path, expected: u32) -> OnDiskAbi {
+    match scalar_abi_versions(path) {
+        Err(reason) => OnDiskAbi::NotComparable(reason),
+        Ok(versions) if versions.is_empty() => OnDiskAbi::Unversioned,
+        Ok(versions) if versions.iter().all(|version| *version == expected) => OnDiskAbi::Agrees,
+        Ok(versions) => OnDiskAbi::Mismatch(versions),
+    }
+}
+
+/// Refuse a *provable* ABI mismatch before the artifact is linked or run.
+/// `what` names the piece in the message and `rebuild` the command that fixes
+/// it. An unversioned or unreadable artifact is not a mismatch — the handshake
+/// cannot be compared — so it is returned for the caller and reported by
+/// `umbrella doctor`, never read as agreement.
+pub fn require_scalar_abi(
+    path: &Path,
+    what: &str,
+    expected: u32,
+    rebuild: &str,
+) -> Result<OnDiskAbi, String> {
+    let verdict = on_disk_abi(path, expected);
+    if let OnDiskAbi::Mismatch(versions) = &verdict {
+        return Err(format!(
+            "{what} {} exports scalar ABI {} but this binary writes {expected}; refusing \
+             before it is loaded — rebuild: {rebuild}",
+            path.display(),
+            versions
+                .iter()
+                .map(|version| version.to_string())
+                .collect::<Vec<_>>()
+                .join("/")
+        ));
+    }
+    Ok(verdict)
+}
+
 /// Split an `ar` archive into its members. Only the 60-byte header's size field
 /// is read: a member's name does not decide whether it is an object file, its
 /// bytes do.
@@ -600,6 +673,19 @@ mod tests {
         bytes[at..at + width].copy_from_slice(&raw[..width]);
     }
 
+    /// Write `bytes` to a fresh path a reader can be pointed at.
+    fn temp_artifact(name: &str, bytes: &[u8]) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "umbrella-elf-{name}-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(format!("{name}.bin"));
+        std::fs::write(&path, bytes).unwrap();
+        path
+    }
+
     /// A minimal ELF64 with one PT_LOAD holding the string table and a
     /// PT_DYNAMIC naming two libraries. Layout: header (64), two program
     /// headers (56 each), then `.dynstr` and `.dynamic` inside the load.
@@ -788,6 +874,49 @@ mod tests {
     fn a_file_that_is_neither_elf_nor_archive_is_not_comparable() {
         let err = symbol_names_of(b"a staged bridge image").unwrap_err();
         assert!(err.contains("not an ELF image or ar archive"), "{err}");
+    }
+
+    #[test]
+    fn the_on_disk_marker_agrees_with_the_expected_version() {
+        let object = fixture::elf_with_symbols(&["au_scalar_abi_v1", "cranelift_init"]);
+        let path = temp_artifact("agrees", &object);
+        assert_eq!(on_disk_abi(&path, 1), OnDiskAbi::Agrees);
+    }
+
+    #[test]
+    fn an_older_marker_is_a_provable_mismatch() {
+        let object = fixture::ar_with(&fixture::elf_with_symbols(&["au_scalar_abi_v2"]));
+        let path = temp_artifact("mismatch", &object);
+        assert_eq!(on_disk_abi(&path, 1), OnDiskAbi::Mismatch(vec![2]));
+        let err = require_scalar_abi(&path, "adapter runtime", 1, "make bridge").unwrap_err();
+        assert!(err.contains("exports scalar ABI 2"), "{err}");
+        assert!(err.contains("this binary writes 1"), "{err}");
+        assert!(err.contains("refusing before it is loaded"), "{err}");
+    }
+
+    #[test]
+    fn an_artifact_without_a_marker_is_unversioned_not_agreeing() {
+        let object = fixture::elf_with_symbols(&["au_scalar_abi_version"]);
+        let path = temp_artifact("unversioned", &object);
+        assert_eq!(on_disk_abi(&path, 1), OnDiskAbi::Unversioned);
+        // An artifact that predates the marker is not evidence of another ABI:
+        // the load-time refusal is only for a version it can read and disagree
+        // with. `umbrella doctor` is where an unversioned artifact fails.
+        assert_eq!(
+            require_scalar_abi(&path, "adapter runtime", 1, "make bridge"),
+            Ok(OnDiskAbi::Unversioned)
+        );
+    }
+
+    #[test]
+    fn a_file_that_is_not_a_library_is_not_comparable_to_a_version() {
+        let path = temp_artifact("script", b"#!/bin/sh\nexit 0\n");
+        match on_disk_abi(&path, 1) {
+            OnDiskAbi::NotComparable(reason) => {
+                assert!(reason.contains("not an ELF image or ar archive"), "{reason}")
+            }
+            other => panic!("expected not comparable, got {other:?}"),
+        }
     }
 
     #[test]

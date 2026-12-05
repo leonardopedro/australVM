@@ -3482,5 +3482,45 @@ signing, and no `../austral`-free `--cratedir` default; those remain U25/U26.
 bridge for the host's `rustc` with ~3 GB free disk, so it was not run here:
 `umbrella doctor` on this tree reports the bridge as predating the marker and
 names `make bridge`. The adapter-runtime rlib built from the changed source
-does contain the marker. The load-time refusal that would stop a mismatched
-artifact before execution is still open (U25).
+does contain the marker.
+
+### U25 — load-time ABI handshake (2026-12-05)
+
+`doctor` named a bad artifact; it did not stop a run from using one. The
+handshake now does, and it shares the reader so the two cannot disagree:
+`elf::scalar_abi_versions` is the one symbol-table reader, `elf::on_disk_abi`
+classifies a file (`Agrees` / `Unversioned` / `Mismatch(versions)` /
+`NotComparable`), and `elf::require_scalar_abi` turns a provable mismatch into a
+refusal before the artifact is linked or spawned.
+
+Two call sites, each immediately before the artifact would be used:
+
+- `adapters::build_at` checks the resolved `avm-adapter-rt` rlib **before**
+  `rustc` is spawned, so wrappers are never compiled (and the resulting crate
+  never mapped) against an encoder of another version;
+- `frontend::compile` checks the first existing entry of
+  `layout::bridge_candidates` — the bridge the loader will actually find —
+  **before** the `austral` child is spawned, because loading the bridge runs its
+  initializer.
+
+The refusal names the piece, its path, the version it exports, the version this
+binary writes, and the rebuild (`cargo build -p avm-adapter-rt (or make bridge)`
+for the rlib, `make bridge` for the bridge). An artifact that predates the
+marker is *unversioned*, not mismatched: load cannot prove a disagreement from
+silence, so it proceeds and `doctor`'s required `abi-on-disk` check is what
+fails it (with freshness beside it). A file that is neither ELF nor an archive
+is `not comparable` for the same reason.
+
+Measured 2026-12-05: `cargo test --locked --offline --lib` → **202 passed**
+(194 + four `on_disk_abi` verdict tests + three adapter-runtime handshake tests
++ one front-end refusal test); `cargo test --locked --offline --test doctor` →
+**4 passed**; `cargo test --locked --offline --test scalar_roundtrip` → **3
+passed** (the live JIT run still builds its adapters against this checkout's
+pre-marker rlib, which is exactly the unversioned case); `cargo test --locked
+--offline --test install_prefix` → **3 passed**; `python3
+scripts/test-umbrella --case ASAN_UMBRELLA_LIB --strict --json` → **1 pass,
+exit 0** (`asan: 202 passed`). `ASAN_UMBRELLA_LIB`'s pin moved 194 → 202.
+The bridge refusal test writes a synthetic ELF naming `au_scalar_abi_v9` where
+the loader would look, then asserts the error names both versions and that the
+fake front-end never ran. The checkout's release bridge still predates the
+marker, so it is the unversioned case here; `doctor` reports it as such.
