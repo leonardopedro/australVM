@@ -206,12 +206,12 @@ let test_the_plan_reports_the_tile_as_a_register_array _ =
      memory: one buffer, one placement. *)
   assert_bool json (not (contains json "\"local t\""))
 
-(* Reachability, pinned: the recognizer's shape is not writable from Austral
-   source today, because `augment_array_index` accepts only a `Span`/`SpanMut`
-   value or a read/write reference *to* one (`cant_index_not_span` otherwise).
-   So the lowering half above is a precondition, not yet a feature a program can
-   reach; when this test starts failing, the surface exists and the tile path
-   becomes live. *)
+(* Reachability, pinned half one: the recognizer's shape is not writable from
+   Austral source today, because `augment_array_index` accepts only a
+   `Span`/`SpanMut` value or a read/write reference *to* one
+   (`cant_index_not_span` otherwise). So the lowering half above is a
+   precondition, not yet a feature a program can reach; when this test starts
+   failing, the surface exists and the tile path becomes live. *)
 let test_a_raw_address_cannot_be_indexed _ =
   let aum =
     "module body Tiles is\n"
@@ -228,6 +228,57 @@ let test_a_raw_address_cannot_be_indexed _ =
   | _ -> assert_failure "an Address was indexable: the tile surface now exists"
   | exception Error.Austral_error _ -> ()
 
+(* Reachability, pinned half two, and it is the sharper half: even a program
+   that steps around the missing index operator makes no register claim. A
+   source function allocates a literal-count buffer and touches it only at
+   literal indices — through `store`/`load`/`positiveOffset`, because the only
+   indexable value is a `Span`/`Span!` and a span's region has no denotable
+   name, so a span over a locally allocated buffer cannot be typed at all.
+
+   That program lowers to a call of the monomorphized `Memory.allocateBuffer`
+   (`addr = monomorph_(Id.MonoId 13)(4)`), whose *own* body is
+   `return au_calloc(8, count)`, and its accesses are calls to `load` and
+   `positiveOffset`. The recognizer looks for the `au_calloc` embed and
+   `MArrayIndex` in the body it is judging, so it sees neither: the tile shape
+   exists only in the hand-built IR above, not in anything the frontend emits.
+
+   So the register-tile path is a precondition for a surface that does not exist
+   yet, and this test is the measurement of that. It fails the day either half
+   lands — an indexable buffer, or an allocation anchor a source module carries
+   itself — and the tile path then becomes live. *)
+let test_a_source_buffer_makes_no_register_claim _ =
+  let aum =
+    "pragma Unsafe_Module;\n\n"
+    ^ "import Austral.Memory (Pointer, Address, allocateBuffer, nullCheck,\n"
+    ^ "    deallocate, load, store, positiveOffset);\n\n"
+    ^ "module body Tiles is\n"
+    ^ "    function tileSum(): Float64 is\n"
+    ^ "        let addr: Address[Float64] := allocateBuffer(4);\n"
+    ^ "        case nullCheck(addr) of\n"
+    ^ "            when Some(value: Pointer[Float64]) do\n"
+    ^ "                store(positiveOffset(value, 0), 1.5);\n"
+    ^ "                store(positiveOffset(value, 3), 2.5);\n"
+    ^ "                let a: Float64 := load(positiveOffset(value, 0));\n"
+    ^ "                let b: Float64 := load(positiveOffset(value, 3));\n"
+    ^ "                deallocate(value);\n"
+    ^ "                return a + b;\n"
+    ^ "            when None do\n"
+    ^ "                abort(\"no memory\");\n"
+    ^ "        end case;\n"
+    ^ "    end;\n"
+    ^ "end module body.\n"
+  in
+  let env = Compiler.cenv Compiler.empty_compiler in
+  let source = Compiler.BodyModuleSource { body_filename = "Tiles.aum"; body_code = aum } in
+  match Compiler.prepare_module env source with
+  | _, prepared ->
+      let json = HardwareBoundsGate.plan_json prepared.Compiler.prepared_mono in
+      assert_bool ("a source buffer became a register claim: " ^ json)
+        (contains json "\"registers\":[]")
+  | exception Error.Austral_error e ->
+      assert_failure
+        ("the buffer fixture failed the frontend:\n" ^ Error.render_error_to_plain e)
+
 let suite =
   "CpsLoopLowering" >::: [
       "a bound of 0 executes once (inclusive)" >:: test_zero_bound_loop_is_inclusive;
@@ -241,6 +292,8 @@ let suite =
       >:: test_the_plan_reports_the_tile_as_a_register_array;
       "a raw Address cannot be indexed (the surface gap)"
       >:: test_a_raw_address_cannot_be_indexed;
+      "a source buffer makes no register claim (the anchor gap)"
+      >:: test_a_source_buffer_makes_no_register_claim;
     ]
 
 let () = run_test_tt_main suite
