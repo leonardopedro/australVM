@@ -14,7 +14,9 @@ use austral_cranelift_bridge::{cps, ipc};
 static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn serial() -> std::sync::MutexGuard<'static, ()> {
-    SERIAL.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    SERIAL
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 /// A module-shaped arena, viewed as the host sees it: the ring lives inside the
@@ -92,7 +94,9 @@ fn a_corrupt_ring_index_is_refused_and_leaves_the_arena_unchanged() {
     let bytes = arena_bytes(base, len);
     ipc::ring_init(bytes, layout, 3).expect("install the ring");
     ipc::ring_push(bytes, layout, &message(&[(1, int(1))])).expect("push");
-    ipc::ring_pop(bytes, layout, 3).expect("pop").expect("a message");
+    ipc::ring_pop(bytes, layout, 3)
+        .expect("pop")
+        .expect("a message");
 
     // tail = 64, well past the eight slots, while head stays at 1.
     let tail_at = 16; // RING_TAIL in the control page
@@ -136,7 +140,9 @@ fn a_foreign_port_slot_is_refused() {
     );
     assert_eq!(ports.pending(b), Some(0), "nothing was enqueued");
 
-    ports.send(a, 1, &message(&[(1, int(9))])).expect("own send");
+    ports
+        .send(a, 1, &message(&[(1, int(9))]))
+        .expect("own send");
     assert_eq!(ports.recv(a, 1).expect("own receive").fields.len(), 1);
 
     assert!(ports.close(a), "retire session A's slot");
@@ -303,7 +309,10 @@ fn every_wire_kind_round_trips() {
         (3, ipc::Wire::Text("hello · world".into())),
         (
             4,
-            ipc::Wire::Node(vec![int(1), ipc::Wire::Node(vec![ipc::Wire::Text("leaf".into())])]),
+            ipc::Wire::Node(vec![
+                int(1),
+                ipc::Wire::Node(vec![ipc::Wire::Text("leaf".into())]),
+            ]),
         ),
     ]);
     let framed = payload.encode().expect("encode");

@@ -56,9 +56,7 @@ pub fn worker_path() -> Option<std::path::PathBuf> {
     let first = exe.parent()?;
     // The repo-root `austral` binary: `make bridge` leaves the worker in the
     // bridge's release directory, next to the `.so` it links.
-    let built = first
-        .join("safestos/cranelift/target/release")
-        .join(NAME);
+    let built = first.join("safestos/cranelift/target/release").join(NAME);
     if built.is_file() {
         return Some(built);
     }
@@ -108,6 +106,37 @@ fn wait_for(pid: libc::pid_t) -> libc::c_int {
     }
 }
 
+/// The module image an exec'd worker compiles for itself: its CPS bytes and the
+/// entry to run. Both cross by descriptor, so they are one argument — a call
+/// site cannot pair one module's CPS with another module's entrypoint.
+#[derive(Clone, Copy)]
+pub struct WorkerImage<'a> {
+    pub cps: &'a [u8],
+    pub entry: &'a str,
+}
+
+/// Read up to `buffer.len()` bytes from `fd`, retrying only a read the signal
+/// handler interrupted before any byte arrived. The count is what actually
+/// arrived; the caller decides whether that is the whole word it needs.
+fn read_result(fd: libc::c_int, buffer: &mut [u8]) -> usize {
+    let mut got = 0;
+    while got < buffer.len() {
+        let n = unsafe {
+            libc::read(
+                fd,
+                buffer[got..].as_mut_ptr().cast::<libc::c_void>(),
+                buffer.len() - got,
+            )
+        };
+        if n > 0 {
+            got += n as usize;
+        } else if n == 0 || io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+            break;
+        }
+    }
+    got
+}
+
 fn kill_and_reap(pid: libc::pid_t) {
     unsafe { libc::kill(pid, libc::SIGKILL) };
     let _ = wait_for(pid);
@@ -127,8 +156,7 @@ fn kill_and_reap(pid: libc::pid_t) {
 /// An absent worker or an arena that is not shared is refused (`LFI-7003` /
 /// `LFI-7004`) rather than silently run in-process.
 pub fn call_exec(
-    cps: &[u8],
-    entry: &str,
+    image: WorkerImage<'_>,
     base: u64,
     len: usize,
     used: usize,
@@ -139,13 +167,15 @@ pub fn call_exec(
     use std::os::unix::process::CommandExt;
     use std::process::{Command, Stdio};
 
+    let (cps, entry) = (image.cps, image.entry);
     let worker = worker_path().ok_or_else(|| {
         "LFI-7003: [limits] isolate = \"process\" needs the exec'd worker (cps_worker); \
          set AUSTRALVM_CPS_WORKER or build it with `cargo build --bins`"
             .to_string()
     })?;
-    let (arena_fd, arena_len) = cps::arena_shared_fd(base)
-        .ok_or_else(|| format!("LFI-7004: arena {base:#x} is not memfd-backed, so no worker can map it"))?;
+    let (arena_fd, arena_len) = cps::arena_shared_fd(base).ok_or_else(|| {
+        format!("LFI-7004: arena {base:#x} is not memfd-backed, so no worker can map it")
+    })?;
     if arena_len < len {
         return Err(format!(
             "LFI-7004: arena {base:#x} is {arena_len} bytes but the caller expects {len}"
@@ -157,7 +187,9 @@ pub fn call_exec(
     if unsafe { libc::pipe2(pipe.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
         let error = io::Error::last_os_error();
         unsafe { libc::close(cps_fd) };
-        return Err(format!("LFI-7001: cannot create the worker's result pipe: {error}"));
+        return Err(format!(
+            "LFI-7001: cannot create the worker's result pipe: {error}"
+        ));
     }
     let (result_r, result_w) = (pipe[0], pipe[1]);
 
@@ -239,28 +271,16 @@ pub fn call_exec(
         let _ = child.kill();
         let _ = child.wait();
         unsafe { libc::close(result_r) };
-        return Err(format!("LFI-7001: waiting for the isolated worker failed: {error}"));
+        return Err(format!(
+            "LFI-7001: waiting for the isolated worker failed: {error}"
+        ));
     }
 
     let mut buffer = [0u8; 16];
-    let mut got = 0;
-    while got < buffer.len() {
-        let n = unsafe {
-            libc::read(
-                result_r,
-                buffer[got..].as_mut_ptr().cast::<libc::c_void>(),
-                buffer.len() - got,
-            )
-        };
-        if n > 0 {
-            got += n as usize;
-        } else if n == 0 {
-            break;
-        } else if io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
-            break;
-        }
-    }
-    let status = child.wait().map_err(|e| format!("LFI-7001: cannot reap the worker: {e}"))?;
+    let got = read_result(result_r, &mut buffer);
+    let status = child
+        .wait()
+        .map_err(|e| format!("LFI-7001: cannot reap the worker: {e}"))?;
     unsafe { libc::close(result_r) };
 
     if got != buffer.len() {
@@ -354,11 +374,13 @@ pub fn call(
         for (start, span) in &others {
             unsafe { libc::munmap(*start as *mut libc::c_void, *span) };
         }
-        let (result, child_used) =
-            cps::enter_child_no_locks(base, len, used, ptr, args, fuel);
+        let (result, child_used) = cps::enter_child_no_locks(base, len, used, ptr, args, fuel);
         let payload = [result as u64, child_used as u64];
         let bytes = unsafe {
-            std::slice::from_raw_parts(payload.as_ptr().cast::<u8>(), std::mem::size_of_val(&payload))
+            std::slice::from_raw_parts(
+                payload.as_ptr().cast::<u8>(),
+                std::mem::size_of_val(&payload),
+            )
         };
         let mut written = 0;
         while written < bytes.len() {
@@ -404,27 +426,13 @@ pub fn call(
         let error = io::Error::last_os_error();
         kill_and_reap(pid);
         unsafe { libc::close(pipe[0]) };
-        return Err(format!("LFI-7001: waiting for the isolated module failed: {error}"));
+        return Err(format!(
+            "LFI-7001: waiting for the isolated module failed: {error}"
+        ));
     }
 
     let mut buffer = [0u8; 16];
-    let mut got = 0;
-    while got < buffer.len() {
-        let n = unsafe {
-            libc::read(
-                pipe[0],
-                buffer[got..].as_mut_ptr().cast::<libc::c_void>(),
-                buffer.len() - got,
-            )
-        };
-        if n > 0 {
-            got += n as usize;
-        } else if n == 0 {
-            break;
-        } else if io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
-            break;
-        }
-    }
+    let got = read_result(pipe[0], &mut buffer);
     let status = wait_for(pid);
     unsafe { libc::close(pipe[0]) };
 
