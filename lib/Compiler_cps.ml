@@ -184,6 +184,23 @@ let checked_option_adapters = Hashtbl.create 4
    union and drops the entry, so one linear value has one release. *)
 let checked_owned_locals : (string, string) Hashtbl.t = Hashtbl.create 4
 
+(* E6033 / design (a): the static tiles this function keeps in registers.
+   Populated once per function by [prepare_tiles] from {!RegTile} — the same
+   description the placement walk reports as a `registers` entry, so the
+   certificate and the emitted code cannot disagree about what is resident. A
+   tile is `length` CPS variables: the CPS level is word-oriented, which is
+   exactly why a fixed-size native-dtype array *is* a register array there, and
+   why the buffer the recognizer accepted must not be allocated at all. *)
+let static_tiles : (string, RegTile.tile) Hashtbl.t = Hashtbl.create 8
+
+(* The `MLetTmp` each tile's allocation was bound to, keyed by temporary name:
+   the lowering declines that one embed rather than calling `au_calloc`. *)
+let tile_temps : (string, RegTile.tile) Hashtbl.t = Hashtbl.create 8
+
+(* One CPS variable per element, in the calling convention. *)
+let tile_var (tile: RegTile.tile) (index: int) : string =
+  Printf.sprintf "__tile_%s_%d" tile.RegTile.t_name index
+
 (* U15c: a checked union passed as an argument leaves the caller's table: the
    callee's parameter owns it, and a `match` on that parameter in the callee
    releases it. Keyed by the callee the lowering emits (`d<decl>`/`m<mono>`),
@@ -1222,6 +1239,17 @@ let rec convert_expr (expr: Mt.mexpr): CpsGen.cps_expr =
         | _ -> 0
       in
       App ("__ptr_slot_get", [convert_expr e; IntLit (Int64.of_int offset)])
+  | Mt.MArrayIndex (Mt.MLocalVar (q, _), Mt.MIntConstant text, _)
+    when Hashtbl.mem static_tiles (ident_string q)
+      && int_of_string_opt (String.trim text) <> None ->
+      (* A static tile access: the element is a register, not a load. The
+         recognizer only accepts tiles whose every index is a literal, so this
+         arm is the whole memory traffic those buffers have. *)
+      let tile = Hashtbl.find static_tiles (ident_string q) in
+      let index =
+        match int_of_string_opt (String.trim text) with Some index -> index | None -> 0
+      in
+      Var (tile_var tile index)
   | Mt.MArrayIndex (arr, idx, _) -> App ("__array_index", [convert_expr arr; convert_expr idx])
   | Mt.MSpanIndex (span, idx, _) -> App ("__span_index", [convert_expr span; convert_expr idx])
 
@@ -1404,8 +1432,24 @@ let rec convert_stmt (stmt: Mt.mstmt): CpsGen.cps_stmt =
   | Mt.MLet (id, ty, body) ->
       let var_name = ident_string id in
       Hashtbl.replace local_types var_name ty;
-      let init = zero_value (mono_ty_to_cps_type ty) in
-      Let (var_name, init, convert_stmt body)
+      (match Hashtbl.find_opt static_tiles var_name with
+       | Some tile ->
+           (* Design (a): the elements are the registers, so they are declared
+              as variables and the pointer is a dead zero. Nothing is loaded
+              and nothing is stored: the plan's `registers` claim is this. *)
+           let zero =
+             match tile.RegTile.t_dtype with
+             | "f64" | "f32" -> FloatLit 0.0
+             | _ -> IntLit 0L
+           in
+           List.fold_right
+             (fun stmt acc -> Block (stmt, acc))
+             (List.init tile.RegTile.t_len (fun index ->
+                  Let (tile_var tile index, zero, Skip)))
+             (Let (var_name, IntLit 0L, convert_stmt body))
+       | None ->
+           let init = zero_value (mono_ty_to_cps_type ty) in
+           Let (var_name, init, convert_stmt body))
   | Mt.MDestructure (bindings, expr, body) ->
       let tmp_name = "__destructure_tmp" in
       let tmp_let = Let (tmp_name, convert_expr expr, Skip) in
@@ -1608,6 +1652,11 @@ let rec convert_stmt (stmt: Mt.mstmt): CpsGen.cps_stmt =
       (match caller_release_setup expr with
        | Some (setup, ret_name) -> Block (setup, Return (Var ret_name))
        | None -> Return (narrow_float_literal !current_return_type expr))
+  | Mt.MLetTmp (id, ty, _expr) when Hashtbl.mem tile_temps (ident_string id) ->
+      (* The tile's buffer is never allocated: its elements are the variables
+         the enclosing `MLet` declared, so the `au_calloc` is not emitted. *)
+      Hashtbl.replace local_types (ident_string id) ty;
+      Let (ident_string id, IntLit 0L, Skip)
   | Mt.MLetTmp (id, ty, expr) ->
       Hashtbl.replace local_types (ident_string id) ty;
       (match caller_release_setup expr with
@@ -1641,6 +1690,20 @@ and zero_value (ty: CpsGen.cps_type): CpsGen.cps_expr =
 (* U15c: the parameters a call site transferred a checked union into. They are
    registered as owned before the body is converted, so a `match` on one
    releases it through the same path a local's release uses. *)
+(* Design (a), once per function: the static tiles this body keeps in
+   registers. The sandbox lowering is excluded deliberately — it emits the
+   checked load/store intrinsics, and a tile that never touches memory has no
+   checked access to emit, so the LFI IR shape must not change underneath it. *)
+let prepare_tiles (body: Mt.mstmt) : unit =
+  Hashtbl.reset static_tiles;
+  Hashtbl.reset tile_temps;
+  if not (sandbox_lowering ()) then
+    List.iter
+      (fun (tile: RegTile.tile) ->
+        Hashtbl.replace static_tiles tile.RegTile.t_name tile;
+        Hashtbl.replace tile_temps tile.RegTile.t_tmp tile)
+      (RegTile.tiles body)
+
 let register_owned_parameters (key: string)
     (params: Mt.mvalue_parameter list): unit =
   match Hashtbl.find_opt checked_owned_fn_params key with
@@ -1664,6 +1727,7 @@ let build_cps_function (decl: Mt.mdecl): CpsGen.function_def option =
       Hashtbl.reset local_types;
       Hashtbl.reset checked_owned_locals;
       register_owned_parameters (callee_decl_key decl_id) params;
+      prepare_tiles body;
       let body_stmt = convert_stmt body in
       Some {
         name = func_name;
@@ -1679,6 +1743,7 @@ let build_cps_function (decl: Mt.mdecl): CpsGen.function_def option =
       Hashtbl.reset local_types;
       Hashtbl.reset checked_owned_locals;
       register_owned_parameters (callee_mono_key id) params;
+      prepare_tiles body;
       let body_stmt = convert_stmt body in
       Some {
         name = func_name;
@@ -1694,6 +1759,7 @@ let build_cps_function (decl: Mt.mdecl): CpsGen.function_def option =
       Hashtbl.reset local_types;
       Hashtbl.reset checked_owned_locals;
       register_owned_parameters (callee_mono_key id) params;
+      prepare_tiles body;
       let body_stmt = convert_stmt body in
       Some {
         name = func_name;
@@ -1707,6 +1773,10 @@ let build_cps_function (decl: Mt.mdecl): CpsGen.function_def option =
       current_return_type := ty;
       Hashtbl.reset local_types;
       Hashtbl.reset checked_owned_locals;
+      (* A constant carries no statement body, so it has no tiles; the reset
+         keeps a previous function's tile names out of this expression. *)
+      Hashtbl.reset static_tiles;
+      Hashtbl.reset tile_temps;
       Some {
         name = const_name;
         params = [];
@@ -1729,6 +1799,7 @@ let build_concrete_method_function
   Hashtbl.reset local_types;
   Hashtbl.reset checked_owned_locals;
   register_owned_parameters (callee_meth_key id) params;
+  prepare_tiles body;
   let body_stmt = convert_stmt body in
   Some {
     name = func_name;

@@ -71,11 +71,33 @@ type walk = {
   mutable nodes: int;
   mutable out: placement list; (* reversed *)
   mutable loops: int list; (* step numbers of the loops, reversed *)
+  mutable regs: RegTile.tile list; (* reversed *)
   seen_temps: (string, unit) Hashtbl.t;
+  (* The static tiles of the declaration being walked: {!RegTile} is the same
+     recognizer the lowering uses, so a name in here is a tile the emitted CPS
+     really does keep in registers. *)
+  tiles: (string, RegTile.tile) Hashtbl.t;
 }
 
 let new_walk () =
-  { step = 0; nodes = 0; out = []; loops = []; seen_temps = Hashtbl.create 16 }
+  {
+    step = 0;
+    nodes = 0;
+    out = [];
+    loops = [];
+    regs = [];
+    seen_temps = Hashtbl.create 16;
+    tiles = Hashtbl.create 8;
+  }
+
+(* The declaration's tiles, installed before its body is walked. A tile's
+   elements are CPS variables, so the pointer itself places no word — reporting
+   both would charge the buffer to memory it does not occupy. *)
+let set_tiles (w: walk) (body: mstmt) : unit =
+  Hashtbl.reset w.tiles;
+  let tiles = RegTile.tiles body in
+  List.iter (fun (tile: RegTile.tile) -> Hashtbl.replace w.tiles tile.RegTile.t_name tile) tiles;
+  w.regs <- List.rev_append tiles w.regs
 
 let bump (w: walk) : int =
   w.step <- w.step + 1;
@@ -94,7 +116,9 @@ let rec walk_stmt (w: walk) (s: mstmt) : int =
   | MSkip -> start
   | MLet (name, _ty, body) ->
       let last = walk_stmt w body in
-      place w ("local " ^ ident_string name) ~first:start ~last:(last + 1);
+      let key = ident_string name in
+      if not (Hashtbl.mem w.tiles key) then
+        place w ("local " ^ key) ~first:start ~last:(last + 1);
       last
   | MDestructure (bindings, value, body) ->
       let _ = walk_expr w value in
@@ -181,6 +205,18 @@ and walk_expr (w: walk) (e: mexpr) : int =
 
 let mono_label (MonoId n) = Printf.sprintf "mono#%d" n
 
+(* A register array, in the shape `prob_kernel::hwprofile::RegArray` reads: a
+   native dtype, a static length, and the constant indices the program uses.
+   Every field comes from {!RegTile}, the recognizer the CPS lowering obeys, so
+   the claim is the lowering's own behaviour rather than a second reading of
+   the same AST. *)
+let json_of_tile (t: RegTile.tile) : Yojson.Basic.t =
+  `Assoc
+    [ ("name", `String ("reg " ^ t.RegTile.t_name));
+      ("dtype", `String t.RegTile.t_dtype);
+      ("len", `Int t.RegTile.t_len);
+      ("indices", `List (List.map (fun index -> `Int index) t.RegTile.t_indices)) ]
+
 let json_of_placement (p: placement) : Yojson.Basic.t =
   `Assoc
     [ ("name", `String p.p_name);
@@ -195,17 +231,20 @@ let json_of_placement (p: placement) : Yojson.Basic.t =
    lane the build declared, and the step numbers of its loops. `seams` is empty
    on purpose — the plan claims *which* loops are steps, the lane's hops are
    derived from `logos` by the bridge, so a path is never written twice.
-   Empty `registers` is a claim of "no array stays resident", true of this
-   lowering, which stages values through the CPS calling convention. *)
+   `registers` lists the static tiles the lowering keeps as CPS variables
+   ({!RegTile}); an empty list is the claim "no array stays resident", which is
+   what a body with no recognized tile really does. *)
 let plan_json ?(lane = "emit") (MonoModule (module_name, decls) : mono_module) : string =
   let w = new_walk () in
   List.iter
     (fun decl ->
       match decl with
       | MFunction (_, _name, params, _rt, body) ->
+          set_tiles w body;
           let last = walk_stmt w body in
           List.iter (fun param -> place_param w param ~last) params
       | MFunctionMonomorph (id, params, _rt, body) ->
+          set_tiles w body;
           let last = walk_stmt w body in
           let name = mono_label id in
           List.iter
@@ -213,6 +252,7 @@ let plan_json ?(lane = "emit") (MonoModule (module_name, decls) : mono_module) :
               place w ("param " ^ ident_string param ^ "@" ^ name) ~first:1 ~last:(last + 1))
             params
       | MMethodMonomorph (id, params, _rt, body) ->
+          set_tiles w body;
           let last = walk_stmt w body in
           let name = mono_label id in
           List.iter
@@ -235,7 +275,7 @@ let plan_json ?(lane = "emit") (MonoModule (module_name, decls) : mono_module) :
         ("step_loops", `List step_loops);
         ("placements", `List placements);
         ("seams", `List []);
-        ("registers", `List []);
+        ("registers", `List (List.rev_map json_of_tile w.regs));
         ("arena_bytes", `Int (w.nodes * arena_per_node)) ])
 
 let string_member key (json: Yojson.Basic.t) : string option =
