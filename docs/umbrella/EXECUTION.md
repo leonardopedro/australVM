@@ -3290,13 +3290,13 @@ The weekly lane runs that file as its own step ("umbrella doctor (end to
 end)") after the pinned sanitizer cases, with the default features, because
 no harness case covers a command that spawns the binary; the lane's trigger
 list now includes `umbrella/src/doctor.rs` and `umbrella/tests/doctor.rs`, so an
-edit to either re-runs it. The lib count is now **169** under both the default and
+edit to either re-runs it. The lib count is now **170** under both the default and
 `--no-default-features` (`cargo test --no-default-features --lib -- --list` →
-`169 tests, 0 benchmarks`), so the nightly lane's `ASAN_UMBRELLA_LIB` pin moved
-from 162 to 169 (162 → 168 with `doctor`, 169 with the ABI comparison), and the
-case was re-measured through the harness: `python3 scripts/test-umbrella --case
-ASAN_UMBRELLA_LIB --strict --json` → **1 pass, 0 fail, 0 gap, exit 0**
-(`asan: 169 passed`, 66 s).
+`170 tests, 0 benchmarks`), so the nightly lane's `ASAN_UMBRELLA_LIB` pin moved
+from 162 to 170 (162 → 168 with `doctor`, 169 with the ABI comparison, 170 with
+the strict build-override policy), and the case was re-measured through the
+harness after each change: `python3 scripts/test-umbrella --case
+ASAN_UMBRELLA_LIB --strict --json` → **1 pass, 0 fail, 0 gap, exit 0**.
 
 **ABI version detection (2026-12-04).** The scalar ABI number this binary writes
 into every descriptor must be the number the adapter runtime it links encodes
@@ -3319,3 +3319,49 @@ none of them has yet. The buffer transport has no runtime counterpart to
 compare against. A stale on-disk artifact therefore stays a U25 gap; relocatable
 packaging (the rest of item 2) and item 3's tampering/prefix tests are still
 pending.
+
+## U25 — strict build-override policy (PKG07, 2026-12-04)
+
+`build_environment` recorded `RUSTFLAGS`, `CARGO_ENCODED_RUSTFLAGS`,
+`CARGO_BUILD_TARGET` and `CARGO_BUILD_RUSTFLAGS` into the cache key and printed
+them, and `cargo_config_files` printed every `.cargo/config{,.toml}` above the
+crate directory, but a run proceeded with either in effect. That is enough to
+*separate* two builds in the cache; it is not enough for a run that must
+reproduce a named toolchain, which is what PKG07 asks for. The variables are
+not inert: `RUSTFLAGS`/`RUSTC` are on `process::isolate_env`'s allowlist, so they
+reach `rustc`, and a cargo config changes the build from disk without appearing
+in the environment at all.
+
+`umbrella --deny-build-overrides` (with the app): `cargo::deny_build_overrides` is
+called with the same recorded pairs and config list the run already reports,
+*inside* the `build_allowed` branch and **before** `cargo metadata`, the build or
+the front-end. It refuses the first recorded pair (sorted, so the message is
+deterministic) naming variable and value, or the first config naming its path,
+and exits 1; a clean environment with no config prints `build policy: strict
+(no environment override, no cargo config in effect)` and continues. Without the
+flag nothing changes — the values stay recorded and part of the key, which is
+the intended non-strict behavior. Compiler wrappers are refused with or without
+the flag, as before, because they replace the compiler itself.
+
+The CLI unit tests pin the flag (takes no value, duplicate refused, off by
+default), the fuzzer's `BOOLEAN` list includes it, and the policy function has
+its own test over three variables, a config path and the clean case. The
+end-to-end property is `umbrella/tests/cli.rs`'s
+`strict_build_policy_refuses_an_override_before_cargo_is_spawned`: with a fake
+`cargo` on PATH that would leave a marker, `RUSTFLAGS=-Cdebuginfo=1` plus the
+flag exits 1, the stderr names `RUSTFLAGS=-Cdebuginfo=1`, and the marker stays
+absent.
+
+Measured 2026-12-04: `cargo test --locked --offline --lib -- cargo:: cli::` →
+**41 passed** (the new policy test included); `cargo test --locked --offline
+--test cli` → **10 passed** (9 before); full `--lib` → **170 passed**;
+`python3 scripts/test-umbrella --case ASAN_UMBRELLA_LIB --strict --json` →
+**1 pass, exit 0** (`asan: 170 passed in 2.43s`). `scripts/test-umbrella`'s
+`SUITE_UMBRELLA_CLI` pin moved 9 → 10 and `ASAN_UMBRELLA_LIB` 169 → 170.
+
+Limit: this covers only the crate build umbrella performs itself. It does not
+refuse a `RUSTFLAGS`/config override in the `rustc` invocation for generated
+adapters (a different argv, already environment-isolated the same way), and it
+is opt-in, so a run without the flag still records rather than refuses. The
+remaining PKG07 policy — binding the artifact's sha256/`DT_NEEDED` identity — is
+still U25 work.

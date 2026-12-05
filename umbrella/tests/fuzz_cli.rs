@@ -76,6 +76,7 @@ const BOOLEAN: &[&str] = &[
     "json",
     "locked",
     "offline",
+    "deny-build-overrides",
     "liquid-required",
     "supervised",
 ];

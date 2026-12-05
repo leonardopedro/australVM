@@ -27,7 +27,8 @@ pub const USAGE: &str = "usage: umbrella [--project <json>] [--manifest <toml>] 
        \x20            [--austral <bin>] [--cratedir <dir>] [--expect <i64>] [--json]\n\
        \x20            [--cargo-package <name>] [--target-dir <dir>]\n\
        \x20            [--profile dev|release] [--features <list>]... [--locked] [--offline]\n\
-       \x20            [--liquid-required] [--emit-trust-record <json>]\n\
+       \x20            [--deny-build-overrides] [--liquid-required]\n\
+       \x20            [--emit-trust-record <json>]\n\
        \x20            [--cache-dir <dir>] [--supervised [--deadline-ms <n>]\n\
        \x20             [--worker-memory-mb <n>]]\n\
        \x20            [--descriptor-document <file>] [--emit-wrappers <dir>]\n\
@@ -55,6 +56,12 @@ pub struct Cli {
     pub features: Vec<String>,
     pub locked: bool,
     pub offline: bool,
+    /// PKG07: refuse a build whose compiler inputs come from the environment
+    /// (`RUSTFLAGS`, `CARGO_BUILD_TARGET`, `RUSTC`, ...) or from a
+    /// `.cargo/config{,.toml}` instead of only recording them. Recording keys
+    /// the cache; strict mode is for a run that must reproduce a named
+    /// toolchain.
+    pub deny_build_overrides: bool,
     /// U07: make a missing liquid engine a hard artifact failure instead of a
     /// structured skip. Off by default, matching the compiler's optional mode.
     pub liquid_required: bool,
@@ -379,6 +386,15 @@ where
                 }
                 once(&mut seen, "offline")?;
                 cli.offline = true;
+            }
+            "deny-build-overrides" => {
+                if inline.is_some() {
+                    return Err(UsageError::new(
+                        "`--deny-build-overrides` takes no value",
+                    ));
+                }
+                once(&mut seen, "deny-build-overrides")?;
+                cli.deny_build_overrides = true;
             }
             "liquid-required" => {
                 if inline.is_some() {
@@ -756,7 +772,9 @@ mod tests {
         assert_eq!(cli.features, vec!["a b".to_string(), "c".to_string()]);
         assert!(cli.locked && cli.offline);
         assert!(!cli.liquid_required);
+        assert!(!cli.deny_build_overrides);
         assert!(run(&["--liquid-required", "D.aum"]).liquid_required);
+        assert!(run(&["--deny-build-overrides", "D.aum"]).deny_build_overrides);
         // The default stays the prototype's release build.
         assert_eq!(run(&["D.aum"]).profile, Profile::Release);
         assert_eq!(Profile::parse("release"), Ok(Profile::Release));
@@ -800,6 +818,18 @@ mod tests {
             (vec!["--features", "", "D.aum"], "must not be empty"),
             (vec!["--locked=1", "D.aum"], "takes no value"),
             (vec!["--offline=1", "D.aum"], "takes no value"),
+            (
+                vec!["--deny-build-overrides=1", "D.aum"],
+                "takes no value",
+            ),
+            (
+                vec![
+                    "--deny-build-overrides",
+                    "--deny-build-overrides",
+                    "D.aum",
+                ],
+                "duplicate option `--deny-build-overrides`",
+            ),
             (vec!["--target-dir", "", "D.aum"], "non-empty path"),
             (vec!["--features", "--locked", "D.aum"], "needs a value"),
         ] {

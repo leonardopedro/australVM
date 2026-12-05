@@ -816,8 +816,19 @@ fn main() {
                 eprintln!("umbrella: build environment: {name}={value}");
             }
         }
-        for config in cargo::cargo_config_files(&krate) {
+        let configs = cargo::cargo_config_files(&krate);
+        for config in &configs {
             eprintln!("umbrella: cargo config in effect: {}", config.display());
+        }
+        // PKG07: the recorded values above key the cache; in strict mode they
+        // are refused outright, before cargo metadata or a build is spawned.
+        if cli.deny_build_overrides {
+            if let Err(e) = cargo::deny_build_overrides(&recorded, &configs) {
+                die(e);
+            }
+            eprintln!(
+                "umbrella: build policy: strict (no environment override, no cargo config in effect)"
+            );
         }
         recorded
     } else {

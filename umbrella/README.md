@@ -68,7 +68,7 @@ with `--manifest`), `--manifest <toml>`, `--entry <name>` (default `compute`),
 `--austral <bin>` (defaults to `../austral` or `AUSTRAL_BIN`), `--cratedir <dir>`
 (default `modules/rscrate`), `--cargo-package <name>`, `--target-dir <dir>`,
 `--profile dev|release`, `--features <list>` (repeatable), `--locked`,
-`--offline`, `--liquid-required`, `--cache-dir <dir>`, `--emit-trust-record <json>`,
+`--offline`, `--deny-build-overrides`, `--liquid-required`, `--cache-dir <dir>`, `--emit-trust-record <json>`,
 `--descriptor-document <file>` (`--emit-wrappers <dir>` | `--build-wrappers <dir> --provider <lib>`),
 `--expect <i64>`, `--json`.
 

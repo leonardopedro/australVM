@@ -109,6 +109,29 @@ fn malformed_invocations_exit_2_and_spawn_nothing() {
 }
 
 #[test]
+fn strict_build_policy_refuses_an_override_before_cargo_is_spawned() {
+    let dir = scratch("strict-build");
+    let (tools, cargo_marker) = fake_cargo(&dir);
+    let out = run_with_path(
+        bin()
+            .env("RUSTFLAGS", "-Cdebuginfo=1")
+            .args(["--deny-build-overrides", "D.aum"]),
+        &tools,
+    );
+    assert_eq!(out.status.code(), Some(1), "an operational refusal exits 1");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("RUSTFLAGS=-Cdebuginfo=1"),
+        "the variable and its value must be named: {stderr}"
+    );
+    assert!(stderr.contains("--deny-build-overrides"), "{stderr}");
+    assert!(
+        !cargo_marker.exists(),
+        "strict mode refuses before spawning cargo"
+    );
+}
+
+#[test]
 fn json_mode_prints_one_typed_event_and_diagnostics_on_stderr() {
     let dir = scratch("json");
     let missing = dir.join("absent-project.json");
