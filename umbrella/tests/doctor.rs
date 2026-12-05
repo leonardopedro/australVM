@@ -114,7 +114,7 @@ fn a_complete_layout_exits_zero_and_reports_every_check() {
             ("front-end".to_string(), true, true),
             ("bridge".to_string(), true, true),
             ("adapter-runtime".to_string(), true, false),
-            ("abi".to_string(), true, false),
+            ("abi".to_string(), true, true),
         ]
     );
     assert_eq!(event["checks"][2]["detail"], adapter_rt.as_str());

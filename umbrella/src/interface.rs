@@ -16,9 +16,12 @@ use std::fmt::Write as _;
 /// Schema of the descriptor text produced here.
 pub const DESCRIPTOR_SCHEMA: u32 = 1;
 
-/// Must equal `avm_adapter_rt::adapters::SCALAR_ABI_VERSION`; the
-/// bridge test pins that equality so a rule change cannot leave descriptors
-/// claiming the old encoding.
+/// Must equal `avm_adapter_rt::adapters::SCALAR_ABI_VERSION` (re-exported as
+/// `austral_cranelift_bridge::adapters`). Two things hold the equality:
+/// `the_descriptor_abi_is_the_encoder_the_runtime_ships` below fails the lib
+/// suite when the two drift, and `doctor` compares them at run time and names
+/// both numbers, so a binary linked against a different runtime reports the
+/// mismatch instead of writing descriptors it cannot encode.
 pub const ADAPTER_ABI_VERSION: u32 = 1;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3171,6 +3174,19 @@ impl<'a> GeneratedAdapter<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The descriptor version is the encoder's version: `avm-adapter-rt` owns
+    /// the word encoding, this constant names it in every descriptor, and a
+    /// bump on one side alone would generate wrappers the runtime cannot
+    /// decode. The runtime half is the *linked* crate, not a retyped number.
+    #[test]
+    fn the_descriptor_abi_is_the_encoder_the_runtime_ships() {
+        assert_eq!(
+            ADAPTER_ABI_VERSION,
+            austral_cranelift_bridge::adapters::SCALAR_ABI_VERSION,
+            "the scalar ABI version and the runtime encoder must move together"
+        );
+    }
 
     fn sample() -> Adapter {
         Adapter::new(

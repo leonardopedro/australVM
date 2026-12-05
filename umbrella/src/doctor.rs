@@ -15,16 +15,24 @@
 //! status; the adapter runtime is reported but is only needed for
 //! `--build-wrappers`, so its absence is a warning, not a failure.
 //!
-//! Version identity is reported, not guessed: `ADAPTER_ABI_VERSION` and
-//! `BUFFER_ABI_VERSION` are compiled into this binary, and the report names
-//! them so a mismatch can be spotted against a descriptor or a wrapper. A
-//! check that compared them against a file would need a versioned artifact to
-//! read, and neither the bridge nor the rlib carries one yet; that seam is
-//! recorded as a U25 gap rather than faked here.
+//! Version identity compares two *crates*, not a file: the scalar ABI this
+//! binary writes into descriptors must equal the one the adapter runtime it
+//! links encodes with (`avm_adapter_rt::adapters::SCALAR_ABI_VERSION`, through
+//! the bridge's re-export), so a binary linked against a different runtime
+//! says so instead of writing wrappers the encoder cannot decode. The buffer
+//! transport has no runtime counterpart — its version is this binary's — and
+//! a check against *on-disk* artifacts (a stale `.so`) would need a versioned
+//! symbol to read, which none of them carries; that seam stays a U25 gap
+//! rather than being faked here.
 
 use std::path::{Path, PathBuf};
 
 use crate::interface::{ADAPTER_ABI_VERSION, BUFFER_ABI_VERSION};
+
+/// The scalar ABI number the *linked* adapter runtime encodes with. Reading it
+/// from the crate rather than retyping it is the point of the `abi` check.
+const RUNTIME_SCALAR_ABI_VERSION: u32 =
+    austral_cranelift_bridge::adapters::SCALAR_ABI_VERSION;
 
 /// One line of the diagnosis. `required` separates a missing piece a run
 /// cannot start without from one that only a particular stage needs.
@@ -133,14 +141,25 @@ pub fn diagnose(austral: &Path, adapter_rt: Result<PathBuf, String>) -> Report {
         },
     });
 
+    let abi_agrees = ADAPTER_ABI_VERSION == RUNTIME_SCALAR_ABI_VERSION;
     checks.push(Check {
         name: "abi",
-        required: false,
-        ok: true,
-        detail: format!(
-            "scalar adapter ABI {ADAPTER_ABI_VERSION}, buffer ABI {BUFFER_ABI_VERSION} \
-             (compiled into this binary)"
-        ),
+        // A descriptor written with one encoding and encoded with another is a
+        // wrong answer, not a degraded one, so a mismatch decides the status.
+        required: true,
+        ok: abi_agrees,
+        detail: if abi_agrees {
+            format!(
+                "scalar adapter ABI {ADAPTER_ABI_VERSION} (the linked adapter runtime agrees), \
+                 buffer ABI {BUFFER_ABI_VERSION}"
+            )
+        } else {
+            format!(
+                "descriptors name scalar ABI {ADAPTER_ABI_VERSION} but the linked adapter runtime \
+                 encodes {RUNTIME_SCALAR_ABI_VERSION}; wrappers generated here would not match \
+                 the encoder (bump both to the same version)"
+            )
+        },
     });
 
     Report { checks }
@@ -253,16 +272,27 @@ mod tests {
     }
 
     #[test]
-    fn the_compiled_abi_versions_are_reported() {
+    fn the_abi_check_compares_the_descriptor_with_the_linked_encoder() {
         let scratch = Scratch::new();
         let report = diagnose(&scratch.austral(), Ok(scratch.dir.join("libavm_adapter_rt.rlib")));
         let check = report.checks.iter().find(|c| c.name == "abi").unwrap();
+        assert!(check.required, "a wrong encoding decides the status");
         assert!(check.ok);
-        assert!(check
-            .detail
-            .contains(&format!("scalar adapter ABI {ADAPTER_ABI_VERSION}")));
-        assert!(check
-            .detail
-            .contains(&format!("buffer ABI {BUFFER_ABI_VERSION}")));
+        assert_eq!(ADAPTER_ABI_VERSION, RUNTIME_SCALAR_ABI_VERSION);
+        assert!(
+            check
+                .detail
+                .contains(&format!("scalar adapter ABI {ADAPTER_ABI_VERSION}")),
+            "{}",
+            check.detail
+        );
+        assert!(check.detail.contains("linked adapter runtime agrees"));
+        assert!(
+            check
+                .detail
+                .contains(&format!("buffer ABI {BUFFER_ABI_VERSION}")),
+            "{}",
+            check.detail
+        );
     }
 }

@@ -3252,7 +3252,7 @@ stats, in the order a run resolves them:
 | `front-end` | yes | the executable at `--austral` / `AUSTRAL_BIN` / `../austral` exists and has an executable bit |
 | `bridge` | yes | `<front-end dir>/safestos/cranelift/target/release/libaustral_cranelift_bridge.so` exists — the same path `frontend::compile` adds to `LD_LIBRARY_PATH` |
 | `adapter-runtime` | no | the `avm-adapter-rt` rlib `adapters::adapter_rt_rlib()` would link (env, install-prefix `lib/`, then dev `deps/`); missing is a warning because only `--build-wrappers` needs it |
-| `abi` | no | the compiled `ADAPTER_ABI_VERSION` (1) and `BUFFER_ABI_VERSION` (2) |
+| `abi` | yes | the descriptor's scalar version (1) against the *linked* adapter runtime's encoder, and `BUFFER_ABI_VERSION` (2); a mismatch exits 1 |
 
 It spawns nothing — not the front-end, not cargo, not target code — so the
 answer is available on exactly the machine whose toolchain is in doubt.
@@ -3261,8 +3261,9 @@ prints one `doctor` event carrying every check. `doctor` is accepted only as
 the last argument, so `doctor.aum`, `./doctor`, `mods/doctor` and
 `doctor extra.aum` stay module paths; the CLI test
 `doctor_is_a_subcommand_only_as_the_last_token` pins that, and the module has
-five tests for a complete layout, a missing front-end, a missing bridge, a
-missing adapter runtime (reported but not required) and the ABI line. The two
+six tests for a complete layout, a missing front-end, a missing bridge, a
+missing adapter runtime (reported but not required) and the comparison that
+makes the ABI line a check rather than a statement. The two
 CLI fuzzers that match on `Action` (`fuzz/fuzz_targets/cli.rs` and
 `umbrella/tests/fuzz_cli.rs`) gained a `Doctor` arm and assert the subcommand
 only appears as the last token with no module recorded, so the match stays
@@ -3270,7 +3271,7 @@ exhaustive and the property is fuzzed rather than assumed.
 
 Measured 2026-12-04: `cargo check --offline --locked --manifest-path
 umbrella/Cargo.toml --bins --lib` → exit 0; `cargo test --offline --locked
---manifest-path umbrella/Cargo.toml --lib doctor::` → **5 passed**; the CLI test
+--manifest-path umbrella/Cargo.toml --lib doctor::` → **6 passed**; the CLI test
 → **1 passed**; `cargo check --offline --locked --manifest-path fuzz/Cargo.toml
 --bins` → exit **0** (the new `Doctor` arm compiles in the fuzz target).
 `umbrella/tests/doctor.rs` spawns the built binary on a scratch layout for four
@@ -3289,16 +3290,32 @@ The weekly lane runs that file as its own step ("umbrella doctor (end to
 end)") after the pinned sanitizer cases, with the default features, because
 no harness case covers a command that spawns the binary; the lane's trigger
 list now includes `umbrella/src/doctor.rs` and `umbrella/tests/doctor.rs`, so an
-edit to either re-runs it. The lib count is now **168** under both the default and
+edit to either re-runs it. The lib count is now **169** under both the default and
 `--no-default-features` (`cargo test --no-default-features --lib -- --list` →
-`168 tests, 0 benchmarks`), so the nightly lane's `ASAN_UMBRELLA_LIB` pin moved
-from 162 to 168 in the same change, and the case was re-measured through the
-harness: `python3 scripts/test-umbrella --case ASAN_UMBRELLA_LIB --strict
---json` → **1 pass, 0 fail, 0 gap, exit 0** (`asan: 168 passed in 2.48s`).
+`169 tests, 0 benchmarks`), so the nightly lane's `ASAN_UMBRELLA_LIB` pin moved
+from 162 to 169 (162 → 168 with `doctor`, 169 with the ABI comparison), and the
+case was re-measured through the harness: `python3 scripts/test-umbrella --case
+ASAN_UMBRELLA_LIB --strict --json` → **1 pass, 0 fail, 0 gap, exit 0**
+(`asan: 169 passed`, 66 s).
 
-Limits: version *mismatch* is reported, not detected. Neither the bridge nor
-the rlib carries a version symbol to compare against, so the report names the
-versions compiled into this binary; a real comparison needs a versioned
-artifact on the other side, and that stays a U25 gap rather than a faked check.
-Relocatable packaging (the rest of item 2) and item 3's tampering/prefix tests
-are still pending.
+**ABI version detection (2026-12-04).** The scalar ABI number this binary writes
+into every descriptor must be the number the adapter runtime it links encodes
+with, and nothing enforced that beyond a comment. `doctor`'s `abi` check now
+reads the encoder's constant from the *crate*
+(`austral_cranelift_bridge::adapters::SCALAR_ABI_VERSION`, re-exported from
+`avm-adapter-rt`) and compares it with `ADAPTER_ABI_VERSION`: equal numbers
+report `scalar adapter ABI 1 (the linked adapter runtime agrees), buffer ABI 2`,
+a difference reports both numbers and exits 1, because wrappers generated against
+the descriptor's encoding could not be decoded by the other runtime. The lib
+test `the_descriptor_abi_is_the_encoder_the_runtime_ships` fails the suite if the
+two ever drift, and the `interface.rs` comment that claimed a bridge test pinned
+the equality now names the real enforcement.
+
+Limits: this is a comparison of two *crates*, so it catches a binary linked
+against a different adapter runtime (a vendored or prebuilt bridge) but not a
+stale artifact on disk: neither the bridge `.so` nor the rlib carries a
+versioned symbol to read, and reading one would need an ELF/archive parser that
+none of them has yet. The buffer transport has no runtime counterpart to
+compare against. A stale on-disk artifact therefore stays a U25 gap; relocatable
+packaging (the rest of item 2) and item 3's tampering/prefix tests are still
+pending.
