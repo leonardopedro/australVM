@@ -72,6 +72,16 @@ let ctx_lexenv (ctx: expr_ctx): lexenv =
   let (ExpressionContext { lexenv; _ }) = ctx in
   lexenv
 
+(* A raw pointer index is an unchecked load or store, so it is only legal in a
+   module that declared `pragma Unsafe_Module;`. The module record is in the
+   environment by the time its body is typed ([ExtractionPass] adds it before
+   typing), so the gate is read from the module's own kind rather than
+   threaded through every statement context. *)
+let ctx_is_unsafe_module (ctx: expr_ctx): bool =
+  match get_module_by_name (ctx_env ctx) (ctx_module_name ctx) with
+  | Some (ModRec { kind = UnsafeModule; _ }) -> true
+  | Some _ | None -> false
+
 (* Utilities *)
 
 (** Wrapper around match_type. *)
@@ -824,43 +834,90 @@ and augment_array_index (ctx: expr_ctx) (expr: aexpr) (index_expr: aexpr): texpr
   (* Augment the expression and the index expression. *)
   let expr: texpr = aug ctx expr
   and index_expr: texpr = aug ctx index_expr in
-  (* The type of the expression is a read reference, or a span. *)
-  match (get_type expr) with
+  index_of_parts ctx expr index_expr
+
+(* The index of an already-augmented head. This is split from
+   [augment_array_index] because an assignment target augments its operands
+   once and then builds the same node (see [augment_assign_lvalue]); typing the
+   head twice would be a second use of whatever it names.
+
+   An index yields a *reference to the element*, never the element value. That
+   is not a stylistic choice: `DesugarPaths` turns every path expression into
+   `*(p[k])` and every path assignment into an assignment through that
+   reference, so the load (or store) is the `Deref`/assignment the desugarer
+   already inserted. A raw pointer index — an `Address`/`Pointer`, or a
+   reference to one — is the same shape, reached only in an unsafe module. *)
+and index_of_parts (ctx: expr_ctx) (expr: texpr) (index_expr: texpr): texpr =
+  (* A raw index: unchecked, so the module must have said so. The result is a
+     reference to the element in the mode of the borrow it came through. *)
+  let raw_index (element: ty) (reg: ty) ~(write: bool): texpr =
+    if not (ctx_is_unsafe_module ctx) then
+      Errors.pointer_index_needs_unsafe (get_type expr);
+    let ty = if write then WriteRef (element, reg) else ReadRef (element, reg) in
+    TArrayIndex (expr, index_expr, ty)
+  in
+  let head_ty = get_type expr in
+  match head_ty with
   | ReadRef (ty, reg) -> begin
-      let elem_ty: ty =
-        match ty with
-        | Span (ty, _) ->
-           ty
-        | SpanMut (ty, _) ->
-           ty
-        | _ ->
-           Errors.cant_index_not_span ty
-      in
-      (* Construct the result type. *)
-      TArrayIndex (expr, index_expr, ReadRef (elem_ty, reg))
+      match ty with
+      | Span (elem, _) | SpanMut (elem, _) ->
+         (* Readable either way: a read borrow can read a mutable span. *)
+         TArrayIndex (expr, index_expr, ReadRef (elem, reg))
+      | Address elem | Pointer elem ->
+         (* A read of an address: the borrow decides the *region*, and the
+            mode is a read because this is a read position. *)
+         raw_index elem reg ~write:false
+      | _ ->
+         Errors.cant_index_not_span ty
     end
   | WriteRef (ty, reg) -> begin
-      let elem_ty: ty =
-        match ty with
-        | Span (ty, _) ->
-           ty
-        | SpanMut (ty, _) ->
-           ty
-        | _ ->
-           Errors.cant_index_not_span ty
-      in
-      (* Construct the result type. *)
-      TArrayIndex (expr, index_expr, WriteRef (elem_ty, reg))
+      match ty with
+      | Span (elem, _) | SpanMut (elem, _) ->
+         TArrayIndex (expr, index_expr, WriteRef (elem, reg))
+      | Address elem ->
+         raw_index elem reg ~write:true
+      | Pointer elem ->
+         (* Writing is refused where the place is *assigned to*; reading a
+            read-only pointer through a mutable borrow is still a read. *)
+         raw_index elem reg ~write:false
+      | _ ->
+         Errors.cant_index_not_span ty
     end
   | Span (ty, reg) ->
      TSpanIndex (expr, index_expr, ReadRef (ty, reg))
   | SpanMut (ty, reg) ->
      TSpanIndex (expr, index_expr, WriteRef (ty, reg))
+  | Address ty ->
+     (* No borrow to take a region from, so the static region — the same "no
+        region" marker a string literal's span carries. *)
+     raw_index ty (RegionTy static_region) ~write:false
+  | Pointer ty ->
+     raw_index ty (RegionTy static_region) ~write:false
   | _ ->
      austral_raise TypeError [
          Text "Expected the head of an array indexing operator to be a reference, but found the type ";
-         Type (get_type expr)
+         Type head_ty
        ]
+
+(* An assignment target. Everything but a raw pointer index types through
+   {!index_of_parts}. `a[k] := v` on an `Address` is the one place the type of
+   the index *is* the write form, so it is checked here: `Pointer` is the
+   read-only half of the buffer protocol, and writing through one is refused
+   rather than stored. *)
+and augment_assign_lvalue (ctx: expr_ctx) (lvalue: aexpr): texpr =
+  match lvalue with
+  | ArrayIndex (head, index) ->
+     let head: texpr = aug ctx head
+     and index: texpr = aug ctx index in
+     (match get_type head with
+      | Pointer _ ->
+         Errors.pointer_index_read_only (get_type head)
+      | WriteRef (Pointer _, _) ->
+         Errors.pointer_index_read_only (get_type head)
+      | _ ->
+         index_of_parts ctx head index)
+  | _ ->
+     aug ctx lvalue
 
 
 and augment_typecast (ctx: expr_ctx) (expr: aexpr) (ty: qtypespec): texpr =

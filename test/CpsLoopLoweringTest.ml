@@ -206,78 +206,149 @@ let test_the_plan_reports_the_tile_as_a_register_array _ =
      memory: one buffer, one placement. *)
   assert_bool json (not (contains json "\"local t\""))
 
-(* Reachability, pinned half one: the recognizer's shape is not writable from
-   Austral source today, because `augment_array_index` accepts only a
-   `Span`/`SpanMut` value or a read/write reference *to* one
-   (`cant_index_not_span` otherwise). So the lowering half above is a
-   precondition, not yet a feature a program can reach; when this test starts
-   failing, the surface exists and the tile path becomes live. *)
-let test_a_raw_address_cannot_be_indexed _ =
-  let aum =
-    "module body Tiles is\n"
-    ^ "    function tileSum(): F64 is\n"
-    ^ "        let t: Address[F64] := @embed(Address[F64], \"au_calloc($1, $2)\", sizeof(F64), 4);\n"
-    ^ "        t[0] := 1.5;\n"
-    ^ "        return t[0];\n"
-    ^ "    end;\n"
-    ^ "end module body.\n"
-  in
+(* Reachability, the surface half: `a[k]` on an `Address` is a raw (unchecked)
+   index, so it exists only in a module that declared `pragma Unsafe_Module;`.
+   The typing decision for a read is that it yields the element *value* — a
+   pointer carries no region to hand out — so a read is a load and a write is a
+   store, and the CPS lowering sees one `MArrayIndex` either way. *)
+let tile_source ?(imports = "Address") functions =
+  "pragma Unsafe_Module;\n\n"
+  ^ Printf.sprintf "import Austral.Memory (%s);\n\n" imports
+  ^ "module body Tiles is\n"
+  ^ String.concat "" (List.map (fun body -> "    " ^ body ^ "\n") functions)
+  ^ "end module body.\n"
+
+let prepare_source aum =
   let env = Compiler.cenv Compiler.empty_compiler in
   let source = Compiler.BodyModuleSource { body_filename = "Tiles.aum"; body_code = aum } in
-  match Compiler.prepare_module env source with
-  | _ -> assert_failure "an Address was indexable: the tile surface now exists"
-  | exception Error.Austral_error _ -> ()
+  Compiler.prepare_module env source
 
-(* Reachability, pinned half two, and it is the sharper half: even a program
-   that steps around the missing index operator makes no register claim. A
-   source function allocates a literal-count buffer and touches it only at
-   literal indices — through `store`/`load`/`positiveOffset`, because the only
-   indexable value is a `Span`/`Span!` and a span's region has no denotable
-   name, so a span over a locally allocated buffer cannot be typed at all.
+let error_text e = Error.render_error_to_plain e
 
-   That program lowers to a call of the monomorphized `Memory.allocateBuffer`
+(* A buffer the function allocates itself with a literal length, written and
+   read only at literal indices: the recognizer's shape, in source. *)
+let source_tile =
+  [ "function tileSum(): Float64 is\n\
+    \        var t: Address[Float64] := @embed(Address[Float64], \"au_calloc($1, $2)\", sizeof(Float64), 4);\n\
+    \        t[0] := 1.5;\n\
+    \        t[3] := 2.5;\n\
+    \        return t[0] + t[3];\n\
+     end;" ]
+
+(* The measurement this whole feature exists for: the source program above
+   lowers with no allocation and the plan claims the buffer as registers. *)
+let test_a_source_tile_is_a_register_array _ =
+  match prepare_source (tile_source source_tile) with
+  | (_, prepared) ->
+      let json = HardwareBoundsGate.plan_json prepared.Compiler.prepared_mono in
+      assert_bool ("the source tile was not claimed: " ^ json)
+        (contains json
+           "\"registers\":[{\"name\":\"reg t\",\"dtype\":\"f64\",\"len\":4,\"indices\":[0,3]}]");
+      assert_bool ("the tile's pointer was also charged to memory: " ^ json)
+        (not (contains json "\"local t\""));
+      let (funcs, _) = Compiler_cps.compile_module_cps prepared.Compiler.prepared_mono in
+      let lowered =
+        match List.find_opt (fun (f: CpsGen.function_def) -> f.CpsGen.name = "tileSum") funcs with
+        | Some f -> CpsGen.string_of_stmt f.CpsGen.body
+        | None -> assert_failure "no CPS function named tileSum"
+      in
+      assert_bool ("the tile's allocation survived: " ^ lowered)
+        (not (contains lowered "au_calloc"));
+      assert_bool ("the write did not reach the element variable: " ^ lowered)
+        (contains lowered "__tile_t_0 =");
+      assert_bool ("the second write did not reach its element: " ^ lowered)
+        (contains lowered "__tile_t_3 =");
+      assert_bool ("the read did not lower to the element: " ^ lowered)
+        (contains lowered "add(__tile_t_0, __tile_t_3)")
+  | exception Error.Austral_error e ->
+      assert_failure ("the tile fixture failed the frontend:\n" ^ error_text e)
+
+(* The tile path, executed: the program above must compute 1.5 + 2.5 = 4.0
+   out of registers. This is the half the IR inspection cannot show — a tile
+   variable read in the wrong order, or a load left in, would look plausible
+   as text and compute the wrong number. The expected word is the f64 bit
+   pattern (4.0 = 0x4010_0000_0000_0000), so an integer 4 fails. *)
+let test_a_source_tile_executes _ =
+  match prepare_source (tile_source source_tile) with
+  | (_, prepared) ->
+      let (funcs, _) = Compiler_cps.compile_module_cps prepared.Compiler.prepared_mono in
+      let fn =
+        match List.find_opt (fun (f: CpsGen.function_def) -> f.CpsGen.name = "tileSum") funcs with
+        | Some f -> f
+        | None -> assert_failure "no CPS function named tileSum"
+      in
+      assert_bool "the JIT bridge did not initialize"
+        (CamlCompiler_rust_bridge.initialize ());
+      let (ptr, err) =
+        CamlCompiler_rust_bridge.compile_binary (CpsGen.serialize_functions [ fn ])
+      in
+      if ptr = Int64.zero then
+        assert_failure
+          ("the tile program did not compile: "
+           ^ (match err with Some message -> message | None -> "unknown"));
+      assert_equal ~printer:Int64.to_string 0x4010000000000000L
+        (CamlCompiler_rust_bridge.execute_function ptr)
+  | exception Error.Austral_error e ->
+      assert_failure ("the tile fixture failed the frontend:\n" ^ error_text e)
+
+(* The gate is two locks. `ImportResolution` already refuses to import
+   `Austral.Memory` into a safe module, so a pointer type cannot even be named
+   there and the index check cannot fire from source; it stays as the lock that
+   holds if a safe wrapper ever re-exports an `Address`. The read-only lock
+   *is* reachable, because `Pointer` and `Address` can both be named in an
+   unsafe module. *)
+
+(* `Pointer` is the read-only half of the buffer protocol (`Address` the
+   mutable one), so a store through one is refused instead of stored. *)
+let test_a_pointer_index_is_read_only _ =
+  let aum =
+    tile_source ~imports:"Pointer"
+      [ "function writeAt(p: Pointer[Float64]): Float64 is\n\
+        \        var q: Pointer[Float64] := p;\n\
+        \        q[0] := 1.5;\n\
+        \        return p[0];\n\
+         end;" ]
+  in
+  match prepare_source aum with
+  | _ -> assert_failure "a write through a read-only Pointer was accepted"
+  | exception Error.Austral_error e ->
+      let rendered = error_text e in
+      assert_bool ("the refusal does not say it is read-only: " ^ rendered)
+        (contains rendered "read-only")
+
+(* Reachability, the anchor half, now that the index operator exists: a buffer
+   from `Memory.allocateBuffer` still makes no register claim. The fixture
+   indexes it at literals — the same shape as the tile above — but the
+   allocation lowers to a call of the monomorphized `allocateBuffer`
    (`addr = monomorph_(Id.MonoId 13)(4)`), whose *own* body is
-   `return au_calloc(8, count)`, and its accesses are calls to `load` and
-   `positiveOffset`. The recognizer looks for the `au_calloc` embed and
-   `MArrayIndex` in the body it is judging, so it sees neither: the tile shape
-   exists only in the hand-built IR above, not in anything the frontend emits.
+   `return au_calloc(8, count)`. The recognizer looks for the `au_calloc`
+   embed and the `MArrayIndex` uses in the body it is judging, and this body
+   has neither, so the buffer stays in memory.
 
-   So the register-tile path is a precondition for a surface that does not exist
-   yet, and this test is the measurement of that. It fails the day either half
-   lands — an indexable buffer, or an allocation anchor a source module carries
-   itself — and the tile path then becomes live. *)
-let test_a_source_buffer_makes_no_register_claim _ =
+   That is the honest boundary: `a[k]` makes a buffer *indexable*, but a tile
+   is only claimed when the allocation anchor and every use sit in the same
+   function. This test fails the day the frontend inlines the allocator or
+   otherwise lets a source module carry its own anchor. *)
+let test_a_source_allocator_buffer_makes_no_register_claim _ =
   let aum =
-    "pragma Unsafe_Module;\n\n"
-    ^ "import Austral.Memory (Pointer, Address, allocateBuffer, nullCheck,\n"
-    ^ "    deallocate, load, store, positiveOffset);\n\n"
-    ^ "module body Tiles is\n"
-    ^ "    function tileSum(): Float64 is\n"
-    ^ "        let addr: Address[Float64] := allocateBuffer(4);\n"
-    ^ "        case nullCheck(addr) of\n"
-    ^ "            when Some(value: Pointer[Float64]) do\n"
-    ^ "                store(positiveOffset(value, 0), 1.5);\n"
-    ^ "                store(positiveOffset(value, 3), 2.5);\n"
-    ^ "                let a: Float64 := load(positiveOffset(value, 0));\n"
-    ^ "                let b: Float64 := load(positiveOffset(value, 3));\n"
-    ^ "                deallocate(value);\n"
-    ^ "                return a + b;\n"
-    ^ "            when None do\n"
-    ^ "                abort(\"no memory\");\n"
-    ^ "        end case;\n"
-    ^ "    end;\n"
-    ^ "end module body.\n"
+    tile_source ~imports:"Address, allocateBuffer"
+      [ "function tileSum(): Float64 is\n\
+        \        var t: Address[Float64] := allocateBuffer(4);\n\
+        \        t[0] := 1.5;\n\
+        \        t[3] := 2.5;\n\
+        \        let a: Float64 := t[0];\n\
+        \        let b: Float64 := t[3];\n\
+        \        return a + b;\n\
+         end;" ]
   in
-  let env = Compiler.cenv Compiler.empty_compiler in
-  let source = Compiler.BodyModuleSource { body_filename = "Tiles.aum"; body_code = aum } in
-  match Compiler.prepare_module env source with
+  match prepare_source aum with
   | _, prepared ->
       let json = HardwareBoundsGate.plan_json prepared.Compiler.prepared_mono in
       assert_bool ("a source buffer became a register claim: " ^ json)
         (contains json "\"registers\":[]")
   | exception Error.Austral_error e ->
       assert_failure
-        ("the buffer fixture failed the frontend:\n" ^ Error.render_error_to_plain e)
+        ("the buffer fixture failed the frontend:\n" ^ error_text e)
 
 let suite =
   "CpsLoopLowering" >::: [
@@ -290,10 +361,12 @@ let suite =
       "the lowering keeps a tile in variables" >:: test_the_lowering_keeps_the_tile_in_variables;
       "the plan reports a tile as a register array"
       >:: test_the_plan_reports_the_tile_as_a_register_array;
-      "a raw Address cannot be indexed (the surface gap)"
-      >:: test_a_raw_address_cannot_be_indexed;
-      "a source buffer makes no register claim (the anchor gap)"
-      >:: test_a_source_buffer_makes_no_register_claim;
+      "a source tile is a register array and allocates nothing"
+      >:: test_a_source_tile_is_a_register_array;
+      "a Pointer index is read-only" >:: test_a_pointer_index_is_read_only;
+      "a source tile executes out of registers" >:: test_a_source_tile_executes;
+      "a source allocator buffer makes no register claim (the anchor gap)"
+      >:: test_a_source_allocator_buffer_makes_no_register_claim;
     ]
 
 let () = run_test_tt_main suite

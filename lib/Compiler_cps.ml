@@ -55,6 +55,14 @@ let is_pointer_like (ty: mono_ty): bool =
   | MonoPointer _ | MonoAddress _ | MonoReadRef _ | MonoWriteRef _ -> true
   | _ -> false
 
+(** Strip the references off a type. The borrows the desugarer inserts sit
+    between an index and the pointer it indexes, so the type a pointer index
+    needs is under them. *)
+let rec deref_ty (ty: mono_ty): mono_ty =
+  match ty with
+  | MonoReadRef (inner, _) | MonoWriteRef (inner, _) -> deref_ty inner
+  | ty -> ty
+
 let ends_with s suffix =
   let len_s = String.length s in
   let len_suffix = String.length suffix in
@@ -200,6 +208,39 @@ let tile_temps : (string, RegTile.tile) Hashtbl.t = Hashtbl.create 8
 (* One CPS variable per element, in the calling convention. *)
 let tile_var (tile: RegTile.tile) (index: int) : string =
   Printf.sprintf "__tile_%s_%d" tile.RegTile.t_name index
+
+(* `&t` and `&!t` lower to a temporary bound to the *value* of `t` (see
+   `MBorrow` below), so the base of an index on a borrowed pointer is that
+   temporary, not the buffer's own name. Resolving the rename is what lets the
+   recognizer and this lowering name the same buffer a program indexes. *)
+let borrow_origins : (string, string) Hashtbl.t = Hashtbl.create 16
+
+let resolve_borrow (name: string): string =
+  let rec go (depth: int) (n: string): string =
+    if depth > 8 then n
+    else
+      match Hashtbl.find_opt borrow_origins n with
+      | Some origin -> go (depth + 1) origin
+      | None -> n
+  in
+  go 0 name
+
+(* The static tile an index's base names, through any borrow temporary. *)
+let tile_of_base (base: Mt.mexpr) : RegTile.tile option =
+  match base with
+  | Mt.MLocalVar (q, _) -> Hashtbl.find_opt static_tiles (resolve_borrow (ident_string q))
+  | _ -> None
+
+(* An index the lowering can resolve at compile time. *)
+let int_constant (e: Mt.mexpr) : int option =
+  match e with
+  | Mt.MIntConstant text -> int_of_string_opt (String.trim text)
+  | _ -> None
+
+let is_tile_access (base: Mt.mexpr) (idx: Mt.mexpr) : bool =
+  match tile_of_base base, int_constant idx with
+  | Some _, Some _ -> true
+  | _ -> false
 
 (* U15c: a checked union passed as an argument leaves the caller's table: the
    callee's parameter owns it, and a `match` on that parameter in the callee
@@ -785,7 +826,13 @@ let rec get_expr_type (expr: Mt.mexpr): mono_ty =
   | Mt.MSizeOf _ -> MonoInteger (Unsigned, Width64)
   | Mt.MSlotAccessor (_, _, ty) -> ty
   | Mt.MPointerSlotAccessor (_, _, ty) -> ty
-  | Mt.MArrayIndex (e, _, _) -> (match get_expr_type e with MonoPointer ty | MonoAddress ty | MonoSpan (ty, _) | MonoSpanMut (ty, _) -> ty | _ -> MonoUnit)
+  | Mt.MArrayIndex (e, _, ty) ->
+     (* An index is the element's *address*, so its declared result type is the
+        reference the typechecker gave it — that is what tells the store arm
+        (`MAssign`) that the index is a place. *)
+     (match deref_ty (get_expr_type e) with
+      | MonoPointer _ | MonoAddress _ -> ty
+      | _ -> (match get_expr_type e with MonoPointer ty | MonoAddress ty | MonoSpan (ty, _) | MonoSpanMut (ty, _) -> ty | _ -> MonoUnit))
   | Mt.MSpanIndex (e, _, _) -> (match get_expr_type e with MonoPointer ty | MonoAddress ty | MonoSpan (ty, _) | MonoSpanMut (ty, _) -> ty | _ -> MonoUnit)
 
 (* U15c: when an argument of union type is a checked adapter's result (or a
@@ -964,6 +1011,16 @@ let size_of_mono_ty (ty: mono_ty): int =
   | MonoDoubleFloat | MonoPointer _ | MonoAddress _ -> 8
   | MonoNamedType _ | MonoReadRef _ | MonoWriteRef _ | MonoSpan _
   | MonoSpanMut _ | MonoFnPtr _ -> 0
+
+(* The address of element [index] of a raw pointer: `p + k * sizeof(T)`, the
+   arithmetic `Memory.positiveOffset(p, k)` performs, written in the lowering so
+   an index is one load/store rather than a call that returns a pointer. A
+   literal index folds to a literal byte offset. *)
+let pointer_element_addr (base: cps_expr) (index: cps_expr) (element: mono_ty): cps_expr =
+  let stride = IntLit (Int64.of_int (size_of_mono_ty element)) in
+  match index with
+  | IntLit k -> Add (base, IntLit (Int64.mul k (Int64.of_int (size_of_mono_ty element))))
+  | _ -> Add (base, Mul (index, stride))
 
 (* Comparisons have the same problem as arithmetic, in a quieter form: `Cmp*`
    are `icmp` on the word, so on an f64 they order its IEEE *bit pattern*.
@@ -1208,6 +1265,10 @@ let rec convert_expr (expr: Mt.mexpr): CpsGen.cps_expr =
        | "$1 + $2", [a; b] -> Add (a, b)
        | "$1 - $2", [a; b] -> Sub (a, b)
        | _ -> App ("__embed", cargs))
+  | Mt.MDeref (Mt.MArrayIndex (base, _, _) as inner) when tile_of_base base <> None ->
+      (* The element of a static tile is a register: the index already yields
+         the value, so the load the desugarer inserted has nothing to load. *)
+      convert_expr inner
   | Mt.MDeref (Mt.MSlotAccessor (e, name, ty)) ->
       (* A record value's field read arrives here as a dereference of the slot
          accessor, because the typing pass makes the accessor yield the field's
@@ -1239,18 +1300,24 @@ let rec convert_expr (expr: Mt.mexpr): CpsGen.cps_expr =
         | _ -> 0
       in
       App ("__ptr_slot_get", [convert_expr e; IntLit (Int64.of_int offset)])
-  | Mt.MArrayIndex (Mt.MLocalVar (q, _), Mt.MIntConstant text, _)
-    when Hashtbl.mem static_tiles (ident_string q)
-      && int_of_string_opt (String.trim text) <> None ->
-      (* A static tile access: the element is a register, not a load. The
-         recognizer only accepts tiles whose every index is a literal, so this
-         arm is the whole memory traffic those buffers have. *)
-      let tile = Hashtbl.find static_tiles (ident_string q) in
-      let index =
-        match int_of_string_opt (String.trim text) with Some index -> index | None -> 0
-      in
-      Var (tile_var tile index)
-  | Mt.MArrayIndex (arr, idx, _) -> App ("__array_index", [convert_expr arr; convert_expr idx])
+  | Mt.MArrayIndex (arr, idx, _) -> (
+      match tile_of_base arr, int_constant idx with
+      | Some tile, Some index ->
+          (* A static tile access: the element *is* the register. The
+             recognizer only accepts tiles whose every index is a literal, so
+             this is the whole memory traffic those buffers have. *)
+          Var (tile_var tile index)
+      | _ -> (
+          match deref_ty (get_expr_type arr) with
+          | MonoPointer element | MonoAddress element ->
+              (* `p[k]` is the *address* of element k: `p + k * sizeof(T)`, the
+                 arithmetic `Memory.positiveOffset` performs. A path read is
+                 wrapped in `Deref` by the desugarer, so that node is the
+                 load, and a path write is a store to this address
+                 (`MAssign`'s pointer-like arm). The old arm named an
+                 `__array_index` symbol no backend defines. *)
+              pointer_element_addr (convert_expr arr) (convert_expr idx) element
+          | _ -> App ("__array_index", [ convert_expr arr; convert_expr idx ])))
   | Mt.MSpanIndex (span, idx, _) -> App ("__span_index", [convert_expr span; convert_expr idx])
 
 (* A literal written straight into an argument position is converted against
@@ -1471,6 +1538,13 @@ let rec convert_stmt (stmt: Mt.mstmt): CpsGen.cps_stmt =
       let body_stmt = convert_stmt body in
       let combined = List.fold_right (fun s acc -> Block (s, acc)) binding_stmts body_stmt in
       Block (tmp_let, combined)
+  | Mt.MAssign (Mt.MArrayIndex (base, idx, _), src) when is_tile_access base idx ->
+      (* The tile's element is a register, so the write is an assignment to it
+         and the buffer is never touched. *)
+      let tile = Option.get (tile_of_base base) in
+      let index = Option.get (int_constant idx) in
+      let element = pointee_type (deref_ty (get_expr_type base)) in
+      Assign (tile_var tile index, narrow_float_literal element src)
   | Mt.MAssign (dest, src) ->
       let dest_expr = convert_expr dest in
       let src_expr = narrow_float_literal (get_expr_type dest) src in
@@ -1498,6 +1572,15 @@ let rec convert_stmt (stmt: Mt.mstmt): CpsGen.cps_stmt =
        | None ->
            register_checked_owned (ident_string (original_name q)) src;
            Assign (ident_string (original_name q), narrow_float_literal (local_type q) src))
+  | Mt.MInitialAssign (q, src)
+    when (match Hashtbl.find_opt static_tiles (ident_string (original_name q)) with
+          | Some _ -> RegTile.tile_alloc src <> None
+          | None -> false) ->
+      (* The buffer this would allocate was recognized as a static tile: its
+         elements are the registers, so there is nothing to allocate and
+         nothing to point at. The `MLet` arm already emitted the pointer as a
+         dead zero. *)
+      Skip
   | Mt.MInitialAssign (q, src) ->
       (match caller_release_setup src with
        | Some (setup, ret_name) ->
@@ -1694,9 +1777,32 @@ and zero_value (ty: CpsGen.cps_type): CpsGen.cps_expr =
    registers. The sandbox lowering is excluded deliberately — it emits the
    checked load/store intrinsics, and a tile that never touches memory has no
    checked access to emit, so the LFI IR shape must not change underneath it. *)
+let rec collect_borrow_origins (stmt: Mt.mstmt) : unit =
+  (match stmt with
+   | Mt.MBorrow { original; rename; body; _ } ->
+       Hashtbl.replace borrow_origins (ident_string rename) (ident_string original);
+       collect_borrow_origins body
+   | _ -> ());
+  match stmt with
+  | Mt.MSkip | Mt.MAssign _ | Mt.MAssignVar _ | Mt.MInitialAssign _
+  | Mt.MDiscarding _ | Mt.MReturn _ | Mt.MLetTmp _ | Mt.MAssignTmp _
+  | Mt.MBorrow _ -> ()
+  | Mt.MLet (_, _, body) | Mt.MDestructure (_, _, body) -> collect_borrow_origins body
+  | Mt.MWhile (_, branch) | Mt.MFor (_, _, _, branch) -> collect_borrow_origins branch
+  | Mt.MIf (_, then_branch, else_branch) ->
+      collect_borrow_origins then_branch;
+      collect_borrow_origins else_branch
+  | Mt.MCase (_, whens, _) ->
+      List.iter (fun (Mtast.MTypedWhen (_, _, branch)) -> collect_borrow_origins branch) whens
+  | Mt.MBlock (first, second) ->
+      collect_borrow_origins first;
+      collect_borrow_origins second
+
 let prepare_tiles (body: Mt.mstmt) : unit =
   Hashtbl.reset static_tiles;
   Hashtbl.reset tile_temps;
+  Hashtbl.reset borrow_origins;
+  collect_borrow_origins body;
   if not (sandbox_lowering ()) then
     List.iter
       (fun (tile: RegTile.tile) ->

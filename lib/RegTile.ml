@@ -91,22 +91,37 @@ let binds (name: string) (id: identifier) : bool = ident_string id = name
 
 let binds_q (name: string) (q: qident) : bool = ident_string (original_name q) = name
 
-(* Every use of `name` in `body`, resolved to an index when it is one. *)
+(* Every use of `name` in `body`, resolved to an index when it is one.
+
+   A path expression is desugared into a borrow of the variable, so an index
+   arrives as `MArrayIndex` over the borrow's *temporary* and the buffer's own
+   name is one `MBorrow` up. The renames in scope are tracked here so a write
+   (`t[0] := v`) counts as a use of `t`, which is what the recognizer needs in
+   order to refuse — or accept — the whole tile. *)
 type occurrence = Static of int | Other
 
 let occurrences (name: string) (body: mstmt) : occurrence list =
   let found = ref [] in
   let note o = found := o :: !found in
+  let renames : (string * string) list ref = ref [] in
+  let rec resolve (n: string) (depth: int) : string =
+    if depth > 8 then n
+    else
+      match List.assoc_opt n !renames with
+      | Some origin -> resolve origin (depth + 1)
+      | None -> n
+  in
+  let names (q: string) : bool = resolve q 0 = name in
   let rec expr_iter (e: mexpr) : unit =
     match e with
-    | MLocalVar (q, _) -> if binds name q then note Other
-    | MTemporary (q, _) -> if binds name q then note Other
+    | MLocalVar (q, _) -> if names (ident_string q) then note Other
+    | MTemporary (q, _) -> if names (ident_string q) then note Other
     | MArrayIndex (base, idx, _) | MSpanIndex (base, idx, _) -> (
         (* The base is consumed here, so a tile access is classified once and
            never also counted as a bare use of the pointer. *)
         note_base base idx
         )
-    | MDeref (MLocalVar (q, _)) -> if binds name q then note (Static 0)
+    | MDeref (MLocalVar (q, _)) -> if names (ident_string q) then note (Static 0)
     | MNilConstant | MBoolConstant _ | MIntConstant _ | MFloatConstant _
     | MStringConstant _ | MConstVar _ | MParamVar _ | MGenericFunVar _
     | MConcreteFunVar _ | MSizeOf _ -> ()
@@ -132,7 +147,7 @@ let occurrences (name: string) (body: mstmt) : occurrence list =
         expr_iter inner
   and note_base (base: mexpr) (idx: mexpr) : unit =
     match base with
-    | MLocalVar (q, _) when binds name q -> (
+    | MLocalVar (q, _) when names (ident_string q) -> (
         match constant_index idx with
         | Some k -> note (Static k)
         | None -> note Other)
@@ -149,7 +164,7 @@ let occurrences (name: string) (body: mstmt) : occurrence list =
         expr_iter left;
         expr_iter right
     | MAssignVar (q, value) | MInitialAssign (q, value) ->
-        if binds_q name q then note Other;
+        if names (ident_string (original_name q)) then note Other;
         expr_iter value
     | MIf (condition, then_branch, else_branch) ->
         expr_iter condition;
@@ -165,7 +180,13 @@ let occurrences (name: string) (body: mstmt) : occurrence list =
         expr_iter from_value;
         expr_iter to_value;
         stmt_iter branch
-    | MBorrow { body; _ } -> stmt_iter body
+    | MBorrow { original; rename; body; _ } ->
+        (* `&t` lowers to a temporary bound to `t`'s value, so uses inside the
+           body name the temporary. *)
+        let saved = !renames in
+        renames := (ident_string rename, ident_string original) :: saved;
+        stmt_iter body;
+        renames := saved
     | MBlock (first, second) ->
         stmt_iter first;
         stmt_iter second
@@ -186,13 +207,27 @@ let rec first_stmt (s: mstmt) : mstmt =
    starts after it — counting it would refuse every tile. *)
 let drop_first (s: mstmt) : mstmt = match s with MBlock (_, rest) -> rest | _ -> MSkip
 
+(* The allocation a `let`/`var` binding is initialised from. A `let` hoists
+   its initialiser into a temporary (`x := tmp`, `tmp := @embed(...)`); a `var`
+   keeps the embed in the initial assignment itself, so both shapes are the
+   same anchor. The second component is the temporary the lowering must
+   decline, or the tile's own name when there is none. *)
+let anchor_of (allocs: (string, mono_ty * int) Hashtbl.t) (name: identifier) (rhs: mexpr)
+    : ((mono_ty * int) * string) option =
+  match rhs with
+  | MTemporary (tmp, _) -> (
+      match Hashtbl.find_opt allocs (ident_string tmp) with
+      | Some entry -> Some (entry, ident_string tmp)
+      | None -> None)
+  | _ -> Option.map (fun entry -> (entry, ident_string name)) (tile_alloc rhs)
+
 let tile_of_let (allocs: (string, mono_ty * int) Hashtbl.t) (name: identifier) (body: mstmt) :
     tile option =
   match first_stmt body with
-  | MInitialAssign (q, MTemporary (tmp, _)) when binds_q (ident_string name) q -> (
-      match Hashtbl.find_opt allocs (ident_string tmp) with
+  | MInitialAssign (q, rhs) when binds_q (ident_string name) q -> (
+      match anchor_of allocs name rhs with
       | None -> None
-      | Some (pointer_ty, len) -> (
+      | Some ((pointer_ty, len), tmp_name) -> (
           match element_of pointer_ty with
           | None -> None
           | Some element -> (
@@ -220,7 +255,7 @@ let tile_of_let (allocs: (string, mono_ty * int) Hashtbl.t) (name: identifier) (
                       Some
                         {
                           t_name = ident_string name;
-                          t_tmp = ident_string tmp;
+                          t_tmp = tmp_name;
                           t_dtype = dtype;
                           t_len = len;
                           t_size = size;

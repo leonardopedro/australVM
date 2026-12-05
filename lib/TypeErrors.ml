@@ -617,3 +617,27 @@ let cant_index_not_span (ty: ty) =
       Type ty;
       Text " is not a span."
     ]
+
+(* A raw pointer index is an unchecked load or store: there is no length, no
+   null check and no borrow, so the language only lets a module that said
+   `pragma Unsafe_Module;` use it. *)
+let pointer_index_needs_unsafe (ty: ty) =
+  austral_raise TypeError [
+      Text "I can't index the type ";
+      Type ty;
+      Text " here, because a raw pointer index is unchecked and this module is \
+            safe. Add `pragma Unsafe_Module;` at the top of the module, or \
+            index a `Span` (see `Austral.Memory.span`), which carries the \
+            bounds and the borrow."
+    ]
+
+(* `Pointer[T]` is the read-only half of the buffer protocol (`Address[T]` is
+   the mutable one), so a write through one is a type error rather than an
+   unchecked store the language pretends is checked. *)
+let pointer_index_read_only (ty: ty) =
+  austral_raise TypeError [
+      Text "Can't assign through the type ";
+      Type ty;
+      Text ", which is read-only. `Pointer` is the immutable half of the \
+            buffer protocol; index an `Address` to write through a raw buffer."
+    ]
