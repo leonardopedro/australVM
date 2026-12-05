@@ -786,6 +786,48 @@ impl ModuleHost {
         crate::ui::patch_from_ring(arena, page.layout, page.generation, mount, policy)
     }
 
+    /// PLAN_lfi.md L12 stage B: pop and admit the GPU batch a ring module
+    /// pushed into the page [`Self::hand_ring_page`] gave it.
+    ///
+    /// The host decides the tier here as well, in both directions: a manifest
+    /// that did not ask for `[limits] gpu = "batch"` has no batch path, and one
+    /// that asked gets `LFI-7155` unless the host granted it (as at load). The
+    /// budget is the host's, never the message's, and the page is the one the
+    /// host installed, so a batch is admitted from bytes the module can no
+    /// longer reach.
+    #[cfg(feature = "gpu-batch")]
+    pub fn admit_gpu_batch(
+        &self,
+        manifest: &ModuleManifest,
+        page: &RingPage,
+        artifacts: &avm_gpu::batch::Artifacts,
+        limits: &avm_gpu::run::LimitsView,
+        budget: &avm_gpu::batch::BatchBudget,
+    ) -> Result<avm_gpu::batch::AdmittedBatch, String> {
+        if !manifest.gpu_batch {
+            return Err(format!(
+                "LFI-7155: module '{}' does not ask for [limits] gpu = \"batch\", so this \
+                 host does not admit a GPU batch from it",
+                manifest.name
+            ));
+        }
+        self.check_gpu_grant(manifest)?;
+        // SAFETY: `hand_ring_page` allocated exactly `layout.span()` bytes at
+        // `base` inside the module's installed arena and gave them back only as
+        // this `RingPage`; the module's `Ring` is linear, so no other reference
+        // to the range exists while the host pops a message out of it.
+        let arena =
+            unsafe { std::slice::from_raw_parts_mut(page.base as *mut u8, page.layout.span()) };
+        crate::gpu_batch::admit_from_ring(
+            arena,
+            page.layout,
+            page.generation,
+            artifacts,
+            limits,
+            budget,
+        )
+    }
+
     /// H8: resolve the module's runtime archetype through the registered
     /// harness resolver. `approved` is the module's own `[module] archetypes`
     /// allowlist (operator config may add to it); the module's `[module]

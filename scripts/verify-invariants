@@ -4309,7 +4309,10 @@ check "LFI: a GPU batch's dispatch, sample and byte budgets are enforced (L12)" 
         && grep -q 'ipc::ring_pop(arena, layout, generation)' '$repo_root/safestos/cranelift/src/gpu_batch.rs' \
         && grep -q 'table.recv(handle, session)' '$repo_root/safestos/cranelift/src/gpu_batch.rs' \
         && grep -q 'admit(artifacts, &batch, limits, budget)' '$repo_root/safestos/cranelift/src/gpu_batch.rs' \
+        && grep -q 'fn admit_gpu_batch' '$repo_root/safestos/cranelift/src/module.rs' \
+        && grep -q 'crate::gpu_batch::admit_from_ring' '$repo_root/safestos/cranelift/src/module.rs' \
         && grep -q 'fn a_message_that_is_not_exactly_one_batch_field_is_refused' '$repo_root/safestos/cranelift/tests/gpu_batch.rs' \
+        && grep -q 'fn a_gpu_batch_is_admitted_from_the_hosts_own_ring_page' '$repo_root/safestos/cranelift/tests/module_tests.rs' \
         && grep -q 'fn a_batch_over_the_dispatch_budget_is_refused' '$repo_root/safestos/gpu/tests/batch.rs' \
         && grep -q 'fn a_batch_over_the_sample_budget_is_refused' '$repo_root/safestos/gpu/tests/batch.rs' \
         && grep -q 'fn a_transported_batch_over_the_hosts_budget_is_limit_refused' '$repo_root/safestos/cranelift/tests/gpu_batch.rs'"

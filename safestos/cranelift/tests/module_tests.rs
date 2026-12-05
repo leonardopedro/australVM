@@ -262,6 +262,68 @@ fn the_gpu_tier_is_granted_by_the_host_not_claimed_by_the_manifest() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// L12: the host-side entry point for a ring module's batch. The tier is
+/// decided here in both directions (a manifest that did not ask has no batch
+/// path; one that asked gets `LFI-7155` unless the host granted it), and a
+/// granted host reads the page the host itself installed — an empty ring is a
+/// refusal, not an empty batch.
+#[cfg(feature = "gpu-batch")]
+#[test]
+fn a_gpu_batch_is_admitted_from_the_hosts_own_ring_page() {
+    use austral_cranelift_bridge::ipc::{ring_init, RingLayout};
+    use austral_cranelift_bridge::module::{ModuleHost, ModuleManifest, RingPage};
+    use avm_gpu::batch::{Artifacts, BatchBudget};
+    use avm_gpu::run::LimitsView;
+
+    let asked = ModuleManifest::from_toml_str(
+        "[module]\nname = \"gpu_mod\"\nversion = \"0.1.0\"\n\n[limits]\ngpu = \"batch\"\n",
+    )
+    .unwrap();
+    let not_asked =
+        ModuleManifest::from_toml_str("[module]\nname = \"gpu_mod\"\nversion = \"0.1.0\"\n")
+            .unwrap();
+    let artifacts = Artifacts::new();
+    let limits = LimitsView {
+        max_buffer_size: 1 << 30,
+        max_storage_buffer_binding_size: 1 << 28,
+        max_compute_workgroups_per_dimension: 65_535,
+        max_compute_workgroup_size_x: 256,
+    };
+    let budget = BatchBudget::default();
+
+    let layout = RingLayout::new(4, 1024);
+    let mut page_mem = vec![0u8; layout.span()];
+    ring_init(&mut page_mem, layout, 7).unwrap();
+    let page = RingPage {
+        base: page_mem.as_mut_ptr() as u64,
+        layout,
+        generation: 7,
+    };
+
+    let host = ModuleHost::new();
+    let error = host
+        .admit_gpu_batch(&not_asked, &page, &artifacts, &limits, &budget)
+        .unwrap_err();
+    assert!(error.starts_with("LFI-7155"), "{error}");
+    assert!(error.contains("does not ask"), "{error}");
+
+    let error = host
+        .admit_gpu_batch(&asked, &page, &artifacts, &limits, &budget)
+        .unwrap_err();
+    assert!(error.starts_with("LFI-7155"), "{error}");
+    assert!(error.contains("does not grant"), "{error}");
+
+    let mut granting = ModuleHost::new();
+    granting.set_gpu_allowed(true);
+    let error = granting
+        .admit_gpu_batch(&asked, &page, &artifacts, &limits, &budget)
+        .unwrap_err();
+    assert!(
+        error.contains("the ring holds no GPU batch to admit"),
+        "{error}"
+    );
+}
+
 #[test]
 fn load_and_call_multiple_times() {
     use austral_cranelift_bridge::module::ModuleHost;

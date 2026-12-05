@@ -94,7 +94,8 @@ device), and reconciled with
     module-facing calls stay the manifest-gated `rs_gpu_*` in
     `safestos/gpu/src/service.rs`. The tier is host-granted (`[limits] gpu`,
     `LFI-7155`) and the transport glue (`src/gpu_batch.rs`, feature `gpu-batch`)
-    pops the field from a ring slot or a port inbox and calls `batch::admit`.
+    pops the field from a ring slot or a port inbox and calls `batch::admit`,
+    reached from the host through `ModuleHost::admit_gpu_batch`.
     Still unbuilt: timing suppression and the replayer process split (§L12
     stage C, device work).
   - **L10–L11:** Android UI / scaling measurements on device.
@@ -1115,8 +1116,17 @@ refuses — and neither plan claims the other's evidence.
   one bytes field, decode, and call `batch::admit` with the host's budget;
   `tests/gpu_batch.rs` admits one batch over both sinks, refuses an extra field
   and an empty ring, and checks a budget refusal arrives as `LIMIT_REFUSED`.
+  The host-side door is `ModuleHost::admit_gpu_batch` — the batch analogue of
+  `mount_ui` — which re-decides the tier in both directions (a manifest that
+  did not ask for `[limits] gpu` has no batch path, one that asked gets
+  `LFI-7155` unless the host granted it) and pops from the page the host
+  installed; `tests/module_tests.rs` decides those two refusals and that a
+  granted host reaches the ring and refuses an empty one. A host loop that
+  pumps the ring on its own is still not written (the same is true of the L10
+  `mount_ui` sink), so that remains a staging-C item.
   The gate pins the grant (`LFI: the GPU batch tier is granted by the host, not
-  claimed by the manifest (L12)`) and the three caps plus the transport (`LFI:
+  claimed by the manifest (L12)`) and the three caps, the transport and its
+  `ModuleHost::admit_gpu_batch` door (`LFI:
   a GPU batch's dispatch, sample and byte budgets are enforced (L12)`);
   `scripts/w3-drift-controls lfi-tier-refusal` is the negative control and now
   inverts both tier conditions (ring and GPU) in one copy of `module.rs`,
