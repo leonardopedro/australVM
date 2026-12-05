@@ -29,10 +29,12 @@ orchestrator, and reconciles all shared seams with
   0.131 → 0.138 bump, wired into `verify-invariants`) and `umbrella doctor`
   (`umbrella/src/doctor.rs`, now with the descriptor/runtime ABI comparison)
   and the `PKG07` strict build policy (`--deny-build-overrides`) have landed,
-  as have provider sha256/`DT_NEEDED` identity, stale-on-disk artifact
-  detection in `doctor`, and a relocatable install prefix
-  (`scripts/install-umbrella`); open-fd pinning, `avm-manifest` integration,
-  and item 3's `RUSTFLAGS`/`LD_PRELOAD` tampering tests remain open.
+  as have provider sha256/`DT_NEEDED` identity (with immutable, content-addressed
+  staging before mapping), stale-on-disk artifact detection in `doctor`, a
+  relocatable install prefix (`scripts/install-umbrella`), and the item 3
+  `RUSTFLAGS`/`LD_PRELOAD` tampering tests; `avm-manifest` integration, versioned
+  on-disk ABI symbols, and the mismatched on-disk handshake refusal remain
+  open.
 - **Shared seams shipped:** Distributed D08/D09/D17/D18 (`umbrella/src/{project,trust,frontend,main}.rs`,
   `umbrella/modules/{distributed_io,DistributedRequest.aum}`,
   `umbrella/tests/{distributed_request,distributed_tls}.rs`) and GPU G14
@@ -1949,9 +1951,9 @@ UTC.
 **Status:** `implemented with gaps` (started 2026-12-04: item 1's lockfile
 identity half, provider sha256/`DT_NEEDED` identity and strict build policy, and
 item 2's `umbrella doctor` diagnosis, stale-on-disk detection and relocatable
-prefix are in, as is item 3's `LD_PRELOAD`/loader tampering test; open-fd
-pinning, `avm-manifest`/`D24` alignment, versioned on-disk ABI symbols, and the
-mismatched on-disk handshake refusal remain).
+prefix are in, as are item 3's `LD_PRELOAD`/loader tampering test and immutable
+provider staging before mapping; `avm-manifest`/`D24` alignment, versioned
+on-disk ABI symbols, and the mismatched on-disk handshake refusal remain).
 **Depends:** U05/U06b/U07/U08/U10/U10b/U18.
 **Findings:** UR13/UR15/UR22. **Cases:** PKG01–PKG03/PKG07, AUT05.
 **Files:** **new** `umbrella doctor` command, bundle/install layout,
@@ -2037,8 +2039,24 @@ identity differs from the built bytes, so a swap between build and store is a
 refusal rather than a mislabelled entry. A prebuilt provider (build not
 authorized) is identified the same way. Measured: `cargo test --locked --offline
 --lib -- elf::` 6 passed; full `--lib` 185 passed. **Limit:** the list is
-recorded, not resolved against a pinned loader path, and open-fd pinning (the
-TOCTOU window between identity and `dlopen`) is still open.
+recorded, not resolved against a pinned loader path.
+
+**Landed (2026-12-05, item 1's immutable provider staging):** identity alone
+left the window between the digest read and `dlopen` open. `elf::stage_pinned`
+now copies the identified bytes into a directory this process owns, under the
+file name `<sha256>.so`, read-only, published by atomic rename; the copy is
+re-read when its name already exists and a name that does not hold its bytes is
+a refusal. `main` maps that path (and the adapter crate links it), so the
+loader opens our copy rather than the build or cache path a second writer could
+replace; bytes that changed between identification and staging are refused by
+name. With a cache root the copy lives under `<cache>/providers/` (a stable path
+across runs); without one it lives in a private staging directory retained for
+the process. Measured: `--test scalar_roundtrip` 3 passed (including the live
+JIT run through generated adapters, so mapping and linkage both follow the
+pinned path); `--lib -- elf::` 7 passed; full `--lib` 187 passed. **Limit:** a
+writer able to write the pinned directory could still rename over the target;
+holding the mapping open by fd (`/proc/self/fd/<n>`) would close that residual
+window too.
 
 **Landed (2026-12-05, item 2's stale-artifact detection):** `doctor` resolved
 the bridge only as `safestos/cranelift/target/release/…`, so a prefix or a
@@ -2329,7 +2347,7 @@ stated profile`; `experimental/unsupported`.
 | Shared seams: Distributed (`D08`/`D09`/`D17`/`D18`) & GPU (`G14`) | — | verified within stated scope (`D24` pending) | `umbrella/modules/{distributed_io,DistributedRequest.aum,GpuService.aum}`, `umbrella/tests/distributed_{request,tls}.rs` | `distributed_request` (1); `distributed_tls` (2); `G14` via `gpu.yml`; `D18` via `check-verification-profile` | Per-instance identity, pinned build/load, mTLS linear remote handles, `--liquid-required`, GPU service | `D24` claim/artifact manifest integrates in U25 |
 | U23 supervised workers | RUN01–RUN03/RUN06, API06 | implemented with gaps | `umbrella/src/worker.rs`, `umbrella/src/bin/umbrella_worker.rs`, `umbrella/tests/{worker_ipc,supervised}.rs` | `python3 scripts/test-umbrella --lane build --json` → 30/30 cases (2026-11-29; `SUITE_CAPSTD` re-run alone: 447 s) | One native generation per process; faults, deadlines, group kill, effects and capability verbs measured through the worker | Callback deadlock unreachable (no callback ABI); multi-module bundles refused; `revoke_all` has no module verb |
 | U24 fuzz, sanitize and mutation controls | HAR04, CPS05 | passed within stated profile | `umbrella/tests/fuzz_{frames,project,cli,cargo,descriptors}.rs`, `safestos/cranelift/tests/cps_fuzz.rs`, `safestos/adapter-rt/tests/fuzz_{status,handle_words}.rs`, `scripts/umbrella-mutation-controls`, `scripts/test-umbrella` (`robustness`/`mutation`/`nightly` lanes), `fuzz/fuzz_targets/{cargo_stream,descriptor,frames,project_json,cli,capabilities,net_policy,cache_key,preflight,trust_record}.rs` | `python3 scripts/test-umbrella --lane robustness --json` → 8/8 cases (2026-11-30); `--lane mutation --json` → 10/10 (1 160 624.8 ms); `--lane nightly --json` → 5/5 (181 208.2 ms); `--lane build --json` → 30/30, 0 fail, 0 gap, 3 426 921.4 ms (2026-12-01, identity `8dc6dfa9f18f`; an earlier attempt hit a full disk and a later one the lock entry `ef816085` deleted, both rerun green after restoring `unfer_protocol` in the bridge lock); `cargo +nightly fuzz run {cargo_stream,descriptor,frames} --fuzz-dir fuzz` → 200 986 / 223 068 / 231 396 execs, 0 crashes; 180 s runs (2026-12-01) → `descriptor` 1 169 929, `frames` 1 377 318 and `cli` 824 397 execs clean, `project_json` and `cargo_stream` crashed on real findings (fixed: TOML escaping in `auth_engine`; the cargo target's assertion decoded from the stream), then 120 s reruns of both → 565 946 / 713 897 execs, 0 crashes; minimized seed corpora 4 592 files (the `capabilities` and `net_policy` targets added 180 s / 1 310 651 and 1 320 218 exec runs, exit 0, minimized to a fixed point of 1 015 files; `net_policy`'s two runner failures found two parser defects (empty bracketed host, untrimmed host) and its corpus is now 1 505 files); `cargo +nightly miri test` adapter-rt 39 + `fuzz_frames` 3; ASan adapter-rt 39, umbrella lib 158, `worker_ipc` 19, no report | Fixed-seed corpora over IPC frames, CPS IR, project JSON, CLI, Cargo stream, descriptor text, status words and handle words; 10/10 mutation controls verify their detector and restore the tree; Miri/ASan are pinned lane cases with a runtime-announcement control | The fixed-seed corpora are not coverage-guided (a failure prints seed/shape/input); the coverage-guided `fuzz/` targets are bounded smoke runs with minimized committed corpora and saved crash inputs, and the weekly CI workflow's first runner run (push `46456682893`) passed `nightly-lane` but failed `fuzz` because the committed loop omitted `--fuzz-dir fuzz` (`Error: could not find a cargo project`), a fix that is in the working tree but uncommitted; a dispatch was not possible here (no `gh`/token); `std` uninstrumented, Cranelift/JIT and `supervised` outside Miri/ASan; nightly is not provisioned by the harness (explained gap) |
-| U25 lockfile/provider identity, stale detection & relocatable prefix | PKG01–03/PKG07, AUT05 | implemented with gaps | `umbrella/Cargo.lock`, `fuzz/Cargo.lock` regenerated to cranelift 0.138; `scripts/check-lockfiles`; `umbrella/src/doctor.rs` (`Action::Doctor`, the ABI comparison), `umbrella/src/interface.rs`'s equality test; `umbrella/src/cargo.rs` `deny_build_overrides`, `umbrella/src/{cli,main}.rs`, `umbrella/tests/cli.rs`; `umbrella/src/{elf,layout,doctor,process}.rs`, `umbrella/tests/{install_prefix,cli}.rs`, `scripts/install-umbrella` | `bash scripts/check-lockfiles` (2 pass, exit 0); `--selftest` (3/3); gate `[pass] U25: …`; `cargo test --locked --offline --lib doctor::` (6 passed), the CLI test (1) and the ABI test (1); `cargo test --locked --offline --lib -- cargo:: cli::` (41 passed); `cargo test --locked --offline --test cli` (11 passed, the loader-tampering case included); `cargo test --locked --offline --test install_prefix` (3 passed: the moved prefix finds every piece, and the installer refuses a missing front-end and a missing `--prefix`); `cargo test --no-default-features --lib -- --list` (186 tests); `python3 scripts/test-umbrella --case SUITE_UMBRELLA_INSTALL_PREFIX --strict --json` (1 pass, 3 tests); `python3 scripts/test-umbrella --case ASAN_UMBRELLA_LIB --strict --json` (1 pass, `asan: 186 passed`) | A lock that no longer satisfies its manifest is refused; a missing front-end/bridge fails `doctor`, a missing adapter runtime warns; a descriptor ABI that disagrees with the linked encoder exits 1; `--deny-build-overrides` refuses `RUSTFLAGS`/`RUSTC`/`CARGO_BUILD_TARGET` and `.cargo/config{,.toml}` before cargo spawns | open-fd pinning, versioned on-disk ABI symbols, `avm-manifest`/D24 alignment and the mismatched on-disk handshake refusal are still pending |
+| U25 lockfile/provider identity, stale detection & relocatable prefix | PKG01–03/PKG07, AUT05 | implemented with gaps | `umbrella/Cargo.lock`, `fuzz/Cargo.lock` regenerated to cranelift 0.138; `scripts/check-lockfiles`; `umbrella/src/doctor.rs` (`Action::Doctor`, the ABI comparison), `umbrella/src/interface.rs`'s equality test; `umbrella/src/cargo.rs` `deny_build_overrides`, `umbrella/src/{cli,main}.rs`, `umbrella/tests/cli.rs`; `umbrella/src/{elf,layout,doctor,process}.rs`, `umbrella/tests/{install_prefix,cli}.rs`, `scripts/install-umbrella` | `bash scripts/check-lockfiles` (2 pass, exit 0); `--selftest` (3/3); gate `[pass] U25: …`; `cargo test --locked --offline --lib doctor::` (6 passed), the CLI test (1) and the ABI test (1); `cargo test --locked --offline --lib -- cargo:: cli::` (41 passed); `cargo test --locked --offline --test cli` (11 passed, the loader-tampering case included); `cargo test --locked --offline --test install_prefix` (3 passed: the moved prefix finds every piece, and the installer refuses a missing front-end and a missing `--prefix`); `cargo test --locked --offline --test scalar_roundtrip` (3 passed, including the live JIT run through generated adapters, which now maps the pinned provider); `cargo test --no-default-features --lib -- --list` (187 tests); `python3 scripts/test-umbrella --case SUITE_UMBRELLA_INSTALL_PREFIX --strict --json` (1 pass, 3 tests); `python3 scripts/test-umbrella --case ASAN_UMBRELLA_LIB --strict --json` (1 pass, `asan: 187 passed`) | A lock that no longer satisfies its manifest is refused; a missing front-end/bridge fails `doctor`, a missing adapter runtime warns; a descriptor ABI that disagrees with the linked encoder exits 1; `--deny-build-overrides` refuses `RUSTFLAGS`/`RUSTC`/`CARGO_BUILD_TARGET` and `.cargo/config{,.toml}` before cargo spawns | versioned on-disk ABI symbols, `avm-manifest`/D24 alignment and the mismatched on-disk handshake refusal are still pending; a writer inside the pinned directory could still rename over the copy (fd-held mapping would close that) |
 | U25 remaining + U26–U32 (excl. U32a/U32b) | PKG04–07, API08, ORC01–06 | pending | — | — | — | Remaining production & optional extension work |
 
 Copyable assignment prompt for the next execution turn:

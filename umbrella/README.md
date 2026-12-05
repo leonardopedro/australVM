@@ -82,7 +82,11 @@ sources beside it fails (naming the newer source and the rebuild), while an
 installed prefix, which has no sources, says freshness is not comparable.
 
 A run prints the selected provider's identity — `sha256` and `DT_NEEDED` — and
-carries it in the `artifact` JSON event as `provider{path,sha256,needed}`.
+carries it in the `artifact` JSON event as `provider{path,sha256,needed}`. It
+maps that identity from a read-only, content-addressed copy (`<sha256>.so` under
+`<cache>/providers/`, or private staging without a cache) rather than the build
+path, so a replacement between identification and `dlopen` is refused or not
+seen.
 `scripts/install-umbrella --prefix DIR` stages a relocatable prefix
 (`bin/umbrella`, `bin/austral`, `lib/libaustral_cranelift_bridge.so`,
 `lib/libavm_adapter_rt.rlib`); the driver finds its front-end beside itself, so

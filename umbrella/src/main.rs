@@ -334,6 +334,29 @@ fn build_wrapper_document(
     Ok((adapters.len(), built.path, built.exports))
 }
 
+/// Copy the identified provider into an immutable, content-addressed location
+/// and return the path to map. With a cache root the copy lives under
+/// `<cache>/providers/`, so its path is stable across runs; without one it goes
+/// into a private staging directory retained for the rest of the process.
+fn pin_provider(
+    provider: &std::path::Path,
+    identity: &elf::Identity,
+    cache_root: Option<&std::path::Path>,
+) -> Result<PathBuf, String> {
+    match cache_root {
+        Some(root) => elf::stage_pinned(provider, &root.join("providers"), identity),
+        None => {
+            let mut stage = umbrella::staging::Staging::create("provider-pin")
+                .map_err(|e| format!("cannot stage the pinned provider: {e}"))?;
+            let pinned = elf::stage_pinned(provider, stage.path(), identity)?;
+            // Retain the directory: the mapping must outlive every use for the
+            // whole process, not just this call.
+            stage.retain();
+            Ok(pinned)
+        }
+    }
+}
+
 /// 1. cargo build the crate and hand back its cdylib path.
 ///
 /// U05: the artifact is identified, not guessed. `cargo metadata --no-deps`
@@ -952,6 +975,17 @@ fn main() {
             artifact_identity.summary()
         );
     }
+
+    // 1b. U25: map the bytes that were identified, not whatever the path holds
+    //     when the loader opens it. A content-addressed, read-only copy in a
+    //     directory this process owns closes the replace window between the
+    //     identity read and `dlopen`, and the adapter crate links that same
+    //     pinned path, so the loader reuses this image rather than a second
+    //     copy under the build path.
+    let cdylib = match pin_provider(&cdylib, &artifact_identity, cache_root.as_deref()) {
+        Ok(path) => path,
+        Err(e) => die(e),
+    };
 
     // 2. explicit provider admission → declared exports bound to the exact
     //    admitted image and registered before the JIT initializes. The identity

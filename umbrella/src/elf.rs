@@ -48,14 +48,13 @@ impl Identity {
 pub fn identity(path: &Path) -> Result<Identity, String> {
     let bytes = std::fs::read(path)
         .map_err(|e| format!("cannot read artifact {}: {e}", path.display()))?;
-    let sha256 = sha256_bytes(&bytes);
+    identity_of(&bytes).map_err(|e| format!("cannot read the identity of {}: {e}", path.display()))
+}
+
+fn identity_of(bytes: &[u8]) -> Result<Identity, String> {
+    let sha256 = sha256_bytes(bytes);
     if cfg!(target_os = "linux") {
-        let needed = needed(&bytes).map_err(|e| {
-            format!(
-                "cannot read the native dependencies of {}: {e}",
-                path.display()
-            )
-        })?;
+        let needed = needed(bytes)?;
         Ok(Identity { sha256, needed })
     } else {
         Ok(Identity {
@@ -63,6 +62,78 @@ pub fn identity(path: &Path) -> Result<Identity, String> {
             needed: Vec::new(),
         })
     }
+}
+
+/// Copy `source` into `dir` under its own digest and make the copy read-only,
+/// returning the path to map.
+///
+/// This closes the window between reading an identity and mapping the bytes:
+/// the path the loader opens is our own content-addressed copy, created in a
+/// directory this process owns, rather than the build or cache path a second
+/// writer could replace in between. The name *is* the digest, so a second call
+/// with the same bytes reuses the copy; a target of that name holding different
+/// bytes is a refusal, never an overwrite.
+pub fn stage_pinned(
+    source: &Path,
+    dir: &Path,
+    expected: &Identity,
+) -> Result<PathBuf, String> {
+    let mut file = std::fs::File::open(source)
+        .map_err(|e| format!("cannot open artifact {}: {e}", source.display()))?;
+    let mut bytes = Vec::new();
+    std::io::Read::read_to_end(&mut file, &mut bytes)
+        .map_err(|e| format!("cannot read artifact {}: {e}", source.display()))?;
+    let identity = identity_of(&bytes)
+        .map_err(|e| format!("cannot read the identity of {}: {e}", source.display()))?;
+    if identity.sha256 != expected.sha256 {
+        return Err(format!(
+            "{} changed between identification (sha256 {}) and staging (sha256 {}); \
+             refusing to map bytes other than the ones that were identified",
+            source.display(),
+            expected.sha256,
+            identity.sha256
+        ));
+    }
+    std::fs::create_dir_all(dir)
+        .map_err(|e| format!("cannot create the pinned directory {}: {e}", dir.display()))?;
+    let target = dir.join(format!("{}.so", identity.sha256));
+    if target.exists() {
+        let existing = std::fs::read(&target)
+            .map_err(|e| format!("cannot read pinned artifact {}: {e}", target.display()))?;
+        if sha256_bytes(&existing) != identity.sha256 {
+            return Err(format!(
+                "pinned artifact {} does not hold the bytes its name records (sha256 {}); \
+                 refusing to map it",
+                target.display(),
+                identity.sha256
+            ));
+        }
+        return Ok(target);
+    }
+    let tmp = dir.join(format!(
+        ".tmp-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    std::fs::write(&tmp, &bytes)
+        .map_err(|e| format!("cannot write pinned artifact {}: {e}", tmp.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o444))
+            .map_err(|e| format!("cannot make pinned artifact read-only: {e}"))?;
+    }
+    // An atomic rename onto the digest name: a concurrent run staging the same
+    // bytes publishes an identical file, so whichever rename lands last is the
+    // same content.
+    std::fs::rename(&tmp, &target).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("cannot publish pinned artifact {}: {e}", target.display())
+    })?;
+    Ok(target)
 }
 
 /// The `DT_NEEDED` names of an ELF image, in dynamic-section order.
@@ -379,6 +450,60 @@ mod tests {
         assert_eq!(found.needed, vec!["libc.so.6", "libgcc_s.so.1"]);
         assert!(found.summary().contains(&found.sha256));
         assert!(found.summary().contains("libc.so.6"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn staging_copies_the_artifact_under_its_digest_and_freezes_it() {
+        let dir = std::env::temp_dir().join(format!(
+            "umbrella-pin-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("libbuilt.so");
+        let bytes = image();
+        std::fs::write(&source, &bytes).unwrap();
+        let pinned_dir = dir.join("providers");
+        let identity = identity(&source).unwrap();
+
+        let first = stage_pinned(&source, &pinned_dir, &identity).expect("stage");
+        assert_eq!(
+            first.file_name().unwrap().to_str().unwrap(),
+            format!("{}.so", sha256_bytes(&bytes))
+        );
+        assert_eq!(std::fs::read(&first).unwrap(), bytes);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&first).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o444, "the pinned copy is read-only");
+        }
+        assert_eq!(stage_pinned(&source, &pinned_dir, &identity).unwrap(), first);
+
+        // Bytes that do not match the identity that was read are refused: the
+        // window between identification and staging is exactly where a
+        // replacement would land.
+        let other = Identity {
+            sha256: "00".repeat(32),
+            needed: identity.needed.clone(),
+        };
+        let err = stage_pinned(&source, &pinned_dir, &other).unwrap_err();
+        assert!(err.contains("changed between identification"), "{err}");
+
+        // A name that no longer holds its bytes is a refusal, not an overwrite.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let forged = stage_pinned(&source, &dir.join("forged"), &identity).unwrap();
+            std::fs::set_permissions(&forged, std::fs::Permissions::from_mode(0o644)).unwrap();
+            std::fs::write(&forged, b"different bytes").unwrap();
+            let err = stage_pinned(&source, &dir.join("forged"), &identity).unwrap_err();
+            assert!(err.contains("does not hold the bytes its name records"), "{err}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

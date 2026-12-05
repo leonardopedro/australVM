@@ -3387,9 +3387,20 @@ provider the same way. Unit tests synthesize an ELF64 (string table plus
 `DT_NEEDED`), assert the parsed names, the digest and the refusals for
 non-ELF/truncated images.
 
+Identity alone still left the window between the digest read and `dlopen`
+open, so `elf::stage_pinned` copies the identified bytes into a directory this
+process owns under `<sha256>.so`, read-only, published by atomic rename; an
+existing name is re-read and a name that does not hold its bytes is a refusal.
+`main` maps that path and the adapter crate links it, so the loader opens our
+copy rather than the build or cache path a second writer could replace. Bytes
+that change between identification and staging are refused by digest. With a
+cache root the copy lives under `<cache>/providers/` (stable across runs);
+without one it lives in a private staging directory retained for the process.
+
 Limit: the dependency list is recorded, not resolved against a pinned loader
-search path, and open-fd pinning (the window between identity and `dlopen`)
-remains open.
+search path; a writer able to write the pinned directory could still rename
+over the target, which holding the mapping by fd (`/proc/self/fd/<n>`) would
+close too.
 
 **Stale on-disk artifacts (item 2).** `doctor` used to only stat the bridge and
 adapter runtime, so a checkout holding an artifact older than its sources read
@@ -3430,14 +3441,16 @@ loader-ignored) `LD_PRELOAD`, `/evil/lib` on `LD_LIBRARY_PATH` and
 `AUSTRAL_BIN` set still reaches `cargo metadata` — the recorded environment
 contains none of the three and does contain `PATH`.
 
-Measured 2026-12-05: `cargo test --locked --offline --lib` → **186 passed**
-(170 + elf 6 + layout 6 + doctor freshness 3 + the loader predicate); `cargo
+Measured 2026-12-05: `cargo test --locked --offline --lib` → **187 passed**
+(170 + elf 7 + layout 6 + doctor freshness 3 + the loader predicate); `cargo
+test --locked --offline --test scalar_roundtrip` → **3 passed** (the live JIT
+run goes through the pinned provider); `cargo
 test --locked --offline --test doctor` → **4 passed**; `cargo test --locked
 --offline --test cli` → **11 passed**; `cargo test --locked --offline --test
 install_prefix` → **3 passed**; `python3 scripts/test-umbrella --case
 SUITE_UMBRELLA_INSTALL_PREFIX --strict --json` → **1 pass, exit 0**;
 `python3 scripts/test-umbrella --case ASAN_UMBRELLA_LIB --strict --json` → **1
-pass, exit 0** (`asan: 186 passed`). `ASAN_UMBRELLA_LIB`'s pin moved 170 → 186
+pass, exit 0** (`asan: 187 passed`). `ASAN_UMBRELLA_LIB`'s pin moved 170 → 187
 and `SUITE_UMBRELLA_CLI`'s 10 → 11.
 
 Limit: the prefix carries no LFI `cps_worker`/`cps2cell`, no `avm-manifest`
