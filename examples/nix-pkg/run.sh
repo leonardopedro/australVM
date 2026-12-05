@@ -80,6 +80,9 @@ fi
 
 WORK=${AVM_NIXPKG_WORK:-$ROOT/target/nix-pkg}
 STORE=${AVM_NIXPKG_STORE:-$WORK/store}
+# `init` also creates the prefix layout (PLAN_avm_pkg.md §11.2), and the
+# profile default is `/usr/local`, which this script must not write to.
+PREFIX=${AVM_NIXPKG_PREFIX:-$WORK/prefix}
 SEED=${AVM_NIXPKG_SIGN_SEED:-1111111111111111111111111111111111111111111111111111111111111111}
 POLICY=$ROOT/safestos/pkg/policies/allow.cedar
 
@@ -215,7 +218,7 @@ plan=$WORK/plan.json
 } > "$plan"
 
 echo "== images (avm-pkg build: Austral source -> signed cell in the store)"
-"$AVM_PKG" --store "$STORE" init >/dev/null
+"$AVM_PKG" --store "$STORE" --prefix "$PREFIX" init >/dev/null
 for name in "${names[@]}"; do
   aum=$DIR/$(aum_file "$name")
   out=$("$AVM_PKG" --store "$STORE" build "$aum" \

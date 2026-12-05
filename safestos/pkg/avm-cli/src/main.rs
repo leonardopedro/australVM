@@ -516,10 +516,20 @@ fn cmd_init(ctx: &Ctx) -> Result<String, String> {
 }
 
 /// Creates §11.2's directories. Idempotent: `init` and every `install` call it.
+///
+/// The default prefix is the profile's (`/usr/local` for `posix-generic`), which
+/// an unprivileged user cannot create — so a failure names the prefix and the
+/// flag that moves it, rather than the first directory `create_dir_all` reached.
 fn ensure_layout(prefix: &Path) -> Result<(), String> {
     for dir in LAYOUT_DIRS {
         let path = prefix.join(dir);
-        std::fs::create_dir_all(&path).map_err(|e| format!("create {}: {e}", path.display()))?;
+        std::fs::create_dir_all(&path).map_err(|e| {
+            format!(
+                "cannot create the prefix layout under {} ({e}); pass --prefix DIR \
+                 or set AVM_PREFIX to a writable prefix",
+                prefix.display()
+            )
+        })?;
     }
     Ok(())
 }

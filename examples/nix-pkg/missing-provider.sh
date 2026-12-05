@@ -37,6 +37,9 @@ AVM_PKG=${AVM_PKG:-$(pick avm-pkg \
 
 WORK=${AVM_NIXPKG_WORK:-$ROOT/target/nix-pkg}/missing-provider
 STORE=$WORK/store
+# `init` creates the prefix layout too (§11.2); `/usr/local` is the profile
+# default and is not this script's to write.
+PREFIX=$WORK/prefix
 POLICY=$ROOT/safestos/pkg/policies/allow.cedar
 SEED=1111111111111111111111111111111111111111111111111111111111111111
 # A well-formed key: it parses, and the store lookup (which happens first)
@@ -44,7 +47,7 @@ SEED=1111111111111111111111111111111111111111111111111111111111111111
 KEY=$SEED
 
 mkdir -p "$WORK"
-"$AVM_PKG" --store "$STORE" init >/dev/null
+"$AVM_PKG" --store "$STORE" --prefix "$PREFIX" init >/dev/null
 
 cat > "$WORK/plan.json" <<'EOF'
 { "derivations": [
