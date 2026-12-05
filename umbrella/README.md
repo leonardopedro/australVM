@@ -103,8 +103,9 @@ maps that identity from a read-only, content-addressed copy (`<sha256>.so` under
 `<cache>/providers/`, or private staging without a cache) rather than the build
 path, and maps it through a descriptor held open on the bytes it verified, so a
 rename over the copy between identification and loading cannot change the image.
-The generated adapters still record the copy's path in `DT_NEEDED`, so their
-binding of the provider remains name-based.
+The generated adapters record the copy's path in `DT_NEEDED`; the path's device
+and inode are checked against the held image before the adapter is built and
+after it is mapped, so a replacement is refused rather than quietly bound.
 `scripts/install-umbrella --prefix DIR` stages a relocatable prefix
 (`bin/umbrella`, `bin/austral`, `lib/libaustral_cranelift_bridge.so`,
 `lib/libavm_adapter_rt.rlib`); the driver finds its front-end beside itself, so

@@ -122,6 +122,54 @@ impl PinnedImage {
         use std::os::unix::io::AsRawFd;
         self.file.as_raw_fd()
     }
+
+    /// Whether the path still names the inode this image holds.
+    ///
+    /// A consumer that has only the *path* (the generated adapter crate, whose
+    /// `DT_NEEDED` records it) resolves by name. Comparing device and inode is
+    /// exact and cheap: if they differ, a rename put another file there and
+    /// that consumer is about to bind something other than the admitted image.
+    ///
+    /// Unix only; platforms without inode identity return `true` and are
+    /// documented as unable to answer.
+    pub fn names_held_image(&self) -> Result<bool, String> {
+        let on_disk = std::fs::metadata(&self.path).map_err(|e| {
+            format!(
+                "cannot stat the pinned path {}: {e}",
+                self.path.display()
+            )
+        })?;
+        let held = self
+            .file
+            .metadata()
+            .map_err(|e| format!("cannot stat the held image: {e}"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Ok(on_disk.dev() == held.dev() && on_disk.ino() == held.ino())
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (on_disk, held);
+            Ok(true)
+        }
+    }
+
+    /// Require that the path still names the held image, or refuse and say
+    /// when the check ran. A consumer given only the path follows the name,
+    /// so this is the check that makes a replacement a refusal instead of a
+    /// silent binding to something never admitted.
+    pub fn require_names_held_image(&self, when: &str) -> Result<(), String> {
+        if self.names_held_image()? {
+            return Ok(());
+        }
+        Err(format!(
+            "the admitted provider {} no longer names the image that was admitted {when}; \
+             a rename replaced it, and a consumer resolving that name would bind a library \
+             this run never identified",
+            self.path.display()
+        ))
+    }
 }
 
 /// Copy `source` into `dir` under its own digest and make the copy read-only,
@@ -910,6 +958,43 @@ mod tests {
             let err = stage_pinned(&source, &dir.join("forged"), &identity).unwrap_err();
             assert!(err.contains("does not hold the bytes its name records"), "{err}");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_held_image_knows_when_the_path_stops_naming_it() {
+        let dir = std::env::temp_dir().join(format!(
+            "umbrella-held-name-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let pinned_dir = dir.join("providers");
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("libbuilt.so");
+        std::fs::write(&source, image()).unwrap();
+        let identity = identity(&source).unwrap();
+        let held = stage_pinned(&source, &pinned_dir, &identity).expect("stage");
+        assert!(held.names_held_image().expect("stat"));
+
+        // A rename over the pinned path is exactly what a consumer holding only
+        // the name would follow. The held descriptor does not.
+        let replacement = dir.join("replacement.so");
+        std::fs::write(&replacement, image()).unwrap();
+        std::fs::rename(&replacement, held.path()).unwrap();
+        assert!(!held.names_held_image().expect("stat"));
+        let err = held
+            .require_names_held_image("after the adapter crate was mapped")
+            .expect_err("a replaced path is refused");
+        assert!(err.contains("no longer names the image that was admitted"), "{err}");
+        assert!(err.contains("after the adapter crate was mapped"), "{err}");
+
+        // A path that no longer exists is an error, not "same image".
+        std::fs::remove_file(held.path()).unwrap();
+        let err = held.names_held_image().expect_err("missing path");
+        assert!(err.contains("cannot stat the pinned path"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -142,7 +142,7 @@ ADAPTER_RT_DIR = os.path.join(ROOT, "safestos", "adapter-rt")
 # U24 item 2. `passed` is the count each toolchain run pinned when it was
 # measured (docs/umbrella/EXECUTION.md, 2026-11-30): Miri 39 on the adapter
 # runtime (its 35 unit tests plus the status and handle-word corpora, 2 + 2)
-# and 3 on the frame corpus; ASan 39 / 208 / 19. ASan needs a concrete
+# and 3 on the frame corpus; ASan 39 / 209 / 19. ASan needs a concrete
 # target, given at run time from `rustc +nightly -vV`'s host, because
 # `-Zsanitizer` refuses to infer one. `verbosity=1` is not decoration: it makes
 # the runtime announce itself, which is the positive control that the binary
@@ -183,9 +183,9 @@ NIGHTLY = {
         # plus its adapter-runtime and bridge refusal tests (202), the
         # D24 bundle manifest's canonical-bytes and unbound-field tests plus
         # its CLI parser test (205), and doctor's cps-worker/cps2cell presence
-        # test (206), and the fd-held provider mapping's rename and
-        # identity-mismatch tests (208).
-        "passed": 208,
+        # test (206), and the fd-held provider mapping's rename,
+        # identity-mismatch and held-name tests (209).
+        "passed": 209,
         "asan_options": "detect_leaks=1:verbosity=1",
     },
     "ASAN_UMBRELLA_WORKER_IPC": {

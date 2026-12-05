@@ -552,16 +552,25 @@ fn front_end(
 ///      `adapters`), which lets a provider reload build a second crate here.
 fn build_adapters(
     adapters: &[interface::GeneratedAdapter<'_>],
-    provider: &std::path::Path,
+    provider: &elf::PinnedImage,
     cache: Option<(&std::path::Path, &str)>,
     load: bool,
 ) -> Result<(PathBuf, Vec<String>), String> {
-    let built = umbrella::adapters::build_cached(adapters, cache, Some(provider))?;
+    // Before the build: the path the crate records in `DT_NEEDED` must be the
+    // admitted copy, not a later replacement.
+    provider.require_names_held_image("before the adapter crate was built")?;
+    let built = umbrella::adapters::build_cached(adapters, cache, Some(provider.path()))?;
     // A supervised run hands the artifact and its export list to the worker
     // instead: mapping it here would run its initializer in the driver, which is
     // the process the worker exists to keep native code out of.
     if load {
         umbrella::adapters::load_for_jit(&built)?;
+        // After the mapping: every `DT_NEEDED` name has been resolved by now,
+        // so if the path moved, the adapter is bound to an image this run did
+        // not admit — refuse rather than execute through it.
+        provider.require_names_held_image("after the adapter crate was mapped")?;
+    } else {
+        provider.require_names_held_image("before the adapter path was handed to the worker")?;
     }
     Ok((built.path, built.exports))
 }
@@ -1022,9 +1031,12 @@ fn main() {
     let admission: Option<(Vec<elf::PinnedImage>, Vec<String>)> = match &planned {
         Some((doc, _)) => {
             let providers = if build_allowed {
-                // The pinned copy, moved in: it is the image whose descriptor
-                // is mapped, and `cdylib` keeps its path for the adapter link.
-                vec![pinned_provider]
+                // A second descriptor on the same pinned copy, so the pin
+                // itself stays available for the adapter checks below.
+                match elf::PinnedImage::open(cdylib.as_path(), Some(&artifact_identity)) {
+                    Ok(image) => vec![image],
+                    Err(e) => die(e),
+                }
             } else {
                 let mut images = Vec::with_capacity(doc.load.providers.len());
                 for path in &doc.load.providers {
@@ -1348,7 +1360,7 @@ fn main() {
         eprintln!("umbrella: the module needs no adapters");
     } else {
         let names: Vec<&str> = adapters.iter().map(|a| a.symbol()).collect();
-        match build_adapters(&adapters, &cdylib, cache_pair, !cli.supervised) {
+        match build_adapters(&adapters, &pinned_provider, cache_pair, !cli.supervised) {
             Ok((path, exports)) if cli.supervised => {
                 eprintln!(
                     "umbrella: built {} adapter wrapper(s) ({}) at {}; the supervised worker \

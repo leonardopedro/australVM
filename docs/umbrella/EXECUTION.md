@@ -3663,8 +3663,22 @@ JIT run still maps and links); `--test linking` → 1 passed;
 `ASAN_UMBRELLA_LIB` → **1 pass** (`asan: 208 passed`). The ASan pin moved
 206 → 208.
 
-**Limit:** this closes the driver's own mapping. The generated adapter cdylib
-records the pinned copy's *path* in `DT_NEEDED`, so when the adapter is mapped
-the loader resolves that name; a rename after our mapping can still give the
-adapter a different image. Nothing in the ABI handshake covers a provider, so
-that residual binding remains open.
+The adapter's binding closes the same way, as far as a path can be checked:
+`PinnedImage::names_held_image` compares the path's device and inode with the
+held descriptor, and `build_adapters` requires it before the crate is built
+(the path it writes into `DT_NEEDED` must be the admitted copy) and again after
+`load_for_jit` — at that point every `DT_NEEDED` name has been resolved, so a
+path that no longer names the held image means the adapter bound something this
+run never identified, and the run is refused. A supervised run checks before
+handing the path to the worker.
+
+Measured 2026-12-05 as well: `cargo test --locked --offline --lib` → **209
+passed**, adding the held-name test (rename over the pinned path, require the
+refusal and the phase it names); `--test scalar_roundtrip` → 3 passed;
+`ASAN_UMBRELLA_LIB` → `asan: 209 passed`; the ASan pin moved 208 → 209.
+
+**Limit:** the check is detection, not prevention. A writer that restores the
+original name after the adapter has been mapped leaves the check green — the
+mapping already resolved is unaffected, but the window is not made impossible.
+The worker maps its adapter in its own process, so only the driver's hand-off
+is checked there.
