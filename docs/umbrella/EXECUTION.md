@@ -3319,7 +3319,9 @@ versioned symbol to read, and reading one would need an ELF/archive parser that
 none of them has yet. The buffer transport has no runtime counterpart to
 compare against. A stale on-disk artifact therefore stays a U25 gap; relocatable
 packaging (the rest of item 2) and item 3's tampering/prefix tests are still
-pending.
+pending. (The on-disk half was closed on 2026-12-05 by the
+`au_scalar_abi_v1` marker and the `abi-on-disk` check below; the crate
+comparison is unchanged and still decides the `abi` line.)
 
 ## U25 — strict build-override policy (PKG07, 2026-12-04)
 
@@ -3430,6 +3432,23 @@ location, and no mention of the old one. The installer's refusals (missing
 front-end, missing `--prefix`) are separate cases. The suite is wired into the
 harness as the required `SUITE_UMBRELLA_INSTALL_PREFIX` case (3 tests).
 
+**On-disk ABI marker (item 2).** The `abi` check compares two crates compiled
+into the binary, so the file a run will actually load could still be from
+another version. `avm_adapter-rt` now exports `au_scalar_abi_v1`: the symbol's
+name carries the version, so a reader never has to map or call the library, and a
+`const` assertion in `adapters.rs` refuses to build when `SCALAR_ABI_VERSION`
+moves without the marker being renamed. `umbrella/src/elf.rs::symbol_names`
+reads an artifact's defined symbols with no `nm` and no mapping — `.dynsym` and
+`.symtab` for an ELF image, and each object member for an `ar` archive (the
+shape of the `avm-adapter-rt` rlib). `doctor`'s `abi-on-disk` check scans the
+bridge and the adapter runtime for `au_scalar_abi_v<n>`: matching versions are
+reported as read (with the buffer ABI staying this binary's), a different one
+is a required failure naming both numbers and the rebuild, and a readable
+artifact with no marker is a required failure saying it predates the marker and
+naming `make bridge`. A file that is neither ELF nor an archive is reported as
+"on-disk ABI not comparable" — an explained gap, because the prefix test stages
+synthetic pieces — and never as agreement.
+
 **Loader tampering (item 3).** The child environment allowlist is now a named
 predicate (`process::inherited`), unit tested to refuse `LD_PRELOAD`,
 `LD_LIBRARY_PATH`, `LD_AUDIT`, `AUSTRAL_BIN`, `UMBRELLA_ADAPTER_RT_RLIB`,
@@ -3441,17 +3460,27 @@ loader-ignored) `LD_PRELOAD`, `/evil/lib` on `LD_LIBRARY_PATH` and
 `AUSTRAL_BIN` set still reaches `cargo metadata` — the recorded environment
 contains none of the three and does contain `PATH`.
 
-Measured 2026-12-05: `cargo test --locked --offline --lib` → **187 passed**
-(170 + elf 7 + layout 6 + doctor freshness 3 + the loader predicate); `cargo
-test --locked --offline --test scalar_roundtrip` → **3 passed** (the live JIT
-run goes through the pinned provider); `cargo
-test --locked --offline --test doctor` → **4 passed**; `cargo test --locked
---offline --test cli` → **11 passed**; `cargo test --locked --offline --test
-install_prefix` → **3 passed**; `python3 scripts/test-umbrella --case
-SUITE_UMBRELLA_INSTALL_PREFIX --strict --json` → **1 pass, exit 0**;
-`python3 scripts/test-umbrella --case ASAN_UMBRELLA_LIB --strict --json` → **1
-pass, exit 0** (`asan: 187 passed`). `ASAN_UMBRELLA_LIB`'s pin moved 170 → 187
-and `SUITE_UMBRELLA_CLI`'s 10 → 11.
+Measured 2026-12-05: `cargo test --locked --offline --lib` → **194 passed**
+(170 + elf 11 + layout 6 + doctor freshness 3 + three on-disk ABI tests + the
+loader predicate; the earlier patch measured 187, and the four symbol-reader
+tests plus the three `abi-on-disk` tests moved it to 194); `cargo test --locked
+--offline --test scalar_roundtrip` → **3 passed** (the live JIT run goes through
+the pinned provider); `cargo test --locked --offline --test doctor` → **4
+passed**, its complete-layout expectation naming `abi-on-disk` as an explained
+gap on the scratch layout; `cargo test --locked --offline --test cli` → **11
+passed**; `cargo test --locked --offline --test install_prefix` → **3 passed**;
+`python3 scripts/test-umbrella --case SUITE_UMBRELLA_INSTALL_PREFIX --strict
+--json` → **1 pass, exit 0**; `python3 scripts/test-umbrella --case
+ASAN_UMBRELLA_LIB --strict --json` → **1 pass, exit 0** (`asan: 194 passed`).
+`ASAN_UMBRELLA_LIB`'s pin moved 170 → 187 → 194 and `SUITE_UMBRELLA_CLI`'s 10
+→ 11.
 
 Limit: the prefix carries no LFI `cps_worker`/`cps2cell`, no `avm-manifest`
 signing, and no `../austral`-free `--cratedir` default; those remain U25/U26.
+`readelf --dyn-syms` on this checkout's pre-change release bridge finds no
+`au_scalar_abi_v1`, and the release rebuild would have recompiled the whole
+bridge for the host's `rustc` with ~3 GB free disk, so it was not run here:
+`umbrella doctor` on this tree reports the bridge as predating the marker and
+names `make bridge`. The adapter-runtime rlib built from the changed source
+does contain the marker. The load-time refusal that would stop a mismatched
+artifact before execution is still open (U25).

@@ -324,6 +324,258 @@ impl<'a> Image<'a> {
     }
 }
 
+/// The symbol names an artifact defines, read from the file without mapping or
+/// executing it (mapping a library runs its initializer). Both an ELF image's
+/// `.dynsym` and, when present, its `.symtab` are read, so a stripped library
+/// still answers; an `ar` archive (the shape of an `.rlib`) is walked member by
+/// member, because the runtime's objects are not linked into an image yet.
+///
+/// A read that cannot be attempted — the file is neither ELF nor an archive —
+/// is an error, so the caller reports "not comparable" instead of "no symbols".
+pub fn symbol_names(path: &Path) -> Result<Vec<String>, String> {
+    let bytes = std::fs::read(path)
+        .map_err(|e| format!("cannot read artifact {}: {e}", path.display()))?;
+    symbol_names_of(&bytes)
+        .map_err(|e| format!("cannot read the symbols of {}: {e}", path.display()))
+}
+
+fn symbol_names_of(bytes: &[u8]) -> Result<Vec<String>, String> {
+    if bytes.starts_with(b"!<arch>\n") {
+        let mut names = Vec::new();
+        for member in ar_members(bytes)? {
+            if member.starts_with(b"\x7fELF") {
+                names.extend(elf_symbol_names(member)?);
+            }
+        }
+        Ok(names)
+    } else if bytes.starts_with(b"\x7fELF") {
+        elf_symbol_names(bytes)
+    } else {
+        Err("not an ELF image or ar archive".to_string())
+    }
+}
+
+/// Split an `ar` archive into its members. Only the 60-byte header's size field
+/// is read: a member's name does not decide whether it is an object file, its
+/// bytes do.
+fn ar_members(bytes: &[u8]) -> Result<Vec<&[u8]>, String> {
+    const MAGIC: &[u8] = b"!<arch>\n";
+    let mut members = Vec::new();
+    let mut cursor = MAGIC.len();
+    while cursor < bytes.len() {
+        let header = bytes
+            .get(cursor..cursor + 60)
+            .ok_or_else(|| "ar member header is truncated".to_string())?;
+        let raw_size = std::str::from_utf8(&header[48..58])
+            .map_err(|_| "ar member size is not text".to_string())?;
+        let size: usize = raw_size
+            .trim()
+            .parse()
+            .map_err(|_| format!("ar member size {raw_size:?} is not a number"))?;
+        let start = cursor + 60;
+        let end = start
+            .checked_add(size)
+            .ok_or_else(|| "ar member size overflows".to_string())?;
+        members.push(
+            bytes
+                .get(start..end)
+                .ok_or_else(|| "ar member runs past the end of the file".to_string())?,
+        );
+        // Members are padded to an even offset; an unpadded last member simply
+        // ends the walk.
+        cursor = end + (size & 1);
+    }
+    Ok(members)
+}
+
+/// Every defined symbol name in an ELF image's symbol tables, in table order.
+/// A symbol is skipped when its name offset is empty and when it is undefined
+/// (`SHN_UNDEF`), because an import is not a name the image answers to.
+fn elf_symbol_names(bytes: &[u8]) -> Result<Vec<String>, String> {
+    if bytes.get(..4) != Some(b"\x7fELF") {
+        return Err("not an ELF image".to_string());
+    }
+    let class = *bytes.get(4).ok_or("ELF header is truncated")?;
+    if class != 1 && class != 2 {
+        return Err(format!("unknown ELF class {class}"));
+    }
+    if bytes.get(5) != Some(&1) {
+        return Err("not a little-endian ELF image".to_string());
+    }
+    let word = if class == 1 { 4 } else { 8 };
+    let (shoff_at, shentsize_at, shnum_at) = if class == 1 { (32, 46, 48) } else { (40, 58, 60) };
+    let shoff = read_word(bytes, shoff_at, word)? as usize;
+    let shentsize = read_u16(bytes, shentsize_at)? as usize;
+    let shnum = read_u16(bytes, shnum_at)? as usize;
+    if shnum == 0 {
+        return Ok(Vec::new());
+    }
+    // Field offsets inside a section header, by class.
+    let (sh_type_at, sh_offset_at, sh_size_at, sh_link_at, sh_entsize_at) = if class == 1 {
+        (4, 16, 20, 24, 36)
+    } else {
+        (4, 24, 32, 40, 56)
+    };
+    let sym_entry_size = if class == 1 { 16 } else { 24 };
+    let shndx_at = if class == 1 { 14 } else { 6 };
+
+    struct Section {
+        kind: u32,
+        offset: usize,
+        size: usize,
+        link: usize,
+        entsize: usize,
+    }
+    let mut sections = Vec::with_capacity(shnum);
+    for index in 0..shnum {
+        let at = shoff + index * shentsize;
+        let kind = read_u32(bytes, at + sh_type_at)?;
+        let offset = read_word(bytes, at + sh_offset_at, word)? as usize;
+        let size = read_word(bytes, at + sh_size_at, word)? as usize;
+        let link = read_u32(bytes, at + sh_link_at)? as usize;
+        let entsize = read_word(bytes, at + sh_entsize_at, word)? as usize;
+        sections.push(Section {
+            kind,
+            offset,
+            size,
+            link,
+            entsize,
+        });
+    }
+
+    const SHT_SYMTAB: u32 = 2;
+    const SHT_DYNSYM: u32 = 11;
+    let mut names = Vec::new();
+    for table in &sections {
+        if table.kind != SHT_SYMTAB && table.kind != SHT_DYNSYM {
+            continue;
+        }
+        let strings = sections.get(table.link).ok_or_else(|| {
+            format!(
+                "a symbol table links string table {} which does not exist",
+                table.link
+            )
+        })?;
+        let strtab = bytes
+            .get(strings.offset..strings.offset + strings.size)
+            .ok_or_else(|| "a symbol string table runs past the end of the file".to_string())?;
+        let entry = if table.entsize == 0 {
+            sym_entry_size
+        } else {
+            table.entsize
+        };
+        let symtab = bytes
+            .get(table.offset..table.offset + table.size)
+            .ok_or_else(|| "a symbol table runs past the end of the file".to_string())?;
+        let mut cursor = 0;
+        while cursor + entry <= symtab.len() {
+            let name_at = read_u32(symtab, cursor)? as usize;
+            let shndx = read_u16(symtab, cursor + shndx_at)?;
+            cursor += entry;
+            if name_at == 0 || shndx == 0 {
+                continue;
+            }
+            if name_at >= strtab.len() {
+                return Err(format!(
+                    "symbol name offset {name_at} is outside its string table"
+                ));
+            }
+            let rest = &strtab[name_at..];
+            let len = rest
+                .iter()
+                .position(|byte| *byte == 0)
+                .ok_or_else(|| "a symbol name is not NUL-terminated".to_string())?;
+            names.push(String::from_utf8_lossy(&rest[..len]).into_owned());
+        }
+    }
+    Ok(names)
+}
+
+/// A synthetic ELF64 image carrying exactly the given defined symbols, for the
+/// tests that need a readable symbol table without a compiler.
+#[cfg(test)]
+pub(crate) mod fixture {
+    fn put(bytes: &mut [u8], at: usize, value: u64, width: usize) {
+        let raw = value.to_le_bytes();
+        bytes[at..at + width].copy_from_slice(&raw[..width]);
+    }
+
+    /// Header (64) + three section headers (64 each), then the string and
+    /// symbol tables. Section 1 is `.symtab` and links section 2, `.strtab`.
+    pub(crate) fn elf_with_symbols(names: &[&str]) -> Vec<u8> {
+        let shoff = 64usize;
+        let data_at = shoff + 3 * 64;
+        let mut strtab = vec![0u8];
+        let mut name_offsets = Vec::new();
+        for name in names {
+            name_offsets.push(strtab.len() as u32);
+            strtab.extend_from_slice(name.as_bytes());
+            strtab.push(0);
+        }
+        let symtab_at = data_at + strtab.len();
+        let symtab_len = 24 * (names.len() + 1);
+        let total = symtab_at + symtab_len;
+        let mut bytes = vec![0u8; total];
+        bytes[..4].copy_from_slice(b"\x7fELF");
+        bytes[4] = 2; // ELF64
+        bytes[5] = 1; // little-endian
+        bytes[6] = 1; // version
+        put(&mut bytes, 16, 3, 2); // e_type = ET_DYN
+        put(&mut bytes, 18, 62, 2); // e_machine = x86-64
+        put(&mut bytes, 20, 1, 4); // e_version
+        put(&mut bytes, 40, shoff as u64, 8); // e_shoff
+        put(&mut bytes, 52, 64, 2); // e_ehsize
+        put(&mut bytes, 58, 64, 2); // e_shentsize
+        put(&mut bytes, 60, 3, 2); // e_shnum
+
+        bytes[data_at..data_at + strtab.len()].copy_from_slice(&strtab);
+        // Section 1: .symtab (type 2), offset/size of the table, link to 2.
+        let section = shoff + 64;
+        put(&mut bytes, section + 4, 2, 4);
+        put(&mut bytes, section + 24, symtab_at as u64, 8);
+        put(&mut bytes, section + 32, symtab_len as u64, 8);
+        put(&mut bytes, section + 40, 2, 4);
+        put(&mut bytes, section + 44, 1, 4);
+        put(&mut bytes, section + 48, 8, 8);
+        put(&mut bytes, section + 56, 24, 8);
+        // Section 2: .strtab (type 3).
+        let section = shoff + 128;
+        put(&mut bytes, section + 4, 3, 4);
+        put(&mut bytes, section + 24, data_at as u64, 8);
+        put(&mut bytes, section + 32, strtab.len() as u64, 8);
+        put(&mut bytes, section + 48, 1, 8);
+
+        for (index, offset) in name_offsets.iter().enumerate() {
+            let entry = symtab_at + 24 * (index + 1);
+            put(&mut bytes, entry, u64::from(*offset), 4); // st_name
+            put(&mut bytes, entry + 4, 0x12, 1); // STB_GLOBAL | STT_FUNC
+            put(&mut bytes, entry + 6, 1, 2); // st_shndx = a real section
+        }
+        bytes
+    }
+
+    /// Wrap an object file the way an `ar` archive holds it, with a leading
+    /// symbol-table member that is not an object (the shape an `.rlib` has).
+    pub(crate) fn ar_with(object: &[u8]) -> Vec<u8> {
+        let mut archive = b"!<arch>\n".to_vec();
+        let mut member = |name: &str, data: &[u8]| {
+            let mut header = [b' '; 60];
+            header[..name.len()].copy_from_slice(name.as_bytes());
+            header[48..58].copy_from_slice(format!("{:<10}", data.len()).as_bytes());
+            header[58] = b'`';
+            header[59] = b'\n';
+            archive.extend_from_slice(&header);
+            archive.extend_from_slice(data);
+            if data.len() % 2 == 1 {
+                archive.push(b'\n');
+            }
+        };
+        member("/               ", b"\0\0\0\0");
+        member("libdemo.o/      ", object);
+        archive
+    }
+}
+
 /// Locate the checkout that owns an artifact, if any: the nearest ancestor
 /// holding a bridge or adapter-runtime source tree (both artifacts live in the
 /// same checkout). An installed prefix has no such ancestor, which is how
@@ -511,5 +763,40 @@ mod tests {
     fn a_missing_artifact_is_refused_rather_than_identified() {
         let err = identity(Path::new("/nonexistent/umbrella/libx.so")).unwrap_err();
         assert!(err.contains("cannot read artifact"), "{err}");
+    }
+
+    #[test]
+    fn reads_the_defined_symbol_names_of_an_elf_image() {
+        let bytes = fixture::elf_with_symbols(&["au_scalar_abi_v1", "cranelift_init"]);
+        assert_eq!(
+            symbol_names_of(&bytes).expect("a well-formed symbol table"),
+            vec!["au_scalar_abi_v1".to_string(), "cranelift_init".to_string()]
+        );
+    }
+
+    #[test]
+    fn reads_symbols_through_an_ar_archive_and_skips_non_object_members() {
+        let object = fixture::elf_with_symbols(&["au_scalar_abi_v2"]);
+        let archive = fixture::ar_with(&object);
+        assert_eq!(
+            symbol_names_of(&archive).expect("an archive of one object"),
+            vec!["au_scalar_abi_v2".to_string()]
+        );
+    }
+
+    #[test]
+    fn a_file_that_is_neither_elf_nor_archive_is_not_comparable() {
+        let err = symbol_names_of(b"a staged bridge image").unwrap_err();
+        assert!(err.contains("not an ELF image or ar archive"), "{err}");
+    }
+
+    #[test]
+    fn a_truncated_symbol_table_is_refused_instead_of_guessing() {
+        let mut bytes = fixture::elf_with_symbols(&["au_scalar_abi_v1"]);
+        // Point the .symtab past the end of the file.
+        let section = 64 + 64;
+        put(&mut bytes, section + 32, 4096, 8);
+        let err = symbol_names_of(&bytes).unwrap_err();
+        assert!(err.contains("past the end"), "{err}");
     }
 }

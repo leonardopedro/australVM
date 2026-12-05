@@ -119,6 +119,9 @@ fn a_complete_layout_exits_zero_and_reports_every_check() {
             ("adapter-runtime".to_string(), true, false),
             ("adapter-freshness".to_string(), true, false),
             ("abi".to_string(), true, true),
+            // The scratch bridge/rlib are not ELF images or archives, so the
+            // on-disk ABI comparison is an explained gap in the report.
+            ("abi-on-disk".to_string(), true, false),
         ]
     );
     assert_eq!(event["checks"][3]["detail"], adapter_rt.as_str());

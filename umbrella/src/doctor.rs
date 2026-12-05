@@ -22,6 +22,13 @@
 //! says so instead of writing wrappers the encoder cannot decode. The buffer
 //! transport has no runtime counterpart — its version is this binary's.
 //!
+//! Comparing crates cannot see the file a run will actually load, so the
+//! `abi-on-disk` check reads the version marker's *name* out of the on-disk
+//! bridge and adapter runtime (`au_scalar_abi_v<n>`, see
+//! `avm_adapter_rt::adapters`) without mapping either: an artifact built from
+//! another version names it, and one built before the marker existed is
+//! reported as needing a rebuild rather than read as agreeing.
+//!
 //! An on-disk artifact can also be *stale*: `safestos/cranelift/target/release`
 //! can hold a `.so` older than the sources beside it, and the run then executes
 //! a build the tree no longer describes. `bridge-freshness` and
@@ -32,6 +39,7 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::elf;
 use crate::interface::{ADAPTER_ABI_VERSION, BUFFER_ABI_VERSION};
 use crate::layout::{self, Freshness};
 
@@ -90,6 +98,129 @@ fn bridge_path(austral: &Path) -> PathBuf {
         .find(|candidate| candidate.is_file())
         .cloned()
         .unwrap_or_else(|| candidates.last().cloned().unwrap_or_default())
+}
+
+/// The name prefix of the on-disk scalar ABI marker. The number after it *is*
+/// the version, so a file can be classified without mapping or calling it.
+const SCALAR_ABI_SYMBOL_PREFIX: &str = "au_scalar_abi_v";
+
+/// The scalar ABI versions an artifact's own symbol tables name. An artifact
+/// that cannot be read as ELF or an archive is an error ("not comparable"); a
+/// readable one with no marker is an empty list ("predates the marker").
+fn on_disk_scalar_abis(path: &Path) -> Result<Vec<u32>, String> {
+    let names = elf::symbol_names(path)?;
+    let mut versions: Vec<u32> = names
+        .iter()
+        .filter_map(|name| name.strip_prefix(SCALAR_ABI_SYMBOL_PREFIX))
+        .filter_map(|version| version.parse::<u32>().ok())
+        .collect();
+    versions.sort_unstable();
+    versions.dedup();
+    Ok(versions)
+}
+
+/// One on-disk artifact the `abi-on-disk` check reads, and the command that
+/// rebuilds it.
+struct AbiArtifact<'a> {
+    label: &'static str,
+    path: &'a Path,
+    rebuild: &'static str,
+}
+
+/// Compare the version each on-disk artifact names with the one this binary
+/// writes. An installed prefix has no sources to compare, but it does have
+/// these markers, so freshness is not the only on-disk question answered.
+fn on_disk_abi_check(artifacts: &[AbiArtifact<'_>]) -> Check {
+    if artifacts.is_empty() {
+        return Check {
+            name: "abi-on-disk",
+            required: false,
+            ok: true,
+            detail: "no on-disk artifact to read; on-disk ABI not comparable".to_string(),
+        };
+    }
+    let mut compared = Vec::new();
+    let mut problems = Vec::new();
+    let mut unreadable = Vec::new();
+    for artifact in artifacts {
+        match on_disk_scalar_abis(artifact.path) {
+            Ok(versions) if versions.is_empty() => problems.push(format!(
+                "{} {} carries no versioned scalar ABI symbol ({}<n>); it predates \
+                 the marker — rebuild: {}",
+                artifact.label,
+                artifact.path.display(),
+                SCALAR_ABI_SYMBOL_PREFIX,
+                artifact.rebuild
+            )),
+            Ok(versions) => {
+                let matches = versions.iter().all(|version| *version == ADAPTER_ABI_VERSION);
+                if !matches {
+                    problems.push(format!(
+                        "{} {} exports scalar ABI {} but this binary writes {ADAPTER_ABI_VERSION}; \
+                         wrappers generated here would not match it — rebuild: {}",
+                        artifact.label,
+                        artifact.path.display(),
+                        versions
+                            .iter()
+                            .map(|version| version.to_string())
+                            .collect::<Vec<_>>()
+                            .join("/"),
+                        artifact.rebuild
+                    ));
+                }
+                compared.push(format!(
+                    "{} {} exports scalar ABI {}",
+                    artifact.label,
+                    artifact.path.display(),
+                    versions
+                        .iter()
+                        .map(|version| version.to_string())
+                        .collect::<Vec<_>>()
+                        .join("/")
+                ));
+            }
+            Err(reason) => unreadable.push(format!(
+                "{} {}: {reason}",
+                artifact.label,
+                artifact.path.display()
+            )),
+        }
+    }
+    if !problems.is_empty() {
+        let mut detail = problems.join("; ");
+        if !compared.is_empty() {
+            detail.push_str(&format!("; read: {}", compared.join("; ")));
+        }
+        return Check {
+            name: "abi-on-disk",
+            required: true,
+            ok: false,
+            detail,
+        };
+    }
+    if compared.is_empty() {
+        // No artifact could be read: there is nothing to compare, which is an
+        // explained gap and never a claim that the on-disk ABI agrees.
+        return Check {
+            name: "abi-on-disk",
+            required: false,
+            ok: true,
+            detail: format!(
+                "on-disk ABI not comparable: {}",
+                unreadable.join("; ")
+            ),
+        };
+    }
+    let mut detail = compared.join("; ");
+    if !unreadable.is_empty() {
+        detail.push_str(&format!("; not comparable: {}", unreadable.join("; ")));
+    }
+    Check {
+        name: "abi-on-disk",
+        required: true,
+        ok: true,
+        detail,
+    }
 }
 
 /// A staleness check: an on-disk artifact that is older than the sources it
@@ -242,6 +373,23 @@ pub fn diagnose(austral: &Path, adapter_rt: Result<PathBuf, String>) -> Report {
         },
     });
 
+    let mut artifacts = vec![AbiArtifact {
+        label: "bridge",
+        path: &bridge,
+        rebuild: "make bridge",
+    }];
+    if let Ok(path) = &adapter_rt {
+        artifacts.push(AbiArtifact {
+            label: "adapter runtime",
+            path,
+            rebuild: "cargo build --manifest-path safestos/adapter-rt/Cargo.toml",
+        });
+    }
+    // A missing piece has already been reported above; there is no file whose
+    // markers could disagree.
+    artifacts.retain(|artifact| artifact.path.is_file());
+    checks.push(on_disk_abi_check(&artifacts));
+
     Report { checks }
 }
 
@@ -308,9 +456,19 @@ mod tests {
                 "bridge-freshness",
                 "adapter-runtime",
                 "adapter-freshness",
-                "abi"
+                "abi",
+                "abi-on-disk"
             ]
         );
+        // The scratch bridge is not an image the symbol tables can be read
+        // from, so the on-disk comparison is an explained gap here.
+        let on_disk = report
+            .checks
+            .iter()
+            .find(|c| c.name == "abi-on-disk")
+            .unwrap();
+        assert!(on_disk.ok && !on_disk.required, "{on_disk:?}");
+        assert!(on_disk.detail.contains("not comparable"), "{}", on_disk.detail);
         assert!(report
             .checks
             .iter()
@@ -428,6 +586,103 @@ mod tests {
         assert!(!report.ok());
         let check = report.checks.iter().find(|c| c.name == "bridge").unwrap();
         assert!(!check.ok);
+        assert!(check.detail.contains("make bridge"), "{}", check.detail);
+    }
+
+    fn write_artifact(path: &Path, bytes: &[u8]) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    /// The check the marker exists for: an on-disk artifact that names another
+    /// scalar ABI is refused before anything maps it.
+    #[test]
+    fn an_on_disk_artifact_naming_another_abi_fails_the_report() {
+        let scratch = Scratch::new();
+        let bridge = scratch
+            .dir
+            .join("safestos/cranelift/target/release/libaustral_cranelift_bridge.so");
+        write_artifact(
+            &bridge,
+            &crate::elf::fixture::elf_with_symbols(&["au_scalar_abi_v9"]),
+        );
+        let rlib = scratch.dir.join("libavm_adapter_rt.rlib");
+        write_artifact(
+            &rlib,
+            &crate::elf::fixture::ar_with(&crate::elf::fixture::elf_with_symbols(&[
+                "au_scalar_abi_v1",
+            ])),
+        );
+
+        let report = diagnose(&scratch.austral(), Ok(rlib));
+        assert!(!report.ok(), "a disagreeing on-disk ABI must decide the status");
+        let check = report
+            .checks
+            .iter()
+            .find(|c| c.name == "abi-on-disk")
+            .unwrap();
+        assert!(check.required && !check.ok, "{check:?}");
+        assert!(check.detail.contains("exports scalar ABI 9"), "{}", check.detail);
+        assert!(
+            check.detail.contains(&format!("this binary writes {ADAPTER_ABI_VERSION}")),
+            "{}",
+            check.detail
+        );
+        assert!(check.detail.contains("adapter runtime"), "{}", check.detail);
+        assert!(check.detail.contains("exports scalar ABI 1"), "{}", check.detail);
+    }
+
+    #[test]
+    fn agreeing_on_disk_markers_are_reported_as_read() {
+        let scratch = Scratch::new();
+        let bridge = scratch
+            .dir
+            .join("safestos/cranelift/target/release/libaustral_cranelift_bridge.so");
+        write_artifact(
+            &bridge,
+            &crate::elf::fixture::elf_with_symbols(&["au_scalar_abi_v1", "cranelift_init"]),
+        );
+        let rlib = scratch.dir.join("libavm_adapter_rt.rlib");
+        write_artifact(
+            &rlib,
+            &crate::elf::fixture::ar_with(&crate::elf::fixture::elf_with_symbols(&[
+                "au_scalar_abi_v1",
+            ])),
+        );
+        let report = diagnose(&scratch.austral(), Ok(rlib));
+        assert!(report.ok(), "{report:?}");
+        let check = report
+            .checks
+            .iter()
+            .find(|c| c.name == "abi-on-disk")
+            .unwrap();
+        assert!(check.ok && check.required, "{check:?}");
+        assert!(check.detail.contains("bridge"), "{}", check.detail);
+        assert!(check.detail.contains("adapter runtime"), "{}", check.detail);
+    }
+
+    /// An artifact that predates the marker cannot be read as agreeing: it is a
+    /// required failure naming the rebuild, not a silent pass.
+    #[test]
+    fn an_on_disk_artifact_without_the_marker_is_reported_for_rebuild() {
+        let scratch = Scratch::new();
+        let bridge = scratch
+            .dir
+            .join("safestos/cranelift/target/release/libaustral_cranelift_bridge.so");
+        write_artifact(
+            &bridge,
+            &crate::elf::fixture::elf_with_symbols(&["cranelift_init"]),
+        );
+        let report = diagnose(&scratch.austral(), Ok(scratch.dir.join("libavm_adapter_rt.rlib")));
+        assert!(!report.ok(), "an unmarked bridge must decide the status");
+        let check = report
+            .checks
+            .iter()
+            .find(|c| c.name == "abi-on-disk")
+            .unwrap();
+        assert!(check.required && !check.ok, "{check:?}");
+        assert!(check.detail.contains("carries no versioned scalar ABI symbol"));
+        assert!(check.detail.contains("au_scalar_abi_v<n>"), "{}", check.detail);
         assert!(check.detail.contains("make bridge"), "{}", check.detail);
     }
 

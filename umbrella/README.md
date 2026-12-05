@@ -80,6 +80,10 @@ It also resolves the bridge at `<prefix>/lib/` first and reports
 `bridge-freshness`/`adapter-freshness`: an on-disk artifact older than the
 sources beside it fails (naming the newer source and the rebuild), while an
 installed prefix, which has no sources, says freshness is not comparable.
+`abi-on-disk` reads the `au_scalar_abi_v<n>` marker out of the bridge and the
+adapter-runtime rlib without mapping either: a different version, or an
+artifact that predates the marker, exits 1 naming the rebuild, and a file that
+is neither ELF nor an archive is reported as not comparable.
 
 A run prints the selected provider's identity — `sha256` and `DT_NEEDED` — and
 carries it in the `artifact` JSON event as `provider{path,sha256,needed}`. It
