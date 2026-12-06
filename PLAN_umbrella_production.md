@@ -56,7 +56,7 @@ orchestrator, and reconciles all shared seams with
     `load_with_bti`), and linked alongside Austral cells through `avm-exec` /
     AustralVM rather than compiled by a general umbrella compiler.
 - **Remaining work:** Finishing minimal **U25** (`check-lockfiles`, `doctor`,
-  `avm-manifest` Ed25519 `.avm` alignment, relocatable cell toolchain),
+  `avm-manifest` ML-DSA-65 `.avm` alignment, relocatable cell toolchain),
   retargeting **U26** to LFI-linked Rust+`cap-std` `.avm` cells, and
   completing focused **U27–U30** over the reduced surface. **U31** and **U32**
   are descoped.
@@ -120,7 +120,7 @@ advertised.
 | [`PLAN_distributed_security.md`](PLAN_distributed_security.md) | **Shared seams reconciled**; consensus/QuePaxa/crypto remain there | **D08 ↔ U09/U18** (verified: `InstanceContext` + `bind_instance_with_identity`), **D09 ↔ U08/U19–U22** (verified: `trust.rs` + `distributed_io`), **D17 ↔ U13/U14** (verified: `Distributed.{aui,aum}`, `umbrella/tests/distributed_{request,tls}.rs`), **D18 ↔ U07/U28** (verified: `--liquid-required`, `verification.rs`), **D24 ↔ U10/U25** (U25 landed the canonical claim-identity payload; `avm-manifest` signing, `.avm` packaging and `D24`'s deployment gate remain) |
 | [`PLAN_gpu_kernels.md`](PLAN_gpu_kernels.md) | **Shared seam**; WGSL/MLIR kernel compilation remains there | **G14** (`umbrella/modules/GpuService.aum`, manifest-gated `rs_gpu_*` service client) |
 | [`plan_lfi.md`](plan_lfi.md) | **Primary untrusted/portable Rust+`cap-std` sandbox (`L1`–`L7`, `L9`); cross-plan contract in §2.7** | **L1–L7/L9 shipped** (Why3 `Cps_gate`, fuel, `--lfi-sandbox`, Cranelift 0.138 BTI, `x21` pinned arena, `PROT_NONE`-guarded bump arena, `cps_worker` exec child, `LFIM` port/ring IPC). WASM-analogous model: LFI-sandboxed Rust+`cap-std` modules link through AustralVM (`avm-exec` + `lfi-verify` + `cps_worker`). Shared seams: `U18` (`cache.rs` key), `U23`/`U26` (worker/cell linking), `U12`/`U15` (arena vs host handles), `U25` (`check-lockfiles` & `doctor`) |
-| [`PLAN_avm_pkg.md`](PLAN_avm_pkg.md) | **Packaging / CAS / signing / cell-linking plane for U25 & U26** | Sprints 6–9 shipped (`avm-manifest` v1–v3 Ed25519 signing + `--allow-signer`, `.avm` cells, `cps2cell`, `avm-exec` `linker.rs` + `load_with_bti` `LFI-4002` + probed `pivot_root`, four-stage hermetic bootstrap). Links both Austral CPS cells and LFI Rust+`cap-std` cells through AustralVM |
+| [`PLAN_avm_pkg.md`](PLAN_avm_pkg.md) | **Packaging / CAS / signing / cell-linking plane for U25 & U26** | Sprints 6–9 shipped (`avm-manifest` v1–v4 ML-DSA-65 signing + `--allow-signer`, `.avm` cells, `cps2cell`, `avm-exec` `linker.rs` + `load_with_bti` `LFI-4002` + probed `pivot_root`, four-stage hermetic bootstrap). Links both Austral CPS cells and LFI Rust+`cap-std` cells through AustralVM |
 | [`docs/spectrum_plan.md`](docs/spectrum_plan.md) & `safestos/cranelift/src/sandbox.rs` | **Optional defense-in-depth OS / hypervisor isolation for U26** | `sandbox.rs` (Linux user/net/ipc namespaces + `no_new_privs` + seccomp-bpf + Landlock) and Cloud-Hypervisor / Uhyve / Hermit unikernels |
 | [`PLAN_umbrella_bend.md`](PLAN_umbrella_bend.md) (UB01 only) | **Descoped (2026-12-04); all Bend work paused** | Non-Bend `U32` compiler-oracle card descoped (no general umbrella compiler needed); `../rust` kept read-only |
 
@@ -292,10 +292,10 @@ never authorization verdicts.
 
 ### 2.7 Cross-plan compatibility contract (`PLAN_avm_pkg.md` & `plan_lfi.md`)
 
-1. **Single cryptographic identity layer (`avm-manifest` Ed25519 + SHA-256 trust pins):**
-   `safestos/pkg/avm-manifest` (v1/v2/v3) and `avm-cas/src/crypto.rs` already
-   implement canonical unsigned hashing, Ed25519 signatures, and `--allow-signer`
-   allowlist verification for manifests, `.avm` cells, and `GAVMPK01` packs.
+1. **Single cryptographic identity layer (`avm-manifest` ML-DSA-65 + SHA-256 trust pins):**
+   `safestos/pkg/avm-manifest` (v1–v4) and `avm-cas/src/crypto.rs` already
+   implement canonical unsigned hashing, ML-DSA-65 signatures, and `--allow-signer`
+   allowlist verification for manifests, `.avm` cells, and `GAVMPK02` packs.
    `U25` aligns signed bundle manifests (`trusted.library_sha256`,
    `descriptor_sha256`, `D24`) with `avm-manifest` v3 + `.avm` cells rather than
    inventing a second signing format, and [`plan_lfi.md`](plan_lfi.md) (§2c, Open
@@ -314,7 +314,7 @@ never authorization verdicts.
    - **Layer 2 & WASM-analogous Rust+`cap-std` linking (reconciling existing processes):**
      - **Primary untrusted/portable Rust path (analogous to WASM/WASI):**
        Rust+`cap-std` modules compile to LFI-sandboxed native code packaged as
-       signed `.avm` cells (`avm-manifest` Ed25519 + Cedar capability table),
+       signed `.avm` cells (`avm-manifest` ML-DSA-65 + Cedar capability table),
        verified at load (`lfi-verify` + `avm-exec` `load_with_bti` `LFI-4002` +
        Cedar `Execute`/`Call:<symbol>`), and linked alongside Austral `.avm`
        cells through AustralVM (`avm-exec/src/linker.rs` +
@@ -1979,8 +1979,8 @@ cell packaging remain).
    (`plan_lfi.md` L7) and `cps2cell` (`PLAN_avm_pkg.md`) without running target
    code. Align signed bundle manifests with `safestos/pkg/avm-manifest`
    (post-quantum D24 claim envelope; since 2026-12-06 its manifest v4 and
-   `.avm` cell v2 signatures are ML-DSA-65 too — pack-file signatures remain
-   Ed25519) + `.avm` cells and `PLAN_distributed_security.md` D24.
+   `.avm` cell v2 and `GAVMPK02` pack signatures are ML-DSA-65 too) + `.avm`
+   cells and `PLAN_distributed_security.md` D24.
 3. Test offline locked rebuilds, moved install prefix, `RUSTFLAGS`/`LD_PRELOAD`
    tampering, and mismatched bridge/`avm-adapter-rt` handshake refusals.
 
@@ -2287,7 +2287,7 @@ tampered transitive dependencies fail handshake before execution.
    **LFI-sandboxed Rust+`cap-std` `.avm` cells through AustralVM** rather than
    building a general umbrella compiler or arbitrary-cdylib sandbox:
    - Rust+`cap-std` modules compile to LFI-sandboxed `.avm` cells signed via
-     `avm-manifest` Ed25519 with declared imports/exports and Cedar capabilities.
+     `avm-manifest` ML-DSA-65 with declared imports/exports and Cedar capabilities.
    - AustralVM verifies LFI invariants (`lfi-verify` / `Cps_audit` + `load_with_bti`
      `LFI-4002` + Cedar `Execute`/`Call:<symbol>`), links cells through
      `avm-exec/src/linker.rs` / bridge, and runs in `cps_worker` (`L7`) + `LFIM`

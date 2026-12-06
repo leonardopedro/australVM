@@ -246,6 +246,13 @@ COMMANDS (implemented over the real subsystems):
                                stale/future claim, unknown evidence class or
                                a field the payload neither claims nor names
                                unbound — before anything is switched.
+  claim sign --bundle FILE --sign SEED --epoch N --claim-out FILE
+        [--issued-unix T]      sign a bundle payload into an ML-DSA-65 claim
+  claim verify (--claim FILE | FILE) --trust KEY...
+        [--epoch N] [--max-age S] [--clock-skew S] [--now T]
+        [--require FIELD=CLASS]... [--payload-out FILE]
+                               the D24 gate alone: signature, freshness and
+                               the payload's evidence/unbound coverage
   rollback --root DIR           switch DIR/current to the predecessor
   deployment-status --root DIR  the active deployment as JSON
 ";
@@ -441,6 +448,7 @@ fn run(argv: &[String]) -> Result<Option<String>, i32> {
         "pull" => cmd_pull(&ctx, args),
         "serve" => cmd_serve(&ctx, args),
         "deploy" => cmd_deploy(&ctx, args),
+        "claim" => cmd_claim(&ctx, args),
         "rollback" => cmd_rollback(&ctx, args),
         "deployment-status" => cmd_deployment_status(&ctx, args),
         "help" | "--help" | "-h" => {
@@ -2921,6 +2929,123 @@ fn cmd_serve(_ctx: &Ctx, args: &[String]) -> Result<String, String> {
     Ok(String::new())
 }
 
+/// Sign an emitted bundle payload (`umbrella --emit-bundle-manifest`) into a
+/// D24 ML-DSA-65 envelope. Shared by `deploy --bundle/--sign` and `claim sign`.
+fn sign_bundle_claim(args: &[String]) -> Result<serde_json::Value, String> {
+    let path = flag(args, "--bundle").ok_or_else(|| "--sign needs --bundle <payload>".to_string())?;
+    let seed_hex = flag(args, "--sign").ok_or_else(|| "--bundle needs --sign <seed-hex32>".to_string())?;
+    let payload = std::fs::read(path).map_err(|e| format!("read bundle {path}: {e}"))?;
+    let seed = unhex(seed_hex).map_err(|e| format!("bad --sign seed: {e}"))?;
+    let key = avm_manifest::claim::signing_key_from_seed(&seed)
+        .map_err(|e| format!("bad --sign seed: {e}"))?;
+    let epoch = parse_claim_u64(args, "--epoch")?.ok_or_else(|| {
+        "--sign needs --epoch (the policy epoch goes into the claim)".to_string()
+    })?;
+    let issued_unix = parse_claim_u64(args, "--issued-unix")?.unwrap_or_else(now_unix);
+    let out = flag(args, "--claim-out").ok_or_else(|| {
+        "--sign needs --claim-out <file> for the signed envelope".to_string()
+    })?;
+    let frame = avm_manifest::claim::sign_claim(&payload, epoch, issued_unix, &key);
+    std::fs::write(out, &frame).map_err(|e| format!("write claim {out}: {e}"))?;
+    Ok(serde_json::json!({
+        "signed": out,
+        "pubkey": avm_cas::engine::hex(&avm_manifest::verifying_key_bytes(&key)),
+        "claim_sha256": avm_cas::engine::hex(blake3::hash(&frame).as_bytes()),
+        "payload_sha256": avm_cas::engine::hex(blake3::hash(&payload).as_bytes()),
+        "epoch": epoch,
+        "issued_unix": issued_unix,
+        "algorithm": "ml-dsa-65",
+    }))
+}
+
+/// Verify one claim: signature, trust set, epoch, freshness, then the payload's
+/// evidence classes and `unbound` coverage. Shared by `deploy --claim` and
+/// `claim verify`.
+fn verify_bundle_claim(args: &[String], path: &str) -> Result<serde_json::Value, String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("read claim {path}: {e}"))?;
+    let trusted = all_flags(args, "--trust")
+        .into_iter()
+        .map(|h| unhex_bytes(h).map_err(|e| format!("bad --trust key: {e}")))
+        .collect::<Result<Vec<Vec<u8>>, String>>()?;
+    if trusted.is_empty() {
+        return Err(
+            "--claim needs at least one --trust <ml-dsa-65-pubkey-hex>: an empty trust set \
+             trusts nothing (a key embedded in the claim never vouches for itself)"
+                .to_string(),
+        );
+    }
+    let requirements = avm_manifest::claim::ClaimRequirements {
+        trusted_keys: &trusted,
+        required_epoch: parse_claim_u64(args, "--epoch")?,
+        max_age_secs: parse_claim_u64(args, "--max-age")?,
+        now_unix: parse_claim_u64(args, "--now")?.unwrap_or_else(now_unix),
+        clock_skew_secs: parse_claim_u64(args, "--clock-skew")?.unwrap_or(0),
+    };
+    let envelope = avm_manifest::claim::verify_claim(&bytes, &requirements)
+        .map_err(|e| format!("claim refused: {e}"))?;
+
+    let required: Vec<(String, avm_manifest::evidence::EvidenceClass)> =
+        all_flags(args, "--require")
+            .into_iter()
+            .map(|spec| {
+                let (field, class) = spec.split_once('=').ok_or_else(|| {
+                    "--require needs FIELD=CLASS (e.g. cps=symbolic-invariant-proved)"
+                        .to_string()
+                })?;
+                let class = avm_manifest::evidence::EvidenceClass::parse(class)
+                    .ok_or_else(|| format!("--require names unknown class `{class}`"))?;
+                Ok((field.to_string(), class))
+            })
+            .collect::<Result<_, String>>()?;
+    let required_refs: Vec<(&str, avm_manifest::evidence::EvidenceClass)> = required
+        .iter()
+        .map(|(field, class)| (field.as_str(), *class))
+        .collect();
+    let summary = avm_manifest::evidence::verify_payload(
+        envelope.payload,
+        &avm_manifest::evidence::PayloadRequirements::at_least(&required_refs),
+    )
+    .map_err(|e| format!("claim refused: {e}"))?;
+
+    if let Some(out) = flag(args, "--payload-out") {
+        std::fs::write(out, envelope.payload)
+            .map_err(|e| format!("write payload {out}: {e}"))?;
+    }
+    Ok(serde_json::json!({
+        "verified": path,
+        "claim_sha256": avm_cas::engine::hex(blake3::hash(&bytes).as_bytes()),
+        "payload_sha256": avm_cas::engine::hex(blake3::hash(envelope.payload).as_bytes()),
+        "payload_bytes": envelope.payload.len(),
+        "epoch": envelope.epoch,
+        "issued_unix": envelope.issued_unix,
+        "claims": summary.claims.iter().map(|c| serde_json::json!({
+            "field": c.field,
+            "class": c.class.as_str(),
+        })).collect::<Vec<_>>(),
+        "unbound": summary.unbound,
+    }))
+}
+
+/// `claim sign|verify` — the same gate `deploy` runs, without a deployment.
+/// This is what the D24 claim-manifest CI job and an operator's review use.
+fn cmd_claim(_ctx: &Ctx, args: &[String]) -> Result<String, String> {
+    let Some(sub) = args.first() else {
+        return Err("claim needs `sign` or `verify`".to_string());
+    };
+    let rest = &args[1..];
+    let report = match sub.as_str() {
+        "sign" => sign_bundle_claim(rest)?,
+        "verify" => {
+            let path = flag(rest, "--claim")
+                .or_else(|| positionals(rest).first().copied())
+                .ok_or_else(|| "claim verify needs an envelope (`--claim FILE`)".to_string())?;
+            verify_bundle_claim(rest, path)?
+        }
+        other => return Err(format!("claim subcommand `{other}` is not sign or verify")),
+    };
+    Ok(report.to_string())
+}
+
 /// `deploy` — the deployment gate.
 ///
 /// Besides switching `current` to a manifest's packs, this is where a D24
@@ -2948,29 +3073,7 @@ fn cmd_deploy(_ctx: &Ctx, args: &[String]) -> Result<String, String> {
     //    inside the signed message, so the verifier's freshness decision is
     //    the signer's and cannot be edited afterwards.
     match (flag(args, "--bundle"), flag(args, "--sign")) {
-        (Some(path), Some(seed_hex)) => {
-            let payload = std::fs::read(path).map_err(|e| format!("read bundle {path}: {e}"))?;
-            let seed = unhex(seed_hex).map_err(|e| format!("bad --sign seed: {e}"))?;
-            let key = avm_manifest::claim::signing_key_from_seed(&seed)
-                .map_err(|e| format!("bad --sign seed: {e}"))?;
-            let epoch = parse_claim_u64(args, "--epoch")?.ok_or_else(|| {
-                "--sign needs --epoch (the policy epoch goes into the claim)".to_string()
-            })?;
-            let issued_unix = parse_claim_u64(args, "--issued-unix")?.unwrap_or_else(now_unix);
-            let out = flag(args, "--claim-out").ok_or_else(|| {
-                "--sign needs --claim-out <file> for the signed envelope".to_string()
-            })?;
-            let frame = avm_manifest::claim::sign_claim(&payload, epoch, issued_unix, &key);
-            std::fs::write(out, &frame).map_err(|e| format!("write claim {out}: {e}"))?;
-            claim_report = Some(serde_json::json!({
-                "signed": out,
-                "claim_sha256": avm_cas::engine::hex(blake3::hash(&frame).as_bytes()),
-                "payload_sha256": avm_cas::engine::hex(blake3::hash(&payload).as_bytes()),
-                "epoch": epoch,
-                "issued_unix": issued_unix,
-                "algorithm": "ml-dsa-65",
-            }));
-        }
+        (Some(_), Some(_)) => claim_report = Some(sign_bundle_claim(args)?),
         (None, None) => {}
         _ => return Err("--bundle and --sign must be given together".to_string()),
     }
@@ -2978,68 +3081,7 @@ fn cmd_deploy(_ctx: &Ctx, args: &[String]) -> Result<String, String> {
     // 2. Verify a claim, if asked. Nothing about the deployment moves until
     //    the signature, freshness and the payload's evidence all pass.
     if let Some(path) = flag(args, "--claim") {
-        let bytes = std::fs::read(path).map_err(|e| format!("read claim {path}: {e}"))?;
-        let trusted = all_flags(args, "--trust")
-            .into_iter()
-            .map(|h| unhex_bytes(h).map_err(|e| format!("bad --trust key: {e}")))
-            .collect::<Result<Vec<Vec<u8>>, String>>()?;
-        if trusted.is_empty() {
-            return Err(
-                "--claim needs at least one --trust <ml-dsa-65-pubkey-hex>: an empty trust set \
-                 trusts nothing (a key embedded in the claim never vouches for itself)"
-                    .to_string(),
-            );
-        }
-        let requirements = avm_manifest::claim::ClaimRequirements {
-            trusted_keys: &trusted,
-            required_epoch: parse_claim_u64(args, "--epoch")?,
-            max_age_secs: parse_claim_u64(args, "--max-age")?,
-            now_unix: parse_claim_u64(args, "--now")?.unwrap_or_else(now_unix),
-            clock_skew_secs: parse_claim_u64(args, "--clock-skew")?.unwrap_or(0),
-        };
-        let envelope = avm_manifest::claim::verify_claim(&bytes, &requirements)
-            .map_err(|e| format!("deploy refused: {e}"))?;
-
-        let required: Vec<(String, avm_manifest::evidence::EvidenceClass)> =
-            all_flags(args, "--require")
-                .into_iter()
-                .map(|spec| {
-                    let (field, class) = spec.split_once('=').ok_or_else(|| {
-                        "--require needs FIELD=CLASS (e.g. cps=symbolic-invariant-proved)"
-                            .to_string()
-                    })?;
-                    let class = avm_manifest::evidence::EvidenceClass::parse(class)
-                        .ok_or_else(|| format!("--require names unknown class `{class}`"))?;
-                    Ok((field.to_string(), class))
-                })
-                .collect::<Result<_, String>>()?;
-        let required_refs: Vec<(&str, avm_manifest::evidence::EvidenceClass)> = required
-            .iter()
-            .map(|(field, class)| (field.as_str(), *class))
-            .collect();
-        let summary = avm_manifest::evidence::verify_payload(
-            envelope.payload,
-            &avm_manifest::evidence::PayloadRequirements::at_least(&required_refs),
-        )
-        .map_err(|e| format!("deploy refused: {e}"))?;
-
-        if let Some(out) = flag(args, "--payload-out") {
-            std::fs::write(out, envelope.payload)
-                .map_err(|e| format!("write payload {out}: {e}"))?;
-        }
-        claim_report = Some(serde_json::json!({
-            "verified": path,
-            "claim_sha256": avm_cas::engine::hex(blake3::hash(&bytes).as_bytes()),
-            "payload_sha256": avm_cas::engine::hex(blake3::hash(envelope.payload).as_bytes()),
-            "payload_bytes": envelope.payload.len(),
-            "epoch": envelope.epoch,
-            "issued_unix": envelope.issued_unix,
-            "claims": summary.claims.iter().map(|c| serde_json::json!({
-                "field": c.field,
-                "class": c.class.as_str(),
-            })).collect::<Vec<_>>(),
-            "unbound": summary.unbound,
-        }));
+        claim_report = Some(verify_bundle_claim(args, path)?);
     }
 
     let repo = pack_repo_from(args)?;

@@ -872,7 +872,9 @@ envelope; `--claim FILE --trust KEY...` refuses an untrusted key, an invalid
 signature, a stale (`--max-age`) or future (`--clock-skew`) claim, and a
 payload that fails the evidence/`unbound` gate (with optional `--require
 FIELD=CLASS` floors) before the deployment root is touched, so a refused claim
-cannot become `current`.
+cannot become `current`. The operator flow, key trust, epoch policy and review
+checklist are in [`docs/distributed/CLAIMS.md`](docs/distributed/CLAIMS.md);
+`scripts/check-claim-manifest` is the CI control for the same gate.
 
 **Legacy signature migration (U25, 2026-12-06):** the binary manifest is
 format **v4**, with length-framed ML-DSA-65 keys (1952 bytes) and signatures
@@ -885,18 +887,27 @@ field is part of the unsigned encoding). `avm-exec` cells are **version 2**:
 the 64-byte Ed25519 trailer became a 3309-byte ML-DSA-65 one; v1 cells still
 parse for inspection but `verify_signature` refuses them.
 
-Still open: item 4's claim-manifest CI, and pack-file signatures (`pack.rs`)
-remain Ed25519 — a separate format, outside this manifest/cell migration.
-`D24` therefore stays open.
+Item 4's claim-manifest CI is `scripts/check-claim-manifest`, wired into the
+`avm-pkg` job: it signs the canonical `umbrella-bundle/2` fixture, verifies it,
+and requires twelve refusals (untrusted, stale, future, older epoch, empty
+trust set, flipped signature, unknown class, missing assumption, unknown
+`unbound` name, evidence for an absent field, refinement without seams and a
+self-signed payload); `--payload-out` keeps the reviewed bytes exact. Pack files are `GAVMPK02` with the same
+ML-DSA-65 signature; the old `GAVMPK01` layout is refused rather than read.
+`D24`'s operator runbook is [`docs/distributed/CLAIMS.md`](docs/distributed/CLAIMS.md).
 
 **Measured (2026-12-06):** `cargo test -p avm-manifest --offline` → **35
 passed** (13 envelope, 14 evidence, 8 manifest/format cases); `cargo test -p
 avm-cas --lib --offline` → **70 passed, 4 ignored**; `avm-exec` cell-builder
 tests → **3 passed**; the new `avm-pkg deploy` claim test → **1 passed** (sign,
-fresh pass, stale, untrusted, over-claimed class and tampered-signature
-refusals). The four `avm-exec` runner/builder failures on this host are the
-pre-existing hermetic `pivot_root: command not found` environment gap, not these
-formats. `check-lockfiles` reports `[pass]` for all four workspaces.
+fresh pass, stale, untrusted, over-claimed class and tampered-signature refusals); `cargo test -p avm-cas --offline` → **70 lib +
+33 integration passed, 5 ignored** (pack v2 round trip, dedup, order
+independence, coverage, truncation, edited index/chunk, signature and wrong-key
+included); `scripts/check-claim-manifest` → **13 passed, 0 failed** (the fresh
+sign/verify plus twelve refusals). The four `avm-exec` runner/builder failures
+on this host are the pre-existing hermetic `pivot_root: command not found`
+environment gap, not these formats. `check-lockfiles` reports `[pass]` for all
+four workspaces.
 
 **Accept:** one command builds/checks an example deployment and prints its exact
 claim set; all required negative controls refuse; uncertified examples never

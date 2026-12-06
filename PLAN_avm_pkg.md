@@ -9,8 +9,8 @@ shipped (`§9.2`–`§9.14`).** Landed across Sprints 6–9:
   `CHUNKER_PROFILE_FASTCDC_2020 = 2`; v4 and the `.avm` cell trailer are
   ML-DSA-65 since 2026-12-06, v1–v3 remain readable legacy Ed25519 encodings;
   also the post-quantum `D24` claim envelope), `StoreBackend`/`RemoteTransport`,
-  immutable `GAVMPK01` packfile support (`avm-cas/src/pack.rs`), `deploy.rs`,
-  and SigV4.
+  immutable `GAVMPK02` packfile support (ML-DSA-65, `avm-cas/src/pack.rs`),
+  `deploy.rs`, and SigV4.
 - **Sprint 8 (`§9.4`–`§9.6`):** per-ref causal concurrency, LSM pack covers
   (`avm-cas/src/cover.rs`), HTTP/2 + HTTP/3 range fetch, and regional cache
   proxy (`serve.rs`, `regional.rs`, `legacy.rs`).
@@ -33,9 +33,9 @@ shipped (`§9.2`–`§9.14`).** Landed across Sprints 6–9:
      [`plan_lfi.md`](plan_lfi.md) §2c).
   2. The current local `../graft` checkout is at `74f4a2e` (2026-11-24), which
      predates the `../graft/crates/graft-avm` commits recorded in `§9.3`–`§9.6`.
-     `safestos/pkg/avm-cas/src/{pack,cover}.rs` carry the matching `GAVMPK01`
-     pack/cover codec locally; exercising live Seam A against `graft-avm`
-     requires syncing `../graft` to the newer `graft-avm` commits.
+     `safestos/pkg/avm-cas/src/{pack,cover}.rs` carry the local `GAVMPK02` pack
+     codec (ML-DSA-65; the retired `GAVMPK01` layout is refused, so pack
+     interop with a v1 `graft-avm` needs both sides moved to v2).
 
 **Historical milestone baselines (preserved below):** On 2026-11-18 Sprints 1–5
 shipped the capability row (`avm-pkg build --policy` Cedar preflight and
@@ -72,7 +72,7 @@ safestos/pkg/                    cargo workspace (offline-only deps; own Cargo.l
 ├── avm-cas/      dual-tier storage: cold CAS + ephemeral hot store
 │   ├── chunker.rs     FastCDC-style CDC, min 16K/avg 64K/max 256K, deterministic gear table
 │   ├── engine.rs      append-only packfiles, manifests (via avm-manifest), atomic index, GC
-│   ├── pack.rs        immutable GAVMPK01 pack codec (byte-compatible with graft-avm)
+│   ├── pack.rs        immutable GAVMPK02 pack codec (ML-DSA-65; v1 layout refused)
 │   ├── cover.rs       LSM pack covers
 │   ├── compression.rs LZ4 / zstd (size-prefixed) with STORE fallback; unknown codec = hard error
 │   ├── crypto.rs      delegates ML-DSA-65 signing/allowlist checks to avm-manifest
@@ -1389,10 +1389,10 @@ clean. The VFS path needs `LIBCLANG_PATH`/`LD_LIBRARY_PATH` because
 
 **Task 7.3 — pack sync, locator routing, and atomic deployment.**
 
-`avm-cas::pack` is the L0 pack (`GAVMPK01`: sorted records + trailing sorted
-index, coverage digest, optional Ed25519 signature) — byte-for-byte the
-`graft-avm` layout, because a pack written by one side is read by the other
-and its name is the digest of its bytes. 11 tests (round trip, dedup, order
+`avm-cas::pack` is the L0 pack (`GAVMPK02` since 2026-12-06: sorted records +
+trailing sorted index, coverage digest, optional ML-DSA-65 signature). The
+Sprint-7 `GAVMPK01` layout was byte-for-byte the `graft-avm` one; v2 signs
+with ML-DSA-65 and is deliberately not readable as v1. 11 tests (round trip, dedup, order
 independence, coverage, truncation, edited index/chunk, signature, wrong key,
 unsigned, file naming, arbitrary bytes).
 

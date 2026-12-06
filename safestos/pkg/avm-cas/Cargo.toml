@@ -17,9 +17,6 @@ avm-manifest = { path = "../avm-manifest" }
 blake3.workspace = true
 dashmap.workspace = true
 ml-dsa.workspace = true
-# Pack-file signatures (pack.rs) are a separate format and still Ed25519;
-# manifest and `.avm` cell signatures are ML-DSA-65 now.
-ed25519-dalek.workspace = true
 lz4_flex.workspace = true
 memmap2.workspace = true
 serde.workspace = true

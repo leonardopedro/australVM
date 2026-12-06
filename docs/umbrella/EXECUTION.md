@@ -3649,18 +3649,21 @@ mirror.
 (3309-byte trailer). Formats 1–3 and cell version 1 still parse so old bytes can
 be read, but verification refuses them rather than falling back to Ed25519, and
 `Manifest::migrate_to_current_format` is the explicit, identity-moving
-migration. Pack-file signatures remain Ed25519; that is a separate format and
-not part of this change.
+migration. Pack files are `GAVMPK02`, also ML-DSA-65; the old `GAVMPK01`
+layout is refused rather than read, so a stale pack cannot pass as a newer
+one.
 
 Measured 2026-12-06: `cargo test -p avm-manifest --offline` → **35 passed** (13
 envelope cases: round trip, deterministic bytes, tampered payload, tampered
 header, foreign algorithm id, untrusted key, bad magic/version, truncation and
 trailing bytes, impossible length, corrupt signature, stale age, older epoch,
 future issue; the 14 evidence cases above; 8 manifest/format cases).
-`cargo test -p avm-cas --lib --offline` → **70 passed, 4 ignored**; the
-`avm-exec` cell-builder tests → **3 passed**; the new `avm-pkg deploy` claim test
-→ **1 passed** (sign, fresh pass, stale, untrusted, over-claimed class and
-tampered-signature refusals). `bash scripts/check-lockfiles` → **4 `[pass]`**,
+`cargo test -p avm-cas --offline` → **70 lib + 33 integration passed, 5
+ignored** (the pack v2 tests included); the `avm-exec` cell-builder tests → **3
+passed**; the new `avm-pkg deploy` claim test → **1 passed** (sign, fresh pass,
+stale, untrusted, over-claimed class and tampered-signature refusals);
+`scripts/check-claim-manifest` → **13 passed, 0 failed** (fresh sign/verify plus
+twelve refusals). `bash scripts/check-lockfiles` → **4 `[pass]`**,
 including `pkg/Cargo.lock`.
 
 `cargo test -p avm-cli --offline` reaches **45 of 47** cases; the two failures (`load_links_and_runs_the_image_through_the_runner`,
@@ -3679,8 +3682,12 @@ writes the envelope, and `--claim FILE --trust KEY... [--max-age S] [--epoch N]
 and then the evidence/`unbound` gate. A refusal exits non-zero and touches no
 deployment directory, so a stale or untrusted claim cannot become active.
 
-`D24` item 4's claim-manifest CI remains open, as do pack-file signatures; the
-envelope, the evidence/unbound gate and the manifest/cell migration are landed.
+The operator flow — key trust, epoch policy and claim review — is in
+[`docs/distributed/CLAIMS.md`](../distributed/CLAIMS.md), and
+`scripts/check-claim-manifest` (the `avm-pkg` CI job) exercises the gate with
+its negative controls. `D24` item 4's CI job is this control; the envelope, the
+evidence/unbound gate, the manifest/cell/pack migration and the claim job are
+landed.
 
 ### U25 — doctor reports the two helpers without running them (2026-12-05)
 

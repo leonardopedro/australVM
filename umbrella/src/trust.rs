@@ -647,6 +647,52 @@ mod tests {
         );
     }
 
+    /// The D24 CI fixture is only useful if it has the shape the emitter
+    /// actually writes; synthetic values are fine, a stale format or field set
+    /// is not. This pins the format, the evidence keys and `unbound` to
+    /// `bundle_manifest`, so a schema change cannot leave the claim job testing
+    /// a document umbrella no longer emits.
+    #[test]
+    fn the_claim_fixture_tracks_the_emitter_shape() {
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../../docs/data/claim/bundle.json"))
+                .expect("the fixture is valid JSON");
+        let no_strings: Vec<String> = Vec::new();
+        let no_sources: Vec<(String, String)> = Vec::new();
+        let no_exports: Vec<Export> = Vec::new();
+        let bytes = bundle_bytes(&bundle_facts(
+            &no_strings,
+            &no_strings,
+            &no_strings,
+            &no_sources,
+            &no_exports,
+            &"a".repeat(64),
+            &"b".repeat(64),
+            &"c".repeat(64),
+        ))
+        .expect("canonical bytes");
+        let emitted: serde_json::Value = serde_json::from_slice(&bytes).expect("valid JSON");
+
+        assert_eq!(fixture["format"], emitted["format"]);
+        assert_eq!(fixture["unbound"], emitted["unbound"]);
+        let mut fixture_fields: Vec<&String> = fixture["evidence"]
+            .as_object()
+            .expect("fixture evidence")
+            .keys()
+            .collect();
+        let mut emitted_fields: Vec<&String> = emitted["evidence"]
+            .as_object()
+            .expect("emitted evidence")
+            .keys()
+            .collect();
+        fixture_fields.sort();
+        emitted_fields.sort();
+        assert_eq!(
+            fixture_fields, emitted_fields,
+            "the claim fixture must classify exactly the fields the emitter classifies"
+        );
+    }
+
     fn project_with(trusted: &str) -> Project {
         let doc = format!(
             r#"{{"schema":1,"profile":"trusted-native",

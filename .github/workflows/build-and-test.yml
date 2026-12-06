@@ -586,6 +586,21 @@ jobs:
           # Exits with cargo's status, so the step still fails on a red suite.
           bash "$GITHUB_WORKSPACE/scripts/avm-test-census" --status "$status" "$log"
 
+      # D24 claim manifest: sign the canonical `umbrella-bundle/2` payload with
+      # `avm-pkg claim sign`, verify it (`claim verify`), then require every
+      # negative control to refuse — untrusted key, stale/future claim, older
+      # epoch, bad signature, unknown evidence class, missing assumption,
+      # unknown `unbound` name, evidence for an absent field, refinement with
+      # no seams, and a payload that claims its own signature. The script
+      # re-signs each mutated payload, so only the evidence/unbound gate can
+      # refuse those rows. No network and no store: the claim is file-in,
+      # file-out.
+      - name: D24 claim manifest and negative controls
+        run: |
+          cargo build --release -p avm-cli
+          bash "$GITHUB_WORKSPACE/scripts/check-claim-manifest"
+        working-directory: safestos/pkg
+
       # The two §3 hot-store rows as a smoke, on a release binary because a
       # debug build's per-call overhead would measure the wrong thing: a
       # resident acquire must stay under 1 µs and a 50 MiB evicted fault-in

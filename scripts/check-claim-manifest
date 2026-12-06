@@ -1,0 +1,194 @@
+#!/usr/bin/env bash
+# D24 claim-manifest check: sign a canonical bundle payload, verify it, and
+# require every negative control to refuse.
+#
+#   scripts/check-claim-manifest [--pkg PATH] [--payload FILE]
+#
+# The payload defaults to docs/data/claim/bundle.json, the canonical
+# `umbrella-bundle/2` shape (the umbrella trust test pins the emitter to the
+# same fields/evidence). `--pkg` defaults to the release binary the avm-pkg CI
+# job builds; a missing binary is exit 2, never a pass.
+#
+# Positive: sign at epoch 7 / issued 1000, verify at now 1050 with the signer's
+# key trusted, and require the report to name 10 claims and 5 unbound fields.
+#
+# Negative controls (each must exit non-zero with the named message):
+#   * untrusted key;
+#   * stale claim;
+#   * future claim (no clock skew);
+#   * older policy epoch;
+#   * a flipped signature byte (valid frame, bad signature);
+#   * an unknown evidence class;
+#   * an evidence entry with no assumption;
+#   * a `unbound` name outside the D24 vocabulary;
+#   * evidence for a field the payload does not carry;
+#   * a model-refinement claim without its seams;
+#   * a payload that claims its own signature.
+#
+# The mutations that change the payload are re-signed, so each refusal comes
+# from the evidence/unbound gate and not from a signature mismatch.
+set -uo pipefail
+
+root="$(cd "$(dirname "$0")/.." && pwd)"
+pkg="$root/safestos/pkg/target/release/avm-pkg"
+payload="$root/docs/data/claim/bundle.json"
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --pkg) pkg="${2:?--pkg needs a path}"; shift 2 ;;
+        --payload) payload="${2:?--payload needs a file}"; shift 2 ;;
+        -h|--help) sed -n '2,32p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        *) echo "check-claim-manifest: unknown argument \`$1\`" >&2; exit 2 ;;
+    esac
+done
+
+command -v python3 >/dev/null 2>&1 || {
+    echo "check-claim-manifest: needs python3 to mutate the payload" >&2
+    exit 2
+}
+[ -f "$payload" ] || { echo "check-claim-manifest: no payload at $payload" >&2; exit 2; }
+[ -x "$pkg" ] || {
+    echo "check-claim-manifest: no avm-pkg at $pkg (build it: cargo build --release -p avm-cli)" >&2
+    exit 2
+}
+
+tmp="$(mktemp -d)"
+trap 'rm -rf "$tmp"' EXIT
+
+seed="4242424242424242424242424242424242424242424242424242424242424242"
+other_seed="4343434343434343434343434343434343434343434343434343434343434343"
+epoch=7
+issued=1000
+pass=0
+fail=0
+
+ok() { pass=$((pass + 1)); printf '[pass] %s\n' "$1"; }
+bad() { fail=$((fail + 1)); printf '[FAIL] %s\n' "$1"; }
+
+expect_ok() {
+    local label="$1"; shift
+    local out
+    if out=$("$@" 2>&1); then
+        ok "$label"
+    else
+        bad "$label (expected success, got: $(printf '%s' "$out" | tail -n 1))"
+    fi
+}
+
+expect_refuse() {
+    local label="$1" needle="$2"; shift 2
+    local out
+    if out=$("$@" 2>&1); then
+        bad "$label (expected a refusal, command succeeded)"
+    elif [[ "$out" == *"$needle"* ]]; then
+        ok "$label"
+    else
+        bad "$label (refused, but not with \`$needle\`: $(printf '%s' "$out" | tail -n 1))"
+    fi
+}
+
+# Sign a payload with the given seed into the given envelope.
+sign_to() {
+    local file="$1" out="$2"
+    "$pkg" claim sign --bundle "$file" --sign "$seed" --epoch "$epoch" \
+        --issued-unix "$issued" --claim-out "$out"
+}
+
+# Mutate the fixture into one of the named shapes. The mutation is textual in
+# intent but applied to parsed JSON, so the result is always well-formed.
+mutate() {
+    local mode="$1" out="$2"
+    python3 - "$payload" "$mode" "$out" <<'PY'
+import json, sys
+src, mode, out = sys.argv[1], sys.argv[2], sys.argv[3]
+doc = json.load(open(src))
+if mode == "unknown-class":
+    doc["evidence"]["cps"]["class"] = "probably-fine"
+elif mode == "no-assumption":
+    doc["evidence"]["cps"]["assumptions"] = []
+elif mode == "bad-unbound":
+    doc["unbound"][0] = "theroy"
+elif mode == "absent-field":
+    del doc["cps"]
+elif mode == "refinement-no-seams":
+    doc["evidence"]["cps"]["class"] = "model-refinement-proved"
+    doc["evidence"]["cps"].pop("seams", None)
+elif mode == "self-signed":
+    doc["signing"]["signed"] = True
+else:
+    raise SystemExit(f"unknown mutation {mode}")
+json.dump(doc, open(out, "w"), separators=(",", ":"), sort_keys=True)
+PY
+}
+
+# ── baseline ────────────────────────────────────────────────────────────────
+if ! signed=$(sign_to "$payload" "$tmp/claim.avmc" 2>&1); then
+    echo "check-claim-manifest: cannot sign the fixture: $signed" >&2
+    exit 1
+fi
+key=$(printf '%s' "$signed" | python3 -c 'import json,sys; print(json.load(sys.stdin)["pubkey"])')
+other_signed=$("$pkg" claim sign --bundle "$payload" --sign "$other_seed" --epoch "$epoch" \
+    --issued-unix "$issued" --claim-out "$tmp/other.avmc" 2>&1) || true
+other_key=$(printf '%s' "$other_signed" | python3 -c 'import json,sys; print(json.load(sys.stdin)["pubkey"])' 2>/dev/null || true)
+
+verify_args=(claim verify "$tmp/claim.avmc" --trust "$key" --epoch "$epoch" --max-age 100 --now 1050)
+if report=$("$pkg" "${verify_args[@]}" 2>&1); then
+    counts=$(printf '%s' "$report" | python3 -c '
+import json, sys
+doc = json.load(sys.stdin)
+print(len(doc["claims"]), len(doc["unbound"]))
+')
+    if [ "$counts" = "10 5" ]; then
+        ok "a fresh claim over the canonical payload verifies (10 claims, 5 unbound)"
+    else
+        bad "the verification report has $counts, want \`10 5\`"
+    fi
+else
+    bad "a fresh claim over the canonical payload must verify: $report"
+fi
+
+# ── claim-envelope controls ─────────────────────────────────────────────────
+expect_refuse "an untrusted key is refused" "not trusted" \
+    "$pkg" claim verify "$tmp/claim.avmc" --trust "$other_key" --now 1050
+expect_refuse "a stale claim is refused" "stale" \
+    "$pkg" claim verify "$tmp/claim.avmc" --trust "$key" --max-age 100 --now 2000
+expect_refuse "a future claim is refused" "issued in the future" \
+    "$pkg" claim verify "$tmp/claim.avmc" --trust "$key" --now 900 --clock-skew 10
+expect_refuse "an older policy epoch is refused" "older than the required" \
+    "$pkg" claim verify "$tmp/claim.avmc" --trust "$key" --epoch 8 --now 1050
+expect_refuse "an empty trust set is refused" "empty trust set" \
+    "$pkg" claim verify "$tmp/claim.avmc" --now 1050
+
+cp "$tmp/claim.avmc" "$tmp/flipped.avmc"
+python3 - "$tmp/flipped.avmc" <<'PY'
+import sys
+path = sys.argv[1]
+b = bytearray(open(path, "rb").read())
+b[-1] ^= 1
+open(path, "wb").write(b)
+PY
+expect_refuse "a flipped signature byte is refused" "signature" \
+    "$pkg" claim verify "$tmp/flipped.avmc" --trust "$key" --now 1050
+
+# ── payload/evidence controls (each re-signed, so only the gate can refuse) ─
+for spec in \
+    "unknown-class:not one of the four" \
+    "no-assumption:no assumption" \
+    "bad-unbound:not a D24 unbound field" \
+    "absent-field:has no \`cps\` field" \
+    "refinement-no-seams:does not name its seams" \
+    "self-signed:claims a signature"
+do
+    mode="${spec%%:*}"
+    needle="${spec#*:}"
+    mutate "$mode" "$tmp/$mode.json" || { bad "cannot build the $mode payload"; continue; }
+    if ! sign_to "$tmp/$mode.json" "$tmp/$mode.avmc" >/dev/null 2>&1; then
+        bad "cannot sign the $mode payload"
+        continue
+    fi
+    expect_refuse "a $mode payload is refused" "$needle" \
+        "$pkg" claim verify "$tmp/$mode.avmc" --trust "$key" --epoch "$epoch" --max-age 100 --now 1050
+done
+
+printf '\ncheck-claim-manifest: %d passed, %d failed\n' "$pass" "$fail"
+[ "$fail" -eq 0 ]
