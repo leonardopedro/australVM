@@ -139,6 +139,11 @@ HEADER = """\
 """
 
 THEORY = """\
+-- theory: self-declared vocabulary — the sorts and terms below are this
+-- artifact's whole theory; it imports no rule from `cic.mm0` or `isa.mm0`, so
+-- there is no `used=` coverage list to state. What each row's clause rests on is
+-- the axioms below, each named as a residual premise.
+
 provable sort Prop;
 delimiter $ ( ) $;
 
