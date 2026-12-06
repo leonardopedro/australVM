@@ -27,11 +27,13 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::cargo::BuildRequest;
-use crate::frontend::{self, Artifact, Export, Liquid};
+use crate::frontend::{self, Artifact, Export, Hardening, Liquid};
 
 /// Bumped whenever the cache layout or the compiler invocation changes shape,
 /// so an older entry cannot answer for a build that would now differ.
-pub const SCHEMA: &str = "umbrella.frontend-cache/1";
+/// `/2`: the entry records the hardening posture (§2.7), so a sandboxed or
+/// totality-checked artifact can never be answered by an unhardened one.
+pub const SCHEMA: &str = "umbrella.frontend-cache/2";
 
 /// The literal arguments `frontend::compile` passes besides the paths. They are
 /// part of the key because a changed lowering flag changes the artifact even
@@ -99,6 +101,10 @@ struct Record {
     adapters: String,
     liquid_required: bool,
     liquid_notes: Vec<String>,
+    /// The posture that shaped the bytes, repeated so a hit rebuilds the
+    /// artifact without the compiler and still reports what it was built
+    /// under. An older entry (no field) fails to parse and is rebuilt.
+    hardening: Hardening,
 }
 
 impl Record {
@@ -116,6 +122,7 @@ impl Record {
             adapters: artifact.adapters.clone(),
             liquid_required: artifact.liquid == Liquid::Required,
             liquid_notes: artifact.liquid_notes.clone(),
+            hardening: artifact.hardening.clone(),
         }
     }
 }
@@ -139,6 +146,11 @@ pub struct KeyInputs<'a> {
     pub austral: &'a Path,
     pub modules: &'a [PathBuf],
     pub liquid_required: bool,
+    /// U25/§2.7: the hardening posture is part of the key. A sandboxed or
+    /// totality-checked CPS bundle differs from an unhardened one, and an
+    /// audit policy that admits a different set of calls can differ too, so
+    /// neither may be answered by an entry that did not carry it.
+    pub hardening: &'a Hardening,
     pub provider: Option<&'a ProviderInputs>,
 }
 
@@ -177,6 +189,7 @@ pub fn key(inputs: &KeyInputs<'_>) -> Result<String, String> {
         austral,
         modules,
         liquid_required,
+        hardening,
         provider,
     } = inputs;
     let mut h = Sha256::new();
@@ -191,6 +204,31 @@ pub fn key(inputs: &KeyInputs<'_>) -> Result<String, String> {
             b"optional"
         },
     );
+    // The switches, then the audit policy as a presence-tagged pair, so
+    // "unset" and "set to the empty string" are different keys (the compiler
+    // treats them differently: an empty allowlist admits nothing).
+    hash_field(
+        &mut h,
+        "sandbox",
+        if hardening.sandbox { b"on" } else { b"off" },
+    );
+    hash_field(
+        &mut h,
+        "totality",
+        if hardening.totality { b"on" } else { b"off" },
+    );
+    for (label, value) in [
+        ("lfi-allow", hardening.allow.as_deref()),
+        ("lfi-deny", hardening.deny.as_deref()),
+    ] {
+        match value {
+            Some(value) => {
+                hash_field(&mut h, label, b"set");
+                hash_field(&mut h, label, value.as_bytes());
+            }
+            None => hash_field(&mut h, label, b"unset"),
+        }
+    }
     let compiler = std::fs::read(austral)
         .map_err(|e| format!("front-end cache: read compiler {}: {e}", austral.display()))?;
     hash_field(&mut h, "austral", &compiler);
@@ -419,6 +457,7 @@ pub fn load(root: &Path, key: &str, modules: &[PathBuf]) -> Result<Option<Artifa
             Liquid::Optional
         },
         liquid_notes: record.liquid_notes,
+        hardening: record.hardening,
     }))
 }
 
@@ -701,19 +740,21 @@ pub fn compile_cached(
     austral: &Path,
     modules: &[PathBuf],
     liquid_required: bool,
+    hardening: &Hardening,
     root: Option<&Path>,
 ) -> Result<(Artifact, Outcome), String> {
     let Some(root) = root else {
-        let artifact = frontend::compile(austral, modules, liquid_required)?;
+        let artifact = frontend::compile_with(austral, modules, liquid_required, hardening.clone())?;
         return Ok((artifact, Outcome::Disabled));
     };
     let key = key(&KeyInputs {
         austral,
         modules,
         liquid_required,
+        hardening,
         provider: None,
     })?;
-    compile_cached_keyed(austral, modules, liquid_required, root, &key)
+    compile_cached_keyed(austral, modules, liquid_required, hardening, root, &key)
 }
 
 /// The same lookup with the key already derived, so one run's front-end,
@@ -722,6 +763,7 @@ pub fn compile_cached_keyed(
     austral: &Path,
     modules: &[PathBuf],
     liquid_required: bool,
+    hardening: &Hardening,
     root: &Path,
     key: &str,
 ) -> Result<(Artifact, Outcome), String> {
@@ -730,13 +772,14 @@ pub fn compile_cached_keyed(
         Ok(Some(artifact)) => return Ok((artifact, Outcome::Hit(key))),
         Ok(None) => {}
         Err(reason) => {
-            let artifact = frontend::compile(austral, modules, liquid_required)?;
+            let artifact =
+                frontend::compile_with(austral, modules, liquid_required, hardening.clone())?;
             invalidate(root, &key)?;
             store(root, &key, &artifact)?;
             return Ok((artifact, Outcome::Invalid(key, reason)));
         }
     }
-    let artifact = frontend::compile(austral, modules, liquid_required)?;
+    let artifact = frontend::compile_with(austral, modules, liquid_required, hardening.clone())?;
     store(root, &key, &artifact)?;
     Ok((artifact, Outcome::Miss(key)))
 }
@@ -770,6 +813,7 @@ mod tests {
             adapters: String::new(),
             liquid: Liquid::Optional,
             liquid_notes: Vec::new(),
+            hardening: Hardening::default(),
         }
     }
 
@@ -833,9 +877,66 @@ mod tests {
             austral: compiler,
             modules: std::slice::from_ref(&module.to_path_buf()),
             liquid_required: false,
+            hardening: &Hardening::default(),
             provider,
         })
         .expect("derive key")
+    }
+
+    #[test]
+    fn the_hardening_posture_and_its_audit_policy_are_part_of_the_key() {
+        let dir = scratch("key-hardening");
+        let compiler = dir.join("austral");
+        std::fs::write(&compiler, b"compiler").unwrap();
+        let module = dir.join("M.aum");
+        std::fs::write(&module, b"module M;\n").unwrap();
+        let modules = vec![module.clone()];
+        let derive = |hardening: &Hardening| {
+            key(&KeyInputs {
+                austral: &compiler,
+                modules: &modules,
+                liquid_required: false,
+                hardening,
+                provider: None,
+            })
+            .expect("derive key")
+        };
+        let plain = derive(&Hardening::default());
+        assert_ne!(
+            plain,
+            derive(&Hardening {
+                sandbox: true,
+                ..Hardening::default()
+            }),
+            "a checked-memory artifact must not answer for an unchecked one"
+        );
+        assert_ne!(
+            plain,
+            derive(&Hardening {
+                totality: true,
+                ..Hardening::default()
+            }),
+            "a totality-checked artifact is a different compile"
+        );
+        assert_ne!(
+            plain,
+            derive(&Hardening {
+                deny: Some("uk_write".to_string()),
+                ..Hardening::default()
+            }),
+            "a narrowed audit policy can change what the compiler admits"
+        );
+        assert_ne!(
+            derive(&Hardening {
+                allow: Some(String::new()),
+                ..Hardening::default()
+            }),
+            derive(&Hardening {
+                allow: None,
+                ..Hardening::default()
+            }),
+            "an empty allowlist admits nothing and is not the same as no allowlist"
+        );
     }
 
     #[test]

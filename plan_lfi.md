@@ -1196,16 +1196,22 @@ refuses — and neither plan claims the other's evidence.
      execution; `safestos/cranelift/src/sandbox.rs` and
      [`docs/spectrum_plan.md`](docs/spectrum_plan.md) VMs remain available as
      optional OS/hypervisor defense-in-depth (`U26`).
-3. **Umbrella front-end & `cache.rs` key contract:** `umbrella/src/frontend.rs`
-   presently invokes `compile --use-cps-jit --emit-cps-only --emit-cps-bundle
-   --target-type=tc` (+ `--liquid-required`) and `umbrella/src/cache.rs`
-   (`SCHEMA = "umbrella.frontend-cache/1"`) hashes only those inputs. Before any
-   LFI-hardened profile runs through Umbrella (`U25`/`U26`), `frontend.rs` must
-   explicitly thread `--lfi-sandbox` and scrub ambient `AVM_LFI_*` env vars when
-   unrequested (matching `--liquid-required`), and `cache.rs` must bump
-   `SCHEMA` and hash `--lfi-sandbox`, `AVM_LFI_ALLOW`/`DENY`, `AVM_LFI_BTI`,
-   `AVM_LFI_PINNED_REG`, and `AVM_FUEL_BUDGET` so sandboxed and unsandboxed CPS
-   artifacts never collide in cache.
+3. **Umbrella front-end & `cache.rs` key contract (landed 2026-12-06):**
+   `umbrella/src/frontend.rs` compiles under one explicit
+   `frontend::Hardening { sandbox, totality, allow, deny }` and passes
+   `--lfi-sandbox` / `--pkg-totality=true` only when the posture asks, with
+   `AVM_LFI_SANDBOX` set only then; the LFI audit policy is carried as data and
+   can therefore only tighten. It removes ambient `AVM_LFI_SANDBOX` and
+   `AVM_FUEL_BUDGET` from the child, and `umbrella/src/cache.rs`
+   (`SCHEMA = "umbrella.frontend-cache/2"`) hashes the switches and the
+   presence-tagged `AVM_LFI_ALLOW`/`DENY` pair, so sandboxed, totality-checked
+   and unhardened CPS artifacts never collide in cache. **Bounded iteration is
+   `fold`, not fuel** (owner decision 2026-12-06): the `Liquid_Fold` extension
+   and structural descent make iteration terminating by construction, whereas a
+   fuel counter bounds a loop by aborting, so `AVM_FUEL_BUDGET` is neither
+   threaded nor hashed here. `AVM_LFI_BTI`/`AVM_LFI_PINNED_REG` are
+   mapped-code properties applied after the `--emit-cps-only` artifact exists,
+   so they are not part of its key.
 4. **Memory-model boundary with host `cap-std` & adapter handles (`avm-adapter-rt`):**
    Under L6, `au_alloc`/`au_calloc` bump-allocate in `[arena_base, arena_base + arena_len)`
    with **`au_free` as a no-op** (`LFI-6001` on exhaustion). Host `cap-std`

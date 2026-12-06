@@ -343,15 +343,27 @@ never authorization verdicts.
      `linker.rs`/`load_with_bti` + `lfi-verify` + `cap-std` host handles), with
      optional `pivot_root` / `sandbox.rs` / VM defense-in-depth.
 3. **Compiler flags & `cache.rs` key integrity:** `umbrella/src/frontend.rs`
-   presently invokes `compile --use-cps-jit --emit-cps-only --emit-cps-bundle
-   --target-type=tc` (+ `--liquid-required`) and `umbrella/src/cache.rs`
-   (`SCHEMA = "umbrella.frontend-cache/1"`) hashes only those inputs. Before
-   enabling any LFI-hardened or totality-checked Umbrella profile (`U25`/`U26`),
-   `frontend.rs` must pass `--lfi-sandbox` / `--pkg-totality` explicitly and
-   scrub ambient `AVM_LFI_*` env vars when unrequested (mirroring D18), and
-   `cache.rs` must bump `SCHEMA` and hash `--lfi-sandbox`, `AVM_LFI_ALLOW`/`DENY`,
-   `AVM_LFI_BTI`, `AVM_LFI_PINNED_REG`, `AVM_FUEL_BUDGET`, and `--pkg-totality`
-   so hardened and unhardened CPS bundles can never collide in cache.
+   invokes `compile --use-cps-jit --emit-cps-only --emit-cps-bundle
+   --target-type=tc` (+ `--liquid-required`) under one explicit
+   `frontend::Hardening` posture, and `umbrella/src/cache.rs`
+   (`SCHEMA = "umbrella.frontend-cache/2"`) hashes that posture with the rest of
+   the inputs. The posture names only the switches that shape the artifact —
+   `--lfi-sandbox` and `--pkg-totality=true` — plus the LFI audit policy
+   (`AVM_LFI_ALLOW`/`DENY`), which is carried as data rather than inherited and
+   can only tighten. Ambient `AVM_LFI_SANDBOX` and `AVM_FUEL_BUDGET` are
+   removed from the child (mirroring D18), so a shell value cannot select a
+   different lowering behind the key.
+
+   **Bounded iteration is `fold`, not fuel (owner decision 2026-12-06):** the
+   termination discipline for package/refined code is the existing `fold`
+   extension of the Austral language — the `Liquid_Fold` marker and structural
+   descent, as `lib/liquid/TotalityCheck.ml` T2 and `lib/Totality.ml` rule 2
+   enforce (Dhall-style: iteration is a fold over a finite structure, so it is
+   terminating by construction). A runtime fuel counter bounds a loop by
+   aborting instead, so it is not a front-end input here: `AVM_FUEL_BUDGET` is
+   neither threaded nor hashed. `AVM_LFI_BTI`/`AVM_LFI_PINNED_REG` are
+   mapped-code properties, applied after the `--emit-cps-only` artifact exists,
+   so they are not part of its key either.
 4. **Memory model boundary (LFI guest bump arena vs `avm-adapter-rt` Rust heap):**
    Under LFI L6, `au_alloc`/`au_calloc` bump-allocate in the guest arena with
    **`au_free` as a no-op** (`LFI-6001` on exhaustion), whereas Umbrella wrappers
@@ -1955,9 +1967,12 @@ item 2's `umbrella doctor` diagnosis, stale-on-disk detection and relocatable
 prefix are in, as are item 3's `LD_PRELOAD`/loader tampering test, immutable
 provider staging before mapping, the versioned on-disk ABI marker that `doctor`
 reads, the load-time refusal of a mismatched on-disk handshake, item 1's lock
-awareness for the two standalone workspaces, and item 2's canonical `D24`
-claim-identity payload; `avm-manifest` signing of that payload and the `.avm`
-cell packaging remain).
+awareness for the two standalone workspaces, item 1's fold-based hardening key
+in `frontend.rs`/`cache.rs` (`--lfi-sandbox`/`--pkg-totality` plus the LFI audit
+policy, with `AVM_FUEL_BUDGET` deliberately not used — the `fold` extension is
+the termination discipline), and item 2's canonical `D24` claim-identity
+payload; `avm-manifest` signing of that payload and the `.avm` cell packaging
+remain).
 **Depends:** U05/U06b/U07/U08/U10/U10b/U18.
 **Findings:** UR13/UR15/UR22. **Cases:** PKG01–PKG03/PKG07, AUT05.
 **Files:** **new** `umbrella doctor` command, bundle/install layout,
@@ -1969,9 +1984,11 @@ cell packaging remain).
    capability handles are needed), compiler/bridge/`avm-adapter-rt`/schema ABI
    versions, provider sha256, and relevant transitive native `DT_NEEDED`
    identities; close TOCTOU replace windows via immutable staging/open-fd
-   pinning. Also thread and hash LFI (`--lfi-sandbox`, `AVM_LFI_*`,
-   `AVM_FUEL_BUDGET`) and `--pkg-totality` compiler flags in `frontend.rs` /
+   pinning. Also thread and hash the hardening posture (`--lfi-sandbox`,
+   `--pkg-totality`, the `AVM_LFI_ALLOW`/`DENY` audit policy) in `frontend.rs` /
    `cache.rs` (`SCHEMA` bump, §2.7) before enabling any LFI-hardened profile.
+   Bounded iteration is the `fold` extension, not `AVM_FUEL_BUDGET` (owner
+   decision 2026-12-06), so no fuel budget is threaded or keyed.
 2. Package into a fresh relocatable prefix for the Austral + LFI cell-linking
    toolchain (removing `../austral` and `current_exe()/deps` assumptions);
    extend `umbrella doctor` to detect version mismatches (reading compiled
@@ -2273,6 +2290,38 @@ stderr surfaces, requiring `(mapped through 1 held descriptor(s))`; the
 executed in the environment this was edited in (no terminal), so the pin is a
 claim about the suite's size, not a recorded pass.
 
+**Landed (2026-12-06, item 1's fold-based hardening key):** the front-end had
+no hardening input at all: `compile` passed `--use-cps-jit --emit-cps-only
+--emit-cps-bundle --target-type=tc`, so a sandboxed or totality-checked profile
+had no seam, and an ambient `AVM_LFI_SANDBOX` could select the checked-memory
+lowering in `Compiler_cps` without the cache key ever seeing it. The posture is
+now one value, `frontend::Hardening { sandbox, totality, allow, deny }`:
+`compile_with` passes `--lfi-sandbox` and `--pkg-totality=true` only when asked,
+sets `AVM_LFI_SANDBOX=1` only then, carries the LFI audit policy as data (it can
+only tighten, so an inherited value is preserved rather than dropped), and
+removes `AVM_LFI_SANDBOX` / `AVM_FUEL_BUDGET` from the child, so neither a shell
+lowering choice nor a bridge budget can shape the artifact behind the key.
+`Artifact` records the posture, `cache::SCHEMA` moved to
+`umbrella.frontend-cache/2`, and the key hashes `sandbox`, `totality` and the
+presence-tagged `allow`/`deny` pair (unset ≠ empty: an empty allowlist admits
+nothing). **Bounded iteration is `fold`, not fuel** (owner decision
+2026-12-06): the `Liquid_Fold` extension and `--pkg-totality`'s structural
+descent are terminating by construction, so `AVM_FUEL_BUDGET` is deliberately
+not threaded or hashed, and `AVM_LFI_BTI`/`PINNED_REG` are mapped-code
+properties fixed after the `--emit-cps-only` artifact exists. `compile(...)`
+keeps its signature for existing callers and delegates with
+`Hardening::none()`, which is what the driver uses today. Measured:
+`cargo check --locked --offline --lib --tests` exit 0 (9m44s); `--lib --
+frontend::` **25 passed** (the two new tests included: the unhardened posture
+passes no switch and scrubs the fuel budget; the hardened one passes both
+switches with its own allowlist and an unset deny); `--lib -- cache::` **7
+passed** (the new key test proves sandbox, totality, a deny extension and
+unset-vs-empty allowlist all move the key); `--test cache` **7 passed** (the
+round-trip now carries `hardening`). **Limit:** no profile requests the
+hardening switches yet — `Hardening::none()` is the driver's only construction —
+so the seam is exercised by tests, not by a shipped profile; `U26` owns the
+profile that sets them.
+
 **Accept:** Installed demo runs outside the source checkout; wrong versions or
 tampered transitive dependencies fail handshake before execution.
 
@@ -2517,7 +2566,7 @@ stated profile`; `experimental/unsupported`.
 | Shared seams: Distributed (`D08`/`D09`/`D17`/`D18`) & GPU (`G14`) | — | verified within stated scope (`D24` pending) | `umbrella/modules/{distributed_io,DistributedRequest.aum,GpuService.aum}`, `umbrella/tests/distributed_{request,tls}.rs` | `distributed_request` (1); `distributed_tls` (2); `G14` via `gpu.yml`; `D18` via `check-verification-profile` | Per-instance identity, pinned build/load, mTLS linear remote handles, `--liquid-required`, GPU service | `D24` claim/artifact manifest integrates in U25 |
 | U23 supervised workers | RUN01–RUN03/RUN06, API06 | implemented with gaps | `umbrella/src/worker.rs`, `umbrella/src/bin/umbrella_worker.rs`, `umbrella/tests/{worker_ipc,supervised}.rs` | `python3 scripts/test-umbrella --lane build --json` → 30/30 cases (2026-11-29; `SUITE_CAPSTD` re-run alone: 447 s) | One native generation per process; faults, deadlines, group kill, effects and capability verbs measured through the worker | Callback deadlock unreachable (no callback ABI); multi-module bundles refused; `revoke_all` has no module verb |
 | U24 fuzz, sanitize and mutation controls | HAR04, CPS05 | passed within stated profile | `umbrella/tests/fuzz_{frames,project,cli,cargo,descriptors}.rs`, `safestos/cranelift/tests/cps_fuzz.rs`, `safestos/adapter-rt/tests/fuzz_{status,handle_words}.rs`, `scripts/umbrella-mutation-controls`, `scripts/test-umbrella` (`robustness`/`mutation`/`nightly` lanes), `fuzz/fuzz_targets/{cargo_stream,descriptor,frames,project_json,cli,capabilities,net_policy,cache_key,preflight,trust_record}.rs` | `python3 scripts/test-umbrella --lane robustness --json` → 8/8 cases (2026-11-30); `--lane mutation --json` → 10/10 (1 160 624.8 ms); `--lane nightly --json` → 5/5 (181 208.2 ms); `--lane build --json` → 30/30, 0 fail, 0 gap, 3 426 921.4 ms (2026-12-01, identity `8dc6dfa9f18f`; an earlier attempt hit a full disk and a later one the lock entry `ef816085` deleted, both rerun green after restoring `unfer_protocol` in the bridge lock); `cargo +nightly fuzz run {cargo_stream,descriptor,frames} --fuzz-dir fuzz` → 200 986 / 223 068 / 231 396 execs, 0 crashes; 180 s runs (2026-12-01) → `descriptor` 1 169 929, `frames` 1 377 318 and `cli` 824 397 execs clean, `project_json` and `cargo_stream` crashed on real findings (fixed: TOML escaping in `auth_engine`; the cargo target's assertion decoded from the stream), then 120 s reruns of both → 565 946 / 713 897 execs, 0 crashes; minimized seed corpora 4 592 files (the `capabilities` and `net_policy` targets added 180 s / 1 310 651 and 1 320 218 exec runs, exit 0, minimized to a fixed point of 1 015 files; `net_policy`'s two runner failures found two parser defects (empty bracketed host, untrimmed host) and its corpus is now 1 505 files); `cargo +nightly miri test` adapter-rt 39 + `fuzz_frames` 3; ASan adapter-rt 39, umbrella lib 158, `worker_ipc` 19, no report | Fixed-seed corpora over IPC frames, CPS IR, project JSON, CLI, Cargo stream, descriptor text, status words and handle words; 10/10 mutation controls verify their detector and restore the tree; Miri/ASan are pinned lane cases with a runtime-announcement control | The fixed-seed corpora are not coverage-guided (a failure prints seed/shape/input); the coverage-guided `fuzz/` targets are bounded smoke runs with minimized committed corpora and saved crash inputs, and the weekly CI workflow's first runner run (push `46456682893`) passed `nightly-lane` but failed `fuzz` because the committed loop omitted `--fuzz-dir fuzz` (`Error: could not find a cargo project`), a fix that is in the working tree but uncommitted; a dispatch was not possible here (no `gh`/token); `std` uninstrumented, Cranelift/JIT and `supervised` outside Miri/ASan; nightly is not provisioned by the harness (explained gap) |
-| U25 lockfile/provider identity, stale detection & relocatable prefix | PKG01–03/PKG07, AUT05 | implemented with gaps | `umbrella/Cargo.lock`, `fuzz/Cargo.lock` regenerated to cranelift 0.138; `scripts/check-lockfiles`; `umbrella/src/doctor.rs` (`Action::Doctor`, the ABI comparison), `umbrella/src/interface.rs`'s equality test; `umbrella/src/cargo.rs` `deny_build_overrides`, `umbrella/src/{cli,main}.rs`, `umbrella/tests/cli.rs`; `umbrella/src/{elf,layout,doctor,process,adapters,frontend,trust}.rs` (the last carrying `--emit-bundle-manifest`'s canonical `D24` payload), `safestos/adapter-rt/src/adapters.rs` (`au_scalar_abi_v1`), `umbrella/tests/{install_prefix,cli}.rs`, `scripts/install-umbrella` | `bash scripts/check-lockfiles` (4 locks: `umbrella`/`fuzz`/`adapter-rt` pass, `safestos/pkg` a `[gap]` for an offline registry without `blake3 1.8.9`, exit 3); `--selftest` (5/5); gate `[pass] U25: …` + the explained `pkg` gap; `cargo test --locked --offline --lib doctor::` (12 passed, the `cps_worker`/`cps2cell` presence test included), the CLI test (1) and the ABI test (1); `cargo test --locked --offline --lib` (210 passed, the helper presence, fd-held mapping, adapter-name and worker-admission tests included); `cargo test --locked --offline --lib -- trust:: cli::` (33 passed, the canonical-bytes and unbound-field tests included) and `-- doctor::` (12 passed); `cargo test --locked --offline --test doctor` (4 passed, reporting `cps-worker`/`cps2cell` without running them); `cargo test --locked --offline --lib -- cargo:: cli::` (41 passed); `cargo test --locked --offline --test cli` (12 passed, the loader-tampering and bundle-without-project cases included); `cargo test --locked --offline --test install_prefix` (3 passed: the moved prefix finds every piece, and the installer refuses a missing front-end and a missing `--prefix`); `cargo test --locked --offline --test scalar_roundtrip` (3 passed, including the live JIT run through generated adapters, which now maps the pinned provider); `cargo test --no-default-features --lib -- --list` (209 tests); `python3 scripts/test-umbrella --case SUITE_UMBRELLA_INSTALL_PREFIX --strict --json` (1 pass, 3 tests); `python3 scripts/test-umbrella --case ASAN_UMBRELLA_LIB --strict --json` (last measured: 1 pass, `asan: 209 passed`; the pin now reads 210 and awaits a re-run); `cargo test --locked --offline --test supervised a_supervised_project_run_installs` (1 passed, the pre-existing case) and `SUITE_UMBRELLA_SUPERVISED` (pin 25, the new held-descriptor case not executed here) | A lock that no longer satisfies its manifest is refused; a missing front-end/bridge fails `doctor`, a missing adapter runtime warns; a descriptor ABI that disagrees with the linked encoder exits 1; an on-disk bridge or rlib naming another scalar ABI, or carrying no marker, fails `doctor` naming the rebuild (a file that is neither ELF nor an archive is `[gap]`, not agreement), and a provable mismatch is refused at the point of use — before `rustc` links the rlib and before the `austral` child is spawned for the bridge; a missing `cps_worker`/`cps2cell` is reported but warns, because `doctor` never spawns either; `--deny-build-overrides` refuses `RUSTFLAGS`/`RUSTC`/`CARGO_BUILD_TARGET` and `.cargo/config{,.toml}` before cargo spawns | `avm-manifest` signing of the emitted `D24` payload, `.avm` cell packaging and `D24`'s step-3 deployment gate are still pending; the lock check resolves rather than builds (a yanked or unbuildable crate still resolves, and `safestos/pkg` needs a warm registry to decide); the driver's provider is mapped through the pinned copy's held descriptor and the adapter's path-based `DT_NEEDED` binding is checked against that inode before the build and after the mapping (detection, not prevention: a restorer can defeat it); and an artifact that predates the marker passes the load handshake because silence cannot prove a mismatch (`doctor` is the required check that fails it) |
+| U25 lockfile/provider identity, stale detection & relocatable prefix | PKG01–03/PKG07, AUT05 | implemented with gaps | `umbrella/Cargo.lock`, `fuzz/Cargo.lock` regenerated to cranelift 0.138; `scripts/check-lockfiles`; `umbrella/src/doctor.rs` (`Action::Doctor`, the ABI comparison), `umbrella/src/interface.rs`'s equality test; `umbrella/src/cargo.rs` `deny_build_overrides`, `umbrella/src/{cli,main}.rs`, `umbrella/tests/cli.rs`; `umbrella/src/{elf,layout,doctor,process,adapters,frontend,trust}.rs` (the last carrying `--emit-bundle-manifest`'s canonical `D24` payload), `safestos/adapter-rt/src/adapters.rs` (`au_scalar_abi_v1`), `umbrella/tests/{install_prefix,cli}.rs`, `scripts/install-umbrella` | `bash scripts/check-lockfiles` (4 locks: `umbrella`/`fuzz`/`adapter-rt` pass, `safestos/pkg` a `[gap]` for an offline registry without `blake3 1.8.9`, exit 3); `--selftest` (5/5); gate `[pass] U25: …` + the explained `pkg` gap; `cargo test --locked --offline --lib doctor::` (12 passed, the `cps_worker`/`cps2cell` presence test included), the CLI test (1) and the ABI test (1); `cargo test --locked --offline --lib` (210 passed, the helper presence, fd-held mapping, adapter-name and worker-admission tests included); `cargo test --locked --offline --lib -- trust:: cli::` (33 passed, the canonical-bytes and unbound-field tests included) and `-- doctor::` (12 passed); `cargo test --locked --offline --test doctor` (4 passed, reporting `cps-worker`/`cps2cell` without running them); `cargo test --locked --offline --lib -- cargo:: cli::` (41 passed); `cargo test --locked --offline --test cli` (12 passed, the loader-tampering and bundle-without-project cases included); `cargo test --locked --offline --test install_prefix` (3 passed: the moved prefix finds every piece, and the installer refuses a missing front-end and a missing `--prefix`); `cargo test --locked --offline --test scalar_roundtrip` (3 passed, including the live JIT run through generated adapters, which now maps the pinned provider); `cargo test --no-default-features --lib -- --list` (209 tests); `python3 scripts/test-umbrella --case SUITE_UMBRELLA_INSTALL_PREFIX --strict --json` (1 pass, 3 tests); `python3 scripts/test-umbrella --case ASAN_UMBRELLA_LIB --strict --json` (last measured: 1 pass, `asan: 209 passed`; the pin now reads 210 and awaits a re-run); `cargo test --locked --offline --test supervised a_supervised_project_run_installs` (1 passed, the pre-existing case) and `SUITE_UMBRELLA_SUPERVISED` (pin 25, the new held-descriptor case not executed here) | A lock that no longer satisfies its manifest is refused; a missing front-end/bridge fails `doctor`, a missing adapter runtime warns; a descriptor ABI that disagrees with the linked encoder exits 1; an on-disk bridge or rlib naming another scalar ABI, or carrying no marker, fails `doctor` naming the rebuild (a file that is neither ELF nor an archive is `[gap]`, not agreement), and a provable mismatch is refused at the point of use — before `rustc` links the rlib and before the `austral` child is spawned for the bridge; a missing `cps_worker`/`cps2cell` is reported but warns, because `doctor` never spawns either; `--deny-build-overrides` refuses `RUSTFLAGS`/`RUSTC`/`CARGO_BUILD_TARGET` and `.cargo/config{,.toml}` before cargo spawns; the front-end hardening posture (`--lfi-sandbox`, `--pkg-totality=true`, `AVM_LFI_ALLOW`/`DENY`) is part of the front-end cache key and `AVM_FUEL_BUDGET` is not, because bounded iteration is the `fold` extension (`frontend::Hardening`, `cache::SCHEMA = "umbrella.frontend-cache/2"`; `--lib -- frontend::` 25 passed, `--lib -- cache::` 7 passed, `--test cache` 7 passed, `cargo check --lib --tests` exit 0) | `avm-manifest` signing of the emitted `D24` payload, `.avm` cell packaging and `D24`'s step-3 deployment gate are still pending; the lock check resolves rather than builds (a yanked or unbuildable crate still resolves, and `safestos/pkg` needs a warm registry to decide); the driver's provider is mapped through the pinned copy's held descriptor and the adapter's path-based `DT_NEEDED` binding is checked against that inode before the build and after the mapping (detection, not prevention: a restorer can defeat it); and an artifact that predates the marker passes the load handshake because silence cannot prove a mismatch (`doctor` is the required check that fails it); the hardening seam is measured by tests only, since no profile requests `--lfi-sandbox`/`--pkg-totality` yet (`U26` owns that profile) |
 | U25 remaining + U26–U32 (excl. U32a/U32b) | PKG04–07, API08, ORC01–06 | pending | — | — | — | Remaining production & optional extension work |
 
 Copyable assignment prompt for the next execution turn:

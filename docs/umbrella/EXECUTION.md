@@ -3792,3 +3792,46 @@ The supervised case and the 210 ASan run were **not executed** where this was
 written (no terminal available); the last measured ASan run was 209. The other
 assertions in that case — non-zero exit for the ungranted call — follow the
 existing adapter-denial case in the same file.
+
+### U25 — the fold-based hardening key in the front-end cache (2026-12-06)
+
+The front-end had no hardening input: `frontend::compile` passed
+`--use-cps-jit --emit-cps-only --emit-cps-bundle --target-type=tc`, so a
+sandboxed or totality-checked profile had no seam, and an inherited
+`AVM_LFI_SANDBOX` could select the checked-memory lowering inside
+`Compiler_cps` while the cache key knew nothing about it.
+
+The posture is now one value, `frontend::Hardening { sandbox, totality, allow,
+deny }`. `compile_with` passes `--lfi-sandbox` and `--pkg-totality=true` only
+when the posture asks, sets `AVM_LFI_SANDBOX=1` only then, carries the LFI audit
+policy (`AVM_LFI_ALLOW`/`DENY`) as data — those variables can only tighten
+admission, so dropping an inherited one would weaken a deployment — and removes
+`AVM_LFI_SANDBOX` and `AVM_FUEL_BUDGET` from the child. `Artifact` records the
+posture, and `cache::SCHEMA` moved to `umbrella.frontend-cache/2`; the key hashes
+`sandbox`, `totality` and the presence-tagged `allow`/`deny` pair, so an empty
+allowlist (which admits nothing) and no allowlist are different keys.
+
+**Bounded iteration is `fold`, not fuel** (owner decision 2026-12-06). The
+termination discipline is the existing `fold` extension of the Austral language:
+the `Liquid_Fold` marker and structural descent (`lib/liquid/TotalityCheck.ml`
+T2, `lib/Totality.ml` rule 2), Dhall-style — iteration is a fold over a finite
+structure, so it terminates by construction. A runtime fuel counter bounds a
+loop by aborting instead, so `AVM_FUEL_BUDGET` is neither threaded nor hashed;
+`AVM_LFI_BTI`/`AVM_LFI_PINNED_REG` are mapped-code properties fixed after the
+`--emit-cps-only` artifact exists and are not part of its key either.
+`compile(...)` keeps its signature for existing callers and delegates with
+`Hardening::none()`, which is what the driver uses today.
+
+Measured 2026-12-06: `cargo check --locked --offline --lib --tests` exit 0
+(9m44s); `cargo test --locked --offline --lib -- frontend::` → **25 passed**,
+including `the_unhardened_posture_passes_no_switch_and_scrubs_the_fold_replaced_budget`
+and `a_hardened_posture_passes_its_switches_and_its_own_audit_policy`;
+`--lib -- cache::` → **7 passed**, including
+`the_hardening_posture_and_its_audit_policy_are_part_of_the_key` (sandbox,
+totality, a deny extension and unset-vs-empty allowlist each move the key);
+`--test cache` → **7 passed** (the stored record now round-trips `hardening`).
+
+**Limit:** no profile requests the hardening switches yet — `Hardening::none()`
+is the driver's only construction — so the seam is exercised by tests, not by a
+shipped profile. `U26` owns the profile that sets them, and `AVM_LFI_ALLOW`/
+`DENY` are still the deployment's, not a project document field.

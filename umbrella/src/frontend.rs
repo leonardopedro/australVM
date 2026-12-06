@@ -19,7 +19,19 @@
 //!   another path are all refusals, not warnings;
 //! * liquid-required mode is threaded explicitly (`AUSTRAL_LIQUID_REQUIRED`),
 //!   and the ambient value is removed otherwise. Optional checking therefore
-//!   stays optional, and required checking cannot be silently downgraded.
+//!   stays optional, and required checking cannot be silently downgraded;
+//! * the hardening posture ([`Hardening`]) is the same kind of input: the
+//!   checked-memory switch and the package totality pass are passed as flags
+//!   only when the posture names them, and the ambient values that select the
+//!   lowering (`AVM_LFI_SANDBOX`) or a bridge-side iteration budget
+//!   (`AVM_FUEL_BUDGET`) are removed, so a shell value cannot change the
+//!   artifact without also changing the front-end cache key.
+//!
+//! Bounded iteration is the structural `fold` extension (`Liquid_Fold`, §4.4 of
+//! `docs/LIQUID.md`) and the structural-descent admission of `--pkg-totality`,
+//! not a fuel counter: a fuel budget bounds a loop by aborting at runtime,
+//! whereas a fold is terminating by construction. That is why the cache key
+//! covers the totality switch and deliberately not `AVM_FUEL_BUDGET`.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -27,6 +39,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::process::{self, Exit};
@@ -40,6 +53,59 @@ pub const FRONT_END_DEADLINE: Duration = Duration::from_secs(300);
 pub enum Liquid {
     Optional,
     Required,
+}
+
+/// U25 / §2.7: the hardening posture one compile is requested under.
+///
+/// Only the two switches that shape the artifact are here. Bounded iteration
+/// is the `fold` extension and `--pkg-totality`'s structural-descent admission,
+/// not a fuel budget, so `AVM_FUEL_BUDGET` is deliberately not a field: the
+/// child never inherits it and the cache key never needs it.
+///
+/// The LFI audit policy (`AVM_LFI_ALLOW` / `AVM_LFI_DENY`) is carried as data
+/// rather than inherited. Those variables can only tighten admission, so
+/// dropping an ambient one would weaken a deployment; making it a field keeps
+/// the tightening, keeps the child's environment fully determined by the
+/// posture, and lets the front-end cache key see it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Hardening {
+    /// `--lfi-sandbox`: emit checked memory (`__sandbox_load`/`__sandbox_store`).
+    pub sandbox: bool,
+    /// `--pkg-totality=true`: run the package totality pass (structural descent).
+    pub totality: bool,
+    /// The deployment's `AVM_LFI_ALLOW` allowlist, if one is in force.
+    pub allow: Option<String>,
+    /// The deployment's `AVM_LFI_DENY` extension, if one is in force.
+    pub deny: Option<String>,
+}
+
+impl Hardening {
+    /// The posture the driver uses today: no hardening switch, with whatever
+    /// LFI audit policy the deployment exported carried forward explicitly.
+    /// A hardened profile (`U26`) constructs this type instead of letting the
+    /// environment select a different lowering.
+    pub fn none() -> Self {
+        Hardening {
+            sandbox: false,
+            totality: false,
+            allow: std::env::var("AVM_LFI_ALLOW").ok(),
+            deny: std::env::var("AVM_LFI_DENY").ok(),
+        }
+    }
+
+    /// The compiler arguments this posture adds, in a stable order. The
+    /// `--pkg-totality=true` form is the one the release contract and the
+    /// package chain pass.
+    pub fn flags(&self) -> Vec<&'static str> {
+        let mut flags = Vec::new();
+        if self.sandbox {
+            flags.push("--lfi-sandbox");
+        }
+        if self.totality {
+            flags.push("--pkg-totality=true");
+        }
+        flags
+    }
 }
 
 /// One typed export in the artifact: the name the JIT will resolve and the CPS
@@ -71,6 +137,9 @@ pub struct Artifact {
     pub liquid: Liquid,
     /// `liquid:` diagnostic lines the child printed. Empty on a clean run.
     pub liquid_notes: Vec<String>,
+    /// The hardening posture that produced these bytes. Recorded so a cache
+    /// entry can never answer for a differently hardened compile.
+    pub hardening: Hardening,
 }
 
 /// D18: read `[verify] liquid` from a module manifest so the front-end request
@@ -87,10 +156,22 @@ pub fn manifest_requires_liquid(manifest: &Path) -> Result<bool, String> {
 }
 
 /// Run the compiler over `modules` in compile-only mode.
+///
+/// This is the unhardened posture; [`compile_with`] takes an explicit one.
 pub fn compile(
     austral: &Path,
     modules: &[PathBuf],
     liquid_required: bool,
+) -> Result<Artifact, String> {
+    compile_with(austral, modules, liquid_required, Hardening::none())
+}
+
+/// Run the compiler over `modules` in compile-only mode, under `hardening`.
+pub fn compile_with(
+    austral: &Path,
+    modules: &[PathBuf],
+    liquid_required: bool,
+    hardening: Hardening,
 ) -> Result<Artifact, String> {
     if modules.is_empty() {
         return Err("compile-only artifact: no modules".to_string());
@@ -140,6 +221,30 @@ pub fn compile(
     // This mode must not depend on the advisory opt-out at all. Removing it
     // means an ambient value cannot turn a lowering failure into a pass.
     cmd.env_remove("CPS_JIT_ADVISORY");
+    // §2.7: hardening is an explicit input. `AVM_LFI_SANDBOX` selects the
+    // checked-memory lowering inside `Compiler_cps`, so an inherited value
+    // would change the artifact behind the driver's back (and the cache key
+    // would not see it). Remove it, then re-add it only when asked.
+    cmd.env_remove("AVM_LFI_SANDBOX");
+    // Bounded iteration here is the structural `fold`, not a fuel counter: a
+    // bridge/JIT fuel budget must not reach this child as an ambient extra.
+    cmd.env_remove("AVM_FUEL_BUDGET");
+    for (name, value) in [
+        ("AVM_LFI_ALLOW", hardening.allow.as_deref()),
+        ("AVM_LFI_DENY", hardening.deny.as_deref()),
+    ] {
+        match value {
+            Some(value) => {
+                cmd.env(name, value);
+            }
+            None => {
+                cmd.env_remove(name);
+            }
+        }
+    }
+    if hardening.sandbox {
+        cmd.env("AVM_LFI_SANDBOX", "1");
+    }
     if liquid_required {
         cmd.env("AUSTRAL_LIQUID_REQUIRED", "1");
         // D18: the explicit compiler input. The environment value remains for
@@ -162,6 +267,9 @@ pub fn compile(
         .arg("--target-type=tc")
         .arg(format!("--emit-cps={}", cps_path.display()))
         .arg(format!("--emit-adapters={}", adapters_path.display()));
+    for flag in hardening.flags() {
+        cmd.arg(flag);
+    }
 
     let outcome = process::run(cmd, FRONT_END_DEADLINE)
         .map_err(|e| format!("run {}: {e}", austral.display()))?;
@@ -246,6 +354,7 @@ pub fn compile(
         adapters,
         liquid,
         liquid_notes,
+        hardening,
     })
 }
 
@@ -661,8 +770,16 @@ mod tests {
                  printf '%s\\n' \"$@\" > '{}'\n\
                  printf 'advisory=%s\\n' \"${{CPS_JIT_ADVISORY-unset}}\" > '{}'\n\
                  printf 'liquid=%s\\n' \"${{AUSTRAL_LIQUID_REQUIRED-unset}}\" >> '{}'\n\
+                 printf 'sandbox=%s\\n' \"${{AVM_LFI_SANDBOX-unset}}\" >> '{}'\n\
+                 printf 'fuel=%s\\n' \"${{AVM_FUEL_BUDGET-unset}}\" >> '{}'\n\
+                 printf 'allow=%s\\n' \"${{AVM_LFI_ALLOW-unset}}\" >> '{}'\n\
+                 printf 'deny=%s\\n' \"${{AVM_LFI_DENY-unset}}\" >> '{}'\n\
                  printf 'abi scalar 1\\n' > \"$ad\"\n",
                 args.display(),
+                env.display(),
+                env.display(),
+                env.display(),
+                env.display(),
                 env.display(),
                 env.display()
             );
@@ -893,6 +1010,46 @@ mod tests {
         assert!(compile(&f2.austral, &f2.modules(), false).is_ok());
         assert!(f2.env().contains("liquid=unset"), "{}", f2.env());
         assert!(!f2.args().contains("--liquid-required"), "{}", f2.args());
+    }
+
+    #[test]
+    fn the_unhardened_posture_passes_no_switch_and_scrubs_the_fold_replaced_budget() {
+        let f = Fixture::new(&emit_ok_body(4, 1, 4));
+        let a = compile(&f.austral, &f.modules(), false).expect("artifact");
+        assert!(!a.hardening.sandbox);
+        assert!(!a.hardening.totality);
+        let args = f.args();
+        assert!(!args.contains("--lfi-sandbox"), "{args}");
+        assert!(!args.contains("--pkg-totality"), "{args}");
+        // An inherited value would otherwise select a different lowering (or
+        // arm a bridge budget this front-end never asked for).
+        let env = f.env();
+        assert!(env.contains("sandbox=unset"), "{env}");
+        assert!(env.contains("fuel=unset"), "{env}");
+    }
+
+    #[test]
+    fn a_hardened_posture_passes_its_switches_and_its_own_audit_policy() {
+        let f = Fixture::new(&emit_ok_body(4, 1, 4));
+        let hardening = Hardening {
+            sandbox: true,
+            totality: true,
+            allow: Some("fn_a:fn_b".to_string()),
+            deny: None,
+        };
+        let a = compile_with(&f.austral, &f.modules(), false, hardening.clone())
+            .expect("artifact");
+        assert_eq!(a.hardening, hardening);
+        let args = f.args();
+        assert!(args.contains("--lfi-sandbox"), "{args}");
+        assert!(args.contains("--pkg-totality=true"), "{args}");
+        let env = f.env();
+        assert!(env.contains("sandbox=1"), "{env}");
+        assert!(env.contains("allow=fn_a:fn_b"), "{env}");
+        // The posture names no deny extension, so the child has none.
+        assert!(env.contains("deny=unset"), "{env}");
+        // Bounded iteration is the fold, never a budget handed to a child.
+        assert!(env.contains("fuel=unset"), "{env}");
     }
 
     #[test]

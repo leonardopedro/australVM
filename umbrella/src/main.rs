@@ -481,6 +481,7 @@ fn front_end(
     austral: &PathBuf,
     modules: &[PathBuf],
     liquid_required: bool,
+    hardening: &frontend::Hardening,
     cache: Option<(&std::path::Path, &str)>,
 ) -> Result<
     (
@@ -514,9 +515,9 @@ fn front_end(
     // the descriptor/export pins and the JIT call gate run below either way.
     let (artifact, cache_outcome) = match cache {
         Some((root, key)) => {
-            cache::compile_cached_keyed(austral, &ordered, liquid_required, root, key)?
+            cache::compile_cached_keyed(austral, &ordered, liquid_required, hardening, root, key)?
         }
-        None => cache::compile_cached(austral, &ordered, liquid_required, None)?,
+        None => cache::compile_cached(austral, &ordered, liquid_required, hardening, None)?,
     };
     let artifacts = vec![artifact];
     let text = artifacts
@@ -908,6 +909,12 @@ fn main() {
     // part of it when a build is authorized, because only then is a provider
     // build cached; a prebuilt provider is identified by the adapter digest.
     let cache_root = cli.cache_dir.clone();
+    // U25/§2.7: the hardening posture is one explicit input, shared by the
+    // cache key and the compile. `none()` carries the deployment's LFI audit
+    // policy forward (it can only tighten); the checked-memory and totality
+    // switches are a hardened profile's to request, and until then they are
+    // off — never inherited from the shell.
+    let hardening = frontend::Hardening::none();
     let provider_inputs = if build_allowed {
         Some(cache::ProviderInputs {
             request: build_request.clone(),
@@ -922,6 +929,7 @@ fn main() {
             austral: &austral,
             modules: &modules,
             liquid_required,
+            hardening: &hardening,
             provider: provider_inputs.as_ref(),
         }) {
             Ok(key) => Some(key),
@@ -1117,7 +1125,7 @@ fn main() {
     //    adapter descriptors. The staged outputs are gone by the time this
     //    returns; only the verified bytes and hash remain.
     let (artifacts, buffers, handles, texts, scalars, cache_outcome) =
-        match front_end(&austral, &modules, liquid_required, cache_pair) {
+        match front_end(&austral, &modules, liquid_required, &hardening, cache_pair) {
             Ok(b) => b,
             Err(e) => die(e),
         };
