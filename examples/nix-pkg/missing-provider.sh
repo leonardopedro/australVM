@@ -41,10 +41,10 @@ STORE=$WORK/store
 # default and is not this script's to write.
 PREFIX=$WORK/prefix
 POLICY=$ROOT/safestos/pkg/policies/allow.cedar
-SEED=1111111111111111111111111111111111111111111111111111111111111111
-# A well-formed key: it parses, and the store lookup (which happens first)
-# never reaches the signature check because the dependency is missing.
-KEY=$SEED
+# A well-formed ML-DSA-65 verifying key (1952 bytes): it parses and passes the
+# length check, and the store lookup (which happens first) never reaches the
+# signature check because the dependency is missing.
+KEY=$(head -c 1952 /dev/zero | od -An -v -tx1 | tr -d ' \n')
 
 mkdir -p "$WORK"
 "$AVM_PKG" --store "$STORE" --prefix "$PREFIX" init >/dev/null
