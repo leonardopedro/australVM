@@ -1230,9 +1230,14 @@ refuses — and neither plan claims the other's evidence.
     `coordinator.rs` names for its in-process worker, over a process instead
     of a thread. The host process survives, which is the vendor-driver
     isolation the sketch asked for, stated as this tree's host property rather
-    than a promise about Android. (The deadline itself is the coordinator's
-    budget and is not wired to the replayer yet: the call that submits is the
-    one that waits.)
+    than a promise about Android. The call that submits is also the one that
+    waits, and it waits under a deadline: `Replayer::submit` reads the result
+    within `SUBMIT_BUDGET` (30 s, the same bound `run::run` puts on a device
+    poll and the work-done callback) and a worker that misses it is retired as
+    `DEVICE_LOST`, with `submit_within` letting a deployment name a tighter one
+    from its frame budget. That is a host-side hang bound, not a field in the
+    result frame; the coordinator's own `Budget` still bounds outstanding jobs
+    and bytes rather than duration.
 
   - **C.2 Replay: a measurement that does not need the module, or a device.**
     The host records every admitted batch as a trace frame — the same body

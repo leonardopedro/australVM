@@ -157,18 +157,22 @@ fn main() -> ExitCode {
         avm_gpu::replayer::Worker::reference(artifacts, wgsl)
     };
 
-    let mut ready = format!(
-        "gpu_replayer: ready (artifact {digest}, executor {})",
+    #[cfg(feature = "device")]
+    let adapter = worker
+        .adapter()
+        .map(|adapter| {
+            format!(
+                ", adapter {:?} ({}, {}, {})",
+                adapter.name, adapter.backend, adapter.device_type, adapter.vendor
+            )
+        })
+        .unwrap_or_default();
+    #[cfg(not(feature = "device"))]
+    let adapter = "";
+    eprintln!(
+        "gpu_replayer: ready (artifact {digest}, executor {}{adapter})",
         worker.executor_name()
     );
-    #[cfg(feature = "device")]
-    if let Some(adapter) = worker.adapter() {
-        ready.push_str(&format!(
-            ", adapter {:?} ({}, {}, {})",
-            adapter.name, adapter.backend, adapter.device_type, adapter.vendor
-        ));
-    }
-    eprintln!("{ready}");
 
     let stdin = std::io::stdin();
     let stdout = std::io::stdout();

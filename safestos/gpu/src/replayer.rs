@@ -30,8 +30,10 @@
 //! A worker that dies — a driver abort, `SIGKILL`, or a deadline — is
 //! [`DEVICE_LOST`] (-9) for its device: the next [`Replayer::submit`] reports it
 //! and every later one is refused, so the host process outlives the worker
-//! rather than sharing its fate. [`Replayer::teardown`] is the one call that
-//! waits for it and releases the device, the same division
+//! rather than sharing its fate. A submission's wait is bounded by
+//! [`SUBMIT_BUDGET`] (a host-side deadline, never a field in the result frame),
+//! and [`Replayer::submit_within`] names one explicitly; [`Replayer::teardown`]
+//! is the one call that waits for it and releases the device, the same division
 //! `coordinator::teardown` makes for an in-process worker.
 //!
 //! The executor inside the worker is chosen when it starts ([`Executor`]): the
@@ -44,6 +46,8 @@
 
 use std::io::{Read, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::mpsc;
+use std::time::Duration;
 
 use crate::schema::KernelBundle;
 
@@ -55,6 +59,17 @@ use crate::schema::WORKGROUP_SIZE;
 
 /// The frame version. A frame of any other version is not reinterpreted.
 pub const REPLAY_VERSION: u8 = 1;
+
+/// How long [`Replayer::submit`] waits for a result before it calls the worker
+/// dead.
+///
+/// This is a hang bound, not a performance target: it is the same 30 s
+/// `run::run` puts on a device poll and the work-done callback, so a worker
+/// whose driver never returns is retired at the deadline the in-process path
+/// already uses. A deployment that knows its frame budget can pass a tighter one
+/// through [`Replayer::submit_within`]; nothing here is measured against a
+/// device, and the result frame carries no duration field.
+pub const SUBMIT_BUDGET: Duration = Duration::from_secs(30);
 
 /// The most bytes one frame may carry: the batch cap, which is one L9 message
 /// field. A batch that could not travel to the host cannot travel to a worker.
@@ -552,6 +567,18 @@ impl Replayer {
     /// `BUNDLE_REFUSED`, `INVALID_ARGUMENT`) or [`DEVICE_LOST`], which also
     /// retires this handle: every later submission is refused the same way.
     pub fn submit(&mut self, body: &[u8]) -> Result<Vec<u32>, i64> {
+        self.submit_within(body, SUBMIT_BUDGET)
+    }
+
+    /// Submit one batch body and read its result, waiting at most `budget`.
+    ///
+    /// A worker that misses the budget is retired the way a killed one is —
+    /// `DEVICE_LOST` here and for every later submission — because a dispatch
+    /// that has not answered by the deadline is a hung device, and handing it a
+    /// second batch is the bug the process split exists to prevent. The read
+    /// runs on a helper thread so a wedged worker cannot park the host; the
+    /// thread ends when `teardown` kills the worker and its pipe closes.
+    pub fn submit_within(&mut self, body: &[u8], budget: Duration) -> Result<Vec<u32>, i64> {
         if self.is_lost() {
             return Err(DEVICE_LOST);
         }
@@ -564,10 +591,27 @@ impl Replayer {
             self.lost = true;
             return Err(DEVICE_LOST);
         }
-        let reply = match self.stdout.as_mut() {
-            Some(stdout) => read_response(stdout),
-            None => Ok(None),
+        let mut stdout = match self.stdout.take() {
+            Some(stdout) => stdout,
+            None => {
+                self.lost = true;
+                return Err(DEVICE_LOST);
+            }
         };
+        let (sender, receiver) = mpsc::channel();
+        std::thread::spawn(move || {
+            let reply = read_response(&mut stdout);
+            let _ = sender.send((reply, stdout));
+        });
+        let (reply, stdout) = match receiver.recv_timeout(budget) {
+            Ok(pair) => pair,
+            Err(_) => {
+                self.lost = true;
+                let _ = self.child.kill();
+                return Err(DEVICE_LOST);
+            }
+        };
+        self.stdout = Some(stdout);
         match reply {
             Ok(Some((REPLAY_DONE, out))) => {
                 if out.len() % 4 != 0 {

@@ -286,6 +286,45 @@ fn a_killed_worker_is_device_lost_and_the_host_survives() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The deadline belongs to the host, not to the worker: a process that holds
+/// the pipe and never answers is retired at the budget instead of parking the
+/// caller forever.
+#[cfg(unix)]
+#[test]
+fn a_submission_that_misses_its_budget_retires_the_worker() {
+    let mut command = Command::new("sh");
+    command.arg("-c").arg("sleep 30");
+    let mut replayer = match Replayer::spawn(command) {
+        Ok(replayer) => replayer,
+        Err(e) => {
+            eprintln!("[gap] cannot spawn a silent worker to exercise the budget: {e}");
+            return;
+        }
+    };
+    let started = std::time::Instant::now();
+    // Any body: this worker never reads it and never answers.
+    let error = replayer
+        .submit_within(
+            b"a batch this worker never reads",
+            std::time::Duration::from_millis(200),
+        )
+        .unwrap_err();
+    assert_eq!(error, DEVICE_LOST);
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(5),
+        "the budget ended the wait, not the worker"
+    );
+    assert!(
+        replayer.is_lost(),
+        "a worker that missed its budget stays retired"
+    );
+    // Retired is the same state a killed worker leaves: no second batch, and
+    // `teardown` reaps the process the deadline killed.
+    assert_eq!(replayer.submit(b"x"), Err(DEVICE_LOST));
+    assert_eq!(replayer.frames(), 0);
+    assert_eq!(replayer.teardown(), 0);
+}
+
 /// The device executor behind the same frame. This host has no adapter, so the
 /// test's job is to say which of the two happened rather than to pass either
 /// way: a batch that ran on a device is compared, and an absent adapter is a

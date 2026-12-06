@@ -4384,6 +4384,17 @@ check "LFI: the GPU replayer can dispatch on a device, and a lost device retires
         && grep -q 'if gpu_device' \"\$host\" \
         && grep -q 'fn the_device_executor_runs_the_batch_or_says_there_is_no_adapter' '$repo_root/safestos/gpu/tests/replayer.rs'"
 
+# L12 (stage C.1): the wait for a result is the host's deadline, not the
+# worker's patience. A worker that misses it is retired like a killed one, so a
+# hung dispatch can neither park the host nor be handed a second batch.
+check "LFI: a GPU submission that misses its budget is DEVICE_LOST (L12)" \
+    bash -c "src='$repo_root/safestos/gpu/src/replayer.rs'; \
+        test='$repo_root/safestos/gpu/tests/replayer.rs'; \
+        grep -q 'pub const SUBMIT_BUDGET: Duration = Duration::from_secs(30);' \"\$src\" \
+        && grep -q 'pub fn submit_within' \"\$src\" \
+        && grep -q 'receiver.recv_timeout(budget)' \"\$src\" \
+        && grep -q 'fn a_submission_that_misses_its_budget_retires_the_worker' \"\$test\""
+
 # L12 (stage C.2): a trace is the host's admitted decision, recorded as the very
 # frames the worker takes, so replay is not a second grammar. A frame naming an
 # artifact this host did not validate is refused with `LFI-7151` before the
