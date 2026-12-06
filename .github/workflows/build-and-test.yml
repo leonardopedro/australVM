@@ -150,6 +150,48 @@ jobs:
           fi
           exit $status
 
+      # ── U28: the umbrella PR gates ───────────────────────────────────
+      # These are part of the PR verdict, not only the scheduled lanes. The
+      # census runs first and spawns nothing: it fails when a required case
+      # disappears from `REQUIRED_CASES`, even if every remaining case would
+      # pass. `--strict` then turns a required case's explained gap into a
+      # failure instead of a silent skip.
+      - name: umbrella required-case census (U28)
+        run: python3 scripts/test-umbrella --census
+
+      # The goldens are the contract between the compiler's CPS lowering and
+      # umbrella's generated adapters. `verify-invariants` measures the same
+      # check as one of its statements, but this step fails first, under its
+      # own name, with the descriptor diff in its own log.
+      - name: adapter descriptor golden drift (U11)
+        run: |
+          nix develop -c bash -c 'export LD_LIBRARY_PATH=$PWD/safestos/cranelift/target/release; scripts/check-adapter-descriptors'
+
+      # `--lane build` reuses the release bridge this job built (those suites
+      # pass `--release`). The harness runs every suite with `--locked
+      # --offline`, so fetch the two manifests first; a cold runner has no
+      # registry. A failing case is published as an annotation as well — the
+      # harness prints the case id and its detail, which is exactly what the
+      # earlier capability-lane attempt (run 47292689780) could not name.
+      - name: umbrella fast lanes (cli, build, capability)
+        run: |
+          set +e
+          out=$(nix develop -c bash -c '
+            export LD_LIBRARY_PATH=$PWD/safestos/cranelift/target/release
+            cargo fetch --locked --manifest-path umbrella/Cargo.toml
+            cargo fetch --locked --manifest-path safestos/adapter-rt/Cargo.toml
+            python3 scripts/test-umbrella --lane cli --lane build --lane capability --strict
+          ' 2>&1)
+          status=$?
+          printf '%s\n' "$out"
+          if [ $status -ne 0 ]; then
+            fails=$(printf '%s\n' "$out" | grep -E '^\[(fail|gap)\]' | tail -n 10)
+            reason=$(printf '%s\n' "$fails" | sed 's/%/%25/g' |
+              awk '{printf "%s%s", (NR>1?"%0A":""), $0}')
+            echo "::error title=umbrella lanes failed (exit $status)::$reason"
+          fi
+          exit $status
+
       # ── The translation pairs (`examples/nix-pkg/`) ──────────────────
       # They are verified by `dnx-verify` and packaged/executed by `avm-pkg`,
       # and `run.sh` compiles every pair with the `austral`/`cps2cell` this job
@@ -281,6 +323,48 @@ jobs:
 
       - name: assert executable does not exist
         run: test ! -f austral
+
+  # ── U27/U28: a foreign-target build is refused before it is mapped ─
+  # Deliberately cheap and independent of the bridge: the test compiles only
+  # `umbrella` with `--no-default-features` (which drops the bridge and the
+  # sibling unfer) and builds the dependency-free fixture workspace. It asks
+  # cargo for the *other* Linux triple, then requires the same selection and
+  # header validation the binary uses to refuse the artifact before mapping.
+  # `UMBRELLA_REQUIRE_CROSS_TARGET=1` makes a missing cross toolchain a
+  # failure here — a skip is a gap, and this job exists to close it.
+  umbrella-cross-target:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659  # actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          rustflags: ""
+
+      # `ubuntu-latest` is x86_64, so the foreign triple is aarch64. The cross
+      # C toolchain pulls the arm64 libc the fixture cdylib links against;
+      # `cross_target.rs` finds `aarch64-linux-gnu-gcc` on PATH and passes it
+      # as `CARGO_TARGET_<TRIPLE>_LINKER`.
+      - name: Install the foreign target and cross linker
+        run: |
+          rustup target add aarch64-unknown-linux-gnu
+          sudo apt-get update
+          sudo apt-get install -y gcc-aarch64-linux-gnu
+
+      - name: Cross-target artifact refused before mapping (U27)
+        env:
+          UMBRELLA_REQUIRE_CROSS_TARGET: "1"
+        run: |
+          # The test runs `--locked --offline`; a cold runner has no registry.
+          # Fetch with the same feature set, so the graph never reaches for the
+          # bridge (and the sibling unfer) this job does not check out.
+          cargo fetch --locked --no-default-features --manifest-path umbrella/Cargo.toml
+          cargo test --locked --offline --no-default-features \
+            --manifest-path umbrella/Cargo.toml --test cross_target -- --nocapture
 
   # ── Cranelift JIT + safestos integration stack ────────────────────
   # H1 (PLAN_HARNESS): maintenance-invariant gate. Requires the sibling

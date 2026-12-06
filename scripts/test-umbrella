@@ -132,6 +132,21 @@ REQUIRED_CASES = {
     "mutation": MUTATION_CONTROLS,
 }
 
+# U28: the required-case census pin. `REQUIRED_CASES` is the inventory; these
+# counts are what makes deleting a required case a red run instead of a
+# smaller pass — the case would simply disappear from both dicts otherwise.
+# A deliberate addition or removal edits this pin and docs/umbrella/EXECUTION.md
+# in the same patch (the same rule the SUITES test counts follow). The PR job
+# runs `--census` before it runs a lane, so the census is a gate on its own.
+REQUIRED_CASE_CENSUS = {
+    "cli": 2,
+    "build": 31,
+    "capability": 1,
+    "robustness": 8,
+    "nightly": 5,
+    "mutation": 10,
+}
+
 DEMO_DIR = os.path.join(ROOT, "examples", "modules", "rust_kv")
 BRIDGE_DIR = os.path.join(ROOT, "safestos", "cranelift")
 RSCRATE_DIR = os.path.join(ROOT, "umbrella", "modules", "rscrate")
@@ -1356,6 +1371,43 @@ def _validate_inventory(parser):
                 parser.error("inventory: case %r is pinned required but is not" % cid)
 
 
+def _census():
+    """Print the required-case census and enforce REQUIRED_CASE_CENSUS.
+
+    The census is over `REQUIRED_CASES` (the inventory a lane may not quietly
+    lose), not over `CASES`: an optional case may come and go, a required one
+    may not. Counts are compared per lane as well as in total, so a case that
+    moves lanes without moving the total still fails and names the lane.
+    """
+    live = {lane: len(ids) for lane, ids in REQUIRED_CASES.items()}
+    ok = True
+    for lane in sorted(set(live) | set(REQUIRED_CASE_CENSUS)):
+        pinned = REQUIRED_CASE_CENSUS.get(lane)
+        count = live.get(lane, 0)
+        if pinned is None:
+            print(
+                "census: FAIL lane %r is not pinned (%d required case(s): %s)"
+                % (lane, count, ", ".join(REQUIRED_CASES.get(lane, ())))
+            )
+            ok = False
+        elif count != pinned:
+            print(
+                "census: FAIL lane %r has %d required case(s), pinned %d: %s"
+                % (lane, count, pinned, ", ".join(REQUIRED_CASES.get(lane, ())))
+            )
+            ok = False
+        else:
+            print("census: %-11s %2d required case(s) — pinned" % (lane, count))
+    total = sum(live.values())
+    pinned_total = sum(REQUIRED_CASE_CENSUS.values())
+    if total != pinned_total:
+        print("census: FAIL %d required case(s), pinned %d" % (total, pinned_total))
+        ok = False
+    else:
+        print("census: %d required case(s) across %d lane(s) — pinned" % (total, len(live)))
+    return 0 if ok else 1
+
+
 def _select(args, parser):
     if args.all and (args.lane or args.case):
         parser.error("--all cannot be combined with --lane/--case")
@@ -1403,6 +1455,11 @@ def _build_parser():
     p.add_argument("--strict", action="store_true", help="a required gap fails")
     p.add_argument("--json", action="store_true", help="NDJSON events on stdout")
     p.add_argument("--list", action="store_true", help="print the case inventory")
+    p.add_argument(
+        "--census",
+        action="store_true",
+        help="enforce the pinned required-case census and exit",
+    )
     p.add_argument("--keep", action="store_true", help="keep the run directory")
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--timeout", type=float, default=120.0, metavar="SECONDS")
@@ -1414,6 +1471,9 @@ def main(argv=None):
     parser = _build_parser()
     args = parser.parse_args(argv)
     _validate_inventory(parser)
+
+    if args.census:
+        return _census()
 
     if args.list:
         for case in CASES:

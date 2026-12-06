@@ -3933,3 +3933,93 @@ cross-platform release claim is made. macOS and Windows artifacts are still
 validated by magic only (no header parse), and the "build target vs worker
 execution target" comparison covers only a worker on this host. `PassMode`
 boundary validation against `pass_mode.rs` remains as `U11`'s note says.
+
+### U28 — required-case census and descriptor goldens enforced on PRs (2026-12-06)
+
+U28's acceptance is "removing any required case, disabling a required feature,
+or stubbing a guard fails CI". Until this landing nothing compared the required
+inventory with a pin: a case deleted from both `CASES` and `REQUIRED_CASES`
+simply shrank the lane, and every remaining case still passed.
+
+`scripts/test-umbrella --census` is that pin. It derives per-lane counts from
+`REQUIRED_CASES`, compares them with `REQUIRED_CASE_CENSUS`, and prints the ids
+of any lane that disagrees. Measured on this tree:
+
+```text
+census: build       31 required case(s) — pinned
+census: capability   1 required case(s) — pinned
+census: cli          2 required case(s) — pinned
+census: mutation    10 required case(s) — pinned
+census: nightly      5 required case(s) — pinned
+census: robustness   8 required case(s) — pinned
+census: 57 required case(s) across 6 lane(s) — pinned
+```
+
+The negative control is a copy of the script with one `REQUIRED_CASES` entry
+removed (`SUITE_STATIC_SEAM`): it reports `census: FAIL lane 'build' has 30
+required case(s), pinned 31`, the total line `FAIL 56 … pinned 57`, and exits 1.
+The mode is a usage-free early return: it spawns nothing, so it can run before
+the bridge and the front-end exist.
+
+`.github/workflows/build-and-test.yml` now runs, after `make test` and with the
+bridge/`austral` that job built:
+
+1. `python3 scripts/test-umbrella --census`;
+2. `scripts/check-adapter-descriptors` (the U11 goldens the CPS lowering and
+   umbrella's generated adapters share; `verify-invariants` measures the same
+   check, but this step fails under its own name);
+3. `python3 scripts/test-umbrella --lane cli --lane build --lane capability
+   --strict`, after fetching the umbrella and adapter-runtime manifests (the
+   suites run `--locked --offline`), with the failing `[fail]`/`[gap]` lines
+   published as an annotation.
+
+**Gaps.** The `abi` lane named by the plan has no cases, so it is not selected —
+`test-umbrella` treats an empty selection as exit 2 rather than a green lane.
+The owned/borrowed API census, the `D18` required-verification checks and a
+touched-only `e2e` selection are not wired. The lane step is measured locally
+case by case, not as one CI run: the workflow itself is unexecuted here.
+
+### U28/U27 — a foreign-target build is refused by the load path (2026-12-06)
+
+`umbrella/tests/cross_target.rs` builds the U05 fixture workspace
+(`tests/fixtures/cargo-workspace`) with `cargo build --target <the other Linux
+triple>` into its own target directory, selects the cdylib from the real JSON
+stream with `cargo::select_shared_artifact`, and requires
+`cargo::validate_host_shared_library` to refuse it — the exact pair the binary's
+build stage calls. It reads `e_machine` from the selected file as well, so the
+test names the foreign machine it got instead of trusting the triple it asked
+for.
+
+The host control runs first and must be accepted: without it a load path that
+refused every artifact would satisfy the foreign test for the wrong reason.
+Measured on this `aarch64` host: `cargo test --no-default-features --offline
+--manifest-path umbrella/Cargo.toml --test cross_target` → **2 passed**. The host
+control accepted the host build (ELF machine 183); the foreign half printed
+`SKIP (explained gap, not a pass): cargo could not build the fixture for
+x86_64-unknown-linux-gnu (missing std or linker); the foreign refusal was not
+measured: …`. A gap is not a pass, so `.github/workflows/build-and-test.yml`
+adds job `umbrella-cross-target`, which installs the `aarch64-unknown-linux-gnu`
+std and `gcc-aarch64-linux-gnu` and runs the same test with
+`UMBRELLA_REQUIRE_CROSS_TARGET=1`; there a missing toolchain fails instead of
+skipping. That job's cross link is unexecuted on this host — the local evidence
+is the host control and the gap line.
+
+### U29 — stage-by-stage operator decision tree (2026-12-06)
+
+[`docs/umbrella/TROUBLESHOOTING.md`](TROUBLESHOOTING.md) is U29 item 2. It is
+written against this binary's own surface: `doctor`'s nine checks
+(`front-end`, `bridge`, `adapter-runtime`, `bridge-freshness`,
+`adapter-freshness`, `abi`, `abi-on-disk`, `cps-worker`, `cps2cell`; `MISSING`
+decides exit 1), the `policy:` report's three decisions and its scope sentence,
+the typed `--json` events (`error`, `artifact`, `wrappers`, `wrappers_built`,
+`doctor`, `done`), and the exit-status split (2 usage before any stage, 1
+operational). The tree is `parse -> preflight -> cargo -> artifact -> frontend
+-> descriptor -> load -> auth -> worker/JIT -> IO -> cleanup`, with a stage table
+(symptom / narrowing command / expected evidence) and per-stage notes that
+quote the messages the code emits, including the U27 platform line and the
+`UK-4001` denial.
+
+**Gaps.** `docs/umbrella/ABI_COMPAT.md` and U29 item 3 (schema/ABI migrations,
+provider reload/revocation/rollback, effect-uncertain recovery) are not written,
+and the runbook carries no measured transcript of a forced failure per stage —
+each branch names the command and the expected line, not a captured run.

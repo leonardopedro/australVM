@@ -62,8 +62,11 @@ orchestrator, and reconciles all shared seams with
   `frontend::Hardening` — landed 2026-12-06), and completing focused
   **U27–U30** over the reduced surface. **U31** and **U32** are descoped.
 - **Explicit non-claim:** **Not production-ready.** U25 packaging/identity
-  completion, U26 (isolation), U27 (multi-arch), U28 (PR CI), U29 (runbooks),
-  and U30 (budgets/release gate) have not been completed. U24's acceptance is
+  completion, U26 (isolation), U27 (multi-arch), U28 (PR CI — in progress: the
+  required-case census, descriptor-golden drift and cross-target refusal are
+  enforced on PRs since 2026-12-06), U29 (runbooks — in progress: the stage
+  decision tree landed 2026-12-06), and U30 (budgets/release gate) have not
+  been completed. U24's acceptance is
   met within its stated profile (fixed-seed corpora, bounded coverage-guided
   `fuzz/` smoke runs with minimized seed corpora, 10/10 mutation controls, and
   covered pure-Rust Miri/ASan targets — with the `--fuzz-dir fuzz` weekly CI
@@ -2433,7 +2436,11 @@ running on this host.
 unmeasured target is excluded from release claims.
 
 ### U28 — Wire strict CI and coverage inventory
-**Status:** `pending`. **Depends:** U00b/U22/U23/U24/U25/U27 (`U26` for isolated).
+**Status:** `in progress` (2026-12-06: the required-case census and the
+descriptor-golden drift are enforced on PRs, and a foreign-target artifact is
+refused by the load path; the owned/borrowed API census, the `D18`
+required-verification checks and a touched-only `e2e` selection are not wired).
+**Depends:** U00b/U22/U23/U24/U25/U27 (`U26` for isolated).
 **Cases:** HAR01/HAR03, AUT06, CPS07, PKG06.
 **Files:** `.github/workflows/` umbrella job, `scripts/test-umbrella`,
 `scripts/verify-invariants` hooks.
@@ -2451,8 +2458,24 @@ unmeasured target is excluded from release claims.
 **Accept:** Removing any required case, disabling a required feature, or
 stubbing a guard fails CI with bounded, readable logs.
 
+**Landed 2026-12-06.** `scripts/test-umbrella --census` compares every lane's
+required-case count with `REQUIRED_CASE_CENSUS` (57 cases across six lanes at
+this writing) and exits 1 when a case disappears, so a deletion is red even when
+the remaining cases pass; `.github/workflows/build-and-test.yml` runs it first,
+then `scripts/check-adapter-descriptors` against the `austral` and bridge that
+job built, then `--lane cli --lane build --lane capability --strict`. The `abi`
+lane in item 1 has no cases yet, so it is not selected (an empty selection is a
+usage error, not a green lane). The `umbrella-cross-target` job installs
+`aarch64-unknown-linux-gnu` plus `gcc-aarch64-linux-gnu`, builds the fixture
+workspace for that foreign triple, and requires the load-path refusal with
+`UMBRELLA_REQUIRE_CROSS_TARGET=1`, so the skip the test prints on a host without
+the cross toolchain cannot pass CI.
+
 ### U29 — Write operator/debugger and compatibility runbooks
-**Status:** `pending`. **Depends:** U28. **Cases:** PKG01/PKG02/PKG06.
+**Status:** `in progress` (2026-12-06: item 2's stage-by-stage decision tree
+landed as [`docs/umbrella/TROUBLESHOOTING.md`](docs/umbrella/TROUBLESHOOTING.md);
+`ABI_COMPAT.md`, item 3's migrations/rollback material and the explicit residual
+`unsafe` inventory are not written). **Depends:** U28. **Cases:** PKG01/PKG02/PKG06.
 **Files:** `umbrella/README.md`, **new** `docs/umbrella/TROUBLESHOOTING.md`,
 `docs/umbrella/ABI_COMPAT.md`.
 
