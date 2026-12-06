@@ -167,42 +167,17 @@ mod device_path {
         on_ready: Option<CompletionHook>,
         iterations: u32,
     ) -> Result<DeviceOutput, RunFailure> {
-        let bundle = &loaded.bundle;
-        let (adapter, evidence) = match device::request(selection) {
-            Ok(pair) => pair,
-            Err(ProbeError::Unavailable(message)) => {
-                return Err(RunFailure::Unavailable(message))
-            }
-            Err(ProbeError::NotPhysical(_)) => {
-                return Err(RunFailure::Refused(
-                    "adapter reports a non-physical device type".to_string(),
-                ))
-            }
-            Err(ProbeError::Failed(message)) => return Err(RunFailure::Refused(message)),
-        };
-        if require_hardware && !evidence.physical {
-            return Err(RunFailure::Refused(format!(
-                "adapter is {}, not a physical GPU",
-                evidence.device_type
-            )));
-        }
-        let limits = LimitsView {
-            max_buffer_size: evidence.max_buffer_size,
-            max_storage_buffer_binding_size: evidence.max_storage_buffer_binding_size,
-            max_compute_workgroups_per_dimension: evidence
-                .max_compute_workgroups_per_dimension,
-            max_compute_workgroup_size_x: evidence.max_workgroup_size_x,
-        };
-        let plan = preflight(bundle, inputs, &limits).map_err(RunFailure::Refused)?;
-
-        let timing = execute(loaded, inputs, &plan, &adapter, &evidence, on_ready, iterations)?;
+        let prepare_start = Instant::now();
+        let runner = DeviceRunner::open(&loaded.wgsl, require_hardware, selection)?;
+        let prepare_ms = prepare_start.elapsed().as_secs_f64() * 1000.0;
+        let timing = runner.dispatch(&loaded.bundle, inputs, on_ready, iterations)?;
         Ok(DeviceOutput {
-            adapter: evidence,
+            adapter: runner.adapter().clone(),
             output: timing.output,
-            preflight: plan,
+            preflight: timing.preflight,
             dispatch_count: timing.dispatch_count,
             iterations: timing.iterations,
-            prepare_ms: timing.prepare_ms,
+            prepare_ms,
             upload_ms: timing.upload_ms,
             submit_ms: timing.submit_ms,
             readback_ms: timing.readback_ms,
@@ -211,74 +186,180 @@ mod device_path {
 
     struct Timing {
         output: Vec<u32>,
+        preflight: Preflight,
         dispatch_count: u32,
         iterations: u32,
-        prepare_ms: f64,
         upload_ms: f64,
         submit_ms: f64,
         readback_ms: f64,
     }
 
-    fn execute(
-        loaded: &crate::LoadedBundle,
-        inputs: &[Vec<u32>],
-        plan: &Preflight,
-        adapter: &wgpu::Adapter,
-        _evidence: &AdapterEvidence,
-        on_ready: Option<CompletionHook>,
-        iterations: u32,
-    ) -> Result<Timing, RunFailure> {
-        let prepare_start = Instant::now();
-        let device_desc = wgpu::DeviceDescriptor {
-            label: Some("avm-gpu run"),
-            required_features: wgpu::Features::empty(),
-            required_limits: wgpu::Limits::downlevel_defaults(),
-            ..Default::default()
-        };
-        let device_queue = pollster::block_on(adapter.request_device(&device_desc))
-            .map_err(|e| RunFailure::Refused(format!("request-device failed: {e}")))?;
-        let (device, queue) = device_queue;
+    /// A device, queue and compiled pipeline held open across dispatches
+    /// (L12 C.3).
+    ///
+    /// Opening is what a direct `run` pays once per process: the adapter
+    /// request, device creation and pipeline compilation. A worker that holds a
+    /// runner pays that at startup and gives each frame only its own buffers,
+    /// bind group, submission and readback — the dispatch a frame actually is.
+    /// [`run`] opens one and dispatches once, so its reported `prepare` is
+    /// still exactly this setup.
+    pub struct DeviceRunner {
+        adapter: AdapterEvidence,
+        device: wgpu::Device,
+        queue: wgpu::Queue,
+        pipeline: wgpu::ComputePipeline,
+        lost: Errors,
+    }
 
-        let lost: Errors = Errors(Default::default());
-        let lost_clone = lost.0.clone();
-        device.set_device_lost_callback(move |reason, message| {
-            *lost_clone.lock().unwrap() = Some(format!("device lost ({reason:?}): {message}"));
-        });
-
-        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("avm-gpu kernel"),
-            source: wgpu::ShaderSource::Wgsl(loaded.wgsl.as_str().into()),
-        });
-        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("avm-gpu pipeline"),
-            layout: None,
-            module: &module,
-            entry_point: Some("main"),
-            compilation_options: Default::default(),
-            cache: None,
-        });
-        if let Some(error) = pollster::block_on(scope.pop()) {
-            return Err(RunFailure::Refused(format!(
-                "shader/pipeline validation failed: {error}"
-            )));
+    impl DeviceRunner {
+        /// Request the selected adapter, create its device and compile `wgsl`.
+        ///
+        /// A missing adapter is [`RunFailure::Unavailable`] and everything else
+        /// — including a shader the driver refuses — is
+        /// [`RunFailure::Refused`], so a worker that cannot hold a device fails
+        /// at startup rather than on its first frame.
+        pub fn open(
+            wgsl: &str,
+            require_hardware: bool,
+            selection: &device::Selection,
+        ) -> Result<DeviceRunner, RunFailure> {
+            let (adapter, evidence) = match device::request(selection) {
+                Ok(pair) => pair,
+                Err(ProbeError::Unavailable(message)) => {
+                    return Err(RunFailure::Unavailable(message))
+                }
+                Err(ProbeError::NotPhysical(_)) => {
+                    return Err(RunFailure::Refused(
+                        "adapter reports a non-physical device type".to_string(),
+                    ))
+                }
+                Err(ProbeError::Failed(message)) => return Err(RunFailure::Refused(message)),
+            };
+            if require_hardware && !evidence.physical {
+                return Err(RunFailure::Refused(format!(
+                    "adapter is {}, not a physical GPU",
+                    evidence.device_type
+                )));
+            }
+            DeviceRunner::on_adapter(adapter, evidence, wgsl)
         }
 
-        let prepare_ms = prepare_start.elapsed().as_secs_f64() * 1000.0;
-        if plan.groups == 0 {
-            return Ok(Timing {
-                output: Vec::new(),
-                dispatch_count: 0,
-                iterations,
-                prepare_ms,
-                upload_ms: 0.0,
-                submit_ms: 0.0,
-                readback_ms: 0.0,
+        /// Open on an adapter the caller already requested and classified. The
+        /// worker goes through this so its startup error names the adapter it
+        /// checked rather than re-requesting one.
+        pub fn on_adapter(
+            adapter: wgpu::Adapter,
+            evidence: AdapterEvidence,
+            wgsl: &str,
+        ) -> Result<DeviceRunner, RunFailure> {
+            let device_desc = wgpu::DeviceDescriptor {
+                label: Some("avm-gpu device"),
+                required_features: wgpu::Features::empty(),
+                required_limits: wgpu::Limits::downlevel_defaults(),
+                ..Default::default()
+            };
+            let (device, queue) = pollster::block_on(adapter.request_device(&device_desc))
+                .map_err(|e| RunFailure::Refused(format!("request-device failed: {e}")))?;
+
+            let lost: Errors = Errors(Default::default());
+            let lost_clone = lost.0.clone();
+            device.set_device_lost_callback(move |reason, message| {
+                *lost_clone.lock().unwrap() = Some(format!("device lost ({reason:?}): {message}"));
             });
-        }
-        let upload_start = Instant::now();
 
-        let size = plan.bytes;
+            let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("avm-gpu kernel"),
+                source: wgpu::ShaderSource::Wgsl(wgsl.into()),
+            });
+            let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("avm-gpu pipeline"),
+                layout: None,
+                module: &module,
+                entry_point: Some("main"),
+                compilation_options: Default::default(),
+                cache: None,
+            });
+            if let Some(error) = pollster::block_on(scope.pop()) {
+                return Err(RunFailure::Refused(format!(
+                    "shader/pipeline validation failed: {error}"
+                )));
+            }
+            Ok(DeviceRunner {
+                adapter: evidence,
+                device,
+                queue,
+                pipeline,
+                lost,
+            })
+        }
+
+        /// The adapter this runner holds a device for.
+        pub fn adapter(&self) -> &AdapterEvidence {
+            &self.adapter
+        }
+
+        /// Destroy the device out from under the runner, the way a vendor reset
+        /// does: every later dispatch reports a lost device and the runner is
+        /// not reusable. This is the measurement hook for the reset path (L12
+        /// C.3), not something a deployment calls.
+        pub fn trip_loss(&self) {
+            self.device.destroy();
+            let mut slot = self.lost.0.lock().unwrap();
+            if slot.is_none() {
+                *slot = Some("device lost (Destroyed): destroyed on request".to_string());
+            }
+        }
+
+        /// Dispatch one batch on the open device and return its words.
+        ///
+        /// This is the per-frame cost: buffers, bind group, submission and
+        /// readback. The device and pipeline belong to the runner.
+        pub fn execute(
+            &self,
+            bundle: &KernelBundle,
+            inputs: &[Vec<u32>],
+        ) -> Result<Vec<u32>, RunFailure> {
+            self.dispatch(bundle, inputs, None, 1)
+                .map(|timing| timing.output)
+        }
+
+        fn dispatch(
+            &self,
+            bundle: &KernelBundle,
+            inputs: &[Vec<u32>],
+            on_ready: Option<CompletionHook>,
+            iterations: u32,
+        ) -> Result<Timing, RunFailure> {
+            let limits = LimitsView {
+                max_buffer_size: self.adapter.max_buffer_size,
+                max_storage_buffer_binding_size: self.adapter.max_storage_buffer_binding_size,
+                max_compute_workgroups_per_dimension: self
+                    .adapter
+                    .max_compute_workgroups_per_dimension,
+                max_compute_workgroup_size_x: self.adapter.max_workgroup_size_x,
+            };
+            let plan = preflight(bundle, inputs, &limits).map_err(RunFailure::Refused)?;
+            if let Some(message) = self.lost.0.lock().unwrap().as_ref() {
+                return Err(RunFailure::Refused(message.clone()));
+            }
+            let device = &self.device;
+            let queue = &self.queue;
+            let pipeline = &self.pipeline;
+            if plan.groups == 0 {
+                return Ok(Timing {
+                    output: Vec::new(),
+                    preflight: plan,
+                    dispatch_count: 0,
+                    iterations,
+                    upload_ms: 0.0,
+                    submit_ms: 0.0,
+                    readback_ms: 0.0,
+                });
+            }
+            let upload_start = Instant::now();
+
+            let size = plan.bytes;
         let usage = wgpu::BufferUsages::STORAGE
             | wgpu::BufferUsages::COPY_DST
             | wgpu::BufferUsages::COPY_SRC;
@@ -317,7 +398,7 @@ mod device_path {
             });
         }
         entries.push(wgpu::BindGroupEntry {
-            binding: loaded.bundle.input_arity,
+            binding: bundle.input_arity,
             resource: output_buffer.as_entire_binding(),
         });
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -401,7 +482,7 @@ mod device_path {
                 )))
             }
         }
-        if let Some(message) = lost.0.lock().unwrap().take() {
+        if let Some(message) = self.lost.0.lock().unwrap().take() {
             return Err(RunFailure::Refused(message));
         }
         let output = match completed.recv_timeout(Duration::from_secs(30)) {
@@ -416,20 +497,21 @@ mod device_path {
         let readback_ms = readback_start.elapsed().as_secs_f64() * 1000.0;
         Ok(Timing {
             output,
+            preflight: plan,
             dispatch_count: plan.groups.saturating_mul(iterations),
             iterations,
-            prepare_ms,
             upload_ms,
             submit_ms,
             readback_ms,
         })
+    }
     }
 
 }
 
 #[cfg(feature = "device")]
 pub use device_path::{
-    run, run_with_completion, run_with_iterations, DeviceOutput, RunFailure,
+    run, run_with_completion, run_with_iterations, DeviceOutput, DeviceRunner, RunFailure,
 };
 
 #[cfg(test)]

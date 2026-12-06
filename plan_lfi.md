@@ -86,7 +86,7 @@ device), and reconciled with
     that writes the `UI_TAG_DESCRIBE` / `UI_TAG_PATCH` frames into the page
     `ModuleHost::hand_ring_page` hands out, so the demo shows a module pushing
     its own tree instead of the test pushing the same bytes from the host side.
-  - **L12 (stages A–B executed 2026-12-05; C.1–C.3 built 2026-12-06; C.3's latency, throughput and worker footprint measured 2026-12-06 on one adapter, Adreno X1-85):** GPU access from a
+  - **L12 (stages A–B executed 2026-12-05; C.1–C.3 built 2026-12-06; C.3's latency, throughput, worker footprint, present-loop cadence and reset path measured 2026-12-06 on one adapter, Adreno X1-85; preemption stays a gap, measured):** GPU access from a
     sandboxed module — a validated batch (WGSL artifact digest + buffer words +
     dispatch shape) over L9's `Message`, admitted by `safestos/gpu`'s existing
     `validate_wgsl`/`wrapper::audit` and measured against a host
@@ -135,9 +135,11 @@ device), and reconciled with
     `LFI-7151`; measured 2026-12-06 the demo's trace replayed as
     `{"frames":1,"elements":8,"served":1,"executor":"reference"}`.
     **C.3's numbers, measured 2026-12-06 on an Adreno X1-85:** `gpu_replayer
-    --device` dispatches through `run::run` in the worker, and
-    `scripts/gpu-benchmark`'s `replay` phase now records the trace and replays
-    it through both executors; §L12 C.3 (1) and (5) below carry the numbers.
+    --device` holds a `run::DeviceRunner` (the adapter, device and pipeline) for
+    its lifetime and dispatches each frame on it, and `scripts/gpu-benchmark`'s
+    `replay` phase records a 30-frame trace and replays it through both
+    executors at the default and at the raised `BatchBudget::FRAME` cap; §L12
+    C.3 (1)–(5) below carry the numbers.
   - **L10–L11:** Android UI / scaling measurements on device.
 **Repositories in scope:** `australVM` (this tree), `../unfer` (probability
 kernel + grants), `../termux-app` (Android host shell).
@@ -1187,14 +1189,14 @@ refuses — and neither plan claims the other's evidence.
   2026-12-05, 404 s: gate `238 passed, 12 explained gap(s), 2 failed`, the two
   tier pins;
   `docs/data/gate/2026-12-05-w3-drift-controls-lfi-tier-refusal.log`).
-- **C. Device: the replayer process split and its measurements (C.1 and C.2
-  built 2026-12-06; C.3's executor built, no device number measured).** The
-  frame boundary, the worker process, the trace and its replay are built and
-  tested on a CPU host; the worker also has a `wgpu` executor behind the same
-  frame (`--device`), but this development host enumerates no adapter, so every
-  device number below is a stated gap until a run produces it. C.4 separates the
-  parts a CPU host can decide from the parts only a device can, so the gap is
-  the device rather than the design.
+- **C. Device: the replayer process split and its measurements (C.1–C.3 built
+  and measured 2026-12-06 on an Adreno X1-85).** The frame boundary, the worker
+  process, the trace and its replay are built and tested on a CPU host, and the
+  worker has a `wgpu` executor behind the same frame (`--device`) that holds its
+  device and pipeline for the worker's lifetime. C.3 records what the adapter
+  measured and names the three items that remain gaps — a real present loop, a
+  vendor-triggered device loss and preemption — with the reason each one is
+  still open.
 
   - **C.1 The split: the credentialed process holds no adapter.** Today
     `safestos/gpu/src/device.rs` (`enumerate`/`probe`) and `run.rs` open `wgpu`
@@ -1203,8 +1205,8 @@ refuses — and neither plan claims the other's evidence.
     2026-12-06:** `safestos/gpu/src/replayer.rs` is the grammar and the host
     driver, `safestos/gpu/src/bin/gpu_replayer.rs` the worker, and
     `modhost host … --gpu-replayer <path>` its deployment — the paragraph below
-    is the design those files realise, with the executor still the reference
-    evaluator instead of a device. The pattern it follows:
+    is the design those files realise; the executor is the reference evaluator
+    unless the worker is started with `--device`. The pattern it follows:
     `safestos/cranelift/src/isolation.rs::call_exec` is the pattern — exec a
     worker, hand it only what it needs over a pipe, give it a budget and a
     deadline, and read back a fixed-size result with no shared address space.
@@ -1274,7 +1276,7 @@ refuses — and neither plan claims the other's evidence.
     evaluation of the same inputs, unchanged. The trace is also C.3's
     benchmark input (§L12 C.3 (1)).
 
-  - **C.3 Device numbers, each a stated gap.** The executor behind the frame is
+  - **C.3 Device numbers, measured on one adapter (gaps named per item).** The executor behind the frame is
     selectable at worker startup: `gpu_replayer --device` (a build with the
     `device` feature) dispatches through `run::run` in the worker process
     instead of the reference evaluator, `--adapter-name`/`--adapter-index`
@@ -1288,36 +1290,64 @@ refuses — and neither plan claims the other's evidence.
     is where the earlier "no adapter" reading came from. `tests/replayer.rs`'s
     device test still answers a `[gap]` line when it finds no adapter rather
     than reporting a hardware run.
+    The first measurement of the replay path (2026-12-06, one frame per
+    replay) put a device frame at p50 133.38 ms, ~81x the direct submission,
+    because the worker's executor called `run::run` per frame and re-paid the
+    adapter request, device and pipeline for every batch. That is fixed: a
+    worker now holds a `run::DeviceRunner` for its lifetime
+    (`DeviceRunner::open`/`on_adapter` in `safestos/gpu/src/run.rs`, opened by
+    `Worker::device` in `replayer.rs`), and a frame pays only its buffers, bind
+    group, submission and readback. `avm-gpu run --trace-frames N` records one
+    admitted frame N times, so the first replay sample carries the worker's
+    startup and the rest are the latency a warm worker pays.
     (1) *Latency and throughput at budget scale* — measured with
-    `scripts/gpu-benchmark`'s `replay` phase beside its `submit`/`readback`
-    phases, at N = 4,096 (the default budget exactly: 64 workgroups, 4,096
-    samples, 49,152 of 262,144 bytes), 20 replay samples over a one-frame
-    trace, on `Pointwise:add`:
-    - direct `avm-gpu run`: prepare 26.58 ms, upload 13.33 ms, submit 0.70 ms,
-      readback 0.95 ms — 1.65 ms of execution, 2,486,990 el/s; process wall
-      114.70 ms, 35,711 el/s end to end;
-    - replay, reference executor: p50 4.33 ms, p99 4.93 ms — 940,619 el/s;
-    - replay, device executor: p50 133.38 ms, p99 137.70 ms — 30,695 el/s.
+    `scripts/gpu-benchmark --size 4096 --replay-frames 30` on `Pointwise:add`:
+    - direct `avm-gpu run`: prepare 72.77 ms, upload 14.20 ms, submit 0.72 ms,
+      readback 1.08 ms — 1.80 ms of execution, 2,415,529 el/s; process wall
+      121.53 ms, 33,409 el/s end to end;
+    - replay, device executor, N = 4,096 (the default budget exactly: 64
+      workgroups, 4,096 samples, 49,152 of 262,144 bytes): cold 93.64 ms, warm
+      p50 1.74 ms, p99 2.82 ms — 70.5 M el/s;
+    - replay, reference executor, same trace: cold 4.80 ms, p50 2.57 ms,
+      p99 2.67 ms;
+    - replay at the raised cap (`BatchBudget::FRAME`: 256 workgroups, 16,384
+      samples, 262,144 bytes) at N = 8,128, the largest frame one 64 KiB
+      message can carry at arity 2 (127 workgroups, 8,128 samples, 97,536
+      bytes): device cold 92.93 ms, p50 2.91 ms, p99 3.99 ms — 83.7 M el/s;
+      reference cold 5.18 ms, p50 4.96 ms, p99 5.05 ms. The raised trace is
+      admitted through `batch::admit` with that budget (`avm-gpu replay
+      --batch-budget frame`), so the frame is not merely recorded at that size.
 
-    The device frame costs ~81x the direct submission because the worker's
-    executor calls `run::run` per frame (`safestos/gpu/src/replayer.rs`), so
-    every replayed frame pays the adapter request, device and pipeline
-    creation, upload and readback: a replayed frame costs about one `avm-gpu
-    run` process (114.70 ms) plus the pipe. The 4,096 words it returned were
+    The warm 1.74 ms against the direct run's 1.80 ms execution is the point of
+    the persistent runner: the split costs a pipe round trip and the process
+    start (the cold sample), not a second device setup. The 4,096 words were
     the `avm-gpu reference` evaluation of the same inputs, unchanged. No
-    speedup target is asserted, matching G12. A *raised* budget was not
-    measured: the caps live in `batch::BatchBudget` on the admitting side, and
-    this phase submits one batch per frame, so N = 4,096 is the largest frame
-    the default budget admits.
-    (2) *UI liveness under a maximal batch* — still a gap: the L10 host loop
-    has no present loop wired to the GPU tier, so there are no present
-    intervals to read. (3) *Device reset* — still a gap: the contract (device
-    lost, host alive, later submissions refused with -9 until `teardown`) is
-    tested by `SIGKILL` in `tests/replayer.rs`, but nothing here can trip a
-    vendor `VK_ERROR_DEVICE_LOST`. (4) *Preemption* — still a gap: the host
-    submits one frame at a time per worker, so there is no long/short pair
-    in flight to order. (5) *Memory and idle CPU* — measured by the same
-    phase, sampled from `/proc`: `replay_worker_peak_rss_kb=52372` and
+    speedup target is asserted, matching G12.
+    (2) *UI liveness under a maximal batch* — measured by `avm-gpu replay
+    --ui-tick-ms 16.67`, which submits the raised-cap trace on a helper thread
+    while the main thread runs a present cadence: 30 device frames, 12 ticks,
+    gaps p50 16.73 ms / p99 16.95 ms / max 16.95 ms, 0 deadline misses. A loop
+    that submitted on its own thread would stall by the frame latency (p50
+    2.91 ms at the raised cap); the worker does not touch it. What stays a gap
+    is a real present loop: this tree still has none wired to the GPU tier, so
+    the cadence measured is the harness's, not a compositor's.
+    (3) *Device reset* — measured by `avm-gpu replay --device
+    --inject-device-loss-after 15`, which destroys the worker's device through
+    `wgpu` (`DeviceRunner::trip_loss`) after 15 answered frames: frame 16 was
+    answered `DEVICE_LOST` (-9), the host stayed alive and reported
+    `device_lost=true`, `frames_before_loss=15`, `after_loss_status=-9` — the
+    same status a submission after the loss gets. What stays a gap is the
+    trigger: a vendor `VK_ERROR_DEVICE_LOST` is not reproducible on demand
+    here, so the loss measured is a driver `destroy` (which fires the device's
+    lost callback), not a driver fault.
+    (4) *Preemption* — still a gap, now measured: one worker serves one frame at
+    a time (`submit` waits for the result), so there is no long/short pair in
+    flight to order; two workers on the same adapter replay concurrently
+    (single 216.10 ms, two 220.06 ms, overlap 1.96) but nothing reports
+    device-side order — the result frame has no timestamp, a module has no
+    clock, and `wgpu` exposes no preemption or priority request.
+    (5) *Memory and idle CPU* — measured by the same phase from `/proc`:
+    `replay_worker_peak_rss_kb=52316` and
     `replay_worker_idle_cpu_pct=0.00` with nothing in flight. VRAM peak is a
     stated gap: neither Mesa's Vulkan driver nor wgpu reports it. The adapter
     the numbers describe is `device::probe`'s evidence (G09's `avm-gpu probe`).
@@ -1341,8 +1371,9 @@ refuses — and neither plan claims the other's evidence.
     convention. The trace round trip is measured too (C.2): recorded by
     `modhost --gpu-trace`, replayed by `avm-gpu replay` through the worker, with
     the `LFI-7151` refusal for a frame naming an artifact this host did not
-    validate. Still design, not evidence: the device numbers (C.3, no adapter
-    on this host) and a trace replayed on a device.
+    validate. The device numbers and a trace replayed on a device are now
+    measured (C.2/C.3 above); still not evidence: a real present loop (C.3 (2))
+    and a vendor-triggered device loss (C.3 (3)).
 
 ---
 

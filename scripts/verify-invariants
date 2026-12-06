@@ -4370,16 +4370,23 @@ check "LFI: a GPU batch executes in a worker process that sees only the frame (L
 # reports a `[gap]` line when it finds none instead of a hardware result.
 check "LFI: the GPU replayer can dispatch on a device, and a lost device retires it (L12)" \
     bash -c "src='$repo_root/safestos/gpu/src/replayer.rs'; \
+        run='$repo_root/safestos/gpu/src/run.rs'; \
         worker='$repo_root/safestos/gpu/src/bin/gpu_replayer.rs'; \
         host='$repo_root/safestos/cranelift/src/bin/modhost.rs'; \
         grep -q 'pub enum Executor' \"\$src\" \
         && grep -q 'pub fn device(' \"\$src\" \
-        && grep -q 'crate::run::run(&loaded, inputs, device.require_hardware' \"\$src\" \
+        && grep -q 'crate::run::DeviceRunner::on_adapter(adapter, evidence.clone(), &wgsl)' \"\$src\" \
+        && grep -q 'runner.execute(bundle, inputs)' \"\$src\" \
+        && grep -q 'pub fn on_adapter' \"\$run\" \
+        && grep -q 'pub fn trip_loss' \"\$run\" \
+        && grep -q 'self.device.destroy();' \"\$run\" \
         && grep -q 'fn is_device_loss' \"\$src\" \
         && grep -q 'if status == DEVICE_LOST' \"\$src\" \
         && grep -q 'pub fn adapter(' \"\$src\" \
+        && grep -q 'fn trip_loss_after' \"\$src\" \
         && grep -q -- '--device' \"\$worker\" \
         && grep -q -- '--require-hardware' \"\$worker\" \
+        && grep -q -- '--inject-device-loss-after' \"\$worker\" \
         && grep -q -- '--gpu-device' \"\$host\" \
         && grep -q 'if gpu_device' \"\$host\" \
         && grep -q 'fn the_device_executor_runs_the_batch_or_says_there_is_no_adapter' '$repo_root/safestos/gpu/tests/replayer.rs'"
@@ -4422,17 +4429,31 @@ check "LFI: a GPU trace records the admitted decision and replays through the wo
 # records the frame a direct run admitted (`avm-gpu run --trace`) and replays
 # that frame through both executors, reporting per-frame latency as p50/p99 and
 # the worker's footprint; the numbers the plan quotes come from this phase.
+# The replay phase is recorded twice: at the default `BatchBudget` and at the
+# raised one (`frame`, the largest body one message can carry), each over a
+# multi-frame trace so the first sample's startup is separable from the warm
+# frame. The C.3 probes ride the raised trace: a present-cadence loop, an
+# injected device loss and two concurrent workers.
 check "LFI: the GPU benchmark measures the replayed frame beside the direct run (L12)" \
     bash -c "bench='$repo_root/scripts/gpu-benchmark'; \
         cli='$repo_root/safestos/gpu/src/bin/avm-gpu.rs'; \
         grep -q 'def replay_phase' \"\$bench\" \
+        && grep -q 'def probe_phase' \"\$bench\" \
         && grep -q -- '--trace' \"\$bench\" \
+        && grep -q -- '--trace-frames' \"\$bench\" \
+        && grep -q -- '--batch-budget' \"\$bench\" \
         && grep -q 'payload\[\"frame_ms\"\]' \"\$bench\" \
-        && grep -q 'replay_{name}_p50_ms' \"\$bench\" \
-        && grep -q 'replay_{name}_p99_ms' \"\$bench\" \
+        && grep -q '{prefix}_{name}_p50_ms' \"\$bench\" \
+        && grep -q '{prefix}_{name}_p99_ms' \"\$bench\" \
+        && grep -q 'print_phase(\"replay_raised\", name' \"\$bench\" \
+        && grep -q 'replay_ui_frames' \"\$bench\" \
+        && grep -q 'replay_reset_device_lost' \"\$bench\" \
+        && grep -q 'replay_concurrency_single_ms' \"\$bench\" \
         && grep -q 'replay_worker_idle_cpu_pct' \"\$bench\" \
         && grep -q 'fn record_frame' \"\$cli\" \
-        && grep -q '\"frame_ms\": frame_ms' \"\$cli\""
+        && grep -q '\"frame_ms\": frame_ms' \"\$cli\" \
+        && grep -q 'device_lost_after_frame' \"\$cli\" \
+        && grep -q 'fn percentile' \"\$cli\""
 
 # --- Liquid Cycle B: the production wiring for the extracted pass ---
 #

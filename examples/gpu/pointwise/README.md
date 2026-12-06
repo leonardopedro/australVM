@@ -148,22 +148,33 @@ phases. Measured with `scripts/gpu-benchmark`.
 ## Replayed path (L12 C.3, 2026-12-06)
 
 Same bundle and inputs, N=4,096 (the default `BatchBudget` exactly: 64
-workgroups, 4,096 samples, 49,152 of 262,144 bytes), one recorded trace frame
-replayed through `gpu_replayer` 20 times per executor on an Adreno X1-85
-(Vulkan, integrated-gpu). These are `scripts/gpu-benchmark`'s `replay` phase.
+workgroups, 4,096 samples, 49,152 of 262,144 bytes), one recorded frame written
+30 times into the trace, replayed through one `gpu_replayer` per executor on an
+Adreno X1-85 (Vulkan, integrated-gpu). These are `scripts/gpu-benchmark`'s
+`replay` phase. The cold sample is the first frame, which carries the worker's
+startup (artifact validation, adapter, device and pipeline); the percentiles are
+over the warm frames, which is the dispatch a frame actually pays now that the
+worker holds its device and pipeline open.
 
 | Phase | Reference executor | Device executor |
 |---|---:|---:|
-| p50 per frame | 4.33 ms | 133.38 ms |
-| p99 per frame | 4.93 ms | 137.70 ms |
-| elements/s (p50) | 940,619 | 30,695 |
+| cold (first frame) | 4.80 ms | 93.64 ms |
+| p50 per warm frame | 2.57 ms | 1.74 ms |
+| p99 per warm frame | 2.67 ms | 2.82 ms |
+| elements/s (warm p50) | 47.8 M | 70.5 M |
+
+At the raised `BatchBudget::FRAME` cap (256 workgroups, 16,384 samples, 262,144
+bytes) and N=8,128 — the largest frame one 64 KiB message can carry at arity 2
+— the device executor measured cold 92.93 ms, p50 2.91 ms, p99 3.99 ms (83.7 M
+el/s) and the reference 5.18 / 4.96 / 5.05 ms.
 
 For comparison, the direct `avm-gpu run` on the same adapter measured submit
-0.70 ms + readback 0.95 ms after 26.58 ms prepare and 13.33 ms upload. A
-replayed frame costs about one whole `run` invocation because the worker's
-device executor calls `run::run` per frame, so it re-creates the device and
-pipeline each time. The worker's peak RSS with nothing in flight was 52,372 kB
-and its idle CPU 0.00%; VRAM peak is not reported by this stack.
+0.72 ms + readback 1.08 ms after 72.77 ms prepare and 14.20 ms upload — 1.80 ms
+of execution. The warm replayed frame (1.74 ms) is that execution plus a pipe
+round trip: before the worker held a `DeviceRunner`, each frame re-ran
+`run::run` and cost ~133 ms, about one whole `run` invocation. The worker's peak
+RSS with nothing in flight was 52,316 kB and its idle CPU 0.00%; VRAM peak is
+not reported by this stack.
 
 There is **no required speedup threshold** for v1 and no comparison against
 unrelated physics workloads. The numbers record a baseline; the process wall

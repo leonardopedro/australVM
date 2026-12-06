@@ -35,7 +35,7 @@ use avm_gpu::schema::KernelBundle;
 
 const USAGE: &str = "usage: gpu_replayer --bundle <kernel.json> --wgsl <kernel.wgsl> \
                      [--device [--adapter-name <substr>] [--adapter-index <n>] \
-                     [--require-hardware]]";
+                     [--require-hardware] [--inject-device-loss-after <n>]]";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -45,6 +45,7 @@ fn main() -> ExitCode {
     let mut require_hardware = false;
     let mut adapter_name: Option<String> = None;
     let mut adapter_index: Option<usize> = None;
+    let mut inject_loss_after: Option<u64> = None;
     let mut i = 0;
     while i < args.len() {
         let take = |i: &mut usize, flag: &str| -> Result<String, String> {
@@ -70,6 +71,16 @@ fn main() -> ExitCode {
                 require_hardware = true;
                 Ok(())
             }
+            "--inject-device-loss-after" => take(&mut i, "--inject-device-loss-after")
+                .and_then(|v| {
+                    v.parse::<u64>()
+                        .ok()
+                        .filter(|n| *n >= 1)
+                        .map(|n| inject_loss_after = Some(n))
+                        .ok_or_else(|| {
+                            format!("--inject-device-loss-after expects a positive frame count, got {v:?}")
+                        })
+                }),
             "-h" | "--help" => {
                 println!("{USAGE}");
                 return ExitCode::SUCCESS;
@@ -86,10 +97,15 @@ fn main() -> ExitCode {
         eprintln!("gpu_replayer: {USAGE}");
         return ExitCode::from(2);
     };
-    if adapter_name.is_some() || adapter_index.is_some() || require_hardware {
+    if adapter_name.is_some()
+        || adapter_index.is_some()
+        || require_hardware
+        || inject_loss_after.is_some()
+    {
         if !device {
             eprintln!(
-                "gpu_replayer: --adapter-name/--adapter-index/--require-hardware need --device"
+                "gpu_replayer: --adapter-name/--adapter-index/--require-hardware/\
+                 --inject-device-loss-after need --device"
             );
             return ExitCode::from(2);
         }
@@ -132,14 +148,16 @@ fn main() -> ExitCode {
     let mut worker = if device {
         #[cfg(feature = "device")]
         {
-            let executor = avm_gpu::replayer::DeviceExecutor {
-                selection: avm_gpu::device::Selection {
+            let mut executor = avm_gpu::replayer::DeviceExecutor::new(
+                avm_gpu::device::Selection {
                     name: adapter_name,
                     index: adapter_index,
                 },
                 require_hardware,
-                adapter: None,
-            };
+            );
+            if let Some(after) = inject_loss_after {
+                executor.trip_loss_after(after);
+            }
             match avm_gpu::replayer::Worker::device(artifacts, wgsl, executor) {
                 Ok(worker) => worker,
                 Err(e) => {

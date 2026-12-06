@@ -121,6 +121,27 @@ impl Default for BatchBudget {
     }
 }
 
+impl BatchBudget {
+    /// The largest batch one L9 message field can carry: 256 workgroups
+    /// (16,384 samples) inside 256 KiB. A raised budget cannot admit a batch
+    /// the frame grammar could not deliver, so this is the ceiling a measurement
+    /// at a raised cap can name.
+    pub const FRAME: BatchBudget = BatchBudget {
+        max_workgroups: 256,
+        max_samples: 16_384,
+        max_bytes: 256 * 1024,
+    };
+
+    /// The budget a [`crate::batch::admit`] caller names: `default` or `frame`.
+    pub fn named(name: &str) -> Option<BatchBudget> {
+        match name {
+            "default" => Some(BatchBudget::default()),
+            "frame" => Some(BatchBudget::FRAME),
+            _ => None,
+        }
+    }
+}
+
 /// The `ipc::Message` field tag carrying a GPU batch (L12 stage A). The outer
 /// framing is L9's (`safestos/cranelift/src/ipc.rs`); this tag and the body
 /// below are this section's.

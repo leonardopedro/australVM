@@ -341,12 +341,17 @@ fn probe_command(
 
 /// L12 C.3: record the frame a direct run admitted, in the replayer's own
 /// grammar, so a trace replay measures the batch the run just submitted.
+///
+/// `frames` copies the same admitted body, which is how a replay measures a
+/// warm worker: one frame is a process start, many are the dispatch a frame
+/// actually pays once the device is open.
 #[cfg(feature = "device")]
 fn record_frame(
     path: &str,
     loaded: &avm_gpu::LoadedBundle,
     inputs: &[Vec<u32>],
     result: &avm_gpu::run::DeviceOutput,
+    frames: usize,
 ) -> Result<(), String> {
     let frame = avm_gpu::batch::GpuBatch {
         schema: avm_gpu::schema::SCHEMA.to_string(),
@@ -359,7 +364,9 @@ fn record_frame(
     };
     let body = frame.encode()?;
     let mut writer = avm_gpu::trace::TraceWriter::create(std::path::Path::new(path))?;
-    writer.append_body(&body)?;
+    for _ in 0..frames.max(1) {
+        writer.append_body(&body)?;
+    }
     writer.finish()?;
     Ok(())
 }
@@ -369,6 +376,7 @@ fn run_command(
     dir: &str,
     inputs_path: &str,
     trace: Option<&str>,
+    trace_frames: usize,
     require_hardware: bool,
     name: Option<String>,
     index: Option<usize>,
@@ -396,7 +404,7 @@ fn run_command(
             // worker receives — so the trace is the host's decision and can be
             // replayed beside the direct submission.
             if let Some(path) = trace {
-                if let Err(e) = record_frame(path, &loaded, &inputs, &result) {
+                if let Err(e) = record_frame(path, &loaded, &inputs, &result, trace_frames) {
                     return fail(&e);
                 }
             }
@@ -448,6 +456,7 @@ fn run_command(
     _dir: &str,
     _inputs_path: &str,
     _trace: Option<&str>,
+    _trace_frames: usize,
     require_hardware: bool,
     _name: Option<String>,
     _index: Option<usize>,
@@ -716,7 +725,8 @@ fn parse_device_flags(args: &[String]) -> Result<DeviceFlags, String> {
         match args[i].as_str() {
             "--require-hardware" => require = true,
             "--list" => list = true,
-            "--inputs" | "--map" | "--iterations" | "--trace" => {
+            "--inputs" | "--map" | "--iterations" | "--trace" | "--trace-frames"
+            | "--batch-budget" | "--ui-tick-ms" | "--inject-device-loss-after" => {
                 if args.get(i + 1).is_none() {
                     return Err(format!("{} needs a value", args[i]));
                 }
@@ -851,7 +861,15 @@ fn check_reflect_command(dir: &str, artifact: &str) -> i32 {
 /// this host did not validate is refused with `LFI-7151` before it is sent
 /// rather than launched. The worker is the one `gpu_replayer` this binary ships
 /// beside, unless `--replayer` names another.
-fn replay_command(dir: &str, trace: &str, replayer: Option<&str>, device: bool) -> i32 {
+fn replay_command(
+    dir: &str,
+    trace: &str,
+    replayer: Option<&str>,
+    device: bool,
+    budget: Option<avm_gpu::batch::BatchBudget>,
+    ui_tick_ms: Option<f64>,
+    inject_loss: Option<u64>,
+) -> i32 {
     let loaded = match load(dir) {
         Ok(loaded) => loaded,
         Err(e) => return fail(&e),
@@ -877,6 +895,9 @@ fn replay_command(dir: &str, trace: &str, replayer: Option<&str>, device: bool) 
     if device {
         command.arg("--device");
     }
+    if let Some(after) = inject_loss {
+        command.arg("--inject-device-loss-after").arg(after.to_string());
+    }
     let mut worker = match avm_gpu::replayer::Replayer::spawn(command) {
         Ok(worker) => worker,
         Err(e) => return fail(&format!("{}: {e}", exe.display())),
@@ -888,11 +909,19 @@ fn replay_command(dir: &str, trace: &str, replayer: Option<&str>, device: bool) 
             return fail(&e);
         }
     };
-    let mut frames = 0u64;
-    let mut elements = 0usize;
-    // L12 C.3: one wall-clock sample per submitted frame, the latency a trace
-    // replay actually pays (host encode -> worker execute -> result frame).
-    let mut frame_ms: Vec<f64> = Vec::new();
+
+    // The frames are checked before the worker is handed any of them: a digest
+    // this host did not validate is `LFI-7151`, and a named budget is the same
+    // `batch::admit` the admitting side runs, so a replay cannot silently carry
+    // a batch the named cap would refuse. The adapter's own limits are left to
+    // the worker's preflight — this host holds no adapter, which is the split.
+    let permissive = avm_gpu::run::LimitsView {
+        max_buffer_size: u64::MAX,
+        max_storage_buffer_binding_size: u64::MAX,
+        max_compute_workgroups_per_dimension: u32::MAX,
+        max_compute_workgroup_size_x: u32::MAX,
+    };
+    let mut bodies: Vec<Vec<u8>> = Vec::new();
     loop {
         let batch = match reader.next_frame() {
             Ok(Some(batch)) => batch,
@@ -907,54 +936,181 @@ fn replay_command(dir: &str, trace: &str, replayer: Option<&str>, device: bool) 
             return fail(&format!(
                 "{}: trace frame {} names artifact {}, this host validated {}",
                 avm_gpu::batch::LFI_GPU_ARTIFACT,
-                frames + 1,
+                bodies.len() + 1,
                 batch.ir_sha256,
                 digest
             ));
         }
-        let body = match batch.encode() {
-            Ok(body) => body,
+        if let Some(budget) = budget {
+            if let Err(e) = avm_gpu::batch::admit(&artifacts, &batch, &permissive, &budget) {
+                worker.teardown();
+                return fail(&format!(
+                    "trace frame {} is over the named budget: {e}",
+                    bodies.len() + 1
+                ));
+            }
+        }
+        match batch.encode() {
+            Ok(body) => bodies.push(body),
             Err(e) => {
                 worker.teardown();
                 return fail(&e);
             }
-        };
-        let started = std::time::Instant::now();
-        match worker.submit(&body) {
-            Ok(out) => {
-                frame_ms.push(started.elapsed().as_secs_f64() * 1000.0);
-                frames += 1;
-                elements += out.len();
+        }
+    }
+
+    // L12 C.3: one wall-clock sample per submitted frame, the latency a trace
+    // replay actually pays (host encode -> worker execute -> result frame).
+    let mut frame_ms: Vec<f64> = Vec::new();
+    let mut elements = 0usize;
+    let mut lost_code: Option<i64> = None;
+    let mut ticks: Vec<f64> = Vec::new();
+    let mut missed = 0u64;
+    let probe_body = bodies.last().cloned();
+
+    if let Some(tick_ms) = ui_tick_ms {
+        // UI liveness: the frames are submitted on a helper thread while this
+        // thread runs a present-cadence loop. A submit that blocks its caller
+        // would show up here as a gap, which is the stall a present loop cannot
+        // hide.
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let mut worker = worker;
+            for body in bodies {
+                let started = std::time::Instant::now();
+                let result = worker.submit(&body);
+                let ms = started.elapsed().as_secs_f64() * 1000.0;
+                let failed = result.is_err();
+                let _ = sender.send((result, ms));
+                if failed {
+                    break;
+                }
             }
-            Err(code) => {
-                let served = worker.frames();
-                worker.teardown();
-                return fail(&format!(
-                    "trace frame {} was answered with status {code} after {served} frame(s){}",
-                    frames + 1,
-                    if code == avm_gpu::replayer::DEVICE_LOST {
-                        " (device lost; the worker is gone, see its stderr)"
-                    } else {
-                        ""
+            worker
+        });
+        let tick = std::time::Duration::from_secs_f64(tick_ms / 1000.0);
+        let mut last = std::time::Instant::now();
+        loop {
+            let deadline = last + tick;
+            let now = std::time::Instant::now();
+            if deadline > now {
+                std::thread::sleep(deadline - now);
+            }
+            let now = std::time::Instant::now();
+            let gap = now.duration_since(last).as_secs_f64() * 1000.0;
+            last = now;
+            ticks.push(gap);
+            if gap > tick_ms * 1.5 {
+                missed += 1;
+            }
+            while let Ok((result, ms)) = receiver.try_recv() {
+                match result {
+                    Ok(out) => {
+                        frame_ms.push(ms);
+                        elements += out.len();
                     }
-                ));
+                    Err(code) => lost_code = Some(code),
+                }
+            }
+            if handle.is_finished() {
+                break;
+            }
+        }
+        worker = match handle.join() {
+            Ok(worker) => worker,
+            Err(_) => {
+                return fail("the replay thread panicked");
+            }
+        };
+    } else {
+        for body in &bodies {
+            let started = std::time::Instant::now();
+            match worker.submit(body) {
+                Ok(out) => {
+                    frame_ms.push(started.elapsed().as_secs_f64() * 1000.0);
+                    elements += out.len();
+                }
+                Err(code) => {
+                    lost_code = Some(code);
+                    break;
+                }
             }
         }
     }
+
     let served = worker.frames();
+    // A device that was lost stays lost: one more submission must be refused
+    // with the same status, which is the contract the injected loss measures.
+    let after_loss_status = if lost_code.is_some() {
+        probe_body
+            .as_ref()
+            .and_then(|body| worker.submit(body).err())
+    } else {
+        None
+    };
     worker.teardown();
-    ok_json(serde_json::json!({
+
+    if let Some(code) = lost_code {
+        if inject_loss.is_none() {
+            return fail(&format!(
+                "trace frame {} was answered with status {code} after {served} frame(s){}",
+                frame_ms.len() + 1,
+                if code == avm_gpu::replayer::DEVICE_LOST {
+                    " (device lost; the worker is gone, see its stderr)"
+                } else {
+                    ""
+                }
+            ));
+        }
+    }
+
+    let mut report = serde_json::json!({
         "status": "ok",
         "operation": "replay",
         "trace": trace,
-        "frames": frames,
+        "frames": frame_ms.len(),
         "elements": elements,
         "served": served,
         "executor": if device { "device" } else { "reference" },
         "frame_ms": frame_ms,
         "ir_sha256": digest,
-    }));
+    });
+    if let Some(b) = budget {
+        report["batch_budget"] = serde_json::json!({
+            "max_workgroups": b.max_workgroups,
+            "max_samples": b.max_samples,
+            "max_bytes": b.max_bytes,
+        });
+    }
+    if let Some(tick_ms) = ui_tick_ms {
+        report["ui_tick_ms"] = serde_json::json!(tick_ms);
+        report["ui_ticks"] = serde_json::json!(ticks.len());
+        report["ui_gap_p50_ms"] = serde_json::json!(percentile(&ticks, 50.0));
+        report["ui_gap_p99_ms"] = serde_json::json!(percentile(&ticks, 99.0));
+        report["ui_gap_max_ms"] = serde_json::json!(ticks.iter().cloned().fold(0.0, f64::max));
+        report["ui_deadline_misses"] = serde_json::json!(missed);
+    }
+    if lost_code.is_some() {
+        report["device_lost"] = serde_json::json!(true);
+        report["device_lost_after_frame"] = serde_json::json!(frame_ms.len());
+        report["after_loss_submit_status"] = serde_json::json!(after_loss_status);
+    } else if inject_loss.is_some() {
+        report["device_lost"] = serde_json::json!(false);
+    }
+    ok_json(report);
     0
+}
+
+/// Nearest-rank percentile of a sample, the same rule `scripts/gpu-benchmark`
+/// uses so the two sides report one number.
+fn percentile(values: &[f64], rank: f64) -> f64 {
+    if values.is_empty() {
+        return 0.0;
+    }
+    let mut sorted = values.to_vec();
+    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let index = ((rank / 100.0) * sorted.len() as f64).ceil() as usize;
+    sorted[index.clamp(1, sorted.len()) - 1]
 }
 
 fn main() {
@@ -1065,6 +1221,9 @@ fn main() {
             let mut trace = None;
             let mut replayer = None;
             let mut device = false;
+            let mut budget = None;
+            let mut ui_tick_ms = None;
+            let mut inject_loss = None;
             let mut i = 1;
             while i < args.len() {
                 match args[i].as_str() {
@@ -1075,6 +1234,55 @@ fn main() {
                     }
                     "--replayer" => {
                         replayer = args.get(i + 1).cloned();
+                        i += 2;
+                        continue;
+                    }
+                    "--batch-budget" => {
+                        let Some(name) = args.get(i + 1) else {
+                            eprintln!(
+                                "{}",
+                                serde_json::json!({"status": "error", "message": "--batch-budget needs a value"})
+                            );
+                            std::process::exit(2);
+                        };
+                        match avm_gpu::batch::BatchBudget::named(name) {
+                            Some(named) => budget = Some(named),
+                            None => {
+                                eprintln!(
+                                    "{}",
+                                    serde_json::json!({"status": "error", "message": format!("--batch-budget {name:?} is not 'default' or 'frame'")})
+                                );
+                                std::process::exit(2);
+                            }
+                        }
+                        i += 2;
+                        continue;
+                    }
+                    "--ui-tick-ms" => {
+                        match args.get(i + 1).and_then(|v| v.parse::<f64>().ok()) {
+                            Some(ms) if ms > 0.0 => ui_tick_ms = Some(ms),
+                            _ => {
+                                eprintln!(
+                                    "{}",
+                                    serde_json::json!({"status": "error", "message": "--ui-tick-ms needs a positive number"})
+                                );
+                                std::process::exit(2);
+                            }
+                        }
+                        i += 2;
+                        continue;
+                    }
+                    "--inject-device-loss-after" => {
+                        match args.get(i + 1).and_then(|v| v.parse::<u64>().ok()) {
+                            Some(n) if n >= 1 => inject_loss = Some(n),
+                            _ => {
+                                eprintln!(
+                                    "{}",
+                                    serde_json::json!({"status": "error", "message": "--inject-device-loss-after needs a positive frame count"})
+                                );
+                                std::process::exit(2);
+                            }
+                        }
                         i += 2;
                         continue;
                     }
@@ -1091,7 +1299,15 @@ fn main() {
                 i += 1;
             }
             match (positional.as_slice(), trace) {
-                ([dir], Some(trace)) => replay_command(dir, &trace, replayer.as_deref(), device),
+                ([dir], Some(trace)) => replay_command(
+                    dir,
+                    &trace,
+                    replayer.as_deref(),
+                    device,
+                    budget,
+                    ui_tick_ms,
+                    inject_loss,
+                ),
                 _ => usage(),
             }
         }
@@ -1100,11 +1316,26 @@ fn main() {
             let mut i = 1;
             let mut inputs = None;
             let mut trace = None;
+            let mut trace_frames = 1usize;
             while i < args.len() {
                 match args[i].as_str() {
                     "--inputs" | "--adapter" | "--adapter-index" => {
                         if args[i].as_str() == "--inputs" {
                             inputs = args.get(i + 1).cloned();
+                        }
+                        i += 2;
+                        continue;
+                    }
+                    "--trace-frames" => {
+                        match args.get(i + 1).and_then(|v| v.parse::<usize>().ok()) {
+                            Some(n) if n >= 1 => trace_frames = n,
+                            _ => {
+                                eprintln!(
+                                    "{}",
+                                    serde_json::json!({"status": "error", "message": "--trace-frames needs a positive frame count"})
+                                );
+                                std::process::exit(2);
+                            }
                         }
                         i += 2;
                         continue;
@@ -1124,6 +1355,7 @@ fn main() {
                     dir,
                     &inputs,
                     trace.as_deref(),
+                    trace_frames,
                     require,
                     adapter_name,
                     adapter_index,

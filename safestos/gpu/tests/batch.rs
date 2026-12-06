@@ -428,6 +428,19 @@ fn a_body_outside_the_grammar_is_refused_before_it_is_interpreted() {
 }
 
 #[test]
+fn the_named_budgets_are_the_default_and_the_frame_cap() {
+    assert_eq!(BatchBudget::named("default"), Some(BatchBudget::default()));
+    assert_eq!(BatchBudget::named("frame"), Some(BatchBudget::FRAME));
+    assert_eq!(BatchBudget::named("unbounded"), None);
+    // The raised cap cannot admit more than one message field can carry: 256
+    // workgroups of 64 lanes is exactly the sample budget.
+    assert_eq!(
+        BatchBudget::FRAME.max_samples,
+        u64::from(BatchBudget::FRAME.max_workgroups) * u64::from(WORKGROUP_SIZE)
+    );
+}
+
+#[test]
 fn the_admitted_words_are_the_module_bytes_in_little_endian_order() {
     let (artifacts, digest) = artifacts();
     let mut batch = add_batch(&digest, 3);

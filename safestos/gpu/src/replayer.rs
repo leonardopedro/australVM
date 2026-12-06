@@ -297,7 +297,7 @@ fn admitted_words<'a>(
 }
 
 /// What executes a batch inside the worker.
-#[derive(Clone, Debug, Default)]
+#[derive(Default)]
 pub enum Executor {
     /// The bounded reference evaluator: the CPU path, available in every build.
     #[default]
@@ -309,7 +309,7 @@ pub enum Executor {
 
 /// The device path's settings and the adapter evidence it produced.
 #[cfg(feature = "device")]
-#[derive(Clone, Debug, Default)]
+#[derive(Default)]
 pub struct DeviceExecutor {
     /// The adapter the operator named, or wgpu's default choice.
     pub selection: crate::device::Selection,
@@ -318,6 +318,41 @@ pub struct DeviceExecutor {
     pub require_hardware: bool,
     /// What was actually selected, filled in when the worker starts.
     pub adapter: Option<crate::device::AdapterEvidence>,
+    /// The device, queue and pipeline this worker opens at startup and holds
+    /// for its lifetime (L12 C.3). A frame pays only its own buffers,
+    /// submission and readback; a worker without one has no device to hand a
+    /// batch to.
+    runner: Option<crate::run::DeviceRunner>,
+    /// Frames this executor has answered, and the count after which it trips a
+    /// device loss. `None` never trips one; this is the C.3 reset measurement,
+    /// not a deployment setting.
+    served: u64,
+    trip_after: Option<u64>,
+}
+
+#[cfg(feature = "device")]
+impl DeviceExecutor {
+    /// The device path's settings: the adapter to select, and whether a
+    /// non-physical one is refused. The device itself is opened by
+    /// [`Worker::device`].
+    pub fn new(selection: crate::device::Selection, require_hardware: bool) -> DeviceExecutor {
+        DeviceExecutor {
+            selection,
+            require_hardware,
+            adapter: None,
+            runner: None,
+            served: 0,
+            trip_after: None,
+        }
+    }
+
+    /// Trip a device loss after `frames` answered frames (L12 C.3). The next
+    /// frame is answered `DEVICE_LOST` and the worker retires, which is how the
+    /// reset path is measured on a real adapter: the loss is a driver event
+    /// (`destroy` fires the device-lost callback), not a fabricated status.
+    pub fn trip_loss_after(&mut self, frames: u64) {
+        self.trip_after = Some(frames.max(1));
+    }
 }
 
 impl Executor {
@@ -346,13 +381,23 @@ impl Executor {
             }
             #[cfg(feature = "device")]
             Executor::Device(device) => {
-                let loaded = crate::LoadedBundle {
-                    dir: std::path::PathBuf::new(),
-                    bundle: bundle.clone(),
-                    wgsl: wgsl.to_string(),
+                // The device and pipeline were opened when the worker started;
+                // a frame only dispatches on them. Without one there is no
+                // device to run on, which is the same answer a lost device gets.
+                let Some(runner) = device.runner.as_ref() else {
+                    return Err(DEVICE_LOST);
                 };
-                match crate::run::run(&loaded, inputs, device.require_hardware, &device.selection) {
-                    Ok(output) => Ok(output.output),
+                let _ = wgsl;
+                if let Some(after) = device.trip_after {
+                    if device.served >= after {
+                        runner.trip_loss();
+                        device.trip_after = None;
+                        return Err(DEVICE_LOST);
+                    }
+                }
+                device.served += 1;
+                match runner.execute(bundle, inputs) {
+                    Ok(output) => Ok(output),
                     // No adapter, a lost device or a dispatch that never
                     // completed: the device is gone, and the worker stops after
                     // reporting it so the same device cannot run another batch.
@@ -406,9 +451,15 @@ impl Worker {
         wgsl: impl Into<String>,
         mut executor: DeviceExecutor,
     ) -> Result<Worker, String> {
-        let evidence = match crate::device::request(&executor.selection) {
-            Ok((_adapter, evidence)) => evidence,
-            Err(crate::device::ProbeError::NotPhysical(evidence)) => evidence,
+        let wgsl = wgsl.into();
+        let (adapter, evidence) = match crate::device::request(&executor.selection) {
+            Ok(pair) => pair,
+            Err(crate::device::ProbeError::NotPhysical(evidence)) => {
+                return Err(format!(
+                    "adapter {} is {}, not a physical GPU",
+                    evidence.name, evidence.device_type
+                ))
+            }
             Err(crate::device::ProbeError::Unavailable(message)) => {
                 return Err(format!("no GPU adapter: {message}"))
             }
@@ -422,10 +473,22 @@ impl Worker {
                 evidence.name, evidence.device_type
             ));
         }
+        // The device and pipeline are this worker's for its lifetime, so a
+        // frame pays only its own dispatch (L12 C.3).
+        let runner = crate::run::DeviceRunner::on_adapter(adapter, evidence.clone(), &wgsl)
+            .map_err(|failure| match failure {
+                crate::run::RunFailure::Unavailable(message) => {
+                    format!("no GPU adapter: {message}")
+                }
+                crate::run::RunFailure::Refused(message) => {
+                    format!("adapter selection failed: {message}")
+                }
+            })?;
         executor.adapter = Some(evidence);
+        executor.runner = Some(runner);
         Ok(Worker {
             artifacts,
-            wgsl: wgsl.into(),
+            wgsl,
             executor: Executor::Device(executor),
         })
     }
