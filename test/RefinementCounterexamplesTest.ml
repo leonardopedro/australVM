@@ -94,9 +94,13 @@ let test_p1_a_while_is_refused _ =
   | _ -> assert_failure ("P1: a `while` was accepted:\n" ^ aum)
   | exception Error.Austral_error e ->
      let text = Error.render_error_to_plain e in
+     (* Both halves are pinned: the diagnostic names the construct and states
+        rule 1 (iteration is a structural fold or a bounded `for`), not merely
+        that some check fired. *) 
      assert_bool
        ("P1: refused, but not as rule 1 (a bounded `while`):\n" ^ text)
-       (contains ~needle:"`while` loop is not bounded" text)
+       (contains ~needle:"`while` loop" text
+        && contains ~needle:"iterate by fold only" text)
 
 (* ── P2: a value consumed twice (the double-free shape) ───────────────────
    The ledger's `Consumed -> Consumed` transition is `error_already_consumed`.
