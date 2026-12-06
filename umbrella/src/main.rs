@@ -458,8 +458,16 @@ fn cargo_build(request: &cargo::BuildRequest) -> Result<(PathBuf, elf::Identity)
         ));
     }
     let selected = cargo::select_shared_artifact(&String::from_utf8_lossy(&out.stdout), &wanted)?;
-    // BLD05: a foreign or non-ELF artifact is refused before anything maps it.
-    cargo::validate_host_shared_library(&selected)?;
+    // BLD05/U27: a foreign, wrong-width, wrong-endian or foreign-OS artifact is
+    // refused before anything maps it, and what was checked is recorded: the
+    // platform line names the artifact's own header facts, not a claim.
+    if let Some(platform) = cargo::validate_host_shared_library(&selected)? {
+        eprintln!(
+            "umbrella: artifact {} is {} — matches this host",
+            selected.display(),
+            platform.describe()
+        );
+    }
     // U25: the selected path is not the identity. The digest and the native
     // dependency list are read from the bytes that will be mapped, so the run
     // names the artifact and its transitive native inputs instead of

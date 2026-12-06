@@ -3899,3 +3899,37 @@ on this host.
 **Limit:** this hardens the *compile*. The LFI `.avm` cell linking, `cps_worker`
 IPC and Cedar capability handoff in U26's accept criterion remain open, and an
 `untrusted-native` profile is still refused by preflight.
+
+### U27 — platform metadata validated per fact; two-host parity not measured (2026-12-06)
+
+`cargo::validate_host_shared_library` (the BLD05 refusal that runs before
+anything maps the artifact) checked the ELF magic, a length floor, the
+endianness byte and `e_machine`. Two facts that decide whether the image can be
+loaded were missing, and each has a real counterexample:
+
+- **`EI_CLASS` (pointer width)** — AArch64 ILP32 images carry `e_machine` 183
+exactly like LP64 ones, so the machine check alone admits an image this 64-bit
+host cannot execute.
+- **`EI_OSABI`** — `x86_64` FreeBSD and `x86_64` Linux both say 62; only the ABI
+byte distinguishes them. Only System V (0, what rustc emits) and GNU/Linux (3)
+are admitted on Linux.
+
+The function now parses those facts into an `ElfPlatform` (`pointer_bits`,
+`little_endian`, `machine`, `osabi`), refuses each mismatch with a message that
+names *both* sides (`is a 32-bit ELF, this host executes 64-bit code`; `is an
+ELF for FreeBSD (EI_OSABI 9)`), and returns the platform so the run can record
+it. `main` prints `umbrella: artifact <path> is ELF64 little-endian AArch64, ABI
+System V (e_machine 183) — matches this host`, which is the evidence the earlier
+code could not produce.
+
+Measured on this `aarch64` host: `cargo test --lib -- cargo::` → **24 passed**
+(five new — 32-bit class, FreeBSD ABI, big-endian, unknown `EI_CLASS`, and the
+host-shaped acceptance control that a check refusing everything would fail);
+`cargo test --lib` → **223 passed**; `cargo check --all-targets` → exit 0.
+
+**Gaps.** U27's item 1 (execute the identical suites natively on Linux `aarch64`
+*and* `x86_64`) is not measurable here — this is one host, so no parity or
+cross-platform release claim is made. macOS and Windows artifacts are still
+validated by magic only (no header parse), and the "build target vs worker
+execution target" comparison covers only a worker on this host. `PassMode`
+boundary validation against `pass_mode.rs` remains as `U11`'s note says.

@@ -2390,7 +2390,7 @@ profile is still refused by preflight.
 **Accept:** Every promised escape fixture executes and has its marker blocked.
 
 ### U27 — Complete native target and platform validation
-**Status:** `pending`. **Depends:** U11/U25. **Cases:** ABI07, BLD05, PKG04.
+**Status:** `implemented with gaps` (items 2–3 landed 2026-12-06; item 1's two-host execution is unmeasured on this single host). **Depends:** U11/U25. **Cases:** ABI07, BLD05, PKG04.
 **Files:** platform target validation module, CI runner matrix, ABI vectors.
 **Reference (`../rust` §3.3):** `rustc_codegen_cranelift/src/abi/{pass_mode.rs,mod.rs}`
 and `rustc_abi/src/callconv.rs` for `x86_64` vs `aarch64` ABI divergence rules
@@ -2401,6 +2401,33 @@ and `rustc_abi/src/callconv.rs` for `x86_64` vs `aarch64` ABI divergence rules
 2. Validate ELF/architecture/pointer-width/endianness/target-triple metadata
    separately for build target vs worker execution target.
 3. Refuse unsupported OS/arch or cross-target binaries before `dlopen`.
+
+**Landed (2026-12-06, items 2 and 3):** `cargo::validate_host_shared_library`
+now reads the artifact's four platform facts from its ELF header and checks each
+one against the host instead of trusting the extension and the machine word
+alone:
+
+- `EI_CLASS` (pointer width) — previously unchecked, and a same-machine ELF can
+  be the other width (AArch64 ILP32 carries `e_machine` 183 just as LP64 does);
+- `EI_DATA` (byte order) — refused when it is not the host's;
+- `e_machine` — the existing foreign-architecture refusal;
+- `EI_OSABI` — previously unchecked, and two images can share a machine while
+  being linked for different userspace ABIs (`x86_64` FreeBSD and `x86_64`
+  Linux both say 62). Only System V (0) and GNU/Linux (3) are admitted on Linux.
+
+The validator returns the parsed `ElfPlatform` (`pointer_bits`, `little_endian`,
+`machine`, `osabi`, plus `describe()`), and `main` prints it as evidence —
+`umbrella: artifact <path> is ELF64 little-endian AArch64, ABI System V
+(e_machine 183) — matches this host` — so the run names *what* was checked
+rather than asserting a check happened. Measured: `--lib -- cargo::` **24
+passed**, five of them new — 32-bit on a 64-bit host, an ELF for FreeBSD, a
+big-endian ELF, an unknown `EI_CLASS`, and the host-shaped acceptance control
+that a validator refusing everything would otherwise satisfy. `--lib` full
+**223 passed**; `cargo check --all-targets` exit 0. **Gap:** item 1 needs a
+Linux `x86_64` host to execute the lanes natively — not measurable here, so no
+cross-platform parity is claimed; macOS/Windows validation is still magic-only,
+and the build-target-vs-worker-target comparison is limited to the worker
+running on this host.
 
 **Accept:** Both Linux `aarch64` and `x86_64` pass all required lanes; any
 unmeasured target is excluded from release claims.
@@ -2539,6 +2566,10 @@ host's provider/capability boundary; ordinary projects never require it.
 4. **Focused `U27` (`x86_64` + `aarch64` parity) → `U28` (PR CI & coverage
    inventory) → `U29` (runbooks) → `U30` (budgets & R4 release gate)** over the
    reduced surface (`trusted-native` + LFI Rust+`cap-std` cell linking).
+   `U27`'s artifact-side validation landed 2026-12-06 (pointer width and
+   `EI_OSABI` joins machine and byte order, and the validated platform is
+   printed as evidence); the two-host execution matrix itself is still
+   unmeasured, since this tree is validated on one host at a time.
    `U31`, `U32`, and general umbrella compiler expansion are **descoped**.
 
 ### 7.2 Debugging order and stop rules

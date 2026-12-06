@@ -189,8 +189,9 @@ NIGHTLY = {
         # tests, the cache-key hardening test and U26's four `compile`-block
         # schema/posture tests. The pin is the measured total, not a sum of
         # remembered increments: 218 on 2026-12-06 with
-        # `--no-default-features --lib`.
-        "passed": 218,
+        # `--no-default-features --lib`; 223 after U27's five ELF-platform
+        # checks joined `cargo::tests` (2026-12-06).
+        "passed": 223,
         "asan_options": "detect_leaks=1:verbosity=1",
     },
     "ASAN_UMBRELLA_WORKER_IPC": {
