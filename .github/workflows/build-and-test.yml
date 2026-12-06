@@ -340,6 +340,19 @@ jobs:
       - name: checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # actions/checkout@v4
 
+      # `umbrella` resolves every path dependency in its manifests whether the
+      # feature is on or not — the same rule the `verify-invariants` job below
+      # documents — so the bridge's `../../../unfer/unfer_ffi` and
+      # `dynamic-arctic` must exist before *any* cargo command runs, `cargo
+      # fetch` included. Without them the step died at `cargo fetch` with "no
+      # matching package named `unfer_ffi` found", which is what made this job
+      # red on its first run.
+      - name: Checkout unfer as sibling (path dep)
+        run: git clone --depth 1 --branch main https://github.com/leonardopedro/unfer.git ../unfer
+
+      - name: Checkout dynamic-arctic as sibling (unfer_consensus dep)
+        run: git clone --depth 1 --branch main https://github.com/leonardopedro/dynamic-arctic.git ../dynamic-arctic
+
       - name: Install Rust toolchain
         uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659  # actions-rust-lang/setup-rust-toolchain@v1
         with:
@@ -359,10 +372,13 @@ jobs:
         env:
           UMBRELLA_REQUIRE_CROSS_TARGET: "1"
         run: |
-          # The test runs `--locked --offline`; a cold runner has no registry.
-          # Fetch with the same feature set, so the graph never reaches for the
-          # bridge (and the sibling unfer) this job does not check out.
-          cargo fetch --locked --no-default-features --manifest-path umbrella/Cargo.toml
+          # The test runs `--locked --offline`; a cold runner has no registry,
+          # so the graph is fetched first. `cargo fetch` takes no feature flags
+          # — `--no-default-features` is a usage error and exits 1, which is
+          # exactly how this step went red — and the fetch covers every entry
+          # in the lockfile even though only the default-feature-free graph is
+          # built below.
+          cargo fetch --locked --manifest-path umbrella/Cargo.toml
           cargo test --locked --offline --no-default-features \
             --manifest-path umbrella/Cargo.toml --test cross_target -- --nocapture
 
