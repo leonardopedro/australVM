@@ -29,6 +29,11 @@
 -- Keep this file's declarations in the same order as the `.mm0`: mm0-c matches
 -- them in order, and a swap surfaces as an unrelated unify failure elsewhere.
 
+-- theory: self-declared vocabulary — the sorts and terms below are this
+-- artifact's whole theory; it imports no rule from `cic.mm0` or `isa.mm0`, so
+-- there is no `used=` coverage list to state. What each row's clause rests on is
+-- the axioms below, each named as a residual premise.
+
 provable sort Prop;
 delimiter $ ( ) $;
 
