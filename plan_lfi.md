@@ -86,7 +86,7 @@ device), and reconciled with
     that writes the `UI_TAG_DESCRIBE` / `UI_TAG_PATCH` frames into the page
     `ModuleHost::hand_ring_page` hands out, so the demo shows a module pushing
     its own tree instead of the test pushing the same bytes from the host side.
-  - **L12 (stages A–B executed 2026-12-05; C.1 built 2026-12-06, C.2–C.3 not built, no device measured):** GPU access from a
+  - **L12 (stages A–B executed 2026-12-05; C.1–C.3 built 2026-12-06; C.3's latency, throughput and worker footprint measured 2026-12-06 on one adapter, Adreno X1-85):** GPU access from a
     sandboxed module — a validated batch (WGSL artifact digest + buffer words +
     dispatch shape) over L9's `Message`, admitted by `safestos/gpu`'s existing
     `validate_wgsl`/`wrapper::audit` and measured against a host
@@ -134,9 +134,10 @@ device), and reconciled with
     process, refusing a frame naming an artifact this host did not validate with
     `LFI-7151`; measured 2026-12-06 the demo's trace replayed as
     `{"frames":1,"elements":8,"served":1,"executor":"reference"}`.
-    **C.3's executor is built, its numbers are not:** `gpu_replayer --device`
-    dispatches through `run::run` in the worker, but this host enumerates no
-    adapter, so no device number exists yet.
+    **C.3's numbers, measured 2026-12-06 on an Adreno X1-85:** `gpu_replayer
+    --device` dispatches through `run::run` in the worker, and
+    `scripts/gpu-benchmark`'s `replay` phase now records the trace and replays
+    it through both executors; §L12 C.3 (1) and (5) below carry the numbers.
   - **L10–L11:** Android UI / scaling measurements on device.
 **Repositories in scope:** `australVM` (this tree), `../unfer` (probability
 kernel + grants), `../termux-app` (Android host shell).
@@ -1264,39 +1265,62 @@ refuses — and neither plan claims the other's evidence.
     and the replay answered `{"frames":1,"elements":8,"served":1,
     "executor":"reference","status":"ok"}`. `tests/trace.rs` covers the round
     trip, the `LFI-7151` refusal and that a frame carries the admitted words
-    rather than the module's bytes. Still a gap: a trace replayed *on a device*
-    (this host has no adapter) and the trace acting as C.3's benchmark input.
+    rather than the module's bytes. **Measured 2026-12-06 on a device:** a
+    trace recorded from `avm-gpu run --trace` (the same body a worker takes)
+    replayed with `avm-gpu replay --device` and answered
+    `{"frames":1,"elements":4096,"executor":"device","frame_ms":[187.71],
+    "status":"ok"}` through a worker whose ready line names adapter `Adreno
+    X1-85`; the 4,096 words it returned were the `avm-gpu reference`
+    evaluation of the same inputs, unchanged. The trace is also C.3's
+    benchmark input (§L12 C.3 (1)).
 
   - **C.3 Device numbers, each a stated gap.** The executor behind the frame is
     selectable at worker startup: `gpu_replayer --device` (a build with the
     `device` feature) dispatches through `run::run` in the worker process
     instead of the reference evaluator, `--adapter-name`/`--adapter-index`
     choose the adapter and `--require-hardware` refuses a software one, and
-    `modhost … --gpu-replayer … --gpu-device` is the deployment. What is built
-    is the path, not a measurement: this development host enumerates no
-    adapter (`avm-gpu probe --list` → `{"adapters":[]}`), so every number
-    below remains a gap, and `tests/replayer.rs`'s device test says so in a
-    `[gap]` line when it finds no adapter rather than reporting a hardware run.
-    (1) *Latency and throughput at
-    budget scale* — the default budget (64 workgroups / 4,096 samples / 256
-    KiB) and a raised one, measured with `scripts/gpu-benchmark` extended by a
-    `replay` phase beside its existing `submit`/`readback` phases (the phase
-    table it prints is `examples/gpu/pointwise/README.md`'s; G12's baseline
-    there is a record, not a threshold), reported as p50/p99 over `--repeats`.
-    No speedup target is asserted, matching G12. (2) *UI liveness under a
-    maximal batch* — the L10 host loop's present intervals while a
-    `max_workgroups` batch is in flight, against the deployment's frame
-    budget; a missed present is a finding, not a rounding error. (3) *Device
-    reset* — a watchdog `VK_ERROR_DEVICE_LOST` (or a dispatch over a raised
-    budget large enough to trip one) must leave the host alive, mark the
-    device lost and refuse later submissions with -9 until `teardown`; this is
-    the credit for "a hung dispatch does not take the UI down", and only a
-    vendor driver can produce the reset. (4) *Preemption* — a long and a short
-    batch's completion order and spacing, read from the host clock around
-    C.1's result frames, never from a device query. (5) *Memory and idle CPU* —
-    RSS and VRAM peak at the budget, and idle CPU with nothing in flight,
-    recorded beside `device::probe`'s adapter evidence (G09's
-    `avm-gpu probe`), which says what the numbers describe.
+    `modhost … --gpu-replayer … --gpu-device` is the deployment.
+    **Measured 2026-12-06 on an Adreno X1-85** (Vulkan, integrated-gpu, vendor
+    20803, on an aarch64 X1E80100 host). The shell this repo builds in carries
+    no Vulkan loader, so the binary resolves one from the host's
+    `/usr/lib/aarch64-linux-gnu` via `LD_LIBRARY_PATH`; without that,
+    `avm-gpu probe --list` answers `{"adapters":[]}` on this same host, which
+    is where the earlier "no adapter" reading came from. `tests/replayer.rs`'s
+    device test still answers a `[gap]` line when it finds no adapter rather
+    than reporting a hardware run.
+    (1) *Latency and throughput at budget scale* — measured with
+    `scripts/gpu-benchmark`'s `replay` phase beside its `submit`/`readback`
+    phases, at N = 4,096 (the default budget exactly: 64 workgroups, 4,096
+    samples, 49,152 of 262,144 bytes), 20 replay samples over a one-frame
+    trace, on `Pointwise:add`:
+    - direct `avm-gpu run`: prepare 26.58 ms, upload 13.33 ms, submit 0.70 ms,
+      readback 0.95 ms — 1.65 ms of execution, 2,486,990 el/s; process wall
+      114.70 ms, 35,711 el/s end to end;
+    - replay, reference executor: p50 4.33 ms, p99 4.93 ms — 940,619 el/s;
+    - replay, device executor: p50 133.38 ms, p99 137.70 ms — 30,695 el/s.
+
+    The device frame costs ~81x the direct submission because the worker's
+    executor calls `run::run` per frame (`safestos/gpu/src/replayer.rs`), so
+    every replayed frame pays the adapter request, device and pipeline
+    creation, upload and readback: a replayed frame costs about one `avm-gpu
+    run` process (114.70 ms) plus the pipe. The 4,096 words it returned were
+    the `avm-gpu reference` evaluation of the same inputs, unchanged. No
+    speedup target is asserted, matching G12. A *raised* budget was not
+    measured: the caps live in `batch::BatchBudget` on the admitting side, and
+    this phase submits one batch per frame, so N = 4,096 is the largest frame
+    the default budget admits.
+    (2) *UI liveness under a maximal batch* — still a gap: the L10 host loop
+    has no present loop wired to the GPU tier, so there are no present
+    intervals to read. (3) *Device reset* — still a gap: the contract (device
+    lost, host alive, later submissions refused with -9 until `teardown`) is
+    tested by `SIGKILL` in `tests/replayer.rs`, but nothing here can trip a
+    vendor `VK_ERROR_DEVICE_LOST`. (4) *Preemption* — still a gap: the host
+    submits one frame at a time per worker, so there is no long/short pair
+    in flight to order. (5) *Memory and idle CPU* — measured by the same
+    phase, sampled from `/proc`: `replay_worker_peak_rss_kb=52372` and
+    `replay_worker_idle_cpu_pct=0.00` with nothing in flight. VRAM peak is a
+    stated gap: neither Mesa's Vulkan driver nor wgpu reports it. The adapter
+    the numbers describe is `device::probe`'s evidence (G09's `avm-gpu probe`).
 
   - **C.4 What a CPU host decides before any device run.** The split itself
     (host and `gpu_replayer` over the pipe), the trace round trip and

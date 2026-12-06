@@ -10,7 +10,7 @@ use std::path::Path;
 
 fn usage() -> i32 {
     eprintln!(
-        "usage:\n  avm-gpu validate BUNDLE\n  avm-gpu reference BUNDLE --inputs FILE\n  avm-gpu reflect-wgsl BUNDLE [--out DIR]\n  avm-gpu check-reflect BUNDLE --artifact FILE\n  avm-gpu validate-reduce REDUCTION\n  avm-gpu reference-reduce REDUCTION --inputs FILE\n  avm-gpu probe [--require-hardware] [--list] [--adapter NAME | --adapter-index N]\n  avm-gpu run BUNDLE --inputs FILE [--require-hardware] [--adapter NAME | --adapter-index N]\n  avm-gpu run-reduce REDUCTION --inputs FILE [--require-hardware] [--adapter NAME | --adapter-index N]\n  avm-gpu compare-reduce REDUCTION --map BUNDLE --inputs FILE [--iterations N] [--require-hardware] [--adapter NAME | --adapter-index N]\n  avm-gpu replay BUNDLE --trace FILE [--replayer PATH] [--device]"
+        "usage:\n  avm-gpu validate BUNDLE\n  avm-gpu reference BUNDLE --inputs FILE\n  avm-gpu reflect-wgsl BUNDLE [--out DIR]\n  avm-gpu check-reflect BUNDLE --artifact FILE\n  avm-gpu validate-reduce REDUCTION\n  avm-gpu reference-reduce REDUCTION --inputs FILE\n  avm-gpu probe [--require-hardware] [--list] [--adapter NAME | --adapter-index N]\n  avm-gpu run BUNDLE --inputs FILE [--trace FILE] [--require-hardware] [--adapter NAME | --adapter-index N]\n  avm-gpu run-reduce REDUCTION --inputs FILE [--require-hardware] [--adapter NAME | --adapter-index N]\n  avm-gpu compare-reduce REDUCTION --map BUNDLE --inputs FILE [--iterations N] [--require-hardware] [--adapter NAME | --adapter-index N]\n  avm-gpu replay BUNDLE --trace FILE [--replayer PATH] [--device]"
     );
     2
 }
@@ -339,10 +339,36 @@ fn probe_command(
     }
 }
 
+/// L12 C.3: record the frame a direct run admitted, in the replayer's own
+/// grammar, so a trace replay measures the batch the run just submitted.
+#[cfg(feature = "device")]
+fn record_frame(
+    path: &str,
+    loaded: &avm_gpu::LoadedBundle,
+    inputs: &[Vec<u32>],
+    result: &avm_gpu::run::DeviceOutput,
+) -> Result<(), String> {
+    let frame = avm_gpu::batch::GpuBatch {
+        schema: avm_gpu::schema::SCHEMA.to_string(),
+        ir_sha256: loaded.bundle.ir_sha256.clone(),
+        inputs: inputs
+            .iter()
+            .map(|words| words.iter().flat_map(|w| w.to_le_bytes()).collect())
+            .collect(),
+        workgroups: result.preflight.groups,
+    };
+    let body = frame.encode()?;
+    let mut writer = avm_gpu::trace::TraceWriter::create(std::path::Path::new(path))?;
+    writer.append_body(&body)?;
+    writer.finish()?;
+    Ok(())
+}
+
 #[cfg(feature = "device")]
 fn run_command(
     dir: &str,
     inputs_path: &str,
+    trace: Option<&str>,
     require_hardware: bool,
     name: Option<String>,
     index: Option<usize>,
@@ -366,6 +392,14 @@ fn run_command(
     };
     match run(&loaded, &inputs, require_hardware, &selection) {
         Ok(result) => {
+            // L12 C.3: record the frame this run admitted — the same body a
+            // worker receives — so the trace is the host's decision and can be
+            // replayed beside the direct submission.
+            if let Some(path) = trace {
+                if let Err(e) = record_frame(path, &loaded, &inputs, &result) {
+                    return fail(&e);
+                }
+            }
             let device = avm_gpu::device::to_json(&result.adapter);
             let values = match output_values(&loaded, &result.output) {
                 Ok(v) => v,
@@ -413,6 +447,7 @@ fn run_command(
 fn run_command(
     _dir: &str,
     _inputs_path: &str,
+    _trace: Option<&str>,
     require_hardware: bool,
     _name: Option<String>,
     _index: Option<usize>,
@@ -681,7 +716,7 @@ fn parse_device_flags(args: &[String]) -> Result<DeviceFlags, String> {
         match args[i].as_str() {
             "--require-hardware" => require = true,
             "--list" => list = true,
-            "--inputs" | "--map" | "--iterations" => {
+            "--inputs" | "--map" | "--iterations" | "--trace" => {
                 if args.get(i + 1).is_none() {
                     return Err(format!("{} needs a value", args[i]));
                 }
@@ -855,6 +890,9 @@ fn replay_command(dir: &str, trace: &str, replayer: Option<&str>, device: bool) 
     };
     let mut frames = 0u64;
     let mut elements = 0usize;
+    // L12 C.3: one wall-clock sample per submitted frame, the latency a trace
+    // replay actually pays (host encode -> worker execute -> result frame).
+    let mut frame_ms: Vec<f64> = Vec::new();
     loop {
         let batch = match reader.next_frame() {
             Ok(Some(batch)) => batch,
@@ -881,8 +919,10 @@ fn replay_command(dir: &str, trace: &str, replayer: Option<&str>, device: bool) 
                 return fail(&e);
             }
         };
+        let started = std::time::Instant::now();
         match worker.submit(&body) {
             Ok(out) => {
+                frame_ms.push(started.elapsed().as_secs_f64() * 1000.0);
                 frames += 1;
                 elements += out.len();
             }
@@ -911,6 +951,7 @@ fn replay_command(dir: &str, trace: &str, replayer: Option<&str>, device: bool) 
         "elements": elements,
         "served": served,
         "executor": if device { "device" } else { "reference" },
+        "frame_ms": frame_ms,
         "ir_sha256": digest,
     }));
     0
@@ -1058,6 +1099,7 @@ fn main() {
             let mut positional = Vec::new();
             let mut i = 1;
             let mut inputs = None;
+            let mut trace = None;
             while i < args.len() {
                 match args[i].as_str() {
                     "--inputs" | "--adapter" | "--adapter-index" => {
@@ -1067,15 +1109,25 @@ fn main() {
                         i += 2;
                         continue;
                     }
+                    "--trace" => {
+                        trace = args.get(i + 1).cloned();
+                        i += 2;
+                        continue;
+                    }
                     flag if flag.starts_with("--") => {}
                     other => positional.push(other.to_string()),
                 }
                 i += 1;
             }
             match (positional.as_slice(), inputs) {
-                ([dir], Some(inputs)) if subcommand == "run" => {
-                    run_command(dir, &inputs, require, adapter_name, adapter_index)
-                }
+                ([dir], Some(inputs)) if subcommand == "run" => run_command(
+                    dir,
+                    &inputs,
+                    trace.as_deref(),
+                    require,
+                    adapter_name,
+                    adapter_index,
+                ),
                 ([dir], Some(inputs)) => {
                     run_reduce_command(dir, &inputs, require, adapter_name, adapter_index)
                 }

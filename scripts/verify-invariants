@@ -4418,6 +4418,22 @@ check "LFI: a GPU trace records the admitted decision and replays through the wo
         && grep -q 'fn a_trace_replays_through_the_worker_and_the_words_come_back' '$repo_root/safestos/gpu/tests/trace.rs' \
         && grep -q 'fn a_trace_frame_naming_another_artifact_is_refused_before_it_is_sent' '$repo_root/safestos/gpu/tests/trace.rs'"
 
+# L12 (stage C.3): the replayed path is measured, not only built. The benchmark
+# records the frame a direct run admitted (`avm-gpu run --trace`) and replays
+# that frame through both executors, reporting per-frame latency as p50/p99 and
+# the worker's footprint; the numbers the plan quotes come from this phase.
+check "LFI: the GPU benchmark measures the replayed frame beside the direct run (L12)" \
+    bash -c "bench='$repo_root/scripts/gpu-benchmark'; \
+        cli='$repo_root/safestos/gpu/src/bin/avm-gpu.rs'; \
+        grep -q 'def replay_phase' \"\$bench\" \
+        && grep -q -- '--trace' \"\$bench\" \
+        && grep -q 'payload\[\"frame_ms\"\]' \"\$bench\" \
+        && grep -q 'replay_{name}_p50_ms' \"\$bench\" \
+        && grep -q 'replay_{name}_p99_ms' \"\$bench\" \
+        && grep -q 'replay_worker_idle_cpu_pct' \"\$bench\" \
+        && grep -q 'fn record_frame' \"\$cli\" \
+        && grep -q '\"frame_ms\": frame_ms' \"\$cli\""
+
 # --- Liquid Cycle B: the production wiring for the extracted pass ---
 #
 # LiquidSubsetTest registers the pass itself, because Vm_plugin.boot does not run

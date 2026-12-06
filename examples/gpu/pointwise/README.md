@@ -145,6 +145,26 @@ phases. Measured with `scripts/gpu-benchmark`.
 | execution elements/s | 20,496 | 1,641,691 |
 | end-to-end elements/s (process wall) | 5,214 | 6,281 |
 
+## Replayed path (L12 C.3, 2026-12-06)
+
+Same bundle and inputs, N=4,096 (the default `BatchBudget` exactly: 64
+workgroups, 4,096 samples, 49,152 of 262,144 bytes), one recorded trace frame
+replayed through `gpu_replayer` 20 times per executor on an Adreno X1-85
+(Vulkan, integrated-gpu). These are `scripts/gpu-benchmark`'s `replay` phase.
+
+| Phase | Reference executor | Device executor |
+|---|---:|---:|
+| p50 per frame | 4.33 ms | 133.38 ms |
+| p99 per frame | 4.93 ms | 137.70 ms |
+| elements/s (p50) | 940,619 | 30,695 |
+
+For comparison, the direct `avm-gpu run` on the same adapter measured submit
+0.70 ms + readback 0.95 ms after 26.58 ms prepare and 13.33 ms upload. A
+replayed frame costs about one whole `run` invocation because the worker's
+device executor calls `run::run` per frame, so it re-creates the device and
+pipeline each time. The worker's peak RSS with nothing in flight was 52,372 kB
+and its idle CPU 0.00%; VRAM peak is not reported by this stack.
+
 There is **no required speedup threshold** for v1 and no comparison against
 unrelated physics workloads. The numbers record a baseline; the process wall
 also contains fixed startup cost that the phase fields do not attribute, and

@@ -13,6 +13,15 @@ separately:
   readback       map/poll/copy wall time
   process        total wall time of the `avm-gpu run` invocation
 
+The L12 C.3 `replay` phase goes beside those: the run records the batch it
+admitted as a trace frame (`avm-gpu run --trace`, the same body a worker
+receives), then `avm-gpu replay` replays that trace through a `gpu_replayer`
+process, once with the reference executor and once on the device. Each frame's
+round trip (host encode -> worker execute -> result frame) is one latency
+sample; the phase reports the trace frame count, the sample count and p50/p99
+over those samples, plus elements/s from the median. A replay that cannot run
+is a `[gap]` line, never a device number.
+
 `execution` throughput uses elements / (submit + readback); `end_to_end`
 throughput uses elements / process wall time so process startup is not hidden.
 No speedup target is asserted: this records a baseline, not a regression gate.
@@ -20,11 +29,14 @@ No speedup target is asserted: this records a baseline, not a regression gate.
 Usage:
   scripts/gpu-benchmark [--entry Pointwise:add] [--size 1024] [--repeats 5]
                         [--compiler PATH] [--checker PATH]
+                        [--skip-replay]
 """
 
 import argparse
 import json
+import math
 import os
+import select
 import statistics
 import subprocess
 import sys
@@ -68,6 +80,138 @@ def medians(rows: list[dict]) -> dict:
     return {key: statistics.median(row[key] for row in rows) for key in rows[0]}
 
 
+def percentile(values: list[float], q: float) -> float:
+    """Nearest-rank percentile, so p99 of 5 samples is the max, not an mean."""
+    ordered = sorted(values)
+    rank = max(1, math.ceil(q / 100.0 * len(ordered)))
+    return ordered[rank - 1]
+
+
+def proc_tick(pid: int) -> tuple[int, int] | None:
+    """utime+stime in clock ticks, or None once the process is gone."""
+    try:
+        fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+    except (OSError, IndexError):
+        return None
+    return int(fields[11]), int(fields[12])
+
+
+def worker_footprint(exe: Path, bundle: Path, device: bool, seconds: float = 2.0) -> dict:
+    """L12 C.3 (5): the worker's peak RSS and its idle CPU with nothing in flight.
+
+    The worker is started the way a deployment starts it, given no frame, and
+    sampled from `/proc` — a host clock reading, not a device query. VRAM is a
+    stated gap: neither Mesa's Vulkan driver nor wgpu reports it.
+    """
+    command = [str(exe), "--bundle", str(bundle / "kernel.json"),
+               "--wgsl", str(bundle / "kernel.wgsl")]
+    if device:
+        command.append("--device")
+    proc = subprocess.Popen(command, stdout=subprocess.DEVNULL, stdin=subprocess.PIPE,
+                            stderr=subprocess.PIPE, text=True)
+    try:
+        # The ready line is the worker's own report on stderr; wait for it with
+        # a bound so a worker that never starts reads as a gap, not a hang.
+        ready = ""
+        if proc.stderr and select.select([proc.stderr], [], [], 30.0)[0]:
+            ready = proc.stderr.readline().strip()
+        if not ready.startswith("gpu_replayer: ready"):
+            return {"error": f"worker did not report ready: {ready[:200]}"}
+        ticks = proc_tick(proc.pid)
+        started = time.perf_counter()
+        time.sleep(seconds)
+        wall = time.perf_counter() - started
+        after = proc_tick(proc.pid)
+        rss_kb = None
+        try:
+            status = Path(f"/proc/{proc.pid}/status").read_text()
+            for line in status.splitlines():
+                if line.startswith("VmHWM:"):
+                    rss_kb = int(line.split()[1])
+        except OSError:
+            pass
+        if ticks is None or after is None:
+            return {"error": "the worker exited while it was being sampled"}
+        used = (after[0] - ticks[0]) + (after[1] - ticks[1])
+        return {
+            "device": device,
+            "rss_kb": rss_kb,
+            "idle_cpu_pct": (used / os.sysconf("SC_CLK_TCK")) / wall * 100.0,
+        }
+    finally:
+        if proc.stdin:
+            proc.stdin.close()
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+
+
+def replay_phase(checker: Path, bundle: Path, inputs: Path, adapter_flags: list[str],
+                 repeats: int, env: dict, tmp: Path) -> dict:
+    """L12 C.3: measure the replayed path beside the direct submission.
+
+    One `avm-gpu run --trace` records the frame this host admitted; every
+    `avm-gpu replay` after that is a worker process executing that frame. Two
+    executors are replayed: the reference evaluator (`--device` absent) and the
+    device, so the trace is the same batch in both.
+    """
+    trace = tmp / "trace.frames"
+    proc, _ = run_timed(
+        [
+            str(checker),
+            "run",
+            str(bundle),
+            "--inputs",
+            str(inputs),
+            "--trace",
+            str(trace),
+            "--require-hardware",
+            *adapter_flags,
+        ],
+        env,
+    )
+    if proc.returncode == 77:
+        return {"gap": "no physical adapter to record a trace from"}
+    if proc.returncode != 0:
+        return {"error": f"record: {(proc.stdout + proc.stderr).strip()[:500]}"}
+
+    phases = {}
+    for name, extra in (("reference", []), ("device", ["--device"])):
+        samples: list[float] = []
+        frames = 0
+        produced = 0
+        failure = None
+        for _ in range(repeats):
+            rproc, _ = run_timed(
+                [str(checker), "replay", str(bundle), "--trace", str(trace), *extra],
+                env,
+            )
+            if rproc.returncode != 0:
+                failure = (rproc.stdout + rproc.stderr).strip()[:500]
+                break
+            payload = json.loads(rproc.stdout)
+            frames = payload["frames"]
+            produced = payload["elements"]
+            samples.extend(payload["frame_ms"])
+        if failure is not None:
+            phases[name] = {"error": failure}
+        elif not samples:
+            phases[name] = {"error": "the replay reported no frame sample"}
+        else:
+            phases[name] = {
+                "frames": frames,
+                "elements": produced,
+                "samples": len(samples),
+                "p50": percentile(samples, 50),
+                "p99": percentile(samples, 99),
+                "median": statistics.median(samples),
+            }
+    return {"phases": phases, "worker": worker_footprint(checker.parent / "gpu_replayer",
+                                                       bundle, device=True)}
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--entry", default="Pointwise:add")
@@ -77,6 +221,7 @@ def main() -> int:
     ap.add_argument("--checker", default=str(DEFAULT_CHECKER))
     ap.add_argument("--adapter", default=None)
     ap.add_argument("--adapter-index", type=int, default=None)
+    ap.add_argument("--skip-replay", action="store_true")
     args = ap.parse_args()
     if args.size < 0 or args.repeats < 1:
         print("[fail] --size must be >= 0 and --repeats >= 1")
@@ -171,6 +316,12 @@ def main() -> int:
         device = last_payload["device"]
         elements = last_payload["elements"]
 
+        replay = {"skipped": "--skip-replay"}
+        if not args.skip_replay:
+            replay = replay_phase(
+                checker, bundle, inputs, adapter_flags, args.repeats, env, tmp
+            )
+
     med = medians(rows)
     execution_ms = med["submit"] + med["readback"]
     n = elements
@@ -192,6 +343,35 @@ def main() -> int:
         print(f"execution_elements_per_s={n / (execution_ms / 1000.0):.0f}")
     if med["process"] > 0:
         print(f"end_to_end_elements_per_s={n / (med['process'] / 1000.0):.0f}")
+    if "skipped" in replay:
+        print(f"[info] replay phase skipped ({replay['skipped']})")
+    elif "gap" in replay:
+        print(f"[gap] replay: {replay['gap']}")
+    elif "error" in replay:
+        print(f"[fail] {replay['error']}")
+        return 1
+    else:
+        for name, phase in replay["phases"].items():
+            if "error" in phase:
+                print(f"[gap] replay ({name}): {phase['error']}")
+                continue
+            print(
+                f"replay_{name}_trace_frames={phase['frames']} "
+                f"samples={phase['samples']}"
+            )
+            print(f"replay_{name}_p50_ms={phase['p50']:.2f}")
+            print(f"replay_{name}_p99_ms={phase['p99']:.2f}")
+            if phase["median"] > 0:
+                rate = phase["elements"] / (phase["median"] / 1000.0)
+                print(f"replay_{name}_elements_per_s={rate:.0f}")
+        worker = replay.get("worker", {})
+        if "error" in worker:
+            print(f"[gap] replay worker footprint: {worker['error']}")
+        elif worker:
+            if worker.get("rss_kb") is not None:
+                print(f"replay_worker_peak_rss_kb={worker['rss_kb']}")
+            print(f"replay_worker_idle_cpu_pct={worker['idle_cpu_pct']:.2f}")
+            print("[info] VRAM peak is not reported by this stack (stated gap)")
     print(
         "[pass] GPU benchmark recorded (baseline only; no speedup threshold, "
         "no CPU recomputation presented as GPU output)"
