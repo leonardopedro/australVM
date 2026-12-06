@@ -446,12 +446,31 @@ let declared_lane ?(profile : string option = None) () : string =
     the default, which is a temporary directory *per process*: the suite runs
     several compilers at once, and a shared `<module>.cnf` would have one
     process reading the file another is truncating. *)
+(* The default directory is scratch this process owns: the pair is checked here,
+   before the verdict is returned, and what outlives the process is the hash and
+   the verdict, not the files. Leaving it behind cost `/tmp` ~91 MB per compiler
+   process (measured 2026-12-06: 1228 `austral-hw-certs-*` directories, 48 GB),
+   which is what a full `make test` was filling the disk with. So the process
+   removes its own directory on exit. `AUSTRAL_HW_CERT_DIR` is the caller's
+   directory, kept for inspection, and is left exactly as it is. *)
+let remove_certificate_dir dir : unit =
+  (try
+     Sys.readdir dir
+     |> Array.iter (fun name ->
+            try Sys.remove (Filename.concat dir name) with _ -> ());
+     Unix.rmdir dir
+   with _ -> ())
+
 let certificate_dir () : string =
   match Sys.getenv_opt "AUSTRAL_HW_CERT_DIR" with
   | Some dir when String.trim dir <> "" -> dir
   | _ ->
-      Filename.concat (Filename.get_temp_dir_name ())
-        (Printf.sprintf "austral-hw-certs-%d" (Unix.getpid ()))
+      let dir =
+        Filename.concat (Filename.get_temp_dir_name ())
+          (Printf.sprintf "austral-hw-certs-%d" (Unix.getpid ()))
+      in
+      at_exit (fun () -> remove_certificate_dir dir);
+      dir
 
 (** Re-check the pair this process just wrote. An admitted build whose proof
     does not re-check is refused: the certificate is the admission, so a

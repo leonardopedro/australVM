@@ -11,6 +11,19 @@ FAILED=0
 PASSED=0
 GAPS=0
 
+# Every `mktemp -d` below is scratch this run owns, and none of it outlives the
+# gate: keep it under one root and remove that root on exit. Without this the
+# directories leaked into /tmp on every run, and `make test` runs the gate once
+# on its own plus ~17 times through the drift controls, so a full suite could
+# leave tens of gigabytes behind (measured 2026-12-06: /tmp at 165 GB, then
+# `cp: No space left on device` inside a later case). A caller's TMPDIR is
+# still honoured — the root is created inside it — so the w3 controls keep
+# their per-case isolation.
+GATE_TMP="$(mktemp -d "${TMPDIR:-/tmp}/verify-invariants.XXXXXX")"
+trap 'rm -rf "$GATE_TMP"' EXIT
+TMPDIR="$GATE_TMP"
+export TMPDIR
+
 check() {
     local name="$1"
     shift
