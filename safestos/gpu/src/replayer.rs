@@ -34,15 +34,21 @@
 //! waits for it and releases the device, the same division
 //! `coordinator::teardown` makes for an in-process worker.
 //!
-//! The executor inside the worker is the bounded reference evaluator
-//! ([`crate::reference::Evaluator`]) on a CPU host; wiring a `wgpu` dispatch
-//! there is stage C.3's remaining work and is not built.
+//! The executor inside the worker is chosen when it starts ([`Executor`]): the
+//! bounded reference evaluator ([`crate::reference::Evaluator`]) on a CPU host,
+//! or a `wgpu` dispatch through [`crate::run::run`] when the crate is built with
+//! `device` and the worker was given `--device`. Which one ran is the worker's
+//! own evidence, not a guess: the device path records the adapter it executed
+//! on, and a lost device ends the worker after it reports `DEVICE_LOST`, so the
+//! same device cannot be handed a second batch as if nothing happened.
 
 use std::io::{Read, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
+use crate::schema::KernelBundle;
+
 use crate::batch::{
-    Artifacts, GpuBatch, BUNDLE_REFUSED, INVALID_ARGUMENT, MAX_BATCH_BYTES, MAX_BATCH_BUFFERS,
+    Artifacts, GpuBatch, BUNDLE_REFUSED, INVALID_ARGUMENT, MAX_BATCH_BUFFERS, MAX_BATCH_BYTES,
 };
 use crate::reference::{Evaluator, Limits};
 use crate::schema::WORKGROUP_SIZE;
@@ -72,9 +78,8 @@ pub const REQUEST_HEADER_BYTES: usize = 1 + 4;
 pub const RESPONSE_HEADER_BYTES: usize = 1 + 8 + 4;
 
 fn push_u32(out: &mut Vec<u8>, value: usize) -> Result<(), String> {
-    let len = u32::try_from(value).map_err(|_| {
-        format!("{LFI_GPU_REPLAY}: a declared length is longer than u32")
-    })?;
+    let len = u32::try_from(value)
+        .map_err(|_| format!("{LFI_GPU_REPLAY}: a declared length is longer than u32"))?;
     out.extend_from_slice(&len.to_le_bytes());
     Ok(())
 }
@@ -197,7 +202,10 @@ pub fn read_request<R: Read>(input: &mut R) -> Result<Option<Vec<u8>>, String> {
     Ok(Some(frame))
 }
 
-fn read_request_body<R: Read>(input: &mut R, header: &[u8; REQUEST_HEADER_BYTES]) -> Result<Vec<u8>, String> {
+fn read_request_body<R: Read>(
+    input: &mut R,
+    header: &[u8; REQUEST_HEADER_BYTES],
+) -> Result<Vec<u8>, String> {
     if header[0] != REPLAY_VERSION {
         return Err(format!(
             "{LFI_GPU_REPLAY}: frame version {} is not {REPLAY_VERSION}",
@@ -250,54 +258,242 @@ pub fn expected_workgroups(n: usize) -> u32 {
     (n as u64).div_ceil(WORKGROUP_SIZE as u64) as u32
 }
 
-/// Execute one framed body against the validated artifacts and return
-/// `(status, output bytes)`.
-///
-/// This is the worker's whole decision surface: a digest it does not hold is
-/// [`BUNDLE_REFUSED`], a body or a shape outside the grammar is
-/// [`INVALID_ARGUMENT`], and a successful evaluation is [`REPLAY_DONE`] with
-/// the output words little-endian. There is no duration, no timestamp and no
-/// device query in the answer — stage C's timing suppression is a property of
-/// the frame, not of a convention.
-pub fn execute(artifacts: &Artifacts, body: &[u8]) -> (i64, Vec<u8>) {
-    let batch = match GpuBatch::decode(body) {
-        Ok(batch) => batch,
-        Err(_) => return (INVALID_ARGUMENT, Vec::new()),
-    };
-    let bundle = match artifacts.bundle(&batch.ir_sha256) {
-        Some(bundle) => bundle,
-        None => return (BUNDLE_REFUSED, Vec::new()),
-    };
+/// The body a worker admits to executing: the artifact it names (which the
+/// worker must hold) and the input words, with the shape re-derived from those
+/// words rather than trusted from the body.
+fn admitted_words<'a>(
+    artifacts: &'a Artifacts,
+    body: &[u8],
+) -> Result<(&'a KernelBundle, Vec<Vec<u32>>), i64> {
+    let batch = GpuBatch::decode(body).map_err(|_| INVALID_ARGUMENT)?;
+    let bundle = artifacts.bundle(&batch.ir_sha256).ok_or(BUNDLE_REFUSED)?;
     if batch.inputs.len() > MAX_BATCH_BUFFERS {
-        return (INVALID_ARGUMENT, Vec::new());
+        return Err(INVALID_ARGUMENT);
     }
-    let words = match batch.words() {
-        Ok(words) => words,
-        Err(_) => return (INVALID_ARGUMENT, Vec::new()),
-    };
+    let words = batch.words().map_err(|_| INVALID_ARGUMENT)?;
     if words.len() != bundle.input_arity as usize {
-        return (INVALID_ARGUMENT, Vec::new());
+        return Err(INVALID_ARGUMENT);
     }
     let n = words.first().map(|input| input.len()).unwrap_or(0);
     if batch.workgroups != expected_workgroups(n) {
-        return (INVALID_ARGUMENT, Vec::new());
+        return Err(INVALID_ARGUMENT);
     }
-    let mut evaluator = match Evaluator::new(&bundle.kernel_ir, Limits::default()) {
-        Ok(evaluator) => evaluator,
-        Err(_) => return (INVALID_ARGUMENT, Vec::new()),
+    Ok((bundle, words))
+}
+
+/// What executes a batch inside the worker.
+#[derive(Clone, Debug, Default)]
+pub enum Executor {
+    /// The bounded reference evaluator: the CPU path, available in every build.
+    #[default]
+    Reference,
+    /// A `wgpu` dispatch through [`crate::run::run`].
+    #[cfg(feature = "device")]
+    Device(DeviceExecutor),
+}
+
+/// The device path's settings and the adapter evidence it produced.
+#[cfg(feature = "device")]
+#[derive(Clone, Debug, Default)]
+pub struct DeviceExecutor {
+    /// The adapter the operator named, or wgpu's default choice.
+    pub selection: crate::device::Selection,
+    /// Whether a non-physical adapter is refused. Off by default so a software
+    /// adapter can stand in; the evidence says which one ran.
+    pub require_hardware: bool,
+    /// What was actually selected, filled in when the worker starts.
+    pub adapter: Option<crate::device::AdapterEvidence>,
+}
+
+impl Executor {
+    /// The name an operator's report and a test can read.
+    pub fn name(&self) -> &'static str {
+        match self {
+            Executor::Reference => "reference",
+            #[cfg(feature = "device")]
+            Executor::Device(_) => "device",
+        }
+    }
+
+    fn run(
+        &mut self,
+        bundle: &KernelBundle,
+        wgsl: &str,
+        inputs: &[Vec<u32>],
+    ) -> Result<Vec<u32>, i64> {
+        match self {
+            Executor::Reference => {
+                // The reference path never reads shader text; only a device does.
+                let _ = wgsl;
+                let mut evaluator = Evaluator::new(&bundle.kernel_ir, Limits::default())
+                    .map_err(|_| INVALID_ARGUMENT)?;
+                evaluator.run(inputs).map_err(|_| INVALID_ARGUMENT)
+            }
+            #[cfg(feature = "device")]
+            Executor::Device(device) => {
+                let loaded = crate::LoadedBundle {
+                    dir: std::path::PathBuf::new(),
+                    bundle: bundle.clone(),
+                    wgsl: wgsl.to_string(),
+                };
+                match crate::run::run(&loaded, inputs, device.require_hardware, &device.selection) {
+                    Ok(output) => Ok(output.output),
+                    // No adapter, a lost device or a dispatch that never
+                    // completed: the device is gone, and the worker stops after
+                    // reporting it so the same device cannot run another batch.
+                    Err(crate::run::RunFailure::Unavailable(_)) => Err(DEVICE_LOST),
+                    Err(crate::run::RunFailure::Refused(message)) if is_device_loss(&message) => {
+                        Err(DEVICE_LOST)
+                    }
+                    Err(crate::run::RunFailure::Refused(_)) => Err(INVALID_ARGUMENT),
+                }
+            }
+        }
+    }
+}
+
+/// Whether a device-path refusal means the device is gone rather than the batch
+/// being wrong. `run` reports a lost device through its lost callback and a
+/// dispatch that never finished through the poll/callback timeouts; both retire
+/// the device, while a shader or buffer refusal does not.
+#[cfg(feature = "device")]
+fn is_device_loss(message: &str) -> bool {
+    message.starts_with("device lost")
+        || message.contains("timed out")
+        || message.contains("did not arrive")
+}
+
+/// A worker: the artifacts it validated, the shader text its device path needs,
+/// and the executor it was started with. `serve` is its loop and `execute` is
+/// one frame of it.
+pub struct Worker {
+    artifacts: Artifacts,
+    wgsl: String,
+    executor: Executor,
+}
+
+impl Worker {
+    /// A worker that evaluates in this process.
+    pub fn reference(artifacts: Artifacts, wgsl: impl Into<String>) -> Worker {
+        Worker {
+            artifacts,
+            wgsl: wgsl.into(),
+            executor: Executor::Reference,
+        }
+    }
+
+    /// A worker that dispatches on a device. The adapter is selected now, so a
+    /// worker started on a host with no adapter fails at startup rather than
+    /// answering every frame with the same refusal.
+    #[cfg(feature = "device")]
+    pub fn device(
+        artifacts: Artifacts,
+        wgsl: impl Into<String>,
+        mut executor: DeviceExecutor,
+    ) -> Result<Worker, String> {
+        let evidence = match crate::device::request(&executor.selection) {
+            Ok((_adapter, evidence)) => evidence,
+            Err(crate::device::ProbeError::NotPhysical(evidence)) => evidence,
+            Err(crate::device::ProbeError::Unavailable(message)) => {
+                return Err(format!("no GPU adapter: {message}"))
+            }
+            Err(crate::device::ProbeError::Failed(message)) => {
+                return Err(format!("adapter selection failed: {message}"))
+            }
+        };
+        if executor.require_hardware && !evidence.physical {
+            return Err(format!(
+                "adapter {} is {}, not a physical GPU",
+                evidence.name, evidence.device_type
+            ));
+        }
+        executor.adapter = Some(evidence);
+        Ok(Worker {
+            artifacts,
+            wgsl: wgsl.into(),
+            executor: Executor::Device(executor),
+        })
+    }
+
+    pub fn executor_name(&self) -> &'static str {
+        self.executor.name()
+    }
+
+    /// The adapter the device path selected, if this worker has one.
+    #[cfg(feature = "device")]
+    pub fn adapter(&self) -> Option<&crate::device::AdapterEvidence> {
+        match &self.executor {
+            Executor::Device(device) => device.adapter.as_ref(),
+            Executor::Reference => None,
+        }
+    }
+
+    /// Execute one framed body and return `(status, output bytes)`.
+    ///
+    /// A digest this worker does not hold is [`BUNDLE_REFUSED`], a body or a
+    /// shape outside the grammar is [`INVALID_ARGUMENT`], and a completed run is
+    /// [`REPLAY_DONE`] with the output words little-endian. There is no duration,
+    /// no timestamp and no device query in the answer — stage C's timing
+    /// suppression is a property of the frame, not of a convention.
+    pub fn execute(&mut self, body: &[u8]) -> (i64, Vec<u8>) {
+        let (bundle, words) = match admitted_words(&self.artifacts, body) {
+            Ok(pair) => pair,
+            Err(status) => return (status, Vec::new()),
+        };
+        match self.executor.run(bundle, &self.wgsl, &words) {
+            Ok(out) => (
+                REPLAY_DONE,
+                out.iter().flat_map(|word| word.to_le_bytes()).collect(),
+            ),
+            Err(status) => (status, Vec::new()),
+        }
+    }
+
+    /// Serve request frames until the peer closes the pipe. Returns how many
+    /// frames were answered; a framing error ends the loop with the error,
+    /// because a stream that is not framed cannot be resynchronised, and a
+    /// `DEVICE_LOST` answer ends it too, so the process retires with the device
+    /// it lost.
+    pub fn serve<In: Read, Out: Write>(
+        &mut self,
+        input: &mut In,
+        output: &mut Out,
+    ) -> Result<u64, String> {
+        let mut served = 0u64;
+        while let Some(body) = read_request(input)? {
+            let (status, out) = self.execute(&body);
+            let frame = encode_response(status, &out)?;
+            output
+                .write_all(&frame)
+                .and_then(|_| output.flush())
+                .map_err(|e| format!("{LFI_GPU_REPLAY}: response write failed: {e}"))?;
+            served += 1;
+            if status == DEVICE_LOST {
+                return Ok(served);
+            }
+        }
+        Ok(served)
+    }
+}
+
+/// Execute one framed body with the reference evaluator. This is
+/// [`Worker::execute`] for a worker with no device, kept free because the CPU
+/// path is the one every build has.
+pub fn execute(artifacts: &Artifacts, body: &[u8]) -> (i64, Vec<u8>) {
+    let (bundle, words) = match admitted_words(artifacts, body) {
+        Ok(pair) => pair,
+        Err(status) => return (status, Vec::new()),
     };
-    match evaluator.run(&words) {
+    match Executor::Reference.run(bundle, "", &words) {
         Ok(out) => (
             REPLAY_DONE,
             out.iter().flat_map(|word| word.to_le_bytes()).collect(),
         ),
-        Err(_) => (INVALID_ARGUMENT, Vec::new()),
+        Err(status) => (status, Vec::new()),
     }
 }
 
-/// Serve request frames until the peer closes the pipe. Returns how many frames
-/// were answered; a framing error ends the loop with the error, because a
-/// stream that is not framed cannot be resynchronised.
+/// Serve request frames with the reference evaluator.
 pub fn serve<In: Read, Out: Write>(
     artifacts: &Artifacts,
     input: &mut In,
@@ -382,10 +578,7 @@ impl Replayer {
                 }
                 let (words, _) = out.as_chunks::<4>();
                 self.frames += 1;
-                Ok(words
-                    .iter()
-                    .map(|word| u32::from_le_bytes(*word))
-                    .collect())
+                Ok(words.iter().map(|word| u32::from_le_bytes(*word)).collect())
             }
             Ok(Some((code, _))) => Err(code),
             Ok(None) | Err(_) => {
@@ -476,9 +669,7 @@ mod tests {
         // A trailing byte.
         let mut frame = encode_request(&body).unwrap();
         frame.push(0);
-        assert!(decode_request(&frame)
-            .unwrap_err()
-            .contains("trailing"));
+        assert!(decode_request(&frame).unwrap_err().contains("trailing"));
     }
 
     #[cfg(feature = "service")]

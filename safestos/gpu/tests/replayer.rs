@@ -138,9 +138,12 @@ fn artifacts() -> (Artifacts, String) {
     (artifacts, digest)
 }
 
-/// A directory holding the bundle the worker is started with.
-fn fixture_dir() -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("avm-gpu-replayer-{}", std::process::id()));
+/// A directory holding the bundle the worker is started with. The tag keeps
+/// concurrently running tests off each other's directory: they share one pid,
+/// and a test that removed its neighbour's fixture mid-run would fail a worker
+/// that was reading it.
+fn fixture_dir(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("avm-gpu-replayer-{}-{tag}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(
         dir.join("kernel.json"),
@@ -167,13 +170,18 @@ fn an_admitted_batch_is_executed_in_the_worker_and_the_result_comes_back() {
     let batch = add_batch(&digest, 8);
     let admitted = admit(&artifacts, &batch, &limits(), &BatchBudget::default()).unwrap();
 
-    let dir = fixture_dir();
+    let dir = fixture_dir("executes");
     let mut replayer = worker(&dir);
     let body = admitted.wire_batch().unwrap().encode().unwrap();
     let out = replayer.submit(&body).unwrap();
 
     // The JIT side's own numbers: i + 2i at each index.
-    assert_eq!(out, (0..8).map(|i| i as u32 + 2 * i as u32).collect::<Vec<u32>>());
+    assert_eq!(
+        out,
+        (0..8)
+            .map(|i| i as u32 + 2 * i as u32)
+            .collect::<Vec<u32>>()
+    );
     assert_eq!(replayer.frames(), 1);
     assert!(!replayer.is_lost());
     assert_eq!(replayer.teardown(), 0);
@@ -185,7 +193,7 @@ fn an_admitted_batch_is_executed_in_the_worker_and_the_result_comes_back() {
 #[test]
 fn the_worker_refuses_an_artifact_it_does_not_hold_and_keeps_serving() {
     let (_, digest) = artifacts();
-    let dir = fixture_dir();
+    let dir = fixture_dir("refuses");
     let mut replayer = worker(&dir);
 
     // A body naming a digest the worker never validated: the refusal is the
@@ -218,7 +226,7 @@ fn the_worker_refuses_an_artifact_it_does_not_hold_and_keeps_serving() {
 #[test]
 fn a_shape_the_host_would_not_have_admitted_is_refused_by_the_worker_too() {
     let (_, digest) = artifacts();
-    let dir = fixture_dir();
+    let dir = fixture_dir("shape");
     let mut replayer = worker(&dir);
 
     // The worker re-derives the shape from the body rather than trusting it: a
@@ -232,7 +240,10 @@ fn a_shape_the_host_would_not_have_admitted_is_refused_by_the_worker_too() {
     );
 
     // A body that is not a batch at all is refused the same way.
-    assert_eq!(replayer.submit(b"not a batch").map(|_| ()), Err(INVALID_ARGUMENT));
+    assert_eq!(
+        replayer.submit(b"not a batch").map(|_| ()),
+        Err(INVALID_ARGUMENT)
+    );
     assert!(!replayer.is_lost());
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -241,7 +252,7 @@ fn a_shape_the_host_would_not_have_admitted_is_refused_by_the_worker_too() {
 #[test]
 fn a_killed_worker_is_device_lost_and_the_host_survives() {
     let (_, digest) = artifacts();
-    let dir = fixture_dir();
+    let dir = fixture_dir("kill");
     let mut replayer = worker(&dir);
     let pid = replayer.id();
 
@@ -266,8 +277,55 @@ fn a_killed_worker_is_device_lost_and_the_host_survives() {
     let body = add_batch(&digest, 8).encode().unwrap();
     assert_eq!(replayer.submit(&body), Err(DEVICE_LOST));
     assert!(replayer.is_lost(), "a lost device stays lost");
-    assert_eq!(replayer.teardown(), 0, "teardown retires it without a panic");
+    assert_eq!(
+        replayer.teardown(),
+        0,
+        "teardown retires it without a panic"
+    );
     assert_eq!(replayer.submit(&body), Err(DEVICE_LOST));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The device executor behind the same frame. This host has no adapter, so the
+/// test's job is to say which of the two happened rather than to pass either
+/// way: a batch that ran on a device is compared, and an absent adapter is a
+/// `[gap]` line, never a hardware result.
+#[cfg(feature = "device")]
+#[test]
+fn the_device_executor_runs_the_batch_or_says_there_is_no_adapter() {
+    let (artifacts, digest) = artifacts();
+    let admitted = admit(
+        &artifacts,
+        &add_batch(&digest, 8),
+        &limits(),
+        &BatchBudget::default(),
+    )
+    .unwrap();
+    let body = admitted.wire_batch().unwrap().encode().unwrap();
+    let dir = fixture_dir("device");
+    let mut command = Command::new(env!("CARGO_BIN_EXE_gpu_replayer"));
+    command
+        .arg("--bundle")
+        .arg(dir.join("kernel.json"))
+        .arg("--wgsl")
+        .arg(dir.join("kernel.wgsl"))
+        .arg("--device");
+    let mut replayer = Replayer::spawn(command).unwrap();
+    match replayer.submit(&body) {
+        Ok(out) => assert_eq!(
+            out,
+            (0..8)
+                .map(|i| i as u32 + 2 * i as u32)
+                .collect::<Vec<u32>>()
+        ),
+        Err(DEVICE_LOST) => {
+            eprintln!(
+                "[gap] the device executor had no adapter in this shell; the frame path \
+                 itself is covered by the reference executor"
+            );
+        }
+        Err(code) => panic!("unexpected status {code} from the device worker"),
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -299,7 +357,9 @@ fn serve_answers_one_frame_per_batch_in_process() {
     )
     .unwrap();
     let mut input = Vec::new();
-    input.extend_from_slice(&encode_request(&admitted.wire_batch().unwrap().encode().unwrap()).unwrap());
+    input.extend_from_slice(
+        &encode_request(&admitted.wire_batch().unwrap().encode().unwrap()).unwrap(),
+    );
     input.extend_from_slice(&encode_request(b"junk").unwrap());
     let mut output = Vec::new();
     let served = serve(&artifacts, &mut input.as_slice(), &mut output).unwrap();

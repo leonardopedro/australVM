@@ -10,7 +10,7 @@ use std::path::Path;
 
 fn usage() -> i32 {
     eprintln!(
-        "usage:\n  avm-gpu validate BUNDLE\n  avm-gpu reference BUNDLE --inputs FILE\n  avm-gpu reflect-wgsl BUNDLE [--out DIR]\n  avm-gpu check-reflect BUNDLE --artifact FILE\n  avm-gpu validate-reduce REDUCTION\n  avm-gpu reference-reduce REDUCTION --inputs FILE\n  avm-gpu probe [--require-hardware] [--list] [--adapter NAME | --adapter-index N]\n  avm-gpu run BUNDLE --inputs FILE [--require-hardware] [--adapter NAME | --adapter-index N]\n  avm-gpu run-reduce REDUCTION --inputs FILE [--require-hardware] [--adapter NAME | --adapter-index N]\n  avm-gpu compare-reduce REDUCTION --map BUNDLE --inputs FILE [--iterations N] [--require-hardware] [--adapter NAME | --adapter-index N]"
+        "usage:\n  avm-gpu validate BUNDLE\n  avm-gpu reference BUNDLE --inputs FILE\n  avm-gpu reflect-wgsl BUNDLE [--out DIR]\n  avm-gpu check-reflect BUNDLE --artifact FILE\n  avm-gpu validate-reduce REDUCTION\n  avm-gpu reference-reduce REDUCTION --inputs FILE\n  avm-gpu probe [--require-hardware] [--list] [--adapter NAME | --adapter-index N]\n  avm-gpu run BUNDLE --inputs FILE [--require-hardware] [--adapter NAME | --adapter-index N]\n  avm-gpu run-reduce REDUCTION --inputs FILE [--require-hardware] [--adapter NAME | --adapter-index N]\n  avm-gpu compare-reduce REDUCTION --map BUNDLE --inputs FILE [--iterations N] [--require-hardware] [--adapter NAME | --adapter-index N]\n  avm-gpu replay BUNDLE --trace FILE [--replayer PATH] [--device]"
     );
     2
 }
@@ -810,6 +810,112 @@ fn check_reflect_command(dir: &str, artifact: &str) -> i32 {
     0
 }
 
+/// L12 stage C.2: replay a recorded trace through the replayer worker.
+///
+/// Each frame is the request the host admitted, so a frame naming an artifact
+/// this host did not validate is refused with `LFI-7151` before it is sent
+/// rather than launched. The worker is the one `gpu_replayer` this binary ships
+/// beside, unless `--replayer` names another.
+fn replay_command(dir: &str, trace: &str, replayer: Option<&str>, device: bool) -> i32 {
+    let loaded = match load(dir) {
+        Ok(loaded) => loaded,
+        Err(e) => return fail(&e),
+    };
+    let mut artifacts = avm_gpu::batch::Artifacts::new();
+    let digest = match artifacts.admit(loaded.bundle.clone(), &loaded.wgsl) {
+        Ok(digest) => digest,
+        Err(e) => return fail(&e),
+    };
+    let exe = match replayer {
+        Some(path) => std::path::PathBuf::from(path),
+        None => std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(|dir| dir.join("gpu_replayer")))
+            .unwrap_or_else(|| std::path::PathBuf::from("gpu_replayer")),
+    };
+    let mut command = std::process::Command::new(&exe);
+    command
+        .arg("--bundle")
+        .arg(loaded.dir.join("kernel.json"))
+        .arg("--wgsl")
+        .arg(loaded.dir.join("kernel.wgsl"));
+    if device {
+        command.arg("--device");
+    }
+    let mut worker = match avm_gpu::replayer::Replayer::spawn(command) {
+        Ok(worker) => worker,
+        Err(e) => return fail(&format!("{}: {e}", exe.display())),
+    };
+    let mut reader = match avm_gpu::trace::TraceReader::open(Path::new(trace)) {
+        Ok(reader) => reader,
+        Err(e) => {
+            worker.teardown();
+            return fail(&e);
+        }
+    };
+    let mut frames = 0u64;
+    let mut elements = 0usize;
+    loop {
+        let batch = match reader.next_frame() {
+            Ok(Some(batch)) => batch,
+            Ok(None) => break,
+            Err(e) => {
+                worker.teardown();
+                return fail(&e);
+            }
+        };
+        if batch.ir_sha256 != digest {
+            worker.teardown();
+            return fail(&format!(
+                "{}: trace frame {} names artifact {}, this host validated {}",
+                avm_gpu::batch::LFI_GPU_ARTIFACT,
+                frames + 1,
+                batch.ir_sha256,
+                digest
+            ));
+        }
+        let body = match batch.encode() {
+            Ok(body) => body,
+            Err(e) => {
+                worker.teardown();
+                return fail(&e);
+            }
+        };
+        match worker.submit(&body) {
+            Ok(out) => {
+                frames += 1;
+                elements += out.len();
+            }
+            Err(code) => {
+                let served = worker.frames();
+                worker.teardown();
+                return fail(&format!(
+                    "trace frame {} was answered with status {code} after {served} frame(s){}",
+                    frames + 1,
+                    if code == avm_gpu::replayer::DEVICE_LOST {
+                        " (device lost; the worker is gone, see its stderr)"
+                    } else {
+                        ""
+                    }
+                ));
+            }
+        }
+    }
+    let served = worker.frames();
+    worker.teardown();
+    ok_json(serde_json::json!({
+        "status": "ok",
+        "operation": "replay",
+        "trace": trace,
+        "frames": frames,
+        "elements": elements,
+        "served": served,
+        "executor": if device { "device" } else { "reference" },
+        "ir_sha256": digest,
+    }));
+    0
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let device_subcommand = matches!(
@@ -910,6 +1016,41 @@ fn main() {
                     adapter_index,
                     iterations,
                 ),
+                _ => usage(),
+            }
+        }
+        Some(subcommand) if subcommand == "replay" => {
+            let mut positional = Vec::new();
+            let mut trace = None;
+            let mut replayer = None;
+            let mut device = false;
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--trace" => {
+                        trace = args.get(i + 1).cloned();
+                        i += 2;
+                        continue;
+                    }
+                    "--replayer" => {
+                        replayer = args.get(i + 1).cloned();
+                        i += 2;
+                        continue;
+                    }
+                    "--device" => device = true,
+                    flag if flag.starts_with("--") => {
+                        eprintln!(
+                            "{}",
+                            serde_json::json!({"status": "error", "message": format!("unknown option {flag:?}")})
+                        );
+                        std::process::exit(2);
+                    }
+                    other => positional.push(other.to_string()),
+                }
+                i += 1;
+            }
+            match (positional.as_slice(), trace) {
+                ([dir], Some(trace)) => replay_command(dir, &trace, replayer.as_deref(), device),
                 _ => usage(),
             }
         }

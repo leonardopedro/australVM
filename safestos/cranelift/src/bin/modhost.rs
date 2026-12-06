@@ -42,8 +42,8 @@ const USAGE_HOST: &str = "usage: modhost host <module-dir> --call <ep> [--args .
                            [--args-json <json>] [--repeat N] [--swap <dir>] \
                            [--peer <node>] [--allow-ring] [--allow-gpu] \
                            [--gpu-bundle <bundle.json> --gpu-wgsl <shader.wgsl>] \
-                           [--gpu-replayer <gpu_replayer>] \
-                           [--batch-file <bytes>] [--json]";
+                           [--gpu-replayer <gpu_replayer>] [--gpu-device] \
+                           [--gpu-trace <file>] [--batch-file <bytes>] [--json]";
 
 /// L12: the ring page a GPU module's submissions land in. Four slots of the
 /// message cap is one frame's worth of batches in flight; a host that wants
@@ -266,6 +266,8 @@ fn cmd_host(args: &[String]) -> ExitCode {
     let mut gpu_bundle: Option<String> = None;
     let mut gpu_wgsl: Option<String> = None;
     let mut gpu_replayer: Option<String> = None;
+    let mut gpu_device = false;
+    let mut gpu_trace: Option<String> = None;
     let mut batch_file: Option<String> = None;
     let mut json = false;
 
@@ -348,6 +350,16 @@ fn cmd_host(args: &[String]) -> ExitCode {
             // frame, with no shared address space.
             "--gpu-replayer" => match opt_value(args, &mut i, "--gpu-replayer", USAGE_HOST) {
                 Ok(v) => gpu_replayer = Some(v),
+                Err(code) => return code,
+            },
+            // L12 stage C.3: execute the worker's dispatch on a device instead
+            // of the reference evaluator. A build without the `device` feature
+            // answers the worker's own refusal, which the run reports.
+            "--gpu-device" => gpu_device = true,
+            // L12 stage C.2: record every admitted batch as a replayable trace.
+            // The trace holds the host's decision, so a replay cannot re-admit.
+            "--gpu-trace" => match opt_value(args, &mut i, "--gpu-trace", USAGE_HOST) {
+                Ok(v) => gpu_trace = Some(v),
                 Err(code) => return code,
             },
             // L12: the bytes the module submits, staged into its own arena and
@@ -511,11 +523,16 @@ fn cmd_host(args: &[String]) -> ExitCode {
     // module submitted, through the same `admit_from_ring`/`admit_from_port`
     // path a message from anywhere else takes.
     #[cfg(not(feature = "gpu-batch"))]
-    if gpu_bundle.is_some() || gpu_wgsl.is_some() || gpu_replayer.is_some() || batch_file.is_some()
+    if gpu_bundle.is_some()
+        || gpu_wgsl.is_some()
+        || gpu_replayer.is_some()
+        || gpu_device
+        || gpu_trace.is_some()
+        || batch_file.is_some()
     {
         return usage_error(
-            "--gpu-bundle/--gpu-wgsl/--gpu-replayer/--batch-file require a build with the \
-             'gpu-batch' feature",
+            "--gpu-bundle/--gpu-wgsl/--gpu-replayer/--gpu-device/--gpu-trace/--batch-file require \
+             a build with the 'gpu-batch' feature",
             USAGE_HOST,
         );
     }
@@ -526,6 +543,8 @@ fn cmd_host(args: &[String]) -> ExitCode {
         gpu_bundle.as_deref(),
         gpu_wgsl.as_deref(),
         gpu_replayer.as_deref(),
+        gpu_device,
+        gpu_trace.as_deref(),
         batch_file.as_deref(),
         &mut call_args,
         json,
@@ -620,6 +639,23 @@ fn cmd_host(args: &[String]) -> ExitCode {
     #[cfg(feature = "gpu-batch")]
     {
         austral_cranelift_bridge::gpu_batch::remove_inbox();
+        // Stage C.2: close the trace so a replay sees every admitted frame.
+        if let Some(trace) = gpu_tier.trace.take() {
+            let frames = match trace.finish() {
+                Ok(frames) => frames,
+                Err(e) => {
+                    eprintln!("modhost: trace flush failed: {e}");
+                    return ExitCode::from(1);
+                }
+            };
+            emit(
+                json,
+                serde_json::json!({"event": "trace", "frames": frames}),
+            );
+            if !json {
+                println!("modhost: recorded {frames} admitted batch(es)");
+            }
+        }
         // Stage C.1: the worker is retired here, after the sink is gone, so no
         // batch can be submitted to a process that is being torn down.
         if let Some(replayer) = gpu_tier.replayer.as_mut() {
@@ -635,7 +671,11 @@ fn cmd_host(args: &[String]) -> ExitCode {
                 println!(
                     "modhost: replayer served {} batch(es){}",
                     replayer.frames(),
-                    if lost { " (device loss was reported)" } else { "" }
+                    if lost {
+                        " (device loss was reported)"
+                    } else {
+                        ""
+                    }
                 );
             }
         }
@@ -654,6 +694,9 @@ struct GpuTier {
     /// operator named one. `None` keeps the in-process decision only, which is
     /// what stage B did.
     replayer: Option<avm_gpu::replayer::Replayer>,
+    /// L12 stage C.2: the trace admitted batches are recorded in, when the
+    /// operator named one.
+    trace: Option<avm_gpu::trace::TraceWriter>,
 }
 
 /// L12 stage B: validate the artifact the host is told about, stage the batch
@@ -672,6 +715,8 @@ fn install_gpu_tier(
     gpu_bundle: Option<&str>,
     gpu_wgsl: Option<&str>,
     gpu_replayer: Option<&str>,
+    gpu_device: bool,
+    gpu_trace: Option<&str>,
     batch_file: Option<&str>,
     call_args: &mut Vec<i64>,
     json: bool,
@@ -680,6 +725,9 @@ fn install_gpu_tier(
 
     if gpu_bundle.is_some() != gpu_wgsl.is_some() {
         return Err("--gpu-bundle and --gpu-wgsl name one artifact and are given together".into());
+    }
+    if gpu_device && gpu_replayer.is_none() {
+        return Err("--gpu-device needs --gpu-replayer: the device is opened in the worker".into());
     }
     if gpu_replayer.is_some() && gpu_bundle.is_none() {
         return Err(
@@ -785,17 +833,17 @@ fn install_gpu_tier(
     let replayer = match (gpu_replayer, gpu_bundle, gpu_wgsl) {
         (Some(exe), Some(bundle), Some(wgsl)) => {
             let mut command = Command::new(exe);
-            command
-                .arg("--bundle")
-                .arg(bundle)
-                .arg("--wgsl")
-                .arg(wgsl);
+            command.arg("--bundle").arg(bundle).arg("--wgsl").arg(wgsl);
+            if gpu_device {
+                command.arg("--device");
+            }
             let replayer = avm_gpu::replayer::Replayer::spawn(command)
                 .map_err(|e| format!("the GPU replayer could not be started: {e}"))?;
             if !json {
                 println!(
-                    "modhost: GPU replayer {exe} started (pid {})",
-                    replayer.id()
+                    "modhost: GPU replayer {exe} started (pid {}, executor {})",
+                    replayer.id(),
+                    if gpu_device { "device" } else { "reference" }
                 );
             }
             Some(replayer)
@@ -803,11 +851,23 @@ fn install_gpu_tier(
         _ => None,
     };
 
+    let trace = match gpu_trace {
+        Some(path) => {
+            let writer = avm_gpu::trace::TraceWriter::create(std::path::Path::new(path))?;
+            if !json {
+                println!("modhost: recording admitted batches in {path}");
+            }
+            Some(writer)
+        }
+        None => None,
+    };
+
     Ok(GpuTier {
         artifacts,
         limits: GPU_HOST_LIMITS,
         budget: avm_gpu::batch::BatchBudget::default(),
         replayer,
+        trace,
     })
 }
 
@@ -846,6 +906,13 @@ fn drain_gpu_batches(
         // and comes back as a result frame. `DEVICE_LOST` (-9) fails the run: a
         // dead worker is not a device that ran the batch, and reporting one as
         // the other would be the exact lie the split exists to prevent.
+        // The trace records the decision the host just made, framed the way the
+        // worker would receive it, so `avm-gpu replay` replays exactly this.
+        if let Some(trace) = tier.trace.as_mut() {
+            trace
+                .append(&batch)
+                .map_err(|e| format!("the admitted batch could not be traced: {e}"))?;
+        }
         if let Some(replayer) = tier.replayer.as_mut() {
             let body = batch
                 .wire_batch()

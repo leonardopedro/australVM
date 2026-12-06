@@ -1,4 +1,4 @@
-//! L12 stage C.1: the GPU replayer worker.
+//! L12 stage C.1/C.3: the GPU replayer worker.
 //!
 //! One admitted batch per request frame on stdin, one result frame per batch on
 //! stdout (`avm_gpu::replayer`). The process holds:
@@ -8,31 +8,43 @@
 //! - nothing else: no module manifest, no grant table, no module pointer or
 //!   arena base, and no credential. Its only input is the frame.
 //!
-//! The executor behind the frame is the bounded reference evaluator on a CPU
-//! host; wiring a `wgpu` dispatch into this process is stage C.3's work and is
-//! reported as a gap, never as a pass. A worker that dies is `DEVICE_LOST` for
-//! its device and the hosting process outlives it — that is the property this
-//! binary exists to make checkable.
+//! The executor is chosen at startup. The default is the bounded reference
+//! evaluator, so a CPU host can run a trace or a batch without a device; with
+//! `--device` (and a build carrying the `device` feature) the worker dispatches
+//! through `wgpu` in this process instead, which is the point of the split: the
+//! vendor driver loads next to the worker, not next to the credentials. The
+//! adapter the worker selected is printed once on stderr, so which device a
+//! result came from is evidence rather than an assumption.
+//!
+//! A worker that dies is `DEVICE_LOST` for its device and the hosting process
+//! outlives it — that is the property this binary exists to make checkable.
 //!
 //! Usage:
 //!   gpu_replayer --bundle <kernel.json> --wgsl <kernel.wgsl>
+//!                [--device [--adapter-name <substr>] [--adapter-index <n>]
+//!                          [--require-hardware]]
 //!
-//! Exit codes: 0 when the peer closed the pipe, 2 for a usage or artifact
-//! error, 1 when the frame stream itself failed.
+//! Exit codes: 0 when the peer closed the pipe, 2 for a usage, artifact or
+//! adapter error, 1 when the frame stream itself failed.
 
 use std::io::{BufReader, BufWriter, Write};
 use std::process::ExitCode;
 
 use avm_gpu::batch::Artifacts;
-use avm_gpu::replayer::serve;
 use avm_gpu::schema::KernelBundle;
 
-const USAGE: &str = "usage: gpu_replayer --bundle <kernel.json> --wgsl <kernel.wgsl>";
+const USAGE: &str = "usage: gpu_replayer --bundle <kernel.json> --wgsl <kernel.wgsl> \
+                     [--device [--adapter-name <substr>] [--adapter-index <n>] \
+                     [--require-hardware]]";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut bundle_path: Option<String> = None;
     let mut wgsl_path: Option<String> = None;
+    let mut device = false;
+    let mut require_hardware = false;
+    let mut adapter_name: Option<String> = None;
+    let mut adapter_index: Option<usize> = None;
     let mut i = 0;
     while i < args.len() {
         let take = |i: &mut usize, flag: &str| -> Result<String, String> {
@@ -44,6 +56,20 @@ fn main() -> ExitCode {
         let parsed = match args[i].as_str() {
             "--bundle" => take(&mut i, "--bundle").map(|v| bundle_path = Some(v)),
             "--wgsl" => take(&mut i, "--wgsl").map(|v| wgsl_path = Some(v)),
+            "--adapter-name" => take(&mut i, "--adapter-name").map(|v| adapter_name = Some(v)),
+            "--adapter-index" => take(&mut i, "--adapter-index").and_then(|v| {
+                v.parse::<usize>()
+                    .map(|n| adapter_index = Some(n))
+                    .map_err(|_| format!("--adapter-index expects a number, got {v:?}"))
+            }),
+            "--device" => {
+                device = true;
+                Ok(())
+            }
+            "--require-hardware" => {
+                require_hardware = true;
+                Ok(())
+            }
             "-h" | "--help" => {
                 println!("{USAGE}");
                 return ExitCode::SUCCESS;
@@ -60,6 +86,18 @@ fn main() -> ExitCode {
         eprintln!("gpu_replayer: {USAGE}");
         return ExitCode::from(2);
     };
+    if adapter_name.is_some() || adapter_index.is_some() || require_hardware {
+        if !device {
+            eprintln!(
+                "gpu_replayer: --adapter-name/--adapter-index/--require-hardware need --device"
+            );
+            return ExitCode::from(2);
+        }
+        if !cfg!(feature = "device") {
+            eprintln!("gpu_replayer: --device needs a build with the 'device' feature");
+            return ExitCode::from(2);
+        }
+    }
 
     let json_text = match std::fs::read_to_string(&bundle_path) {
         Ok(text) => text,
@@ -90,13 +128,53 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    eprintln!("gpu_replayer: ready (artifact {digest})");
+
+    let mut worker = if device {
+        #[cfg(feature = "device")]
+        {
+            let executor = avm_gpu::replayer::DeviceExecutor {
+                selection: avm_gpu::device::Selection {
+                    name: adapter_name,
+                    index: adapter_index,
+                },
+                require_hardware,
+                adapter: None,
+            };
+            match avm_gpu::replayer::Worker::device(artifacts, wgsl, executor) {
+                Ok(worker) => worker,
+                Err(e) => {
+                    eprintln!("gpu_replayer: {e}");
+                    return ExitCode::from(2);
+                }
+            }
+        }
+        #[cfg(not(feature = "device"))]
+        {
+            eprintln!("gpu_replayer: --device needs a build with the 'device' feature");
+            return ExitCode::from(2);
+        }
+    } else {
+        avm_gpu::replayer::Worker::reference(artifacts, wgsl)
+    };
+
+    let mut ready = format!(
+        "gpu_replayer: ready (artifact {digest}, executor {})",
+        worker.executor_name()
+    );
+    #[cfg(feature = "device")]
+    if let Some(adapter) = worker.adapter() {
+        ready.push_str(&format!(
+            ", adapter {:?} ({}, {}, {})",
+            adapter.name, adapter.backend, adapter.device_type, adapter.vendor
+        ));
+    }
+    eprintln!("{ready}");
 
     let stdin = std::io::stdin();
     let stdout = std::io::stdout();
     let mut input = BufReader::new(stdin.lock());
     let mut output = BufWriter::new(stdout.lock());
-    match serve(&artifacts, &mut input, &mut output) {
+    match worker.serve(&mut input, &mut output) {
         Ok(served) => {
             let _ = output.flush();
             eprintln!("gpu_replayer: served {served} batch(es)");

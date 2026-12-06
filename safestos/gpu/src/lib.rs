@@ -18,6 +18,7 @@ pub mod replayer;
 pub mod run;
 pub mod schema;
 pub mod target;
+pub mod trace;
 #[cfg(feature = "service")]
 pub mod coordinator;
 #[cfg(feature = "service")]

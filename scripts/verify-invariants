@@ -4362,6 +4362,51 @@ check "LFI: a GPU batch executes in a worker process that sees only the frame (L
         && grep -q 'fn an_admitted_batch_is_executed_in_the_worker_and_the_result_comes_back' '$repo_root/safestos/gpu/tests/replayer.rs' \
         && grep -q 'fn the_frame_grammar_is_bounded_by_one_message_field' '$repo_root/safestos/gpu/tests/replayer.rs'"
 
+# L12 (stage C.3): the worker can dispatch on a device instead of evaluating.
+# What this pins is the *path*, not a measurement: the executor is chosen at
+# worker startup, a lost device ends the worker after it reports `DEVICE_LOST`
+# (so the same device cannot run a second batch), and `modhost --gpu-device` is
+# the deployment's switch. That this host has no adapter is why the device test
+# reports a `[gap]` line when it finds none instead of a hardware result.
+check "LFI: the GPU replayer can dispatch on a device, and a lost device retires it (L12)" \
+    bash -c "src='$repo_root/safestos/gpu/src/replayer.rs'; \
+        worker='$repo_root/safestos/gpu/src/bin/gpu_replayer.rs'; \
+        host='$repo_root/safestos/cranelift/src/bin/modhost.rs'; \
+        grep -q 'pub enum Executor' \"\$src\" \
+        && grep -q 'pub fn device(' \"\$src\" \
+        && grep -q 'crate::run::run(&loaded, inputs, device.require_hardware' \"\$src\" \
+        && grep -q 'fn is_device_loss' \"\$src\" \
+        && grep -q 'if status == DEVICE_LOST' \"\$src\" \
+        && grep -q 'pub fn adapter(' \"\$src\" \
+        && grep -q -- '--device' \"\$worker\" \
+        && grep -q -- '--require-hardware' \"\$worker\" \
+        && grep -q -- '--gpu-device' \"\$host\" \
+        && grep -q 'if gpu_device' \"\$host\" \
+        && grep -q 'fn the_device_executor_runs_the_batch_or_says_there_is_no_adapter' '$repo_root/safestos/gpu/tests/replayer.rs'"
+
+# L12 (stage C.2): a trace is the host's admitted decision, recorded as the very
+# frames the worker takes, so replay is not a second grammar. A frame naming an
+# artifact this host did not validate is refused with `LFI-7151` before the
+# worker sees it, which is what keeps "replay" from being "re-admit".
+check "LFI: a GPU trace records the admitted decision and replays through the worker (L12)" \
+    bash -c "trace='$repo_root/safestos/gpu/src/trace.rs'; \
+        cli='$repo_root/safestos/gpu/src/bin/avm-gpu.rs'; \
+        host='$repo_root/safestos/cranelift/src/bin/modhost.rs'; \
+        grep -q 'pub struct TraceWriter' \"\$trace\" \
+        && grep -q 'pub struct TraceReader' \"\$trace\" \
+        && grep -q 'encode_request(body)' \"\$trace\" \
+        && grep -q 'read_request(&mut self.file)' \"\$trace\" \
+        && grep -q 'pub mod trace;' '$repo_root/safestos/gpu/src/lib.rs' \
+        && grep -q 'avm_gpu::trace::TraceWriter::create' \"\$host\" \
+        && grep -q '\.append(&batch)' \"\$host\" \
+        && grep -q -- '--gpu-trace' \"\$host\" \
+        && grep -q 'fn replay_command' \"\$cli\" \
+        && grep -q 'avm_gpu::batch::LFI_GPU_ARTIFACT' \"\$cli\" \
+        && grep -q 'avm_gpu::trace::TraceReader::open' \"\$cli\" \
+        && grep -q 'avm_gpu::replayer::Replayer::spawn(command)' \"\$cli\" \
+        && grep -q 'fn a_trace_replays_through_the_worker_and_the_words_come_back' '$repo_root/safestos/gpu/tests/trace.rs' \
+        && grep -q 'fn a_trace_frame_naming_another_artifact_is_refused_before_it_is_sent' '$repo_root/safestos/gpu/tests/trace.rs'"
+
 # --- Liquid Cycle B: the production wiring for the extracted pass ---
 #
 # LiquidSubsetTest registers the pass itself, because Vm_plugin.boot does not run

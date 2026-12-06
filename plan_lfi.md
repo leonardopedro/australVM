@@ -127,9 +127,16 @@ device), and reconciled with
     and stays lost until `teardown`. `modhost host … --gpu-replayer <path>` is
     the deployment, and measured 2026-12-06 over the same `SubmitBatch` demo the
     batch was admitted on the host and answered `replay: status 0, 8 element(s)
-    returned in frame 1`, then `replayer served 1 batch(es)`, exit 0. Not built:
-    the `wgpu` executor inside the worker, the trace replay (C.2) and every
-    device number (C.3).
+    returned in frame 1`, then `replayer served 1 batch(es)`, exit 0.
+    **C.2 is built:** `modhost --gpu-trace` records each admitted batch as the
+    replayer's own request frame (`safestos/gpu/src/trace.rs`), and `avm-gpu
+    replay <bundle-dir> --trace <file>` replays it through a `gpu_replayer`
+    process, refusing a frame naming an artifact this host did not validate with
+    `LFI-7151`; measured 2026-12-06 the demo's trace replayed as
+    `{"frames":1,"elements":8,"served":1,"executor":"reference"}`.
+    **C.3's executor is built, its numbers are not:** `gpu_replayer --device`
+    dispatches through `run::run` in the worker, but this host enumerates no
+    adapter, so no device number exists yet.
   - **L10–L11:** Android UI / scaling measurements on device.
 **Repositories in scope:** `australVM` (this tree), `../unfer` (probability
 kernel + grants), `../termux-app` (Android host shell).
@@ -1179,13 +1186,14 @@ refuses — and neither plan claims the other's evidence.
   2026-12-05, 404 s: gate `238 passed, 12 explained gap(s), 2 failed`, the two
   tier pins;
   `docs/data/gate/2026-12-05-w3-drift-controls-lfi-tier-refusal.log`).
-- **C. Device: the replayer process split and its measurements (C.1 built
-  2026-12-06; C.2 and C.3 not built, no device measured).** The frame boundary
-  and the worker process exist and are tested on a CPU host; the executor
-  inside the worker is still the reference evaluator rather than a `wgpu`
-  dispatch, and every device number below is a stated gap until a run produces
-  it. C.4 separates the parts a CPU host can decide from the parts only a device
-  can, so the gap is the device rather than the design.
+- **C. Device: the replayer process split and its measurements (C.1 and C.2
+  built 2026-12-06; C.3's executor built, no device number measured).** The
+  frame boundary, the worker process, the trace and its replay are built and
+  tested on a CPU host; the worker also has a `wgpu` executor behind the same
+  frame (`--device`), but this development host enumerates no adapter, so every
+  device number below is a stated gap until a run produces it. C.4 separates the
+  parts a CPU host can decide from the parts only a device can, so the gap is
+  the device rather than the design.
 
   - **C.1 The split: the credentialed process holds no adapter.** Today
     `safestos/gpu/src/device.rs` (`enumerate`/`probe`) and `run.rs` open `wgpu`
@@ -1240,8 +1248,31 @@ refuses — and neither plan claims the other's evidence.
     validates is `LFI-7151`, not a launch; a trace is a record of admitted
     batches, so replaying it does not re-admit and cannot widen a budget
     retroactively.
+    **Built 2026-12-06:** `safestos/gpu/src/trace.rs` writes and reads a trace
+    as a sequence of the replayer's own request frames (no second grammar, no
+    index), `modhost host … --gpu-trace <file>` records the decision it just
+    admitted, and `avm-gpu replay <bundle-dir> --trace <file> [--replayer
+    <path>] [--device]` replays each frame through a `gpu_replayer` process,
+    refusing a frame whose digest differs from the artifact this host
+    validated with `LFI-7151` before the worker sees it. Measured 2026-12-06 on
+    the `SubmitBatch` demo: `modhost … --gpu-trace` recorded 1 admitted batch,
+    and the replay answered `{"frames":1,"elements":8,"served":1,
+    "executor":"reference","status":"ok"}`. `tests/trace.rs` covers the round
+    trip, the `LFI-7151` refusal and that a frame carries the admitted words
+    rather than the module's bytes. Still a gap: a trace replayed *on a device*
+    (this host has no adapter) and the trace acting as C.3's benchmark input.
 
-  - **C.3 Device numbers, each a stated gap.** (1) *Latency and throughput at
+  - **C.3 Device numbers, each a stated gap.** The executor behind the frame is
+    selectable at worker startup: `gpu_replayer --device` (a build with the
+    `device` feature) dispatches through `run::run` in the worker process
+    instead of the reference evaluator, `--adapter-name`/`--adapter-index`
+    choose the adapter and `--require-hardware` refuses a software one, and
+    `modhost … --gpu-replayer … --gpu-device` is the deployment. What is built
+    is the path, not a measurement: this development host enumerates no
+    adapter (`avm-gpu probe --list` → `{"adapters":[]}`), so every number
+    below remains a gap, and `tests/replayer.rs`'s device test says so in a
+    `[gap]` line when it finds no adapter rather than reporting a hardware run.
+    (1) *Latency and throughput at
     budget scale* — the default budget (64 workgroups / 4,096 samples / 256
     KiB) and a raised one, measured with `scripts/gpu-benchmark` extended by a
     `replay` phase beside its existing `submit`/`readback` phases (the phase
@@ -1278,8 +1309,11 @@ refuses — and neither plan claims the other's evidence.
     (`LFI: a GPU batch executes in a worker process that sees only the frame
     (L12)`), including the result frame's fixed header — version, status,
     length — which is what makes "no duration field" a shape rather than a
-    convention. Still design, not evidence: the trace round trip (C.2, no
-    trace is recorded yet) and the device numbers (C.3).
+    convention. The trace round trip is measured too (C.2): recorded by
+    `modhost --gpu-trace`, replayed by `avm-gpu replay` through the worker, with
+    the `LFI-7151` refusal for a frame naming an artifact this host did not
+    validate. Still design, not evidence: the device numbers (C.3, no adapter
+    on this host) and a trace replayed on a device.
 
 ---
 
