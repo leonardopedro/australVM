@@ -182,11 +182,15 @@ NIGHTLY = {
         # comparison (194), the load-time handshake's four reader verdicts
         # plus its adapter-runtime and bridge refusal tests (202), the
         # D24 bundle manifest's canonical-bytes and unbound-field tests plus
-        # its CLI parser test (205), and doctor's cps-worker/cps2cell presence
+        # its CLI parser test (205), doctor's cps-worker/cps2cell presence
         # test (206), the fd-held provider mapping's rename,
-        # identity-mismatch and held-name tests (209), and the supervised
-        # worker's own admission test (210).
-        "passed": 210,
+        # identity-mismatch and held-name tests (209), the supervised
+        # worker's own admission test (210), then U25's front-end hardening
+        # tests, the cache-key hardening test and U26's four `compile`-block
+        # schema/posture tests. The pin is the measured total, not a sum of
+        # remembered increments: 218 on 2026-12-06 with
+        # `--no-default-features --lib`.
+        "passed": 218,
         "asan_options": "detect_leaks=1:verbosity=1",
     },
     "ASAN_UMBRELLA_WORKER_IPC": {
@@ -346,8 +350,9 @@ SUITES = {
     "SUITE_UMBRELLA_CLI": (
         os.path.join(ROOT, "umbrella", "Cargo.toml"),
         ["--test", "cli"],
-        # 11 + U25/D24's `--emit-bundle-manifest`-needs-a-project refusal.
-        12,
+        # 11 + U25/D24's `--emit-bundle-manifest`-needs-a-project refusal (12)
+        # + U26's `compile`-block-reaches-the-front-end case (13).
+        13,
         False,
     ),
     "SUITE_UMBRELLA_ENTRY": (

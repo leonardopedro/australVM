@@ -16,8 +16,9 @@ shipped (`§9.2`–`§9.14`).** Landed across Sprints 6–9:
   proxy (`serve.rs`, `regional.rs`, `legacy.rs`).
 - **Sprint 9 (`§9.7`–`§9.14`):** `CaptureModule::for_target` + `Arm64Call`,
   `memfd` `--image /dev/fd/<n>` handoff + probed `pivot_root` hermetic runner,
-  helper folding (`PkgHelper.is_pure`), structural self-recursion & bounded
-  counting loops in `lib/Totality.ml`, `stdenv.build` executor, and the
+  helper folding (`PkgHelper.is_pure`), structural self-recursion and
+  fold-based iteration in `lib/Totality.ml` (the counting-`while` admission
+  was withdrawn 2026-12-06, §9.11), `stdenv.build` executor, and the
   hermetic four-stage bootstrap chain (`tcc` → `musl` → `busybox` → `hello`,
   `.github/workflows/pkg-chain.yml`, `scripts/pkg-chain-report-check`).
 - **Cross-plan status & checkout sync caveats:**
@@ -1199,7 +1200,7 @@ preserved; use this index to jump directly:
 | **Sprint 7** (`avm-manifest` v1–v3, `StoreBackend`/`RemoteTransport`, `GAVMPK01` pack codec, `deploy`, SigV4) | [`§9.3`](#93-sprint-7-record--started-2026-11-27) | **Shipped (local `avm-cas` / `avm-manifest` / `avm-cli`)** | Local `../graft` checkout on this host (`74f4a2e`, 2026-11-24) predates `crates/graft-avm`; sync `../graft` before running live Seam A cross-repo checks |
 | **Sprint 8** (per-ref causal concurrency, LSM pack covers, pack-URI HTTP/2+3 range fetch, regional cache proxy) | [`§9.4`](#94-sprint-81-record--started-2026-11-28), [`§9.5`](#95-sprint-82-record--started-2026-11-28), [`§9.6`](#96-sprint-83-record--started-2026-11-28) | **Shipped** | Cross-crate `graft-avm` interop checks depend on syncing `../graft` |
 | **Sprint 9.1** (`CaptureModule::for_target` + `Arm64Call`, `memfd` handoff + probed `pivot_root` runner) | [`§9.7`](#97-sprint-91-record--started-2026-11-29), [`§9.8`](#98-task-91-continued--memfd-handoff-and-pivot_root-isolation-2026-11-29) | **Shipped** | Cross-arch cell load/link also carries LFI L4 `load_with_bti` (§10) |
-| **Sprint 9.2** (`Totality.ml` helper folding, structural recursion, counting loops, `stdenv.build`, hermetic 4-stage chain) | [`§9.9`](#99-task-92--helper-folded-recipes-2026-11-29), [`§9.10`](#910-task-92--structurally-descending-self-recursion-2026-11-29), [`§9.11`](#911-task-92--counting-loops-2026-11-29), [`§9.12`](#912-task-92--the-four-stage-bootstrap-build-measured-2026-11-29), [`§9.13`](#913-task-92--the-stdenvbuild-executor-2026-11-29), [`§9.14`](#914-task-92--the-four-stage-chain-runs-hermetically-2026-11-30) | **Shipped** | Wired into `.github/workflows/pkg-chain.yml` (`scripts/pkg-chain-report-check`) |
+| **Sprint 9.2** (`Totality.ml` helper folding, structural recursion, counting loops — withdrawn 2026-12-06, §9.11 — `stdenv.build`, hermetic 4-stage chain) | [`§9.9`](#99-task-92--helper-folded-recipes-2026-11-29), [`§9.10`](#910-task-92--structurally-descending-self-recursion-2026-11-29), [`§9.11`](#911-task-92--counting-loops-2026-11-29), [`§9.12`](#912-task-92--the-four-stage-bootstrap-build-measured-2026-11-29), [`§9.13`](#913-task-92--the-stdenvbuild-executor-2026-11-29), [`§9.14`](#914-task-92--the-four-stage-chain-runs-hermetically-2026-11-30) | **Shipped** | Wired into `.github/workflows/pkg-chain.yml` (`scripts/pkg-chain-report-check`) |
 
 ### Sprint 6 — Correctness, crash-safety, and security hardening (standalone `safestos/pkg` + `lib/DerivAst.ml`)
 
@@ -1306,7 +1307,8 @@ preserved; use this index to jump directly:
 - **Task 9.2: Helper-folded recipes, bounded recursion totality, and live bootstrap builds.**
   *(2026-11-30: §9.9 helper folding, §9.10 structurally descending
   self-recursion, §9.11 counting loops (a variable bound with a step of 1
-  included) and §9.13 the `stdenv.build` executor ship; §9.12 builds the
+  included; withdrawn 2026-12-06 in favour of fold-only iteration) and §9.13
+  the `stdenv.build` executor ship; §9.12 builds the
   bootstrap sysroot and measures the four stages completing on the host, and
   §9.13 binds the sysroot and tool closure into the pivot root for a
   `--hermetic` build)*
@@ -2797,8 +2799,9 @@ the C, while the same module with `any(xs)` in that position is rejected with
 `recursive call to `any` is not structurally descending: no argument is a
 case-bound subterm of its own parameter`; the stdlib
 `Derivation`/`Stdenv`/`Bootstrap` modules still compile and export their four
-derivations. `while` is no longer rejected outright: the counting-loop form
-is admitted, see §9.11.
+derivations. `while` is rejected outright again as of 2026-12-06: package iteration is
+fold-based (structural descent or a finite-range `for`), see §9.11's
+withdrawal note.
 
 The rule now has an outside-the-unit-test measurement too. Suite
 `test-programs/suites/029-pkg-totality` compiles a package module with
@@ -2879,6 +2882,31 @@ bound of another type rejected). Suite `029-pkg-totality` now has
 with `main` failing unless `sumTo(10)` is 45 — and `005-refuse-variable-bound`
 became the step-of-two refusal (its old variable-bound expectation would now
 be a pass). `python3 test-programs/runner.py 029` reports **6/6 pass**.
+
+**Withdrawn 2026-12-06: every `while` is refused (owner decision).** The
+counting-loop admission above made termination rest on a mutable variant this
+pass had to track through the body's spine, which is a runtime fuel budget —
+bound the loop by aborting — and not a structural measure. Package iteration
+is now *fold-based only*, matching the Dhall-shaped discipline the
+refinement-level fragment already enforces (`lib/liquid/TotalityCheck.ml` T2):
+
+- a structurally descending recursion (rule 2, the `Liquid_Fold` extension),
+  or
+- a `for` loop, whose bounds are a finite range rather than a counter. `TFor`
+  is still admitted; only `TWhile` is rejected, with a message that names the
+  fold as the replacement.
+
+The rule-1 machinery (`check_bounded_while` and its guard/variant helpers)
+is deleted rather than left dormant, so there is no code path that could
+re-admit a counting loop by accident. Measured: `test/TotalityTest.ml` drops
+the eight counting-loop shape tests and the two acceptances, keeping three
+rejection tests — a `while` with a constant guard, the *former* literal-bound
+counting loop, and the *former* variable-bound one — because the withdrawn
+shapes are the regression, not a re-derivation of `true`. Suite
+`029-pkg-totality`: `004-bounded-loop` is now a runnable `for` fold over
+`0..9` (`main` fails unless it ran ten times), `006-variable-bound-loop`
+expects the new refusal, and `005-refuse-variable-bound`'s expectation moves
+to the same message (its step-of-two nuance no longer exists).
 
 ## §9.2 Sprint 6 execution record (2026-11-27)
 

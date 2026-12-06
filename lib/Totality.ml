@@ -15,12 +15,18 @@
    v1 rules (PLAN_avm_pkg.md §5.1: sound over-approximations of the
    spec's three rules):
 
-   1. No unbounded loop. `for` loops are bounded by construction. A
-      `while` is admitted only as a counting loop with a literal upper
-      bound — `while v < N` whose body increments `v` by a positive
-      constant and ends by recomputing the guard (see the rule 1 section
-      below) — because that is the induction-variable form whose bound
-      this pass can prove. Every other `while` is rejected.
+   1. Fold-based iteration only. A `while` loop is rejected outright: its
+      termination rests on a mutable variant (a counter) that this pass
+      would have to track through every branch, store and alias, which is
+      how a fuel budget works — bound the loop by aborting at runtime —
+      and not what a totality pass should accept as a structural measure.
+      Iteration is a *fold*: either a structurally descending recursion
+      (rule 2 below, the same `Liquid_Fold` discipline the refinement-level
+      fragment enforces in `lib/liquid/TotalityCheck.ml` T2) or a `for`
+      loop, whose bounds are a finite range rather than a mutable
+      variant. This is the Dhall-shaped rule: the counter is gone and the
+      fold over the data remains. (Owner decision 2026-12-06: the
+      counting-`while` admission this pass used to carry is withdrawn.)
 
    2. No recursion *within the module*, with one exception: a function's
       direct self-call is admitted when it is *structurally descending*
@@ -72,339 +78,11 @@ let violation (module_name: module_name) (rule: string) (detail: string): 'a =
        ^ (mod_name_string module_name)
        ^ "` (" ^ rule ^ "): " ^ detail)
 
-(* ── rule 1: bounded `while` ─────────────────────────────────────────
-
-   The compiler lifts `while e do s end` to
-
-       let t = e;
-       while t do (s; t := e) end
-
-   (`lib/LiftControlPass.ml`), so the guard is the *last* statement of the
-   loop body and `TWhile`'s condition is only the spilled temporary. A
-   package loop is admitted when that body is a counting loop:
-
-   * the guard is `v < N` or `v <= N`, with `N` an integer literal or a
-     variable of `v`'s type;
-   * `v` has a fixed-width integer type whose range contains `N + step`
-     (a literal bound); a variable bound needs the strict `<` and a step of
-     exactly 1, because then the last iteration has `v < N <= max`, so
-     `v + 1` cannot wrap whatever `N` is — with `<=` a bound at the type's
-     maximum would wrap before the guard fails;
-   * exactly one statement on the body's spine assigns `v`, and its value is
-     `Austral.Pervasive::trappingAdd(v, k)` for a positive integer literal
-     `k` — the shape `v := v + k` types to;
-   * no other statement on the spine assigns `v`, binds a name `v`, or
-     performs a store (`TAssign`), which could write `v` through a borrow;
-     a variable bound is likewise not reassigned in the body, or the guard
-     could be widened while the loop runs.
-
-   Then `v` strictly increases every iteration, cannot wrap before the
-   guard fails, and the loop stops when `v` reaches the bound: a variant
-   toward a bound, not a guess. Everything else — a variable bound with
-   `<=` or a step other than 1, a decrementing loop, a step not written as
-   `v + k`, an increment inside a branch — stays rejected, and the message
-   says which part failed. *)
-
 (* Types are compared structurally through their sexp form: the same printed
    name can be a different instantiation, and a false "equal" would accept a
    descent or a bound that does not hold. *)
 let same_type (a: Type.ty) (b: Type.ty): bool =
   Type.sexp_of_ty a = Type.sexp_of_ty b
-
-let rec strip_casts (e: texpr): texpr =
-  match e with
-  | TCast (inner, _) -> strip_casts inner
-  | _ -> e
-
-let var_reference (e: texpr): (identifier * Type.ty) option =
-  match strip_casts e with
-  | TLocalVar (name, ty)
-  | TTemporary (name, ty) ->
-     Some (name, ty)
-  | _ ->
-     None
-
-(* A value parameter is read as `TParamVar`, not `TLocalVar`: a bound supplied
-   by the caller is the common shape of a variable-bound loop, so it has to be
-   recognised here. *)
-let bound_reference (e: texpr): (identifier * Type.ty) option =
-  match strip_casts e with
-  | TLocalVar (name, ty)
-  | TTemporary (name, ty)
-  | TParamVar (name, ty) ->
-     Some (name, ty)
-  | _ ->
-     None
-
-let integer_literal (e: texpr): Z.t option =
-  match strip_casts e with
-  | TIntConstant text ->
-     (try Some (Z.of_string text) with _ -> None)
-  | _ ->
-     None
-
-(* The largest value of a fixed-width integer type. `WidthByteSize` and
-   `WidthIndex` depend on the machine, so a bound written in one of them is
-   not statically known here. *)
-let integer_max (ty: Type.ty): Z.t option =
-  match ty with
-  | Type.Integer (signedness, width) ->
-     let bits =
-       match width with
-       | Type.Width8 -> Some 8
-       | Type.Width16 -> Some 16
-       | Type.Width32 -> Some 32
-       | Type.Width64 -> Some 64
-       | Type.WidthByteSize
-       | Type.WidthIndex ->
-          None
-     in
-     (match bits with
-      | None -> None
-      | Some b ->
-         let two_to_b = Z.shift_left Z.one b in
-         (match signedness with
-          | Type.Unsigned -> Some (Z.pred two_to_b)
-          | Type.Signed -> Some (Z.pred (Z.shift_left Z.one (b - 1)))))
-  | _ ->
-     None
-
-(* The statements of a block, in order (`TBlock` is a pair, so a body is a
-   right-nested tree of them). *)
-let rec block_spine (s: tstmt) (acc: tstmt list): tstmt list =
-  match s with
-  | TBlock (_, a, b) -> block_spine a (block_spine b acc)
-  | _ -> s :: acc
-
-(* Does this statement assign (or re-declare) the local `name`? Conservative
-   on purpose: a nested binding with the same name counts, because then the
-   assignment no longer provably targets the induction variable. *)
-let rec assigns_name (name: string) (s: tstmt): bool =
-  let in_body = assigns_name name in
-  match s with
-  | TSkip _ ->
-     false
-  | TLet (_, _, n, _, body) ->
-     ident_string n = name || in_body body
-  | TDestructure (_, _, bindings, _, body) ->
-     List.exists
-       (fun (TypedBinding { name = bound; rename; _ }) ->
-         ident_string bound = name || ident_string rename = name)
-       bindings
-     || in_body body
-  | TAssign (_, _, _) ->
-     false (* a store, not a rebinding: `has_store` handles it *)
-  | TAssignVar (_, qid, _) ->
-     ident_string (original_name qid) = name
-  | TInitialAssign (qid, _) ->
-     ident_string (original_name qid) = name
-  | TIf (_, _, t, f) ->
-     in_body t || in_body f
-  | TCase (_, _, whens, _) ->
-     List.exists (fun (TypedWhen (_, _, body)) -> in_body body) whens
-  | TWhile (_, _, body) ->
-     in_body body
-  | TFor (_, n, _, _, body) ->
-     ident_string n = name || in_body body
-  | TBorrow { rename; body; _ } ->
-     ident_string rename = name || in_body body
-  | TBlock (_, a, b) ->
-     in_body a || in_body b
-  | TDiscarding _
-  | TReturn _ ->
-     false
-  | TLetTmp (n, _, _) ->
-     ident_string n = name
-  | TAssignTmp (n, _) ->
-     ident_string n = name
-
-(* Any store at all: through a borrow, a store can reach a value the loop's
-   variant depends on, and this pass does not track that aliasing. *)
-let rec has_store (s: tstmt): bool =
-  match s with
-  | TAssign (_, _, _) ->
-     true
-  | TSkip _
-  | TDiscarding _
-  | TReturn _
-  | TLetTmp _
-  | TAssignTmp _
-  | TAssignVar _
-  | TInitialAssign _ ->
-     false
-  | TLet (_, _, _, _, body)
-  | TDestructure (_, _, _, _, body)
-  | TWhile (_, _, body)
-  | TFor (_, _, _, _, body)
-  | TBorrow { body; _ } ->
-     has_store body
-  | TIf (_, _, t, f) ->
-     has_store t || has_store f
-  | TCase (_, _, whens, _) ->
-     List.exists (fun (TypedWhen (_, _, body)) -> has_store body) whens
-  | TBlock (_, a, b) ->
-     has_store a || has_store b
-
-let bounded_while_violation (module_name: module_name) (detail: string): 'a =
-  violation module_name "rule 1"
-    ("`while` loop is not bounded: " ^ detail
-     ^ " — a package `while` is admitted only as a counting loop ("
-     ^ "`while v < N` whose body increments `v` by a positive constant "
-     ^ "and ends by recomputing the guard; `N` may be a variable only "
-     ^ "with a strict `<` and a step of 1)")
-
-let check_bounded_while
-      (module_name: module_name) (cond: texpr) (body: tstmt): unit =
-  let reject (detail: string) = bounded_while_violation module_name detail in
-  let items = Array.of_list (block_spine body []) in
-  let count = Array.length items in
-  if count = 0 then
-    reject "the loop body is empty, so the guard is never recomputed";
-  (* The guard is the last item when the loop's condition is the spilled
-     temporary the parser produced; a directly-compared condition is the
-     guard itself. *)
-  let (guard, rest_count) =
-    match cond, items.(count - 1) with
-    | TTemporary (t, _), TAssignTmp (t2, g) when ident_string t = ident_string t2 ->
-       (g, count - 1)
-    | TComparison _, _ ->
-       (cond, count)
-    | _ ->
-       reject
-         "the loop body does not end by recomputing its guard from a comparison"
-  in
-  let (vname, vty, bound) =
-    match guard with
-    | TComparison ((LessThan | LessThanOrEqual as op), lhs, rhs) ->
-       let (name, ty) =
-         match var_reference lhs with
-         | Some pair -> pair
-         | None -> reject "the guard's left side is not a variable"
-       in
-       let bound =
-         match integer_literal rhs with
-         | Some n -> `Literal n
-         | None ->
-            (match bound_reference rhs with
-             | Some (bname, bty) when same_type bty ty ->
-                `Variable (bname, op)
-             | Some _ ->
-                reject
-                  "the guard's upper bound has a different type than the induction variable"
-             | None ->
-                reject
-                  "the guard's upper bound is neither an integer literal nor a variable")
-       in
-       (name, ty, bound)
-    | _ ->
-       reject "the guard is not a comparison `v < N` or `v <= N`"
-  in
-  (match bound with
-   | `Literal n when Z.sign n < 0 -> reject "the guard's upper bound is negative"
-   | _ -> ());
-  let max_value =
-    match integer_max vty with
-    | Some m -> m
-    | None ->
-       reject
-         "the induction variable is not a fixed-width integer (a machine-dependent width cannot bound a loop)"
-  in
-  let v = ident_string vname in
-  (* Exactly one assignment to `v` on the spine, and nothing else that could
-     rebind it. *)
-  let increments = ref [] in
-  for k = 0 to rest_count - 1 do
-    match items.(k) with
-    | TAssignVar (_, qid, _) when ident_string (original_name qid) = v ->
-       increments := k :: !increments
-    | TAssignTmp (n, _) when ident_string n = v ->
-       increments := k :: !increments
-    | _ -> ()
-  done;
-  let increment_index =
-    match !increments with
-    | [k] -> k
-    | [] -> reject "the body never assigns the induction variable on its spine"
-    | _ -> reject "the body assigns the induction variable more than once on its spine"
-  in
-  for k = 0 to rest_count - 1 do
-    if k <> increment_index && (assigns_name v items.(k) || has_store items.(k)) then
-      reject
-        (Printf.sprintf
-           "statement %d of the body can rebind or write `%s` besides the one increment"
-           (k + 1) v)
-  done;
-  if has_store items.(increment_index) then
-    reject "the increment is a store, not `v := v + k`";
-  (* The assigned value must be `trappingAdd(v, k)` with k a positive literal.
-     `v := v + k` types to a temporary holding that call, assigned next. *)
-  let rhs =
-    match items.(increment_index) with
-    | TAssignVar (_, _, rhs)
-    | TAssignTmp (_, rhs) ->
-       rhs
-    | _ ->
-       reject "the induction variable's assignment has no value"
-  in
-  let rhs =
-    match strip_casts rhs with
-    | TTemporary (u, _) when increment_index > 0 ->
-       (match items.(increment_index - 1) with
-        | TLetTmp (bound_name, _, init) when ident_string bound_name = ident_string u ->
-           init
-        | _ -> rhs)
-    | _ -> rhs
-  in
-  let step_call (qid: qident) (args: texpr list): Z.t =
-    if mod_name_string (source_module_name qid) <> "Austral.Pervasive"
-       || ident_string (original_name qid) <> "trappingAdd" then
-      reject "the increment is not `v + k` (it is not `trappingAdd`)";
-    match args with
-    | [base; amount] ->
-       (match var_reference base with
-        | Some (n, ty) when ident_string n = v && same_type ty vty -> ()
-        | _ ->
-           reject
-             "the increment's first operand is not the induction variable");
-       (match integer_literal amount with
-        | Some k when Z.sign k > 0 -> k
-        | Some _ -> reject "the increment is not positive"
-        | None -> reject "the increment is not an integer literal")
-    | _ ->
-       reject "the increment is not a two-operand `v + k`"
-  in
-  let step =
-    match strip_casts rhs with
-    | TFuncall (_, qid, args, _, _) ->
-       step_call qid args
-    | TMethodCall (_, qid, _, args, _, _) ->
-       step_call qid args
-    | _ ->
-       reject "the increment is not `v := v + k`"
-  in
-  (match bound with
-   | `Literal n ->
-      if not (Z.leq (Z.add n step) max_value) then
-        reject
-          (Printf.sprintf
-             "the bound plus the step (%s + %s) exceeds the type's maximum, so the increment could wrap before the guard fails"
-             (Z.to_string n) (Z.to_string step))
-   | `Variable (bname, op) ->
-      if op <> LessThan then
-        reject
-          "a variable upper bound is admitted only with a strict `<` (with `<=` a bound at the type's maximum would wrap)";
-      if not (Z.equal step Z.one) then
-        reject "a variable upper bound is admitted only with a step of exactly 1";
-      let b = ident_string bname in
-      if b = v then
-        reject "the guard compares the induction variable with itself";
-      for k = 0 to rest_count - 1 do
-        if assigns_name b items.(k) then
-          reject
-            (Printf.sprintf
-               "the guard's upper bound `%s` is reassigned in the loop body, so it does not bound the iterations"
-               b)
-      done)
 
 (* Pragma rule: package modules cannot perform unmediated I/O. Liquid
    contracts are pure specifications and are allowed. *)
@@ -481,7 +159,8 @@ let rec expr_edges (module_name: module_name) (e: texpr): node list =
        "`@embed` performs unmediated foreign code execution: package modules may not embed code"
 
 (* Collect the call-graph edges of one statement, rejecting `while` (rule 1)
-   on sight. *)
+   on sight: only a fold or a finite-range `for` iterates in a package
+   module. *)
 let rec stmt_edges (module_name: module_name) (s: tstmt): node list =
   match s with
   | TSkip _ ->
@@ -500,9 +179,12 @@ let rec stmt_edges (module_name: module_name) (s: tstmt): node list =
   | TCase (_, e, whens, _) ->
      (expr_edges module_name e)
      @ (List.concat_map (fun (TypedWhen (_, _, body)) -> stmt_edges module_name body) whens)
-  | TWhile (_, cond, body) ->
-     check_bounded_while module_name cond body;
-     (expr_edges module_name cond) @ (stmt_edges module_name body)
+  | TWhile _ ->
+     violation module_name "rule 1"
+       ("`while` loop: package modules iterate by fold only — a structurally \
+         descending recursion (the `Liquid_Fold` discipline) or a bounded `for` \
+         — because a counting `while` bounds its iterations with a mutable \
+         variant instead of a measure on the data; rewrite the loop as a fold")
   | TFor (_, _, lo, hi, body) ->
      (expr_edges module_name lo) @ (expr_edges module_name hi) @ (stmt_edges module_name body)
   | TBorrow { body; _ } ->

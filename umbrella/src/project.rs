@@ -17,6 +17,8 @@ use austral_cranelift_bridge::capstd_mod::caps::{FsRights, RootGrant};
 use austral_cranelift_bridge::netstd_mod::{Endpoint, IpNet, NetPolicy};
 use serde::Deserialize;
 
+use crate::frontend::Hardening;
+
 /// The only schema version this build understands.
 pub const SCHEMA_VERSION: u32 = 1;
 
@@ -180,6 +182,56 @@ pub struct NetworkCapability {
     /// Connect and per-IO deadline.
     #[serde(default)]
     pub timeout_ms: Option<u64>,
+}
+
+/// U26: the compile posture a project requests. Absent from the document
+/// means the unhardened posture the driver has always used; present, it is
+/// passed to the front-end as explicit flags and environment, and it is part
+/// of the front-end cache key (`umbrella.frontend-cache/2`), so a hardened
+/// artifact can never be answered by an unhardened entry.
+///
+/// The two switches are the ones that shape the artifact: checked memory
+/// (`--lfi-sandbox`) and the package totality pass (`--pkg-totality=true`),
+/// whose iteration discipline is the structural fold. The audit policy is
+/// carried as data for the same reason: `AVM_LFI_ALLOW`/`DENY` can only
+/// tighten admission, so a project naming them is stating a stricter build,
+/// and the driver must not lose that by inheriting a different environment.
+#[derive(Debug, Default, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Compile {
+    /// `--lfi-sandbox`: emit checked memory (`__sandbox_load`/`__sandbox_store`).
+    #[serde(default)]
+    pub sandbox: bool,
+    /// `--pkg-totality=true`: run the package totality pass.
+    #[serde(default)]
+    pub totality: bool,
+    /// `AVM_LFI_ALLOW`: the allowed call names. An empty list admits nothing
+    /// and is not the same as omitting the field, which inherits the
+    /// deployment's ambient policy.
+    #[serde(default)]
+    pub lfi_allow: Option<Vec<String>>,
+    /// `AVM_LFI_DENY`: extra forbidden names, on top of the built-in table.
+    #[serde(default)]
+    pub lfi_deny: Option<Vec<String>>,
+}
+
+impl Compile {
+    /// The front-end posture this block requests, with any field it does not
+    /// name taken from `ambient` (the deployment's policy and no switch).
+    pub fn hardening(&self, ambient: Hardening) -> Hardening {
+        Hardening {
+            sandbox: self.sandbox,
+            totality: self.totality,
+            allow: match &self.lfi_allow {
+                Some(names) => Some(names.join(":")),
+                None => ambient.allow,
+            },
+            deny: match &self.lfi_deny {
+                Some(names) => Some(names.join(":")),
+                None => ambient.deny,
+            },
+        }
+    }
 }
 
 /// The provider ABI a document declares: its `rs_*` grants that are not
@@ -405,10 +457,26 @@ pub struct Project {
     /// `rs_cap_*` verb refuses.
     #[serde(default)]
     pub capabilities: Option<Capabilities>,
+    /// U26: the compile posture. Absent means the unhardened defaults.
+    #[serde(default)]
+    pub compile: Option<Compile>,
     /// The features the caller asked cargo for. Not a document field: the
     /// command line supplies it, and the trust gate compares it with the pin.
     #[serde(skip)]
     pub requested_features: Vec<String>,
+}
+
+impl Project {
+    /// U26: the compile posture this document requests, with any policy field
+    /// it does not name taken from the deployment's environment. A document
+    /// with no `compile` block gets exactly the unhardened posture the driver
+    /// used before the block existed.
+    pub fn hardening(&self) -> Hardening {
+        match &self.compile {
+            Some(compile) => compile.hardening(Hardening::none()),
+            None => Hardening::none(),
+        }
+    }
 }
 
 /// Parse and validate a project document. Errors are diagnostics, not a
@@ -440,6 +508,7 @@ pub fn parse(path: &Path, text: &str) -> Result<Project, String> {
             "trusted",
             "capabilities",
             "identity",
+            "compile",
         ],
         &mut unknown,
     );
@@ -447,6 +516,12 @@ pub fn parse(path: &Path, text: &str) -> Result<Project, String> {
     reject_unknown_in(&value, "identity", &["user"], &mut unknown);
     reject_unknown_in(&value, "build", &["allowed", "crate"], &mut unknown);
     reject_unknown_in(&value, "load", &["allowed", "providers"], &mut unknown);
+    reject_unknown_in(
+        &value,
+        "compile",
+        &["sandbox", "totality", "lfi_allow", "lfi_deny"],
+        &mut unknown,
+    );
     reject_unknown_in(
         &value,
         "capabilities",
@@ -579,6 +654,28 @@ fn validate(path: &Path, p: &Project) -> Result<(), String> {
     }
     if p.module.sources.is_empty() {
         problems.push("`module.sources` is empty".to_string());
+    }
+    // U26: the audit policy is handed to the compiler as one colon-separated
+    // variable, so a list entry that is empty or already contains a separator
+    // would silently change which names are in force.
+    if let Some(compile) = &p.compile {
+        for (field, names) in [
+            ("compile.lfi_allow", &compile.lfi_allow),
+            ("compile.lfi_deny", &compile.lfi_deny),
+        ] {
+            if let Some(names) = names {
+                for (i, name) in names.iter().enumerate() {
+                    if name.trim().is_empty() {
+                        problems.push(format!("`{field}[{i}]` is empty"));
+                    } else if name.contains(':') || name.chars().any(char::is_whitespace) {
+                        problems.push(format!(
+                            "`{field}[{i}]` ({name:?}) must be one call name: the compiler \
+                             joins the list with `:` and splits on whitespace"
+                        ));
+                    }
+                }
+            }
+        }
     }
     if p.build.allowed && p.build.krate.is_none() {
         problems.push("`build.allowed` is true but `build.crate` is absent".to_string());
@@ -1141,5 +1238,58 @@ mod tests {
             let error = parse(p(), &document).expect_err("malformed network capability");
             assert!(error.contains(needle), "{error}");
         }
+    }
+
+    /// U26: a `compile` block is the hardened profile's request. It is part of
+    /// the strict schema (unknown fields named by section) and it converts to
+    /// the single posture the front-end and its cache key take.
+    #[test]
+    fn a_compile_block_requests_the_hardening_posture() {
+        let text = BASE.replace(
+            "\"grants\"",
+            "\"compile\": {\"sandbox\": true, \"totality\": true, \
+             \"lfi_allow\": [\"uk_version\", \"uz_verify\"], \"lfi_deny\": [\"au_abort\"]},\n        \"grants\"",
+        );
+        let doc = parse(p(), &text).expect("a compile block is part of the schema");
+        let hardening = doc.hardening();
+        assert!(hardening.sandbox);
+        assert!(hardening.totality);
+        // The compiler reads one colon-separated variable, so the list is
+        // joined exactly once, here.
+        assert_eq!(hardening.allow.as_deref(), Some("uk_version:uz_verify"));
+        assert_eq!(hardening.deny.as_deref(), Some("au_abort"));
+    }
+
+    #[test]
+    fn a_document_without_a_compile_block_is_unhardened() {
+        let doc = parse(p(), BASE).expect("valid");
+        let hardening = doc.hardening();
+        assert!(!hardening.sandbox, "a missing block must not request checked memory");
+        assert!(!hardening.totality, "a missing block must not request the totality pass");
+    }
+
+    #[test]
+    fn an_empty_or_separator_bearing_policy_name_is_refused() {
+        for (literal, needle) in [
+            ("\"\"", "`compile.lfi_allow[0]` is empty"),
+            ("\"uk_a:uk_b\"", "must be one call name"),
+        ] {
+            let text = BASE.replace(
+                "\"grants\"",
+                &format!("\"compile\": {{\"lfi_allow\": [{literal}]}},\n        \"grants\""),
+            );
+            let error = parse(p(), &text).expect_err("a malformed policy name must fail");
+            assert!(error.contains(needle), "{error}");
+        }
+    }
+
+    #[test]
+    fn an_unknown_compile_field_is_refused_by_section() {
+        let text = BASE.replace(
+            "\"grants\"",
+            "\"compile\": {\"sandboxx\": true},\n        \"grants\"",
+        );
+        let error = parse(p(), &text).expect_err("unknown field must fail");
+        assert!(error.contains("compile.sandboxx"), "{error}");
     }
 }

@@ -1,0 +1,12 @@
+{
+  "module": "Test",
+  "kind": "Generic Error",
+  "text": [
+    {
+      "type": "text",
+      "content": "Package totality violation in module `Test` (rule 1): `while` loop: package modules iterate by fold only — a structurally descending recursion (the `Liquid_Fold` discipline) or a bounded `for` — because a counting `while` bounds its iterations with a mutable variant instead of a measure on the data; rewrite the loop as a fold"
+    }
+  ],
+  "span": null,
+  "context": null
+}

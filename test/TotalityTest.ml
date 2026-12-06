@@ -8,7 +8,7 @@
 (* Unit tests for the avm-pkg package totality pass (lib/Totality.ml).
 
    The pass runs over the *typed* AST, so the tests hand-build typed
-   modules: enough to pin every rule of the v1 checker (while rejection,
+   modules: enough to pin every rule of the v1 checker (fold-only iteration,
    intra-module cycle rejection, foreign/embed/fptr rejection) plus one
    module that must be accepted because every one of its constructs is
    provably bounded. *)
@@ -67,14 +67,19 @@ let expect_rejection (m: typed_module) (what: string): unit =
   | Austral_error _ ->
      ()
 
-(* ── rule 1: while ─────────────────────────────────────────────────── *)
+(* ── rule 1: fold-based iteration only ─────────────────────────────── *)
+
+(* A `while` is rejected whatever its guard or its body: the counting-loop
+   admission the pass used to carry is withdrawn (owner decision 2026-12-06),
+   because termination by a mutable variant is a runtime fuel budget, not a
+   structural measure. The two shapes below are exactly the ones that used to
+   be *accepted*, which is what makes these regression tests rather than a
+   restatement of `TBoolConstant true`. *)
 
 let test_while_rejected _ =
   let id = fresh_decl_id () in
   let body = TWhile (simplespan "w", TBoolConstant true, TSkip (simplespan "s")) in
   expect_rejection (module_of [fn id "build" body]) "a `while` loop"
-
-(* ── rule 1, the admitted shape: a counting loop ───────────────────── *)
 
 (* `i := i + k` as the compiler types it: a `trappingAdd` call whose result
    is spilled into a temporary, then assigned to `i`. The guard is the last
@@ -89,15 +94,18 @@ let trapping_add (var: string) (amount: string) (ty: Type.ty): texpr =
      [TCast (TLocalVar (sid var, ty), ty); TCast (TIntConstant amount, ty)],
      ty, bindings)
 
+(* The withdrawn literal-bound counting loop: `i` starts below a literal
+   bound, steps by a positive constant without a branch, and recomputes the
+   guard last. It was the admitted shape; it is now a rejection. *)
 let counting_loop
-      ?(ty: Type.ty = int_ty) ?(op = LessThan) ?(bound = "10") ?(step = "1")
+      ?(ty: Type.ty = int_ty) ?(bound = "10") ?(step = "1")
       (rest: tstmt list): tstmt =
   let tmp = sid "_t" and spill = sid "_u" in
   let body =
     List.fold_right
       (fun s acc -> TBlock (simplespan "b", s, acc))
       rest
-      (TAssignTmp (tmp, TComparison (op, TLocalVar (sid "i", ty), TIntConstant bound)))
+      (TAssignTmp (tmp, TComparison (LessThan, TLocalVar (sid "i", ty), TIntConstant bound)))
   in
   TWhile (simplespan "w", TTemporary (tmp, Type.Boolean),
           TBlock (simplespan "b",
@@ -109,25 +117,26 @@ let counting_loop
 let loop_function (body: tstmt): typed_module =
   module_of [fn (fresh_decl_id ()) "count" body]
 
-(* A loop bounded by a value parameter (`n`), which the typed AST reads as
-   `TParamVar`: the shape that makes a caller-supplied bound real. *)
-let variable_bound_loop
-      ?(ty: Type.ty = int_ty) ?(bounds: string = "n") ?(op = LessThan)
-      ?(step = "1") (rest: tstmt list): tstmt =
+let test_counting_loop_rejected _ =
+  expect_rejection (loop_function (counting_loop []))
+    "a counting `while` loop (the withdrawn admitted shape)"
+
+(* The withdrawn variable-bound counting loop: `while i < n`, `i := i + 1`. *)
+let variable_bound_loop (rest: tstmt list): tstmt =
   let tmp = sid "_t" and spill = sid "_u" in
   let body =
     List.fold_right
       (fun s acc -> TBlock (simplespan "b", s, acc))
       rest
       (TAssignTmp
-         (tmp, TComparison (op, TLocalVar (sid "i", ty),
-                            TParamVar (sid bounds, ty))))
+         (tmp, TComparison (LessThan, TLocalVar (sid "i", int_ty),
+                            TParamVar (sid "n", int_ty))))
   in
   TWhile (simplespan "w", TTemporary (tmp, Type.Boolean),
           TBlock (simplespan "b",
-                  TLetTmp (spill, ty, trapping_add "i" step ty),
+                  TLetTmp (spill, int_ty, trapping_add "i" "1" int_ty),
                   TBlock (simplespan "b",
-                          TAssignVar (simplespan "a", qid "i", TTemporary (spill, ty)),
+                          TAssignVar (simplespan "a", qid "i", TTemporary (spill, int_ty)),
                           body)))
 
 let loop_function_with_bound (body: tstmt): typed_module =
@@ -135,110 +144,10 @@ let loop_function_with_bound (body: tstmt): typed_module =
     [fn_with_params (fresh_decl_id ()) "count"
        [Type.ValueParameter (sid "n", int_ty)] body]
 
-let test_counting_loop_accepted _ =
-  Totality.check_module (loop_function (counting_loop []))
-
-let test_counting_loop_with_le_and_a_larger_step_accepted _ =
-  let ty = Type.Integer (Type.Unsigned, Type.Width32) in
-  Totality.check_module
-    (loop_function (counting_loop ~ty ~op:LessThanOrEqual ~bound:"3" ~step:"2" []))
-
-let test_loop_without_an_increment_rejected _ =
-  (* The body recomputes the guard but nothing ever moves the variable. *)
-  let tmp = sid "_t" in
-  let body =
-    TWhile (simplespan "w", TTemporary (tmp, Type.Boolean),
-            TAssignTmp (tmp, TComparison (LessThan, TLocalVar (sid "i", int_ty),
-                                          TIntConstant "10")))
-  in
-  expect_rejection (loop_function body)
-    "a loop whose body never changes its guard variable"
-
-let test_loop_with_a_zero_step_rejected _ =
+let test_variable_bound_loop_rejected _ =
   expect_rejection
-    (loop_function (counting_loop ~step:"0" []))
-    "a loop that adds zero"
-
-let test_loop_that_could_wrap_rejected _ =
-  (* Int8 tops out at 127; a step of 2 from a bound of 127 can wrap. *)
-  let ty = Type.Integer (Type.Signed, Type.Width8) in
-  expect_rejection
-    (loop_function (counting_loop ~ty ~bound:"127" ~step:"2" []))
-    "a loop whose bound plus step exceeds the integer's range"
-
-let test_loop_with_a_store_rejected _ =
-  (* A store through a borrow could reach the induction variable; this pass
-     does not track that aliasing, so any store disqualifies the loop. *)
-  let store =
-    TAssign (simplespan "s", TLocalVar (sid "p", int_ty), TIntConstant "0")
-  in
-  expect_rejection (loop_function (counting_loop [store]))
-    "a loop body that stores through a reference"
-
-let test_loop_with_a_variable_bound_accepted _ =
-  (* `while i < n` with `i := i + 1`: the last iteration has `i < n`, and
-     `n` is of `i`'s type, so `i + 1` cannot wrap before the guard fails. *)
-  Totality.check_module (loop_function_with_bound (variable_bound_loop []))
-
-let test_loop_with_a_variable_bound_and_le_rejected _ =
-  (* With `<=`, `n` could be the type's maximum and the increment would
-     wrap before the guard fails. *)
-  expect_rejection
-    (loop_function_with_bound
-       (variable_bound_loop ~op:LessThanOrEqual []))
-    "a variable bound with `<=`"
-
-let test_loop_with_a_variable_bound_and_a_larger_step_rejected _ =
-  (* The wrap argument needs a step of exactly one. *)
-  expect_rejection
-    (loop_function_with_bound (variable_bound_loop ~step:"2" []))
-    "a variable bound with a step of two"
-
-let test_loop_with_a_reassigned_variable_bound_rejected _ =
-  (* If the body widens the bound, the guard no longer counts down. *)
-  let widen =
-    TAssignVar (simplespan "a", qid "n", TIntConstant "100")
-  in
-  expect_rejection
-    (loop_function_with_bound (variable_bound_loop [widen]))
-    "a loop whose guard bound is reassigned in its body"
-
-let test_loop_with_a_variable_bound_of_another_type_rejected _ =
-  (* A bound of a different width would compare by conversion; the wrap
-     argument needs the same type, so it is refused. *)
-  let tmp = sid "_t" in
-  let narrower = Type.Integer (Type.Signed, Type.Width32) in
-  let body =
-    TWhile (simplespan "w", TTemporary (tmp, Type.Boolean),
-            TBlock (simplespan "b",
-                    TLetTmp (sid "_u", int_ty, trapping_add "i" "1" int_ty),
-                    TBlock (simplespan "b",
-                            TAssignVar (simplespan "a", qid "i",
-                                        TTemporary (sid "_u", int_ty)),
-                            TAssignTmp
-                              (tmp, TComparison (LessThan, TLocalVar (sid "i", int_ty),
-                                                 TParamVar (sid "n", narrower))))))
-  in
-  expect_rejection (loop_function_with_bound body)
-    "a loop whose bound has a different integer type"
-
-let test_loop_with_the_increment_inside_a_branch_rejected _ =
-  let tmp = sid "_t" and spill = sid "_u" in
-  let increment =
-    TAssignVar (simplespan "a", qid "i", TTemporary (spill, int_ty))
-  in
-  let body =
-    TWhile (simplespan "w", TTemporary (tmp, Type.Boolean),
-            TBlock (simplespan "b",
-                    TLetTmp (spill, int_ty, trapping_add "i" "1" int_ty),
-                    TBlock (simplespan "b",
-                            TIf (simplespan "i", TBoolConstant true, increment,
-                                 TSkip (simplespan "s")),
-                            TAssignTmp (tmp, TComparison (LessThan, TLocalVar (sid "i", int_ty),
-                                                          TIntConstant "10")))))
-  in
-  expect_rejection (loop_function body)
-    "a loop whose increment can be skipped by a branch"
+    (loop_function_with_bound (variable_bound_loop []))
+    "a variable-bound counting `while` loop (also withdrawn)"
 
 (* ── rule 2: recursion ─────────────────────────────────────────────── *)
 
@@ -561,26 +470,8 @@ let test_non_package_constructs_untouched _ =
 let suite =
   "Totality" >::: [
       "while loop rejected" >:: test_while_rejected;
-      "counting loop accepted" >:: test_counting_loop_accepted;
-      "counting loop with <= and a larger step accepted"
-      >:: test_counting_loop_with_le_and_a_larger_step_accepted;
-      "loop without an increment rejected"
-      >:: test_loop_without_an_increment_rejected;
-      "loop with a zero step rejected" >:: test_loop_with_a_zero_step_rejected;
-      "loop that could wrap rejected" >:: test_loop_that_could_wrap_rejected;
-      "loop with a store rejected" >:: test_loop_with_a_store_rejected;
-      "loop with a variable bound accepted"
-      >:: test_loop_with_a_variable_bound_accepted;
-      "loop with a variable bound and <= rejected"
-      >:: test_loop_with_a_variable_bound_and_le_rejected;
-      "loop with a variable bound and a larger step rejected"
-      >:: test_loop_with_a_variable_bound_and_a_larger_step_rejected;
-      "loop with a reassigned variable bound rejected"
-      >:: test_loop_with_a_reassigned_variable_bound_rejected;
-      "loop with a variable bound of another type rejected"
-      >:: test_loop_with_a_variable_bound_of_another_type_rejected;
-      "loop with the increment inside a branch rejected"
-      >:: test_loop_with_the_increment_inside_a_branch_rejected;
+      "counting loop rejected" >:: test_counting_loop_rejected;
+      "variable-bound counting loop rejected" >:: test_variable_bound_loop_rejected;
       "self recursion rejected" >:: test_self_recursion_rejected;
       "structural descent accepted" >:: test_structural_descent_accepted;
       "structural descent with unchanged parameter accepted"

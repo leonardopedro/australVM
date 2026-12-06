@@ -909,12 +909,16 @@ fn main() {
     // part of it when a build is authorized, because only then is a provider
     // build cached; a prebuilt provider is identified by the adapter digest.
     let cache_root = cli.cache_dir.clone();
-    // U25/§2.7: the hardening posture is one explicit input, shared by the
-    // cache key and the compile. `none()` carries the deployment's LFI audit
-    // policy forward (it can only tighten); the checked-memory and totality
-    // switches are a hardened profile's to request, and until then they are
-    // off — never inherited from the shell.
-    let hardening = frontend::Hardening::none();
+    // U25/§2.7 + U26: the hardening posture is one explicit input, shared by
+    // the cache key and the compile. A project document that states a
+    // `compile` block requests its switches and policy; otherwise (or with no
+    // document) the unhardened posture applies, carrying only the deployment's
+    // LFI audit policy forward — which can only tighten. Neither the switches
+    // nor a lowering choice is ever inherited from the shell.
+    let hardening = planned
+        .as_ref()
+        .map(|(doc, _)| doc.hardening())
+        .unwrap_or_else(frontend::Hardening::none);
     let provider_inputs = if build_allowed {
         Some(cache::ProviderInputs {
             request: build_request.clone(),

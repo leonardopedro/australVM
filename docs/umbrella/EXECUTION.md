@@ -3835,3 +3835,67 @@ totality, a deny extension and unset-vs-empty allowlist each move the key);
 is the driver's only construction — so the seam is exercised by tests, not by a
 shipped profile. `U26` owns the profile that sets them, and `AVM_LFI_ALLOW`/
 `DENY` are still the deployment's, not a project document field.
+
+### U26 — the hardened compile profile, and fold-only totality (2026-12-06)
+
+A project can now request the hardened posture rather than the driver guessing
+it. The strict schema gained a `compile` block:
+
+```json
+"compile": {"sandbox": true, "totality": true,
+            "lfi_allow": ["uk_version", "uz_verify"], "lfi_deny": ["au_abort"]}
+```
+
+`Project::hardening()` converts it to the single `frontend::Hardening` value the
+front-end and its cache key take (U25's seam), with any field it does not name
+taken from the deployment's environment; a document with no block is exactly the
+unhardened posture. `lfi_allow`/`lfi_deny` are joined once, in the schema, into
+the compiler's colon-separated `AVM_LFI_ALLOW`/`DENY`, and an empty or
+separator-bearing name is a validation error instead of a silent change of which
+names are in force. The section is strict like the rest: an unknown field is
+refused by section (`compile.sandboxx`). `main` derives the posture from the
+preflighted document *before* the cache key, so the flags and the key move
+together.
+
+**The totality rule is now fold-only** (`lib/Totality.ml`, owner decision
+2026-12-06). The counting-`while` admission was withdrawn: termination by a
+mutable variant is a runtime fuel budget, not a structural measure. Iteration
+must be a fold — structural descent (the `Liquid_Fold` discipline also enforced
+by `lib/liquid/TotalityCheck.ml` T2) or a finite-range `for`. The rule-1
+machinery (`check_bounded_while` and its guard/variant helpers) is deleted
+rather than left dormant, so no code path can re-admit a counting loop.
+
+Measured 2026-12-06, this host (aarch64):
+
+- `cargo test --locked --offline --lib -- project::` → **22 passed**, including
+  the four new schema/posture tests (block conversion, no block = unhardened,
+  empty/separator-bearing policy name refused, unknown field named by section).
+- `cargo test --locked --offline --test cli --
+  a_project_compile_block_reaches_the_front_end_as_flags` → **1 passed**: a
+  project with the block above reaches a recording front-end with
+  `--lfi-sandbox`, `--pkg-totality=true`, `AVM_LFI_SANDBOX=1`,
+  `AVM_LFI_ALLOW=uk_version:uz_verify` and no fuel budget.
+- `dune build test/TotalityTest.exe` under `nix develop "git+file://$PWD#ocaml"`
+  → exit 0; `TotalityTest.exe` → **22 tests, OK**. The file drops the eight
+  counting-loop shape tests and the two acceptances, keeping three rejection
+  tests — a constant-guard `while`, the *former* literal-bound counting loop and
+  the *former* variable-bound one. The withdrawn shapes are the regression.
+- `make bridge` (needed: `safestos/cranelift/src/cps.rs` was newer than the
+  release `.so`, and the compiler link failed on `hardware_bounds_gate`), then
+  `python3 test-programs/runner.py 029-pkg-totality` → **6/6 pass**.
+  `004-bounded-loop` is now a runnable `for` fold (`for i from 0 to 9`, whose
+  `to` bound is inclusive — the first version wrote `to 10` and the fixture
+  caught the off-by-one by exiting 1); `006-variable-bound-loop` and
+  `005-refuse-variable-bound` pin the withdrawal's exact stderr.
+
+**Gap:** `scripts/check-deltanet-tail-fold` cannot run here — its
+`$UNFER_LOGOS_BIN` (`../unfer/target/debug/logos`) is absent — so its
+`Accumulator` probe was compiled by hand instead: the module with the appended
+`probe` still compiles under the script's new flag set (no `--pkg-totality` for
+the harness-bearing copy; the fold claim is on the `Extracted` copy), exit 0,
+1024-byte CPS, all three exports. The script's own end-to-end run is unmeasured
+on this host.
+
+**Limit:** this hardens the *compile*. The LFI `.avm` cell linking, `cps_worker`
+IPC and Cedar capability handoff in U26's accept criterion remain open, and an
+`untrusted-native` profile is still refused by preflight.
