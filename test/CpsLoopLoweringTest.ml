@@ -27,11 +27,12 @@ let source_module ~name functions =
      assert_failure
        ("loop fixture failed the frontend:\n" ^ Error.render_error_to_plain e)
 
-(* UL5's producer writes one rows file per module. `AUSTRAL_REFINEMENT_ROWS` is
-   the directory, so a suite run refreshes every module's rows at once instead
-   of the last test to run overwriting the others. *)
+(* UL5's producer writes one rows file per module. `AUSTRAL_REFINEMENT_ROWS_DIR`
+   is the directory (the gate's own `AUSTRAL_REFINEMENT_ROWS` names a single
+   file), so a suite run refreshes every module's rows at once instead of the
+   last test to run overwriting the others. *)
 let write_rows json module_name =
-  match Sys.getenv_opt "AUSTRAL_REFINEMENT_ROWS" with
+  match Sys.getenv_opt "AUSTRAL_REFINEMENT_ROWS_DIR" with
   | Some dir when String.trim dir <> "" ->
       let oc = open_out (Filename.concat (String.trim dir) (module_name ^ ".json")) in
       output_string oc json;
