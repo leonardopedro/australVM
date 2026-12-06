@@ -107,10 +107,41 @@ def check_arena(arena: dict) -> None:
             "the compiler is outside the bound it imposes on modules")
 
 
+def check_loop(loop: dict) -> None:
+    """P1's figures: the count, its measure, and the host's `StepMax`.
+
+    The measure must be one more than the count — that is the premise
+    `p1_the_iterations_are_within_measure` takes (`steps + 1 <= measure`) — and
+    with a declared budget the measure must fit it, which is the ledger's
+    `a_loops_measure_is_within_the_step_bound` read for this loop.
+    """
+    for key in ("loop", "iterations", "measure"):
+        if key not in loop:
+            raise RowError(f"loop row is missing `{key}`: {loop}")
+    iterations, measure = loop["iterations"], loop["measure"]
+    if iterations < 0:
+        raise RowError(f"{loop['loop']}: {iterations} iteration(s) is negative")
+    if measure != iterations + 1:
+        raise RowError(
+            f"{loop['loop']}: measure {measure} is not iterations + 1 ({iterations + 1}); "
+            "one iteration spends one unit of the measure")
+    budget = loop.get("step_max")
+    if budget is None:
+        return
+    if budget < 0:
+        raise RowError(f"{loop['loop']}: StepMax {budget} is negative")
+    if measure > budget:
+        raise RowError(
+            f"{loop['loop']}: measure {measure} exceeds StepMax {budget}: the lowering "
+            "would not reach Return in time")
+
+
 def load(rows_path: pathlib.Path) -> dict:
     rows = json.loads(rows_path.read_text())
     for span in rows.get("spans", []):
         check_span(span)
+    for loop in rows.get("loops", []):
+        check_loop(loop)
     if "arena" in rows:
         check_arena(rows["arena"])
     return rows
@@ -152,6 +183,11 @@ def facts(rows: dict) -> tuple[list[str], list[str]]:
         terms.append(f"term span_{i}: Row;\n")
         terms.append(f"term tile_{i}: Row;\n")
         axioms.append(f"axiom ends_{i}: $ ends span_{i} tile_{i} $;\n")
+    for i, _loop in enumerate(rows.get("loops", [])):
+        terms.append(f"term loop_{i}: Row;\n")
+        axioms.append(
+            f"axiom loop_{i}_spends_one: $ le (plus (steps loop_{i}) one) "
+            f"(measure loop_{i}) $;\n")
     arena = rows.get("arena")
     if arena:
         terms.append("term pass_row: Row;\n")
@@ -177,6 +213,41 @@ def theorems(rows: dict) -> list[tuple[str, str]]:
         out.append((
             f"theorem span_len_{i}: $ le zero (len span_{i}) $",
             "(le_zero)",
+        ))
+    if rows.get("loops"):
+        # The two cores a P1 row is checked against, copied with their proofs from
+        # `mm0/refinement_ledger.mm0`'s §"the rows' cores": an instance stands
+        # alone, so the arithmetic it cites has to be in it. `scripts/
+        # refinement-ledger-mm0` is the ledger's source; a change there that these
+        # two no longer state is a drift the gate catches, because the instance
+        # stops compiling.
+        out.append((
+            "theorem p1_the_iterations_are_within_measure (l: Row)\n"
+            "  (h: $ le (plus (steps l) one) (measure l) $):\n"
+            "  $ le (steps l) (measure l) $",
+            "(le_trans (le_plus_left) (h))",
+        ))
+        out.append((
+            "theorem p1_a_loop_fits_the_step_bound (l: Row)\n"
+            "  (h: $ le (plus (steps l) one) (measure l) $):\n"
+            "  $ le (steps l) step_max $",
+            "(le_trans (p1_the_iterations_are_within_measure (h))"
+            " (a_loops_measure_is_within_the_step_bound))",
+        ))
+    for i, loop in enumerate(rows.get("loops", [])):
+        out.append((
+            f"-- {loop['loop']}: for ... from {loop['from']} to {loop['to']} runs "
+            f"{loop['iterations']} time(s)",
+            "",
+        ))
+        out.append((
+            f"theorem loop_{i}_within_measure: $ le (steps loop_{i}) "
+            f"(measure loop_{i}) $",
+            f"(p1_the_iterations_are_within_measure (loop_{i}_spends_one))",
+        ))
+        out.append((
+            f"theorem loop_{i}_fits_the_step_bound: $ le (steps loop_{i}) step_max $",
+            f"(p1_a_loop_fits_the_step_bound (loop_{i}_spends_one))",
         ))
     if rows.get("arena"):
         arena = rows["arena"]
@@ -295,9 +366,24 @@ def selftest() -> int:
             print(f"[FAIL] selftest: the ground edge accepted {what}")
         except RowError:
             refused += 1
+    loop_good = {"loop": "M.f i", "iterations": 11, "measure": 12, "step_max": 1024}
+    check_loop(loop_good)
+    check_loop({"loop": "M.f i", "iterations": 11, "measure": 12, "step_max": None})
+    loop_cases = {
+        "a measure that is not iterations + 1": {**loop_good, "measure": 11},
+        "a negative iteration count": {**loop_good, "iterations": -1, "measure": 0},
+        "a measure over StepMax": {**loop_good, "measure": 2048, "step_max": 1024},
+        "a negative StepMax": {**loop_good, "step_max": -1},
+    }
+    for what, loop in loop_cases.items():
+        try:
+            check_loop(loop)
+            print(f"[FAIL] selftest: the ground edge accepted {what}")
+        except RowError:
+            refused += 1
     check_arena({"bytes": 16, "cap": None})
     check_arena({"bytes": 16, "cap": 32})
-    expected = len(span_cases) + len(arena_cases)
+    expected = len(span_cases) + len(arena_cases) + len(loop_cases)
     if refused != expected:
         print(f"[FAIL] selftest: {refused}/{expected} bad row(s) refused")
         return 1

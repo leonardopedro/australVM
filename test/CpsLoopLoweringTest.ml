@@ -27,6 +27,17 @@ let source_module ~name functions =
      assert_failure
        ("loop fixture failed the frontend:\n" ^ Error.render_error_to_plain e)
 
+(* UL5's producer writes one rows file per module. `AUSTRAL_REFINEMENT_ROWS` is
+   the directory, so a suite run refreshes every module's rows at once instead
+   of the last test to run overwriting the others. *)
+let write_rows json module_name =
+  match Sys.getenv_opt "AUSTRAL_REFINEMENT_ROWS" with
+  | Some dir when String.trim dir <> "" ->
+      let oc = open_out (Filename.concat (String.trim dir) (module_name ^ ".json")) in
+      output_string oc json;
+      close_out oc
+  | _ -> ()
+
 (* The body the fixture's loop lowers to; find the one While it contains. *)
 let rec find_while (s: CpsGen.cps_stmt): CpsGen.cps_expr option =
   match s with
@@ -374,12 +385,7 @@ let test_the_refinement_rows_report_the_tile _ =
       (MonoModule (tile_module_name, [ decl ]))
   in
   let json = Yojson.Basic.to_string rows in
-  (match Sys.getenv_opt "AUSTRAL_REFINEMENT_ROWS" with
-   | Some path when String.trim path <> "" ->
-       let oc = open_out (String.trim path) in
-       output_string oc json;
-       close_out oc
-   | _ -> ());
+  write_rows json "Tiles";
   (* f64: index 0 is byte 0 and index 3 is byte 24, of a 32-byte extent. *)
   assert_bool json (contains json "\"clause\":\"P3\"");
   assert_bool json (contains json "\"tile\":\"reg t\"");
@@ -388,6 +394,35 @@ let test_the_refinement_rows_report_the_tile _ =
   (* The arena is the plan's own figure against the host's declared ceiling. *)
   assert_bool json (contains json "\"clause\":\"P6\"");
   assert_bool json (contains json "\"cap\":4096")
+
+(* P1's rows come from the loops whose count is a number: `for i from A to B`
+   with literal endpoints runs `B - A + 1` times. The measure is one more than
+   the count, which is the premise `p1_the_iterations_are_within_measure` takes
+   (`steps + 1 <= measure`), and `StepMax` is the host's budget — a parameter,
+   so an absent one leaves `null` and the producer refuses the claim. *)
+let test_the_refinement_rows_report_a_loop _ =
+  let _env, mono = source_module ~name:"LoopRows" loop_fixture in
+  let (funcs, _) = Compiler_cps.compile_module_cps mono in
+  (if Sys.getenv_opt "AUSTRAL_DEBUG_CPS" <> None then
+     List.iter (fun (f: CpsGen.function_def) ->
+       Printf.eprintf "=== %s\n%s\n%!" f.CpsGen.name (CpsGen.string_of_stmt f.CpsGen.body)) funcs);
+  let loops = RefinementRows.loop_rows ~step_max:1024 ~module_name:"LoopRows" funcs in
+  let rows =
+    RefinementRows.merge (HardwareBoundsGate.refinement_rows_json mono) loops
+  in
+  let json = Yojson.Basic.to_string rows in
+  write_rows json "LoopRows";
+  assert_bool json (contains json "\"clause\":\"P1\"");
+  (* `countTen` is `for i from 0 to 10`: eleven iterations, measure twelve. *)
+  assert_bool json
+    (contains json
+       "{\"clause\":\"P1\",\"loop\":\"LoopRows.countTen i\",\"from\":0,\"to\":10,\
+        \"iterations\":11,\"measure\":12,\"step_max\":1024}");
+  (* `countZero` is `for i from 0 to 0`: one iteration, not zero. *)
+  assert_bool json
+    (contains json
+       "{\"clause\":\"P1\",\"loop\":\"LoopRows.countZero i\",\"from\":0,\"to\":0,\
+        \"iterations\":1,\"measure\":2,\"step_max\":1024}")
 
 let suite =
   "CpsLoopLowering" >::: [
@@ -408,6 +443,8 @@ let suite =
       >:: test_a_source_allocator_buffer_makes_no_register_claim;
       "the refinement rows report the tile's spans and the arena"
       >:: test_the_refinement_rows_report_the_tile;
+      "the refinement rows report a literal-bound loop's count"
+      >:: test_the_refinement_rows_report_a_loop;
     ]
 
 let () = run_test_tt_main suite

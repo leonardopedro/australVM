@@ -4348,22 +4348,27 @@ check "LFI: a GPU batch's dispatch, sample and byte budgets are enforced (L12)" 
         && grep -q 'fn a_transported_batch_over_the_hosts_budget_is_limit_refused' '$repo_root/safestos/cranelift/tests/gpu_batch.rs'"
 
 # --- UL5: the produced rows are the ledger's, and they hold ---
-# `mm0/refinement_ledger.mm0` states the clauses; nothing produced rows until
-# `HardwareBoundsGate.refinement_rows_json` did, so the artifact was arithmetic
-# waiting for a producer. This is that producer's gate: the committed rows must
-# still be what the script generates (drift), the ground edge must refuse each
-# way a row can be wrong (selftest), and — when the toolchain is here — the
-# instance must compile and re-check under `mm0-c`.
-check_py "UL5: refinement rows generate the committed instance (no drift)" \
-    python3 "$repo_root/scripts/refinement-ledger-rows" check \
-    --rows="$repo_root/mm0/rows/cps_loop_lowering.json"
+# `mm0/refinement_ledger.mm0` states the clauses; nothing produced rows until the
+# producers below did, so the artifact was arithmetic waiting for a producer.
+# `Tiles` reports P3/P6 from the placement plan; `LoopRows` reports P1 from the
+# CPS lowering. For each: the committed rows must still be what the script
+# generates (drift), the ground edge must refuse each way a row can be wrong
+# (selftest, once), and — when the toolchain is here — the instance must compile
+# and re-check under `mm0-c`.
+for ul5_rows in Tiles LoopRows; do
+  check_py "UL5: $ul5_rows rows generate their committed instance (no drift)" \
+      python3 "$repo_root/scripts/refinement-ledger-rows" check \
+      --rows="$repo_root/mm0/rows/$ul5_rows.json"
+done
 check_py "UL5: refinement rows' ground edge refuses a bad row (selftest)" \
     python3 "$repo_root/scripts/refinement-ledger-rows" selftest
 # The toolchain half is a [gap] when `mm0-rs`/`mm0-c` are absent, never a pass:
 # its exit code 2 is that case and `check_py` reports it as an explained gap.
-check_py_gap_ok "UL5: the produced instance compiles and re-checks (mm0-rs + mm0-c)" \
-    python3 "$repo_root/scripts/refinement-ledger-rows" verify \
-    --rows="$repo_root/mm0/rows/cps_loop_lowering.json"
+for ul5_rows in Tiles LoopRows; do
+  check_py_gap_ok "UL5: the $ul5_rows instance compiles and re-checks (mm0-rs + mm0-c)" \
+      python3 "$repo_root/scripts/refinement-ledger-rows" verify \
+      --rows="$repo_root/mm0/rows/$ul5_rows.json"
+done
 
 # --- Liquid Cycle B: the production wiring for the extracted pass ---
 #
