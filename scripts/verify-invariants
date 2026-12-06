@@ -42,6 +42,26 @@ check_py() {
     check "$name" "$@"
 }
 
+# Same as `check_py`, for a script whose documented "toolchain absent" code is 2
+# (`scripts/refinement-ledger-rows verify`, `scripts/ledger2mm0 verify`): that
+# code is an explained gap, because a missing `mm0-rs` is an absent tool and not
+# a violated invariant. Any other non-zero code still fails.
+check_py_gap_ok() {
+    local name="$1"
+    shift
+    if ! command -v python3 >/dev/null 2>&1; then
+        gap "$name (tooling absent: python3 not on PATH)"
+        return 0
+    fi
+    "$@" 2>&1 | sed 's/^/    /'
+    local rc=${PIPESTATUS[0]}
+    case "$rc" in
+        0) PASSED=$((PASSED + 1)); echo "[pass] $name" ;;
+        2) gap "$name (toolchain absent)" ;;
+        *) fail "$name" ;;
+    esac
+}
+
 repo_root="$(cd "$(dirname "$0")/.." && pwd)"
 
 # W5's bridge identity is judged against the release artifact as it stood when
@@ -4326,6 +4346,24 @@ check "LFI: a GPU batch's dispatch, sample and byte budgets are enforced (L12)" 
         && grep -q 'fn a_batch_over_the_dispatch_budget_is_refused' '$repo_root/safestos/gpu/tests/batch.rs' \
         && grep -q 'fn a_batch_over_the_sample_budget_is_refused' '$repo_root/safestos/gpu/tests/batch.rs' \
         && grep -q 'fn a_transported_batch_over_the_hosts_budget_is_limit_refused' '$repo_root/safestos/cranelift/tests/gpu_batch.rs'"
+
+# --- UL5: the produced rows are the ledger's, and they hold ---
+# `mm0/refinement_ledger.mm0` states the clauses; nothing produced rows until
+# `HardwareBoundsGate.refinement_rows_json` did, so the artifact was arithmetic
+# waiting for a producer. This is that producer's gate: the committed rows must
+# still be what the script generates (drift), the ground edge must refuse each
+# way a row can be wrong (selftest), and — when the toolchain is here — the
+# instance must compile and re-check under `mm0-c`.
+check_py "UL5: refinement rows generate the committed instance (no drift)" \
+    python3 "$repo_root/scripts/refinement-ledger-rows" check \
+    --rows="$repo_root/mm0/rows/cps_loop_lowering.json"
+check_py "UL5: refinement rows' ground edge refuses a bad row (selftest)" \
+    python3 "$repo_root/scripts/refinement-ledger-rows" selftest
+# The toolchain half is a [gap] when `mm0-rs`/`mm0-c` are absent, never a pass:
+# its exit code 2 is that case and `check_py` reports it as an explained gap.
+check_py_gap_ok "UL5: the produced instance compiles and re-checks (mm0-rs + mm0-c)" \
+    python3 "$repo_root/scripts/refinement-ledger-rows" verify \
+    --rows="$repo_root/mm0/rows/cps_loop_lowering.json"
 
 # --- Liquid Cycle B: the production wiring for the extracted pass ---
 #

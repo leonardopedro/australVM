@@ -350,6 +350,45 @@ let test_a_source_allocator_buffer_makes_no_register_claim _ =
       assert_failure
         ("the buffer fixture failed the frontend:\n" ^ error_text e)
 
+(* UL5's producer: the rows `scripts/refinement-ledger-rows` certifies.
+
+   The producer is in `HardwareBoundsGate.refinement_rows_json` — it reports the
+   tile spans and the arena the plan already computed, so the certificate cannot
+   disagree with the plan about a tile. The row arithmetic is checked twice:
+   here (the shape the producer must emit, so a rename cannot silently stop the
+   script finding its rows) and by `scripts/refinement-ledger-rows` (the figures
+   and the MM0 instance). Setting `AUSTRAL_REFINEMENT_ROWS` writes the rows the
+   committed artifact is generated from, which is how `mm0/rows/` is refreshed. *)
+let test_the_refinement_rows_report_the_tile _ =
+  let open Stages.Mtast in
+  let decl =
+    MFunction
+      ( Id.fresh_decl_id (),
+        Identifier.make_ident "tileFn",
+        [],
+        MonoType.MonoDoubleFloat,
+        tile_body () )
+  in
+  let rows =
+    HardwareBoundsGate.refinement_rows_json ~compiler_arena:4096
+      (MonoModule (tile_module_name, [ decl ]))
+  in
+  let json = Yojson.Basic.to_string rows in
+  (match Sys.getenv_opt "AUSTRAL_REFINEMENT_ROWS" with
+   | Some path when String.trim path <> "" ->
+       let oc = open_out (String.trim path) in
+       output_string oc json;
+       close_out oc
+   | _ -> ());
+  (* f64: index 0 is byte 0 and index 3 is byte 24, of a 32-byte extent. *)
+  assert_bool json (contains json "\"clause\":\"P3\"");
+  assert_bool json (contains json "\"tile\":\"reg t\"");
+  assert_bool json (contains json "\"off\":24");
+  assert_bool json (contains json "\"extent\":32");
+  (* The arena is the plan's own figure against the host's declared ceiling. *)
+  assert_bool json (contains json "\"clause\":\"P6\"");
+  assert_bool json (contains json "\"cap\":4096")
+
 let suite =
   "CpsLoopLowering" >::: [
       "a bound of 0 executes once (inclusive)" >:: test_zero_bound_loop_is_inclusive;
@@ -367,6 +406,8 @@ let suite =
       "a source tile executes out of registers" >:: test_a_source_tile_executes;
       "a source allocator buffer makes no register claim (the anchor gap)"
       >:: test_a_source_allocator_buffer_makes_no_register_claim;
+      "the refinement rows report the tile's spans and the arena"
+      >:: test_the_refinement_rows_report_the_tile;
     ]
 
 let () = run_test_tt_main suite
