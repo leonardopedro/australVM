@@ -1,4 +1,4 @@
-(* RefinementRows.ml — UL5's row producers (P1 now; P2/P4/P5 as they land).
+(* RefinementRows.ml — UL5's row producers (P1 and P2 now; P4/P5 as they land).
 
    `docs/UL5_REFINEMENT.md` §8 fixes the shape: MM0 has no induction, so the
    relation's universal statements cannot be the theorems; a build reports
@@ -124,11 +124,101 @@ let loop_rows ?step_max ?module_name (funcs: CpsGen.function_def list)
     funcs;
   List.rev !acc
 
+(* ── P2: the target edge count ────────────────────────────────────────────
+
+   P2's row is the *target* half of the pairing: how many release edges the
+   lowering emitted for one live value. The lowering writes a release as
+   `Discard (App (free, [Var value]))` — `Compiler_cps`'s two release sites (the
+   `match` on a checked-adapter union and the caller-side release after a
+   cross-module call) — so the edge is a statement in the CPS and counting it
+   costs a walk, not a second reading of the types. The source half (`uses`) is
+   `linearity_certificate.mm0`'s timeline; this module reports the target's.
+
+   The release symbols are the two the frontend derives: a checked adapter's
+   `<symbol>__free` (`Compiler_cps.checked_option_of`) and an imported handle's
+   `<target>__dispose` (`TypingPass.handle_dispose_symbol`). The suffix is what
+   tells a release from every other discarded single-argument call (`log(x);`
+   as a statement is `Discard (App ("log", [Var "x"]))` too), so the walk
+   matches the suffix rather than the shape alone. *)
+
+let is_release_symbol (name: string): bool =
+  let ends_with suffix =
+    let n = String.length name and m = String.length suffix in
+    n >= m && String.sub name (n - m) m = suffix
+  in
+  ends_with "__free" || ends_with "__dispose"
+
+let rec releases (acc: (string * string) list ref) (s: CpsGen.cps_stmt) : unit =
+  match s with
+  | CpsGen.Discard (CpsGen.App (free, [ CpsGen.Var value ])) when is_release_symbol free ->
+      acc := (value, free) :: !acc
+  | CpsGen.Block (first, second) ->
+      releases acc first;
+      releases acc second
+  | CpsGen.Let (_, _, body) -> releases acc body
+  | CpsGen.While (_, body) -> releases acc body
+  | CpsGen.If (_, then_branch, else_branch) ->
+      releases acc then_branch;
+      releases acc else_branch
+  | CpsGen.Match (_, cases, default) ->
+      List.iter (fun (_, branch) -> releases acc branch) cases;
+      releases acc default
+  | CpsGen.Skip | CpsGen.Assign _ | CpsGen.Store _ | CpsGen.Discard _ | CpsGen.Return _ -> ()
+
+(* One row per (function, released value), in the order the lowering emits them.
+   A value released at two sites is reported with `edges = 2` and `settled:
+   false`: a settled row has one edge, so the script refuses that row instead of
+   pairing one consumption with two releases. A value with no release produces
+   no row — it is not a settled row's counterexample but simply not this
+   clause's subject. *)
+let release_rows ?module_name (funcs: CpsGen.function_def list)
+  : Yojson.Basic.t list =
+  List.concat_map
+    (fun (f: CpsGen.function_def) ->
+      let label =
+        match module_name with
+        | Some m -> m ^ "." ^ f.CpsGen.name
+        | None -> f.CpsGen.name
+      in
+      let sites = ref [] in
+      releases sites f.CpsGen.body;
+      let sites = List.rev !sites in
+      let values =
+        List.fold_left
+          (fun acc (value, _) -> if List.mem value acc then acc else acc @ [ value ])
+          [] sites
+      in
+      List.map
+        (fun value ->
+          let symbols =
+            List.filter_map
+              (fun (v, symbol) -> if String.equal v value then Some symbol else None)
+              sites
+          in
+          let edges = List.length symbols in
+          `Assoc
+            [ ("clause", `String "P2");
+              ("value", `String (label ^ " " ^ value));
+              ("release", `String (List.hd symbols));
+              ("edges", `Int edges);
+              ("settled", `Bool (edges = 1)) ])
+        values)
+    funcs
+
 (* One rows document: the placement plan's rows plus these. The merge is over
    JSON rather than over the plan, so this module needs no dependency on
    `HardwareBoundsGate` (which lives above this library) and the caller decides
-   which plan the rows describe. *)
-let merge (plan_rows: Yojson.Basic.t) (loops: Yojson.Basic.t list) : Yojson.Basic.t =
+   which plan the rows describe. `releases` is optional so a caller that reports
+   only loops (the `LoopRows` instance) cannot silently claim a P2 row. *)
+let merge ?releases (plan_rows: Yojson.Basic.t) (loops: Yojson.Basic.t list)
+  : Yojson.Basic.t =
   match plan_rows with
-  | `Assoc fields -> `Assoc (("loops", `List loops) :: List.remove_assoc "loops" fields)
+  | `Assoc fields ->
+      let fields = ("loops", `List loops) :: List.remove_assoc "loops" fields in
+      let fields =
+        match releases with
+        | Some rows -> ("releases", `List rows) :: List.remove_assoc "releases" fields
+        | None -> List.remove_assoc "releases" fields
+      in
+      `Assoc fields
   | other -> other

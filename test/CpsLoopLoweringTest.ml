@@ -425,6 +425,56 @@ let test_the_refinement_rows_report_a_loop _ =
        "{\"clause\":\"P1\",\"loop\":\"LoopRows.countZero i\",\"from\":0,\"to\":0,\
         \"iterations\":1,\"measure\":2,\"step_max\":1024}")
 
+(* P2's row is the *target* edge count, and a release is a statement in the
+   CPS (`Discard (App ("<symbol>__free", [Var value]))`), so the producer counts
+   them instead of re-reading the types. The fixture is the shape the
+   checked-adapter path exists for: an `rs_*` import whose declared result is the
+   built-in `Option[Int64]`, so the `case` on it releases the union it was
+   handed. `Compiler_cps` decides releases per function; this pins the per-value
+   count the row reports. *)
+let release_source =
+  "pragma Unsafe_Module;\n\n"
+  ^ "module body Release is\n"
+  ^ "    pragma Foreign_Import(External_Name => \"rs_maybe\");\n"
+  ^ "    pragma Rust_Ownership(Params => \"borrowed\", Return => \"owned\");\n"
+  ^ "    function rs_maybe(value: Int64): Option[Int64] is\n"
+  ^ "    end;\n\n"
+  ^ "    function readMaybe(): Int64 is\n"
+  ^ "        let outcome: Option[Int64] := rs_maybe(1);\n"
+  ^ "        case outcome of\n"
+  ^ "            when Some(value: Int64) do\n"
+  ^ "                return value;\n"
+  ^ "            when None do\n"
+  ^ "                return 0;\n"
+  ^ "        end case;\n"
+  ^ "    end;\n"
+  ^ "end module body.\n"
+
+let test_the_refinement_rows_report_a_release _ =
+  match prepare_source release_source with
+  | (_, prepared) ->
+      let (funcs, _) = Compiler_cps.compile_module_cps prepared.Compiler.prepared_mono in
+      (if Sys.getenv_opt "AUSTRAL_DEBUG_CPS" <> None then
+         List.iter (fun (f: CpsGen.function_def) ->
+           Printf.eprintf "=== %s\n%s\n%!" f.CpsGen.name (CpsGen.string_of_stmt f.CpsGen.body)) funcs);
+      let releases = RefinementRows.release_rows ~module_name:"Release" funcs in
+      let rows =
+        RefinementRows.merge ~releases
+          (HardwareBoundsGate.refinement_rows_json prepared.Compiler.prepared_mono) []
+      in
+      let json = Yojson.Basic.to_string rows in
+      write_rows json "Release";
+      assert_bool json (contains json "\"clause\":\"P2\"");
+      (* The row names the local the edge frees. The `case` lowering copies its
+         scrutinee into `__match_scrutinee` and releases the copy, so that is
+         the value this release is about; one edge, one settled row. *)
+      assert_bool json
+        (contains json
+           "{\"clause\":\"P2\",\"value\":\"Release.readMaybe __match_scrutinee\",\
+            \"release\":\"rs_maybe__adapter__free\",\"edges\":1,\"settled\":true}")
+  | exception Error.Austral_error e ->
+      assert_failure ("the release fixture failed the frontend:\n" ^ error_text e)
+
 let suite =
   "CpsLoopLowering" >::: [
       "a bound of 0 executes once (inclusive)" >:: test_zero_bound_loop_is_inclusive;
@@ -446,6 +496,8 @@ let suite =
       >:: test_the_refinement_rows_report_the_tile;
       "the refinement rows report a literal-bound loop's count"
       >:: test_the_refinement_rows_report_a_loop;
+      "the refinement rows report a release's target edge"
+      >:: test_the_refinement_rows_report_a_release;
     ]
 
 let () = run_test_tt_main suite

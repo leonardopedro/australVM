@@ -17,7 +17,9 @@ the plan charges (P6) — not a second reading of the AST:
     { "module": "...", "lane": "emit",
       "spans": [{"clause": "P3", "tile": "reg t", "dtype": "f64", "index": 0,
                  "size": 8, "off": 0, "extent": 32}, ...],
-      "arena": {"clause": "P6", "pass": "emit", "bytes": 288, "cap": 4096} }
+      "arena": {"clause": "P6", "pass": "emit", "bytes": 288, "cap": 4096},
+      "releases": [{"clause": "P2", "value": "M.f outcome",
+                    "release": "rs_maybe__free", "edges": 1, "settled": true}] }
 
 Output: `mm0/rows/<stem>.{mm0,mm1}`. Per span: a `Row` constant for the span
 and for its tile, the `ends` row fact, and the containment
@@ -136,12 +138,47 @@ def check_loop(loop: dict) -> None:
             "would not reach Return in time")
 
 
+def check_release(release: dict) -> None:
+    """P2's target half: how many release edges the lowering emitted.
+
+    The row is only reported for a value the lowering releases, and it is
+    `settled` exactly when there is one edge for it — the hypothesis
+    `p2_a_settled_row_has_one_target_edge` takes. Two edges for one value is a
+    double release, which is what the clause forbids, so it is refused here
+    rather than certified as an unsettled row.
+    """
+    for key in ("value", "release", "edges", "settled"):
+        if key not in release:
+            raise RowError(f"release row is missing `{key}`: {release}")
+    edges = release["edges"]
+    if edges < 0:
+        raise RowError(f"{release['value']}: {edges} release edge(s) is negative")
+    if edges == 0:
+        raise RowError(
+            f"{release['value']}: a reported row has no release edge; a value the "
+            "lowering does not release is not this clause's subject")
+    settled = release["settled"]
+    if not isinstance(settled, bool):
+        raise RowError(f"{release['value']}: `settled` is {settled!r}, not a boolean")
+    if edges != 1:
+        raise RowError(
+            f"{release['value']}: the lowering emits {edges} release edge(s) "
+            f"(`{release['release']}`) for one value; a settled row has one — the "
+            "value would be released more than once")
+    if not settled:
+        raise RowError(
+            f"{release['value']}: the row is not settled, so it cannot be paired "
+            "with its consumption")
+
+
 def load(rows_path: pathlib.Path) -> dict:
     rows = json.loads(rows_path.read_text())
     for span in rows.get("spans", []):
         check_span(span)
     for loop in rows.get("loops", []):
         check_loop(loop)
+    for release in rows.get("releases", []):
+        check_release(release)
     if "arena" in rows:
         check_arena(rows["arena"])
     return rows
@@ -188,6 +225,9 @@ def facts(rows: dict) -> tuple[list[str], list[str]]:
         axioms.append(
             f"axiom loop_{i}_spends_one: $ le (plus (steps loop_{i}) one) "
             f"(measure loop_{i}) $;\n")
+    for i, _release in enumerate(rows.get("releases", [])):
+        terms.append(f"term release_{i}: Row;\n")
+        axioms.append(f"axiom settled_{i}: $ settled release_{i} $;\n")
     arena = rows.get("arena")
     if arena:
         terms.append("term pass_row: Row;\n")
@@ -248,6 +288,25 @@ def theorems(rows: dict) -> list[tuple[str, str]]:
         out.append((
             f"theorem loop_{i}_fits_the_step_bound: $ le (steps loop_{i}) step_max $",
             f"(p1_a_loop_fits_the_step_bound (loop_{i}_spends_one))",
+        ))
+    if rows.get("releases"):
+        # P2's core, copied with its proof from `mm0/refinement_ledger.mm0` for
+        # the same reason the P1 cores are: an instance stands alone.
+        out.append((
+            "theorem p2_a_settled_row_has_one_target_edge (r: Row)\n"
+            "  (h: $ settled r $):\n"
+            "  $ ieq (edges r) one $",
+            "(ieq_trans (edges_follow_uses) (settled_consumes_once (h)))",
+        ))
+    for i, release in enumerate(rows.get("releases", [])):
+        out.append((
+            f"-- {release['value']}: the lowering emits {release['edges']} release "
+            f"edge(s) via `{release['release']}`",
+            "",
+        ))
+        out.append((
+            f"theorem release_{i}_has_one_edge: $ ieq (edges release_{i}) one $",
+            f"(p2_a_settled_row_has_one_target_edge (settled_{i}))",
         ))
     if rows.get("arena"):
         arena = rows["arena"]
@@ -381,9 +440,25 @@ def selftest() -> int:
             print(f"[FAIL] selftest: the ground edge accepted {what}")
         except RowError:
             refused += 1
+    release_good = {"value": "M.f tmp", "release": "rs_x__free", "edges": 1,
+                    "settled": True}
+    check_release(release_good)
+    release_cases = {
+        "a double release": {**release_good, "edges": 2, "settled": False},
+        "a row with no edge": {**release_good, "edges": 0, "settled": False},
+        "a settled flag that is not a boolean": {**release_good, "settled": 1},
+        "a settled row flagged unsettled": {**release_good, "settled": False},
+        "a negative edge count": {**release_good, "edges": -1, "settled": False},
+    }
+    for what, release in release_cases.items():
+        try:
+            check_release(release)
+            print(f"[FAIL] selftest: the ground edge accepted {what}")
+        except RowError:
+            refused += 1
     check_arena({"bytes": 16, "cap": None})
     check_arena({"bytes": 16, "cap": 32})
-    expected = len(span_cases) + len(arena_cases) + len(loop_cases)
+    expected = len(span_cases) + len(arena_cases) + len(loop_cases) + len(release_cases)
     if refused != expected:
         print(f"[FAIL] selftest: {refused}/{expected} bad row(s) refused")
         return 1
