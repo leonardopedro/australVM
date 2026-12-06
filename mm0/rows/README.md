@@ -14,13 +14,17 @@ cannot disagree with the plan about a tile. `RefinementRows.loop_rows` reports
 P1's rows from the **CPS lowering**, because the mono stage has no `MFor` left
 (the frontend lifts `for` to a `while` whose guard is a spilled temporary) while
 the CPS keeps the comparison: `for i from A to B` lowers to `CmpLte`, so the
-count is `B - A + 1` when both endpoints are literals. `AUSTRAL_REFINEMENT_ROWS`
-is a **directory** — each module writes its own `<module>.json`, so one suite run
-refreshes every rows file instead of the last test overwriting the others:
+count is `B - A + 1` when both endpoints are literals. Two variables, because
+the two producers differ in shape: `AUSTRAL_REFINEMENT_ROWS` names **one file**
+(the hook in `HardwareBoundsGate.gate`, so a real compile can report its plan's
+rows), while `AUSTRAL_REFINEMENT_ROWS_DIR` names a **directory** for the suite —
+each module writes its own `<module>.json`, so one run refreshes every rows file
+instead of the last test overwriting the others:
 
 ```sh
-# the producer hook in HardwareBoundsGate.gate; the loop rows come from the test
-AUSTRAL_REFINEMENT_ROWS=$PWD/mm0/rows \
+# the placement plan's rows come from the gate, the loop rows from the test
+AUSTRAL_REFINEMENT_ROWS=$PWD/mm0/rows/Tiles.json \
+AUSTRAL_REFINEMENT_ROWS_DIR=$PWD/mm0/rows \
 AUSTRAL_COMPILER_ARENA=4096 \
   ./_build/default/test/CpsLoopLoweringTest.exe
 ```
@@ -78,7 +82,7 @@ runtime bound is `Totality` rule 1's shape, and its count is not a number.
 ## Refreshing
 
 ```sh
-AUSTRAL_REFINEMENT_ROWS=$PWD/mm0/rows \
+AUSTRAL_REFINEMENT_ROWS_DIR=$PWD/mm0/rows \
   ./_build/default/test/CpsLoopLoweringTest.exe      # the tests write the rows
 for rows in Tiles LoopRows; do
   scripts/refinement-ledger-rows generate --rows=mm0/rows/$rows.json
