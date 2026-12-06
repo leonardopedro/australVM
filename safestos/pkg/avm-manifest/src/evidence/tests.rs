@@ -1,0 +1,237 @@
+use super::*;
+use serde_json::json;
+
+fn payload() -> serde_json::Value {
+    let mut evidence = serde_json::Map::new();
+    for field in CLAIM_FIELDS {
+        evidence.insert(
+            field.to_string(),
+            json!({
+                "class": "runtime-tested",
+                "assumptions": ["the values are measured from the bytes this run read"],
+                "gaps": [],
+            }),
+        );
+    }
+    let mut root = json!({
+        "format": PAYLOAD_FORMAT,
+        "signing": {"format": "avm-manifest", "signed": false},
+        "evidence": evidence,
+        "unbound": UNBOUND_FIELDS,
+    });
+    // The gate requires each claim to name a field the payload really has.
+    for field in CLAIM_FIELDS {
+        root[field] = json!("present");
+    }
+    root
+}
+
+fn bytes(value: &serde_json::Value) -> Vec<u8> {
+    serde_json::to_vec(value).expect("serializable")
+}
+
+fn check(value: &serde_json::Value) -> Result<PayloadSummary, PayloadError> {
+    verify_payload(&bytes(value), &PayloadRequirements::default())
+}
+
+#[test]
+fn a_well_formed_payload_names_all_ten_claims_and_five_gaps() {
+    let summary = check(&payload()).expect("the canonical shape passes");
+    assert_eq!(summary.format, PAYLOAD_FORMAT);
+    assert_eq!(summary.claims.len(), CLAIM_FIELDS.len());
+    assert_eq!(summary.unbound, UNBOUND_FIELDS.to_vec());
+    assert!(summary
+        .claims
+        .iter()
+        .all(|c| c.class == EvidenceClass::RuntimeTested));
+    assert!(summary.claims.iter().all(|c| c.seams.is_none()));
+}
+
+#[test]
+fn the_four_classes_parse_and_rank_weakest_to_strongest() {
+    let names = [
+        (EvidenceClass::RuntimeTested, "runtime-tested"),
+        (
+            EvidenceClass::FiniteTraceCertified,
+            "finite-trace-certified",
+        ),
+        (
+            EvidenceClass::SymbolicInvariantProved,
+            "symbolic-invariant-proved",
+        ),
+        (
+            EvidenceClass::ModelRefinementProved,
+            "model-refinement-proved",
+        ),
+    ];
+    for (class, name) in names {
+        assert_eq!(EvidenceClass::parse(name), Some(class));
+        assert_eq!(class.as_str(), name);
+    }
+    assert!(EvidenceClass::RuntimeTested < EvidenceClass::FiniteTraceCertified);
+    assert!(EvidenceClass::FiniteTraceCertified < EvidenceClass::SymbolicInvariantProved);
+    assert!(EvidenceClass::SymbolicInvariantProved < EvidenceClass::ModelRefinementProved);
+}
+
+#[test]
+fn an_unknown_class_is_refused_rather_than_rounded() {
+    let mut value = payload();
+    value["evidence"]["cps"]["class"] = json!("probably-fine");
+    let err = check(&value).expect_err("unknown class must be refused");
+    assert!(matches!(err, PayloadError::UnknownClass { .. }), "{err}");
+    assert!(err.to_string().contains("probably-fine"), "{err}");
+}
+
+#[test]
+fn a_missing_evidence_entry_is_refused() {
+    let mut value = payload();
+    value["evidence"]
+        .as_object_mut()
+        .unwrap()
+        .remove("provider");
+    let err = check(&value).expect_err("silence must not pass as evidence");
+    assert!(matches!(err, PayloadError::MissingEvidence(_)), "{err}");
+    assert!(err.to_string().contains("provider"), "{err}");
+}
+
+#[test]
+fn an_extra_evidence_field_is_refused() {
+    let mut value = payload();
+    value["evidence"]["theory"] = json!({
+        "class": "runtime-tested",
+        "assumptions": [],
+        "gaps": [],
+    });
+    let err = check(&value).expect_err("an unbound field may not also be claimed");
+    assert!(matches!(err, PayloadError::Coverage(_)), "{err}");
+}
+
+#[test]
+fn a_self_signed_payload_is_refused() {
+    let mut value = payload();
+    value["signing"]["signed"] = json!(true);
+    let err = check(&value).expect_err("the envelope is the only signature");
+    assert!(matches!(err, PayloadError::SelfSigned(_)), "{err}");
+}
+
+#[test]
+fn another_payload_format_is_refused() {
+    let mut value = payload();
+    value["format"] = json!("umbrella-bundle/1");
+    let err = check(&value).expect_err("a v1 payload has no evidence field");
+    assert!(matches!(err, PayloadError::UnsupportedFormat(_)), "{err}");
+}
+
+#[test]
+fn an_unsorted_or_incomplete_unbound_list_is_refused() {
+    let mut value = payload();
+    value["unbound"] = json!(["theory", "policy_epoch"]);
+    let err = check(&value).expect_err("a partial unbound list hides a field");
+    assert!(matches!(err, PayloadError::BadUnbound(_)), "{err}");
+
+    let mut value = payload();
+    value["unbound"] = json!([
+        "theory",
+        "approved_statements",
+        "object_capture_sha256",
+        "policy_epoch",
+        "proof_artifacts"
+    ]);
+    let err = check(&value).expect_err("an unsorted list is not canonical");
+    assert!(matches!(err, PayloadError::BadUnbound(_)), "{err}");
+}
+
+#[test]
+fn an_unbound_name_outside_the_d24_vocabulary_is_refused() {
+    let mut value = payload();
+    value["unbound"] = json!([
+        "approved_statements",
+        "object_capture_sha256",
+        "policy_epoch",
+        "proof_artifacts",
+        "theroy"
+    ]);
+    let err = check(&value).expect_err("a typo cannot be treated as a measured gap");
+    assert!(matches!(err, PayloadError::BadUnbound(_)), "{err}");
+    assert!(err.to_string().contains("theroy"), "{err}");
+}
+
+#[test]
+fn a_required_class_floor_is_enforced_and_can_be_met() {
+    let symbolic = [("cps", EvidenceClass::SymbolicInvariantProved)];
+    let value = payload();
+    let err = verify_payload(&bytes(&value), &PayloadRequirements::at_least(&symbolic))
+        .expect_err("runtime-tested is not a symbolic proof");
+    assert!(
+        matches!(err, PayloadError::Requirement { ref field, .. } if field == "cps"),
+        "{err}"
+    );
+
+    let mut value = payload();
+    value["evidence"]["cps"]["class"] = json!("symbolic-invariant-proved");
+    let summary = verify_payload(&bytes(&value), &PayloadRequirements::at_least(&symbolic))
+        .expect("a stronger class satisfies the floor");
+    assert_eq!(summary.claims.len(), CLAIM_FIELDS.len());
+}
+
+#[test]
+fn a_requirement_on_an_unbound_field_is_refused() {
+    let theory = [("theory", EvidenceClass::SymbolicInvariantProved)];
+    let value = payload();
+    let err = verify_payload(&bytes(&value), &PayloadRequirements::at_least(&theory))
+        .expect_err("a required field the run did not measure cannot pass");
+    assert!(matches!(err, PayloadError::Requirement { .. }), "{err}");
+    assert!(err.to_string().contains("unbound"), "{err}");
+}
+
+#[test]
+fn evidence_for_an_absent_field_or_without_assumptions_is_refused() {
+    let mut value = payload();
+    value.as_object_mut().unwrap().remove("cps");
+    let err = check(&value).expect_err("evidence for a missing field is a claim about nothing");
+    assert!(matches!(err, PayloadError::MissingEvidence(_)), "{err}");
+    assert!(err.to_string().contains("cps"), "{err}");
+
+    let mut value = payload();
+    value["evidence"]["cps"]["assumptions"] = json!([]);
+    let err = check(&value).expect_err("a class with no assumption is unconditional");
+    assert!(matches!(err, PayloadError::MissingEvidence(_)), "{err}");
+    assert!(err.to_string().contains("no assumption"), "{err}");
+}
+
+#[test]
+fn a_refinement_claim_must_name_its_three_seams() {
+    let mut value = payload();
+    value["evidence"]["cps"]["class"] = json!("model-refinement-proved");
+    let err = check(&value).expect_err("no seams means no refinement claim");
+    assert!(matches!(err, PayloadError::MissingSeams(_)), "{err}");
+
+    value["evidence"]["cps"]["seams"] = json!({
+        "substitutions": 2,
+        "empty_grep": EMPTY_GREP_TOKENS,
+        "mirror": "docs/distributed/CLAIMS.md §mirror",
+    });
+    let summary = check(&value).expect("a fully named refinement claim passes");
+    let claim = summary
+        .claims
+        .iter()
+        .find(|c| c.field == "cps")
+        .expect("cps claim");
+    let seams = claim.seams.as_ref().expect("seams retained");
+    assert_eq!(seams.substitutions, 2);
+    assert_eq!(seams.empty_grep.len(), EMPTY_GREP_TOKENS.len());
+}
+
+#[test]
+fn a_refinement_claim_with_an_incomplete_empty_grep_is_refused() {
+    let mut value = payload();
+    value["evidence"]["cps"]["class"] = json!("model-refinement-proved");
+    value["evidence"]["cps"]["seams"] = json!({
+        "substitutions": 1,
+        "empty_grep": ["implemented_by", "unsafe"],
+        "mirror": "trusted",
+    });
+    let err = check(&value).expect_err("the empty-grep must cover all four tokens");
+    assert!(matches!(err, PayloadError::MissingSeams(_)), "{err}");
+    assert!(err.to_string().contains("does not cover"), "{err}");
+}

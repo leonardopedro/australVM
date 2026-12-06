@@ -18,7 +18,7 @@ publish.workspace = true
 avm-cas = { path = "../avm-cas" }
 blake3.workspace = true
 cedar-policy.workspace = true
-ed25519-dalek.workspace = true
+ml-dsa.workspace = true
 memmap2.workspace = true
 rustix.workspace = true
 serde.workspace = true

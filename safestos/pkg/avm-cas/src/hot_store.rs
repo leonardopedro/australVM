@@ -173,10 +173,11 @@ pub struct HotStore {
     evicted_bytes: AtomicU64,
     hot_dir: PathBuf,
     enforce_signatures: bool,
-    /// Ed25519 public keys this store trusts (Sprint 6.3). Empty means "no
-    /// allowlist configured"; when non-empty, a cell must be *both* signed
-    /// and signed by one of these keys, unsigned included.
-    allowed_signers: Vec<[u8; 32]>,
+    /// ML-DSA-65 verifying keys this store trusts (Sprint 6.3), each in the
+    /// 1952-byte encoded form. Empty means "no allowlist configured"; when
+    /// non-empty, a cell must be *both* signed and signed by one of these
+    /// keys, unsigned included.
+    allowed_signers: Vec<Vec<u8>>,
 }
 
 /// Split `lens` into at most `workers` contiguous index groups of roughly
@@ -229,12 +230,12 @@ impl HotStore {
     }
 
     /// Require every hydrated cell to be signed by one of `keys`.
-    pub fn with_allowed_signers(mut self, keys: Vec<[u8; 32]>) -> Self {
+    pub fn with_allowed_signers(mut self, keys: Vec<Vec<u8>>) -> Self {
         self.allowed_signers = keys;
         self
     }
 
-    pub fn allowed_signers(&self) -> &[[u8; 32]] {
+    pub fn allowed_signers(&self) -> &[Vec<u8>] {
         &self.allowed_signers
     }
 
@@ -474,12 +475,12 @@ impl HotStore {
             )));
         }
         if signed && !self.allowed_signers.is_empty() {
-            let pk = manifest.pubkey.expect("signed implies a key");
-            if !self.allowed_signers.contains(&pk) {
+            let pk = manifest.pubkey.as_ref().expect("signed implies a key");
+            if !self.allowed_signers.iter().any(|trusted| trusted == pk) {
                 return Err(CasError::Signature(format!(
                     "manifest {} is signed by untrusted key {}",
                     crate::engine::hex(hash),
-                    crate::engine::hex(&pk)
+                    crate::engine::hex(pk)
                 )));
             }
         }
@@ -630,9 +631,9 @@ mod tests {
         .unwrap();
         let data = filler(256 * 1024, 30);
         let mut m = cold.put_buffer("cell", "1", &data, None).unwrap();
-        crypto::sign_manifest(&mut m, &crypto::signing_key_from_seed(&[9u8; 32]));
+        crypto::sign_manifest(&mut m, &crypto::signing_key_from_seed(&[9u8; 32])).unwrap();
         // Impersonate: keep identity, swap in a foreign key, drop the sig.
-        m.pubkey = Some([1u8; 32]);
+        m.pubkey = Some(vec![1u8; 1952]);
         m.signature = None;
         let id = cold.put_manifest(&m).unwrap();
         assert!(matches!(hot.read_cell(&id), Err(CasError::Signature(_))));
@@ -706,7 +707,7 @@ mod tests {
         let untrusted = crypto::signing_key_from_seed(&[8u8; 32]);
         let hot = HotStore::new(cold.clone(), 64 * 1024 * 1024, dir.path().join("hot"), false)
             .unwrap()
-            .with_allowed_signers(vec![trusted.verifying_key().to_bytes()]);
+            .with_allowed_signers(vec![crypto::verifying_key_bytes(&trusted)]);
 
         let data = filler(128 * 1024, 71);
         let plain = cold.put_buffer("plain", "1", &data, None).unwrap();
@@ -718,7 +719,7 @@ mod tests {
         );
 
         let mut foreign = cold.put_buffer("foreign", "1", &data, None).unwrap();
-        crypto::sign_manifest(&mut foreign, &untrusted);
+        crypto::sign_manifest(&mut foreign, &untrusted).unwrap();
         let foreign_id = cold.put_manifest(&foreign).unwrap();
         let err = hot.read_cell(&foreign_id).unwrap_err();
         assert!(
@@ -727,7 +728,7 @@ mod tests {
         );
 
         let mut mine = cold.put_buffer("mine", "1", &data, None).unwrap();
-        crypto::sign_manifest(&mut mine, &trusted);
+        crypto::sign_manifest(&mut mine, &trusted).unwrap();
         let mine_id = cold.put_manifest(&mine).unwrap();
         assert_eq!(hot.read_cell(&mine_id).unwrap(), data);
     }

@@ -350,7 +350,8 @@ fn sorted_strings<'a, I: Iterator<Item = &'a str>>(items: I) -> serde_json::Valu
 /// The `D24` claim identity of one admitted bundle, as canonical bytes.
 ///
 /// This is *not* a signature and does not try to be one: `australVM` has one
-/// Ed25519 layer (`safestos/pkg/avm-manifest`), so the document names that layer
+/// signature layer (`safestos/pkg/avm-manifest`, ML-DSA-65), so the document
+/// names that layer
 /// in `signing` and states `signed: false` until an `.avm` cell carries it. Its
 /// digest is the bundle identity a deployment can pin, and re-emitting the same
 /// facts must produce the same bytes — which is why every object is rebuilt from
@@ -378,8 +379,44 @@ pub fn bundle_manifest(facts: &BundleFacts<'_>) -> serde_json::Value {
             })
             .collect(),
     );
+    // D24 item 2: every field this run measured carries its evidence class.
+    // The run *measures* these bytes, so the class is runtime-tested; the
+    // assumption says what that does and does not mean. Nothing here is a
+    // proof, and `unbound` names what the run did not establish at all.
+    let evidence = object(
+        [
+            "module",
+            "profile",
+            "schema",
+            "sources",
+            "features",
+            "grants",
+            "cps",
+            "provider",
+            "adapters",
+            "exports",
+        ]
+        .into_iter()
+        .map(|field| {
+            (
+                field,
+                object(vec![
+                    ("class", serde_json::json!("runtime-tested")),
+                    (
+                        "assumptions",
+                        serde_json::json!([
+                            "the value is measured from the bytes this run read and linked",
+                            "a digest is identity evidence; it does not prove semantics"
+                        ]),
+                    ),
+                    ("gaps", serde_json::json!([])),
+                ]),
+            )
+        })
+        .collect(),
+    );
     object(vec![
-        ("format", serde_json::json!("umbrella-bundle/1")),
+        ("format", serde_json::json!("umbrella-bundle/2")),
         ("schema", serde_json::json!(facts.schema)),
         ("profile", serde_json::json!(facts.profile)),
         ("module", serde_json::json!(facts.module)),
@@ -418,6 +455,7 @@ pub fn bundle_manifest(facts: &BundleFacts<'_>) -> serde_json::Value {
             )]),
         ),
         ("exports", exports),
+        ("evidence", evidence),
         (
             "signing",
             object(vec![
@@ -546,7 +584,7 @@ mod tests {
         assert_eq!(sha256_bytes(&first), sha256_bytes(&second));
 
         let parsed: serde_json::Value = serde_json::from_slice(&first).expect("valid JSON");
-        assert_eq!(parsed["format"], "umbrella-bundle/1");
+        assert_eq!(parsed["format"], "umbrella-bundle/2");
         assert_eq!(parsed["module"], "demo");
         assert_eq!(parsed["cps"]["sha256"], "a".repeat(64));
         assert_eq!(parsed["provider"]["scalar_abi"], 1);
@@ -558,6 +596,20 @@ mod tests {
         // signature it does not have.
         assert_eq!(parsed["signing"]["format"], "avm-manifest");
         assert_eq!(parsed["signing"]["signed"], false);
+        // D24 item 2: every measured field carries its class and assumption.
+        for field in ["cps", "provider", "sources", "exports", "grants"] {
+            assert_eq!(
+                parsed["evidence"][field]["class"], "runtime-tested",
+                "{field} must carry its evidence class"
+            );
+            assert!(
+                parsed["evidence"][field]["assumptions"]
+                    .as_array()
+                    .is_some_and(|a| !a.is_empty()),
+                "{field} must name its assumptions"
+            );
+            assert_eq!(parsed["evidence"][field]["gaps"], serde_json::json!([]));
+        }
     }
 
     #[test]

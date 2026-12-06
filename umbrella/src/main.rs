@@ -1234,7 +1234,7 @@ fn main() {
     // the modules' source digests, the CPS and provider identities, the feature
     // set, the grants and the export signatures, and lists the D24 fields this
     // run does not measure instead of omitting them. `avm-manifest` is the one
-    // Ed25519 layer, so this document is the payload an `.avm` cell carries;
+    // ML-DSA-65 layer, so this document is the payload an `.avm` cell carries;
     // umbrella does not sign it and says so in its `signing` object.
     if let Some(path) = &cli.emit_bundle_manifest {
         let Some((doc, _)) = &planned else {

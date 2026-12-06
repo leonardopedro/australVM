@@ -1978,8 +1978,9 @@ cell packaging remain).
    bridge/`avm-adapter-rt` version symbols) and optionally report `cps_worker`
    (`plan_lfi.md` L7) and `cps2cell` (`PLAN_avm_pkg.md`) without running target
    code. Align signed bundle manifests with `safestos/pkg/avm-manifest`
-   (post-quantum D24 claim envelope; its legacy Ed25519 manifest/cell signature
-   is a separate format) + `.avm` cells and `PLAN_distributed_security.md` D24.
+   (post-quantum D24 claim envelope; since 2026-12-06 its manifest v4 and
+   `.avm` cell v2 signatures are ML-DSA-65 too — pack-file signatures remain
+   Ed25519) + `.avm` cells and `PLAN_distributed_security.md` D24.
 3. Test offline locked rebuilds, moved install prefix, `RUSTFLAGS`/`LD_PRELOAD`
    tampering, and mismatched bridge/`avm-adapter-rt` handshake refusals.
 
@@ -2200,9 +2201,10 @@ bundle-without-project refusal, whose fake cargo proves it never ran);
 `--bin umbrella` builds; `ASAN_UMBRELLA_LIB` pin 202 → 205 (`asan: 205
 passed`), `SUITE_UMBRELLA_CLI` pin 11 → 12. **Limit:** the
 document is the payload an `.avm` cell carries, not a signed artifact: umbrella
-adds no signature, no `.avm` packing (`avm-cli pack`/`cps2cell`), and no
-`D24` step-3 deployment gate (required class, freshness, `--allow-signer`), which
-stay `D24`/`PLAN_avm_pkg.md` work.
+adds no signature and no `.avm` packing (`avm-cli pack`/`cps2cell`). The `D24`
+step-3 deployment gate now exists in `avm-pkg deploy` (signature, freshness,
+evidence class and `unbound` checks) and the manifest/cell formats are
+ML-DSA-65; umbrella still emits `signed: false` by design.
 
 **Landed (2026-12-05, item 2's optional helper report):** item 2 names
 `cps_worker` (`plan_lfi.md` L7) and `cps2cell` optionally, "without running

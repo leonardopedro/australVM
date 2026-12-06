@@ -7,15 +7,18 @@ publish.workspace = true
 
 # PLAN_avm_pkg.md Sprint 1 — dual-tier storage:
 #   cold:  append-only, FastCDC-chunked, BLAKE3-addressed, LZ4 packfiles,
-#          Ed25519-signed manifests (crypto.rs),
+#          ML-DSA-65-signed manifests (crypto.rs),
 #   hot:   ephemeral, mmap-backed, zero-writeback-evicting page cache
 #          (hot_store.rs) for active .avm cells.
 
 [dependencies]
-# Sprint 7.1 — shared v1/v2/v3 manifest parsing and Ed25519 checks.
+# Sprint 7.1 — shared v1-v4 manifest parsing and signature checks.
 avm-manifest = { path = "../avm-manifest" }
 blake3.workspace = true
 dashmap.workspace = true
+ml-dsa.workspace = true
+# Pack-file signatures (pack.rs) are a separate format and still Ed25519;
+# manifest and `.avm` cell signatures are ML-DSA-65 now.
 ed25519-dalek.workspace = true
 lz4_flex.workspace = true
 memmap2.workspace = true

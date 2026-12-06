@@ -5,9 +5,10 @@ shipped (`§9.2`–`§9.14`).** Landed across Sprints 6–9:
 - **Sprint 6 (`§9.2`):** L3 `eval --remote` derivation-index lookup, crash-safe
   `gc`/flock, `HotStore` singleflight/atomic budget/clock index/mandatory
   `--allow-signer` allowlist checks, streaming I/O + zstd, and `plan.lock`.
-- **Sprint 7 (`§9.3`):** `safestos/pkg/avm-manifest` (v1/v2/v3 + Ed25519 +
-  `CHUNKER_PROFILE_FASTCDC_2020 = 2`; since 2026-12-06 also the post-quantum
-  `D24` claim envelope, ML-DSA-65), `StoreBackend`/`RemoteTransport`,
+- **Sprint 7 (`§9.3`):** `safestos/pkg/avm-manifest` (v1–v4 +
+  `CHUNKER_PROFILE_FASTCDC_2020 = 2`; v4 and the `.avm` cell trailer are
+  ML-DSA-65 since 2026-12-06, v1–v3 remain readable legacy Ed25519 encodings;
+  also the post-quantum `D24` claim envelope), `StoreBackend`/`RemoteTransport`,
   immutable `GAVMPK01` packfile support (`avm-cas/src/pack.rs`), `deploy.rs`,
   and SigV4.
 - **Sprint 8 (`§9.4`–`§9.6`):** per-ref causal concurrency, LSM pack covers
@@ -66,15 +67,15 @@ the gear table (§4.1).
 
 ```text
 safestos/pkg/                    cargo workspace (offline-only deps; own Cargo.lock)
-├── avm-manifest/ shared root manifest v1/v2/v3 + Ed25519 sign/verify + chunker profile
-│                 + D24 claim envelope/gate (ML-DSA-65, post-quantum)
+├── avm-manifest/ shared root manifest v1–v4 + ML-DSA-65 sign/verify + chunker profile
+│                 + D24 claim envelope/gate + evidence/unbound gate
 ├── avm-cas/      dual-tier storage: cold CAS + ephemeral hot store
 │   ├── chunker.rs     FastCDC-style CDC, min 16K/avg 64K/max 256K, deterministic gear table
 │   ├── engine.rs      append-only packfiles, manifests (via avm-manifest), atomic index, GC
 │   ├── pack.rs        immutable GAVMPK01 pack codec (byte-compatible with graft-avm)
 │   ├── cover.rs       LSM pack covers
 │   ├── compression.rs LZ4 / zstd (size-prefixed) with STORE fallback; unknown codec = hard error
-│   ├── crypto.rs      delegates Ed25519 signing/allowlist checks to avm-manifest
+│   ├── crypto.rs      delegates ML-DSA-65 signing/allowlist checks to avm-manifest
 │   ├── hot_store.rs   mmap-backed "read-only swap" page cache, LRU, zero-writeback eviction
 │   └── remote.rs      REST/S3/SigV4/HTTP2+HTTP3 range binary cache + regional cache (`serve`/`regional`)
 ├── avm-eval/     pure derivation-DAG evaluation
@@ -105,13 +106,13 @@ the totality pass shipped as a flat `lib/Totality.ml` — see §2 and §4.8.
 |---|---|---|
 | 1.1 FastCDC chunker | **done** | `chunker.rs`; 64 MiB single-byte mutation acceptance in the default suite |
 | 1.2 Packfile engine & manifests & LZ4 | **done** | `engine.rs` + `compression.rs`; roundtrip, dedup, reopen, GC tests |
-| 1.3 Ed25519 signatures | **done** | `crypto.rs`; sign/verify/tamper/wrong-key/unsigned-fails-closed tests |
+| 1.3 ML-DSA-65 signatures | **done** | `crypto.rs`; manifest v4, sign/verify/tamper/wrong-key/unsigned-fails-closed tests; legacy v1–v3 Ed25519 encodings parse but are refused at verify with a migration message |
 | 1.4 Ephemeral hot store | **done** | `hot_store.rs`; LRU test, 2 GiB/1 GiB zero-writeback acceptance, and the two §3 latency rows (30 ns acquire, 6.5 ms 50 MB fault-in) |
 | 2.1 Totality pass (OCaml) | **done** | `lib/Totality.ml` (rules 1–5), gated on `--pkg-totality=true` at `Compiler.ml` between linearity and derivation export; `test/TotalityTest.ml` 10/10; flag matrix: no flag/`=false` pass, `=true` rejects while (rule 1) and recursion (rule 2), `=yes` fails loudly; `lib/DerivAst.ml` export + `test/DerivAstTest.ml` 11/11 incl. the `totality` plan record; end-to-end plan: 4 seed derivations `proven`, byte-identical on rerun, `drv-hash` byte-stable |
 | 2.2 Merkle DAG engine | **done** | `graph.rs` + `hash.rs`; declaration/dep/source/env order-independence, cycle detection |
 | 2.3 Memoization engine | **done** | `memo.rs`; warm/cold/id-keyed-presence tests, the L0 closure-guarded name tier (§4.2) and the 5,000-node acceptance |
 | 3.1 Capability-checked sandbox | **done** | `runner.rs`; Cedar refusal is a real `EPERM` before any process (test `missing_network_cap_connect_is_ephem`), namespace entry is probed not assumed (`Isolation`), plus `sandboxed_child_cannot_reach_outside` / `permitted_builder_sees_staged_inputs`. Live on both paths: `avm-pkg build --policy` judges the cell's own capability table and runs the compiler/cps2cell through the runner (`a_cedar_denied_build_dies_with_eperm_before_any_tool_runs`, §4.13); `avm-pkg load` gates the cell's own calls one by one and runs the image through the runner (`load_refuses_a_denied_call_by_name`, `load_links_and_runs_the_image_through_the_runner`, §4.14) |
-| 3.2 Cranelift `.avm` cell builder | **done** | `cell_builder.rs` (AVMC layout, mandatory Ed25519 trailer) + `cps2cell` in the bridge; CLI `build` ingests AVCE (or spawns the helper for `.cps`) and stores the cell under its derivation. `build_and_verify_cell_layout`, `avce_roundtrip_and_bounds` |
+| 3.2 Cranelift `.avm` cell builder | **done** | `cell_builder.rs` (AVMC layout, cell version 2 with a mandatory ML-DSA-65 trailer; v1 parses for inspection but refuses verification) + `cps2cell` in the bridge; CLI `build` ingests AVCE (or spawns the helper for `.cps`) and stores the cell under its derivation. `build_and_verify_cell_layout`, `avce_roundtrip_and_bounds` |
 | 3.3 Hot-store dynamic linking | **done** | `linker.rs`; `resolves_symbol_from_mapped_provider_cell`, and the refusal paths (`unresolved_symbol_is_a_hard_error`, `unsupported_reloc_kind_is_a_hard_error`) |
 | 4.1 CLI | **done** | all 12 spec subcommands real: `build`, `push`, `pull` wired in `main.rs`, plus `load` (the cell loader, §4.14) and `hot-bench` for the two latency rows (22 CLI tests, including the loopback-remote paths, both probe modes, `--require`, the CI smoke gate, and the shipped policy fixtures) |
 | 4.2 Bootstrap package set | **done** | `stdlib/pkg/Bootstrap.aum` pins the four-recipe dependency graph (`bootstrap_seed` → `musl` → `busybox`/`hello`), `Stdenv.aum` the builder, and each recipe's real source-cell identity (tcc 0.9.27, musl 1.2.5, busybox 1.36.1, hello 2.12; ingested, round-tripped, and exported into plan.json with `totality: proven` — §3, §4.10). Hermetic test `avm-cas/tests/bootstrap_recipes.rs` parses the module, checks the four pinned ids are distinct 32-byte identities, exercises the name+version+content contract on generated payloads, and (ignored, real data) hydrates each pinned cell and compares it to its tarball |
@@ -785,8 +786,8 @@ than one cell for the same derivation is refused as ambiguous. The plan is
 metadata, not a payload — a `.avm` cell still does not carry its dependencies.
 
 A provider contributes executable text, so structure is not a trust decision:
-`load` requires `--key <pubkey-hex32>` whenever a provider is supplied and
-checks the Ed25519 trailer of every provider (and of the owner) before
+`load` requires `--key <ml-dsa-65-pubkey-hex>` whenever a provider is supplied
+and checks the ML-DSA-65 trailer of every provider (and of the owner) before
 linking; `build` reports `"pubkey"` so a caller can verify what it just built.
 A provider with no key is refused, and one signed by another builder fails the
 signature check. Provider text and the owner are verified, never trusted by
@@ -1090,7 +1091,7 @@ November 2026).
   │ Layer 1: Ephemeral Hot Store (avm-cas/src/hot_store.rs)             │
   │  - Anonymous read-only mmap, singleflight hydration, atomic budget  │
   │  - < 1 µs acquire, < 15 ms 50 MiB fault-in, 0 bytes cold writeback  │
-  │  - Mandatory Ed25519 allowlist check before mapping                 │
+  │  - Mandatory ML-DSA-65 allowlist check before mapping               │
   └──────────────────────────────▲──────────────────────────────────────┘
                                  │ hydrate (verified chunks / ranges)
   ┌──────────────────────────────┴──────────────────────────────────────┐

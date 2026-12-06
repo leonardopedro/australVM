@@ -34,6 +34,12 @@ use std::collections::HashMap;
 
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 
+/// The pack signature seed type, exposed so `avm-cli` can build a pack signer
+/// without depending on `ed25519-dalek` directly.
+pub fn signing_key(seed: &[u8; 32]) -> SigningKey {
+    SigningKey::from_bytes(seed)
+}
+
 use crate::cover::ChunkSpan;
 
 /// A chunk's or a pack's BLAKE3 address.

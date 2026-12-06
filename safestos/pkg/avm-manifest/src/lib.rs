@@ -4,7 +4,7 @@
 //! store. It is parsed here, once, so the store (`avm-cas`), the CLI and the
 //! evaluator cannot disagree about what a manifest says or how it is signed.
 //!
-//! Three formats are read:
+//! Four formats are read:
 //!
 //! * **v1** — the original manifest: name, version, totals, chunk list and
 //!   an optional derivation hash.
@@ -14,17 +14,31 @@
 //!   produced the chunk list. [`CHUNKER_PROFILE_FASTCDC_2020`] is
 //!   `fastcdc-v2020-8-32-128`, the profile of
 //!   `graft/crates/cdc-volume/src/chunker.rs`.
+//! * **v4** — the current format: the same body as v3, but the signature is
+//!   ML-DSA-65 (FIPS 204) over the identity digest rather than the retired
+//!   Ed25519 one. Keys and signatures are length-framed because an ML-DSA-65
+//!   verifying key is 1952 bytes and a signature 3309.
 //!
 //! A manifest remembers the format it was read as and re-encodes in that
 //! same format, so its identity digest never changes just because a newer
 //! reader opened it. Identity is the BLAKE3 of the *unsigned* encoding in
 //! that format: signing never moves a cell's address.
+//!
+//! v1–v3 are legacy encodings: they still *parse* so an old store can be read,
+//! but they carry Ed25519 signatures this build no longer has a verifier for,
+//! so [`verify_manifest`] refuses them and names the migration. Re-signing one
+//! is an explicit [`Manifest::migrate_to_current_format`], which does move the
+//! identity because the format field is part of the unsigned encoding.
 
 use std::fmt;
 
-use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use ml_dsa::{
+    KeyExport, KeyInit, Keypair, MlDsa65, Signature, SignatureEncoding, Signer, SigningKey,
+    Verifier, VerifyingKey,
+};
 
 pub mod claim;
+pub mod evidence;
 
 /// A 32-byte BLAKE3 digest.
 pub type Digest = [u8; 32];
@@ -36,8 +50,12 @@ const MANIFEST_MAGIC: [u8; 4] = *b"AVMM";
 const FORMAT_V1: u16 = 1;
 const FORMAT_V2: u16 = 2;
 const FORMAT_V3: u16 = 3;
-/// The format new manifests are written as.
-const CURRENT_FORMAT: u16 = FORMAT_V2;
+const FORMAT_V4: u16 = 4;
+/// The format new manifests are written as: ML-DSA-65 signatures.
+const CURRENT_FORMAT: u16 = FORMAT_V4;
+/// Encoded ML-DSA-65 verifying key and signature lengths (FIPS 204).
+pub const ML_DSA_65_VERIFYING_KEY_LEN: usize = 1952;
+pub const ML_DSA_65_SIGNATURE_LEN: usize = 3309;
 
 /// A manifest that cannot be parsed, or a signature that does not hold.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -81,14 +99,16 @@ pub struct Manifest {
     /// Chunker profile that produced `chunks` (format 3 only). `Some` in a
     /// v3 manifest; always `None` in v1/v2.
     pub chunker_profile: Option<u32>,
-    pub pubkey: Option<[u8; 32]>,
-    pub signature: Option<[u8; 64]>,
+    /// ML-DSA-65 verifying key in v4; a legacy 32-byte Ed25519 key in v1–v3.
+    pub pubkey: Option<Vec<u8>>,
+    /// ML-DSA-65 signature in v4; a legacy 64-byte Ed25519 signature in v1–v3.
+    pub signature: Option<Vec<u8>>,
     /// Encoding format this manifest was read as (or should be written as).
     format: u16,
 }
 
 impl Manifest {
-    /// A format-2 manifest (the current default).
+    /// A current-format (v4, ML-DSA-65) manifest.
     pub fn new(name: &str, version: &str) -> Self {
         Manifest {
             name: name.to_string(),
@@ -104,7 +124,9 @@ impl Manifest {
         }
     }
 
-    /// A format-3 manifest that names the chunker profile it was built with.
+    /// A legacy format-3 manifest (Ed25519-era encoding) that names the
+    /// chunker profile it was built with. Kept so the legacy encoding stays
+    /// readable and testable; new manifests use [`Self::new`] (v4).
     pub fn new_v3(name: &str, version: &str, chunker_profile: u32) -> Self {
         let mut m = Manifest::new(name, version);
         m.format = FORMAT_V3;
@@ -120,6 +142,25 @@ impl Manifest {
     /// True for a manifest read from a format-1 file (no closure record).
     pub fn is_legacy_format(&self) -> bool {
         self.format == FORMAT_V1
+    }
+
+    /// True for an encoding that predates ML-DSA-65 signatures. Such a
+    /// manifest can be read and migrated, but not verified.
+    pub fn is_legacy_signing(&self) -> bool {
+        self.format < FORMAT_V4
+    }
+
+    /// Re-encode a legacy manifest as the current format so it can be signed
+    /// with ML-DSA-65. The old signature cannot carry over, so it is cleared;
+    /// the identity digest changes because the format field is part of the
+    /// unsigned encoding. Callers must persist the migrated bytes.
+    pub fn migrate_to_current_format(self) -> Self {
+        Manifest {
+            format: CURRENT_FORMAT,
+            pubkey: None,
+            signature: None,
+            ..self
+        }
     }
 
     /// Canonical *unsigned* encoding — the signed and hashed message.
@@ -167,21 +208,25 @@ impl Manifest {
     /// On-disk encoding: unsigned body plus key + signature (if any).
     fn encode_signed(&self) -> Vec<u8> {
         let mut b = self.encode_unsigned();
-        match &self.pubkey {
-            None => b.push(0),
-            Some(k) => {
-                b.push(1);
-                b.extend_from_slice(k);
-            }
-        }
-        match &self.signature {
-            None => b.push(0),
-            Some(s) => {
-                b.push(1);
-                b.extend_from_slice(s);
-            }
-        }
+        self.encode_keyed(&mut b, &self.pubkey);
+        self.encode_keyed(&mut b, &self.signature);
         b
+    }
+
+    /// Frame one optional key/signature. v4 length-frames it (ML-DSA-65 values
+    /// are thousands of bytes); legacy formats keep their fixed 32/64-byte
+    /// width so old bytes still decode.
+    fn encode_keyed(&self, b: &mut Vec<u8>, value: &Option<Vec<u8>>) {
+        match value {
+            None => b.push(0),
+            Some(v) => {
+                b.push(1);
+                if self.format >= FORMAT_V4 {
+                    b.extend_from_slice(&(v.len() as u32).to_le_bytes());
+                }
+                b.extend_from_slice(v);
+            }
+        }
     }
 
     /// Content address of the manifest: BLAKE3 of the unsigned encoding,
@@ -210,7 +255,7 @@ impl Manifest {
             return Err(ManifestError::Corrupt("manifest magic mismatch".into()));
         }
         let format = r.u16()?;
-        if !(FORMAT_V1..=FORMAT_V3).contains(&format) {
+        if !(FORMAT_V1..=FORMAT_V4).contains(&format) {
             return Err(ManifestError::Corrupt(format!(
                 "manifest format {format} unsupported"
             )));
@@ -242,11 +287,15 @@ impl Manifest {
         };
         let chunker_profile = if format >= FORMAT_V3 {
             match r.u8()? {
-                0 => {
+                // v3 was defined as "the format that records a profile", so a
+                // missing one is corrupt there. v4 keeps the optional field
+                // (the profile is recorded when the chunker has one).
+                0 if format == FORMAT_V3 => {
                     return Err(ManifestError::Corrupt(
                         "format-3 manifest carries no chunker profile".into(),
                     ))
                 }
+                0 => None,
                 1 => {
                     let profile = r.u32()?;
                     if profile == 0 {
@@ -275,7 +324,11 @@ impl Manifest {
         }
         let pubkey = match r.u8()? {
             0 => None,
-            1 => Some(r.array32()?),
+            1 => Some(if format >= FORMAT_V4 {
+                r.sized(ML_DSA_65_VERIFYING_KEY_LEN, "verifying key")?
+            } else {
+                r.array32()?.to_vec()
+            }),
             _ => {
                 return Err(ManifestError::Corrupt(
                     "pubkey presence byte invalid".into(),
@@ -284,7 +337,11 @@ impl Manifest {
         };
         let signature = match r.u8()? {
             0 => None,
-            1 => Some(r.array64()?),
+            1 => Some(if format >= FORMAT_V4 {
+                r.sized(ML_DSA_65_SIGNATURE_LEN, "signature")?
+            } else {
+                r.array64()?.to_vec()
+            }),
             _ => {
                 return Err(ManifestError::Corrupt(
                     "signature presence byte invalid".into(),
@@ -323,7 +380,7 @@ impl Manifest {
             "chunker_profile": self.chunker_profile,
             "identity": hex(&self.identity_digest()),
             "signed": self.signature.is_some(),
-            "pubkey": self.pubkey.map(|k| hex(&k)),
+            "pubkey": self.pubkey.as_ref().map(|k| hex(k)),
         })
         .to_string()
     }
@@ -372,6 +429,17 @@ impl<'a> Reader<'a> {
     fn array64(&mut self) -> Result<[u8; 64]> {
         Ok(self.take(64)?.try_into().unwrap())
     }
+    /// A length-framed value that must be exactly `expected_len` bytes: a
+    /// v4 key or signature of any other width is corrupt, not merely long.
+    fn sized(&mut self, expected_len: usize, what: &str) -> Result<Vec<u8>> {
+        let len = self.u32()? as usize;
+        if len != expected_len {
+            return Err(ManifestError::Corrupt(format!(
+                "{what} is {len} bytes, an ML-DSA-65 {what} is {expected_len}"
+            )));
+        }
+        Ok(self.take(len)?.to_vec())
+    }
     fn string(&mut self) -> Result<String> {
         let n = self.u32()? as usize;
         if n > 1 << 20 {
@@ -382,42 +450,62 @@ impl<'a> Reader<'a> {
     }
 }
 
-/// Build a signing key from a raw 32-byte seed.
-pub fn signing_key_from_seed(seed: &[u8; 32]) -> SigningKey {
-    SigningKey::from_bytes(seed)
+/// Build an ML-DSA-65 signing key from its raw 32-byte FIPS 204 seed. The
+/// seed's width is checked by the type, so this cannot fail on a valid caller.
+pub fn signing_key_from_seed(seed: &[u8; 32]) -> SigningKey<MlDsa65> {
+    SigningKey::<MlDsa65>::new_from_slice(seed).expect("ML-DSA-65 seeds are 32 bytes")
 }
 
-/// The public key a builder publishes for `--key` / `--allow-signer`.
-pub fn verifying_key_bytes(key: &SigningKey) -> [u8; 32] {
-    key.verifying_key().to_bytes()
+/// The encoded verifying key a builder publishes for `--key` /
+/// `--allow-signer` (1952 bytes).
+pub fn verifying_key_bytes(key: &SigningKey<MlDsa65>) -> Vec<u8> {
+    key.verifying_key().to_bytes().as_slice().to_vec()
 }
 
-/// Sign `manifest` in place: records the verifying key and signature over
-/// the canonical unsigned encoding (the manifest's identity digest).
-pub fn sign_manifest(manifest: &mut Manifest, key: &SigningKey) {
+/// Sign `manifest` in place: records the verifying key and an ML-DSA-65
+/// signature over the canonical unsigned encoding (the manifest's identity
+/// digest). A legacy format is refused rather than silently emitted with a
+/// new address; migrate it first with [`Manifest::migrate_to_current_format`].
+pub fn sign_manifest(manifest: &mut Manifest, key: &SigningKey<MlDsa65>) -> Result<()> {
+    if manifest.format < FORMAT_V4 {
+        return Err(ManifestError::Signature(format!(
+            "manifest format {} predates ML-DSA-65 signatures; migrate it to format {FORMAT_V4} \
+             explicitly (the identity moves with the format field)",
+            manifest.format
+        )));
+    }
     let digest = manifest.identity_digest();
-    let sig: Signature = key.sign(&digest);
-    manifest.pubkey = Some(key.verifying_key().to_bytes());
-    manifest.signature = Some(sig.to_bytes());
+    let signature = key.sign(&digest);
+    manifest.pubkey = Some(verifying_key_bytes(key));
+    manifest.signature = Some(signature.to_bytes().as_slice().to_vec());
+    Ok(())
 }
 
 /// Verify a manifest's embedded signature. Unsigned manifests, manifests
-/// whose key field is missing, and mismatched signatures all fail with a
-/// `Signature` error — fail-closed, no "unsigned is fine" path.
+/// whose key field is missing, mismatched signatures and every legacy
+/// encoding fail with a `Signature` error — fail-closed, no "unsigned is
+/// fine" path and no Ed25519 fallback.
 pub fn verify_manifest(manifest: &Manifest) -> Result<()> {
-    let Some(pk_bytes) = manifest.pubkey else {
+    if manifest.format < FORMAT_V4 {
+        return Err(ManifestError::Signature(format!(
+            "manifest format {} carries a legacy Ed25519 signature; this build verifies ML-DSA-65 \
+             only, so migrate the cell to format {FORMAT_V4}",
+            manifest.format
+        )));
+    }
+    let Some(pk_bytes) = manifest.pubkey.as_deref() else {
         return Err(ManifestError::Signature(
             "manifest carries no public key".into(),
         ));
     };
-    let Some(sig_bytes) = manifest.signature else {
+    let Some(sig_bytes) = manifest.signature.as_deref() else {
         return Err(ManifestError::Signature("manifest is unsigned".into()));
     };
-    let vk = VerifyingKey::from_bytes(&pk_bytes)
+    let vk = VerifyingKey::<MlDsa65>::new_from_slice(pk_bytes)
         .map_err(|e| ManifestError::Signature(format!("invalid public key: {e}")))?;
-    let sig = Signature::from_bytes(&sig_bytes);
-    let digest = manifest.identity_digest();
-    vk.verify(&digest, &sig)
+    let sig = Signature::<MlDsa65>::try_from(sig_bytes)
+        .map_err(|e| ManifestError::Signature(format!("invalid signature encoding: {e}")))?;
+    vk.verify(&manifest.identity_digest(), &sig)
         .map_err(|e| ManifestError::Signature(format!("signature mismatch: {e}")))
 }
 
@@ -433,25 +521,31 @@ mod tests {
     }
 
     #[test]
-    fn v2_round_trips_and_identity_is_signature_independent() {
+    fn the_current_format_round_trips_and_identity_is_signature_independent() {
         let mut m = Manifest::new("demo", "0.1.0");
         m.total_size = 1234;
         m.chunks = vec![[1u8; 32], [2u8; 32]];
         m.drv_hash = Some([3u8; 32]);
         m.closure = Some([4u8; 32]);
         let before = m.identity_digest();
-        sign_manifest(&mut m, &signing_key_from_seed(&seed(1)));
+        sign_manifest(&mut m, &signing_key_from_seed(&seed(1))).unwrap();
         assert_eq!(m.identity_digest(), before);
+        assert_eq!(m.format(), FORMAT_V4);
+        assert_eq!(
+            m.pubkey.as_ref().unwrap().len(),
+            ML_DSA_65_VERIFYING_KEY_LEN
+        );
+        assert_eq!(m.signature.as_ref().unwrap().len(), ML_DSA_65_SIGNATURE_LEN);
 
         let back = Manifest::from_bytes(&m.to_bytes()).unwrap();
         assert_eq!(back, m);
-        assert_eq!(back.format(), 2);
+        assert_eq!(back.format(), 4);
         assert_eq!(back.chunker_profile, None);
         verify_manifest(&back).unwrap();
     }
 
     #[test]
-    fn v3_records_the_chunker_profile() {
+    fn a_legacy_v3_manifest_round_trips_but_refuses_verification() {
         let mut m = Manifest::new_v3("demo", "0.1.0", CHUNKER_PROFILE_FASTCDC_2020);
         m.chunks = vec![[9u8; 32]];
         let bytes = m.to_bytes();
@@ -459,13 +553,34 @@ mod tests {
         assert_eq!(back.format(), 3);
         assert_eq!(back.chunker_profile, Some(2));
         assert_eq!(back.identity_digest(), m.identity_digest());
+        assert!(back.is_legacy_signing());
 
-        // v2 says the same thing without the profile, and is a different
-        // address: the profile is part of what v3 commits to.
-        let mut v2 = Manifest::new("demo", "0.1.0");
-        v2.chunks = vec![[9u8; 32]];
-        assert_ne!(m.identity_digest(), v2.identity_digest());
+        // v4 says the same body under the current signature format, and is a
+        // different address: the format is part of what the cell commits to.
+        let mut v4 = Manifest::new("demo", "0.1.0");
+        v4.chunks = vec![[9u8; 32]];
+        v4.chunker_profile = Some(CHUNKER_PROFILE_FASTCDC_2020);
+        assert_ne!(m.identity_digest(), v4.identity_digest());
         assert_eq!(&bytes[4..6], &[3, 0], "format field is little-endian 3");
+    }
+
+    #[test]
+    fn signing_a_legacy_manifest_is_refused_and_migration_names_the_move() {
+        let mut m = Manifest::new_v3("demo", "0.1.0", 2);
+        let before = m.identity_digest();
+        let err = sign_manifest(&mut m, &signing_key_from_seed(&seed(5)))
+            .expect_err("a legacy format must not be silently re-signed");
+        assert!(format!("{err}").contains("migrate"), "{err}");
+        assert_eq!(
+            m.identity_digest(),
+            before,
+            "a refused sign changes nothing"
+        );
+
+        let mut migrated = m.migrate_to_current_format();
+        assert_eq!(migrated.format(), FORMAT_V4);
+        sign_manifest(&mut migrated, &signing_key_from_seed(&seed(5))).unwrap();
+        verify_manifest(&migrated).unwrap();
     }
 
     #[test]
@@ -504,7 +619,7 @@ mod tests {
     fn tampering_and_wrong_keys_fail_closed() {
         let key = signing_key_from_seed(&seed(2));
         let mut m = Manifest::new("demo", "0.1.0");
-        sign_manifest(&mut m, &key);
+        sign_manifest(&mut m, &key).unwrap();
         verify_manifest(&m).unwrap();
 
         let mut tampered = m.clone();
@@ -520,11 +635,29 @@ mod tests {
             Err(ManifestError::Signature(_))
         ));
 
-        unsigned.pubkey = Some(key.verifying_key().to_bytes());
-        unsigned.signature = Some([0u8; 64]);
+        unsigned.pubkey = Some(verifying_key_bytes(&key));
+        unsigned.signature = Some(vec![0u8; ML_DSA_65_SIGNATURE_LEN]);
         assert!(matches!(
             verify_manifest(&unsigned),
             Err(ManifestError::Signature(_))
+        ));
+    }
+
+    #[test]
+    fn a_v4_key_or_signature_of_the_wrong_width_is_corrupt() {
+        let mut m = Manifest::new("demo", "0.1.0");
+        let key = signing_key_from_seed(&seed(3));
+        sign_manifest(&mut m, &key).unwrap();
+        let mut bytes = m.to_bytes();
+        // The signature's length field sits immediately before its bytes; flip
+        // it to one byte shorter, which must be refused at parse, not at
+        // verification.
+        let sig_len_at = bytes.len() - ML_DSA_65_SIGNATURE_LEN - 4;
+        bytes[sig_len_at..sig_len_at + 4]
+            .copy_from_slice(&((ML_DSA_65_SIGNATURE_LEN - 1) as u32).to_le_bytes());
+        assert!(matches!(
+            Manifest::from_bytes(&bytes),
+            Err(ManifestError::Corrupt(_))
         ));
     }
 }

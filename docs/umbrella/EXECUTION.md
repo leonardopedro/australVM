@@ -3553,8 +3553,9 @@ downstream lockfiles" and the plan's census table row was updated with it;
 
 `U25` item 2 asks umbrella's signed bundle manifests to align with
 `safestos/pkg/avm-manifest` and `PLAN_distributed_security.md` `D24`, and §2.7
-fixes the direction: there is **one** Ed25519 layer in `australVM`, so umbrella
-must not grow a second signed format. Umbrella had no signed manifest at all —
+fixes the direction: there is **one** signature layer in `australVM`
+(`avm-manifest`, now ML-DSA-65), so umbrella must not grow a second signed
+format. Umbrella had no signed manifest at all —
 only `--emit-trust-record`, a `trusted`-block fragment.
 
 `umbrella --emit-bundle-manifest FILE` now writes the canonical claim document
@@ -3597,12 +3598,11 @@ pass, exit 0** (`asan: 205 passed`), and `--case SUITE_UMBRELLA_CLI` → **1 pas
 
 **Limit, stated plainly:** this is the payload, not the signature. Umbrella does
 not sign it and does not pack it into an `.avm` cell (`avm-cli pack` /
-`cps2cell`). The signature side now exists in `avm-manifest` (below) but nothing
-calls it yet, and `D24` step 3's required-evidence-class check is still the
-caller's. At the time of this measurement `safestos/pkg` could not resolve
-offline on this host (its lock pinned `blake3 1.8.9`, which the local registry
-index lacks); that was fixed on 2026-12-06 and the envelope below is its first
-verified result.
+`cps2cell`). The signature side lives in `avm-manifest` and is called by
+`avm-pkg deploy` (below); umbrella still writes `signed: false`. At the time of
+this measurement `safestos/pkg` could not resolve offline on this host (its lock
+pinned `blake3 1.8.9`, which the local registry index lacks); that was fixed on
+2026-12-06 and the envelope below is its first verified result.
 
 ### U25 — the D24 claim envelope and deployment gate (2026-12-06)
 
@@ -3631,21 +3631,39 @@ longer accepted for new claims.
   key never vouches for itself) before verifying, then refuses a policy epoch
   older than required, an issue time beyond `clock_skew_secs` in the future, and
   an age past `max_age_secs`. A signature is identity evidence only — the gate
-  says so, and the class/`unbound` checks remain the caller's.
+  says so; `evidence::verify_payload` is the companion check over the payload.
 
-`ed25519-dalek` is untouched: it still signs the binary manifest and `.avm`
-cells. Those are different formats and moving them is a migration, not part of
-this gate.
+**Evidence classes.** `umbrella-bundle/2` carries an `evidence` object: every
+measured field names a D24 class, its assumptions and its gaps. The emitter's
+facts are measurements, so each is `runtime-tested` with the stated assumption
+that a digest is identity evidence, not a proof of semantics. `unbound` stays
+the five fields the run cannot measure, and `avm-manifest::evidence` refuses a
+payload where the two sets do not cover the D24 vocabulary exactly once, where a
+class is unknown, where `signing.signed` is true, or where a required class
+floor (`--require FIELD=CLASS`) is not met. A `model-refinement-proved` claim
+must name its substitution count, its four-token empty-grep and its trusted
+mirror.
 
-Measured 2026-12-06: `cargo test -p avm-manifest --locked --offline` → **19
-passed** (13 envelope cases: round trip, deterministic bytes, tampered payload,
-tampered header, foreign algorithm id, untrusted key, bad magic/version,
-truncation and trailing bytes, impossible length, corrupt signature, stale age,
-older epoch, future issue — plus the 6 manifest cases); `bash
-scripts/check-lockfiles` → **4 `[pass]`**, including `pkg/Cargo.lock`.
+**Legacy signatures migrated.** The binary manifest is format v4 (length-framed
+1952-byte ML-DSA-65 keys and 3309-byte signatures); the `.avm` cell is version 2
+(3309-byte trailer). Formats 1–3 and cell version 1 still parse so old bytes can
+be read, but verification refuses them rather than falling back to Ed25519, and
+`Manifest::migrate_to_current_format` is the explicit, identity-moving
+migration. Pack-file signatures remain Ed25519; that is a separate format and
+not part of this change.
 
-`cargo test --workspace --locked --offline` reaches **44 of 46** `avm-cli`
-cases; the two failures (`load_links_and_runs_the_image_through_the_runner`,
+Measured 2026-12-06: `cargo test -p avm-manifest --offline` → **35 passed** (13
+envelope cases: round trip, deterministic bytes, tampered payload, tampered
+header, foreign algorithm id, untrusted key, bad magic/version, truncation and
+trailing bytes, impossible length, corrupt signature, stale age, older epoch,
+future issue; the 14 evidence cases above; 8 manifest/format cases).
+`cargo test -p avm-cas --lib --offline` → **70 passed, 4 ignored**; the
+`avm-exec` cell-builder tests → **3 passed**; the new `avm-pkg deploy` claim test
+→ **1 passed** (sign, fresh pass, stale, untrusted, over-claimed class and
+tampered-signature refusals). `bash scripts/check-lockfiles` → **4 `[pass]`**,
+including `pkg/Cargo.lock`.
+
+`cargo test -p avm-cli --offline` reaches **45 of 47** cases; the two failures (`load_links_and_runs_the_image_through_the_runner`,
 `build_chain_rebuilds_only_the_changed_stage_inside_the_hermetic_root`) are the
 hermetic runner exec'ing the host's dynamically linked `/bin/sh` inside a pivot
 root that carries only `/nix/store`, which exits 127. This host grants
@@ -3654,9 +3672,15 @@ runners do not, so CI exercises the non-hermetic path. Both failures predate
 this change (they touch `avm-exec`/`avm-cli`, not `avm-manifest`) and are
 reported, not worked around.
 
-**Limit:** this is the gate, not a deployment command. Nothing calls
-`sign_claim` or `verify_claim` yet — `umbrella --emit-bundle-manifest` still
-writes `signed: false` — and `D24` items 2 and 4 remain open.
+**The deployment command.** `avm-pkg deploy` signs or verifies the claim before
+it switches `current`: `--bundle FILE --sign SEED --epoch N --claim-out FILE`
+writes the envelope, and `--claim FILE --trust KEY... [--max-age S] [--epoch N]
+[--clock-skew S] [--require FIELD=CLASS]...` runs the signature/freshness gate
+and then the evidence/`unbound` gate. A refusal exits non-zero and touches no
+deployment directory, so a stale or untrusted claim cannot become active.
+
+`D24` item 4's claim-manifest CI remains open, as do pack-file signatures; the
+envelope, the evidence/unbound gate and the manifest/cell migration are landed.
 
 ### U25 — doctor reports the two helpers without running them (2026-12-05)
 

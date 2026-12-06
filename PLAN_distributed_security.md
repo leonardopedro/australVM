@@ -852,18 +852,51 @@ item 4's claim-manifest CI remain open, so this does **not** close `D24`.
   (empty trusts nothing — an embedded key never vouches for itself), then checks
   the signature, the policy epoch and the age, in that order.
 
-`ed25519-dalek` remains for the legacy binary manifest and `.avm` cells; those
-are a separate format, outside this envelope. Moving them is a migration, not a
-side effect of this gate.
+**Evidence classes and the deployment gate (U25, 2026-12-06):** the payload is
+now `umbrella-bundle/2` and carries an `evidence` object: each measured field
+names one of the four D24 classes, the assumptions behind it and its gaps. The
+current emitter measures, so every claim is `runtime-tested`, with the explicit
+assumption that a digest is identity evidence and does not prove semantics.
+`avm-manifest::evidence::verify_payload` refuses a missing or unknown class, a
+`signing.signed: true` payload, an `unbound` list that is not exactly the five
+D24 gaps (sorted, unique, known names), a field that is both claimed and
+unbound, and a required class floor the payload does not meet — including a
+floor on a field the payload calls `unbound`. A `model-refinement-proved` claim
+must name all three seams: the substitution count, the four-token empty-grep
+(`implemented_by`, `@[extern]`, `native_decide`, `unsafe`) and the trusted
+Rust-to-model mirror.
 
-Still open: umbrella does not yet sign on `--emit-bundle-manifest` or call the
-gate (the deploy-side command that would), item 2's evidence classes and item
-4's claim-manifest CI. `D24` therefore stays open.
+`avm-pkg deploy` is the deployment command. `--bundle FILE --sign SEED --epoch
+N --claim-out FILE` signs the emitted bundle manifest into an ML-DSA-65
+envelope; `--claim FILE --trust KEY...` refuses an untrusted key, an invalid
+signature, a stale (`--max-age`) or future (`--clock-skew`) claim, and a
+payload that fails the evidence/`unbound` gate (with optional `--require
+FIELD=CLASS` floors) before the deployment root is touched, so a refused claim
+cannot become `current`.
 
-**Measured:** `avm-manifest` 19 tests pass (13 envelope cases + 6 manifest
-cases); `check-lockfiles` reports `[pass]` for all four workspaces. The pkg
-workspace resolves offline again: its lock's `blake3` now names `1.8.7`, the
-version the local index has, and the graph was fetched with `cargo fetch`.
+**Legacy signature migration (U25, 2026-12-06):** the binary manifest is
+format **v4**, with length-framed ML-DSA-65 keys (1952 bytes) and signatures
+(3309 bytes) over the identity digest; v4 keeps v3's optional chunker profile.
+Formats 1–3 still parse so an old store stays readable, but `verify_manifest`
+refuses them — this build has no Ed25519 verifier and does not accept an
+elliptic-curve signature — and `sign_manifest` refuses too, naming
+`Manifest::migrate_to_current_format` (the identity moves because the format
+field is part of the unsigned encoding). `avm-exec` cells are **version 2**:
+the 64-byte Ed25519 trailer became a 3309-byte ML-DSA-65 one; v1 cells still
+parse for inspection but `verify_signature` refuses them.
+
+Still open: item 4's claim-manifest CI, and pack-file signatures (`pack.rs`)
+remain Ed25519 — a separate format, outside this manifest/cell migration.
+`D24` therefore stays open.
+
+**Measured (2026-12-06):** `cargo test -p avm-manifest --offline` → **35
+passed** (13 envelope, 14 evidence, 8 manifest/format cases); `cargo test -p
+avm-cas --lib --offline` → **70 passed, 4 ignored**; `avm-exec` cell-builder
+tests → **3 passed**; the new `avm-pkg deploy` claim test → **1 passed** (sign,
+fresh pass, stale, untrusted, over-claimed class and tampered-signature
+refusals). The four `avm-exec` runner/builder failures on this host are the
+pre-existing hermetic `pivot_root: command not found` environment gap, not these
+formats. `check-lockfiles` reports `[pass]` for all four workspaces.
 
 **Accept:** one command builds/checks an example deployment and prints its exact
 claim set; all required negative controls refuse; uncertified examples never
