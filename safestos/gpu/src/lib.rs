@@ -14,6 +14,7 @@ pub mod reduce_artifact;
 pub mod reduce_audit;
 pub mod reduce_run;
 pub mod reference;
+pub mod replayer;
 pub mod run;
 pub mod schema;
 pub mod target;

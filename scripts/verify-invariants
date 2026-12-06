@@ -4307,7 +4307,7 @@ check "LFI: a GPU batch's dispatch, sample and byte budgets are enforced (L12)" 
         && grep -q 'pub fn admit_from_ring' '$repo_root/safestos/cranelift/src/gpu_batch.rs' \
         && grep -q 'pub fn admit_from_port' '$repo_root/safestos/cranelift/src/gpu_batch.rs' \
         && grep -q 'ipc::ring_pop(arena, layout, generation)' '$repo_root/safestos/cranelift/src/gpu_batch.rs' \
-        && grep -q 'table.recv(handle, session)' '$repo_root/safestos/cranelift/src/gpu_batch.rs' \
+        && grep -q 'table.try_recv(handle, session)' '$repo_root/safestos/cranelift/src/gpu_batch.rs' \
         && grep -q 'admit(artifacts, &batch, limits, budget)' '$repo_root/safestos/cranelift/src/gpu_batch.rs' \
         && grep -q 'fn admit_gpu_batch' '$repo_root/safestos/cranelift/src/module.rs' \
         && grep -q 'crate::gpu_batch::admit_from_ring' '$repo_root/safestos/cranelift/src/module.rs' \
@@ -4317,7 +4317,7 @@ check "LFI: a GPU batch's dispatch, sample and byte budgets are enforced (L12)" 
         && grep -q 'fn drain_inbox' '$repo_root/safestos/cranelift/src/gpu_batch.rs' \
         && grep -q 'gpu_batch::install_ring_inbox' '$repo_root/safestos/cranelift/src/bin/modhost.rs' \
         && grep -q 'gpu_batch::install_port_inbox' '$repo_root/safestos/cranelift/src/bin/modhost.rs' \
-        && grep -q 'drain_gpu_batches(&gpu_tier, json, call_idx + 1, repeat)' '$repo_root/safestos/cranelift/src/bin/modhost.rs' \
+        && grep -q 'drain_gpu_batches(&mut gpu_tier, json, call_idx + 1, repeat)' '$repo_root/safestos/cranelift/src/bin/modhost.rs' \
         && grep -q -- '--batch-file' '$repo_root/safestos/cranelift/src/bin/modhost.rs' \
         && grep -q 'au_gpu_submit' '$repo_root/examples/gpu-batch/SubmitBatch.aum' \
         && grep -q 'fn a_modules_submission_is_admitted_from_the_hosts_ring_inbox' '$repo_root/safestos/cranelift/tests/gpu_batch.rs' \
@@ -4325,6 +4325,42 @@ check "LFI: a GPU batch's dispatch, sample and byte budgets are enforced (L12)" 
         && grep -q 'fn a_batch_over_the_dispatch_budget_is_refused' '$repo_root/safestos/gpu/tests/batch.rs' \
         && grep -q 'fn a_batch_over_the_sample_budget_is_refused' '$repo_root/safestos/gpu/tests/batch.rs' \
         && grep -q 'fn a_transported_batch_over_the_hosts_budget_is_limit_refused' '$repo_root/safestos/cranelift/tests/gpu_batch.rs'"
+
+# L12 (stage C.1): an admitted batch is executed in a worker process that sees
+# only the frame. Three things make that a boundary rather than a function call:
+# the worker is started with the artifact and nothing else (no manifest, no
+# grants, no module pointer), the frame grammar is bounded by the same message
+# cap the transport uses, and a dead worker is `DEVICE_LOST` (-9) that retires
+# the device while the host lives on. The no-timing half is pinned as an
+# absence: the result frame has a status, a length and bytes — no duration and
+# no timestamp — which is what makes "the result frame carries no duration" a
+# check rather than a convention.
+check "LFI: a GPU batch executes in a worker process that sees only the frame (L12)" \
+    bash -c "src='$repo_root/safestos/gpu/src/replayer.rs'; \
+        worker='$repo_root/safestos/gpu/src/bin/gpu_replayer.rs'; \
+        host='$repo_root/safestos/cranelift/src/bin/modhost.rs'; \
+        grep -q 'pub mod replayer;' '$repo_root/safestos/gpu/src/lib.rs' \
+        && grep -q 'name = \"gpu_replayer\"' '$repo_root/safestos/gpu/Cargo.toml' \
+        && grep -q 'pub const MAX_REPLAY_BYTES: usize = MAX_BATCH_BYTES;' \"\$src\" \
+        && grep -q 'pub const DEVICE_LOST: i64 = -9;' \"\$src\" \
+        && grep -q 'pub fn serve' \"\$src\" \
+        && grep -q 'pub fn execute' \"\$src\" \
+        && grep -q 'fn is_lost' \"\$src\" \
+        && grep -q 'fn teardown' \"\$src\" \
+        && grep -q 'check_cap(len, \"request body\")' \"\$src\" \
+        && grep -q 'check_cap(len, \"response body\")' \"\$src\" \
+        && grep -q 'pub const RESPONSE_HEADER_BYTES: usize = 1 + 8 + 4;' \"\$src\" \
+        && grep -q 'pub const REQUEST_HEADER_BYTES: usize = 1 + 4;' \"\$src\" \
+        && grep -q -- '\"--bundle\"' \"\$worker\" \
+        && grep -q -- '\"--wgsl\"' \"\$worker\" \
+        && ! grep -q 'ManifestAuthEngine' \"\$worker\" \
+        && ! grep -q 'arena_base' \"\$worker\" \
+        && grep -q -- '--gpu-replayer' \"\$host\" \
+        && grep -q 'avm_gpu::replayer::Replayer::spawn' \"\$host\" \
+        && grep -q 'replayer.submit(&body)' \"\$host\" \
+        && grep -q 'fn a_killed_worker_is_device_lost_and_the_host_survives' '$repo_root/safestos/gpu/tests/replayer.rs' \
+        && grep -q 'fn an_admitted_batch_is_executed_in_the_worker_and_the_result_comes_back' '$repo_root/safestos/gpu/tests/replayer.rs' \
+        && grep -q 'fn the_frame_grammar_is_bounded_by_one_message_field' '$repo_root/safestos/gpu/tests/replayer.rs'"
 
 # --- Liquid Cycle B: the production wiring for the extracted pass ---
 #

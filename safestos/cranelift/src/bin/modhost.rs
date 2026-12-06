@@ -42,6 +42,7 @@ const USAGE_HOST: &str = "usage: modhost host <module-dir> --call <ep> [--args .
                            [--args-json <json>] [--repeat N] [--swap <dir>] \
                            [--peer <node>] [--allow-ring] [--allow-gpu] \
                            [--gpu-bundle <bundle.json> --gpu-wgsl <shader.wgsl>] \
+                           [--gpu-replayer <gpu_replayer>] \
                            [--batch-file <bytes>] [--json]";
 
 /// L12: the ring page a GPU module's submissions land in. Four slots of the
@@ -264,6 +265,7 @@ fn cmd_host(args: &[String]) -> ExitCode {
     // bytes staged into the module's arena, and the tier's report mode.
     let mut gpu_bundle: Option<String> = None;
     let mut gpu_wgsl: Option<String> = None;
+    let mut gpu_replayer: Option<String> = None;
     let mut batch_file: Option<String> = None;
     let mut json = false;
 
@@ -338,6 +340,14 @@ fn cmd_host(args: &[String]) -> ExitCode {
             },
             "--gpu-wgsl" => match opt_value(args, &mut i, "--gpu-wgsl", USAGE_HOST) {
                 Ok(v) => gpu_wgsl = Some(v),
+                Err(code) => return code,
+            },
+            // L12 stage C.1: execute admitted batches in a worker process. The
+            // worker is started with the artifact alone; what it receives is one
+            // admitted batch body per frame and what it returns is a result
+            // frame, with no shared address space.
+            "--gpu-replayer" => match opt_value(args, &mut i, "--gpu-replayer", USAGE_HOST) {
+                Ok(v) => gpu_replayer = Some(v),
                 Err(code) => return code,
             },
             // L12: the bytes the module submits, staged into its own arena and
@@ -501,18 +511,21 @@ fn cmd_host(args: &[String]) -> ExitCode {
     // module submitted, through the same `admit_from_ring`/`admit_from_port`
     // path a message from anywhere else takes.
     #[cfg(not(feature = "gpu-batch"))]
-    if gpu_bundle.is_some() || gpu_wgsl.is_some() || batch_file.is_some() {
+    if gpu_bundle.is_some() || gpu_wgsl.is_some() || gpu_replayer.is_some() || batch_file.is_some()
+    {
         return usage_error(
-            "--gpu-bundle/--gpu-wgsl/--batch-file require a build with the 'gpu-batch' feature",
+            "--gpu-bundle/--gpu-wgsl/--gpu-replayer/--batch-file require a build with the \
+             'gpu-batch' feature",
             USAGE_HOST,
         );
     }
     #[cfg(feature = "gpu-batch")]
-    let gpu_tier = match install_gpu_tier(
+    let mut gpu_tier = match install_gpu_tier(
         &host,
         &module_name,
         gpu_bundle.as_deref(),
         gpu_wgsl.as_deref(),
+        gpu_replayer.as_deref(),
         batch_file.as_deref(),
         &mut call_args,
         json,
@@ -591,7 +604,7 @@ fn cmd_host(args: &[String]) -> ExitCode {
         // are admitted now, from the sink the host installed, with the host's
         // budget — a refusal fails the run rather than being swallowed.
         #[cfg(feature = "gpu-batch")]
-        if let Err(e) = drain_gpu_batches(&gpu_tier, json, call_idx + 1, repeat) {
+        if let Err(e) = drain_gpu_batches(&mut gpu_tier, json, call_idx + 1, repeat) {
             emit(
                 json,
                 serde_json::json!({
@@ -605,7 +618,28 @@ fn cmd_host(args: &[String]) -> ExitCode {
     }
 
     #[cfg(feature = "gpu-batch")]
-    austral_cranelift_bridge::gpu_batch::remove_inbox();
+    {
+        austral_cranelift_bridge::gpu_batch::remove_inbox();
+        // Stage C.1: the worker is retired here, after the sink is gone, so no
+        // batch can be submitted to a process that is being torn down.
+        if let Some(replayer) = gpu_tier.replayer.as_mut() {
+            let lost = replayer.is_lost();
+            replayer.teardown();
+            emit(
+                json,
+                serde_json::json!({
+                    "event": "replayer", "frames": replayer.frames(), "lost": lost,
+                }),
+            );
+            if !json {
+                println!(
+                    "modhost: replayer served {} batch(es){}",
+                    replayer.frames(),
+                    if lost { " (device loss was reported)" } else { "" }
+                );
+            }
+        }
+    }
 
     ExitCode::SUCCESS
 }
@@ -616,6 +650,10 @@ struct GpuTier {
     artifacts: avm_gpu::batch::Artifacts,
     limits: avm_gpu::run::LimitsView,
     budget: avm_gpu::batch::BatchBudget,
+    /// L12 stage C.1: the worker admitted batches are executed in, when the
+    /// operator named one. `None` keeps the in-process decision only, which is
+    /// what stage B did.
+    replayer: Option<avm_gpu::replayer::Replayer>,
 }
 
 /// L12 stage B: validate the artifact the host is told about, stage the batch
@@ -633,6 +671,7 @@ fn install_gpu_tier(
     module_name: &str,
     gpu_bundle: Option<&str>,
     gpu_wgsl: Option<&str>,
+    gpu_replayer: Option<&str>,
     batch_file: Option<&str>,
     call_args: &mut Vec<i64>,
     json: bool,
@@ -641,6 +680,13 @@ fn install_gpu_tier(
 
     if gpu_bundle.is_some() != gpu_wgsl.is_some() {
         return Err("--gpu-bundle and --gpu-wgsl name one artifact and are given together".into());
+    }
+    if gpu_replayer.is_some() && gpu_bundle.is_none() {
+        return Err(
+            "--gpu-replayer needs --gpu-bundle/--gpu-wgsl: the worker executes the artifact \
+             it is started with"
+                .into(),
+        );
     }
     let mut artifacts = avm_gpu::batch::Artifacts::new();
     if let (Some(bundle_path), Some(wgsl_path)) = (gpu_bundle, gpu_wgsl) {
@@ -733,17 +779,42 @@ fn install_gpu_tier(
         }
     }
 
+    // L12 stage C.1: start the worker with the artifact and nothing else. It
+    // gets no manifest, no grants and no module pointer — the same two paths the
+    // host validated, handed to a process that will only see framed batches.
+    let replayer = match (gpu_replayer, gpu_bundle, gpu_wgsl) {
+        (Some(exe), Some(bundle), Some(wgsl)) => {
+            let mut command = Command::new(exe);
+            command
+                .arg("--bundle")
+                .arg(bundle)
+                .arg("--wgsl")
+                .arg(wgsl);
+            let replayer = avm_gpu::replayer::Replayer::spawn(command)
+                .map_err(|e| format!("the GPU replayer could not be started: {e}"))?;
+            if !json {
+                println!(
+                    "modhost: GPU replayer {exe} started (pid {})",
+                    replayer.id()
+                );
+            }
+            Some(replayer)
+        }
+        _ => None,
+    };
+
     Ok(GpuTier {
         artifacts,
         limits: GPU_HOST_LIMITS,
         budget: avm_gpu::batch::BatchBudget::default(),
+        replayer,
     })
 }
 
 /// L12 stage B: admit every batch the module submitted during one call.
 #[cfg(feature = "gpu-batch")]
 fn drain_gpu_batches(
-    tier: &GpuTier,
+    tier: &mut GpuTier,
     json: bool,
     iteration: u64,
     repeat: u64,
@@ -770,6 +841,51 @@ fn drain_gpu_batches(
                 batch.bytes,
                 &batch.ir_sha256[..batch.ir_sha256.len().min(12)],
             );
+        }
+        // L12 stage C.1: the decision travels to the worker as one framed body
+        // and comes back as a result frame. `DEVICE_LOST` (-9) fails the run: a
+        // dead worker is not a device that ran the batch, and reporting one as
+        // the other would be the exact lie the split exists to prevent.
+        if let Some(replayer) = tier.replayer.as_mut() {
+            let body = batch
+                .wire_batch()
+                .and_then(|wire| wire.encode())
+                .map_err(|e| format!("the admitted batch could not be framed: {e}"))?;
+            match replayer.submit(&body) {
+                Ok(out) => {
+                    emit(
+                        json,
+                        serde_json::json!({
+                            "event": "replay", "iteration": iteration, "repeat": repeat,
+                            "status": 0, "elements": out.len(), "frames": replayer.frames(),
+                        }),
+                    );
+                    if !json {
+                        println!(
+                            "replay: status 0, {} element(s) returned in frame {}",
+                            out.len(),
+                            replayer.frames()
+                        );
+                    }
+                }
+                Err(code) => {
+                    emit(
+                        json,
+                        serde_json::json!({
+                            "event": "replay", "iteration": iteration, "repeat": repeat,
+                            "status": code, "lost": replayer.is_lost(),
+                        }),
+                    );
+                    return Err(if code == avm_gpu::replayer::DEVICE_LOST {
+                        format!(
+                            "the GPU replayer is gone (device lost, status {code}); the batch was \
+                             admitted but never executed"
+                        )
+                    } else {
+                        format!("the GPU replayer refused the batch with status {code}")
+                    });
+                }
+            }
         }
     }
     Ok(())

@@ -17,6 +17,14 @@ crate-type = ["rlib", "cdylib"]
 name = "avm-gpu"
 path = "src/bin/avm-gpu.rs"
 
+# L12 stage C.1: the replayer worker. A separate process so a driver abort, a
+# hang or a kill is `DEVICE_LOST` for one device instead of the host's fate.
+# CPU-only, like the default build: the executor behind the frame is the
+# reference evaluator until stage C.3 wires a device into it.
+[[bin]]
+name = "gpu_replayer"
+path = "src/bin/gpu_replayer.rs"
+
 # G21a: launch the published NVIDIA artifact. Optional, like `device`: the
 # default build has no CUDA dependency at all, and this binary drives the
 # installed driver through dlopen rather than linking it.

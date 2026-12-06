@@ -86,7 +86,7 @@ device), and reconciled with
     that writes the `UI_TAG_DESCRIBE` / `UI_TAG_PATCH` frames into the page
     `ModuleHost::hand_ring_page` hands out, so the demo shows a module pushing
     its own tree instead of the test pushing the same bytes from the host side.
-  - **L12 (stages A–B executed 2026-12-05; C remaining):** GPU access from a
+  - **L12 (stages A–B executed 2026-12-05; C.1 built 2026-12-06, C.2–C.3 not built, no device measured):** GPU access from a
     sandboxed module — a validated batch (WGSL artifact digest + buffer words +
     dispatch shape) over L9's `Message`, admitted by `safestos/gpu`'s existing
     `validate_wgsl`/`wrapper::audit` and measured against a host
@@ -111,12 +111,25 @@ device), and reconciled with
     deployment: it validates the artifact, stages the bytes in the module's arena
     and appends `(address, length)` to the call arguments, installs the sink the
     manifest's `[limits] gpu`/`ipc` ask for, and drains after every call.
-    Measured 2026-12-05 with `SubmitBatch` compiled to CPS (`Generated 1
+    Measured 2026-12-06 with `SubmitBatch` compiled to CPS (`Generated 1
     functions`, export `submit	Int64,Int64	Int64`) over both sinks: the port
     queue and the ring page each answered `submit: 0`, then
     `batch: admitted 8 element(s) in 1 workgroup(s), 96 byte(s) (artifact
-    5b20d8c9d117)`, exit 0. Still unbuilt: timing suppression and the
-    replayer process split (§L12 stage C, device work).
+    5b20d8c9d117)`, exit 0.
+    **The replayer process split is built (C.1); the device side is not.**
+    `safestos/gpu/src/replayer.rs` frames one batch per request
+    (`version:u8 body_len:u32 body`) and one result back (`version:u8 status:i64
+    out_len:u32 out`), both bounded by the 64 KiB L9 field cap the transport
+    already uses; `gpu_replayer`, a bin beside `avm-gpu`, is started with the
+    artifact alone — no manifest, no grant table, no module pointer, no
+    credential — and executes the frame with the bounded reference evaluator;
+    `Replayer` is the host's handle, where a dead worker is `DEVICE_LOST` (-9)
+    and stays lost until `teardown`. `modhost host … --gpu-replayer <path>` is
+    the deployment, and measured 2026-12-06 over the same `SubmitBatch` demo the
+    batch was admitted on the host and answered `replay: status 0, 8 element(s)
+    returned in frame 1`, then `replayer served 1 batch(es)`, exit 0. Not built:
+    the `wgpu` executor inside the worker, the trace replay (C.2) and every
+    device number (C.3).
   - **L10–L11:** Android UI / scaling measurements on device.
 **Repositories in scope:** `australVM` (this tree), `../unfer` (probability
 kernel + grants), `../termux-app` (Android host shell).
@@ -1045,8 +1058,14 @@ gets wrong for this tree:
   (`coordinator.rs`: one worker per device, admission budget) is the host-side
   command replayer. On Android the vendor driver (`libvulkan_adreno.so`,
   `libvulkan_mali.so`) is large closed-source C++; it belongs in a dedicated
-  process, not the process holding user credentials — a requirement on the host
-  repository, not something this tree can measure.
+  process, not the process holding user credentials. §L12 stage C.1 specifies
+  that split for this tree (a `gpu_replayer` worker launched the way L7
+  launches `cps_worker`) and builds its frame boundary; whether the Android
+  deployment places the worker
+  beside the
+  vendor driver is the host repository's requirement, and the confinement
+  property this tree can hold — no adapter in the credentialed process — is
+  the part C.1 specifies.
 
 Where the sketch is wrong for these trees, and what replaces it:
 
@@ -1071,11 +1090,16 @@ Where the sketch is wrong for these trees, and what replaces it:
 
 Gaps this section states instead of promising: GPU timing (`VK_QUERY_TYPE_TIMESTAMP`,
 frame-completion fences) is **never** exposed to a module — present notifications
-are quantized by the host clock, and that policy has no implementation here yet;
-a per-sandbox *running* VRAM quota is not implemented (the stage B budget bounds
-one batch, and the coordinator's budget bounds one device); mobile preemption behaviour, device-reset
-recovery and the credit for "a hung dispatch does not take the UI down" are
-device measurements (L11's gap, same device run). `PLAN_gpu_kernels.md` G14 is the
+are quantized by the host clock. The design of that rule is §L12 C.4 (no
+clock in the module, no duration in the worker's result frame, no query symbol
+in the granted `rs_gpu_*` set), still unbuilt as a split; only the "no clock
+symbol" half is checkable in this tree today, through `lfi-verify`'s
+supervisor-call refusal. A per-sandbox *running* VRAM quota is not implemented
+(the stage B budget bounds one batch, and the coordinator's budget bounds one
+device); mobile preemption behaviour, device-reset recovery and the credit for
+"a hung dispatch does not take the UI down" are device measurements (L11's
+gap, same device run) — §L12 C.3 says what each will be measured with, and
+claims no number. `PLAN_gpu_kernels.md` G14 is the
 general module-facing GPU adapter and G15 the asynchronous job lifecycle; L12 is
 the confinement half — what a sandboxed module may send, and what the host
 refuses — and neither plan claims the other's evidence.
@@ -1140,11 +1164,13 @@ refuses — and neither plan claims the other's evidence.
   did not ask for `[limits] gpu` has no batch path, one that asked gets
   `LFI-7155` unless the host granted it) and pops from the page the host
   installed; `tests/module_tests.rs` decides those two refusals and that a
-  granted host reaches the ring and refuses an empty one. A host loop that
-  pumps the ring on its own is still not written (the same is true of the L10
-  `mount_ui` sink), so that remains a staging-C item.
+  granted host reaches the ring and refuses an empty one. The loop that pumps
+  the sink is `gpu_batch::drain_inbox`, and `modhost host` calls it after every
+  call once it has installed the sink the manifest's `[limits] gpu`/`ipc`
+  select; the L10 `mount_ui` sink still has no such pump.
   The gate pins the grant (`LFI: the GPU batch tier is granted by the host, not
-  claimed by the manifest (L12)`) and the three caps, the transport and its
+  claimed by the manifest (L12)`) and the three caps, the transport, the
+  module's `au_gpu_submit` and the host loop, and the
   `ModuleHost::admit_gpu_batch` door (`LFI:
   a GPU batch's dispatch, sample and byte budgets are enforced (L12)`);
   `scripts/w3-drift-controls lfi-tier-refusal` is the negative control and now
@@ -1153,8 +1179,107 @@ refuses — and neither plan claims the other's evidence.
   2026-12-05, 404 s: gate `238 passed, 12 explained gap(s), 2 failed`, the two
   tier pins;
   `docs/data/gate/2026-12-05-w3-drift-controls-lfi-tier-refusal.log`).
-- **C. Device.** The replayer process split and the Android vendor-driver
-  isolation, measured only on a device — a stated gap until then.
+- **C. Device: the replayer process split and its measurements (C.1 built
+  2026-12-06; C.2 and C.3 not built, no device measured).** The frame boundary
+  and the worker process exist and are tested on a CPU host; the executor
+  inside the worker is still the reference evaluator rather than a `wgpu`
+  dispatch, and every device number below is a stated gap until a run produces
+  it. C.4 separates the parts a CPU host can decide from the parts only a device
+  can, so the gap is the device rather than the design.
+
+  - **C.1 The split: the credentialed process holds no adapter.** Today
+    `safestos/gpu/src/device.rs` (`enumerate`/`probe`) and `run.rs` open `wgpu`
+    in the same process that hosts modules. Stage C moves that behind a worker
+    the way L7 moves an entry behind `cps_worker`. **Built
+    2026-12-06:** `safestos/gpu/src/replayer.rs` is the grammar and the host
+    driver, `safestos/gpu/src/bin/gpu_replayer.rs` the worker, and
+    `modhost host … --gpu-replayer <path>` its deployment — the paragraph below
+    is the design those files realise, with the executor still the reference
+    evaluator instead of a device. The pattern it follows:
+    `safestos/cranelift/src/isolation.rs::call_exec` is the pattern — exec a
+    worker, hand it only what it needs over a pipe, give it a budget and a
+    deadline, and read back a fixed-size result with no shared address space.
+    The worker (`gpu_replayer`, a bin beside `safestos/gpu/src/bin/avm-gpu.rs`)
+    receives **one admitted batch per frame** and answers with a result frame:
+    `service.rs`'s status word (`DEVICE_LOST` -9, `LIMIT_REFUSED` -4, …), the
+    declared output length and the output bytes. Both directions reuse the
+    batch grammar instead of defining a second one
+    (`batch::GpuBatch::encode`/`decode` for the request body) and are bounded
+    by the message cap (`ipc::MAX_MESSAGE_BYTES`); every declared length is
+    checked against what arrived before it is read, the way
+    `ipc::Message::decode`'s length-checked `take` does.
+
+    Admission does **not** move to the worker: `batch::admit` runs in the host
+    before the frame is written, exactly as it does for an in-process
+    submission today, so a restarted, wedged or replaced worker cannot admit
+    anything — it only executes bytes the host already decided on. The worker
+    holds no manifest and no grant table (`uk_*`/`rs_*` are resolved in the
+    hosting process, not here), no module pointer or arena base, and no
+    credential; its only input is the frame on the pipe. A worker that dies —
+    a driver abort, `SIGKILL`, or a deadline — is `DEVICE_LOST` for its
+    device: `Replayer::is_lost` is the state, `teardown` retires the process
+    and joins it, and later submissions are refused with -9 — the same pair
+    `coordinator.rs` names for its in-process worker, over a process instead
+    of a thread. The host process survives, which is the vendor-driver
+    isolation the sketch asked for, stated as this tree's host property rather
+    than a promise about Android. (The deadline itself is the coordinator's
+    budget and is not wired to the replayer yet: the call that submits is the
+    one that waits.)
+
+  - **C.2 Replay: a measurement that does not need the module, or a device.**
+    The host records every admitted batch as a trace frame — the same body
+    `admit` accepted, plus the artifact digest and the dispatch shape — so a
+    trace is canonical by construction and carries no pointer or module
+    identity. A trace replays through C.1's worker on a device, or through
+    `reference::Evaluator` (the bounded reference evaluator
+    `avm-gpu reference` and `compare-reduce` already use) on a CPU host; a
+    device result can therefore be compared element-for-element against the
+    IR evaluation under the artifact's numeric profile, which is the same
+    shape of comparison `scripts/gpu-hardware-check` (G11) already makes for
+    the map path. Refusals: a trace naming an artifact this host no longer
+    validates is `LFI-7151`, not a launch; a trace is a record of admitted
+    batches, so replaying it does not re-admit and cannot widen a budget
+    retroactively.
+
+  - **C.3 Device numbers, each a stated gap.** (1) *Latency and throughput at
+    budget scale* — the default budget (64 workgroups / 4,096 samples / 256
+    KiB) and a raised one, measured with `scripts/gpu-benchmark` extended by a
+    `replay` phase beside its existing `submit`/`readback` phases (the phase
+    table it prints is `examples/gpu/pointwise/README.md`'s; G12's baseline
+    there is a record, not a threshold), reported as p50/p99 over `--repeats`.
+    No speedup target is asserted, matching G12. (2) *UI liveness under a
+    maximal batch* — the L10 host loop's present intervals while a
+    `max_workgroups` batch is in flight, against the deployment's frame
+    budget; a missed present is a finding, not a rounding error. (3) *Device
+    reset* — a watchdog `VK_ERROR_DEVICE_LOST` (or a dispatch over a raised
+    budget large enough to trip one) must leave the host alive, mark the
+    device lost and refuse later submissions with -9 until `teardown`; this is
+    the credit for "a hung dispatch does not take the UI down", and only a
+    vendor driver can produce the reset. (4) *Preemption* — a long and a short
+    batch's completion order and spacing, read from the host clock around
+    C.1's result frames, never from a device query. (5) *Memory and idle CPU* —
+    RSS and VRAM peak at the budget, and idle CPU with nothing in flight,
+    recorded beside `device::probe`'s adapter evidence (G09's
+    `avm-gpu probe`), which says what the numbers describe.
+
+  - **C.4 What a CPU host decides before any device run.** The split itself
+    (host and `gpu_replayer` over the pipe), the trace round trip and
+    `reference::Evaluator` replay, `SIGKILL` containment (`DEVICE_LOST`, host
+    alive, device retired), and the no-timing rule: the result frame carries
+    no duration field, the granted `rs_gpu_*` set in
+    `safestos/gpu/src/service.rs` has no timestamp or query symbol, and a
+    module has no clock at all (`lfi-verify`'s supervisor-call refusal).
+    **Decided and measured for the split (2026-12-06):** `tests/replayer.rs`
+    runs the admitted batch through the worker and compares the words, a
+    killed worker answers `DEVICE_LOST` while the host stays alive and the
+    device stays retired (`a_killed_worker_is_device_lost_and_the_host_survives`),
+    a body outside the grammar is refused without killing the worker, and the
+    frame caps are the message caps. The gate pins that boundary
+    (`LFI: a GPU batch executes in a worker process that sees only the frame
+    (L12)`), including the result frame's fixed header — version, status,
+    length — which is what makes "no duration field" a shape rather than a
+    convention. Still design, not evidence: the trace round trip (C.2, no
+    trace is recorded yet) and the device numbers (C.3).
 
 ---
 

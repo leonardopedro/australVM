@@ -29,8 +29,9 @@
 //! the module manifest is a *request*, and `ModuleHost::check_gpu_grant`
 //! (`safestos/cranelift/src/module.rs`, `LFI-7155`) refuses it on a host that
 //! did not grant it. Timing suppression and the replayer-process split are
-//! L12 stage C; the transport glue that reads the field out of a ring slot or a
-//! port inbox and calls [`admit`] is the bridge's, not this crate's.
+//! specified in L12 stage C and are not built; the transport glue that reads
+//! the field out of a ring slot or a port inbox and calls [`admit`] is the
+//! bridge's, not this crate's.
 //!
 //! Refusals, in the `LFI-71xx` IPC family:
 //! - `LFI-7150` — the bytes are not a batch: wrong version, a length past the
@@ -164,6 +165,29 @@ pub struct GpuBatch {
 }
 
 impl GpuBatch {
+    /// The input words, little-endian, from the bytes the module sent. A length
+    /// that is not whole 32-bit words is refused here, so an executor that reads
+    /// this cannot be handed a half word.
+    pub fn words(&self) -> Result<Vec<Vec<u32>>, String> {
+        let mut words = Vec::with_capacity(self.inputs.len());
+        for (index, input) in self.inputs.iter().enumerate() {
+            if input.len() % 4 != 0 {
+                return Err(format!(
+                    "{LFI_GPU_INPUTS}: input {index} is {} byte(s), not whole 32-bit words",
+                    input.len()
+                ));
+            }
+            let (whole, _) = input.as_chunks::<4>();
+            words.push(
+                whole
+                    .iter()
+                    .map(|word| u32::from_le_bytes(*word))
+                    .collect::<Vec<u32>>(),
+            );
+        }
+        Ok(words)
+    }
+
     /// Frame the body. Every cap is enforced here as well as on decode, so the
     /// host cannot build a batch its own [`GpuBatch::decode`] would refuse.
     pub fn encode(&self) -> Result<Vec<u8>, String> {
@@ -370,6 +394,14 @@ impl Artifacts {
     pub fn is_empty(&self) -> bool {
         self.by_digest.is_empty()
     }
+
+    /// The validated bundle behind a digest. The table holds only bundles whose
+    /// digests reproduced from their own bytes and whose shader passed
+    /// [`crate::validate::validate_wgsl`], so a lookup here is an executor's
+    /// proof that the IR it is about to run was checked by this host.
+    pub fn bundle(&self, ir_sha256: &str) -> Option<&KernelBundle> {
+        self.by_digest.get(ir_sha256).map(|artifact| &artifact.bundle)
+    }
 }
 
 /// What the host admits for one batch: the words to stage, the dispatch the
@@ -384,6 +416,28 @@ pub struct AdmittedBatch {
     /// Inputs plus output, the bytes a submission would reserve.
     pub bytes: u64,
     pub inputs: Vec<Vec<u32>>,
+}
+
+impl AdmittedBatch {
+    /// The admitted decision as the wire body an executor receives. The frame
+    /// carries the words the host decided on and the dispatch it accepted, not
+    /// the module's original body, so a worker cannot be handed a batch the host
+    /// did not admit.
+    pub fn wire_batch(&self) -> Result<GpuBatch, String> {
+        let inputs = self
+            .inputs
+            .iter()
+            .map(|words| words.iter().flat_map(|word| word.to_le_bytes()).collect())
+            .collect();
+        let batch = GpuBatch {
+            schema: SCHEMA.to_string(),
+            ir_sha256: self.ir_sha256.clone(),
+            inputs,
+            workgroups: self.groups,
+        };
+        batch.encode()?;
+        Ok(batch)
+    }
 }
 
 /// Decide one batch against the validated artifacts, the adapter facts the
@@ -414,22 +468,7 @@ pub fn admit(
             batch.inputs.len()
         ));
     }
-    let mut words = Vec::with_capacity(arity);
-    for (index, input) in batch.inputs.iter().enumerate() {
-        if input.len() % 4 != 0 {
-            return Err(format!(
-                "{LFI_GPU_INPUTS}: input {index} is {} byte(s), not whole 32-bit words",
-                input.len()
-            ));
-        }
-        let (whole, _) = input.as_chunks::<4>();
-        words.push(
-            whole
-                .iter()
-                .map(|word| u32::from_le_bytes(*word))
-                .collect::<Vec<u32>>(),
-        );
-    }
+    let words = batch.words()?;
     let flight = preflight(&artifact.bundle, &words, limits)
         .map_err(|e| format!("{LFI_GPU_INPUTS}: {e}"))?;
     if batch.workgroups != flight.groups {
