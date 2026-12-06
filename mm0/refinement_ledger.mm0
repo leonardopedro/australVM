@@ -69,10 +69,27 @@ term extent (b: Row): Idx;
 -- `CompilerArena` the host profile gives it.
 term arena (p: Row): Idx;
 term arena_cap: Idx;
+-- P1's figures: the iterations a loop row took, the measure the source's
+-- totality check gave it, and the declared `StepMax` every lowering must reach
+-- `Return` within.
+term steps (l: Row): Idx;
+term measure (l: Row): Idx;
+term step_max: Idx;
+-- P4's figures: the bytes a build emits, and the bytes the same build emits
+-- with every TRL-U annotation stripped.
+term bytes (r: Row): Idx;
+term ghost_bytes (r: Row): Idx;
+-- P5's figures: the enclosure a row claims about a value, and the value.
+term lo (r: Row): Idx;
+term hi (r: Row): Idx;
+term value (r: Row): Idx;
 -- The predicates the row axioms are guarded by, so that "this is a settled
--- row", "these two rows are adjacent halves" and their two companions are
--- hypotheses of the theorems rather than restated comparisons.
+-- row", "this row names an erased value", "this row carries an enclosure",
+-- "these two rows are adjacent halves" and their companions are hypotheses of
+-- the theorems rather than restated comparisons.
 term settled (r: Row): Prop;
+term erased (r: Row): Prop;
+term enclosed (r: Row): Prop;
 term adjacent (l r: Row): Prop;
 term begins (l b: Row): Prop;
 term ends (r b: Row): Prop;
@@ -110,8 +127,32 @@ axiom a_buffer_begins_at_zero (l b: Row) (h: $ begins l b $): $ ieq (off l) zero
 axiom the_last_half_ends_at_the_extent (r b: Row) (h: $ ends r b $):
   $ ieq (plus (off r) (len r)) (extent b) $;
 
+-- P1. The loop row's measure is within the declared `StepMax`: the ground
+-- `ult` the totality check performs, reported per loop (`TotalityCheck` has the
+-- measure; the lowering is what the row records).
+axiom a_loops_measure_is_within_the_step_bound (l: Row):
+  $ le (measure l) step_max $;
+
+-- P4. An erased row's annotated and stripped builds emit the same bytes — the
+-- statement `LiquidErasureTest` measures, reported per row so it can telescope
+-- across a pass sequence instead of being re-measured per program.
+axiom an_erased_row_emits_the_same_bytes (r: Row) (h: $ erased r $):
+  $ ieq (bytes r) (ghost_bytes r) $;
+
+-- P5. A row whose value carries an enclosure inherits the two bounds the
+-- *trusted edge* declared for it. This is inheritance, not a proof about
+-- `au_f64_*`: if the edge's declaration changes, the row's claim is void.
+axiom the_range_starts_below_the_value (r: Row) (h: $ enclosed r $):
+  $ le (lo r) (value r) $;
+axiom the_range_ends_above_the_value (r: Row) (h: $ enclosed r $):
+  $ le (value r) (hi r) $;
+
 -- ── The rows' cores ─────────────────────────────────────────────────────────
 -- P2: one release on a settled path, one target edge for it.
+theorem p1_the_iterations_are_within_measure (l: Row) (h: $ le (plus (steps l) one) (measure l) $):
+  $ le (steps l) (measure l) $;
+theorem p1_a_loop_fits_the_step_bound (l: Row) (h: $ le (plus (steps l) one) (measure l) $):
+  $ le (steps l) step_max $;
 theorem p2_a_settled_row_has_one_target_edge (r: Row) (h: $ settled r $):
   $ ieq (edges r) one $;
 theorem p2_the_row_pairs_its_edges (r: Row):
@@ -122,6 +163,14 @@ theorem p3_each_half_fits_the_extent (l r b: Row) (hf: $ begins l b $) (ha: $ ad
   $ le (len l) (extent b) $;
 theorem p3_halves_are_nonnegative (l: Row):
   $ le zero (len l) $;
+theorem p4_an_erased_row_emits_same_bytes (r: Row) (h: $ erased r $):
+  $ ieq (bytes r) (ghost_bytes r) $;
+theorem p4_two_erased_passes_compose (p q: Row) (h1: $ erased p $) (h2: $ erased q $) (h3: $ ieq (ghost_bytes p) (ghost_bytes q) $):
+  $ ieq (bytes p) (bytes q) $;
+theorem p5_an_enclosed_range_is_not_empty (r: Row) (h: $ enclosed r $):
+  $ le (lo r) (hi r) $;
+theorem p5_a_nonnegative_range_holds_its_value (r: Row) (h: $ enclosed r $) (hn: $ le zero (lo r) $):
+  $ le zero (value r) $;
 theorem p6_a_pass_in_a_shared_arena_fits (p q: Row) (h: $ le (plus (arena p) (arena q)) arena_cap $):
   $ le (arena p) arena_cap $;
 theorem p6_the_second_pass_fits_too (p q: Row) (h: $ le (plus (arena p) (arena q)) arena_cap $):
