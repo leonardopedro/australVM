@@ -1977,9 +1977,9 @@ cell packaging remain).
    extend `umbrella doctor` to detect version mismatches (reading compiled
    bridge/`avm-adapter-rt` version symbols) and optionally report `cps_worker`
    (`plan_lfi.md` L7) and `cps2cell` (`PLAN_avm_pkg.md`) without running target
-   code. Align signed bundle manifests with `safestos/pkg/avm-manifest` Ed25519
-   + `.avm` cells (`PLAN_avm_pkg.md`, single signing format) and
-   `PLAN_distributed_security.md` D24.
+   code. Align signed bundle manifests with `safestos/pkg/avm-manifest`
+   (post-quantum D24 claim envelope; its legacy Ed25519 manifest/cell signature
+   is a separate format) + `.avm` cells and `PLAN_distributed_security.md` D24.
 3. Test offline locked rebuilds, moved install prefix, `RUSTFLAGS`/`LD_PRELOAD`
    tampering, and mismatched bridge/`avm-adapter-rt` handshake refusals.
 
@@ -2440,10 +2440,11 @@ host's provider/capability boundary; ordinary projects never require it.
    - `U24` (8 fixed-seed corpora, 10/10 mutation controls, Miri/ASan nightly lane, 10 coverage-guided `fuzz/` targets with minimized corpora) — `passed within stated profile` (commit `--fuzz-dir fuzz` weekly CI fix).
 2. **`U25` completion (`implemented with gaps`, started 2026-12-04):** build on
    landed `scripts/check-lockfiles` (Cranelift 0.138) + `umbrella doctor` to
-   finish stale-artifact version detection (the descriptor/runtime comparison
-   has landed), sha256/`DT_NEEDED` identity and fd-held mapping, `avm-manifest` Ed25519 +
-   `D24` bundle alignment, relocatable install prefix, `cap-std` default/test
-   alignment, and tampering/prefix tests.
+   finish stale-artifact version detection (the    descriptor/runtime comparison
+   has landed), sha256/`DT_NEEDED` identity and fd-held mapping, the
+   `avm-manifest` D24 claim envelope (ML-DSA-65) + `D24` bundle alignment,
+   relocatable install prefix, `cap-std` default/test alignment, and
+   tampering/prefix tests.
 3. **Core cross-plan milestone (`U26` + `plan_lfi.md` + `PLAN_avm_pkg.md`):**
    LFI-sandboxed Rust+`cap-std` module linking through AustralVM (WASM/WASI
    model): finish `lfi-verify` (`plan_lfi.md` L4), `.avm` cell linking

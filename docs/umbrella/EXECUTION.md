@@ -3596,12 +3596,67 @@ pass, exit 0** (`asan: 205 passed`), and `--case SUITE_UMBRELLA_CLI` → **1 pas
 12 passed**. The ASan pin moved 202 → 205, the CLI pin 11 → 12.
 
 **Limit, stated plainly:** this is the payload, not the signature. Umbrella does
-not sign it, does not pack it into an `.avm` cell (`avm-cli pack` / `cps2cell`),
-and does not implement `D24` step 3's deployment gate (required evidence class,
-freshness, `--allow-signer`). Those remain `D24` / `PLAN_avm_pkg.md` work, and
-`safestos/pkg` could not even resolve offline on this host (its lock pins
-`blake3 1.8.9`, which the local registry index lacks), so a signing integration
-could not have been verified here.
+not sign it and does not pack it into an `.avm` cell (`avm-cli pack` /
+`cps2cell`). The signature side now exists in `avm-manifest` (below) but nothing
+calls it yet, and `D24` step 3's required-evidence-class check is still the
+caller's. At the time of this measurement `safestos/pkg` could not resolve
+offline on this host (its lock pinned `blake3 1.8.9`, which the local registry
+index lacks); that was fixed on 2026-12-06 and the envelope below is its first
+verified result.
+
+### U25 — the D24 claim envelope and deployment gate (2026-12-06)
+
+`D24` item 3 gates a deployment on signature, required evidence class and
+freshness. The payload existed; nothing could sign or check it, and the obvious
+reuse — the binary manifest's Ed25519 signature — was both the wrong layer and,
+per the owner's direction, the wrong primitive: elliptic-curve signatures are no
+longer accepted for new claims.
+
+`avm-manifest::claim` now implements the envelope `avm-manifest/d24/claim/v1`:
+
+- **Opaque payload.** `sign_claim` takes the payload bytes and `verify_claim`
+  returns them unchanged. Neither parses or re-serializes the document, so the
+  canonical emitter remains the only authority on what the bytes are.
+- **Post-quantum, one algorithm.** `ALGORITHM_ML_DSA_65` is the only id admitted
+  (`ml-dsa 0.1.2`, FIPS 204, the deterministic signing variant). A frame naming
+  any other algorithm is refused with `UnsupportedAlgorithm` *before* any key or
+  signature work — the test patches the id to 2, the shape an Ed25519 claim
+  would present, and requires that refusal.
+- **Freshness is signed.** `epoch` and `issued_unix` sit in the frame header and
+  inside the signed message, as does the payload length, so moving the issue
+  time back to beat an age bound invalidates the signature. Parsing is strict:
+  exact lengths, known magic/version, and no trailing bytes.
+- **Trust is the caller's.** `verify_claim` checks the signing key against
+  `ClaimRequirements::trusted_keys` (an empty set trusts nothing; an embedded
+  key never vouches for itself) before verifying, then refuses a policy epoch
+  older than required, an issue time beyond `clock_skew_secs` in the future, and
+  an age past `max_age_secs`. A signature is identity evidence only — the gate
+  says so, and the class/`unbound` checks remain the caller's.
+
+`ed25519-dalek` is untouched: it still signs the binary manifest and `.avm`
+cells. Those are different formats and moving them is a migration, not part of
+this gate.
+
+Measured 2026-12-06: `cargo test -p avm-manifest --locked --offline` → **19
+passed** (13 envelope cases: round trip, deterministic bytes, tampered payload,
+tampered header, foreign algorithm id, untrusted key, bad magic/version,
+truncation and trailing bytes, impossible length, corrupt signature, stale age,
+older epoch, future issue — plus the 6 manifest cases); `bash
+scripts/check-lockfiles` → **4 `[pass]`**, including `pkg/Cargo.lock`.
+
+`cargo test --workspace --locked --offline` reaches **44 of 46** `avm-cli`
+cases; the two failures (`load_links_and_runs_the_image_through_the_runner`,
+`build_chain_rebuilds_only_the_changed_stage_inside_the_hermetic_root`) are the
+hermetic runner exec'ing the host's dynamically linked `/bin/sh` inside a pivot
+root that carries only `/nix/store`, which exits 127. This host grants
+unprivileged user namespaces, so the hermetic path is taken here; GitHub's
+runners do not, so CI exercises the non-hermetic path. Both failures predate
+this change (they touch `avm-exec`/`avm-cli`, not `avm-manifest`) and are
+reported, not worked around.
+
+**Limit:** this is the gate, not a deployment command. Nothing calls
+`sign_claim` or `verify_claim` yet — `umbrella --emit-bundle-manifest` still
+writes `signed: false` — and `D24` items 2 and 4 remain open.
 
 ### U25 — doctor reports the two helpers without running them (2026-12-05)
 

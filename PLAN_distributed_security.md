@@ -836,6 +836,35 @@ scalar ABI, descriptor digest, features, grants and typed exports — with the
 only: item 1's signing, item 2's evidence classes, item 3's deployment gate and
 item 4's claim-manifest CI remain open, so this does **not** close `D24`.
 
+**Signature and gate (U25, 2026-12-06):** `avm-manifest` now owns the envelope
+`avm-manifest/d24/claim/v1` and the gate over it. Four choices define it:
+
+- the payload is opaque — signing and verification take those bytes, never a
+  re-encoding, so the canonical emitter's ordering guarantee is not undone here;
+- the only algorithm id is **ML-DSA-65** (FIPS 204, post-quantum); any other id,
+  including one that would name an Ed25519 signature, is refused
+  (`ClaimError::UnsupportedAlgorithm`) before any key or signature work, so an
+  elliptic-curve signature cannot be presented as a claim;
+- `epoch`, `issued_unix` and the payload length live in the signed header, and
+  the frame is strictly parsed (no trailing bytes), so freshness cannot be
+  edited after signing;
+- `verify_claim` requires the signing key to be in the caller's trust set
+  (empty trusts nothing — an embedded key never vouches for itself), then checks
+  the signature, the policy epoch and the age, in that order.
+
+`ed25519-dalek` remains for the legacy binary manifest and `.avm` cells; those
+are a separate format, outside this envelope. Moving them is a migration, not a
+side effect of this gate.
+
+Still open: umbrella does not yet sign on `--emit-bundle-manifest` or call the
+gate (the deploy-side command that would), item 2's evidence classes and item
+4's claim-manifest CI. `D24` therefore stays open.
+
+**Measured:** `avm-manifest` 19 tests pass (13 envelope cases + 6 manifest
+cases); `check-lockfiles` reports `[pass]` for all four workspaces. The pkg
+workspace resolves offline again: its lock's `blake3` now names `1.8.7`, the
+version the local index has, and the graph was fetched with `cargo fetch`.
+
 **Accept:** one command builds/checks an example deployment and prints its exact
 claim set; all required negative controls refuse; uncertified examples never
 silently inherit stronger claims. Document key trust, rollback/policy-epoch

@@ -6,7 +6,8 @@ shipped (`§9.2`–`§9.14`).** Landed across Sprints 6–9:
   `gc`/flock, `HotStore` singleflight/atomic budget/clock index/mandatory
   `--allow-signer` allowlist checks, streaming I/O + zstd, and `plan.lock`.
 - **Sprint 7 (`§9.3`):** `safestos/pkg/avm-manifest` (v1/v2/v3 + Ed25519 +
-  `CHUNKER_PROFILE_FASTCDC_2020 = 2`), `StoreBackend`/`RemoteTransport`,
+  `CHUNKER_PROFILE_FASTCDC_2020 = 2`; since 2026-12-06 also the post-quantum
+  `D24` claim envelope, ML-DSA-65), `StoreBackend`/`RemoteTransport`,
   immutable `GAVMPK01` packfile support (`avm-cas/src/pack.rs`), `deploy.rs`,
   and SigV4.
 - **Sprint 8 (`§9.4`–`§9.6`):** per-ref causal concurrency, LSM pack covers
@@ -66,6 +67,7 @@ the gear table (§4.1).
 ```text
 safestos/pkg/                    cargo workspace (offline-only deps; own Cargo.lock)
 ├── avm-manifest/ shared root manifest v1/v2/v3 + Ed25519 sign/verify + chunker profile
+│                 + D24 claim envelope/gate (ML-DSA-65, post-quantum)
 ├── avm-cas/      dual-tier storage: cold CAS + ephemeral hot store
 │   ├── chunker.rs     FastCDC-style CDC, min 16K/avg 64K/max 256K, deterministic gear table
 │   ├── engine.rs      append-only packfiles, manifests (via avm-manifest), atomic index, GC
