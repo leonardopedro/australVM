@@ -65,6 +65,10 @@ term edges (r: Row): Idx;
 term off (r: Row): Idx;
 term len (r: Row): Idx;
 term extent (b: Row): Idx;
+-- P6's figures: the bytes the pass's own walk allocates, and the declared
+-- `CompilerArena` the host profile gives it.
+term arena (p: Row): Idx;
+term arena_cap: Idx;
 -- The predicates the row axioms are guarded by, so that "this is a settled
 -- row", "these two rows are adjacent halves" and their two companions are
 -- hypotheses of the theorems rather than restated comparisons.
@@ -85,6 +89,8 @@ axiom plus_assoc (x y z: Idx):
   $ ieq (plus (plus x y) z) (plus x (plus y z)) $;
 axiom le_zero (x: Idx): $ le zero x $;
 axiom le_plus_left (x y: Idx): $ le x (plus x y) $;
+axiom le_plus_right (x y: Idx): $ le y (plus x y) $;
+axiom le_trans (x y z: Idx) (h1: $ le x y $) (h2: $ le y z $): $ le x z $;
 axiom le_sum_bound (x y z: Idx) (h: $ ieq (plus x y) z $): $ le x z $;
 
 -- ── The residual premises ────────────────────────────────────────────────
@@ -116,3 +122,9 @@ theorem p3_each_half_fits_the_extent (l r b: Row) (hf: $ begins l b $) (ha: $ ad
   $ le (len l) (extent b) $;
 theorem p3_halves_are_nonnegative (l: Row):
   $ le zero (len l) $;
+theorem p6_a_pass_in_a_shared_arena_fits (p q: Row) (h: $ le (plus (arena p) (arena q)) arena_cap $):
+  $ le (arena p) arena_cap $;
+theorem p6_the_second_pass_fits_too (p q: Row) (h: $ le (plus (arena p) (arena q)) arena_cap $):
+  $ le (arena q) arena_cap $;
+theorem p6_the_declared_arena_is_not_negative:
+  $ le zero arena_cap $;

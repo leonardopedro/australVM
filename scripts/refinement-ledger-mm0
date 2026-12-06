@@ -18,8 +18,14 @@ WHAT IS STATED.
     the row level is that two adjacent halves cover the array's extent, and
     that each half is within it — the arithmetic `liquid_split.mm0` instantiates
     once the split is the target's own two spans.
+  * Every pass's row reports the bytes its own walk allocates (`arena`), against
+    the declared `CompilerArena` (`arena_cap`). P6's claim at the row level is
+    the `E6009` shape: a host budget that covers the passes *charged together*
+    covers each of them (`arena p + arena q <= arena_cap => arena p <=
+    arena_cap`), so the compiler is subject to the bound it imposes on the
+    programs it admits.
 
-WHAT IS PROVED (5 theorems, 0 sorry).
+WHAT IS PROVED (8 theorems, 0 sorry).
 
   p2_a_settled_row_has_one_target_edge   settled ⇒ one target edge
   p2_the_row_pairs_its_edges             the row's edges and uses are the same
@@ -30,6 +36,9 @@ WHAT IS PROVED (5 theorems, 0 sorry).
                                          extent ⇒ the halves sum to the extent
   p3_each_half_fits_the_extent           … ⇒ the left half is within the extent
   p3_halves_are_nonnegative              … and an extent is not negative
+  p6_a_pass_in_a_shared_arena_fits       a shared budget bounds the first pass
+  p6_the_second_pass_fits_too            … and the second one
+  p6_the_declared_arena_is_not_negative  the declared `CompilerArena` is >= 0
 
 WHAT IS ASSUMED, AND WHY. MM0 has no arithmetic, so `Idx` is uninterpreted and
 `plus`/`ieq`/`le` are uninterpreted terms. `ieq` gets reflexivity, symmetry,
@@ -137,6 +146,10 @@ term edges (r: Row): Idx;
 term off (r: Row): Idx;
 term len (r: Row): Idx;
 term extent (b: Row): Idx;
+-- P6's figures: the bytes the pass's own walk allocates, and the declared
+-- `CompilerArena` the host profile gives it.
+term arena (p: Row): Idx;
+term arena_cap: Idx;
 -- The predicates the row axioms are guarded by, so that "this is a settled
 -- row", "these two rows are adjacent halves" and their two companions are
 -- hypotheses of the theorems rather than restated comparisons.
@@ -157,6 +170,8 @@ axiom plus_assoc (x y z: Idx):
   $ ieq (plus (plus x y) z) (plus x (plus y z)) $;
 axiom le_zero (x: Idx): $ le zero x $;
 axiom le_plus_left (x y: Idx): $ le x (plus x y) $;
+axiom le_plus_right (x y: Idx): $ le y (plus x y) $;
+axiom le_trans (x y z: Idx) (h1: $ le x y $) (h2: $ le y z $): $ le x z $;
 axiom le_sum_bound (x y z: Idx) (h: $ ieq (plus x y) z $): $ le x z $;
 
 -- ── The residual premises ────────────────────────────────────────────────
@@ -210,12 +225,26 @@ THEOREMS = {
         "(le_sum_bound (p3_halves_cover_the_extent (hf) (ha) (hl)))"),
     "p3_halves_are_nonnegative": (
         "(l: Row)", "$ le zero (len l) $", "(le_zero)"),
+    # P6: the compiler is inside the arena it admits programs against. The
+    # premise is the gate's own admission test — the charged bytes fit — and the
+    # theorems are its consequences for each pass, which is what makes the row
+    # `E6009`'s shape rather than a restatement.
+    "p6_a_pass_in_a_shared_arena_fits": (
+        "(p q: Row) (h: $ le (plus (arena p) (arena q)) arena_cap $)",
+        "$ le (arena p) arena_cap $",
+        "(le_trans (le_plus_left) (h))"),
+    "p6_the_second_pass_fits_too": (
+        "(p q: Row) (h: $ le (plus (arena p) (arena q)) arena_cap $)",
+        "$ le (arena q) arena_cap $",
+        "(le_trans (le_plus_right) (h))"),
+    "p6_the_declared_arena_is_not_negative": (
+        "", "$ le zero arena_cap $", "(le_zero)"),
 }
 
 AXIOMS = [
     "ieq_refl", "ieq_sym", "ieq_trans", "ieq_plus_congr",
     "zero_plus", "plus_zero", "plus_assoc",
-    "le_zero", "le_plus_left", "le_sum_bound",
+    "le_zero", "le_plus_left", "le_plus_right", "le_trans", "le_sum_bound",
     "settled_consumes_once", "edges_follow_uses",
     "halves_are_adjacent", "a_buffer_begins_at_zero",
     "the_last_half_ends_at_the_extent",
@@ -228,13 +257,16 @@ MM1_HEADER = """\
 -- this file. `mm0-c` checks these proofs against the specification on every run
 -- that compiles them, so the statements and their proofs cannot disagree.
 --
--- WHAT IS PROVED (5 theorems, 0 sorry):
+-- WHAT IS PROVED (8 theorems, 0 sorry):
 --
 --   p2_a_settled_row_has_one_target_edge   a settled row emits one target edge
 --   p2_the_row_pairs_its_edges             the row's edges and uses are one count
 --   p3_halves_cover_the_extent             adjacent halves cover the extent
 --   p3_each_half_fits_the_extent           … so the left half is within it
 --   p3_halves_are_nonnegative              … and an extent is not negative
+--   p6_a_pass_in_a_shared_arena_fits       a shared budget bounds the first pass
+--   p6_the_second_pass_fits_too            … and the second one
+--   p6_the_declared_arena_is_not_negative  the declared `CompilerArena` is >= 0
 --
 -- Every proof is one premise or two composed by `ieq_trans`, which is what the
 -- declarations allow: `ieq` is an equivalence with congruence in `plus`, and
@@ -249,7 +281,9 @@ MM1_HEADER = """\
 def _theorem_lines(pub: bool):
     out = []
     for name, (args, goal, proof) in THEOREMS.items():
-        head = f"{'pub ' if pub else ''}theorem {name} {args}:"
+        # MM0 has no empty binder list, so a parameterless theorem is just the
+        # name followed by the statement.
+        head = f"{'pub ' if pub else ''}theorem {name}" + (f" {args}" if args else "") + ":"
         if pub:
             out.append(f"{head}\n  {goal} = '{proof};")
         else:
