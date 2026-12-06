@@ -104,9 +104,11 @@ echo "== images (avm-pkg build from each CPS image)"
 math_out=$("$AVM_PKG" --store "$STORE" build "$WORK/math.cps" \
   --plan "$WORK/plan.json" --for mathlib --sign "$SEED" \
   -o "$WORK/mathlib.avm")
-KEY=$(printf '%s' "$math_out" | sed -n 's/.*"pubkey":"\([0-9a-f]\{64\}\)".*/\1/p')
+# The key is an ML-DSA-65 verifying key (3904 hex chars), longer than a digest,
+# so it is taken whole and `--key` re-checks its length; only `drv_hash` is 32 bytes.
+KEY=$(printf '%s' "$math_out" | sed -n 's/.*"pubkey":"\([0-9a-f]*\)".*/\1/p')
 MATH_DRV=$(printf '%s' "$math_out" | sed -n 's/.*"drv_hash":"\([0-9a-f]\{64\}\)".*/\1/p')
-[ "${#KEY}" -eq 64 ] && [ "${#MATH_DRV}" -eq 64 ] || {
+[ "${#KEY}" -ge 64 ] && [ "${#MATH_DRV}" -eq 64 ] || {
   echo "multi-cell.sh: build did not report a pubkey/drv_hash: $math_out" >&2
   exit 1
 }
