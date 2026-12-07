@@ -1,0 +1,1 @@
+./austral compile stdlib/egison/Core.aui,stdlib/egison/Core.aum stdlib/egison/Producer.aui,stdlib/egison/Producer.aum stdlib/egison/rules/AdjacentPair.aui,stdlib/egison/rules/AdjacentPair.aum $DIR/Test.aum --target-type=tc --error-format=json

@@ -1,0 +1,108 @@
+--
+-- Egison-style matching for australVM.
+--
+-- The first slice is monomorphic over Int64 rows (see PLAN_egison.md: the
+-- generator emits one module per rule and matcher type). A `Target` is an
+-- owned raw buffer of Int64 cells; `allocate` creates it, `put` fills it, and
+-- a cursor consumes it and releases it in `finish`.
+--
+-- SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+--
+"""
+The shared vocabulary of the generated rule modules: the target buffer and
+the row/verdict a cursor produces.
+"""
+module Egison.Core is
+    """
+    An allocated row target. It is copyable (the underlying cell addresses
+    are values), so a rule's cursor takes one copy and the caller must not
+    release a target it handed to a cursor.
+    """
+    type Target: Free;
+
+    """
+    One matched row. A rule binds its two selected values into this pair.
+    """
+    union Pair: Free is
+        case PairOf is
+            left: Int64;
+            right: Int64;
+    end;
+
+    """
+    What a cursor step produced. `Found` is a row, `Done` is a completed
+    search, and `Limit` reports a frontier or allocation limit instead of
+    conflating it with an empty search.
+    """
+    union Verdict: Free is
+        case Found is value: Pair;
+        case Done;
+        case Limit is code: Int64;
+    end;
+
+    """
+    How a cursor schedules its alternatives. `DepthFirst` is the original
+    stack order; `BreadthFirst` advances one alternative per pending parent
+    per round, so a deep branch cannot starve its siblings.
+    """
+    union SearchStrategy: Free is
+        case DepthFirst;
+        case BreadthFirst;
+    end;
+
+    """
+    Test a strategy without matching on it at every call site.
+    """
+    function isBreadthFirst(strategy: SearchStrategy): Bool;
+
+    """
+    The child matcher of the unordered-pair rule: accept every first
+    component, or only one equal to `value`.
+    """
+    union FilterMode: Free is
+        case AnyFirst;
+        case EqualsFirst is expected: Int64;
+    end;
+
+    """
+    Apply a child matcher to a candidate first component.
+    """
+    function admit(filter: FilterMode, candidate: Int64): Bool;
+
+    """
+    The reducer a `foldRows` applies to each row. A typed mode is used instead of
+    a function pointer because the CPS lowering resolves a called `Fn`
+    parameter by name rather than through the argument, so an indirect call
+    is not available on the JIT path yet.
+    """
+    union FoldMode: Free is
+        case SumOf;
+        case ChecksumOf;
+    end;
+
+    """
+    Apply a fold mode to one row.
+    """
+    function reduce(mode: FoldMode, row: Pair): Int64;
+
+    """
+    Allocate a target of `count` Int64 cells. Aborts on allocation failure.
+    """
+    function allocate(count: Index): Target;
+
+    """
+    Store `value` at cell `pos` of `target`. `pos` must be below the allocated
+    count; a cursor checks the bounds it later reads.
+    """
+    function put(target: Target, pos: Index, value: Int64): Unit;
+
+    """
+    Read cell `pos` of `target`.
+    """
+    function get(target: Target, pos: Index): Int64;
+
+    """
+    Release an allocated target. A cursor does this in `finish`.
+    """
+    function release(target: Target): Unit;
+end module.

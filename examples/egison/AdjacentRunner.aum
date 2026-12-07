@@ -1,0 +1,202 @@
+import Egison.Core (
+    Target,
+    Pair,
+    PairOf,
+    Verdict,
+    Found,
+    Done,
+    Limit,
+    FoldMode,
+    SearchStrategy,
+    DepthFirst,
+    BreadthFirst,
+    ChecksumOf,
+    SumOf,
+    allocate,
+    put
+);
+import Egison.Producer (Producer, startSource, take, remaining, finishProducer);
+import Egison.Rules.AdjacentPair (
+    Cursor,
+    start,
+    advance,
+    finish,
+    firstRow,
+    foldRows,
+    foldRowsWith,
+    foldRowsProducer
+);
+
+module body Example.EgisonAdjacentRunner is
+    function Encode(length: Index, code: Int64): Target is
+        var target: Target := allocate(length);
+        var rest: Int64 := code;
+        var i: Index := 0;
+        while i < length do
+            let quotient: Int64 := rest / 3;
+            let digit: Int64 := rest - (quotient * 3);
+            put(target, i, digit);
+            rest := quotient;
+            i := i + 1;
+        end while;
+        return target;
+    end;
+
+    function adj_exhaustive(): Int64 is
+        var aggregate: Int64 := 0;
+        var length: Index := 0;
+        while length < 6 do
+            var limit: Int64 := 1;
+            var power: Index := 0;
+            while power < length do
+                limit := limit * 3;
+                power := power + 1;
+            end while;
+            var code: Int64 := 0;
+            while code < limit do
+                let target: Target := Encode(length, code);
+                let row: Int64 := foldRows(target, length, ChecksumOf());
+                aggregate := aggregate * 131;
+                aggregate := aggregate - ((aggregate / 1000000007) * 1000000007);
+                aggregate := aggregate + row;
+                aggregate := aggregate - ((aggregate / 1000000007) * 1000000007);
+                code := code + 1;
+            end while;
+            length := length + 1;
+        end while;
+        return aggregate;
+    end;
+
+    function adj_bfs(): Int64 is
+        var aggregate: Int64 := 0;
+        var length: Index := 0;
+        while length < 6 do
+            var limit: Int64 := 1;
+            var power: Index := 0;
+            while power < length do
+                limit := limit * 3;
+                power := power + 1;
+            end while;
+            var code: Int64 := 0;
+            while code < limit do
+                let target: Target := Encode(length, code);
+                let row: Int64 := foldRowsWith(target, length, BreadthFirst(), ChecksumOf());
+                aggregate := aggregate * 131;
+                aggregate := aggregate - ((aggregate / 1000000007) * 1000000007);
+                aggregate := aggregate + row;
+                aggregate := aggregate - ((aggregate / 1000000007) * 1000000007);
+                code := code + 1;
+            end while;
+            length := length + 1;
+        end while;
+        return aggregate;
+    end;
+
+    function adj_resume(): Int64 is
+        var target: Target := allocate(3);
+        put(target, 0, 1 : Int64);
+        put(target, 1, 3 : Int64);
+        put(target, 2, 5 : Int64);
+        var cursor: Cursor := start(target, 3);
+        var total: Int64 := 0;
+        var steps: Index := 0;
+        var running: Bool := true;
+        while running and (steps < 2) do
+            let verdict: Verdict := advance(&!cursor);
+            case verdict of
+                when Found(value: Pair) do
+                    case value of
+                        when PairOf(left: Int64, right: Int64) do
+                            let scaled: Int64 := left * 31;
+                            total := total * 131;
+                            total := total + scaled;
+                            total := total + right;
+                    end case;
+                when Done do
+                    running := false;
+                when Limit(code: Int64) do
+                    running := false;
+            end case;
+            steps := steps + 1;
+        end while;
+        finish(cursor);
+        return total;
+    end;
+
+    function adj_first(): Int64 is
+        var target: Target := allocate(4);
+        put(target, 0, 1 : Int64);
+        put(target, 1, 3 : Int64);
+        put(target, 2, 4 : Int64);
+        put(target, 3, 6 : Int64);
+        let found: Option[Pair] := firstRow(target, 4);
+        case found of
+            when Some(value: Pair) do
+                case value of
+                    when PairOf(left: Int64, right: Int64) do
+                        let scaled: Int64 := left * 31;
+                        return scaled + right;
+                end case;
+            when None do
+                return 0 - 1;
+        end case;
+    end;
+
+    function adj_producer(): Int64 is
+        var target: Target := allocate(4);
+        put(target, 0, 1 : Int64);
+        put(target, 1, 3 : Int64);
+        put(target, 2, 4 : Int64);
+        put(target, 3, 6 : Int64);
+        let source: Producer := startSource(target, 4);
+        return foldRowsProducer(source, DepthFirst(), ChecksumOf());
+    end;
+
+    function adj_producer_resume(): Int64 is
+        var target: Target := allocate(4);
+        put(target, 0, 1 : Int64);
+        put(target, 1, 3 : Int64);
+        put(target, 2, 4 : Int64);
+        put(target, 3, 6 : Int64);
+        var source: Producer := startSource(target, 4);
+        let a: Option[Int64] := take(&!source);
+        let b: Option[Int64] := take(&!source);
+        let left: Index := remaining(&!source);
+        finishProducer(source);
+        var total: Int64 := 0;
+        let ten: Int64 := 10;
+        let twoHundred: Int64 := 200;
+        case a of
+            when Some(value: Int64) do
+                total := total + value;
+            when None do
+                total := total + 1000;
+        end case;
+        case b of
+            when Some(value: Int64) do
+                total := total + (value * ten);
+            when None do
+                total := total + 2000;
+        end case;
+        if left = 2 then
+            total := total + twoHundred;
+        else
+            total := total + 3000;
+        end if;
+        return total;
+    end;
+
+    function adj_nomatch(): Int64 is
+        var target: Target := allocate(3);
+        put(target, 0, 1 : Int64);
+        put(target, 1, 2 : Int64);
+        put(target, 2, 5 : Int64);
+        let found: Option[Pair] := firstRow(target, 3);
+        case found of
+            when Some(value: Pair) do
+                return 0 - 2;
+            when None do
+                return 0 - 1;
+        end case;
+    end;
+end module body.

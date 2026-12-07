@@ -1,0 +1,345 @@
+#!/usr/bin/env python3
+# Part of the Austral project, under the Apache License v2.0 with LLVM Exceptions.
+# See LICENSE file for details.
+#
+# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+"""Differential conformance for `stdlib/egison`.
+
+PLAN_egison.md's E2 exit test: compare the ordered result sequences for every
+target of length 0-5 over a three-value alphabet on a fixed corpus of
+patterns. A JIT entry can only return one `Int64`, so the caller modules in
+`examples/egison/` fold each complete ordered sequence into an order-sensitive
+checksum (`h*131 + left*31 + right`, mod 1e9+7) and this script computes the
+same checksum from an independent Python enumeration. A mismatch is a
+conformance failure that names the rule and both values; agreement is strong
+evidence but, being a fold, not literal list equality.
+
+Execution is through the compiler's CPS/JIT server (`call <name>`), which is
+the path PLAN_egison.md's E1 names. The C backend miscompiles `Address`
+indexing (it emits `au_array_index`, which expects a span), and
+`Standard.Buffer` is not usable on the JIT path (`Austral.Memory`'s
+`arraySizeInBytes` is not a resolvable JIT symbol), so neither backend alone
+covers the whole library; see `stdlib/egison/README.md`.
+
+A single rule module is linked per process: generated rules export the same
+names (`start`/`advance`/`finish`/`foldRows`), and the JIT's symbol table is
+process-global, so a consumer imports one rule at a time.
+"""
+
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+MODULUS = 1000000007
+
+
+def fold_checksum(rows):
+    total = 0
+    for left, right in rows:
+        total = (total * 131 + (left * 31 + right)) % MODULUS
+    return total
+
+
+def aggregate(values):
+    total = 0
+    for value in values:
+        total = (total * 131 + value) % MODULUS
+    return total
+
+
+def sequences(max_length=5):
+    """Every length 0..max_length sequence over {0,1,2}, least-significant cell first."""
+    for length in range(max_length + 1):
+        for code in range(3 ** length):
+            digits = []
+            rest = code
+            for _ in range(length):
+                digits.append(rest % 3)
+                rest //= 3
+            yield digits
+
+
+def expected_adjacent():
+    rows = []
+    for seq in sequences():
+        pairs = [
+            (seq[i], seq[i + 1])
+            for i in range(len(seq) - 1)
+            if seq[i + 1] == seq[i] + 2
+        ]
+        rows.append(fold_checksum(pairs))
+    return aggregate(rows)
+
+
+def expected_producer_resume():
+    """First value + ten times the second + 200 when two cells remain."""
+    seq = [1, 3, 4, 6]
+    remaining = len(seq) - 2
+    return seq[0] + 10 * seq[1] + (200 if remaining == 2 else 3000)
+
+
+def expected_list_pairs():
+    rows = []
+    for seq in sequences():
+        pairs = [
+            (seq[i], seq[j])
+            for i in range(len(seq))
+            for j in range(i + 1, len(seq))
+        ]
+        rows.append(fold_checksum(pairs))
+    return aggregate(rows)
+
+
+def expected_list_pairs_bfs():
+    """One second-choice per starting point per round (span-major)."""
+    rows = []
+    for seq in sequences():
+        pairs = [
+            (seq[i], seq[i + span])
+            for span in range(1, len(seq))
+            for i in range(len(seq) - span)
+        ]
+        rows.append(fold_checksum(pairs))
+    return aggregate(rows)
+
+
+def expected_list_pairs_small_bfs():
+    seq = [0, 1, 2]
+    return fold_checksum(
+        [
+            (seq[i], seq[i + span])
+            for span in range(1, len(seq))
+            for i in range(len(seq) - span)
+        ]
+    )
+
+
+def expected_list_pairs_bfs_prefix():
+    """The first nine rows of the span-major order on 0..7, then early close."""
+    seq = list(range(8))
+    pairs = [
+        (seq[i], seq[i + span])
+        for span in range(1, len(seq))
+        for i in range(len(seq) - span)
+    ][:9]
+    return fold_checksum(pairs)
+
+
+def stream_pairs_bfs(rows):
+    """Fair diagonal order over an unbounded series: by `i + j`, then `i`."""
+    pairs = []
+    total = 0
+    while len(pairs) < rows:
+        total += 1
+        for i in range((total + 1) // 2):
+            pairs.append((i, total - i))
+    return pairs[:rows]
+
+
+def stream_pairs_dfs(rows):
+    """Lexicographic order over an unbounded series never leaves the first head."""
+    return [(0, j) for j in range(1, rows + 1)]
+
+
+def expected_stream_bfs_prefix():
+    return fold_checksum(stream_pairs_bfs(9))
+
+
+def expected_stream_dfs_prefix():
+    return fold_checksum(stream_pairs_dfs(9))
+
+
+def expected_stream_reach():
+    """The highest series index the nine fair rows read."""
+    return max(j for _, j in stream_pairs_bfs(9))
+
+
+def expected_multiset_pairs_bfs():
+    """One second-choice per starting point per round (offset-major)."""
+    rows = []
+    for seq in sequences():
+        pairs = [
+            (seq[i], seq[(i + offset) % len(seq)])
+            for offset in range(1, len(seq))
+            for i in range(len(seq))
+        ]
+        rows.append(fold_checksum(pairs))
+    return aggregate(rows)
+
+
+def expected_duplicate_bfs():
+    seq = [1, 1, 2]
+    return fold_checksum(
+        [
+            (seq[i], seq[(i + offset) % len(seq)])
+            for offset in range(1, len(seq))
+            for i in range(len(seq))
+        ]
+    )
+
+
+def expected_multiset_pairs():
+    rows = []
+    for seq in sequences():
+        pairs = [
+            (seq[i], seq[j])
+            for i in range(len(seq))
+            for j in range(len(seq))
+            if i != j
+        ]
+        rows.append(fold_checksum(pairs))
+    return aggregate(rows)
+
+
+def expected_unordered():
+    values = []
+    for first in range(3):
+        for second in range(3):
+            for mode in range(3):
+                pairs = []
+                for left, right in ((first, second), (second, first)):
+                    if mode == 0 or left == mode - 1:
+                        pairs.append((left, right))
+                values.append(fold_checksum(pairs))
+    return aggregate(values)
+
+
+def expected_duplicate():
+    seq = [1, 1, 2]
+    pairs = [
+        (seq[i], seq[j])
+        for i in range(len(seq))
+        for j in range(len(seq))
+        if i != j
+    ]
+    return fold_checksum(pairs)
+
+
+CASES = [
+    # rule module, runner module, [(JIT function, expected value)]
+    (
+        "AdjacentPair",
+        "AdjacentRunner",
+        [
+            ("adj_exhaustive", expected_adjacent()),
+            ("adj_bfs", expected_adjacent()),
+            ("adj_resume", fold_checksum([(1, 3), (3, 5)])),
+            ("adj_first", 1 * 31 + 3),
+            ("adj_nomatch", -1),
+            ("adj_producer", fold_checksum([(1, 3), (4, 6)])),
+            ("adj_producer_resume", expected_producer_resume()),
+        ],
+    ),
+    (
+        "ListPairs",
+        "ListPairsRunner",
+        [
+            ("lp_exhaustive", expected_list_pairs()),
+            ("lp_bfs_exhaustive", expected_list_pairs_bfs()),
+            ("lp_bfs_prefix", expected_list_pairs_bfs_prefix()),
+            ("lp_stream_bfs_prefix", expected_stream_bfs_prefix()),
+            ("lp_stream_dfs_prefix", expected_stream_dfs_prefix()),
+            ("lp_stream_reach", expected_stream_reach()),
+            ("lp_producer", expected_list_pairs_small_bfs()),
+        ],
+    ),
+    (
+        "MultisetPairs",
+        "MultisetRunner",
+        [
+            ("mp_exhaustive", expected_multiset_pairs()),
+            ("mp_bfs_exhaustive", expected_multiset_pairs_bfs()),
+            ("mp_duplicate", expected_duplicate()),
+            ("mp_producer", expected_duplicate_bfs()),
+        ],
+    ),
+    (
+        "UnorderedPair",
+        "UnorderedRunner",
+        [("up_exhaustive", expected_unordered()), ("up_bfs_exhaustive", expected_unordered())],
+    ),
+]
+
+
+def compile_and_call(rule, runner, functions):
+    sources = [
+        "stdlib/egison/Core.aui,stdlib/egison/Core.aum",
+        "stdlib/egison/Producer.aui,stdlib/egison/Producer.aum",
+        "stdlib/egison/rules/%s.aui,stdlib/egison/rules/%s.aum" % (rule, rule),
+        "examples/egison/%s.aui,examples/egison/%s.aum" % (runner, runner),
+    ]
+    cmd = ["./austral", "compile"] + sources + [
+        "--target-type=tc",
+        "--jit-server",
+        "--allow-all",
+    ]
+    script = "".join("call %s\n" % name for name, _ in functions) + "exit\n"
+    cert_dir = tempfile.mkdtemp(prefix="egison-hw-")
+    env = dict(os.environ)
+    env["AUSTRAL_HW_CERT_DIR"] = cert_dir
+    env["LD_LIBRARY_PATH"] = os.pathsep.join(
+        [ROOT, os.path.join(ROOT, "safestos", "cranelift", "target", "release")]
+        + ([env["LD_LIBRARY_PATH"]] if env.get("LD_LIBRARY_PATH") else [])
+    )
+    try:
+        result = subprocess.run(
+            cmd,
+            input=script.encode(),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            cwd=ROOT,
+            env=env,
+            timeout=300,
+        )
+    finally:
+        shutil.rmtree(cert_dir, ignore_errors=True)
+    if result.returncode != 0:
+        return None, result.stderr.decode("utf-8", "replace")
+    values = {}
+    for line in result.stdout.decode("utf-8", "replace").splitlines():
+        parts = line.split(" ", 1)
+        if len(parts) != 2:
+            continue
+        if parts[0] == "RESULT":
+            values.setdefault("__order__", []).append(int(parts[1]))
+        elif parts[0] == "ERROR":
+            return None, line
+    ordered = values.get("__order__", [])
+    if len(ordered) != len(functions):
+        return None, "expected %d results, got %d: %r" % (
+            len(functions),
+            len(ordered),
+            result.stdout.decode("utf-8", "replace"),
+        )
+    return ordered, ""
+
+
+def main():
+    failures = 0
+    for rule, runner, functions in CASES:
+        actual, error = compile_and_call(rule, runner, functions)
+        if actual is None:
+            print("FAIL %s: %s" % (runner, error.strip()))
+            failures += 1
+            continue
+        for (name, expected), got in zip(functions, actual):
+            if got != expected:
+                print(
+                    "FAIL %s.%s: expected %d, got %d"
+                    % (runner, name, expected, got)
+                )
+                failures += 1
+            else:
+                print("ok   %s.%s = %d" % (runner, name, got))
+    if failures:
+        print("\n%d conformance failure(s)" % failures)
+        return 1
+    print("\nall Egison conformance cases agree with the Python oracle")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

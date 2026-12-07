@@ -1,0 +1,59 @@
+--
+-- A resumable input source for the Egison rules.
+--
+-- The source owns an Int64 buffer and yields one cell per `take`. The
+-- position lives in the source, so a caller can pause between takes, hand the
+-- source to another consumer, or stop early and release it. The producer is
+-- bounded by the buffer it was opened over; an unbounded producer needs a
+-- callable generator, which the CPS/JIT path cannot resolve yet.
+--
+-- SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+--
+"""
+A linear, resumable source of `Int64` values over a caller-built target.
+"""
+import Egison.Core (Target);
+
+module Egison.Producer is
+    """
+    An owned cursor over a target. `take` advances it by one cell and returns
+    `None` at exhaustion; the position is kept across calls.
+    """
+    type Producer: Linear;
+
+    """
+    Take ownership of `target` and start at cell 0.
+    """
+    function startSource(target: Target, count: Index): Producer;
+
+    """
+    The cells not yet taken.
+    """
+    generic [R: Region]
+    function remaining(producer: &![Producer, R]): Index;
+
+    """
+    The next cell, or `None` when every cell has been taken.
+    """
+    generic [R: Region]
+    function take(producer: &![Producer, R]): Option[Int64];
+
+    """
+    The producer's full length, independent of how many cells were taken.
+    """
+    generic [R: Region]
+    function producerCount(producer: &![Producer, R]): Index;
+
+    """
+    Transfer the backing target out of the producer. This is the hand-off a
+    rule uses when it needs random access instead of a stream; the take
+    position does not narrow the returned target, so the rule sees the whole
+    source.
+    """
+    function takeAll(producer: Producer): Target;
+
+    """
+    Release the backing target. Consumes the producer.
+    """
+    function finishProducer(producer: Producer): Unit;
+end module.

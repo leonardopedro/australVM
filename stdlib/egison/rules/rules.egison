@@ -1,0 +1,31 @@
+# Declarative rule set for the v1 Egison library.
+#
+# Every rule is specialised to Int64 targets and depth-first search. The
+# generator (scripts/egison-gen) parses the pattern, classifies it into the
+# v1 template vocabulary, and emits one inspectable module per rule. A
+# pattern outside that vocabulary is a build-time refusal, not a runtime
+# surprise.
+
+rule adjacent_pair
+  target: list
+  pattern: _ ++ $p : #(p + 2) : _
+  strategy: dfs
+  module: AdjacentPair
+
+rule list_pairs
+  target: list
+  pattern: _ ++ $x : _ ++ $y : _
+  strategy: dfs
+  module: ListPairs
+
+rule multiset_pairs
+  target: multiset
+  pattern: $x : $y : _
+  strategy: dfs
+  module: MultisetPairs
+
+rule unordered_pair
+  target: pair
+  pattern: ($a, $b) | ($b, $a)
+  strategy: dfs
+  module: UnorderedPair

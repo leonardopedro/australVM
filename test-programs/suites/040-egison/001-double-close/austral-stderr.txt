@@ -1,0 +1,22 @@
+liquid_measure: ranked 4 structural fold(s) via the extracted measure: foldRows, foldRowsWith, foldRowsProducer, foldCursor
+{
+  "module": "Test",
+  "kind": "Linearity Error",
+  "text": [
+    { "type": "text", "content": "The variable " },
+    { "type": "code", "content": "cursor" },
+    { "type": "text", "content": " has already been consumed." }
+  ],
+  "span": {
+    "filename": "test-programs/suites/040-egison/001-double-close/Test.aum",
+    "startp": { "line": 11, "column": 8 },
+    "end": { "line": 11, "column": 23 }
+  },
+  "context": [
+    [ 9, "        var cursor: Cursor := start(target, 2);" ],
+    [ 10, "        finish(cursor);" ],
+    [ 11, "        finish(cursor);" ],
+    [ 12, "        return ExitSuccess();" ],
+    [ 13, "    end;" ]
+  ]
+}

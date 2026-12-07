@@ -1,0 +1,25 @@
+import Egison.Core (
+    Target,
+    FoldMode,
+    ChecksumOf,
+    allocate,
+    put
+);
+import Egison.Rules.AdjacentPair (
+    foldRows
+);
+
+module body Example.EgisonAdjacentPairJit is
+    """
+    The smallest JIT entry point: a four-cell target [1,3,4,6] has the
+    adjacent +2 rows (1,3) and (4,6), so the checksum is 4584.
+    """
+    function checksum(): Int64 is
+        var target: Target := allocate(4);
+        put(target, 0, 1 : Int64);
+        put(target, 1, 3 : Int64);
+        put(target, 2, 4 : Int64);
+        put(target, 3, 6 : Int64);
+        return foldRows(target, 4, ChecksumOf());
+    end;
+end module body.

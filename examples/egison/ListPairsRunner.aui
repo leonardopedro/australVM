@@ -1,0 +1,3 @@
+module Example.EgisonListPairsRunner is
+    function lp_exhaustive(): Int64;
+end module.

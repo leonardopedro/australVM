@@ -1,0 +1,4 @@
+module Example.EgisonMultisetRunner is
+    function mp_exhaustive(): Int64;
+    function mp_duplicate(): Int64;
+end module.

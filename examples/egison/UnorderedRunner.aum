@@ -1,0 +1,77 @@
+import Egison.Core (
+    Pair,
+    PairOf,
+    FoldMode,
+    BreadthFirst,
+    ChecksumOf,
+    FilterMode,
+    AnyFirst,
+    EqualsFirst,
+    reduce
+);
+import Egison.Rules.UnorderedPair (foldRows, foldRowsWith);
+
+module body Example.EgisonUnorderedRunner is
+    function OneCase(firstValue: Int64, secondValue: Int64, filter: FilterMode): Int64 is
+        return foldRows(firstValue, secondValue, filter, ChecksumOf());
+    end;
+
+    function up_exhaustive(): Int64 is
+        var aggregate: Int64 := 0;
+        var first: Int64 := 0;
+        while first < 3 do
+            var second: Int64 := 0;
+            while second < 3 do
+                var mode: Index := 0;
+                while mode < 3 do
+                    var filter: FilterMode := AnyFirst();
+                    if mode = 1 then
+                        filter := EqualsFirst(expected => 0 : Int64);
+                    else if mode = 2 then
+                        filter := EqualsFirst(expected => 1 : Int64);
+                    else
+                        skip;
+                    end if;
+                    let row: Int64 := OneCase(first, second, filter);
+                    aggregate := aggregate * 131;
+                    aggregate := aggregate - ((aggregate / 1000000007) * 1000000007);
+                    aggregate := aggregate + row;
+                    aggregate := aggregate - ((aggregate / 1000000007) * 1000000007);
+                    mode := mode + 1;
+                end while;
+                second := second + 1;
+            end while;
+            first := first + 1;
+        end while;
+        return aggregate;
+    end;
+    function up_bfs_exhaustive(): Int64 is
+        var aggregate: Int64 := 0;
+        var first: Int64 := 0;
+        while first < 3 do
+            var second: Int64 := 0;
+            while second < 3 do
+                var mode: Index := 0;
+                while mode < 3 do
+                    var filter: FilterMode := AnyFirst();
+                    if mode = 1 then
+                        filter := EqualsFirst(expected => 0 : Int64);
+                    else if mode = 2 then
+                        filter := EqualsFirst(expected => 1 : Int64);
+                    else
+                        skip;
+                    end if;
+                    let row: Int64 := foldRowsWith(first, second, filter, BreadthFirst(), ChecksumOf());
+                    aggregate := aggregate * 131;
+                    aggregate := aggregate - ((aggregate / 1000000007) * 1000000007);
+                    aggregate := aggregate + row;
+                    aggregate := aggregate - ((aggregate / 1000000007) * 1000000007);
+                    mode := mode + 1;
+                end while;
+                second := second + 1;
+            end while;
+            first := first + 1;
+        end while;
+        return aggregate;
+    end;
+end module body.

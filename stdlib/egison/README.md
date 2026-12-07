@@ -1,0 +1,201 @@
+# Egison-style matching for australVM
+
+This is the v1, deliberately narrow slice of `PLAN_egison.md`: a
+build-time rule generator plus generated, monomorphic Austral modules for the
+finite depth-first and breadth-first subset. It is a library, not a language extension — every
+rule is ordinary Austral source that a caller imports.
+
+## Provenance (E0)
+
+The reference pins are recorded rather than executed here:
+
+- **mini-egison 1.0.0**, `egison/egison-haskell` at
+  `d72c4eeb39bda8fe19d81e90fb31871fc48a3582`, is the external user-matcher
+  reference (`sample/unordered-pair.hs`). The unordered-pair rule ports its
+  two orientations and child-matcher filtering.
+- **Egison 5.1.0**, `egison/egison` at
+  `92798dd0503693291a4ab34fd08898a25165ffa9`, supplies matcher definitions,
+  expected results and negative fixtures. Its `Multiset Eql` fixture and
+  `unconsWith` rule motivate the multiset/list distinction: list `cons` has
+  one split, multiset `cons` has one per occurrence. v1 specializes the two
+  matchers as separate types, as E0 requires.
+- **GHC is absent on this host**, so the pinned Haskell oracle was not run.
+  That is a reported gap, not a conformance pass (see
+  `scripts/egison-conformance` for what *is* measured).
+
+## Layout
+
+```
+Core.aui/.aum              Target, Pair, Verdict, FilterMode, FoldMode, SearchStrategy
+Producer.aui/.aum          resumable input source over a Target
+rules/rules.egison         the declarative rule set
+rules/<Rule>.aui/.aum      generated; do not edit
+../../scripts/egison-gen   parser / classifier / emitter, with --check
+```
+
+Generate or verify with:
+
+```sh
+python3 scripts/egison-gen          # rewrite the generated modules
+python3 scripts/egison-gen --check  # fail if they would change
+```
+
+A rule names one of the v1 templates (`adjacent_pair`, `list_pairs`,
+`multiset_pairs`, `unordered_pair`). A pattern outside that vocabulary is a
+build-time refusal. The generated module's header records the source rule,
+target kind, pattern and strategy so a compiled artifact says what it is.
+
+## API (per generated rule module)
+
+All rules are over `Int64`. `start` and `foldRows` keep the original
+depth-first order; the `*With` forms take an explicit `SearchStrategy`.
+
+```austral
+union SearchStrategy: Free is
+    case DepthFirst;
+    case BreadthFirst;
+end;
+
+type Cursor: Linear;
+
+function start(target: Target, count: Index): Cursor;          -- list/multiset rules
+function start(first: Int64, second: Int64,
+               filter: FilterMode): Cursor;                    -- unordered_pair
+function startWith(...same arguments..., strategy: SearchStrategy): Cursor;
+
+generic [R: Region]
+function advance(cursor: &![Cursor, R]): Verdict;
+
+function finish(cursor: Cursor): Unit;
+
+function firstRow(...): Option[Pair];
+function firstRowWith(...same arguments..., strategy: SearchStrategy): Option[Pair];
+function foldRows(..., mode: FoldMode): Int64;
+function foldRowsWith(...same arguments..., strategy: SearchStrategy, mode: FoldMode): Int64;
+
+-- list/multiset only
+function startProducer(producer: Producer, strategy: SearchStrategy): Cursor;
+function foldRowsProducer(producer: Producer, strategy: SearchStrategy, mode: FoldMode): Int64;
+
+-- list_pairs only: unbounded input
+union StreamCursor: Linear is ...;   -- opaque
+function startStream(seriesFirst: Int64, seriesStep: Int64,
+                     strategy: SearchStrategy): StreamCursor;
+function advanceStream(cursor: &![StreamCursor, R]): Verdict;
+function finishStream(cursor: StreamCursor): Unit;
+function streamReach(cursor: &![StreamCursor, R]): Int64;
+```
+
+### Search strategies
+
+`BreadthFirst` advances one alternative per pending parent per round: list
+pairs enumerate by span (all `(i, i+1)` before any `(i, i+2)`), and multiset
+pairs by circular offset (one `j` per `i` before the next round). Adjacency
+and unordered pairs have one round of alternatives in this v1 vocabulary, so
+their BFS order is identical to DFS and conformance pins that equality. DFS
+is untouched: every existing runner value is byte-for-byte the same, and the
+new BFS values are checked separately.
+
+On an **unbounded** source the round order is not fair — span 1 is infinite,
+so `(0, 2)` would never appear — so `advanceStream` uses the fair diagonal
+instead: `(i, j)` ordered by `i + j`, then by `i`, which yields
+`(0,1), (0,2), (0,3), (1,2), (0,4), …` and reaches every pair in a finite
+prefix. `DepthFirst` over the same source is lexicographic, which is the
+contrast the plan asks for: its prefix stays at `(0,1), (0,2), (0,3), …` and
+never reaches index 1 as the head.
+
+### Resumable producers
+
+`Egison.Producer` is a linear source with `remaining`, `take` and
+`finishProducer`. Its position lives in the value, so a caller can pause
+between takes and resume, or stop early and release it. The list/multiset
+rules accept a producer through `startProducer`/`foldRowsProducer`; those
+hand the whole backing target to the cursor with `takeAll` (the producer's
+take position is ignored at hand-off). A streaming rule that pulls one cell at
+a time would need a callable generator, and called `Fn[...]` values are not
+resolvable on the JIT, so the hand-off is the bounded integration.
+
+### Unbounded input
+
+`startStream(first, step, strategy)` matches over the series
+`first, first+step, first+2*step, …` without materialising it: cell `k` is
+computed from `k`, so the source allocates nothing, has no length, and
+`advanceStream` never reports `Done`. The caller bounds demand by how many
+rows it advances, and `streamReach` reports the highest series index read so
+far, which is the input a prefix demanded. This is the unbounded half of E3
+that needs no callable: the generator is data (`first`, `step`), not a
+function value. A caller-supplied generator function, and therefore a
+twin-prime-style rule over an arbitrary infinite stream, is still out of
+reach on the JIT.
+
+- `start` consumes the target (for the list/multiset rules) and `finish`
+  consumes the cursor; the cursor releases the buffer in `finish`. Calling
+  `finish` twice, or using the cursor after it, is a linearity error and is
+  pinned by `test-programs/suites/040-egison/`.
+- `advance` returns `Found`, `Done`, or `Limit`; a `Limit` is not an empty
+  search and is never collapsed into one.
+- `firstRow` is the "first result only" helper and `foldRows` consumes the
+  whole search. Both consume the target they are given.
+- `Cursor` is linear, so early close is explicit: stop calling `advance` and
+  call `finish`.
+- `ChecksumOf` folds `h*131 + (left*31 + right)` modulo `1000000007`, which
+  makes the value sensitive to enumeration order as well as multiplicity.
+  `SumOf` is the order-insensitive total.
+
+## v1 vocabulary and limits
+
+Supported: list `cons`/`join`-shaped splits (`_ ++ p : rest`), adjacent
+equality-by-offset (`#(p + 2)`), multiset `cons` over occurrences, ordered
+pairs `(x, y)` and the two-orientation unordered pair with a consumer-defined
+child matcher (`FilterMode`).
+
+Not in v1: set matchers, predicates, conjunction/disjunction/negation,
+nonlinear patterns beyond the generated ones, user-written matcher values at
+runtime, and non-`Int64` elements. Those are the plan's later vocabulary.
+Unbounded input exists only as the arithmetic series (`startStream`), because
+a general infinite stream would need a generator function value.
+
+## Backend status (measured 2026-12-07)
+
+Execution is through the CPS/JIT path. The C path is **not** usable for this
+library yet:
+
+- `Standard.Buffer` aborts on the JIT because `Austral.Memory`'s
+  `arraySizeInBytes` is not among the symbols `cranelift_init` registers.
+- `positiveOffset` diverges between backends (the C backend scales by element
+  size; the JIT adds raw bytes).
+- `Address[i] :=` works on the JIT, but C codegen emits `au_array_index`,
+  which expects a span, from an `Address` index expression.
+- Spans (`span`, `spanWrite`, `sp[i]`) are unresolved on the JIT
+  (`__span_index`).
+- A called `Fn[...]` parameter is not resolvable on the JIT (`can't resolve
+  symbol step`), which is why reducers are a `FoldMode` union instead of
+  function pointers.
+- `open`, `close` and `accept` are refused as host-symbol names by the CPS LFI
+  admission gate, hence the `start`/`advance`/`finish` and `admit` names.
+
+Working storage is therefore an opaque `Target` wrapping an
+`Address[Int64]`: `put` writes through `Address[i]`, `get` reads through a
+`Pointer` obtained with `@embed`. A zero-length target allocates one cell,
+because `allocateBuffer(0)` aborts.
+
+Generated rules export the same names, so two rules cannot share one JIT
+symbol table. Link and call one rule per process; the conformance runner and
+the example runners do exactly that.
+
+## Verification
+
+`scripts/egison-conformance` computes the expected ordered results in Python
+for every target of length 0–5 over `{0,1,2}` and compares them with the
+checksums returned by four separate JIT processes. It also covers BFS order
+for all four rules, resumed matching, first-result, no-match, overlapping
+rows, duplicate values, producer hand-off, resuming a producer across two
+`take` calls, a nine-row BFS prefix taken by early cancellation while
+siblings are still queued (`lp_bfs_prefix`), and three unbounded cases over
+`0, 1, 2, …`: the fair nine-row `BreadthFirst` prefix, the lexicographic
+`DepthFirst` prefix, and the demanded-input count (`lp_stream_*`).
+
+```sh
+scripts/egison-conformance
+python3 test-programs/runner.py 040-egison   # linearity negatives
+```
