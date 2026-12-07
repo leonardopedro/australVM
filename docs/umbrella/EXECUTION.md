@@ -3196,7 +3196,7 @@ Verified after the fix on this host:
 
 The regression check is **`scripts/check-lockfiles`** (U25 item 1's lockfile
 half), wired into `scripts/verify-invariants` as a live check plus its selftest
-control, so `make test` reaches it through the drift controls and the
+control, so `make test-drift` reaches it through the drift controls and the
 verify-invariants CI job runs it directly. It asks `cargo metadata --locked
 --offline` of `umbrella/Cargo.toml` and `fuzz/Cargo.toml` — the same form the
 suites use, no compile — and on drift it names the lock and the regeneration

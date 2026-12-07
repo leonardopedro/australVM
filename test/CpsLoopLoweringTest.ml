@@ -425,6 +425,86 @@ let test_the_refinement_rows_report_a_loop _ =
        "{\"clause\":\"P1\",\"loop\":\"LoopRows.countZero i\",\"from\":0,\"to\":0,\
         \"iterations\":1,\"measure\":2,\"step_max\":1024}")
 
+(* The completeness half of P1: the rows must account for every loop the
+   statement tree has. `count_loops` is the independent traversal (shape only,
+   no literal environment), so a `while` the producing walk forgot to descend
+   into shows up as a mismatch instead of as one fewer row. *)
+let test_the_loop_rows_account_for_every_loop _ =
+  let _env, mono = source_module ~name:"LoopRows" loop_fixture in
+  let (funcs, _) = Compiler_cps.compile_module_cps mono in
+  let loops = RefinementRows.loop_rows ~step_max:1024 ~module_name:"LoopRows" funcs in
+  let seen = RefinementRows.count_loops_of funcs in
+  if seen <> 2 then
+    assert_failure
+      (Printf.sprintf "the fixture should lower to two loops, the tree has %d" seen);
+  let rows = List.length loops.RefinementRows.rows in
+  if rows <> 2 then
+    assert_failure (Printf.sprintf "two countable loops should produce two rows, got %d" rows);
+  let json = Yojson.Basic.to_string (RefinementRows.merge (HardwareBoundsGate.refinement_rows_json mono) loops) in
+  assert_bool json
+    (contains json
+       "\"coverage\":{\"loops\":{\"visited\":2,\"rows\":2,\"uncountable\":0}}")
+
+(* A loop whose endpoints are not literals has no row — deliberately — and the
+   denominator has to say so. A build that dropped it without saying anything
+   would look exactly like a module with one fewer loop. *)
+let test_an_uncountable_loop_is_reported_as_uncountable _ =
+  let open Stages.Mtast in
+  (* Built at the Mtast level: the frontend casts a `for` bound to `Index`, so a
+     source fixture cannot carry a runtime bound without a cast the type checker
+     refuses. The unbound temporary is what such a bound lowers to. *)
+  let stmt =
+    MFor (Identifier.make_ident "i",
+          MIntConstant "0",
+          MTemporary (Identifier.make_ident "n", MonoInteger (Unsigned, Width32)),
+          MAssignVar (Identifier.make_qident
+                        (Identifier.make_mod_name "Uncountable",
+                         Identifier.make_ident "acc",
+                         Identifier.make_ident "acc"),
+                      MTemporary (Identifier.make_ident "t",
+                                  MonoInteger (Unsigned, Width32))))
+  in
+  let lowered = Compiler_cps.convert_stmt stmt in
+  let funcs =
+    [ { CpsGen.name = "upto"; params = [ "n" ];
+        return_type = CpsGen.Unit; body = lowered } ]
+  in
+  if RefinementRows.count_loops_of funcs <> 1 then
+    assert_failure "the hand-built function should contain one loop";
+  let loops = RefinementRows.loop_rows ~step_max:1024 ~module_name:"Uncountable" funcs in
+  if List.length loops.RefinementRows.rows <> 0 then
+    assert_failure "a runtime bound must not produce a P1 row";
+  let json =
+    Yojson.Basic.to_string
+      (RefinementRows.merge
+         (`Assoc [ ("module", `String "Uncountable"); ("lane", `String "emit") ])
+         loops)
+  in
+  assert_bool json
+    (contains json
+       "\"coverage\":{\"loops\":{\"visited\":1,\"rows\":0,\"uncountable\":1}}")
+
+(* The producer-side refusal: a row set that is shorter than its own
+   denominator is not a shorter claim, it is an incomplete one, and `merge`
+   must not state it. *)
+let test_the_merge_refuses_a_short_row_set _ =
+  let one_row =
+    `Assoc [ ("clause", `String "P1"); ("loop", `String "M.f i") ]
+  in
+  let short =
+    RefinementRows.{ rows = [ one_row ];
+                     coverage =
+                       `Assoc
+                         [ ("loops",
+                            `Assoc
+                              [ ("visited", `Int 2); ("rows", `Int 2);
+                                ("uncountable", `Int 0) ]) ] }
+  in
+  let plan = `Assoc [ ("module", `String "M"); ("lane", `String "emit") ] in
+  match RefinementRows.merge plan short with
+  | _ -> assert_failure "merge stated a row set shorter than its denominator"
+  | exception RefinementRows.Incomplete _ -> ()
+
 (* P2's row is the *target* edge count, and a release is a statement in the
    CPS (`Discard (App ("<symbol>__free", [Var value]))`), so the producer counts
    them instead of re-reading the types. The fixture is the shape the
@@ -460,7 +540,8 @@ let test_the_refinement_rows_report_a_release _ =
       let releases = RefinementRows.release_rows ~module_name:"Release" funcs in
       let rows =
         RefinementRows.merge ~releases
-          (HardwareBoundsGate.refinement_rows_json prepared.Compiler.prepared_mono) []
+          (HardwareBoundsGate.refinement_rows_json prepared.Compiler.prepared_mono)
+          (RefinementRows.loop_rows funcs)
       in
       let json = Yojson.Basic.to_string rows in
       write_rows json "Release";
@@ -507,7 +588,8 @@ let test_the_refinement_rows_report_an_erasure _ =
   in
   let rows =
     RefinementRows.merge ~erasures
-      (HardwareBoundsGate.refinement_rows_json mono) []
+      (HardwareBoundsGate.refinement_rows_json mono)
+      (RefinementRows.loop_rows annotated)
   in
   let json = Yojson.Basic.to_string rows in
   write_rows json "Erasure";
@@ -576,7 +658,7 @@ let test_the_refinement_rows_report_an_enclosure _ =
       let rows =
         RefinementRows.merge ~enclosures
           (HardwareBoundsGate.refinement_rows_json prepared.Compiler.prepared_mono)
-          []
+          (RefinementRows.loop_rows [])
       in
       let json = Yojson.Basic.to_string rows in
       write_rows json "Enclosure";
@@ -595,6 +677,10 @@ let suite =
       "a bound of 0 executes once (inclusive)" >:: test_zero_bound_loop_is_inclusive;
       "a bounded loop keeps the inclusive endpoint" >:: test_bounded_loop_is_inclusive;
       "MFor lowers to CmpLte" >:: test_hand_built_for_lowers_to_cmplte;
+      "the loop rows account for every loop" >:: test_the_loop_rows_account_for_every_loop;
+      "an uncountable loop is reported as uncountable"
+        >:: test_an_uncountable_loop_is_reported_as_uncountable;
+      "the merge refuses a short row set" >:: test_the_merge_refuses_a_short_row_set;
       "a static tile is recognized" >:: test_a_static_tile_is_recognized;
       "a dynamic index is not a tile" >:: test_a_dynamic_index_is_not_a_tile;
       "an out-of-range index is not a tile" >:: test_an_out_of_range_index_is_not_a_tile;

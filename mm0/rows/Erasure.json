@@ -1,1 +1,1 @@
-{"erasures":[{"clause":"P4","value":"Erasure annotations","pass":"cps","bytes":76,"ghost_bytes":76}],"loops":[],"module":"Erasure","lane":"emit","spans":[],"arena":{"clause":"P6","pass":"emit","bytes":576,"cap":null}}
+{"coverage":{"erasures":{"rows":1},"loops":{"visited":0,"rows":0,"uncountable":0}},"erasures":[{"clause":"P4","value":"Erasure annotations","pass":"cps","bytes":76,"ghost_bytes":76}],"loops":[],"module":"Erasure","lane":"emit","spans":[],"arena":{"clause":"P6","pass":"emit","bytes":576,"cap":null}}

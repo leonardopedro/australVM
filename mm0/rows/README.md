@@ -75,7 +75,13 @@ state P6 rather than inventing a bound.
     {"clause": "P5", "value": "Enclosure bump (n + 1)",
      "lo": "-9223372036854775808", "hi": "9223372036854775807",
      "origin": "proved"}
-  ]
+  ],
+  "coverage": {
+    "loops": {"visited": 1, "rows": 1, "uncountable": 0},
+    "releases": {"sites": 1, "rows": 1},
+    "erasures": {"rows": 1},
+    "enclosures": {"rows": 1}
+  }
 }
 ```
 
@@ -103,6 +109,17 @@ state P6 rather than inventing a bound.
   type-level annotation would have to become a runtime value to survive), and
   `bytes`/`ghost_bytes` are the serialized lengths. The script refuses the row
   when the two differ: that difference *is* an annotation reaching codegen.
+* `coverage` — the denominator each producer measured, per clause. `loops`
+  states `visited` (every `while` a shape-only traversal found), `rows` (those
+  whose endpoints are literals) and `uncountable` (the rest, which produce no
+  row by design); `visited = rows + uncountable` must hold. `releases` states
+  the release `sites` the lowering emitted and the `rows` that name them — a
+  value released twice is one row, so `rows <= sites`. `erasures`/`enclosures`
+  state their row count. The producers raise `RefinementRows.Incomplete` when a
+  walk visited fewer subjects than the shape-only traversal found, and
+  `scripts/refinement-ledger-rows` re-derives the arithmetic, so a build that
+  emits fewer rows than it accounted for is refused rather than shipped as a
+  shorter claim. A non-empty row group with no `coverage` entry is refused.
 * `enclosures` — one row per `§6` range declaration the Liquid leg makes for a
   contracted function's machine-int operation. `lo`/`hi` are the result type's
   declared bounds, written as **decimal strings** because `Int64`'s lower bound
