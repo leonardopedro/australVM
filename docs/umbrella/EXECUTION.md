@@ -2071,7 +2071,14 @@ function/export counts must be non-zero, and the recorded module list must
 equal the requested one; the provider and adapter copies are re-hashed against
 their records. Files are written aside and renamed into place, so a reader sees
 no entry or a complete one, and two writers of one key agree because equal
-inputs produce equal bytes. A refused entry is reported and the bad half is
+inputs produce equal bytes. Concurrent invocations that share a cache directory
+are serialised per key: the whole lookup→compile→store sequence holds an
+exclusive advisory lock on `<cache>/<key>/.lock` (`cache::EntryLock`,
+`std::fs::File::lock`), so one process populates a key and a second that
+computed the same inputs waits and reads a hit, and a refusal's `invalidate`
+cannot interleave with another writer's store. The lock is advisory — the
+renames remain the corruption defense — and no claim is made for a filesystem
+that does not carry locks. A refused entry is reported and the bad half is
 removed (`invalidate` / `invalidate_provider`) before the fresh artifact is
 stored — the failing test exposed that a refusal which left the bytes behind
 repeated forever and recompiled on every run.
@@ -2081,15 +2088,19 @@ round trip / digest refusals / missing-entry cases, plus provider copy round
 trip and corrupt-copy refusal, a key that moves on an edited provider crate or
 build request and differs from a run with no provider, and an adapter digest
 that moves with the generation plus store/load by digest).
-`cargo test --offline --test cache` → **8 passed**: the compiler is a script
+`cargo test --offline --test cache` → **9 passed**: the compiler is a script
 that embeds a run counter and writes a fixed adapter document, so the warm test
 asserts the counter stays at 1 and the artifact is byte-identical; an edited
 source, an edited `import` line, a re-written compiler binary and the liquid
 mode each move the key and recompile; a truncated entry is reported as
 `Invalid` and the next run is warm again; an entry whose record has not been
 renamed into place yet (the intermediate state `store` leaves between its two
-renames) is a `Miss`, not a corrupt entry, and the rebuild completes it; with
-no cache directory every run compiles. `cargo test --offline --test entry` → **12 passed**, including
+renames) is a `Miss`, not a corrupt entry, and the rebuild completes it; eight threads
+start on one key against a compiler that sleeps 0.1 s, and exactly one miss and
+seven hits are reported with the run counter at 1 and the shared entry
+re-validating afterwards (with the lock acquire disabled the same test reports
+eight misses, so the assertion measures the lock); with no cache directory
+every run compiles. `cargo test --offline --test entry` → **12 passed**, including
 `a_project_run_warms_a_project_relative_front_end_cache`: two runs of the real
 binary with no `--cache-dir` write `<project dir>/.umbrella-cache`, the first
 lands in the recording front-end's log once, the second reports

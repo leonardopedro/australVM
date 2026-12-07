@@ -244,6 +244,80 @@ fn a_half_written_entry_is_a_miss_not_a_corruption() {
     assert!(matches!(outcome, Outcome::Hit(_)), "{outcome:?}");
 }
 
+/// U18/RUN08: invocations that share one cache directory and start on the same
+/// key must not both populate it. The entry lock serialises the
+/// lookup→compile→store sequence, so one process compiles and the rest wait and
+/// read its entry — the compiler's run counter stays at 1. The wrapper only
+/// widens the window in which an unlocked run would overlap (a tenth of a
+/// second before the shared compiler runs), so the assertion measures the lock
+/// rather than scheduler luck.
+#[test]
+fn concurrent_runs_on_one_key_compile_once_and_share_the_entry() {
+    let dir = scratch("concurrent");
+    let compiler = fake_compiler(&dir, "v1");
+    let slow = dir.join("slow-austral");
+    executable(
+        &slow,
+        &format!(
+            "#!/bin/sh\nsleep 0.1\nexec '{}' \"$@\"\n",
+            compiler.display()
+        ),
+    );
+    let source = module(&dir, "M.aum", "module M;\n");
+    let root = dir.join("cache");
+
+    let workers = 8;
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(workers));
+    let mut threads = Vec::new();
+    for _ in 0..workers {
+        let compiler = slow.clone();
+        let source = source.clone();
+        let root = root.clone();
+        let barrier = barrier.clone();
+        threads.push(std::thread::spawn(move || {
+            barrier.wait();
+            cache::compile_cached(
+                &compiler,
+                std::slice::from_ref(&source),
+                false,
+                &Hardening::default(),
+                Some(&root),
+            )
+        }));
+    }
+    let results: Vec<(Artifact, Outcome)> = threads
+        .into_iter()
+        .map(|t| t.join().expect("the compile thread panicked"))
+        .collect::<Result<_, String>>()
+        .expect("every concurrent run produced an artifact");
+
+    let misses = results
+        .iter()
+        .filter(|(_, outcome)| matches!(outcome, Outcome::Miss(_)))
+        .count();
+    let hits = results
+        .iter()
+        .filter(|(_, outcome)| matches!(outcome, Outcome::Hit(_)))
+        .count();
+    assert_eq!(misses, 1, "exactly one invocation populates the entry");
+    assert_eq!(hits, workers - 1, "the others wait and read it");
+    assert_eq!(runs(&dir), 1, "the compiler ran once for one key");
+
+    let artifact = &results[0].0;
+    assert_eq!(artifact.cps, b"CPS1-v1");
+    for (other, _) in &results[1..] {
+        assert_eq!(other, artifact, "every concurrent run gets the same bytes");
+    }
+
+    // The entry the writers shared validates on its own, so the lock did not
+    // paper over a half-written directory.
+    let key = results[0].1.key().expect("a key").to_string();
+    let loaded = cache::load(&root, &key, std::slice::from_ref(&source))
+        .expect("the shared entry validates")
+        .expect("the shared entry exists");
+    assert_eq!(&loaded, artifact);
+}
+
 #[test]
 fn without_a_cache_directory_every_run_compiles() {
     let dir = scratch("disabled");

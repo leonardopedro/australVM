@@ -477,7 +477,7 @@ SUITES = {
     "SUITE_UMBRELLA_CACHE": (
         os.path.join(ROOT, "umbrella", "Cargo.toml"),
         ["--test", "cache"],
-        8,
+        9,
         False,
     ),
     "SUITE_UMBRELLA_CALLBACKS": (

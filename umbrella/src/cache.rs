@@ -20,6 +20,14 @@
 //!
 //! A corrupted or foreign entry is not silently used: it is reported and
 //! rebuilt, so a half-written artifact cannot answer for this run.
+//!
+//! Two invocations may share one cache directory, so populating an entry takes
+//! an exclusive advisory lock on `<cache>/<key>/.lock` for the whole
+//! lookup→compile→store sequence. The first process compiles and stores; a
+//! second one that started on the same key waits, then reads a hit instead of
+//! compiling the same bytes again. The file renames below make each entry
+//! internally consistent; the lock is what keeps two processes from
+//! interleaving a refusal's `invalidate` with the other's successful store.
 
 use std::path::{Path, PathBuf};
 
@@ -472,6 +480,45 @@ pub fn load(root: &Path, key: &str, modules: &[PathBuf]) -> Result<Option<Artifa
     }))
 }
 
+/// An exclusive advisory lock on one key's cache directory, held across the
+/// whole lookup→compile→store sequence. `std::fs::File::lock` is `flock` on
+/// Unix: it is advisory, so it orders umbrella invocations that cooperate
+/// (all of them do) and is a no-op on filesystems that do not carry locks,
+/// which is why the atomic renames remain the corruption defense rather than
+/// the lock.
+struct EntryLock {
+    file: std::fs::File,
+}
+
+impl EntryLock {
+    /// Create the entry directory if needed and block until this process is
+    /// the only one populating it.
+    fn acquire(root: &Path, key: &str) -> Result<EntryLock, String> {
+        let dir = root.join(key);
+        std::fs::create_dir_all(&dir)
+            .map_err(|e| format!("front-end cache: create {}: {e}", dir.display()))?;
+        let path = dir.join(".lock");
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&path)
+            .map_err(|e| format!("front-end cache: open lock {}: {e}", path.display()))?;
+        file.lock()
+            .map_err(|e| format!("front-end cache: lock {}: {e}", path.display()))?;
+        Ok(EntryLock { file })
+    }
+}
+
+impl Drop for EntryLock {
+    fn drop(&mut self) {
+        // Closing the file releases the lock; unlocking explicitly keeps the
+        // release tied to this value rather than to the descriptor's lifetime.
+        let _ = self.file.unlock();
+    }
+}
+
 /// Remove an entry that failed validation. A refusal is a statement about the
 /// bytes on disk, so it must not survive the rebuild that replaces them:
 /// otherwise every later run would report the same corrupt entry and recompile.
@@ -779,6 +826,12 @@ pub fn compile_cached_keyed(
     key: &str,
 ) -> Result<(Artifact, Outcome), String> {
     let key = key.to_string();
+    // U18/RUN08: one key is populated by one process at a time, so a second
+    // invocation that computes the same inputs waits here and then reads the
+    // first one's entry. Held through the store (and through a refusal's
+    // `invalidate`), because the invalidate→store window is exactly where a
+    // concurrent writer's bytes could be deleted.
+    let _entry = EntryLock::acquire(root, &key)?;
     match load(root, &key, modules) {
         Ok(Some(artifact)) => return Ok((artifact, Outcome::Hit(key))),
         Ok(None) => {}
