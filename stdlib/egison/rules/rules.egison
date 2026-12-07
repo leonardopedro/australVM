@@ -59,3 +59,15 @@ rule twin_prime
   pattern: _ ++ $p @ (? prime) : $q @ #(p + 2) @ (? prime) : _
   strategy: dfs
   module: TwinPrime
+
+# The same odd series, three cells apart: `(p, p + 6)`, the pair
+# `PLAN_egison.md` benchmarks against `primePairs.hs`. The pattern skips the
+# cells between the binders, and `stride: 2` is what makes the offset six
+# three cells away; a series of another stride reports `Limit(1)` instead of
+# scanning for a pair it could never place.
+rule sexy_prime
+  target: stream
+  pattern: _ ++ $p @ (? prime) : _ ++ $q @ #(p + 6) @ (? prime) : _
+  strategy: dfs
+  stride: 2
+  module: SexyPrime

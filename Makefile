@@ -171,7 +171,8 @@ READ_ONLY_CONTROLS = scripts/w3-emitter-drift-control \
                      scripts/w3-approval-state-drift-control \
                      scripts/l11a-ordering-drift-control \
                      scripts/l11b-conversion-drift-control \
-                     scripts/tree-law-drift-control
+                     scripts/tree-law-drift-control \
+                     scripts/egison-gen-drift-control
 
 # ── Emitter byte-identity gate (docs/lean4mm0.md §13.39) ─────────────────────
 # Every rewrite since §13.30 is justified by "the artifacts do not move", and

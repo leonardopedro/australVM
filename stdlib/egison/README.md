@@ -41,8 +41,11 @@ python3 scripts/egison-gen --check  # fail if they would change
 ```
 
 A rule names one of the v1 templates (`adjacent_pair`, `list_pairs`,
-`multiset_pairs`, `unordered_pair`, `set_pairs`, `stream_adjacent`). A pattern
-outside that vocabulary is a build-time refusal. The generated module's header
+`multiset_pairs`, `unordered_pair`, `set_pairs`, `stream_adjacent`). A stream
+rule also declares the series stride its value pattern assumes (`stride:`), so
+`twin_prime` (adjacent, `stride` = offset) and `sexy_prime` (three cells apart,
+`stride: 2` for offset 6) share one template. A pattern outside that vocabulary
+is a build-time refusal. The generated module's header
 records the source rule, target kind, pattern and strategy so a compiled
 artifact says what it is.
 
@@ -90,7 +93,7 @@ function foldRowsWith(...same arguments..., strategy: SearchStrategy, mode: Fold
 function startProducer(producer: Producer, strategy: SearchStrategy): Cursor;
 function foldRowsProducer(producer: Producer, strategy: SearchStrategy, mode: FoldMode): Int64;
 
--- list_pairs and twin_prime: unbounded input
+-- list_pairs, twin_prime and sexy_prime: unbounded input
 union StreamCursor: Linear is ...;   -- opaque
 function startStream(seriesFirst: Int64, seriesStep: Int64,
                      strategy: SearchStrategy): StreamCursor;
@@ -141,7 +144,9 @@ rows it advances; `streamReach` reports the highest series index read so far,
 which is the input a prefix demanded, and `streamAllocated` reports the target
 cells the search materialised, which stays 0 because cell `k` is recomputed
 rather than stored. At the plan's fair-search prefix (the first 50 `(p, p+2)`
-results) the twin-prime rule demands 743 odd-series cells and materialises 0. This is the unbounded half of E3
+results) the twin-prime rule demands 743 odd-series cells and materialises 0;
+the `(p, p+6)` rule's first 50 rows demand 283 and its first 128 rows demand
+998, materialising 0 at both sizes. This is the unbounded half of E3
 that needs no callable: the generator is data (`first`, `step`), not a
 function value. A caller-supplied generator function is still out of reach on
 the JIT.
@@ -149,10 +154,15 @@ the JIT.
 The twin-prime rule is a `stream` rule with the pattern
 `_ ++ $p @ (? prime) : $q @ #(p + 2) @ (? prime) : _`. Over the odd series
 `3, 5, 7, …` (stride 2) adjacent cells are `(p, p + 2)`, so the pattern
-reduces to two primality predicates on `Egison.Core`'s trial division. The
-stride must equal the value offset; any other stride reports `Limit(1)`
-instead of scanning forever for a pair that cannot exist. `advance` never
-reports `Done`, so the caller bounds demand by row count exactly as for
+reduces to two primality predicates on `Egison.Core`'s trial division. A
+stream rule declares the stride its value pattern assumes (`stride:`, default
+the offset): the pair sits `offset / stride` cells apart, which is 1 for the
+twins and 3 for `sexy_prime`, whose pattern skips a cell between the binders
+(`_ ++ $p @ (? prime) : _ ++ $q @ #(p + 6) @ (? prime) : _`). Any other stride
+reports `Limit(1)` instead of scanning forever for a pair that cannot exist,
+and a pattern whose skip and declared stride disagree is refused by the
+generator rather than emitted as a search that can never match. `advance`
+never reports `Done`, so the caller bounds demand by row count exactly as for
 `startStream`.
 
 - `start` consumes the target (for the list/multiset rules) and `finish`
@@ -222,8 +232,8 @@ the example runners do exactly that.
 
 `scripts/egison-conformance` computes the expected ordered results in Python
 for every target of length 0–5 over `{0,1,2}` and compares them with the
-checksums returned by seven separate JIT processes. It also covers BFS order
-for all seven rules, resumed matching, first-result, no-match, overlapping
+checksums returned by eight separate JIT processes. It also covers BFS order
+for all eight rules, resumed matching, first-result, no-match, overlapping
 rows, duplicate values (including `[1, 1, 2]` as the set `{1, 2}`), predicate
 patterns on the set matcher, producer hand-off, resuming a producer across two
 `take` calls, a nine-row BFS prefix taken by early cancellation while
@@ -232,11 +242,19 @@ siblings are still queued (`lp_bfs_prefix`), three unbounded cases over
 `DepthFirst` prefix, and the demanded-input count (`lp_stream_*`), and seven
 twin-prime cases over the odd series: the nine-row prefix under both
 strategies, its reach of 50, the `Limit(1)` a stride-1 series reports, and the
-plan's first-50 prefix with its demand and allocation counts (`tp_*`). The
-suite also compares that demand count with the number `PLAN_egison.md` states,
-so a stale plan figure fails the run.
+plan's first-50 prefix with its demand and allocation counts (`tp_*`), and
+nine `(p, p+6)` cases: the nine-row prefix under both strategies, the
+stride-1 `Limit(1)`, and the first 50 and first 128 rows with their checksums,
+demand counts and allocation (`sp_*`). The suite also compares each of those
+demand counts with the number `PLAN_egison.md` states, so a stale plan figure
+fails the run.
 
 ```sh
 scripts/egison-conformance
 python3 test-programs/runner.py 040-egison   # linearity negatives
 ```
+
+`scripts/egison-gen-drift-control` exercises the generator check: it drifts the
+`(p, p+6)` rule's offset in a scratch copy of the rule tree and requires
+`verify-invariants` to fail the `Egison: the committed rule modules match
+scripts/egison-gen` line (one full gate run, nothing edited).

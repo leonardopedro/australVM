@@ -21,11 +21,11 @@ module Egison.Rules.TwinPrime is
     type StreamCursor: Linear;
 
     """
-    Start the search over `first, first+step, ...`. The pattern constrains an
-    adjacent pair to `(p + 2)`, which the series satisfies only
-    when `step = 2`; any other stride reports `Limit(1)` instead of
-    scanning forever. Both strategies produce the same order, because each
-    row has a single pending choice.
+    Start the search over `first, first+step, ...`. The pattern constrains
+    cells `k` and `k+1` to `(p + 2)`, which the series
+    satisfies only when `step = 2`; any other stride reports `Limit(1)`
+    instead of scanning forever. Both strategies produce the same order,
+    because each row has a single pending choice.
     """
     function startStream(seriesFirst: Int64, seriesStep: Int64, seriesStrategy: SearchStrategy): StreamCursor;
 

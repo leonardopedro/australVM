@@ -26,10 +26,10 @@ names (`start`/`advance`/`finish`/`foldRows`), and the JIT's symbol table is
 process-global, so a consumer imports one rule at a time.
 
 PLAN_egison.md's E3 also asks for demanded input and allocation on the
-twin-prime rule. `tp_scale_demand`/`tp_scale_alloc` measure them at the
-fair-search workload (the first 50 adjacent `(p, p+2)` results), and this
-script compares the demand with the count the plan states, so the plan's
-figure is a pin rather than prose.
+twin-prime rule, and its `primePairs.hs` row asks for the same on the
+`(p, p+6)` rule at 50 and 128 results. `tp_scale_*` and `sp_*` measure them,
+and this script compares each demand with the count the plan states, so the
+plan's figures are pins rather than prose.
 """
 
 import os
@@ -225,6 +225,23 @@ def twin_prefix(rows):
     return pairs, index
 
 
+def sexy_prefix(rows):
+    """The first `rows` `(p, p+6)` pairs over the odd series, and the reach.
+
+    Cells `k` and `k + 3` are the pair on a stride-2 series, so the highest
+    cell read is the matched cell index plus three, which is what
+    `streamReach` reports.
+    """
+    pairs = []
+    index = 0
+    while len(pairs) < rows:
+        left = 3 + 2 * index
+        if is_prime(left) and is_prime(left + 6):
+            pairs.append((left, left + 6))
+        index += 1
+    return pairs, index - 1 + 3
+
+
 def expected_multiset_pairs_bfs():
     """One second-choice per starting point per round (offset-major)."""
     rows = []
@@ -367,6 +384,23 @@ CASES = [
             ("tp_scale_alloc", 0),
         ],
     ),
+    (
+        "SexyPrime",
+        "SexyPrimeRunner",
+        [
+            ("sp_prefix", fold_checksum(sexy_prefix(9)[0])),
+            ("sp_prefix_bfs", fold_checksum(sexy_prefix(9)[0])),
+            ("sp_stride_limit", 1),
+            # PLAN_egison.md's `primePairs.hs` row: the first 50 and first 128
+            # `(p, p+6)` results, with the demand each prefix reads and the
+            # 0 target cells the formula series materialises.
+            ("sp_scale_50", fold_checksum(sexy_prefix(50)[0])),
+            ("sp_scale_128", fold_checksum(sexy_prefix(128)[0])),
+            ("sp_demand_50", sexy_prefix(50)[1]),
+            ("sp_demand_128", sexy_prefix(128)[1]),
+            ("sp_alloc", 0),
+        ],
+    ),
 ]
 
 
@@ -423,17 +457,31 @@ def compile_and_call(rule, runner, functions):
     return ordered, ""
 
 
-def plan_demand_pin():
-    """PLAN_egison.md's pinned twin-prime demand count, or None.
+# The demand counts PLAN_egison.md states, as (name, pattern, measurement).
+# Each pattern must match exactly one number: E3 asks for the twin-prime
+# first-50 demand, and the `primePairs.hs` row for `(p, p+6)` at 50 and 128
+# results. The numbers live in the plan and are measured here, so a plan that
+# states a stale count fails instead of standing as prose nobody re-derives.
+PLAN_PINS = [
+    ("twin_prime/50", r"demands (\d+) odd-series cells", lambda: twin_prefix(50)[1]),
+    (
+        "sexy_prime/50",
+        r"`\(p, p\+6\)` rule's first 50 rows demand (\d+) odd-series cells",
+        lambda: sexy_prefix(50)[1],
+    ),
+    (
+        "sexy_prime/128",
+        r"its first 128 rows demand (\d+) odd-series cells",
+        lambda: sexy_prefix(128)[1],
+    ),
+]
 
-    E3's exit test asks for the demanded input on the twin-prime rule, and the
-    fair-search workload is the first 50 adjacent `(p, p+2)` results. The
-    number lives in the plan and is measured here, so a plan that states a
-    stale count fails instead of standing as prose nobody re-derives.
-    """
+
+def plan_pin(pattern):
+    """The single number `pattern` quotes in PLAN_egison.md, or None / -1."""
     with open(PLAN, encoding="utf-8") as handle:
         text = handle.read()
-    found = re.findall(r"demands (\d+) odd-series cells", text)
+    found = re.findall(pattern, text)
     if not found:
         return None
     if len(set(found)) != 1:
@@ -458,22 +506,23 @@ def main():
                 failures += 1
             else:
                 print("ok   %s.%s = %d" % (runner, name, got))
-    demand = twin_prefix(50)[1]
-    pinned = plan_demand_pin()
-    if pinned is None:
-        print("FAIL plan: PLAN_egison.md does not pin the twin-prime demand count")
-        failures += 1
-    elif pinned == -1:
-        print("FAIL plan: PLAN_egison.md states more than one demand count")
-        failures += 1
-    elif pinned != demand:
-        print(
-            "FAIL plan: PLAN_egison.md says the first 50 twin primes demand %d "
-            "odd-series cells, measured %d" % (pinned, demand)
-        )
-        failures += 1
-    else:
-        print("ok   plan.E3_demand = %d (pinned in PLAN_egison.md)" % pinned)
+    for name, pattern, measure in PLAN_PINS:
+        demand = measure()
+        pinned = plan_pin(pattern)
+        if pinned is None:
+            print("FAIL plan: PLAN_egison.md does not pin %s's demand count" % name)
+            failures += 1
+        elif pinned == -1:
+            print("FAIL plan: PLAN_egison.md states more than one demand count for %s" % name)
+            failures += 1
+        elif pinned != demand:
+            print(
+                "FAIL plan: PLAN_egison.md says %s demands %d odd-series cells, "
+                "measured %d" % (name, pinned, demand)
+            )
+            failures += 1
+        else:
+            print("ok   plan.demand[%s] = %d (pinned in PLAN_egison.md)" % (name, pinned))
     if failures:
         print("\n%d conformance failure(s)" % failures)
         return 1

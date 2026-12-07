@@ -14,6 +14,7 @@ JIT server drives zero-argument entry functions with `call`.
 | `SetRunner` | `SetPairs` | the set matcher: ordered pairs over the distinct values, `[1,1,2]` as `{1,2}`, BFS, producer hand-off |
 | `SetEvenRunner` | `SetEvenPairs` | `(? even)` on both set binders, BFS equality |
 | `TwinPrimeRunner` | `TwinPrime` | the nine-row twin-prime prefix over `3, 5, 7, …` under both strategies, its reach, the stride-1 `Limit(1)`, and the plan's first-50 prefix with its demand and allocation counts |
+| `SexyPrimeRunner` | `SexyPrime` | the `(p, p+6)` prefix over the same odd series, its stride-1 `Limit(1)`, and the plan's first-50 and first-128 prefixes with their checksums, demand counts and allocation |
 | `AdjacentPairJit` | `AdjacentPair` | the smallest entry: `checksum()` on `[1,3,4,6]` is 4584 |
 
 Run everything with:
@@ -22,9 +23,9 @@ Run everything with:
 examples/egison/run.sh
 ```
 
-That typechecks all seven rules together, typechecks the minimal entry, and
+That typechecks all eight rules together, typechecks the minimal entry, and
 then runs `scripts/egison-conformance`, which computes the ordered results in
-Python and compares them with the checksums from seven separate JIT processes.
+Python and compares them with the checksums from eight separate JIT processes.
 
 ## Calling one runner by hand
 

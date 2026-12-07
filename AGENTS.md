@@ -607,6 +607,18 @@ shell, so the `nix-shell -p python3 --run …` wrapper is part of each command:
   scratched law (`n + 1 = 1 + n + 1`, false at `Leaf`) must be refused by
   name. It compiles at `--target-type=tc`, so it needs `./austral` and the
   bridge but not `dune`; `make drift-controls` runs it in the read-only half.
+- `scripts/egison-gen-drift-control` — the Egison generator check's negative
+  control. It copies `scripts/egison-gen` and `stdlib/egison/rules/` into a
+  scratch tree, drifts `sexy_prime`'s value offset (`#(p + 6)` → `#(p + 8)`, a
+  legal rule on the stride-2 series four cells apart), and runs the whole gate
+  with `AUSTRALVM_EGISON_GEN` pointing at the copy — the generator resolves its
+  rule tree from its own location, so the copy checks the copy's modules and the
+  real tree is never edited. It requires the copy to reproduce its own tree
+  first, the drifted copy to name both `SexyPrime` modules stale, and the gate
+  to exit 1 with `[FAIL] Egison: the committed rule modules match
+  scripts/egison-gen`, no `[pass]` line for it, and the untouched conformance
+  check still green. Read-only, one full gate run; in `READ_ONLY_CONTROLS`
+  (`make drift-controls`).
 - `scripts/bendtt-crosscheck` — L14.1's corpus and kernel pin. It validates
   `test-programs/bendtt/corpus.tsv` (the card's seven cases plus the four
   L14.2 boundary cases — branch duplication allowed/refused and packs with a

@@ -22,8 +22,10 @@ scheduled breadth-first through `startWith`/`foldRowsWith`):
   unordered_pair  pair      `($a, $b) | ($b, $a)`          both orientations
   set_pairs       set       `$x : $y : _`                  every ordered pair over
                                                           the *distinct* values
-  stream_adjacent stream    `_ ++ $p : $q @ #(p + K) : _`  adjacent series cells
-                                                          with value offset K
+  stream_adjacent stream    `_ ++ $p : $q @ #(p + K) : _`  series cells
+                                                          separated by the
+                                                          pattern, with value
+                                                          offset K
 
 A binder may carry `@ (? even)`, `@ (? odd)` or `@ (? prime)` (a predicate
 from `Egison.Core`'s `PredicateMode`, not a function value) and `@ #(p + K)`
@@ -33,6 +35,15 @@ choice with the original target), so `$x : $y : _` may pick the same element
 twice and a repeated value is one element. A `stream` rule searches the
 unbounded series and reports `Limit(1)` when the series stride cannot satisfy
 the pattern's value offset.
+
+A stream rule whose pattern skips a cell between the binders,
+`_ ++ $p : _ ++ $q @ #(p + K) : _`, is a *gapped* pair: the two cells are
+`K / stride` apart, so the rule declares the series stride it assumes (`stride:`,
+default the offset). `twin_prime` is the adjacent case (`stride` = offset = 2,
+gap 1); `sexy_prime` binds `(p, p + 6)` over the same odd series, where stride
+2 puts the cells three apart. A gapped pattern whose stride would place them
+adjacent, or an offset the stride does not divide, is refused at generation
+time rather than emitted as a search that can never match.
 
 `list_pairs` also emits an unbounded entry point over the series
 `first, first+step, ...`: `startStream`/`advanceStream`/`finishStream` and
@@ -586,11 +597,11 @@ module Egison.Rules.{module} is
     type StreamCursor: Linear;
 
     """
-    Start the search over `first, first+step, ...`. The pattern constrains an
-    adjacent pair to `({left} + {offset})`, which the series satisfies only
-    when `step = {offset}`; any other stride reports `Limit(1)` instead of
-    scanning forever. Both strategies produce the same order, because each
-    row has a single pending choice.
+    Start the search over `first, first+step, ...`. The pattern constrains
+    cells `k` and `k+{gap}` to `({left} + {offset})`, which the series
+    satisfies only when `step = {stride}`; any other stride reports `Limit(1)`
+    instead of scanning forever. Both strategies produce the same order,
+    because each row has a single pending choice.
     """
     function startStream(seriesFirst: Int64, seriesStep: Int64, seriesStrategy: SearchStrategy): StreamCursor;
 
@@ -649,15 +660,15 @@ module body Egison.Rules.{module} is
     generic [R: Region]
     function advanceStream(cursor: &![StreamCursor, R]): Verdict is
         let step: Int64 := cursor->seriesStep;
-        if step /= ({offset} : Int64) then
+        if step /= ({stride} : Int64) then
             return Limit(code => 1 : Int64);
         end if;
         var index: Int64 := cursor->seriesIndex;
         var searching: Bool := true;
         while searching do
             let left: Int64 := cursor->seriesFirst + (step * index);
-            let right: Int64 := cursor->seriesFirst + (step * (index + (1 : Int64)));
-            let reached: Int64 := index + (1 : Int64);
+            let right: Int64 := cursor->seriesFirst + (step * (index + ({gap} : Int64)));
+            let reached: Int64 := index + ({gap} : Int64);
             if reached > cursor->seriesReach then
                 cursor->seriesReach := reached;
             else
@@ -721,7 +732,7 @@ def parse_rules(path):
             if not match:
                 die("%s:%d: expected `key: value`" % (path, number))
             key, value = match.group(1), match.group(2).strip()
-            if key not in ("target", "pattern", "strategy", "module"):
+            if key not in ("target", "pattern", "strategy", "module", "stride"):
                 die("%s:%d: unknown rule field `%s`" % (path, number, key))
             current[key] = value
             field = key
@@ -862,7 +873,9 @@ def classify(rule):
             parts = pattern[5:-4].split(" : ")
             if len(parts) == 2:
                 left = parse_binder(parts[0], rule["name"], pattern)
-                right = parse_binder(parts[1], rule["name"], pattern)
+                gapped = parts[1].startswith("_ ++ ")
+                right_text = parts[1][5:] if gapped else parts[1]
+                right = parse_binder(right_text, rule["name"], pattern)
                 if len(right["values"]) != 1:
                     die(
                         "rule `%s`: a stream rule needs exactly one value "
@@ -880,10 +893,12 @@ def classify(rule):
                     "offset": offset,
                     "left": left,
                     "right": right,
+                    "gapped": gapped,
                 }
         die(
             "rule `%s`: stream pattern `%s` is not in the v1 vocabulary. "
-            "Supported: `_ ++ $p : $q @ #(p + K) : _`, with optional "
+            "Supported: `_ ++ $p : $q @ #(p + K) : _` and "
+            "`_ ++ $p : _ ++ $q @ #(p + K) : _`, with optional "
             "`@ (? even|odd|prime)` on either binder." % (rule["name"], pattern)
         )
     die(
@@ -1121,20 +1136,53 @@ def render_set(rule, module, header, params):
 
 
 def render_stream_adjacent(rule, module, header, params):
-    """The `stream_adjacent` template: one unbounded series, adjacent cells."""
+    """The `stream_adjacent` template: one unbounded series, `gap` cells apart.
+
+    The rule declares the stride its value pattern assumes (default: the offset
+    itself, i.e. adjacent cells). The separation is `offset / stride`, and it
+    has to agree with the pattern: a cell skipped between the binders means a
+    gap above 1, and adjacent binders mean exactly 1. Either mismatch is a
+    refusal here, because such a rule could never match.
+    """
     left = params["left"]
     right = params["right"]
-    offset = params["offset"]
+    offset = int(params["offset"])
+    stride = int(rule.get("stride", offset))
+    if stride <= 0:
+        die("rule `%s`: `stride` must be a positive integer" % rule["name"])
+    if offset % stride:
+        die(
+            "rule `%s`: the value offset %d is not a multiple of the declared "
+            "stride %d, so the series never lands on it."
+            % (rule["name"], offset, stride)
+        )
+    gap = offset // stride
+    if gap > 1 and not params["gapped"]:
+        die(
+            "rule `%s`: pattern `%s` binds adjacent cells, but stride %d makes "
+            "the offset %d %d cells away; write `: _ ++ ` between the binders."
+            % (rule["name"], rule["pattern"], stride, offset, gap)
+        )
+    if gap == 1 and params["gapped"]:
+        die(
+            "rule `%s`: pattern `%s` skips a cell, but stride %d makes the "
+            "offset %d adjacent; drop the `: _ ++ `."
+            % (rule["name"], rule["pattern"], stride, offset)
+        )
     predicates = left["predicates"] + right["predicates"]
     interface = STREAM_ADJACENT_INTERFACE.format(
         module=module,
         rule=rule["name"],
         left=left["name"],
         offset=offset,
+        stride=stride,
+        gap=gap,
     )
     body = STREAM_ADJACENT_IMPL.format(
         module=module,
         offset=offset,
+        stride=stride,
+        gap=gap,
         left_condition=predicate_call(left["predicates"], "left") or "true",
         right_condition=predicate_call(right["predicates"], "right") or "true",
         predicate_imports=predicate_imports(predicates),

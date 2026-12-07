@@ -5101,14 +5101,20 @@ check_py "pkg: the two-root job's work-root assertions refuse every drift" \
 # The conformance suite is E2's exit test: each rule is compiled through the
 # CPS/JIT path and its folded result sequence compared with an independent
 # Python enumeration. A single rule module is linked per process (the JIT's
-# symbol table is process-global), so the suite is seven compilations and takes
+# symbol table is process-global), so the suite is eight compilations and takes
 # about a minute. It needs the built `austral` and the bridge the compiler
 # loads; a tree without them reports a gap, never a pass.
+#
+# `AUSTRALVM_EGISON_GEN` points the generator check at a copy of the script.
+# The generator resolves its rule tree from its own location, so the copy checks
+# that copy's modules: `scripts/egison-gen-drift-control` runs the gate against
+# a drifted `rules.egison` this way, and requires the line below to turn red.
 if ! command -v python3 >/dev/null 2>&1; then
     gap "Egison: rule modules not checked (tooling absent: python3 not on PATH)"
 else
+    _egison_gen="${AUSTRALVM_EGISON_GEN:-$repo_root/scripts/egison-gen}"
     check "Egison: the committed rule modules match scripts/egison-gen" \
-        python3 "$repo_root/scripts/egison-gen" --check
+        python3 "$_egison_gen" --check
 fi
 
 if [ ! -x "$repo_root/austral" ] || [ ! -f "$_bridge_so" ]; then

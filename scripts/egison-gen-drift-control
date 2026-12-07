@@ -1,0 +1,116 @@
+#!/usr/bin/env bash
+# egison-gen-drift-control — the Egison generator check, exercised.
+#
+# `verify-invariants` re-emits every rule module from `rules.egison` and
+# compares the bytes, so a hand edit or a stale regeneration is a red gate
+# rather than drift nobody re-derives. That check can only fire on a tree that
+# is already drifting, which is why it needs a control: this one copies the
+# generator and the rule tree into a scratch directory, drifts one number in
+# the copy's `rules.egison`, and runs the gate with `AUSTRALVM_EGISON_GEN`
+# pointing at the copy. The generator resolves its rule tree from its own
+# location, so the copy checks the copy's modules and the real tree is never
+# touched.
+#
+# It requires
+#   - the copy to reproduce its own tree first, so the later failure is the
+#     drift and not a broken copy,
+#   - the drifted copy to name `SexyPrime.aui` and `.aum` as stale,
+#   - the gate to exit 1 with `[FAIL] Egison: the committed rule modules match
+#     scripts/egison-gen` and no `[pass]` line for it,
+#   - an untouched `[pass]` line still present, because an expected failure
+#     alone is also what a gate that broke wholesale prints.
+#
+# Exit 0 held, 1 failed, 2 not exercised here (no python3). One full gate run.
+set -uo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+
+say() { printf 'egison-gen-drift-control: %s\n' "$*"; }
+fail() { say "FAIL: $*"; exit 1; }
+
+if ! command -v python3 >/dev/null 2>&1; then
+    say "[gap] python3 is not on PATH; the rule modules cannot be re-derived"
+    exit 2
+fi
+
+# The untouched line this control requires the gate to keep green is the
+# conformance check, which needs the built compiler and the bridge. Their
+# absence is an environment gap, not a failure of the control.
+bridge="$ROOT/libaustral_cranelift_bridge.so"
+[ -f "$bridge" ] || bridge="$ROOT/safestos/cranelift/target/release/libaustral_cranelift_bridge.so"
+if [ ! -x "$ROOT/austral" ] || [ ! -f "$bridge" ]; then
+    say "[gap] the conformance check needs ./austral and the bridge; not exercised here"
+    exit 2
+fi
+
+scratch="$(mktemp -d "${TMPDIR:-/tmp}/egison-gen-drift-XXXXXX")"
+trap 'rm -rf "$scratch"' EXIT
+mkdir -p "$scratch/scripts" "$scratch/stdlib/egison/rules"
+cp "$ROOT/scripts/egison-gen" "$scratch/scripts/egison-gen"
+cp "$ROOT"/stdlib/egison/rules/*.aui "$ROOT"/stdlib/egison/rules/*.aum \
+    "$ROOT"/stdlib/egison/rules/rules.egison "$scratch/stdlib/egison/rules/"
+generator="$scratch/scripts/egison-gen"
+rules="$scratch/stdlib/egison/rules/rules.egison"
+
+# The copy has to agree with itself before it can testify about a drift: an
+# unreadable or half-copied tree would make the gate red for the wrong reason.
+pristine="$(python3 "$generator" --check 2>&1)"
+if [ $? -ne 0 ] || [ -n "$pristine" ]; then
+    printf '%s\n' "$pristine" | sed 's/^/    /' >&2
+    fail "the scratch copy of the rule tree does not match its own generator"
+fi
+
+# Drift the rule file: the (p, p+6) rule becomes (p, p+8), still a legal rule
+# on a stride-2 series (four cells apart), but no longer what the committed
+# modules were generated from.
+if ! python3 - "$rules" <<'PY'
+import pathlib, sys
+path = pathlib.Path(sys.argv[1])
+text = path.read_text()
+if text.count("#(p + 6)") != 1:
+    sys.exit("expected exactly one `#(p + 6)` in rules.egison")
+path.write_text(text.replace("#(p + 6)", "#(p + 8)"))
+PY
+then
+    fail "could not drift the scratch rules.egison"
+fi
+
+drifted="$(python3 "$generator" --check 2>&1)"
+drift_rc=$?
+if [ "$drift_rc" -ne 1 ]; then
+    printf '%s\n' "$drifted" | sed 's/^/    /' >&2
+    fail "the drifted rule tree did not fail its own check (exit $drift_rc)"
+fi
+for stale in "SexyPrime.aui is stale" "SexyPrime.aum is stale"; do
+    printf '%s\n' "$drifted" | grep -Fq "$stale" || {
+        printf '%s\n' "$drifted" | sed 's/^/    /' >&2
+        fail "the drifted copy did not report: $stale"
+    }
+done
+say "drifted rules.egison; the copy reports both SexyPrime modules stale"
+
+log="$(mktemp "${TMPDIR:-/tmp}/egison-gen-drift-gate-XXXXXX.log")"
+AUSTRALVM_EGISON_GEN="$generator" bash "$ROOT/scripts/verify-invariants" >"$log" 2>&1
+rc=$?
+
+if [ "$rc" -ne 1 ]; then
+    tail -5 "$log" | sed 's/^/    /' >&2
+    fail "the gate exited $rc on a drifted rule tree (expected 1)"
+fi
+if ! grep -Fq "[FAIL] Egison: the committed rule modules match scripts/egison-gen" "$log"; then
+    grep -F "Egison" "$log" | sed 's/^/    /' >&2
+    fail "the gate did not fail the generator check"
+fi
+if grep -Fq "[pass] Egison: the committed rule modules match scripts/egison-gen" "$log"; then
+    fail "the gate printed both a [pass] and a [FAIL] for the generator check"
+fi
+# The conformance check is the same section and is not what drifted, so it has
+# to stay green: that is what says the failure is the drift and not the section.
+untouched="[pass] Egison: the conformance oracle agrees with the JIT"
+if ! grep -Fq "$untouched" "$log"; then
+    grep -F "Egison" "$log" | sed 's/^/    /' >&2
+    fail "the untouched conformance check stopped passing (log: $log)"
+fi
+
+say "held — a drifted rules.egison turns the generator check red, the conformance check stays green"
+say "gate log: $log"
