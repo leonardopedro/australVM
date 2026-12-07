@@ -3223,6 +3223,27 @@ since the workflow was due`, exit **1** — the missing path against the real
 API; the saved failure response still reads `red: run 7 (failure,
 cafebabe0000, …) did not succeed`, exit **1**.
 
+A red scheduled run is red only until the lane passes again, and since
+2026-12-07 the lane also passes on pushes: when the newest scheduled run's
+conclusion is not `success`, the check looks for a *later* completed run of the
+same workflow with event `push` or `schedule` that succeeded, and reads
+`pending-green` (exit 0) if it finds one — the schedule's own proof is still the
+next scheduled run, so this never reads `green`, and the lookup costs one extra
+request spent only in the red case. The ordering is compared in `verdict` (a run
+older than the red one cannot supersede it: selftest case `a success older than
+the red run does not supersede it`), and a `--json` replay stays red because the
+saved response contains no later run. Measured 2026-12-07: the fuzz lane's
+scheduled run `47846994840` (failure, `cdc9f933`, 14:52Z — the `cache_key`
+compile break) was superseded by the push run `47905972611` (success,
+`62fff70f`, 19:58Z), so `--workflow .github/workflows/umbrella-fuzz.yml
+--pending-ok` printed `pending-green: run 47846994840 (failure, …) did not
+succeed, but run 47905972611 (success, …) concluded success after it, so that red
+is stale; the next scheduled run is the schedule's own evidence` and exited
+**0**, where the same state used to exit **1** on every push; `umbrella-weekly.yml`
+still read `green` on its own scheduled run `47840715476`, and `--selftest`
+reports `14/14 verdict(s) as expected` (the two new cases are the supersession
+and the run that is later but did not pass).
+
 The enforcing job is green (run `47237975510`, head `5756b202`, job
 `144721861333` 00:41:17Z→00:41:26Z, **9 s**), and the step log needs admin
 rights, so the step also publishes its verdict as an `::notice title=umbrella
