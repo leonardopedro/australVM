@@ -2585,8 +2585,9 @@ native platform, which is U27's host, not this one.
 **Status:** `in progress` (2026-12-07: `scripts/umbrella-budget` measures build
 cold/warm/no-change, scalar crossing latency against the direct call, and a
 supervised-generation soak with RSS/fd/tmp bounds; a measured baseline is
-committed. Buffer/handle/callback latency, fs/net throughput and the release
-gate remain). **Depends:** U18/U22/U23/U25/U29.
+committed; the release gate requires the pinned census, 100% required cases and
+10/10 mutation controls, and is wired as a dispatch-only CI job. Buffer/handle/
+callback latency and fs/net throughput remain). **Depends:** U18/U22/U23/U25/U29.
 **Cases:** PKG05, FS08, RUN02/RUN07/RUN08.
 **Files:** **new** bounded benchmark/soak script, release evidence summary.
 
@@ -2635,6 +2636,24 @@ process exit by design, so the bound is per-generation, not zero). `PKG05`
 passes in 24.9 s; the required census is 58 cases across 8 lanes. Still open:
 buffer/handle/callback crossing latency, fs/net end-to-end throughput, and
 wiring the budget into CI once a runner baseline is recorded there.
+
+**Landed 2026-12-07 (item 3, the release gate).** `scripts/umbrella-release-gate`
+is the conjunction the plan names. It runs `test-umbrella --census` and then
+`test-umbrella --all --strict --json`, and requires: the census exits 0 with its
+lanes summing to the pinned total; every required case passes (100% per lane);
+the mutation lane carries exactly `MUT01`–`MUT10` and all ten pass; the summary
+reports 0 fail and 0 gap; the selected count matches the case events; and the
+run exits 0. A required case's explained gap is red here even where `--strict`
+would accept an optional one. `--census-file`/`--run-file` re-verify saved
+transcripts, and `--selftest` feeds synthetic events to the same verifier,
+requiring the measured shape to pass and each of eight perturbations (required
+gap, nine mutation controls, duplicated mutation id, required failure, summary
+gap, census refusal, non-zero run, census without a total) to fail: measured
+9/9 checks. `make
+release-gate` runs it; `make release-gate-selftest` runs only the proof. CI has
+a `release-gate` job behind the `release_gate` dispatch input; it is
+**unexecuted** in this tree (the first dispatch is its measurement), and it
+does not yet check clean fault handling or the relocatable package.
 
 ### U31 — Optional asynchronous host integration
 **Status:** `descoped` (owner decision 2026-12-04 — no general umbrella compiler needed). **Depends:** U16/U20/U23.

@@ -417,6 +417,14 @@ budget:
 budget-check:
 	python3 scripts/umbrella-budget check
 
+.PHONY: release-gate
+release-gate:
+	python3 scripts/umbrella-release-gate
+
+.PHONY: release-gate-selftest
+release-gate-selftest:
+	python3 scripts/umbrella-release-gate --selftest
+
 .PHONY: install
 install: $(BIN)
 	install -D -m 755 austral $(PREFIX)/bin/austral

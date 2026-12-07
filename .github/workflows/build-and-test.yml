@@ -13,6 +13,11 @@ on:
         description: "dnx commit to check out instead of the pin (40 lowercase hex)"
         required: false
         type: string
+      release_gate:
+        description: "run the full release gate (100% required cases, 10/10 mutation; hours)"
+        required: false
+        type: boolean
+        default: false
 
 # `make bridge` defaults to `cargo build --offline` (see the Makefile: on the
 # development host a crates.io index refresh never completes). A CI runner has
@@ -883,6 +888,68 @@ jobs:
           rm -f "$report"
           exit "$rc"
         working-directory: safestos/pkg
+
+  # ── U30 release gate (dispatch only) ─────────────────────────────────
+  # The full `--all --strict` run, so it includes the nightly Miri/ASan lanes
+  # and ten mutation controls that rebuild the tree. That is a release
+  # decision, not a PR verdict: it runs only when a dispatcher sets
+  # `release_gate`. `scripts/umbrella-release-gate --selftest` runs first and
+  # proves each requirement (pinned census, 100% required, 10/10 mutation, no
+  # gaps) can turn red; the gate then re-runs the census and the full lane
+  # set and exits 1 on any miss. This job is unexecuted in the tree it landed
+  # in (2026-12-07): the first dispatch is its measurement.
+  release-gate:
+    if: github.event_name == 'workflow_dispatch' && inputs.release_gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+
+    steps:
+      - name: Checkout australVM
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # actions/checkout@v4
+
+      - name: Checkout unfer as sibling (bridge path dep)
+        run: git clone --depth 1 --branch main https://github.com/leonardopedro/unfer.git ../unfer
+      - name: Checkout dynamic-arctic as sibling (unfer_consensus dep)
+        run: git clone --depth 1 --branch main https://github.com/leonardopedro/dynamic-arctic.git ../dynamic-arctic
+
+      - name: Reclaim runner disk (unused preinstalled toolchains)
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+            /usr/local/share/boost /opt/hostedtoolcache/CodeQL
+          sudo apt-get clean
+
+      - name: install nix
+        uses: nixbuild/nix-quick-install-action@5bb6a3b3abe66fd09bbf250dce8ada94f856a703  # nixbuild/nix-quick-install-action@v30
+
+      - name: nix cache
+        uses: nix-community/cache-nix-action@d8cff2f74b9341e0d90fbf3c0c0212a161ceaef6  # nix-community/cache-nix-action@v6
+        with:
+          primary-key: nix-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('**/*.nix', '**/flake.lock') }}
+          restore-prefixes-first-match: nix-${{ runner.os }}-${{ runner.arch }}
+
+      - name: make (build bridge + compiler)
+        run: nix develop -c bash -c 'make bridge'
+
+      - name: Install Rust stable
+        uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659  # actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          rustflags: ""
+
+      - name: Install nightly with Miri
+        run: rustup toolchain install nightly --profile minimal --component miri
+
+      - name: Fetch the offline manifests
+        run: |
+          cargo fetch --locked --manifest-path umbrella/Cargo.toml
+          cargo fetch --locked --manifest-path safestos/adapter-rt/Cargo.toml
+          cargo fetch --locked --manifest-path safestos/cranelift/Cargo.toml
+
+      - name: Release gate
+        run: |
+          set -o pipefail
+          python3 scripts/umbrella-release-gate --selftest
+          export LD_LIBRARY_PATH=$PWD/safestos/cranelift/target/release
+          python3 scripts/umbrella-release-gate --evidence "$RUNNER_TEMP/release-gate.jsonl"
 
   # ── Nix → AustralVM translations end to end (examples/nix-pkg) ─────
   # The pairs are verified by dnx-verify (../dnx), packaged by avm-pkg, and

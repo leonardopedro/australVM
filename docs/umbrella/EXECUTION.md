@@ -4207,3 +4207,17 @@ synchronous call model has no such cancellation). The budgets are a single-host
 tripwire, not a cross-platform guarantee, and they are not yet wired into
 `make test`/CI because a shared runner's timing would be compared with this
 host's baseline.
+
+**Release gate (2026-12-07).** `scripts/umbrella-release-gate` requires, from
+one run, the pinned census, 100% of required cases (per lane), exactly ten
+mutation controls (the exact ten ids) all passing, zero failures and zero gaps,
+a summary that agrees with the case events, and a zero exit. `--selftest`
+proves the verifier can fail: the measured shape passes and eight perturbations
+(a required gap, nine mutation controls, a duplicated mutation id, a required
+failure, a summary gap, a census refusal, a non-zero run, a census missing its
+total) each turn it red — 9/9 checks.
+Measured `--selftest` green; the full `--all --strict` run is hours and is not
+executed here. `.github/workflows/build-and-test.yml` gains a `release-gate`
+job behind the `release_gate` dispatch input; it is unexecuted, so the first
+dispatch is its measurement. The gate does not yet check clean fault handling
+or the relocatable package.

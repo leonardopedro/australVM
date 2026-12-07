@@ -1,0 +1,344 @@
+#!/usr/bin/env python3
+"""umbrella-release-gate — U30's release gate.
+
+The gate is the conjunction the plan's item 3 names, measured from one
+`test-umbrella` run rather than from prose:
+
+  1. the required-case census is pinned (`--census` exits 0);
+  2. every required case in the census ran and passed — 100%, per lane;
+  3. the mutation lane ran exactly its ten controls, all passing;
+  4. the run reports no failure and no gap (zero unexplained skips), and its
+     own exit status agrees.
+
+A required case's explained gap is a failure here even when `--strict` would
+only make it red for required lanes: this is a release decision, not a PR
+lane.
+
+Default mode runs the census and then `test-umbrella --all --strict --json`.
+`--census-file`/`--run-file` verify saved outputs instead (a CI artifact can be
+re-read without re-running), and `--selftest` feeds synthetic transcripts to
+the same verifier and requires each perturbation to fail, so the gate cannot
+be green because it stopped looking.
+
+Usage:
+  scripts/umbrella-release-gate
+  scripts/umbrella-release-gate --census-file C --run-file R.jsonl
+  scripts/umbrella-release-gate --selftest
+  scripts/umbrella-release-gate --plan
+
+Exit: 0 all requirements hold, 1 a requirement failed, 2 usage/read error.
+"""
+
+import argparse
+import json
+import os
+import re
+import sys
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+TEST_UMBRELLA = os.path.join(ROOT, "scripts", "test-umbrella")
+MUTATION_LANE = "mutation"
+MUTATION_IDS = {"MUT%02d" % i for i in range(1, 11)}
+MUTATION_EXPECTED = 10
+
+CENSUS_LANE = re.compile(r"^census: (\S+)\s+(\d+) required case\(s\)")
+CENSUS_TOTAL = re.compile(r"^census: (\d+) required case\(s\) across (\d+) lane\(s\)")
+
+
+def parse_census(text):
+    lanes = {}
+    total = None
+    for line in text.splitlines():
+        line = line.strip()
+        match = CENSUS_LANE.match(line)
+        if match:
+            lanes[match.group(1)] = int(match.group(2))
+            continue
+        match = CENSUS_TOTAL.match(line)
+        if match:
+            total = int(match.group(1))
+    return lanes, total
+
+
+def parse_events(text):
+    events = []
+    for line in text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            events.append(json.loads(line))
+        except ValueError:
+            raise ValueError("non-JSON line in the run transcript: %r" % line[:200])
+    return events
+
+
+def verify(census_text, census_rc, events, run_rc):
+    """Return the list of failed requirements. Empty means the gate holds."""
+    failures = []
+    lanes, total = parse_census(census_text)
+    if census_rc != 0:
+        failures.append("the required-case census exited %s" % census_rc)
+    if not lanes or total is None:
+        failures.append("the census output carries no pinned lane counts")
+        return failures
+    if sum(lanes.values()) != total:
+        failures.append(
+            "the census lanes sum to %d, its total line says %d"
+            % (sum(lanes.values()), total)
+        )
+
+    cases = [e for e in events if e.get("event") == "case"]
+    summaries = [e for e in events if e.get("event") == "summary"]
+    if len(summaries) != 1:
+        failures.append("expected exactly one summary event, saw %d" % len(summaries))
+        if not summaries:
+            return failures
+    summary = summaries[-1]
+
+    required = [e for e in cases if e.get("required")]
+    for case in required:
+        if case.get("status") != "pass":
+            failures.append(
+                "required case %s is %r%s"
+                % (
+                    case.get("case"),
+                    case.get("status"),
+                    (": " + case["detail"]) if case.get("detail") else "",
+                )
+            )
+    if len(required) != total:
+        failures.append(
+            "%d required case event(s) ran, the census pins %d"
+            % (len(required), total)
+        )
+
+    for lane, expected in sorted(lanes.items()):
+        passed = [
+            e for e in required if e.get("lane") == lane and e.get("status") == "pass"
+        ]
+        if len(passed) != expected:
+            failures.append(
+                "lane %s: %d/%d required case(s) passed"
+                % (lane, len(passed), expected)
+            )
+
+    mutation = [e for e in cases if e.get("lane") == MUTATION_LANE]
+    mutation_passed = [e for e in mutation if e.get("status") == "pass"]
+    if len(mutation) != MUTATION_EXPECTED:
+        failures.append(
+            "mutation controls: %d ran, %d required"
+            % (len(mutation), MUTATION_EXPECTED)
+        )
+    if len(mutation_passed) != MUTATION_EXPECTED:
+        failures.append(
+            "mutation controls: %d/%d passed"
+            % (len(mutation_passed), MUTATION_EXPECTED)
+        )
+    ran_ids = {e.get("case") for e in mutation}
+    if ran_ids != MUTATION_IDS:
+        failures.append(
+            "mutation controls: ids differ (missing %s, unexpected %s)"
+            % (
+                ", ".join(sorted(MUTATION_IDS - ran_ids)) or "none",
+                ", ".join(sorted(ran_ids - MUTATION_IDS)) or "none",
+            )
+        )
+
+    if summary.get("fail"):
+        failures.append("%s case(s) failed" % summary["fail"])
+    if summary.get("gap"):
+        failures.append(
+            "%s unexplained/explained gap(s); a release requires zero"
+            % summary["gap"]
+        )
+    if summary.get("selected") != len(cases):
+        failures.append(
+            "summary selected %r, the transcript carries %d case event(s)"
+            % (summary.get("selected"), len(cases))
+        )
+    if run_rc != 0:
+        failures.append("test-umbrella exited %s" % run_rc)
+    return failures
+
+
+def report(failures, census_text, events):
+    lanes, total = parse_census(census_text)
+    cases = [e for e in events if e.get("event") == "case"]
+    required = [e for e in cases if e.get("required")]
+    mutation = [e for e in cases if e.get("lane") == MUTATION_LANE]
+    mutation_passed = [e for e in mutation if e.get("status") == "pass"]
+    summaries = [e for e in events if e.get("event") == "summary"]
+    summary = summaries[-1] if summaries else {}
+    passed = len([e for e in required if e.get("status") == "pass"])
+
+    def line(ok, text):
+        print("[%s] %s" % ("pass" if ok else "fail", text))
+
+    line(not failures, "census: %s required case(s) across %s lane(s)"
+         % (total, len(lanes)))
+    line(passed == total and total is not None,
+         "required cases: %d/%s passed" % (passed, total if total is not None else "?"))
+    line(len(mutation) == MUTATION_EXPECTED
+         and len(mutation_passed) == MUTATION_EXPECTED,
+         "mutation controls: %d/%d passed"
+         % (len(mutation_passed), MUTATION_EXPECTED))
+    line(not summary.get("fail") and not summary.get("gap"),
+         "skips: %s failure(s), %s gap(s)"
+         % (summary.get("fail", "?"), summary.get("gap", "?")))
+    for failure in failures:
+        print("[fail] %s" % failure)
+    return 0 if not failures else 1
+
+
+def run(argv, capture=True):
+    import subprocess
+
+    rec = subprocess.run(
+        argv, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+    )
+    return rec
+
+
+def execute(census_file=None, run_file=None, evidence=None):
+    if census_file:
+        try:
+            census_text = open(census_file, encoding="utf-8").read()
+        except OSError as exc:
+            print("umbrella-release-gate: cannot read %s: %s" % (census_file, exc))
+            return 2
+        census_rc = 0
+    else:
+        rec = run([sys.executable, TEST_UMBRELLA, "--census"])
+        census_text = rec.stdout + rec.stderr
+        census_rc = rec.returncode
+
+    if run_file:
+        try:
+            run_text = open(run_file, encoding="utf-8").read()
+        except OSError as exc:
+            print("umbrella-release-gate: cannot read %s: %s" % (run_file, exc))
+            return 2
+        run_rc = 0
+    else:
+        rec = run([sys.executable, TEST_UMBRELLA, "--all", "--strict", "--json"])
+        run_text = rec.stdout
+        run_rc = rec.returncode
+        if evidence:
+            with open(evidence, "w", encoding="utf-8") as fh:
+                fh.write(run_text)
+            print("umbrella-release-gate: wrote %s" % evidence, file=sys.stderr)
+        if rec.stderr:
+            sys.stderr.write(rec.stderr)
+
+    try:
+        events = parse_events(run_text)
+    except ValueError as exc:
+        print("umbrella-release-gate: %s" % exc)
+        return 2
+    failures = verify(census_text, census_rc, events, run_rc)
+    return report(failures, census_text, events)
+
+
+def _case(case_id, lane, status, required=True):
+    return {
+        "event": "case",
+        "case": case_id,
+        "lane": lane,
+        "status": status,
+        "required": required,
+    }
+
+
+def _summary(selected, passed, failed, gap, exit_code):
+    return {
+        "event": "summary",
+        "selected": selected,
+        "pass": passed,
+        "fail": failed,
+        "gap": gap,
+        "exit": exit_code,
+    }
+
+
+def selftest():
+    census = (
+        "census: build        2 required case(s) — pinned\n"
+        "census: mutation    10 required case(s) — pinned\n"
+        "census: 12 required case(s) across 2 lane(s) — pinned\n"
+    )
+
+    def good_events():
+        return (
+            [_case("BLD08", "build", "pass"), _case("BLD09", "build", "pass")]
+            + [_case("MUT%02d" % i, "mutation", "pass") for i in range(1, 11)]
+            + [_summary(12, 12, 0, 0, 0)]
+        )
+
+    failures = verify(census, 0, good_events(), 0)
+    checks = [("the measured shape passes", failures == [])]
+
+    def mutated(events=None, rc=0, census_text=census, census_rc=0, run_rc=0):
+        return verify(
+            census_text, census_rc, events if events is not None else good_events(), run_rc
+        )
+
+    broken = good_events()
+    broken[2]["status"] = "gap"
+    checks.append(("a required gap is red", bool(mutated(broken))))
+
+    nine = [e for e in good_events() if e.get("case") != "MUT10"]
+    checks.append(("nine mutation controls are red", bool(mutated(nine))))
+
+    duplicate = good_events()
+    for event in duplicate:
+        if event.get("case") == "MUT10":
+            event["case"] = "MUT01"
+    checks.append(("a duplicated mutation id is red", bool(mutated(duplicate))))
+
+    failed = good_events()
+    failed[0]["status"] = "fail"
+    checks.append(("a required failure is red", bool(mutated(failed))))
+
+    gap_summary = good_events()
+    gap_summary[-1]["gap"] = 1
+    checks.append(("a summary gap is red", bool(mutated(gap_summary))))
+
+    checks.append(("a census refusal is red", bool(mutated(census_rc=1))))
+    checks.append(("a non-zero run is red", bool(mutated(run_rc=1))))
+
+    bad_census = "census: mutation    10 required case(s) — pinned\n"
+    checks.append(
+        ("a census without its total line is red", bool(mutated(census_text=bad_census)))
+    )
+
+    ok = True
+    for text, held in checks:
+        print("[%s] selftest: %s" % ("pass" if held else "fail", text))
+        ok = ok and held
+    print("umbrella-release-gate: %d selftest check(s), %s"
+          % (len(checks), "all hold" if ok else "failed"))
+    return 0 if ok else 1
+
+
+def main(argv):
+    parser = argparse.ArgumentParser(prog="umbrella-release-gate")
+    parser.add_argument("--selftest", action="store_true")
+    parser.add_argument("--plan", action="store_true")
+    parser.add_argument("--census-file")
+    parser.add_argument("--run-file")
+    parser.add_argument("--evidence")
+    args = parser.parse_args(argv)
+
+    if args.selftest:
+        return selftest()
+    if args.plan:
+        print("1. %s --census" % TEST_UMBRELLA)
+        print("2. %s --all --strict --json" % TEST_UMBRELLA)
+        print("require: pinned census, 100% of required cases, 10/10 mutation, 0 gap")
+        return 0
+    return execute(args.census_file, args.run_file, args.evidence)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
