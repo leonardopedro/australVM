@@ -2081,13 +2081,15 @@ round trip / digest refusals / missing-entry cases, plus provider copy round
 trip and corrupt-copy refusal, a key that moves on an edited provider crate or
 build request and differs from a run with no provider, and an adapter digest
 that moves with the generation plus store/load by digest).
-`cargo test --offline --test cache` → **7 passed**: the compiler is a script
+`cargo test --offline --test cache` → **8 passed**: the compiler is a script
 that embeds a run counter and writes a fixed adapter document, so the warm test
 asserts the counter stays at 1 and the artifact is byte-identical; an edited
 source, an edited `import` line, a re-written compiler binary and the liquid
 mode each move the key and recompile; a truncated entry is reported as
-`Invalid` and the next run is warm again; with no cache directory every run
-compiles. `cargo test --offline --test entry` → **12 passed**, including
+`Invalid` and the next run is warm again; an entry whose record has not been
+renamed into place yet (the intermediate state `store` leaves between its two
+renames) is a `Miss`, not a corrupt entry, and the rebuild completes it; with
+no cache directory every run compiles. `cargo test --offline --test entry` → **12 passed**, including
 `a_project_run_warms_a_project_relative_front_end_cache`: two runs of the real
 binary with no `--cache-dir` write `<project dir>/.umbrella-cache`, the first
 lands in the recording front-end's log once, the second reports
@@ -2130,8 +2132,10 @@ not the cargo registry, path dependencies outside the crate directory or
 build-script inputs, so a project that pins `library_sha256` is the backstop
 that refuses stale provider bytes; the key includes each module's path and the
 whole compiler digest, which over-invalidates on a moved tree; JIT compilation
-is still not cached; concurrent invocations sharing one cache directory are not
-tested (`RUN08`).
+is still not cached; the half-written-entry window of a shared cache directory is
+tested (a reader sees a miss, never a corrupt entry, so it cannot invalidate a
+writer's bytes), but genuinely concurrent invocations are not run against one
+cache directory (`RUN08`).
 
 ## U19 — right-scoped, rooted filesystem capabilities (2026-11-26)
 
@@ -3829,7 +3833,8 @@ and `a_hardened_posture_passes_its_switches_and_its_own_audit_policy`;
 `--lib -- cache::` → **7 passed**, including
 `the_hardening_posture_and_its_audit_policy_are_part_of_the_key` (sandbox,
 totality, a deny extension and unset-vs-empty allowlist each move the key);
-`--test cache` → **7 passed** (the stored record now round-trips `hardening`).
+`--test cache` → **8 passed** (the stored record now round-trips `hardening`;
+the eighth is the half-written-entry miss above).
 
 **Limit:** no profile requests the hardening switches yet — `Hardening::none()`
 is the driver's only construction — so the seam is exercised by tests, not by a

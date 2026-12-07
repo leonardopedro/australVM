@@ -381,22 +381,33 @@ fn toolchain_probe() -> String {
     out
 }
 
-/// Read and validate the entry for `key`. `Ok(None)` means there is no entry;
-/// `Err` means one exists but must not answer for this run (a truncated CPS, a
-/// digest mismatch, a different module list). The caller rebuilds in both
-/// cases, and only an `Err` is reported as a corrupt entry.
+/// Read and validate the entry for `key`. `Ok(None)` means there is no entry —
+/// including a half-written one (the record is renamed into place last) — and
+/// `Err` means an entry exists but must not answer for this run (a truncated
+/// CPS, a digest mismatch, a different module list). The caller rebuilds in
+/// both cases, and only an `Err` is reported as a corrupt entry, which is why
+/// the distinction matters to a concurrent writer.
 pub fn load(root: &Path, key: &str, modules: &[PathBuf]) -> Result<Option<Artifact>, String> {
     let dir = root.join(key);
     if !dir.exists() {
         return Ok(None);
     }
     let record_path = dir.join("artifact.json");
-    let text = std::fs::read_to_string(&record_path).map_err(|e| {
-        format!(
-            "front-end cache entry {} has no readable record ({e}); rebuilding",
-            dir.display()
-        )
-    })?;
+    let text = match std::fs::read_to_string(&record_path) {
+        Ok(text) => text,
+        // `store` writes `module.cps` first and the record last, so a missing
+        // record is a half-written entry (or one another process just
+        // invalidated), not a corrupt one. It must read as "no entry": the
+        // caller then rebuilds, whereas an `Err` here would also delete the
+        // `module.cps` a concurrent writer is about to pair with its record.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(format!(
+                "front-end cache entry {} has no readable record ({e}); rebuilding",
+                dir.display()
+            ))
+        }
+    };
     let record: Record = serde_json::from_str(&text).map_err(|e| {
         format!(
             "front-end cache record {} does not parse ({e}); rebuilding",
@@ -484,11 +495,11 @@ pub fn invalidate(root: &Path, key: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Store `artifact` under `key`, atomically: the bytes are written into a
-/// private directory and renamed into place, so a concurrent reader sees either
-/// no entry or a complete one. An entry that already exists is left alone —
-/// every writer of one key computed the same inputs, so the second result is
-/// not more current than the first.
+/// Store `artifact` under `key`, each file renamed into place, record last: a
+/// concurrent reader sees a miss until the record lands (never a corrupt entry,
+/// which `load` reserves for an entry that does exist). An entry that already
+/// exists is left alone — every writer of one key computed the same inputs, so
+/// the second result is not more current than the first.
 pub fn store(root: &Path, key: &str, artifact: &Artifact) -> Result<(), String> {
     let final_dir = root.join(key);
     if final_dir.join("artifact.json").exists() {

@@ -212,6 +212,38 @@ fn a_corrupted_entry_is_refused_and_rebuilt() {
     assert_eq!(runs(&dir), 2);
 }
 
+/// U18/RUN08: `store` renames `module.cps` into place before the record, so a
+/// reader can arrive between the two renames. That state is a miss (rebuild),
+/// not a corrupt entry: reporting it as corrupt would `invalidate` the
+/// `module.cps` a concurrent writer is about to pair with its record, leaving
+/// an entry that never validates.
+#[test]
+fn a_half_written_entry_is_a_miss_not_a_corruption() {
+    let dir = scratch("half-written");
+    let compiler = fake_compiler(&dir, "v1");
+    let source = module(&dir, "M.aum", "module M;\n");
+    let (_, outcome) = compile(&dir, &compiler, std::slice::from_ref(&source), false);
+    assert!(matches!(outcome, Outcome::Miss(_)), "{outcome:?}");
+    let key = outcome.key().expect("a key").to_string();
+
+    // The intermediate state a writer leaves between the two renames.
+    let entry = dir.join("cache").join(&key);
+    assert!(entry.join("module.cps").is_file(), "the read half is on disk");
+    std::fs::remove_file(entry.join("artifact.json")).unwrap();
+
+    let (artifact, outcome) = compile(&dir, &compiler, std::slice::from_ref(&source), false);
+    assert!(
+        matches!(outcome, Outcome::Miss(_)),
+        "a half-written entry must rebuild as a miss, got {outcome:?}"
+    );
+    assert_eq!(artifact.cps, b"CPS2-v1");
+    assert_eq!(runs(&dir), 2, "the compiler ran again instead of trusting the half entry");
+
+    // The rebuild completed the entry, so the next run is a clean hit.
+    let (_, outcome) = compile(&dir, &compiler, std::slice::from_ref(&source), false);
+    assert!(matches!(outcome, Outcome::Hit(_)), "{outcome:?}");
+}
+
 #[test]
 fn without_a_cache_directory_every_run_compiles() {
     let dir = scratch("disabled");
