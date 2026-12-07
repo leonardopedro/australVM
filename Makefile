@@ -391,6 +391,14 @@ loader:
 	@echo -n "host loader present:          "
 	@[ -x "$(HOST_LOADER)" ] && echo "$(HOST_LOADER)" || echo no
 
+.PHONY: budget
+budget:
+	python3 scripts/umbrella-budget measure
+
+.PHONY: budget-check
+budget-check:
+	python3 scripts/umbrella-budget check
+
 .PHONY: install
 install: $(BIN)
 	install -D -m 755 austral $(PREFIX)/bin/austral

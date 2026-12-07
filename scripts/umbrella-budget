@@ -1,0 +1,374 @@
+#!/usr/bin/env python3
+"""umbrella-budget — U30's bounded resource/performance measurements.
+
+The plan's U30 asks for measured build, crossing, and soak numbers with
+enforced budgets. This script measures a deliberately small, reproducible
+subset so a regression is a command result instead of a remembered number:
+
+  build    cold / warm / no-change build of `umbrella/modules/rscrate` in an
+           isolated target directory (median of `--runs`, default 3).
+  latency  one exported scalar call through the direct Rust symbol and through
+           the generated `rs_scale__adapter` wrapper, parsed from the ignored
+           `adapter_crossing_latency_is_measured` test.
+  soak     `--runs` supervised generations of `modules/Demo.aum`, sampling the
+           driver's process tree for peak RSS and file descriptors, and
+           checking that no `umbrella-*` scratch entry survives the run.
+
+`measure` prints a TSV block; `--write` stores it. `check` re-measures and
+compares against a committed baseline: time and latency get a factor, RSS a
+smaller one, and the fd/temp bounds are ceilings (a leak of one scratch entry
+fails). A different host is exit 2, never a silent comparison.
+
+Usage:
+  scripts/umbrella-budget measure [--phase build|latency|soak|all] [--runs N]
+                                  [--write FILE]
+  scripts/umbrella-budget check [--baseline FILE] [--runs N]
+
+Exit: 0 measured/pass, 1 a budget regressed, 2 usage or missing prerequisite.
+"""
+
+import argparse
+import os
+import platform
+import re
+import shutil
+import statistics
+import subprocess
+import sys
+import tempfile
+import time
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+UMBRELLA_DIR = os.path.join(ROOT, "umbrella")
+UMBRELLA_BIN = os.path.join(UMBRELLA_DIR, "target", "debug", "umbrella")
+RSCRATE_MANIFEST = os.path.join(UMBRELLA_DIR, "modules", "rscrate", "Cargo.toml")
+DEFAULT_BASELINE = os.path.join(ROOT, "docs", "data", "umbrella", "budget.tsv")
+
+# A regression factor, not a performance claim: the machine is shared and a
+# cold build is sub-second, so the ceilings are deliberately loose. The soak
+# fd/temp bounds are exact ceilings, because a leak is not noise.
+TIME_FACTOR = 2.0
+LATENCY_FACTOR = 1.5
+RSS_FACTOR = 1.25
+
+UNIT = {
+    "build_rscrate_cold_s": "s",
+    "build_rscrate_warm_s": "s",
+    "build_rscrate_nochange_s": "s",
+    "scalar_direct_ns_per_call": "ns/call",
+    "scalar_adapter_ns_per_call": "ns/call",
+    "scalar_adapter_overhead_ns_per_call": "ns/call",
+    "soak_run_wall_s": "s",
+    "soak_peak_rss_kib": "KiB",
+    "soak_peak_fds": "fds",
+    "soak_tmp_leak_dirs": "dirs",
+}
+
+EXACT_CEILING = {
+    "soak_peak_fds",
+    "soak_tmp_leak_dirs",
+}
+
+FACTOR = {
+    "build_rscrate_cold_s": TIME_FACTOR,
+    "build_rscrate_warm_s": TIME_FACTOR,
+    "build_rscrate_nochange_s": TIME_FACTOR,
+    "scalar_direct_ns_per_call": LATENCY_FACTOR,
+    "scalar_adapter_ns_per_call": LATENCY_FACTOR,
+    "scalar_adapter_overhead_ns_per_call": LATENCY_FACTOR,
+    "soak_run_wall_s": TIME_FACTOR,
+    "soak_peak_rss_kib": RSS_FACTOR,
+}
+
+
+def host_label():
+    return "%s %s" % (platform.system(), platform.machine().lower())
+
+
+def run(argv, cwd=None, env=None):
+    rec = subprocess.run(
+        argv, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        text=True,
+    )
+    if rec.returncode != 0:
+        raise RuntimeError(
+            "command failed (%d): %s\n%s"
+            % (rec.returncode, " ".join(argv), rec.stderr[-2000:])
+        )
+    return rec
+
+
+def build_phase(runs, scratch):
+    target = os.path.join(scratch, "rscrate-target")
+    cargo = ["cargo", "build", "--release", "--offline", "--locked",
+             "--manifest-path", RSCRATE_MANIFEST, "--target-dir", target]
+
+    def one():
+        start = time.perf_counter()
+        run(cargo)
+        return time.perf_counter() - start
+
+    cold = []
+    warm = []
+    for _ in range(runs):
+        shutil.rmtree(target, ignore_errors=True)
+        cold.append(one())
+        warm.append(one())
+    nochange = [one() for _ in range(runs)]
+    return [
+        ("build_rscrate_cold_s", statistics.median(cold)),
+        ("build_rscrate_warm_s", statistics.median(warm)),
+        ("build_rscrate_nochange_s", statistics.median(nochange)),
+    ]
+
+
+def latency_phase(scratch):
+    manifest = os.path.join(UMBRELLA_DIR, "Cargo.toml")
+    rec = run(
+        ["cargo", "test", "--offline", "--locked", "--manifest-path", manifest,
+         "--test", "scalar_roundtrip", "--", "--ignored", "--nocapture",
+         "adapter_crossing_latency_is_measured"],
+        cwd=UMBRELLA_DIR,
+    )
+    found = {}
+    for name, value in re.findall(
+        r"^budget ([a-z_]+)=([0-9.]+)$", rec.stdout + rec.stderr, re.M
+    ):
+        found[name] = float(value)
+    needed = (
+        "scalar_direct_ns_per_call",
+        "scalar_adapter_ns_per_call",
+        "scalar_adapter_overhead_ns_per_call",
+    )
+    missing = [name for name in needed if name not in found]
+    if missing:
+        raise RuntimeError(
+            "the latency probe printed no %s; stdout:\n%s"
+            % (", ".join(missing), rec.stdout[-2000:])
+        )
+    return [(name, found[name]) for name in needed]
+
+
+def _proc_tree(pid):
+    """Return {pid: (ppid, rss_kib)} for every process, read from /proc."""
+    table = {}
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit():
+            continue
+        try:
+            with open("/proc/%s/status" % entry, encoding="utf-8") as fh:
+                text = fh.read()
+        except OSError:
+            continue
+        ppid = re.search(r"^PPid:\s+(\d+)$", text, re.M)
+        rss = re.search(r"^VmRSS:\s+(\d+) kB$", text, re.M)
+        if ppid and rss:
+            table[int(entry)] = (int(ppid.group(1)), int(rss.group(1)))
+    return table
+
+
+def _sample_tree(root):
+    table = _proc_tree(root)
+    tree = {root}
+    changed = True
+    while changed:
+        changed = False
+        for pid, (ppid, _) in table.items():
+            if ppid in tree and pid not in tree:
+                tree.add(pid)
+                changed = True
+    rss = sum(table[pid][1] for pid in tree if pid in table)
+    fds = 0
+    for pid in tree:
+        try:
+            fds += len(os.listdir("/proc/%d/fd" % pid))
+        except OSError:
+            pass
+    return rss, fds
+
+
+def _scratch_entries():
+    tmp = tempfile.gettempdir()
+    try:
+        return {name for name in os.listdir(tmp)
+                if name.startswith("umbrella-")}
+    except OSError:
+        return set()
+
+
+def soak_phase(runs):
+    if not os.path.isfile(UMBRELLA_BIN):
+        raise RuntimeError(
+            "%s is missing; build it with `cargo build --bin umbrella`"
+            % UMBRELLA_BIN
+        )
+    before = _scratch_entries()
+    walls = []
+    peak_rss = 0
+    peak_fds = 0
+    for _ in range(runs):
+        start = time.perf_counter()
+        proc = subprocess.Popen(
+            [UMBRELLA_BIN, "--supervised", "--deadline-ms", "5000",
+             "--manifest", "module.toml", "modules/Demo.aum"],
+            cwd=UMBRELLA_DIR,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        while proc.poll() is None:
+            rss, fds = _sample_tree(proc.pid)
+            peak_rss = max(peak_rss, rss)
+            peak_fds = max(peak_fds, fds)
+            time.sleep(0.005)
+        out, err = proc.communicate()
+        walls.append(time.perf_counter() - start)
+        if proc.returncode != 0:
+            raise RuntimeError(
+                "soak run exited %d; stdout:\n%s\nstderr:\n%s"
+                % (proc.returncode, out[-1000:], err[-2000:])
+            )
+    leak = len(_scratch_entries() - before)
+    return [
+        ("soak_run_wall_s", statistics.median(walls)),
+        ("soak_peak_rss_kib", peak_rss),
+        ("soak_peak_fds", peak_fds),
+        ("soak_tmp_leak_dirs", leak),
+    ]
+
+
+def measure(phase, runs):
+    scratch = tempfile.mkdtemp(prefix="umbrella-budget-")
+    try:
+        rows = []
+        if phase in ("build", "all"):
+            rows += build_phase(runs, scratch)
+        if phase in ("latency", "all"):
+            rows += latency_phase(scratch)
+        if phase in ("soak", "all"):
+            rows += soak_phase(runs)
+        return rows
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+
+
+def render(rows):
+    lines = ["# host: %s" % host_label(),
+             "# date: %s" % time.strftime("%Y-%m-%d"),
+             "metric\tvalue\tunit"]
+    for name, value in rows:
+        if name in ("soak_peak_fds", "soak_tmp_leak_dirs"):
+            text = "%d" % int(round(value))
+        elif name == "soak_peak_rss_kib":
+            text = "%d" % int(round(value))
+        else:
+            text = "%.3f" % value
+        lines.append("%s\t%s\t%s" % (name, text, UNIT[name]))
+    return "\n".join(lines) + "\n"
+
+
+def read_baseline(path):
+    host = None
+    rows = {}
+    with open(path, encoding="utf-8") as fh:
+        for line in fh:
+            line = line.strip()
+            if not line or line.startswith("#"):
+                if line.startswith("# host:"):
+                    host = line.split(":", 1)[1].strip()
+                continue
+            parts = line.split("\t")
+            if parts[0] == "metric":
+                continue
+            if len(parts) != 3:
+                raise RuntimeError("bad baseline row: %r" % line)
+            rows[parts[0]] = float(parts[1])
+    if host is None:
+        raise RuntimeError("%s has no `# host:` line" % path)
+    return host, rows
+
+
+def check(baseline_path, runs):
+    try:
+        host, baseline = read_baseline(baseline_path)
+    except OSError as exc:
+        print("umbrella-budget: cannot read %s: %s" % (baseline_path, exc))
+        return 2
+    here = host_label()
+    if host != here:
+        print(
+            "umbrella-budget: baseline host %r is not this host %r; "
+            "not comparable (re-record it here deliberately)"
+            % (host, here)
+        )
+        return 2
+    try:
+        measured = dict(measure("all", runs))
+    except RuntimeError as exc:
+        print("umbrella-budget: %s" % exc)
+        return 2
+
+    failures = 0
+    for name in UNIT:
+        if name not in baseline:
+            print("[fail] %s: baseline has no value" % name)
+            failures += 1
+            continue
+        got = measured.get(name)
+        if got is None:
+            print("[fail] %s: not measured" % name)
+            failures += 1
+            continue
+        want = baseline[name]
+        if name in EXACT_CEILING:
+            ok = got <= want
+            limit = "<= %g" % want
+        else:
+            limit = "<= %g (baseline %g x %g)" % (
+                want * FACTOR[name], want, FACTOR[name])
+            ok = got <= want * FACTOR[name]
+        print("[%s] %-38s %12.3f  %s"
+              % ("pass" if ok else "fail", name, got, limit))
+        if not ok:
+            failures += 1
+    if failures:
+        print("umbrella-budget: %d budget(s) regressed" % failures)
+        return 1
+    print("umbrella-budget: all budgets within their recorded bounds")
+    return 0
+
+
+def main(argv):
+    parser = argparse.ArgumentParser(prog="umbrella-budget")
+    sub = parser.add_subparsers(dest="mode", required=True)
+    m = sub.add_parser("measure")
+    m.add_argument("--phase", choices=("build", "latency", "soak", "all"),
+                   default="all")
+    m.add_argument("--runs", type=int, default=3)
+    m.add_argument("--write")
+    c = sub.add_parser("check")
+    c.add_argument("--baseline", default=DEFAULT_BASELINE)
+    c.add_argument("--runs", type=int, default=3)
+    args = parser.parse_args(argv)
+
+    if args.mode == "check":
+        return check(args.baseline, args.runs)
+    if args.runs < 1:
+        print("umbrella-budget: --runs must be at least 1")
+        return 2
+    try:
+        rows = measure(args.phase, args.runs)
+    except RuntimeError as exc:
+        print("umbrella-budget: %s" % exc)
+        return 2
+    text = render(rows)
+    sys.stdout.write(text)
+    if args.write:
+        with open(args.write, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        print("umbrella-budget: wrote %s" % args.write, file=sys.stderr)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

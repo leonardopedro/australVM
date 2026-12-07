@@ -334,6 +334,35 @@ fn build_wrapper_document(
     Ok((adapters.len(), built.path, built.exports))
 }
 
+/// U30: a provider pin without a cache must live for the whole process (the
+/// JIT may use the mapping to the end) but must not outlive it. `retain()`
+/// alone leaked one directory per run — measured by
+/// `scripts/umbrella-budget`'s soak, three runs / three
+/// `umbrella-provider-pin-*` directories. The guards are held here and dropped
+/// by `atexit`, so the directory exists exactly as long as the process does.
+static PINNED_PROVIDER_SCRATCH: std::sync::Mutex<Vec<umbrella::staging::Staging>> =
+    std::sync::Mutex::new(Vec::new());
+
+fn retain_provider_scratch(stage: umbrella::staging::Staging) {
+    use std::sync::Once;
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| unsafe {
+        libc::atexit(clear_provider_scratch);
+    });
+    match PINNED_PROVIDER_SCRATCH.lock() {
+        Ok(mut dirs) => dirs.push(stage),
+        Err(poisoned) => poisoned.into_inner().push(stage),
+    }
+}
+
+extern "C" fn clear_provider_scratch() {
+    let mut dirs = match PINNED_PROVIDER_SCRATCH.lock() {
+        Ok(mut dirs) => std::mem::take(&mut *dirs),
+        Err(poisoned) => std::mem::take(&mut *poisoned.into_inner()),
+    };
+    dirs.clear();
+}
+
 /// Copy the identified provider into an immutable, content-addressed location
 /// and return the path to map. With a cache root the copy lives under
 /// `<cache>/providers/`, so its path is stable across runs; without one it goes
@@ -346,12 +375,11 @@ fn pin_provider(
     match cache_root {
         Some(root) => elf::stage_pinned(provider, &root.join("providers"), identity),
         None => {
-            let mut stage = umbrella::staging::Staging::create("provider-pin")
+            let stage = umbrella::staging::Staging::create("provider-pin")
                 .map_err(|e| format!("cannot stage the pinned provider: {e}"))?;
             let pinned = elf::stage_pinned(provider, stage.path(), identity)?;
-            // Retain the directory: the mapping must outlive every use for the
-            // whole process, not just this call.
-            stage.retain();
+            // Retain the directory for the whole process; `atexit` removes it.
+            retain_provider_scratch(stage);
             Ok(pinned)
         }
     }

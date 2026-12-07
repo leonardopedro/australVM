@@ -2582,7 +2582,11 @@ rather than inventing one. Still open: the same transcripts on the second
 native platform, which is U27's host, not this one.
 
 ### U30 — Establish resource/performance budgets and final release gate
-**Status:** `pending`. **Depends:** U18/U22/U23/U25/U29.
+**Status:** `in progress` (2026-12-07: `scripts/umbrella-budget` measures build
+cold/warm/no-change, scalar crossing latency against the direct call, and a
+supervised-generation soak with RSS/fd/tmp bounds; a measured baseline is
+committed. Buffer/handle/callback latency, fs/net throughput and the release
+gate remain). **Depends:** U18/U22/U23/U25/U29.
 **Cases:** PKG05, FS08, RUN02/RUN07/RUN08.
 **Files:** **new** bounded benchmark/soak script, release evidence summary.
 
@@ -2596,6 +2600,30 @@ native platform, which is U27's host, not this one.
 
 **Accept:** Measured evidence supports the exact advertised profile and enforces
 regression budgets.
+
+**Landed 2026-12-07 (items 1–2, partial).** `scripts/umbrella-budget` is the
+bounded benchmark: `measure` runs the phases and prints a TSV block (`--write`
+stores it, `make budget`), `check` re-measures against
+[`docs/data/umbrella/budget.tsv`](docs/data/umbrella/budget.tsv) and exits 1 on a
+regression (`make budget-check`). Measured on Linux `aarch64` with
+`umbrella 0.1.0` (Rust 1.99.0), median of 3: `rscrate` cold 0.223 s / warm
+0.049 s / no-change 0.049 s; scalar crossing 15.348 ns/call direct vs
+72.300 ns/call through the generated adapter (56.952 ns/call overhead, 1e6
+calls); supervised `Demo` generation 4.292 s/run wall, 410020 KiB peak RSS
+across the process tree, 77 peak fds, 0 leaked `umbrella-*` scratch
+directories. Time/latency get a 1.5–2x factor, RSS 1.25x, and fds/tmp are exact
+ceilings; a baseline from another host is exit 2. The negative control (a
+baseline claiming a 0.001 s cold build) reports `[fail] … 0.224 <= 0.002` and
+exits 1.
+
+The soak paid for itself immediately: a run with no cache root retained the
+provider-pin staging directory for the process without ever removing it, so
+every run left one `umbrella-provider-pin-*` directory in `/tmp` (three runs,
+three directories). `umbrella/src/main.rs` now keeps those guards in a
+process-lifetime vector and drops them from `atexit`, and the re-measured soak
+reports 0 leaks. Still open: buffer/handle/callback crossing latency, fs/net
+end-to-end throughput, in-process reload/cancellation churn, and wiring the
+budget into CI once a runner baseline is recorded there.
 
 ### U31 — Optional asynchronous host integration
 **Status:** `descoped` (owner decision 2026-12-04 — no general umbrella compiler needed). **Depends:** U16/U20/U23.

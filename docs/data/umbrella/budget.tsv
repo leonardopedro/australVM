@@ -1,0 +1,13 @@
+# host: Linux aarch64
+# date: 2026-12-07
+metric	value	unit
+build_rscrate_cold_s	0.223	s
+build_rscrate_warm_s	0.049	s
+build_rscrate_nochange_s	0.049	s
+scalar_direct_ns_per_call	15.348	ns/call
+scalar_adapter_ns_per_call	72.300	ns/call
+scalar_adapter_overhead_ns_per_call	56.952	ns/call
+soak_run_wall_s	4.292	s
+soak_peak_rss_kib	410020	KiB
+soak_peak_fds	77	fds
+soak_tmp_leak_dirs	0	dirs

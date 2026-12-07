@@ -4133,7 +4133,58 @@ carry `entered`, `false` proves the generation was not entered, `true` means the
 call may have applied an effect and the runtime returns an error rather than a
 retry or a fabricated result.
 
-**Gaps.** The explicit residual `unsafe` inventory in item 1 is not written;
+**Gaps.** The residual `unsafe` inventory is in
+[`TROUBLESHOOTING.md`](TROUBLESHOOTING.md), and since 2026-12-07 that runbook
+carries a captured failure transcript per stage of its decision tree.
 `untrusted-native` remains refused (U26), no second native platform has measured
-these contracts (U27), and neither runbook carries a captured transcript of a
-forced failure per branch — each names the command and the line the code emits.
+these contracts (U27), and this compatibility runbook still has no captured
+transcript for a forced *version-mismatch* per contract — it names the command
+and the line the code emits.
+
+### U30 — bounded resource/performance budgets, measured (2026-12-07)
+
+U30 asks for measured build/crossing/soak numbers with explicit budgets.
+`scripts/umbrella-budget` is the bounded benchmark that produces them; it
+measures only what it can reproduce on one host, and `check` compares a fresh
+run with the committed baseline instead of retyping a remembered number.
+
+Measured here (`Linux aarch64`, `umbrella 0.1.0`, Rust 1.99.0, `--runs 3`,
+medians) and recorded in [`budget.tsv`](../data/umbrella/budget.tsv):
+
+```text
+build, rscrate in an isolated target dir
+  cold        0.223 s
+  warm        0.049 s
+  no change   0.049 s
+scalar crossing, 1,000,000 calls
+  direct      15.348 ns/call
+  adapter     72.300 ns/call
+  overhead    56.952 ns/call
+soak, 3 supervised Demo generations
+  wall        4.292 s/run (median)
+  peak RSS    410020 KiB (process tree)
+  peak fds    77
+  tmp leaks   0
+```
+
+`check` applies a factor to time/latency (2x for sub-second builds, 1.5x for
+latency, 1.25x for RSS) and an exact ceiling to fds and leaked `umbrella-*`
+scratch directories; a different host is exit 2 rather than a silent
+comparison. Measured green on this tree; the negative control is a baseline
+with `build_rscrate_cold_s` set to `0.001`, which reports `[fail] … 0.224 <=
+0.002` and exits 1.
+
+**The soak found a real leak, which is fixed here.** A run with no cache root
+called `Staging::retain()` on the provider pin, so every process left one
+`umbrella-provider-pin-*` directory in `/tmp`: three soak runs, three new
+directories. `main.rs` now holds the retained guards in a process-lifetime
+`Mutex` and removes them from an `atexit` handler, so the pin lives exactly as
+long as the process and not longer. Re-measured after the fix:
+`soak_tmp_leak_dirs=0`.
+
+**Not measured yet.** Buffer/handle/callback crossing latency (only the scalar
+path has a probe), and fs/net end-to-end throughput. The soak covers one
+generation per worker process, not in-process reload/cancellation churn. The
+budgets are a single-host tripwire, not a cross-platform guarantee, and they
+are not yet wired into `make test`/CI because a shared runner's timing would be
+compared with this host's baseline.
