@@ -1,0 +1,238 @@
+#!/usr/bin/env python3
+"""check-trusted-edges — hold `mm0/trusted_edges.json` to what it claims.
+
+`docs/UL5_REFINEMENT.md` §8 splits the UL5 ledger in two: MM0 checks the
+*arithmetic* of a build's rows, and the rows' production is a **trusted edge**.
+That split is only honest if the edge is written down, so this file names each
+one — what is trusted, who produces it, and what the gate does *not* check — and
+this script refuses a file that has drifted away from the tree it describes:
+
+* the schema, the id shape, the required keys;
+* every `producers`/`artifact`/`consumer`/`checker` path exists (an edge naming
+  code that has moved is a claim about nothing);
+* exactly one `pass_emission` edge, and it is the one that produces
+  `mm0/rows` — the edge `PLAN_ULTRAFINITIST_LIQUID_COMPILER.md`'s trust-gap row
+  names;
+* every committed P5 row's `origin` resolves: `proved` (the Why3 leg discharged
+  it) or `trusted:<edge id>` naming an edge of kind `native_bridge` here. A row
+  inherited from an edge nobody declared is exactly the "prove it about the
+  invention" failure §6.5 forbids.
+
+Modes: `check` (default) and `selftest` (each way the file can be wrong must be
+refused). Exit codes: 0 ok, 1 failure.
+"""
+
+from __future__ import annotations
+
+import json
+import pathlib
+import re
+import sys
+
+AVM = pathlib.Path(__file__).resolve().parent.parent
+EDGES = AVM / "mm0" / "trusted_edges.json"
+ROWS = AVM / "mm0" / "rows"
+
+KINDS = {"pass_emission", "native_bridge", "driver", "kernel_abi", "runtime"}
+REQUIRED = ("id", "kind", "statement", "producers", "artifact", "consumer",
+            "checker", "checked", "unchecked")
+ID_SHAPE = re.compile(r"^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+$")
+
+
+class EdgeError(Exception):
+    """A trusted-edge file the gate refuses."""
+
+
+def check_edge(edge: dict) -> None:
+    for key in REQUIRED:
+        if key not in edge:
+            raise EdgeError(f"edge is missing `{key}`: {edge.get('id') or edge}")
+    ident = edge["id"]
+    if not ID_SHAPE.match(ident):
+        raise EdgeError(f"edge id {ident!r} is not `dotted.lower_case`")
+    if edge["kind"] not in KINDS:
+        raise EdgeError(
+            f"{ident}: kind {edge['kind']!r} is not one of {sorted(KINDS)}")
+    for key in ("statement", "checked", "unchecked"):
+        if not isinstance(edge[key], str) or not edge[key].strip():
+            raise EdgeError(f"{ident}: `{key}` is empty; an edge that says "
+                            "nothing is worse than no entry")
+    producers = edge["producers"]
+    if not isinstance(producers, list) or not producers:
+        raise EdgeError(f"{ident}: `producers` is not a non-empty list")
+    for key in ("producers", "artifact"):
+        paths = producers if key == "producers" else [edge[key]]
+        for rel in paths:
+            if not isinstance(rel, str) or not rel.strip():
+                raise EdgeError(f"{ident}: `{key}` carries {rel!r}")
+            if not (AVM / rel).exists():
+                raise EdgeError(
+                    f"{ident}: `{key}` names {rel}, which is not in the tree — an "
+                    "edge that points at moved code trusts nothing")
+    for key in ("consumer", "checker"):
+        rel = edge[key]
+        if not isinstance(rel, str) or not (AVM / rel).exists():
+            raise EdgeError(f"{ident}: `{key}` names {rel!r}, which is not in the tree")
+
+
+def resolve_origin(edges: dict, origin, what: str) -> None:
+    """One P5 row's `origin`: `proved`, or a declared bridge edge."""
+    if origin == "proved":
+        return
+    if not isinstance(origin, str) or not origin.startswith("trusted:"):
+        raise EdgeError(
+            f"{what} has origin {origin!r}; expected `proved` or "
+            "`trusted:<edge id>`")
+    ident = origin.split(":", 1)[1]
+    edge = edges.get(ident)
+    if edge is None:
+        raise EdgeError(
+            f"{what} inherits its enclosure from {ident!r}, which is not in "
+            "trusted_edges.json")
+    if edge["kind"] != "native_bridge":
+        raise EdgeError(
+            f"{what} inherits from {ident}, whose kind is {edge['kind']!r} — only a "
+            "bridge edge can declare an enclosure")
+
+
+def check_origins(edges: dict) -> None:
+    """Every committed P5 row's `origin` has to resolve."""
+    for rows_file in sorted(ROWS.glob("*.json")):
+        rows = json.loads(rows_file.read_text())
+        for enclosure in rows.get("enclosures", []):
+            value = enclosure.get("value")
+            if "origin" not in enclosure:
+                raise EdgeError(f"{rows_file.name}: {value!r} names no origin")
+            resolve_origin(edges, enclosure["origin"],
+                           f"{rows_file.name}: {value!r}")
+
+
+def check(document: dict) -> None:
+    if document.get("schema") != 1:
+        raise EdgeError(f"schema is {document.get('schema')!r}, not 1")
+    edges = document.get("edges")
+    if not isinstance(edges, list) or not edges:
+        raise EdgeError("`edges` is not a non-empty list")
+    seen = {}
+    for edge in edges:
+        check_edge(edge)
+        if edge["id"] in seen:
+            raise EdgeError(f"edge id {edge['id']!r} appears twice")
+        seen[edge["id"]] = edge
+    emission = [e for e in edges if e["kind"] == "pass_emission"]
+    if len(emission) != 1:
+        raise EdgeError(
+            f"{len(emission)} pass_emission edge(s); the UL5 ledger's rows have "
+            "exactly one producer, and the plan's trust-gap row names it")
+    artifact = emission[0]["artifact"].rstrip("/")
+    if artifact != "mm0/rows":
+        raise EdgeError(
+            f"the pass_emission edge's artifact is {artifact!r}, not 'mm0/rows': "
+            "the edge has to name the rows the gate actually checks")
+    check_origins(seen)
+
+
+def mutate(base: dict, mutate):
+    copy = json.loads(json.dumps(base))
+    mutate(copy)
+    return copy
+
+
+def selftest(base: dict) -> int:
+    """Each way the file can be wrong must be refused."""
+    def drop(key):
+        def apply(doc):
+            doc["edges"][0].pop(key)
+        return apply
+
+    def rename_artifact(doc):
+        doc["edges"][0]["artifact"] = "mm0/rows/../nope"
+
+    def no_emission(doc):
+        doc["edges"][0]["kind"] = "runtime"
+
+    def duplicate(doc):
+        doc["edges"].append(json.loads(json.dumps(doc["edges"][0])))
+
+    def bad_id(doc):
+        doc["edges"][0]["id"] = "NotDotted"
+
+    def bad_kind(doc):
+        doc["edges"][0]["kind"] = "handwave"
+
+    def empty_statement(doc):
+        doc["edges"][0]["statement"] = "  "
+
+    def missing_producer(doc):
+        doc["edges"][0]["producers"] = ["lib/gone.ml"]
+
+    def empty_producers(doc):
+        doc["edges"][0]["producers"] = []
+
+    def bad_schema(doc):
+        doc["schema"] = 2
+
+    cases = {
+        "a missing `unchecked`": drop("unchecked"),
+        "a missing `statement`": drop("statement"),
+        "an artifact that is not the rows directory": rename_artifact,
+        "no pass_emission edge": no_emission,
+        "a duplicated edge id": duplicate,
+        "an id that is not dotted lower case": bad_id,
+        "an unknown kind": bad_kind,
+        "an empty statement": empty_statement,
+        "a producer that is not in the tree": missing_producer,
+        "an empty producer list": empty_producers,
+        "an unknown schema": bad_schema,
+    }
+    refused = 0
+    for what, apply in cases.items():
+        try:
+            check(mutate(base, apply))
+            print(f"[FAIL] selftest: the gate accepted {what}")
+        except EdgeError:
+            refused += 1
+    # The P5 cross-check, exercised directly: a row may inherit only from an edge
+    # declared here, and only from one of a kind that can declare an enclosure.
+    edges = {e["id"]: e for e in base["edges"]}
+    bridge = {"id": "probe.bridge", "kind": "native_bridge"}
+    resolve_origin(edges, "proved", "probe")
+    resolve_origin({**edges, "probe.bridge": bridge}, "trusted:probe.bridge", "probe")
+    origin_cases = {
+        "an origin that is not `proved` or `trusted:`": "guessed",
+        "an origin naming an undeclared edge": "trusted:ul5.gone",
+        "an origin naming an edge that cannot declare an enclosure":
+            "trusted:ul5.pass_emission",
+    }
+    for what, origin in origin_cases.items():
+        try:
+            resolve_origin(edges, origin, "probe")
+            print(f"[FAIL] selftest: the gate accepted {what}")
+        except EdgeError:
+            refused += 1
+    expected = len(cases) + len(origin_cases)
+    if refused != expected:
+        print(f"[FAIL] selftest: {refused}/{expected} bad file(s) refused")
+        return 1
+    print(f"[ok] selftest: {refused}/{expected} bad file(s) refused, the real file "
+          "accepted")
+    return 0
+
+
+def main(argv: list[str]) -> int:
+    mode = argv[1] if len(argv) > 1 else "check"
+    try:
+        document = json.loads(EDGES.read_text())
+        check(document)
+    except (EdgeError, json.JSONDecodeError) as why:
+        print(f"[FAIL] {EDGES.relative_to(AVM)}: {why}")
+        return 1
+    if mode == "selftest":
+        return selftest(document)
+    print(f"[ok] {EDGES.relative_to(AVM)}: {len(document['edges'])} trusted edge(s), "
+          "every path present and every P5 origin resolved")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

@@ -475,6 +475,121 @@ let test_the_refinement_rows_report_a_release _ =
   | exception Error.Austral_error e ->
       assert_failure ("the release fixture failed the frontend:\n" ^ error_text e)
 
+(* P4's row is the erasure measurement per pass: the bytes the build emits and
+   the bytes the same build emits with the TRL-U annotations stripped. The
+   fixture is `LiquidErasureTest`'s shape — the same program twice, differing
+   only in annotations — because that is the only way the claim is honest: if an
+   annotation reached codegen, one of the two serializations would be longer.
+   The figures are taken on `CpsGen.serialize_functions`, the artifact the JIT
+   decodes, so the row is about what would run rather than about source text. *)
+let erasure_pragmas =
+  [ "pragma Liquid_Requires(Contract => \"n : Nat\");";
+    "pragma Liquid_Ensures(Contract => \"result : Span[Nat8, 1]\");" ]
+
+let erasure_functions =
+  [ "function nudge(n: Int64): Int64 is\n" ^
+    "        var r: Int64 := n;\n" ^
+    "        return r;\n" ^
+    "     end;" ]
+
+let erasure_cps ~annotations =
+  let functions = if annotations then erasure_pragmas @ erasure_functions else erasure_functions in
+  let (_, mono) = source_module ~name:"Erasure" functions in
+  let funcs, _ = Compiler_cps.compile_module_cps mono in
+  (mono, funcs)
+
+let test_the_refinement_rows_report_an_erasure _ =
+  let (mono, annotated) = erasure_cps ~annotations:true in
+  let _, stripped = erasure_cps ~annotations:false in
+  let erasures =
+    RefinementRows.erasure_rows ~module_name:"Erasure" ~pass:"cps"
+      ~annotated ~stripped
+  in
+  let rows =
+    RefinementRows.merge ~erasures
+      (HardwareBoundsGate.refinement_rows_json mono) []
+  in
+  let json = Yojson.Basic.to_string rows in
+  write_rows json "Erasure";
+  assert_bool json (contains json "\"clause\":\"P4\"");
+  assert_bool json (contains json "\"pass\":\"cps\"");
+  (* The claim `p4_an_erased_row_emits_same_bytes` states: the two builds emit
+     one figure. A mismatch means an annotation became a target value. *)
+  let bytes = String.length (CpsGen.serialize_functions ~module_name:"Erasure" annotated) in
+  let ghost = String.length (CpsGen.serialize_functions ~module_name:"Erasure" stripped) in
+  assert_bool
+    (Printf.sprintf
+       "erasure broken at the cps pass: %d annotated bytes vs %d stripped"
+       bytes ghost)
+    (bytes = ghost);
+  assert_bool json
+    (contains json
+       (Printf.sprintf
+          "{\"clause\":\"P4\",\"value\":\"Erasure annotations\",\
+           \"pass\":\"cps\",\"bytes\":%d,\"ghost_bytes\":%d}"
+          bytes ghost))
+
+(* P5's row is the enclosure the *trusted edge* declared, not one the producer
+   invents: the Liquid leg states `min(T) ≤ e ≤ max(T)` as a `.mlw` goal
+   (`LiquidConstraints` §6), so the row is that declaration read back as data.
+   `Int64`'s bounds are the decimal strings they have to be — the lower bound is
+   `-2^63`, which is not an OCaml `int` — and pinning them is the point of the
+   test: a row that rounded them would be a bound nobody declared. *)
+let enclosure_source =
+  [ "pragma Liquid_Requires(Contract => \"n : Nat\");";
+    "function bump(n: Int64): Int64 is\n" ^
+    "        return n + 1;\n" ^
+    "     end;" ]
+
+(* `source_module` stops at the mono module; P5's figures are the Liquid leg's,
+   so this variant keeps the prepared record (and with it the typed module the
+   leg reads). *)
+let prepared_module ~name functions =
+  let aum =
+    Printf.sprintf "module body %s is\n" name
+    ^ String.concat "" (List.map (fun body -> "    " ^ body ^ "\n") functions)
+    ^ "end module body.\n"
+  in
+  let env = Compiler.cenv Compiler.empty_compiler in
+  Compiler.prepare_module env
+    (Compiler.BodyModuleSource { body_filename = name ^ ".aum"; body_code = aum })
+
+let test_the_refinement_rows_report_an_enclosure _ =
+  match prepared_module ~name:"Enclosure" enclosure_source with
+  | exception Error.Austral_error e ->
+      assert_failure ("the enclosure fixture failed the frontend:\n" ^ error_text e)
+  | (_, prepared) ->
+      let ranges =
+        LiquidConstraints.declared_ranges prepared.Compiler.prepared_typed
+      in
+      let triples =
+        List.map
+          (fun (r: LiquidConstraints.declared_range) ->
+            (Printf.sprintf "Enclosure %s %s" r.LiquidConstraints.dr_caller
+               r.LiquidConstraints.dr_term,
+             r.LiquidConstraints.dr_lo, r.LiquidConstraints.dr_hi))
+          ranges
+      in
+      let enclosures =
+        RefinementRows.enclosure_rows ~origin:"proved" triples
+      in
+      let rows =
+        RefinementRows.merge ~enclosures
+          (HardwareBoundsGate.refinement_rows_json prepared.Compiler.prepared_mono)
+          []
+      in
+      let json = Yojson.Basic.to_string rows in
+      write_rows json "Enclosure";
+      assert_bool json (contains json "\"clause\":\"P5\"");
+      (* `bump`'s `n + 1` has `Int64` as its result type, so the leg declares the
+         type's own bounds — written exactly, as decimals, because `-2^63` is not
+         an OCaml `int`. *)
+      assert_bool json
+        (contains json
+           "\"value\":\"Enclosure bump (n + 1)\",\
+            \"lo\":\"-9223372036854775808\",\"hi\":\"9223372036854775807\",\
+            \"origin\":\"proved\"")
+
 let suite =
   "CpsLoopLowering" >::: [
       "a bound of 0 executes once (inclusive)" >:: test_zero_bound_loop_is_inclusive;
@@ -498,6 +613,10 @@ let suite =
       >:: test_the_refinement_rows_report_a_loop;
       "the refinement rows report a release's target edge"
       >:: test_the_refinement_rows_report_a_release;
+      "the refinement rows report an erasure at the cps pass"
+      >:: test_the_refinement_rows_report_an_erasure;
+      "the refinement rows report the declared enclosure"
+      >:: test_the_refinement_rows_report_an_enclosure;
     ]
 
 let () = run_test_tt_main suite

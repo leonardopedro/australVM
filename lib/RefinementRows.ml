@@ -1,4 +1,5 @@
-(* RefinementRows.ml — UL5's row producers (P1 and P2 now; P4/P5 as they land).
+(* RefinementRows.ml — UL5's row producers (P1, P2 and P4 here; P5's bounds come
+   from the Liquid leg, so its rows are shaped here and read there).
 
    `docs/UL5_REFINEMENT.md` §8 fixes the shape: MM0 has no induction, so the
    relation's universal statements cannot be the theorems; a build reports
@@ -205,20 +206,86 @@ let release_rows ?module_name (funcs: CpsGen.function_def list)
         values)
     funcs
 
+(* ── P4: the erasure measurement, per pass ────────────────────────────────
+
+   P4's row is `(bytes, ghost_bytes)`: the bytes the build emits, and the bytes
+   the same build emits with the TRL-U annotations stripped. The statement is
+   `bytes(compile s) = bytes(compile ⌊s⌋)` (§6.4), so the figures are two
+   *serializations*, not two readings of the types: `CpsGen.serialize_functions`
+   is the artifact the JIT decodes, so a row reporting its length is reporting
+   what would run. `LiquidErasureTest` measures the same claim on whole builds;
+   this is the same measurement taken per pass, which is what lets the ledger's
+   `p4_two_erased_passes_compose` telescope across a pass sequence instead of
+   forcing a whole-program re-measurement.
+
+   `pass` names the stage the two figures are taken at. Only a stage with a
+   serialized artifact can have a row — the CPS is the layer where a type-level
+   annotation would have to become a runtime value to survive — so a caller
+   with no stripped build reports no row rather than an invented figure. *)
+
+let cps_bytes ~module_name (funcs: CpsGen.function_def list) : int =
+  String.length (CpsGen.serialize_functions ~module_name funcs)
+
+let erasure_rows ~(module_name: string) ~(pass: string)
+    ~(annotated: CpsGen.function_def list) ~(stripped: CpsGen.function_def list)
+  : Yojson.Basic.t list =
+  [ `Assoc
+      [ ("clause", `String "P4");
+        ("value", `String (module_name ^ " annotations"));
+        ("pass", `String pass);
+        ("bytes", `Int (cps_bytes ~module_name annotated));
+        ("ghost_bytes", `Int (cps_bytes ~module_name stripped)) ] ]
+
+(* ── P5: the declared enclosure ───────────────────────────────────────────
+
+   P5's row is `(lo, hi)`: the bounds the trusted edge declared for a value
+   (§6.5). They are not computed here and must not be: the Liquid leg already
+   states them as integer goals (`min(T) ≤ e ≤ max(T)`, `LiquidConstraints` $§6$),
+   so the rows are those declarations read as data. `lo`/`hi` arrive as `Z.t`
+   because a 64-bit type's bounds do not fit an OCaml `int`, and a bound that
+   was rounded to fit would be a bound nobody declared. `origin` names where the
+   declaration came from — `proved` for a range goal the Why3 leg discharges as
+   an integer, `trusted:<edge>` for an enclosure inherited from a bridge edge
+   such as `au_f64_add` — so the condition §6.5 puts on the row is written down
+   in the row instead of assumed. *)
+
+(* A bound as a decimal string: `Int64`'s lower bound is `-2^63`, which is not
+   an OCaml `int`, and a bound rounded to fit would be a bound nobody declared.
+   `Yojson.Basic` has no `Intlit`, so the row writes the exact decimal and
+   `scripts/refinement-ledger-rows` parses it (Python's integers are
+   unbounded); `mm0/rows/README.md` says so. *)
+let z_json (z: Z.t) : Yojson.Basic.t = `String (Z.to_string z)
+
+let enclosure_rows ~(origin: string)
+    (ranges: (string * Z.t * Z.t) list) : Yojson.Basic.t list =
+  List.map
+    (fun (label, lo, hi) ->
+      `Assoc
+        [ ("clause", `String "P5");
+          ("value", `String label);
+          ("lo", z_json lo);
+          ("hi", z_json hi);
+          ("origin", `String origin) ])
+    ranges
+
 (* One rows document: the placement plan's rows plus these. The merge is over
    JSON rather than over the plan, so this module needs no dependency on
    `HardwareBoundsGate` (which lives above this library) and the caller decides
-   which plan the rows describe. `releases` is optional so a caller that reports
-   only loops (the `LoopRows` instance) cannot silently claim a P2 row. *)
-let merge ?releases (plan_rows: Yojson.Basic.t) (loops: Yojson.Basic.t list)
-  : Yojson.Basic.t =
+   which plan the rows describe. Each producer's list is optional so a caller
+   that reports only loops (the `LoopRows` instance) cannot silently claim a P2
+   or P4 row by carrying an empty one. *)
+let merge ?releases ?erasures ?enclosures (plan_rows: Yojson.Basic.t)
+    (loops: Yojson.Basic.t list) : Yojson.Basic.t =
+  let put key value fields =
+    match value with
+    | Some rows -> (key, `List rows) :: List.remove_assoc key fields
+    | None -> List.remove_assoc key fields
+  in
   match plan_rows with
   | `Assoc fields ->
       let fields = ("loops", `List loops) :: List.remove_assoc "loops" fields in
-      let fields =
-        match releases with
-        | Some rows -> ("releases", `List rows) :: List.remove_assoc "releases" fields
-        | None -> List.remove_assoc "releases" fields
-      in
+      let fields = put "releases" releases fields in
+      let fields = put "erasures" erasures fields in
+      let fields = put "enclosures" enclosures fields in
       `Assoc fields
   | other -> other

@@ -772,9 +772,22 @@ let combine_assumes (req : string option) (facts : LiquidTypes.formula list) :
     `free ⊆ params` check is the same one §5.6 applies: a goal that names a
     local would be unbound in the `.mlw`, and skipping is the direction that
     shows up as a missing obligation rather than a wrong one. *)
-let range_goal ~(caller : string) ~(caller_params : string list)
-    ~(caller_req : string option) ~(facts : LiquidTypes.formula list)
-    ~(index : int) ~(call : call_site) : goal option =
+(* A §6 goal's figures **as data**, for UL5's P5 rows (`docs/UL5_REFINEMENT.md`
+   §8.2): the operation, the term the goal is stated over, and the result
+   type's declared bounds. The bound pair is `LiquidInfer.int_bounds_of_ty`'s —
+   the same figures the `.mlw`'s goal states — so a row cannot carry a bound
+   this leg did not declare. One function produces both shapes, which is what
+   keeps the row and the goal from drifting apart. *)
+type declared_range = {
+  dr_caller : string;
+  dr_op : string;
+  dr_term : string;
+  dr_lo : Z.t;
+  dr_hi : Z.t;
+}
+
+let range_decl ~(caller : string) ~(caller_params : string list)
+    ~(call : call_site) : declared_range option =
   match call.cs_rt with
   | None -> None
   | Some rt -> (
@@ -788,9 +801,34 @@ let range_goal ~(caller : string) ~(caller_params : string list)
         | Some (t, vars) ->
            if List.exists (fun v -> not (List.mem v caller_params)) vars then None
            else
-             let op =
-               Identifier.ident_string (Identifier.original_name call.cs_name)
-             in
+             Some
+               {
+                 dr_caller = caller;
+                 dr_op =
+                   Identifier.ident_string (Identifier.original_name call.cs_name);
+                 dr_term = LiquidTypes.why3_of_term t;
+                 dr_lo = lo;
+                 dr_hi = hi;
+               }))
+
+let range_goal ~(caller : string) ~(caller_params : string list)
+    ~(caller_req : string option) ~(facts : LiquidTypes.formula list)
+    ~(index : int) ~(call : call_site) : goal option =
+  (* The figures come from `range_decl`, the same function the P5 rows read, so
+     the goal and the row cannot state different bounds for one operation. *)
+  match range_decl ~caller ~caller_params ~call with
+  | None -> None
+  | Some d -> (
+     match call.cs_rt with
+     | None -> None
+     | Some _ -> (
+        let lo = d.dr_lo and hi = d.dr_hi in
+        match
+          LiquidInfer.arithmetic_term ~temps:call.cs_env call.cs_name call.cs_args
+        with
+        | None -> None
+        | Some (t, _vars) ->
+             let op = d.dr_op in
              let body =
                LiquidTypes.FAnd
                  ( LiquidTypes.FRel
@@ -817,6 +855,33 @@ let range_goal ~(caller : string) ~(caller_params : string list)
                  gbody = emit_formula (LiquidTypes.why3_of_formula body);
                  gsyms = LiquidTypes.symbols_of_formula body;
                }))
+
+(** UL5's P5 producer: every range declaration a module makes, read as data.
+
+    `docs/UL5_REFINEMENT.md` §8.2 says P5's rows are "the Why3 leg's integer
+    goals, plus the trusted-edge declaration per row" — so the producer is this
+    leg, not a second reading of the types. The rows are the same figures the
+    `.mlw`'s `§6` goals state (both come from {!range_decl}), which is what makes
+    a row a report of a declaration rather than a new claim.
+
+    Only contracted functions are walked, for the same reason {!generate} only
+    generates for them: an uncontracted body is outside the total fragment and
+    has no refinement-level obligation to state. *)
+let declared_ranges (m : typed_module) : declared_range list =
+  let (TypedModule (_, decls)) = m in
+  List.concat_map
+    (fun d ->
+      match d with
+      | TFunction (_, _, fname, _, params, _, body, _, pragmas)
+        when List.exists is_contract pragmas ->
+         let caller = Identifier.ident_string fname in
+         let caller_params = param_names params in
+         let calls, _ = calls_in_stmt [] [] body in
+         List.filter_map
+           (fun cs -> range_decl ~caller ~caller_params ~call:cs)
+           (List.rev calls)
+      | _ -> [])
+    decls
 
 (* ── §5.9: the fold's init and step premises ────────────────────────────── *)
 

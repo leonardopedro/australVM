@@ -1,0 +1,1 @@
+{"enclosures":[{"clause":"P5","value":"Enclosure bump (n + 1)","lo":"-9223372036854775808","hi":"9223372036854775807","origin":"proved"}],"loops":[],"module":"Enclosure","lane":"emit","spans":[],"arena":{"clause":"P6","pass":"emit","bytes":576,"cap":null}}

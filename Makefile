@@ -294,6 +294,11 @@ live-erased:
 	@python3 scripts/live-erased-check
 	@scripts/check-live-erased-lean
 
+# Every case a control runs is one whole `verify-invariants` run, so a gate that
+# stops making progress used to stop the sweep. `scripts/w3-drift-controls`
+# bounds each one (`W3_DRIFT_CASE_TIMEOUT`, 900 s; measured 2026-12-07 at 222 s
+# for a run alone, and 222/224 s for two at once, so the bound only fires on a
+# run that is not progressing) and reports it as that case's failure.
 .PHONY: test
 test:
 	@flock --timeout 3600 $(TREE_LOCK) $(MAKE) --no-print-directory test-locked

@@ -10,7 +10,15 @@ statements cannot be theorems and the compiler reports figures instead.
 
 `HardwareBoundsGate.refinement_rows_json` reads the P3/P6 rows back out of the
 placement plan the compiler already built (`plan_json`), so the certificate
-cannot disagree with the plan about a tile. `RefinementRows.release_rows` reports
+cannot disagree with the plan about a tile. `RefinementRows.erasure_rows` reports P4's row from a **pair of builds**: the
+serialized CPS a build emits and the serialized CPS the same build emits with
+the TRL-U annotations stripped (`CpsGen.serialize_functions`, the artifact the
+JIT decodes), so the row is the erasure measurement per pass rather than a
+second reading of the types. P5's rows come from the **Liquid (Why3) leg**:
+`LiquidConstraints.declared_ranges` reads the `§6` range goals back as data —
+the bound pair is the same `LiquidInfer.int_bounds_of_ty` figure the `.mlw`
+states — and `RefinementRows.enclosure_rows` shapes them.
+`RefinementRows.release_rows` reports
 P2's rows from the **CPS lowering**: a release is a statement there
 (`Discard (App ("<symbol>__free", [Var value]))`, the two sites
 `Compiler_cps` emits), so the target edge count is a walk of the CPS rather than
@@ -58,6 +66,15 @@ state P6 rather than inventing a bound.
   "releases": [
     {"clause": "P2", "value": "Release.readMaybe __match_scrutinee",
      "release": "rs_maybe__adapter__free", "edges": 1, "settled": true}
+  ],
+  "erasures": [
+    {"clause": "P4", "value": "Erasure annotations", "pass": "cps",
+     "bytes": 76, "ghost_bytes": 76}
+  ],
+  "enclosures": [
+    {"clause": "P5", "value": "Enclosure bump (n + 1)",
+     "lo": "-9223372036854775808", "hi": "9223372036854775807",
+     "origin": "proved"}
   ]
 }
 ```
@@ -81,32 +98,61 @@ state P6 rather than inventing a bound.
   two rather than pairing one consumption with a double release. The source
   half (`uses`) is `linearity_certificate.mm0`'s timeline, not this file. A
   value with no release produces **no row**.
+* `erasures` — one row per (module, pass) where a stripped build exists. `pass`
+  names the stage the two figures are taken at (`cps` is the layer where a
+  type-level annotation would have to become a runtime value to survive), and
+  `bytes`/`ghost_bytes` are the serialized lengths. The script refuses the row
+  when the two differ: that difference *is* an annotation reaching codegen.
+* `enclosures` — one row per `§6` range declaration the Liquid leg makes for a
+  contracted function's machine-int operation. `lo`/`hi` are the result type's
+  declared bounds, written as **decimal strings** because `Int64`'s lower bound
+  is `-2^63`, which is not an OCaml `int` (the script parses them exactly).
+  `origin` names where the declaration came from — `proved` for a range goal the
+  Why3 leg discharges as an integer, `trusted:<edge>` for an enclosure inherited
+  from a bridge edge such as `au_f64_add` — so §6.5's condition is written down
+  in the row instead of assumed. An operation with no declared range goal
+  produces **no row**.
+
+## The edge these rows come from
+
+The figures are the build's, so producing them is a **trusted edge**
+(`docs/UL5_REFINEMENT.md` §8) and is written down rather than assumed: see
+[`../trusted_edges.json`](../trusted_edges.json), whose `pass_emission` entry
+names the three producers above, this directory as its artifact, and the two
+halves — what `mm0/refinement_ledger.mm0` checks, and what it cannot (row
+completeness). `scripts/check-trusted-edges` gates that file and resolves every
+committed P5 row's `origin` against it; `verify-invariants` runs both.
 
 ## What is checked, and where
 
 The comparisons are decided by `scripts/refinement-ledger-rows` before it emits
 anything: `off + size <= extent`, `off % size == 0`, `off == index * size`,
 `bytes <= cap` when a cap exists, for a loop `iterations >= 0`,
-`measure == iterations + 1`, `measure <= step_max`, and for a release
-`edges == 1` with `settled: true`. That is the trusted edge §8 names — a row whose
+`measure == iterations + 1`, `measure <= step_max`, for a release
+`edges == 1` with `settled: true`, for an erasure `bytes == ghost_bytes` with an
+artifact on both sides, and for an enclosure `lo <= hi` with an `origin` named.
+That is the trusted edge §8 names — a row whose
 figures do not hold is refused loudly, never certified. The MM0 instance then
 re-derives each span's containment through `mm0/refinement_ledger.mm0`'s
 `le_sum_bound`, so `mm0-c` checks that the stated instance follows from the
 ledger's axioms by the ledger's rules.
 
-What this does **not** give: rows for P4 and P5 have no producer yet, and no
-comparison is decided by MM0 itself (`Idx` is uninterpreted — that is the ground
-edge above). P1's rows cover the literal-endpoint case only: a loop toward a
-runtime bound is `Totality` rule 1's shape, and its count is not a number. P2's
-row is the target half only: which source consumption the edge belongs to is the
-certificate's timeline, not this report.
+What this does **not** give: no comparison is decided by MM0 itself (`Idx` is
+uninterpreted — that is the ground edge above). P1's rows cover the
+literal-endpoint case only: a loop toward a runtime bound is `Totality` rule 1's
+shape, and its count is not a number. P2's row is the target half only: which
+source consumption the edge belongs to is the certificate's timeline, not this
+report. P4's row is taken at the pass a serialization exists for, so it does not
+claim byte-indifference for the AST-only stages. P5's row records the *declared*
+range and its arithmetic consequence; the enclosure itself is inherited from the
+`origin`, not proved here.
 
 ## Refreshing
 
 ```sh
 AUSTRAL_REFINEMENT_ROWS_DIR=$PWD/mm0/rows \
   ./_build/default/test/CpsLoopLoweringTest.exe      # the tests write the rows
-for rows in Tiles LoopRows Release; do
+for rows in Tiles LoopRows Release Erasure Enclosure; do
   scripts/refinement-ledger-rows generate --rows=mm0/rows/$rows.json
   scripts/refinement-ledger-rows verify   --rows=mm0/rows/$rows.json
 done
