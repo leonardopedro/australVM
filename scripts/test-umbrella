@@ -340,12 +340,14 @@ SUITES = {
         False,
     ),
     # U06's bounded child runner: deadline, process group, reaped children.
-    # 8 since U06b added the capture-limit flood case and the orphan-held-pipe
-    # case; both are the hardening that item exists for.
+    # 9 since `child_helper` joined as a `#[test]` entry point the other cases
+    # re-exec (it runs one selected test and exits); the eight checks below it
+    # are U06b's capture-limit and orphan-held-pipe hardening plus the original
+    # six.
     "SUITE_PROCESS": (
         os.path.join(ROOT, "umbrella", "Cargo.toml"),
         ["--lib", "process::tests"],
-        8,
+        9,
         False,
     ),
     # U11's exported C surface for generated wrappers/non-Rust callers.
@@ -1286,6 +1288,11 @@ CASES = [
         "required": True,
         "fixture": False,
         "what": "the rust_kv workflow performs its checks and writes the marker; a printed PASS, the old transcript and an `echo PASS` mutant are rejected",
+        # The demo builds the umbrella binary and compiles the fixture through
+        # the front-end, so a cold `target/` legitimately exceeds the 120 s
+        # default (measured 122 s on CI). The case is not a suite; this cap only
+        # bounds the two builds plus the demo's own checks.
+        "timeout": 900.0,
         "fn": case_har02,
     },
     {

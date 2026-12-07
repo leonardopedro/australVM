@@ -1775,7 +1775,12 @@ fn a_module_running_across_a_reload_sees_the_next_generation() {
         // The front-end's own JIT attempt runs before the wrappers exist; the
         // test compiles the CPS itself with them loaded.
         .env("CPS_JIT_ADVISORY", "1");
-    if bridge_dir.join("libavm_adapter_rt.so").exists() {
+    // Always prepend the release bridge directory: cargo puts this workspace's
+    // own build on `LD_LIBRARY_PATH`, and that cdylib is built from the bridge
+    // with umbrella's feature set, which does not include `hardware-gate`. The
+    // front-end links the default-feature bridge, so inheriting it fails at load
+    // with `undefined symbol: hardware_bounds_gate`.
+    {
         let existing = std::env::var_os("LD_LIBRARY_PATH").unwrap_or_default();
         let joined = if existing.is_empty() {
             bridge_dir.display().to_string()

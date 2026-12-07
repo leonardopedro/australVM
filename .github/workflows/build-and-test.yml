@@ -196,6 +196,10 @@ jobs:
             export LD_LIBRARY_PATH=$PWD/safestos/cranelift/target/release
             cargo fetch --locked --manifest-path umbrella/Cargo.toml
             cargo fetch --locked --manifest-path safestos/adapter-rt/Cargo.toml
+            # SUITE_CAPSTD runs `cargo test --locked --offline --release` with
+            # `--features test-stubs,capstd`; cap-primitives pulls
+            # ambient-authority, so the bridge lock must be populated first.
+            cargo fetch --locked --manifest-path safestos/cranelift/Cargo.toml
             python3 scripts/test-umbrella --lane cli --lane build --lane capability --strict
           ' 2>&1)
           status=$?

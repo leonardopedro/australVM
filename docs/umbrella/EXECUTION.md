@@ -318,7 +318,7 @@ lane as required cases, so neither can silently shrink:
 | `SUITE_SCALAR_ABI` | `cargo test --test scalar_abi --release` (U11 scalar encoding across the C ABI) | 6 |
 | `SUITE_UMBRELLA_INTERFACE` | `cargo test --test interface` (U10 descriptor + generated wrapper typecheck) | 7 |
 | `SUITE_CAPSTD` | `cargo test --features test-stubs,capstd --test capstd_tests --release` (B10/D09 instance capabilities) | 6 |
-| `SUITE_PROCESS` | `cargo test --lib process::tests` (U06 bounded child runner; 8 since U06b added the capture-limit and orphan-pipe cases) | 8 |
+| `SUITE_PROCESS` | `cargo test --lib process::tests` (U06 bounded child runner; 9: U06b's capture-limit and orphan-pipe cases plus the `child_helper` entry point the cases re-exec) | 9 |
 
 `SUITES` entries now carry a fourth field saying whether the run uses
 `--release`. The bridge suites keep `--release` (they reuse existing release
