@@ -45,7 +45,7 @@
 //! same device cannot be handed a second batch as if nothing happened.
 
 use std::io::{Read, Write};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -592,10 +592,15 @@ pub fn serve<In: Read, Out: Write>(
 
 /// The host's handle on one worker process. One batch per frame, one result per
 /// frame, no shared address space.
+///
+/// A handle either owns its worker (the default: the child is killed by
+/// `teardown`) or is attached to one another host started (`connect`, the warm
+/// path: ending the session closes the connection and leaves the worker — and
+/// its device — running).
 pub struct Replayer {
-    child: Child,
-    stdin: Option<ChildStdin>,
-    stdout: Option<ChildStdout>,
+    child: Option<Child>,
+    stdin: Option<Box<dyn Write + Send>>,
+    stdout: Option<Box<dyn Read + Send>>,
     lost: bool,
     frames: u64,
 }
@@ -612,15 +617,46 @@ impl Replayer {
         let mut child = command
             .spawn()
             .map_err(|e| format!("the GPU replayer could not be started: {e}"))?;
-        let stdin = child.stdin.take();
-        let stdout = child.stdout.take();
+        let stdin = child.stdin.take().map(|s| Box::new(s) as Box<dyn Write + Send>);
+        let stdout = child.stdout.take().map(|s| Box::new(s) as Box<dyn Read + Send>);
         Ok(Replayer {
-            child,
+            child: Some(child),
             stdin,
             stdout,
             lost: false,
             frames: 0,
         })
+    }
+
+    /// Attach to a worker that is already serving on `path` (the
+    /// `gpu_replayer --serve` socket). No process is started and none is killed
+    /// when this handle goes away: the worker keeps its adapter, device and
+    /// pipeline, so the next session pays no startup.
+    #[cfg(unix)]
+    pub fn connect(path: &std::path::Path) -> Result<Replayer, String> {
+        let stream = std::os::unix::net::UnixStream::connect(path)
+            .map_err(|e| format!("no worker is serving on {}: {e}", path.display()))?;
+        let reader = stream
+            .try_clone()
+            .map_err(|e| format!("the worker socket cannot be read: {e}"))?;
+        Ok(Replayer {
+            child: None,
+            stdin: Some(Box::new(stream)),
+            stdout: Some(Box::new(reader)),
+            lost: false,
+            frames: 0,
+        })
+    }
+
+    /// Attach is unavailable without unix sockets; the warm path is a Linux
+    /// measurement here, and a host that cannot attach says so instead of
+    /// silently spawning a cold worker.
+    #[cfg(not(unix))]
+    pub fn connect(path: &std::path::Path) -> Result<Replayer, String> {
+        Err(format!(
+            "the warm-worker socket {} needs unix sockets",
+            path.display()
+        ))
     }
 
     /// Submit one batch body and read its result.
@@ -670,7 +706,9 @@ impl Replayer {
             Ok(pair) => pair,
             Err(_) => {
                 self.lost = true;
-                let _ = self.child.kill();
+                if let Some(child) = self.child.as_mut() {
+                    let _ = child.kill();
+                }
                 return Err(DEVICE_LOST);
             }
         };
@@ -699,8 +737,10 @@ impl Replayer {
     /// (a driver abort, a kill). Read-only on a live worker.
     pub fn is_lost(&mut self) -> bool {
         if !self.lost {
-            if let Ok(Some(_)) = self.child.try_wait() {
-                self.lost = true;
+            if let Some(child) = self.child.as_mut() {
+                if let Ok(Some(_)) = child.try_wait() {
+                    self.lost = true;
+                }
             }
         }
         self.lost
@@ -711,16 +751,26 @@ impl Replayer {
         self.frames
     }
 
-    pub fn id(&self) -> u32 {
-        self.child.id()
+    /// The worker's pid, when this handle started it. `None` says the worker is
+    /// another host's (`connect`), which is what a warm session holds.
+    pub fn id(&self) -> Option<u32> {
+        self.child.as_ref().map(|child| child.id())
+    }
+
+    /// Whether this handle owns the worker process it talks to.
+    pub fn owns_worker(&self) -> bool {
+        self.child.is_some()
     }
 
     /// Retire the worker: end its process, wait for it, and keep the device lost
     /// for this handle. Returns 0 the way `coordinator::teardown` does.
     pub fn teardown(&mut self) -> i64 {
         self.stdin = None;
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        self.stdout = None;
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
         self.lost = true;
         0
     }

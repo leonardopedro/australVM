@@ -39,7 +39,9 @@ import argparse
 import json
 import math
 import os
+import queue
 import select
+import threading
 import statistics
 import subprocess
 import sys
@@ -157,6 +159,9 @@ def worker_footprint(exe: Path, bundle: Path, device: bool, seconds: float = 2.0
 FRAME_BODY_BYTES = 64 * 1024
 FRAME_BUDGET = {"max_workgroups": 256, "max_samples": 16_384, "max_bytes": 256 * 1024}
 RAISED_SAMPLES = 16_384
+# Frames recorded for the present-loop probe: enough that the replay lasts a
+# few seconds, so the compositor delivers many refresh intervals to measure.
+PRESENT_FRAMES = 240
 
 
 def raised_size(arity: int) -> int:
@@ -228,34 +233,56 @@ def measure_replay(checker: Path, bundle: Path, trace: Path,
     return phases
 
 
-def probe_phase(checker: Path, bundle: Path, trace: Path, frames: int, env: dict) -> dict:
-    """L12 C.3 (2)-(4): present-loop cadence, a device reset, and concurrency.
+def present_probe(checker: Path, bundle: Path, trace: Path, env: dict) -> dict:
+    """L12 C.3 (2): the replay's frame latency against a real compositor.
 
-    (2) UI liveness: the trace is replayed with the frames on a helper thread
-    while the host runs a 16.67 ms present cadence, so any stall a synchronous
-    submit would impose shows up as a tick gap. (3) Device reset: the worker is
-    told to destroy its device after half the frames; the next frame must be
-    `DEVICE_LOST`, the host must survive it, and a later submission must still
-    be refused with the same status. (4) Preemption: two workers replay the same
-    trace at the same time; a wall clock near their sum means the two dispatches
-    never overlapped, so there is no long/short pair in flight to order.
+    `avm-gpu replay --present` submits the trace on a helper thread while the
+    main thread presents through a window on this session's compositor with
+    `PresentMode::Fifo`. Each gap between two presented frames is therefore an
+    interval the display server delivered (it contains the vsync wait), not a
+    `sleep` the harness chose; a submission that blocked the presenting thread
+    would show up as a gap past the refresh interval.
+
+    A session with no compositor (no `WAYLAND_DISPLAY`, a headless host) is a
+    gap line, never a cadence number.
     """
-    ui: dict = {}
     command = [str(checker), "replay", str(bundle), "--trace", str(trace),
-               "--device", "--ui-tick-ms", "16.67"]
+               "--device", "--present"]
     proc, _ = run_timed(command, env)
     if proc.returncode != 0:
-        ui = {"error": (proc.stdout + proc.stderr).strip()[:300]}
-    else:
-        payload = json.loads(proc.stdout)
-        ui = {
-            "frames": payload["frames"],
-            "ticks": payload["ui_ticks"],
-            "p50": payload["ui_gap_p50_ms"],
-            "p99": payload["ui_gap_p99_ms"],
-            "max": payload["ui_gap_max_ms"],
-            "misses": payload["ui_deadline_misses"],
-        }
+        return {"error": (proc.stdout + proc.stderr).strip()[:300]}
+    payload = json.loads(proc.stdout)
+    present = payload.get("ui_present")
+    if present is None:
+        return {"error": "the replay reported no present loop"}
+    if not present["samples"]:
+        return {"error": "the replay finished before the compositor delivered a frame"}
+    return {
+        "frames": present["frames"],
+        "replay_frames": payload["frames"],
+        "samples": present["samples"],
+        "p50": present["gap_p50_ms"],
+        "p99": present["gap_p99_ms"],
+        "max": present["gap_max_ms"],
+        "misses": present["deadline_misses"],
+        "refresh_mhz": present["refresh_mhz"],
+        "nominal_ms": present["nominal_ms"],
+        "adapter": present["adapter"],
+        "backend": present["backend"],
+        "present_mode": present["present_mode"],
+    }
+
+
+def probe_phase(checker: Path, bundle: Path, trace: Path, frames: int, env: dict) -> dict:
+    """L12 C.3 (3)-(4): a device reset and concurrency.
+
+    (3) Device reset: the worker is told to destroy its device after half the
+    frames; the next frame must be `DEVICE_LOST`, the host must survive it, and
+    a later submission must still be refused with the same status.
+    (4) Preemption: two workers replay the same trace at the same time; a wall
+    clock near their sum means the two dispatches never overlapped, so there is
+    no long/short pair in flight to order.
+    """
 
     reset: dict = {}
     command = [str(checker), "replay", str(bundle), "--trace", str(trace),
@@ -294,11 +321,97 @@ def probe_phase(checker: Path, bundle: Path, trace: Path, frames: int, env: dict
             "overlap_ratio": (2 * single_wall) / two_wall if two_wall > 0 else 0.0,
             "codes": codes,
         }
-    return {"ui": ui, "reset": reset, "concurrency": concurrency}
+    return {"reset": reset, "concurrency": concurrency}
 
 
-def replay_phase(checker: Path, bundle: Path, inputs: Path, arity: int, size: int,
-                 frames: int, adapter_flags: list[str], env: dict, tmp: Path) -> dict:
+def warm_worker(checker: Path, replayer: Path, bundle: Path, trace: Path,
+                sessions: int, adapter_flags: list[str], env: dict, tmp: Path) -> dict:
+    """L12 C.3 warm mode: one worker, several sessions.
+
+    A spawned worker pays its process start, adapter request, device and
+    pipeline before it answers frame one, which is why the cold sample is tens
+    of milliseconds. Here the worker is started once with `--serve`, and each
+    session is one `avm-gpu replay --worker-socket` that attaches, replays the
+    trace, and disconnects. Session one is still the worker's first frame; the
+    rest are what a worker that already exists pays, so the startup cost and
+    the frame latency are separate numbers instead of one.
+    """
+    sock = tmp / "worker.sock"
+    if sock.exists():
+        sock.unlink()
+    command = [str(replayer), "--bundle", str(bundle / "kernel.json"),
+               "--wgsl", str(bundle / "kernel.wgsl"), "--device",
+               *adapter_flags, "--serve", str(sock)]
+    proc = subprocess.Popen(command, cwd=ROOT, env=env, stdin=subprocess.DEVNULL,
+                            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                            text=True)
+    # Read stderr on its own thread: a buffered text reader may hold the second
+    # line after the first is read, where a `select` on the fd would say empty.
+    lines: "queue.Queue[str]" = queue.Queue()
+
+    def pump() -> None:
+        if proc.stderr is not None:
+            for line in proc.stderr:
+                lines.put(line)
+
+    threading.Thread(target=pump, daemon=True).start()
+    started = time.perf_counter()
+    try:
+        ready = ""
+        while time.perf_counter() - started < 30.0:
+            try:
+                line = lines.get(timeout=0.5)
+            except queue.Empty:
+                continue
+            if line.startswith("gpu_replayer: serving on"):
+                ready = line.strip()
+                break
+            if not line and proc.poll() is not None:
+                break
+        if not ready:
+            return {"error": "the warm worker never reported its socket"}
+        startup_ms = (time.perf_counter() - started) * 1000.0
+        firsts: list[float] = []
+        walls: list[float] = []
+        warm: list[float] = []
+        for _ in range(sessions):
+            session, wall_ms = run_timed(
+                [str(checker), "replay", str(bundle), "--trace", str(trace),
+                 "--device", "--worker-socket", str(sock)],
+                env,
+            )
+            if session.returncode != 0:
+                return {"error": (session.stdout + session.stderr).strip()[:300]}
+            payload = json.loads(session.stdout)
+            samples = payload["frame_ms"]
+            if not samples:
+                return {"error": "a warm session reported no frame sample"}
+            firsts.append(samples[0])
+            warm.extend(samples[1:] or samples)
+            walls.append(wall_ms)
+        return {
+            "startup_ms": startup_ms,
+            "sessions": sessions,
+            "session_ms": statistics.median(walls),
+            "first_ms_p50": percentile(firsts, 50),
+            "first_ms_max": max(firsts),
+            "frame_p50": percentile(warm, 50),
+            "frame_p99": percentile(warm, 99),
+        }
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+        if sock.exists():
+            sock.unlink()
+
+
+def replay_phase(checker: Path, replayer: Path, bundle: Path, inputs: Path, arity: int,
+                 size: int, frames: int, adapter_flags: list[str], env: dict,
+                 tmp: Path) -> dict:
     """L12 C.3: measure the replayed path beside the direct submission.
 
     A run records the frame this host admitted; a replay is one worker process
@@ -335,10 +448,29 @@ def replay_phase(checker: Path, bundle: Path, inputs: Path, arity: int, size: in
                 "phases": measure_replay(checker, bundle, rtrace, "frame", env),
                 "probes": probe_phase(checker, bundle, rtrace, frames, env),
             }
+    # The present loop needs a trace long enough to span many compositor
+    # frames: one replay of 30 frames is over in ~50 ms, which is three
+    # refreshes. The raised size keeps a maximal batch in flight throughout.
+    ptrace = tmp / "trace-present.frames"
+    if "elements" in raised:
+        pinputs = tmp / "inputs-raised.json"
+    else:
+        pinputs = inputs
+    pproc = record_trace(checker, bundle, pinputs, ptrace, PRESENT_FRAMES,
+                         adapter_flags, env)
+    if pproc.returncode == 77:
+        present: dict = {"gap": "no physical adapter to record a present trace from"}
+    elif pproc.returncode != 0:
+        present = {"error": f"present record: {(pproc.stdout + pproc.stderr).strip()[:500]}"}
+    else:
+        present = present_probe(checker, bundle, ptrace, env)
+
     return {
         "phases": phases,
         "raised": raised,
-        "worker": worker_footprint(checker.parent / "gpu_replayer", bundle, device=True),
+        "present": present,
+        "warm": warm_worker(checker, replayer, bundle, trace, 3, adapter_flags, env, tmp),
+        "worker": worker_footprint(replayer, bundle, device=True),
     }
 
 
@@ -450,8 +582,8 @@ def main() -> int:
         replay = {"skipped": "--skip-replay"}
         if not args.skip_replay:
             replay = replay_phase(
-                checker, bundle, inputs, arity, args.size, args.replay_frames,
-                adapter_flags, env, tmp,
+                checker, checker.parent / "gpu_replayer", bundle, inputs, arity,
+                args.size, args.replay_frames, adapter_flags, env, tmp,
             )
 
     med = medians(rows)
@@ -495,7 +627,11 @@ def main() -> int:
             print(f"{prefix}_{name}_p50_ms={phase['p50']:.2f}")
             print(f"{prefix}_{name}_p99_ms={phase['p99']:.2f}")
             if phase["median"] > 0:
-                rate = phase["elements"] / (phase["median"] / 1000.0)
+                # One frame's elements over that frame's latency: dividing the
+                # whole trace's element count by one frame would multiply the
+                # rate by the sample count.
+                per_frame = phase["elements"] / max(1, phase["samples"])
+                rate = per_frame / (phase["median"] / 1000.0)
                 print(f"{prefix}_{name}_elements_per_s={rate:.0f}")
 
         for name, phase in replay["phases"].items():
@@ -518,15 +654,6 @@ def main() -> int:
             for name, phase in raised["phases"].items():
                 print_phase("replay_raised", name, phase)
             probes = raised.get("probes", {})
-            ui = probes.get("ui", {})
-            if "error" in ui:
-                print(f"[gap] L12 C.3 UI liveness: {ui['error']}")
-            elif ui:
-                print(
-                    f"replay_ui_frames={ui['frames']} ticks={ui['ticks']} "
-                    f"gap_p50_ms={ui['p50']:.2f} gap_p99_ms={ui['p99']:.2f} "
-                    f"gap_max_ms={ui['max']:.2f} deadline_misses={ui['misses']}"
-                )
             reset = probes.get("reset", {})
             if "error" in reset:
                 print(f"[gap] L12 C.3 device reset: {reset['error']}")
@@ -547,6 +674,37 @@ def main() -> int:
                     f"overlap_ratio={conc['overlap_ratio']:.2f} "
                     f"exit_codes={','.join(str(c) for c in conc['codes'])}"
                 )
+        present = replay.get("present", {})
+        if "gap" in present:
+            print(f"[gap] L12 C.3 present loop: {present['gap']}")
+        elif "error" in present:
+            print(f"[gap] L12 C.3 present loop: {present['error']}")
+        elif present:
+            print(
+                f"replay_present_frames={present['frames']} "
+                f"replay_frames={present['replay_frames']} "
+                f"samples={present['samples']} "
+                f"gap_p50_ms={present['p50']:.2f} "
+                f"gap_p99_ms={present['p99']:.2f} "
+                f"gap_max_ms={present['max']:.2f} "
+                f"deadline_misses={present['misses']} "
+                f"refresh_mhz={present['refresh_mhz']} "
+                f"backend={present['backend']} "
+                f"present_mode={present['present_mode']}"
+            )
+        warm = replay.get("warm", {})
+        if "error" in warm:
+            print(f"[gap] L12 C.3 warm worker: {warm['error']}")
+        elif warm:
+            print(
+                f"replay_warm_sessions={warm['sessions']} "
+                f"worker_startup_ms={warm['startup_ms']:.2f} "
+                f"session_ms={warm['session_ms']:.2f} "
+                f"first_ms_p50={warm['first_ms_p50']:.2f} "
+                f"first_ms_max={warm['first_ms_max']:.2f} "
+                f"frame_p50_ms={warm['frame_p50']:.2f} "
+                f"frame_p99_ms={warm['frame_p99']:.2f}"
+            )
         worker = replay.get("worker", {})
         if "error" in worker:
             print(f"[gap] replay worker footprint: {worker['error']}")

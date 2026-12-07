@@ -10,7 +10,7 @@ use std::path::Path;
 
 fn usage() -> i32 {
     eprintln!(
-        "usage:\n  avm-gpu validate BUNDLE\n  avm-gpu reference BUNDLE --inputs FILE\n  avm-gpu reflect-wgsl BUNDLE [--out DIR]\n  avm-gpu check-reflect BUNDLE --artifact FILE\n  avm-gpu validate-reduce REDUCTION\n  avm-gpu reference-reduce REDUCTION --inputs FILE\n  avm-gpu probe [--require-hardware] [--list] [--adapter NAME | --adapter-index N]\n  avm-gpu run BUNDLE --inputs FILE [--trace FILE] [--require-hardware] [--adapter NAME | --adapter-index N]\n  avm-gpu run-reduce REDUCTION --inputs FILE [--require-hardware] [--adapter NAME | --adapter-index N]\n  avm-gpu compare-reduce REDUCTION --map BUNDLE --inputs FILE [--iterations N] [--require-hardware] [--adapter NAME | --adapter-index N]\n  avm-gpu replay BUNDLE --trace FILE [--replayer PATH] [--device]"
+        "usage:\n  avm-gpu validate BUNDLE\n  avm-gpu reference BUNDLE --inputs FILE\n  avm-gpu reflect-wgsl BUNDLE [--out DIR]\n  avm-gpu check-reflect BUNDLE --artifact FILE\n  avm-gpu validate-reduce REDUCTION\n  avm-gpu reference-reduce REDUCTION --inputs FILE\n  avm-gpu probe [--require-hardware] [--list] [--adapter NAME | --adapter-index N]\n  avm-gpu run BUNDLE --inputs FILE [--trace FILE] [--require-hardware] [--adapter NAME | --adapter-index N]\n  avm-gpu run-reduce REDUCTION --inputs FILE [--require-hardware] [--adapter NAME | --adapter-index N]\n  avm-gpu compare-reduce REDUCTION --map BUNDLE --inputs FILE [--iterations N] [--require-hardware] [--adapter NAME | --adapter-index N]\n  avm-gpu replay BUNDLE --trace FILE [--replayer PATH] [--device] [--batch-budget default|frame]\n                            [--ui-tick-ms MS | --present] [--inject-device-loss-after N]"
     );
     2
 }
@@ -868,7 +868,9 @@ fn replay_command(
     device: bool,
     budget: Option<avm_gpu::batch::BatchBudget>,
     ui_tick_ms: Option<f64>,
+    present: bool,
     inject_loss: Option<u64>,
+    worker_socket: Option<&str>,
 ) -> i32 {
     let loaded = match load(dir) {
         Ok(loaded) => loaded,
@@ -886,21 +888,32 @@ fn replay_command(
             .and_then(|exe| exe.parent().map(|dir| dir.join("gpu_replayer")))
             .unwrap_or_else(|| std::path::PathBuf::from("gpu_replayer")),
     };
-    let mut command = std::process::Command::new(&exe);
-    command
-        .arg("--bundle")
-        .arg(loaded.dir.join("kernel.json"))
-        .arg("--wgsl")
-        .arg(loaded.dir.join("kernel.wgsl"));
-    if device {
-        command.arg("--device");
-    }
-    if let Some(after) = inject_loss {
-        command.arg("--inject-device-loss-after").arg(after.to_string());
-    }
-    let mut worker = match avm_gpu::replayer::Replayer::spawn(command) {
-        Ok(worker) => worker,
-        Err(e) => return fail(&format!("{}: {e}", exe.display())),
+    // A named socket is a worker another host already started (`gpu_replayer
+    // --serve`): this session attaches to it, pays no startup, and leaves it
+    // running for the next one.
+    let mut worker = match worker_socket {
+        Some(path) => match avm_gpu::replayer::Replayer::connect(Path::new(path)) {
+            Ok(worker) => worker,
+            Err(e) => return fail(&e),
+        },
+        None => {
+            let mut command = std::process::Command::new(&exe);
+            command
+                .arg("--bundle")
+                .arg(loaded.dir.join("kernel.json"))
+                .arg("--wgsl")
+                .arg(loaded.dir.join("kernel.wgsl"));
+            if device {
+                command.arg("--device");
+            }
+            if let Some(after) = inject_loss {
+                command.arg("--inject-device-loss-after").arg(after.to_string());
+            }
+            match avm_gpu::replayer::Replayer::spawn(command) {
+                Ok(worker) => worker,
+                Err(e) => return fail(&format!("{}: {e}", exe.display())),
+            }
+        }
     };
     let mut reader = match avm_gpu::trace::TraceReader::open(Path::new(trace)) {
         Ok(reader) => reader,
@@ -966,9 +979,82 @@ fn replay_command(
     let mut lost_code: Option<i64> = None;
     let mut ticks: Vec<f64> = Vec::new();
     let mut missed = 0u64;
+    let mut present_json: Option<serde_json::Value> = None;
     let probe_body = bodies.last().cloned();
+    let body_count = bodies.len();
 
-    if let Some(tick_ms) = ui_tick_ms {
+    if present {
+        // L12 C.3 (2) against a compositor: the frames are submitted on a
+        // helper thread while this thread presents through a real surface, so
+        // the cadence is the one the display server delivered. The loop stops
+        // when the trace is spent, and is bounded so a hung replay cannot
+        // leave a window presenting.
+        #[cfg(feature = "device")]
+        {
+            use std::sync::atomic::{AtomicBool, Ordering};
+            let stop = std::sync::Arc::new(AtomicBool::new(false));
+            let thread_stop = std::sync::Arc::clone(&stop);
+            let (sender, receiver) = std::sync::mpsc::channel();
+            let limit = (body_count as u64).saturating_mul(2).saturating_add(120);
+            let handle = std::thread::spawn(move || {
+                let mut worker = worker;
+                for body in bodies {
+                    let started = std::time::Instant::now();
+                    let result = worker.submit(&body);
+                    let ms = started.elapsed().as_secs_f64() * 1000.0;
+                    let failed = result.is_err();
+                    let _ = sender.send((result, ms));
+                    if failed {
+                        break;
+                    }
+                }
+                thread_stop.store(true, Ordering::Relaxed);
+                worker
+            });
+            let presented = avm_gpu::present::run(stop, limit);
+            worker = match handle.join() {
+                Ok(worker) => worker,
+                Err(_) => return fail("the replay thread panicked"),
+            };
+            while let Ok((result, ms)) = receiver.try_recv() {
+                match result {
+                    Ok(out) => {
+                        frame_ms.push(ms);
+                        elements += out.len();
+                    }
+                    Err(code) => lost_code = Some(code),
+                }
+            }
+            match presented {
+                Ok(report) => {
+                    let gaps = &report.gaps_ms;
+                    present_json = Some(serde_json::json!({
+                        "frames": report.frames,
+                        "samples": gaps.len(),
+                        "gap_p50_ms": percentile(gaps, 50.0),
+                        "gap_p99_ms": percentile(gaps, 99.0),
+                        "gap_max_ms": gaps.iter().cloned().fold(0.0, f64::max),
+                        "deadline_misses": report.misses,
+                        "refresh_mhz": report.refresh_mhz,
+                        "nominal_ms": report.nominal_ms(),
+                        "size": [report.size.0, report.size.1],
+                        "adapter": report.adapter,
+                        "backend": report.backend,
+                        "present_mode": report.present_mode,
+                    }));
+                }
+                Err(message) => {
+                    worker.teardown();
+                    return fail(&format!("the present loop: {message}"));
+                }
+            }
+        }
+        #[cfg(not(feature = "device"))]
+        {
+            worker.teardown();
+            return fail("--present needs a build with the device feature");
+        }
+    } else if let Some(tick_ms) = ui_tick_ms {
         // UI liveness: the frames are submitted on a helper thread while this
         // thread runs a present-cadence loop. A submit that blocks its caller
         // would show up here as a gap, which is the stall a present loop cannot
@@ -1072,6 +1158,7 @@ fn replay_command(
         "elements": elements,
         "served": served,
         "executor": if device { "device" } else { "reference" },
+        "worker": if worker_socket.is_some() { "attached" } else { "spawned" },
         "frame_ms": frame_ms,
         "ir_sha256": digest,
     });
@@ -1082,7 +1169,11 @@ fn replay_command(
             "max_bytes": b.max_bytes,
         });
     }
-    if let Some(tick_ms) = ui_tick_ms {
+    if let Some(present) = present_json {
+        report["ui_mode"] = serde_json::json!("present");
+        report["ui_present"] = present;
+    } else if let Some(tick_ms) = ui_tick_ms {
+        report["ui_mode"] = serde_json::json!("sleep");
         report["ui_tick_ms"] = serde_json::json!(tick_ms);
         report["ui_ticks"] = serde_json::json!(ticks.len());
         report["ui_gap_p50_ms"] = serde_json::json!(percentile(&ticks, 50.0));
@@ -1223,7 +1314,9 @@ fn main() {
             let mut device = false;
             let mut budget = None;
             let mut ui_tick_ms = None;
+            let mut present = false;
             let mut inject_loss = None;
+            let mut worker_socket = None;
             let mut i = 1;
             while i < args.len() {
                 match args[i].as_str() {
@@ -1287,6 +1380,19 @@ fn main() {
                         continue;
                     }
                     "--device" => device = true,
+                    "--present" => present = true,
+                    "--worker-socket" => {
+                        worker_socket = args.get(i + 1).cloned();
+                        if worker_socket.is_none() {
+                            eprintln!(
+                                "{}",
+                                serde_json::json!({"status": "error", "message": "--worker-socket needs a path"})
+                            );
+                            std::process::exit(2);
+                        }
+                        i += 2;
+                        continue;
+                    }
                     flag if flag.starts_with("--") => {
                         eprintln!(
                             "{}",
@@ -1299,6 +1405,12 @@ fn main() {
                 i += 1;
             }
             match (positional.as_slice(), trace) {
+                ([_dir], Some(_trace)) if present && ui_tick_ms.is_some() => {
+                    fail("--present and --ui-tick-ms are exclusive")
+                }
+                ([_dir], Some(_trace)) if worker_socket.is_some() && inject_loss.is_some() => {
+                    fail("--inject-device-loss-after starts a worker; --worker-socket attaches to one")
+                }
                 ([dir], Some(trace)) => replay_command(
                     dir,
                     &trace,
@@ -1306,7 +1418,9 @@ fn main() {
                     device,
                     budget,
                     ui_tick_ms,
+                    present,
                     inject_loss,
+                    worker_socket.as_deref(),
                 ),
                 _ => usage(),
             }

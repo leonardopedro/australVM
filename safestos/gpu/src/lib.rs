@@ -8,6 +8,8 @@ pub mod artifact;
 pub mod batch;
 #[cfg(feature = "device")]
 pub mod device;
+#[cfg(feature = "device")]
+pub mod present;
 pub mod nvlaunch;
 pub mod reduce;
 pub mod reduce_artifact;

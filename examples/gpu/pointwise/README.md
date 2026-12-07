@@ -158,22 +158,40 @@ worker holds its device and pipeline open.
 
 | Phase | Reference executor | Device executor |
 |---|---:|---:|
-| cold (first frame) | 4.80 ms | 93.64 ms |
-| p50 per warm frame | 2.57 ms | 1.74 ms |
-| p99 per warm frame | 2.67 ms | 2.82 ms |
-| elements/s (warm p50) | 47.8 M | 70.5 M |
+| cold (first frame) | 3.99 ms | 93.93 ms |
+| p50 per warm frame | 2.32 ms | 1.71 ms |
+| p99 per warm frame | 2.54 ms | 4.87 ms |
+| elements/s (warm p50, one frame) | 1.76 M | 2.40 M |
 
 At the raised `BatchBudget::FRAME` cap (256 workgroups, 16,384 samples, 262,144
 bytes) and N=8,128 — the largest frame one 64 KiB message can carry at arity 2
-— the device executor measured cold 92.93 ms, p50 2.91 ms, p99 3.99 ms (83.7 M
-el/s) and the reference 5.18 / 4.96 / 5.05 ms.
+— the device executor measured cold 89.97 ms, p50 2.88 ms, p99 3.43 ms (2.82 M
+el/s) and the reference 4.86 / 4.61 / 4.74 ms. Twice the elements in 1.68x the
+frame time: the raised frame is *faster* per element, because the fixed cost of
+a frame does not grow with it. (The earlier `70.5 M` / `83.7 M` figures divided
+the whole 30-frame trace's element count by one frame's median; the rate now
+divides one frame's elements by that frame's latency.)
+
+A warm worker (`gpu_replayer --serve`, `avm-gpu replay --worker-socket`) pays
+its process start, adapter, device and pipeline once: over the same trace, its
+startup was 72.52 ms and three attached sessions cost 62.61 ms of wall clock
+each with a first frame of p50 2.61 ms and a warm-frame p50 of 1.72 ms — against
+the 93.93 ms cold sample a spawned worker reports, which is startup and frame
+together.
+
+The present loop (`avm-gpu replay --present`) presents through a window on this
+session's compositor (`Fifo`, GLES) while the trace is submitted on a helper
+thread: 240 replayed frames spanned 49 presented ones over 46 measured
+intervals, gap p50 16.68 ms / p99 18.17 ms at the monitor's 59,999 mHz, 0
+deadline misses — the cadence is the display server's, and the submissions did
+not stall it.
 
 For comparison, the direct `avm-gpu run` on the same adapter measured submit
-0.72 ms + readback 1.08 ms after 72.77 ms prepare and 14.20 ms upload — 1.80 ms
-of execution. The warm replayed frame (1.74 ms) is that execution plus a pipe
+0.76 ms + readback 1.03 ms after 73.16 ms prepare and 13.49 ms upload — 1.79 ms
+of execution. The warm replayed frame (1.71 ms) is that execution plus a pipe
 round trip: before the worker held a `DeviceRunner`, each frame re-ran
 `run::run` and cost ~133 ms, about one whole `run` invocation. The worker's peak
-RSS with nothing in flight was 52,316 kB and its idle CPU 0.00%; VRAM peak is
+RSS with nothing in flight was 53,080 kB and its idle CPU 0.00%; VRAM peak is
 not reported by this stack.
 
 There is **no required speedup threshold** for v1 and no comparison against

@@ -248,13 +248,65 @@ fn a_shape_the_host_would_not_have_admitted_is_refused_by_the_worker_too() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// L12 C.3 warm mode: a worker started with `--serve` answers session after
+/// session, and an attached handle owns no process, so ending a session leaves
+/// the worker (and its device) running.
+#[cfg(unix)]
+#[test]
+fn a_served_worker_answers_two_sessions_and_stays_up() {
+    let (artifacts, digest) = artifacts();
+    let batch = add_batch(&digest, 8);
+    let admitted = admit(&artifacts, &batch, &limits(), &BatchBudget::default()).unwrap();
+    let dir = fixture_dir("serve");
+    let socket = dir.join("worker.sock");
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_gpu_replayer"))
+        .arg("--bundle")
+        .arg(dir.join("kernel.json"))
+        .arg("--wgsl")
+        .arg(dir.join("kernel.wgsl"))
+        .arg("--serve")
+        .arg(&socket)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    // The socket appears when the worker has bound it, which is after the
+    // artifact and executor it serves are ready.
+    for _ in 0..500 {
+        if socket.exists() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+
+    let body = admitted.wire_batch().unwrap().encode().unwrap();
+    for session in 0..2 {
+        let mut replayer = Replayer::connect(&socket)
+            .unwrap_or_else(|e| panic!("session {session}: {e}"));
+        assert!(!replayer.owns_worker(), "an attached handle owns no process");
+        let out = replayer.submit(&body).unwrap();
+        assert_eq!(out.len(), 8, "session {session} answered the batch");
+        assert_eq!(replayer.teardown(), 0);
+    }
+
+    // The worker outlived both sessions: a third attaches after both closed.
+    let mut replayer = Replayer::connect(&socket).unwrap();
+    assert_eq!(replayer.submit(&body).unwrap().len(), 8);
+    replayer.teardown();
+
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[cfg(unix)]
 #[test]
 fn a_killed_worker_is_device_lost_and_the_host_survives() {
     let (_, digest) = artifacts();
     let dir = fixture_dir("kill");
     let mut replayer = worker(&dir);
-    let pid = replayer.id();
+    let pid = replayer.id().expect("a spawned worker has a pid");
 
     // SIGKILL: no cleanup, no flush, no chance to answer.
     let killed = Command::new("kill")

@@ -4432,8 +4432,9 @@ check "LFI: a GPU trace records the admitted decision and replays through the wo
 # The replay phase is recorded twice: at the default `BatchBudget` and at the
 # raised one (`frame`, the largest body one message can carry), each over a
 # multi-frame trace so the first sample's startup is separable from the warm
-# frame. The C.3 probes ride the raised trace: a present-cadence loop, an
-# injected device loss and two concurrent workers.
+# frame. The C.3 probes ride the raised trace: a device loss, two concurrent
+# workers, a present loop on this session's compositor (`present.rs`,
+# `--present`) and a warm worker (`gpu_replayer --serve`, `--worker-socket`).
 check "LFI: the GPU benchmark measures the replayed frame beside the direct run (L12)" \
     bash -c "bench='$repo_root/scripts/gpu-benchmark'; \
         cli='$repo_root/safestos/gpu/src/bin/avm-gpu.rs'; \
@@ -4446,13 +4447,26 @@ check "LFI: the GPU benchmark measures the replayed frame beside the direct run 
         && grep -q '{prefix}_{name}_p50_ms' \"\$bench\" \
         && grep -q '{prefix}_{name}_p99_ms' \"\$bench\" \
         && grep -q 'print_phase(\"replay_raised\", name' \"\$bench\" \
-        && grep -q 'replay_ui_frames' \"\$bench\" \
+        && grep -q 'def present_probe' \"\$bench\" \
+        && grep -q 'replay_present_frames' \"\$bench\" \
+        && grep -q 'def warm_worker' \"\$bench\" \
+        && grep -q 'replay_warm_sessions' \"\$bench\" \
         && grep -q 'replay_reset_device_lost' \"\$bench\" \
         && grep -q 'replay_concurrency_single_ms' \"\$bench\" \
         && grep -q 'replay_worker_idle_cpu_pct' \"\$bench\" \
+        && grep -q 'per_frame = phase\[\"elements\"\]' \"\$bench\" \
         && grep -q 'fn record_frame' \"\$cli\" \
         && grep -q '\"frame_ms\": frame_ms' \"\$cli\" \
         && grep -q 'device_lost_after_frame' \"\$cli\" \
+        && grep -q -- '--present' \"\$cli\" \
+        && grep -q 'ui_present' \"\$cli\" \
+        && grep -q -- '--worker-socket' \"\$cli\" \
+        && grep -q 'avm_gpu::replayer::Replayer::connect' \"\$cli\" \
+        && grep -q 'pub mod present;' '$repo_root/safestos/gpu/src/lib.rs' \
+        && grep -q 'fn run(stop: Arc<AtomicBool>, max_frames: u64)' '$repo_root/safestos/gpu/src/present.rs' \
+        && grep -q 'PresentMode::Fifo' '$repo_root/safestos/gpu/src/present.rs' \
+        && grep -q 'pub fn connect' '$repo_root/safestos/gpu/src/replayer.rs' \
+        && grep -q -- '--serve' '$repo_root/safestos/gpu/src/bin/gpu_replayer.rs' \
         && grep -q 'fn percentile' \"\$cli\""
 
 # --- Liquid Cycle B: the production wiring for the extracted pass ---

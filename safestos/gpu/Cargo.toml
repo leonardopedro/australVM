@@ -49,12 +49,16 @@ sha2 = "0.10"
 # never enables wgpu for the default (CPU-only) build.
 wgpu = { version = "=29.0.4", optional = true, default-features = false, features = ["wgsl", "vulkan", "gles", "metal", "dx12"] }
 pollster = { version = "0.4", optional = true }
+# L12 C.3 (2): the present loop needs a real surface to measure a compositor's
+# cadence instead of a sleep. Decorations are left out: the window is never
+# shown to a user, only presented to its compositor.
+winit = { version = "0.30", optional = true, default-features = false, features = ["x11", "wayland", "wayland-dlopen", "rwh_06"] }
 
 [features]
 default = []
 # Device support (G09/G10) is deliberately optional: the default crate only
 # parses, validates and evaluates.
-device = ["dep:wgpu", "dep:pollster"]
+device = ["dep:wgpu", "dep:pollster", "dep:winit"]
 # G14: the manifest-gated `rs_gpu_*` service exports. It deliberately does not
 # imply `device`: a CPU-only deployment can load the service and refuse a
 # `require_hardware` request instead of silently using the reference path.

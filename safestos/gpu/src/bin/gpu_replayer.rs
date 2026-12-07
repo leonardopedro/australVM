@@ -35,7 +35,9 @@ use avm_gpu::schema::KernelBundle;
 
 const USAGE: &str = "usage: gpu_replayer --bundle <kernel.json> --wgsl <kernel.wgsl> \
                      [--device [--adapter-name <substr>] [--adapter-index <n>] \
-                     [--require-hardware] [--inject-device-loss-after <n>]]";
+                     [--require-hardware] [--inject-device-loss-after <n>]]\n       \
+                     gpu_replayer --bundle <kernel.json> --wgsl <kernel.wgsl> \
+                     [--device ...] --serve <socket path>";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -46,6 +48,7 @@ fn main() -> ExitCode {
     let mut adapter_name: Option<String> = None;
     let mut adapter_index: Option<usize> = None;
     let mut inject_loss_after: Option<u64> = None;
+    let mut serve: Option<String> = None;
     let mut i = 0;
     while i < args.len() {
         let take = |i: &mut usize, flag: &str| -> Result<String, String> {
@@ -67,6 +70,7 @@ fn main() -> ExitCode {
                 device = true;
                 Ok(())
             }
+            "--serve" => take(&mut i, "--serve").map(|v| serve = Some(v)),
             "--require-hardware" => {
                 require_hardware = true;
                 Ok(())
@@ -192,6 +196,10 @@ fn main() -> ExitCode {
         worker.executor_name()
     );
 
+    if let Some(path) = serve {
+        return serve_socket(worker, &path);
+    }
+
     let stdin = std::io::stdin();
     let stdout = std::io::stdout();
     let mut input = BufReader::new(stdin.lock());
@@ -207,4 +215,62 @@ fn main() -> ExitCode {
             ExitCode::from(1)
         }
     }
+}
+
+/// Warm-worker mode: accept one session at a time on `path`, serving each over
+/// the same frame grammar and keeping the device between them.
+///
+/// The process start, adapter request, device and pipeline are paid once, when
+/// this worker starts; a session that attaches later pays only its frames. That
+/// is what makes "cold" (a spawned worker's first frame) and "warm" (a
+/// session's first frame) separable measurements instead of one number.
+#[cfg(unix)]
+fn serve_socket(mut worker: avm_gpu::replayer::Worker, path: &str) -> ExitCode {
+    use std::os::unix::net::UnixListener;
+
+    let _ = std::fs::remove_file(path);
+    let listener = match UnixListener::bind(path) {
+        Ok(listener) => listener,
+        Err(e) => {
+            eprintln!("gpu_replayer: cannot serve on {path}: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    eprintln!("gpu_replayer: serving on {path}");
+    let mut sessions = 0u64;
+    loop {
+        let (stream, _) = match listener.accept() {
+            Ok(pair) => pair,
+            Err(e) => {
+                eprintln!("gpu_replayer: accept on {path} failed: {e}");
+                return ExitCode::from(1);
+            }
+        };
+        let reader = match stream.try_clone() {
+            Ok(reader) => reader,
+            Err(e) => {
+                eprintln!("gpu_replayer: the session socket cannot be cloned: {e}");
+                return ExitCode::from(1);
+            }
+        };
+        let mut input = BufReader::new(stream);
+        let mut output = BufWriter::new(reader);
+        match worker.serve(&mut input, &mut output) {
+            Ok(served) => {
+                let _ = output.flush();
+                sessions += 1;
+                eprintln!("gpu_replayer: session {sessions} served {served} batch(es)");
+            }
+            Err(e) => {
+                eprintln!("gpu_replayer: {e}");
+                return ExitCode::from(1);
+            }
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn serve_socket(_worker: avm_gpu::replayer::Worker, path: &str) -> ExitCode {
+    eprintln!("gpu_replayer: --serve {path} needs unix sockets");
+    ExitCode::from(2)
 }

@@ -86,7 +86,7 @@ device), and reconciled with
     that writes the `UI_TAG_DESCRIBE` / `UI_TAG_PATCH` frames into the page
     `ModuleHost::hand_ring_page` hands out, so the demo shows a module pushing
     its own tree instead of the test pushing the same bytes from the host side.
-  - **L12 (stages A–B executed 2026-12-05; C.1–C.3 built 2026-12-06; C.3's latency, throughput, worker footprint, present-loop cadence and reset path measured 2026-12-06 on one adapter, Adreno X1-85; preemption stays a gap, measured):** GPU access from a
+  - **L12 (stages A–B executed 2026-12-05; C.1–C.3 built 2026-12-06; C.3's latency, throughput, worker footprint, compositor present-loop cadence, warm-worker split and reset path measured 2026-12-06 on one adapter, Adreno X1-85; preemption and a vendor-triggered loss stay gaps, measured):** GPU access from a
     sandboxed module — a validated batch (WGSL artifact digest + buffer words +
     dispatch shape) over L9's `Message`, admitted by `safestos/gpu`'s existing
     `validate_wgsl`/`wrapper::audit` and measured against a host
@@ -1194,9 +1194,12 @@ refuses — and neither plan claims the other's evidence.
   process, the trace and its replay are built and tested on a CPU host, and the
   worker has a `wgpu` executor behind the same frame (`--device`) that holds its
   device and pipeline for the worker's lifetime. C.3 records what the adapter
-  measured and names the three items that remain gaps — a real present loop, a
-  vendor-triggered device loss and preemption — with the reason each one is
-  still open.
+  measured and names the two items that remain gaps — a vendor-triggered device
+  loss and preemption — with the reason each one is still open.
+  `safestos/gpu/src/present.rs` is the real present loop (a window on this
+  session's compositor, `PresentMode::Fifo`), and `gpu_replayer --serve` +
+  `avm-gpu replay --worker-socket` is the warm-worker mode that keeps the device
+  across sessions.
 
   - **C.1 The split: the credentialed process holds no adapter.** Today
     `safestos/gpu/src/device.rs` (`enumerate`/`probe`) and `run.rs` open `wgpu`
@@ -1302,35 +1305,64 @@ refuses — and neither plan claims the other's evidence.
     startup and the rest are the latency a warm worker pays.
     (1) *Latency and throughput at budget scale* — measured with
     `scripts/gpu-benchmark --size 4096 --replay-frames 30` on `Pointwise:add`:
-    - direct `avm-gpu run`: prepare 72.77 ms, upload 14.20 ms, submit 0.72 ms,
-      readback 1.08 ms — 1.80 ms of execution, 2,415,529 el/s; process wall
-      121.53 ms, 33,409 el/s end to end;
+    - direct `avm-gpu run`: prepare 73.16 ms, upload 13.49 ms, submit 0.76 ms,
+      readback 1.03 ms — 1.79 ms of execution, 2,294,521 el/s; process wall
+      123.82 ms, 33,081 el/s end to end;
     - replay, device executor, N = 4,096 (the default budget exactly: 64
-      workgroups, 4,096 samples, 49,152 of 262,144 bytes): cold 93.64 ms, warm
-      p50 1.74 ms, p99 2.82 ms — 70.5 M el/s;
-    - replay, reference executor, same trace: cold 4.80 ms, p50 2.57 ms,
-      p99 2.67 ms;
+      workgroups, 4,096 samples, 49,152 of 262,144 bytes): cold 93.93 ms, warm
+      p50 1.71 ms, p99 4.87 ms — 2.40 M el/s;
+    - replay, reference executor, same trace: cold 3.99 ms, p50 2.32 ms,
+      p99 2.54 ms;
     - replay at the raised cap (`BatchBudget::FRAME`: 256 workgroups, 16,384
       samples, 262,144 bytes) at N = 8,128, the largest frame one 64 KiB
       message can carry at arity 2 (127 workgroups, 8,128 samples, 97,536
-      bytes): device cold 92.93 ms, p50 2.91 ms, p99 3.99 ms — 83.7 M el/s;
-      reference cold 5.18 ms, p50 4.96 ms, p99 5.05 ms. The raised trace is
+      bytes): device cold 89.97 ms, p50 2.88 ms, p99 3.43 ms — 2.82 M el/s;
+      reference cold 4.86 ms, p50 4.61 ms, p99 4.74 ms. The raised trace is
       admitted through `batch::admit` with that budget (`avm-gpu replay
       --batch-budget frame`), so the frame is not merely recorded at that size.
 
-    The warm 1.74 ms against the direct run's 1.80 ms execution is the point of
+    Twice the elements cost 1.68x the frame time (1.71 -> 2.88 ms), so the
+    raised frame is *faster* per element: a frame carries a fixed cost — its
+    buffers, bind group, submission and readback — that does not grow with N.
+    The `70.5 M` / `83.7 M el/s` this section quoted before 2026-12-06 divided
+    the whole 30-frame trace's element count by one frame's median, which
+    overstated both rates by the sample count and hid that comparison;
+    `scripts/gpu-benchmark` now divides one frame's elements by that frame's
+    latency.
+
+    The warm 1.71 ms against the direct run's 1.79 ms execution is the point of
     the persistent runner: the split costs a pipe round trip and the process
     start (the cold sample), not a second device setup. The 4,096 words were
     the `avm-gpu reference` evaluation of the same inputs, unchanged. No
     speedup target is asserted, matching G12.
+
+    A *warm worker* (`gpu_replayer --serve <socket>`, `avm-gpu replay
+    --worker-socket <socket>`) holds the adapter, device and pipeline across
+    sessions instead of per invocation: its startup was 72.52 ms, and three
+    attached sessions cost 62.61 ms of wall clock each (that is the whole
+    `avm-gpu replay` process, not the worker) with a first frame of p50 2.61 ms
+    — 17.46 ms at maximum, the first session on an idle device — and a warm
+    p50 of 1.72 ms. The spawned worker's 93.93 ms cold sample is startup and
+    first frame together; this mode separates them.
     (2) *UI liveness under a maximal batch* — measured by `avm-gpu replay
-    --ui-tick-ms 16.67`, which submits the raised-cap trace on a helper thread
-    while the main thread runs a present cadence: 30 device frames, 12 ticks,
-    gaps p50 16.73 ms / p99 16.95 ms / max 16.95 ms, 0 deadline misses. A loop
-    that submitted on its own thread would stall by the frame latency (p50
-    2.91 ms at the raised cap); the worker does not touch it. What stays a gap
-    is a real present loop: this tree still has none wired to the GPU tier, so
-    the cadence measured is the harness's, not a compositor's.
+    --present`, which submits the raised-cap trace on a helper thread while the
+    main thread presents through a real window on this session's compositor
+    (`PresentMode::Fifo`, GLES, `safestos/gpu/src/present.rs`): 240 replayed
+    frames spanned 49 presented ones over 46 measured intervals, gaps p50
+    16.68 ms / p99 18.17 ms / max 18.17 ms against the monitor's 59,999 mHz,
+    0 deadline misses. A loop that submitted on its own thread would stall by
+    the frame latency (p50 2.88 ms at the raised cap); the worker does not
+    touch it. The present device is the host's own, in its own process beside
+    the worker's and on the same adapter — that is what makes the contention
+    real — and it presents a cleared frame, not the module's output: the
+    measurement is cadence, not whether an artifact's pixels reach the screen.
+    The loop asks GLES deliberately: on this host the Vulkan WSI path (Mesa's
+    Wayland swapchain against labwc) never returns from its first
+    `get_current_texture` — the surface is configured, the buffer is attached
+    and committed with a frame callback that never arrives — a property of that
+    presentation path, not of the compute path the worker dispatches on.
+    `--ui-tick-ms` remains the harness's sleep cadence, for comparison with a
+    host that has no compositor; it is not what the numbers above measure.
     (3) *Device reset* — measured by `avm-gpu replay --device
     --inject-device-loss-after 15`, which destroys the worker's device through
     `wgpu` (`DeviceRunner::trip_loss`) after 15 answered frames: frame 16 was
@@ -1347,7 +1379,7 @@ refuses — and neither plan claims the other's evidence.
     device-side order — the result frame has no timestamp, a module has no
     clock, and `wgpu` exposes no preemption or priority request.
     (5) *Memory and idle CPU* — measured by the same phase from `/proc`:
-    `replay_worker_peak_rss_kb=52316` and
+    `replay_worker_peak_rss_kb=53080` and
     `replay_worker_idle_cpu_pct=0.00` with nothing in flight. VRAM peak is a
     stated gap: neither Mesa's Vulkan driver nor wgpu reports it. The adapter
     the numbers describe is `device::probe`'s evidence (G09's `avm-gpu probe`).
