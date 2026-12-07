@@ -522,3 +522,100 @@ pub extern "C" fn b_dtor(ptr: *mut core::ffi::c_void) {
         }
     }
 }
+
+/// U30: callback crossing latency, measured rather than asserted. Ignored by
+/// default; `scripts/umbrella-budget --phase latency` runs it and parses the
+/// `budget ` lines.
+///
+/// The direct side calls the same host function the provider's retained
+/// callback lands on; the adapter side goes through the wrapper's generation
+/// check and dispatch trampoline. One generation, one retained token, no
+/// reload: this measures the call path, not retirement.
+#[test]
+#[ignore]
+fn adapter_crossing_latency_is_measured() {
+    let dir = scratch("latency");
+    let provider_src = dir.join("provider.rs");
+    std::fs::write(
+        &provider_src,
+        "#[export_name = \"avm_retained_ctor\"]\n\
+         pub extern \"C\" fn retained_ctor(a: i64, b: i64) -> *mut core::ffi::c_void {\n\
+             Box::into_raw(Box::new(a + b)) as *mut core::ffi::c_void\n\
+         }\n\n\
+         #[export_name = \"avm_retained_dtor\"]\n\
+         pub unsafe extern \"C\" fn retained_dtor(ptr: *mut core::ffi::c_void) {\n\
+             if !ptr.is_null() { drop(Box::from_raw(ptr as *mut i64)); }\n\
+         }\n",
+    )
+    .expect("write provider");
+    let provider = dir.join("libretained_latency.so");
+    let out = Command::new("rustc")
+        .arg("--crate-type=cdylib")
+        .arg("--edition=2021")
+        .arg("--crate-name=retained_latency")
+        .arg("-o")
+        .arg(&provider)
+        .arg(&provider_src)
+        .output()
+        .expect("spawn rustc");
+    assert!(
+        out.status.success(),
+        "the provider must compile:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let handle = descriptor("avm_retained");
+    let built = umbrella::adapters::build_next_against(
+        &[GeneratedAdapter::Handle(&handle)],
+        Some(&provider),
+    )
+    .expect("build the callback wrapper");
+    umbrella::adapters::load_for_jit(&built).expect("load the callback wrapper");
+
+    let wrapper_lib = Library::open(&built.path);
+    let new = wrapper_lib.new_fn("avm_retained__new");
+    let retain = wrapper_lib.retain_fn("avm_retained__with__retain");
+    let invoke = wrapper_lib.invoke_fn("avm_retained__with__invoke_retained");
+
+    let mut words = [0i64; 2];
+    assert_eq!(unsafe { new(7, 9, words.as_mut_ptr()) }, 0);
+    let (lo, hi) = (words[0], words[1]);
+    assert_eq!(unsafe { retain(lo, hi, Some(read_context)) }, 0);
+
+    let provider_lib = Library::open(&provider);
+    let ctor: extern "C" fn(i64, i64) -> *mut libc::c_void =
+        unsafe { std::mem::transmute(provider_lib.symbol("avm_retained_ctor")) };
+    let context = std::hint::black_box(ctor(7, 9) as *const i64 as *mut libc::c_void);
+
+    const N: u64 = 1_000_000;
+    let mut acc = 0i64;
+    for _ in 0..(N / 10) {
+        acc = acc.wrapping_add(unsafe { read_context(context) });
+    }
+    let start = std::time::Instant::now();
+    for _ in 0..N {
+        acc = acc.wrapping_add(unsafe { read_context(std::hint::black_box(context)) });
+    }
+    let direct_ns = start.elapsed().as_nanos() as f64 / N as f64;
+
+    let mut value = 0i64;
+    for _ in 0..(N / 10) {
+        value = 0;
+        unsafe { invoke(lo, hi, &mut value) };
+    }
+    let start = std::time::Instant::now();
+    for _ in 0..N {
+        value = 0;
+        let status = unsafe { invoke(lo, hi, std::hint::black_box(&mut value)) };
+        acc = acc.wrapping_add(status).wrapping_add(value);
+    }
+    let wrapper_ns = start.elapsed().as_nanos() as f64 / N as f64;
+    std::hint::black_box(acc);
+
+    println!("budget callback_direct_ns_per_call={direct_ns:.3}");
+    println!("budget callback_adapter_ns_per_call={wrapper_ns:.3}");
+    println!(
+        "budget callback_adapter_overhead_ns_per_call={:.3}",
+        wrapper_ns - direct_ns
+    );
+}

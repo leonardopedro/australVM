@@ -2586,8 +2586,9 @@ native platform, which is U27's host, not this one.
 cold/warm/no-change, scalar crossing latency against the direct call, and a
 supervised-generation soak with RSS/fd/tmp bounds; a measured baseline is
 committed; the release gate requires the pinned census, 100% required cases and
-10/10 mutation controls, and is wired as a dispatch-only CI job. Buffer/handle/
-callback latency and fs/net throughput remain). **Depends:** U18/U22/U23/U25/U29.
+10/10 mutation controls, and is wired as a dispatch-only CI job. Scalar, buffer,
+handle and callback crossing latency are measured; fs/net end-to-end throughput
+remains). **Depends:** U18/U22/U23/U25/U29.
 **Cases:** PKG05, FS08, RUN02/RUN07/RUN08.
 **Files:** **new** bounded benchmark/soak script, release evidence summary.
 
@@ -2634,8 +2635,20 @@ in-process adapter generations built and loaded by the ignored
 adapter scratch directory per generation (the images and their guards live to
 process exit by design, so the bound is per-generation, not zero). `PKG05`
 passes in 24.9 s; the required census is 58 cases across 8 lanes. Still open:
-buffer/handle/callback crossing latency, fs/net end-to-end throughput, and
-wiring the budget into CI once a runner baseline is recorded there.
+fs/net end-to-end throughput, and wiring the budget into CI once a runner
+baseline is recorded there.
+
+**Landed 2026-12-07 (item 1, crossing latency).** Every transport now has an
+ignored `adapter_crossing_latency_is_measured` probe in the suite that owns it —
+scalar, buffer (8-byte checksum), handle (mint + destroy) and callback (one
+retained dispatch) — and `umbrella-budget --phase latency` runs all four,
+parsing `budget ` lines from each. Each probe warms up, then measures the
+direct provider symbol against the generated wrapper and prints direct, adapter
+and overhead ns/call; the script budgets all twelve rows at 1.5x. Measured
+medians (Linux aarch64): scalar 16.584/72.785 ns, buffer 113.510/170.668 ns,
+handle 132.756/193.141 ns, callback 17.889/302.420 ns (direct/adapter), all
+`[pass]` under `make budget-check`. fs/net end-to-end throughput is the
+remaining item-1 measurement.
 
 **Landed 2026-12-07 (item 3, the release gate).** `scripts/umbrella-release-gate`
 is the conjunction the plan names. It runs `test-umbrella --census` and then

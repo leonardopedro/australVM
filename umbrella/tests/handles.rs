@@ -2038,3 +2038,68 @@ fn pkg05_reload_churn_stays_bounded() {
         "{scratch_growth} adapter scratch director(ies) grew over {ROUNDS} reloads"
     );
 }
+
+/// U30: handle crossing latency (mint + destroy), measured rather than
+/// asserted. Ignored by default; `scripts/umbrella-budget --phase latency`
+/// runs it and parses the `budget ` lines.
+///
+/// The direct side calls the provider's constructor/destructor exactly as Rust
+/// declares them; the adapter side calls the generated `__new`/`__dispose`
+/// pair, which is the mediated path (slot allocation, generation check).
+#[test]
+#[ignore]
+fn adapter_crossing_latency_is_measured() {
+    let provider = hot_provider();
+    let adapter = handle_adapter("avm_hotbuild", "hot", 1, None);
+    let adapters = [GeneratedAdapter::Handle(&adapter)];
+    let built = {
+        let _build = native_build_lock();
+        umbrella::adapters::build_next(&adapters).expect("build the handle generation")
+    };
+    umbrella::adapters::load(&built).expect("load the handle generation");
+
+    let wrapper_lib = Library::open(&built.path);
+    let new = wrapper_lib.new_fn("avm_hotbuild__new");
+    let dispose = wrapper_lib.dispose_fn("avm_hotbuild__dispose");
+    let provider_lib = Library::open(&provider);
+    let ctor: extern "C" fn(i64) -> *mut libc::c_void =
+        unsafe { std::mem::transmute(provider_lib.symbol("avm_hotbuild_ctor")) };
+    let dtor: unsafe extern "C" fn(*mut libc::c_void) =
+        unsafe { std::mem::transmute(provider_lib.symbol("avm_hotbuild_dtor")) };
+
+    const N: u64 = 200_000;
+    let value = std::hint::black_box(7i64);
+    let mut out = [0i64; 2];
+    let mut acc = 0i64;
+    for _ in 0..(N / 10) {
+        let ptr = ctor(value);
+        unsafe { dtor(ptr) };
+    }
+    let start = std::time::Instant::now();
+    for _ in 0..N {
+        let ptr = ctor(std::hint::black_box(value));
+        unsafe { dtor(std::hint::black_box(ptr)) };
+        acc += ptr.is_null() as i64;
+    }
+    let direct_ns = start.elapsed().as_nanos() as f64 / N as f64;
+
+    for _ in 0..(N / 10) {
+        unsafe { new(value, out.as_mut_ptr()) };
+        unsafe { dispose(out[0], out[1]) };
+    }
+    let start = std::time::Instant::now();
+    for _ in 0..N {
+        let status = unsafe { new(std::hint::black_box(value), out.as_mut_ptr()) };
+        let disposed = unsafe { dispose(out[0], out[1]) };
+        acc += status + disposed;
+    }
+    let wrapper_ns = start.elapsed().as_nanos() as f64 / N as f64;
+    std::hint::black_box(acc);
+
+    println!("budget handle_direct_ns_per_call={direct_ns:.3}");
+    println!("budget handle_adapter_ns_per_call={wrapper_ns:.3}");
+    println!(
+        "budget handle_adapter_overhead_ns_per_call={:.3}",
+        wrapper_ns - direct_ns
+    );
+}

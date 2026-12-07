@@ -7,9 +7,10 @@ subset so a regression is a command result instead of a remembered number:
 
   build    cold / warm / no-change build of `umbrella/modules/rscrate` in an
            isolated target directory (median of `--runs`, default 3).
-  latency  one exported scalar call through the direct Rust symbol and through
-           the generated `rs_scale__adapter` wrapper, parsed from the ignored
-           `adapter_crossing_latency_is_measured` test.
+  latency  one call per transport (scalar, buffer, handle, callback) through
+           the direct Rust symbol and through its generated wrapper, parsed
+           from an ignored `adapter_crossing_latency_is_measured` test in each
+           transport's own suite.
   soak     `--runs` supervised generations of `modules/Demo.aum`, sampling the
            driver's process tree for peak RSS and file descriptors, and
            checking that no `umbrella-*` scratch entry survives the run.
@@ -62,6 +63,15 @@ UNIT = {
     "scalar_direct_ns_per_call": "ns/call",
     "scalar_adapter_ns_per_call": "ns/call",
     "scalar_adapter_overhead_ns_per_call": "ns/call",
+    "buffer_direct_ns_per_call": "ns/call",
+    "buffer_adapter_ns_per_call": "ns/call",
+    "buffer_adapter_overhead_ns_per_call": "ns/call",
+    "handle_direct_ns_per_call": "ns/call",
+    "handle_adapter_ns_per_call": "ns/call",
+    "handle_adapter_overhead_ns_per_call": "ns/call",
+    "callback_direct_ns_per_call": "ns/call",
+    "callback_adapter_ns_per_call": "ns/call",
+    "callback_adapter_overhead_ns_per_call": "ns/call",
     "soak_run_wall_s": "s",
     "soak_peak_rss_kib": "KiB",
     "soak_peak_fds": "fds",
@@ -108,6 +118,15 @@ FACTOR = {
     "scalar_direct_ns_per_call": LATENCY_FACTOR,
     "scalar_adapter_ns_per_call": LATENCY_FACTOR,
     "scalar_adapter_overhead_ns_per_call": LATENCY_FACTOR,
+    "buffer_direct_ns_per_call": LATENCY_FACTOR,
+    "buffer_adapter_ns_per_call": LATENCY_FACTOR,
+    "buffer_adapter_overhead_ns_per_call": LATENCY_FACTOR,
+    "handle_direct_ns_per_call": LATENCY_FACTOR,
+    "handle_adapter_ns_per_call": LATENCY_FACTOR,
+    "handle_adapter_overhead_ns_per_call": LATENCY_FACTOR,
+    "callback_direct_ns_per_call": LATENCY_FACTOR,
+    "callback_adapter_ns_per_call": LATENCY_FACTOR,
+    "callback_adapter_overhead_ns_per_call": LATENCY_FACTOR,
     "soak_run_wall_s": TIME_FACTOR,
     "soak_peak_rss_kib": RSS_FACTOR,
     "pkg05_cancel_peak_fds": 1.5,
@@ -158,31 +177,41 @@ def build_phase(runs, scratch):
     ]
 
 
+# One ignored probe per transport, each in the suite that already owns its
+# transport: scalar in `scalar_roundtrip`, buffer in `buffer_roundtrip`, handle
+# in `handles`, callback in `callbacks_retained`.
+LATENCY_PROBES = (
+    ("scalar_roundtrip", "scalar"),
+    ("buffer_roundtrip", "buffer"),
+    ("handles", "handle"),
+    ("callbacks_retained", "callback"),
+)
+
+
 def latency_phase(scratch):
     manifest = os.path.join(UMBRELLA_DIR, "Cargo.toml")
-    rec = run(
-        ["cargo", "test", "--offline", "--locked", "--manifest-path", manifest,
-         "--test", "scalar_roundtrip", "--", "--ignored", "--nocapture",
-         "adapter_crossing_latency_is_measured"],
-        cwd=UMBRELLA_DIR,
-    )
     found = {}
-    for name, value in re.findall(
-        r"^budget ([a-z_]+)=([0-9.]+)$", rec.stdout + rec.stderr, re.M
-    ):
-        found[name] = float(value)
-    needed = (
-        "scalar_direct_ns_per_call",
-        "scalar_adapter_ns_per_call",
-        "scalar_adapter_overhead_ns_per_call",
-    )
-    missing = [name for name in needed if name not in found]
-    if missing:
-        raise RuntimeError(
-            "the latency probe printed no %s; stdout:\n%s"
-            % (", ".join(missing), rec.stdout[-2000:])
+    for binary, kind in LATENCY_PROBES:
+        rec = run(
+            ["cargo", "test", "--offline", "--locked", "--manifest-path",
+             manifest, "--test", binary, "--", "--ignored", "--nocapture",
+             "adapter_crossing_latency_is_measured"],
+            cwd=UMBRELLA_DIR,
         )
-    return [(name, found[name]) for name in needed]
+        for name, value in re.findall(
+            r"^budget ([a-z_]+)=([0-9.]+)$", rec.stdout + rec.stderr, re.M
+        ):
+            found[name] = float(value)
+        needed = ("%s_direct_ns_per_call" % kind,
+                  "%s_adapter_ns_per_call" % kind,
+                  "%s_adapter_overhead_ns_per_call" % kind)
+        missing = [name for name in needed if name not in found]
+        if missing:
+            raise RuntimeError(
+                "the %s latency probe printed no %s; stdout:\n%s"
+                % (kind, ", ".join(missing), rec.stdout[-2000:])
+            )
+    return [(name, found[name]) for name in UNIT if name in found]
 
 
 def _proc_tree(pid):

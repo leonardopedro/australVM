@@ -4158,9 +4158,21 @@ build, rscrate in an isolated target dir
   warm        0.049 s
   no change   0.050 s
 scalar crossing, 1,000,000 calls
-  direct      15.998 ns/call
-  adapter     72.893 ns/call
-  overhead    56.894 ns/call
+  direct      16.584 ns/call
+  adapter     72.785 ns/call
+  overhead    56.201 ns/call
+buffer crossing (8-byte checksum), 1,000,000 calls
+  direct     113.510 ns/call
+  adapter    170.668 ns/call
+  overhead    57.158 ns/call
+handle mint + destroy, 200,000 calls
+  direct     132.756 ns/call
+  adapter    193.141 ns/call
+  overhead    60.385 ns/call
+callback dispatch (retained), 1,000,000 calls
+  direct      17.889 ns/call
+  adapter    302.420 ns/call
+  overhead   284.531 ns/call
 soak, 3 supervised Demo generations
   wall        4.297 s/run (median)
   peak RSS    410132 KiB (process tree)
@@ -4200,8 +4212,20 @@ per-generation growth, not zero. `PKG05` runs the churn phase in the `package`
 lane (required, 24.9 s measured), which makes that lane non-empty; the census
 is now 58 required cases across 8 lanes.
 
-**Not measured yet.** Buffer/handle/callback crossing latency (only the scalar
-path has a probe), and fs/net end-to-end throughput. Cancellation churn covers
+**Buffer, handle and callback crossing (2026-12-07).** Each transport has its
+own ignored probe in the suite that already owns it, and `umbrella-budget
+--phase latency` runs all four: scalar (`scalar_roundtrip`), buffer
+(`buffer_roundtrip`, an 8-byte checksum), handle (`handles`, mint + destroy so
+the slot allocator and the destructor are both in the loop) and callback
+(`callbacks_retained`, one retained dispatch through the generation check and
+trampoline). The direct side is the provider symbol as Rust declares it; the
+adapter side is the generated wrapper. Measured medians are in the block above
+and in `budget.tsv`; all twelve latency rows pass their 1.5x bounds. The
+callback path is the expensive one by design — 284.5 ns of overhead is the
+generation check plus the trampoline — while buffer and handle crossings cost
+about one extra indirect call (~57–60 ns).
+
+**Not measured yet.** fs/net end-to-end throughput. Cancellation churn covers
 the supervised deadline path, not a mid-generation in-process abort (the
 synchronous call model has no such cancellation). The budgets are a single-host
 tripwire, not a cross-platform guarantee, and they are not yet wired into
