@@ -124,10 +124,26 @@ JOBS="${W3_DRIFT_JOBS:-1}"
 # ── helpers ────────────────────────────────────────────────────────────────
 # `$cw` is the case's own scratch dir and `TMPDIR` its own temporary root, so a
 # case never sees another case's files or the gate's `mktemp -d` results.
+# A case is one whole gate run, so a gate that never finishes used to hang the
+# whole sweep — and with it `make test` and the concurrency group it holds. The
+# bound is per case: measured 2026-12-07, one run is 222 s on a 12-core host, and
+# two concurrent runs cost the same 222/224 s, so `W3_DRIFT_CASE_TIMEOUT` (900 s
+# by default, ~4x the measurement) only ever fires on a run that is not
+# progressing. `timeout` exits 124, which is not the exit 1 a control expects, so
+# a timed-out case fails *as that case*, by name, instead of stopping the sweep.
+W3_DRIFT_CASE_TIMEOUT="${W3_DRIFT_CASE_TIMEOUT:-900}"
+case_timeout() {
+    if command -v timeout >/dev/null 2>&1; then
+        timeout "$W3_DRIFT_CASE_TIMEOUT" "$@"
+    else
+        "$@"
+    fi
+}
+
 gate_run() {   # log, then VAR=value … for the gate's environment
     local log="$1"; shift
     local rc=0 dir n
-    ( cd "$ROOT" && env "$@" bash scripts/verify-invariants ) >"$log" 2>&1 || rc=$?
+    ( cd "$ROOT" && case_timeout env "$@" bash scripts/verify-invariants ) >"$log" 2>&1 || rc=$?
     # Kept per run: a case that runs the gate twice keeps both logs, numbered in
     # the order they ran, instead of the second overwriting the first.
     dir="$RUN_DIR/$CASE"

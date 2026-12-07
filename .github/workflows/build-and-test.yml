@@ -44,6 +44,11 @@ env:
 concurrency:
   group: build-and-test-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  # The queue is only as good as the bound on the run in it: `make test` measured
+  # 101-121 min on 2026-12-06, so the "~80 min window" this comment used to
+  # assume no longer holds and a run holds the group for ~3 h. That makes the
+  # step and job `timeout-minutes` above load-bearing for every *other* push, not
+  # just for the run that overruns.
 
 jobs:
   # ── Upstream OCaml CI, migrated from nix-shell (23.05) to the flake ─
@@ -51,6 +56,11 @@ jobs:
   # every binary, so this job needs the same sibling checkouts as jit-stack
   # and LD_LIBRARY_PATH for every step that runs the `austral` binary.
   build-and-test-linux:
+    # The job's own ceiling, above the step bounds above: `make test` (150) plus
+    # the U28 lanes, `make bridge` and the packaging steps measured ~3 h on
+    # 2026-12-06, so 300 leaves room for a slow runner but not for a hang — the
+    # default 360 would have let one stuck step hold the queue for six hours.
+    timeout-minutes: 300
     strategy:
       fail-fast: true
 
@@ -134,7 +144,20 @@ jobs:
       # of output and the log answers 403. Publish the tail and the control
       # lines that reported a failure as an annotation, same escape rules as
       # the `make bridge` step, and keep the step's own exit status.
+      #
+      # `timeout-minutes` is the bound the step did not have, and it is not a
+      # guess about a defect: this step measured 101-121 min on 2026-12-06 (the
+      # controls now really run — `w3-drift-controls` batches whole gate runs,
+      # each 222 s when measured alone), so a run that has *not* finished by 150
+      # min is not progressing. Without the bound a stuck step held the
+      # `build-and-test-refs/heads/master` concurrency group until GitHub's 6 h
+      # job cap, cancelling every later push's run and leaving master without a
+      # verdict at all (2026-12-07: run 47772855081 sat here past two hours and
+      # three later pushes queued behind it). Each gate run inside the sweep is
+      # separately bounded by `w3-drift-controls`' `W3_DRIFT_CASE_TIMEOUT`
+      # (900 s), which names the stuck case instead of just the step.
       - name: make test
+        timeout-minutes: 150
         run: |
           set +e
           out=$(nix develop -c bash -c 'export UNFER_LOGOS_BIN=$PWD/../unfer/target/release/logos; make test' 2>&1)
