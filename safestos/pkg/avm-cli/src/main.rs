@@ -235,8 +235,24 @@ COMMANDS (implemented over the real subsystems):
                                origin. Prints each bound address, then
                                serves until interrupted.
   deploy <manifest-hex> --remote LOCATOR --root DIR [--ca-file PEM]
+        [--bundle FILE --sign SEED --epoch N --claim-out FILE]
+        [--claim FILE --trust KEY...] [--max-age S] [--clock-skew S]
+        [--require FIELD=CLASS]... [--payload-out FILE] [--now T]
                                materialize the manifest's immutable packs
-                               under DIR and atomically switch DIR/current
+                               under DIR and atomically switch DIR/current.
+                               With --bundle/--sign it signs the emitted
+                               bundle manifest into an ML-DSA-65 claim; with
+                               --claim/--trust it refuses a bad signature,
+                               stale/future claim, unknown evidence class or
+                               a field the payload neither claims nor names
+                               unbound — before anything is switched.
+  claim sign --bundle FILE --sign SEED --epoch N --claim-out FILE
+        [--issued-unix T]      sign a bundle payload into an ML-DSA-65 claim
+  claim verify (--claim FILE | FILE) --trust KEY...
+        [--epoch N] [--max-age S] [--clock-skew S] [--now T]
+        [--require FIELD=CLASS]... [--payload-out FILE]
+                               the D24 gate alone: signature, freshness and
+                               the payload's evidence/unbound coverage
   rollback --root DIR           switch DIR/current to the predecessor
   deployment-status --root DIR  the active deployment as JSON
 ";
@@ -432,6 +448,7 @@ fn run(argv: &[String]) -> Result<Option<String>, i32> {
         "pull" => cmd_pull(&ctx, args),
         "serve" => cmd_serve(&ctx, args),
         "deploy" => cmd_deploy(&ctx, args),
+        "claim" => cmd_claim(&ctx, args),
         "rollback" => cmd_rollback(&ctx, args),
         "deployment-status" => cmd_deployment_status(&ctx, args),
         "help" | "--help" | "-h" => {
@@ -789,7 +806,7 @@ fn cmd_put(ctx: &Ctx, args: &[String]) -> Result<String, String> {
     if let Some(seed_hex) = flag(args, "--sign") {
         let seed_bytes = unhex(seed_hex).map_err(|e| format!("bad --sign seed: {e}"))?;
         let key = signing_key_from_seed(&seed_bytes);
-        sign_manifest(&mut manifest, &key);
+        sign_manifest(&mut manifest, &key).map_err(|e| e.to_string())?;
         store.put_manifest(&manifest).map_err(|e| e.to_string())?;
     }
     let id = manifest.identity_digest();
@@ -1488,25 +1505,27 @@ fn cmd_load(ctx: &Ctx, args: &[String]) -> Result<String, String> {
     }
 
     // A provider contributes executable text, so its layout is not enough:
-    // every provider is checked against its builder's Ed25519 public key
+    // every provider is checked against its builder's ML-DSA-65 public key
     // (`--key`), and so is the owner when a key is supplied. A provider with
     // no key is refused rather than trusted by structure alone.
-    let key: Option<[u8; 32]> = match flag(args, "--key") {
+    let key: Option<Vec<u8>> = match flag(args, "--key") {
         Some(h) => {
-            let raw = unhex(h).map_err(|e| format!("bad --key: {e}"))?;
-            let k: [u8; 32] = raw.try_into().map_err(|_| {
-                format!(
-                    "--key must be 32 bytes of hex (64 hex chars), got {}",
-                    h.len()
-                )
-            })?;
-            Some(k)
+            let raw = unhex_bytes(h).map_err(|e| format!("bad --key: {e}"))?;
+            if raw.len() != avm_exec::cell_builder::ML_DSA_65_VERIFYING_KEY_LEN {
+                return Err(format!(
+                    "--key must be a hex-encoded ML-DSA-65 verifying key ({} bytes, {} hex chars), got {}",
+                    avm_exec::cell_builder::ML_DSA_65_VERIFYING_KEY_LEN,
+                    avm_exec::cell_builder::ML_DSA_65_VERIFYING_KEY_LEN * 2,
+                    raw.len()
+                ));
+            }
+            Some(raw)
         }
         None => None,
     };
     if !sources.is_empty() && key.is_none() {
         return Err(
-            "providers need --key <pubkey-hex32>: a provider contributes \
+            "providers need --key <ml-dsa-65-pubkey-hex>: a provider contributes \
              executable text, so it is signature-checked, never trusted by layout alone"
                 .to_string(),
         );
@@ -1810,7 +1829,7 @@ fn cmd_build(ctx: &Ctx, args: &[String]) -> Result<String, String> {
         .put_buffer_with_closure(&name, &version, &cell, Some(drv), closure)
         .map_err(|e| e.to_string())?;
     let signing = signing_key_from_seed(&seed);
-    sign_manifest(&mut manifest, &signing);
+    sign_manifest(&mut manifest, &signing).map_err(|e| e.to_string())?;
     let id = store.put_manifest(&manifest).map_err(|e| e.to_string())?;
 
     let wrote = match flag(args, "-o") {
@@ -1830,7 +1849,7 @@ fn cmd_build(ctx: &Ctx, args: &[String]) -> Result<String, String> {
         "sources": pos,
         "totality": totality,
         "cell_bytes": cell.len(),
-        "pubkey": hex(&signing.verifying_key().to_bytes()),
+        "pubkey": hex(&avm_cas::crypto::verifying_key_bytes(&signing)),
         "arch": doc.arch,
         "functions": doc.functions.len(),
         "imports": doc.imports.len(),
@@ -2590,7 +2609,12 @@ fn push_packs(ctx: &Ctx, args: &[String], id: &Digest) -> Result<String, String>
     let signer = match flag(args, "--pack-key") {
         Some(seed) => {
             let raw = unhex(seed).map_err(|e| format!("bad --pack-key: {e}"))?;
-            Some(signing_key_from_seed(&raw))
+            let seed: [u8; 32] = raw
+                .try_into()
+                .map_err(|_| "--pack-key needs a 32-byte seed (64 hex chars)".to_string())?;
+            // Pack signatures are still Ed25519; only manifests and `.avm`
+            // cells moved to ML-DSA-65.
+            Some(avm_cas::pack::signing_key(&seed))
         }
         None => None,
     };
@@ -2905,16 +2929,165 @@ fn cmd_serve(_ctx: &Ctx, args: &[String]) -> Result<String, String> {
     Ok(String::new())
 }
 
+/// Sign an emitted bundle payload (`umbrella --emit-bundle-manifest`) into a
+/// D24 ML-DSA-65 envelope. Shared by `deploy --bundle/--sign` and `claim sign`.
+fn sign_bundle_claim(args: &[String]) -> Result<serde_json::Value, String> {
+    let path = flag(args, "--bundle").ok_or_else(|| "--sign needs --bundle <payload>".to_string())?;
+    let seed_hex = flag(args, "--sign").ok_or_else(|| "--bundle needs --sign <seed-hex32>".to_string())?;
+    let payload = std::fs::read(path).map_err(|e| format!("read bundle {path}: {e}"))?;
+    let seed = unhex(seed_hex).map_err(|e| format!("bad --sign seed: {e}"))?;
+    let key = avm_manifest::claim::signing_key_from_seed(&seed)
+        .map_err(|e| format!("bad --sign seed: {e}"))?;
+    let epoch = parse_claim_u64(args, "--epoch")?.ok_or_else(|| {
+        "--sign needs --epoch (the policy epoch goes into the claim)".to_string()
+    })?;
+    let issued_unix = parse_claim_u64(args, "--issued-unix")?.unwrap_or_else(now_unix);
+    let out = flag(args, "--claim-out").ok_or_else(|| {
+        "--sign needs --claim-out <file> for the signed envelope".to_string()
+    })?;
+    let frame = avm_manifest::claim::sign_claim(&payload, epoch, issued_unix, &key);
+    std::fs::write(out, &frame).map_err(|e| format!("write claim {out}: {e}"))?;
+    Ok(serde_json::json!({
+        "signed": out,
+        "pubkey": avm_cas::engine::hex(&avm_manifest::verifying_key_bytes(&key)),
+        "claim_sha256": avm_cas::engine::hex(blake3::hash(&frame).as_bytes()),
+        "payload_sha256": avm_cas::engine::hex(blake3::hash(&payload).as_bytes()),
+        "epoch": epoch,
+        "issued_unix": issued_unix,
+        "algorithm": "ml-dsa-65",
+    }))
+}
+
+/// Verify one claim: signature, trust set, epoch, freshness, then the payload's
+/// evidence classes and `unbound` coverage. Shared by `deploy --claim` and
+/// `claim verify`.
+fn verify_bundle_claim(args: &[String], path: &str) -> Result<serde_json::Value, String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("read claim {path}: {e}"))?;
+    let trusted = all_flags(args, "--trust")
+        .into_iter()
+        .map(|h| unhex_bytes(h).map_err(|e| format!("bad --trust key: {e}")))
+        .collect::<Result<Vec<Vec<u8>>, String>>()?;
+    if trusted.is_empty() {
+        return Err(
+            "--claim needs at least one --trust <ml-dsa-65-pubkey-hex>: an empty trust set \
+             trusts nothing (a key embedded in the claim never vouches for itself)"
+                .to_string(),
+        );
+    }
+    let requirements = avm_manifest::claim::ClaimRequirements {
+        trusted_keys: &trusted,
+        required_epoch: parse_claim_u64(args, "--epoch")?,
+        max_age_secs: parse_claim_u64(args, "--max-age")?,
+        now_unix: parse_claim_u64(args, "--now")?.unwrap_or_else(now_unix),
+        clock_skew_secs: parse_claim_u64(args, "--clock-skew")?.unwrap_or(0),
+    };
+    let envelope = avm_manifest::claim::verify_claim(&bytes, &requirements)
+        .map_err(|e| format!("claim refused: {e}"))?;
+
+    let required: Vec<(String, avm_manifest::evidence::EvidenceClass)> =
+        all_flags(args, "--require")
+            .into_iter()
+            .map(|spec| {
+                let (field, class) = spec.split_once('=').ok_or_else(|| {
+                    "--require needs FIELD=CLASS (e.g. cps=symbolic-invariant-proved)"
+                        .to_string()
+                })?;
+                let class = avm_manifest::evidence::EvidenceClass::parse(class)
+                    .ok_or_else(|| format!("--require names unknown class `{class}`"))?;
+                Ok((field.to_string(), class))
+            })
+            .collect::<Result<_, String>>()?;
+    let required_refs: Vec<(&str, avm_manifest::evidence::EvidenceClass)> = required
+        .iter()
+        .map(|(field, class)| (field.as_str(), *class))
+        .collect();
+    let summary = avm_manifest::evidence::verify_payload(
+        envelope.payload,
+        &avm_manifest::evidence::PayloadRequirements::at_least(&required_refs),
+    )
+    .map_err(|e| format!("claim refused: {e}"))?;
+
+    if let Some(out) = flag(args, "--payload-out") {
+        std::fs::write(out, envelope.payload)
+            .map_err(|e| format!("write payload {out}: {e}"))?;
+    }
+    Ok(serde_json::json!({
+        "verified": path,
+        "claim_sha256": avm_cas::engine::hex(blake3::hash(&bytes).as_bytes()),
+        "payload_sha256": avm_cas::engine::hex(blake3::hash(envelope.payload).as_bytes()),
+        "payload_bytes": envelope.payload.len(),
+        "epoch": envelope.epoch,
+        "issued_unix": envelope.issued_unix,
+        "claims": summary.claims.iter().map(|c| serde_json::json!({
+            "field": c.field,
+            "class": c.class.as_str(),
+        })).collect::<Vec<_>>(),
+        "unbound": summary.unbound,
+    }))
+}
+
+/// `claim sign|verify` — the same gate `deploy` runs, without a deployment.
+/// This is what the D24 claim-manifest CI job and an operator's review use.
+fn cmd_claim(_ctx: &Ctx, args: &[String]) -> Result<String, String> {
+    let Some(sub) = args.first() else {
+        return Err("claim needs `sign` or `verify`".to_string());
+    };
+    let rest = &args[1..];
+    let report = match sub.as_str() {
+        "sign" => sign_bundle_claim(rest)?,
+        "verify" => {
+            let path = flag(rest, "--claim")
+                .or_else(|| positionals(rest).first().copied())
+                .ok_or_else(|| "claim verify needs an envelope (`--claim FILE`)".to_string())?;
+            verify_bundle_claim(rest, path)?
+        }
+        other => return Err(format!("claim subcommand `{other}` is not sign or verify")),
+    };
+    Ok(report.to_string())
+}
+
+/// `deploy` — the deployment gate.
+///
+/// Besides switching `current` to a manifest's packs, this is where a D24
+/// claim is signed or checked, and both happen *before* the switch:
+///
+/// * `--bundle FILE --sign SEED --epoch N` signs the emitted bundle manifest
+///   (`umbrella --emit-bundle-manifest`) into an ML-DSA-65 envelope, written
+///   to `--claim-out`;
+/// * `--claim FILE --trust KEY...` verifies an envelope: signature by a
+///   trusted key, policy epoch, age (stale) and future skew, then the
+///   payload's evidence classes and `unbound` coverage.
+///
+/// A refusal exits non-zero with the reason and leaves the deployment root
+/// untouched, so a stale or untrusted claim cannot become `current`.
 fn cmd_deploy(_ctx: &Ctx, args: &[String]) -> Result<String, String> {
     let id_hex = positionals(args)
         .first()
         .copied()
         .ok_or_else(|| "deploy needs a manifest hash".to_string())?;
     let id = unhex(id_hex).map_err(|e| e.to_string())?;
+
+    let mut claim_report: Option<serde_json::Value> = None;
+
+    // 1. Sign an emitted payload, if asked. The signer's clock and epoch are
+    //    inside the signed message, so the verifier's freshness decision is
+    //    the signer's and cannot be edited afterwards.
+    match (flag(args, "--bundle"), flag(args, "--sign")) {
+        (Some(_), Some(_)) => claim_report = Some(sign_bundle_claim(args)?),
+        (None, None) => {}
+        _ => return Err("--bundle and --sign must be given together".to_string()),
+    }
+
+    // 2. Verify a claim, if asked. Nothing about the deployment moves until
+    //    the signature, freshness and the payload's evidence all pass.
+    if let Some(path) = flag(args, "--claim") {
+        claim_report = Some(verify_bundle_claim(args, path)?);
+    }
+
     let repo = pack_repo_from(args)?;
     let deployment = Deployment::open(deployment_root(args)?);
     let report = block_on(deployment.deploy(&repo, &id)).map_err(|e| e.to_string())?;
-    Ok(serde_json::json!({
+    let mut out = serde_json::json!({
         "deployment": report.deployment,
         "manifest": hex(&report.manifest),
         "name": report.name,
@@ -2926,8 +3099,37 @@ fn cmd_deploy(_ctx: &Ctx, args: &[String]) -> Result<String, String> {
         "reused": report.reused,
         "remote": repo.label(),
         "note": "immutable packs are fetched once and shared; current is switched by one rename",
-    })
-    .to_string())
+    });
+    if let Some(claim) = claim_report {
+        out["claim"] = claim;
+    }
+    Ok(out.to_string())
+}
+
+/// Every value of a repeatable flag, in argv order.
+fn all_flags<'a>(args: &'a [String], name: &str) -> Vec<&'a str> {
+    args.iter()
+        .enumerate()
+        .filter(|(_, a)| a.as_str() == name)
+        .filter_map(|(i, _)| args.get(i + 1).map(String::as_str))
+        .collect()
+}
+
+fn parse_claim_u64(args: &[String], name: &str) -> Result<Option<u64>, String> {
+    match flag(args, name) {
+        Some(value) => value
+            .parse::<u64>()
+            .map(Some)
+            .map_err(|e| format!("{name} must be an unsigned integer: {e}")),
+        None => Ok(None),
+    }
+}
+
+fn now_unix() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 fn cmd_rollback(_ctx: &Ctx, args: &[String]) -> Result<String, String> {
@@ -3012,17 +3214,38 @@ fn store_cell_by_derivation(ctx: &Ctx, name: &str, drv: &[u8; 32]) -> Result<Vec
 
 /// Signature trust a command was asked to enforce (Sprint 6.3). `require`
 /// demands a valid signature; `signers` additionally demands that a listed
-/// Ed25519 key signed it. Empty + false is the legacy permissive mode.
+/// ML-DSA-65 key signed it. Empty + false is the legacy permissive mode.
 #[derive(Debug, Default, Clone)]
 struct TrustOpts {
     require: bool,
-    signers: Vec<[u8; 32]>,
+    signers: Vec<Vec<u8>>,
 }
 
 impl TrustOpts {
     fn is_enforced(&self) -> bool {
         self.require || !self.signers.is_empty()
     }
+}
+
+/// Decode a hex string of any even length. `engine::unhex` is the 32-byte
+/// digest decoder; an ML-DSA-65 verifying key is 1952 bytes, so key flags
+/// need their own reader.
+fn unhex_bytes(s: &str) -> Result<Vec<u8>, String> {
+    if s.len() % 2 != 0 {
+        return Err(format!("hex string has an odd length ({})", s.len()));
+    }
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for pair in bytes.chunks_exact(2) {
+        let hi = (pair[0] as char)
+            .to_digit(16)
+            .ok_or_else(|| "non-hex character".to_string())? as u8;
+        let lo = (pair[1] as char)
+            .to_digit(16)
+            .ok_or_else(|| "non-hex character".to_string())? as u8;
+        out.push((hi << 4) | lo);
+    }
+    Ok(out)
 }
 
 fn trust_from(args: &[String]) -> Result<TrustOpts, String> {
@@ -3033,10 +3256,18 @@ fn trust_from(args: &[String]) -> Result<TrustOpts, String> {
     let mut i = 0;
     while i < args.len() {
         if args[i] == "--allow-signer" {
-            let h = args
-                .get(i + 1)
-                .ok_or_else(|| "--allow-signer needs a 32-byte hex public key".to_string())?;
-            let raw = unhex(h).map_err(|e| format!("bad --allow-signer: {e}"))?;
+            let h = args.get(i + 1).ok_or_else(|| {
+                "--allow-signer needs a hex-encoded ML-DSA-65 verifying key".to_string()
+            })?;
+            let raw = unhex_bytes(h).map_err(|e| format!("bad --allow-signer: {e}"))?;
+            if raw.len() != avm_exec::cell_builder::ML_DSA_65_VERIFYING_KEY_LEN {
+                return Err(format!(
+                    "--allow-signer must be {} bytes of hex ({} hex chars), got {}",
+                    avm_exec::cell_builder::ML_DSA_65_VERIFYING_KEY_LEN,
+                    avm_exec::cell_builder::ML_DSA_65_VERIFYING_KEY_LEN * 2,
+                    raw.len()
+                ));
+            }
             trust.signers.push(raw);
             i += 2;
         } else {
@@ -3062,8 +3293,11 @@ fn check_manifest_trust(manifest: &Manifest, trust: &TrustOpts) -> Result<(), St
         }
     }
     if !trust.signers.is_empty() {
-        let pk = manifest.pubkey.expect("signed manifest carries its key");
-        if !trust.signers.contains(&pk) {
+        let pk = manifest
+            .pubkey
+            .as_ref()
+            .expect("signed manifest carries its key");
+        if !trust.signers.iter().any(|trusted| trusted == pk) {
             return Err(format!(
                 "manifest {} is signed by untrusted key {}",
                 hex(&manifest.identity_digest()),
@@ -3561,7 +3795,7 @@ mod tests {
         let mut m = store
             .put_buffer("mid", "1", b"built-mid", Some(mid_id))
             .unwrap();
-        avm_cas::crypto::sign_manifest(&mut m, &signing_key_from_seed(&[1u8; 32]));
+        avm_cas::crypto::sign_manifest(&mut m, &signing_key_from_seed(&[1u8; 32])).unwrap();
         store.put_manifest(&m).unwrap();
 
         let e2 = cmd_eval(&ts.ctx, &[plan_path.display().to_string()]).unwrap();
@@ -4032,12 +4266,13 @@ mod tests {
         assert_eq!(view.arch_str().unwrap(), "x86_64");
         assert_eq!(view.symdef("run").unwrap().len as usize, 6);
         assert_eq!(view.capability_table, serde_json::json!(["net"]));
-        let key = ed25519_dalek::SigningKey::from_bytes(&seed);
-        view.verify_signature(&key.verifying_key().to_bytes())
+        let key = avm_cas::crypto::signing_key_from_seed(&seed);
+        let verifying = avm_cas::crypto::verifying_key_bytes(&key);
+        view.verify_signature(&verifying)
             .expect("cell signature must verify against the builder key");
         assert_eq!(
             v["pubkey"],
-            hex(&key.verifying_key().to_bytes()),
+            hex(&verifying),
             "the report names the public half, so a loader can verify"
         );
 
@@ -4522,9 +4757,9 @@ cp '{plan}' "$PLAN"
         );
         let allow = ts._dir.path().join("allow.cedar");
         write(&allow, b"permit(principal, action, resource);\n");
-        let key = hex(&ed25519_dalek::SigningKey::from_bytes(&[9u8; 32])
-            .verifying_key()
-            .to_bytes());
+        let key = hex(&avm_cas::crypto::verifying_key_bytes(
+            &avm_cas::crypto::signing_key_from_seed(&[9u8; 32]),
+        ));
         let base = [
             owner.display().to_string(),
             "--policy".into(),
@@ -4561,9 +4796,9 @@ cp '{plan}' "$PLAN"
 
         // Wrong key: the signature, not the layout, refuses it.
         let mut wrong = base.clone();
-        *wrong.last_mut().unwrap() = hex(&ed25519_dalek::SigningKey::from_bytes(&[7u8; 32])
-            .verifying_key()
-            .to_bytes());
+        *wrong.last_mut().unwrap() = hex(&avm_cas::crypto::verifying_key_bytes(
+            &avm_cas::crypto::signing_key_from_seed(&[7u8; 32]),
+        ));
         let err = cmd_load(&ts.ctx, &wrong).unwrap_err();
         assert!(
             err.contains("store:lib") && err.contains("signature"),
@@ -5871,6 +6106,208 @@ cp '{plan}' "$PLAN"
         )
         .unwrap();
         assert_eq!(status["manifest"], ids[0]);
+    }
+
+    fn claim_payload() -> Vec<u8> {
+        let fields = [
+            "module",
+            "profile",
+            "schema",
+            "sources",
+            "features",
+            "grants",
+            "cps",
+            "provider",
+            "adapters",
+            "exports",
+        ];
+        let evidence: serde_json::Map<String, serde_json::Value> = fields
+            .into_iter()
+            .map(|field| {
+                (
+                    field.to_string(),
+                    serde_json::json!({
+                        "class": "runtime-tested",
+                        "assumptions": ["measured from these bytes"],
+                        "gaps": [],
+                    }),
+                )
+            })
+            .collect();
+        let mut root = serde_json::json!({
+            "format": "umbrella-bundle/2",
+            "signing": {"format": "avm-manifest", "signed": false},
+            "evidence": evidence,
+            "unbound": [
+                "approved_statements",
+                "object_capture_sha256",
+                "policy_epoch",
+                "proof_artifacts",
+                "theory",
+            ],
+        });
+        for field in fields {
+            root[field] = serde_json::json!("present");
+        }
+        serde_json::to_vec(&root).unwrap()
+    }
+
+    /// D24 item 3: deploy signs an emitted payload, and a deployment refuses
+    /// a stale, untrusted or over-claimed claim before `current` moves.
+    #[test]
+    fn deploy_signs_and_refuses_a_stale_or_untrusted_claim() {
+        let src = TempStore::new();
+        let mut ids = Vec::new();
+        for (name, body) in [
+            ("one.bin", b"first".as_slice()),
+            ("two.bin", b"second".as_slice()),
+        ] {
+            let f = src._dir.path().join(name);
+            write(&f, body);
+            ids.push(
+                cmd_put(&src.ctx, &[f.display().to_string()])
+                    .unwrap()
+                    .split_whitespace()
+                    .next()
+                    .unwrap()
+                    .to_string(),
+            );
+        }
+        let remote = tempfile::tempdir().unwrap();
+        let spec = format!("fs:{}", remote.path().display());
+        for id in &ids {
+            cmd_push(&src.ctx, &[id.clone(), "--remote".into(), spec.clone()]).unwrap();
+        }
+        let root = tempfile::tempdir().unwrap();
+        let root_arg = root.path().display().to_string();
+
+        let seed = [0x42u8; 32];
+        let key = avm_manifest::claim::signing_key_from_seed(&seed).unwrap();
+        let trusted = avm_cas::engine::hex(&avm_manifest::verifying_key_bytes(&key));
+        let other = avm_cas::engine::hex(&avm_manifest::verifying_key_bytes(
+            &avm_manifest::claim::signing_key_from_seed(&[0x43u8; 32]).unwrap(),
+        ));
+
+        let bundle = src._dir.path().join("bundle.json");
+        std::fs::write(&bundle, claim_payload()).unwrap();
+        let claim = src._dir.path().join("claim.avmc");
+
+        let deploy = |extra: &[String]| {
+            let mut args = vec![
+                ids[1].clone(),
+                "--remote".into(),
+                spec.clone(),
+                "--root".into(),
+                root_arg.clone(),
+            ];
+            args.extend_from_slice(extra);
+            cmd_deploy(&src.ctx, &args)
+        };
+
+        // Sign the emitted payload into an envelope while deploying.
+        let signed = deploy(&[
+            "--bundle".into(),
+            bundle.display().to_string(),
+            "--sign".into(),
+            avm_cas::engine::hex(&seed),
+            "--epoch".into(),
+            "7".into(),
+            "--issued-unix".into(),
+            "1000".into(),
+            "--claim-out".into(),
+            claim.display().to_string(),
+        ])
+        .unwrap();
+        let signed: serde_json::Value = serde_json::from_str(&signed).unwrap();
+        assert_eq!(signed["claim"]["epoch"], 7);
+        assert!(claim.exists(), "the envelope was written");
+
+        // A trusted, fresh claim with the required epoch passes.
+        let verified = deploy(&[
+            "--claim".into(),
+            claim.display().to_string(),
+            "--trust".into(),
+            trusted.clone(),
+            "--epoch".into(),
+            "7".into(),
+            "--max-age".into(),
+            "100".into(),
+            "--now".into(),
+            "1050".into(),
+        ])
+        .unwrap();
+        let verified: serde_json::Value = serde_json::from_str(&verified).unwrap();
+        assert_eq!(verified["claim"]["payload_bytes"], claim_payload().len());
+        assert_eq!(verified["claim"]["claims"].as_array().unwrap().len(), 10);
+        assert_eq!(verified["claim"]["unbound"].as_array().unwrap().len(), 5);
+
+        // Stale: the same claim at a later clock is refused, and `current`
+        // does not move back to the first deployment.
+        let stale = deploy(&[
+            "--claim".into(),
+            claim.display().to_string(),
+            "--trust".into(),
+            trusted.clone(),
+            "--max-age".into(),
+            "100".into(),
+            "--now".into(),
+            "2000".into(),
+        ])
+        .unwrap_err();
+        assert!(stale.contains("stale"), "{stale}");
+
+        // Untrusted: a key not in the trust set is refused even though the
+        // signature is valid for its embedded key.
+        let untrusted = deploy(&[
+            "--claim".into(),
+            claim.display().to_string(),
+            "--trust".into(),
+            other,
+            "--now".into(),
+            "1050".into(),
+        ])
+        .unwrap_err();
+        assert!(untrusted.contains("not trusted"), "{untrusted}");
+
+        // Over-claimed: a symbolic floor on a runtime-tested payload.
+        let over = deploy(&[
+            "--claim".into(),
+            claim.display().to_string(),
+            "--trust".into(),
+            trusted.clone(),
+            "--now".into(),
+            "1050".into(),
+            "--require".into(),
+            "cps=symbolic-invariant-proved".into(),
+        ])
+        .unwrap_err();
+        assert!(over.contains("symbolic-invariant-proved"), "{over}");
+
+        // A flipped byte inside the signed payload fails the signature check.
+        // Build the envelope directly so the forged bytes never reach a
+        // deployment root.
+        let mut bytes = avm_manifest::claim::sign_claim(&claim_payload(), 7, 1000, &key);
+        let payload_at = bytes.len() - 3309 - 1952 - 4 - 4 - 1;
+        bytes[payload_at] ^= 1;
+        let forged = src._dir.path().join("forged.avmc");
+        std::fs::write(&forged, &bytes).unwrap();
+        let bad_sig = deploy(&[
+            "--claim".into(),
+            forged.display().to_string(),
+            "--trust".into(),
+            trusted,
+            "--now".into(),
+            "1050".into(),
+        ])
+        .unwrap_err();
+        assert!(bad_sig.contains("signature"), "{bad_sig}");
+
+        // The successful deployment is still the active one.
+        let status: serde_json::Value = serde_json::from_str(
+            &cmd_deployment_status(&src.ctx, &["--root".into(), root_arg]).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(status["manifest"], ids[1]);
     }
 
     #[test]

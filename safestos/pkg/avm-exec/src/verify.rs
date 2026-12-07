@@ -309,7 +309,7 @@ mod tests {
     /// will not lay that out (it refuses an offset past the laid-out text), so
     /// the fixture is written here, signed the same way the builder signs.
     fn cell_with_reloc_at(offset: u64, symbol: &str) -> Vec<u8> {
-        use ed25519_dalek::Signer;
+        use ml_dsa::{KeyInit, MlDsa65, SignatureEncoding, Signer, SigningKey};
         let text_len = 4096usize;
         let mut text = vec![0u8; text_len];
         text[..4].copy_from_slice(&BTI_C.to_le_bytes());
@@ -317,7 +317,7 @@ mod tests {
         let caps = br#"{"capabilities":[]}"#;
         let mut b: Vec<u8> = Vec::new();
         b.extend_from_slice(b"AVMC");
-        b.extend_from_slice(&1u16.to_le_bytes());
+        b.extend_from_slice(&crate::cell_builder::AVMC_VERSION.to_le_bytes());
         b.extend_from_slice(&2u16.to_le_bytes()); // aarch64
         b.extend_from_slice(&[1u8; 32]);
         b.extend_from_slice(&(caps.len() as u32).to_le_bytes());
@@ -338,8 +338,8 @@ mod tests {
             b.extend_from_slice(&(s.len() as u32).to_le_bytes());
             b.extend_from_slice(s.as_bytes());
         }
-        let key = ed25519_dalek::SigningKey::from_bytes(&SEED);
-        b.extend_from_slice(&key.sign(&b).to_bytes());
+        let key = SigningKey::<MlDsa65>::new_from_slice(&SEED).expect("32-byte seed");
+        b.extend_from_slice(key.sign(&b).to_bytes().as_slice());
         b
     }
 

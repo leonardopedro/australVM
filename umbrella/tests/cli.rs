@@ -333,6 +333,85 @@ fn a_non_utf8_path_reaches_the_front_end_unchanged() {
     );
 }
 
+/// U26: a project's `compile` block is the hardened profile's request, and it
+/// must reach the compiler as explicit flags and environment — not be recorded
+/// and dropped. The prebuilt provider is the same fixture the path test uses,
+/// so the run passes load admission and reaches the front-end, whose recorded
+/// argv/env is the oracle.
+#[test]
+fn a_project_compile_block_reaches_the_front_end_as_flags() {
+    let dir = scratch("compile-block");
+    let so = build_stageprobe(&dir);
+    let project = dir.join("project.json");
+    std::fs::write(
+        &project,
+        serde_json::json!({
+            "schema": 1,
+            "profile": "dev",
+            "module": {"name": "probe", "sources": ["unused.aum"]},
+            "build": {"allowed": false},
+            "load": {"allowed": true, "providers": [so]},
+            "grants": [{"symbol": "rs_probe"}],
+            "trusted": {
+                "lock_sha256": "0".repeat(64),
+                "features": [],
+                "library_sha256": umbrella::trust::sha256_file(&so)
+                    .expect("hash the fixture library"),
+                "exports": ["stageprobe_version"]
+            },
+            "compile": {
+                "sandbox": true,
+                "totality": true,
+                "lfi_allow": ["uk_version", "uz_verify"]
+            }
+        })
+        .to_string(),
+    )
+    .expect("write project");
+
+    let argv_path = dir.join("front-end-argv");
+    let env_path = dir.join("front-end-env");
+    let fake_austral = dir.join("fake-austral");
+    executable(
+        &fake_austral,
+        &format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\n\
+             printf 'sandbox=%s\\n' \"${{AVM_LFI_SANDBOX-unset}}\" > '{}'\n\
+             printf 'allow=%s\\n' \"${{AVM_LFI_ALLOW-unset}}\" >> '{}'\n\
+             printf 'fuel=%s\\n' \"${{AVM_FUEL_BUDGET-unset}}\" >> '{}'\n\
+             exit 1\n",
+            argv_path.display(),
+            env_path.display(),
+            env_path.display(),
+            env_path.display()
+        ),
+    );
+
+    let out = bin()
+        .arg("--project")
+        .arg(&project)
+        .arg("--austral")
+        .arg(&fake_austral)
+        .output()
+        .expect("run umbrella");
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "{:?}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let argv = std::fs::read_to_string(&argv_path).expect("front-end was invoked");
+    assert!(argv.lines().any(|a| a == "--lfi-sandbox"), "{argv}");
+    assert!(argv.lines().any(|a| a == "--pkg-totality=true"), "{argv}");
+    let env = std::fs::read_to_string(&env_path).expect("env recorded");
+    assert!(env.contains("sandbox=1"), "{env}");
+    // The list is joined once, by the schema, into the compiler's variable.
+    assert!(env.contains("allow=uk_version:uz_verify"), "{env}");
+    // Bounded iteration is the fold; no budget reaches the child.
+    assert!(env.contains("fuel=unset"), "{env}");
+}
+
 fn build_stageprobe(dir: &Path) -> PathBuf {
     let manifest =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/stageprobe/Cargo.toml");

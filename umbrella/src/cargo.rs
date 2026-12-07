@@ -197,14 +197,82 @@ fn is_shared_library(path: &str) -> bool {
     path.ends_with(".so") || path.ends_with(".dylib") || path.ends_with(".dll")
 }
 
-/// U06b/BLD05: refuse an artifact this host cannot map *before* `dlopen`.
+/// The platform an ELF artifact declares about itself, read from its header.
+///
+/// U27: the header carries four facts the loader depends on — pointer width
+/// (`EI_CLASS`), byte order (`EI_DATA`), target machine (`e_machine`) and the
+/// ABI it was linked for (`EI_OSABI`). They are checked *separately* because
+/// each one fails on its own: a 64-bit host cannot run a 32-bit image and vice
+/// versa, a big-endian image is not mappable on a little-endian host, and two
+/// ELFs can share a machine while being built for different operating systems
+/// (`x86_64` FreeBSD and `x86_64` Linux both say `e_machine` 62).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ElfPlatform {
+    /// 32 or 64 — the width `EI_CLASS` names.
+    pub pointer_bits: u8,
+    pub little_endian: bool,
+    pub machine: u16,
+    /// The `EI_OSABI` byte, the ABI the image was linked against.
+    pub osabi: u8,
+}
+
+impl ElfPlatform {
+    /// A one-line rendering for the run's stderr, naming every checked fact.
+    pub fn describe(&self) -> String {
+        format!(
+            "ELF{} {}, {}, ABI {} (e_machine {})",
+            self.pointer_bits,
+            if self.little_endian {
+                "little-endian"
+            } else {
+                "big-endian"
+            },
+            elf_machine_name(self.machine),
+            elf_osabi_name(self.osabi),
+            self.machine
+        )
+    }
+}
+
+/// The ABI byte values a Linux loader admits: System V (0, what rustc emits)
+/// and GNU/Linux (3). Every other value names another OS's userspace ABI.
+fn linux_loadable_osabi(osabi: u8) -> bool {
+    osabi == 0 || osabi == 3
+}
+
+fn elf_machine_name(machine: u16) -> &'static str {
+    match machine {
+        62 => "x86-64",
+        183 => "AArch64",
+        3 => "i386",
+        40 => "ARM",
+        243 => "RISC-V",
+        _ => "unknown machine",
+    }
+}
+
+fn elf_osabi_name(osabi: u8) -> &'static str {
+    match osabi {
+        0 => "System V",
+        2 => "NetBSD",
+        3 => "GNU/Linux",
+        6 => "Solaris",
+        9 => "FreeBSD",
+        _ => "unknown ABI",
+    }
+}
+
+/// U06b/BLD05/U27: refuse an artifact this host cannot map *before* `dlopen`.
 ///
 /// The extension is not evidence — a `.so` could be a Mach-O, a PE, or an ELF
-/// for another machine. The first bytes decide: an ELF header with the host's
-/// byte order and the host's `e_machine` is the only shape a Linux host can
-/// load. Other platforms get the same check against their format's magic, so
-/// the refusal is not Linux-only.
-pub fn validate_host_shared_library(path: &Path) -> Result<(), String> {
+/// for another machine, pointer width, byte order or operating system. The
+/// first bytes decide: an ELF header whose four platform facts match the host
+/// is the only shape a Linux host can load. Other platforms get the same check
+/// against their format's magic, so the refusal is not Linux-only.
+///
+/// The validated platform is returned (on Linux) so the run can record *what*
+/// was checked instead of asserting a check happened.
+pub fn validate_host_shared_library(path: &Path) -> Result<Option<ElfPlatform>, String> {
     let bytes = std::fs::read(path).map_err(|e| {
         format!(
             "cannot read selected artifact {} before mapping it: {e}",
@@ -250,6 +318,41 @@ pub fn validate_host_shared_library(path: &Path) -> Result<(), String> {
                 std::env::consts::ARCH
             ));
         }
+        let pointer_bits = match prefix[4] {
+            1 => 32,
+            2 => 64,
+            other => {
+                return Err(format!(
+                    "selected artifact {} declares unknown ELF class {other} (EI_CLASS); \
+                     refusing to map an image of unknown pointer width",
+                    path.display()
+                ));
+            }
+        };
+        let host_bits: u8 = (std::mem::size_of::<usize>() * 8) as u8;
+        if pointer_bits != host_bits {
+            return Err(format!(
+                "selected artifact {} is a {pointer_bits}-bit ELF, this host executes \
+                 {host_bits}-bit code ({}); refusing to map it",
+                path.display(),
+                std::env::consts::ARCH
+            ));
+        }
+        let osabi = prefix[7];
+        if !linux_loadable_osabi(osabi) {
+            return Err(format!(
+                "selected artifact {} is an ELF for {} (EI_OSABI {osabi}), not a Linux \
+                 image this host can link against; refusing to map it",
+                path.display(),
+                elf_osabi_name(osabi)
+            ));
+        }
+        return Ok(Some(ElfPlatform {
+            pointer_bits,
+            little_endian: true,
+            machine: got,
+            osabi,
+        }));
     } else if cfg!(target_os = "macos") {
         let magic = prefix.get(..4).unwrap_or(&[]);
         if magic != [0xcf, 0xfa, 0xed, 0xfe] && magic != [0xfe, 0xed, 0xfa, 0xcf] {
@@ -266,7 +369,7 @@ pub fn validate_host_shared_library(path: &Path) -> Result<(), String> {
             ));
         }
     }
-    Ok(())
+    Ok(None)
 }
 
 fn host_elf_machine() -> Option<u16> {
@@ -632,6 +735,101 @@ mod tests {
         let err = validate_host_shared_library(&path).unwrap_err();
         let _ = std::fs::remove_file(&path);
         assert!(err.contains("foreign-architecture"), "{err}");
+    }
+
+    /// U27: a header with the host's machine but a non-64-bit `EI_CLASS` is a
+    /// 32-bit image, and a 64-bit host cannot execute it. The class is checked
+    /// on its own because a same-machine ELF can still be the other width.
+    #[test]
+    fn a_thirty_two_bit_elf_is_refused_on_a_sixty_four_bit_host() {
+        if !cfg!(target_os = "linux") || std::mem::size_of::<usize>() != 8 {
+            return;
+        }
+        let path = write_elf_header("umbrella-elf32", host_elf_machine().unwrap(), 1, 1, 0);
+        let err = validate_host_shared_library(&path).unwrap_err();
+        let _ = std::fs::remove_file(&path);
+        assert!(err.contains("is a 32-bit ELF"), "{err}");
+        assert!(err.contains("this host executes 64-bit code"), "{err}");
+    }
+
+    /// The same machine and width, another operating system: `e_machine` 62 is
+    /// shared by x86-64 Linux and x86-64 FreeBSD, so only `EI_OSABI` says the
+    /// image was linked for a userspace this host does not have.
+    #[test]
+    fn an_elf_linked_for_another_operating_system_is_refused() {
+        if !cfg!(target_os = "linux") {
+            return;
+        }
+        let path = write_elf_header("umbrella-elf-foreign-os", host_elf_machine().unwrap(), 2, 1, 9);
+        let err = validate_host_shared_library(&path).unwrap_err();
+        let _ = std::fs::remove_file(&path);
+        assert!(err.contains("is an ELF for FreeBSD"), "{err}");
+        assert!(err.contains("EI_OSABI 9"), "{err}");
+    }
+
+    #[test]
+    fn a_big_endian_elf_is_refused_on_a_little_endian_host() {
+        if !cfg!(target_os = "linux") {
+            return;
+        }
+        let path = write_elf_header("umbrella-elf-be", host_elf_machine().unwrap(), 2, 2, 0);
+        let err = validate_host_shared_library(&path).unwrap_err();
+        let _ = std::fs::remove_file(&path);
+        assert!(err.contains("not a little-endian ELF"), "{err}");
+    }
+
+    #[test]
+    fn an_unknown_elf_class_is_refused_rather_than_guessed() {
+        if !cfg!(target_os = "linux") {
+            return;
+        }
+        let path = write_elf_header("umbrella-elf-class", host_elf_machine().unwrap(), 0, 1, 0);
+        let err = validate_host_shared_library(&path).unwrap_err();
+        let _ = std::fs::remove_file(&path);
+        assert!(err.contains("unknown ELF class 0"), "{err}");
+    }
+
+    /// The control for the four refusals above: a header that is the host's
+    /// shape is *accepted* and its platform is reported. Without this, a check
+    /// that refused everything would still pass every refusal test.
+    #[test]
+    fn a_host_shaped_elf_is_accepted_and_its_platform_reported() {
+        if !cfg!(target_os = "linux") {
+            return;
+        }
+        let bits = if std::mem::size_of::<usize>() == 8 { 2 } else { 1 };
+        let path = write_elf_header("umbrella-elf-host", host_elf_machine().unwrap(), bits, 1, 0);
+        let platform = validate_host_shared_library(&path)
+            .expect("a host-shaped header is accepted")
+            .expect("Linux validation reports the parsed platform");
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(platform.machine, host_elf_machine().unwrap());
+        assert_eq!(platform.osabi, 0);
+        assert!(platform.little_endian);
+        let described = platform.describe();
+        assert!(described.contains("AArch64") || described.contains("x86-64"), "{described}");
+        assert!(described.contains("System V"), "{described}");
+    }
+
+    /// A minimal ELF header (only the fields the check reads) written to a
+    /// fresh temp path. `class` is `EI_CLASS` (1 = 32-bit, 2 = 64-bit).
+    fn write_elf_header(tag: &str, machine: u16, class: u8, endian: u8, osabi: u8) -> PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut header = vec![0u8; 64];
+        header[..4].copy_from_slice(b"\x7fELF");
+        header[4] = class;
+        header[5] = endian;
+        header[7] = osabi;
+        header[18..20].copy_from_slice(&machine.to_le_bytes());
+        std::fs::write(&path, &header).unwrap();
+        path
     }
 
     #[test]

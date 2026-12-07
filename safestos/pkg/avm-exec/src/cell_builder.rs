@@ -19,8 +19,14 @@
 //!                       u32 import_count,  each { name }
 //!                       u32 reloc_count,   each { u64 off, i64 addend,
 //!                                                  kind, symbol }
-//! …        64 bytes   Ed25519 signature over every preceding byte
+//! …      3309 bytes   ML-DSA-65 signature over every preceding byte
 //! ```
+//!
+//! Version 2 replaces the 64-byte Ed25519 trailer with ML-DSA-65 (FIPS 204).
+//! Version-1 cells still *parse* (their 64-byte trailer is recognised) so old
+//! bytes can be inspected, but [`CellView::verify_signature`] refuses them:
+//! this build has no Ed25519 verifier and does not pretend an unchecked
+//! signature holds.
 //!
 //! The spec names the K region but leaves its internals to the
 //! implementation; the grammar above is this implementation's design,
@@ -31,13 +37,20 @@
 //! relative to its own function's body, and `build_cell` shifts it by the
 //! function's text offset while laying the bodies out.
 
-use ed25519_dalek::{Signer, VerifyingKey};
+use ml_dsa::{
+    KeyInit, MlDsa65, Signature, SignatureEncoding, Signer, SigningKey, Verifier, VerifyingKey,
+};
 use std::fmt;
 
 pub const AVMC_MAGIC: [u8; 4] = [0x41, 0x56, 0x4D, 0x43]; // read as LE u32 = 0x41564D43
-pub const AVMC_VERSION: u16 = 1;
+pub const AVMC_VERSION: u16 = 2;
 pub const PAGE: usize = 4096;
-pub const SIG_LEN: usize = 64;
+/// ML-DSA-65 signature trailer (FIPS 204), current format.
+pub const SIG_LEN: usize = 3309;
+/// The retired Ed25519 trailer length, still recognised when parsing v1 cells.
+pub const LEGACY_SIG_LEN: usize = 64;
+/// Encoded ML-DSA-65 verifying key length (FIPS 204).
+pub const ML_DSA_65_VERIFYING_KEY_LEN: usize = 1952;
 
 pub const ARCH_X86_64: u16 = 1;
 pub const ARCH_AARCH64: u16 = 2;
@@ -236,7 +249,9 @@ pub struct CellView<'a> {
     pub symdefs: Vec<SymDef>,
     pub imports: Vec<String>,
     pub relocs: Vec<AvceReloc>,
-    pub signature: [u8; SIG_LEN],
+    /// Raw trailer bytes: a 3309-byte ML-DSA-65 signature in v2, or the
+    /// retired 64-byte Ed25519 one in v1.
+    pub signature: Vec<u8>,
     /// All bytes covered by the signature (everything before the trailer).
     pub signed: &'a [u8],
 }
@@ -263,7 +278,7 @@ impl<'a> CellView<'a> {
     /// Full structural parse: header, capability table, text, K region,
     /// signature trailer — consumed exactly, checked at every step.
     pub fn parse(bytes: &'a [u8]) -> Result<Self, CellError> {
-        if bytes.len() < 0x2C + SIG_LEN + 4 {
+        if bytes.len() < 0x2C + LEGACY_SIG_LEN + 4 {
             return Err(CellError::Parse("cell far too short".into()));
         }
         let mut r = R::new(bytes);
@@ -272,8 +287,19 @@ impl<'a> CellView<'a> {
             return Err(CellError::Parse(format!("bad AVMC magic {magic:?}")));
         }
         let version = r.u16()?;
-        if version != AVMC_VERSION {
-            return Err(CellError::Parse(format!("version {version} unsupported")));
+        let sig_len = match version {
+            AVMC_VERSION => SIG_LEN,
+            1 => LEGACY_SIG_LEN,
+            other => {
+                return Err(CellError::Parse(format!(
+                    "version {other} unsupported (known: 1, {AVMC_VERSION})"
+                )))
+            }
+        };
+        if bytes.len() < 0x2C + sig_len + 4 {
+            return Err(CellError::Parse(format!(
+                "cell far too short for a {sig_len}-byte signature trailer"
+            )));
         }
         let arch = r.u16()?;
         arch_name(arch)?; // unknown arch codes are a hard error
@@ -296,8 +322,8 @@ impl<'a> CellView<'a> {
         }
         let text = r.take(m)?;
 
-        // K region: everything up to the 64-byte signature trailer.
-        let k_end = bytes.len() - SIG_LEN;
+        // K region: everything up to the version's signature trailer.
+        let k_end = bytes.len() - sig_len;
         if r.i > k_end {
             return Err(CellError::Parse("cell truncated before signature".into()));
         }
@@ -357,7 +383,7 @@ impl<'a> CellView<'a> {
             )));
         }
         let signed = &bytes[..k_end];
-        let signature: [u8; SIG_LEN] = bytes[k_end..].try_into().unwrap();
+        let signature = bytes[k_end..].to_vec();
         Ok(CellView {
             version,
             arch,
@@ -390,14 +416,14 @@ impl<'a> CellView<'a> {
             .unwrap_or(self.text.len())
     }
 
-    /// Verify the trailing Ed25519 signature against a builder key.
-    /// Fail-closed: an unsigned or mis-signed cell is refused.
-    /// Verify against any key in `keys`: the cell trailer carries the
+    /// Verify the trailing ML-DSA-65 signature against a builder key.
+    /// Fail-closed: an unsigned, mis-signed or legacy-Ed25519 cell is refused.
+    /// Verify against any key in `keys`: the v2 cell trailer carries the
     /// signature but not the signer's public key, so "trusted signers" is a
     /// list to try rather than an identity to compare. All malformed-key
     /// cases are still errors; only a *valid* signature from a listed key
     /// counts as trusted.
-    pub fn verify_signature_any(&self, keys: &[[u8; 32]]) -> Result<(), CellError> {
+    pub fn verify_signature_any(&self, keys: &[Vec<u8>]) -> Result<(), CellError> {
         if keys.is_empty() {
             return Err(CellError::Sig(
                 "no trusted signer keys configured".to_string(),
@@ -413,12 +439,19 @@ impl<'a> CellView<'a> {
         Err(last.expect("keys is non-empty"))
     }
 
-    pub fn verify_signature(&self, verifying_key: &[u8; 32]) -> Result<(), CellError> {
-        let vk = VerifyingKey::from_bytes(verifying_key)
+    pub fn verify_signature(&self, verifying_key: &[u8]) -> Result<(), CellError> {
+        if self.version < AVMC_VERSION {
+            return Err(CellError::Sig(format!(
+                "cell version {} carries a legacy Ed25519 signature; this build verifies \
+                 ML-DSA-65 only, so rebuild the cell as version {AVMC_VERSION}",
+                self.version
+            )));
+        }
+        let vk = VerifyingKey::<MlDsa65>::new_from_slice(verifying_key)
             .map_err(|e| CellError::Sig(format!("bad verifying key: {e}")))?;
-        use ed25519_dalek::Signature;
-        let sig = Signature::from_bytes(&self.signature);
-        vk.verify_strict(self.signed, &sig)
+        let sig = Signature::<MlDsa65>::try_from(self.signature.as_slice())
+            .map_err(|e| CellError::Sig(format!("bad signature encoding: {e}")))?;
+        vk.verify(self.signed, &sig)
             .map_err(|e| CellError::Sig(format!("signature check failed: {e}")))
     }
 }
@@ -431,7 +464,7 @@ pub struct BuildCell<'a> {
     /// Cedar capability table: must serialize to a JSON array or object.
     pub capability_table: &'a serde_json::Value,
     pub avce: &'a AvceDoc,
-    /// Builder's Ed25519 seed; the 64-byte signature goes last.
+    /// Builder's ML-DSA-65 seed; the 3309-byte signature goes last.
     pub signing_seed: &'a [u8; 32],
 }
 
@@ -521,16 +554,18 @@ pub fn build_cell(spec: &BuildCell<'_>) -> Result<Vec<u8>, CellError> {
         put_str(&mut b, &r.symbol);
     }
 
-    // Signature trailer: Ed25519 over everything written so far.
-    let key = ed25519_dalek::SigningKey::from_bytes(spec.signing_seed);
+    // Signature trailer: ML-DSA-65 over everything written so far.
+    let key = SigningKey::<MlDsa65>::new_from_slice(spec.signing_seed)
+        .expect("ML-DSA-65 seeds are 32 bytes");
     let sig = key.sign(&b).to_bytes();
-    b.extend_from_slice(&sig);
+    b.extend_from_slice(sig.as_slice());
     Ok(b)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ml_dsa::{KeyExport, Keypair};
 
     pub fn avce_x86_single() -> AvceDoc {
         // `mov eax, 7; ret`
@@ -543,6 +578,14 @@ mod tests {
             }],
             imports: vec![],
         }
+    }
+
+    fn signing(seed: &[u8; 32]) -> SigningKey<MlDsa65> {
+        SigningKey::<MlDsa65>::new_from_slice(seed).expect("32-byte seed")
+    }
+
+    fn verifying(seed: &[u8; 32]) -> Vec<u8> {
+        signing(seed).verifying_key().to_bytes().as_slice().to_vec()
     }
 
     fn cap_table() -> serde_json::Value {
@@ -604,7 +647,7 @@ mod tests {
         assert_eq!(&cell[0..4], &AVMC_MAGIC, "0x00 magic");
         assert_eq!(
             u16::from_le_bytes(cell[4..6].try_into().unwrap()),
-            1,
+            AVMC_VERSION,
             "0x04 version"
         );
         assert_eq!(
@@ -636,7 +679,7 @@ mod tests {
         );
         assert!(
             cell.len() >= text_start + m + SIG_LEN,
-            "cell holds text and the 64-byte signature trailer"
+            "cell holds text and the ML-DSA-65 signature trailer"
         );
 
         let view = CellView::parse(&cell).unwrap();
@@ -645,12 +688,7 @@ mod tests {
         assert_eq!(view.capability_table, cap_table());
         assert_eq!(view.code_len(), 6);
         assert_eq!(view.symdef("run").unwrap().offset, 0);
-        view.verify_signature(
-            &ed25519_dalek::SigningKey::from_bytes(&seed)
-                .verifying_key()
-                .to_bytes(),
-        )
-        .unwrap();
+        view.verify_signature(&verifying(&seed)).unwrap();
 
         // Tampering anywhere in the signed range must fail verification.
         let mut bad = cell.clone();
@@ -659,19 +697,12 @@ mod tests {
         match CellView::parse(&bad) {
             Err(_) => {}
             Ok(v) => assert!(
-                v.verify_signature(
-                    &ed25519_dalek::SigningKey::from_bytes(&seed)
-                        .verifying_key()
-                        .to_bytes()
-                )
-                .is_err(),
+                v.verify_signature(&verifying(&seed)).is_err(),
                 "tampered cell must not verify"
             ),
         }
         // Wrong key must fail.
-        let other = ed25519_dalek::SigningKey::from_bytes(&[8u8; 32])
-            .verifying_key()
-            .to_bytes();
+        let other = verifying(&[8u8; 32]);
         assert!(view.verify_signature(&other).is_err(), "wrong key refused");
 
         // Truncated / corrupted structures are refused by the parser.
@@ -699,10 +730,10 @@ mod tests {
         cell[7] = 0x00;
         let sig_off = cell.len() - SIG_LEN;
         let sig = {
-            let key = ed25519_dalek::SigningKey::from_bytes(&seed);
+            let key = signing(&seed);
             key.sign(&cell[..sig_off]).to_bytes()
         };
-        cell[sig_off..].copy_from_slice(&sig);
+        cell[sig_off..].copy_from_slice(sig.as_slice());
         let err = CellView::parse(&cell).unwrap_err();
         assert!(
             matches!(err, CellError::Arch(_)),

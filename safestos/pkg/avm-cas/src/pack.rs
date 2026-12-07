@@ -9,38 +9,49 @@
 //! chunking pass).
 //!
 //! ```text
-//! "GAVMPK01"                      8 bytes
+//! "GAVMPK02"                      8 bytes
 //! u32 chunk_count
 //! records   chunk_count × (u32 stored_len, u8 codec, data)
 //! index     chunk_count × (hash[32], u64 offset, u32 stored_len, u8 codec),
 //!           sorted by hash, offset = byte offset of that record's data
-//! trailer   (u64 index_offset, u32 index_len, coverage[32], sig[64], sig_flag)
+//! trailer   (u64 index_offset, u32 index_len, coverage[32], sig[3309], sig_flag)
 //! ```
 //!
-//! This is byte-for-byte the `graft-avm` pack layout
-//! (`../graft/crates/graft-avm/src/pack.rs`): the two sides have to agree on
-//! the bytes because a pack written by one is read by the other, and the
-//! pack's name is the digest of its bytes.
+//! **Version 2 (2026-12-06)** replaces the 64-byte Ed25519 trailer with
+//! ML-DSA-65 (FIPS 204): the magic moved from `GAVMPK01` to `GAVMPK02`, so a
+//! v1 pack is refused as `BadMagic` instead of being misparsed at a different
+//! trailer size. v1 packs must be rebuilt or re-signed; this reader does not
+//! fall back to an elliptic-curve verifier. The old layout was shared
+//! byte-for-byte with `graft-avm`; v2 is not, and that compatibility is the
+//! price of the post-quantum signature.
 //!
 //! `coverage` is the BLAKE3 of the index's chunk hashes in index order: it
 //! names *what* a pack contains, so a repository can decide a pack is useful
 //! without reading it. `sig_flag` is 0 for an unsigned pack and 1 when
-//! `sig[..]` is an Ed25519 signature over every byte before the signature
+//! `sig[..]` is an ML-DSA-65 signature over every byte before the signature
 //! field (coverage digest included) — a pack cannot be edited without
 //! invalidating the signature, and its name is the digest of the edited
 //! bytes.
 
 use std::collections::HashMap;
 
-use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
+use ml_dsa::{
+    KeyInit, MlDsa65, Signature, SignatureEncoding, Signer, SigningKey, Verifier, VerifyingKey,
+};
+
+/// The pack signature seed type, exposed so `avm-cli` can build a pack signer
+/// without naming the ML-DSA type itself.
+pub fn signing_key(seed: &[u8; 32]) -> SigningKey<MlDsa65> {
+    SigningKey::<MlDsa65>::new_from_slice(seed).expect("ML-DSA-65 seeds are 32 bytes")
+}
 
 use crate::cover::ChunkSpan;
 
 /// A chunk's or a pack's BLAKE3 address.
 pub type PackHash = [u8; 32];
 
-/// The first eight bytes of every pack file.
-pub const PACK_MAGIC: &[u8; 8] = b"GAVMPK01";
+/// The first eight bytes of every pack file (v2, ML-DSA-65 signatures).
+pub const PACK_MAGIC: &[u8; 8] = b"GAVMPK02";
 
 /// The extension a pack is stored under, after its hex id.
 pub const PACK_EXTENSION: &str = "pack";
@@ -48,16 +59,17 @@ pub const PACK_EXTENSION: &str = "pack";
 const HEADER_LEN: usize = PACK_MAGIC.len() + 4;
 const RECORD_HEADER_LEN: usize = 4 + 1;
 const INDEX_ENTRY_LEN: usize = 32 + 8 + 4 + 1;
-const TRAILER_LEN: usize = 8 + 4 + 32 + 64 + 1;
+const TRAILER_LEN: usize = 8 + 4 + 32 + SIG_LEN + 1;
 
 /// Bytes in a pack trailer (`u64 index_offset, u32 index_len, coverage[32],
-/// sig[64], sig_flag`). A remote reader fetches exactly these last bytes to
+/// sig[3309], sig_flag`). A remote reader fetches exactly these last bytes to
 /// locate the index (`avm-cas::pack_repo`'s `s3:` backend).
 pub const PACK_TRAILER_LEN: usize = TRAILER_LEN;
 /// Bytes per sorted-index entry (`hash[32], u64 offset, u32 stored_len,
 /// u8 codec`), so a range reader can size the index region from `index_len`.
 pub const PACK_INDEX_ENTRY_LEN: usize = INDEX_ENTRY_LEN;
-const SIG_LEN: usize = 64;
+/// ML-DSA-65 signature length (FIPS 204).
+const SIG_LEN: usize = 3309;
 /// Bytes covered by the signature: everything before `sig` and `sig_flag`.
 const SIGNED_LEN_FROM_END: usize = SIG_LEN + 1;
 const CODEC_RAW: u8 = 0;
@@ -186,7 +198,7 @@ impl PackWriter {
 
     /// Serializes the pack. With a signer, the result is signed over every
     /// byte before the signature field (coverage digest included).
-    pub fn finish(mut self, signer: Option<&SigningKey>) -> Vec<u8> {
+    pub fn finish(mut self, signer: Option<&SigningKey<MlDsa65>>) -> Vec<u8> {
         self.entries.sort_unstable_by_key(|e| e.hash);
         let coverage = self.coverage();
         let mut records = Vec::new();
@@ -216,7 +228,7 @@ impl PackWriter {
         match signer {
             Some(key) => {
                 let signature = key.sign(&out);
-                out.extend_from_slice(&signature.to_bytes());
+                out.extend_from_slice(signature.to_bytes().as_slice());
                 out.push(1);
             }
             None => {
@@ -261,8 +273,9 @@ impl<'a> Pack<'a> {
             });
         }
         let coverage: PackHash = bytes[trailer + 12..trailer + 44].try_into().unwrap();
-        let sig: [u8; SIG_LEN] = bytes[trailer + 44..trailer + 108].try_into().unwrap();
-        let signed = match bytes[trailer + 108] {
+        let sig_start = trailer + 44;
+        let sig: [u8; SIG_LEN] = bytes[sig_start..sig_start + SIG_LEN].try_into().unwrap();
+        let signed = match bytes[sig_start + SIG_LEN] {
             0 => false,
             1 => true,
             other => return Err(PackError::UnsupportedCodec(other)),
@@ -357,13 +370,14 @@ impl<'a> Pack<'a> {
     /// Checks the pack's signature against `key`. An unsigned pack is an
     /// error, not a pass: the caller asked for authenticity and this pack
     /// has none.
-    pub fn verify_signature(&self, key: &VerifyingKey) -> Result<(), PackError> {
+    pub fn verify_signature(&self, key: &VerifyingKey<MlDsa65>) -> Result<(), PackError> {
         if !self.signed {
             return Err(PackError::Unsigned);
         }
         let msg = &self.bytes[..self.bytes.len() - SIGNED_LEN_FROM_END];
-        let signature = Signature::from_bytes(&self.sig);
-        key.verify_strict(msg, &signature)
+        let signature = Signature::<MlDsa65>::try_from(self.sig.as_slice())
+            .map_err(|_| PackError::BadSignature)?;
+        key.verify(msg, &signature)
             .map_err(|_| PackError::BadSignature)
     }
 
@@ -393,8 +407,13 @@ pub fn pack_file_name(id: &PackHash) -> String {
 mod tests {
     use super::*;
 
-    fn key(seed: u8) -> SigningKey {
-        SigningKey::from_bytes(&[seed; 32])
+    fn key(seed: u8) -> SigningKey<MlDsa65> {
+        SigningKey::<MlDsa65>::new_from_slice(&[seed; 32]).expect("32-byte seed")
+    }
+
+    fn verifying(seed: u8) -> VerifyingKey<MlDsa65> {
+        use ml_dsa::Keypair;
+        key(seed).verifying_key()
     }
 
     fn example_pack() -> PackWriter {
@@ -500,9 +519,9 @@ mod tests {
         let bytes = example_pack().finish(Some(&signer));
         let pack = Pack::open(&bytes).unwrap();
         assert!(pack.is_signed());
-        pack.verify_signature(&signer.verifying_key()).unwrap();
+        pack.verify_signature(&verifying(7)).unwrap();
         assert_eq!(
-            pack.verify_signature(&key(8).verifying_key()),
+            pack.verify_signature(&verifying(8)),
             Err(PackError::BadSignature)
         );
         let mut edited = bytes.clone();
@@ -510,7 +529,7 @@ mod tests {
         edited[trailer + 44] ^= 0xff;
         let edited = Pack::open(&edited).unwrap();
         assert_eq!(
-            edited.verify_signature(&signer.verifying_key()),
+            edited.verify_signature(&verifying(7)),
             Err(PackError::BadSignature)
         );
     }
@@ -519,9 +538,7 @@ mod tests {
     fn an_unsigned_pack_never_passes_a_signature_check() {
         let bytes = example_pack().finish(None);
         assert_eq!(
-            Pack::open(&bytes)
-                .unwrap()
-                .verify_signature(&key(1).verifying_key()),
+            Pack::open(&bytes).unwrap().verify_signature(&verifying(1)),
             Err(PackError::Unsigned)
         );
     }

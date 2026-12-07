@@ -11,7 +11,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use umbrella::cache::{self, Outcome};
-use umbrella::frontend::Artifact;
+use umbrella::frontend::{Artifact, Hardening};
 
 fn scratch(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
@@ -87,6 +87,7 @@ fn compile(
         compiler,
         modules,
         liquid_required,
+        &Hardening::default(),
         Some(&dir.join("cache")),
     )
     .expect("compile through the cache")
@@ -218,8 +219,14 @@ fn without_a_cache_directory_every_run_compiles() {
     let source = module(&dir, "M.aum", "module M;\n");
     for expected_run in 1..=2 {
         let (artifact, outcome) =
-            cache::compile_cached(&compiler, std::slice::from_ref(&source), false, None)
-                .expect("compile");
+            cache::compile_cached(
+                &compiler,
+                std::slice::from_ref(&source),
+                false,
+                &Hardening::default(),
+                None,
+            )
+            .expect("compile");
         assert_eq!(outcome, Outcome::Disabled);
         assert_eq!(artifact.cps, format!("CPS{expected_run}-v1").as_bytes());
         assert_eq!(runs(&dir), expected_run);

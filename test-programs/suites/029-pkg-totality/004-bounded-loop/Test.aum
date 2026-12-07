@@ -1,25 +1,26 @@
 module body Test is
     """
-    A package counting loop: `i` starts below the literal bound, the body
-    adds one without a branch, and the guard is recomputed last, so the
-    totality pass admits it. Unlike the recursive-union fixture this one is
-    also *run*: the C target represents the loop, and `main` fails unless
-    the fold of 0..9 is 45.
+    A package fold that is also *run*: iteration is a `for` over the finite
+    range `0..=9` (the `to` bound is inclusive), which the totality pass
+    admits because the bounds are a finite range rather than a mutable
+    variant. `main` fails unless the loop ran ten times, so the fixture
+    measures the emitted loop, not just the decision. The counting-`while`
+    shape this suite used to accept is withdrawn (see
+    `006-variable-bound-loop`), so this is the admitted iteration the runner
+    can execute.
     """
-    function sumToTen(): Int64 is
-        var i: Int64 := 0;
+    function countToTen(): Int64 is
         var total: Int64 := 0;
-        while i < 10 do
-            total := total + i;
-            i := i + 1;
-        end while;
+        for i from 0 to 9 do
+            total := total + 1;
+        end for;
         return total;
     end;
 
     function main(): ExitCode is
-        let n : Int64 := sumToTen();
-        if n > 44 then
-            if n < 46 then
+        let n : Int64 := countToTen();
+        if n > 9 then
+            if n < 11 then
                 return ExitSuccess();
             end if;
         end if;

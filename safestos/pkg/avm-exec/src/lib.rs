@@ -2,7 +2,7 @@
 //!
 //! * [`cell_builder`] — serialize/verify relocatable `.avm` cells in the
 //!   exact §3.4 layout (AVMC magic, drv hash, Cedar capability table,
-//!   page-aligned text, relocation table, Ed25519 signature).
+//!   page-aligned text, relocation table, ML-DSA-65 signature).
 //! * [`runner`] — Cedar-gated, `unshare`-isolated spawning of builder
 //!   processes (task 3.1): a request without the needed capability fails
 //!   with a genuine `EPERM` *before* any process exists, and a spawned

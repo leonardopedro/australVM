@@ -4,11 +4,15 @@
 `docs/UL5_REFINEMENT.md` §8 says how the refinement relation reaches MM0: the
 universal statements cannot be the theorems (MM0 has no induction), so the
 compiler emits a **refinement ledger** — one row per (live source value, pass) —
-and MM0 checks the ledger's *arithmetic*. This artifact is the first of those
-rows' cores, for P2 and P3, stated over nothing but the row.
+and MM0 checks the ledger's *arithmetic*. This artifact carries one core for each
+of the six clauses (P1–P6), stated over nothing but the row.
 
 WHAT IS STATED.
 
+  * A loop row reports its `measure`, the `steps` it took and the declared
+    `StepMax`. P1's claim at the row level is the ground `ult` arithmetic
+    `bvcert` performs: one iteration spends one unit of the measure, so the
+    count is inside the measure and hence inside `StepMax`.
   * A row has consumer counts on both sides of a pass: `uses` (the source
     edges) and `edges` (the target edges the lowering emitted). P2's claim at
     the row level is that a **settled** row has exactly one of each: a value
@@ -18,8 +22,22 @@ WHAT IS STATED.
     the row level is that two adjacent halves cover the array's extent, and
     that each half is within it — the arithmetic `liquid_split.mm0` instantiates
     once the split is the target's own two spans.
+  * A row that names an erased value reports the bytes its build emits and the
+    bytes the same build emits stripped (`ghost_bytes`). P4's claim at the row
+    level is that the two are the same figure — the statement the erasure tests
+    measure — and that per-row equality telescopes across a pass sequence.
+  * A row whose value carries an enclosure reports the two bounds the trusted
+    edge declared (`lo`, `hi`). P5's claim at the row level is their arithmetic
+    consequence — the enclosure is non-empty, and a non-negative range holds a
+    non-negative value — not a proof about `au_f64_*`, which is the edge's.
+  * Every pass's row reports the bytes its own walk allocates (`arena`), against
+    the declared `CompilerArena` (`arena_cap`). P6's claim at the row level is
+    the `E6009` shape: a host budget that covers the passes *charged together*
+    covers each of them (`arena p + arena q <= arena_cap => arena p <=
+    arena_cap`), so the compiler is subject to the bound it imposes on the
+    programs it admits.
 
-WHAT IS PROVED (5 theorems, 0 sorry).
+WHAT IS PROVED (14 theorems, 0 sorry).
 
   p2_a_settled_row_has_one_target_edge   settled ⇒ one target edge
   p2_the_row_pairs_its_edges             the row's edges and uses are the same
@@ -30,6 +48,15 @@ WHAT IS PROVED (5 theorems, 0 sorry).
                                          extent ⇒ the halves sum to the extent
   p3_each_half_fits_the_extent           … ⇒ the left half is within the extent
   p3_halves_are_nonnegative              … and an extent is not negative
+  p1_the_iterations_are_within_measure   a loop's count is inside its measure
+  p1_a_loop_fits_the_step_bound          … and inside the declared `StepMax`
+  p4_an_erased_row_emits_same_bytes      an erased row changes no byte
+  p4_two_erased_passes_compose           … and per-pass equality telescopes
+  p5_an_enclosed_range_is_not_empty      a claim the edge declares is satisfiable
+  p5_a_nonnegative_range_holds_its_value … and a non-negative range holds one
+  p6_a_pass_in_a_shared_arena_fits       a shared budget bounds the first pass
+  p6_the_second_pass_fits_too            … and the second one
+  p6_the_declared_arena_is_not_negative  the declared `CompilerArena` is >= 0
 
 WHAT IS ASSUMED, AND WHY. MM0 has no arithmetic, so `Idx` is uninterpreted and
 `plus`/`ieq`/`le` are uninterpreted terms. `ieq` gets reflexivity, symmetry,
@@ -37,8 +64,10 @@ transitivity and congruence; `plus` gets its identity and associativity; `le`
 gets zero-minimality, left-monotonicity and the bound rule. Those are laws of
 the numeric profile `liquid_split.mm0` also assumes. The *row* facts
 (`settled_consumes_once`, `edges_follow_uses`, `halves_are_adjacent`,
-`a_buffer_begins_at_zero`, `the_last_half_ends_at_the_extent`) are the residual
-premises: each is what the producing pass must report, and a reviewer who
+`a_buffer_begins_at_zero`, `the_last_half_ends_at_the_extent`,
+`a_loops_measure_is_within_the_step_bound`, `an_erased_row_emits_the_same_bytes`,
+`the_range_starts_below_the_value`, `the_range_ends_above_the_value`) are the
+residual premises: each is what the producing pass must report, and a reviewer who
 disagrees with one points at that axiom rather than at a derivation. The two
 P2 row axioms are the *labelling* §8 describes — the target edge that performs
 the release — not a proof that the release is correct.
@@ -68,7 +97,7 @@ MM0 = AVM / "mm0" / "refinement_ledger.mm0"
 MM1 = AVM / "mm0" / "refinement_ledger.mm1"
 
 HEADER = """\
--- refinement_ledger.mm0 — UL5's refinement-ledger arithmetic cores (P2, P3).
+-- refinement_ledger.mm0 — UL5's refinement-ledger arithmetic cores (P1–P6).
 --
 -- GENERATED by `scripts/refinement-ledger-mm0 --write`; edit the script, not
 -- this file. The proof file `refinement_ledger.mm1` is derived from this text,
@@ -76,8 +105,12 @@ HEADER = """\
 --
 -- WHAT IS STATED. `docs/UL5_REFINEMENT.md` §8 asks for a *refinement ledger*:
 -- one row per (live source value, pass), whose MM0 check is the arithmetic the
--- pass's claim reduces to. This artifact is the P2 and P3 rows, stated over
+-- pass's claim reduces to. This artifact is the P1–P6 rows, stated over
 -- nothing but the row itself — no induction, no program, no lowering.
+--
+--   P1 (loop measure). A loop row reports the measure the source's totality
+--   check gave it, the iterations it took and the declared `StepMax`; one
+--   iteration spends one unit of the measure, so the count is inside it.
 --
 --   P2 (linear consumption). A row carries the source consumer count (`uses`)
 --   and the target edge count the lowering emitted (`edges`). A settled row has
@@ -92,7 +125,19 @@ HEADER = """\
 --   `liquid_split.mm0`'s split law is applied to once the halves are the
 --   target's own spans.
 --
--- WHAT IS PROVED (5 theorems, 0 sorry) — see the `.mm1` for the table.
+--   P4 (erasure). An erased row reports the bytes its build emits and the bytes
+--   the same build emits stripped; the two are the same figure, and per-row
+--   equality telescopes across a pass sequence.
+--
+--   P5 (enclosures). A row whose value carries an enclosure reports the two
+--   bounds the trusted edge declared; the arithmetic consequence is that the
+--   range is non-empty and holds its value.
+--
+--   P6 (compiler self-bound). Every pass's row reports the bytes its own walk
+--   allocates against the declared `CompilerArena`; a budget that covers the
+--   passes charged together covers each of them.
+--
+-- WHAT IS PROVED (14 theorems, 0 sorry) — see the `.mm1` for the table.
 --
 -- WHAT IS ASSUMED, AND WHY. MM0 has no arithmetic: `Idx` is uninterpreted, and
 -- `plus`/`ieq`/`le` are uninterpreted terms, so the profile's laws arrive as
@@ -110,6 +155,11 @@ HEADER = """\
 """
 
 THEORY = """\
+-- theory: self-declared vocabulary — the sorts and terms below are this
+-- artifact's whole theory; it imports no rule from `cic.mm0` or `isa.mm0`, so
+-- there is no `used=` coverage list to state. What each row's clause rests on is
+-- the axioms below, each named as a residual premise.
+
 provable sort Prop;
 delimiter $ ( ) $;
 
@@ -137,10 +187,31 @@ term edges (r: Row): Idx;
 term off (r: Row): Idx;
 term len (r: Row): Idx;
 term extent (b: Row): Idx;
+-- P6's figures: the bytes the pass's own walk allocates, and the declared
+-- `CompilerArena` the host profile gives it.
+term arena (p: Row): Idx;
+term arena_cap: Idx;
+-- P1's figures: the iterations a loop row took, the measure the source's
+-- totality check gave it, and the declared `StepMax` every lowering must reach
+-- `Return` within.
+term steps (l: Row): Idx;
+term measure (l: Row): Idx;
+term step_max: Idx;
+-- P4's figures: the bytes a build emits, and the bytes the same build emits
+-- with every TRL-U annotation stripped.
+term bytes (r: Row): Idx;
+term ghost_bytes (r: Row): Idx;
+-- P5's figures: the enclosure a row claims about a value, and the value.
+term lo (r: Row): Idx;
+term hi (r: Row): Idx;
+term value (r: Row): Idx;
 -- The predicates the row axioms are guarded by, so that "this is a settled
--- row", "these two rows are adjacent halves" and their two companions are
--- hypotheses of the theorems rather than restated comparisons.
+-- row", "this row names an erased value", "this row carries an enclosure",
+-- "these two rows are adjacent halves" and their companions are hypotheses of
+-- the theorems rather than restated comparisons.
 term settled (r: Row): Prop;
+term erased (r: Row): Prop;
+term enclosed (r: Row): Prop;
 term adjacent (l r: Row): Prop;
 term begins (l b: Row): Prop;
 term ends (r b: Row): Prop;
@@ -157,6 +228,8 @@ axiom plus_assoc (x y z: Idx):
   $ ieq (plus (plus x y) z) (plus x (plus y z)) $;
 axiom le_zero (x: Idx): $ le zero x $;
 axiom le_plus_left (x y: Idx): $ le x (plus x y) $;
+axiom le_plus_right (x y: Idx): $ le y (plus x y) $;
+axiom le_trans (x y z: Idx) (h1: $ le x y $) (h2: $ le y z $): $ le x z $;
 axiom le_sum_bound (x y z: Idx) (h: $ ieq (plus x y) z $): $ le x z $;
 
 -- ── The residual premises ────────────────────────────────────────────────
@@ -175,9 +248,42 @@ axiom halves_are_adjacent (l r: Row) (h: $ adjacent l r $):
 axiom a_buffer_begins_at_zero (l b: Row) (h: $ begins l b $): $ ieq (off l) zero $;
 axiom the_last_half_ends_at_the_extent (r b: Row) (h: $ ends r b $):
   $ ieq (plus (off r) (len r)) (extent b) $;
+
+-- P1. The loop row's measure is within the declared `StepMax`: the ground
+-- `ult` the totality check performs, reported per loop (`TotalityCheck` has the
+-- measure; the lowering is what the row records).
+axiom a_loops_measure_is_within_the_step_bound (l: Row):
+  $ le (measure l) step_max $;
+
+-- P4. An erased row's annotated and stripped builds emit the same bytes — the
+-- statement `LiquidErasureTest` measures, reported per row so it can telescope
+-- across a pass sequence instead of being re-measured per program.
+axiom an_erased_row_emits_the_same_bytes (r: Row) (h: $ erased r $):
+  $ ieq (bytes r) (ghost_bytes r) $;
+
+-- P5. A row whose value carries an enclosure inherits the two bounds the
+-- *trusted edge* declared for it. This is inheritance, not a proof about
+-- `au_f64_*`: if the edge's declaration changes, the row's claim is void.
+axiom the_range_starts_below_the_value (r: Row) (h: $ enclosed r $):
+  $ le (lo r) (value r) $;
+axiom the_range_ends_above_the_value (r: Row) (h: $ enclosed r $):
+  $ le (value r) (hi r) $;
 """
 
 THEOREMS = {
+    # P1: the lowering reaches `Return` within the declared `StepMax`. The row
+    # says one iteration spends one unit of the measure (so the count is inside
+    # it), and the measure is declared inside `StepMax`; the composition is what
+    # makes the clause a bound on the *target*, not a restatement of the source.
+    "p1_the_iterations_are_within_measure": (
+        "(l: Row) (h: $ le (plus (steps l) one) (measure l) $)",
+        "$ le (steps l) (measure l) $",
+        "(le_trans (le_plus_left) (h))"),
+    "p1_a_loop_fits_the_step_bound": (
+        "(l: Row) (h: $ le (plus (steps l) one) (measure l) $)",
+        "$ le (steps l) step_max $",
+        "(le_trans (p1_the_iterations_are_within_measure (h))\n"
+        "   (a_loops_measure_is_within_the_step_bound))"),
     # P2: the row's two counts are the same figure, so a settled row emits one
     # target edge. This is the clause the automaton cannot state by itself: the
     # trace says the source consumed once, this says the lowering emitted once.
@@ -210,15 +316,57 @@ THEOREMS = {
         "(le_sum_bound (p3_halves_cover_the_extent (hf) (ha) (hl)))"),
     "p3_halves_are_nonnegative": (
         "(l: Row)", "$ le zero (len l) $", "(le_zero)"),
+    # P4: erasure is byte-indifference, and it telescopes. Measured per build by
+    # `LiquidErasureTest`; the row is what lets a pass sequence be checked from
+    # its per-pass equalities instead of from a whole-program re-measurement.
+    "p4_an_erased_row_emits_same_bytes": (
+        "(r: Row) (h: $ erased r $)", "$ ieq (bytes r) (ghost_bytes r) $",
+        "(an_erased_row_emits_the_same_bytes (h))"),
+    "p4_two_erased_passes_compose": (
+        "(p q: Row) (h1: $ erased p $) (h2: $ erased q $)"
+        " (h3: $ ieq (ghost_bytes p) (ghost_bytes q) $)",
+        "$ ieq (bytes p) (bytes q) $",
+        "(ieq_trans (an_erased_row_emits_the_same_bytes (h1))\n"
+        "   (ieq_trans (h3)\n"
+        "     (ieq_sym (an_erased_row_emits_the_same_bytes (h2)))))"),
+    # P5: the two halves of a declared enclosure, composed. (b)'s content is a
+    # property of the trusted edge, so what is proved here is only its arithmetic
+    # consequence for a row — the condition is named in `trusted_edges.json`.
+    "p5_an_enclosed_range_is_not_empty": (
+        "(r: Row) (h: $ enclosed r $)", "$ le (lo r) (hi r) $",
+        "(le_trans (the_range_starts_below_the_value (h))\n"
+        "   (the_range_ends_above_the_value (h)))"),
+    "p5_a_nonnegative_range_holds_its_value": (
+        "(r: Row) (h: $ enclosed r $) (hn: $ le zero (lo r) $)",
+        "$ le zero (value r) $",
+        "(le_trans (hn) (the_range_starts_below_the_value (h)))"),
+    # P6: the compiler is inside the arena it admits programs against. The
+    # premise is the gate's own admission test — the charged bytes fit — and the
+    # theorems are its consequences for each pass, which is what makes the row
+    # `E6009`'s shape rather than a restatement.
+    "p6_a_pass_in_a_shared_arena_fits": (
+        "(p q: Row) (h: $ le (plus (arena p) (arena q)) arena_cap $)",
+        "$ le (arena p) arena_cap $",
+        "(le_trans (le_plus_left) (h))"),
+    "p6_the_second_pass_fits_too": (
+        "(p q: Row) (h: $ le (plus (arena p) (arena q)) arena_cap $)",
+        "$ le (arena q) arena_cap $",
+        "(le_trans (le_plus_right) (h))"),
+    "p6_the_declared_arena_is_not_negative": (
+        "", "$ le zero arena_cap $", "(le_zero)"),
 }
 
 AXIOMS = [
     "ieq_refl", "ieq_sym", "ieq_trans", "ieq_plus_congr",
     "zero_plus", "plus_zero", "plus_assoc",
-    "le_zero", "le_plus_left", "le_sum_bound",
+    "le_zero", "le_plus_left", "le_plus_right", "le_trans", "le_sum_bound",
     "settled_consumes_once", "edges_follow_uses",
     "halves_are_adjacent", "a_buffer_begins_at_zero",
     "the_last_half_ends_at_the_extent",
+    "a_loops_measure_is_within_the_step_bound",
+    "an_erased_row_emits_the_same_bytes",
+    "the_range_starts_below_the_value",
+    "the_range_ends_above_the_value",
 ]
 
 MM1_HEADER = """\
@@ -228,13 +376,22 @@ MM1_HEADER = """\
 -- this file. `mm0-c` checks these proofs against the specification on every run
 -- that compiles them, so the statements and their proofs cannot disagree.
 --
--- WHAT IS PROVED (5 theorems, 0 sorry):
+-- WHAT IS PROVED (14 theorems, 0 sorry):
 --
 --   p2_a_settled_row_has_one_target_edge   a settled row emits one target edge
 --   p2_the_row_pairs_its_edges             the row's edges and uses are one count
 --   p3_halves_cover_the_extent             adjacent halves cover the extent
 --   p3_each_half_fits_the_extent           … so the left half is within it
 --   p3_halves_are_nonnegative              … and an extent is not negative
+--   p1_the_iterations_are_within_measure   a loop's count is inside its measure
+--   p1_a_loop_fits_the_step_bound          … and inside the declared `StepMax`
+--   p4_an_erased_row_emits_same_bytes      an erased row changes no byte
+--   p4_two_erased_passes_compose           … and per-pass equality telescopes
+--   p5_an_enclosed_range_is_not_empty      a claim the edge declares is satisfiable
+--   p5_a_nonnegative_range_holds_its_value … and a non-negative range holds one
+--   p6_a_pass_in_a_shared_arena_fits       a shared budget bounds the first pass
+--   p6_the_second_pass_fits_too            … and the second one
+--   p6_the_declared_arena_is_not_negative  the declared `CompilerArena` is >= 0
 --
 -- Every proof is one premise or two composed by `ieq_trans`, which is what the
 -- declarations allow: `ieq` is an equivalence with congruence in `plus`, and
@@ -249,7 +406,9 @@ MM1_HEADER = """\
 def _theorem_lines(pub: bool):
     out = []
     for name, (args, goal, proof) in THEOREMS.items():
-        head = f"{'pub ' if pub else ''}theorem {name} {args}:"
+        # MM0 has no empty binder list, so a parameterless theorem is just the
+        # name followed by the statement.
+        head = f"{'pub ' if pub else ''}theorem {name}" + (f" {args}" if args else "") + ":"
         if pub:
             out.append(f"{head}\n  {goal} = '{proof};")
         else:

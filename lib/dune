@@ -50,7 +50,7 @@
   ; why3_plugin/cps_gate.mlw; Cps_audit classifies names and walks the IR,
   ; and Compiler_cps refuses a module the gate does not admit. Same shape as
   ; the S36 authorize_gate cycle.
-  (modules CpsGen Cps_codec Cps_audit Cps_gate Compiler_cps))
+  (modules CpsGen Cps_codec Cps_audit Cps_gate Compiler_cps RefinementRows))
 
 ; Rust Cranelift Bridge
 (library

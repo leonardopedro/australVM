@@ -1,8 +1,11 @@
 module body Test is
     """
-    A counting loop bounded by a variable with a step of two: the wrap
-    argument needs a step of exactly one, so the pass refuses it rather than
-    guess that `i + 2` stays below the bound.
+    A counting loop bounded by a variable with a step of two. It was the
+    step-of-two refusal within the old counting-loop rule; since 2026-12-06
+    every `while` is refused, so the message is the withdrawal's and the
+    step is no longer the reason. The shape is kept because it is a real
+    package loop the pass has to answer for — and its expected stderr is the
+    same one `006-variable-bound-loop` pins.
     """
     function sumTo(n: Int64): Int64 is
         var i: Int64 := 0;

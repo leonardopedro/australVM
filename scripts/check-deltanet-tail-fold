@@ -88,10 +88,16 @@ def check(work):
     def run(*cmd):
         return subprocess.check_output(cmd, cwd=work, env=env, text=True)
 
-    def compile_cps(stem):
+    def compile_cps(stem, totality=True):
+        # Package totality is fold-based since 2026-12-06 (a `while` is
+        # refused), so only the module whose termination is being claimed is
+        # compiled under it. The `Accumulator` copy carries the host-side
+        # `probe` harness, which *builds* an input list with a loop; the fold
+        # under test is `consume`, and its checked copy is `Extracted` above.
         path = work / (stem + ".cps")
+        flags = ["--pkg-totality=true"] if totality else []
         run(os.getenv("AUSTRAL_BIN", str(ROOT / "austral")), "compile", f"{stem}.aui,{stem}.aum",
-            "--pkg-totality=true", "--target-type=tc", "--use-cps-jit", "--emit-cps-only", f"--emit-cps={path}")
+            *flags, "--target-type=tc", "--use-cps-jit", "--emit-cps-only", f"--emit-cps={path}")
         return path
 
     def execute(cps, entry):
@@ -110,7 +116,7 @@ def check(work):
     if not body.endswith("end module body."):
         raise SystemExit("could not append runtime-list probe")
     (work / "Accumulator.aum").write_text(body.removesuffix("end module body.") + PROBE + "end module body.")
-    source_cps = compile_cps("Accumulator")
+    source_cps = compile_cps("Accumulator", totality=False)
     dump = run(ROOT / "safestos/cranelift/target/release/clif_dump", source_cps)
     ops = []
     for line in dump.splitlines():

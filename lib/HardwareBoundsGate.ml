@@ -278,6 +278,79 @@ let plan_json ?(lane = "emit") (MonoModule (module_name, decls) : mono_module) :
         ("registers", `List (List.rev_map json_of_tile w.regs));
         ("arena_bytes", `Int (w.nodes * arena_per_node)) ])
 
+(* ── UL5's refinement rows ─────────────────────────────────────────────────
+   `docs/UL5_REFINEMENT.md` §8 says the relation reaches MM0 as a *ledger*: one
+   row per (figure, pass), whose arithmetic `mm0/refinement_ledger.mm0` states
+   and `scripts/refinement-ledger-rows` turns into an instance mm0-c re-checks.
+
+   This is the P3/P6 producer: it reports what this walk already computed — the
+   static tiles and their byte spans, and the compiler arena the plan charges —
+   rather than a second reading of the AST. The rows are read back out of
+   {!plan_json}, so the certificate and the plan cannot disagree about a tile.
+
+   `compiler_arena` is the host's declared `CompilerArena`, the ceiling
+   `prob_kernel`'s fleet profile gives the compiler itself. It is a parameter
+   and not a constant because it is a *host* figure: with no arena there is no
+   P6 claim to make, and the row says `null` instead of inventing one. *)
+
+(* The accelerator dtypes a tile can carry ({!RegTile.dtype_of_mono_ty} is the
+   recognizer; this is the byte width the same dtype has in the plan). *)
+let dtype_bytes = function
+  | "f64" -> 8
+  | "f32" -> 4
+  | "f16" | "bf16" -> 2
+  | "i8" | "i4" | "fp4" -> 1
+  | _ -> 1
+
+let refinement_rows_json ?compiler_arena (mono: mono_module) : Yojson.Basic.t =
+  let plan = Yojson.Basic.from_string (plan_json mono) in
+  let placement key = match plan with `Assoc fields -> List.assoc_opt key fields | _ -> None in
+  let ints = function `List items -> List.filter_map (function `Int n -> Some n | _ -> None) items | _ -> [] in
+  let spans =
+    match placement "registers" with
+    | Some (`List tiles) ->
+        List.concat_map
+          (fun tile ->
+            match tile with
+            | `Assoc fields ->
+                let str k = match List.assoc_opt k fields with Some (`String s) -> s | _ -> "" in
+                let int k = match List.assoc_opt k fields with Some (`Int n) -> n | _ -> 0 in
+                let name = str "name" and dtype = str "dtype" in
+                let len = int "len" in
+                let size = dtype_bytes dtype in
+                let extent = len * size in
+                let indices =
+                  match List.assoc_opt "indices" fields with Some v -> ints v | None -> []
+                in
+                List.map
+                  (fun index ->
+                    `Assoc
+                      [ ("clause", `String "P3");
+                        ("tile", `String name);
+                        ("dtype", `String dtype);
+                        ("index", `Int index);
+                        ("size", `Int size);
+                        ("off", `Int (index * size));
+                        ("extent", `Int extent) ])
+                  indices
+            | _ -> [])
+          tiles
+    | _ -> []
+  in
+  let lane = match placement "lane" with Some (`String l) -> l | _ -> "emit" in
+  let arena = match placement "arena_bytes" with Some (`Int n) -> n | _ -> 0 in
+  `Assoc
+    [ ("module", (match placement "module" with Some v -> v | None -> `String ""));
+      ("lane", `String lane);
+      ("spans", `List spans);
+      ( "arena",
+        `Assoc
+          [ ("clause", `String "P6");
+            ("pass", `String lane);
+            ("bytes", `Int arena);
+            ( "cap",
+              match compiler_arena with Some cap -> `Int cap | None -> `Null ) ] ) ]
+
 let string_member key (json: Yojson.Basic.t) : string option =
   match json with
   | `Assoc fields -> (
@@ -373,12 +446,31 @@ let declared_lane ?(profile : string option = None) () : string =
     the default, which is a temporary directory *per process*: the suite runs
     several compilers at once, and a shared `<module>.cnf` would have one
     process reading the file another is truncating. *)
+(* The default directory is scratch this process owns: the pair is checked here,
+   before the verdict is returned, and what outlives the process is the hash and
+   the verdict, not the files. Leaving it behind cost `/tmp` ~91 MB per compiler
+   process (measured 2026-12-06: 1228 `austral-hw-certs-*` directories, 48 GB),
+   which is what a full `make test` was filling the disk with. So the process
+   removes its own directory on exit. `AUSTRAL_HW_CERT_DIR` is the caller's
+   directory, kept for inspection, and is left exactly as it is. *)
+let remove_certificate_dir dir : unit =
+  (try
+     Sys.readdir dir
+     |> Array.iter (fun name ->
+            try Sys.remove (Filename.concat dir name) with _ -> ());
+     Unix.rmdir dir
+   with _ -> ())
+
 let certificate_dir () : string =
   match Sys.getenv_opt "AUSTRAL_HW_CERT_DIR" with
   | Some dir when String.trim dir <> "" -> dir
   | _ ->
-      Filename.concat (Filename.get_temp_dir_name ())
-        (Printf.sprintf "austral-hw-certs-%d" (Unix.getpid ()))
+      let dir =
+        Filename.concat (Filename.get_temp_dir_name ())
+          (Printf.sprintf "austral-hw-certs-%d" (Unix.getpid ()))
+      in
+      at_exit (fun () -> remove_certificate_dir dir);
+      dir
 
 (** Re-check the pair this process just wrote. An admitted build whose proof
     does not re-check is refused: the certificate is the admission, so a
@@ -434,6 +526,25 @@ let gate ?(outdir = "") ?(pragmas : pragma list = []) (mono: mono_module)
             AUSTRAL_HW_LANE declare `emit` (the default), `standalone`, `sirk` \
             or `pcnl`" lane)
   | None ->
+    (* UL5's producer hook: `AUSTRAL_REFINEMENT_ROWS` names the file the rows go
+       to, `AUSTRAL_COMPILER_ARENA` the host's declared ceiling. Both are build
+       inputs rather than defaults — a row with an invented arena would be a
+       claim nobody made, so an absent ceiling leaves `cap: null` and
+       `scripts/refinement-ledger-rows` refuses to state P6 from it. *)
+    (match Sys.getenv_opt "AUSTRAL_REFINEMENT_ROWS" with
+     | Some path when String.trim path <> "" -> (
+         let arena =
+           match Sys.getenv_opt "AUSTRAL_COMPILER_ARENA" with
+           | Some text -> int_of_string_opt (String.trim text)
+           | None -> None
+         in
+         try
+           let oc = open_out (String.trim path) in
+           output_string oc
+             (Yojson.Basic.to_string (refinement_rows_json ?compiler_arena:arena mono));
+           close_out oc
+         with _ -> ())
+     | _ -> ());
     let outdir = if outdir = "" then certificate_dir () else outdir in
     match CamlCompiler_rust_bridge.hardware_gate (plan_json ~lane mono) outdir with
     | None -> None

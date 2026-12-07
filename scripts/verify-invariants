@@ -11,6 +11,19 @@ FAILED=0
 PASSED=0
 GAPS=0
 
+# Every `mktemp -d` below is scratch this run owns, and none of it outlives the
+# gate: keep it under one root and remove that root on exit. Without this the
+# directories leaked into /tmp on every run, and `make test` runs the gate once
+# on its own plus ~17 times through the drift controls, so a full suite could
+# leave tens of gigabytes behind (measured 2026-12-06: /tmp at 165 GB, then
+# `cp: No space left on device` inside a later case). A caller's TMPDIR is
+# still honoured — the root is created inside it — so the w3 controls keep
+# their per-case isolation.
+GATE_TMP="$(mktemp -d "${TMPDIR:-/tmp}/verify-invariants.XXXXXX")"
+trap 'rm -rf "$GATE_TMP"' EXIT
+TMPDIR="$GATE_TMP"
+export TMPDIR
+
 check() {
     local name="$1"
     shift
@@ -40,6 +53,26 @@ check_py() {
         return 0
     fi
     check "$name" "$@"
+}
+
+# Same as `check_py`, for a script whose documented "toolchain absent" code is 2
+# (`scripts/refinement-ledger-rows verify`, `scripts/ledger2mm0 verify`): that
+# code is an explained gap, because a missing `mm0-rs` is an absent tool and not
+# a violated invariant. Any other non-zero code still fails.
+check_py_gap_ok() {
+    local name="$1"
+    shift
+    if ! command -v python3 >/dev/null 2>&1; then
+        gap "$name (tooling absent: python3 not on PATH)"
+        return 0
+    fi
+    "$@" 2>&1 | sed 's/^/    /'
+    local rc=${PIPESTATUS[0]}
+    case "$rc" in
+        0) PASSED=$((PASSED + 1)); echo "[pass] $name" ;;
+        2) gap "$name (toolchain absent)" ;;
+        *) fail "$name" ;;
+    esac
 }
 
 repo_root="$(cd "$(dirname "$0")/.." && pwd)"
@@ -4307,6 +4340,7 @@ check "LFI: a GPU batch's dispatch, sample and byte budgets are enforced (L12)" 
         && grep -q 'pub fn admit_from_ring' '$repo_root/safestos/cranelift/src/gpu_batch.rs' \
         && grep -q 'pub fn admit_from_port' '$repo_root/safestos/cranelift/src/gpu_batch.rs' \
         && grep -q 'ipc::ring_pop(arena, layout, generation)' '$repo_root/safestos/cranelift/src/gpu_batch.rs' \
+        && grep -q 'pub fn try_admit_from_port' '$repo_root/safestos/cranelift/src/gpu_batch.rs' \
         && grep -q 'table.try_recv(handle, session)' '$repo_root/safestos/cranelift/src/gpu_batch.rs' \
         && grep -q 'admit(artifacts, &batch, limits, budget)' '$repo_root/safestos/cranelift/src/gpu_batch.rs' \
         && grep -q 'fn admit_gpu_batch' '$repo_root/safestos/cranelift/src/module.rs' \
@@ -4468,6 +4502,28 @@ check "LFI: the GPU benchmark measures the replayed frame beside the direct run 
         && grep -q 'pub fn connect' '$repo_root/safestos/gpu/src/replayer.rs' \
         && grep -q -- '--serve' '$repo_root/safestos/gpu/src/bin/gpu_replayer.rs' \
         && grep -q 'fn percentile' \"\$cli\""
+# --- UL5: the produced rows are the ledger's, and they hold ---
+# `mm0/refinement_ledger.mm0` states the clauses; nothing produced rows until the
+# producers below did, so the artifact was arithmetic waiting for a producer.
+# `Tiles` reports P3/P6 from the placement plan; `LoopRows` reports P1 and
+# `Release` reports P2, both from the CPS lowering. For each: the committed rows
+# must still be what the script generates (drift), the ground edge must refuse
+# each way a row can be wrong (selftest, once), and — when the toolchain is here —
+# the instance must compile and re-check under `mm0-c`.
+for ul5_rows in Tiles LoopRows Release; do
+  check_py "UL5: $ul5_rows rows generate their committed instance (no drift)" \
+      python3 "$repo_root/scripts/refinement-ledger-rows" check \
+      --rows="$repo_root/mm0/rows/$ul5_rows.json"
+done
+check_py "UL5: refinement rows' ground edge refuses a bad row (selftest)" \
+    python3 "$repo_root/scripts/refinement-ledger-rows" selftest
+# The toolchain half is a [gap] when `mm0-rs`/`mm0-c` are absent, never a pass:
+# its exit code 2 is that case and `check_py` reports it as an explained gap.
+for ul5_rows in Tiles LoopRows Release; do
+  check_py_gap_ok "UL5: the $ul5_rows instance compiles and re-checks (mm0-rs + mm0-c)" \
+      python3 "$repo_root/scripts/refinement-ledger-rows" verify \
+      --rows="$repo_root/mm0/rows/$ul5_rows.json"
+done
 
 # --- Liquid Cycle B: the production wiring for the extracted pass ---
 #

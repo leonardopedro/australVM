@@ -5,17 +5,20 @@ shipped (`§9.2`–`§9.14`).** Landed across Sprints 6–9:
 - **Sprint 6 (`§9.2`):** L3 `eval --remote` derivation-index lookup, crash-safe
   `gc`/flock, `HotStore` singleflight/atomic budget/clock index/mandatory
   `--allow-signer` allowlist checks, streaming I/O + zstd, and `plan.lock`.
-- **Sprint 7 (`§9.3`):** `safestos/pkg/avm-manifest` (v1/v2/v3 + Ed25519 +
-  `CHUNKER_PROFILE_FASTCDC_2020 = 2`), `StoreBackend`/`RemoteTransport`,
-  immutable `GAVMPK01` packfile support (`avm-cas/src/pack.rs`), `deploy.rs`,
-  and SigV4.
+- **Sprint 7 (`§9.3`):** `safestos/pkg/avm-manifest` (v1–v4 +
+  `CHUNKER_PROFILE_FASTCDC_2020 = 2`; v4 and the `.avm` cell trailer are
+  ML-DSA-65 since 2026-12-06, v1–v3 remain readable legacy Ed25519 encodings;
+  also the post-quantum `D24` claim envelope), `StoreBackend`/`RemoteTransport`,
+  immutable `GAVMPK02` packfile support (ML-DSA-65, `avm-cas/src/pack.rs`),
+  `deploy.rs`, and SigV4.
 - **Sprint 8 (`§9.4`–`§9.6`):** per-ref causal concurrency, LSM pack covers
   (`avm-cas/src/cover.rs`), HTTP/2 + HTTP/3 range fetch, and regional cache
   proxy (`serve.rs`, `regional.rs`, `legacy.rs`).
 - **Sprint 9 (`§9.7`–`§9.14`):** `CaptureModule::for_target` + `Arm64Call`,
   `memfd` `--image /dev/fd/<n>` handoff + probed `pivot_root` hermetic runner,
-  helper folding (`PkgHelper.is_pure`), structural self-recursion & bounded
-  counting loops in `lib/Totality.ml`, `stdenv.build` executor, and the
+  helper folding (`PkgHelper.is_pure`), structural self-recursion and
+  fold-based iteration in `lib/Totality.ml` (the counting-`while` admission
+  was withdrawn 2026-12-06, §9.11), `stdenv.build` executor, and the
   hermetic four-stage bootstrap chain (`tcc` → `musl` → `busybox` → `hello`,
   `.github/workflows/pkg-chain.yml`, `scripts/pkg-chain-report-check`).
 - **Cross-plan status & checkout sync caveats:**
@@ -31,9 +34,9 @@ shipped (`§9.2`–`§9.14`).** Landed across Sprints 6–9:
      [`plan_lfi.md`](plan_lfi.md) §2c).
   2. The current local `../graft` checkout is at `74f4a2e` (2026-11-24), which
      predates the `../graft/crates/graft-avm` commits recorded in `§9.3`–`§9.6`.
-     `safestos/pkg/avm-cas/src/{pack,cover}.rs` carry the matching `GAVMPK01`
-     pack/cover codec locally; exercising live Seam A against `graft-avm`
-     requires syncing `../graft` to the newer `graft-avm` commits.
+     `safestos/pkg/avm-cas/src/{pack,cover}.rs` carry the local `GAVMPK02` pack
+     codec (ML-DSA-65; the retired `GAVMPK01` layout is refused, so pack
+     interop with a v1 `graft-avm` needs both sides moved to v2).
 
 **Historical milestone baselines (preserved below):** On 2026-11-18 Sprints 1–5
 shipped the capability row (`avm-pkg build --policy` Cedar preflight and
@@ -65,14 +68,15 @@ the gear table (§4.1).
 
 ```text
 safestos/pkg/                    cargo workspace (offline-only deps; own Cargo.lock)
-├── avm-manifest/ shared root manifest v1/v2/v3 + Ed25519 sign/verify + chunker profile
+├── avm-manifest/ shared root manifest v1–v4 + ML-DSA-65 sign/verify + chunker profile
+│                 + D24 claim envelope/gate + evidence/unbound gate
 ├── avm-cas/      dual-tier storage: cold CAS + ephemeral hot store
 │   ├── chunker.rs     FastCDC-style CDC, min 16K/avg 64K/max 256K, deterministic gear table
 │   ├── engine.rs      append-only packfiles, manifests (via avm-manifest), atomic index, GC
-│   ├── pack.rs        immutable GAVMPK01 pack codec (byte-compatible with graft-avm)
+│   ├── pack.rs        immutable GAVMPK02 pack codec (ML-DSA-65; v1 layout refused)
 │   ├── cover.rs       LSM pack covers
 │   ├── compression.rs LZ4 / zstd (size-prefixed) with STORE fallback; unknown codec = hard error
-│   ├── crypto.rs      delegates Ed25519 signing/allowlist checks to avm-manifest
+│   ├── crypto.rs      delegates ML-DSA-65 signing/allowlist checks to avm-manifest
 │   ├── hot_store.rs   mmap-backed "read-only swap" page cache, LRU, zero-writeback eviction
 │   └── remote.rs      REST/S3/SigV4/HTTP2+HTTP3 range binary cache + regional cache (`serve`/`regional`)
 ├── avm-eval/     pure derivation-DAG evaluation
@@ -103,13 +107,13 @@ the totality pass shipped as a flat `lib/Totality.ml` — see §2 and §4.8.
 |---|---|---|
 | 1.1 FastCDC chunker | **done** | `chunker.rs`; 64 MiB single-byte mutation acceptance in the default suite |
 | 1.2 Packfile engine & manifests & LZ4 | **done** | `engine.rs` + `compression.rs`; roundtrip, dedup, reopen, GC tests |
-| 1.3 Ed25519 signatures | **done** | `crypto.rs`; sign/verify/tamper/wrong-key/unsigned-fails-closed tests |
+| 1.3 ML-DSA-65 signatures | **done** | `crypto.rs`; manifest v4, sign/verify/tamper/wrong-key/unsigned-fails-closed tests; legacy v1–v3 Ed25519 encodings parse but are refused at verify with a migration message |
 | 1.4 Ephemeral hot store | **done** | `hot_store.rs`; LRU test, 2 GiB/1 GiB zero-writeback acceptance, and the two §3 latency rows (30 ns acquire, 6.5 ms 50 MB fault-in) |
 | 2.1 Totality pass (OCaml) | **done** | `lib/Totality.ml` (rules 1–5), gated on `--pkg-totality=true` at `Compiler.ml` between linearity and derivation export; `test/TotalityTest.ml` 10/10; flag matrix: no flag/`=false` pass, `=true` rejects while (rule 1) and recursion (rule 2), `=yes` fails loudly; `lib/DerivAst.ml` export + `test/DerivAstTest.ml` 11/11 incl. the `totality` plan record; end-to-end plan: 4 seed derivations `proven`, byte-identical on rerun, `drv-hash` byte-stable |
 | 2.2 Merkle DAG engine | **done** | `graph.rs` + `hash.rs`; declaration/dep/source/env order-independence, cycle detection |
 | 2.3 Memoization engine | **done** | `memo.rs`; warm/cold/id-keyed-presence tests, the L0 closure-guarded name tier (§4.2) and the 5,000-node acceptance |
 | 3.1 Capability-checked sandbox | **done** | `runner.rs`; Cedar refusal is a real `EPERM` before any process (test `missing_network_cap_connect_is_ephem`), namespace entry is probed not assumed (`Isolation`), plus `sandboxed_child_cannot_reach_outside` / `permitted_builder_sees_staged_inputs`. Live on both paths: `avm-pkg build --policy` judges the cell's own capability table and runs the compiler/cps2cell through the runner (`a_cedar_denied_build_dies_with_eperm_before_any_tool_runs`, §4.13); `avm-pkg load` gates the cell's own calls one by one and runs the image through the runner (`load_refuses_a_denied_call_by_name`, `load_links_and_runs_the_image_through_the_runner`, §4.14) |
-| 3.2 Cranelift `.avm` cell builder | **done** | `cell_builder.rs` (AVMC layout, mandatory Ed25519 trailer) + `cps2cell` in the bridge; CLI `build` ingests AVCE (or spawns the helper for `.cps`) and stores the cell under its derivation. `build_and_verify_cell_layout`, `avce_roundtrip_and_bounds` |
+| 3.2 Cranelift `.avm` cell builder | **done** | `cell_builder.rs` (AVMC layout, cell version 2 with a mandatory ML-DSA-65 trailer; v1 parses for inspection but refuses verification) + `cps2cell` in the bridge; CLI `build` ingests AVCE (or spawns the helper for `.cps`) and stores the cell under its derivation. `build_and_verify_cell_layout`, `avce_roundtrip_and_bounds` |
 | 3.3 Hot-store dynamic linking | **done** | `linker.rs`; `resolves_symbol_from_mapped_provider_cell`, and the refusal paths (`unresolved_symbol_is_a_hard_error`, `unsupported_reloc_kind_is_a_hard_error`) |
 | 4.1 CLI | **done** | all 12 spec subcommands real: `build`, `push`, `pull` wired in `main.rs`, plus `load` (the cell loader, §4.14) and `hot-bench` for the two latency rows (22 CLI tests, including the loopback-remote paths, both probe modes, `--require`, the CI smoke gate, and the shipped policy fixtures) |
 | 4.2 Bootstrap package set | **done** | `stdlib/pkg/Bootstrap.aum` pins the four-recipe dependency graph (`bootstrap_seed` → `musl` → `busybox`/`hello`), `Stdenv.aum` the builder, and each recipe's real source-cell identity (tcc 0.9.27, musl 1.2.5, busybox 1.36.1, hello 2.12; ingested, round-tripped, and exported into plan.json with `totality: proven` — §3, §4.10). Hermetic test `avm-cas/tests/bootstrap_recipes.rs` parses the module, checks the four pinned ids are distinct 32-byte identities, exercises the name+version+content contract on generated payloads, and (ignored, real data) hydrates each pinned cell and compares it to its tarball |
@@ -783,8 +787,8 @@ than one cell for the same derivation is refused as ambiguous. The plan is
 metadata, not a payload — a `.avm` cell still does not carry its dependencies.
 
 A provider contributes executable text, so structure is not a trust decision:
-`load` requires `--key <pubkey-hex32>` whenever a provider is supplied and
-checks the Ed25519 trailer of every provider (and of the owner) before
+`load` requires `--key <ml-dsa-65-pubkey-hex>` whenever a provider is supplied
+and checks the ML-DSA-65 trailer of every provider (and of the owner) before
 linking; `build` reports `"pubkey"` so a caller can verify what it just built.
 A provider with no key is refused, and one signed by another builder fails the
 signature check. Provider text and the owner are verified, never trusted by
@@ -1088,7 +1092,7 @@ November 2026).
   │ Layer 1: Ephemeral Hot Store (avm-cas/src/hot_store.rs)             │
   │  - Anonymous read-only mmap, singleflight hydration, atomic budget  │
   │  - < 1 µs acquire, < 15 ms 50 MiB fault-in, 0 bytes cold writeback  │
-  │  - Mandatory Ed25519 allowlist check before mapping                 │
+  │  - Mandatory ML-DSA-65 allowlist check before mapping               │
   └──────────────────────────────▲──────────────────────────────────────┘
                                  │ hydrate (verified chunks / ranges)
   ┌──────────────────────────────┴──────────────────────────────────────┐
@@ -1196,7 +1200,7 @@ preserved; use this index to jump directly:
 | **Sprint 7** (`avm-manifest` v1–v3, `StoreBackend`/`RemoteTransport`, `GAVMPK01` pack codec, `deploy`, SigV4) | [`§9.3`](#93-sprint-7-record--started-2026-11-27) | **Shipped (local `avm-cas` / `avm-manifest` / `avm-cli`)** | Local `../graft` checkout on this host (`74f4a2e`, 2026-11-24) predates `crates/graft-avm`; sync `../graft` before running live Seam A cross-repo checks |
 | **Sprint 8** (per-ref causal concurrency, LSM pack covers, pack-URI HTTP/2+3 range fetch, regional cache proxy) | [`§9.4`](#94-sprint-81-record--started-2026-11-28), [`§9.5`](#95-sprint-82-record--started-2026-11-28), [`§9.6`](#96-sprint-83-record--started-2026-11-28) | **Shipped** | Cross-crate `graft-avm` interop checks depend on syncing `../graft` |
 | **Sprint 9.1** (`CaptureModule::for_target` + `Arm64Call`, `memfd` handoff + probed `pivot_root` runner) | [`§9.7`](#97-sprint-91-record--started-2026-11-29), [`§9.8`](#98-task-91-continued--memfd-handoff-and-pivot_root-isolation-2026-11-29) | **Shipped** | Cross-arch cell load/link also carries LFI L4 `load_with_bti` (§10) |
-| **Sprint 9.2** (`Totality.ml` helper folding, structural recursion, counting loops, `stdenv.build`, hermetic 4-stage chain) | [`§9.9`](#99-task-92--helper-folded-recipes-2026-11-29), [`§9.10`](#910-task-92--structurally-descending-self-recursion-2026-11-29), [`§9.11`](#911-task-92--counting-loops-2026-11-29), [`§9.12`](#912-task-92--the-four-stage-bootstrap-build-measured-2026-11-29), [`§9.13`](#913-task-92--the-stdenvbuild-executor-2026-11-29), [`§9.14`](#914-task-92--the-four-stage-chain-runs-hermetically-2026-11-30) | **Shipped** | Wired into `.github/workflows/pkg-chain.yml` (`scripts/pkg-chain-report-check`) |
+| **Sprint 9.2** (`Totality.ml` helper folding, structural recursion, counting loops — withdrawn 2026-12-06, §9.11 — `stdenv.build`, hermetic 4-stage chain) | [`§9.9`](#99-task-92--helper-folded-recipes-2026-11-29), [`§9.10`](#910-task-92--structurally-descending-self-recursion-2026-11-29), [`§9.11`](#911-task-92--counting-loops-2026-11-29), [`§9.12`](#912-task-92--the-four-stage-bootstrap-build-measured-2026-11-29), [`§9.13`](#913-task-92--the-stdenvbuild-executor-2026-11-29), [`§9.14`](#914-task-92--the-four-stage-chain-runs-hermetically-2026-11-30) | **Shipped** | Wired into `.github/workflows/pkg-chain.yml` (`scripts/pkg-chain-report-check`) |
 
 ### Sprint 6 — Correctness, crash-safety, and security hardening (standalone `safestos/pkg` + `lib/DerivAst.ml`)
 
@@ -1303,7 +1307,8 @@ preserved; use this index to jump directly:
 - **Task 9.2: Helper-folded recipes, bounded recursion totality, and live bootstrap builds.**
   *(2026-11-30: §9.9 helper folding, §9.10 structurally descending
   self-recursion, §9.11 counting loops (a variable bound with a step of 1
-  included) and §9.13 the `stdenv.build` executor ship; §9.12 builds the
+  included; withdrawn 2026-12-06 in favour of fold-only iteration) and §9.13
+  the `stdenv.build` executor ship; §9.12 builds the
   bootstrap sysroot and measures the four stages completing on the host, and
   §9.13 binds the sysroot and tool closure into the pivot root for a
   `--hermetic` build)*
@@ -1386,10 +1391,10 @@ clean. The VFS path needs `LIBCLANG_PATH`/`LD_LIBRARY_PATH` because
 
 **Task 7.3 — pack sync, locator routing, and atomic deployment.**
 
-`avm-cas::pack` is the L0 pack (`GAVMPK01`: sorted records + trailing sorted
-index, coverage digest, optional Ed25519 signature) — byte-for-byte the
-`graft-avm` layout, because a pack written by one side is read by the other
-and its name is the digest of its bytes. 11 tests (round trip, dedup, order
+`avm-cas::pack` is the L0 pack (`GAVMPK02` since 2026-12-06: sorted records +
+trailing sorted index, coverage digest, optional ML-DSA-65 signature). The
+Sprint-7 `GAVMPK01` layout was byte-for-byte the `graft-avm` one; v2 signs
+with ML-DSA-65 and is deliberately not readable as v1. 11 tests (round trip, dedup, order
 independence, coverage, truncation, edited index/chunk, signature, wrong key,
 unsigned, file naming, arbitrary bytes).
 
@@ -2794,8 +2799,9 @@ the C, while the same module with `any(xs)` in that position is rejected with
 `recursive call to `any` is not structurally descending: no argument is a
 case-bound subterm of its own parameter`; the stdlib
 `Derivation`/`Stdenv`/`Bootstrap` modules still compile and export their four
-derivations. `while` is no longer rejected outright: the counting-loop form
-is admitted, see §9.11.
+derivations. `while` is rejected outright again as of 2026-12-06: package iteration is
+fold-based (structural descent or a finite-range `for`), see §9.11's
+withdrawal note.
 
 The rule now has an outside-the-unit-test measurement too. Suite
 `test-programs/suites/029-pkg-totality` compiles a package module with
@@ -2876,6 +2882,31 @@ bound of another type rejected). Suite `029-pkg-totality` now has
 with `main` failing unless `sumTo(10)` is 45 — and `005-refuse-variable-bound`
 became the step-of-two refusal (its old variable-bound expectation would now
 be a pass). `python3 test-programs/runner.py 029` reports **6/6 pass**.
+
+**Withdrawn 2026-12-06: every `while` is refused (owner decision).** The
+counting-loop admission above made termination rest on a mutable variant this
+pass had to track through the body's spine, which is a runtime fuel budget —
+bound the loop by aborting — and not a structural measure. Package iteration
+is now *fold-based only*, matching the Dhall-shaped discipline the
+refinement-level fragment already enforces (`lib/liquid/TotalityCheck.ml` T2):
+
+- a structurally descending recursion (rule 2, the `Liquid_Fold` extension),
+  or
+- a `for` loop, whose bounds are a finite range rather than a counter. `TFor`
+  is still admitted; only `TWhile` is rejected, with a message that names the
+  fold as the replacement.
+
+The rule-1 machinery (`check_bounded_while` and its guard/variant helpers)
+is deleted rather than left dormant, so there is no code path that could
+re-admit a counting loop by accident. Measured: `test/TotalityTest.ml` drops
+the eight counting-loop shape tests and the two acceptances, keeping three
+rejection tests — a `while` with a constant guard, the *former* literal-bound
+counting loop, and the *former* variable-bound one — because the withdrawn
+shapes are the regression, not a re-derivation of `true`. Suite
+`029-pkg-totality`: `004-bounded-loop` is now a runnable `for` fold over
+`0..9` (`main` fails unless it ran ten times), `006-variable-bound-loop`
+expects the new refusal, and `005-refuse-variable-bound`'s expectation moves
+to the same message (its step-of-two nuance no longer exists).
 
 ## §9.2 Sprint 6 execution record (2026-11-27)
 

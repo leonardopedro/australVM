@@ -16,6 +16,7 @@ path = "src/main.rs"
 
 [dependencies]
 avm-cas = { path = "../avm-cas" }
+avm-manifest = { path = "../avm-manifest" }
 avm-eval = { path = "../avm-eval" }
 avm-exec = { path = "../avm-exec" }
 serde.workspace = true
@@ -25,4 +26,3 @@ blake3.workspace = true
 
 [dev-dependencies]
 zstd.workspace = true
-ed25519-dalek.workspace = true

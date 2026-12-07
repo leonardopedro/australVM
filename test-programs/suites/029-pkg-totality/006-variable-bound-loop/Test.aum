@@ -1,9 +1,12 @@
 module body Test is
     """
     A counting loop bounded by a *variable*: `i` starts below the parameter
-    `n`, the step is exactly one, and the guard is strict, so `i + 1` cannot
-    wrap before the guard fails and the totality pass admits it. The fixture
-    is run: `main` fails unless `sumTo(10)` folds 0..9 to 45.
+    `n`, the step is exactly one, and the guard is strict — the shape the
+    totality pass used to admit. It is now refused like every other `while`:
+    package iteration is fold-based (a structurally descending recursion or a
+    bounded `for`), because a counter is a runtime budget and not a measure on
+    the data. This fixture pins the withdrawal on the real typed AST, where
+    the parser spills the guard into a temporary.
     """
     function sumTo(n: Int64): Int64 is
         var i: Int64 := 0;

@@ -458,8 +458,16 @@ fn cargo_build(request: &cargo::BuildRequest) -> Result<(PathBuf, elf::Identity)
         ));
     }
     let selected = cargo::select_shared_artifact(&String::from_utf8_lossy(&out.stdout), &wanted)?;
-    // BLD05: a foreign or non-ELF artifact is refused before anything maps it.
-    cargo::validate_host_shared_library(&selected)?;
+    // BLD05/U27: a foreign, wrong-width, wrong-endian or foreign-OS artifact is
+    // refused before anything maps it, and what was checked is recorded: the
+    // platform line names the artifact's own header facts, not a claim.
+    if let Some(platform) = cargo::validate_host_shared_library(&selected)? {
+        eprintln!(
+            "umbrella: artifact {} is {} — matches this host",
+            selected.display(),
+            platform.describe()
+        );
+    }
     // U25: the selected path is not the identity. The digest and the native
     // dependency list are read from the bytes that will be mapped, so the run
     // names the artifact and its transitive native inputs instead of
@@ -481,6 +489,7 @@ fn front_end(
     austral: &PathBuf,
     modules: &[PathBuf],
     liquid_required: bool,
+    hardening: &frontend::Hardening,
     cache: Option<(&std::path::Path, &str)>,
 ) -> Result<
     (
@@ -514,9 +523,9 @@ fn front_end(
     // the descriptor/export pins and the JIT call gate run below either way.
     let (artifact, cache_outcome) = match cache {
         Some((root, key)) => {
-            cache::compile_cached_keyed(austral, &ordered, liquid_required, root, key)?
+            cache::compile_cached_keyed(austral, &ordered, liquid_required, hardening, root, key)?
         }
-        None => cache::compile_cached(austral, &ordered, liquid_required, None)?,
+        None => cache::compile_cached(austral, &ordered, liquid_required, hardening, None)?,
     };
     let artifacts = vec![artifact];
     let text = artifacts
@@ -908,6 +917,16 @@ fn main() {
     // part of it when a build is authorized, because only then is a provider
     // build cached; a prebuilt provider is identified by the adapter digest.
     let cache_root = cli.cache_dir.clone();
+    // U25/§2.7 + U26: the hardening posture is one explicit input, shared by
+    // the cache key and the compile. A project document that states a
+    // `compile` block requests its switches and policy; otherwise (or with no
+    // document) the unhardened posture applies, carrying only the deployment's
+    // LFI audit policy forward — which can only tighten. Neither the switches
+    // nor a lowering choice is ever inherited from the shell.
+    let hardening = planned
+        .as_ref()
+        .map(|(doc, _)| doc.hardening())
+        .unwrap_or_else(frontend::Hardening::none);
     let provider_inputs = if build_allowed {
         Some(cache::ProviderInputs {
             request: build_request.clone(),
@@ -922,6 +941,7 @@ fn main() {
             austral: &austral,
             modules: &modules,
             liquid_required,
+            hardening: &hardening,
             provider: provider_inputs.as_ref(),
         }) {
             Ok(key) => Some(key),
@@ -1117,7 +1137,7 @@ fn main() {
     //    adapter descriptors. The staged outputs are gone by the time this
     //    returns; only the verified bytes and hash remain.
     let (artifacts, buffers, handles, texts, scalars, cache_outcome) =
-        match front_end(&austral, &modules, liquid_required, cache_pair) {
+        match front_end(&austral, &modules, liquid_required, &hardening, cache_pair) {
             Ok(b) => b,
             Err(e) => die(e),
         };
@@ -1234,7 +1254,7 @@ fn main() {
     // the modules' source digests, the CPS and provider identities, the feature
     // set, the grants and the export signatures, and lists the D24 fields this
     // run does not measure instead of omitting them. `avm-manifest` is the one
-    // Ed25519 layer, so this document is the payload an `.avm` cell carries;
+    // ML-DSA-65 layer, so this document is the payload an `.avm` cell carries;
     // umbrella does not sign it and says so in its `signing` object.
     if let Some(path) = &cli.emit_bundle_manifest {
         let Some((doc, _)) = &planned else {

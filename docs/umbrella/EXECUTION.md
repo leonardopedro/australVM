@@ -3553,8 +3553,9 @@ downstream lockfiles" and the plan's census table row was updated with it;
 
 `U25` item 2 asks umbrella's signed bundle manifests to align with
 `safestos/pkg/avm-manifest` and `PLAN_distributed_security.md` `D24`, and §2.7
-fixes the direction: there is **one** Ed25519 layer in `australVM`, so umbrella
-must not grow a second signed format. Umbrella had no signed manifest at all —
+fixes the direction: there is **one** signature layer in `australVM`
+(`avm-manifest`, now ML-DSA-65), so umbrella must not grow a second signed
+format. Umbrella had no signed manifest at all —
 only `--emit-trust-record`, a `trusted`-block fragment.
 
 `umbrella --emit-bundle-manifest FILE` now writes the canonical claim document
@@ -3596,12 +3597,97 @@ pass, exit 0** (`asan: 205 passed`), and `--case SUITE_UMBRELLA_CLI` → **1 pas
 12 passed**. The ASan pin moved 202 → 205, the CLI pin 11 → 12.
 
 **Limit, stated plainly:** this is the payload, not the signature. Umbrella does
-not sign it, does not pack it into an `.avm` cell (`avm-cli pack` / `cps2cell`),
-and does not implement `D24` step 3's deployment gate (required evidence class,
-freshness, `--allow-signer`). Those remain `D24` / `PLAN_avm_pkg.md` work, and
-`safestos/pkg` could not even resolve offline on this host (its lock pins
-`blake3 1.8.9`, which the local registry index lacks), so a signing integration
-could not have been verified here.
+not sign it and does not pack it into an `.avm` cell (`avm-cli pack` /
+`cps2cell`). The signature side lives in `avm-manifest` and is called by
+`avm-pkg deploy` (below); umbrella still writes `signed: false`. At the time of
+this measurement `safestos/pkg` could not resolve offline on this host (its lock
+pinned `blake3 1.8.9`, which the local registry index lacks); that was fixed on
+2026-12-06 and the envelope below is its first verified result.
+
+### U25 — the D24 claim envelope and deployment gate (2026-12-06)
+
+`D24` item 3 gates a deployment on signature, required evidence class and
+freshness. The payload existed; nothing could sign or check it, and the obvious
+reuse — the binary manifest's Ed25519 signature — was both the wrong layer and,
+per the owner's direction, the wrong primitive: elliptic-curve signatures are no
+longer accepted for new claims.
+
+`avm-manifest::claim` now implements the envelope `avm-manifest/d24/claim/v1`:
+
+- **Opaque payload.** `sign_claim` takes the payload bytes and `verify_claim`
+  returns them unchanged. Neither parses or re-serializes the document, so the
+  canonical emitter remains the only authority on what the bytes are.
+- **Post-quantum, one algorithm.** `ALGORITHM_ML_DSA_65` is the only id admitted
+  (`ml-dsa 0.1.2`, FIPS 204, the deterministic signing variant). A frame naming
+  any other algorithm is refused with `UnsupportedAlgorithm` *before* any key or
+  signature work — the test patches the id to 2, the shape an Ed25519 claim
+  would present, and requires that refusal.
+- **Freshness is signed.** `epoch` and `issued_unix` sit in the frame header and
+  inside the signed message, as does the payload length, so moving the issue
+  time back to beat an age bound invalidates the signature. Parsing is strict:
+  exact lengths, known magic/version, and no trailing bytes.
+- **Trust is the caller's.** `verify_claim` checks the signing key against
+  `ClaimRequirements::trusted_keys` (an empty set trusts nothing; an embedded
+  key never vouches for itself) before verifying, then refuses a policy epoch
+  older than required, an issue time beyond `clock_skew_secs` in the future, and
+  an age past `max_age_secs`. A signature is identity evidence only — the gate
+  says so; `evidence::verify_payload` is the companion check over the payload.
+
+**Evidence classes.** `umbrella-bundle/2` carries an `evidence` object: every
+measured field names a D24 class, its assumptions and its gaps. The emitter's
+facts are measurements, so each is `runtime-tested` with the stated assumption
+that a digest is identity evidence, not a proof of semantics. `unbound` stays
+the five fields the run cannot measure, and `avm-manifest::evidence` refuses a
+payload where the two sets do not cover the D24 vocabulary exactly once, where a
+class is unknown, where `signing.signed` is true, or where a required class
+floor (`--require FIELD=CLASS`) is not met. A `model-refinement-proved` claim
+must name its substitution count, its four-token empty-grep and its trusted
+mirror.
+
+**Legacy signatures migrated.** The binary manifest is format v4 (length-framed
+1952-byte ML-DSA-65 keys and 3309-byte signatures); the `.avm` cell is version 2
+(3309-byte trailer). Formats 1–3 and cell version 1 still parse so old bytes can
+be read, but verification refuses them rather than falling back to Ed25519, and
+`Manifest::migrate_to_current_format` is the explicit, identity-moving
+migration. Pack files are `GAVMPK02`, also ML-DSA-65; the old `GAVMPK01`
+layout is refused rather than read, so a stale pack cannot pass as a newer
+one.
+
+Measured 2026-12-06: `cargo test -p avm-manifest --offline` → **35 passed** (13
+envelope cases: round trip, deterministic bytes, tampered payload, tampered
+header, foreign algorithm id, untrusted key, bad magic/version, truncation and
+trailing bytes, impossible length, corrupt signature, stale age, older epoch,
+future issue; the 14 evidence cases above; 8 manifest/format cases).
+`cargo test -p avm-cas --offline` → **70 lib + 33 integration passed, 5
+ignored** (the pack v2 tests included); the `avm-exec` cell-builder tests → **3
+passed**; the new `avm-pkg deploy` claim test → **1 passed** (sign, fresh pass,
+stale, untrusted, over-claimed class and tampered-signature refusals);
+`scripts/check-claim-manifest` → **13 passed, 0 failed** (fresh sign/verify plus
+twelve refusals). `bash scripts/check-lockfiles` → **4 `[pass]`**,
+including `pkg/Cargo.lock`.
+
+`cargo test -p avm-cli --offline` reaches **45 of 47** cases; the two failures (`load_links_and_runs_the_image_through_the_runner`,
+`build_chain_rebuilds_only_the_changed_stage_inside_the_hermetic_root`) are the
+hermetic runner exec'ing the host's dynamically linked `/bin/sh` inside a pivot
+root that carries only `/nix/store`, which exits 127. This host grants
+unprivileged user namespaces, so the hermetic path is taken here; GitHub's
+runners do not, so CI exercises the non-hermetic path. Both failures predate
+this change (they touch `avm-exec`/`avm-cli`, not `avm-manifest`) and are
+reported, not worked around.
+
+**The deployment command.** `avm-pkg deploy` signs or verifies the claim before
+it switches `current`: `--bundle FILE --sign SEED --epoch N --claim-out FILE`
+writes the envelope, and `--claim FILE --trust KEY... [--max-age S] [--epoch N]
+[--clock-skew S] [--require FIELD=CLASS]...` runs the signature/freshness gate
+and then the evidence/`unbound` gate. A refusal exits non-zero and touches no
+deployment directory, so a stale or untrusted claim cannot become active.
+
+The operator flow — key trust, epoch policy and claim review — is in
+[`docs/distributed/CLAIMS.md`](../distributed/CLAIMS.md), and
+`scripts/check-claim-manifest` (the `avm-pkg` CI job) exercises the gate with
+its negative controls. `D24` item 4's CI job is this control; the envelope, the
+evidence/unbound gate, the manifest/cell/pack migration and the claim job are
+landed.
 
 ### U25 — doctor reports the two helpers without running them (2026-12-05)
 
@@ -3706,3 +3792,234 @@ The supervised case and the 210 ASan run were **not executed** where this was
 written (no terminal available); the last measured ASan run was 209. The other
 assertions in that case — non-zero exit for the ungranted call — follow the
 existing adapter-denial case in the same file.
+
+### U25 — the fold-based hardening key in the front-end cache (2026-12-06)
+
+The front-end had no hardening input: `frontend::compile` passed
+`--use-cps-jit --emit-cps-only --emit-cps-bundle --target-type=tc`, so a
+sandboxed or totality-checked profile had no seam, and an inherited
+`AVM_LFI_SANDBOX` could select the checked-memory lowering inside
+`Compiler_cps` while the cache key knew nothing about it.
+
+The posture is now one value, `frontend::Hardening { sandbox, totality, allow,
+deny }`. `compile_with` passes `--lfi-sandbox` and `--pkg-totality=true` only
+when the posture asks, sets `AVM_LFI_SANDBOX=1` only then, carries the LFI audit
+policy (`AVM_LFI_ALLOW`/`DENY`) as data — those variables can only tighten
+admission, so dropping an inherited one would weaken a deployment — and removes
+`AVM_LFI_SANDBOX` and `AVM_FUEL_BUDGET` from the child. `Artifact` records the
+posture, and `cache::SCHEMA` moved to `umbrella.frontend-cache/2`; the key hashes
+`sandbox`, `totality` and the presence-tagged `allow`/`deny` pair, so an empty
+allowlist (which admits nothing) and no allowlist are different keys.
+
+**Bounded iteration is `fold`, not fuel** (owner decision 2026-12-06). The
+termination discipline is the existing `fold` extension of the Austral language:
+the `Liquid_Fold` marker and structural descent (`lib/liquid/TotalityCheck.ml`
+T2, `lib/Totality.ml` rule 2), Dhall-style — iteration is a fold over a finite
+structure, so it terminates by construction. A runtime fuel counter bounds a
+loop by aborting instead, so `AVM_FUEL_BUDGET` is neither threaded nor hashed;
+`AVM_LFI_BTI`/`AVM_LFI_PINNED_REG` are mapped-code properties fixed after the
+`--emit-cps-only` artifact exists and are not part of its key either.
+`compile(...)` keeps its signature for existing callers and delegates with
+`Hardening::none()`, which is what the driver uses today.
+
+Measured 2026-12-06: `cargo check --locked --offline --lib --tests` exit 0
+(9m44s); `cargo test --locked --offline --lib -- frontend::` → **25 passed**,
+including `the_unhardened_posture_passes_no_switch_and_scrubs_the_fold_replaced_budget`
+and `a_hardened_posture_passes_its_switches_and_its_own_audit_policy`;
+`--lib -- cache::` → **7 passed**, including
+`the_hardening_posture_and_its_audit_policy_are_part_of_the_key` (sandbox,
+totality, a deny extension and unset-vs-empty allowlist each move the key);
+`--test cache` → **7 passed** (the stored record now round-trips `hardening`).
+
+**Limit:** no profile requests the hardening switches yet — `Hardening::none()`
+is the driver's only construction — so the seam is exercised by tests, not by a
+shipped profile. `U26` owns the profile that sets them, and `AVM_LFI_ALLOW`/
+`DENY` are still the deployment's, not a project document field.
+
+### U26 — the hardened compile profile, and fold-only totality (2026-12-06)
+
+A project can now request the hardened posture rather than the driver guessing
+it. The strict schema gained a `compile` block:
+
+```json
+"compile": {"sandbox": true, "totality": true,
+            "lfi_allow": ["uk_version", "uz_verify"], "lfi_deny": ["au_abort"]}
+```
+
+`Project::hardening()` converts it to the single `frontend::Hardening` value the
+front-end and its cache key take (U25's seam), with any field it does not name
+taken from the deployment's environment; a document with no block is exactly the
+unhardened posture. `lfi_allow`/`lfi_deny` are joined once, in the schema, into
+the compiler's colon-separated `AVM_LFI_ALLOW`/`DENY`, and an empty or
+separator-bearing name is a validation error instead of a silent change of which
+names are in force. The section is strict like the rest: an unknown field is
+refused by section (`compile.sandboxx`). `main` derives the posture from the
+preflighted document *before* the cache key, so the flags and the key move
+together.
+
+**The totality rule is now fold-only** (`lib/Totality.ml`, owner decision
+2026-12-06). The counting-`while` admission was withdrawn: termination by a
+mutable variant is a runtime fuel budget, not a structural measure. Iteration
+must be a fold — structural descent (the `Liquid_Fold` discipline also enforced
+by `lib/liquid/TotalityCheck.ml` T2) or a finite-range `for`. The rule-1
+machinery (`check_bounded_while` and its guard/variant helpers) is deleted
+rather than left dormant, so no code path can re-admit a counting loop.
+
+Measured 2026-12-06, this host (aarch64):
+
+- `cargo test --locked --offline --lib -- project::` → **22 passed**, including
+  the four new schema/posture tests (block conversion, no block = unhardened,
+  empty/separator-bearing policy name refused, unknown field named by section).
+- `cargo test --locked --offline --test cli --
+  a_project_compile_block_reaches_the_front_end_as_flags` → **1 passed**: a
+  project with the block above reaches a recording front-end with
+  `--lfi-sandbox`, `--pkg-totality=true`, `AVM_LFI_SANDBOX=1`,
+  `AVM_LFI_ALLOW=uk_version:uz_verify` and no fuel budget.
+- `dune build test/TotalityTest.exe` under `nix develop "git+file://$PWD#ocaml"`
+  → exit 0; `TotalityTest.exe` → **22 tests, OK**. The file drops the eight
+  counting-loop shape tests and the two acceptances, keeping three rejection
+  tests — a constant-guard `while`, the *former* literal-bound counting loop and
+  the *former* variable-bound one. The withdrawn shapes are the regression.
+- `make bridge` (needed: `safestos/cranelift/src/cps.rs` was newer than the
+  release `.so`, and the compiler link failed on `hardware_bounds_gate`), then
+  `python3 test-programs/runner.py 029-pkg-totality` → **6/6 pass**.
+  `004-bounded-loop` is now a runnable `for` fold (`for i from 0 to 9`, whose
+  `to` bound is inclusive — the first version wrote `to 10` and the fixture
+  caught the off-by-one by exiting 1); `006-variable-bound-loop` and
+  `005-refuse-variable-bound` pin the withdrawal's exact stderr.
+
+**Gap:** `scripts/check-deltanet-tail-fold` cannot run here — its
+`$UNFER_LOGOS_BIN` (`../unfer/target/debug/logos`) is absent — so its
+`Accumulator` probe was compiled by hand instead: the module with the appended
+`probe` still compiles under the script's new flag set (no `--pkg-totality` for
+the harness-bearing copy; the fold claim is on the `Extracted` copy), exit 0,
+1024-byte CPS, all three exports. The script's own end-to-end run is unmeasured
+on this host.
+
+**Limit:** this hardens the *compile*. The LFI `.avm` cell linking, `cps_worker`
+IPC and Cedar capability handoff in U26's accept criterion remain open, and an
+`untrusted-native` profile is still refused by preflight.
+
+### U27 — platform metadata validated per fact; two-host parity not measured (2026-12-06)
+
+`cargo::validate_host_shared_library` (the BLD05 refusal that runs before
+anything maps the artifact) checked the ELF magic, a length floor, the
+endianness byte and `e_machine`. Two facts that decide whether the image can be
+loaded were missing, and each has a real counterexample:
+
+- **`EI_CLASS` (pointer width)** — AArch64 ILP32 images carry `e_machine` 183
+exactly like LP64 ones, so the machine check alone admits an image this 64-bit
+host cannot execute.
+- **`EI_OSABI`** — `x86_64` FreeBSD and `x86_64` Linux both say 62; only the ABI
+byte distinguishes them. Only System V (0, what rustc emits) and GNU/Linux (3)
+are admitted on Linux.
+
+The function now parses those facts into an `ElfPlatform` (`pointer_bits`,
+`little_endian`, `machine`, `osabi`), refuses each mismatch with a message that
+names *both* sides (`is a 32-bit ELF, this host executes 64-bit code`; `is an
+ELF for FreeBSD (EI_OSABI 9)`), and returns the platform so the run can record
+it. `main` prints `umbrella: artifact <path> is ELF64 little-endian AArch64, ABI
+System V (e_machine 183) — matches this host`, which is the evidence the earlier
+code could not produce.
+
+Measured on this `aarch64` host: `cargo test --lib -- cargo::` → **24 passed**
+(five new — 32-bit class, FreeBSD ABI, big-endian, unknown `EI_CLASS`, and the
+host-shaped acceptance control that a check refusing everything would fail);
+`cargo test --lib` → **223 passed**; `cargo check --all-targets` → exit 0.
+
+**Gaps.** U27's item 1 (execute the identical suites natively on Linux `aarch64`
+*and* `x86_64`) is not measurable here — this is one host, so no parity or
+cross-platform release claim is made. macOS and Windows artifacts are still
+validated by magic only (no header parse), and the "build target vs worker
+execution target" comparison covers only a worker on this host. `PassMode`
+boundary validation against `pass_mode.rs` remains as `U11`'s note says.
+
+### U28 — required-case census and descriptor goldens enforced on PRs (2026-12-06)
+
+U28's acceptance is "removing any required case, disabling a required feature,
+or stubbing a guard fails CI". Until this landing nothing compared the required
+inventory with a pin: a case deleted from both `CASES` and `REQUIRED_CASES`
+simply shrank the lane, and every remaining case still passed.
+
+`scripts/test-umbrella --census` is that pin. It derives per-lane counts from
+`REQUIRED_CASES`, compares them with `REQUIRED_CASE_CENSUS`, and prints the ids
+of any lane that disagrees. Measured on this tree:
+
+```text
+census: build       31 required case(s) — pinned
+census: capability   1 required case(s) — pinned
+census: cli          2 required case(s) — pinned
+census: mutation    10 required case(s) — pinned
+census: nightly      5 required case(s) — pinned
+census: robustness   8 required case(s) — pinned
+census: 57 required case(s) across 6 lane(s) — pinned
+```
+
+The negative control is a copy of the script with one `REQUIRED_CASES` entry
+removed (`SUITE_STATIC_SEAM`): it reports `census: FAIL lane 'build' has 30
+required case(s), pinned 31`, the total line `FAIL 56 … pinned 57`, and exits 1.
+The mode is a usage-free early return: it spawns nothing, so it can run before
+the bridge and the front-end exist.
+
+`.github/workflows/build-and-test.yml` now runs, after `make test` and with the
+bridge/`austral` that job built:
+
+1. `python3 scripts/test-umbrella --census`;
+2. `scripts/check-adapter-descriptors` (the U11 goldens the CPS lowering and
+   umbrella's generated adapters share; `verify-invariants` measures the same
+   check, but this step fails under its own name);
+3. `python3 scripts/test-umbrella --lane cli --lane build --lane capability
+   --strict`, after fetching the umbrella and adapter-runtime manifests (the
+   suites run `--locked --offline`), with the failing `[fail]`/`[gap]` lines
+   published as an annotation.
+
+**Gaps.** The `abi` lane named by the plan has no cases, so it is not selected —
+`test-umbrella` treats an empty selection as exit 2 rather than a green lane.
+The owned/borrowed API census, the `D18` required-verification checks and a
+touched-only `e2e` selection are not wired. The lane step is measured locally
+case by case, not as one CI run: the workflow itself is unexecuted here.
+
+### U28/U27 — a foreign-target build is refused by the load path (2026-12-06)
+
+`umbrella/tests/cross_target.rs` builds the U05 fixture workspace
+(`tests/fixtures/cargo-workspace`) with `cargo build --target <the other Linux
+triple>` into its own target directory, selects the cdylib from the real JSON
+stream with `cargo::select_shared_artifact`, and requires
+`cargo::validate_host_shared_library` to refuse it — the exact pair the binary's
+build stage calls. It reads `e_machine` from the selected file as well, so the
+test names the foreign machine it got instead of trusting the triple it asked
+for.
+
+The host control runs first and must be accepted: without it a load path that
+refused every artifact would satisfy the foreign test for the wrong reason.
+Measured on this `aarch64` host: `cargo test --no-default-features --offline
+--manifest-path umbrella/Cargo.toml --test cross_target` → **2 passed**. The host
+control accepted the host build (ELF machine 183); the foreign half printed
+`SKIP (explained gap, not a pass): cargo could not build the fixture for
+x86_64-unknown-linux-gnu (missing std or linker); the foreign refusal was not
+measured: …`. A gap is not a pass, so `.github/workflows/build-and-test.yml`
+adds job `umbrella-cross-target`, which installs the `aarch64-unknown-linux-gnu`
+std and `gcc-aarch64-linux-gnu` and runs the same test with
+`UMBRELLA_REQUIRE_CROSS_TARGET=1`; there a missing toolchain fails instead of
+skipping. That job's cross link is unexecuted on this host — the local evidence
+is the host control and the gap line.
+
+### U29 — stage-by-stage operator decision tree (2026-12-06)
+
+[`docs/umbrella/TROUBLESHOOTING.md`](TROUBLESHOOTING.md) is U29 item 2. It is
+written against this binary's own surface: `doctor`'s nine checks
+(`front-end`, `bridge`, `adapter-runtime`, `bridge-freshness`,
+`adapter-freshness`, `abi`, `abi-on-disk`, `cps-worker`, `cps2cell`; `MISSING`
+decides exit 1), the `policy:` report's three decisions and its scope sentence,
+the typed `--json` events (`error`, `artifact`, `wrappers`, `wrappers_built`,
+`doctor`, `done`), and the exit-status split (2 usage before any stage, 1
+operational). The tree is `parse -> preflight -> cargo -> artifact -> frontend
+-> descriptor -> load -> auth -> worker/JIT -> IO -> cleanup`, with a stage table
+(symptom / narrowing command / expected evidence) and per-stage notes that
+quote the messages the code emits, including the U27 platform line and the
+`UK-4001` denial.
+
+**Gaps.** `docs/umbrella/ABI_COMPAT.md` and U29 item 3 (schema/ABI migrations,
+provider reload/revocation/rollback, effect-uncertain recovery) are not written,
+and the runbook carries no measured transcript of a forced failure per stage —
+each branch names the command and the expected line, not a captured run.

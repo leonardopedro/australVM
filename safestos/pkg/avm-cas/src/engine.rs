@@ -1454,7 +1454,7 @@ mod tests {
         let mut m = store.put_buffer("demo", "1", &data, None).unwrap();
         let unsigned_id = m.identity_digest();
         let key = crypto::signing_key_from_seed(&[7u8; 32]);
-        crypto::sign_manifest(&mut m, &key);
+        crypto::sign_manifest(&mut m, &key).expect("current-format manifest signs");
         assert_eq!(
             m.identity_digest(),
             unsigned_id,

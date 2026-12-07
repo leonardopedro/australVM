@@ -836,6 +836,79 @@ scalar ABI, descriptor digest, features, grants and typed exports — with the
 only: item 1's signing, item 2's evidence classes, item 3's deployment gate and
 item 4's claim-manifest CI remain open, so this does **not** close `D24`.
 
+**Signature and gate (U25, 2026-12-06):** `avm-manifest` now owns the envelope
+`avm-manifest/d24/claim/v1` and the gate over it. Four choices define it:
+
+- the payload is opaque — signing and verification take those bytes, never a
+  re-encoding, so the canonical emitter's ordering guarantee is not undone here;
+- the only algorithm id is **ML-DSA-65** (FIPS 204, post-quantum); any other id,
+  including one that would name an Ed25519 signature, is refused
+  (`ClaimError::UnsupportedAlgorithm`) before any key or signature work, so an
+  elliptic-curve signature cannot be presented as a claim;
+- `epoch`, `issued_unix` and the payload length live in the signed header, and
+  the frame is strictly parsed (no trailing bytes), so freshness cannot be
+  edited after signing;
+- `verify_claim` requires the signing key to be in the caller's trust set
+  (empty trusts nothing — an embedded key never vouches for itself), then checks
+  the signature, the policy epoch and the age, in that order.
+
+**Evidence classes and the deployment gate (U25, 2026-12-06):** the payload is
+now `umbrella-bundle/2` and carries an `evidence` object: each measured field
+names one of the four D24 classes, the assumptions behind it and its gaps. The
+current emitter measures, so every claim is `runtime-tested`, with the explicit
+assumption that a digest is identity evidence and does not prove semantics.
+`avm-manifest::evidence::verify_payload` refuses a missing or unknown class, a
+`signing.signed: true` payload, an `unbound` list that is not exactly the five
+D24 gaps (sorted, unique, known names), a field that is both claimed and
+unbound, and a required class floor the payload does not meet — including a
+floor on a field the payload calls `unbound`. A `model-refinement-proved` claim
+must name all three seams: the substitution count, the four-token empty-grep
+(`implemented_by`, `@[extern]`, `native_decide`, `unsafe`) and the trusted
+Rust-to-model mirror.
+
+`avm-pkg deploy` is the deployment command. `--bundle FILE --sign SEED --epoch
+N --claim-out FILE` signs the emitted bundle manifest into an ML-DSA-65
+envelope; `--claim FILE --trust KEY...` refuses an untrusted key, an invalid
+signature, a stale (`--max-age`) or future (`--clock-skew`) claim, and a
+payload that fails the evidence/`unbound` gate (with optional `--require
+FIELD=CLASS` floors) before the deployment root is touched, so a refused claim
+cannot become `current`. The operator flow, key trust, epoch policy and review
+checklist are in [`docs/distributed/CLAIMS.md`](docs/distributed/CLAIMS.md);
+`scripts/check-claim-manifest` is the CI control for the same gate.
+
+**Legacy signature migration (U25, 2026-12-06):** the binary manifest is
+format **v4**, with length-framed ML-DSA-65 keys (1952 bytes) and signatures
+(3309 bytes) over the identity digest; v4 keeps v3's optional chunker profile.
+Formats 1–3 still parse so an old store stays readable, but `verify_manifest`
+refuses them — this build has no Ed25519 verifier and does not accept an
+elliptic-curve signature — and `sign_manifest` refuses too, naming
+`Manifest::migrate_to_current_format` (the identity moves because the format
+field is part of the unsigned encoding). `avm-exec` cells are **version 2**:
+the 64-byte Ed25519 trailer became a 3309-byte ML-DSA-65 one; v1 cells still
+parse for inspection but `verify_signature` refuses them.
+
+Item 4's claim-manifest CI is `scripts/check-claim-manifest`, wired into the
+`avm-pkg` job: it signs the canonical `umbrella-bundle/2` fixture, verifies it,
+and requires twelve refusals (untrusted, stale, future, older epoch, empty
+trust set, flipped signature, unknown class, missing assumption, unknown
+`unbound` name, evidence for an absent field, refinement without seams and a
+self-signed payload); `--payload-out` keeps the reviewed bytes exact. Pack files are `GAVMPK02` with the same
+ML-DSA-65 signature; the old `GAVMPK01` layout is refused rather than read.
+`D24`'s operator runbook is [`docs/distributed/CLAIMS.md`](docs/distributed/CLAIMS.md).
+
+**Measured (2026-12-06):** `cargo test -p avm-manifest --offline` → **35
+passed** (13 envelope, 14 evidence, 8 manifest/format cases); `cargo test -p
+avm-cas --lib --offline` → **70 passed, 4 ignored**; `avm-exec` cell-builder
+tests → **3 passed**; the new `avm-pkg deploy` claim test → **1 passed** (sign,
+fresh pass, stale, untrusted, over-claimed class and tampered-signature refusals); `cargo test -p avm-cas --offline` → **70 lib +
+33 integration passed, 5 ignored** (pack v2 round trip, dedup, order
+independence, coverage, truncation, edited index/chunk, signature and wrong-key
+included); `scripts/check-claim-manifest` → **13 passed, 0 failed** (the fresh
+sign/verify plus twelve refusals). The four `avm-exec` runner/builder failures
+on this host are the pre-existing hermetic `pivot_root: command not found`
+environment gap, not these formats. `check-lockfiles` reports `[pass]` for all
+four workspaces.
+
 **Accept:** one command builds/checks an example deployment and prints its exact
 claim set; all required negative controls refuse; uncertified examples never
 silently inherit stronger claims. Document key trust, rollback/policy-epoch

@@ -1,0 +1,1 @@
+{"module":"Tiles","lane":"emit","spans":[{"clause":"P3","tile":"reg t","dtype":"f64","index":0,"size":8,"off":0,"extent":32},{"clause":"P3","tile":"reg t","dtype":"f64","index":3,"size":8,"off":24,"extent":32}],"arena":{"clause":"P6","pass":"emit","bytes":1824,"cap":4096}}

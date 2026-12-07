@@ -1,0 +1,512 @@
+#!/usr/bin/env python3
+"""refinement-ledger-rows — state a build's UL5 rows, and re-check them.
+
+`docs/UL5_REFINEMENT.md` §8 fixes the shape: MM0 has no induction, so the
+universal statements cannot be the theorems; the compiler emits a **refinement
+ledger** of rows and MM0 checks the rows' arithmetic. `mm0/refinement_ledger.mm0`
+is that arithmetic — one core per clause, from `scripts/refinement-ledger-mm0`.
+This script is the other half, the **producer**: a build reports its rows, and
+this tool states them as instances of the ledger's clauses for `mm0-rs`/`mm0-c`.
+
+Input: one rows JSON per module, written by `HardwareBoundsGate` when
+`AUSTRAL_REFINEMENT_ROWS` names the file (`AUSTRAL_COMPILER_ARENA` is the
+host's declared `CompilerArena`). The rows are figures that walk already
+computed — the static tiles with their byte spans (P3) and the compiler arena
+the plan charges (P6) — not a second reading of the AST:
+
+    { "module": "...", "lane": "emit",
+      "spans": [{"clause": "P3", "tile": "reg t", "dtype": "f64", "index": 0,
+                 "size": 8, "off": 0, "extent": 32}, ...],
+      "arena": {"clause": "P6", "pass": "emit", "bytes": 288, "cap": 4096},
+      "releases": [{"clause": "P2", "value": "M.f outcome",
+                    "release": "rs_maybe__free", "edges": 1, "settled": true}] }
+
+Output: `mm0/rows/<stem>.{mm0,mm1}`. Per span: a `Row` constant for the span
+and for its tile, the `ends` row fact, and the containment
+`le (off s) (extent t)` derived through the ledger's `le_sum_bound` — the
+conclusion differs from the fact, so `mm0-c` re-derives rather than restates.
+The arena row adds its two facts. The `.mm1` is the same declarations with
+`mm0-c`-checkable proofs; `mm0-rs` compiles it and `mm0-c` checks the `.mm0`.
+
+WHAT THE GROUND HALF IS, AND WHERE. MM0's `Idx` is uninterpreted, so the
+comparisons themselves — `off + size <= extent`, `bytes <= cap` — are decided
+here, before anything is written into an artifact. That is the trusted edge §8
+names: a row whose figures do not hold is refused loudly instead of being
+certified. What MM0 adds is that the stated instance follows from the ledger's
+axioms by the ledger's rules, and that a producer which drops a fact cannot
+produce the instance.
+
+Modes (the same shape as `scripts/refinement-ledger-mm0`):
+
+    generate   write the instance artifacts
+    check      drift gate: regenerate and compare (no toolchain needed)
+    verify     check + `mm0-rs` + `mm0-c`
+    selftest   the ground edge refuses each way a row can be wrong
+
+Exit codes: 0 ok, 1 failure, 2 verify without the mm0 toolchain.
+"""
+
+from __future__ import annotations
+
+import json
+import pathlib
+import shutil
+import subprocess
+import sys
+import tempfile
+
+AVM = pathlib.Path(__file__).resolve().parent.parent
+LEDGER = AVM / "mm0" / "refinement_ledger.mm0"
+OUT_DIR = AVM / "mm0" / "rows"
+
+
+class RowError(Exception):
+    """A row the ground edge refuses: its figures do not hold."""
+
+
+# ── The ground edge ──────────────────────────────────────────────────────
+
+
+def check_span(span: dict) -> None:
+    """The arithmetic a `reg` tile's span must satisfy, decided here."""
+    for key in ("tile", "dtype", "index", "size", "off", "extent"):
+        if key not in span:
+            raise RowError(f"span is missing `{key}`: {span}")
+    size, off, extent = span["size"], span["off"], span["extent"]
+    if size <= 0:
+        raise RowError(f"{span['tile']}: element size {size} is not positive")
+    if extent <= 0:
+        raise RowError(f"{span['tile']}: extent {extent} is not positive")
+    if off < 0:
+        raise RowError(f"{span['tile']}[{span['index']}]: negative offset {off}")
+    if off % size != 0:
+        raise RowError(
+            f"{span['tile']}[{span['index']}]: offset {off} is not a multiple of {size}")
+    if span["index"] * size != off:
+        raise RowError(
+            f"{span['tile']}[{span['index']}]: index*size is {span['index'] * size}, "
+            f"off is {off}")
+    if off + size > extent:
+        raise RowError(
+            f"{span['tile']}[{span['index']}]: [{off}, {off + size}) leaves the extent "
+            f"{extent}")
+
+
+def check_arena(arena: dict) -> None:
+    """The P6 figures. `cap: null` means the host declared no ceiling."""
+    if "bytes" not in arena:
+        raise RowError(f"arena row is missing `bytes`: {arena}")
+    if arena["bytes"] < 0:
+        raise RowError(f"arena bytes {arena['bytes']} is negative")
+    cap = arena.get("cap")
+    if cap is None:
+        return
+    if cap < 0:
+        raise RowError(f"the declared arena {cap} is negative")
+    if arena["bytes"] > cap:
+        raise RowError(
+            f"the pass allocates {arena['bytes']} bytes against an arena of {cap}: "
+            "the compiler is outside the bound it imposes on modules")
+
+
+def check_loop(loop: dict) -> None:
+    """P1's figures: the count, its measure, and the host's `StepMax`.
+
+    The measure must be one more than the count — that is the premise
+    `p1_the_iterations_are_within_measure` takes (`steps + 1 <= measure`) — and
+    with a declared budget the measure must fit it, which is the ledger's
+    `a_loops_measure_is_within_the_step_bound` read for this loop.
+    """
+    for key in ("loop", "iterations", "measure"):
+        if key not in loop:
+            raise RowError(f"loop row is missing `{key}`: {loop}")
+    iterations, measure = loop["iterations"], loop["measure"]
+    if iterations < 0:
+        raise RowError(f"{loop['loop']}: {iterations} iteration(s) is negative")
+    if measure != iterations + 1:
+        raise RowError(
+            f"{loop['loop']}: measure {measure} is not iterations + 1 ({iterations + 1}); "
+            "one iteration spends one unit of the measure")
+    budget = loop.get("step_max")
+    if budget is None:
+        return
+    if budget < 0:
+        raise RowError(f"{loop['loop']}: StepMax {budget} is negative")
+    if measure > budget:
+        raise RowError(
+            f"{loop['loop']}: measure {measure} exceeds StepMax {budget}: the lowering "
+            "would not reach Return in time")
+
+
+def check_release(release: dict) -> None:
+    """P2's target half: how many release edges the lowering emitted.
+
+    The row is only reported for a value the lowering releases, and it is
+    `settled` exactly when there is one edge for it — the hypothesis
+    `p2_a_settled_row_has_one_target_edge` takes. Two edges for one value is a
+    double release, which is what the clause forbids, so it is refused here
+    rather than certified as an unsettled row.
+    """
+    for key in ("value", "release", "edges", "settled"):
+        if key not in release:
+            raise RowError(f"release row is missing `{key}`: {release}")
+    edges = release["edges"]
+    if edges < 0:
+        raise RowError(f"{release['value']}: {edges} release edge(s) is negative")
+    if edges == 0:
+        raise RowError(
+            f"{release['value']}: a reported row has no release edge; a value the "
+            "lowering does not release is not this clause's subject")
+    settled = release["settled"]
+    if not isinstance(settled, bool):
+        raise RowError(f"{release['value']}: `settled` is {settled!r}, not a boolean")
+    if edges != 1:
+        raise RowError(
+            f"{release['value']}: the lowering emits {edges} release edge(s) "
+            f"(`{release['release']}`) for one value; a settled row has one — the "
+            "value would be released more than once")
+    if not settled:
+        raise RowError(
+            f"{release['value']}: the row is not settled, so it cannot be paired "
+            "with its consumption")
+
+
+def load(rows_path: pathlib.Path) -> dict:
+    rows = json.loads(rows_path.read_text())
+    for span in rows.get("spans", []):
+        check_span(span)
+    for loop in rows.get("loops", []):
+        check_loop(loop)
+    for release in rows.get("releases", []):
+        check_release(release)
+    if "arena" in rows:
+        check_arena(rows["arena"])
+    return rows
+
+
+# ── The emission ─────────────────────────────────────────────────────────
+
+
+def theory() -> str:
+    """The ledger's theory and axioms, without its theorems.
+
+    Inlined rather than imported: MM0 has no module system, and
+    `scripts/ledger2mm0` inlines `docs/memsafe.mm0` for the same reason. The cut
+    is the first `theorem`, so a clause added to the ledger arrives here without
+    this tool knowing about it.
+    """
+    head = []
+    for line in LEDGER.read_text().splitlines(keepends=True):
+        if line.startswith("theorem "):
+            break
+        head.append(line)
+    return "".join(head)
+
+
+def stem_of(rows: dict) -> str:
+    name = rows.get("module") or "module"
+    return "".join(c if c.isalnum() or c in "_-" else "_" for c in name)
+
+
+def facts(rows: dict) -> tuple[list[str], list[str]]:
+    """The `Row` constants and the row facts the build reported.
+
+    Declarations and axioms are returned apart because MM0 wants every `term`
+    before the first axiom: a `term` after one is read as "expecting a theorem",
+    which is how this instance first failed to check.
+    """
+    terms, axioms = [], []
+    for i, _span in enumerate(rows.get("spans", [])):
+        terms.append(f"term span_{i}: Row;\n")
+        terms.append(f"term tile_{i}: Row;\n")
+        axioms.append(f"axiom ends_{i}: $ ends span_{i} tile_{i} $;\n")
+    for i, _loop in enumerate(rows.get("loops", [])):
+        terms.append(f"term loop_{i}: Row;\n")
+        axioms.append(
+            f"axiom loop_{i}_spends_one: $ le (plus (steps loop_{i}) one) "
+            f"(measure loop_{i}) $;\n")
+    for i, _release in enumerate(rows.get("releases", [])):
+        terms.append(f"term release_{i}: Row;\n")
+        axioms.append(f"axiom settled_{i}: $ settled release_{i} $;\n")
+    arena = rows.get("arena")
+    if arena:
+        terms.append("term pass_row: Row;\n")
+        if arena.get("cap") is not None:
+            axioms.append(
+                "axiom passes_are_within_the_arena: $ le (arena pass_row) arena_cap $;\n")
+    return terms, axioms
+
+
+def theorems(rows: dict) -> list[tuple[str, str]]:
+    """(statement, proof) pairs — the clauses instantiated for these rows."""
+    out = []
+    for i, span in enumerate(rows.get("spans", [])):
+        out.append((
+            f"-- {span['tile']}[{span['index']}]: {span['dtype']} at byte {span['off']} "
+            f"within {span['extent']}",
+            "",
+        ))
+        out.append((
+            f"theorem within_{i}: $ le (off span_{i}) (extent tile_{i}) $",
+            "(le_sum_bound (the_last_half_ends_at_the_extent (ends_{0})))".format(i),
+        ))
+        out.append((
+            f"theorem span_len_{i}: $ le zero (len span_{i}) $",
+            "(le_zero)",
+        ))
+    if rows.get("loops"):
+        # The two cores a P1 row is checked against, copied with their proofs from
+        # `mm0/refinement_ledger.mm0`'s §"the rows' cores": an instance stands
+        # alone, so the arithmetic it cites has to be in it. `scripts/
+        # refinement-ledger-mm0` is the ledger's source; a change there that these
+        # two no longer state is a drift the gate catches, because the instance
+        # stops compiling.
+        out.append((
+            "theorem p1_the_iterations_are_within_measure (l: Row)\n"
+            "  (h: $ le (plus (steps l) one) (measure l) $):\n"
+            "  $ le (steps l) (measure l) $",
+            "(le_trans (le_plus_left) (h))",
+        ))
+        out.append((
+            "theorem p1_a_loop_fits_the_step_bound (l: Row)\n"
+            "  (h: $ le (plus (steps l) one) (measure l) $):\n"
+            "  $ le (steps l) step_max $",
+            "(le_trans (p1_the_iterations_are_within_measure (h))"
+            " (a_loops_measure_is_within_the_step_bound))",
+        ))
+    for i, loop in enumerate(rows.get("loops", [])):
+        out.append((
+            f"-- {loop['loop']}: for ... from {loop['from']} to {loop['to']} runs "
+            f"{loop['iterations']} time(s)",
+            "",
+        ))
+        out.append((
+            f"theorem loop_{i}_within_measure: $ le (steps loop_{i}) "
+            f"(measure loop_{i}) $",
+            f"(p1_the_iterations_are_within_measure (loop_{i}_spends_one))",
+        ))
+        out.append((
+            f"theorem loop_{i}_fits_the_step_bound: $ le (steps loop_{i}) step_max $",
+            f"(p1_a_loop_fits_the_step_bound (loop_{i}_spends_one))",
+        ))
+    if rows.get("releases"):
+        # P2's core, copied with its proof from `mm0/refinement_ledger.mm0` for
+        # the same reason the P1 cores are: an instance stands alone.
+        out.append((
+            "theorem p2_a_settled_row_has_one_target_edge (r: Row)\n"
+            "  (h: $ settled r $):\n"
+            "  $ ieq (edges r) one $",
+            "(ieq_trans (edges_follow_uses) (settled_consumes_once (h)))",
+        ))
+    for i, release in enumerate(rows.get("releases", [])):
+        out.append((
+            f"-- {release['value']}: the lowering emits {release['edges']} release "
+            f"edge(s) via `{release['release']}`",
+            "",
+        ))
+        out.append((
+            f"theorem release_{i}_has_one_edge: $ ieq (edges release_{i}) one $",
+            f"(p2_a_settled_row_has_one_target_edge (settled_{i}))",
+        ))
+    if rows.get("arena"):
+        arena = rows["arena"]
+        out.append((
+            f"-- the {arena['pass']} pass allocates {arena['bytes']} bytes",
+            "",
+        ))
+        out.append((
+            "theorem arena_row_is_not_negative: $ le zero (arena pass_row) $",
+            "(le_zero)",
+        ))
+        out.append((
+            "theorem arena_is_not_negative: $ le zero arena_cap $",
+            "(le_zero)",
+        ))
+    return out
+
+
+HEADER = """\
+-- Theory and proofs generated by scripts/refinement-ledger-rows.
+-- Provenance: the rows JSON a build wrote (HardwareBoundsGate's
+-- `refinement_rows_json`); `mm0/rows/README.md` documents the schema.
+-- Trust split: the figures are the build's, the arithmetic is
+-- mm0/refinement_ledger.mm0's, and `mm0-c` re-checks this file.
+
+"""
+
+
+def _render(rows: dict, with_proofs: bool) -> str:
+    parts = [HEADER, theory(), "\n-- ── This build's rows ───────────────────────────────────────"
+             "───────\n"]
+    terms, axioms = facts(rows)
+    parts.extend(terms)
+    parts.extend(axioms)
+    parts.append("\n-- ── The clauses, instantiated ───────────────────────────────"
+                 "───────\n")
+    for statement, proof in theorems(rows):
+        if not proof:
+            parts.append(statement + "\n")
+            continue
+        if with_proofs:
+            # `pub`, because a private theorem is inlined into its users and
+            # dropped from the `.mmb`; with nothing to check, `mm0-c` then reads
+            # the spec past the .mmb's end ("expecting a theorem"). The spec
+            # side stays a plain `theorem`.
+            parts.append(f"{statement.replace('theorem ', 'pub theorem ', 1)} = '{proof};\n")
+        else:
+            parts.append(f"{statement};\n")
+    return "".join(parts)
+
+
+def mm0_text(rows: dict) -> str:
+    return _render(rows, with_proofs=False)
+
+
+def mm1_text(rows: dict) -> str:
+    return _render(rows, with_proofs=True)
+
+
+def toolchain(mm0: str, mm1: str, stem: str) -> str:
+    """Compile the proof file and re-check the spec with `mm0-c`.
+
+    `mm0-rs` warnings are refusals — a `sorry` is a theorem that is not proved.
+    Absent tooling is reported, never treated as a pass.
+    """
+    for tool in ("mm0-rs", "mm0-c"):
+        if shutil.which(tool) is None:
+            return f"[gap] {tool} not on PATH — the instance was not compiled here"
+    with tempfile.TemporaryDirectory() as td:
+        tmp = pathlib.Path(td)
+        (tmp / f"{stem}.mm0").write_text(mm0)
+        (tmp / f"{stem}.mm1").write_text(mm1)
+        compiled = subprocess.run(
+            ["mm0-rs", "compile", str(tmp / f"{stem}.mm1"), str(tmp / f"{stem}.mmb")],
+            capture_output=True, text=True)
+        if compiled.returncode != 0 or "warning:" in (compiled.stderr + compiled.stdout):
+            return ("[FAIL] mm0-rs refused the instance:\n"
+                    + (compiled.stderr + compiled.stdout).strip()[:1200])
+        with open(tmp / f"{stem}.mm0") as spec:
+            checked = subprocess.run(
+                ["mm0-c", str(tmp / f"{stem}.mmb")],
+                stdin=spec, capture_output=True, text=True)
+        if checked.returncode != 0:
+            return ("[FAIL] mm0-c refused the instance:\n"
+                    + (checked.stderr + checked.stdout).strip()[:1200])
+    return "[ok] mm0-rs compiled and mm0-c accepted the instance"
+
+
+def selftest() -> int:
+    """The ground edge must refuse each way a row can be wrong."""
+    good = {"tile": "reg t", "dtype": "f64", "index": 1, "size": 8, "off": 8, "extent": 32}
+    check_span(good)
+    span_cases = {
+        "a span that leaves its extent": {**good, "off": 32},
+        "an off that is not index*size": {**good, "off": 16},
+        "a misaligned offset": {**good, "size": 8, "index": 3, "off": 3},
+        "a zero extent": {**good, "extent": 0},
+        "a non-positive element size": {**good, "size": 0},
+        "a negative offset": {**good, "index": 0, "off": -8},
+    }
+    arena_cases = {
+        "an arena over the cap": {"bytes": 8192, "cap": 4096},
+        "a negative arena": {"bytes": -1, "cap": 4096},
+        "a negative cap": {"bytes": 16, "cap": -1},
+    }
+    refused = 0
+    for what, span in span_cases.items():
+        try:
+            check_span(span)
+            print(f"[FAIL] selftest: the ground edge accepted {what}")
+        except RowError:
+            refused += 1
+    for what, arena in arena_cases.items():
+        try:
+            check_arena(arena)
+            print(f"[FAIL] selftest: the ground edge accepted {what}")
+        except RowError:
+            refused += 1
+    loop_good = {"loop": "M.f i", "iterations": 11, "measure": 12, "step_max": 1024}
+    check_loop(loop_good)
+    check_loop({"loop": "M.f i", "iterations": 11, "measure": 12, "step_max": None})
+    loop_cases = {
+        "a measure that is not iterations + 1": {**loop_good, "measure": 11},
+        "a negative iteration count": {**loop_good, "iterations": -1, "measure": 0},
+        "a measure over StepMax": {**loop_good, "measure": 2048, "step_max": 1024},
+        "a negative StepMax": {**loop_good, "step_max": -1},
+    }
+    for what, loop in loop_cases.items():
+        try:
+            check_loop(loop)
+            print(f"[FAIL] selftest: the ground edge accepted {what}")
+        except RowError:
+            refused += 1
+    release_good = {"value": "M.f tmp", "release": "rs_x__free", "edges": 1,
+                    "settled": True}
+    check_release(release_good)
+    release_cases = {
+        "a double release": {**release_good, "edges": 2, "settled": False},
+        "a row with no edge": {**release_good, "edges": 0, "settled": False},
+        "a settled flag that is not a boolean": {**release_good, "settled": 1},
+        "a settled row flagged unsettled": {**release_good, "settled": False},
+        "a negative edge count": {**release_good, "edges": -1, "settled": False},
+    }
+    for what, release in release_cases.items():
+        try:
+            check_release(release)
+            print(f"[FAIL] selftest: the ground edge accepted {what}")
+        except RowError:
+            refused += 1
+    check_arena({"bytes": 16, "cap": None})
+    check_arena({"bytes": 16, "cap": 32})
+    expected = len(span_cases) + len(arena_cases) + len(loop_cases) + len(release_cases)
+    if refused != expected:
+        print(f"[FAIL] selftest: {refused}/{expected} bad row(s) refused")
+        return 1
+    print(f"[ok] selftest: {refused}/{expected} bad row(s) refused, good rows accepted")
+    return 0
+
+
+def main(argv: list[str]) -> int:
+    args = argv[1:]
+    bare = [a for a in args if not a.startswith("-")]
+    mode = bare[0] if bare else "check"
+    rows_path = None
+    for arg in args:
+        if arg.startswith("--rows="):
+            rows_path = pathlib.Path(arg.split("=", 1)[1])
+    if mode == "selftest":
+        return selftest()
+    if rows_path is None:
+        print("refinement-ledger-rows: --rows=<rows.json> is required", file=sys.stderr)
+        return 64
+    try:
+        rows = load(rows_path)
+    except RowError as why:
+        print(f"[FAIL] the ground edge refused the rows: {why}")
+        return 1
+    stem = stem_of(rows)
+    want, proofs = mm0_text(rows), mm1_text(rows)
+    target = OUT_DIR / f"{stem}.mm0"
+    if mode in ("generate", "write"):
+        OUT_DIR.mkdir(parents=True, exist_ok=True)
+        target.write_text(want)
+        (OUT_DIR / f"{stem}.mm1").write_text(proofs)
+        print(f"refinement-ledger-rows: wrote {target.relative_to(AVM)} "
+              f"({len(rows.get('spans', []))} span(s))")
+        return 0
+    if not target.exists():
+        print(f"[FAIL] {target.relative_to(AVM)} is missing — run generate first")
+        return 1
+    if target.read_text() != want:
+        print(f"[FAIL] {target.relative_to(AVM)} disagrees with the rows — regenerate it")
+        return 1
+    if mode == "verify":
+        result = toolchain(want, proofs, stem)
+        print(result)
+        return 0 if result.startswith("[ok]") else (2 if result.startswith("[gap]") else 1)
+    print(f"[ok] {target.relative_to(AVM)} matches the rows")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
