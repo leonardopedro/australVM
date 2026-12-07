@@ -227,19 +227,17 @@ pub fn call_exec(
     unsafe {
         command.pre_exec(move || {
             let mut staged = [0 as libc::c_int; 3];
-            for (slot, from) in staged
-                .iter_mut()
-                .zip([cps_fd, arena_fd, result_w])
-            {
+            for (slot, from) in staged.iter_mut().zip([cps_fd, arena_fd, result_w]) {
                 let copy = libc::fcntl(from, libc::F_DUPFD, STAGED_FIRST);
                 if copy < 0 {
                     return Err(io::Error::last_os_error());
                 }
                 *slot = copy;
             }
-            for (from, to) in staged
-                .into_iter()
-                .zip([WORKER_CPS_FD, WORKER_ARENA_FD, WORKER_RESULT_FD])
+            for (from, to) in
+                staged
+                    .into_iter()
+                    .zip([WORKER_CPS_FD, WORKER_ARENA_FD, WORKER_RESULT_FD])
             {
                 if libc::dup2(from, to) < 0 {
                     return Err(io::Error::last_os_error());
