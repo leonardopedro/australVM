@@ -212,7 +212,7 @@ jobs:
       # registry. A failing case is published as an annotation as well — the
       # harness prints the case id and its detail, which is exactly what the
       # earlier capability-lane attempt (run 47292689780) could not name.
-      - name: umbrella fast lanes (cli, build, abi, capability)
+      - name: umbrella fast lanes (cli, build, abi, capability, package)
         run: |
           set +e
           out=$(nix develop -c bash -c '
@@ -223,7 +223,7 @@ jobs:
             # `--features test-stubs,capstd`; cap-primitives pulls
             # ambient-authority, so the bridge lock must be populated first.
             cargo fetch --locked --manifest-path safestos/cranelift/Cargo.toml
-            python3 scripts/test-umbrella --lane cli --lane build --lane abi --lane capability --strict
+            python3 scripts/test-umbrella --lane cli --lane build --lane abi --lane capability --lane package --strict
           ' 2>&1)
           status=$?
           printf '%s\n' "$out"

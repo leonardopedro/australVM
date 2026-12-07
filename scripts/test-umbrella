@@ -116,6 +116,8 @@ REQUIRED_CASES = {
         "SUITE_UMBRELLA_CALLBACKS",
     ),
     "capability": ("HAR02",),
+    # U30's PKG05: in-process reload and cancellation churn.
+    "package": ("PKG05",),
     # U24: the fixed-seed corpora. They are required in the lane so a corpus
     # cannot quietly shrink or lose a seed without a red case.
     "robustness": (
@@ -150,6 +152,7 @@ REQUIRED_CASE_CENSUS = {
     "build": 22,
     "abi": 9,
     "capability": 1,
+    "package": 1,
     "robustness": 8,
     "nightly": 5,
     "mutation": 10,
@@ -1097,6 +1100,70 @@ def case_e2e01(ctx):
     }
 
 
+def case_pkg05(ctx):
+    """PKG05: repeated generation reloads and cancellations stay bounded.
+
+    `scripts/umbrella-budget --phase churn` drives both halves: supervised
+    generations cancelled at a 1 ms deadline (no surviving worker, no scratch
+    leak) and six in-process adapter reloads (one mapped image and at most one
+    retained scratch directory per generation, both removed at exit). The
+    values are read back from the run, not assumed.
+    """
+    stages = {
+        e["stage"]: e for e in harness.probe_prerequisites(ctx.repo_root, ctx.env)
+    }
+    needed = ("cargo", "rustc", "linker")
+    missing = [s for s in needed if stages[s]["status"] != "ok"]
+    if missing:
+        raise harness.Gap(
+            "PKG05 needs %s; not usable here: %s"
+            % (", ".join(needed), ", ".join(missing))
+        )
+    rec = harness.run_capture(
+        [sys.executable, os.path.join(ROOT, "scripts", "umbrella-budget"),
+         "measure", "--phase", "churn", "--runs", "5"],
+        timeout=ctx.timeout,
+        env=ctx.env,
+        cwd=ctx.repo_root,
+    )
+    if rec["timed_out"]:
+        raise harness.CaseFailure("the PKG05 churn soak timed out")
+    out = rec["stdout"] + rec["stderr"]
+    if rec["returncode"] != 0:
+        raise harness.CaseFailure(
+            "the PKG05 churn soak exited %s: %s"
+            % (rec["returncode"], _trunc(out))
+        )
+    values = {
+        name: int(value)
+        for name, value in re.findall(
+            r"^(pkg05_[a-z_]+)\t(\d+)\t", out, re.M
+        )
+    }
+    expected = {
+        "pkg05_cancel_survivors": 0,
+        "pkg05_cancel_tmp_leaks": 0,
+        "pkg05_reload_generations": 6,
+    }
+    for name, want in expected.items():
+        if values.get(name) != want:
+            raise harness.CaseFailure(
+                "%s is %r, expected %d: %s"
+                % (name, values.get(name), want, _trunc(out))
+            )
+    if values.get("pkg05_reload_fd_growth", 99) > 8:
+        raise harness.CaseFailure(
+            "reload churn grew %d descriptors: %s"
+            % (values["pkg05_reload_fd_growth"], _trunc(out))
+        )
+    return {
+        "cancel_runs": values.get("pkg05_cancel_runs"),
+        "reload_generations": values.get("pkg05_reload_generations"),
+        "reload_fd_growth": values.get("pkg05_reload_fd_growth"),
+        "reload_scratch_dirs": values.get("pkg05_reload_scratch_dirs"),
+    }
+
+
 def _suite_case(ctx, case_id):
     manifest, args, want_passed, want_release = SUITES[case_id]
     if not os.path.isfile(manifest):
@@ -1452,6 +1519,21 @@ CASES = [
             "modhost, and a summary-only transcript is rejected"
         ),
         "fn": case_e2e01,
+    },
+    {
+        "id": "PKG05",
+        "lane": "package",
+        "required": True,
+        "fixture": False,
+        # Six adapter generations compile through rustc, plus five supervised
+        # runs; a cold cargo target is the long pole.
+        "timeout": 1800.0,
+        "what": (
+            "repeated in-process generations and 1 ms cancellations leave no "
+            "surviving worker, no scratch leak, and bounded per-generation "
+            "descriptors/scratch"
+        ),
+        "fn": case_pkg05,
     },
     {
         "id": "BLD08",

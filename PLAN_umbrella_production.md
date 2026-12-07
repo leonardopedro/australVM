@@ -2499,7 +2499,7 @@ the checked lowering again: `Compiler_cps`'s `MEmbed` arm no longer emits raw
 compile-time placeholder region for the emission JIT. The committed
 `module.cps` is regenerated (3,105 bytes) and `run.sh` is green on all four
 checks. `scripts/test-umbrella` gains `E2E01` in the `e2e` lane (optional, so
-the required census stays 57 across 7) with a checked-CPS assertion, the four
+the required census stays 58 across 8) with a checked-CPS assertion, the four
 measured lines, and a summary-only transcript rejected as its control; a new
 `--touched-from FILE` selects touched-only cases by changed path, and no match
 prints `touched selection matched no case; nothing to run` and exits 0. The PR
@@ -2621,9 +2621,20 @@ provider-pin staging directory for the process without ever removing it, so
 every run left one `umbrella-provider-pin-*` directory in `/tmp` (three runs,
 three directories). `umbrella/src/main.rs` now keeps those guards in a
 process-lifetime vector and drops them from `atexit`, and the re-measured soak
-reports 0 leaks. Still open: buffer/handle/callback crossing latency, fs/net
-end-to-end throughput, in-process reload/cancellation churn, and wiring the
-budget into CI once a runner baseline is recorded there.
+reports 0 leaks.
+
+**Landed 2026-12-07 (PKG05).** The `package` lane was empty; PKG05 is now its
+required case. `umbrella-budget --phase churn` drives both halves: supervised
+generations cancelled at `--deadline-ms 1` (each must exit non-zero, with no
+surviving `umbrella_worker` and no new `umbrella-*` scratch entry) and six
+in-process adapter generations built and loaded by the ignored
+`pkg05_reload_churn_stays_bounded` handles test. Measured: 3/3 cancellations,
+0 survivors, 0 leaks, 0 descriptor growth over 6 reloads, and one retained
+adapter scratch directory per generation (the images and their guards live to
+process exit by design, so the bound is per-generation, not zero). `PKG05`
+passes in 24.9 s; the required census is 58 cases across 8 lanes. Still open:
+buffer/handle/callback crossing latency, fs/net end-to-end throughput, and
+wiring the budget into CI once a runner baseline is recorded there.
 
 ### U31 — Optional asynchronous host integration
 **Status:** `descoped` (owner decision 2026-12-04 — no general umbrella compiler needed). **Depends:** U16/U20/U23.

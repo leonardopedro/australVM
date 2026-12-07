@@ -3952,8 +3952,9 @@ census: capability   1 required case(s) — pinned
 census: cli          2 required case(s) — pinned
 census: mutation    10 required case(s) — pinned
 census: nightly      5 required case(s) — pinned
+census: package      1 required case(s) — pinned
 census: robustness   8 required case(s) — pinned
-census: 57 required case(s) across 7 lane(s) — pinned
+census: 58 required case(s) across 8 lane(s) — pinned
 ```
 
 2026-12-07: the nine adapter/ABI roundtrip suites (`SUITE_SCALAR_ABI`,
@@ -4057,7 +4058,7 @@ refused with the sentinel unchanged, perturbed output 31 bytes, `UK-4001`
 without `rs_cap_write`).
 
 `scripts/test-umbrella` gains `E2E01` in the `e2e` lane (optional in the lane,
-so the required census stays 57 across 7): it requires `__sandbox_load` in the
+so the required census stays 58 across 8): it requires `__sandbox_load` in the
 committed CPS, runs `run.sh`, checks the five lines only a real run prints, and
 rejects a summary-only transcript as its negative control. A new
 `--touched-from FILE` restricts a selection to cases whose `touches` prefixes
@@ -4065,8 +4066,8 @@ appear in that file (one path per line, `git diff --name-only` shape); a run
 where nothing matches prints `touched selection matched no case; nothing to
 run` and exits 0. Measured locally: `--lane e2e --strict` → 1 pass (4.1 s);
 touched with `lib/Compiler_cps.ml` → 1 pass; touched with an unrelated path →
-nothing to run; `--case HAR01` → 1 pass; `--census` → 57 required cases across
-7 lanes, pinned. The CI job runs the lane after the fast lanes and fetches the
+nothing to run; `--case HAR01` → 1 pass; `--census` → 58 required cases across
+8 lanes, pinned. The CI job runs the lane after the fast lanes and fetches the
 event's base commit so the changed list is real in a shallow checkout; that
 step is unexecuted here.
 
@@ -4153,18 +4154,21 @@ medians) and recorded in [`budget.tsv`](../data/umbrella/budget.tsv):
 
 ```text
 build, rscrate in an isolated target dir
-  cold        0.223 s
+  cold        0.225 s
   warm        0.049 s
-  no change   0.049 s
+  no change   0.050 s
 scalar crossing, 1,000,000 calls
-  direct      15.348 ns/call
-  adapter     72.300 ns/call
-  overhead    56.952 ns/call
+  direct      15.998 ns/call
+  adapter     72.893 ns/call
+  overhead    56.894 ns/call
 soak, 3 supervised Demo generations
-  wall        4.292 s/run (median)
-  peak RSS    410020 KiB (process tree)
+  wall        4.297 s/run (median)
+  peak RSS    410132 KiB (process tree)
   peak fds    77
   tmp leaks   0
+PKG05 churn
+  cancellations          3 runs, 0 surviving workers, 0 tmp leaks
+  in-process reloads     6 generations, fd growth 0, 6 retained scratch dirs
 ```
 
 `check` applies a factor to time/latency (2x for sub-second builds, 1.5x for
@@ -4182,9 +4186,24 @@ directories. `main.rs` now holds the retained guards in a process-lifetime
 long as the process and not longer. Re-measured after the fix:
 `soak_tmp_leak_dirs=0`.
 
+**PKG05: reload and cancellation churn (2026-12-07).** `umbrella-budget
+--phase churn` drives both halves of the test-matrix row. Cancellation: `N`
+supervised generations with `--deadline-ms 1`, each required to exit non-zero,
+with no `umbrella_worker` process surviving and no new `umbrella-*` scratch
+entry; measured 3/3 cancelled, 0 survivors, 0 leaks. In-process reload: the
+ignored `handles` test `pkg05_reload_churn_stays_bounded` builds and loads six
+adapter generations and measures `/proc/self/fd` and the retained
+`umbrella-adapters-*` directories; measured 0 descriptor growth and one
+retained scratch directory per generation, which is the design (the mapped
+images and their guards live until process exit), so the assertion is
+per-generation growth, not zero. `PKG05` runs the churn phase in the `package`
+lane (required, 24.9 s measured), which makes that lane non-empty; the census
+is now 58 required cases across 8 lanes.
+
 **Not measured yet.** Buffer/handle/callback crossing latency (only the scalar
-path has a probe), and fs/net end-to-end throughput. The soak covers one
-generation per worker process, not in-process reload/cancellation churn. The
-budgets are a single-host tripwire, not a cross-platform guarantee, and they
-are not yet wired into `make test`/CI because a shared runner's timing would be
-compared with this host's baseline.
+path has a probe), and fs/net end-to-end throughput. Cancellation churn covers
+the supervised deadline path, not a mid-generation in-process abort (the
+synchronous call model has no such cancellation). The budgets are a single-host
+tripwire, not a cross-platform guarantee, and they are not yet wired into
+`make test`/CI because a shared runner's timing would be compared with this
+host's baseline.

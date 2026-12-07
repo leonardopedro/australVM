@@ -13,6 +13,10 @@ subset so a regression is a command result instead of a remembered number:
   soak     `--runs` supervised generations of `modules/Demo.aum`, sampling the
            driver's process tree for peak RSS and file descriptors, and
            checking that no `umbrella-*` scratch entry survives the run.
+  churn    PKG05: `--runs` supervised generations cancelled at a 1 ms deadline
+           (no surviving worker, no scratch leak) plus six in-process adapter
+           generation reloads, whose per-generation fd/scratch growth is
+           measured by the handles suite.
 
 `measure` prints a TSV block; `--write` stores it. `check` re-measures and
 compares against a committed baseline: time and latency get a factor, RSS a
@@ -62,11 +66,39 @@ UNIT = {
     "soak_peak_rss_kib": "KiB",
     "soak_peak_fds": "fds",
     "soak_tmp_leak_dirs": "dirs",
+    "pkg05_cancel_runs": "runs",
+    "pkg05_cancel_survivors": "procs",
+    "pkg05_cancel_tmp_leaks": "dirs",
+    "pkg05_cancel_peak_fds": "fds",
+    "pkg05_cancel_wall_s": "s",
+    "pkg05_reload_generations": "generations",
+    "pkg05_reload_fd_growth": "fds",
+    "pkg05_reload_scratch_dirs": "dirs",
 }
+
+INTEGER_METRICS = {
+    "soak_peak_fds",
+    "soak_tmp_leak_dirs",
+    "pkg05_cancel_runs",
+    "pkg05_cancel_survivors",
+    "pkg05_cancel_tmp_leaks",
+    "pkg05_cancel_peak_fds",
+    "pkg05_reload_generations",
+    "pkg05_reload_fd_growth",
+    "pkg05_reload_scratch_dirs",
+}
+
+# `pkg05_cancel_runs` is the requested sample count, not a measurement; it is
+# printed for the record and skipped by `check`.
+INFO_ONLY = {"pkg05_cancel_runs"}
 
 EXACT_CEILING = {
     "soak_peak_fds",
     "soak_tmp_leak_dirs",
+    "pkg05_cancel_survivors",
+    "pkg05_cancel_tmp_leaks",
+    "pkg05_cancel_runs",
+    "pkg05_reload_generations",
 }
 
 FACTOR = {
@@ -78,6 +110,10 @@ FACTOR = {
     "scalar_adapter_overhead_ns_per_call": LATENCY_FACTOR,
     "soak_run_wall_s": TIME_FACTOR,
     "soak_peak_rss_kib": RSS_FACTOR,
+    "pkg05_cancel_peak_fds": 1.5,
+    "pkg05_cancel_wall_s": TIME_FACTOR,
+    "pkg05_reload_fd_growth": 2.0,
+    "pkg05_reload_scratch_dirs": 2.0,
 }
 
 
@@ -196,6 +232,103 @@ def _scratch_entries():
         return set()
 
 
+def _worker_pids():
+    """Worker processes alive right now, by `comm` (set from the exe name)."""
+    found = set()
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit():
+            continue
+        try:
+            with open("/proc/%s/comm" % entry, encoding="utf-8") as fh:
+                comm = fh.read().strip()
+        except OSError:
+            continue
+        if comm == "umbrella_worker":
+            found.add(int(entry))
+    return found
+
+
+def cancel_phase(runs):
+    """PKG05: `runs` supervised generations cancelled at a 1 ms deadline.
+
+    Each must die (exit 1), leave no surviving worker, and leave no
+    `umbrella-*` scratch entry. The peak descriptor count is sampled from the
+    driver's process tree, so a leak between cancellation and reap shows up.
+    """
+    if not os.path.isfile(UMBRELLA_BIN):
+        raise RuntimeError(
+            "%s is missing; build it with `cargo build --bin umbrella`"
+            % UMBRELLA_BIN
+        )
+    before_tmp = _scratch_entries()
+    before_workers = _worker_pids()
+    walls = []
+    peak_fds = 0
+    for _ in range(runs):
+        start = time.perf_counter()
+        proc = subprocess.Popen(
+            [UMBRELLA_BIN, "--supervised", "--deadline-ms", "1",
+             "--manifest", "module.toml", "modules/Demo.aum"],
+            cwd=UMBRELLA_DIR,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        while proc.poll() is None:
+            _, fds = _sample_tree(proc.pid)
+            peak_fds = max(peak_fds, fds)
+            time.sleep(0.005)
+        out, err = proc.communicate()
+        walls.append(time.perf_counter() - start)
+        if proc.returncode == 0:
+            raise RuntimeError(
+                "a 1 ms deadline run exited 0; it was not cancelled\n%s"
+                % (out + err)[-1500:]
+            )
+    survivors = len(_worker_pids() - before_workers)
+    leaks = len(_scratch_entries() - before_tmp)
+    return [
+        ("pkg05_cancel_runs", runs),
+        ("pkg05_cancel_survivors", survivors),
+        ("pkg05_cancel_tmp_leaks", leaks),
+        ("pkg05_cancel_peak_fds", peak_fds),
+        ("pkg05_cancel_wall_s", statistics.median(walls)),
+    ]
+
+
+def reload_phase():
+    """PKG05: in-process generation reloads, measured by the handles suite."""
+    manifest = os.path.join(UMBRELLA_DIR, "Cargo.toml")
+    rec = run(
+        ["cargo", "test", "--offline", "--locked", "--manifest-path", manifest,
+         "--test", "handles", "--", "--ignored", "--nocapture",
+         "pkg05_reload_churn_stays_bounded"],
+        cwd=UMBRELLA_DIR,
+    )
+    found = {
+        name: int(value)
+        for name, value in re.findall(
+            r"^pkg05 ([a-z_]+)=(\d+)$", rec.stdout + rec.stderr, re.M
+        )
+    }
+    needed = ("reload_generations", "reload_fd_growth", "reload_scratch_dirs")
+    missing = [name for name in needed if name not in found]
+    if missing:
+        raise RuntimeError(
+            "the reload probe printed no %s; stdout:\n%s"
+            % (", ".join(missing), rec.stdout[-2000:])
+        )
+    return [
+        ("pkg05_reload_generations", found["reload_generations"]),
+        ("pkg05_reload_fd_growth", found["reload_fd_growth"]),
+        ("pkg05_reload_scratch_dirs", found["reload_scratch_dirs"]),
+    ]
+
+
+def churn_phase(runs):
+    return cancel_phase(runs) + reload_phase()
+
+
 def soak_phase(runs):
     if not os.path.isfile(UMBRELLA_BIN):
         raise RuntimeError(
@@ -247,6 +380,8 @@ def measure(phase, runs):
             rows += latency_phase(scratch)
         if phase in ("soak", "all"):
             rows += soak_phase(runs)
+        if phase in ("churn", "all"):
+            rows += churn_phase(runs)
         return rows
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
@@ -257,9 +392,7 @@ def render(rows):
              "# date: %s" % time.strftime("%Y-%m-%d"),
              "metric\tvalue\tunit"]
     for name, value in rows:
-        if name in ("soak_peak_fds", "soak_tmp_leak_dirs"):
-            text = "%d" % int(round(value))
-        elif name == "soak_peak_rss_kib":
+        if name in INTEGER_METRICS or name == "soak_peak_rss_kib":
             text = "%d" % int(round(value))
         else:
             text = "%.3f" % value
@@ -310,6 +443,8 @@ def check(baseline_path, runs):
 
     failures = 0
     for name in UNIT:
+        if name in INFO_ONLY:
+            continue
         if name not in baseline:
             print("[fail] %s: baseline has no value" % name)
             failures += 1
@@ -342,7 +477,8 @@ def main(argv):
     parser = argparse.ArgumentParser(prog="umbrella-budget")
     sub = parser.add_subparsers(dest="mode", required=True)
     m = sub.add_parser("measure")
-    m.add_argument("--phase", choices=("build", "latency", "soak", "all"),
+    m.add_argument("--phase",
+                   choices=("build", "latency", "soak", "churn", "all"),
                    default="all")
     m.add_argument("--runs", type=int, default=3)
     m.add_argument("--write")

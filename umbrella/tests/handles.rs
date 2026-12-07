@@ -1965,3 +1965,76 @@ fn a_forwarder_reaches_the_generation_it_was_bound_to() {
     );
     assert_eq!(unsafe { dispose(after[0], after[1]) }, 0);
 }
+
+/// U30/PKG05: repeated in-process generation reloads stay bounded. Ignored by
+/// default so the pinned suite count is unchanged; `scripts/umbrella-budget
+/// --phase churn` runs it and parses the `pkg05 ` lines.
+///
+/// Each reload builds and maps a new adapter image. The images are retained for
+/// the process lifetime by design (the JIT holds their addresses), and the
+/// staging directories are removed together at exit, so the bound is *per
+/// generation*: one descriptor and at most one scratch directory, not zero.
+/// What would fail is growth beyond that, which is a leak rather than a reload.
+#[test]
+#[ignore]
+fn pkg05_reload_churn_stays_bounded() {
+    fn open_fds() -> usize {
+        std::fs::read_dir("/proc/self/fd")
+            .map(|entries| entries.count())
+            .unwrap_or(0)
+    }
+    fn adapter_dirs() -> usize {
+        std::fs::read_dir(std::env::temp_dir())
+            .map(|entries| {
+                entries
+                    .filter_map(|entry| entry.ok())
+                    .filter(|entry| {
+                        entry
+                            .file_name()
+                            .to_string_lossy()
+                            .starts_with("umbrella-adapters-")
+                    })
+                    .count()
+            })
+            .unwrap_or(0)
+    }
+
+    let _provider = hot_provider();
+    let adapter = handle_adapter("avm_hotbuild", "hot", 1, None);
+    let adapters = [GeneratedAdapter::Handle(&adapter)];
+    const ROUNDS: u32 = 6;
+
+    let fd_before = open_fds();
+    let dirs_before = adapter_dirs();
+    let mut last = 0;
+    for _ in 0..ROUNDS {
+        let built = {
+            let _build = native_build_lock();
+            umbrella::adapters::build_next(&adapters).expect("build the next generation")
+        };
+        umbrella::adapters::load(&built).expect("load the next generation");
+        assert!(
+            built.generation > last,
+            "a reload must advance the generation ({} then {})",
+            last, built.generation
+        );
+        last = built.generation;
+    }
+
+    let fd_growth = open_fds().saturating_sub(fd_before);
+    let scratch_growth = adapter_dirs().saturating_sub(dirs_before);
+    println!("pkg05 reload_generations={ROUNDS}");
+    println!("pkg05 reload_fd_growth={fd_growth}");
+    println!("pkg05 reload_scratch_dirs={scratch_growth}");
+
+    // One mapped image per generation, plus a small allowance for cargo's own
+    // files while the test binary is running.
+    assert!(
+        fd_growth <= ROUNDS as usize + 2,
+        "{fd_growth} descriptor(s) grew over {ROUNDS} reloads"
+    );
+    assert!(
+        scratch_growth <= ROUNDS as usize,
+        "{scratch_growth} adapter scratch director(ies) grew over {ROUNDS} reloads"
+    );
+}
