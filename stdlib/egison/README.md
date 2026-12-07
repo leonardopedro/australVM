@@ -258,3 +258,11 @@ python3 test-programs/runner.py 040-egison   # linearity negatives
 `(p, p+6)` rule's offset in a scratch copy of the rule tree and requires
 `verify-invariants` to fail the `Egison: the committed rule modules match
 scripts/egison-gen` line (one full gate run, nothing edited).
+
+`scripts/egison-conformance-drift-control` exercises the oracle: it symlinks the
+real rules, runners, compiler and plan beside a copy of
+`scripts/egison-conformance`, changes one expected checksum there (the single
+`(1, 3)` adjacent pair now expects 35 rather than 34), and requires
+`verify-invariants` to fail `Egison: the conformance oracle agrees with the JIT`
+while the generator line stays green (one pristine suite run plus one full gate
+run, nothing edited).

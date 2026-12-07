@@ -1,0 +1,136 @@
+#!/usr/bin/env bash
+# egison-conformance-drift-control — the Egison oracle check, exercised.
+#
+# `verify-invariants` compiles each rule through the CPS/JIT path and compares
+# the folded result sequences with `scripts/egison-conformance`'s independent
+# Python enumeration, so a rule that computes something other than the intended
+# sequence is a red gate. That check can only fire on a tree whose oracle and
+# modules already disagree, which is why it needs a control: this one copies the
+# oracle into a scratch directory, perturbs one expected checksum in the copy,
+# and runs the gate with `AUSTRALVM_EGISON_CONFORMANCE` pointing at it.
+#
+# The oracle resolves its tree from its own location, the way the generator
+# does, so the copy is given a tree by symlink: `stdlib/`, `examples/`,
+# `austral` and `PLAN_egison.md` are the real ones. Symlinking rather than
+# copying is the point — the modules, the compiler and the plan are exactly what
+# the committed run measures, and the only thing that differs is the enumeration
+# under test.
+#
+# It requires
+#   - the unperturbed copy to accept first, so the later failure is the drift
+#     and not a copy that cannot run at all,
+#   - the perturbed copy to fail on its own, naming `AdjacentRunner.adj_first`
+#     and both values,
+#   - the gate to exit 1 with `[FAIL] Egison: the conformance oracle agrees with
+#     the JIT` and no `[pass]` line for it,
+#   - an untouched `[pass]` line still present (the generator check, which reads
+#     a different copy), because an expected failure alone is also what a gate
+#     that broke wholesale prints.
+#
+# Exit 0 held, 1 failed, 2 not exercised here (no python3, `./austral` or the
+# bridge). One pristine conformance run plus one full gate run.
+set -uo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+
+say() { printf 'egison-conformance-drift-control: %s\n' "$*"; }
+fail() { say "FAIL: $*"; exit 1; }
+
+if ! command -v python3 >/dev/null 2>&1; then
+    say "[gap] python3 is not on PATH; the oracle cannot run"
+    exit 2
+fi
+
+# The conformance check needs the built compiler and the bridge it loads; their
+# absence is an environment gap, not a failure of the control.
+bridge_dir="$ROOT"
+bridge="$ROOT/libaustral_cranelift_bridge.so"
+if [ ! -f "$bridge" ]; then
+    bridge_dir="$ROOT/safestos/cranelift/target/release"
+    bridge="$bridge_dir/libaustral_cranelift_bridge.so"
+fi
+if [ ! -x "$ROOT/austral" ] || [ ! -f "$bridge" ]; then
+    say "[gap] the conformance check needs ./austral and the bridge; not exercised here"
+    exit 2
+fi
+
+scratch="$(mktemp -d "${TMPDIR:-/tmp}/egison-conf-drift-XXXXXX")"
+trap 'rm -rf "$scratch"' EXIT
+mkdir -p "$scratch/scripts"
+cp "$ROOT/scripts/egison-conformance" "$scratch/scripts/egison-conformance"
+# The oracle's ROOT is `dirname(dirname(__file__))`, so the copy needs the tree
+# it reads. Symlinks keep the modules, compiler and plan identical to the real
+# run; only the enumeration below is written into the copy.
+for link in stdlib examples austral PLAN_egison.md; do
+    ln -s "$ROOT/$link" "$scratch/$link"
+done
+oracle="$scratch/scripts/egison-conformance"
+
+run_oracle() {
+    LD_LIBRARY_PATH="$bridge_dir:$ROOT${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+        python3 "$oracle" 2>&1
+}
+
+# An unperturbed copy has to agree with the JIT before it can testify about a
+# drift: a copy that is broken for any other reason would make the gate red for
+# the wrong reason.
+pristine="$(run_oracle)"
+pristine_rc=$?
+if [ "$pristine_rc" -ne 0 ]; then
+    printf '%s\n' "$pristine" | sed 's/^/    /' >&2
+    fail "the scratch copy of the oracle does not accept its own tree (exit $pristine_rc)"
+fi
+say "the scratch copy agrees with the JIT ($(printf '%s\n' "$pristine" | grep -c '^ok ') ok)"
+
+# Drift the enumeration: `adj_first`'s single (1, 3) pair folds to 34, and the
+# copy now expects 35. A one-off checksum is exactly what a weakened oracle
+# looks like, and it leaves every other case untouched.
+if ! python3 - "$oracle" <<'PY'
+import pathlib, sys
+path = pathlib.Path(sys.argv[1])
+text = path.read_text()
+if text.count('("adj_first", 1 * 31 + 3)') != 1:
+    sys.exit("expected exactly one adj_first expectation in the oracle")
+path.write_text(text.replace('("adj_first", 1 * 31 + 3)', '("adj_first", 1 * 31 + 4)'))
+PY
+then
+    fail "could not drift the scratch oracle"
+fi
+
+drifted="$(run_oracle)"
+drift_rc=$?
+if [ "$drift_rc" -ne 1 ]; then
+    printf '%s\n' "$drifted" | sed 's/^/    /' >&2
+    fail "the drifted oracle did not fail its own tree (exit $drift_rc)"
+fi
+if ! printf '%s\n' "$drifted" | grep -Fq "FAIL AdjacentRunner.adj_first: expected 35, got 34"; then
+    printf '%s\n' "$drifted" | sed 's/^/    /' >&2
+    fail "the drifted oracle did not fail AdjacentRunner.adj_first with both values"
+fi
+say "drifted the oracle; the copy fails AdjacentRunner.adj_first (35 vs 34)"
+
+log="$(mktemp "${TMPDIR:-/tmp}/egison-conf-drift-gate-XXXXXX.log")"
+AUSTRALVM_EGISON_CONFORMANCE="$oracle" bash "$ROOT/scripts/verify-invariants" >"$log" 2>&1
+rc=$?
+
+if [ "$rc" -ne 1 ]; then
+    tail -5 "$log" | sed 's/^/    /' >&2
+    fail "the gate exited $rc on a drifted oracle (expected 1)"
+fi
+if ! grep -Fq "[FAIL] Egison: the conformance oracle agrees with the JIT" "$log"; then
+    grep -F "Egison" "$log" | sed 's/^/    /' >&2
+    fail "the gate did not fail the conformance check"
+fi
+if grep -Fq "[pass] Egison: the conformance oracle agrees with the JIT" "$log"; then
+    fail "the gate printed both a [pass] and a [FAIL] for the conformance check"
+fi
+# The generator check reads its own copy and is not what drifted, so it has to
+# stay green: that is what says the failure is the oracle and not the section.
+untouched="[pass] Egison: the committed rule modules match scripts/egison-gen"
+if ! grep -Fq "$untouched" "$log"; then
+    grep -F "Egison" "$log" | sed 's/^/    /' >&2
+    fail "the untouched generator check stopped passing (log: $log)"
+fi
+
+say "held — a perturbed expected checksum turns the conformance check red, the generator check stays green"
+say "gate log: $log"

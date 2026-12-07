@@ -619,6 +619,19 @@ shell, so the `nix-shell -p python3 --run …` wrapper is part of each command:
   scripts/egison-gen`, no `[pass]` line for it, and the untouched conformance
   check still green. Read-only, one full gate run; in `READ_ONLY_CONTROLS`
   (`make drift-controls`).
+- `scripts/egison-conformance-drift-control` — the same negative control for
+  the conformance oracle. It copies `scripts/egison-conformance`, symlinks the
+  real `stdlib/`, `examples/`, `austral` and `PLAN_egison.md` beside the copy
+  (the oracle resolves its tree from its own location, so the modules, compiler
+  and plan stay exactly what the committed check measures), drifts one expected
+  checksum — `adj_first`'s single `(1, 3)` pair folds to 34 and the copy expects
+  35 — and runs the gate with `AUSTRALVM_EGISON_CONFORMANCE` pointing at it. It
+  requires the unperturbed copy to accept first, the drifted copy to fail
+  `AdjacentRunner.adj_first: expected 35, got 34`, and the gate to exit 1 with
+  `[FAIL] Egison: the conformance oracle agrees with the JIT`, no `[pass]` for
+  it, and the untouched generator check still green. Read-only, one pristine
+  conformance run plus one full gate run; in `READ_ONLY_CONTROLS`
+  (`make drift-controls`).
 - `scripts/bendtt-crosscheck` — L14.1's corpus and kernel pin. It validates
   `test-programs/bendtt/corpus.tsv` (the card's seven cases plus the four
   L14.2 boundary cases — branch duplication allowed/refused and packs with a

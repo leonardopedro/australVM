@@ -5109,6 +5109,10 @@ check_py "pkg: the two-root job's work-root assertions refuse every drift" \
 # The generator resolves its rule tree from its own location, so the copy checks
 # that copy's modules: `scripts/egison-gen-drift-control` runs the gate against
 # a drifted `rules.egison` this way, and requires the line below to turn red.
+# `AUSTRALVM_EGISON_CONFORMANCE` does the same for the oracle, which resolves
+# its tree the same way (a scratch copy symlinks the modules, so only the
+# enumeration under test is copied): `scripts/egison-conformance-drift-control`
+# perturbs one expected checksum and requires the conformance line to turn red.
 if ! command -v python3 >/dev/null 2>&1; then
     gap "Egison: rule modules not checked (tooling absent: python3 not on PATH)"
 else
@@ -5123,8 +5127,9 @@ elif ! command -v python3 >/dev/null 2>&1; then
     gap "Egison: conformance not run (tooling absent: python3 not on PATH)"
 else
     _eg_log="$(mktemp)"
+    _egison_conf="${AUSTRALVM_EGISON_CONFORMANCE:-$repo_root/scripts/egison-conformance}"
     if LD_LIBRARY_PATH="$_bridge_dir:$repo_root" \
-            python3 "$repo_root/scripts/egison-conformance" \
+            python3 "$_egison_conf" \
             >"$_eg_log" 2>&1; then
         grep -c '^ok ' "$_eg_log" | sed 's/^/  /' >&2
         tail -1 "$_eg_log" | sed 's/^/  /' >&2
@@ -5152,6 +5157,15 @@ check "Egison: the generator control moves the copy through the gate's own hook"
 
 check "Egison: the generator control drifts the offset rules.egison declares" \
     bash -c "grep -qF '#(p + 6)' '$repo_root/stdlib/egison/rules/rules.egison' && grep -qF '#(p + 6)' '$repo_root/scripts/egison-gen-drift-control'"
+
+check "Egison: the conformance pin has a negative control" \
+    test -x "$repo_root/scripts/egison-conformance-drift-control"
+
+check "Egison: the conformance control moves the copy through the gate's own hook" \
+    bash -c "grep -q 'AUSTRALVM_EGISON_CONFORMANCE=' '$repo_root/scripts/egison-conformance-drift-control' && grep -q '_egison_conf=' '$repo_root/scripts/verify-invariants'"
+
+check "Egison: the conformance control drifts an expectation the oracle declares" \
+    bash -c "grep -qF '(\"adj_first\", 1 * 31 + 3)' '$repo_root/scripts/egison-conformance' && grep -qF '(\"adj_first\", 1 * 31 + 3)' '$repo_root/scripts/egison-conformance-drift-control'"
 
 echo
 echo "verify-invariants: $PASSED passed, $GAPS explained gap(s), $FAILED failed"
