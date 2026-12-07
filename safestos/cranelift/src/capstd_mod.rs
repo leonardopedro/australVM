@@ -393,14 +393,16 @@ pub mod caps {
         /// The size of the regular file at `relative`, or 0 when there is none.
         /// A symlink or a non-file is refused with the same answer opening it
         /// for write would give, so the quota check happens before a truncating
-        /// open and never destroys bytes it then refuses.
+        /// open and never destroys bytes it then refuses. FS03: a multiply
+        /// linked inode is refused too — writing it would change bytes another
+        /// name outside the root can reach.
         fn file_size(&self, relative: &str) -> Result<u64, FsError> {
             use std::os::unix::io::AsRawFd;
             let parts = components(relative)?;
             // A missing parent is "no existing bytes" too: a create-only right
             // makes those directories. A symlink or non-directory component is
             // still refused here, before anything is opened for write.
-            let (dir, name) = match self.parent(&parts, relative, false) {
+            let (dir, name) = match self.parent(&parts, relative, false, true) {
                 Ok(pair) => pair,
                 Err(FsError::NotFound(_)) => return Ok(0),
                 Err(error) => return Err(error),
@@ -411,6 +413,12 @@ pub mod caps {
                 Err(error) => return Err(error),
             };
             match stat.st_mode & libc::S_IFMT {
+                libc::S_IFREG if stat.st_nlink > 1 => Err(FsError::Denied(format!(
+                    "{} has {} hard links; a capability only writes an inode its root \
+                     exclusively names",
+                    self.label.join(relative).display(),
+                    stat.st_nlink
+                ))),
                 libc::S_IFREG => Ok(u64::try_from(stat.st_size).unwrap_or(0)),
                 libc::S_IFLNK => Err(FsError::Escape(format!(
                     "path '{relative}' is a symlink; a capability does not follow one"
@@ -437,13 +445,40 @@ pub mod caps {
         /// Walk `parts` from this root, opening each component with
         /// `O_DIRECTORY | O_NOFOLLOW`. The returned descriptor is the directory
         /// that holds the final component.
+        ///
+        /// FS03: when the parents exist and `kernel_resolution` is on, the
+        /// prefix is resolved by the kernel in one `openat2` with
+        /// `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS`, so
+        /// an escape is refused by the kernel and not only by this crate's
+        /// lexical split. Kernels without `openat2` (ENOSYS) fall back to the
+        /// component walk below.
         fn parent(
             &self,
             parts: &[&str],
             relative: &str,
             create_parents: bool,
+            kernel_resolution: bool,
         ) -> Result<(std::os::unix::io::OwnedFd, std::ffi::CString), FsError> {
             use std::os::unix::io::AsRawFd;
+            let name = c_name(parts[parts.len() - 1], relative)?;
+            #[cfg(target_os = "linux")]
+            if kernel_resolution && !create_parents && parts.len() > 1 {
+                let prefix = std::ffi::CString::new(parts[..parts.len() - 1].join("/"))
+                    .map_err(|_| FsError::Escape("path contains a NUL byte".to_string()))?;
+                match openat2_beneath(
+                    self.fd.as_raw_fd(),
+                    &prefix,
+                    libc::O_RDONLY | libc::O_DIRECTORY,
+                    0,
+                ) {
+                    Ok(dir) => return Ok((dir, name)),
+                    Err(error) if openat2_missing(&error) => {}
+                    Err(error) => {
+                        return Err(openat2_error("cannot open directory", relative, error))
+                    }
+                }
+            }
+            let _ = kernel_resolution;
             let mut dir = self.duplicate()?;
             for part in &parts[..parts.len() - 1] {
                 let name = c_name(part, relative)?;
@@ -470,8 +505,35 @@ pub mod caps {
                     Err(error) => return Err(error),
                 }
             }
-            let name = c_name(parts[parts.len() - 1], relative)?;
             Ok((dir, name))
+        }
+
+        /// Open the final path relative to this root. `kernel_resolution`
+        /// selects the `openat2` one-shot resolution when the kernel has it;
+        /// it is only false in the FS03 test that holds both paths to the same
+        /// answers.
+        fn open_final_with(
+            &self,
+            relative: &str,
+            flags: i32,
+            mode: u32,
+            create_parents: bool,
+            kernel_resolution: bool,
+        ) -> Result<std::os::unix::io::OwnedFd, FsError> {
+            use std::os::unix::io::AsRawFd;
+            let parts = components(relative)?;
+            #[cfg(target_os = "linux")]
+            if kernel_resolution && !create_parents {
+                let path = c_name(relative, relative)?;
+                match openat2_beneath(self.fd.as_raw_fd(), &path, flags, mode) {
+                    Ok(fd) => return Ok(fd),
+                    Err(error) if openat2_missing(&error) => {}
+                    Err(error) => return Err(openat2_error("cannot open", relative, error)),
+                }
+            }
+            let _ = kernel_resolution;
+            let (dir, name) = self.parent(&parts, relative, create_parents, kernel_resolution)?;
+            open_at(dir.as_raw_fd(), &name, flags, mode, "cannot open", relative)
         }
 
         fn open_final(
@@ -481,10 +543,7 @@ pub mod caps {
             mode: u32,
             create_parents: bool,
         ) -> Result<std::os::unix::io::OwnedFd, FsError> {
-            use std::os::unix::io::AsRawFd;
-            let parts = components(relative)?;
-            let (dir, name) = self.parent(&parts, relative, create_parents)?;
-            open_at(dir.as_raw_fd(), &name, flags, mode, "cannot open", relative)
+            self.open_final_with(relative, flags, mode, create_parents, true)
         }
 
         fn open_directory(&self, relative: &str) -> Result<std::os::unix::io::OwnedFd, FsError> {
@@ -529,11 +588,23 @@ pub mod caps {
 
         fn read_file(&self, relative: &str, max: usize) -> Result<Vec<u8>, FsError> {
             use std::io::Read;
+            use std::os::unix::fs::MetadataExt;
             let fd = self.open_final(relative, libc::O_RDONLY, 0, false)?;
             let file = std::fs::File::from(fd);
             let meta = file
                 .metadata()
                 .map_err(|e| io_error(&format!("cannot stat '{relative}'"), e))?;
+            // FS03: the descriptor is now open, but nothing has been read. A
+            // link count above one means another name (possibly outside this
+            // root) reaches the same bytes, so reading would leak them.
+            if meta.is_file() && meta.nlink() > 1 {
+                return Err(FsError::Denied(format!(
+                    "{} has {} hard links; a capability does not read an inode another \
+                     name can reach",
+                    self.label.join(relative).display(),
+                    meta.nlink()
+                )));
+            }
             if !meta.is_file() {
                 return Err(FsError::NotFile(format!(
                     "{} is not a regular file",
@@ -565,6 +636,10 @@ pub mod caps {
         /// final component means a symlink is refused here, even if it replaced
         /// the file after the caller looked at it.
         fn open_for_write(&self, relative: &str) -> Result<std::fs::File, FsError> {
+            // FS03: the preflight runs before `O_TRUNC` is opened, so a
+            // multiply linked inode (or a symlink) is refused without its
+            // outside-reachable bytes being truncated first.
+            self.file_size(relative)?;
             let fd = self.open_final(relative, libc::O_WRONLY | libc::O_TRUNC, 0, false)?;
             let file = std::fs::File::from(fd);
             let meta = file
@@ -632,7 +707,7 @@ pub mod caps {
         fn delete_file(&self, relative: &str) -> Result<(), FsError> {
             use std::os::unix::io::AsRawFd;
             let parts = components(relative)?;
-            let (dir, name) = self.parent(&parts, relative, false)?;
+            let (dir, name) = self.parent(&parts, relative, false, true)?;
             let stat = stat_at(dir.as_raw_fd(), &name, relative)?;
             if stat.st_mode & libc::S_IFMT == libc::S_IFLNK {
                 return Err(FsError::Escape(format!(
@@ -665,8 +740,8 @@ pub mod caps {
             use std::os::unix::io::AsRawFd;
             let from_parts = components(from)?;
             let to_parts = components(to)?;
-            let (from_dir, from_name) = self.parent(&from_parts, from, false)?;
-            let (to_dir, to_name) = self.parent(&to_parts, to, false)?;
+            let (from_dir, from_name) = self.parent(&from_parts, from, false, true)?;
+            let (to_dir, to_name) = self.parent(&to_parts, to, false, true)?;
             let source = stat_at(from_dir.as_raw_fd(), &from_name, from)?;
             match source.st_mode & libc::S_IFMT {
                 libc::S_IFLNK => {
@@ -757,6 +832,76 @@ pub mod caps {
     fn c_name(part: &str, relative: &str) -> Result<std::ffi::CString, FsError> {
         std::ffi::CString::new(part)
             .map_err(|_| FsError::Escape(format!("path '{relative}' contains a NUL byte")))
+    }
+
+    /// FS03: resolve `path` from `dirfd` in one `openat2` call that refuses
+    /// absolute paths, `..` and symlinks *in the kernel*, independent of this
+    /// crate's own lexical split. `RESOLVE_NO_MAGICLINKS` closes the
+    /// `/proc/self/fd`-style reopening hole as well.
+    #[cfg(target_os = "linux")]
+    fn openat2_beneath(
+        dirfd: std::os::unix::io::RawFd,
+        path: &std::ffi::CStr,
+        flags: i32,
+        mode: u32,
+    ) -> std::io::Result<std::os::unix::io::OwnedFd> {
+        use std::os::unix::io::FromRawFd;
+        #[repr(C)]
+        struct OpenHow {
+            flags: u64,
+            mode: u64,
+            resolve: u64,
+        }
+        const RESOLVE_NO_MAGICLINKS: u64 = 0x02;
+        const RESOLVE_NO_SYMLINKS: u64 = 0x04;
+        const RESOLVE_BENEATH: u64 = 0x08;
+        let how = OpenHow {
+            flags: (flags | libc::O_CLOEXEC) as u64,
+            mode: mode as u64,
+            resolve: RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS,
+        };
+        loop {
+            let rc = unsafe {
+                libc::syscall(
+                    libc::SYS_openat2,
+                    dirfd,
+                    path.as_ptr(),
+                    &how as *const OpenHow,
+                    std::mem::size_of::<OpenHow>(),
+                )
+            };
+            if rc >= 0 {
+                return Ok(unsafe { std::os::unix::io::OwnedFd::from_raw_fd(rc as i32) });
+            }
+            let error = std::io::Error::last_os_error();
+            if error.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(error);
+        }
+    }
+
+    /// A kernel without `openat2` (or without these resolve flags) reports
+    /// ENOSYS/EINVAL; the caller then uses the per-component `openat` walk.
+    #[cfg(target_os = "linux")]
+    fn openat2_missing(error: &std::io::Error) -> bool {
+        matches!(
+            error.raw_os_error(),
+            Some(libc::ENOSYS) | Some(libc::EINVAL)
+        )
+    }
+
+    /// `openat2(RESOLVE_BENEATH)` reports an escape as EXDEV. Scoped to the
+    /// `openat2` call sites: an EXDEV from `renameat2` below is a cross-device
+    /// move, not an escape, and keeps its own answer.
+    #[cfg(target_os = "linux")]
+    fn openat2_error(context: &str, relative: &str, error: std::io::Error) -> FsError {
+        if error.raw_os_error() == Some(libc::EXDEV) {
+            return FsError::Escape(format!(
+                "{context} '{relative}': escapes the capability root"
+            ));
+        }
+        system_error(context, relative, error)
     }
 
     #[cfg(unix)]
@@ -1880,6 +2025,79 @@ pub mod caps {
             .get(&instance)
             .cloned()
     }
+
+    /// FS03: the kernel `openat2` resolution and the per-component walk must
+    /// give the same answer for a normal file, a symlinked parent, a symlinked
+    /// file and a lexical escape. `kernel_resolution = false` is the path a
+    /// kernel without `openat2` takes, so this holds the fallback to the same
+    /// refusals without needing such a host.
+    #[cfg(all(test, unix))]
+    mod fs03_tests {
+        use super::*;
+        use std::io::Read;
+
+        fn scratch(tag: &str) -> PathBuf {
+            let dir = std::env::temp_dir().join(format!(
+                "fs03_{tag}_{}_{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            dir
+        }
+
+        #[test]
+        fn the_kernel_resolution_and_the_component_walk_agree() {
+            let base = scratch("agreement");
+            std::fs::create_dir_all(base.join("dir")).unwrap();
+            std::fs::write(base.join("dir/file.txt"), b"ok").unwrap();
+            std::os::unix::fs::symlink(base.join("dir"), base.join("link")).unwrap();
+            std::os::unix::fs::symlink(base.join("dir/file.txt"), base.join("file-link")).unwrap();
+            let root = RootDir::open(base.clone()).unwrap();
+
+            for kernel in [true, false] {
+                let mut data = Vec::new();
+                let mut file = std::fs::File::from(
+                    root.open_final_with("dir/file.txt", libc::O_RDONLY, 0, false, kernel)
+                        .expect("a normal path opens"),
+                );
+                file.read_to_end(&mut data).unwrap();
+                assert_eq!(data, b"ok", "kernel resolution {kernel}");
+
+                for (path, why) in [
+                    ("link/file.txt", "a symlinked parent"),
+                    ("file-link", "a symlinked file"),
+                    ("../outside", "a lexical escape"),
+                    ("/etc/hostname", "an absolute path"),
+                ] {
+                    assert!(
+                        matches!(
+                            root.open_final_with(path, libc::O_RDONLY, 0, false, kernel),
+                            Err(FsError::Escape(_))
+                        ),
+                        "{why} must be refused by both resolutions"
+                    );
+                }
+            }
+
+            // The kernel path is not just compiled: this host must resolve it,
+            // otherwise every case above silently took the walk fallback.
+            #[cfg(target_os = "linux")]
+            {
+                use std::os::unix::io::AsRawFd;
+                let path = std::ffi::CString::new("dir/file.txt").unwrap();
+                let fd = openat2_beneath(root.fd.as_raw_fd(), &path, libc::O_RDONLY, 0)
+                    .expect("the kernel resolves openat2 with FS03's resolve flags");
+                drop(fd);
+            }
+
+            let _ = std::fs::remove_dir_all(&base);
+        }
+    }
 }
 
 // ── D09 step 3: the `rs_cap_*` boundary ─────────────────────────────────────
@@ -2505,6 +2723,51 @@ mod fs_tests {
         assert_eq!(
             std::fs::read(outside_dir.join("sentinel.txt")).unwrap(),
             b"sentinel"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// FS03: a hardlink planted inside the root that names a file outside it is
+    /// refused for both read and write. The stat happens before `O_TRUNC`, so
+    /// the outside bytes survive the refused write; a single-link file in the
+    /// same root is the control that not every file is refused.
+    #[cfg(unix)]
+    #[test]
+    fn an_outside_hardlink_cannot_be_read_or_written() {
+        let base = scratch("hardlink");
+        let (caps, state_dir) = state(&base);
+        let outside = base.join("outside.txt");
+        std::fs::write(&outside, b"outside-bytes").unwrap();
+        std::fs::hard_link(&outside, state_dir.join("linked.txt")).unwrap();
+        seed(&caps, "own.txt", b"own-bytes");
+
+        let handle = caps.open_dir("", FsRights::ALL).unwrap();
+        assert!(matches!(
+            read(&caps, handle, "linked.txt"),
+            Err(FsError::Denied(_))
+        ));
+        assert!(matches!(
+            caps.write(handle, "fs_mod", "linked.txt", b"overwritten"),
+            Err(FsError::Denied(_))
+        ));
+        assert_eq!(
+            std::fs::read(&outside).unwrap(),
+            b"outside-bytes",
+            "a refused write never truncates the outside inode"
+        );
+        assert_eq!(
+            std::fs::read(state_dir.join("linked.txt")).unwrap(),
+            b"outside-bytes"
+        );
+
+        // The control: a file with one link is readable and replaceable, so the
+        // refusal above is the link count and not a broken root.
+        assert_eq!(read(&caps, handle, "own.txt").unwrap(), b"own-bytes");
+        caps.write(handle, "fs_mod", "own.txt", b"own-new").unwrap();
+        assert_eq!(
+            std::fs::read(state_dir.join("own.txt")).unwrap(),
+            b"own-new"
         );
 
         let _ = std::fs::remove_dir_all(&base);

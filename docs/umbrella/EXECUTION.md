@@ -2152,13 +2152,24 @@ cache directory (`RUN08`).
 
 **What changed.** A directory capability is now an open descriptor, not a path
 the host re-resolves. `RootDir` opens the approved root once with
-`O_DIRECTORY | O_NOFOLLOW`; every operation walks the relative path one
-component at a time with `openat(..., O_NOFOLLOW)` from that descriptor, so a
-symlink swapped in between any two steps is refused by the kernel (ELOOP or
-ENOTDIR, classified as `Escape`), not followed by it. The lexical rules stay
-first — empty, absolute, NUL and `..` are refused before a syscall — but they
-are no longer the boundary. No path string is handed back to the host at any
-point.
+`O_DIRECTORY | O_NOFOLLOW`. **FS03** (2026-12-07): a non-creating operation
+asks the kernel to resolve the whole relative path from that descriptor in one
+`openat2` with `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS`,
+so an escape (`EXDEV`), a symlink at any component (`ELOOP`) and a
+`/proc/self/fd` reopen are refused by the kernel, not only by this crate's
+lexical split; a kernel without `openat2` (`ENOSYS`/`EINVAL`) falls back to the
+per-component walk with `openat(..., O_NOFOLLOW)`, where a symlink swapped in
+between any two steps is likewise refused (ELOOP or ENOTDIR, classified as
+`Escape`). The lexical rules stay first — empty, absolute, NUL and `..` are
+refused before a syscall — but they are no longer the boundary. No path string
+is handed back to the host at any point.
+
+**FS03 — external hardlinks.** A capability never creates a second name for an
+inode (there is no `link` verb), so a regular file whose `st_nlink` is above one
+is reachable from a name this root does not control. Both `read` and `write`
+refuse it (`Denied`), and the write preflight runs before `O_TRUNC`, so the
+outside inode's bytes are never truncated. `delete` and `rename` still address
+only the inside directory entry, which cannot change the other name's bytes.
 
 `FsRights` (`read`, `write`, `create`, `list`, `delete`, `rename`, parsed from
 a comma list) is what a handle carries. `InstanceCaps::new_with_grants` opens
@@ -2210,11 +2221,18 @@ not". The documented collision with the negated-required-length convention is
 unchanged.
 
 **Measured.** `cd safestos/cranelift && cargo test --offline
---no-default-features --features cedar,tier1-rs --lib fs_tests` → **15 passed**
-(the new case is `a_live_quota_tracks_occupancy_and_refuses_before_replacing`,
-which fills a root to its bound, refuses growth before the truncating open,
-refunds on delete, shows a rename moving no bytes and a second root keeping its
-own figure).
+--no-default-features --features cedar,tier1-rs --lib fs_tests` → **16 passed**
+(`a_live_quota_tracks_occupancy_and_refuses_before_replacing` fills a root to
+its bound, refuses growth before the truncating open, refunds on delete, shows a
+rename moving no bytes and a second root keeping its own figure; the FS03 case
+`an_outside_hardlink_cannot_be_read_or_written` plants a hardlink to an outside
+file, requires `Denied` from read and write, and checks the outside bytes and
+the inside name still hold the sentinel). `cargo test --offline
+--no-default-features --features cedar,tier1-rs --lib fs03_tests` → **1 passed**:
+the same normal file, symlinked parent, symlinked file, lexical escape and
+absolute path through the kernel `openat2` resolution and through the component
+walk, plus a direct `openat2` call that asserts this host's kernel resolves the
+flags (otherwise the cases would silently have taken the fallback).
 The new cases: each approved root carries its own rights and index (and a root
 outside index range is refused); a granted root cannot escape the state
 directory (lexical `..` and a symlinked root are both refused); the quota is
@@ -2237,8 +2255,11 @@ forms, and the full bridge `--lib` suite → 142 passed, 1 failed
 which needs `unfer-kernel` for `uk_version` to be a declared symbol and so
 cannot pass in this reduced build).
 
-Limitations: an externally created hardlink to a file outside the root is still
-not detected (there is no `openat2` `RESOLVE_BENEATH`/inode check yet); the
+Limitations: the hardlink defense is a link-count refusal, so a filesystem that
+reports a synthetic count above one (some overlay or network filesystems) is
+refused rather than bypassed; the `openat2` path is the one measured on this
+host, while a kernel without it takes the component walk — held to the same
+answers by `fs03_tests`, but not exercised on this host; the
 live counter is this capability set's accounting, so a file another process
 places under the root (or one present before the set was built) is not counted
 until these handles replace it; the manifest rights and the project rights are
