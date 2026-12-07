@@ -357,10 +357,10 @@ impl Runner {
                 }
             }
             c.arg("--");
-            c.arg(&exe);
+            c.arg(exe);
             c
         } else {
-            Command::new(&exe)
+            Command::new(exe)
         };
         cmd.args(args);
         cmd.current_dir(cwd);

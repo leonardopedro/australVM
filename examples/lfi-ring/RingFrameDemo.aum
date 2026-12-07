@@ -1,0 +1,155 @@
+-- RingFrameDemo — L10 stage B, the module's side of the UI frame.
+--
+-- `Ring.pushDescribe`/`pushPatch` write the same `ipc::Message` bytes the host
+-- frames in `safestos/cranelift/src/ui.rs`: the `LFIM` header, one
+-- `UI_TAG_DESCRIBE` (0x7501) or `UI_TAG_PATCH` (0x7502) field, and the
+-- pointer-free TLV body, at the slot payload offset with the slot's length
+-- header and the control page's `head` advanced — the layout
+-- `ipc::RingLayout`/`ring_push` install.
+--
+-- No CLI hands a module the host's page yet, so the demo installs the same
+-- control page itself (`ipc::ring_init`'s fields) in an allocated region,
+-- pushes into it, and decodes what it wrote back against the grammar: the
+-- frame lengths, both tags, the node/kind/text/int productions, and the two
+-- slot headers. It proves the module half is the wire the host's decoder
+-- accepts, not a second format.
+pragma Unsafe_Module;
+
+import Austral.Memory (
+    Address,
+    Pointer,
+    allocateBuffer,
+    deallocate,
+    load,
+    nullCheck,
+    positiveOffset,
+    store
+);
+
+import Ring (
+    Ring, attachRing, detachRing, pushDescribe, pushPatch
+);
+
+module body Example.RingFrameDemo is
+    -- `ipc::RING_CONTROL_BYTES`, and the demo's own two-slot ring.
+    constant control_bytes: Int64 := 4096;
+    constant slot_bytes: Int64 := 256;
+    constant slots: Int64 := 2;
+    constant generation: Int64 := 7;
+    constant byte_base: Int64 := 256;
+    constant byte_base_64: Nat64 := @embed(Nat64, "((uint64_t)256)");
+
+    function putU8(page: Pointer[Nat8], at: Int64, value: Int64): Int64 is
+        let off: Index := @embed(Index, "(size_t)($1)", at);
+        store(
+            positiveOffset(page, off),
+            @embed(Nat8, "(uint8_t)($1)", value)
+        );
+        return at + 1;
+    end;
+
+    function putU64(page: Pointer[Nat8], at: Int64, value: Int64): Int64 is
+        var cursor: Int64 := at;
+        var rest: Nat64 := @embed(Nat64, "(uint64_t)($1)", value);
+        for i from 0 to 7 do
+            let byte: Nat64 := rem(rest, byte_base_64);
+            cursor := putU8(page, cursor, @embed(Int64, "(int64_t)($1)", byte));
+            rest := rest / byte_base_64;
+        end for;
+        return cursor;
+    end;
+
+    function getU8(page: Pointer[Nat8], at: Int64): Int64 is
+        let off: Index := @embed(Index, "(size_t)($1)", at);
+        return @embed(Int64, "(int64_t)($1)", load(positiveOffset(page, off)));
+    end;
+
+    function getU16(page: Pointer[Nat8], at: Int64): Int64 is
+        let low: Int64 := getU8(page, at);
+        let high: Int64 := getU8(page, at + 1);
+        return low + (high * byte_base);
+    end;
+
+    function getU32(page: Pointer[Nat8], at: Int64): Int64 is
+        let b0: Int64 := getU8(page, at);
+        let b1: Int64 := getU8(page, at + 1);
+        let b2: Int64 := getU8(page, at + 2);
+        let b3: Int64 := getU8(page, at + 3);
+        let low: Int64 := b0 + (b1 * byte_base);
+        let high: Int64 := b2 + (b3 * byte_base);
+        return low + (high * 65536);
+    end;
+
+    -- The control page a host would install, so the demo's reads of `head` and
+    -- the slot headers are against the same fields `ring_push`/`ring_pop` use.
+    function installControlPage(page: Pointer[Nat8]): Unit is
+        putU8(page, 0, 76);   -- 'L'
+        putU8(page, 1, 70);   -- 'F'
+        putU8(page, 2, 73);   -- 'I'
+        putU8(page, 3, 82);   -- 'R'
+        putU8(page, 4, 1);    -- RING_VERSION
+        putU64(page, 24, slots);
+        putU64(page, 32, slot_bytes);
+        putU64(page, 40, generation);
+        return nil;
+    end;
+
+    function main(): ExitCode is
+        let page_size: Index := @embed(Index, "(size_t)($1)", control_bytes + (slots * slot_bytes));
+        let page_addr: Address[Nat8] := allocateBuffer(page_size);
+        case nullCheck(page_addr) of
+            when Some(value: Pointer[Nat8]) do
+                let page: Pointer[Nat8] := value;
+                installControlPage(page);
+                var ring: Ring := attachRing(page_addr, slots, slot_bytes, generation);
+                let describe_code: Int64 := pushDescribe(&!ring, "panel", "fg", 3, "label");
+                let patch_code: Int64 := pushPatch(&!ring, 11, "fg", 4);
+                let returned: Int64 := detachRing(ring);
+                -- Slot 0's frame: 112 bytes (100 fixed + 5 + 2 + 5).
+                let slot0: Int64 := control_bytes;
+                let payload0: Int64 := slot0 + 4;
+                -- Slot 1's frame: 69 bytes (67 fixed + 2).
+                let slot1: Int64 := control_bytes + slot_bytes;
+                let payload1: Int64 := slot1 + 4;
+                let codes_ok: Bool := (describe_code = 0) and (patch_code = 0);
+                let head_ok: Bool := (getU32(page, 8) = 2) and (getU32(page, 16) = 0);
+                let lengths_ok: Bool := (getU32(page, slot0) = 112) and (getU32(page, slot1) = 69);
+                let magic_a: Bool := (getU8(page, payload0) = 76) and (getU8(page, payload0 + 1) = 70);
+                let magic_b: Bool := (getU8(page, payload0 + 2) = 73) and (getU8(page, payload0 + 3) = 77);
+                let magic_ok: Bool := magic_a and magic_b;
+                let header_a: Bool := (getU8(page, payload0 + 4) = 1) and (getU16(page, payload0 + 5) = 1);
+                let header_ok: Bool := header_a and (getU16(page, payload0 + 7) = 29953);
+                -- A node's length field counts its body, which is the element's
+                -- 103 total minus the node's own 5-byte header.
+                let element_a: Bool := (getU8(page, payload0 + 9) = 4) and (getU32(page, payload0 + 10) = 98);
+                let element_ok: Bool := element_a and (getU32(page, payload0 + 14) = 3);
+                let kind_a: Bool := (getU8(page, payload0 + 18) = 3) and (getU32(page, payload0 + 19) = 5);
+                let kind_ok: Bool := kind_a and (getU8(page, payload0 + 23) = 112);
+                let token_a: Bool := (getU8(page, payload0 + 46) = 3) and (getU32(page, payload0 + 47) = 2);
+                let token_b: Bool := (getU8(page, payload0 + 51) = 102) and (getU8(page, payload0 + 52) = 103);
+                let token_ok: Bool := token_a and token_b;
+                let value_a: Bool := (getU8(page, payload0 + 53) = 1) and (getU32(page, payload0 + 54) = 8);
+                let value_b: Bool := (getU32(page, payload0 + 58) = 3) and (getU32(page, payload0 + 62) = 0);
+                let value_ok: Bool := value_a and value_b;
+                let child_a: Bool := (getU8(page, payload0 + 84) = 3) and (getU32(page, payload0 + 85) = 5);
+                let child_ok: Bool := child_a and (getU8(page, payload0 + 89) = 108);
+                let patch_a: Bool := (getU16(page, payload1 + 7) = 29954) and (getU8(page, payload1 + 9) = 4);
+                let patch_b: Bool := (getU32(page, payload1 + 14) = 2) and (getU8(page, payload1 + 18) = 1);
+                let patch_ok: Bool := (patch_a and patch_b) and (getU32(page, payload1 + 23) = 11);
+                let fresh_ok: Bool := returned = generation;
+                let left_a: Bool := (codes_ok and head_ok) and (lengths_ok and magic_ok);
+                let left_ok: Bool := left_a and (header_ok and fresh_ok);
+                let right_a: Bool := (element_ok and kind_ok) and (token_ok and value_ok);
+                let right_ok: Bool := right_a and (child_ok and patch_ok);
+                let every_ok: Bool := left_ok and right_ok;
+                deallocate(page);
+                if every_ok then
+                    return ExitSuccess();
+                else
+                    return ExitFailure();
+                end if;
+            when None do
+                return ExitFailure();
+        end case;
+    end;
+end module body.

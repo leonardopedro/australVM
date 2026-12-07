@@ -4256,7 +4256,11 @@ check "LFI: the loader admits a .avm cell through lfi-verify before relocating i
         && grep -q 'Verify(String),' '$repo_root/safestos/pkg/avm-exec/src/loader.rs' \
         && grep -q 'fn a_supervisor_call_in_the_text_is_refused' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
         && grep -q 'fn a_relocation_outside_every_body_or_naming_an_unknown_symbol_is_refused' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
-        && test -x '$repo_root/scripts/lfi-object-check'"
+        && grep -q 'fn a_direct_branch_that_leaves_the_text_is_refused' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'outside this cell' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'fn emit_fixtures_to' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && test -x '$repo_root/scripts/lfi-object-check' \
+        && test -x '$repo_root/scripts/lfi-aarch64-crosscheck'"
 
 if _lfi_object_report=$(bash "$repo_root/scripts/lfi-object-check" 2>&1); then
     check "LFI: lfi-object-check admits its cells and refuses its controls (L4)" true
@@ -4267,6 +4271,25 @@ else
     else
         echo "$_lfi_object_report" | sed 's/^/    /'
         check "LFI: lfi-object-check admits its cells and refuses its controls (L4)" false
+    fi
+fi
+
+# L4: the scan's word mask and branch decode get a second opinion from an
+# independent decoder. `lfi-verify --emit-fixtures` writes the selftest's cells
+# and their text sections; `scripts/lfi-aarch64-crosscheck` disassembles those
+# with GNU objdump and requires its own forbidden/clean/leaves verdict to equal
+# the scan's on every fixture that reaches property 4 or 5, then blinds itself
+# and requires the comparison to catch it. Missing objdump or a missing verifier
+# is a `[gap]`.
+if _lfi_cross_report=$(bash "$repo_root/scripts/lfi-aarch64-crosscheck" 2>&1); then
+    check "LFI: an independent AArch64 disassembly agrees with the scan (L4)" true
+else
+    _lfi_cross_rc=$?
+    if [ "$_lfi_cross_rc" -eq 2 ]; then
+        gap "LFI: lfi-aarch64-crosscheck needs a built lfi-verify and an AArch64 objdump (${_lfi_cross_report##*$'\n'})"
+    else
+        echo "$_lfi_cross_report" | sed 's/^/    /'
+        check "LFI: an independent AArch64 disassembly agrees with the scan (L4)" false
     fi
 fi
 

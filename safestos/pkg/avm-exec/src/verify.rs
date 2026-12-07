@@ -2,7 +2,7 @@
 //!
 //! The WASM-validation equivalent for cells this tree did not compile itself:
 //! `CellView::parse` proves the container is well-formed, and this module then
-//! decides the four properties a loader needs **before** it maps the text —
+//! decides the five properties a loader needs **before** it maps the text —
 //! each one refusing with [`LFI_VERIFY`], never degrading to a warning:
 //!
 //! 1. **Entries are call targets.** Every symdef is a function entry, so every
@@ -17,12 +17,29 @@
 //! 3. **Bodies are disjoint.** A symdef's range overlaps no other symdef's, so
 //!    two names cannot describe the same bytes (which would let one symbol
 //!    rewrite another's entry word after landing-pad checks).
-//! 4. **No supervisor call in the text.** `svc`/`hvc`/`smc` on aarch64 and
-//!    `syscall`/`sysenter`/`int 0x80` on x86_64 are refused: a cell cannot ask
-//!    the kernel for anything, because the sandbox is the syscall surface it
-//!    does not have. This is a *scan*, not a disassembler — it is the one claim
-//!    here that is bounded by the instruction forms it names, and the module
-//!    documentation says so.
+//! 4. **No supervisor call or system register in the text.** `svc`/`hvc`/`smc`
+//!    on aarch64 and `syscall`/`sysenter`/`int 0x80` on x86_64 are refused: a
+//!    cell cannot ask the kernel for anything, because the sandbox is the
+//!    syscall surface it does not have. The aarch64 `mrs`/`msr` **register**
+//!    forms are refused too: they read or write privileged and counter state,
+//!    and `cntvct_el0`/`pmccntr_el0` are the clock a timing side channel
+//!    needs — the tier's rule is that a module has no clock. (The `0xD50`
+//!    prefix the scan lets through is the barrier, cache-maintenance and
+//!    landing-pad set; `msr`-immediate `daifset`/`daifclr` is `0xD50` as well
+//!    and writes no data.) The scan covers the **whole text section**, not
+//!    only each symdef's recorded range, so a branch into text between bodies
+//!    (this is a scan, not a disassembler, and an immediate is not decoded)
+//!    finds no unscanned byte; the loader runs it over the cell and every
+//!    provider before `link_cells`, which is what makes a linked helper's text
+//!    reachable only through bytes this scan has seen.
+//! 5. **A direct branch stays inside the cell.** Every `b`, `bl`, `b.cond`,
+//!    `cbz`/`cbnz` and `tbz`/`tbnz` immediate is decoded and its target must
+//!    land in this cell's text section. A link to another cell is the
+//!    `Arm64Call` relocation's job — its word holds a zero immediate before
+//!    linking — so a branch that already leaves the cell here is a jump into a
+//!    mapping this verifier never scanned. Register-indirect `br`/`blr` name no
+//!    target in the instruction and are covered by the landing pads, not by
+//!    this decode.
 //!
 //! The verdict is a [`Report`] on success; the caller prints it and maps. This
 //! is deliberately not a proof: `scripts/lfi-object-check` runs
@@ -141,9 +158,13 @@ pub fn verify_cell(bytes: &[u8], options: &VerifyOptions) -> Result<Report, Stri
     }
 
     // 4. The sandbox has no syscall, so the text may not name one. The scan is
-    // word-aligned over each body, which is sound for aarch64 (every
-    // instruction is four bytes); x86_64 is scanned bytewise for its three
-    // entry forms.
+    // word-aligned over the whole text section, which is sound for aarch64
+    // (every instruction is four bytes); x86_64 is scanned bytewise for its
+    // three entry forms. Covering the whole section, not each symdef's
+    // recorded range, is what makes a linked helper's text reachable only
+    // through scanned bytes: a body can branch to an offset no symdef names
+    // (this is a scan, not a disassembler), and the loader runs this same
+    // scan over every provider before `link_cells`.
     forbid_supervisor_calls(&view, arch)?;
 
     Ok(Report {
@@ -156,55 +177,119 @@ pub fn verify_cell(bytes: &[u8], options: &VerifyOptions) -> Result<Report, Stri
 }
 
 fn forbid_supervisor_calls(view: &CellView<'_>, arch: &str) -> Result<(), String> {
-    for symdef in &view.symdefs {
-        let start = symdef.offset as usize;
-        let body = &view.text[start..start + symdef.len as usize];
-        match arch {
-            "aarch64" => {
-                let (words, _) = body.as_chunks::<4>();
-                for (index, word) in words.iter().enumerate() {
-                    let word = u32::from_le_bytes(*word);
-                    let supervisor_call = match word & 0xFFE0_001F {
-                        0xD400_0001 => Some("svc"),
-                        0xD400_0002 => Some("hvc"),
-                        0xD400_0003 => Some("smc"),
-                        _ => None,
-                    };
-                    if let Some(name) = supervisor_call {
+    // Name the symdef an offset falls in, so a refusal reads the same whether
+    // the call sits in a recorded body or in the text between two of them.
+    let owner = |at: usize| -> String {
+        view.symdefs
+            .iter()
+            .find(|s| at >= s.offset as usize && at < s.offset as usize + s.len as usize)
+            .map(|s| format!("symdef '{}'", s.name))
+            .unwrap_or_else(|| "text outside every function body".to_string())
+    };
+    match arch {
+        "aarch64" => {
+            let (words, _) = view.text.as_chunks::<4>();
+            for (index, word) in words.iter().enumerate() {
+                let offset = index * 4;
+                let word = u32::from_le_bytes(*word);
+                let supervisor_call = match word & 0xFFE0_001F {
+                    0xD400_0001 => Some("svc"),
+                    0xD400_0002 => Some("hvc"),
+                    0xD400_0003 => Some("smc"),
+                    _ => None,
+                };
+                if let Some(name) = supervisor_call {
+                    return Err(refuse(format!(
+                        "{} contains `{name}` at offset {offset}: a cell has no kernel entry point",
+                        owner(offset)
+                    )));
+                }
+                // A cell has no system register either. `mrs`/`msr` (the
+                // register forms, whose fixed 12-bit prefix separates them
+                // from the `0xD50` barriers and cache maintenance the
+                // executor itself uses) read or write privileged and
+                // counter state: `cntvct_el0` and `pmccntr_el0` are the
+                // clock a timing side channel needs, and the tier's rule
+                // is that a module has no clock at all. A solution that
+                // admitted a counter read here would make that rule
+                // self-certified by the cell.
+                let system_register = match word & 0xFFF0_0000 {
+                    0xD530_0000 => Some("mrs"),
+                    0xD510_0000 => Some("msr"),
+                    _ => None,
+                };
+                if let Some(name) = system_register {
+                    return Err(refuse(format!(
+                        "{} contains `{name}` at offset {offset}: a cell has no system register (a clock is a side channel)",
+                        owner(offset)
+                    )));
+                }
+                // A direct branch is the one place an immediate names an
+                // address, so it is also the one place a `.avm` cell could
+                // jump into a mapping nobody scanned. Cross-cell calls are
+                // the linker's `Arm64Call` relocation (zero immediate before
+                // linking), so a target already outside this text is refused.
+                if let Some((target, name)) = branch_target(word, offset) {
+                    let inside = target >= 0 && (target as usize) + 4 <= view.text.len();
+                    if !inside {
                         return Err(refuse(format!(
-                            "symdef '{}' contains `{name}` at offset {}: a cell has no kernel entry point",
-                            symdef.name,
-                            start + index * 4
+                            "{} contains `{name}` at offset {offset} branching to {target}, outside this cell's text ({} byte(s)): a direct branch may not leave the cell",
+                            owner(offset),
+                            view.text.len()
                         )));
                     }
                 }
             }
-            "x86_64" => {
-                for index in 0..body.len().saturating_sub(1) {
-                    let two = &body[index..index + 2];
-                    let name = match two {
-                        [0x0F, 0x05] => Some("syscall"),
-                        [0x0F, 0x34] => Some("sysenter"),
-                        [0xCD, 0x80] => Some("int 0x80"),
-                        _ => None,
-                    };
-                    if let Some(name) = name {
-                        return Err(refuse(format!(
-                            "symdef '{}' contains `{name}` at offset {}: a cell has no kernel entry point",
-                            symdef.name,
-                            start + index
-                        )));
-                    }
+        }
+        "x86_64" => {
+            for index in 0..view.text.len().saturating_sub(1) {
+                let two = &view.text[index..index + 2];
+                let name = match two {
+                    [0x0F, 0x05] => Some("syscall"),
+                    [0x0F, 0x34] => Some("sysenter"),
+                    [0xCD, 0x80] => Some("int 0x80"),
+                    _ => None,
+                };
+                if let Some(name) = name {
+                    return Err(refuse(format!(
+                        "{} contains `{name}` at offset {index}: a cell has no kernel entry point",
+                        owner(index)
+                    )));
                 }
             }
-            other => {
-                return Err(refuse(format!(
-                    "no supervisor-call scan for arch '{other}' (the parse admits only x86_64 and aarch64)"
-                )))
-            }
+        }
+        other => {
+            return Err(refuse(format!(
+            "no supervisor-call scan for arch '{other}' (the parse admits only x86_64 and aarch64)"
+        )))
         }
     }
     Ok(())
+}
+
+/// The target of a direct branch, as an instruction offset from the start of
+/// the text, or `None` when `word` is not a branch. The encodings are the
+/// A64 ones: `b`/`bl` (imm26 words), `b.cond`, `cbz`/`cbnz` and `tbz`/`tbnz`
+/// (imm19/imm14 words, sign-extended). `br`/`blr` name a register, so they
+/// carry no target and are not decoded here.
+fn branch_target(word: u32, at: usize) -> Option<(i64, &'static str)> {
+    let signed = |value: u32, bits: u32| -> i64 {
+        let shift = 64 - bits;
+        ((value as i64) << shift) >> shift
+    };
+    let (delta, name) = match word & 0xFC00_0000 {
+        0x1400_0000 => (signed(word & 0x03FF_FFFF, 26) * 4, "b"),
+        0x9400_0000 => (signed(word & 0x03FF_FFFF, 26) * 4, "bl"),
+        _ => match word & 0x7E00_0000 {
+            0x3400_0000 => (signed((word >> 5) & 0x7FFFF, 19) * 4, "cbz/cbnz"),
+            0x3600_0000 => (signed((word >> 5) & 0x3FFF, 14) * 4, "tbz/tbnz"),
+            _ => match word & 0xFF00_0000 {
+                0x5400_0000 => (signed((word >> 5) & 0x7FFFF, 19) * 4, "b.cond"),
+                _ => return None,
+            },
+        },
+    };
+    Some((at as i64 + delta, name))
 }
 
 /// The text length a cell whose body is `per_body` bytes would have after the
@@ -305,15 +390,59 @@ mod tests {
         }
     }
 
-    /// A cell whose one relocation points into the page padding: `build_cell`
-    /// will not lay that out (it refuses an offset past the laid-out text), so
-    /// the fixture is written here, signed the same way the builder signs.
-    fn cell_with_reloc_at(offset: u64, symbol: &str) -> Vec<u8> {
+    #[test]
+    fn a_system_register_access_in_the_text_is_refused() {
+        // Encodings measured with `aarch64-linux-gnu-as`/`objdump`; the register
+        // forms share the `0xD53`/`0xD51` 12-bit prefix, which is why the scan
+        // is a mask and not a table of individual registers.
+        for (word, name) in [
+            (0xD53B_E040u32, "mrs"), // mrs x0, cntvct_el0
+            (0xD53B_9D00, "mrs"),    // mrs x0, pmccntr_el0
+            (0xD51B_E040, "msr"),    // msr cntvct_el0, x0
+        ] {
+            let doc = avce(
+                "aarch64",
+                vec![AvceFn {
+                    name: "main".to_string(),
+                    body: padded_body(&[BTI_C, word]),
+                    relocs: Vec::new(),
+                }],
+                vec![],
+            );
+            let refused = verify_cell(&cell(&doc), &VerifyOptions::default())
+                .expect_err("a system-register access has no place in a cell");
+            assert!(refused.starts_with(LFI_VERIFY), "{refused}");
+            assert!(refused.contains(name), "{refused}");
+        }
+    }
+
+    #[test]
+    fn barriers_and_cache_maintenance_are_not_mistaken_for_system_registers() {
+        // The executor itself emits `dsb`/`isb`/`dc cvau`/`ic ivau` on aarch64,
+        // all at the `0xD50` prefix the system-register mask permits, so a cell
+        // carrying one is not refused by the widened scan.
+        for word in [0xD5033F9Fu32, 0xD5033FDF, 0xD50B7B20, 0xD50B7520] {
+            let doc = avce(
+                "aarch64",
+                vec![AvceFn {
+                    name: "main".to_string(),
+                    body: padded_body(&[BTI_C, word, 0xD65F03C0]),
+                    relocs: Vec::new(),
+                }],
+                vec![],
+            );
+            verify_cell(&cell(&doc), &VerifyOptions::default())
+                .expect("a barrier or cache op is not a system-register access");
+        }
+    }
+
+    /// A cell laid out by hand: `build_cell` will not place a reloc past the
+    /// laid-out text or a supervisor call outside a body, so fixtures for both
+    /// cases are written here, signed the same way the builder signs. `text`
+    /// is a full 4 KiB section and `main` covers its first 16 bytes.
+    fn raw_cell(text: &[u8], relocs: &[(u64, &str)]) -> Vec<u8> {
         use ml_dsa::{KeyInit, MlDsa65, SignatureEncoding, Signer, SigningKey};
-        let text_len = 4096usize;
-        let mut text = vec![0u8; text_len];
-        text[..4].copy_from_slice(&BTI_C.to_le_bytes());
-        text[4..8].copy_from_slice(&0xD65F03C0u32.to_le_bytes());
+        assert_eq!(text.len(), 4096, "the fixture's text section is one page");
         let caps = br#"{"capabilities":[]}"#;
         let mut b: Vec<u8> = Vec::new();
         b.extend_from_slice(b"AVMC");
@@ -322,8 +451,8 @@ mod tests {
         b.extend_from_slice(&[1u8; 32]);
         b.extend_from_slice(&(caps.len() as u32).to_le_bytes());
         b.extend_from_slice(caps);
-        b.extend_from_slice(&(text_len as u32).to_le_bytes());
-        b.extend_from_slice(&text);
+        b.extend_from_slice(&(text.len() as u32).to_le_bytes());
+        b.extend_from_slice(text);
         // One symdef covering 0..16 of the text.
         b.extend_from_slice(&1u32.to_le_bytes());
         b.extend_from_slice(&4u32.to_le_bytes());
@@ -331,16 +460,81 @@ mod tests {
         b.extend_from_slice(&0u64.to_le_bytes());
         b.extend_from_slice(&16u32.to_le_bytes());
         b.extend_from_slice(&0u32.to_le_bytes()); // no imports
-        b.extend_from_slice(&1u32.to_le_bytes()); // one reloc
-        b.extend_from_slice(&offset.to_le_bytes());
-        b.extend_from_slice(&0i64.to_le_bytes());
-        for s in ["abs64", symbol] {
-            b.extend_from_slice(&(s.len() as u32).to_le_bytes());
-            b.extend_from_slice(s.as_bytes());
+        b.extend_from_slice(&(relocs.len() as u32).to_le_bytes());
+        for (offset, symbol) in relocs {
+            b.extend_from_slice(&offset.to_le_bytes());
+            b.extend_from_slice(&0i64.to_le_bytes());
+            for s in ["abs64", symbol] {
+                b.extend_from_slice(&(s.len() as u32).to_le_bytes());
+                b.extend_from_slice(s.as_bytes());
+            }
         }
         let key = SigningKey::<MlDsa65>::new_from_slice(&SEED).expect("32-byte seed");
         b.extend_from_slice(key.sign(&b).to_bytes().as_slice());
         b
+    }
+
+    /// The text section with a valid padded entry (`bti c; ret`) in 0..8 and
+    /// zeros everywhere else.
+    fn entry_text() -> Vec<u8> {
+        let mut text = vec![0u8; 4096];
+        text[..4].copy_from_slice(&BTI_C.to_le_bytes());
+        text[4..8].copy_from_slice(&0xD65F03C0u32.to_le_bytes());
+        text
+    }
+
+    fn cell_with_reloc_at(offset: u64, symbol: &str) -> Vec<u8> {
+        raw_cell(&entry_text(), &[(offset, symbol)])
+    }
+
+    #[test]
+    fn a_direct_branch_that_leaves_the_text_is_refused() {
+        // `b`/`bl` imm26 and `b.cond` imm19, encoded here rather than
+        // assembled: the same opcode with a small immediate is admitted, and a
+        // target outside the 4 KiB section is refused.
+        for (word, name, outside) in [
+            (0x1400_0010u32, "`b`", false),      // b +64: inside, in the padding
+            (0x15FF_FFFF, "`b`", true),          // b +0x7fffffc: past it
+            (0x17FF_FFFE, "`b`", true),          // b -8 from offset 4: before it
+            (0x9400_0010, "`bl`", false),        // bl +64: inside
+            (0x97FF_FFFE, "`bl`", true),         // bl -8 from offset 4: before it
+            (0x5400_0210u32, "`b.cond`", false), // b.eq +64: inside
+            (0x547F_FFE0, "`b.cond`", true),     // b.eq +0xffffc: past it
+        ] {
+            let mut text = entry_text();
+            text[4..8].copy_from_slice(&word.to_le_bytes());
+            let verdict = verify_cell(&raw_cell(&text, &[]), &VerifyOptions::default());
+            match (outside, verdict) {
+                (false, Ok(_)) => {}
+                (true, Err(error)) => {
+                    assert!(error.starts_with(LFI_VERIFY), "{error}");
+                    assert!(error.contains(name), "{error}");
+                    assert!(error.contains("outside this cell's text"), "{error}");
+                }
+                (outside, verdict) => {
+                    panic!("{word:#010x}: outside={outside}, verdict={verdict:?}")
+                }
+            }
+        }
+    }
+
+    /// L4 helper reachability: a body can branch past its recorded range into
+    /// the text between bodies (a branch whose target is still in this cell is
+    /// admitted), so a supervisor call parked in that text must be refused too
+    /// — the whole section is scanned, not just the symdefs.
+    #[test]
+    fn a_supervisor_call_outside_every_body_is_still_refused() {
+        for (word, name) in [(0xD400_0001u32, "svc"), (0xD53B_E040, "mrs")] {
+            let mut text = entry_text();
+            text[256..260].copy_from_slice(&word.to_le_bytes());
+            let refused = verify_cell(&raw_cell(&text, &[]), &VerifyOptions::default())
+                .expect_err("padding is reachable text too");
+            assert!(refused.contains(name), "{refused}");
+            assert!(
+                refused.contains("text outside every function body"),
+                "the refusal names where the word was: {refused}"
+            );
+        }
     }
 
     #[test]

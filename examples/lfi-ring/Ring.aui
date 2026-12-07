@@ -79,4 +79,46 @@ module Ring is
     one.
     """
     function detachRing(ring: Ring): Int64;
+
+    """
+    L10 stage B: push one `UI_TAG_DESCRIBE` frame describing the subtree
+
+        element(<kind>, [[<token>, <value>]], [element(<childKind>, [], [])])
+
+    into the ring as its producer. This is the module's half of the frame the
+    host decodes in `safestos/cranelift/src/ui.rs`: the `ipc::Message` header,
+    the `UI_TAG_DESCRIBE` field tag and the pointer-free TLV body
+    (`[Text(kind), settings, [child …]]`), written at the slot `+ 4` payload
+    offset with the slot's 4-byte length header and the control page's `head`
+    advanced after it — the layout `RingLayout`/`ring_push` install. Nothing
+    written is an address, and no allocation happens here.
+
+    Returns `0` on success, or a negative code without advancing `head`:
+    `-1` the layout cannot describe a ring or the page is null, `-2` the ring is
+    full, `-3` the control page's tail is past its head, `-4` the frame does not
+    fit the slot. A refused push leaves `head` where it was, so a partially
+    written slot is never one the host will read.
+    """
+    generic [R: Region]
+    function pushDescribe(
+        ring: &![Ring, R],
+        kind: Span[Nat8, Static],
+        token: Span[Nat8, Static],
+        setting: Int64,
+        childKind: Span[Nat8, Static]
+    ): Int64;
+
+    """
+    L10 stage B: push one `UI_TAG_PATCH` frame, `[Int(node), [[token, value]]]`,
+    for a node id the host issued when it mounted a tree. Same transport and the
+    same return codes as `pushDescribe`; the host refuses an id it did not
+    issue (`LFI-7141`), which is the half a module cannot check about itself.
+    """
+    generic [R: Region]
+    function pushPatch(
+        ring: &![Ring, R],
+        node: Int64,
+        token: Span[Nat8, Static],
+        setting: Int64
+    ): Int64;
 end module.
