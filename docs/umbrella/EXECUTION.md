@@ -2053,11 +2053,33 @@ mode, the compiler binary's bytes, every source file's bytes in the **derived
 leaf-first order** (which carries both the sources and their import graph), and
 — when a build is authorized — the provider crate tree, the explicit build
 request (package, target dir, profile, features, locked/offline), the recorded
-build-affecting environment and the `cargo`/`rustc` version report. A project
+build-affecting environment, the `cargo`/`rustc` version report, every path
+dependency the crate and workspace manifests reach, the workspace `Cargo.lock`,
+and each build script's declared rerun inputs. A project
 document defaults the cache to `<project dir>/.umbrella-cache`;
 `--cache-dir <dir>` overrides it, and a run with no project document keeps the
 cache off. The artifact event still carries
 `"cache": "hit"|"miss"|"invalid"|"disabled"` and the key.
+
+**Path dependencies and build-script inputs (2026-12-07).** The provider tree
+alone is not the build. After hashing the crate directory, the key walks every
+`Cargo.toml` it contains (and every manifest of a discovered dependency) and
+follows `path = "..."` entries from `[dependencies]`, `[dev-dependencies]`,
+`[build-dependencies]` and each `[target.<cfg>]` copy, recursively and
+cycle-safe, hashing each dependency's tree outside the crate directory. A
+`{ workspace = true }` entry resolves through the nearest ancestor
+`[workspace.dependencies]`, and that workspace's `Cargo.lock` is hashed when it
+sits above a member directory. Build scripts are read, not run: the literal
+`cargo:rerun-if-changed=` files and directories are hashed (relative to the
+package, an absent one recorded as absent, so creating it is a new key) and
+`cargo:rerun-if-env-changed=` names are hashed by current value (presence
+included). Paths that resolve inside the crate tree are skipped because the
+tree hash already covers them, and `hash_root` never follows a symlink. What is
+still not covered: registry crates (their bytes are not in the tree; cargo's
+checksums pin them by version) and a build-script input the script composes at
+run time (`format!`/environment interpolation is skipped) — the artifact's own
+digest and a project's `library_sha256` remain the authority for that residue,
+which the cache event states rather than hiding.
 
 **The hit is bytes, not an admission.** The cache sits before
 `trust::verify_before_build`/`verify_before_load`/`verify_artifact`,
@@ -2083,11 +2105,18 @@ removed (`invalidate` / `invalidate_provider`) before the fresh artifact is
 stored — the failing test exposed that a refusal which left the bytes behind
 repeated forever and recompiled on every run.
 
-**Measured.** `cargo test --offline --lib cache::` → **6 passed** (the original
-round trip / digest refusals / missing-entry cases, plus provider copy round
-trip and corrupt-copy refusal, a key that moves on an edited provider crate or
-build request and differs from a run with no provider, and an adapter digest
-that moves with the generation plus store/load by digest).
+**Measured.** `cargo test --offline --lib cache::tests` → **9 passed** (the
+original round trip / digest refusals / missing-entry cases, plus provider copy
+round trip and corrupt-copy refusal, a key that moves on an edited provider
+crate or build request and differs from a run with no provider, an adapter
+digest that moves with the generation plus store/load by digest, and the two
+new cases: `the_key_covers_a_path_dependency_outside_the_crate_dir` edits
+`../dep/src/lib.rs` and requires a new key while a file beside the dependency
+leaves it unchanged, and `the_key_covers_a_build_scripts_rerun_inputs` edits a
+`cargo:rerun-if-changed=../shared/asset.txt` target and requires a new key while
+a sibling the script does not name leaves it unchanged, and removing the
+watched file is a new key again). With either discovery removed the matching
+test fails, so both are measured rather than decorative.
 `cargo test --offline --test cache` → **9 passed**: the compiler is a script
 that embeds a run counter and writes a fixed adapter document, so the warm test
 asserts the counter stays at 1 and the artifact is byte-identical; an edited
@@ -2138,10 +2167,12 @@ unit tests, not by a measured cold/warm provider build through the binary (only
 the front-end warm path is measured end to end), so the adapter-crate reuse
 assumes one adapter build per process — a second build in the same process
 mints a new generation and therefore a new key; the provider key hashes what
-umbrella can see (crate tree, request, environment, toolchain) and deliberately
-not the cargo registry, path dependencies outside the crate directory or
-build-script inputs, so a project that pins `library_sha256` is the backstop
-that refuses stale provider bytes; the key includes each module's path and the
+umbrella can see (crate tree, request, environment, toolchain, the path
+dependencies and workspace lockfile the manifests reach, and each build
+script's declared rerun inputs) but deliberately not the cargo registry, whose
+bytes are not in the tree, and not a build-script input the script composes at
+run time, so a project that pins `library_sha256` is the backstop that refuses
+stale provider bytes; the key includes each module's path and the
 whole compiler digest, which over-invalidates on a moved tree; JIT compilation
 is still not cached; the half-written-entry window of a shared cache directory is
 tested (a reader sees a miss, never a corrupt entry, so it cannot invalidate a

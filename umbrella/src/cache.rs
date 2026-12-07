@@ -187,11 +187,14 @@ fn sha256_hex(bytes: &[u8]) -> String {
 /// as the compiler takes them, so each part is read.
 ///
 /// The provider half is a *content* digest of what umbrella can see: the crate
-/// directory's files, the explicit request and the build-affecting variables.
-/// It deliberately does not digest the cargo registry, path dependencies
-/// outside the crate directory or build-script inputs; a project that pins
-/// `library_sha256` still refuses stale bytes before the provider is mapped,
-/// and the cache says so in its event rather than claiming more than it can.
+/// directory's files, the explicit request, the build-affecting variables,
+/// every path dependency the manifests reach (workspace inheritance included),
+/// the workspace lockfile, and the files a build script names with
+/// `cargo:rerun-if-changed` (and the variables it names with
+/// `cargo:rerun-if-env-changed`). The registry is still outside: its bytes are
+/// not in the tree and cargo's checksums pin them. A project that pins
+/// `library_sha256` still refuses stale bytes before the provider is mapped, and
+/// the cache says so in its event rather than claiming more than it can.
 pub fn key(inputs: &KeyInputs<'_>) -> Result<String, String> {
     let KeyInputs {
         austral,
@@ -269,9 +272,17 @@ pub fn key(inputs: &KeyInputs<'_>) -> Result<String, String> {
     Ok(sha256_hex(h.finalize().as_slice()))
 }
 
-/// Hash the provider build's inputs: request, environment, toolchain and the
-/// crate tree. Sorted by relative path so directory iteration order cannot
-/// move the key.
+/// Hash the provider build's inputs: request, environment, toolchain, the
+/// crate tree, every path dependency the manifests reach (including
+/// `workspace = true` inheritance), the workspace `Cargo.lock`, and the files a
+/// build script declares with `cargo:rerun-if-changed`. Sorted worklists make
+/// the key independent of directory iteration order.
+///
+/// Registry crates are still not digested: their bytes are not in the tree and
+/// cargo's checksums pin them by version. A build-script input the script
+/// computes at run time (a `format!`/environment expression) cannot be found
+/// without running it, so that residue remains; the artifact's own digest and a
+/// project's `library_sha256` remain the authority for it.
 fn hash_provider(h: &mut Sha256, provider: &ProviderInputs) -> Result<(), String> {
     let request = &provider.request;
     hash_field(h, "crate-root", request.crate_dir.to_string_lossy().as_bytes());
@@ -304,37 +315,363 @@ fn hash_provider(h: &mut Sha256, provider: &ProviderInputs) -> Result<(), String
     let skip: Vec<PathBuf> = provider
         .skip
         .iter()
-        .map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.clone()))
+        .map(|p| canonical_or_absolute(p))
         .collect();
+
+    // The workspace manifest (when `crate_dir` is a member) supplies the paths
+    // a `{ workspace = true }` dependency inherits, and its `Cargo.lock` may sit
+    // above the crate directory.
+    let workspace = workspace_manifest(&request.crate_dir);
+    let workspace_deps = workspace
+        .as_ref()
+        .map(|(manifest, value)| {
+            let base = manifest.parent().unwrap_or_else(|| Path::new("."));
+            workspace_path_dependencies(value, base)
+        })
+        .unwrap_or_default();
+
+    let mut visited: std::collections::BTreeSet<PathBuf> = std::collections::BTreeSet::new();
+    let mut manifests: std::collections::BTreeSet<PathBuf> = std::collections::BTreeSet::new();
+    let mut env_names: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut roots: std::collections::BTreeSet<PathBuf> = std::collections::BTreeSet::new();
+    roots.insert(request.crate_dir.clone());
+
+    if let Some((manifest, _)) = &workspace {
+        let lock = manifest.with_file_name("Cargo.lock");
+        if lock.is_file() && !inside_tree(&lock, &request.crate_dir) {
+            roots.insert(lock);
+        }
+    }
+
+    let mut processed: std::collections::BTreeSet<PathBuf> = std::collections::BTreeSet::new();
+    loop {
+        let batch: Vec<PathBuf> = roots.iter().cloned().collect();
+        roots.clear();
+        for root in batch {
+            hash_root(h, "crate", &root, &skip, &mut manifests, &mut visited)?;
+        }
+        let pending: Vec<PathBuf> = manifests.difference(&processed).cloned().collect();
+        for manifest in pending {
+            processed.insert(manifest.clone());
+            let Some(value) = read_manifest(&manifest) else {
+                // The bytes are already in the key; a manifest cargo cannot
+                // parse is the build's error to report, not the key's.
+                continue;
+            };
+            let dir = manifest
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| PathBuf::from("."));
+            for path in dependency_paths(&value, &workspace_deps) {
+                let path = if path.is_absolute() {
+                    path
+                } else {
+                    dir.join(path)
+                };
+                if !inside_tree(&path, &request.crate_dir) {
+                    roots.insert(path);
+                }
+            }
+            // A workspace root's inherited dependencies are declared in its own
+            // `[workspace.dependencies]`, which no package table names.
+            for path in workspace_path_dependencies(&value, &dir).values() {
+                if !inside_tree(path, &request.crate_dir) {
+                    roots.insert(path.clone());
+                }
+            }
+            if let Some(script) = build_script(&value, &dir) {
+                if let Ok(text) = std::fs::read_to_string(&script) {
+                    let (changed, env) = rerun_directives(&text);
+                    for relative in changed {
+                        let path = if Path::new(&relative).is_absolute() {
+                            PathBuf::from(&relative)
+                        } else {
+                            dir.join(&relative)
+                        };
+                        if !inside_tree(&path, &request.crate_dir) {
+                            roots.insert(path);
+                        }
+                    }
+                    env_names.extend(env);
+                }
+            }
+        }
+        if roots.is_empty() {
+            break;
+        }
+    }
+
+    // A value the build script asked cargo to watch, so changing it is a
+    // different build even though neither bytes nor argv moved.
+    for name in env_names {
+        hash_field(h, "build-env-name", name.as_bytes());
+        match std::env::var_os(&name) {
+            Some(value) => {
+                hash_field(h, "build-env-set", &[1]);
+                hash_field(h, "build-env-value", value.to_string_lossy().as_bytes());
+            }
+            None => hash_field(h, "build-env-set", &[0]),
+        }
+    }
+    Ok(())
+}
+
+/// One file, directory or absent path that shapes a build, hashed under
+/// `label`. Missing entries are recorded as absent (so creating one is a new
+/// key), and symlinks are hashed as links, never followed.
+fn hash_root(
+    h: &mut Sha256,
+    label: &str,
+    root: &Path,
+    skip: &[PathBuf],
+    manifests: &mut std::collections::BTreeSet<PathBuf>,
+    visited: &mut std::collections::BTreeSet<PathBuf>,
+) -> Result<(), String> {
+    let canonical = canonical_or_absolute(root);
+    if !visited.insert(canonical.clone()) || skip.iter().any(|s| canonical.starts_with(s)) {
+        return Ok(());
+    }
+    let meta = match std::fs::symlink_metadata(root) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            hash_field(
+                h,
+                &format!("{label}-absent"),
+                canonical.to_string_lossy().as_bytes(),
+            );
+            return Ok(());
+        }
+        Err(error) => {
+            return Err(format!(
+                "front-end cache: stat build input {}: {error}",
+                root.display()
+            ))
+        }
+    };
+    hash_field(
+        h,
+        &format!("{label}-root"),
+        canonical.to_string_lossy().as_bytes(),
+    );
+    if meta.file_type().is_symlink() {
+        let target = std::fs::read_link(root)
+            .map_err(|e| format!("front-end cache: read build link {}: {e}", root.display()))?;
+        hash_field(
+            h,
+            &format!("{label}-link"),
+            target.to_string_lossy().as_bytes(),
+        );
+        return Ok(());
+    }
+    if meta.is_file() {
+        let bytes = std::fs::read(root)
+            .map_err(|e| format!("front-end cache: read build input {}: {e}", root.display()))?;
+        hash_field(h, &format!("{label}-bytes"), &bytes);
+        if root.file_name() == Some(std::ffi::OsStr::new("Cargo.toml")) {
+            manifests.insert(root.to_path_buf());
+        }
+        return Ok(());
+    }
+    if !meta.is_dir() {
+        return Ok(());
+    }
     let mut files = Vec::new();
-    collect_crate_files(&request.crate_dir, &mut files)?;
+    collect_crate_files(root, &mut files)?;
     files.sort();
     for path in files {
-        let canonical = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
-        if skip.iter().any(|s| canonical.starts_with(s)) {
+        let file_canonical = canonical_or_absolute(&path);
+        if skip.iter().any(|s| file_canonical.starts_with(s)) {
             continue;
         }
         let relative = path
-            .strip_prefix(&request.crate_dir)
+            .strip_prefix(root)
             .unwrap_or(&path)
             .to_string_lossy()
             .into_owned();
-        hash_field(h, "crate-path", relative.as_bytes());
+        hash_field(h, &format!("{label}-path"), relative.as_bytes());
         let meta = std::fs::symlink_metadata(&path)
-            .map_err(|e| format!("front-end cache: stat crate file {}: {e}", path.display()))?;
+            .map_err(|e| format!("front-end cache: stat build input {}: {e}", path.display()))?;
         if meta.file_type().is_symlink() {
             // Do not follow: a symlinked directory can cycle, and the link's
             // target is part of what the build sees.
             let target = std::fs::read_link(&path)
-                .map_err(|e| format!("front-end cache: read crate link {}: {e}", path.display()))?;
-            hash_field(h, "crate-link", target.to_string_lossy().as_bytes());
+                .map_err(|e| format!("front-end cache: read build link {}: {e}", path.display()))?;
+            hash_field(
+                h,
+                &format!("{label}-link"),
+                target.to_string_lossy().as_bytes(),
+            );
         } else {
-            let bytes = std::fs::read(&path)
-                .map_err(|e| format!("front-end cache: read crate file {}: {e}", path.display()))?;
-            hash_field(h, "crate-bytes", &bytes);
+            let bytes = std::fs::read(&path).map_err(|e| {
+                format!("front-end cache: read build input {}: {e}", path.display())
+            })?;
+            hash_field(h, &format!("{label}-bytes"), &bytes);
+        }
+        if path.file_name() == Some(std::ffi::OsStr::new("Cargo.toml")) {
+            manifests.insert(path);
         }
     }
     Ok(())
+}
+
+fn canonical_or_absolute(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| {
+        if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            std::env::current_dir()
+                .map(|dir| dir.join(path))
+                .unwrap_or_else(|_| path.to_path_buf())
+        }
+    })
+}
+
+fn inside_tree(path: &Path, root: &Path) -> bool {
+    canonical_or_absolute(path).starts_with(canonical_or_absolute(root))
+}
+
+fn read_manifest(path: &Path) -> Option<toml::Value> {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|text| toml::from_str(&text).ok())
+}
+
+/// The nearest ancestor manifest with a `[workspace]` table, which is the one
+/// cargo resolves members and `workspace = true` dependencies against.
+fn workspace_manifest(crate_dir: &Path) -> Option<(PathBuf, toml::Value)> {
+    let mut dir = Some(crate_dir);
+    while let Some(current) = dir {
+        let manifest = current.join("Cargo.toml");
+        if let Some(value) = read_manifest(&manifest) {
+            if value.get("workspace").is_some() {
+                return Some((manifest, value));
+            }
+        }
+        dir = current.parent();
+    }
+    None
+}
+
+/// `[workspace.dependencies]` entries that resolve to a directory, by name.
+/// The paths are made absolute against the workspace manifest's directory so a
+/// member can inherit one without knowing where its workspace root sits.
+fn workspace_path_dependencies(
+    value: &toml::Value,
+    base: &Path,
+) -> std::collections::BTreeMap<String, PathBuf> {
+    let Some(table) = value
+        .get("workspace")
+        .and_then(|workspace| workspace.get("dependencies"))
+        .and_then(|deps| deps.as_table())
+    else {
+        return std::collections::BTreeMap::new();
+    };
+    table
+        .iter()
+        .filter_map(|(name, spec)| {
+            spec.get("path").and_then(|path| path.as_str()).map(|path| {
+                let path = Path::new(path);
+                let path = if path.is_absolute() {
+                    path.to_path_buf()
+                } else {
+                    base.join(path)
+                };
+                (name.clone(), path)
+            })
+        })
+        .collect()
+}
+
+/// Every dependency table a manifest can carry: the plain three, each
+/// `[target.<cfg>]` copy, and (for a workspace root) the inherited list. Entries
+/// with an explicit `path` and entries that inherit one are yielded; a registry
+/// dependency carries nothing this cache can see.
+fn dependency_paths(
+    value: &toml::Value,
+    workspace_deps: &std::collections::BTreeMap<String, PathBuf>,
+) -> Vec<PathBuf> {
+    let mut tables: Vec<&toml::Table> = Vec::new();
+    fn collect<'a>(value: &'a toml::Value, out: &mut Vec<&'a toml::Table>) {
+        for key in ["dependencies", "dev-dependencies", "build-dependencies"] {
+            if let Some(table) = value.get(key).and_then(|deps| deps.as_table()) {
+                out.push(table);
+            }
+        }
+        if let Some(targets) = value.get("target").and_then(|target| target.as_table()) {
+            for target in targets.values() {
+                collect(target, out);
+            }
+        }
+    }
+    collect(value, &mut tables);
+    let mut paths = Vec::new();
+    for table in tables {
+        for (name, spec) in table {
+            if let Some(path) = spec.get("path").and_then(|path| path.as_str()) {
+                paths.push(PathBuf::from(path));
+            } else if spec
+                .get("workspace")
+                .and_then(|flag| flag.as_bool())
+                .unwrap_or(false)
+            {
+                if let Some(path) = workspace_deps.get(name) {
+                    paths.push(path.clone());
+                }
+            }
+        }
+    }
+    paths.sort();
+    paths.dedup();
+    paths
+}
+
+/// The package's build script: an explicit `[package] build` path, or `build.rs`
+/// when the table does not override it. `build = false` means none.
+fn build_script(value: &toml::Value, dir: &Path) -> Option<PathBuf> {
+    match value
+        .get("package")
+        .and_then(|package| package.get("build"))
+    {
+        Some(toml::Value::String(path)) => Some(dir.join(path)),
+        Some(_) => None,
+        None => {
+            let script = dir.join("build.rs");
+            script.is_file().then_some(script)
+        }
+    }
+}
+
+/// The literal `cargo:rerun-if-changed=` / `cargo:rerun-if-env-changed=` values
+/// a build script prints. This reads the script's source instead of running it;
+/// a value composed at run time (`{...}` interpolation, escapes) is skipped,
+/// which is the documented residue rather than a silently wrong input.
+fn rerun_directives(script: &str) -> (Vec<String>, Vec<String>) {
+    let mut changed = Vec::new();
+    let mut env = Vec::new();
+    for (marker, out) in [
+        ("rerun-if-changed=", &mut changed),
+        ("rerun-if-env-changed=", &mut env),
+    ] {
+        let mut from = 0;
+        while let Some(found) = script[from..].find(marker) {
+            let start = from + found + marker.len();
+            let mut end = start;
+            for (offset, ch) in script[start..].char_indices() {
+                if ch == '"' || ch == '\n' || ch == '\\' {
+                    break;
+                }
+                end = start + offset + ch.len_utf8();
+            }
+            let value = script[start..end].trim();
+            if !value.is_empty() && !value.contains('{') && !value.contains('}') {
+                out.push(value.to_string());
+            }
+            from = end.max(from + found + marker.len());
+        }
+        out.sort();
+        out.dedup();
+    }
+    (changed, env)
 }
 
 /// Every regular file and symlink under `root`, without descending into build
@@ -1046,6 +1383,112 @@ mod tests {
             with_provider,
             key_for(&compiler, &module, Some(&featured_provider)),
             "the build request is part of the key"
+        );
+    }
+
+    /// U18: a path dependency outside the crate directory is part of the build,
+    /// so its bytes are part of the key — and a sibling that is not a
+    /// dependency is not.
+    #[test]
+    fn the_key_covers_a_path_dependency_outside_the_crate_dir() {
+        let dir = scratch("key-path-dep");
+        let compiler = dir.join("austral");
+        std::fs::write(&compiler, b"compiler").unwrap();
+        let module = dir.join("M.aum");
+        std::fs::write(&module, b"module M;\n").unwrap();
+
+        let crate_dir = dir.join("crate");
+        std::fs::create_dir_all(crate_dir.join("src")).unwrap();
+        std::fs::write(
+            crate_dir.join("Cargo.toml"),
+            "[package]\nname = \"p\"\nversion = \"0.1.0\"\n\n\
+             [dependencies]\ndep = { path = \"../dep\" }\n",
+        )
+        .unwrap();
+        std::fs::write(crate_dir.join("src/lib.rs"), b"pub fn a() {}\n").unwrap();
+        let dep = dir.join("dep");
+        std::fs::create_dir_all(dep.join("src")).unwrap();
+        std::fs::write(
+            dep.join("Cargo.toml"),
+            "[package]\nname = \"dep\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        std::fs::write(dep.join("src/lib.rs"), b"pub fn dep() -> i64 { 1 }\n").unwrap();
+
+        let provider = ProviderInputs {
+            request: BuildRequest::new(crate_dir.clone()),
+            env: Vec::new(),
+            skip: Vec::new(),
+        };
+        let first = key_for(&compiler, &module, Some(&provider));
+        std::fs::write(dep.join("src/lib.rs"), b"pub fn dep() -> i64 { 2 }\n").unwrap();
+        let edited = key_for(&compiler, &module, Some(&provider));
+        assert_ne!(
+            first, edited,
+            "a path dependency outside the crate directory is part of the build"
+        );
+
+        std::fs::write(dir.join("unrelated.txt"), b"not an input").unwrap();
+        assert_eq!(
+            edited,
+            key_for(&compiler, &module, Some(&provider)),
+            "a file beside the dependency is not part of the build"
+        );
+    }
+
+    /// U18: a build script's `cargo:rerun-if-changed` file is an input even
+    /// though it sits outside the crate directory. A sibling it does not name
+    /// is not, so the key follows the directive instead of the whole parent.
+    #[test]
+    fn the_key_covers_a_build_scripts_rerun_inputs() {
+        let dir = scratch("key-rerun");
+        let compiler = dir.join("austral");
+        std::fs::write(&compiler, b"compiler").unwrap();
+        let module = dir.join("M.aum");
+        std::fs::write(&module, b"module M;\n").unwrap();
+
+        let crate_dir = dir.join("crate");
+        std::fs::create_dir_all(crate_dir.join("src")).unwrap();
+        std::fs::write(
+            crate_dir.join("Cargo.toml"),
+            "[package]\nname = \"p\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        std::fs::write(crate_dir.join("src/lib.rs"), b"pub fn a() {}\n").unwrap();
+        std::fs::write(
+            crate_dir.join("build.rs"),
+            br#"fn main() { println!("cargo:rerun-if-changed=../shared/asset.txt"); }"#,
+        )
+        .unwrap();
+        let shared = dir.join("shared");
+        std::fs::create_dir_all(&shared).unwrap();
+        std::fs::write(shared.join("asset.txt"), b"one").unwrap();
+
+        let provider = ProviderInputs {
+            request: BuildRequest::new(crate_dir.clone()),
+            env: Vec::new(),
+            skip: Vec::new(),
+        };
+        let first = key_for(&compiler, &module, Some(&provider));
+        std::fs::write(shared.join("asset.txt"), b"two").unwrap();
+        let edited = key_for(&compiler, &module, Some(&provider));
+        assert_ne!(
+            first, edited,
+            "a rerun-if-changed input outside the crate is part of the build"
+        );
+
+        std::fs::write(shared.join("other.txt"), b"not named").unwrap();
+        assert_eq!(
+            edited,
+            key_for(&compiler, &module, Some(&provider)),
+            "a file the build script did not name is not part of the build"
+        );
+
+        std::fs::remove_file(shared.join("asset.txt")).unwrap();
+        assert_ne!(
+            edited,
+            key_for(&compiler, &module, Some(&provider)),
+            "a watched file disappearing is a different build"
         );
     }
 

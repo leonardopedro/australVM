@@ -53,6 +53,10 @@ serde = { version = "1", features = ["derive"] }
 # D09: a trusted build is pinned by digests, so the umbrella needs the same
 # hasher the bridge already links (in the lock at 0.10.9, so `--offline` works).
 sha2 = "0.10"
+# U18: the provider cache key parses the crate's manifests (path dependencies,
+# workspace inheritance, build-script `rerun-if-changed` inputs). Already in the
+# lock through the bridge's dependency on it, so `--offline` works.
+toml = "0.8"
 
 [dev-dependencies]
 # D17 live transport harness: mutual TLS between the requester process and the
