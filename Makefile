@@ -103,11 +103,23 @@ bridge: lib/BuiltInModules.ml | check-dune
 # and failing on a tree that was in fact current. Deploying here, from `bridge`
 # and from the controls' own prerequisites, makes "rebuilt" and "staged" the same
 # event instead of two the caller has to remember to order.
+#
+# Stage the two copies atomically (a temporary beside each destination, then a
+# rename). `cp -f` truncates the destination in place, and a compiler running
+# from another shell has the root copy dlopen-mapped: truncating it under a live
+# mapping is a SIGBUS on the next page fault past the new end of file. Measured
+# 2026-12-07 — a concurrent `make bridge` rewrote `./libaustral_cranelift_bridge.so`
+# at 21:23:57 while a gate run had it loaded, and the LFI L8 fuel-module compile
+# died with `Bus error (core dumped)`; truncating a mapped copy reproduces the
+# signal (exit 135) in isolation. A rename swaps the inode instead, so an
+# already-running process keeps reading the old, intact file.
 .PHONY: stage-bridge
 stage-bridge: | check-bridge-fresh
 	@mkdir -p $(BRIDGE_DIR)
-	@cp -f $(BRIDGE_SRC) ./libaustral_cranelift_bridge.so
-	@cp -f $(BRIDGE_SRC) $(BRIDGE_DIR)/
+	@cp -f $(BRIDGE_SRC) ./libaustral_cranelift_bridge.so.tmp
+	@mv -f ./libaustral_cranelift_bridge.so.tmp ./libaustral_cranelift_bridge.so
+	@cp -f $(BRIDGE_SRC) $(BRIDGE_DIR)/libaustral_cranelift_bridge.so.tmp
+	@mv -f $(BRIDGE_DIR)/libaustral_cranelift_bridge.so.tmp $(BRIDGE_DIR)/libaustral_cranelift_bridge.so
 # L7: a hosted module with `[limits] isolate = "process"` looks for its worker
 # beside the running binary first (`isolation::worker_path`), then in the
 # bridge's release directory. Staging `cps_worker` next to `./austral` is what
