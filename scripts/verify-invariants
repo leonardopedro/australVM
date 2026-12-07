@@ -5091,6 +5091,45 @@ fi
 check_py "pkg: the two-root job's work-root assertions refuse every drift" \
     python3 "$repo_root/scripts/pkg-chain-report-check" --selftest
 
+# --- Egison: the generated rules and the conformance oracle ------------------
+# PLAN_egison.md ships its rule modules as generator output, not hand-written
+# Austral: `scripts/egison-gen` reads `rules.egison` and emits one module per
+# rule. `--check` re-emits the whole set into a scratch directory and compares
+# the bytes, so a hand edit or a stale regeneration is a red gate rather than
+# drift nobody re-derives. It needs only python3, and it is silent on success.
+#
+# The conformance suite is E2's exit test: each rule is compiled through the
+# CPS/JIT path and its folded result sequence compared with an independent
+# Python enumeration. A single rule module is linked per process (the JIT's
+# symbol table is process-global), so the suite is seven compilations and takes
+# about a minute. It needs the built `austral` and the bridge the compiler
+# loads; a tree without them reports a gap, never a pass.
+if ! command -v python3 >/dev/null 2>&1; then
+    gap "Egison: rule modules not checked (tooling absent: python3 not on PATH)"
+else
+    check "Egison: the committed rule modules match scripts/egison-gen" \
+        python3 "$repo_root/scripts/egison-gen" --check
+fi
+
+if [ ! -x "$repo_root/austral" ] || [ ! -f "$_bridge_so" ]; then
+    gap "Egison: conformance not run (need ./austral and the bridge)"
+elif ! command -v python3 >/dev/null 2>&1; then
+    gap "Egison: conformance not run (tooling absent: python3 not on PATH)"
+else
+    _eg_log="$(mktemp)"
+    if LD_LIBRARY_PATH="$_bridge_dir:$repo_root" \
+            python3 "$repo_root/scripts/egison-conformance" \
+            >"$_eg_log" 2>&1; then
+        grep -c '^ok ' "$_eg_log" | sed 's/^/  /' >&2
+        tail -1 "$_eg_log" | sed 's/^/  /' >&2
+        check "Egison: the conformance oracle agrees with the JIT" true
+    else
+        grep -E '^(FAIL|all Egison|[0-9]+ conformance)' "$_eg_log" | sed 's/^/    /' >&2
+        check "Egison: the conformance oracle agrees with the JIT" false
+    fi
+    rm -f "$_eg_log"
+fi
+
 echo
 echo "verify-invariants: $PASSED passed, $GAPS explained gap(s), $FAILED failed"
 if [ "$FAILED" -gt 0 ]; then

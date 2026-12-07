@@ -1223,10 +1223,10 @@ the artifact, so `mm0-c` checks them too.
 
   **Which checks have no measured failure.** Every check in the gate was counted
   against the evidence, and the counter is `scripts/check-census` — the numbers
-  below are its output on this tree, not a hand count. Of 368 `check` statements,
-  220 distinct texts remain once a trailing count parenthetical (`($n name(s))`,
+  below are its output on this tree, not a hand count. Of 371 `check` statements,
+  222 distinct texts remain once a trailing count parenthetical (`($n name(s))`,
   `($_w3_rows row(s), …)`, `(9 structural / 0 grounded)`) is dropped: it reports a
-  number, not a different claim. 25 of those 220 have a measured perturbed-tree
+  number, not a different claim. 25 of those 222 have a measured perturbed-tree
   run (`probes.tsv`, one whole-gate run each), and `scripts/check-census` reports
   68 distinct texts with neither: `scripts/check-census -v` names them and they
   are the CI, GPU, distributed-trace and LFI checks added by later plans, which
@@ -1406,6 +1406,8 @@ the artifact, so `mm0-c` checks them too.
   | `U25: the four downstream lockfiles resolve against their manifests` | control | runs the suites' `--locked --offline` resolve over umbrella, fuzz, `safestos/adapter-rt` and `safestos/pkg` and refuses a lock its manifest no longer satisfies |
   | `U25: the lockfile check refuses drift and treats an undecidable host as a gap` | control | bumps a scratch path dependency's version, bumps a standalone workspace member's version, and adds a crate the offline index lacks, requiring verdicts 1, 1 and 3 |
   | `memsafe: $ledger_stem in sync with its fixture and the checker` | derived | recomputes each ledger from its fixture and compares it with the checker's |
+  | `Egison: the committed rule modules match scripts/egison-gen` | derived | re-emits every rule module into a scratch directory and compares the bytes with the committed ones |
+  | `Egison: the conformance oracle agrees with the JIT` | derived | compiles each rule through the CPS/JIT path and compares its folded sequences with an independent Python oracle |
 
   The **state column is checked too**, and for the same reason: "`[gap]`" is a
   status, not an explanation. It tells a reader the gate is red without saying
