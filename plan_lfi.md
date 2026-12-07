@@ -387,11 +387,33 @@ Done (core + front end):
   refuses; in-arena load reads the cell; out-of-arena load returns the base
   cell; out-of-arena store lands at the base. `CpsAuditTest` pins the
   front-end rewrite shapes (sandbox on/off).
+- **A span index is lowered, not named (2026-12-07).** `s[k]` used to emit
+  `__span_index`, a symbol no backend defines, so a module that indexed a span
+  could not be JIT-compiled at all. `Compiler_cps.span_element_addr` loads the
+  span's `data` word (`__slot_get`, or `__sandbox_load(span + 0)` when the
+  checked lowering is on, so that read is clamped like any other) and adds
+  `k * sizeof(T)` through the same `pointer_element_addr` a pointer index uses,
+  literal-index fold included; the enclosing `Deref`/store is the element
+  traffic. The borrow form goes through the same function, because the
+  typechecker reports the borrow's element for an `MArrayIndex` on a span.
+  `CpsAuditTest`'s `span index lowering shapes` pins both sandbox states, and
+  test-programs suite `016-spans/009-cps-index-span` compiles such a module
+  with `--use-cps-jit`, where a regressed name is a hard compile error.
 
 Remaining:
-- `__array_index`/`__span_index` are still unlowered in the bridge and have
-  no sandbox form; `__ptr_slot_get` yields a raw address and relies on the
-  enclosing dereference being rewritten.
+- An index whose base the typechecker does not classify as a pointer, address
+  or span still falls back to an `__array_index` call no backend defines; that
+  arm is unreachable for well-typed input (those three are the only indexable
+  heads), so it stays a loud unresolved symbol rather than a guessed lowering.
+- `__ptr_slot_get` yields a raw address and relies on the enclosing
+  dereference being rewritten.
+- Span *construction* is still C-only: `Memory.span`/`spanWrite` embed
+  `au_make_span`, which the bridge does not lower, so a span value cannot be
+  built inside JIT-compiled code — which is why the suite above runs its C
+  output. `Memory.store`'s `AU_STORE($1, $2)` embed also still lowers to a raw
+  `0x30` store instead of `__sandbox_store`, so a module that calls it cannot
+  be hosted under the checked default (`LFI-3002`); both gaps were found while
+  measuring the index lowering, and neither is introduced by it.
 - Address form is still a 64-bit absolute value; the 32-bit `uxtw` offset and
   `x21` base are L5. `select_spectre_guard` lowers to `csel` + a speculation
   barrier on AArch64, but whether that is `csdb` in this backend is checked in

@@ -1022,6 +1022,19 @@ let pointer_element_addr (base: cps_expr) (index: cps_expr) (element: mono_ty): 
   | IntLit k -> Add (base, IntLit (Int64.mul k (Int64.of_int (size_of_mono_ty element))))
   | _ -> Add (base, Mul (index, stride))
 
+(* The address of element [index] of a span. At the JIT level a span is
+   `{data@0, size@8}` (`spanToPointer` reads `$1.data` through slot 0), so
+   `s[k]` is `s.data + k * sizeof(T)` — the same arithmetic an index on a
+   pointer is, with the data word loaded first. Reading that word is memory
+   traffic like any other, so it goes through the sandbox clamp when the
+   checked lowering is on; the enclosing `Deref`/store is the element access.
+   The C back end's `au_array_index` call is what this replaces: the JIT has
+   no such symbol, so a span index used to emit a name no backend defines. *)
+let span_element_addr ~sandbox (span: cps_expr) (index: cps_expr)
+    (element: mono_ty): cps_expr =
+  let data = slot_load_expr ~sandbox span (IntLit 0L) in
+  pointer_element_addr data index element
+
 (* Comparisons have the same problem as arithmetic, in a quieter form: `Cmp*`
    are `icmp` on the word, so on an f64 they order its IEEE *bit pattern*.
    That is right for positive values and reversed between two negatives
@@ -1317,8 +1330,19 @@ let rec convert_expr (expr: Mt.mexpr): CpsGen.cps_expr =
                  (`MAssign`'s pointer-like arm). The old arm named an
                  `__array_index` symbol no backend defines. *)
               pointer_element_addr (convert_expr arr) (convert_expr idx) element
+          | MonoSpan (element, _) | MonoSpanMut (element, _) ->
+              (* Indexing a span through a borrow is still a span index (the
+                 typechecker reports the borrow's element), and it has the
+                 same lowering as the bare-span form below. *)
+              span_element_addr ~sandbox:(sandbox_lowering ()) (convert_expr arr)
+                (convert_expr idx) element
           | _ -> App ("__array_index", [ convert_expr arr; convert_expr idx ])))
-  | Mt.MSpanIndex (span, idx, _) -> App ("__span_index", [convert_expr span; convert_expr idx])
+  | Mt.MSpanIndex (span, idx, ty) ->
+      (* The element type is the index expression's own type, a borrow of the
+         element (the same field the C back end reads), so the stride comes
+         from the type the span was indexed at. *)
+      span_element_addr ~sandbox:(sandbox_lowering ()) (convert_expr span)
+        (convert_expr idx) (deref_ty ty)
 
 (* A literal written straight into an argument position is converted against
    the callee's declared parameter type, not the literal's default width. *)
