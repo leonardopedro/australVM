@@ -1,0 +1,94 @@
+import Egison.Core (
+    Target,
+    FoldMode,
+    SearchStrategy,
+    DepthFirst,
+    BreadthFirst,
+    ChecksumOf,
+    allocate,
+    put
+);
+import Egison.Rules.SetEvenPairs (
+    Cursor,
+    start,
+    startWith,
+    advance,
+    finish,
+    foldRows,
+    foldRowsWith
+);
+
+module body Example.EgisonSetEvenRunner is
+    function Encode(length: Index, code: Int64): Target is
+        var target: Target := allocate(length);
+        var rest: Int64 := code;
+        var i: Index := 0;
+        while i < length do
+            let quotient: Int64 := rest / 3;
+            let digit: Int64 := rest - (quotient * 3);
+            put(target, i, digit);
+            rest := quotient;
+            i := i + 1;
+        end while;
+        return target;
+    end;
+
+    function Aggregate(mode: FoldMode): Int64 is
+        var aggregate: Int64 := 0;
+        var length: Index := 0;
+        while length < 6 do
+            var limit: Int64 := 1;
+            var power: Index := 0;
+            while power < length do
+                limit := limit * 3;
+                power := power + 1;
+            end while;
+            var code: Int64 := 0;
+            while code < limit do
+                let target: Target := Encode(length, code);
+                let row: Int64 := foldRows(target, length, mode);
+                aggregate := aggregate * 131;
+                aggregate := aggregate - ((aggregate / 1000000007) * 1000000007);
+                aggregate := aggregate + row;
+                aggregate := aggregate - ((aggregate / 1000000007) * 1000000007);
+                code := code + 1;
+            end while;
+            length := length + 1;
+        end while;
+        return aggregate;
+    end;
+
+    function se_exhaustive(): Int64 is
+        return Aggregate(ChecksumOf());
+    end;
+
+    --
+    -- A set has one round of alternatives, so `BreadthFirst` and `DepthFirst`
+    -- enumerate the same rows; this pins that equality for the predicated
+    -- template.
+    --
+    function se_bfs_exhaustive(): Int64 is
+        var total: Int64 := 0;
+        var length: Index := 0;
+        while length < 6 do
+            var limit: Int64 := 1;
+            var power: Index := 0;
+            while power < length do
+                limit := limit * 3;
+                power := power + 1;
+            end while;
+            var code: Int64 := 0;
+            while code < limit do
+                let target: Target := Encode(length, code);
+                let row: Int64 := foldRowsWith(target, length, BreadthFirst(), ChecksumOf());
+                total := total * 131;
+                total := total - ((total / 1000000007) * 1000000007);
+                total := total + row;
+                total := total - ((total / 1000000007) * 1000000007);
+                code := code + 1;
+            end while;
+            length := length + 1;
+        end while;
+        return total;
+    end;
+end module body.

@@ -37,6 +37,38 @@ module body Egison.Core is
         end case;
     end;
 
+    """
+    Apply a predicate mode to a candidate value. The two divisibility cases
+    use integer division so no float ever enters the JIT path, and primality
+    is trial division bounded by `d * d <= candidate`; the v1 limit is that a
+    candidate near the `Int64` overflow point is not a sound input.
+    """
+    function admitPredicate(mode: PredicateMode, candidate: Int64): Bool is
+        case mode of
+            when EvenPredicate do
+                let half: Int64 := candidate / 2;
+                return (half * 2) = candidate;
+            when OddPredicate do
+                let half: Int64 := candidate / 2;
+                return (half * 2) /= candidate;
+            when PrimePredicate do
+                if candidate < 2 then
+                    return false;
+                end if;
+                var divisor: Int64 := 2;
+                var prime: Bool := true;
+                while prime and ((divisor * divisor) <= candidate) do
+                    let quotient: Int64 := candidate / divisor;
+                    if (quotient * divisor) = candidate then
+                        prime := false;
+                    else
+                        divisor := divisor + 1;
+                    end if;
+                end while;
+                return prime;
+        end case;
+    end;
+
     function isBreadthFirst(strategy: SearchStrategy): Bool is
         case strategy of
             when DepthFirst do

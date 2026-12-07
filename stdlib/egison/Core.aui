@@ -70,6 +70,22 @@ module Egison.Core is
     function admit(filter: FilterMode, candidate: Int64): Bool;
 
     """
+    The predicate of a `$x @ (? name)` pattern. Predicates are a typed
+    union, not a function value, because the CPS lowering resolves a called
+    `Fn` parameter by name rather than through the argument.
+    """
+    union PredicateMode: Free is
+        case EvenPredicate;
+        case OddPredicate;
+        case PrimePredicate;
+    end;
+
+    """
+    Apply a predicate mode to a candidate value.
+    """
+    function admitPredicate(mode: PredicateMode, candidate: Int64): Bool;
+
+    """
     The reducer a `foldRows` applies to each row. A typed mode is used instead of
     a function pointer because the CPS lowering resolves a called `Fn`
     parameter by name rather than through the argument, so an indirect call

@@ -1,0 +1,3 @@
+module Example.EgisonTwinPrimeRunner is
+    function tp_prefix(): Int64;
+end module.

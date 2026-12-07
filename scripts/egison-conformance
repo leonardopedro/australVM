@@ -24,15 +24,23 @@ covers the whole library; see `stdlib/egison/README.md`.
 A single rule module is linked per process: generated rules export the same
 names (`start`/`advance`/`finish`/`foldRows`), and the JIT's symbol table is
 process-global, so a consumer imports one rule at a time.
+
+PLAN_egison.md's E3 also asks for demanded input and allocation on the
+twin-prime rule. `tp_scale_demand`/`tp_scale_alloc` measure them at the
+fair-search workload (the first 50 adjacent `(p, p+2)` results), and this
+script compares the demand with the count the plan states, so the plan's
+figure is a pin rather than prose.
 """
 
 import os
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+PLAN = os.path.join(ROOT, "PLAN_egison.md")
 MODULUS = 1000000007
 
 
@@ -157,6 +165,66 @@ def expected_stream_reach():
     return max(j for _, j in stream_pairs_bfs(9))
 
 
+def dedup(seq):
+    """The set of values, in first-occurrence order."""
+    values = []
+    for value in seq:
+        if value not in values:
+            values.append(value)
+    return values
+
+
+def expected_set_pairs():
+    """A set ignores multiplicity and a selection keeps the original set."""
+    rows = []
+    for seq in sequences():
+        values = dedup(seq)
+        rows.append(fold_checksum([(a, b) for a in values for b in values]))
+    return aggregate(rows)
+
+
+def expected_set_even_pairs():
+    """The same set enumeration, with `(? even)` on both binders."""
+    rows = []
+    for seq in sequences():
+        values = [value for value in dedup(seq) if value % 2 == 0]
+        rows.append(fold_checksum([(a, b) for a in values for b in values]))
+    return aggregate(rows)
+
+
+def expected_set_duplicate():
+    """`[1, 1, 2]` is the set `{1, 2}`: all four ordered pairs, `(1, 1)` included."""
+    values = dedup([1, 1, 2])
+    return fold_checksum([(a, b) for a in values for b in values])
+
+
+def is_prime(value):
+    if value < 2:
+        return False
+    divisor = 2
+    while divisor * divisor <= value:
+        if value % divisor == 0:
+            return False
+        divisor += 1
+    return True
+
+
+def twin_prefix(rows):
+    """The first `rows` twin primes over the odd series 3, 5, 7, ... and the reach.
+
+    Cells `k` and `k + 1` are `(p, p + 2)`, so the matched cell index plus one
+    is the highest index read, which is what `streamReach` reports.
+    """
+    pairs = []
+    index = 0
+    while len(pairs) < rows:
+        left = 3 + 2 * index
+        if is_prime(left) and is_prime(left + 2):
+            pairs.append((left, left + 2))
+        index += 1
+    return pairs, index
+
+
 def expected_multiset_pairs_bfs():
     """One second-choice per starting point per round (offset-major)."""
     rows = []
@@ -261,6 +329,44 @@ CASES = [
         "UnorderedRunner",
         [("up_exhaustive", expected_unordered()), ("up_bfs_exhaustive", expected_unordered())],
     ),
+    (
+        "SetPairs",
+        "SetRunner",
+        [
+            ("set_exhaustive", expected_set_pairs()),
+            ("set_bfs_exhaustive", expected_set_pairs()),
+            ("set_duplicate", expected_set_duplicate()),
+            (
+                "set_producer",
+                fold_checksum([(a, b) for a in (0, 1, 2) for b in (0, 1, 2)]),
+            ),
+        ],
+    ),
+    (
+        "SetEvenPairs",
+        "SetEvenRunner",
+        [
+            ("se_exhaustive", expected_set_even_pairs()),
+            ("se_bfs_exhaustive", expected_set_even_pairs()),
+        ],
+    ),
+    (
+        "TwinPrime",
+        "TwinPrimeRunner",
+        [
+            ("tp_prefix", fold_checksum(twin_prefix(9)[0])),
+            ("tp_prefix_bfs", fold_checksum(twin_prefix(9)[0])),
+            ("tp_reach", twin_prefix(9)[1]),
+            ("tp_stride_limit", 1),
+            # PLAN_egison.md's fair-search workload is the first 50 adjacent
+            # (p, p+2) results. `tp_scale_demand` is E3's demanded-input count
+            # for that prefix; `tp_scale_alloc` is the target cells the search
+            # materialises, which the formula series makes 0.
+            ("tp_scale", fold_checksum(twin_prefix(50)[0])),
+            ("tp_scale_demand", twin_prefix(50)[1]),
+            ("tp_scale_alloc", 0),
+        ],
+    ),
 ]
 
 
@@ -317,6 +423,24 @@ def compile_and_call(rule, runner, functions):
     return ordered, ""
 
 
+def plan_demand_pin():
+    """PLAN_egison.md's pinned twin-prime demand count, or None.
+
+    E3's exit test asks for the demanded input on the twin-prime rule, and the
+    fair-search workload is the first 50 adjacent `(p, p+2)` results. The
+    number lives in the plan and is measured here, so a plan that states a
+    stale count fails instead of standing as prose nobody re-derives.
+    """
+    with open(PLAN, encoding="utf-8") as handle:
+        text = handle.read()
+    found = re.findall(r"demands (\d+) odd-series cells", text)
+    if not found:
+        return None
+    if len(set(found)) != 1:
+        return -1
+    return int(found[0])
+
+
 def main():
     failures = 0
     for rule, runner, functions in CASES:
@@ -334,6 +458,22 @@ def main():
                 failures += 1
             else:
                 print("ok   %s.%s = %d" % (runner, name, got))
+    demand = twin_prefix(50)[1]
+    pinned = plan_demand_pin()
+    if pinned is None:
+        print("FAIL plan: PLAN_egison.md does not pin the twin-prime demand count")
+        failures += 1
+    elif pinned == -1:
+        print("FAIL plan: PLAN_egison.md states more than one demand count")
+        failures += 1
+    elif pinned != demand:
+        print(
+            "FAIL plan: PLAN_egison.md says the first 50 twin primes demand %d "
+            "odd-series cells, measured %d" % (pinned, demand)
+        )
+        failures += 1
+    else:
+        print("ok   plan.E3_demand = %d (pinned in PLAN_egison.md)" % pinned)
     if failures:
         print("\n%d conformance failure(s)" % failures)
         return 1

@@ -26,7 +26,7 @@ The reference pins are recorded rather than executed here:
 ## Layout
 
 ```
-Core.aui/.aum              Target, Pair, Verdict, FilterMode, FoldMode, SearchStrategy
+Core.aui/.aum              Target, Pair, Verdict, FilterMode, FoldMode, PredicateMode, SearchStrategy
 Producer.aui/.aum          resumable input source over a Target
 rules/rules.egison         the declarative rule set
 rules/<Rule>.aui/.aum      generated; do not edit
@@ -41,9 +41,16 @@ python3 scripts/egison-gen --check  # fail if they would change
 ```
 
 A rule names one of the v1 templates (`adjacent_pair`, `list_pairs`,
-`multiset_pairs`, `unordered_pair`). A pattern outside that vocabulary is a
-build-time refusal. The generated module's header records the source rule,
-target kind, pattern and strategy so a compiled artifact says what it is.
+`multiset_pairs`, `unordered_pair`, `set_pairs`, `stream_adjacent`). A pattern
+outside that vocabulary is a build-time refusal. The generated module's header
+records the source rule, target kind, pattern and strategy so a compiled
+artifact says what it is.
+
+A binder may carry `@ (? even)`, `@ (? odd)` or `@ (? prime)` — a predicate
+pattern — and `@ #(p + K)` — a value pattern. The predicate is a typed
+`PredicateMode` union in `Egison.Core`, not a function value, because a called
+`Fn` parameter is not resolvable on the JIT. v1 supports predicates on set and
+stream binders.
 
 ## API (per generated rule module)
 
@@ -56,9 +63,15 @@ union SearchStrategy: Free is
     case BreadthFirst;
 end;
 
+union PredicateMode: Free is
+    case EvenPredicate;
+    case OddPredicate;
+    case PrimePredicate;
+end;
+
 type Cursor: Linear;
 
-function start(target: Target, count: Index): Cursor;          -- list/multiset rules
+function start(target: Target, count: Index): Cursor;          -- list/multiset/set rules
 function start(first: Int64, second: Int64,
                filter: FilterMode): Cursor;                    -- unordered_pair
 function startWith(...same arguments..., strategy: SearchStrategy): Cursor;
@@ -77,24 +90,27 @@ function foldRowsWith(...same arguments..., strategy: SearchStrategy, mode: Fold
 function startProducer(producer: Producer, strategy: SearchStrategy): Cursor;
 function foldRowsProducer(producer: Producer, strategy: SearchStrategy, mode: FoldMode): Int64;
 
--- list_pairs only: unbounded input
+-- list_pairs and twin_prime: unbounded input
 union StreamCursor: Linear is ...;   -- opaque
 function startStream(seriesFirst: Int64, seriesStep: Int64,
                      strategy: SearchStrategy): StreamCursor;
 function advanceStream(cursor: &![StreamCursor, R]): Verdict;
 function finishStream(cursor: StreamCursor): Unit;
 function streamReach(cursor: &![StreamCursor, R]): Int64;
+function streamAllocated(cursor: &![StreamCursor, R]): Int64;
 ```
 
 ### Search strategies
 
 `BreadthFirst` advances one alternative per pending parent per round: list
 pairs enumerate by span (all `(i, i+1)` before any `(i, i+2)`), and multiset
-pairs by circular offset (one `j` per `i` before the next round). Adjacency
-and unordered pairs have one round of alternatives in this v1 vocabulary, so
-their BFS order is identical to DFS and conformance pins that equality. DFS
-is untouched: every existing runner value is byte-for-byte the same, and the
-new BFS values are checked separately.
+pairs by circular offset (one `j` per `i` before the next round). Adjacency,
+unordered pairs and sets have one round of alternatives in this v1
+vocabulary, so their BFS order is identical to DFS and conformance pins that
+equality. A stream rule has a single pending choice per row, so both
+strategies enumerate the same rows there too. DFS is untouched: every
+existing runner value is byte-for-byte the same, and the new BFS values are
+checked separately.
 
 On an **unbounded** source the round order is not fair — span 1 is infinite,
 so `(0, 2)` would never appear — so `advanceStream` uses the fair diagonal
@@ -121,12 +137,23 @@ resolvable on the JIT, so the hand-off is the bounded integration.
 `first, first+step, first+2*step, …` without materialising it: cell `k` is
 computed from `k`, so the source allocates nothing, has no length, and
 `advanceStream` never reports `Done`. The caller bounds demand by how many
-rows it advances, and `streamReach` reports the highest series index read so
-far, which is the input a prefix demanded. This is the unbounded half of E3
+rows it advances; `streamReach` reports the highest series index read so far,
+which is the input a prefix demanded, and `streamAllocated` reports the target
+cells the search materialised, which stays 0 because cell `k` is recomputed
+rather than stored. At the plan's fair-search prefix (the first 50 `(p, p+2)`
+results) the twin-prime rule demands 743 odd-series cells and materialises 0. This is the unbounded half of E3
 that needs no callable: the generator is data (`first`, `step`), not a
-function value. A caller-supplied generator function, and therefore a
-twin-prime-style rule over an arbitrary infinite stream, is still out of
-reach on the JIT.
+function value. A caller-supplied generator function is still out of reach on
+the JIT.
+
+The twin-prime rule is a `stream` rule with the pattern
+`_ ++ $p @ (? prime) : $q @ #(p + 2) @ (? prime) : _`. Over the odd series
+`3, 5, 7, …` (stride 2) adjacent cells are `(p, p + 2)`, so the pattern
+reduces to two primality predicates on `Egison.Core`'s trial division. The
+stride must equal the value offset; any other stride reports `Limit(1)`
+instead of scanning forever for a pair that cannot exist. `advance` never
+reports `Done`, so the caller bounds demand by row count exactly as for
+`startStream`.
 
 - `start` consumes the target (for the list/multiset rules) and `finish`
   consumes the cursor; the cursor releases the buffer in `finish`. Calling
@@ -146,14 +173,22 @@ reach on the JIT.
 
 Supported: list `cons`/`join`-shaped splits (`_ ++ p : rest`), adjacent
 equality-by-offset (`#(p + 2)`), multiset `cons` over occurrences, ordered
-pairs `(x, y)` and the two-orientation unordered pair with a consumer-defined
-child matcher (`FilterMode`).
+pairs `(x, y)`, the two-orientation unordered pair with a consumer-defined
+child matcher (`FilterMode`), the set matcher and the predicate patterns
+`(? even)`, `(? odd)`, `(? prime)` on set and stream binders.
 
-Not in v1: set matchers, predicates, conjunction/disjunction/negation,
-nonlinear patterns beyond the generated ones, user-written matcher values at
-runtime, and non-`Int64` elements. Those are the plan's later vocabulary.
-Unbounded input exists only as the arithmetic series (`startStream`), because
-a general infinite stream would need a generator function value.
+A set is unordered and multiplicity-insensitive: a repeated value is one
+element, rows are ordered by each selected value's first occurrence, and a
+selection keeps the original set — the plan's set-cons rule — so
+`$x : $y : _` enumerates every ordered pair over the set, including `(x, x)`.
+That is what separates it from the multiset matcher, whose `cons` removes one
+occurrence and whose pairs are `i != j`.
+
+Not in v1: conjunction/disjunction/negation, nonlinear patterns beyond the
+generated ones, user-written matcher values at runtime, and non-`Int64`
+elements. Those are the plan's later vocabulary. Unbounded input exists as the
+arithmetic series (`startStream`), because a general infinite stream would
+need a generator function value.
 
 ## Backend status (measured 2026-12-07)
 
@@ -187,13 +222,19 @@ the example runners do exactly that.
 
 `scripts/egison-conformance` computes the expected ordered results in Python
 for every target of length 0–5 over `{0,1,2}` and compares them with the
-checksums returned by four separate JIT processes. It also covers BFS order
-for all four rules, resumed matching, first-result, no-match, overlapping
-rows, duplicate values, producer hand-off, resuming a producer across two
+checksums returned by seven separate JIT processes. It also covers BFS order
+for all seven rules, resumed matching, first-result, no-match, overlapping
+rows, duplicate values (including `[1, 1, 2]` as the set `{1, 2}`), predicate
+patterns on the set matcher, producer hand-off, resuming a producer across two
 `take` calls, a nine-row BFS prefix taken by early cancellation while
-siblings are still queued (`lp_bfs_prefix`), and three unbounded cases over
+siblings are still queued (`lp_bfs_prefix`), three unbounded cases over
 `0, 1, 2, …`: the fair nine-row `BreadthFirst` prefix, the lexicographic
-`DepthFirst` prefix, and the demanded-input count (`lp_stream_*`).
+`DepthFirst` prefix, and the demanded-input count (`lp_stream_*`), and seven
+twin-prime cases over the odd series: the nine-row prefix under both
+strategies, its reach of 50, the `Limit(1)` a stride-1 series reports, and the
+plan's first-50 prefix with its demand and allocation counts (`tp_*`). The
+suite also compares that demand count with the number `PLAN_egison.md` states,
+so a stale plan figure fails the run.
 
 ```sh
 scripts/egison-conformance

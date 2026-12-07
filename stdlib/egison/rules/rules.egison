@@ -5,6 +5,11 @@
 # v1 template vocabulary, and emits one inspectable module per rule. A
 # pattern outside that vocabulary is a build-time refusal, not a runtime
 # surprise.
+#
+# A binder may be decorated with a predicate, `$x @ (? even)`, and with a
+# value pattern, `$q @ #(p + 2)`. Predicates are a typed union in
+# `Egison.Core` (`even`, `odd`, `prime`) because a called `Fn` value is not
+# resolvable on the JIT. v1 supports predicates on set and stream binders.
 
 rule adjacent_pair
   target: list
@@ -29,3 +34,28 @@ rule unordered_pair
   pattern: ($a, $b) | ($b, $a)
   strategy: dfs
   module: UnorderedPair
+
+# A set ignores multiplicity (a repeated value is not a new element) and a
+# selection keeps the original target, so both binders may pick the same
+# element: `$x : $y : _` enumerates every ordered pair over the set.
+rule set_pairs
+  target: set
+  pattern: $x : $y : _
+  strategy: dfs
+  module: SetPairs
+
+rule set_even_pairs
+  target: set
+  pattern: $x @ (? even) : $y @ (? even) : _
+  strategy: dfs
+  module: SetEvenPairs
+
+# The twin-prime rule over the odd series 3, 5, 7, ...: adjacent cells are
+# `(p, p + 2)`, and both must be prime. The stride must equal the value
+# pattern's offset, so a non-stride-2 series reports `Limit(1)` instead of
+# scanning forever.
+rule twin_prime
+  target: stream
+  pattern: _ ++ $p @ (? prime) : $q @ #(p + 2) @ (? prime) : _
+  strategy: dfs
+  module: TwinPrime
