@@ -5136,6 +5136,23 @@ else
     rm -f "$_eg_log"
 fi
 
+# The gate cannot run `scripts/egison-gen-drift-control` — it runs the gate
+# again — so what is pinned is the wiring that makes the control evidence
+# rather than decoration, the same shape as the L11a/L11b pins above: the
+# script exists and is executable, it moves its copy through the hook the gate
+# really reads, and the anchor it drifts is one the rule tree really declares.
+# The last one is what a passing control cannot notice by itself: rename the
+# offset in `rules.egison` and the control exits early on its own "expected
+# exactly one" check, which nothing on the default path would run.
+check "Egison: the generator pin has a negative control" \
+    test -x "$repo_root/scripts/egison-gen-drift-control"
+
+check "Egison: the generator control moves the copy through the gate's own hook" \
+    bash -c "grep -q 'AUSTRALVM_EGISON_GEN=' '$repo_root/scripts/egison-gen-drift-control' && grep -q '_egison_gen=' '$repo_root/scripts/verify-invariants'"
+
+check "Egison: the generator control drifts the offset rules.egison declares" \
+    bash -c "grep -qF '#(p + 6)' '$repo_root/stdlib/egison/rules/rules.egison' && grep -qF '#(p + 6)' '$repo_root/scripts/egison-gen-drift-control'"
+
 echo
 echo "verify-invariants: $PASSED passed, $GAPS explained gap(s), $FAILED failed"
 if [ "$FAILED" -gt 0 ]; then
