@@ -1,0 +1,154 @@
+#!/usr/bin/env python3
+"""check-umbrella-unsafe — pin U30 item 3's "documented residual unsafe".
+
+`docs/umbrella/TROUBLESHOOTING.md` carries the residual-`unsafe` inventory an
+operator reasons about. A file that grows an `unsafe` block but is not named
+there makes that inventory a stale claim, so this check walks `umbrella/src`
+for real (comment-stripped) `unsafe` uses and requires the runbook's
+"Residual unsafe seams" section to name every such file.
+
+The check is one-directional on purpose: the section may also name seams whose
+unsafe text lives in generated wrapper source (`interface.rs` renders it), so a
+listed file without a literal `unsafe` is not a failure. The opposite direction
+— a file with `unsafe` and no row — is.
+
+Usage:
+  scripts/check-umbrella-unsafe [--root DIR] [--doc FILE]
+  scripts/check-umbrella-unsafe --selftest
+
+Exit: 0 every `unsafe` file is listed, 1 one is not, 2 usage/missing input.
+"""
+
+import argparse
+import os
+import re
+import sys
+import tempfile
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+DEFAULT_DOC = os.path.join(ROOT, "docs", "umbrella", "TROUBLESHOOTING.md")
+SECTION = "## Residual unsafe seams"
+
+
+def real_unsafe_files(src_dir):
+    """Return the .rs files under src_dir with an `unsafe` outside a comment."""
+    found = []
+    for base, _, files in os.walk(src_dir):
+        for name in sorted(files):
+            if not name.endswith(".rs"):
+                continue
+            path = os.path.join(base, name)
+            with open(path, encoding="utf-8", errors="replace") as fh:
+                for line in fh:
+                    code = line.split("//", 1)[0]
+                    if re.search(r"\bunsafe\b", code):
+                        found.append(path)
+                        break
+    return found
+
+
+def inventory_section(doc_path):
+    with open(doc_path, encoding="utf-8") as fh:
+        text = fh.read()
+    start = text.find(SECTION)
+    if start < 0:
+        raise ValueError("%s has no %r section" % (doc_path, SECTION))
+    rest = text[start + len(SECTION):]
+    end = rest.find("\n## ")
+    return rest if end < 0 else rest[:end]
+
+
+def unlisted(repo_root, doc_path):
+    src = os.path.join(repo_root, "umbrella", "src")
+    if not os.path.isdir(src):
+        raise ValueError("%s is not a directory" % src)
+    section = inventory_section(doc_path)
+    files = real_unsafe_files(src)
+    missing = []
+    for path in files:
+        name = os.path.basename(path)
+        spelled = ("`%s`" % name) in section or ("`%s`" % path) in section
+        if not spelled:
+            missing.append(os.path.relpath(path, repo_root))
+    return missing, len(files)
+
+
+def selftest():
+    checks = []
+
+    def scan(src_texts, doc_text):
+        with tempfile.TemporaryDirectory(prefix="umbrella-unsafe-") as tmp:
+            root = os.path.join(tmp, "repo")
+            src = os.path.join(root, "umbrella", "src")
+            os.makedirs(src)
+            for name, text in src_texts.items():
+                with open(os.path.join(src, name), "w", encoding="utf-8") as fh:
+                    fh.write(text)
+            doc = os.path.join(tmp, "doc.md")
+            with open(doc, "w", encoding="utf-8") as fh:
+                fh.write("# doc\n\n%s\n%s\n\n## Next\n" % (SECTION, doc_text))
+            return unlisted(root, doc)
+
+    doc = "| Area | Sites |\n|---|---|\n| Process control (`worker.rs`) | `kill` |\n"
+
+    missing, count = scan({"worker.rs": "fn f() { unsafe { g() } }\n"}, doc)
+    checks.append(("an unsafe file named by the runbook passes",
+                   missing == [] and count == 1))
+
+    missing, _ = scan({"worker.rs": "fn f() { unsafe { g() } }\n"}, "nothing here\n")
+    checks.append(("an unsafe file the runbook omits is red",
+                   missing == ["umbrella/src/worker.rs"]))
+
+    missing, count = scan({"worker.rs": "// unsafe in prose only\nfn f() {}\n"},
+                          "nothing here\n")
+    checks.append(("a comment-only mention is not a site",
+                   missing == [] and count == 0))
+
+    missing, _ = scan({"a.rs": "fn f() { unsafe { g() } }\n"}, doc)
+    checks.append(("one listed file does not cover another",
+                   missing == ["umbrella/src/a.rs"]))
+
+    for name, ok in checks:
+        print("[%s] selftest: %s" % ("pass" if ok else "fail", name))
+    failed = sum(1 for _, ok in checks if not ok)
+    if failed:
+        print("check-umbrella-unsafe: %d selftest check(s) failed" % failed)
+        return 1
+    print("check-umbrella-unsafe: %d selftest check(s), all hold" % len(checks))
+    return 0
+
+
+def main(argv):
+    parser = argparse.ArgumentParser(prog="check-umbrella-unsafe")
+    parser.add_argument("--root", default=ROOT)
+    parser.add_argument("--doc", default=None)
+    parser.add_argument("--selftest", action="store_true")
+    args = parser.parse_args(argv)
+
+    if args.selftest:
+        return selftest()
+
+    doc = args.doc or os.path.join(args.root, "docs", "umbrella",
+                                   "TROUBLESHOOTING.md")
+    try:
+        missing, count = unlisted(args.root, doc)
+    except (OSError, ValueError) as exc:
+        print("check-umbrella-unsafe: %s" % exc)
+        return 2
+
+    if missing:
+        for path in missing:
+            print(
+                "[fail] umbrella unsafe inventory: %s carries `unsafe` but the "
+                "runbook does not list it" % path
+            )
+        return 1
+    print(
+        "[pass] umbrella unsafe inventory: all %d file(s) carrying `unsafe` "
+        "are listed in %s" % (count, os.path.relpath(doc, args.root))
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

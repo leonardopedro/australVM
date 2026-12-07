@@ -4135,7 +4135,10 @@ call may have applied an effect and the runtime returns an error rather than a
 retry or a fabricated result.
 
 **Gaps.** The residual `unsafe` inventory is in
-[`TROUBLESHOOTING.md`](TROUBLESHOOTING.md), and since 2026-12-07 that runbook
+[`TROUBLESHOOTING.md`](TROUBLESHOOTING.md); since 2026-12-07 it names
+`worker.rs` and `umbrella_worker.rs` too, and `scripts/check-umbrella-unsafe`
+fails if a source file carrying `unsafe` has no row (8 files listed, measured
+`[pass]`). Since 2026-12-07 that runbook
 carries a captured failure transcript per stage of its decision tree.
 `untrusted-native` remains refused (U26), no second native platform has measured
 these contracts (U27), and this compatibility runbook still has no captured

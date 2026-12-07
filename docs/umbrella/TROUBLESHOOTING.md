@@ -411,15 +411,18 @@ identical.
 ## Residual unsafe seams
 
 `unsafe` in the driver is confined to the FFI boundary; there is no unsafe
-abstraction over module data. The sites an operator can reason about are:
+abstraction over module data. The sites an operator can reason about are
+(`scripts/check-umbrella-unsafe` fails if a source file grows `unsafe` without
+a row here):
 
 | Area | Sites | Contract they rely on |
 |---|---|---|
 | Process control (`process.rs`) | `libc::kill(-pid, SIGKILL)`, `waitpid` | the worker was started in its own process group; the pid was not reused while the group was live |
+| Worker supervision (`worker.rs`) | `pre_exec` + `setrlimit(RLIMIT_AS)`, `kill(-pid, SIGKILL)` | the limit is set between fork and exec (one async-signal-safe syscall, no allocation) and cannot be raised by the worker; the killed pid is this worker's process-group leader |
 | Provider admission (`policy.rs`, `provider.rs`) | `dlopen`, `dlsym` | the path is the verified content-addressed copy, the handle is held, and the name was validated before the call |
 | Adapter binding (`adapters.rs`) | `dlopen`/`dlsym`, `transmute` to `extern "C"` fns, generation retire/drain calls | the symbol's descriptor declares its signature and the generation it belongs to; a retired generation is drained before a new table is visible |
 | Generated wrappers (`interface.rs` renders these) | the `unsafe extern "C"` blocks and `Box::from_raw` in the emitted Rust | the descriptor fixes scalar classes, buffer direction and length, and the handle destructor; a value is freed exactly once by the registry that minted it |
-| Bridge calls (`main.rs`, `bin/umbrella_worker.rs`) | `cranelift_last_error`/`cranelift_free_string`, `safestos_load_auth_manifest` | the pointers are the bridge's own NUL-terminated/free pair and the manifest bytes live for the call |
+| Bridge calls (`main.rs`, `umbrella_worker.rs`) | `cranelift_last_error`/`cranelift_free_string`, `safestos_load_auth_manifest` | the pointers are the bridge's own NUL-terminated/free pair and the manifest bytes live for the call |
 
 The unsafe blocks in emitted wrapper source are text until the wrapper crate is
 compiled; `scripts/check-adapter-descriptors` pins the shape that text is

@@ -2665,6 +2665,19 @@ reporting a host mismatch as a warning gap rather than a pass. Item 1 is
 complete; the remaining U30 work is per-host CI baselines and item 3's
 fault-handling/package checks.
 
+**Landed 2026-12-07 (item 3's residual `unsafe` inventory).** The runbook's
+"Residual unsafe seams" table omitted `umbrella/src/worker.rs` (the
+`pre_exec` + `setrlimit(RLIMIT_AS)` limit and the process-group `SIGKILL`) and
+named `bin/umbrella_worker.rs` without its backticked basename. Both are fixed,
+and **`scripts/check-umbrella-unsafe`** now walks `umbrella/src` for real
+(comment-stripped) `unsafe` uses and fails naming every file the table does not
+list; measured 8 files listed, `[pass]`. Its `--selftest` (4 checks) requires a
+listed file to pass, an omitted one to fail by name, a comment-only mention to
+count as no site, and a listed file not to cover another. The check runs in the
+PR umbrella job and the dispatch-only release job. The table stays
+one-directional on purpose: it may name seams whose unsafe text is generated
+(`interface.rs` renders it), and such a row is not stale.
+
 **Landed 2026-12-07 (item 3, the release gate).** `scripts/umbrella-release-gate`
 is the conjunction the plan names. It runs `test-umbrella --census` and then
 `test-umbrella --all --strict --json`, and requires: the census exits 0 with its
