@@ -147,6 +147,27 @@ REQUIRED_CASE_CENSUS = {
     "mutation": 10,
 }
 
+# U28: the owned/borrowed API census. The adapter descriptor is the
+# module<->provider boundary, so the census classifies every transport the
+# parser implements and pins how many descriptors each one carries in the
+# committed goldens. A new `*_ABI_VERSION` in `interface.rs` that this table
+# does not classify fails the census, which is what keeps a new transport from
+# landing without an ownership decision. `borrowed` = the caller keeps the
+# allocation (by-value scalars, caller-owned buffers); `mixed` = borrowed in
+# and owned out (text: `&str` in, `String` out); `owned` = the provider keeps
+# the allocation and the module holds a handle with a destructor.
+API_TRANSPORTS = {
+    "scalar": {"constant": "ADAPTER_ABI_VERSION", "versions": (1,), "class": "borrowed"},
+    "buffer": {"constant": "BUFFER_ABI_VERSION", "versions": (1, 2), "class": "borrowed"},
+    "text": {"constant": "TEXT_ABI_VERSION", "versions": (1,), "class": "mixed"},
+    "handle": {"constant": "HANDLE_ABI_VERSION", "versions": (1,), "class": "owned"},
+}
+API_GOLDEN_CENSUS = {"scalar": 5, "buffer": 3, "text": 0, "handle": 1}
+API_GOLDEN_CLASSES = {"borrowed": 8, "mixed": 0, "owned": 1}
+ADAPTER_GOLDEN_DIR = os.path.join(ROOT, "test-programs", "adapters")
+INTERFACE_SRC = os.path.join(ROOT, "umbrella", "src", "interface.rs")
+ADAPTER_RT_SRC = os.path.join(ROOT, "safestos", "adapter-rt", "src", "adapters.rs")
+
 DEMO_DIR = os.path.join(ROOT, "examples", "modules", "rust_kv")
 BRIDGE_DIR = os.path.join(ROOT, "safestos", "cranelift")
 RSCRATE_DIR = os.path.join(ROOT, "umbrella", "modules", "rscrate")
@@ -1408,6 +1429,157 @@ def _census():
     return 0 if ok else 1
 
 
+def _api_census():
+    """Enforce the owned/borrowed adapter API census (U28).
+
+    Reads what the tree declares and what the committed goldens actually
+    exercise; neither half alone is enough. A transport constant with no
+    ownership class is a failure, and so is a golden descriptor whose transport
+    is not in the table or whose version is outside the accepted range. The
+    counts are pinned so removing a block from a golden is red.
+    """
+    ok = True
+    try:
+        interface = open(INTERFACE_SRC, encoding="utf-8").read()
+    except OSError as exc:
+        print("api-census: FAIL cannot read %s: %s" % (INTERFACE_SRC, exc))
+        return 1
+
+    declared = dict(
+        re.findall(
+            r"pub const ([A-Z][A-Z0-9_]*_ABI_VERSION): u32 = (\d+);",
+            interface,
+        )
+    )
+    known = {spec["constant"] for spec in API_TRANSPORTS.values()}
+    for constant, value in sorted(declared.items()):
+        if constant not in known:
+            print(
+                "api-census: FAIL %s = %s is not classified as borrowed/mixed/owned"
+                % (constant, value)
+            )
+            ok = False
+    for transport in sorted(API_TRANSPORTS):
+        spec = API_TRANSPORTS[transport]
+        if spec["constant"] not in declared:
+            print(
+                "api-census: FAIL transport %r: %s is not declared"
+                % (transport, spec["constant"])
+            )
+            ok = False
+            continue
+        current = int(declared[spec["constant"]])
+        if current != max(spec["versions"]):
+            print(
+                "api-census: FAIL transport %r: %s is %d, pinned %d"
+                % (transport, spec["constant"], current, max(spec["versions"]))
+            )
+            ok = False
+
+    # The scalar encoding constant is declared in two crates; the descriptor
+    # side's equality with the runtime is what makes a wrapper linkable.
+    try:
+        runtime = open(ADAPTER_RT_SRC, encoding="utf-8").read()
+    except OSError as exc:
+        print("api-census: FAIL cannot read %s: %s" % (ADAPTER_RT_SRC, exc))
+        return 1
+    runtime_match = re.search(
+        r"pub const SCALAR_ABI_VERSION: u32 = (\d+);", runtime
+    )
+    scalar = declared.get("ADAPTER_ABI_VERSION")
+    if not runtime_match or scalar is None or runtime_match.group(1) != scalar:
+        print(
+            "api-census: FAIL scalar ABI disagrees: descriptor says %s, runtime says %s"
+            % (scalar, runtime_match.group(1) if runtime_match else "absent")
+        )
+        ok = False
+
+    counts = {transport: 0 for transport in API_TRANSPORTS}
+    try:
+        goldens = sorted(
+            name for name in os.listdir(ADAPTER_GOLDEN_DIR) if name.endswith(".golden")
+        )
+    except OSError as exc:
+        print("api-census: FAIL cannot read %s: %s" % (ADAPTER_GOLDEN_DIR, exc))
+        return 1
+    for name in goldens:
+        path = os.path.join(ADAPTER_GOLDEN_DIR, name)
+        text = open(path, encoding="utf-8").read()
+        for block_no, block in enumerate(re.split(r"\n\s*\n", text), 1):
+            lines = [line.strip() for line in block.splitlines()]
+            lines = [line for line in lines if line and not line.startswith("#")]
+            transports = [line.split()[1] for line in lines if line.startswith("abi ")]
+            if not transports:
+                continue
+            if "schema 1" not in lines:
+                print(
+                    "api-census: FAIL %s block %d has no `schema 1`" % (name, block_no)
+                )
+                ok = False
+            if len(transports) != 1:
+                print(
+                    "api-census: FAIL %s block %d declares %d transports: %s"
+                    % (name, block_no, len(transports), ", ".join(transports))
+                )
+                ok = False
+                continue
+            line = next(line for line in lines if line.startswith("abi "))
+            parts = line.split()
+            transport, version = parts[1], int(parts[2])
+            if transport not in API_TRANSPORTS:
+                print(
+                    "api-census: FAIL %s block %d uses unclassified transport %r"
+                    % (name, block_no, transport)
+                )
+                ok = False
+                continue
+            if version not in API_TRANSPORTS[transport]["versions"]:
+                print(
+                    "api-census: FAIL %s block %d uses %s %d, pinned %s"
+                    % (
+                        name,
+                        block_no,
+                        transport,
+                        version,
+                        "/".join(str(v) for v in API_TRANSPORTS[transport]["versions"]),
+                    )
+                )
+                ok = False
+            counts[transport] += 1
+
+    classes = {name: 0 for name in API_GOLDEN_CLASSES}
+    for transport, count in counts.items():
+        pinned = API_GOLDEN_CENSUS.get(transport, 0)
+        if count != pinned:
+            print(
+                "api-census: FAIL transport %r has %d descriptor(s), pinned %d"
+                % (transport, count, pinned)
+            )
+            ok = False
+        classes[API_TRANSPORTS[transport]["class"]] += count
+    for name, count in classes.items():
+        pinned = API_GOLDEN_CLASSES.get(name, 0)
+        if count != pinned:
+            print(
+                "api-census: FAIL %s descriptor(s): %d, pinned %d"
+                % (name, count, pinned)
+            )
+            ok = False
+    if not ok:
+        return 1
+    print(
+        "api-census: %d descriptor(s) over %d transport(s), borrowed %d / mixed %d / owned %d — pinned"
+        % (
+            sum(counts.values()),
+            len(API_TRANSPORTS),
+            classes["borrowed"],
+            classes["mixed"],
+            classes["owned"],
+        )
+    )
+    return 0
+
+
 def _select(args, parser):
     if args.all and (args.lane or args.case):
         parser.error("--all cannot be combined with --lane/--case")
@@ -1460,6 +1632,11 @@ def _build_parser():
         action="store_true",
         help="enforce the pinned required-case census and exit",
     )
+    p.add_argument(
+        "--api-census",
+        action="store_true",
+        help="enforce the pinned owned/borrowed adapter API census and exit",
+    )
     p.add_argument("--keep", action="store_true", help="keep the run directory")
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--timeout", type=float, default=120.0, metavar="SECONDS")
@@ -1474,6 +1651,9 @@ def main(argv=None):
 
     if args.census:
         return _census()
+
+    if args.api_census:
+        return _api_census()
 
     if args.list:
         for case in CASES:

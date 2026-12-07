@@ -159,6 +159,22 @@ jobs:
       - name: umbrella required-case census (U28)
         run: python3 scripts/test-umbrella --census
 
+      # The owned/borrowed census reads the transports `interface.rs` declares
+      # and the committed adapter goldens, so a new `*_ABI_VERSION` without an
+      # ownership class, an unpinned version, or a descriptor removed from a
+      # golden fails here. It spawns nothing.
+      - name: umbrella owned/borrowed API census (U28)
+        run: python3 scripts/test-umbrella --api-census
+
+      # D18's required-verification profile: the compiler refuses a missing or
+      # refusing prover in `--liquid-required` mode (optional mode reports the
+      # gap), and `modhost verify` refuses every incomplete or mismatched
+      # evidence mutation. The job built `austral` and `modhost` in `make
+      # bridge`; the script supplies its own failing/refusing prover fixtures,
+      # so no solver is required for this step.
+      - name: D18 required-verification profile (U28)
+        run: nix develop -c bash -c 'scripts/check-verification-profile'
+
       # The goldens are the contract between the compiler's CPS lowering and
       # umbrella's generated adapters. `verify-invariants` measures the same
       # check as one of its statements, but this step fails first, under its

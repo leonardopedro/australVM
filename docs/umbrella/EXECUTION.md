@@ -3965,19 +3965,67 @@ the bridge and the front-end exist.
 bridge/`austral` that job built:
 
 1. `python3 scripts/test-umbrella --census`;
-2. `scripts/check-adapter-descriptors` (the U11 goldens the CPS lowering and
+2. `python3 scripts/test-umbrella --api-census` (the owned/borrowed adapter
+   API census, below);
+3. `scripts/check-verification-profile` (`D18`, below);
+4. `scripts/check-adapter-descriptors` (the U11 goldens the CPS lowering and
    umbrella's generated adapters share; `verify-invariants` measures the same
    check, but this step fails under its own name);
-3. `python3 scripts/test-umbrella --lane cli --lane build --lane capability
+5. `python3 scripts/test-umbrella --lane cli --lane build --lane capability
    --strict`, after fetching the umbrella and adapter-runtime manifests (the
    suites run `--locked --offline`), with the failing `[fail]`/`[gap]` lines
    published as an annotation.
 
+### U28 — owned/borrowed API census and D18 profile in the PR job (2026-12-06)
+
+`scripts/test-umbrella --api-census` is the ownership half of U28 item 2. It
+reads the `*_ABI_VERSION` constants `umbrella/src/interface.rs` declares and the
+`abi <transport> <version>` blocks in the committed adapter goldens, and it
+fails in four ways: a transport constant with no ownership class, a version
+outside that transport's pinned range, a descriptor block without `schema 1`, or
+a block count that disagrees with the pin. The scalar constant must also equal
+`avm_adapter_rt`'s `SCALAR_ABI_VERSION`, which is the equality that makes a
+generated wrapper linkable.
+
+The classification is the descriptor boundary, not a claim about Rust types:
+`scalar` and `buffer` are **borrowed** (by-value words; caller-owned bytes with
+a declared direction), `text` is **mixed** (`&str` in, owned `String` out), and
+`handle` is **owned** (provider keeps the allocation; the module holds a handle
+with a destructor). Measured on this tree:
+
+```text
+api-census: 9 descriptor(s) over 4 transport(s), borrowed 8 / mixed 0 / owned 1 — pinned
+```
+
+That is scalar 5, buffer 3, text 0, handle 1 from `adapters.golden`,
+`either.golden`, `result.golden` and `handles.golden`. The negative control is
+the `buffer 2` block removed from `adapters.golden`: it reports
+`transport 'buffer' has 2 descriptor(s), pinned 3` and
+`borrowed descriptor(s): 7, pinned 8`, exit 1; the file was restored and the
+census re-ran green. `text` is classified but unexercised (no text golden), so
+its zero is a pin, not coverage.
+
+`scripts/check-verification-profile` is `D18`'s end-to-end check, wired into the
+same job: required mode fails closed for a missing prover and for one that
+refuses `deterministic_goal`, optional mode exits 0 with `liquid: [gap]`, the
+complete strict profile is accepted at `9/9`, and the missing sidecar plus
+identity/authorizer mutations are refused. Measured here `exit 0` with its four
+summary lines. The script supplies its own failing and refusing `WHY3_CLI`
+fixtures, so the step needs `austral` and `modhost` (built by `make bridge`) but
+not a solver.
+
 **Gaps.** The `abi` lane named by the plan has no cases, so it is not selected —
 `test-umbrella` treats an empty selection as exit 2 rather than a green lane.
-The owned/borrowed API census, the `D18` required-verification checks and a
-touched-only `e2e` selection are not wired. The lane step is measured locally
-case by case, not as one CI run: the workflow itself is unexecuted here.
+A touched-only `e2e` selection is not wired, and the obvious e2e candidates are
+not green on this tree: `bash examples/modules/cap_fs/run.sh` fails with
+`LFI-3002: __slot_get requires checked memory; recompile with --lfi-sandbox`,
+and regenerating with `--lfi-sandbox` still leaves a `Deref` for the loader to
+refuse (`LFI-3002: Deref requires checked memory`). That is a pre-existing
+compiler/JIT mismatch in the demo path (U22), not caused by this change; wiring
+the demo as an e2e case now would add a red PR step, so it is recorded rather
+than wired. The lane step is measured locally case by case, not as one CI run:
+the workflow itself is unexecuted here, and the two new steps are measured by
+running their commands directly.
 
 ### U28/U27 — a foreign-target build is refused by the load path (2026-12-06)
 
@@ -4019,7 +4067,30 @@ operational). The tree is `parse -> preflight -> cargo -> artifact -> frontend
 quote the messages the code emits, including the U27 platform line and the
 `UK-4001` denial.
 
-**Gaps.** `docs/umbrella/ABI_COMPAT.md` and U29 item 3 (schema/ABI migrations,
-provider reload/revocation/rollback, effect-uncertain recovery) are not written,
-and the runbook carries no measured transcript of a forced failure per stage —
-each branch names the command and the expected line, not a captured run.
+### U29 — ABI and schema compatibility runbook (2026-12-06)
+
+[`docs/umbrella/ABI_COMPAT.md`](ABI_COMPAT.md) is U29 item 3. It lists the nine
+versioned contracts this tree carries and where each is declared: project
+schema `1`, descriptor schema `1`, scalar encoding `1`, buffer transport `1`–`2`,
+text `1`, handle `1`, the `au_scalar_abi_v<n>` on-disk marker, worker frame `1`
+and the front-end cache `umbrella.frontend-cache/2`. It separates strict
+equality (project, descriptor schema, scalar, worker frame) from the range
+buffer/text/handle parsers accept, and from the two version readers that work
+on bytes (`doctor`'s `abi-on-disk` and the load-time marker check).
+
+Item 3's procedures are written as operator steps, not as claims of tooling:
+migration is regenerate-or-refuse (regenerate wrappers with
+`--descriptor-document`/`--emit-wrappers`, rebuild bridge and adapter runtime,
+never edit a marker), reload is a new provider generation with a fresh registry
+and a drain, revocation is checked before the syscall and returns
+`CAP_ERR_REVOKED` (`-8`) without undoing effects, and rollback is artifact-only
+(content-addressed images; external effects are reconciled outside the runtime).
+Effect-uncertain recovery is the `ENTERED_MARKER` boundary: `Timeout`/`Exit`
+carry `entered`, `false` proves the generation was not entered, `true` means the
+call may have applied an effect and the runtime returns an error rather than a
+retry or a fabricated result.
+
+**Gaps.** The explicit residual `unsafe` inventory in item 1 is not written;
+`untrusted-native` remains refused (U26), no second native platform has measured
+these contracts (U27), and neither runbook carries a captured transcript of a
+forced failure per branch — each names the command and the line the code emits.

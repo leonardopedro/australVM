@@ -65,8 +65,8 @@ orchestrator, and reconciles all shared seams with
   completion, U26 (isolation), U27 (multi-arch), U28 (PR CI — in progress: the
   required-case census, descriptor-golden drift and cross-target refusal are
   enforced on PRs since 2026-12-06), U29 (runbooks — in progress: the stage
-  decision tree landed 2026-12-06), and U30 (budgets/release gate) have not
-  been completed. U24's acceptance is
+  decision tree and the ABI compatibility runbook landed 2026-12-06), and U30
+  (budgets/release gate) have not been completed. U24's acceptance is
   met within its stated profile (fixed-seed corpora, bounded coverage-guided
   `fuzz/` smoke runs with minimized seed corpora, 10/10 mutation controls, and
   covered pure-Rust Miri/ASan targets — with the `--fuzz-dir fuzz` weekly CI
@@ -2436,10 +2436,11 @@ running on this host.
 unmeasured target is excluded from release claims.
 
 ### U28 — Wire strict CI and coverage inventory
-**Status:** `in progress` (2026-12-06: the required-case census and the
+**Status:** `in progress` (2026-12-06: the required-case census, the
+owned/borrowed API census, the `D18` required-verification profile and the
 descriptor-golden drift are enforced on PRs, and a foreign-target artifact is
-refused by the load path; the owned/borrowed API census, the `D18`
-required-verification checks and a touched-only `e2e` selection are not wired).
+refused by the load path; the `abi` lane has no cases and a touched-only `e2e`
+selection is not wired).
 **Depends:** U00b/U22/U23/U24/U25/U27 (`U26` for isolated).
 **Cases:** HAR01/HAR03, AUT06, CPS07, PKG06.
 **Files:** `.github/workflows/` umbrella job, `scripts/test-umbrella`,
@@ -2471,11 +2472,30 @@ workspace for that foreign triple, and requires the load-path refusal with
 `UMBRELLA_REQUIRE_CROSS_TARGET=1`, so the skip the test prints on a host without
 the cross toolchain cannot pass CI.
 
+**Landed 2026-12-06 (item 2's remaining halves).** `scripts/test-umbrella
+--api-census` classifies every `*_ABI_VERSION` `umbrella/src/interface.rs`
+declares (`scalar`/`buffer` borrowed, `text` mixed borrowed-in/owned-out,
+`handle` owned) and counts the descriptor blocks the committed goldens actually
+carry: **9 descriptors over 4 transports — borrowed 8 / mixed 0 / owned 1**
+(scalar 5, buffer 3, handle 1, text 0). A new transport constant with no class,
+a version outside its pinned range, a descriptor block with no `schema 1`, or a
+removed block fails the census; the scalar constant must also equal
+`avm_adapter_rt`'s `SCALAR_ABI_VERSION`. Measured green on this tree, and red
+when the `buffer 2` block was removed from `adapters.golden` (then restored).
+The PR job runs it after the required-case census, and then runs
+`scripts/check-verification-profile` (`D18`) against the `austral` and `modhost`
+`make bridge` built: measured here `exit 0` with all four lines (required mode
+fails closed for a missing and a refusing prover, optional mode reports the
+gap, the complete profile is accepted and every mutation refused). Neither new
+step is an `e2e` selection or the `abi` lane; those remain gaps.
+
 ### U29 — Write operator/debugger and compatibility runbooks
-**Status:** `in progress` (2026-12-06: item 2's stage-by-stage decision tree
-landed as [`docs/umbrella/TROUBLESHOOTING.md`](docs/umbrella/TROUBLESHOOTING.md);
-`ABI_COMPAT.md`, item 3's migrations/rollback material and the explicit residual
-`unsafe` inventory are not written). **Depends:** U28. **Cases:** PKG01/PKG02/PKG06.
+**Status:** `in progress` (2026-12-06: items 1–3 landed —
+[`TROUBLESHOOTING.md`](docs/umbrella/TROUBLESHOOTING.md) carries the stage tree,
+profiles/types/targets, build-script trust and the residual `unsafe` inventory,
+and [`ABI_COMPAT.md`](docs/umbrella/ABI_COMPAT.md) carries item 3. What is not
+measured is a captured failure transcript per stage and a second host).
+**Depends:** U28. **Cases:** PKG01/PKG02/PKG06.
 **Files:** `umbrella/README.md`, **new** `docs/umbrella/TROUBLESHOOTING.md`,
 `docs/umbrella/ABI_COMPAT.md`.
 
@@ -2489,6 +2509,25 @@ landed as [`docs/umbrella/TROUBLESHOOTING.md`](docs/umbrella/TROUBLESHOOTING.md)
 
 **Accept:** Clean-environment operator resolves faults without checkout-internal
 paths or unverified claims.
+
+**Landed 2026-12-06 (item 3).** `docs/umbrella/ABI_COMPAT.md` documents the nine
+versioned contracts (`project schema 1`, `descriptor schema 1`, scalar `1`,
+buffer `1`–`2`, text `1`, handle `1`, the `au_scalar_abi_v<n>` on-disk marker,
+worker frame `1`, front-end cache `umbrella.frontend-cache/2`), which of them is
+strict equality and which is a range, and the regenerate-or-refuse migration
+path (no in-place migration tool is claimed). It states provider reload by
+generation with a fresh registry and drain, filesystem/network revocation
+checked before the syscall, artifact-only rollback (`content-addressed images`;
+no effect rollback), and the `ENTERED_MARKER` boundary: `entered: false` proves
+no effect, `entered: true` is effect-uncertain and the only correct recovery is
+application idempotency/compensation, never a retry claimed by the runtime. The
+runbook names its own limits: `untrusted-native` is still refused, no second
+platform has measured the contracts, and there is no captured failure
+transcript per version mismatch. Item 1's residual `unsafe` inventory is in
+[`TROUBLESHOOTING.md`](docs/umbrella/TROUBLESHOOTING.md) (process control,
+provider/adapter `dlopen`/`dlsym`, generated wrapper blocks, bridge string
+calls), with the contract each site relies on and the explicit non-claim that
+no Miri run covers the `dlopen` path.
 
 ### U30 — Establish resource/performance budgets and final release gate
 **Status:** `pending`. **Depends:** U18/U22/U23/U25/U29.

@@ -213,6 +213,48 @@ with its process group. A second run that refuses state is a cleanup finding,
 not a build finding — rerun `doctor` and the same command; the result should be
 identical.
 
+## Supported types, targets and build trust
+
+- **Profiles.** `dev` and `trusted-native` run; `untrusted-native` is refused
+  at preflight, so no command here claims isolation the binary does not
+  implement. `trusted-native` documents bypass: a provider may use raw
+  `std::fs`/sockets, and a build script runs with the caller's authority.
+- **Targets.** The loader accepts a Linux ELF of this host's machine, pointer
+  width and byte order, with `EI_OSABI` System V or GNU. Both native Linux
+  platforms are release targets, but only the host this tree was built on has
+  measured them; a foreign artifact is refused before `dlopen`
+  ([`ABI_COMPAT.md`](ABI_COMPAT.md)).
+- **Adapter types.** Scalars (`Unit`, `Bool`, `I32`, `U32`, `I64`, `U64`,
+  `F32`, `F64`), caller-owned buffers with a declared direction, text
+  (`&str` in / owned `String` out), owned-value handles with a destructor, and
+  the checked `Option`/`Either`/`Result` scalar forms. Records, references,
+  `Span` and `Unit` in a parameter or return position are refused by the
+  descriptor validator rather than guessed.
+- **Build trust.** `--deny-build-overrides` refuses `RUSTFLAGS`, `RUSTC`,
+  `CARGO_BUILD_TARGET` and an applicable `.cargo/config{,.toml}` before cargo
+  is spawned. Without it those inputs are recorded in the log, not restricted —
+  a build script still runs as the invoking user, and no call grant applies to
+  it.
+
+## Residual unsafe seams
+
+`unsafe` in the driver is confined to the FFI boundary; there is no unsafe
+abstraction over module data. The sites an operator can reason about are:
+
+| Area | Sites | Contract they rely on |
+|---|---|---|
+| Process control (`process.rs`) | `libc::kill(-pid, SIGKILL)`, `waitpid` | the worker was started in its own process group; the pid was not reused while the group was live |
+| Provider admission (`policy.rs`, `provider.rs`) | `dlopen`, `dlsym` | the path is the verified content-addressed copy, the handle is held, and the name was validated before the call |
+| Adapter binding (`adapters.rs`) | `dlopen`/`dlsym`, `transmute` to `extern "C"` fns, generation retire/drain calls | the symbol's descriptor declares its signature and the generation it belongs to; a retired generation is drained before a new table is visible |
+| Generated wrappers (`interface.rs` renders these) | the `unsafe extern "C"` blocks and `Box::from_raw` in the emitted Rust | the descriptor fixes scalar classes, buffer direction and length, and the handle destructor; a value is freed exactly once by the registry that minted it |
+| Bridge calls (`main.rs`, `bin/umbrella_worker.rs`) | `cranelift_last_error`/`cranelift_free_string`, `safestos_load_auth_manifest` | the pointers are the bridge's own NUL-terminated/free pair and the manifest bytes live for the call |
+
+The unsafe blocks in emitted wrapper source are text until the wrapper crate is
+compiled; `scripts/check-adapter-descriptors` pins the shape that text is
+rendered from. This inventory is code-level, not a proof: no Miri run covers
+the `dlopen` path, and a panic across a generated `extern "C"` boundary is
+reported through the bridge's error channel rather than proven unreachable.
+
 ## Common questions
 
 **`doctor` says `MISSING front-end` but `austral` is in the tree.**
@@ -230,6 +272,12 @@ The PR job runs the same binary against the bridge and `austral` it just built,
 with `scripts/test-umbrella --strict`: a required case's explained gap is a
 failure, not a skip. Read the case id in the annotation, then reproduce it with
 `python3 scripts/test-umbrella --case <ID> --strict`.
+
+**An `e2e` case is not selected.**
+There is no touched-only `e2e` selection yet, and the `cap_fs`/`rust_kv`
+end-to-end demos are capability-lane cases (`HAR02` is `rust_kv`). Run
+`python3 scripts/test-umbrella --lane capability --strict` for the supported
+end-to-end path.
 
 **A required case disappeared after a refactor.**
 The PR census (`python3 scripts/test-umbrella --census`) compares the required
