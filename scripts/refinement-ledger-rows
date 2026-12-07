@@ -32,6 +32,16 @@ conclusion differs from the fact, so `mm0-c` re-derives rather than restates.
 The arena row adds its two facts. The `.mm1` is the same declarations with
 `mm0-c`-checkable proofs; `mm0-rs` compiles it and `mm0-c` checks the `.mm0`.
 
+WHAT COMPLETENESS IS. A row set's arithmetic can hold row by row while the
+build is missing subjects: a walk that skips a branch reports one fewer loop and
+every remaining row is true. So the producer reports a **denominator** per
+clause (`coverage`: loops `visited`/`rows`/`uncountable`, releases
+`sites`/`rows`, and a row count for erasures and enclosures), computed by a
+traversal that knows only the statement shape. `check_coverage` below requires
+that arithmetic to close, and that every non-empty row group carries one — a
+build that emits fewer rows than it accounted for is refused here, before any
+artifact is written.
+
 WHAT THE GROUND HALF IS, AND WHERE. MM0's `Idx` is uninterpreted, so the
 comparisons themselves — `off + size <= extent`, `bytes <= cap`,
 `emitted == ghost_bytes`, `lo <= hi` — are decided here, before anything is
@@ -238,6 +248,57 @@ def check_enclosure(enclosure: dict) -> None:
             "no value can be enclosed by it")
 
 
+def check_coverage(rows: dict) -> None:
+    """The completeness arithmetic a build has to close.
+
+    This is the second half of the producer-side check: the producers refuse a
+    walk that missed subjects (`RefinementRows.merge`), and this refuses a rows
+    document whose numbers do not add up even if it was produced elsewhere —
+    a truncated list, a hand-edited file, or a caller that filtered rows after
+    the producer measured them.
+    """
+    groups = rows.get("coverage")
+    if groups is None:
+        for key in ("loops", "releases", "erasures", "enclosures"):
+            if rows.get(key):
+                raise RowError(
+                    f"the build emits {key} rows without a coverage denominator; "
+                    "a row set that does not say how many subjects it saw cannot "
+                    "be told from one that dropped some")
+        return
+    if not isinstance(groups, dict):
+        raise RowError(f"`coverage` is {groups!r}, not an object")
+    for key, entry in groups.items():
+        if not isinstance(entry, dict):
+            raise RowError(f"the coverage entry for `{key}` is {entry!r}, not an object")
+        if key not in rows:
+            raise RowError(
+                f"the coverage names `{key}` rows but the build emitted none")
+        emitted = len(rows[key])
+        counted = entry.get("rows")
+        if counted != emitted:
+            raise RowError(
+                f"the {key} coverage reports {counted!r} row(s) but the build "
+                f"emitted {emitted} — the row set is missing subjects")
+        if key == "loops":
+            visited = entry.get("visited")
+            uncountable = entry.get("uncountable", 0)
+            if not isinstance(visited, int) or not isinstance(uncountable, int):
+                raise RowError("the loops coverage needs integer `visited` and `uncountable`")
+            if visited != emitted + uncountable:
+                raise RowError(
+                    f"the loops coverage visits {visited} loop(s) but accounts for "
+                    f"{emitted} row(s) and {uncountable} uncountable one(s)")
+        if key == "releases":
+            sites = entry.get("sites")
+            if not isinstance(sites, int):
+                raise RowError("the releases coverage needs an integer `sites`")
+            if emitted > sites:
+                raise RowError(
+                    f"the builds names {emitted} released value(s) but the lowering "
+                    f"emits {sites} release site(s)")
+
+
 def load(rows_path: pathlib.Path) -> dict:
     rows = json.loads(rows_path.read_text())
     for span in rows.get("spans", []):
@@ -252,6 +313,7 @@ def load(rows_path: pathlib.Path) -> dict:
         check_enclosure(enclosure)
     if "arena" in rows:
         check_arena(rows["arena"])
+    check_coverage(rows)
     return rows
 
 
@@ -623,8 +685,39 @@ def selftest() -> int:
             refused += 1
     check_arena({"bytes": 16, "cap": None})
     check_arena({"bytes": 16, "cap": 32})
+    # Completeness: a document whose rows and denominators agree is accepted ...
+    two_loops = [{"clause": "P1"}, {"clause": "P1"}]
+    check_coverage({"loops": two_loops,
+                    "coverage": {"loops": {"visited": 3, "rows": 2,
+                                            "uncountable": 1}}})
+    check_coverage({"releases": [{"clause": "P2"}],
+                    "coverage": {"releases": {"sites": 2, "rows": 1}}})
+    # ... while each way it can be short is refused.
+    coverage_cases = {
+        "a row list shorter than its own denominator": {
+            "loops": two_loops,
+            "coverage": {"loops": {"visited": 3, "rows": 3,
+                                    "uncountable": 0}}},
+        "loops whose denominator does not add up": {
+            "loops": two_loops,
+            "coverage": {"loops": {"visited": 4, "rows": 2,
+                                    "uncountable": 1}}},
+        "rows with no coverage at all": {"loops": two_loops},
+        "a coverage entry for rows the build did not emit": {
+            "coverage": {"erasures": {"rows": 1}}},
+        "more released values than release sites": {
+            "releases": [{"clause": "P2"}, {"clause": "P2"}],
+            "coverage": {"releases": {"sites": 1, "rows": 2}}},
+    }
+    for what, rows in coverage_cases.items():
+        try:
+            check_coverage(rows)
+            print(f"[FAIL] selftest: the completeness check accepted {what}")
+        except RowError:
+            refused += 1
     expected = (len(span_cases) + len(arena_cases) + len(loop_cases)
-                + len(release_cases) + len(erasure_cases) + len(enclosure_cases))
+                + len(release_cases) + len(erasure_cases) + len(enclosure_cases)
+                + len(coverage_cases))
     if refused != expected:
         print(f"[FAIL] selftest: {refused}/{expected} bad row(s) refused")
         return 1
