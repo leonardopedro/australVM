@@ -88,26 +88,32 @@ REQUIRED_CASES = {
         "SUITE_UMBRELLA_DRIVER",
         "SUITE_UMBRELLA_CARGO",
         "SUITE_UMBRELLA_INSTALL_PREFIX",
-        "SUITE_SCALAR_ABI",
         "SUITE_UMBRELLA_INTERFACE",
-        "SUITE_UMBRELLA_SCALARS",
-        "SUITE_UMBRELLA_BUFFER",
         "SUITE_UMBRELLA_CACHE",
-        "SUITE_UMBRELLA_CALLBACKS",
-        "SUITE_UMBRELLA_CHECKED",
         "SUITE_UMBRELLA_DIST_REQUEST",
         "SUITE_UMBRELLA_DIST_TLS",
-        "SUITE_UMBRELLA_EITHER",
-        "SUITE_UMBRELLA_EITHER_ALLOC",
-        "SUITE_UMBRELLA_HANDLES",
         "SUITE_UMBRELLA_LINKING",
         "SUITE_UMBRELLA_POLICY",
-        "SUITE_UMBRELLA_TEXT",
         "SUITE_UMBRELLA_ORDINARY_LIBRARY",
         "SUITE_UMBRELLA_WORKER_IPC",
         "SUITE_UMBRELLA_SUPERVISED",
         "SUITE_UMBRELLA_STANDALONE",
         "SUITE_PROCESS",
+    ),
+    # U28: the adapter/ABI suites are the `abi` lane, not `build`: they call
+    # the generated wrappers and compare every value by bits against a direct
+    # Rust call, so they answer the ABI01–ABI06 row of the test matrix rather
+    # than the build baseline.
+    "abi": (
+        "SUITE_SCALAR_ABI",
+        "SUITE_UMBRELLA_SCALARS",
+        "SUITE_UMBRELLA_BUFFER",
+        "SUITE_UMBRELLA_TEXT",
+        "SUITE_UMBRELLA_HANDLES",
+        "SUITE_UMBRELLA_CHECKED",
+        "SUITE_UMBRELLA_EITHER",
+        "SUITE_UMBRELLA_EITHER_ALLOC",
+        "SUITE_UMBRELLA_CALLBACKS",
     ),
     "capability": ("HAR02",),
     # U24: the fixed-seed corpora. They are required in the lane so a corpus
@@ -141,7 +147,8 @@ REQUIRED_CASES = {
 # runs `--census` before it runs a lane, so the census is a gate on its own.
 REQUIRED_CASE_CENSUS = {
     "cli": 2,
-    "build": 31,
+    "build": 22,
+    "abi": 9,
     "capability": 1,
     "robustness": 8,
     "nightly": 5,
@@ -590,6 +597,21 @@ SUITES = {
 # U24's corpora are pinned in their own lane, not `build`, so the build lane's
 # baseline stays the baseline suites and `--lane robustness` runs the corpora
 # without a full build lane.
+# U28: the adapter roundtrip suites (scalar/buffer/text/handle/checked/
+# Either/callback) and the exported C surface belong in `abi`; see
+# REQUIRED_CASES for why they are not `build`.
+ABI_SUITES = (
+    "SUITE_SCALAR_ABI",
+    "SUITE_UMBRELLA_SCALARS",
+    "SUITE_UMBRELLA_BUFFER",
+    "SUITE_UMBRELLA_TEXT",
+    "SUITE_UMBRELLA_HANDLES",
+    "SUITE_UMBRELLA_CHECKED",
+    "SUITE_UMBRELLA_EITHER",
+    "SUITE_UMBRELLA_EITHER_ALLOC",
+    "SUITE_UMBRELLA_CALLBACKS",
+)
+
 ROBUSTNESS_SUITES = (
     "SUITE_CPS_FUZZ",
     "SUITE_UMBRELLA_FUZZ_FRAMES",
@@ -768,7 +790,7 @@ def case_har01(ctx):
         (["--json"], "no cases selected"),
         (["--case", "NO_SUCH_CASE", "--json"], "unknown case"),
         (["--lane", "no-such-lane", "--json"], "unknown lane"),
-        (["--lane", "abi", "--json"], "selected no cases"),
+        (["--lane", "oracle", "--json"], "selected no cases"),
     ]
     for args, needle in usage:
         bad = _child(ctx, args)
@@ -1443,7 +1465,11 @@ CASES = [
         {
             "id": suite_id,
             "lane": (
-                "robustness" if suite_id in ROBUSTNESS_SUITES else "build"
+                "robustness"
+                if suite_id in ROBUSTNESS_SUITES
+                else "abi"
+                if suite_id in ABI_SUITES
+                else "build"
             ),
             "required": True,
             "fixture": False,

@@ -3946,20 +3946,30 @@ simply shrank the lane, and every remaining case still passed.
 of any lane that disagrees. Measured on this tree:
 
 ```text
-census: build       31 required case(s) — pinned
+census: abi          9 required case(s) — pinned
+census: build       22 required case(s) — pinned
 census: capability   1 required case(s) — pinned
 census: cli          2 required case(s) — pinned
 census: mutation    10 required case(s) — pinned
 census: nightly      5 required case(s) — pinned
 census: robustness   8 required case(s) — pinned
-census: 57 required case(s) across 6 lane(s) — pinned
+census: 57 required case(s) across 7 lane(s) — pinned
 ```
 
+2026-12-07: the nine adapter/ABI roundtrip suites (`SUITE_SCALAR_ABI`,
+`SUITE_UMBRELLA_SCALARS`, `…_BUFFER`, `…_TEXT`, `…_HANDLES`, `…_CHECKED`,
+`…_EITHER`, `…_EITHER_ALLOC`, `…_CALLBACKS`) moved from `build` to the `abi`
+lane, so `--lane abi` selects work instead of exiting 2. The total stays 57;
+only the per-lane pin moved (build 31→22, abi 0→9), and the PR fast-lane step
+now runs `--lane abi` as well. Measured locally:
+`--census` prints the lines above, and `--case SUITE_UMBRELLA_CHECKED` passes
+(3 tests).
+
 The negative control is a copy of the script with one `REQUIRED_CASES` entry
-removed (`SUITE_STATIC_SEAM`): it reports `census: FAIL lane 'build' has 30
-required case(s), pinned 31`, the total line `FAIL 56 … pinned 57`, and exits 1.
-The mode is a usage-free early return: it spawns nothing, so it can run before
-the bridge and the front-end exist.
+removed (`SUITE_STATIC_SEAM`): it reports `census: FAIL lane 'build' has 21
+required case(s), pinned 22`, the total line `FAIL 56 … pinned 57`, and exits
+1. The mode is a usage-free early return: it spawns nothing, so it can run
+before the bridge and the front-end exist.
 
 `.github/workflows/build-and-test.yml` now runs, after `make test` and with the
 bridge/`austral` that job built:
@@ -3971,8 +3981,8 @@ bridge/`austral` that job built:
 4. `scripts/check-adapter-descriptors` (the U11 goldens the CPS lowering and
    umbrella's generated adapters share; `verify-invariants` measures the same
    check, but this step fails under its own name);
-5. `python3 scripts/test-umbrella --lane cli --lane build --lane capability
-   --strict`, after fetching the umbrella and adapter-runtime manifests (the
+5. `python3 scripts/test-umbrella --lane cli --lane build --lane abi --lane
+   capability --strict`, after fetching the umbrella and adapter-runtime manifests (the
    suites run `--locked --offline`), with the failing `[fail]`/`[gap]` lines
    published as an annotation.
 
@@ -4047,7 +4057,7 @@ refused with the sentinel unchanged, perturbed output 31 bytes, `UK-4001`
 without `rs_cap_write`).
 
 `scripts/test-umbrella` gains `E2E01` in the `e2e` lane (optional in the lane,
-so the required census stays 57 across 6): it requires `__sandbox_load` in the
+so the required census stays 57 across 7): it requires `__sandbox_load` in the
 committed CPS, runs `run.sh`, checks the five lines only a real run prints, and
 rejects a summary-only transcript as its negative control. A new
 `--touched-from FILE` restricts a selection to cases whose `touches` prefixes
@@ -4056,7 +4066,7 @@ where nothing matches prints `touched selection matched no case; nothing to
 run` and exits 0. Measured locally: `--lane e2e --strict` → 1 pass (4.1 s);
 touched with `lib/Compiler_cps.ml` → 1 pass; touched with an unrelated path →
 nothing to run; `--case HAR01` → 1 pass; `--census` → 57 required cases across
-6 lanes, pinned. The CI job runs the lane after the fast lanes and fetches the
+7 lanes, pinned. The CI job runs the lane after the fast lanes and fetches the
 event's base commit so the changed list is real in a shallow checkout; that
 step is unexecuted here.
 

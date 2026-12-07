@@ -605,7 +605,8 @@ marked **new** do not exist yet.
   `harness.record_identity` records umbrella's declared feature profiles next to
   the bridge dependency spec, so the two are distinguishable in one JSON
   identity.
-- **Remaining:** the six non-build lanes still have no cases (`U28`); the
+- **Remaining:** `package`, `isolated` and `oracle` still have no cases
+  (`U28`); the `abi` lane now holds the adapter/ABI roundtrip suites, and the
   standalone profile is exercised by one suite, not the whole matrix.
 
 1. Wire all 17 `umbrella/tests/*.rs` suites into `scripts/test-umbrella` across
@@ -2440,7 +2441,8 @@ unmeasured target is excluded from release claims.
 owned/borrowed API census, the `D18` required-verification profile and the
 descriptor-golden drift are enforced on PRs, a foreign-target artifact is
 refused by the load path, and the `e2e` lane runs `cap_fs` through a
-touched-only selection; the `abi` lane has no cases).
+touched-only selection; the `abi` lane holds the nine adapter/ABI roundtrip
+suites).
 **Depends:** U00b/U22/U23/U24/U25/U27 (`U26` for isolated).
 **Cases:** HAR01/HAR03, AUT06, CPS07, PKG06.
 **Files:** `.github/workflows/` umbrella job, `scripts/test-umbrella`,
@@ -2487,7 +2489,8 @@ The PR job runs it after the required-case census, and then runs
 `make bridge` built: measured here `exit 0` with all four lines (required mode
 fails closed for a missing and a refusing prover, optional mode reports the
 gap, the complete profile is accepted and every mutation refused). Neither new
-step is an `abi` lane selection; that remains a gap.
+step was an `abi` lane selection; that lane was populated separately on
+2026-12-07 (below).
 
 **Landed 2026-12-07 (item 1's `e2e` half).** `examples/modules/cap_fs` runs on
 the checked lowering again: `Compiler_cps`'s `MEmbed` arm no longer emits raw
@@ -2496,7 +2499,7 @@ the checked lowering again: `Compiler_cps`'s `MEmbed` arm no longer emits raw
 compile-time placeholder region for the emission JIT. The committed
 `module.cps` is regenerated (3,105 bytes) and `run.sh` is green on all four
 checks. `scripts/test-umbrella` gains `E2E01` in the `e2e` lane (optional, so
-the required census stays 57 across 6) with a checked-CPS assertion, the four
+the required census stays 57 across 7) with a checked-CPS assertion, the four
 measured lines, and a summary-only transcript rejected as its control; a new
 `--touched-from FILE` selects touched-only cases by changed path, and no match
 prints `touched selection matched no case; nothing to run` and exits 0. The PR
@@ -2504,6 +2507,20 @@ job runs `--lane e2e --touched-from` after the fast lanes, fetching the event's
 base commit first. Measured locally: `E2E01` pass in 4.1 s; touched with
 `lib/Compiler_cps.ml` pass; unrelated touched path runs nothing; `HAR01` pass;
 `--census` pinned. The workflow step itself is unexecuted here.
+
+**Landed 2026-12-07 (the `abi` lane).** The nine adapter/ABI roundtrip suites
+moved out of `build` into `abi`: `SUITE_SCALAR_ABI`, `SUITE_UMBRELLA_SCALARS`,
+`…_BUFFER`, `…_TEXT`, `…_HANDLES`, `…_CHECKED`, `…_EITHER`,
+`…_EITHER_ALLOC` and `…_CALLBACKS`. `--lane abi` therefore selects nine cases
+instead of exiting 2 with `selected no cases`, and the PR fast-lane step now
+runs `cli`, `build`, `abi` and `capability`. The required total is unchanged
+at 57; only the per-lane pin moved (build 31→22, abi 0→9), and `--census`
+prints `census: abi 9 … pinned`. Measured locally: `--census` green and
+`--case SUITE_UMBRELLA_CHECKED` pass (3 tests, 36.1 s). The runner self-test's
+empty-selection check moves from `abi` to the still-empty `oracle` lane, so it
+keeps testing the zero-selection path. Remaining: `package`, `isolated` and
+`oracle` are still empty, and the other umbrella suites stay in `build` until
+their lanes are argued.
 
 ### U29 — Write operator/debugger and compatibility runbooks
 **Status:** `in progress` (2026-12-06: items 1–3 landed —
