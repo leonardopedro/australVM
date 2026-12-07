@@ -2509,8 +2509,9 @@ base commit first. Measured locally: `E2E01` pass in 4.1 s; touched with
 **Status:** `in progress` (2026-12-06: items 1–3 landed —
 [`TROUBLESHOOTING.md`](docs/umbrella/TROUBLESHOOTING.md) carries the stage tree,
 profiles/types/targets, build-script trust and the residual `unsafe` inventory,
-and [`ABI_COMPAT.md`](docs/umbrella/ABI_COMPAT.md) carries item 3. What is not
-measured is a captured failure transcript per stage and a second host).
+and [`ABI_COMPAT.md`](docs/umbrella/ABI_COMPAT.md) carries item 3. 2026-12-07:
+a captured failure transcript for every stage in the tree is added there. What
+is not measured is a second host).
 **Depends:** U28. **Cases:** PKG01/PKG02/PKG06.
 **Files:** `umbrella/README.md`, **new** `docs/umbrella/TROUBLESHOOTING.md`,
 `docs/umbrella/ABI_COMPAT.md`.
@@ -2544,6 +2545,24 @@ transcript per version mismatch. Item 1's residual `unsafe` inventory is in
 provider/adapter `dlopen`/`dlsym`, generated wrapper blocks, bridge string
 calls), with the contract each site relies on and the explicit non-claim that
 no Miri run covers the `dlopen` path.
+
+**Landed 2026-12-07 (item 2's transcripts).**
+[`TROUBLESHOOTING.md`](docs/umbrella/TROUBLESHOOTING.md) now carries a
+"Captured stage transcripts" section: one real run per stage of the decision
+tree, copied from stderr with the observed exit status. Measured on Linux
+`aarch64` with `umbrella 0.1.0` (Rust 1.99.0): parse (`--json --bad`) exit 2
+with empty stdout; preflight (`untrusted-native`) exit 1; cargo (a crate with
+no `cdylib`) exit 1; artifact (a non-ELF provider) exit 1; frontend (an import
+cycle) exit 1; descriptor (a document with no adapter blocks) exit 1; load (a
+project authorizing the build but not the map) exit 1; auth (no manifest) exit
+1 naming `UK-4001 … 'anon' … 'rs_demo_checksum__adapter'`; worker/JIT (a
+missing entry name) exit 1; IO (an uninstallable `state_dir`) exit 1 before any
+effect; cleanup as the rerun after a 1 ms supervised deadline kill, exit 1 then
+exit 0 with `RESULT -1781872834555808882`. Only the checkout and scratch path
+prefixes are substituted; the runbook says so above the blocks. The cleanup
+case has no distinct error message in this build and the section says that
+rather than inventing one. Still open: the same transcripts on the second
+native platform, which is U27's host, not this one.
 
 ### U30 — Establish resource/performance budgets and final release gate
 **Status:** `pending`. **Depends:** U18/U22/U23/U25/U29.
