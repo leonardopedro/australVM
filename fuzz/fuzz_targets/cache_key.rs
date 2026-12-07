@@ -2,8 +2,8 @@
 //!
 //! The key is what decides whether a warm run may skip the compiler, so every
 //! input it covers must move it: the compiler bytes, every module source (in
-//! the derived order, `interface,body` pairs included), the liquid flag, and
-//! the provider half when a build is authorized. This target only varies file
+//! the derived order, `interface,body` pairs included), the liquid flag, the
+//! hardening posture, and the provider half when a build is authorized. This target only varies file
 //! *contents*, which it writes into its own scratch directory, so a fuzz input
 //! can never choose a path on this host. A crash is a finding and libFuzzer
 //! writes the input under `fuzz/corpus/cache_key/`.
@@ -17,6 +17,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use libfuzzer_sys::fuzz_target;
 use umbrella::cache::{self, KeyInputs};
+use umbrella::frontend::Hardening;
 
 /// One scratch directory for every process, not one per process. `cache::key`
 /// hashes each module's *path* as well as its bytes, so a process-named
@@ -214,11 +215,17 @@ fn write(name: &str, bytes: &[u8]) -> PathBuf {
     path
 }
 
-fn key_of(compiler: &Path, modules: &[PathBuf], liquid: bool) -> Result<String, String> {
+fn key_of(
+    compiler: &Path,
+    modules: &[PathBuf],
+    liquid: bool,
+    hardening: &Hardening,
+) -> Result<String, String> {
     cache::key(&KeyInputs {
         austral: compiler,
         modules,
         liquid_required: liquid,
+        hardening,
         // No provider build: the provider half probes the toolchain with
         // subprocesses and walks a crate tree, which is not this boundary.
         provider: None,
@@ -240,6 +247,18 @@ fn check(data: &[u8]) {
     let _lock = Lock::acquire();
     let (compiler, module) = data.split_at(data.len() / 2);
     let liquid = data.first().is_some_and(|b| b & 1 == 1);
+    // The hardening posture is part of the key (§2.7), and it is built here
+    // rather than with `Hardening::none()` so the fuzzed switches and audit
+    // policy are the ones under test, not the host environment's.
+    let switches = data.first().copied().unwrap_or(0);
+    let hardening = Hardening {
+        sandbox: switches & 2 == 2,
+        totality: switches & 4 == 4,
+        allow: (switches & 8 == 8)
+            .then(|| String::from_utf8_lossy(&data[data.len() / 2..]).into_owned()),
+        deny: (switches & 16 == 16)
+            .then(|| String::from_utf8_lossy(&data[..data.len() / 2]).into_owned()),
+    };
     let austral = write("austral", compiler);
     let interface = write("Interface.aui", module);
     let body = write("Body.aum", &module[module.len() / 2..]);
@@ -255,7 +274,7 @@ fn check(data: &[u8]) {
         vec![interface.clone()]
     };
 
-    let first = key_of(&austral, &modules, liquid);
+    let first = key_of(&austral, &modules, liquid, &hardening);
     match &first {
         Ok(key) => {
             assert_eq!(key.len(), 64, "a key is a sha256 digest, not `{key}`");
@@ -264,23 +283,75 @@ fn check(data: &[u8]) {
                 "a key must be hex, not `{key}`"
             );
             assert_eq!(
-                key_of(&austral, &modules, liquid),
+                key_of(&austral, &modules, liquid, &hardening),
                 first,
                 "the same inputs produced a different key"
+            );
+            // Both hardening switches are part of the key.
+            assert_ne!(
+                key_of(
+                    &austral,
+                    &modules,
+                    liquid,
+                    &Hardening {
+                        sandbox: !hardening.sandbox,
+                        ..hardening.clone()
+                    }
+                ),
+                first,
+                "the sandbox switch did not change the key"
+            );
+            assert_ne!(
+                key_of(
+                    &austral,
+                    &modules,
+                    liquid,
+                    &Hardening {
+                        totality: !hardening.totality,
+                        ..hardening.clone()
+                    }
+                ),
+                first,
+                "the totality switch did not change the key"
+            );
+            // The audit policy is presence-tagged, so an unset allowlist and
+            // one set to the empty string must not share an entry.
+            assert_ne!(
+                key_of(
+                    &austral,
+                    &modules,
+                    liquid,
+                    &Hardening {
+                        allow: None,
+                        deny: None,
+                        ..hardening.clone()
+                    }
+                ),
+                key_of(
+                    &austral,
+                    &modules,
+                    liquid,
+                    &Hardening {
+                        allow: Some(String::new()),
+                        deny: None,
+                        ..hardening.clone()
+                    }
+                ),
+                "an unset allow policy and an empty one produced the same key"
             );
             // The compiler bytes are part of the key.
             let mut changed = compiler.to_vec();
             changed.push(0x20);
             let perturbed = write("austral", &changed);
             assert_ne!(
-                key_of(&perturbed, &modules, liquid),
+                key_of(&perturbed, &modules, liquid, &hardening),
                 first,
                 "a changed compiler byte did not change the key"
             );
             write("austral", compiler);
             // The liquid flag is part of the key.
             assert_ne!(
-                key_of(&austral, &modules, !liquid),
+                key_of(&austral, &modules, !liquid, &hardening),
                 first,
                 "the liquid flag did not change the key"
             );
@@ -291,7 +362,7 @@ fn check(data: &[u8]) {
             write("Body.aum", &longer[longer.len() / 2..]);
             write("Interface.aui", &longer);
             assert_ne!(
-                key_of(&austral, &modules, liquid),
+                key_of(&austral, &modules, liquid, &hardening),
                 first,
                 "a changed module byte did not change the key"
             );
