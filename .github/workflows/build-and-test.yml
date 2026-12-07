@@ -208,6 +208,31 @@ jobs:
           fi
           exit $status
 
+      # The `e2e` lane is the real compiler → CPS → modhost → capability IO
+      # path (`examples/modules/cap_fs/run.sh`). It is selected only when a
+      # path that can change its outcome was touched, so an unrelated PR does
+      # not pay for a compiler/JIT run and an e2e-relevant one cannot skip it.
+      # The base commit comes from the event, fetched on demand: the default
+      # shallow checkout has no merge base. A base that cannot be fetched
+      # leaves the changed list empty, which the harness reports as "nothing
+      # to run" rather than as a pass.
+      - name: umbrella e2e (touched)
+        run: |
+          set -euo pipefail
+          base="${{ github.event.pull_request.base.sha || github.event.before }}"
+          changed="$(mktemp)"
+          if [ -n "$base" ] && git fetch --no-tags --depth=1 origin "$base" >/dev/null 2>&1; then
+            git diff --name-only "$base" HEAD > "$changed"
+          else
+            : > "$changed"
+            echo "::notice title=umbrella e2e::no base commit reachable; the touched selection is empty"
+          fi
+          cat "$changed"
+          nix develop -c bash -c "
+            export LD_LIBRARY_PATH=\$PWD/safestos/cranelift/target/release
+            python3 scripts/test-umbrella --lane e2e --touched-from '$changed' --strict
+          "
+
       # ── The translation pairs (`examples/nix-pkg/`) ──────────────────
       # They are verified by `dnx-verify` and packaged/executed by `avm-pkg`,
       # and `run.sh` compiles every pair with the `austral`/`cps2cell` this job

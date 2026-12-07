@@ -2436,11 +2436,11 @@ running on this host.
 unmeasured target is excluded from release claims.
 
 ### U28 — Wire strict CI and coverage inventory
-**Status:** `in progress` (2026-12-06: the required-case census, the
+**Status:** `in progress` (2026-12-07: the required-case census, the
 owned/borrowed API census, the `D18` required-verification profile and the
-descriptor-golden drift are enforced on PRs, and a foreign-target artifact is
-refused by the load path; the `abi` lane has no cases and a touched-only `e2e`
-selection is not wired).
+descriptor-golden drift are enforced on PRs, a foreign-target artifact is
+refused by the load path, and the `e2e` lane runs `cap_fs` through a
+touched-only selection; the `abi` lane has no cases).
 **Depends:** U00b/U22/U23/U24/U25/U27 (`U26` for isolated).
 **Cases:** HAR01/HAR03, AUT06, CPS07, PKG06.
 **Files:** `.github/workflows/` umbrella job, `scripts/test-umbrella`,
@@ -2487,7 +2487,23 @@ The PR job runs it after the required-case census, and then runs
 `make bridge` built: measured here `exit 0` with all four lines (required mode
 fails closed for a missing and a refusing prover, optional mode reports the
 gap, the complete profile is accepted and every mutation refused). Neither new
-step is an `e2e` selection or the `abi` lane; those remain gaps.
+step is an `abi` lane selection; that remains a gap.
+
+**Landed 2026-12-07 (item 1's `e2e` half).** `examples/modules/cap_fs` runs on
+the checked lowering again: `Compiler_cps`'s `MEmbed` arm no longer emits raw
+`Deref`/`Store` for `*($1)`/`AU_STORE($1, $2)` (both route through the
+`--lfi-sandbox` helpers), and `gen_cps.sh` now passes `--lfi-sandbox` with a
+compile-time placeholder region for the emission JIT. The committed
+`module.cps` is regenerated (3,105 bytes) and `run.sh` is green on all four
+checks. `scripts/test-umbrella` gains `E2E01` in the `e2e` lane (optional, so
+the required census stays 57 across 6) with a checked-CPS assertion, the four
+measured lines, and a summary-only transcript rejected as its control; a new
+`--touched-from FILE` selects touched-only cases by changed path, and no match
+prints `touched selection matched no case; nothing to run` and exits 0. The PR
+job runs `--lane e2e --touched-from` after the fast lanes, fetching the event's
+base commit first. Measured locally: `E2E01` pass in 4.1 s; touched with
+`lib/Compiler_cps.ml` pass; unrelated touched path runs nothing; `HAR01` pass;
+`--census` pinned. The workflow step itself is unexecuted here.
 
 ### U29 — Write operator/debugger and compatibility runbooks
 **Status:** `in progress` (2026-12-06: items 1–3 landed —

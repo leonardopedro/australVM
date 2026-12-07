@@ -4016,16 +4016,49 @@ not a solver.
 
 **Gaps.** The `abi` lane named by the plan has no cases, so it is not selected —
 `test-umbrella` treats an empty selection as exit 2 rather than a green lane.
-A touched-only `e2e` selection is not wired, and the obvious e2e candidates are
-not green on this tree: `bash examples/modules/cap_fs/run.sh` fails with
-`LFI-3002: __slot_get requires checked memory; recompile with --lfi-sandbox`,
-and regenerating with `--lfi-sandbox` still leaves a `Deref` for the loader to
-refuse (`LFI-3002: Deref requires checked memory`). That is a pre-existing
-compiler/JIT mismatch in the demo path (U22), not caused by this change; wiring
-the demo as an e2e case now would add a red PR step, so it is recorded rather
-than wired. The lane step is measured locally case by case, not as one CI run:
-the workflow itself is unexecuted here, and the two new steps are measured by
-running their commands directly.
+The `e2e` lane is wired (see below) but has one optional case and runs only
+through a touched-only selection, so a branch that touches no relevant path
+runs it zero times. The lane step is measured locally case by case, not as one
+CI run: the workflow itself is unexecuted here, and the new steps are measured
+by running their commands directly.
+
+### U22/U28 — `cap_fs` runs on the checked lowering, and `e2e` is wired (2026-12-07)
+
+`modhost` compiles a hosted module with `[limits] sandbox` defaulting to true,
+so the committed `module.cps` — lowered without checked memory — was refused at
+load with `LFI-3002: __slot_get requires checked memory`. Two front-end fixes,
+both in the CPS lowering:
+
+- `lib/Compiler_cps.ml`'s `MEmbed` arm lowered `*($1)` to raw `Deref` and
+  `AU_STORE($1, $2)` to raw `Store`, bypassing the `deref_expr`/`store_stmt`
+  helpers that know about `--lfi-sandbox`. Both now route through those
+  helpers, so a checked compile has no raw memory opcode left for the loader to
+  refuse.
+- `examples/modules/cap_fs/gen_cps.sh` passes `--lfi-sandbox`. The JIT compile
+  that emission performs needs a configured region even though nothing it emits
+  is executed there, so the script supplies a compile-time
+  `AVM_SANDBOX_BASE`/`AVM_SANDBOX_LIMIT` placeholder; modhost compiles the CPS
+  again against the manifest's own arena.
+
+Measured: `bash examples/modules/cap_fs/gen_cps.sh` → 3,105 bytes;
+`bash examples/modules/cap_fs/run.sh` → exit 0 with all four checks and the
+closing line (granted write of 23 bytes matching `reference.rs`, traversal
+refused with the sentinel unchanged, perturbed output 31 bytes, `UK-4001`
+without `rs_cap_write`).
+
+`scripts/test-umbrella` gains `E2E01` in the `e2e` lane (optional in the lane,
+so the required census stays 57 across 6): it requires `__sandbox_load` in the
+committed CPS, runs `run.sh`, checks the five lines only a real run prints, and
+rejects a summary-only transcript as its negative control. A new
+`--touched-from FILE` restricts a selection to cases whose `touches` prefixes
+appear in that file (one path per line, `git diff --name-only` shape); a run
+where nothing matches prints `touched selection matched no case; nothing to
+run` and exits 0. Measured locally: `--lane e2e --strict` → 1 pass (4.1 s);
+touched with `lib/Compiler_cps.ml` → 1 pass; touched with an unrelated path →
+nothing to run; `--case HAR01` → 1 pass; `--census` → 57 required cases across
+6 lanes, pinned. The CI job runs the lane after the fast lanes and fetches the
+event's base commit so the changed list is real in a shallow checkout; that
+step is unexecuted here.
 
 ### U28/U27 — a foreign-target build is refused by the load path (2026-12-06)
 

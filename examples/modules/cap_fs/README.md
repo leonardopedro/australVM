@@ -3,7 +3,9 @@
 This example has two measured paths:
 
 1. **`run.sh`** — the real module runtime path added 2026-11-27. `CapFs.aum` is
-   compiled by the stock front end to `module.cps`; `modhost` loads that CPS
+   compiled by the stock front end to `module.cps` with checked memory
+   (`gen_cps.sh` passes `--lfi-sandbox`, because `modhost` compiles every hosted
+   module with raw `Deref`/`Store` refused); `modhost` loads that CPS
    under `module.toml`, installs the instance's capability set and invokes
    `compute` through the JIT. The module calls `rs_cap_open_root`,
    `rs_cap_read` and `rs_cap_write` itself.

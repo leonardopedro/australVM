@@ -1251,7 +1251,7 @@ let rec convert_expr (expr: Mt.mexpr): CpsGen.cps_expr =
           `AU_STORE($1, $2)` is a `Store` (0x30), which is a statement rather
           than an expression: `MDiscarding` lowers it below, since `store`
           always discards the embed's unit result. *)
-       | "*($1)", [a] -> Deref a
+       | "*($1)", [a] -> deref_expr ~sandbox:(sandbox_lowering ()) a
        (* `Store` is a CPS *statement*, not an expression, so the store is
           lowered in `convert_stmt` where its result is discarded — the only
           way `Memory.store` uses it. Reaching it here would mean the write's
@@ -1725,7 +1725,7 @@ let rec convert_stmt (stmt: Mt.mstmt): CpsGen.cps_stmt =
          0x30: `Store` is a `cps_stmt`, and an `__embed` call is unresolvable
          in the JIT. *)
       (match List.map convert_expr args with
-       | [ptr; v] -> Store (ptr, v)
+       | [ptr; v] -> store_stmt ~sandbox:(sandbox_lowering ()) ptr v
        | _ -> Skip)
   | Mt.MDiscarding expr ->
       (match caller_release_setup expr with
