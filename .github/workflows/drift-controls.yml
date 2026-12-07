@@ -1,0 +1,103 @@
+# The gate's self-tests, off the per-push path.
+#
+# `make test-drift` is the L14.2 model: 23 whole `verify-invariants` runs plus
+# two compiler rebuilds (`obj-drift-control` edits the tree and rebuilds). On
+# its first green CI run it took 1 h 43 m (run `47871210142`, 18:08:37 ->
+# 19:51:57, 2026-12-07) against ~35 minutes for the rest of the workflow, so
+# while it rode every master push it held a runner for the whole window and
+# roughly doubled every commit's time to a verdict. What it watches — pinned
+# gate expectations drifting from the tree — changes on the scale of days, not
+# commits, so it runs nightly against master and on demand instead. A push now
+# pays only for the build and the suite.
+#
+# The job is the one that lived in `build-and-test.yml`, unchanged, and so are
+# its bounds: `W3_DRIFT_CASE_TIMEOUT` (900 s) per gate run inside the sweep
+# names the stuck case, the step's 150 min covers a slow runner, and the job's
+# 240 min caps the whole thing below GitHub's 6 h default.
+name: Drift controls
+
+on:
+  schedule:
+    - cron: "0 2 * * *" # nightly 02:00 UTC against master
+  workflow_dispatch:
+
+# `make bridge` defaults to `cargo build --offline` (see `build-and-test.yml`:
+# a crates.io index refresh never completes on the development host). A runner
+# has no warm registry on a cold cache, so offline resolution fails there; an
+# empty CARGO_FLAGS is set, not unset, because `?=` in the Makefile must see it
+# defined.
+env:
+  CARGO_FLAGS: ""
+
+concurrency:
+  group: drift-controls-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  drift-controls:
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+
+    steps:
+      - name: checkout
+        uses: actions/checkout@a37ce9120846195fa4ece8f58b268e6043cb2f26  # actions/checkout@v3
+
+      # Same siblings as build-and-test-linux: the bridge path-depends on
+      # ../../../unfer, which path-depends on dynamic-arctic.
+      - name: Checkout unfer as sibling (bridge path dep)
+        run: git clone --depth 1 --branch main https://github.com/leonardopedro/unfer.git ../unfer
+      - name: Checkout dynamic-arctic as sibling (unfer_consensus dep)
+        run: git clone --depth 1 --branch main https://github.com/leonardopedro/dynamic-arctic.git ../dynamic-arctic
+
+      - name: Reclaim runner disk (unused preinstalled toolchains)
+        run: |
+          df -h / | tail -1
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+            /usr/local/share/boost /opt/hostedtoolcache/CodeQL
+          sudo apt-get clean
+          df -h / | tail -1
+
+      - name: install nix
+        uses: nixbuild/nix-quick-install-action@5bb6a3b3abe66fd09bbf250dce8ada94f856a703  # nixbuild/nix-quick-install-action@v30
+
+      - name: nix cache
+        uses: nix-community/cache-nix-action@d8cff2f74b9341e0d90fbf3c0c0212a161ceaef6  # nix-community/cache-nix-action@v6
+        with:
+          primary-key: nix-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('**/*.nix', '**/flake.lock') }}
+          restore-prefixes-first-match: nix-${{ runner.os }}-${{ runner.arch }}
+
+      - name: make (build bridge + compiler)
+        run: |
+          set +e
+          out=$(nix develop -c bash -c 'make bridge' 2>&1)
+          status=$?
+          printf '%s\n' "$out"
+          if [ $status -ne 0 ]; then
+            reason=$(printf '%s\n' "$out" | tail -n 20 | sed 's/%/%25/g' |
+              awk '{printf "%s%s", (NR>1?"%0A":""), $0}')
+            echo "::error title=make bridge failed (exit $status)::$reason"
+          fi
+          exit $status
+
+      # The sweep's gate runs read the logos binary through UNFER_LOGOS_BIN
+      # (several `FormalizePlugin` cases would otherwise skip and report OK), so
+      # this job builds it exactly as build-and-test-linux does.
+      - name: build logos (kernel gate binary)
+        run: cargo build --release --manifest-path ../unfer/Cargo.toml -p logos
+
+      - name: make test-drift (the gate's self-tests)
+        timeout-minutes: 150
+        run: |
+          set +e
+          out=$(nix develop -c bash -c 'export UNFER_LOGOS_BIN=$PWD/../unfer/target/release/logos; make test-drift' 2>&1)
+          status=$?
+          printf '%s\n' "$out"
+          if [ $status -ne 0 ]; then
+            fails=$(printf '%s\n' "$out" | grep -E '(^|[[:space:]])[Ff][Aa][Ii][Ll]' | tail -n 40)
+            tail_lines=$(printf '%s\n' "$out" | tail -n 25)
+            reason=$(printf '%s\n---- tail ----\n%s\n' "$fails" "$tail_lines" |
+              sed 's/%/%25/g' |
+              awk '{printf "%s%s", (NR>1?"%0A":""), $0}')
+            echo "::error title=make test-drift failed (exit $status)::$reason"
+          fi
+          exit $status
