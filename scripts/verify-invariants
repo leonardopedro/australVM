@@ -4519,6 +4519,15 @@ for ul5_rows in Tiles LoopRows Release Erasure Enclosure; do
 done
 check_py "UL5: refinement rows' ground edge refuses a bad row (selftest)" \
     python3 "$repo_root/scripts/refinement-ledger-rows" selftest
+# The rows' *production* is the trusted edge §8 names, so it is written down
+# rather than assumed (`mm0/trusted_edges.json`): the pass-emission edge, the
+# code that produces the figures, and — the part that keeps the declaration from
+# being a licence — what the ledger does not check. Every path has to be in the
+# tree, and every committed P5 row's `origin` has to resolve against it.
+check_py "UL5: trusted_edges.json names the pass-emission edge, paths present" \
+    python3 "$repo_root/scripts/check-trusted-edges"
+check_py "UL5: trusted_edges.json's gate refuses a wrong edge (selftest)" \
+    python3 "$repo_root/scripts/check-trusted-edges" selftest
 # The toolchain half is a [gap] when `mm0-rs`/`mm0-c` are absent, never a pass:
 # its exit code 2 is that case and `check_py` reports it as an explained gap.
 for ul5_rows in Tiles LoopRows Release Erasure Enclosure; do

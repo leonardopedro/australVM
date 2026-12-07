@@ -113,6 +113,16 @@ state P6 rather than inventing a bound.
   in the row instead of assumed. An operation with no declared range goal
   produces **no row**.
 
+## The edge these rows come from
+
+The figures are the build's, so producing them is a **trusted edge**
+(`docs/UL5_REFINEMENT.md` §8) and is written down rather than assumed: see
+[`../trusted_edges.json`](../trusted_edges.json), whose `pass_emission` entry
+names the three producers above, this directory as its artifact, and the two
+halves — what `mm0/refinement_ledger.mm0` checks, and what it cannot (row
+completeness). `scripts/check-trusted-edges` gates that file and resolves every
+committed P5 row's `origin` against it; `verify-invariants` runs both.
+
 ## What is checked, and where
 
 The comparisons are decided by `scripts/refinement-ledger-rows` before it emits
