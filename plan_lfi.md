@@ -94,6 +94,17 @@ device), and reconciled with
     the `svc` fixture, so a comparison that could not fail is red. Gate:
     `LFI: an independent AArch64 disassembly agrees with the scan (L4)`; no
     objdump is an explained `[gap]`.
+  - **L4 (real cells measured 2026-12-07):** the crosscheck no longer reads only
+    synthesized words. `lfi-verify --dump-text <cell>` writes a `.avm` cell's
+    text section to stdout, and `scripts/lfi-aarch64-crosscheck [cell.avm …]`
+    runs that over the paths it is given, else every `*.avm` in the tree, and
+    when the tree holds none it builds one from `examples/lfi-ring` through the
+    tree's own `austral` → `cps2cell` → `avm-pkg build` (all three overridable
+    with `LFI_AUSTRAL`/`LFI_CPS2CELL`/`LFI_AVM_PKG`). A real cell's scan verdict
+    and objdump reading must agree exactly as a fixture's do; measured here, the
+    built `Ring` cell (32 functions, 9 imports, 94 relocations) is `clean` on
+    both sides. A host without that toolchain prints that it is fixture-only and
+    does not fail, because the toolchain is a shell input, not an artifact.
   - **L4 (branch destinations built 2026-12-07):** the cross-mapping branch is
     no longer open. `verify.rs`'s property 5 decodes every direct branch
     immediate — `b`/`bl` (imm26), `b.cond`, `cbz`/`cbnz` (imm19) and
@@ -105,11 +116,20 @@ device), and reconciled with
     refusals (past and before the section), and the crosscheck now reads each
     decoded branch's printed target and requires its inside/outside verdict to
     equal the scan's (11 compared: 6 clean, 3 forbidden, 2 leaving).
-  - **L7:** linking Rust+`cap-std` + Austral `.avm` cells into `cps_worker` +
-    `avm-exec` `linker.rs`, on-device Android run of `cps_worker` / termux host,
-    and staging `cps_worker` beside the root `austral` binary (`worker_path`
-    already probes `safestos/cranelift/target/release/`).
-  - **L8:** end-to-end acceptance script covering (a)–(e) transcripts.
+  - **L7 (staging built 2026-12-07):** linking Rust+`cap-std` + Austral `.avm`
+    cells into `cps_worker` + `avm-exec` `linker.rs` (the linker and provider
+    admission are built and tested in `avm-exec`), the on-device Android run of
+    `cps_worker` / termux host (still a gap: hardware), and staging —
+    `make stage-bridge` now copies `cps_worker` + `modhost` beside `./austral`,
+    and `scripts/lfi-acceptance` measures a staged directory running an isolate
+    entry with the release fallback absent (and refusing it once the sibling
+    worker is moved away).
+  - **L8 (built 2026-12-07):** `scripts/lfi-acceptance` runs the (a)–(e)
+    transcripts over four modules in `examples/lfi-acceptance/` (workload, a
+    forbidden symbol, a fuel overrun, an out-of-arena read), hosted by
+    `modhost`; every case asserts its diagnostic. Gate: `LFI: L8's acceptance
+    transcripts (a)–(e) hold (L8)`. The sealed-arena half of (e) is a stated
+    gap (device/termux-app), not a claim.
   - **L10 stage B (built 2026-12-07):** the Austral-side encoder
     (`Ring.pushDescribe`/`pushPatch` in `examples/lfi-ring`) writes the
     `UI_TAG_DESCRIBE` / `UI_TAG_PATCH` frames into the ring page, and
@@ -524,7 +544,8 @@ Done (elevated, 2026-12-05):
   uses. `verify.rs` decides the three register words and the four barrier/cache
   words; `lfi-verify --selftest` adds the `mrs` and `msr` refusals.
 - **`safestos/pkg/avm-exec/src/bin/lfi-verify.rs`** is the same code as a command
-  (`lfi-verify [--no-bti] <cell>…`, `--selftest`, `--emit-fixtures <dir>`).
+  (`lfi-verify [--no-bti] <cell>…`, `--selftest`, `--emit-fixtures <dir>`,
+  `--dump-text <cell.avm>`).
   `--selftest` synthesizes cells with `build_cell` and requires five admissions
   and nine refusals (a padded cell, a reloc to a declared import, the
   `dsb`/`isb`/`msr daifset` words the executor writes, and branches inside the
@@ -540,7 +561,8 @@ Done (elevated, 2026-12-05):
   through lfi-verify before relocating it (L4)`) and runs the script
   (`LFI: lfi-object-check admits its cells and refuses its controls (L4)`).
 - **The mask has a second opinion (2026-12-07).** `scripts/lfi-aarch64-crosscheck`
-  feeds the fixtures' text sections to `aarch64-linux-gnu-objdump -D -b binary -m
+  feeds the fixtures' text sections — and a real `.avm`'s, read through
+  `lfi-verify --dump-text` — to `aarch64-linux-gnu-objdump -D -b binary -m
   aarch64` and reads the decoded mnemonics: `svc`/`hvc`/`smc`/`mrs`, and `msr`
   when no operand is a `#` literal (the immediate form `msr daifset, #2` the
   executor writes is admitted on both sides).   It also reads every direct branch's
@@ -782,10 +804,20 @@ The fork path (`isolation::call`) remains as the lower-level primitive its own
 tests use and as the fallback when an arena cannot be placed at a fixed
 address; it is no longer what a hosted module gets.
 
+Done (staging, 2026-12-07): `make stage-bridge` now copies `cps_worker` and
+`modhost` next to `./austral` as well as the `.so` it already staged, so a
+hosted module's deployment layout is one directory rather than the cargo tree.
+`isolation::worker_path` probes beside the executable first, so the staged copy
+is the worker such a module finds. Measured by `scripts/lfi-acceptance`: the
+same isolate entry runs from a staged directory with `AUSTRALVM_CPS_WORKER`
+unset and no release tree, and the run is refused with `LFI-7003 … (cps_worker)`
+once the sibling worker is moved away — the sibling, not the fallback, is what
+ran. A tree that has not built the bins is unaffected (the recipe skips a
+missing bin and `worker_path` falls back to the release directory).
+
 Remaining: an end-to-end run on a device (`scripts/test-openshell-lfi.sh` is
-host-only), and staging `cps_worker` beside the root `austral` binary wherever a
-hosted module uses `isolate = "process"` (`worker_path` already looks in
-`safestos/cranelift/target/release/`).
+host-only) and the sealed-arena half in `../termux-app`; both need hardware and
+are stated as gaps by the acceptance run rather than claimed.
 
 ### L8 — End-to-end acceptance
 A module that (a) computes a real workload, (b) attempts a forbidden symbol
@@ -793,6 +825,31 @@ and is refused at L1, (c) overruns fuel and is killed at L2/L6, (d) attempts an
 out-of-bounds access and stays in its arena at L3, (e) runs as an isolated
 worker with a sealed arena at L7. Each failure mode gets its diagnostic code in
 the transcript.
+
+Done (2026-12-07): `scripts/lfi-acceptance` compiles and hosts one module per
+behaviour from `examples/lfi-acceptance/` through this tree's own `austral` and
+`modhost`, and the transcript is the evidence (measured on this aarch64 host,
+all six lines `[pass]`):
+- (a) `Workload.aum` runs its loop and returns; `modhost` prints `main: …` and
+exits 0.
+- (b) `Denied.aum` imports `clock_gettime`; the **compile** is refused with
+`LFI-2001: Denied: function 'main' calls forbidden host symbol 'clock_gettime'`
+and no `module.cps` is written, so nothing can be loaded around the gate.
+- (c) `Fuel.aum` loops forever; with `[limits] fuel = 100` the host dies on
+SIGABRT (status 134) with `Austral: Fuel budget exhausted (calls)`.
+- (d) `Oob.aum` reads through a reference to address 4096, which no mapping of
+the cell owns; with `--lfi-sandbox` the read names `__sandbox_load`, the
+clamped access lands in the arena and the host exits 0 instead of faulting.
+- (e) the same workload under `[limits] isolate = "process"` returns through
+the exec'd `cps_worker`, and the fuel module under the same limit is no longer
+a host abort: the worker dies and the host answers `LFI-7003: the isolated
+worker exited with status -1 before returning a result`, exiting 1.
+
+Still open, and stated by the script on every run: L7's *sealed*-arena half
+(`memfd` seals, `PR_SET_SPECULATION_CTRL`, W^X transition, watchdog) lives in
+`../termux-app` and needs a device; this host exercises the exec'd worker, not
+the seal. `verify-invariants` runs the script and reports a missing compiler,
+`modhost`, bridge `.so` or `cps_worker` as an explained `[gap]`.
 
 ---
 

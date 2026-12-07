@@ -1,0 +1,21 @@
+-- L8 (a): a module that computes a real workload. The entry runs a loop and
+-- checks its own result, so the transcript is an execution, not a load.
+module body Workload is
+    function sumTo(n: Int32): Int32 is
+        var total: Int32 := 0;
+        var i: Int32 := 1;
+        while i <= n do
+            total := total + i;
+            i := i + 1;
+        end while;
+        return total;
+    end;
+
+    function main(): ExitCode is
+        let total: Int32 := sumTo(1000);
+        if total = 500500 then
+            return ExitSuccess();
+        end if;
+        return ExitFailure();
+    end;
+end module body.

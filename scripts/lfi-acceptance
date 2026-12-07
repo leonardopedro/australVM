@@ -1,0 +1,280 @@
+#!/usr/bin/env bash
+# lfi-acceptance — L8's end-to-end acceptance transcripts.
+#
+# One run, five behaviours, each from a module in `examples/lfi-acceptance/`
+# compiled by this tree's own `austral` and hosted by `modhost`:
+#
+#   (a) Workload.aum     computes a loop and checks its result  -> executes
+#   (b) Denied.aum       calls a raw host symbol               -> LFI-2001 at L1,
+#                                                                no CPS written
+#   (c) Fuel.aum         never returns                         -> SIGABRT (134),
+#                                                                "Fuel budget
+#                                                                exhausted"
+#   (d) Oob.aum          reads at an address it does not own    -> clamped by
+#                                                                `__sandbox_load`,
+#                                                                host survives
+#   (e) Workload/Fuel    under `[limits] isolate = "process"`    -> runs in the
+#                                                                exec'd cps_worker;
+#                                                                the same overrun
+#                                                                is LFI-7003, not
+#                                                                a host abort
+#
+# Each case prints `[pass]` or `[fail]` with the observed line, so the
+# transcript is the evidence. The sealed-arena/device half of L7 is **not**
+# measured here (it lives in termux-app); the run says so instead of claiming it.
+#
+#   scripts/lfi-acceptance
+#   AUSTRAL_BIN=… LFI_MODHOST=… scripts/lfi-acceptance
+#
+# Exit: 0 every case held; 1 a case failed; 2 the compiler, modhost or worker is
+# not built here (reported by `verify-invariants` as an explained `[gap]`).
+set -u
+
+root="$(cd "$(dirname "$0")/.." && pwd)"
+sources="$root/examples/lfi-acceptance"
+
+austral="${AUSTRAL_BIN:-$root/austral}"
+bridge="$root/libaustral_cranelift_bridge.so"
+[ -f "$bridge" ] || bridge="$root/safestos/cranelift/target/release/libaustral_cranelift_bridge.so"
+bridge_dir="$(dirname "$bridge")"
+
+modhost="${LFI_MODHOST:-}"
+if [ -z "$modhost" ]; then
+    for candidate in "$root/safestos/cranelift/target/release/modhost" \
+        "$root/safestos/cranelift/target/debug/modhost"; do
+        if [ -x "$candidate" ]; then modhost="$candidate"; break; fi
+    done
+fi
+
+worker="${AUSTRALVM_CPS_WORKER:-}"
+if [ -z "$worker" ]; then
+    for candidate in "$root/safestos/cranelift/target/release/cps_worker" \
+        "$root/safestos/cranelift/target/debug/cps_worker"; do
+        if [ -x "$candidate" ]; then worker="$candidate"; break; fi
+    done
+fi
+
+missing=""
+[ -x "$austral" ] || missing="$missing austral"
+[ -f "$bridge" ] || missing="$missing bridge-so"
+[ -n "$modhost" ] && [ -x "$modhost" ] || missing="$missing modhost"
+[ -n "$worker" ] && [ -x "$worker" ] || missing="$missing cps_worker"
+if [ -n "$missing" ]; then
+    echo "[gap] lfi-acceptance: not built here:$missing (make all / make bridge, or AUSTRAL_BIN/LFI_MODHOST/AUSTRALVM_CPS_WORKER)" >&2
+    exit 2
+fi
+export AUSTRALVM_CPS_WORKER="$worker"
+
+sandbox_base=4294967296
+sandbox_limit=8388608
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+
+passes=0
+fails=0
+pass() {
+    printf '[pass] %s\n' "$*"
+    passes=$((passes + 1))
+}
+fail() {
+    printf '[fail] %s\n' "$*"
+    [ -n "${1:-}" ] && [ -s "${show:-/dev/null}" ] && sed 's/^/       /' "$show" | tail -8
+    fails=$((fails + 1))
+}
+
+# compile <dir> <source> <entrypoint> [flags…] — the compiler runs with the case
+# directory as cwd, so its `calltree.html` lands in scratch, not in the tree.
+compile() {
+    local dir="$1" src="$2" entry="$3"
+    shift 3
+    (
+        cd "$dir" &&
+            LD_LIBRARY_PATH="$bridge_dir${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+                AVM_SANDBOX_BASE="$sandbox_base" AVM_SANDBOX_LIMIT="$sandbox_limit" \
+                "$austral" compile "$src" --entrypoint="$entry" --use-cps-jit \
+                --target-type=c --emit-cps=module.cps --output=module.c "$@"
+    ) >"$dir/compile.log" 2>&1
+}
+
+# manifest <dir> <name> <entry> <fuel> [limits lines…]
+manifest() {
+    local dir="$1" name="$2" entry="$3" fuel="$4"
+    shift 4
+    {
+        printf '[module]\n'
+        printf 'name = "%s"\n' "$name"
+        printf 'version = "0.1.0"\n'
+        printf 'archetypes = ["austral_cps"]\n'
+        printf 'archetype = "austral_cps"\n'
+        printf 'entry = "%s"\n\n' "$entry"
+        printf '[limits]\n'
+        printf 'fuel = %s\n' "$fuel"
+        for line in "$@"; do printf '%s\n' "$line"; done
+        printf '\n[grants]\nkernel = []\n'
+    } >"$dir/module.toml"
+}
+
+# host <dir> [args…] — one call through modhost; stdout+stderr and the status
+# are the transcript, so an abort (134) is observable rather than swallowed.
+host() {
+    local dir="$1"
+    shift
+    LD_LIBRARY_PATH="$bridge_dir${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+        "$modhost" host "$dir" "$@"
+}
+
+# ── (a) a real workload ─────────────────────────────────────────────────────
+dir="$work/a"
+mkdir -p "$dir"
+show="$dir/compile.log"
+if compile "$dir" "$sources/Workload.aum" Workload:main --allow-all; then
+    manifest "$dir" workload main 1000000
+    show="$dir/run.log"
+    out="$(host "$dir" --call main 2>&1)"
+    rc=$?
+    printf '%s\n' "$out" >"$show"
+    if [ "$rc" -eq 0 ] && printf '%s' "$out" | grep -q "loaded 'workload'" &&
+        printf '%s' "$out" | grep -q '^main: '; then
+        pass "L8(a) a real workload executes: $(printf '%s' "$out" | grep '^main: ' | head -1)"
+    else
+        fail "L8(a) the workload did not execute (status $rc)"
+    fi
+else
+    fail "L8(a) the workload did not compile"
+fi
+
+# ── (b) a forbidden symbol is refused at L1 ─────────────────────────────────
+dir="$work/b"
+mkdir -p "$dir"
+show="$dir/compile.log"
+compile "$dir" "$sources/Denied.aum" Denied:main
+rc=$?
+if [ "$rc" -ne 0 ] && grep -q 'LFI-2001' "$show" &&
+    grep -q "forbidden host symbol 'clock_gettime'" "$show" && [ ! -s "$dir/module.cps" ]; then
+    pass "L8(b) a forbidden symbol is refused at L1: $(grep -o 'LFI-2001: .*' "$show" | head -1 | cut -c1-96)…"
+else
+    fail "L8(b) the forbidden symbol was not refused as LFI-2001 with no CPS written (status $rc)"
+fi
+
+# ── (c) a fuel overrun is killed ────────────────────────────────────────────
+dir="$work/c"
+mkdir -p "$dir"
+show="$dir/compile.log"
+if compile "$dir" "$sources/Fuel.aum" Fuel:main --allow-all; then
+    manifest "$dir" fuel main 100
+    show="$dir/run.log"
+    out="$(host "$dir" --call main 2>&1)"
+    rc=$?
+    printf '%s\n' "$out" >"$show"
+    if [ "$rc" -eq 134 ] && printf '%s' "$out" | grep -q 'Austral: Fuel budget exhausted'; then
+        pass "L8(c) a fuel overrun is killed: status $rc, $(printf '%s' "$out" | grep -o 'Austral: Fuel budget exhausted[^)]*)' | head -1)"
+    else
+        fail "L8(c) the fuel overrun was not a SIGABRT with the budget message (status $rc)"
+    fi
+else
+    fail "L8(c) the fuel module did not compile"
+fi
+
+# ── (d) an out-of-arena read stays in the arena ─────────────────────────────
+dir="$work/d"
+mkdir -p "$dir"
+show="$dir/compile.log"
+if compile "$dir" "$sources/Oob.aum" Oob:main --allow-all --lfi-sandbox; then
+    manifest "$dir" oob main 1000000 'arena_bytes = 65536'
+    show="$dir/run.log"
+    out="$(host "$dir" --call main 2>&1)"
+    rc=$?
+    printf '%s\n' "$out" >"$show"
+    if [ "$rc" -eq 0 ] && printf '%s' "$out" | grep -q "loaded 'oob'" &&
+        printf '%s' "$out" | grep -q '^main: ' &&
+        grep -q '__sandbox_load' "$dir/module.cps"; then
+        pass "L8(d) an out-of-arena read is clamped by __sandbox_load; the host survives (status 0)"
+    else
+        fail "L8(d) the out-of-arena read was not clamped by the sandbox (status $rc)"
+    fi
+else
+    fail "L8(d) the out-of-arena module did not compile"
+fi
+
+# ── (e) the entry runs in an isolated worker ────────────────────────────────
+dir="$work/e"
+mkdir -p "$dir"
+show="$dir/compile.log"
+if compile "$dir" "$sources/Workload.aum" Workload:main --allow-all; then
+    manifest "$dir" workload_worker main 1000000 'isolate = "process"'
+    show="$dir/run.log"
+    out="$(host "$dir" --call main 2>&1)"
+    rc=$?
+    printf '%s\n' "$out" >"$show"
+    if [ "$rc" -eq 0 ] && printf '%s' "$out" | grep -q '^main: '; then
+        pass "L8(e) the entry runs in the exec'd cps_worker (status 0, $(basename "$worker"))"
+    else
+        fail "L8(e) the exec'd worker entry did not return (status $rc)"
+    fi
+else
+    fail "L8(e) the workload did not compile for the worker run"
+fi
+
+# The same overrun that aborted the host in (c) must be a *report* here: the
+# worker dies, the host lives and answers LFI-7003.
+dir="$work/e2"
+mkdir -p "$dir"
+show="$dir/compile.log"
+if compile "$dir" "$sources/Fuel.aum" Fuel:main --allow-all; then
+    manifest "$dir" fuel_worker main 100 'isolate = "process"'
+    show="$dir/run.log"
+    out="$(host "$dir" --call main 2>&1)"
+    rc=$?
+    printf '%s\n' "$out" >"$show"
+    if [ "$rc" -eq 1 ] && printf '%s' "$out" | grep -q 'LFI-700[0-9]' &&
+        printf '%s' "$out" | grep -q 'isolated worker'; then
+        pass "L8(e) the overrun is the worker's: $(printf '%s' "$out" | grep -o 'LFI-700[0-9]: [^,]*' | head -1), the host survives"
+    else
+        fail "L8(e) the worker overrun was not reported as LFI-700x (status $rc)"
+    fi
+else
+    fail "L8(e) the fuel module did not compile for the worker run"
+fi
+
+# ── (e) the worker staged beside the binary ─────────────────────────────────
+# L7's deployment layout: `austral`, `modhost`, `cps_worker` and the bridge
+# `.so` in one directory, no cargo tree. `isolation::worker_path` probes beside
+# the executable first, so the staged run must succeed with
+# `AUSTRALVM_CPS_WORKER` unset — and must *stop* succeeding when the sibling
+# worker is moved away, which is what proves the sibling (not the release-dir
+# fallback) was the one used.
+stage="$work/stage"
+mkdir -p "$stage"
+cp "$austral" "$modhost" "$worker" "$bridge" "$stage"/
+show="$work/stage-positive.log"
+out="$(cd "$stage" && env -u AUSTRALVM_CPS_WORKER LD_LIBRARY_PATH="$stage" \
+    "$stage/modhost" host "$work/e" --call main 2>&1)"
+rc=$?
+printf '%s\n' "$out" >"$show"
+if [ "$rc" -eq 0 ] && printf '%s' "$out" | grep -q '^main: '; then
+    pass "L8(e) the exec'd worker is found beside the binary, with the release fallback unset"
+else
+    fail "L8(e) the staged layout did not run the worker (status $rc)"
+fi
+
+mv "$stage/$(basename "$worker")" "$stage/worker.away"
+show="$work/stage-negative.log"
+out="$(cd "$stage" && env -u AUSTRALVM_CPS_WORKER LD_LIBRARY_PATH="$stage" \
+    "$stage/modhost" host "$work/e" --call main 2>&1)"
+rc=$?
+printf '%s\n' "$out" >"$show"
+mv "$stage/worker.away" "$stage/$(basename "$worker")"
+if [ "$rc" -ne 0 ] && printf '%s' "$out" | grep -q 'LFI-7003' &&
+    printf '%s' "$out" | grep -q 'cps_worker'; then
+    pass "L8(e) with the sibling moved away the run is refused: the worker is the staged one"
+else
+    fail "L8(e) removing the sibling worker did not refuse the run (status $rc) — the staged claim is unmeasured"
+fi
+
+echo "  [gap] L7's sealed-arena half (memfd seals, W^X, watchdog) is in termux-app and needs a device; this host exercises the exec'd worker, not the seal" >&2
+
+if [ "$fails" -ne 0 ]; then
+    echo "lfi-acceptance: $fails of $((passes + fails)) transcript(s) failed" >&2
+    exit 1
+fi
+echo "lfi-acceptance: L8 (a)–(e) hold ($passes transcripts; sealed arena not measured here)"

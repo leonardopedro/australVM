@@ -213,17 +213,39 @@ pub fn call_exec(
         .stdout(Stdio::null())
         .stderr(Stdio::inherit());
     // Only these three descriptors survive the exec; everything else the host
-    // holds stays the host's. `dup2` clears CLOEXEC on the destination.
+    // holds stays the host's. All three sources were created `*_CLOEXEC`, so
+    // the destination has to be a *copy* to lose that flag; two things make
+    // the obvious `dup2` loop wrong. `dup2(from, to)` returns without touching
+    // anything when `from == to`, leaving the destination CLOEXEC, so a memfd
+    // that already sits on fd 3 (the host had nothing else open) was closed by
+    // `execve` and the worker aborted on a descriptor the loader had reused
+    // (LFI-7003). And a copy onto 3/4/5 may close a number another source is
+    // still waiting on, so the order of a direct loop could not be right for
+    // every placement. Stage the three aside first, then place them: the
+    // staged copies are never in 3..=5, so no copy can clobber a source.
+    const STAGED_FIRST: libc::c_int = 10;
     unsafe {
         command.pre_exec(move || {
-            for (from, to) in [
-                (cps_fd, WORKER_CPS_FD),
-                (arena_fd, WORKER_ARENA_FD),
-                (result_w, WORKER_RESULT_FD),
-            ] {
+            let mut staged = [0 as libc::c_int; 3];
+            for (slot, from) in staged
+                .iter_mut()
+                .zip([cps_fd, arena_fd, result_w])
+            {
+                let copy = libc::fcntl(from, libc::F_DUPFD, STAGED_FIRST);
+                if copy < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                *slot = copy;
+            }
+            for (from, to) in staged
+                .into_iter()
+                .zip([WORKER_CPS_FD, WORKER_ARENA_FD, WORKER_RESULT_FD])
+            {
                 if libc::dup2(from, to) < 0 {
                     return Err(io::Error::last_os_error());
                 }
+                // `dup2` cleared CLOEXEC on `to`; the aside copy has no job.
+                libc::close(from);
             }
             Ok(())
         });

@@ -40,6 +40,8 @@ libaustral_cranelift_bridge.so
 # Root compiler binary (built by `make`/`make bridge`; CI uploads it as an
 # ephemeral artifact, never checked out and used directly)
 /austral
+/cps_worker
+/modhost
 
 # Docs/planning artifacts
 docs/history/

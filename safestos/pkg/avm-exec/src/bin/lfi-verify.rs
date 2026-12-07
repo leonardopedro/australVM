@@ -4,6 +4,7 @@
 //! lfi-verify [--no-bti] <cell.avm> …
 //! lfi-verify --selftest
 //! lfi-verify --emit-fixtures <dir>
+//! lfi-verify --dump-text <cell.avm>
 //! ```
 //!
 //! A cell path prints one `ok …` line per cell on success and the refusal on
@@ -20,6 +21,10 @@
 //! (`scripts/lfi-aarch64-crosscheck` disassembles them with GNU objdump and
 //! compares its verdict on the supervisor/system-register property and on the
 //! direct-branch property with the scan's).
+//!
+//! `--dump-text <cell>` writes the cell's text section to standard output — the
+//! bytes property 4/5 scan — so an independent disassembler can read a *real*
+//! cell, not only the synthesized fixtures.
 
 use avm_exec::cell_builder::{build_cell, AvceDoc, AvceFn, AvceReloc, BuildCell};
 use avm_exec::verify::{padded_len, verify_cell, VerifyOptions, LFI_VERIFY};
@@ -29,7 +34,7 @@ const SEED: [u8; 32] = [3u8; 32];
 
 fn usage() -> ! {
     eprintln!(
-        "usage: lfi-verify [--no-bti] <cell.avm> … | lfi-verify --selftest | lfi-verify --emit-fixtures <dir>"
+        "usage: lfi-verify [--no-bti] <cell.avm> … | lfi-verify --selftest | lfi-verify --emit-fixtures <dir> | lfi-verify --dump-text <cell.avm>"
     );
     std::process::exit(2)
 }
@@ -39,6 +44,7 @@ fn main() {
     let mut require_bti = true;
     let mut selftest = false;
     let mut emit_fixtures: Option<String> = None;
+    let mut dump_text: Option<String> = None;
     let mut cells: Vec<String> = Vec::new();
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -46,6 +52,10 @@ fn main() {
             "--selftest" => selftest = true,
             "--emit-fixtures" => match args.next() {
                 Some(dir) => emit_fixtures = Some(dir),
+                None => usage(),
+            },
+            "--dump-text" => match args.next() {
+                Some(path) => dump_text = Some(path),
                 None => usage(),
             },
             "-h" | "--help" => usage(),
@@ -69,6 +79,13 @@ fn main() {
             std::process::exit(2);
         }
         std::process::exit(emit_fixtures_to(&dir));
+    }
+    if let Some(path) = dump_text {
+        if !cells.is_empty() {
+            eprintln!("lfi-verify: --dump-text takes one cell path");
+            std::process::exit(2);
+        }
+        std::process::exit(dump_text_to(&path));
     }
     if cells.is_empty() {
         usage();
@@ -355,6 +372,38 @@ fn fixtures() -> Vec<Fixture> {
             Expect::Refuse("uk_absent"),
         ),
     ]
+}
+
+/// Write the cell's text section to stdout. The container is parsed, not
+/// verified: a caller that wants both runs `verify_cell` as well (the
+/// crosscheck classifies the refusal and then dumps the bytes the scan read).
+fn dump_text_to(path: &str) -> i32 {
+    use std::io::Write;
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            eprintln!("lfi-verify: cannot read {path}: {error}");
+            return 2;
+        }
+    };
+    let view = match avm_exec::CellView::parse(&bytes) {
+        Ok(view) => view,
+        Err(error) => {
+            eprintln!("{path}: LFI-4003: container: {error}");
+            return 1;
+        }
+    };
+    let mut out = std::io::stdout().lock();
+    if let Err(error) = out.write_all(view.text).and_then(|()| out.flush()) {
+        eprintln!("lfi-verify: cannot write the text section: {error}");
+        return 1;
+    }
+    eprintln!(
+        "lfi-verify: dumped arch={} text={} byte(s)",
+        view.arch_str().unwrap_or("unknown"),
+        view.text.len()
+    );
+    0
 }
 
 fn run_selftest() -> i32 {

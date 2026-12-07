@@ -4259,8 +4259,14 @@ check "LFI: the loader admits a .avm cell through lfi-verify before relocating i
         && grep -q 'fn a_direct_branch_that_leaves_the_text_is_refused' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
         && grep -q 'outside this cell' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
         && grep -q 'fn emit_fixtures_to' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q 'fn dump_text_to' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
         && test -x '$repo_root/scripts/lfi-object-check' \
-        && test -x '$repo_root/scripts/lfi-aarch64-crosscheck'"
+        && test -x '$repo_root/scripts/lfi-aarch64-crosscheck' \
+        && test -x '$repo_root/scripts/lfi-acceptance' \
+        && test -f '$repo_root/examples/lfi-acceptance/Workload.aum' \
+        && test -f '$repo_root/examples/lfi-acceptance/Denied.aum' \
+        && test -f '$repo_root/examples/lfi-acceptance/Fuel.aum' \
+        && test -f '$repo_root/examples/lfi-acceptance/Oob.aum'"
 
 if _lfi_object_report=$(bash "$repo_root/scripts/lfi-object-check" 2>&1); then
     check "LFI: lfi-object-check admits its cells and refuses its controls (L4)" true
@@ -4279,8 +4285,12 @@ fi
 # and their text sections; `scripts/lfi-aarch64-crosscheck` disassembles those
 # with GNU objdump and requires its own forbidden/clean/leaves verdict to equal
 # the scan's on every fixture that reaches property 4 or 5, then blinds itself
-# and requires the comparison to catch it. Missing objdump or a missing verifier
-# is a `[gap]`.
+# and requires the comparison to catch it. It then reads **real** cells — the
+# tree's `*.avm`, or one built from `examples/lfi-ring` through the tree's own
+# austral + `cps2cell` + `avm-pkg` — through `lfi-verify --dump-text`, so the
+# agreement is measured on emitted text and not only on synthesized words; a
+# host without that toolchain says so and stays fixture-only. Missing objdump or
+# a missing verifier is a `[gap]`.
 if _lfi_cross_report=$(bash "$repo_root/scripts/lfi-aarch64-crosscheck" 2>&1); then
     check "LFI: an independent AArch64 disassembly agrees with the scan (L4)" true
 else
@@ -4290,6 +4300,24 @@ else
     else
         echo "$_lfi_cross_report" | sed 's/^/    /'
         check "LFI: an independent AArch64 disassembly agrees with the scan (L4)" false
+    fi
+fi
+
+# L8: the acceptance transcripts. One script runs a workload, a forbidden
+# symbol (L1, `LFI-2001`), a fuel overrun (SIGABRT), a clamped out-of-arena read
+# (L3, `__sandbox_load`) and the same entry under `isolate = "process"` (L7,
+# `LFI-7003` with the host alive), each from `examples/lfi-acceptance/`. It needs
+# the built compiler, `modhost`, the bridge `.so` and `cps_worker`, so a host
+# without them is an explained `[gap]`, never a pass.
+if _lfi_accept_report=$(bash "$repo_root/scripts/lfi-acceptance" 2>&1); then
+    check "LFI: L8's acceptance transcripts (a)–(e) hold (L8)" true
+else
+    _lfi_accept_rc=$?
+    if [ "$_lfi_accept_rc" -eq 2 ]; then
+        gap "LFI: lfi-acceptance needs a built austral, modhost, bridge .so and cps_worker (${_lfi_accept_report##*$'\n'})"
+    else
+        echo "$_lfi_accept_report" | sed 's/^/    /'
+        check "LFI: L8's acceptance transcripts (a)–(e) hold (L8)" false
     fi
 fi
 
