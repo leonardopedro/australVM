@@ -63,8 +63,13 @@ on:
       - 'scripts/pkg-stages/**'
       - 'stdlib/pkg/**'
 
+# One group per commit, not per ref: GitHub keeps at most one *pending* run per
+# group, so a ref-wide group let a superseding push drop this (path-filtered,
+# tens-of-minutes) run before it ever started and the commit got no verdict.
+# PRs still collapse to one group per PR, where the newest commit is the one
+# that matters.
 concurrency:
-  group: pkg-chain-${{ github.ref }}
+  group: pkg-chain-${{ github.event_name }}-${{ github.event.pull_request.number || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:

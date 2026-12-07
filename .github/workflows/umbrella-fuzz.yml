@@ -74,8 +74,11 @@ on:
 # run is cancelled, a `master` push queues instead so the weekly evidence
 # completes, and the event name is in the group so a push cannot drop the
 # pending scheduled run.
+# One group per commit, not per ref: GitHub keeps at most one *pending* run per
+# group, and a superseding push drops the older pending one, so a commit that
+# only touches `fuzz/` could be skipped entirely. PRs keep one group per PR.
 concurrency:
-  group: umbrella-fuzz-${{ github.event_name }}-${{ github.ref }}
+  group: umbrella-fuzz-${{ github.event_name }}-${{ github.event.pull_request.number || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:

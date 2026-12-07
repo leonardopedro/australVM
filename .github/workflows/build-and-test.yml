@@ -43,18 +43,26 @@ env:
 # runs were `cancelled`, 4 succeeded, and the green runs needed an 80–99 minute
 # window). A full run takes ~80 min, so cancelling on master's push cadence
 # kills every run before `jit-stack`/`nix-pkg` finish and the branch never gets a
-# verdict. GitHub keeps at most one *pending* run per group, so a newer push
-# still drops an intermediate pending one — what changes is that a run already
-# in flight is never killed, so master gets a completed verdict per window.
+# verdict.
+#
+# Queuing under one ref-wide group was still not enough: GitHub keeps at most
+# one *pending* run per group and drops the older pending one when another run
+# joins. On 2026-12-07 #630–#638 (`6b4a7ae63`..`9ecda5017`) were all `cancelled`
+# with zero jobs while #625 held the group for 3 h 45 min, so nine commits landed
+# with no verdict at all. Keying the group on the pushed commit gives every push
+# its own group, where nothing can supersede a queued run: each commit
+# eventually starts and reports. Pull requests keep one group per PR, where
+# `cancel-in-progress` is the intent — only the newest commit matters.
 concurrency:
-  group: build-and-test-${{ github.ref }}
+  group: build-and-test-${{ github.event_name }}-${{ github.event.pull_request.number || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-  # The queue is only as good as the bound on the run in it: `make test` (the
-  # suite alone since 2026-12-07) lands in minutes, and the long pole is the
-  # `drift-controls` job — 23 whole gate runs, measured 101-121 min on
-  # 2026-12-06 — which holds the group for ~2 h. That makes its step and job
-  # `timeout-minutes` load-bearing for every *other* push, not just for the run
-  # that overruns.
+  # Survival has a price: runs for different commits now overlap where the
+  # ref-wide group used to serialise them. The bridge build is the step that
+  # felt that before (24.9 min with three runs in flight against 17.6 min
+  # alone, 2026-11-24), so it keeps its headroom under the 240-minute job
+  # ceiling. The long pole is still `drift-controls` — 23 whole gate runs,
+  # measured 101-121 min on 2026-12-06 — whose `timeout-minutes` bound is what
+  # stops a wedged sweep from delaying every later commit's verdict.
 
 jobs:
   # ── Upstream OCaml CI, migrated from nix-shell (23.05) to the flake ─
