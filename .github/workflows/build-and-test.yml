@@ -944,6 +944,29 @@ jobs:
           cargo fetch --locked --manifest-path safestos/adapter-rt/Cargo.toml
           cargo fetch --locked --manifest-path safestos/cranelift/Cargo.toml
 
+      - name: Budget selftest
+        run: python3 scripts/umbrella-budget selftest
+
+      # Measure every phase here first, so a probe that stopped printing its
+      # metrics fails the job on any host. The comparison against the committed
+      # baseline is only meaningful on the host that recorded it: a mismatch is
+      # exit 2, reported as a gap, never silently passed.
+      - name: Budget probes and check
+        run: |
+          set -e
+          cargo build --offline --locked --manifest-path umbrella/Cargo.toml
+          python3 scripts/umbrella-budget measure --phase all --runs 3 \
+            --write "$RUNNER_TEMP/umbrella-budget.tsv"
+          set +e
+          python3 scripts/umbrella-budget check
+          status=$?
+          set -e
+          if [ "$status" -eq 2 ]; then
+            echo "::warning title=umbrella budget::committed baseline is recorded for another host; probes ran, comparison skipped"
+            exit 0
+          fi
+          exit "$status"
+
       - name: Release gate
         run: |
           set -o pipefail

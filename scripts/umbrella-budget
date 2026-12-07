@@ -18,16 +18,22 @@ subset so a regression is a command result instead of a remembered number:
            (no surviving worker, no scratch leak) plus six in-process adapter
            generation reloads, whose per-generation fd/scratch growth is
            measured by the handles suite.
+  throughput  filesystem write and loopback send MiB/s through a real
+           buffer wrapper and its direct provider symbol, from the ignored
+           `budget_throughput` suite.
 
 `measure` prints a TSV block; `--write` stores it. `check` re-measures and
 compares against a committed baseline: time and latency get a factor, RSS a
-smaller one, and the fd/temp bounds are ceilings (a leak of one scratch entry
-fails). A different host is exit 2, never a silent comparison.
+smaller one, throughput a floor (a large drop fails), and the fd/temp bounds
+are ceilings (a leak of one scratch entry fails). A different host is exit 2,
+never a silent comparison. `selftest` proves a probe that stops printing its
+metrics is a failure rather than a quietly smaller measurement.
 
 Usage:
-  scripts/umbrella-budget measure [--phase build|latency|soak|all] [--runs N]
-                                  [--write FILE]
+  scripts/umbrella-budget measure [--phase build|latency|soak|churn|throughput|all]
+                                  [--runs N] [--write FILE]
   scripts/umbrella-budget check [--baseline FILE] [--runs N]
+  scripts/umbrella-budget selftest
 
 Exit: 0 measured/pass, 1 a budget regressed, 2 usage or missing prerequisite.
 """
@@ -55,6 +61,9 @@ DEFAULT_BASELINE = os.path.join(ROOT, "docs", "data", "umbrella", "budget.tsv")
 TIME_FACTOR = 2.0
 LATENCY_FACTOR = 1.5
 RSS_FACTOR = 1.25
+# Throughput is a floor, not a ceiling: the measured value must stay at least
+# this fraction of the baseline.
+THROUGHPUT_FACTOR = 0.5
 
 UNIT = {
     "build_rscrate_cold_s": "s",
@@ -72,6 +81,10 @@ UNIT = {
     "callback_direct_ns_per_call": "ns/call",
     "callback_adapter_ns_per_call": "ns/call",
     "callback_adapter_overhead_ns_per_call": "ns/call",
+    "fs_write_direct_mib_s": "MiB/s",
+    "fs_write_adapter_mib_s": "MiB/s",
+    "net_send_direct_mib_s": "MiB/s",
+    "net_send_adapter_mib_s": "MiB/s",
     "soak_run_wall_s": "s",
     "soak_peak_rss_kib": "KiB",
     "soak_peak_fds": "fds",
@@ -127,6 +140,10 @@ FACTOR = {
     "callback_direct_ns_per_call": LATENCY_FACTOR,
     "callback_adapter_ns_per_call": LATENCY_FACTOR,
     "callback_adapter_overhead_ns_per_call": LATENCY_FACTOR,
+    "fs_write_direct_mib_s": THROUGHPUT_FACTOR,
+    "fs_write_adapter_mib_s": THROUGHPUT_FACTOR,
+    "net_send_direct_mib_s": THROUGHPUT_FACTOR,
+    "net_send_adapter_mib_s": THROUGHPUT_FACTOR,
     "soak_run_wall_s": TIME_FACTOR,
     "soak_peak_rss_kib": RSS_FACTOR,
     "pkg05_cancel_peak_fds": 1.5,
@@ -186,11 +203,42 @@ LATENCY_PROBES = (
     ("handles", "handle"),
     ("callbacks_retained", "callback"),
 )
+LATENCY_FIELDS = ("%s_direct_ns_per_call", "%s_adapter_ns_per_call",
+                  "%s_adapter_overhead_ns_per_call")
+
+THROUGHPUT_FIELDS = (
+    "fs_write_direct_mib_s",
+    "fs_write_adapter_mib_s",
+    "net_send_direct_mib_s",
+    "net_send_adapter_mib_s",
+)
+
+
+class ProbeError(RuntimeError):
+    """A probe ran but stopped printing a metric it is required to print."""
+
+
+def probe_metrics(text, kind, fields):
+    """Parse `budget name=value` lines, refusing a probe that went quiet.
+
+    A missing metric is a broken measurement, not a smaller one: returning
+    only what was found would let a probe regress into silence and still
+    `check` green against the rows it used to print.
+    """
+    found = {}
+    for name, value in re.findall(r"^budget ([a-z_]+)=([0-9.]+)$", text, re.M):
+        found[name] = float(value)
+    missing = [name for name in fields if name not in found]
+    if missing:
+        raise ProbeError(
+            "the %s probe printed no %s" % (kind, ", ".join(missing))
+        )
+    return [(name, found[name]) for name in fields]
 
 
 def latency_phase(scratch):
     manifest = os.path.join(UMBRELLA_DIR, "Cargo.toml")
-    found = {}
+    rows = []
     for binary, kind in LATENCY_PROBES:
         rec = run(
             ["cargo", "test", "--offline", "--locked", "--manifest-path",
@@ -198,20 +246,68 @@ def latency_phase(scratch):
              "adapter_crossing_latency_is_measured"],
             cwd=UMBRELLA_DIR,
         )
-        for name, value in re.findall(
-            r"^budget ([a-z_]+)=([0-9.]+)$", rec.stdout + rec.stderr, re.M
-        ):
-            found[name] = float(value)
-        needed = ("%s_direct_ns_per_call" % kind,
-                  "%s_adapter_ns_per_call" % kind,
-                  "%s_adapter_overhead_ns_per_call" % kind)
-        missing = [name for name in needed if name not in found]
-        if missing:
-            raise RuntimeError(
-                "the %s latency probe printed no %s; stdout:\n%s"
-                % (kind, ", ".join(missing), rec.stdout[-2000:])
-            )
-    return [(name, found[name]) for name in UNIT if name in found]
+        fields = tuple(field % kind for field in LATENCY_FIELDS)
+        rows += probe_metrics(rec.stdout + rec.stderr, kind, fields)
+    return rows
+
+
+def throughput_phase(scratch):
+    manifest = os.path.join(UMBRELLA_DIR, "Cargo.toml")
+    rec = run(
+        ["cargo", "test", "--offline", "--locked", "--manifest-path",
+         manifest, "--test", "budget_throughput", "--", "--ignored",
+         "--nocapture", "adapter_throughput_is_measured"],
+        cwd=UMBRELLA_DIR,
+    )
+    return probe_metrics(rec.stdout + rec.stderr, "throughput",
+                         THROUGHPUT_FIELDS)
+
+
+def selftest():
+    checks = []
+
+    for kind in ("scalar", "buffer", "handle", "callback"):
+        fields = tuple(field % kind for field in LATENCY_FIELDS)
+        good = "".join("budget %s=1.000\n" % field for field in fields)
+        try:
+            rows = probe_metrics(good, kind, fields)
+            checks.append(("the %s probe shape passes" % kind, len(rows) == 3))
+        except ProbeError:
+            checks.append(("the %s probe shape passes" % kind, False))
+
+        quiet = ""
+        try:
+            probe_metrics(quiet, kind, fields)
+            checks.append(("a silent %s probe is red" % kind, False))
+        except ProbeError as exc:
+            checks.append(("a silent %s probe is red" % kind,
+                           fields[1] in str(exc)))
+
+        partial = "".join("budget %s=1.000\n" % field
+                          for field in fields if field != fields[1])
+        try:
+            probe_metrics(partial, kind, fields)
+            checks.append(("a %s probe missing one metric is red" % kind, False))
+        except ProbeError as exc:
+            checks.append(("a %s probe missing one metric is red" % kind,
+                           fields[1] in str(exc)))
+
+    try:
+        rows = probe_metrics(
+            "".join("budget %s=1.000\n" % field for field in THROUGHPUT_FIELDS),
+            "throughput", THROUGHPUT_FIELDS)
+        checks.append(("the throughput probe shape passes", len(rows) == 4))
+    except ProbeError:
+        checks.append(("the throughput probe shape passes", False))
+
+    for name, ok in checks:
+        print("[%s] selftest: %s" % ("pass" if ok else "fail", name))
+    failed = sum(1 for _, ok in checks if not ok)
+    if failed:
+        print("umbrella-budget: %d selftest check(s) failed" % failed)
+        return 1
+    print("umbrella-budget: %d selftest check(s), all hold" % len(checks))
+    return 0
 
 
 def _proc_tree(pid):
@@ -411,6 +507,8 @@ def measure(phase, runs):
             rows += soak_phase(runs)
         if phase in ("churn", "all"):
             rows += churn_phase(runs)
+        if phase in ("throughput", "all"):
+            rows += throughput_phase(scratch)
         return rows
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
@@ -466,6 +564,11 @@ def check(baseline_path, runs):
         return 2
     try:
         measured = dict(measure("all", runs))
+    except ProbeError as exc:
+        # The probe ran but no longer reports its metric: that is a regression
+        # in the measurement, not a missing prerequisite.
+        print("umbrella-budget: %s" % exc)
+        return 1
     except RuntimeError as exc:
         print("umbrella-budget: %s" % exc)
         return 2
@@ -487,6 +590,10 @@ def check(baseline_path, runs):
         if name in EXACT_CEILING:
             ok = got <= want
             limit = "<= %g" % want
+        elif name.endswith("_mib_s"):
+            floor = want * FACTOR[name]
+            ok = got >= floor
+            limit = ">= %g (baseline %g / %g)" % (floor, want, FACTOR[name])
         else:
             limit = "<= %g (baseline %g x %g)" % (
                 want * FACTOR[name], want, FACTOR[name])
@@ -507,15 +614,19 @@ def main(argv):
     sub = parser.add_subparsers(dest="mode", required=True)
     m = sub.add_parser("measure")
     m.add_argument("--phase",
-                   choices=("build", "latency", "soak", "churn", "all"),
+                   choices=("build", "latency", "soak", "churn", "throughput",
+                            "all"),
                    default="all")
     m.add_argument("--runs", type=int, default=3)
     m.add_argument("--write")
     c = sub.add_parser("check")
     c.add_argument("--baseline", default=DEFAULT_BASELINE)
     c.add_argument("--runs", type=int, default=3)
+    sub.add_parser("selftest")
     args = parser.parse_args(argv)
 
+    if args.mode == "selftest":
+        return selftest()
     if args.mode == "check":
         return check(args.baseline, args.runs)
     if args.runs < 1:

@@ -4173,6 +4173,12 @@ callback dispatch (retained), 1,000,000 calls
   direct      17.889 ns/call
   adapter    302.420 ns/call
   overhead   284.531 ns/call
+fs write through a buffer wrapper, 64 KiB x 512 calls
+  direct   10929.417 MiB/s
+  adapter  11339.966 MiB/s
+loopback send through a buffer wrapper, 64 KiB x 512 calls
+  direct    2882.034 MiB/s
+  adapter   2850.284 MiB/s
 soak, 3 supervised Demo generations
   wall        4.297 s/run (median)
   peak RSS    410132 KiB (process tree)
@@ -4225,12 +4231,32 @@ callback path is the expensive one by design — 284.5 ns of overhead is the
 generation check plus the trampoline — while buffer and handle crossings cost
 about one extra indirect call (~57–60 ns).
 
-**Not measured yet.** fs/net end-to-end throughput. Cancellation churn covers
-the supervised deadline path, not a mid-generation in-process abort (the
-synchronous call model has no such cancellation). The budgets are a single-host
-tripwire, not a cross-platform guarantee, and they are not yet wired into
-`make test`/CI because a shared runner's timing would be compared with this
-host's baseline.
+**File and network end-to-end throughput (2026-12-07).** The ignored
+`budget_throughput` suite exports `avm_fs_sink` and `avm_net_sink` from a real
+provider `cdylib`, renders both buffer wrappers, and sends 64 KiB per call
+(512 timed calls after 32 warm-up) into an open file and into a loopback
+receiver that drains the exact byte count. Both report direct-symbol and
+adapter MiB/s; measured 10929/11340 MiB/s for the file and 2882/2850 MiB/s for
+loopback (direct/adapter), in `budget.tsv`. These are host numbers — the file
+path's writeback and loopback's stack are not comparable across machines — so
+`check` treats them as floors at half the baseline, unlike the latency
+ceilings. That completes U30 item 1's measurement list.
+
+`umbrella-budget selftest` (13 checks, green) feeds the parser a full probe
+shape and, for scalar, buffer, handle and callback, a silent probe and a probe
+missing one metric; each quiet case must raise naming the missing metric. A
+probe that stops printing is therefore exit 1 from `check`, not a quietly
+smaller measurement.
+
+The budget is wired into the dispatch-only release job: it measures every phase
+on the runner (so a broken probe fails on any host) and then compares against
+the committed baseline, reporting a host mismatch as an `::warning` gap rather
+than a pass. That job is unexecuted until its first dispatch.
+
+**Not covered.** Cancellation churn exercises the supervised deadline path, not
+a mid-generation in-process abort (the synchronous call model has no such
+cancellation), and the budgets are a single-host tripwire, not a cross-platform
+guarantee.
 
 **Release gate (2026-12-07).** `scripts/umbrella-release-gate` requires, from
 one run, the pinned census, 100% of required cases (per lane), exactly ten

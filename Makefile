@@ -417,6 +417,10 @@ budget:
 budget-check:
 	python3 scripts/umbrella-budget check
 
+.PHONY: budget-selftest
+budget-selftest:
+	python3 scripts/umbrella-budget selftest
+
 .PHONY: release-gate
 release-gate:
 	python3 scripts/umbrella-release-gate

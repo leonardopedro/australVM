@@ -2586,9 +2586,9 @@ native platform, which is U27's host, not this one.
 cold/warm/no-change, scalar crossing latency against the direct call, and a
 supervised-generation soak with RSS/fd/tmp bounds; a measured baseline is
 committed; the release gate requires the pinned census, 100% required cases and
-10/10 mutation controls, and is wired as a dispatch-only CI job. Scalar, buffer,
-handle and callback crossing latency are measured; fs/net end-to-end throughput
-remains). **Depends:** U18/U22/U23/U25/U29.
+10/10 mutation controls, and is wired as a dispatch-only CI job. All four
+crossing latencies and fs/net end-to-end throughput are measured, so item 1 is
+closed; the budget is wired into that dispatch job). **Depends:** U18/U22/U23/U25/U29.
 **Cases:** PKG05, FS08, RUN02/RUN07/RUN08.
 **Files:** **new** bounded benchmark/soak script, release evidence summary.
 
@@ -2635,8 +2635,8 @@ in-process adapter generations built and loaded by the ignored
 adapter scratch directory per generation (the images and their guards live to
 process exit by design, so the bound is per-generation, not zero). `PKG05`
 passes in 24.9 s; the required census is 58 cases across 8 lanes. Still open:
-fs/net end-to-end throughput, and wiring the budget into CI once a runner
-baseline is recorded there.
+recording a per-host CI baseline (the dispatch job measures on the runner and
+reports the committed baseline's host mismatch as a gap).
 
 **Landed 2026-12-07 (item 1, crossing latency).** Every transport now has an
 ignored `adapter_crossing_latency_is_measured` probe in the suite that owns it —
@@ -2647,8 +2647,23 @@ direct provider symbol against the generated wrapper and prints direct, adapter
 and overhead ns/call; the script budgets all twelve rows at 1.5x. Measured
 medians (Linux aarch64): scalar 16.584/72.785 ns, buffer 113.510/170.668 ns,
 handle 132.756/193.141 ns, callback 17.889/302.420 ns (direct/adapter), all
-`[pass]` under `make budget-check`. fs/net end-to-end throughput is the
-remaining item-1 measurement.
+`[pass]` under `make budget-check`.
+
+**Landed 2026-12-07 (item 1, fs/net throughput).** The ignored
+`budget_throughput` suite exports `avm_fs_sink`/`avm_net_sink` from a provider
+`cdylib`, renders their real buffer wrappers, and pushes 64 KiB per call for 512
+timed calls (32 warm-up) into an open file and a loopback receiver that drains
+the exact byte count. It reports direct and adapter MiB/s: measured
+10929/11340 MiB/s file and 2882/2850 MiB/s loopback. Throughput is budgeted as
+a floor (0.5x baseline), not a ceiling; the latency rows keep their 1.5x
+ceilings. `umbrella-budget selftest` (13 checks) proves a buffer, handle or
+callback probe that stops printing — silent or one metric short — is red and
+names the missing metric, and `check` maps that to exit 1. The dispatch-only
+release job now runs the selftest, measures every phase on the runner (so a
+broken probe fails on any host), then compares against the committed baseline,
+reporting a host mismatch as a warning gap rather than a pass. Item 1 is
+complete; the remaining U30 work is per-host CI baselines and item 3's
+fault-handling/package checks.
 
 **Landed 2026-12-07 (item 3, the release gate).** `scripts/umbrella-release-gate`
 is the conjunction the plan names. It runs `test-umbrella --census` and then
