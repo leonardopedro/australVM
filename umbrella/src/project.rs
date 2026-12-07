@@ -130,6 +130,11 @@ pub struct CapabilityRoot {
     /// `rename`, or `all`). Required: a root without stated rights would be an
     /// implicit all-rights grant.
     pub rights: String,
+    /// FS08: the live-usage bound for this root. Unlike `quota_bytes`, this is
+    /// occupancy, not lifetime writes: replacing a file charges its growth and
+    /// deleting one frees its bytes. Absent means no per-root live quota.
+    #[serde(default)]
+    pub live_quota_bytes: Option<u64>,
 }
 
 /// D09/U19: the capabilities the running instance gets. Stated in the document
@@ -155,6 +160,10 @@ pub struct Capabilities {
     /// Absent means no quota.
     #[serde(default)]
     pub quota_bytes: Option<u64>,
+    /// FS08: the live-usage bound for the state directory (root 0). Absent
+    /// means no per-root live quota there.
+    #[serde(default)]
+    pub state_live_quota_bytes: Option<u64>,
     /// Exactly the peers the instance may address. Empty means none.
     #[serde(default)]
     pub peers: Vec<String>,
@@ -326,11 +335,12 @@ pub fn install_capabilities(
     let net_policy = caps
         .net_policy(project_dir)
         .map_err(|e| format!("cannot construct capabilities: {e}"))?;
-    let set = austral_cranelift_bridge::capstd_mod::caps::InstanceCaps::new_with_grants(
+    let set = austral_cranelift_bridge::capstd_mod::caps::InstanceCaps::new_with_live_quotas(
         module.to_string(),
         &state_dir,
         caps.peers.clone(),
         state_rights,
+        caps.state_live_quota_bytes,
         roots,
         caps.quota_bytes,
     )
@@ -420,6 +430,7 @@ impl Capabilities {
             grants.push(RootGrant {
                 root: path.to_string(),
                 rights,
+                live_quota: root.live_quota_bytes,
             });
         }
         Ok(grants)
@@ -530,6 +541,7 @@ pub fn parse(path: &Path, text: &str) -> Result<Project, String> {
             "rights",
             "roots",
             "quota_bytes",
+            "state_live_quota_bytes",
             "peers",
             "network",
         ],
@@ -552,7 +564,7 @@ pub fn parse(path: &Path, text: &str) -> Result<Project, String> {
             reject_unknown(
                 root,
                 &format!("capabilities.roots[{i}]."),
-                &["path", "rights"],
+                &["path", "rights", "live_quota_bytes"],
                 &mut unknown,
             );
         }
@@ -1046,9 +1058,10 @@ mod tests {
             "rights": "read,list",
             "roots": [
                 {"path": "data", "rights": "read"},
-                {"path": "cache", "rights": "read,write,create"}
+                {"path": "cache", "rights": "read,write,create", "live_quota_bytes": 1024}
             ],
-            "quota_bytes": 4096
+            "quota_bytes": 4096,
+            "state_live_quota_bytes": 2048
         }
     }"#;
 
@@ -1093,6 +1106,7 @@ mod tests {
             FsRights::READ.union(FsRights::LIST)
         );
         assert_eq!(caps.quota_bytes, Some(4096));
+        assert_eq!(caps.state_live_quota_bytes, Some(2048));
         let roots = caps.root_grants().unwrap();
         assert_eq!(roots.len(), 2);
         assert_eq!(roots[1].root, "cache");
@@ -1102,6 +1116,43 @@ mod tests {
                 .union(FsRights::WRITE)
                 .union(FsRights::CREATE)
         );
+        // FS08: each root carries its own live bound; one that names none has
+        // no per-root quota.
+        assert_eq!(roots[0].live_quota, None);
+        assert_eq!(roots[1].live_quota, Some(1024));
+    }
+
+    /// FS08: the document's live quotas are not only parsed — they reach the
+    /// installed set, on the state root and on each declared root.
+    #[test]
+    fn the_documents_live_quotas_reach_the_installed_capability_set() {
+        let doc = parse(p(), WITH_CAPS).expect("right-scoped capabilities");
+        let caps = doc.capabilities.expect("capabilities block");
+        let dir = std::env::temp_dir().join(format!(
+            "umbrella_live_quota_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("scratch dir");
+        let instance = 0xffff_0000_0000_0000u64
+            | (std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos() as u64
+                & 0x0000_ffff_ffff_ffff);
+        install_capabilities("demo", &caps, &dir, instance).expect("install capabilities");
+        let set = austral_cranelift_bridge::capstd_mod::caps::caps_for(instance)
+            .expect("the set is installed");
+        // Index 0 is the state directory; the document's `data` root becomes
+        // index 1 (no live bound) and `cache` index 2 (1024 bytes).
+        assert_eq!(set.root_live_usage(0), Some((0, Some(2048))));
+        assert_eq!(set.root_live_usage(1), Some((0, None)));
+        assert_eq!(set.root_live_usage(2), Some((0, Some(1024))));
+        austral_cranelift_bridge::capstd_mod::caps::uninstall(instance);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

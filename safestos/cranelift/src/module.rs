@@ -51,6 +51,11 @@ pub struct ModuleManifest {
     /// names a narrower one. Capability handles are opened with exactly these
     /// rights, so `read` cannot imply `write` or `create`.
     pub fs_root_rights: Vec<(String, crate::capstd_mod::caps::FsRights)>,
+    /// FS08: the live-usage quota each `[grants] fs` entry names, in the same
+    /// order as `fs_root_rights` (so the two are read together). `None` means
+    /// the root has no per-root live quota; the cumulative `max_write_bytes`
+    /// still applies.
+    pub fs_root_live: Vec<(String, Option<u64>)>,
     pub net_grants: Vec<String>,
     /// U20: the address ranges a dialed name must resolve into. Every resolved
     /// address is checked, so an endpoint name alone is not a permission to
@@ -336,22 +341,23 @@ impl ModuleManifest {
         // not silently widen or narrow what the module can do.
         let mut fs_grants: Vec<String> = Vec::new();
         let mut fs_root_rights: Vec<(String, crate::capstd_mod::caps::FsRights)> = Vec::new();
+        let mut fs_root_live: Vec<(String, Option<u64>)> = Vec::new();
         if let Some(entries) = v
             .get("grants")
             .and_then(|g| g.get("fs"))
             .and_then(|f| f.as_array())
         {
             for (index, entry) in entries.iter().enumerate() {
-                let (root, rights) = match entry {
+                let (root, rights, live_quota) = match entry {
                     toml::Value::String(root) => {
-                        (root.clone(), crate::capstd_mod::caps::FsRights::ALL)
+                        (root.clone(), crate::capstd_mod::caps::FsRights::ALL, None)
                     }
                     toml::Value::Table(table) => {
                         for key in table.keys() {
-                            if key != "root" && key != "rights" {
+                            if key != "root" && key != "rights" && key != "live_quota_bytes" {
                                 return Err(format!(
                                     "[grants] fs[{index}] has unknown key {key:?} \
-                                     (expected root, rights)"
+                                     (expected root, rights, live_quota_bytes)"
                                 ));
                             }
                         }
@@ -372,7 +378,23 @@ impl ModuleManifest {
                                 })?;
                         let rights = crate::capstd_mod::caps::FsRights::parse(text)
                             .map_err(|e| format!("[grants] fs[{index}] ({root}): {e}"))?;
-                        (root, rights)
+                        // FS08: an optional live-usage quota. A negative or
+                        // non-integer value is refused rather than ignored.
+                        let live_quota = match table.get("live_quota_bytes") {
+                            None => None,
+                            Some(value) => Some(
+                                value
+                                    .as_integer()
+                                    .and_then(|n| u64::try_from(n).ok())
+                                    .ok_or_else(|| {
+                                        format!(
+                                            "[grants] fs[{index}] ({root}) `live_quota_bytes` \
+                                             must be a non-negative integer"
+                                        )
+                                    })?,
+                            ),
+                        };
+                        (root, rights, live_quota)
                     }
                     other => {
                         return Err(format!(
@@ -382,7 +404,8 @@ impl ModuleManifest {
                     }
                 };
                 fs_grants.push(root.clone());
-                fs_root_rights.push((root, rights));
+                fs_root_rights.push((root.clone(), rights));
+                fs_root_live.push((root, live_quota));
             }
         }
         let net_grants = v
@@ -450,6 +473,7 @@ impl ModuleManifest {
             resources,
             fs_grants,
             fs_root_rights,
+            fs_root_live,
             net_grants,
             net_ranges,
             net_ca,
@@ -1005,18 +1029,43 @@ impl ModuleHost {
                             |acc, (_, rights)| acc.union(*rights),
                         )
                 };
+                // FS08: a live quota named on a state-directory entry bounds
+                // the state root; more than one is read as the tightest, since
+                // a looser duplicate must not widen it.
+                let live_at = |index: usize| {
+                    handle
+                        .manifest
+                        .fs_root_live
+                        .get(index)
+                        .and_then(|(_, live)| *live)
+                };
+                let state_live_quota = handle
+                    .manifest
+                    .fs_root_rights
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, (root, _))| {
+                        let root = root.trim();
+                        root.is_empty() || root == "."
+                    })
+                    .filter_map(|(index, _)| live_at(index))
+                    .min();
                 let root_grants: Vec<crate::capstd_mod::caps::RootGrant> = handle
                     .manifest
                     .fs_root_rights
                     .iter()
-                    .filter(|(root, _)| {
+                    .enumerate()
+                    .filter(|(_, (root, _))| {
                         let root = root.trim();
                         !(root.is_empty() || root == ".")
                     })
-                    .map(|(root, rights)| crate::capstd_mod::caps::RootGrant {
-                        root: root.trim().to_string(),
-                        rights: *rights,
-                    })
+                    .map(
+                        |(index, (root, rights))| crate::capstd_mod::caps::RootGrant {
+                            root: root.trim().to_string(),
+                            rights: *rights,
+                            live_quota: live_at(index),
+                        },
+                    )
                     .collect();
                 // U20: the network grant becomes a policy, not an ambient
                 // socket. An empty `[grants] net` issues no policy at all; a
@@ -1059,11 +1108,12 @@ impl ModuleHost {
                         }
                     }
                 };
-                match crate::capstd_mod::caps::InstanceCaps::new_with_grants(
+                match crate::capstd_mod::caps::InstanceCaps::new_with_live_quotas(
                     handle.manifest.name.clone(),
                     &state_dir,
                     peers,
                     state_rights,
+                    state_live_quota,
                     root_grants,
                     handle.manifest.max_write_bytes,
                 ) {
@@ -1966,6 +2016,30 @@ fn fs_grants_do_not_escalate(old: &ModuleManifest, new: &ModuleManifest) -> Resu
             Some(_) => {}
         }
     }
+    // FS08: a live quota is a bound, so a swap may lower it but not raise or
+    // drop it. Adding one where the old manifest had none is a narrowing.
+    let old_live: std::collections::HashMap<&str, Option<u64>> = old
+        .fs_root_live
+        .iter()
+        .map(|(root, quota)| (root.as_str(), *quota))
+        .collect();
+    for (root, live) in &new.fs_root_live {
+        let old_live = old_live.get(root.as_str()).copied().flatten();
+        match (old_live, *live) {
+            (Some(old), None) => {
+                return Err(format!(
+                    "UK-4001 swap rejected: new module drops the {old}-byte live quota on '{root}'"
+                ))
+            }
+            (Some(old), Some(new_live)) if new_live > old => {
+                return Err(format!(
+                    "UK-4001 swap rejected: new module widens the live quota on '{root}' from \
+                     {old} to {new_live} bytes"
+                ))
+            }
+            _ => {}
+        }
+    }
     match (old.max_write_bytes, new.max_write_bytes) {
         (Some(old), None) => Err(format!(
             "UK-4001 swap rejected: new module drops the {old}-byte write quota"
@@ -2120,6 +2194,24 @@ memory_bytes = 134217728
             manifest("{ root = \"data\", rights = \"read\" }", "").fs_root_rights[0].1,
             FsRights::READ
         );
+
+        // FS08: a live quota may be lowered or added (both narrower), never
+        // raised or dropped (both wider).
+        let live = |bytes: &str| {
+            ModuleManifest::from_toml_str(&format!(
+                "[module]\nname = \"m\"\n\n[grants]\nfs = [{{ root = \"data\", \
+                 rights = \"read,write\", live_quota_bytes = {bytes} }}]"
+            ))
+            .expect("manifest parses")
+        };
+        assert!(fs_grants_do_not_escalate(&live("2048"), &live("1024")).is_ok());
+        let error = fs_grants_do_not_escalate(&live("1024"), &live("2048")).unwrap_err();
+        assert!(error.contains("widens the live quota on 'data'"), "{error}");
+        let dropped = manifest("{ root = \"data\", rights = \"read,write\" }", "");
+        let error = fs_grants_do_not_escalate(&live("1024"), &dropped).unwrap_err();
+        assert!(error.contains("drops the 1024-byte live quota"), "{error}");
+        // Adding a bound where the old grant had none is a narrowing.
+        assert!(fs_grants_do_not_escalate(&dropped, &live("1024")).is_ok());
     }
 
     /// U20: the manifest carries the endpoint list, the address ranges, the

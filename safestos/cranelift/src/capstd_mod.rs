@@ -265,12 +265,24 @@ pub mod caps {
         fd: std::os::unix::io::OwnedFd,
         /// Diagnostics only; never used to address a file.
         label: PathBuf,
+        /// FS08: the live-usage bound this root's handles carry. Unlike the
+        /// cumulative write quota, this figure tracks what the root currently
+        /// holds: replacing a file charges only its growth and deleting one
+        /// refunds its bytes.
+        live_quota: Option<u64>,
+        /// Bytes written through this root's handles and not since deleted or
+        /// replaced. Handles share the root, so they share the figure. It is
+        /// this capability's accounting, not a scan of the directory: a file
+        /// placed there by another process is invisible to it.
+        used: std::sync::atomic::AtomicU64,
     }
 
     #[cfg(not(unix))]
     #[derive(Debug)]
     struct RootDir {
         label: PathBuf,
+        live_quota: Option<u64>,
+        used: std::sync::atomic::AtomicU64,
     }
 
     #[cfg(unix)]
@@ -292,6 +304,8 @@ pub mod caps {
                     return Ok(Self {
                         fd: unsafe { std::os::unix::io::OwnedFd::from_raw_fd(fd) },
                         label,
+                        live_quota: None,
+                        used: std::sync::atomic::AtomicU64::new(0),
                     });
                 }
                 let error = std::io::Error::last_os_error();
@@ -309,7 +323,103 @@ pub mod caps {
         }
 
         fn from_fd(fd: std::os::unix::io::OwnedFd, label: PathBuf) -> Self {
-            Self { fd, label }
+            Self {
+                fd,
+                label,
+                live_quota: None,
+                used: std::sync::atomic::AtomicU64::new(0),
+            }
+        }
+
+        /// Give this root a live-usage quota. Handles opened on it afterwards
+        /// (and every handle sharing the same `Arc`) charge against it.
+        fn with_live_quota(mut self, quota: Option<u64>) -> Self {
+            self.live_quota = quota;
+            self
+        }
+
+        /// Bytes this root's handles currently account as live: writes minus
+        /// the bytes they replaced, deleted or renamed away.
+        fn live_used(&self) -> u64 {
+            self.used.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        /// Reserve `replacing` bytes' worth of a write that will add `added`
+        /// bytes, charging only the growth. Returns the previous figure so a
+        /// failed write can put it back; on success it stays charged.
+        ///
+        /// The caller holds the capability table's lock, so the read-and-store
+        /// below cannot race another operation on this set.
+        fn reserve_live(&self, replacing: u64, added: u64) -> Result<u64, FsError> {
+            let previous = self.live_used();
+            let next = previous.saturating_sub(replacing).saturating_add(added);
+            if let Some(quota) = self.live_quota {
+                if next > quota {
+                    return Err(FsError::TooLarge(format!(
+                        "write of {added} bytes replacing {replacing} would take {} to {next} live \
+                         bytes, past its {quota}-byte live quota",
+                        self.label.display()
+                    )));
+                }
+            }
+            self.used.store(next, std::sync::atomic::Ordering::SeqCst);
+            Ok(previous)
+        }
+
+        /// Undo a reservation a failed write never used.
+        fn restore_live(&self, previous: u64) {
+            self.used
+                .store(previous, std::sync::atomic::Ordering::SeqCst);
+        }
+
+        /// Refund bytes a delete removed, saturating at zero: the accounting
+        /// never goes negative even if a file's size changed outside this set.
+        fn release_live(&self, bytes: u64) {
+            let mut current = self.live_used();
+            loop {
+                let next = current.saturating_sub(bytes);
+                match self.used.compare_exchange_weak(
+                    current,
+                    next,
+                    std::sync::atomic::Ordering::SeqCst,
+                    std::sync::atomic::Ordering::SeqCst,
+                ) {
+                    Ok(_) => return,
+                    Err(actual) => current = actual,
+                }
+            }
+        }
+
+        /// The size of the regular file at `relative`, or 0 when there is none.
+        /// A symlink or a non-file is refused with the same answer opening it
+        /// for write would give, so the quota check happens before a truncating
+        /// open and never destroys bytes it then refuses.
+        fn file_size(&self, relative: &str) -> Result<u64, FsError> {
+            use std::os::unix::io::AsRawFd;
+            let parts = components(relative)?;
+            // A missing parent is "no existing bytes" too: a create-only right
+            // makes those directories. A symlink or non-directory component is
+            // still refused here, before anything is opened for write.
+            let (dir, name) = match self.parent(&parts, relative, false) {
+                Ok(pair) => pair,
+                Err(FsError::NotFound(_)) => return Ok(0),
+                Err(error) => return Err(error),
+            };
+            let stat = match stat_at(dir.as_raw_fd(), &name, relative) {
+                Ok(stat) => stat,
+                Err(FsError::NotFound(_)) => return Ok(0),
+                Err(error) => return Err(error),
+            };
+            match stat.st_mode & libc::S_IFMT {
+                libc::S_IFREG => Ok(u64::try_from(stat.st_size).unwrap_or(0)),
+                libc::S_IFLNK => Err(FsError::Escape(format!(
+                    "path '{relative}' is a symlink; a capability does not follow one"
+                ))),
+                _ => Err(FsError::NotFile(format!(
+                    "{} is not a regular file",
+                    self.label.join(relative).display()
+                ))),
+            }
         }
 
         fn duplicate(&self) -> Result<std::os::unix::io::OwnedFd, FsError> {
@@ -537,6 +647,10 @@ pub mod caps {
             }
             let rc = unsafe { libc::unlinkat(dir.as_raw_fd(), name.as_ptr(), 0) };
             if rc == 0 {
+                // FS08: the deleted bytes no longer occupy the root, so the
+                // live figure gives them back. (The cumulative write quota is
+                // deliberately not refunded: it measures work, not occupancy.)
+                self.release_live(u64::try_from(stat.st_size).unwrap_or(0));
                 Ok(())
             } else {
                 Err(system_error(
@@ -738,8 +852,33 @@ pub mod caps {
                     label.display()
                 )));
             }
-            Ok(Self { label })
+            Ok(Self {
+                label,
+                live_quota: None,
+                used: std::sync::atomic::AtomicU64::new(0),
+            })
         }
+
+        fn with_live_quota(mut self, quota: Option<u64>) -> Self {
+            self.live_quota = quota;
+            self
+        }
+
+        fn live_used(&self) -> u64 {
+            self.used.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        fn file_size(&self, _: &str) -> Result<u64, FsError> {
+            Err(unsupported_host())
+        }
+
+        fn reserve_live(&self, _: u64, _: u64) -> Result<u64, FsError> {
+            Err(unsupported_host())
+        }
+
+        fn restore_live(&self, _: u64) {}
+
+        fn release_live(&self, _: u64) {}
 
         fn read_file(&self, _: &str, _: usize) -> Result<Vec<u8>, FsError> {
             Err(unsupported_host())
@@ -817,6 +956,9 @@ pub mod caps {
     pub struct RootGrant {
         pub root: String,
         pub rights: FsRights,
+        /// FS08: the live-usage bound this root's handles carry. `None` means
+        /// no per-root quota (the cumulative write quota still applies).
+        pub live_quota: Option<u64>,
     }
 
     #[derive(Debug, Default)]
@@ -877,12 +1019,30 @@ pub mod caps {
             roots: Vec<RootGrant>,
             quota: Option<u64>,
         ) -> Result<Self, String> {
+            Self::new_with_live_quotas(module, state_dir, peers, state_rights, None, roots, quota)
+        }
+
+        /// [`InstanceCaps::new_with_grants`], plus a live-usage quota for the
+        /// state directory (index 0) and each extra root's own
+        /// [`RootGrant::live_quota`]. The cumulative `quota` is unchanged and
+        /// still applies to every root; a live quota bounds what one root
+        /// holds at a time, so deleting a file frees room for the next write.
+        pub fn new_with_live_quotas(
+            module: impl Into<String>,
+            state_dir: &Path,
+            peers: Vec<String>,
+            state_rights: FsRights,
+            state_live_quota: Option<u64>,
+            roots: Vec<RootGrant>,
+            quota: Option<u64>,
+        ) -> Result<Self, String> {
             std::fs::create_dir_all(state_dir)
                 .map_err(|e| format!("cannot create state dir {}: {e}", state_dir.display()))?;
             let root = std::fs::canonicalize(state_dir)
                 .map_err(|e| format!("cannot resolve state dir {}: {e}", state_dir.display()))?;
             let state = RootDir::open(root.clone())
-                .map_err(|e| format!("cannot open state dir {}: {e}", root.display()))?;
+                .map_err(|e| format!("cannot open state dir {}: {e}", root.display()))?
+                .with_live_quota(state_live_quota);
             let state = Arc::new(state);
             let mut opened = vec![RootSlot {
                 dir: state.clone(),
@@ -907,7 +1067,10 @@ pub mod caps {
                             ))
                         }
                     };
-                    Arc::new(RootDir::from_fd(fd, root.join(grant.root.trim())))
+                    Arc::new(
+                        RootDir::from_fd(fd, root.join(grant.root.trim()))
+                            .with_live_quota(grant.live_quota),
+                    )
                 };
                 #[cfg(not(unix))]
                 let dir = {
@@ -1040,6 +1203,14 @@ pub mod caps {
         /// The rights a handle opened on `index` would carry.
         pub fn root_rights(&self, index: usize) -> Option<FsRights> {
             self.roots.get(index).map(|slot| slot.rights)
+        }
+
+        /// FS08: the live bytes this root's handles account for, and the quota
+        /// they are held to (`None` when the root has no live quota).
+        pub fn root_live_usage(&self, index: usize) -> Option<(u64, Option<u64>)> {
+            self.roots
+                .get(index)
+                .map(|slot| (slot.dir.live_used(), slot.dir.live_quota))
         }
 
         /// Open a directory handle rooted at `relative_root` inside the state
@@ -1268,7 +1439,15 @@ pub mod caps {
                 // The quota is charged before the descriptor is opened, so a
                 // refused write never truncates or creates the target.
                 self.charge(data.len())?;
+                // FS08: charge the live figure for the file this write replaces
+                // (0 for a new one), before the truncating open. A refused
+                // write leaves both the file and the figure untouched; the
+                // reservation is taken inside the closure so every refusal
+                // below refunds it.
+                let mut previous_live = None;
                 let written = (|| -> Result<u64, FsError> {
+                    let replaced = root.file_size(relative)?;
+                    previous_live = Some(root.reserve_live(replaced, data.len() as u64)?);
                     let file = if can_write {
                         match root.open_for_write(relative) {
                             Ok(file) => file,
@@ -1309,6 +1488,9 @@ pub mod caps {
                     Ok(data.len() as u64)
                 })();
                 if written.is_err() {
+                    if let Some(previous) = previous_live {
+                        root.restore_live(previous);
+                    }
                     self.refund(data.len());
                 }
                 written
@@ -2454,6 +2636,7 @@ mod fs_tests {
             vec![RootGrant {
                 root: "tree".to_string(),
                 rights: FsRights::READ.union(FsRights::LIST),
+                live_quota: None,
             }],
             None,
         )
@@ -2509,6 +2692,7 @@ mod fs_tests {
             vec![RootGrant {
                 root: "../outside".to_string(),
                 rights: FsRights::READ,
+                live_quota: None,
             }],
             None,
         )
@@ -2527,6 +2711,7 @@ mod fs_tests {
                 vec![RootGrant {
                     root: "link".to_string(),
                     rights: FsRights::READ,
+                    live_quota: None,
                 }],
                 None,
             )
@@ -2569,6 +2754,86 @@ mod fs_tests {
         ));
         assert_eq!(read(&caps, handle, "b.txt").unwrap(), b"5");
         assert_eq!(caps.written(), 5);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// FS08: a live quota bounds what a root holds *now*. Replacing a file
+    /// charges only its growth, deleting refunds its bytes, renaming inside the
+    /// root moves none, and every root keeps its own figure and its own bound.
+    /// The cumulative quota above is deliberately different: it never refunds.
+    #[test]
+    fn a_live_quota_tracks_occupancy_and_refuses_before_replacing() {
+        use super::caps::RootGrant;
+        let base = scratch("live_quota");
+        let (_seed_caps, state_dir) = state(&base);
+        let caps = InstanceCaps::new_with_live_quotas(
+            "fs_mod",
+            &state_dir,
+            Vec::new(),
+            FsRights::ALL,
+            Some(10),
+            vec![RootGrant {
+                root: "tree".to_string(),
+                rights: FsRights::ALL,
+                live_quota: Some(4),
+            }],
+            None,
+        )
+        .unwrap();
+        let state = caps.open_root(0).unwrap();
+        let tree = caps.open_root(1).unwrap();
+
+        caps.write(state, "fs_mod", "a.txt", b"12345678").unwrap();
+        assert_eq!(caps.root_live_usage(0), Some((8, Some(10))));
+        // Replacing an 8-byte file with 6 bytes charges only the shrinkage.
+        caps.write(state, "fs_mod", "a.txt", b"123456").unwrap();
+        assert_eq!(caps.root_live_usage(0), Some((6, Some(10))));
+
+        // Growth past the quota is refused before the truncating open, so the
+        // old bytes and the live figure both stand.
+        assert!(matches!(
+            caps.write(state, "fs_mod", "a.txt", b"12345678901"),
+            Err(FsError::TooLarge(_))
+        ));
+        assert_eq!(read(&caps, state, "a.txt").unwrap(), b"123456");
+        assert_eq!(caps.root_live_usage(0), Some((6, Some(10))));
+
+        // A refused open (a directory is not a file) refunds its reservation.
+        std::fs::create_dir_all(state_dir.join("dir")).unwrap();
+        assert!(matches!(
+            caps.write(state, "fs_mod", "dir", b"x"),
+            Err(FsError::NotFile(_))
+        ));
+        assert_eq!(caps.root_live_usage(0), Some((6, Some(10))));
+
+        // Filling exactly to the bound is allowed; a delete frees the room the
+        // next write needs.
+        caps.write(state, "fs_mod", "b.txt", b"1234").unwrap();
+        assert_eq!(caps.root_live_usage(0), Some((10, Some(10))));
+        assert!(matches!(
+            caps.write(state, "fs_mod", "c.txt", b"x"),
+            Err(FsError::TooLarge(_))
+        ));
+        caps.delete(state, "fs_mod", "a.txt").unwrap();
+        assert_eq!(caps.root_live_usage(0), Some((4, Some(10))));
+        caps.write(state, "fs_mod", "c.txt", b"1234").unwrap();
+        assert_eq!(caps.root_live_usage(0), Some((8, Some(10))));
+
+        // A rename inside the root changes no occupancy.
+        caps.rename(state, "fs_mod", "c.txt", "d.txt").unwrap();
+        assert_eq!(caps.root_live_usage(0), Some((8, Some(10))));
+
+        // The extra root has its own figure and its own bound; filling it does
+        // not touch the state root's.
+        caps.write(tree, "fs_mod", "t.txt", b"1234").unwrap();
+        assert_eq!(caps.root_live_usage(1), Some((4, Some(4))));
+        assert!(matches!(
+            caps.write(tree, "fs_mod", "t.txt", b"12345"),
+            Err(FsError::TooLarge(_))
+        ));
+        assert_eq!(read(&caps, tree, "t.txt").unwrap(), b"1234");
+        assert_eq!(caps.root_live_usage(0), Some((8, Some(10))));
 
         let _ = std::fs::remove_dir_all(&base);
     }
@@ -2835,7 +3100,8 @@ mod fs_tests {
     fn manifest_fs_grants_carry_rights() {
         let manifest = crate::module::ModuleManifest::from_toml_str(
             "[module]\nname = \"m\"\n\n[grants]\nfs = [\"data/\", \
-             { root = \"cache/\", rights = \"read, list\" }]\n\n[limits]\nmax_write_bytes = 1024\n",
+             { root = \"cache/\", rights = \"read, list\", live_quota_bytes = 512 }]\n\n\
+             [limits]\nmax_write_bytes = 1024\n",
         )
         .unwrap();
         assert_eq!(manifest.fs_grants, vec!["data/", "cache/"]);
@@ -2847,6 +3113,10 @@ mod fs_tests {
             manifest.fs_root_rights[1],
             ("cache/".to_string(), FsRights::READ.union(FsRights::LIST))
         );
+        // FS08: the live quota travels with the same entry, and a plain string
+        // grant names none.
+        assert_eq!(manifest.fs_root_live[0], ("data/".to_string(), None));
+        assert_eq!(manifest.fs_root_live[1], ("cache/".to_string(), Some(512)));
         assert_eq!(manifest.max_write_bytes, Some(1024));
 
         for (document, needle) in [
@@ -2867,6 +3137,11 @@ mod fs_tests {
             (
                 "[module]\nname = \"m\"\n\n[grants]\nfs = [42]",
                 "path string",
+            ),
+            (
+                "[module]\nname = \"m\"\n\n[grants]\nfs = [{ root = \"data/\", \
+                 rights = \"read\", live_quota_bytes = -1 }]",
+                "must be a non-negative integer",
             ),
         ] {
             let error = crate::module::ModuleManifest::from_toml_str(document)

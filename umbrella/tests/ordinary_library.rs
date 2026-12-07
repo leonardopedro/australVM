@@ -427,6 +427,7 @@ fn an_ordinary_library_is_reachable_through_checked_adapters() {
     let grants = vec![RootGrant {
         root: "data".to_string(),
         rights: FsRights::READ,
+        live_quota: None,
     }];
     let caps = InstanceCaps::new_with_grants(
         "ordinary_lib",

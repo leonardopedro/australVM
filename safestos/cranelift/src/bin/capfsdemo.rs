@@ -56,6 +56,7 @@ fn run(dir: &Path) -> Result<(), String> {
         vec![RootGrant {
             root: "data".to_string(),
             rights: FsRights::READ,
+            live_quota: None,
         }],
         None,
     )?;

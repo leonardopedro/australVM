@@ -2177,7 +2177,23 @@ documented fallback on kernels without `renameat2`).
 string is the historical all-rights grant, a table without `rights` is refused.
 `[limits] max_write_bytes` is the cumulative write quota. The project document
 adds `capabilities.rights`, `capabilities.roots` (`{ path, rights }`, relative
-to `state_dir`) and `capabilities.quota_bytes`, all validated by name. A
+to `state_dir`) and `capabilities.quota_bytes`, all validated by name.
+
+**FS08 — per-root live usage.** A root may also name a live-usage quota, which
+bounds what it *holds now* rather than the writes it has ever accepted: the
+manifest spells it as `live_quota_bytes` in the `{ root, rights, … }` table, and
+the project document as `capabilities.state_live_quota_bytes` (root 0) or
+`roots[].live_quota_bytes`. `InstanceCaps` keeps one counter per root, shared by
+every handle that names it (`root_live_usage(index)` reads it): a write charges
+`new_len − replaced_len`, so replacing a file charges only its growth; a delete
+refunds its bytes; a rename inside the root moves none; and a write refused by
+the quota restores the figure before the truncating open, so the old bytes and
+the accounting both stand. This is per capability set, not a directory scan: a
+file placed under the root by another process is invisible to it. The
+cumulative `max_write_bytes` is unchanged and still never refunds; a live quota
+follows the same swap rule as the other grants, so lowering it (or adding one
+where the old grant named none) is a narrowing and raising or dropping it is an
+escalation. A
 hot-swap may narrow these grants but not widen them: a new path, a new right on
 an existing path, a dropped quota or a larger one is refused with UK-4001.
 `revoke(handle)` and `revoke_all()` are checked before every syscall and every
@@ -2194,7 +2210,11 @@ not". The documented collision with the negated-required-length convention is
 unchanged.
 
 **Measured.** `cd safestos/cranelift && cargo test --offline
---no-default-features --features cedar,tier1-rs --lib fs_tests` → **14 passed**.
+--no-default-features --features cedar,tier1-rs --lib fs_tests` → **15 passed**
+(the new case is `a_live_quota_tracks_occupancy_and_refuses_before_replacing`,
+which fills a root to its bound, refuses growth before the truncating open,
+refunds on delete, shows a rename moving no bytes and a second root keeping its
+own figure).
 The new cases: each approved root carries its own rights and index (and a root
 outside index range is refused); a granted root cannot escape the state
 directory (lexical `..` and a symlinked root are both refused); the quota is
@@ -2208,7 +2228,9 @@ The symlink-race case runs a swapper thread that alternates a real directory
 (with `inside`) and a symlink to an outside directory for 400 reads: every read
 returns `inside` or an inside-but-empty file or a typed refusal, never the
 outside sentinel, whose bytes are unchanged afterwards. The same run measured
-`cargo test --offline --lib project::` (reduced features) → **13 passed**,
+`cargo test --offline --lib project::tests` → **23 passed** (including the live
+quota fields and a case proving the document's live quotas reach the installed
+set),
 including the new capability rights/roots/quota parse and the six malformed
 forms, and the full bridge `--lib` suite → 142 passed, 1 failed
 (`cps::a10_live_grant_tests::an_instance_context_is_the_authority_and_a_stale_one_is_refused`,
@@ -2217,14 +2239,16 @@ cannot pass in this reduced build).
 
 Limitations: an externally created hardlink to a file outside the root is still
 not detected (there is no `openat2` `RESOLVE_BENEATH`/inode check yet); the
-quota is one cumulative figure per instance, not a live per-root usage; the
-manifest rights and the project rights are measured at the parser and
-`InstanceCaps` level, not by a run of the umbrella binary with a capability
-document (the `distributed_io` demo names no `[grants] fs`, so it keeps the
-historical all-rights state-directory handle); `tests/capstd_tests.rs` still
-cannot be compiled here because the `netcert` binary requires `unfer-kernel`
-while the sibling `unfer` checkout is mid-merge, and `capstd` cannot be enabled
-offline on this host (uncached `cap-primitives`). AUT06, FS07 and FS08 remain.
+live counter is this capability set's accounting, so a file another process
+places under the root (or one present before the set was built) is not counted
+until these handles replace it; the manifest rights and the project rights are
+measured at the parser and `InstanceCaps` level, not by a run of the umbrella
+binary with a capability document (the `distributed_io` demo names no
+`[grants] fs`, so it keeps the historical all-rights state-directory handle);
+`tests/capstd_tests.rs` still cannot be compiled here because the `netcert`
+binary requires `unfer-kernel` while the sibling `unfer` checkout is mid-merge,
+and `capstd` cannot be enabled offline on this host (uncached
+`cap-primitives`). AUT06 and FS07 remain.
 
 ## U20 — bounded network capabilities (2026-11-26)
 
