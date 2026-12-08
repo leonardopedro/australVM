@@ -1,0 +1,12 @@
+
+== bridge-stage-truncation (735s)
+  gate: verify-invariants: 266 passed, 13 explained gap(s), 5 failed (exit 1)
+  [FAIL] W5: no Makefile recipe copies straight onto a bridge copy (stage by rename)
+  detail: libaustral_cranelift_bridge.so
+  [pass] W5: the bridge-copy scan refuses the direct form and ignores the rename form
+  [pass] Phase D: gap_certificate pins its trust split (9 structural / 0 grounded)
+  holds
+timing: 1/1 case(s) in 736s at -j 1 (736s each) — /tmp/w3-drift-controls/timings.tsv
+logs: /tmp/w3-drift-controls/runs/20261208T095147Z-296011 (one directory per case, one file per gate run)
+  case                          gate log(s) under runs/20261208T095147Z-296011/
+  bridge-stage-truncation       01-g.log
