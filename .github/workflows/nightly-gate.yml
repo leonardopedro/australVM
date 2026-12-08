@@ -19,21 +19,24 @@
 # sweep names the stuck case, the sweep's step 150 min / job 240 min, and the
 # lane job 180 min.
 #
-# Two slots, twelve hours apart. GitHub runs `schedule` events best-effort, and
-# this repository is served well behind the slot: `umbrella-schedule-check`'s
-# 20:00 UTC cron landed at 01:27, 01:43 and 06:38 on 2026-12-06/07/08 (5 h 27 m
-# to 10 h 38 m late), and the weekly lanes 10 h 20 m late. One slot would
-# occasionally be pushed past the day it was meant to gate; a second chance at
-# 14:00 UTC keeps a daily verdict without paying for it on every push. Two runs
-# on one day are harmless — the concurrency group serialises them and
-# `cancel-in-progress` is off, so the later one waits instead of killing the
-# earlier.
+# Two slots, twelve hours apart, at :17 and :37 rather than :00. GitHub's
+# `schedule` event is delayed "during periods of high loads … the start of every
+# hour" and, "if the load is sufficiently high enough, some queued jobs may be
+# dropped" (Events that trigger workflows, `schedule`); the docs' own advice is
+# to pick a different time of the hour. Every cron in this repository sits at
+# minute 0, which is why its slots land hours late: `umbrella-schedule-check`'s
+# 20:00 cron arrived at 01:27, 01:43 and 06:38 on 2026-12-06/07/08 (5 h 27 m to
+# 10 h 38 m), and the weekly lanes 10 h 20 m late. A drop is a day without a
+# verdict that nothing announces, so there are two slots; :17 and :37 keep both
+# out of the queue that backs up on the hour. Two runs on one day are harmless —
+# the concurrency group serialises them and `cancel-in-progress` is off, so the
+# later one waits instead of killing the earlier.
 name: Nightly gate
 
 on:
   schedule:
-    - cron: "0 2 * * *" # primary slot, 02:00 UTC
-    - cron: "0 14 * * *" # second chance, 14:00 UTC — a slot can slip by hours
+    - cron: "17 2 * * *" # primary slot, 02:17 UTC
+    - cron: "37 14 * * *" # second chance, 14:37 UTC — a slot can be dropped
   workflow_dispatch:
 
 # `make bridge` defaults to `cargo build --offline` (see `build-and-test.yml`:
