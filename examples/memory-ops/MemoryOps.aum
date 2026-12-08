@@ -6,22 +6,33 @@
 -- The write is a path assignment (`cell->value := 7`): the lvalue is an address,
 -- which is what the emitter turns into a store. `main` checks the round trip,
 -- so this is a runnable example rather than a measurement stub.
+--
+-- Two fields on purpose. A write through a reference is narrowed to the field's
+-- real width, so `value: Int32` lowers to the width-typed `__store32`
+-- intrinsic; `wide: Int64` is the word-wide case and is what keeps the plain
+-- `Store` (0x30) opcode measured, since it is the only instruction that moves a
+-- whole word. The wide value is chosen above 2^32 so a four-byte store would
+-- still read back wrong, which is what makes this a check of the width rather
+-- than a second write of the same shape.
 
 module body Example.MemoryOps is
     record Cell: Free is
         value: Int32;
+        wide: Int64;
     end;
 
     generic [R: Region]
     function poke(cell: &![Cell, R]): Int32 is
         cell->value := 7;
+        let above32: Int64 := 4294967296;
+        cell->wide := above32;
         return cell->value;
     end;
 
     function main(): ExitCode is
-        var cell: Cell := Cell(value => 0);
+        var cell: Cell := Cell(value => 0, wide => 0);
         let seen: Int32 := poke(&!cell);
-        if seen = 7 then
+        if (seen = 7) and (cell.wide = 4294967296) then
             return ExitSuccess();
         else
             return ExitFailure();
