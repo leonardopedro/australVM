@@ -357,6 +357,32 @@ fn an_unpadded_entry_is_refused_under_the_bti_opt_in() {
     );
 }
 
+/// A host-call address that falls inside the mapped image would be overwritten
+/// by the trampoline, replacing guest text; both host-call options must refuse
+/// it before writing anything.
+#[test]
+fn a_trampoline_inside_the_mapped_image_is_refused() {
+    let path = scratch("cell-image-thunk-clash.json");
+    std::fs::write(&path, image_document(false)).expect("write the image");
+
+    for flag in ["--cap-read", "--alloc"] {
+        let out = worker()
+            .arg("--image")
+            .arg(&path)
+            .arg(flag)
+            .arg("0x10000000")
+            .env_remove("AVM_CELL_BTI")
+            .output()
+            .expect("run cps_worker");
+        assert_eq!(out.status.code(), Some(71), "{flag} must be refused");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("LFI-7005") && stderr.contains("lies inside a mapped guest image"),
+            "{flag} was not refused as a guest-text clash: {stderr:?}"
+        );
+    }
+}
+
 #[test]
 fn an_image_without_the_entry_is_refused_naming_it() {
     let path = scratch("cell-image-no-entry.json");

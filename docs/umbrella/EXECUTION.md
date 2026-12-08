@@ -4079,9 +4079,11 @@ the harness-bearing copy; the fold claim is on the `Extracted` copy), exit 0,
 1024-byte CPS, all three exports. The script's own end-to-end run is unmeasured
 on this host.
 
-**Limit:** this hardens the *compile*. The LFI `.avm` cell linking, `cps_worker`
-IPC and Cedar capability handoff in U26's accept criterion remain open, and an
-`untrusted-native` profile is still refused by preflight.
+**Limit at this landing:** this hardened the *compile*. The cell executor, the
+capability handle handoff and the per-symbol `Call:<symbol>` gate have since
+landed and are measured below; compiling Rust+`cap-std` modules to LFI `.avm`
+cells remains open, as does an `untrusted-native` profile (still refused by
+preflight).
 
 ### U26 — the cell executor half: `cps_worker --image` (2026-12-08)
 
@@ -4177,7 +4179,7 @@ The executor now carries the WASI-shaped handoff rather than only the call:
   success.
 
 Measured on this `aarch64` host: `cargo test --offline --test cps_worker_image`
-→ **8 passed**, including a guest that reads an 11-byte file through the host
+→ **9 passed**, including a guest that reads an 11-byte file through the host
 (`x0=11`), a `../secret.txt` traversal refused (`x0=-1`), and a handle the host
 never issued refused even though its path is readable (`x0=-1`). The test
 images are synthesized per architecture; the trampoline is `ldr x9,#8; br x9`
@@ -4187,7 +4189,9 @@ Two of the eight cover `PROT_BTI` at the worker: a padded `bti c` entry maps
 and returns 42 with `bti=on` (the kernel's flags read back from
 `/proc/self/smaps`), and an unpadded entry requested as BTI is refused with
 `LFI-4002` naming `main`. A host that does not grant `PROT_BTI` makes the
-positive case print an explained gap, never a pass.
+positive case print an explained gap, never a pass. The ninth case pins the
+thunk-clash guard: `--cap-read` or `--alloc` naming an address inside the
+mapped image is refused with `LFI-7005` before anything is written.
 
 ### U26 — the host verb bound from a real cell (2026-12-08)
 
