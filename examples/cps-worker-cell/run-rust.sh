@@ -43,6 +43,12 @@
 # carries its own relocations, which the translator now applies (three data
 # symbols, four relocations) and the cell entry reads `'a'` back through it.
 #
+# A fifth is the `x86_64` string literal, `RustStrX86.rs`: rustc emits
+# `lea reg, [rip + .lit]` instead of `ADRP`/`ADD`, so the same data path is
+# exercised through `R_X86_64_PC32`/`X86PCRel4`. It is translated, built and
+# linked here, but executed only on an `x86_64` host — this aarch64 host
+# reports that half as an explained gap, never as a pass.
+#
 # Two negative controls bound the translator: an ELF that is not a relocatable
 # object (the worker executable) is refused by name, and an object whose
 # relocations a flat cell cannot express (`BadReloc.rs` reads a GOT-mediated
@@ -282,6 +288,69 @@ if [ "$value" != 97 ]; then
 fi
 echo "  [ok] NAMES[0] read through the table: x0=97"
 
+echo "== x86_64 PC-relative data (a string literal through lea)"
+# The `x86_64` core is not installed for the host target here, so the object
+# is built for the one `x86_64` core the toolchain carries. It is a plain
+# SysV `ET_REL` object with no C-library dependency; only `.text` and
+# `.rodata` reach the cell.
+x86_target=x86_64-linux-android
+x86_libdir=$("$AVM_RUSTC" --print target-libdir --target "$x86_target" 2>/dev/null || true)
+if [ -z "$x86_libdir" ] || ! ls "$x86_libdir"/libcore*.rlib >/dev/null 2>&1; then
+  echo "  [gap] no x86_64 core for rustc (target $x86_target); the PC-relative data path is not measured"
+else
+  "$AVM_RUSTC" --edition 2021 --crate-type=lib -C panic=abort -C opt-level=2 \
+    --target "$x86_target" --emit=obj -o "$WORK/RustStrX86.o" "$DIR/RustStrX86.rs"
+  echo "  [ok] RustStrX86.o ($(stat -c%s "$WORK/RustStrX86.o") B, $x86_target)"
+  report=$("$AVM_AVCE_FROM_OBJECT" "$WORK/RustStrX86.o" -o "$WORK/RustStrX86.avce")
+  printf '  %s\n' "$report"
+  case $report in
+    *"arch=x86_64 functions=1 data=1 imports=0 relocations=1"*) ;;
+    *)
+      echo "  [fail] the x86_64 literal did not become one PC-relative data symbol" >&2
+      exit 1
+      ;;
+  esac
+  x86drv=$(sha256sum "$WORK/RustStrX86.avce" | cut -d' ' -f1)
+  build=$("$AVM_PKG" --store "$WORK/store" build "$WORK/RustStrX86.avce" \
+    --sign "$SEED" --drv "$x86drv" --name rust-str-x86 --version 1.0.0 \
+    -o "$WORK/rust-str-x86.avm")
+  case $build in
+    *'"arch":"x86_64"'*) ;;
+    *)
+      echo "  [fail] the cell did not record arch=x86_64: $build" >&2
+      exit 1
+      ;;
+  esac
+  bytes=$(printf '%s' "$build" | sed -n 's/.*"cell_bytes":\([0-9]*\).*/\1/p')
+  [ -n "$bytes" ] || { echo "run-rust.sh: build output unparsed: $build" >&2; exit 1; }
+  echo "  [ok] rust-str-x86.avm ($bytes B), drv=$x86drv"
+  # Linking resolves the data symbol and patches the disp32; it needs no
+  # executor and no x86_64 host.
+  report=$("$AVM_PKG" --store "$WORK/store" load "$WORK/rust-str-x86.avm" \
+    --policy "$ALLOW" --base 0x10000000)
+  case $report in
+    *'"symbols":2'*'"spawned":false'*) ;;
+    *)
+      echo "  [fail] the x86_64 cell did not link its literal: $report" >&2
+      exit 1
+      ;;
+  esac
+  echo "  [ok] linked without an executor: the PC32 field names the .rodata symbol"
+  if [ "$(uname -m)" = x86_64 ]; then
+    report=$("$AVM_PKG" --store "$WORK/store" load "$WORK/rust-str-x86.avm" \
+      --policy "$ALLOW" --base 0x10000000 --exec "$AVM_EXEC")
+    value=$(printf '%s' "$report" | grep -o 'x0=-\{0,1\}[0-9]*' | head -1 | cut -d= -f2)
+    if [ "$value" != 112 ]; then
+      echo "  [fail] the literal read $value, 'probe.txt' starts with 'p' (112)" >&2
+      printf '%s\n' "$report" >&2
+      exit 1
+    fi
+    echo "  [ok] 'probe.txt'[0] read through lea: x0=112"
+  else
+    echo "  [gap] not executed: this host is $(uname -m), and cps_worker is host-native"
+  fi
+fi
+
 echo "== negative control (the import is gated by name)"
 set +e
 denied=$("$AVM_PKG" --store "$WORK/store" load "$WORK/rust-cap-read.avm" \
@@ -351,3 +420,4 @@ echo "object: $WORK/RustConst.o   cell: $WORK/rust-const.avm   store: $WORK/stor
 echo "object: $WORK/RustCapRead.o  cell: $WORK/rust-cap-read.avm"
 echo "object: $WORK/RustStr.o      cell: $WORK/rust-str.avm"
 echo "object: $WORK/RustPtrTable.o cell: $WORK/rust-ptr-table.avm"
+echo "object: $WORK/RustStrX86.o  cell: $WORK/rust-str-x86.avm"
