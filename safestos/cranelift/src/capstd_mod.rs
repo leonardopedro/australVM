@@ -3157,6 +3157,163 @@ mod fs_tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    /// FS07: an approved root is a descriptor, not a path. Renaming the
+    /// directory after the set is built moves neither the authority nor the
+    /// bytes: the existing handle, and a handle opened later from the same set,
+    /// still read the inode the set was built on, and a write lands in the
+    /// renamed directory. A set built afterwards names the granted path again:
+    /// the grant provisions a fresh, empty directory and never resolves the
+    /// moved one, so a stale grant cannot inherit another generation's files.
+    #[cfg(unix)]
+    #[test]
+    fn a_renamed_root_follows_its_descriptor_not_its_path() {
+        use super::caps::RootGrant;
+        let base = scratch("renamed_root");
+        let (_seed, state_dir) = state(&base);
+        std::fs::create_dir_all(state_dir.join("tree")).unwrap();
+        std::fs::write(state_dir.join("tree/one.txt"), b"one").unwrap();
+
+        let grants = || {
+            vec![RootGrant {
+                root: "tree".to_string(),
+                rights: FsRights::ALL,
+                live_quota: None,
+            }]
+        };
+        let caps = InstanceCaps::new_with_grants(
+            "fs_mod",
+            &state_dir,
+            Vec::new(),
+            FsRights::READ,
+            grants(),
+            None,
+        )
+        .unwrap();
+        let handle = caps.open_root(1).unwrap();
+
+        std::fs::rename(state_dir.join("tree"), state_dir.join("moved")).unwrap();
+        assert!(!state_dir.join("tree").exists());
+
+        // The handle addresses the directory inode, so the rename is invisible
+        // to it, and so is a handle opened from the same set afterwards.
+        assert_eq!(read(&caps, handle, "one.txt").unwrap(), b"one");
+        let later = caps.open_root(1).unwrap();
+        assert_eq!(read(&caps, later, "one.txt").unwrap(), b"one");
+        caps.write(handle, "fs_mod", "two.txt", b"two").unwrap();
+        assert_eq!(
+            std::fs::read(state_dir.join("moved/two.txt")).unwrap(),
+            b"two"
+        );
+        assert!(
+            !state_dir.join("tree").exists(),
+            "the write addressed the descriptor, not the old path"
+        );
+
+        // A set built now provisions the approved name afresh; it cannot see
+        // what the older generation wrote under the same grant.
+        let fresh = InstanceCaps::new_with_grants(
+            "fs_mod",
+            &state_dir,
+            Vec::new(),
+            FsRights::READ,
+            grants(),
+            None,
+        )
+        .unwrap();
+        assert!(state_dir.join("tree").is_dir());
+        let fresh_handle = fresh.open_root(1).unwrap();
+        assert!(matches!(
+            read(&fresh, fresh_handle, "one.txt"),
+            Err(FsError::NotFound(_))
+        ));
+        assert_eq!(read(&caps, handle, "two.txt").unwrap(), b"two");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// FS07: removing the root's path does not withdraw the capability — the
+    /// set still holds the descriptor and `open_root` still issues handles — but
+    /// it does not hand the capability back to the path either. The kernel
+    /// refuses to create an entry in an unlinked directory, so a write through a
+    /// removed root is `NotFound` and the old path is not resurrected; a set
+    /// built afterwards provisions the granted name afresh. Revocation is the
+    /// operation that withdraws authority, and it is checked here on the handle
+    /// that outlived the removal.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_removed_root_keeps_open_handles_and_a_new_set_reprovisions() {
+        use super::caps::RootGrant;
+        let base = scratch("removed_root");
+        let (_seed, state_dir) = state(&base);
+        let grants = || {
+            vec![RootGrant {
+                root: "tree".to_string(),
+                rights: FsRights::ALL,
+                live_quota: None,
+            }]
+        };
+        let caps = InstanceCaps::new_with_grants(
+            "fs_mod",
+            &state_dir,
+            Vec::new(),
+            FsRights::READ,
+            grants(),
+            None,
+        )
+        .unwrap();
+        let handle = caps.open_root(1).unwrap();
+
+        // The provisioned root starts empty, so the host can remove its path
+        // while the set still holds the descriptor.
+        std::fs::remove_dir(state_dir.join("tree")).unwrap();
+        assert!(!state_dir.join("tree").exists());
+
+        // The descriptor survives the removal: a later handle from the same set
+        // still names it and lists it (empty), and a write is refused by the
+        // kernel rather than silently landing in a new directory at the path.
+        let reopened = caps.open_root(1).unwrap();
+        assert!(caps.list(reopened, "fs_mod", "").unwrap().is_empty());
+        assert!(matches!(
+            caps.write(reopened, "fs_mod", "kept.txt", b"kept"),
+            Err(FsError::NotFound(_))
+        ));
+        assert!(
+            !state_dir.join("tree").exists(),
+            "a refused write must not resurrect the removed path"
+        );
+
+        // A set built now provisions the granted name afresh; it is the
+        // provisioning, not the older capability, that makes the path exist.
+        let fresh = InstanceCaps::new_with_grants(
+            "fs_mod",
+            &state_dir,
+            Vec::new(),
+            FsRights::READ,
+            grants(),
+            None,
+        )
+        .unwrap();
+        assert!(state_dir.join("tree").is_dir());
+        let fresh_handle = fresh.open_root(1).unwrap();
+        assert!(fresh.list(fresh_handle, "fs_mod", "").unwrap().is_empty());
+        assert!(matches!(
+            read(&fresh, fresh_handle, "kept.txt"),
+            Err(FsError::NotFound(_))
+        ));
+
+        caps.revoke_all();
+        assert!(matches!(
+            read(&caps, reopened, "kept.txt"),
+            Err(FsError::Revoked(_))
+        ));
+        assert!(matches!(
+            caps.write(reopened, "fs_mod", "kept.txt", b"again"),
+            Err(FsError::Revoked(_))
+        ));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     /// U19 descriptor lifetime: installing a replacement revokes the previous
     /// set, and uninstalling revokes what it releases.
     #[test]

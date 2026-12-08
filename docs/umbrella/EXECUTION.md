@@ -2252,7 +2252,7 @@ not". The documented collision with the negated-required-length convention is
 unchanged.
 
 **Measured.** `cd safestos/cranelift && cargo test --offline
---no-default-features --features cedar,tier1-rs --lib fs_tests` → **16 passed**
+--no-default-features --features cedar,tier1-rs --lib fs_tests` → **18 passed**
 (`a_live_quota_tracks_occupancy_and_refuses_before_replacing` fills a root to
 its bound, refuses growth before the truncating open, refunds on delete, shows a
 rename moving no bytes and a second root keeping its own figure; the FS03 case
@@ -2273,6 +2273,19 @@ refuses handles that outlive it and every later open; installing a replacement
 or uninstalling revokes the previous set; the ABI verbs open root 0, write,
 list (`a.txt\nb.txt`), rename, delete, report `NOT_FOUND` for a missing file and
 `REVOKED` after `rs_cap_revoke`; a malformed manifest entry is refused by name.
+The FS07 pair pins the root as a descriptor rather than a path. Renaming the
+granted directory after the set is built moves neither authority nor bytes: the
+existing handle and a handle opened later from the same set still read the inode
+the set was built on, a write lands in the renamed directory, and a set built
+afterwards provisions a fresh empty directory at the granted name instead of
+inheriting the moved one. Removing the root's path likewise keeps the
+descriptor and lets `open_root` issue handles, but the kernel refuses to create
+an entry in an unlinked directory, so a write is `NotFound`, the removed path is
+not resurrected, and the name exists again only because a new set provisioned
+it; `revoke_all` is what refuses those handles afterwards. The same pair failed
+under a control that made `open_root` re-resolve the stored path: all three
+assertions moved red (the two new tests plus the live-quota case, which lost the
+shared occupancy figure a fresh `RootDir` does not carry).
 The symlink-race case runs a swapper thread that alternates a real directory
 (with `inside`) and a symlink to an outside directory for 400 reads: every read
 returns `inside` or an inside-but-empty file or a typed refusal, never the
@@ -2286,7 +2299,11 @@ forms, and the full bridge `--lib` suite → 142 passed, 1 failed
 which needs `unfer-kernel` for `uk_version` to be a declared symbol and so
 cannot pass in this reduced build).
 
-Limitations: the hardlink defense is a link-count refusal, so a filesystem that
+Limitations: a root's authority follows its descriptor, so renaming or removing
+the directory path is not a revocation — only `revoke`/`revoke_all` (or
+uninstalling the set) withdraws it — and a removed root cannot be written
+through, because the kernel refuses to create entries in an unlinked directory;
+the hardlink defense is a link-count refusal, so a filesystem that
 reports a synthetic count above one (some overlay or network filesystems) is
 refused rather than bypassed; the `openat2` path is the one measured on this
 host, while a kernel without it takes the component walk — held to the same
