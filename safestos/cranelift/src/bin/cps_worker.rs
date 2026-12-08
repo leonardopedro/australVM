@@ -22,8 +22,20 @@
 //! cps_worker` therefore runs a linked cell through the same binary that runs
 //! an isolated CPS module — the executor half of the U26 cell path. The
 //! linkage itself stays in `avm-exec` (the bridge does not depend on it by
-//! design), and passing `cap-std` handles across the boundary is still open:
-//! this mode maps and calls what the linker produced.
+//! design).
+//!
+//! ## Capability handles
+//!
+//! `--cap-root DIR` (repeatable) opens a directory once through
+//! `capstd_mod::InstanceCaps` with `read,list` rights. The entry receives the
+//! roots' **indices** as its first arguments — never a path and never a raw
+//! descriptor — followed by any `--arg` values. `--cap-read ADDR` installs a
+//! trampoline at the fixed address the loader was told (`--resolve`), so the
+//! guest can redeem a handle only by calling the host:
+//! `(handle, name_ptr, name_len) -> byte length`, with the name range-checked
+//! inside the image the worker mapped and the read performed by the capability
+//! set (owner, rights and revocation checks included). This is the WASI-shaped
+//! handoff: authority stays in the host table; the guest holds an index.
 
 use std::io::Read;
 use std::os::fd::FromRawFd;
@@ -388,7 +400,35 @@ fn run_image(args: &[String], path: &str) -> Result<(), String> {
         map_text(*pbase, ptext, bti)?;
     }
 
-    let mut call_args = Vec::new();
+    // The mapped ranges, for checking a host call's guest pointers. A name
+    // pointer must name bytes inside an image this run mapped; the entry can
+    // therefore not redirect the host at its own stack or environment.
+    GUEST_REGIONS.with(|regions| {
+        let mut regions = regions.borrow_mut();
+        regions.clear();
+        regions.push((base, base + text.len() as u64));
+        for (pbase, ptext) in &providers {
+            regions.push((*pbase, *pbase + ptext.len() as u64));
+        }
+    });
+
+    // Capability roots: the host opens each directory once, with read+list
+    // rights, and the guest receives the *table index* — never the path and
+    // never the descriptor. `--cap-read ADDR` installs the host call that is
+    // the only way to redeem a handle.
+    let roots = repeated(args, "cap-root");
+    for (index, path) in roots.iter().enumerate() {
+        open_capability_root(path, index)?;
+    }
+    if let Some(raw) = optional_flag(args, "cap-read") {
+        let addr = hex_addr(&raw)?;
+        install_cap_thunk(addr, cap_read_dispatch as *const () as usize)?;
+    }
+
+    // Capability handles come first, then `--arg` values: the entry's
+    // signature is the contract, and a handle it was not given cannot be
+    // guessed past the table index check.
+    let mut call_args: Vec<i64> = (0..roots.len() as i64).collect();
     for raw in repeated(args, "arg") {
         call_args.push(
             raw.parse::<i64>()
@@ -421,7 +461,17 @@ fn run_image(args: &[String], path: &str) -> Result<(), String> {
                     std::mem::transmute(entry as usize);
                 f(*a, *b, *c, *d)
             }
-            _ => return Err("LFI-7003: the CPS one-word ABI passes at most four arguments".into()),
+            [a, b, c, d, e] => {
+                let f: unsafe extern "C" fn(i64, i64, i64, i64, i64) -> i64 =
+                    std::mem::transmute(entry as usize);
+                f(*a, *b, *c, *d, *e)
+            }
+            [a, b, c, d, e, f6] => {
+                let f: unsafe extern "C" fn(i64, i64, i64, i64, i64, i64) -> i64 =
+                    std::mem::transmute(entry as usize);
+                f(*a, *b, *c, *d, *e, *f6)
+            }
+            _ => return Err("LFI-7003: the CPS one-word ABI passes at most six arguments".into()),
         }
     };
     println!(
@@ -430,5 +480,146 @@ fn run_image(args: &[String], path: &str) -> Result<(), String> {
         result as u64,
         if page_has_bti(entry) { "on" } else { "off" }
     );
+    Ok(())
+}
+
+// ── capability handles across the boundary ──────────────────────────────
+
+/// One granted root: the capability set the host built for it, and the local
+/// handle that set minted. The guest sees only the vector index.
+struct RootCapability {
+    caps: austral_cranelift_bridge::capstd_mod::caps::InstanceCaps,
+    handle: u64,
+}
+
+thread_local! {
+    static ROOT_CAPABILITIES: std::cell::RefCell<Vec<RootCapability>> =
+        std::cell::RefCell::new(Vec::new());
+    static GUEST_REGIONS: std::cell::RefCell<Vec<(u64, u64)>> =
+        std::cell::RefCell::new(Vec::new());
+}
+
+/// Open one `--cap-root` directory through `InstanceCaps` (the same D09 table
+/// the JIT's `au_cap_*` symbols use): the path is canonicalized and opened
+/// once, `O_NOFOLLOW`, and the handle carries `read,list` — opening a handle
+/// grants nothing more.
+fn open_capability_root(path: &str, index: usize) -> Result<(), String> {
+    use austral_cranelift_bridge::capstd_mod::caps::{FsRights, InstanceCaps};
+    let caps = InstanceCaps::new_with_grants(
+        "cell",
+        std::path::Path::new(path),
+        Vec::new(),
+        FsRights::READ.union(FsRights::LIST),
+        Vec::new(),
+        None,
+    )
+    .map_err(|e| format!("LFI-7005: capability root {path:?}: {e}"))?;
+    let handle = caps
+        .open_root(0)
+        .map_err(|e| format!("LFI-7005: capability root {path:?}: {e}"))?;
+    ROOT_CAPABILITIES.with(|roots| {
+        let mut roots = roots.borrow_mut();
+        if roots.len() != index {
+            return Err(format!("LFI-7005: capability root {index} opened out of order"));
+        }
+        roots.push(RootCapability { caps, handle });
+        Ok(())
+    })
+}
+
+fn range_contains(start: u64, end: u64, ptr: u64, len: u64) -> bool {
+    match ptr.checked_add(len) {
+        Some(finish) => ptr >= start && finish <= end,
+        None => false,
+    }
+}
+
+/// The `--cap-read ADDR` host function: `(handle, name_ptr, name_len) ->
+/// length`. It is the only redemption path: the name is read from the guest's
+/// own image (range-checked), the handle is a table index the host recorded,
+/// and the read goes through the capability set, which enforces the rights and
+/// the owning module. A refusal is a negative result, never a zero-length
+/// success.
+extern "C" fn cap_read_dispatch(handle: i64, name: u64, len: i64) -> i64 {
+    const MAX_NAME: i64 = 4096;
+    if len < 0 || len > MAX_NAME {
+        return -1;
+    }
+    let in_image = GUEST_REGIONS.with(|regions| {
+        regions
+            .borrow()
+            .iter()
+            .any(|(start, end)| range_contains(*start, *end, name, len as u64))
+    });
+    if !in_image {
+        return -1;
+    }
+    // SAFETY: the range was just checked against the regions this worker
+    // mapped, and the mapping lives for the whole call.
+    let bytes = unsafe { std::slice::from_raw_parts(name as *const u8, len as usize) };
+    let Ok(relative) = std::str::from_utf8(bytes) else {
+        return -1;
+    };
+    ROOT_CAPABILITIES.with(|roots| {
+        let roots = roots.borrow();
+        let Some(root) = roots.get(handle as usize) else {
+            return -1;
+        };
+        match root.caps.read(root.handle, "cell", relative) {
+            Ok(bytes) => bytes.len() as i64,
+            Err(_) => -1,
+        }
+    })
+}
+
+/// Install a trampoline at `addr` that jumps to `target`: a fixed address the
+/// loader was told about with `--resolve`, turned into a real host call. The
+/// page must not overlap any image, or the mapping below would replace guest
+/// text with the thunk.
+fn install_cap_thunk(addr: u64, target: usize) -> Result<(), String> {
+    let start = page_down(addr);
+    let clash = GUEST_REGIONS.with(|regions| {
+        regions
+            .borrow()
+            .iter()
+            .any(|(s, e)| start < *e && start.saturating_add(PAGE) > *s)
+    });
+    if clash {
+        return Err(format!(
+            "LFI-7005: --cap-read {addr:#x} lies inside a mapped guest image"
+        ));
+    }
+    let off = (addr - start) as usize;
+    let mut code = Vec::new();
+    if cfg!(target_arch = "aarch64") {
+        // ldr x9, #8; br x9; <u64 target>
+        code.extend_from_slice(&0x5800_0049u32.to_le_bytes());
+        code.extend_from_slice(&0xD61F_0120u32.to_le_bytes());
+        code.extend_from_slice(&(target as u64).to_le_bytes());
+    } else if cfg!(target_arch = "x86_64") {
+        // mov rax, imm64; jmp rax
+        code.extend_from_slice(&[0x48, 0xB8]);
+        code.extend_from_slice(&(target as u64).to_le_bytes());
+        code.extend_from_slice(&[0xFF, 0xE0]);
+    } else {
+        return Err("LFI-7005: --cap-read has no trampoline for this architecture".into());
+    }
+    let ptr = map_at(start, PAGE, libc::PROT_READ | libc::PROT_WRITE)?;
+    if off + code.len() > PAGE as usize {
+        return Err(format!("LFI-7005: --cap-read {addr:#x} leaves its page"));
+    }
+    unsafe {
+        std::ptr::copy_nonoverlapping(code.as_ptr(), ptr.add(off), code.len());
+    }
+    let rc = unsafe { libc::mprotect(ptr.cast(), PAGE as usize, libc::PROT_READ | libc::PROT_EXEC) };
+    if rc != 0 {
+        return Err(format!(
+            "LFI-7005: cannot make the --cap-read thunk at {addr:#x} executable"
+        ));
+    }
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        flush_icache(start, PAGE)
+    };
     Ok(())
 }

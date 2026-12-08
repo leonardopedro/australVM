@@ -47,6 +47,89 @@ fn image_document(with_provider: bool) -> String {
     )
 }
 
+/// The `--cap-read` trampoline address these cases were told (`--resolve`).
+const CAP_READ: u64 = 0x3000_0000;
+
+/// An image whose `main(handle)` calls the host at [`CAP_READ`] with an
+/// embedded relative name and returns what the host returned (the file's byte
+/// length, or a negative refusal).
+///
+/// * aarch64: `x0` is the handle; `x1` names the bytes, `x2` their length.
+/// * x86_64: `rdi` is the handle; `rsi` names the bytes, `rdx` their length.
+fn cap_read_image(name: &[u8], bump_handle: bool) -> String {
+    let base: u64 = 0x1000_0000;
+    #[cfg(target_arch = "aarch64")]
+    let code = {
+        fn movz(rd: u32, imm: u16, hw: u32) -> u32 {
+            0xD280_0000 | (hw << 21) | ((imm as u32) << 5) | rd
+        }
+        fn movk(rd: u32, imm: u16, hw: u32) -> u32 {
+            0xF280_0000 | (hw << 21) | ((imm as u32) << 5) | rd
+        }
+        fn imm64(out: &mut Vec<u8>, rd: u32, value: u64) {
+            for hw in 0..4u32 {
+                let part = ((value >> (16 * hw)) & 0xffff) as u16;
+                let word = if hw == 0 { movz(rd, part, 0) } else { movk(rd, part, hw) };
+                out.extend_from_slice(&word.to_le_bytes());
+            }
+        }
+        // mov x19, x30: `blr` overwrites the link register, so the guest's own
+        // return address (into the host's entry call) needs a callee-saved
+        // home. Without it the final `ret` branches to itself.
+        let mut code = Vec::new();
+        code.extend_from_slice(&0xAA1E_03F3u32.to_le_bytes());
+        if bump_handle {
+            // add x0, x0, #1
+            code.extend_from_slice(&0x9100_0400u32.to_le_bytes());
+        }
+        // The layout below is fixed, so the name address is known before the
+        // instruction that loads it is emitted.
+        let name_off = (code.len() + 16 + 4 + 16 + 4 + 4 + 4 + 3) & !3;
+        let name_addr = base + name_off as u64;
+        imm64(&mut code, 1, name_addr); // x1 = name
+        code.extend_from_slice(&movz(2, name.len() as u16, 0).to_le_bytes()); // x2 = len
+        imm64(&mut code, 9, CAP_READ); // x9 = thunk
+        code.extend_from_slice(&0xD63F_0120u32.to_le_bytes()); // blr x9
+        code.extend_from_slice(&0xAA13_03FEu32.to_le_bytes()); // mov x30, x19
+        code.extend_from_slice(&0xD65F_03C0u32.to_le_bytes()); // ret
+        while code.len() % 4 != 0 {
+            code.push(0);
+        }
+        code.extend_from_slice(name);
+        code
+    };
+    #[cfg(target_arch = "x86_64")]
+    let code = {
+        let mut code = Vec::new();
+        if bump_handle {
+            // inc rdi
+            code.extend_from_slice(&[0x48, 0xFF, 0xC7]);
+        }
+        // mov rsi, imm64; mov rdx, imm32; mov rax, imm64; call rax; ret
+        let name_off = (code.len() + 10 + 7 + 10 + 2 + 1 + 3) & !3;
+        let name_addr = base + name_off as u64;
+        code.extend_from_slice(&[0x48, 0xBE]);
+        code.extend_from_slice(&name_addr.to_le_bytes());
+        code.extend_from_slice(&[0x48, 0xC7, 0xC2]);
+        code.extend_from_slice(&(name.len() as u32).to_le_bytes());
+        code.extend_from_slice(&[0x48, 0xB8]);
+        code.extend_from_slice(&CAP_READ.to_le_bytes());
+        code.extend_from_slice(&[0xFF, 0xD0, 0xC3]);
+        while code.len() % 4 != 0 {
+            code.push(0x90);
+        }
+        code.extend_from_slice(name);
+        code
+    };
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    let code: Vec<u8> = Vec::new();
+    let text: String = code.iter().map(|b| format!("{b:02x}")).collect();
+    format!(
+        r#"{{"drv_hash":"{}","base":"0x10000000","text":"{text}","symbols":{{"main":"0x10000000"}},"calls":[],"bti":false,"providers":[]}}"#,
+        "00".repeat(32)
+    )
+}
+
 fn scratch(name: &str) -> PathBuf {
     let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
     std::fs::create_dir_all(&dir).expect("create the test scratch dir");
@@ -113,6 +196,76 @@ fn a_provider_image_is_mapped_at_its_recorded_base() {
         String::from_utf8_lossy(&out.stdout).contains("entry=main x0=42"),
         "the owner did not run with a provider mapped: {:?}",
         String::from_utf8_lossy(&out.stdout)
+    );
+}
+
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+fn run_cap_read(root: &std::path::Path, image_name: &str, name: &[u8], bump: bool) -> (bool, String, String) {
+    let image = scratch(image_name);
+    std::fs::write(&image, cap_read_image(name, bump)).expect("write the capability image");
+    let out = worker()
+        .arg("--image")
+        .arg(&image)
+        .arg("--cap-root")
+        .arg(root)
+        .arg("--cap-read")
+        .arg(format!("{CAP_READ:#x}"))
+        .env_remove("AVM_CELL_BTI")
+        .output()
+        .expect("run cps_worker");
+    (
+        out.status.success(),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+#[test]
+fn a_guest_redeems_a_capability_handle_through_the_host() {
+    let root = scratch("cap-root");
+    std::fs::create_dir_all(&root).expect("create the granted root");
+    std::fs::write(root.join("hello.txt"), b"hello world").expect("write the granted file");
+
+    let (ok, stdout, stderr) = run_cap_read(&root, "cap-read.json", b"hello.txt", false);
+    assert!(ok, "the capability read failed: {stderr}");
+    assert!(
+        stdout.contains("x0=11"),
+        "the host read did not return the file's length: {stdout:?}"
+    );
+}
+
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+#[test]
+fn a_path_above_the_granted_root_is_refused() {
+    let base = scratch("cap-outside");
+    let root = base.join("granted");
+    std::fs::create_dir_all(&root).expect("create the granted root");
+    std::fs::write(root.join("hello.txt"), b"hello world").expect("write the granted file");
+    std::fs::write(base.join("secret.txt"), b"not yours").expect("write the outside file");
+
+    let (ok, stdout, stderr) = run_cap_read(&root, "cap-outside.json", b"../secret.txt", false);
+    assert!(ok, "the worker itself must not fail: {stderr}");
+    assert!(
+        stdout.contains("x0=-1"),
+        "an ancestor traversal was not refused: {stdout:?}"
+    );
+}
+
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+#[test]
+fn an_unissued_handle_is_refused() {
+    let root = scratch("cap-unissued");
+    std::fs::create_dir_all(&root).expect("create the granted root");
+    std::fs::write(root.join("hello.txt"), b"hello world").expect("write the granted file");
+
+    // The entry adds one to the handle it was given: the table holds index 0
+    // only, so this must be a refusal even though the path is readable.
+    let (ok, stdout, stderr) = run_cap_read(&root, "cap-unissued.json", b"hello.txt", true);
+    assert!(ok, "the worker itself must not fail: {stderr}");
+    assert!(
+        stdout.contains("x0=-1"),
+        "a handle the host never issued was accepted: {stdout:?}"
     );
 }
 

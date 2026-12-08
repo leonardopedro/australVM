@@ -4159,9 +4159,34 @@ supports: `AVM_AUSTRAL` (a wrapper naming an existing glibc loader) and
 `AVM_EXEC` (a store-resident wrapper around the worker). A host with a
 current front-end and a store-linked worker needs neither.
 
-**Still open:** a Rust+`cap-std` cell (this cell has no imports and no
-capability handle crossing the boundary), and `PROT_BTI` enforcement on a
-host that grants it.
+### U26 — a capability handle across the worker boundary (2026-12-08)
+
+The executor now carries the WASI-shaped handoff rather than only the call:
+
+- `cps_worker --cap-root DIR` (repeatable) opens each directory once through
+  `capstd_mod::caps::InstanceCaps` — the D09 table the JIT's `au_cap_*` symbols
+  use — with `read,list` rights. The entry receives the roots' **indices** as
+  its first arguments, followed by any `--arg` values. No path and no raw
+  descriptor crosses into the guest.
+- `cps_worker --cap-read ADDR` installs a trampoline at the address the loader
+  was told (`avm-pkg load --resolve`), so a guest can redeem a handle only by
+  calling the host: `(handle, name_ptr, name_len) -> byte length`. The name
+  must lie inside an image this worker mapped (range-checked), and the read
+  goes through `InstanceCaps::read`, so the owning module, the `read` right and
+  revocation all apply. A refusal is a negative result, never a zero-length
+  success.
+
+Measured on this `aarch64` host: `cargo test --offline --test cps_worker_image`
+→ **6 passed**, including a guest that reads an 11-byte file through the host
+(`x0=11`), a `../secret.txt` traversal refused (`x0=-1`), and a handle the host
+never issued refused even though its path is readable (`x0=-1`). The test
+images are synthesized per architecture; the trampoline is `ldr x9,#8; br x9`
+(aarch64) or `mov rax,imm64; jmp rax` (x86_64).
+
+**Still open:** the real Austral cell in `examples/cps-worker-cell` does not
+bind a host verb yet (it has no imports), so the handoff is measured at the
+worker boundary, not through that cell; a Rust+`cap-std` cell and `PROT_BTI`
+enforcement on a granting host remain unmeasured.
 
 ### U27 — platform metadata validated per fact; two-host parity not measured (2026-12-06)
 
