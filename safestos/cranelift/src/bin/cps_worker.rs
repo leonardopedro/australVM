@@ -36,6 +36,23 @@
 //! inside the image the worker mapped and the read performed by the capability
 //! set (owner, rights and revocation checks included). This is the WASI-shaped
 //! handoff: authority stays in the host table; the guest holds an index.
+//!
+//! `--cap-name TEXT` (repeatable) allocates `TEXT` on the host and passes
+//! `(pointer, length)` to the entry after the root indices. An object compiled
+//! by rustc keeps a string literal in `.rodata`, which the flat cell format does
+//! not carry, so the name rides in as an argument instead of as a relocation the
+//! translator would have to refuse. The pointer is in the host ranges the name
+//! check admits, and nowhere else.
+//!
+//! ## BTI is probed, then claimed honestly
+//!
+//! `PROT_BTI` needs both a padded entry and a host that supports it. When an
+//! image requests BTI, the worker probes `/proc/cpuinfo` for the `bti` feature
+//! and, if the host cannot enforce it, maps the text without `PROT_BTI` and
+//! reports `bti=off (requested but unavailable: <reason>)`. A kernel that
+//! refuses the mapping after the probe says supported degrades the same way and
+//! reports the kernel's error. The refusal is not silently swallowed: the
+//! report says why the protection is absent.
 
 use std::io::Read;
 use std::os::fd::FromRawFd;
@@ -235,6 +252,34 @@ fn map_at(addr: u64, len: u64, prot: i32) -> Result<*mut u8, String> {
 }
 
 /// Copy `text` to `base` and make it executable at the page granularity.
+/// Why this host cannot enforce `PROT_BTI`, or `None` when it can. Linux
+/// exposes the CPU capability as the `bti` feature in `/proc/cpuinfo`; the
+/// kernel additionally refuses the flag on an older kernel or under a
+/// hypervisor that hides it, which [`map_text`]'s error path reports.
+fn bti_unavailable_reason() -> Option<String> {
+    if !cfg!(target_arch = "aarch64") {
+        return Some("not an AArch64 host".to_string());
+    }
+    match std::fs::read_to_string("/proc/cpuinfo") {
+        Ok(cpuinfo) => {
+            let advertised = cpuinfo.lines().any(|line| {
+                line.starts_with("Features")
+                    && line
+                        .split_once(':')
+                        .is_some_and(|(_, f)| f.split_whitespace().any(|f| f == "bti"))
+            });
+            if advertised {
+                None
+            } else {
+                Some("this CPU does not advertise `bti` in /proc/cpuinfo".to_string())
+            }
+        }
+        Err(e) => Some(format!(
+            "cannot read /proc/cpuinfo to probe BTI support: {e}"
+        )),
+    }
+}
+
 fn map_text(base: u64, text: &[u8], bti: bool) -> Result<u64, String> {
     if text.is_empty() {
         return Err("LFI-7003: an image region has no text".into());
@@ -369,35 +414,65 @@ fn run_image(args: &[String], path: &str) -> Result<(), String> {
     // The loader marks an image whose entries all carry a `bti c` pad. The
     // flag is not trusted blindly: every declared symbol must start with the
     // pad, or mapping PROT_BTI would fault at the first instruction.
-    let bti =
+    let requested_bti =
         std::env::var("AVM_CELL_BTI").as_deref() == Ok("1") || value["bti"].as_bool() == Some(true);
-    if bti && cfg!(target_arch = "aarch64") {
-        let missing: Vec<&String> = symbols
+    if requested_bti && cfg!(target_arch = "aarch64") {
+        // Only symbols whose address lies in this image's text are entries to
+        // pad-check. A resolved import points at a host thunk outside the
+        // image (and is deliberately not part of the executable text), so
+        // counting it as an unpadded entry would refuse every importing cell.
+        let entries: Vec<(&String, usize)> = symbols
             .iter()
-            .filter(|(_, addr)| {
-                let off = addr
-                    .as_str()
-                    .and_then(|a| hex_addr(a).ok())
-                    .map(|a| a.saturating_sub(base) as usize)
-                    .unwrap_or(usize::MAX);
-                text.get(off..off + BTI_C.len()) != Some(&BTI_C[..])
+            .filter_map(|(name, addr)| {
+                let addr = addr.as_str().and_then(|a| hex_addr(a).ok())?;
+                let off = addr.checked_sub(base)? as usize;
+                (off < text.len()).then_some((name, off))
             })
-            .map(|(name, _)| name)
+            .collect();
+        let missing: Vec<&String> = entries
+            .iter()
+            .filter(|(_, off)| text.get(*off..*off + BTI_C.len()) != Some(&BTI_C[..]))
+            .map(|(name, _)| *name)
             .collect();
         if !missing.is_empty() {
             return Err(format!(
                 "LFI-4002: AVM_CELL_BTI=1 is set but {} of {} entry point(s) have no `bti c` pad \
                  (first: {:?}); refusing to map PROT_BTI over an unpadded entry",
                 missing.len(),
-                symbols.len(),
+                entries.len(),
                 missing.first(),
             ));
         }
     }
 
-    map_text(base, &text, bti)?;
+    // Probe before mapping: a host without BTI cannot enforce the flag, and a
+    // padded cell there is still a valid cell. Degrade to an unprotected (but
+    // honest) mapping and carry the reason into the report instead of failing
+    // the load on a protection the host does not offer.
+    let mut bti = requested_bti;
+    let mut bti_degraded: Option<String> = None;
+    if bti {
+        if let Some(reason) = bti_unavailable_reason() {
+            bti = false;
+            bti_degraded = Some(reason);
+        }
+    }
+    let map = |addr: u64, bytes: &[u8], bti: &mut bool, degraded: &mut Option<String>| {
+        match map_text(addr, bytes, *bti) {
+            Ok(start) => Ok(start),
+            Err(e) if *bti => {
+                // The probe said supported but this kernel refused the flag:
+                // retry unprotected and report the kernel's reason.
+                *bti = false;
+                *degraded = Some(e);
+                map_text(addr, bytes, false)
+            }
+            Err(e) => Err(e),
+        }
+    };
+    map(base, &text, &mut bti, &mut bti_degraded)?;
     for (pbase, ptext) in &providers {
-        map_text(*pbase, ptext, bti)?;
+        map(*pbase, ptext, &mut bti, &mut bti_degraded)?;
     }
 
     // The mapped ranges, for checking a host call's guest pointers. A name
@@ -434,10 +509,28 @@ fn run_image(args: &[String], path: &str) -> Result<(), String> {
         install_thunk(addr, alloc_dispatch as *const () as usize, "--alloc")?;
     }
 
-    // Capability handles come first, then `--arg` values: the entry's
-    // signature is the contract, and a handle it was not given cannot be
-    // guessed past the table index check.
+    // Capability handles come first, then host-allocated names, then `--arg`
+    // values: the entry's signature is the contract, and a handle it was not
+    // given cannot be guessed past the table index check. A name is passed as
+    // its (pointer, length) pair because an object's string literal lives in a
+    // data section the flat cell format does not carry.
     let mut call_args: Vec<i64> = (0..roots.len() as i64).collect();
+    for name in repeated(args, "cap-name") {
+        let bytes = name.as_bytes();
+        let len = i64::try_from(bytes.len())
+            .map_err(|_| "LFI-7003: --cap-name is too long".to_string())?;
+        let ptr = alloc_dispatch(len);
+        if ptr == 0 {
+            return Err(format!(
+                "LFI-7005: cannot allocate the --cap-name text {name:?}"
+            ));
+        }
+        // SAFETY: `alloc_dispatch` returned a live buffer of at least `len`
+        // bytes and the copy stays inside it.
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr as *mut u8, bytes.len()) };
+        call_args.push(ptr);
+        call_args.push(len);
+    }
     for raw in repeated(args, "arg") {
         call_args.push(
             raw.parse::<i64>()
@@ -483,11 +576,15 @@ fn run_image(args: &[String], path: &str) -> Result<(), String> {
             _ => return Err("LFI-7003: the CPS one-word ABI passes at most six arguments".into()),
         }
     };
+    let bti_state = if page_has_bti(entry) { "on" } else { "off" };
     println!(
-        "entry={} x0={result} f64_bits={:#018x} bti={}",
+        "entry={} x0={result} f64_bits={:#018x} bti={bti_state}{}",
         entry_name,
         result as u64,
-        if page_has_bti(entry) { "on" } else { "off" }
+        match &bti_degraded {
+            Some(reason) => format!(" (requested but unavailable: {reason})"),
+            None => String::new(),
+        }
     );
     Ok(())
 }
