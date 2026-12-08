@@ -4336,30 +4336,38 @@ code from data:
 the header carries `data_start`. The verifier pad-checks and scans only
 `0..data_start`; a data symdef is not an entry, and data bytes that happen to
 look like `svc` or a branch are not instructions. Version-2 cells still parse
-(`data_start` is the whole text). `AVCE` version 2 carries the data list
-between the functions and the imports.
-- **Linker.** Two aarch64 kinds: `Arm64AdrPrelPgHi21` writes the page
-difference into an `ADRP`'s `immlo`/`immhi`, and `Arm64AddAbsLo12Nc` writes
-`(S + A) & 0xfff` into an `ADD` immediate. Both preserve the opcode and `Rd`.
-- **Translator.** A relocation may target a **referenced** read-only
-allocatable `PROGBITS` section; that section becomes one data symbol, and a
-data symbol's own `st_value` folds into the addend. Writable sections,
-sections that carry their own relocations, and unreferenced data are handled
-honestly: referenced-but-writable and self-relocated are refused by name;
-unreferenced sections are not carried.
+(`data_start` is the whole text). `AVCE` version 3 carries the data list with
+each symbol's own relocations; version 2 carried bare data bytes.
+- **Linker.** Three aarch64 kinds: `Arm64AdrPrelPgHi21` writes the page
+difference into an `ADRP`'s `immlo`/`immhi`, `Arm64AddAbsLo12Nc` writes
+`(S + A) & 0xfff` into an `ADD` immediate (both preserve opcode and `Rd`), and
+`Arm64Prel32` writes a raw `S + A - P` word — a `.rodata` table of offsets.
+- **Translator.** A relocation may target a **reachable** allocatable data
+`PROGBITS` section; that section becomes one data symbol, its own relocations
+are carried (`PREL32` for a string table, `ABS64` in `.data.rel.ro`), and the
+reachable set closes over them transitively. A data symbol's `st_value` folds
+into the addend; the addend itself is relocation arithmetic and may point
+outside the section (`PREL32`'s second entry carries `+4` to compensate for
+its field position), so only `st_value` is bounds-checked. `.data.rel.ro` is
+accepted (read-only after relocation); `.data`/`.bss` and TLS are refused by
+name; unreferenced sections are not carried.
 
 Measured on this `aarch64` host: `cargo test --offline -p avm-exec --lib
-object_avce` → **12 passed**; the linker and verifier gained the ADRP/ADD and
-"data is not code" cases. `examples/cps-worker-cell/RustStr.rs` is 1 464 B and
-translates to `functions=1 data=1 imports=1 relocations=3` (the `.rodata`
-symbol plus `ADRP`+`ADD`+`CALL26`); `rust-str.avm` is 7 796 B and
+object_avce` → **14 passed**; the linker and verifier gained the ADRP/ADD,
+PREL32 and "data is not code" cases. `examples/cps-worker-cell/RustStr.rs` is
+1 464 B and translates to `functions=1 data=1 imports=1 relocations=3` (the
+`.rodata` symbol plus `ADRP`+`ADD`+`CALL26`); `rust-str.avm` is 7 796 B and
 `load --cap-read 0x10400000 --cap-root <dir> --exec cps_worker` reports
 `x0=11` **without** `--cap-name`, so the name pointer is inside the mapped
-cell and the worker's range check admits it. `run-rust.sh` exits 0 with the
-new section in place.
+cell and the worker's range check admits it. `RustPtrTable.rs` is 1 856 B and
+translates to `functions=1 data=3 imports=0 relocations=4` — the two string
+sections and the `.rodata` table, whose two `PREL32` entries are the table's
+own relocations; `rust-ptr-table.avm` is 8 038 B and the entry reads `'a'`
+back through the table (`x0=97`). `run-rust.sh` exits 0 with both sections in
+place.
 
-**Still open:** GOT-mediated data, writable data, pointer-table data sections,
-and an `ADRP` target more than ±4 GiB away.
+**Still open:** GOT-mediated data, mutable data (`.data`, `.bss`) and TLS, and
+an `ADRP` target more than ±4 GiB away.
 
 ### U26 — a real `cap-std` object: measured, still not a cell (2026-12-08)
 

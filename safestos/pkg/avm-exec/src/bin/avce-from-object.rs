@@ -83,7 +83,8 @@ fn main() {
         std::process::exit(1);
     }
 
-    let relocations: usize = doc.functions.iter().map(|f| f.relocs.len()).sum();
+    let relocations: usize = doc.functions.iter().map(|f| f.relocs.len()).sum::<usize>()
+        + doc.data.iter().map(|d| d.relocs.len()).sum::<usize>();
     println!(
         "ok {}: arch={} functions={} data={} imports={} relocations={} -> {}",
         input.display(),
