@@ -523,6 +523,356 @@ let to_mlw (c : t) : string =
   line "\nend\n";
   Buffer.contents b
 
+(* ── UL3: the Tent2M ladder's §8 bounds, stated by this leg ────────────────
+
+   The unfer kernel's `prob_kernel::usmk` decides five `§8` tent U-SIRK bounds
+   on exact rationals and hands them to its own Why3 leg
+   (`prob_kernel::whyml`'s `TrlUKind::TentBound`); this is the same statement
+   made here, from the same formulas, so the two legs cannot disagree about a
+   figure without one of them failing. australVM consumes those crates, and a
+   bound that existed only as a `bool` inside `usmk` would be invisible to this
+   side.
+
+   The figures are exact rationals. Why3 has no rational sort, so each bound is
+   **cross-multiplied** to an integer comparison with both denominators'
+   positivity as a conjunct: `ln / ld ≤ rn / rd` becomes
+   `ln * rd ≤ rn * ld /\ 0 < ld /\ 0 < rd`. The commutator bound is an
+   equality, so it states the reverse inequality too — a bound *below* the
+   theorem's `1` is not the theorem. Nothing here is proved by the emitter: the
+   `.mlw` is what Why3 discharges, and `lib/liquid/golden/tent2m-goals.txt` is
+   the same goal set as the Rust leg emits it, pinned from
+   `cargo run -p prob_kernel --example tent2m_goals`.
+
+   Hypothese are refused, not silently weakened: `M < 8` for the order and
+   stopping theorems, `γ ≤ 0`, a vector with weight below `M` (the general
+   `1/γ` bound is *not* the mirror-sector theorem), `q ∉ [0, 1/2]`, and a
+   vector too short for the window. A caller that passes one of those gets
+   {!Tent_domain}, which is what the Rust leg reports as `UsmkError::SirkDomain`. *)
+
+(** Exact rationals, `num/den` with `den > 0` and reduced — `usmk::Rat`'s
+    representation, so the two legs' figures are the same numbers rather than
+    two reductions of one. *)
+module TentQ = struct
+  type t = { n : Z.t; d : Z.t }
+
+  let zero = { n = Z.zero; d = Z.one }
+  let one = { n = Z.one; d = Z.one }
+  let half = { n = Z.one; d = Z.of_int 2 }
+
+  let make n d =
+    if Z.equal d Z.zero then invalid_arg "LiquidConstraints.TentQ: zero denominator";
+    let sign = if Z.sign d < 0 then Z.minus_one else Z.one in
+    let n = Z.mul n sign and d = Z.mul d sign in
+    let g = Z.gcd n d in
+    let g = if Z.equal g Z.zero then Z.one else g in
+    { n = Z.div n g; d = Z.div d g }
+
+  let of_int k = make (Z.of_int k) Z.one
+  let num q = q.n
+  let den q = q.d
+  let add a b = make (Z.add (Z.mul a.n b.d) (Z.mul b.n a.d)) (Z.mul a.d b.d)
+  let sub a b = make (Z.sub (Z.mul a.n b.d) (Z.mul b.n a.d)) (Z.mul a.d b.d)
+  let mul a b = make (Z.mul a.n b.n) (Z.mul a.d b.d)
+  let div a b =
+    if Z.equal b.n Z.zero then invalid_arg "LiquidConstraints.TentQ: division by zero";
+    make (Z.mul a.n b.d) (Z.mul a.d b.n)
+  let abs_ q = { n = Z.abs q.n; d = q.d }
+  let neg q = { n = Z.neg q.n; d = q.d }
+
+  (* Comparisons cross-multiply: both denominators are positive by
+     construction, so the sign of the difference is the sign of `n1*d2 - n2*d1`. *)
+  let compare a b =
+    Z.compare (Z.mul a.n b.d) (Z.mul b.n a.d)
+
+  let equal a b = compare a b = 0
+  let le a b = compare a b <= 0
+  let lt a b = compare a b < 0
+  let is_positive q = Z.sign q.n > 0
+  let max_ a b = if compare a b < 0 then b else a
+
+  let rec pow q k =
+    if k = 0 then one
+    else if k mod 2 = 0 then let h = pow q (k / 2) in mul h h
+    else mul q (pow q (k - 1))
+
+  (* `usmk::Rat`'s `Display`: an integer denominator is not printed. *)
+  let to_string q =
+    if Z.equal q.d Z.one then Z.to_string q.n
+    else Z.to_string q.n ^ "/" ^ Z.to_string q.d
+end
+
+(** A hypothesis `usmk` would refuse (`UsmkError::SirkDomain` / `HorizonInvalid`)
+    and this leg must refuse too, rather than state the weaker statement. *)
+exception Tent_domain of string
+
+type tent_relation = TLe | TLt | TEq
+
+(** One `§8` bound as the statement a Why3 goal has to make. `tb_index` is the
+    declaration's position in the ladder — the Rust leg's `d{n}_` prefix — so a
+    goal name here is the same identifier there. *)
+type tent_bound = {
+  tb_index : int;
+  tb_name : string;
+  tb_lhs : TentQ.t;
+  tb_rhs : TentQ.t;
+  tb_relation : tent_relation;
+}
+
+let tent_dimension m =
+  if m <= 0 then raise (Tent_domain "M must be positive")
+  else 2 * m
+
+(* `tentCommMat M` — `diag(+1, …, +1, −1, …, −1)`. *)
+let tent_comm_diag m =
+  List.init (tent_dimension m)
+    (fun k -> if k < m then TentQ.one else TentQ.neg TentQ.one)
+
+(* The operator bound `c` of a diagonal operator: `max_i |d_i|`. *)
+let tent_op_bound diag =
+  match diag with
+  | [] -> invalid_arg "LiquidConstraints: empty diagonal"
+  | first :: rest -> List.fold_left (fun acc d -> TentQ.max_ acc (TentQ.abs_ d)) (TentQ.abs_ first) rest
+
+(* `⌊log₂ M⌋ + 3` — the logarithmic U-SIRK order. *)
+let log_krylov_order m =
+  if m <= 0 then raise (Tent_domain "⌊log₂ M⌋ needs M ≥ 1")
+  else
+    let rec floor_log v k = if v <= 1 then k else floor_log (v / 2) (k + 1) in
+    floor_log m 0 + 3
+
+(** `tentCommMat_opBound_one`: the `±1` commutator's operator bound is exactly
+    the theorem's `1`. *)
+let tent_comm_bound ~index ~m =
+  let bound = tent_op_bound (tent_comm_diag m) in
+  {
+    tb_index = index;
+    tb_name = Printf.sprintf "tentCommMat_opBound_one (M = %d)" m;
+    tb_lhs = bound;
+    tb_rhs = TentQ.one;
+    tb_relation = TEq;
+  }
+
+(** `tentShiftInvert_mirror_bound`: on a vector supported only on mirror modes
+    (`M ≤ k < 2M`), `‖(N̂ + γ I)⁻¹ v‖² ≤ (1/(M+γ))² ‖v‖²`.
+
+    A vector with weight below `M` is refused by {!Tent_domain}, so this goal
+    can never be the general `1/γ` statement, which is weaker than the ladder's
+    theorem. *)
+let tent_mirror_contract ~index ~m ~gamma ~v =
+  let dim = tent_dimension m in
+  if List.length v <> dim then
+    raise
+      (Tent_domain
+         (Printf.sprintf "the window has %d mode(s), the vector %d" dim
+            (List.length v)));
+  if not (TentQ.is_positive gamma) then
+    raise (Tent_domain (Printf.sprintf "γ = %s must be positive" (TentQ.to_string gamma)));
+  let rec take k = function
+    | _ when k <= 0 -> []
+    | [] -> []
+    | x :: xs -> x :: take (k - 1) xs
+  in
+  if List.exists (fun x -> not (TentQ.equal x TentQ.zero)) (take m v) then
+    raise (Tent_domain "vector is not supported on the mirror sector (k ≥ M)");
+  let contraction =
+    TentQ.div TentQ.one (TentQ.add (TentQ.of_int m) gamma)
+  in
+  let applied =
+    List.mapi
+      (fun k x -> TentQ.mul (TentQ.div TentQ.one (TentQ.add (TentQ.of_int k) gamma)) x)
+      v
+  in
+  let sq = List.fold_left (fun acc x -> TentQ.add acc (TentQ.mul x x)) TentQ.zero in
+  {
+    tb_index = index;
+    tb_name =
+      Printf.sprintf "tentShiftInvert_mirror_bound (M = %d, gamma = %s)" m
+        (TentQ.to_string gamma);
+    tb_lhs = sq applied;
+    tb_rhs = TentQ.mul (TentQ.mul contraction contraction) (sq v);
+    tb_relation = TLe;
+  }
+
+(** `tent_uSirk_order_mehler_feasible`: at the order `⌊log₂ M⌋ + 3`, the
+    Mehler/Bernoulli floor `1 − m/M` stays under `(1 − 1/M)^m`. The theorem's
+    `M ≥ 8` is a hypothesis, refused rather than assumed. *)
+let tent_mehler_order ~index ~m =
+  if m < 8 then
+    raise
+      (Tent_domain
+         (Printf.sprintf "the tent U-SIRK order theorem requires M ≥ 8, got %d" m));
+  let order = log_krylov_order m in
+  let dim = TentQ.of_int m in
+  let rho = TentQ.sub TentQ.one (TentQ.div TentQ.one dim) in
+  let floor_ = TentQ.sub TentQ.one (TentQ.div (TentQ.of_int order) dim) in
+  {
+    tb_index = index;
+    tb_name = Printf.sprintf "tent_uSirk_order_mehler_feasible (M = %d)" m;
+    tb_lhs = floor_;
+    tb_rhs = TentQ.pow rho order;
+    tb_relation = TLe;
+  }
+
+(** `uSirkBudget M m q Chor tail = Chor/M + 2 q^m / (1 − q) + tail` — the pure
+    rational U2 error budget. *)
+let u_sirk_budget ~m_dim ~order ~q ~chor ~tail =
+  if m_dim <= 0 then raise (Tent_domain "budget horizon M must be positive");
+  if Z.sign (TentQ.num q) < 0 || TentQ.compare q TentQ.one >= 0 then
+    raise
+      (Tent_domain
+         (Printf.sprintf "contraction factor q = %s must lie in [0, 1)"
+            (TentQ.to_string q)));
+  let dim = TentQ.of_int m_dim in
+  let geometric =
+    TentQ.div
+      (TentQ.mul (TentQ.of_int 2) (TentQ.pow q order))
+      (TentQ.sub TentQ.one q)
+  in
+  TentQ.add (TentQ.add (TentQ.div chor dim) geometric) tail
+
+(** `tent_uSirk_U4_stopping`: the order-`⌊log₂ M⌋ + 3` budget is *strictly*
+    below `Δ_cert`. The strictness is the conclusion, so the relation is
+    {!TLt} — `≤` would state a different theorem. *)
+let tent_u4_stopping ~index ~m ~q_sirk ~tail ~delta_cert =
+  if m < 8 then
+    raise
+      (Tent_domain
+         (Printf.sprintf "the tent U4 stopping theorem requires M ≥ 8, got %d" m));
+  if Z.sign (TentQ.num q_sirk) < 0 || TentQ.compare q_sirk TentQ.half > 0 then
+    raise
+      (Tent_domain
+         (Printf.sprintf "q = %s must lie in [0, 1/2]" (TentQ.to_string q_sirk)));
+  let order = log_krylov_order m in
+  {
+    tb_index = index;
+    tb_name =
+      Printf.sprintf "tent_uSirk_U4_stopping (M = %d, q = %s)" m
+        (TentQ.to_string q_sirk);
+    tb_lhs =
+      u_sirk_budget ~m_dim:m ~order ~q:q_sirk ~chor:TentQ.zero ~tail;
+    tb_rhs = delta_cert;
+    tb_relation = TLt;
+  }
+
+(** `tent_uSirk_c6_bound`: the telescoped Cauchy increment `|s_n − s_0|` is at
+    most `Σ_{q<n} |Ŝ(q+1) − Ŝ q| + 1/6`. The theorem's two premises (each solver
+    remainder inside its dyadic budget, each physical increment inside
+    `|ΔŜ| + ε_{q+1} + ε_q`) are `usmk::tent_c6_bound_holds`'s checks, not this
+    conclusion's. *)
+let tent_c6_telescoping ~index ~n ~s ~s_hat =
+  if List.length s <= n || List.length s_hat <= n then
+    raise
+      (Tent_domain
+         (Printf.sprintf "the C6 window needs %d point(s)" (n + 1)));
+  let physical = ref TentQ.zero in
+  for q = 0 to n - 1 do
+    let step = TentQ.abs_ (TentQ.sub (List.nth s_hat (q + 1)) (List.nth s_hat q)) in
+    physical := TentQ.add !physical step
+  done;
+  {
+    tb_index = index;
+    tb_name = Printf.sprintf "tent_uSirk_c6_bound (n = %d)" n;
+    tb_lhs = TentQ.abs_ (TentQ.sub (List.nth s n) (List.nth s 0));
+    tb_rhs = TentQ.add !physical (TentQ.make Z.one (Z.of_int 6));
+    tb_relation = TLe;
+  }
+
+(* `usmk::whyml`'s `oblig_slug`: the goal identifier a declaration's name
+   becomes. Kept byte-identical, because the parity fixture is keyed by it. *)
+let tent_slug name =
+  let b = Buffer.create (String.length name) in
+  String.iter
+    (fun c ->
+      if
+        (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+        || (c >= '0' && c <= '9') || c = '_'
+      then Buffer.add_char b c
+      else if Buffer.length b > 0 && Buffer.nth b (Buffer.length b - 1) <> '_' then
+        Buffer.add_char b '_')
+    name;
+  let s = Buffer.contents b in
+  let n = String.length s in
+  let start = ref 0 and stop = ref n in
+  while !start < n && s.[!start] = '_' do
+    incr start
+  done;
+  while !stop > !start && s.[!stop - 1] = '_' do
+    decr stop
+  done;
+  let trimmed = String.sub s !start (!stop - !start) in
+  if trimmed = "" then "value"
+  else if trimmed.[0] >= '0' && trimmed.[0] <= '9' then "v_" ^ trimmed
+  else String.lowercase_ascii trimmed
+
+(* A literal whose leading minus cannot be read as subtraction — the Rust
+   renderer's `lit`. *)
+let tent_lit z =
+  if Z.sign z < 0 then Printf.sprintf "(0 - %s)" (Z.to_string (Z.abs z))
+  else Z.to_string z
+
+(** The goals one `§8` bound states: `id_upper` for `lhs ≤ rhs` (or `<`), and
+    `id_lower` as well when the bound is an equality. Both denominators'
+    positivity rides in the goal, because an integer comparison alone would be
+    the statement about a different pair of numbers. *)
+let tent_goals (bounds : tent_bound list) : goal list =
+  List.concat_map
+    (fun (b : tent_bound) ->
+      let ln = TentQ.num b.tb_lhs and ld = TentQ.den b.tb_lhs in
+      let rn = TentQ.num b.tb_rhs and rd = TentQ.den b.tb_rhs in
+      let id = Printf.sprintf "d%d_%s" b.tb_index (tent_slug b.tb_name) in
+      let guards =
+        Printf.sprintf "0 < %s /\\ 0 < %s" (tent_lit ld) (tent_lit rd)
+      in
+      let upper_op =
+        match b.tb_relation with TLt -> "<" | TLe | TEq -> "<="
+      in
+      let rule =
+        "§8 TENT2M (a tent U-SIRK bound, exact rationals cross-multiplied; \
+         both denominators positive)"
+      in
+      let upper =
+        {
+          gname = id ^ "_upper";
+          grule = rule;
+          gbinder = "";
+          gassumes = None;
+          gbody =
+            Printf.sprintf "%s * %s %s %s * %s /\\ %s" (tent_lit ln)
+              (tent_lit rd) upper_op (tent_lit rn) (tent_lit ld) guards;
+          gsyms = [];
+        }
+      in
+      if b.tb_relation = TEq then
+        [
+          upper;
+          {
+            gname = id ^ "_lower";
+            grule =
+              "§8 TENT2M (the reverse inequality, so the bound is an equality)";
+            gbinder = "";
+            gassumes = None;
+            gbody =
+              Printf.sprintf "%s * %s <= %s * %s /\\ %s" (tent_lit rn)
+                (tent_lit ld) (tent_lit ln) (tent_lit rd) guards;
+            gsyms = [];
+          };
+        ]
+      else [ upper ])
+    bounds
+
+(** The `.mlw` a module of `§8` bounds is: an ordinary constraints module with
+    no contracts and no theory, so the emitted text is the one {!to_mlw}
+    produces for every other goal set — one renderer, not a second. *)
+let tent_mlw ~(module_name : string) (bounds : tent_bound list) : string =
+  to_mlw
+    {
+      module_name;
+      contracts = [];
+      goals = tent_goals bounds;
+      templates = [];
+      theory = [];
+    }
+
 (* ── call sites: §5.6 APPLICATION ────────────────────────────────────────── *)
 
 (** Everything the caller side of a call needs: the callee's `Requires` and the
