@@ -14,6 +14,9 @@
 //! * [`loader`] — gate a cell's own calls (`Execute`, then one `Call:<symbol>`
 //!   per declared import) against its own capability table, link the image,
 //!   and run it through the runner. Its live caller is `avm-pkg load`.
+//! * [`object_avce`] — translate a pre-built relocatable object (the
+//!   `rustc --emit=obj` half of U26) into the `AVCE` container `avm-pkg
+//!   build` accepts, refusing anything a flat cell cannot express.
 //!
 //! Spec §6.3 for this workspace: `deny(unsafe_op_in_unsafe_fn)` everywhere
 //! and no `unsafe` at all in `avm-cas`/`avm-eval`/`avm-exec`/`avm-cli` —
@@ -28,6 +31,7 @@ pub mod cell_builder;
 pub mod elf_audit;
 pub mod linker;
 pub mod loader;
+pub mod object_avce;
 pub mod runner;
 pub mod verify;
 
@@ -43,5 +47,6 @@ pub use linker::{link, link_cells, link_with, LinkedCells, LinkedImage, Provider
 pub use loader::{
     load, load_with, load_with_bti, render_image, run_image, LoadError, LoadedImage, LoadedProvider,
 };
+pub use object_avce::{convert_object, ObjectError};
 pub use runner::{host_shell, Isolation, Runner, RunnerError, Sandbox};
 pub use verify::{verify_cell, Report as VerifyReport, VerifyOptions, LFI_VERIFY};

@@ -1,0 +1,160 @@
+#!/usr/bin/env bash
+#
+# A Rust object as a `.avm` cell, executed by `cps_worker` (U26).
+#
+# The CPS example in `run.sh` starts from Austral source. This one starts from
+# a relocatable object an external toolchain produced — the first half of
+# "Rust+`cap-std` modules compile to LFI `.avm` cells":
+#
+#   RustConst.rs
+#     → rustc --emit=obj (a single `extern "C"` function, no relocations)
+#     → avce-from-object (AVCE container: bodies, symdefs, imports, relocs)
+#     → avm-pkg build (LFI verification, ML-DSA-65 signature, cold store)
+#     → avm-pkg load (Cedar Execute, `link_cells`, image over a memfd)
+#     → cps_worker --image (map the text, call `main`)
+#
+# and requires `main` to return 42.
+#
+# Branch protection follows the same opt-in as the CPS path. By default the
+# object is *not* padded: an unpadded entry loads and runs with `bti=off`.
+# With `AVM_LFI_BTI=1` the object is built with `-Z branch-protection=bti`
+# (which needs `RUSTC_BOOTSTRAP=1`) and the run must report `bti=on`; a host
+# whose kernel does not grant `PROT_BTI` refuses the mapping, and that refusal
+# is the explained gap, never a pass. This host's `/proc/cpuinfo` has no `bti`
+# feature, so the default is unpadded here.
+#
+# The negative control is the translator's own boundary: an ELF that is not a
+# relocatable object (here, the worker executable) is refused by name.
+#
+#   examples/cps-worker-cell/run-rust.sh
+#
+# Requirements: rustc, avce-from-object, avm-pkg and cps_worker (this repo).
+# Paths can be overridden with AVM_RUSTC, AVM_AVCE_FROM_OBJECT, AVM_PKG,
+# AVM_CPS_WORKER and AVM_CELL_WORK. `AVM_EXEC` names the executor handed to
+# `load --exec` (default the worker); a host whose hermetic root cannot run a
+# checkout-linked binary can pass a wrapper without changing the worker under
+# test, exactly as in `run.sh`.
+#
+set -euo pipefail
+
+DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+ROOT=$(cd "$DIR/../.." && pwd)
+
+pick() { # what, then candidates; print the first that exists
+  local what=$1
+  shift
+  local p
+  for p in "$@"; do
+    if [ -x "$p" ]; then
+      printf '%s\n' "$p"
+      return 0
+    fi
+  done
+  echo "run-rust.sh: no $what found (tried: $*)" >&2
+  return 1
+}
+
+AVM_RUSTC=${AVM_RUSTC:-$(pick rustc "$(command -v rustc || true)")}
+AVM_AVCE_FROM_OBJECT=${AVM_AVCE_FROM_OBJECT:-$(pick avce-from-object \
+  "$ROOT/safestos/pkg/target/release/avce-from-object" \
+  "$ROOT/safestos/pkg/target/debug/avce-from-object")}
+AVM_PKG=${AVM_PKG:-$(pick avm-pkg \
+  "$ROOT/safestos/pkg/target/release/avm-pkg" \
+  "$ROOT/safestos/pkg/target/debug/avm-pkg")}
+AVM_CPS_WORKER=${AVM_CPS_WORKER:-$(pick cps_worker \
+  "$ROOT/safestos/cranelift/target/release/cps_worker" \
+  "$ROOT/safestos/cranelift/target/debug/cps_worker")}
+AVM_EXEC=${AVM_EXEC:-$AVM_CPS_WORKER}
+
+WORK=${AVM_CELL_WORK:-$ROOT/target/cps-worker-cell-rust}
+SEED=000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f
+ALLOW=$ROOT/safestos/pkg/policies/allow.cedar
+
+rm -rf "$WORK"
+mkdir -p "$WORK"
+
+echo "== compile (rustc --emit=obj)"
+rustc_args=(--edition 2021 --crate-type=lib -C panic=abort -C opt-level=2 --emit=obj)
+if [ "${AVM_LFI_BTI:-}" = 1 ]; then
+  # `-Z branch-protection=bti` is nightly-gated and changes the ABI; the std
+  # this object does not use is built without it, hence the explicit
+  # acknowledgement. This is the same posture the bridge takes for CPS cells.
+  export RUSTC_BOOTSTRAP=1
+  rustc_args+=(-Z branch-protection=bti -Cunsafe-allow-abi-mismatch=branch-protection)
+fi
+"$AVM_RUSTC" "${rustc_args[@]}" -o "$WORK/RustConst.o" "$DIR/RustConst.rs"
+echo "  [ok] RustConst.o ($(stat -c%s "$WORK/RustConst.o") B)"
+
+echo "== translate (avce-from-object)"
+report=$("$AVM_AVCE_FROM_OBJECT" "$WORK/RustConst.o" -o "$WORK/RustConst.avce")
+printf '  %s\n' "$report"
+case $report in
+  *"arch=aarch64 functions=1 imports=0 relocations=0"*) ;;
+  *)
+    echo "  [fail] the object did not translate to one import-free body" >&2
+    exit 1
+    ;;
+esac
+
+echo "== build (avm-pkg build)"
+"$AVM_PKG" --store "$WORK/store" --prefix "$WORK/prefix" init >/dev/null
+drv=$(sha256sum "$WORK/RustConst.avce" | cut -d' ' -f1)
+build=$("$AVM_PKG" --store "$WORK/store" build "$WORK/RustConst.avce" \
+  --sign "$SEED" --drv "$drv" --name rust-const --version 1.0.0 \
+  -o "$WORK/rust-const.avm")
+bytes=$(printf '%s' "$build" | sed -n 's/.*"cell_bytes":\([0-9]*\).*/\1/p')
+[ -n "$bytes" ] || { echo "run-rust.sh: build output unparsed: $build" >&2; exit 1; }
+echo "  [ok] rust-const.avm ($bytes B), drv=$drv"
+
+echo "== execute (avm-pkg load --exec cps_worker)"
+report=$("$AVM_PKG" --store "$WORK/store" load "$WORK/rust-const.avm" \
+  --policy "$ALLOW" --base 0x10000000 --exec "$AVM_EXEC")
+value=$(printf '%s' "$report" | grep -o 'x0=-\{0,1\}[0-9]*' | head -1 | cut -d= -f2)
+[ -n "$value" ] || { echo "run-rust.sh: the load report carries no x0: $report" >&2; exit 1; }
+if [ "$value" != 42 ]; then
+  echo "  [fail] the cell executed to $value, main returns 42" >&2
+  printf '%s\n' "$report" >&2
+  exit 1
+fi
+printf '  [ok] main returned %s through cps_worker\n' "$value"
+
+if [ "${AVM_LFI_BTI:-}" = 1 ]; then
+  case $report in
+    *"bti=on"*) echo "  [ok] the padded entry ran under PROT_BTI" ;;
+    *)
+      echo "  [fail] AVM_LFI_BTI=1 but the run did not report bti=on" >&2
+      printf '%s\n' "$report" >&2
+      exit 1
+      ;;
+  esac
+else
+  case $report in
+    *"bti=off"*) echo "  [ok] unpadded entry ran with bti=off (no opt-in)" ;;
+    *)
+      echo "  [fail] the default posture reported something other than bti=off" >&2
+      printf '%s\n' "$report" >&2
+      exit 1
+      ;;
+  esac
+fi
+
+echo "== negative control (a linked ELF is refused by name)"
+set +e
+refused=$("$AVM_AVCE_FROM_OBJECT" "$AVM_CPS_WORKER" -o "$WORK/never.avce" 2>&1)
+status=$?
+set -e
+if [ "$status" -eq 0 ] || [ -e "$WORK/never.avce" ]; then
+  echo "  [fail] the translator accepted an executable: $refused" >&2
+  exit 1
+fi
+case $refused in
+  *"ET_REL"*) ;;
+  *)
+    echo "  [fail] the refusal does not name ET_REL: $refused" >&2
+    exit 1
+    ;;
+esac
+echo "  [ok] a linked ELF was refused (exit $status)"
+
+echo
+echo "object: $WORK/RustConst.o   cell: $WORK/rust-const.avm   store: $WORK/store"

@@ -4226,8 +4226,54 @@ as `free(): invalid size` at teardown. The guest now saves `x30` on the stack. T
 foreign function, a capability verb included, so claiming `proven` there would
 be false.
 
-**Still open:** a Rust+`cap-std` cell and trampolines for architectures other
-than `aarch64`/`x86_64` remain unmeasured.
+**Still open:** linking a cell's `cap-std` imports to host capability handles,
+and trampolines for architectures other than `aarch64`/`x86_64`, remain
+unmeasured.
+
+### U26 — a pre-built object as a cell (2026-12-08)
+
+The cell pipeline began at `cps2cell`'s `AVCE` container. That left the
+"compile Rust to a cell" half of this card without an entry point for code this
+tree does not compile: an object from an external toolchain had no reader.
+`avce-from-object` (`safestos/pkg/avm-exec/src/object_avce.rs`, binary
+`src/bin/avce-from-object.rs`) is that step, and `avm-pkg build` already
+accepted `.avce`, so no CLI flag changed.
+
+It is a narrow translator, not a linker. It reads an ELF64 little-endian
+`ET_REL` object, lays every sized `STT_FUNC` in an executable section out as an
+`AVCE` function body, maps the relocation kinds the cell linker applies, and
+turns undefined symbols those relocations name into the cell's `imports` — the
+names Cedar's `Call:<symbol>` gate judges. It refuses aliases and overlapping
+ranges (a flat symdef table cannot describe either), a relocation into the
+middle of a function (cells name entries), data/section targets that are not a
+whole function, `SHT_REL` (no explicit addend), `R_AARCH64_JUMP26` (the cell
+linker's `Arm64Call` rewrites the word to a `bl`), and unknown relocation
+types. The arch comes from `e_machine`; only `aarch64` and `x86_64` have cell
+codes.
+
+Measured on this `aarch64` host: `cargo test --offline -p avm-exec --lib
+object_avce` → **9 passed** (a constant body; an undefined call becoming an
+import; a local call through a section symbol with the offset moved out of the
+addend; refusals for an unsupported type, a data target, an alias, a
+non-relocatable ELF, an unknown machine and truncation).
+`examples/cps-worker-cell/run-rust.sh` compiles `RustConst.rs` to a 1 048 B
+object, translates it to one 12-byte body with 0 imports and 0 relocations,
+builds a 7 487 B signed cell, and `load --exec cps_worker` reports
+`entry=main x0=42 … bti=off`; its control hands the translator the worker
+executable and requires the refusal to name `ET_REL`.
+
+Branch protection follows the CPS path's opt-in. The default object is
+unpadded and runs with `bti=off`; under `AVM_LFI_BTI=1` the script adds
+`-Z branch-protection=bti -Cunsafe-allow-abi-mismatch=branch-protection`
+(needs `RUSTC_BOOTSTRAP=1`) and requires `bti=on`. This host's
+`/proc/cpuinfo` advertises no `bti`, so a padded cell's `mprotect(PROT_BTI)`
+is refused and the padded run is the worker suite's explained gap, never a
+pass — the same posture the suite already documents.
+
+**Still open:** the example entry has no imports, so a `cap-std`-using object
+(and resolving its undefined names to host capability handles across the
+boundary) is the rest of this card; the translator copies bytes and resolves
+no symbol itself.
 
 ### U27 — platform metadata validated per fact; two-host parity not measured (2026-12-06)
 
