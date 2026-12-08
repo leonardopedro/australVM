@@ -308,8 +308,14 @@ live-erased:
 # measured 101-121 min in CI on 2026-12-06. Sharing one target with the suite
 # meant a suite verdict could not appear until every control had run, which is
 # how a stuck gate held the whole `build-and-test-linux` run for hours. They are
-# now `make test-drift`, with their own bounded step and CI job; `make test-all`
-# is both halves in the order this target used to run them.
+# now `make test-drift`, with their own bounded step and CI job
+# (`.github/workflows/drift-controls.yml`, nightly plus on demand since
+# 2026-12-07 — the sweep took 1 h 43 m on every push, and pinned expectations
+# drift over days); `make test-all` is both halves, controls first and the
+# suite after. `make test` is still the per-push suite, and `verify-invariants`
+# still runs per push in `build-and-test-linux` and in its own job, so the
+# gate's checks are measured on every commit; only the sweep that re-runs the
+# gate under 23 perturbations is nightly.
 .PHONY: test
 test: test-suite
 
