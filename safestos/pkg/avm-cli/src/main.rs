@@ -4608,6 +4608,7 @@ mod tests {
         ]);
         let doc = avm_exec::AvceDoc {
             arch: "x86_64".into(),
+            data: vec![],
             functions: vec![avm_exec::AvceFn {
                 name: "run".into(),
                 body: vec![0xB8, 0x07, 0x00, 0x00, 0x00, 0xC3, 0x90, 0x90, 0x90],
@@ -4643,6 +4644,7 @@ mod tests {
         ]);
         let doc = avm_exec::AvceDoc {
             arch: "x86_64".into(),
+            data: vec![],
             functions: vec![avm_exec::AvceFn {
                 name: sym.into(),
                 body: vec![0xB8, 0x07, 0x00, 0x00, 0x00, 0xC3, 0x90, 0x90, 0x90],
@@ -5117,6 +5119,127 @@ cp '{plan}' "$PLAN"
     /// The image is linked against the runtime table and the executor runs
     /// it through the runner: an inherited `memfd` descriptor, resolved
     /// address in the text, derivation hash in the child's environment.
+    /// `top_level` asks "is this a loader flag?", not "does this string
+    /// appear in argv?". A capability flag that is the *value* of
+    /// `--exec-arg` is an executor token, so the loader must not act on it —
+    /// that is what keeps the older `--exec-arg --cap-read …` spelling
+    /// working after `--cap-read` became a loader flag.
+    #[test]
+    fn top_level_ignores_loader_lookalikes_inside_executor_tokens() {
+        let args: Vec<String> = [
+            "--exec-arg",
+            "--cap-read",
+            "--exec-arg",
+            "0x1000",
+            "--cap-read",
+            "0x2000",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        assert_eq!(
+            top_level(&args, "--cap-read"),
+            vec!["0x2000"],
+            "only the bare loader flag counts"
+        );
+
+        // Every value of a repeatable flag, in argv order.
+        let roots: Vec<String> = [
+            "--cap-root",
+            "/a",
+            "--exec-arg",
+            "--cap-root",
+            "--cap-root",
+            "/b",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        assert_eq!(top_level(&roots, "--cap-root"), vec!["/a", "/b"]);
+
+        // A flag with no value yields nothing rather than a phantom entry.
+        let dangling: Vec<String> = vec!["--cap-name".to_string()];
+        assert!(top_level(&dangling, "--cap-name").is_empty());
+    }
+
+    /// `--cap-read` and `--resolve au_cap_read=…` are two ways to name the
+    /// same import. Both is a usage error: one address per symbol, and the
+    /// refusal names both flags instead of silently letting one win.
+    #[test]
+    fn load_refuses_cap_read_together_with_resolve_for_the_same_symbol() {
+        let ts = TempStore::new();
+        let cell = ts._dir.path().join("k.avm");
+        write(&cell, &cell_with_imports(&[], vec![]));
+        let allow = ts._dir.path().join("allow.cedar");
+        write(&allow, b"permit(principal, action, resource);\n");
+
+        let err = cmd_load(
+            &ts.ctx,
+            &[
+                cell.display().to_string(),
+                "--policy".into(),
+                allow.display().to_string(),
+                "--cap-read".into(),
+                "0x10400000".into(),
+                "--resolve".into(),
+                "au_cap_read=0x10400000".into(),
+            ],
+        )
+        .unwrap_err();
+        assert!(err.contains("--cap-read"), "{err}");
+        assert!(err.contains("--resolve au_cap_read"), "{err}");
+        assert!(err.contains("give one address"), "{err}");
+
+        // Control: a different symbol through `--resolve` is not a conflict;
+        // the run stops later, at `--exec` being absent for `--cap-read`.
+        let control = cmd_load(
+            &ts.ctx,
+            &[
+                cell.display().to_string(),
+                "--policy".into(),
+                allow.display().to_string(),
+                "--cap-read".into(),
+                "0x10400000".into(),
+                "--resolve".into(),
+                "uk_version=0x2000".into(),
+            ],
+        )
+        .unwrap_err();
+        assert!(control.contains("--exec"), "{control}");
+        assert!(!control.contains("give one address"), "{control}");
+    }
+
+    /// The host-call flags describe calls the executor installs, so a load
+    /// that asks for one but names no executor is refused rather than
+    /// silently dropping the flag.
+    #[test]
+    fn load_refuses_capability_flags_without_an_executor() {
+        let ts = TempStore::new();
+        let cell = ts._dir.path().join("k.avm");
+        write(&cell, &cell_with_imports(&[], vec![]));
+        let allow = ts._dir.path().join("allow.cedar");
+        write(&allow, b"permit(principal, action, resource);\n");
+
+        for flag in [
+            vec!["--cap-read", "0x10400000"],
+            vec!["--cap-root", "/tmp"],
+            vec!["--cap-name", "probe.txt"],
+        ] {
+            let mut args = vec![
+                cell.display().to_string(),
+                "--policy".into(),
+                allow.display().to_string(),
+            ];
+            args.extend(flag.iter().map(|s| s.to_string()));
+            let err = cmd_load(&ts.ctx, &args).unwrap_err();
+            assert!(
+                err.contains("--exec"),
+                "{} without --exec must name it: {err}",
+                flag[0]
+            );
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn load_links_and_runs_the_image_through_the_runner() {

@@ -118,6 +118,10 @@ pub struct LoadedImage {
     /// The relocated image, as if mapped at the requested base.
     pub image: LinkedImage,
     pub base: u64,
+    /// First offset of the owner's data region (version 3); equals the text
+    /// length for a cell that carries no data. The renderer states it so the
+    /// executor does not pad-check a data symbol as an entry.
+    pub data_start: usize,
     pub drv_hash: [u8; 32],
     /// Provider cells, in the order given, each relocated against the same
     /// symbol table and gated by its own capability table.
@@ -144,10 +148,13 @@ fn bti_required() -> bool {
     std::env::var("AVM_LFI_BTI").as_deref() == Ok("1")
 }
 
-/// Which declared entries of `view` lack the `bti c` pad.
+/// Which declared **code** entries of `view` lack the `bti c` pad. A data
+/// symbol lives at or after `data_start` and is literal bytes, not a target
+/// an indirect branch can land on.
 fn entries_without_bti(view: &CellView<'_>) -> Vec<String> {
     view.symdefs
         .iter()
+        .filter(|s| (s.offset as usize) < view.data_start)
         .filter(|s| {
             let off = s.offset as usize;
             view.text.get(off..off + BTI_C.len()) != Some(&BTI_C[..])
@@ -304,6 +311,7 @@ pub fn load_with_bti(
         calls,
         image: linked.owner,
         base,
+        data_start: view.data_start,
         drv_hash: view.drv_hash,
         providers: loaded_providers,
         capability_table: view.capability_table.clone(),
@@ -341,6 +349,10 @@ pub fn render_image(loaded: &LoadedImage) -> Vec<u8> {
         "drv_hash": hex(&loaded.drv_hash),
         "base": format!("{:#x}", loaded.base),
         "text": hex(&loaded.image.text),
+        // Version 3: offsets below this are code and offsets at or above it
+        // are data. The executor needs it to tell a declared entry from a
+        // carried string literal when it checks landing pads.
+        "data_start": format!("{:#x}", loaded.data_start),
         "symbols": symbols,
         "calls": loaded.calls,
         // L4: whether the executor must map this text `PROT_BTI`.
@@ -458,6 +470,7 @@ mod tests {
     fn cell(imports: &[&str], relocs: Vec<AvceReloc>) -> Vec<u8> {
         let doc = AvceDoc {
             arch: "x86_64".into(),
+            data: vec![],
             functions: vec![AvceFn {
                 name: "run".into(),
                 // `mov eax, 7; ret` and padding, so a reloc at offset 1 has a
@@ -487,6 +500,7 @@ mod tests {
     fn aarch64_cell(name: &str, body: Vec<u8>) -> Vec<u8> {
         let doc = AvceDoc {
             arch: "aarch64".into(),
+            data: vec![],
             functions: vec![AvceFn {
                 name: name.into(),
                 body,
@@ -657,6 +671,7 @@ mod tests {
         // that import and where it resolved.
         let provider_doc = AvceDoc {
             arch: "x86_64".into(),
+            data: vec![],
             functions: vec![AvceFn {
                 name: "give".into(),
                 body: vec![0xB8, 0x07, 0x00, 0x00, 0x00, 0xC3],

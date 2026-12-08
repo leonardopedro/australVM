@@ -40,7 +40,8 @@ pub use builder::{
     BuildSpec, BuildStore, Builder, HostToolchain, HERMETIC_WORK_ROOT, STDENV_BUILD,
 };
 pub use cell_builder::{
-    build_cell, parse_avce, AvceDoc, AvceFn, AvceReloc, BuildCell, CellError, CellView, SymDef,
+    build_cell, parse_avce, AvceData, AvceDoc, AvceFn, AvceReloc, BuildCell, CellError, CellView,
+    SymDef,
 };
 pub use elf_audit::{audit, check, AuditError, ElfAudit, Target};
 pub use linker::{link, link_cells, link_with, LinkedCells, LinkedImage, Provider};

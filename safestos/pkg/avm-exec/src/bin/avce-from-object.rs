@@ -85,10 +85,11 @@ fn main() {
 
     let relocations: usize = doc.functions.iter().map(|f| f.relocs.len()).sum();
     println!(
-        "ok {}: arch={} functions={} imports={} relocations={} -> {}",
+        "ok {}: arch={} functions={} data={} imports={} relocations={} -> {}",
         input.display(),
         doc.arch,
         doc.functions.len(),
+        doc.data.len(),
         doc.imports.len(),
         relocations,
         output.display()
@@ -96,15 +97,25 @@ fn main() {
 }
 
 /// Encode the parsed document as the `AVCE` wire format `parse_avce` reads.
-/// (`avm-exec` has a reader for it, and `avm-pkg build` takes the bytes; this
-/// is the writer half the pipeline was missing.)
+/// Version 2 adds the data list between the functions and the imports (a
+/// version-1 container has no data). (`avm-exec` has a reader for it, and
+/// `avm-pkg build` takes the bytes; this is the writer half the pipeline was
+/// missing.)
 fn encode(doc: &avm_exec::AvceDoc) -> Result<Vec<u8>, String> {
     if doc.functions.is_empty() {
         return Err("refusing to write a container with no functions".into());
     }
+    for d in &doc.data {
+        if d.bytes.is_empty() {
+            return Err(format!(
+                "refusing to write an empty data symbol {:?}",
+                d.name
+            ));
+        }
+    }
     let mut b = Vec::new();
     b.extend_from_slice(&0x4156_4345u32.to_le_bytes());
-    b.extend_from_slice(&1u16.to_le_bytes());
+    b.extend_from_slice(&2u16.to_le_bytes());
     put_str(&mut b, &doc.arch);
     b.extend_from_slice(&(doc.functions.len() as u32).to_le_bytes());
     for f in &doc.functions {
@@ -118,6 +129,12 @@ fn encode(doc: &avm_exec::AvceDoc) -> Result<Vec<u8>, String> {
             put_str(&mut b, &r.kind);
             put_str(&mut b, &r.symbol);
         }
+    }
+    b.extend_from_slice(&(doc.data.len() as u32).to_le_bytes());
+    for d in &doc.data {
+        put_str(&mut b, &d.name);
+        b.extend_from_slice(&(d.bytes.len() as u32).to_le_bytes());
+        b.extend_from_slice(&d.bytes);
     }
     b.extend_from_slice(&(doc.imports.len() as u32).to_le_bytes());
     for name in &doc.imports {
@@ -141,6 +158,7 @@ mod tests {
     fn encode_round_trips_through_the_reader_build_uses() {
         let doc = AvceDoc {
             arch: "aarch64".into(),
+            data: vec![],
             functions: vec![AvceFn {
                 name: "main".into(),
                 body: vec![0xD5, 0x03, 0x24, 0x5F, 0xC0, 0x03, 0x5F, 0xD6],
@@ -161,10 +179,42 @@ mod tests {
     fn an_empty_container_is_refused() {
         let doc = AvceDoc {
             arch: "aarch64".into(),
+            data: vec![],
             functions: vec![],
             imports: vec![],
         };
         assert!(encode(&doc).is_err());
+    }
+
+    /// The data list survives the writer/reader pair the build path uses:
+    /// this is the exact container `avm-pkg build` parses into a cell.
+    #[test]
+    fn a_data_symbol_round_trips_through_the_container() {
+        let doc = AvceDoc {
+            arch: "aarch64".into(),
+            functions: vec![AvceFn {
+                name: "main".into(),
+                body: vec![0x08, 0x00, 0x00, 0x90, 0xC0, 0x03, 0x5F, 0xD6],
+                relocs: vec![AvceReloc {
+                    offset: 0,
+                    addend: 0,
+                    kind: "Arm64AdrPrelPgHi21".into(),
+                    symbol: ".rodata".into(),
+                }],
+            }],
+            data: vec![avm_exec::AvceData {
+                name: ".rodata".into(),
+                bytes: b"hello cell".to_vec(),
+            }],
+            imports: vec![],
+        };
+        let bytes = encode(&doc).unwrap();
+        assert_eq!(
+            u16::from_le_bytes(bytes[4..6].try_into().unwrap()),
+            2,
+            "a container that carries data is version 2"
+        );
+        assert_eq!(parse_avce(&bytes).unwrap(), doc);
     }
 
     #[test]

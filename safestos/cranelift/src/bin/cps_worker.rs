@@ -40,11 +40,12 @@
 //! handoff: authority stays in the host table; the guest holds an index.
 //!
 //! `--cap-name TEXT` (repeatable) allocates `TEXT` on the host and passes
-//! `(pointer, length)` to the entry after the root indices. An object compiled
-//! by rustc keeps a string literal in `.rodata`, which the flat cell format does
-//! not carry, so the name rides in as an argument instead of as a relocation the
-//! translator would have to refuse. The pointer is in the host ranges the name
-//! check admits, and nowhere else.
+//! `(pointer, length)` to the entry after the root indices. It exists for a
+//! caller that has no `.rodata` of its own; a cell that carries a data region
+//! (version 3) can name a file with its own string literal, and the name check
+//! admits the cell's data bytes because they are part of the mapped text. The
+//! pointer is in the host ranges (or the image) the name check admits, and
+//! nowhere else.
 //!
 //! ## BTI is probed, then claimed honestly
 //!
@@ -383,6 +384,14 @@ fn run_image(args: &[String], path: &str) -> Result<(), String> {
             .as_str()
             .ok_or("LFI-7003: the image has no `text`")?,
     )?;
+    // Offsets at or after `data_start` are the cell's read-only data (a
+    // string literal, a constant table), not instructions. A version-2 image
+    // has no data region, so the whole text is code.
+    let data_start = match value["data_start"].as_str() {
+        Some(raw) => hex_addr(raw)?,
+        None => text.len() as u64,
+    }
+    .min(text.len() as u64) as usize;
     let symbols = value["symbols"]
         .as_object()
         .ok_or("LFI-7003: the image has no `symbols` table")?;
@@ -428,7 +437,7 @@ fn run_image(args: &[String], path: &str) -> Result<(), String> {
             .filter_map(|(name, addr)| {
                 let addr = addr.as_str().and_then(|a| hex_addr(a).ok())?;
                 let off = addr.checked_sub(base)? as usize;
-                (off < text.len()).then_some((name, off))
+                (off < data_start).then_some((name, off))
             })
             .collect();
         let missing: Vec<&String> = entries

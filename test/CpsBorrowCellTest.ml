@@ -22,7 +22,7 @@ open OUnit2
 let source_module functions =
   let aum =
     "pragma Unsafe_Module;\n"
-    ^ "import Austral.Memory (Pointer);\n\n"
+    ^ "import Austral.Memory (Pointer, Address);\n\n"
     ^ "module body Cells is\n"
     ^ "    record Pair: Free is\n"
     ^ "        lo: Int64;\n"
@@ -97,6 +97,17 @@ let lower ~entry functions =
        ("no CPS function named " ^ entry ^ "; have: "
         ^ String.concat ", "
             (List.map (fun (f : CpsGen.function_def) -> f.CpsGen.name) funcs))
+
+(* The `Printable(Span)` `print` call resolves to the instance's own emitted
+   method, whose body is where `printSpan` is folded — so a module-wide walk is
+   what sees the bridge call. *)
+let lower_module functions =
+  let (env, mono) = source_module functions in
+  ignore env;
+  let (funcs, _) = Compiler_cps.compile_module_cps mono in
+  List.fold_left
+    (fun acc (f : CpsGen.function_def) -> merge acc (stmt f.CpsGen.body))
+    empty funcs
 
 let binding_of name lowered =
   match List.assoc_opt name lowered.lets with
@@ -231,6 +242,73 @@ let test_au_printf_lowers_to_a_two_word_call _ =
   assert_bool "no unresolved __embed may survive"
     (not (List.mem "__embed" lowered.apps))
 
+(* ── a narrow element's load and store carry the element's width ─────────── *)
+
+let has_app name lowered = List.mem name lowered.apps
+
+let test_int32_index_loads_four_bytes _ =
+  (* A `Pointer[Int32]` element is four bytes in the C back end. A word-wide
+     load read the neighbouring elements and compared unequal to the literal,
+     so the element read must name the width. *)
+  let lowered =
+    lower ~entry:"readInt32"
+      [ "function readInt32(p: Pointer[Int32]): Int32 is\n\
+        \    return p[0];\n\
+         end;"
+      ]
+  in
+  assert_bool "a 4-byte element read must be `__load_i32`"
+    (has_app "__load_i32" lowered);
+  assert_bool "a 4-byte element read must not be the word `__deref`"
+    (not (has_app "__deref" lowered));
+  assert_equal 0 (List.length lowered.derefs)
+
+let test_int32_index_stores_four_bytes _ =
+  let lowered =
+    lower ~entry:"writeInt32"
+      (* `Pointer` is the read-only half of the buffer protocol, so the store
+         fixture indexes an `Address` (the type the check accepts a write
+         through) rather than widening the fixture. *)
+      [ "function writeInt32(p: Address[Int32], v: Int32): Unit is\n\
+        \    var q: Address[Int32] := p;\n\
+        \    q[0] := v;\n\
+        \    return nil;\n\
+         end;"
+      ]
+  in
+  assert_bool "a 4-byte element write must be `__store32`"
+    (has_app "__store32" lowered);
+  assert_equal 0 (List.length lowered.stores)
+
+let test_nat8_index_loads_one_byte _ =
+  let lowered =
+    lower ~entry:"readByte"
+      [ "function readByte(p: Pointer[Nat8]): Nat8 is\n\
+        \    return p[0];\n\
+         end;"
+      ]
+  in
+  assert_bool "a 1-byte element read must be `__load_u8`"
+    (has_app "__load_u8" lowered)
+
+(* ── printing a span is one bridge call, not an unresolved import ────────── *)
+
+let test_print_span_lowers_to_au_print_span _ =
+  let lowered =
+    lower_module
+      (* A concrete `Static` span, because a generic helper is instantiated
+         only where it is called and this fixture has no caller. *)
+      [ "function showSpan(s: Span[Int64, Static]): Unit is\n\
+        \    print(s);\n\
+        \    return nil;\n\
+         end;"
+      ]
+  in
+  assert_bool "printing a span must fold to `au_print_span`"
+    (has_app "au_print_span" lowered);
+  assert_bool "no `Printable(Span)` call or `__embed` may survive"
+    (not (has_app "__embed" lowered))
+
 let suite =
   "cps_borrow_cell"
   >::: [
@@ -241,6 +319,14 @@ let suite =
          >:: test_au_printf_format_extracts_the_literal;
          "au_printf lowers to a two-word call"
          >:: test_au_printf_lowers_to_a_two_word_call;
+         "an Int32 index load names four bytes"
+         >:: test_int32_index_loads_four_bytes;
+         "an Int32 index store names four bytes"
+         >:: test_int32_index_stores_four_bytes;
+         "a Nat8 index load names one byte"
+         >:: test_nat8_index_loads_one_byte;
+         "printing a span folds to au_print_span"
+         >:: test_print_span_lowers_to_au_print_span;
        ]
 
 let () = run_test_tt_main suite

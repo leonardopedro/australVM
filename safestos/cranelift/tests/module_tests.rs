@@ -350,6 +350,69 @@ fn load_and_call_multiple_times() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// L3/L6: two hosted modules in one process never share a region. Each load
+/// reserves its own arena, each compile records *that* arena as the region it
+/// clamped against, and a call is dispatched with the module's own base — so
+/// the second load cannot move the first module's heap, and re-entering the
+/// first module after the second was loaded still runs against its own region.
+#[test]
+fn two_hosted_modules_get_their_own_regions() {
+    use austral_cranelift_bridge::module::ModuleHost;
+
+    fn sandboxed_dir(root: &Path, name: &str, value: i64) -> std::path::PathBuf {
+        let dir = root.join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        let toml = format!(
+            "[module]\nname = \"{name}\"\nversion = \"0.1.0\"\narchetypes = [\"austral_cps\"]\narchetype = \"austral_cps\"\nentry = \"run\"\n\n[limits]\nsandbox = true\narena_bytes = 65536\n\n[grants]\nkernel = []\n"
+        );
+        std::fs::write(dir.join("module.toml"), toml).unwrap();
+        std::fs::write(
+            dir.join("module.cps"),
+            cps_v1_with_name("run", &body_return_const(value)),
+        )
+        .unwrap();
+        dir
+    }
+
+    let root = std::env::temp_dir().join("modhost_test_two_regions");
+    let _ = std::fs::remove_dir_all(&root);
+    let a_dir = sandboxed_dir(&root, "region_a", 11);
+    let b_dir = sandboxed_dir(&root, "region_b", 22);
+
+    let mut host = ModuleHost::new();
+    host.load(&a_dir).unwrap();
+    let base_a = host.get("region_a").unwrap().runtime.arena_base().unwrap();
+    assert_eq!(
+        austral_cranelift_bridge::cps::arena_state(base_a).map(|(_, len, _)| len),
+        Some(65536),
+        "the first module's arena is the size its manifest asked for"
+    );
+
+    host.load(&b_dir).unwrap();
+    let base_b = host.get("region_b").unwrap().runtime.arena_base().unwrap();
+    assert_eq!(
+        austral_cranelift_bridge::cps::arena_state(base_b).map(|(_, len, _)| len),
+        Some(65536),
+        "the second module reserves its own region, not the first one"
+    );
+    assert_ne!(base_a, base_b, "two modules must not share one arena");
+
+    // The load order is what used to matter: the second install became the
+    // process-global region. Both modules still run against their own base.
+    assert_eq!(host.call("region_a", "run", &[]).unwrap(), 11);
+    assert_eq!(host.call("region_b", "run", &[]).unwrap(), 22);
+    assert_eq!(host.call("region_a", "run", &[]).unwrap(), 11);
+    for base in [base_a, base_b] {
+        assert_eq!(
+            austral_cranelift_bridge::cps::arena_state(base).map(|(_, _, used)| used),
+            Some(0),
+            "a call allocates nothing here, so neither region moves"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// L2: the shared call budget is reset per entry, so five entries with a
 /// two-call budget each succeed. Without the reset the third entry would abort
 /// on fuel the previous entries spent. The work happens in a child process

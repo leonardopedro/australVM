@@ -1,0 +1,158 @@
+pragma Unsafe_Module;
+
+import Austral.Memory (
+    Pointer,
+    Address,
+    allocateBuffer,
+    nullCheck,
+    deallocate,
+    span,
+    spanWrite
+);
+
+-- The C/JIT parity corpus for span elements. `scripts/check-jit-parity`
+-- compiles this module twice — once for the C back end and once with
+-- `--use-cps-jit` for the host — and compares the two runs' output, so the
+-- printed text is the assertion. Three element widths prove the load/store
+-- moves exactly one element (a word-granular access read its neighbours and
+-- compared unequal to the literal), and every span is printed by the
+-- `Printable(Span[B, R])` instance's `printSpan`, which delegates to
+-- `printSpanElements` (the text the JIT's `au_print_span` mirrors).
+module body JitParitySpans is
+
+    --- A 2^32 value: it only prints back unchanged if the store and load
+    --- really move eight bytes.
+    constant big: Int64 := 4294967296;
+    constant minusSeven: Int64 := -7;
+    constant eleven: Int64 := 11;
+
+    function newline(): Unit is
+        return @embed(Unit, "au_printf(\"\n\")");
+    end;
+
+    generic [R: Region]
+    function seedNat8(ref: &![Pointer[Nat8], R]): Unit is
+        --- A string literal is a `Span[Nat8]`, so its bytes are the Nat8
+        --- values here without a numeric literal (Nat8 has no literal form).
+        --- Reading them and writing them back exercises the one-byte load
+        --- and the one-byte store.
+        let source: Span[Nat8, Static] := "DCB";
+        let seeded: Span![Nat8, R] := spanWrite(ref, 0, 2);
+        var s: Span![Nat8, R] := seeded;
+        s[0] := source[0];
+        s[1] := source[1];
+        s[2] := source[2];
+        return nil;
+    end;
+
+    generic [R: Region]
+    function showNat8(ref: &[Pointer[Nat8], R]): Unit is
+        --- The span prints as text (a byte span is a string), and the first
+        --- element prints as a number, so both the byte load and the
+        --- character printing are visible.
+        print(span(ref, 0, 2));
+        newline();
+        let first: Span[Nat8, R] := span(ref, 0, 2);
+        printLn(first[0]);
+        return nil;
+    end;
+
+    generic [R: Region]
+    function seedInt32(ref: &![Pointer[Int32], R]): Unit is
+        let seeded: Span![Int32, R] := spanWrite(ref, 0, 2);
+        var s: Span![Int32, R] := seeded;
+        s[0] := -6;
+        s[1] := 70000;
+        s[2] := 5;
+        return nil;
+    end;
+
+    generic [R: Region]
+    function showInt32(ref: &[Pointer[Int32], R]): Unit is
+        print(span(ref, 0, 2));
+        newline();
+        return nil;
+    end;
+
+    generic [R: Region]
+    function seedInt64(ref: &![Pointer[Int64], R]): Unit is
+        let seeded: Span![Int64, R] := spanWrite(ref, 0, 2);
+        var s: Span![Int64, R] := seeded;
+        s[0] := big;
+        s[1] := minusSeven;
+        s[2] := eleven;
+        return nil;
+    end;
+
+    generic [R: Region]
+    function showInt64(ref: &[Pointer[Int64], R]): Unit is
+        print(span(ref, 0, 2));
+        newline();
+        return nil;
+    end;
+
+    generic [R: Region]
+    function seedFloat64(ref: &![Pointer[Float64], R]): Unit is
+        let seeded: Span![Float64, R] := spanWrite(ref, 0, 2);
+        var s: Span![Float64, R] := seeded;
+        s[0] := 1.5;
+        s[1] := -2.25;
+        s[2] := 3.0;
+        return nil;
+    end;
+
+    generic [R: Region]
+    function showFloat64(ref: &[Pointer[Float64], R]): Unit is
+        print(span(ref, 0, 2));
+        newline();
+        return nil;
+    end;
+
+    function main(): ExitCode is
+        let a8: Address[Nat8] := allocateBuffer(4);
+        case nullCheck(a8) of
+            when Some(value: Pointer[Nat8]) do
+                var v8: Pointer[Nat8] := value;
+                seedNat8(&!v8);
+                showNat8(&v8);
+                deallocate(v8);
+            when None do
+                abort("Allocation failed.");
+        end case;
+
+        let a32: Address[Int32] := allocateBuffer(3);
+        case nullCheck(a32) of
+            when Some(value: Pointer[Int32]) do
+                var v32: Pointer[Int32] := value;
+                seedInt32(&!v32);
+                showInt32(&v32);
+                deallocate(v32);
+            when None do
+                abort("Allocation failed.");
+        end case;
+
+        let a64: Address[Int64] := allocateBuffer(3);
+        case nullCheck(a64) of
+            when Some(value: Pointer[Int64]) do
+                var v64: Pointer[Int64] := value;
+                seedInt64(&!v64);
+                showInt64(&v64);
+                deallocate(v64);
+            when None do
+                abort("Allocation failed.");
+        end case;
+
+        let af: Address[Float64] := allocateBuffer(3);
+        case nullCheck(af) of
+            when Some(value: Pointer[Float64]) do
+                var vf: Pointer[Float64] := value;
+                seedFloat64(&!vf);
+                showFloat64(&vf);
+                deallocate(vf);
+            when None do
+                abort("Allocation failed.");
+        end case;
+
+        return ExitSuccess();
+    end;
+end module body.
