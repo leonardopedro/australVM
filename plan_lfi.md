@@ -407,13 +407,47 @@ Remaining:
   heads), so it stays a loud unresolved symbol rather than a guessed lowering.
 - `__ptr_slot_get` yields a raw address and relies on the enclosing
   dereference being rewritten.
-- Span *construction* is still C-only: `Memory.span`/`spanWrite` embed
-  `au_make_span`, which the bridge does not lower, so a span value cannot be
-  built inside JIT-compiled code — which is why the suite above runs its C
-  output. `Memory.store`'s `AU_STORE($1, $2)` embed also still lowers to a raw
-  `0x30` store instead of `__sandbox_store`, so a module that calls it cannot
-  be hosted under the checked default (`LFI-3002`); both gaps were found while
-  measuring the index lowering, and neither is introduced by it.
+- Span construction and the embed store were the two gaps the index lowering
+  exposed, and both are lowered now (2026-12-07). `Memory.span`/`spanWrite`
+  embed `au_make_span($1, $2)`, which is a bridge symbol: the CPS
+  representation of a span is a pointer to a `{data@0, size@8}` box (the same
+  shape opcode `0x21` builds for a string literal, and the shape
+  `span_element_addr` reads slot 0 of), so `lib.rs`'s `au_make_span`
+  allocates that box through `au_alloc` — the module arena, when one is
+  installed — and writes both words, instead of returning the C back end's
+  by-value `au_span_t` the i64 JIT cannot pass. It is registered in
+  `cranelift_init` and in `module.rs`'s hosted builder.
+  `Memory.store`'s `AU_STORE($1, $2)` embed now lowers through
+  `store_stmt ~sandbox`, so a hosted module's store is `__sandbox_store`
+  rather than a raw `0x30` the checked loader refuses. Measured: a module that
+  calls `spanWrite` compiles, loads and runs through `modhost` (12 functions,
+  status 0 — the old artifact panicked with `can't resolve symbol
+  __embed$2`), and its CPS dump reads
+  `__sandbox_store((__sandbox_load(local + 0) + (i * 8)), value)` — no
+  `__assign_target`, which is where a span-index store used to be dropped
+  (`MAssign` stores through an `MArrayIndex` over a span, and its type is the
+  element, not a borrow, so the pointer-like test did not see it).
+  `MBorrow` now also aliases a span (`MonoSpan`/`MonoSpanMut`) instead of
+  binding the reference to `0`.
+
+Remaining (found while measuring the above):
+- A **borrow of a pointer is still its value, not a cell**, so the
+  borrow-taking API cannot be exercised end to end on the JIT path.
+  `MBorrow` aliases `MonoPointer`/`MonoAddress` to `Var original`, which is
+  right for a record (the borrow of a value that *is* a pointer) and wrong
+  for `&ptr`, where the C back end takes the address of the variable: `!ref`
+  then loads the buffer's first word instead of yielding the pointer. A probe
+  that writes through `allocateBuffer` directly passes (status 0), the same
+  write through `&!addr` does not, and a borrowed read can pass by accident
+  because the clamp maps the wrong address to the arena base. This blocks a
+  read-back check of `spanWrite` → `put` → `span`, not the lowering (the
+  emitted CPS is the arithmetic above). Fixing it means giving scalar and
+  pointer borrows a cell; that is a model change, not a lowering one.
+- The JIT is word-granular: a load moves 8 bytes whatever the element type,
+  so a `Nat8`/`Int32` element read returns its byte/word in a wider value and
+  compares unequal to the narrow literal (a `Span[Nat8, Static]` index reads
+  the right address and `66` still fails). `Int64` elements are the ones that
+  round-trip, which is why the probes use them.
 - Address form is still a 64-bit absolute value; the 32-bit `uxtw` offset and
   `x21` base are L5. `select_spectre_guard` lowers to `csel` + a speculation
   barrier on AArch64, but whether that is `csdb` in this backend is checked in

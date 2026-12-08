@@ -1255,6 +1255,12 @@ let rec convert_expr (expr: Mt.mexpr): CpsGen.cps_expr =
           them in the lowering. *)
        | "au_calloc($1, $2)", [elem; count] -> App ("au_calloc", [elem; count])
        | "au_free($1)", [a] -> App ("au_free", [a])
+       (* `Memory.span`/`spanWrite` build an `au_span_t` by value, which the
+          i64 JIT cannot pass; the bridge's `au_make_span` builds the
+          `{data@0, size@8}` box every CPS span value already is (opcode 0x21
+          allocates the same shape) and returns its address. Without this arm
+          the embed fell through to `__embed`, which the JIT cannot resolve. *)
+       | "au_make_span($1, $2)", [data; size] -> App ("au_make_span", [data; size])
        (* `Austral.Memory`'s accessors. They used to fall through to an
           `__embed` call the JIT cannot resolve (`can't resolve symbol
           __embed$2`), so no compiled module could touch its own buffer. Each
@@ -1576,6 +1582,22 @@ let rec convert_stmt (stmt: Mt.mstmt): CpsGen.cps_stmt =
          (`*r = v`, typed as a write reference, see TypingPass), and its target
          is often a plain `Var`, which the second branch would otherwise rebind
          instead of storing through. *)
+      (match dest with
+       (* An index is a *place* even when its type is the element rather than
+          a borrow (a span index arrives as `MArrayIndex` over a `Span!`),
+          which is why the pointer-like test below does not see it: the store
+          used to fall through to `__assign_target` and be silently dropped,
+          so a write through a span read back whatever was there. The index's
+          own lowering already computes the element's address. Bounded to a
+          base whose element address the lowering really forms, so the C-only
+          `__array_index` fallback is not turned into a store here. *)
+       | Mt.MArrayIndex (base, _, _)
+         when (match deref_ty (get_expr_type base) with
+               | MonoPointer _ | MonoAddress _ | MonoSpan _ | MonoSpanMut _ ->
+                   true
+               | _ -> false) ->
+           store_stmt ~sandbox:(sandbox_lowering ()) (convert_expr dest) src_expr
+       | _ ->
       (match dest_expr with
        | _ when is_pointer_like (get_expr_type dest) ->
            (* `*dest = src`: the frontend hands us the *address* to write, so
@@ -1586,6 +1608,7 @@ let rec convert_stmt (stmt: Mt.mstmt): CpsGen.cps_stmt =
            store_stmt ~sandbox:(sandbox_lowering ()) dest_expr src_expr
        | Var name -> Assign (name, src_expr)
        | _ -> Assign ("__assign_target", src_expr))
+      )
   | Mt.MAssignVar (q, src) ->
       (* Use the unqualified name: MLet declares the local under `ident_string id`,
          but the qualified debug name (e.g. "T1::x") would assign a *different*
@@ -1725,11 +1748,14 @@ let rec convert_stmt (stmt: Mt.mstmt): CpsGen.cps_stmt =
          old lowering emitted the constant 0 here, which made every
          `record->field` read through a borrow dereference null. Scalar borrows
          still have no cell to point at, so they keep the 0 placeholder rather
-         than inventing aliasing semantics the model does not implement. *)
+         than inventing aliasing semantics the model does not implement.
+         A span is one of the aliased ones: its value is the address of its
+         `{data, size}` box, which is exactly what a reference to it is. *)
       let reference =
         match orig_type with
         | MonoNamedType _ | MonoReadRef _ | MonoWriteRef _ | MonoAddress _
-        | MonoPointer _ -> Var (ident_string original)
+        | MonoPointer _ | MonoSpan _ | MonoSpanMut _ ->
+            Var (ident_string original)
         | _ -> IntLit 0L
       in
       Let (ident_string rename, reference, convert_stmt body)
@@ -1749,7 +1775,7 @@ let rec convert_stmt (stmt: Mt.mstmt): CpsGen.cps_stmt =
          0x30: `Store` is a `cps_stmt`, and an `__embed` call is unresolvable
          in the JIT. *)
       (match List.map convert_expr args with
-       | [ptr; v] -> Store (ptr, v)
+       | [ptr; v] -> store_stmt ~sandbox:(sandbox_lowering ()) ptr v
        | _ -> Skip)
   | Mt.MDiscarding expr ->
       (match caller_release_setup expr with
