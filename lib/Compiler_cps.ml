@@ -45,6 +45,60 @@ let slot_load_expr ~sandbox (ptr: cps_expr) (offset: cps_expr) : cps_expr =
   if sandbox then App ("__sandbox_load", [ Add (ptr, offset) ])
   else App ("__slot_get", [ ptr; offset ])
 
+(* The width of the memory traffic through a pointer of this element type.
+   Registers are 64-bit words in this model, but memory follows the C back
+   end's element width: a `Span[Nat8]` element is a byte and a `Span[Int32]`
+   element four, so a word-granular access wrote over the following elements
+   and read back a value that compared unequal to the same literal. The
+   second component is the load's extension: a signed element sign-extends,
+   everything else (unsigned, float bits, a pointer) zero-extends. Types the
+   model has no narrower layout for stay a word. *)
+let memory_width (ty: mono_ty): int * bool =
+  match ty with
+  | MonoInteger (Signed, Width8) -> (1, true)
+  | MonoInteger (Unsigned, Width8) -> (1, false)
+  | MonoInteger (Signed, Width16) -> (2, true)
+  | MonoInteger (Unsigned, Width16) -> (2, false)
+  | MonoInteger (Signed, Width32) -> (4, true)
+  | MonoInteger (Unsigned, Width32) -> (4, false)
+  | MonoSingleFloat -> (4, false)
+  | MonoBoolean -> (1, false)
+  | _ -> (8, false)
+
+(* The element a pointer/reference type points at. A value that is already the
+   element is returned unchanged, which is what an index expression's type is
+   (its address is formed by the index lowering, the load is the enclosing
+   dereference). *)
+let pointee_element (ty: mono_ty): mono_ty =
+  match ty with
+  | MonoPointer t | MonoAddress t -> t
+  | MonoReadRef (t, _) | MonoWriteRef (t, _) -> t
+  | t -> t
+
+(* Width-typed versions of `deref_expr`/`store_stmt`. A word-wide access keeps
+   the historic shape (`Deref` 0x20, `Store` 0x30, or the one/two-operand
+   sandbox intrinsics), so every artifact and pin stays byte-identical; only a
+   narrow element names the width, because the bridge's operand list is runtime
+   values and cannot carry it. *)
+let typed_deref_expr ~sandbox (ty: mono_ty) (e: cps_expr) : cps_expr =
+  match memory_width ty with
+  | 8, _ -> deref_expr ~sandbox e
+  | width, signed ->
+      App
+        ((if sandbox then "__sandbox_load_" else "__load_")
+         ^ (if signed then "i" else "u")
+         ^ string_of_int (width * 8), [ e ])
+
+let typed_store_stmt ~sandbox (ty: mono_ty) (dest: cps_expr)
+    (value: cps_expr) : cps_stmt =
+  match memory_width ty with
+  | 8, _ -> store_stmt ~sandbox dest value
+  | width, _ ->
+      Discard
+        (App
+           ((if sandbox then "__sandbox_store" else "__store")
+            ^ string_of_int (width * 8), [ dest; value ]))
+
 let qident_to_string q =
   Identifier.qident_debug_name q
 
@@ -53,6 +107,17 @@ let qident_to_string q =
 let is_pointer_like (ty: mono_ty): bool =
   match ty with
   | MonoPointer _ | MonoAddress _ | MonoReadRef _ | MonoWriteRef _ -> true
+  | _ -> false
+
+(** Which originals a borrow can alias without inventing a cell: a record or
+    union value, a reference and a span are pointers already, so `&x` *is* the
+    pointer the accessors read through. A scalar or a pointer is not — its
+    borrow is the address of the variable's slot, which the register model does
+    not have. *)
+let borrow_is_aliased (ty: mono_ty): bool =
+  match ty with
+  | MonoNamedType _ | MonoReadRef _ | MonoWriteRef _
+  | MonoSpan _ | MonoSpanMut _ -> true
   | _ -> false
 
 (** Strip the references off a type. The borrows the desugarer inserts sit
@@ -67,6 +132,40 @@ let ends_with s suffix =
   let len_s = String.length s in
   let len_suffix = String.length suffix in
   len_s >= len_suffix && String.sub s (len_s - len_suffix) len_suffix = suffix
+
+(* `Austral.Pervasive`'s `Printable` embeds all have one of two literal shapes:
+   `au_printf("<fmt>")` (a literal with no conversion, e.g. `nil`, `true`,
+   `"\n"`) or `au_printf("<fmt>", $1)` (one conversion). The C runtime's
+   `printf` is variadic, which a Cranelift i64 call cannot express, so the
+   lowering rewrites each one to the bridge's fixed two-word
+   `au_printf(fmt_span, value)` and answers `None` for any other shape, which
+   keeps the loud `__embed` fallback instead of guessing at a format.
+
+   The format is a C string literal read straight out of the source, so its
+   escapes are still `\n`-style two-character sequences here; `Escape` is the
+   same reader `MStringConstant` goes through, which is why `printLn`'s
+   newline is a byte and not a backslash the bridge would have to know about. *)
+let au_printf_format (code: string) (argc: int): string option =
+  let s = String.trim code in
+  let prefix = "au_printf(" in
+  let plen = String.length prefix in
+  if String.length s < plen + 3 || String.sub s 0 plen <> prefix
+     || not (ends_with s ")")
+  then None
+  else
+    let inner = String.sub s plen (String.length s - plen - 1) in
+    match (String.index_opt inner '"', String.rindex_opt inner '"') with
+    | Some open_q, Some close_q when close_q > open_q ->
+        let rest =
+          String.trim
+            (String.sub inner (close_q + 1) (String.length inner - close_q - 1))
+        in
+        (match (rest, argc) with
+         | "", 0 | ", $1", 1 ->
+             let fmt = String.sub inner (open_q + 1) (close_q - open_q - 1) in
+             Some (Escape.escaped_to_string (Escape.escape_string fmt))
+         | _ -> None)
+    | _ -> None
 
 let mono_ty_to_cps_type (ty: mono_ty): CpsGen.cps_type =
   match ty with
@@ -214,6 +313,23 @@ let tile_var (tile: RegTile.tile) (index: int) : string =
    temporary, not the buffer's own name. Resolving the rename is what lets the
    recognizer and this lowering name the same buffer a program indexes. *)
 let borrow_origins : (string, string) Hashtbl.t = Hashtbl.create 16
+
+(* The borrow renames that get a real 8-byte cell instead of an alias (see
+   `MBorrow`): the borrow whose reference is used as an address — dereferenced
+   or handed to a call — of a scalar or a pointer. A path borrow (`p->f`,
+   `s[i]`) reads through the pointer value, so it stays an alias and allocates
+   nothing; `collect_borrow_origins` decides which is which from the body, so a
+   field read in a loop does not leak one cell per iteration. *)
+let borrow_cells : (string, unit) Hashtbl.t = Hashtbl.create 16
+
+(* A reference to a cell holds the *pointer/scalar value* (see `MBorrow`), so a
+   path that reads through it has to load it first, exactly as `!ref` does. A
+   path borrow is not a cell and stays the plain value. *)
+let borrow_cell_value (e: Mt.mexpr): CpsGen.cps_expr option =
+  match e with
+  | Mt.MLocalVar (q, _) when Hashtbl.mem borrow_cells (ident_string q) ->
+      Some (deref_expr ~sandbox:(sandbox_lowering ()) (Var (ident_string q)))
+  | _ -> None
 
 let resolve_borrow (name: string): string =
   let rec go (depth: int) (n: string): string =
@@ -832,8 +948,16 @@ let rec get_expr_type (expr: Mt.mexpr): mono_ty =
         (`MAssign`) that the index is a place. *)
      (match deref_ty (get_expr_type e) with
       | MonoPointer _ | MonoAddress _ -> ty
-      | _ -> (match get_expr_type e with MonoPointer ty | MonoAddress ty | MonoSpan (ty, _) | MonoSpanMut (ty, _) -> ty | _ -> MonoUnit))
-  | Mt.MSpanIndex (e, _, _) -> (match get_expr_type e with MonoPointer ty | MonoAddress ty | MonoSpan (ty, _) | MonoSpanMut (ty, _) -> ty | _ -> MonoUnit)
+      | _ -> (match deref_ty (get_expr_type e) with MonoPointer ty | MonoAddress ty | MonoSpan (ty, _) | MonoSpanMut (ty, _) -> ty | _ -> MonoUnit))
+  | Mt.MSpanIndex (e, _, _) ->
+     (* The base is usually a borrow of the span (`s[i]` desugars through a
+        ref temp), and the *element* is what the enclosing dereference loads or
+        stores — so strip the borrow first, exactly as the index lowering does
+        when it computes the stride. Without that, a `Span[Nat8]` element read
+        reported `Unit` and the width-typed load never fired. *)
+     (match deref_ty (get_expr_type e) with
+      | MonoPointer ty | MonoAddress ty | MonoSpan (ty, _) | MonoSpanMut (ty, _) -> ty
+      | _ -> MonoUnit)
 
 (* U15c: when an argument of union type is a checked adapter's result (or a
    local that owns one), ownership moves to the callee's parameter. Record the
@@ -953,6 +1077,60 @@ let float_arith_call (q: qident) (ty: mono_ty) (a: CpsGen.cps_expr)
           Some
             (App ("au_f64_to_f32", [App ("au_f64_" ^ op, [widen a; widen b])]))
       | _ -> None)
+
+(* The element kind `au_print_span` prints: the `Printable` instance
+   `printSpan`'s loop would call for one element. The number is the bridge's
+   table (`lib.rs`'s `au_print_span`), not a width — `Nat8` and `Int8` are the
+   same byte but print (and extend) differently, so the kind carries the
+   instance, and types whose `printSpan` body is `return nil` (`Unit`, a span
+   of spans) get the kind that prints nothing. *)
+let span_element_kind (ty: mono_ty): int64 =
+  match ty with
+  | MonoUnit -> 0L
+  | MonoBoolean -> 1L
+  | MonoInteger (Unsigned, Width8) -> 2L
+  | MonoInteger (Signed, Width8) -> 3L
+  | MonoInteger (Unsigned, Width16) -> 4L
+  | MonoInteger (Signed, Width16) -> 5L
+  | MonoInteger (Unsigned, Width32) -> 6L
+  | MonoInteger (Signed, Width32) -> 7L
+  | MonoInteger (Unsigned, (Width64 | WidthByteSize | WidthIndex)) -> 8L
+  | MonoInteger (Signed, Width64) -> 9L
+  | MonoSingleFloat -> 12L
+  | MonoDoubleFloat -> 13L
+  | _ -> 14L
+
+(* `Austral.Pervasive::print` is the trait method every `Printable` instance
+   overrides, and the instance bodies live in the builtin Pervasive module,
+   which a user module's compilation does not emit: a JIT module that printed
+   ended in an unresolved `Austral.Pervasive::print` import. The argument's
+   mono type *is* the instance, so lower the call to the runtime call that
+   instance's body made — `au_printf` with the matching conversion, or
+   `au_print_bool` where the body branched on the value. `None` leaves the
+   call named as before, so an instance this does not recognise (a Span, a
+   user type) stays a visible unresolved import rather than a wrong print. *)
+let printable_call (ty: mono_ty) (value: CpsGen.cps_expr): CpsGen.cps_expr option =
+  let printf format = Some (App ("au_printf", [ StringLit format; value ])) in
+  match ty with
+  | MonoUnit -> Some (App ("au_printf", [ StringLit "nil"; IntLit 0L ]))
+  | MonoBoolean -> Some (App ("au_print_bool", [ value ]))
+  | MonoInteger (Signed, _) -> printf "%li"
+  | MonoInteger (Unsigned, _) -> printf "%zu"
+  | MonoDoubleFloat -> printf "%f"
+  | MonoSingleFloat ->
+      (* The word is the f32 bits zero-extended. *)
+      Some
+        (App ("au_printf",
+              [ StringLit "%f"; App ("au_f32_to_f64", [ value ]) ]))
+  | MonoSpan (element, _) | MonoSpanMut (element, _) ->
+      (* `Printable(Span[B, R]).print` is `return printSpan(value)`, and the
+         per-element `printSpan` bodies live in the builtin module, so a JIT
+         module cannot call either. Fold both halves into the bridge's one
+         call: it walks the `{data, size}` box and prints each element with
+         the instance its type names, one space between elements — the text
+         `printSpan`'s loop produces. *)
+      Some (App ("au_print_span", [ value; IntLit (span_element_kind element) ]))
+  | _ -> None
 
 let scalar_method_call q ty a b =
   if ty = MonoInteger (Signed, Width64)
@@ -1170,6 +1348,28 @@ let rec convert_expr (expr: Mt.mexpr): CpsGen.cps_expr =
         | _ -> List.map convert_expr args
       in
       App ("monomorph_" ^ show_mono_id id, args)
+  | Mt.MConcreteMethodCall (id, q, [ a ], _)
+    when (not (Hashtbl.mem local_concrete_methods id))
+         && ends_with (qident_to_string q) "Pervasive::print" ->
+      (* Only a *builtin* instance is folded in; a module's own instance has
+         its body emitted here and must go through the normal arm (and its
+         transfer bookkeeping). *)
+      let v = convert_expr a in
+      (match printable_call (get_expr_type a) v with
+       | Some e -> e
+       | None -> App (concrete_method_call_name id q, [ v ]))
+  | Mt.MConcreteMethodCall (id, q, [ a ], _)
+    when (not (Hashtbl.mem local_concrete_methods id))
+         && ends_with (qident_to_string q) "Pervasive::printSpan" ->
+      (* A direct `printSpan(span)` call: the same fold the `Printable(Span)`
+         instance's `print` performs above. A span instance's body lives in
+         the builtin module, so the call would otherwise stay an unresolved
+         import. *)
+      let v = convert_expr a in
+      (match get_expr_type a with
+       | MonoSpan (element, _) | MonoSpanMut (element, _) ->
+           App ("au_print_span", [ v; IntLit (span_element_kind element) ])
+       | _ -> App (concrete_method_call_name id q, [ v ]))
   | Mt.MConcreteMethodCall (id, q, args, ty) ->
       let key = callee_meth_key id in
       if Hashtbl.mem emitted_callee_keys key then
@@ -1238,12 +1438,28 @@ let rec convert_expr (expr: Mt.mexpr): CpsGen.cps_expr =
         | _ -> (0, 16)
       in
       App ("__union_new", IntLit (Int64.of_int size) :: IntLit (Int64.of_int tag_idx) :: List.map (fun (_, e) -> convert_expr e) fields)
-  | Mt.MEmbed (_, code, args) ->
+  | Mt.MEmbed (embed_ty, code, args) ->
       let cargs = List.map convert_expr args in
       (* Recognise the Span field accessors used by the standard library and the
          kernel bindings. A Span is represented in the JIT as a pointer to a heap
          {data@0, size@8} struct (see the 0x21 string-constant lowering in
          cps.rs), so `$1.data`/`$1.size` are slot loads. *)
+      (match au_printf_format code (List.length args) with
+       | Some fmt ->
+           (* `au_printf`'s variadic shape is fixed here: a `Printable`
+              instance either has no argument (the literal formats) or exactly
+              one. A Float32 word is the f32 bits zero-extended, so it is
+              widened exactly once, before the bridge reads it as an f64. *)
+           let value =
+             match (args, cargs) with
+             | [ arg ], [ v ] ->
+                 (match get_expr_type arg with
+                  | MonoSingleFloat -> App ("au_f32_to_f64", [ v ])
+                  | _ -> v)
+             | _ -> IntLit 0L
+           in
+           App ("au_printf", [ StringLit fmt; value ])
+       | None ->
       (match String.trim code, cargs with
        | "$1.data", [a] -> slot_load_expr ~sandbox:(sandbox_lowering ()) a (IntLit 0L)
        | "$1.size", [a] -> slot_load_expr ~sandbox:(sandbox_lowering ()) a (IntLit 8L)
@@ -1270,7 +1486,9 @@ let rec convert_expr (expr: Mt.mexpr): CpsGen.cps_expr =
           `AU_STORE($1, $2)` is a `Store` (0x30), which is a statement rather
           than an expression: `MDiscarding` lowers it below, since `store`
           always discards the embed's unit result. *)
-       | "*($1)", [a] -> deref_expr ~sandbox:(sandbox_lowering ()) a
+       | "*($1)", [a] ->
+           (* `Memory.load`: the embed's own type is the element it reads. *)
+           typed_deref_expr ~sandbox:(sandbox_lowering ()) embed_ty a
        (* `Store` is a CPS *statement*, not an expression, so the store is
           lowered in `convert_stmt` where its result is discarded — the only
           way `Memory.store` uses it. Reaching it here would mean the write's
@@ -1283,7 +1501,7 @@ let rec convert_expr (expr: Mt.mexpr): CpsGen.cps_expr =
                       ^ "context (see convert_stmt's MDiscarding case)")
        | "$1 + $2", [a; b] -> Add (a, b)
        | "$1 - $2", [a; b] -> Sub (a, b)
-       | _ -> App ("__embed", cargs))
+       | _ -> App ("__embed", cargs)))
   | Mt.MDeref (Mt.MArrayIndex (base, _, _) as inner) when tile_of_base base <> None ->
       (* The element of a static tile is a register: the index already yields
          the value, so the load the desugarer inserted has nothing to load. *)
@@ -1300,25 +1518,38 @@ let rec convert_expr (expr: Mt.mexpr): CpsGen.cps_expr =
       (* The load has its own opcode (0x20), and the JIT decodes it as a load
          from the pointer — `__deref` survives in `cps.rs` for binaries emitted
          before this line existed. Emitting the instruction rather than a call
-         is what lets `scripts/isa-census` see memory traffic at all. *)
-      deref_expr ~sandbox:(sandbox_lowering ()) (convert_expr e)
+         is what lets `scripts/isa-census` see memory traffic at all. The
+         pointee's width decides whether the word opcode is the whole load or
+         a narrow element needs its width-typed intrinsic. *)
+      typed_deref_expr ~sandbox:(sandbox_lowering ())
+        (pointee_element (get_expr_type e)) (convert_expr e)
   | Mt.MTypecast (e, _) -> convert_expr e
   | Mt.MSizeOf ty -> IntLit (Int64.of_int (size_of_mono_ty ty))
   | Mt.MSlotAccessor (e, name, _) -> 
       (* `__slot_get` already performs the load, so the address it is given may
-         be the borrow's; only the offset lookup needs the pointee record. *)
+         be the borrow's; only the offset lookup needs the pointee record. A
+         borrow with a cell holds the pointer, so reading a field *through* it
+         loads the pointer first (`borrow_cell_value`). *)
       let offset = match pointee_type (get_expr_type e) with
         | MonoNamedType id -> find_record_slot_offset id name
         | _ -> 0
       in
-      slot_load_expr ~sandbox:(sandbox_lowering ()) (convert_expr e)
+      let base = match borrow_cell_value e with
+        | Some v -> v
+        | None -> convert_expr e
+      in
+      slot_load_expr ~sandbox:(sandbox_lowering ()) base
         (IntLit (Int64.of_int offset))
   | Mt.MPointerSlotAccessor (e, name, _) -> 
       let offset = match pointee_type (get_expr_type e) with
         | MonoNamedType id -> find_record_slot_offset id name
         | _ -> 0
       in
-      App ("__ptr_slot_get", [convert_expr e; IntLit (Int64.of_int offset)])
+      let base = match borrow_cell_value e with
+        | Some v -> v
+        | None -> convert_expr e
+      in
+      App ("__ptr_slot_get", [base; IntLit (Int64.of_int offset)])
   | Mt.MArrayIndex (arr, idx, _) -> (
       match tile_of_base arr, int_constant idx with
       | Some tile, Some index ->
@@ -1334,8 +1565,13 @@ let rec convert_expr (expr: Mt.mexpr): CpsGen.cps_expr =
                  wrapped in `Deref` by the desugarer, so that node is the
                  load, and a path write is a store to this address
                  (`MAssign`'s pointer-like arm). The old arm named an
-                 `__array_index` symbol no backend defines. *)
-              pointer_element_addr (convert_expr arr) (convert_expr idx) element
+                 `__array_index` symbol no backend defines. A borrow with a
+                 cell holds the pointer, so the base load comes first. *)
+              let base = match borrow_cell_value arr with
+                | Some v -> v
+                | None -> convert_expr arr
+              in
+              pointer_element_addr base (convert_expr idx) element
           | MonoSpan (element, _) | MonoSpanMut (element, _) ->
               (* Indexing a span through a borrow is still a span index (the
                  typechecker reports the borrow's element), and it has the
@@ -1596,7 +1832,9 @@ let rec convert_stmt (stmt: Mt.mstmt): CpsGen.cps_stmt =
                | MonoPointer _ | MonoAddress _ | MonoSpan _ | MonoSpanMut _ ->
                    true
                | _ -> false) ->
-           store_stmt ~sandbox:(sandbox_lowering ()) (convert_expr dest) src_expr
+           typed_store_stmt ~sandbox:(sandbox_lowering ())
+             (pointee_element (deref_ty (get_expr_type dest)))
+             (convert_expr dest) src_expr
        | _ ->
       (match dest_expr with
        | _ when is_pointer_like (get_expr_type dest) ->
@@ -1605,7 +1843,8 @@ let rec convert_stmt (stmt: Mt.mstmt): CpsGen.cps_stmt =
               to a variable named `__assign_target` that nothing reads — the
               store was silently dropped, which is why the census never saw
               0x30. *)
-           store_stmt ~sandbox:(sandbox_lowering ()) dest_expr src_expr
+           typed_store_stmt ~sandbox:(sandbox_lowering ())
+             (pointee_element (get_expr_type dest)) dest_expr src_expr
        | Var name -> Assign (name, src_expr)
        | _ -> Assign ("__assign_target", src_expr))
       )
@@ -1741,24 +1980,38 @@ let rec convert_stmt (stmt: Mt.mstmt): CpsGen.cps_stmt =
       let inc = Assign (var_name, Add (Var var_name, IntLit 1L)) in
       let loop_body = Block (convert_stmt body, inc) in
       Block (init_let, While (cond, loop_body))
-  | Mt.MBorrow { original; rename; orig_type; body; _ } ->
-      (* The JIT represents a record (or union) value, and a reference, as a
-         pointer, so borrowing one is an alias of that value, not an address it
-         cannot take: `&context` and `context->field` are the same pointer. The
-         old lowering emitted the constant 0 here, which made every
-         `record->field` read through a borrow dereference null. Scalar borrows
-         still have no cell to point at, so they keep the 0 placeholder rather
-         than inventing aliasing semantics the model does not implement.
-         A span is one of the aliased ones: its value is the address of its
-         `{data, size}` box, which is exactly what a reference to it is. *)
-      let reference =
-        match orig_type with
-        | MonoNamedType _ | MonoReadRef _ | MonoWriteRef _ | MonoAddress _
-        | MonoPointer _ | MonoSpan _ | MonoSpanMut _ ->
-            Var (ident_string original)
-        | _ -> IntLit 0L
-      in
-      Let (ident_string rename, reference, convert_stmt body)
+  | Mt.MBorrow { original; rename; body; _ } ->
+      (* A record (or union) value, a reference and a span are already pointers
+         in this model, so borrowing one is an alias of that value: `&context`
+         and `context->field` are the same pointer, a span's value is the
+         address of its `{data, size}` box, and the accessors the typer builds
+         read through exactly that address.
+
+         A scalar or a pointer is *not* an address: a Cranelift variable holds
+         the value, not a cell, and the C back end's `&x` is the address of the
+         variable's slot. Aliasing (or the old constant 0) made `!ref` load the
+         buffer's first word instead of yielding the pointer, so
+         `spanWrite(&!ptr)` could not run through the JIT. Give those borrows a
+         real 8-byte cell — allocated through `au_alloc`, so it lands in the
+         module arena when one is installed — store the value into it, and bind
+         the reference to the cell's address. `!ref` is then the load that
+         yields the value and `*ref = v` the store that updates it, which is
+         the variable-slot model the C path already has.
+
+         `borrow_cells` is what decides this per borrow: a desugared path
+         borrow (`p->f`, `s[i]`, `&(r.f)`) is used as the pointer value and
+         stays an alias, so a field read in a loop allocates nothing. *)
+      if not (Hashtbl.mem borrow_cells (ident_string rename)) then
+        Let (ident_string rename, Var (ident_string original), convert_stmt body)
+      else
+        let cell = ident_string rename in
+        let allocated = App ("au_alloc", [ IntLit 8L ]) in
+        let stored =
+          store_stmt ~sandbox:(sandbox_lowering ())
+            (Var cell) (Var (ident_string original))
+        in
+        Block (Let (cell, allocated, Skip),
+               Block (stored, convert_stmt body))
   | Mt.MBlock (s1, s2) ->
       (* Sequence the conversions explicitly: OCaml would evaluate the two
          arguments right-to-left, so a statement's side effects on the
@@ -1774,8 +2027,13 @@ let rec convert_stmt (stmt: Mt.mstmt): CpsGen.cps_stmt =
          statement here. Lowering it as an expression left no way to emit
          0x30: `Store` is a `cps_stmt`, and an `__embed` call is unresolvable
          in the JIT. *)
-      (match List.map convert_expr args with
-       | [ptr; v] -> store_stmt ~sandbox:(sandbox_lowering ()) ptr v
+      (match (args, List.map convert_expr args) with
+       | [ _; value_arg ], [ ptr; v ] ->
+           (* The store's width is its value's type — the C renderer writes
+              `au_nat8_t` into a byte, so a `Span[Nat8]` write must not
+              overwrite the following elements. *)
+           typed_store_stmt ~sandbox:(sandbox_lowering ())
+             (get_expr_type value_arg) ptr v
        | _ -> Skip)
   | Mt.MDiscarding expr ->
       (match caller_release_setup expr with
@@ -1827,10 +2085,84 @@ and zero_value (ty: CpsGen.cps_type): CpsGen.cps_expr =
    registers. The sandbox lowering is excluded deliberately — it emits the
    checked load/store intrinsics, and a tile that never touches memory has no
    checked access to emit, so the LFI IR shape must not change underneath it. *)
+(* Does a borrow's body use its reference *as a pointer path reads through
+   it*? That is the position an alias serves: `MSlotAccessor`,
+   `MPointerSlotAccessor` and `MArrayIndex`/`MSpanIndex` use their base as the
+   value of the pointer. Anything else — a bare `MLocalVar` handed to a call,
+   the operand of `MDeref` (`!ref`), an `@embed` argument — wants the slot's
+   address, which for a scalar or pointer original can only be the cell. *)
+let rec expr_uses_borrow_as_value (name: string) (e: Mt.mexpr): bool =
+  let any = List.exists (expr_uses_borrow_as_value name) in
+  match e with
+  | Mt.MLocalVar (q, _) -> ident_string q = name
+  | Mt.MParamVar _ | Mt.MConstVar _ | Mt.MTemporary _ | Mt.MGenericFunVar _
+  | Mt.MConcreteFunVar _ | Mt.MNilConstant | Mt.MBoolConstant _
+  | Mt.MIntConstant _ | Mt.MFloatConstant _ | Mt.MStringConstant _
+  | Mt.MSizeOf _ -> false
+  | Mt.MConcreteFuncall (_, _, args, _) | Mt.MGenericFuncall (_, args, _)
+  | Mt.MConcreteMethodCall (_, _, args, _) | Mt.MGenericMethodCall (_, _, args, _)
+  | Mt.MFptrCall (_, args, _) -> any args
+  | Mt.MCast (e, _) | Mt.MNegation e | Mt.MDeref e | Mt.MTypecast (e, _) ->
+      expr_uses_borrow_as_value name e
+  | Mt.MComparison (_, a, b) | Mt.MConjunction (a, b)
+  | Mt.MDisjunction (a, b) ->
+      expr_uses_borrow_as_value name a || expr_uses_borrow_as_value name b
+  | Mt.MIfExpression (c, t, f) ->
+      expr_uses_borrow_as_value name c
+      || expr_uses_borrow_as_value name t
+      || expr_uses_borrow_as_value name f
+  | Mt.MRecordConstructor (_, fields) | Mt.MUnionConstructor (_, _, fields) ->
+      List.exists (fun (_, e) -> expr_uses_borrow_as_value name e) fields
+  | Mt.MEmbed (_, _, args) -> any args
+  | Mt.MSlotAccessor (base, _, _) | Mt.MPointerSlotAccessor (base, _, _) ->
+      base_uses_borrow_as_value name base
+  | Mt.MArrayIndex (base, idx, _) | Mt.MSpanIndex (base, idx, _) ->
+      base_uses_borrow_as_value name base || expr_uses_borrow_as_value name idx
+
+and base_uses_borrow_as_value (name: string) (base: Mt.mexpr): bool =
+  match base with
+  | Mt.MLocalVar (q, _) when ident_string q = name -> false
+  | _ -> expr_uses_borrow_as_value name base
+
+let rec stmt_uses_borrow_as_value (name: string) (s: Mt.mstmt): bool =
+  match s with
+  | Mt.MSkip -> false
+  | Mt.MLet (_, _, body) | Mt.MDestructure (_, _, body) ->
+      stmt_uses_borrow_as_value name body
+  | Mt.MAssign (a, b) ->
+      expr_uses_borrow_as_value name a || expr_uses_borrow_as_value name b
+  | Mt.MAssignVar (_, a) | Mt.MInitialAssign (_, a)
+  | Mt.MDiscarding a | Mt.MReturn a | Mt.MLetTmp (_, _, a)
+  | Mt.MAssignTmp (_, a) ->
+      expr_uses_borrow_as_value name a
+  | Mt.MIf (c, t, f) ->
+      expr_uses_borrow_as_value name c
+      || stmt_uses_borrow_as_value name t
+      || stmt_uses_borrow_as_value name f
+  | Mt.MCase (e, whens, _) ->
+      expr_uses_borrow_as_value name e
+      || List.exists
+           (fun (Mtast.MTypedWhen (_, _, branch)) ->
+             stmt_uses_borrow_as_value name branch)
+           whens
+  | Mt.MWhile (c, body) ->
+      expr_uses_borrow_as_value name c || stmt_uses_borrow_as_value name body
+  | Mt.MFor (_, start, final, body) ->
+      expr_uses_borrow_as_value name start
+      || expr_uses_borrow_as_value name final
+      || stmt_uses_borrow_as_value name body
+  | Mt.MBorrow { body; _ } -> stmt_uses_borrow_as_value name body
+  | Mt.MBlock (a, b) ->
+      stmt_uses_borrow_as_value name a || stmt_uses_borrow_as_value name b
+
 let rec collect_borrow_origins (stmt: Mt.mstmt) : unit =
   (match stmt with
-   | Mt.MBorrow { original; rename; body; _ } ->
+   | Mt.MBorrow { original; rename; orig_type; body; _ } ->
        Hashtbl.replace borrow_origins (ident_string rename) (ident_string original);
+       let rename_name = ident_string rename in
+       if not (borrow_is_aliased orig_type)
+          && stmt_uses_borrow_as_value rename_name body
+       then Hashtbl.replace borrow_cells rename_name ();
        collect_borrow_origins body
    | _ -> ());
   match stmt with
@@ -1852,6 +2184,7 @@ let prepare_tiles (body: Mt.mstmt) : unit =
   Hashtbl.reset static_tiles;
   Hashtbl.reset tile_temps;
   Hashtbl.reset borrow_origins;
+  Hashtbl.reset borrow_cells;
   collect_borrow_origins body;
   if not (sandbox_lowering ()) then
     List.iter

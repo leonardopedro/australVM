@@ -184,6 +184,154 @@ pub extern "C" fn au_print_int(i: i64) {
     let _ = std::io::stdout().flush();
 }
 
+/// `au_printf(fmt, value)` — the target of `Austral.Pervasive`'s `Printable`
+/// embeds (`au_printf("%li", $1)`).
+///
+/// The C runtime's `au_printf` is variadic, which a Cranelift i64 call cannot
+/// express, so `Compiler_cps` rewrites every embed to this fixed two-word
+/// shape: the format string as a CPS string constant (a `{data@0, size@8}`
+/// span, the same shape opcode 0x21 builds) and the one argument — or 0 for a
+/// format with no conversion (`nil`, `true`, `"\n"`). The format language is
+/// the subset the standard library uses: `%i`/`%d`/`%li`, `%u`/`%zu`, `%f`
+/// and `%c`, with every other byte copied through. `%f` keeps C's six
+/// decimals, so printing a Float64 produces the same text the C backend did.
+#[no_mangle]
+pub extern "C" fn au_printf(fmt: *const u8, value: i64) -> i64 {
+    use std::io::Write;
+    if fmt.is_null() {
+        return 0;
+    }
+    let (data, len) = unsafe {
+        let words = fmt as *const i64;
+        (words.read() as *const u8, words.add(1).read().max(0) as usize)
+    };
+    if data.is_null() {
+        return 0;
+    }
+    let format = unsafe { std::slice::from_raw_parts(data, len) };
+    let stdout = std::io::stdout();
+    let mut out = stdout.lock();
+    let mut i = 0;
+    while i < len {
+        if format[i] == b'%' && i + 1 < len {
+            // Skip the length modifiers `printf` accepts before the conversion
+            // (`%li`, `%zu`); the value is one 64-bit word either way.
+            let mut j = i + 1;
+            while j < len && matches!(format[j], b'l' | b'h' | b'z') {
+                j += 1;
+            }
+            let text = if j < len {
+                match format[j] {
+                    b'i' | b'd' => Some(value.to_string()),
+                    b'u' => Some((value as u64).to_string()),
+                    b'f' => Some(format!("{:.6}", f64::from_bits(value as u64))),
+                    b'c' => Some(((value as u8) as char).to_string()),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            if let Some(text) = text {
+                let _ = out.write_all(text.as_bytes());
+                i = j + 1;
+                continue;
+            }
+        }
+        let _ = out.write_all(&[format[i]]);
+        i += 1;
+    }
+    let _ = out.flush();
+    0
+}
+
+/// `au_print_bool(value)` — `Printable(Bool).print`'s body branches on the
+/// value and prints one of two literals; the CPS lowering folds that branch
+/// into this one call (a `%i` conversion would print 1/0 instead of
+/// true/false).
+#[no_mangle]
+pub extern "C" fn au_print_bool(value: i64) {
+    use std::io::Write;
+    let text = if value != 0 { "true" } else { "false" };
+    let stdout = std::io::stdout();
+    let mut out = stdout.lock();
+    let _ = out.write_all(text.as_bytes());
+    let _ = out.flush();
+}
+
+/// `au_print_span(span, kind)` — `Printable(Span[B, R]).print` folded into one
+/// call. The span is the `{data@0, size@8}` box opcode 0x21 builds (and
+/// `au_make_span` allocates); `kind` names the element instance the loop would
+/// have called, because a Cranelift call has no dynamic dispatch. The text is
+/// what `printSpan`'s body produces: elements separated by one space, each
+/// printed by its own `Printable` instance (`Nat32`/`Nat64`/`Index` unsigned,
+/// `Int8`–`Int64` signed, floats with C's six decimals, `Bool` as
+/// true/false). `Unit` and a span of spans print nothing, matching their
+/// `printSpan` bodies.
+#[no_mangle]
+pub extern "C" fn au_print_span(span: *const u8, kind: i64) {
+    use std::io::Write;
+    if span.is_null() || !(0..=13).contains(&kind) {
+        return;
+    }
+    let (data, len) = unsafe {
+        let words = span as *const i64;
+        (words.read() as *const u8, words.add(1).read().max(0) as usize)
+    };
+    if data.is_null() {
+        return;
+    }
+    // The element's width, as the lowering's load/store moves it: the kind
+    // names the instance, and that instance's memory width follows from it
+    // (`Bool` is the C `au_bool_t` byte, `Nat8`/`Int8` one byte, `Nat16`/
+    // `Int16` two, `Nat32`/`Int32`/`Float32` four, the rest a word).
+    let width = match kind {
+        1 | 2 | 3 => 1,
+        4 | 5 => 2,
+        6 | 7 | 12 => 4,
+        _ => 8,
+    };
+    let stdout = std::io::stdout();
+    let mut out = stdout.lock();
+    for i in 0..len {
+        let at = unsafe { data.add(i * width) };
+        // `Printable(Nat8).printSpan` prints a byte span as text — one raw
+        // byte, no separator — because a `Span[Nat8]` is the string type.
+        // Every other element prints with one space between elements, the
+        // separator `printSpanElements` writes.
+        if kind == 2 {
+            let byte = unsafe { std::ptr::read_unaligned(at) };
+            let _ = out.write_all(&[byte]);
+            continue;
+        }
+        if i > 0 {
+            let _ = out.write_all(b" ");
+        }
+        let text = match kind {
+            1 => {
+                let v = unsafe { std::ptr::read_unaligned(at) };
+                if v != 0 { "true".to_string() } else { "false".to_string() }
+            }
+            3 => unsafe { std::ptr::read_unaligned(at as *const i8) }.to_string(),
+            4 => unsafe { std::ptr::read_unaligned(at as *const u16) }.to_string(),
+            5 => unsafe { std::ptr::read_unaligned(at as *const i16) }.to_string(),
+            6 => unsafe { std::ptr::read_unaligned(at as *const u32) }.to_string(),
+            7 => unsafe { std::ptr::read_unaligned(at as *const i32) }.to_string(),
+            8 | 10 | 11 => unsafe { std::ptr::read_unaligned(at as *const u64) }.to_string(),
+            9 => unsafe { std::ptr::read_unaligned(at as *const i64) }.to_string(),
+            12 => {
+                let bits = unsafe { std::ptr::read_unaligned(at as *const u32) };
+                format!("{:.6}", f64::from(f32::from_bits(bits)))
+            }
+            _ => {
+                let bits = unsafe { std::ptr::read_unaligned(at as *const u64) };
+                format!("{:.6}", f64::from_bits(bits))
+            }
+        };
+        let _ = out.write_all(text.as_bytes());
+    }
+    let _ = out.flush();
+}
+
 #[no_mangle]
 pub extern "C" fn au_exit(code: i64) {
     eprintln!("Austral: Exit with code {code}");
@@ -849,6 +997,9 @@ pub extern "C" fn cranelift_init() -> i64 {
 
             // Register runtime primitives
             builder.symbol("au_print_int", au_print_int as *const u8);
+            builder.symbol("au_printf", au_printf as *const u8);
+            builder.symbol("au_print_bool", au_print_bool as *const u8);
+            builder.symbol("au_print_span", au_print_span as *const u8);
             builder.symbol("au_exit", au_exit as *const u8);
             builder.symbol("au_fuel_exhausted", au_fuel_exhausted as *const u8);
             builder.symbol("au_fuel_step", au_fuel_step as *const u8);
@@ -2056,6 +2207,9 @@ fn cranelift_swap_binary_impl(ir_ptr: *const u8, ir_len: usize) -> *const c_void
         let mut builder = JITBuilder::with_isa(isa, cranelift_module::default_libcall_names());
         use_arena_memory(&mut builder)?;
         builder.symbol("au_print_int", au_print_int as *const u8);
+        builder.symbol("au_printf", au_printf as *const u8);
+        builder.symbol("au_print_bool", au_print_bool as *const u8);
+        builder.symbol("au_print_span", au_print_span as *const u8);
         builder.symbol("au_exit", au_exit as *const u8);
         builder.symbol("au_fuel_exhausted", au_fuel_exhausted as *const u8);
         builder.symbol("au_fuel_step", au_fuel_step as *const u8);

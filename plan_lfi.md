@@ -429,25 +429,54 @@ Remaining:
   element, not a borrow, so the pointer-like test did not see it).
   `MBorrow` now also aliases a span (`MonoSpan`/`MonoSpanMut`) instead of
   binding the reference to `0`.
+- **A scalar or pointer borrow is a real cell (2026-12-08).** A record, a
+  reference and a span are pointers already, so `&x` is that pointer and the
+  path accessors read through it. A scalar or pointer is not: `MBorrow` used
+  to alias `MonoPointer`/`MonoAddress` to `Var original`, so `!ref` on
+  `&ptr` loaded the buffer's first word instead of yielding the pointer, and
+  a scalar had no slot at all. The lowering now allocates an 8-byte cell
+  through `au_alloc` (arena memory when one is installed), stores the value
+  into it, and binds the reference to the cell's address, so `!ref` is the
+  load and `*ref = v` the store the C back end's variable slot performs.
+  Whether a borrow gets a cell is decided from its body, not only from its
+  type (`collect_borrow_origins` / `stmt_uses_borrow_as_value`): a
+  desugared path borrow (`p->f`, `s[i]`, `&(r.f)`) is used as the pointer
+  value and stays an alias, so a field read in a loop allocates nothing, and
+  the path sites (`MSlotAccessor`, `MPointerSlotAccessor`, the pointer
+  `MArrayIndex` arm) load a cell borrow first (`borrow_cell_value`).
+  `test/CpsBorrowCellTest.ml` pins all three shapes on emitted CPS.
+- **A JIT module can print (2026-12-08).** `Austral.Pervasive`'s `print`
+  method is a trait method whose `Printable` instance bodies live in the
+  builtin module, which a user module's compilation does not emit, so a JIT
+  module that printed ended in an unresolved `Austral.Pervasive::print`
+  import. `Compiler_cps.printable_call` lowers the call from the argument's
+  mono type to the runtime call the instance body made: `au_printf` with
+  `%li`/`%zu`/`%f` (a Float32 widens through `au_f32_to_f64` first), `nil`
+  for Unit, and `au_print_bool` for the Bool instance's two literals. The
+  `@embed` texts themselves are lowered too (`au_printf_format`): the C
+  runtime's variadic `au_printf` becomes the bridge's fixed
+  `au_printf(fmt_span, value)`, where the format is a CPS string constant and
+  `au_printf` prints the conversion the literal names (`%i`/`%d`/`%li`,
+  `%u`/`%zu`, `%f` with C's six decimals, `%c`). `au_print_bool`,
+  `au_printf` and `au_make_span` are registered in all three JIT builders
+  (`lib.rs`'s `cranelift_init` and swap path, and `module.rs`'s hosted one).
+- **The JIT-executed span program (2026-12-08).**
+  `examples/jit-spans/Spans.aum` builds a span with `span`/`spanWrite`, writes
+  through `Span![…]`, reads back through `Span[…]`, and prints — all in
+  JIT-compiled code. `scripts/check-jit-spans` compiles it with
+  `--use-cps-jit --lfi-sandbox`, hosts it through `modhost` (the checked
+  loader refuses raw `Deref`/`Store`), and diffs its stdout (`5 6 7 11`); the
+  build-and-test job runs it as its own step, and the script reports an
+  explained `[gap]` (exit 2) when `austral`, the bridge `.so` or `modhost` is
+  not built. The `Int64` element type is deliberate: the next bullet is why.
 
 Remaining (found while measuring the above):
-- A **borrow of a pointer is still its value, not a cell**, so the
-  borrow-taking API cannot be exercised end to end on the JIT path.
-  `MBorrow` aliases `MonoPointer`/`MonoAddress` to `Var original`, which is
-  right for a record (the borrow of a value that *is* a pointer) and wrong
-  for `&ptr`, where the C back end takes the address of the variable: `!ref`
-  then loads the buffer's first word instead of yielding the pointer. A probe
-  that writes through `allocateBuffer` directly passes (status 0), the same
-  write through `&!addr` does not, and a borrowed read can pass by accident
-  because the clamp maps the wrong address to the arena base. This blocks a
-  read-back check of `spanWrite` → `put` → `span`, not the lowering (the
-  emitted CPS is the arithmetic above). Fixing it means giving scalar and
-  pointer borrows a cell; that is a model change, not a lowering one.
 - The JIT is word-granular: a load moves 8 bytes whatever the element type,
   so a `Nat8`/`Int32` element read returns its byte/word in a wider value and
   compares unequal to the narrow literal (a `Span[Nat8, Static]` index reads
   the right address and `66` still fails). `Int64` elements are the ones that
-  round-trip, which is why the probes use them.
+  round-trip, which is why the probes use them and why
+  `examples/jit-spans/Spans.aum` does too.
 - Address form is still a 64-bit absolute value; the 32-bit `uxtw` offset and
   `x21` base are L5. `select_spectre_guard` lowers to `csel` + a speculation
   barrier on AArch64, but whether that is `csdb` in this backend is checked in
