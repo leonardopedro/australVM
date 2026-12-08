@@ -34,6 +34,9 @@
 //! [`CellView::verify_signature`] refuses them: this build has no Ed25519
 //! verifier and does not pretend an unchecked signature holds.
 //!
+//! `AVCE` version 3 adds per-data relocations (a pointer table); version 2
+//! carries data without them, and version 1 has no data at all.
+//!
 //! The spec names the K region but leaves its internals to the
 //! implementation; the grammar above is this implementation's design,
 //! recorded in PLAN_avm_pkg.md §4. Function entries are symbol *names*
@@ -113,11 +116,14 @@ pub struct AvceFn {
 
 /// A read-only data blob the cell carries beside its functions. The name is
 /// the symbol a relocation refers to; the bytes are laid out after the code
-/// and are not scanned as instructions.
+/// and are not scanned as instructions. `relocs` are section-relative, so a
+/// pointer table can hold addresses that `build_cell` shifts into the cell's
+/// text space.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AvceData {
     pub name: String,
     pub bytes: Vec<u8>,
+    pub relocs: Vec<AvceReloc>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -187,9 +193,9 @@ pub fn parse_avce(bytes: &[u8]) -> Result<AvceDoc, CellError> {
         return Err(CellError::Parse(format!("bad AVCE magic {magic:#010x}")));
     }
     let version = r.u16()?;
-    if version != 1 && version != 2 {
+    if !(1..=3).contains(&version) {
         return Err(CellError::Parse(format!(
-            "AVCE version {version} unsupported (known: 1, 2)"
+            "AVCE version {version} unsupported (known: 1, 2, 3)"
         )));
     }
     let arch = r.bytes_str()?;
@@ -246,7 +252,36 @@ pub fn parse_avce(bytes: &[u8]) -> Result<AvceDoc, CellError> {
             if bytes.is_empty() {
                 return Err(CellError::Parse(format!("data symbol {name} has no bytes")));
             }
-            data.push(AvceData { name, bytes });
+            // Version 3 adds per-data relocations (a pointer table); version 2
+            // data is just bytes.
+            let nrel = if version >= 3 { r.u32()? as usize } else { 0 };
+            if nrel > 1 << 20 {
+                return Err(CellError::Parse("data relocation count absurd".into()));
+            }
+            let mut relocs = Vec::with_capacity(nrel);
+            for _ in 0..nrel {
+                let offset = r.u64()?;
+                let addend = r.i64v()?;
+                let kind = r.bytes_str()?;
+                let symbol = r.bytes_str()?;
+                if offset as usize >= bytes.len() {
+                    return Err(CellError::Parse(format!(
+                        "data reloc offset {offset} outside symbol {name} ({} bytes)",
+                        bytes.len()
+                    )));
+                }
+                relocs.push(AvceReloc {
+                    offset,
+                    addend,
+                    kind,
+                    symbol,
+                });
+            }
+            data.push(AvceData {
+                name,
+                bytes,
+                relocs,
+            });
         }
     }
     let nimports = r.u32()? as usize;
@@ -591,6 +626,31 @@ pub fn build_cell(spec: &BuildCell<'_>) -> Result<Vec<u8>, CellError> {
             offset: off as u64,
             len: d.bytes.len() as u32,
         });
+        // A data relocation is section-relative for the same reason a function
+        // relocation is body-relative: `AVCE` describes the compiler's unit,
+        // and the cell names text addresses.
+        for r in &d.relocs {
+            if r.offset as usize >= d.bytes.len() {
+                return Err(CellError::Parse(format!(
+                    "data reloc offset {} outside symbol {:?} ({} bytes)",
+                    r.offset,
+                    d.name,
+                    d.bytes.len()
+                )));
+            }
+            let shifted = r.offset + off as u64;
+            if shifted as usize >= text.len() {
+                return Err(CellError::Parse(format!(
+                    "data reloc offset {shifted} outside laid-out text"
+                )));
+            }
+            relocs.push(AvceReloc {
+                offset: shifted,
+                addend: r.addend,
+                kind: r.kind.clone(),
+                symbol: r.symbol.clone(),
+            });
+        }
     }
 
     let real = text.len();
@@ -809,6 +869,12 @@ mod tests {
             data: vec![AvceData {
                 name: ".rodata.msg".into(),
                 bytes: b"hello cell".to_vec(),
+                relocs: vec![AvceReloc {
+                    offset: 0,
+                    addend: 0,
+                    kind: "Arm64Prel32".into(),
+                    symbol: "run".into(),
+                }],
             }],
             imports: vec![],
         };
@@ -830,6 +896,11 @@ mod tests {
         assert_eq!(view.symdef("run").unwrap().offset, 0);
         assert_eq!(view.symdef(".rodata.msg").unwrap().offset, 6);
         assert_eq!(view.code_len(), 16, "code plus data, no page padding");
+        // The data reloc is shifted from symbol-relative (0) to text-relative
+        // (6), exactly like a function body's relocations.
+        assert_eq!(view.relocs.len(), 1);
+        assert_eq!(view.relocs[0].offset, 6);
+        assert_eq!(view.relocs[0].kind, "Arm64Prel32");
         view.verify_signature(&verifying(&seed)).unwrap();
 
         // A data symbol with the same name as a function cannot describe two
@@ -838,6 +909,7 @@ mod tests {
             data: vec![AvceData {
                 name: "run".into(),
                 bytes: vec![1, 2, 3, 4],
+                relocs: vec![],
             }],
             ..doc
         };

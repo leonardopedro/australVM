@@ -615,6 +615,7 @@ mod tests {
                     .iter()
                     .flat_map(|w| w.to_le_bytes())
                     .collect(),
+                relocs: vec![],
             }],
             imports: vec![],
         };

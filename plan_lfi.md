@@ -703,25 +703,30 @@ Done (elevated, 2026-12-05):
   bytes, `avm_exec::loader::load_with_bti` calls it for the cell *and* for every
   provider **before** `link_cells`, and a refusal is `LoadError::Verify`
   (`LFI-4003`). The properties, each with its own suite case:
-  (1) every symdef is a call target, so every entry carries `bti c` when the
-  admission asks for BTI — the loader's `LFI-4002` only inspected the declared
-  entry; (2) every relocation lands inside some function body, so no reloc can
-  patch the header, capability table or signature trailer, and its symbol is a
-  symdef or a declared import; (3) symdef bodies are pairwise disjoint and each
-  is at least one instruction; (4) the text carries no supervisor call (`svc`,
-  `hvc`, `smc` on aarch64; `syscall`, `sysenter`, `int 0x80` on x86_64) and no
-  aarch64 system-register access (the `mrs`/`msr` **register** forms, whose
+  (1) every **code** symdef is a call target, so every entry carries `bti c`
+  when the admission asks for BTI — the loader's `LFI-4002` only inspected the
+  declared entry; a data symdef (version 3, at or after `data_start`) is not an
+  entry and is not pad-checked; (2) every relocation lands inside some symdef
+  body (code or data), so no reloc can patch the header, capability table or
+  signature trailer, and its symbol is a symdef or a declared import;
+  (3) symdef bodies are pairwise disjoint, and a code symdef is at least one
+  instruction; (4) the **code region** (`0..data_start`) carries no supervisor
+  call (`svc`, `hvc`, `smc` on aarch64; `syscall`, `sysenter`, `int 0x80` on
+  x86_64) and no aarch64 system-register access (the `mrs`/`msr` **register**
+  forms, whose
   fixed 12-bit prefixes `0xD53`/`0xD51` the scan masks); (5) every direct
   branch (`b`, `bl`, `b.cond`, `cbz`/`cbnz`, `tbz`/`tbnz`) names a target inside
-  this cell's text, so a relative jump cannot leave the mapping whose bytes were
+  the code region, so a relative jump cannot leave the mapping whose bytes were
   scanned. Property 4 is a mask over the forms it names, not a general decoder;
   property 5 decodes branch immediates and nothing else. The module
   documentation says so.
-- **Helper reachability (2026-12-07).** The scan covers the **whole text
-  section**, not each symdef's recorded range: a body can branch to an offset no
-  symdef names (a target inside the text is admitted by property 5), so every
-  byte of the cell's text is measured, and a refusal in the gap names `text outside
-  every function body`. The loader admits the cell **and every provider**
+- **Helper reachability (2026-12-07; narrowed by version 3, 2026-12-08).** The
+  scan covers the **whole code region** (`0..data_start`), not each symdef's
+  recorded range: a body can branch to an offset no symdef names (a target
+  inside the code is admitted by property 5), so every code byte is measured,
+  and a refusal in the gap names `text outside every function body`. The read-only
+  data region after `data_start` is not scanned as instructions (a string literal
+  is not a `svc` or a branch). The loader admits the cell **and every provider**
   through that same scan before `link_cells`, so a helper's text is as checked
   as the owner's — an owner with clean text cannot import a syscall from a
   helper cell. Two tests hold it: `verify.rs`'s
