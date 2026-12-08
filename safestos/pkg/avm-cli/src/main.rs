@@ -55,6 +55,7 @@ COMMANDS (implemented over the real subsystems):
                                hydrate through the ephemeral hot store
   stat <manifest-hex>          manifest as JSON
   install <manifest-hex> [--name N] [--prefix <dir>] [--profile <name>]
+        [--allow-signer KEY]... [--claim FILE --trust KEY...]
                                project a cell into the prefix (§11.2): the
                                payload under lib/avm/, an ELF payload into
                                bin/<name> at mode 0700 (audited against the
@@ -69,7 +70,17 @@ COMMANDS (implemented over the real subsystems):
                                <prefix>/pkg/<dir>/, verified against its
                                own .avm-pkg-meta.json inventory, with
                                @STORE_ROOT@/@SELF@ expanded on the copy and
-                               profile/bin linked at it.
+                               profile/bin linked at it. A signed manifest
+                               is always verified; --allow-signer also
+                               demands one of the listed ML-DSA-65 keys,
+                               and --claim runs the D24 gate (signature,
+                               epoch, freshness, evidence coverage) before
+                               anything is written.
+  upgrade <manifest-hex> [same flags as install]
+                               install a package over one already installed
+                               under the same name: the new slot is
+                               projected and linked, then the previous
+                               slot and its profile/bin links are dropped
   remove <name>                drop a package's slot, its profile/bin links
                                and its record; the store root and every
                                other package are untouched
@@ -448,6 +459,7 @@ fn run(argv: &[String]) -> Result<Option<String>, i32> {
         "put" => cmd_put(&ctx, args),
         "stat" => cmd_stat(&ctx, args),
         "install" => cmd_install(&ctx, args),
+        "upgrade" => cmd_upgrade(&ctx, args),
         "remove" => cmd_remove(&ctx, args),
         "store-stats" => cmd_store_stats(&ctx),
         "hot-stats" => cmd_hot_stats(&ctx, args),
@@ -578,6 +590,18 @@ fn ensure_layout(prefix: &Path) -> Result<(), String> {
 /// can be audited against the store it came from. A payload the profile would
 /// refuse is refused before anything is written.
 fn cmd_install(ctx: &Ctx, args: &[String]) -> Result<String, String> {
+    run_install(ctx, args, false)
+}
+
+/// `upgrade <manifest-hex>`: install a package over one already recorded under
+/// the same name. The new slot is projected and linked first, so a refused
+/// upgrade leaves the installed version working; only then is the previous
+/// slot — and the `profile/bin` links that pointed into it — dropped.
+fn cmd_upgrade(ctx: &Ctx, args: &[String]) -> Result<String, String> {
+    run_install(ctx, args, true)
+}
+
+fn run_install(ctx: &Ctx, args: &[String], upgrade: bool) -> Result<String, String> {
     let id_hex = *positionals(args)
         .first()
         .ok_or_else(|| "install needs a manifest hash".to_string())?;
@@ -594,13 +618,72 @@ fn cmd_install(ctx: &Ctx, args: &[String]) -> Result<String, String> {
     let name = flag(args, "--name")
         .map(str::to_string)
         .unwrap_or_else(|| manifest.name.clone());
+
+    // §G5: a signature the manifest carries is always verified, and the
+    // signer/D24 policy is applied before anything is read out of the store
+    // or written into the prefix — a refused upgrade must leave the installed
+    // version exactly as it was.
+    let trust = trust_from(args)?;
+    check_manifest_trust(&manifest, &trust)?;
+    let claim_report = match flag(args, "--claim") {
+        Some(path) => Some(verify_bundle_claim(args, path)?),
+        None => None,
+    };
+
+    // `upgrade` replaces what is recorded under this name, so the previous
+    // record is read before the install rewrites it.
+    let previous = if upgrade {
+        let current = std::fs::read_to_string(records_path(&prefix)).unwrap_or_default();
+        match installed_package(&current, &name) {
+            Some(found) => Some(found),
+            None => {
+                return Err(format!(
+                    "{name} is not installed here (installed: {}); use `install` for a first \
+                     installation",
+                    installed_names(&current)
+                ))
+            }
+        }
+    } else {
+        None
+    };
+
     let payload = store.read_assembled(&manifest).map_err(|e| e.to_string())?;
 
     // A canonical package archive installs into its own isolated slot under
     // the store root (§3.2). A bare payload keeps the single-file projection
     // below, so cells staged before the package format still install.
     if let Ok(meta) = avm_exec::builder::read_package_meta(&payload) {
-        return install_package(&prefix, profile, &manifest, &name, &payload, &meta);
+        let directory = single_component(&meta.store_dirname)?;
+        let report = install_package(&prefix, profile, &manifest, &name, &payload, &meta)?;
+        let mut out: serde_json::Value =
+            serde_json::from_str(&report).map_err(|e| format!("{name}: install report: {e}"))?;
+        out["upgraded"] = serde_json::json!(upgrade);
+        if let Some((previous_dir, previous_root)) = previous {
+            if previous_dir != directory {
+                let (previous_slot, unlinked) =
+                    remove_projection(&prefix, profile, &previous_dir, Path::new(&previous_root))?;
+                out["previous"] = serde_json::json!({
+                    "store_dir": previous_slot.display().to_string(),
+                    "bin": unlinked,
+                });
+            } else {
+                // Same slot: the install replaced it in place.
+                out["previous"] = serde_json::Value::Null;
+            }
+        } else {
+            out["previous"] = serde_json::Value::Null;
+        }
+        if let Some(claim) = claim_report {
+            out["claim"] = claim;
+        }
+        return Ok(out.to_string());
+    }
+    if upgrade {
+        return Err(format!(
+            "{name}: `upgrade` replaces an isolated package slot, and this cell is a single-file \
+             payload — install it instead"
+        ));
     }
 
     // Audit before writing: a refused image must not leave a half-installed
@@ -666,7 +749,7 @@ fn cmd_install(ctx: &Ctx, args: &[String]) -> Result<String, String> {
         &share_rel,
     )?;
 
-    Ok(serde_json::json!({
+    let mut out = serde_json::json!({
         "prefix": prefix.display().to_string(),
         "profile": profile.name(),
         "name": name,
@@ -681,8 +764,11 @@ fn cmd_install(ctx: &Ctx, args: &[String]) -> Result<String, String> {
             "interp": a.interp,
             "page_align": a.page_align,
         })),
-    })
-    .to_string())
+    });
+    if let Some(claim) = claim_report {
+        out["claim"] = claim;
+    }
+    Ok(out.to_string())
 }
 
 /// Rewrites `<prefix>/etc/avm/installed.toml`, replacing a record with the
@@ -968,6 +1054,70 @@ fn record_package_install(
 
 const HEADER: &str = "# written by `avm-pkg install` (PLAN_avm_pkg.md §11.2)\n";
 
+/// The `[[package]]` record for `name`, as `(store_dir, store_root)`.
+fn installed_package(current: &str, name: &str) -> Option<(String, String)> {
+    for block in current.split("[[package]]").skip(1) {
+        let fields = record_fields(block);
+        if fields.get("name").map(String::as_str) != Some(name) {
+            continue;
+        }
+        if let (Some(dir), Some(root)) = (fields.get("store_dir"), fields.get("store_root")) {
+            return Some((dir.clone(), root.clone()));
+        }
+    }
+    None
+}
+
+/// The installed names, for a refusal that says what the prefix does hold.
+fn installed_names(current: &str) -> String {
+    let names: Vec<String> = current
+        .split("[[package]]")
+        .skip(1)
+        .filter_map(|block| record_fields(block).get("name").cloned())
+        .collect();
+    if names.is_empty() {
+        "none".to_string()
+    } else {
+        names.join(", ")
+    }
+}
+
+/// Drops one package's slot and the `profile/bin` links that point into it.
+/// Shared by `remove` and by `upgrade`, which drops the slot the previous
+/// version owned once the new one is in place.
+fn remove_projection(
+    prefix: &Path,
+    profile: Target,
+    directory: &str,
+    store_root: &Path,
+) -> Result<(PathBuf, Vec<String>), String> {
+    let slot = store_root.join(single_component(directory)?);
+    if slot.exists() {
+        std::fs::remove_dir_all(&slot).map_err(|e| format!("remove {}: {e}", slot.display()))?;
+    }
+    // A `profile/bin` entry is ours to drop when its (relative) target names
+    // this slot; anything else belongs to another package or the user.
+    let profile_bin = prefix.join("profile").join("bin");
+    let mut unlinked = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(&profile_bin) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(target) = std::fs::read_link(&path) else {
+                continue;
+            };
+            let target_text = target.to_string_lossy();
+            // The link names `<dir>/<slot>/<path>`; matching both components
+            // keeps a same-named binary in another slot out of this removal.
+            if !target_text.contains(&format!("{}/{directory}/", profile.store_dirname())) {
+                continue;
+            }
+            std::fs::remove_file(&path).map_err(|e| format!("unlink {}: {e}", path.display()))?;
+            unlinked.push(entry.file_name().to_string_lossy().into_owned());
+        }
+    }
+    Ok((slot, unlinked))
+}
+
 /// `remove <name>`: drops the package's slot and its `profile/bin` links, and
 /// forgets its record. The store root and any other package are untouched.
 fn cmd_remove(ctx: &Ctx, args: &[String]) -> Result<String, String> {
@@ -1002,18 +1152,9 @@ fn cmd_remove(ctx: &Ctx, args: &[String]) -> Result<String, String> {
             found = Some((dir, root));
         }
         let Some((dir, root)) = found else {
-            let installed: Vec<String> = current
-                .split("[[package]]")
-                .skip(1)
-                .filter_map(|block| record_fields(block).get("name").cloned())
-                .collect();
             return Err(format!(
                 "{name} is not installed here (installed: {})",
-                if installed.is_empty() {
-                    "none".to_string()
-                } else {
-                    installed.join(", ")
-                }
+                installed_names(current)
             ));
         };
         // Nothing is rewritten on this pass: the record is dropped only
@@ -1021,30 +1162,7 @@ fn cmd_remove(ctx: &Ctx, args: &[String]) -> Result<String, String> {
         Ok((current.to_string(), (dir, root)))
     })?;
 
-    let slot = Path::new(&store_root).join(single_component(&directory)?);
-    if slot.exists() {
-        std::fs::remove_dir_all(&slot).map_err(|e| format!("remove {}: {e}", slot.display()))?;
-    }
-    // A `profile/bin` entry is ours to drop when its (relative) target names
-    // this slot; anything else belongs to another package or the user.
-    let profile_bin = prefix.join("profile").join("bin");
-    let mut unlinked = Vec::new();
-    if let Ok(entries) = std::fs::read_dir(&profile_bin) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let Ok(target) = std::fs::read_link(&path) else {
-                continue;
-            };
-            let target_text = target.to_string_lossy();
-            // The link names `<dir>/<slot>/<path>`; matching both components
-            // keeps a same-named binary in another slot out of this removal.
-            if !target_text.contains(&format!("{}/{directory}/", profile.store_dirname())) {
-                continue;
-            }
-            std::fs::remove_file(&path).map_err(|e| format!("unlink {}: {e}", path.display()))?;
-            unlinked.push(entry.file_name().to_string_lossy().into_owned());
-        }
-    }
+    let (slot, unlinked) = remove_projection(&prefix, profile, &directory, Path::new(&store_root))?;
 
     // Only now is the record dropped: the prefix never claims a package whose
     // files are still there.
@@ -1172,6 +1290,8 @@ const VALUE_FLAGS: &[&str] = &[
     "--region",
     "--pack-key",
     "--allow-signer",
+    "--claim",
+    "--trust",
     "--hot-limit",
     "--size",
     "--acquire",
@@ -7272,6 +7392,210 @@ cp '{plan}' "$PLAN"
         // A second removal has nothing to remove, and says which names exist.
         let error = cmd_remove(&ts.ctx, &["hello".to_string()]).unwrap_err();
         assert!(error.contains("not installed"), "{error}");
+    }
+
+    /// One package archive holding `bin/<leaf>`, under the slot `dir`.
+    fn package_cell(ctx: &Ctx, dir: &str, name: &str, leaf: &str, version: &str) -> String {
+        use std::os::unix::fs::PermissionsExt;
+        let tree = tempfile::tempdir().unwrap();
+        let bin = tree.path().join("bin").join(leaf);
+        std::fs::create_dir_all(bin.parent().unwrap()).unwrap();
+        std::fs::write(&bin, format!("#!/bin/sh\n# {version}\n")).unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let meta = avm_exec::builder::PkgMeta::measure(
+            tree.path(),
+            avm_exec::builder::PkgMeta {
+                schema: 1,
+                upstream_pkg: name.into(),
+                upstream_ver: version.into(),
+                prefix_mode: String::new(),
+                store_dirname: dir.into(),
+                dep_dirs: vec![],
+                hooks: vec![],
+                copyright_relpath: None,
+                files: vec![],
+            },
+        )
+        .unwrap();
+        let (archive, _, _) = avm_exec::builder::canonical_package(tree.path(), &meta).unwrap();
+        store_file(ctx, &archive, name, version)
+    }
+
+    /// `put --sign` into the store, for the signer-policy tests.
+    fn store_file_signed(
+        ctx: &Ctx,
+        bytes: &[u8],
+        name: &str,
+        version: &str,
+        seed: [u8; 32],
+    ) -> String {
+        let path = ctx.store_dir.join(format!("{name}-{version}-signed.cell"));
+        std::fs::create_dir_all(&ctx.store_dir).unwrap();
+        std::fs::write(&path, bytes).unwrap();
+        let out = cmd_put(
+            ctx,
+            &[
+                path.display().to_string(),
+                "--name".into(),
+                name.into(),
+                "--version".into(),
+                version.into(),
+                "--sign".into(),
+                avm_cas::engine::hex(&seed),
+            ],
+        )
+        .unwrap();
+        out.split_whitespace().next().unwrap().to_string()
+    }
+
+    /// `--allow-signer` demands a signature from a listed key: an unsigned
+    /// cell and a foreign signer are both refused before anything is written,
+    /// and the recorded signer installs.
+    #[test]
+    #[cfg(unix)]
+    fn install_enforces_the_signer_allowlist() {
+        let ts = TempStore::new();
+        let seed = [0x42u8; 32];
+        let trusted = avm_cas::engine::hex(&avm_manifest::verifying_key_bytes(
+            &avm_manifest::claim::signing_key_from_seed(&seed).unwrap(),
+        ));
+        let other = avm_cas::engine::hex(&avm_manifest::verifying_key_bytes(
+            &avm_manifest::claim::signing_key_from_seed(&[0x43u8; 32]).unwrap(),
+        ));
+
+        let unsigned = store_file(&ts.ctx, b"AVMC unsigned", "plain", "1");
+        let error = cmd_install(
+            &ts.ctx,
+            &[unsigned, "--allow-signer".into(), trusted.clone()],
+        )
+        .unwrap_err();
+        assert!(error.contains("unsigned"), "{error}");
+
+        let id = store_file_signed(&ts.ctx, b"AVMC signed", "signme", "1", seed);
+        let error =
+            cmd_install(&ts.ctx, &[id.clone(), "--allow-signer".into(), other]).unwrap_err();
+        assert!(error.contains("untrusted key"), "{error}");
+        assert!(!ts.ctx.prefix.join("lib/avm/signme-1").exists());
+
+        let report: serde_json::Value = serde_json::from_str(
+            &cmd_install(&ts.ctx, &[id, "--allow-signer".into(), trusted]).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(report["name"], "signme");
+    }
+
+    /// The D24 gate runs before a package is unpacked: a claim signed by a key
+    /// outside `--trust` leaves the prefix untouched, and a trusted claim at
+    /// the required epoch installs.
+    #[test]
+    #[cfg(unix)]
+    fn install_runs_the_d24_claim_gate_before_writing() {
+        let ts = TempStore::new();
+        let id = package_cell(&ts.ctx, "dir-claimed", "claimed", "claimed", "1");
+        let key = avm_manifest::claim::signing_key_from_seed(&[0x42u8; 32]).unwrap();
+        let trusted = avm_cas::engine::hex(&avm_manifest::verifying_key_bytes(&key));
+        let other = avm_cas::engine::hex(&avm_manifest::verifying_key_bytes(
+            &avm_manifest::claim::signing_key_from_seed(&[0x43u8; 32]).unwrap(),
+        ));
+
+        let claim = ts._dir.path().join("claim.avmc");
+        std::fs::write(
+            &claim,
+            avm_manifest::claim::sign_claim(&claim_payload(), 7, 1_000, &key),
+        )
+        .unwrap();
+        let claim_arg = claim.display().to_string();
+
+        let error = cmd_install(
+            &ts.ctx,
+            &[
+                id.clone(),
+                "--claim".into(),
+                claim_arg.clone(),
+                "--trust".into(),
+                other,
+            ],
+        )
+        .unwrap_err();
+        assert!(error.contains("not trusted"), "{error}");
+        assert!(!ts.ctx.prefix.join("pkg/dir-claimed").exists());
+        assert!(!ts.ctx.prefix.join("etc/avm/installed.toml").exists());
+
+        let report: serde_json::Value = serde_json::from_str(
+            &cmd_install(
+                &ts.ctx,
+                &[
+                    id,
+                    "--claim".into(),
+                    claim_arg,
+                    "--trust".into(),
+                    trusted,
+                    "--epoch".into(),
+                    "7".into(),
+                ],
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(report["claim"]["epoch"], 7);
+        assert!(ts.ctx.prefix.join("pkg/dir-claimed").is_dir());
+    }
+
+    /// `upgrade` projects the new slot and link first, then drops the slot the
+    /// previous version owned; it refuses a name that is not installed and a
+    /// payload that owns no slot.
+    #[test]
+    #[cfg(unix)]
+    fn upgrade_replaces_the_previous_slot_and_its_links() {
+        let ts = TempStore::new();
+        let first = package_cell(&ts.ctx, "dir-hello-1", "hello", "hello", "1");
+        let second = package_cell(&ts.ctx, "dir-hello-2", "hello", "hello2", "2");
+        let other = package_cell(&ts.ctx, "dir-other", "other", "other", "1");
+
+        let error = cmd_upgrade(&ts.ctx, std::slice::from_ref(&second)).unwrap_err();
+        assert!(error.contains("not installed"), "{error}");
+
+        cmd_install(&ts.ctx, std::slice::from_ref(&first)).unwrap();
+        let old_slot = ts.ctx.prefix.join("pkg/dir-hello-1");
+        assert!(old_slot.is_dir());
+
+        let report: serde_json::Value =
+            serde_json::from_str(&cmd_upgrade(&ts.ctx, std::slice::from_ref(&second)).unwrap())
+                .unwrap();
+        assert_eq!(report["upgraded"], true);
+        assert_eq!(
+            report["previous"]["store_dir"],
+            old_slot.display().to_string()
+        );
+        assert_eq!(report["previous"]["bin"], serde_json::json!(["hello"]));
+        assert!(!old_slot.exists());
+        assert!(ts.ctx.prefix.join("pkg/dir-hello-2").is_dir());
+        // The old leaf is gone with its slot; the new one points at the new
+        // slot, relatively.
+        assert!(ts
+            .ctx
+            .prefix
+            .join("profile/bin/hello")
+            .symlink_metadata()
+            .is_err());
+        assert_eq!(
+            std::fs::read_link(ts.ctx.prefix.join("profile/bin/hello2")).unwrap(),
+            PathBuf::from("../../pkg/dir-hello-2/bin/hello2")
+        );
+        let record = std::fs::read_to_string(ts.ctx.prefix.join("etc/avm/installed.toml")).unwrap();
+        assert_eq!(record.matches("[[package]]").count(), 1, "{record}");
+        assert!(record.contains("dir-hello-2"), "{record}");
+        assert!(!record.contains("dir-hello-1"), "{record}");
+
+        // A single-file payload has no slot to replace.
+        let plain = store_file(&ts.ctx, b"AVMC cell bytes", "hello", "3");
+        let error = cmd_upgrade(&ts.ctx, &[plain]).unwrap_err();
+        assert!(error.contains("single-file"), "{error}");
+
+        // Upgrading one package leaves another's slot in place.
+        cmd_install(&ts.ctx, std::slice::from_ref(&other)).unwrap();
+        assert!(ts.ctx.prefix.join("pkg/dir-other").is_dir());
+        assert!(ts.ctx.prefix.join("pkg/dir-hello-2").is_dir());
     }
 
     /// A package whose inventory does not match its bytes is refused before
