@@ -27,8 +27,8 @@
               "events": [ "acquire", "reborrow", "unborrow", "drop" ]
             },
             {
-              "var": "ref_tmp_ref2",
-              "ty": "&![Handle, Region<3>]",
+              "var": "ref_tmp_ref3",
+              "ty": "&![Handle, Region<4>]",
               "path": "entry",
               "events": [ "acquire", "consume" ]
             }
@@ -45,8 +45,8 @@
               "events": [ "acquire", "reborrow", "unborrow", "drop" ]
             },
             {
-              "var": "ref_tmp_ref3",
-              "ty": "&![Handle, Region<4>]",
+              "var": "ref_tmp_ref4",
+              "ty": "&![Handle, Region<5>]",
               "path": "entry",
               "events": [ "acquire", "consume" ]
             }
@@ -70,13 +70,13 @@
             },
             {
               "var": "w",
-              "ty": "&![Handle, Region<5>]",
+              "ty": "&![Handle, Region<6>]",
               "path": "entry",
               "events": [ "acquire", "reborrow", "unborrow", "drop" ]
             },
             {
-              "var": "w_tmp_ref4",
-              "ty": "&![Handle, Region<6>]",
+              "var": "w_tmp_ref5",
+              "ty": "&![Handle, Region<7>]",
               "path": "entry",
               "events": [ "acquire", "consume" ]
             }
@@ -130,13 +130,13 @@
           "timelines": [
             {
               "var": "ref2",
-              "ty": "&![Pointer[Int32], Region<14>]",
+              "ty": "&![Pointer[Int32], Region<15>]",
               "path": "entry",
               "events": [ "acquire", "consume" ]
             },
             {
               "var": "sp",
-              "ty": "Span![Int32, Region<14>]",
+              "ty": "Span![Int32, Region<15>]",
               "path": "entry",
               "events": [ "acquire", "consume" ]
             }
@@ -148,13 +148,13 @@
           "timelines": [
             {
               "var": "ref2",
-              "ty": "&![Pointer[Int32], Region<15>]",
+              "ty": "&![Pointer[Int32], Region<16>]",
               "path": "entry",
               "events": [ "acquire", "consume" ]
             },
             {
               "var": "sp",
-              "ty": "Span![Int32, Region<15>]",
+              "ty": "Span![Int32, Region<16>]",
               "path": "entry",
               "events": [ "acquire", "drop" ]
             }
@@ -166,13 +166,13 @@
           "timelines": [
             {
               "var": "ref2",
-              "ty": "&![Pointer[Int32], Region<16>]",
+              "ty": "&![Pointer[Int32], Region<17>]",
               "path": "entry",
               "events": [ "acquire", "consume" ]
             },
             {
               "var": "sp",
-              "ty": "Span![Int32, Region<16>]",
+              "ty": "Span![Int32, Region<17>]",
               "path": "entry",
               "events": [ "acquire", "borrow_read", "unborrow", "drop" ]
             }

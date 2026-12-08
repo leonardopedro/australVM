@@ -1,6 +1,6 @@
 -- memsafe linearity certificate — linearity_certificate_spans (generated).
 --
--- Source ledger: mm0/ledgers/linearity_ledger_spans.json (sha256 d625008d3e8161459d1f0d9551c600f2faf652365c3f0e4ce6e9af8d7b85444b)
+-- Source ledger: mm0/ledgers/linearity_ledger_spans.json (sha256 c8608637d61898016edb1614e8ce1da18ea0042a639a8ec151f517a3612f9c06)
 -- Ledger source: mm0/fixtures/linearity_ledger_spans.aum compiled with --emit-linearity-ledger,
 --   whose rows are written at lib/LinearityCheck.ml's decision points (docs/memsafe.md §3).
 -- Target theory: docs/memsafe.mm0 (sha256 73e75fa97cfaf72493053dd4c664ca00c6b11538644e4500f3d2cde396b39edd)
@@ -135,20 +135,20 @@ theorem c_read_ref__w__entry: $ run c_read_ref__w__entry_timeline st_idle st_idl
 def c_middle__ref__entry_timeline: L = $ (tl_cons e_acq (tl_cons e_reb (tl_cons e_unbor (tl_cons e_drop tl_nil)))) $;
 theorem c_middle__ref__entry: $ run c_middle__ref__entry_timeline st_idle st_idle $;
 
--- LinearityLedgerSpans.middle (function): linear variable `ref_tmp_ref2` : &![Handle, Region<3>], path entry, 2 event(s)
+-- LinearityLedgerSpans.middle (function): linear variable `ref_tmp_ref3` : &![Handle, Region<4>], path entry, 2 event(s)
 --   timeline: acquire, consume
-def c_middle__ref_tmp_ref2__entry_timeline: L = $ (tl_cons e_acq (tl_cons e_cons tl_nil)) $;
-theorem c_middle__ref_tmp_ref2__entry: $ run c_middle__ref_tmp_ref2__entry_timeline st_idle st_idle $;
+def c_middle__ref_tmp_ref3__entry_timeline: L = $ (tl_cons e_acq (tl_cons e_cons tl_nil)) $;
+theorem c_middle__ref_tmp_ref3__entry: $ run c_middle__ref_tmp_ref3__entry_timeline st_idle st_idle $;
 
 -- LinearityLedgerSpans.chain (function): linear variable `ref` : &![Handle, R], path entry, 4 event(s)
 --   timeline: acquire, reborrow, unborrow, drop
 def c_chain__ref__entry_timeline: L = $ (tl_cons e_acq (tl_cons e_reb (tl_cons e_unbor (tl_cons e_drop tl_nil)))) $;
 theorem c_chain__ref__entry: $ run c_chain__ref__entry_timeline st_idle st_idle $;
 
--- LinearityLedgerSpans.chain (function): linear variable `ref_tmp_ref3` : &![Handle, Region<4>], path entry, 2 event(s)
+-- LinearityLedgerSpans.chain (function): linear variable `ref_tmp_ref4` : &![Handle, Region<5>], path entry, 2 event(s)
 --   timeline: acquire, consume
-def c_chain__ref_tmp_ref3__entry_timeline: L = $ (tl_cons e_acq (tl_cons e_cons tl_nil)) $;
-theorem c_chain__ref_tmp_ref3__entry: $ run c_chain__ref_tmp_ref3__entry_timeline st_idle st_idle $;
+def c_chain__ref_tmp_ref4__entry_timeline: L = $ (tl_cons e_acq (tl_cons e_cons tl_nil)) $;
+theorem c_chain__ref_tmp_ref4__entry: $ run c_chain__ref_tmp_ref4__entry_timeline st_idle st_idle $;
 
 -- LinearityLedgerSpans.drive_chain (function): linear variable `h` : Handle, path entry, 2 event(s)
 --   timeline: acquire, consume
@@ -160,15 +160,15 @@ theorem c_drive_chain__h__entry: $ run c_drive_chain__h__entry_timeline st_idle 
 def c_drive_chain__mut_h__entry_timeline: L = $ (tl_cons e_acq (tl_cons e_bw (tl_cons e_unbor (tl_cons e_cons tl_nil)))) $;
 theorem c_drive_chain__mut_h__entry: $ run c_drive_chain__mut_h__entry_timeline st_idle st_idle $;
 
--- LinearityLedgerSpans.drive_chain (function): linear variable `w` : &![Handle, Region<5>], path entry, 4 event(s)
+-- LinearityLedgerSpans.drive_chain (function): linear variable `w` : &![Handle, Region<6>], path entry, 4 event(s)
 --   timeline: acquire, reborrow, unborrow, drop
 def c_drive_chain__w__entry_timeline: L = $ (tl_cons e_acq (tl_cons e_reb (tl_cons e_unbor (tl_cons e_drop tl_nil)))) $;
 theorem c_drive_chain__w__entry: $ run c_drive_chain__w__entry_timeline st_idle st_idle $;
 
--- LinearityLedgerSpans.drive_chain (function): linear variable `w_tmp_ref4` : &![Handle, Region<6>], path entry, 2 event(s)
+-- LinearityLedgerSpans.drive_chain (function): linear variable `w_tmp_ref5` : &![Handle, Region<7>], path entry, 2 event(s)
 --   timeline: acquire, consume
-def c_drive_chain__w_tmp_ref4__entry_timeline: L = $ (tl_cons e_acq (tl_cons e_cons tl_nil)) $;
-theorem c_drive_chain__w_tmp_ref4__entry: $ run c_drive_chain__w_tmp_ref4__entry_timeline st_idle st_idle $;
+def c_drive_chain__w_tmp_ref5__entry_timeline: L = $ (tl_cons e_acq (tl_cons e_cons tl_nil)) $;
+theorem c_drive_chain__w_tmp_ref5__entry: $ run c_drive_chain__w_tmp_ref5__entry_timeline st_idle st_idle $;
 
 -- LinearityLedgerSpans.discard_handle (function): linear variable `h` : Handle, path entry, 2 event(s)
 --   timeline: acquire, consume
@@ -190,32 +190,32 @@ theorem c_group_borrow__b__entry: $ run c_group_borrow__b__entry_timeline st_idl
 def c_take_span__sp__entry_timeline: L = $ (tl_cons e_acq (tl_cons e_cons tl_nil)) $;
 theorem c_take_span__sp__entry: $ run c_take_span__sp__entry_timeline st_idle st_idle $;
 
--- LinearityLedgerSpans.consume_span (function): linear variable `ref2` : &![Pointer[Int32], Region<14>], path entry, 2 event(s)
+-- LinearityLedgerSpans.consume_span (function): linear variable `ref2` : &![Pointer[Int32], Region<15>], path entry, 2 event(s)
 --   timeline: acquire, consume
 def c_consume_span__ref2__entry_timeline: L = $ (tl_cons e_acq (tl_cons e_cons tl_nil)) $;
 theorem c_consume_span__ref2__entry: $ run c_consume_span__ref2__entry_timeline st_idle st_idle $;
 
--- LinearityLedgerSpans.consume_span (function): linear variable `sp` : Span![Int32, Region<14>], path entry, 2 event(s)
+-- LinearityLedgerSpans.consume_span (function): linear variable `sp` : Span![Int32, Region<15>], path entry, 2 event(s)
 --   timeline: acquire, consume
 def c_consume_span__sp__entry_timeline: L = $ (tl_cons e_acq (tl_cons e_cons tl_nil)) $;
 theorem c_consume_span__sp__entry: $ run c_consume_span__sp__entry_timeline st_idle st_idle $;
 
--- LinearityLedgerSpans.drop_span (function): linear variable `ref2` : &![Pointer[Int32], Region<15>], path entry, 2 event(s)
+-- LinearityLedgerSpans.drop_span (function): linear variable `ref2` : &![Pointer[Int32], Region<16>], path entry, 2 event(s)
 --   timeline: acquire, consume
 def c_drop_span__ref2__entry_timeline: L = $ (tl_cons e_acq (tl_cons e_cons tl_nil)) $;
 theorem c_drop_span__ref2__entry: $ run c_drop_span__ref2__entry_timeline st_idle st_idle $;
 
--- LinearityLedgerSpans.drop_span (function): linear variable `sp` : Span![Int32, Region<15>], path entry, 2 event(s)
+-- LinearityLedgerSpans.drop_span (function): linear variable `sp` : Span![Int32, Region<16>], path entry, 2 event(s)
 --   timeline: acquire, drop
 def c_drop_span__sp__entry_timeline: L = $ (tl_cons e_acq (tl_cons e_drop tl_nil)) $;
 theorem c_drop_span__sp__entry: $ run c_drop_span__sp__entry_timeline st_idle st_idle $;
 
--- LinearityLedgerSpans.index_span (function): linear variable `ref2` : &![Pointer[Int32], Region<16>], path entry, 2 event(s)
+-- LinearityLedgerSpans.index_span (function): linear variable `ref2` : &![Pointer[Int32], Region<17>], path entry, 2 event(s)
 --   timeline: acquire, consume
 def c_index_span__ref2__entry_timeline: L = $ (tl_cons e_acq (tl_cons e_cons tl_nil)) $;
 theorem c_index_span__ref2__entry: $ run c_index_span__ref2__entry_timeline st_idle st_idle $;
 
--- LinearityLedgerSpans.index_span (function): linear variable `sp` : Span![Int32, Region<16>], path entry, 4 event(s)
+-- LinearityLedgerSpans.index_span (function): linear variable `sp` : Span![Int32, Region<17>], path entry, 4 event(s)
 --   timeline: acquire, borrow_read, unborrow, drop
 def c_index_span__sp__entry_timeline: L = $ (tl_cons e_acq (tl_cons e_bor (tl_cons e_unbor (tl_cons e_drop tl_nil)))) $;
 theorem c_index_span__sp__entry: $ run c_index_span__sp__entry_timeline st_idle st_idle $;
