@@ -51,8 +51,9 @@
      that knows only the statement shape sees — a call the producer's suffix
      test matched is a site here too, and a materialised `Discard` it skipped
      (or invented) is refused before a row is stated.
-   - P4: `count_passes` reads the *build*, so a pass with no function to
-     serialize has no row, and the two builds must have the same population.
+   - P4: `population` reads the *build*, so a row is one function of the pass
+     and a function the stripped build dropped is a short denominator of rows,
+     not a smaller total only the downstream byte equality would notice.
    - P5: the denominator is the number of `§6` range goals the Liquid leg
      states (`~declared`), not the declarations the rows are shaped from, so a
      declaration the leg never stated cannot be reported as a row. *)
@@ -119,12 +120,14 @@ let count_discards_of (funcs: CpsGen.function_def list) : int =
   List.fold_left
     (fun n (f: CpsGen.function_def) -> n + count_discards f.CpsGen.body) 0 funcs
 
-(* P4's population: how many artifacts a pass can be measured on. Read from the
-   build, not from the rows — a pass whose function list is empty has nothing to
-   serialize, so it has no row, and two builds that disagree about their
-   population are not the same build to compare. *)
-let count_passes (funcs: CpsGen.function_def list) : int =
-  if funcs = [] then 0 else 1
+(* P4's population: the functions a pass's artifact carries, in build order.
+   Read from the build's function list, not from the rows — `serialize_functions`
+   writes every function it is handed, so a build with n functions has n
+   subjects, and two builds that disagree about their population are not the
+   same build to compare. A pass with nothing to serialize is the empty list,
+   which is a population of zero rather than an absent denominator. *)
+let population (funcs: CpsGen.function_def list) : string list =
+  List.map (fun (f: CpsGen.function_def) -> f.CpsGen.name) funcs
 
 (* What a walk is expected to have visited, for the message a mismatch produces. *)
 let incomplete what seen expected : 'a =
@@ -346,58 +349,111 @@ let release_rows ?module_name (funcs: CpsGen.function_def list)
       `Assoc
         [ ("releases", `Assoc [ ("sites", `Int sites); ("rows", `Int produced) ]) ] }
 
-(* ── P4: the erasure measurement, per pass ────────────────────────────────
+(* ── P4: the erasure measurement, per pass and per function ───────────────
 
-   P4's row is `(bytes, ghost_bytes)`: the bytes the build emits, and the bytes
-   the same build emits with the TRL-U annotations stripped. The statement is
+   P4's row is `(bytes, ghost_bytes)`: the bytes the build emits for one
+   function, and the bytes the same build emits for it with the TRL-U
+   annotations stripped. The statement is
    `bytes(compile s) = bytes(compile ⌊s⌋)` (§6.4), so the figures are two
    *serializations*, not two readings of the types: `CpsGen.serialize_functions`
    is the artifact the JIT decodes, so a row reporting its length is reporting
    what would run. `LiquidErasureTest` measures the same claim on whole builds;
-   this is the same measurement taken per pass, which is what lets the ledger's
-   `p4_two_erased_passes_compose` telescope across a pass sequence instead of
-   forcing a whole-program re-measurement.
+   this is the same measurement taken per pass and per function, which is what
+   lets the ledger's `p4_two_erased_passes_compose` telescope across a pass
+   sequence instead of forcing a whole-program re-measurement.
 
    `pass` names the stage the two figures are taken at. Only a stage with a
    serialized artifact can have a row — the CPS is the layer where a type-level
    annotation would have to become a runtime value to survive — so a caller
-   with no stripped build reports no row rather than an invented figure. *)
+   with no stripped build reports no row rather than an invented figure.
 
+   The row set is per *function*, not per pass: one row per subject of the
+   pass's population. A whole-pass row states one pair of totals, so a function
+   the stripped build dropped only makes `ghost_bytes` smaller — an arithmetic
+   mismatch the script would report as an annotation reaching codegen, which is
+   not what happened. With a row per function, the dropped function is a short
+   denominator at the row level: `population` sees two subjects annotated and
+   one stripped, and the producer refuses before any figure is stated. *)
+
+(* The build's total artifact. *)
 let cps_bytes ~module_name (funcs: CpsGen.function_def list) : int =
   String.length (CpsGen.serialize_functions ~module_name funcs)
+
+(* One function's share of that artifact: what a single-function build has over
+   the empty one, so the header (magic, module name, function count) is counted
+   once in the totals and not into every row. The rows then have to add back up
+   to the build's figure, which is checked below. *)
+let function_bytes ~module_name (f: CpsGen.function_def) : int =
+  String.length (CpsGen.serialize_functions ~module_name [ f ])
+  - String.length (CpsGen.serialize_functions ~module_name [])
 
 let erasure_rows ~(module_name: string) ~(pass: string)
     ~(annotated: CpsGen.function_def list) ~(stripped: CpsGen.function_def list)
   : produced =
-  (* One row per pass, by construction: the measurement is the pair of
-     serializations. The denominator is `count_passes`'s figure — read from the
-     builds, not from the rows — so a pass with nothing to serialize states no
-     row, and the two builds are only compared when they measure the same
-     population (`bytes` of an empty build would be equal for the trivial
-     reason, which is not a measurement). *)
-  let annotated_passes = count_passes annotated in
-  let stripped_passes = count_passes stripped in
-  if annotated_passes <> stripped_passes then
+  (* One row per function of the pass, by construction: the measurement is the
+     pair of per-function serializations. The denominator is `population`'s
+     figure — read from the builds, not from the rows — so a function present in
+     one build and not the other is refused here, and the two builds are only
+     compared when they measure the same population (the totals of an empty
+     build would be equal for the trivial reason, which is not a measurement). *)
+  let annotated_population = population annotated in
+  let stripped_population = population stripped in
+  if annotated_population <> stripped_population then
     raise
       (Incomplete
          (Printf.sprintf
-            "the %s pass has %d build(s) annotated but %d stripped: the two \
-             figures do not measure the same population"
-            pass annotated_passes stripped_passes));
-  let rows =
-    if annotated_passes = 0 then []
-    else
-      [ `Assoc
-          [ ("clause", `String "P4");
-            ("value", `String (module_name ^ " annotations"));
-            ("pass", `String pass);
-            ("bytes", `Int (cps_bytes ~module_name annotated));
-            ("ghost_bytes", `Int (cps_bytes ~module_name stripped)) ] ]
+            "the %s pass has %d function(s) annotated [%s] but %d stripped \
+             [%s]: the two figures do not measure the same population"
+            pass (List.length annotated_population)
+            (String.concat ", " annotated_population)
+            (List.length stripped_population)
+            (String.concat ", " stripped_population)));
+  let measured =
+    List.map2
+      (fun (a: CpsGen.function_def) (s: CpsGen.function_def) ->
+        (a, function_bytes ~module_name a, function_bytes ~module_name s))
+      annotated stripped
   in
+  let rows =
+    List.map
+      (fun ((a: CpsGen.function_def), bytes, ghost_bytes) ->
+        `Assoc
+          [ ("clause", `String "P4");
+            ("value", `String (module_name ^ "." ^ a.CpsGen.name));
+            ("pass", `String pass);
+            ("bytes", `Int bytes);
+            ("ghost_bytes", `Int ghost_bytes) ])
+      measured
+  in
+  (* The rows have to account for the whole artifact: the header plus every
+     function's share is the build's figure, so a function the serialization
+     carries but the row set does not is refused rather than left out of the
+     sum. *)
+  let header = String.length (CpsGen.serialize_functions ~module_name []) in
+  let summed pick =
+    List.fold_left (fun n row -> n + pick row) 0 measured
+  in
+  let bytes = summed (fun (_, b, _) -> b) in
+  let ghost_bytes = summed (fun (_, _, g) -> g) in
+  if bytes + header <> cps_bytes ~module_name annotated
+     || ghost_bytes + header <> cps_bytes ~module_name stripped then
+    raise
+      (Incomplete
+         (Printf.sprintf
+            "the %s pass's rows account for %d of the %d bytes it emits (%d \
+             stripped of %d): a function the serialization carries has no row"
+            pass bytes (cps_bytes ~module_name annotated) ghost_bytes
+            (cps_bytes ~module_name stripped)));
   { rows;
     coverage =
       (if rows = [] then `Assoc []
-       else `Assoc [ ("erasures", `Assoc [ ("rows", `Int annotated_passes) ]) ]) }
+       else
+         `Assoc
+           [ ( "erasures",
+               `Assoc
+                 [ ("pass", `String pass);
+                   ("functions", `Int (List.length annotated_population));
+                   ("rows", `Int (List.length rows)) ] ) ]) }
 
 (* ── P5: the declared enclosure ───────────────────────────────────────────
 
