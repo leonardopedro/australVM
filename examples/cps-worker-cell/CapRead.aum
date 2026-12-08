@@ -1,0 +1,34 @@
+-- CapRead — the module half of the capability handoff.
+--
+-- The entry receives the capability root's *index* (never a path and never a
+-- descriptor) and redeems it through the host function `au_cap_read`, which
+-- `cps_worker` installs at the address `avm-pkg load --resolve` records. The
+-- file name is a `Span[Nat8, Static]` literal, decomposed into the raw
+-- `(pointer, length)` pair the one-word CPS ABI passes.
+--
+-- The span lowering allocates the literal through `au_alloc`, so a cell with a
+-- name is also the reason `cps_worker --alloc` exists: the JIT registers that
+-- symbol, an image does not.
+
+pragma Unsafe_Module;
+
+import Austral.Memory (
+    Address
+);
+
+module body CapRead is
+    pragma Foreign_Import(External_Name => "au_cap_read");
+    function hostRead(handle: Int64, name: Address[Nat8], len: Int64): Int64 is end;
+
+    function readProbe(handle: Int64, name: Span[Nat8, Static]): Int64 is
+        let data: Address[Nat8] := @embed(Address[Nat8], "$1.data", name);
+        let len: Int64 := @embed(Int64, "$1.size", name);
+        return hostRead(handle, data, len);
+    end;
+
+    -- The capability root index is the entry's first argument, supplied by
+    -- `cps_worker` from its `--cap-root` table.
+    function main(handle: Int64): Int64 is
+        return readProbe(handle, "probe.txt");
+    end;
+end module body.

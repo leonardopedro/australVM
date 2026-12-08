@@ -18,6 +18,14 @@
 # arithmetic primitives are host imports resolved to stub addresses, and this
 # example measures the cell path, not the helper ABI.
 #
+# The second half binds a host verb from a real cell: `CapRead.aum` imports
+# `au_cap_read` and `au_alloc`, receives a capability root *index*, and reads
+# `probe.txt` only through the host. `cps_worker --cap-root` opens the
+# directory, `--cap-read` installs the read trampoline at the address `load
+# --resolve` recorded, and `--alloc` installs the module heap the string
+# literal's span lowering needs. The run must return 11 (the file's length);
+# the same cell with no root granted must return -1.
+#
 #   examples/cps-worker-cell/run.sh
 #
 # Requirements: austral, cps2cell, avm-pkg and cps_worker (this repo). Paths
@@ -72,22 +80,33 @@ mkdir -p "$WORK"
 # copy too. The compiler's own environment decides the rest.
 export LD_LIBRARY_PATH="$ROOT:$ROOT/safestos/cranelift/target/release${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 
-# One derivation whose source digest is this example's module: the plan is how
+# One derivation whose source digest is the module file: the plan is how
 # `build` learns the name and the closure, and `--for` selects the root.
-digest=$(sha256sum "$DIR/Constant.aum" | cut -d' ' -f1)
-cat > "$WORK/plan.json" <<EOF
+build_cell() { # name, source, plan, output, totality
+  local name=$1 source=$2 plan=$3 out=$4 totality=${5:-proven} digest
+  digest=$(sha256sum "$source" | cut -d' ' -f1)
+  cat > "$plan" <<EOF
 {"derivations":[
-  {"name":"constant","version":"1.0.0","builder_symbol":"austral.translate",
-   "dependencies":[],"sources":["$digest"],"env_vars":[],"totality":"proven"}
+  {"name":"$name","version":"1.0.0","builder_symbol":"austral.translate",
+   "dependencies":[],"sources":["$digest"],"env_vars":[],"totality":"$totality"}
 ]}
 EOF
+  local totality_flag=()
+  [ "$totality" = proven ] || totality_flag=(--no-totality)
+  "$AVM_PKG" --store "$WORK/store" build "$source" \
+    --plan "$plan" --for "$name" --name "$name" --version 1.0.0 \
+    --sign "$SEED" -o "$out" \
+    --austral "$AVM_AUSTRAL" --cps2cell "$AVM_CPS2CELL" "${totality_flag[@]}"
+}
+
+x0_of() { # the load report's first x0
+  printf '%s' "$1" | grep -o 'x0=-\{0,1\}[0-9]*' | head -1 | cut -d= -f2
+}
+
+"$AVM_PKG" --store "$WORK/store" --prefix "$WORK/prefix" init >/dev/null
 
 echo "== build (austral -> cps2cell -> avm-pkg build)"
-"$AVM_PKG" --store "$WORK/store" --prefix "$WORK/prefix" init >/dev/null
-build=$("$AVM_PKG" --store "$WORK/store" build "$DIR/Constant.aum" \
-  --plan "$WORK/plan.json" --for constant --name constant --version 1.0.0 \
-  --sign "$SEED" -o "$WORK/constant.avm" \
-  --austral "$AVM_AUSTRAL" --cps2cell "$AVM_CPS2CELL")
+build=$(build_cell constant "$DIR/Constant.aum" "$WORK/plan.json" "$WORK/constant.avm")
 drv=$(printf '%s' "$build" | sed -n 's/.*"drv_hash":"\([0-9a-f]\{64\}\)".*/\1/p')
 bytes=$(printf '%s' "$build" | sed -n 's/.*"cell_bytes":\([0-9]*\).*/\1/p')
 [ -n "$drv" ] && [ -n "$bytes" ] || {
@@ -99,7 +118,7 @@ echo "  [ok] constant.avm ($bytes B), drv=$drv"
 echo "== execute (avm-pkg load --exec $AVM_EXEC)"
 report=$("$AVM_PKG" --store "$WORK/store" load "$WORK/constant.avm" \
   --policy "$ALLOW" --base 0x10000000 --exec "$AVM_EXEC")
-value=$(printf '%s' "$report" | grep -o 'x0=-\{0,1\}[0-9]*' | head -1 | cut -d= -f2)
+value=$(x0_of "$report")
 [ -n "$value" ] || { echo "run.sh: the load report carries no x0: $report" >&2; exit 1; }
 if [ "$value" != 42 ]; then
   echo "  [fail] the cell executed to $value, main returns 42" >&2
@@ -127,5 +146,56 @@ case $denied in
 esac
 echo "  [ok] deny.cedar refused the load (exit $status) before any executor ran"
 
+echo "== build the capability cell"
+# The totality pass forbids *every* foreign function, a capability verb
+# included, so this cell is recorded `unproven` rather than pretending the
+# package lane proved termination for it.
+build=$(build_cell capread "$DIR/CapRead.aum" "$WORK/capread.plan.json" "$WORK/capread.avm" unproven)
+bytes=$(printf '%s' "$build" | sed -n 's/.*"cell_bytes":\([0-9]*\).*/\1/p')
+[ -n "$bytes" ] || { echo "run.sh: build output unparsed: $build" >&2; exit 1; }
+echo "  [ok] capread.avm ($bytes B)"
+
+# The root and the two host-call addresses are named once by the host. The
+# addresses must not overlap the image (base 0x10000000) or the worker refuses
+# the thunk; `--resolve` is how the loader records the same numbers.
+CAP_READ=0x20000000
+CAP_ALLOC=0x20001000
+mkdir -p "$WORK/caproot"
+printf 'hello world' > "$WORK/caproot/probe.txt"
+caproot=$(realpath "$WORK/caproot")
+
+echo "== capability read (host verb bound from the real cell)"
+report=$("$AVM_PKG" --store "$WORK/store" load "$WORK/capread.avm" \
+  --policy "$ALLOW" --base 0x10000000 \
+  --resolve "au_cap_read=$CAP_READ" --resolve "au_alloc=$CAP_ALLOC" \
+  --exec "$AVM_EXEC" --exec-bind "$caproot" \
+  --exec-arg --cap-root --exec-arg "$caproot" \
+  --exec-arg --cap-read --exec-arg "$CAP_READ" \
+  --exec-arg --alloc --exec-arg "$CAP_ALLOC")
+value=$(x0_of "$report")
+if [ "$value" != 11 ]; then
+  echo "  [fail] the cell read $value bytes, probe.txt holds 11" >&2
+  printf '%s\n' "$report" >&2
+  exit 1
+fi
+echo "  [ok] probe.txt read through the host: x0=11"
+
+echo "== negative control (no root granted)"
+report=$("$AVM_PKG" --store "$WORK/store" load "$WORK/capread.avm" \
+  --policy "$ALLOW" --base 0x10000000 \
+  --resolve "au_cap_read=$CAP_READ" --resolve "au_alloc=$CAP_ALLOC" \
+  --exec "$AVM_EXEC" --exec-bind "$caproot" \
+  --exec-arg --cap-read --exec-arg "$CAP_READ" \
+  --exec-arg --alloc --exec-arg "$CAP_ALLOC" \
+  --exec-arg --arg --exec-arg -1)
+value=$(x0_of "$report")
+if [ "$value" != -1 ]; then
+  echo "  [fail] an unissued handle returned $value, the host must refuse it" >&2
+  printf '%s\n' "$report" >&2
+  exit 1
+fi
+echo "  [ok] the unissued handle was refused (x0=-1)"
+
 echo
 echo "cell: $WORK/constant.avm   store: $WORK/store"
+echo "cell: $WORK/capread.avm    root: $caproot"

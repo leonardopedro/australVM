@@ -379,6 +379,8 @@ pub fn run_image(
     exec: &Path,
     policy_src: &str,
     loaded: &LoadedImage,
+    extra_args: &[OsString],
+    bind_dirs: &[std::path::PathBuf],
 ) -> Result<std::process::Output, LoadError> {
     let sandbox =
         Sandbox::new(loaded.capability_table.clone(), policy_src).map_err(LoadError::Cedar)?;
@@ -395,15 +397,38 @@ pub fn run_image(
     // Held until `output()` has waited for the child: closing it earlier
     // would close the descriptor the child is about to open.
     let image_file = image_memfd(&image)?;
-    let args: Vec<OsString> = vec![
+    let mut args: Vec<OsString> = vec![
         "--image".into(),
         format!("/dev/fd/{}", image_file.as_raw_fd()).into(),
     ];
+    args.extend(extra_args.iter().cloned());
+    // Each directory is bound at its own path: the caller names a capability
+    // root once, and the executor sees exactly that path inside the root.
+    // `/` is refused because binding it would replace the pivot's isolation
+    // with the host tree; every other path is the caller's explicit grant.
+    let mut binds = Vec::new();
+    for dir in bind_dirs {
+        let canonical = std::fs::canonicalize(dir)
+            .map_err(|e| LoadError::Io(std::io::Error::new(e.kind(), format!("bind {dir:?}: {e}"))))?;
+        if !canonical.is_dir() {
+            return Err(LoadError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("bind {dir:?} is not a directory"),
+            )));
+        }
+        if canonical == Path::new("/") {
+            return Err(LoadError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "cannot bind `/`: it would expose the whole host tree".to_string(),
+            )));
+        }
+        binds.push((canonical.clone(), canonical));
+    }
     let mut env: Vec<(String, String)> = vec![("AVM_IMAGE_DRV".to_string(), drv)];
     if loaded.bti {
         env.push(("AVM_CELL_BTI".to_string(), "1".to_string()));
     }
-    let out = runner.run_with_env("Execute", exec, &args, &[], &env)?;
+    let out = runner.run_with_env_and_binds("Execute", exec, &args, &[], &env, &binds)?;
     drop(image_file);
     Ok(out)
 }
@@ -770,7 +795,7 @@ mod tests {
         std::fs::set_permissions(&exec, std::os::unix::fs::PermissionsExt::from_mode(0o755))
             .unwrap();
 
-        let out = run_image(&exec, policy, &loaded).expect("the executor runs");
+        let out = run_image(&exec, policy, &loaded, &[], &[]).expect("the executor runs");
         assert!(out.status.success(), "executor failed: {out:?}");
         let stdout = String::from_utf8_lossy(&out.stdout);
         assert!(

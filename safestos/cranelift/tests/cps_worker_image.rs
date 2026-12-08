@@ -73,24 +73,28 @@ fn cap_read_image(name: &[u8], bump_handle: bool) -> String {
                 out.extend_from_slice(&word.to_le_bytes());
             }
         }
-        // mov x19, x30: `blr` overwrites the link register, so the guest's own
-        // return address (into the host's entry call) needs a callee-saved
-        // home. Without it the final `ret` branches to itself.
+        // Save the link register on the stack: `blr` overwrites x30, and a
+        // callee-saved register would have to be restored before returning.
+        // Keeping x30 in x19 (as this did) corrupts the host's frame, which
+        // only shows up as an invalid free during teardown on an optimized
+        // build. `sub sp, sp, #16; str x30, [sp]` is ABI-clean.
         let mut code = Vec::new();
-        code.extend_from_slice(&0xAA1E_03F3u32.to_le_bytes());
+        code.extend_from_slice(&0xD100_43FFu32.to_le_bytes()); // sub sp, sp, #16
+        code.extend_from_slice(&0xF900_03FEu32.to_le_bytes()); // str x30, [sp]
         if bump_handle {
             // add x0, x0, #1
             code.extend_from_slice(&0x9100_0400u32.to_le_bytes());
         }
         // The layout below is fixed, so the name address is known before the
         // instruction that loads it is emitted.
-        let name_off = (code.len() + 16 + 4 + 16 + 4 + 4 + 4 + 3) & !3;
+        let name_off = (code.len() + 16 + 4 + 16 + 4 + 12 + 3) & !3;
         let name_addr = base + name_off as u64;
         imm64(&mut code, 1, name_addr); // x1 = name
         code.extend_from_slice(&movz(2, name.len() as u16, 0).to_le_bytes()); // x2 = len
         imm64(&mut code, 9, CAP_READ); // x9 = thunk
         code.extend_from_slice(&0xD63F_0120u32.to_le_bytes()); // blr x9
-        code.extend_from_slice(&0xAA13_03FEu32.to_le_bytes()); // mov x30, x19
+        code.extend_from_slice(&0xF940_03FEu32.to_le_bytes()); // ldr x30, [sp]
+        code.extend_from_slice(&0x9100_43FFu32.to_le_bytes()); // add sp, sp, #16
         code.extend_from_slice(&0xD65F_03C0u32.to_le_bytes()); // ret
         while code.len() % 4 != 0 {
             code.push(0);
@@ -106,6 +110,7 @@ fn cap_read_image(name: &[u8], bump_handle: bool) -> String {
             code.extend_from_slice(&[0x48, 0xFF, 0xC7]);
         }
         // mov rsi, imm64; mov rdx, imm32; mov rax, imm64; call rax; ret
+        // (x86_64 has no link register to preserve.)
         let name_off = (code.len() + 10 + 7 + 10 + 2 + 1 + 3) & !3;
         let name_addr = base + name_off as u64;
         code.extend_from_slice(&[0x48, 0xBE]);

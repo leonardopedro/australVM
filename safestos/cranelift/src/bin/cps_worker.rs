@@ -422,7 +422,16 @@ fn run_image(args: &[String], path: &str) -> Result<(), String> {
     }
     if let Some(raw) = optional_flag(args, "cap-read") {
         let addr = hex_addr(&raw)?;
-        install_cap_thunk(addr, cap_read_dispatch as *const () as usize)?;
+        install_thunk(addr, cap_read_dispatch as *const () as usize, "--cap-read")?;
+    }
+    // A cell that names a file has to build the name first, and the CPS
+    // string/span lowering calls `au_alloc` for it. The JIT registers that
+    // symbol; an image does not, so the loader resolves it to this fixed
+    // address and the host answers with the module heap (no arena installed
+    // here, so the bridge's `au_alloc` is its ordinary `malloc` path).
+    if let Some(raw) = optional_flag(args, "alloc") {
+        let addr = hex_addr(&raw)?;
+        install_thunk(addr, alloc_dispatch as *const () as usize, "--alloc")?;
     }
 
     // Capability handles come first, then `--arg` values: the entry's
@@ -497,6 +506,31 @@ thread_local! {
         std::cell::RefCell::new(Vec::new());
     static GUEST_REGIONS: std::cell::RefCell<Vec<(u64, u64)>> =
         std::cell::RefCell::new(Vec::new());
+    // The spans `--alloc` handed the guest. A string literal's bytes live here,
+    // not in the mapped text, so the name check has to admit the host's own
+    // allocations — bounded, and only ranges this process created.
+    static HOST_RANGES: std::cell::RefCell<Vec<(u64, u64)>> =
+        std::cell::RefCell::new(Vec::new());
+}
+
+/// The `--alloc ADDR` host function: the module heap a CPS string/span literal
+/// allocates through. Each successful allocation is recorded so
+/// [`cap_read_dispatch`] can tell a host-owned buffer from the guest's stack.
+extern "C" fn alloc_dispatch(size: i64) -> i64 {
+    const MAX_ALLOC: i64 = 1 << 20;
+    if size <= 0 || size > MAX_ALLOC {
+        return 0;
+    }
+    let ptr = austral_cranelift_bridge::au_alloc(size);
+    if !ptr.is_null() {
+        HOST_RANGES.with(|ranges| {
+            let mut ranges = ranges.borrow_mut();
+            if ranges.len() < 1024 {
+                ranges.push((ptr as u64, ptr as u64 + size as u64));
+            }
+        });
+    }
+    ptr as i64
 }
 
 /// Open one `--cap-root` directory through `InstanceCaps` (the same D09 table
@@ -520,7 +554,9 @@ fn open_capability_root(path: &str, index: usize) -> Result<(), String> {
     ROOT_CAPABILITIES.with(|roots| {
         let mut roots = roots.borrow_mut();
         if roots.len() != index {
-            return Err(format!("LFI-7005: capability root {index} opened out of order"));
+            return Err(format!(
+                "LFI-7005: capability root {index} opened out of order"
+            ));
         }
         roots.push(RootCapability { caps, handle });
         Ok(())
@@ -536,7 +572,8 @@ fn range_contains(start: u64, end: u64, ptr: u64, len: u64) -> bool {
 
 /// The `--cap-read ADDR` host function: `(handle, name_ptr, name_len) ->
 /// length`. It is the only redemption path: the name is read from the guest's
-/// own image (range-checked), the handle is a table index the host recorded,
+/// image or a span `--alloc` handed it (range-checked either way), the handle
+/// is a table index the host recorded,
 /// and the read goes through the capability set, which enforces the rights and
 /// the owning module. A refusal is a negative result, never a zero-length
 /// success.
@@ -545,13 +582,19 @@ extern "C" fn cap_read_dispatch(handle: i64, name: u64, len: i64) -> i64 {
     if len < 0 || len > MAX_NAME {
         return -1;
     }
-    let in_image = GUEST_REGIONS.with(|regions| {
+    let in_guest = GUEST_REGIONS.with(|regions| {
         regions
             .borrow()
             .iter()
             .any(|(start, end)| range_contains(*start, *end, name, len as u64))
     });
-    if !in_image {
+    let in_host = HOST_RANGES.with(|ranges| {
+        ranges
+            .borrow()
+            .iter()
+            .any(|(start, end)| range_contains(*start, *end, name, len as u64))
+    });
+    if !in_guest && !in_host {
         return -1;
     }
     // SAFETY: the range was just checked against the regions this worker
@@ -575,8 +618,9 @@ extern "C" fn cap_read_dispatch(handle: i64, name: u64, len: i64) -> i64 {
 /// Install a trampoline at `addr` that jumps to `target`: a fixed address the
 /// loader was told about with `--resolve`, turned into a real host call. The
 /// page must not overlap any image, or the mapping below would replace guest
-/// text with the thunk.
-fn install_cap_thunk(addr: u64, target: usize) -> Result<(), String> {
+/// text with the thunk. `flag` names the option in refusals, so a `--alloc`
+/// mistake is not reported as a `--cap-read` one.
+fn install_thunk(addr: u64, target: usize, flag: &str) -> Result<(), String> {
     let start = page_down(addr);
     let clash = GUEST_REGIONS.with(|regions| {
         regions
@@ -586,7 +630,7 @@ fn install_cap_thunk(addr: u64, target: usize) -> Result<(), String> {
     });
     if clash {
         return Err(format!(
-            "LFI-7005: --cap-read {addr:#x} lies inside a mapped guest image"
+            "LFI-7005: {flag} {addr:#x} lies inside a mapped guest image"
         ));
     }
     let off = (addr - start) as usize;
@@ -602,11 +646,13 @@ fn install_cap_thunk(addr: u64, target: usize) -> Result<(), String> {
         code.extend_from_slice(&(target as u64).to_le_bytes());
         code.extend_from_slice(&[0xFF, 0xE0]);
     } else {
-        return Err("LFI-7005: --cap-read has no trampoline for this architecture".into());
+        return Err(format!(
+            "LFI-7005: {flag} has no trampoline for this architecture"
+        ));
     }
     let ptr = map_at(start, PAGE, libc::PROT_READ | libc::PROT_WRITE)?;
     if off + code.len() > PAGE as usize {
-        return Err(format!("LFI-7005: --cap-read {addr:#x} leaves its page"));
+        return Err(format!("LFI-7005: {flag} {addr:#x} leaves its page"));
     }
     unsafe {
         std::ptr::copy_nonoverlapping(code.as_ptr(), ptr.add(off), code.len());
@@ -614,7 +660,7 @@ fn install_cap_thunk(addr: u64, target: usize) -> Result<(), String> {
     let rc = unsafe { libc::mprotect(ptr.cast(), PAGE as usize, libc::PROT_READ | libc::PROT_EXEC) };
     if rc != 0 {
         return Err(format!(
-            "LFI-7005: cannot make the --cap-read thunk at {addr:#x} executable"
+            "LFI-7005: cannot make the {flag} thunk at {addr:#x} executable"
         ));
     }
     #[cfg(target_arch = "aarch64")]

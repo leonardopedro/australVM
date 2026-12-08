@@ -4183,10 +4183,39 @@ never issued refused even though its path is readable (`x0=-1`). The test
 images are synthesized per architecture; the trampoline is `ldr x9,#8; br x9`
 (aarch64) or `mov rax,imm64; jmp rax` (x86_64).
 
-**Still open:** the real Austral cell in `examples/cps-worker-cell` does not
-bind a host verb yet (it has no imports), so the handoff is measured at the
-worker boundary, not through that cell; a Rust+`cap-std` cell and `PROT_BTI`
-enforcement on a granting host remain unmeasured.
+### U26 — the host verb bound from a real cell (2026-12-08)
+
+`examples/cps-worker-cell/CapRead.aum` closes the boundary-only measurement.
+It imports `au_cap_read` and `au_alloc`, takes the capability root **index**
+as its entry argument, and reads `probe.txt` only by calling the host. The
+loader gained the two pieces the hermetic executor path was missing:
+
+- `load --exec-arg <arg>` (repeatable) forwards an argument to the executor
+after `--image`; `load --exec-bind <dir>` mounts a directory into the hermetic
+root at its own path, refusing `/`, so a capability root named by the host is
+visible without staging a copy of it.
+- `cps_worker --alloc ADDR` installs the module-heap thunk at the address
+`load --resolve au_alloc=…` records. A CPS string/span literal allocates
+through `au_alloc`; the JIT registers that symbol, an image does not. The name
+check admits a span the host allocated as well as bytes inside a mapped image,
+so the literal's heap buffer is accepted while the guest's own stack still is
+not.
+
+Measured on this `aarch64` host, exit 0: `constant.avm` is 7 487 B and returns
+42, `deny.cedar` refuses before any executor, `capread.avm` is 7 692 B and the
+real cell reads `x0=11` from a root opened with `--cap-root`, and the same
+cell with no root granted returns `x0=-1`. `cargo test --offline --test
+cps_worker_image` passes 6/6 in both debug and release; the release run exposed
+a defect in the *test* guest, not the worker: it saved `x30` in `x19` and never
+restored the callee-saved register, which corrupted the host frame and showed
+as `free(): invalid size` at teardown. The guest now saves `x30` on the stack. The capability build is recorded
+`unproven` and passes `--no-totality`: the package totality pass forbids every
+foreign function, a capability verb included, so claiming `proven` there would
+be false.
+
+**Still open:** a Rust+`cap-std` cell, `PROT_BTI` enforcement on a host that
+grants it, and trampolines for architectures other than `aarch64`/`x86_64`
+remain unmeasured.
 
 ### U27 — platform metadata validated per fact; two-host parity not measured (2026-12-06)
 

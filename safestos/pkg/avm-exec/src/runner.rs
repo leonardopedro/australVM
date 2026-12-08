@@ -439,6 +439,24 @@ impl Runner {
         staged: &[(&str, &[u8])],
         extra_env: &[(String, String)],
     ) -> Result<Output, RunnerError> {
+        self.run_with_env_and_binds(action, program, args, staged, extra_env, &[])
+    }
+
+    /// [`Self::run_with_env`] plus host directories bound into a hermetic root
+    /// at their own absolute paths. The executor half uses this to make a
+    /// capability root the caller named visible to the child without staging a
+    /// copy of it. A non-hermetic run already sees the host tree, so the binds
+    /// are not applied there; the caller is responsible for naming paths the
+    /// child is meant to see.
+    pub fn run_with_env_and_binds<P: AsRef<OsStr>>(
+        &self,
+        action: &str,
+        program: P,
+        args: &[OsString],
+        staged: &[(&str, &[u8])],
+        extra_env: &[(String, String)],
+        extra_binds: &[(std::path::PathBuf, std::path::PathBuf)],
+    ) -> Result<Output, RunnerError> {
         self.authorize(action)?;
 
         let stage = tempfile::tempdir()?;
@@ -467,10 +485,15 @@ impl Runner {
             Some(_) => resolve_program(exe)?.into_os_string(),
             None => exe.to_os_string(),
         };
-        let binds = match &root {
+        let mut binds = match &root {
             Some(_) => hermetic_binds(&exe)?,
             None => Vec::new(),
         };
+        if root.is_some() {
+            for (source, target) in extra_binds {
+                binds.push(format!("{}\n{}", source.display(), target.display()));
+            }
+        }
 
         let mut cmd = if root.is_some() {
             let mut c = Command::new(resolve_program(OsStr::new("unshare"))?);

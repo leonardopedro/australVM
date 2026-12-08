@@ -153,6 +153,7 @@ COMMANDS (implemented over the real subsystems):
   load <cell.avm> --policy <cedar.txt> [--base <hex>] [--key <hex32>]
        [--provider <cell.avm>]... [--plan <plan.json> --for NAME]
        [--resolve SYM=HEX]... [--exec <program>]
+       [--exec-arg <arg>]... [--exec-bind <dir>]...
                                gate the cell's own calls: `Execute`, then one
                                `Call:<symbol>` request per import it
                                declares, judged against the cell's *own*
@@ -169,6 +170,12 @@ COMMANDS (implemented over the real subsystems):
                                (the JIT's registered `uk_*` addresses).
                                --provider adds a cell whose exported symbols
                                the image may call; repeat for more.
+                               --exec-arg appends one argument to the
+                               executor's argv (after `--image`), and
+                               --exec-bind mounts a directory into the
+                               hermetic root at its own path (refusing `/`),
+                               for a capability root the executor is meant
+                               to open.
                                --plan/--for adds the owner's plan closure:
                                every derivation NAME depends on,
                                dependency-first, read from the *store* by the
@@ -706,6 +713,23 @@ fn flag<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
         .map(|s| s.as_str())
 }
 
+/// Every value given for a repeatable flag, in argv order.
+fn repeated<'a>(args: &'a [String], name: &str) -> Vec<&'a str> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == name {
+            if let Some(value) = args.get(i + 1) {
+                out.push(value.as_str());
+            }
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
 /// Flags that consume the following argument. `--flag=value` spellings are
 /// not used by this CLI, so a value is always the next argv element.
 const VALUE_FLAGS: &[&str] = &[
@@ -727,6 +751,8 @@ const VALUE_FLAGS: &[&str] = &[
     "--resolve",
     "--provider",
     "--exec",
+    "--exec-arg",
+    "--exec-bind",
     "--remote",
     "--token",
     "--jobs",
@@ -1645,9 +1671,25 @@ fn cmd_load(ctx: &Ctx, args: &[String]) -> Result<String, String> {
     if let Some(prog) = exec {
         // The runner stages the image and runs with the staging dir as cwd,
         // so the executor is named absolutely for the same reason the
-        // gated build's tools are.
-        let out = avm_exec::run_image(&absolute(Path::new(prog)), &policy, &loaded)
-            .map_err(|e| e.to_string())?;
+        // gated build's tools are. `--exec-arg` is forwarded verbatim after
+        // `--image`; `--exec-bind` makes a named host directory visible in
+        // the hermetic root without staging a copy of it.
+        let exec_args: Vec<std::ffi::OsString> = repeated(args, "--exec-arg")
+            .into_iter()
+            .map(Into::into)
+            .collect();
+        let exec_binds: Vec<std::path::PathBuf> = repeated(args, "--exec-bind")
+            .into_iter()
+            .map(std::path::PathBuf::from)
+            .collect();
+        let out = avm_exec::run_image(
+            &absolute(Path::new(prog)),
+            &policy,
+            &loaded,
+            &exec_args,
+            &exec_binds,
+        )
+        .map_err(|e| e.to_string())?;
         let obj = report.as_object_mut().expect("report is an object");
         obj.insert("exit".into(), serde_json::json!(out.status.code()));
         obj.insert(
