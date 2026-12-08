@@ -56,6 +56,7 @@ COMMANDS (implemented over the real subsystems):
   stat <manifest-hex>          manifest as JSON
   install <manifest-hex> [--name N] [--prefix <dir>] [--profile <name>]
         [--allow-signer KEY]... [--claim FILE --trust KEY...]
+        [--remote LOCATOR [--plan FILE]]
                                project a cell into the prefix (§11.2): the
                                payload under lib/avm/, an ELF payload into
                                bin/<name> at mode 0700 (audited against the
@@ -75,7 +76,13 @@ COMMANDS (implemented over the real subsystems):
                                demands one of the listed ML-DSA-65 keys,
                                and --claim runs the D24 gate (signature,
                                epoch, freshness, evidence coverage) before
-                               anything is written.
+                               anything is written. A package's `dep_dirs`
+                               are resolved and installed first: a slot
+                               already present satisfies its dependency,
+                               a stored manifest names one, and --remote
+                               (with the --plan that built the closure)
+                               pulls a missing one through the repository's
+                               derivation index before it is projected.
   upgrade <manifest-hex> [same flags as install]
                                install a package over one already installed
                                under the same name: the new slot is
@@ -614,21 +621,40 @@ fn run_install(ctx: &Ctx, args: &[String], upgrade: bool) -> Result<String, Stri
         None => ctx.profile,
     };
     let store = open_store(ctx)?;
-    let manifest = store.get_manifest(&id).map_err(|e| e.to_string())?;
-    let name = flag(args, "--name")
-        .map(str::to_string)
-        .unwrap_or_else(|| manifest.name.clone());
 
     // §G5: a signature the manifest carries is always verified, and the
     // signer/D24 policy is applied before anything is read out of the store
     // or written into the prefix — a refused upgrade must leave the installed
     // version exactly as it was.
     let trust = trust_from(args)?;
-    check_manifest_trust(&manifest, &trust)?;
     let claim_report = match flag(args, "--claim") {
         Some(path) => Some(verify_bundle_claim(args, path)?),
         None => None,
     };
+    // §3.2: a package archive names the slots its `$ORIGIN` hops reach in its
+    // own `dep_dirs`. With a repository (and the plan that built the closure)
+    // those slots are resolved and pulled before anything is projected.
+    let remote = match flag(args, "--remote") {
+        Some(_) => Some(pack_repo_from(args)?),
+        None => None,
+    };
+    if flag(args, "--plan").is_some() && remote.is_none() {
+        return Err(
+            "--plan resolves dependency slots through the repository, so it needs --remote"
+                .to_string(),
+        );
+    }
+    let manifest = match store.get_manifest(&id) {
+        Ok(manifest) => manifest,
+        Err(error) => match remote.as_ref() {
+            Some(repo) => hydrate_manifest(&store, repo, &id, &trust)?,
+            None => return Err(error.to_string()),
+        },
+    };
+    check_manifest_trust(&manifest, &trust)?;
+    let name = flag(args, "--name")
+        .map(str::to_string)
+        .unwrap_or_else(|| manifest.name.clone());
 
     // `upgrade` replaces what is recorded under this name, so the previous
     // record is read before the install rewrites it.
@@ -655,10 +681,23 @@ fn run_install(ctx: &Ctx, args: &[String], upgrade: bool) -> Result<String, Stri
     // below, so cells staged before the package format still install.
     if let Ok(meta) = avm_exec::builder::read_package_meta(&payload) {
         let directory = single_component(&meta.store_dirname)?;
+        // Dependencies first: the package links into `profile/bin` and its
+        // `$ORIGIN` hops must already resolve when it lands.
+        let plan = flag(args, "--plan").map(load_plan).transpose()?;
+        let dependencies = install_dependencies(
+            &prefix,
+            profile,
+            &store,
+            remote.as_ref(),
+            plan.as_ref(),
+            &trust,
+            &meta,
+        )?;
         let report = install_package(&prefix, profile, &manifest, &name, &payload, &meta)?;
         let mut out: serde_json::Value =
             serde_json::from_str(&report).map_err(|e| format!("{name}: install report: {e}"))?;
         out["upgraded"] = serde_json::json!(upgrade);
+        out["dependencies"] = serde_json::Value::Array(dependencies);
         if let Some((previous_dir, previous_root)) = previous {
             if previous_dir != directory {
                 let (previous_slot, unlinked) =
@@ -969,6 +1008,242 @@ fn install_package(
         "bin": linked,
     })
     .to_string())
+}
+
+/// The `<name>` half of a canonical `<26-char-b32>-<name>` slot directory.
+/// The hash is base32, whose alphabet has no `-`, so the first `-` separates
+/// the two halves even when the package name itself has dashes.
+fn dep_name(dir: &str) -> Result<&str, String> {
+    match dir.split_once('-') {
+        Some((hash, name)) if !hash.is_empty() && !name.is_empty() && !name.contains('/') => {
+            Ok(name)
+        }
+        _ => Err(format!(
+            "dependency directory `{dir}` is not `<hash>-<name>`"
+        )),
+    }
+}
+
+/// Fetch one manifest and every chunk it needs from `repo` into the local
+/// store: the same missing-only walk `pull` makes, without the report.
+fn hydrate_manifest(
+    store: &ChunkStore,
+    repo: &PackRepo,
+    id: &Digest,
+    trust: &TrustOpts,
+) -> Result<Manifest, String> {
+    let bytes = block_on(repo.get_manifest(id)).map_err(|e| e.to_string())?;
+    let manifest =
+        Manifest::from_bytes(&bytes).map_err(|e| format!("remote manifest {}: {e}", hex(id)))?;
+    if manifest.identity_digest() != *id {
+        return Err(format!(
+            "remote manifest {} does not hash to its identity",
+            hex(id)
+        ));
+    }
+    // Trust is decided before a byte is fetched.
+    check_manifest_trust(&manifest, trust)?;
+    let lookup = block_on(repo.lookup(&manifest.chunks)).map_err(|e| e.to_string())?;
+    if !lookup.missing.is_empty() {
+        return Err(format!(
+            "{} chunk(s) of manifest {} are in no repository pack (first {})",
+            lookup.missing.len(),
+            hex(id),
+            hex(&lookup.missing[0])
+        ));
+    }
+    let want: std::collections::HashSet<Digest> = manifest.chunks.iter().copied().collect();
+    let mut raws: Vec<Vec<u8>> = Vec::new();
+    for pack_id in &lookup.packs {
+        let pack_bytes = block_on(repo.get_pack(pack_id)).map_err(|e| e.to_string())?;
+        let pack = Pack::open(&pack_bytes).map_err(|e| e.to_string())?;
+        for hash in pack.hashes() {
+            if !want.contains(&hash) || store.has_chunk(&hash) {
+                continue;
+            }
+            let chunk = pack
+                .chunk(&hash)
+                .ok_or_else(|| format!("pack {} lost chunk {}", hex(pack_id), hex(&hash)))?;
+            raws.push(chunk.to_vec());
+        }
+    }
+    store.put_chunks(raws).map_err(|e| e.to_string())?;
+    store.put_manifest(&manifest).map_err(|e| e.to_string())?;
+    Ok(manifest)
+}
+
+/// Resolve `deps` — a package's `dep_dirs` — to stored manifests, pulling each
+/// missing one from `repo`, and recurse into their own `dep_dirs`. The result
+/// is dependency-first, so installing it in order never projects a package
+/// before the slots its `$ORIGIN` hops name.
+///
+/// A directory already present under `slot_root` is satisfied and not walked:
+/// the name encodes the derivation, so its closure was resolved when it was
+/// installed. A directory that is neither installed nor resolvable is a
+/// refusal that names the plan and the repository, never a silent skip.
+#[allow(clippy::too_many_arguments)]
+fn resolve_dependencies(
+    store: &ChunkStore,
+    repo: Option<&PackRepo>,
+    plan: Option<&Plan>,
+    slot_root: &Path,
+    trust: &TrustOpts,
+    deps: &[String],
+    seen: &mut std::collections::BTreeSet<String>,
+    out: &mut Vec<(Manifest, avm_exec::builder::PkgMeta)>,
+) -> Result<(), String> {
+    for dir in deps {
+        let dir = single_component(dir)?;
+        if slot_root.join(&dir).is_dir() {
+            seen.insert(dir);
+            continue;
+        }
+        if !seen.insert(dir.clone()) {
+            continue;
+        }
+        let name = dep_name(&dir)?.to_string();
+        let id = match plan {
+            Some(plan) => {
+                let repo = repo.ok_or_else(|| {
+                    format!("{dir}: a plan resolves dependencies through the repository, which needs --remote")
+                })?;
+                let graph = plan.resolve(None).map_err(|e| e.to_string())?;
+                let drv = *graph.ids.get(&name).ok_or_else(|| {
+                    format!(
+                        "{dir} names derivation `{name}`, which the plan does not have \
+                         (available: {})",
+                        plan.all_names().join(", ")
+                    )
+                })?;
+                let found = block_on(repo.lookup_derivations(&[drv])).map_err(|e| e.to_string())?;
+                match found.get(&drv).and_then(|found| *found) {
+                    Some(id) => id,
+                    None => {
+                        return Err(format!(
+                            "{dir}: the repository has no manifest for derivation `{name}` ({})",
+                            hex(&drv)
+                        ))
+                    }
+                }
+            }
+            None => {
+                // No plan: a stored manifest is the only evidence of which
+                // slot a dependency directory is, and the archive's own
+                // metadata is what decides it.
+                let mut hits = Vec::new();
+                for candidate in store.list_manifests().map_err(|e| e.to_string())? {
+                    let stored = store.get_manifest(&candidate).map_err(|e| e.to_string())?;
+                    if stored.name != name {
+                        continue;
+                    }
+                    let Ok(payload) = store.read_assembled(&stored) else {
+                        continue;
+                    };
+                    let Ok(meta) = avm_exec::builder::read_package_meta(&payload) else {
+                        continue;
+                    };
+                    if meta.store_dirname == dir {
+                        hits.push(candidate);
+                    }
+                }
+                match hits.as_slice() {
+                    [id] => *id,
+                    [] => {
+                        return Err(format!(
+                            "{dir} is not installed and no stored manifest names it; pass \
+                             --remote <locator> --plan <plan.json> so the repository resolves its \
+                             derivation `{name}`"
+                        ))
+                    }
+                    many => {
+                        return Err(format!(
+                            "{} stored manifests claim {dir} — refusing an ambiguous dependency",
+                            many.len()
+                        ))
+                    }
+                }
+            }
+        };
+        let manifest = match store.get_manifest(&id) {
+            Ok(stored) => stored,
+            Err(_) => match repo {
+                Some(repo) => hydrate_manifest(store, repo, &id, trust)?,
+                None => {
+                    return Err(format!(
+                        "{dir}: manifest {} is not in this store, and no --remote names a \
+                         repository to pull it from",
+                        hex(&id)
+                    ))
+                }
+            },
+        };
+        let payload = store.read_assembled(&manifest).map_err(|e| e.to_string())?;
+        let meta = avm_exec::builder::read_package_meta(&payload).map_err(|e| {
+            format!(
+                "{dir}: manifest {} is not a canonical package: {e}",
+                hex(&id)
+            )
+        })?;
+        if meta.store_dirname != dir {
+            return Err(format!(
+                "{dir}: manifest {} is package `{}`, not the slot this package needs",
+                hex(&id),
+                meta.store_dirname
+            ));
+        }
+        resolve_dependencies(
+            store,
+            repo,
+            plan,
+            slot_root,
+            trust,
+            &meta.dep_dirs,
+            seen,
+            out,
+        )?;
+        out.push((manifest, meta));
+    }
+    Ok(())
+}
+
+/// Project a package's dependency closure into its own slots, dependency-first.
+/// Each dependency is a package in the profile, so it is installed the same way
+/// the named package is (its own record and `profile/bin` links included).
+fn install_dependencies(
+    prefix: &Path,
+    profile: Target,
+    store: &ChunkStore,
+    repo: Option<&PackRepo>,
+    plan: Option<&Plan>,
+    trust: &TrustOpts,
+    meta: &avm_exec::builder::PkgMeta,
+) -> Result<Vec<serde_json::Value>, String> {
+    if meta.dep_dirs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let slot_root = profile.store_root_for(prefix);
+    let mut seen = std::collections::BTreeSet::new();
+    let mut resolved = Vec::new();
+    resolve_dependencies(
+        store,
+        repo,
+        plan,
+        &slot_root,
+        trust,
+        &meta.dep_dirs,
+        &mut seen,
+        &mut resolved,
+    )?;
+    let mut reports = Vec::new();
+    for (manifest, meta) in resolved {
+        let payload = store.read_assembled(&manifest).map_err(|e| e.to_string())?;
+        let report = install_package(prefix, profile, &manifest, &manifest.name, &payload, &meta)?;
+        reports.push(
+            serde_json::from_str(&report)
+                .map_err(|e| format!("{}: install report: {e}", manifest.name))?,
+        );
+    }
+    Ok(reports)
 }
 
 /// `etc/avm/installed.toml` beside the packages it records.
@@ -7596,6 +7871,214 @@ cp '{plan}' "$PLAN"
         cmd_install(&ts.ctx, std::slice::from_ref(&other)).unwrap();
         assert!(ts.ctx.prefix.join("pkg/dir-other").is_dir());
         assert!(ts.ctx.prefix.join("pkg/dir-hello-2").is_dir());
+    }
+
+    /// One package archive under the slot `dir`, carrying `deps` and (with
+    /// `--drv`) the derivation the plan gives it; returns the manifest hash.
+    fn dep_cell(ctx: &Ctx, dir: &str, name: &str, drv: Option<&str>) -> String {
+        use std::os::unix::fs::PermissionsExt;
+        let tree = tempfile::tempdir().unwrap();
+        let bin = tree.path().join("bin").join(name);
+        std::fs::create_dir_all(bin.parent().unwrap()).unwrap();
+        std::fs::write(&bin, b"#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let meta = avm_exec::builder::PkgMeta::measure(
+            tree.path(),
+            avm_exec::builder::PkgMeta {
+                schema: 1,
+                upstream_pkg: name.into(),
+                upstream_ver: "1".into(),
+                prefix_mode: String::new(),
+                store_dirname: dir.into(),
+                dep_dirs: vec![],
+                hooks: vec![],
+                copyright_relpath: None,
+                files: vec![],
+            },
+        )
+        .unwrap();
+        let (archive, _, _) = avm_exec::builder::canonical_package(tree.path(), &meta).unwrap();
+        let path = ctx.store_dir.join(format!("{name}-{dir}.cell"));
+        std::fs::create_dir_all(&ctx.store_dir).unwrap();
+        std::fs::write(&path, &archive).unwrap();
+        let mut args = vec![
+            path.display().to_string(),
+            "--name".into(),
+            name.into(),
+            "--version".into(),
+            "1".into(),
+        ];
+        if let Some(drv) = drv {
+            args.push("--drv".into());
+            args.push(drv.into());
+        }
+        cmd_put(ctx, &args)
+            .unwrap()
+            .split_whitespace()
+            .next()
+            .unwrap()
+            .to_string()
+    }
+
+    /// One plan file holding a single derivation; returns its path and the
+    /// Merkle id the plan itself resolves it to.
+    fn one_derivation_plan(path: &Path, name: &str) -> ([u8; 32], String) {
+        let doc = serde_json::json!({
+            "derivations": [{
+                "name": name,
+                "version": "1",
+                "builder_symbol": "stdenv.build",
+                "dependencies": [],
+                "sources": [],
+                "env_vars": [],
+            }],
+        });
+        std::fs::write(path, serde_json::to_vec_pretty(&doc).unwrap()).unwrap();
+        let plan = load_plan(&path.display().to_string()).unwrap();
+        let id = plan.resolve(None).unwrap().ids[name];
+        (id, path.display().to_string())
+    }
+
+    /// `install --remote --plan` walks a package's `dep_dirs` through the
+    /// repository's derivation index: the dependency's manifest and chunks
+    /// are pulled, its slot is projected before the package that links it, and
+    /// both are recorded. §3.2 / Sprint 1 Task 1.4.
+    #[test]
+    #[cfg(unix)]
+    fn install_pulls_a_packages_dep_dirs_from_the_repository() {
+        let src = TempStore::new();
+        let dst = TempStore::new();
+        let plan_path = src._dir.path().join("plan.json");
+        let (drv, plan_arg) = one_derivation_plan(&plan_path, "libgreet");
+        let dep_id = dep_cell(
+            &src.ctx,
+            "aaaaaaaaaaaaaaaaaaaaaaaaaa-libgreet",
+            "libgreet",
+            Some(&hex(&drv)),
+        );
+
+        // The repository holds only the dependency: the named package is
+        // local, which is what makes the pull part of `install`.
+        let remote = src._dir.path().join("repo");
+        let spec = format!("fs:{}", remote.display());
+        cmd_push(&src.ctx, &[dep_id.clone(), "--remote".into(), spec.clone()]).unwrap();
+
+        // The target archive names the slot its `$ORIGIN` hops reach.
+        let tree = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tree.path().join("bin")).unwrap();
+        std::fs::write(tree.path().join("bin/app"), b"#!/bin/sh\n").unwrap();
+        let meta = avm_exec::builder::PkgMeta::measure(
+            tree.path(),
+            avm_exec::builder::PkgMeta {
+                schema: 1,
+                upstream_pkg: "app".into(),
+                upstream_ver: "1".into(),
+                prefix_mode: String::new(),
+                store_dirname: "bbbbbbbbbbbbbbbbbbbbbbbbbb-app".into(),
+                dep_dirs: vec!["aaaaaaaaaaaaaaaaaaaaaaaaaa-libgreet".into()],
+                hooks: vec![],
+                copyright_relpath: None,
+                files: vec![],
+            },
+        )
+        .unwrap();
+        let (archive, _, _) = avm_exec::builder::canonical_package(tree.path(), &meta).unwrap();
+        let app_id = store_file(&dst.ctx, &archive, "app", "1");
+
+        let report: serde_json::Value = serde_json::from_str(
+            &cmd_install(
+                &dst.ctx,
+                &[app_id, "--remote".into(), spec, "--plan".into(), plan_arg],
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            report["dependencies"].as_array().unwrap().len(),
+            1,
+            "{report}"
+        );
+        assert_eq!(report["dependencies"][0]["name"], "libgreet");
+
+        let dep_slot = dst
+            .ctx
+            .prefix
+            .join("pkg/aaaaaaaaaaaaaaaaaaaaaaaaaa-libgreet");
+        assert!(dep_slot.join("bin/libgreet").is_file(), "{report}");
+        assert!(dst
+            .ctx
+            .prefix
+            .join("pkg/bbbbbbbbbbbbbbbbbbbbbbbbbb-app")
+            .is_dir());
+        assert_eq!(
+            std::fs::read_link(dst.ctx.prefix.join("profile/bin/libgreet")).unwrap(),
+            PathBuf::from("../../pkg/aaaaaaaaaaaaaaaaaaaaaaaaaa-libgreet/bin/libgreet")
+        );
+
+        // The dependency was pulled, not merely referenced: its manifest is
+        // now in this store, and both slots are recorded.
+        let store = open_store(&dst.ctx).unwrap();
+        let pulled = unhex(&dep_id).unwrap();
+        assert!(store.get_manifest(&pulled).is_ok());
+        let record =
+            std::fs::read_to_string(dst.ctx.prefix.join("etc/avm/installed.toml")).unwrap();
+        assert!(
+            record.contains("store_dir = \"aaaaaaaaaaaaaaaaaaaaaaaaaa-libgreet\""),
+            "{record}"
+        );
+        assert!(
+            record.contains("store_dir = \"bbbbbbbbbbbbbbbbbbbbbbbbbb-app\""),
+            "{record}"
+        );
+    }
+
+    /// A dependency that is neither installed nor named by a stored manifest
+    /// is a refusal — never a package projected with a dangling `$ORIGIN` hop.
+    #[test]
+    #[cfg(unix)]
+    fn install_refuses_an_unresolvable_dependency() {
+        let ts = TempStore::new();
+        let tree = tempfile::tempdir().unwrap();
+        std::fs::write(tree.path().join("file"), b"payload").unwrap();
+        let meta = avm_exec::builder::PkgMeta::measure(
+            tree.path(),
+            avm_exec::builder::PkgMeta {
+                schema: 1,
+                upstream_pkg: "app".into(),
+                upstream_ver: "1".into(),
+                prefix_mode: String::new(),
+                store_dirname: "bbbbbbbbbbbbbbbbbbbbbbbbbb-app".into(),
+                dep_dirs: vec!["cccccccccccccccccccccccccc-missing".into()],
+                hooks: vec![],
+                copyright_relpath: None,
+                files: vec![],
+            },
+        )
+        .unwrap();
+        let (archive, _, _) = avm_exec::builder::canonical_package(tree.path(), &meta).unwrap();
+        let id = store_file(&ts.ctx, &archive, "app", "1");
+
+        let error = cmd_install(&ts.ctx, std::slice::from_ref(&id)).unwrap_err();
+        assert!(error.contains("no stored manifest names it"), "{error}");
+        assert!(
+            error.contains("cccccccccccccccccccccccccc-missing"),
+            "{error}"
+        );
+        assert!(!ts
+            .ctx
+            .prefix
+            .join("pkg/bbbbbbbbbbbbbbbbbbbbbbbbbb-app")
+            .exists());
+
+        // A plan only resolves through the repository it names.
+        let plan_path = ts._dir.path().join("plan.json");
+        one_derivation_plan(&plan_path, "missing");
+        let error = cmd_install(
+            &ts.ctx,
+            &[id, "--plan".into(), plan_path.display().to_string()],
+        )
+        .unwrap_err();
+        assert!(error.contains("needs --remote"), "{error}");
     }
 
     /// A package whose inventory does not match its bytes is refused before
