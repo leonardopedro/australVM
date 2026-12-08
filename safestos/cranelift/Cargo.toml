@@ -118,6 +118,13 @@ required-features = ["ecmascript"]
 name = "tier1_extern_rust"
 required-features = ["tier1-rs"]
 
+[[bin]]
+# netcert is the CLI face of `austral_defeq_translate`, which is gated behind
+# `unfer-kernel`; declaring the requirement keeps `cargo test --no-default-
+# features` (the capstd-disabled stub build) from trying to compile it.
+name = "netcert"
+required-features = ["unfer-kernel"]
+
 [[test]]
 name = "hardware_gate"
 required-features = ["hardware-gate"]

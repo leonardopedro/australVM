@@ -2307,11 +2307,19 @@ Measured: `python3 scripts/test-umbrella --case FS09 --json` → 1 pass, 29.4 s
 (2026-12-07, aarch64; `LD_LIBRARY_PATH` must name the front-end's bridge because
 the host's `austral` has no `$ORIGIN` search path, and without it the harness
 reports the explained front-end prerequisite gap rather than a failure).
-`tests/capstd_tests.rs` still cannot be compiled here because the `netcert`
-binary requires `unfer-kernel` while the sibling `unfer` checkout is mid-merge,
-and `capstd` cannot be enabled offline on this host (uncached
-`cap-primitives`), so `AUT06`'s capstd-disabled stub test is still only a
-source-level claim. `FS07`'s removed/renamed-root cases remain.
+`tests/capstd_tests.rs` builds and runs again under `--no-default-features`
+(2026-12-08): the blocker was `src/bin/netcert.rs`, whose `main` calls
+`austral_defeq_translate`, an item gated behind `unfer-kernel` — so a bridge
+build without that feature tried to compile a binary that called a function
+the build had configured out (`cannot find function
+\`austral_defeq_translate\``). The bin now declares
+`required-features = ["unfer-kernel"]` in `safestos/cranelift/Cargo.toml`, so
+the capstd-disabled stub build skips it. Measured: `cargo test --offline
+--no-default-features --features test-stubs --test capstd_tests` → 6 passed,
+including `capstd_stub_returns_error`, 0 failed (2026-12-08, aarch64). The
+capstd-*enabled* suite (`SUITE_CAPSTD`) still cannot run offline here (uncached
+`cap-primitives`), so the enabled half remains an explained gap. `FS07`'s
+removed/renamed-root cases remain.
 
 ## U20 — bounded network capabilities (2026-11-26)
 
