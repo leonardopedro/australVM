@@ -312,10 +312,11 @@ fn resolve_prefix(
     (PathBuf::from(profile.default_prefix()), "profile")
 }
 
-/// `--store`/`AVM_PKG_STORE` win; otherwise the store is `<prefix>/store`, so
-/// no command's result depends on the shell's cwd.
-fn resolve_store(explicit: Option<PathBuf>, prefix: &Path) -> PathBuf {
-    explicit.unwrap_or_else(|| prefix.join("store"))
+/// `--store`/`AVM_PKG_STORE` win; otherwise the store is the profile's
+/// directory under the prefix (`store` on a host, `s` on Android, §3.2), so no
+/// command's result depends on the shell's cwd.
+fn resolve_store(explicit: Option<PathBuf>, prefix: &Path, profile: Target) -> PathBuf {
+    explicit.unwrap_or_else(|| profile.store_root_for(prefix))
 }
 
 /// A `"prefix"` at the top of the plan a command was given. Only the commands
@@ -325,14 +326,12 @@ fn plan_prefix(cmd: &str, args: &[String]) -> Option<PathBuf> {
     if !matches!(cmd, "eval" | "lock" | "drv-hash" | "build") {
         return None;
     }
-    let path = flag(args, "--plan")
-        .map(str::to_string)
-        .or_else(|| {
-            positionals(args)
-                .into_iter()
-                .find(|p| p.ends_with(".json"))
-                .map(str::to_string)
-        })?;
+    let path = flag(args, "--plan").map(str::to_string).or_else(|| {
+        positionals(args)
+            .into_iter()
+            .find(|p| p.ends_with(".json"))
+            .map(str::to_string)
+    })?;
     let text = std::fs::read_to_string(&path).ok()?;
     let plan: serde_json::Value = serde_json::from_str(&text).ok()?;
     plan.get("prefix")
@@ -426,7 +425,7 @@ fn run(argv: &[String]) -> Result<Option<String>, i32> {
         plan_prefix(cmd, args),
         profile,
     );
-    let store_dir = resolve_store(store, &prefix);
+    let store_dir = resolve_store(store, &prefix, profile);
     let ctx = Ctx {
         store_dir,
         prefix,
@@ -584,17 +583,14 @@ fn cmd_install(ctx: &Ctx, args: &[String]) -> Result<String, String> {
     let name = flag(args, "--name")
         .map(str::to_string)
         .unwrap_or_else(|| manifest.name.clone());
-    let payload = store
-        .read_assembled(&manifest)
-        .map_err(|e| e.to_string())?;
+    let payload = store.read_assembled(&manifest).map_err(|e| e.to_string())?;
 
     // Audit before writing: a refused image must not leave a half-installed
-    // package behind.
+    // package behind. The role comes from the image itself, so a package that
+    // ships a `.so` is judged as a library rather than refused for having no
+    // entry point.
     let audit = if payload.starts_with(b"\x7fELF") {
-        Some(
-            elf_audit::check(&payload, profile)
-                .map_err(|e| format!("{name}: {e}"))?,
-        )
+        Some(elf_audit::check_auto(&payload, profile).map_err(|e| format!("{name}: {e}"))?)
     } else {
         None
     };
@@ -607,7 +603,8 @@ fn cmd_install(ctx: &Ctx, args: &[String]) -> Result<String, String> {
     if let Some(parent) = lib_path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
     }
-    std::fs::write(&lib_path, &payload).map_err(|e| format!("write {}: {e}", lib_path.display()))?;
+    std::fs::write(&lib_path, &payload)
+        .map_err(|e| format!("write {}: {e}", lib_path.display()))?;
 
     let mut bin_rel: Option<PathBuf> = None;
     if audit.is_some() {
@@ -3065,19 +3062,19 @@ fn cmd_serve(_ctx: &Ctx, args: &[String]) -> Result<String, String> {
 /// Sign an emitted bundle payload (`umbrella --emit-bundle-manifest`) into a
 /// D24 ML-DSA-65 envelope. Shared by `deploy --bundle/--sign` and `claim sign`.
 fn sign_bundle_claim(args: &[String]) -> Result<serde_json::Value, String> {
-    let path = flag(args, "--bundle").ok_or_else(|| "--sign needs --bundle <payload>".to_string())?;
-    let seed_hex = flag(args, "--sign").ok_or_else(|| "--bundle needs --sign <seed-hex32>".to_string())?;
+    let path =
+        flag(args, "--bundle").ok_or_else(|| "--sign needs --bundle <payload>".to_string())?;
+    let seed_hex =
+        flag(args, "--sign").ok_or_else(|| "--bundle needs --sign <seed-hex32>".to_string())?;
     let payload = std::fs::read(path).map_err(|e| format!("read bundle {path}: {e}"))?;
     let seed = unhex(seed_hex).map_err(|e| format!("bad --sign seed: {e}"))?;
     let key = avm_manifest::claim::signing_key_from_seed(&seed)
         .map_err(|e| format!("bad --sign seed: {e}"))?;
-    let epoch = parse_claim_u64(args, "--epoch")?.ok_or_else(|| {
-        "--sign needs --epoch (the policy epoch goes into the claim)".to_string()
-    })?;
+    let epoch = parse_claim_u64(args, "--epoch")?
+        .ok_or_else(|| "--sign needs --epoch (the policy epoch goes into the claim)".to_string())?;
     let issued_unix = parse_claim_u64(args, "--issued-unix")?.unwrap_or_else(now_unix);
-    let out = flag(args, "--claim-out").ok_or_else(|| {
-        "--sign needs --claim-out <file> for the signed envelope".to_string()
-    })?;
+    let out = flag(args, "--claim-out")
+        .ok_or_else(|| "--sign needs --claim-out <file> for the signed envelope".to_string())?;
     let frame = avm_manifest::claim::sign_claim(&payload, epoch, issued_unix, &key);
     std::fs::write(out, &frame).map_err(|e| format!("write claim {out}: {e}"))?;
     Ok(serde_json::json!({
@@ -3122,8 +3119,7 @@ fn verify_bundle_claim(args: &[String], path: &str) -> Result<serde_json::Value,
             .into_iter()
             .map(|spec| {
                 let (field, class) = spec.split_once('=').ok_or_else(|| {
-                    "--require needs FIELD=CLASS (e.g. cps=symbolic-invariant-proved)"
-                        .to_string()
+                    "--require needs FIELD=CLASS (e.g. cps=symbolic-invariant-proved)".to_string()
                 })?;
                 let class = avm_manifest::evidence::EvidenceClass::parse(class)
                     .ok_or_else(|| format!("--require names unknown class `{class}`"))?;
@@ -3141,8 +3137,7 @@ fn verify_bundle_claim(args: &[String], path: &str) -> Result<serde_json::Value,
     .map_err(|e| format!("claim refused: {e}"))?;
 
     if let Some(out) = flag(args, "--payload-out") {
-        std::fs::write(out, envelope.payload)
-            .map_err(|e| format!("write payload {out}: {e}"))?;
+        std::fs::write(out, envelope.payload).map_err(|e| format!("write payload {out}: {e}"))?;
     }
     Ok(serde_json::json!({
         "verified": path,
@@ -3672,10 +3667,7 @@ mod tests {
 
         // Read-through into a fresh store: the chunks come back as the ranges
         // the plan named, and the manifest is persisted last (fail-closed).
-        let dst = Ctx::at(
-            ts._dir.path().join("dst"),
-            ts._dir.path().join("prefix"),
-        );
+        let dst = Ctx::at(ts._dir.path().join("dst"), ts._dir.path().join("prefix"));
         let out = ts._dir.path().join("out.bin");
         let pull = cmd_pull(
             &dst,
@@ -6366,16 +6358,8 @@ cp '{plan}' "$PLAN"
 
     fn claim_payload() -> Vec<u8> {
         let fields = [
-            "module",
-            "profile",
-            "schema",
-            "sources",
-            "features",
-            "grants",
-            "cps",
-            "provider",
-            "adapters",
-            "exports",
+            "module", "profile", "schema", "sources", "features", "grants", "cps", "provider",
+            "adapters", "exports",
         ];
         let evidence: serde_json::Map<String, serde_json::Value> = fields
             .into_iter()
@@ -6594,9 +6578,15 @@ cp '{plan}' "$PLAN"
         out[4] = 2; // ELFCLASS64
         out[5] = 1; // little endian
         out[6] = 1;
-        let put16 = |out: &mut Vec<u8>, at: usize, v: u16| out[at..at + 2].copy_from_slice(&v.to_le_bytes());
-        let put32 = |out: &mut Vec<u8>, at: usize, v: u32| out[at..at + 4].copy_from_slice(&v.to_le_bytes());
-        let put64 = |out: &mut Vec<u8>, at: usize, v: u64| out[at..at + 8].copy_from_slice(&v.to_le_bytes());
+        let put16 = |out: &mut Vec<u8>, at: usize, v: u16| {
+            out[at..at + 2].copy_from_slice(&v.to_le_bytes())
+        };
+        let put32 = |out: &mut Vec<u8>, at: usize, v: u32| {
+            out[at..at + 4].copy_from_slice(&v.to_le_bytes())
+        };
+        let put64 = |out: &mut Vec<u8>, at: usize, v: u64| {
+            out[at..at + 8].copy_from_slice(&v.to_le_bytes())
+        };
         put16(&mut out, 16, 2); // ET_EXEC
         put64(&mut out, 24, entry);
         put64(&mut out, 32, phoff as u64);
@@ -6645,7 +6635,12 @@ cp '{plan}' "$PLAN"
         let env = Some(PathBuf::from("/env"));
         let plan = Some(PathBuf::from("/plan"));
         assert_eq!(
-            resolve_prefix(flag.clone(), env.clone(), plan.clone(), Target::PosixGeneric),
+            resolve_prefix(
+                flag.clone(),
+                env.clone(),
+                plan.clone(),
+                Target::PosixGeneric
+            ),
             (PathBuf::from("/flag"), "flag")
         );
         assert_eq!(
@@ -6662,19 +6657,32 @@ cp '{plan}' "$PLAN"
         );
         assert_eq!(
             resolve_prefix(None, None, None, Target::AndroidAarch64),
-            (PathBuf::from("/data/data/com.termux/files/usr"), "profile")
+            (PathBuf::from("/data/data/app.suzuri/files"), "profile")
         );
     }
 
-    /// §11.1: the store is `<prefix>/store` unless a store is named.
+    /// §11.1: the store is the profile's directory under the prefix unless a
+    /// store is named — `store` on a host prefix, `s` on Android (§3.2).
     #[test]
     fn store_follows_the_prefix_unless_it_is_named() {
         assert_eq!(
-            resolve_store(None, Path::new("/pre")),
+            resolve_store(None, Path::new("/pre"), Target::PosixGeneric),
             PathBuf::from("/pre/store")
         );
         assert_eq!(
-            resolve_store(Some(PathBuf::from("/elsewhere")), Path::new("/pre")),
+            resolve_store(
+                None,
+                Path::new("/data/data/app.suzuri/files"),
+                Target::AndroidAarch64
+            ),
+            PathBuf::from("/data/data/app.suzuri/files/s")
+        );
+        assert_eq!(
+            resolve_store(
+                Some(PathBuf::from("/elsewhere")),
+                Path::new("/pre"),
+                Target::PosixGeneric
+            ),
             PathBuf::from("/elsewhere")
         );
     }
@@ -6718,7 +6726,8 @@ cp '{plan}' "$PLAN"
         let ts = TempStore::new();
         let id = store_file(&ts.ctx, b"AVMC cell bytes", "greet", "1.0");
         let report: serde_json::Value =
-            serde_json::from_str(&cmd_install(&ts.ctx, std::slice::from_ref(&id)).unwrap()).unwrap();
+            serde_json::from_str(&cmd_install(&ts.ctx, std::slice::from_ref(&id)).unwrap())
+                .unwrap();
         assert_eq!(report["name"], "greet");
         assert_eq!(report["identity"], id);
         assert!(report["bin"].is_null(), "{report}");
@@ -6764,11 +6773,8 @@ cp '{plan}' "$PLAN"
         let ts = TempStore::new();
         let payload = elf64(Some("/lib64/ld-linux-x86-64.so.2"), 0x4000, 0x401000);
         let id = store_file(&ts.ctx, &payload, "hello", "2.12");
-        let error = cmd_install(
-            &ts.ctx,
-            &[id, "--profile".into(), "android-aarch64".into()],
-        )
-        .unwrap_err();
+        let error =
+            cmd_install(&ts.ctx, &[id, "--profile".into(), "android-aarch64".into()]).unwrap_err();
         assert!(error.contains("/system/bin/linker64"), "{error}");
         assert!(!ts.ctx.prefix.join("bin/hello").exists());
         assert!(!ts.ctx.prefix.join("lib/avm/hello-2.12").exists());
