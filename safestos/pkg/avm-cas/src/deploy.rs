@@ -296,9 +296,11 @@ impl Deployment {
     }
 
     fn switch_current(&self, id: &str, previous: Option<&str>) -> Result<(), CasError> {
-        switch(&self.root, "current", id)?;
+        switch_symlink(&self.root, "current", &Path::new("deployments").join(id))?;
         match previous {
-            Some(previous) if previous != id => switch(&self.root, "previous", previous)?,
+            Some(previous) if previous != id => {
+                switch_symlink(&self.root, "previous", &Path::new("deployments").join(previous))?
+            }
             _ => {
                 let _ = std::fs::remove_file(self.root.join("previous"));
             }
@@ -336,11 +338,15 @@ fn read_meta(dir: &Path) -> Result<Meta, CasError> {
     Ok(meta)
 }
 
-fn switch(root: &Path, name: &str, target: &str) -> Result<(), CasError> {
+/// Points `<root>/<name>` at `target` with one `rename` of a freshly made
+/// symlink: a reader sees the old target or the new one, never a half-built
+/// tree. A caller that builds `target` under another name and renames it into
+/// place first gets an atomic switch of the whole generation.
+pub fn switch_symlink(root: &Path, name: &str, target: &Path) -> Result<(), CasError> {
     let link = root.join(name);
     let temp = root.join(format!(".{name}.tmp-{}", ticket()));
     let _ = std::fs::remove_file(&temp);
-    std::os::unix::fs::symlink(Path::new("deployments").join(target), &temp)?;
+    std::os::unix::fs::symlink(target, &temp)?;
     std::fs::rename(&temp, &link)?;
     Ok(())
 }

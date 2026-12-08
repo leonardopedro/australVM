@@ -7,6 +7,9 @@
 //! packs/<pack-id>.pack        immutable L0 pack (see `pack.rs`)
 //! manifests/<manifest-id>     canonical manifest bytes
 //! derivations/<drv-id>        hex manifest id, the L3 index entry
+//! index/<name>/<manifest-id>  empty object: a package name's published
+//!                             manifests, so a dependency can be resolved by
+//!                             the slot name a package's `dep_dirs` names
 //! ```
 //!
 //! A push builds one pack from the chunks the repository does not already
@@ -31,6 +34,8 @@
 //! HEAD/PUT/GET  /derivations/<64-hex>
 //! POST   /derivations/lookup {"derivations":[]}
 //!                                        -> 200 {"manifests": {hex: id|null}}
+//! PUT    /index/<name>/<64-hex>          -> 201 recorded
+//! GET    /index/<name>                   -> 200 {"manifests":[hex]}
 //! ```
 //!
 //! `POST /packs/lookup` is answered by the repository, not guessed by the
@@ -713,6 +718,68 @@ impl PackRepo {
         }
     }
 
+    /// Publish `manifest` under `name` in the repository's name index.
+    ///
+    /// The entry is its own empty object (`index/<name>/<hex>`), so publishing
+    /// is idempotent and needs no read-modify-write: two pushes of the same
+    /// name cannot lose each other's entry, and a name with two versions is a
+    /// list the resolver can disambiguate by the slot each archive names.
+    pub async fn put_name_index(&self, name: &str, manifest: &Digest) -> Result<(), CasError> {
+        let kind = name_index_kind(name)?;
+        match &self.backend {
+            Backend::Fs(store) => store.put(&kind, &hex(manifest), b""),
+            Backend::Http(store) => {
+                store
+                    .request(
+                        reqwest::Method::PUT,
+                        &format!("{kind}/{}", hex(manifest)),
+                        b"",
+                    )
+                    .await?;
+                Ok(())
+            }
+            Backend::S3(store) => store.put(&kind, &hex(manifest), b"").await,
+        }
+    }
+
+    /// Every manifest id published under `name`.
+    ///
+    /// An empty list is "this repository has no such name", which is what a
+    /// dependency resolver reports; a repository that cannot answer at all is
+    /// an error, never an empty list (that would read as "no such package").
+    pub async fn lookup_name(&self, name: &str) -> Result<Vec<Digest>, CasError> {
+        let kind = name_index_kind(name)?;
+        let entries: Vec<String> = match &self.backend {
+            Backend::Fs(store) => {
+                let mut out = Vec::new();
+                match std::fs::read_dir(store.root.join(&kind)) {
+                    Ok(entries) => {
+                        for entry in entries {
+                            out.push(entry?.file_name().to_string_lossy().into_owned());
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(CasError::Io(e)),
+                }
+                out
+            }
+            Backend::Http(store) => store.lookup_name(&kind).await?,
+            Backend::S3(store) => store
+                .list_keys(&kind)
+                .await?
+                .into_iter()
+                .map(|(name, _)| name)
+                .collect(),
+        };
+        let mut out = entries
+            .iter()
+            .map(|entry| unhex(entry.trim()))
+            .collect::<Result<Vec<_>, _>>()?;
+        out.sort();
+        out.dedup();
+        Ok(out)
+    }
+
     /// Which manifest, if any, was built for each derivation — one batched
     /// round-trip for a whole plan on HTTP.
     pub async fn lookup_derivations(
@@ -959,6 +1026,15 @@ impl FsStore {
         }
         Ok(bytes[start..end].to_vec())
     }
+}
+
+/// The repository path of a package name's index (`index/<name>`), or a
+/// refusal: the name is remote input and must stay one path component.
+fn name_index_kind(name: &str) -> Result<String, CasError> {
+    if name.is_empty() || name == "." || name == ".." || name.contains('/') || name.contains('\\') {
+        return Err(CasError::Remote(format!("`{name}` is not a package name")));
+    }
+    Ok(format!("index/{name}"))
 }
 
 /// Takes the ranges for the hashes nothing has answered yet, in request
@@ -1235,6 +1311,24 @@ impl HttpStore {
             .map(|h| unhex(h))
             .collect::<Result<Vec<_>, _>>()?;
         Ok(Lookup { missing, packs })
+    }
+
+    /// `GET /index/<name>`: the manifests published under one name. A static
+    /// bucket publishes the same JSON as a file.
+    async fn lookup_name(&self, kind: &str) -> Result<Vec<String>, CasError> {
+        let Some(body) = self.request(reqwest::Method::GET, kind, &[]).await? else {
+            return Ok(Vec::new());
+        };
+        let value: serde_json::Value =
+            serde_json::from_slice(&body).map_err(|e| CasError::Remote(format!("{kind}: {e}")))?;
+        let entries = value
+            .get("manifests")
+            .and_then(|v| v.as_array())
+            .ok_or_else(|| CasError::Remote(format!("{kind}: no `manifests` array")))?;
+        Ok(entries
+            .iter()
+            .filter_map(|entry| entry.as_str().map(str::to_string))
+            .collect())
     }
 
     async fn pack_ids(&self) -> Result<Vec<PackInfo>, CasError> {

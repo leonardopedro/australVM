@@ -80,17 +80,22 @@ COMMANDS (implemented over the real subsystems):
                                are resolved and installed first: a slot
                                already present satisfies its dependency,
                                a stored manifest names one, and --remote
-                               (with the --plan that built the closure)
-                               pulls a missing one through the repository's
-                               derivation index before it is projected.
+                               resolves the rest through the repository
+                               (the `index/<name>` a push publishes, or
+                               the --plan that built the closure) before
+                               it is projected. `profile` points at an
+                               immutable generation switched with one
+                               rename, so a reader keeps the old view.
   upgrade <manifest-hex> [same flags as install]
                                install a package over one already installed
                                under the same name: the new slot is
                                projected and linked, then the previous
                                slot and its profile/bin links are dropped
   remove <name>                drop a package's slot, its profile/bin links
-                               and its record; the store root and every
-                               other package are untouched
+                               and its record; a dependency slot nothing
+                               else references is pruned with it, and the
+                               store root and every other package are
+                               untouched
   store-stats                  cold-store counters as JSON
   hot-stats                    hot-store budget, dir, and scratch usage
   hot-bench [<manifest-hex>] [--size SZ] [--acquire N] [--fault-ins R]
@@ -693,7 +698,8 @@ fn run_install(ctx: &Ctx, args: &[String], upgrade: bool) -> Result<String, Stri
             &trust,
             &meta,
         )?;
-        let report = install_package(&prefix, profile, &manifest, &name, &payload, &meta)?;
+        // The named package is what the user asked for: an explicit install.
+        let report = install_package(&prefix, profile, &manifest, &name, &payload, &meta, true)?;
         let mut out: serde_json::Value =
             serde_json::from_str(&report).map_err(|e| format!("{name}: install report: {e}"))?;
         out["upgraded"] = serde_json::json!(upgrade);
@@ -821,29 +827,26 @@ fn record_install(
     bin_rel: Option<&Path>,
     share_rel: &Path,
 ) -> Result<(), String> {
-    let path = prefix.join("etc").join("avm").join("installed.toml");
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
-    }
     let identity = hex(&manifest.identity_digest());
-    let existing = std::fs::read_to_string(&path).unwrap_or_default();
-    let mut kept = String::from("# written by `avm-pkg install` (PLAN_avm_pkg.md §11.2)\n");
-    for block in existing.split("[[installed]]").skip(1) {
-        if !block.contains(&format!("identity = \"{identity}\"")) {
-            kept.push_str("[[installed]]");
-            kept.push_str(block);
-        }
-    }
-    kept.push_str("[[installed]]\n");
-    kept.push_str(&format!("name = \"{name}\"\n"));
-    kept.push_str(&format!("version = \"{}\"\n", manifest.version));
-    kept.push_str(&format!("identity = \"{identity}\"\n"));
-    kept.push_str(&format!("lib = \"{}\"\n", lib_rel.display()));
+    let mut record = Record::new("installed");
+    record.set_str("name", name);
+    record.set_str("version", &manifest.version);
+    record.set_str("identity", &identity);
+    record.set_str("lib", &lib_rel.display().to_string());
     if let Some(bin) = bin_rel {
-        kept.push_str(&format!("bin = \"{}\"\n", bin.display()));
+        record.set_str("bin", &bin.display().to_string());
     }
-    kept.push_str(&format!("share = \"{}\"\n", share_rel.display()));
-    std::fs::write(&path, kept).map_err(|e| format!("write {}: {e}", path.display()))
+    record.set_str("share", &share_rel.display().to_string());
+    rewrite_records(prefix, |current| {
+        let mut records = parse_records(current);
+        records.retain(|existing| {
+            !(existing.kind == "installed"
+                && existing.text("identity").as_deref() == Some(identity.as_str()))
+        });
+        records.push(record);
+        recompute_refcounts(&mut records);
+        Ok((render_records(&records), ()))
+    })
 }
 
 /// One path component, or a refusal: a `store_dirname` comes from a package's
@@ -870,6 +873,7 @@ fn install_package(
     name: &str,
     payload: &[u8],
     meta: &avm_exec::builder::PkgMeta,
+    explicit: bool,
 ) -> Result<String, String> {
     use avm_exec::builder::{expand_placeholders, extract_canonical, PkgMeta};
 
@@ -955,33 +959,32 @@ fn install_package(
         .map_err(|e| format!("move {} into place: {e}", staging.display()))?;
 
     // `profile/bin` is the one flat directory a user (and a `#!` line) sees;
-    // every entry is a relative symlink into the package's own slot.
-    let profile_bin = prefix.join("profile").join("bin");
-    std::fs::create_dir_all(&profile_bin)
-        .map_err(|e| format!("create {}: {e}", profile_bin.display()))?;
-    let mut linked = Vec::new();
-    for file in &stored.files {
-        if !file.path.starts_with("bin/") || file.mode & 0o111 == 0 {
-            continue;
+    // every entry is a relative symlink into the package's own slot. The links
+    // live in an immutable generation that `profile` points at, so an install
+    // changes what `profile/bin` resolves to with one rename of a symlink.
+    let linked = update_profile_generation(prefix, |links| {
+        let mut linked = Vec::new();
+        for file in &stored.files {
+            if !file.path.starts_with("bin/") || file.mode & 0o111 == 0 {
+                continue;
+            }
+            let leaf = file.path.trim_start_matches("bin/");
+            if leaf.is_empty() || leaf.contains('/') {
+                continue;
+            }
+            // From `<prefix>/profile.generations/<n>/bin` the store root is
+            // three levels up, beside `profile.generations`.
+            let target = Path::new("..")
+                .join("..")
+                .join("..")
+                .join(profile.store_dirname())
+                .join(&directory)
+                .join(&file.path);
+            links.insert(leaf.to_string(), target);
+            linked.push(leaf.to_string());
         }
-        let leaf = file.path.trim_start_matches("bin/");
-        if leaf.is_empty() || leaf.contains('/') {
-            continue;
-        }
-        let link = profile_bin.join(leaf);
-        let target = Path::new("..")
-            .join("..")
-            .join(profile.store_dirname())
-            .join(&directory)
-            .join(&file.path);
-        if link.symlink_metadata().is_ok() {
-            std::fs::remove_file(&link).map_err(|e| format!("replace {}: {e}", link.display()))?;
-        }
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(&target, &link)
-            .map_err(|e| format!("link {}: {e}", link.display()))?;
-        linked.push(leaf.to_string());
-    }
+        linked
+    })?;
 
     record_package_install(
         prefix,
@@ -991,6 +994,7 @@ fn install_package(
         &directory,
         &store_root,
         &expanded,
+        explicit,
     )?;
 
     Ok(serde_json::json!({
@@ -1126,43 +1130,22 @@ fn resolve_dependencies(
                     }
                 }
             }
-            None => {
-                // No plan: a stored manifest is the only evidence of which
-                // slot a dependency directory is, and the archive's own
-                // metadata is what decides it.
-                let mut hits = Vec::new();
-                for candidate in store.list_manifests().map_err(|e| e.to_string())? {
-                    let stored = store.get_manifest(&candidate).map_err(|e| e.to_string())?;
-                    if stored.name != name {
-                        continue;
-                    }
-                    let Ok(payload) = store.read_assembled(&stored) else {
-                        continue;
-                    };
-                    let Ok(meta) = avm_exec::builder::read_package_meta(&payload) else {
-                        continue;
-                    };
-                    if meta.store_dirname == dir {
-                        hits.push(candidate);
-                    }
-                }
-                match hits.as_slice() {
-                    [id] => *id,
-                    [] => {
+            None => match stored_slot(store, &name, &dir)? {
+                // A stored manifest is evidence that needs no round trip.
+                Some(id) => id,
+                None => match repo {
+                    // No plan needed: the repository's name index says which
+                    // manifests were published under this package name.
+                    Some(repo) => resolve_indexed(store, repo, trust, &name, &dir)?,
+                    None => {
                         return Err(format!(
                             "{dir} is not installed and no stored manifest names it; pass \
-                             --remote <locator> --plan <plan.json> so the repository resolves its \
-                             derivation `{name}`"
+                             --remote <locator> (its name index resolves the slot) or \
+                             --plan <plan.json>"
                         ))
                     }
-                    many => {
-                        return Err(format!(
-                            "{} stored manifests claim {dir} — refusing an ambiguous dependency",
-                            many.len()
-                        ))
-                    }
-                }
-            }
+                },
+            },
         };
         let manifest = match store.get_manifest(&id) {
             Ok(stored) => stored,
@@ -1206,6 +1189,81 @@ fn resolve_dependencies(
     Ok(())
 }
 
+/// Which stored manifest owns the slot `dir`, if one is in the local store.
+/// The archive's own metadata is the evidence, so two manifests claiming the
+/// same slot is a refusal rather than a pick.
+fn stored_slot(store: &ChunkStore, name: &str, dir: &str) -> Result<Option<Digest>, String> {
+    let mut hits = Vec::new();
+    for candidate in store.list_manifests().map_err(|e| e.to_string())? {
+        let stored = store.get_manifest(&candidate).map_err(|e| e.to_string())?;
+        if stored.name != name {
+            continue;
+        }
+        let Ok(payload) = store.read_assembled(&stored) else {
+            continue;
+        };
+        let Ok(meta) = avm_exec::builder::read_package_meta(&payload) else {
+            continue;
+        };
+        if meta.store_dirname == dir {
+            hits.push(candidate);
+        }
+    }
+    match hits.as_slice() {
+        [] => Ok(None),
+        [id] => Ok(Some(*id)),
+        many => Err(format!(
+            "{} stored manifests claim {dir} — refusing an ambiguous dependency",
+            many.len()
+        )),
+    }
+}
+
+/// Resolve one `dep_dirs` entry through the repository's name index: every
+/// manifest published under the package name, narrowed to the one whose own
+/// archive names the slot this package reaches.
+fn resolve_indexed(
+    store: &ChunkStore,
+    repo: &PackRepo,
+    trust: &TrustOpts,
+    name: &str,
+    dir: &str,
+) -> Result<Digest, String> {
+    let candidates = block_on(repo.lookup_name(name)).map_err(|e| e.to_string())?;
+    if candidates.is_empty() {
+        return Err(format!(
+            "{dir}: the repository's name index has no manifest for `{name}`; publish it with \
+             `push <manifest> --remote <locator>` or pass --plan <plan.json>"
+        ));
+    }
+    let published = candidates.len();
+    let mut hits = Vec::new();
+    for candidate in candidates {
+        let manifest = match store.get_manifest(&candidate) {
+            Ok(stored) => stored,
+            Err(_) => hydrate_manifest(store, repo, &candidate, trust)?,
+        };
+        let payload = store.read_assembled(&manifest).map_err(|e| e.to_string())?;
+        let Ok(meta) = avm_exec::builder::read_package_meta(&payload) else {
+            continue;
+        };
+        if meta.store_dirname == dir {
+            hits.push(candidate);
+        }
+    }
+    match hits.as_slice() {
+        [id] => Ok(*id),
+        [] => Err(format!(
+            "{dir}: the repository publishes {published} manifest(s) for `{name}`, none of them \
+             naming this slot"
+        )),
+        many => Err(format!(
+            "{} published manifests claim {dir} — refusing an ambiguous dependency",
+            many.len()
+        )),
+    }
+}
+
 /// Project a package's dependency closure into its own slots, dependency-first.
 /// Each dependency is a package in the profile, so it is installed the same way
 /// the named package is (its own record and `profile/bin` links included).
@@ -1237,13 +1295,195 @@ fn install_dependencies(
     let mut reports = Vec::new();
     for (manifest, meta) in resolved {
         let payload = store.read_assembled(&manifest).map_err(|e| e.to_string())?;
-        let report = install_package(prefix, profile, &manifest, &manifest.name, &payload, &meta)?;
+        let report = install_package(
+            prefix,
+            profile,
+            &manifest,
+            &manifest.name,
+            &payload,
+            &meta,
+            false,
+        )?;
         reports.push(
             serde_json::from_str(&report)
                 .map_err(|e| format!("{}: install report: {e}", manifest.name))?,
         );
     }
     Ok(reports)
+}
+
+/// One `[[section]]` of `installed.toml`: its kind and fields in the order
+/// they were written. Values are kept as the file spells them (a quoted
+/// string, a number, a one-line array), so a rewrite does not re-encode what
+/// another tool wrote.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Record {
+    kind: String,
+    fields: Vec<(String, String)>,
+}
+
+impl Record {
+    fn new(kind: &str) -> Record {
+        Record {
+            kind: kind.to_string(),
+            fields: Vec::new(),
+        }
+    }
+
+    /// The field as data: a quoted string is unquoted, anything else (a
+    /// number, an array) is its own text.
+    fn text(&self, key: &str) -> Option<String> {
+        let raw = self
+            .fields
+            .iter()
+            .find(|(name, _)| name == key)
+            .map(|(_, value)| value.as_str())?;
+        Some(
+            match raw.strip_prefix('"').and_then(|rest| rest.rsplit_once('"')) {
+                Some((value, "")) => value.to_string(),
+                _ => raw.to_string(),
+            },
+        )
+    }
+
+    fn set_str(&mut self, key: &str, value: &str) {
+        self.set_raw(key, format!("\"{value}\""));
+    }
+
+    fn set_raw(&mut self, key: &str, value: String) {
+        match self.fields.iter_mut().find(|(name, _)| name == key) {
+            Some(field) => field.1 = value,
+            None => self.fields.push((key.to_string(), value)),
+        }
+    }
+
+    fn set_list(&mut self, key: &str, values: &[String]) {
+        let rendered: Vec<String> = values.iter().map(|value| format!("\"{value}\"")).collect();
+        self.set_raw(key, format!("[{}]", rendered.join(", ")));
+    }
+
+    fn list(&self, key: &str) -> Vec<String> {
+        let Some(raw) = self
+            .fields
+            .iter()
+            .find(|(name, _)| name == key)
+            .map(|(_, value)| value.as_str())
+        else {
+            return Vec::new();
+        };
+        raw.trim_matches(|c| c == '[' || c == ']')
+            .split(',')
+            .map(str::trim)
+            .filter(|item| !item.is_empty())
+            .map(|item| item.trim_matches('"').to_string())
+            .collect()
+    }
+
+    fn set_bool(&mut self, key: &str, value: bool) {
+        self.set_raw(key, value.to_string());
+    }
+
+    fn boolean(&self, key: &str) -> Option<bool> {
+        match self.text(key)?.as_str() {
+            "true" => Some(true),
+            "false" => Some(false),
+            _ => None,
+        }
+    }
+
+    fn count(&self, key: &str) -> Option<usize> {
+        self.text(key)?.parse().ok()
+    }
+}
+
+fn parse_records(text: &str) -> Vec<Record> {
+    let mut out: Vec<Record> = Vec::new();
+    let mut current: Option<Record> = None;
+    for line in text.lines() {
+        let line = line.trim_end();
+        if let Some(kind) = line
+            .strip_prefix("[[")
+            .and_then(|rest| rest.strip_suffix("]]"))
+        {
+            if let Some(record) = current.take() {
+                out.push(record);
+            }
+            current = Some(Record::new(kind.trim()));
+            continue;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let Some((key, value)) = trimmed.split_once('=') else {
+            continue;
+        };
+        if let Some(record) = current.as_mut() {
+            record.set_raw(key.trim(), value.trim().to_string());
+        }
+    }
+    if let Some(record) = current {
+        out.push(record);
+    }
+    out
+}
+
+fn render_records(records: &[Record]) -> String {
+    let mut out = String::from(HEADER);
+    for record in records {
+        out.push_str(&format!("[[{}]]\n", record.kind));
+        for (key, value) in &record.fields {
+            out.push_str(key);
+            out.push_str(" = ");
+            out.push_str(value);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+/// Recomputes `refcount` on every `[[package]]` record: the packages whose
+/// `deps` name its slot, plus one when it was installed explicitly. A record
+/// written before refcounts existed had to be explicit (only a dependency
+/// install writes `explicit = false`), so a legacy prefix is never pruned.
+fn recompute_refcounts(records: &mut [Record]) {
+    let mut counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for record in records.iter().filter(|record| record.kind == "package") {
+        if record.boolean("explicit").unwrap_or(true) {
+            if let Some(dir) = record.text("store_dir") {
+                *counts.entry(dir).or_default() += 1;
+            }
+        }
+        for dep in record.list("deps") {
+            *counts.entry(dep).or_default() += 1;
+        }
+    }
+    for record in records.iter_mut().filter(|record| record.kind == "package") {
+        let count = record
+            .text("store_dir")
+            .and_then(|dir| counts.get(&dir).copied())
+            .unwrap_or(0);
+        record.set_raw("refcount", count.to_string());
+    }
+}
+
+/// Drops the `[[package]]` records nothing references any more, in place, and
+/// returns them in the order they went: a dependency that was never installed
+/// by name and that no surviving package names.
+fn prune_unreferenced(records: &mut Vec<Record>) -> Vec<Record> {
+    let mut pruned = Vec::new();
+    loop {
+        recompute_refcounts(records);
+        let Some(index) = records.iter().position(|record| {
+            record.kind == "package"
+                && record.boolean("explicit") == Some(false)
+                && record.count("refcount") == Some(0)
+        }) else {
+            break;
+        };
+        pruned.push(records.remove(index));
+    }
+    pruned
 }
 
 /// `etc/avm/installed.toml` beside the packages it records.
@@ -1291,6 +1531,7 @@ fn rewrite_records<T>(
 
 /// Adds (or replaces) one `[[package]]` record: the slot it owns, the root it
 /// was projected under, and the files whose placeholders were expanded.
+#[allow(clippy::too_many_arguments)]
 fn record_package_install(
     prefix: &Path,
     name: &str,
@@ -1299,31 +1540,38 @@ fn record_package_install(
     directory: &str,
     store_root: &Path,
     expanded: &[String],
+    explicit: bool,
 ) -> Result<(), String> {
-    let identity = hex(&manifest.identity_digest());
-    let block = format!(
-        "[[package]]\nname = \"{name}\"\nversion = \"{}\"\nidentity = \"{identity}\"\n\
-         store_dir = \"{directory}\"\nstore_root = \"{}\"\nprefix_mode = \"{}\"\n\
-         files = {}\nexpanded = {}\n",
-        manifest.version,
-        store_root.display(),
-        meta.prefix_mode,
-        meta.files.len(),
-        expanded.len()
-    );
+    let mut record = Record::new("package");
+    record.set_str("name", name);
+    record.set_str("version", &manifest.version);
+    record.set_str("identity", &hex(&manifest.identity_digest()));
+    record.set_str("store_dir", directory);
+    record.set_str("store_root", &store_root.display().to_string());
+    record.set_str("prefix_mode", &meta.prefix_mode);
+    record.set_raw("files", meta.files.len().to_string());
+    record.set_raw("expanded", expanded.len().to_string());
+    // The slots this package's `$ORIGIN` hops reach, and whether it was asked
+    // for by name: the two facts a refcount is computed from.
+    record.set_list("deps", &meta.dep_dirs);
+    record.set_bool("explicit", explicit);
     rewrite_records(prefix, |current| {
-        let mut kept = String::from(HEADER);
-        for block in current.split("[[package]]").skip(1) {
-            let body = block.trim_end_matches('\n');
-            if !body.contains(&format!("name = \"{name}\"")) {
-                kept.push_str("[[package]]");
-                kept.push('\n');
-                kept.push_str(body);
-                kept.push('\n');
-            }
+        let mut records = parse_records(current);
+        // A dependency installed over an explicit install stays explicit: the
+        // prefix still holds it because someone asked for it.
+        if records.iter().any(|existing| {
+            existing.kind == "package"
+                && existing.text("name").as_deref() == Some(name)
+                && existing.boolean("explicit") == Some(true)
+        }) {
+            record.set_bool("explicit", true);
         }
-        kept.push_str(&block);
-        Ok((kept, ()))
+        records.retain(|existing| {
+            !(existing.kind == "package" && existing.text("name").as_deref() == Some(name))
+        });
+        records.push(record);
+        recompute_refcounts(&mut records);
+        Ok((render_records(&records), ()))
     })
 }
 
@@ -1331,24 +1579,18 @@ const HEADER: &str = "# written by `avm-pkg install` (PLAN_avm_pkg.md §11.2)\n"
 
 /// The `[[package]]` record for `name`, as `(store_dir, store_root)`.
 fn installed_package(current: &str, name: &str) -> Option<(String, String)> {
-    for block in current.split("[[package]]").skip(1) {
-        let fields = record_fields(block);
-        if fields.get("name").map(String::as_str) != Some(name) {
-            continue;
-        }
-        if let (Some(dir), Some(root)) = (fields.get("store_dir"), fields.get("store_root")) {
-            return Some((dir.clone(), root.clone()));
-        }
-    }
-    None
+    parse_records(current)
+        .into_iter()
+        .filter(|record| record.kind == "package" && record.text("name").as_deref() == Some(name))
+        .find_map(|record| Some((record.text("store_dir")?, record.text("store_root")?)))
 }
 
 /// The installed names, for a refusal that says what the prefix does hold.
 fn installed_names(current: &str) -> String {
-    let names: Vec<String> = current
-        .split("[[package]]")
-        .skip(1)
-        .filter_map(|block| record_fields(block).get("name").cloned())
+    let names: Vec<String> = parse_records(current)
+        .into_iter()
+        .filter(|record| record.kind == "package")
+        .filter_map(|record| record.text("name"))
         .collect();
     if names.is_empty() {
         "none".to_string()
@@ -1357,9 +1599,161 @@ fn installed_names(current: &str) -> String {
     }
 }
 
+/// Points `<prefix>/profile` at a new generation holding the active one's
+/// `bin` links after `edit`, written into a fresh directory and switched into
+/// place with one rename: a reader sees the old generation or the new one,
+/// never a half-written `bin`. A generation is immutable once current, which
+/// is what lets `install` and `remove` change `profile/bin` under a shell
+/// that already resolved the old tree.
+fn update_profile_generation<T>(
+    prefix: &Path,
+    edit: impl FnOnce(&mut std::collections::BTreeMap<String, PathBuf>) -> T,
+) -> Result<T, String> {
+    let generations = prefix.join("profile.generations");
+    std::fs::create_dir_all(&generations)
+        .map_err(|e| format!("create {}: {e}", generations.display()))?;
+    let mut links: std::collections::BTreeMap<String, PathBuf> = std::collections::BTreeMap::new();
+    if let Some((active, migrated)) = active_profile_dir(prefix, &generations)? {
+        if let Ok(entries) = std::fs::read_dir(active.join("bin")) {
+            for entry in entries.flatten() {
+                let leaf = entry.file_name().to_string_lossy().into_owned();
+                let Ok(target) = std::fs::read_link(entry.path()) else {
+                    continue;
+                };
+                // A migrated plain directory sits one level closer to the
+                // store, so its links need one more `..` to mean the same.
+                let target = if migrated {
+                    Path::new("..").join(target)
+                } else {
+                    target
+                };
+                links.insert(leaf, target);
+            }
+        }
+    }
+    let before = links.clone();
+    let value = edit(&mut links);
+    if links == before {
+        return Ok(value);
+    }
+    let generation = unique_generation(&generations)?;
+    let staging = generations.join(format!(".{generation}.staging"));
+    let _ = std::fs::remove_dir_all(&staging);
+    let build = (|| -> Result<(), String> {
+        std::fs::create_dir_all(staging.join("bin"))
+            .map_err(|e| format!("create {}: {e}", staging.display()))?;
+        for (leaf, target) in &links {
+            let link = staging.join("bin").join(leaf);
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(target, &link)
+                .map_err(|e| format!("link {}: {e}", link.display()))?;
+        }
+        std::fs::rename(&staging, generations.join(&generation))
+            .map_err(|e| format!("move {} into place: {e}", staging.display()))
+    })();
+    if let Err(error) = build {
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err(error);
+    }
+    avm_cas::deploy::switch_symlink(
+        prefix,
+        "profile",
+        &Path::new("profile.generations").join(&generation),
+    )
+    .map_err(|e| e.to_string())?;
+    prune_generations(&generations);
+    Ok(value)
+}
+
+/// The `profile` directory in force, migrating a plain directory into a
+/// generation once: a prefix installed by an older version has `profile/bin`
+/// as a real directory whose links sit one level closer to the store.
+fn active_profile_dir(
+    prefix: &Path,
+    generations: &Path,
+) -> Result<Option<(PathBuf, bool)>, String> {
+    let profile = prefix.join("profile");
+    let meta = match std::fs::symlink_metadata(&profile) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("read {}: {e}", profile.display())),
+    };
+    if meta.is_dir() {
+        let generation = unique_generation(generations)?;
+        let destination = generations.join(&generation);
+        std::fs::rename(&profile, &destination)
+            .map_err(|e| format!("move {} into place: {e}", profile.display()))?;
+        avm_cas::deploy::switch_symlink(
+            prefix,
+            "profile",
+            &Path::new("profile.generations").join(&generation),
+        )
+        .map_err(|e| e.to_string())?;
+        return Ok(Some((destination, true)));
+    }
+    if !meta.file_type().is_symlink() {
+        return Err(format!(
+            "{} is neither a directory nor a symlink; refusing to replace it",
+            profile.display()
+        ));
+    }
+    let target =
+        std::fs::read_link(&profile).map_err(|e| format!("read {}: {e}", profile.display()))?;
+    let resolved = if target.is_absolute() {
+        target.clone()
+    } else {
+        prefix.join(&target)
+    };
+    // Only a generation this module built is ours to replace: a foreign
+    // `profile` symlink keeps its links at a depth this layout cannot copy.
+    let inside = std::fs::canonicalize(&resolved)
+        .ok()
+        .zip(std::fs::canonicalize(generations).ok())
+        .is_some_and(|(target, root)| target.parent() == Some(root.as_path()));
+    if !inside {
+        return Err(format!(
+            "{} points at {} (not a profile generation); refusing to replace it",
+            profile.display(),
+            target.display()
+        ));
+    }
+    Ok(Some((resolved, false)))
+}
+
+/// The next unused generation number under `<prefix>/profile.generations`.
+fn unique_generation(generations: &Path) -> Result<String, String> {
+    let mut highest = 0u32;
+    if let Ok(entries) = std::fs::read_dir(generations) {
+        for entry in entries.flatten() {
+            if let Ok(number) = entry.file_name().to_string_lossy().parse::<u32>() {
+                highest = highest.max(number);
+            }
+        }
+    }
+    Ok((highest + 1).to_string())
+}
+
+/// Keeps the current generation and the one before it: enough for a reader
+/// that already resolved the old path, without growing without bound.
+fn prune_generations(generations: &Path) {
+    let mut numbers: Vec<u32> = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(generations) {
+        for entry in entries.flatten() {
+            if let Ok(number) = entry.file_name().to_string_lossy().parse::<u32>() {
+                numbers.push(number);
+            }
+        }
+    }
+    numbers.sort_unstable();
+    for number in numbers.into_iter().rev().skip(2) {
+        let _ = std::fs::remove_dir_all(generations.join(number.to_string()));
+    }
+}
+
 /// Drops one package's slot and the `profile/bin` links that point into it.
 /// Shared by `remove` and by `upgrade`, which drops the slot the previous
-/// version owned once the new one is in place.
+/// version owned once the new one is in place. The links are dropped by
+/// switching to a generation without them, never by editing the active one.
 fn remove_projection(
     prefix: &Path,
     profile: Target,
@@ -1371,25 +1765,17 @@ fn remove_projection(
         std::fs::remove_dir_all(&slot).map_err(|e| format!("remove {}: {e}", slot.display()))?;
     }
     // A `profile/bin` entry is ours to drop when its (relative) target names
-    // this slot; anything else belongs to another package or the user.
-    let profile_bin = prefix.join("profile").join("bin");
-    let mut unlinked = Vec::new();
-    if let Ok(entries) = std::fs::read_dir(&profile_bin) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let Ok(target) = std::fs::read_link(&path) else {
-                continue;
-            };
-            let target_text = target.to_string_lossy();
-            // The link names `<dir>/<slot>/<path>`; matching both components
-            // keeps a same-named binary in another slot out of this removal.
-            if !target_text.contains(&format!("{}/{directory}/", profile.store_dirname())) {
-                continue;
-            }
-            std::fs::remove_file(&path).map_err(|e| format!("unlink {}: {e}", path.display()))?;
-            unlinked.push(entry.file_name().to_string_lossy().into_owned());
-        }
-    }
+    // this slot; anything else belongs to another package or the user. Both
+    // components are matched, so a same-named binary in another slot stays.
+    let marker = format!("/{}/{directory}/", profile.store_dirname());
+    let unlinked = update_profile_generation(prefix, |links| {
+        let before: Vec<String> = links.keys().cloned().collect();
+        links.retain(|_, target| !target.to_string_lossy().contains(&marker));
+        before
+            .into_iter()
+            .filter(|leaf| !links.contains_key(leaf))
+            .collect::<Vec<String>>()
+    })?;
     Ok((slot, unlinked))
 }
 
@@ -1407,52 +1793,71 @@ fn cmd_remove(ctx: &Ctx, args: &[String]) -> Result<String, String> {
         None => ctx.profile,
     };
 
-    // The record is read under the lock and only removed after the slot is
-    // gone, so a failed removal leaves the prefix describing what it has.
-    let (directory, store_root) = rewrite_records(&prefix, |current| {
-        let mut found = None;
-        for block in current.split("[[package]]").skip(1) {
-            let fields = record_fields(block);
-            if fields.get("name").map(String::as_str) != Some(name) {
-                continue;
-            }
-            let dir = fields
-                .get("store_dir")
-                .cloned()
-                .ok_or_else(|| format!("{name}: record names no store directory"))?;
-            let root = fields
-                .get("store_root")
-                .cloned()
-                .ok_or_else(|| format!("{name}: record names no store root"))?;
-            found = Some((dir, root));
-        }
-        let Some((dir, root)) = found else {
+    // The record is read under the lock, and what the removal will drop is
+    // decided from it; the slots and links go first, so a failed removal
+    // leaves the prefix describing what it has.
+    let (directory, store_root, pruned) = rewrite_records(&prefix, |current| {
+        let mut records = parse_records(current);
+        let Some(index) = records.iter().position(|record| {
+            record.kind == "package" && record.text("name").as_deref() == Some(name)
+        }) else {
             return Err(format!(
                 "{name} is not installed here (installed: {})",
                 installed_names(current)
             ));
         };
-        // Nothing is rewritten on this pass: the record is dropped only
-        // after the slot is gone.
-        Ok((current.to_string(), (dir, root)))
+        let removed = records.remove(index);
+        let directory = removed
+            .text("store_dir")
+            .ok_or_else(|| format!("{name}: record names no store directory"))?;
+        let store_root = removed
+            .text("store_root")
+            .ok_or_else(|| format!("{name}: record names no store root"))?;
+        // A dependency that no surviving package names goes with the package
+        // that pulled it, transitively.
+        let pruned = prune_unreferenced(&mut records);
+        // Nothing is rewritten on this pass: records are dropped only after
+        // the slots are gone.
+        Ok((current.to_string(), (directory, store_root, pruned)))
     })?;
 
     let (slot, unlinked) = remove_projection(&prefix, profile, &directory, Path::new(&store_root))?;
 
-    // Only now is the record dropped: the prefix never claims a package whose
-    // files are still there.
+    let mut pruned_report = Vec::new();
+    for record in &pruned {
+        let (Some(directory), Some(store_root)) =
+            (record.text("store_dir"), record.text("store_root"))
+        else {
+            continue;
+        };
+        let (slot, links) =
+            remove_projection(&prefix, profile, &directory, Path::new(&store_root))?;
+        pruned_report.push(serde_json::json!({
+            "name": record.text("name"),
+            "store_dir": slot.display().to_string(),
+            "bin": links,
+        }));
+    }
+
+    // Only now are the records dropped: the prefix never claims a package
+    // whose files are still there.
+    let pruned_dirs: std::collections::HashSet<String> = pruned
+        .iter()
+        .filter_map(|record| record.text("store_dir"))
+        .collect();
     rewrite_records(&prefix, |current| {
-        let mut kept = String::from(HEADER);
-        for block in current.split("[[package]]").skip(1) {
-            let body = block.trim_end_matches('\n');
-            if record_fields(body).get("name").map(String::as_str) != Some(name) {
-                kept.push_str("[[package]]");
-                kept.push('\n');
-                kept.push_str(body);
-                kept.push('\n');
+        let mut records = parse_records(current);
+        records.retain(|record| {
+            if record.kind != "package" {
+                return true;
             }
-        }
-        Ok((kept, ()))
+            record.text("name").as_deref() != Some(name)
+                && !record
+                    .text("store_dir")
+                    .is_some_and(|dir| pruned_dirs.contains(&dir))
+        });
+        recompute_refcounts(&mut records);
+        Ok((render_records(&records), ()))
     })?;
 
     Ok(serde_json::json!({
@@ -1460,26 +1865,9 @@ fn cmd_remove(ctx: &Ctx, args: &[String]) -> Result<String, String> {
         "name": name,
         "removed": slot.display().to_string(),
         "bin": unlinked,
+        "pruned": pruned_report,
     })
     .to_string())
-}
-
-/// The `key = "value"` pairs of one record block, without a TOML dependency
-/// (every value this file writes is a plain string or an integer).
-fn record_fields(block: &str) -> std::collections::HashMap<String, String> {
-    let mut out = std::collections::HashMap::new();
-    for line in block.lines() {
-        let Some((key, value)) = line.split_once('=') else {
-            continue;
-        };
-        let value = value.trim();
-        let value = match value.strip_prefix('"') {
-            Some(rest) => rest.split('"').next().unwrap_or("").to_string(),
-            None => value.to_string(),
-        };
-        out.insert(key.trim().to_string(), value);
-    }
-    out
 }
 
 fn flag<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
@@ -3540,6 +3928,9 @@ fn push_packs(ctx: &Ctx, args: &[String], id: &Digest) -> Result<String, String>
     if let Some(drv) = manifest.drv_hash {
         block_on(repo.put_derivation(&drv, id)).map_err(|e| e.to_string())?;
     }
+    // The name index is what lets an `install` resolve a package's `dep_dirs`
+    // without the build plan that produced them.
+    block_on(repo.put_name_index(&manifest.name, id)).map_err(|e| e.to_string())?;
     Ok(serde_json::json!({
         "manifest": hex(id),
         "name": manifest.name,
@@ -3550,6 +3941,7 @@ fn push_packs(ctx: &Ctx, args: &[String], id: &Digest) -> Result<String, String>
         "pack": pack_id.map(|p| hex(&p)),
         "remote": repo.label(),
         "signed": signer.is_some(),
+        "index": manifest.name,
         "note": "one immutable L0 pack of the chunks no pack covered; no store copy, no re-chunking",
     })
     .to_string())
@@ -7649,7 +8041,7 @@ cp '{plan}' "$PLAN"
         let link = ts.ctx.prefix.join("profile/bin/hello");
         assert_eq!(
             std::fs::read_link(&link).unwrap(),
-            PathBuf::from("../../pkg/dir-hello/bin/hello")
+            PathBuf::from("../../../pkg/dir-hello/bin/hello")
         );
         let record = std::fs::read_to_string(ts.ctx.prefix.join("etc/avm/installed.toml")).unwrap();
         assert!(record.contains("[[package]]"), "{record}");
@@ -7855,7 +8247,7 @@ cp '{plan}' "$PLAN"
             .is_err());
         assert_eq!(
             std::fs::read_link(ts.ctx.prefix.join("profile/bin/hello2")).unwrap(),
-            PathBuf::from("../../pkg/dir-hello-2/bin/hello2")
+            PathBuf::from("../../../pkg/dir-hello-2/bin/hello2")
         );
         let record = std::fs::read_to_string(ts.ctx.prefix.join("etc/avm/installed.toml")).unwrap();
         assert_eq!(record.matches("[[package]]").count(), 1, "{record}");
@@ -8012,7 +8404,7 @@ cp '{plan}' "$PLAN"
             .is_dir());
         assert_eq!(
             std::fs::read_link(dst.ctx.prefix.join("profile/bin/libgreet")).unwrap(),
-            PathBuf::from("../../pkg/aaaaaaaaaaaaaaaaaaaaaaaaaa-libgreet/bin/libgreet")
+            PathBuf::from("../../../pkg/aaaaaaaaaaaaaaaaaaaaaaaaaa-libgreet/bin/libgreet")
         );
 
         // The dependency was pulled, not merely referenced: its manifest is
@@ -8029,6 +8421,39 @@ cp '{plan}' "$PLAN"
         assert!(
             record.contains("store_dir = \"bbbbbbbbbbbbbbbbbbbbbbbbbb-app\""),
             "{record}"
+        );
+    }
+
+    /// The repository's name index resolves a `dep_dirs` slot with no plan:
+    /// `push` publishes `index/<name>/<manifest>`, and `install --remote`
+    /// picks the manifest whose own archive names the slot.
+    #[test]
+    #[cfg(unix)]
+    fn install_resolves_a_dependency_through_the_repositorys_name_index() {
+        let src = TempStore::new();
+        let dst = TempStore::new();
+        let dep_dir = "aaaaaaaaaaaaaaaaaaaaaaaaaa-libgreet";
+        let dep_id = linked_cell(&src.ctx, dep_dir, "libgreet", &[]);
+        let remote = src._dir.path().join("repo");
+        let spec = format!("fs:{}", remote.display());
+        cmd_push(&src.ctx, &[dep_id.clone(), "--remote".into(), spec.clone()]).unwrap();
+
+        let app = linked_cell(
+            &dst.ctx,
+            "bbbbbbbbbbbbbbbbbbbbbbbbbb-app",
+            "app",
+            &[dep_dir.to_string()],
+        );
+        let report: serde_json::Value =
+            serde_json::from_str(&cmd_install(&dst.ctx, &[app, "--remote".into(), spec]).unwrap())
+                .unwrap();
+        assert_eq!(report["dependencies"][0]["name"], "libgreet", "{report}");
+        assert!(dst.ctx.prefix.join(format!("pkg/{dep_dir}")).is_dir());
+        let record =
+            std::fs::read_to_string(dst.ctx.prefix.join("etc/avm/installed.toml")).unwrap();
+        assert_eq!(
+            record_named(&record, "libgreet").boolean("explicit"),
+            Some(false)
         );
     }
 
@@ -8115,5 +8540,165 @@ cp '{plan}' "$PLAN"
             record.map(|r| !r.contains("dir-odd")).unwrap_or(true),
             "a refused install must not be recorded"
         );
+    }
+
+    /// One package archive holding `bin/<name>` under the slot `dir`, naming
+    /// `deps` as the slots its `$ORIGIN` hops reach.
+    fn linked_cell(ctx: &Ctx, dir: &str, name: &str, deps: &[String]) -> String {
+        use std::os::unix::fs::PermissionsExt;
+        let tree = tempfile::tempdir().unwrap();
+        let bin = tree.path().join("bin").join(name);
+        std::fs::create_dir_all(bin.parent().unwrap()).unwrap();
+        std::fs::write(&bin, b"#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let meta = avm_exec::builder::PkgMeta::measure(
+            tree.path(),
+            avm_exec::builder::PkgMeta {
+                schema: 1,
+                upstream_pkg: name.into(),
+                upstream_ver: "1".into(),
+                prefix_mode: String::new(),
+                store_dirname: dir.into(),
+                dep_dirs: deps.to_vec(),
+                hooks: vec![],
+                copyright_relpath: None,
+                files: vec![],
+            },
+        )
+        .unwrap();
+        let (archive, _, _) = avm_exec::builder::canonical_package(tree.path(), &meta).unwrap();
+        store_file(ctx, &archive, name, "1")
+    }
+
+    /// One `[[package]]` record by name, out of the file's text.
+    fn record_named(current: &str, name: &str) -> Record {
+        parse_records(current)
+            .into_iter()
+            .find(|record| record.text("name").as_deref() == Some(name))
+            .unwrap_or_else(|| panic!("no record for {name} in {current}"))
+    }
+
+    /// `install` records a dependency with `explicit = false` and a refcount
+    /// counting the packages that name it; `remove` drops a dependency only
+    /// when the package it came in with was the last one holding it.
+    #[test]
+    #[cfg(unix)]
+    fn remove_prunes_a_dependency_no_other_package_references() {
+        let ts = TempStore::new();
+        let dep = "aaaaaaaaaaaaaaaaaaaaaaaaaa-libgreet";
+        linked_cell(&ts.ctx, dep, "libgreet", &[]);
+        let app = linked_cell(
+            &ts.ctx,
+            "bbbbbbbbbbbbbbbbbbbbbbbbbb-app",
+            "app",
+            &[dep.to_string()],
+        );
+        let other = linked_cell(
+            &ts.ctx,
+            "cccccccccccccccccccccccccc-other",
+            "other",
+            &[dep.to_string()],
+        );
+
+        cmd_install(&ts.ctx, std::slice::from_ref(&app)).unwrap();
+        let text = std::fs::read_to_string(ts.ctx.prefix.join("etc/avm/installed.toml")).unwrap();
+        assert_eq!(
+            record_named(&text, "libgreet").boolean("explicit"),
+            Some(false)
+        );
+        assert_eq!(record_named(&text, "libgreet").count("refcount"), Some(1));
+        assert_eq!(record_named(&text, "app").boolean("explicit"), Some(true));
+        assert_eq!(record_named(&text, "app").count("refcount"), Some(1));
+        assert_eq!(
+            record_named(&text, "app").list("deps"),
+            vec![dep.to_string()]
+        );
+
+        // A second package that names the same slot raises its refcount.
+        cmd_install(&ts.ctx, std::slice::from_ref(&other)).unwrap();
+        let text = std::fs::read_to_string(ts.ctx.prefix.join("etc/avm/installed.toml")).unwrap();
+        assert_eq!(record_named(&text, "libgreet").count("refcount"), Some(2));
+
+        // Removing one of them keeps the slot: the other still reaches it.
+        cmd_remove(&ts.ctx, &["app".to_string()]).unwrap();
+        let dep_slot = ts.ctx.prefix.join(format!("pkg/{dep}"));
+        assert!(dep_slot.is_dir());
+        assert!(ts.ctx.prefix.join("profile/bin/libgreet").exists());
+        let text = std::fs::read_to_string(ts.ctx.prefix.join("etc/avm/installed.toml")).unwrap();
+        assert_eq!(record_named(&text, "libgreet").count("refcount"), Some(1));
+
+        // Removing the last one prunes the dependency with it.
+        let removed: serde_json::Value =
+            serde_json::from_str(&cmd_remove(&ts.ctx, &["other".to_string()]).unwrap()).unwrap();
+        assert_eq!(removed["pruned"][0]["name"], "libgreet");
+        assert!(!dep_slot.exists());
+        assert!(ts
+            .ctx
+            .prefix
+            .join("profile/bin/libgreet")
+            .symlink_metadata()
+            .is_err());
+        let text = std::fs::read_to_string(ts.ctx.prefix.join("etc/avm/installed.toml")).unwrap();
+        assert!(!text.contains("[[package]]"), "{text}");
+    }
+
+    /// `profile` is a symlink to an immutable generation, switched with one
+    /// rename: an install keeps the previous generation whole.
+    #[test]
+    #[cfg(unix)]
+    fn install_switches_the_profile_generation() {
+        let ts = TempStore::new();
+        let one = package_cell(&ts.ctx, "dir-one", "one", "one", "1");
+        let two = package_cell(&ts.ctx, "dir-two", "two", "two", "1");
+        cmd_install(&ts.ctx, std::slice::from_ref(&one)).unwrap();
+        cmd_install(&ts.ctx, std::slice::from_ref(&two)).unwrap();
+
+        let profile = ts.ctx.prefix.join("profile");
+        assert!(
+            profile.symlink_metadata().unwrap().file_type().is_symlink(),
+            "profile must be a switched symlink"
+        );
+        let active = std::fs::read_link(&profile).unwrap();
+        assert!(active.starts_with("profile.generations"), "{active:?}");
+        // Both entries are visible through the one active generation.
+        assert!(ts.ctx.prefix.join("profile/bin/one").exists());
+        assert!(ts.ctx.prefix.join("profile/bin/two").exists());
+        let generations: Vec<String> = std::fs::read_dir(ts.ctx.prefix.join("profile.generations"))
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(generations.len(), 2, "{generations:?}");
+    }
+
+    /// A `profile/bin` written by an older version (a real directory, links one
+    /// level shallower) is migrated into a generation and keeps resolving.
+    #[test]
+    #[cfg(unix)]
+    fn a_plain_profile_directory_is_migrated_into_a_generation() {
+        let ts = TempStore::new();
+        let slot = ts.ctx.prefix.join("pkg/dir-old");
+        std::fs::create_dir_all(slot.join("bin")).unwrap();
+        std::fs::write(slot.join("bin/old"), b"#!/bin/sh\n").unwrap();
+        std::fs::create_dir_all(ts.ctx.prefix.join("profile/bin")).unwrap();
+        std::os::unix::fs::symlink(
+            "../../pkg/dir-old/bin/old",
+            ts.ctx.prefix.join("profile/bin/old"),
+        )
+        .unwrap();
+
+        let id = package_cell(&ts.ctx, "dir-new", "new", "new", "1");
+        cmd_install(&ts.ctx, std::slice::from_ref(&id)).unwrap();
+
+        let link = ts.ctx.prefix.join("profile/bin/old");
+        assert_eq!(
+            std::fs::read_link(&link).unwrap(),
+            PathBuf::from("../../../pkg/dir-old/bin/old")
+        );
+        assert!(
+            std::fs::read_to_string(&link).is_ok(),
+            "the old link must resolve"
+        );
+        assert!(ts.ctx.prefix.join("profile/bin/new").exists());
     }
 }
