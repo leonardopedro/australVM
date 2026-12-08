@@ -2589,7 +2589,7 @@ the cell's model; `.data`/`.bss` are refused by name. Measured on this
 `aarch64` host: `cargo test --offline -p avm-exec --lib object_avce` → **14
 passed** (a referenced `.rodata` string, a `.rodata` table of two `PREL32`
 offsets with the second's compensating `+4`, a `.data.rel.ro` section, and a
-writable `.data` refused); `cargo test --offline -p avm-exec --lib` → 70
+writable `.data` refused); `cargo test --offline -p avm-exec --lib` → 71
 passed, the five hermetic-subprocess cases failing only because this host has
 no `/bin/sh`; `examples/cps-worker-cell/RustStr.rs` (1 464 B object) →
 `functions=1 data=1 imports=1 relocations=3` → `rust-str.avm` 7 796 B →
