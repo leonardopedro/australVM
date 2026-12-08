@@ -37,10 +37,25 @@
    refused by `scripts/refinement-ledger-rows` too, not only at the call site
    that produced it.
 
-   The two traversals are deliberately separate: `count_loops`/`count_discards`
-   below know only the statement shape, while the producers know literals,
-   release suffixes and labels. A branch the producer forgets to descend into is
-   then a mismatch, which is exactly the failure this catches. *)
+   The two traversals are deliberately separate: the `count_*` walks below know
+   only the statement shape, while the producers know literals, release suffixes
+   and labels. A branch the producer forgets to descend into is then a mismatch,
+   which is exactly the failure this catches.
+
+   Each clause's denominator comes from one of those independent walks, never
+   from the row list it accounts for:
+
+   - P1: `count_loops` is `visited`, so `uncountable` is that walk's figure
+     minus the rows, not the producer's own counter minus its own rows.
+   - P2: `count_discards` is `sites`, so the release sites are what a walk
+     that knows only the statement shape sees — a call the producer's suffix
+     test matched is a site here too, and a materialised `Discard` it skipped
+     (or invented) is refused before a row is stated.
+   - P4: `count_passes` reads the *build*, so a pass with no function to
+     serialize has no row, and the two builds must have the same population.
+   - P5: the denominator is the number of `§6` range goals the Liquid leg
+     states (`~declared`), not the declarations the rows are shaped from, so a
+     declaration the leg never stated cannot be reported as a row. *)
 
 (* The producer's own denominator and rows. `rows` is what the ledger states;
    `coverage` is the arithmetic that says it is all of them. *)
@@ -103,6 +118,13 @@ let count_loops_of (funcs: CpsGen.function_def list) : int =
 let count_discards_of (funcs: CpsGen.function_def list) : int =
   List.fold_left
     (fun n (f: CpsGen.function_def) -> n + count_discards f.CpsGen.body) 0 funcs
+
+(* P4's population: how many artifacts a pass can be measured on. Read from the
+   build, not from the rows — a pass whose function list is empty has nothing to
+   serialize, so it has no row, and two builds that disagree about their
+   population are not the same build to compare. *)
+let count_passes (funcs: CpsGen.function_def list) : int =
+  if funcs = [] then 0 else 1
 
 (* What a walk is expected to have visited, for the message a mismatch produces. *)
 let incomplete what seen expected : 'a =
@@ -204,21 +226,22 @@ let loop_rows ?step_max ?module_name (funcs: CpsGen.function_def list)
       in
       ignore (walk step_max label [] acc seen_loops seen_discards f.CpsGen.body))
     funcs;
-  let expected = count_loops_of funcs in
-  if !seen_loops <> expected then incomplete "loop" !seen_loops expected;
+  let visited = count_loops_of funcs in
+  if !seen_loops <> visited then incomplete "loop" !seen_loops visited;
   let rows = List.rev !acc in
   let produced = List.length rows in
   (* A loop whose endpoints are not literals has no row *by design*; the
-     denominator says how many were seen, so the shortfall is a stated figure
-     rather than an absent one. *)
+     denominator says how many the independent walk saw, so the shortfall is a
+     stated figure rather than an absent one — and the producer's own counter
+     cannot make it agree with itself, because `visited` is not its. *)
   { rows;
     coverage =
       `Assoc
         [ ( "loops",
             `Assoc
-              [ ("visited", `Int !seen_loops);
+              [ ("visited", `Int visited);
                 ("rows", `Int produced);
-                ("uncountable", `Int (!seen_loops - produced)) ] ) ] }
+                ("uncountable", `Int (visited - produced)) ] ) ] }
 
 (* ── P2: the target edge count ────────────────────────────────────────────
 
@@ -310,17 +333,18 @@ let release_rows ?module_name (funcs: CpsGen.function_def list)
   in
   let expected = count_discards_of funcs in
   if !sites <> expected then incomplete "release" !sites expected;
+  let sites = expected in
   let produced = List.length rows in
-  if produced > !sites then
+  if produced > sites then
     raise
       (Incomplete
          (Printf.sprintf
             "the release rows name %d value(s) but the lowering emits %d release \
-             site(s): a row was invented rather than measured" produced !sites));
+             site(s): a row was invented rather than measured" produced sites));
   { rows;
     coverage =
       `Assoc
-        [ ("releases", `Assoc [ ("sites", `Int !sites); ("rows", `Int produced) ]) ] }
+        [ ("releases", `Assoc [ ("sites", `Int sites); ("rows", `Int produced) ]) ] }
 
 (* ── P4: the erasure measurement, per pass ────────────────────────────────
 
@@ -346,17 +370,34 @@ let erasure_rows ~(module_name: string) ~(pass: string)
     ~(annotated: CpsGen.function_def list) ~(stripped: CpsGen.function_def list)
   : produced =
   (* One row per pass, by construction: the measurement is the pair of
-     serializations, and a pass with no stripped build has no row at all (it
-     reports none rather than an invented figure). `coverage` states that the
-     one row is the whole of what this producer had to say. *)
-  { rows =
+     serializations. The denominator is `count_passes`'s figure — read from the
+     builds, not from the rows — so a pass with nothing to serialize states no
+     row, and the two builds are only compared when they measure the same
+     population (`bytes` of an empty build would be equal for the trivial
+     reason, which is not a measurement). *)
+  let annotated_passes = count_passes annotated in
+  let stripped_passes = count_passes stripped in
+  if annotated_passes <> stripped_passes then
+    raise
+      (Incomplete
+         (Printf.sprintf
+            "the %s pass has %d build(s) annotated but %d stripped: the two \
+             figures do not measure the same population"
+            pass annotated_passes stripped_passes));
+  let rows =
+    if annotated_passes = 0 then []
+    else
       [ `Assoc
           [ ("clause", `String "P4");
             ("value", `String (module_name ^ " annotations"));
             ("pass", `String pass);
             ("bytes", `Int (cps_bytes ~module_name annotated));
-            ("ghost_bytes", `Int (cps_bytes ~module_name stripped)) ] ];
-    coverage = `Assoc [ ("erasures", `Assoc [ ("rows", `Int 1) ]) ] }
+            ("ghost_bytes", `Int (cps_bytes ~module_name stripped)) ] ]
+  in
+  { rows;
+    coverage =
+      (if rows = [] then `Assoc []
+       else `Assoc [ ("erasures", `Assoc [ ("rows", `Int annotated_passes) ]) ]) }
 
 (* ── P5: the declared enclosure ───────────────────────────────────────────
 
@@ -378,7 +419,7 @@ let erasure_rows ~(module_name: string) ~(pass: string)
    unbounded); `mm0/rows/README.md` says so. *)
 let z_json (z: Z.t) : Yojson.Basic.t = `String (Z.to_string z)
 
-let enclosure_rows ~(origin: string)
+let enclosure_rows ~(origin: string) ~(declared: int)
     (ranges: (string * Z.t * Z.t) list) : produced =
   let rows =
     List.map
@@ -391,11 +432,24 @@ let enclosure_rows ~(origin: string)
             ("origin", `String origin) ])
       ranges
   in
-  (* One row per declaration the Liquid leg made: the rows are that list, so a
-     declaration missing here would be a declaration the leg did not make. The
-     count is recorded so the artifact check can state it. *)
+  (* The denominator is `declared` — the number of `§6` range goals the Liquid
+     leg states, counted on the goal list rather than on the declarations these
+     rows are shaped from — so a row for a declaration the leg never stated is
+     refused here, and one it stated but no row reports is refused by `merge`.
+     It is not `List.length rows`, which would agree with itself by
+     construction. *)
+  if List.length rows <> declared then
+    raise
+      (Incomplete
+         (Printf.sprintf
+            "the enclosure rows report %d value(s) but the Liquid leg states %d \
+             \xc2\xa76 range goal(s): the row set and its denominator are not \
+             the same set of declarations"
+            (List.length rows) declared));
   { rows = rows;
-    coverage = `Assoc [ ("enclosures", `Assoc [ ("rows", `Int (List.length rows)) ]) ] }
+    coverage =
+      (if rows = [] then `Assoc []
+       else `Assoc [ ("enclosures", `Assoc [ ("rows", `Int declared) ]) ]) }
 
 (* One rows document: the placement plan's rows plus these. The merge is over
    JSON rather than over the plan, so this module needs no dependency on
@@ -445,8 +499,16 @@ let merge ?releases ?erasures ?enclosures (plan_rows: Yojson.Basic.t)
   let put key value fields =
     match value with
     | Some p ->
-        groups := check_produced key p @ !groups;
-        (key, `List p.rows) :: List.remove_assoc key fields
+        let groups' = check_produced key p in
+        (* A producer that found no subject states that in its own coverage
+           (when it has any); the document must not carry an empty row list for
+           it, or `scripts/refinement-ledger-rows` reads the key as a reported
+           group whose coverage is missing. *)
+        if p.rows = [] then List.remove_assoc key fields
+        else begin
+          groups := groups' @ !groups;
+          (key, `List p.rows) :: List.remove_assoc key fields
+        end
     | None -> List.remove_assoc key fields
   in
   match plan_rows with
