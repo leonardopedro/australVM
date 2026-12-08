@@ -906,6 +906,48 @@ mod tests {
     }
 
     #[test]
+    fn x86_pcrel32_reaches_a_data_symbol() {
+        // `lea rsi, [rip + .Llit]` (7 bytes) then `ret`: the field is at offset
+        // 3, and rustc's addend is `-4` because RIP already points past the
+        // instruction — the same `S + A - P` the ARM `PREL32` path applies.
+        let avce = AvceDoc {
+            arch: "x86_64".into(),
+            data: vec![crate::cell_builder::AvceData {
+                name: ".rodata.lit".into(),
+                bytes: b"probe.txt".to_vec(),
+                relocs: vec![],
+            }],
+            functions: vec![AvceFn {
+                name: "main".into(),
+                body: vec![0x48, 0x8D, 0x35, 0, 0, 0, 0, 0xC3],
+                relocs: vec![crate::cell_builder::AvceReloc {
+                    offset: 3,
+                    addend: -4,
+                    kind: "X86PCRel4".into(),
+                    symbol: ".rodata.lit".into(),
+                }],
+            }],
+            imports: vec![],
+        };
+        let cell = make_cell(&avce);
+        let view = CellView::parse(&cell).unwrap();
+        let base = 0x4000_0000u64;
+        let image = link(&view, base, &[]).unwrap();
+        let disp = i32::from_le_bytes(image.text[3..7].try_into().unwrap());
+        let literal = image.symbols[".rodata.lit"];
+        assert_eq!(
+            (base + 3) as i64 + 4 + i64::from(disp),
+            literal as i64,
+            "the disp32 plus the next-instruction address names the literal"
+        );
+        assert_eq!(
+            i64::from(disp),
+            literal as i64 - 4 - (base + 3) as i64,
+            "stored exactly as ELF X86_64_PC32 defines it"
+        );
+    }
+
+    #[test]
     fn abs8_reloc_patches_full_address() {
         let owner_avce = AvceDoc {
             arch: "x86_64".into(),

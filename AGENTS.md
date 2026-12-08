@@ -171,6 +171,16 @@ shell, so the `nix-shell -p python3 --run …` wrapper is part of each command:
   as an explained gap, never as a false failure.
 - `scripts/check-links` — relative markdown links resolve
   (CI: `.github/workflows/linkcheck.yml`).
+- `scripts/capstd-probe` — rebuilds the `cap-std 3.4.6` staticlib probe in a
+  scratch directory and asserts `avce-from-object`'s refusal (`aliases the same
+  range function`, no `.avce` written), after requiring the `ld -r`-merged
+  object to carry functions, TLS and writable/read-only allocatable sections.
+  A trivial object must translate in the same run, so "refused" cannot mean
+  "refuses everything"; `--selftest` requires an accepting stub and a
+  wrong-message stub to fail the check. Exit 0 refused-with-control, 1 a claim
+  failed, 3 a missing tool or an offline registry without `cap-std` (`[gap]`).
+  This is the measurement behind the U26 cap-std limit, not a re-quote of the
+  gitignored `target/capstd-probe`.
 - `scripts/pkg-chain-report-check LOG_A LOG_B [--write DIR]` — the scheduled
   two-root chain job's assertions: the first log must be a build and the second
   a hydration at `work-a`/`work-b`, each stage's host and guest root must be its
