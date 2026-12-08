@@ -832,9 +832,10 @@ jobs:
   # decision, not a PR verdict: it runs only when a dispatcher sets
   # `release_gate`. `scripts/umbrella-release-gate --selftest` runs first and
   # proves each requirement (pinned census, 100% required, 10/10 mutation, no
-  # gaps) can turn red; the gate then re-runs the census and the full lane
-  # set and exits 1 on any miss. This job is unexecuted in the tree it landed
-  # in (2026-12-07): the first dispatch is its measurement.
+  # gaps, and the relocatable package's doctor/demo/fault/cleanup checks) can
+  # turn red; the gate then re-runs the census and the full lane set, installs
+  # a prefix and moves it, and exits 1 on any miss. This job is unexecuted in
+  # the tree it landed in (2026-12-07): the first dispatch is its measurement.
   release-gate:
     if: github.event_name == 'workflow_dispatch' && inputs.release_gate
     runs-on: ubuntu-latest

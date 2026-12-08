@@ -234,6 +234,15 @@ fn with_defaults(cli: umbrella::cli::Cli) -> umbrella::cli::Cli {
     if cli.crate_dir.is_none() {
         cli.crate_dir = Some(here.join("modules/rscrate"));
     }
+    // A relative `--cratedir` means "relative to this process", the way cargo
+    // reads it, but `cargo metadata` reports absolute manifest paths and the
+    // selected package is compared against this directory. An uncanonicalized
+    // path would never match and the run would report that cargo names no
+    // package there, so the directory is resolved once, before the build and
+    // the cache key that carries it.
+    if let Some(dir) = cli.crate_dir.take() {
+        cli.crate_dir = Some(std::fs::canonicalize(&dir).unwrap_or(dir));
+    }
     // U18: a project document makes its own directory the cache home, so a
     // checkout warms the same artifact across runs without a flag. `--cache-dir`
     // still wins, and a run with no project document keeps the cache off.
@@ -1576,6 +1585,33 @@ mod entry_tests {
         }
         let err = run_entry_checked(entry_ptr(panicky)).expect_err("a panic must not be a result");
         assert!(err.contains("panicked"), "unexpected error text: {err}");
+    }
+
+    /// A relative `--cratedir` is resolved before the build: `cargo metadata`
+    /// reports absolute manifest paths, so an unresolved relative path would
+    /// never match the selected package's directory.
+    #[test]
+    fn a_relative_crate_dir_is_resolved_before_cargo_sees_it() {
+        let cwd = std::env::current_dir().expect("cwd");
+        let dir = cwd.join(format!(
+            "target/umbrella-cratedir-test-{}",
+            std::process::id()
+        ));
+        let crate_dir = dir.join("provider");
+        std::fs::create_dir_all(&crate_dir).expect("scratch crate dir");
+        let relative = crate_dir
+            .strip_prefix(&cwd)
+            .expect("under cwd")
+            .to_path_buf();
+
+        let mut cli = umbrella::cli::Cli::default();
+        cli.crate_dir = Some(relative);
+        let resolved = with_defaults(cli).crate_dir.expect("resolved crate dir");
+        assert_eq!(
+            resolved,
+            std::fs::canonicalize(&crate_dir).expect("canonical")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The acceptance's other half: an `i64::MIN` domain value leaves the error

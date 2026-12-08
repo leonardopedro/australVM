@@ -2351,6 +2351,17 @@ hardening switches yet — `Hardening::none()` is the driver's only construction
 so the seam is exercised by tests, not by a shipped profile; `U26` owns the
 profile that sets them.
 
+**Landed (2026-12-08, the installed demo):** the accept clause is now measured,
+not just the layout. `avm-adapter-rt` is dependency-free (its one libc symbol is
+declared in `callbacks.rs`), so a moved prefix's `lib/libavm_adapter_rt.rlib`
+really is enough to build the generated wrappers; before that the wrapper build
+failed `E0463` looking for libc's metadata beside the rlib. `--cratedir` is
+canonicalized before the build, so the demo can name a provider beside the
+project instead of a checkout path. `scripts/umbrella-release-gate --package`
+installs, moves and runs the Demo module from outside the checkout with the
+measured result (see U30's 2026-12-08 entry). **Limit:** the prefix still carries
+no `avm-manifest` signature or `.avm` cell.
+
 **Accept:** Installed demo runs outside the source checkout; wrong versions or
 tampered transitive dependencies fail handshake before execution.
 
@@ -2612,7 +2623,9 @@ supervised-generation soak with RSS/fd/tmp bounds; a measured baseline is
 committed; the release gate requires the pinned census, 100% required cases and
 10/10 mutation controls, and is wired as a dispatch-only CI job. All four
 crossing latencies and fs/net end-to-end throughput are measured, so item 1 is
-closed; the budget is wired into that dispatch job). **Depends:** U18/U22/U23/U25/U29.
+closed; the budget is wired into that dispatch job. 2026-12-08: the gate now
+measures the relocatable package too — a moved prefix's `doctor`, a Demo run
+from outside the checkout, two clean fault refusals and no scratch leak). **Depends:** U18/U22/U23/U25/U29.
 **Cases:** PKG05, FS08, RUN02/RUN07/RUN08.
 **Files:** **new** bounded benchmark/soak script, release evidence summary.
 
@@ -2714,11 +2727,38 @@ transcripts, and `--selftest` feeds synthetic events to the same verifier,
 requiring the measured shape to pass and each of eight perturbations (required
 gap, nine mutation controls, duplicated mutation id, required failure, summary
 gap, census refusal, non-zero run, census without a total) to fail: measured
-9/9 checks. `make
+9/9 checks for that half. `make
 release-gate` runs it; `make release-gate-selftest` runs only the proof. CI has
 a `release-gate` job behind the `release_gate` dispatch input; it is
-**unexecuted** in this tree (the first dispatch is its measurement), and it
-does not yet check clean fault handling or the relocatable package.
+**unexecuted** in this tree (the first dispatch is its measurement).
+
+**Landed 2026-12-08 (item 3, the relocatable package).** The gate's last open
+half was the package it releases, and measuring it found a real defect: a moved
+prefix's `doctor` found `lib/libavm_adapter_rt.rlib`, but the generated-wrapper
+build could not use it. The rlib's only crate dependency was `libc` (for
+`pthread_self`), so `rustc` looked for libc's metadata beside the rlib and
+reported the *adapter runtime* as unfound (`E0463`) — a prefix that ships only
+the documented rlib could never build an adapter. `avm-adapter-rt` now declares
+that one C symbol itself and has no crate dependencies, which is what its
+Cargo.toml already promised the generated adapters; the three locks lose the
+edge. `scripts/umbrella-release-gate --package` installs a real prefix with
+`scripts/install-umbrella`, moves it, and runs, with `AUSTRAL_BIN`,
+`UMBRELLA_ADAPTER_RT_RLIB`, `LD_LIBRARY_PATH` and `LD_PRELOAD` removed:
+`doctor` (exit 0, `ok: true`, every piece under the new path), the Demo module
+from a project copied outside the checkout with its own `rscrate` provider
+(`done` with result `-1781872834555808882`), a usage error (exit 2, empty stdout),
+and a missing entry (exit 1 with a typed `error` event), then requires no
+`umbrella-*` scratch entry in the private `TMPDIR`. Measuring it also exposed
+that a relative `--cratedir` never matched cargo's absolute metadata path; the
+driver now resolves it once, before the build and the cache key. Measured:
+`--package` `[pass]`; `--selftest` **16/16** (the package verifier's seven new
+perturbations included); `cargo test --locked --offline --lib` **226 passed**;
+`--bin umbrella` **3 passed** (the relative-`--cratedir` test included);
+`--test install_prefix` 3 and `--test cli` 13 passed; `scripts/check-lockfiles`
+4/4 `[pass]`. **Limit:** `--package` needs a built driver, front-end, bridge and
+adapter rlib, so the saved-transcript replay mode reports it as not covered; the
+fault half is two refusal paths, not the injected-crash fixtures the robustness
+lane already runs.
 
 ### U31 — Optional asynchronous host integration
 **Status:** `descoped` (owner decision 2026-12-04 — no general umbrella compiler needed). **Depends:** U16/U20/U23.

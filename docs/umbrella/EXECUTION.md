@@ -4451,9 +4451,51 @@ a summary that agrees with the case events, and a zero exit. `--selftest`
 proves the verifier can fail: the measured shape passes and eight perturbations
 (a required gap, nine mutation controls, a duplicated mutation id, a required
 failure, a summary gap, a census refusal, a non-zero run, a census missing its
-total) each turn it red — 9/9 checks.
+total) each turn it red — 9/9 checks for the transcript half (16/16 with the
+package perturbations below).
 Measured `--selftest` green; the full `--all --strict` run is hours and is not
 executed here. `.github/workflows/build-and-test.yml` gains a `release-gate`
 job behind the `release_gate` dispatch input; it is unexecuted, so the first
-dispatch is its measurement. The gate does not yet check clean fault handling
-or the relocatable package.
+dispatch is its measurement.
+
+**The relocatable package (2026-12-08).** The gate's last open half was the
+package it releases, and measuring it found a real defect. A moved prefix's
+`doctor` found `lib/libavm_adapter_rt.rlib`, but the generated-wrapper build
+could not use it: the rlib's only crate dependency was `libc` (for
+`pthread_self`), so `rustc` looked for libc's metadata beside the rlib and
+reported the adapter runtime itself as unfound (`E0463`). A prefix that ships
+the documented rlib could therefore never build an adapter. `avm-adapter-rt`
+now declares that one C symbol itself (`unsafe extern "C" { fn pthread_self()
+-> *mut c_void; }`) and has no crate dependencies, which is the contract its
+Cargo.toml already stated; `safestos/adapter-rt/Cargo.lock`, `umbrella`'s lock,
+`fuzz`'s lock and the bridge's lock lose the edge.
+
+`scripts/umbrella-release-gate --package` measures the package the gate
+releases. It installs a real prefix with `scripts/install-umbrella`, moves it,
+and then, with `AUSTRAL_BIN`, `UMBRELLA_ADAPTER_RT_RLIB`, `LD_LIBRARY_PATH` and
+`LD_PRELOAD` removed, requires:
+
+- `doctor` exits 0 with `ok: true` and names no staged path;
+- the Demo module runs from a project copied outside the checkout, with its own
+  `rscrate` provider beside it (`--cratedir rscrate`), and reports `done` with
+  result `-1781872834555808882`;
+- a usage error exits 2 with empty stdout, and a missing entry exits 1 with a
+  typed `error` event;
+- the run leaves no `umbrella-*` scratch entry in its private `TMPDIR`.
+
+Measuring it exposed a second defect: a relative `--cratedir` never matched
+`cargo metadata`'s absolute manifest path, so the run reported that cargo named
+no package there. `with_defaults` now resolves the directory once, before the
+build and the cache key that carries it. The default mode of the gate runs the
+package check after the transcript checks; `--census-file`/`--run-file` replay
+mode reports it as not covered, because it measures the filesystem. The
+selftest grew seven perturbations for the package verifier (doctor failure,
+wrong result, a leaked staged path, a usage error that exits 0, a missing entry
+without an error event, a leftover scratch entry, plus the measured shape) and
+now reports 16/16. Measured: `--package` `[pass]`; `cargo test --locked
+--offline --lib` 226 passed; `--bin umbrella` 3 passed; `--test install_prefix`
+3 and `--test cli` 13 passed; `scripts/check-lockfiles` 4/4 `[pass]`.
+**Limit:** the package check needs built artifacts, so a replay-only run reports
+it as uncovered; the fault half is two refusal paths, not the injected-crash
+fixtures the robustness lane already runs, and the prefix still carries no
+`avm-manifest` signature or `.avm` cell (U25/U26).

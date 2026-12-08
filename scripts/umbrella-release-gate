@@ -8,17 +8,24 @@ The gate is the conjunction the plan's item 3 names, measured from one
   2. every required case in the census ran and passed — 100%, per lane;
   3. the mutation lane ran exactly its ten controls, all passing;
   4. the run reports no failure and no gap (zero unexplained skips), and its
-     own exit status agrees.
+     own exit status agrees;
+  5. the relocatable package works: a prefix built by `scripts/install-umbrella`
+     is moved, its `doctor` finds every piece under the new location, and the
+     moved driver runs the Demo module from outside the checkout (a provider
+     copied beside it) with the measured result. The installed driver also
+     refuses a usage error and a missing entry cleanly, and leaves no
+     `umbrella-*` scratch entry in its private `TMPDIR`.
 
 A required case's explained gap is a failure here even when `--strict` would
 only make it red for required lanes: this is a release decision, not a PR
 lane.
 
-Default mode runs the census and then `test-umbrella --all --strict --json`.
-`--census-file`/`--run-file` verify saved outputs instead (a CI artifact can be
-re-read without re-running), and `--selftest` feeds synthetic transcripts to
-the same verifier and requires each perturbation to fail, so the gate cannot
-be green because it stopped looking.
+Default mode runs the census, `test-umbrella --all --strict --json`, and the
+package check. `--census-file`/`--run-file` verify saved outputs instead (a CI
+artifact can be re-read without re-running) and report the package check as
+not covered, because it measures the filesystem; `--selftest` feeds synthetic
+transcripts to the same verifier and requires each perturbation to fail, so
+the gate cannot be green because it stopped looking.
 
 Usage:
   scripts/umbrella-release-gate
@@ -30,16 +37,22 @@ Exit: 0 all requirements hold, 1 a requirement failed, 2 usage/read error.
 """
 
 import argparse
+import glob
 import json
 import os
 import re
+import shutil
+import subprocess
 import sys
+import tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TEST_UMBRELLA = os.path.join(ROOT, "scripts", "test-umbrella")
 MUTATION_LANE = "mutation"
 MUTATION_IDS = {"MUT%02d" % i for i in range(1, 11)}
 MUTATION_EXPECTED = 10
+# The Demo module's measured result (see `docs/umbrella/TROUBLESHOOTING.md`).
+DEMO_RESULT = -1781872834555808882
 
 CENSUS_LANE = re.compile(r"^census: (\S+)\s+(\d+) required case\(s\)")
 CENSUS_TOTAL = re.compile(r"^census: (\d+) required case\(s\) across (\d+) lane\(s\)")
@@ -162,7 +175,261 @@ def verify(census_text, census_rc, events, run_rc):
     return failures
 
 
-def report(failures, census_text, events):
+def _last_json(text):
+    for line in reversed(text.splitlines()):
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            return json.loads(line)
+        except ValueError:
+            continue
+    return None
+
+
+def verify_package(t):
+    """Return the failures for one measured package transcript.
+
+    The transcript is a dict so `--selftest` can perturb each measured fact:
+    install/doctor/demo/usage/entry exit statuses, the two stdout streams, a
+    list of leftover `umbrella-*` scratch entries, and the staged prefix path.
+    """
+    failures = []
+    if t["install_rc"] != 0:
+        failures.append("the installer exited %s" % t["install_rc"])
+    if t["doctor_rc"] != 0:
+        failures.append("the moved prefix's doctor exited %s" % t["doctor_rc"])
+    doctor = _last_json(t["doctor_stdout"])
+    if not doctor or doctor.get("event") != "doctor" or doctor.get("ok") is not True:
+        failures.append("the moved prefix's doctor did not report `ok: true`")
+    for stream in ("doctor_stdout", "demo_stdout", "demo_stderr"):
+        if t["staged_path"] and t["staged_path"] in t[stream]:
+            failures.append(
+                "the moved prefix still names its old location in %s" % stream
+            )
+    if t["demo_rc"] != 0:
+        failures.append("the moved prefix's Demo run exited %s" % t["demo_rc"])
+    done = _last_json(t["demo_stdout"])
+    if not done or done.get("event") != "done" or done.get("result") != DEMO_RESULT:
+        failures.append(
+            "the moved prefix's Demo run did not report `done` with result %d"
+            % DEMO_RESULT
+        )
+    if t["usage_rc"] != 2:
+        failures.append("a usage error exited %s, not 2" % t["usage_rc"])
+    if t["usage_stdout"].strip():
+        failures.append("a usage error wrote to stdout instead of stderr")
+    if t["entry_rc"] != 1:
+        failures.append("a missing entry exited %s, not 1" % t["entry_rc"])
+    if '"event":"error"' not in t["entry_stdout"]:
+        failures.append("a missing entry did not report a typed error event")
+    if t["leftovers"]:
+        failures.append(
+            "the installed run left scratch entries behind: %s"
+            % ", ".join(t["leftovers"])
+        )
+    return failures
+
+
+def _first_file(candidates):
+    for candidate in candidates:
+        if candidate and os.path.isfile(candidate):
+            return candidate
+    return None
+
+
+def _adapter_rlib():
+    named = os.environ.get("UMBRELLA_ADAPTER_RT_RLIB")
+    if named:
+        return named if os.path.isfile(named) else None
+    found = []
+    for profile in ("release", "debug"):
+        found.extend(
+            glob.glob(
+                os.path.join(
+                    ROOT,
+                    "safestos",
+                    "adapter-rt",
+                    "target",
+                    profile,
+                    "deps",
+                    "libavm_adapter_rt-*.rlib",
+                )
+            )
+        )
+    if not found:
+        return None
+    return max(found, key=os.path.getmtime)
+
+
+def package_check():
+    """Install a prefix, move it, and run the Demo module from outside the tree.
+
+    Returns `(failures, summary)`. The installer and its inputs are explicit, so
+    the check measures the same package layout a release ships rather than the
+    checkout's development paths.
+    """
+    umbrella = _first_file(
+        [
+            os.environ.get("UMBRELLA_BIN"),
+            os.path.join(ROOT, "umbrella", "target", "release", "umbrella"),
+            os.path.join(ROOT, "umbrella", "target", "debug", "umbrella"),
+        ]
+    )
+    austral = _first_file([os.environ.get("AUSTRAL_BIN"), os.path.join(ROOT, "austral")])
+    bridge = _first_file(
+        [
+            os.path.join(ROOT, "libaustral_cranelift_bridge.so"),
+            os.path.join(
+                ROOT,
+                "safestos",
+                "cranelift",
+                "target",
+                "release",
+                "libaustral_cranelift_bridge.so",
+            ),
+        ]
+    )
+    rlib = _adapter_rlib()
+    missing = [
+        name
+        for name, path in (
+            ("the umbrella driver", umbrella),
+            ("the austral front-end", austral),
+            ("the bridge shared library", bridge),
+            ("the avm-adapter-rt rlib", rlib),
+        )
+        if not path
+    ]
+    if missing:
+        return (
+            [
+                "the package check needs %s; build it first (make bridge / cargo build --manifest-path umbrella/Cargo.toml)"
+                % ", ".join(missing)
+            ],
+            "package: not measured",
+        )
+
+    root = tempfile.mkdtemp(prefix="umbrella-release-package-")
+    staged = os.path.join(root, "stage")
+    moved = os.path.join(root, "relocated", "prefix")
+    project = os.path.join(root, "project")
+    tmp = os.path.join(root, "tmp")
+    try:
+        os.makedirs(os.path.dirname(moved))
+        os.makedirs(project)
+        os.makedirs(tmp)
+        install = subprocess.run(
+            [
+                "bash",
+                os.path.join(ROOT, "scripts", "install-umbrella"),
+                "--prefix",
+                staged,
+                "--umbrella",
+                umbrella,
+                "--austral",
+                austral,
+                "--bridge",
+                bridge,
+                "--adapter-rt",
+                rlib,
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        if install.returncode != 0:
+            return (
+                ["the installer exited %s: %s" % (install.returncode, install.stderr.strip())],
+                "package: install failed",
+            )
+        os.rename(staged, moved)
+        shutil.copy2(os.path.join(ROOT, "umbrella", "modules", "Demo.aum"), project)
+        shutil.copy2(os.path.join(ROOT, "umbrella", "module.toml"), project)
+        shutil.copytree(
+            os.path.join(ROOT, "umbrella", "modules", "rscrate"),
+            os.path.join(project, "rscrate"),
+            ignore=shutil.ignore_patterns("target"),
+        )
+
+        env = dict(os.environ)
+        for name in (
+            "AUSTRAL_BIN",
+            "UMBRELLA_ADAPTER_RT_RLIB",
+            "LD_LIBRARY_PATH",
+            "LD_PRELOAD",
+        ):
+            env.pop(name, None)
+        env["TMPDIR"] = tmp
+        driver = os.path.join(moved, "bin", "umbrella")
+
+        def run(args, cwd):
+            return subprocess.run(
+                [driver] + args,
+                cwd=cwd,
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=1800,
+            )
+
+        doctor = run(["--json", "doctor"], moved)
+        demo = run(
+            [
+                "--json",
+                "--manifest",
+                "module.toml",
+                "--cratedir",
+                "rscrate",
+                "Demo.aum",
+            ],
+            project,
+        )
+        usage = run(["--json", "--no-such-flag"], project)
+        entry = run(
+            [
+                "--json",
+                "--manifest",
+                "module.toml",
+                "--cratedir",
+                "rscrate",
+                "--entry",
+                "no_such_entry",
+                "Demo.aum",
+            ],
+            project,
+        )
+        leftovers = sorted(
+            name for name in os.listdir(tmp) if name.startswith("umbrella-")
+        )
+        transcript = {
+            "install_rc": install.returncode,
+            "doctor_rc": doctor.returncode,
+            "doctor_stdout": doctor.stdout,
+            "demo_rc": demo.returncode,
+            "demo_stdout": demo.stdout,
+            "demo_stderr": demo.stderr,
+            "usage_rc": usage.returncode,
+            "usage_stdout": usage.stdout,
+            "entry_rc": entry.returncode,
+            "entry_stdout": entry.stdout,
+            "leftovers": leftovers,
+            "staged_path": staged,
+        }
+        failures = verify_package(transcript)
+        summary = (
+            "package: the moved prefix ran the Demo module from outside the checkout (result %d)"
+            % DEMO_RESULT
+            if not failures
+            else "package: the moved prefix did not satisfy the package contract"
+        )
+        return failures, summary
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+
+
+def report(failures, census_text, events, package_line=None, package_ok=True):
     lanes, total = parse_census(census_text)
     cases = [e for e in events if e.get("event") == "case"]
     required = [e for e in cases if e.get("required")]
@@ -186,6 +453,8 @@ def report(failures, census_text, events):
     line(not summary.get("fail") and not summary.get("gap"),
          "skips: %s failure(s), %s gap(s)"
          % (summary.get("fail", "?"), summary.get("gap", "?")))
+    if package_line:
+        line(package_ok, package_line)
     for failure in failures:
         print("[fail] %s" % failure)
     return 0 if not failures else 1
@@ -237,7 +506,14 @@ def execute(census_file=None, run_file=None, evidence=None):
         print("umbrella-release-gate: %s" % exc)
         return 2
     failures = verify(census_text, census_rc, events, run_rc)
-    return report(failures, census_text, events)
+    if census_file or run_file:
+        package_line = "package: not covered by saved transcripts"
+        package_ok = True
+    else:
+        package_failures, package_line = package_check()
+        package_ok = not package_failures
+        failures.extend(package_failures)
+    return report(failures, census_text, events, package_line, package_ok)
 
 
 def _case(case_id, lane, status, required=True):
@@ -312,6 +588,57 @@ def selftest():
         ("a census without its total line is red", bool(mutated(census_text=bad_census)))
     )
 
+    def good_package():
+        return {
+            "install_rc": 0,
+            "doctor_rc": 0,
+            "doctor_stdout": json.dumps({"event": "doctor", "ok": True}),
+            "demo_rc": 0,
+            "demo_stdout": '{"event":"artifact"}\n'
+            + json.dumps({"event": "done", "result": DEMO_RESULT}),
+            "demo_stderr": "",
+            "usage_rc": 2,
+            "usage_stdout": "",
+            "entry_rc": 1,
+            "entry_stdout": '{"event":"error","message":"no such entry"}',
+            "leftovers": [],
+            "staged_path": "/scratch/stage",
+        }
+
+    def package_mutated(**changes):
+        transcript = good_package()
+        transcript.update(changes)
+        return verify_package(transcript)
+
+    checks.append(("the measured package passes", verify_package(good_package()) == []))
+    checks.append(
+        ("a moved prefix whose doctor fails is red", bool(package_mutated(doctor_rc=1)))
+    )
+    checks.append(
+        (
+            "a Demo run with another result is red",
+            bool(package_mutated(demo_stdout=json.dumps({"event": "done", "result": 0}))),
+        )
+    )
+    checks.append(
+        (
+            "a moved prefix that still names its old location is red",
+            bool(package_mutated(demo_stderr="built in /scratch/stage")),
+        )
+    )
+    checks.append(
+        ("a usage error that exits 0 is red", bool(package_mutated(usage_rc=0)))
+    )
+    checks.append(
+        ("a missing entry without an error event is red", bool(package_mutated(entry_stdout="")))
+    )
+    checks.append(
+        (
+            "a run that leaves scratch entries is red",
+            bool(package_mutated(leftovers=["umbrella-provider-pin-1"])),
+        )
+    )
+
     ok = True
     for text, held in checks:
         print("[%s] selftest: %s" % ("pass" if held else "fail", text))
@@ -324,6 +651,11 @@ def selftest():
 def main(argv):
     parser = argparse.ArgumentParser(prog="umbrella-release-gate")
     parser.add_argument("--selftest", action="store_true")
+    parser.add_argument(
+        "--package",
+        action="store_true",
+        help="run only the relocatable-package check (default mode also runs it)",
+    )
     parser.add_argument("--plan", action="store_true")
     parser.add_argument("--census-file")
     parser.add_argument("--run-file")
@@ -332,10 +664,20 @@ def main(argv):
 
     if args.selftest:
         return selftest()
+    if args.package:
+        failures, line = package_check()
+        print("[%s] %s" % ("pass" if not failures else "fail", line))
+        for failure in failures:
+            print("[fail] %s" % failure)
+        return 0 if not failures else 1
     if args.plan:
         print("1. %s --census" % TEST_UMBRELLA)
         print("2. %s --all --strict --json" % TEST_UMBRELLA)
-        print("require: pinned census, 100% of required cases, 10/10 mutation, 0 gap")
+        print("3. install a prefix, move it, run the Demo module from outside the checkout")
+        print(
+            "require: pinned census, 100% of required cases, 10/10 mutation, 0 gap, "
+            "a relocatable package that runs"
+        )
         return 0
     return execute(args.census_file, args.run_file, args.evidence)
 

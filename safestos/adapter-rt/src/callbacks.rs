@@ -51,9 +51,24 @@ use std::sync::{Arc, Mutex, OnceLock};
 /// borrow wrapper ran). `pthread_self` is a plain libc call with no such
 /// bookkeeping. On a non-unix host the key is `0`, so the affinity check is
 /// inert there; the generated wrappers and fixtures are unix builds.
+///
+/// The symbol is declared here rather than through the `libc` crate: an
+/// installed prefix ships this rlib alone, and a crate dependency would make
+/// `rustc` look for that dependency's metadata beside it (the wrapper build
+/// then fails with `E0463` even though the rlib is present). Declaring the one
+/// C symbol keeps [`crate`](self) dependency-free, which is what its Cargo.toml
+/// promises the generated adapters.
+#[cfg(unix)]
+unsafe extern "C" {
+    // `pthread_t` is pointer-sized on the unix targets this crate is built for
+    // (a pointer on Darwin, `unsigned long` on Linux); a pointer return has the
+    // same ABI on both and is cast to the key's word type.
+    fn pthread_self() -> *mut c_void;
+}
+
 #[cfg(unix)]
 fn thread_key() -> usize {
-    unsafe { libc::pthread_self() as usize }
+    unsafe { pthread_self() as usize }
 }
 
 #[cfg(not(unix))]
