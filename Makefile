@@ -142,8 +142,14 @@ bridge: lib/BuiltInModules.ml | check-dune
 # died with `Bus error (core dumped)`; truncating a mapped copy reproduces the
 # signal (exit 135) in isolation. A rename swaps the inode instead, so an
 # already-running process keeps reading the old, intact file.
+# No `| check-bridge-fresh` here: staging never links the bridge, and the third
+# check in that gate fires exactly when the root copy is a different build from
+# the release artifact — the situation this target exists to fix. A dependency on
+# it made the gate refuse its own remedy, and `bridge` calls this target after a
+# rebuild, so every incremental `make bridge` in a tree that already had a root
+# `.so` failed at the last step.
 .PHONY: stage-bridge
-stage-bridge: | check-bridge-fresh
+stage-bridge:
 	@mkdir -p $(BRIDGE_DIR)
 	@cp -f $(BRIDGE_SRC) ./libaustral_cranelift_bridge.so.tmp
 	@mv -f ./libaustral_cranelift_bridge.so.tmp ./libaustral_cranelift_bridge.so

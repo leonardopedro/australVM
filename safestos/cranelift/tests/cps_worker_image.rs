@@ -306,8 +306,12 @@ fn an_unissued_handle_is_refused() {
 
 /// A padded entry is mapped with `PROT_BTI`; the kernel reports the flag in
 /// `/proc/self/smaps`, and the worker prints it as `bti=on`. A host that does
-/// not grant BTI is an explained gap, not a pass: the mapping itself must be
-/// refused by the kernel for the case to skip.
+/// not grant BTI must *degrade*: the worker probes `/proc/cpuinfo`, maps the
+/// text without the flag, and reports `bti=off (requested but unavailable:
+/// <reason>)`. That is an explained gap, not a pass. A kernel that refuses the
+/// mapping after a positive probe reports `kernel refused the BTI mapping` and
+/// degrades the same way; only a run that neither maps BTI nor explains why is
+/// a failure.
 #[cfg(target_arch = "aarch64")]
 #[test]
 fn a_padded_entry_is_mapped_with_bti_when_the_host_grants_it() {
@@ -322,19 +326,24 @@ fn a_padded_entry_is_mapped_with_bti_when_the_host_grants_it() {
         .expect("run cps_worker");
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
-    if !out.status.success() && stderr.contains("kernel refused the BTI mapping") {
-        eprintln!("SKIP (explained gap, not a pass): this host does not grant PROT_BTI: {stderr}");
-        return;
-    }
     assert!(
         out.status.success(),
-        "a padded entry was refused ({}): {stderr}",
+        "a padded entry was refused instead of degrading ({}): {stderr}",
         out.status
     );
+    if stdout.contains("bti=on") {
+        assert!(
+            stdout.contains("x0=42"),
+            "the padded entry did not run under PROT_BTI: {stdout:?}"
+        );
+        return;
+    }
+    // The host cannot enforce BTI: the run must still happen and must say why.
     assert!(
-        stdout.contains("x0=42") && stdout.contains("bti=on"),
-        "the padded entry did not run under PROT_BTI: {stdout:?}"
+        stdout.contains("x0=42") && stdout.contains("bti=off (requested but unavailable: "),
+        "a padded entry neither mapped BTI nor reported a degradation reason: {stdout:?}"
     );
+    eprintln!("SKIP (explained gap, not a pass): this host cannot enforce PROT_BTI: {stdout}");
 }
 
 /// The loader's mark is not trusted blindly: with BTI requested, an unpadded

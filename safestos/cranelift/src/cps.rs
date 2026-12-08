@@ -844,7 +844,12 @@ fn typed_mem_op(name: &str) -> Option<TypedMemOp> {
             "32" => 4,
             _ => return None,
         };
-        return Some(TypedMemOp { width, signed: false, sandbox, store });
+        return Some(TypedMemOp {
+            width,
+            signed: false,
+            sandbox,
+            store,
+        });
     }
     let (signed, digits) = match rest.strip_prefix('i') {
         Some(d) => (true, d),
@@ -856,7 +861,12 @@ fn typed_mem_op(name: &str) -> Option<TypedMemOp> {
         "32" => 4,
         _ => return None,
     };
-    Some(TypedMemOp { width, signed, sandbox, store })
+    Some(TypedMemOp {
+        width,
+        signed,
+        sandbox,
+        store,
+    })
 }
 
 fn mem_type(width: u8) -> Type {
@@ -872,13 +882,8 @@ fn mem_type(width: u8) -> Type {
 /// (the same `select_spectre_guard` the eight-byte intrinsics use), load and
 /// extend, or narrow and store. The value is always an i64 word, which is how
 /// every scalar lives in this model; only memory traffic is narrower.
-fn emit_typed_mem(
-    mgr: &mut BlockManager,
-    name: &str,
-    args: &[Value],
-) -> Result<Value, String> {
-    let op = typed_mem_op(name)
-        .ok_or_else(|| format!("not a width-typed memory op: {name}"))?;
+fn emit_typed_mem(mgr: &mut BlockManager, name: &str, args: &[Value]) -> Result<Value, String> {
+    let op = typed_mem_op(name).ok_or_else(|| format!("not a width-typed memory op: {name}"))?;
     let addr = if op.sandbox {
         if sandbox_region().is_none() {
             return Err(format!(

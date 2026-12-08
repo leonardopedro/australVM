@@ -1055,8 +1055,10 @@ the cell owns; with `--lfi-sandbox` the read names `__sandbox_load`, the
 clamped access lands in the arena and the host exits 0 instead of faulting.
 - (e) the same workload under `[limits] isolate = "process"` returns through
 the exec'd `cps_worker`, and the fuel module under the same limit is no longer
-a host abort: the worker dies and the host answers `LFI-7003: the isolated
-worker exited with status -1 before returning a result`, exiting 1.
+a host abort: the worker aborts and the host answers `LFI-7003: the isolated
+worker was killed by signal 6 before returning a result`, exiting 1. It said
+`exited with status -1` until the signalled case was separated from an exit
+code: a signal has none, and `-1` read as one.
 
 Still open, and stated by the script on every run: L7's *sealed*-arena half
 (`memfd` seals, `PR_SET_SPECULATION_CTRL`, W^X transition, watchdog) lives in
