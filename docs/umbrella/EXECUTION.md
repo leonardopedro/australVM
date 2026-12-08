@@ -4226,9 +4226,10 @@ as `free(): invalid size` at teardown. The guest now saves `x30` on the stack. T
 foreign function, a capability verb included, so claiming `proven` there would
 be false.
 
-**Still open:** linking a cell's `cap-std` imports to host capability handles,
-and trampolines for architectures other than `aarch64`/`x86_64`, remain
-unmeasured.
+**Still open:** a `cap-std`-crate object (data-section `ADRP/ADD`/GOT
+relocations), and trampolines for architectures other than
+`aarch64`/`x86_64`, remain unmeasured. A Rust object's capability import now
+resolves to the host handle — see the 2026-12-08 section below.
 
 ### U26 — a pre-built object as a cell (2026-12-08)
 
@@ -4270,10 +4271,57 @@ unpadded and runs with `bti=off`; under `AVM_LFI_BTI=1` the script adds
 is refused and the padded run is the worker suite's explained gap, never a
 pass — the same posture the suite already documents.
 
-**Still open:** the example entry has no imports, so a `cap-std`-using object
-(and resolving its undefined names to host capability handles across the
-boundary) is the rest of this card; the translator copies bytes and resolves
-no symbol itself.
+**Still open at that point:** the example entry had no imports, so a
+`cap-std`-using object (and resolving its undefined names to host capability
+handles across the boundary) was the rest of this card; the translator copies
+bytes and resolves no symbol itself. The next section closes it for a Rust
+object's capability import.
+
+### U26 — a capability import resolved for a Rust object (2026-12-08)
+
+The pre-built-object path had no import; this closes it with
+`examples/cps-worker-cell/RustCapRead.rs`, a rustc object whose body is one
+`bl au_cap_read`. `avce-from-object` turns the undefined symbol into the cell's
+single import (and the `CALL26` into one relocation), and `avm-pkg load` gained
+the resolver side:
+
+- `--cap-read ADDR` records `au_cap_read` at `ADDR` in the runtime symbol table
+  and forwards the same value as the executor's `--cap-read ADDR`, so one option
+  binds the import to the host capability-read thunk. `--cap-root DIR` mounts
+  the directory into the hermetic root and forwards it as the executor's root
+  (the entry receives its index); `--cap-name TEXT` forwards a host-allocated
+  name. These are parsed only at the loader's top level: an
+  `--exec-arg --cap-read …` sequence remains the executor's own tokens, so the
+  older `run.sh` spelling still works.
+- `cps_worker --cap-name TEXT` allocates the text through `au_alloc`, records it
+  in the host ranges the name check admits, and passes `(pointer, length)` after
+  the root indices and before `--arg` values. The object receives the name
+  instead of embedding it in `.rodata`, which the flat cell format does not
+  carry; the read itself is `capstd_mod::InstanceCaps::read`, so the root's
+  rights, owning module and revocation still apply.
+
+Measured on this `aarch64` host: `RustCapRead.o` is 1 232 B and translates to
+`imports=1 relocations=1`; `rust-cap-read.avm` is 7 546 B; `load --cap-read
+0x10400000 --cap-root <dir> --cap-name probe.txt --exec cps_worker` reports
+`x0=11` for the 11-byte file; the same cell with `--cap-name missing.txt`
+reports `x0=-1`; and `deny-call-cap-read.cedar` is refused with `EPERM`
+`Call:au_cap_read` before any executor. `run-rust.sh` also compiles
+`BadReloc.rs` (a GOT-mediated `extern static`) and requires the translator to
+refuse it with `ELF relocation type 311 is not one the cell linker applies`,
+naming the unsupported relocation instead of writing it.
+
+**BTI is probed, then claimed honestly.** `cps_worker` checks `/proc/cpuinfo`
+for the `bti` feature before mapping a requested `PROT_BTI`. A host without it
+maps the text unprotected and reports `bti=off (requested but unavailable:
+<reason>)`; a kernel that refuses the flag after a positive probe degrades the
+same way with the kernel's error. `cargo test --offline --test cps_worker_image`
+→ **9 passed**; on this host the padded-entry case takes the degradation path
+and reports `this CPU does not advertise bti in /proc/cpuinfo`, while a host
+that grants BTI still requires `bti=on`.
+
+**Still open:** data-section relocations (`ADRP/ADD`, GOT) and therefore a
+`cap-std`-crate object compiled from source, and trampolines outside
+`aarch64`/`x86_64`.
 
 ### U27 — platform metadata validated per fact; two-host parity not measured (2026-12-06)
 

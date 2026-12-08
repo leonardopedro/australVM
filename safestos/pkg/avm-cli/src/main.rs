@@ -713,6 +713,28 @@ fn flag<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
         .map(|s| s.as_str())
 }
 
+/// Every value of `name` that is a loader flag, not the value of an earlier
+/// value-consuming flag. `--exec-arg --cap-read --exec-arg ADDR` forwards two
+/// executor tokens; only a bare `--cap-read ADDR` asks the loader to resolve
+/// the import itself.
+fn top_level<'a>(args: &'a [String], name: &str) -> Vec<&'a str> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        if VALUE_FLAGS.contains(&args[i].as_str()) {
+            if args[i] == name {
+                if let Some(value) = args.get(i + 1) {
+                    out.push(value.as_str());
+                }
+            }
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
 /// Every value given for a repeatable flag, in argv order.
 fn repeated<'a>(args: &'a [String], name: &str) -> Vec<&'a str> {
     let mut out = Vec::new();
@@ -753,6 +775,9 @@ const VALUE_FLAGS: &[&str] = &[
     "--exec",
     "--exec-arg",
     "--exec-bind",
+    "--cap-root",
+    "--cap-read",
+    "--cap-name",
     "--remote",
     "--token",
     "--jobs",
@@ -1344,7 +1369,18 @@ fn cps_to_avce(input: &Path, helper: &Path, runner: Option<&Runner>) -> Result<V
 
 /// `load <cell.avm> --policy <cedar.txt> [--base HEX] [--key HEX32]
 /// [--provider CELL]… [--plan PLAN --for NAME --cells DIR] [--resolve SYM=HEX]…
-/// [--exec PROG]` — the load-time half of the capability row.
+/// [--exec PROG] [--cap-root DIR]… [--cap-read HEX] [--cap-name TEXT]…` — the
+/// load-time half of the capability row.
+///
+/// `--cap-read` is the import resolver for a cell object's capability verb: it
+/// records `au_cap_read` at `HEX` in the runtime symbol table and forwards
+/// `--cap-read HEX` to the executor, so one option binds the cell's undefined
+/// `au_cap_read` to the host thunk that redeems a capability handle.
+/// `--cap-root` binds the directory into the hermetic root and forwards it as
+/// the executor's root (the entry receives its index); `--cap-name` forwards a
+/// host-allocated name argument. The three are meaningful only with `--exec`.
+/// Giving `--cap-read` together with `--resolve au_cap_read=…` is refused: two
+/// different addresses for one import is an ambiguity, not a preference.
 ///
 /// Unlike `build`, there is no ungated mode: loading a cell *is* the moment
 /// its calls become reachable, so a missing policy is a usage error rather
@@ -1433,6 +1469,17 @@ fn cmd_load(ctx: &Ctx, args: &[String]) -> Result<String, String> {
     // The runtime symbol table (`--resolve uk_version=0x7f…`), repeated. It
     // is what a JIT loader hands the linker: addresses, not names.
     let mut externs: std::collections::BTreeMap<String, u64> = std::collections::BTreeMap::new();
+    let cap_read_raw = top_level(args, "--cap-read").into_iter().next();
+    let cap_read_addr = match cap_read_raw {
+        Some(raw) => Some(
+            u64::from_str_radix(raw.trim_start_matches("0x"), 16)
+                .map_err(|e| format!("bad --cap-read address {raw:?}: {e}"))?,
+        ),
+        None => None,
+    };
+    if let Some(addr) = cap_read_addr {
+        externs.insert("au_cap_read".to_string(), addr);
+    }
     let mut i = 0;
     while i < args.len() {
         if args[i] == "--resolve" {
@@ -1446,6 +1493,13 @@ fn cmd_load(ctx: &Ctx, args: &[String]) -> Result<String, String> {
                 .map_err(|e| format!("bad --resolve address in {spec:?}: {e}"))?;
             if sym.is_empty() {
                 return Err(format!("--resolve {spec:?} names no symbol"));
+            }
+            if sym == "au_cap_read" && cap_read_addr.is_some() {
+                return Err(
+                    "--cap-read and --resolve au_cap_read=… both name the capability \
+                            read import; give one address"
+                        .to_string(),
+                );
             }
             externs.insert(sym.to_string(), addr);
             i += 2;
@@ -1631,6 +1685,17 @@ fn cmd_load(ctx: &Ctx, args: &[String]) -> Result<String, String> {
         avm_exec::load_with(&bytes, &refs, &policy, base, &externs).map_err(|e| e.to_string())?;
     let drv = hex(&loaded.drv_hash);
     let exec = flag(args, "--exec");
+    if exec.is_none()
+        && (cap_read_addr.is_some()
+            || !top_level(args, "--cap-root").is_empty()
+            || !top_level(args, "--cap-name").is_empty())
+    {
+        return Err(
+            "--cap-root/--cap-read/--cap-name need --exec: they describe host calls \
+                    the executor installs"
+                .to_string(),
+        );
+    }
     let mut report = serde_json::json!({
         "cell": input,
         "drv_hash": drv,
@@ -1674,14 +1739,32 @@ fn cmd_load(ctx: &Ctx, args: &[String]) -> Result<String, String> {
         // gated build's tools are. `--exec-arg` is forwarded verbatim after
         // `--image`; `--exec-bind` makes a named host directory visible in
         // the hermetic root without staging a copy of it.
-        let exec_args: Vec<std::ffi::OsString> = repeated(args, "--exec-arg")
+        let mut exec_args: Vec<std::ffi::OsString> = repeated(args, "--exec-arg")
             .into_iter()
             .map(Into::into)
             .collect();
-        let exec_binds: Vec<std::path::PathBuf> = repeated(args, "--exec-bind")
+        let mut exec_binds: Vec<std::path::PathBuf> = repeated(args, "--exec-bind")
             .into_iter()
             .map(std::path::PathBuf::from)
             .collect();
+        // A capability root is both a bind (the executor must see the path
+        // inside its hermetic root) and an executor argument (the host opens
+        // it once and the entry receives the index). `--cap-read` forwards the
+        // same address the import was resolved to above; `--cap-name` passes a
+        // host-allocated (pointer, length) pair.
+        for root in top_level(args, "--cap-root") {
+            exec_args.push("--cap-root".into());
+            exec_args.push(root.into());
+            exec_binds.push(std::path::PathBuf::from(root));
+        }
+        if let Some(addr) = cap_read_addr {
+            exec_args.push("--cap-read".into());
+            exec_args.push(format!("{addr:#x}").into());
+        }
+        for name in top_level(args, "--cap-name") {
+            exec_args.push("--cap-name".into());
+            exec_args.push(name.into());
+        }
         let out = avm_exec::run_image(
             &absolute(Path::new(prog)),
             &policy,

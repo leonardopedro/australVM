@@ -18,13 +18,23 @@
 # Branch protection follows the same opt-in as the CPS path. By default the
 # object is *not* padded: an unpadded entry loads and runs with `bti=off`.
 # With `AVM_LFI_BTI=1` the object is built with `-Z branch-protection=bti`
-# (which needs `RUSTC_BOOTSTRAP=1`) and the run must report `bti=on`; a host
-# whose kernel does not grant `PROT_BTI` refuses the mapping, and that refusal
-# is the explained gap, never a pass. This host's `/proc/cpuinfo` has no `bti`
-# feature, so the default is unpadded here.
+# (which needs `RUSTC_BOOTSTRAP=1`) and the run must report `bti=on`. A host
+# that cannot enforce `PROT_BTI` degrades to `bti=off (requested but
+# unavailable: <reason>)`; that is the explained gap, never a pass. This host's
+# `/proc/cpuinfo` has no `bti` feature, so the default is unpadded here.
 #
-# The negative control is the translator's own boundary: an ELF that is not a
-# relocatable object (here, the worker executable) is refused by name.
+# The second half resolves an object's capability import. `RustCapRead.rs`
+# calls `au_cap_read`; the translator records the undefined symbol as the
+# cell's import, and `avm-pkg load --cap-read ADDR` resolves it to the worker's
+# capability-read thunk while `--cap-root DIR` grants the root and `--cap-name
+# TEXT` passes a host-allocated name. The run must return 11 (the file's
+# length); a name the root does not hold returns -1; and a Cedar policy that
+# withholds `Call:au_cap_read` is refused by name before any executor exists.
+#
+# Two negative controls bound the translator: an ELF that is not a relocatable
+# object (the worker executable) is refused by name, and an object whose
+# relocations a flat cell cannot express (`BadReloc.rs` reads a GOT-mediated
+# extern static) is refused with the ELF relocation type.
 #
 #   examples/cps-worker-cell/run-rust.sh
 #
@@ -69,6 +79,7 @@ AVM_EXEC=${AVM_EXEC:-$AVM_CPS_WORKER}
 WORK=${AVM_CELL_WORK:-$ROOT/target/cps-worker-cell-rust}
 SEED=000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f
 ALLOW=$ROOT/safestos/pkg/policies/allow.cedar
+DENY_CALL=$DIR/deny-call-cap-read.cedar
 
 rm -rf "$WORK"
 mkdir -p "$WORK"
@@ -121,8 +132,10 @@ printf '  [ok] main returned %s through cps_worker\n' "$value"
 if [ "${AVM_LFI_BTI:-}" = 1 ]; then
   case $report in
     *"bti=on"*) echo "  [ok] the padded entry ran under PROT_BTI" ;;
+    *"bti=off (requested but unavailable: "*)
+      echo "  [ok] the padded entry ran, BTI degraded with a reported reason (explained gap, not a pass)" ;;
     *)
-      echo "  [fail] AVM_LFI_BTI=1 but the run did not report bti=on" >&2
+      echo "  [fail] AVM_LFI_BTI=1 but the run neither reported bti=on nor a degradation reason" >&2
       printf '%s\n' "$report" >&2
       exit 1
       ;;
@@ -137,6 +150,85 @@ else
       ;;
   esac
 fi
+
+echo "== capability import (a Rust object resolved to the host handle)"
+"$AVM_RUSTC" "${rustc_args[@]}" -o "$WORK/RustCapRead.o" "$DIR/RustCapRead.rs"
+echo "  [ok] RustCapRead.o ($(stat -c%s "$WORK/RustCapRead.o") B)"
+report=$("$AVM_AVCE_FROM_OBJECT" "$WORK/RustCapRead.o" -o "$WORK/RustCapRead.avce")
+printf '  %s\n' "$report"
+case $report in
+  *"imports=1 relocations=1"*) ;;
+  *)
+    echo "  [fail] the capability call did not translate to one import" >&2
+    exit 1
+    ;;
+esac
+capdrv=$(sha256sum "$WORK/RustCapRead.avce" | cut -d' ' -f1)
+build=$("$AVM_PKG" --store "$WORK/store" build "$WORK/RustCapRead.avce" \
+  --sign "$SEED" --drv "$capdrv" --name rust-cap-read --version 1.0.0 \
+  -o "$WORK/rust-cap-read.avm")
+bytes=$(printf '%s' "$build" | sed -n 's/.*"cell_bytes":\([0-9]*\).*/\1/p')
+[ -n "$bytes" ] || { echo "run-rust.sh: build output unparsed: $build" >&2; exit 1; }
+echo "  [ok] rust-cap-read.avm ($bytes B), drv=$capdrv"
+
+# The import's address is the one flag: `--cap-read` puts `au_cap_read` in the
+# runtime symbol table and forwards the same address to the executor, which
+# installs the trampoline there. `--cap-root` is the capability handle the
+# entry receives (as index 0), bound into the executor's root as well.
+CAP_READ=0x10400000
+mkdir -p "$WORK/caproot"
+printf 'hello world' > "$WORK/caproot/probe.txt"
+caproot=$(realpath "$WORK/caproot")
+report=$("$AVM_PKG" --store "$WORK/store" load "$WORK/rust-cap-read.avm" \
+  --policy "$ALLOW" --base 0x10000000 \
+  --cap-read "$CAP_READ" --cap-root "$caproot" --cap-name probe.txt \
+  --exec "$AVM_EXEC")
+value=$(printf '%s' "$report" | grep -o 'x0=-\{0,1\}[0-9]*' | head -1 | cut -d= -f2)
+if [ "$value" != 11 ]; then
+  echo "  [fail] the object read $value bytes, probe.txt holds 11" >&2
+  printf '%s\n' "$report" >&2
+  exit 1
+fi
+echo "  [ok] probe.txt read through the host: x0=11"
+
+report=$("$AVM_PKG" --store "$WORK/store" load "$WORK/rust-cap-read.avm" \
+  --policy "$ALLOW" --base 0x10000000 \
+  --cap-read "$CAP_READ" --cap-root "$caproot" --cap-name missing.txt \
+  --exec "$AVM_EXEC")
+value=$(printf '%s' "$report" | grep -o 'x0=-\{0,1\}[0-9]*' | head -1 | cut -d= -f2)
+if [ "$value" != -1 ]; then
+  echo "  [fail] a name the root does not hold returned $value, the host must refuse it" >&2
+  printf '%s\n' "$report" >&2
+  exit 1
+fi
+echo "  [ok] a missing name was refused (x0=-1)"
+
+echo "== negative control (the import is gated by name)"
+set +e
+denied=$("$AVM_PKG" --store "$WORK/store" load "$WORK/rust-cap-read.avm" \
+  --policy "$DENY_CALL" --base 0x10000000 \
+  --cap-read "$CAP_READ" --cap-root "$caproot" --cap-name probe.txt \
+  --exec "$AVM_EXEC" 2>&1)
+status=$?
+set -e
+if [ "$status" -eq 0 ]; then
+  echo "  [fail] deny-call-cap-read.cedar permitted the load: $denied" >&2
+  exit 1
+fi
+case $denied in
+  *"EPERM"*"Call:au_cap_read"*) ;;
+  *)
+    echo "  [fail] the refusal does not name Call:au_cap_read: $denied" >&2
+    exit 1
+    ;;
+esac
+case $denied in
+  *"entry="*)
+    echo "  [fail] an executor ran despite the denied import: $denied" >&2
+    exit 1
+    ;;
+esac
+echo "  [ok] Call:au_cap_read denied by name (exit $status), before any executor"
 
 echo "== negative control (a linked ELF is refused by name)"
 set +e
@@ -156,5 +248,25 @@ case $refused in
 esac
 echo "  [ok] a linked ELF was refused (exit $status)"
 
+echo "== negative control (an unsupported relocation is refused)"
+"$AVM_RUSTC" "${rustc_args[@]}" -o "$WORK/BadReloc.o" "$DIR/BadReloc.rs"
+set +e
+refused=$("$AVM_AVCE_FROM_OBJECT" "$WORK/BadReloc.o" -o "$WORK/never-bad.avce" 2>&1)
+status=$?
+set -e
+if [ "$status" -eq 0 ] || [ -e "$WORK/never-bad.avce" ]; then
+  echo "  [fail] the translator accepted an unsupported relocation: $refused" >&2
+  exit 1
+fi
+case $refused in
+  *"ELF relocation type"*"not one the cell linker applies"*) ;;
+  *)
+    echo "  [fail] the refusal does not name the relocation type: $refused" >&2
+    exit 1
+    ;;
+esac
+echo "  [ok] an unsupported relocation was refused (exit $status)"
+
 echo
 echo "object: $WORK/RustConst.o   cell: $WORK/rust-const.avm   store: $WORK/store"
+echo "object: $WORK/RustCapRead.o  cell: $WORK/rust-cap-read.avm"
