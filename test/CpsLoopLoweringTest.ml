@@ -556,13 +556,14 @@ let test_the_refinement_rows_report_a_release _ =
   | exception Error.Austral_error e ->
       assert_failure ("the release fixture failed the frontend:\n" ^ error_text e)
 
-(* P4's row is the erasure measurement per pass: the bytes the build emits and
-   the bytes the same build emits with the TRL-U annotations stripped. The
-   fixture is `LiquidErasureTest`'s shape — the same program twice, differing
-   only in annotations — because that is the only way the claim is honest: if an
-   annotation reached codegen, one of the two serializations would be longer.
-   The figures are taken on `CpsGen.serialize_functions`, the artifact the JIT
-   decodes, so the row is about what would run rather than about source text. *)
+(* P4's row is the erasure measurement per pass and per function: the bytes the
+   build emits for a function and the bytes the same build emits for it with the
+   TRL-U annotations stripped. The fixture is `LiquidErasureTest`'s shape — the
+   same program twice, differing only in annotations — because that is the only
+   way the claim is honest: if an annotation reached codegen, one of the two
+   serializations would be longer. The figures are taken on
+   `CpsGen.serialize_functions`, the artifact the JIT decodes, so the row is
+   about what would run rather than about source text. *)
 let erasure_pragmas =
   [ "pragma Liquid_Requires(Contract => \"n : Nat\");";
     "pragma Liquid_Ensures(Contract => \"result : Span[Nat8, 1]\");" ]
@@ -596,9 +597,18 @@ let test_the_refinement_rows_report_an_erasure _ =
   assert_bool json (contains json "\"clause\":\"P4\"");
   assert_bool json (contains json "\"pass\":\"cps\"");
   (* The claim `p4_an_erased_row_emits_same_bytes` states: the two builds emit
-     one figure. A mismatch means an annotation became a target value. *)
-  let bytes = String.length (CpsGen.serialize_functions ~module_name:"Erasure" annotated) in
-  let ghost = String.length (CpsGen.serialize_functions ~module_name:"Erasure" stripped) in
+     one figure for the function. A mismatch means an annotation became a
+     target value. The rows are per function, so the header both builds share
+     (magic, module name, function count) is not part of either figure. *)
+  let header = String.length (CpsGen.serialize_functions ~module_name:"Erasure" []) in
+  let bytes =
+    String.length (CpsGen.serialize_functions ~module_name:"Erasure" annotated)
+    - header
+  in
+  let ghost =
+    String.length (CpsGen.serialize_functions ~module_name:"Erasure" stripped)
+    - header
+  in
   assert_bool
     (Printf.sprintf
        "erasure broken at the cps pass: %d annotated bytes vs %d stripped"
@@ -607,7 +617,7 @@ let test_the_refinement_rows_report_an_erasure _ =
   assert_bool json
     (contains json
        (Printf.sprintf
-          "{\"clause\":\"P4\",\"value\":\"Erasure annotations\",\
+          "{\"clause\":\"P4\",\"value\":\"Erasure.nudge\",\
            \"pass\":\"cps\",\"bytes\":%d,\"ghost_bytes\":%d}"
           bytes ghost))
 
@@ -689,10 +699,10 @@ let test_the_refinement_rows_report_an_enclosure _ =
             \"origin\":\"proved\"")
 
 (* The producer-side completeness of P4 and P5, tested where the denominator
-   can disagree with the rows: one from the *builds* (a pass with nothing to
-   serialize has no row), one from the leg's *goal list* (a declaration the leg
-   never stated cannot be a row). Both are refused by the producer, before
-   `merge` could state them. *)
+   can disagree with the rows: one from the *builds* (each pass's functions are
+   the population, so a dropped function is a short row denominator), one from
+   the leg's *goal list* (a declaration the leg never stated cannot be a row).
+   Both are refused by the producer, before `merge` could state them. *)
 let test_the_erasure_denominator_is_the_build _ =
   let none =
     RefinementRows.erasure_rows ~module_name:"Empty" ~pass:"cps"
@@ -706,9 +716,18 @@ let test_the_erasure_denominator_is_the_build _ =
        assert_failure
          ("an empty erasure pass stated a denominator: "
           ^ Yojson.Basic.to_string other));
-  (* The two builds have to measure the same population. *)
   let (_, mono) = source_module ~name:"Erasure" erasure_functions in
   let funcs, _ = Compiler_cps.compile_module_cps mono in
+  (* A function the stripped build dropped is a short population, not a smaller
+     `ghost_bytes`: the rows only add up if every function annotated has one. *)
+  let second = { (List.hd funcs) with CpsGen.name = "nudge_stripped_away" } in
+  (match
+     RefinementRows.erasure_rows ~module_name:"Erasure" ~pass:"cps"
+       ~annotated:(funcs @ [ second ]) ~stripped:funcs
+   with
+   | _ -> assert_failure "an erasure row set stated a dropped function"
+   | exception RefinementRows.Incomplete _ -> ());
+  (* And the two builds have to measure the same population at all. *)
   match
     RefinementRows.erasure_rows ~module_name:"Erasure" ~pass:"cps"
       ~annotated:funcs ~stripped:[]
@@ -756,7 +775,7 @@ let suite =
       >:: test_the_refinement_rows_report_an_erasure;
       "the refinement rows report the declared enclosure"
       >:: test_the_refinement_rows_report_an_enclosure;
-      "the erasure denominator is the build, not the rows"
+      "the erasure denominator is each pass's functions, not the rows"
       >:: test_the_erasure_denominator_is_the_build;
       "the enclosure denominator is the leg's goal list"
       >:: test_the_enclosure_denominator_is_the_goal_list;
