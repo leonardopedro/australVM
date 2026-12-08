@@ -3064,7 +3064,7 @@ landed in `§9.3`–`§9.14` above.)*
 
 ---
 
-## §10 Cross-plan compatibility (`plan_lfi.md` & `PLAN_umbrella_production.md`)
+## §10 Cross-plan compatibility (`plan_lfi.md`, `PLAN_umbrella_production.md` & `../suzuri/PLAN_termux_avm_pkg.md`)
 
 1. **WASM-analogous Rust+`cap-std` LFI cell linking through AustralVM (2026-12-04 convergence):**
    Because no general umbrella compiler is needed and `cap-std` suffices in Rust
@@ -3072,8 +3072,8 @@ landed in `§9.3`–`§9.14` above.)*
    [`plan_lfi.md`](plan_lfi.md) §2c), `.avm` cells + `avm-exec` serve as the
    shared linking plane between Austral CPS modules (`cps2cell`) and
    LFI-sandboxed Rust+`cap-std` modules:
-   - Both sides distribute signed `.avm` cells (`avm-manifest` Ed25519 + Cedar
-     capability table + declared imports/exports).
+   - Both sides distribute signed `.avm` cells (`avm-manifest` `FORMAT_V4`
+     ML-DSA-65 + Cedar capability table + declared imports/exports).
    - `avm-exec` verifies signer allowlists (`--allow-signer`), enforces BTI and
      LFI admission (`load_with_bti` `LFI-4002` + `lfi-verify` when wired) and
      Cedar `Execute`/`Call:<symbol>` (`EPERM`), links cells across the hot store
@@ -3090,18 +3090,19 @@ landed in `§9.3`–`§9.14` above.)*
    `bti: true` in JSON and pass `AVM_CELL_BTI=1` into the child environment so
    the executor maps text pages with `PROT_BTI` (`examples/nix-pkg/exec-image-aarch64.rs`
    and `bti-exec-selfcheck.sh`; see [`plan_lfi.md`](plan_lfi.md) L4).
-3. **Shared Ed25519 signing identity (`avm-manifest`):**
-   `safestos/pkg/avm-manifest` (v1/v2/v3) + `--allow-signer` allowlist checks
-   provide the single Ed25519 signature layer in `australVM`.
+3. **Shared ML-DSA-65 signing identity (`avm-manifest`):**
+   `safestos/pkg/avm-manifest` (`FORMAT_V4` ML-DSA-65 FIPS 204; `FORMAT_V5`
+   adds §11's `prefix_profile` + `prefix_mode`; legacy v1–v3 Ed25519 encodings
+   parse but are refused at verification) + `--allow-signer` allowlist checks
+   provide the single cryptographic signature layer in `australVM`.
    [`PLAN_umbrella_production.md`](PLAN_umbrella_production.md) `U25` aligns
-   signed bundle manifests and `D24` claim identity with `avm-manifest` +
-   `.avm` cells rather than creating a second signing system; since 2026-12-05
-   `umbrella --emit-bundle-manifest` produces that canonical claim payload and
-   deliberately carries no signature, so `avm-manifest` remains the only
-   format that signs it, and
-   [`plan_lfi.md`](plan_lfi.md) (§2c, Open Decision 6) reuses `avm-manifest`
-   keys if optional third-party trust-tier attestation is added beyond
-   host-enforced `[limits] ipc`.
+   signed bundle manifests and `D24` claim identity with `avm-manifest` v4/v5 +
+   `.avm` cells v2 rather than creating a second signing system; since
+   2026-12-05 `umbrella --emit-bundle-manifest` produces that canonical claim
+   payload and deliberately carries no signature, so `avm-manifest` remains the
+   only format that signs it, and [`plan_lfi.md`](plan_lfi.md) (§2c, Open
+   Decision 6) reuses `avm-manifest` keys if optional third-party trust-tier
+   attestation is added beyond host-enforced `[limits] ipc`.
 4. **Layered isolation roles (distinct processes; `U26` simplified):**
    - `avm-exec` `Runner` (`runner.rs`): zero-`unsafe` `unshare(1)` + probed
      `pivot_root` + Cedar `EPERM` + `memfd` (`--image /dev/fd/<n>`) for hermetic
@@ -3125,6 +3126,18 @@ landed in `§9.3`–`§9.14` above.)*
    `umbrella/src/{frontend,cache}.rs` invokes `--pkg-totality` or
    `--lfi-sandbox`, it must pass those flags explicitly and bump `cache::SCHEMA`
    so totality-/LFI-hardened CPS artifacts cannot collide with ordinary cached CPS.
+6. **Suzuri Android packaging & isolated Termux conversion ([`../suzuri/PLAN_termux_avm_pkg.md`](../suzuri/PLAN_termux_avm_pkg.md)):**
+   Suzuri (`app.suzuri`, official F-Droid-eligible, zero bundled bootstrap blob)
+   consumes §11's Android profile with per-package isolated store paths
+   (`files/s/<26-char-b32>-<name>/` + atomic `files/profile/` via `deploy.rs`,
+   relative `$ORIGIN/../../<dep-dir>/lib` `DT_RUNPATH`), static-HTTPS `PackRepo`
+   range reads over Cloudflare R2, `FORMAT_V5` `prefix_profile`/`prefix_mode`,
+   and `D24` channel claims, extending §9.14's `tcc → musl → busybox` chain
+   with `stage0-posix` (357-byte `hex0`) → `gcc → clang/lld → AOSP Bionic` stubs.
+   Admission stays strictly separated by runtime boundary: native Bionic
+   userland packages pass `avm-exec` `elf_audit`, whereas untrusted `.avm` cells
+   continue through `load_with_bti` (`LFI-4002`), `lfi-verify` (`LFI-4003`),
+   and `cps_worker` (`plan_lfi.md`).
 
 ## §11 Install prefix: one fixed, configurable location (and the Android profile)
 
@@ -3187,9 +3200,14 @@ run report, and is the only path a package may resolve at install time.
 | `<prefix>/home/` | `$HOME` for the sandbox when the host has none |
 
 `lib` and not `lib64`: Android has no `lib64` under `$PREFIX`, and one `lib`
-keeps a single layout for every target. Symlinked projections are the default
-(`--layout=linked`) so the store stays immutable; `--layout=merged` copies, for
-filesystems where symlinks are undesirable.
+keeps a single layout for every target. For POSIX flat deployments, symlinked
+projections are the default (`--layout=linked`) so the store stays immutable,
+while `--layout=merged` copies where symlinks are undesirable. For Android and
+Nix-style multi-version isolation (`../suzuri/PLAN_termux_avm_pkg.md` §3.2/§3.4),
+`--layout=isolated` streams verified chunks directly into
+`<files>/s/<26-char-b32>-<name>/` (`0700`/`0600`) and switches `<files>/profile/`
+atomically via `deploy.rs` without 2× flash duplication (`--layout=cached`
+optionally retains `GAVMPK02` packs).
 
 ### §11.3 The prefix is deployment, not identity
 
@@ -3197,20 +3215,27 @@ A package's id must not depend on where it is installed, or the same recipe
 built for `/usr/local` and for `$PREFIX` would be two artifacts and a cache
 would never hit across them.
 
-1. **Hashed bytes carry `@PREFIX@`, not the path.** Text a recipe emits
-   (shebangs, `.pc` files, generated specs, `musl-gcc`'s prefix baked into
-   specs — §9.12) uses the placeholder; substitution happens at projection,
-   exactly as termux-packages rewrites its own prefixes. This is the analogue
-   of the store-path rewriting Nix does, done once instead of per output.
-2. **ELF is relocatable by construction.** `DT_RUNPATH=$ORIGIN/../lib` at link
-   time; `install` refuses an absolute `RPATH`/`RUNPATH`.
+1. **Hashed bytes carry placeholders (`@PREFIX@`, `@STORE_ROOT@`, `@SELF@`), not the resolved path.**
+   Text a recipe emits (shebangs, `.pc` files, generated specs, `musl-gcc`'s
+   prefix baked into specs — §9.12) uses placeholders; substitution happens at
+   projection, matching termux-packages rewriting without baking device paths
+   into chunks. This is the analogue of the store-path rewriting Nix does, done
+   once instead of per output.
+2. **ELF is relocatable by construction.** Flat layouts emit
+   `DT_RUNPATH=$ORIGIN/../lib`; isolated multi-package layouts emit purely
+   relative `$ORIGIN` hops (`$ORIGIN/../lib:$ORIGIN/../../<dep-dir>/lib:...`,
+   supported natively by Android Bionic `linker64` since API 24). `install`
+   refuses any absolute `RPATH`/`RUNPATH`.
 3. **The target profile is part of the derivation, the prefix is not.** An
    `android-aarch64` binary has a different `PT_INTERP` and is a different
-   artifact; the same artifact installed at two prefixes is the same id.
-4. **`Manifest` format 4 adds `prefix_profile`.** The field names the profile
-   (`posix-generic`, `linux-aarch64`, `android-aarch64`, …), never a path;
-   v1–v3 keep reading as they do today and v4 is only written when a profile
-   is set.
+   artifact; the same artifact installed at two prefixes is the same id unless
+   `.rodata` itself embeds compile-time paths (`PrefixMode::Pinned`).
+4. **`Manifest` format 5 (`FORMAT_V5`, ML-DSA-65) adds `prefix_profile` and `prefix_mode`.**
+   `FORMAT_V4` is already occupied by the 2026-12-06 ML-DSA-65 migration
+   (`avm-manifest/src/lib.rs`), so `FORMAT_V5` adds `prefix_profile`
+   (`posix-generic`, `linux-aarch64`, `android-aarch64`, …) and `prefix_mode`
+   (`Relocatable` vs `Pinned(path)`) under the same ML-DSA-65 encoding;
+   `FORMAT_V4` stays verifiable, and v1–v3 remain readable legacy encodings.
 
 ### §11.4 Target profiles
 
@@ -3218,35 +3243,44 @@ would never hit across them.
 |---|---|---|---|
 | `posix-generic` | `/usr/local` | host default | what `make`-style recipes assume today |
 | `linux-x86_64`, `linux-aarch64` | `/usr/local` | `/lib64/ld-linux-x86-64.so.2`, `/lib/ld-linux-aarch64.so.1` | glibc; libraries under the prefix `lib` |
-| `android-aarch64`, `android-x86_64` | `/data/data/<package>/files/usr` | `/system/bin/linker64` | `<package>` is `TERMUX_PACKAGE_NAME`; 32-bit variants use `linker` |
+| `android-aarch64`, `android-x86_64` | `/data/data/<package>/files/s` + `profile/` (`app.suzuri`) | `/system/bin/linker64` (`ElfRole::Executable`) | configurable per app ID (`app.suzuri` for Suzuri; `com.termux` historical baseline); 32-bit variants use `linker` |
 | `termux-host` | `$PREFIX` as the app exports it | as the device reports | no `/bin`, `/usr`, `/tmp`, `/etc`; no setuid |
 
 Each Android rule is a refusal, not a warning:
 
-- **Interpreter and entry point.** `PT_INTERP` must be `/system/bin/linker` or
-  `/system/bin/linker64` and `e_entry` non-zero — the check `../termux-app`'s
-  installer already makes on the binary it ships.
+- **Executables vs. shared libraries (`ElfRole::Executable` vs `ElfRole::SharedLibrary`).**
+  Executables require `PT_INTERP` = `/system/bin/linker` or
+  `/system/bin/linker64` and `e_entry != 0` — matching `../termux-app`'s loader
+  check; shared libraries (`lib/*.so*`) are audited as `ET_DYN` without requiring
+  `PT_INTERP` or `e_entry != 0`.
 - **The executable lives inside the app directory.** Projections are mode
   `0700`; a cell staged outside the app's private directory is refused,
   because shared storage is `noexec`.
 - **No setuid, no `/bin/sh`, no `/tmp`, no `/etc`.** Anything a recipe needs
-  from those resolves to `$PREFIX/…` or fails at install time; `$HOME` may be
-  unset and is then `$PREFIX/home`.
+  from those resolves to `@SELF@`/`@STORE_ROOT@`/`$PREFIX` or fails at install
+  time; `.rodata` scans refuse `/data/data/com.termux` on non-Termux profiles
+  and tag compile-time literals honestly as `PrefixMode::Pinned`.
 - **Page size.** Newer Android arm64 builds require 16 KiB-aligned segments
-  (`p_align = 0x4000`); the profile audits `p_align` and refuses 4 KiB-aligned
-  text.
+  (`p_align = 0x4000`); the profile audits the **minimum** `p_align` across
+  *every* `PT_LOAD` segment (`elf_audit.rs:236` must use `min`, not `max`) and
+  refuses 4 KiB-aligned segments.
 
 ### §11.5 Where it lands
 
 - `avm-cli/src/main.rs` — the global-option loop (`run`, `Ctx { store_dir }`,
   line 243) grows `prefix` and `profile`; `USAGE` documents `--prefix`,
   `--profile` and `install`; `install` resolves the prefix, opens the store,
-  projects `bin/`, `lib/`, `share/` and writes `<prefix>/etc/avm/installed.toml`
-  (each projection with its manifest id).
-- `avm-manifest` — format 4's `prefix_profile`, an optional field that leaves
-  v1–v3 byte-compatible.
-- `avm-exec/src/loader.rs` — resolve a cell's recorded relative paths against
-  the prefix it is loaded into.
+  unpacks `canonical_archive` trees into flat or `--layout=isolated`
+  (`s/<26-b32>-<name>/` + `profile/` via `deploy.rs`), runs `elf_audit` +
+  `--allow-signer`, expands placeholders, and updates `<prefix>/etc/avm/installed.toml`
+  under `flock`.
+- `avm-manifest` — `FORMAT_V5`'s `prefix_profile` + `prefix_mode` under ML-DSA-65,
+  leaving `FORMAT_V4` verifiable and v1–v3 parse-compatible.
+- `avm-exec/src/{builder,elf_audit,loader}.rs` — PAX + streaming in
+  `canonical_archive`, `ElfRole` split + `min(p_align)` + `.rodata` prefix scan,
+  and relative `$ORIGIN` resolution against the resolved store root.
+- `avm-cas/src/pack_repo.rs` — unauthenticated static HTTPS `Range` reads for
+  public Cloudflare R2 buckets alongside `s3://` SigV4 writes.
 - `plan.json` — an optional top-level `"prefix"`; `--for`/`--drv` unchanged.
 - `scripts/pkg-bootstrap-chain` — `--work` stays the scratch root, but the
   sysroot and the four stages are projected under `<work>/prefix`, so the chain
@@ -3274,12 +3308,16 @@ Each Android rule is a refusal, not a warning:
 - **Task 10.1 (prefix resolution and layout).** `--prefix`/`AVM_PREFIX`/
   `plan.json` precedence, `<prefix>/store` default, `init` and `install`
   creating §11.2, `--store` and `AVM_PKG_STORE` unchanged. Gates 11.1–11.4.
-- **Task 10.2 (identity under relocation).** `@PREFIX@` substitution at
-  projection, `$ORIGIN/../lib`, `Manifest` format 4's `prefix_profile`.
+- **Task 10.2 (identity under relocation).** `@PREFIX@`/`@STORE_ROOT@`/`@SELF@`
+  substitution at projection, `$ORIGIN/../lib` + cross-package `$ORIGIN/../../<dep>/lib`,
+  `Manifest` `FORMAT_V5` (`prefix_profile` + `prefix_mode`), `canonical_archive`
+  PAX/streaming, and static-HTTPS `PackRepo` reads (`../suzuri/PLAN_termux_avm_pkg.md` Sprint 1).
   Gates 11.5, 11.6, 11.8.
-- **Task 10.3 (Android profile).** the `android-*` and `termux-host` profiles,
-  the ELF audit of §11.4 and the app-private-directory rule, measured against
-  the check `../termux-app`'s installer makes. Gate 11.7.
+- **Task 10.3 (Android profile & Termux conversion).** the `android-*` and
+  `termux-host` profiles, the `ElfRole` split + `min(p_align)` + `.rodata`
+  audit of §11.4, and `--layout=isolated` over `s/<26-b32>-<name>/` + `profile/`,
+  exercised end-to-end via [`../suzuri/PLAN_termux_avm_pkg.md`](../suzuri/PLAN_termux_avm_pkg.md)
+  (Sprints 1–6). Gate 11.7.
 - **Task 10.4 (chain and CI).** `scripts/pkg-bootstrap-chain` projects under
   `<work>/prefix`, the chain report carries `prefix=`, and
   `scripts/pkg-chain-report-check` refuses two logs that disagree. Gate 11.9,

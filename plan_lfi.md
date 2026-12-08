@@ -1088,7 +1088,7 @@ sharing) is a confinement specification whose host-side half already exists in
 
 | Sketch premise | What these trees have | Adapted decision |
 | --- | --- | --- |
-| Trusted vs untrusted by **signing key** (`KEY_TRUSTED`/`KEY_UNTRUSTED`) | `src/auth.rs` grants (`ManifestAuthEngine`, UK-4001) per module manifest; `safestos/pkg/avm-manifest` ([`PLAN_avm_pkg.md`](PLAN_avm_pkg.md)) already ships Ed25519 manifest/cell signing + mandatory `--allow-signer` allowlists in `australVM` | Keep `[limits] ipc` as a **host-enforced manifest cell** (deployer authority, matching `unfer`). If optional third-party attestation for trust-tier grants is added later (Open Decision 6), reuse `avm-manifest` Ed25519 keys instead of inventing a second signing system. |
+| Trusted vs untrusted by **signing key** (`KEY_TRUSTED`/`KEY_UNTRUSTED`) | `src/auth.rs` grants (`ManifestAuthEngine`, UK-4001) per module manifest; `safestos/pkg/avm-manifest` ([`PLAN_avm_pkg.md`](PLAN_avm_pkg.md)) ships `FORMAT_V4` ML-DSA-65 signing (`FORMAT_V5` adds `prefix_profile`/`prefix_mode`) + mandatory `--allow-signer` allowlists in `australVM` | Keep `[limits] ipc` as a **host-enforced manifest cell** (deployer authority, matching `unfer`). If optional third-party attestation for trust-tier grants is added later (Open Decision 6), reuse `avm-manifest` ML-DSA-65 keys instead of inventing a second signing system. |
 | 32-bit LFI window `[x21, x21 + 4 GiB)` | The clamp is 64-bit: `cps::Arena { base, len }`, and `x21` holds a 64-bit base in `enter_jit_in` | Keep 64-bit. A 32-bit window would widen every lowered offset and is not assumed. |
 | `lfi-verify` as the verifier | This tree's equivalents are the L1 CPS gate (`lib/Cps_audit.ml`, `Cps_gate`), `cranelift_codegen::verify_function`, and the ISA census | No new verifier name; the ring's index checks are `select_spectre_guard` obligations (L3), stated where they are enforced. |
 | `gpui-mobile`, `ratex`, `Slint`, `Bevy`; (2026-12-05) `fynix` | None of the three repos contains them, and no dependency in these trees names any of them | L10 specifies the **boundary only** (a module describes, the host draws); the renderer choice belongs to the host and is out of scope here. The `fynix` sketch's *shape* — a retained tree with fine-grained patches and Typst-style `set`/`show` rules — is adopted as the contract, because scoped styling is a confinement rule before it is a rendering one; the crate is not vendored and pinned by nothing (Open Decision 8). L11's “tiers” are a policy over which modules are resident and how they are scheduled, not an engine import. |
@@ -1791,7 +1791,7 @@ refuses — and neither plan claims the other's evidence.
 
 ---
 
-## 2c. Cross-plan compatibility (`PLAN_umbrella_production.md`, `PLAN_avm_pkg.md` & `PLAN_gpu_kernels.md`)
+## 2c. Cross-plan compatibility (`PLAN_umbrella_production.md`, `PLAN_avm_pkg.md`, `PLAN_gpu_kernels.md` & `../suzuri/PLAN_termux_avm_pkg.md`)
 
 1. **WASM-analogous Rust+`cap-std` linking through AustralVM (replaces general umbrella compiler):**
    - `cap-std` (`safestos/cranelift/src/capstd_mod.rs`, `--features capstd`,
@@ -1801,11 +1801,11 @@ refuses — and neither plan claims the other's evidence.
      `bti c`/`PROT_BTI` + `lfi-verify` machine-code validation, fuel metering,
      and `UK-4001` / Cedar `Call:<symbol>` mediation).
    - Externally compiled Rust+`cap-std` LFI modules are packaged as signed
-     `.avm` cells ([`PLAN_avm_pkg.md`](PLAN_avm_pkg.md), `avm-manifest` Ed25519
-     + Cedar capability table + declared imports/exports), verified at load
-     (`lfi-verify` + `avm-exec` `load_with_bti` `LFI-4002` + Cedar `Execute`/
-     `Call:<symbol>`), and linked alongside Austral `.avm` cells through
-     AustralVM (`avm-exec/src/linker.rs` + `cps_worker` / `LFIM` IPC).
+     `.avm` cells ([`PLAN_avm_pkg.md`](PLAN_avm_pkg.md), `avm-manifest`
+     `FORMAT_V4` ML-DSA-65 + Cedar capability table + declared imports/exports),
+     verified at load (`lfi-verify` + `avm-exec` `load_with_bti` `LFI-4002` +
+     Cedar `Execute`/`Call:<symbol>`), and linked alongside Austral `.avm` cells
+     through AustralVM (`avm-exec/src/linker.rs` + `cps_worker` / `LFIM` IPC).
    - Because this covers untrusted/portable Rust without cross-language MIR/ABI
      synthesis, [`PLAN_umbrella_production.md`](PLAN_umbrella_production.md)
      descopes `U32` (`rustc_driver` direct-import oracle), `U31` (async), and
@@ -1859,9 +1859,10 @@ refuses — and neither plan claims the other's evidence.
 5. **`avm-pkg` BTI & signing seams:** L4 BTI admission is already live in
    `safestos/pkg/avm-exec/src/loader.rs` (`load_with_bti`, `LoadError::Bti`,
    `LFI-4002`, `AVM_CELL_BTI=1`) and `examples/nix-pkg/exec-image-aarch64.rs`
-   (`bti-exec-selfcheck.sh`). `safestos/pkg/avm-manifest` Ed25519 + `--allow-signer`
-   is the repo's single cryptographic signing layer for manifests and `.avm` cells
-   ([`PLAN_avm_pkg.md`](PLAN_avm_pkg.md) §10).
+   (`bti-exec-selfcheck.sh`). `safestos/pkg/avm-manifest` `FORMAT_V4` ML-DSA-65
+   (and `FORMAT_V5` for §11's `prefix_profile`/`prefix_mode`) + `--allow-signer`
+   is the repo's single cryptographic signing layer for manifests and `.avm`
+   cells ([`PLAN_avm_pkg.md`](PLAN_avm_pkg.md) §10).
 6. **GPU: `PLAN_gpu_kernels.md` G14/G15 are the adapter, L12 is the confinement:**
    the module-facing GPU surface is the `rs_gpu_*` ABI implemented in
    `safestos/gpu/src/service.rs` and declared in `stdlib/gpu/Jobs.aui`/`.aum`
@@ -1875,6 +1876,17 @@ refuses — and neither plan claims the other's evidence.
    keeping `umbrella/Cargo.lock` and `fuzz/Cargo.lock` synchronized (`scripts/check-lockfiles`,
    wired into `scripts/verify-invariants` in Umbrella `U25`); `safestos/pkg`
    stays independent of Cranelift by calling `cps2cell` out-of-process.
+8. **Android Suzuri packaging boundary ([`../suzuri/PLAN_termux_avm_pkg.md`](../suzuri/PLAN_termux_avm_pkg.md)):**
+   On Android (`app.suzuri`), `avm-pkg`'s per-package isolated store
+   (`files/s/<26-b32>-<name>/` + `profile/`, `targetSdkVersion=28`, mode `0700`,
+   `elf_audit` `ElfRole::Executable`/`SharedLibrary` + `min(p_align) >= 0x4000`,
+   zero `/data/data/com.termux` leaks) governs **native Bionic userland packages**,
+   whereas L7 (`OpenShellSandboxService` / `cps_worker` FD-only sealed `memfd` /
+   Android `isolated_app`, zero app-data path access) and L4 (`load_with_bti`
+   `LFI-4002`, `lfi-verify` `LFI-4003`) govern **untrusted Austral CPS and
+   LFI-sandboxed Rust+`cap-std` `.avm` cells**. Both travel over the same
+   `avm-manifest` ML-DSA-65 + `GAVMPK02` + `PackRepo` store without relaxing
+   either set of admission checks.
 
 ---
 
@@ -1938,12 +1950,13 @@ scripts/check-jit-parity          # every case; `scripts/check-jit-parity spans`
    that cannot be placed at a fixed address; should it be deleted once the
    fixed-base reservation is the only path?
 6. L9: does the trust tier stay a manifest cell (`[limits] ipc`, host-enforced),
-   or does it need a third-party Ed25519 signature check reusing
-   `safestos/pkg/avm-manifest` + `--allow-signer` (`PLAN_avm_pkg.md`)? A
-   signature lets a *third party* vouch for a module; a manifest cell only lets
-   the deployer. The current design keeps `[limits] ipc` as deployer authority
-   (matching `unfer`'s grant model) and avoids introducing any second signing
-   system if third-party attestation is added later.
+   or does it need a third-party ML-DSA-65 signature check reusing
+   `safestos/pkg/avm-manifest` (`FORMAT_V4`/`FORMAT_V5`) + `--allow-signer`
+   (`PLAN_avm_pkg.md`)? A signature lets a *third party* vouch for a module; a
+   manifest cell only lets the deployer. The current design keeps `[limits] ipc`
+   as deployer authority (matching `unfer`'s grant model) and avoids
+   introducing any second signing system if third-party attestation is added
+   later.
 7. L9: ring mode for first-party modules from the start, or port-only until the
    ring has a control in `scripts/w3-drift-controls` (a rule with no negative
    control is not yet a rule here)? **Answered for the transport and the

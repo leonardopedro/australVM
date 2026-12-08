@@ -126,7 +126,8 @@ advertised.
 | [`PLAN_distributed_security.md`](PLAN_distributed_security.md) | **Shared seams reconciled**; consensus/QuePaxa/crypto remain there | **D08 ↔ U09/U18** (verified: `InstanceContext` + `bind_instance_with_identity`), **D09 ↔ U08/U19–U22** (verified: `trust.rs` + `distributed_io`), **D17 ↔ U13/U14** (verified: `Distributed.{aui,aum}`, `umbrella/tests/distributed_{request,tls}.rs`), **D18 ↔ U07/U28** (verified: `--liquid-required`, `verification.rs`), **D24 ↔ U10/U25** (U25 landed the canonical claim-identity payload; `avm-manifest` signing, `.avm` packaging and `D24`'s deployment gate remain) |
 | [`PLAN_gpu_kernels.md`](PLAN_gpu_kernels.md) | **Shared seam**; WGSL/MLIR kernel compilation remains there | **G14** (`umbrella/modules/GpuService.aum`, manifest-gated `rs_gpu_*` service client) |
 | [`plan_lfi.md`](plan_lfi.md) | **Primary untrusted/portable Rust+`cap-std` sandbox (`L1`–`L7`, `L9`); cross-plan contract in §2.7** | **L1–L7/L9 shipped** (Why3 `Cps_gate`, fuel, `--lfi-sandbox`, Cranelift 0.138 BTI, `x21` pinned arena, `PROT_NONE`-guarded bump arena, `cps_worker` exec child, `LFIM` port/ring IPC). WASM-analogous model: LFI-sandboxed Rust+`cap-std` modules link through AustralVM (`avm-exec` + `lfi-verify` + `cps_worker`). Shared seams: `U18` (`cache.rs` key), `U23`/`U26` (worker/cell linking), `U12`/`U15` (arena vs host handles), `U25` (`check-lockfiles` & `doctor`) |
-| [`PLAN_avm_pkg.md`](PLAN_avm_pkg.md) | **Packaging / CAS / signing / cell-linking plane for U25 & U26** | Sprints 6–9 shipped (`avm-manifest` v1–v4 ML-DSA-65 signing + `--allow-signer`, `.avm` cells, `cps2cell`, `avm-exec` `linker.rs` + `load_with_bti` `LFI-4002` + probed `pivot_root`, four-stage hermetic bootstrap). Links both Austral CPS cells and LFI Rust+`cap-std` cells through AustralVM |
+| [`PLAN_avm_pkg.md`](PLAN_avm_pkg.md) | **Packaging / CAS / signing / cell-linking plane for U25 & U26** | Sprints 6–9 shipped (`avm-manifest` `FORMAT_V4` ML-DSA-65 signing + `--allow-signer` + `FORMAT_V5` planned in §11 for `prefix_profile`/`prefix_mode`, `.avm` cells v2, `cps2cell`, `avm-exec` `linker.rs` + `load_with_bti` `LFI-4002` + probed `pivot_root` + `elf_audit` + `canonical_archive`, four-stage hermetic bootstrap). Links Austral CPS cells and LFI Rust+`cap-std` cells through AustralVM |
+| [`../suzuri/PLAN_termux_avm_pkg.md`](../suzuri/PLAN_termux_avm_pkg.md) | **Android packaging consumer (`app.suzuri` on F-Droid)** | Design / Sprint 1: converts `termux-packages` into `avm-pkg` trees under isolated `/data/data/app.suzuri/files/s/<26-b32>-<name>/` + atomic `profile/`, sharing `$ORIGIN`-relative linking with `U25` while consuming `avm-manifest` v4/v5 ML-DSA-65 + `D24` claims + `GAVMPK02` + `PackRepo` (Cloudflare R2) and keeping `safestos/pkg` Cranelift-free |
 | [`docs/spectrum_plan.md`](docs/spectrum_plan.md) & `safestos/cranelift/src/sandbox.rs` | **Optional defense-in-depth OS / hypervisor isolation for U26** | `sandbox.rs` (Linux user/net/ipc namespaces + `no_new_privs` + seccomp-bpf + Landlock) and Cloud-Hypervisor / Uhyve / Hermit unikernels |
 | [`PLAN_umbrella_bend.md`](PLAN_umbrella_bend.md) (UB01 only) | **Descoped (2026-12-04); all Bend work paused** | Non-Bend `U32` compiler-oracle card descoped (no general umbrella compiler needed); `../rust` kept read-only |
 
@@ -296,17 +297,19 @@ never authorization verdicts.
 - **`.valen` source compatibility:** Design ideas are adapted cleanly; no source
   code is copied from `../Valen` or `../rust`.
 
-### 2.7 Cross-plan compatibility contract (`PLAN_avm_pkg.md` & `plan_lfi.md`)
+### 2.7 Cross-plan compatibility contract (`PLAN_avm_pkg.md`, `plan_lfi.md` & `../suzuri/PLAN_termux_avm_pkg.md`)
 
 1. **Single cryptographic identity layer (`avm-manifest` ML-DSA-65 + SHA-256 trust pins):**
-   `safestos/pkg/avm-manifest` (v1–v4) and `avm-cas/src/crypto.rs` already
-   implement canonical unsigned hashing, ML-DSA-65 signatures, and `--allow-signer`
-   allowlist verification for manifests, `.avm` cells, and `GAVMPK02` packs.
-   `U25` aligns signed bundle manifests (`trusted.library_sha256`,
-   `descriptor_sha256`, `D24`) with `avm-manifest` v3 + `.avm` cells rather than
-   inventing a second signing format, and [`plan_lfi.md`](plan_lfi.md) (§2c, Open
-   Decision 6) reuses `avm-manifest` keys if third-party trust-tier attestation is
-   ever added alongside deployer-enforced `[limits] ipc`.
+   `safestos/pkg/avm-manifest` (`FORMAT_V4` ML-DSA-65 FIPS 204; `FORMAT_V5` adds
+   §11's `prefix_profile`/`prefix_mode`; legacy v1–v3 Ed25519 refused at verify)
+   and `avm-cas/src/crypto.rs` already implement canonical unsigned hashing,
+   ML-DSA-65 signatures, and `--allow-signer` allowlist verification for
+   manifests, `.avm` cells, and `GAVMPK02` packs. `U25` aligns signed bundle
+   manifests (`trusted.library_sha256`, `descriptor_sha256`, `D24`) with
+   `avm-manifest` v4/v5 + `.avm` cells v2 rather than inventing a second signing
+   format, and [`plan_lfi.md`](plan_lfi.md) (§2c, Open Decision 6) reuses
+   `avm-manifest` keys if third-party trust-tier attestation is ever added
+   alongside deployer-enforced `[limits] ipc`.
 2. **Unified layered isolation & worker stack (reconciling existing processes):**
    - **Layer 0 (Admission):** LFI L1 (`lib/Cps_audit.ml` + Why3 `lib/Cps_gate.ml`,
      `LFI-2001`/`LFI-2002`), `avm-pkg` `lib/Totality.ml` (`--pkg-totality`),
@@ -382,10 +385,19 @@ never authorization verdicts.
    `__sandbox_load` a Rust-heap box), and sizing `arena_bytes` / worker lifetime
    for no-op `au_free`.
 5. **Toolchain, Cranelift 0.138 & lockfile hygiene:** LFI L4 bumped
-   `safestos/cranelift` to Cranelift **0.138.0**; `umbrella/Cargo.lock` and
-   `fuzz/Cargo.lock` are synced and guarded by `scripts/check-lockfiles` (`U25`).
-   `safestos/pkg` remains Cranelift-free (spawning `cps2cell`), and `safestos/adapter-rt`
-   remains `libc`-only (`U10b`).
+   `safestos/cranelift` to Cranelift **0.138.0**; `umbrella/Cargo.lock`,
+   `fuzz/Cargo.lock`, `safestos/adapter-rt`, and `safestos/pkg` are synced and
+   guarded by `scripts/check-lockfiles` (`U25`). `safestos/pkg` remains
+   Cranelift-free (spawning `cps2cell`), and `safestos/adapter-rt` remains
+   `libc`-only (`U10b`).
+6. **Relocatable prefix & Android packaging seam ([`../suzuri/PLAN_termux_avm_pkg.md`](../suzuri/PLAN_termux_avm_pkg.md)):**
+   `U25`'s relocatable host install prefix (`scripts/install-umbrella --prefix`,
+   `$ORIGIN`/prefix-relative discovery) aligns with `avm-pkg` §11 and Suzuri's
+   isolated Android store (`/data/data/app.suzuri/files/s/<26-b32>-<name>/` +
+   `profile/`, `$ORIGIN` `DT_RUNPATH` with zero absolute `RPATH`s, `D24` ML-DSA-65
+   channel claims, and `stage0-posix` tiny-seed bootstrapping). Native Bionic
+   userland packages and LFI-sandboxed `.avm` cells share one `avm-manifest` /
+   `PackRepo` transport without blurring their runtime admission boundaries.
 
 ---
 
