@@ -61,9 +61,7 @@ use std::sync::Arc;
 
 use crate::cover::{ChunkSpan, Cover, COVER_EXTENSION};
 use crate::engine::{hex, unhex, Digest, Manifest};
-use crate::pack::{
-    pack_file_name, Pack, PackHash, PACK_INDEX_ENTRY_LEN, PACK_TRAILER_LEN,
-};
+use crate::pack::{pack_file_name, Pack, PackHash, PACK_INDEX_ENTRY_LEN, PACK_TRAILER_LEN};
 use crate::sigv4::{self, EMPTY_SHA256};
 use crate::CasError;
 use futures::stream::{self, StreamExt};
@@ -154,7 +152,9 @@ pub struct PackRepo {
 
 impl std::fmt::Debug for PackRepo {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("PackRepo").field("label", &self.label).finish_non_exhaustive()
+        f.debug_struct("PackRepo")
+            .field("label", &self.label)
+            .finish_non_exhaustive()
     }
 }
 
@@ -196,7 +196,10 @@ impl std::fmt::Debug for S3Config {
             .field("path_style", &self.path_style)
             .field("access_key", &self.access_key)
             .field("secret_key", &"<redacted>")
-            .field("session_token", &self.session_token.as_ref().map(|_| "<redacted>"))
+            .field(
+                "session_token",
+                &self.session_token.as_ref().map(|_| "<redacted>"),
+            )
             .finish()
     }
 }
@@ -218,7 +221,9 @@ fn s3_config_from_env(
     env: impl Fn(&str) -> Option<String>,
 ) -> Result<S3Config, CasError> {
     if bucket.is_empty() {
-        return Err(CasError::Remote("s3: needs a bucket (`s3://<bucket>/<prefix>`)".into()));
+        return Err(CasError::Remote(
+            "s3: needs a bucket (`s3://<bucket>/<prefix>`)".into(),
+        ));
     }
     let access_key = env("AWS_ACCESS_KEY_ID").ok_or_else(|| {
         CasError::Remote(
@@ -267,6 +272,12 @@ struct HttpStore {
     protocol: HttpProtocol,
     client: Option<reqwest::Client>,
     roots: Option<Arc<rustls::RootCertStore>>,
+    /// `https-static:` — a public bucket served by object storage, with no
+    /// cache daemon behind it (§3.4). Every read is a plain unauthenticated
+    /// `GET` (with `Range`), the pack list is the published
+    /// `packs/index.json`, and anything that would need a daemon to answer
+    /// (`/packs/plan`, a write) is refused by name instead of guessed at.
+    static_read: bool,
     token: Option<String>,
     /// The open HTTP/3 session, if one has been established. A QUIC handshake
     /// is far more expensive than an h2 connection setup, so it is done once
@@ -299,8 +310,13 @@ impl Drop for H3Session {
 }
 
 impl PackRepo {
-    /// Open `fs:<dir>`, `http://`, `https://`, `http2://`, `h2c://`,
-    /// `quic://`, `h3://`, `https+quic://` or `s3://<bucket>/<prefix>`.
+    /// Open `fs:<dir>`, `http://`, `https://`, `https-static://`,
+    /// `http2://`, `h2c://`, `quic://`, `h3://`, `https+quic://` or
+    /// `s3://<bucket>/<prefix>`.
+    ///
+    /// `https-static:` is a read-only public bucket (§3.4): plain `GET`s with
+    /// `Range`, the pack list from `packs/index.json`, no daemon to ask for a
+    /// plan and no way to write.
     ///
     /// `s3:` takes its region and credentials from the environment (see
     /// [`S3Config::from_env`]); a missing credential is refused by name.
@@ -313,7 +329,10 @@ impl PackRepo {
     pub fn s3(config: S3Config, ca_file: Option<&Path>) -> Result<PackRepo, CasError> {
         let store = S3Store::new(config, ca_file)?;
         let label = store.label();
-        Ok(PackRepo { backend: Backend::S3(store), label })
+        Ok(PackRepo {
+            backend: Backend::S3(store),
+            label,
+        })
     }
 
     /// Open a repository, adding a PEM certificate authority for HTTPS or
@@ -324,7 +343,9 @@ impl PackRepo {
                 return Err(CasError::Remote("fs: needs a directory".into()));
             }
             return Ok(PackRepo {
-                backend: Backend::Fs(FsStore { root: PathBuf::from(root) }),
+                backend: Backend::Fs(FsStore {
+                    root: PathBuf::from(root),
+                }),
                 label: format!("fs:{root}"),
             });
         }
@@ -338,11 +359,15 @@ impl PackRepo {
         }
         let Some(store) = HttpStore::parse(spec, ca_file)? else {
             return Err(CasError::Remote(format!(
-                "unsupported pack repository `{spec}` (want fs:, http://, https://, http2:, quic: or h3:)"
+                "unsupported pack repository `{spec}` (want fs:, http://, https://, \
+                 https-static://, http2:, quic: or h3:)"
             )));
         };
-        let label = store.base.as_str().trim_end_matches('/').to_string();
-        Ok(PackRepo { backend: Backend::Http(store), label })
+        let label = store.label();
+        Ok(PackRepo {
+            backend: Backend::Http(store),
+            label,
+        })
     }
 
     /// Authenticate every request with `Authorization: Bearer <token>`.
@@ -404,10 +429,7 @@ impl PackRepo {
     /// that decodes to the wrong bytes, or to the wrong length, is a corrupt
     /// answer rather than a silent substitution. That check is what makes the
     /// plan advisory: the object's bytes are the authority.
-    pub async fn fetch_plan(
-        &self,
-        plan: &FetchPlan,
-    ) -> Result<HashMap<Digest, Vec<u8>>, CasError> {
+    pub async fn fetch_plan(&self, plan: &FetchPlan) -> Result<HashMap<Digest, Vec<u8>>, CasError> {
         self.fetch_plan_with(plan, RANGE_CONCURRENCY).await
     }
 
@@ -551,8 +573,7 @@ impl PackRepo {
             Backend::Fs(store) => store.get_uri(uri),
             Backend::Http(store) => store.request(reqwest::Method::GET, uri, &[]).await,
             Backend::S3(store) => {
-                let (status, body, _) =
-                    store.request(reqwest::Method::GET, uri, &[], &[]).await?;
+                let (status, body, _) = store.request(reqwest::Method::GET, uri, &[], &[]).await?;
                 match status {
                     200..=299 => Ok(Some(body)),
                     404 => Ok(None),
@@ -598,7 +619,8 @@ impl PackRepo {
         }
         match kind {
             "packs" => {
-                Pack::open(bytes).map_err(|e| CasError::Corrupt(format!("{uri}: not a pack: {e}")))?;
+                Pack::open(bytes)
+                    .map_err(|e| CasError::Corrupt(format!("{uri}: not a pack: {e}")))?;
             }
             _ => {
                 Cover::open(bytes)
@@ -641,7 +663,11 @@ impl PackRepo {
             Backend::Fs(store) => store.put("manifests", &hex(id), bytes),
             Backend::Http(store) => {
                 store
-                    .request(reqwest::Method::PUT, &format!("manifests/{}", hex(id)), bytes)
+                    .request(
+                        reqwest::Method::PUT,
+                        &format!("manifests/{}", hex(id)),
+                        bytes,
+                    )
                     .await?;
                 Ok(())
             }
@@ -771,11 +797,16 @@ impl FsStore {
         for entry in entries {
             let entry = entry?;
             let name = entry.file_name().to_string_lossy().into_owned();
-            let Some(stem) = name.strip_suffix(".pack") else { continue };
+            let Some(stem) = name.strip_suffix(".pack") else {
+                continue;
+            };
             let Ok(id) = unhex(stem) else { continue };
             if let Ok(bytes) = std::fs::read(entry.path()) {
                 if let Ok(pack) = Pack::open(&bytes) {
-                    out.push(PackInfo { id, chunks: pack.len() });
+                    out.push(PackInfo {
+                        id,
+                        chunks: pack.len(),
+                    });
                 }
             }
         }
@@ -802,8 +833,15 @@ impl FsStore {
                 packs.insert(info.id, ());
             }
         }
-        let missing = hashes.iter().copied().filter(|h| !covered.contains(h)).collect();
-        Ok(Lookup { missing, packs: packs.into_keys().collect() })
+        let missing = hashes
+            .iter()
+            .copied()
+            .filter(|h| !covered.contains(h))
+            .collect();
+        Ok(Lookup {
+            missing,
+            packs: packs.into_keys().collect(),
+        })
     }
 
     /// The same plan the daemon computes, over the local `covers/` and
@@ -834,8 +872,8 @@ impl FsStore {
         }
         covers.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
         for (level, id, name, bytes) in &covers {
-            let cover = Cover::open(bytes)
-                .map_err(|e| CasError::Corrupt(format!("cover {name}: {e}")))?;
+            let cover =
+                Cover::open(bytes).map_err(|e| CasError::Corrupt(format!("cover {name}: {e}")))?;
             let ranges = take_ranges(hashes, &mut answered, |hash| cover.locate(hash));
             if !ranges.is_empty() {
                 objects.push(PlannedObject {
@@ -851,9 +889,8 @@ impl FsStore {
         for info in self.pack_ids()? {
             let name = pack_file_name(&info.id);
             let bytes = self.get("packs", &name)?;
-            let pack = Pack::open(&bytes).map_err(|e| {
-                CasError::Corrupt(format!("pack {}: {e}", hex(&info.id)))
-            })?;
+            let pack = Pack::open(&bytes)
+                .map_err(|e| CasError::Corrupt(format!("pack {}: {e}", hex(&info.id))))?;
             let ranges = take_ranges(hashes, &mut answered, |hash| pack.locate(hash));
             if !ranges.is_empty() {
                 objects.push(PlannedObject {
@@ -881,10 +918,11 @@ impl FsStore {
     fn object_path(&self, uri: &str) -> Result<PathBuf, CasError> {
         use std::path::Component;
         let relative = Path::new(uri);
-        if relative.components().any(|part| !matches!(part, Component::Normal(_))) {
-            return Err(CasError::Corrupt(format!(
-                "{uri} is not a repository path"
-            )));
+        if relative
+            .components()
+            .any(|part| !matches!(part, Component::Normal(_)))
+        {
+            return Err(CasError::Corrupt(format!("{uri} is not a repository path")));
         }
         Ok(self.root.join(relative))
     }
@@ -957,11 +995,14 @@ impl HttpStore {
             ("http", HttpProtocol::H2c, rest)
         } else if let Some(rest) = spec.strip_prefix("http://") {
             ("http", HttpProtocol::Auto, rest)
+        } else if let Some(rest) = spec.strip_prefix("https-static://") {
+            ("https", HttpProtocol::Auto, rest)
         } else if let Some(rest) = spec.strip_prefix("https://") {
             ("https", HttpProtocol::Auto, rest)
         } else {
             return Ok(None);
         };
+        let static_read = spec.starts_with("https-static://");
         if rest.is_empty() {
             return Err(CasError::Remote(format!("{scheme}: needs a host")));
         }
@@ -1006,9 +1047,18 @@ impl HttpStore {
             protocol,
             client,
             roots,
+            static_read,
             token: None,
             h3: futures::lock::Mutex::new(None),
         }))
+    }
+
+    fn label(&self) -> String {
+        if self.static_read {
+            format!("https-static:{}", self.base.as_str().trim_end_matches('/'))
+        } else {
+            self.base.as_str().trim_end_matches('/').to_string()
+        }
     }
 
     fn url_for(&self, key: &str) -> Result<url::Url, CasError> {
@@ -1058,6 +1108,15 @@ impl HttpStore {
         body: &[u8],
         headers: &[(&str, &str)],
     ) -> Result<(u16, Vec<u8>), CasError> {
+        // A static bucket has no server to accept a write: saying so here is
+        // what keeps every `put_*` from becoming a confusing 405 from the
+        // object store, ten steps away from the caller that asked.
+        if self.static_read && method != reqwest::Method::GET {
+            return Err(CasError::Remote(format!(
+                "{}: a static HTTPS repository is read-only ({method} refused)",
+                self.label()
+            )));
+        }
         if self.protocol == HttpProtocol::H3 {
             return self.h3_send(method, key, body, headers).await;
         }
@@ -1087,6 +1146,13 @@ impl HttpStore {
 
     /// `POST /packs/plan`: the repository's level-aware fetch plan.
     async fn plan_fetch(&self, hashes: &[Digest]) -> Result<FetchPlan, CasError> {
+        if self.static_read {
+            return Err(CasError::Remote(format!(
+                "{}: a static HTTPS repository has no /packs/plan; read ranges from a plan \
+                 computed elsewhere, or use the pack list",
+                self.label()
+            )));
+        }
         let body =
             serde_json::json!({ "hashes": hashes.iter().map(|h| hex(h)).collect::<Vec<_>>() });
         let Some(reply) = self
@@ -1128,10 +1194,17 @@ impl HttpStore {
     }
 
     async fn lookup(&self, hashes: &[Digest]) -> Result<Lookup, CasError> {
+        if self.static_read {
+            return self.static_lookup(hashes).await;
+        }
         let body =
             serde_json::json!({ "hashes": hashes.iter().map(|h| hex(h)).collect::<Vec<_>>() });
         let Some(reply) = self
-            .request(reqwest::Method::POST, "packs/lookup", body.to_string().as_bytes())
+            .request(
+                reqwest::Method::POST,
+                "packs/lookup",
+                body.to_string().as_bytes(),
+            )
             .await?
         else {
             return Err(CasError::Remote(
@@ -1146,7 +1219,11 @@ impl HttpStore {
             value
                 .get(name)
                 .and_then(|v| v.as_array())
-                .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|v| v.as_str().map(str::to_string))
+                        .collect()
+                })
                 .ok_or_else(|| CasError::Remote(format!("pack lookup: no `{name}` array")))
         };
         let missing = arr("missing")?
@@ -1161,7 +1238,22 @@ impl HttpStore {
     }
 
     async fn pack_ids(&self) -> Result<Vec<PackInfo>, CasError> {
-        let Some(body) = self.request(reqwest::Method::GET, "packs", &[]).await? else {
+        // A static bucket publishes the same list as a file, because object
+        // storage will not synthesise one. Its absence is a named refusal: an
+        // empty list would read as "this repository holds nothing" and send a
+        // caller looking for the wrong bug.
+        let key = if self.static_read {
+            "packs/index.json"
+        } else {
+            "packs"
+        };
+        let Some(body) = self.request(reqwest::Method::GET, key, &[]).await? else {
+            if self.static_read {
+                return Err(CasError::Remote(format!(
+                    "{}: no packs/index.json — a static repository must publish its pack list",
+                    self.label()
+                )));
+            }
             return Ok(Vec::new());
         };
         let value: serde_json::Value = serde_json::from_slice(&body)
@@ -1172,7 +1264,14 @@ impl HttpStore {
             .and_then(|v| v.as_array())
             .ok_or_else(|| CasError::Remote("pack list: no `packs` array".into()))?
         {
-            let id = unhex(entry.get("id").and_then(|v| v.as_str()).unwrap_or_default())?;
+            // A published list may name the object (`<hex>.pack`) or just the
+            // id; both are the same pack, so both are accepted.
+            let raw = entry
+                .get("id")
+                .or_else(|| entry.get("name"))
+                .and_then(|v| v.as_str())
+                .unwrap_or_default();
+            let id = unhex(raw.strip_suffix(".pack").unwrap_or(raw))?;
             let chunks = entry.get("chunks").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
             out.push(PackInfo { id, chunks });
         }
@@ -1180,11 +1279,121 @@ impl HttpStore {
         Ok(out)
     }
 
+    /// A lookup with no daemon to ask: the published pack list plus each
+    /// pack's sorted index read by two `Range` requests (the trailer, then the
+    /// index it points at), which is the same walk the `s3:` backend makes.
+    /// Pack bodies are never downloaded, which is the whole point on a phone.
+    async fn static_lookup(&self, hashes: &[Digest]) -> Result<Lookup, CasError> {
+        use std::collections::HashSet;
+
+        let wanted: HashSet<Digest> = hashes.iter().copied().collect();
+        let mut covered: HashSet<Digest> = HashSet::new();
+        let mut packs = Vec::new();
+        for info in self.pack_ids().await? {
+            let Ok(index) = self.static_pack_hashes(&info.id).await else {
+                // A pack whose index cannot be read is skipped: a false
+                // "missing" costs a re-fetch, a false "present" fails one.
+                continue;
+            };
+            let mut useful = false;
+            for hash in index {
+                if wanted.contains(&hash) {
+                    covered.insert(hash);
+                    useful = true;
+                }
+            }
+            if useful {
+                packs.push(info.id);
+            }
+        }
+        let missing = hashes
+            .iter()
+            .copied()
+            .filter(|hash| !covered.contains(hash))
+            .collect();
+        Ok(Lookup { missing, packs })
+    }
+
+    /// One pack's chunk hashes, from the sorted index at the end of it.
+    async fn static_pack_hashes(&self, id: &PackHash) -> Result<Vec<PackHash>, CasError> {
+        let key = format!("packs/{}", pack_file_name(id));
+        let trailer_range = format!("bytes=-{PACK_TRAILER_LEN}");
+        let (status, body) = self
+            .send(
+                reqwest::Method::GET,
+                &key,
+                &[],
+                &[("range", trailer_range.as_str())],
+            )
+            .await?;
+        if status == 200 {
+            let pack = Pack::open(&body)
+                .map_err(|e| CasError::Remote(format!("https-static: pack {}: {e}", hex(id))))?;
+            return Ok(pack.hashes().collect());
+        }
+        if status != 206 {
+            return Err(CasError::Remote(format!(
+                "https-static: GET {key}: HTTP {status}"
+            )));
+        }
+        if body.len() != PACK_TRAILER_LEN {
+            return Err(CasError::Remote(format!(
+                "https-static: pack {}: trailer range returned {} bytes, want {PACK_TRAILER_LEN}",
+                hex(id),
+                body.len()
+            )));
+        }
+        // The trailer names the index, so the total size is not needed to
+        // fetch it; the range is checked by its own length below, which is the
+        // claim that matters (a short answer would be a truncated index).
+        let index_offset = u64::from_le_bytes(body[0..8].try_into().unwrap());
+        let index_len = u32::from_le_bytes(body[8..12].try_into().unwrap()) as usize;
+        if index_len == 0 {
+            return Ok(Vec::new());
+        }
+        if !index_len.is_multiple_of(PACK_INDEX_ENTRY_LEN) {
+            return Err(CasError::Remote(format!(
+                "https-static: pack {}: index length {index_len} is not a whole number of entries",
+                hex(id)
+            )));
+        }
+        let index_range = format!(
+            "bytes={index_offset}-{}",
+            index_offset + index_len as u64 - 1
+        );
+        let (status, index) = self
+            .send(
+                reqwest::Method::GET,
+                &key,
+                &[],
+                &[("range", index_range.as_str())],
+            )
+            .await?;
+        if status != 206 || index.len() != index_len {
+            return Err(CasError::Remote(format!(
+                "https-static: pack {}: index range answered HTTP {status} with {} bytes",
+                hex(id),
+                index.len()
+            )));
+        }
+        Ok(index
+            .as_chunks::<PACK_INDEX_ENTRY_LEN>()
+            .0
+            .iter()
+            .map(|entry| {
+                let mut hash = [0u8; 32];
+                hash.copy_from_slice(&entry[..32]);
+                hash
+            })
+            .collect())
+    }
+
     async fn lookup_derivations(
         &self,
         drvs: &[Digest],
     ) -> Result<HashMap<Digest, Option<Digest>>, CasError> {
-        let body = serde_json::json!({ "derivations": drvs.iter().map(|d| hex(d)).collect::<Vec<_>>() });
+        let body =
+            serde_json::json!({ "derivations": drvs.iter().map(|d| hex(d)).collect::<Vec<_>>() });
         let Some(reply) = self
             .request(
                 reqwest::Method::POST,
@@ -1299,9 +1508,10 @@ impl HttpStore {
             .map_err(|e| CasError::Remote(format!("QUIC connect: {e}")))?
             .await
             .map_err(|e| CasError::Remote(format!("QUIC handshake: {e}")))?;
-        let (mut driver, send_request) = h3::client::new(h3_quinn::Connection::new(connection.clone()))
-            .await
-            .map_err(|e| CasError::Remote(format!("HTTP/3: {e}")))?;
+        let (mut driver, send_request) =
+            h3::client::new(h3_quinn::Connection::new(connection.clone()))
+                .await
+                .map_err(|e| CasError::Remote(format!("HTTP/3: {e}")))?;
         let driver = tokio::spawn(async move {
             let _ = poll_fn(|cx| driver.poll_close(cx)).await;
         });
@@ -1401,7 +1611,11 @@ impl S3Store {
         let client = builder
             .build()
             .map_err(|e| CasError::Remote(format!("S3 client: {e}")))?;
-        Ok(S3Store { client, endpoint, config })
+        Ok(S3Store {
+            client,
+            endpoint,
+            config,
+        })
     }
 
     fn label(&self) -> String {
@@ -1559,9 +1773,7 @@ impl S3Store {
 
     async fn put(&self, kind: &str, name: &str, body: &[u8]) -> Result<(), CasError> {
         let key = self.key(kind, name);
-        let (status, response, _) = self
-            .request(reqwest::Method::PUT, &key, body, &[])
-            .await?;
+        let (status, response, _) = self.request(reqwest::Method::PUT, &key, body, &[]).await?;
         if (200..300).contains(&status) {
             return Ok(());
         }
@@ -1573,9 +1785,7 @@ impl S3Store {
 
     async fn get(&self, kind: &str, name: &str) -> Result<Option<Vec<u8>>, CasError> {
         let key = self.key(kind, name);
-        let (status, body, _) = self
-            .request(reqwest::Method::GET, &key, &[], &[])
-            .await?;
+        let (status, body, _) = self.request(reqwest::Method::GET, &key, &[], &[]).await?;
         match status {
             200..=299 => Ok(Some(body)),
             404 => Ok(None),
@@ -1625,10 +1835,7 @@ impl S3Store {
                     ("list-type", "2"),
                     ("prefix", prefix.as_str()),
                 ]),
-                None => sigv4::canonical_query(&[
-                    ("list-type", "2"),
-                    ("prefix", prefix.as_str()),
-                ]),
+                None => sigv4::canonical_query(&[("list-type", "2"), ("prefix", prefix.as_str())]),
             };
             let mut url = self.base_url()?;
             url.set_query(Some(&canonical));
@@ -1641,13 +1848,17 @@ impl S3Store {
             }
             let text = String::from_utf8_lossy(&body);
             for key in xml_values(&text, "Key") {
-                let Some(rest) = key.strip_prefix(&prefix) else { continue };
+                let Some(rest) = key.strip_prefix(&prefix) else {
+                    continue;
+                };
                 out.push((rest.to_string(), key));
             }
             if xml_values(&text, "IsTruncated").first().map(String::as_str) != Some("true") {
                 break;
             }
-            token = xml_values(&text, "NextContinuationToken").into_iter().next();
+            token = xml_values(&text, "NextContinuationToken")
+                .into_iter()
+                .next();
             if token.is_none() {
                 break;
             }
@@ -1658,17 +1869,14 @@ impl S3Store {
     async fn pack_ids(&self) -> Result<Vec<PackInfo>, CasError> {
         let mut out = Vec::new();
         for (name, key) in self.list_keys("packs").await? {
-            let Some(stem) = name.strip_suffix(".pack") else { continue };
+            let Some(stem) = name.strip_suffix(".pack") else {
+                continue;
+            };
             let Ok(id) = unhex(stem) else { continue };
             // The chunk count is the u32 at offset 8; a 4-byte range read is
             // cheaper than fetching a pack just to count it.
             let (status, body, _) = self
-                .request(
-                    reqwest::Method::GET,
-                    &key,
-                    &[],
-                    &[("range", "bytes=8-11")],
-                )
+                .request(reqwest::Method::GET, &key, &[], &[("range", "bytes=8-11")])
                 .await?;
             let header = match status {
                 206 => body,
@@ -1700,9 +1908,13 @@ impl S3Store {
         let mut covered: HashSet<Digest> = HashSet::new();
         let mut packs: BTreeMap<PackHash, ()> = BTreeMap::new();
         for (name, _) in self.list_keys("packs").await? {
-            let Some(stem) = name.strip_suffix(".pack") else { continue };
+            let Some(stem) = name.strip_suffix(".pack") else {
+                continue;
+            };
             let Ok(id) = unhex(stem) else { continue };
-            let Ok(index) = self.pack_hashes(&id).await else { continue };
+            let Ok(index) = self.pack_hashes(&id).await else {
+                continue;
+            };
             let mut useful = false;
             for hash in index {
                 if wanted.contains(&hash) {
@@ -1714,8 +1926,15 @@ impl S3Store {
                 packs.insert(id, ());
             }
         }
-        let missing = hashes.iter().copied().filter(|hash| !covered.contains(hash)).collect();
-        Ok(Lookup { missing, packs: packs.into_keys().collect() })
+        let missing = hashes
+            .iter()
+            .copied()
+            .filter(|hash| !covered.contains(hash))
+            .collect();
+        Ok(Lookup {
+            missing,
+            packs: packs.into_keys().collect(),
+        })
     }
 
     /// A pack's chunk hashes, read from its sorted index by range.
@@ -1768,14 +1987,12 @@ impl S3Store {
                 hex(id)
             )));
         }
-        let index_range = format!("bytes={index_offset}-{}", index_offset + index_len as u64 - 1);
+        let index_range = format!(
+            "bytes={index_offset}-{}",
+            index_offset + index_len as u64 - 1
+        );
         let (status, index, _) = self
-            .request(
-                reqwest::Method::GET,
-                &key,
-                &[],
-                &[("range", &index_range)],
-            )
+            .request(reqwest::Method::GET, &key, &[], &[("range", &index_range)])
             .await?;
         if status != 206 || index.len() != index_len {
             return Err(CasError::Remote(format!(
@@ -1866,7 +2083,12 @@ fn parse_plan(body: &[u8]) -> Result<FetchPlan, CasError> {
             Some("cover") => ObjectKind::Cover,
             other => return Err(bad(&format!("unknown object kind {other:?}"))),
         };
-        let id = unhex(object.get("id").and_then(|v| v.as_str()).unwrap_or_default())?;
+        let id = unhex(
+            object
+                .get("id")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default(),
+        )?;
         let level = object.get("level").and_then(|v| v.as_u64()).unwrap_or(0);
         let level = u8::try_from(level).map_err(|_| bad("`level` is not a byte"))?;
         let uri = object
@@ -1880,7 +2102,12 @@ fn parse_plan(body: &[u8]) -> Result<FetchPlan, CasError> {
             .ok_or_else(|| bad("an object has no `ranges` array"))?;
         let mut spans = Vec::with_capacity(ranges.len());
         for range in ranges {
-            let hash = unhex(range.get("hash").and_then(|v| v.as_str()).unwrap_or_default())?;
+            let hash = unhex(
+                range
+                    .get("hash")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default(),
+            )?;
             let stored_len = u32::try_from(number(range, "stored_len")?)
                 .map_err(|_| bad("`stored_len` does not fit 32 bits"))?;
             if stored_len == 0 {
@@ -1896,7 +2123,13 @@ fn parse_plan(body: &[u8]) -> Result<FetchPlan, CasError> {
             };
             spans.push(PlannedRange { hash, span });
         }
-        planned.push(PlannedObject { kind, id, level, uri, ranges: spans });
+        planned.push(PlannedObject {
+            kind,
+            id,
+            level,
+            uri,
+            ranges: spans,
+        });
     }
     let missing = value
         .get("missing")
@@ -1905,7 +2138,10 @@ fn parse_plan(body: &[u8]) -> Result<FetchPlan, CasError> {
         .iter()
         .map(|hash| unhex(hash.as_str().unwrap_or_default()))
         .collect::<Result<Vec<_>, _>>()?;
-    Ok(FetchPlan { objects: planned, missing })
+    Ok(FetchPlan {
+        objects: planned,
+        missing,
+    })
 }
 
 fn load_roots(ca_file: Option<&Path>) -> Result<rustls::RootCertStore, CasError> {
