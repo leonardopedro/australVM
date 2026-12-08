@@ -4363,8 +4363,16 @@ cell and the worker's range check admits it. `RustPtrTable.rs` is 1 856 B and
 translates to `functions=1 data=3 imports=0 relocations=4` — the two string
 sections and the `.rodata` table, whose two `PREL32` entries are the table's
 own relocations; `rust-ptr-table.avm` is 8 038 B and the entry reads `'a'`
-back through the table (`x0=97`). `run-rust.sh` exits 0 with both sections in
-place.
+back through the table (`x0=97`). The same data path on x86_64 is
+`RustStrX86.rs`: rustc uses `lea reg, [rip + .lit]`, so the literal arrives as
+`R_X86_64_PC32` (`X86PCRel4`, addend `-4`). It is 1 280 B built for
+`x86_64-linux-android` — the only x86_64 core this toolchain carries, and a
+plain SysV `ET_REL` object with no C-library dependency — translates to
+`arch=x86_64 functions=1 data=1 imports=0 relocations=1`, becomes a 7 638 B
+cell that links with `symbols=2`, and the disp32 patch is pinned
+host-independently by `x86_pcrel32_reaches_a_data_symbol` (asserting
+`S + A - P`). `run-rust.sh` exits 0, but the execution half is a `[gap]` off
+x86_64: `cps_worker` is host-native and this host is aarch64.
 
 **Still open:** GOT-mediated data, mutable data (`.data`, `.bss`) and TLS, and
 an `ADRP` target more than ±4 GiB away.
