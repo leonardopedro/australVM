@@ -79,6 +79,14 @@ class RowError(Exception):
     """A row the ground edge refuses: its figures do not hold."""
 
 
+# The row groups whose count needs a denominator. `spans` and `arena` do not:
+# one span row per constant index and one arena row per build is the whole
+# population, so their length *is* the count. These four are walks over the
+# program, where the population is whatever the walk saw — which is exactly the
+# number a dropped subject changes.
+COUNTED_GROUPS = ("loops", "releases", "erasures", "enclosures")
+
+
 # ── The ground edge ──────────────────────────────────────────────────────
 
 
@@ -259,10 +267,10 @@ def check_coverage(rows: dict) -> None:
     """
     groups = rows.get("coverage")
     if groups is None:
-        for key in ("loops", "releases", "erasures", "enclosures"):
-            if rows.get(key):
+        for key in COUNTED_GROUPS:
+            if key in rows:
                 raise RowError(
-                    f"the build emits {key} rows without a coverage denominator; "
+                    f"the build reports `{key}` without a coverage denominator; "
                     "a row set that does not say how many subjects it saw cannot "
                     "be told from one that dropped some")
         return
@@ -297,6 +305,19 @@ def check_coverage(rows: dict) -> None:
                 raise RowError(
                     f"the builds names {emitted} released value(s) but the lowering "
                     f"emits {sites} release site(s)")
+    # Every counted group the build reports needs its own denominator. An empty
+    # `coverage` object is not the statement "there was nothing to walk" — it is
+    # no statement at all, and a group left out of it can drop *every* one of
+    # its subjects while each number that survives still adds up. That is the
+    # difference between a wrong figure, which the ground edge above refuses,
+    # and a missing subject, which nothing else in this file would notice.
+    for key in COUNTED_GROUPS:
+        if key in rows and key not in groups:
+            raise RowError(
+                f"the build reports `{key}` but its coverage does not account for "
+                f"them; state `{key}` coverage (a zero `rows` with the subjects it "
+                "saw) or omit the key, so a walk that found nothing is "
+                "distinguishable from one that never ran")
 
 
 def load(rows_path: pathlib.Path) -> dict:
@@ -692,6 +713,14 @@ def selftest() -> int:
                                             "uncountable": 1}}})
     check_coverage({"releases": [{"clause": "P2"}],
                     "coverage": {"releases": {"sites": 2, "rows": 1}}})
+    # A group the walk saw and found no countable subject in is *stated*, not
+    # omitted: the denominator carries the difference.
+    check_coverage({"loops": [],
+                    "coverage": {"loops": {"visited": 2, "rows": 0,
+                                           "uncountable": 2}}})
+    # `spans`/`arena` carry no denominator, so a plan-only document with an
+    # empty coverage object is still a document that claims nothing more.
+    check_coverage({"spans": [{"clause": "P3"}], "coverage": {}})
     # ... while each way it can be short is refused.
     coverage_cases = {
         "a row list shorter than its own denominator": {
@@ -708,6 +737,16 @@ def selftest() -> int:
         "more released values than release sites": {
             "releases": [{"clause": "P2"}, {"clause": "P2"}],
             "coverage": {"releases": {"sites": 1, "rows": 2}}},
+        "a coverage object that accounts for no group": {
+            "loops": two_loops,
+            "coverage": {}},
+        "a reported group its coverage leaves out": {
+            "loops": two_loops,
+            "erasures": [{"clause": "P4"}],
+            "coverage": {"loops": {"visited": 3, "rows": 2, "uncountable": 1}}},
+        "a group reported empty without a denominator": {
+            "loops": [],
+            "coverage": {"erasures": {"rows": 0}}},
     }
     for what, rows in coverage_cases.items():
         try:

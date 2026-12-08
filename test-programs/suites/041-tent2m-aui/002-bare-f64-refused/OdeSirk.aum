@@ -1,0 +1,30 @@
+module body OdeSirk is
+    record Enclosure: Free is
+        lo: Float64;
+        hi: Float64;
+    end;
+
+    pragma Liquid_Requires(Contract => "lo <= hi");
+    function enclosure(lo: Float64, hi: Float64): Enclosure is
+        return Enclosure(lo => lo, hi => hi);
+    end;
+
+    pragma Liquid_Requires(Contract => "0.0 <= t && lower <= upper");
+    function flowStep(t: Float64, lower: Float64, upper: Float64): Enclosure is
+        let drift: Float64 := t;
+        let window: Enclosure := enclosure(lower, upper);
+        return window;
+    end;
+
+    pragma Liquid_Requires(Contract => "lower <= upper");
+    function esaDefect(lower: Float64, upper: Float64): Enclosure is
+        return enclosure(lower, upper);
+    end;
+
+    pragma Liquid_Requires(Contract => "m >= 8");
+    pragma Liquid_Ensures(Contract => "result <= m");
+    function krylovOrder(m: Int64): Int64 is
+        let order: Int64 := m;
+        return order;
+    end;
+end module body.

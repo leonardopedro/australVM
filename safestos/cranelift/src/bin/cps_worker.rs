@@ -503,14 +503,14 @@ struct RootCapability {
 
 thread_local! {
     static ROOT_CAPABILITIES: std::cell::RefCell<Vec<RootCapability>> =
-        std::cell::RefCell::new(Vec::new());
+        const { std::cell::RefCell::new(Vec::new()) };
     static GUEST_REGIONS: std::cell::RefCell<Vec<(u64, u64)>> =
-        std::cell::RefCell::new(Vec::new());
+        const { std::cell::RefCell::new(Vec::new()) };
     // The spans `--alloc` handed the guest. A string literal's bytes live here,
     // not in the mapped text, so the name check has to admit the host's own
     // allocations — bounded, and only ranges this process created.
     static HOST_RANGES: std::cell::RefCell<Vec<(u64, u64)>> =
-        std::cell::RefCell::new(Vec::new());
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// The `--alloc ADDR` host function: the module heap a CPS string/span literal
@@ -579,7 +579,7 @@ fn range_contains(start: u64, end: u64, ptr: u64, len: u64) -> bool {
 /// success.
 extern "C" fn cap_read_dispatch(handle: i64, name: u64, len: i64) -> i64 {
     const MAX_NAME: i64 = 4096;
-    if len < 0 || len > MAX_NAME {
+    if !(0..=MAX_NAME).contains(&len) {
         return -1;
     }
     let in_guest = GUEST_REGIONS.with(|regions| {
@@ -657,7 +657,8 @@ fn install_thunk(addr: u64, target: usize, flag: &str) -> Result<(), String> {
     unsafe {
         std::ptr::copy_nonoverlapping(code.as_ptr(), ptr.add(off), code.len());
     }
-    let rc = unsafe { libc::mprotect(ptr.cast(), PAGE as usize, libc::PROT_READ | libc::PROT_EXEC) };
+    let rc =
+        unsafe { libc::mprotect(ptr.cast(), PAGE as usize, libc::PROT_READ | libc::PROT_EXEC) };
     if rc != 0 {
         return Err(format!(
             "LFI-7005: cannot make the {flag} thunk at {addr:#x} executable"

@@ -652,8 +652,24 @@ let test_the_refinement_rows_report_an_enclosure _ =
              r.LiquidConstraints.dr_lo, r.LiquidConstraints.dr_hi))
           ranges
       in
+      (* P5's denominator is the number of `§6` range goals the leg *states*,
+         counted on the goal list, not on the declarations these rows are shaped
+         from. The two are produced by different paths (`generate`'s goal list
+         and `declared_ranges`), so a declaration either path drops is a
+         mismatch rather than a shorter row set that still adds up. *)
+      let stated =
+        match LiquidConstraints.generate prepared.Compiler.prepared_typed with
+        | None -> 0
+        | Some c ->
+            List.length
+              (List.filter
+                 (fun (g: LiquidConstraints.goal) ->
+                   contains g.LiquidConstraints.grule "\xc2\xa76 RANGE")
+                 c.LiquidConstraints.goals)
+      in
       let enclosures =
-        RefinementRows.enclosure_rows ~origin:"proved" triples
+        RefinementRows.enclosure_rows ~origin:"proved" ~declared:stated
+          triples
       in
       let rows =
         RefinementRows.merge ~enclosures
@@ -671,6 +687,43 @@ let test_the_refinement_rows_report_an_enclosure _ =
            "\"value\":\"Enclosure bump (n + 1)\",\
             \"lo\":\"-9223372036854775808\",\"hi\":\"9223372036854775807\",\
             \"origin\":\"proved\"")
+
+(* The producer-side completeness of P4 and P5, tested where the denominator
+   can disagree with the rows: one from the *builds* (a pass with nothing to
+   serialize has no row), one from the leg's *goal list* (a declaration the leg
+   never stated cannot be a row). Both are refused by the producer, before
+   `merge` could state them. *)
+let test_the_erasure_denominator_is_the_build _ =
+  let none =
+    RefinementRows.erasure_rows ~module_name:"Empty" ~pass:"cps"
+      ~annotated:[] ~stripped:[]
+  in
+  if none.RefinementRows.rows <> [] then
+    assert_failure "a pass with no function to serialize reported a row";
+  (match none.RefinementRows.coverage with
+   | `Assoc [] -> ()
+   | other ->
+       assert_failure
+         ("an empty erasure pass stated a denominator: "
+          ^ Yojson.Basic.to_string other));
+  (* The two builds have to measure the same population. *)
+  let (_, mono) = source_module ~name:"Erasure" erasure_functions in
+  let funcs, _ = Compiler_cps.compile_module_cps mono in
+  match
+    RefinementRows.erasure_rows ~module_name:"Erasure" ~pass:"cps"
+      ~annotated:funcs ~stripped:[]
+  with
+  | _ -> assert_failure "an erasure row compared two different populations"
+  | exception RefinementRows.Incomplete _ -> ()
+
+let test_the_enclosure_denominator_is_the_goal_list _ =
+  let one = [ ("M.f (n + 1)", Z.of_int 0, Z.of_int 255) ] in
+  (match RefinementRows.enclosure_rows ~origin:"proved" ~declared:1 one with
+   | { RefinementRows.rows = [ _ ]; coverage = `Assoc [ ("enclosures", _) ] } -> ()
+   | _ -> assert_failure "a declaration per stated goal was not accepted");
+  match RefinementRows.enclosure_rows ~origin:"proved" ~declared:2 one with
+  | _ -> assert_failure "a row set shorter than the leg's goal list was stated"
+  | exception RefinementRows.Incomplete _ -> ()
 
 let suite =
   "CpsLoopLowering" >::: [
@@ -703,6 +756,10 @@ let suite =
       >:: test_the_refinement_rows_report_an_erasure;
       "the refinement rows report the declared enclosure"
       >:: test_the_refinement_rows_report_an_enclosure;
+      "the erasure denominator is the build, not the rows"
+      >:: test_the_erasure_denominator_is_the_build;
+      "the enclosure denominator is the leg's goal list"
+      >:: test_the_enclosure_denominator_is_the_goal_list;
     ]
 
 let () = run_test_tt_main suite

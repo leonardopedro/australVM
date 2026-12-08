@@ -700,10 +700,146 @@ let test_t5_ignores_unrefined_parameters (_ : OUnit2.test_ctxt) =
   assert_bool "T5 fired for a parameter no contract refines"
     (run_t5 ~refined:[] body = None)
 
+(* ── UL3: the Tent2M ladder's §8 bounds, against the Rust leg ───────────────
+
+   `TentQ` is the leg's exact rationals (the representation `usmk::Rat` uses), so
+   the fixture parameters below are the Rust test's: `M = 8`, `γ = 1/2`, a
+   vector with weight `1` at `k = M` and `1/2` at `k = M + 1`, `q = 1/2`,
+   `tail = 0`, `Δ_cert = 1/10`, and `s_q = q/2`, `Ŝ_q = q` up to `n = 3`. *)
+module TentQ = LiquidConstraints.TentQ
+
+let tent_mirror_vector m =
+  List.init (2 * m) (fun k ->
+      if k < m then TentQ.zero
+      else if k = m then TentQ.one
+      else if k = m + 1 then TentQ.half
+      else TentQ.zero)
+
+let tent_bounds m =
+  let s = List.init 4 (fun k -> TentQ.make (Z.of_int k) (Z.of_int 2)) in
+  let s_hat = List.init 4 (fun k -> TentQ.of_int k) in
+  [
+    LiquidConstraints.tent_comm_bound ~index:0 ~m;
+    LiquidConstraints.tent_mirror_contract ~index:1 ~m ~gamma:TentQ.half
+      ~v:(tent_mirror_vector m);
+    LiquidConstraints.tent_mehler_order ~index:2 ~m;
+    LiquidConstraints.tent_u4_stopping ~index:3 ~m ~q_sirk:TentQ.half
+      ~tail:TentQ.zero ~delta_cert:(TentQ.make Z.one (Z.of_int 10));
+    LiquidConstraints.tent_c6_telescoping ~index:4 ~n:3 ~s ~s_hat;
+  ]
+
+(* `id<TAB>body` for every goal in a `.mlw` — the shape the Rust fixture is
+   written in, so the comparison is goal for goal rather than a substring test
+   that a missing goal would pass. *)
+let goal_lines (mlw : string) : string list =
+  List.filter_map
+    (fun line ->
+      let s = String.trim line in
+      if String.length s > 5 && String.sub s 0 5 = "goal " then
+        match String.index_opt s ':' with
+        | None -> None
+        | Some i ->
+            let id = String.sub s 5 (i - 5) in
+            let body = String.sub s (i + 2) (String.length s - i - 2) in
+            Some (id ^ "\t" ^ body)
+      else None)
+    (String.split_on_char '\n' mlw)
+
+(* The five bounds are `prob_kernel::usmk`'s, and the Rust leg has stated them
+   as Why3 goals since UL3 landed there. This leg re-derives the same figures
+   from the same formulas and emits the same goal set, and that claim is only
+   worth anything if the two are compared rather than described: `tent_fixture`
+   below is the Rust leg's pinned emission, and the emitter under test must
+   produce that goal set exactly. A figure that moves in either leg fails the
+   comparison, and the fixture is the kernel's, never this test's. *)
+
+let tent_mlw () =
+  LiquidConstraints.tent_mlw ~module_name:"TentSirk" (tent_bounds 8)
+
+(* The Rust leg's emission, pinned. These are the six goals
+   `cargo run -p prob_kernel --example tent2m_goals` prints (`id<TAB>body`), one
+   per `§8` bound — the commutator bound is an equality, so five bounds are six
+   goals — and the figures are `prob_kernel::usmk`'s: the `±1` commutator's
+   operator bound, the mirror-sector contraction on `M = 8, γ = 1/2`, the
+   Mehler/order floor at `M = 8`, the U4 stopping budget at `q = 1/2` (strictly
+   below `Δ_cert = 1/10`), and the C6 telescoped increment at `n = 3`.
+
+   A literal rather than a pinned file on purpose: this test reads no file, so
+   it cannot fail on a clean `_build` for a missing golden instead of for the
+   figure drift it exists to see. Regenerate by running that command and
+   pasting its output; it is `usmk`'s, never this test's. *)
+let tent_fixture =
+  [
+    "d0_tentcommmat_opbound_one_m_8_upper\t1 * 1 <= 1 * 1 /\\ 0 < 1 /\\ 0 < 1";
+    "d0_tentcommmat_opbound_one_m_8_lower\t1 * 1 <= 1 * 1 /\\ 0 < 1 /\\ 0 < 1";
+    ("d1_tentshiftinvert_mirror_bound_m_8_gamma_1_2_upper\t"
+     ^ "1733 * 289 <= 5 * 104329 /\\ 0 < 104329 /\\ 0 < 289");
+    ("d2_tent_usirk_order_mehler_feasible_m_8_upper\t"
+     ^ "1 * 262144 <= 117649 * 4 /\\ 0 < 4 /\\ 0 < 262144");
+    "d3_tent_usirk_u4_stopping_m_8_q_1_2_upper\t1 * 10 < 1 * 16 /\\ 0 < 16 /\\ 0 < 10";
+    "d4_tent_usirk_c6_bound_n_3_upper\t3 * 6 <= 19 * 2 /\\ 0 < 2 /\\ 0 < 6";
+  ]
+
+let test_tent2m_goals_match_the_rust_leg (_ : OUnit2.test_ctxt) =
+  assert_equal
+    ~printer:(fun lines -> String.concat "\n" lines)
+    ~msg:"the §8 goal set disagrees with the Rust leg's emission" tent_fixture
+    (goal_lines (tent_mlw ()))
+
+(* And the statements are true: every goal is a closed arithmetic fact, so "all
+   Valid" is a claim the emitted text can keep — and the one that matters. A
+   figure that is no longer the theorem's, or a relation that weakened the
+   stopping bound's strict `<` to `<=`, is Invalid here while it still parses,
+   which is why the parity test above and this one answer different questions.
+   Like the other prover lanes in this repository, an absent engine is a skip,
+   never a pass. *)
+let test_tent2m_goals_prove_under_why3 (_ : OUnit2.test_ctxt) =
+  if Sys.command "why3 --version >/dev/null 2>&1" <> 0 then
+    print_endline "SKIP: why3 not on PATH (the UL3 leg's goals are not proved here)"
+  else begin
+    let work = workdir () in
+    (try Unix.mkdir work 0o755 with _ -> ());
+    let path = Filename.concat work "TentSirk.mlw" in
+    write_file path (tent_mlw ());
+    let out = Filename.concat work "TentSirk.why3.out" in
+    let rc =
+      Sys.command
+        (Printf.sprintf "why3 prove -P z3 %s >%s 2>&1" (Filename.quote path)
+           (Filename.quote out))
+    in
+    let text = try read_file out with _ -> "" in
+    if contains ~needle:"No prover" text then
+      print_endline "SKIP: z3 is not configured for why3 on this host"
+    else
+      assert_bool
+        (Printf.sprintf "a §8 tent bound did not prove:\n%s" text)
+        (rc = 0)
+  end
+
+(* The Rust leg refuses these rather than weakening the statement to the
+   general `1/γ` bound or to `M < 8`; this leg refuses the same inputs, so a
+   parity failure on the figures cannot be papered over by stating a different
+   theorem. *)
+let test_tent2m_refuses_the_section_8_hypotheses (_ : OUnit2.test_ctxt) =
+  (match LiquidConstraints.tent_mehler_order ~index:0 ~m:4 with
+   | _ -> assert_failure "the order theorem was stated below M = 8"
+   | exception LiquidConstraints.Tent_domain _ -> ());
+  let v = tent_mirror_vector 8 in
+  let v = TentQ.one :: List.tl v in
+  match
+    LiquidConstraints.tent_mirror_contract ~index:0 ~m:8 ~gamma:TentQ.half ~v
+  with
+  | _ -> assert_failure "a vector with weight below M was stated as a mirror bound"
+  | exception LiquidConstraints.Tent_domain _ -> ()
+
 let suite =
   "LiquidVCTest" >::: [
     "golden_matches_emitter" >:: test_golden_matches_emitter;
     "golden_fold_matches_emitter" >:: test_golden_fold_matches_emitter;
+    "tent2m_goals_match_the_rust_leg" >:: test_tent2m_goals_match_the_rust_leg;
+    "tent2m_goals_prove_under_why3" >:: test_tent2m_goals_prove_under_why3;
+    "tent2m_refuses_the_section_8_hypotheses"
+    >:: test_tent2m_refuses_the_section_8_hypotheses;
     "goal_names_ignore_unrelated_declarations"
     >:: test_goal_names_ignore_unrelated_declarations;
     "callsite_obligation_is_stated" >:: test_callsite_obligation_is_stated;
