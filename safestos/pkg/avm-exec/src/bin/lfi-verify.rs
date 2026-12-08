@@ -143,6 +143,7 @@ fn outside_body_cell() -> (Vec<u8>, Vec<u8>) {
     b.extend_from_slice(caps);
     b.extend_from_slice(&(text_len as u32).to_le_bytes());
     b.extend_from_slice(&text);
+    b.extend_from_slice(&(text_len as u32).to_le_bytes()); // data_start: none
     b.extend_from_slice(&1u32.to_le_bytes()); // one symdef, 0..16
     b.extend_from_slice(&4u32.to_le_bytes());
     b.extend_from_slice(b"main");
@@ -171,6 +172,7 @@ fn cell(arch: &str, functions: Vec<AvceFn>, imports: Vec<String>) -> Vec<u8> {
     let avce = AvceDoc {
         arch: arch.to_string(),
         functions,
+        data: vec![],
         imports,
     };
     let caps = serde_json::json!({ "capabilities": [] });

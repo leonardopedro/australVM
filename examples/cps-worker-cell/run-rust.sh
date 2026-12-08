@@ -31,6 +31,13 @@
 # length); a name the root does not hold returns -1; and a Cedar policy that
 # withholds `Call:au_cap_read` is refused by name before any executor exists.
 #
+# A third object, `RustStr.rs`, names the file with its **own string
+# literal**. rustc puts the literal in `.rodata` and refers to it with the
+# `ADRP`/`ADD` pair, which the translator now carries as one data symbol in
+# the cell (`data=1`, three relocations). The load is given no `--cap-name`:
+# the name pointer is inside the mapped cell, which is what proves the data
+# region reached the image.
+#
 # Two negative controls bound the translator: an ELF that is not a relocatable
 # object (the worker executable) is refused by name, and an object whose
 # relocations a flat cell cannot express (`BadReloc.rs` reads a GOT-mediated
@@ -100,7 +107,7 @@ echo "== translate (avce-from-object)"
 report=$("$AVM_AVCE_FROM_OBJECT" "$WORK/RustConst.o" -o "$WORK/RustConst.avce")
 printf '  %s\n' "$report"
 case $report in
-  *"arch=aarch64 functions=1 imports=0 relocations=0"*) ;;
+  *"arch=aarch64 functions=1 data=0 imports=0 relocations=0"*) ;;
   *)
     echo "  [fail] the object did not translate to one import-free body" >&2
     exit 1
@@ -157,7 +164,7 @@ echo "  [ok] RustCapRead.o ($(stat -c%s "$WORK/RustCapRead.o") B)"
 report=$("$AVM_AVCE_FROM_OBJECT" "$WORK/RustCapRead.o" -o "$WORK/RustCapRead.avce")
 printf '  %s\n' "$report"
 case $report in
-  *"imports=1 relocations=1"*) ;;
+  *"data=0 imports=1 relocations=1"*) ;;
   *)
     echo "  [fail] the capability call did not translate to one import" >&2
     exit 1
@@ -202,6 +209,41 @@ if [ "$value" != -1 ]; then
   exit 1
 fi
 echo "  [ok] a missing name was refused (x0=-1)"
+
+echo "== data region (a Rust string literal read from the cell)"
+# The name is this object's own `.rodata` literal, so the ADRP/ADD pair is a
+# data-section relocation the cell now carries (`data=1`). The pointer the
+# entry passes to `au_cap_read` therefore names bytes inside the mapped cell,
+# not a host allocation: no `--cap-name` is given to the loader.
+"$AVM_RUSTC" "${rustc_args[@]}" -o "$WORK/RustStr.o" "$DIR/RustStr.rs"
+echo "  [ok] RustStr.o ($(stat -c%s "$WORK/RustStr.o") B)"
+report=$("$AVM_AVCE_FROM_OBJECT" "$WORK/RustStr.o" -o "$WORK/RustStr.avce")
+printf '  %s\n' "$report"
+case $report in
+  *"functions=1 data=1 imports=1 relocations=3"*) ;;
+  *)
+    echo "  [fail] the string literal did not translate to one data symbol" >&2
+    exit 1
+    ;;
+esac
+strdrv=$(sha256sum "$WORK/RustStr.avce" | cut -d' ' -f1)
+build=$("$AVM_PKG" --store "$WORK/store" build "$WORK/RustStr.avce" \
+  --sign "$SEED" --drv "$strdrv" --name rust-str --version 1.0.0 \
+  -o "$WORK/rust-str.avm")
+bytes=$(printf '%s' "$build" | sed -n 's/.*"cell_bytes":\([0-9]*\).*/\1/p')
+[ -n "$bytes" ] || { echo "run-rust.sh: build output unparsed: $build" >&2; exit 1; }
+echo "  [ok] rust-str.avm ($bytes B), drv=$strdrv"
+report=$("$AVM_PKG" --store "$WORK/store" load "$WORK/rust-str.avm" \
+  --policy "$ALLOW" --base 0x10000000 \
+  --cap-read "$CAP_READ" --cap-root "$caproot" \
+  --exec "$AVM_EXEC")
+value=$(printf '%s' "$report" | grep -o 'x0=-\{0,1\}[0-9]*' | head -1 | cut -d= -f2)
+if [ "$value" != 11 ]; then
+  echo "  [fail] the cell's own literal read $value bytes, probe.txt holds 11" >&2
+  printf '%s\n' "$report" >&2
+  exit 1
+fi
+echo "  [ok] probe.txt named by the cell's .rodata literal: x0=11"
 
 echo "== negative control (the import is gated by name)"
 set +e
@@ -270,3 +312,4 @@ echo "  [ok] an unsupported relocation was refused (exit $status)"
 echo
 echo "object: $WORK/RustConst.o   cell: $WORK/rust-const.avm   store: $WORK/store"
 echo "object: $WORK/RustCapRead.o  cell: $WORK/rust-cap-read.avm"
+echo "object: $WORK/RustStr.o      cell: $WORK/rust-str.avm"
