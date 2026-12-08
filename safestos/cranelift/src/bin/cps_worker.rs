@@ -169,7 +169,7 @@ const PROT_BTI: i32 = 0x10;
 const BTI_C: [u8; 4] = [0x5f, 0x24, 0x03, 0xd5];
 
 fn hex_bytes(raw: &str) -> Result<Vec<u8>, String> {
-    if raw.len() % 2 != 0 {
+    if !raw.len().is_multiple_of(2) {
         return Err("LFI-7003: the image text has an odd number of hex digits".into());
     }
     raw.as_bytes()
@@ -331,7 +331,11 @@ fn run_image(args: &[String], path: &str) -> Result<(), String> {
     let entry = symbols
         .get(&entry_name)
         .ok_or_else(|| format!("LFI-7003: the image declares no entry `{entry_name}`"))?;
-    let entry = hex_addr(entry.as_str().ok_or("LFI-7003: an entry address is not a string")?)?;
+    let entry = hex_addr(
+        entry
+            .as_str()
+            .ok_or("LFI-7003: an entry address is not a string")?,
+    )?;
 
     let mut providers = Vec::new();
     if let Some(list) = value["providers"].as_array() {
@@ -353,8 +357,8 @@ fn run_image(args: &[String], path: &str) -> Result<(), String> {
     // The loader marks an image whose entries all carry a `bti c` pad. The
     // flag is not trusted blindly: every declared symbol must start with the
     // pad, or mapping PROT_BTI would fault at the first instruction.
-    let bti = std::env::var("AVM_CELL_BTI").as_deref() == Ok("1")
-        || value["bti"].as_bool() == Some(true);
+    let bti =
+        std::env::var("AVM_CELL_BTI").as_deref() == Ok("1") || value["bti"].as_bool() == Some(true);
     if bti && cfg!(target_arch = "aarch64") {
         let missing: Vec<&String> = symbols
             .iter()
@@ -404,8 +408,7 @@ fn run_image(args: &[String], path: &str) -> Result<(), String> {
                 f(*a)
             }
             [a, b] => {
-                let f: unsafe extern "C" fn(i64, i64) -> i64 =
-                    std::mem::transmute(entry as usize);
+                let f: unsafe extern "C" fn(i64, i64) -> i64 = std::mem::transmute(entry as usize);
                 f(*a, *b)
             }
             [a, b, c] => {
@@ -418,11 +421,7 @@ fn run_image(args: &[String], path: &str) -> Result<(), String> {
                     std::mem::transmute(entry as usize);
                 f(*a, *b, *c, *d)
             }
-            _ => {
-                return Err(
-                    "LFI-7003: the CPS one-word ABI passes at most four arguments".into()
-                )
-            }
+            _ => return Err("LFI-7003: the CPS one-word ABI passes at most four arguments".into()),
         }
     };
     println!(
