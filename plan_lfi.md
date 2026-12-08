@@ -570,9 +570,9 @@ Remaining:
 
 Remaining (found while measuring the above):
 - Address form is still a 64-bit absolute value; the 32-bit `uxtw` offset and
-  `x21` base are L5. `select_spectre_guard` lowers to `csel` + a speculation
-  barrier on AArch64, but whether that is `csdb` in this backend is checked in
-  L4 via `clif_dump`, not assumed.
+  `x21` base are L5. The speculation barrier behind `select_spectre_guard` is
+  measured now (see L4): the backend emitted a bare `csel` until
+  `apply_isa_hardening` set the aarch64 `use_csdb` setting.
 - The override makes an interleaved compile *correct*, not *serialised*: two
   compiles still share `arenas()` and the active-arena pointer, so a module
   entered while another thread allocates from its own region is fine, but the
@@ -580,6 +580,26 @@ Remaining (found while measuring the above):
 
 ### L4 — AArch64 hardening and the second net (started)
 Done:
+- **`select_spectre_guard` is measured, not assumed, and it needed a setting
+  (2026-12-08).** The open question was whether the checked clamp's guard
+  lowers to `csdb` in this backend. `clif_dump` cannot answer it — it prints
+  CLIF, where the guard and a plain select are the same instruction — so the
+  answer is read from the emitted AArch64 text:
+  `cell_capture`'s `aarch64_spectre_guard_clamp_carries_a_csdb_barrier`
+  compiles `__sandbox_load` for `aarch64-unknown-linux-gnu` through
+  `CaptureModule` and disassembles the captured bytes by word. Before the fix
+  it measured `movz/movz/sub/cmp/csel/ldr/ret` — a select, no barrier: 0.138's
+  `use_csdb` aarch64 ISA setting defaults off, so `select_spectre_guard`
+  lowered to a bare `csel`. `apply_isa_hardening` now sets `use_csdb=true` for
+  every AArch64 target (it changes only code containing a guard, so a module
+  without one keeps its bytes), and a Cranelift whose ISA has no such setting
+  refuses instead of compiling the clamp unbarriered; the test now requires
+  `csel` immediately followed by `csdb` (0xD503229F), and the same test is its
+  own negative control — it failed on the pre-fix build with exactly the
+  `csel`-only dump. `verify-invariants` pins the setting's place in
+  `apply_isa_hardening` and the test's existence (`LFI: the checked clamp's
+  spectre guard is a barrier, not a bare csel`), because the gate runs no cargo
+  suite.
 - The generated CLIF is audited before `define_function`:
   `audit_direct_calls` refuses any `CallIndirect` with `LFI-4001`, because the
   lowering emits direct, named calls only.

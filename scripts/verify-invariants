@@ -4129,6 +4129,17 @@ check "LFI: the admission walk refuses indirect dispatch (LFI-4001)" \
 check "LFI: the pinned register is reserved in the shared flags every JIT builder uses (L5)" \
     bash -c "awk '/pub fn hardened_flags/,/^}/' '$repo_root/safestos/cranelift/src/lib.rs' | grep -q 'enable_pinned_reg'"
 
+# L4: `select_spectre_guard` is not a barrier by itself. Measured in
+# `cell_capture`'s `aarch64_spectre_guard_clamp_carries_a_csdb_barrier`: with
+# the aarch64 `use_csdb` setting off (its default) the checked clamp compiles
+# to `sub/cmp/csel/ldr`, and only with it on does a `csdb` follow the `csel`.
+# The behavioural half is that Rust test; this pin is what keeps the ISA
+# setting from being dropped out of `apply_isa_hardening`, which every JIT,
+# module and capture builder goes through.
+check "LFI: the checked clamp's spectre guard is a barrier, not a bare csel (L4)" \
+    bash -c "awk '/pub fn apply_isa_hardening/,/^}/' '$repo_root/safestos/cranelift/src/lib.rs' | grep -q '\"use_csdb\"' \
+        && grep -q 'fn aarch64_spectre_guard_clamp_carries_a_csdb_barrier' '$repo_root/safestos/cranelift/tests/cell_capture.rs'"
+
 # L5 wiring: reserving x21 is only half the adaptation. The entry trampoline
 # must put the arena base there (inline asm, because LLVM does not know x21 is
 # reserved), ModuleHost must enter through it, and the sandbox clamp must read
