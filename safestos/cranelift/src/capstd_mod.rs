@@ -3272,6 +3272,9 @@ mod fs_tests {
         // still names it and lists it (empty), and a write is refused by the
         // kernel rather than silently landing in a new directory at the path.
         let reopened = caps.open_root(1).unwrap();
+        // Both the handle opened before the removal and one opened after it
+        // name the same descriptor, so neither sees the path disappear.
+        assert!(caps.list(handle, "fs_mod", "").unwrap().is_empty());
         assert!(caps.list(reopened, "fs_mod", "").unwrap().is_empty());
         assert!(matches!(
             caps.write(reopened, "fs_mod", "kept.txt", b"kept"),
