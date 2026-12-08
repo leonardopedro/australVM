@@ -18,11 +18,22 @@
 # Bounds are unchanged: `W3_DRIFT_CASE_TIMEOUT` (900 s) per gate run inside the
 # sweep names the stuck case, the sweep's step 150 min / job 240 min, and the
 # lane job 180 min.
+#
+# Two slots, twelve hours apart. GitHub runs `schedule` events best-effort, and
+# this repository is served well behind the slot: `umbrella-schedule-check`'s
+# 20:00 UTC cron landed at 01:27, 01:43 and 06:38 on 2026-12-06/07/08 (5 h 27 m
+# to 10 h 38 m late), and the weekly lanes 10 h 20 m late. One slot would
+# occasionally be pushed past the day it was meant to gate; a second chance at
+# 14:00 UTC keeps a daily verdict without paying for it on every push. Two runs
+# on one day are harmless — the concurrency group serialises them and
+# `cancel-in-progress` is off, so the later one waits instead of killing the
+# earlier.
 name: Nightly gate
 
 on:
   schedule:
-    - cron: "0 2 * * *" # nightly 02:00 UTC against master
+    - cron: "0 2 * * *" # primary slot, 02:00 UTC
+    - cron: "0 14 * * *" # second chance, 14:00 UTC — a slot can slip by hours
   workflow_dispatch:
 
 # `make bridge` defaults to `cargo build --offline` (see `build-and-test.yml`:
