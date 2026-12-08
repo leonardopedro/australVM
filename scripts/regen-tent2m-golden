@@ -1,0 +1,73 @@
+#!/usr/bin/env bash
+# regen-tent2m-golden — re-pin the Tent2M §8 goal set from the Rust leg.
+#
+# `lib/liquid/golden/tent2m-goals.txt` is not this repository's emission: it is
+# `prob_kernel`'s, one `id<TAB>body` per goal, printed by
+# `cargo run -p prob_kernel --example tent2m_goals` in `../unfer`. `lib/liquid/dune`
+# generates the `Tent2mGolden` module from that file, and `test/LiquidVCTest.ml`
+# compares this leg's own goal set against it — so the figures have to be the
+# Rust leg's, and replacing them means asking that leg again rather than editing
+# the file. This script is that one command.
+#
+# Usage: scripts/regen-tent2m-golden [--check]
+#
+#   (no argument)  run the example and write the golden
+#   --check        run it and fail if the golden is stale, leaving the tree
+#                  alone (the shape a CI gate would use)
+#
+# `UNFER` overrides the sibling checkout's location (default: the repository
+# next to this one).
+set -euo pipefail
+
+ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+GOLDEN="$ROOT/lib/liquid/golden/tent2m-goals.txt"
+UNFER=${UNFER:-$(cd "$ROOT/.." && pwd)/unfer}
+
+check=0
+for arg in "$@"; do
+  case "$arg" in
+    --check) check=1 ;;
+    -h | --help)
+      sed -n '2,20p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+      exit 0
+      ;;
+    *)
+      echo "regen-tent2m-golden: unknown argument: $arg" >&2
+      exit 2
+      ;;
+  esac
+done
+
+if [ ! -f "$UNFER/prob_kernel/Cargo.toml" ]; then
+  echo "regen-tent2m-golden: no prob_kernel at $UNFER (set UNFER to the checkout)" >&2
+  exit 1
+fi
+
+tmp=$(mktemp)
+trap 'rm -f "$tmp"' EXIT
+
+# The example prints the goal set and nothing else, so its stdout *is* the file.
+(cd "$UNFER" && cargo run -q -p prob_kernel --example tent2m_goals) >"$tmp"
+
+# A cargo that failed, or an example that printed nothing, must not blank the
+# golden: every line is `id<TAB>body` with both sides non-empty.
+goals=$(grep -c $'\t' "$tmp" || true)
+if [ "$goals" -eq 0 ]; then
+  echo "regen-tent2m-golden: the example emitted no \`id<TAB>body\` line" >&2
+  exit 1
+fi
+if ! awk -F'\t' 'NF < 2 || $1 == "" || $2 == "" { exit 1 }' "$tmp"; then
+  echo "regen-tent2m-golden: the example emitted a line that is not \`id<TAB>body\`" >&2
+  exit 1
+fi
+
+if [ "$check" -eq 1 ]; then
+  if ! diff -u "$GOLDEN" "$tmp"; then
+    echo "regen-tent2m-golden: the golden is stale; run scripts/regen-tent2m-golden" >&2
+    exit 1
+  fi
+  echo "regen-tent2m-golden: golden matches the Rust leg ($goals goal(s))"
+else
+  cp "$tmp" "$GOLDEN"
+  echo "regen-tent2m-golden: wrote $GOLDEN ($goals goal(s))"
+fi
