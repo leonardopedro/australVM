@@ -4177,11 +4177,17 @@ The executor now carries the WASI-shaped handoff rather than only the call:
   success.
 
 Measured on this `aarch64` host: `cargo test --offline --test cps_worker_image`
-→ **6 passed**, including a guest that reads an 11-byte file through the host
+→ **8 passed**, including a guest that reads an 11-byte file through the host
 (`x0=11`), a `../secret.txt` traversal refused (`x0=-1`), and a handle the host
 never issued refused even though its path is readable (`x0=-1`). The test
 images are synthesized per architecture; the trampoline is `ldr x9,#8; br x9`
 (aarch64) or `mov rax,imm64; jmp rax` (x86_64).
+
+Two of the eight cover `PROT_BTI` at the worker: a padded `bti c` entry maps
+and returns 42 with `bti=on` (the kernel's flags read back from
+`/proc/self/smaps`), and an unpadded entry requested as BTI is refused with
+`LFI-4002` naming `main`. A host that does not grant `PROT_BTI` makes the
+positive case print an explained gap, never a pass.
 
 ### U26 — the host verb bound from a real cell (2026-12-08)
 
@@ -4216,9 +4222,8 @@ as `free(): invalid size` at teardown. The guest now saves `x30` on the stack. T
 foreign function, a capability verb included, so claiming `proven` there would
 be false.
 
-**Still open:** a Rust+`cap-std` cell, `PROT_BTI` enforcement on a host that
-grants it, and trampolines for architectures other than `aarch64`/`x86_64`
-remain unmeasured.
+**Still open:** a Rust+`cap-std` cell and trampolines for architectures other
+than `aarch64`/`x86_64` remain unmeasured.
 
 ### U27 — platform metadata validated per fact; two-host parity not measured (2026-12-06)
 

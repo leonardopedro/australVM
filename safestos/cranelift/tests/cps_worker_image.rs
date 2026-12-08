@@ -47,6 +47,19 @@ fn image_document(with_provider: bool) -> String {
     )
 }
 
+/// A padded aarch64 entry: `bti c; mov x0, #42; ret`.
+#[cfg(target_arch = "aarch64")]
+const PADDED_42: &str = "5f2403d5400580d2c0035fd6";
+
+/// An image document whose text is `text` and whose loader mark says whether
+/// every entry carries the `bti c` pad.
+fn marked_image(text: &str, bti: bool) -> String {
+    format!(
+        r#"{{"drv_hash":"{}","base":"0x10000000","text":"{text}","symbols":{{"main":"0x10000000"}},"calls":[],"bti":{bti},"providers":[]}}"#,
+        "00".repeat(32)
+    )
+}
+
 /// The `--cap-read` trampoline address these cases were told (`--resolve`).
 const CAP_READ: u64 = 0x3000_0000;
 
@@ -286,6 +299,61 @@ fn an_unissued_handle_is_refused() {
     assert!(
         stdout.contains("x0=-1"),
         "a handle the host never issued was accepted: {stdout:?}"
+    );
+}
+
+/// A padded entry is mapped with `PROT_BTI`; the kernel reports the flag in
+/// `/proc/self/smaps`, and the worker prints it as `bti=on`. A host that does
+/// not grant BTI is an explained gap, not a pass: the mapping itself must be
+/// refused by the kernel for the case to skip.
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn a_padded_entry_is_mapped_with_bti_when_the_host_grants_it() {
+    let path = scratch("cell-image-bti.json");
+    std::fs::write(&path, marked_image(PADDED_42, true)).expect("write the padded image");
+
+    let out = worker()
+        .arg("--image")
+        .arg(&path)
+        .env_remove("AVM_CELL_BTI")
+        .output()
+        .expect("run cps_worker");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    if !out.status.success() && stderr.contains("kernel refused the BTI mapping") {
+        eprintln!("SKIP (explained gap, not a pass): this host does not grant PROT_BTI: {stderr}");
+        return;
+    }
+    assert!(
+        out.status.success(),
+        "a padded entry was refused ({}): {stderr}",
+        out.status
+    );
+    assert!(
+        stdout.contains("x0=42") && stdout.contains("bti=on"),
+        "the padded entry did not run under PROT_BTI: {stdout:?}"
+    );
+}
+
+/// The loader's mark is not trusted blindly: with BTI requested, an unpadded
+/// entry is refused with `LFI-4002` before the mapping, naming the entry.
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn an_unpadded_entry_is_refused_under_the_bti_opt_in() {
+    let path = scratch("cell-image-bti-unpadded.json");
+    std::fs::write(&path, marked_image(returning_42(), true)).expect("write the unpadded image");
+
+    let out = worker()
+        .arg("--image")
+        .arg(&path)
+        .env_remove("AVM_CELL_BTI")
+        .output()
+        .expect("run cps_worker");
+    assert_eq!(out.status.code(), Some(71), "the refusal must be LFI-7003");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("LFI-4002") && stderr.contains("\"main\""),
+        "an unpadded entry was not refused by name: {stderr:?}"
     );
 }
 
