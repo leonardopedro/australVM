@@ -179,15 +179,23 @@ axiom the_range_ends_above_the_value (r: Row) (h: $ enclosed r $):
 
 -- ── This build's rows ──────────────────────────────────────────────
 term erasure_0: Row;
+term erasure_1: Row;
+term erasure_2: Row;
 term pass_row: Row;
 axiom erased_0: $ erased erasure_0 $;
+axiom erased_1: $ erased erasure_1 $;
+axiom erased_2: $ erased erasure_2 $;
 
 -- ── The clauses, instantiated ──────────────────────────────────────
 pub theorem p4_an_erased_row_emits_same_bytes (r: Row)
   (h: $ erased r $):
   $ ieq (bytes r) (ghost_bytes r) $ = '(an_erased_row_emits_the_same_bytes (h));
--- Erasure annotations: the cps pass emits 76 bytes annotated and stripped
+-- Erasure.nudge: the cps pass emits 57 bytes annotated and stripped
 pub theorem erasure_0_emits_the_same_bytes: $ ieq (bytes erasure_0) (ghost_bytes erasure_0) $ = '(p4_an_erased_row_emits_same_bytes (erased_0));
--- the emit pass allocates 576 bytes
+-- Erasure.bump: the cps pass emits 77 bytes annotated and stripped
+pub theorem erasure_1_emits_the_same_bytes: $ ieq (bytes erasure_1) (ghost_bytes erasure_1) $ = '(p4_an_erased_row_emits_same_bytes (erased_1));
+-- Erasure.step: the cps pass emits 173 bytes annotated and stripped
+pub theorem erasure_2_emits_the_same_bytes: $ ieq (bytes erasure_2) (ghost_bytes erasure_2) $ = '(p4_an_erased_row_emits_same_bytes (erased_2));
+-- the emit pass allocates 2880 bytes
 pub theorem arena_row_is_not_negative: $ le zero (arena pass_row) $ = '(le_zero);
 pub theorem arena_is_not_negative: $ le zero arena_cap $ = '(le_zero);

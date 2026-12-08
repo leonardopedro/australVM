@@ -13,8 +13,9 @@ placement plan the compiler already built (`plan_json`), so the certificate
 cannot disagree with the plan about a tile. `RefinementRows.erasure_rows` reports P4's row from a **pair of builds**: the
 serialized CPS a build emits and the serialized CPS the same build emits with
 the TRL-U annotations stripped (`CpsGen.serialize_functions`, the artifact the
-JIT decodes), so the row is the erasure measurement per pass rather than a
-second reading of the types. P5's rows come from the **Liquid (Why3) leg**:
+JIT decodes), so the rows are the erasure measurement per pass, one per function
+of the pass's population, rather than a second reading of the types. P5's rows
+come from the **Liquid (Why3) leg**:
 `LiquidConstraints.declared_ranges` reads the `§6` range goals back as data —
 the bound pair is the same `LiquidInfer.int_bounds_of_ty` figure the `.mlw`
 states — and `RefinementRows.enclosure_rows` shapes them.
@@ -68,8 +69,12 @@ state P6 rather than inventing a bound.
      "release": "rs_maybe__adapter__free", "edges": 1, "settled": true}
   ],
   "erasures": [
-    {"clause": "P4", "value": "Erasure annotations", "pass": "cps",
-     "bytes": 76, "ghost_bytes": 76}
+    {"clause": "P4", "value": "Erasure.nudge", "pass": "cps",
+     "bytes": 57, "ghost_bytes": 57},
+    {"clause": "P4", "value": "Erasure.bump", "pass": "cps",
+     "bytes": 77, "ghost_bytes": 77},
+    {"clause": "P4", "value": "Erasure.step", "pass": "cps",
+     "bytes": 173, "ghost_bytes": 173}
   ],
   "enclosures": [
     {"clause": "P5", "value": "Enclosure bump (n + 1)",
@@ -79,7 +84,7 @@ state P6 rather than inventing a bound.
   "coverage": {
     "loops": {"visited": 1, "rows": 1, "uncountable": 0},
     "releases": {"sites": 1, "rows": 1},
-    "erasures": {"rows": 1},
+    "erasures": {"pass": "cps", "functions": 3, "rows": 3},
     "enclosures": {"rows": 1}
   }
 }
@@ -104,11 +109,17 @@ state P6 rather than inventing a bound.
   two rather than pairing one consumption with a double release. The source
   half (`uses`) is `linearity_certificate.mm0`'s timeline, not this file. A
   value with no release produces **no row**.
-* `erasures` — one row per (module, pass) where a stripped build exists. `pass`
-  names the stage the two figures are taken at (`cps` is the layer where a
-  type-level annotation would have to become a runtime value to survive), and
-  `bytes`/`ghost_bytes` are the serialized lengths. The script refuses the row
-  when the two differ: that difference *is* an annotation reaching codegen.
+* `erasures` — one row per (module, pass, function) where a stripped build
+  exists. The example above is the committed `Erasure` fixture, whose pass
+  carries three functions, so the group is three rows with three different
+  figures — a one-function pass could not tell this schema from one row per
+  pass. `pass` names the stage the two figures are taken at (`cps` is the
+  layer where a type-level annotation would have to become a runtime value to
+  survive); `value` names the function; `bytes`/`ghost_bytes` are that
+  function's share of the serialized artifact (the build's figure minus the
+  header both builds share, so the header is counted once in the totals and not
+  into every row). The script refuses the row when the two differ: that
+  difference *is* an annotation reaching codegen.
 * `coverage` — the denominator each producer measured, per clause, taken from
   a traversal *other than* the one that produced the rows. `loops` states
   `visited` (`RefinementRows.count_loops`'s figure: every `while` the shape-only
@@ -118,10 +129,15 @@ state P6 rather than inventing a bound.
   `releases` states the release `sites` — `count_discards`'s count of the
   lowering's `Discard` statements, refused unless the producing walk saw the
   same number — and the `rows` that name them; a value released twice is one
-  row, so `rows <= sites`. `erasures` states `count_passes`'s population: a pass
-  is one row exactly when the build has something to serialize, and the
-  annotated and stripped builds must have the same function population to be
-  compared at all. `enclosures` states the number of `§6` range goals the
+  row, so `rows <= sites`. `erasures` states `population`'s figure — the pass's
+  `functions`, read from the build's function list — and the annotated and
+  stripped builds must have the same population (same names, same order) to be
+  compared at all, so a function the stripped build dropped is a short row
+  denominator rather than a smaller `ghost_bytes` total that reads as an
+  annotation reaching codegen. The rows also have to add back up to the build's
+  serialized length once the shared header is added, so a function the artifact
+  carries but the row set omits is refused too. `enclosures` states the number
+  of `§6` range goals the
   Liquid leg *stated* (`LiquidConstraints.generate`'s goal list), not the
   declarations the rows are shaped from, so a declaration the leg never stated
   cannot be reported as a row. The producers raise `RefinementRows.Incomplete`
@@ -173,8 +189,9 @@ uninterpreted — that is the ground edge above). P1's rows cover the
 literal-endpoint case only: a loop toward a runtime bound is `Totality` rule 1's
 shape, and its count is not a number. P2's row is the target half only: which
 source consumption the edge belongs to is the certificate's timeline, not this
-report. P4's row is taken at the pass a serialization exists for, so it does not
-claim byte-indifference for the AST-only stages. P5's row records the *declared*
+  report. P4's rows are taken at the pass a serialization exists for, one per
+  function of that pass's population, so they do not claim byte-indifference for
+  the AST-only stages. P5's row records the *declared*
 range and its arithmetic consequence; the enclosure itself is inherited from the
 `origin`, not proved here.
 

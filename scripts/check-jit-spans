@@ -1,0 +1,110 @@
+#!/usr/bin/env bash
+# check-jit-spans — span construction and indexing, executed by the JIT.
+#
+# `test-programs/runner.py` compiles a module and runs the *C* output, and the
+# CPS fixtures are compile-only: neither executes the lowered span code. This
+# check compiles `examples/jit-spans/Spans.aum` with `--use-cps-jit`, hosts it
+# through `modhost`, and diffs the numbers the program prints, so the pieces
+# the plan lists are measured at run time:
+#
+#   - `span`/`spanWrite` build a span through the bridge's `au_make_span`
+#     (the C backend's by-value `au_span_t` is not what the JIT sees);
+#   - a write through `Span![…]` and reads through `Span[…]` are address
+#     arithmetic + one load/store per element;
+#   - `&!ptr` / `&ptr` are real borrow cells, so the pointer the span is built
+#     from is read back out of the reference instead of the buffer's first word;
+#   - `printLn` runs through `au_printf`.
+#
+# The module is hosted with an arena, so the compile uses `--lfi-sandbox`:
+# `modhost` refuses raw `Deref`/`Store`/`__slot_get` (LFI-3002).
+#
+#   scripts/check-jit-spans
+#   AUSTRAL_BIN=… JIT_SPANS_MODHOST=… scripts/check-jit-spans
+#
+# Exit: 0 the program printed the expected numbers; 1 a step failed; 2 the
+# compiler, bridge .so or modhost is not built here (an explained `[gap]`).
+set -u
+
+root="$(cd "$(dirname "$0")/.." && pwd)"
+source_file="$root/examples/jit-spans/Spans.aum"
+
+austral="${AUSTRAL_BIN:-$root/austral}"
+bridge="$root/libaustral_cranelift_bridge.so"
+[ -f "$bridge" ] || bridge="$root/safestos/cranelift/target/release/libaustral_cranelift_bridge.so"
+bridge_dir="$(dirname "$bridge")"
+
+modhost="${JIT_SPANS_MODHOST:-}"
+if [ -z "$modhost" ]; then
+    for candidate in "$root/modhost" "$root/safestos/cranelift/target/release/modhost" \
+        "$root/safestos/cranelift/target/debug/modhost"; do
+        if [ -x "$candidate" ]; then modhost="$candidate"; break; fi
+    done
+fi
+
+missing=""
+[ -x "$austral" ] || missing="$missing austral"
+[ -f "$bridge" ] || missing="$missing bridge-so"
+[ -n "$modhost" ] && [ -x "$modhost" ] || missing="$missing modhost"
+if [ -n "$missing" ]; then
+    echo "[gap] check-jit-spans: not built here:$missing (make all / make bridge, or AUSTRAL_BIN/JIT_SPANS_MODHOST)" >&2
+    exit 2
+fi
+
+# Twice the module's 24-byte buffer, so the arena ceiling is never the thing
+# that stops the program.
+sandbox_base=4294967296
+sandbox_limit=8388608
+
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+
+export LD_LIBRARY_PATH="$bridge_dir${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+
+cat >"$work/module.toml" <<'EOF'
+[module]
+name = "jit_spans"
+version = "0.1.0"
+archetypes = ["austral_cps"]
+archetype = "austral_cps"
+entry = "main"
+
+[limits]
+fuel = 1000000
+arena_bytes = 8388608
+
+[grants]
+kernel = []
+EOF
+
+if ! (
+    cd "$work" &&
+        AVM_SANDBOX_BASE="$sandbox_base" AVM_SANDBOX_LIMIT="$sandbox_limit" \
+            "$austral" compile "$source_file" --entrypoint=JitSpans:main \
+            --use-cps-jit --target-type=c --emit-cps=module.cps \
+            --output=module.c --allow-all --lfi-sandbox
+) >"$work/compile.log" 2>&1; then
+    echo "[fail] check-jit-spans: the module did not compile" >&2
+    sed 's/^/       /' "$work/compile.log" | tail -12 >&2
+    exit 1
+fi
+
+if ! "$modhost" host "$work" --call main >"$work/run.log" 2>&1; then
+    echo "[fail] check-jit-spans: the hosted module did not return successfully" >&2
+    sed 's/^/       /' "$work/run.log" | tail -12 >&2
+    exit 1
+fi
+
+# The program prints 5, 6, 7 (seeded then read back through both span forms)
+# and 11 (a write through the mutable span, read at index 0). modhost adds its
+# own `loaded`/`main:` lines, so compare only the bare integers, in order.
+expected="$(printf '5\n6\n7\n11')"
+actual="$(grep -E '^-?[0-9]+$' "$work/run.log" || true)"
+if [ "$actual" != "$expected" ]; then
+    echo "[fail] check-jit-spans: the JIT run printed unexpected numbers" >&2
+    echo "       expected: $(printf '%s' "$expected" | tr '\n' ' ')" >&2
+    echo "       actual:   $(printf '%s' "$actual" | tr '\n' ' ')" >&2
+    sed 's/^/       /' "$work/run.log" | tail -12 >&2
+    exit 1
+fi
+
+echo "[pass] check-jit-spans: span construction, indexing and the borrow cell run in the JIT ($(printf '%s' "$actual" | tr '\n' ' ' | sed 's/ $//'))"

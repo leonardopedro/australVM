@@ -52,7 +52,9 @@ fn image_document(with_provider: bool) -> String {
 const PADDED_42: &str = "5f2403d5400580d2c0035fd6";
 
 /// An image document whose text is `text` and whose loader mark says whether
-/// every entry carries the `bti c` pad.
+/// every entry carries the `bti c` pad. Only the BTI cases below use it, and
+/// they are aarch64-only, so the helper is too (otherwise it is dead code).
+#[cfg(target_arch = "aarch64")]
 fn marked_image(text: &str, bti: bool) -> String {
     format!(
         r#"{{"drv_hash":"{}","base":"0x10000000","text":"{text}","symbols":{{"main":"0x10000000"}},"calls":[],"bti":{bti},"providers":[]}}"#,

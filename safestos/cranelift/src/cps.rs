@@ -792,6 +792,96 @@ fn check_call_permission(caller: &str, module_name: &str, callee: &str) -> Resul
     crate::auth::check(&principal, "Call", callee)
 }
 
+/// A width-typed memory access: the lowering names the width and the extension
+/// in the symbol because the operand list is runtime `Value`s here, not the
+/// constants the OCaml side wrote. `Span[Nat8]`/`Span[Int32]` elements need
+/// this: the plain `Deref`/`Store` opcodes and `__sandbox_load`/
+/// `__sandbox_store` move eight bytes, so a narrow element wrote over its
+/// neighbours and read as a value that compared unequal to its literal.
+#[derive(Clone, Copy)]
+struct TypedMemOp {
+    width: u8,
+    signed: bool,
+    sandbox: bool,
+    store: bool,
+}
+
+fn typed_mem_op(name: &str) -> Option<TypedMemOp> {
+    let (sandbox, rest) = match name.strip_prefix("__sandbox_") {
+        Some(rest) => (true, rest),
+        None => (false, name.strip_prefix("__")?),
+    };
+    let (store, rest) = match rest.strip_prefix("store") {
+        Some(rest) => (true, rest),
+        None => (false, rest.strip_prefix("load_")?),
+    };
+    if store {
+        let width = match rest {
+            "8" => 1,
+            "16" => 2,
+            "32" => 4,
+            _ => return None,
+        };
+        return Some(TypedMemOp { width, signed: false, sandbox, store });
+    }
+    let (signed, digits) = match rest.strip_prefix('i') {
+        Some(d) => (true, d),
+        None => (false, rest.strip_prefix('u')?),
+    };
+    let width = match digits {
+        "8" => 1,
+        "16" => 2,
+        "32" => 4,
+        _ => return None,
+    };
+    Some(TypedMemOp { width, signed, sandbox, store })
+}
+
+fn mem_type(width: u8) -> Type {
+    match width {
+        1 => types::I8,
+        2 => types::I16,
+        4 => types::I32,
+        _ => types::I64,
+    }
+}
+
+/// Emit one `typed_mem_op`: clamp the address when the name is a sandbox one
+/// (the same `select_spectre_guard` the eight-byte intrinsics use), load and
+/// extend, or narrow and store. The value is always an i64 word, which is how
+/// every scalar lives in this model; only memory traffic is narrower.
+fn emit_typed_mem(
+    mgr: &mut BlockManager,
+    name: &str,
+    args: &[Value],
+) -> Result<Value, String> {
+    let op = typed_mem_op(name)
+        .ok_or_else(|| format!("not a width-typed memory op: {name}"))?;
+    let addr = if op.sandbox {
+        if sandbox_region().is_none() {
+            return Err(format!(
+                "LFI-3001: {name} compiled with no sandbox region configured \
+                 (call set_sandbox_region first)"
+            ));
+        }
+        sandbox_clamp_addr(mgr, args[0])
+    } else {
+        args[0]
+    };
+    let ty = mem_type(op.width);
+    if op.store {
+        let val = mgr.builder.ins().ireduce(ty, args[1]);
+        mgr.builder.ins().store(MemFlagsData::new(), val, addr, 0);
+        return Ok(mgr.builder.ins().iconst(types::I64, 0));
+    }
+    let raw = mgr.builder.ins().load(ty, MemFlagsData::new(), addr, 0);
+    if op.signed {
+        Ok(mgr.builder.ins().sextend(types::I64, raw))
+    } else {
+        Ok(mgr.builder.ins().uextend(types::I64, raw))
+    }
+}
+
 /// Intrinsics that `emit_expr` / `emit_stmt_list` lower by indexing `args`
 /// directly. A body that names one with too few operands is malformed: refuse
 /// it here, before any operand is emitted, instead of panicking on the missing
@@ -801,6 +891,16 @@ fn check_intrinsic_arity(name: &str, arg_count: u32) -> Result<(), String> {
         return Err(format!(
             "__word_sub64 needs exactly 2 operands, got {arg_count}"
         ));
+    }
+    if let Some(op) = typed_mem_op(name) {
+        let want = if op.store { 2 } else { 1 };
+        if arg_count as usize != want {
+            return Err(format!(
+                "{} needs exactly {} operand(s), the call declares {}",
+                name, want, arg_count
+            ));
+        }
+        return Ok(());
     }
     let min = match name {
         "__slot_get" | "__ptr_slot_get" => 2,
@@ -1184,6 +1284,10 @@ fn emit_expr<M: Module>(
                     .builder
                     .ins()
                     .load(types::I64, MemFlagsData::new(), args[0], 0));
+            } else if typed_mem_op(&func_name).is_some() {
+                // A width-typed access: the name carries the width and the
+                // extension, because `args` are runtime values here.
+                return emit_typed_mem(mgr, &func_name, &args);
             } else if func_name == "__sandbox_load" {
                 // L3: (addr) -> value, with the address clamped into the
                 // configured arena through `select_spectre_guard`.
@@ -1675,6 +1779,12 @@ fn emit_stmt_list<M: Module>(
                     // Authorization check
                     check_call_permission(caller_name, module_name, &func_name)?;
 
+                    if typed_mem_op(&func_name).is_some() {
+                        let val = emit_typed_mem(mgr, &func_name, &args)?;
+                        mgr.builder.ins().return_(&[val]);
+                        mgr.terminated = true;
+                        return Ok(());
+                    }
                     if func_name == "__word_sub64" {
                         let diff = mgr.builder.ins().isub(args[0], args[1]);
                         mgr.emit_return(&[diff]);

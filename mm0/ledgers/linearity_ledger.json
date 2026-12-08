@@ -79,7 +79,7 @@
             },
             {
               "var": "w",
-              "ty": "&![Handle, Region<6>]",
+              "ty": "&![Handle, Region<7>]",
               "path": "entry",
               "events": [ "acquire", "borrow_read", "unborrow", "drop" ]
             }
@@ -115,13 +115,13 @@
             },
             {
               "var": "w",
-              "ty": "&![Handle, Region<9>]",
+              "ty": "&![Handle, Region<10>]",
               "path": "entry",
               "events": [ "acquire", "reborrow", "unborrow", "drop" ]
             },
             {
-              "var": "w_tmp_ref5",
-              "ty": "&![Handle, Region<10>]",
+              "var": "w_tmp_ref6",
+              "ty": "&![Handle, Region<11>]",
               "path": "entry",
               "events": [ "acquire", "consume" ]
             }
@@ -156,7 +156,7 @@
               "events": [ "acquire", "consume", "reacquire", "consume" ]
             },
             {
-              "var": "_t131",
+              "var": "_t135",
               "ty": "Handle",
               "path": "entry",
               "events": [ "acquire", "consume" ]

@@ -543,11 +543,42 @@ PY
     expect_pass "W3: every §W3 state cell says whether the row is approved or still waiting on the owner" "$cw/g"
 }
 
+# The W5 scan that arrived with the rename staging. The tree's recipes are
+# correct, so the drift is a scratch Makefile whose `stage-bridge` copies
+# straight onto `./libaustral_cranelift_bridge.so` again — the form that
+# truncates a mapped copy and SIGBUSes a process holding it. The scan reads its
+# Makefile through `AUSTRALVM_MAKEFILE`, which is how that copy is named without
+# editing the tree. The scan's own self-control (which runs on its private
+# probe, not on this file) and a Phase D line stay green, so the expected
+# failure cannot be a gate that broke elsewhere.
+case_bridge-stage-truncation() {
+    cp "$ROOT/Makefile" "$cw/Makefile" || exit 2
+    mutate "$cw/Makefile" <<'PY' || return 1
+import pathlib, sys
+p = pathlib.Path(sys.argv[1])
+text = p.read_text()
+safe = ("\t@cp -f $(BRIDGE_SRC) ./libaustral_cranelift_bridge.so.tmp\n"
+        "\t@mv -f ./libaustral_cranelift_bridge.so.tmp ./libaustral_cranelift_bridge.so\n")
+if safe not in text:
+    raise SystemExit("the rename staging is not where the control expects it")
+drifted = text.replace(
+    safe, "\t@cp -f $(BRIDGE_SRC) ./libaustral_cranelift_bridge.so\n", 1)
+if drifted == text:
+    raise SystemExit("the direct form did not replace the rename")
+p.write_text(drifted)
+PY
+    gate_run "$cw/g" AUSTRALVM_MAKEFILE="$cw/Makefile" || true
+    expect_fail "W5: no Makefile recipe copies straight onto a bridge copy (stage by rename)" "$cw/g" &&
+    expect_detail "copies straight onto a bridge copy" "$cw/g" "libaustral_cranelift_bridge.so" &&
+    expect_pass "W5: the bridge-copy scan refuses the direct form and ignores the rename form" "$cw/g" &&
+    expect_pass "Phase D: gap_certificate pins its trust split (9 structural / 0 grounded)" "$cw/g"
+}
+
 CASES="phase-d-trust-split-gap phase-d-trust-split-layout phase-d-theory-coverage
 phase-d-imported-theory phase-d-self-vocabulary phase-d-measured-coverage
 isa-hypothesis-pin clif-vocabulary clif-citations witness-axiom memsafe-edge
 lfi-tier-refusal l10-mount-order l12-admission-order liquid-golden cert-approved
-w3-approved-row"
+w3-approved-row bridge-stage-truncation"
 
 # One case, in its own scratch dir and temporary root. Runs in a subshell: the
 # report lands in `$work/<case>/report` and the status in `$work/<case>/status`,

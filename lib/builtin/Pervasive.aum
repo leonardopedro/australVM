@@ -888,6 +888,24 @@ module body Austral.Pervasive is
     --- Printable
     ---
 
+    --- Print every element of a span, one space between them, using the
+    --- element's own `Printable` instance. The per-element `printSpan` bodies
+    --- all delegate here, so a span prints one shape whatever it holds, and
+    --- the JIT's `au_print_span` mirrors this loop (the bridge cannot call a
+    --- builtin instance body a user module's compilation does not emit).
+    generic [A: Free(Printable), R: Region]
+    function printSpanElements(array: Span[A, R]): Unit is
+        if @embed(Index, "$1.size", array) > 0 then
+            for i from 0 to @embed(Index, "$1.size", array) - 1 do
+                if i > 0 then
+                    @embed(Unit, "au_printf(\" \")");
+                end if;
+                print(array[i]);
+            end for;
+        end if;
+        return nil;
+    end;
+
     instance Printable(Unit) is
         method print(value: Unit): Unit is
             return @embed(Unit, "au_printf(\"nil\")");
@@ -919,6 +937,8 @@ module body Austral.Pervasive is
 
         generic [R: Region]
         method printSpan(array: Span[Nat8, R]): Unit is
+            --- A byte span is text: print each byte as the character it is,
+            --- not as a number, and with no separator (`print("abc")`).
             if @embed(Index, "$1.size", array) > 0 then
                 for i from 0 to @embed(Index, "$1.size", array) - 1 do
                     @embed(Unit, "au_printf(\"%c\", $1)", array[i]);
@@ -936,6 +956,7 @@ module body Austral.Pervasive is
 
         generic [R: Region]
         method printSpan(array: Span[Nat16, R]): Unit is
+            printSpanElements(array);
             return nil;
         end;
     end;
@@ -948,6 +969,7 @@ module body Austral.Pervasive is
 
         generic [R: Region]
         method printSpan(array: Span[Nat32, R]): Unit is
+            printSpanElements(array);
             return nil;
         end;
     end;
@@ -960,6 +982,7 @@ module body Austral.Pervasive is
 
         generic [R: Region]
         method printSpan(array: Span[Nat64, R]): Unit is
+            printSpanElements(array);
             return nil;
         end;
     end;
@@ -972,6 +995,7 @@ module body Austral.Pervasive is
 
         generic [R: Region]
         method printSpan(array: Span[Int8, R]): Unit is
+            printSpanElements(array);
             return nil;
         end;
     end;
@@ -984,6 +1008,7 @@ module body Austral.Pervasive is
 
         generic [R: Region]
         method printSpan(array: Span[Int16, R]): Unit is
+            printSpanElements(array);
             return nil;
         end;
     end;
@@ -996,6 +1021,7 @@ module body Austral.Pervasive is
 
         generic [R: Region]
         method printSpan(array: Span[Int32, R]): Unit is
+            printSpanElements(array);
             return nil;
         end;
     end;
@@ -1008,6 +1034,7 @@ module body Austral.Pervasive is
 
         generic [R: Region]
         method printSpan(array: Span[Int64, R]): Unit is
+            printSpanElements(array);
             return nil;
         end;
     end;
@@ -1020,6 +1047,7 @@ module body Austral.Pervasive is
 
         generic [R: Region]
         method printSpan(array: Span[Index, R]): Unit is
+            printSpanElements(array);
             return nil;
         end;
     end;
@@ -1032,6 +1060,7 @@ module body Austral.Pervasive is
 
         generic [R: Region]
         method printSpan(array: Span[ByteSize, R]): Unit is
+            printSpanElements(array);
             return nil;
         end;
     end;
@@ -1044,6 +1073,7 @@ module body Austral.Pervasive is
 
         generic [R: Region]
         method printSpan(array: Span[Float32, R]): Unit is
+            printSpanElements(array);
             return nil;
         end;
     end;
@@ -1056,6 +1086,7 @@ module body Austral.Pervasive is
 
         generic [R: Region]
         method printSpan(array: Span[Float64, R]): Unit is
+            printSpanElements(array);
             return nil;
         end;
     end;

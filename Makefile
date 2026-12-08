@@ -42,6 +42,24 @@ check-bridge-fresh:
 	  echo "       Rebuild it: make bridge" >&2; \
 	  exit 1; \
 	fi
+# The root `.so` is a *deploy* of the release artifact, and the gate loads it.
+# A `make bridge` in another shell can rebuild the artifact while this copy
+# still holds the previous build; `verify-invariants` then fails W5 with three
+# digests and a bare `cp`, which reads like drifted code rather than a deploy
+# that has not happened. Comparing the two bytes here (where the deploy belongs,
+# not comparing mtimes, which a checkout or a no-op cargo rebuild falsifies)
+# names the situation and its fix: `make stage-bridge`, not a rebuild. Measured
+# 2026-12-08: a gate run held the root copy at `07915fdb…` while a concurrent
+# `make bridge` left `88084cf0…` in `target/release`, and W5's message said
+# nothing about the deploy.
+	@if [ -f ./libaustral_cranelift_bridge.so ] \
+	    && ! cmp -s "$(BRIDGE_SRC)" ./libaustral_cranelift_bridge.so; then \
+	  echo "error: the loaded bridge copy is a different build from $(BRIDGE_SRC)." >&2; \
+	  echo "       A concurrent bridge rebuild produced a new artifact while this copy kept the old one," >&2; \
+	  echo "       so the gate and every compiler in this tree would load a build that is not in target/release." >&2; \
+	  echo "       Restage it from the artifact (no rebuild needed): make stage-bridge" >&2; \
+	  exit 1; \
+	fi
 
 lib/BuiltInModules.ml: lib/builtin/*.aui lib/builtin/*.aum lib/prelude.h lib/prelude.c
 	python3 concat_builtins.py
@@ -127,9 +145,14 @@ stage-bridge: | check-bridge-fresh
 # module without also carrying the cargo layout. `modhost` is staged for the
 # host half of the same layout (it is what loads a module dir). A tree that has
 # not built the bins yet keeps working through the release-dir probe, so a
-# missing bin is skipped here rather than failing the `.so` copy.
+# missing bin is skipped here rather than failing the `.so` copy. Both bins are
+# staged by the same temp+rename as the `.so`: `cps_worker` can be running while
+# `make stage-bridge` replaces it, and a `cp` straight onto it would truncate the
+# file under that process.
 	@for bin in cps_worker modhost; do \
-	  if [ -x $(BRIDGE_CARGO_DIR)/$$bin ]; then cp -f $(BRIDGE_CARGO_DIR)/$$bin ./$$bin; fi; \
+	  if [ -x $(BRIDGE_CARGO_DIR)/$$bin ]; then \
+	    cp -f $(BRIDGE_CARGO_DIR)/$$bin ./$$bin.tmp && mv -f ./$$bin.tmp ./$$bin; \
+	  fi; \
 	done
 
 # X4(b): one entry point that works out how to load the bridge, instead of every

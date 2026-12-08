@@ -187,6 +187,18 @@ jobs:
       - name: build logos (kernel gate binary)
         run: cargo build --release --manifest-path ../unfer/Cargo.toml -p logos
 
+      # The Tent2M parity golden is `prob_kernel`'s figure, not this
+      # repository's: `lib/liquid/dune` generates `Tent2mGolden` from
+      # `lib/liquid/golden/tent2m-goals.txt`, and `LiquidVCTest` compares this
+      # leg's goal set against it — so both sides agree on whatever the file
+      # says, and a golden left behind by a change in the Rust leg is green.
+      # `--check` runs that leg from the sibling `unfer` checked out above
+      # (plain cargo, no nix) and diffs, without writing the tree, so the file
+      # is re-pinned by `scripts/regen-tent2m-golden` rather than by hand.
+      - name: Tent2M parity golden is current (UL3)
+        timeout-minutes: 15
+        run: scripts/regen-tent2m-golden --check
+
       # `make test` is the OCaml suite alone (minutes); the drift controls —
       # 23 whole gate runs and two compiler rebuilds, measured 101-121 min on
       # 2026-12-06 — are the separate `drift-controls` job below. Sharing one
@@ -372,6 +384,17 @@ jobs:
       # above produced it there) — the ci.yml pattern.
       - name: end-to-end tests
         run: nix develop -c bash -c 'export LD_LIBRARY_PATH=$PWD/safestos/cranelift/target/release; python test-programs/runner.py'
+
+      # `test-programs/runner.py` runs the *C* output, and the CPS span
+      # fixtures are compile-only, so neither executes the lowered span code.
+      # This hosts `examples/jit-spans/Spans.aum` through `modhost` after a
+      # `--use-cps-jit` compile and diffs what it prints, which is what keeps
+      # span construction (`au_make_span`), span indexing, the borrow cell
+      # `&!ptr` needs and `au_printf` measured at run time. `make bridge`
+      # above built the `austral`, `modhost` and bridge .so it needs; the
+      # script reports an explained `[gap]` (exit 2) if they are absent.
+      - name: JIT span construction and indexing
+        run: nix develop -c bash -c 'export LD_LIBRARY_PATH=$PWD/safestos/cranelift/target/release; scripts/check-jit-spans'
 
       # typecheck gate for docs/spectrum_plan.md §2's new stdlib/sys tree:
       # the suite runner compiles Virtio through the full pipeline (its

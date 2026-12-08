@@ -1844,6 +1844,9 @@ fn compile_cps_binary(
 
     extern "C" {
         fn au_print_int(i: i64);
+        fn au_printf(fmt: *const u8, value: i64) -> i64;
+        fn au_print_bool(value: i64);
+        fn au_print_span(span: *const u8, kind: i64);
         fn au_exit(code: i64);
         fn au_alloc(size: i64) -> *mut u8;
         fn au_calloc(elem_size: i64, count: i64) -> *mut u8;
@@ -1853,6 +1856,9 @@ fn compile_cps_binary(
         fn au_fuel_exhausted();
     }
     builder.symbol("au_print_int", au_print_int as *const u8);
+    builder.symbol("au_printf", au_printf as *const u8);
+    builder.symbol("au_print_bool", au_print_bool as *const u8);
+    builder.symbol("au_print_span", au_print_span as *const u8);
     // L2: the hosted path always compiles metered, so both halves of the
     // budget (`au_fuel_step` per call, `au_fuel_exhausted` per loop back edge)
     // must resolve here; without them a hosted module failed to finalize with

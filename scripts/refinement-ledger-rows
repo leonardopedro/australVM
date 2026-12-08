@@ -20,7 +20,7 @@ the plan charges (P6) — not a second reading of the AST:
       "arena": {"clause": "P6", "pass": "emit", "bytes": 288, "cap": 4096},
       "releases": [{"clause": "P2", "value": "M.f outcome",
                     "release": "rs_maybe__free", "edges": 1, "settled": true}],
-      "erasures": [{"clause": "P4", "value": "M annotations", "pass": "cps",
+      "erasures": [{"clause": "P4", "value": "M.f", "pass": "cps",
                     "bytes": 512, "ghost_bytes": 512}],
       "enclosures": [{"clause": "P5", "value": "M.f (n + 1)",
                       "lo": 0, "hi": 4294967295, "origin": "proved"}] }
@@ -195,12 +195,14 @@ def check_release(release: dict) -> None:
 
 
 def check_erasure(erasure: dict) -> None:
-    """P4's figures: the bytes a build emits, and the bytes it emits stripped.
+    """P4's figures: the bytes a pass emits for one function, annotated and stripped.
 
     The clause is byte-indifference (`bytes(compile s) = bytes(compile ⌊s⌋)`), so
     the row is refused when the two figures differ: an annotation that reached
     codegen shows up here as a length, which is exactly how
-    `LiquidErasureTest` measures the same claim on whole builds.
+    `LiquidErasureTest` measures the same claim on whole builds. The row is per
+    function, so a function one build dropped is a short population in the
+    `erasures` coverage rather than a smaller total on the other side.
     """
     for key in ("value", "pass", "bytes", "ghost_bytes"):
         if key not in erasure:
@@ -305,6 +307,15 @@ def check_coverage(rows: dict) -> None:
                 raise RowError(
                     f"the builds names {emitted} released value(s) but the lowering "
                     f"emits {sites} release site(s)")
+        if key == "erasures":
+            functions = entry.get("functions")
+            if not isinstance(functions, int):
+                raise RowError("the erasures coverage needs an integer `functions`")
+            if functions != emitted:
+                raise RowError(
+                    f"the erasures coverage counts {functions} function(s) in the "
+                    f"pass's population but the build emitted {emitted} row(s) — a "
+                    "function the pass's build carries has no row")
     # Every counted group the build reports needs its own denominator. An empty
     # `coverage` object is not the statement "there was nothing to walk" — it is
     # no statement at all, and a group left out of it can drop *every* one of
@@ -676,7 +687,7 @@ def selftest() -> int:
             print(f"[FAIL] selftest: the ground edge accepted {what}")
         except RowError:
             refused += 1
-    erasure_good = {"value": "M annotations", "pass": "cps", "bytes": 512,
+    erasure_good = {"value": "M.f", "pass": "cps", "bytes": 512,
                     "ghost_bytes": 512}
     check_erasure(erasure_good)
     erasure_cases = {
@@ -718,6 +729,8 @@ def selftest() -> int:
     check_coverage({"loops": [],
                     "coverage": {"loops": {"visited": 2, "rows": 0,
                                            "uncountable": 2}}})
+    check_coverage({"erasures": [{"clause": "P4"}],
+                    "coverage": {"erasures": {"functions": 1, "rows": 1}}})
     # `spans`/`arena` carry no denominator, so a plan-only document with an
     # empty coverage object is still a document that claims nothing more.
     check_coverage({"spans": [{"clause": "P3"}], "coverage": {}})
@@ -737,6 +750,12 @@ def selftest() -> int:
         "more released values than release sites": {
             "releases": [{"clause": "P2"}, {"clause": "P2"}],
             "coverage": {"releases": {"sites": 1, "rows": 2}}},
+        "an erasure row set shorter than its pass's population": {
+            "erasures": [{"clause": "P4"}],
+            "coverage": {"erasures": {"functions": 2, "rows": 1}}},
+        "an erasure coverage with no population": {
+            "erasures": [{"clause": "P4"}],
+            "coverage": {"erasures": {"rows": 1}}},
         "a coverage object that accounts for no group": {
             "loops": two_loops,
             "coverage": {}},

@@ -1,6 +1,6 @@
 -- memsafe linearity certificate — linearity_certificate (generated).
 --
--- Source ledger: mm0/ledgers/linearity_ledger.json (sha256 fc0a0a5a929ca09497b6768bf88cb92fcf7d8cdd2217e01a9adc29b3bd06f060)
+-- Source ledger: mm0/ledgers/linearity_ledger.json (sha256 75bdb11a979bae942fc1a582f621ab546917e6c32dd46106fae394a08bb24ce0)
 -- Ledger source: mm0/fixtures/linearity_ledger.aum compiled with --emit-linearity-ledger,
 --   whose rows are written at lib/LinearityCheck.ml's decision points (docs/memsafe.md §3).
 -- Target theory: docs/memsafe.mm0 (sha256 73e75fa97cfaf72493053dd4c664ca00c6b11538644e4500f3d2cde396b39edd)
@@ -160,7 +160,7 @@ theorem c_borrow_write__h__entry: $ run c_borrow_write__h__entry_timeline st_idl
 def c_borrow_write__mut_h__entry_timeline: L = $ (tl_cons e_acq (tl_cons e_bw (tl_cons e_unbor (tl_cons e_cons tl_nil)))) $;
 theorem c_borrow_write__mut_h__entry: $ run c_borrow_write__mut_h__entry_timeline st_idle st_idle $;
 
--- LinearityLedger.borrow_write (function): linear variable `w` : &![Handle, Region<6>], path entry, 4 event(s)
+-- LinearityLedger.borrow_write (function): linear variable `w` : &![Handle, Region<7>], path entry, 4 event(s)
 --   timeline: acquire, borrow_read, unborrow, drop
 def c_borrow_write__w__entry_timeline: L = $ (tl_cons e_acq (tl_cons e_bor (tl_cons e_unbor (tl_cons e_drop tl_nil)))) $;
 theorem c_borrow_write__w__entry: $ run c_borrow_write__w__entry_timeline st_idle st_idle $;
@@ -180,15 +180,15 @@ theorem c_reborrow_write__h__entry: $ run c_reborrow_write__h__entry_timeline st
 def c_reborrow_write__mut_h__entry_timeline: L = $ (tl_cons e_acq (tl_cons e_bw (tl_cons e_unbor (tl_cons e_cons tl_nil)))) $;
 theorem c_reborrow_write__mut_h__entry: $ run c_reborrow_write__mut_h__entry_timeline st_idle st_idle $;
 
--- LinearityLedger.reborrow_write (function): linear variable `w` : &![Handle, Region<9>], path entry, 4 event(s)
+-- LinearityLedger.reborrow_write (function): linear variable `w` : &![Handle, Region<10>], path entry, 4 event(s)
 --   timeline: acquire, reborrow, unborrow, drop
 def c_reborrow_write__w__entry_timeline: L = $ (tl_cons e_acq (tl_cons e_reb (tl_cons e_unbor (tl_cons e_drop tl_nil)))) $;
 theorem c_reborrow_write__w__entry: $ run c_reborrow_write__w__entry_timeline st_idle st_idle $;
 
--- LinearityLedger.reborrow_write (function): linear variable `w_tmp_ref5` : &![Handle, Region<10>], path entry, 2 event(s)
+-- LinearityLedger.reborrow_write (function): linear variable `w_tmp_ref6` : &![Handle, Region<11>], path entry, 2 event(s)
 --   timeline: acquire, consume
-def c_reborrow_write__w_tmp_ref5__entry_timeline: L = $ (tl_cons e_acq (tl_cons e_cons tl_nil)) $;
-theorem c_reborrow_write__w_tmp_ref5__entry: $ run c_reborrow_write__w_tmp_ref5__entry_timeline st_idle st_idle $;
+def c_reborrow_write__w_tmp_ref6__entry_timeline: L = $ (tl_cons e_acq (tl_cons e_cons tl_nil)) $;
+theorem c_reborrow_write__w_tmp_ref6__entry: $ run c_reborrow_write__w_tmp_ref6__entry_timeline st_idle st_idle $;
 
 -- LinearityLedger.consume_in_both_arms (function): linear variable `h` : Handle, path b0.a0, 2 event(s)
 --   timeline: acquire, consume
@@ -205,8 +205,8 @@ theorem c_consume_in_both_arms__h__b0_a1: $ run c_consume_in_both_arms__h__b0_a1
 def c_consume_and_replace__h__entry_timeline: L = $ (tl_cons e_acq (tl_cons e_cons (tl_cons e_reacq (tl_cons e_cons tl_nil)))) $;
 theorem c_consume_and_replace__h__entry: $ run c_consume_and_replace__h__entry_timeline st_idle st_idle $;
 
--- LinearityLedger.consume_and_replace (function): linear variable `_t131` : Handle, path entry, 2 event(s)
+-- LinearityLedger.consume_and_replace (function): linear variable `_t135` : Handle, path entry, 2 event(s)
 --   timeline: acquire, consume
-def c_consume_and_replace___t131__entry_timeline: L = $ (tl_cons e_acq (tl_cons e_cons tl_nil)) $;
-theorem c_consume_and_replace___t131__entry: $ run c_consume_and_replace___t131__entry_timeline st_idle st_idle $;
+def c_consume_and_replace___t135__entry_timeline: L = $ (tl_cons e_acq (tl_cons e_cons tl_nil)) $;
+theorem c_consume_and_replace___t135__entry: $ run c_consume_and_replace___t135__entry_timeline st_idle st_idle $;
 
