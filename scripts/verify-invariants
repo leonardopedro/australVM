@@ -4117,7 +4117,7 @@ check "LFI: the hosted compile path passes the manifest's checked-memory request
 check "LFI: the hosted compile is handed its own region, not the installed one (L3)" \
     bash -c "grep -q 'arena_state(base)' '$repo_root/safestos/cranelift/src/module.rs' \
         && grep -q 'REGION_OVERRIDE' '$repo_root/safestos/cranelift/src/cps.rs' \
-        && grep -q 'pub region: Option<(u64, u64)>' '$repo_root/safestos/cranelift/src/cps.rs'""
+        && grep -q 'pub region: Option<(u64, u64)>' '$repo_root/safestos/cranelift/src/cps.rs'"
 
 check "LFI: the admission walk refuses indirect dispatch (LFI-4001)" \
     bash -c "grep -q 'audit_direct_calls(&ctx.func, &name)?' '$repo_root/safestos/cranelift/src/cps.rs' && grep -q 'LFI-4001' '$repo_root/safestos/cranelift/src/cps.rs'"
