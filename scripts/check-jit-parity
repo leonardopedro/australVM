@@ -1,0 +1,174 @@
+#!/usr/bin/env bash
+# check-jit-parity — the C back end and the CPS JIT must print the same text.
+#
+# `test-programs/runner.py` records what the *C* program prints and the
+# `scripts/check-jit-*` checks assert what the JIT printed, but nothing runs
+# both back ends over one source and compares them, so a lowering that drifts
+# from the C renderer is only caught if someone writes both expectations by
+# hand. This check compiles the same module twice — once with the C back end,
+# once with `--use-cps-jit` — and requires the two runs' own output to be
+# byte-identical. The program's printed text is the assertion.
+#
+# Cases (default: every one):
+#
+#   spans   `examples/jit-parity/Spans.aum`: Nat8, Int32, Int64 and Float64
+#           spans built with `span`/`spanWrite`, written through `Span![…]`,
+#           read back, and printed by `Printable(Span[B, R])`'s `printSpan`.
+#           It is the run-time counterpart of the width-typed load/store and
+#           the `au_print_span` fold: a word-granular element access reads its
+#           neighbours, and a printSpan that prints nothing (or the wrong
+#           element width) shows up as a text difference.
+#
+#   scripts/check-jit-parity [case]
+#
+# Exit: 0 the back ends agree; 1 they do not (or a step failed); 2 the
+# compiler, bridge `.so`, `modhost` or `gcc` is not available here (an
+# explained `[gap]`).
+set -u
+
+root="$(cd "$(dirname "$0")/.." && pwd)"
+
+austral="${AUSTRAL_BIN:-$root/austral}"
+bridge="$root/libaustral_cranelift_bridge.so"
+[ -f "$bridge" ] || bridge="$root/safestos/cranelift/target/release/libaustral_cranelift_bridge.so"
+bridge_dir="$(dirname "$bridge")"
+
+modhost="${JIT_PARITY_MODHOST:-}"
+if [ -z "$modhost" ]; then
+    for candidate in "$root/modhost" "$root/safestos/cranelift/target/release/modhost" \
+        "$root/safestos/cranelift/target/debug/modhost"; do
+        if [ -x "$candidate" ]; then modhost="$candidate"; break; fi
+    done
+fi
+
+missing=""
+[ -x "$austral" ] || missing="$missing austral"
+[ -f "$bridge" ] || missing="$missing bridge-so"
+[ -n "$modhost" ] && [ -x "$modhost" ] || missing="$missing modhost"
+command -v gcc >/dev/null 2>&1 || missing="$missing gcc"
+if [ -n "$missing" ]; then
+    echo "[gap] check-jit-parity: not available here:$missing (make all / make bridge, or AUSTRAL_BIN/JIT_PARITY_MODHOST)" >&2
+    exit 2
+fi
+
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+
+export LD_LIBRARY_PATH="$bridge_dir${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+
+# The source, entrypoint and module name of each case.
+case_source() {
+    case "$1" in
+        spans) echo "$root/examples/jit-parity/Spans.aum" ;;
+        *) return 1 ;;
+    esac
+}
+
+case_entry() {
+    case "$1" in
+        spans) echo "JitParitySpans:main" ;;
+        *) return 1 ;;
+    esac
+}
+
+all_cases() { echo "spans"; }
+
+# The C run: compile, gcc, execute. Prints the program's stdout.
+run_c() {
+    local name="$1" source="$2" entry="$3" dir="$4"
+    if ! "$austral" compile "$source" --entrypoint="$entry" --target-type=c \
+        --output="$dir/parity.c" --allow-all >"$dir/compile-c.log" 2>&1; then
+        echo "[fail] check-jit-parity $name: the C back end did not compile the module" >&2
+        sed 's/^/       /' "$dir/compile-c.log" | tail -12 >&2
+        return 1
+    fi
+    if ! gcc -fwrapv -Wno-builtin-declaration-mismatch "$dir/parity.c" -lm \
+        -o "$dir/parity-c" >"$dir/gcc.log" 2>&1; then
+        echo "[fail] check-jit-parity $name: gcc refused the C back end's output" >&2
+        sed 's/^/       /' "$dir/gcc.log" | tail -12 >&2
+        return 1
+    fi
+    if ! "$dir/parity-c" >"$dir/c.out" 2>"$dir/c.err"; then
+        echo "[fail] check-jit-parity $name: the C program failed" >&2
+        sed 's/^/       /' "$dir/c.err" | tail -12 >&2
+        return 1
+    fi
+}
+
+# The JIT run: compile checked, host through modhost, and drop the host's own
+# lines (`modhost: …` notes and the `main: <result>` return line) so only the
+# module's output is compared.
+run_jit() {
+    local name="$1" source="$2" entry="$3" dir="$4"
+    cat >"$dir/module.toml" <<'EOF'
+[module]
+name = "jit_parity"
+version = "0.1.0"
+archetypes = ["austral_cps"]
+archetype = "austral_cps"
+entry = "main"
+
+[limits]
+fuel = 1000000
+arena_bytes = 8388608
+
+[grants]
+kernel = []
+EOF
+    if ! (
+        cd "$dir" &&
+            AVM_SANDBOX_BASE=4294967296 AVM_SANDBOX_LIMIT=8388608 \
+                "$austral" compile "$source" --entrypoint="$entry" \
+                --use-cps-jit --target-type=c --emit-cps=module.cps \
+                --output=module.c --allow-all --lfi-sandbox
+    ) >"$dir/compile-jit.log" 2>&1; then
+        echo "[fail] check-jit-parity $name: the JIT back end did not compile the module" >&2
+        sed 's/^/       /' "$dir/compile-jit.log" | tail -12 >&2
+        return 1
+    fi
+    if ! "$modhost" host "$dir" --call main >"$dir/jit.log" 2>&1; then
+        echo "[fail] check-jit-parity $name: the hosted module did not return successfully" >&2
+        sed 's/^/       /' "$dir/jit.log" | tail -12 >&2
+        return 1
+    fi
+    grep -v -e '^modhost:' -e '^main:' "$dir/jit.log" >"$dir/jit.out" || true
+}
+
+run_case() {
+    local name="$1" source entry dir
+    source="$(case_source "$name")" || return 1
+    entry="$(case_entry "$name")" || return 1
+    dir="$work/$name"
+    mkdir -p "$dir"
+    run_c "$name" "$source" "$entry" "$dir" || return 1
+    run_jit "$name" "$source" "$entry" "$dir" || return 1
+    if ! cmp -s "$dir/c.out" "$dir/jit.out"; then
+        echo "[fail] check-jit-parity $name: the C and JIT back ends printed different text" >&2
+        echo "       --- C ---" >&2
+        sed 's/^/       /' "$dir/c.out" >&2
+        echo "       --- JIT ---" >&2
+        sed 's/^/       /' "$dir/jit.out" >&2
+        return 1
+    fi
+    local summary
+    summary="$(tr '\n' '|' <"$dir/c.out" | sed 's/|$//')"
+    echo "[pass] check-jit-parity $name: the C and JIT back ends print the same text ($summary)"
+}
+
+case "${1:-all}" in
+    all)
+        for name in $(all_cases); do
+            run_case "$name" || exit 1
+        done
+        ;;
+    -h|--help)
+        sed -n '2,32p' "$0" | sed 's/^# \{0,1\}//'
+        ;;
+    *)
+        if ! case_source "$1" >/dev/null 2>&1; then
+            echo "check-jit-parity: unknown case '$1' (cases: $(all_cases | tr '\n' ' '))" >&2
+            exit 64
+        fi
+        run_case "$1" || exit 1
+        ;;
+esac

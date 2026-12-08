@@ -470,6 +470,59 @@ Remaining:
   `%u`/`%zu`, `%f` with C's six decimals, `%c`). `au_print_bool`,
   `au_printf` and `au_make_span` are registered in all three JIT builders
   (`lib.rs`'s `cranelift_init` and swap path, and `module.rs`'s hosted one).
+- **Printing a span (2026-12-08).** `Printable(Span[B, R]).print` is
+  `return printSpan(value)`, and the per-element `printSpan` bodies live in
+  the builtin module too, so neither resolved in a JIT module. The bodies now
+  share `Pervasive.printSpanElements`, which walks the span and prints each
+  element with its own `Printable` instance, one space between elements
+  (`Nat8` keeps its text form: a byte span prints as raw characters with no
+  separators, because a `Span[Nat8]` is the string type). The lowering folds
+  both `Pervasive::printSpan` and `print` on a `MonoSpan` argument into the
+  bridge's `au_print_span(span, kind)`, where `kind` names the element
+  instance (`span_element_kind`): the bridge has no dynamic dispatch, so the
+  number is what selects `%li`/`%zu`-decimal, signed vs unsigned extension,
+  `%f` with C's six decimals, `true`/`false`, or the raw byte. `au_print_span`
+  is registered in the same three builders as `au_print_bool`.
+- **Width-typed loads and stores (2026-12-08).** The plain `Deref`/`Store`
+  opcodes and `__sandbox_load`/`__sandbox_store` move eight bytes whatever the
+  element type, so a `Span[Nat8]`/`Span[Int32]` element read its neighbours'
+  bytes and compared unequal to the literal. `Compiler_cps.memory_width` reads
+  the width and extension off the element type; a non-word element names it in
+  the call (`__load_u8`/`__load_i16`/`__store32`, and the `__sandbox_…`
+  variants that keep the L3 clamp), and `cps.rs`'s `typed_mem_op`/
+  `emit_typed_mem` load with the matching Cranelift type and `uextend`/
+  `sextend` (or `ireduce` then store). `Nat8`/`Nat16` zero-extend (their C
+  types are unsigned and `%i` promotes them as such), `Int8`–`Int32`
+  sign-extend, `Float32` is four bytes of zero-extended bits, `Bool` one byte,
+  everything else stays a word — so a word-wide access keeps the historic
+  `Deref`/`Store`/`__sandbox_load` shape. The element type needed one fix:
+  `get_expr_type`'s `MSpanIndex`/`MArrayIndex` arms now strip the borrow around
+  the base (`deref_ty`), as the stride computation already did; without it a
+  `Span[Nat8]` element through `s[i]` reported `Unit` and the word path fired.
+  A 2^32 value round-trips through a `Span[Int64]`, which a zero-extended
+  32-bit load could not. `test/CpsBorrowCellTest.ml` pins the three emitted
+  forms (`__load_i32`, `__store32`, `__load_u8`). Two artifacts moved with it:
+  `examples/memory-ops` now writes both an `Int32` field (the width-typed
+  store) and an `Int64` field (the word store 0x30), which is what keeps
+  `isa-census --corpus` measuring `store`; and the `Pervasive` change adds one
+  temporary to the builtin module's compilation, which shifts the global
+  temporary counter and so renames user-module temps (`u_tmp_ref1` →
+  `u_tmp_ref2`; the memsafe ledgers' region indices move with it, `w`'s
+  `&![Handle, Region<9>]` becoming `Region<10>` in
+  `mm0/ledgers/linearity_ledger*.json`). The lowered bytes moved without a
+  semantic change, so every artifact that records them was re-emitted by its
+  own generator, not hand-edited: the flux1d certificate (`au2mm0 emit`), the
+  two memsafe certificates (`scripts/ledger2mm0`), the encdec table and its
+  proofs (`scripts/isa-encdec --write`), the CLIF model
+  (`scripts/clif2mm0 --write`), and the two native edges
+  (`scripts/native-edge`'s renderer, which cannot re-derive an x86_64 capture
+  on this host but does re-render the statement from the stored one). What
+  changed in the hand-written artifacts is only their `-- cites:` digests
+  (`mm0/isa.mm0`, `mm0/store_projection.mm0`, `mm0/store_projection_toy.mm0`).
+  The approved statements under `mm0/approved/` did **not** move: staging
+  each of the six re-generated artifacts against its approved copy is
+  byte-identical, which is the check that the drift is in the recorded
+  digests and not in what was approved.
 - **The JIT-executed span program (2026-12-08).**
   `examples/jit-spans/Spans.aum` builds a span with `span`/`spanWrite`, writes
   through `Span![…]`, reads back through `Span[…]`, and prints — all in
@@ -478,27 +531,77 @@ Remaining:
   loader refuses raw `Deref`/`Store`), and diffs its stdout (`5 6 7 11`); the
   build-and-test job runs it as its own step, and the script reports an
   explained `[gap]` (exit 2) when `austral`, the bridge `.so` or `modhost` is
-  not built. The `Int64` element type is deliberate: the next bullet is why.
+  not built.
+- **C/JIT span parity (2026-12-08).** `scripts/check-jit-parity` compiles
+  `examples/jit-parity/Spans.aum` with both back ends and requires the two
+  runs' own output to be byte-identical: the C program's stdout from the
+  gcc-built artifact, and the hosted JIT run's stdout with `modhost`'s own
+  lines dropped. The module builds Nat8, Int32, Int64 and Float64 spans with
+  `span`/`spanWrite`, writes and reads each through `Span![…]`/`Span[…]`, and
+  prints each span (and the first byte as a number) — so the width-typed
+  load/store, `au_print_span` and the `printSpan` bodies are measured against
+  what the C renderer prints for the same source, not against a hand-written
+  expectation. Measured: `[pass] … (DCB|68|-6 70000 5|4294967296 -7 11|
+  1.500000 -2.250000 3.000000)`. The build-and-test job runs it as its own
+  step after the JIT span check; a missing compiler, bridge `.so`, `modhost`
+  or `gcc` is an explained `[gap]` (exit 2).
+
+- **The region travels with the compile (2026-12-08).** The lowering used to
+  read one process-global `(base, limit)`, so two hosted compiles that
+  interleaved — thread A installs, thread B installs, A emits — baked B's base
+  into A's code while A's entry set x21 to A. `cps::compile_cps_to_clif_checked_in_region`
+  now takes the region as an argument (a thread-local override, restored by a
+  `Drop` guard so a refusal halfway through cannot leak it), `CpsModule` records
+  the `(base, limit)` it was emitted for, and the hosted loader passes the arena
+  it just reserved (`arena_state`) rather than relying on install order.
+  Measured by `cps::region_override_tests` (3 unit tests: a caller-supplied
+  region lowers a `__sandbox_load` clamp that has *no* installed region to fall
+  back on and does not leak into the global; the installed region is still the
+  fallback and a named one restores it; a refused compile restores it too), by
+  `each_module_gets_its_own_region`, and end to end by
+  `module_tests::two_hosted_modules_get_their_own_regions` — two hosted modules
+  with `[limits] sandbox = true`, each 64 KiB: distinct bases, both regions at
+  their manifest size, and A→B→A calls with each module still on its own region.
+  `verify-invariants` pins the wiring as well (`LFI: the hosted compile is
+  handed its own region, not the installed one`), because the install and the
+  emit happen inside one call: every behavioural check above stays green if the
+  lowering were reverted to reading the process-global region, and the pin is
+  what refuses that.
 
 Remaining (found while measuring the above):
-- The JIT is word-granular: a load moves 8 bytes whatever the element type,
-  so a `Nat8`/`Int32` element read returns its byte/word in a wider value and
-  compares unequal to the narrow literal (a `Span[Nat8, Static]` index reads
-  the right address and `66` still fails). `Int64` elements are the ones that
-  round-trip, which is why the probes use them and why
-  `examples/jit-spans/Spans.aum` does too.
-- Address form is still a 64-bit absolute value; the 32-bit `uxtw` offset and
-  `x21` base are L5. `select_spectre_guard` lowers to `csel` + a speculation
-  barrier on AArch64, but whether that is `csdb` in this backend is checked in
-  L4 via `clif_dump`, not assumed.
-- A sandboxed CpsModule should carry `(base, limit)` per region rather than a
-  process-global setting. `au_alloc` is now the arena bump allocator (L6),
-  which is what let the checked form become the default again; the *region*
-  is still one per process, so two hosted modules share it and see each
-  other's heap.
+- The clamped access still reads from a computed 64-bit address; the 32-bit
+  `uxtw` offset and the general `x21` base are L5 (the base is x21 already
+  under the reservation, the offset is not a bound — see L5). The speculation
+  barrier behind `select_spectre_guard` is
+  measured now (see L4): the backend emitted a bare `csel` until
+  `apply_isa_hardening` set the aarch64 `use_csdb` setting.
+- The override makes an interleaved compile *correct*, not *serialised*: two
+  compiles still share `arenas()` and the active-arena pointer, so a module
+  entered while another thread allocates from its own region is fine, but the
+  `au_alloc` fallback when no entry installed a base is a process-wide choice.
 
 ### L4 — AArch64 hardening and the second net (started)
 Done:
+- **`select_spectre_guard` is measured, not assumed, and it needed a setting
+  (2026-12-08).** The open question was whether the checked clamp's guard
+  lowers to `csdb` in this backend. `clif_dump` cannot answer it — it prints
+  CLIF, where the guard and a plain select are the same instruction — so the
+  answer is read from the emitted AArch64 text:
+  `cell_capture`'s `aarch64_spectre_guard_clamp_carries_a_csdb_barrier`
+  compiles `__sandbox_load` for `aarch64-unknown-linux-gnu` through
+  `CaptureModule` and disassembles the captured bytes by word. Before the fix
+  it measured `movz/movz/sub/cmp/csel/ldr/ret` — a select, no barrier: 0.138's
+  `use_csdb` aarch64 ISA setting defaults off, so `select_spectre_guard`
+  lowered to a bare `csel`. `apply_isa_hardening` now sets `use_csdb=true` for
+  every AArch64 target (it changes only code containing a guard, so a module
+  without one keeps its bytes), and a Cranelift whose ISA has no such setting
+  refuses instead of compiling the clamp unbarriered; the test now requires
+  `csel` immediately followed by `csdb` (0xD503229F), and the same test is its
+  own negative control — it failed on the pre-fix build with exactly the
+  `csel`-only dump. `verify-invariants` pins the setting's place in
+  `apply_isa_hardening` and the test's existence (`LFI: the checked clamp's
+  spectre guard is a barrier, not a bare csel`), because the gate runs no cargo
+  suite.
 - The generated CLIF is audited before `define_function`:
   `audit_direct_calls` refuses any `CallIndirect` with `LFI-4001`, because the
   lowering emits direct, named calls only.
@@ -739,9 +842,24 @@ Started (this revision):
   whatever x21 last held. `verify-invariants` pins the trampoline, the
   `get_pinned_reg` read and `ModuleHost`'s use of `enter_jit` as wiring.
 Remaining:
-- `[x21, wN, uxtw]`: CLIF has no base+offset form that pins the base to
-  x21, so until a `lfi-verify`-checked pass exists the checked lowering
-  keeps the software clamp (subtract, compare, `select_spectre_guard`).
+- `[x21, wN, uxtw]`: the base half is done, the offset half is **not a bound**
+  (2026-12-08), so the software clamp stays. When the reservation is on the
+  base is already x21, read through `get_pinned_reg` (no instruction, no
+  immediate). A 32-bit offset does not replace the limit compare, though: it
+  masks the address to `base + 2^32`, which bounds an access only when the
+  region is itself 4 GiB wide, and L6 sizes the arena from
+  `[limits] arena_bytes` (8 MiB by default), so an offset of `2^32 + 8`
+  truncates to 8 and names a cell *inside* the region. The three shapes that
+  form would need a checked pass to catch are measured in
+  `sandbox_intrinsics_clamp_to_the_configured_region`: the byte at
+  `base + limit` (the limit is exclusive), `base + 2^32 + 8` (a legal 32-bit
+  offset and far outside a 32-byte region, which the clamp redirects to the
+  base rather than reading as its low word), and `base - 8` (a difference that
+  wraps to ~2^64 and is caught only because the compare is *unsigned*). The
+  masking claim itself is arithmetic, not a run: `uextend` of the low 32 bits
+  of `2^32 + 8` is 8. CLIF also has no base+offset form that pins the base to
+  x21, so the checked lowering keeps subtract / compare /
+  `select_spectre_guard` until such a pass exists.
 - `svc` is forbidden by the CPS symbol gate (`Cps_audit` deny-list), not by
   an ISA flag: cranelift has no setting that removes the instruction.
 
@@ -1789,6 +1907,10 @@ why3 extract -D lib/why3_plugin/unfer_ocaml.drv \
 cargo test --manifest-path safestos/cranelift/Cargo.toml \
   --no-default-features --features unfer-kernel
 nix-shell -p python3 --run "bash scripts/verify-invariants"
+
+# JIT execution and back-end parity (L3)
+scripts/check-jit-spans
+scripts/check-jit-parity          # every case; `scripts/check-jit-parity spans`
 ```
 
 ## 5. Open decisions

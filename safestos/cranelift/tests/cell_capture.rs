@@ -212,6 +212,57 @@ fn avce_container_parses_fully_and_deterministically() {
     assert_eq!(r.i, a.len(), "parser must consume the container exactly");
 }
 
+/// L4: `select_spectre_guard` is only a mitigation if the backend actually
+/// puts a speculation barrier behind it. The CLIF cannot answer that — a
+/// `select_spectre_guard` that lowered to a bare `csel` still reads the same
+/// in the IR — so this measures the captured AArch64 text instead. On AArch64
+/// Cranelift emits `csel` followed by `csdb` when the ISA's `use_csdb` setting
+/// is on (cranelift-codegen 0.138 `maybe_csdb_after_select`); the checked
+/// clamp is what depends on that barrier, so its bytes are what is asserted.
+#[test]
+fn aarch64_spectre_guard_clamp_carries_a_csdb_barrier() {
+    use austral_cranelift_bridge::cps::{clear_sandbox_region, set_sandbox_region};
+
+    let mut body = Vec::new();
+    body.push(0x07); // return context
+    body.push(0x04); // App
+    write_str(&mut body, "__sandbox_load");
+    write_u32(&mut body, 1);
+    body.push(0x01); // iconst
+    write_i64(&mut body, 0x1010);
+    let mut buf = Vec::new();
+    write_u32(&mut buf, 0x4350_5331);
+    write_u32(&mut buf, 1);
+    push_fn(&mut buf, "checked_load", &body);
+
+    set_sandbox_region(0x1000, 0x1000);
+    let mut cap = CaptureModule::for_target("aarch64-unknown-linux-gnu").unwrap();
+    let compiled = cps::compile_cps_to_clif(&mut cap, &buf);
+    clear_sandbox_region();
+    compiled.expect("checked load must compile against the configured region");
+
+    let defined = cap.defined();
+    assert_eq!(defined.len(), 1);
+    let (name, def) = &defined[0];
+    let words: Vec<u32> = def
+        .bytes
+        .chunks_exact(4)
+        .map(|w| u32::from_le_bytes(w.try_into().unwrap()))
+        .collect();
+    // `csdb` is 0xD503229F; `csel` (64-bit) is 0x9A800000 | …
+    let barrier = words.iter().position(|w| *w == 0xD503_229F);
+    assert!(
+        barrier.is_some(),
+        "{name}: the checked clamp produced no csdb barrier: {words:08x?}"
+    );
+    let select = words.iter().any(|w| w & 0xFFE0_0C00 == 0x9A80_0000);
+    assert!(select, "{name}: no csel for the spectre guard: {words:08x?}");
+    assert!(
+        barrier.unwrap() > 0 && words[barrier.unwrap() - 1] & 0xFFE0_0C00 == 0x9A80_0000,
+        "{name}: csdb must follow the csel it guards, got {words:08x?}"
+    );
+}
+
 #[test]
 fn imports_from_extern_calls_are_listed_not_defined() {
     // A body tail-calling an external 0-arg primitive (the `au_*` /

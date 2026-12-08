@@ -525,6 +525,46 @@ fn sandbox_intrinsics_clamp_to_the_configured_region() {
         "an out-of-arena store must land at the arena base, not past the limit"
     );
 
+    // L5: the two boundary shapes the software clamp exists for, chosen because
+    // they are exactly what an `[x21, wN, uxtw]` address form would let
+    // through. That form masks the offset to 32 bits, so `base + 2^32 + 8` is
+    // the *legal* offset 8 to it — it would read `buf[1]` from outside a
+    // 32-byte region. The clamp has no such arm: it compares the full 64-bit
+    // difference, so the address is redirected to the base instead. Taken
+    // together with the address below the base (whose difference wraps to
+    // ~2^64 and only an *unsigned* compare catches), these are the reasons the
+    // limit compare stays even once the base comes from x21.
+    let at_the_limit = compile(&cps_v1_named(
+        "sandbox_load_at_limit",
+        &body_call_args("__sandbox_load", &[base as i64 + 32]),
+    ));
+    assert_eq!(
+        execute(at_the_limit),
+        99,
+        "the limit is exclusive: the byte at base+limit is the first one outside"
+    );
+
+    let above_2_32 = compile(&cps_v1_named(
+        "sandbox_load_above_2_32",
+        &body_call_args("__sandbox_load", &[base as i64 + (1 << 32) + 8]),
+    ));
+    assert_eq!(
+        execute(above_2_32),
+        99,
+        "an address a 32-bit offset would truncate back into the arena must be clamped, \
+         not read as its low 32 bits"
+    );
+
+    let below_base = compile(&cps_v1_named(
+        "sandbox_load_below_base",
+        &body_call_args("__sandbox_load", &[base as i64 - 8]),
+    ));
+    assert_eq!(
+        execute(below_base),
+        99,
+        "an address below the base has a huge unsigned offset and must be clamped too"
+    );
+
     clear_sandbox_region();
 }
 

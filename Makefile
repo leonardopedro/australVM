@@ -42,6 +42,7 @@ check-bridge-fresh:
 	  echo "       Rebuild it: make bridge" >&2; \
 	  exit 1; \
 	fi
+
 # The root `.so` is a *deploy* of the release artifact, and the gate loads it.
 # A `make bridge` in another shell can rebuild the artifact while this copy
 # still holds the previous build; `verify-invariants` then fails W5 with three
@@ -52,6 +53,13 @@ check-bridge-fresh:
 # 2026-12-08: a gate run held the root copy at `07915fdb…` while a concurrent
 # `make bridge` left `88084cf0…` in `target/release`, and W5's message said
 # nothing about the deploy.
+#
+# A separate target, not part of `check-bridge-fresh`: the bridge recipe reaches
+# `check-bridge-fresh` through `stage-bridge`, and there a difference is the
+# normal state between the rebuild and the deploy. This check belongs to the
+# path that *links* the copy — `$(BIN)` — so `make bridge` can always recover.
+.PHONY: check-bridge-copy
+check-bridge-copy:
 	@if [ -f ./libaustral_cranelift_bridge.so ] \
 	    && ! cmp -s "$(BRIDGE_SRC)" ./libaustral_cranelift_bridge.so; then \
 	  echo "error: the loaded bridge copy is a different build from $(BRIDGE_SRC)." >&2; \
@@ -80,9 +88,12 @@ check-dune:
 
 # Order-only: the freshness gate must RUN whenever the binary is considered,
 # but a phony check must never make the binary rebuild by itself.
-$(BIN): $(SRC) | check-bridge-fresh check-dune
+$(BIN): $(SRC) | check-bridge-fresh check-bridge-copy check-dune
 	dune build lib/ bin/
-	cp _build/default/bin/austral.exe $(BIN)
+# Rename, not an in-place `cp`: `./austral` is the binary concurrent gate runs
+# execute, and copying onto a running executable fails with ETXTBSY (measured
+# 2026-12-08 against a `verify-invariants` in another shell).
+	cp -f _build/default/bin/austral.exe $(BIN).tmp && mv -f $(BIN).tmp $(BIN)
 
 # ── Bridge rebuild ──────────────────────────────────────────────────
 # Builds the Rust cranelift bridge, redeploys the .so, and rebuilds the
@@ -106,7 +117,7 @@ bridge: lib/BuiltInModules.ml | check-dune
 # sources — instead of asking the `.so` to lie about its age.
 	@touch $(BRIDGE_SRC)
 	AUSTRAL_BRIDGE_DIR=$(CURDIR)/$(BRIDGE_CARGO_DIR) dune build lib/ bin/
-	cp _build/default/bin/austral.exe $(BIN)
+	cp -f _build/default/bin/austral.exe $(BIN).tmp && mv -f $(BIN).tmp $(BIN)
 	@$(MAKE) --no-print-directory stage-bridge
 	@echo "--- Bridge rebuilt: $(CURDIR)/$(BRIDGE_CARGO_DIR)/libaustral_cranelift_bridge.so"
 

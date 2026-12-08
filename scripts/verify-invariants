@@ -4105,9 +4105,19 @@ fi
 # still audits indirect calls, so neither refusal can quietly become reachable
 # only from a test.
 check "LFI: the hosted compile path passes the manifest's checked-memory request (LFI-3002)" \
-    bash -c "grep -q 'compile_cps_to_clif_checked(&mut jit, data, fuel, require_sandbox)' '$repo_root/safestos/cranelift/src/module.rs' \
+    bash -c "grep -q 'compile_cps_to_clif_checked_in_region(' '$repo_root/safestos/cranelift/src/module.rs' \
         && grep -q 'manifest.sandbox,' '$repo_root/safestos/cranelift/src/module.rs' \
         && grep -q 'LFI-3002' '$repo_root/safestos/cranelift/src/cps.rs'"
+
+# L3/L6: the region is the module's own, not whatever was installed last. The
+# hosted loader hands the compile the arena it just reserved, and the per-module
+# form is what makes that possible; without the pin, a revert to the
+# process-global read would keep every test above green (the install happens in
+# the same call) while leaving the interleaved-compile race open.
+check "LFI: the hosted compile is handed its own region, not the installed one (L3)" \
+    bash -c "grep -q 'arena_state(base)' '$repo_root/safestos/cranelift/src/module.rs' \
+        && grep -q 'REGION_OVERRIDE' '$repo_root/safestos/cranelift/src/cps.rs' \
+        && grep -q 'pub region: Option<(u64, u64)>' '$repo_root/safestos/cranelift/src/cps.rs'"
 
 check "LFI: the admission walk refuses indirect dispatch (LFI-4001)" \
     bash -c "grep -q 'audit_direct_calls(&ctx.func, &name)?' '$repo_root/safestos/cranelift/src/cps.rs' && grep -q 'LFI-4001' '$repo_root/safestos/cranelift/src/cps.rs'"
@@ -4118,6 +4128,17 @@ check "LFI: the admission walk refuses indirect dispatch (LFI-4001)" \
 # the function every JIT builder passes to `finish`.
 check "LFI: the pinned register is reserved in the shared flags every JIT builder uses (L5)" \
     bash -c "awk '/pub fn hardened_flags/,/^}/' '$repo_root/safestos/cranelift/src/lib.rs' | grep -q 'enable_pinned_reg'"
+
+# L4: `select_spectre_guard` is not a barrier by itself. Measured in
+# `cell_capture`'s `aarch64_spectre_guard_clamp_carries_a_csdb_barrier`: with
+# the aarch64 `use_csdb` setting off (its default) the checked clamp compiles
+# to `sub/cmp/csel/ldr`, and only with it on does a `csdb` follow the `csel`.
+# The behavioural half is that Rust test; this pin is what keeps the ISA
+# setting from being dropped out of `apply_isa_hardening`, which every JIT,
+# module and capture builder goes through.
+check "LFI: the checked clamp's spectre guard is a barrier, not a bare csel (L4)" \
+    bash -c "awk '/pub fn apply_isa_hardening/,/^}/' '$repo_root/safestos/cranelift/src/lib.rs' | grep -q '\"use_csdb\"' \
+        && grep -q 'fn aarch64_spectre_guard_clamp_carries_a_csdb_barrier' '$repo_root/safestos/cranelift/tests/cell_capture.rs'"
 
 # L5 wiring: reserving x21 is only half the adaptation. The entry trampoline
 # must put the arena base there (inline asm, because LLVM does not know x21 is

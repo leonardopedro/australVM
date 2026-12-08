@@ -933,6 +933,16 @@ pub(crate) unsafe fn pinned_entry_call(base: i64, ptr: usize, args: &[i64]) -> i
 /// `enable_pinned_reg` is a *shared* setting, so it goes through the same
 /// `Configurable` seam; it is only meaningful for AArch64, and asking for it
 /// on any other ISA is refused rather than silently ignored.
+///
+/// `use_csdb` is set unconditionally on AArch64 because the checked memory
+/// lowering exists on every AArch64 compile, whether or not the module turns
+/// out to need it. Measured (`cell_capture`'s
+/// `aarch64_spectre_guard_clamp_carries_a_csdb_barrier`): with the setting off
+/// — its default — `select_spectre_guard` lowers to a bare `csel`, which is a
+/// select but not a speculation barrier. The setting only changes code that
+/// contains a spectre guard, so it does not move the bytes of a module that has
+/// none. A Cranelift without the setting is refused rather than allowed to
+/// compile the clamp without the barrier.
 pub fn apply_isa_hardening<T>(
     builder: &mut cranelift_codegen::isa::IsaBuilder<T>,
     bti_applies: bool,
@@ -943,6 +953,16 @@ pub fn apply_isa_hardening<T>(
                     reserve x21 on a non-AArch64 target"
                 .to_string(),
         );
+    }
+    if bti_applies {
+        cranelift_codegen::settings::Configurable::set(builder, "use_csdb", "true").map_err(
+            |e| {
+                format!(
+                    "this Cranelift build has no use_csdb ISA setting ({e:?}); refusing to \
+                     lower select_spectre_guard without a speculation barrier"
+                )
+            },
+        )?;
     }
     if !(bti_applies && bti_requested()) {
         return Ok(());
