@@ -203,7 +203,10 @@ pub extern "C" fn au_printf(fmt: *const u8, value: i64) -> i64 {
     }
     let (data, len) = unsafe {
         let words = fmt as *const i64;
-        (words.read() as *const u8, words.add(1).read().max(0) as usize)
+        (
+            words.read() as *const u8,
+            words.add(1).read().max(0) as usize,
+        )
     };
     if data.is_null() {
         return 0;
@@ -275,7 +278,10 @@ pub extern "C" fn au_print_span(span: *const u8, kind: i64) {
     }
     let (data, len) = unsafe {
         let words = span as *const i64;
-        (words.read() as *const u8, words.add(1).read().max(0) as usize)
+        (
+            words.read() as *const u8,
+            words.add(1).read().max(0) as usize,
+        )
     };
     if data.is_null() {
         return;
@@ -285,7 +291,7 @@ pub extern "C" fn au_print_span(span: *const u8, kind: i64) {
     // (`Bool` is the C `au_bool_t` byte, `Nat8`/`Int8` one byte, `Nat16`/
     // `Int16` two, `Nat32`/`Int32`/`Float32` four, the rest a word).
     let width = match kind {
-        1 | 2 | 3 => 1,
+        1..=3 => 1,
         4 | 5 => 2,
         6 | 7 | 12 => 4,
         _ => 8,
@@ -309,7 +315,11 @@ pub extern "C" fn au_print_span(span: *const u8, kind: i64) {
         let text = match kind {
             1 => {
                 let v = unsafe { std::ptr::read_unaligned(at) };
-                if v != 0 { "true".to_string() } else { "false".to_string() }
+                if v != 0 {
+                    "true".to_string()
+                } else {
+                    "false".to_string()
+                }
             }
             3 => unsafe { std::ptr::read_unaligned(at as *const i8) }.to_string(),
             4 => unsafe { std::ptr::read_unaligned(at as *const u16) }.to_string(),
