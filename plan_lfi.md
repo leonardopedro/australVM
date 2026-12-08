@@ -569,8 +569,10 @@ Remaining:
   what refuses that.
 
 Remaining (found while measuring the above):
-- Address form is still a 64-bit absolute value; the 32-bit `uxtw` offset and
-  `x21` base are L5. The speculation barrier behind `select_spectre_guard` is
+- The clamped access still reads from a computed 64-bit address; the 32-bit
+  `uxtw` offset and the general `x21` base are L5 (the base is x21 already
+  under the reservation, the offset is not a bound — see L5). The speculation
+  barrier behind `select_spectre_guard` is
   measured now (see L4): the backend emitted a bare `csel` until
   `apply_isa_hardening` set the aarch64 `use_csdb` setting.
 - The override makes an interleaved compile *correct*, not *serialised*: two
@@ -835,9 +837,24 @@ Started (this revision):
   whatever x21 last held. `verify-invariants` pins the trampoline, the
   `get_pinned_reg` read and `ModuleHost`'s use of `enter_jit` as wiring.
 Remaining:
-- `[x21, wN, uxtw]`: CLIF has no base+offset form that pins the base to
-  x21, so until a `lfi-verify`-checked pass exists the checked lowering
-  keeps the software clamp (subtract, compare, `select_spectre_guard`).
+- `[x21, wN, uxtw]`: the base half is done, the offset half is **not a bound**
+  (2026-12-08), so the software clamp stays. When the reservation is on the
+  base is already x21, read through `get_pinned_reg` (no instruction, no
+  immediate). A 32-bit offset does not replace the limit compare, though: it
+  masks the address to `base + 2^32`, which bounds an access only when the
+  region is itself 4 GiB wide, and L6 sizes the arena from
+  `[limits] arena_bytes` (8 MiB by default), so an offset of `2^32 + 8`
+  truncates to 8 and names a cell *inside* the region. The three shapes that
+  form would need a checked pass to catch are measured in
+  `sandbox_intrinsics_clamp_to_the_configured_region`: the byte at
+  `base + limit` (the limit is exclusive), `base + 2^32 + 8` (a legal 32-bit
+  offset and far outside a 32-byte region, which the clamp redirects to the
+  base rather than reading as its low word), and `base - 8` (a difference that
+  wraps to ~2^64 and is caught only because the compare is *unsigned*). The
+  masking claim itself is arithmetic, not a run: `uextend` of the low 32 bits
+  of `2^32 + 8` is 8. CLIF also has no base+offset form that pins the base to
+  x21, so the checked lowering keeps subtract / compare /
+  `select_spectre_guard` until such a pass exists.
 - `svc` is forbidden by the CPS symbol gate (`Cps_audit` deny-list), not by
   an ISA flag: cranelift has no setting that removes the instruction.
 
