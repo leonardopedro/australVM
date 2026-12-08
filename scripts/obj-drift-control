@@ -111,11 +111,18 @@ fi
 work="$(mktemp -d)"
 backup="$work/CpsGen.ml.orig"
 
+# Rename, not an in-place `cp`: a concurrent gate executes `./austral`, and
+# copying onto a running executable fails with ETXTBSY (measured 2026-12-08),
+# which left the patched binary undeployed and read as "the digest did not move".
+install_bin() {
+    cp "$ROOT/_build/default/bin/austral.exe" "$BIN.tmp" && mv -f "$BIN.tmp" "$BIN"
+}
+
 restore() {
     if [ -f "$backup" ]; then
         cp "$backup" "$SRC"
         ( cd "$ROOT" && dune build bin/austral.exe ) >/dev/null 2>&1
-        cp "$ROOT/_build/default/bin/austral.exe" "$BIN"
+        install_bin
         rm -f "$backup"
     fi
 }
@@ -172,7 +179,7 @@ if ! ( cd "$ROOT" && dune build bin/austral.exe ) >"$work/build.log" 2>&1; then
     tail -5 "$work/build.log" >&2
     exit 2
 fi
-cp "$ROOT/_build/default/bin/austral.exe" "$BIN"
+install_bin
 
 # ── 2-3. rebuild the kernel with it: same behaviour, different bytes ───────
 if ! emit "$work/patched.cps" "$work/patched.bin"; then
