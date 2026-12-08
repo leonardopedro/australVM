@@ -246,8 +246,10 @@ fn aarch64_spectre_guard_clamp_carries_a_csdb_barrier() {
     let (name, def) = &defined[0];
     let words: Vec<u32> = def
         .bytes
-        .chunks_exact(4)
-        .map(|w| u32::from_le_bytes(w.try_into().unwrap()))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|w| u32::from_le_bytes(*w))
         .collect();
     // `csdb` is 0xD503229F; `csel` (64-bit) is 0x9A800000 | …
     let barrier = words.iter().position(|w| *w == 0xD503_229F);
@@ -256,7 +258,10 @@ fn aarch64_spectre_guard_clamp_carries_a_csdb_barrier() {
         "{name}: the checked clamp produced no csdb barrier: {words:08x?}"
     );
     let select = words.iter().any(|w| w & 0xFFE0_0C00 == 0x9A80_0000);
-    assert!(select, "{name}: no csel for the spectre guard: {words:08x?}");
+    assert!(
+        select,
+        "{name}: no csel for the spectre guard: {words:08x?}"
+    );
     assert!(
         barrier.unwrap() > 0 && words[barrier.unwrap() - 1] & 0xFFE0_0C00 == 0x9A80_0000,
         "{name}: csdb must follow the csel it guards, got {words:08x?}"

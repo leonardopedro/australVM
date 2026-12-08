@@ -1923,7 +1923,7 @@ fn compile_cps_binary(
     // whatever was installed last, so two hosted compiles cannot bake each
     // other's base (see `cps::REGION_OVERRIDE`).
     let region = arena_base
-        .and_then(|base| crate::cps::arena_state(base))
+        .and_then(crate::cps::arena_state)
         .map(|(base, len, _)| (base, len as u64));
     let module: CpsModule = crate::cps::compile_cps_to_clif_checked_in_region(
         &mut jit,
