@@ -43,11 +43,13 @@
 # carries its own relocations, which the translator now applies (three data
 # symbols, four relocations) and the cell entry reads `'a'` back through it.
 #
-# A fifth is the `x86_64` string literal, `RustStrX86.rs`: rustc emits
+# A fifth is the `x86_64` string literals, `RustStrX86.rs`: rustc emits
 # `lea reg, [rip + .lit]` instead of `ADRP`/`ADD`, so the same data path is
-# exercised through `R_X86_64_PC32`/`X86PCRel4`. It is translated, built and
-# linked here, but executed only on an `x86_64` host — this aarch64 host
-# reports that half as an explained gap, never as a pass.
+# exercised through `R_X86_64_PC32`/`X86PCRel4`. It carries **two** literals, so
+# the cell must hold two data symbols and patch two independent disp32 fields.
+# It is translated, built and linked here, but executed only on an `x86_64`
+# host — this aarch64 host reports that half as an explained gap, never as a
+# pass.
 #
 # Two negative controls bound the translator: an ELF that is not a relocatable
 # object (the worker executable) is refused by name, and an object whose
@@ -288,7 +290,7 @@ if [ "$value" != 97 ]; then
 fi
 echo "  [ok] NAMES[0] read through the table: x0=97"
 
-echo "== x86_64 PC-relative data (a string literal through lea)"
+echo "== x86_64 PC-relative data (two string literals through lea)"
 # The `x86_64` core is not installed for the host target here, so the object
 # is built for the one `x86_64` core the toolchain carries. It is a plain
 # SysV `ET_REL` object with no C-library dependency; only `.text` and
@@ -304,9 +306,9 @@ else
   report=$("$AVM_AVCE_FROM_OBJECT" "$WORK/RustStrX86.o" -o "$WORK/RustStrX86.avce")
   printf '  %s\n' "$report"
   case $report in
-    *"arch=x86_64 functions=1 data=1 imports=0 relocations=1"*) ;;
+    *"arch=x86_64 functions=1 data=2 imports=0 relocations=2"*) ;;
     *)
-      echo "  [fail] the x86_64 literal did not become one PC-relative data symbol" >&2
+      echo "  [fail] the x86_64 literals did not become two PC-relative data symbols" >&2
       exit 1
       ;;
   esac
@@ -329,23 +331,23 @@ else
   report=$("$AVM_PKG" --store "$WORK/store" load "$WORK/rust-str-x86.avm" \
     --policy "$ALLOW" --base 0x10000000)
   case $report in
-    *'"symbols":2'*'"spawned":false'*) ;;
+    *'"symbols":3'*'"spawned":false'*) ;;
     *)
-      echo "  [fail] the x86_64 cell did not link its literal: $report" >&2
+      echo "  [fail] the x86_64 cell did not link its literals: $report" >&2
       exit 1
       ;;
   esac
-  echo "  [ok] linked without an executor: the PC32 field names the .rodata symbol"
+  echo "  [ok] linked without an executor: both PC32 fields name .rodata symbols"
   if [ "$(uname -m)" = x86_64 ]; then
     report=$("$AVM_PKG" --store "$WORK/store" load "$WORK/rust-str-x86.avm" \
       --policy "$ALLOW" --base 0x10000000 --exec "$AVM_EXEC")
     value=$(printf '%s' "$report" | grep -o 'x0=-\{0,1\}[0-9]*' | head -1 | cut -d= -f2)
-    if [ "$value" != 112 ]; then
-      echo "  [fail] the literal read $value, 'probe.txt' starts with 'p' (112)" >&2
+    if [ "$value" != 158 ]; then
+      echo "  [fail] the literals read $value, 'p'+'.' is 158" >&2
       printf '%s\n' "$report" >&2
       exit 1
     fi
-    echo "  [ok] 'probe.txt'[0] read through lea: x0=112"
+    echo "  [ok] both literals read through lea: x0=158"
   else
     echo "  [gap] not executed: this host is $(uname -m), and cps_worker is host-native"
   fi
