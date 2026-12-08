@@ -484,6 +484,59 @@ else
     gap "W5: loaded bridge is the release artifact (one of the two copies is absent)"
 fi
 
+# ── bridge copies are staged by rename, never truncated in place ────────────
+# `make stage-bridge` deploys `libaustral_cranelift_bridge.so` (the root copy and
+# the `$(BRIDGE_DIR)` copy), `cps_worker` and `modhost`. A `cp` straight onto one
+# of those final names truncates the destination in place; a compiler or worker
+# that already has it mapped then faults past the new end of file (SIGBUS,
+# measured 2026-12-07, exit 135). The only safe deploy is `cp` to `<name>.tmp`
+# then `mv -f` into place, which swaps the inode under a running process rather
+# than shortening the file it holds. This scan keeps a future recipe from
+# reintroducing the truncation by hand: it reads every non-comment Makefile line
+# that copies and flags one whose destination is a bridge copy and is not a
+# `.tmp`. The control below requires it to find the direct form and ignore the
+# temp+rename form, so a scan that matched nothing could not pass.
+_bridge_copy_truncation_scan() {
+    awk '
+        /^[[:space:]]*#/ { next }
+        /(^|[^[:alnum:]_])cp([[:space:]]|$)/ { print FNR": "$0 }
+    ' "$1" \
+      | grep -E 'libaustral_cranelift_bridge\.so|cps_worker|modhost|\./\$\$bin' \
+      | grep -vE '\.tmp' \
+      || true
+}
+# The Makefile is read through `AUSTRALVM_MAKEFILE` so the negative control
+# (`scripts/w3-drift-controls bridge-stage-truncation`) can point the scan at a
+# scratch copy carrying the direct form; the tree's own Makefile is the default.
+_bridge_makefile="${AUSTRALVM_MAKEFILE:-$repo_root/Makefile}"
+_bridge_direct_copies="$(_bridge_copy_truncation_scan "$_bridge_makefile")"
+if [ -n "$_bridge_direct_copies" ]; then
+    printf '%s\n' "$_bridge_direct_copies" \
+        | sed 's/^/      copies straight onto a bridge copy: /' >&2
+fi
+check "W5: no Makefile recipe copies straight onto a bridge copy (stage by rename)" \
+    test -z "$_bridge_direct_copies"
+_bridge_scan_probe="$(mktemp -d)"
+cat > "$_bridge_scan_probe/Makefile" <<'MK'
+direct:
+	cp -f src ./libaustral_cranelift_bridge.so
+safe:
+	cp -f src ./libaustral_cranelift_bridge.so.tmp
+	mv -f ./libaustral_cranelift_bridge.so.tmp ./libaustral_cranelift_bridge.so
+worker:
+	cp -f src ./cps_worker
+MK
+_bridge_scan_offenders="$(_bridge_copy_truncation_scan "$_bridge_scan_probe/Makefile")"
+_bridge_scan_direct="$(printf '%s\n' "$_bridge_scan_offenders" | grep -c 'libaustral_cranelift_bridge\.so$')"
+_bridge_scan_worker="$(printf '%s\n' "$_bridge_scan_offenders" | grep -c 'cps_worker$')"
+_bridge_scan_safe="$(printf '%s\n' "$_bridge_scan_offenders" | grep -c '\.tmp')"
+rm -rf "$_bridge_scan_probe"
+check "W5: the bridge-copy scan refuses the direct form and ignores the rename form" \
+    test "$(printf '%s\n' "$_bridge_scan_offenders" | grep -c .)" -eq 2 \
+      -a "$_bridge_scan_direct" -eq 1 \
+      -a "$_bridge_scan_worker" -eq 1 \
+      -a "$_bridge_scan_safe" -eq 0
+
 _flux_obl="$repo_root/examples/verified-kernel/flux1d/flux1d.obligations.json"
 
 # The staleness note is a comparison, so it is held to the same rule as every

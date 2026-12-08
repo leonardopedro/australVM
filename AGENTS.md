@@ -44,6 +44,20 @@ in-process via native `uk_*` symbols registered in the JIT.
   `verify-invariants` W5 compares) and `$(HOME)/.local/lib/` (what the test
   binaries load) — and `drift-controls`/`test-locked` take it as an order-only
   prerequisite, so a fresh release build is never seen as stale by a control.
+  Every one of those copies (`./libaustral_cranelift_bridge.so`, the
+  `$(BRIDGE_DIR)` copy, and the `cps_worker`/`modhost` bins) is deployed as
+  `cp` to `<name>.tmp` then `mv -f` into place, **never** `cp` straight onto the
+  final name: a running compiler/JIT/worker has the file mapped, and truncating
+  it in place faults past the new end of file (SIGBUS, exit 135 — measured
+  2026-12-07 when a concurrent `make bridge` rewrote the `.so` under a gate run).
+  A rename swaps the inode instead, so the running process keeps reading the old,
+  intact file. `verify-invariants` enforces the rule with a W5 scan of the
+  Makefile's non-comment `cp` lines (`W5: no Makefile recipe copies straight onto
+  a bridge copy (stage by rename)`), which runs over `AUSTRALVM_MAKEFILE` (the
+  tree's Makefile by default) so the drift control
+  `scripts/w3-drift-controls bridge-stage-truncation` can point it at a scratch
+  copy with the direct form; the scan also has an in-gate self-control over its
+  own probe, so a scan that matched nothing cannot pass.
 - **Shell discipline (measured 2026-10-21).** Run every `dune` command
   inside `nix develop`, never a bare `nix-shell`. The two environments
   carry different glibcs (devshell 2.42, bare nix-shell 2.37 on this

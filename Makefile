@@ -127,9 +127,14 @@ stage-bridge: | check-bridge-fresh
 # module without also carrying the cargo layout. `modhost` is staged for the
 # host half of the same layout (it is what loads a module dir). A tree that has
 # not built the bins yet keeps working through the release-dir probe, so a
-# missing bin is skipped here rather than failing the `.so` copy.
+# missing bin is skipped here rather than failing the `.so` copy. Both bins are
+# staged by the same temp+rename as the `.so`: `cps_worker` can be running while
+# `make stage-bridge` replaces it, and a `cp` straight onto it would truncate the
+# file under that process.
 	@for bin in cps_worker modhost; do \
-	  if [ -x $(BRIDGE_CARGO_DIR)/$$bin ]; then cp -f $(BRIDGE_CARGO_DIR)/$$bin ./$$bin; fi; \
+	  if [ -x $(BRIDGE_CARGO_DIR)/$$bin ]; then \
+	    cp -f $(BRIDGE_CARGO_DIR)/$$bin ./$$bin.tmp && mv -f ./$$bin.tmp ./$$bin; \
+	  fi; \
 	done
 
 # X4(b): one entry point that works out how to load the bridge, instead of every
