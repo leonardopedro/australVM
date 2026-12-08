@@ -179,8 +179,12 @@ axiom the_range_ends_above_the_value (r: Row) (h: $ enclosed r $):
 
 -- ── This build's rows ──────────────────────────────────────────────
 term erasure_0: Row;
+term erasure_1: Row;
+term erasure_2: Row;
 term pass_row: Row;
 axiom erased_0: $ erased erasure_0 $;
+axiom erased_1: $ erased erasure_1 $;
+axiom erased_2: $ erased erasure_2 $;
 
 -- ── The clauses, instantiated ──────────────────────────────────────
 theorem p4_an_erased_row_emits_same_bytes (r: Row)
@@ -188,6 +192,10 @@ theorem p4_an_erased_row_emits_same_bytes (r: Row)
   $ ieq (bytes r) (ghost_bytes r) $;
 -- Erasure.nudge: the cps pass emits 57 bytes annotated and stripped
 theorem erasure_0_emits_the_same_bytes: $ ieq (bytes erasure_0) (ghost_bytes erasure_0) $;
--- the emit pass allocates 576 bytes
+-- Erasure.bump: the cps pass emits 77 bytes annotated and stripped
+theorem erasure_1_emits_the_same_bytes: $ ieq (bytes erasure_1) (ghost_bytes erasure_1) $;
+-- Erasure.step: the cps pass emits 173 bytes annotated and stripped
+theorem erasure_2_emits_the_same_bytes: $ ieq (bytes erasure_2) (ghost_bytes erasure_2) $;
+-- the emit pass allocates 2880 bytes
 theorem arena_row_is_not_negative: $ le zero (arena pass_row) $;
 theorem arena_is_not_negative: $ le zero arena_cap $;

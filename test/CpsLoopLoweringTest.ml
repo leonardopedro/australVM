@@ -572,6 +572,14 @@ let erasure_functions =
   [ "function nudge(n: Int64): Int64 is\n" ^
     "        var r: Int64 := n;\n" ^
     "        return r;\n" ^
+    "     end;";
+    "function bump(n: Int64): Int64 is\n" ^
+    "        return n + 1;\n" ^
+    "     end;";
+    "function step(n: Int64): Int64 is\n" ^
+    "        var a: Int64 := n + n;\n" ^
+    "        var b: Int64 := a + n;\n" ^
+    "        return b;\n" ^
     "     end;" ]
 
 let erasure_cps ~annotations =
@@ -583,9 +591,15 @@ let erasure_cps ~annotations =
 let test_the_refinement_rows_report_an_erasure _ =
   let (mono, annotated) = erasure_cps ~annotations:true in
   let _, stripped = erasure_cps ~annotations:false in
+  (* Several functions in one pass is the case the per-function rows exist for:
+     a one-function fixture cannot tell a row per function from a row per pass,
+     and it never shows a group whose rows carry different figures. *)
+  assert_bool
+    "the erasure fixture no longer carries several functions in one pass"
+    (List.length annotated >= 2);
   let erasures =
-    RefinementRows.erasure_rows ~module_name:"Erasure" ~pass:"cps"
-      ~annotated ~stripped
+    RefinementRows.erasure_rows ~module_name:"Erasure" ~pass:"cps" ~annotated
+      ~stripped
   in
   let rows =
     RefinementRows.merge ~erasures
@@ -597,29 +611,38 @@ let test_the_refinement_rows_report_an_erasure _ =
   assert_bool json (contains json "\"clause\":\"P4\"");
   assert_bool json (contains json "\"pass\":\"cps\"");
   (* The claim `p4_an_erased_row_emits_same_bytes` states: the two builds emit
-     one figure for the function. A mismatch means an annotation became a
-     target value. The rows are per function, so the header both builds share
-     (magic, module name, function count) is not part of either figure. *)
+     one figure per function. A mismatch means an annotation became a target
+     value. The rows are per function, so the header both builds share (magic,
+     module name, function count) is not part of any figure. *)
   let header = String.length (CpsGen.serialize_functions ~module_name:"Erasure" []) in
-  let bytes =
-    String.length (CpsGen.serialize_functions ~module_name:"Erasure" annotated)
-    - header
+  let share (funcs: CpsGen.function_def list) =
+    String.length (CpsGen.serialize_functions ~module_name:"Erasure" funcs) - header
   in
-  let ghost =
-    String.length (CpsGen.serialize_functions ~module_name:"Erasure" stripped)
-    - header
-  in
-  assert_bool
-    (Printf.sprintf
-       "erasure broken at the cps pass: %d annotated bytes vs %d stripped"
-       bytes ghost)
-    (bytes = ghost);
+  List.iter2
+    (fun (a: CpsGen.function_def) (s: CpsGen.function_def) ->
+      let bytes = share [ a ] in
+      let ghost = share [ s ] in
+      assert_bool
+        (Printf.sprintf
+           "erasure broken at the cps pass for %s: %d annotated bytes vs %d \
+            stripped"
+           a.CpsGen.name bytes ghost)
+        (bytes = ghost);
+      assert_bool json
+        (contains json
+           (Printf.sprintf
+              "{\"clause\":\"P4\",\"value\":\"Erasure.%s\",\
+               \"pass\":\"cps\",\"bytes\":%d,\"ghost_bytes\":%d}"
+              a.CpsGen.name bytes ghost)))
+    annotated stripped;
+  (* The group's denominator is the population the two builds carried, so the
+     claim "the rows are the pass's functions" is stated where the ledger reads
+     it: three functions, three rows. *)
   assert_bool json
     (contains json
        (Printf.sprintf
-          "{\"clause\":\"P4\",\"value\":\"Erasure.nudge\",\
-           \"pass\":\"cps\",\"bytes\":%d,\"ghost_bytes\":%d}"
-          bytes ghost))
+          "\"erasures\":{\"pass\":\"cps\",\"functions\":%d,\"rows\":%d}"
+          (List.length annotated) (List.length annotated)))
 
 (* P5's row is the enclosure the *trusted edge* declared, not one the producer
    invents: the Liquid leg states `min(T) ≤ e ≤ max(T)` as a `.mlw` goal

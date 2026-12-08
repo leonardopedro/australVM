@@ -70,7 +70,11 @@ state P6 rather than inventing a bound.
   ],
   "erasures": [
     {"clause": "P4", "value": "Erasure.nudge", "pass": "cps",
-     "bytes": 57, "ghost_bytes": 57}
+     "bytes": 57, "ghost_bytes": 57},
+    {"clause": "P4", "value": "Erasure.bump", "pass": "cps",
+     "bytes": 77, "ghost_bytes": 77},
+    {"clause": "P4", "value": "Erasure.step", "pass": "cps",
+     "bytes": 173, "ghost_bytes": 173}
   ],
   "enclosures": [
     {"clause": "P5", "value": "Enclosure bump (n + 1)",
@@ -80,7 +84,7 @@ state P6 rather than inventing a bound.
   "coverage": {
     "loops": {"visited": 1, "rows": 1, "uncountable": 0},
     "releases": {"sites": 1, "rows": 1},
-    "erasures": {"pass": "cps", "functions": 1, "rows": 1},
+    "erasures": {"pass": "cps", "functions": 3, "rows": 3},
     "enclosures": {"rows": 1}
   }
 }
@@ -106,7 +110,10 @@ state P6 rather than inventing a bound.
   half (`uses`) is `linearity_certificate.mm0`'s timeline, not this file. A
   value with no release produces **no row**.
 * `erasures` — one row per (module, pass, function) where a stripped build
-  exists. `pass` names the stage the two figures are taken at (`cps` is the
+  exists. The example above is the committed `Erasure` fixture, whose pass
+  carries three functions, so the group is three rows with three different
+  figures — a one-function pass could not tell this schema from one row per
+  pass. `pass` names the stage the two figures are taken at (`cps` is the
   layer where a type-level annotation would have to become a runtime value to
   survive); `value` names the function; `bytes`/`ghost_bytes` are that
   function's share of the serialized artifact (the build's figure minus the
