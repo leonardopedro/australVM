@@ -1,0 +1,38 @@
+module body FockSirk is
+    """
+    The bodies are the ABI stubs the Rust kernel is bound to at link time; the
+    packet's subject is the *contract surface*, so each stub forwards to the
+    enclosure constructor and lets the liquid pass check the hand-off.
+    """
+    record Enclosure: Free is
+        lo: Float64;
+        hi: Float64;
+    end;
+
+    pragma Liquid_Requires(Contract => "lo <= hi");
+    function enclosure(lo: Float64, hi: Float64): Enclosure is
+        return Enclosure(lo => lo, hi => hi);
+    end;
+
+    pragma Liquid_Requires(Contract => "m >= 8");
+    pragma Liquid_Ensures(Contract => "result == 2 * m");
+    function tentDimension(m: Int64): Int64 is
+        let two: Int64 := 2;
+        let modes: Int64 := two * m;
+        return modes;
+    end;
+
+    pragma Liquid_Requires(Contract => "lower <= upper");
+    function groundEnergy(lower: Float64, upper: Float64): Enclosure is
+        return enclosure(lower, upper);
+    end;
+
+    pragma Liquid_Requires(Contract => "m >= 8 && order <= m && lower <= upper");
+    function sirkBudget(m: Int64, order: Int64, lower: Float64, upper: Float64): Enclosure is
+        let modes: Int64 := tentDimension(m);
+        let clearance: Int64 := m - order;
+        let window: Enclosure := enclosure(lower, upper);
+        let total: Int64 := modes + clearance;
+        return window;
+    end;
+end module body.

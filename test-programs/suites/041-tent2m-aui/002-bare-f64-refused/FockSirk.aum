@@ -1,0 +1,39 @@
+module body FockSirk is
+    """
+    The refusal this fixture pins: `groundEnergy` promises an `Enclosure`, but
+    the body hands back the bare `Float64` the kernel computed. Widening the
+    result type is not a refinement the body may choose, so the declaration
+    fails instead of letting an unenclosed figure reach a caller.
+    """
+    record Enclosure: Free is
+        lo: Float64;
+        hi: Float64;
+    end;
+
+    pragma Liquid_Requires(Contract => "lo <= hi");
+    function enclosure(lo: Float64, hi: Float64): Enclosure is
+        return Enclosure(lo => lo, hi => hi);
+    end;
+
+    pragma Liquid_Requires(Contract => "m >= 8");
+    pragma Liquid_Ensures(Contract => "result == 2 * m");
+    function tentDimension(m: Int64): Int64 is
+        let two: Int64 := 2;
+        let modes: Int64 := two * m;
+        return modes;
+    end;
+
+    pragma Liquid_Requires(Contract => "lower <= upper");
+    function groundEnergy(lower: Float64, upper: Float64): Float64 is
+        return lower;
+    end;
+
+    pragma Liquid_Requires(Contract => "m >= 8 && order <= m && lower <= upper");
+    function sirkBudget(m: Int64, order: Int64, lower: Float64, upper: Float64): Enclosure is
+        let modes: Int64 := tentDimension(m);
+        let clearance: Int64 := m - order;
+        let window: Enclosure := enclosure(lower, upper);
+        let total: Int64 := modes + clearance;
+        return window;
+    end;
+end module body.

@@ -1,0 +1,36 @@
+-- UL3: the Tent2M contract surface of the `ode_sirk` ESA/flow kernel.
+--
+-- The flow map, the ESA estimate and its stopping order are `f64` figures.
+-- They cross here as `Enclosure`s, never as bare `Float64`: the ESA defect is
+-- a window, and the constructor's `lo <= hi` precondition is the only place a
+-- point value could have been slipped in.
+--
+-- `krylovOrder` is the §8 order `⌊log₂ M⌋ + 3`, and its postcondition is the
+-- part the theory actually needs — that the order still fits inside the
+-- physical `+1` sector (`order <= m`) — so a horizon too small for the theorem
+-- is a contract the caller cannot discharge, not something the kernel asserts.
+module OdeSirk is
+    """
+    The `ode_sirk` flow and ESA figures, enclosed.
+    """
+    record Enclosure: Free is
+        """
+        A closed `[lo, hi]` window over the real the kernel computed.
+        """
+        lo: Float64;
+        hi: Float64;
+    end;
+
+    pragma Liquid_Requires(Contract => "lo <= hi");
+    function enclosure(lo: Float64, hi: Float64): Enclosure;
+
+    pragma Liquid_Requires(Contract => "0.0 <= t && lower <= upper");
+    function flowStep(t: Float64, lower: Float64, upper: Float64): Enclosure;
+
+    pragma Liquid_Requires(Contract => "lower <= upper");
+    function esaDefect(lower: Float64, upper: Float64): Enclosure;
+
+    pragma Liquid_Requires(Contract => "m >= 8");
+    pragma Liquid_Ensures(Contract => "result <= m");
+    function krylovOrder(m: Int64): Int64;
+end module.

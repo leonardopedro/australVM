@@ -1,0 +1,29 @@
+{
+  "module": "FockSirk",
+  "kind": "Declaration Error",
+  "text": [
+    { "type": "text", "content": "The interface declaration for " },
+    { "type": "code", "content": "groundEnergy" },
+    { "type": "text", "content": " and its implementation " },
+    { "type": "text", "content": "have different return types" }
+  ],
+  "span": {
+    "filename": "test-programs/suites/041-tent2m-aui/002-bare-f64-refused/FockSirk.aui",
+    "startp": { "line": 32, "column": 57 },
+    "end": { "line": 33, "column": 69 }
+  },
+  "context": [
+    [ 30, "    function tentDimension(m: Int64): Int64;" ],
+    [ 31, "" ],
+    [ 32, "    pragma Liquid_Requires(Contract => \"lower <= upper\");" ],
+    [
+      33,
+      "    function groundEnergy(lower: Float64, upper: Float64): Enclosure;"
+    ],
+    [ 34, "" ],
+    [
+      35,
+      "    pragma Liquid_Requires(Contract => \"m >= 8 && order <= m && lower <= upper\");"
+    ]
+  ]
+}

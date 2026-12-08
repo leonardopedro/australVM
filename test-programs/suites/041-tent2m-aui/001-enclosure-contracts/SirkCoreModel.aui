@@ -1,0 +1,35 @@
+-- UL3: the Tent2M contract surface of the `sirk_core_model` numeric core.
+--
+-- The core is the dependency-free model of the shift-invert rational Krylov
+-- steps the running kernel performs: a Gram entry, the whitening defect and
+-- the cancellation-free residual norm. Each of those is an `f64` accumulation,
+-- so each leaves through an `Enclosure` — the module has no function that
+-- returns a bare `Float64`.
+--
+-- The residual window is additionally required to start at or above zero: it
+-- encloses `‖Hψ − θψ‖²`, a sum of squares, so a negative lower end would mean
+-- the accumulation went backwards.
+module SirkCoreModel is
+    """
+    The `sirk_core_model` accumulations, enclosed.
+    """
+    record Enclosure: Free is
+        """
+        A closed `[lo, hi]` window over the real the kernel computed.
+        """
+        lo: Float64;
+        hi: Float64;
+    end;
+
+    pragma Liquid_Requires(Contract => "lo <= hi");
+    function enclosure(lo: Float64, hi: Float64): Enclosure;
+
+    pragma Liquid_Requires(Contract => "lower <= upper");
+    function gramEntry(lower: Float64, upper: Float64): Enclosure;
+
+    pragma Liquid_Requires(Contract => "0.0 <= lower && lower <= upper");
+    function residualNorm(lower: Float64, upper: Float64): Enclosure;
+
+    pragma Liquid_Requires(Contract => "lower <= upper");
+    function whiteningDefect(lower: Float64, upper: Float64): Enclosure;
+end module.

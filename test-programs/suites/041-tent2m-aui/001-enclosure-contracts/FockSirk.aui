@@ -1,0 +1,37 @@
+-- UL3: the Tent2M contract surface of the `fock_sirk` solver kernel.
+--
+-- Every figure this kernel produces is an `f64` — a ground-energy window, the
+-- U2 error budget, an amplitude. None of them crosses this interface as a bare
+-- `Float64`: the observable is an `Enclosure`, a `[lo, hi]` pair whose only
+-- constructor requires `lo <= hi`, so a caller has to name the end of the
+-- window it means instead of inheriting a point value nobody proved.
+--
+-- The horizon is the `2M`-dimensional `±1`-commutator tent algebra
+-- (`../unfer/prob_kernel/src/usmk.rs`). `M >= 8` is the hypothesis the §8
+-- order theorem needs, and the support is `2M` modes, so `tentDimension`
+-- carries `result == 2 * m` rather than restating the construction in prose.
+module FockSirk is
+    """
+    The `fock_sirk` observables, enclosed.
+    """
+    record Enclosure: Free is
+        """
+        A closed `[lo, hi]` window over the real the kernel computed.
+        """
+        lo: Float64;
+        hi: Float64;
+    end;
+
+    pragma Liquid_Requires(Contract => "lo <= hi");
+    function enclosure(lo: Float64, hi: Float64): Enclosure;
+
+    pragma Liquid_Requires(Contract => "m >= 8");
+    pragma Liquid_Ensures(Contract => "result == 2 * m");
+    function tentDimension(m: Int64): Int64;
+
+    pragma Liquid_Requires(Contract => "lower <= upper");
+    function groundEnergy(lower: Float64, upper: Float64): Enclosure;
+
+    pragma Liquid_Requires(Contract => "m >= 8 && order <= m && lower <= upper");
+    function sirkBudget(m: Int64, order: Int64, lower: Float64, upper: Float64): Enclosure;
+end module.
