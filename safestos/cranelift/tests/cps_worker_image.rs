@@ -69,7 +69,11 @@ fn cap_read_image(name: &[u8], bump_handle: bool) -> String {
         fn imm64(out: &mut Vec<u8>, rd: u32, value: u64) {
             for hw in 0..4u32 {
                 let part = ((value >> (16 * hw)) & 0xffff) as u16;
-                let word = if hw == 0 { movz(rd, part, 0) } else { movk(rd, part, hw) };
+                let word = if hw == 0 {
+                    movz(rd, part, 0)
+                } else {
+                    movk(rd, part, hw)
+                };
                 out.extend_from_slice(&word.to_le_bytes());
             }
         }
@@ -105,16 +109,23 @@ fn cap_read_image(name: &[u8], bump_handle: bool) -> String {
             // inc rdi
             code.extend_from_slice(&[0x48, 0xFF, 0xC7]);
         }
-        // mov rsi, imm64; mov rdx, imm32; mov rax, imm64; call rax; ret
-        let name_off = (code.len() + 10 + 7 + 10 + 2 + 1 + 3) & !3;
+        // sub rsp, 8; mov rsi, imm64; mov rdx, imm32; mov rax, imm64; call rax;
+        // add rsp, 8; ret
+        //
+        // The SysV ABI needs `rsp` 16-byte aligned *at* the call, and the entry
+        // is invoked with `rsp ≡ 8`: the guest adjusts by 8 before calling the
+        // host and undoes it after, or the host's `movaps` spills fault.
+        let name_off = (code.len() + 4 + 10 + 7 + 10 + 2 + 4 + 1 + 3) & !3;
         let name_addr = base + name_off as u64;
+        code.extend_from_slice(&[0x48, 0x83, 0xEC, 0x08]);
         code.extend_from_slice(&[0x48, 0xBE]);
         code.extend_from_slice(&name_addr.to_le_bytes());
         code.extend_from_slice(&[0x48, 0xC7, 0xC2]);
         code.extend_from_slice(&(name.len() as u32).to_le_bytes());
         code.extend_from_slice(&[0x48, 0xB8]);
         code.extend_from_slice(&CAP_READ.to_le_bytes());
-        code.extend_from_slice(&[0xFF, 0xD0, 0xC3]);
+        code.extend_from_slice(&[0xFF, 0xD0]);
+        code.extend_from_slice(&[0x48, 0x83, 0xC4, 0x08, 0xC3]);
         while code.len() % 4 != 0 {
             code.push(0x90);
         }
@@ -200,7 +211,12 @@ fn a_provider_image_is_mapped_at_its_recorded_base() {
 }
 
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
-fn run_cap_read(root: &std::path::Path, image_name: &str, name: &[u8], bump: bool) -> (bool, String, String) {
+fn run_cap_read(
+    root: &std::path::Path,
+    image_name: &str,
+    name: &[u8],
+    bump: bool,
+) -> (bool, String, String) {
     let image = scratch(image_name);
     std::fs::write(&image, cap_read_image(name, bump)).expect("write the capability image");
     let out = worker()

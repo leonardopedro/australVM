@@ -494,9 +494,9 @@ struct RootCapability {
 
 thread_local! {
     static ROOT_CAPABILITIES: std::cell::RefCell<Vec<RootCapability>> =
-        std::cell::RefCell::new(Vec::new());
+        const { std::cell::RefCell::new(Vec::new()) };
     static GUEST_REGIONS: std::cell::RefCell<Vec<(u64, u64)>> =
-        std::cell::RefCell::new(Vec::new());
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// Open one `--cap-root` directory through `InstanceCaps` (the same D09 table
@@ -520,7 +520,9 @@ fn open_capability_root(path: &str, index: usize) -> Result<(), String> {
     ROOT_CAPABILITIES.with(|roots| {
         let mut roots = roots.borrow_mut();
         if roots.len() != index {
-            return Err(format!("LFI-7005: capability root {index} opened out of order"));
+            return Err(format!(
+                "LFI-7005: capability root {index} opened out of order"
+            ));
         }
         roots.push(RootCapability { caps, handle });
         Ok(())
@@ -542,7 +544,7 @@ fn range_contains(start: u64, end: u64, ptr: u64, len: u64) -> bool {
 /// success.
 extern "C" fn cap_read_dispatch(handle: i64, name: u64, len: i64) -> i64 {
     const MAX_NAME: i64 = 4096;
-    if len < 0 || len > MAX_NAME {
+    if !(0..=MAX_NAME).contains(&len) {
         return -1;
     }
     let in_image = GUEST_REGIONS.with(|regions| {
@@ -611,7 +613,8 @@ fn install_cap_thunk(addr: u64, target: usize) -> Result<(), String> {
     unsafe {
         std::ptr::copy_nonoverlapping(code.as_ptr(), ptr.add(off), code.len());
     }
-    let rc = unsafe { libc::mprotect(ptr.cast(), PAGE as usize, libc::PROT_READ | libc::PROT_EXEC) };
+    let rc =
+        unsafe { libc::mprotect(ptr.cast(), PAGE as usize, libc::PROT_READ | libc::PROT_EXEC) };
     if rc != 0 {
         return Err(format!(
             "LFI-7005: cannot make the --cap-read thunk at {addr:#x} executable"
