@@ -1918,8 +1918,20 @@ fn compile_cps_binary(
     // Deref/Store fail with LFI-3002 rather than running unguarded. It is a
     // request the manifest can make, not one it can drop — absent means the
     // unchecked lowering only until the L6 arena makes checked the default.
-    let module: CpsModule =
-        crate::cps::compile_cps_to_clif_checked(&mut jit, data, fuel, require_sandbox)?;
+    //
+    // L3/L6: the region handed to the lowering is *this* module's arena, not
+    // whatever was installed last, so two hosted compiles cannot bake each
+    // other's base (see `cps::REGION_OVERRIDE`).
+    let region = arena_base
+        .and_then(|base| crate::cps::arena_state(base))
+        .map(|(base, len, _)| (base, len as u64));
+    let module: CpsModule = crate::cps::compile_cps_to_clif_checked_in_region(
+        &mut jit,
+        data,
+        fuel,
+        require_sandbox,
+        region,
+    )?;
     jit.finalize_definitions()
         .map_err(|e| format!("finalize: {e}"))?;
 

@@ -621,6 +621,23 @@ pub fn arena_contains(base: u64, addr: u64) -> bool {
 static SANDBOX_BASE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static SANDBOX_LIMIT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+// L3/L6: the region *this compile* clamps against, when the caller knows it.
+//
+// The install path also records the region process-wide (the unpinned entry and
+// the `AVM_SANDBOX_*` fallback read it), but a compile that was handed its own
+// region must not read whatever module was installed *last*: two hosted compiles
+// can interleave — thread A installs, thread B installs, A emits — and the
+// global would then bake B's base into A's code while A's entry sets x21 to A.
+//
+// Thread-local because a compile is one thread's work, and taken-and-restored by
+// [compile_cps_to_clif_checked_in_region] through a guard, so an error halfway
+// through a module cannot leak the override into the next compile.
+type SandboxRegion = (u64, u64);
+thread_local! {
+    static REGION_OVERRIDE: std::cell::Cell<Option<SandboxRegion>> =
+        const { std::cell::Cell::new(None) };
+}
+
 /// Install the region `__sandbox_load`/`__sandbox_store` clamp against. The
 /// host calls this once per arena before compiling a module that uses the
 /// intrinsics; `limit` is a byte count.
@@ -640,6 +657,11 @@ pub fn sandbox_arena_base() -> Option<i64> {
 }
 
 fn sandbox_region() -> Option<(i64, i64)> {
+    // The caller's own region wins over the process-global one; see
+    // [REGION_OVERRIDE]. An unset override is exactly the historic path.
+    if let Some((base, limit)) = REGION_OVERRIDE.with(|cell| cell.get()) {
+        return Some((base as i64, limit as i64));
+    }
     let limit = SANDBOX_LIMIT.load(std::sync::atomic::Ordering::Relaxed);
     if limit != 0 {
         let base = SANDBOX_BASE.load(std::sync::atomic::Ordering::Relaxed);
@@ -1000,6 +1022,11 @@ pub struct CpsModule {
     /// place the declared type survives; entry admission compares against it
     /// before a caller invokes the pointer.
     pub signatures: HashMap<String, (u32, u8)>,
+    /// The `(base, limit)` the checked lowering clamped against while this
+    /// module was emitted (L3/L6), when one was configured. The host compares
+    /// it with the arena it is about to enter with, so a module can never be
+    /// run against a region it was not compiled for.
+    pub region: Option<(u64, u64)>,
 }
 
 pub struct CpsReader<'a> {
@@ -2220,6 +2247,44 @@ pub fn compile_cps_to_clif_with_budget<M: Module>(
     compile_cps_to_clif_checked(jit, data, budget, false)
 }
 
+/// [compile_cps_to_clif_checked_in_region] is the per-module form of
+/// [compile_cps_to_clif_checked]: `region` is the `(base, limit)` *this*
+/// module's arena was reserved at, and it is what the checked lowering clamps
+/// against for the whole compile — even when another module has since
+/// installed its own region process-wide. A hosted load passes the arena it
+/// just reserved (`install_arena` + `arena_state`); `None` keeps the historic
+/// behaviour and reads the installed region.
+///
+/// The override is thread-local and restored by a guard, so a refusal halfway
+/// through this module leaves the next compile reading the installed region.
+pub fn compile_cps_to_clif_checked_in_region<M: Module>(
+    jit: &mut M,
+    data: &[u8],
+    budget: i64,
+    require_sandbox: bool,
+    region: Option<SandboxRegion>,
+) -> Result<CpsModule, String> {
+    struct RestoreOverride(Option<SandboxRegion>);
+    impl Drop for RestoreOverride {
+        fn drop(&mut self) {
+            let previous = self.0;
+            REGION_OVERRIDE.with(|cell| cell.set(previous));
+        }
+    }
+    // `None` means "inherit" — the installed region, or an enclosing
+    // compile's — never "there is no region", so the hosted path can pass the
+    // arena it reserved and a nested compile still sees the outer one.
+    let previous = REGION_OVERRIDE.with(|cell| {
+        let previous = cell.get();
+        if let Some(region) = region {
+            cell.set(Some(region));
+        }
+        previous
+    });
+    let _restore = RestoreOverride(previous);
+    compile_cps_to_clif_checked(jit, data, budget, require_sandbox)
+}
+
 /// [compile_cps_to_clif_checked] is the hosted form: with
 /// `require_sandbox`, any raw memory operation in the artifact is refused
 /// (`LFI-3002`) instead of being lowered unguarded.
@@ -2388,7 +2453,122 @@ pub fn compile_cps_to_clif_checked<M: Module>(
         name_map,
         module_name,
         signatures,
+        // Read back after emission, so the field describes the region the
+        // code actually baked (the override, the global install or the
+        // `AVM_SANDBOX_*` fallback, whichever supplied it).
+        region: sandbox_region().map(|(base, limit)| (base as u64, limit as u64)),
     })
+}
+
+#[cfg(test)]
+mod region_override_tests {
+    use super::*;
+    use crate::capture::CaptureModule;
+
+    /// The installed region is process-global and this binary's tests run in
+    /// parallel, so every test here that sets or clears it takes this first.
+    static SANDBOX_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn lock() -> std::sync::MutexGuard<'static, ()> {
+        SANDBOX_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// A v2 module whose one function is `return NAME(addr)` — the shape a
+    /// sandbox intrinsic is called in, so the lowering reaches the clamp.
+    fn intrinsic_body(name: &str, addr: i64) -> Vec<u8> {
+        let mut ir: Vec<u8> = Vec::new();
+        ir.extend_from_slice(&0x43505332u32.to_le_bytes());
+        ir.extend_from_slice(&2u32.to_le_bytes());
+        ir.extend_from_slice(b"m0");
+        ir.extend_from_slice(&1u32.to_le_bytes());
+        ir.extend_from_slice(&2u32.to_le_bytes());
+        ir.extend_from_slice(b"f0");
+        ir.extend_from_slice(&0u32.to_le_bytes());
+        ir.push(0);
+        let mut body: Vec<u8> = vec![0x07u8, 0x04]; // return (app NAME [addr])
+        body.extend_from_slice(&(name.len() as u32).to_le_bytes());
+        body.extend_from_slice(name.as_bytes());
+        body.extend_from_slice(&1u32.to_le_bytes());
+        body.push(0x01); // int_lit
+        body.extend_from_slice(&addr.to_le_bytes());
+        ir.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        ir.extend_from_slice(&body);
+        ir
+    }
+
+    fn compile(ir: &[u8], region: Option<SandboxRegion>) -> Result<CpsModule, String> {
+        let mut cap = CaptureModule::new().expect("capture module");
+        compile_cps_to_clif_checked_in_region(&mut cap, ir, 0, true, region)
+    }
+
+    /// L3/L6: the region a compile clamps against is the one it was *given*,
+    /// not whatever is installed process-wide. The proof is the refusal itself:
+    /// with no region installed, a `__sandbox_load` body compiles only because
+    /// the caller passed one, and the module records that region.
+    #[test]
+    fn a_compile_uses_the_region_it_was_given() {
+        let _guard = lock();
+        clear_sandbox_region();
+        let ir = intrinsic_body("__sandbox_load", 0x1000);
+        assert!(
+            compile(&ir, None).is_err(),
+            "no region anywhere must stay a refusal"
+        );
+
+        let module = compile(&ir, Some((0x1_0000, 64)))
+            .expect("a caller-supplied region is enough to lower the clamp");
+        assert_eq!(module.region, Some((0x1_0000, 64)));
+        assert_eq!(
+            sandbox_region(),
+            None,
+            "the override must not leak into the process-global region"
+        );
+    }
+
+    /// … and the installed region still wins for a compile that did not name
+    /// one, so the hosted path can pass `None` without losing the clamp.
+    #[test]
+    fn the_installed_region_is_the_fallback() {
+        let _guard = lock();
+        set_sandbox_region(0x2_0000, 128);
+        let module = compile(&intrinsic_body("__sandbox_load", 0x1000), None)
+            .expect("an installed region lowers the clamp");
+        assert_eq!(module.region, Some((0x2_0000, 128)));
+
+        let own = compile(
+            &intrinsic_body("__sandbox_load", 0x1000),
+            Some((0x3_0000, 32)),
+        )
+        .expect("a named region lowers the clamp");
+        assert_eq!(own.region, Some((0x3_0000, 32)));
+        assert_eq!(
+            sandbox_region(),
+            Some((0x2_0000, 128)),
+            "a named region must restore the installed one afterwards"
+        );
+        clear_sandbox_region();
+    }
+
+    /// A refusal halfway through a compile must restore the override too,
+    /// otherwise the next module silently clamps against a dead arena.
+    #[test]
+    fn a_refused_compile_restores_the_override() {
+        let _guard = lock();
+        set_sandbox_region(0x4_0000, 64);
+        // No `__sandbox_store` when require_sandbox refuses a raw Deref: a
+        // truncated artifact fails after the region has been read.
+        let truncated = [0x43u8, 0x50, 0x53, 0x32];
+        assert!(compile(&truncated, Some((0x5_0000, 64))).is_err());
+        assert_eq!(
+            sandbox_region(),
+            Some((0x4_0000, 64)),
+            "a failed compile must leave the installed region in place"
+        );
+        let after = compile(&intrinsic_body("__sandbox_load", 0x1000), None)
+            .expect("the next compile reads the installed region");
+        assert_eq!(after.region, Some((0x4_0000, 64)));
+        clear_sandbox_region();
+    }
 }
 
 #[cfg(test)]

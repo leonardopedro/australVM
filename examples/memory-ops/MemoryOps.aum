@@ -3,25 +3,34 @@
 -- (0x20 `deref`, 0x30 `store`) instead of listing them as declared but never
 -- exercised by any module in the corpus.
 --
--- The write is a path assignment (`cell->value := 7`): the lvalue is an address,
--- which is what the emitter turns into a store. `main` checks the round trip,
--- so this is a runnable example rather than a measurement stub.
+-- The writes are path assignments (`cell->value := 7`): the lvalue is an
+-- address, which is what the emitter turns into a store. The `Int64` field is
+-- a *word* store (0x30), and the `Int32` one is the width-typed four-byte
+-- store the narrow-element lowering emits, so the census measures both forms.
+-- `main` checks both round trips, so this is a runnable example rather than a
+-- measurement stub.
 
 module body Example.MemoryOps is
+    --- `Int64` has no literal form in an assignment position, so the word
+    --- value the wide store writes comes from a constant.
+    constant wideValue: Int64 := 9;
+
     record Cell: Free is
         value: Int32;
+        wide: Int64;
     end;
 
     generic [R: Region]
-    function poke(cell: &![Cell, R]): Int32 is
+    function poke(cell: &![Cell, R]): Int64 is
         cell->value := 7;
-        return cell->value;
+        cell->wide := wideValue;
+        return cell->wide;
     end;
 
     function main(): ExitCode is
-        var cell: Cell := Cell(value => 0);
-        let seen: Int32 := poke(&!cell);
-        if seen = 7 then
+        var cell: Cell := Cell(value => 0, wide => 0);
+        let seen: Int64 := poke(&!cell);
+        if seen = wideValue then
             return ExitSuccess();
         else
             return ExitFailure();

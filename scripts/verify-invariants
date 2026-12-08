@@ -4105,9 +4105,19 @@ fi
 # still audits indirect calls, so neither refusal can quietly become reachable
 # only from a test.
 check "LFI: the hosted compile path passes the manifest's checked-memory request (LFI-3002)" \
-    bash -c "grep -q 'compile_cps_to_clif_checked(&mut jit, data, fuel, require_sandbox)' '$repo_root/safestos/cranelift/src/module.rs' \
+    bash -c "grep -q 'compile_cps_to_clif_checked_in_region(' '$repo_root/safestos/cranelift/src/module.rs' \
         && grep -q 'manifest.sandbox,' '$repo_root/safestos/cranelift/src/module.rs' \
         && grep -q 'LFI-3002' '$repo_root/safestos/cranelift/src/cps.rs'"
+
+# L3/L6: the region is the module's own, not whatever was installed last. The
+# hosted loader hands the compile the arena it just reserved, and the per-module
+# form is what makes that possible; without the pin, a revert to the
+# process-global read would keep every test above green (the install happens in
+# the same call) while leaving the interleaved-compile race open.
+check "LFI: the hosted compile is handed its own region, not the installed one (L3)" \
+    bash -c "grep -q 'arena_state(base)' '$repo_root/safestos/cranelift/src/module.rs' \
+        && grep -q 'REGION_OVERRIDE' '$repo_root/safestos/cranelift/src/cps.rs' \
+        && grep -q 'pub region: Option<(u64, u64)>' '$repo_root/safestos/cranelift/src/cps.rs'""
 
 check "LFI: the admission walk refuses indirect dispatch (LFI-4001)" \
     bash -c "grep -q 'audit_direct_calls(&ctx.func, &name)?' '$repo_root/safestos/cranelift/src/cps.rs' && grep -q 'LFI-4001' '$repo_root/safestos/cranelift/src/cps.rs'"

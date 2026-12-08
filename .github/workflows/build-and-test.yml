@@ -396,6 +396,15 @@ jobs:
       - name: JIT span construction and indexing
         run: nix develop -c bash -c 'export LD_LIBRARY_PATH=$PWD/safestos/cranelift/target/release; scripts/check-jit-spans'
 
+      # The span check above asserts one back end's output; this one compiles
+      # `examples/jit-parity/Spans.aum` with both back ends and requires the C
+      # run and the hosted JIT run to print the same text. It is the check
+      # that ties the width-typed load/store and `au_print_span` to what the C
+      # renderer does for the same source, rather than to a hand-written
+      # expectation. Explained `[gap]` (exit 2) when a piece is not built.
+      - name: C/JIT span output parity
+        run: nix develop -c bash -c 'export LD_LIBRARY_PATH=$PWD/safestos/cranelift/target/release; scripts/check-jit-parity'
+
       # typecheck gate for docs/spectrum_plan.md §2's new stdlib/sys tree:
       # the suite runner compiles Virtio through the full pipeline (its
       # 021-virtio cases pin the use-after-submit linearity failure), while
