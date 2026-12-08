@@ -4204,7 +4204,10 @@ not.
 Measured on this `aarch64` host, exit 0: `constant.avm` is 7 487 B and returns
 42, `deny.cedar` refuses before any executor, `capread.avm` is 7 692 B and the
 real cell reads `x0=11` from a root opened with `--cap-root`, and the same
-cell with no root granted returns `x0=-1`. `cargo test --offline --test
+cell with no root granted returns `x0=-1`. A third control uses
+`deny-call-cap-read.cedar` — `Execute` and `Call:au_alloc` permitted, only
+`Call:au_cap_read` forbidden — and `load` refuses with `EPERM: capability
+denied for action "Call:au_cap_read"` before any executor runs. `cargo test --offline --test
 cps_worker_image` passes 6/6 in both debug and release; the release run exposed
 a defect in the *test* guest, not the worker: it saved `x30` in `x19` and never
 restored the callee-saved register, which corrupted the host frame and showed

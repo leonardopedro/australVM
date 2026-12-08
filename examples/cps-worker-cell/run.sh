@@ -24,7 +24,9 @@
 # directory, `--cap-read` installs the read trampoline at the address `load
 # --resolve` recorded, and `--alloc` installs the module heap the string
 # literal's span lowering needs. The run must return 11 (the file's length);
-# the same cell with no root granted must return -1.
+# the same cell with no root granted must return -1; and a policy that permits
+# `Execute` and `Call:au_alloc` but withholds `Call:au_cap_read` must be refused
+# by name before any executor exists.
 #
 #   examples/cps-worker-cell/run.sh
 #
@@ -72,6 +74,7 @@ WORK=${AVM_CELL_WORK:-$ROOT/target/cps-worker-cell}
 SEED=000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f
 ALLOW=$ROOT/safestos/pkg/policies/allow.cedar
 DENY=$DIR/deny.cedar
+DENY_CALL=$DIR/deny-call-cap-read.cedar
 
 rm -rf "$WORK"
 mkdir -p "$WORK"
@@ -195,6 +198,33 @@ if [ "$value" != -1 ]; then
   exit 1
 fi
 echo "  [ok] the unissued handle was refused (x0=-1)"
+
+echo "== negative control (the per-symbol gate refuses Call:au_cap_read)"
+set +e
+denied=$("$AVM_PKG" --store "$WORK/store" load "$WORK/capread.avm" \
+  --policy "$DENY_CALL" --base 0x10000000 \
+  --resolve "au_cap_read=$CAP_READ" --resolve "au_alloc=$CAP_ALLOC" \
+  --exec "$AVM_EXEC" 2>&1)
+status=$?
+set -e
+if [ "$status" -eq 0 ]; then
+  echo "  [fail] deny-call-cap-read.cedar permitted the load: $denied" >&2
+  exit 1
+fi
+case $denied in
+  *"EPERM"*"Call:au_cap_read"*) ;;
+  *)
+    echo "  [fail] the refusal does not name Call:au_cap_read: $denied" >&2
+    exit 1
+    ;;
+esac
+case $denied in
+  *"entry="*)
+    echo "  [fail] an executor ran despite the denied call: $denied" >&2
+    exit 1
+    ;;
+esac
+echo "  [ok] Call:au_cap_read denied by name (exit $status), before any executor"
 
 echo
 echo "cell: $WORK/constant.avm   store: $WORK/store"
