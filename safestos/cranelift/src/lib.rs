@@ -285,7 +285,7 @@ pub extern "C" fn au_print_span(span: *const u8, kind: i64) {
     // (`Bool` is the C `au_bool_t` byte, `Nat8`/`Int8` one byte, `Nat16`/
     // `Int16` two, `Nat32`/`Int32`/`Float32` four, the rest a word).
     let width = match kind {
-        1 | 2 | 3 => 1,
+        1..=3 => 1,
         4 | 5 => 2,
         6 | 7 | 12 => 4,
         _ => 8,
