@@ -4383,7 +4383,7 @@ With data relocations landed, the remaining question was whether a real
 `cap-std` crate object could now become a cell. Measured, not assumed: a crate
 (`cap-std 3.4.6`, `crate-type = ["staticlib"]`, `panic = "abort"`, one
 `Dir::from_raw_fd(...).open("probe.txt")`) builds offline; `ld -r` on its 455
-archive members gives a 24 745 480 B `ET_REL` with **4 633** `STT_FUNC`,
+archive members gives a 24 745 288 B `ET_REL` with **4 633** `STT_FUNC`,
 **18** TLS, **178** undefined symbols, **971** writable and **3 516** read-only
 allocatable sections. `avce-from-object` refuses it at
 `CString::into_c_string` aliasing `into_boxed_c_str` (an `ld -r` merge a flat
@@ -4392,6 +4392,18 @@ a cell has no writable data, no TLS and no GOT, and `verify_cell` refuses the
 supervisor calls std's I/O path contains. Turning that object into a cell
 would require a general libc/std sandbox, which U26's scope explicitly
 excludes. The limit stays open with this measurement attached.
+
+`scripts/capstd-probe` reproduces the probe from source in a scratch directory
+and asserts the refusal, so this is not a number quoted from a gitignored
+directory: it rebuilds `cap-std 3.4.6`, merges the archive with `ld -r`,
+requires the object to have functions, TLS and writable sections, requires
+`avce-from-object` to exit non-zero with `aliases the same range function`
+(and to write no `.avce`), and translates a trivial object in the same run so
+"refused" cannot mean "refuses everything". `--selftest` requires two mutant
+translators (one accepting, one refusing with other text) to fail that check.
+A missing tool or an offline registry without `cap-std` is a `[gap]` (exit 3),
+never a pass. Re-measured here: `scripts/capstd-probe --selftest` → `[pass]`, the
+counts above, refusal at the alias and both mutants rejected.
 
 ### U27 — platform metadata validated per fact; two-host parity not measured (2026-12-06)
 
