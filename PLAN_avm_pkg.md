@@ -218,10 +218,10 @@ sha256 — all four match:
 
 | recipe | tarball (upstream sha256) | store cell |
 |---|---|---|
-| `bootstrap_seed` (tcc) | `tcc-0.9.27.tar.bz2` (`de23af78…ceb9c`) | `55b85fce…e4da11` |
-| `musl` | `musl-1.2.5.tar.gz` (`a9a118bb…c75e4`) | `40532f98…bfcad3` |
-| `busybox` | `busybox-1.36.1.tar.bz2` (`b8cc24c9…de314`) | `bf28e188…9876d` |
-| `hello` | `hello-2.12.tar.gz` (`cf04af86…bad0ab`) | `3321eda4…04f1` |
+| `bootstrap_seed` (tcc) | `tcc-0.9.27.tar.bz2` (`de23af78…ceb9c`) | `7dc71ad0…0609fa` |
+| `musl` | `musl-1.2.5.tar.gz` (`a9a118bb…c75e4`) | `0a42487e…75967f` |
+| `busybox` | `busybox-1.36.1.tar.bz2` (`b8cc24c9…de314`) | `a366c85f…3baf27` |
+| `hello` | `hello-2.12.tar.gz` (`cf04af86…bad0ab`) | `a9ea00d9…b6a1f6` |
 
 Recompiling the recipes with `--emit-derivations --pkg-totality=true`
 yields a plan.json whose four entries carry those `sources` and
@@ -238,6 +238,17 @@ prefixes above (`de23af78…`, `a9a118bb…`, `b8cc24c9…`, `cf04af86…`). The
 `#[ignore]`d acceptance fails loudly with `NOT COVERED (never a pass)` when
 those payloads are absent, rather than returning: a returning test is
 reported `ok` by the harness, which would record an unrun check as a pass.
+
+**Identity moved with the ML-DSA migration (re-measured 2026-12-08).** The
+post-quantum signature change made the manifest format part of the unsigned
+encoding (`FORMAT_V4`), which moves every cell identity in the store, so the
+four `sources` recorded above on 2026-11-18 stopped resolving and the chain
+stopped at its first stage with `source 55b85fce… not found` (run
+`47999517834`, step 13). The four tarballs still match their upstream
+`sha256` pins (`de23af78…`, `a9a118bb…`, `b8cc24c9…`, `cf04af86…`), and
+ingesting them into two fresh stores printed the same four identities each
+time — `7dc71ad0…0609fa`, `0a42487e…75967f`, `a366c85f…3baf27`,
+`a9ea00d9…b6a1f6` — which are the values `Bootstrap.aum` now names.
 
 ```sh
 # from the repo root
@@ -316,7 +327,9 @@ cells execute to their expected values (`arith` 20 … `neg` −2), and the
 negative control (`41 -> 42` reported different) exits 1.
 * Bootstrap `put`s into a **fresh** store (`/tmp/avm-fresh-store`) printed
   `55b85fce…e4da11`, `40532f98…bfcad3`, `bf28e188…9876d`, `3321eda4…04f1` —
-  the four digests pinned in `Bootstrap.aum`, still byte-identical.
+  the four digests then pinned in `Bootstrap.aum`, byte-identical at that
+  measurement (the ML-DSA migration moved every store identity since — see
+  §3's 2026-12-08 re-measurement).
 * The §3 `build` command reproduces `drv_hash 81ad6f11…9a495` (the
 table's `hello` plan hash, after `hello` gained its `busybox` dependency in
 §9.14). Its output cell is now **11,160 bytes**
