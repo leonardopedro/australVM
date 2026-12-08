@@ -216,8 +216,8 @@ fn reloc_kind(arch: &str, code: u32) -> Result<&'static str, ObjectError> {
         ("aarch64", 275) => Ok("Arm64AdrPrelPgHi21"),
         ("aarch64", 277) => Ok("Arm64AddAbsLo12Nc"),
         ("aarch64", 261) => Ok("Arm64Prel32"), // R_AARCH64_PREL32
-        ("aarch64", 257) => Ok("Abs8"), // R_AARCH64_ABS64
-        ("aarch64", 258) => Ok("Abs4"), // R_AARCH64_ABS32
+        ("aarch64", 257) => Ok("Abs8"),        // R_AARCH64_ABS64
+        ("aarch64", 258) => Ok("Abs4"),        // R_AARCH64_ABS32
         // R_X86_64_PLT32 and R_X86_64_PC32: both are a rel32 from the field,
         // which is exactly `X86CallPCRel4`/`X86PCRel4`'s `S + A - P`.
         ("x86_64", 4) => Ok("X86CallPCRel4"),
@@ -1205,10 +1205,7 @@ mod tests {
             SHF_ALLOC | SHF_WRITE,
             &[1, 2, 3, 4],
             ".data.rel.ro",
-            &[
-                ("main", STT_FUNC, 1, 0, 4),
-                ("", STT_SECTION, 2, 0, 0),
-            ],
+            &[("main", STT_FUNC, 1, 0, 4), ("", STT_SECTION, 2, 0, 0)],
             &[(0, 2, 283, 0)],
         );
         let doc = convert_object(&bytes).unwrap();

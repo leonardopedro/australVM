@@ -38,6 +38,11 @@
 # the name pointer is inside the mapped cell, which is what proves the data
 # region reached the image.
 #
+# A fourth object, `RustPtrTable.rs`, is a **pointer table**: a `.rodata`
+# array of `&str` whose entries are `R_AARCH64_PREL32` offsets. The table
+# carries its own relocations, which the translator now applies (three data
+# symbols, four relocations) and the cell entry reads `'a'` back through it.
+#
 # Two negative controls bound the translator: an ELF that is not a relocatable
 # object (the worker executable) is refused by name, and an object whose
 # relocations a flat cell cannot express (`BadReloc.rs` reads a GOT-mediated
@@ -245,6 +250,38 @@ if [ "$value" != 11 ]; then
 fi
 echo "  [ok] probe.txt named by the cell's .rodata literal: x0=11"
 
+echo "== data relocations (a pointer table in .rodata)"
+# The array entries are relative offsets between two data symbols, so this
+# exercises a carried section's *own* relocations rather than a function's
+# reference to a blob.
+"$AVM_RUSTC" "${rustc_args[@]}" -o "$WORK/RustPtrTable.o" "$DIR/RustPtrTable.rs"
+echo "  [ok] RustPtrTable.o ($(stat -c%s "$WORK/RustPtrTable.o") B)"
+report=$("$AVM_AVCE_FROM_OBJECT" "$WORK/RustPtrTable.o" -o "$WORK/RustPtrTable.avce")
+printf '  %s\n' "$report"
+case $report in
+  *"functions=1 data=3 imports=0 relocations=4"*) ;;
+  *)
+    echo "  [fail] the pointer table did not translate to three data symbols" >&2
+    exit 1
+    ;;
+esac
+tabdrv=$(sha256sum "$WORK/RustPtrTable.avce" | cut -d' ' -f1)
+build=$("$AVM_PKG" --store "$WORK/store" build "$WORK/RustPtrTable.avce" \
+  --sign "$SEED" --drv "$tabdrv" --name rust-ptr-table --version 1.0.0 \
+  -o "$WORK/rust-ptr-table.avm")
+bytes=$(printf '%s' "$build" | sed -n 's/.*"cell_bytes":\([0-9]*\).*/\1/p')
+[ -n "$bytes" ] || { echo "run-rust.sh: build output unparsed: $build" >&2; exit 1; }
+echo "  [ok] rust-ptr-table.avm ($bytes B), drv=$tabdrv"
+report=$("$AVM_PKG" --store "$WORK/store" load "$WORK/rust-ptr-table.avm" \
+  --policy "$ALLOW" --base 0x10000000 --exec "$AVM_EXEC")
+value=$(printf '%s' "$report" | grep -o 'x0=-\{0,1\}[0-9]*' | head -1 | cut -d= -f2)
+if [ "$value" != 97 ]; then
+  echo "  [fail] the table read $value, NAMES[0] starts with 'a' (97)" >&2
+  printf '%s\n' "$report" >&2
+  exit 1
+fi
+echo "  [ok] NAMES[0] read through the table: x0=97"
+
 echo "== negative control (the import is gated by name)"
 set +e
 denied=$("$AVM_PKG" --store "$WORK/store" load "$WORK/rust-cap-read.avm" \
@@ -313,3 +350,4 @@ echo
 echo "object: $WORK/RustConst.o   cell: $WORK/rust-const.avm   store: $WORK/store"
 echo "object: $WORK/RustCapRead.o  cell: $WORK/rust-cap-read.avm"
 echo "object: $WORK/RustStr.o      cell: $WORK/rust-str.avm"
+echo "object: $WORK/RustPtrTable.o cell: $WORK/rust-ptr-table.avm"
