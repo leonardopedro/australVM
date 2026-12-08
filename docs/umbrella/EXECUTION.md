@@ -2087,6 +2087,32 @@ which the cache event states rather than hiding.
 signature/descriptor pins and every `uk_*`/`uz_*` call still goes through
 UK-4001. No grant, digest or signature decision is stored in the entry.
 
+**JIT products and worker reuse (2026-12-08).** The cache stops at the bytes
+the JIT consumes. Native code is not stored, because a compiled generation is
+process-local in a way a file entry cannot be: its call sites bind symbol
+addresses resolved while *this* process loads it (`uk_*`/`uz_*` registered from
+`unfer_ffi`, adapter exports registered by exact address, the provider mapped for
+the process's instance), every mediated call is attributed to the instance's authority and
+capability set, the Cranelift arena is a 4 GiB reservation in this address
+space, and the generation identity is the bridge's fingerprint of the CPS bytes
+it compiled. The bridge has no serialized code-object format, so a cached image
+would not be a generation swap but a load that skipped symbol binding and the
+`uk_*`/`rs_*` call gate — a different thing from a cache hit.
+
+The reuse that does exist is on both sides of that boundary. A warm front-end
+hit skips `austral` and hands the same CPS bytes to the JIT; and a worker
+compiles its one generation once before its first frame (`load_generation` →
+`compile_entry_i64`) and every later `invoke` runs `execute` on that same
+pointer without reloading — the second `invoke` in
+`the_worker_loads_one_generation_and_serves_invoke` is explicitly the same
+entry, not a reload. A supervised run therefore performs exactly one JIT
+compilation of the entry, in the worker, amortised over the invokes that
+process serves; a new supervised invocation is a new process and recompiles the
+cached CPS it was handed. Measured: `cargo test --offline --test worker_ipc` →
+**19 passed** (the reuse case named above); `cargo test --offline --test cache`
+→ **9 passed**. §U23's "JIT compilation reuse" step states the worker side in
+full.
+
 **A bad entry cannot answer.** Each record is re-checked on every load: the CPS
 digest is recomputed and compared, the CPS must be non-empty, the
 function/export counts must be non-zero, and the recorded module list must
@@ -2173,8 +2199,10 @@ script's declared rerun inputs) but deliberately not the cargo registry, whose
 bytes are not in the tree, and not a build-script input the script composes at
 run time, so a project that pins `library_sha256` is the backstop that refuses
 stale provider bytes; the key includes each module's path and the
-whole compiler digest, which over-invalidates on a moved tree; JIT compilation
-is still not cached; the half-written-entry window of a shared cache directory is
+whole compiler digest, which over-invalidates on a moved tree; native code is
+deliberately not cached — a fresh supervised invocation recompiles the CPS it
+was handed in a new worker, so the reuse is the front-end cache plus one
+generation per worker (§U23); the half-written-entry window of a shared cache directory is
 tested (a reader sees a miss, never a corrupt entry, so it cannot invalidate a
 writer's bytes), but genuinely concurrent invocations are not run against one
 cache directory (`RUN08`).
@@ -2662,6 +2690,12 @@ A real defect surfaced here and was fixed rather than worked around: `serve` wro
 | Case | Status | Identity | Command / evidence | Oracle | Limits |
 |---|---|---|---|---|---|
 | One loaded generation served through `invoke` | passed within stated profile | `umbrella/src/bin/umbrella_worker.rs` (`--cps`/`--entry`, `load_generation`, `execute`); `umbrella/tests/worker_ipc.rs` (pin now 9) | `cargo test --offline --test worker_ipc` → 9 passed; `python3 scripts/test-umbrella --case SUITE_UMBRELLA_WORKER_IPC --json` → 1 pass, exit 0 | A hand-built CPS v1 module (`compute` returning the Int64 literal 42) is compiled once at worker start; `invoke` returns `42` twice through the same generation (no reload), a clean EOF still exits 0, and `invoke` without `--cps/--entry` is a `refused: … no generation loaded` response while `status` keeps working. `execute` uses UR17's rule: a `JIT_PANIC` with a non-null error slot is a failure, a bare `i64::MIN` is a value. Loading uses the same `compile_entry_i64` strict path the driver uses (a non-Int64 return is refused before serving, measured manually: `declares return type Unit; the strict path only admits Int64`). | One generation per process, loaded before the first frame; there is no hot generation swap. Native crash/initializer-hang fixtures, per-generation invocation accounting (effect before/after) and the driver wiring remain. The worker does not yet install project capabilities or provider mappings; its entry has no gated calls in this test. |
+
+## U23 — JIT compilation reuse (2026-12-08)
+
+| Case | Status | Identity | Command / evidence | Oracle | Limits |
+|---|---|---|---|---|---|
+| One JIT compile per worker generation; a new process recompiles the cached CPS | passed within stated profile | `umbrella/src/bin/umbrella_worker.rs` (`load_generation`, `execute`); `umbrella/src/cache.rs` (cache holds CPS/provider/adapter bytes only); `umbrella/tests/worker_ipc.rs` (`the_worker_loads_one_generation_and_serves_invoke`) | `cargo test --offline --test worker_ipc` → **19 passed**; `cargo test --offline --test cache` → **9 passed** | The worker compiles its generation once before serving (`compile_entry_i64` in `load_generation`, whose digest is the bridge's fingerprint of those bytes) and every `invoke` frame calls `execute` on that same pointer; a second invoke is the same entry, not a reload. A supervised driver hands the entry's CPS to the worker instead of compiling in-process, so the entry is compiled exactly once per run, in the worker. What crosses runs is the front-end cache's CPS artifact: a warm hit skips `austral`, and the fresh worker still compiles that CPS in its own process. | Native code is not a cache artifact: an image binds load-time symbol addresses (`uk_*`/`uz_*` registered from `unfer_ffi`, adapter exports by exact address, the provider mapped for the process's instance), carries the instance's authority/capability attribution, and depends on the per-process arena, so a stored image would have to skip the binding and the call gate; the bridge exposes no serialized code format. One generation per process and one request per supervised invocation means consecutive supervised runs recompile; a multi-module bundle is still refused. The in-process path likewise compiles per process. |
 
 ## U23 — native fault fixtures (seventh step, 2026-11-28)
 
