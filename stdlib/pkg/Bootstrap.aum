@@ -29,6 +29,15 @@ the hex below is the manifest identity that `put` printed. The digest is
 name+version+content, so re-ingesting with the same name and version
 reproduces it exactly; a recipe that named an unhashed digest would claim
 an input the store cannot resolve.
+
+These four hexes were re-measured on 2026-12-08. The ML-DSA-65 migration
+made the manifest format part of the unsigned encoding (`FORMAT_V4` in
+`safestos/pkg/avm-manifest`), which moved every cell identity in the
+store, so the values recorded on 2026-11-18 no longer reproduced: the
+chain stopped at its first stage with `source 55b85fce… not found`. The
+tarballs' upstream sha256 are unchanged (checked against the pins), and
+ingesting each one into two fresh stores printed the same four values
+each time, so these are the current identities of the same bytes.
 """
 import Derivation (Derivation, List, Nil, Cons, Pair);
 
@@ -37,7 +46,7 @@ module body Bootstrap is
         name => "bootstrap_seed",
         version => "0.1.0",
         sources => Cons(
-            head => "55b85fce17d9b0d76ae48223b675992d53532b13fa34996b4405854d4de4da11",
+            head => "7dc71ad0d1edfb062a37313aaaffc448e9b99cbb587f338d9ebfa54e7c0609fa",
             tail => Nil(): List[Span[Nat8, Static]]),
         dependencies => Nil(): List[Span[Nat8, Static]],
         env_vars => Cons(
@@ -50,7 +59,7 @@ module body Bootstrap is
         name => "musl",
         version => "1.2.5",
         sources => Cons(
-            head => "40532f989c4eccb3c44f4df0867cae42ae91bdc38080190c5d2f359fb7bfcad3",
+            head => "0a42487ea6162c9bb89a06eb11ea3c0b78aee86b79b8c4089eaf54b2db75967f",
             tail => Nil(): List[Span[Nat8, Static]]),
         dependencies => Cons(
             head => "bootstrap_seed",
@@ -63,7 +72,7 @@ module body Bootstrap is
         name => "busybox",
         version => "1.36.1",
         sources => Cons(
-            head => "bf28e1882b072bac253ee187714e7b28e5418d0cd8034fbdb0e524546ef9876d",
+            head => "a366c85f55131b0c748e1e763000d7bdb01745a62d1cd0360d8ac72c523baf27",
             tail => Nil(): List[Span[Nat8, Static]]),
         dependencies => Cons(
             head => "musl",
@@ -78,7 +87,7 @@ module body Bootstrap is
         name => "hello",
         version => "2.12",
         sources => Cons(
-            head => "3321eda48dc89bab861af0e5f3d4a6c314f73ea0a1a0f578917d2047319904f1",
+            head => "a9ea00d96e65a2fe550f50560635f6eb57776f57a57bed2ff1a2def205b6a1f6",
             tail => Nil(): List[Span[Nat8, Static]]),
         dependencies => Cons(
             head => "musl",
