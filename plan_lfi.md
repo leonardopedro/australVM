@@ -122,9 +122,11 @@ device), and reconciled with
     `avm-exec`, and `cps_worker --image` now executes the rendered image
     (`avm-pkg load --exec cps_worker`), mapping the owner and provider text at
     the loader's bases and refusing an unpadded entry under `AVM_CELL_BTI`
-    (`LFI-4002`); three cases synthesize the loader document. The `cap-std`
-    handle handoff and a real-cell run remain open, as does the on-device
-    Android run of
+    (`LFI-4002`); three cases synthesize the loader document, and
+    `examples/cps-worker-cell/run.sh` builds a real cell through
+    austral/`cps2cell`/`avm-pkg` and requires `main` to return 42 through the
+    worker (measured 2026-12-08). The `cap-std` handle handoff remains open,
+    as does the on-device Android run of
     `cps_worker` / termux host (still a gap: hardware), and staging —
     `make stage-bridge` now copies `cps_worker` + `modhost` beside `./austral`,
     and `scripts/lfi-acceptance` measures a staged directory running an isolate

@@ -4111,12 +4111,57 @@ Measured on this `aarch64` host:
   has no `main` exits 71 with `LFI-7003 … no entry 'main'`.
 - `cargo build --offline --bin cps_worker` → exit 0.
 
-**Limit, stated rather than implied:** the cases synthesize the rendered
-document; no real `.avm` cell is built and loaded here, and no `cap-std`
-capability handle crosses the boundary yet. That is the rest of U26 (the
-Cedar `Call:<symbol>` handoff and the host-handle side), not a claim this
-change makes. `AVM_CELL_BTI` is honoured, but a host that refuses `PROT_BTI`
-fails closed and is not exercised by these cases.
+**Limit, stated rather than implied:** the worker's own cases synthesize the
+rendered document, and no `cap-std` capability handle crosses the boundary
+yet. That is the rest of U26 (the Cedar `Call:<symbol>` handoff and the
+host-handle side), not a claim this change makes. `AVM_CELL_BTI` is honoured,
+but a host that refuses `PROT_BTI` fails closed and is not exercised by these
+cases.
+
+### U26 — a real cell, end to end (2026-12-08)
+
+[`examples/cps-worker-cell/run.sh`](../../examples/cps-worker-cell/run.sh)
+closes the synthesized-image gap with the production pipeline:
+
+```text
+Constant.aum → austral → cps2cell → avm-pkg build (verify, sign, store)
+             → avm-pkg load (Cedar Execute, link_cells, rendered image on a memfd)
+             → cps_worker --image (map at the loaded base, call main)
+```
+
+Measured on this host, exit 0: the cell is 7 487 B (1 function, 0 imports, 0
+relocations), `load` reports `"spawned":true,"exit":0` and
+`"stdout":"entry=main x0=42 f64_bits=0x000000000000002a bti=off\n"`, and the
+`deny.cedar` control is refused with `EPERM` before any executor exists. The
+module's `main` returns the constant 42 on purpose: the arithmetic primitives
+are host imports resolved to stub addresses, so this measures the cell path,
+not the helper ABI.
+
+Bringing the real path up found two defects, both fixed:
+
+- **The hermetic child `PATH` omitted the sbin entries.** The pivot probe
+  inherits the caller's `PATH` (which carries `/usr/sbin`), but
+  `run_with_env` set the child to `/usr/bin:/bin:/run/current-system/sw/bin`.
+  On a host whose `pivot_root` is `/usr/sbin/pivot_root`, the prelude probed
+  true and then died 127 before `exec`, for every executor, `/usr/bin/true`
+  included. `HERMETIC_PATH` now includes `/usr/sbin:/sbin`, and
+  `the_child_path_can_find_every_prelude_tool_the_host_has` pins that every
+  prelude tool the host has resolves there (1 passed).
+- **`avm-pkg load` discarded the executor's stderr.** A failed spawn printed
+  only `failed (exit status: 127)`, which is exactly the status that hid the
+  cause. The error now carries the child's stderr when it has any.
+
+**Host conditions observed while measuring, not code defects.** This host's
+`./austral` and the release `cps_worker` name a Nix store interpreter path
+that no longer exists, and its hermetic root carries only `/nix/store` (no
+FHS `/lib`). The measurement therefore passed two overrides the script
+supports: `AVM_AUSTRAL` (a wrapper naming an existing glibc loader) and
+`AVM_EXEC` (a store-resident wrapper around the worker). A host with a
+current front-end and a store-linked worker needs neither.
+
+**Still open:** a Rust+`cap-std` cell (this cell has no imports and no
+capability handle crossing the boundary), and `PROT_BTI` enforcement on a
+host that grants it.
 
 ### U27 — platform metadata validated per fact; two-host parity not measured (2026-12-06)
 

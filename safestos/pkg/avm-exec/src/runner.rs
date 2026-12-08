@@ -365,7 +365,7 @@ impl Runner {
         cmd.args(args);
         cmd.current_dir(cwd);
         cmd.env_clear();
-        cmd.env("PATH", "/usr/bin:/bin:/run/current-system/sw/bin");
+        cmd.env("PATH", HERMETIC_PATH);
         cmd.env("HOME", cwd);
         cmd.env("TMPDIR", cwd);
         for (k, v) in extra_env {
@@ -415,7 +415,7 @@ impl Runner {
         cmd.args(args);
         cmd.current_dir(cwd);
         cmd.env_clear();
-        cmd.env("PATH", "/usr/bin:/bin:/run/current-system/sw/bin");
+        cmd.env("PATH", HERMETIC_PATH);
         cmd.env("HOME", cwd);
         cmd.env("TMPDIR", cwd);
         cmd.env("AVM_HERMETIC_ROOT", root.path());
@@ -506,7 +506,7 @@ impl Runner {
         cmd.args(args);
         cmd.current_dir(stage.path());
         cmd.env_clear();
-        cmd.env("PATH", "/usr/bin:/bin:/run/current-system/sw/bin");
+        cmd.env("PATH", HERMETIC_PATH);
         cmd.env("HOME", stage.path());
         cmd.env("TMPDIR", stage.path());
         if let Some(root) = &root {
@@ -566,6 +566,13 @@ fn resolve_program(program: &OsStr) -> Result<PathBuf, RunnerError> {
 /// the staging directory. Everything else the host has — `/usr`, `/etc`,
 /// `/home`, `/tmp`, and all of `/bin` but the shell a `#!` line names — is
 /// simply not in the new root.
+/// The `PATH` every spawned child (hermetic or not) receives. It must cover
+/// every tool the hermetic prelude runs, `pivot_root` included: that one is
+/// `/usr/sbin` on the hosts this runs on, and the probe inherits the caller's
+/// `PATH`, so a prelude `PATH` without the sbin entries probed true and then
+/// died 127 in `run_with_env`.
+const HERMETIC_PATH: &str = "/usr/sbin:/sbin:/usr/bin:/bin:/run/current-system/sw/bin";
+
 const HERMETIC_PRELUDE: &str = r#"set -e
 root=$AVM_HERMETIC_ROOT
 stage=$AVM_HERMETIC_CWD
@@ -683,6 +690,36 @@ pub fn host_shell() -> Option<PathBuf> {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    fn find_on(path: &str, name: &str) -> Option<PathBuf> {
+        std::env::split_paths(OsStr::new(path))
+            .map(|dir| dir.join(name))
+            .find(|candidate| candidate.is_file())
+    }
+
+    /// The hermetic prelude is a shell script, and a tool it names but the
+    /// child `PATH` cannot find aborts the run with 127 — the status this
+    /// check was added for. Every tool the prelude invokes must resolve on
+    /// [`HERMETIC_PATH`] whenever the host itself has it.
+    #[test]
+    fn the_child_path_can_find_every_prelude_tool_the_host_has() {
+        let host = std::env::var("PATH").unwrap_or_default();
+        let mut checked = 0;
+        for tool in ["mount", "mkdir", "ls", "pivot_root", "umount"] {
+            if find_on(&host, tool).is_none() {
+                continue;
+            }
+            checked += 1;
+            assert!(
+                find_on(HERMETIC_PATH, tool).is_some(),
+                "the host has {tool} but HERMETIC_PATH ({HERMETIC_PATH}) cannot find it; \
+                 the hermetic prelude would abort with 127"
+            );
+        }
+        if checked == 0 {
+            eprintln!("SKIP (explained gap, not a pass): the host PATH holds none of the prelude tools");
+        }
+    }
 
     /// The `Connect` action from §5's capability row: with no permitting
     /// policy, a builder that *has* a NetworkCap entity still cannot act

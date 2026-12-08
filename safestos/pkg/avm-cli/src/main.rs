@@ -1659,7 +1659,15 @@ fn cmd_load(ctx: &Ctx, args: &[String]) -> Result<String, String> {
             serde_json::json!(String::from_utf8_lossy(&out.stderr)),
         );
         if !out.status.success() {
-            return Err(format!("executor `{prog}` failed ({})", out.status));
+            // The executor's own stderr is the only account of why a spawned
+            // run failed; dropping it leaves a bare status to diagnose.
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let stderr = stderr.trim();
+            return Err(if stderr.is_empty() {
+                format!("executor `{prog}` failed ({})", out.status)
+            } else {
+                format!("executor `{prog}` failed ({}): {stderr}", out.status)
+            });
         }
     }
 
