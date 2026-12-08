@@ -2362,9 +2362,13 @@ the build had configured out (`cannot find function
 the capstd-disabled stub build skips it. Measured: `cargo test --offline
 --no-default-features --features test-stubs --test capstd_tests` → 6 passed,
 including `capstd_stub_returns_error`, 0 failed (2026-12-08, aarch64). The
-capstd-*enabled* suite (`SUITE_CAPSTD`) still cannot run offline here (uncached
-`cap-primitives`), so the enabled half remains an explained gap. `FS07`'s
-removed/renamed-root cases remain.
+capstd-*enabled* suite (`SUITE_CAPSTD`) now runs offline too — the registry
+carries `cap-primitives`, which the dependency graph of `scripts/capstd-probe`
+pulled. Measured, both profiles: `cargo test --offline [--release]
+--no-default-features --features test-stubs,capstd --test capstd_tests` →
+**6 passed**, 0 failed, the count the harness pins, so the gap note is retired
+rather than carried. `FS07`'s removed/renamed-root cases landed in U19's plan
+entry (`18 passed`, 2026-12-08).
 
 ## U20 — bounded network capabilities (2026-11-26)
 
