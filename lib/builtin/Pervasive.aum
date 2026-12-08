@@ -4,6 +4,13 @@
 --
 -- SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 --
+--- The prelude is emitted with the compiler, not staged with the module being
+--- built, so it declares its own lane instead of inheriting `AUSTRAL_HW_LANE`.
+--- Without this, the first loop in the prelude (`printSpanElements`) would be
+--- seam-claimed under the caller's lane and refuse every PCNL build on a SKU
+--- that does not declare `npu_sram` — a property of the prelude's loop, not of
+--- the module the lane was declared for.
+pragma Liquid_Profile(Emit);
 module body Austral.Pervasive is
     generic [T: Type, R: Region]
     function spanLength(sp: Span[T, R]): Index is
