@@ -119,7 +119,12 @@ state P6 rather than inventing a bound.
   walk visited fewer subjects than the shape-only traversal found, and
   `scripts/refinement-ledger-rows` re-derives the arithmetic, so a build that
   emits fewer rows than it accounted for is refused rather than shipped as a
-  shorter claim. A non-empty row group with no `coverage` entry is refused.
+  shorter claim. A non-empty row group with no `coverage` entry is refused, and
+  so is a *reported* group the coverage leaves out — including one reported
+  empty: `"loops": []` with no loop denominator says nothing about what the
+  walk saw, so the script cannot tell "there were none" from "the walk never
+  ran". `spans`/`arena` carry no denominator (their length is the population),
+  which is why a plan-only document may still have an empty `coverage`.
 * `enclosures` — one row per `§6` range declaration the Liquid leg makes for a
   contracted function's machine-int operation. `lo`/`hi` are the result type's
   declared bounds, written as **decimal strings** because `Int64`'s lower bound
