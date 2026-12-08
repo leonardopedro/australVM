@@ -68,14 +68,15 @@ jobs:
         run: |
           nix develop -c bash -c 'export LD_LIBRARY_PATH=$PWD/safestos/cranelift/target/release; python3 concat_builtins.py && dune runtest'
       # UL5 (docs/UL5_REFINEMENT.md §8): a rows file is what the build walked, so
-      # the committed Erasure instance is re-derived here rather than trusted.
+      # the five committed instances (`Tiles`, `LoopRows`, `Release`, `Erasure`,
+      # `Enclosure`) are re-derived here rather than trusted.
       # The suite writes the rows it measured (`AUSTRAL_REFINEMENT_ROWS_DIR`),
       # `diff` catches a figure that moved, and `refinement-ledger-rows check`
       # re-states the MM0 instance from those same rows — so a re-pin that updated
       # only the JSON, or only the `.mm0`, fails here. `check` rather than
       # `verify`: the producer's own comparison needs no mm0 toolchain (the
       # root-of-trust half runs in phase-d).
-      - name: mm0 erasure rows are current (UL5)
+      - name: mm0 rows are current (UL5)
         run: |
           nix develop -c bash -c 'set -e; \
             export LD_LIBRARY_PATH=$PWD/safestos/cranelift/target/release; \
@@ -83,8 +84,10 @@ jobs:
             rows=$(mktemp -d); \
             AUSTRAL_REFINEMENT_ROWS_DIR=$rows AUSTRAL_COMPILER_ARENA=4096 \
               ./_build/default/test/CpsLoopLoweringTest.exe; \
-            diff -u mm0/rows/Erasure.json $rows/Erasure.json; \
-            python3 scripts/refinement-ledger-rows check --rows=$rows/Erasure.json'
+            for group in Tiles LoopRows Release Erasure Enclosure; do \
+              diff -u mm0/rows/$group.json $rows/$group.json; \
+              python3 scripts/refinement-ledger-rows check --rows=$rows/$group.json; \
+            done'
       # memsafe (docs/memsafe.md §6): the linearity ledger is the *compiler's*
       # output, so this job — the only one that builds austral.exe — is where
       # the pinned ledger can be re-derived and compared. `ledger2mm0 check`
