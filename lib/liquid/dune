@@ -31,4 +31,27 @@
  (flags :standard -w -39-50)
  (modules LiquidTypes LiquidParse LiquidConstraints LiquidInfer LiquidWhy3
           TotalityCheck LiquidIndexClosure LiquidIndex LiquidSplitPilot LiquidCheck
-          LiquidMeasure LiquidSubset LiquidDescent LiquidFamily))
+          LiquidMeasure LiquidSubset LiquidDescent LiquidFamily Tent2mGolden))
+
+; UL3: the Tent2M parity golden, generated rather than read.
+;
+; `Tent2mGolden` is produced by the rule below from golden/tent2m-goals.txt,
+; which holds the goal set `cargo run -p prob_kernel --example tent2m_goals`
+; prints. The test that compares it (`test/LiquidVCTest.ml`) links this library,
+; so the golden arrives as an ordinary compile dependency.
+;
+; It is deliberately not a file the test reads at run time: dune stages only
+; what a stanza declares, so on a clean `_build` a `../lib/liquid/golden/...`
+; read would report a missing golden instead of the figure drift the comparison
+; exists to see. Generating the module moves that failure to the goal set.
+(executable
+ (name gen_tent2m_golden)
+ (modules gen_tent2m_golden))
+
+(rule
+ (target Tent2mGolden.ml)
+ (deps golden/tent2m-goals.txt)
+ (action
+  (with-stdout-to
+   %{target}
+   (run ./gen_tent2m_golden.exe %{dep:golden/tent2m-goals.txt}))))

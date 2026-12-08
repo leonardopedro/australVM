@@ -1,0 +1,6 @@
+d0_tentcommmat_opbound_one_m_8_upper	1 * 1 <= 1 * 1 /\ 0 < 1 /\ 0 < 1
+d0_tentcommmat_opbound_one_m_8_lower	1 * 1 <= 1 * 1 /\ 0 < 1 /\ 0 < 1
+d1_tentshiftinvert_mirror_bound_m_8_gamma_1_2_upper	1733 * 289 <= 5 * 104329 /\ 0 < 104329 /\ 0 < 289
+d2_tent_usirk_order_mehler_feasible_m_8_upper	1 * 262144 <= 117649 * 4 /\ 0 < 4 /\ 0 < 262144
+d3_tent_usirk_u4_stopping_m_8_q_1_2_upper	1 * 10 < 1 * 16 /\ 0 < 16 /\ 0 < 10
+d4_tent_usirk_c6_bound_n_3_upper	3 * 6 <= 19 * 2 /\ 0 < 2 /\ 0 < 6
