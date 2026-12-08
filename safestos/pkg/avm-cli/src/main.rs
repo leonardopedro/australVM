@@ -63,7 +63,16 @@ COMMANDS (implemented over the real subsystems):
                                under share/avm/, and a record in
                                etc/avm/installed.toml. A payload that the
                                profile would not start is refused before
-                               anything is projected.
+                               anything is projected. A canonical package
+                               archive installs isolated instead: unpacked
+                               into <prefix>/s/<dir>/ (Android) or
+                               <prefix>/pkg/<dir>/, verified against its
+                               own .avm-pkg-meta.json inventory, with
+                               @STORE_ROOT@/@SELF@ expanded on the copy and
+                               profile/bin linked at it.
+  remove <name>                drop a package's slot, its profile/bin links
+                               and its record; the store root and every
+                               other package are untouched
   store-stats                  cold-store counters as JSON
   hot-stats                    hot-store budget, dir, and scratch usage
   hot-bench [<manifest-hex>] [--size SZ] [--acquire N] [--fault-ins R]
@@ -312,11 +321,12 @@ fn resolve_prefix(
     (PathBuf::from(profile.default_prefix()), "profile")
 }
 
-/// `--store`/`AVM_PKG_STORE` win; otherwise the store is the profile's
-/// directory under the prefix (`store` on a host, `s` on Android, §3.2), so no
-/// command's result depends on the shell's cwd.
-fn resolve_store(explicit: Option<PathBuf>, prefix: &Path, profile: Target) -> PathBuf {
-    explicit.unwrap_or_else(|| profile.store_root_for(prefix))
+/// `--store`/`AVM_PKG_STORE` win; otherwise the chunk store is
+/// `<prefix>/store` (§11.1), so no command's result depends on the shell's
+/// cwd. Package slots live beside it in the profile's own directory (§3.2),
+/// which is [`Target::store_root_for`] and deliberately not this path.
+fn resolve_store(explicit: Option<PathBuf>, prefix: &Path, _profile: Target) -> PathBuf {
+    explicit.unwrap_or_else(|| prefix.join("store"))
 }
 
 /// A `"prefix"` at the top of the plan a command was given. Only the commands
@@ -438,6 +448,7 @@ fn run(argv: &[String]) -> Result<Option<String>, i32> {
         "put" => cmd_put(&ctx, args),
         "stat" => cmd_stat(&ctx, args),
         "install" => cmd_install(&ctx, args),
+        "remove" => cmd_remove(&ctx, args),
         "store-stats" => cmd_store_stats(&ctx),
         "hot-stats" => cmd_hot_stats(&ctx, args),
         "hot-bench" => cmd_hot_bench(&ctx, args),
@@ -585,6 +596,13 @@ fn cmd_install(ctx: &Ctx, args: &[String]) -> Result<String, String> {
         .unwrap_or_else(|| manifest.name.clone());
     let payload = store.read_assembled(&manifest).map_err(|e| e.to_string())?;
 
+    // A canonical package archive installs into its own isolated slot under
+    // the store root (§3.2). A bare payload keeps the single-file projection
+    // below, so cells staged before the package format still install.
+    if let Ok(meta) = avm_exec::builder::read_package_meta(&payload) {
+        return install_package(&prefix, profile, &manifest, &name, &payload, &meta);
+    }
+
     // Audit before writing: a refused image must not leave a half-installed
     // package behind. The role comes from the image itself, so a package that
     // ships a `.so` is judged as a library rather than refused for having no
@@ -701,6 +719,374 @@ fn record_install(
     }
     kept.push_str(&format!("share = \"{}\"\n", share_rel.display()));
     std::fs::write(&path, kept).map_err(|e| format!("write {}: {e}", path.display()))
+}
+
+/// One path component, or a refusal: a `store_dirname` comes from a package's
+/// metadata, which is remote input, so it can never name a parent or a path.
+fn single_component(name: &str) -> Result<String, String> {
+    use std::path::Component;
+    let mut parts = Path::new(name).components();
+    match (parts.next(), parts.next()) {
+        (Some(Component::Normal(part)), None) => Ok(part.to_string_lossy().into_owned()),
+        _ => Err(format!(
+            "store directory `{name}` is not a single path component"
+        )),
+    }
+}
+
+/// `install` for a canonical package archive (§3.2): unpack into a staging
+/// slot beside its destination, verify the archive's own inventory, audit the
+/// ELF images for the profile, expand the placeholders on the projected copy,
+/// then swap the slot into place and point `profile/bin` at it.
+fn install_package(
+    prefix: &Path,
+    profile: Target,
+    manifest: &Manifest,
+    name: &str,
+    payload: &[u8],
+    meta: &avm_exec::builder::PkgMeta,
+) -> Result<String, String> {
+    use avm_exec::builder::{expand_placeholders, extract_canonical, PkgMeta};
+
+    let directory = single_component(&meta.store_dirname)?;
+    let store_root = profile.store_root_for(prefix);
+    let slot = store_root.join(&directory);
+    let staging = store_root.join(format!(".{directory}.staging"));
+    if staging.exists() {
+        std::fs::remove_dir_all(&staging)
+            .map_err(|e| format!("clear {}: {e}", staging.display()))?;
+    }
+    std::fs::create_dir_all(&staging).map_err(|e| format!("create {}: {e}", staging.display()))?;
+
+    let extracted = extract_canonical(&mut &payload[..], &staging)
+        .map_err(|e| format!("{name}: cannot unpack the package: {e}"))?;
+    let stored: &PkgMeta = extracted.meta.as_ref().unwrap_or(meta);
+    if stored.store_dirname != meta.store_dirname {
+        return Err(format!(
+            "{name}: the archive's own metadata names `{}`, the manifest's names `{}`",
+            stored.store_dirname, meta.store_dirname
+        ));
+    }
+
+    // The archive's inventory is the authority: a file that does not match
+    // its recorded digest is a corrupt or substituted package, and the
+    // staging directory is discarded rather than projected.
+    for file in &stored.files {
+        let path = staging.join(&file.path);
+        let bytes = std::fs::read(&path).map_err(|e| {
+            format!(
+                "{name}: {} is in the inventory but not the archive: {e}",
+                file.path
+            )
+        })?;
+        if bytes.len() as u64 != file.size {
+            return Err(format!(
+                "{name}: {} is {} bytes, the inventory records {}",
+                file.path,
+                bytes.len(),
+                file.size
+            ));
+        }
+        let digest = blake3::hash(&bytes).to_hex().to_string();
+        if digest != file.blake3 {
+            return Err(format!(
+                "{name}: {} does not hash to the inventory's digest",
+                file.path
+            ));
+        }
+    }
+
+    // Every image must satisfy the profile for the role it actually has, so
+    // a package shipping a 4 KiB-aligned arm64 binary is refused here rather
+    // than by the device's loader.
+    let mut audited = 0usize;
+    for file in &stored.files {
+        let path = staging.join(&file.path);
+        let mut magic = [0u8; 4];
+        let Ok(mut handle) = std::fs::File::open(&path) else {
+            continue;
+        };
+        if std::io::Read::read_exact(&mut handle, &mut magic).is_err() || magic != *b"\x7fELF" {
+            continue;
+        }
+        let bytes = std::fs::read(&path).map_err(|e| format!("{name}: {}: {e}", file.path))?;
+        elf_audit::check_auto(&bytes, profile)
+            .map_err(|e| format!("{name}: {}: {e}", file.path))?;
+        audited += 1;
+    }
+
+    // The stored bytes keep `@STORE_ROOT@`/`@SELF@`; the projected copy names
+    // the resolved root, which is what lets one artifact serve two prefixes.
+    let expanded = expand_placeholders(&staging, &store_root, &slot)
+        .map_err(|e| format!("{name}: cannot expand placeholders: {e}"))?;
+
+    if slot.exists() {
+        std::fs::remove_dir_all(&slot).map_err(|e| format!("replace {}: {e}", slot.display()))?;
+    }
+    if let Some(parent) = slot.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
+    }
+    std::fs::rename(&staging, &slot)
+        .map_err(|e| format!("move {} into place: {e}", staging.display()))?;
+
+    // `profile/bin` is the one flat directory a user (and a `#!` line) sees;
+    // every entry is a relative symlink into the package's own slot.
+    let profile_bin = prefix.join("profile").join("bin");
+    std::fs::create_dir_all(&profile_bin)
+        .map_err(|e| format!("create {}: {e}", profile_bin.display()))?;
+    let mut linked = Vec::new();
+    for file in &stored.files {
+        if !file.path.starts_with("bin/") || file.mode & 0o111 == 0 {
+            continue;
+        }
+        let leaf = file.path.trim_start_matches("bin/");
+        if leaf.is_empty() || leaf.contains('/') {
+            continue;
+        }
+        let link = profile_bin.join(leaf);
+        let target = Path::new("..")
+            .join("..")
+            .join(profile.store_dirname())
+            .join(&directory)
+            .join(&file.path);
+        if link.symlink_metadata().is_ok() {
+            std::fs::remove_file(&link).map_err(|e| format!("replace {}: {e}", link.display()))?;
+        }
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&target, &link)
+            .map_err(|e| format!("link {}: {e}", link.display()))?;
+        linked.push(leaf.to_string());
+    }
+
+    record_package_install(
+        prefix,
+        name,
+        manifest,
+        stored,
+        &directory,
+        &store_root,
+        &expanded,
+    )?;
+
+    Ok(serde_json::json!({
+        "prefix": prefix.display().to_string(),
+        "profile": profile.name(),
+        "name": name,
+        "version": manifest.version,
+        "identity": hex(&manifest.identity_digest()),
+        "layout": "isolated",
+        "store_dir": slot.display().to_string(),
+        "prefix_mode": stored.prefix_mode,
+        "files": stored.files.len(),
+        "expanded": expanded,
+        "audited": audited,
+        "bin": linked,
+    })
+    .to_string())
+}
+
+/// `etc/avm/installed.toml` beside the packages it records.
+fn records_path(prefix: &Path) -> PathBuf {
+    prefix.join("etc").join("avm").join("installed.toml")
+}
+
+/// Reads and rewrites the record file while holding `flock` on it, then
+/// replaces it atomically: two installs racing in one prefix must not lose
+/// each other's record, and a crash must not leave half a file.
+fn rewrite_records<T>(
+    prefix: &Path,
+    edit: impl FnOnce(&str) -> Result<(String, T), String>,
+) -> Result<T, String> {
+    use std::io::{Read as _, Seek, SeekFrom, Write as _};
+
+    let path = records_path(prefix);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
+    }
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path)
+        .map_err(|e| format!("open {}: {e}", path.display()))?;
+    file.lock()
+        .map_err(|e| format!("lock {}: {e}", path.display()))?;
+    let mut current = String::new();
+    file.read_to_string(&mut current)
+        .map_err(|e| format!("read {}: {e}", path.display()))?;
+    let (updated, value) = edit(&current)?;
+    if updated != current {
+        let tmp = path.with_extension("toml.tmp");
+        std::fs::write(&tmp, updated.as_bytes())
+            .map_err(|e| format!("write {}: {e}", tmp.display()))?;
+        std::fs::rename(&tmp, &path).map_err(|e| format!("replace {}: {e}", path.display()))?;
+        file.seek(SeekFrom::Start(0)).ok();
+        let _ = file.flush();
+    }
+    let _ = file.unlock();
+    Ok(value)
+}
+
+/// Adds (or replaces) one `[[package]]` record: the slot it owns, the root it
+/// was projected under, and the files whose placeholders were expanded.
+fn record_package_install(
+    prefix: &Path,
+    name: &str,
+    manifest: &Manifest,
+    meta: &avm_exec::builder::PkgMeta,
+    directory: &str,
+    store_root: &Path,
+    expanded: &[String],
+) -> Result<(), String> {
+    let identity = hex(&manifest.identity_digest());
+    let block = format!(
+        "[[package]]\nname = \"{name}\"\nversion = \"{}\"\nidentity = \"{identity}\"\n\
+         store_dir = \"{directory}\"\nstore_root = \"{}\"\nprefix_mode = \"{}\"\n\
+         files = {}\nexpanded = {}\n",
+        manifest.version,
+        store_root.display(),
+        meta.prefix_mode,
+        meta.files.len(),
+        expanded.len()
+    );
+    rewrite_records(prefix, |current| {
+        let mut kept = String::from(HEADER);
+        for block in current.split("[[package]]").skip(1) {
+            let body = block.trim_end_matches('\n');
+            if !body.contains(&format!("name = \"{name}\"")) {
+                kept.push_str("[[package]]");
+                kept.push('\n');
+                kept.push_str(body);
+                kept.push('\n');
+            }
+        }
+        kept.push_str(&block);
+        Ok((kept, ()))
+    })
+}
+
+const HEADER: &str = "# written by `avm-pkg install` (PLAN_avm_pkg.md §11.2)\n";
+
+/// `remove <name>`: drops the package's slot and its `profile/bin` links, and
+/// forgets its record. The store root and any other package are untouched.
+fn cmd_remove(ctx: &Ctx, args: &[String]) -> Result<String, String> {
+    let name = *positionals(args)
+        .first()
+        .ok_or_else(|| "remove needs a package name".to_string())?;
+    let prefix = flag(args, "--prefix")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| ctx.prefix.clone());
+    let profile = match flag(args, "--profile") {
+        Some(name) => Target::parse(name).ok_or_else(|| format!("unknown --profile `{name}`"))?,
+        None => ctx.profile,
+    };
+
+    // The record is read under the lock and only removed after the slot is
+    // gone, so a failed removal leaves the prefix describing what it has.
+    let (directory, store_root) = rewrite_records(&prefix, |current| {
+        let mut found = None;
+        for block in current.split("[[package]]").skip(1) {
+            let fields = record_fields(block);
+            if fields.get("name").map(String::as_str) != Some(name) {
+                continue;
+            }
+            let dir = fields
+                .get("store_dir")
+                .cloned()
+                .ok_or_else(|| format!("{name}: record names no store directory"))?;
+            let root = fields
+                .get("store_root")
+                .cloned()
+                .ok_or_else(|| format!("{name}: record names no store root"))?;
+            found = Some((dir, root));
+        }
+        let Some((dir, root)) = found else {
+            let installed: Vec<String> = current
+                .split("[[package]]")
+                .skip(1)
+                .filter_map(|block| record_fields(block).get("name").cloned())
+                .collect();
+            return Err(format!(
+                "{name} is not installed here (installed: {})",
+                if installed.is_empty() {
+                    "none".to_string()
+                } else {
+                    installed.join(", ")
+                }
+            ));
+        };
+        // Nothing is rewritten on this pass: the record is dropped only
+        // after the slot is gone.
+        Ok((current.to_string(), (dir, root)))
+    })?;
+
+    let slot = Path::new(&store_root).join(single_component(&directory)?);
+    if slot.exists() {
+        std::fs::remove_dir_all(&slot).map_err(|e| format!("remove {}: {e}", slot.display()))?;
+    }
+    // A `profile/bin` entry is ours to drop when its (relative) target names
+    // this slot; anything else belongs to another package or the user.
+    let profile_bin = prefix.join("profile").join("bin");
+    let mut unlinked = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(&profile_bin) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(target) = std::fs::read_link(&path) else {
+                continue;
+            };
+            let target_text = target.to_string_lossy();
+            // The link names `<dir>/<slot>/<path>`; matching both components
+            // keeps a same-named binary in another slot out of this removal.
+            if !target_text.contains(&format!("{}/{directory}/", profile.store_dirname())) {
+                continue;
+            }
+            std::fs::remove_file(&path).map_err(|e| format!("unlink {}: {e}", path.display()))?;
+            unlinked.push(entry.file_name().to_string_lossy().into_owned());
+        }
+    }
+
+    // Only now is the record dropped: the prefix never claims a package whose
+    // files are still there.
+    rewrite_records(&prefix, |current| {
+        let mut kept = String::from(HEADER);
+        for block in current.split("[[package]]").skip(1) {
+            let body = block.trim_end_matches('\n');
+            if record_fields(body).get("name").map(String::as_str) != Some(name) {
+                kept.push_str("[[package]]");
+                kept.push('\n');
+                kept.push_str(body);
+                kept.push('\n');
+            }
+        }
+        Ok((kept, ()))
+    })?;
+
+    Ok(serde_json::json!({
+        "prefix": prefix.display().to_string(),
+        "name": name,
+        "removed": slot.display().to_string(),
+        "bin": unlinked,
+    })
+    .to_string())
+}
+
+/// The `key = "value"` pairs of one record block, without a TOML dependency
+/// (every value this file writes is a plain string or an integer).
+fn record_fields(block: &str) -> std::collections::HashMap<String, String> {
+    let mut out = std::collections::HashMap::new();
+    for line in block.lines() {
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let value = value.trim();
+        let value = match value.strip_prefix('"') {
+            Some(rest) => rest.split('"').next().unwrap_or("").to_string(),
+            None => value.to_string(),
+        };
+        out.insert(key.trim().to_string(), value);
+    }
+    out
 }
 
 fn flag<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
@@ -6669,12 +7055,19 @@ cp '{plan}' "$PLAN"
             resolve_store(None, Path::new("/pre"), Target::PosixGeneric),
             PathBuf::from("/pre/store")
         );
+        // §11.1's chunk store is `<prefix>/store` on every profile; the
+        // package slots are the profile's own directory (`s` on Android,
+        // `pkg` elsewhere) and are not this path.
         assert_eq!(
             resolve_store(
                 None,
                 Path::new("/data/data/app.suzuri/files"),
                 Target::AndroidAarch64
             ),
+            PathBuf::from("/data/data/app.suzuri/files/store")
+        );
+        assert_eq!(
+            Target::AndroidAarch64.store_root_for(Path::new("/data/data/app.suzuri/files")),
             PathBuf::from("/data/data/app.suzuri/files/s")
         );
         assert_eq!(
@@ -6790,5 +7183,130 @@ cp '{plan}' "$PLAN"
         cmd_install(&ts.ctx, std::slice::from_ref(&id)).unwrap();
         let record = std::fs::read_to_string(ts.ctx.prefix.join("etc/avm/installed.toml")).unwrap();
         assert_eq!(record.matches("[[installed]]").count(), 1, "{record}");
+    }
+
+    /// A canonical package archive installs into its own slot (not the old
+    /// single-file projection), with the placeholders expanded on the
+    /// projected copy and `profile/bin` pointing at it; `remove` takes all of
+    /// it back out. §3.2 / Sprint 1 Task 1.4.
+    #[test]
+    #[cfg(unix)]
+    fn a_package_archive_installs_into_an_isolated_slot_and_removes() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let ts = TempStore::new();
+        let tree = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tree.path().join("bin")).unwrap();
+        std::fs::create_dir_all(tree.path().join("share/doc")).unwrap();
+        std::fs::write(
+            tree.path().join("bin/hello"),
+            b"#!/bin/sh\nexec @SELF@/bin/hello.real \"$@\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(
+            tree.path().join("bin/hello"),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        std::fs::write(
+            tree.path().join("share/doc/notes"),
+            b"rendered from @STORE_ROOT@\n",
+        )
+        .unwrap();
+        let meta = avm_exec::builder::PkgMeta::measure(
+            tree.path(),
+            avm_exec::builder::PkgMeta {
+                schema: 1,
+                upstream_pkg: "hello".into(),
+                upstream_ver: "2.12".into(),
+                prefix_mode: String::new(),
+                store_dirname: "dir-hello".into(),
+                dep_dirs: vec![],
+                hooks: vec![],
+                copyright_relpath: Some("share/doc/notes".into()),
+                files: vec![],
+            },
+        )
+        .unwrap();
+        let (archive, _, _) = avm_exec::builder::canonical_package(tree.path(), &meta).unwrap();
+        let id = store_file(&ts.ctx, &archive, "hello", "2.12");
+
+        let report: serde_json::Value =
+            serde_json::from_str(&cmd_install(&ts.ctx, std::slice::from_ref(&id)).unwrap())
+                .unwrap();
+        assert_eq!(report["layout"], "isolated", "{report}");
+        assert_eq!(report["files"], 2);
+        let slot = ts.ctx.prefix.join("pkg/dir-hello");
+        assert_eq!(report["store_dir"], slot.display().to_string());
+        // Expanded on the projected copy...
+        assert_eq!(
+            std::fs::read_to_string(slot.join("bin/hello")).unwrap(),
+            format!("#!/bin/sh\nexec {}/bin/hello.real \"$@\"\n", slot.display())
+        );
+        assert_eq!(
+            std::fs::read_to_string(slot.join("share/doc/notes")).unwrap(),
+            format!("rendered from {}\n", ts.ctx.prefix.join("pkg").display())
+        );
+        // ...while the archive it came from still names the placeholders, so
+        // the same cell installs at another prefix unchanged.
+        assert!(String::from_utf8_lossy(&archive).contains("@SELF@"));
+
+        let link = ts.ctx.prefix.join("profile/bin/hello");
+        assert_eq!(
+            std::fs::read_link(&link).unwrap(),
+            PathBuf::from("../../pkg/dir-hello/bin/hello")
+        );
+        let record = std::fs::read_to_string(ts.ctx.prefix.join("etc/avm/installed.toml")).unwrap();
+        assert!(record.contains("[[package]]"), "{record}");
+        assert!(record.contains("store_dir = \"dir-hello\""), "{record}");
+
+        let removed: serde_json::Value =
+            serde_json::from_str(&cmd_remove(&ts.ctx, &["hello".to_string()]).unwrap()).unwrap();
+        assert_eq!(removed["name"], "hello");
+        assert_eq!(removed["bin"], serde_json::json!(["hello"]));
+        assert!(!slot.exists());
+        assert!(link.symlink_metadata().is_err());
+        let record = std::fs::read_to_string(ts.ctx.prefix.join("etc/avm/installed.toml")).unwrap();
+        assert!(!record.contains("dir-hello"), "{record}");
+
+        // A second removal has nothing to remove, and says which names exist.
+        let error = cmd_remove(&ts.ctx, &["hello".to_string()]).unwrap_err();
+        assert!(error.contains("not installed"), "{error}");
+    }
+
+    /// A package whose inventory does not match its bytes is refused before
+    /// anything is projected into the prefix.
+    #[test]
+    #[cfg(unix)]
+    fn a_package_that_does_not_match_its_inventory_is_refused() {
+        let ts = TempStore::new();
+        let tree = tempfile::tempdir().unwrap();
+        std::fs::write(tree.path().join("file"), b"original").unwrap();
+        let mut meta = avm_exec::builder::PkgMeta::measure(
+            tree.path(),
+            avm_exec::builder::PkgMeta {
+                schema: 1,
+                upstream_pkg: "odd".into(),
+                upstream_ver: "1".into(),
+                prefix_mode: String::new(),
+                store_dirname: "dir-odd".into(),
+                dep_dirs: vec![],
+                hooks: vec![],
+                copyright_relpath: None,
+                files: vec![],
+            },
+        )
+        .unwrap();
+        meta.files[0].blake3 = "00".repeat(32);
+        let (archive, _, _) = avm_exec::builder::canonical_package(tree.path(), &meta).unwrap();
+        let id = store_file(&ts.ctx, &archive, "odd", "1");
+        let error = cmd_install(&ts.ctx, std::slice::from_ref(&id)).unwrap_err();
+        assert!(error.contains("does not hash"), "{error}");
+        assert!(!ts.ctx.prefix.join("pkg/dir-odd").exists());
+        let record = std::fs::read_to_string(ts.ctx.prefix.join("etc/avm/installed.toml"));
+        assert!(
+            record.map(|r| !r.contains("dir-odd")).unwrap_or(true),
+            "a refused install must not be recorded"
+        );
     }
 }

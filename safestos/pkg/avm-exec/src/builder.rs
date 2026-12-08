@@ -40,7 +40,7 @@
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::fmt;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use crate::runner::{Runner, RunnerError};
@@ -1171,6 +1171,307 @@ fn copy_padded<W: Write>(out: &mut W, path: &Path, len: u64) -> Result<u64, Buil
     Ok(copied)
 }
 
+/// What an extraction found: the package metadata when the archive carried
+/// it, plus how much was written.
+#[derive(Debug)]
+pub struct Extracted {
+    pub meta: Option<PkgMeta>,
+    pub files: usize,
+    pub bytes: u64,
+}
+
+/// Unpacks a canonical archive into `dest` as a stream, with no `tar` child
+/// process: the whole point is a phone, where `tar` is another package that
+/// has to be installed first. Entries are read one header at a time and file
+/// bodies are copied through a fixed buffer, so the archive never has to fit
+/// in memory. PAX headers are honoured (that is how an isolated store's long
+/// paths arrive), the reserved [`PKG_META_ENTRY`] is returned instead of
+/// written, and anything that would leave `dest` is refused.
+///
+/// Modes are tightened to the isolated store's own rule (§3.2): `0700` for
+/// anything executable, `0600` otherwise, directories `0700`.
+pub fn extract_canonical<R: Read>(archive: &mut R, dest: &Path) -> Result<Extracted, BuildError> {
+    let mut out = Extracted {
+        meta: None,
+        files: 0,
+        bytes: 0,
+    };
+    let mut pending: BTreeMap<String, String> = BTreeMap::new();
+    loop {
+        let mut header = [0u8; 512];
+        match read_full(archive, &mut header)? {
+            0 => break,
+            512 => {}
+            n => {
+                return Err(BuildError::Spec(format!(
+                    "archive ends {n} bytes into a header"
+                )))
+            }
+        }
+        if header.iter().all(|b| *b == 0) {
+            break;
+        }
+        let raw_name = header_name(&header);
+        let size = header_size(&header).ok_or_else(|| {
+            BuildError::Spec(format!("archive entry `{raw_name}` has no size field"))
+        })?;
+        let typeflag = header[156];
+        let mode = header_mode(&header);
+
+        // A PAX header describes the entry that follows it; the entry itself
+        // then carries a short placeholder name.
+        if typeflag == b'x' {
+            let mut body = vec![0u8; size as usize];
+            read_exact_or(archive, &mut body, "a PAX header")?;
+            skip_padding(archive, size)?;
+            for (key, value) in pax_entries(&body) {
+                pending.insert(key, value);
+            }
+            continue;
+        }
+
+        let name = pending.remove("path").unwrap_or(raw_name);
+        let link = pending
+            .remove("linkpath")
+            .unwrap_or_else(|| header_link(&header));
+        pending.clear();
+        let relative = safe_relative(&name)?;
+
+        match typeflag {
+            b'5' => {
+                let dir = dest.join(&relative);
+                std::fs::create_dir_all(&dir)?;
+                set_mode(&dir, 0o700)?;
+                skip_padding(archive, size)?;
+            }
+            b'2' => {
+                let path = dest.join(&relative);
+                if let Some(parent) = path.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                let _ = std::fs::remove_file(&path);
+                #[cfg(unix)]
+                std::os::unix::fs::symlink(&link, &path)?;
+                #[cfg(not(unix))]
+                return Err(BuildError::Spec(
+                    "a symlink entry needs a unix host to extract".into(),
+                ));
+                skip_padding(archive, size)?;
+            }
+            b'0' | 0 | b'7' => {
+                let path = dest.join(&relative);
+                if let Some(parent) = path.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                let mut body = Vec::new();
+                if relative == Path::new(PKG_META_ENTRY) {
+                    body.resize(size as usize, 0);
+                    read_exact_or(archive, &mut body, PKG_META_ENTRY)?;
+                    out.meta = Some(
+                        serde_json::from_slice(&body)
+                            .map_err(|e| BuildError::Spec(format!("{PKG_META_ENTRY}: {e}")))?,
+                    );
+                } else {
+                    let mut file = std::fs::File::create(&path)?;
+                    let copied = std::io::copy(&mut archive.take(size), &mut file)?;
+                    if copied != size {
+                        return Err(BuildError::Spec(format!(
+                            "archive entry `{name}` ends {} bytes early",
+                            size - copied
+                        )));
+                    }
+                    set_mode(&path, if mode & 0o111 != 0 { 0o700 } else { 0o600 })?;
+                    out.files += 1;
+                    out.bytes += copied;
+                }
+                skip_padding(archive, size)?;
+            }
+            other => {
+                return Err(BuildError::Spec(format!(
+                    "archive entry `{name}` has typeflag `{}`, which a package cannot contain",
+                    other as char
+                )))
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn read_full<R: Read>(reader: &mut R, buf: &mut [u8]) -> Result<usize, BuildError> {
+    let mut filled = 0;
+    while filled < buf.len() {
+        let n = reader.read(&mut buf[filled..])?;
+        if n == 0 {
+            break;
+        }
+        filled += n;
+    }
+    Ok(filled)
+}
+
+fn read_exact_or<R: Read>(reader: &mut R, buf: &mut [u8], what: &str) -> Result<(), BuildError> {
+    if read_full(reader, buf)? != buf.len() {
+        return Err(BuildError::Spec(format!(
+            "{what} ends before it is complete"
+        )));
+    }
+    Ok(())
+}
+
+/// Consumes a body's zero padding so the next header starts on a block.
+fn skip_padding<R: Read>(reader: &mut R, size: u64) -> Result<(), BuildError> {
+    let pad = (512 - size % 512) % 512;
+    if pad > 0 {
+        let mut sink = vec![0u8; pad as usize];
+        read_exact_or(reader, &mut sink, "padding")?;
+    }
+    Ok(())
+}
+
+fn set_mode(path: &Path, mode: u32) -> Result<(), BuildError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))?;
+    }
+    #[cfg(not(unix))]
+    let _ = (path, mode);
+    Ok(())
+}
+
+/// A name that stays inside the destination. An archive is remote input, so `..`
+/// or an absolute path is a refusal, not something to normalise.
+fn safe_relative(name: &str) -> Result<PathBuf, BuildError> {
+    use std::path::Component;
+    let path = Path::new(name.trim_end_matches('/'));
+    if path.as_os_str().is_empty() {
+        return Err(BuildError::Spec("archive entry has an empty name".into()));
+    }
+    if path
+        .components()
+        .any(|part| !matches!(part, Component::Normal(_)))
+    {
+        return Err(BuildError::Spec(format!(
+            "archive entry `{name}` is not a relative path"
+        )));
+    }
+    Ok(path.to_path_buf())
+}
+
+fn header_mode(header: &[u8]) -> u32 {
+    let raw = &header[100..108];
+    let end = raw.iter().position(|b| *b == 0).unwrap_or(raw.len());
+    std::str::from_utf8(&raw[..end])
+        .ok()
+        .and_then(|text| u32::from_str_radix(text.trim(), 8).ok())
+        .unwrap_or(0o644)
+}
+
+fn header_link(header: &[u8]) -> String {
+    let raw = &header[157..257];
+    let end = raw.iter().position(|b| *b == 0).unwrap_or(raw.len());
+    String::from_utf8_lossy(&raw[..end]).into_owned()
+}
+
+/// `key=value` pairs from a PAX body, whose records are `<len> <key>=<value>\n`.
+fn pax_entries(body: &[u8]) -> Vec<(String, String)> {
+    let text = String::from_utf8_lossy(body);
+    let mut out = Vec::new();
+    let mut rest = text.as_ref();
+    while let Some((record, tail)) = split_pax_record(rest) {
+        rest = tail;
+        if let Some((key, value)) = record.split_once('=') {
+            out.push((key.to_string(), value.to_string()));
+        }
+    }
+    out
+}
+
+/// Splits one record off a PAX body: the leading decimal length counts the
+/// whole record, terminator included.
+fn split_pax_record(text: &str) -> Option<(&str, &str)> {
+    let space = text.find(' ')?;
+    let len: usize = text[..space].parse().ok()?;
+    if len > text.len() || len <= space + 1 {
+        return None;
+    }
+    let record = &text[space + 1..len];
+    Some((record.trim_end_matches('\n'), &text[len..]))
+}
+
+/// Rewrites `@STORE_ROOT@` and `@SELF@` in every extracted file that names
+/// them (§3.2 rule 2). The stored bytes keep the placeholders — that is what
+/// makes one artifact installable at two roots — so expansion happens here,
+/// on the projected copy, and the file's recorded digest still describes what
+/// was stored. Returns the paths that changed.
+pub fn expand_placeholders(
+    dest: &Path,
+    store_root: &Path,
+    self_dir: &Path,
+) -> Result<Vec<String>, BuildError> {
+    const STORE_ROOT: &[u8] = b"@STORE_ROOT@";
+    const SELF: &[u8] = b"@SELF@";
+    let root = store_root.to_string_lossy().into_owned();
+    let self_text = self_dir.to_string_lossy().into_owned();
+    let mut changed = Vec::new();
+    let mut stack = vec![dest.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            if !kind.is_file() {
+                continue;
+            }
+            let Ok(bytes) = std::fs::read(&path) else {
+                continue;
+            };
+            if !bytes.windows(SELF.len()).any(|w| w == SELF)
+                && !bytes.windows(STORE_ROOT.len()).any(|w| w == STORE_ROOT)
+            {
+                continue;
+            }
+            let expanded = replace_bytes(
+                &replace_bytes(&bytes, STORE_ROOT, root.as_bytes()),
+                SELF,
+                self_text.as_bytes(),
+            );
+            std::fs::write(&path, &expanded)?;
+            changed.push(
+                path.strip_prefix(dest)
+                    .unwrap_or(&path)
+                    .display()
+                    .to_string(),
+            );
+        }
+    }
+    changed.sort();
+    Ok(changed)
+}
+
+fn replace_bytes(haystack: &[u8], needle: &[u8], replacement: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(haystack.len());
+    let mut at = 0;
+    while at < haystack.len() {
+        if haystack[at..].starts_with(needle) {
+            out.extend_from_slice(replacement);
+            at += needle.len();
+        } else {
+            out.push(haystack[at]);
+            at += 1;
+        }
+    }
+    out
+}
+
 enum Entry {
     Dir,
     Symlink(PathBuf),
@@ -1839,10 +2140,7 @@ mod tests {
         assert_eq!(meta.files[0].size, 16);
         // The walk reduces a set execute bit to 0755 and everything else to
         // 0644, so the mode is a function of the tree rather than of umask.
-        assert_eq!(
-            meta.files[1].mode,
-            if cfg!(unix) { 0o755 } else { 0o644 }
-        );
+        assert_eq!(meta.files[1].mode, if cfg!(unix) { 0o755 } else { 0o644 });
         assert_eq!(
             meta.files[0].blake3,
             blake3::hash(b"relocatable text").to_hex().to_string()
@@ -1875,6 +2173,121 @@ mod tests {
         std::fs::write(straddling.path().join("big"), bytes).unwrap();
         let meta = PkgMeta::measure(straddling.path(), blank_meta()).unwrap();
         assert_eq!(meta.prefix_mode, "pinned");
+    }
+
+    #[test]
+    fn a_package_extracts_without_tar_and_hides_its_inventory() {
+        let src = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(src.path().join("bin")).unwrap();
+        std::fs::write(src.path().join("bin/tool"), b"#!/bin/sh\necho @SELF@/lib\n").unwrap();
+        std::fs::write(src.path().join("config"), b"root=@STORE_ROOT@\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(
+                src.path().join("bin/tool"),
+                std::fs::Permissions::from_mode(0o755),
+            )
+            .unwrap();
+        }
+        let meta = PkgMeta::measure(src.path(), blank_meta()).unwrap();
+        let (archive, _, _) = canonical_package(src.path(), &meta).unwrap();
+
+        let dest = tempfile::tempdir().unwrap();
+        let extracted = extract_canonical(&mut &archive[..], dest.path()).unwrap();
+        assert_eq!(extracted.meta.as_ref(), Some(&meta));
+        assert_eq!(extracted.files, 2);
+        // The metadata entry describes the tree, so it is not part of it.
+        assert!(!dest.path().join(PKG_META_ENTRY).exists());
+        // The stored bytes still say `@SELF@`; expansion is the caller's.
+        assert_eq!(
+            std::fs::read_to_string(dest.path().join("bin/tool")).unwrap(),
+            "#!/bin/sh\necho @SELF@/lib\n"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = |p: &str| {
+                std::fs::metadata(dest.path().join(p))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777
+            };
+            // The isolated store's own rule, not the archive's 0755/0644.
+            assert_eq!(mode("bin/tool"), 0o700);
+            assert_eq!(mode("config"), 0o600);
+        }
+    }
+
+    #[test]
+    fn a_pax_path_extracts_to_its_real_name() {
+        let src = tempfile::tempdir().unwrap();
+        let deep = "d".repeat(90);
+        let relative = format!("{deep}/{deep}/{deep}/libssl.so.3");
+        let path = src.path().join(&relative);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"library").unwrap();
+        let meta = PkgMeta::measure(src.path(), blank_meta()).unwrap();
+        let (archive, _, _) = canonical_package(src.path(), &meta).unwrap();
+
+        let dest = tempfile::tempdir().unwrap();
+        extract_canonical(&mut &archive[..], dest.path()).unwrap();
+        assert_eq!(
+            std::fs::read(dest.path().join(&relative)).unwrap(),
+            b"library"
+        );
+    }
+
+    #[test]
+    fn extraction_refuses_an_entry_that_leaves_the_destination() {
+        // A header the archive format could carry and the extractor must not
+        // honour: an archive is remote input.
+        let mut archive = Vec::new();
+        push_entry(&mut archive, "../escape", 0o644, 1, b'0', "").unwrap();
+        archive.extend_from_slice(b"x");
+        archive.extend(std::iter::repeat_n(0u8, 511));
+        archive.extend(std::iter::repeat_n(0u8, 1024));
+        let dest = tempfile::tempdir().unwrap();
+        let error = extract_canonical(&mut &archive[..], dest.path()).unwrap_err();
+        assert!(
+            format!("{error}").contains("not a relative path"),
+            "{error}"
+        );
+        assert!(!dest.path().parent().unwrap().join("escape").exists());
+        assert!(safe_relative("/etc/passwd").is_err());
+    }
+
+    #[test]
+    fn placeholders_expand_on_the_projected_copy_only() {
+        let src = tempfile::tempdir().unwrap();
+        std::fs::write(src.path().join("run"), b"#!/bin/sh\nexec @SELF@/bin/app\n").unwrap();
+        std::fs::write(src.path().join("conf"), b"lib=@STORE_ROOT@/x/lib\n").unwrap();
+        std::fs::write(src.path().join("plain"), b"nothing to expand\n").unwrap();
+        let meta = PkgMeta::measure(src.path(), blank_meta()).unwrap();
+        let (archive, _, _) = canonical_package(src.path(), &meta).unwrap();
+
+        let dest = tempfile::tempdir().unwrap();
+        extract_canonical(&mut &archive[..], dest.path()).unwrap();
+        let root = Path::new("/data/data/app.suzuri/files/s");
+        let self_dir = root.join("9m1x-git");
+        let changed = expand_placeholders(dest.path(), root, &self_dir).unwrap();
+        assert_eq!(changed, vec!["conf".to_string(), "run".to_string()]);
+        assert_eq!(
+            std::fs::read_to_string(dest.path().join("run")).unwrap(),
+            "#!/bin/sh\nexec /data/data/app.suzuri/files/s/9m1x-git/bin/app\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dest.path().join("conf")).unwrap(),
+            "lib=/data/data/app.suzuri/files/s/x/lib\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dest.path().join("plain")).unwrap(),
+            "nothing to expand\n"
+        );
+        // The archive's own bytes are untouched: expansion is a projection.
+        let (again, _, _) = canonical_package(src.path(), &meta).unwrap();
+        assert_eq!(again, archive);
     }
 
     fn blank_meta() -> PkgMeta {

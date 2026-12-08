@@ -104,14 +104,16 @@ impl Target {
         }
     }
 
-    /// What the prefix's content directory is called. The store is one
-    /// directory per package under it, and Android names that directory `s`
-    /// because `#!` and `sun_path` are 127/108 bytes (§3.2): a longer name is
-    /// spent out of every projected shebang's budget.
+    /// What the prefix's package-slot directory is called. Each package gets
+    /// one directory per slot under it. Android names it `s` because `#!` and
+    /// `sun_path` are 127/108 bytes (§3.2) and the slot path is spent out of
+    /// every projected shebang's budget; a host prefix keeps the readable
+    /// name, and `pkg` is deliberately not `store` because `<prefix>/store`
+    /// is the chunk store (`resolve_store`).
     pub fn store_dirname(self) -> &'static str {
         match self {
             Target::AndroidAarch64 | Target::AndroidX86_64 => "s",
-            _ => "store",
+            _ => "pkg",
         }
     }
 
@@ -1156,7 +1158,7 @@ mod tests {
             "/data/data/org.example/files"
         );
         assert_eq!(Target::AndroidAarch64.store_dirname(), "s");
-        assert_eq!(Target::PosixGeneric.store_dirname(), "store");
+        assert_eq!(Target::PosixGeneric.store_dirname(), "pkg");
         assert_eq!(
             Target::AndroidAarch64
                 .store_root_for(std::path::Path::new("/data/data/app.suzuri/files")),
