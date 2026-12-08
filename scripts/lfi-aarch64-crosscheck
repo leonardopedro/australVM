@@ -59,15 +59,45 @@ if [ -z "$verify" ] || [ ! -x "$verify" ]; then
     exit 2
 fi
 
+# A decoder must actually decode AArch64 with the exact invocation
+# `disassemble` uses. A plain host `objdump` is a single-target decoder: this
+# host's x86_64 binutils answers `-m aarch64` with "can't use supplied machine"
+# and exits non-zero. Accepting that as present turned every fixture into "the
+# disassembler could not read" — mismatched=11, a failure — where the honest
+# verdict is the `[gap]` the gate reports for a missing decoder.
+probe_aarch64() {
+    local probe out
+    probe="$(mktemp)" || return 1
+    # `ret` (0xd65f03c0) is the one word every AArch64 decoder knows.
+    printf '\xc0\x03\x5f\xd6' >"$probe"
+    if ! out=$("$1" -D -b binary -m aarch64 "$probe" 2>/dev/null); then
+        rm -f "$probe"
+        return 1
+    fi
+    rm -f "$probe"
+    printf '%s\n' "$out" | grep -qw ret
+}
+
 objdump="${LFI_OBJDUMP:-}"
-if [ -z "$objdump" ]; then
+if [ -n "$objdump" ]; then
+    if ! command -v "$objdump" >/dev/null 2>&1 || ! probe_aarch64 "$objdump"; then
+        echo "[gap] lfi-aarch64-crosscheck: LFI_OBJDUMP=$objdump cannot decode AArch64 (probe: ret)" >&2
+        exit 2
+    fi
+else
+    found_incapable=""
     for candidate in aarch64-linux-gnu-objdump llvm-objdump objdump; do
-        if command -v "$candidate" >/dev/null 2>&1; then objdump="$candidate"; break; fi
+        command -v "$candidate" >/dev/null 2>&1 || continue
+        if probe_aarch64 "$candidate"; then
+            objdump="$candidate"
+            break
+        fi
+        found_incapable="${found_incapable:+$found_incapable, }$candidate"
     done
-fi
-if [ -z "$objdump" ] || ! command -v "$objdump" >/dev/null 2>&1; then
-    echo "[gap] lfi-aarch64-crosscheck: no AArch64 disassembler on PATH (install binutils-aarch64-linux-gnu)" >&2
-    exit 2
+    if [ -z "$objdump" ]; then
+        echo "[gap] lfi-aarch64-crosscheck: no AArch64 disassembler on PATH (install binutils-aarch64-linux-gnu)${found_incapable:+; found but not AArch64-capable: $found_incapable}" >&2
+        exit 2
+    fi
 fi
 
 work="$(mktemp -d)"
