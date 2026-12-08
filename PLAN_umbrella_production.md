@@ -926,7 +926,9 @@ registration, validating local wrapper `catch_unwind` + U23 worker handling).
 `umbrella/src/{project,main}.rs`, `safestos/cranelift/tests/fixtures/tls/`.
 
 - **Done:** `NetPolicy` (endpoints, CIDR `IpNet`, `rustls`+`ring` trust anchor, bounded deadlines), `rs_cap_net_{dial,read,write,shutdown,unsupported}`, zero-accept denied listener test, DNS-rebinding range check, TLS identity verification, HTTP redirect re-check, manifest swap narrowing, project `capabilities.network`.
-- **Remaining:** Add explicit proxy-hop fixture (`NET03`), cross-instance socket-token reuse refusal (`NET05`), and full binary-level `umbrella --project` network dial test; bound/reclaim abandoned resolver threads (`getaddrinfo`).
+- **Done (2026-12-08, the binary-level dial):** the `umbrella --project` network dial is already measured by `FS09`'s e2e case (`examples/modules/cap_fs/run_project.sh`, stages 3–4): a granted loopback endpoint reads `PONG`, and the same dial with no `capabilities.network` block returns a refusal while its listener accepts **0** connections — so the earlier "full binary-level dial" item is retired, not re-implemented.
+- **Landed (resolver bound):** `netstd_mod::resolve_within` runs `getaddrinfo` on its own thread and stops waiting at the policy deadline, so a slow lookup cannot stall a dial; the thread itself exits when the lookup returns.
+- **Remaining:** an explicit proxy-hop fixture (`NET03`) — a hop today is only a new dial through the same policy, and no proxy transport exists to test; cross-instance socket-token reuse refusal (`NET05`) — handles are per-instance table indices, so refusing a *reused token* rather than an unknown index needs a nonce/generation in the cell ABI, a design change rather than a test; and reclamation of a resolver thread whose `getaddrinfo` never returns, which the platform does not offer portably (the caller is already unblocked, so the residue is a leaked thread on a wedged lookup).
 - **Accept:** Denied endpoints accept 0 connections; DNS rebinding/redirects/TLS mismatches/UDP-listen-raw refuse with typed errors.
 
 ### U21 — Expose useful ordinary Rust libraries through checked adapters
