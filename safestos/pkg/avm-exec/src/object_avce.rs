@@ -35,12 +35,19 @@
 //!   linker can patch the ADRP/ADD pair against its real address. Only
 //!   referenced sections are carried; unreferenced ones are not evidence of
 //!   anything the cell needs.
+//! * A carried data section may carry its **own** relocations — a pointer
+//!   table. rustc emits a `.rodata` array of `&str`s as a table of
+//!   `R_AARCH64_PREL32` offsets (`Arm64Prel32`), and a table of absolute
+//!   pointers as `.data.rel.ro` with `R_AARCH64_ABS64`. Both are carried and
+//!   resolved at load; a `.data.rel.ro` section is read-only after relocation,
+//!   which is exactly the cell's model (patch a copy, then map it RX). The
+//!   table's relocations also pull in the sections they name, transitively.
 //!
 //! Refused: `SHT_REL` (no addend to carry), aliases and overlapping function
 //! ranges, relocations outside a function body, a relocation into the middle
-//! of a function (the cell names entries, not interior addresses), a writable
-//! or relocated data section (a cell has no writable data and no data GOT),
-//! TLS/GOT/PLT indirection, and any relocation type not in the table above.
+//! of a function (the cell names entries, not interior addresses), genuinely
+//! mutable data (`.data`, `.bss`) and TLS, GOT/PLT indirection, and any
+//! relocation type not in the table above.
 //!
 //! The translator does not check branch protection: a cell entry must begin
 //! with `bti c` on aarch64, and that is `lfi-verify`'s decision at load time.
@@ -208,6 +215,7 @@ fn reloc_kind(arch: &str, code: u32) -> Result<&'static str, ObjectError> {
         // rustc emits for `&"literal"` (an ADRP page plus a low-12 ADD).
         ("aarch64", 275) => Ok("Arm64AdrPrelPgHi21"),
         ("aarch64", 277) => Ok("Arm64AddAbsLo12Nc"),
+        ("aarch64", 261) => Ok("Arm64Prel32"), // R_AARCH64_PREL32
         ("aarch64", 257) => Ok("Abs8"), // R_AARCH64_ABS64
         ("aarch64", 258) => Ok("Abs4"), // R_AARCH64_ABS32
         // R_X86_64_PLT32 and R_X86_64_PC32: both are a rel32 from the field,
@@ -229,6 +237,53 @@ fn reloc_kind(arch: &str, code: u32) -> Result<&'static str, ObjectError> {
             "ELF relocation type {other} is not one the cell linker applies"
         ))),
     }
+}
+
+/// `.data.rel.ro` is writable in the object only so the loader can apply its
+/// relocations; it is read-only afterwards, which is what a cell is. A `.data`
+/// or `.bss` section has no such promise and is refused.
+fn is_relro(name: &str) -> bool {
+    name == ".data.rel.ro" || name.starts_with(".data.rel.ro.")
+}
+
+/// The entries of every `SHT_RELA` table that applies to section `index`, as
+/// `(offset, symbol index, type, addend)`.
+fn section_relocs(
+    bytes: &[u8],
+    sections: &[Section],
+    index: usize,
+) -> Result<Vec<(u64, usize, u32, i64)>, ObjectError> {
+    let mut out = Vec::new();
+    for (rela_index, rela) in sections.iter().enumerate() {
+        if rela.kind != SHT_RELA || rela.info as usize != index {
+            continue;
+        }
+        let entries = R::at(
+            bytes,
+            rela.offset,
+            usize::try_from(rela.size)
+                .map_err(|_| ObjectError::Layout("relocation table size does not fit".into()))?,
+        )?;
+        if !entries.len().is_multiple_of(24) {
+            return Err(ObjectError::Layout(format!(
+                "section {rela_index} is {} bytes, not a multiple of the 24-byte RELA entry",
+                entries.len()
+            )));
+        }
+        for chunk in entries.as_chunks::<24>().0 {
+            let mut e = R::new(chunk);
+            let offset = e.u64()?;
+            let info = e.u64()?;
+            let addend = e.i64v()?;
+            out.push((
+                offset,
+                usize::try_from(info >> 32).unwrap_or(usize::MAX),
+                (info & 0xFFFF_FFFF) as u32,
+                addend,
+            ));
+        }
+    }
+    Ok(out)
 }
 
 /// Translate a relocatable object into the `AVCE` container `avm-pkg build`
@@ -471,63 +526,60 @@ pub fn convert_object(bytes: &[u8]) -> Result<AvceDoc, ObjectError> {
         }
     }
 
-    // Read-only allocatable data a function relocation refers to. A cell
-    // carries it as one data symbol; the ADRP/ADD (or PC-relative) pair then
-    // patches against the symbol's real address at load. Anything writable,
-    // relocated, or unnamed is refused: the cell has no writable data and no
-    // data-side relocation beyond what the linker applies to code.
+    // Data a relocation refers to, transitively: a function's ADRP/ADD names
+    // a table, and the table's own PREL32 entries name the strings. Only an
+    // allocatable non-executable PROGBITS section is a data candidate.
     let data_section = |index: usize| -> bool {
         sections.get(index).is_some_and(|s| {
             s.kind == SHT_PROGBITS && s.flags & SHF_ALLOC != 0 && s.flags & SHF_EXECINSTR == 0
         })
     };
+    let data_target = |sym: &Symbol| -> Option<usize> {
+        if sym.shndx == SHN_UNDEF {
+            return None;
+        }
+        let index = sym.shndx as usize;
+        data_section(index).then_some(index)
+    };
     let mut referenced_data = BTreeSet::new();
-    for (rela_index, rela) in sections.iter().enumerate() {
-        if rela.kind != SHT_RELA || !exec_section(rela.info as usize) {
+    for (index, _) in sections.iter().enumerate() {
+        if !exec_section(index) {
             continue;
         }
-        let entries = R::at(
-            bytes,
-            rela.offset,
-            usize::try_from(rela.size)
-                .map_err(|_| ObjectError::Layout("relocation table size does not fit".into()))?,
-        )?;
-        if !entries.len().is_multiple_of(24) {
-            return Err(ObjectError::Layout(format!(
-                "section {rela_index} is {} bytes, not a multiple of the 24-byte RELA entry",
-                entries.len()
-            )));
-        }
-        for chunk in entries.as_chunks::<24>().0 {
-            let mut e = R::new(chunk);
-            let _offset = e.u64()?;
-            let info = e.u64()?;
-            let _addend = e.i64v()?;
-            let sym_index = usize::try_from(info >> 32).unwrap_or(usize::MAX);
+        for (_, sym_index, _, _) in section_relocs(bytes, &sections, index)? {
             if let Some(sym) = symbols.get(sym_index) {
-                if sym.shndx != SHN_UNDEF && data_section(sym.shndx as usize) {
-                    referenced_data.insert(sym.shndx as usize);
+                if let Some(target) = data_target(sym) {
+                    referenced_data.insert(target);
                 }
             }
+        }
+    }
+    // A carried table's own relocations can name more data sections, so the
+    // reachable set closes over them before anything is laid out.
+    loop {
+        let before = referenced_data.len();
+        let current: Vec<usize> = referenced_data.iter().copied().collect();
+        for index in current {
+            for (_, sym_index, _, _) in section_relocs(bytes, &sections, index)? {
+                if let Some(sym) = symbols.get(sym_index) {
+                    if let Some(target) = data_target(sym) {
+                        referenced_data.insert(target);
+                    }
+                }
+            }
+        }
+        if referenced_data.len() == before {
+            break;
         }
     }
     let mut data_cells: Vec<(u16, String, Vec<u8>)> = Vec::new();
     for index in referenced_data {
         let section = &sections[index];
         let name = &names[index];
-        if section.flags & SHF_WRITE != 0 {
+        if section.flags & SHF_WRITE != 0 && !is_relro(name) {
             return Err(ObjectError::Unsupported(format!(
                 "a relocation refers to writable section {name:?}; a cell carries read-only data \
-                 and has no writable data segment"
-            )));
-        }
-        if sections
-            .iter()
-            .any(|r| r.kind == SHT_RELA && r.info as usize == index)
-        {
-            return Err(ObjectError::Unsupported(format!(
-                "data section {name:?} carries its own relocations (a pointer table); the cell \
-                 translator only applies relocations inside function bodies"
+                 (or `.data.rel.ro`, which is read-only after relocation) and has no mutable data"
             )));
         }
         if name.is_empty() {
@@ -572,14 +624,126 @@ pub fn convert_object(bytes: &[u8]) -> Result<AvceDoc, ObjectError> {
             .find(|f| f.section == sym.shndx && f.offset == sym.value)
     };
 
-    let mut avce_functions: Vec<AvceFn> = Vec::new();
     let mut imports: Vec<String> = Vec::new();
     let add_import = |name: &str, imports: &mut Vec<String>| {
         if !imports.iter().any(|n| n == name) {
             imports.push(name.to_string());
         }
     };
+    // The name a cell symbol refers to, and the addend the linker applies.
+    // `context` is the sentence fragment a refusal starts with, because a code
+    // relocation and a data relocation report different sites.
+    let resolve = |sym: &Symbol,
+                   addend: i64,
+                   imports: &mut Vec<String>,
+                   context: &str|
+     -> Result<(String, i64), ObjectError> {
+        if sym.shndx == SHN_UNDEF {
+            if sym.name.is_empty() {
+                return Err(ObjectError::Layout(format!(
+                    "{context} names an unnamed undefined symbol"
+                )));
+            }
+            add_import(&sym.name, imports);
+            return Ok((sym.name.clone(), addend));
+        }
+        if let Some(target) = named_function(sym) {
+            return Ok((target.name.clone(), addend));
+        }
+        if sym.kind == STT_SECTION && exec_section(sym.shndx as usize) {
+            // A section symbol plus the function's section offset names that
+            // entry. The cell's symbol is the entry itself, so the offset
+            // moves out of the addend.
+            return match function_at(sym.shndx, addend as u64) {
+                Some(target) if addend >= 0 => Ok((target.name.clone(), 0)),
+                _ => Err(ObjectError::Unsupported(format!(
+                    "{context} targets section {} + {addend}, which is not a function entry \
+                     the cell can name",
+                    sym.shndx
+                ))),
+            };
+        }
+        if let Some((_, name, bytes)) = data_cells.iter().find(|d| d.0 == sym.shndx) {
+            // The cell symbol is the section base; `st_value` is the symbol's
+            // offset in it. The addend is relocation arithmetic and may point
+            // outside the section (`PREL32`'s second entry carries +4 to
+            // compensate for the field position), so only `st_value` is
+            // bounds-checked.
+            if sym.value > bytes.len() as u64 {
+                return Err(ObjectError::Unsupported(format!(
+                    "{context} targets {name:?} at +{}, past its {} byte(s)",
+                    sym.value,
+                    bytes.len()
+                )));
+            }
+            let value = i64::try_from(sym.value).map_err(|_| {
+                ObjectError::Unsupported(format!("{context} names an offset that does not fit"))
+            })?;
+            return Ok((name.clone(), value + addend));
+        }
+        // Name why a section was not carried instead of a generic miss.
+        if (sym.shndx as usize) < sections.len() {
+            let sec = &sections[sym.shndx as usize];
+            let sec_name = &names[sym.shndx as usize];
+            if sec.flags & SHF_ALLOC != 0 && sec.flags & SHF_EXECINSTR == 0 {
+                let why = if sec.kind == SHT_NOBITS {
+                    "a zero-fill (.bss) section a cell cannot carry"
+                } else if sec.flags & SHF_WRITE != 0 && !is_relro(sec_name) {
+                    "mutable data a cell cannot carry"
+                } else {
+                    "a section the cell did not carry"
+                };
+                return Err(ObjectError::Unsupported(format!(
+                    "{context} targets {sec_name:?}, {why}"
+                )));
+            }
+        }
+        Err(ObjectError::Unsupported(format!(
+            "{context} targets {:?} (section {}, type {}, value {}), which is not a function \
+             entry or an undefined import",
+            sym.name, sym.shndx, sym.kind, sym.value
+        )))
+    };
 
+    // Data first, so the import list is ordered by layout rather than by which
+    // relocation kind happened to be scanned first.
+    let mut avce_data: Vec<AvceData> = Vec::new();
+    for (section_index, name, body) in &data_cells {
+        let mut relocs = Vec::new();
+        for (offset, sym_index, rtype, addend) in
+            section_relocs(bytes, &sections, *section_index as usize)?
+        {
+            if offset >= body.len() as u64 {
+                return Err(ObjectError::Layout(format!(
+                    "data relocation at {offset} in {name:?}, past its {} byte(s)",
+                    body.len()
+                )));
+            }
+            let sym = symbols.get(sym_index).ok_or_else(|| {
+                ObjectError::Layout(format!(
+                    "data relocation at {offset} in {name:?} names symbol {sym_index}, only {} \
+                     exist",
+                    symbols.len()
+                ))
+            })?;
+            let context = format!("data relocation at {offset} in {name:?}");
+            let (symbol, addend) = resolve(sym, addend, &mut imports, &context)?;
+            let kind = reloc_kind(arch, rtype)?;
+            relocs.push(AvceReloc {
+                offset,
+                addend,
+                kind: kind.to_string(),
+                symbol,
+            });
+        }
+        avce_data.push(AvceData {
+            name: name.clone(),
+            bytes: body.clone(),
+            relocs,
+        });
+    }
+
+    let mut avce_functions: Vec<AvceFn> = Vec::new();
     for f in &functions {
         let section = &sections[f.section as usize];
         let start = usize::try_from(section.offset)
@@ -598,100 +762,30 @@ pub fn convert_object(bytes: &[u8]) -> Result<AvceDoc, ObjectError> {
             .to_vec();
 
         let mut relocs = Vec::new();
-        for (rela_index, rela) in sections.iter().enumerate() {
-            if rela.kind != SHT_RELA || rela.info != u32::from(f.section) {
+        for (offset, sym_index, rtype, addend) in
+            section_relocs(bytes, &sections, f.section as usize)?
+        {
+            if offset < f.offset || offset >= f.offset + f.size {
+                // A reloc elsewhere in the executable section belongs to some
+                // other function or to none; the per-function scan will reach
+                // it, and a byte no entry covers is refused only if it exists.
                 continue;
             }
-            let entries = R::at(
-                bytes,
-                rela.offset,
-                usize::try_from(rela.size).map_err(|_| {
-                    ObjectError::Layout("relocation table size does not fit".into())
-                })?,
-            )?;
-            if !entries.len().is_multiple_of(24) {
-                return Err(ObjectError::Layout(format!(
-                    "section {rela_index} is {} bytes, not a multiple of the 24-byte RELA entry",
-                    entries.len()
-                )));
-            }
-            for chunk in entries.as_chunks::<24>().0 {
-                let mut e = R::new(chunk);
-                let offset = e.u64()?;
-                let info = e.u64()?;
-                let addend = e.i64v()?;
-                let sym_index = usize::try_from(info >> 32).unwrap_or(usize::MAX);
-                let rtype = (info & 0xFFFF_FFFF) as u32;
-
-                if offset < f.offset || offset >= f.offset + f.size {
-                    // A reloc elsewhere in the executable section belongs to
-                    // some other function or to none; the per-function scan
-                    // will reach it, and a byte no entry covers is refused
-                    // below only if it exists. Skip it here.
-                    continue;
-                }
-                let sym = symbols.get(sym_index).ok_or_else(|| {
-                    ObjectError::Layout(format!(
-                        "relocation at {offset} names symbol {sym_index}, only {} exist",
-                        symbols.len()
-                    ))
-                })?;
-
-                let (symbol, addend) = if sym.shndx == SHN_UNDEF {
-                    if sym.name.is_empty() {
-                        return Err(ObjectError::Layout(format!(
-                            "relocation at {offset} in {:?} names an unnamed undefined symbol",
-                            f.name
-                        )));
-                    }
-                    add_import(&sym.name, &mut imports);
-                    (sym.name.clone(), addend)
-                } else if let Some(target) = named_function(sym) {
-                    (target.name.clone(), addend)
-                } else if sym.kind == STT_SECTION && exec_section(sym.shndx as usize) {
-                    // A section symbol plus the function's section offset names
-                    // that entry. The cell's symbol is the entry itself, so the
-                    // offset moves out of the addend.
-                    match function_at(sym.shndx, addend as u64) {
-                        Some(target) if addend >= 0 => (target.name.clone(), 0),
-                        _ => {
-                            return Err(ObjectError::Unsupported(format!(
-                                "relocation at {offset} in {:?} targets section {} + {addend}, \
-                                 which is not a function entry the cell can name",
-                                f.name, sym.shndx
-                            )))
-                        }
-                    }
-                } else if let Some((_, name, bytes)) = data_cells.iter().find(|d| d.0 == sym.shndx)
-                {
-                    // The cell symbol is the section base, so a symbol's own
-                    // offset (`st_value`) folds into the addend.
-                    let within = i128::from(sym.value) + i128::from(addend);
-                    if within < 0 || within > bytes.len() as i128 {
-                        return Err(ObjectError::Unsupported(format!(
-                            "relocation at {offset} in {:?} targets {name:?} + {within}, past its \
-                             {} byte(s)",
-                            f.name,
-                            bytes.len()
-                        )));
-                    }
-                    (name.clone(), within as i64)
-                } else {
-                    return Err(ObjectError::Unsupported(format!(
-                        "relocation at {offset} in {:?} targets {:?} (section {}, type {}, \
-                         value {}), which is not a function entry or an undefined import",
-                        f.name, sym.name, sym.shndx, sym.kind, sym.value
-                    )));
-                };
-
-                let kind = reloc_kind(arch, rtype)?;
-                relocs.push(AvceReloc {
-                    offset: offset - f.offset,
-                    addend,
-                    kind: kind.to_string(),
-                    symbol,
-                });
-            }
+            let sym = symbols.get(sym_index).ok_or_else(|| {
+                ObjectError::Layout(format!(
+                    "relocation at {offset} names symbol {sym_index}, only {} exist",
+                    symbols.len()
+                ))
+            })?;
+            let context = format!("relocation at {offset} in {:?}", f.name);
+            let (symbol, addend) = resolve(sym, addend, &mut imports, &context)?;
+            let kind = reloc_kind(arch, rtype)?;
+            relocs.push(AvceReloc {
+                offset: offset - f.offset,
+                addend,
+                kind: kind.to_string(),
+                symbol,
+            });
         }
 
         avce_functions.push(AvceFn {
@@ -716,10 +810,7 @@ pub fn convert_object(bytes: &[u8]) -> Result<AvceDoc, ObjectError> {
     Ok(AvceDoc {
         arch: arch.to_string(),
         functions: avce_functions,
-        data: data_cells
-            .into_iter()
-            .map(|(_, name, bytes)| AvceData { name, bytes })
-            .collect(),
+        data: avce_data,
         imports,
     })
 }
@@ -958,6 +1049,171 @@ mod tests {
             doc.functions[0].relocs[0].addend, 6,
             "the symbol's own offset is part of the address"
         );
+    }
+
+    /// `ld`-style object with a `.rodata` table of two `PREL32` offsets, the
+    /// shape rustc emits for `&[&str; 2]`: section 1 `.text`, 2-4 data
+    /// (`.rodata.str0`, `.rodata.str1`, `.rodata.table`), 5 `.symtab`,
+    /// 6 `.strtab`, 7 `.rela.text`, 8 `.rela.table`, 9 `.shstrtab`.
+    fn elf_pointer_table() -> Vec<u8> {
+        let text = [
+            0x08, 0x00, 0x00, 0x90, 0x08, 0x01, 0x00, 0x91, 0xC0, 0x03, 0x5F, 0xD6,
+        ];
+        let strs: [&[u8]; 3] = [b"abc", b"de", &[0u8; 8]];
+        let symbols: [(&str, u8, u16, u64, u64); 4] = [
+            ("main", STT_FUNC, 1, 0, 12),
+            ("", STT_SECTION, 2, 0, 0),
+            ("", STT_SECTION, 3, 0, 0),
+            ("", STT_SECTION, 4, 0, 0),
+        ];
+        let text_relocs = [(0u64, 4u32, 275u32, 0i64), (4, 4, 277, 0)];
+        let table_relocs = [(0u64, 2u32, 261u32, 0i64), (4, 3, 261, 4)];
+        let sh_names = [
+            ".text",
+            ".rodata.str0",
+            ".rodata.str1",
+            ".rodata.table",
+            ".symtab",
+            ".strtab",
+            ".rela.text",
+            ".rela.table",
+            ".shstrtab",
+        ];
+
+        let mut strtab = vec![0u8];
+        let mut name_off = Vec::new();
+        for (name, ..) in symbols {
+            name_off.push(strtab.len() as u32);
+            strtab.extend_from_slice(name.as_bytes());
+            strtab.push(0);
+        }
+        let mut shstr = vec![0u8];
+        let mut sh_name = Vec::new();
+        for name in sh_names {
+            sh_name.push(shstr.len() as u32);
+            shstr.extend_from_slice(name.as_bytes());
+            shstr.push(0);
+        }
+
+        let text_off = 0x40usize;
+        let mut off = text_off + text.len();
+        let mut data_off = Vec::new();
+        for s in strs {
+            data_off.push(off);
+            off += s.len();
+        }
+        let str_off = off;
+        off += strtab.len();
+        let sym_off = off;
+        let sym_len = (symbols.len() + 1) * 24;
+        off += sym_len;
+        let trel_off = off;
+        off += text_relocs.len() * 24;
+        let drel_off = off;
+        off += table_relocs.len() * 24;
+        let shstr_off = off;
+        off += shstr.len();
+        let sh_off = off;
+        let total = sh_off + 10 * 64;
+
+        let mut b = vec![0u8; total];
+        b[0..4].copy_from_slice(&ELF_MAGIC);
+        b[4] = ELFCLASS64;
+        b[5] = ELFDATA2LSB;
+        b[6] = 1;
+        b[16..18].copy_from_slice(&ET_REL.to_le_bytes());
+        b[18..20].copy_from_slice(&EM_AARCH64.to_le_bytes());
+        b[40..48].copy_from_slice(&(sh_off as u64).to_le_bytes());
+        b[58..60].copy_from_slice(&64u16.to_le_bytes());
+        b[60..62].copy_from_slice(&10u16.to_le_bytes());
+        b[62..64].copy_from_slice(&9u16.to_le_bytes());
+        b[text_off..text_off + text.len()].copy_from_slice(&text);
+        for (i, s) in strs.iter().enumerate() {
+            b[data_off[i]..data_off[i] + s.len()].copy_from_slice(s);
+        }
+        b[str_off..str_off + strtab.len()].copy_from_slice(&strtab);
+        b[shstr_off..shstr_off + shstr.len()].copy_from_slice(&shstr);
+        for (i, (_, kind, shndx, value, size)) in symbols.iter().enumerate() {
+            let at = sym_off + (i + 1) * 24;
+            b[at..at + 4].copy_from_slice(&name_off[i].to_le_bytes());
+            b[at + 4] = *kind;
+            b[at + 6..at + 8].copy_from_slice(&shndx.to_le_bytes());
+            b[at + 8..at + 16].copy_from_slice(&value.to_le_bytes());
+            b[at + 16..at + 24].copy_from_slice(&size.to_le_bytes());
+        }
+        for (base, relocs) in [(trel_off, &text_relocs), (drel_off, &table_relocs)] {
+            for (i, (offset, sym, rtype, addend)) in relocs.iter().enumerate() {
+                let at = base + i * 24;
+                b[at..at + 8].copy_from_slice(&offset.to_le_bytes());
+                let info = (u64::from(*sym) << 32) | u64::from(*rtype);
+                b[at + 8..at + 16].copy_from_slice(&info.to_le_bytes());
+                b[at + 16..at + 24].copy_from_slice(&addend.to_le_bytes());
+            }
+        }
+
+        let mut header =
+            |index: usize, kind: u32, flags: u64, off: usize, size: usize, link: u32, info: u32| {
+                let at = sh_off + index * 64;
+                b[at..at + 4].copy_from_slice(&sh_name[index - 1].to_le_bytes());
+                b[at + 4..at + 8].copy_from_slice(&kind.to_le_bytes());
+                b[at + 8..at + 16].copy_from_slice(&flags.to_le_bytes());
+                b[at + 24..at + 32].copy_from_slice(&(off as u64).to_le_bytes());
+                b[at + 32..at + 40].copy_from_slice(&(size as u64).to_le_bytes());
+                b[at + 40..at + 44].copy_from_slice(&link.to_le_bytes());
+                b[at + 44..at + 48].copy_from_slice(&info.to_le_bytes());
+            };
+        header(1, SHT_PROGBITS, SHF_EXECINSTR, text_off, text.len(), 0, 0);
+        for (i, s) in strs.iter().enumerate() {
+            header(2 + i, SHT_PROGBITS, SHF_ALLOC, data_off[i], s.len(), 0, 0);
+        }
+        header(5, SHT_SYMTAB, 0, sym_off, sym_len, 6, 1);
+        header(6, SHT_STRTAB, 0, str_off, strtab.len(), 0, 0);
+        header(7, SHT_RELA, 0, trel_off, text_relocs.len() * 24, 5, 1);
+        header(8, SHT_RELA, 0, drel_off, table_relocs.len() * 24, 5, 4);
+        header(9, SHT_STRTAB, 0, shstr_off, shstr.len(), 0, 0);
+        b
+    }
+
+    #[test]
+    fn a_pointer_table_keeps_its_own_prel32_relocations() {
+        let doc = convert_object(&elf_pointer_table()).unwrap();
+        let names: Vec<&str> = doc.data.iter().map(|d| d.name.as_str()).collect();
+        assert_eq!(names, vec![".rodata.str0", ".rodata.str1", ".rodata.table"]);
+        let table = doc.data.iter().find(|d| d.name == ".rodata.table").unwrap();
+        assert_eq!(table.relocs.len(), 2);
+        assert_eq!(table.relocs[0].kind, "Arm64Prel32");
+        assert_eq!(table.relocs[0].symbol, ".rodata.str0");
+        assert_eq!(table.relocs[0].addend, 0);
+        assert_eq!(table.relocs[1].symbol, ".rodata.str1");
+        assert_eq!(
+            table.relocs[1].addend, 4,
+            "PREL32's compensating addend is carried verbatim"
+        );
+        assert!(doc.imports.is_empty(), "every target is in the cell");
+        // The function's ADRP/ADD pair still names the table.
+        assert!(doc.functions[0]
+            .relocs
+            .iter()
+            .all(|r| r.symbol == ".rodata.table"));
+    }
+
+    #[test]
+    fn a_data_relro_section_is_carried_as_read_only_after_relocation() {
+        let text = [0x00, 0x00, 0x00, 0x94];
+        let bytes = elf_with_data(
+            &text,
+            SHF_ALLOC | SHF_WRITE,
+            &[1, 2, 3, 4],
+            ".data.rel.ro",
+            &[
+                ("main", STT_FUNC, 1, 0, 4),
+                ("", STT_SECTION, 2, 0, 0),
+            ],
+            &[(0, 2, 283, 0)],
+        );
+        let doc = convert_object(&bytes).unwrap();
+        assert_eq!(doc.data.len(), 1);
+        assert_eq!(doc.data[0].name, ".data.rel.ro");
     }
 
     #[test]

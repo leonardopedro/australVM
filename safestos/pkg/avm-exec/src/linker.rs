@@ -17,9 +17,11 @@
 //! invariant 5 model) and, for `aarch64` cells, `Arm64Call` (a `BL`, imm26)
 //! plus the pair a reference to a data symbol compiles to,
 //! `Arm64AdrPrelPgHi21` (`ADRP`, a page difference) and
-//! `Arm64AddAbsLo12Nc` (`ADD …, #:lo12:`). Those two are how a cell reads a
-//! string literal carried in its own data region: the linker patches the
-//! page and the low 12 bits against the data symbol's real address.
+//! `Arm64AddAbsLo12Nc` (`ADD …, #:lo12:`), and `Arm64Prel32` (`S + A - P`, a
+//! 32-bit relative offset such as a `.rodata` table of string offsets). Those
+//! are how a cell reads a string literal carried in its own data region, and
+//! how a pointer table in that region holds addresses: the linker patches the
+//! page, the low 12 bits, or the relative word against the real address.
 //! `Arm64Call` is the name measured from Cranelift's own capture of a CPS
 //! call, not a guess: `cell_capture.rs` compiles the same module for
 //! `aarch64-unknown-linux-gnu` and pins it. The cell header names the
@@ -148,6 +150,21 @@ fn apply_one(text: &mut [u8], site_base: u64, r: &AvceReloc, target: u64) -> Res
             let word = (word & 0x9F00_001F) | (((imm >> 2) & 0x7_FFFF) << 5) | ((imm & 3) << 29);
             write32(text, word.to_le_bytes())
         }
+        // AArch64 32-bit PC-relative word (`S + A - P`), the encoding rustc
+        // uses for a `.rodata` table of string offsets. The field holds a raw
+        // little-endian i32, so there is no instruction to preserve.
+        "Arm64Prel32" => {
+            let site = site_base
+                .checked_add(r.offset)
+                .ok_or_else(|| CellError::Link("site address overflow".into()))?;
+            let rel = (target as i128 + i128::from(r.addend)) - site as i128;
+            let rel = i32::try_from(rel).map_err(|_| {
+                CellError::Link(format!(
+                    "Arm64Prel32 distance {rel} from {site:#x} is out of i32 range"
+                ))
+            })?;
+            write32(text, rel.to_le_bytes())
+        }
         // AArch64 `ADD` immediate: the low 12 bits of `S + A`, unscaled.
         "Arm64AddAbsLo12Nc" => {
             if off % 4 != 0 {
@@ -206,7 +223,7 @@ fn check_kind(kind: &str, arch: &str) -> Result<(), CellError> {
     let owner = match kind {
         "Abs4" | "Abs8" => return Ok(()),
         "X86PCRel4" | "X86CallPCRel4" | "X86CallPLTRel4" => "x86_64",
-        "Arm64Call" | "Arm64AdrPrelPgHi21" | "Arm64AddAbsLo12Nc" => "aarch64",
+        "Arm64Call" | "Arm64AdrPrelPgHi21" | "Arm64AddAbsLo12Nc" | "Arm64Prel32" => "aarch64",
         "X86GOTPCRel4" | "X86GOTPCRel8" | "X86CallPLTRel4GOT" => {
             return Err(CellError::Link(format!(
                 "relocation kind {kind} needs GOT/PLT indirection the cell format does not carry"
@@ -813,6 +830,7 @@ mod tests {
             data: vec![crate::cell_builder::AvceData {
                 name: ".rodata".into(),
                 bytes: b"hello".to_vec(),
+                relocs: vec![],
             }],
             imports: vec![],
         };
@@ -838,6 +856,53 @@ mod tests {
             Some(&(base + 16)),
             "the data symbol is at the start of the data region"
         );
+    }
+
+    /// A table in the data region whose entry is a 32-bit offset: the field
+    /// holds `S + A - P`, so the table word points at the string symbol from
+    /// the table's own address. This is the shape rustc emits for a `.rodata`
+    /// array of `&str`s (two `R_AARCH64_PREL32` entries).
+    #[test]
+    fn arm64_prel32_patches_a_table_entry() {
+        let owner_avce = AvceDoc {
+            arch: "aarch64".into(),
+            functions: vec![AvceFn {
+                name: "main".into(),
+                body: vec![0xC0, 0x03, 0x5F, 0xD6],
+                relocs: vec![],
+            }],
+            data: vec![
+                crate::cell_builder::AvceData {
+                    name: ".rodata.table".into(),
+                    bytes: vec![0; 8],
+                    relocs: vec![crate::cell_builder::AvceReloc {
+                        offset: 4,
+                        addend: 4,
+                        kind: "Arm64Prel32".into(),
+                        symbol: ".rodata.msg".into(),
+                    }],
+                },
+                crate::cell_builder::AvceData {
+                    name: ".rodata.msg".into(),
+                    bytes: b"abc".to_vec(),
+                    relocs: vec![],
+                },
+            ],
+            imports: vec![],
+        };
+        let cell = make_cell(&owner_avce);
+        let view = CellView::parse(&cell).unwrap();
+        let base = 0x3000_0000u64;
+        let image = link(&view, base, &[]).unwrap();
+        let table = 4u64; // after the 4-byte body
+        let msg = table + 8;
+        let got = i32::from_le_bytes(image.text[(table + 4) as usize..(table + 8) as usize].try_into().unwrap());
+        assert_eq!(
+            got as i128,
+            (base + msg) as i128 + 4 - (base + table + 4) as i128,
+            "the addend compensates for the field position, as ELF PREL32 says"
+        );
+        assert_eq!(got, 8, "the entry still names the string relative to the table");
     }
 
     #[test]
