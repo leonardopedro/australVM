@@ -13,7 +13,11 @@
 //!    lands inside some symdef's body, so no reloc can rewrite the capability
 //!    table, the header or the signature trailer. A reloc naming neither a
 //!    symdef nor a declared import has no provider at link time and is refused
-//!    here instead of at the first `dlsym`-equivalent miss.
+//!    here instead of at the first `dlsym`-equivalent miss. A cell may also
+//!    carry a read-only **data region** (version 3's `data_start`); its
+//!    symdefs are data, so a reloc may land in one, but a data symbol is not
+//!    an entry and the bytes at or after `data_start` are never scanned as
+//!    instructions (a string literal is not a `b`, a `svc`, or a landing pad).
 //! 3. **Bodies are disjoint.** A symdef's range overlaps no other symdef's, so
 //!    two names cannot describe the same bytes (which would let one symbol
 //!    rewrite another's entry word after landing-pad checks).
@@ -63,6 +67,8 @@ pub struct Report {
     pub functions: usize,
     pub imports: usize,
     pub relocations: usize,
+    /// Data symbols carried in the cell's data region (not entry points).
+    pub data: usize,
     /// True when the cell carries landing pads and was required to.
     pub bti: bool,
 }
@@ -94,12 +100,17 @@ pub fn verify_cell(bytes: &[u8], options: &VerifyOptions) -> Result<Report, Stri
 
     // 3. Bodies are disjoint, named uniquely, and long enough to carry an
     // entry word at all.
+    let data_start = view.data_start;
+    let is_data = |offset: u64| offset >= data_start as u64;
     let mut symdefs: Vec<(u64, u64, &str)> = Vec::with_capacity(view.symdefs.len());
     for symdef in &view.symdefs {
         if symdef.name.is_empty() {
             return Err(refuse("a symdef has an empty name"));
         }
-        if symdef.len < 4 {
+        if symdef.len == 0 {
+            return Err(refuse(format!("symdef '{}' has no bytes", symdef.name)));
+        }
+        if !is_data(symdef.offset) && symdef.len < 4 {
             return Err(refuse(format!(
                 "symdef '{}' is {} byte(s), shorter than one instruction",
                 symdef.name, symdef.len
@@ -141,9 +152,10 @@ pub fn verify_cell(bytes: &[u8], options: &VerifyOptions) -> Result<Report, Stri
     }
 
     // 1. Every entry is a call target, so every entry carries the landing pad.
+    // A data symbol is not an entry: its bytes are literal data, not code.
     let mut has_pads = false;
     if arch == "aarch64" {
-        for symdef in &view.symdefs {
+        for symdef in view.symdefs.iter().filter(|s| !is_data(s.offset)) {
             let body = &view.text[symdef.offset as usize..symdef.offset as usize + 4];
             let word = u32::from_le_bytes(body.try_into().expect("four bytes"));
             if word == BTI_C {
@@ -169,9 +181,10 @@ pub fn verify_cell(bytes: &[u8], options: &VerifyOptions) -> Result<Report, Stri
 
     Ok(Report {
         arch,
-        functions: view.symdefs.len(),
+        functions: view.symdefs.iter().filter(|s| !is_data(s.offset)).count(),
         imports: view.imports.len(),
         relocations: view.relocs.len(),
+        data: view.symdefs.iter().filter(|s| is_data(s.offset)).count(),
         bti: has_pads,
     })
 }
@@ -186,9 +199,13 @@ fn forbid_supervisor_calls(view: &CellView<'_>, arch: &str) -> Result<(), String
             .map(|s| format!("symdef '{}'", s.name))
             .unwrap_or_else(|| "text outside every function body".to_string())
     };
+    // Only the code region is scanned. Version 3 puts data after
+    // `data_start`, and a string literal's bytes are not instructions (word
+    // patterns in arbitrary data would otherwise read as `svc` or a branch).
+    let code = &view.text[..view.data_start.min(view.text.len())];
     match arch {
         "aarch64" => {
-            let (words, _) = view.text.as_chunks::<4>();
+            let (words, _) = view.text[..code.len()].as_chunks::<4>();
             for (index, word) in words.iter().enumerate() {
                 let offset = index * 4;
                 let word = u32::from_le_bytes(*word);
@@ -230,20 +247,20 @@ fn forbid_supervisor_calls(view: &CellView<'_>, arch: &str) -> Result<(), String
                 // the linker's `Arm64Call` relocation (zero immediate before
                 // linking), so a target already outside this text is refused.
                 if let Some((target, name)) = branch_target(word, offset) {
-                    let inside = target >= 0 && (target as usize) + 4 <= view.text.len();
+                    let inside = target >= 0 && (target as usize) + 4 <= code.len();
                     if !inside {
                         return Err(refuse(format!(
                             "{} contains `{name}` at offset {offset} branching to {target}, outside this cell's text ({} byte(s)): a direct branch may not leave the cell",
                             owner(offset),
-                            view.text.len()
+                            code.len()
                         )));
                     }
                 }
             }
         }
         "x86_64" => {
-            for index in 0..view.text.len().saturating_sub(1) {
-                let two = &view.text[index..index + 2];
+            for index in 0..code.len().saturating_sub(1) {
+                let two = &code[index..index + 2];
                 let name = match two {
                     [0x0F, 0x05] => Some("syscall"),
                     [0x0F, 0x34] => Some("sysenter"),
@@ -308,6 +325,7 @@ mod tests {
     fn avce(arch: &str, functions: Vec<AvceFn>, imports: Vec<String>) -> AvceDoc {
         AvceDoc {
             arch: arch.to_string(),
+            data: vec![],
             functions,
             imports,
         }
@@ -453,7 +471,8 @@ mod tests {
         b.extend_from_slice(caps);
         b.extend_from_slice(&(text.len() as u32).to_le_bytes());
         b.extend_from_slice(text);
-        // One symdef covering 0..16 of the text.
+        b.extend_from_slice(&(text.len() as u32).to_le_bytes()); // data_start: no data
+                                                                 // One symdef covering 0..16 of the text.
         b.extend_from_slice(&1u32.to_le_bytes());
         b.extend_from_slice(&4u32.to_le_bytes());
         b.extend_from_slice(b"main");
@@ -567,6 +586,43 @@ mod tests {
         let refused = verify_cell(&cell(&unknown), &VerifyOptions::default())
             .expect_err("an unprovided symbol is refused at load, not at link");
         assert!(refused.contains("uk_absent"), "{refused}");
+    }
+
+    /// Data is not code. A cell may carry a string literal whose bytes would
+    /// read as `svc` or a branch if the scan did not stop at `data_start`;
+    /// the data symbol is reported as data, not as an entry, and no landing
+    /// pad is required of it.
+    #[test]
+    fn a_data_region_is_not_scanned_or_pad_checked_as_code() {
+        let mut body = padded_body(&[BTI_C, 0xD65F03C0]);
+        body.truncate(8);
+        let doc = AvceDoc {
+            arch: "aarch64".into(),
+            functions: vec![AvceFn {
+                name: "main".into(),
+                body,
+                relocs: vec![AvceReloc {
+                    offset: 4,
+                    addend: 0,
+                    kind: "Arm64AdrPrelPgHi21".into(),
+                    symbol: ".rodata".into(),
+                }],
+            }],
+            data: vec![crate::cell_builder::AvceData {
+                name: ".rodata".into(),
+                // `svc #0` followed by `b +0`: both forbidden in code.
+                bytes: [0xD400_0001u32, 0x1400_0000]
+                    .iter()
+                    .flat_map(|w| w.to_le_bytes())
+                    .collect(),
+            }],
+            imports: vec![],
+        };
+        let report = verify_cell(&cell(&doc), &VerifyOptions::default())
+            .expect("data bytes are not instructions");
+        assert_eq!(report.functions, 1, "only `main` is an entry");
+        assert_eq!(report.data, 1, "the string literal is data");
+        assert!(report.bti, "the one entry carries its landing pad");
     }
 
     #[test]

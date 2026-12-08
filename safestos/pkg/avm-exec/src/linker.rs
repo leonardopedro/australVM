@@ -14,7 +14,12 @@
 //! the bridge): `Abs8`, `Abs4`, `X86PCRel4`, `X86CallPCRel4`,
 //! `X86CallPLTRel4` (treated as a direct rel32 call — correct in a single
 //! address space where the provider's VA is known, which is this system's
-//! invariant 5 model) and, for `aarch64` cells, `Arm64Call` (a `BL`, imm26).
+//! invariant 5 model) and, for `aarch64` cells, `Arm64Call` (a `BL`, imm26)
+//! plus the pair a reference to a data symbol compiles to,
+//! `Arm64AdrPrelPgHi21` (`ADRP`, a page difference) and
+//! `Arm64AddAbsLo12Nc` (`ADD …, #:lo12:`). Those two are how a cell reads a
+//! string literal carried in its own data region: the linker patches the
+//! page and the low 12 bits against the data symbol's real address.
 //! `Arm64Call` is the name measured from Cranelift's own capture of a CPS
 //! call, not a guess: `cell_capture.rs` compiles the same module for
 //! `aarch64-unknown-linux-gnu` and pins it. The cell header names the
@@ -57,6 +62,18 @@ fn apply_one(text: &mut [u8], site_base: u64, r: &AvceReloc, target: u64) -> Res
         }
         text[off..end].copy_from_slice(&bytes);
         Ok(())
+    };
+    let read32 = |text: &[u8], off: usize| -> Result<u32, CellError> {
+        let end = off
+            .checked_add(4)
+            .ok_or_else(|| CellError::Link("offset overflow".into()))?;
+        if end > text.len() {
+            return Err(CellError::Link(format!(
+                "reloc at {off} runs past the text ({} bytes)",
+                text.len()
+            )));
+        }
+        Ok(u32::from_le_bytes(text[off..end].try_into().unwrap()))
     };
     let write64 = |text: &mut [u8], bytes: [u8; 8]| -> Result<(), CellError> {
         let end = off
@@ -105,6 +122,45 @@ fn apply_one(text: &mut [u8], site_base: u64, r: &AvceReloc, target: u64) -> Res
         // (`S + A - P`, then >> 2), the encoding the hardware branches on.
         // The 4-byte word already holds the `BL` opcode (0x94…), written by
         // Cranelift with a zero immediate, so only imm26 is replaced.
+        // AArch64 page-relative data reference: `ADRP` holds the page
+        // difference `Page(S+A) - Page(P)` in `immlo`/`immhi`, 21 signed bits
+        // counting 4 KiB pages (±4 GiB). The instruction's opcode and `Rd`
+        // stay; only the immediate is replaced.
+        "Arm64AdrPrelPgHi21" => {
+            if off % 4 != 0 {
+                return Err(CellError::Link(format!(
+                    "Arm64AdrPrelPgHi21 site {off} is not 4-byte aligned"
+                )));
+            }
+            let site = site_base
+                .checked_add(r.offset)
+                .ok_or_else(|| CellError::Link("site address overflow".into()))?;
+            let target = (target as i128) + i128::from(r.addend);
+            let delta_pages = ((target & !0xfff) - ((site & !0xfff) as i128)) >> 12;
+            if !(-(1 << 20)..(1 << 20)).contains(&delta_pages) {
+                return Err(CellError::Link(format!(
+                    "Arm64AdrPrelPgHi21 page distance {delta_pages} from {site:#x} to \
+                     {target:#x} is outside the ±4 GiB an ADRP can reach"
+                )));
+            }
+            let imm = delta_pages as i32 as u32;
+            let word = read32(text, off)?;
+            let word = (word & 0x9F00_001F) | (((imm >> 2) & 0x7_FFFF) << 5) | ((imm & 3) << 29);
+            write32(text, word.to_le_bytes())
+        }
+        // AArch64 `ADD` immediate: the low 12 bits of `S + A`, unscaled.
+        "Arm64AddAbsLo12Nc" => {
+            if off % 4 != 0 {
+                return Err(CellError::Link(format!(
+                    "Arm64AddAbsLo12Nc site {off} is not 4-byte aligned"
+                )));
+            }
+            let target = (target as i128) + i128::from(r.addend);
+            let imm12 = (target as u64) & 0xFFF;
+            let word = read32(text, off)?;
+            let word = (word & 0xFFC0_03FF) | ((imm12 as u32) << 10);
+            write32(text, word.to_le_bytes())
+        }
         "Arm64Call" => {
             let site = site_base
                 .checked_add(r.offset)
@@ -150,7 +206,7 @@ fn check_kind(kind: &str, arch: &str) -> Result<(), CellError> {
     let owner = match kind {
         "Abs4" | "Abs8" => return Ok(()),
         "X86PCRel4" | "X86CallPCRel4" | "X86CallPLTRel4" => "x86_64",
-        "Arm64Call" => "aarch64",
+        "Arm64Call" | "Arm64AdrPrelPgHi21" | "Arm64AddAbsLo12Nc" => "aarch64",
         "X86GOTPCRel4" | "X86GOTPCRel8" | "X86CallPLTRel4GOT" => {
             return Err(CellError::Link(format!(
                 "relocation kind {kind} needs GOT/PLT indirection the cell format does not carry"
@@ -355,6 +411,7 @@ mod tests {
         // Provider: `mov eax, 7; ret` under the name give_seven.
         let provider_avce = AvceDoc {
             arch: "x86_64".into(),
+            data: vec![],
             functions: vec![AvceFn {
                 name: "give_seven".into(),
                 body: vec![0xB8, 0x07, 0x00, 0x00, 0x00, 0xC3],
@@ -365,6 +422,7 @@ mod tests {
         // Owner: `call give_seven; ret` — rel32 slot at offset 1.
         let owner_avce = AvceDoc {
             arch: "x86_64".into(),
+            data: vec![],
             functions: vec![AvceFn {
                 name: "caller".into(),
                 body: vec![0xE8, 0x00, 0x00, 0x00, 0x00, 0xC3],
@@ -451,6 +509,7 @@ mod tests {
     fn unresolved_symbol_is_a_hard_error() {
         let owner_avce = AvceDoc {
             arch: "x86_64".into(),
+            data: vec![],
             functions: vec![AvceFn {
                 name: "caller".into(),
                 body: vec![0xE8, 0x00, 0x00, 0x00, 0x00, 0xC3],
@@ -477,6 +536,7 @@ mod tests {
     fn unsupported_reloc_kind_is_a_hard_error() {
         let owner_avce = AvceDoc {
             arch: "x86_64".into(),
+            data: vec![],
             functions: vec![AvceFn {
                 name: "caller".into(),
                 body: vec![0xE8, 0x00, 0x00, 0x00, 0x00, 0xC3],
@@ -504,6 +564,7 @@ mod tests {
         // at offset 1 targets the provider's call_helper.
         let owner_avce = AvceDoc {
             arch: "x86_64".into(),
+            data: vec![],
             functions: vec![
                 AvceFn {
                     name: "helper".into(),
@@ -527,6 +588,7 @@ mod tests {
         // owner's helper. Its text must be patched for that to work.
         let provider_avce = AvceDoc {
             arch: "x86_64".into(),
+            data: vec![],
             functions: vec![AvceFn {
                 name: "call_helper".into(),
                 body: vec![0xE8, 0x00, 0x00, 0x00, 0x00, 0xC3],
@@ -588,6 +650,7 @@ mod tests {
     fn arm64_call_is_a_bl_with_a_word_offset() {
         let owner_avce = AvceDoc {
             arch: "aarch64".into(),
+            data: vec![],
             functions: vec![AvceFn {
                 name: "caller".into(),
                 // bl #0 ; ret
@@ -603,6 +666,7 @@ mod tests {
         };
         let provider_avce = AvceDoc {
             arch: "aarch64".into(),
+            data: vec![],
             functions: vec![AvceFn {
                 name: "callee".into(),
                 // ret
@@ -654,6 +718,7 @@ mod tests {
         for (arch, kind) in [("aarch64", "X86CallPCRel4"), ("x86_64", "Arm64Call")] {
             let avce = AvceDoc {
                 arch: arch.into(),
+                data: vec![],
                 functions: vec![AvceFn {
                     name: "caller".into(),
                     body: vec![0x00; 8],
@@ -684,6 +749,7 @@ mod tests {
     fn an_arm64_call_beyond_128_mib_is_a_hard_error() {
         let avce = AvceDoc {
             arch: "aarch64".into(),
+            data: vec![],
             functions: vec![AvceFn {
                 name: "caller".into(),
                 body: vec![0x00, 0x00, 0x00, 0x94],
@@ -714,10 +780,71 @@ mod tests {
         );
     }
 
+    /// A string-literal reference: `ADRP` + `ADD` against a data symbol. The
+    /// page difference counts 4 KiB pages and the ADD carries the low 12 bits
+    /// of the *real* address, so the pair lands on the data region the cell
+    /// mapped — the same two instructions rustc emits for `&"literal"`.
+    #[test]
+    fn arm64_adrp_add_pair_points_at_the_data_symbol() {
+        let owner_avce = AvceDoc {
+            arch: "aarch64".into(),
+            functions: vec![AvceFn {
+                name: "main".into(),
+                // adrp x8, #0 ; add x8, x8, #0 ; ldrb w0, [x8] ; ret
+                body: vec![
+                    0x08, 0x00, 0x00, 0x90, 0x08, 0x01, 0x00, 0x91, 0x00, 0x01, 0x40, 0x39, 0xC0,
+                    0x03, 0x5F, 0xD6,
+                ],
+                relocs: vec![
+                    crate::cell_builder::AvceReloc {
+                        offset: 0,
+                        addend: 0,
+                        kind: "Arm64AdrPrelPgHi21".into(),
+                        symbol: ".rodata".into(),
+                    },
+                    crate::cell_builder::AvceReloc {
+                        offset: 4,
+                        addend: 0,
+                        kind: "Arm64AddAbsLo12Nc".into(),
+                        symbol: ".rodata".into(),
+                    },
+                ],
+            }],
+            data: vec![crate::cell_builder::AvceData {
+                name: ".rodata".into(),
+                bytes: b"hello".to_vec(),
+            }],
+            imports: vec![],
+        };
+        let cell = make_cell(&owner_avce);
+        let view = CellView::parse(&cell).unwrap();
+        // Base ends 8 bytes before a page, and the 16-byte body pushes the
+        // data region to the next page at `…1008`: the page difference is 1
+        // and the low 12 bits are 8.
+        let base = 0x1000_0FF8u64;
+        let image = link(&view, base, &[]).unwrap();
+        assert_eq!(
+            u32::from_le_bytes(image.text[0..4].try_into().unwrap()),
+            0xB000_0008,
+            "ADRP x8 with a page difference of 1"
+        );
+        assert_eq!(
+            u32::from_le_bytes(image.text[4..8].try_into().unwrap()),
+            0x9100_2108,
+            "ADD x8, x8, #8 (the data address's low 12 bits)"
+        );
+        assert_eq!(
+            image.symbols.get(".rodata"),
+            Some(&(base + 16)),
+            "the data symbol is at the start of the data region"
+        );
+    }
+
     #[test]
     fn abs8_reloc_patches_full_address() {
         let owner_avce = AvceDoc {
             arch: "x86_64".into(),
+            data: vec![],
             functions: vec![AvceFn {
                 name: "grabber".into(),
                 body: vec![0x48, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0, 0xC3], // movabs rax, imm64; ret
@@ -732,6 +859,7 @@ mod tests {
         };
         let provider_avce = AvceDoc {
             arch: "x86_64".into(),
+            data: vec![],
             functions: vec![AvceFn {
                 name: "data_blob".into(),
                 body: vec![0x00, 0x01, 0x02, 0x03],

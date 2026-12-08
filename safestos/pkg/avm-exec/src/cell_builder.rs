@@ -12,8 +12,10 @@
 //! 0x28      4 bytes   Capability table length N
 //! 0x2C      N bytes   Cedar capability table (JSON)
 //! 0x2C+N    4 bytes   Text-section length M (page-aligned to 0x1000)
-//! …         M bytes   Machine code: function bodies concatenated and
-//!                     zero-padded to the page boundary
+//! …         M bytes   Machine code: function bodies concatenated, then the
+//!                     data region, zero-padded to the page boundary
+//! …         4 bytes   Data-region start D (version 3 only; offsets < D are
+//!                     code, offsets >= D are data or padding)
 //! …         K bytes   "Constant pool & relocation table":
 //!                       u32 symdef_count, each { name, u64 text_off, u32 len }
 //!                       u32 import_count,  each { name }
@@ -23,10 +25,14 @@
 //! ```
 //!
 //! Version 2 replaces the 64-byte Ed25519 trailer with ML-DSA-65 (FIPS 204).
-//! Version-1 cells still *parse* (their 64-byte trailer is recognised) so old
-//! bytes can be inspected, but [`CellView::verify_signature`] refuses them:
-//! this build has no Ed25519 verifier and does not pretend an unchecked
-//! signature holds.
+//! Version 3 adds the `data_start` field above: a cell may carry read-only
+//! data (a string literal, a constant table) alongside the function bodies,
+//! because a flat image without a data region could not describe an object
+//! that holds one. `data_start` is the boundary the verifier needs: nothing
+//! at or after it is treated as an instruction. Version-1 cells still *parse*
+//! (their 64-byte trailer is recognised) so old bytes can be inspected, but
+//! [`CellView::verify_signature`] refuses them: this build has no Ed25519
+//! verifier and does not pretend an unchecked signature holds.
 //!
 //! The spec names the K region but leaves its internals to the
 //! implementation; the grammar above is this implementation's design,
@@ -43,7 +49,10 @@ use ml_dsa::{
 use std::fmt;
 
 pub const AVMC_MAGIC: [u8; 4] = [0x41, 0x56, 0x4D, 0x43]; // read as LE u32 = 0x41564D43
-pub const AVMC_VERSION: u16 = 2;
+pub const AVMC_VERSION: u16 = 3;
+/// The previous ML-DSA-65 layout (no data region). Still parsed, because
+/// cells built before version 3 remain valid images to execute.
+pub const AVMC_VERSION_V2: u16 = 2;
 pub const PAGE: usize = 4096;
 /// ML-DSA-65 signature trailer (FIPS 204), current format.
 pub const SIG_LEN: usize = 3309;
@@ -102,10 +111,20 @@ pub struct AvceFn {
     pub relocs: Vec<AvceReloc>,
 }
 
+/// A read-only data blob the cell carries beside its functions. The name is
+/// the symbol a relocation refers to; the bytes are laid out after the code
+/// and are not scanned as instructions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AvceData {
+    pub name: String,
+    pub bytes: Vec<u8>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AvceDoc {
     pub arch: String,
     pub functions: Vec<AvceFn>,
+    pub data: Vec<AvceData>,
     pub imports: Vec<String>,
 }
 
@@ -168,9 +187,9 @@ pub fn parse_avce(bytes: &[u8]) -> Result<AvceDoc, CellError> {
         return Err(CellError::Parse(format!("bad AVCE magic {magic:#010x}")));
     }
     let version = r.u16()?;
-    if version != 1 {
+    if version != 1 && version != 2 {
         return Err(CellError::Parse(format!(
-            "AVCE version {version} unsupported"
+            "AVCE version {version} unsupported (known: 1, 2)"
         )));
     }
     let arch = r.bytes_str()?;
@@ -211,6 +230,25 @@ pub fn parse_avce(bytes: &[u8]) -> Result<AvceDoc, CellError> {
         }
         functions.push(AvceFn { name, body, relocs });
     }
+    // Version 2 adds the data region between the functions and the imports;
+    // version 1 containers have none.
+    let mut data = Vec::new();
+    if version >= 2 {
+        let ndata = r.u32()? as usize;
+        if ndata > 1 << 20 {
+            return Err(CellError::Parse("data count absurd".into()));
+        }
+        data = Vec::with_capacity(ndata.min(4096));
+        for _ in 0..ndata {
+            let name = r.bytes_str()?;
+            let blen = r.u32()? as usize;
+            let bytes = r.take(blen)?.to_vec();
+            if bytes.is_empty() {
+                return Err(CellError::Parse(format!("data symbol {name} has no bytes")));
+            }
+            data.push(AvceData { name, bytes });
+        }
+    }
     let nimports = r.u32()? as usize;
     let mut imports = Vec::with_capacity(nimports.min(1 << 20));
     for _ in 0..nimports {
@@ -225,6 +263,7 @@ pub fn parse_avce(bytes: &[u8]) -> Result<AvceDoc, CellError> {
     Ok(AvceDoc {
         arch,
         functions,
+        data,
         imports,
     })
 }
@@ -246,6 +285,10 @@ pub struct CellView<'a> {
     pub drv_hash: [u8; 32],
     pub capability_table: serde_json::Value,
     pub text: &'a [u8],
+    /// First offset of the data region. Code occupies `0..data_start`; data
+    /// and the page padding after it occupy `data_start..text.len()`. For a
+    /// version-2 cell (no data region) this is the whole text length.
+    pub data_start: usize,
     pub symdefs: Vec<SymDef>,
     pub imports: Vec<String>,
     pub relocs: Vec<AvceReloc>,
@@ -288,11 +331,11 @@ impl<'a> CellView<'a> {
         }
         let version = r.u16()?;
         let sig_len = match version {
-            AVMC_VERSION => SIG_LEN,
+            AVMC_VERSION | AVMC_VERSION_V2 => SIG_LEN,
             1 => LEGACY_SIG_LEN,
             other => {
                 return Err(CellError::Parse(format!(
-                    "version {other} unsupported (known: 1, {AVMC_VERSION})"
+                    "version {other} unsupported (known: 1, {AVMC_VERSION_V2}, {AVMC_VERSION})"
                 )))
             }
         };
@@ -321,6 +364,14 @@ impl<'a> CellView<'a> {
             return Err(CellError::Parse("text > 1 GiB".into()));
         }
         let text = r.take(m)?;
+        // Version 3 states where the data region begins. Version 2 has none,
+        // so the whole text is code (plus the zero padding after it).
+        let data_start = if version >= 3 { r.u32()? as usize } else { m };
+        if data_start > m {
+            return Err(CellError::Parse(format!(
+                "data region starts at {data_start}, past the {m}-byte text"
+            )));
+        }
 
         // K region: everything up to the version's signature trailer.
         let k_end = bytes.len() - sig_len;
@@ -390,6 +441,7 @@ impl<'a> CellView<'a> {
             drv_hash,
             capability_table,
             text,
+            data_start,
             symdefs,
             imports,
             relocs,
@@ -440,10 +492,10 @@ impl<'a> CellView<'a> {
     }
 
     pub fn verify_signature(&self, verifying_key: &[u8]) -> Result<(), CellError> {
-        if self.version < AVMC_VERSION {
+        if self.version < AVMC_VERSION_V2 {
             return Err(CellError::Sig(format!(
                 "cell version {} carries a legacy Ed25519 signature; this build verifies \
-                 ML-DSA-65 only, so rebuild the cell as version {AVMC_VERSION}",
+                 ML-DSA-65 only, so rebuild the cell as version {AVMC_VERSION_V2} or later",
                 self.version
             )));
         }
@@ -515,6 +567,32 @@ pub fn build_cell(spec: &BuildCell<'_>) -> Result<Vec<u8>, CellError> {
             });
         }
     }
+    // The data region begins where the function bodies end: a reloc in code
+    // can name a data symbol, and nothing at or after this offset is scanned
+    // as an instruction.
+    let data_start = text.len();
+    for d in &spec.avce.data {
+        if d.bytes.is_empty() {
+            return Err(CellError::Parse(format!(
+                "data symbol {:?} has no bytes",
+                d.name
+            )));
+        }
+        if symdefs.iter().any(|s| s.name == d.name) {
+            return Err(CellError::Parse(format!(
+                "data symbol {:?} collides with a function entry of the same name",
+                d.name
+            )));
+        }
+        let off = text.len();
+        text.extend_from_slice(&d.bytes);
+        symdefs.push(SymDef {
+            name: d.name.clone(),
+            offset: off as u64,
+            len: d.bytes.len() as u32,
+        });
+    }
+
     let real = text.len();
     let m = real
         .checked_add(PAGE - 1)
@@ -534,6 +612,7 @@ pub fn build_cell(spec: &BuildCell<'_>) -> Result<Vec<u8>, CellError> {
     b.extend_from_slice(&cap_bytes);
     b.extend_from_slice(&(m as u32).to_le_bytes());
     b.extend_from_slice(&text);
+    b.extend_from_slice(&(data_start as u32).to_le_bytes());
 
     // K region.
     b.extend_from_slice(&(symdefs.len() as u32).to_le_bytes());
@@ -576,6 +655,7 @@ mod tests {
                 body: vec![0xB8, 0x07, 0x00, 0x00, 0x00, 0xC3],
                 relocs: vec![],
             }],
+            data: vec![],
             imports: vec![],
         }
     }
@@ -712,6 +792,62 @@ mod tests {
                 "cut {cut} must fail"
             );
         }
+    }
+
+    /// Version 3 carries a data region after the code: `data_start` names the
+    /// boundary, the symdef table contains the data symbol, and the bytes ride
+    /// in the text so one mapping holds both.
+    #[test]
+    fn a_data_region_is_carried_after_the_code_and_located_by_data_start() {
+        let doc = AvceDoc {
+            arch: "x86_64".into(),
+            functions: vec![AvceFn {
+                name: "run".into(),
+                body: vec![0xB8, 0x07, 0x00, 0x00, 0x00, 0xC3],
+                relocs: vec![],
+            }],
+            data: vec![AvceData {
+                name: ".rodata.msg".into(),
+                bytes: b"hello cell".to_vec(),
+            }],
+            imports: vec![],
+        };
+        let seed = [4u8; 32];
+        let cell = build_cell(&BuildCell {
+            drv_hash: [2u8; 32],
+            capability_table: &serde_json::json!([]),
+            avce: &doc,
+            signing_seed: &seed,
+        })
+        .unwrap();
+        let view = CellView::parse(&cell).unwrap();
+        assert_eq!(view.version, AVMC_VERSION);
+        assert_eq!(view.data_start, 6, "data begins after the one body");
+        assert_eq!(
+            &view.text[view.data_start..view.data_start + 10],
+            b"hello cell"
+        );
+        assert_eq!(view.symdef("run").unwrap().offset, 0);
+        assert_eq!(view.symdef(".rodata.msg").unwrap().offset, 6);
+        assert_eq!(view.code_len(), 16, "code plus data, no page padding");
+        view.verify_signature(&verifying(&seed)).unwrap();
+
+        // A data symbol with the same name as a function cannot describe two
+        // ranges under one name.
+        let collision = AvceDoc {
+            data: vec![AvceData {
+                name: "run".into(),
+                bytes: vec![1, 2, 3, 4],
+            }],
+            ..doc
+        };
+        assert!(build_cell(&BuildCell {
+            drv_hash: [2u8; 32],
+            capability_table: &serde_json::json!([]),
+            avce: &collision,
+            signing_seed: &seed,
+        })
+        .is_err());
     }
 
     #[test]

@@ -8,10 +8,10 @@
 //! and revocation all apply — nothing in this object touches a path or a file
 //! descriptor.
 //!
-//! The name arrives as an argument rather than as a string literal because a
-//! literal lives in `.rodata`, and the flat cell format carries function
-//! bodies, not data sections. The translator would refuse the ADRP/ADD pair
-//! rather than mistranslate the reference.
+//! The name arrives as an argument rather than as a string literal to keep
+//! this object's shape minimal (one import, one relocation). A literal now
+//! works too — `RustStr.rs` exercises it, and the cell carries the `.rodata`
+//! bytes as a data symbol.
 //!
 //! `black_box` keeps rustc from turning the call into a tail `b`
 //! (`R_AARCH64_JUMP26`), which the cell linker does not apply.

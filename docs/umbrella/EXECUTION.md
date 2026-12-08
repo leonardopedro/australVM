@@ -4226,10 +4226,11 @@ as `free(): invalid size` at teardown. The guest now saves `x30` on the stack. T
 foreign function, a capability verb included, so claiming `proven` there would
 be false.
 
-**Still open:** a `cap-std`-crate object (data-section `ADRP/ADD`/GOT
-relocations), and trampolines for architectures other than
-`aarch64`/`x86_64`, remain unmeasured. A Rust object's capability import now
-resolves to the host handle — see the 2026-12-08 section below.
+**Still open:** a `cap-std`-crate object (now measured: it is not a
+data-location problem — see the 2026-12-08 data-region section below), and
+trampolines for architectures other than `aarch64`/`x86_64`. A Rust object's
+capability import now resolves to the host handle — see the 2026-12-08
+sections below.
 
 ### U26 — a pre-built object as a cell (2026-12-08)
 
@@ -4253,10 +4254,12 @@ types. The arch comes from `e_machine`; only `aarch64` and `x86_64` have cell
 codes.
 
 Measured on this `aarch64` host: `cargo test --offline -p avm-exec --lib
-object_avce` → **9 passed** (a constant body; an undefined call becoming an
-import; a local call through a section symbol with the offset moved out of the
-addend; refusals for an unsupported type, a data target, an alias, a
-non-relocatable ELF, an unknown machine and truncation).
+object_avce` → **12 passed** at the data-region step (a constant body; an
+undefined call becoming an import; a local call through a section symbol with
+the offset moved out of the addend; a referenced `.rodata` string; a data
+symbol's offset folding into the addend; refusals for an unsupported type, a
+data target, a writable section, an alias, a non-relocatable ELF, an unknown
+machine and truncation).
 `examples/cps-worker-cell/run-rust.sh` compiles `RustConst.rs` to a 1 048 B
 object, translates it to one 12-byte body with 0 imports and 0 relocations,
 builds a 7 487 B signed cell, and `load --exec cps_worker` reports
@@ -4319,9 +4322,60 @@ same way with the kernel's error. `cargo test --offline --test cps_worker_image`
 and reports `this CPU does not advertise bti in /proc/cpuinfo`, while a host
 that grants BTI still requires `bti=on`.
 
-**Still open:** data-section relocations (`ADRP/ADD`, GOT) and therefore a
-`cap-std`-crate object compiled from source, and trampolines outside
+**Still open:** GOT-mediated data and a `cap-std`-crate object compiled from
+source (measured in the next section), and trampolines outside
 `aarch64`/`x86_64`.
+
+### U26 — a Rust string literal read from the cell (2026-12-08)
+
+A flat cell carried function bodies only, so rustc's `&"literal"` — the
+`ADRP`/`ADD` pair against `.rodata` — was refused. The format now distinguishes
+code from data:
+
+- **Cell version 3.** The text region is `code || data || page padding`, and
+the header carries `data_start`. The verifier pad-checks and scans only
+`0..data_start`; a data symdef is not an entry, and data bytes that happen to
+look like `svc` or a branch are not instructions. Version-2 cells still parse
+(`data_start` is the whole text). `AVCE` version 2 carries the data list
+between the functions and the imports.
+- **Linker.** Two aarch64 kinds: `Arm64AdrPrelPgHi21` writes the page
+difference into an `ADRP`'s `immlo`/`immhi`, and `Arm64AddAbsLo12Nc` writes
+`(S + A) & 0xfff` into an `ADD` immediate. Both preserve the opcode and `Rd`.
+- **Translator.** A relocation may target a **referenced** read-only
+allocatable `PROGBITS` section; that section becomes one data symbol, and a
+data symbol's own `st_value` folds into the addend. Writable sections,
+sections that carry their own relocations, and unreferenced data are handled
+honestly: referenced-but-writable and self-relocated are refused by name;
+unreferenced sections are not carried.
+
+Measured on this `aarch64` host: `cargo test --offline -p avm-exec --lib
+object_avce` → **12 passed**; the linker and verifier gained the ADRP/ADD and
+"data is not code" cases. `examples/cps-worker-cell/RustStr.rs` is 1 464 B and
+translates to `functions=1 data=1 imports=1 relocations=3` (the `.rodata`
+symbol plus `ADRP`+`ADD`+`CALL26`); `rust-str.avm` is 7 796 B and
+`load --cap-read 0x10400000 --cap-root <dir> --exec cps_worker` reports
+`x0=11` **without** `--cap-name`, so the name pointer is inside the mapped
+cell and the worker's range check admits it. `run-rust.sh` exits 0 with the
+new section in place.
+
+**Still open:** GOT-mediated data, writable data, pointer-table data sections,
+and an `ADRP` target more than ±4 GiB away.
+
+### U26 — a real `cap-std` object: measured, still not a cell (2026-12-08)
+
+With data relocations landed, the remaining question was whether a real
+`cap-std` crate object could now become a cell. Measured, not assumed: a crate
+(`cap-std 3.4.6`, `crate-type = ["staticlib"]`, `panic = "abort"`, one
+`Dir::from_raw_fd(...).open("probe.txt")`) builds offline; `ld -r` on its 455
+archive members gives a 24 745 480 B `ET_REL` with **4 633** `STT_FUNC`,
+**18** TLS, **178** undefined symbols, **971** writable and **3 516** read-only
+allocatable sections. `avce-from-object` refuses it at
+`CString::into_c_string` aliasing `into_boxed_c_str` (an `ld -r` merge a flat
+symdef table cannot describe). Behind that refusal the mismatch is structural:
+a cell has no writable data, no TLS and no GOT, and `verify_cell` refuses the
+supervisor calls std's I/O path contains. Turning that object into a cell
+would require a general libc/std sandbox, which U26's scope explicitly
+excludes. The limit stays open with this measurement attached.
 
 ### U27 — platform metadata validated per fact; two-host parity not measured (2026-12-06)
 
