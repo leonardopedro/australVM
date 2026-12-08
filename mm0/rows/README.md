@@ -109,14 +109,23 @@ state P6 rather than inventing a bound.
   type-level annotation would have to become a runtime value to survive), and
   `bytes`/`ghost_bytes` are the serialized lengths. The script refuses the row
   when the two differ: that difference *is* an annotation reaching codegen.
-* `coverage` — the denominator each producer measured, per clause. `loops`
-  states `visited` (every `while` a shape-only traversal found), `rows` (those
-  whose endpoints are literals) and `uncountable` (the rest, which produce no
-  row by design); `visited = rows + uncountable` must hold. `releases` states
-  the release `sites` the lowering emitted and the `rows` that name them — a
-  value released twice is one row, so `rows <= sites`. `erasures`/`enclosures`
-  state their row count. The producers raise `RefinementRows.Incomplete` when a
-  walk visited fewer subjects than the shape-only traversal found, and
+* `coverage` — the denominator each producer measured, per clause, taken from
+  a traversal *other than* the one that produced the rows. `loops` states
+  `visited` (`RefinementRows.count_loops`'s figure: every `while` the shape-only
+  walk found — never the producing walk's own counter), `rows` (those whose
+  endpoints are literals) and `uncountable` (that walk's figure minus the rows,
+  which produce none by design); `visited = rows + uncountable` must hold.
+  `releases` states the release `sites` — `count_discards`'s count of the
+  lowering's `Discard` statements, refused unless the producing walk saw the
+  same number — and the `rows` that name them; a value released twice is one
+  row, so `rows <= sites`. `erasures` states `count_passes`'s population: a pass
+  is one row exactly when the build has something to serialize, and the
+  annotated and stripped builds must have the same function population to be
+  compared at all. `enclosures` states the number of `§6` range goals the
+  Liquid leg *stated* (`LiquidConstraints.generate`'s goal list), not the
+  declarations the rows are shaped from, so a declaration the leg never stated
+  cannot be reported as a row. The producers raise `RefinementRows.Incomplete`
+  when a walk visited fewer subjects than the independent traversal found, and
   `scripts/refinement-ledger-rows` re-derives the arithmetic, so a build that
   emits fewer rows than it accounted for is refused rather than shipped as a
   shorter claim. A non-empty row group with no `coverage` entry is refused, and
