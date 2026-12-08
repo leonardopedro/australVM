@@ -25,6 +25,14 @@ set -u
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 SOURCES="$ROOT/target/pkg-sources"
 STORE="$ROOT/target/pkg-store"
+# `init` creates the prefix layout, and the profile default (`/usr/local`) is
+# not writable for an unprivileged user — the CI runner and this host are both
+# unprivileged, so a chain without a prefix stops at `init` with "cannot create
+# the prefix layout". The chain builds and hydrates cells in the store and never
+# installs, so it only needs a writable prefix; it is constant across work roots
+# so nothing a derivation key could name differs between the two runs the job
+# compares.
+PREFIX="$ROOT/target/pkg-prefix"
 SYSROOT="$SOURCES/sysroot"
 PLAN="$SOURCES/plan.json"
 SCRIPTS="$ROOT/scripts/pkg-stages"
@@ -67,7 +75,7 @@ if [ ! -f "$SYSROOT/.avm-sysroot-ok" ]; then
     fi
 fi
 
-"$AVM_PKG" --store "$STORE" init >/dev/null || exit 2
+"$AVM_PKG" --store "$STORE" --prefix "$PREFIX" init >/dev/null || exit 2
 for spec in \
     "tcc-0.9.27.tar.bz2 tcc 0.9.27" \
     "musl-1.2.5.tar.gz musl 1.2.5" \

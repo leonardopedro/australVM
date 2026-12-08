@@ -8,7 +8,9 @@ enforcement, and production hardening is consolidated in
 [acceptance matrix](../docs/umbrella/TEST_MATRIX.md), and
 [execution record](../docs/umbrella/EXECUTION.md). When a run fails, start with
 the [stage-by-stage troubleshooting guide](../docs/umbrella/TROUBLESHOOTING.md):
-`umbrella doctor` first, then the stage the message names.
+`umbrella doctor` first, then the stage the message names. Version, reload,
+revocation, rollback and effect-uncertain decisions are in the
+[ABI compatibility runbook](../docs/umbrella/ABI_COMPAT.md).
 
 > **Paused work:** Bend-language integration
 > ([`../PLAN_umbrella_bend.md`](../PLAN_umbrella_bend.md)) is paused and out of

@@ -10,6 +10,16 @@
 #   * exit 2 when the API cannot be asked, so a refused request is a gap in
 #     this check, not a claim that the lane is fine.
 #
+# A red scheduled run whose lane has since been exercised successfully is not
+# red now: the lane also runs on pushes, so a later successful run of the same
+# workflow supersedes it, and the check reads `pending-green` (exit 0) instead of
+# failing every push until the next Monday. The schedule's own proof is still
+# the next scheduled run, so the verdict never reads `green`; the extra request
+# it costs is spent only when the newest scheduled run is red. Measured
+# 2026-12-07: `47846994840` (red on the `cache_key` compile break) + push run
+# `47871209893` (green) → `pending-green`, exit 0, where the same state used to
+# exit 1 on every push.
+#
 # There are two weekly lanes since the cost split (the Miri/ASan lane in
 # `umbrella-weekly.yml` and the fuzz job in `umbrella-fuzz.yml`), so both
 # schedules are checked; one cron per file is the only way each job's

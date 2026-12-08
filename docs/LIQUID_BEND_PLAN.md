@@ -1158,7 +1158,8 @@ an affine foreign result that cannot be used twice, and a control makes
 admission permissive and requires exactly the copy-admission refusal to flip
 while an unmodelled call stays refused. `python3
 scripts/live-erased-check` runs the suite, the controls (seven since L14.3)
-and the relation, and `make test` depends on it.
+and the relation, and `make test-drift` depends on it (`make test` is the
+suite alone since 2026-12-07).
 
 **Agreement with the small positive L12 corpus (2026-12-03, measured).** The
 model's accepted shapes are the ones the compiler's dependent/index suites
@@ -1289,7 +1290,7 @@ correspondence for this core), `dead_argument_is_uncounted`,
 every theorem to `#print axioms` (only `propext`, reached through structural
 induction), and its `--selftest` requires a dropped audit line and an injected
 `sorry` to be refused; absent lean and nix it is a `[gap]`. `make live-erased`
-(and so `make test`) now runs it after the model.
+(and so `make test-drift`) now runs it after the model.
 
 **Step 2 (2026-12-03)** adds the typed core's operational half in the same
 file, `namespace Typed`: a first-order type language (`data`, `fn q A B`,

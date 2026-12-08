@@ -318,7 +318,7 @@ lane as required cases, so neither can silently shrink:
 | `SUITE_SCALAR_ABI` | `cargo test --test scalar_abi --release` (U11 scalar encoding across the C ABI) | 6 |
 | `SUITE_UMBRELLA_INTERFACE` | `cargo test --test interface` (U10 descriptor + generated wrapper typecheck) | 7 |
 | `SUITE_CAPSTD` | `cargo test --features test-stubs,capstd --test capstd_tests --release` (B10/D09 instance capabilities) | 6 |
-| `SUITE_PROCESS` | `cargo test --lib process::tests` (U06 bounded child runner; 8 since U06b added the capture-limit and orphan-pipe cases) | 8 |
+| `SUITE_PROCESS` | `cargo test --lib process::tests` (U06 bounded child runner; 9: U06b's capture-limit and orphan-pipe cases plus the `child_helper` entry point the cases re-exec) | 9 |
 
 `SUITES` entries now carry a fourth field saying whether the run uses
 `--release`. The bridge suites keep `--release` (they reuse existing release
@@ -2053,11 +2053,33 @@ mode, the compiler binary's bytes, every source file's bytes in the **derived
 leaf-first order** (which carries both the sources and their import graph), and
 — when a build is authorized — the provider crate tree, the explicit build
 request (package, target dir, profile, features, locked/offline), the recorded
-build-affecting environment and the `cargo`/`rustc` version report. A project
+build-affecting environment, the `cargo`/`rustc` version report, every path
+dependency the crate and workspace manifests reach, the workspace `Cargo.lock`,
+and each build script's declared rerun inputs. A project
 document defaults the cache to `<project dir>/.umbrella-cache`;
 `--cache-dir <dir>` overrides it, and a run with no project document keeps the
 cache off. The artifact event still carries
 `"cache": "hit"|"miss"|"invalid"|"disabled"` and the key.
+
+**Path dependencies and build-script inputs (2026-12-07).** The provider tree
+alone is not the build. After hashing the crate directory, the key walks every
+`Cargo.toml` it contains (and every manifest of a discovered dependency) and
+follows `path = "..."` entries from `[dependencies]`, `[dev-dependencies]`,
+`[build-dependencies]` and each `[target.<cfg>]` copy, recursively and
+cycle-safe, hashing each dependency's tree outside the crate directory. A
+`{ workspace = true }` entry resolves through the nearest ancestor
+`[workspace.dependencies]`, and that workspace's `Cargo.lock` is hashed when it
+sits above a member directory. Build scripts are read, not run: the literal
+`cargo:rerun-if-changed=` files and directories are hashed (relative to the
+package, an absent one recorded as absent, so creating it is a new key) and
+`cargo:rerun-if-env-changed=` names are hashed by current value (presence
+included). Paths that resolve inside the crate tree are skipped because the
+tree hash already covers them, and `hash_root` never follows a symlink. What is
+still not covered: registry crates (their bytes are not in the tree; cargo's
+checksums pin them by version) and a build-script input the script composes at
+run time (`format!`/environment interpolation is skipped) — the artifact's own
+digest and a project's `library_sha256` remain the authority for that residue,
+which the cache event states rather than hiding.
 
 **The hit is bytes, not an admission.** The cache sits before
 `trust::verify_before_build`/`verify_before_load`/`verify_artifact`,
@@ -2071,23 +2093,43 @@ function/export counts must be non-zero, and the recorded module list must
 equal the requested one; the provider and adapter copies are re-hashed against
 their records. Files are written aside and renamed into place, so a reader sees
 no entry or a complete one, and two writers of one key agree because equal
-inputs produce equal bytes. A refused entry is reported and the bad half is
+inputs produce equal bytes. Concurrent invocations that share a cache directory
+are serialised per key: the whole lookup→compile→store sequence holds an
+exclusive advisory lock on `<cache>/<key>/.lock` (`cache::EntryLock`,
+`std::fs::File::lock`), so one process populates a key and a second that
+computed the same inputs waits and reads a hit, and a refusal's `invalidate`
+cannot interleave with another writer's store. The lock is advisory — the
+renames remain the corruption defense — and no claim is made for a filesystem
+that does not carry locks. A refused entry is reported and the bad half is
 removed (`invalidate` / `invalidate_provider`) before the fresh artifact is
 stored — the failing test exposed that a refusal which left the bytes behind
 repeated forever and recompiled on every run.
 
-**Measured.** `cargo test --offline --lib cache::` → **6 passed** (the original
-round trip / digest refusals / missing-entry cases, plus provider copy round
-trip and corrupt-copy refusal, a key that moves on an edited provider crate or
-build request and differs from a run with no provider, and an adapter digest
-that moves with the generation plus store/load by digest).
-`cargo test --offline --test cache` → **7 passed**: the compiler is a script
+**Measured.** `cargo test --offline --lib cache::tests` → **9 passed** (the
+original round trip / digest refusals / missing-entry cases, plus provider copy
+round trip and corrupt-copy refusal, a key that moves on an edited provider
+crate or build request and differs from a run with no provider, an adapter
+digest that moves with the generation plus store/load by digest, and the two
+new cases: `the_key_covers_a_path_dependency_outside_the_crate_dir` edits
+`../dep/src/lib.rs` and requires a new key while a file beside the dependency
+leaves it unchanged, and `the_key_covers_a_build_scripts_rerun_inputs` edits a
+`cargo:rerun-if-changed=../shared/asset.txt` target and requires a new key while
+a sibling the script does not name leaves it unchanged, and removing the
+watched file is a new key again). With either discovery removed the matching
+test fails, so both are measured rather than decorative.
+`cargo test --offline --test cache` → **9 passed**: the compiler is a script
 that embeds a run counter and writes a fixed adapter document, so the warm test
 asserts the counter stays at 1 and the artifact is byte-identical; an edited
 source, an edited `import` line, a re-written compiler binary and the liquid
 mode each move the key and recompile; a truncated entry is reported as
-`Invalid` and the next run is warm again; with no cache directory every run
-compiles. `cargo test --offline --test entry` → **12 passed**, including
+`Invalid` and the next run is warm again; an entry whose record has not been
+renamed into place yet (the intermediate state `store` leaves between its two
+renames) is a `Miss`, not a corrupt entry, and the rebuild completes it; eight threads
+start on one key against a compiler that sleeps 0.1 s, and exactly one miss and
+seven hits are reported with the run counter at 1 and the shared entry
+re-validating afterwards (with the lock acquire disabled the same test reports
+eight misses, so the assertion measures the lock); with no cache directory
+every run compiles. `cargo test --offline --test entry` → **12 passed**, including
 `a_project_run_warms_a_project_relative_front_end_cache`: two runs of the real
 binary with no `--cache-dir` write `<project dir>/.umbrella-cache`, the first
 lands in the recording front-end's log once, the second reports
@@ -2125,25 +2167,40 @@ unit tests, not by a measured cold/warm provider build through the binary (only
 the front-end warm path is measured end to end), so the adapter-crate reuse
 assumes one adapter build per process — a second build in the same process
 mints a new generation and therefore a new key; the provider key hashes what
-umbrella can see (crate tree, request, environment, toolchain) and deliberately
-not the cargo registry, path dependencies outside the crate directory or
-build-script inputs, so a project that pins `library_sha256` is the backstop
-that refuses stale provider bytes; the key includes each module's path and the
+umbrella can see (crate tree, request, environment, toolchain, the path
+dependencies and workspace lockfile the manifests reach, and each build
+script's declared rerun inputs) but deliberately not the cargo registry, whose
+bytes are not in the tree, and not a build-script input the script composes at
+run time, so a project that pins `library_sha256` is the backstop that refuses
+stale provider bytes; the key includes each module's path and the
 whole compiler digest, which over-invalidates on a moved tree; JIT compilation
-is still not cached; concurrent invocations sharing one cache directory are not
-tested (`RUN08`).
+is still not cached; the half-written-entry window of a shared cache directory is
+tested (a reader sees a miss, never a corrupt entry, so it cannot invalidate a
+writer's bytes), but genuinely concurrent invocations are not run against one
+cache directory (`RUN08`).
 
 ## U19 — right-scoped, rooted filesystem capabilities (2026-11-26)
 
 **What changed.** A directory capability is now an open descriptor, not a path
 the host re-resolves. `RootDir` opens the approved root once with
-`O_DIRECTORY | O_NOFOLLOW`; every operation walks the relative path one
-component at a time with `openat(..., O_NOFOLLOW)` from that descriptor, so a
-symlink swapped in between any two steps is refused by the kernel (ELOOP or
-ENOTDIR, classified as `Escape`), not followed by it. The lexical rules stay
-first — empty, absolute, NUL and `..` are refused before a syscall — but they
-are no longer the boundary. No path string is handed back to the host at any
-point.
+`O_DIRECTORY | O_NOFOLLOW`. **FS03** (2026-12-07): a non-creating operation
+asks the kernel to resolve the whole relative path from that descriptor in one
+`openat2` with `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS`,
+so an escape (`EXDEV`), a symlink at any component (`ELOOP`) and a
+`/proc/self/fd` reopen are refused by the kernel, not only by this crate's
+lexical split; a kernel without `openat2` (`ENOSYS`/`EINVAL`) falls back to the
+per-component walk with `openat(..., O_NOFOLLOW)`, where a symlink swapped in
+between any two steps is likewise refused (ELOOP or ENOTDIR, classified as
+`Escape`). The lexical rules stay first — empty, absolute, NUL and `..` are
+refused before a syscall — but they are no longer the boundary. No path string
+is handed back to the host at any point.
+
+**FS03 — external hardlinks.** A capability never creates a second name for an
+inode (there is no `link` verb), so a regular file whose `st_nlink` is above one
+is reachable from a name this root does not control. Both `read` and `write`
+refuse it (`Denied`), and the write preflight runs before `O_TRUNC`, so the
+outside inode's bytes are never truncated. `delete` and `rename` still address
+only the inside directory entry, which cannot change the other name's bytes.
 
 `FsRights` (`read`, `write`, `create`, `list`, `delete`, `rename`, parsed from
 a comma list) is what a handle carries. `InstanceCaps::new_with_grants` opens
@@ -2162,7 +2219,23 @@ documented fallback on kernels without `renameat2`).
 string is the historical all-rights grant, a table without `rights` is refused.
 `[limits] max_write_bytes` is the cumulative write quota. The project document
 adds `capabilities.rights`, `capabilities.roots` (`{ path, rights }`, relative
-to `state_dir`) and `capabilities.quota_bytes`, all validated by name. A
+to `state_dir`) and `capabilities.quota_bytes`, all validated by name.
+
+**FS08 — per-root live usage.** A root may also name a live-usage quota, which
+bounds what it *holds now* rather than the writes it has ever accepted: the
+manifest spells it as `live_quota_bytes` in the `{ root, rights, … }` table, and
+the project document as `capabilities.state_live_quota_bytes` (root 0) or
+`roots[].live_quota_bytes`. `InstanceCaps` keeps one counter per root, shared by
+every handle that names it (`root_live_usage(index)` reads it): a write charges
+`new_len − replaced_len`, so replacing a file charges only its growth; a delete
+refunds its bytes; a rename inside the root moves none; and a write refused by
+the quota restores the figure before the truncating open, so the old bytes and
+the accounting both stand. This is per capability set, not a directory scan: a
+file placed under the root by another process is invisible to it. The
+cumulative `max_write_bytes` is unchanged and still never refunds; a live quota
+follows the same swap rule as the other grants, so lowering it (or adding one
+where the old grant named none) is a narrowing and raising or dropping it is an
+escalation. A
 hot-swap may narrow these grants but not widen them: a new path, a new right on
 an existing path, a dropped quota or a larger one is refused with UK-4001.
 `revoke(handle)` and `revoke_all()` are checked before every syscall and every
@@ -2179,7 +2252,18 @@ not". The documented collision with the negated-required-length convention is
 unchanged.
 
 **Measured.** `cd safestos/cranelift && cargo test --offline
---no-default-features --features cedar,tier1-rs --lib fs_tests` → **14 passed**.
+--no-default-features --features cedar,tier1-rs --lib fs_tests` → **16 passed**
+(`a_live_quota_tracks_occupancy_and_refuses_before_replacing` fills a root to
+its bound, refuses growth before the truncating open, refunds on delete, shows a
+rename moving no bytes and a second root keeping its own figure; the FS03 case
+`an_outside_hardlink_cannot_be_read_or_written` plants a hardlink to an outside
+file, requires `Denied` from read and write, and checks the outside bytes and
+the inside name still hold the sentinel). `cargo test --offline
+--no-default-features --features cedar,tier1-rs --lib fs03_tests` → **1 passed**:
+the same normal file, symlinked parent, symlinked file, lexical escape and
+absolute path through the kernel `openat2` resolution and through the component
+walk, plus a direct `openat2` call that asserts this host's kernel resolves the
+flags (otherwise the cases would silently have taken the fallback).
 The new cases: each approved root carries its own rights and index (and a root
 outside index range is refused); a granted root cannot escape the state
 directory (lexical `..` and a symlinked root are both refused); the quota is
@@ -2193,23 +2277,41 @@ The symlink-race case runs a swapper thread that alternates a real directory
 (with `inside`) and a symlink to an outside directory for 400 reads: every read
 returns `inside` or an inside-but-empty file or a typed refusal, never the
 outside sentinel, whose bytes are unchanged afterwards. The same run measured
-`cargo test --offline --lib project::` (reduced features) → **13 passed**,
+`cargo test --offline --lib project::tests` → **23 passed** (including the live
+quota fields and a case proving the document's live quotas reach the installed
+set),
 including the new capability rights/roots/quota parse and the six malformed
 forms, and the full bridge `--lib` suite → 142 passed, 1 failed
 (`cps::a10_live_grant_tests::an_instance_context_is_the_authority_and_a_stale_one_is_refused`,
 which needs `unfer-kernel` for `uk_version` to be a declared symbol and so
 cannot pass in this reduced build).
 
-Limitations: an externally created hardlink to a file outside the root is still
-not detected (there is no `openat2` `RESOLVE_BENEATH`/inode check yet); the
-quota is one cumulative figure per instance, not a live per-root usage; the
-manifest rights and the project rights are measured at the parser and
-`InstanceCaps` level, not by a run of the umbrella binary with a capability
-document (the `distributed_io` demo names no `[grants] fs`, so it keeps the
-historical all-rights state-directory handle); `tests/capstd_tests.rs` still
-cannot be compiled here because the `netcert` binary requires `unfer-kernel`
-while the sibling `unfer` checkout is mid-merge, and `capstd` cannot be enabled
-offline on this host (uncached `cap-primitives`). AUT06, FS07 and FS08 remain.
+Limitations: the hardlink defense is a link-count refusal, so a filesystem that
+reports a synthetic count above one (some overlay or network filesystems) is
+refused rather than bypassed; the `openat2` path is the one measured on this
+host, while a kernel without it takes the component walk — held to the same
+answers by `fs03_tests`, but not exercised on this host; the live counter is this capability set's accounting, so a file another process
+places under the root (or one present before the set was built) is not counted
+until these handles replace it; the manifest rights and the project rights are
+measured at the parser and `InstanceCaps` level, and since 2026-12-07 also end
+to end through `umbrella --project`: `FS09` in `scripts/test-umbrella` runs
+`examples/modules/cap_fs/run_project.sh`, which uses the project document's
+`grants` as the call authority and its `capabilities` block as the fs/net
+authority, compares the granted read/write with the independently compiled
+`reference.rs`, requires the ungranted write to be refused (`UK-4001`) with no
+file created, reads PONG from a granted loopback dial, and requires an
+ungranted dial to return a refusal while its listener accepts zero connections.
+The oracle wants the five per-check lines in order plus exit 0, and the case's
+internal negative control requires a summary-only transcript to be rejected.
+Measured: `python3 scripts/test-umbrella --case FS09 --json` → 1 pass, 29.4 s
+(2026-12-07, aarch64; `LD_LIBRARY_PATH` must name the front-end's bridge because
+the host's `austral` has no `$ORIGIN` search path, and without it the harness
+reports the explained front-end prerequisite gap rather than a failure).
+`tests/capstd_tests.rs` still cannot be compiled here because the `netcert`
+binary requires `unfer-kernel` while the sibling `unfer` checkout is mid-merge,
+and `capstd` cannot be enabled offline on this host (uncached
+`cap-primitives`), so `AUT06`'s capstd-disabled stub test is still only a
+source-level claim. `FS07`'s removed/renamed-root cases remain.
 
 ## U20 — bounded network capabilities (2026-11-26)
 
@@ -3132,6 +3234,27 @@ since the workflow was due`, exit **1** — the missing path against the real
 API; the saved failure response still reads `red: run 7 (failure,
 cafebabe0000, …) did not succeed`, exit **1**.
 
+A red scheduled run is red only until the lane passes again, and since
+2026-12-07 the lane also passes on pushes: when the newest scheduled run's
+conclusion is not `success`, the check looks for a *later* completed run of the
+same workflow with event `push` or `schedule` that succeeded, and reads
+`pending-green` (exit 0) if it finds one — the schedule's own proof is still the
+next scheduled run, so this never reads `green`, and the lookup costs one extra
+request spent only in the red case. The ordering is compared in `verdict` (a run
+older than the red one cannot supersede it: selftest case `a success older than
+the red run does not supersede it`), and a `--json` replay stays red because the
+saved response contains no later run. Measured 2026-12-07: the fuzz lane's
+scheduled run `47846994840` (failure, `cdc9f933`, 14:52Z — the `cache_key`
+compile break) was superseded by the push run `47905972611` (success,
+`62fff70f`, 19:58Z), so `--workflow .github/workflows/umbrella-fuzz.yml
+--pending-ok` printed `pending-green: run 47846994840 (failure, …) did not
+succeed, but run 47905972611 (success, …) concluded success after it, so that red
+is stale; the next scheduled run is the schedule's own evidence` and exited
+**0**, where the same state used to exit **1** on every push; `umbrella-weekly.yml`
+still read `green` on its own scheduled run `47840715476`, and `--selftest`
+reports `14/14 verdict(s) as expected` (the two new cases are the supersession
+and the run that is later but did not pass).
+
 The enforcing job is green (run `47237975510`, head `5756b202`, job
 `144721861333` 00:41:17Z→00:41:26Z, **9 s**), and the step log needs admin
 rights, so the step also publishes its verdict as an `::notice title=umbrella
@@ -3196,7 +3319,7 @@ Verified after the fix on this host:
 
 The regression check is **`scripts/check-lockfiles`** (U25 item 1's lockfile
 half), wired into `scripts/verify-invariants` as a live check plus its selftest
-control, so `make test` reaches it through the drift controls and the
+control, so `make test-drift` reaches it through the drift controls and the
 verify-invariants CI job runs it directly. It asks `cargo metadata --locked
 --offline` of `umbrella/Cargo.toml` and `fuzz/Cargo.toml` — the same form the
 suites use, no compile — and on drift it names the lock and the regeneration
@@ -3829,7 +3952,8 @@ and `a_hardened_posture_passes_its_switches_and_its_own_audit_policy`;
 `--lib -- cache::` → **7 passed**, including
 `the_hardening_posture_and_its_audit_policy_are_part_of_the_key` (sandbox,
 totality, a deny extension and unset-vs-empty allowlist each move the key);
-`--test cache` → **7 passed** (the stored record now round-trips `hardening`).
+`--test cache` → **8 passed** (the stored record now round-trips `hardening`;
+the eighth is the half-written-entry miss above).
 
 **Limit:** no profile requests the hardening switches yet — `Hardening::none()`
 is the driver's only construction — so the seam is exercised by tests, not by a
@@ -3946,38 +4070,130 @@ simply shrank the lane, and every remaining case still passed.
 of any lane that disagrees. Measured on this tree:
 
 ```text
-census: build       31 required case(s) — pinned
+census: abi          9 required case(s) — pinned
+census: build       22 required case(s) — pinned
 census: capability   1 required case(s) — pinned
 census: cli          2 required case(s) — pinned
 census: mutation    10 required case(s) — pinned
 census: nightly      5 required case(s) — pinned
+census: package      1 required case(s) — pinned
 census: robustness   8 required case(s) — pinned
-census: 57 required case(s) across 6 lane(s) — pinned
+census: 58 required case(s) across 8 lane(s) — pinned
 ```
 
+2026-12-07: the nine adapter/ABI roundtrip suites (`SUITE_SCALAR_ABI`,
+`SUITE_UMBRELLA_SCALARS`, `…_BUFFER`, `…_TEXT`, `…_HANDLES`, `…_CHECKED`,
+`…_EITHER`, `…_EITHER_ALLOC`, `…_CALLBACKS`) moved from `build` to the `abi`
+lane, so `--lane abi` selects work instead of exiting 2. The total stays 57;
+only the per-lane pin moved (build 31→22, abi 0→9), and the PR fast-lane step
+now runs `--lane abi` as well. Measured locally:
+`--census` prints the lines above, and `--case SUITE_UMBRELLA_CHECKED` passes
+(3 tests).
+
 The negative control is a copy of the script with one `REQUIRED_CASES` entry
-removed (`SUITE_STATIC_SEAM`): it reports `census: FAIL lane 'build' has 30
-required case(s), pinned 31`, the total line `FAIL 56 … pinned 57`, and exits 1.
-The mode is a usage-free early return: it spawns nothing, so it can run before
-the bridge and the front-end exist.
+removed (`SUITE_STATIC_SEAM`): it reports `census: FAIL lane 'build' has 21
+required case(s), pinned 22`, the total line `FAIL 56 … pinned 57`, and exits
+1. The mode is a usage-free early return: it spawns nothing, so it can run
+before the bridge and the front-end exist.
 
 `.github/workflows/build-and-test.yml` now runs, after `make test` and with the
 bridge/`austral` that job built:
 
 1. `python3 scripts/test-umbrella --census`;
-2. `scripts/check-adapter-descriptors` (the U11 goldens the CPS lowering and
+2. `python3 scripts/test-umbrella --api-census` (the owned/borrowed adapter
+   API census, below);
+3. `scripts/check-verification-profile` (`D18`, below);
+4. `scripts/check-adapter-descriptors` (the U11 goldens the CPS lowering and
    umbrella's generated adapters share; `verify-invariants` measures the same
    check, but this step fails under its own name);
-3. `python3 scripts/test-umbrella --lane cli --lane build --lane capability
-   --strict`, after fetching the umbrella and adapter-runtime manifests (the
+5. `python3 scripts/test-umbrella --lane cli --lane build --lane abi --lane
+   capability --strict`, after fetching the umbrella and adapter-runtime manifests (the
    suites run `--locked --offline`), with the failing `[fail]`/`[gap]` lines
    published as an annotation.
 
+### U28 — owned/borrowed API census and D18 profile in the PR job (2026-12-06)
+
+`scripts/test-umbrella --api-census` is the ownership half of U28 item 2. It
+reads the `*_ABI_VERSION` constants `umbrella/src/interface.rs` declares and the
+`abi <transport> <version>` blocks in the committed adapter goldens, and it
+fails in four ways: a transport constant with no ownership class, a version
+outside that transport's pinned range, a descriptor block without `schema 1`, or
+a block count that disagrees with the pin. The scalar constant must also equal
+`avm_adapter_rt`'s `SCALAR_ABI_VERSION`, which is the equality that makes a
+generated wrapper linkable.
+
+The classification is the descriptor boundary, not a claim about Rust types:
+`scalar` and `buffer` are **borrowed** (by-value words; caller-owned bytes with
+a declared direction), `text` is **mixed** (`&str` in, owned `String` out), and
+`handle` is **owned** (provider keeps the allocation; the module holds a handle
+with a destructor). Measured on this tree:
+
+```text
+api-census: 9 descriptor(s) over 4 transport(s), borrowed 8 / mixed 0 / owned 1 — pinned
+```
+
+That is scalar 5, buffer 3, text 0, handle 1 from `adapters.golden`,
+`either.golden`, `result.golden` and `handles.golden`. The negative control is
+the `buffer 2` block removed from `adapters.golden`: it reports
+`transport 'buffer' has 2 descriptor(s), pinned 3` and
+`borrowed descriptor(s): 7, pinned 8`, exit 1; the file was restored and the
+census re-ran green. `text` is classified but unexercised (no text golden), so
+its zero is a pin, not coverage.
+
+`scripts/check-verification-profile` is `D18`'s end-to-end check, wired into the
+same job: required mode fails closed for a missing prover and for one that
+refuses `deterministic_goal`, optional mode exits 0 with `liquid: [gap]`, the
+complete strict profile is accepted at `9/9`, and the missing sidecar plus
+identity/authorizer mutations are refused. Measured here `exit 0` with its four
+summary lines. The script supplies its own failing and refusing `WHY3_CLI`
+fixtures, so the step needs `austral` and `modhost` (built by `make bridge`) but
+not a solver.
+
 **Gaps.** The `abi` lane named by the plan has no cases, so it is not selected —
 `test-umbrella` treats an empty selection as exit 2 rather than a green lane.
-The owned/borrowed API census, the `D18` required-verification checks and a
-touched-only `e2e` selection are not wired. The lane step is measured locally
-case by case, not as one CI run: the workflow itself is unexecuted here.
+The `e2e` lane is wired (see below) but has one optional case and runs only
+through a touched-only selection, so a branch that touches no relevant path
+runs it zero times. The lane step is measured locally case by case, not as one
+CI run: the workflow itself is unexecuted here, and the new steps are measured
+by running their commands directly.
+
+### U22/U28 — `cap_fs` runs on the checked lowering, and `e2e` is wired (2026-12-07)
+
+`modhost` compiles a hosted module with `[limits] sandbox` defaulting to true,
+so the committed `module.cps` — lowered without checked memory — was refused at
+load with `LFI-3002: __slot_get requires checked memory`. Two front-end fixes,
+both in the CPS lowering:
+
+- `lib/Compiler_cps.ml`'s `MEmbed` arm lowered `*($1)` to raw `Deref` and
+  `AU_STORE($1, $2)` to raw `Store`, bypassing the `deref_expr`/`store_stmt`
+  helpers that know about `--lfi-sandbox`. Both now route through those
+  helpers, so a checked compile has no raw memory opcode left for the loader to
+  refuse.
+- `examples/modules/cap_fs/gen_cps.sh` passes `--lfi-sandbox`. The JIT compile
+  that emission performs needs a configured region even though nothing it emits
+  is executed there, so the script supplies a compile-time
+  `AVM_SANDBOX_BASE`/`AVM_SANDBOX_LIMIT` placeholder; modhost compiles the CPS
+  again against the manifest's own arena.
+
+Measured: `bash examples/modules/cap_fs/gen_cps.sh` → 3,105 bytes;
+`bash examples/modules/cap_fs/run.sh` → exit 0 with all four checks and the
+closing line (granted write of 23 bytes matching `reference.rs`, traversal
+refused with the sentinel unchanged, perturbed output 31 bytes, `UK-4001`
+without `rs_cap_write`).
+
+`scripts/test-umbrella` gains `E2E01` in the `e2e` lane (optional in the lane,
+so the required census stays 58 across 8): it requires `__sandbox_load` in the
+committed CPS, runs `run.sh`, checks the five lines only a real run prints, and
+rejects a summary-only transcript as its negative control. A new
+`--touched-from FILE` restricts a selection to cases whose `touches` prefixes
+appear in that file (one path per line, `git diff --name-only` shape); a run
+where nothing matches prints `touched selection matched no case; nothing to
+run` and exits 0. Measured locally: `--lane e2e --strict` → 1 pass (4.1 s);
+touched with `lib/Compiler_cps.ml` → 1 pass; touched with an unrelated path →
+nothing to run; `--case HAR01` → 1 pass; `--census` → 58 required cases across
+8 lanes, pinned. The CI job runs the lane after the fast lanes and fetches the
+event's base commit so the changed list is real in a shallow checkout; that
+step is unexecuted here.
 
 ### U28/U27 — a foreign-target build is refused by the load path (2026-12-06)
 
@@ -4019,7 +4235,166 @@ operational). The tree is `parse -> preflight -> cargo -> artifact -> frontend
 quote the messages the code emits, including the U27 platform line and the
 `UK-4001` denial.
 
-**Gaps.** `docs/umbrella/ABI_COMPAT.md` and U29 item 3 (schema/ABI migrations,
-provider reload/revocation/rollback, effect-uncertain recovery) are not written,
-and the runbook carries no measured transcript of a forced failure per stage —
-each branch names the command and the expected line, not a captured run.
+### U29 — ABI and schema compatibility runbook (2026-12-06)
+
+[`docs/umbrella/ABI_COMPAT.md`](ABI_COMPAT.md) is U29 item 3. It lists the nine
+versioned contracts this tree carries and where each is declared: project
+schema `1`, descriptor schema `1`, scalar encoding `1`, buffer transport `1`–`2`,
+text `1`, handle `1`, the `au_scalar_abi_v<n>` on-disk marker, worker frame `1`
+and the front-end cache `umbrella.frontend-cache/2`. It separates strict
+equality (project, descriptor schema, scalar, worker frame) from the range
+buffer/text/handle parsers accept, and from the two version readers that work
+on bytes (`doctor`'s `abi-on-disk` and the load-time marker check).
+
+Item 3's procedures are written as operator steps, not as claims of tooling:
+migration is regenerate-or-refuse (regenerate wrappers with
+`--descriptor-document`/`--emit-wrappers`, rebuild bridge and adapter runtime,
+never edit a marker), reload is a new provider generation with a fresh registry
+and a drain, revocation is checked before the syscall and returns
+`CAP_ERR_REVOKED` (`-8`) without undoing effects, and rollback is artifact-only
+(content-addressed images; external effects are reconciled outside the runtime).
+Effect-uncertain recovery is the `ENTERED_MARKER` boundary: `Timeout`/`Exit`
+carry `entered`, `false` proves the generation was not entered, `true` means the
+call may have applied an effect and the runtime returns an error rather than a
+retry or a fabricated result.
+
+**Gaps.** The residual `unsafe` inventory is in
+[`TROUBLESHOOTING.md`](TROUBLESHOOTING.md); since 2026-12-07 it names
+`worker.rs` and `umbrella_worker.rs` too, and `scripts/check-umbrella-unsafe`
+fails if a source file carrying `unsafe` has no row (8 files listed, measured
+`[pass]`). Since 2026-12-07 that runbook
+carries a captured failure transcript per stage of its decision tree.
+`untrusted-native` remains refused (U26), no second native platform has measured
+these contracts (U27), and this compatibility runbook still has no captured
+transcript for a forced *version-mismatch* per contract — it names the command
+and the line the code emits.
+
+### U30 — bounded resource/performance budgets, measured (2026-12-07)
+
+U30 asks for measured build/crossing/soak numbers with explicit budgets.
+`scripts/umbrella-budget` is the bounded benchmark that produces them; it
+measures only what it can reproduce on one host, and `check` compares a fresh
+run with the committed baseline instead of retyping a remembered number.
+
+Measured here (`Linux aarch64`, `umbrella 0.1.0`, Rust 1.99.0, `--runs 3`,
+medians) and recorded in [`budget.tsv`](../data/umbrella/budget.tsv):
+
+```text
+build, rscrate in an isolated target dir
+  cold        0.225 s
+  warm        0.049 s
+  no change   0.050 s
+scalar crossing, 1,000,000 calls
+  direct      16.584 ns/call
+  adapter     72.785 ns/call
+  overhead    56.201 ns/call
+buffer crossing (8-byte checksum), 1,000,000 calls
+  direct     113.510 ns/call
+  adapter    170.668 ns/call
+  overhead    57.158 ns/call
+handle mint + destroy, 200,000 calls
+  direct     132.756 ns/call
+  adapter    193.141 ns/call
+  overhead    60.385 ns/call
+callback dispatch (retained), 1,000,000 calls
+  direct      17.889 ns/call
+  adapter    302.420 ns/call
+  overhead   284.531 ns/call
+fs write through a buffer wrapper, 64 KiB x 512 calls
+  direct   10929.417 MiB/s
+  adapter  11339.966 MiB/s
+loopback send through a buffer wrapper, 64 KiB x 512 calls
+  direct    2882.034 MiB/s
+  adapter   2850.284 MiB/s
+soak, 3 supervised Demo generations
+  wall        4.297 s/run (median)
+  peak RSS    410132 KiB (process tree)
+  peak fds    77
+  tmp leaks   0
+PKG05 churn
+  cancellations          3 runs, 0 surviving workers, 0 tmp leaks
+  in-process reloads     6 generations, fd growth 0, 6 retained scratch dirs
+```
+
+`check` applies a factor to time/latency (2x for sub-second builds, 1.5x for
+latency, 1.25x for RSS) and an exact ceiling to fds and leaked `umbrella-*`
+scratch directories; a different host is exit 2 rather than a silent
+comparison. Measured green on this tree; the negative control is a baseline
+with `build_rscrate_cold_s` set to `0.001`, which reports `[fail] … 0.224 <=
+0.002` and exits 1.
+
+**The soak found a real leak, which is fixed here.** A run with no cache root
+called `Staging::retain()` on the provider pin, so every process left one
+`umbrella-provider-pin-*` directory in `/tmp`: three soak runs, three new
+directories. `main.rs` now holds the retained guards in a process-lifetime
+`Mutex` and removes them from an `atexit` handler, so the pin lives exactly as
+long as the process and not longer. Re-measured after the fix:
+`soak_tmp_leak_dirs=0`.
+
+**PKG05: reload and cancellation churn (2026-12-07).** `umbrella-budget
+--phase churn` drives both halves of the test-matrix row. Cancellation: `N`
+supervised generations with `--deadline-ms 1`, each required to exit non-zero,
+with no `umbrella_worker` process surviving and no new `umbrella-*` scratch
+entry; measured 3/3 cancelled, 0 survivors, 0 leaks. In-process reload: the
+ignored `handles` test `pkg05_reload_churn_stays_bounded` builds and loads six
+adapter generations and measures `/proc/self/fd` and the retained
+`umbrella-adapters-*` directories; measured 0 descriptor growth and one
+retained scratch directory per generation, which is the design (the mapped
+images and their guards live until process exit), so the assertion is
+per-generation growth, not zero. `PKG05` runs the churn phase in the `package`
+lane (required, 24.9 s measured), which makes that lane non-empty; the census
+is now 58 required cases across 8 lanes.
+
+**Buffer, handle and callback crossing (2026-12-07).** Each transport has its
+own ignored probe in the suite that already owns it, and `umbrella-budget
+--phase latency` runs all four: scalar (`scalar_roundtrip`), buffer
+(`buffer_roundtrip`, an 8-byte checksum), handle (`handles`, mint + destroy so
+the slot allocator and the destructor are both in the loop) and callback
+(`callbacks_retained`, one retained dispatch through the generation check and
+trampoline). The direct side is the provider symbol as Rust declares it; the
+adapter side is the generated wrapper. Measured medians are in the block above
+and in `budget.tsv`; all twelve latency rows pass their 1.5x bounds. The
+callback path is the expensive one by design — 284.5 ns of overhead is the
+generation check plus the trampoline — while buffer and handle crossings cost
+about one extra indirect call (~57–60 ns).
+
+**File and network end-to-end throughput (2026-12-07).** The ignored
+`budget_throughput` suite exports `avm_fs_sink` and `avm_net_sink` from a real
+provider `cdylib`, renders both buffer wrappers, and sends 64 KiB per call
+(512 timed calls after 32 warm-up) into an open file and into a loopback
+receiver that drains the exact byte count. Both report direct-symbol and
+adapter MiB/s; measured 10929/11340 MiB/s for the file and 2882/2850 MiB/s for
+loopback (direct/adapter), in `budget.tsv`. These are host numbers — the file
+path's writeback and loopback's stack are not comparable across machines — so
+`check` treats them as floors at half the baseline, unlike the latency
+ceilings. That completes U30 item 1's measurement list.
+
+`umbrella-budget selftest` (13 checks, green) feeds the parser a full probe
+shape and, for scalar, buffer, handle and callback, a silent probe and a probe
+missing one metric; each quiet case must raise naming the missing metric. A
+probe that stops printing is therefore exit 1 from `check`, not a quietly
+smaller measurement.
+
+The budget is wired into the dispatch-only release job: it measures every phase
+on the runner (so a broken probe fails on any host) and then compares against
+the committed baseline, reporting a host mismatch as an `::warning` gap rather
+than a pass. That job is unexecuted until its first dispatch.
+
+**Not covered.** Cancellation churn exercises the supervised deadline path, not
+a mid-generation in-process abort (the synchronous call model has no such
+cancellation), and the budgets are a single-host tripwire, not a cross-platform
+guarantee.
+
+**Release gate (2026-12-07).** `scripts/umbrella-release-gate` requires, from
+one run, the pinned census, 100% of required cases (per lane), exactly ten
+mutation controls (the exact ten ids) all passing, zero failures and zero gaps,
+a summary that agrees with the case events, and a zero exit. `--selftest`
+proves the verifier can fail: the measured shape passes and eight perturbations
+(a required gap, nine mutation controls, a duplicated mutation id, a required
+failure, a summary gap, a census refusal, a non-zero run, a census missing its
+total) each turn it red — 9/9 checks.
+Measured `--selftest` green; the full `--all --strict` run is hours and is not
+executed here. `.github/workflows/build-and-test.yml` gains a `release-gate`
+job behind the `release_gate` dispatch input; it is unexecuted, so the first
+dispatch is its measurement. The gate does not yet check clean fault handling
+or the relocatable package.

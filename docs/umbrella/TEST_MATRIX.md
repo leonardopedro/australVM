@@ -120,6 +120,7 @@ the `capstd` feature is not capability enforcement coverage.
 | FS06 | Non-UTF-8 names, broken symlink, denied path, absent path | Preserve supported names; distinguish error from not-found | U19 |
 | FS07 | Removed/renamed root, revoked capability, open handle after revocation | Documented descriptor/policy semantics enforced | U19/U18 |
 | FS08 | Read/write exceeds quota or output buffer; partial IO | Bounded allocation and explicit partial/error result | U19/U23 |
+| FS09 | Binary `umbrella --project` run with granted/ungranted fs roots and a granted/ungranted dial | Granted run matches the independent reference and leaves the outside sentinel unchanged; ungranted write is refused (UK-4001) and creates nothing; granted dial reads PONG; ungranted dial returns a refusal with zero connections accepted | U19/U22 |
 | NET01 | Granted loopback endpoint vs denied endpoint | Allowed response observed; denied server accepts zero connection | U20 |
 | NET02 | DNS answer/re-resolution changes to denied address | Check actual dial target under policy; denied marker untouched | U20 |
 | NET03 | HTTP redirect/proxy/socket reuse crosses authority | Policy reapplied at new destination; no unauthorized dial | U20 |

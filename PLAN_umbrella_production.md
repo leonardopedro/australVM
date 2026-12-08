@@ -65,8 +65,8 @@ orchestrator, and reconciles all shared seams with
   completion, U26 (isolation), U27 (multi-arch), U28 (PR CI — in progress: the
   required-case census, descriptor-golden drift and cross-target refusal are
   enforced on PRs since 2026-12-06), U29 (runbooks — in progress: the stage
-  decision tree landed 2026-12-06), and U30 (budgets/release gate) have not
-  been completed. U24's acceptance is
+  decision tree and the ABI compatibility runbook landed 2026-12-06), and U30
+  (budgets/release gate) have not been completed. U24's acceptance is
   met within its stated profile (fixed-seed corpora, bounded coverage-guided
   `fuzz/` smoke runs with minimized seed corpora, 10/10 mutation controls, and
   covered pure-Rust Miri/ASan targets — with the `--fuzz-dir fuzz` weekly CI
@@ -102,7 +102,7 @@ untrusted native binaries are outside target scope.
 | Values | Scalars (`Unit`/`Bool`/`Int32`/`Nat32`/`Int64`/`Nat64`/`Float32`/`Float64`), bounded byte buffers, `Option[T]`/`Either[L,R]`/`Result[T,E]` via `__checked`/`__free`, `abi text 1` (`&str` → `String`) in CLI + driver run path, linear `WidgetHandle`/`View`. General Rust methods/`Drop`/generics/compiler-emitted `abi text` descoped (no general umbrella compiler) | Checked scalars, bytes/text, `Option`/`Result`/`Either`, linear handles/views, and WASI-style opaque capability handles across AustralVM |
 | Ownership | P1 group borrowing (erased pre-CPS); two-word generational `HandleRegistry<T>` + `ProviderValue` destructors; `Borrow` runtime claims + `View`; `__free` transfer tracking for checked unions. Gap: ordering of release vs dispose is runtime-checked; LFI bump arena stays disjoint from Rust adapter heap (§2.7) | Linear local wrappers, allocator-specific destroy thunks, scoped borrows/invalidation, compile-negative + runtime ownership guarantees |
 | Callbacks | `CallbackRegistry` (`Call`/`Instance` lifetime, `Caller`/`Any` thread, `Forbid`/`Allow` reentrancy, `ErrorPolicy`), `__with`, `__retain`/`__invoke_retained`/`__retire_callbacks`, `subscribe` protocol. Compiler pragma emission for arbitrary callbacks descoped | Host-checked synchronous callback/adapter seams where already present; pointer-free TLV messages (`LFIM` IPC) across LFI cells |
-| Filesystem | `capstd_mod.rs` supports `--features capstd` (`cap-std` `Dir`) plus `openat`/`O_NOFOLLOW` `RootDir`, per-root `FsRights`, cumulative write quota, `revoke`/`revoke_all`, `rs_cap_*` verbs, `cap_fs` (`run.sh` + `run_project.sh`), real `rust_kv` e2e (`U22`), and 24 worker fixtures (`U23`). **`cap-std` in Rust suffices** (no need for custom `openat2` expansion) | `cap-std`-coupled host capability handles (WASI-analogous) passed cleanly to `trusted-native` adapters and LFI Rust+`cap-std` cells |
+| Filesystem | `capstd_mod.rs` supports `--features capstd` (`cap-std` `Dir`) plus `openat`/`O_NOFOLLOW` `RootDir`, `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)` for non-creating resolution (component walk as the pre-5.6 fallback), a hardlink refusal on read/write, per-root `FsRights`, cumulative write quota and per-root live-usage quota, `revoke`/`revoke_all`, `rs_cap_*` verbs, `cap_fs` (`run.sh` + `run_project.sh`), real `rust_kv` e2e (`U22`), and 24 worker fixtures (`U23`). **`cap-std` in Rust still suffices for the API**; the descriptor walk is hardened with `openat2`, not replaced by a bespoke resolver | `cap-std`-coupled host capability handles (WASI-analogous) passed cleanly to `trusted-native` adapters and LFI Rust+`cap-std` cells |
 | Network | `netstd_mod.rs` (`NetPolicy`, CIDR `IpNet`, `rustls`+`ring` TLS, deadline, revocation, UDP/listen/raw refusal, project `capabilities.network`); loopback dial, CIDR `allow_ips`, TLS SAN + cert validity, timeout, `send`/`query` peer allowlist, and unsupported-verb refusals measured through `umbrella_worker` (`U23`) | Bounded `cap-std` / policy-gated network capability handles (WASI-analogous) without bespoke proxy-hop/general protocol expansion |
 | Modules | Kahn topological source ordering + `--emit-cps-bundle` in `frontend.rs` / `Compiler.ml`, content-addressed `cache.rs`. Gaps: multi-provider refused, adapter doc still last module's, `cache.rs` does not yet key LFI/totality compiler flags (§2.7) | Explicit mixed module graph and `.avm` cell linking (`avm-exec` `linker.rs`) for Austral + LFI Rust+`cap-std` modules |
 | Runtime | Per-instance `InstanceContext` + `auth::enter_caller`, generation drain + callback retirement; supervised `umbrella_worker` (`U23`: `AWKR` framing, one generation per process, `--project`/`--provider`/`--adapter`, `RLIMIT_AS`, deadlines, `kill(-pgid, SIGKILL)`, `ENTERED_MARKER`) implemented with gaps (multi-module bundles refused in worker; in-process path still uses legacy globals) | One-generation-per-supervised-worker (`umbrella_worker` for `trusted-native`; `cps_worker` + `LFIM` IPC for LFI cells), hard deadlines, deterministic cleanup |
@@ -605,7 +605,8 @@ marked **new** do not exist yet.
   `harness.record_identity` records umbrella's declared feature profiles next to
   the bridge dependency spec, so the two are distinguishable in one JSON
   identity.
-- **Remaining:** the six non-build lanes still have no cases (`U28`); the
+- **Remaining:** `package`, `isolated` and `oracle` still have no cases
+  (`U28`); the `abi` lane now holds the adapter/ABI roundtrip suites, and the
   standalone profile is exercised by one suite, not the whole matrix.
 
 1. Wire all 17 `umbrella/tests/*.rs` suites into `scripts/test-umbrella` across
@@ -885,17 +886,20 @@ registration, validating local wrapper `catch_unwind` + U23 worker handling).
 **Files:** `umbrella/src/{cache,adapters,main}.rs`, `safestos/cranelift/src/handles.rs`,
 `umbrella/tests/cache.rs`.
 
-- **Done:** Content-addressed `cache.rs` keying front-end artifact, provider cdylib, and adapter crate over full visible inputs; corrupt entries rebuilt; hits still run `trust::verify_*` and `UK-4001`; `load_for_jit` drains older generations' handle tables before retiring callbacks.
-- **Remaining:** Cache JIT object products safely (or document worker reuse); add file locking/atomic rename for concurrent cache invocations (`RUN08`); cover path dependencies outside the crate dir / build-script `rerun-if-changed` inputs.
+- **Done:** Content-addressed `cache.rs` keying front-end artifact, provider cdylib, and adapter crate over full visible inputs; corrupt entries rebuilt; hits still run `trust::verify_*` and `UK-4001`; `load_for_jit` drains older generations' handle tables before retiring callbacks. A directory holding `module.cps` but not yet its record (the window between `store`'s two renames) reads as a miss, not a corrupt entry, so a reader can no longer `invalidate` a concurrent writer's bytes — the provider and adapter halves already had the same `record exists` guard. `RUN08` (2026-12-07): populating an entry holds an exclusive advisory lock on `<cache>/<key>/.lock` (`cache::EntryLock`, `std::fs::File::lock`) for the whole lookup→compile→store sequence, so two invocations that compute one key serialise — one compiles, the rest wait and read a hit — and a refusal's `invalidate` can no longer interleave with another writer's store. The atomic renames remain the corruption defense; the lock is advisory and is not claimed for filesystems that drop it. Measured by `concurrent_runs_on_one_key_compile_once_and_share_the_entry` (8 threads, one 0.1 s compiler: 1 miss, 7 hits, run counter 1, and the shared entry re-validates); with the lock acquire disabled the same test reports 8 misses.
+- **Remaining:** Cache JIT object products safely (or document worker reuse).
+- **Done (2026-12-07):** the provider half of the key now walks the manifests: every `path = "..."` dependency reachable from the crate tree (recursively, cycle-safe) and every `{ workspace = true }` dependency resolved through the nearest `[workspace.dependencies]`, the workspace `Cargo.lock` when it sits above a member directory, and each build script's literal `cargo:rerun-if-changed` files/directories plus `cargo:rerun-if-env-changed` variable values. `hash_root` hashes a directory, a single file or an absent path (so creating a watched file is a new key) and never follows symlinks. The registry is still outside: its bytes are not in the tree and cargo's checksums pin them; a build-script input composed at run time (`format!`/environment interpolation) is skipped and reported as the remaining residue.
 - **Accept:** Cold/warm outputs match; concurrent cache runs (`RUN08`) never corrupt entries; drained old handles never resolve in new tables.
 
 ### U19 — Enforce actual filesystem capabilities
 **Status:** `implemented with gaps`. **Depends:** U09/U13. **Finding:** UR01, UR22.
-**Cases:** FS01–FS08, AUT06. **Files:** `safestos/cranelift/src/{capstd_mod,module,lib}.rs`,
-`umbrella/src/{project,main}.rs`, `safestos/cranelift/Cargo.toml`.
+**Cases:** FS01–FS09, AUT06. **Files:** `safestos/cranelift/src/{capstd_mod,module,lib}.rs`,
+`umbrella/src/{project,main}.rs`, `safestos/cranelift/Cargo.toml`,
+`examples/modules/cap_fs/run_project.sh`, `scripts/test-umbrella`.
 
-- **Done:** `RootDir` (`O_DIRECTORY | O_NOFOLLOW`) + per-component `openat` walking, per-root `FsRights` (`read`/`write`/`create`/`list`/`delete`/`rename`), `renameat2(RENAME_NOREPLACE)`, cumulative write quota, revocation (`rs_cap_revoke`/`revoke_all`), symlink-swap race test (`400` iterations), project JSON `capabilities.{rights,roots,quota_bytes}`.
-- **Remaining:** Add `openat2(RESOLVE_BENEATH)` / external hardlink defense (`FS03`), per-root live usage quotas (`FS08`), binary-level `umbrella --project` fs capability execution test (`AUT06`/`FS01`–`FS07`), and restore offline `capstd_tests.rs` buildability without `unfer-kernel` conflicts.
+- **Done:** `RootDir` (`O_DIRECTORY | O_NOFOLLOW`) + per-component `openat` walking, per-root `FsRights` (`read`/`write`/`create`/`list`/`delete`/`rename`), `renameat2(RENAME_NOREPLACE)`, cumulative write quota, revocation (`rs_cap_revoke`/`revoke_all`), symlink-swap race test (`400` iterations), project JSON `capabilities.{rights,roots,quota_bytes}`. `FS03` (2026-12-07): non-creating resolution asks the kernel for the whole relative path in one `openat2` with `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS`, falling back to the per-component `openat` walk on a kernel without it, and a read or write of a regular file with more than one hard link is refused before any bytes move (the write preflight runs before `O_TRUNC`, so an outside inode is never truncated). `FS08` (2026-12-07): each root also carries a **live-usage** quota (`RootGrant.live_quota`, project `capabilities.roots[].live_quota_bytes` and `capabilities.state_live_quota_bytes`, manifest `[grants] fs` table `live_quota_bytes`), tracked per root and shared by its handles: a write charges only the growth over the file it replaces, a delete refunds the bytes, a rename inside the root moves none, and a refused write restores the figure before the truncating open — distinct from the cumulative `max_write_bytes`, which still counts lifetime writes and never refunds.
+- **Done (2026-12-07):** `FS09` wires `examples/modules/cap_fs/run_project.sh` into `scripts/test-umbrella`'s `e2e` lane: the compiled module runs through `umbrella --project` (the document's grants are the call authority and its `capabilities` block the fs/net authority), the read/write result is compared with the independent `reference.rs`, the ungranted write is refused with `UK-4001` and creates no file, a granted loopback dial reads PONG, and an ungranted dial returns a refusal with a listener that accepts zero connections. The oracle requires the five per-check lines in order plus exit 0, and rejects a transcript that prints only the closing summary. Measured: `python3 scripts/test-umbrella --case FS09 --json` → 1 pass, 29.4 s (host aarch64, with `LD_LIBRARY_PATH` naming the front-end's bridge; without it the host's `austral --version` probe reports the explained front-end gap).
+- **Remaining:** Restore offline `capstd_tests.rs` buildability without `unfer-kernel` conflicts (`AUT06`'s capstd-disabled stub test still cannot be compiled here), and `FS07`'s removed/renamed-root cases.
 - **Accept:** Outside sentinels stay unchanged across traversal/symlink/hardlink/race/quota tests; denied operations return exact reason (`CAP_ERR_REFUSED`/`CAP_ERR_REVOKED`).
 
 ### U20 — Implement bounded network capabilities
@@ -2436,10 +2440,12 @@ running on this host.
 unmeasured target is excluded from release claims.
 
 ### U28 — Wire strict CI and coverage inventory
-**Status:** `in progress` (2026-12-06: the required-case census and the
-descriptor-golden drift are enforced on PRs, and a foreign-target artifact is
-refused by the load path; the owned/borrowed API census, the `D18`
-required-verification checks and a touched-only `e2e` selection are not wired).
+**Status:** `in progress` (2026-12-07: the required-case census, the
+owned/borrowed API census, the `D18` required-verification profile and the
+descriptor-golden drift are enforced on PRs, a foreign-target artifact is
+refused by the load path, and the `e2e` lane runs `cap_fs` through a
+touched-only selection; the `abi` lane holds the nine adapter/ABI roundtrip
+suites).
 **Depends:** U00b/U22/U23/U24/U25/U27 (`U26` for isolated).
 **Cases:** HAR01/HAR03, AUT06, CPS07, PKG06.
 **Files:** `.github/workflows/` umbrella job, `scripts/test-umbrella`,
@@ -2471,11 +2477,62 @@ workspace for that foreign triple, and requires the load-path refusal with
 `UMBRELLA_REQUIRE_CROSS_TARGET=1`, so the skip the test prints on a host without
 the cross toolchain cannot pass CI.
 
+**Landed 2026-12-06 (item 2's remaining halves).** `scripts/test-umbrella
+--api-census` classifies every `*_ABI_VERSION` `umbrella/src/interface.rs`
+declares (`scalar`/`buffer` borrowed, `text` mixed borrowed-in/owned-out,
+`handle` owned) and counts the descriptor blocks the committed goldens actually
+carry: **9 descriptors over 4 transports — borrowed 8 / mixed 0 / owned 1**
+(scalar 5, buffer 3, handle 1, text 0). A new transport constant with no class,
+a version outside its pinned range, a descriptor block with no `schema 1`, or a
+removed block fails the census; the scalar constant must also equal
+`avm_adapter_rt`'s `SCALAR_ABI_VERSION`. Measured green on this tree, and red
+when the `buffer 2` block was removed from `adapters.golden` (then restored).
+The PR job runs it after the required-case census, and then runs
+`scripts/check-verification-profile` (`D18`) against the `austral` and `modhost`
+`make bridge` built: measured here `exit 0` with all four lines (required mode
+fails closed for a missing and a refusing prover, optional mode reports the
+gap, the complete profile is accepted and every mutation refused). Neither new
+step was an `abi` lane selection; that lane was populated separately on
+2026-12-07 (below).
+
+**Landed 2026-12-07 (item 1's `e2e` half).** `examples/modules/cap_fs` runs on
+the checked lowering again: `Compiler_cps`'s `MEmbed` arm no longer emits raw
+`Deref`/`Store` for `*($1)`/`AU_STORE($1, $2)` (both route through the
+`--lfi-sandbox` helpers), and `gen_cps.sh` now passes `--lfi-sandbox` with a
+compile-time placeholder region for the emission JIT. The committed
+`module.cps` is regenerated (3,105 bytes) and `run.sh` is green on all four
+checks. `scripts/test-umbrella` gains `E2E01` in the `e2e` lane (optional, so
+the required census stays 58 across 8) with a checked-CPS assertion, the four
+measured lines, and a summary-only transcript rejected as its control; a new
+`--touched-from FILE` selects touched-only cases by changed path, and no match
+prints `touched selection matched no case; nothing to run` and exits 0. The PR
+job runs `--lane e2e --touched-from` after the fast lanes, fetching the event's
+base commit first. Measured locally: `E2E01` pass in 4.1 s; touched with
+`lib/Compiler_cps.ml` pass; unrelated touched path runs nothing; `HAR01` pass;
+`--census` pinned. The workflow step itself is unexecuted here.
+
+**Landed 2026-12-07 (the `abi` lane).** The nine adapter/ABI roundtrip suites
+moved out of `build` into `abi`: `SUITE_SCALAR_ABI`, `SUITE_UMBRELLA_SCALARS`,
+`…_BUFFER`, `…_TEXT`, `…_HANDLES`, `…_CHECKED`, `…_EITHER`,
+`…_EITHER_ALLOC` and `…_CALLBACKS`. `--lane abi` therefore selects nine cases
+instead of exiting 2 with `selected no cases`, and the PR fast-lane step now
+runs `cli`, `build`, `abi` and `capability`. The required total is unchanged
+at 57; only the per-lane pin moved (build 31→22, abi 0→9), and `--census`
+prints `census: abi 9 … pinned`. Measured locally: `--census` green and
+`--case SUITE_UMBRELLA_CHECKED` pass (3 tests, 36.1 s). The runner self-test's
+empty-selection check moves from `abi` to the still-empty `oracle` lane, so it
+keeps testing the zero-selection path. Remaining: `package`, `isolated` and
+`oracle` are still empty, and the other umbrella suites stay in `build` until
+their lanes are argued.
+
 ### U29 — Write operator/debugger and compatibility runbooks
-**Status:** `in progress` (2026-12-06: item 2's stage-by-stage decision tree
-landed as [`docs/umbrella/TROUBLESHOOTING.md`](docs/umbrella/TROUBLESHOOTING.md);
-`ABI_COMPAT.md`, item 3's migrations/rollback material and the explicit residual
-`unsafe` inventory are not written). **Depends:** U28. **Cases:** PKG01/PKG02/PKG06.
+**Status:** `in progress` (2026-12-06: items 1–3 landed —
+[`TROUBLESHOOTING.md`](docs/umbrella/TROUBLESHOOTING.md) carries the stage tree,
+profiles/types/targets, build-script trust and the residual `unsafe` inventory,
+and [`ABI_COMPAT.md`](docs/umbrella/ABI_COMPAT.md) carries item 3. 2026-12-07:
+a captured failure transcript for every stage in the tree is added there. What
+is not measured is a second host).
+**Depends:** U28. **Cases:** PKG01/PKG02/PKG06.
 **Files:** `umbrella/README.md`, **new** `docs/umbrella/TROUBLESHOOTING.md`,
 `docs/umbrella/ABI_COMPAT.md`.
 
@@ -2490,8 +2547,51 @@ landed as [`docs/umbrella/TROUBLESHOOTING.md`](docs/umbrella/TROUBLESHOOTING.md)
 **Accept:** Clean-environment operator resolves faults without checkout-internal
 paths or unverified claims.
 
+**Landed 2026-12-06 (item 3).** `docs/umbrella/ABI_COMPAT.md` documents the nine
+versioned contracts (`project schema 1`, `descriptor schema 1`, scalar `1`,
+buffer `1`–`2`, text `1`, handle `1`, the `au_scalar_abi_v<n>` on-disk marker,
+worker frame `1`, front-end cache `umbrella.frontend-cache/2`), which of them is
+strict equality and which is a range, and the regenerate-or-refuse migration
+path (no in-place migration tool is claimed). It states provider reload by
+generation with a fresh registry and drain, filesystem/network revocation
+checked before the syscall, artifact-only rollback (`content-addressed images`;
+no effect rollback), and the `ENTERED_MARKER` boundary: `entered: false` proves
+no effect, `entered: true` is effect-uncertain and the only correct recovery is
+application idempotency/compensation, never a retry claimed by the runtime. The
+runbook names its own limits: `untrusted-native` is still refused, no second
+platform has measured the contracts, and there is no captured failure
+transcript per version mismatch. Item 1's residual `unsafe` inventory is in
+[`TROUBLESHOOTING.md`](docs/umbrella/TROUBLESHOOTING.md) (process control,
+provider/adapter `dlopen`/`dlsym`, generated wrapper blocks, bridge string
+calls), with the contract each site relies on and the explicit non-claim that
+no Miri run covers the `dlopen` path.
+
+**Landed 2026-12-07 (item 2's transcripts).**
+[`TROUBLESHOOTING.md`](docs/umbrella/TROUBLESHOOTING.md) now carries a
+"Captured stage transcripts" section: one real run per stage of the decision
+tree, copied from stderr with the observed exit status. Measured on Linux
+`aarch64` with `umbrella 0.1.0` (Rust 1.99.0): parse (`--json --bad`) exit 2
+with empty stdout; preflight (`untrusted-native`) exit 1; cargo (a crate with
+no `cdylib`) exit 1; artifact (a non-ELF provider) exit 1; frontend (an import
+cycle) exit 1; descriptor (a document with no adapter blocks) exit 1; load (a
+project authorizing the build but not the map) exit 1; auth (no manifest) exit
+1 naming `UK-4001 … 'anon' … 'rs_demo_checksum__adapter'`; worker/JIT (a
+missing entry name) exit 1; IO (an uninstallable `state_dir`) exit 1 before any
+effect; cleanup as the rerun after a 1 ms supervised deadline kill, exit 1 then
+exit 0 with `RESULT -1781872834555808882`. Only the checkout and scratch path
+prefixes are substituted; the runbook says so above the blocks. The cleanup
+case has no distinct error message in this build and the section says that
+rather than inventing one. Still open: the same transcripts on the second
+native platform, which is U27's host, not this one.
+
 ### U30 — Establish resource/performance budgets and final release gate
-**Status:** `pending`. **Depends:** U18/U22/U23/U25/U29.
+**Status:** `in progress` (2026-12-07: `scripts/umbrella-budget` measures build
+cold/warm/no-change, scalar crossing latency against the direct call, and a
+supervised-generation soak with RSS/fd/tmp bounds; a measured baseline is
+committed; the release gate requires the pinned census, 100% required cases and
+10/10 mutation controls, and is wired as a dispatch-only CI job. All four
+crossing latencies and fs/net end-to-end throughput are measured, so item 1 is
+closed; the budget is wired into that dispatch job). **Depends:** U18/U22/U23/U25/U29.
 **Cases:** PKG05, FS08, RUN02/RUN07/RUN08.
 **Files:** **new** bounded benchmark/soak script, release evidence summary.
 
@@ -2505,6 +2605,99 @@ paths or unverified claims.
 
 **Accept:** Measured evidence supports the exact advertised profile and enforces
 regression budgets.
+
+**Landed 2026-12-07 (items 1–2, partial).** `scripts/umbrella-budget` is the
+bounded benchmark: `measure` runs the phases and prints a TSV block (`--write`
+stores it, `make budget`), `check` re-measures against
+[`docs/data/umbrella/budget.tsv`](docs/data/umbrella/budget.tsv) and exits 1 on a
+regression (`make budget-check`). Measured on Linux `aarch64` with
+`umbrella 0.1.0` (Rust 1.99.0), median of 3: `rscrate` cold 0.223 s / warm
+0.049 s / no-change 0.049 s; scalar crossing 15.348 ns/call direct vs
+72.300 ns/call through the generated adapter (56.952 ns/call overhead, 1e6
+calls); supervised `Demo` generation 4.292 s/run wall, 410020 KiB peak RSS
+across the process tree, 77 peak fds, 0 leaked `umbrella-*` scratch
+directories. Time/latency get a 1.5–2x factor, RSS 1.25x, and fds/tmp are exact
+ceilings; a baseline from another host is exit 2. The negative control (a
+baseline claiming a 0.001 s cold build) reports `[fail] … 0.224 <= 0.002` and
+exits 1.
+
+The soak paid for itself immediately: a run with no cache root retained the
+provider-pin staging directory for the process without ever removing it, so
+every run left one `umbrella-provider-pin-*` directory in `/tmp` (three runs,
+three directories). `umbrella/src/main.rs` now keeps those guards in a
+process-lifetime vector and drops them from `atexit`, and the re-measured soak
+reports 0 leaks.
+
+**Landed 2026-12-07 (PKG05).** The `package` lane was empty; PKG05 is now its
+required case. `umbrella-budget --phase churn` drives both halves: supervised
+generations cancelled at `--deadline-ms 1` (each must exit non-zero, with no
+surviving `umbrella_worker` and no new `umbrella-*` scratch entry) and six
+in-process adapter generations built and loaded by the ignored
+`pkg05_reload_churn_stays_bounded` handles test. Measured: 3/3 cancellations,
+0 survivors, 0 leaks, 0 descriptor growth over 6 reloads, and one retained
+adapter scratch directory per generation (the images and their guards live to
+process exit by design, so the bound is per-generation, not zero). `PKG05`
+passes in 24.9 s; the required census is 58 cases across 8 lanes. Still open:
+recording a per-host CI baseline (the dispatch job measures on the runner and
+reports the committed baseline's host mismatch as a gap).
+
+**Landed 2026-12-07 (item 1, crossing latency).** Every transport now has an
+ignored `adapter_crossing_latency_is_measured` probe in the suite that owns it —
+scalar, buffer (8-byte checksum), handle (mint + destroy) and callback (one
+retained dispatch) — and `umbrella-budget --phase latency` runs all four,
+parsing `budget ` lines from each. Each probe warms up, then measures the
+direct provider symbol against the generated wrapper and prints direct, adapter
+and overhead ns/call; the script budgets all twelve rows at 1.5x. Measured
+medians (Linux aarch64): scalar 16.584/72.785 ns, buffer 113.510/170.668 ns,
+handle 132.756/193.141 ns, callback 17.889/302.420 ns (direct/adapter), all
+`[pass]` under `make budget-check`.
+
+**Landed 2026-12-07 (item 1, fs/net throughput).** The ignored
+`budget_throughput` suite exports `avm_fs_sink`/`avm_net_sink` from a provider
+`cdylib`, renders their real buffer wrappers, and pushes 64 KiB per call for 512
+timed calls (32 warm-up) into an open file and a loopback receiver that drains
+the exact byte count. It reports direct and adapter MiB/s: measured
+10929/11340 MiB/s file and 2882/2850 MiB/s loopback. Throughput is budgeted as
+a floor (0.5x baseline), not a ceiling; the latency rows keep their 1.5x
+ceilings. `umbrella-budget selftest` (13 checks) proves a buffer, handle or
+callback probe that stops printing — silent or one metric short — is red and
+names the missing metric, and `check` maps that to exit 1. The dispatch-only
+release job now runs the selftest, measures every phase on the runner (so a
+broken probe fails on any host), then compares against the committed baseline,
+reporting a host mismatch as a warning gap rather than a pass. Item 1 is
+complete; the remaining U30 work is per-host CI baselines and item 3's
+fault-handling/package checks.
+
+**Landed 2026-12-07 (item 3's residual `unsafe` inventory).** The runbook's
+"Residual unsafe seams" table omitted `umbrella/src/worker.rs` (the
+`pre_exec` + `setrlimit(RLIMIT_AS)` limit and the process-group `SIGKILL`) and
+named `bin/umbrella_worker.rs` without its backticked basename. Both are fixed,
+and **`scripts/check-umbrella-unsafe`** now walks `umbrella/src` for real
+(comment-stripped) `unsafe` uses and fails naming every file the table does not
+list; measured 8 files listed, `[pass]`. Its `--selftest` (4 checks) requires a
+listed file to pass, an omitted one to fail by name, a comment-only mention to
+count as no site, and a listed file not to cover another. The check runs in the
+PR umbrella job and the dispatch-only release job. The table stays
+one-directional on purpose: it may name seams whose unsafe text is generated
+(`interface.rs` renders it), and such a row is not stale.
+
+**Landed 2026-12-07 (item 3, the release gate).** `scripts/umbrella-release-gate`
+is the conjunction the plan names. It runs `test-umbrella --census` and then
+`test-umbrella --all --strict --json`, and requires: the census exits 0 with its
+lanes summing to the pinned total; every required case passes (100% per lane);
+the mutation lane carries exactly `MUT01`–`MUT10` and all ten pass; the summary
+reports 0 fail and 0 gap; the selected count matches the case events; and the
+run exits 0. A required case's explained gap is red here even where `--strict`
+would accept an optional one. `--census-file`/`--run-file` re-verify saved
+transcripts, and `--selftest` feeds synthetic events to the same verifier,
+requiring the measured shape to pass and each of eight perturbations (required
+gap, nine mutation controls, duplicated mutation id, required failure, summary
+gap, census refusal, non-zero run, census without a total) to fail: measured
+9/9 checks. `make
+release-gate` runs it; `make release-gate-selftest` runs only the proof. CI has
+a `release-gate` job behind the `release_gate` dispatch input; it is
+**unexecuted** in this tree (the first dispatch is its measurement), and it
+does not yet check clean fault handling or the relocatable package.
 
 ### U31 — Optional asynchronous host integration
 **Status:** `descoped` (owner decision 2026-12-04 — no general umbrella compiler needed). **Depends:** U16/U20/U23.
@@ -2646,8 +2839,8 @@ stated profile`; `experimental/unsupported`.
 | U15 checked unions, `__free`, panic ABI | ABI01/ABI06/ABI08, OWN08, CLI06 | implemented with gaps | `safestos/cranelift/src/handles.rs`, `umbrella/src/{interface,main}.rs`, `lib/{CheckedOptions,Compiler_cps,TypingPass,BuiltIn*}.ml` | `checked_adapters` (3); `either_adapters` (4); `either_allocations` (3: `5000/5000` alloc/free, `0` leaked); `cargo test --offline --bin umbrella` (2: panic is an error, `i64::MIN` is not a panic) | `Option`/`Either`/`Result` `__checked` + `__free`; `STATUS_PANIC` in wrappers; `-C panic=abort` child; driver refuses `JIT_PANIC` (`run_entry`, exit 1) | Aggregate payloads; JSON stage events (UR17 closed 2026-11-28) |
 | U16 scoped & retained callbacks | API04–API07, OWN07 | implemented with gaps | `safestos/cranelift/src/callbacks.rs`, `umbrella/src/{interface,adapters}.rs`, `umbrella/tests/callbacks_retained.rs` | Bridge `callbacks` (12 passed); `callbacks_retained` (3 passed) | Call/instance lifetime, thread affinity, reentrancy, `subscribe`, generation retirement | Compiler pragma emission for `callback`/`subscribe`; first-class module callbacks |
 | U17 module graph & CPS bundling | CPS03/CPS04, API02 | implemented with gaps | `umbrella/src/{frontend,main}.rs`, `lib/{Compiler,CliParser,CliEngine,Vm_plugin}.ml`, `umbrella/tests/entry.rs` | `frontend::` (22 passed); `CliParserTest` (5); `entry` (11+); `either_allocations` (3) | Cycle/duplicate refusal; Kahn topological sort; single `--emit-cps-bundle` | Multi-crate qualified identity; aggregate adapter docs across all modules |
-| U18 run cache & generation drain | RUN07/RUN08, LNK04–LNK06, AUT04, OWN09, API05 | implemented with gaps | `umbrella/src/{cache,adapters,main}.rs`, `safestos/cranelift/src/handles.rs`, `umbrella/tests/cache.rs` | `cache::` (6); `test cache` (7); `test entry` (12); `draining` (1) | Content-addressed front-end/provider/adapter cache; drain before callback retire | JIT caching; concurrent cache locking (`RUN08`); path deps outside crate dir |
-| U19 rooted filesystem capabilities | FS01–FS08, AUT06 | implemented with gaps | `safestos/cranelift/src/{capstd_mod,module,lib}.rs`, `umbrella/src/{project,main}.rs` | Reduced bridge `fs_tests` (14 passed incl. 400-iter symlink race); `project::` (15) | `openat`/`O_NOFOLLOW` `RootDir`, per-root rights, quota, revocation, project schema | `openat2 RESOLVE_BENEATH` hardlinks; per-root quota; project binary run; `capstd_tests` offline link |
+| U18 run cache & generation drain | RUN07/RUN08, LNK04–LNK06, AUT04, OWN09, API05 | implemented with gaps | `umbrella/src/{cache,adapters,main}.rs`, `safestos/cranelift/src/handles.rs`, `umbrella/tests/cache.rs` | `cache::tests` (9); `test cache` (9); `test entry` (12); `draining` (1) | Content-addressed front-end/provider/adapter cache keyed by path dependencies, workspace lockfile and build-script rerun inputs; per-key advisory lock for concurrent invocations; drain before callback retire | JIT caching |
+| U19 rooted filesystem capabilities | FS01–FS09, AUT06 | implemented with gaps | `safestos/cranelift/src/{capstd_mod,module,lib}.rs`, `umbrella/src/{project,main}.rs`, `examples/modules/cap_fs/run_project.sh`, `scripts/test-umbrella` | Reduced bridge `fs_tests` (16 passed incl. 400-iter symlink race, the live-quota case and the outside-hardlink refusal); `caps::fs03_tests` (1); `project::tests` (23); `python3 scripts/test-umbrella --case FS09 --json` → 1 pass, 29.4 s (granted `--project` fs run matching `reference.rs`, ungranted write refused, granted dial PONG, ungranted dial with zero connections) | `openat`/`O_NOFOLLOW` `RootDir` with `openat2(RESOLVE_BENEATH)`, hardlink refusal, per-root rights and live quota, cumulative write quota, revocation, project schema; the binary-level project run and its transcript-only negative control are now a harness case | `capstd_tests` offline link (`AUT06`'s stub test); `FS07` removed/renamed-root cases |
 | U20 bounded network capabilities | NET01, NET02, NET04, NET06 | implemented with gaps | `safestos/cranelift/src/{netstd_mod,capstd_mod,module,lib}.rs`, `umbrella/src/{project,main}.rs`, `tests/fixtures/tls/` | Reduced bridge `net` (14 passed); `project::` (15 passed) | Endpoint/CIDR/rustls verification, zero-accept denial, redirect re-check, UDP/listen refusal | Proxy-hop fixture, socket-token cross-instance reuse, project binary dial run |
 | U21 descriptor wrappers & text | API01–API03, ABI06 | implemented with gaps | `umbrella/src/{cli,main,interface}.rs`, `umbrella/tests/text_adapters.rs` | Reduced `cli` (20 + 9 passed incl. `build-wrappers` + `dlopen`); `text_adapters` (3 passed); `cargo test --bin umbrella` 2 passed after the run-path wiring; `ordinary_library` 1 passed (harness case `SUITE_UMBRELLA_ORDINARY_LIBRARY`) | `--descriptor-document` `--emit-wrappers`/`--build-wrappers`; `abi text 1`; module run path parses/reports/wraps text blocks; ordinary library behind scalar/buffer/text wrappers with a direct oracle | Emit `abi text` from the compiler (no Austral text type yet); generate Austral bindings from schema |
 | U22 capability workflow demo | FS01/FS04, HAR02 | implemented with gaps | `examples/modules/cap_fs/` (`CapFs.aum`, `module.toml`, `reference.rs`, `run.sh`), `capfsdemo.rs` | `bash examples/modules/cap_fs/run.sh` → exit 0 (word increment matches `reference.rs` at 23 and 31 bytes, traversal refused, `UK-4001`); `bash examples/modules/cap_fs/run_project.sh` → exit 0 (project grants, pinned `ProviderSet`, loopback `PONG`, denied dial accepted 0 connections); `bash examples/modules/rust_kv/run_demo.sh` → exit 0 (granted read/write matches `reference.rs`, perturbed, denied); `python3 scripts/test-umbrella --case HAR02` 1 pass | Compiled Austral module reads/writes granted roots matching `rustc` oracle; traversal refused; real in-place word transform (no `__embed`); project document is the call and capability authority; `rust_kv` marker proves the workflow ran | Scoped callback (no module-facing ABI yet) |

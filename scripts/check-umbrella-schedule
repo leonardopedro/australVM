@@ -24,7 +24,8 @@ run fails a job within a day instead of waiting to be noticed.
 
 Verdicts:
     0  the newest scheduled run completed successfully, or the schedule is not
-       due yet (see below)
+       due yet (see below), or it is red but a *later* run of the same workflow
+       on the default branch succeeded (`pending-green`, see below)
     1  missing (no scheduled run has fired once it was due) or red (the newest
        one's conclusion is not `success`) — this is the flag the check exists
        for
@@ -45,7 +46,20 @@ misses.
 `--json` reads a saved list response (the shape of
 `.../runs?event=schedule`), so a recorded run can be re-read without the
 network and the verdicts above can be exercised offline; a saved response
-decides `missing` as missing, because the workflow's age is not in it.
+decides `missing` as missing, because the workflow's age is not in it, and it
+cannot be superseded by a later run, because that run is not in it either.
+
+A red scheduled run is not always a red lane now: the lane takes pushes too, so
+a later *successful* run of the same workflow (event `push` or `schedule`) on
+the default branch means the defect that run reported has been exercised again
+and passed, and the newest scheduled run is stale evidence rather than a red
+lane. That verdict is `pending-green`, exit **0**, with its own message: the
+schedule's own proof is still the next scheduled run, so this never reads
+`green`. It costs one extra request, spent only when the newest scheduled run is
+red. Measured 2026-12-07: the scheduled fuzz run `47846994840` (red on the
+`cache_key` compile break) was superseded by the push run `47871209893`
+(success, `cache_key` step 15 green), which read `pending-green` instead of
+failing every push until the next Monday.
 """
 
 import argparse
@@ -151,12 +165,15 @@ def workflow_is_due(repo, workflow, token, since_days):
     return due, note
 
 
-def verdict(data, due=True, why=None):
+def verdict(data, due=True, why=None, later=None):
     """The whole decision, so `--selftest` can exercise it without the network.
 
     Returns (exit code, message). `data` is one page of the list endpoint;
     `due` says whether the workflow is old enough for a scheduled run to have
-    been expected, and `why` is the sentence for when it is not.
+    been expected, `why` is the sentence for when it is not, and `later` is the
+    candidate superseding run (a dict) for a red newest run — it only counts
+    when its `created_at` is strictly after the red run's, so the ordering is
+    decided here and not by the caller's search.
     """
     if not isinstance(data, dict):
         return 2, "cannot check: the response is not an object"
@@ -179,12 +196,50 @@ def verdict(data, due=True, why=None):
     if run.get("status") != "completed":
         return 3, f"pending: {describe(run)} has not finished"
     if run.get("conclusion") != "success":
+        red_at = str(run.get("created_at") or "")
+        if (isinstance(later, dict)
+                and later.get("status") == "completed"
+                and later.get("conclusion") == "success"
+                and str(later.get("created_at") or "") > red_at):
+            return 0, (
+                f"pending-green: {describe(run)} did not succeed, but "
+                f"{describe(later)} concluded success after it, so that red is "
+                f"stale; the next scheduled run is the schedule's own evidence"
+            )
         return 1, f"red: {describe(run)} did not succeed"
     return 0, f"green: {describe(run)} concluded success"
 
 
-def run_case(name, data, want, needle, due=True):
-    code, msg = verdict(data, due)
+def newest_success_after(repo, workflow, red, token):
+    """The newest completed run of the same workflow that succeeded after `red`.
+
+    The lane is exercised by pushes as well as by its cron, so a red scheduled
+    run can describe a defect the tree has since fixed: the run that fixed it
+    re-exercises the same workflow and passes. Only `push` and `schedule` events
+    count — a pull-request run is a different tree — and only a strictly later
+    `created_at`, which `verdict` re-checks. Returns None when there is no such
+    run, so the caller keeps the red verdict.
+    """
+    path = urllib.parse.quote(workflow, safe="")
+    data = get_json(f"{API}/repos/{repo}/actions/workflows/{path}/runs?per_page=30", token)
+    runs = data.get("workflow_runs") if isinstance(data, dict) else None
+    if not isinstance(runs, list):
+        die(2, "check-umbrella-schedule: the supersession lookup is not a runs list")
+    red_at = str(red.get("created_at") or "")
+    for run in runs:  # newest first
+        if not isinstance(run, dict):
+            continue
+        if run.get("event") not in ("push", "schedule"):
+            continue
+        if run.get("status") != "completed" or run.get("conclusion") != "success":
+            continue
+        if str(run.get("created_at") or "") > red_at:
+            return run
+    return None
+
+
+def run_case(name, data, want, needle, due=True, later=None):
+    code, msg = verdict(data, due, None, later)
     ok = code == want and needle in msg
     print(f"[{'pass' if ok else 'FAIL'}] {name}: {msg}")
     if not ok:
@@ -210,8 +265,19 @@ def selftest():
             ],
         }
 
+    def run_at(stamp, conclusion="success", event="push"):
+        return {"id": 4, "status": "completed", "conclusion": conclusion,
+                "head_sha": "c" * 40, "created_at": stamp, "event": event}
+
     cases = [
         ("a scheduled success is green", green, 0, "concluded success"),
+        ("a red run a later success supersedes is pending-green",
+         red("failure"), 0, "pending-green", True, run_at("2026-12-07T16:54:00Z")),
+        ("a success older than the red run does not supersede it",
+         red("failure"), 1, "did not succeed", True, run_at("2026-12-06T04:00:00Z")),
+        ("a later run that did not pass does not supersede it",
+         red("failure"), 1, "did not succeed", True,
+         run_at("2026-12-07T16:54:00Z", conclusion="failure")),
         ("no scheduled run is missing", {"total_count": 0, "workflow_runs": []}, 1, "missing"),
         ("a failed scheduled run is red", red("failure"), 1, "did not succeed"),
         ("a cancelled scheduled run is red", red("cancelled"), 1, "did not succeed"),
@@ -265,8 +331,10 @@ def main():
             die(2, f"check-umbrella-schedule: {args.json} -> not JSON: {e}")
         source = args.json
         # The file has no workflow age in it, so a saved response decides
-        # `missing` as missing (see the docstring).
+        # `missing` as missing (see the docstring); it cannot carry a
+        # superseding run either, so nothing is looked up.
         due, note = True, None
+        repo, token = None, None
     else:
         repo = args.repo or origin_repo()
         if not repo or "/" not in repo:
@@ -283,6 +351,11 @@ def main():
         note = why
 
     code, msg = verdict(data, due, note)
+    if code == 1 and msg.startswith("red:") and repo is not None:
+        # One extra request, only here: a later successful run of the same
+        # workflow makes the red one stale evidence, which is `pending-green`.
+        later = newest_success_after(repo, args.workflow, data["workflow_runs"][0], token)
+        code, msg = verdict(data, due, note, later)
     print(f"check-umbrella-schedule: {msg}  [{source}]")
     if code == 3 and args.pending_ok:
         return 0

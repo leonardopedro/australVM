@@ -8,6 +8,7 @@ cases check the marker/oracle the child was supposed to produce.
 
 Usage:
   scripts/test-umbrella --lane cli --case HAR01 --strict --json
+  scripts/test-umbrella --lane e2e --touched-from changed.txt --strict
   scripts/test-umbrella --all --json
   scripts/test-umbrella --list
 
@@ -87,28 +88,36 @@ REQUIRED_CASES = {
         "SUITE_UMBRELLA_DRIVER",
         "SUITE_UMBRELLA_CARGO",
         "SUITE_UMBRELLA_INSTALL_PREFIX",
-        "SUITE_SCALAR_ABI",
         "SUITE_UMBRELLA_INTERFACE",
-        "SUITE_UMBRELLA_SCALARS",
-        "SUITE_UMBRELLA_BUFFER",
         "SUITE_UMBRELLA_CACHE",
-        "SUITE_UMBRELLA_CALLBACKS",
-        "SUITE_UMBRELLA_CHECKED",
         "SUITE_UMBRELLA_DIST_REQUEST",
         "SUITE_UMBRELLA_DIST_TLS",
-        "SUITE_UMBRELLA_EITHER",
-        "SUITE_UMBRELLA_EITHER_ALLOC",
-        "SUITE_UMBRELLA_HANDLES",
         "SUITE_UMBRELLA_LINKING",
         "SUITE_UMBRELLA_POLICY",
-        "SUITE_UMBRELLA_TEXT",
         "SUITE_UMBRELLA_ORDINARY_LIBRARY",
         "SUITE_UMBRELLA_WORKER_IPC",
         "SUITE_UMBRELLA_SUPERVISED",
         "SUITE_UMBRELLA_STANDALONE",
         "SUITE_PROCESS",
     ),
+    # U28: the adapter/ABI suites are the `abi` lane, not `build`: they call
+    # the generated wrappers and compare every value by bits against a direct
+    # Rust call, so they answer the ABI01–ABI06 row of the test matrix rather
+    # than the build baseline.
+    "abi": (
+        "SUITE_SCALAR_ABI",
+        "SUITE_UMBRELLA_SCALARS",
+        "SUITE_UMBRELLA_BUFFER",
+        "SUITE_UMBRELLA_TEXT",
+        "SUITE_UMBRELLA_HANDLES",
+        "SUITE_UMBRELLA_CHECKED",
+        "SUITE_UMBRELLA_EITHER",
+        "SUITE_UMBRELLA_EITHER_ALLOC",
+        "SUITE_UMBRELLA_CALLBACKS",
+    ),
     "capability": ("HAR02",),
+    # U30's PKG05: in-process reload and cancellation churn.
+    "package": ("PKG05",),
     # U24: the fixed-seed corpora. They are required in the lane so a corpus
     # cannot quietly shrink or lose a seed without a red case.
     "robustness": (
@@ -140,12 +149,73 @@ REQUIRED_CASES = {
 # runs `--census` before it runs a lane, so the census is a gate on its own.
 REQUIRED_CASE_CENSUS = {
     "cli": 2,
-    "build": 31,
+    "build": 22,
+    "abi": 9,
     "capability": 1,
+    "package": 1,
     "robustness": 8,
     "nightly": 5,
     "mutation": 10,
 }
+
+# U28: the owned/borrowed API census. The adapter descriptor is the
+# module<->provider boundary, so the census classifies every transport the
+# parser implements and pins how many descriptors each one carries in the
+# committed goldens. A new `*_ABI_VERSION` in `interface.rs` that this table
+# does not classify fails the census, which is what keeps a new transport from
+# landing without an ownership decision. `borrowed` = the caller keeps the
+# allocation (by-value scalars, caller-owned buffers); `mixed` = borrowed in
+# and owned out (text: `&str` in, `String` out); `owned` = the provider keeps
+# the allocation and the module holds a handle with a destructor.
+API_TRANSPORTS = {
+    "scalar": {"constant": "ADAPTER_ABI_VERSION", "versions": (1,), "class": "borrowed"},
+    "buffer": {"constant": "BUFFER_ABI_VERSION", "versions": (1, 2), "class": "borrowed"},
+    "text": {"constant": "TEXT_ABI_VERSION", "versions": (1,), "class": "mixed"},
+    "handle": {"constant": "HANDLE_ABI_VERSION", "versions": (1,), "class": "owned"},
+}
+API_GOLDEN_CENSUS = {"scalar": 5, "buffer": 3, "text": 0, "handle": 1}
+API_GOLDEN_CLASSES = {"borrowed": 8, "mixed": 0, "owned": 1}
+ADAPTER_GOLDEN_DIR = os.path.join(ROOT, "test-programs", "adapters")
+INTERFACE_SRC = os.path.join(ROOT, "umbrella", "src", "interface.rs")
+ADAPTER_RT_SRC = os.path.join(ROOT, "safestos", "adapter-rt", "src", "adapters.rs")
+
+# U22's compiled-module capability workflow. The `e2e` lane runs it: the stock
+# front end emits checked CPS (`--lfi-sandbox`), `modhost` loads that CPS under
+# `module.toml` and the script measures the granted read/write, the refused
+# traversal, the perturbation and the missing-grant denial. It needs the
+# compiler, the bridge and `rustc` (the reference oracle), so it is optional in
+# its lane and selected only when a path that can change its outcome was
+# touched (`--touched-from`).
+E2E_DIR = os.path.join(ROOT, "examples", "modules", "cap_fs")
+E2E_TOUCHES = (
+    "examples/modules/cap_fs/",
+    "safestos/cranelift/src/cps.rs",
+    "safestos/cranelift/src/module.rs",
+    "safestos/cranelift/src/capstd_mod.rs",
+    "lib/Compiler_cps.ml",
+)
+# The five lines run.sh prints only after the checks they name succeeded.
+# A transcript that merely claims success cannot produce them all.
+E2E_LINES = (
+    "granted: read data/records.txt, wrote out/result.txt (23 bytes) matching the reference",
+    "denied traversal: ../outside/sentinel.txt refused while the module ran; sentinel unchanged",
+    "perturbation: changed input produced the changed reference output (31 bytes)",
+    "denied: without the rs_cap_write grant the load is refused (UK-4001) and no file is created",
+    "cap_fs workflow: granted read/write matched the reference, traversal refused, "
+    "perturbation tracked, ungranted call denied",
+)
+# U19: `run_project.sh` drives the same module through `umbrella --project`
+# instead of `modhost`, so the project document's grants and capabilities block
+# are the authority. These five lines print only after the checks they name ran.
+E2E_PROJECT_LINES = (
+    "fs: --project read data/records.txt and wrote out/result.txt through the granted roots",
+    "denied: without the rs_cap_write grant the --project run is refused and writes nothing",
+    "net: --project dialed the granted loopback endpoint and read PONG",
+    "net denied: with no network block the dial returns a refusal and the listener "
+    "accepts 0 connections",
+    "cap_fs project: fs workflow, ProviderSet admission, grant denial and loopback "
+    "dial all measured",
+)
 
 DEMO_DIR = os.path.join(ROOT, "examples", "modules", "rust_kv")
 BRIDGE_DIR = os.path.join(ROOT, "safestos", "cranelift")
@@ -319,12 +389,14 @@ SUITES = {
         False,
     ),
     # U06's bounded child runner: deadline, process group, reaped children.
-    # 8 since U06b added the capture-limit flood case and the orphan-held-pipe
-    # case; both are the hardening that item exists for.
+    # 9 since `child_helper` joined as a `#[test]` entry point the other cases
+    # re-exec (it runs one selected test and exits); the eight checks below it
+    # are U06b's capture-limit and orphan-held-pipe hardening plus the original
+    # six.
     "SUITE_PROCESS": (
         os.path.join(ROOT, "umbrella", "Cargo.toml"),
         ["--lib", "process::tests"],
-        8,
+        9,
         False,
     ),
     # U11's exported C surface for generated wrappers/non-Rust callers.
@@ -417,7 +489,7 @@ SUITES = {
     "SUITE_UMBRELLA_CACHE": (
         os.path.join(ROOT, "umbrella", "Cargo.toml"),
         ["--test", "cache"],
-        7,
+        9,
         False,
     ),
     "SUITE_UMBRELLA_CALLBACKS": (
@@ -540,6 +612,21 @@ SUITES = {
 # U24's corpora are pinned in their own lane, not `build`, so the build lane's
 # baseline stays the baseline suites and `--lane robustness` runs the corpora
 # without a full build lane.
+# U28: the adapter roundtrip suites (scalar/buffer/text/handle/checked/
+# Either/callback) and the exported C surface belong in `abi`; see
+# REQUIRED_CASES for why they are not `build`.
+ABI_SUITES = (
+    "SUITE_SCALAR_ABI",
+    "SUITE_UMBRELLA_SCALARS",
+    "SUITE_UMBRELLA_BUFFER",
+    "SUITE_UMBRELLA_TEXT",
+    "SUITE_UMBRELLA_HANDLES",
+    "SUITE_UMBRELLA_CHECKED",
+    "SUITE_UMBRELLA_EITHER",
+    "SUITE_UMBRELLA_EITHER_ALLOC",
+    "SUITE_UMBRELLA_CALLBACKS",
+)
+
 ROBUSTNESS_SUITES = (
     "SUITE_CPS_FUZZ",
     "SUITE_UMBRELLA_FUZZ_FRAMES",
@@ -718,7 +805,7 @@ def case_har01(ctx):
         (["--json"], "no cases selected"),
         (["--case", "NO_SUCH_CASE", "--json"], "unknown case"),
         (["--lane", "no-such-lane", "--json"], "unknown lane"),
-        (["--lane", "abi", "--json"], "selected no cases"),
+        (["--lane", "oracle", "--json"], "selected no cases"),
     ]
     for args, needle in usage:
         bad = _child(ctx, args)
@@ -926,6 +1013,267 @@ def case_har02(ctx):
         "mutant_exit": mrec["returncode"],
         "mutant_claims_rejected": mclaims,
         "mutant_marker_absent": True,
+    }
+
+
+def _cap_fs_verdict(out, returncode):
+    """Why a cap_fs transcript is not evidence, or None when it is.
+
+    The oracle is the five lines `run.sh` prints only after each named check
+    ran, plus a zero exit. It is a function so the negative control below runs
+    the same comparison instead of restating it.
+    """
+    if returncode != 0:
+        return "exit %s" % returncode
+    missing = [line for line in E2E_LINES if line not in out]
+    if missing:
+        return "output lacks %r" % missing[0]
+    claims = _success_claims(out)
+    if claims:
+        return "workflow claims PASS instead of reporting measured facts: %r" % (
+            claims,
+        )
+    return None
+
+
+def _cap_fs_project_verdict(out, returncode):
+    """Why a `--project` capability transcript is not evidence, or None.
+
+    Same shape as `_cap_fs_verdict`: a zero exit plus the five lines
+    `run_project.sh` prints only after the fs grant, the denied grant, the
+    granted dial and the denied dial each ran. A transcript that prints only the
+    closing summary cannot pass it, which the negative control checks.
+    """
+    if returncode != 0:
+        return "exit %s" % returncode
+    cursor = 0
+    for line in E2E_PROJECT_LINES:
+        found = out.find(line, cursor)
+        if found < 0:
+            return "output lacks %r%s" % (
+                line,
+                " after the previous line" if cursor else "",
+            )
+        cursor = found + len(line)
+    claims = _success_claims(out)
+    if claims:
+        return "workflow claims PASS instead of reporting measured facts: %r" % (
+            claims,
+        )
+    return None
+
+
+def case_fs09(ctx):
+    """U19: the capability workflow through the production driver.
+
+    `run.sh` (E2E01) runs under `modhost`; this case runs the same compiled
+    module through `umbrella --project`, so the document's `grants` are the call
+    authority and its `capabilities` block is the filesystem/network authority,
+    and the pinned provider is admitted by `ProviderSet`. Prerequisites are the
+    same tool set plus `python3`/`sha256sum`, which the script uses to stage the
+    documents and pin the provider digest.
+    """
+    stages = {
+        e["stage"]: e for e in harness.probe_prerequisites(ctx.repo_root, ctx.env)
+    }
+    needed = ("cargo", "rustc", "linker", "frontend", "bridge")
+    unusable = [stages[s] for s in needed if stages[s]["status"] != harness.PREREQ_OK]
+    missing_tools = [
+        name for name in ("python3", "sha256sum") if shutil.which(name) is None
+    ]
+    if unusable or missing_tools:
+        raise harness.Gap(
+            "FS09 needs %s; not usable here: %s"
+            % (
+                ", ".join(needed + tuple(missing_tools)),
+                "; ".join(
+                    [
+                        "%s %s (%s; %s)"
+                        % (e["stage"], e["status"], e["detail"], e["remedy"])
+                        for e in unusable
+                    ]
+                    + ["%s is not on PATH" % name for name in missing_tools]
+                ),
+            )
+        )
+
+    script = os.path.join(E2E_DIR, "run_project.sh")
+    rec = harness.run_capture(
+        ["bash", script], timeout=ctx.timeout, env=ctx.env, cwd=E2E_DIR
+    )
+    if rec["timed_out"]:
+        raise harness.CaseFailure("the --project capability workflow timed out")
+    out = rec["stdout"] + rec["stderr"]
+    verdict = _cap_fs_project_verdict(out, rec["returncode"])
+    if verdict is not None:
+        raise harness.CaseFailure(
+            "the --project capability workflow is not evidence: %s: %s"
+            % (verdict, _trunc(out))
+        )
+
+    # Negative control: the closing summary line alone, exit 0, must be
+    # rejected by the same oracle, so the per-check lines are load-bearing.
+    mutant = os.path.join(ctx.scratch, "cap-fs-project-transcript-only.sh")
+    with open(mutant, "w", encoding="utf-8") as handle:
+        handle.write(
+            "#!/usr/bin/env bash\nset -euo pipefail\nprintf '%s\\n' "
+            + json.dumps(E2E_PROJECT_LINES[-1])
+            + "\nexit 0\n"
+        )
+    mrec = harness.run_capture(
+        ["bash", mutant], timeout=ctx.timeout, env=ctx.env, cwd=E2E_DIR
+    )
+    mout = mrec["stdout"] + mrec["stderr"]
+    mverdict = _cap_fs_project_verdict(mout, mrec["returncode"])
+    if mverdict is None:
+        raise harness.CaseFailure(
+            "the oracle accepts a transcript that prints only the summary line, "
+            "so its per-check lines cannot fail"
+        )
+    return {
+        "workflow_exit": rec["returncode"],
+        "checked_lines": len(E2E_PROJECT_LINES),
+        "transcript_only_rejected": mverdict,
+    }
+
+
+def case_e2e01(ctx):
+    # Same prerequisite set as HAR02: the module is compiled by the stock front
+    # end, `run.sh` builds `modhost` from cargo, and the reference oracle is
+    # compiled by rustc on every run. An unusable stage is an explained gap.
+    stages = {
+        e["stage"]: e for e in harness.probe_prerequisites(ctx.repo_root, ctx.env)
+    }
+    needed = ("cargo", "rustc", "linker", "frontend", "bridge")
+    unusable = [stages[s] for s in needed if stages[s]["status"] != harness.PREREQ_OK]
+    if unusable:
+        raise harness.Gap(
+            "E2E01 needs %s; not usable here: %s"
+            % (
+                ", ".join(needed),
+                "; ".join(
+                    "%s %s (%s; %s)"
+                    % (e["stage"], e["status"], e["detail"], e["remedy"])
+                    for e in unusable
+                ),
+            )
+        )
+
+    # The checked lowering is what makes this path run at all: the manifest
+    # defaults `[limits] sandbox` to true, so a CPS carrying raw `Deref`/
+    # `Store` is refused by modhost before any check executes.
+    cps_path = os.path.join(E2E_DIR, "module.cps")
+    with open(cps_path, "rb") as handle:
+        cps_bytes = handle.read()
+    if b"__sandbox_load" not in cps_bytes:
+        raise harness.CaseFailure(
+            "%s carries no __sandbox_load, so it is not the checked lowering; "
+            "regenerate it with examples/modules/cap_fs/gen_cps.sh" % cps_path
+        )
+
+    rec = harness.run_capture(
+        ["bash", os.path.join(E2E_DIR, "run.sh")],
+        timeout=ctx.timeout,
+        env=ctx.env,
+        cwd=E2E_DIR,
+    )
+    if rec["timed_out"]:
+        raise harness.CaseFailure("the cap_fs workflow timed out")
+    out = rec["stdout"] + rec["stderr"]
+    verdict = _cap_fs_verdict(out, rec["returncode"])
+    if verdict is not None:
+        raise harness.CaseFailure(
+            "the cap_fs workflow is not evidence: %s: %s" % (verdict, _trunc(out))
+        )
+
+    # Negative control: a script that prints the closing summary and exits 0
+    # did none of the work. The same oracle must reject it, so the detail-line
+    # comparison is load-bearing rather than decorative.
+    mutant = os.path.join(ctx.scratch, "cap_fs-transcript-only.sh")
+    with open(mutant, "w", encoding="utf-8") as handle:
+        handle.write(
+            "#!/usr/bin/env bash\nset -euo pipefail\nprintf '%s\\n' "
+            + json.dumps(E2E_LINES[-1])
+            + "\nexit 0\n"
+        )
+    mrec = harness.run_capture(
+        ["bash", mutant], timeout=ctx.timeout, env=ctx.env, cwd=E2E_DIR
+    )
+    mout = mrec["stdout"] + mrec["stderr"]
+    mverdict = _cap_fs_verdict(mout, mrec["returncode"])
+    if mverdict is None:
+        raise harness.CaseFailure(
+            "the oracle accepts a transcript that prints only the summary line, "
+            "so its detail-line check cannot fail"
+        )
+    return {
+        "workflow_exit": rec["returncode"],
+        "checked_cps_bytes": len(cps_bytes),
+        "transcript_only_rejected": mverdict,
+    }
+
+
+def case_pkg05(ctx):
+    """PKG05: repeated generation reloads and cancellations stay bounded.
+
+    `scripts/umbrella-budget --phase churn` drives both halves: supervised
+    generations cancelled at a 1 ms deadline (no surviving worker, no scratch
+    leak) and six in-process adapter reloads (one mapped image and at most one
+    retained scratch directory per generation, both removed at exit). The
+    values are read back from the run, not assumed.
+    """
+    stages = {
+        e["stage"]: e for e in harness.probe_prerequisites(ctx.repo_root, ctx.env)
+    }
+    needed = ("cargo", "rustc", "linker")
+    missing = [s for s in needed if stages[s]["status"] != "ok"]
+    if missing:
+        raise harness.Gap(
+            "PKG05 needs %s; not usable here: %s"
+            % (", ".join(needed), ", ".join(missing))
+        )
+    rec = harness.run_capture(
+        [sys.executable, os.path.join(ROOT, "scripts", "umbrella-budget"),
+         "measure", "--phase", "churn", "--runs", "5"],
+        timeout=ctx.timeout,
+        env=ctx.env,
+        cwd=ctx.repo_root,
+    )
+    if rec["timed_out"]:
+        raise harness.CaseFailure("the PKG05 churn soak timed out")
+    out = rec["stdout"] + rec["stderr"]
+    if rec["returncode"] != 0:
+        raise harness.CaseFailure(
+            "the PKG05 churn soak exited %s: %s"
+            % (rec["returncode"], _trunc(out))
+        )
+    values = {
+        name: int(value)
+        for name, value in re.findall(
+            r"^(pkg05_[a-z_]+)\t(\d+)\t", out, re.M
+        )
+    }
+    expected = {
+        "pkg05_cancel_survivors": 0,
+        "pkg05_cancel_tmp_leaks": 0,
+        "pkg05_reload_generations": 6,
+    }
+    for name, want in expected.items():
+        if values.get(name) != want:
+            raise harness.CaseFailure(
+                "%s is %r, expected %d: %s"
+                % (name, values.get(name), want, _trunc(out))
+            )
+    if values.get("pkg05_reload_fd_growth", 99) > 8:
+        raise harness.CaseFailure(
+            "reload churn grew %d descriptors: %s"
+            % (values["pkg05_reload_fd_growth"], _trunc(out))
+        )
+    return {
+        "cancel_runs": values.get("pkg05_cancel_runs"),
+        "reload_generations": values.get("pkg05_reload_generations"),
+        "reload_fd_growth": values.get("pkg05_reload_fd_growth"),
+        "reload_scratch_dirs": values.get("pkg05_reload_scratch_dirs"),
     }
 
 
@@ -1265,7 +1613,57 @@ CASES = [
         "required": True,
         "fixture": False,
         "what": "the rust_kv workflow performs its checks and writes the marker; a printed PASS, the old transcript and an `echo PASS` mutant are rejected",
+        # The demo builds the umbrella binary and compiles the fixture through
+        # the front-end, so a cold `target/` legitimately exceeds the 120 s
+        # default (measured 122 s on CI). The case is not a suite; this cap only
+        # bounds the two builds plus the demo's own checks.
+        "timeout": 900.0,
         "fn": case_har02,
+    },
+    {
+        "id": "E2E01",
+        "lane": "e2e",
+        "required": False,
+        "fixture": False,
+        "touches": E2E_TOUCHES,
+        "timeout": 900.0,
+        "what": (
+            "the compiled cap_fs module runs its four measured checks under "
+            "modhost, and a summary-only transcript is rejected"
+        ),
+        "fn": case_e2e01,
+    },
+    {
+        "id": "FS09",
+        "lane": "e2e",
+        "required": False,
+        "fixture": False,
+        # The same module and provider as E2E01, plus the umbrella binary (built
+        # offline when absent) and four project runs (two fs, two dials).
+        "touches": E2E_TOUCHES
+        + ("umbrella/src/", "umbrella/Cargo.toml", "umbrella/Cargo.lock"),
+        "timeout": 1200.0,
+        "what": (
+            "the compiled cap_fs module runs through umbrella --project: granted "
+            "roots match the reference, the ungranted write is refused, a granted "
+            "dial reads PONG and an ungranted one is refused with no connection"
+        ),
+        "fn": case_fs09,
+    },
+    {
+        "id": "PKG05",
+        "lane": "package",
+        "required": True,
+        "fixture": False,
+        # Six adapter generations compile through rustc, plus five supervised
+        # runs; a cold cargo target is the long pole.
+        "timeout": 1800.0,
+        "what": (
+            "repeated in-process generations and 1 ms cancellations leave no "
+            "surviving worker, no scratch leak, and bounded per-generation "
+            "descriptors/scratch"
+        ),
+        "fn": case_pkg05,
     },
     {
         "id": "BLD08",
@@ -1279,7 +1677,11 @@ CASES = [
         {
             "id": suite_id,
             "lane": (
-                "robustness" if suite_id in ROBUSTNESS_SUITES else "build"
+                "robustness"
+                if suite_id in ROBUSTNESS_SUITES
+                else "abi"
+                if suite_id in ABI_SUITES
+                else "build"
             ),
             "required": True,
             "fixture": False,
@@ -1408,6 +1810,157 @@ def _census():
     return 0 if ok else 1
 
 
+def _api_census():
+    """Enforce the owned/borrowed adapter API census (U28).
+
+    Reads what the tree declares and what the committed goldens actually
+    exercise; neither half alone is enough. A transport constant with no
+    ownership class is a failure, and so is a golden descriptor whose transport
+    is not in the table or whose version is outside the accepted range. The
+    counts are pinned so removing a block from a golden is red.
+    """
+    ok = True
+    try:
+        interface = open(INTERFACE_SRC, encoding="utf-8").read()
+    except OSError as exc:
+        print("api-census: FAIL cannot read %s: %s" % (INTERFACE_SRC, exc))
+        return 1
+
+    declared = dict(
+        re.findall(
+            r"pub const ([A-Z][A-Z0-9_]*_ABI_VERSION): u32 = (\d+);",
+            interface,
+        )
+    )
+    known = {spec["constant"] for spec in API_TRANSPORTS.values()}
+    for constant, value in sorted(declared.items()):
+        if constant not in known:
+            print(
+                "api-census: FAIL %s = %s is not classified as borrowed/mixed/owned"
+                % (constant, value)
+            )
+            ok = False
+    for transport in sorted(API_TRANSPORTS):
+        spec = API_TRANSPORTS[transport]
+        if spec["constant"] not in declared:
+            print(
+                "api-census: FAIL transport %r: %s is not declared"
+                % (transport, spec["constant"])
+            )
+            ok = False
+            continue
+        current = int(declared[spec["constant"]])
+        if current != max(spec["versions"]):
+            print(
+                "api-census: FAIL transport %r: %s is %d, pinned %d"
+                % (transport, spec["constant"], current, max(spec["versions"]))
+            )
+            ok = False
+
+    # The scalar encoding constant is declared in two crates; the descriptor
+    # side's equality with the runtime is what makes a wrapper linkable.
+    try:
+        runtime = open(ADAPTER_RT_SRC, encoding="utf-8").read()
+    except OSError as exc:
+        print("api-census: FAIL cannot read %s: %s" % (ADAPTER_RT_SRC, exc))
+        return 1
+    runtime_match = re.search(
+        r"pub const SCALAR_ABI_VERSION: u32 = (\d+);", runtime
+    )
+    scalar = declared.get("ADAPTER_ABI_VERSION")
+    if not runtime_match or scalar is None or runtime_match.group(1) != scalar:
+        print(
+            "api-census: FAIL scalar ABI disagrees: descriptor says %s, runtime says %s"
+            % (scalar, runtime_match.group(1) if runtime_match else "absent")
+        )
+        ok = False
+
+    counts = {transport: 0 for transport in API_TRANSPORTS}
+    try:
+        goldens = sorted(
+            name for name in os.listdir(ADAPTER_GOLDEN_DIR) if name.endswith(".golden")
+        )
+    except OSError as exc:
+        print("api-census: FAIL cannot read %s: %s" % (ADAPTER_GOLDEN_DIR, exc))
+        return 1
+    for name in goldens:
+        path = os.path.join(ADAPTER_GOLDEN_DIR, name)
+        text = open(path, encoding="utf-8").read()
+        for block_no, block in enumerate(re.split(r"\n\s*\n", text), 1):
+            lines = [line.strip() for line in block.splitlines()]
+            lines = [line for line in lines if line and not line.startswith("#")]
+            transports = [line.split()[1] for line in lines if line.startswith("abi ")]
+            if not transports:
+                continue
+            if "schema 1" not in lines:
+                print(
+                    "api-census: FAIL %s block %d has no `schema 1`" % (name, block_no)
+                )
+                ok = False
+            if len(transports) != 1:
+                print(
+                    "api-census: FAIL %s block %d declares %d transports: %s"
+                    % (name, block_no, len(transports), ", ".join(transports))
+                )
+                ok = False
+                continue
+            line = next(line for line in lines if line.startswith("abi "))
+            parts = line.split()
+            transport, version = parts[1], int(parts[2])
+            if transport not in API_TRANSPORTS:
+                print(
+                    "api-census: FAIL %s block %d uses unclassified transport %r"
+                    % (name, block_no, transport)
+                )
+                ok = False
+                continue
+            if version not in API_TRANSPORTS[transport]["versions"]:
+                print(
+                    "api-census: FAIL %s block %d uses %s %d, pinned %s"
+                    % (
+                        name,
+                        block_no,
+                        transport,
+                        version,
+                        "/".join(str(v) for v in API_TRANSPORTS[transport]["versions"]),
+                    )
+                )
+                ok = False
+            counts[transport] += 1
+
+    classes = {name: 0 for name in API_GOLDEN_CLASSES}
+    for transport, count in counts.items():
+        pinned = API_GOLDEN_CENSUS.get(transport, 0)
+        if count != pinned:
+            print(
+                "api-census: FAIL transport %r has %d descriptor(s), pinned %d"
+                % (transport, count, pinned)
+            )
+            ok = False
+        classes[API_TRANSPORTS[transport]["class"]] += count
+    for name, count in classes.items():
+        pinned = API_GOLDEN_CLASSES.get(name, 0)
+        if count != pinned:
+            print(
+                "api-census: FAIL %s descriptor(s): %d, pinned %d"
+                % (name, count, pinned)
+            )
+            ok = False
+    if not ok:
+        return 1
+    print(
+        "api-census: %d descriptor(s) over %d transport(s), borrowed %d / mixed %d / owned %d — pinned"
+        % (
+            sum(counts.values()),
+            len(API_TRANSPORTS),
+            classes["borrowed"],
+            classes["mixed"],
+            classes["owned"],
+        )
+    )
+    return 0
+
+
 def _select(args, parser):
     if args.all and (args.lane or args.case):
         parser.error("--all cannot be combined with --lane/--case")
@@ -1431,6 +1984,24 @@ def _select(args, parser):
         selected = [
             c for c in CASES if c["lane"] in args.lane and not c["fixture"]
         ]
+    if args.touched_from is not None:
+        try:
+            with open(args.touched_from, "r", encoding="utf-8") as handle:
+                changed = [line.strip() for line in handle if line.strip()]
+        except OSError as exc:
+            parser.error(
+                "--touched-from cannot read %r: %s" % (args.touched_from, exc)
+            )
+        # A case with no `touches` is not touched-only: it is selected by the
+        # lane/--case request alone. A touched-only case runs only when one of
+        # its prefixes changed, so an unrelated branch runs nothing (and says
+        # so) instead of taking the cost of a full compiler/JIT run.
+        selected = [
+            c
+            for c in selected
+            if c.get("touches") is None or _touched_matches(changed, c["touches"])
+        ]
+        return selected
     if not selected:
         parser.error(
             "selection is empty: %s selected no cases"
@@ -1443,6 +2014,14 @@ def _select(args, parser):
     return selected
 
 
+def _touched_matches(paths, prefixes):
+    for path in paths:
+        for prefix in prefixes:
+            if path == prefix or path.startswith(prefix):
+                return True
+    return False
+
+
 def _build_parser():
     p = argparse.ArgumentParser(
         prog="test-umbrella",
@@ -1453,12 +2032,26 @@ def _build_parser():
     p.add_argument("--case", action="append", default=[], metavar="ID")
     p.add_argument("--all", action="store_true", help="every non-fixture case")
     p.add_argument("--strict", action="store_true", help="a required gap fails")
+    p.add_argument(
+        "--touched-from",
+        default=None,
+        metavar="FILE",
+        help=(
+            "restrict the selection to touched-only cases whose paths changed "
+            "(one path per line, as `git diff --name-only` prints)"
+        ),
+    )
     p.add_argument("--json", action="store_true", help="NDJSON events on stdout")
     p.add_argument("--list", action="store_true", help="print the case inventory")
     p.add_argument(
         "--census",
         action="store_true",
         help="enforce the pinned required-case census and exit",
+    )
+    p.add_argument(
+        "--api-census",
+        action="store_true",
+        help="enforce the pinned owned/borrowed adapter API census and exit",
     )
     p.add_argument("--keep", action="store_true", help="keep the run directory")
     p.add_argument("--seed", type=int, default=0)
@@ -1475,6 +2068,9 @@ def main(argv=None):
     if args.census:
         return _census()
 
+    if args.api_census:
+        return _api_census()
+
     if args.list:
         for case in CASES:
             if case["fixture"]:
@@ -1485,6 +2081,11 @@ def main(argv=None):
         return 0
 
     selected = _select(args, parser)
+    if not selected:
+        # Only a `--touched-from` run can get here: no changed path matched a
+        # touched-only case, which is the intended "nothing relevant changed".
+        print("test-umbrella: touched selection matched no case; nothing to run")
+        return 0
     started = time.monotonic_ns()
     run_dir = tempfile.mkdtemp(prefix="test-umbrella-", dir=args.scratch_root)
     env = dict(os.environ)

@@ -493,3 +493,54 @@ fn the_jit_executes_an_austral_module_through_the_generated_adapters() {
         String::from_utf8_lossy(&out.stdout)
     );
 }
+
+/// U30: crossing latency, measured rather than asserted. Ignored by default so
+/// the suite's pinned `passed` count is unchanged; `scripts/umbrella-budget`
+/// runs it with `--ignored --nocapture` and parses the `budget ` lines.
+///
+/// Both loops call the same exported function over the same words; the direct
+/// call is the oracle for what the wrapper adds. `black_box` keeps the loop
+/// from being folded without penalising one side more than the other.
+#[test]
+#[ignore]
+fn adapter_crossing_latency_is_measured() {
+    let path = build_library();
+    let lib = Library::open(&path);
+    let direct: extern "C" fn(f64, i64) -> f64 =
+        unsafe { std::mem::transmute(lib.symbol("rs_scale")) };
+    let wrapper: Wrapper2 = unsafe { std::mem::transmute(lib.symbol("rs_scale__adapter")) };
+
+    const N: u64 = 1_000_000;
+    let factor = std::hint::black_box(-2.5);
+    let value = std::hint::black_box(4i64);
+
+    let mut acc = 0.0f64;
+    for _ in 0..(N / 10) {
+        acc += direct(factor, value);
+    }
+    let start = std::time::Instant::now();
+    for _ in 0..N {
+        acc += direct(std::hint::black_box(factor), std::hint::black_box(value));
+    }
+    let direct_ns = start.elapsed().as_nanos() as f64 / N as f64;
+
+    let fw = f64_word(factor);
+    let vw = word(ScalarType::I64, ScalarValue::I64(value));
+    let mut wacc = 0u64;
+    for _ in 0..(N / 10) {
+        wacc = wacc.wrapping_add(wrapper(fw, vw));
+    }
+    let start = std::time::Instant::now();
+    for _ in 0..N {
+        wacc = wacc.wrapping_add(wrapper(std::hint::black_box(fw), std::hint::black_box(vw)));
+    }
+    let wrapper_ns = start.elapsed().as_nanos() as f64 / N as f64;
+    std::hint::black_box((acc, wacc));
+
+    println!("budget scalar_direct_ns_per_call={direct_ns:.3}");
+    println!("budget scalar_adapter_ns_per_call={wrapper_ns:.3}");
+    println!(
+        "budget scalar_adapter_overhead_ns_per_call={:.3}",
+        wrapper_ns - direct_ns
+    );
+}

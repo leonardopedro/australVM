@@ -24,10 +24,19 @@ fi
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 
+# The manifest defaults `[limits] sandbox` to true, so modhost refuses a
+# module.cps that still carries raw `Deref`/`Store`. The front end therefore
+# emits the checked intrinsics (`--lfi-sandbox`). Emission also JIT-compiles
+# the binary in this process, and that compile needs a configured region even
+# though nothing it emits is run; modhost compiles the CPS again against the
+# manifest's own arena, so these numbers are a compile-time placeholder, not
+# the module's budget.
+AVM_SANDBOX_BASE="${AVM_SANDBOX_BASE:-268435456}" \
+AVM_SANDBOX_LIMIT="${AVM_SANDBOX_LIMIT:-8388608}" \
 LD_LIBRARY_PATH="$(dirname "$BRIDGE"):$ROOT${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
     "$AUSTRAL" compile "$HERE/CapFs.aum" \
     --entrypoint=CapFs:main \
-    --use-cps-jit --allow-all --target-type=c \
+    --use-cps-jit --allow-all --lfi-sandbox --target-type=c \
     --emit-cps="$HERE/module.cps" \
     --emit-adapters="$HERE/module.adapters" \
     --output="$tmp/module.c" > "$tmp/compile.log" 2>&1 || {

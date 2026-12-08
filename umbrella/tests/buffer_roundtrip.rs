@@ -524,3 +524,58 @@ fn buffer_trap_child_exit() {
     }
     panic!("the wrapper must have aborted before returning");
 }
+
+/// U30: buffer crossing latency, measured rather than asserted. Ignored by
+/// default so the pinned suite count is unchanged; `scripts/umbrella-budget
+/// --phase latency` runs it and parses the `budget ` lines.
+#[test]
+#[ignore]
+fn adapter_crossing_latency_is_measured() {
+    let path = shared_library();
+    let lib = Library::open(&path);
+    let direct: extern "C" fn(*const u8, i64) -> i64 =
+        unsafe { std::mem::transmute(lib.symbol("avm_checksum")) };
+    let wrapper: Wrapper2 =
+        unsafe { std::mem::transmute(lib.symbol("avm_checksum__adapter")) };
+
+    let bytes = [1u8, 2, 3, 4, 5, 6, 7, 8];
+    let ptr = std::hint::black_box(bytes.as_ptr());
+    let len = std::hint::black_box(bytes.len() as i64);
+    const N: u64 = 1_000_000;
+
+    let mut acc = 0i64;
+    for _ in 0..(N / 10) {
+        acc = acc.wrapping_add(direct(ptr, len));
+    }
+    let start = std::time::Instant::now();
+    for _ in 0..N {
+        acc = acc.wrapping_add(direct(
+            std::hint::black_box(ptr),
+            std::hint::black_box(len),
+        ));
+    }
+    let direct_ns = start.elapsed().as_nanos() as f64 / N as f64;
+
+    let word_ptr = std::hint::black_box(ptr as u64);
+    let word_len = std::hint::black_box(len as u64);
+    let mut wacc = 0u64;
+    for _ in 0..(N / 10) {
+        wacc = wacc.wrapping_add(wrapper(word_ptr, word_len));
+    }
+    let start = std::time::Instant::now();
+    for _ in 0..N {
+        wacc = wacc.wrapping_add(wrapper(
+            std::hint::black_box(word_ptr),
+            std::hint::black_box(word_len),
+        ));
+    }
+    let wrapper_ns = start.elapsed().as_nanos() as f64 / N as f64;
+    std::hint::black_box((acc, wacc));
+
+    println!("budget buffer_direct_ns_per_call={direct_ns:.3}");
+    println!("budget buffer_adapter_ns_per_call={wrapper_ns:.3}");
+    println!(
+        "budget buffer_adapter_overhead_ns_per_call={:.3}",
+        wrapper_ns - direct_ns
+    );
+}

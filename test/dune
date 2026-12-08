@@ -169,7 +169,7 @@
 (tests
  (names CpsLoopLoweringTest)
  (modules CpsLoopLoweringTest)
- (libraries austral_lib austral_cps_gen austral_rust_bridge ounit2))
+ (libraries austral_lib austral_cps_gen austral_rust_bridge austral_liquid ounit2))
 
 ; UL5 §9: the falsification table (`docs/UL5_REFINEMENT.md`), as cases that
 ; compile a program the relation forbids and require the named refusal. The

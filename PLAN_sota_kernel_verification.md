@@ -1162,7 +1162,7 @@ the artifact, so `mm0-c` checks them too.
   run's summary lists, per case, the gate logs in its own directory, so the
   transcript of a red case can be found from the summary alone. `make drift-controls` runs
   `scripts/w3-drift-controls all` and then the `*-drift-control` scripts, and
-  `make test` depends on it — the Makefile states the cost, because every control
+  `make test-drift` depends on it — the Makefile states the cost, because every control
   is a full gate run (~4.5 min). A case cannot be made cheaper (the case *is* the gate
   run), so `-j N` runs independent ones at once — and a run writes its own wall
   clock down rather than leaving it in a transcript: the runner appends one row

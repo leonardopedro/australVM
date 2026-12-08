@@ -84,6 +84,13 @@ GATE="$ROOT/scripts/verify-invariants"
 
 say()  { printf '%s\n' "$*"; }
 fail() { printf 'w3-drift-controls: FAIL %s\n' "$*" >&2; }
+# A mutation that cannot be applied is a failure, not a green case. Without
+# this check the gate below runs on the pristine copy and `expect_fail` reports
+# "did not fail" for a control that was never exercised, which is a message
+# about the wrong thing (measured on CI 2026-12-07: the L9 tier refusal).
+mutate() {  # python3 on stdin edits the named path(s)
+    python3 - "$@" || { fail "$CASE: the mutation did not apply"; return 1; }
+}
 # A case this shell cannot exercise. It is reported as a `[gap]` — counted, named
 # in the summary, and never as a hold — because a case that silently `return 0`s
 # would make `make drift-controls` green for the wrong reason.
@@ -124,10 +131,26 @@ JOBS="${W3_DRIFT_JOBS:-1}"
 # ── helpers ────────────────────────────────────────────────────────────────
 # `$cw` is the case's own scratch dir and `TMPDIR` its own temporary root, so a
 # case never sees another case's files or the gate's `mktemp -d` results.
+# A case is one whole gate run, so a gate that never finishes used to hang the
+# whole sweep — and with it `make test` and the concurrency group it holds. The
+# bound is per case: measured 2026-12-07, one run is 222 s on a 12-core host, and
+# two concurrent runs cost the same 222/224 s, so `W3_DRIFT_CASE_TIMEOUT` (900 s
+# by default, ~4x the measurement) only ever fires on a run that is not
+# progressing. `timeout` exits 124, which is not the exit 1 a control expects, so
+# a timed-out case fails *as that case*, by name, instead of stopping the sweep.
+W3_DRIFT_CASE_TIMEOUT="${W3_DRIFT_CASE_TIMEOUT:-900}"
+case_timeout() {
+    if command -v timeout >/dev/null 2>&1; then
+        timeout "$W3_DRIFT_CASE_TIMEOUT" "$@"
+    else
+        "$@"
+    fi
+}
+
 gate_run() {   # log, then VAR=value … for the gate's environment
     local log="$1"; shift
     local rc=0 dir n
-    ( cd "$ROOT" && env "$@" bash scripts/verify-invariants ) >"$log" 2>&1 || rc=$?
+    ( cd "$ROOT" && case_timeout env "$@" bash scripts/verify-invariants ) >"$log" 2>&1 || rc=$?
     # Kept per run: a case that runs the gate twice keeps both logs, numbered in
     # the order they ran, instead of the second overwriting the first.
     dir="$RUN_DIR/$CASE"
@@ -138,8 +161,19 @@ gate_run() {   # log, then VAR=value … for the gate's environment
     return "$rc"
 }
 expect_fail() {  # log, check text
-    grep -qF "[FAIL] $1" "$2" || { fail "$CASE: $1 did not fail"; return 1; }
-    say "  [FAIL] $1"
+    if grep -qF "[FAIL] $1" "$2"; then
+        say "  [FAIL] $1"
+        return 0
+    fi
+    # A gate that stopped before its summary never reached this check, so the
+    # absence of the line says nothing about the claim. Name that instead of
+    # reading a truncated run as a check that stayed green.
+    if ! grep -q '^verify-invariants: ' "$2" 2>/dev/null; then
+        fail "$CASE: the gate run produced no summary line, so $1 was never exercised"
+    else
+        fail "$CASE: $1 did not fail"
+    fi
+    return 1
 }
 # The §W3 state-cell expectation is matched *without* its `(N row(s))` suffix.
 # That number is the plan table's row count, so it moves whenever the owner adds
@@ -231,7 +265,7 @@ case_phase-d-self-vocabulary() {
 
 case_phase-d-measured-coverage() {
     mm0_copy "$cw/mm0"
-    python3 - "$cw/mm0/clif.mm0" <<'PY'
+    mutate "$cw/mm0/clif.mm0" <<'PY' || return 1
 import pathlib, sys
 p = pathlib.Path(sys.argv[1])
 lines = p.read_text().splitlines(keepends=True)
@@ -253,7 +287,7 @@ PY
 
 case_isa-hypothesis-pin() {
     mm0_copy "$cw/mm0"
-    python3 - "$cw/mm0/isa.mm0" <<'PY'
+    mutate "$cw/mm0/isa.mm0" <<'PY' || return 1
 import pathlib, re, sys
 p = pathlib.Path(sys.argv[1])
 text = p.read_text()
@@ -277,7 +311,7 @@ case_clif-vocabulary() {
 }
 
 case_clif-citations() {
-    python3 - "$ROOT/mm0/clif.mm0" "$cw/clif.mm0" <<'PY'
+    mutate "$ROOT/mm0/clif.mm0" "$cw/clif.mm0" <<'PY' || return 1
 import pathlib, re, sys
 text = pathlib.Path(sys.argv[1]).read_text()
 new, n = re.subn(r"(-- cites: \S+ sha256=)([0-9a-f])",
@@ -306,7 +340,7 @@ case_witness-axiom() {
 
 case_memsafe-edge() {
     mm0_copy "$cw/mm0"
-    python3 - "$cw/mm0" <<'PY'
+    mutate "$cw/mm0" <<'PY' || return 1
 import pathlib, sys
 root = pathlib.Path(sys.argv[1])
 hits = 0
@@ -340,7 +374,7 @@ PY
 # tests, and must stay green.
 case_lfi-tier-refusal() {
     cp "$ROOT/safestos/cranelift/src/module.rs" "$cw/module.rs" || exit 2
-    python3 - "$cw/module.rs" <<'PY'
+    mutate "$cw/module.rs" <<'PY' || return 1
 import pathlib, sys
 p = pathlib.Path(sys.argv[1])
 text = p.read_text()
@@ -371,7 +405,7 @@ PY
 # copied, because nothing else is what this pin reads.
 case_l10-mount-order() {
     cp "$ROOT/safestos/cranelift/src/ui.rs" "$cw/ui.rs" || exit 2
-    python3 - "$cw/ui.rs" <<'PY'
+    mutate "$cw/ui.rs" <<'PY' || return 1
 import pathlib, sys
 p = pathlib.Path(sys.argv[1])
 text = p.read_text()
@@ -417,7 +451,7 @@ case_liquid-golden() {
 # UI and L9 pins beside it read other files and must stay green.
 case_l12-admission-order() {
     cp "$ROOT/safestos/gpu/src/batch.rs" "$cw/batch.rs" || exit 2
-    python3 - "$cw/batch.rs" <<'PY'
+    mutate "$cw/batch.rs" <<'PY' || return 1
 import pathlib, sys
 p = pathlib.Path(sys.argv[1])
 text = p.read_text()
@@ -494,7 +528,7 @@ case_cert-approved() {
 case_w3-approved-row() {
     rm -rf "$cw/approved"
     cp -R "$ROOT/mm0/approved" "$cw/approved" || exit 2
-    python3 - "$cw/approved/quasi_rh_7_8.stmts" <<'PY'
+    mutate "$cw/approved/quasi_rh_7_8.stmts" <<'PY' || return 1
 import pathlib, sys
 p = pathlib.Path(sys.argv[1])
 text = p.read_text()

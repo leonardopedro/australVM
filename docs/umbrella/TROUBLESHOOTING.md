@@ -73,6 +73,178 @@ cleanup ────────────────────► generati
 | IO | a capability error naming the root, host or policy | `--project` with the narrowed `capabilities` entry | the call completes inside the declared root/policy |
 | cleanup | a lingering worker or a second run refusing state | rerun; `doctor` | a clean second run with the same result |
 
+## Captured stage transcripts (2026-12-07)
+
+Each block below is output copied from a run, not retyped prose. The captures
+were made with `umbrella/target/debug/umbrella` (`umbrella 0.1.0`, Rust
+1.99.0) on Linux `aarch64`, a checkout at `$TREE` and scratch at `$SCRATCH`.
+Only those two absolute prefixes are substituted; every other character of the
+shown line is what the binary printed. A line consisting of `…` marks setup
+output elided from the block. The exit status was read from the process, not
+inferred.
+
+```text
+stage        exit  command (abridged)
+parse          2  umbrella --json --bad
+preflight      1  umbrella --project untrusted.json
+cargo          1  umbrella --cratedir $SCRATCH/nocdylib M.aum
+artifact       1  umbrella --project art.json
+frontend       1  umbrella --cratedir $TREE/umbrella/modules/rscrate A.aum B.aum
+descriptor     1  umbrella --descriptor-document empty.txt --emit-wrappers out-w
+load           1  umbrella --project load.json M.aum
+auth           1  umbrella modules/Demo.aum
+worker/JIT     1  umbrella --manifest module.toml --entry does_not_exist modules/Demo.aum
+IO             1  umbrella --project io2.json
+cleanup        1→0  umbrella --supervised --deadline-ms 1 …, then --deadline-ms 5000
+```
+
+### parse — exit 2, nothing ran
+
+`--json` still writes the usage error to stderr and emits no `error` event, so
+stdout is empty and no stage line can be mistaken for the cause.
+
+```text
+$ umbrella --json --bad
+umbrella: unknown option `--bad` (unknown strict fields are not ignored)
+usage: umbrella [--project <json>] [--manifest <toml>] [--entry <name>]
+…
+       umbrella --help | --version
+[exit 2; stdout empty]
+```
+
+### preflight — an unimplemented profile is refused before any stage
+
+```text
+$ umbrella --project untrusted.json
+umbrella: profile `untrusted-native` is not implemented (U26 supplies its build/native isolation); refusing before any stage
+[exit 1]
+```
+
+A malformed document is refused at the same stage, with the field named:
+`umbrella: project badfield.json: unknown field `modl`` (exit 1).
+
+### cargo — the selection, not the compiler, refused
+
+A crate directory with a library but no `cdylib` target; cargo itself exits 0,
+and umbrella refuses the selection before any artifact is read.
+
+```text
+$ umbrella --cratedir $SCRATCH/nocdylib M.aum
+umbrella: build environment: none of the build-affecting variables are set
+umbrella: cargo metadata package `nocdylib` declares no cdylib target; umbrella can only load a shared library
+[exit 1]
+```
+
+### artifact — identified before it is mapped
+
+A prebuilt provider path that does not hold an ELF image. Build was denied, so
+no cargo process ran; the identity read is what refused.
+
+```text
+$ umbrella --project art.json
+policy: profile=trusted-native build=denied (project does not authorize building native source) load=allowed (project authorizes loading 1 provider(s)) call=denied (no extern call grants are declared)
+policy: scope: build/load authorization was exercised above; the call grant is separate, so a denied call does not mean the build or library initializer was contained
+umbrella: build not authorized; using prebuilt provider $SCRATCH/fake.so
+umbrella: cannot read the identity of $SCRATCH/fake.so: not an ELF image
+[exit 1]
+```
+
+### frontend — the import graph is refused before the compiler runs
+
+Two modules that import each other. The build and provider map above it did
+run, which is why the stage boundary matters when reading the log.
+
+```text
+$ umbrella --cratedir $TREE/umbrella/modules/rscrate A.aum B.aum
+…
+umbrella: the module list has an import cycle (`A` -> `B` -> `A`); no dependency order exists for it, so pass a list without one
+[exit 1]
+```
+
+### descriptor — a document with no adapter blocks
+
+`--descriptor-document` is a bounded start: nothing is built, mapped or
+compiled.
+
+```text
+$ umbrella --descriptor-document empty.txt --emit-wrappers out-w
+umbrella: empty.txt contains no adapter blocks (`abi scalar`, `abi buffer`, `abi handle` or `abi text`)
+[exit 1]
+```
+
+### load — build ran, mapping was refused
+
+The project authorizes the build but not loading. The build output and the
+cache copy are both named, then the map is refused; this is the ordering the
+policy scope sentence describes.
+
+```text
+$ umbrella --project load.json M.aum
+policy: profile=trusted-native build=allowed (project authorizes building $TREE/umbrella/modules/rscrate) load=denied (project does not authorize loading a provider) call=denied (no extern call grants are declared)
+…
+umbrella: built ./.umbrella-cache/cb9e19e8d2d0cd27483dcee511aa471f6212a0989d722938b58a1fc13d250a6c/provider/librscrate.so (sha256 3ec6eda06d039286497c21869730f415b4d0de9f48e70734c4db18e36337ec1b, DT_NEEDED: libgcc_s.so.1, libc.so.6)
+umbrella: load is not authorized by the project; refusing to map ./.umbrella-cache/providers/3ec6eda06d039286497c21869730f415b4d0de9f48e70734c4db18e36337ec1b.so (any build above already ran)
+[exit 1]
+```
+
+### auth — a denied call after build and load
+
+`modules/Demo.aum` with no manifest. The denial names the principal (`anon`,
+because no manifest supplied the module name) and the adapter symbol.
+
+```text
+$ umbrella modules/Demo.aum
+…
+umbrella: built and loaded 1 adapter wrapper(s) (rs_demo_checksum__adapter) from /tmp/umbrella-adapters-3409959-2-1796650905174286008/libumbrella_adapters_1.so
+umbrella: Compilation error: UK-4001: Authorization denied — 'anon' is not granted 'rs_demo_checksum__adapter'
+[exit 1]
+```
+
+### worker/JIT — the compiled entry name does not exist
+
+```text
+$ umbrella --manifest module.toml --entry does_not_exist modules/Demo.aum
+…
+umbrella: Function 'does_not_exist' not found. Available: [main, compute]
+[exit 1]
+```
+
+A supervised deadline is the same stage's other refusal:
+
+```text
+$ umbrella --supervised --deadline-ms 1 --manifest module.toml modules/Demo.aum
+…
+umbrella: entry `compute` runs in a supervised worker (deadline 1ms)
+umbrella: worker did not reply within 1ms; its group was killed
+[exit 1]
+```
+
+### IO — capability construction fails before any effect
+
+The entry compiled; the capability set could not be installed because the
+document's `state_dir` is an existing regular file. This is the IO stage: the
+call grant and the provider were both admitted, and execution never started.
+
+```text
+$ umbrella --project io2.json
+…
+umbrella: entry `compute` compiled, executing
+umbrella: cannot construct capabilities: cannot create state dir $SCRATCH/state-file: File exists (os error 17)
+[exit 1]
+```
+
+### cleanup — the rerun after a killed group
+
+The deadline kill above is also the cleanup evidence: the group was killed and
+reaped, and the same command with a normal deadline succeeds. There is no
+separate cleanup error message in this build.
+
+```text
+$ umbrella --supervised --deadline-ms 5000 --manifest module.toml modules/Demo.aum
+RESULT -1781872834555808882
+[exit 0]
+```
+
 ## Stage notes
 
 ### parse (exit 2)
@@ -213,6 +385,51 @@ with its process group. A second run that refuses state is a cleanup finding,
 not a build finding — rerun `doctor` and the same command; the result should be
 identical.
 
+## Supported types, targets and build trust
+
+- **Profiles.** `dev` and `trusted-native` run; `untrusted-native` is refused
+  at preflight, so no command here claims isolation the binary does not
+  implement. `trusted-native` documents bypass: a provider may use raw
+  `std::fs`/sockets, and a build script runs with the caller's authority.
+- **Targets.** The loader accepts a Linux ELF of this host's machine, pointer
+  width and byte order, with `EI_OSABI` System V or GNU. Both native Linux
+  platforms are release targets, but only the host this tree was built on has
+  measured them; a foreign artifact is refused before `dlopen`
+  ([`ABI_COMPAT.md`](ABI_COMPAT.md)).
+- **Adapter types.** Scalars (`Unit`, `Bool`, `I32`, `U32`, `I64`, `U64`,
+  `F32`, `F64`), caller-owned buffers with a declared direction, text
+  (`&str` in / owned `String` out), owned-value handles with a destructor, and
+  the checked `Option`/`Either`/`Result` scalar forms. Records, references,
+  `Span` and `Unit` in a parameter or return position are refused by the
+  descriptor validator rather than guessed.
+- **Build trust.** `--deny-build-overrides` refuses `RUSTFLAGS`, `RUSTC`,
+  `CARGO_BUILD_TARGET` and an applicable `.cargo/config{,.toml}` before cargo
+  is spawned. Without it those inputs are recorded in the log, not restricted —
+  a build script still runs as the invoking user, and no call grant applies to
+  it.
+
+## Residual unsafe seams
+
+`unsafe` in the driver is confined to the FFI boundary; there is no unsafe
+abstraction over module data. The sites an operator can reason about are
+(`scripts/check-umbrella-unsafe` fails if a source file grows `unsafe` without
+a row here):
+
+| Area | Sites | Contract they rely on |
+|---|---|---|
+| Process control (`process.rs`) | `libc::kill(-pid, SIGKILL)`, `waitpid` | the worker was started in its own process group; the pid was not reused while the group was live |
+| Worker supervision (`worker.rs`) | `pre_exec` + `setrlimit(RLIMIT_AS)`, `kill(-pid, SIGKILL)` | the limit is set between fork and exec (one async-signal-safe syscall, no allocation) and cannot be raised by the worker; the killed pid is this worker's process-group leader |
+| Provider admission (`policy.rs`, `provider.rs`) | `dlopen`, `dlsym` | the path is the verified content-addressed copy, the handle is held, and the name was validated before the call |
+| Adapter binding (`adapters.rs`) | `dlopen`/`dlsym`, `transmute` to `extern "C"` fns, generation retire/drain calls | the symbol's descriptor declares its signature and the generation it belongs to; a retired generation is drained before a new table is visible |
+| Generated wrappers (`interface.rs` renders these) | the `unsafe extern "C"` blocks and `Box::from_raw` in the emitted Rust | the descriptor fixes scalar classes, buffer direction and length, and the handle destructor; a value is freed exactly once by the registry that minted it |
+| Bridge calls (`main.rs`, `umbrella_worker.rs`) | `cranelift_last_error`/`cranelift_free_string`, `safestos_load_auth_manifest` | the pointers are the bridge's own NUL-terminated/free pair and the manifest bytes live for the call |
+
+The unsafe blocks in emitted wrapper source are text until the wrapper crate is
+compiled; `scripts/check-adapter-descriptors` pins the shape that text is
+rendered from. This inventory is code-level, not a proof: no Miri run covers
+the `dlopen` path, and a panic across a generated `extern "C"` boundary is
+reported through the bridge's error channel rather than proven unreachable.
+
 ## Common questions
 
 **`doctor` says `MISSING front-end` but `austral` is in the tree.**
@@ -230,6 +447,13 @@ The PR job runs the same binary against the bridge and `austral` it just built,
 with `scripts/test-umbrella --strict`: a required case's explained gap is a
 failure, not a skip. Read the case id in the annotation, then reproduce it with
 `python3 scripts/test-umbrella --case <ID> --strict`.
+
+**An `e2e` case is not selected.**
+`E2E01` is selected either by `--lane e2e` or by `--touched-from <file>` when a
+listed path matches its declared `touches` prefixes. A touched run with no
+match prints `test-umbrella: touched selection matched no case; nothing to run`
+and exits 0, which is "nothing to run", not a pass; `--lane e2e --strict` runs
+it unconditionally, and `HAR02` remains the `rust_kv` capability-lane case.
 
 **A required case disappeared after a refactor.**
 The PR census (`python3 scripts/test-umbrella --census`) compares the required

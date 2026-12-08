@@ -713,8 +713,8 @@ shell, so the `nix-shell -p python3 --run …` wrapper is part of each command:
   `LinearityCheck`'s exact-consumption permission as a verdict table: the
   model accepts every case exact consumption accepts and diverges in exactly
   `branch-one-sided-use` and `live-drop`, and the reverse direction fails
-  the gate. Plain `python3`; `make test` depends on it (`make live-erased`
-  alone). Agreement with the small positive L12 corpus was measured
+  the gate. Plain `python3`; `make test-drift` depends on it (`make live-erased`
+  alone; `make test` is the suite alone, which is minutes). Agreement with the small positive L12 corpus was measured
   2026-12-03 (LiquidDependent/Family/IndexTypes/Erasure/Descent suites, 51
   tests, all OK against the built binary) and is a correspondence of the
   exercised shapes, not a proof that both implement one rule.
@@ -835,13 +835,13 @@ shell, so the `nix-shell -p python3 --run …` wrapper is part of each command:
   row could not be read back; nothing writes that path now. Retention is bounded
   (`W3_DRIFT_KEEP`, default 20 run directories, newest kept; `0` disables
   pruning), and a run's summary prints, per case, the log files under its own
-  `runs/<id>/<case>/`, so a red case in a `make test` transcript names its
+  `runs/<id>/<case>/`, so a red case in a `make test-drift` transcript names its
   transcript. `liquid-golden` is the one case conditional on
   the shell: the gate guards that check on `command -v why3` and reports it as
   an explained `[gap]` when the prover is absent, so the drifted copy has no
   `[FAIL]` to produce. The case then prints `[gap] liquid-golden: why3 not on
   PATH …` and the summary reads `13 case(s) held, 1 not covered in this shell`
-  — never a silent pass, which is what lets `make test` run past
+  — never a silent pass, which is what lets `make test-drift` run past
   `drift-controls` under `nix develop .#ocaml` (where the `default` shell that
   carries why3 does not build).
   `make drift-controls` runs it at `DRIFT_JOBS` (default `nproc`) plus the
@@ -850,7 +850,9 @@ shell, so the `nix-shell -p python3 --run …` wrapper is part of each command:
   two L11 controls (`l11a-ordering`, `l11b-conversion`) and
   `tree-law-drift-control` — then
   `obj-drift-control` and `subst-obligation-drift-control` serially, because
-  those edit the tree and rebuild. `make test` depends on it. The two
+  those edit the tree and rebuild. `make test-drift` depends on it (`make test`
+  is the suite alone since 2026-12-07, so a suite verdict lands in minutes and
+  the sweep has its own bounded CI job). The two
   parallel halves together measure 1h25m27s serial against 1h01m31s at two jobs
   (2026-11-18, before the two L11 controls joined the loop; the ~30% saving is
   the point, not the wall clock). It never
@@ -955,7 +957,7 @@ shell, so the `nix-shell -p python3 --run …` wrapper is part of each command:
   is the layout `make bridge` leaves and CI has. Measured from a clean tree
   with no root copy: `157 passed, 8 explained gap(s), 0 failed` in 197 s.
 - Entry points outside `scripts/`: the `Makefile` (`make all` / `make test` /
-  `make bridge`, all guarded by `check-bridge-fresh`; `make w9` for the two
+  `make test-suite` / `make test-drift` / `make test-all` / `make bridge`, all guarded by `check-bridge-fresh`; `make w9` for the two
   lean-shell checks below), `run-examples.sh`,
   `test-programs/runner.py`, `demo_module/run_demo.sh`.
 

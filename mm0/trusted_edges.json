@@ -1,0 +1,21 @@
+{
+  "schema": 1,
+  "what": "Every edge a UL5/UL6 certificate leans on without proving it. An edge is a producer the gate cannot re-derive: the rows a build reports, a bridge primitive's declared behaviour, a driver boundary. `docs/UL5_REFINEMENT.md` §8 fixes the split — MM0 checks the ledger's arithmetic, this file names who produced the figures it is checked over — and `scripts/check-trusted-edges` refuses a file whose edges name missing code, and a P5 row whose `origin` names an edge that is not here.",
+  "edges": [
+    {
+      "id": "ul5.pass_emission",
+      "kind": "pass_emission",
+      "statement": "A build reports its UL5 rows: the P3 byte spans and the P6 compiler arena from the placement plan (`HardwareBoundsGate.refinement_rows_json`), P1's loop counts and P2's release edges from a walk of the lowered CPS (`RefinementRows.loop_rows`, `RefinementRows.release_rows`), P4's annotated and stripped serializations (`RefinementRows.erasure_rows`), and P5's declared ranges from the Liquid leg's own §6 goals (`LiquidConstraints.declared_ranges`). The gate cannot re-derive these figures — they are what the build saw — so it trusts the emission and checks the arithmetic over what was emitted.",
+      "producers": [
+        "lib/HardwareBoundsGate.ml",
+        "lib/RefinementRows.ml",
+        "lib/liquid/LiquidConstraints.ml"
+      ],
+      "artifact": "mm0/rows",
+      "consumer": "scripts/refinement-ledger-rows",
+      "checker": "mm0/refinement_ledger.mm0",
+      "checked": "every figure's arithmetic, decided by `scripts/refinement-ledger-rows` before anything is written (`off + size <= extent`, `off == index * size`, `bytes <= cap`, `measure == iterations + 1` and `measure <= step_max`, `edges == 1` for a settled row, `bytes == ghost_bytes` for an erasure, `lo <= hi` for an enclosure), and that the stated instance follows from `mm0/refinement_ledger.mm0`'s axioms by its rules.",
+      "unchecked": "that the producer walked the code it says it walked, and that the row set is complete: a row a build never reports is not a row MM0 can refuse. The negative controls in `test/RefinementCounterexamplesTest.ml` and the producers' own tests are what keep the emission from being a licence — a producer that dropped a fact could not emit an instance MM0 accepts, but nothing here can tell a producer that silently emitted fewer rows."
+    }
+  ]
+}

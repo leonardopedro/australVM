@@ -1775,7 +1775,12 @@ fn a_module_running_across_a_reload_sees_the_next_generation() {
         // The front-end's own JIT attempt runs before the wrappers exist; the
         // test compiles the CPS itself with them loaded.
         .env("CPS_JIT_ADVISORY", "1");
-    if bridge_dir.join("libavm_adapter_rt.so").exists() {
+    // Always prepend the release bridge directory: cargo puts this workspace's
+    // own build on `LD_LIBRARY_PATH`, and that cdylib is built from the bridge
+    // with umbrella's feature set, which does not include `hardware-gate`. The
+    // front-end links the default-feature bridge, so inheriting it fails at load
+    // with `undefined symbol: hardware_bounds_gate`.
+    {
         let existing = std::env::var_os("LD_LIBRARY_PATH").unwrap_or_default();
         let joined = if existing.is_empty() {
             bridge_dir.display().to_string()
@@ -1959,4 +1964,142 @@ fn a_forwarder_reaches_the_generation_it_was_bound_to() {
         "the bound table refuses the previous generation's words"
     );
     assert_eq!(unsafe { dispose(after[0], after[1]) }, 0);
+}
+
+/// U30/PKG05: repeated in-process generation reloads stay bounded. Ignored by
+/// default so the pinned suite count is unchanged; `scripts/umbrella-budget
+/// --phase churn` runs it and parses the `pkg05 ` lines.
+///
+/// Each reload builds and maps a new adapter image. The images are retained for
+/// the process lifetime by design (the JIT holds their addresses), and the
+/// staging directories are removed together at exit, so the bound is *per
+/// generation*: one descriptor and at most one scratch directory, not zero.
+/// What would fail is growth beyond that, which is a leak rather than a reload.
+#[test]
+#[ignore]
+fn pkg05_reload_churn_stays_bounded() {
+    fn open_fds() -> usize {
+        std::fs::read_dir("/proc/self/fd")
+            .map(|entries| entries.count())
+            .unwrap_or(0)
+    }
+    fn adapter_dirs() -> usize {
+        std::fs::read_dir(std::env::temp_dir())
+            .map(|entries| {
+                entries
+                    .filter_map(|entry| entry.ok())
+                    .filter(|entry| {
+                        entry
+                            .file_name()
+                            .to_string_lossy()
+                            .starts_with("umbrella-adapters-")
+                    })
+                    .count()
+            })
+            .unwrap_or(0)
+    }
+
+    let _provider = hot_provider();
+    let adapter = handle_adapter("avm_hotbuild", "hot", 1, None);
+    let adapters = [GeneratedAdapter::Handle(&adapter)];
+    const ROUNDS: u32 = 6;
+
+    let fd_before = open_fds();
+    let dirs_before = adapter_dirs();
+    let mut last = 0;
+    for _ in 0..ROUNDS {
+        let built = {
+            let _build = native_build_lock();
+            umbrella::adapters::build_next(&adapters).expect("build the next generation")
+        };
+        umbrella::adapters::load(&built).expect("load the next generation");
+        assert!(
+            built.generation > last,
+            "a reload must advance the generation ({} then {})",
+            last, built.generation
+        );
+        last = built.generation;
+    }
+
+    let fd_growth = open_fds().saturating_sub(fd_before);
+    let scratch_growth = adapter_dirs().saturating_sub(dirs_before);
+    println!("pkg05 reload_generations={ROUNDS}");
+    println!("pkg05 reload_fd_growth={fd_growth}");
+    println!("pkg05 reload_scratch_dirs={scratch_growth}");
+
+    // One mapped image per generation, plus a small allowance for cargo's own
+    // files while the test binary is running.
+    assert!(
+        fd_growth <= ROUNDS as usize + 2,
+        "{fd_growth} descriptor(s) grew over {ROUNDS} reloads"
+    );
+    assert!(
+        scratch_growth <= ROUNDS as usize,
+        "{scratch_growth} adapter scratch director(ies) grew over {ROUNDS} reloads"
+    );
+}
+
+/// U30: handle crossing latency (mint + destroy), measured rather than
+/// asserted. Ignored by default; `scripts/umbrella-budget --phase latency`
+/// runs it and parses the `budget ` lines.
+///
+/// The direct side calls the provider's constructor/destructor exactly as Rust
+/// declares them; the adapter side calls the generated `__new`/`__dispose`
+/// pair, which is the mediated path (slot allocation, generation check).
+#[test]
+#[ignore]
+fn adapter_crossing_latency_is_measured() {
+    let provider = hot_provider();
+    let adapter = handle_adapter("avm_hotbuild", "hot", 1, None);
+    let adapters = [GeneratedAdapter::Handle(&adapter)];
+    let built = {
+        let _build = native_build_lock();
+        umbrella::adapters::build_next(&adapters).expect("build the handle generation")
+    };
+    umbrella::adapters::load(&built).expect("load the handle generation");
+
+    let wrapper_lib = Library::open(&built.path);
+    let new = wrapper_lib.new_fn("avm_hotbuild__new");
+    let dispose = wrapper_lib.dispose_fn("avm_hotbuild__dispose");
+    let provider_lib = Library::open(&provider);
+    let ctor: extern "C" fn(i64) -> *mut libc::c_void =
+        unsafe { std::mem::transmute(provider_lib.symbol("avm_hotbuild_ctor")) };
+    let dtor: unsafe extern "C" fn(*mut libc::c_void) =
+        unsafe { std::mem::transmute(provider_lib.symbol("avm_hotbuild_dtor")) };
+
+    const N: u64 = 200_000;
+    let value = std::hint::black_box(7i64);
+    let mut out = [0i64; 2];
+    let mut acc = 0i64;
+    for _ in 0..(N / 10) {
+        let ptr = ctor(value);
+        unsafe { dtor(ptr) };
+    }
+    let start = std::time::Instant::now();
+    for _ in 0..N {
+        let ptr = ctor(std::hint::black_box(value));
+        unsafe { dtor(std::hint::black_box(ptr)) };
+        acc += ptr.is_null() as i64;
+    }
+    let direct_ns = start.elapsed().as_nanos() as f64 / N as f64;
+
+    for _ in 0..(N / 10) {
+        unsafe { new(value, out.as_mut_ptr()) };
+        unsafe { dispose(out[0], out[1]) };
+    }
+    let start = std::time::Instant::now();
+    for _ in 0..N {
+        let status = unsafe { new(std::hint::black_box(value), out.as_mut_ptr()) };
+        let disposed = unsafe { dispose(out[0], out[1]) };
+        acc += status + disposed;
+    }
+    let wrapper_ns = start.elapsed().as_nanos() as f64 / N as f64;
+    std::hint::black_box(acc);
+
+    println!("budget handle_direct_ns_per_call={direct_ns:.3}");
+    println!("budget handle_adapter_ns_per_call={wrapper_ns:.3}");
+    println!(
+        "budget handle_adapter_overhead_ns_per_call={:.3}",
+        wrapper_ns - direct_ns
+    );
 }

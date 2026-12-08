@@ -153,7 +153,8 @@ HOST_LOADER = /lib64/ld-linux-x86-64.so.2
 # The whole-gate drift controls. Each one builds a scratch copy, drifts exactly
 # one claim in it, runs `scripts/verify-invariants` against that copy and
 # requires the gate to refuse the drift — so each control costs one full gate
-# run (~4.5 min here), and this is the long half of `make test`. They are here as
+# run (~4.5 min here), and this is the long half of `make test-all`/`make
+# test-drift` (never of `make test`, which is the suite alone). They are here as
 # a target of their own so they can be run alone (`make drift-controls`) without
 # rebuilding the compiler, and so their cost is visible rather than hidden
 # inside the test target. `scripts/w3-drift-controls all` covers the checks the
@@ -293,17 +294,17 @@ drift-controls-all: | check-bridge-fresh stage-bridge
 	fi
 
 # ── The tree lock ───────────────────────────────────────────────────────────
-# `make test` runs controls that patch the tree in place (obj-drift-control
+# `make test-drift` runs controls that patch the tree in place (obj-drift-control
 # rewrites `lib/CpsGen.ml` for the length of its run) while others run full
 # gates over that same tree, so two concurrent runs interfere: the second one's
 # gates see the first one's patch and fail on it, and a commit made in the
 # patched window captures the patch (commit 1f8ce68f did, and HEAD then carried
 # `List.rev`). Every entry that runs the suite or edits the tree takes this
-# lock; obj-drift-control reuses it when the suite hands it over.
+# lock; obj-drift-control reuses it when the sweep hands it over.
 TREE_LOCK := .tree.lock
 
 # ── L14.2's live/erased model ───────────────────────────────────────────────
-# Plain python3, no dune and no bridge, so it runs on any host. `make test`
+# Plain python3, no dune and no bridge, so it runs on any host. `make test-drift`
 # depends on it: a model that is only described in docs and never executed is
 # the failure mode this script exists to avoid. It decides its own cases, two
 # controls and the relation to `LinearityCheck`'s exact-consumption rule.
@@ -319,22 +320,33 @@ live-erased:
 	@python3 scripts/live-erased-check
 	@scripts/check-live-erased-lean
 
-.PHONY: test
-test:
-	@flock --timeout 3600 $(TREE_LOCK) $(MAKE) --no-print-directory test-locked
-
-# The OCaml half of `make test`, on its own: the compiler, `@runtest` and the
-# 18 suites, with none of the drift controls.
+# Every case a control runs is one whole `verify-invariants` run, so a gate that
+# stops making progress used to stop the sweep. `scripts/w3-drift-controls`
+# bounds each one (`W3_DRIFT_CASE_TIMEOUT`, 900 s; measured 2026-12-07 at 222 s
+# for a run alone, and 222/224 s for two at once, so the bound only fires on a
+# run that is not progressing) and reports it as that case's failure.
 #
-# This exists because "the OCaml suite" and `make test` are not the same cost:
-# the controls are 23 whole `verify-invariants` runs (each ~5 min; the 15-case
-# W3 half alone measured 62m43s at -j 1, 44m9s at -j 2 on a two-core host — see
+# `make test` is the suite alone, which is minutes. The controls are the gate's
+# own self-tests: 23 whole `verify-invariants` runs (each ~5 min; the 15-case W3
+# half alone measured 62m43s at -j 1, 44m9s at -j 2 on a two-core host — see
 # scripts/w3-drift-controls) plus `obj-drift-control`'s two compiler rebuilds,
-# while a cold `dune build lib/ bin/ test/` measured 4.8 s on 12 cores (2026-12-04).
-# A job that only needs the suite green against its own compiler — `nix-pkg` in
-# CI — used to get the controls too, and that is what let a cold-cache run sit
-# past a 50-minute step bound with no defect behind it. The controls are the
-# gate's self-tests; `build-and-test-linux` runs them through plain `make test`.
+# measured 101-121 min in CI on 2026-12-06. Sharing one target with the suite
+# meant a suite verdict could not appear until every control had run, which is
+# how a stuck gate held the whole `build-and-test-linux` run for hours. They are
+# now `make test-drift`, with their own bounded step and CI job
+# (`.github/workflows/drift-controls.yml`, nightly plus on demand since
+# 2026-12-07 — the sweep took 1 h 43 m on every push, and pinned expectations
+# drift over days); `make test-all` is both halves, controls first and the
+# suite after. `make test` is still the per-push suite, and `verify-invariants`
+# still runs per push in `build-and-test-linux` and in its own job, so the
+# gate's checks are measured on every commit; only the sweep that re-runs the
+# gate under 23 perturbations is nightly.
+.PHONY: test
+test: test-suite
+
+# The suite: the compiler, `@runtest` and the 18 suites, with none of the drift
+# controls. Cold `dune build lib/ bin/ test/` measured 4.8 s on 12 cores
+# (2026-12-04), so this lands in minutes — the fast verdict.
 .PHONY: test-suite
 test-suite:
 	@flock --timeout 3600 $(TREE_LOCK) $(MAKE) --no-print-directory test-suite-locked
@@ -343,12 +355,29 @@ test-suite:
 test-suite-locked: $(BIN) | check-bridge-fresh stage-bridge
 	@$(MAKE) --no-print-directory run-suites
 
+# The gate's self-tests on their own: the L14.2 model, the W3 sweep and the
+# read-only controls, then the two tree-editing controls. They need a built
+# compiler and bridge (`obj-drift-control` rebuilds the compiler) but not the
+# suite, which is why CI runs them in their own bounded job rather than behind
+# `make test`.
+.PHONY: test-drift
+test-drift:
+	@flock --timeout 3600 $(TREE_LOCK) $(MAKE) --no-print-directory test-drift-locked
+
+.PHONY: test-drift-locked
+test-drift-locked: live-erased $(BIN) drift-controls-all | check-bridge-fresh stage-bridge
+
+# Both halves, in the order `make test` used to run them.
+.PHONY: test-all
+test-all:
+	@flock --timeout 3600 $(TREE_LOCK) $(MAKE) --no-print-directory test-locked
+
 .PHONY: test-locked
-test-locked: live-erased $(BIN) drift-controls-all | check-bridge-fresh stage-bridge
+test-locked: test-drift-locked $(BIN) | check-bridge-fresh stage-bridge
 	@$(MAKE) --no-print-directory run-suites
 
-# The suite body itself: one place, so `make test` and `make test-suite` cannot
-# drift apart on what "the suite" is.
+# The suite body itself: one place, so `make test`, `make test-suite` and
+# `make test-all` cannot drift apart on what "the suite" is.
 .PHONY: run-suites
 run-suites:
 	@LD_LIBRARY_PATH=$(BRIDGE_DIR) dune build @runtest
@@ -410,6 +439,30 @@ loader:
 	  && echo yes || echo no
 	@echo -n "host loader present:          "
 	@[ -x "$(HOST_LOADER)" ] && echo "$(HOST_LOADER)" || echo no
+
+.PHONY: budget
+budget:
+	python3 scripts/umbrella-budget measure
+
+.PHONY: budget-check
+budget-check:
+	python3 scripts/umbrella-budget check
+
+.PHONY: budget-selftest
+budget-selftest:
+	python3 scripts/umbrella-budget selftest
+
+.PHONY: umbrella-unsafe
+umbrella-unsafe:
+	scripts/check-umbrella-unsafe
+
+.PHONY: release-gate
+release-gate:
+	python3 scripts/umbrella-release-gate
+
+.PHONY: release-gate-selftest
+release-gate-selftest:
+	python3 scripts/umbrella-release-gate --selftest
 
 .PHONY: install
 install: $(BIN)

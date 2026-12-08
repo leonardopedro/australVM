@@ -425,6 +425,86 @@ let test_the_refinement_rows_report_a_loop _ =
        "{\"clause\":\"P1\",\"loop\":\"LoopRows.countZero i\",\"from\":0,\"to\":0,\
         \"iterations\":1,\"measure\":2,\"step_max\":1024}")
 
+(* The completeness half of P1: the rows must account for every loop the
+   statement tree has. `count_loops` is the independent traversal (shape only,
+   no literal environment), so a `while` the producing walk forgot to descend
+   into shows up as a mismatch instead of as one fewer row. *)
+let test_the_loop_rows_account_for_every_loop _ =
+  let _env, mono = source_module ~name:"LoopRows" loop_fixture in
+  let (funcs, _) = Compiler_cps.compile_module_cps mono in
+  let loops = RefinementRows.loop_rows ~step_max:1024 ~module_name:"LoopRows" funcs in
+  let seen = RefinementRows.count_loops_of funcs in
+  if seen <> 2 then
+    assert_failure
+      (Printf.sprintf "the fixture should lower to two loops, the tree has %d" seen);
+  let rows = List.length loops.RefinementRows.rows in
+  if rows <> 2 then
+    assert_failure (Printf.sprintf "two countable loops should produce two rows, got %d" rows);
+  let json = Yojson.Basic.to_string (RefinementRows.merge (HardwareBoundsGate.refinement_rows_json mono) loops) in
+  assert_bool json
+    (contains json
+       "\"coverage\":{\"loops\":{\"visited\":2,\"rows\":2,\"uncountable\":0}}")
+
+(* A loop whose endpoints are not literals has no row — deliberately — and the
+   denominator has to say so. A build that dropped it without saying anything
+   would look exactly like a module with one fewer loop. *)
+let test_an_uncountable_loop_is_reported_as_uncountable _ =
+  let open Stages.Mtast in
+  (* Built at the Mtast level: the frontend casts a `for` bound to `Index`, so a
+     source fixture cannot carry a runtime bound without a cast the type checker
+     refuses. The unbound temporary is what such a bound lowers to. *)
+  let stmt =
+    MFor (Identifier.make_ident "i",
+          MIntConstant "0",
+          MTemporary (Identifier.make_ident "n", MonoInteger (Unsigned, Width32)),
+          MAssignVar (Identifier.make_qident
+                        (Identifier.make_mod_name "Uncountable",
+                         Identifier.make_ident "acc",
+                         Identifier.make_ident "acc"),
+                      MTemporary (Identifier.make_ident "t",
+                                  MonoInteger (Unsigned, Width32))))
+  in
+  let lowered = Compiler_cps.convert_stmt stmt in
+  let funcs =
+    [ { CpsGen.name = "upto"; params = [ "n" ];
+        return_type = CpsGen.Unit; body = lowered } ]
+  in
+  if RefinementRows.count_loops_of funcs <> 1 then
+    assert_failure "the hand-built function should contain one loop";
+  let loops = RefinementRows.loop_rows ~step_max:1024 ~module_name:"Uncountable" funcs in
+  if List.length loops.RefinementRows.rows <> 0 then
+    assert_failure "a runtime bound must not produce a P1 row";
+  let json =
+    Yojson.Basic.to_string
+      (RefinementRows.merge
+         (`Assoc [ ("module", `String "Uncountable"); ("lane", `String "emit") ])
+         loops)
+  in
+  assert_bool json
+    (contains json
+       "\"coverage\":{\"loops\":{\"visited\":1,\"rows\":0,\"uncountable\":1}}")
+
+(* The producer-side refusal: a row set that is shorter than its own
+   denominator is not a shorter claim, it is an incomplete one, and `merge`
+   must not state it. *)
+let test_the_merge_refuses_a_short_row_set _ =
+  let one_row =
+    `Assoc [ ("clause", `String "P1"); ("loop", `String "M.f i") ]
+  in
+  let short =
+    RefinementRows.{ rows = [ one_row ];
+                     coverage =
+                       `Assoc
+                         [ ("loops",
+                            `Assoc
+                              [ ("visited", `Int 2); ("rows", `Int 2);
+                                ("uncountable", `Int 0) ]) ] }
+  in
+  let plan = `Assoc [ ("module", `String "M"); ("lane", `String "emit") ] in
+  match RefinementRows.merge plan short with
+  | _ -> assert_failure "merge stated a row set shorter than its denominator"
+  | exception RefinementRows.Incomplete _ -> ()
+
 (* P2's row is the *target* edge count, and a release is a statement in the
    CPS (`Discard (App ("<symbol>__free", [Var value]))`), so the producer counts
    them instead of re-reading the types. The fixture is the shape the
@@ -460,7 +540,8 @@ let test_the_refinement_rows_report_a_release _ =
       let releases = RefinementRows.release_rows ~module_name:"Release" funcs in
       let rows =
         RefinementRows.merge ~releases
-          (HardwareBoundsGate.refinement_rows_json prepared.Compiler.prepared_mono) []
+          (HardwareBoundsGate.refinement_rows_json prepared.Compiler.prepared_mono)
+          (RefinementRows.loop_rows funcs)
       in
       let json = Yojson.Basic.to_string rows in
       write_rows json "Release";
@@ -475,11 +556,131 @@ let test_the_refinement_rows_report_a_release _ =
   | exception Error.Austral_error e ->
       assert_failure ("the release fixture failed the frontend:\n" ^ error_text e)
 
+(* P4's row is the erasure measurement per pass: the bytes the build emits and
+   the bytes the same build emits with the TRL-U annotations stripped. The
+   fixture is `LiquidErasureTest`'s shape — the same program twice, differing
+   only in annotations — because that is the only way the claim is honest: if an
+   annotation reached codegen, one of the two serializations would be longer.
+   The figures are taken on `CpsGen.serialize_functions`, the artifact the JIT
+   decodes, so the row is about what would run rather than about source text. *)
+let erasure_pragmas =
+  [ "pragma Liquid_Requires(Contract => \"n : Nat\");";
+    "pragma Liquid_Ensures(Contract => \"result : Span[Nat8, 1]\");" ]
+
+let erasure_functions =
+  [ "function nudge(n: Int64): Int64 is\n" ^
+    "        var r: Int64 := n;\n" ^
+    "        return r;\n" ^
+    "     end;" ]
+
+let erasure_cps ~annotations =
+  let functions = if annotations then erasure_pragmas @ erasure_functions else erasure_functions in
+  let (_, mono) = source_module ~name:"Erasure" functions in
+  let funcs, _ = Compiler_cps.compile_module_cps mono in
+  (mono, funcs)
+
+let test_the_refinement_rows_report_an_erasure _ =
+  let (mono, annotated) = erasure_cps ~annotations:true in
+  let _, stripped = erasure_cps ~annotations:false in
+  let erasures =
+    RefinementRows.erasure_rows ~module_name:"Erasure" ~pass:"cps"
+      ~annotated ~stripped
+  in
+  let rows =
+    RefinementRows.merge ~erasures
+      (HardwareBoundsGate.refinement_rows_json mono)
+      (RefinementRows.loop_rows annotated)
+  in
+  let json = Yojson.Basic.to_string rows in
+  write_rows json "Erasure";
+  assert_bool json (contains json "\"clause\":\"P4\"");
+  assert_bool json (contains json "\"pass\":\"cps\"");
+  (* The claim `p4_an_erased_row_emits_same_bytes` states: the two builds emit
+     one figure. A mismatch means an annotation became a target value. *)
+  let bytes = String.length (CpsGen.serialize_functions ~module_name:"Erasure" annotated) in
+  let ghost = String.length (CpsGen.serialize_functions ~module_name:"Erasure" stripped) in
+  assert_bool
+    (Printf.sprintf
+       "erasure broken at the cps pass: %d annotated bytes vs %d stripped"
+       bytes ghost)
+    (bytes = ghost);
+  assert_bool json
+    (contains json
+       (Printf.sprintf
+          "{\"clause\":\"P4\",\"value\":\"Erasure annotations\",\
+           \"pass\":\"cps\",\"bytes\":%d,\"ghost_bytes\":%d}"
+          bytes ghost))
+
+(* P5's row is the enclosure the *trusted edge* declared, not one the producer
+   invents: the Liquid leg states `min(T) ≤ e ≤ max(T)` as a `.mlw` goal
+   (`LiquidConstraints` §6), so the row is that declaration read back as data.
+   `Int64`'s bounds are the decimal strings they have to be — the lower bound is
+   `-2^63`, which is not an OCaml `int` — and pinning them is the point of the
+   test: a row that rounded them would be a bound nobody declared. *)
+let enclosure_source =
+  [ "pragma Liquid_Requires(Contract => \"n : Nat\");";
+    "function bump(n: Int64): Int64 is\n" ^
+    "        return n + 1;\n" ^
+    "     end;" ]
+
+(* `source_module` stops at the mono module; P5's figures are the Liquid leg's,
+   so this variant keeps the prepared record (and with it the typed module the
+   leg reads). *)
+let prepared_module ~name functions =
+  let aum =
+    Printf.sprintf "module body %s is\n" name
+    ^ String.concat "" (List.map (fun body -> "    " ^ body ^ "\n") functions)
+    ^ "end module body.\n"
+  in
+  let env = Compiler.cenv Compiler.empty_compiler in
+  Compiler.prepare_module env
+    (Compiler.BodyModuleSource { body_filename = name ^ ".aum"; body_code = aum })
+
+let test_the_refinement_rows_report_an_enclosure _ =
+  match prepared_module ~name:"Enclosure" enclosure_source with
+  | exception Error.Austral_error e ->
+      assert_failure ("the enclosure fixture failed the frontend:\n" ^ error_text e)
+  | (_, prepared) ->
+      let ranges =
+        LiquidConstraints.declared_ranges prepared.Compiler.prepared_typed
+      in
+      let triples =
+        List.map
+          (fun (r: LiquidConstraints.declared_range) ->
+            (Printf.sprintf "Enclosure %s %s" r.LiquidConstraints.dr_caller
+               r.LiquidConstraints.dr_term,
+             r.LiquidConstraints.dr_lo, r.LiquidConstraints.dr_hi))
+          ranges
+      in
+      let enclosures =
+        RefinementRows.enclosure_rows ~origin:"proved" triples
+      in
+      let rows =
+        RefinementRows.merge ~enclosures
+          (HardwareBoundsGate.refinement_rows_json prepared.Compiler.prepared_mono)
+          (RefinementRows.loop_rows [])
+      in
+      let json = Yojson.Basic.to_string rows in
+      write_rows json "Enclosure";
+      assert_bool json (contains json "\"clause\":\"P5\"");
+      (* `bump`'s `n + 1` has `Int64` as its result type, so the leg declares the
+         type's own bounds — written exactly, as decimals, because `-2^63` is not
+         an OCaml `int`. *)
+      assert_bool json
+        (contains json
+           "\"value\":\"Enclosure bump (n + 1)\",\
+            \"lo\":\"-9223372036854775808\",\"hi\":\"9223372036854775807\",\
+            \"origin\":\"proved\"")
+
 let suite =
   "CpsLoopLowering" >::: [
       "a bound of 0 executes once (inclusive)" >:: test_zero_bound_loop_is_inclusive;
       "a bounded loop keeps the inclusive endpoint" >:: test_bounded_loop_is_inclusive;
       "MFor lowers to CmpLte" >:: test_hand_built_for_lowers_to_cmplte;
+      "the loop rows account for every loop" >:: test_the_loop_rows_account_for_every_loop;
+      "an uncountable loop is reported as uncountable"
+        >:: test_an_uncountable_loop_is_reported_as_uncountable;
+      "the merge refuses a short row set" >:: test_the_merge_refuses_a_short_row_set;
       "a static tile is recognized" >:: test_a_static_tile_is_recognized;
       "a dynamic index is not a tile" >:: test_a_dynamic_index_is_not_a_tile;
       "an out-of-range index is not a tile" >:: test_an_out_of_range_index_is_not_a_tile;
@@ -498,6 +699,10 @@ let suite =
       >:: test_the_refinement_rows_report_a_loop;
       "the refinement rows report a release's target edge"
       >:: test_the_refinement_rows_report_a_release;
+      "the refinement rows report an erasure at the cps pass"
+      >:: test_the_refinement_rows_report_an_erasure;
+      "the refinement rows report the declared enclosure"
+      >:: test_the_refinement_rows_report_an_enclosure;
     ]
 
 let () = run_test_tt_main suite

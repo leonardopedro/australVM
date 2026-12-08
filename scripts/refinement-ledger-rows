@@ -19,7 +19,11 @@ the plan charges (P6) — not a second reading of the AST:
                  "size": 8, "off": 0, "extent": 32}, ...],
       "arena": {"clause": "P6", "pass": "emit", "bytes": 288, "cap": 4096},
       "releases": [{"clause": "P2", "value": "M.f outcome",
-                    "release": "rs_maybe__free", "edges": 1, "settled": true}] }
+                    "release": "rs_maybe__free", "edges": 1, "settled": true}],
+      "erasures": [{"clause": "P4", "value": "M annotations", "pass": "cps",
+                    "bytes": 512, "ghost_bytes": 512}],
+      "enclosures": [{"clause": "P5", "value": "M.f (n + 1)",
+                      "lo": 0, "hi": 4294967295, "origin": "proved"}] }
 
 Output: `mm0/rows/<stem>.{mm0,mm1}`. Per span: a `Row` constant for the span
 and for its tile, the `ends` row fact, and the containment
@@ -28,9 +32,20 @@ conclusion differs from the fact, so `mm0-c` re-derives rather than restates.
 The arena row adds its two facts. The `.mm1` is the same declarations with
 `mm0-c`-checkable proofs; `mm0-rs` compiles it and `mm0-c` checks the `.mm0`.
 
+WHAT COMPLETENESS IS. A row set's arithmetic can hold row by row while the
+build is missing subjects: a walk that skips a branch reports one fewer loop and
+every remaining row is true. So the producer reports a **denominator** per
+clause (`coverage`: loops `visited`/`rows`/`uncountable`, releases
+`sites`/`rows`, and a row count for erasures and enclosures), computed by a
+traversal that knows only the statement shape. `check_coverage` below requires
+that arithmetic to close, and that every non-empty row group carries one — a
+build that emits fewer rows than it accounted for is refused here, before any
+artifact is written.
+
 WHAT THE GROUND HALF IS, AND WHERE. MM0's `Idx` is uninterpreted, so the
-comparisons themselves — `off + size <= extent`, `bytes <= cap` — are decided
-here, before anything is written into an artifact. That is the trusted edge §8
+comparisons themselves — `off + size <= extent`, `bytes <= cap`,
+`emitted == ghost_bytes`, `lo <= hi` — are decided here, before anything is
+written into an artifact. That is the trusted edge §8
 names: a row whose figures do not hold is refused loudly instead of being
 certified. What MM0 adds is that the stated instance follows from the ledger's
 axioms by the ledger's rules, and that a producer which drops a fact cannot
@@ -171,6 +186,119 @@ def check_release(release: dict) -> None:
             "with its consumption")
 
 
+def check_erasure(erasure: dict) -> None:
+    """P4's figures: the bytes a build emits, and the bytes it emits stripped.
+
+    The clause is byte-indifference (`bytes(compile s) = bytes(compile ⌊s⌋)`), so
+    the row is refused when the two figures differ: an annotation that reached
+    codegen shows up here as a length, which is exactly how
+    `LiquidErasureTest` measures the same claim on whole builds.
+    """
+    for key in ("value", "pass", "bytes", "ghost_bytes"):
+        if key not in erasure:
+            raise RowError(f"erasure row is missing `{key}`: {erasure}")
+    if not erasure["pass"]:
+        raise RowError(f"{erasure['value']}: the row names no pass")
+    emitted, stripped = erasure["bytes"], erasure["ghost_bytes"]
+    if emitted <= 0:
+        raise RowError(
+            f"{erasure['value']}: the {erasure['pass']} pass emits {emitted} bytes; "
+            "a row needs an artifact to compare")
+    if stripped <= 0:
+        raise RowError(
+            f"{erasure['value']}: the stripped build emits {stripped} bytes")
+    if emitted != stripped:
+        raise RowError(
+            f"{erasure['value']}: the {erasure['pass']} pass emits {emitted} bytes "
+            f"annotated and {stripped} stripped — an annotation reached codegen")
+
+
+def check_enclosure(enclosure: dict) -> None:
+    """P5's figures: the bounds the trusted edge declared for a value.
+
+    The row does not prove anything about the edge — §6.5's whole point — so the
+    ground edge checks only that the declared range is a range: `lo <= hi`, which
+    is the premise `p5_an_enclosed_range_is_not_empty` needs. `origin` names
+    where the declaration came from and is required, so a row inherited from a
+    bridge edge (`trusted:<edge>`) cannot be read as one this leg proved.
+    """
+    for key in ("value", "lo", "hi", "origin"):
+        if key not in enclosure:
+            raise RowError(f"enclosure row is missing `{key}`: {enclosure}")
+    if not enclosure["origin"]:
+        raise RowError(f"{enclosure['value']}: the row names no origin")
+    # The bounds are exact decimals, written as strings when they do not fit an
+    # OCaml `int` on the producer's side (`Int64`'s lower bound is `-2^63`).
+    def bound(key):
+        value = enclosure[key]
+        if isinstance(value, bool):
+            raise RowError(f"{enclosure['value']}: `{key}` is a boolean")
+        try:
+            return int(value)
+        except (TypeError, ValueError):
+            raise RowError(
+                f"{enclosure['value']}: `{key}` is {value!r}, not a decimal integer")
+
+    lo, hi = bound("lo"), bound("hi")
+    # Normalised in place, so the emitter below reads one representation.
+    enclosure["lo"], enclosure["hi"] = lo, hi
+    if lo > hi:
+        raise RowError(
+            f"{enclosure['value']}: the declared range [{lo}, {hi}] is empty; "
+            "no value can be enclosed by it")
+
+
+def check_coverage(rows: dict) -> None:
+    """The completeness arithmetic a build has to close.
+
+    This is the second half of the producer-side check: the producers refuse a
+    walk that missed subjects (`RefinementRows.merge`), and this refuses a rows
+    document whose numbers do not add up even if it was produced elsewhere —
+    a truncated list, a hand-edited file, or a caller that filtered rows after
+    the producer measured them.
+    """
+    groups = rows.get("coverage")
+    if groups is None:
+        for key in ("loops", "releases", "erasures", "enclosures"):
+            if rows.get(key):
+                raise RowError(
+                    f"the build emits {key} rows without a coverage denominator; "
+                    "a row set that does not say how many subjects it saw cannot "
+                    "be told from one that dropped some")
+        return
+    if not isinstance(groups, dict):
+        raise RowError(f"`coverage` is {groups!r}, not an object")
+    for key, entry in groups.items():
+        if not isinstance(entry, dict):
+            raise RowError(f"the coverage entry for `{key}` is {entry!r}, not an object")
+        if key not in rows:
+            raise RowError(
+                f"the coverage names `{key}` rows but the build emitted none")
+        emitted = len(rows[key])
+        counted = entry.get("rows")
+        if counted != emitted:
+            raise RowError(
+                f"the {key} coverage reports {counted!r} row(s) but the build "
+                f"emitted {emitted} — the row set is missing subjects")
+        if key == "loops":
+            visited = entry.get("visited")
+            uncountable = entry.get("uncountable", 0)
+            if not isinstance(visited, int) or not isinstance(uncountable, int):
+                raise RowError("the loops coverage needs integer `visited` and `uncountable`")
+            if visited != emitted + uncountable:
+                raise RowError(
+                    f"the loops coverage visits {visited} loop(s) but accounts for "
+                    f"{emitted} row(s) and {uncountable} uncountable one(s)")
+        if key == "releases":
+            sites = entry.get("sites")
+            if not isinstance(sites, int):
+                raise RowError("the releases coverage needs an integer `sites`")
+            if emitted > sites:
+                raise RowError(
+                    f"the builds names {emitted} released value(s) but the lowering "
+                    f"emits {sites} release site(s)")
+
+
 def load(rows_path: pathlib.Path) -> dict:
     rows = json.loads(rows_path.read_text())
     for span in rows.get("spans", []):
@@ -179,8 +307,13 @@ def load(rows_path: pathlib.Path) -> dict:
         check_loop(loop)
     for release in rows.get("releases", []):
         check_release(release)
+    for erasure in rows.get("erasures", []):
+        check_erasure(erasure)
+    for enclosure in rows.get("enclosures", []):
+        check_enclosure(enclosure)
     if "arena" in rows:
         check_arena(rows["arena"])
+    check_coverage(rows)
     return rows
 
 
@@ -228,6 +361,18 @@ def facts(rows: dict) -> tuple[list[str], list[str]]:
     for i, _release in enumerate(rows.get("releases", [])):
         terms.append(f"term release_{i}: Row;\n")
         axioms.append(f"axiom settled_{i}: $ settled release_{i} $;\n")
+    for i, _erasure in enumerate(rows.get("erasures", [])):
+        terms.append(f"term erasure_{i}: Row;\n")
+        axioms.append(f"axiom erased_{i}: $ erased erasure_{i} $;\n")
+    for i, enclosure in enumerate(rows.get("enclosures", [])):
+        terms.append(f"term enclosure_{i}: Row;\n")
+        axioms.append(f"axiom enclosed_{i}: $ enclosed enclosure_{i} $;\n")
+        if enclosure["lo"] >= 0:
+            # A non-negative lower bound is the hypothesis
+            # `p5_a_nonnegative_range_holds_its_value` takes; the row's range
+            # axioms then put the value above zero. Decided here, because the
+            # figure is the build's, not MM0's.
+            axioms.append(f"axiom lo_{i}_is_not_negative: $ le zero (lo enclosure_{i}) $;\n")
     arena = rows.get("arena")
     if arena:
         terms.append("term pass_row: Row;\n")
@@ -308,6 +453,60 @@ def theorems(rows: dict) -> list[tuple[str, str]]:
             f"theorem release_{i}_has_one_edge: $ ieq (edges release_{i}) one $",
             f"(p2_a_settled_row_has_one_target_edge (settled_{i}))",
         ))
+    if rows.get("erasures"):
+        # P4's core, copied with its proof from `mm0/refinement_ledger.mm0` for
+        # the same reason the P1/P2 cores are: an instance stands alone.
+        out.append((
+            "theorem p4_an_erased_row_emits_same_bytes (r: Row)\n"
+            "  (h: $ erased r $):\n"
+            "  $ ieq (bytes r) (ghost_bytes r) $",
+            "(an_erased_row_emits_the_same_bytes (h))",
+        ))
+    for i, erasure in enumerate(rows.get("erasures", [])):
+        out.append((
+            f"-- {erasure['value']}: the {erasure['pass']} pass emits "
+            f"{erasure['bytes']} bytes annotated and stripped",
+            "",
+        ))
+        out.append((
+            f"theorem erasure_{i}_emits_the_same_bytes: $ ieq (bytes erasure_{i}) "
+            f"(ghost_bytes erasure_{i}) $",
+            f"(p4_an_erased_row_emits_same_bytes (erased_{i}))",
+        ))
+    if rows.get("enclosures"):
+        # P5's two cores, copied with their proofs from
+        # `mm0/refinement_ledger.mm0` for the same reason.
+        out.append((
+            "theorem p5_an_enclosed_range_is_not_empty (r: Row)\n"
+            "  (h: $ enclosed r $):\n"
+            "  $ le (lo r) (hi r) $",
+            "(le_trans (the_range_starts_below_the_value (h))"
+            " (the_range_ends_above_the_value (h)))",
+        ))
+        out.append((
+            "theorem p5_a_nonnegative_range_holds_its_value (r: Row)\n"
+            "  (h: $ enclosed r $) (hn: $ le zero (lo r) $):\n"
+            "  $ le zero (value r) $",
+            "(le_trans (hn) (the_range_starts_below_the_value (h)))",
+        ))
+    for i, enclosure in enumerate(rows.get("enclosures", [])):
+        out.append((
+            f"-- {enclosure['value']}: [{enclosure['lo']}, {enclosure['hi']}] "
+            f"declared by {enclosure['origin']}",
+            "",
+        ))
+        out.append((
+            f"theorem enclosure_{i}_is_not_empty: $ le (lo enclosure_{i}) "
+            f"(hi enclosure_{i}) $",
+            f"(p5_an_enclosed_range_is_not_empty (enclosed_{i}))",
+        ))
+        if enclosure["lo"] >= 0:
+            out.append((
+                f"theorem enclosure_{i}_holds_a_nonnegative_value: "
+                f"$ le zero (value enclosure_{i}) $",
+                f"(p5_a_nonnegative_range_holds_its_value (enclosed_{i}) "
+                f"(lo_{i}_is_not_negative))",
+            ))
     if rows.get("arena"):
         arena = rows["arena"]
         out.append((
@@ -456,9 +655,69 @@ def selftest() -> int:
             print(f"[FAIL] selftest: the ground edge accepted {what}")
         except RowError:
             refused += 1
+    erasure_good = {"value": "M annotations", "pass": "cps", "bytes": 512,
+                    "ghost_bytes": 512}
+    check_erasure(erasure_good)
+    erasure_cases = {
+        "an annotation that reached codegen": {**erasure_good, "ghost_bytes": 500},
+        "an empty artifact": {**erasure_good, "bytes": 0, "ghost_bytes": 0},
+        "a row that names no pass": {**erasure_good, "pass": ""},
+    }
+    for what, erasure in erasure_cases.items():
+        try:
+            check_erasure(erasure)
+            print(f"[FAIL] selftest: the ground edge accepted {what}")
+        except RowError:
+            refused += 1
+    enclosure_good = {"value": "M.f (n + 1)", "lo": -8, "hi": 7,
+                      "origin": "proved"}
+    check_enclosure(enclosure_good)
+    check_enclosure({**enclosure_good, "lo": 0, "hi": 255})
+    enclosure_cases = {
+        "an empty declared range": {**enclosure_good, "lo": 8, "hi": 7},
+        "a row that names no origin": {**enclosure_good, "origin": ""},
+    }
+    for what, enclosure in enclosure_cases.items():
+        try:
+            check_enclosure(enclosure)
+            print(f"[FAIL] selftest: the ground edge accepted {what}")
+        except RowError:
+            refused += 1
     check_arena({"bytes": 16, "cap": None})
     check_arena({"bytes": 16, "cap": 32})
-    expected = len(span_cases) + len(arena_cases) + len(loop_cases) + len(release_cases)
+    # Completeness: a document whose rows and denominators agree is accepted ...
+    two_loops = [{"clause": "P1"}, {"clause": "P1"}]
+    check_coverage({"loops": two_loops,
+                    "coverage": {"loops": {"visited": 3, "rows": 2,
+                                            "uncountable": 1}}})
+    check_coverage({"releases": [{"clause": "P2"}],
+                    "coverage": {"releases": {"sites": 2, "rows": 1}}})
+    # ... while each way it can be short is refused.
+    coverage_cases = {
+        "a row list shorter than its own denominator": {
+            "loops": two_loops,
+            "coverage": {"loops": {"visited": 3, "rows": 3,
+                                    "uncountable": 0}}},
+        "loops whose denominator does not add up": {
+            "loops": two_loops,
+            "coverage": {"loops": {"visited": 4, "rows": 2,
+                                    "uncountable": 1}}},
+        "rows with no coverage at all": {"loops": two_loops},
+        "a coverage entry for rows the build did not emit": {
+            "coverage": {"erasures": {"rows": 1}}},
+        "more released values than release sites": {
+            "releases": [{"clause": "P2"}, {"clause": "P2"}],
+            "coverage": {"releases": {"sites": 1, "rows": 2}}},
+    }
+    for what, rows in coverage_cases.items():
+        try:
+            check_coverage(rows)
+            print(f"[FAIL] selftest: the completeness check accepted {what}")
+        except RowError:
+            refused += 1
+    expected = (len(span_cases) + len(arena_cases) + len(loop_cases)
+                + len(release_cases) + len(erasure_cases) + len(enclosure_cases)
+                + len(coverage_cases))
     if refused != expected:
         print(f"[FAIL] selftest: {refused}/{expected} bad row(s) refused")
         return 1

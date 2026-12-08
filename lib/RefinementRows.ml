@@ -1,4 +1,5 @@
-(* RefinementRows.ml — UL5's row producers (P1 and P2 now; P4/P5 as they land).
+(* RefinementRows.ml — UL5's row producers (P1, P2 and P4 here; P5's bounds come
+   from the Liquid leg, so its rows are shaped here and read there).
 
    `docs/UL5_REFINEMENT.md` §8 fixes the shape: MM0 has no induction, so the
    relation's universal statements cannot be the theorems; a build reports
@@ -23,6 +24,30 @@
    budget, a parameter for the same reason the compiler arena is — without one
    the row says `null` and `scripts/refinement-ledger-rows` refuses P1. *)
 
+(* ── Completeness: what a row set is missing is itself a claim ────────────
+
+   A producer that walks a function and reports what it found cannot tell a
+   module with one loop from a module with two where the walk skipped a branch:
+   both produce one row, and the row's own arithmetic holds. So every producer
+   here reports a **denominator** as well — the subjects a plain traversal of
+   the same tree found — and refuses to return rows that do not add up
+   (`merge` re-checks that the rows it is handed match the denominator its
+   producer declared). The denominator travels into the rows document as
+   `coverage`, so a build that emits fewer rows than it accounted for is
+   refused by `scripts/refinement-ledger-rows` too, not only at the call site
+   that produced it.
+
+   The two traversals are deliberately separate: `count_loops`/`count_discards`
+   below know only the statement shape, while the producers know literals,
+   release suffixes and labels. A branch the producer forgets to descend into is
+   then a mismatch, which is exactly the failure this catches. *)
+
+(* The producer's own denominator and rows. `rows` is what the ledger states;
+   `coverage` is the arithmetic that says it is all of them. *)
+type produced = { rows: Yojson.Basic.t list; coverage: Yojson.Basic.t }
+
+exception Incomplete of string
+
 type literal_env = (string * int64) list
 
 (* The CPS spills both endpoints into temporaries (`let _t141 = 10; ... while
@@ -41,27 +66,84 @@ let bind (env: literal_env) (name: string) (value: CpsGen.cps_expr) : literal_en
   | Some n -> (name, n) :: List.remove_assoc name env
   | None -> List.remove_assoc name env
 
+(* The independent traversal: statement shape only, no literal environment and
+   no release-symbol test. It exists to disagree with the producers, so it
+   deliberately knows nothing about what makes a row. *)
+let rec count_loops (s: CpsGen.cps_stmt) : int =
+  match s with
+  | CpsGen.While (_, body) -> 1 + count_loops body
+  | CpsGen.Block (first, second) -> count_loops first + count_loops second
+  | CpsGen.If (_, then_branch, else_branch) ->
+      count_loops then_branch + count_loops else_branch
+  | CpsGen.Match (_, cases, default) ->
+      List.fold_left
+        (fun n (_, branch) -> n + count_loops branch)
+        (count_loops default) cases
+  | CpsGen.Let (_, _, body) -> count_loops body
+  | CpsGen.Skip | CpsGen.Assign _ | CpsGen.Store _ | CpsGen.Discard _
+  | CpsGen.Return _ -> 0
+
+let rec count_discards (s: CpsGen.cps_stmt) : int =
+  match s with
+  | CpsGen.Discard _ -> 1
+  | CpsGen.Block (first, second) -> count_discards first + count_discards second
+  | CpsGen.If (_, then_branch, else_branch) ->
+      count_discards then_branch + count_discards else_branch
+  | CpsGen.Match (_, cases, default) ->
+      List.fold_left
+        (fun n (_, branch) -> n + count_discards branch)
+        (count_discards default) cases
+  | CpsGen.Let (_, _, body) -> count_discards body
+  | CpsGen.While (_, body) -> count_discards body
+  | CpsGen.Skip | CpsGen.Assign _ | CpsGen.Return _ | CpsGen.Store _ -> 0
+
+let count_loops_of (funcs: CpsGen.function_def list) : int =
+  List.fold_left (fun n (f: CpsGen.function_def) -> n + count_loops f.CpsGen.body) 0 funcs
+
+let count_discards_of (funcs: CpsGen.function_def list) : int =
+  List.fold_left
+    (fun n (f: CpsGen.function_def) -> n + count_discards f.CpsGen.body) 0 funcs
+
+(* What a walk is expected to have visited, for the message a mismatch produces. *)
+let incomplete what seen expected : 'a =
+  raise
+    (Incomplete
+       (Printf.sprintf
+          "the %s walk visited %d of the %d the statement tree has: the rows \
+           would be missing subjects it never descended into" what seen expected))
+
 (* Threads the literals a function has bound so far: `Block (first, second)` walks
    `first` and then `second` under what `first` established, which is how
    `one = 0; one = 1` ends with `one` equal to 1. *)
 let rec walk (step_max: int option) (label: string)
-    (env: literal_env) (acc: Yojson.Basic.t list ref) (s: CpsGen.cps_stmt) : literal_env =
+    (env: literal_env) (acc: Yojson.Basic.t list ref)
+    (seen_loops: int ref) (seen_discards: int ref) (s: CpsGen.cps_stmt) : literal_env =
   match s with
-  | CpsGen.Skip | CpsGen.Store (_, _) | CpsGen.Discard _ | CpsGen.Return _ -> env
+  | CpsGen.Skip | CpsGen.Store (_, _) | CpsGen.Return _ -> env
+  | CpsGen.Discard _ ->
+      incr seen_discards;
+      env
   | CpsGen.Assign (name, value) -> bind env name value
   | CpsGen.Let (name, value, body) ->
-      walk step_max label (bind env name value) acc body
+      walk step_max label (bind env name value) acc seen_loops seen_discards body
   | CpsGen.Block (first, second) ->
-      walk step_max label (walk step_max label env acc first) acc second
+      walk step_max label
+        (walk step_max label env acc seen_loops seen_discards first)
+        acc seen_loops seen_discards second
   | CpsGen.If (_, then_branch, else_branch) ->
-      ignore (walk step_max label env acc then_branch);
-      ignore (walk step_max label env acc else_branch);
+      ignore (walk step_max label env acc seen_loops seen_discards then_branch);
+      ignore (walk step_max label env acc seen_loops seen_discards else_branch);
       env
   | CpsGen.Match (_, cases, default) ->
-      List.iter (fun (_, branch) -> ignore (walk step_max label env acc branch)) cases;
-      ignore (walk step_max label env acc default);
+      List.iter
+        (fun (_, branch) ->
+          ignore (walk step_max label env acc seen_loops seen_discards branch))
+        cases;
+      ignore (walk step_max label env acc seen_loops seen_discards default);
       env
-  | CpsGen.While (condition, body) -> (
+  | CpsGen.While (condition, body) ->
+      incr seen_loops;
+      (
       let counted =
         match condition with
         | CpsGen.CmpLte (induction, bound) -> (
@@ -104,15 +186,15 @@ let rec walk (step_max: int option) (label: string)
            let body_env =
              match induction with CpsGen.Var name -> List.remove_assoc name env | _ -> env
            in
-           ignore (walk step_max label body_env acc body);
+           ignore (walk step_max label body_env acc seen_loops seen_discards body);
            env
        | None ->
-           ignore (walk step_max label env acc body);
+           ignore (walk step_max label env acc seen_loops seen_discards body);
            env))
 
 let loop_rows ?step_max ?module_name (funcs: CpsGen.function_def list)
-  : Yojson.Basic.t list =
-  let acc = ref [] in
+  : produced =
+  let acc = ref [] and seen_loops = ref 0 and seen_discards = ref 0 in
   List.iter
     (fun (f: CpsGen.function_def) ->
       let label =
@@ -120,9 +202,23 @@ let loop_rows ?step_max ?module_name (funcs: CpsGen.function_def list)
         | Some m -> m ^ "." ^ f.CpsGen.name
         | None -> f.CpsGen.name
       in
-      ignore (walk step_max label [] acc f.CpsGen.body))
+      ignore (walk step_max label [] acc seen_loops seen_discards f.CpsGen.body))
     funcs;
-  List.rev !acc
+  let expected = count_loops_of funcs in
+  if !seen_loops <> expected then incomplete "loop" !seen_loops expected;
+  let rows = List.rev !acc in
+  let produced = List.length rows in
+  (* A loop whose endpoints are not literals has no row *by design*; the
+     denominator says how many were seen, so the shortfall is a stated figure
+     rather than an absent one. *)
+  { rows;
+    coverage =
+      `Assoc
+        [ ( "loops",
+            `Assoc
+              [ ("visited", `Int !seen_loops);
+                ("rows", `Int produced);
+                ("uncountable", `Int (!seen_loops - produced)) ] ) ] }
 
 (* ── P2: the target edge count ────────────────────────────────────────────
 
@@ -148,22 +244,27 @@ let is_release_symbol (name: string): bool =
   in
   ends_with "__free" || ends_with "__dispose"
 
-let rec releases (acc: (string * string) list ref) (s: CpsGen.cps_stmt) : unit =
+let rec releases ?(sites: int ref option) (acc: (string * string) list ref)
+    (s: CpsGen.cps_stmt) : unit =
+  let bump () = match sites with Some r -> incr r | None -> () in
   match s with
   | CpsGen.Discard (CpsGen.App (free, [ CpsGen.Var value ])) when is_release_symbol free ->
+      bump ();
       acc := (value, free) :: !acc
+  | CpsGen.Discard _ ->
+      bump ()
   | CpsGen.Block (first, second) ->
-      releases acc first;
-      releases acc second
-  | CpsGen.Let (_, _, body) -> releases acc body
-  | CpsGen.While (_, body) -> releases acc body
+      releases ?sites acc first;
+      releases ?sites acc second
+  | CpsGen.Let (_, _, body) -> releases ?sites acc body
+  | CpsGen.While (_, body) -> releases ?sites acc body
   | CpsGen.If (_, then_branch, else_branch) ->
-      releases acc then_branch;
-      releases acc else_branch
+      releases ?sites acc then_branch;
+      releases ?sites acc else_branch
   | CpsGen.Match (_, cases, default) ->
-      List.iter (fun (_, branch) -> releases acc branch) cases;
-      releases acc default
-  | CpsGen.Skip | CpsGen.Assign _ | CpsGen.Store _ | CpsGen.Discard _ | CpsGen.Return _ -> ()
+      List.iter (fun (_, branch) -> releases ?sites acc branch) cases;
+      releases ?sites acc default
+  | CpsGen.Skip | CpsGen.Assign _ | CpsGen.Store _ | CpsGen.Return _ -> ()
 
 (* One row per (function, released value), in the order the lowering emits them.
    A value released at two sites is reported with `edges = 2` and `settled:
@@ -172,7 +273,9 @@ let rec releases (acc: (string * string) list ref) (s: CpsGen.cps_stmt) : unit =
    no row — it is not a settled row's counterexample but simply not this
    clause's subject. *)
 let release_rows ?module_name (funcs: CpsGen.function_def list)
-  : Yojson.Basic.t list =
+  : produced =
+  let sites = ref 0 in
+  let rows =
   List.concat_map
     (fun (f: CpsGen.function_def) ->
       let label =
@@ -180,20 +283,20 @@ let release_rows ?module_name (funcs: CpsGen.function_def list)
         | Some m -> m ^ "." ^ f.CpsGen.name
         | None -> f.CpsGen.name
       in
-      let sites = ref [] in
-      releases sites f.CpsGen.body;
-      let sites = List.rev !sites in
+      let found = ref [] in
+      releases ~sites found f.CpsGen.body;
+      let found = List.rev !found in
       let values =
         List.fold_left
           (fun acc (value, _) -> if List.mem value acc then acc else acc @ [ value ])
-          [] sites
+          [] found
       in
       List.map
         (fun value ->
           let symbols =
             List.filter_map
               (fun (v, symbol) -> if String.equal v value then Some symbol else None)
-              sites
+              found
           in
           let edges = List.length symbols in
           `Assoc
@@ -204,21 +307,159 @@ let release_rows ?module_name (funcs: CpsGen.function_def list)
               ("settled", `Bool (edges = 1)) ])
         values)
     funcs
+  in
+  let expected = count_discards_of funcs in
+  if !sites <> expected then incomplete "release" !sites expected;
+  let produced = List.length rows in
+  if produced > !sites then
+    raise
+      (Incomplete
+         (Printf.sprintf
+            "the release rows name %d value(s) but the lowering emits %d release \
+             site(s): a row was invented rather than measured" produced !sites));
+  { rows;
+    coverage =
+      `Assoc
+        [ ("releases", `Assoc [ ("sites", `Int !sites); ("rows", `Int produced) ]) ] }
+
+(* ── P4: the erasure measurement, per pass ────────────────────────────────
+
+   P4's row is `(bytes, ghost_bytes)`: the bytes the build emits, and the bytes
+   the same build emits with the TRL-U annotations stripped. The statement is
+   `bytes(compile s) = bytes(compile ⌊s⌋)` (§6.4), so the figures are two
+   *serializations*, not two readings of the types: `CpsGen.serialize_functions`
+   is the artifact the JIT decodes, so a row reporting its length is reporting
+   what would run. `LiquidErasureTest` measures the same claim on whole builds;
+   this is the same measurement taken per pass, which is what lets the ledger's
+   `p4_two_erased_passes_compose` telescope across a pass sequence instead of
+   forcing a whole-program re-measurement.
+
+   `pass` names the stage the two figures are taken at. Only a stage with a
+   serialized artifact can have a row — the CPS is the layer where a type-level
+   annotation would have to become a runtime value to survive — so a caller
+   with no stripped build reports no row rather than an invented figure. *)
+
+let cps_bytes ~module_name (funcs: CpsGen.function_def list) : int =
+  String.length (CpsGen.serialize_functions ~module_name funcs)
+
+let erasure_rows ~(module_name: string) ~(pass: string)
+    ~(annotated: CpsGen.function_def list) ~(stripped: CpsGen.function_def list)
+  : produced =
+  (* One row per pass, by construction: the measurement is the pair of
+     serializations, and a pass with no stripped build has no row at all (it
+     reports none rather than an invented figure). `coverage` states that the
+     one row is the whole of what this producer had to say. *)
+  { rows =
+      [ `Assoc
+          [ ("clause", `String "P4");
+            ("value", `String (module_name ^ " annotations"));
+            ("pass", `String pass);
+            ("bytes", `Int (cps_bytes ~module_name annotated));
+            ("ghost_bytes", `Int (cps_bytes ~module_name stripped)) ] ];
+    coverage = `Assoc [ ("erasures", `Assoc [ ("rows", `Int 1) ]) ] }
+
+(* ── P5: the declared enclosure ───────────────────────────────────────────
+
+   P5's row is `(lo, hi)`: the bounds the trusted edge declared for a value
+   (§6.5). They are not computed here and must not be: the Liquid leg already
+   states them as integer goals (`min(T) ≤ e ≤ max(T)`, `LiquidConstraints` $§6$),
+   so the rows are those declarations read as data. `lo`/`hi` arrive as `Z.t`
+   because a 64-bit type's bounds do not fit an OCaml `int`, and a bound that
+   was rounded to fit would be a bound nobody declared. `origin` names where the
+   declaration came from — `proved` for a range goal the Why3 leg discharges as
+   an integer, `trusted:<edge>` for an enclosure inherited from a bridge edge
+   such as `au_f64_add` — so the condition §6.5 puts on the row is written down
+   in the row instead of assumed. *)
+
+(* A bound as a decimal string: `Int64`'s lower bound is `-2^63`, which is not
+   an OCaml `int`, and a bound rounded to fit would be a bound nobody declared.
+   `Yojson.Basic` has no `Intlit`, so the row writes the exact decimal and
+   `scripts/refinement-ledger-rows` parses it (Python's integers are
+   unbounded); `mm0/rows/README.md` says so. *)
+let z_json (z: Z.t) : Yojson.Basic.t = `String (Z.to_string z)
+
+let enclosure_rows ~(origin: string)
+    (ranges: (string * Z.t * Z.t) list) : produced =
+  let rows =
+    List.map
+      (fun (label, lo, hi) ->
+        `Assoc
+          [ ("clause", `String "P5");
+            ("value", `String label);
+            ("lo", z_json lo);
+            ("hi", z_json hi);
+            ("origin", `String origin) ])
+      ranges
+  in
+  (* One row per declaration the Liquid leg made: the rows are that list, so a
+     declaration missing here would be a declaration the leg did not make. The
+     count is recorded so the artifact check can state it. *)
+  { rows = rows;
+    coverage = `Assoc [ ("enclosures", `Assoc [ ("rows", `Int (List.length rows)) ]) ] }
 
 (* One rows document: the placement plan's rows plus these. The merge is over
    JSON rather than over the plan, so this module needs no dependency on
    `HardwareBoundsGate` (which lives above this library) and the caller decides
-   which plan the rows describe. `releases` is optional so a caller that reports
-   only loops (the `LoopRows` instance) cannot silently claim a P2 row. *)
-let merge ?releases (plan_rows: Yojson.Basic.t) (loops: Yojson.Basic.t list)
-  : Yojson.Basic.t =
+   which plan the rows describe. Each producer's list is optional so a caller
+   that reports only loops (the `LoopRows` instance) cannot silently claim a P2
+   or P4 row by carrying an empty one. *)
+(* The producer-side completeness check. A `produced` value pairs its rows with
+   the denominator that says they are all of them; anything that filters,
+   truncates or re-derives one without the other is refused here, before the
+   document is written, instead of shipping a shorter row set that still adds
+   up row by row. *)
+let check_produced (what: string) (p: produced) : (string * Yojson.Basic.t) list =
+  let emitted = List.length p.rows in
+  match p.coverage with
+  | `Assoc groups ->
+      List.iter
+        (fun (key, entry) ->
+          match entry with
+          | `Assoc fields -> (
+              match List.assoc_opt "rows" fields with
+              | Some (`Int counted) when counted = emitted -> ()
+              | Some (`Int counted) ->
+                  raise
+                    (Incomplete
+                       (Printf.sprintf
+                          "the %s producer reports %d %s row(s) but handed over %d: \
+                           a row set that is not all of them cannot be stated"
+                          what counted key emitted))
+              | _ ->
+                  raise
+                    (Incomplete
+                       (Printf.sprintf "the %s producer's %s coverage has no row count"
+                          what key)))
+          | _ ->
+              raise
+                (Incomplete
+                   (Printf.sprintf "the %s producer's %s coverage is not an object"
+                      what key)))
+        groups;
+      groups
+  | _ -> raise (Incomplete (Printf.sprintf "the %s producer reported no coverage" what))
+
+let merge ?releases ?erasures ?enclosures (plan_rows: Yojson.Basic.t)
+    (loops: produced) : Yojson.Basic.t =
+  let groups = ref (check_produced "loop" loops) in
+  let put key value fields =
+    match value with
+    | Some p ->
+        groups := check_produced key p @ !groups;
+        (key, `List p.rows) :: List.remove_assoc key fields
+    | None -> List.remove_assoc key fields
+  in
   match plan_rows with
   | `Assoc fields ->
-      let fields = ("loops", `List loops) :: List.remove_assoc "loops" fields in
       let fields =
-        match releases with
-        | Some rows -> ("releases", `List rows) :: List.remove_assoc "releases" fields
-        | None -> List.remove_assoc "releases" fields
+        ("loops", `List loops.rows) :: List.remove_assoc "loops" fields
       in
-      `Assoc fields
+      let fields = put "releases" releases fields in
+      let fields = put "erasures" erasures fields in
+      let fields = put "enclosures" enclosures fields in
+      (* The denominators travel with the rows, one entry per clause that
+         produced any: a reader can then re-do this arithmetic without the
+         producer, and `scripts/refinement-ledger-rows` does. *)
+      `Assoc
+        (("coverage", `Assoc !groups) :: List.remove_assoc "coverage" fields)
   | other -> other
