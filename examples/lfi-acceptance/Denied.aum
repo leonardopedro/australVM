@@ -1,0 +1,17 @@
+-- L8 (b): the module asks for a raw host entry point. L1's CPS admission gate
+-- refuses the artifact at compile time with LFI-2001, before the CPS is
+-- written; the refusal is the transcript.
+pragma Unsafe_Module;
+
+module body Denied is
+    pragma Foreign_Import(External_Name => "clock_gettime");
+    function now(): Int64 is end;
+
+    function main(): ExitCode is
+        let t: Int64 := now();
+        if t = 0 then
+            return ExitSuccess();
+        end if;
+        return ExitFailure();
+    end;
+end module body.

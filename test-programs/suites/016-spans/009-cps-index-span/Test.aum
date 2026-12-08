@@ -1,0 +1,75 @@
+pragma Unsafe_Module;
+
+import Austral.Memory (
+    Pointer,
+    Address,
+    allocateBuffer,
+    nullCheck,
+    deallocate,
+    span,
+    spanWrite
+);
+
+-- A span index on the CPS path. The JIT has no `__span_index` symbol, so this
+-- program is what keeps the lowered address arithmetic (`s.data + k * sizeof`)
+-- measured: a parameter index takes the multiply, a literal one folds to a byte
+-- offset, and a write through a mutable span stores to the same computed
+-- address. The initialization goes through a span too, because `Memory.store`'s
+-- embed still lowers to a raw 0x30 store that the checked loader refuses.
+module body Test is
+    function allocateOrDie(): Pointer[Int32] is
+        let addr: Address[Int32] := allocateBuffer(3);
+        case nullCheck(addr) of
+            when Some(value: Pointer[Int32]) do
+                return value;
+            when None do
+                abort("Allocation failed.");
+        end case;
+    end;
+
+    generic [R: Region]
+    function at(sp: Span[Int32, R], i: Index): Int32 is
+        return sp[i];
+    end;
+
+    generic [R: Region]
+    function put(sp: Span![Int32, R], i: Index, value: Int32): Span![Int32, R] is
+        var local: Span![Int32, R] := sp;
+        local[i] := value;
+        return local;
+    end;
+
+    generic [R: Region]
+    function seed(ref: &![Pointer[Int32], R]): Unit is
+        let s0: Span![Int32, R] := spanWrite(ref, 0, 3);
+        let s1: Span![Int32, R] := put(s0, 0, 5);
+        let s2: Span![Int32, R] := put(s1, 1, 6);
+        let s3: Span![Int32, R] := put(s2, 2, 7);
+        return nil;
+    end;
+
+    generic [R: Region]
+    function readThrough(ref: &[Pointer[Int32], R]): Unit is
+        let sp: Span[Int32, R] := span(ref, 0, 3);
+        printLn(at(sp, 1));
+        printLn(sp[2]);
+        return nil;
+    end;
+
+    generic [R: Region]
+    function writeThrough(ref: &![Pointer[Int32], R]): Unit is
+        let spm: Span![Int32, R] := spanWrite(ref, 0, 3);
+        let after: Span![Int32, R] := put(spm, 0, 11);
+        printLn(after[0]);
+        return nil;
+    end;
+
+    function main(): ExitCode is
+        var ptr: Pointer[Int32] := allocateOrDie();
+        seed(&!ptr);
+        readThrough(&ptr);
+        writeThrough(&!ptr);
+        deallocate(ptr);
+        return ExitSuccess();
+    end;
+end module body.

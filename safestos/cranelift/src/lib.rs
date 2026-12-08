@@ -283,6 +283,29 @@ pub extern "C" fn au_calloc(elem_size: i64, count: i64) -> *mut u8 {
     }
 }
 
+/// `au_make_span(data, size)` — the target of `Memory.span`/`spanWrite`'s
+/// `@embed(…, "au_make_span($1, $2)", …)`.
+///
+/// The C back end returns the 16-byte `au_span_t` by value, which the
+/// i64-centric JIT cannot pass; the CPS representation of a span is instead a
+/// pointer to a heap `{data@0, size@8}` struct (the same shape opcode 0x21
+/// builds for a string literal, and the shape the span index lowering reads
+/// slot 0 of). So this allocates that struct through `au_alloc` — the module
+/// arena, when one is installed — and writes both words into it.
+#[no_mangle]
+pub extern "C" fn au_make_span(data: i64, size: i64) -> *mut u8 {
+    let span = au_alloc(16);
+    if span.is_null() {
+        return span;
+    }
+    unsafe {
+        let words = span as *mut i64;
+        words.write(data);
+        words.add(1).write(size);
+    }
+    span
+}
+
 /// Arena memory is never returned to the allocator (a bump arena has no free
 /// list); a pointer outside the arena is still the system allocator's, which is
 /// what keeps the compiler path and the unit tests' `au_free` correct.
@@ -832,6 +855,7 @@ pub extern "C" fn cranelift_init() -> i64 {
             builder.symbol("au_alloc", au_alloc as *const u8);
             builder.symbol("au_calloc", au_calloc as *const u8);
             builder.symbol("au_free", au_free as *const u8);
+            builder.symbol("au_make_span", au_make_span as *const u8);
 
             // Register CPS-level intrinsics (handled inline in cps.rs, but
             // need entries in the symbol table so Cranelift JIT finalization
@@ -2037,6 +2061,7 @@ fn cranelift_swap_binary_impl(ir_ptr: *const u8, ir_len: usize) -> *const c_void
         builder.symbol("au_fuel_step", au_fuel_step as *const u8);
         builder.symbol("au_alloc", au_alloc as *const u8);
         builder.symbol("au_free", au_free as *const u8);
+        builder.symbol("au_make_span", au_make_span as *const u8);
         builder.symbol("__union_new", au_exit as *const u8);
         builder.symbol("__record_new", au_exit as *const u8);
         builder.symbol("__slot_get", au_exit as *const u8);

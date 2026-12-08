@@ -3,6 +3,8 @@
 //! ```text
 //! lfi-verify [--no-bti] <cell.avm> …
 //! lfi-verify --selftest
+//! lfi-verify --emit-fixtures <dir>
+//! lfi-verify --dump-text <cell.avm>
 //! ```
 //!
 //! A cell path prints one `ok …` line per cell on success and the refusal on
@@ -13,6 +15,16 @@
 //!
 //! `--no-bti` is the `AVM_LFI_BTI` posture made explicit: without it every
 //! aarch64 entry must begin `bti c`.
+//!
+//! `--emit-fixtures <dir>` writes the selftest's cells and each cell's text
+//! section to `<dir>`, so an independent checker can read the same bytes
+//! (`scripts/lfi-aarch64-crosscheck` disassembles them with GNU objdump and
+//! compares its verdict on the supervisor/system-register property and on the
+//! direct-branch property with the scan's).
+//!
+//! `--dump-text <cell>` writes the cell's text section to standard output — the
+//! bytes property 4/5 scan — so an independent disassembler can read a *real*
+//! cell, not only the synthesized fixtures.
 
 use avm_exec::cell_builder::{build_cell, AvceDoc, AvceFn, AvceReloc, BuildCell};
 use avm_exec::verify::{padded_len, verify_cell, VerifyOptions, LFI_VERIFY};
@@ -21,19 +33,31 @@ const BTI_C: u32 = 0xD503_245F;
 const SEED: [u8; 32] = [3u8; 32];
 
 fn usage() -> ! {
-    eprintln!("usage: lfi-verify [--no-bti] <cell.avm> … | lfi-verify --selftest");
+    eprintln!(
+        "usage: lfi-verify [--no-bti] <cell.avm> … | lfi-verify --selftest | lfi-verify --emit-fixtures <dir> | lfi-verify --dump-text <cell.avm>"
+    );
     std::process::exit(2)
 }
 
 fn main() {
-    let args = std::env::args().skip(1);
+    let mut args = std::env::args().skip(1);
     let mut require_bti = true;
     let mut selftest = false;
+    let mut emit_fixtures: Option<String> = None;
+    let mut dump_text: Option<String> = None;
     let mut cells: Vec<String> = Vec::new();
-    for arg in args {
+    while let Some(arg) = args.next() {
         match arg.as_str() {
             "--no-bti" => require_bti = false,
             "--selftest" => selftest = true,
+            "--emit-fixtures" => match args.next() {
+                Some(dir) => emit_fixtures = Some(dir),
+                None => usage(),
+            },
+            "--dump-text" => match args.next() {
+                Some(path) => dump_text = Some(path),
+                None => usage(),
+            },
             "-h" | "--help" => usage(),
             other if other.starts_with('-') => {
                 eprintln!("lfi-verify: unknown flag {other:?}");
@@ -48,6 +72,20 @@ fn main() {
             std::process::exit(2);
         }
         std::process::exit(run_selftest());
+    }
+    if let Some(dir) = emit_fixtures {
+        if !cells.is_empty() {
+            eprintln!("lfi-verify: --emit-fixtures takes no cell paths");
+            std::process::exit(2);
+        }
+        std::process::exit(emit_fixtures_to(&dir));
+    }
+    if let Some(path) = dump_text {
+        if !cells.is_empty() {
+            eprintln!("lfi-verify: --dump-text takes one cell path");
+            std::process::exit(2);
+        }
+        std::process::exit(dump_text_to(&path));
     }
     if cells.is_empty() {
         usage();
@@ -87,7 +125,9 @@ fn main() {
 /// not lay that out (it refuses an offset past the laid-out text), so the
 /// fixture is written and signed here — the same bytes and the same signature
 /// the builder would produce for a cell that patches outside its own functions.
-fn outside_body_cell() -> Vec<u8> {
+/// The cell and its text section are returned together so the fixture is also
+/// readable by the independent disassembler.
+fn outside_body_cell() -> (Vec<u8>, Vec<u8>) {
     use ml_dsa::{KeyInit, MlDsa65, SignatureEncoding, Signer, SigningKey};
     let text_len = 4096usize;
     let mut text = vec![0u8; text_len];
@@ -118,21 +158,13 @@ fn outside_body_cell() -> Vec<u8> {
     }
     let key = SigningKey::<MlDsa65>::new_from_slice(&SEED).expect("32-byte seed");
     b.extend_from_slice(key.sign(&b).to_bytes().as_slice());
-    b
+    (b, text)
 }
 
 fn padded_body(words: &[u32]) -> Vec<u8> {
     let mut body: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
     body.resize(padded_len(body.len()).max(16), 0);
     body
-}
-
-fn function(name: &str, words: &[u32], relocs: Vec<AvceReloc>) -> AvceFn {
-    AvceFn {
-        name: name.to_string(),
-        body: padded_body(words),
-        relocs,
-    }
 }
 
 fn cell(arch: &str, functions: Vec<AvceFn>, imports: Vec<String>) -> Vec<u8> {
@@ -154,102 +186,239 @@ fn cell(arch: &str, functions: Vec<AvceFn>, imports: Vec<String>) -> Vec<u8> {
     })
 }
 
-/// Each case says what it requires: `Admit` must verify, `Refuse(code, needle)`
-/// must fail with that code and mention `needle`. A verifier that accepted
-/// everything would fail the four refusals; one that refused everything would
-/// fail the admission.
+/// Each case says what it requires: `Admit` must verify, `Refuse(needle)` must
+/// fail with `LFI_VERIFY` and mention `needle`. A verifier that accepted
+/// everything would fail the refusals; one that refused everything would fail
+/// the admissions. A case also carries its text section, so the same bytes can
+/// be handed to an independent disassembler.
 enum Expect {
     Admit,
     Refuse(&'static str),
 }
 
-fn run_selftest() -> i32 {
-    let cases: Vec<(&str, Vec<u8>, Expect)> = vec![
-        (
-            "padded aarch64 cell is admitted",
-            cell(
-                "aarch64",
-                vec![function("main", &[BTI_C, 0xD65F03C0], vec![])],
-                vec![],
-            ),
+struct Fixture {
+    slug: &'static str,
+    arch: &'static str,
+    cell: Vec<u8>,
+    /// The cell's text section: what `verify_cell` scans for property 4.
+    text: Vec<u8>,
+    expect: Expect,
+}
+
+/// One symdef named `main` holding `words`, page-padded the way `build_cell`
+/// lays a body out; that padded body is also the cell's whole text section.
+fn single(
+    slug: &'static str,
+    arch: &'static str,
+    words: &[u32],
+    relocs: Vec<AvceReloc>,
+    imports: Vec<String>,
+    expect: Expect,
+) -> Fixture {
+    let body = padded_body(words);
+    let text = body.clone();
+    Fixture {
+        slug,
+        arch,
+        cell: cell(
+            arch,
+            vec![AvceFn {
+                name: "main".to_string(),
+                body,
+                relocs,
+            }],
+            imports,
+        ),
+        text,
+        expect,
+    }
+}
+
+fn reloc(offset: u64, symbol: &str) -> AvceReloc {
+    AvceReloc {
+        offset,
+        addend: 0,
+        kind: "abs64".to_string(),
+        symbol: symbol.to_string(),
+    }
+}
+
+fn fixtures() -> Vec<Fixture> {
+    let (outside_cell, outside_text) = outside_body_cell();
+    vec![
+        single(
+            "padded-aarch64-cell",
+            "aarch64",
+            &[BTI_C, 0xD65F03C0],
+            vec![],
+            vec![],
             Expect::Admit,
         ),
-        (
-            "a relocation to a declared import is admitted",
-            cell(
-                "aarch64",
-                vec![function(
-                    "main",
-                    &[BTI_C, 0xD65F03C0],
-                    vec![AvceReloc {
-                        offset: 4,
-                        addend: 0,
-                        kind: "abs64".to_string(),
-                        symbol: "uk_version".to_string(),
-                    }],
-                )],
-                vec!["uk_version".to_string()],
-            ),
+        single(
+            "reloc-to-import",
+            "aarch64",
+            &[BTI_C, 0xD65F03C0],
+            vec![reloc(4, "uk_version")],
+            vec!["uk_version".to_string()],
             Expect::Admit,
         ),
-        (
-            "an unpadded entry is refused",
-            cell(
-                "aarch64",
-                vec![function("main", &[0xD65F03C0], vec![])],
-                vec![],
-            ),
+        // The barriers and the `msr`-immediate form the executor itself writes
+        // are not system-register accesses: `0xD50` is the prefix the scan lets
+        // through, and this admission is what proves it does.
+        single(
+            "barrier-and-daifset",
+            "aarch64",
+            &[
+                BTI_C,
+                0xD503_3F9F, // dsb sy
+                0xD503_3FDF, // isb
+                0xD503_42DF, // msr daifset, #2
+                0xD65F03C0,  // ret
+            ],
+            vec![],
+            vec![],
+            Expect::Admit,
+        ),
+        // A direct branch whose target is still in this cell's text — including
+        // the padding between bodies — is admitted; both fixtures place the
+        // branch at offset 4, so the target is the cell's own text.
+        single(
+            "branch-inside-text",
+            "aarch64",
+            &[BTI_C, 0x1400_0002, 0xD65F03C0], // b +8, ret
+            vec![],
+            vec![],
+            Expect::Admit,
+        ),
+        single(
+            "branch-into-padding",
+            "aarch64",
+            &[BTI_C, 0x1400_0010, 0xD65F03C0], // b +64, into the page padding
+            vec![],
+            vec![],
+            Expect::Admit,
+        ),
+        // The cross-mapping branch: the immediate leaves the text section, so
+        // the target is in a mapping this verifier never scanned.
+        single(
+            "branch-past-text",
+            "aarch64",
+            &[BTI_C, 0x15FF_FFFF], // b +0x7fffffc
+            vec![],
+            vec![],
+            Expect::Refuse("outside this cell's text"),
+        ),
+        single(
+            "branch-before-text",
+            "aarch64",
+            &[BTI_C, 0x17FF_FFFE], // b -8 from offset 4
+            vec![],
+            vec![],
+            Expect::Refuse("outside this cell's text"),
+        ),
+        single(
+            "unpadded-entry",
+            "aarch64",
+            &[0xD65F03C0],
+            vec![],
+            vec![],
             Expect::Refuse("bti c"),
         ),
-        (
-            "an svc in the text is refused",
-            cell(
-                "aarch64",
-                vec![function("main", &[BTI_C, 0xD4000001], vec![])],
-                vec![],
-            ),
+        single(
+            "svc-in-text",
+            "aarch64",
+            &[BTI_C, 0xD400_0001],
+            vec![],
+            vec![],
             Expect::Refuse("svc"),
         ),
-        (
-            "a syscall in x86_64 text is refused",
-            cell(
-                "x86_64",
-                vec![function("main", &[0x050F_9090], vec![])],
-                vec![],
-            ),
+        single(
+            "mrs-in-text",
+            "aarch64",
+            &[BTI_C, 0xD53B_E040],
+            vec![],
+            vec![],
+            Expect::Refuse("mrs"),
+        ),
+        single(
+            "msr-in-text",
+            "aarch64",
+            &[BTI_C, 0xD51B_E040],
+            vec![],
+            vec![],
+            Expect::Refuse("msr"),
+        ),
+        single(
+            "x86-syscall",
+            "x86_64",
+            &[0x050F_9090],
+            vec![],
+            vec![],
             Expect::Refuse("syscall"),
         ),
-        (
-            "a relocation outside every body is refused",
-            outside_body_cell(),
-            Expect::Refuse("outside every function body"),
-        ),
-        (
-            "a relocation naming no provider is refused",
-            cell(
-                "aarch64",
-                vec![function(
-                    "main",
-                    &[BTI_C, 0xD65F03C0],
-                    vec![AvceReloc {
-                        offset: 4,
-                        addend: 0,
-                        kind: "abs64".to_string(),
-                        symbol: "uk_absent".to_string(),
-                    }],
-                )],
-                vec![],
-            ),
+        Fixture {
+            slug: "reloc-outside-body",
+            arch: "aarch64",
+            cell: outside_cell,
+            text: outside_text,
+            expect: Expect::Refuse("outside every function body"),
+        },
+        single(
+            "reloc-unknown-symbol",
+            "aarch64",
+            &[BTI_C, 0xD65F03C0],
+            vec![reloc(4, "uk_absent")],
+            vec![],
             Expect::Refuse("uk_absent"),
         ),
-    ];
+    ]
+}
 
+/// Write the cell's text section to stdout. The container is parsed, not
+/// verified: a caller that wants both runs `verify_cell` as well (the
+/// crosscheck classifies the refusal and then dumps the bytes the scan read).
+fn dump_text_to(path: &str) -> i32 {
+    use std::io::Write;
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            eprintln!("lfi-verify: cannot read {path}: {error}");
+            return 2;
+        }
+    };
+    let view = match avm_exec::CellView::parse(&bytes) {
+        Ok(view) => view,
+        Err(error) => {
+            eprintln!("{path}: LFI-4003: container: {error}");
+            return 1;
+        }
+    };
+    let mut out = std::io::stdout().lock();
+    if let Err(error) = out.write_all(view.text).and_then(|()| out.flush()) {
+        eprintln!("lfi-verify: cannot write the text section: {error}");
+        return 1;
+    }
+    eprintln!(
+        "lfi-verify: dumped arch={} text={} byte(s)",
+        view.arch_str().unwrap_or("unknown"),
+        view.text.len()
+    );
+    0
+}
+
+fn run_selftest() -> i32 {
+    let cases = fixtures();
     let options = VerifyOptions { require_bti: true };
     let mut failed = 0;
-    for (name, bytes, expect) in &cases {
-        let verdict = verify_cell(bytes, &options);
-        let ok = match (expect, &verdict) {
-            (Expect::Admit, Ok(_)) => true,
+    let mut admitted = 0;
+    for case in &cases {
+        let name = case.slug;
+        let verdict = verify_cell(&case.cell, &options);
+        let ok = match (&case.expect, &verdict) {
+            (Expect::Admit, Ok(_)) => {
+                admitted += 1;
+                true
+            }
             (Expect::Admit, Err(error)) => {
                 eprintln!("FAIL {name}: refused: {error}");
                 false
@@ -265,7 +434,7 @@ fn run_selftest() -> i32 {
         if ok {
             println!("ok {name}");
         } else {
-            if let (Expect::Refuse(needle), Err(error)) = (expect, &verdict) {
+            if let (Expect::Refuse(needle), Err(error)) = (&case.expect, &verdict) {
                 eprintln!("FAIL {name}: refusal does not name {needle:?}: {error}");
             }
             failed += 1;
@@ -281,9 +450,54 @@ fn run_selftest() -> i32 {
         println!(
             "lfi-verify selftest: {} case(s) held ({} admitted, {} refused)",
             cases.len(),
-            2,
-            cases.len() - 2
+            admitted,
+            cases.len() - admitted
         );
         0
     }
+}
+
+/// Write each fixture's cell and text section under `dir`, plus a manifest with
+/// the fields an independent checker needs:
+/// `slug<TAB>arch<TAB>cell<TAB>text<TAB>admit|refuse<TAB>needle`. The paths are
+/// relative to `dir`, so the manifest is portable inside the scratch tree.
+fn emit_fixtures_to(dir: &str) -> i32 {
+    let dir = std::path::Path::new(dir);
+    if let Err(error) = std::fs::create_dir_all(dir) {
+        eprintln!("lfi-verify: cannot create {}: {error}", dir.display());
+        return 1;
+    }
+    let mut manifest = String::new();
+    for case in &fixtures() {
+        let cell_name = format!("{}.avm", case.slug);
+        let text_name = format!("{}.text", case.slug);
+        if let Err(error) = std::fs::write(dir.join(&cell_name), &case.cell) {
+            eprintln!("lfi-verify: cannot write {cell_name}: {error}");
+            return 1;
+        }
+        if let Err(error) = std::fs::write(dir.join(&text_name), &case.text) {
+            eprintln!("lfi-verify: cannot write {text_name}: {error}");
+            return 1;
+        }
+        match &case.expect {
+            Expect::Admit => manifest.push_str(&format!(
+                "{}\t{}\t{}\t{}\tadmit\t-\n",
+                case.slug, case.arch, cell_name, text_name
+            )),
+            Expect::Refuse(needle) => manifest.push_str(&format!(
+                "{}\t{}\t{}\t{}\trefuse\t{}\n",
+                case.slug, case.arch, cell_name, text_name, needle
+            )),
+        }
+    }
+    if let Err(error) = std::fs::write(dir.join("manifest.tsv"), &manifest) {
+        eprintln!("lfi-verify: cannot write manifest.tsv: {error}");
+        return 1;
+    }
+    println!(
+        "lfi-verify: wrote {} fixture(s) to {}",
+        fixtures().len(),
+        dir.display()
+    );
+    0
 }

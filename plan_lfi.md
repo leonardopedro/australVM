@@ -48,7 +48,11 @@ device), and reconciled with
     pins `LFI: the UI boundary is a table, not a callback (L10)` and `LFI: the
     mount boundary is the last writer, in walk's order (L10)`, and the negative
     control `scripts/w3-drift-controls l10-mount-order`. Stage C (the renderer)
-    is not built, and the Austral-side frame encoder is not either.
+    is not built. The Austral-side encoder **is** (2026-12-07):
+    `examples/lfi-ring/Ring.aum`'s `pushDescribe`/`pushPatch` write the same
+    `UI_TAG_DESCRIBE`/`UI_TAG_PATCH` frames into the ring page, and
+    `RingFrameDemo.aum` (suite `034-lfi-ring/003-push-a-tree`) pushes and
+    decodes its own frame at run time.
   - **L12 stage A:** host-side admission of a module's GPU batch
     (`safestos/gpu/src/batch.rs`: one `Message` field, `GPU_TAG_BATCH`, an
     artifact digest that must name a bundle `Artifacts::admit` validated through
@@ -74,18 +78,64 @@ device), and reconciled with
     through AustralVM): `avm_exec::verify::verify_cell`
     (`safestos/pkg/avm-exec/src/verify.rs`) runs inside `load_with_bti` before
     linking, refusing `LFI-4003`, with the binary command and the script above.
-  - **L4 (remaining):** widen the supervisor-call scan (system-register forms,
-    helper reachability) and compare `lfi-verify` against an independent
-    AArch64 object checker rather than the word scan alone.
-  - **L7:** linking Rust+`cap-std` + Austral `.avm` cells into `cps_worker` +
-    `avm-exec` `linker.rs`, on-device Android run of `cps_worker` / termux host,
-    and staging `cps_worker` beside the root `austral` binary (`worker_path`
-    already probes `safestos/cranelift/target/release/`).
-  - **L8:** end-to-end acceptance script covering (a)–(e) transcripts.
-  - **L10 stage B (remaining):** an Austral-side encoder on `examples/lfi-ring`
-    that writes the `UI_TAG_DESCRIBE` / `UI_TAG_PATCH` frames into the page
-    `ModuleHost::hand_ring_page` hands out, so the demo shows a module pushing
-    its own tree instead of the test pushing the same bytes from the host side.
+  - **L4 (helper reachability built 2026-12-07):** the scan covers the whole
+    text section rather than each symdef's range, and the loader admits every
+    linked provider through it before `link_cells`, so a helper cannot carry a
+    syscall into a clean owner (`verify.rs`
+    `a_supervisor_call_outside_every_body_is_still_refused`, `loader.rs`
+    `a_provider_with_a_supervisor_call_is_refused_before_linking`).
+  - **L4 (independent decode built 2026-12-07):** the word mask no longer stands
+    alone. `lfi-verify --emit-fixtures DIR` writes the selftest's cells and each
+    cell's text section, and `scripts/lfi-aarch64-crosscheck` disassembles those
+    bytes with GNU `objdump` and requires its forbidden/clean verdict to equal
+    the scan's on every fixture that reaches property 4 (7 compared: 4 clean, 3
+    forbidden), skipping the cells refused before the scan and the x86 fixture.
+    It then blinds its own disassembler and requires the comparison to catch
+    the `svc` fixture, so a comparison that could not fail is red. Gate:
+    `LFI: an independent AArch64 disassembly agrees with the scan (L4)`; no
+    objdump is an explained `[gap]`.
+  - **L4 (real cells measured 2026-12-07):** the crosscheck no longer reads only
+    synthesized words. `lfi-verify --dump-text <cell>` writes a `.avm` cell's
+    text section to stdout, and `scripts/lfi-aarch64-crosscheck [cell.avm …]`
+    runs that over the paths it is given, else every `*.avm` in the tree, and
+    when the tree holds none it builds one from `examples/lfi-ring` through the
+    tree's own `austral` → `cps2cell` → `avm-pkg build` (all three overridable
+    with `LFI_AUSTRAL`/`LFI_CPS2CELL`/`LFI_AVM_PKG`). A real cell's scan verdict
+    and objdump reading must agree exactly as a fixture's do; measured here, the
+    built `Ring` cell (32 functions, 9 imports, 94 relocations) is `clean` on
+    both sides. A host without that toolchain prints that it is fixture-only and
+    does not fail, because the toolchain is a shell input, not an artifact.
+  - **L4 (branch destinations built 2026-12-07):** the cross-mapping branch is
+    no longer open. `verify.rs`'s property 5 decodes every direct branch
+    immediate — `b`/`bl` (imm26), `b.cond`, `cbz`/`cbnz` (imm19) and
+    `tbz`/`tbnz` (imm14) — and refuses one whose target is outside this cell's
+    text (`LFI-4003`, “a direct branch may not leave the cell”). A cross-cell
+    call is the linker's `Arm64Call` relocation, whose word holds a zero
+    immediate before linking, so the check does not block it. The selftest adds
+    two admissions (a branch into the padding, a branch within the body) and two
+    refusals (past and before the section), and the crosscheck now reads each
+    decoded branch's printed target and requires its inside/outside verdict to
+    equal the scan's (11 compared: 6 clean, 3 forbidden, 2 leaving).
+  - **L7 (staging built 2026-12-07):** linking Rust+`cap-std` + Austral `.avm`
+    cells into `cps_worker` + `avm-exec` `linker.rs` (the linker and provider
+    admission are built and tested in `avm-exec`), the on-device Android run of
+    `cps_worker` / termux host (still a gap: hardware), and staging —
+    `make stage-bridge` now copies `cps_worker` + `modhost` beside `./austral`,
+    and `scripts/lfi-acceptance` measures a staged directory running an isolate
+    entry with the release fallback absent (and refusing it once the sibling
+    worker is moved away).
+  - **L8 (built 2026-12-07):** `scripts/lfi-acceptance` runs the (a)–(e)
+    transcripts over four modules in `examples/lfi-acceptance/` (workload, a
+    forbidden symbol, a fuel overrun, an out-of-arena read), hosted by
+    `modhost`; every case asserts its diagnostic. Gate: `LFI: L8's acceptance
+    transcripts (a)–(e) hold (L8)`. The sealed-arena half of (e) is a stated
+    gap (device/termux-app), not a claim.
+  - **L10 stage B (built 2026-12-07):** the Austral-side encoder
+    (`Ring.pushDescribe`/`pushPatch` in `examples/lfi-ring`) writes the
+    `UI_TAG_DESCRIBE` / `UI_TAG_PATCH` frames into the ring page, and
+    `RingFrameDemo.aum` pushes and decodes its own tree at run time (suite
+    `034-lfi-ring/003-push-a-tree`). The remaining L10 work is stage C, the
+    host repository's renderer, which this plan does not claim.
   - **L12 (stages A–B executed 2026-12-05; C.1–C.3 built 2026-12-06; C.3's latency, throughput, worker footprint, compositor present-loop cadence, warm-worker split and reset path measured 2026-12-06 on one adapter, Adreno X1-85; preemption and a vendor-triggered loss stay gaps, measured):** GPU access from a
     sandboxed module — a validated batch (WGSL artifact digest + buffer words +
     dispatch shape) over L9's `Message`, admitted by `safestos/gpu`'s existing
@@ -116,7 +166,8 @@ device), and reconciled with
     queue and the ring page each answered `submit: 0`, then
     `batch: admitted 8 element(s) in 1 workgroup(s), 96 byte(s) (artifact
     5b20d8c9d117)`, exit 0.
-    **The replayer process split is built (C.1); the device side is not.**
+    **The replayer process split is built (C.1), and the device executor under it
+    is built too (C.3 below).**
     `safestos/gpu/src/replayer.rs` frames one batch per request
     (`version:u8 body_len:u32 body`) and one result back (`version:u8 status:i64
     out_len:u32 out`), both bounded by the 64 KiB L9 field cap the transport
@@ -336,11 +387,67 @@ Done (core + front end):
   refuses; in-arena load reads the cell; out-of-arena load returns the base
   cell; out-of-arena store lands at the base. `CpsAuditTest` pins the
   front-end rewrite shapes (sandbox on/off).
+- **A span index is lowered, not named (2026-12-07).** `s[k]` used to emit
+  `__span_index`, a symbol no backend defines, so a module that indexed a span
+  could not be JIT-compiled at all. `Compiler_cps.span_element_addr` loads the
+  span's `data` word (`__slot_get`, or `__sandbox_load(span + 0)` when the
+  checked lowering is on, so that read is clamped like any other) and adds
+  `k * sizeof(T)` through the same `pointer_element_addr` a pointer index uses,
+  literal-index fold included; the enclosing `Deref`/store is the element
+  traffic. The borrow form goes through the same function, because the
+  typechecker reports the borrow's element for an `MArrayIndex` on a span.
+  `CpsAuditTest`'s `span index lowering shapes` pins both sandbox states, and
+  test-programs suite `016-spans/009-cps-index-span` compiles such a module
+  with `--use-cps-jit`, where a regressed name is a hard compile error.
 
 Remaining:
-- `__array_index`/`__span_index` are still unlowered in the bridge and have
-  no sandbox form; `__ptr_slot_get` yields a raw address and relies on the
-  enclosing dereference being rewritten.
+- An index whose base the typechecker does not classify as a pointer, address
+  or span still falls back to an `__array_index` call no backend defines; that
+  arm is unreachable for well-typed input (those three are the only indexable
+  heads), so it stays a loud unresolved symbol rather than a guessed lowering.
+- `__ptr_slot_get` yields a raw address and relies on the enclosing
+  dereference being rewritten.
+- Span construction and the embed store were the two gaps the index lowering
+  exposed, and both are lowered now (2026-12-07). `Memory.span`/`spanWrite`
+  embed `au_make_span($1, $2)`, which is a bridge symbol: the CPS
+  representation of a span is a pointer to a `{data@0, size@8}` box (the same
+  shape opcode `0x21` builds for a string literal, and the shape
+  `span_element_addr` reads slot 0 of), so `lib.rs`'s `au_make_span`
+  allocates that box through `au_alloc` — the module arena, when one is
+  installed — and writes both words, instead of returning the C back end's
+  by-value `au_span_t` the i64 JIT cannot pass. It is registered in
+  `cranelift_init` and in `module.rs`'s hosted builder.
+  `Memory.store`'s `AU_STORE($1, $2)` embed now lowers through
+  `store_stmt ~sandbox`, so a hosted module's store is `__sandbox_store`
+  rather than a raw `0x30` the checked loader refuses. Measured: a module that
+  calls `spanWrite` compiles, loads and runs through `modhost` (12 functions,
+  status 0 — the old artifact panicked with `can't resolve symbol
+  __embed$2`), and its CPS dump reads
+  `__sandbox_store((__sandbox_load(local + 0) + (i * 8)), value)` — no
+  `__assign_target`, which is where a span-index store used to be dropped
+  (`MAssign` stores through an `MArrayIndex` over a span, and its type is the
+  element, not a borrow, so the pointer-like test did not see it).
+  `MBorrow` now also aliases a span (`MonoSpan`/`MonoSpanMut`) instead of
+  binding the reference to `0`.
+
+Remaining (found while measuring the above):
+- A **borrow of a pointer is still its value, not a cell**, so the
+  borrow-taking API cannot be exercised end to end on the JIT path.
+  `MBorrow` aliases `MonoPointer`/`MonoAddress` to `Var original`, which is
+  right for a record (the borrow of a value that *is* a pointer) and wrong
+  for `&ptr`, where the C back end takes the address of the variable: `!ref`
+  then loads the buffer's first word instead of yielding the pointer. A probe
+  that writes through `allocateBuffer` directly passes (status 0), the same
+  write through `&!addr` does not, and a borrowed read can pass by accident
+  because the clamp maps the wrong address to the arena base. This blocks a
+  read-back check of `spanWrite` → `put` → `span`, not the lowering (the
+  emitted CPS is the arithmetic above). Fixing it means giving scalar and
+  pointer borrows a cell; that is a model change, not a lowering one.
+- The JIT is word-granular: a load moves 8 bytes whatever the element type,
+  so a `Nat8`/`Int32` element read returns its byte/word in a wider value and
+  compares unequal to the narrow literal (a `Span[Nat8, Static]` index reads
+  the right address and `66` still fails). `Int64` elements are the ones that
+  round-trip, which is why the probes use them.
 - Address form is still a 64-bit absolute value; the 32-bit `uxtw` offset and
   `x21` base are L5. `select_spectre_guard` lowers to `csel` + a speculation
   barrier on AArch64, but whether that is `csdb` in this backend is checked in
@@ -450,7 +557,7 @@ Blocked:
 Done (elevated, 2026-12-05):
 - **`lfi-verify` is the load-time admission gate**, and it runs inside the
   loader rather than beside it: `avm_exec::verify::verify_cell`
-  (`safestos/pkg/avm-exec/src/verify.rs`) decides four properties on the cell
+  (`safestos/pkg/avm-exec/src/verify.rs`) decides five properties on the cell
   bytes, `avm_exec::loader::load_with_bti` calls it for the cell *and* for every
   provider **before** `link_cells`, and a refusal is `LoadError::Verify`
   (`LFI-4003`). The properties, each with its own suite case:
@@ -460,28 +567,87 @@ Done (elevated, 2026-12-05):
   patch the header, capability table or signature trailer, and its symbol is a
   symdef or a declared import; (3) symdef bodies are pairwise disjoint and each
   is at least one instruction; (4) the text carries no supervisor call (`svc`,
-  `hvc`, `smc` on aarch64; `syscall`, `sysenter`, `int 0x80` on x86_64).
-  Property 4 is a scan over the forms it names, not a disassembler, and the
-  module documentation says so.
+  `hvc`, `smc` on aarch64; `syscall`, `sysenter`, `int 0x80` on x86_64) and no
+  aarch64 system-register access (the `mrs`/`msr` **register** forms, whose
+  fixed 12-bit prefixes `0xD53`/`0xD51` the scan masks); (5) every direct
+  branch (`b`, `bl`, `b.cond`, `cbz`/`cbnz`, `tbz`/`tbnz`) names a target inside
+  this cell's text, so a relative jump cannot leave the mapping whose bytes were
+  scanned. Property 4 is a mask over the forms it names, not a general decoder;
+  property 5 decodes branch immediates and nothing else. The module
+  documentation says so.
+- **Helper reachability (2026-12-07).** The scan covers the **whole text
+  section**, not each symdef's recorded range: a body can branch to an offset no
+  symdef names (a target inside the text is admitted by property 5), so every
+  byte of the cell's text is measured, and a refusal in the gap names `text outside
+  every function body`. The loader admits the cell **and every provider**
+  through that same scan before `link_cells`, so a helper's text is as checked
+  as the owner's — an owner with clean text cannot import a syscall from a
+  helper cell. Two tests hold it: `verify.rs`'s
+  `a_supervisor_call_outside_every_body_is_still_refused` (an `svc` and an
+  `mrs` parked in the padding) and `loader.rs`'s
+  `a_provider_with_a_supervisor_call_is_refused_before_linking` (a clean owner
+  linking an `svc` helper is `LFI-4003`, and the same link without the syscall
+  is admitted). A direct branch whose immediate leaves the cell never reaches
+  this argument: property 5 refuses it before linking.
+- **The scan reads system registers too (2026-12-07).** The register forms of
+  `mrs`/`msr` are refused, `cntvct_el0` and `pmccntr_el0` included — the clock
+  a timing side channel needs, and the tier's rule is that a module has no
+  clock. The 12-bit mask is measured, not remembered: `aarch64-linux-gnu-as`
+  encodes `mrs x0, cntvct_el0` as `0xD53BE040` and `msr cntvct_el0, x0` as
+  `0xD51BE040`, while `dsb`/`isb`/`dc cvau`/`ic ivau`/`bti c` all keep the
+  `0xD50` prefix the scan lets through (the executor emits them for fresh text),
+  so the scan does not refuse the barriers a conforming cell or the executor
+  uses. `verify.rs` decides the three register words and the four barrier/cache
+  words; `lfi-verify --selftest` adds the `mrs` and `msr` refusals.
 - **`safestos/pkg/avm-exec/src/bin/lfi-verify.rs`** is the same code as a command
-  (`lfi-verify [--no-bti] <cell>…`, `--selftest`). `--selftest` synthesizes
-  cells with `build_cell` and requires two admissions and five refusals (pad
-  missing, `svc`, x86 `syscall`, reloc outside every body, reloc naming no
-  provider), so a verifier that admitted everything — or refused everything —
-  fails its own check.
+  (`lfi-verify [--no-bti] <cell>…`, `--selftest`, `--emit-fixtures <dir>`,
+  `--dump-text <cell.avm>`).
+  `--selftest` synthesizes cells with `build_cell` and requires five admissions
+  and nine refusals (a padded cell, a reloc to a declared import, the
+  `dsb`/`isb`/`msr daifset` words the executor writes, and branches inside the
+  body and into the padding; pad missing, `svc`, `mrs`, `msr`, x86 `syscall`,
+  reloc outside every body, reloc naming no provider, branch past the text and
+  branch before it), so a verifier that admitted everything — or refused
+  everything — fails its own check. `--emit-fixtures` writes those cells and their text
+  sections for the independent disassembler below.
 - **`scripts/lfi-object-check`** runs that binary over `$LFI_VERIFY`, the
   release or debug build, plus `--selftest` and every `*.avm` cell in the tree;
   with no binary it exits 2 and the gate reports a `[gap]`, never a pass.
   `verify-invariants` pins the shape (`LFI: the loader admits a .avm cell
   through lfi-verify before relocating it (L4)`) and runs the script
   (`LFI: lfi-object-check admits its cells and refuses its controls (L4)`).
-- Not claimed: the scan does not decode arbitrary instruction encodings, does
-  not prove the text cannot reach a syscall through a helper it links, and does
-  not check embedded `mrs`/`msr` forms; those are named in the module docs and
-  would be the next L4 increment.
+- **The mask has a second opinion (2026-12-07).** `scripts/lfi-aarch64-crosscheck`
+  feeds the fixtures' text sections — and a real `.avm`'s, read through
+  `lfi-verify --dump-text` — to `aarch64-linux-gnu-objdump -D -b binary -m
+  aarch64` and reads the decoded mnemonics: `svc`/`hvc`/`smc`/`mrs`, and `msr`
+  when no operand is a `#` literal (the immediate form `msr daifset, #2` the
+  executor writes is admitted on both sides).   It also reads every direct branch's
+  printed target (`b 0x44`, `cbz x0, 0x8c`, `b.eq 0x84  // b.none`) and calls
+  it `leaves` when the target is at or past the end of the blob, so property 5's
+  decode and its sign extension are measured by a decoder that does not share
+  its code. The three verdicts (`clean`, `forbidden`, `leaves`) must agree on
+  every fixture the scan reaches; the script's own control blinds the
+  disassembler and requires the `svc` fixture to be reported as a mismatch, so
+  the agreement is a measurement rather than an identity. The first run found a
+  real bug in the checker's parser (it read `daifset,` as the operand and
+  called the allowed immediate form forbidden), which is the kind of thing this
+  comparison exists for. It says the refused forms, the allowed
+  barrier/immediate words and the branch targets are read the same way by an
+  independent decoder; it does not prove the mask exhaustive over every
+  system-register encoding.
+- Not claimed: property 5 decodes only *direct* branches. `br`/`blr` name their
+  target in a register, so no immediate tells the verifier where they go; what
+  bounds them is that the text carries no supervisor call (property 4, every
+  byte of it), every entry is a `bti c` landing pad (property 1), and a cell has
+  no capability that computes another mapping's address — the linker patches
+  absolute provider addresses into the relocated copy, not into words the
+  module can name. That is the argument, not a decode, and the plan states it as
+  such.
 Blocked:
-- Nothing in this item; the remaining L4 work is the wider instruction coverage
-  above.
+- Register-indirect branches (`br`/`blr`) are not decoded, per “Not claimed”
+  above; closing them needs a feature the cell format does not carry (a
+  per-word target-free guarantee, e.g. hardware BTI on every byte or a sandbox
+  that faults a branch outside `PROT_BTI`-mapped text), not another mask.
 
 ### L5 — LFI register/ABI adaptation (started)
 **Decision (2026-12-03): neither A nor B as stated — use Cranelift's own
@@ -694,10 +860,20 @@ The fork path (`isolation::call`) remains as the lower-level primitive its own
 tests use and as the fallback when an arena cannot be placed at a fixed
 address; it is no longer what a hosted module gets.
 
+Done (staging, 2026-12-07): `make stage-bridge` now copies `cps_worker` and
+`modhost` next to `./austral` as well as the `.so` it already staged, so a
+hosted module's deployment layout is one directory rather than the cargo tree.
+`isolation::worker_path` probes beside the executable first, so the staged copy
+is the worker such a module finds. Measured by `scripts/lfi-acceptance`: the
+same isolate entry runs from a staged directory with `AUSTRALVM_CPS_WORKER`
+unset and no release tree, and the run is refused with `LFI-7003 … (cps_worker)`
+once the sibling worker is moved away — the sibling, not the fallback, is what
+ran. A tree that has not built the bins is unaffected (the recipe skips a
+missing bin and `worker_path` falls back to the release directory).
+
 Remaining: an end-to-end run on a device (`scripts/test-openshell-lfi.sh` is
-host-only), and staging `cps_worker` beside the root `austral` binary wherever a
-hosted module uses `isolate = "process"` (`worker_path` already looks in
-`safestos/cranelift/target/release/`).
+host-only) and the sealed-arena half in `../termux-app`; both need hardware and
+are stated as gaps by the acceptance run rather than claimed.
 
 ### L8 — End-to-end acceptance
 A module that (a) computes a real workload, (b) attempts a forbidden symbol
@@ -705,6 +881,31 @@ and is refused at L1, (c) overruns fuel and is killed at L2/L6, (d) attempts an
 out-of-bounds access and stays in its arena at L3, (e) runs as an isolated
 worker with a sealed arena at L7. Each failure mode gets its diagnostic code in
 the transcript.
+
+Done (2026-12-07): `scripts/lfi-acceptance` compiles and hosts one module per
+behaviour from `examples/lfi-acceptance/` through this tree's own `austral` and
+`modhost`, and the transcript is the evidence (measured on this aarch64 host,
+all six lines `[pass]`):
+- (a) `Workload.aum` runs its loop and returns; `modhost` prints `main: …` and
+exits 0.
+- (b) `Denied.aum` imports `clock_gettime`; the **compile** is refused with
+`LFI-2001: Denied: function 'main' calls forbidden host symbol 'clock_gettime'`
+and no `module.cps` is written, so nothing can be loaded around the gate.
+- (c) `Fuel.aum` loops forever; with `[limits] fuel = 100` the host dies on
+SIGABRT (status 134) with `Austral: Fuel budget exhausted (calls)`.
+- (d) `Oob.aum` reads through a reference to address 4096, which no mapping of
+the cell owns; with `--lfi-sandbox` the read names `__sandbox_load`, the
+clamped access lands in the arena and the host exits 0 instead of faulting.
+- (e) the same workload under `[limits] isolate = "process"` returns through
+the exec'd `cps_worker`, and the fuel module under the same limit is no longer
+a host abort: the worker dies and the host answers `LFI-7003: the isolated
+worker exited with status -1 before returning a result`, exiting 1.
+
+Still open, and stated by the script on every run: L7's *sealed*-arena half
+(`memfd` seals, `PR_SET_SPECULATION_CTRL`, W^X transition, watchdog) lives in
+`../termux-app` and needs a device; this host exercises the exec'd worker, not
+the seal. `verify-invariants` runs the script and reports a missing compiler,
+`modhost`, bridge `.so` or `cps_worker` as an explained `[gap]`.
 
 ---
 
@@ -963,7 +1164,8 @@ would make it true, so the gap is specific rather than "UI work"):
   l10-mount-order`, which swaps the loops in a copy of `ui.rs` (read through
   `AUSTRALVM_LFI_UI_SRC`) and requires the ordering pin to fail while the table
   pin stays green.
-- **B. The module-side half. *Built 2026-12-05 (frames and host sinks).*** A
+- **B. The module-side half. *Built 2026-12-05 (frames and host sinks); the
+  module's own encoder built 2026-12-07.*** A
   description is one `ipc::Message` field: `UI_TAG_DESCRIBE` carrying
   `[kind, [[token, value] …], [child …]]`, and a patch is `UI_TAG_PATCH`
   carrying `[node_id, [[token, value] …]]`. `ui::describe_message`/`patch_message`
@@ -977,10 +1179,26 @@ would make it true, so the gap is specific rather than "UI work"):
   with a tree. `tests/ui.rs` drives the ring with `ipc::ring_push` — the same
   bytes a module's `push` writes — and requires the ring mount to equal a direct
   `mount`, a ring patch to move only themed tokens and issued ids, and the port
-  path to mount and patch identically. What is **not** built: an Austral-side
-  encoder (a `pushTree` on `examples/lfi-ring`), so the module's half of the
-  frame is measured from the host's side of the same bytes, and the demo still
-  only attaches and detaches its page.
+  path to mount and patch identically. The module's half is built too:
+  `examples/lfi-ring/Ring.aum` declares `pushDescribe(ring, kind, token,
+  setting, childKind)` and `pushPatch(ring, node, token, setting)`, which write
+  the `LFIM` header, the tag and the pointer-free TLV body at the slot's `+ 4`
+  payload offset, set the slot's 4-byte length header and advance the control
+  page's `head` — the layout `RingLayout`/`ring_push` install — refusing `-1`
+  (layout/null page), `-2` (full), `-3` (tail past head) and `-4` (frame larger
+  than the slot) without advancing `head`. The payload length is derived from
+  the grammar before a byte is written, so a `-4` never runs past the slot. No
+  CLI hands a module the host's page yet, so `examples/lfi-ring/RingFrameDemo.aum`
+  installs the control page `ipc::ring_init` would install in an allocated
+  region, pushes both frames, and decodes what it wrote — frame lengths (112
+  and 69), both tags, the node/kind/text/int productions, the slot headers and
+  `head == 2` — returning `ExitSuccess` only if every byte is the wire
+  `ui.rs` reads. It is a runnable suite case (`034-lfi-ring/003-push-a-tree`,
+  compiled to C and executed by `test-programs/runner.py`), not a compile-only
+  fixture. What this still does not measure is the host decoding the module's
+  page in one process: no deployment calls `ModuleHost::hand_ring_page` yet, so
+  the two halves agree on the bytes and each is tested, but the round trip
+  through one live mount remains the deployment's job.
 - **C. The renderer.** gpui-mobile / ratex / Bevy / smithay adapters are the host
   repository's work, not this plan's, and nothing here measures them. If a
   retained-tree crate is ever adopted it enters at this stage, vendored at a
@@ -1404,8 +1622,8 @@ refuses — and neither plan claims the other's evidence.
     `modhost --gpu-trace`, replayed by `avm-gpu replay` through the worker, with
     the `LFI-7151` refusal for a frame naming an artifact this host did not
     validate. The device numbers and a trace replayed on a device are now
-    measured (C.2/C.3 above); still not evidence: a real present loop (C.3 (2))
-    and a vendor-triggered device loss (C.3 (3)).
+    measured (C.2/C.3 above), including the real present loop (C.3 (2)); still
+    not evidence: a vendor-triggered device loss (C.3 (3)).
 
 ---
 

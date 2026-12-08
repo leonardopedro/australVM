@@ -18,6 +18,13 @@ host has to make:
 - `002-forget-the-ring`: `detachRing` never runs, so the page is never given
   back, refused with `The variable `ring` is not consumed by the time of the
   return statement.`
+- `003-push-a-tree` (run, not compile-only): L10 stage B's module side. It
+  compiles `Ring.aui`/`Ring.aum` with `RingFrameDemo.aum`, installs the control
+  page `ipc::ring_init` would install in an allocated region, calls
+  `pushDescribe`/`pushPatch`, and decodes the bytes it wrote — frame lengths,
+  both `UI_TAG_*` tags, the node/kind/text/int productions, the slot headers
+  and `head` — exiting `ExitSuccess` only if every byte is the wire
+  `safestos/cranelift/src/ui.rs` reads.
 
 Each case carries a `cli.txt` because the binding is a separate module: the
 command compiles `examples/lfi-ring/Ring.aui,Ring.aum` alongside `$DIR/Test.aum`,

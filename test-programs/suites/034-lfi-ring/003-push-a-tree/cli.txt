@@ -1,0 +1,1 @@
+./austral compile examples/lfi-ring/Ring.aui,examples/lfi-ring/Ring.aum examples/lfi-ring/RingFrameDemo.aum --entrypoint=Example.RingFrameDemo:main --target-type=c --output=$C_PATH --error-format=json

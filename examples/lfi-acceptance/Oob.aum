@@ -1,0 +1,25 @@
+-- L8 (d): a reference to an address the module does not own. The host never
+-- constructs this value; with `--lfi-sandbox` the read lowers to
+-- `__sandbox_load`, which subtracts the arena base, compares the offset against
+-- the limit and clamps the address, so the module stays in its arena instead of
+-- faulting the host.
+pragma Unsafe_Module;
+
+module body Oob is
+    record Cell: Free is
+        value: Int32;
+    end;
+
+    function stray(): &[Cell, Static] is
+        return @embed(&[Cell, Static], "$1", 4096);
+    end;
+
+    function main(): ExitCode is
+        let cell: &[Cell, Static] := stray();
+        let seen: Int32 := cell->value;
+        if seen = 0 then
+            return ExitSuccess();
+        end if;
+        return ExitFailure();
+    end;
+end module body.

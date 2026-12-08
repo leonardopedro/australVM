@@ -393,6 +393,11 @@ DEFAULT_SUITES: tuple[str, ...] = (
     # detaches once; the two refusals are the use-after-consume and the leak
     # the linearity checker has to catch rather than leave to the host.
     "034-lfi-ring",
+    # 040-egison: the Egison-style matcher library. The two fixtures pin the
+    # linear-cursor refusals (double close, use after close). Behavioural
+    # conformance is scripts/egison-conformance, which drives the CPS/JIT
+    # server because the C backend miscompiles raw Address indexing.
+    "040-egison",
 )
 
 

@@ -103,11 +103,34 @@ bridge: lib/BuiltInModules.ml | check-dune
 # and failing on a tree that was in fact current. Deploying here, from `bridge`
 # and from the controls' own prerequisites, makes "rebuilt" and "staged" the same
 # event instead of two the caller has to remember to order.
+#
+# Stage the two copies atomically (a temporary beside each destination, then a
+# rename). `cp -f` truncates the destination in place, and a compiler running
+# from another shell has the root copy dlopen-mapped: truncating it under a live
+# mapping is a SIGBUS on the next page fault past the new end of file. Measured
+# 2026-12-07 — a concurrent `make bridge` rewrote `./libaustral_cranelift_bridge.so`
+# at 21:23:57 while a gate run had it loaded, and the LFI L8 fuel-module compile
+# died with `Bus error (core dumped)`; truncating a mapped copy reproduces the
+# signal (exit 135) in isolation. A rename swaps the inode instead, so an
+# already-running process keeps reading the old, intact file.
 .PHONY: stage-bridge
 stage-bridge: | check-bridge-fresh
 	@mkdir -p $(BRIDGE_DIR)
-	@cp -f $(BRIDGE_SRC) ./libaustral_cranelift_bridge.so
-	@cp -f $(BRIDGE_SRC) $(BRIDGE_DIR)/
+	@cp -f $(BRIDGE_SRC) ./libaustral_cranelift_bridge.so.tmp
+	@mv -f ./libaustral_cranelift_bridge.so.tmp ./libaustral_cranelift_bridge.so
+	@cp -f $(BRIDGE_SRC) $(BRIDGE_DIR)/libaustral_cranelift_bridge.so.tmp
+	@mv -f $(BRIDGE_DIR)/libaustral_cranelift_bridge.so.tmp $(BRIDGE_DIR)/libaustral_cranelift_bridge.so
+# L7: a hosted module with `[limits] isolate = "process"` looks for its worker
+# beside the running binary first (`isolation::worker_path`), then in the
+# bridge's release directory. Staging `cps_worker` next to `./austral` is what
+# makes a deployment that copies the tree's binaries and the `.so` run a hosted
+# module without also carrying the cargo layout. `modhost` is staged for the
+# host half of the same layout (it is what loads a module dir). A tree that has
+# not built the bins yet keeps working through the release-dir probe, so a
+# missing bin is skipped here rather than failing the `.so` copy.
+	@for bin in cps_worker modhost; do \
+	  if [ -x $(BRIDGE_CARGO_DIR)/$$bin ]; then cp -f $(BRIDGE_CARGO_DIR)/$$bin ./$$bin; fi; \
+	done
 
 # X4(b): one entry point that works out how to load the bridge, instead of every
 # caller having to know.
@@ -161,7 +184,9 @@ READ_ONLY_CONTROLS = scripts/w3-emitter-drift-control \
                      scripts/w3-approval-state-drift-control \
                      scripts/l11a-ordering-drift-control \
                      scripts/l11b-conversion-drift-control \
-                     scripts/tree-law-drift-control
+                     scripts/tree-law-drift-control \
+                     scripts/egison-gen-drift-control \
+                     scripts/egison-conformance-drift-control
 
 # ── Emitter byte-identity gate (docs/lean4mm0.md §13.39) ─────────────────────
 # Every rewrite since §13.30 is justified by "the artifacts do not move", and

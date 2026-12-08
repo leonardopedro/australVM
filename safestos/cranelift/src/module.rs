@@ -1848,6 +1848,7 @@ fn compile_cps_binary(
         fn au_alloc(size: i64) -> *mut u8;
         fn au_calloc(elem_size: i64, count: i64) -> *mut u8;
         fn au_free(ptr: *mut u8);
+        fn au_make_span(data: i64, size: i64) -> *mut u8;
         fn au_fuel_step();
         fn au_fuel_exhausted();
     }
@@ -1862,6 +1863,7 @@ fn compile_cps_binary(
     builder.symbol("au_alloc", au_alloc as *const u8);
     builder.symbol("au_calloc", au_calloc as *const u8);
     builder.symbol("au_free", au_free as *const u8);
+    builder.symbol("au_make_span", au_make_span as *const u8);
     builder.symbol("__union_new", au_exit as *const u8);
     builder.symbol("__record_new", au_exit as *const u8);
     builder.symbol("__slot_get", au_exit as *const u8);

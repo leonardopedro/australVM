@@ -1,0 +1,3 @@
+module Example.EgisonSexyPrimeRunner is
+    function sp_prefix(): Int64;
+end module.

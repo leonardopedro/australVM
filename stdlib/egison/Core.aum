@@ -1,0 +1,129 @@
+--
+-- Egison-style matching for australVM: target storage.
+--
+-- SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+--
+pragma Unsafe_Module;
+
+import Austral.Memory (
+    Address,
+    Pointer,
+    allocateBuffer,
+    deallocate,
+    nullCheck
+);
+
+module body Egison.Core is
+    record Target: Free is
+        base: Address[Int64];
+    end;
+
+    """
+    Reinterpret the opaque target address as a pointer. `Address` is the
+    write half of the raw-buffer protocol and `Pointer` the read half; the
+    lowering scales an index by the element width only through this type, so
+    every read goes through a `Pointer` and every write through an `Address`.
+    """
+    function asPointer(base: Address[Int64]): Pointer[Int64] is
+        return @embed(Pointer[Int64], "$1", base);
+    end;
+
+    function admit(filter: FilterMode, candidate: Int64): Bool is
+        case filter of
+            when AnyFirst do
+                return true;
+            when EqualsFirst(expected: Int64) do
+                return candidate = expected;
+        end case;
+    end;
+
+    """
+    Apply a predicate mode to a candidate value. The two divisibility cases
+    use integer division so no float ever enters the JIT path, and primality
+    is trial division bounded by `d * d <= candidate`; the v1 limit is that a
+    candidate near the `Int64` overflow point is not a sound input.
+    """
+    function admitPredicate(mode: PredicateMode, candidate: Int64): Bool is
+        case mode of
+            when EvenPredicate do
+                let half: Int64 := candidate / 2;
+                return (half * 2) = candidate;
+            when OddPredicate do
+                let half: Int64 := candidate / 2;
+                return (half * 2) /= candidate;
+            when PrimePredicate do
+                if candidate < 2 then
+                    return false;
+                end if;
+                var divisor: Int64 := 2;
+                var prime: Bool := true;
+                while prime and ((divisor * divisor) <= candidate) do
+                    let quotient: Int64 := candidate / divisor;
+                    if (quotient * divisor) = candidate then
+                        prime := false;
+                    else
+                        divisor := divisor + 1;
+                    end if;
+                end while;
+                return prime;
+        end case;
+    end;
+
+    function isBreadthFirst(strategy: SearchStrategy): Bool is
+        case strategy of
+            when DepthFirst do
+                return false;
+            when BreadthFirst do
+                return true;
+        end case;
+    end;
+
+    function reduce(mode: FoldMode, row: Pair): Int64 is
+        case row of
+            when PairOf(left: Int64, right: Int64) do
+                case mode of
+                    when SumOf do
+                        return left + right;
+                    when ChecksumOf do
+                        let scaled: Int64 := left * 31;
+                        return scaled + right;
+                end case;
+        end case;
+    end;
+
+    function allocate(count: Index): Target is
+        var cells: Index := count;
+        if count = 0 then
+            cells := cells + 1;
+        else
+            skip;
+        end if;
+        let addr: Address[Int64] := allocateBuffer(cells);
+        case nullCheck(addr) of
+            when Some(value: Pointer[Int64]) do
+                return Target(base => addr);
+            when None do
+                abort("Egison.Core.allocate: allocation failed");
+        end case;
+    end;
+
+    function put(target: Target, pos: Index, value: Int64): Unit is
+        let { base: Address[Int64] } := target;
+        var writable: Address[Int64] := base;
+        writable[pos] := value;
+        return nil;
+    end;
+
+    function get(target: Target, pos: Index): Int64 is
+        let { base: Address[Int64] } := target;
+        let readable: Pointer[Int64] := asPointer(base);
+        return readable[pos];
+    end;
+
+    function release(target: Target): Unit is
+        let { base: Address[Int64] } := target;
+        let readable: Pointer[Int64] := asPointer(base);
+        deallocate(readable);
+        return nil;
+    end;
+end module body.

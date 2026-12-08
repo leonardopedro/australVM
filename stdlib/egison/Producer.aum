@@ -1,0 +1,46 @@
+import Egison.Core (Target, get, release);
+
+module body Egison.Producer is
+    record Producer: Linear is
+        target: Target;
+        count: Index;
+        position: Index;
+    end;
+
+    function startSource(target: Target, count: Index): Producer is
+        return Producer(target => target, count => count, position => 0);
+    end;
+
+    generic [R: Region]
+    function remaining(producer: &![Producer, R]): Index is
+        return producer->count - producer->position;
+    end;
+
+    generic [R: Region]
+    function take(producer: &![Producer, R]): Option[Int64] is
+        let position: Index := producer->position;
+        let count: Index := producer->count;
+        if position >= count then
+            return None();
+        end if;
+        let value: Int64 := get(producer->target, position);
+        producer->position := position + 1;
+        return Some(value => value);
+    end;
+
+    generic [R: Region]
+    function producerCount(producer: &![Producer, R]): Index is
+        return producer->count;
+    end;
+
+    function takeAll(producer: Producer): Target is
+        let { target: Target, count: Index, position: Index } := producer;
+        return target;
+    end;
+
+    function finishProducer(producer: Producer): Unit is
+        let { target: Target, count: Index, position: Index } := producer;
+        release(target);
+        return nil;
+    end;
+end module body.

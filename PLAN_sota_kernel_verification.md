@@ -1223,12 +1223,12 @@ the artifact, so `mm0-c` checks them too.
 
   **Which checks have no measured failure.** Every check in the gate was counted
   against the evidence, and the counter is `scripts/check-census` — the numbers
-  below are its output on this tree, not a hand count. Of 364 `check` statements,
-  218 distinct texts remain once a trailing count parenthetical (`($n name(s))`,
+  below are its output on this tree, not a hand count. Of 377 `check` statements,
+  228 distinct texts remain once a trailing count parenthetical (`($n name(s))`,
   `($_w3_rows row(s), …)`, `(9 structural / 0 grounded)`) is dropped: it reports a
-  number, not a different claim. 25 of those 218 have a measured perturbed-tree
+  number, not a different claim. 25 of those 228 have a measured perturbed-tree
   run (`probes.tsv`, one whole-gate run each), and `scripts/check-census` reports
-  66 distinct texts with neither: `scripts/check-census -v` names them and they
+  68 distinct texts with neither: `scripts/check-census -v` names them and they
   are the CI, GPU, distributed-trace and LFI checks added by later plans, which
   this table has not absorbed. The count is quoted rather than rounded to zero
   because a check this table does not name is exactly what the census exists to
@@ -1406,6 +1406,20 @@ the artifact, so `mm0-c` checks them too.
   | `U25: the four downstream lockfiles resolve against their manifests` | control | runs the suites' `--locked --offline` resolve over umbrella, fuzz, `safestos/adapter-rt` and `safestos/pkg` and refuses a lock its manifest no longer satisfies |
   | `U25: the lockfile check refuses drift and treats an undecidable host as a gap` | control | bumps a scratch path dependency's version, bumps a standalone workspace member's version, and adds a crate the offline index lacks, requiring verdicts 1, 1 and 3 |
   | `memsafe: $ledger_stem in sync with its fixture and the checker` | derived | recomputes each ledger from its fixture and compares it with the checker's |
+  | `Egison: the committed rule modules match scripts/egison-gen` | derived | re-emits every rule module into a scratch directory and compares the bytes with the committed ones; measured — `egison-gen-drift-control` drifts the offset in a `AUSTRALVM_EGISON_GEN` copy and the gate exits 1 on this line alone |
+  | `Egison: the conformance oracle agrees with the JIT` | derived | compiles each rule through the CPS/JIT path and compares its folded sequences with an independent Python oracle; measured — `egison-conformance-drift-control` perturbs one expected checksum in an `AUSTRALVM_EGISON_CONFORMANCE` copy and the gate exits 1 on this line alone |
+  | `Egison: the generator pin has a negative control` | none | the control script's existence; the gate cannot run it, because it runs the gate |
+  | `Egison: the generator control moves the copy through the gate's own hook` | none | greps the control for the hook it names, and the gate for that hook |
+  | `Egison: the generator control drifts the offset rules.egison declares` | none | compares the offset in `rules.egison` with the control's copy of it |
+  | `Egison: the conformance pin has a negative control` | none | the control script's existence; the gate cannot run it, because it runs the gate |
+  | `Egison: the conformance control moves the copy through the gate's own hook` | none | greps the control for the hook it names, and the gate for that hook |
+  | `Egison: the conformance control drifts an expectation the oracle declares` | none | compares an expectation in the oracle with the control's copy of it |
+
+  In the Egison section the two `derived` rows are the ones with a measured
+  failure, one drift control each (named in the row); the six `none` pins that
+  hold those controls to the tree have none, for the reason the class
+  description gives — the gate cannot run a script that runs the gate, so the
+  only observation available is that the anchor each control mutates exists.
 
   The **state column is checked too**, and for the same reason: "`[gap]`" is a
   status, not an explanation. It tells a reader the gate is red without saying

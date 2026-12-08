@@ -1,0 +1,145 @@
+import Egison.Core (
+    Pair,
+    PairOf,
+    Verdict,
+    Found,
+    Done,
+    Limit,
+    SearchStrategy,
+    DepthFirst,
+    BreadthFirst
+);
+import Egison.Rules.SexyPrime (
+    StreamCursor,
+    startStream,
+    advanceStream,
+    finishStream,
+    streamReach,
+    streamAllocated
+);
+
+module body Example.EgisonSexyPrimeRunner is
+    function SexyPrefix(strategy: SearchStrategy, rows: Index): Int64 is
+        var cursor: StreamCursor := startStream(3 : Int64, 2 : Int64, strategy);
+        var total: Int64 := 0;
+        var steps: Index := 0;
+        var running: Bool := true;
+        while running and (steps < rows) do
+            let verdict: Verdict := advanceStream(&!cursor);
+            case verdict of
+                when Found(value: Pair) do
+                    case value of
+                        when PairOf(left: Int64, right: Int64) do
+                            let scaled: Int64 := left * 31;
+                            total := total * 131;
+                            total := total - ((total / 1000000007) * 1000000007);
+                            total := total + scaled;
+                            total := total + right;
+                            total := total - ((total / 1000000007) * 1000000007);
+                    end case;
+                when Done do
+                    running := false;
+                when Limit(code: Int64) do
+                    running := false;
+            end case;
+            steps := steps + 1;
+        end while;
+        finishStream(cursor);
+        return total;
+    end;
+
+    function SexyReach(strategy: SearchStrategy, rows: Index): Int64 is
+        var cursor: StreamCursor := startStream(3 : Int64, 2 : Int64, strategy);
+        var steps: Index := 0;
+        while steps < rows do
+            let verdict: Verdict := advanceStream(&!cursor);
+            case verdict of
+                when Found(value: Pair) do
+                    skip;
+                when Done do
+                    skip;
+                when Limit(code: Int64) do
+                    skip;
+            end case;
+            steps := steps + 1;
+        end while;
+        let reach: Int64 := streamReach(&!cursor);
+        finishStream(cursor);
+        return reach;
+    end;
+
+    function SexyAllocated(rows: Index): Int64 is
+        var cursor: StreamCursor := startStream(3 : Int64, 2 : Int64, BreadthFirst());
+        var steps: Index := 0;
+        while steps < rows do
+            let verdict: Verdict := advanceStream(&!cursor);
+            case verdict of
+                when Found(value: Pair) do
+                    skip;
+                when Done do
+                    skip;
+                when Limit(code: Int64) do
+                    skip;
+            end case;
+            steps := steps + 1;
+        end while;
+        let cells: Int64 := streamAllocated(&!cursor);
+        finishStream(cursor);
+        return cells;
+    end;
+
+    --
+    -- The `(p, p + 6)` pair over the same odd series 3, 5, 7, ...: the cells
+    -- three apart are the pair, and both must be prime. PLAN_egison.md's
+    -- `primePairs.hs` row asks for the first 50 and first 128 results, so the
+    -- demand and allocation counts are measured at both sizes.
+    --
+    function sp_prefix(): Int64 is
+        return SexyPrefix(DepthFirst(), 9);
+    end;
+
+    function sp_prefix_bfs(): Int64 is
+        return SexyPrefix(BreadthFirst(), 9);
+    end;
+
+    function sp_scale_50(): Int64 is
+        return SexyPrefix(DepthFirst(), 50);
+    end;
+
+    function sp_scale_128(): Int64 is
+        return SexyPrefix(DepthFirst(), 128);
+    end;
+
+    function sp_demand_50(): Int64 is
+        return SexyReach(BreadthFirst(), 50);
+    end;
+
+    function sp_demand_128(): Int64 is
+        return SexyReach(BreadthFirst(), 128);
+    end;
+
+    function sp_alloc(): Int64 is
+        return SexyAllocated(128);
+    end;
+
+    --
+    -- The value offset is 6 three cells away only on the stride-2 series, so
+    -- a stride-1 series reports `Limit(1)` instead of scanning for a pair it
+    -- could never place.
+    --
+    function sp_stride_limit(): Int64 is
+        var cursor: StreamCursor := startStream(3 : Int64, 1 : Int64, DepthFirst());
+        let verdict: Verdict := advanceStream(&!cursor);
+        var result: Int64 := 0;
+        case verdict of
+            when Found(value: Pair) do
+                result := (-1) : Int64;
+            when Done do
+                result := (-2) : Int64;
+            when Limit(code: Int64) do
+                result := code;
+        end case;
+        finishStream(cursor);
+        return result;
+    end;
+end module body.

@@ -706,6 +706,44 @@ mod tests {
         );
     }
 
+    /// L4 helper reachability: an owner links a helper, so the helper's text is
+    /// as reachable as the owner's. The loader admits every provider through
+    /// the same `verify_cell` scan before `link_cells`, so a clean owner cannot
+    /// smuggle a syscall in by importing it from a helper cell.
+    #[test]
+    fn a_provider_with_a_supervisor_call_is_refused_before_linking() {
+        let owner = cell(&["give"], vec![]);
+        // `svc #0` as the helper's only word — no landing pad, so the
+        // supervisor-call scan is the refusal under test (BTI off).
+        let provider = aarch64_cell("give", 0xD400_0001u32.to_le_bytes().to_vec());
+        let err = load_with_bti(
+            &owner,
+            &[(&provider, 0x2000)],
+            "permit(principal, action, resource);",
+            0x1000,
+            &externs(&[]),
+            false,
+        )
+        .expect_err("a linked helper may not carry a syscall");
+        assert!(
+            matches!(&err, LoadError::Verify(m) if m.contains("svc")),
+            "want LFI-4003 naming `svc`, got: {err}"
+        );
+        // The same owner and provider without the syscall link, so the refusal
+        // above is the helper's text and not the pair.
+        // `mov w0, #7; ret`.
+        let clean = aarch64_cell("give", vec![0xE0, 0x00, 0x80, 0x52, 0xC0, 0x03, 0x5F, 0xD6]);
+        load_with_bti(
+            &owner,
+            &[(&clean, 0x2000)],
+            "permit(principal, action, resource);",
+            0x1000,
+            &externs(&[]),
+            false,
+        )
+        .expect("the same link without the syscall is admitted");
+    }
+
     /// The image reaches the executor through the runner as a descriptor:
     /// `--image /dev/fd/<n>`, no file on disk, cwd in the staging dir,
     /// scrubbed environment, derivation hash supplied.

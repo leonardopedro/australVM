@@ -132,6 +132,29 @@ let test_sandbox_lowering_shapes _ =
     (App ("__sandbox_load", [ Add (p, IntLit 8L) ]))
     (Compiler_cps.slot_load_expr ~sandbox:true p (IntLit 8L))
 
+(* L3: a span index is `s.data + k * sizeof(T)`, not a symbol no backend
+   defines. The data word load is what the sandbox rewrites (`__slot_get` →
+   `__sandbox_load`), so both halves are visible here: the shapes differ
+   exactly the way every other load's do, and the byte stride comes from the
+   element type (8-bit → 2 bytes for index 2, 64-bit → index * 8). *)
+let test_span_index_lowering_shapes _ =
+  let s = Var "s" in
+  let i64_elem = MonoType.MonoInteger (Type.Signed, Type.Width64) in
+  let i8_elem = MonoType.MonoInteger (Type.Signed, Type.Width8) in
+  assert_equal
+    (Add (App ("__slot_get", [ s; IntLit 0L ]), IntLit 2L))
+    (Compiler_cps.span_element_addr ~sandbox:false s (IntLit 2L) i8_elem);
+  assert_equal
+    (Add (App ("__sandbox_load", [ Add (s, IntLit 0L) ]), IntLit 2L))
+    (Compiler_cps.span_element_addr ~sandbox:true s (IntLit 2L) i8_elem);
+  (* A non-literal index keeps the multiply, so the stride is measured rather
+     than folded. *)
+  assert_equal
+    (Add
+       (App ("__slot_get", [ s; IntLit 0L ]),
+        Mul (Var "k", IntLit 8L)))
+    (Compiler_cps.span_element_addr ~sandbox:false s (Var "k") i64_elem)
+
 let suite =
   "cps_audit"
   >::: [
@@ -150,6 +173,7 @@ let suite =
          >:: test_builtins_are_admitted_in_allowlist_mode;
          "address-of is reported" >:: test_address_of_a_module_function_is_reported;
          "sandbox lowering shapes" >:: test_sandbox_lowering_shapes;
+         "span index lowering shapes" >:: test_span_index_lowering_shapes;
        ]
 
 let () = run_test_tt_main suite

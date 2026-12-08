@@ -1,0 +1,14 @@
+import Egison.Core (Target, Pair, Verdict, allocate, put);
+import Egison.Rules.AdjacentPair (Cursor, start, advance, finish);
+
+module body Test is
+    function main(): ExitCode is
+        var target: Target := allocate(2);
+        put(target, 0, 1 : Int64);
+        put(target, 1, 3 : Int64);
+        var cursor: Cursor := start(target, 2);
+        finish(cursor);
+        let verdict: Verdict := advance(&!cursor);
+        return ExitSuccess();
+    end;
+end module body.

@@ -4256,7 +4256,17 @@ check "LFI: the loader admits a .avm cell through lfi-verify before relocating i
         && grep -q 'Verify(String),' '$repo_root/safestos/pkg/avm-exec/src/loader.rs' \
         && grep -q 'fn a_supervisor_call_in_the_text_is_refused' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
         && grep -q 'fn a_relocation_outside_every_body_or_naming_an_unknown_symbol_is_refused' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
-        && test -x '$repo_root/scripts/lfi-object-check'"
+        && grep -q 'fn a_direct_branch_that_leaves_the_text_is_refused' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'outside this cell' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'fn emit_fixtures_to' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q 'fn dump_text_to' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && test -x '$repo_root/scripts/lfi-object-check' \
+        && test -x '$repo_root/scripts/lfi-aarch64-crosscheck' \
+        && test -x '$repo_root/scripts/lfi-acceptance' \
+        && test -f '$repo_root/examples/lfi-acceptance/Workload.aum' \
+        && test -f '$repo_root/examples/lfi-acceptance/Denied.aum' \
+        && test -f '$repo_root/examples/lfi-acceptance/Fuel.aum' \
+        && test -f '$repo_root/examples/lfi-acceptance/Oob.aum'"
 
 if _lfi_object_report=$(bash "$repo_root/scripts/lfi-object-check" 2>&1); then
     check "LFI: lfi-object-check admits its cells and refuses its controls (L4)" true
@@ -4267,6 +4277,47 @@ else
     else
         echo "$_lfi_object_report" | sed 's/^/    /'
         check "LFI: lfi-object-check admits its cells and refuses its controls (L4)" false
+    fi
+fi
+
+# L4: the scan's word mask and branch decode get a second opinion from an
+# independent decoder. `lfi-verify --emit-fixtures` writes the selftest's cells
+# and their text sections; `scripts/lfi-aarch64-crosscheck` disassembles those
+# with GNU objdump and requires its own forbidden/clean/leaves verdict to equal
+# the scan's on every fixture that reaches property 4 or 5, then blinds itself
+# and requires the comparison to catch it. It then reads **real** cells — the
+# tree's `*.avm`, or one built from `examples/lfi-ring` through the tree's own
+# austral + `cps2cell` + `avm-pkg` — through `lfi-verify --dump-text`, so the
+# agreement is measured on emitted text and not only on synthesized words; a
+# host without that toolchain says so and stays fixture-only. Missing objdump or
+# a missing verifier is a `[gap]`.
+if _lfi_cross_report=$(bash "$repo_root/scripts/lfi-aarch64-crosscheck" 2>&1); then
+    check "LFI: an independent AArch64 disassembly agrees with the scan (L4)" true
+else
+    _lfi_cross_rc=$?
+    if [ "$_lfi_cross_rc" -eq 2 ]; then
+        gap "LFI: lfi-aarch64-crosscheck needs a built lfi-verify and an AArch64 objdump (${_lfi_cross_report##*$'\n'})"
+    else
+        echo "$_lfi_cross_report" | sed 's/^/    /'
+        check "LFI: an independent AArch64 disassembly agrees with the scan (L4)" false
+    fi
+fi
+
+# L8: the acceptance transcripts. One script runs a workload, a forbidden
+# symbol (L1, `LFI-2001`), a fuel overrun (SIGABRT), a clamped out-of-arena read
+# (L3, `__sandbox_load`) and the same entry under `isolate = "process"` (L7,
+# `LFI-7003` with the host alive), each from `examples/lfi-acceptance/`. It needs
+# the built compiler, `modhost`, the bridge `.so` and `cps_worker`, so a host
+# without them is an explained `[gap]`, never a pass.
+if _lfi_accept_report=$(bash "$repo_root/scripts/lfi-acceptance" 2>&1); then
+    check "LFI: L8's acceptance transcripts (a)–(e) hold (L8)" true
+else
+    _lfi_accept_rc=$?
+    if [ "$_lfi_accept_rc" -eq 2 ]; then
+        gap "LFI: lfi-acceptance needs a built austral, modhost, bridge .so and cps_worker (${_lfi_accept_report##*$'\n'})"
+    else
+        echo "$_lfi_accept_report" | sed 's/^/    /'
+        check "LFI: L8's acceptance transcripts (a)–(e) hold (L8)" false
     fi
 fi
 
@@ -5050,6 +5101,82 @@ fi
 # built from the pinned measurement, and the mutations are what is under test.
 check_py "pkg: the two-root job's work-root assertions refuse every drift" \
     python3 "$repo_root/scripts/pkg-chain-report-check" --selftest
+
+# --- Egison: the generated rules and the conformance oracle ------------------
+# PLAN_egison.md ships its rule modules as generator output, not hand-written
+# Austral: `scripts/egison-gen` reads `rules.egison` and emits one module per
+# rule. `--check` re-emits the whole set into a scratch directory and compares
+# the bytes, so a hand edit or a stale regeneration is a red gate rather than
+# drift nobody re-derives. It needs only python3, and it is silent on success.
+#
+# The conformance suite is E2's exit test: each rule is compiled through the
+# CPS/JIT path and its folded result sequence compared with an independent
+# Python enumeration. A single rule module is linked per process (the JIT's
+# symbol table is process-global), so the suite is eight compilations and takes
+# about a minute. It needs the built `austral` and the bridge the compiler
+# loads; a tree without them reports a gap, never a pass.
+#
+# `AUSTRALVM_EGISON_GEN` points the generator check at a copy of the script.
+# The generator resolves its rule tree from its own location, so the copy checks
+# that copy's modules: `scripts/egison-gen-drift-control` runs the gate against
+# a drifted `rules.egison` this way, and requires the line below to turn red.
+# `AUSTRALVM_EGISON_CONFORMANCE` does the same for the oracle, which resolves
+# its tree the same way (a scratch copy symlinks the modules, so only the
+# enumeration under test is copied): `scripts/egison-conformance-drift-control`
+# perturbs one expected checksum and requires the conformance line to turn red.
+if ! command -v python3 >/dev/null 2>&1; then
+    gap "Egison: rule modules not checked (tooling absent: python3 not on PATH)"
+else
+    _egison_gen="${AUSTRALVM_EGISON_GEN:-$repo_root/scripts/egison-gen}"
+    check "Egison: the committed rule modules match scripts/egison-gen" \
+        python3 "$_egison_gen" --check
+fi
+
+if [ ! -x "$repo_root/austral" ] || [ ! -f "$_bridge_so" ]; then
+    gap "Egison: conformance not run (need ./austral and the bridge)"
+elif ! command -v python3 >/dev/null 2>&1; then
+    gap "Egison: conformance not run (tooling absent: python3 not on PATH)"
+else
+    _eg_log="$(mktemp)"
+    _egison_conf="${AUSTRALVM_EGISON_CONFORMANCE:-$repo_root/scripts/egison-conformance}"
+    if LD_LIBRARY_PATH="$_bridge_dir:$repo_root" \
+            python3 "$_egison_conf" \
+            >"$_eg_log" 2>&1; then
+        grep -c '^ok ' "$_eg_log" | sed 's/^/  /' >&2
+        tail -1 "$_eg_log" | sed 's/^/  /' >&2
+        check "Egison: the conformance oracle agrees with the JIT" true
+    else
+        grep -E '^(FAIL|all Egison|[0-9]+ conformance)' "$_eg_log" | sed 's/^/    /' >&2
+        check "Egison: the conformance oracle agrees with the JIT" false
+    fi
+    rm -f "$_eg_log"
+fi
+
+# The gate cannot run `scripts/egison-gen-drift-control` — it runs the gate
+# again — so what is pinned is the wiring that makes the control evidence
+# rather than decoration, the same shape as the L11a/L11b pins above: the
+# script exists and is executable, it moves its copy through the hook the gate
+# really reads, and the anchor it drifts is one the rule tree really declares.
+# The last one is what a passing control cannot notice by itself: rename the
+# offset in `rules.egison` and the control exits early on its own "expected
+# exactly one" check, which nothing on the default path would run.
+check "Egison: the generator pin has a negative control" \
+    test -x "$repo_root/scripts/egison-gen-drift-control"
+
+check "Egison: the generator control moves the copy through the gate's own hook" \
+    bash -c "grep -q 'AUSTRALVM_EGISON_GEN=' '$repo_root/scripts/egison-gen-drift-control' && grep -q '_egison_gen=' '$repo_root/scripts/verify-invariants'"
+
+check "Egison: the generator control drifts the offset rules.egison declares" \
+    bash -c "grep -qF '#(p + 6)' '$repo_root/stdlib/egison/rules/rules.egison' && grep -qF '#(p + 6)' '$repo_root/scripts/egison-gen-drift-control'"
+
+check "Egison: the conformance pin has a negative control" \
+    test -x "$repo_root/scripts/egison-conformance-drift-control"
+
+check "Egison: the conformance control moves the copy through the gate's own hook" \
+    bash -c "grep -q 'AUSTRALVM_EGISON_CONFORMANCE=' '$repo_root/scripts/egison-conformance-drift-control' && grep -q '_egison_conf=' '$repo_root/scripts/verify-invariants'"
+
+check "Egison: the conformance control drifts an expectation the oracle declares" \
+    bash -c "grep -qF '(\"adj_first\", 1 * 31 + 3)' '$repo_root/scripts/egison-conformance' && grep -qF '(\"adj_first\", 1 * 31 + 3)' '$repo_root/scripts/egison-conformance-drift-control'"
 
 echo
 echo "verify-invariants: $PASSED passed, $GAPS explained gap(s), $FAILED failed"

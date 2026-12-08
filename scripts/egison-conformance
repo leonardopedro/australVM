@@ -1,0 +1,534 @@
+#!/usr/bin/env python3
+# Part of the Austral project, under the Apache License v2.0 with LLVM Exceptions.
+# See LICENSE file for details.
+#
+# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+"""Differential conformance for `stdlib/egison`.
+
+PLAN_egison.md's E2 exit test: compare the ordered result sequences for every
+target of length 0-5 over a three-value alphabet on a fixed corpus of
+patterns. A JIT entry can only return one `Int64`, so the caller modules in
+`examples/egison/` fold each complete ordered sequence into an order-sensitive
+checksum (`h*131 + left*31 + right`, mod 1e9+7) and this script computes the
+same checksum from an independent Python enumeration. A mismatch is a
+conformance failure that names the rule and both values; agreement is strong
+evidence but, being a fold, not literal list equality.
+
+Execution is through the compiler's CPS/JIT server (`call <name>`), which is
+the path PLAN_egison.md's E1 names. The C backend miscompiles `Address`
+indexing (it emits `au_array_index`, which expects a span), and
+`Standard.Buffer` is not usable on the JIT path (`Austral.Memory`'s
+`arraySizeInBytes` is not a resolvable JIT symbol), so neither backend alone
+covers the whole library; see `stdlib/egison/README.md`.
+
+A single rule module is linked per process: generated rules export the same
+names (`start`/`advance`/`finish`/`foldRows`), and the JIT's symbol table is
+process-global, so a consumer imports one rule at a time.
+
+PLAN_egison.md's E3 also asks for demanded input and allocation on the
+twin-prime rule, and its `primePairs.hs` row asks for the same on the
+`(p, p+6)` rule at 50 and 128 results. `tp_scale_*` and `sp_*` measure them,
+and this script compares each demand with the count the plan states, so the
+plan's figures are pins rather than prose.
+"""
+
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+PLAN = os.path.join(ROOT, "PLAN_egison.md")
+MODULUS = 1000000007
+
+
+def fold_checksum(rows):
+    total = 0
+    for left, right in rows:
+        total = (total * 131 + (left * 31 + right)) % MODULUS
+    return total
+
+
+def aggregate(values):
+    total = 0
+    for value in values:
+        total = (total * 131 + value) % MODULUS
+    return total
+
+
+def sequences(max_length=5):
+    """Every length 0..max_length sequence over {0,1,2}, least-significant cell first."""
+    for length in range(max_length + 1):
+        for code in range(3 ** length):
+            digits = []
+            rest = code
+            for _ in range(length):
+                digits.append(rest % 3)
+                rest //= 3
+            yield digits
+
+
+def expected_adjacent():
+    rows = []
+    for seq in sequences():
+        pairs = [
+            (seq[i], seq[i + 1])
+            for i in range(len(seq) - 1)
+            if seq[i + 1] == seq[i] + 2
+        ]
+        rows.append(fold_checksum(pairs))
+    return aggregate(rows)
+
+
+def expected_producer_resume():
+    """First value + ten times the second + 200 when two cells remain."""
+    seq = [1, 3, 4, 6]
+    remaining = len(seq) - 2
+    return seq[0] + 10 * seq[1] + (200 if remaining == 2 else 3000)
+
+
+def expected_list_pairs():
+    rows = []
+    for seq in sequences():
+        pairs = [
+            (seq[i], seq[j])
+            for i in range(len(seq))
+            for j in range(i + 1, len(seq))
+        ]
+        rows.append(fold_checksum(pairs))
+    return aggregate(rows)
+
+
+def expected_list_pairs_bfs():
+    """One second-choice per starting point per round (span-major)."""
+    rows = []
+    for seq in sequences():
+        pairs = [
+            (seq[i], seq[i + span])
+            for span in range(1, len(seq))
+            for i in range(len(seq) - span)
+        ]
+        rows.append(fold_checksum(pairs))
+    return aggregate(rows)
+
+
+def expected_list_pairs_small_bfs():
+    seq = [0, 1, 2]
+    return fold_checksum(
+        [
+            (seq[i], seq[i + span])
+            for span in range(1, len(seq))
+            for i in range(len(seq) - span)
+        ]
+    )
+
+
+def expected_list_pairs_bfs_prefix():
+    """The first nine rows of the span-major order on 0..7, then early close."""
+    seq = list(range(8))
+    pairs = [
+        (seq[i], seq[i + span])
+        for span in range(1, len(seq))
+        for i in range(len(seq) - span)
+    ][:9]
+    return fold_checksum(pairs)
+
+
+def stream_pairs_bfs(rows):
+    """Fair diagonal order over an unbounded series: by `i + j`, then `i`."""
+    pairs = []
+    total = 0
+    while len(pairs) < rows:
+        total += 1
+        for i in range((total + 1) // 2):
+            pairs.append((i, total - i))
+    return pairs[:rows]
+
+
+def stream_pairs_dfs(rows):
+    """Lexicographic order over an unbounded series never leaves the first head."""
+    return [(0, j) for j in range(1, rows + 1)]
+
+
+def expected_stream_bfs_prefix():
+    return fold_checksum(stream_pairs_bfs(9))
+
+
+def expected_stream_dfs_prefix():
+    return fold_checksum(stream_pairs_dfs(9))
+
+
+def expected_stream_reach():
+    """The highest series index the nine fair rows read."""
+    return max(j for _, j in stream_pairs_bfs(9))
+
+
+def dedup(seq):
+    """The set of values, in first-occurrence order."""
+    values = []
+    for value in seq:
+        if value not in values:
+            values.append(value)
+    return values
+
+
+def expected_set_pairs():
+    """A set ignores multiplicity and a selection keeps the original set."""
+    rows = []
+    for seq in sequences():
+        values = dedup(seq)
+        rows.append(fold_checksum([(a, b) for a in values for b in values]))
+    return aggregate(rows)
+
+
+def expected_set_even_pairs():
+    """The same set enumeration, with `(? even)` on both binders."""
+    rows = []
+    for seq in sequences():
+        values = [value for value in dedup(seq) if value % 2 == 0]
+        rows.append(fold_checksum([(a, b) for a in values for b in values]))
+    return aggregate(rows)
+
+
+def expected_set_duplicate():
+    """`[1, 1, 2]` is the set `{1, 2}`: all four ordered pairs, `(1, 1)` included."""
+    values = dedup([1, 1, 2])
+    return fold_checksum([(a, b) for a in values for b in values])
+
+
+def is_prime(value):
+    if value < 2:
+        return False
+    divisor = 2
+    while divisor * divisor <= value:
+        if value % divisor == 0:
+            return False
+        divisor += 1
+    return True
+
+
+def twin_prefix(rows):
+    """The first `rows` twin primes over the odd series 3, 5, 7, ... and the reach.
+
+    Cells `k` and `k + 1` are `(p, p + 2)`, so the matched cell index plus one
+    is the highest index read, which is what `streamReach` reports.
+    """
+    pairs = []
+    index = 0
+    while len(pairs) < rows:
+        left = 3 + 2 * index
+        if is_prime(left) and is_prime(left + 2):
+            pairs.append((left, left + 2))
+        index += 1
+    return pairs, index
+
+
+def sexy_prefix(rows):
+    """The first `rows` `(p, p+6)` pairs over the odd series, and the reach.
+
+    Cells `k` and `k + 3` are the pair on a stride-2 series, so the highest
+    cell read is the matched cell index plus three, which is what
+    `streamReach` reports.
+    """
+    pairs = []
+    index = 0
+    while len(pairs) < rows:
+        left = 3 + 2 * index
+        if is_prime(left) and is_prime(left + 6):
+            pairs.append((left, left + 6))
+        index += 1
+    return pairs, index - 1 + 3
+
+
+def expected_multiset_pairs_bfs():
+    """One second-choice per starting point per round (offset-major)."""
+    rows = []
+    for seq in sequences():
+        pairs = [
+            (seq[i], seq[(i + offset) % len(seq)])
+            for offset in range(1, len(seq))
+            for i in range(len(seq))
+        ]
+        rows.append(fold_checksum(pairs))
+    return aggregate(rows)
+
+
+def expected_duplicate_bfs():
+    seq = [1, 1, 2]
+    return fold_checksum(
+        [
+            (seq[i], seq[(i + offset) % len(seq)])
+            for offset in range(1, len(seq))
+            for i in range(len(seq))
+        ]
+    )
+
+
+def expected_multiset_pairs():
+    rows = []
+    for seq in sequences():
+        pairs = [
+            (seq[i], seq[j])
+            for i in range(len(seq))
+            for j in range(len(seq))
+            if i != j
+        ]
+        rows.append(fold_checksum(pairs))
+    return aggregate(rows)
+
+
+def expected_unordered():
+    values = []
+    for first in range(3):
+        for second in range(3):
+            for mode in range(3):
+                pairs = []
+                for left, right in ((first, second), (second, first)):
+                    if mode == 0 or left == mode - 1:
+                        pairs.append((left, right))
+                values.append(fold_checksum(pairs))
+    return aggregate(values)
+
+
+def expected_duplicate():
+    seq = [1, 1, 2]
+    pairs = [
+        (seq[i], seq[j])
+        for i in range(len(seq))
+        for j in range(len(seq))
+        if i != j
+    ]
+    return fold_checksum(pairs)
+
+
+CASES = [
+    # rule module, runner module, [(JIT function, expected value)]
+    (
+        "AdjacentPair",
+        "AdjacentRunner",
+        [
+            ("adj_exhaustive", expected_adjacent()),
+            ("adj_bfs", expected_adjacent()),
+            ("adj_resume", fold_checksum([(1, 3), (3, 5)])),
+            ("adj_first", 1 * 31 + 3),
+            ("adj_nomatch", -1),
+            ("adj_producer", fold_checksum([(1, 3), (4, 6)])),
+            ("adj_producer_resume", expected_producer_resume()),
+        ],
+    ),
+    (
+        "ListPairs",
+        "ListPairsRunner",
+        [
+            ("lp_exhaustive", expected_list_pairs()),
+            ("lp_bfs_exhaustive", expected_list_pairs_bfs()),
+            ("lp_bfs_prefix", expected_list_pairs_bfs_prefix()),
+            ("lp_stream_bfs_prefix", expected_stream_bfs_prefix()),
+            ("lp_stream_dfs_prefix", expected_stream_dfs_prefix()),
+            ("lp_stream_reach", expected_stream_reach()),
+            ("lp_producer", expected_list_pairs_small_bfs()),
+        ],
+    ),
+    (
+        "MultisetPairs",
+        "MultisetRunner",
+        [
+            ("mp_exhaustive", expected_multiset_pairs()),
+            ("mp_bfs_exhaustive", expected_multiset_pairs_bfs()),
+            ("mp_duplicate", expected_duplicate()),
+            ("mp_producer", expected_duplicate_bfs()),
+        ],
+    ),
+    (
+        "UnorderedPair",
+        "UnorderedRunner",
+        [("up_exhaustive", expected_unordered()), ("up_bfs_exhaustive", expected_unordered())],
+    ),
+    (
+        "SetPairs",
+        "SetRunner",
+        [
+            ("set_exhaustive", expected_set_pairs()),
+            ("set_bfs_exhaustive", expected_set_pairs()),
+            ("set_duplicate", expected_set_duplicate()),
+            (
+                "set_producer",
+                fold_checksum([(a, b) for a in (0, 1, 2) for b in (0, 1, 2)]),
+            ),
+        ],
+    ),
+    (
+        "SetEvenPairs",
+        "SetEvenRunner",
+        [
+            ("se_exhaustive", expected_set_even_pairs()),
+            ("se_bfs_exhaustive", expected_set_even_pairs()),
+        ],
+    ),
+    (
+        "TwinPrime",
+        "TwinPrimeRunner",
+        [
+            ("tp_prefix", fold_checksum(twin_prefix(9)[0])),
+            ("tp_prefix_bfs", fold_checksum(twin_prefix(9)[0])),
+            ("tp_reach", twin_prefix(9)[1]),
+            ("tp_stride_limit", 1),
+            # PLAN_egison.md's fair-search workload is the first 50 adjacent
+            # (p, p+2) results. `tp_scale_demand` is E3's demanded-input count
+            # for that prefix; `tp_scale_alloc` is the target cells the search
+            # materialises, which the formula series makes 0.
+            ("tp_scale", fold_checksum(twin_prefix(50)[0])),
+            ("tp_scale_demand", twin_prefix(50)[1]),
+            ("tp_scale_alloc", 0),
+        ],
+    ),
+    (
+        "SexyPrime",
+        "SexyPrimeRunner",
+        [
+            ("sp_prefix", fold_checksum(sexy_prefix(9)[0])),
+            ("sp_prefix_bfs", fold_checksum(sexy_prefix(9)[0])),
+            ("sp_stride_limit", 1),
+            # PLAN_egison.md's `primePairs.hs` row: the first 50 and first 128
+            # `(p, p+6)` results, with the demand each prefix reads and the
+            # 0 target cells the formula series materialises.
+            ("sp_scale_50", fold_checksum(sexy_prefix(50)[0])),
+            ("sp_scale_128", fold_checksum(sexy_prefix(128)[0])),
+            ("sp_demand_50", sexy_prefix(50)[1]),
+            ("sp_demand_128", sexy_prefix(128)[1]),
+            ("sp_alloc", 0),
+        ],
+    ),
+]
+
+
+def compile_and_call(rule, runner, functions):
+    sources = [
+        "stdlib/egison/Core.aui,stdlib/egison/Core.aum",
+        "stdlib/egison/Producer.aui,stdlib/egison/Producer.aum",
+        "stdlib/egison/rules/%s.aui,stdlib/egison/rules/%s.aum" % (rule, rule),
+        "examples/egison/%s.aui,examples/egison/%s.aum" % (runner, runner),
+    ]
+    cmd = ["./austral", "compile"] + sources + [
+        "--target-type=tc",
+        "--jit-server",
+        "--allow-all",
+    ]
+    script = "".join("call %s\n" % name for name, _ in functions) + "exit\n"
+    cert_dir = tempfile.mkdtemp(prefix="egison-hw-")
+    env = dict(os.environ)
+    env["AUSTRAL_HW_CERT_DIR"] = cert_dir
+    env["LD_LIBRARY_PATH"] = os.pathsep.join(
+        [ROOT, os.path.join(ROOT, "safestos", "cranelift", "target", "release")]
+        + ([env["LD_LIBRARY_PATH"]] if env.get("LD_LIBRARY_PATH") else [])
+    )
+    try:
+        result = subprocess.run(
+            cmd,
+            input=script.encode(),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            cwd=ROOT,
+            env=env,
+            timeout=300,
+        )
+    finally:
+        shutil.rmtree(cert_dir, ignore_errors=True)
+    if result.returncode != 0:
+        return None, result.stderr.decode("utf-8", "replace")
+    values = {}
+    for line in result.stdout.decode("utf-8", "replace").splitlines():
+        parts = line.split(" ", 1)
+        if len(parts) != 2:
+            continue
+        if parts[0] == "RESULT":
+            values.setdefault("__order__", []).append(int(parts[1]))
+        elif parts[0] == "ERROR":
+            return None, line
+    ordered = values.get("__order__", [])
+    if len(ordered) != len(functions):
+        return None, "expected %d results, got %d: %r" % (
+            len(functions),
+            len(ordered),
+            result.stdout.decode("utf-8", "replace"),
+        )
+    return ordered, ""
+
+
+# The demand counts PLAN_egison.md states, as (name, pattern, measurement).
+# Each pattern must match exactly one number: E3 asks for the twin-prime
+# first-50 demand, and the `primePairs.hs` row for `(p, p+6)` at 50 and 128
+# results. The numbers live in the plan and are measured here, so a plan that
+# states a stale count fails instead of standing as prose nobody re-derives.
+PLAN_PINS = [
+    ("twin_prime/50", r"demands (\d+) odd-series cells", lambda: twin_prefix(50)[1]),
+    (
+        "sexy_prime/50",
+        r"`\(p, p\+6\)` rule's first 50 rows demand (\d+) odd-series cells",
+        lambda: sexy_prefix(50)[1],
+    ),
+    (
+        "sexy_prime/128",
+        r"its first 128 rows demand (\d+) odd-series cells",
+        lambda: sexy_prefix(128)[1],
+    ),
+]
+
+
+def plan_pin(pattern):
+    """The single number `pattern` quotes in PLAN_egison.md, or None / -1."""
+    with open(PLAN, encoding="utf-8") as handle:
+        text = handle.read()
+    found = re.findall(pattern, text)
+    if not found:
+        return None
+    if len(set(found)) != 1:
+        return -1
+    return int(found[0])
+
+
+def main():
+    failures = 0
+    for rule, runner, functions in CASES:
+        actual, error = compile_and_call(rule, runner, functions)
+        if actual is None:
+            print("FAIL %s: %s" % (runner, error.strip()))
+            failures += 1
+            continue
+        for (name, expected), got in zip(functions, actual):
+            if got != expected:
+                print(
+                    "FAIL %s.%s: expected %d, got %d"
+                    % (runner, name, expected, got)
+                )
+                failures += 1
+            else:
+                print("ok   %s.%s = %d" % (runner, name, got))
+    for name, pattern, measure in PLAN_PINS:
+        demand = measure()
+        pinned = plan_pin(pattern)
+        if pinned is None:
+            print("FAIL plan: PLAN_egison.md does not pin %s's demand count" % name)
+            failures += 1
+        elif pinned == -1:
+            print("FAIL plan: PLAN_egison.md states more than one demand count for %s" % name)
+            failures += 1
+        elif pinned != demand:
+            print(
+                "FAIL plan: PLAN_egison.md says %s demands %d odd-series cells, "
+                "measured %d" % (name, pinned, demand)
+            )
+            failures += 1
+        else:
+            print("ok   plan.demand[%s] = %d (pinned in PLAN_egison.md)" % (name, pinned))
+    if failures:
+        print("\n%d conformance failure(s)" % failures)
+        return 1
+    print("\nall Egison conformance cases agree with the Python oracle")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

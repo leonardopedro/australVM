@@ -1,0 +1,20 @@
+-- L8 (c)/(e): a module whose entry never returns. The manifest's
+-- `[limits] fuel` is the only bound; hosted directly the host aborts, and under
+-- `isolate = "process"` the worker dies while the host survives.
+module body Fuel is
+    function spin(): Int32 is
+        var i: Int32 := 0;
+        while true do
+            i := i + 1;
+        end while;
+        return i;
+    end;
+
+    function main(): ExitCode is
+        let i: Int32 := spin();
+        if i = 7 then
+            return ExitSuccess();
+        end if;
+        return ExitFailure();
+    end;
+end module body.

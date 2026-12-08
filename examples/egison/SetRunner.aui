@@ -1,0 +1,3 @@
+module Example.EgisonSetRunner is
+    function set_exhaustive(): Int64;
+end module.

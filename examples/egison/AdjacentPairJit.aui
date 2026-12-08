@@ -1,0 +1,3 @@
+module Example.EgisonAdjacentPairJit is
+    function checksum(): Int64;
+end module.

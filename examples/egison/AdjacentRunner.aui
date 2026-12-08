@@ -1,0 +1,6 @@
+module Example.EgisonAdjacentRunner is
+    function adj_exhaustive(): Int64;
+    function adj_resume(): Int64;
+    function adj_first(): Int64;
+    function adj_nomatch(): Int64;
+end module.

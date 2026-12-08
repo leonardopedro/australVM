@@ -1,0 +1,143 @@
+import Egison.Core (
+    Pair,
+    PairOf,
+    Verdict,
+    Found,
+    Done,
+    Limit,
+    SearchStrategy,
+    DepthFirst,
+    BreadthFirst
+);
+import Egison.Rules.TwinPrime (
+    StreamCursor,
+    startStream,
+    advanceStream,
+    finishStream,
+    streamReach,
+    streamAllocated
+);
+
+module body Example.EgisonTwinPrimeRunner is
+    function TwinPrefix(strategy: SearchStrategy, rows: Index): Int64 is
+        var cursor: StreamCursor := startStream(3 : Int64, 2 : Int64, strategy);
+        var total: Int64 := 0;
+        var steps: Index := 0;
+        var running: Bool := true;
+        while running and (steps < rows) do
+            let verdict: Verdict := advanceStream(&!cursor);
+            case verdict of
+                when Found(value: Pair) do
+                    case value of
+                        when PairOf(left: Int64, right: Int64) do
+                            let scaled: Int64 := left * 31;
+                            total := total * 131;
+                            total := total - ((total / 1000000007) * 1000000007);
+                            total := total + scaled;
+                            total := total + right;
+                            total := total - ((total / 1000000007) * 1000000007);
+                    end case;
+                when Done do
+                    running := false;
+                when Limit(code: Int64) do
+                    running := false;
+            end case;
+            steps := steps + 1;
+        end while;
+        finishStream(cursor);
+        return total;
+    end;
+
+    --
+    -- The twin primes over the odd series 3, 5, 7, ...: cells `k` and `k+1`
+    -- are `(p, p+2)`, and both must be prime. The series is never
+    -- materialised and `p` is not bounded; the caller bounds demand by the
+    -- row count, and the search reports the highest cell index it read.
+    --
+    function tp_prefix(): Int64 is
+        return TwinPrefix(DepthFirst(), 9);
+    end;
+
+    function tp_prefix_bfs(): Int64 is
+        return TwinPrefix(BreadthFirst(), 9);
+    end;
+
+    function TwinReach(strategy: SearchStrategy, rows: Index): Int64 is
+        var cursor: StreamCursor := startStream(3 : Int64, 2 : Int64, strategy);
+        var steps: Index := 0;
+        while steps < rows do
+            let verdict: Verdict := advanceStream(&!cursor);
+            case verdict of
+                when Found(value: Pair) do
+                    skip;
+                when Done do
+                    skip;
+                when Limit(code: Int64) do
+                    skip;
+            end case;
+            steps := steps + 1;
+        end while;
+        let reach: Int64 := streamReach(&!cursor);
+        finishStream(cursor);
+        return reach;
+    end;
+
+    function tp_reach(): Int64 is
+        return TwinReach(BreadthFirst(), 9);
+    end;
+
+    --
+    -- The plan's fair-search workload: the first 50 adjacent `(p, p+2)`
+    -- results (`PLAN_egison.md`, `primePairs.hs`). The demand count is the
+    -- highest odd-series cell the prefix read; the allocation count is the
+    -- target cells the search materialised, which is 0 because cell `k` is
+    -- computed from `k` rather than stored.
+    --
+    function tp_scale(): Int64 is
+        return TwinPrefix(DepthFirst(), 50);
+    end;
+
+    function tp_scale_demand(): Int64 is
+        return TwinReach(BreadthFirst(), 50);
+    end;
+
+    function tp_scale_alloc(): Int64 is
+        var cursor: StreamCursor := startStream(3 : Int64, 2 : Int64, BreadthFirst());
+        var steps: Index := 0;
+        while steps < 50 do
+            let verdict: Verdict := advanceStream(&!cursor);
+            case verdict of
+                when Found(value: Pair) do
+                    skip;
+                when Done do
+                    skip;
+                when Limit(code: Int64) do
+                    skip;
+            end case;
+            steps := steps + 1;
+        end while;
+        let cells: Int64 := streamAllocated(&!cursor);
+        finishStream(cursor);
+        return cells;
+    end;
+
+    --
+    -- The pattern's value offset is 2, so a series with another stride cannot
+    -- satisfy it: the cursor reports `Limit(1)` instead of scanning forever.
+    --
+    function tp_stride_limit(): Int64 is
+        var cursor: StreamCursor := startStream(3 : Int64, 1 : Int64, DepthFirst());
+        let verdict: Verdict := advanceStream(&!cursor);
+        var result: Int64 := 0;
+        case verdict of
+            when Found(value: Pair) do
+                result := (-1) : Int64;
+            when Done do
+                result := (-2) : Int64;
+            when Limit(code: Int64) do
+                result := code;
+        end case;
+        finishStream(cursor);
+        return result;
+    end;
+end module body.

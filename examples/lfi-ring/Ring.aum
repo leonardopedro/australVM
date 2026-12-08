@@ -1,7 +1,12 @@
 pragma Unsafe_Module;
 
 import Austral.Memory (
-    Address
+    Address,
+    Pointer,
+    load,
+    nullCheck,
+    positiveOffset,
+    store
 );
 
 module body Ring is
@@ -59,5 +64,293 @@ module body Ring is
         -- generation lets the host tell a fresh handoff from a stale one.
         let { base: Address[Nat8], slots: Int64, slotBytes: Int64, generation: Int64 } := ring;
         return generation;
+    end;
+
+    ---
+    --- L10 stage B: the module's half of the UI frame
+    ---
+    -- The control page is one page (`ipc::RING_CONTROL_BYTES`) followed by
+    -- fixed-size slots, and each slot opens with a 4-byte little-endian length.
+    -- These are the host's layout constants, restated here only to compute an
+    -- offset; the host re-checks them against the layout it installed.
+    constant control_bytes: Int64 := 4096;
+    constant slot_header_bytes: Int64 := 4;
+    constant byte_base: Int64 := 256;
+    constant byte_base_64: Nat64 := @embed(Nat64, "((uint64_t)256)");
+    constant describe_fixed: Int64 := 100;
+    constant patch_fixed: Int64 := 67;
+
+    -- The `ipc::Wire` tags and the L10 field tags (`ui.rs`).
+    constant wire_int: Int64 := 1;
+    constant wire_text: Int64 := 3;
+    constant wire_node: Int64 := 4;
+    constant tag_describe: Int64 := 29953;  -- 0x7501
+    constant tag_patch: Int64 := 29954;     -- 0x7502
+
+    function putNat8(page: Pointer[Nat8], at: Int64, value: Nat8): Int64 is
+        let off: Index := @embed(Index, "(size_t)($1)", at);
+        store(positiveOffset(page, off), value);
+        return at + 1;
+    end;
+
+    function putU8(page: Pointer[Nat8], at: Int64, value: Int64): Int64 is
+        return putNat8(page, at, @embed(Nat8, "(uint8_t)($1)", value));
+    end;
+
+    function putU16(page: Pointer[Nat8], at: Int64, value: Int64): Int64 is
+        let first: Int64 := putU8(page, at, rem(value, byte_base));
+        return putU8(page, first, value / 256);
+    end;
+
+    function putU32(page: Pointer[Nat8], at: Int64, value: Int64): Int64 is
+        var cursor: Int64 := at;
+        var rest: Int64 := value;
+        for i from 0 to 3 do
+            cursor := putU8(page, cursor, rem(rest, byte_base));
+            rest := rest / byte_base;
+        end for;
+        return cursor;
+    end;
+
+    -- The wire's integers are 8 bytes little-endian; `Nat64` is how a negative
+    -- `Int64` is turned into its two's-complement bytes without a shift.
+    function putI64(page: Pointer[Nat8], at: Int64, value: Int64): Int64 is
+        var cursor: Int64 := at;
+        var rest: Nat64 := @embed(Nat64, "(uint64_t)($1)", value);
+        for i from 0 to 7 do
+            let byte: Nat64 := rem(rest, byte_base_64);
+            cursor := putU8(page, cursor, @embed(Int64, "(int64_t)($1)", byte));
+            rest := rest / byte_base_64;
+        end for;
+        return cursor;
+    end;
+
+    function putU64(page: Pointer[Nat8], at: Int64, value: Int64): Int64 is
+        return putI64(page, at, value);
+    end;
+
+    function readU64(page: Pointer[Nat8], at: Int64): Int64 is
+        var value: Int64 := 0;
+        var place: Int64 := 1;
+        var i: Int64 := 0;
+        while i < 8 do
+            let off: Index := @embed(Index, "(size_t)($1)", at + i);
+            let byte: Nat8 := load(positiveOffset(page, off));
+            value := value + (@embed(Int64, "(int64_t)($1)", byte) * place);
+            if i < 7 then
+                place := place * byte_base;
+            end if;
+            i := i + 1;
+        end while;
+        return value;
+    end;
+
+    function spanBytes(text: Span[Nat8, Static]): Int64 is
+        return @embed(Int64, "(int64_t)($1.size)", text);
+    end;
+
+    -- The exact payload length of `pushDescribe`'s frame, derived from the
+    -- grammar before a byte is written so a frame that cannot fit its slot is
+    -- refused (`-4`) without writing past it. `100` is the fixed part: the
+    -- 9-byte message header and field tag, and the 91 bytes of node headers,
+    -- counts, the pair's `Int`, and the child's two empty nodes.
+    function describeBytes(
+        kind: Span[Nat8, Static],
+        token: Span[Nat8, Static],
+        childKind: Span[Nat8, Static]
+    ): Int64 is
+        return ((describe_fixed + spanBytes(kind)) + spanBytes(token)) + spanBytes(childKind);
+    end;
+
+    -- The same for `pushPatch`: 67 fixed, plus the token's own bytes.
+    function patchBytes(token: Span[Nat8, Static]): Int64 is
+        return patch_fixed + spanBytes(token);
+    end;
+
+    -- `Text(kind)` production: its length is the string's own byte count.
+    function putText(page: Pointer[Nat8], at: Int64, text: Span[Nat8, Static]): Int64 is
+        let len: Int64 := spanBytes(text);
+        let addr: Address[Nat8] := @embed(Address[Nat8], "$1.data", text);
+        var cursor: Int64 := putU8(page, at, wire_text);
+        cursor := putU32(page, cursor, len);
+        case nullCheck(addr) of
+            when Some(value: Pointer[Nat8]) do
+                let data: Pointer[Nat8] := value;
+                var i: Int64 := 0;
+                while i < len do
+                    let off: Index := @embed(Index, "(size_t)($1)", i);
+                    cursor := putNat8(page, cursor, load(positiveOffset(data, off)));
+                    i := i + 1;
+                end while;
+            when None do
+                abort("Ring: a UI token or kind has no bytes");
+        end case;
+        return cursor;
+    end;
+
+    -- `settings := [ [Text(token), Int(value)] … ]` with exactly one rule. The
+    -- node lengths are written after their bodies, at the offsets recorded
+    -- before them, which is how a producer frames a tree without a second pass.
+    function putSettings(
+        page: Pointer[Nat8],
+        at: Int64,
+        token: Span[Nat8, Static],
+        value: Int64
+    ): Int64 is
+        var cursor: Int64 := putU8(page, at, wire_node);
+        let len_at: Int64 := cursor;
+        cursor := putU32(page, cursor, 0);
+        let body_at: Int64 := cursor;
+        cursor := putU32(page, cursor, 1);
+        -- One [token, value] pair, itself a node.
+        cursor := putU8(page, cursor, wire_node);
+        let pair_len_at: Int64 := cursor;
+        cursor := putU32(page, cursor, 0);
+        let pair_body_at: Int64 := cursor;
+        cursor := putU32(page, cursor, 2);
+        cursor := putText(page, cursor, token);
+        cursor := putU8(page, cursor, wire_int);
+        cursor := putU32(page, cursor, 8);
+        cursor := putI64(page, cursor, value);
+        putU32(page, pair_len_at, cursor - pair_body_at);
+        putU32(page, len_at, cursor - body_at);
+        return cursor;
+    end;
+
+    -- Frame the message header and open the one field. Returns the cursor, with
+    -- the element's body to be written by the caller.
+    function putFrameHeader(page: Pointer[Nat8], at: Int64, tag: Int64): Int64 is
+        var cursor: Int64 := putU8(page, at, 76);  -- 'L'
+        cursor := putU8(page, cursor, 70);         -- 'F'
+        cursor := putU8(page, cursor, 73);         -- 'I'
+        cursor := putU8(page, cursor, 77);         -- 'M'
+        cursor := putU8(page, cursor, 1);          -- wire version
+        cursor := putU16(page, cursor, 1);         -- one field
+        return putU16(page, cursor, tag);
+    end;
+
+    -- `yes` when the ring can take another message, `no` with the cursor placed
+    -- at the slot payload when it can. The three refusals are the host's own
+    -- (`ipc::ring_push`), restated so a module cannot corrupt its own ring.
+    generic [R: Region]
+    function pushBegin(ring: &![Ring, R], page: Pointer[Nat8]): Int64 is
+        if ring->slots < 1 then
+            return -1;
+        end if;
+        if ring->slotBytes <= slot_header_bytes then
+            return -1;
+        end if;
+        let head: Int64 := readU64(page, 8);
+        let tail: Int64 := readU64(page, 16);
+        if tail > head then
+            return -3;
+        end if;
+        if (head - tail) >= ring->slots then
+            return -2;
+        end if;
+        let index: Int64 := rem(head, ring->slots);
+        return (control_bytes + (index * ring->slotBytes)) + slot_header_bytes;
+    end;
+
+    -- `head + 1` after a finished frame, and the slot's length header. The
+    -- frame length is `end - payload`; the payload always starts four bytes
+    -- into the slot.
+    function pushCommit(page: Pointer[Nat8], payload_at: Int64, end_at: Int64): Unit is
+        let head: Int64 := readU64(page, 8);
+        putU32(page, payload_at - slot_header_bytes, end_at - payload_at);
+        putU64(page, 8, head + 1);
+        return nil;
+    end;
+
+    generic [R: Region]
+    function pushDescribe(
+        ring: &![Ring, R],
+        kind: Span[Nat8, Static],
+        token: Span[Nat8, Static],
+        setting: Int64,
+        childKind: Span[Nat8, Static]
+    ): Int64 is
+        case nullCheck(ring->base) of
+            when Some(value: Pointer[Nat8]) do
+                let page: Pointer[Nat8] := value;
+                let start: Int64 := pushBegin(&~ring, page);
+                if start < 0 then
+                    return start;
+                end if;
+                if describeBytes(kind, token, childKind) > (ring->slotBytes - slot_header_bytes) then
+                    return -4;
+                end if;
+                var cursor: Int64 := putFrameHeader(page, start, tag_describe);
+                -- element := [Text(kind), settings, [ element ]]
+                cursor := putU8(page, cursor, wire_node);
+                let len_at: Int64 := cursor;
+                cursor := putU32(page, cursor, 0);
+                let body_at: Int64 := cursor;
+                cursor := putU32(page, cursor, 3);
+                cursor := putText(page, cursor, kind);
+                cursor := putSettings(page, cursor, token, setting);
+                cursor := putU8(page, cursor, wire_node);
+                let children_len_at: Int64 := cursor;
+                cursor := putU32(page, cursor, 0);
+                let children_body_at: Int64 := cursor;
+                cursor := putU32(page, cursor, 1);
+                -- The one child: the same element production, with no settings
+                -- and no children of its own.
+                cursor := putU8(page, cursor, wire_node);
+                let child_len_at: Int64 := cursor;
+                cursor := putU32(page, cursor, 0);
+                let child_body_at: Int64 := cursor;
+                cursor := putU32(page, cursor, 3);
+                cursor := putText(page, cursor, childKind);
+                cursor := putU8(page, cursor, wire_node);
+                cursor := putU32(page, cursor, 4);
+                cursor := putU32(page, cursor, 0);
+                cursor := putU8(page, cursor, wire_node);
+                cursor := putU32(page, cursor, 4);
+                cursor := putU32(page, cursor, 0);
+                putU32(page, child_len_at, cursor - child_body_at);
+                putU32(page, children_len_at, cursor - children_body_at);
+                putU32(page, len_at, cursor - body_at);
+                pushCommit(page, start, cursor);
+                return 0;
+            when None do
+                return -1;
+        end case;
+    end;
+
+    generic [R: Region]
+    function pushPatch(
+        ring: &![Ring, R],
+        node: Int64,
+        token: Span[Nat8, Static],
+        setting: Int64
+    ): Int64 is
+        case nullCheck(ring->base) of
+            when Some(value: Pointer[Nat8]) do
+                let page: Pointer[Nat8] := value;
+                let start: Int64 := pushBegin(&~ring, page);
+                if start < 0 then
+                    return start;
+                end if;
+                if patchBytes(token) > (ring->slotBytes - slot_header_bytes) then
+                    return -4;
+                end if;
+                var cursor: Int64 := putFrameHeader(page, start, tag_patch);
+                -- patch := [ Int(node), settings ]
+                cursor := putU8(page, cursor, wire_node);
+                let len_at: Int64 := cursor;
+                cursor := putU32(page, cursor, 0);
+                let body_at: Int64 := cursor;
+                cursor := putU32(page, cursor, 2);
+                cursor := putU8(page, cursor, wire_int);
+                cursor := putU32(page, cursor, 8);
+                cursor := putI64(page, cursor, node);
+                cursor := putSettings(page, cursor, token, setting);
+                putU32(page, len_at, cursor - body_at);
+                pushCommit(page, start, cursor);
+                return 0;
+            when None do
+                return -1;
+        end case;
     end;
 end module body.

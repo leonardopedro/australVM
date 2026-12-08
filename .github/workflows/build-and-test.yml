@@ -151,6 +151,32 @@ jobs:
           fi
           exit $status
 
+      # `scripts/egison-conformance` is the only executable measurement of the
+      # generated `stdlib/egison` rules: `make test` runs the OCaml suite and
+      # the drift controls, and never this oracle, so a BFS/producer/stream
+      # regression in the generated modules would otherwise reach a push with
+      # only the typecheck and the two linearity fixtures behind it. It needs
+      # the `austral` this job just built and the release bridge beside it, so
+      # it runs here rather than in a job of its own. Failure is annotated:
+      # the script names each case and both values, and the log answers 403.
+      - name: Egison conformance (040-egison oracle)
+        run: |
+          set +e
+          out=$(nix develop -c bash -c '
+            export LD_LIBRARY_PATH=$PWD/safestos/cranelift/target/release
+            python3 scripts/egison-gen --check
+            python3 scripts/egison-conformance
+          ' 2>&1)
+          status=$?
+          printf '%s\n' "$out"
+          if [ $status -ne 0 ]; then
+            fails=$(printf '%s\n' "$out" | grep -E '^FAIL|conformance failure' | tail -n 20)
+            reason=$(printf '%s\n' "$fails" | sed 's/%/%25/g' |
+              awk '{printf "%s%s", (NR>1?"%0A":""), $0}')
+            echo "::error title=Egison conformance failed (exit $status)::$reason"
+          fi
+          exit $status
+
       # `FormalizePluginTest` is the only thing that exercises the `logos unf`
       # compile-time gate added for the kernel work, and six of its sixteen cases
       # read UNFER_LOGOS_BIN: with it unset they print a skip line and report OK.
