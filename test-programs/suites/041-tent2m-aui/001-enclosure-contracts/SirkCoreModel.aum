@@ -1,0 +1,30 @@
+module body SirkCoreModel is
+    """
+    ABI stubs for the core accumulations; the model's `f64` leaves stay opaque
+    (they are the rounding layer), and the enclosure is what crosses.
+    """
+    record Enclosure: Free is
+        lo: Float64;
+        hi: Float64;
+    end;
+
+    pragma Liquid_Requires(Contract => "lo <= hi");
+    function enclosure(lo: Float64, hi: Float64): Enclosure is
+        return Enclosure(lo => lo, hi => hi);
+    end;
+
+    pragma Liquid_Requires(Contract => "lower <= upper");
+    function gramEntry(lower: Float64, upper: Float64): Enclosure is
+        return enclosure(lower, upper);
+    end;
+
+    pragma Liquid_Requires(Contract => "0.0 <= lower && lower <= upper");
+    function residualNorm(lower: Float64, upper: Float64): Enclosure is
+        return enclosure(lower, upper);
+    end;
+
+    pragma Liquid_Requires(Contract => "lower <= upper");
+    function whiteningDefect(lower: Float64, upper: Float64): Enclosure is
+        return enclosure(lower, upper);
+    end;
+end module body.

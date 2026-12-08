@@ -398,6 +398,11 @@ DEFAULT_SUITES: tuple[str, ...] = (
     # conformance is scripts/egison-conformance, which drives the CPS/JIT
     # server because the C backend miscompiles raw Address indexing.
     "040-egison",
+    # 041-tent2m-aui: UL3's `.aui` contract surface — fock_sirk, ode_sirk and
+    # sirk_core_model hand their `f64` figures over as `[lo, hi]` enclosures on
+    # the `2M` tent horizon, and the body that hands back the bare float is
+    # refused.
+    "041-tent2m-aui",
 )
 
 

@@ -1,0 +1,1 @@
+./austral compile --target-type=c $DIR/FockSirk.aui,$DIR/FockSirk.aum $DIR/OdeSirk.aui,$DIR/OdeSirk.aum --no-entrypoint --output=$C_PATH --error-format=json
