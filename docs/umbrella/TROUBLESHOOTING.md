@@ -461,3 +461,59 @@ inventory per lane with its pinned counts. Restoring the case is the fix; if the
 removal is intended, edit `REQUIRED_CASE_CENSUS` and this document's sibling
 record (`docs/umbrella/EXECUTION.md`) in the same patch, so the decision is
 reviewable.
+
+## Releasing: the fault refusals and the relocatable package
+
+A release decision is `scripts/umbrella-release-gate`, not the PR lane. It runs
+the pinned census, `test-umbrella --all --strict --json`, and the package check:
+
+```sh
+bash scripts/umbrella-release-gate             # all three
+bash scripts/umbrella-release-gate --package   # the package half alone
+bash scripts/umbrella-release-gate --selftest  # prove the verifier can fail
+```
+
+A required case's explained gap is red here even where `--strict` would accept
+an optional one, and the mutation lane must be exactly `MUT01`–`MUT10`. The
+`release-gate` CI job is behind the `release_gate` dispatch input and is
+unexecuted in this tree, so its first dispatch is the runner measurement; the
+lines below are this host's (`aarch64`, 2026-12-08).
+
+### Clean fault refusals
+
+The gate's fault half is the installed driver's *refusals*: a refused request
+must exit with its documented status, write nothing to stdout in `--json` mode,
+and report a typed `error` event on stdout where the contract says so. Both are
+run from the moved prefix, with the checkout's environment variables removed:
+
+| Case | Command (from the copied project) | Required outcome |
+|---|---|---|
+| usage error | `umbrella --json --no-such-flag` | exit `2`, empty stdout, text on stderr — nothing was parsed, built or mapped |
+| missing entry | `umbrella --json --manifest module.toml --cratedir rscrate --entry no_such_entry Demo.aum` | exit `1`, an `{"event":"error",…}` line on stdout |
+
+The third fault check is the absence of a leak: the run's private `TMPDIR`
+must hold no `umbrella-*` scratch entry afterwards. A refusal that exits 0, a
+usage error that prints to stdout, or a leftover scratch directory is red.
+
+### The relocatable package
+
+The package check installs a real prefix with `scripts/install-umbrella`, moves
+that directory, and runs only the moved copy, with `AUSTRAL_BIN`,
+`UMBRELLA_ADAPTER_RT_RLIB`, `LD_LIBRARY_PATH` and `LD_PRELOAD` removed, so a
+pass cannot come from the checkout:
+
+1. `doctor` exits 0 with `ok: true` and names no path from the old location;
+2. the `Demo` module runs from a project copied outside the checkout, with its
+   own `rscrate` provider beside it (`--cratedir rscrate`), and reports `done`
+   with result `-1781872834555808882`;
+3. the two refusals above hold, and the private `TMPDIR` is clean.
+
+`--package` needs a built driver, front-end, bridge and `avm-adapter-rt` rlib;
+missing pieces are a red `package: not measured` line naming the build, never a
+skip. `--census-file`/`--run-file` replay a saved run and report the package as
+**not covered**, because it measures the filesystem: replay mode can verify the
+census and transcript, not the package.
+
+**Limit.** The fault half is those two refusal paths, not the injected-crash
+fixtures the `robustness` lane already runs, and the prefix still carries no
+`avm-manifest` signature or `.avm` cell (U25/U26).

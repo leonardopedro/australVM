@@ -4083,6 +4083,41 @@ on this host.
 IPC and Cedar capability handoff in U26's accept criterion remain open, and an
 `untrusted-native` profile is still refused by preflight.
 
+### U26 — the cell executor half: `cps_worker --image` (2026-12-08)
+
+The `.avm` cell path had every piece except an executor that was part of the
+runtime: `avm-pkg load --exec` links a cell in `avm-exec` (`load_with_bti`,
+`link_cells`), renders the relocated image, and hands it to a caller-supplied
+program. The only such program was an example compiled by `rustc`
+(`examples/nix-pkg/exec-image*.rs`), so a linked cell never ran through the
+worker that runs isolated modules.
+
+`cps_worker` now accepts that handoff. With `--image PATH` it reads the
+loader's document, maps the owner's text and every provider's text at the
+recorded bases, makes them executable (with `PROT_BTI` when the loader marked
+the image, after refusing an unpadded entry with `LFI-4002`), calls the entry
+under the CPS one-word ABI (`--entry`, default `main`, and `--arg`), and prints
+`entry=… x0=… f64_bits=… bti=…`. `avm-pkg load --exec cps_worker` therefore
+runs a linked cell through the same binary that compiles and runs a CPS module
+in a fresh image. The linker stays in `avm-exec`: the bridge deliberately does
+not depend on it (spec §6.2's path-dep separation), so this mode maps and calls
+the image the loader produced rather than re-implementing relocation.
+
+Measured on this `aarch64` host:
+
+- `cargo test --offline --test cps_worker_image` → **3 passed**: an owner-only
+  image returns 42 and reports `bti=off`; an image with a provider cell maps
+  the provider at its recorded base and still runs; an image whose symbol table
+  has no `main` exits 71 with `LFI-7003 … no entry 'main'`.
+- `cargo build --offline --bin cps_worker` → exit 0.
+
+**Limit, stated rather than implied:** the cases synthesize the rendered
+document; no real `.avm` cell is built and loaded here, and no `cap-std`
+capability handle crosses the boundary yet. That is the rest of U26 (the
+Cedar `Call:<symbol>` handoff and the host-handle side), not a claim this
+change makes. `AVM_CELL_BTI` is honoured, but a host that refuses `PROT_BTI`
+fails closed and is not exercised by these cases.
+
 ### U27 — platform metadata validated per fact; two-host parity not measured (2026-12-06)
 
 `cargo::validate_host_shared_library` (the BLD05 refusal that runs before

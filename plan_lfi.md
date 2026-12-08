@@ -116,9 +116,15 @@ device), and reconciled with
     refusals (past and before the section), and the crosscheck now reads each
     decoded branch's printed target and requires its inside/outside verdict to
     equal the scan's (11 compared: 6 clean, 3 forbidden, 2 leaving).
-  - **L7 (staging built 2026-12-07):** linking Rust+`cap-std` + Austral `.avm`
-    cells into `cps_worker` + `avm-exec` `linker.rs` (the linker and provider
-    admission are built and tested in `avm-exec`), the on-device Android run of
+  - **L7 (staging built 2026-12-07; executor built 2026-12-08):** linking
+    Rust+`cap-std` + Austral `.avm` cells into `cps_worker` + `avm-exec`
+    `linker.rs`. The linker and provider admission are built and tested in
+    `avm-exec`, and `cps_worker --image` now executes the rendered image
+    (`avm-pkg load --exec cps_worker`), mapping the owner and provider text at
+    the loader's bases and refusing an unpadded entry under `AVM_CELL_BTI`
+    (`LFI-4002`); three cases synthesize the loader document. The `cap-std`
+    handle handoff and a real-cell run remain open, as does the on-device
+    Android run of
     `cps_worker` / termux host (still a gap: hardware), and staging —
     `make stage-bridge` now copies `cps_worker` + `modhost` beside `./austral`,
     and `scripts/lfi-acceptance` measures a staged directory running an isolate
