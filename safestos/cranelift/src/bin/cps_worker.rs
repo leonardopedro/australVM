@@ -9,7 +9,9 @@
 //! Exit statuses are the contract with `isolation::call_exec`: `0` means the
 //! 16-byte result was written, `70` a refused arena mapping (`LFI-7004`), `71`
 //! a refused compile or entry (`LFI-7003`). Anything else reaches the host as
-//! "the worker exited with status N before returning a result".
+//! "the worker exited with status N before returning a result", and a worker
+//! the kernel killed (SIGABRT from `std::process::abort`, or a fault) as "the
+//! worker was killed by signal N" -- it has no exit status to report.
 //!
 //! # The cell image mode (`--image`)
 //!

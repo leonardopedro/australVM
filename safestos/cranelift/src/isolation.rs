@@ -93,6 +93,26 @@ fn describe_status(status: libc::c_int) -> String {
     }
 }
 
+/// How a worker that produced no result is reported to the caller.
+///
+/// A process killed by a signal has no `ExitStatus::code()`, and reading that
+/// absence as `-1` printed a status no process can exit with: a module that
+/// aborted under `isolate = "process"` (SIGABRT from a fuel budget, or a Rust
+/// runtime abort) reached the host as "exited with status -1", which reads as
+/// an exit code and hides the signal that actually killed it.
+fn describe_worker_status(status: &std::process::ExitStatus) -> String {
+    use std::os::unix::process::ExitStatusExt;
+    match (status.signal(), status.code()) {
+        (Some(signal), _) => format!(
+            "LFI-7003: the isolated worker was killed by signal {signal} before returning a result"
+        ),
+        (None, Some(code)) => format!(
+            "LFI-7003: the isolated worker exited with status {code} before returning a result"
+        ),
+        (None, None) => "LFI-7003: the isolated worker returned no result".to_string(),
+    }
+}
+
 fn wait_for(pid: libc::pid_t) -> libc::c_int {
     let mut status: libc::c_int = 0;
     loop {
@@ -304,10 +324,7 @@ pub fn call_exec(
     unsafe { libc::close(result_r) };
 
     if got != buffer.len() {
-        let code = status.code().unwrap_or(-1);
-        return Err(format!(
-            "LFI-7003: the isolated worker exited with status {code} before returning a result"
-        ));
+        return Err(describe_worker_status(&status));
     }
     let result = i64::from_ne_bytes(buffer[..8].try_into().expect("8 bytes"));
     let child_used = u64::from_ne_bytes(buffer[8..].try_into().expect("8 bytes")) as usize;
@@ -465,4 +482,27 @@ pub fn call(
         cps::set_arena_used(base, child_used);
     }
     Ok((result, child_used))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::describe_worker_status;
+    use std::os::unix::process::ExitStatusExt;
+
+    /// A wait status is not an exit code: a process the kernel killed with a
+    /// signal has none. Reading that absence as `-1` described a status no
+    /// process can exit with, which is how an abort reached the host as
+    /// `status -1` instead of `SIGABRT`.
+    #[test]
+    fn a_signalled_worker_names_its_signal_not_a_status() {
+        let message = describe_worker_status(&std::process::ExitStatus::from_raw(6));
+        assert!(message.contains("killed by signal 6"), "{message}");
+        assert!(!message.contains("-1"), "{message}");
+    }
+
+    #[test]
+    fn a_worker_that_refused_keeps_its_exit_status() {
+        let message = describe_worker_status(&std::process::ExitStatus::from_raw(71 << 8));
+        assert!(message.contains("exited with status 71"), "{message}");
+    }
 }
