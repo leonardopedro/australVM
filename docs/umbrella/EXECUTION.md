@@ -2290,17 +2290,28 @@ Limitations: the hardlink defense is a link-count refusal, so a filesystem that
 reports a synthetic count above one (some overlay or network filesystems) is
 refused rather than bypassed; the `openat2` path is the one measured on this
 host, while a kernel without it takes the component walk — held to the same
-answers by `fs03_tests`, but not exercised on this host; the
-live counter is this capability set's accounting, so a file another process
+answers by `fs03_tests`, but not exercised on this host; the live counter is this capability set's accounting, so a file another process
 places under the root (or one present before the set was built) is not counted
 until these handles replace it; the manifest rights and the project rights are
-measured at the parser and `InstanceCaps` level, not by a run of the umbrella
-binary with a capability document (the `distributed_io` demo names no
-`[grants] fs`, so it keeps the historical all-rights state-directory handle);
+measured at the parser and `InstanceCaps` level, and since 2026-12-07 also end
+to end through `umbrella --project`: `FS09` in `scripts/test-umbrella` runs
+`examples/modules/cap_fs/run_project.sh`, which uses the project document's
+`grants` as the call authority and its `capabilities` block as the fs/net
+authority, compares the granted read/write with the independently compiled
+`reference.rs`, requires the ungranted write to be refused (`UK-4001`) with no
+file created, reads PONG from a granted loopback dial, and requires an
+ungranted dial to return a refusal while its listener accepts zero connections.
+The oracle wants the five per-check lines in order plus exit 0, and the case's
+internal negative control requires a summary-only transcript to be rejected.
+Measured: `python3 scripts/test-umbrella --case FS09 --json` → 1 pass, 29.4 s
+(2026-12-07, aarch64; `LD_LIBRARY_PATH` must name the front-end's bridge because
+the host's `austral` has no `$ORIGIN` search path, and without it the harness
+reports the explained front-end prerequisite gap rather than a failure).
 `tests/capstd_tests.rs` still cannot be compiled here because the `netcert`
 binary requires `unfer-kernel` while the sibling `unfer` checkout is mid-merge,
 and `capstd` cannot be enabled offline on this host (uncached
-`cap-primitives`). AUT06 and FS07 remain.
+`cap-primitives`), so `AUT06`'s capstd-disabled stub test is still only a
+source-level claim. `FS07`'s removed/renamed-root cases remain.
 
 ## U20 — bounded network capabilities (2026-11-26)
 

@@ -204,6 +204,18 @@ E2E_LINES = (
     "cap_fs workflow: granted read/write matched the reference, traversal refused, "
     "perturbation tracked, ungranted call denied",
 )
+# U19: `run_project.sh` drives the same module through `umbrella --project`
+# instead of `modhost`, so the project document's grants and capabilities block
+# are the authority. These five lines print only after the checks they name ran.
+E2E_PROJECT_LINES = (
+    "fs: --project read data/records.txt and wrote out/result.txt through the granted roots",
+    "denied: without the rs_cap_write grant the --project run is refused and writes nothing",
+    "net: --project dialed the granted loopback endpoint and read PONG",
+    "net denied: with no network block the dial returns a refusal and the listener "
+    "accepts 0 connections",
+    "cap_fs project: fs workflow, ProviderSet admission, grant denial and loopback "
+    "dial all measured",
+)
 
 DEMO_DIR = os.path.join(ROOT, "examples", "modules", "rust_kv")
 BRIDGE_DIR = os.path.join(ROOT, "safestos", "cranelift")
@@ -1024,6 +1036,107 @@ def _cap_fs_verdict(out, returncode):
     return None
 
 
+def _cap_fs_project_verdict(out, returncode):
+    """Why a `--project` capability transcript is not evidence, or None.
+
+    Same shape as `_cap_fs_verdict`: a zero exit plus the five lines
+    `run_project.sh` prints only after the fs grant, the denied grant, the
+    granted dial and the denied dial each ran. A transcript that prints only the
+    closing summary cannot pass it, which the negative control checks.
+    """
+    if returncode != 0:
+        return "exit %s" % returncode
+    cursor = 0
+    for line in E2E_PROJECT_LINES:
+        found = out.find(line, cursor)
+        if found < 0:
+            return "output lacks %r%s" % (
+                line,
+                " after the previous line" if cursor else "",
+            )
+        cursor = found + len(line)
+    claims = _success_claims(out)
+    if claims:
+        return "workflow claims PASS instead of reporting measured facts: %r" % (
+            claims,
+        )
+    return None
+
+
+def case_fs09(ctx):
+    """U19: the capability workflow through the production driver.
+
+    `run.sh` (E2E01) runs under `modhost`; this case runs the same compiled
+    module through `umbrella --project`, so the document's `grants` are the call
+    authority and its `capabilities` block is the filesystem/network authority,
+    and the pinned provider is admitted by `ProviderSet`. Prerequisites are the
+    same tool set plus `python3`/`sha256sum`, which the script uses to stage the
+    documents and pin the provider digest.
+    """
+    stages = {
+        e["stage"]: e for e in harness.probe_prerequisites(ctx.repo_root, ctx.env)
+    }
+    needed = ("cargo", "rustc", "linker", "frontend", "bridge")
+    unusable = [stages[s] for s in needed if stages[s]["status"] != harness.PREREQ_OK]
+    missing_tools = [
+        name for name in ("python3", "sha256sum") if shutil.which(name) is None
+    ]
+    if unusable or missing_tools:
+        raise harness.Gap(
+            "FS09 needs %s; not usable here: %s"
+            % (
+                ", ".join(needed + tuple(missing_tools)),
+                "; ".join(
+                    [
+                        "%s %s (%s; %s)"
+                        % (e["stage"], e["status"], e["detail"], e["remedy"])
+                        for e in unusable
+                    ]
+                    + ["%s is not on PATH" % name for name in missing_tools]
+                ),
+            )
+        )
+
+    script = os.path.join(E2E_DIR, "run_project.sh")
+    rec = harness.run_capture(
+        ["bash", script], timeout=ctx.timeout, env=ctx.env, cwd=E2E_DIR
+    )
+    if rec["timed_out"]:
+        raise harness.CaseFailure("the --project capability workflow timed out")
+    out = rec["stdout"] + rec["stderr"]
+    verdict = _cap_fs_project_verdict(out, rec["returncode"])
+    if verdict is not None:
+        raise harness.CaseFailure(
+            "the --project capability workflow is not evidence: %s: %s"
+            % (verdict, _trunc(out))
+        )
+
+    # Negative control: the closing summary line alone, exit 0, must be
+    # rejected by the same oracle, so the per-check lines are load-bearing.
+    mutant = os.path.join(ctx.scratch, "cap-fs-project-transcript-only.sh")
+    with open(mutant, "w", encoding="utf-8") as handle:
+        handle.write(
+            "#!/usr/bin/env bash\nset -euo pipefail\nprintf '%s\\n' "
+            + json.dumps(E2E_PROJECT_LINES[-1])
+            + "\nexit 0\n"
+        )
+    mrec = harness.run_capture(
+        ["bash", mutant], timeout=ctx.timeout, env=ctx.env, cwd=E2E_DIR
+    )
+    mout = mrec["stdout"] + mrec["stderr"]
+    mverdict = _cap_fs_project_verdict(mout, mrec["returncode"])
+    if mverdict is None:
+        raise harness.CaseFailure(
+            "the oracle accepts a transcript that prints only the summary line, "
+            "so its per-check lines cannot fail"
+        )
+    return {
+        "workflow_exit": rec["returncode"],
+        "checked_lines": len(E2E_PROJECT_LINES),
+        "transcript_only_rejected": mverdict,
+    }
+
+
 def case_e2e01(ctx):
     # Same prerequisite set as HAR02: the module is compiled by the stock front
     # end, `run.sh` builds `modhost` from cargo, and the reference oracle is
@@ -1519,6 +1632,23 @@ CASES = [
             "modhost, and a summary-only transcript is rejected"
         ),
         "fn": case_e2e01,
+    },
+    {
+        "id": "FS09",
+        "lane": "e2e",
+        "required": False,
+        "fixture": False,
+        # The same module and provider as E2E01, plus the umbrella binary (built
+        # offline when absent) and four project runs (two fs, two dials).
+        "touches": E2E_TOUCHES
+        + ("umbrella/src/", "umbrella/Cargo.toml", "umbrella/Cargo.lock"),
+        "timeout": 1200.0,
+        "what": (
+            "the compiled cap_fs module runs through umbrella --project: granted "
+            "roots match the reference, the ungranted write is refused, a granted "
+            "dial reads PONG and an ungranted one is refused with no connection"
+        ),
+        "fn": case_fs09,
     },
     {
         "id": "PKG05",
