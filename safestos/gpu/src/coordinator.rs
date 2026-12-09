@@ -20,7 +20,9 @@
 //! device is never reported as physical ([`Identity::is_physical`]), which is how
 //! one-device availability stays honest.
 
-use crate::service::{BUSY, CANCELLED, COMPLETE, DEVICE_LOST, LIMIT_REFUSED, PENDING, STALE, UNKNOWN_HANDLE};
+use crate::service::{
+    BUSY, CANCELLED, COMPLETE, DEVICE_LOST, LIMIT_REFUSED, PENDING, STALE, UNKNOWN_HANDLE,
+};
 use std::collections::HashMap;
 use std::sync::mpsc::{channel, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -41,7 +43,8 @@ impl Identity {
     /// required-hardware claim. A CPU or software adapter is useful for a CPU
     /// lane and is never a GPU execution record.
     pub fn is_physical(&self) -> bool {
-        self.device_type == "physical" || self.device_type == "integrated-gpu"
+        self.device_type == "physical"
+            || self.device_type == "integrated-gpu"
             || self.device_type == "discrete-gpu"
     }
 }
@@ -119,7 +122,9 @@ impl Coordinator {
     fn lock(&self) -> MutexGuard<'_, Inner> {
         // The lock is never held while a job's closure runs or while a worker is
         // joined, so a panicking job cannot poison it.
-        self.inner.lock().unwrap_or_else(|poison| poison.into_inner())
+        self.inner
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
     }
 
     /// Add a device and start its one reusable worker. Returns the device index
@@ -300,12 +305,7 @@ impl Coordinator {
     }
 
     /// Bind `job` to `context` and its current generation, or say why not.
-    fn bound<'a>(
-        &self,
-        inner: &'a Inner,
-        context: i64,
-        job: i64,
-    ) -> Result<&'a Submission, i64> {
+    fn bound<'a>(&self, inner: &'a Inner, context: i64, job: i64) -> Result<&'a Submission, i64> {
         let submission = inner.submissions.get(&job).ok_or(UNKNOWN_HANDLE)?;
         if submission.context != context {
             return Err(UNKNOWN_HANDLE);

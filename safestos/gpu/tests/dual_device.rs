@@ -227,12 +227,7 @@ struct Phase {
     backend: String,
 }
 
-fn wait_for(
-    coordinator: &Arc<Coordinator>,
-    context: i64,
-    job: i64,
-    started: Instant,
-) -> Window {
+fn wait_for(coordinator: &Arc<Coordinator>, context: i64, job: i64, started: Instant) -> Window {
     let deadline = Instant::now() + Duration::from_secs(120);
     loop {
         let state = coordinator.poll(context, job);
@@ -337,10 +332,7 @@ fn two_distinct_physical_adapters_run_independent_dispatches() {
         }
     }
 
-    let physical = cards
-        .iter()
-        .filter(|(_, e)| e.physical)
-        .collect::<Vec<_>>();
+    let physical = cards.iter().filter(|(_, e)| e.physical).collect::<Vec<_>>();
     if physical.len() < 2 {
         let detail = format!(
             "{} distinct physical adapter(s) visible; two-device execution needs two",
@@ -361,29 +353,23 @@ fn two_distinct_physical_adapters_run_independent_dispatches() {
     );
 
     let scratch = write_bundle("dual");
-    let loaded = Arc::new(
-        avm_gpu::load_bundle(&scratch.0).expect("bundle loads"),
-    );
+    let loaded = Arc::new(avm_gpu::load_bundle(&scratch.0).expect("bundle loads"));
     validate::validate_bundle(&loaded).expect("bundle validates");
 
     // Different tagged inputs, so a mix-up between the two devices shows up as
     // a wrong vector rather than as two matching outputs.
     let inputs_a = vec![vec![1, 2, 3, 4], vec![10, 20, 30, 40]];
     let inputs_b = vec![vec![7, 8, 9, 10], vec![1, 1, 1, 1]];
-    let expected_a = reference::Evaluator::new(
-        &loaded.bundle.kernel_ir,
-        reference::Limits::default(),
-    )
-    .unwrap()
-    .run(&inputs_a)
-    .unwrap();
-    let expected_b = reference::Evaluator::new(
-        &loaded.bundle.kernel_ir,
-        reference::Limits::default(),
-    )
-    .unwrap()
-    .run(&inputs_b)
-    .unwrap();
+    let expected_a =
+        reference::Evaluator::new(&loaded.bundle.kernel_ir, reference::Limits::default())
+            .unwrap()
+            .run(&inputs_a)
+            .unwrap();
+    let expected_b =
+        reference::Evaluator::new(&loaded.bundle.kernel_ir, reference::Limits::default())
+            .unwrap()
+            .run(&inputs_b)
+            .unwrap();
     assert_eq!(expected_a, vec![11, 22, 33, 44]);
     assert_eq!(expected_b, vec![8, 9, 10, 11]);
 
@@ -432,8 +418,18 @@ fn two_distinct_physical_adapters_run_independent_dispatches() {
     // baseline the concurrent phase is compared against.
     let mut serial = Vec::new();
     for (i, (context, generation, selection, inputs)) in [
-        (first_context, first_generation, selections[0].clone(), inputs_a.clone()),
-        (second_context, second_generation, selections[1].clone(), inputs_b.clone()),
+        (
+            first_context,
+            first_generation,
+            selections[0].clone(),
+            inputs_a.clone(),
+        ),
+        (
+            second_context,
+            second_generation,
+            selections[1].clone(),
+            inputs_b.clone(),
+        ),
     ]
     .into_iter()
     .enumerate()
@@ -483,8 +479,16 @@ fn two_distinct_physical_adapters_run_independent_dispatches() {
     let result_b = wait_receipt(&coordinator, second_context, job_b, rx_b, second_started);
     let concurrent_wall = wall_start.elapsed().as_secs_f64() * 1000.0;
 
-    assert_eq!(result_a.output, expected_a, "device 0 ({}) output", result_a.phase.adapter);
-    assert_eq!(result_b.output, expected_b, "device 1 ({}) output", result_b.phase.adapter);
+    assert_eq!(
+        result_a.output, expected_a,
+        "device 0 ({}) output",
+        result_a.phase.adapter
+    );
+    assert_eq!(
+        result_b.output, expected_b,
+        "device 1 ({}) output",
+        result_b.phase.adapter
+    );
     assert!(
         !result_a.phase.adapter.is_empty() && !result_b.phase.adapter.is_empty(),
         "both devices must report their adapter"
@@ -584,10 +588,17 @@ fn duplicate_backend_views_collapse_to_one_card() {
         evidence("llvmpipe", "Vulkan", 0xFFFF, false),
     ];
     let cards = distinct_cards(&all);
-    assert_eq!(cards.len(), 3, "the two NVIDIA views are one card; llvmpipe is its own");
+    assert_eq!(
+        cards.len(),
+        3,
+        "the two NVIDIA views are one card; llvmpipe is its own"
+    );
     let intel = cards.iter().find(|(_, e)| e.name == "Intel").unwrap();
     assert_eq!(intel.0, 0);
-    let nvidia = cards.iter().find(|(_, e)| e.name.starts_with("NVIDIA")).unwrap();
+    let nvidia = cards
+        .iter()
+        .find(|(_, e)| e.name.starts_with("NVIDIA"))
+        .unwrap();
     assert_eq!(nvidia.0, 1, "the Vulkan view of NVIDIA is preferred");
     // A software adapter is a card of its own and must stay out of a physical
     // pair: the physical filter runs after the collapse.

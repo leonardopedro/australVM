@@ -199,11 +199,8 @@ fn words_are_accepted_only_where_they_were_minted() {
     assert_eq!(table.get_words(lo, hi), Ok(&41));
     assert_eq!(table.handle_from_words(lo, hi), Ok(handle));
 
-    let foreign = HandleRegistry::<u64>::new(
-        Owner::issued(OWNER + 1),
-        TypeTag::named(KIND),
-        PROVIDER,
-    );
+    let foreign =
+        HandleRegistry::<u64>::new(Owner::issued(OWNER + 1), TypeTag::named(KIND), PROVIDER);
     assert_eq!(
         foreign.get_words(lo, hi),
         Err(HandleError::ForeignOwner {
@@ -211,11 +208,8 @@ fn words_are_accepted_only_where_they_were_minted() {
             found: OWNER,
         })
     );
-    let stale = HandleRegistry::<u64>::new(
-        Owner::issued(OWNER),
-        TypeTag::named(KIND),
-        PROVIDER + 1,
-    );
+    let stale =
+        HandleRegistry::<u64>::new(Owner::issued(OWNER), TypeTag::named(KIND), PROVIDER + 1);
     assert_eq!(
         stale.get_words(lo, hi),
         Err(HandleError::StaleProvider {
@@ -228,7 +222,9 @@ fn words_are_accepted_only_where_they_were_minted() {
         Err(HandleError::Malformed { lo: 0, hi: 0 })
     );
 
-    table.destroy_words(lo, hi).expect("the minted pair destroys");
+    table
+        .destroy_words(lo, hi)
+        .expect("the minted pair destroys");
     assert_eq!(
         table.get_words(lo, hi),
         Err(HandleError::Stale {

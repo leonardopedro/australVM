@@ -130,12 +130,7 @@ fn write_add_bundle(dir: &Path) {
 
 fn open(path: &Path, require_hardware: i64) -> i64 {
     let bytes = path.to_str().unwrap().as_bytes();
-    avm_gpu::service::rs_gpu_open_at(
-        bytes.as_ptr(),
-        bytes.len() as i64,
-        require_hardware,
-        -1,
-    )
+    avm_gpu::service::rs_gpu_open_at(bytes.as_ptr(), bytes.len() as i64, require_hardware, -1)
 }
 
 #[test]
@@ -163,11 +158,7 @@ fn the_service_refuses_bad_lengths_and_handles() {
         avm_gpu::service::rs_gpu_run(h, MAX_ELEMENTS as i64 + 1, 0),
         avm_gpu::service::LIMIT_REFUSED
     );
-    assert_eq!(
-        avm_gpu::service::rs_gpu_run(h, 5, 0),
-        20,
-        "outputs are 2*i"
-    );
+    assert_eq!(avm_gpu::service::rs_gpu_run(h, 5, 0), 20, "outputs are 2*i");
     assert_eq!(avm_gpu::service::rs_gpu_close(h), 0);
     assert_eq!(
         avm_gpu::service::rs_gpu_close(h),
@@ -237,8 +228,7 @@ fn one_physical_cycle(scratch: &Path, adapter_index: i64) -> Option<(i64, i64)> 
     let second_state = poll_until_terminal(second, second_job);
 
     let no_device = |code: i64| {
-        code == avm_gpu::service::DEVICE_REFUSED
-            || code == avm_gpu::service::DEVICE_UNAVAILABLE
+        code == avm_gpu::service::DEVICE_REFUSED || code == avm_gpu::service::DEVICE_UNAVAILABLE
     };
     let mut out = Vec::new();
     if no_device(first_state) || no_device(second_state) {
@@ -247,7 +237,10 @@ fn one_physical_cycle(scratch: &Path, adapter_index: i64) -> Option<(i64, i64)> 
             "one context completed ({first_state}/{second_state}) while the other had no device"
         );
         assert_eq!(avm_gpu::service::rs_gpu_buffer_free(first, first_buffer), 0);
-        assert_eq!(avm_gpu::service::rs_gpu_buffer_free(second, second_buffer), 0);
+        assert_eq!(
+            avm_gpu::service::rs_gpu_buffer_free(second, second_buffer),
+            0
+        );
         assert_eq!(avm_gpu::service::rs_gpu_close(first), 0);
         assert_eq!(avm_gpu::service::rs_gpu_close(second), 0);
         return Some((first_state, second_state));
@@ -277,10 +270,16 @@ fn one_physical_cycle(scratch: &Path, adapter_index: i64) -> Option<(i64, i64)> 
         .chunks_exact(4)
         .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
         .collect();
-    assert_eq!(second_words, (0..8u32).map(|i| 100 + 2 * i).collect::<Vec<_>>());
+    assert_eq!(
+        second_words,
+        (0..8u32).map(|i| 100 + 2 * i).collect::<Vec<_>>()
+    );
 
     assert_eq!(avm_gpu::service::rs_gpu_buffer_free(first, first_buffer), 0);
-    assert_eq!(avm_gpu::service::rs_gpu_buffer_free(second, second_buffer), 0);
+    assert_eq!(
+        avm_gpu::service::rs_gpu_buffer_free(second, second_buffer),
+        0
+    );
     assert_eq!(avm_gpu::service::rs_gpu_close(first), 0);
     assert_eq!(avm_gpu::service::rs_gpu_close(second), 0);
     None
@@ -403,24 +402,13 @@ fn write_words(h: i64, buffer: i64, words: &[u32]) -> i64 {
     for w in words {
         bytes.extend_from_slice(&w.to_le_bytes());
     }
-    avm_gpu::service::rs_gpu_buffer_write(
-        h,
-        buffer,
-        0,
-        bytes.as_ptr(),
-        bytes.len() as i64,
-    )
+    avm_gpu::service::rs_gpu_buffer_write(h, buffer, 0, bytes.as_ptr(), bytes.len() as i64)
 }
 
 fn read_words(h: i64, buffer: i64, count: usize) -> Vec<u32> {
     let mut bytes = vec![0u8; count * 4];
-    let read = avm_gpu::service::rs_gpu_buffer_read(
-        h,
-        buffer,
-        0,
-        bytes.as_mut_ptr(),
-        bytes.len() as i64,
-    );
+    let read =
+        avm_gpu::service::rs_gpu_buffer_read(h, buffer, 0, bytes.as_mut_ptr(), bytes.len() as i64);
     assert_eq!(read, bytes.len() as i64, "buffer read failed: {read}");
     bytes
         .chunks_exact(4)
@@ -458,7 +446,10 @@ fn buffers_roundtrip_and_a_completed_job_writes_its_result() {
         avm_gpu::service::BUSY
     );
     assert_eq!(poll_until_terminal(h, job), avm_gpu::service::COMPLETE);
-    assert_eq!(read_words(h, buffer, 8), (0..8u32).map(|i| 2 * i).collect::<Vec<_>>());
+    assert_eq!(
+        read_words(h, buffer, 8),
+        (0..8u32).map(|i| 2 * i).collect::<Vec<_>>()
+    );
 
     // The receipt is single-use.
     let mut out = vec![0u8; 32];
@@ -466,7 +457,13 @@ fn buffers_roundtrip_and_a_completed_job_writes_its_result() {
         avm_gpu::service::rs_gpu_result(h, job, out.as_mut_ptr(), 32),
         32
     );
-    assert_eq!(out, read_words(h, buffer, 8).iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<_>>());
+    assert_eq!(
+        out,
+        read_words(h, buffer, 8)
+            .iter()
+            .flat_map(|w| w.to_le_bytes())
+            .collect::<Vec<_>>()
+    );
     assert_eq!(
         avm_gpu::service::rs_gpu_result(h, job, out.as_mut_ptr(), 32),
         avm_gpu::service::STALE
@@ -519,11 +516,7 @@ fn a_second_context_advances_while_the_first_job_is_pending() {
     let second_job = avm_gpu::service::service_test_submit(second, second_buffer, 3, 0);
     assert!(second_job > 0 && second_job != first_job);
     assert_eq!(
-        avm_gpu::service::service_test_publish(
-            second_job,
-            avm_gpu::service::COMPLETE,
-            &[4, 5, 6]
-        ),
+        avm_gpu::service::service_test_publish(second_job, avm_gpu::service::COMPLETE, &[4, 5, 6]),
         0
     );
     assert_eq!(
@@ -544,13 +537,7 @@ fn a_second_context_advances_while_the_first_job_is_pending() {
         avm_gpu::service::UNKNOWN_HANDLE
     );
     assert_eq!(
-        avm_gpu::service::rs_gpu_buffer_read(
-            first,
-            second_buffer,
-            0,
-            std::ptr::null_mut(),
-            0
-        ),
+        avm_gpu::service::rs_gpu_buffer_read(first, second_buffer, 0, std::ptr::null_mut(), 0),
         avm_gpu::service::UNKNOWN_HANDLE
     );
     // A pending job still quarantines its context.
@@ -565,7 +552,10 @@ fn a_second_context_advances_while_the_first_job_is_pending() {
     );
     assert_eq!(read_words(first, first_buffer, 2), vec![7, 8]);
     assert_eq!(avm_gpu::service::rs_gpu_buffer_free(first, first_buffer), 0);
-    assert_eq!(avm_gpu::service::rs_gpu_buffer_free(second, second_buffer), 0);
+    assert_eq!(
+        avm_gpu::service::rs_gpu_buffer_free(second, second_buffer),
+        0
+    );
     assert_eq!(avm_gpu::service::rs_gpu_close(first), 0);
     assert_eq!(avm_gpu::service::rs_gpu_close(second), 0);
 }
@@ -577,7 +567,10 @@ fn repeated_and_reordered_completion_events_keep_one_owner() {
     let h = open(&scratch.0, 0);
     let buffer = avm_gpu::service::rs_gpu_buffer_new(h, 3);
     let job = avm_gpu::service::service_test_submit(h, buffer, 3, 0);
-    assert_eq!(avm_gpu::service::rs_gpu_poll(h, job), avm_gpu::service::PENDING);
+    assert_eq!(
+        avm_gpu::service::rs_gpu_poll(h, job),
+        avm_gpu::service::PENDING
+    );
     assert_eq!(
         avm_gpu::service::service_test_publish(job, avm_gpu::service::CANCELLED, &[]),
         0
@@ -587,7 +580,10 @@ fn repeated_and_reordered_completion_events_keep_one_owner() {
         avm_gpu::service::service_test_publish(job, avm_gpu::service::COMPLETE, &[9, 9, 9]),
         avm_gpu::service::STALE
     );
-    assert_eq!(avm_gpu::service::rs_gpu_poll(h, job), avm_gpu::service::CANCELLED);
+    assert_eq!(
+        avm_gpu::service::rs_gpu_poll(h, job),
+        avm_gpu::service::CANCELLED
+    );
     let mut out = vec![0u8; 12];
     assert_eq!(
         avm_gpu::service::rs_gpu_result(h, job, out.as_mut_ptr(), 12),
@@ -611,7 +607,10 @@ fn stale_generation_and_forged_identities_are_refused() {
     );
     assert_eq!(avm_gpu::service::rs_gpu_close(h), 0);
     // The job belongs to a closed generation even though its number is live.
-    assert_eq!(avm_gpu::service::rs_gpu_poll(h, job), avm_gpu::service::STALE);
+    assert_eq!(
+        avm_gpu::service::rs_gpu_poll(h, job),
+        avm_gpu::service::STALE
+    );
     let mut out = vec![0u8; 8];
     assert_eq!(
         avm_gpu::service::rs_gpu_result(h, job, out.as_mut_ptr(), 8),
@@ -625,7 +624,10 @@ fn stale_generation_and_forged_identities_are_refused() {
         avm_gpu::service::rs_gpu_buffer_read(h, buffer, 0, out.as_mut_ptr(), 8),
         avm_gpu::service::STALE
     );
-    assert_eq!(avm_gpu::service::rs_gpu_close(h), avm_gpu::service::UNKNOWN_HANDLE);
+    assert_eq!(
+        avm_gpu::service::rs_gpu_close(h),
+        avm_gpu::service::UNKNOWN_HANDLE
+    );
     assert_eq!(
         avm_gpu::service::rs_gpu_poll(h, 987_654_321),
         avm_gpu::service::UNKNOWN_HANDLE
@@ -640,8 +642,14 @@ fn close_during_a_pending_job_is_refused() {
     let buffer = avm_gpu::service::rs_gpu_buffer_new(h, 2);
     let job = avm_gpu::service::service_test_submit(h, buffer, 2, 0);
     assert_eq!(avm_gpu::service::rs_gpu_close(h), avm_gpu::service::BUSY);
-    assert_eq!(avm_gpu::service::rs_gpu_poll(h, job), avm_gpu::service::PENDING);
-    assert_eq!(avm_gpu::service::rs_gpu_buffer_free(h, buffer), avm_gpu::service::BUSY);
+    assert_eq!(
+        avm_gpu::service::rs_gpu_poll(h, job),
+        avm_gpu::service::PENDING
+    );
+    assert_eq!(
+        avm_gpu::service::rs_gpu_buffer_free(h, buffer),
+        avm_gpu::service::BUSY
+    );
     assert_eq!(
         avm_gpu::service::service_test_publish(job, avm_gpu::service::COMPLETE, &[5, 6]),
         0
@@ -665,7 +673,10 @@ fn cancellation_keeps_the_buffer_quarantined_until_the_event() {
         avm_gpu::service::INVALID_ARGUMENT
     );
     // The request is not a release: the job still owns the buffer.
-    assert_eq!(avm_gpu::service::rs_gpu_poll(h, job), avm_gpu::service::PENDING);
+    assert_eq!(
+        avm_gpu::service::rs_gpu_poll(h, job),
+        avm_gpu::service::PENDING
+    );
     let mut out = vec![0u8; 16];
     assert_eq!(
         avm_gpu::service::rs_gpu_buffer_read(h, buffer, 0, out.as_mut_ptr(), 16),
@@ -675,7 +686,10 @@ fn cancellation_keeps_the_buffer_quarantined_until_the_event() {
         avm_gpu::service::service_test_publish(job, avm_gpu::service::CANCELLED, &[]),
         0
     );
-    assert_eq!(avm_gpu::service::rs_gpu_poll(h, job), avm_gpu::service::CANCELLED);
+    assert_eq!(
+        avm_gpu::service::rs_gpu_poll(h, job),
+        avm_gpu::service::CANCELLED
+    );
     assert_eq!(
         avm_gpu::service::rs_gpu_cancel(h, job, avm_gpu::service::CANCEL_WAIT),
         avm_gpu::service::STALE
@@ -697,7 +711,10 @@ fn a_timeout_is_terminal_and_returns_the_allocation() {
     );
     // A cancellation request is not a timeout: the job is still pending and
     // the buffer is still quarantined.
-    assert_eq!(avm_gpu::service::rs_gpu_poll(h, job), avm_gpu::service::PENDING);
+    assert_eq!(
+        avm_gpu::service::rs_gpu_poll(h, job),
+        avm_gpu::service::PENDING
+    );
     assert_eq!(
         avm_gpu::service::rs_gpu_buffer_free(h, buffer),
         avm_gpu::service::BUSY
@@ -840,11 +857,7 @@ fn a_result_never_observes_bytes_the_completion_has_not_copied() {
         Some(window.hook(Duration::from_secs(2))),
     );
     let publisher = std::thread::spawn(move || {
-        avm_gpu::service::service_test_publish(
-            job,
-            avm_gpu::service::COMPLETE,
-            &[11, 22, 33, 44],
-        )
+        avm_gpu::service::service_test_publish(job, avm_gpu::service::COMPLETE, &[11, 22, 33, 44])
     });
     window.wait_entered();
     let reader = std::thread::spawn({
@@ -879,11 +892,7 @@ fn one_receipt_is_claimed_by_exactly_one_reader() {
     let buffer = avm_gpu::service::rs_gpu_buffer_new(h, 4);
     let job = avm_gpu::service::service_test_submit(h, buffer, 4, 0);
     assert_eq!(
-        avm_gpu::service::service_test_publish(
-            job,
-            avm_gpu::service::COMPLETE,
-            &[5, 6, 7, 8]
-        ),
+        avm_gpu::service::service_test_publish(job, avm_gpu::service::COMPLETE, &[5, 6, 7, 8]),
         0
     );
 
@@ -948,7 +957,10 @@ fn a_destination_too_small_leaves_the_receipt_unclaimed() {
     // The refusal did not consume the receipt, so the same job is readable with
     // a large enough destination...
     let mut full = vec![0u8; 8];
-    assert_eq!(avm_gpu::service::rs_gpu_result(h, job, full.as_mut_ptr(), 8), 8);
+    assert_eq!(
+        avm_gpu::service::rs_gpu_result(h, job, full.as_mut_ptr(), 8),
+        8
+    );
     assert_eq!(words(full), vec![1, 2]);
     // ...exactly once.
     assert_eq!(
@@ -972,8 +984,7 @@ fn a_submission_that_raced_a_close_refuses_and_starts_no_worker() {
         h,
         Some(window.hook(Duration::from_secs(20))),
     );
-    let submitter =
-        std::thread::spawn(move || avm_gpu::service::rs_gpu_submit(h, buffer, 4, 0));
+    let submitter = std::thread::spawn(move || avm_gpu::service::rs_gpu_submit(h, buffer, 4, 0));
     window.wait_entered();
     // The submission has resolved the context and its buffer but has not been
     // admitted, so nobody holds the context: the close succeeds here.

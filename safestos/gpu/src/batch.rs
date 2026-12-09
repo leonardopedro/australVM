@@ -421,7 +421,9 @@ impl Artifacts {
     /// [`crate::validate::validate_wgsl`], so a lookup here is an executor's
     /// proof that the IR it is about to run was checked by this host.
     pub fn bundle(&self, ir_sha256: &str) -> Option<&KernelBundle> {
-        self.by_digest.get(ir_sha256).map(|artifact| &artifact.bundle)
+        self.by_digest
+            .get(ir_sha256)
+            .map(|artifact| &artifact.bundle)
     }
 }
 

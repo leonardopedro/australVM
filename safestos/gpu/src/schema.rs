@@ -56,13 +56,25 @@ pub enum Expr {
     #[serde(rename = "intrinsic")]
     Intrinsic { op: String, args: Vec<Expr> },
     #[serde(rename = "compare")]
-    Compare { op: String, left: Box<Expr>, right: Box<Expr> },
+    Compare {
+        op: String,
+        left: Box<Expr>,
+        right: Box<Expr>,
+    },
     #[serde(rename = "boolean")]
-    Boolean { op: String, left: Box<Expr>, right: Box<Expr> },
+    Boolean {
+        op: String,
+        left: Box<Expr>,
+        right: Box<Expr>,
+    },
     #[serde(rename = "not")]
     Not { value: Box<Expr> },
     #[serde(rename = "conditional")]
-    Conditional { condition: Box<Expr>, then: Box<Expr>, r#else: Box<Expr> },
+    Conditional {
+        condition: Box<Expr>,
+        then: Box<Expr>,
+        r#else: Box<Expr>,
+    },
     #[serde(rename = "call")]
     Call { helper: u32, args: Vec<Expr> },
 }
@@ -75,7 +87,11 @@ pub enum Stmt {
     #[serde(rename = "seq")]
     Seq { items: Vec<Stmt> },
     #[serde(rename = "if")]
-    If { condition: Expr, then: Box<Stmt>, r#else: Box<Stmt> },
+    If {
+        condition: Expr,
+        then: Box<Stmt>,
+        r#else: Box<Stmt>,
+    },
     #[serde(rename = "return")]
     Return { value: Expr },
 }

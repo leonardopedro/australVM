@@ -28,7 +28,10 @@ fn usage() -> i32 {
 }
 
 fn json_error(message: &str) -> i32 {
-    eprintln!("{}", serde_json::json!({ "status": "error", "message": message }));
+    eprintln!(
+        "{}",
+        serde_json::json!({ "status": "error", "message": message })
+    );
     1
 }
 
@@ -78,14 +81,25 @@ struct Recorded {
 
 fn read_bundle(dir: &str) -> Result<Recorded, String> {
     let path = Path::new(dir).join("bundle.json");
-    let text = std::fs::read_to_string(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-    let v: serde_json::Value = serde_json::from_str(&text).map_err(|e| format!("{} is not JSON: {e}", path.display()))?;
+    let text = std::fs::read_to_string(&path)
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let v: serde_json::Value =
+        serde_json::from_str(&text).map_err(|e| format!("{} is not JSON: {e}", path.display()))?;
     let schema = v.get("schema").and_then(|s| s.as_str()).unwrap_or("");
     if schema != "austral.gpu.mlir.v1" {
-        return Err(format!("{} is schema {schema:?}, not austral.gpu.mlir.v1", path.display()));
+        return Err(format!(
+            "{} is schema {schema:?}, not austral.gpu.mlir.v1",
+            path.display()
+        ));
     }
-    let arity = v.get("input_arity").and_then(|x| x.as_u64()).ok_or("bundle.json has no input_arity")? as usize;
-    let extent = v.get("extent").and_then(|x| x.as_u64()).ok_or("bundle.json has no extent")? as usize;
+    let arity = v
+        .get("input_arity")
+        .and_then(|x| x.as_u64())
+        .ok_or("bundle.json has no input_arity")? as usize;
+    let extent = v
+        .get("extent")
+        .and_then(|x| x.as_u64())
+        .ok_or("bundle.json has no extent")? as usize;
     let params = v
         .get("abi")
         .and_then(|a| a.get("params"))
@@ -96,7 +110,12 @@ fn read_bundle(dir: &str) -> Result<Recorded, String> {
         .and_then(|x| x.as_u64())
         .ok_or("bundle.json has no workgroup (the block size the module declares)")?
         as usize;
-    Ok(Recorded { arity, extent, params, workgroup })
+    Ok(Recorded {
+        arity,
+        extent,
+        params,
+        workgroup,
+    })
 }
 
 fn read_words(path: &str) -> Result<Vec<Vec<u32>>, String> {
@@ -114,11 +133,9 @@ fn read_words(path: &str) -> Result<Vec<Vec<u32>>, String> {
             .ok_or_else(|| format!("{path}: every input must be an array of words"))?;
         let mut r = Vec::with_capacity(words.len());
         for w in words {
-            r.push(
-                w.as_u64()
-                    .ok_or_else(|| "input words must be non-negative integers (u32 words)".to_string())?
-                    as u32,
-            );
+            r.push(w.as_u64().ok_or_else(|| {
+                "input words must be non-negative integers (u32 words)".to_string()
+            })? as u32);
         }
         out.push(r);
     }

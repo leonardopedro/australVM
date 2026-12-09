@@ -12,7 +12,7 @@
 //! has no user-controlled identifiers in this region (the mapper body is
 //! separate and already validated as KernelIR).
 
-use crate::reduce::{IDENTITY, ELEMENTS_PER_LANE, GROUP_ELEMENTS, SCRATCH_BYTES, Strategy, TILE};
+use crate::reduce::{Strategy, ELEMENTS_PER_LANE, GROUP_ELEMENTS, IDENTITY, SCRATCH_BYTES, TILE};
 
 fn count(haystack: &str, needle: &str) -> usize {
     haystack.matches(needle).count()
@@ -255,7 +255,9 @@ pub fn audit_for(operation: &str, wgsl: &str) -> Result<(), String> {
     match Strategy::from_operation(operation) {
         Some(Strategy::OnePerLane) => audit(wgsl),
         Some(Strategy::FourPerLane) => audit_x4(wgsl),
-        None => Err(format!("structural audit: unknown reduction operation {operation:?}")),
+        None => Err(format!(
+            "structural audit: unknown reduction operation {operation:?}"
+        )),
     }
 }
 
@@ -427,13 +429,23 @@ mod tests {
 
     #[test]
     fn refuses_a_per_lane_group_write() {
-        let broken = good().replacen("output0[wid.x] = scratch[0u];", "output0[lane] = scratch[0u];", 1);
-        assert!(audit(&broken).unwrap_err().contains("per-lane output write"));
+        let broken = good().replacen(
+            "output0[wid.x] = scratch[0u];",
+            "output0[lane] = scratch[0u];",
+            1,
+        );
+        assert!(audit(&broken)
+            .unwrap_err()
+            .contains("per-lane output write"));
     }
 
     #[test]
     fn refuses_a_swapped_binding_role() {
-        let broken = good().replacen("var<storage, read> input0", "var<storage, read_write> input0", 1);
+        let broken = good().replacen(
+            "var<storage, read> input0",
+            "var<storage, read_write> input0",
+            1,
+        );
         assert!(audit(&broken).unwrap_err().contains("input binding"));
     }
 }

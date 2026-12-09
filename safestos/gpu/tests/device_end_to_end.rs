@@ -9,8 +9,8 @@
 
 #![cfg(feature = "device")]
 
-use avm_gpu::schema::*;
 use avm_gpu::run::RunFailure;
+use avm_gpu::schema::*;
 use avm_gpu::{reference, validate};
 use std::path::{Path, PathBuf};
 
@@ -142,14 +142,12 @@ fn add_bundle_round_trips_through_the_device() {
     let loaded = avm_gpu::load_bundle(&scratch.0).expect("bundle loads");
     validate::validate_bundle(&loaded).expect("bundle validates");
 
-    let inputs = vec![
-        vec![0, 1, 2, u32::MAX, 65, 64],
-        vec![0, 2, 3, 1, 1, 0],
-    ];
-    let expected = reference::Evaluator::new(&loaded.bundle.kernel_ir, reference::Limits::default())
-        .unwrap()
-        .run(&inputs)
-        .unwrap();
+    let inputs = vec![vec![0, 1, 2, u32::MAX, 65, 64], vec![0, 2, 3, 1, 1, 0]];
+    let expected =
+        reference::Evaluator::new(&loaded.bundle.kernel_ir, reference::Limits::default())
+            .unwrap()
+            .run(&inputs)
+            .unwrap();
     assert_eq!(expected, vec![0, 3, 5, 0, 66, 64]);
 
     let selection = avm_gpu::device::Selection::default();
@@ -195,15 +193,9 @@ fn completion_hook_receives_the_readback_from_the_work_done_event() {
     let inputs = vec![vec![1, 2, 3, 4], vec![10, 20, 30, 40]];
     let selection = avm_gpu::device::Selection::default();
     let (sender, receiver) = std::sync::mpsc::channel();
-    match avm_gpu::run::run_with_completion(
-        &loaded,
-        &inputs,
-        true,
-        &selection,
-        move |words| {
-            let _ = sender.send(words.to_vec());
-        },
-    ) {
+    match avm_gpu::run::run_with_completion(&loaded, &inputs, true, &selection, move |words| {
+        let _ = sender.send(words.to_vec());
+    }) {
         Ok(result) => {
             let published = receiver
                 .try_recv()

@@ -86,8 +86,8 @@ pub fn program_text(operation: &str, ir: &KernelIr) -> Result<String, String> {
 }
 
 fn read_limited(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
-    let metadata = std::fs::metadata(path)
-        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let metadata =
+        std::fs::metadata(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     if metadata.len() > limit {
         return Err(format!(
             "{} is {} bytes, over the {}-byte limit",
@@ -114,14 +114,20 @@ pub fn load_reduce(dir: &Path) -> Result<LoadedReduction, String> {
     let bundle: ReduceBundle = serde_json::from_slice(&bytes)
         .map_err(|e| format!("reduce.json does not match {SCHEMA}: {e}"))?;
     let wgsl_bytes = read_limited(&wgsl_path, crate::artifact::MAX_ARTIFACT_BYTES)?;
-    let wgsl = String::from_utf8(wgsl_bytes)
-        .map_err(|e| format!("reduce.wgsl is not UTF-8: {e}"))?;
+    let wgsl =
+        String::from_utf8(wgsl_bytes).map_err(|e| format!("reduce.wgsl is not UTF-8: {e}"))?;
 
     if bundle.schema != SCHEMA {
-        return Err(format!("reduce.json schema is {}, expected {SCHEMA}", bundle.schema));
+        return Err(format!(
+            "reduce.json schema is {}, expected {SCHEMA}",
+            bundle.schema
+        ));
     }
     if bundle.backend != BACKEND {
-        return Err(format!("reduce.json backend is {}, expected {BACKEND}", bundle.backend));
+        return Err(format!(
+            "reduce.json backend is {}, expected {BACKEND}",
+            bundle.backend
+        ));
     }
     let strategy = reduce::Strategy::from_operation(&bundle.operation).ok_or_else(|| {
         format!(

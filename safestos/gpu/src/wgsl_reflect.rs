@@ -65,7 +65,9 @@ fn scalar_uint_width(inner: &TypeInner) -> Option<u32> {
             width,
         }) =>
         // Naga records the width in bytes; the reflection records bits.
-        Some(u32::from(*width) * 8),
+        {
+            Some(u32::from(*width) * 8)
+        }
         _ => None,
     }
 }
@@ -320,9 +322,7 @@ fn reflect_module(module: &Module, input_arity: u32) -> Result<Reflection, Strin
         }
     };
     let comparison = comparison_name(op).ok_or_else(|| {
-        format!(
-            "comparison {op:?} is not the reflected clamp shape (> or < only)"
-        )
+        format!("comparison {op:?} is not the reflected clamp shape (> or < only)")
     })?;
     if !matches!(helper.expressions[left], Expression::FunctionArgument(0)) {
         return Err("the helper compares something other than its parameter".to_string());
@@ -338,7 +338,10 @@ fn reflect_module(module: &Module, input_arity: u32) -> Result<Reflection, Strin
         ));
     }
     let low_handle = single_return_value(reject)?;
-    if !matches!(helper.expressions[low_handle], Expression::FunctionArgument(0)) {
+    if !matches!(
+        helper.expressions[low_handle],
+        Expression::FunctionArgument(0)
+    ) {
         return Err("the low branch does not return the parameter".to_string());
     }
 
@@ -488,11 +491,7 @@ pub fn reflect_ir(ir: &KernelIr) -> Result<Reflection, String> {
     let comparison = ir_comparison(op)?;
     let (param_index, literal) = match (left, right) {
         (Expr::Param { index }, Expr::U32 { value }) => (*index, value.clone()),
-        _ => {
-            return Err(
-                "kernel condition is not `<param> <cmp> <u32 literal>`".to_string()
-            )
-        }
+        _ => return Err("kernel condition is not `<param> <cmp> <u32 literal>`".to_string()),
     };
     let branch = match then_branch {
         Stmt::Return {
@@ -670,10 +669,7 @@ pub fn render(r: &Reflection, wgsl_sha256: &str, ir_sha256: &str) -> (String, St
         "-- This fragment is assembled after word.mm0 and clamp_source.mm0.".to_string(),
     ];
     let decls = [
-        format!(
-            "def wgsl_clamp (x: u32): u32 = $ {} x u100 $;",
-            r.operator
-        ),
+        format!("def wgsl_clamp (x: u32): u32 = $ {} x u100 $;", r.operator),
         "theorem wgsl_clamp_matches_ir (x: u32):".to_string(),
         "  $ ueq (wgsl_clamp x) (ir_clamp x) $;".to_string(),
         "theorem wgsl_inherits_source_bound (x: u32):".to_string(),
@@ -686,10 +682,7 @@ pub fn render(r: &Reflection, wgsl_sha256: &str, ir_sha256: &str) -> (String, St
         "-- the witness against the KernelIR is reflexivity and the bound is".to_string(),
         "-- PC02's meet lower bound. Under a reflected `ujoin` neither unifies: the".to_string(),
         "-- theorem follows the parsed comparison, not a recorded digest.".to_string(),
-        format!(
-            "def wgsl_clamp (x: u32): u32 = $ {} x u100 $;",
-            r.operator
-        ),
+        format!("def wgsl_clamp (x: u32): u32 = $ {} x u100 $;", r.operator),
         "pub theorem wgsl_clamp_matches_ir (x: u32):".to_string(),
         "  $ ueq (wgsl_clamp x) (ir_clamp x) $".to_string(),
         "  = '(ueq_refl);".to_string(),
