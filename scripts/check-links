@@ -14,6 +14,9 @@ Design notes:
     link);
   * external targets (http(s), mailto, protocol-relative) are skipped, since
     reachability of the wider web is not this repo's contract;
+  * a relative target that lands in a sibling checkout (`../unfer/...`) is a
+    known-external skip only when its exact path is in `KNOWN_EXTERNAL`, and
+    those skips are counted and printed rather than dropped;
   * membership is decided by git, not by the filename: tracked markdown plus
     untracked-but-not-ignored markdown is checked, and an ignored stray document
     (a scratch `engram.md` at the root, say) is not part of the contract, so its
@@ -39,6 +42,27 @@ SKIP_DIRS = {
     "dist", "result", ".direnv", "ol10", "vendor",
 }
 SCHEMES = ("http://", "https://", "mailto:", "ftp://", "//", "data:", "tel:", "file:")
+
+# Targets that point at a *sibling* checkout rather than at this repository.
+# They are part of the workspace and named by plans on purpose, so a lone
+# checkout reporting them missing is a finding about the checkout, not about
+# the document — `linkcheck.yml` materializes `unfer`/`timepiece` beside the
+# repository for exactly that reason, and a local run without them should not
+# be red for links CI resolves.
+#
+# The list is exact paths (not repository prefixes), so a *new* dangling link
+# into a sibling is still a finding: it has to be added here deliberately, and
+# it is there to be read as "this reference depends on a checkout that is not
+# this repository". Skipped entries are counted and printed, never silently
+# dropped, so "0 broken" cannot hide a sweeping skip. Paths are relative to the
+# repository's parent directory.
+KNOWN_EXTERNAL = {
+    # Reported by `repos/leonardopedro/suzuri/git/trees/main?recursive=1` as not
+    # present (2026-12-09): the plan document this repository's plans cite was
+    # not published to that tree. Kept as a skip because the citation is part of
+    # the workspace record, and printed so the stale reference stays visible.
+    "suzuri/PLAN_termux_avm_pkg.md",
+}
 
 # [text](target) and ![alt](target). The closing `)` is required (with an
 # optional "title"), because a destination containing whitespace —
@@ -182,6 +206,26 @@ def resolve(doc: Path, target: str, root: Path) -> Path | None:
     return (doc.parent / path_part).resolve()
 
 
+def external_name(resolved: Path, root: Path) -> str | None:
+    """The `KNOWN_EXTERNAL` key this target would match, or None.
+
+    A path inside the repository never matches, even when its first component
+    happens to share a sibling's name, and a path that is neither in the
+    repository nor one level beside it (`../../elsewhere`) does not either: the
+    list exists for sibling checkouts, not as a general escape.
+    """
+    try:
+        resolved.relative_to(root)
+        return None
+    except ValueError:
+        pass
+    try:
+        rel = resolved.relative_to(root.parent)
+    except ValueError:
+        return None
+    return str(rel) if rel.parts else None
+
+
 def main(argv: list[str]) -> int:
     root = Path(__file__).resolve().parent.parent
     docs = iter_markdown(root, argv)
@@ -190,6 +234,7 @@ def main(argv: list[str]) -> int:
         return 1
 
     broken: list[str] = []
+    known_external: list[str] = []
     total = 0
     external = 0
     for doc in docs:
@@ -208,6 +253,10 @@ def main(argv: list[str]) -> int:
                 continue
             total += 1
             if not resolved.exists():
+                name = external_name(resolved, root)
+                if name in KNOWN_EXTERNAL:
+                    known_external.append(name)
+                    continue
                 try:
                     shown = resolved.relative_to(root)
                 except ValueError:
@@ -215,6 +264,17 @@ def main(argv: list[str]) -> int:
                 broken.append(
                     f"{doc.relative_to(root)}:{lineno}: {target} -> {shown} (missing)"
                 )
+
+    # Printed even when everything else passes: these are references no
+    # checkout of this repository can resolve, and that has to be visible.
+    seen: dict[str, int] = {}
+    for name in known_external:
+        seen[name] = seen.get(name, 0) + 1
+    for name, count in sorted(seen.items()):
+        print(
+            f"check-links: known-external (sibling checkout): {name} "
+            f"({count} reference(s))"
+        )
 
     if broken:
         print(f"check-links: {len(broken)} broken link(s):", file=sys.stderr)
@@ -224,7 +284,8 @@ def main(argv: list[str]) -> int:
 
     print(
         f"check-links: OK — {len(docs)} document(s), {total} relative link(s) "
-        f"resolve ({external} external skipped)"
+        f"resolve ({external} external skipped, {len(known_external)} "
+        f"known-external not resolved)"
     )
     return 0
 
