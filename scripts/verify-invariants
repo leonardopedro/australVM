@@ -498,6 +498,21 @@ fi
 # contributed to any digest this run compares, so it must not fail the run.
 _cl_built="$repo_root/$_cl_rel"
 _cl_loaded="$repo_root/libaustral_cranelift_bridge.so"
+# A release build replaces this artifact by removing it and hard-linking the new
+# one, so a *presence* test can land inside that window exactly as a digest
+# sample can. Measured 2026-12-09 by holding the artifact aside for 1.2 s across
+# this line: a healthy tree printed `[gap] W5: loaded bridge is the release
+# artifact (one of the two copies is absent)`, which tells the reader a bridge is
+# missing when it is only being replaced. Re-sample the absence too, and let the
+# digest loop below decide what is really wrong once the file settles.
+_cl_present_tries=0
+while [ "$_cl_present_tries" -lt 3 ] &&
+      { [ ! -f "$_cl_built" ] || [ ! -f "$_cl_loaded" ]; }; do
+    sleep 1
+    _cl_present_tries=$((_cl_present_tries + 1))
+    [ "$_cl_present_tries" -eq 1 ] &&
+        echo "      note: a bridge copy was absent when sampled; re-sampled while the replacement settled" >&2
+done
 if [ -f "$_cl_built" ] && [ -f "$_cl_loaded" ]; then
     _cl_loaded_sha="$(sha256sum "$_cl_loaded" | awk '{print $1}')"
     _cl_built_now="$(sha256sum "$_cl_built" | awk '{print $1}')"
