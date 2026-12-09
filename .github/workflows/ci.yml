@@ -313,3 +313,38 @@ jobs:
       # negative anchor must refuse a proof citing the wrong axis's constant.
       - name: service_iso2mm0 verify (drift + mm0-rs + mm0-c + mutation anchor)
         run: python3 scripts/service_iso2mm0 verify
+  # ---------------------------------------------------------------------------
+  # U26: a real `cap-std` object cannot become a cell, and that limit is a
+  # measurement rather than a quotation. `scripts/capstd-probe` rebuilds
+  # `cap-std 3.4.6` from source, merges the archive with `ld -r`, requires
+  # `avce-from-object` to refuse the result (and writes no `.avce`), and
+  # translates a trivial object in the same run so "refused" cannot mean
+  # "refuses everything". `--selftest` points the same check at an accepting
+  # stub and at a wrong-message stub, each of which must be reported as a
+  # failure — a refusal check that cannot fail is a red job, not a green one.
+  # The same run prints the object's measured libc/std surface (undefined
+  # symbols by seam, TLS/TLSDESC, GOT, writable bytes, `.init_array`), which is
+  # what "a general libc/std sandbox" would have to carry.
+  #
+  # `--online` is the CI counterpart of the probe's default offline build: a
+  # warm development host resolves from its cache, a cold runner has none.
+  # A registry that cannot be reached is exit 3 (`[gap]`), so it fails the step
+  # instead of reading as a pass.
+  # ---------------------------------------------------------------------------
+  capstd-probe:
+    name: cap-std refusal (U26)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87  # dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@49a0bdc70d2e1b713ca9e2869b211fcce03d3c1c  # Swatinem/rust-cache@v2
+        with:
+          workspaces: safestos/pkg
+      # The probe resolves the translator the way the gates resolve the bridge:
+      # `safestos/pkg/target/release/avce-from-object`, which is exactly where
+      # this builds it.
+      - name: build the translator (avce-from-object)
+        run: cargo build --release -p avm-exec --bins --manifest-path safestos/pkg/Cargo.toml
+      - name: cap-std refusal, selftest and measured sandbox surface
+        run: scripts/capstd-probe --selftest --online

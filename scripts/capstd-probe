@@ -33,17 +33,30 @@
 # reported as `[FAIL]` with exit 1, so the check cannot pass by being unable
 # to fail. The crate is built once either way.
 #
-# Usage: scripts/capstd-probe [--selftest] [--dir DIR] [--keep]
+# Besides the refusal, the same merged object measures the surface a general
+# libc/std sandbox would have to carry: its undefined libc/libgcc symbols
+# (filesystem, network, process, pthread, unwinding), its TLS symbols with
+# TLSDESC relocations, its GOT relocations, and its writable data including
+# `.init_array`. Those counts are printed and required to be non-zero, so
+# "the refusal is structural" is re-derived instead of quoted.
+#
+# The crate build is `--offline` by default (the development host has a warm
+# registry and an index refresh never completes there); a cold CI runner has
+# no registry, so it passes `--online`.
+#
+# Usage: scripts/capstd-probe [--selftest] [--online] [--dir DIR] [--keep]
 set -u
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
 scratch="${TMPDIR:-/tmp}/australvm-capstd-probe"
 selftest=0
 keep=0
+online=0
 
 while [ $# -gt 0 ]; do
     case "$1" in
         --selftest) selftest=1 ;;
+        --online) online=1 ;;
         --keep) keep=1 ;;
         --dir)
             shift
@@ -51,7 +64,7 @@ while [ $# -gt 0 ]; do
             scratch="$1"
             ;;
         -h|--help)
-            sed -n '2,45p' "$0" | sed 's/^# \{0,1\}//'
+            sed -n '2,/^set -u$/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'
             exit 0
             ;;
         *)
@@ -106,7 +119,7 @@ edition = "2021"
 crate-type = ["staticlib"]
 
 [dependencies]
-cap-std = "3.4.6"
+cap-std = "=3.4.6"
 
 [profile.release]
 panic = "abort"
@@ -127,11 +140,17 @@ pub extern "C" fn main(dir: i64) -> i64 {
 }
 EOF
 
-echo "== build (cargo build --release --offline)"
-if ! build_out="$(cd "$scratch" && cargo build --release --offline 2>&1)"; then
-    # An offline registry that lacks cap-std is a gap; a broken build is not.
-    if grep -qE 'no matching package|failed to (select|load|get) .*registry|--offline' <<<"$build_out"; then
-        gap "cap-std 3.4.6 is not in the offline registry: $(tail -1 <<<"$build_out")"
+if [ "$online" = 1 ]; then
+    echo "== build (cargo build --release)"
+    build_cmd=(cargo build --release)
+else
+    echo "== build (cargo build --release --offline)"
+    build_cmd=(cargo build --release --offline)
+fi
+if ! build_out="$(cd "$scratch" && "${build_cmd[@]}" 2>&1)"; then
+    # A registry without cap-std is a gap; a broken build is not.
+    if grep -qE 'no matching package|failed to (select|load|get) .*registry|requires the .* feature' <<<"$build_out"; then
+        gap "cap-std 3.4.6 could not be resolved: $(tail -1 <<<"$build_out")"
     fi
     echo "[FAIL] capstd-probe: the cap-std crate did not build" >&2
     printf '%s\n' "$build_out" >&2
@@ -162,6 +181,33 @@ read_only=$(awk '$1 ~ /^\[[0-9]+\]$/ { if ($8 ~ /A/ && $8 !~ /W/ && $8 !~ /X/) n
 echo "  [ok] $functions functions, $tls TLS symbols, $undefined undefined symbols, $writable writable and $read_only read-only allocatable sections"
 if [ "$functions" -eq 0 ] || [ "$tls" -eq 0 ] || [ "$writable" -eq 0 ] || [ "$read_only" -eq 0 ]; then
     echo "[FAIL] capstd-probe: the merged object is not the std-shaped object the claim is about" >&2
+    exit 1
+fi
+
+# The requirement inventory behind "a general libc/std sandbox": what the
+# merged object asks a host to provide. Measured from the same object, never
+# listed by hand. The class counts are overlapping "of which" subsets of the
+# total, not a partition — a symbol may serve more than one seam (e.g.
+# `posix_spawnp` is both process and a libc entry point).
+imports_list=$(readelf -sW "$merged" | awk '$7 == "UND" && $8 != "" { print $8 }' |
+    sed 's/@.*//' | sort -u)
+imports=$(grep -c . <<<"$imports_list")
+class_count() { grep -cE "$1" <<<"$imports_list" || true; }
+fs=$(class_count '^(open|open64|openat64|read|readv|pread64|preadv|write|writev|pwrite64|pwritev|close|dup|dup2|pipe2|lseek64|fstat64|lstat64|stat64|statx|fstatat64|fchmod|fchmodat|fchown|lchown|fdatasync|fsync|ftruncate64|futimens|utimensat|flock|fcntl|ioctl|dirfd|fdopendir|opendir|readdir64|closedir|getcwd|chdir|chmod|chown|chroot|mkdir|mkfifo|rmdir|unlink|unlinkat|rename|renameat|linkat|symlink|readlink|realpath|copy_file_range|sendfile64|splice)$')
+net=$(class_count '^(socket|socketpair|bind|listen|accept4|connect|send|sendmsg|sendto|recv|recvmsg|recvfrom|getsockname|getpeername|getsockopt|setsockopt|shutdown|getaddrinfo|freeaddrinfo|gai_strerror)$')
+proc=$(class_count '^(fork|execvp|posix_spawnp|posix_spawnattr_.*|posix_spawn_file_actions_.*|waitpid|waitid|kill|killpg|getpid|getppid|gettid|getuid|setuid|setgid|setgroups|setpgid|setsid|pause|pidfd_.*|_exit|exit|abort|signal|sigaction|sigaddset|sigemptyset|sigaltstack|sched_yield|sched_getaffinity)$')
+pthread=$(class_count '^pthread_.*$')
+unwind=$(class_count '^_Unwind_.*$')
+writable_bytes=$(awk '$1 ~ /^\[[0-9]+\]$/ { if ($8 ~ /A/ && $8 ~ /W/) n += strtonum("0x" $6) } END { print n + 0 }' <<<"$sections")
+init_arrays=$(awk '$1 ~ /^\[[0-9]+\]$/ { if ($2 ~ /^\.init_array/) n++ } END { print n + 0 }' <<<"$sections")
+reloc_types=$(readelf -rW "$merged" | awk '/^[0-9a-f]+ / { print $3 }' | sort -u | grep -c .)
+tlsdesc=$(readelf -rW "$merged" | awk '/^[0-9a-f]+ / { print $3 }' | grep -c TLSDESC)
+got=$(readelf -rW "$merged" | awk '/^[0-9a-f]+ / { print $3 }' | grep -cE 'GOT_(PAGE|LO12)')
+echo "  [ok] sandbox surface: $imports undefined symbols (fs $fs, net $net, process/exec $proc, pthread $pthread, unwind $unwind), $tls TLS symbols, $tlsdesc TLSDESC and $got GOT relocations across $reloc_types types, $writable_bytes writable bytes in $writable sections sections, $init_arrays .init_array sections"
+if [ "$imports" -eq 0 ] || [ "$fs" -eq 0 ] || [ "$net" -eq 0 ] || [ "$proc" -eq 0 ] ||
+    [ "$pthread" -eq 0 ] || [ "$unwind" -eq 0 ] || [ "$tlsdesc" -eq 0 ] || [ "$got" -eq 0 ] ||
+    [ "$writable_bytes" -eq 0 ] || [ "$init_arrays" -eq 0 ]; then
+    echo "[FAIL] capstd-probe: the sandbox surface is not the std-shaped one the claim is about" >&2
     exit 1
 fi
 
@@ -235,4 +281,4 @@ if [ "$selftest" = 1 ]; then
     done
 fi
 
-echo "[pass] capstd-probe: a real cap-std object ($size B, $functions functions, $tls TLS, $undefined undefined, $writable writable / $read_only read-only allocatable sections) is refused by avce-from-object, while a trivial object translates"
+echo "[pass] capstd-probe: a real cap-std object ($size B, $functions functions, $tls TLS, $undefined undefined, $writable writable / $read_only read-only allocatable sections) is refused by avce-from-object, while a trivial object translates; its sandbox surface is $fs fs / $net net / $proc process / $pthread pthread / $unwind unwind symbols, $tlsdesc TLSDESC and $got GOT relocations, $init_arrays .init_array sections"

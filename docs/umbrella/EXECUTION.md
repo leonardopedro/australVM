@@ -2362,9 +2362,13 @@ the build had configured out (`cannot find function
 the capstd-disabled stub build skips it. Measured: `cargo test --offline
 --no-default-features --features test-stubs --test capstd_tests` → 6 passed,
 including `capstd_stub_returns_error`, 0 failed (2026-12-08, aarch64). The
-capstd-*enabled* suite (`SUITE_CAPSTD`) still cannot run offline here (uncached
-`cap-primitives`), so the enabled half remains an explained gap. `FS07`'s
-removed/renamed-root cases remain.
+capstd-*enabled* suite (`SUITE_CAPSTD`) now runs offline too — the registry
+carries `cap-primitives`, which the dependency graph of `scripts/capstd-probe`
+pulled. Measured, both profiles: `cargo test --offline [--release]
+--no-default-features --features test-stubs,capstd --test capstd_tests` →
+**6 passed**, 0 failed, the count the harness pins, so the gap note is retired
+rather than carried. `FS07`'s removed/renamed-root cases landed in U19's plan
+entry (`18 passed`, 2026-12-08).
 
 ## U20 — bounded network capabilities (2026-11-26)
 
@@ -4367,12 +4371,14 @@ back through the table (`x0=97`). The same data path on x86_64 is
 `RustStrX86.rs`: rustc uses `lea reg, [rip + .lit]`, so the literal arrives as
 `R_X86_64_PC32` (`X86PCRel4`, addend `-4`). It is 1 280 B built for
 `x86_64-linux-android` — the only x86_64 core this toolchain carries, and a
-plain SysV `ET_REL` object with no C-library dependency — translates to
-`arch=x86_64 functions=1 data=1 imports=0 relocations=1`, becomes a 7 638 B
-cell that links with `symbols=2`, and the disp32 patch is pinned
-host-independently by `x86_pcrel32_reaches_a_data_symbol` (asserting
-`S + A - P`). `run-rust.sh` exits 0, but the execution half is a `[gap]` off
-x86_64: `cps_worker` is host-native and this host is aarch64.
+plain SysV `ET_REL` object with no C-library dependency. It carries **two**
+literals (`"probe.txt"`, `".lock"`), so it measures more than one data symbol:
+translates to `arch=x86_64 functions=1 data=2 imports=0 relocations=2`, becomes
+a 7 785 B cell that links with `symbols=3`, i.e. two PC32 fields each naming
+distinct `.rodata`, and the patch is pinned host-independently by
+`x86_pcrel32_reaches_a_data_symbol` (asserting `S + A - P`). On x86_64 the
+entry reads both first bytes and returns `'p' + '.'` = 158; that execution is
+a `[gap]` here: `cps_worker` is host-native and this host is aarch64.
 
 **Still open:** GOT-mediated data, mutable data (`.data`, `.bss`) and TLS, and
 an `ADRP` target more than ±4 GiB away.
@@ -4403,7 +4409,32 @@ requires the object to have functions, TLS and writable sections, requires
 translators (one accepting, one refusing with other text) to fail that check.
 A missing tool or an offline registry without `cap-std` is a `[gap]` (exit 3),
 never a pass. Re-measured here: `scripts/capstd-probe --selftest` → `[pass]`, the
-counts above, refusal at the alias and both mutants rejected.
+counts above, refusal at the alias and both mutants rejected. The probe runs in
+CI (`.github/workflows/ci.yml`, job `capstd-probe`) with `--online`, because a
+cold runner has no offline registry; the crate is pinned `=3.4.6` there.
+
+#### What a general libc/std sandbox would have to carry (measured 2026-12-08)
+
+The same merged object answers the question instead of the plan asserting it.
+`scripts/capstd-probe` prints this surface on every run and requires each class
+to be non-zero, so the numbers below cannot rot into a claim about an object
+that no longer has the property:
+
+| requirement | measured on the `ld -r` object |
+| --- | --- |
+| **libc entry points** | **178** undefined symbols; of which **57** filesystem (`open`, `read`, `fstatat`, `chdir`, `ioctl`, …), **20** network (`socket`, `connect`, `getaddrinfo`, …), **39** process/exec (`fork`, `execvp`, `posix_spawn*`, `kill`, `sigaction`, `chroot`, `setuid`, …, overlapping classes), **14** pthread, **12** `_Unwind_*`, plus `dlsym`, `dl_iterate_phdr`, `syscall`, `mmap64`, `mprotect`, `__errno_location`, `environ`, `__dso_handle` |
+| **dynamic TLS** | **18** TLS symbols (`std::thread::current`, `panic_count`, `RandomState` keys, …) and **212** TLSDESC relocations (4 kinds × 53) — a thread pointer, a per-thread block and a TLSDESC resolver |
+| **writable, initialised data** | **50 088** writable bytes across **971** sections, including **2** `.init_array` sections — a writable copy per load and initialisers that run before entry |
+| **GOT indirection** | **1 572** GOT relocations (787 `ADR_GOT_PAGE` + 785 `LD64_GOT_LO12_NC`) among **19** relocation types — a GOT slot is a pointer written at load, which the read-only cell data plan does not have |
+| **an alias-free symdef view** | `ld -r` makes `CString::into_c_string` and `into_boxed_c_str` share one range; a flat symdef table cannot describe that, so a loader would need per-object cells (no `ld -r`) or a real section/symbol table with aliases |
+| **supervisor operations** | `fork`, `execvp`, `posix_spawn*`, `kill`, `chroot`, `setuid`/`setgid`/`setgroups`, `setsid`, `pause`, `pidfd_*` are in the 39 process entries; the LFI verifier refuses supervisor instructions, so these must be absent, refused at load, or re-expressed as capability-checked host calls (the `au_cap_*` model) |
+
+The first three rows are why the answer is a sandbox and not a translator fix:
+the object asks the host for process-wide, mutable and per-thread state that a
+cell's read-only image and symbol-grant ABI do not have. The last two are why
+the same object is also refused statically, before any of that state matters.
+This is a measurement of *one* crate on *one* host; it is not a claim that any
+`cap-std` object needs exactly these counts.
 
 ### U27 — platform metadata validated per fact; two-host parity not measured (2026-12-06)
 

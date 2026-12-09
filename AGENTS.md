@@ -177,10 +177,17 @@ shell, so the `nix-shell -p python3 --run …` wrapper is part of each command:
   object to carry functions, TLS and writable/read-only allocatable sections.
   A trivial object must translate in the same run, so "refused" cannot mean
   "refuses everything"; `--selftest` requires an accepting stub and a
-  wrong-message stub to fail the check. Exit 0 refused-with-control, 1 a claim
-  failed, 3 a missing tool or an offline registry without `cap-std` (`[gap]`).
-  This is the measurement behind the U26 cap-std limit, not a re-quote of the
-  gitignored `target/capstd-probe`.
+  wrong-message stub to fail the check. It also measures the object's libc/std
+  surface (undefined symbols by seam, TLS/TLSDESC, GOT, writable bytes,
+  `.init_array`) and requires every class non-zero — the numbers behind "a
+  general libc/std sandbox would be needed" are re-derived, not quoted.
+  `--online` builds against a live registry (the CI job needs it; the default
+  stays `--offline` for a warm host) and the crate is pinned `=3.4.6`. Exit 0
+  refused-with-control, 1 a claim failed, 3 a missing tool or an unresolvable
+  `cap-std` (`[gap]`). Runs in CI (`.github/workflows/ci.yml`,
+  job `capstd-probe`, with `--selftest --online`). This is the measurement
+  behind the U26 cap-std limit, not a re-quote of the gitignored
+  `target/capstd-probe`.
 - `scripts/pkg-chain-report-check LOG_A LOG_B [--write DIR]` — the scheduled
   two-root chain job's assertions: the first log must be a build and the second
   a hydration at `work-a`/`work-b`, each stage's host and guest root must be its
