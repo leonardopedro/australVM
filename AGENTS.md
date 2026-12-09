@@ -231,6 +231,20 @@ shell, so the `nix-shell -p python3 --run …` wrapper is part of each command:
   how the 403 rate-limit wall appeared). The repo comes from `origin`.
   `python3` is not on the host PATH, so run it as
   `nix-shell -p python3 --run "scripts/ci-logs …"`.
+- `scripts/ci-artifact [NAME]` — downloads a GitHub Actions artifact through
+  the REST API and prints its files (`--dir` writes them instead), with
+  `GH_TOKEN` (or `GITHUB_TOKEN`) from the environment; a missing token is exit
+  2 with the export line, never an unauthenticated fallback. By default it
+  looks in the newest run on the current branch (`--repo OWNER/NAME`,
+  `--branch`, `--run <id>`, `--list`). `--all-runs` searches every run in the
+  repository via `/repos/{repo}/actions/artifacts`, whose `name` filter is an
+  exact match, and orders the response itself by `created_at` then `id` — the
+  endpoint does not return it sorted (measured 2026-12-09: the second
+  `capstd-probe` row was 43 s newer than the first, so taking the response
+  order fetches the older artifact). `--branch` narrows that search on
+  `workflow_run.head_branch`; `--run` together with `--all-runs` is a usage
+  error (exit 2). An expired or missing artifact is exit 1 and says to re-run
+  the job, since Actions keeps artifacts 90 days.
 - `scripts/au2mm0` — reflects an Austral kernel's obligations to integer
   polynomials and decides them twice (symbolic expansion + exact sampling),
   refusing `div`/`float` as a gap. `emit` writes
