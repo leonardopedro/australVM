@@ -2584,7 +2584,7 @@ EOF
             # `[pass] W3: quasi_rh_7_8 matches its approved statements`. Both
             # exit 2 and a `[gap]` row mean "cannot verify here" — an explained
             # gap, never a silent pass and never a refusal.
-            if false; then  # NEGATIVE CONTROL: the pre-fix branch
+            if printf '%s' "$_out" | grep -q '^\[gap\]'; then
                 printf '%s\n' "$_out" | sed 's/^/      /' >&2
                 gap "W3: $_stem could not be checked here (see the comparator's message above)"
             elif [ "$_rc" -eq 0 ]; then
