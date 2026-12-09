@@ -218,9 +218,35 @@ fn forbid_supervisor_calls(view: &CellView<'_>, arch: &str) -> Result<(), String
     match arch {
         "aarch64" => {
             let (words, _) = view.text[..code.len()].as_chunks::<4>();
+            // Every entry and every direct branch target is a place control
+            // reaches without falling through the word before it, so the
+            // straight-line provenance starts empty there. A target the scan
+            // cannot decode is simply not in the set (and the word it lands on
+            // is scanned on its own terms).
+            let mut resets: Vec<usize> = view
+                .symdefs
+                .iter()
+                .map(|s| s.offset as usize)
+                .filter(|&at| at < code.len())
+                .collect();
+            for (index, word) in words.iter().enumerate() {
+                if let Some((target, _)) = branch_target(u32::from_le_bytes(*word), index * 4) {
+                    if target >= 0 && (target as usize) < code.len() && target % 4 == 0 {
+                        resets.push(target as usize);
+                    }
+                }
+            }
+            // `provenance[r]` is the register `r` was copied from and the
+            // offset of the copy, while the block proves it. `None` is "not
+            // known to hold a named register", which admits the branch — the
+            // same verdict as before this pass existed.
+            let mut provenance: [Option<(usize, usize)>; 32] = [None; 32];
             for (index, word) in words.iter().enumerate() {
                 let offset = index * 4;
                 let word = u32::from_le_bytes(*word);
+                if resets.contains(&offset) {
+                    provenance = [None; 32];
+                }
                 let supervisor_call = match word & 0xFFE0_001F {
                     0xD400_0001 => Some("svc"),
                     0xD400_0002 => Some("hvc"),
@@ -280,7 +306,9 @@ fn forbid_supervisor_calls(view: &CellView<'_>, arch: &str) -> Result<(), String
                 // other word in the class is refused with its encoding, so a
                 // form nobody listed is not admitted by default. What the three
                 // admitted forms read is bounded too, where a register's
-                // contents can be named (see the `x18`/`x21` case below).
+                // contents can be named (see the `x18`/`x21` case below), and
+                // the block's `mov` copies are followed so a laundered copy of
+                // one of those registers is refused with it.
                 if word >> 25 == 0x6B {
                     let named = match word {
                         0xD69F_03E0 => Some("eret"),
@@ -305,23 +333,23 @@ fn forbid_supervisor_calls(view: &CellView<'_>, arch: &str) -> Result<(), String
                         // admitted: its contents are a value this decode cannot
                         // see, and the landing pads are what bound those.
                         let register = (word >> 5) & 0x1F;
-                        let why = match register {
-                            18 => Some(
-                                "x18 is the platform register this tree's register environment reserves",
-                            ),
-                            21 => Some(
-                                "x21 is where L5's pinned register holds the sandbox base at entry (a non-executable arena mapping)",
-                            ),
-                            _ => None,
+                        let form = match word & 0xFFFF_FC1F {
+                            0xD61F_0000 => "br",
+                            0xD63F_0000 => "blr",
+                            _ => "ret",
                         };
-                        if let Some(why) = why {
-                            let form = match word & 0xFFFF_FC1F {
-                                0xD61F_0000 => "br",
-                                0xD63F_0000 => "blr",
-                                _ => "ret",
-                            };
+                        if let Some(why) = named_register(register) {
                             return Err(refuse(format!(
                                 "{} contains `{form} x{register}` at offset {offset}: {why}, so the branch targets an address this scan never admitted",
+                                owner(offset)
+                            )));
+                        }
+                        // A copy of one of those registers carries the same
+                        // address, so the block's provenance is read here too.
+                        if let Some((origin, copied_at)) = provenance[register as usize] {
+                            let why = named_register(origin as u32).unwrap_or("a named register");
+                            return Err(refuse(format!(
+                                "{} contains `{form} x{register}` at offset {offset}: x{register} was copied from x{origin} at offset {copied_at} ({why}), so the branch targets an address this scan never admitted",
                                 owner(offset)
                             )));
                         }
@@ -355,6 +383,22 @@ fn forbid_supervisor_calls(view: &CellView<'_>, arch: &str) -> Result<(), String
                         )));
                     }
                 }
+                // Update what this word does to the block's provenance. A word
+                // the pass does not decode drops it rather than keep a copy
+                // alive across an instruction that may have overwritten it —
+                // the pass refuses only what it can prove.
+                match effect(word) {
+                    Some(Effect::Copy { dst, src }) => {
+                        provenance[dst] = if named_register(src as u32).is_some() {
+                            Some((src, offset))
+                        } else {
+                            provenance[src]
+                        };
+                    }
+                    Some(Effect::Writes { dst }) => provenance[dst] = None,
+                    Some(Effect::Inert) => {}
+                    None => provenance = [None; 32],
+                }
             }
         }
         "x86_64" => {
@@ -381,6 +425,77 @@ fn forbid_supervisor_calls(view: &CellView<'_>, arch: &str) -> Result<(), String
         }
     }
     Ok(())
+}
+
+/// The registers whose contents this tree defines, and why a branch through
+/// one is a jump to an address the scan never admitted.
+fn named_register(register: u32) -> Option<&'static str> {
+    match register {
+        18 => Some("x18 is the platform register this tree's register environment reserves"),
+        21 => Some(
+            "x21 is where L5's pinned register holds the sandbox base at entry (a non-executable arena mapping)",
+        ),
+        _ => None,
+    }
+}
+
+/// What a word does to the block's register provenance. Only the forms this
+/// pass decodes are named; anything else is `None`, which drops the block's
+/// provenance (never fails open on a register the word might overwrite).
+enum Effect {
+    /// `mov Xd, Xm` — `Xd` now holds whatever `Xm` held.
+    Copy { dst: usize, src: usize },
+    /// A decoded write to `dst`, which ends any copy that lived there.
+    Writes { dst: usize },
+    /// A word that writes no general-purpose register.
+    Inert,
+}
+
+/// Classify `word` for the copy-tracking pass. The masks are the A64 class
+/// bits of the data-processing forms whose destination is bits 4:0; every
+/// unmasked form is reported as undecoded on purpose.
+fn effect(word: u32) -> Option<Effect> {
+    // `mov Xd, Xm` is the `orr Xd, xzr, Xm` alias: fixed sf/opc/shift/N, a zero
+    // `imm6`, and `Rn` = 31. Checked before the logical group, which also
+    // matches the alias.
+    if word & 0xFFE0_FC00 == 0xAA00_0000 && (word >> 5) & 0x1F == 31 {
+        return Some(Effect::Copy {
+            dst: (word & 0x1F) as usize,
+            src: ((word >> 16) & 0x1F) as usize,
+        });
+    }
+    // `bl` and `blr` write the link register; the other branches write none.
+    if word & 0xFC00_0000 == 0x9400_0000 || word & 0xFFFF_FC1F == 0xD63F_0000 {
+        return Some(Effect::Writes { dst: 30 });
+    }
+    // b, cbz/cbnz, tbz/tbnz, b.cond, br, ret, and the system group's hints,
+    // barriers, PSTATE writes and `dc`/`ic` maintenance.
+    if word & 0xFC00_0000 == 0x1400_0000
+        || matches!(word & 0x7E00_0000, 0x3400_0000 | 0x3600_0000)
+        || word & 0xFF00_0000 == 0x5400_0000
+        || matches!(word & 0xFFFF_FC1F, 0xD61F_0000 | 0xD65F_0000)
+        || word & 0xFF00_0000 == 0xD500_0000
+    {
+        return Some(Effect::Inert);
+    }
+    let writes_rd = word & 0x1F80_0000 == 0x1100_0000 // add/sub (immediate)
+        || word & 0x1F20_0000 == 0x0B00_0000 // add/sub (shifted register)
+        || word & 0x1F20_0000 == 0x0B20_0000 // add/sub (extended register)
+        || word & 0x1F00_0000 == 0x0A00_0000 // logical (shifted register)
+        || word & 0x1F80_0000 == 0x1200_0000 // logical (immediate)
+        || word & 0x1F80_0000 == 0x1280_0000 // move wide
+        || word & 0x1F80_0000 == 0x1300_0000 // bitfield
+        || word & 0x1F80_0000 == 0x1380_0000 // extract
+        || word & 0x1FE0_0000 == 0x1A80_0000 // conditional select
+        || word & 0x1FE0_0000 == 0x1AC0_0000 // data-processing (2 source)
+        || word & 0x1F00_0000 == 0x1B00_0000 // data-processing (3 source)
+        || word & 0x1F00_0000 == 0x1000_0000; // adr/adrp
+    if writes_rd {
+        return Some(Effect::Writes {
+            dst: (word & 0x1F) as usize,
+        });
+    }
+    None
 }
 
 /// The target of a direct branch, as an instruction offset from the start of
@@ -693,6 +808,72 @@ mod tests {
             );
             verify_cell(&cell(&doc), &VerifyOptions::default())
                 .unwrap_or_else(|error| panic!("{word:#010x}: {error}"));
+        }
+    }
+
+    /// A copy of a named register carries the same address, so the block's
+    /// `mov` chains are followed: the bound is on what the register holds, not
+    /// only on the number the branch word names. Encodings assembled with
+    /// `aarch64-linux-gnu-as` (`mov x5, x21` = `0xaa1503e5`, `mov x6, x18` =
+    /// `0xaa1203e6`, `mov x7, x5` = `0xaa0503e7`).
+    #[test]
+    fn an_indirect_branch_through_a_copied_register_is_refused() {
+        for (words, form, origin) in [
+            (vec![BTI_C, 0xAA15_03E5, 0xD61F_00A0], "br x5", "x21"),
+            (vec![BTI_C, 0xAA12_03E6, 0xD63F_00C0], "blr x6", "x18"),
+            (
+                vec![BTI_C, 0xAA15_03E5, 0xAA05_03E7, 0xD65F_00E0],
+                "ret x7",
+                "x21",
+            ),
+        ] {
+            let doc = avce(
+                "aarch64",
+                vec![AvceFn {
+                    name: "main".to_string(),
+                    body: padded_body(&words),
+                    relocs: Vec::new(),
+                }],
+                vec![],
+            );
+            let refused = verify_cell(&cell(&doc), &VerifyOptions::default())
+                .expect_err("a branch through a copy of a named register has no target");
+            assert!(refused.starts_with(LFI_VERIFY), "{form}: {refused}");
+            assert!(
+                refused.contains(&format!("`{form}`")),
+                "{form}: the refusal must name the form and register: {refused}"
+            );
+            assert!(
+                refused.contains(&format!("copied from {origin}")),
+                "{form}: the refusal must say where the value came from: {refused}"
+            );
+        }
+    }
+
+    /// The pass is block-local, and says so by admitting the two places its
+    /// provenance ends: a word it does not decode, and control arriving at a
+    /// target. Neither may be read as a refusal, and neither may be read as a
+    /// check — the plan's “Not claimed” records the gap both leave open.
+    #[test]
+    fn a_copy_chain_ends_at_an_undecoded_word_or_a_branch_target() {
+        for words in [
+            // `mov x5, x21`; `ldr x5, [x0]`; `br x5` — the load is undecoded.
+            vec![BTI_C, 0xAA15_03E5, 0xF940_0005, 0xD61F_00A0],
+            // `mov x5, x21`; `b +4` (to the `br`); `br x5` — the branch lands
+            // on a new block, whose provenance starts empty.
+            vec![BTI_C, 0xAA15_03E5, 0x1400_0001, 0xD61F_00A0],
+        ] {
+            let doc = avce(
+                "aarch64",
+                vec![AvceFn {
+                    name: "main".to_string(),
+                    body: padded_body(&words),
+                    relocs: Vec::new(),
+                }],
+                vec![],
+            );
+            verify_cell(&cell(&doc), &VerifyOptions::default())
+                .expect("the block-local pass refuses only what it proves");
         }
     }
 

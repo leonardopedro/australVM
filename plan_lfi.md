@@ -154,11 +154,12 @@ device), and reconciled with
     other word in the class is refused with its encoding. Measured the same
     day: `verify.rs::the_branch_register_group_admits_only_calls_and_returns`
     admits `br x0`/`blr x16`/`ret` and refuses `eret`/`drps` by name;
-    `lfi-verify --selftest` now holds **21 cases (6 admitted, 15 refused)**
-    with five new fixtures (`indirect-branch-calls`, `eret-in-text`,
-    `drps-in-text`, and the two below for the register bound), and
+    `lfi-verify --selftest` now holds **24 cases (7 admitted, 17 refused)**
+    with eight new fixtures (`indirect-branch-calls`, `eret-in-text`,
+    `drps-in-text`, the two below for the register bound, and the three below
+    for the copy pass), and
     `scripts/lfi-aarch64-crosscheck` classifies them on its own
-    (`compared=18 clean=7 forbidden=9 leaves=2`, plus the real
+    (`compared=21 clean=8 forbidden=11 leaves=2`, plus the real
     `examples/lfi-ring` cell still clean, so neither refusal hits emitted
     text). Negative control measured in place: with the class condition
     replaced by `if false` the new test fails (the file restored from a copy,
@@ -181,8 +182,35 @@ device), and reconciled with
     scan on every comparable fixture. Negative control measured in place: with
     `x21`'s arm renumbered to a register the check never sees, the new test
     fails (the file restored from a copy, digest `f35892d3…` re-checked). This
-    bounds the *spelling* and not the register's provenance — `mov x9, x21; br
-    x9` is still admitted — which is what “Not claimed” under L4 now says.
+    bounds the *spelling*; the copy pass below carries the bound to the value
+    within a block, and “Not claimed” under L4 states where it stops.
+  - **L4 (indirect branches follow register copies, 2026-12-09):** the bound
+    above read only the number the branch word names, so `mov x9, x21; br x9`
+    was admitted. `verify.rs::forbid_supervisor_calls` now keeps a block-local
+    provenance table: a decoded `mov Xd, Xm` (`effect`'s `Copy`) sets
+    `provenance[dst]`, a decoded write (`Writes`) clears that register, any
+    word the pass does not decode (a load, a store, an unlisted form) drops the
+    whole block's provenance, and every entry and every direct-branch target
+    starts a new block (`resets`), so the pass never carries a copy across
+    control flow. A `br`/`blr`/`ret` through a register whose origin is `x18`
+    or `x21` is refused with the copy's offset and the origin's reason.
+    Measured the same day:
+    `verify.rs::an_indirect_branch_through_a_copied_register_is_refused`
+    refuses `mov x5, x21; br x5`, `mov x6, x18; blr x6` and the two-step
+    `mov x5, x21; mov x7, x5; ret x7`;
+    `a_copy_chain_ends_at_an_undecoded_word_or_a_branch_target` pins the two
+    places the pass stops (`ldr x5, [x0]` and a `b` whose target is the `br`),
+    so the admission is a stated limit rather than an accident. `--selftest`
+    holds **24 cases (7 admitted, 17 refused)** with three new fixtures
+    (`branch-through-copied-arena-base`,
+    `branch-through-copied-platform-register`, and
+    `branch-through-copied-other-register` admitted), and
+    `scripts/lfi-aarch64-crosscheck`'s disassembler follows the same `mov`
+    chain — `compared=21 clean=8 forbidden=11 leaves=2`, and the real
+    `examples/lfi-ring` cell is still clean, so the pass does not refuse text
+    this tree emits. Negative control measured in place: with the `x21` copy
+    origin renumbered, the new test fails (the file restored from a copy,
+    digest re-checked).
   - **L7 (staging built 2026-12-07; executor built 2026-12-08):** linking
     Rust+`cap-std` + Austral `.avm` cells into `cps_worker` + `avm-exec`
     `linker.rs`. The linker and provider admission are built and tested in
@@ -878,11 +906,17 @@ Done (elevated, 2026-12-05):
   barrier/immediate words and the branch targets are read the same way by an
   independent decoder; it does not prove the mask exhaustive over every
   system-register encoding.
-- Not claimed: property 5 does not *track* what an indirect branch reads. The
-  register bound above is a bound on the spelling: `x18` and `x21` are refused
-  by name, but a cell that copies `x21` into `x9` first, or loads the base from
-  its own data, branches through a register the decode cannot attribute and is
-  admitted. What bounds those is the rest of the tier: the text carries no
+- Not claimed: property 5 does not *track* what an indirect branch reads
+  beyond one straight-line block. The register bound refuses `x18` and `x21` by
+  name and the copy pass follows `mov` chains inside a block, so `mov x9, x21;
+  br x9` is now refused; but a cell that spills the value (`str`/`ldr`), passes
+  it through an instruction the pass does not decode, or carries it across a
+  branch target — both pinned as admitted by
+  `a_copy_chain_ends_at_an_undecoded_word_or_a_branch_target` — or loads the
+  base from its own data, branches through a register the decode cannot
+  attribute and is admitted. The pass refuses only what a block proves; it is
+  not a dataflow over the control-flow graph. What bounds those is the rest of
+  the tier: the text carries no
   supervisor call (property 4, every byte of it), every entry is a `bti c`
   landing pad (property 1), a cell has no capability that computes another
   mapping's address — the linker patches absolute provider addresses into the
@@ -895,12 +929,15 @@ Done (elevated, 2026-12-05):
   rather than a word it never read. That is the argument, not a decode, and the
   plan states it as such.
 Blocked:
-- Register-indirect branches (`br`/`blr`) are not tracked, per “Not claimed”
-  above: the two registers whose contents this tree defines are refused, but
-  the value's provenance is not. Closing that needs a feature the cell format
-  does not carry (a per-word target-free guarantee, e.g. hardware BTI on every
-  byte or a sandbox that faults a branch outside `PROT_BTI`-mapped text) or a
-  checked pass that tracks the copies — not another mask.
+- Register-indirect branches (`br`/`blr`) are not tracked *across* blocks, per
+  “Not claimed” above: the two registers whose contents this tree defines are
+  refused by name and the value's provenance is followed through `mov` copies
+  within one straight-line block, but a spill, an undecoded word or a branch
+  target drops it. Closing the rest needs a feature the cell format does not
+  carry (a per-word target-free guarantee, e.g. hardware BTI on every byte or a
+  sandbox that faults a branch outside `PROT_BTI`-mapped text) or a full
+  dataflow over the control-flow graph — a block-local pass, which now exists,
+  is not enough.
 
 ### L5 — LFI register/ABI adaptation (started)
 **Decision (2026-12-03): neither A nor B as stated — use Cranelift's own

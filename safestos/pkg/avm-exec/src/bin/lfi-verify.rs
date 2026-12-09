@@ -373,6 +373,34 @@ fn fixtures() -> Vec<Fixture> {
             vec![],
             Expect::Refuse("br x18"),
         ),
+        // A `mov` of a named register carries the same address, so the scan's
+        // block-local copy tracking refuses the laundered form too — and the
+        // same opcode through a copy of a register the tree says nothing about
+        // is still admitted, which is what keeps it a bound and not a ban.
+        single(
+            "branch-through-copied-arena-base",
+            "aarch64",
+            &[BTI_C, 0xAA15_03E5, 0xD61F_00A0], // mov x5, x21; br x5
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
+            "branch-through-copied-platform-register",
+            "aarch64",
+            &[BTI_C, 0xAA12_03E6, 0xD63F_00C0], // mov x6, x18; blr x6
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x18"),
+        ),
+        single(
+            "branch-through-copied-other-register",
+            "aarch64",
+            &[BTI_C, 0xAA00_03E5, 0xD61F_00A0], // mov x5, x0; br x5
+            vec![],
+            vec![],
+            Expect::Admit,
+        ),
         single(
             "unpadded-entry",
             "aarch64",

@@ -124,6 +124,12 @@ disassemble() {
             # the register form is forbidden here too.
             if ((m == "br" || m == "blr" || m == "ret") &&
                 ($(k + 1) == "x21" || $(k + 1) == "x18")) bad = 1
+            # A branch through a register the block copied one of those into
+            # names the same address, so the copy is followed here the way the
+            # scan follows it: `mov xD, xM` propagates the origin, and any
+            # other instruction drops what this side knew (the scan is
+            # block-local in the same way).
+            if ((m == "br" || m == "blr" || m == "ret") && (($(k + 1)) in copy)) bad = 1
             # The system group is an allowlist in the scan (`hints`, `barriers`,
             # `msr`-immediate, `dc`/`ic` maintenance), so every other system
             # mnemonic is forbidden here too. `at`, `sys`, `sysl` and `tlbi` are
@@ -142,6 +148,16 @@ disassemble() {
                 immediate = ($(k + 1) ~ /^#/ || $(k + 2) ~ /^#/)
                 if (!immediate) bad = 1
             }
+            tracked = 0
+            if (m == "mov" && $(k + 1) ~ /^x[0-9]+,$/) {
+                dst = $(k + 1); sub(/,/, "", dst)
+                src = $(k + 2)
+                if (src == "x21" || src == "x18") copy[dst] = src
+                else if (src in copy) copy[dst] = copy[src]
+                else delete copy[dst]
+                tracked = 1
+            }
+            if (!tracked) for (r in copy) delete copy[r]
             # A direct branch prints its target as a bare hex operand
             # (`b 0x44`, `cbz x0, 0x8c`, `b.eq 0x84  // b.none`). The first
             # such operand after the mnemonic, before any `//` comment, is the
