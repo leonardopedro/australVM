@@ -51,6 +51,12 @@
 # host — this aarch64 host reports that half as an explained gap, never as a
 # pass.
 #
+# An executor that cannot start at all (a loader error naming the worker, e.g.
+# a missing interpreter) is reported per executor step as `[gap]` as well, so
+# the translation, cell build and executor-free link checks still measure on
+# such a host; a cell that ran to the wrong value, or any other load refusal,
+# stays a failure.
+#
 # Two negative controls bound the translator: an ELF that is not a relocatable
 # object (the worker executable) is refused by name, and an object whose
 # relocations a flat cell cannot express (`BadReloc.rs` reads a GOT-mediated
@@ -82,6 +88,52 @@ pick() { # what, then candidates; print the first that exists
   done
   echo "run-rust.sh: no $what found (tried: $*)" >&2
   return 1
+}
+
+# Run one load with the executor and check the entry's x0. A load that fails
+# because the executor cannot start (the host's loader names the worker) is an
+# explained gap: the stages that need no executor still measure, and the gap is
+# never read as a pass. A cell that ran to the wrong value, or a load refused
+# for any other reason, is still a failure.
+LOAD_REPORT=
+LOAD_GAP=0
+expect_x0() { # expected label, then the load arguments
+  local expected=$1 label=$2
+  shift 2
+  local report status value
+  set +e
+  report=$("$AVM_PKG" --store "$WORK/store" load "$@" --exec "$AVM_EXEC" 2>&1)
+  status=$?
+  set -e
+  case $report in
+    *"$AVM_EXEC"*"cannot execute"*|*"$AVM_EXEC"*"required file not found"*|*"Exec format error"*)
+      if [ "$status" -ne 0 ]; then
+        printf '  [gap] %s: the executor cannot start on this host (%s)\n' \
+          "$label" "$(printf '%s\n' "$report" | head -1)"
+        LOAD_REPORT=
+        LOAD_GAP=1
+        return 0
+      fi
+      ;;
+  esac
+  if [ "$status" -ne 0 ]; then
+    printf '  [fail] %s: the load failed (exit %s)\n%s\n' \
+      "$label" "$status" "$report" >&2
+    return 1
+  fi
+  value=$(printf '%s' "$report" | grep -o 'x0=-\{0,1\}[0-9]*' | head -1 | cut -d= -f2)
+  if [ -z "$value" ]; then
+    printf '  [fail] %s: the load report carries no x0: %s\n' "$label" "$report" >&2
+    return 1
+  fi
+  if [ "$value" != "$expected" ]; then
+    printf '  [fail] %s: the cell executed to %s, expected %s\n%s\n' \
+      "$label" "$value" "$expected" "$report" >&2
+    return 1
+  fi
+  LOAD_REPORT=$report
+  LOAD_GAP=0
+  printf '  [ok] %s: x0=%s\n' "$label" "$value"
 }
 
 AVM_RUSTC=${AVM_RUSTC:-$(pick rustc "$(command -v rustc || true)")}
@@ -138,18 +190,13 @@ bytes=$(printf '%s' "$build" | sed -n 's/.*"cell_bytes":\([0-9]*\).*/\1/p')
 echo "  [ok] rust-const.avm ($bytes B), drv=$drv"
 
 echo "== execute (avm-pkg load --exec cps_worker)"
-report=$("$AVM_PKG" --store "$WORK/store" load "$WORK/rust-const.avm" \
-  --policy "$ALLOW" --base 0x10000000 --exec "$AVM_EXEC")
-value=$(printf '%s' "$report" | grep -o 'x0=-\{0,1\}[0-9]*' | head -1 | cut -d= -f2)
-[ -n "$value" ] || { echo "run-rust.sh: the load report carries no x0: $report" >&2; exit 1; }
-if [ "$value" != 42 ]; then
-  echo "  [fail] the cell executed to $value, main returns 42" >&2
-  printf '%s\n' "$report" >&2
-  exit 1
-fi
-printf '  [ok] main returned %s through cps_worker\n' "$value"
+expect_x0 42 "main returned through cps_worker" "$WORK/rust-const.avm" \
+  --policy "$ALLOW" --base 0x10000000
+report=$LOAD_REPORT
 
-if [ "${AVM_LFI_BTI:-}" = 1 ]; then
+if [ "$LOAD_GAP" = 1 ]; then
+  echo "  [gap] the bti posture is not measured: the entry did not run"
+elif [ "${AVM_LFI_BTI:-}" = 1 ]; then
   case $report in
     *"bti=on"*) echo "  [ok] the padded entry ran under PROT_BTI" ;;
     *"bti=off (requested but unavailable: "*)
@@ -199,29 +246,13 @@ CAP_READ=0x10400000
 mkdir -p "$WORK/caproot"
 printf 'hello world' > "$WORK/caproot/probe.txt"
 caproot=$(realpath "$WORK/caproot")
-report=$("$AVM_PKG" --store "$WORK/store" load "$WORK/rust-cap-read.avm" \
+expect_x0 11 "probe.txt read through the host" "$WORK/rust-cap-read.avm" \
   --policy "$ALLOW" --base 0x10000000 \
-  --cap-read "$CAP_READ" --cap-root "$caproot" --cap-name probe.txt \
-  --exec "$AVM_EXEC")
-value=$(printf '%s' "$report" | grep -o 'x0=-\{0,1\}[0-9]*' | head -1 | cut -d= -f2)
-if [ "$value" != 11 ]; then
-  echo "  [fail] the object read $value bytes, probe.txt holds 11" >&2
-  printf '%s\n' "$report" >&2
-  exit 1
-fi
-echo "  [ok] probe.txt read through the host: x0=11"
+  --cap-read "$CAP_READ" --cap-root "$caproot" --cap-name probe.txt
 
-report=$("$AVM_PKG" --store "$WORK/store" load "$WORK/rust-cap-read.avm" \
+expect_x0 -1 "a missing name was refused" "$WORK/rust-cap-read.avm" \
   --policy "$ALLOW" --base 0x10000000 \
-  --cap-read "$CAP_READ" --cap-root "$caproot" --cap-name missing.txt \
-  --exec "$AVM_EXEC")
-value=$(printf '%s' "$report" | grep -o 'x0=-\{0,1\}[0-9]*' | head -1 | cut -d= -f2)
-if [ "$value" != -1 ]; then
-  echo "  [fail] a name the root does not hold returned $value, the host must refuse it" >&2
-  printf '%s\n' "$report" >&2
-  exit 1
-fi
-echo "  [ok] a missing name was refused (x0=-1)"
+  --cap-read "$CAP_READ" --cap-root "$caproot" --cap-name missing.txt
 
 echo "== data region (a Rust string literal read from the cell)"
 # The name is this object's own `.rodata` literal, so the ADRP/ADD pair is a
@@ -246,17 +277,9 @@ build=$("$AVM_PKG" --store "$WORK/store" build "$WORK/RustStr.avce" \
 bytes=$(printf '%s' "$build" | sed -n 's/.*"cell_bytes":\([0-9]*\).*/\1/p')
 [ -n "$bytes" ] || { echo "run-rust.sh: build output unparsed: $build" >&2; exit 1; }
 echo "  [ok] rust-str.avm ($bytes B), drv=$strdrv"
-report=$("$AVM_PKG" --store "$WORK/store" load "$WORK/rust-str.avm" \
+expect_x0 11 "probe.txt named by the cell's .rodata literal" "$WORK/rust-str.avm" \
   --policy "$ALLOW" --base 0x10000000 \
-  --cap-read "$CAP_READ" --cap-root "$caproot" \
-  --exec "$AVM_EXEC")
-value=$(printf '%s' "$report" | grep -o 'x0=-\{0,1\}[0-9]*' | head -1 | cut -d= -f2)
-if [ "$value" != 11 ]; then
-  echo "  [fail] the cell's own literal read $value bytes, probe.txt holds 11" >&2
-  printf '%s\n' "$report" >&2
-  exit 1
-fi
-echo "  [ok] probe.txt named by the cell's .rodata literal: x0=11"
+  --cap-read "$CAP_READ" --cap-root "$caproot"
 
 echo "== data relocations (a pointer table in .rodata)"
 # The array entries are relative offsets between two data symbols, so this
@@ -280,15 +303,8 @@ build=$("$AVM_PKG" --store "$WORK/store" build "$WORK/RustPtrTable.avce" \
 bytes=$(printf '%s' "$build" | sed -n 's/.*"cell_bytes":\([0-9]*\).*/\1/p')
 [ -n "$bytes" ] || { echo "run-rust.sh: build output unparsed: $build" >&2; exit 1; }
 echo "  [ok] rust-ptr-table.avm ($bytes B), drv=$tabdrv"
-report=$("$AVM_PKG" --store "$WORK/store" load "$WORK/rust-ptr-table.avm" \
-  --policy "$ALLOW" --base 0x10000000 --exec "$AVM_EXEC")
-value=$(printf '%s' "$report" | grep -o 'x0=-\{0,1\}[0-9]*' | head -1 | cut -d= -f2)
-if [ "$value" != 97 ]; then
-  echo "  [fail] the table read $value, NAMES[0] starts with 'a' (97)" >&2
-  printf '%s\n' "$report" >&2
-  exit 1
-fi
-echo "  [ok] NAMES[0] read through the table: x0=97"
+expect_x0 97 "NAMES[0] read through the table" "$WORK/rust-ptr-table.avm" \
+  --policy "$ALLOW" --base 0x10000000
 
 echo "== x86_64 PC-relative data (two string literals through lea)"
 # The `x86_64` core is not installed for the host target here, so the object
@@ -339,15 +355,8 @@ else
   esac
   echo "  [ok] linked without an executor: both PC32 fields name .rodata symbols"
   if [ "$(uname -m)" = x86_64 ]; then
-    report=$("$AVM_PKG" --store "$WORK/store" load "$WORK/rust-str-x86.avm" \
-      --policy "$ALLOW" --base 0x10000000 --exec "$AVM_EXEC")
-    value=$(printf '%s' "$report" | grep -o 'x0=-\{0,1\}[0-9]*' | head -1 | cut -d= -f2)
-    if [ "$value" != 158 ]; then
-      echo "  [fail] the literals read $value, 'p'+'.' is 158" >&2
-      printf '%s\n' "$report" >&2
-      exit 1
-    fi
-    echo "  [ok] both literals read through lea: x0=158"
+    expect_x0 158 "both literals read through lea" "$WORK/rust-str-x86.avm" \
+      --policy "$ALLOW" --base 0x10000000
   else
     echo "  [gap] not executed: this host is $(uname -m), and cps_worker is host-native"
   fi
