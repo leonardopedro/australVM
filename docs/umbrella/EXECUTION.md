@@ -2415,7 +2415,7 @@ list, the address ranges, the deadline, or keep the same anchor; a new endpoint,
 range, dropped/lengthened deadline or changed anchor is refused with UK-4001.
 
 **Measured.** `cd safestos/cranelift && cargo test --offline
---no-default-features --features cedar,tier1-rs --lib net` → **14 passed**: the
+--no-default-features --features cedar,tier1-rs --lib net` → **15 passed**: the
 endpoint/cidr/PEM parsers; a policy with an endpoint but no range refusing a
 resolvable name; a handle without a policy never being issued; a denied endpoint
 whose listener counts **zero** accepted connections; an allowed loopback dial
@@ -2425,7 +2425,9 @@ accepts); TLS accepting a certificate for `127.0.0.1` under the granted CA and
 refusing the same CA's `good.test`-only certificate for that address as
 `CAP_ERR_TLS`, with no connection retained; ABI `rs_cap_net_open`/`dial`/
 `revoke`/`write` and `udp`/`listen`/`raw-socket` returning
-`CAP_ERR_UNSUPPORTED`; and the manifest swap test narrowing endpoints/ranges/
+`CAP_ERR_UNSUPPORTED`; a handle token from a sibling instance's generation
+refused (the reused socket token) while the issuing set still dials and reads
+`pong`; and the manifest swap test narrowing endpoints/ranges/
 deadline while refusing every widening direction; a resolver that does not
 answer releases the caller at the deadline while a real lookup still returns
 its addresses; and an executed HTTP redirect fixture where the second hop is a
@@ -2456,9 +2458,14 @@ module with no `net_ca` cannot use TLS at all. Only outbound TCP is represented.
 The project wiring is measured at the document/`InstanceCaps` level and by
 `cargo check` of the binary, not by a full project run that dials (no fixture
 project executes a network call yet); NET03's redirect is an executed loopback
-fixture, while a real proxy hop and a cross-instance socket-token reuse are not
-fixtured; NET05 is measured for handle revocation, not for a socket token reused
-by another instance.
+fixture, while a real proxy hop is not fixtured. NET05 (2026-12-09): every
+handle token is `(generation << 32) | index`, stamped from a process-wide
+counter, so a socket token reused by a sibling or reloaded instance (whose
+table also starts at 1) is refused by generation before the policy or the
+table is consulted; `net_tests::
+a_socket_token_from_another_instance_generation_is_refused` measures that (and
+that the issuing set's token still dials and reads `pong`), and the same test
+fails with the generation comparison disabled.
 
 ## U22 — a capability workflow example (bounded start, 2026-11-27)
 
@@ -4268,7 +4275,12 @@ machine and truncation).
 object, translates it to one 12-byte body with 0 imports and 0 relocations,
 builds a 7 487 B signed cell, and `load --exec cps_worker` reports
 `entry=main x0=42 … bti=off`; its control hands the translator the worker
-executable and requires the refusal to name `ET_REL`.
+executable and requires the refusal to name `ET_REL`. On a host whose
+`cps_worker` cannot start at all (measured 2026-12-09: a missing interpreter)
+the script reports each executor step as `[gap]` and still measures
+translation, cell build and the executor-free link checks — exit 0 with five
+executor steps, the bti posture and the x86 host half as `[gap]`, and
+`RustStrX86` still linked with `symbols=3`.
 
 Branch protection follows the CPS path's opt-in. The default object is
 unpadded and runs with `bti=off`; under `AVM_LFI_BTI=1` the script adds
@@ -4423,9 +4435,9 @@ that no longer has the property:
 | requirement | measured on the `ld -r` object |
 | --- | --- |
 | **libc entry points** | **178** undefined symbols; of which **57** filesystem (`open`, `read`, `fstatat`, `chdir`, `ioctl`, …), **20** network (`socket`, `connect`, `getaddrinfo`, …), **39** process/exec (`fork`, `execvp`, `posix_spawn*`, `kill`, `sigaction`, `chroot`, `setuid`, …, overlapping classes), **14** pthread, **12** `_Unwind_*`, plus `dlsym`, `dl_iterate_phdr`, `syscall`, `mmap64`, `mprotect`, `__errno_location`, `environ`, `__dso_handle` |
-| **dynamic TLS** | **18** TLS symbols (`std::thread::current`, `panic_count`, `RandomState` keys, …) and **212** TLSDESC relocations (4 kinds × 53) — a thread pointer, a per-thread block and a TLSDESC resolver |
+| **dynamic TLS** | **18** TLS symbols (`std::thread::current`, `panic_count`, `RandomState` keys, …) and, on aarch64, **212** TLSDESC relocations (4 kinds × 53) — a thread pointer, a per-thread block and a TLSDESC resolver |
 | **writable, initialised data** | **50 088** writable bytes across **971** sections, including **2** `.init_array` sections — a writable copy per load and initialisers that run before entry |
-| **GOT indirection** | **1 572** GOT relocations (787 `ADR_GOT_PAGE` + 785 `LD64_GOT_LO12_NC`) among **19** relocation types — a GOT slot is a pointer written at load, which the read-only cell data plan does not have |
+| **GOT indirection** | **1 572** aarch64 GOT relocations (787 `ADR_GOT_PAGE` + 785 `LD64_GOT_LO12_NC`) among **19** relocation types — a GOT slot is a pointer written at load, which the read-only cell data plan does not have |
 | **an alias-free symdef view** | `ld -r` makes `CString::into_c_string` and `into_boxed_c_str` share one range; a flat symdef table cannot describe that, so a loader would need per-object cells (no `ld -r`) or a real section/symbol table with aliases |
 | **supervisor operations** | `fork`, `execvp`, `posix_spawn*`, `kill`, `chroot`, `setuid`/`setgid`/`setgroups`, `setsid`, `pause`, `pidfd_*` are in the 39 process entries; the LFI verifier refuses supervisor instructions, so these must be absent, refused at load, or re-expressed as capability-checked host calls (the `au_cap_*` model) |
 
@@ -4434,7 +4446,12 @@ the object asks the host for process-wide, mutable and per-thread state that a
 cell's read-only image and symbol-grant ABI do not have. The last two are why
 the same object is also refused statically, before any of that state matters.
 This is a measurement of *one* crate on *one* host; it is not a claim that any
-`cap-std` object needs exactly these counts.
+`cap-std` object needs exactly these counts. `scripts/capstd-probe` classifies
+the relocation classes by architecture — an aarch64 object names them
+`TLSDESC`/`GOT_PAGE`, an x86_64 one `TPOFF`/`GOTPCREL` — and prints the host
+arch with the counts, so the CI job's x86_64 runner checks the same claim
+instead of aarch64's spelling (that spelling mismatch failed the job's first
+run on 2026-12-09).
 
 ### U27 — platform metadata validated per fact; two-host parity not measured (2026-12-06)
 

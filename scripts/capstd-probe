@@ -35,10 +35,13 @@
 #
 # Besides the refusal, the same merged object measures the surface a general
 # libc/std sandbox would have to carry: its undefined libc/libgcc symbols
-# (filesystem, network, process, pthread, unwinding), its TLS symbols with
-# TLSDESC relocations, its GOT relocations, and its writable data including
-# `.init_array`. Those counts are printed and required to be non-zero, so
-# "the refusal is structural" is re-derived instead of quoted.
+# (filesystem, network, process, pthread, unwinding), its TLS symbols and
+# thread-local relocations, its GOT relocations, and its writable data including
+# `.init_array`. Those counts are printed, and the classes every host must have
+# are required non-zero, so "the refusal is structural" is re-derived instead
+# of quoted; the GOT count is required on the host the recorded measurement was
+# made on (aarch64), because another ABI may spell the same reference
+# rip-relative or through its PLT.
 #
 # The crate build is `--offline` by default (the development host has a warm
 # registry and an index refresh never completes there); a cold CI runner has
@@ -201,12 +204,28 @@ unwind=$(class_count '^_Unwind_.*$')
 writable_bytes=$(awk '$1 ~ /^\[[0-9]+\]$/ { if ($8 ~ /A/ && $8 ~ /W/) n += strtonum("0x" $6) } END { print n + 0 }' <<<"$sections")
 init_arrays=$(awk '$1 ~ /^\[[0-9]+\]$/ { if ($2 ~ /^\.init_array/) n++ } END { print n + 0 }' <<<"$sections")
 reloc_types=$(readelf -rW "$merged" | awk '/^[0-9a-f]+ / { print $3 }' | sort -u | grep -c .)
-tlsdesc=$(readelf -rW "$merged" | awk '/^[0-9a-f]+ / { print $3 }' | grep -c TLSDESC)
-got=$(readelf -rW "$merged" | awk '/^[0-9a-f]+ / { print $3 }' | grep -cE 'GOT_(PAGE|LO12)')
-echo "  [ok] sandbox surface: $imports undefined symbols (fs $fs, net $net, process/exec $proc, pthread $pthread, unwind $unwind), $tls TLS symbols, $tlsdesc TLSDESC and $got GOT relocations across $reloc_types types, $writable_bytes writable bytes in $writable sections sections, $init_arrays .init_array sections"
+# Relocation classes are spelled per architecture: `aarch64` names its
+# thread-local relocations `TLSDESC`/`TLSGD` and its GOT ones
+# `GOT_PAGE`/`GOT_LO12`; `x86_64` names them `TPOFF`/`TLSGD` and
+# `GOTPCREL`. The claim is that thread-local and GOT-relative relocations
+# exist, so the patterns are that claim's architecture-neutral spelling and
+# the host arch is printed with the counts.
+machine=$(uname -m)
+tls_relocs=$(readelf -rW "$merged" | awk '/^[0-9a-f]+ / { print $3 }' | grep -cE '(TLS|TPOFF|DTP)')
+got=$(readelf -rW "$merged" | awk '/^[0-9a-f]+ / { print $3 }' | grep -c 'GOT')
+echo "  [ok] sandbox surface: $imports undefined symbols (fs $fs, net $net, process/exec $proc, pthread $pthread, unwind $unwind), $tls TLS symbols, $tls_relocs thread-local and $got GOT relocations across $reloc_types types on $machine, $writable_bytes writable bytes in $writable sections sections, $init_arrays .init_array sections"
+# GOT indirection is the aarch64 form of the recorded claim; another ABI may
+# spell the same reference rip-relative or through its PLT, so its count is
+# printed but the non-zero requirement stays on the host the measurement was
+# made on instead of being asserted as a cross-architecture fact.
+got_required=0
+case $machine in
+    aarch64|arm64) got_required=1 ;;
+esac
 if [ "$imports" -eq 0 ] || [ "$fs" -eq 0 ] || [ "$net" -eq 0 ] || [ "$proc" -eq 0 ] ||
-    [ "$pthread" -eq 0 ] || [ "$unwind" -eq 0 ] || [ "$tlsdesc" -eq 0 ] || [ "$got" -eq 0 ] ||
-    [ "$writable_bytes" -eq 0 ] || [ "$init_arrays" -eq 0 ]; then
+    [ "$pthread" -eq 0 ] || [ "$unwind" -eq 0 ] || [ "$tls_relocs" -eq 0 ] ||
+    [ "$writable_bytes" -eq 0 ] || [ "$init_arrays" -eq 0 ] ||
+    { [ "$got_required" = 1 ] && [ "$got" -eq 0 ]; }; then
     echo "[FAIL] capstd-probe: the sandbox surface is not the std-shaped one the claim is about" >&2
     exit 1
 fi
@@ -281,4 +300,4 @@ if [ "$selftest" = 1 ]; then
     done
 fi
 
-echo "[pass] capstd-probe: a real cap-std object ($size B, $functions functions, $tls TLS, $undefined undefined, $writable writable / $read_only read-only allocatable sections) is refused by avce-from-object, while a trivial object translates; its sandbox surface is $fs fs / $net net / $proc process / $pthread pthread / $unwind unwind symbols, $tlsdesc TLSDESC and $got GOT relocations, $init_arrays .init_array sections"
+echo "[pass] capstd-probe: a real cap-std object ($size B, $functions functions, $tls TLS, $undefined undefined, $writable writable / $read_only read-only allocatable sections) is refused by avce-from-object, while a trivial object translates; its sandbox surface is $fs fs / $net net / $proc process / $pthread pthread / $unwind unwind symbols, $tls_relocs thread-local and $got GOT relocations on $machine, $init_arrays .init_array sections"

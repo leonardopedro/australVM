@@ -178,7 +178,7 @@ shell, so the `nix-shell -p python3 --run …` wrapper is part of each command:
   A trivial object must translate in the same run, so "refused" cannot mean
   "refuses everything"; `--selftest` requires an accepting stub and a
   wrong-message stub to fail the check. It also measures the object's libc/std
-  surface (undefined symbols by seam, TLS/TLSDESC, GOT, writable bytes,
+  surface (undefined symbols by seam, TLS/thread-local, GOT, writable bytes,
   `.init_array`) and requires every class non-zero — the numbers behind "a
   general libc/std sandbox would be needed" are re-derived, not quoted.
   `--online` builds against a live registry (the CI job needs it; the default

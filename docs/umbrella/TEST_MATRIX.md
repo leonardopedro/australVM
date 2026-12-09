@@ -125,7 +125,7 @@ the `capstd` feature is not capability enforcement coverage.
 | NET02 | DNS answer/re-resolution changes to denied address | Check actual dial target under policy; denied marker untouched | U20 |
 | NET03 | HTTP redirect/proxy/socket reuse crosses authority | Policy reapplied at new destination; no unauthorized dial | U20 |
 | NET04 | TLS wrong name/cert, peer closes, connect/read timeout | Typed refusal/failure; no insecure fallback | U20 |
-| NET05 | Capability revoked on reconnect or another instance reuses socket token | Current owner/policy enforced per declared lifetime | U20/U18 |
+| NET05 | Capability revoked on reconnect or another instance reuses socket token | Every handle token carries a per-instance generation; a token reused by a sibling or reloaded instance is refused by generation | U20/U18 |
 | NET06 | Unsupported UDP/listen/raw-socket feature requested | Explicit refusal; no implicit ambient networking | U20 |
 
 ## Isolation, packaging and release behavior

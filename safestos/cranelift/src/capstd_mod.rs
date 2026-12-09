@@ -1136,8 +1136,28 @@ pub mod caps {
         /// instance may dial. `None` means it has no network authority at all;
         /// a `Net` handle is never issued without one.
         net: Option<std::sync::Arc<crate::netstd_mod::NetPolicy>>,
+        /// NET05: the generation stamped into every handle this set issues. A
+        /// token is only meaningful inside the set that issued it, so a handle
+        /// from a previous or sibling set is refused even when its table index
+        /// exists here (a reloaded or same-named instance starts its table at
+        /// 1 again, which would otherwise make a reused token resolve).
+        generation: u64,
         table: Mutex<Table>,
     }
+
+    /// NET05: the process-wide counter every capability set stamps into its
+    /// handles. No two sets share a generation, so the same table index in two
+    /// instances is two different tokens.
+    static NEXT_GENERATION: std::sync::atomic::AtomicU64 =
+        std::sync::atomic::AtomicU64::new(1);
+
+    fn next_generation() -> u64 {
+        NEXT_GENERATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst) & 0x7fff_ffff
+    }
+
+    /// The table-index part of a handle. The generation is the high 31 bits,
+    /// which keeps every token positive in the `i64` ABI.
+    const HANDLE_INDEX_MASK: u64 = 0xffff_ffff;
 
     impl InstanceCaps {
         /// Build the set for `module`, rooted at `state_dir`, with the historical
@@ -1247,6 +1267,7 @@ pub mod caps {
                 written: std::sync::atomic::AtomicU64::new(0),
                 revoked: std::sync::atomic::AtomicBool::new(false),
                 net: None,
+                generation: next_generation(),
                 table: Mutex::new(Table::default()),
             })
         }
@@ -1311,9 +1332,9 @@ pub mod caps {
             }
             let mut table = self.table.lock().unwrap_or_else(|e| e.into_inner());
             table.next += 1;
-            let id = table.next;
+            let index = table.next;
             table.handles.insert(
-                id,
+                index,
                 Handle {
                     kind,
                     owner: self.module.clone(),
@@ -1324,7 +1345,7 @@ pub mod caps {
                     revoked: false,
                 },
             );
-            Ok(id)
+            Ok((self.generation << 32) | index)
         }
 
         /// Open a host-approved root by index (0 is the state directory) with the
@@ -1391,13 +1412,29 @@ pub mod caps {
             }
         }
 
+        /// Split a handle into its issuing generation and table index. A token
+        /// from another set is refused by generation (NET05), even if this set's
+        /// table holds a handle at the same index.
+        fn split_handle(&self, handle: u64) -> Result<u64, String> {
+            let generation = handle >> 32;
+            if generation != self.generation {
+                return Err(format!(
+                    "capability handle {handle} was issued by instance generation {generation}, \
+                     this set is generation {}",
+                    self.generation
+                ));
+            }
+            Ok(handle & HANDLE_INDEX_MASK)
+        }
+
         /// Revoke one handle. It is refused before any syscall from then on; the
         /// descriptor closes when the last handle naming it is dropped.
         pub fn revoke(&self, handle: u64, caller: &str) -> Result<(), FsError> {
+            let index = self.split_handle(handle).map_err(FsError::Denied)?;
             let mut table = self.table.lock().unwrap_or_else(|e| e.into_inner());
             let entry = table
                 .handles
-                .get_mut(&handle)
+                .get_mut(&index)
                 .ok_or_else(|| FsError::Denied(format!("no capability handle {handle}")))?;
             if entry.owner != caller {
                 return Err(FsError::Denied(format!(
@@ -1481,10 +1518,11 @@ pub mod caps {
             want: Kind,
             f: impl FnOnce(&mut Handle) -> Result<T, String>,
         ) -> Result<T, String> {
+            let index = self.split_handle(handle)?;
             let mut table = self.table.lock().unwrap_or_else(|e| e.into_inner());
             let entry = table
                 .handles
-                .get_mut(&handle)
+                .get_mut(&index)
                 .ok_or_else(|| format!("no capability handle {handle}"))?;
             if entry.owner != caller {
                 return Err(format!(
@@ -1523,10 +1561,11 @@ pub mod caps {
                     self.module
                 )));
             }
+            let index = self.split_handle(handle).map_err(FsError::Denied)?;
             let table = self.table.lock().unwrap_or_else(|e| e.into_inner());
             let entry = table
                 .handles
-                .get(&handle)
+                .get(&index)
                 .ok_or_else(|| FsError::Denied(format!("no capability handle {handle}")))?;
             if entry.owner != caller {
                 return Err(FsError::Denied(format!(
@@ -1712,10 +1751,11 @@ pub mod caps {
             let policy = self.net.as_ref().ok_or_else(|| {
                 NetError::Denied(format!("'{}' has no network capability", self.module))
             })?;
+            let index = self.split_handle(handle).map_err(NetError::Denied)?;
             let mut table = self.table.lock().unwrap_or_else(|e| e.into_inner());
             let entry = table
                 .handles
-                .get_mut(&handle)
+                .get_mut(&index)
                 .ok_or_else(|| NetError::Denied(format!("no capability handle {handle}")))?;
             if entry.owner != caller {
                 return Err(NetError::Denied(format!(
@@ -1880,11 +1920,12 @@ pub mod caps {
             id: u64,
             response: &[u8],
         ) -> Result<(), String> {
+            let index = self.split_handle(handle)?;
             let delivered = {
                 let mut table = self.table.lock().unwrap_or_else(|e| e.into_inner());
                 let entry = table
                     .handles
-                    .get_mut(&handle)
+                    .get_mut(&index)
                     .ok_or_else(|| format!("no capability handle {handle}"))?;
                 match entry.pending.get_mut(&id) {
                     None => return Err(format!("no pending request {id}")),
@@ -1971,15 +2012,16 @@ pub mod caps {
 
         /// Close a handle, dropping any request still pending under it.
         pub fn close(&self, handle: u64, caller: &str) -> Result<(), String> {
+            let index = self.split_handle(handle)?;
             let mut table = self.table.lock().unwrap_or_else(|e| e.into_inner());
-            match table.handles.get(&handle) {
+            match table.handles.get(&index) {
                 None => Err(format!("no capability handle {handle}")),
                 Some(entry) if entry.owner != caller => Err(format!(
                     "capability handle {handle} belongs to '{}', not to '{caller}'",
                     entry.owner
                 )),
                 Some(_) => {
-                    table.handles.remove(&handle);
+                    table.handles.remove(&index);
                     Ok(())
                 }
             }
@@ -4017,6 +4059,65 @@ mod net_tests {
         // The handle did not keep a connection that failed its handshake.
         assert!(caps.net_write(handle, "net_tls_mismatch", b"x").is_err());
         server.join().unwrap();
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// NET05: a socket token is bound to the set that issued it. A sibling
+    /// instance with the same module name has its own table, so its first Net
+    /// handle carries the same table index; the first set's token must not
+    /// resolve to it, and the refusal must name the generation rather than
+    /// read as an unknown index.
+    #[test]
+    fn a_socket_token_from_another_instance_generation_is_refused() {
+        let base = scratch("token_generation");
+        let (listener, port) = listener();
+        listener.set_nonblocking(false).unwrap();
+        let server = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut request = [0u8; 4];
+                let _ = stream.read_exact(&mut request);
+                let _ = stream.write_all(b"pong");
+            }
+        });
+
+        let first = net_caps(&base.join("first"), policy(port, &["127.0.0.0/8"]), "same_mod");
+        let second = net_caps(&base.join("second"), policy(port, &["127.0.0.0/8"]), "same_mod");
+        let token = first.open(Kind::Net).unwrap();
+        let sibling = second.open(Kind::Net).unwrap();
+        assert_ne!(
+            token, sibling,
+            "the same table index in two sets is two different tokens"
+        );
+
+        // The reused token is refused before the policy is consulted, and the
+        // refusal names the generation so it cannot be confused with a missing
+        // handle.
+        let reused = second.dial(token, "same_mod", "127.0.0.1", port, false);
+        let refused = reused.expect_err("a token from another generation must not dial");
+        assert!(
+            format!("{refused:?}").contains("generation"),
+            "the refusal names the generation: {refused:?}"
+        );
+        assert!(
+            second.close(token, "same_mod").is_err(),
+            "and it cannot be closed either"
+        );
+
+        // The issuing set still owns it: the refusal is about the token, not
+        // about a set that stopped working.
+        first
+            .dial(token, "same_mod", "127.0.0.1", port, false)
+            .expect("the token still dials in its own generation");
+        first
+            .net_write(token, "same_mod", b"ping")
+            .expect("the issuing generation can write on its token");
+        let mut pong = Vec::new();
+        while pong.len() < 4 {
+            pong.extend(first.net_read(token, "same_mod", 16).unwrap());
+        }
+        assert_eq!(pong, b"pong");
+        server.join().unwrap();
+
         let _ = std::fs::remove_dir_all(&base);
     }
 
