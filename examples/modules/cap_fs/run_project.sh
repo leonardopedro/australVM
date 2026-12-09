@@ -28,6 +28,14 @@ BRIDGE="${BRIDGE:-$ROOT/safestos/cranelift/target/release/libaustral_cranelift_b
 UMBRELLA="${UMBRELLA:-$ROOT/umbrella/target/debug/umbrella}"
 SCRATCH="$(mktemp -d "${TMPDIR:-/tmp}/cap-fs-project.XXXXXX")"
 KEEP="${KEEP:-0}"
+# `--offline` is this development host's default: a crates.io index refresh
+# never completes here, while the same build offline finishes. A CI runner has
+# no warm registry on a cold cache, so offline resolution there fails with
+# "no matching package named `libc` found" and takes this case down with it.
+# `CARGO_FLAGS` is therefore defined-but-empty in CI (see
+# `.github/workflows/build-and-test.yml`), and the `-` form is load-bearing:
+# `:-` would treat empty as unset and put `--offline` back on a cold runner.
+CARGO_FLAGS="${CARGO_FLAGS---offline}"
 
 cleanup() {
     if [ -n "${SERVER_PID:-}" ]; then
@@ -54,7 +62,8 @@ command -v sha256sum >/dev/null 2>&1 || fail "sha256sum is not on PATH"
 
 if [ ! -x "$UMBRELLA" ]; then
     echo ">> building umbrella (debug)"
-    cargo build --offline --manifest-path "$ROOT/umbrella/Cargo.toml" --bin umbrella \
+    # shellcheck disable=SC2086 # CARGO_FLAGS is a deliberately split flag list
+    cargo build $CARGO_FLAGS --manifest-path "$ROOT/umbrella/Cargo.toml" --bin umbrella \
         || fail "umbrella could not be built"
 fi
 
