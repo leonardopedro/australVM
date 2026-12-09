@@ -392,10 +392,12 @@ jobs:
           workspaces: |
             safestos/cranelift
             safestos/pkg
+      # What is measured is execution, not optimized code, so the debug
+      # profile is enough and keeps the feedback loop short.
       - name: build cps_worker (the executor)
-        run: cargo build --release --bin cps_worker --manifest-path safestos/cranelift/Cargo.toml
+        run: cargo build --bin cps_worker --manifest-path safestos/cranelift/Cargo.toml
       - name: build avce-from-object and avm-pkg
-        run: cargo build --release -p avm-exec --bins -p avm-cli --bins --manifest-path safestos/pkg/Cargo.toml
+        run: cargo build -p avm-exec -p avm-cli --bins --manifest-path safestos/pkg/Cargo.toml
       - name: run the Rust-object cell example on x86_64
         run: |
           set -o pipefail
@@ -418,3 +420,14 @@ jobs:
             echo '::error title=x86_64 cell execution::a measured step reported [gap] on this host'
             exit 1
           fi
+      # Job logs need admin rights, so a red example publishes the lines that
+      # explain it. GitHub shows at most ten annotations per step, so the
+      # transcript is condensed into one: each section header and the failing
+      # lines, joined with ` ;; ` instead of one annotation per line.
+      - name: report the example transcript on failure
+        if: failure()
+        run: |
+          log="$RUNNER_TEMP/run-rust.log"
+          [ -f "$log" ] || exit 0
+          detail=$(grep -E '^(== |  \[(fail|gap)\]|  \[ok\].*x0=)' "$log" | tail -12 | paste -sd '~' -)
+          echo "::error title=run-rust transcript::${detail//\~/ ;; }"
