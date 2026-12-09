@@ -51,6 +51,14 @@ COMMANDS (implemented over the real subsystems):
   init                         create the store and prefix layout
   put <file> [--name N] [--version V] [--sign <seed-hex32>] [--drv <hex32>]
                                ingest a file as a cell; prints its manifest hash
+  audit <path>... --profile <name>
+                               judge every ELF under each file or directory
+                               against one profile, without installing it:
+                               a directory is walked, non-ELF files are
+                               counted and skipped, and any refusal names the
+                               file and exits 1. --profile is required: an
+                               Android payload accepted as `posix-generic`
+                               would skip exactly the rules it needs.
   get <manifest-hex> [-o FILE] [--hot-limit SZ]
                                hydrate through the ephemeral hot store
   stat <manifest-hex>          manifest as JSON
@@ -479,6 +487,7 @@ fn run(argv: &[String]) -> Result<Option<String>, i32> {
     let result = match cmd.as_str() {
         "init" => cmd_init(&ctx),
         "put" => cmd_put(&ctx, args),
+        "audit" => cmd_audit(&ctx, args),
         "stat" => cmd_stat(&ctx, args),
         "install" => cmd_install(&ctx, args),
         "upgrade" => cmd_upgrade(&ctx, args),
@@ -2035,6 +2044,72 @@ fn cps_helper(args: &[String]) -> PathBuf {
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("AVM_CPS2CELL").map(PathBuf::from))
         .unwrap_or_else(|| PathBuf::from("cps2cell"))
+}
+
+/// `audit <path>... --profile NAME` — judge every ELF under the given paths
+/// against one profile, without installing anything. The same fail-closed rule
+/// `install` and `build-chain` use, exposed on its own so a tree built by
+/// another driver (a Termux `build-package.sh` tree, a `.deb` payload) can be
+/// judged before it is published.
+fn cmd_audit(_ctx: &Ctx, args: &[String]) -> Result<String, String> {
+    let paths = positionals(args);
+    if paths.is_empty() {
+        return Err("audit needs at least one file or directory".to_string());
+    }
+    let profile = match flag(args, "--profile") {
+        Some(name) => {
+            Target::parse(name).ok_or_else(|| format!("unknown --profile `{name}`"))?
+        }
+        None => {
+            return Err("audit needs --profile NAME, the profile the ELFs must satisfy"
+                .to_string())
+        }
+    };
+    let mut files = Vec::new();
+    for path in paths {
+        collect_files(Path::new(path), &mut files)?;
+    }
+    files.sort();
+    let mut audited = 0usize;
+    let mut skipped = 0usize;
+    for path in &files {
+        let bytes = std::fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+        if !bytes.starts_with(b"\x7fELF") {
+            skipped += 1;
+            continue;
+        }
+        elf_audit::check_auto(&bytes, profile)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        audited += 1;
+    }
+    Ok(serde_json::json!({
+        "profile": profile.name(),
+        "audited": audited,
+        "skipped": skipped,
+    })
+    .to_string())
+}
+
+/// Every regular file under `path`, in a stable order. A symlink is followed
+/// when it names a file: a package tree links its own binaries.
+fn collect_files(path: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+    let meta = std::fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    if meta.is_dir() {
+        let mut entries: Vec<PathBuf> = std::fs::read_dir(path)
+            .map_err(|e| format!("{}: {e}", path.display()))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("{}: {e}", path.display()))?
+            .into_iter()
+            .map(|entry| entry.path())
+            .collect();
+        entries.sort();
+        for entry in entries {
+            collect_files(&entry, out)?;
+        }
+    } else if meta.is_file() {
+        out.push(path.to_path_buf());
+    }
+    Ok(())
 }
 
 fn cmd_put(ctx: &Ctx, args: &[String]) -> Result<String, String> {
@@ -6106,6 +6181,49 @@ mod tests {
             serde_json::from_str(&run(&ts._dir.path().join("plain"), &[]).unwrap()).unwrap();
         assert_eq!(report["stages"][0]["audited"], false);
         assert_eq!(report["stages"][0]["status"], "success");
+    }
+
+    /// `audit` is the profile rule without the install: a malformed ELF is
+    /// refused by the name of the file that carries it, a tree of plain files
+    /// is counted and skipped, and a missing `--profile` is a usage error
+    /// rather than a default.
+    #[test]
+    fn audit_refuses_a_malformed_elf_and_skips_plain_files() {
+        let ts = TempStore::new();
+        let tree = ts._dir.path().join("payload");
+        std::fs::create_dir_all(tree.join("bin")).unwrap();
+        write(&tree.join("README"), b"not an elf\n");
+        write(&tree.join("bin/broken"), b"\x7fELFjunk");
+
+        let error = cmd_audit(
+            &ts.ctx,
+            &[
+                tree.display().to_string(),
+                "--profile".into(),
+                "android-aarch64".into(),
+            ],
+        )
+        .unwrap_err();
+        assert!(error.contains("bin/broken"), "{error}");
+
+        std::fs::remove_file(tree.join("bin/broken")).unwrap();
+        let report: serde_json::Value = serde_json::from_str(
+            &cmd_audit(
+                &ts.ctx,
+                &[
+                    tree.display().to_string(),
+                    "--profile".into(),
+                    "android-aarch64".into(),
+                ],
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(report["audited"], 0);
+        assert_eq!(report["skipped"], 1);
+
+        let error = cmd_audit(&ts.ctx, &[tree.display().to_string()]).unwrap_err();
+        assert!(error.contains("--profile"), "{error}");
     }
 
     #[test]
