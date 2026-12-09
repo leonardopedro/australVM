@@ -363,18 +363,16 @@ fn a_batch_over_the_sample_budget_is_refused() {
     assert!(error.contains("runs 128 sample(s)"), "{error}");
     assert!(error.contains("the sample budget is 127"), "{error}");
     assert_eq!(service_status(&error), LIMIT_REFUSED, "{error}");
-    assert!(
-        admit(
-            &artifacts,
-            &batch,
-            &limits(),
-            &BatchBudget {
-                max_samples: 128,
-                ..budget()
-            }
-        )
-        .is_ok()
-    );
+    assert!(admit(
+        &artifacts,
+        &batch,
+        &limits(),
+        &BatchBudget {
+            max_samples: 128,
+            ..budget()
+        }
+    )
+    .is_ok());
 }
 
 #[test]

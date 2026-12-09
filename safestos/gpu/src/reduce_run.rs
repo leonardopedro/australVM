@@ -25,11 +25,7 @@ pub struct Preflight {
 
 /// Everything decidable before allocating device buffers. The layout comes
 /// from the artifact's operation, never from a per-run declaration.
-pub fn preflight(
-    strategy: Strategy,
-    n: usize,
-    limits: &LimitsView,
-) -> Result<Preflight, String> {
+pub fn preflight(strategy: Strategy, n: usize, limits: &LimitsView) -> Result<Preflight, String> {
     let plan = strategy.derive_plan(n).map_err(|e| e.to_string())?;
     let mut groups = Vec::with_capacity(plan.counts.len());
     let mut bytes = Vec::with_capacity(plan.counts.len());
@@ -162,8 +158,7 @@ mod device_path {
         selection: &device::Selection,
         iterations: u32,
     ) -> Result<ReduceOutput, ReduceFailure> {
-        let (adapter, evidence) =
-            device::request(selection).map_err(unavailable_or_refused)?;
+        let (adapter, evidence) = device::request(selection).map_err(unavailable_or_refused)?;
         if require_hardware && !evidence.physical {
             return Err(ReduceFailure::Refused(format!(
                 "adapter is {}, not a physical GPU",
@@ -177,8 +172,8 @@ mod device_path {
             max_compute_workgroup_size_x: evidence.max_workgroup_size_x,
         };
         let iterations = iterations.max(1);
-        let plan = preflight(loaded.strategy(), input.len(), &limits)
-            .map_err(ReduceFailure::Refused)?;
+        let plan =
+            preflight(loaded.strategy(), input.len(), &limits).map_err(ReduceFailure::Refused)?;
 
         let device_desc = wgpu::DeviceDescriptor {
             label: Some("avm-gpu reduce"),
@@ -295,7 +290,11 @@ mod device_path {
             let mut encoder =
                 device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
             for (pass, bind_group) in &bind_groups {
-                let pipeline = if *pass == 0 { pipelines[0] } else { pipelines[1] };
+                let pipeline = if *pass == 0 {
+                    pipelines[0]
+                } else {
+                    pipelines[1]
+                };
                 let mut compute = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                     label: Some(if *pass == 0 {
                         "avm-gpu map_sum"
@@ -322,9 +321,11 @@ mod device_path {
 
         let readback_start = Instant::now();
         let (sender, receiver) = mpsc::channel();
-        staging.slice(..).map_async(wgpu::MapMode::Read, move |result| {
-            let _ = sender.send(result);
-        });
+        staging
+            .slice(..)
+            .map_async(wgpu::MapMode::Read, move |result| {
+                let _ = sender.send(result);
+            });
         match device.poll(wgpu::PollType::Wait {
             submission_index: Some(submission),
             timeout: Some(Duration::from_secs(30)),
@@ -332,8 +333,7 @@ mod device_path {
             Ok(_) => {}
             Err(wgpu::PollError::Timeout) => {
                 return Err(ReduceFailure::Refused(
-                    "reduction poll timed out after 30s; buffers retained, not reused"
-                        .to_string(),
+                    "reduction poll timed out after 30s; buffers retained, not reused".to_string(),
                 ))
             }
             Err(e) => {
@@ -435,7 +435,9 @@ mod tests {
 
         let mut l = limits();
         l.max_compute_workgroup_size_x = 32;
-        assert!(preflight(one, 1, &l).unwrap_err().contains("workgroup size"));
+        assert!(preflight(one, 1, &l)
+            .unwrap_err()
+            .contains("workgroup size"));
 
         assert!(preflight(one, reduce::MAX_INPUTS + 1, &limits()).is_err());
     }
@@ -455,10 +457,14 @@ mod tests {
                             op: "multiply".to_string(),
                             args: vec![
                                 Expr::Param { index: 0 },
-                                Expr::U32 { value: "3".to_string() },
+                                Expr::U32 {
+                                    value: "3".to_string(),
+                                },
                             ],
                         },
-                        Expr::U32 { value: "1".to_string() },
+                        Expr::U32 {
+                            value: "1".to_string(),
+                        },
                     ],
                 },
             },
@@ -477,7 +483,10 @@ mod tests {
             for strategy in [Strategy::OnePerLane, Strategy::FourPerLane] {
                 assert_eq!(
                     cpu_reduce(strategy, &ir, &input),
-                    Ok(reduce::serial_map_sum(|x| x.wrapping_mul(3).wrapping_add(1), &input)),
+                    Ok(reduce::serial_map_sum(
+                        |x| x.wrapping_mul(3).wrapping_add(1),
+                        &input
+                    )),
                     "cpu oracle disagrees at {n} ({strategy:?})"
                 );
             }

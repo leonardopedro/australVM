@@ -562,11 +562,7 @@ pub extern "C" fn rs_gpu_buffer_read(
         return 0;
     }
     unsafe {
-        std::ptr::copy_nonoverlapping(
-            b.bytes[offset_bytes as usize..].as_ptr(),
-            ptr,
-            cap as usize,
-        );
+        std::ptr::copy_nonoverlapping(b.bytes[offset_bytes as usize..].as_ptr(), ptr, cap as usize);
     }
     cap
 }
@@ -699,9 +695,15 @@ fn execute_job(
             name: None,
             index: adapter_index,
         };
-        match crate::run::run_with_completion(loaded, inputs, require_hardware, &selection, move |words| {
-            publish(job, JobState::Complete, words);
-        }) {
+        match crate::run::run_with_completion(
+            loaded,
+            inputs,
+            require_hardware,
+            &selection,
+            move |words| {
+                publish(job, JobState::Complete, words);
+            },
+        ) {
             Ok(out) => {
                 publish(job, JobState::Complete, &out.output);
                 return;
@@ -771,7 +773,10 @@ fn publish(job_id: i64, state: JobState, output: &[u32]) -> bool {
     // Lock order: job, then buffers map, then buffer state.
     run_test_hook(TestPoint::PublishBeforeCopy, job_id);
     let output_handle = j.output;
-    let buffer = buffers().lock().ok().and_then(|m| m.get(&output_handle).cloned());
+    let buffer = buffers()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&output_handle).cloned());
     if let Some(buffer) = buffer {
         if let Ok(mut b) = buffer.lock() {
             if state == JobState::Complete {
@@ -879,12 +884,7 @@ pub extern "C" fn rs_gpu_poll(context: i64, job: i64) -> i64 {
 /// Copy a completed job's result once. A second call is `STALE`: the receipt
 /// is consumed, and the linear Austral token is what keeps that a source rule.
 #[no_mangle]
-pub extern "C" fn rs_gpu_result(
-    context: i64,
-    job_id: i64,
-    out_ptr: *mut u8,
-    cap: i64,
-) -> i64 {
+pub extern "C" fn rs_gpu_result(context: i64, job_id: i64, out_ptr: *mut u8, cap: i64) -> i64 {
     if cap < 0 || (cap > 0 && out_ptr.is_null()) {
         return INVALID_ARGUMENT;
     }
@@ -915,7 +915,10 @@ pub extern "C" fn rs_gpu_result(
         return LIMIT_REFUSED;
     }
     run_test_hook(TestPoint::ResultBeforeCopy, job_id);
-    let buffer = buffers().lock().ok().and_then(|m| m.get(&j.output).cloned());
+    let buffer = buffers()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&j.output).cloned());
     let buffer = match buffer {
         Some(b) => b,
         None => return STALE,
@@ -1078,9 +1081,6 @@ mod tests {
     #[test]
     fn oversized_requests_are_refused_before_execution() {
         assert_eq!(rs_gpu_run(1, -1, 0), LIMIT_REFUSED);
-        assert_eq!(
-            rs_gpu_run(1, MAX_ELEMENTS as i64 + 1, 0),
-            LIMIT_REFUSED
-        );
+        assert_eq!(rs_gpu_run(1, MAX_ELEMENTS as i64 + 1, 0), LIMIT_REFUSED);
     }
 }

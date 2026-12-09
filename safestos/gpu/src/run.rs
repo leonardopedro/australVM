@@ -44,9 +44,7 @@ pub fn preflight(
         return Err("input arrays have unequal lengths".to_string());
     }
     if n > MAX_ELEMENTS as usize {
-        return Err(format!(
-            "N = {n} exceeds the release limit {MAX_ELEMENTS}"
-        ));
+        return Err(format!("N = {n} exceeds the release limit {MAX_ELEMENTS}"));
     }
     let bytes = (n as u64)
         .checked_mul(4)
@@ -136,7 +134,14 @@ mod device_path {
         selection: &device::Selection,
         iterations: u32,
     ) -> Result<DeviceOutput, RunFailure> {
-        run_inner(loaded, inputs, require_hardware, selection, None, iterations.max(1))
+        run_inner(
+            loaded,
+            inputs,
+            require_hardware,
+            selection,
+            None,
+            iterations.max(1),
+        )
     }
 
     /// Like [`run`], but the readback is also handed to `on_ready` from the
@@ -154,7 +159,14 @@ mod device_path {
     where
         F: FnOnce(&[u32]) + Send + 'static,
     {
-        run_inner(loaded, inputs, require_hardware, selection, Some(Box::new(on_ready)), 1)
+        run_inner(
+            loaded,
+            inputs,
+            require_hardware,
+            selection,
+            Some(Box::new(on_ready)),
+            1,
+        )
     }
 
     type CompletionHook = Box<dyn FnOnce(&[u32]) + Send>;
@@ -360,153 +372,155 @@ mod device_path {
             let upload_start = Instant::now();
 
             let size = plan.bytes;
-        let usage = wgpu::BufferUsages::STORAGE
-            | wgpu::BufferUsages::COPY_DST
-            | wgpu::BufferUsages::COPY_SRC;
-        let output_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("avm-gpu output"),
-            size,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-            mapped_at_creation: false,
-        });
-        let staging = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("avm-gpu staging"),
-            size,
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
-        let mut input_buffers = Vec::new();
-        for (i, values) in inputs.iter().enumerate() {
-            let buffer = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some(&format!("avm-gpu input{i}")),
+            let usage = wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC;
+            let output_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("avm-gpu output"),
                 size,
-                usage,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
                 mapped_at_creation: false,
             });
-            let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
-            queue.write_buffer(&buffer, 0, &bytes);
-            input_buffers.push(buffer);
-        }
-
-        let upload_ms = upload_start.elapsed().as_secs_f64() * 1000.0;
-        let layout = pipeline.get_bind_group_layout(0);
-        let mut entries = Vec::new();
-        for (i, buffer) in input_buffers.iter().enumerate() {
-            entries.push(wgpu::BindGroupEntry {
-                binding: i as u32,
-                resource: buffer.as_entire_binding(),
+            let staging = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("avm-gpu staging"),
+                size,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
             });
-        }
-        entries.push(wgpu::BindGroupEntry {
-            binding: bundle.input_arity,
-            resource: output_buffer.as_entire_binding(),
-        });
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("avm-gpu bind group"),
-            layout: &layout,
-            entries: &entries,
-        });
-
-        let submit_start = Instant::now();
-        let mut submission = None;
-        for _ in 0..iterations {
-            let mut encoder =
-                device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
-            {
-                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("avm-gpu dispatch"),
-                    timestamp_writes: None,
+            let mut input_buffers = Vec::new();
+            for (i, values) in inputs.iter().enumerate() {
+                let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some(&format!("avm-gpu input{i}")),
+                    size,
+                    usage,
+                    mapped_at_creation: false,
                 });
-                pass.set_pipeline(&pipeline);
-                pass.set_bind_group(0, &bind_group, &[]);
-                pass.dispatch_workgroups(plan.groups, 1, 1);
+                let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+                queue.write_buffer(&buffer, 0, &bytes);
+                input_buffers.push(buffer);
             }
-            encoder.copy_buffer_to_buffer(&output_buffer, 0, &staging, 0, size);
-            submission = Some(queue.submit(Some(encoder.finish())));
-        }
-        let submission = submission.expect("iterations is at least one");
-        let submit_ms = submit_start.elapsed().as_secs_f64() * 1000.0;
 
-        let readback_start = Instant::now();
-        let (sender, receiver) = mpsc::channel();
-        staging.slice(..).map_async(wgpu::MapMode::Read, move |result| {
-            let _ = sender.send(result);
-        });
-
-        // The readback and the completion hook run inside the queue's
-        // submitted-work-done callback, which wgpu invokes after the mapping
-        // callbacks of the same submission. `done` carries the result back to
-        // this thread; the poll below is what lets the callback run.
-        let (done, completed) = mpsc::channel::<Result<Vec<u32>, String>>();
-        let callback_staging = staging.clone();
-        let callback_size = size;
-        queue.on_submitted_work_done(move || {
-            let mapped = match receiver.try_recv() {
-                Ok(Ok(())) => Ok(()),
-                Ok(Err(e)) => Err(format!("buffer mapping failed: {e}")),
-                Err(_) => Err("map callback did not arrive before completion".to_string()),
-            };
-            let result = mapped.map(|()| {
-                let words = {
-                    let view = callback_staging.slice(..).get_mapped_range();
-                    let mut bytes = vec![0u8; callback_size as usize];
-                    bytes.copy_from_slice(&view);
-                    drop(view);
-                    bytes
-                        .chunks_exact(4)
-                        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-                        .collect::<Vec<u32>>()
-                };
-                if let Some(hook) = on_ready {
-                    hook(&words);
-                }
-                callback_staging.unmap();
-                words
+            let upload_ms = upload_start.elapsed().as_secs_f64() * 1000.0;
+            let layout = pipeline.get_bind_group_layout(0);
+            let mut entries = Vec::new();
+            for (i, buffer) in input_buffers.iter().enumerate() {
+                entries.push(wgpu::BindGroupEntry {
+                    binding: i as u32,
+                    resource: buffer.as_entire_binding(),
+                });
+            }
+            entries.push(wgpu::BindGroupEntry {
+                binding: bundle.input_arity,
+                resource: output_buffer.as_entire_binding(),
             });
-            let _ = done.send(result);
-        });
+            let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("avm-gpu bind group"),
+                layout: &layout,
+                entries: &entries,
+            });
 
-        match device.poll(wgpu::PollType::Wait {
-            submission_index: Some(submission),
-            timeout: Some(Duration::from_secs(30)),
-        }) {
-            Ok(_) => {}
-            Err(wgpu::PollError::Timeout) => {
-                return Err(RunFailure::Refused(
-                    "callback/poll timed out after 30s; buffers retained, not reused".to_string(),
-                ))
+            let submit_start = Instant::now();
+            let mut submission = None;
+            for _ in 0..iterations {
+                let mut encoder =
+                    device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+                {
+                    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                        label: Some("avm-gpu dispatch"),
+                        timestamp_writes: None,
+                    });
+                    pass.set_pipeline(&pipeline);
+                    pass.set_bind_group(0, &bind_group, &[]);
+                    pass.dispatch_workgroups(plan.groups, 1, 1);
+                }
+                encoder.copy_buffer_to_buffer(&output_buffer, 0, &staging, 0, size);
+                submission = Some(queue.submit(Some(encoder.finish())));
             }
-            Err(e) => {
-                return Err(RunFailure::Refused(format!(
-                    "device poll failed: {e}; buffers retained, not reused"
-                )))
-            }
-        }
-        if let Some(message) = self.lost.0.lock().unwrap().take() {
-            return Err(RunFailure::Refused(message));
-        }
-        let output = match completed.recv_timeout(Duration::from_secs(30)) {
-            Ok(Ok(words)) => words,
-            Ok(Err(message)) => return Err(RunFailure::Refused(message)),
-            Err(e) => {
-                return Err(RunFailure::Refused(format!(
-                    "work-done callback did not arrive: {e}"
-                )))
-            }
-        };
-        let readback_ms = readback_start.elapsed().as_secs_f64() * 1000.0;
-        Ok(Timing {
-            output,
-            preflight: plan,
-            dispatch_count: plan.groups.saturating_mul(iterations),
-            iterations,
-            upload_ms,
-            submit_ms,
-            readback_ms,
-        })
-    }
-    }
+            let submission = submission.expect("iterations is at least one");
+            let submit_ms = submit_start.elapsed().as_secs_f64() * 1000.0;
 
+            let readback_start = Instant::now();
+            let (sender, receiver) = mpsc::channel();
+            staging
+                .slice(..)
+                .map_async(wgpu::MapMode::Read, move |result| {
+                    let _ = sender.send(result);
+                });
+
+            // The readback and the completion hook run inside the queue's
+            // submitted-work-done callback, which wgpu invokes after the mapping
+            // callbacks of the same submission. `done` carries the result back to
+            // this thread; the poll below is what lets the callback run.
+            let (done, completed) = mpsc::channel::<Result<Vec<u32>, String>>();
+            let callback_staging = staging.clone();
+            let callback_size = size;
+            queue.on_submitted_work_done(move || {
+                let mapped = match receiver.try_recv() {
+                    Ok(Ok(())) => Ok(()),
+                    Ok(Err(e)) => Err(format!("buffer mapping failed: {e}")),
+                    Err(_) => Err("map callback did not arrive before completion".to_string()),
+                };
+                let result = mapped.map(|()| {
+                    let words = {
+                        let view = callback_staging.slice(..).get_mapped_range();
+                        let mut bytes = vec![0u8; callback_size as usize];
+                        bytes.copy_from_slice(&view);
+                        drop(view);
+                        bytes
+                            .chunks_exact(4)
+                            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                            .collect::<Vec<u32>>()
+                    };
+                    if let Some(hook) = on_ready {
+                        hook(&words);
+                    }
+                    callback_staging.unmap();
+                    words
+                });
+                let _ = done.send(result);
+            });
+
+            match device.poll(wgpu::PollType::Wait {
+                submission_index: Some(submission),
+                timeout: Some(Duration::from_secs(30)),
+            }) {
+                Ok(_) => {}
+                Err(wgpu::PollError::Timeout) => {
+                    return Err(RunFailure::Refused(
+                        "callback/poll timed out after 30s; buffers retained, not reused"
+                            .to_string(),
+                    ))
+                }
+                Err(e) => {
+                    return Err(RunFailure::Refused(format!(
+                        "device poll failed: {e}; buffers retained, not reused"
+                    )))
+                }
+            }
+            if let Some(message) = self.lost.0.lock().unwrap().take() {
+                return Err(RunFailure::Refused(message));
+            }
+            let output = match completed.recv_timeout(Duration::from_secs(30)) {
+                Ok(Ok(words)) => words,
+                Ok(Err(message)) => return Err(RunFailure::Refused(message)),
+                Err(e) => {
+                    return Err(RunFailure::Refused(format!(
+                        "work-done callback did not arrive: {e}"
+                    )))
+                }
+            };
+            let readback_ms = readback_start.elapsed().as_secs_f64() * 1000.0;
+            Ok(Timing {
+                output,
+                preflight: plan,
+                dispatch_count: plan.groups.saturating_mul(iterations),
+                iterations,
+                upload_ms,
+                submit_ms,
+                readback_ms,
+            })
+        }
+    }
 }
 
 #[cfg(feature = "device")]
@@ -517,9 +531,7 @@ pub use device_path::{
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::schema::{
-        Evidence, KernelIr, MapKind, MemoryPlan, Stmt,
-    };
+    use crate::schema::{Evidence, KernelIr, MapKind, MemoryPlan, Stmt};
 
     fn bundle(arity: u32) -> KernelBundle {
         KernelBundle {
@@ -538,7 +550,11 @@ mod tests {
                     value: crate::schema::Expr::Param { index: 0 },
                 },
                 memory: MemoryPlan {
-                    map: if arity == 1 { MapKind::Map1 } else { MapKind::Map2 },
+                    map: if arity == 1 {
+                        MapKind::Map1
+                    } else {
+                        MapKind::Map2
+                    },
                     output_index: "identity".to_string(),
                     guard_before_load: true,
                     workgroup_size: WORKGROUP_SIZE,

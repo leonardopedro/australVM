@@ -347,4 +347,74 @@ jobs:
       - name: build the translator (avce-from-object)
         run: cargo build --release -p avm-exec --bins --manifest-path safestos/pkg/Cargo.toml
       - name: cap-std refusal, selftest and measured sandbox surface
-        run: scripts/capstd-probe --selftest --online
+        run: |
+          set -o pipefail
+          scripts/capstd-probe --selftest --online 2>&1 | tee capstd-probe.log
+      # Job logs need admin rights, so the measured surface is published as
+      # the transcript it was read from. `always()` keeps a red probe's log
+      # available, which is when it is worth the most.
+      - name: upload the probe transcript
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # actions/upload-artifact@v4
+        with:
+          name: capstd-probe
+          path: capstd-probe.log
+          if-no-files-found: warn
+
+  # ---------------------------------------------------------------------------
+  # U26: executing a Rust object as a cell needs a host-native `cps_worker`.
+  # `run-rust.sh` translates, builds and links the x86_64 objects on any host,
+  # but the aarch64 development host reports the executor half as a `[gap]`;
+  # this job is where the x86_64 half is measured instead. The asserted values
+  # are the fixtures' own: 42 (the entry), 11 (a capability read), -1 (a name
+  # the root does not hold), 97 (the pointer table) and 158 (both x86_64 string
+  # literals through `lea`). A `[gap]` line fails the job: on this host every
+  # executor step is expected to have run, so a gap is a regression in the
+  # measurement, not an explained absence.
+  # ---------------------------------------------------------------------------
+  x86_64-cell:
+    name: x86_64 cell execution (U26)
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # actions/checkout@v4
+      - name: Checkout unfer as sibling (Cargo.toml path dep ../../../unfer)
+        run: git clone --depth 1 --branch main https://github.com/leonardopedro/unfer.git ../unfer
+      - name: Checkout dynamic-arctic as sibling (unfer_consensus dep)
+        run: git clone --depth 1 --branch main https://github.com/leonardopedro/dynamic-arctic.git ../dynamic-arctic
+      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87  # dtolnay/rust-toolchain@stable
+        with:
+          # The x86_64 literal fixture is built for the one x86_64 core the
+          # toolchain carries; `run-rust.sh` reports a `[gap]` without it.
+          targets: x86_64-linux-android
+      - uses: Swatinem/rust-cache@49a0bdc70d2e1b713ca9e2869b211fcce03d3c1c  # Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            safestos/cranelift
+            safestos/pkg
+      - name: build cps_worker (the executor)
+        run: cargo build --release --bin cps_worker --manifest-path safestos/cranelift/Cargo.toml
+      - name: build avce-from-object and avm-pkg
+        run: cargo build --release -p avm-exec --bins -p avm-cli --bins --manifest-path safestos/pkg/Cargo.toml
+      - name: run the Rust-object cell example on x86_64
+        run: |
+          set -o pipefail
+          bash examples/cps-worker-cell/run-rust.sh 2>&1 | tee "$RUNNER_TEMP/run-rust.log"
+          log="$RUNNER_TEMP/run-rust.log"
+          for expected in \
+            '  [ok] main returned through cps_worker: x0=42' \
+            '  [ok] probe.txt read through the host: x0=11' \
+            '  [ok] a missing name was refused: x0=-1' \
+            "  [ok] probe.txt named by the cell's .rodata literal: x0=11" \
+            '  [ok] NAMES[0] read through the table: x0=97' \
+            '  [ok] both literals read through lea: x0=158'
+          do
+            grep -F "$expected" "$log" || {
+              echo "::error title=x86_64 cell execution::missing measured line: $expected"
+              exit 1
+            }
+          done
+          if grep -F '  [gap]' "$log" >&2; then
+            echo '::error title=x86_64 cell execution::a measured step reported [gap] on this host'
+            exit 1
+          fi
