@@ -323,6 +323,34 @@ fn fixtures() -> Vec<Fixture> {
             vec![],
             Expect::Refuse("outside this cell's text"),
         ),
+        // The branch-register group: an indirect call and a return are the
+        // forms a cell carries (`br x0`, `blr x16`, `ret`), and the exception
+        // return is what it may not — `eret` (`0xd69f03e0`) and `drps`
+        // (`0xd6bf03e0`) are UNDEFINED at EL0.
+        single(
+            "indirect-branch-calls",
+            "aarch64",
+            &[BTI_C, 0xD61F_0000, 0xD63F_0200, 0xD65F03C0], // br x0, blr x16, ret
+            vec![],
+            vec![],
+            Expect::Admit,
+        ),
+        single(
+            "eret-in-text",
+            "aarch64",
+            &[BTI_C, 0xD69F_03E0],
+            vec![],
+            vec![],
+            Expect::Refuse("eret"),
+        ),
+        single(
+            "drps-in-text",
+            "aarch64",
+            &[BTI_C, 0xD6BF_03E0],
+            vec![],
+            vec![],
+            Expect::Refuse("drps"),
+        ),
         single(
             "unpadded-entry",
             "aarch64",

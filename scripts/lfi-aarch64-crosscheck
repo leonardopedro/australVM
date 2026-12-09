@@ -115,6 +115,10 @@ disassemble() {
             }
             if (m == "svc" || m == "hvc" || m == "smc" || m == "mrs") bad = 1
             if (m == "syscall" || m == "sysenter") bad = 1
+            # The branch-register group is an allowlist in the scan too (`br`,
+            # `blr`, `ret`); the exception returns are the supervisor forms in
+            # it, UNDEFINED at EL0.
+            if (m == "eret" || m == "drps") bad = 1
             # The system group is an allowlist in the scan (`hints`, `barriers`,
             # `msr`-immediate, `dc`/`ic` maintenance), so every other system
             # mnemonic is forbidden here too. `at`, `sys`, `sysl` and `tlbi` are
@@ -213,7 +217,7 @@ compare() {
             scan=clean
         elif printf '%s' "$out" | grep -q "outside this cell's text"; then
             scan=leaves
-        elif printf '%s' "$out" | grep -qE '`(svc|hvc|smc|mrs|msr|syscall|sysenter)`|contains the system instruction'; then
+        elif printf '%s' "$out" | grep -qE '`(svc|hvc|smc|mrs|msr|syscall|sysenter|eret|drps)`|contains the system instruction|contains the branch-register instruction'; then
             scan=forbidden
         else
             # Refused before property 4 (landing pad, relocation): the scan's
@@ -312,7 +316,7 @@ compare_real() {
             scan=clean
         elif printf '%s' "$out" | grep -q "outside this cell's text"; then
             scan=leaves
-        elif printf '%s' "$out" | grep -qE '`(svc|hvc|smc|mrs|msr|syscall|sysenter)`|contains the system instruction'; then
+        elif printf '%s' "$out" | grep -qE '`(svc|hvc|smc|mrs|msr|syscall|sysenter|eret|drps)`|contains the system instruction|contains the branch-register instruction'; then
             scan=forbidden
         else
             echo "skip $label: refused for another property"

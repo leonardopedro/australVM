@@ -33,7 +33,13 @@
 //!    `bti` landing pads and `paciasp`/`autiasp`), barriers, `msr`-immediate
 //!    `daifset`/`daifclr` PSTATE writes and `dc`/`ic` cache maintenance, and
 //!    every other `0xD5` word is refused — `at`, `sys`, `sysl` and `tlbi` are
-//!    EL1-only, so a scan that named only two prefixes admitted them. The scan
+//!    EL1-only, so a scan that named only two prefixes admitted them. The
+//!    **branch-register group** (`0xD6…`/`0xD7…`, class bits `1101011`) is an
+//!    allowlist for the same reason: `br`, `blr` and `ret` are the forms a cell
+//!    may carry, and `eret` (`0xd69f03e0`) and `drps` (`0xd6bf03e0`) are refused
+//!    by name — both return from an exception a cell never took and are
+//!    UNDEFINED at EL0, so leaving them out is what makes "no supervisor
+//!    instruction" a property of the scan rather than of the hardware. The scan
 //!    covers the **whole text section**, not
 //!    only each symdef's recorded range, so a branch into text between bodies
 //!    (this is a scan, not a disassembler, and an immediate is not decoded)
@@ -46,8 +52,10 @@
 //!    `Arm64Call` relocation's job — its word holds a zero immediate before
 //!    linking — so a branch that already leaves the cell here is a jump into a
 //!    mapping this verifier never scanned. Register-indirect `br`/`blr` name no
-//!    target in the instruction and are covered by the landing pads, not by
-//!    this decode.
+//!    target in the instruction and are covered by the landing pads (property
+//!    1) and by the sandbox mapping, which is armed read/write and never
+//!    executable (`cps.rs`), not by this decode — a jump into module-written
+//!    words faults on fetch instead of executing them.
 //!
 //! The verdict is a [`Report`] on success; the caller prints it and maps. This
 //! is deliberately not a proof: `scripts/lfi-object-check` runs
@@ -260,6 +268,40 @@ fn forbid_supervisor_calls(view: &CellView<'_>, arch: &str) -> Result<(), String
                         "{} contains the system instruction {word:#010x} at offset {offset}: a cell may carry only hints (`0xd5032…`), barriers (`0xd5033…`), `msr`-immediate PSTATE writes (`0xd5034…`) and `dc`/`ic` maintenance (`0xd50b7…`); `at`, `sys`, `sysl` and `tlbi` are EL1-only",
                         owner(offset)
                     )));
+                }
+                // The branch-register group is the other place a word names
+                // control flow, and it is an allowlist for the same reason the
+                // system group is: `br`/`blr`/`ret` are what a cell carries (an
+                // indirect call's target is in a register this decode cannot
+                // see, and the landing pads gate where it may land), while
+                // `eret` and `drps` return from an exception a cell never took.
+                // Both are UNDEFINED at EL0; refusing them keeps the "no
+                // supervisor instruction" claim a property of the scan. Every
+                // other word in the class is refused with its encoding, so a
+                // form nobody listed is not admitted by default.
+                if word >> 25 == 0x6B {
+                    let named = match word {
+                        0xD69F_03E0 => Some("eret"),
+                        0xD6BF_03E0 => Some("drps"),
+                        _ => None,
+                    };
+                    // Bits 9:5 are Rn; 31 is UNDEFINED for all three forms.
+                    let call =
+                        matches!(word & 0xFFFF_FC1F, 0xD61F_0000 | 0xD63F_0000 | 0xD65F_0000)
+                            && (word >> 5) & 0x1F != 31;
+                    if !call {
+                        let refused = match named {
+                            Some(name) => format!(
+                                "{} contains `{name}` at offset {offset}: a cell may carry only `br`, `blr` and `ret` from the branch-register group, and `eret`/`drps` return from an exception a cell never took",
+                                owner(offset)
+                            ),
+                            None => format!(
+                                "{} contains the branch-register instruction {word:#010x} at offset {offset}: a cell may carry only `br`, `blr` and `ret`",
+                                owner(offset)
+                            ),
+                        };
+                        return Err(refuse(refused));
+                    }
                 }
                 // A direct branch is the one place an immediate names an
                 // address, so it is also the one place a `.avm` cell could
@@ -517,6 +559,47 @@ mod tests {
             );
             verify_cell(&cell(&doc), &VerifyOptions::default())
                 .expect("a barrier or cache op is not a system-register access");
+        }
+    }
+
+    /// The branch-register group is an allowlist too. An indirect call and a
+    /// return are the forms a cell carries; the exception return (`eret`) and
+    /// the debug restore (`drps`) are refused by name, because both return from
+    /// an exception a cell never took and are UNDEFINED at EL0. `br x0`,
+    /// `blr x16` and `ret` were assembled with `aarch64-linux-gnu-as`; `eret`
+    /// (`0xd69f03e0`) and `drps` (`0xd6bf03e0`) as `objdump` prints them.
+    #[test]
+    fn the_branch_register_group_admits_only_calls_and_returns() {
+        for word in [0xD61F_0000u32, 0xD63F_0200, 0xD65F_03C0] {
+            let doc = avce(
+                "aarch64",
+                vec![AvceFn {
+                    name: "main".to_string(),
+                    body: padded_body(&[BTI_C, word]),
+                    relocs: Vec::new(),
+                }],
+                vec![],
+            );
+            verify_cell(&cell(&doc), &VerifyOptions::default())
+                .unwrap_or_else(|error| panic!("{word:#010x}: {error}"));
+        }
+        for (word, name) in [(0xD69F_03E0u32, "eret"), (0xD6BF_03E0, "drps")] {
+            let doc = avce(
+                "aarch64",
+                vec![AvceFn {
+                    name: "main".to_string(),
+                    body: padded_body(&[BTI_C, word, 0xD65F03C0]),
+                    relocs: Vec::new(),
+                }],
+                vec![],
+            );
+            let refused = verify_cell(&cell(&doc), &VerifyOptions::default())
+                .expect_err("an exception return has no place in a cell");
+            assert!(refused.starts_with(LFI_VERIFY), "{name}: {refused}");
+            assert!(
+                refused.contains(&format!("`{name}`")),
+                "{name}: the refusal must name the form: {refused}"
+            );
         }
     }
 
