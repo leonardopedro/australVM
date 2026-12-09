@@ -2092,8 +2092,25 @@ fn cmd_audit(_ctx: &Ctx, args: &[String]) -> Result<String, String> {
 
 /// Every regular file under `path`, in a stable order. A symlink is followed
 /// when it names a file: a package tree links its own binaries.
+///
+/// A *dangling* link is skipped rather than refused. Termux's packages ship
+/// `share/doc/<pkg>/copyright -> ../../LICENSES/<id>.txt`, and the LICENSES
+/// tree is not in the package, so a payload of a built tier is full of links
+/// that name nothing; following them with `metadata` made `audit` fail on the
+/// first one (`read …: No such file or directory`) and took the tier-0 job
+/// down with it. A link that names nothing cannot be an ELF, so there is
+/// nothing to judge.
 fn collect_files(path: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
-    let meta = std::fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let link_meta = std::fs::symlink_metadata(path)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    let meta = if link_meta.file_type().is_symlink() {
+        match std::fs::metadata(path) {
+            Ok(meta) => meta,
+            Err(_) => return Ok(()),
+        }
+    } else {
+        link_meta
+    };
     if meta.is_dir() {
         let mut entries: Vec<PathBuf> = std::fs::read_dir(path)
             .map_err(|e| format!("{}: {e}", path.display()))?
@@ -6208,6 +6225,29 @@ mod tests {
         assert!(error.contains("bin/broken"), "{error}");
 
         std::fs::remove_file(tree.join("bin/broken")).unwrap();
+        let report: serde_json::Value = serde_json::from_str(
+            &cmd_audit(
+                &ts.ctx,
+                &[
+                    tree.display().to_string(),
+                    "--profile".into(),
+                    "android-aarch64".into(),
+                ],
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(report["audited"], 0);
+        assert_eq!(report["skipped"], 1);
+
+        // A link that names nothing is skipped, not a failure: every Termux
+        // package's doc `copyright` points at a LICENSES tree it does not
+        // ship, and the tier-0 audit runs over the whole payload.
+        std::os::unix::fs::symlink(
+            "../../LICENSES/GPL-2.0.txt",
+            tree.join("bin/copyright"),
+        )
+        .unwrap();
         let report: serde_json::Value = serde_json::from_str(
             &cmd_audit(
                 &ts.ctx,
