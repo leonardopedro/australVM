@@ -27,6 +27,14 @@ MODHOST="$CL_DIR/target/release/modhost"
 FEATURES="${AVM_FEATURES:---no-default-features --features cedar,tier1-rs}"
 SCRATCH="$(mktemp -d "${TMPDIR:-/tmp}/cap_fs.XXXXXX")"
 KEEP="${KEEP:-0}"
+# `--offline` is this development host's default: a crates.io index refresh
+# never completes here, while the same build offline finishes. A CI runner has
+# no warm registry on a cold cache, so offline resolution there fails with
+# "no matching package named `libc` found". `CARGO_FLAGS` is therefore
+# defined-but-empty in CI (see `.github/workflows/build-and-test.yml`), and the
+# `-` form is load-bearing: `:-` would treat empty as unset and put `--offline`
+# back on a cold runner.
+CARGO_FLAGS="${CARGO_FLAGS---offline}"
 cleanup() {
     if [ "$KEEP" = "1" ]; then
         echo "cap_fs: scratch kept at $SCRATCH"
@@ -47,8 +55,8 @@ fi
 
 if [ ! -x "$MODHOST" ]; then
     echo ">> building modhost (release)"
-    # shellcheck disable=SC2086
-    (cd "$CL_DIR" && cargo build --release --offline $FEATURES -j 2 --bin modhost) \
+    # shellcheck disable=SC2086 # CARGO_FLAGS is a deliberately split flag list
+    (cd "$CL_DIR" && cargo build --release $CARGO_FLAGS $FEATURES -j 2 --bin modhost) \
         || fail "modhost could not be built"
 fi
 

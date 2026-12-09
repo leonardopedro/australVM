@@ -175,6 +175,21 @@ impl ManifestAuthEngine {
             .get(module)
             .is_some_and(|set| set.contains(effect))
     }
+
+    /// PLAN_lfi.md L6: keep only the kernel grants `allowed` names and return
+    /// the ones this removed. An allowlist file is host policy, so it narrows
+    /// what the manifest asked for and can never add a symbol; the effects
+    /// table is untouched because the file names kernel symbols.
+    pub fn retain_kernel_grants(&mut self, allowed: &BTreeSet<String>) -> Vec<String> {
+        let mut dropped = Vec::new();
+        for set in self.grants.values_mut() {
+            dropped.extend(set.iter().filter(|c| !allowed.contains(*c)).cloned());
+            set.retain(|c| allowed.contains(c));
+        }
+        dropped.sort();
+        dropped.dedup();
+        dropped
+    }
 }
 
 impl AuthorizationEngine for ManifestAuthEngine {

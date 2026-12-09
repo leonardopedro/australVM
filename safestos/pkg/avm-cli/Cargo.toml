@@ -23,6 +23,12 @@ serde.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
 blake3.workspace = true
+# `build-chain` hydrates a translated Termux plan's literal `source_urls`
+# itself (verify sha256, ingest, then feed the stage as a `sources` digest),
+# so a recipe tree needs no manual checkout. Blocking keeps the command
+# synchronous; the workspace already resolves reqwest for the pack cache.
+reqwest = { workspace = true, features = ["blocking"] }
+sha2.workspace = true
 
 [dev-dependencies]
 zstd.workspace = true

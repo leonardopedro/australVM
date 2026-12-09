@@ -187,17 +187,19 @@ jobs:
       - name: build logos (kernel gate binary)
         run: cargo build --release --manifest-path ../unfer/Cargo.toml -p logos
 
-      # The Tent2M parity golden is `prob_kernel`'s figure, not this
-      # repository's: `lib/liquid/dune` generates `Tent2mGolden` from
-      # `lib/liquid/golden/tent2m-goals.txt`, and `LiquidVCTest` compares this
-      # leg's goal set against it — so both sides agree on whatever the file
-      # says, and a golden left behind by a change in the Rust leg is green.
-      # `--check` runs that leg from the sibling `unfer` checked out above
-      # (plain cargo, no nix) and diffs, without writing the tree, so the file
-      # is re-pinned by `scripts/regen-tent2m-golden` rather than by hand.
-      - name: Tent2M parity golden is current (UL3)
+      # The parity goldens are `prob_kernel`'s figures, not this repository's:
+      # `lib/liquid/dune` generates `Tent2mGolden` and `CrtGolden` from
+      # `lib/liquid/golden/{tent2m,crt}-goals.txt`, and `LiquidVCTest` compares
+      # this leg's goal sets against them — so both sides agree on whatever the
+      # files say, and a golden left behind by a change in the Rust leg is
+      # green. `--check` runs each leg from the sibling `unfer` checked out
+      # above (plain cargo, no nix) and diffs, without writing the tree, so the
+      # files are re-pinned by `scripts/regen-goal-golden` rather than by hand.
+      - name: Liquid parity goldens are current (UL3 / UL3b)
         timeout-minutes: 15
-        run: scripts/regen-tent2m-golden --check
+        run: |
+          scripts/regen-goal-golden tent2m --check
+          scripts/regen-goal-golden crt --check
 
       # `make test` is the OCaml suite alone (minutes); the drift controls —
       # 23 whole gate runs and two compiler rebuilds, measured 101-121 min on

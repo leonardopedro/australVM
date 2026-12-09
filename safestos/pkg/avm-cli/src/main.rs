@@ -51,6 +51,14 @@ COMMANDS (implemented over the real subsystems):
   init                         create the store and prefix layout
   put <file> [--name N] [--version V] [--sign <seed-hex32>] [--drv <hex32>]
                                ingest a file as a cell; prints its manifest hash
+  audit <path>... --profile <name>
+                               judge every ELF under each file or directory
+                               against one profile, without installing it:
+                               a directory is walked, non-ELF files are
+                               counted and skipped, and any refusal names the
+                               file and exits 1. --profile is required: an
+                               Android payload accepted as `posix-generic`
+                               would skip exactly the rules it needs.
   get <manifest-hex> [-o FILE] [--hot-limit SZ]
                                hydrate through the ephemeral hot store
   stat <manifest-hex>          manifest as JSON
@@ -154,7 +162,12 @@ COMMANDS (implemented over the real subsystems):
                                `sources` are fetched, and each dependency's
                                stored output archive is added as a source, so
                                `dependencies` is a real content-address edge,
-                               not just an ordering hint. A dependency's
+                               not just an ordering hint. A derivation's
+                               `source_urls` (a translated recipe's literal
+                               TERMUX_PKG_SRCURL/SHA256 pairs) are downloaded
+                               and refused unless they hash to the pin, then
+                               ingested and fed in as `sources`, so a Termux
+                               tree needs no manual checkout. A dependency's
                                output directory is bound at its built path
                                and exported as AVM_<NAME>_OUT.
                                The first dependency output carrying bin/sh
@@ -474,6 +487,7 @@ fn run(argv: &[String]) -> Result<Option<String>, i32> {
     let result = match cmd.as_str() {
         "init" => cmd_init(&ctx),
         "put" => cmd_put(&ctx, args),
+        "audit" => cmd_audit(&ctx, args),
         "stat" => cmd_stat(&ctx, args),
         "install" => cmd_install(&ctx, args),
         "upgrade" => cmd_upgrade(&ctx, args),
@@ -2032,6 +2046,72 @@ fn cps_helper(args: &[String]) -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("cps2cell"))
 }
 
+/// `audit <path>... --profile NAME` — judge every ELF under the given paths
+/// against one profile, without installing anything. The same fail-closed rule
+/// `install` and `build-chain` use, exposed on its own so a tree built by
+/// another driver (a Termux `build-package.sh` tree, a `.deb` payload) can be
+/// judged before it is published.
+fn cmd_audit(_ctx: &Ctx, args: &[String]) -> Result<String, String> {
+    let paths = positionals(args);
+    if paths.is_empty() {
+        return Err("audit needs at least one file or directory".to_string());
+    }
+    let profile = match flag(args, "--profile") {
+        Some(name) => {
+            Target::parse(name).ok_or_else(|| format!("unknown --profile `{name}`"))?
+        }
+        None => {
+            return Err("audit needs --profile NAME, the profile the ELFs must satisfy"
+                .to_string())
+        }
+    };
+    let mut files = Vec::new();
+    for path in paths {
+        collect_files(Path::new(path), &mut files)?;
+    }
+    files.sort();
+    let mut audited = 0usize;
+    let mut skipped = 0usize;
+    for path in &files {
+        let bytes = std::fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+        if !bytes.starts_with(b"\x7fELF") {
+            skipped += 1;
+            continue;
+        }
+        elf_audit::check_auto(&bytes, profile)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        audited += 1;
+    }
+    Ok(serde_json::json!({
+        "profile": profile.name(),
+        "audited": audited,
+        "skipped": skipped,
+    })
+    .to_string())
+}
+
+/// Every regular file under `path`, in a stable order. A symlink is followed
+/// when it names a file: a package tree links its own binaries.
+fn collect_files(path: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+    let meta = std::fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    if meta.is_dir() {
+        let mut entries: Vec<PathBuf> = std::fs::read_dir(path)
+            .map_err(|e| format!("{}: {e}", path.display()))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("{}: {e}", path.display()))?
+            .into_iter()
+            .map(|entry| entry.path())
+            .collect();
+        entries.sort();
+        for entry in entries {
+            collect_files(&entry, out)?;
+        }
+    } else if meta.is_file() {
+        out.push(path.to_path_buf());
+    }
+    Ok(())
+}
+
 fn cmd_put(ctx: &Ctx, args: &[String]) -> Result<String, String> {
     let path = *positionals(args)
         .first()
@@ -3415,6 +3495,46 @@ fn absolute_work(path: &str) -> Result<PathBuf, String> {
 /// them. Folding them into each derivation's hash is what keeps a cached
 /// output from outliving a stricter helper: otherwise editing a check would
 /// leave a stored "success" for a build that check never ran on.
+/// Download one recipe source, refuse it unless it hashes to the plan's
+/// sha256, then ingest it so the stage can read it by content address.
+fn hydrate_source(
+    store: &avm_cas::ChunkStore,
+    name: &str,
+    version: &str,
+    url: &str,
+    want: &str,
+) -> Result<String, String> {
+    use sha2::Digest;
+    let client = reqwest::blocking::Client::builder()
+        .timeout(std::time::Duration::from_secs(600))
+        .build()
+        .map_err(|e| format!("source {url}: {e}"))?;
+    let response = client
+        .get(url)
+        .send()
+        .map_err(|e| format!("source {url}: {e}"))?;
+    let status = response.status();
+    if !status.is_success() {
+        return Err(format!("source {url}: HTTP {status}"));
+    }
+    let bytes = response
+        .bytes()
+        .map_err(|e| format!("source {url}: {e}"))?;
+    let got = sha2::Sha256::digest(&bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    if got != want {
+        return Err(format!(
+            "source {url}: sha256 {got}, but the plan pins {want}"
+        ));
+    }
+    let (manifest, _) = store
+        .put_reader(name, version, std::io::Cursor::new(&bytes[..]), None, None)
+        .map_err(|e| format!("source {url}: {e}"))?;
+    Ok(hex(&manifest.identity_digest()))
+}
+
 fn stage_support_digest(dir: &Path) -> Result<String, String> {
     let mut files: Vec<(String, Vec<u8>)> = Vec::new();
     for entry in std::fs::read_dir(dir).map_err(|e| format!("read {}: {e}", dir.display()))? {
@@ -3558,6 +3678,10 @@ fn cmd_build_chain(ctx: &Ctx, args: &[String]) -> Result<String, String> {
 
     let mut built: Vec<(String, StageResult)> = Vec::new();
     let mut report: Vec<serde_json::Value> = Vec::new();
+    // sha256 -> stored manifest digest, so a source shared by many stages is
+    // downloaded once and every stage gets the same content address.
+    let mut hydrated: std::collections::BTreeMap<String, String> =
+        std::collections::BTreeMap::new();
     let envelope = |stages: &[serde_json::Value]| {
         serde_json::json!({
             "work_root": work.display().to_string(),
@@ -3593,6 +3717,40 @@ fn cmd_build_chain(ctx: &Ctx, args: &[String]) -> Result<String, String> {
             .map_err(|e| format!("read {}: {e}", script_path.display()))?;
         let mut spec = avm_exec::BuildSpec::from_json(value, script).map_err(|e| e.to_string())?;
         spec.support_digest = Some(support_digest.clone());
+        // A translated recipe names its downloads by URL and sha256; hydrate
+        // each into the store and hand the stage the content address, so a
+        // `termux2avm` plan builds with no manual source checkout.
+        let mut hydrated_here = 0usize;
+        if let Some(entries) = value.get("source_urls") {
+            let entries = entries.as_array().ok_or_else(|| {
+                format!("`{name}`: source_urls must be an array")
+            })?;
+            for entry in entries {
+                let url = entry
+                    .get("url")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| format!("`{name}`: source_urls needs a `url`"))?;
+                let sha256 = entry
+                    .get("sha256")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| format!("`{name}`: source_urls needs a `sha256`"))?;
+                let digest = match hydrated.get(sha256) {
+                    Some(digest) => digest.clone(),
+                    None => {
+                        let version = value
+                            .get("version")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("0");
+                        let digest =
+                            hydrate_source(&store, name, version, url, sha256)?;
+                        hydrated.insert(sha256.to_string(), digest.clone());
+                        hydrated_here += 1;
+                        digest
+                    }
+                };
+                spec.sources.push(digest);
+            }
+        }
 
         // Dependency outputs first: the first dependency archive that carries
         // a shell is also this stage's unpacker, so an archive holding `tar`
@@ -3797,6 +3955,7 @@ fn cmd_build_chain(ctx: &Ctx, args: &[String]) -> Result<String, String> {
             "stdout_tail": outcome.stdout_tail(),
             "hermetic": runner.hermetic_active(),
             "audited": audit_target.is_some(),
+            "sources_hydrated": hydrated_here,
         });
         report.push(entry);
         if !outcome.succeeded() {
@@ -3860,6 +4019,12 @@ fn merge_tree(src: &Path, dest: &Path) -> Result<(), String> {
 /// Compiler and linker wrappers for one stage: each tool is invoked with the
 /// merged sysroot on its search path and with a relative `DT_RUNPATH` naming
 /// the package's own `lib` and every declared dependency's slot (Task 2.2).
+/// The merge is a set of dependency outputs, not a complete sysroot, so it is
+/// added with `-isystem`/`-L` after the caller's own flags: `--sysroot` would
+/// replace the toolchain's headers and crt objects with a tree that holds only
+/// the declared dependencies, which fails on a stock compiler the moment a
+/// recipe includes a system header (measured 2026-12-09 on Ubuntu 24.04/gcc 13:
+/// `stdio.h: No such file or directory`).
 /// `--enable-new-dtags` is what makes that entry `RUNPATH` rather than
 /// `RPATH`, the tag Android's linker honours.
 fn write_dependency_wrappers(
@@ -3881,8 +4046,7 @@ fn write_dependency_wrappers(
     }
     let sysroot_flags = match sysroot {
         Some(path) => format!(
-            "--sysroot='{}' -isystem '{}' -L'{}'",
-            path.display(),
+            "-isystem '{}' -L'{}'",
             path.join("include").display(),
             path.join("lib").display()
         ),
@@ -3893,11 +4057,7 @@ fn write_dependency_wrappers(
          -Wl,-rpath,'{rpath}'"
     );
     let link_search = match sysroot {
-        Some(path) => format!(
-            "--sysroot='{}' -L'{}' ",
-            path.display(),
-            path.join("lib").display()
-        ),
+        Some(path) => format!("-L'{}' ", path.join("lib").display()),
         None => String::new(),
     };
     let link_flags = format!(
@@ -5753,6 +5913,97 @@ mod tests {
             .find(|candidate| candidate.is_file())
     }
 
+    /// One-shot loopback HTTP server for a source download.
+    fn serve_source(body: Vec<u8>) -> String {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut socket) = stream else { continue };
+                let mut head = [0u8; 2048];
+                let _ = socket.read(&mut head);
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = socket.write_all(response.as_bytes());
+                let _ = socket.write_all(&body);
+                let _ = socket.flush();
+            }
+        });
+        base
+    }
+
+    /// A translated plan's `source_urls` are hydrated by `build-chain` itself:
+    /// the stage receives the verified bytes as a content-addressed source,
+    /// and a mismatched sha256 refuses before the stage runs.
+    #[test]
+    fn build_chain_hydrates_a_plan_source_url() {
+        use sha2::Digest;
+        let ts = TempStore::new();
+        cmd_init(&ts.ctx).unwrap();
+        let body = b"from the mirror\n";
+        let sha = sha2::Sha256::digest(body)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        let base = serve_source(body.to_vec());
+        let scripts = ts._dir.path().join("scripts");
+        std::fs::create_dir_all(&scripts).unwrap();
+        write(
+            &scripts.join("demo.sh"),
+            b"cat source-0 > \"$out/copied\"\n",
+        );
+        let plan = ts._dir.path().join("plan.json");
+        let entry = |sha: &str| {
+            serde_json::json!({
+                "derivations": [
+                    {"name": "demo", "version": "1", "builder_symbol": "stdenv.build",
+                     "dependencies": [], "sources": [],
+                     "source_urls": [{"url": format!("{base}/demo.tar.gz"), "sha256": sha}],
+                     "env_vars": []},
+                ]
+            })
+        };
+        std::fs::write(&plan, entry(&sha).to_string()).unwrap();
+        let args = vec![
+            plan.display().to_string(),
+            "--scripts".into(),
+            scripts.display().to_string(),
+            "--work".into(),
+            ts._dir.path().join("work").display().to_string(),
+        ];
+        let report: serde_json::Value =
+            serde_json::from_str(&cmd_build_chain(&ts.ctx, &args).unwrap()).unwrap();
+        assert_eq!(report["stages"][0]["sources_hydrated"], 1);
+        assert_eq!(
+            std::fs::read_to_string(ts._dir.path().join("work/stages/demo/out/copied")).unwrap(),
+            "from the mirror\n"
+        );
+
+        // A different pin refuses the bytes the server served, before any
+        // stage script runs.
+        std::fs::write(&plan, entry(&"0".repeat(64)).to_string()).unwrap();
+        let error = cmd_build_chain(
+            &ts.ctx,
+            &[
+                plan.display().to_string(),
+                "--scripts".into(),
+                scripts.display().to_string(),
+                "--work".into(),
+                ts._dir.path().join("refused").display().to_string(),
+            ],
+        )
+        .unwrap_err();
+        assert!(error.contains("plan pins"), "{error}");
+        assert!(
+            !ts._dir.path().join("refused/stages/demo/out/copied").exists(),
+            "a refused source must not run the stage"
+        );
+    }
+
     /// Task 2.2 end to end: `build-chain` compiles a dependency through the
     /// merged sysroot, links the dependent with the wrapper's relative
     /// `$ORIGIN` RUNPATH, and the result runs once the two slots sit beside
@@ -5931,6 +6182,49 @@ mod tests {
             serde_json::from_str(&run(&ts._dir.path().join("plain"), &[]).unwrap()).unwrap();
         assert_eq!(report["stages"][0]["audited"], false);
         assert_eq!(report["stages"][0]["status"], "success");
+    }
+
+    /// `audit` is the profile rule without the install: a malformed ELF is
+    /// refused by the name of the file that carries it, a tree of plain files
+    /// is counted and skipped, and a missing `--profile` is a usage error
+    /// rather than a default.
+    #[test]
+    fn audit_refuses_a_malformed_elf_and_skips_plain_files() {
+        let ts = TempStore::new();
+        let tree = ts._dir.path().join("payload");
+        std::fs::create_dir_all(tree.join("bin")).unwrap();
+        write(&tree.join("README"), b"not an elf\n");
+        write(&tree.join("bin/broken"), b"\x7fELFjunk");
+
+        let error = cmd_audit(
+            &ts.ctx,
+            &[
+                tree.display().to_string(),
+                "--profile".into(),
+                "android-aarch64".into(),
+            ],
+        )
+        .unwrap_err();
+        assert!(error.contains("bin/broken"), "{error}");
+
+        std::fs::remove_file(tree.join("bin/broken")).unwrap();
+        let report: serde_json::Value = serde_json::from_str(
+            &cmd_audit(
+                &ts.ctx,
+                &[
+                    tree.display().to_string(),
+                    "--profile".into(),
+                    "android-aarch64".into(),
+                ],
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(report["audited"], 0);
+        assert_eq!(report["skipped"], 1);
+
+        let error = cmd_audit(&ts.ctx, &[tree.display().to_string()]).unwrap_err();
+        assert!(error.contains("--profile"), "{error}");
     }
 
     #[test]
@@ -9215,7 +9509,18 @@ cp '{plan}' "$PLAN"
         ];
         write_dependency_wrappers(&wrappers, Some(&sysroot), &deps).unwrap();
         let cc = std::fs::read_to_string(wrappers.join("cc")).unwrap();
-        assert!(cc.contains("--sysroot='") && cc.contains("-isystem '"), "{cc}");
+        assert!(
+            cc.contains(&format!("-isystem '{}'", sysroot.join("include").display())),
+            "the dependency headers are on the search path: {cc}"
+        );
+        assert!(
+            cc.contains(&format!("-L'{}'", sysroot.join("lib").display())),
+            "the dependency libs are on the search path: {cc}"
+        );
+        assert!(
+            !cc.contains("--sysroot"),
+            "a merged dependency tree is not a sysroot: {cc}"
+        );
         assert!(cc.contains("--enable-new-dtags"), "{cc}");
         assert!(cc.contains("max-page-size=16384"), "{cc}");
         assert!(

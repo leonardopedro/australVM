@@ -347,4 +347,233 @@ jobs:
       - name: build the translator (avce-from-object)
         run: cargo build --release -p avm-exec --bins --manifest-path safestos/pkg/Cargo.toml
       - name: cap-std refusal, selftest and measured sandbox surface
-        run: scripts/capstd-probe --selftest --online
+        run: |
+          set -o pipefail
+          scripts/capstd-probe --selftest --online 2>&1 | tee capstd-probe.log
+      # Job logs need admin rights, so the measured surface is published as
+      # the transcript it was read from. `always()` keeps a red probe's log
+      # available, which is when it is worth the most.
+      - name: upload the probe transcript
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # actions/upload-artifact@v4
+        with:
+          name: capstd-probe
+          path: capstd-probe.log
+          if-no-files-found: warn
+
+  # ---------------------------------------------------------------------------
+  # U20: the network capability fixtures (NET01–NET06) live in `net_tests`,
+  # which is only compiled with the `capstd` feature — not part of the bridge's
+  # default set — so they have no job of their own and a push never ran them.
+  # This is that job. It builds the minimal configuration the fixtures need
+  # (`test-stubs` for the C runtime symbols, `capstd` for the socket family;
+  # no Cedar, no kernel), which is the configuration they were measured under,
+  # and requires the two fixtures this job exists for to report `ok` by name:
+  # NET03's proxy hop and NET05's per-instance generation. A test whose name
+  # stops running (renamed, gated out) fails here instead of quietly shrinking
+  # the module.
+  # ---------------------------------------------------------------------------
+  capstd-net:
+    name: capstd network fixtures (U20)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # actions/checkout@v4
+      - name: Checkout unfer as sibling (unfer_protocol is a path dep)
+        run: git clone --depth 1 --branch main https://github.com/leonardopedro/unfer.git ../unfer
+      - name: Checkout dynamic-arctic as sibling (unfer_consensus dep)
+        run: git clone --depth 1 --branch main https://github.com/leonardopedro/dynamic-arctic.git ../dynamic-arctic
+      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87  # dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@49a0bdc70d2e1b713ca9e2869b211fcce03d3c1c  # Swatinem/rust-cache@v2
+        with:
+          workspaces: safestos/cranelift
+      - name: run the NET fixtures (capstd feature)
+        run: |
+          set -o pipefail
+          status=0
+          cargo test --no-default-features --features test-stubs,capstd \
+            --lib net_tests --manifest-path safestos/cranelift/Cargo.toml \
+            2>&1 | tee "$RUNNER_TEMP/capstd-net.log" || status=$?
+          log="$RUNNER_TEMP/capstd-net.log"
+          if [ "$status" -eq 0 ]; then
+            for name in \
+              'a_proxy_hop_is_a_dial_to_the_proxy_under_the_same_policy' \
+              'a_socket_token_from_another_instance_generation_is_refused'
+            do
+              grep -E "^test .*net_tests::${name} \.\.\. ok$" "$log" || status=1
+            done
+          fi
+          if [ "$status" -ne 0 ]; then
+            tail -20 "$log" | while IFS= read -r line; do
+              echo "::error title=capstd net fixtures::$line"
+            done
+            exit "$status"
+          fi
+
+  # ---------------------------------------------------------------------------
+  # U20/U26: `capstd-net` asserts two fixtures by name; this job runs the whole
+  # capstd-enabled suite, both halves: the integration file `capstd_tests`
+  # (manifest archetype/grants, hotswap escalation refusal, path traversal, and
+  # D09's instance capabilities) and every `net_tests` fixture (NET01–NET06).
+  # Both targets are built in the same minimal configuration they were measured
+  # under — `test-stubs` for the C runtime symbols, `capstd` for the socket and
+  # fs family, no Cedar and no kernel — because `capstd` is not a default feature
+  # and a default build compiles the fixtures out without saying so.
+  #
+  # A run that compiles out or filters away a suite must fail: cargo exits 0 on
+  # "0 filtered out", so each log has to carry a non-zero `test result: ok.`
+  # line. Both targets run even when the first fails, so one red log does not
+  # hide the other.
+  # ---------------------------------------------------------------------------
+  capstd-suite:
+    name: capstd test suite (U20/U26)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # actions/checkout@v4
+      - name: Checkout unfer as sibling (unfer_protocol is a path dep)
+        run: git clone --depth 1 --branch main https://github.com/leonardopedro/unfer.git ../unfer
+      - name: Checkout dynamic-arctic as sibling (unfer_consensus dep)
+        run: git clone --depth 1 --branch main https://github.com/leonardopedro/dynamic-arctic.git ../dynamic-arctic
+      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87  # dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@49a0bdc70d2e1b713ca9e2869b211fcce03d3c1c  # Swatinem/rust-cache@v2
+        with:
+          workspaces: safestos/cranelift
+      - name: run capstd_tests and the full net fixture suite
+        run: |
+          set -o pipefail
+          status=0
+          cargo test --no-default-features --features test-stubs,capstd \
+            --test capstd_tests --manifest-path safestos/cranelift/Cargo.toml \
+            2>&1 | tee "$RUNNER_TEMP/capstd-tests.log" || status=$?
+          cargo test --no-default-features --features test-stubs,capstd \
+            --lib net_tests --manifest-path safestos/cranelift/Cargo.toml \
+            2>&1 | tee "$RUNNER_TEMP/capstd-net-all.log" || status=$?
+          for log in "$RUNNER_TEMP/capstd-tests.log" "$RUNNER_TEMP/capstd-net-all.log"; do
+            grep -Eq '^test result: ok\. [1-9][0-9]* passed' "$log" || {
+              echo "::error title=capstd suite::no non-zero 'test result: ok.' in $log"
+              status=1
+            }
+          done
+          if [ "$status" -ne 0 ]; then
+            for log in "$RUNNER_TEMP/capstd-tests.log" "$RUNNER_TEMP/capstd-net-all.log"; do
+              tail -20 "$log" | while IFS= read -r line; do
+                echo "::error title=capstd suite::$line"
+              done
+            done
+            exit "$status"
+          fi
+
+  # ---------------------------------------------------------------------------
+  # U26: executing a Rust object as a cell needs a host-native `cps_worker`.
+  # `run-rust.sh` translates, builds and links the x86_64 objects on any host,
+  # but the aarch64 development host reports the executor half as a `[gap]`;
+  # this job is where the x86_64 half is measured instead. The asserted values
+  # are the fixtures' own: 42 (the entry), 11 (a capability read), -1 (a name
+  # the root does not hold), 97 (the pointer table) and 158 (both x86_64 string
+  # literals through `lea`). A `[gap]` line fails the job: on this host every
+  # executor step is expected to have run, so a gap is a regression in the
+  # measurement, not an explained absence.
+  #
+  # The example runs twice: once against the debug tools (fast feedback) and
+  # once against a release build of the same three binaries, which is the
+  # profile a cell is shipped with. The second pass is what says the optimized
+  # `cps_worker`/`avm-pkg` still translate, link and execute — a `cfg` that
+  # differs by profile would only show there.
+  # ---------------------------------------------------------------------------
+  x86_64-cell:
+    name: x86_64 cell execution (U26)
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # actions/checkout@v4
+      - name: Checkout unfer as sibling (Cargo.toml path dep ../../../unfer)
+        run: git clone --depth 1 --branch main https://github.com/leonardopedro/unfer.git ../unfer
+      - name: Checkout dynamic-arctic as sibling (unfer_consensus dep)
+        run: git clone --depth 1 --branch main https://github.com/leonardopedro/dynamic-arctic.git ../dynamic-arctic
+      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87  # dtolnay/rust-toolchain@stable
+      # The x86_64 literal fixture is built for the one x86_64 core the
+      # toolchain carries. The action's `targets:` input did not leave the
+      # core where `rustc --print target-libdir` sees it (measured: the
+      # example reported the no-core `[gap]`), so it is installed explicitly
+      # and its own failure is visible as a step failure.
+      - name: install the x86_64 core for the literal fixture
+        run: rustup target add x86_64-linux-android
+      - uses: Swatinem/rust-cache@49a0bdc70d2e1b713ca9e2869b211fcce03d3c1c  # Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            safestos/cranelift
+            safestos/pkg
+      # What is measured is execution, not optimized code, so the debug
+      # profile is enough and keeps the feedback loop short.
+      - name: build cps_worker (the executor)
+        run: cargo build --bin cps_worker --manifest-path safestos/cranelift/Cargo.toml
+      - name: build avce-from-object and avm-pkg
+        run: cargo build -p avm-exec -p avm-cli --bins --manifest-path safestos/pkg/Cargo.toml
+      - name: run the Rust-object cell example on x86_64
+        run: |
+          set -o pipefail
+          bash examples/cps-worker-cell/run-rust.sh 2>&1 | tee "$RUNNER_TEMP/run-rust.log"
+          log="$RUNNER_TEMP/run-rust.log"
+          for expected in \
+            '  [ok] main returned through cps_worker: x0=42' \
+            '  [ok] probe.txt read through the host: x0=11' \
+            '  [ok] a missing name was refused: x0=-1' \
+            "  [ok] probe.txt named by the cell's .rodata literal: x0=11" \
+            '  [ok] NAMES[0] read through the table: x0=97' \
+            '  [ok] both literals read through lea: x0=158'
+          do
+            grep -F "$expected" "$log" || {
+              echo "::error title=x86_64 cell execution::missing measured line: $expected"
+              exit 1
+            }
+          done
+          if grep -F '  [gap]' "$log" >&2; then
+            echo '::error title=x86_64 cell execution::a measured step reported [gap] on this host'
+            exit 1
+          fi
+      - name: build the cell tools (release, the shipped profile)
+        run: |
+          cargo build --release --bin cps_worker --manifest-path safestos/cranelift/Cargo.toml
+          cargo build --release -p avm-exec -p avm-cli --bins --manifest-path safestos/pkg/Cargo.toml
+      # Same example, same expectations, release binaries: the script's own
+      # `pick` prefers `target/release`, but the paths are named explicitly so
+      # the profile under test cannot silently fall back to the debug build.
+      - name: run the example against the release profile
+        run: |
+          set -o pipefail
+          AVM_AVCE_FROM_OBJECT=$PWD/safestos/pkg/target/release/avce-from-object \
+          AVM_PKG=$PWD/safestos/pkg/target/release/avm-pkg \
+          AVM_CPS_WORKER=$PWD/safestos/cranelift/target/release/cps_worker \
+            bash examples/cps-worker-cell/run-rust.sh \
+            2>&1 | tee "$RUNNER_TEMP/run-rust-release.log"
+          log="$RUNNER_TEMP/run-rust-release.log"
+          for expected in \
+            '  [ok] main returned through cps_worker: x0=42' \
+            '  [ok] probe.txt read through the host: x0=11' \
+            '  [ok] a missing name was refused: x0=-1' \
+            "  [ok] probe.txt named by the cell's .rodata literal: x0=11" \
+            '  [ok] NAMES[0] read through the table: x0=97' \
+            '  [ok] both literals read through lea: x0=158'
+          do
+            grep -F "$expected" "$log" || {
+              echo "::error title=x86_64 cell execution (release)::missing measured line: $expected"
+              exit 1
+            }
+          done
+          if grep -F '  [gap]' "$log" >&2; then
+            echo '::error title=x86_64 cell execution (release)::a measured step reported [gap] on this host'
+            exit 1
+          fi
+      # Job logs need admin rights, so a red example publishes the lines that
+      # explain it. GitHub shows at most ten annotations per step, so the
+      # transcript is condensed into one: each section header and the failing
+      # lines, joined with ` ;; ` instead of one annotation per line.
+      - name: report the example transcript on failure
+        if: failure()
+        run: |
+          for log in "$RUNNER_TEMP/run-rust.log" "$RUNNER_TEMP/run-rust-release.log"; do
+            [ -f "$log" ] || continue
+            detail=$(grep -E '^(== |  \[(fail|gap)\]|  \[ok\].*x0=)' "$log" | tail -12 | paste -sd '~' -)
+            echo "::error title=run-rust transcript::${detail//\~/ ;; }"
+          done

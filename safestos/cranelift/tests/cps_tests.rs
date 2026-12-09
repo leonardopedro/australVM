@@ -747,6 +747,46 @@ fn pinned_reg_child_reads_the_arena_base() {
         got, 22,
         "the clamp must read the base the entry installed in x21, not a stale register"
     );
+
+    // L5's remaining half, measured in the one combination it is about: the base
+    // in x21 with an offset that a `[x21, wN, uxtw]` address form would mask to
+    // 32 bits. The immediate-base test (`sandbox_intrinsics_clamp_to_the_
+    // configured_region`) runs the same addresses through `compile` + `execute`,
+    // which never installs x21; these enter through `enter_jit`, so the base is
+    // the register the entry set. A clamp that read a stale register, or one
+    // that trusted a 32-bit offset, would read `buf[1]` (22) instead of the
+    // clamped base cell (11).
+    let oob = |name: &str, addr: i64| {
+        let ptr = compile(&cps_v1_named(
+            name,
+            &body_call_args("__sandbox_load", &[addr]),
+        ));
+        unsafe { enter_jit(ptr as usize, &[]) }
+    };
+    assert_eq!(
+        oob("pinned_load_at_limit", base as i64 + 32),
+        11,
+        "the limit stays exclusive when the base comes from x21"
+    );
+    assert_eq!(
+        oob("pinned_load_above_2_32", base as i64 + (1 << 32) + 8),
+        11,
+        "a 32-bit offset would truncate this to +8 and read buf[1]; it must clamp"
+    );
+    assert_eq!(
+        oob("pinned_load_below_base", base as i64 - 8),
+        11,
+        "a difference below the base wraps to ~2^64 and only the unsigned compare catches it"
+    );
+    let store = compile(&cps_v1_named(
+        "pinned_store_oob",
+        &body_call_args("__sandbox_store", &[base as i64 + 1024, 99]),
+    ));
+    unsafe { enter_jit(store as usize, &[]) };
+    assert_eq!(
+        buf[0], 99,
+        "an out-of-region store still lands at the x21 base, not past the limit"
+    );
     clear_sandbox_region();
 }
 

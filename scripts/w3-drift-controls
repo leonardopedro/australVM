@@ -186,6 +186,27 @@ expect_pass() {  # log, check text
     grep -qF "[pass] $1" "$2" || { fail "$CASE: $1 did not stay green"; return 1; }
     say "  [pass] $1"   # silent-on-success would read like no assertion at all
 }
+# The `[gap]` verdict and the absence half. `gap()` prints `[gap]  …` (two
+# spaces), which is a different verdict from `[pass]`, so "the drift produced a
+# gap" needs its own matcher; and "the line the pre-fix gate would have printed
+# did not appear" is the other direction of the same assertion — a case that only
+# required the gap would also hold on a gate that printed both.
+expect_gap() {  # log, check text
+    grep -qF "[gap]  $1" "$2" || { fail "$CASE: [gap] $1 did not appear"; return 1; }
+    say "  [gap] $1"
+}
+expect_line() {  # log, literal text
+    grep -qF "$1" "$2" || { fail "$CASE: '$1' is not in the log"; return 1; }
+    say "  line: $1"
+}
+expect_absent() {  # log, text the drift must keep out of the log
+    if grep -qF "$1" "$2"; then
+        grep -F "$1" "$2" | sed 's/^/    /' >&2
+        fail "$CASE: '$1' is in the log, but this drift must prevent it"
+        return 1
+    fi
+    say "  absent: $1"
+}
 expect_detail() {  # log, anchor, substring
     grep -F "$1" "$2" | grep -qF "$3" || {
         grep -F "$1" "$2" | sed 's/^/    /' >&2
@@ -574,11 +595,37 @@ PY
     expect_pass "Phase D: gap_certificate pins its trust split (9 structural / 0 grounded)" "$cw/g"
 }
 
+# The W3 branch that reads the comparator's answer. `mm0-comparator check`
+# prints `[gap]` rows and exits 0 by contract ("gaps are printed, not failed"),
+# so an artifact whose statement stream cannot be re-derived here is a gap the
+# exit code cannot express. The gate reads the row; reading only the exit is what
+# printed `[pass] W3: <artifact> matches its approved statements` for an
+# artifact the comparator had just reported as a gap (measured 2026-12-08 in a
+# checkout without the pairing corpus). This reproduces that input without
+# touching the repository: `AUSTRALVM_W3_ART_ROOT` points the per-artifact check
+# at a scratch model, and the one file left out of it is `pairing/gen_mm0.py`, so
+# generation is unverifiable exactly as it was there. The gap must appear, the
+# comparator's own `[gap]` line and its `0 approved, 1 gap(s)` summary (the
+# exit-0 evidence) must be quoted, and the pass line the pre-fix gate printed
+# must not.
+case_comparator-gap() {
+    mkdir -p "$cw/mm0/pairing" || exit 2
+    for f in "$ROOT"/mm0/*.mm0 "$ROOT"/mm0/*.mm1; do
+        ln -s "$f" "$cw/mm0/$(basename "$f")" || exit 2
+    done
+    gate_run "$cw/g" AUSTRALVM_W3_ART_ROOT="$cw/mm0" || true
+    expect_gap "W3: slot_layout could not be checked here" "$cw/g" &&
+    expect_line "pairing generator absent" "$cw/g" &&
+    expect_line "mm0-comparator: 0 approved, 1 gap(s)" "$cw/g" &&
+    expect_absent "[pass] W3: slot_layout matches its approved statements" "$cw/g" &&
+    expect_pass "Phase D: gap_certificate pins its trust split (9 structural / 0 grounded)" "$cw/g"
+}
+
 CASES="phase-d-trust-split-gap phase-d-trust-split-layout phase-d-theory-coverage
 phase-d-imported-theory phase-d-self-vocabulary phase-d-measured-coverage
 isa-hypothesis-pin clif-vocabulary clif-citations witness-axiom memsafe-edge
 lfi-tier-refusal l10-mount-order l12-admission-order liquid-golden cert-approved
-w3-approved-row bridge-stage-truncation"
+w3-approved-row bridge-stage-truncation comparator-gap"
 
 # One case, in its own scratch dir and temporary root. Runs in a subshell: the
 # report lands in `$work/<case>/report` and the status in `$work/<case>/status`,

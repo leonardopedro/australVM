@@ -15,8 +15,10 @@ fn flag<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
         .map(String::as_str)
 }
 
-/// The first operand, with every flag's value skipped.
-fn positional(args: &[String]) -> Option<&str> {
+/// Every operand, with each flag's value skipped. A real checkout's recipes
+/// live in `packages/` and `x11-packages/`, and a tier spans both.
+fn positionals(args: &[String]) -> Vec<&str> {
+    let mut out = Vec::new();
     let mut index = 0;
     while index < args.len() {
         let arg = args[index].as_str();
@@ -28,23 +30,28 @@ fn positional(args: &[String]) -> Option<&str> {
             index += 1;
             continue;
         }
-        return Some(arg);
+        out.push(arg);
+        index += 1;
     }
-    None
+    out
 }
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|arg| arg == "--help" || arg == "-h") {
         println!(
-            "usage: termux2avm <recipes-dir> --plan <plan.json> --scripts <dir>\n\
+            "usage: termux2avm <recipes-dir>... --plan <plan.json> --scripts <dir>\n\
              \x20      [--tiers <tiers.json> --tier <n>]\n\
              \n\
              Reads every <recipes-dir>/<package>/build.sh (and its\n\
+             *.subpackage.sh files) from every root — a checkout's packages\n\
+             and x11-packages resolve against each other — and writes a\n\
              *.subpackage.sh files) and writes a deterministic stdenv.build\n\
              plan plus one stage script per derivation. With --tiers/--tier,\n\
              only that tier's members and their transitive dependencies are\n\
-             emitted; members with no recipe are reported, not dropped."
+             emitted; members with no recipe are reported, not dropped.\n\
+             Literal TERMUX_PKG_SRCURL/SHA256 pairs go into the plan's\n\
+             source_urls, which avm-pkg build-chain downloads and verifies."
         );
         return ExitCode::SUCCESS;
     }
@@ -61,14 +68,18 @@ fn main() -> ExitCode {
 }
 
 fn run(args: &[String]) -> Result<serde_json::Value, String> {
-    let recipes = positional(args).ok_or_else(|| "needs a recipes directory".to_string())?;
+    let recipes = positionals(args);
+    if recipes.is_empty() {
+        return Err("needs at least one recipes directory".to_string());
+    }
     let plan = flag(args, "--plan")
         .ok_or_else(|| "--plan <plan.json> names the file to write".to_string())?;
     let scripts = flag(args, "--scripts")
         .ok_or_else(|| "--scripts <dir> names where stage scripts go".to_string())?;
 
+    let roots: Vec<PathBuf> = recipes.iter().map(|root| PathBuf::from(*root)).collect();
     let translation =
-        avm_termux::translate(&PathBuf::from(recipes)).map_err(|error| error.to_string())?;
+        avm_termux::translate_all(&roots).map_err(|error| error.to_string())?;
     let (translation, tier) = match (flag(args, "--tier"), flag(args, "--tiers")) {
         (None, None) => (translation, None),
         (Some(number), Some(manifest)) => {
@@ -114,6 +125,12 @@ fn run(args: &[String]) -> Result<serde_json::Value, String> {
         "scripts": scripts,
         "derivations": translation.derivations.len(),
         "subpackages": subpackages,
+        "sources": translation
+            .derivations
+            .iter()
+            .map(|derived| derived.sources.len())
+            .sum::<usize>(),
+        "unsourced_recipes": translation.unsourced_recipes.len(),
         "skipped_dependencies": translation.skipped_dependencies,
         "tier": tier,
     }))

@@ -1483,7 +1483,17 @@ def generate_source(src: dict, tamper: str | None = None) -> tuple[str, str]:
         f"-- Kernel export    : {ndjson.relative_to(WS)}",
         f"--   sha256 {ex.sha256}  (lean4export 3.1.0, re-verified by nanoda",
         "--   in unfer's prob_kernel suite)",
-        f"-- Target theory    : {CIC.relative_to(WS)} (embedded verbatim below)",
+        # `australVM/` is the project's name, not this checkout's directory:
+        # `WS` is the workspace *above* the repository, so `CIC.relative_to(WS)`
+        # carries whatever the checkout happens to be called and the artifacts
+        # then differ by directory name alone. Measured 2026-12-08: the same
+        # commit checked out as `australVM-lfi-sweep` regenerated
+        # `-- Target theory    : australVM-lfi-sweep/docs/cic.mm0`, so
+        # `lean2mm0 check` reported six artifacts out of date in a worktree that
+        # changed nothing. Sibling paths (`unfer/…`, `timepiece/…`) stay
+        # workspace-relative because they name other checkouts, which have
+        # their own fixed names.
+        f"-- Target theory    : australVM/{CIC.relative_to(AVM)} (embedded verbatim below)",
         "--",
         "-- Each `<x>_checked : Term` is the agent-signature encoding of the Lean",
         "-- def's unfolded body (tint / tprim at unf.rs prim_tag bytes / ttrue /",

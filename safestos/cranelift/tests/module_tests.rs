@@ -350,6 +350,54 @@ fn load_and_call_multiple_times() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// PLAN_lfi.md L6: the loader applies `[limits] allowlist` to the engine it
+/// installs. A manifest that grants a symbol the host's file does not name is
+/// refused at load (`LFI-6002`), the same module loads once the file names it,
+/// and a missing file is a refusal rather than "no policy".
+#[test]
+fn the_allowlist_file_gates_a_loaded_module() {
+    use austral_cranelift_bridge::module::ModuleHost;
+
+    let dir = std::env::temp_dir().join("modhost_test_allowlist");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let toml = "[module]\nname = \"allow_listed\"\nversion = \"0.1.0\"\n\
+                archetypes = [\"austral_cps\"]\narchetype = \"austral_cps\"\n\
+                entry = \"run\"\n\n[limits]\nallowlist = \"host.txt\"\n\n\
+                [grants]\nkernel = [\"uk_version\"]\n";
+    std::fs::write(dir.join("module.toml"), toml).unwrap();
+    std::fs::write(
+        dir.join("module.cps"),
+        cps_v1_with_name("run", &body_return_const(7)),
+    )
+    .unwrap();
+
+    // The file names a different symbol, so the grant has no host permission.
+    std::fs::write(dir.join("host.txt"), "uk_evolve\n").unwrap();
+    let mut host = ModuleHost::new();
+    let reason = match host.load(&dir) {
+        Ok(_) => panic!("uk_version is not listed, so the load must be refused"),
+        Err(e) => e,
+    };
+    assert!(reason.contains("LFI-6002"), "got: {reason}");
+    assert!(reason.contains("uk_version"), "got: {reason}");
+
+    // A missing file is a refusal too, never "no policy".
+    std::fs::remove_file(dir.join("host.txt")).unwrap();
+    let reason = match host.load(&dir) {
+        Ok(_) => panic!("the allowlist file is missing, so the load must be refused"),
+        Err(e) => e,
+    };
+    assert!(reason.contains("LFI-6002"), "got: {reason}");
+
+    // Naming the grant admits the module, and the call still runs.
+    std::fs::write(dir.join("host.txt"), "uk_version\n").unwrap();
+    host.load(&dir).expect("admitted");
+    assert_eq!(host.call("allow_listed", "run", &[]).unwrap(), 7);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// L3/L6: two hosted modules in one process never share a region. Each load
 /// reserves its own arena, each compile records *that* arena as the region it
 /// clamped against, and a call is dispatched with the module's own base — so

@@ -873,6 +873,287 @@ let tent_mlw ~(module_name : string) (bounds : tent_bound list) : string =
       theory = [];
     }
 
+(* ── UL3b: the CRT finite-precision guards, stated by this leg ─────────────
+
+   `prob_kernel::usmk`'s `CrtFrame` decides four guards on exact rationals and
+   hands them to its own Why3 leg (`prob_kernel::whyml`'s `TrlUKind::CrtBound`);
+   this is the same statement made here, rendered by the same rules, so the two
+   legs cannot disagree about a figure without one of them failing.
+
+   The figure *provenance* is the frame, not this emitter: every constructor
+   below reads the values out of a {!crt_frame}, exactly as the Rust one reads
+   them out of `CrtFrame`, so a caller cannot state a guard at one frame and
+   certify a witness at another.
+
+   Why3 has no rational sort, so each guard is stated as integers. The
+   wraparound clearance `2·S·|x| + 1 < P` is cross-multiplied by the (positive)
+   denominator, giving the closed form `2·S·|num| + den < P·den`; the
+   divisibility hypothesis `q.den | S` is the linear form `den · (S div den) = S`
+   rather than a divisibility predicate, so it stays inside Why3's linear
+   integer fragment (a denominator that does not divide `S` makes the goal
+   unprovable, which is the honest reading of the Rust side's `CrtScale`); the
+   rank budget is `m ≤ F₀·S`; and the bridge gap is two-sided, because a bridge
+   that holds from one side only is not `crt_u4_transfer_from_uSirk`.
+
+   Nothing here is proved by the emitter — the `.mlw` is what Why3 discharges,
+   and `lib/liquid/golden/crt-goals.txt` is the same goal set as the Rust leg
+   emits it, pinned from `cargo run -p prob_kernel --example crt_goals`.
+
+   Hypotheses are refused, not silently weakened: an empty or non-coprime
+   modulus list, a modulus outside `[2, 2⁶²)`, a scale outside `(0, 2⁶²)`, a
+   non-positive `F₀`, and a non-positive denominator. A caller that passes one
+   of those gets {!Crt_domain}, which is what the Rust leg reports as
+   `UsmkError::CrtDomain`. *)
+
+(** A frame `usmk` would refuse (`UsmkError::CrtDomain`) and this leg must
+    refuse too, rather than state a guard against a frame that cannot
+    reconstruct. *)
+exception Crt_domain of string
+
+(** `CrtFrame[k, P, S]`: `k` pairwise-coprime residue channels, the dynamic
+    range `P = ∏ mᵢ` those channels reconstruct, and the scale `S > 0`. `P` is
+    an arbitrary-precision integer here for the same reason the Rust side keeps
+    it in `i128`: by design it outgrows the carrier (§6, the CRT dynamic-range
+    risk), and it is never materialized in `B`. *)
+type crt_frame = { cf_moduli : int list; cf_range : Z.t; cf_scale : Z.t }
+
+(** `usmk::CARRIER_BOUND`, `2⁶²`: each *channel* stays inside the carrier even
+    when `P` does not. *)
+let crt_carrier_bound = Z.of_string "4611686018427387904"
+
+let crt_frame ~(moduli : int list) ~(scale : Z.t) : crt_frame =
+  if moduli = [] then raise (Crt_domain "no residue channels");
+  if Z.sign scale <= 0 || Z.compare scale crt_carrier_bound >= 0 then
+    raise
+      (Crt_domain
+         (Printf.sprintf "scale %s is outside (0, 2^62)" (Z.to_string scale)));
+  let range = ref Z.one in
+  List.iteri
+    (fun i m ->
+      if m < 2 || Z.compare (Z.of_int m) crt_carrier_bound >= 0 then
+        raise
+          (Crt_domain
+             (Printf.sprintf "modulus %d is outside [2, 2^62)" m));
+      (* Pairwise coprimality is the hypothesis of `ZMod.prodEquivPi`, so a
+         frame without it cannot reconstruct at all (N12.2). *)
+      List.iteri
+        (fun j prev ->
+          if not (Z.equal (Z.gcd (Z.of_int prev) (Z.of_int m)) Z.one) then
+            raise
+              (Crt_domain
+                 (Printf.sprintf "moduli %d = %d and %d = %d are not coprime" j
+                    prev i m)))
+        (List.filteri (fun j _ -> j < i) moduli);
+      range := Z.mul !range (Z.of_int m))
+    moduli;
+  { cf_moduli = moduli; cf_range = !range; cf_scale = scale }
+
+(** One UL3b guard, in the shape the Rust renderer spells: the frame's `(P, S)`
+    are already resolved into it, so a goal cannot be stated at one frame and
+    checked at another. *)
+type crt_obligation =
+  | CrtWraparound of { w_num : Z.t; w_den : Z.t; w_scale : Z.t; w_range : Z.t }
+  | CrtDivisibility of { d_den : Z.t; d_scale : Z.t }
+  | CrtMatrixBudget of { b_rank : int; b_f0 : Z.t; b_scale : Z.t }
+  | CrtBridgeGap of {
+      g_real : Z.t * Z.t;
+      g_usirk : Z.t * Z.t;
+      g_gap : Z.t * Z.t;
+    }
+
+(** One guard as the statement a Why3 goal has to make. `cb_index` is the
+    declaration's position — the Rust leg's `d{n}_` prefix — so a goal name here
+    is the same identifier there. *)
+type crt_bound = {
+  cb_index : int;
+  cb_name : string;
+  cb_obligation : crt_obligation;
+}
+
+(** `crtQuantInt_range_of_bound`: the centered integer `v = x·S` of `x =
+    num/den` stays inside the wraparound margin, `2·S·|x| + 1 < P`.
+
+    Stated cross-multiplied, so it holds or fails independently of whether
+    `den` divides `S` — that separate hypothesis is {!crt_divisibility}. *)
+let crt_wraparound ~(index : int) ~(name : string) ~(frame : crt_frame)
+    ~(value : TentQ.t) : crt_bound =
+  if Z.sign (TentQ.den value) <= 0 then
+    raise
+      (Crt_domain "the wraparound guard needs a positive denominator");
+  {
+    cb_index = index;
+    cb_name = name;
+    cb_obligation =
+      CrtWraparound
+        {
+          w_num = TentQ.num value;
+          w_den = TentQ.den value;
+          w_scale = frame.cf_scale;
+          w_range = frame.cf_range;
+        };
+  }
+
+(** `real_eq_uSirk_error_of_exact_crt`'s first hypothesis: `q.den | S`. *)
+let crt_divisibility ~(index : int) ~(name : string) ~(frame : crt_frame)
+    ~(value : TentQ.t) : crt_bound =
+  if Z.sign (TentQ.den value) <= 0 then
+    raise (Crt_domain "a divisibility hypothesis needs a positive denominator");
+  {
+    cb_index = index;
+    cb_name = name;
+    cb_obligation =
+      CrtDivisibility { d_den = TentQ.den value; d_scale = frame.cf_scale };
+  }
+
+(** `crtRoundingTerm_le`: the rank-uniform error budget `m ≤ F₀·S`. *)
+let crt_matrix_budget ~(index : int) ~(name : string) ~(frame : crt_frame)
+    ~(m : int) ~(f0 : Z.t) : crt_bound =
+  if Z.sign f0 <= 0 then
+    raise (Crt_domain (Printf.sprintf "F0 = %s must be positive" (Z.to_string f0)));
+  {
+    cb_index = index;
+    cb_name = name;
+    cb_obligation =
+      CrtMatrixBudget { b_rank = m; b_f0 = f0; b_scale = frame.cf_scale };
+  }
+
+(** `crt_u4_transfer_from_uSirk`: `|e_real − e_uSirk| ≤ gap`, in the
+    cross-multiplied form the renderer emits. Two-sided, so a bridge that only
+    holds from one side does not discharge it. *)
+let crt_bridge_gap ~(index : int) ~(name : string) ~(real : TentQ.t)
+    ~(usirk : TentQ.t) ~(gap : TentQ.t) : crt_bound =
+  if
+    Z.sign (TentQ.den real) <= 0
+    || Z.sign (TentQ.den usirk) <= 0
+    || Z.sign (TentQ.den gap) <= 0
+  then raise (Crt_domain "the bridge gap needs positive denominators");
+  {
+    cb_index = index;
+    cb_name = name;
+    cb_obligation =
+      CrtBridgeGap
+        {
+          g_real = (TentQ.num real, TentQ.den real);
+          g_usirk = (TentQ.num usirk, TentQ.den usirk);
+          g_gap = (TentQ.num gap, TentQ.den gap);
+        };
+  }
+
+(** The goals one UL3b guard states, spelled the way
+    `prob_kernel::whyml`'s `CrtBound` arm spells them: `id_clearance` for the
+    wraparound margin, `id_divides` for the quotient form of `den | S`,
+    `id_budget` for `m ≤ F₀·S`, and the two-sided `id_gap_upper` /
+    `id_gap_lower` for the bridge. Byte-identical to the Rust renderer's bodies
+    because `lib/liquid/golden/crt-goals.txt` is that leg's own output. *)
+let crt_goals (bounds : crt_bound list) : goal list =
+  let rule =
+    "§8 UL3b CRT (a finite-precision guard on exact integers; the figures are \
+     the frame's, not this emitter's)"
+  in
+  List.concat_map
+    (fun (b : crt_bound) ->
+      let id = Printf.sprintf "d%d_%s" b.cb_index (tent_slug b.cb_name) in
+      match b.cb_obligation with
+      | CrtWraparound { w_num; w_den; w_scale; w_range } ->
+         (* `2·S·|x| + 1 < P` cross-multiplied by `den > 0`, so the left side is
+            the closed integer `2·S·|num| + den`. *)
+         let guard =
+           Z.add
+             (Z.mul (Z.of_int 2) (Z.mul w_scale (Z.abs w_num)))
+             w_den
+         in
+         [
+           {
+             gname = id ^ "_clearance";
+             grule = rule;
+             gbinder = "";
+             gassumes = None;
+             gbody =
+               Printf.sprintf "%s < %s * %s /\\ 0 < %s" (tent_lit guard)
+                 (tent_lit w_range) (tent_lit w_den) (tent_lit w_den);
+             gsyms = [];
+           };
+         ]
+      | CrtDivisibility { d_den; d_scale } ->
+         (* The quotient the hypothesis names, so the goal stays linear: a
+            truncating quotient only satisfies it when `den` divides `S`. *)
+         let quotient = Z.div d_scale d_den in
+         [
+           {
+             gname = id ^ "_divides";
+             grule = rule;
+             gbinder = "";
+             gassumes = None;
+             gbody =
+               Printf.sprintf "0 < %s /\\ %s * %s = %s" (tent_lit d_den)
+                 (tent_lit d_den) (tent_lit quotient) (tent_lit d_scale);
+             gsyms = [];
+           };
+         ]
+      | CrtMatrixBudget { b_rank; b_f0; b_scale } ->
+         [
+           {
+             gname = id ^ "_budget";
+             grule = rule;
+             gbinder = "";
+             gassumes = None;
+             gbody =
+               Printf.sprintf "0 < %s /\\ %d <= %s * %s" (tent_lit b_f0)
+                 b_rank (tent_lit b_f0) (tent_lit b_scale);
+             gsyms = [];
+           };
+         ]
+      | CrtBridgeGap { g_real; g_usirk; g_gap } ->
+         let a, b_den = g_real in
+         let c, d_den = g_usirk in
+         let e, f_den = g_gap in
+         let guards =
+           Printf.sprintf "0 < %s /\\ 0 < %s /\\ 0 < %s" (tent_lit b_den)
+             (tent_lit d_den) (tent_lit f_den)
+         in
+         [
+           {
+             gname = id ^ "_gap_upper";
+             grule = rule;
+             gbinder = "";
+             gassumes = None;
+             gbody =
+               Printf.sprintf
+                 "%s * (%s * %s - %s * %s) <= %s * %s * %s /\\ %s"
+                 (tent_lit f_den) (tent_lit a) (tent_lit d_den) (tent_lit c)
+                 (tent_lit b_den) (tent_lit e) (tent_lit b_den) (tent_lit d_den)
+                 guards;
+             gsyms = [];
+           };
+           {
+             gname = id ^ "_gap_lower";
+             grule = rule;
+             gbinder = "";
+             gassumes = None;
+             gbody =
+               Printf.sprintf
+                 "%s * (%s * %s - %s * %s) <= %s * %s * %s /\\ %s"
+                 (tent_lit f_den) (tent_lit c) (tent_lit b_den) (tent_lit a)
+                 (tent_lit d_den) (tent_lit e) (tent_lit b_den) (tent_lit d_den)
+                 guards;
+             gsyms = [];
+           };
+         ])
+    bounds
+
+(** The `.mlw` a set of UL3b guards is: an ordinary constraints module with no
+    contracts and no theory, so the emitted text is the one {!to_mlw} produces
+    for every other goal set. *)
+let crt_mlw ~(module_name : string) (bounds : crt_bound list) : string =
+  to_mlw
+    {
+      module_name;
+      contracts = [];
+      goals = crt_goals bounds;
+      templates = [];
+      theory = [];
+    }
+
 (* ── call sites: §5.6 APPLICATION ────────────────────────────────────────── *)
 
 (** Everything the caller side of a call needs: the callee's `Requires` and the

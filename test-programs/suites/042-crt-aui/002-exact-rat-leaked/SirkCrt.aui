@@ -1,0 +1,60 @@
+-- UL3b: the CRT finite-precision contract surface of the SIRK kernels.
+--
+-- `CrtFrame[k, P, S]` is `k` pairwise-coprime residue channels, the dynamic
+-- range `P` those channels reconstruct, and the scale `S > 0` every admitted
+-- value is a multiple of `1/S` on (`../unfer/prob_kernel/src/usmk.rs`). `P`
+-- grows past the carrier by design — that is the whole point of the CRT leg —
+-- so it crosses this interface as its own `Int64` field and never as a
+-- promise that `k` channels "imply" it: a caller that wants the range has to
+-- name it, and `k >= 2` is the coprimality-bearing minimum.
+--
+-- `ExactCrtRat[q, S, P]` is a value plus the two hypotheses the zero-rounding
+-- theorem charges: `q.den | S` (`crtRound_exact_of_dvd`) and the centered
+-- wraparound margin `2 * S * |q| + 1 < P` (`crtQuantInt_range_of_bound`).
+-- Both are stated here in the integer form the Why3 leg emits — the margin is
+-- cross-multiplied by the (positive) denominator, and divisibility is named by
+-- the quotient it has to be — so a caller cannot discharge one and claim both.
+--
+-- The rank budget is `m <= F₀ * S` (`crtRoundingTerm_le`). It is a
+-- requirement, not a postcondition: at a fixed `S` a larger rank cannot be
+-- paid for, which is exactly the fixed-precision floor N12.1 refuses to
+-- promote to asymptotic convergence.
+module SirkCrt is
+    """
+    The CRT precision carrier: the frame a witness is stated at, the exact value
+    tag, and the two integer guards the why3 leg discharges.
+    """
+    record CrtFrame: Free is
+        """
+        `k` residue channels reconstructing the range `P` at the scale `S`.
+        """
+        channels: Int64;
+        range: Int64;
+        scale: Int64;
+    end;
+
+    record ExactCrtRat: Free is
+        """
+        The centered integer `v = q * S` with the two hypotheses that make it
+        exact: `den | S` and `2 * S * v + den < range * den`.
+        """
+        quantInt: Int64;
+        den: Int64;
+        scale: Int64;
+        range: Int64;
+    end;
+
+    pragma Liquid_Requires(Contract => "channels >= 2 && range > 0 && scale > 0");
+    function crtFrame(channels: Int64, range: Int64, scale: Int64): CrtFrame;
+
+    pragma Liquid_Requires(Contract => "den > 0 && scale > 0 && quantInt >= 0 && 2 * scale * quantInt + den < range * den");
+    function exactCrtRat(quantInt: Int64, den: Int64, scale: Int64, range: Int64): ExactCrtRat;
+
+    pragma Liquid_Requires(Contract => "den > 0 && quotient >= 0 && den * quotient == scale");
+    pragma Liquid_Ensures(Contract => "result == quotient");
+    function crtDivisibility(den: Int64, quotient: Int64, scale: Int64): Int64;
+
+    pragma Liquid_Requires(Contract => "rank > 0 && f0 > 0 && scale > 0 && rank <= f0 * scale");
+    pragma Liquid_Ensures(Contract => "result == rank");
+    function crtRankBudget(rank: Int64, f0: Int64, scale: Int64): Int64;
+end module.

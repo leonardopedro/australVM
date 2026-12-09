@@ -403,6 +403,11 @@ DEFAULT_SUITES: tuple[str, ...] = (
     # the `2M` tent horizon, and the body that hands back the bare float is
     # refused.
     "041-tent2m-aui",
+    # 042-crt-aui: UL3b's `.aui` contract surface — `CrtFrame[k, P, S]` and
+    # `ExactCrtRat[q, S, P]` carry the centered wraparound margin and the
+    # `q.den | S` hypothesis as stated requirements, and the body that drops the
+    # tag and hands back a bare `Int64` is refused.
+    "042-crt-aui",
 )
 
 

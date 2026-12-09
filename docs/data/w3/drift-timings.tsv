@@ -7,3 +7,4 @@ date	rev	jobs	requested	wall_s	per_case_s	held	gap	outcome	cases	died
 2026-12-05	7fa76fb65	1	1	424	424	1/1	0	held	l12-admission-order	-
 2026-12-05	028cff7e6	1	1	404	404	1/1	0	held	lfi-tier-refusal	-
 2026-12-08	6a1060fa8	3	18	4752	264	18/18	0	held	phase-d-trust-split-gap phase-d-trust-split-layout phase-d-theory-coverage phase-d-imported-theory phase-d-self-vocabulary phase-d-measured-coverage isa-hypothesis-pin clif-vocabulary clif-citations witness-axiom memsafe-edge lfi-tier-refusal l10-mount-order l12-admission-order liquid-golden cert-approved w3-approved-row bridge-stage-truncation	-
+2026-12-09	d7a6a6222	1	1	786	786	1/1	0	held	comparator-gap	-

@@ -146,8 +146,10 @@ dependencies = [
  "avm-exec",
  "avm-manifest",
  "blake3",
+ "reqwest",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "zstd",
 ]
@@ -2014,7 +2016,9 @@ checksum = "eddd3ca559203180a307f12d114c268abf583f59b03cb906fd0b3ff8646c1147"
 dependencies = [
  "base64 0.22.1",
  "bytes",
+ "futures-channel",
  "futures-core",
+ "futures-util",
  "h2",
  "http",
  "http-body",

@@ -470,6 +470,72 @@ w9:
 	  grep -q "REFUTED as stated" /tmp/w9-mem.log \
 	    || { echo "w9: load/store now agree with the model — re-argue the correspondence" >&2; exit 1; }'
 
+# ── Dispatch the tier-0 build farm job ──────────────────────────────────────
+# `build-tier0-aarch64` runs only on `workflow_dispatch` (a cold tier-0 build
+# compiles fifteen packages inside Termux's builder image), and a dispatch is an
+# authenticated REST call: a push cannot start it, and a token is the one thing
+# this repository must not hold. So the token comes from the environment and
+# from nowhere else — `GH_TOKEN`, or `GITHUB_TOKEN` for a shell that already
+# exports it. Not a file and not an argument, both of which put it in the shell
+# history and in `ps`.
+#
+# The PAT (fine-grained, scoped to this repository) needs
+#   Actions: Read and write  — to dispatch the workflow
+#   Contents: Read           — the API resolves a workflow by path
+#
+#   GH_TOKEN=… make dispatch-pkg-termux-avm
+#   GH_TOKEN=… make dispatch-pkg-termux-avm REF=my-branch
+#
+# It prints the run URL when GitHub's API answers with one, and otherwise the
+# workflow's runs page. What each step of the job proves, in order, and the
+# message each one fails with, is in `docs/pkg-termux-avm.md`: triage a red run
+# against that document instead of re-deriving the job's expectations.
+REPO ?= leonardopedro/australVM
+PKG_WORKFLOW ?= pkg-termux-avm.yml
+REF ?= master
+
+.PHONY: dispatch-pkg-termux-avm
+dispatch-pkg-termux-avm:
+	@token="$${GH_TOKEN:-$${GITHUB_TOKEN:-}}"; \
+	if [ -z "$$token" ]; then \
+	  echo "error: no token in GH_TOKEN (or GITHUB_TOKEN)." >&2; \
+	  echo "       GitHub requires a PAT with Actions: Read and write on $(REPO) to dispatch:" >&2; \
+	  echo "         GH_TOKEN=<pat> make dispatch-pkg-termux-avm" >&2; \
+	  exit 1; \
+	fi; \
+	api="https://api.github.com/repos/$(REPO)/actions/workflows/$(PKG_WORKFLOW)"; \
+	body="$$(mktemp)"; trap 'rm -f "$$body"' EXIT; \
+	code="$$(curl -sS -o "$$body" -w '%{http_code}' -X POST \
+	  -H "Authorization: Bearer $$token" \
+	  -H "Accept: application/vnd.github+json" \
+	  -H "X-GitHub-Api-Version: 2022-11-28" \
+	  --data '{"ref":"$(REF)"}' "$$api/dispatches")" \
+	  || { echo "error: the dispatch request failed (network or TLS)." >&2; exit 1; }; \
+	case "$$code" in \
+	  204) echo "dispatched $(PKG_WORKFLOW) on $(REF)" ;; \
+	  401) echo "error: HTTP 401 — the token was rejected: expired, revoked, or not a PAT." >&2; \
+	       sed 's/^/       /' "$$body" >&2; exit 1 ;; \
+	  403) echo "error: HTTP 403 — the token is valid but may not dispatch here." >&2; \
+	       echo "       Actions: Read and write is required on $(REPO); a fork's token cannot dispatch upstream." >&2; \
+	       sed 's/^/       /' "$$body" >&2; exit 1 ;; \
+	  404) echo "error: HTTP 404 — no workflow file $(PKG_WORKFLOW) on $(REF), or the token cannot see the repo." >&2; \
+	       sed 's/^/       /' "$$body" >&2; exit 1 ;; \
+	  422) echo "error: HTTP 422 — the workflow exists but refused the dispatch (bad ref: $(REF)?)." >&2; \
+	       sed 's/^/       /' "$$body" >&2; exit 1 ;; \
+	  *)   echo "error: the dispatch answered HTTP $$code." >&2; \
+	       sed 's/^/       /' "$$body" >&2; exit 1 ;; \
+	esac; \
+	sleep 2; \
+	run="$$(curl -sS -H "Authorization: Bearer $$token" \
+	  -H 'Accept: application/vnd.github+json' \
+	  "$$api/runs?event=workflow_dispatch&per_page=1" \
+	  | sed -n 's/^ *"id": \([0-9][0-9]*\),.*/\1/p' | head -n 1)"; \
+	if [ -n "$$run" ]; then \
+	  echo "run: https://github.com/$(REPO)/actions/runs/$$run"; \
+	else \
+	  echo "run: https://github.com/$(REPO)/actions/workflows/$(PKG_WORKFLOW)"; \
+	fi
+
 .PHONY: loader
 loader:
 	@echo "bridge:  $(BRIDGE_SRC)"

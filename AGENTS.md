@@ -231,6 +231,24 @@ shell, so the `nix-shell -p python3 --run …` wrapper is part of each command:
   how the 403 rate-limit wall appeared). The repo comes from `origin`.
   `python3` is not on the host PATH, so run it as
   `nix-shell -p python3 --run "scripts/ci-logs …"`.
+- `scripts/ci-artifact [NAME]` — downloads a GitHub Actions artifact through
+  the REST API and prints its files (`--dir` writes them instead), with
+  `GH_TOKEN` (or `GITHUB_TOKEN`) from the environment; a missing token is exit
+  2 with the export line, never an unauthenticated fallback. By default it
+  looks in the newest run on the current branch (`--repo OWNER/NAME`,
+  `--branch`, `--run <id>`, `--list`). `--all-runs` searches every run in the
+  repository via `/repos/{repo}/actions/artifacts`, whose `name` filter is an
+  exact match, and orders the response itself by `created_at` then `id` — the
+  endpoint does not return it sorted (measured 2026-12-09: the second
+  `capstd-probe` row was 43 s newer than the first, so taking the response
+  order fetches the older artifact). `--branch` narrows that search on
+  `workflow_run.head_branch`; `--run` together with `--all-runs` is a usage
+  error (exit 2). An expired or missing artifact is exit 1 and says to re-run
+  the job, since Actions keeps artifacts 90 days. `--selftest` pins the
+  newest-first sort (including the `id` tie-break), the branch filter and the
+  usage error with no token and no network, by driving `main` over a fixture
+  shaped like the endpoint's unsorted answer; mutating any one of them turns it
+  red.
 - `scripts/au2mm0` — reflects an Austral kernel's obligations to integer
   polynomials and decides them twice (symbolic expansion + exact sampling),
   refusing `div`/`float` as a gap. `emit` writes
@@ -814,19 +832,28 @@ shell, so the `nix-shell -p python3 --run …` wrapper is part of each command:
   still green. One full gate run.
 - `scripts/w3-drift-controls` — one case for each of the thirteen checks the
   census classified `copy`, plus the certification run with an approval present
-  (`<case>`, `--list`, `all`, `-j N`); 15 cases: Phase D's two
+  (`<case>`, `--list`, `all`, `-j N`); 19 cases: Phase D's two
   trust splits and its four coverage/vocabulary claims, the W8 hypothesis pin,
   the `clif_step` vocabulary and pinned citations, the witness's axiom table, the
   memsafe edge census, the Liquid golden, the refinement's certificate with an
-  approval present, and `mm0-toolchain-gap` (the gate's "absent tool is a gap"
+  approval present, the three LFI pins (`lfi-tier-refusal`, `l10-mount-order`,
+  `l12-admission-order`), the rename-staging scan (`bridge-stage-truncation`),
+  `comparator-gap` (the W3 branch that reads the comparator's answer: the
+  per-artifact check is pointed at a scratch model missing `pairing/gen_mm0.py`,
+  so generation is `[gap]` with exit 0, and the run must print the `[gap]` and
+  none of the `[pass] W3: <artifact> matches …` a fix-less gate printed), and
+  `mm0-toolchain-gap` (the gate's "absent tool is a gap"
   branch: `mm0-rs`/`mm0-c` are taken out of `PATH` and the four W9.3 measures
   must read `[gap]` with the run still exiting 0 — otherwise every control above
   that needs a green baseline is unrunnable on a host without them). Each builds
   a scratch copy, drifts one claim in it, runs the
   whole gate with the read-only override that points at the copy
-  (`AUSTRALVM_MM0_DIR`, `AUSTRALVM_LIQUID_GOLDEN`, or the existing
-  `AUSTRALVM_CLIF` / `AUSTRALVM_APPROVED_ROOT`), and requires exit 1 with the
-  expected `[FAIL]` line — plus at least one `[pass]` line the drift does not
+  (`AUSTRALVM_MM0_DIR`, `AUSTRALVM_LIQUID_GOLDEN`, `AUSTRALVM_W3_ART_ROOT`, or
+  the existing `AUSTRALVM_CLIF` / `AUSTRALVM_APPROVED_ROOT`), and requires the
+  verdict the drift belongs to: exit 1 with the expected `[FAIL]` line — or,
+  for `comparator-gap`, the `[gap]` line and the absence of the `[pass]` a
+  gate that only reads the comparator's exit code printed — plus at least one
+  `[pass]` line the drift does not
   touch, because an expected failure alone is also what a run that broke
   wholesale prints. Since 2026-11-19 every case carries that second half; the
   nine that did not (`phase-d-theory-coverage`, `phase-d-imported-theory`,
