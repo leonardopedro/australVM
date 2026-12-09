@@ -107,9 +107,20 @@ $(BIN): $(SRC) | check-bridge-fresh check-bridge-copy check-dune
 # either in the cargo cache or a path dep into ../unfer, so the network is not
 # needed; if a *new* crate is ever added, run `make bridge CARGO_FLAGS=` once.
 CARGO_FLAGS ?= --offline
+# rustc parallelism is this tree's peak-memory step, and it is what the global
+# OOM killer has been taking: measured 2026-12-09 on a 30 GiB host, four global
+# OOMs in one hour each ended with `Out of memory: Killed process … (rustc)
+# anon-rss:3568924kB` while `cargo build --release` runs were in flight (and one
+# took the coding session with it). Cargo spawns one job per core (12 here) and
+# the release profile's `lto = true` adds a single large link process on top.
+# `-j` changes scheduling only, never the emitted bytes, so the W5 object digest
+# and the certificate pins are untouched; the default is capped at 4 jobs and a
+# bigger host raises it:
+#   make bridge CARGO_JOBS=8
+CARGO_JOBS ?= $(shell n=$$(nproc 2>/dev/null || echo 2); echo $$(( n > 4 ? 4 : n )))
 .PHONY: bridge
 bridge: lib/BuiltInModules.ml | check-dune
-	cargo build --release $(CARGO_FLAGS) --manifest-path safestos/cranelift/Cargo.toml
+	cargo build --release -j $(CARGO_JOBS) $(CARGO_FLAGS) --manifest-path safestos/cranelift/Cargo.toml
 # `check-bridge-fresh` compares mtimes, but cargo compares fingerprints: after a
 # no-op rebuild it leaves the `.so` older than a source whose bytes it has
 # already seen, and the gate then refuses a link that is in fact current. The
@@ -276,7 +287,7 @@ annotation-selftests:
 lint:
 	@nix develop "git+file://$(CURDIR)#ocaml" -c bash -c '\
 	  set -o pipefail; set -e; \
-	  cargo clippy --manifest-path safestos/cranelift/Cargo.toml --all-targets -- -D warnings; \
+	  cargo clippy -j $(CARGO_JOBS) --manifest-path safestos/cranelift/Cargo.toml --all-targets -- -D warnings; \
 	  cargo fmt --manifest-path safestos/cranelift/Cargo.toml -- --check; \
 	  echo "--- lint clean: clippy -D warnings and fmt --check (safestos/cranelift)"'
 
