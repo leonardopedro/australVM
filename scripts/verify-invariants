@@ -4857,14 +4857,36 @@ check "CI: every cache restore prefix list is newline-separated ($_ci_keys key(s
 _ci_run_dir="$(mktemp -d)"
 _ci_run_scan="$(awk -v dir="$_ci_run_dir" '
     function ind(s) { match(s, /^[ \t]*/); return RLENGTH }
-    FNR == 1 { inblock = 0 }
+    # A `|`/`>` block scalar is dedented by the indentation of its first
+    # non-empty line, and that is what GitHub runs: the YAML parser strips it
+    # before the shell ever sees the step. Reading the block with its YAML
+    # indentation instead would leave a heredoc terminator indented, so
+    # `bash -n` reads the rest of the step as heredoc payload — a warning, no
+    # syntax error, and every line after the terminator unchecked (this gate
+    # reported exactly that false failure for `pkg-termux-avm.yml`).
+    function flush(   i, d, s) {
+        if (!nb) { inblock = 0; return }
+        for (i = 1; i <= nb; i++) {
+            s = buf[i]
+            if (s ~ /^[ \t]*$/) continue
+            d = ind(s)
+            break
+        }
+        for (i = 1; i <= nb; i++) {
+            s = buf[i]
+            if (s ~ /^[ \t]*$/) print "" > cur
+            else print substr(s, d + 1) > cur
+        }
+        nb = 0
+        inblock = 0
+    }
+    FNR == 1 { inblock = 0; nb = 0 }
     {
         line = $0
         sub(/\r$/, "", line)
         if (inblock) {
-            if (line ~ /^[ \t]*$/) { print line > cur; next }
-            if (ind(line) > base) { print line > cur; next }
-            inblock = 0
+            if (line ~ /^[ \t]*$/ || ind(line) > base) { buf[++nb] = line; next }
+            flush()
         }
         if (match(line, /^[ \t]*run:/)) {
             val = substr(line, RLENGTH + 1)
@@ -4874,11 +4896,11 @@ _ci_run_scan="$(awk -v dir="$_ci_run_dir" '
             cur = sprintf("%s/%03d.sh", dir, n)
             printf "# %s:%d\n", FILENAME, FNR > cur
             printf "%s %s:%d\n", cur, FILENAME, FNR > (dir "/index")
-            if (val ~ /^[|>]/) { inblock = 1; base = ind(line); next }
+            if (val ~ /^[|>]/) { inblock = 1; base = ind(line); nb = 0; next }
             print val > cur
         }
     }
-    END { printf "count %d\n", n }
+    END { flush(); printf "count %d\n", n }
 ' "$repo_root"/.github/workflows/*.yml)"
 _ci_run_count="$(printf '%s\n' "$_ci_run_scan" | sed -n 's/^count //p')"
 _ci_run_bad=""
