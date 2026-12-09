@@ -383,10 +383,13 @@ jobs:
       - name: Checkout dynamic-arctic as sibling (unfer_consensus dep)
         run: git clone --depth 1 --branch main https://github.com/leonardopedro/dynamic-arctic.git ../dynamic-arctic
       - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87  # dtolnay/rust-toolchain@stable
-        with:
-          # The x86_64 literal fixture is built for the one x86_64 core the
-          # toolchain carries; `run-rust.sh` reports a `[gap]` without it.
-          targets: x86_64-linux-android
+      # The x86_64 literal fixture is built for the one x86_64 core the
+      # toolchain carries. The action's `targets:` input did not leave the
+      # core where `rustc --print target-libdir` sees it (measured: the
+      # example reported the no-core `[gap]`), so it is installed explicitly
+      # and its own failure is visible as a step failure.
+      - name: install the x86_64 core for the literal fixture
+        run: rustup target add x86_64-linux-android
       - uses: Swatinem/rust-cache@49a0bdc70d2e1b713ca9e2869b211fcce03d3c1c  # Swatinem/rust-cache@v2
         with:
           workspaces: |
