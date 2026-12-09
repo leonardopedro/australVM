@@ -5307,6 +5307,31 @@ fi
 check_py "pkg: the two-root job's work-root assertions refuse every drift" \
     python3 "$repo_root/scripts/pkg-chain-report-check" --selftest
 
+# The tier-0 job's extraction and audit is `scripts/pkg-tier0-audit`, so the
+# code the job runs is the code this checks. Its selftest builds synthetic
+# `.deb` files: a host ELF must be refused under `android-aarch64` (the rule the
+# job exists for cannot be green when nothing judged anything), a payload of
+# scripts must be counted and skipped, and a bundle with no package must be
+# refused rather than publish an empty audit. The refusal assertions were
+# mutation-tested — `|| true` on the audit, and dropping the empty-bundle
+# check, each make it fail. Exit 2 is an absent `dpkg-deb`/`avm-pkg`, which is
+# a gap, not a pass.
+_t0_audit_status=0
+_t0_audit_log="$(bash "$repo_root/scripts/pkg-tier0-audit" selftest 2>&1)" \
+    || _t0_audit_status=$?
+case $_t0_audit_status in
+    0)
+        check "pkg: the tier-0 extract+audit refuses a host ELF in a synthetic .deb" true
+        ;;
+    2)
+        gap "pkg: tier-0 extract+audit not exercised (dpkg-deb or avm-pkg absent)"
+        ;;
+    *)
+        printf '%s\n' "$_t0_audit_log" | tail -3 | sed 's/^/    /' >&2
+        check "pkg: the tier-0 extract+audit refuses a host ELF in a synthetic .deb" false
+        ;;
+esac
+
 # --- Egison: the generated rules and the conformance oracle ------------------
 # PLAN_egison.md ships its rule modules as generator output, not hand-written
 # Austral: `scripts/egison-gen` reads `rules.egison` and emits one module per

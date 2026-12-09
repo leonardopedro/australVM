@@ -189,10 +189,10 @@ jobs:
         working-directory: termux-packages
         run: |
           set -eu
-          members=$(python3 -c 'import json,sys; t=json.load(open(sys.argv[1]))["tiers"][0]; sys.exit("tier 0 is not bootstrap") if t["name"] != "bootstrap" else print(" ".join(t["members"]))' \
-            "$GITHUB_WORKSPACE/safestos/pkg/termux/tiers/aarch64.json")
-          echo "tier 0: $members"
-          ./build-package.sh -a aarch64 $members
+          read -r -a members <<<"$(python3 -c 'import json,sys; t=json.load(open(sys.argv[1]))["tiers"][0]; sys.exit("tier 0 is not bootstrap") if t["name"] != "bootstrap" else print(" ".join(t["members"]))' \
+            "$GITHUB_WORKSPACE/safestos/pkg/termux/tiers/aarch64.json")"
+          echo "tier 0: ${members[*]}"
+          ./build-package.sh -a aarch64 "${members[@]}"
 
       - name: upload the aarch64 packages
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # actions/upload-artifact@v4
@@ -227,15 +227,18 @@ jobs:
           path: debs
 
       # The payload is the .deb's data tree, which is what a device installs:
-      # auditing the archive itself would only judge its compression.
-      - name: audit every produced ELF
+      # auditing the archive itself would only judge its compression. The
+      # extraction and the audit live in scripts/pkg-tier0-audit, whose selftest
+      # builds a synthetic .deb and requires a host ELF to be refused, so this
+      # step and the gate exercise the same code.
+      - name: extract the payloads and audit every produced ELF
         run: |
           set -eu
-          mkdir -p target/tier0/payload
-          for deb in debs/*.deb; do
-            dpkg-deb -x "$deb" "target/tier0/payload/$(basename "$deb" .deb)"
-          done
-          safestos/pkg/target/release/avm-pkg audit target/tier0/payload \
+          mkdir -p target/tier0
+          scripts/pkg-tier0-audit extract \
+            --debs debs \
+            --payload target/tier0/payload \
+            --avm safestos/pkg/target/release/avm-pkg \
             --profile android-aarch64 | tee target/tier0/audit.json
 
       - name: publish the aarch64 packages to R2
