@@ -39,6 +39,14 @@ root, check against it, read the statements, and only then let the owner
 commit `mm0/approved/<artifact>.stmts` themselves. `--dry-run` is the
 same review without the scratch root.
 
+`check` also takes `--artifact-root DIR` (default `mm0`): the model directory
+whose `<artifact>.mm0`/`.mm1` are regenerated and whose emitter is re-run. It
+is read-only in the same way as the approved root — it moves which directory a
+check reads, not what an approval says — and it exists so a drift control can
+reproduce "the generator this artifact needs is absent" in a scratch copy of
+the model (`scripts/w3-drift-controls comparator-gap`) without touching the
+repository's own `mm0/`.
+
 Exit codes: 0 ok (gaps are printed, not failed), 1 refusal, 2 cannot verify
 (tooling or theory file absent — the `[gap]` convention of
 scripts/verify-invariants).
@@ -199,12 +207,13 @@ def sha256_file(path: Path) -> str:
 # ── the artifact: statements, canonicalized ──────────────────────────────
 
 
-def generate_statements(mm1: Path, tmp: Path) -> list[str]:
+def generate_statements(mm1: Path, tmp: Path,
+                        gen: Path = GEN_MM0) -> list[str]:
     """Regenerate the public statement stream through the pairing generator."""
-    if not GEN_MM0.exists():
-        raise Unverifiable(f"pairing generator absent: {GEN_MM0}")
+    if not gen.exists():
+        raise Unverifiable(f"pairing generator absent: {gen}")
     raw = tmp / (mm1.stem + ".stmts.raw")
-    v = subprocess.run([sys.executable, str(GEN_MM0), str(mm1), str(raw)],
+    v = subprocess.run([sys.executable, str(gen), str(mm1), str(raw)],
                        capture_output=True, text=True)
     if v.returncode != 0:
         raise Unverifiable(f"gen_mm0 refused {mm1.name}: {v.stderr.strip()[:200]}")
@@ -426,7 +435,8 @@ def emitter_check(stem: str, artifact_root: Path) -> None:
 
 
 def check_one(stem: str, artifact_root: Path, approved_root: Path,
-              theory_root: Path | None) -> str:
+              theory_root: Path | None,
+              gen: Path = GEN_MM0) -> str:
     """Return a one-line result; raise Refusal/Unverifiable on a mismatch."""
     path = approved_path(stem, approved_root)
     if not path.exists():
@@ -437,7 +447,7 @@ def check_one(stem: str, artifact_root: Path, approved_root: Path,
     meta, want = read_approved(path)
 
     with tempfile.TemporaryDirectory() as td:
-        got = generate_statements(artifact_root / f"{stem}.mm1", Path(td))
+        got = generate_statements(artifact_root / f"{stem}.mm1", Path(td), gen)
     theories = theory_entries(stem, artifact_root)
     if theory_root is not None:
         theories = [(rel, (theory_root / rel).read_text()
@@ -532,12 +542,13 @@ def cmd_approve(args) -> int:
 
 
 def cmd_check(args) -> int:
-    stems = args.artifacts or artifacts(MM0)
+    art = Path(args.artifact_root)
+    stems = args.artifacts or artifacts(art)
     root = Path(args.approved_root)
     gaps = failures = 0
     for stem in stems:
         try:
-            print(f"[ok]   {check_one(stem, MM0, root, None)}")
+            print(f"[ok]   {check_one(stem, art, root, None, art / 'pairing' / 'gen_mm0.py')}")
         except Unverifiable as e:
             print(f"[gap]  {e}")
             gaps += 1
@@ -687,6 +698,14 @@ def main(argv: list[str]) -> int:
     sub.choices["approve"].add_argument(
         "--dry-run", action="store_true",
         help="print the statements that would be approved, write nothing")
+    # The artifact side of a check, relocatable for the same reason the approved
+    # side is: a drift control that removes a generator from a scratch copy of
+    # the model has to be able to point the check at that copy. Only `check`
+    # takes it — `approve` writes an approval for the repository's artifacts,
+    # and a check must not read a different artifact than the one approved.
+    sub.choices["check"].add_argument(
+        "--artifact-root", default=str(MM0),
+        help="directory holding <artifact>.mm0/.mm1 (default mm0)")
     sub.add_parser("selftest")
     sub.add_parser("emitters")
     args = p.parse_args(argv)
