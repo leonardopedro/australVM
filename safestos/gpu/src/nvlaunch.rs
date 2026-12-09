@@ -106,7 +106,10 @@ impl std::fmt::Display for Refusal {
                 f,
                 "the PTX entry takes {ptx} parameter(s); the bundle records {recorded}"
             ),
-            Refusal::ExtentMismatch { recorded, requested } => write!(
+            Refusal::ExtentMismatch {
+                recorded,
+                requested,
+            } => write!(
                 f,
                 "the launch extent is {requested}; the bundle records {recorded}. The emitted \
                  kernel guards `gid > extent - 1`, so a smaller extent would leave the guard \
@@ -161,8 +164,14 @@ pub fn ptx_facts(text: &str) -> Result<Facts, String> {
             target_chip = Some(rest.split_whitespace().next().unwrap_or("").to_string());
         } else if let Some(rest) = t.strip_prefix(".address_size ") {
             address_size = rest.trim().parse::<u32>().ok();
-        } else if let Some(rest) = t.strip_prefix(".visible .entry ").or_else(|| t.strip_prefix(".entry ")) {
-            let name = rest.split(|c: char| c == '(' || c.is_whitespace()).next().unwrap_or("");
+        } else if let Some(rest) = t
+            .strip_prefix(".visible .entry ")
+            .or_else(|| t.strip_prefix(".entry "))
+        {
+            let name = rest
+                .split(|c: char| c == '(' || c.is_whitespace())
+                .next()
+                .unwrap_or("");
             entry = Some(name.to_string());
             in_entry = rest.contains('(') && !rest.contains(')');
         } else if in_entry {
@@ -183,7 +192,8 @@ pub fn ptx_facts(text: &str) -> Result<Facts, String> {
         entry: entry.ok_or_else(|| "the PTX declares no .entry".to_string())?,
         params,
         target_chip: target_chip.ok_or_else(|| "the PTX declares no .target".to_string())?,
-        address_size: address_size.ok_or_else(|| "the PTX declares no .address_size".to_string())?,
+        address_size: address_size
+            .ok_or_else(|| "the PTX declares no .address_size".to_string())?,
         converts_pointers,
         uses_block_id,
     })
@@ -196,7 +206,11 @@ pub fn capability_of(chip: &str) -> Option<(i32, i32)> {
     // `sm_61` is major 6, minor 1; `sm_90a` is (9, 0) — the suffix is an
     // architecture variant, not part of the minor number.
     let mut chars = digits.chars();
-    let major: String = chars.by_ref().take_while(char::is_ascii_digit).take(1).collect();
+    let major: String = chars
+        .by_ref()
+        .take_while(char::is_ascii_digit)
+        .take(1)
+        .collect();
     let minor: String = chars.take_while(char::is_ascii_digit).collect();
     Some((major.parse().ok()?, minor.parse().ok()?))
 }
@@ -271,10 +285,9 @@ pub fn plan(
         return Err(Refusal::NoAddressConversion);
     }
     if let Some((major, minor)) = device {
-        let chip = capability_of(&facts.target_chip)
-            .ok_or_else(|| Refusal::TargetUnreadable {
-                chip: facts.target_chip.clone(),
-            })?;
+        let chip = capability_of(&facts.target_chip).ok_or_else(|| Refusal::TargetUnreadable {
+            chip: facts.target_chip.clone(),
+        })?;
         if chip > (major, minor) {
             return Err(Refusal::TargetNewerThanDevice {
                 chip: facts.target_chip.clone(),
@@ -384,7 +397,8 @@ pub mod driver {
         ) -> CuResult,
         sync: unsafe extern "C" fn() -> CuResult,
         error_name: unsafe extern "C" fn(CuResult, *mut *const c_char) -> CuResult,
-        link_create: unsafe extern "C" fn(c_int, *mut c_int, *mut *mut c_void, *mut CuLinkState) -> CuResult,
+        link_create:
+            unsafe extern "C" fn(c_int, *mut c_int, *mut *mut c_void, *mut CuLinkState) -> CuResult,
         link_add: unsafe extern "C" fn(
             CuLinkState,
             c_int,
@@ -406,13 +420,21 @@ pub mod driver {
         /// device 0 and create a context. An absent library or device is an
         /// `Err`, which the callers report as an unavailable probe.
         pub fn open(device_index: i32) -> Result<Driver, String> {
-            let path = std::env::var("AUSTRAL_LIBCUDA").unwrap_or_else(|_| "libcuda.so.1".to_string());
-            let cpath = CString::new(path.clone()).map_err(|_| "AUSTRAL_LIBCUDA contains NUL".to_string())?;
-            let handle = unsafe { dlopen(cpath.as_ptr(), 2 /* RTLD_NOW */) };
+            let path =
+                std::env::var("AUSTRAL_LIBCUDA").unwrap_or_else(|_| "libcuda.so.1".to_string());
+            let cpath = CString::new(path.clone())
+                .map_err(|_| "AUSTRAL_LIBCUDA contains NUL".to_string())?;
+            let handle = unsafe {
+                dlopen(cpath.as_ptr(), 2 /* RTLD_NOW */)
+            };
             if handle.is_null() {
                 let err = unsafe {
                     let e = dlerror();
-                    if e.is_null() { String::new() } else { CStr::from_ptr(e).to_string_lossy().into_owned() }
+                    if e.is_null() {
+                        String::new()
+                    } else {
+                        CStr::from_ptr(e).to_string_lossy().into_owned()
+                    }
                 };
                 return Err(format!("cannot load {path}: {err}"));
             }
@@ -427,29 +449,48 @@ pub mod driver {
                 }};
             }
             let init: unsafe extern "C" fn(u32) -> CuResult = sym!("cuInit", _);
-            let device_count: unsafe extern "C" fn(*mut c_int) -> CuResult = sym!("cuDeviceGetCount", _);
-            let device_get: unsafe extern "C" fn(*mut CuDevice, c_int) -> CuResult = sym!("cuDeviceGet", _);
+            let device_count: unsafe extern "C" fn(*mut c_int) -> CuResult =
+                sym!("cuDeviceGetCount", _);
+            let device_get: unsafe extern "C" fn(*mut CuDevice, c_int) -> CuResult =
+                sym!("cuDeviceGet", _);
             let device_name: unsafe extern "C" fn(*mut c_char, c_int, CuDevice) -> CuResult =
                 sym!("cuDeviceGetName", _);
             let device_attr: unsafe extern "C" fn(*mut c_int, c_int, CuDevice) -> CuResult =
                 sym!("cuDeviceGetAttribute", _);
-            let driver_version: unsafe extern "C" fn(*mut c_int) -> CuResult = sym!("cuDriverGetVersion", _);
+            let driver_version: unsafe extern "C" fn(*mut c_int) -> CuResult =
+                sym!("cuDriverGetVersion", _);
             let ctx_create: unsafe extern "C" fn(*mut CuContext, u32, CuDevice) -> CuResult =
                 sym!("cuCtxCreate_v2", _);
-            let ctx_destroy: unsafe extern "C" fn(CuContext) -> CuResult = sym!("cuCtxDestroy_v2", _);
+            let ctx_destroy: unsafe extern "C" fn(CuContext) -> CuResult =
+                sym!("cuCtxDestroy_v2", _);
             let module_load: unsafe extern "C" fn(*mut CuModule, *const c_void) -> CuResult =
                 sym!("cuModuleLoadData", _);
-            let module_unload: unsafe extern "C" fn(CuModule) -> CuResult = sym!("cuModuleUnload", _);
-            let function_get: unsafe extern "C" fn(*mut CuFunction, CuModule, *const c_char) -> CuResult =
-                sym!("cuModuleGetFunction", _);
-            let mem_alloc: unsafe extern "C" fn(*mut CuDevicePtr, usize) -> CuResult = sym!("cuMemAlloc_v2", _);
+            let module_unload: unsafe extern "C" fn(CuModule) -> CuResult =
+                sym!("cuModuleUnload", _);
+            let function_get: unsafe extern "C" fn(
+                *mut CuFunction,
+                CuModule,
+                *const c_char,
+            ) -> CuResult = sym!("cuModuleGetFunction", _);
+            let mem_alloc: unsafe extern "C" fn(*mut CuDevicePtr, usize) -> CuResult =
+                sym!("cuMemAlloc_v2", _);
             let mem_free: unsafe extern "C" fn(CuDevicePtr) -> CuResult = sym!("cuMemFree_v2", _);
             let memcpy_htod: unsafe extern "C" fn(CuDevicePtr, *const c_void, usize) -> CuResult =
                 sym!("cuMemcpyHtoD_v2", _);
             let memcpy_dtoh: unsafe extern "C" fn(*mut c_void, CuDevicePtr, usize) -> CuResult =
                 sym!("cuMemcpyDtoH_v2", _);
             let launch: unsafe extern "C" fn(
-                CuFunction, u32, u32, u32, u32, u32, u32, u32, *mut c_void, *mut *mut c_void, *mut c_void,
+                CuFunction,
+                u32,
+                u32,
+                u32,
+                u32,
+                u32,
+                u32,
+                u32,
+                *mut c_void,
+                *mut *mut c_void,
+                *mut c_void,
             ) -> CuResult = sym!("cuLaunchKernel", _);
             let sync: unsafe extern "C" fn() -> CuResult = sym!("cuCtxSynchronize", _);
             let error_name: unsafe extern "C" fn(CuResult, *mut *const c_char) -> CuResult =
@@ -484,13 +525,19 @@ pub mod driver {
                         }
                     }
                     if found.is_null() {
-                        return Err(format!("{path} exports neither {} nor {}", $name, $fallback));
+                        return Err(format!(
+                            "{path} exports neither {} nor {}",
+                            $name, $fallback
+                        ));
                     }
                     unsafe { std::mem::transmute::<*mut c_void, $ty>(found) }
                 }};
             }
-            let link_complete: unsafe extern "C" fn(CuLinkState, *mut *mut c_void, *mut usize) -> CuResult =
-                sym_any!("cuLinkComplete_v2", "cuLinkComplete", _);
+            let link_complete: unsafe extern "C" fn(
+                CuLinkState,
+                *mut *mut c_void,
+                *mut usize,
+            ) -> CuResult = sym_any!("cuLinkComplete_v2", "cuLinkComplete", _);
             let link_destroy: unsafe extern "C" fn(CuLinkState) -> CuResult =
                 sym_any!("cuLinkDestroy_v2", "cuLinkDestroy", _);
 
@@ -539,13 +586,22 @@ pub mod driver {
             let mut dev: CuDevice = 0;
             self.check((self.device_get)(&mut dev, index), "cuDeviceGet")?;
             let mut name = [0 as c_char; 256];
-            self.check((self.device_name)(name.as_mut_ptr(), name.len() as c_int, dev), "cuDeviceGetName")?;
+            self.check(
+                (self.device_name)(name.as_mut_ptr(), name.len() as c_int, dev),
+                "cuDeviceGetName",
+            )?;
             let name = CStr::from_ptr(name.as_ptr()).to_string_lossy().into_owned();
             let mut major = 0;
             let mut minor = 0;
             // 75/76 are CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_{MAJOR,MINOR}.
-            self.check((self.device_attr)(&mut major, 75, dev), "cuDeviceGetAttribute(major)")?;
-            self.check((self.device_attr)(&mut minor, 76, dev), "cuDeviceGetAttribute(minor)")?;
+            self.check(
+                (self.device_attr)(&mut major, 75, dev),
+                "cuDeviceGetAttribute(major)",
+            )?;
+            self.check(
+                (self.device_attr)(&mut minor, 76, dev),
+                "cuDeviceGetAttribute(minor)",
+            )?;
             let mut version = 0;
             self.check((self.driver_version)(&mut version), "cuDriverGetVersion")?;
             let mut ctx: CuContext = ptr::null_mut();
@@ -582,7 +638,10 @@ pub mod driver {
             let ptx_c = CString::new(ptx).map_err(|_| "the PTX text contains NUL".to_string())?;
             unsafe {
                 let mut module: CuModule = ptr::null_mut();
-                self.check((self.module_load)(&mut module, ptx_c.as_ptr() as *const c_void), "cuModuleLoadData")?;
+                self.check(
+                    (self.module_load)(&mut module, ptx_c.as_ptr() as *const c_void),
+                    "cuModuleLoadData",
+                )?;
                 let entry = CString::new(super::ENTRY).unwrap();
                 let mut function: CuFunction = ptr::null_mut();
                 let got = (self.function_get)(&mut function, module, entry.as_ptr());
@@ -601,7 +660,10 @@ pub mod driver {
             let name = CString::new("austral.ptx").unwrap();
             unsafe {
                 let mut state: CuLinkState = ptr::null_mut();
-                self.check((self.link_create)(0, ptr::null_mut(), ptr::null_mut(), &mut state), "cuLinkCreate")?;
+                self.check(
+                    (self.link_create)(0, ptr::null_mut(), ptr::null_mut(), &mut state),
+                    "cuLinkCreate",
+                )?;
                 let added = (self.link_add)(
                     state,
                     CU_JIT_INPUT_PTX,
@@ -650,7 +712,10 @@ pub mod driver {
             let ptx_c = CString::new(ptx).map_err(|_| "the PTX text contains NUL".to_string())?;
             unsafe {
                 let mut module: CuModule = ptr::null_mut();
-                self.check((self.module_load)(&mut module, ptx_c.as_ptr() as *const c_void), "cuModuleLoadData")?;
+                self.check(
+                    (self.module_load)(&mut module, ptx_c.as_ptr() as *const c_void),
+                    "cuModuleLoadData",
+                )?;
                 let entry = CString::new(super::ENTRY).unwrap();
                 let mut function: CuFunction = ptr::null_mut();
                 let got = (self.function_get)(&mut function, module, entry.as_ptr());
@@ -662,7 +727,9 @@ pub mod driver {
                 let mut device_ptrs = Vec::with_capacity(buffers.len());
                 for words in buffers {
                     let mut p: CuDevicePtr = 0;
-                    if let Err(e) = self.check((self.mem_alloc)(&mut p, words.len() * 4), "cuMemAlloc") {
+                    if let Err(e) =
+                        self.check((self.mem_alloc)(&mut p, words.len() * 4), "cuMemAlloc")
+                    {
                         for q in &device_ptrs {
                             let _ = (self.mem_free)(*q);
                         }
@@ -766,7 +833,9 @@ mod tests {
             s.push_str(&format!("\t.param .u64 main_param_{i},\n"));
         }
         s.push_str(")\n{\n");
-        s.push_str("\tld.param.u64 %rd1, [main_param_1];\n\tcvta.to.global.u64 %rd2, %rd1;\n\tret;\n}\n");
+        s.push_str(
+            "\tld.param.u64 %rd1, [main_param_1];\n\tcvta.to.global.u64 %rd2, %rd1;\n\tret;\n}\n",
+        );
         s
     }
 
@@ -826,7 +895,10 @@ mod tests {
         assert!(plan(&local, 10, 1, 65, 65, 1, 65, None, None).is_ok());
         assert!(matches!(
             plan(&local, 10, 1, 65, 65, 1, 64, None, None),
-            Err(Refusal::NeedsBlockIndex { extent: 65, block: 64 })
+            Err(Refusal::NeedsBlockIndex {
+                extent: 65,
+                block: 64
+            })
         ));
     }
 
@@ -839,15 +911,24 @@ mod tests {
         ));
         assert!(matches!(
             plan(&f, 10, 1, 65, 64, 1, 64, None, None),
-            Err(Refusal::ExtentMismatch { recorded: 65, requested: 64 })
+            Err(Refusal::ExtentMismatch {
+                recorded: 65,
+                requested: 64
+            })
         ));
         assert!(matches!(
             plan(&f, 10, 1, 65, 65, 2, 64, None, None),
-            Err(Refusal::Arity { expected: 1, got: 2 })
+            Err(Refusal::Arity {
+                expected: 1,
+                got: 2
+            })
         ));
         assert!(matches!(
             plan(&f, 15, 2, 65, 65, 2, 64, None, None),
-            Err(Refusal::ParamCount { recorded: 15, ptx: 10 })
+            Err(Refusal::ParamCount {
+                recorded: 15,
+                ptx: 10
+            })
         ));
         assert!(matches!(
             plan(&f, 10, 1, 65, 65, 1, 64, None, Some((6, 1))),

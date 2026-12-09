@@ -86,8 +86,8 @@ impl<'de> Deserialize<'de> for Strict {
 }
 
 fn read_bounded(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
-    let metadata = std::fs::metadata(path)
-        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let metadata =
+        std::fs::metadata(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     if metadata.len() > limit {
         return Err(format!(
             "{} is {} bytes, over the {}-byte limit",
@@ -98,7 +98,10 @@ fn read_bounded(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
     }
     let bytes = std::fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     if bytes.len() as u64 > limit {
-        return Err(format!("{} grew past the byte limit while reading", path.display()));
+        return Err(format!(
+            "{} grew past the byte limit while reading",
+            path.display()
+        ));
     }
     Ok(bytes)
 }
@@ -122,13 +125,16 @@ pub fn load_bundle(dir: &Path) -> Result<LoadedBundle, String> {
     strict_check(&json_bytes)?;
     let bundle: KernelBundle = serde_json::from_slice(&json_bytes)
         .map_err(|e| format!("kernel.json does not match {SCHEMA}: {e}"))?;
-    let wgsl = String::from_utf8(wgsl_bytes)
-        .map_err(|_| "kernel.wgsl is not valid UTF-8".to_string())?;
+    let wgsl =
+        String::from_utf8(wgsl_bytes).map_err(|_| "kernel.wgsl is not valid UTF-8".to_string())?;
     if bundle.schema != SCHEMA {
         return Err(format!("schema is {:?}, expected {SCHEMA}", bundle.schema));
     }
     if bundle.backend != "wgsl" {
-        return Err(format!("backend is {:?}, expected \"wgsl\"", bundle.backend));
+        return Err(format!(
+            "backend is {:?}, expected \"wgsl\"",
+            bundle.backend
+        ));
     }
     if bundle.numeric_profile != bundle.kernel_ir.numeric_profile {
         return Err(format!(
@@ -162,9 +168,7 @@ pub fn load_bundle(dir: &Path) -> Result<LoadedBundle, String> {
         return Err("sources must record the admitted source closure".to_string());
     }
     for source in &bundle.sources {
-        if source.sha256.len() != 64
-            || !source.sha256.chars().all(|c| c.is_ascii_hexdigit())
-        {
+        if source.sha256.len() != 64 || !source.sha256.chars().all(|c| c.is_ascii_hexdigit()) {
             return Err(format!("source {} has a malformed SHA-256", source.path));
         }
     }
@@ -213,12 +217,10 @@ fn check_ir(ir: &crate::schema::KernelIr) -> Result<(), String> {
     /// and Naga use.
     fn f32_literal(s: &str) -> Result<f32, String> {
         match s.parse::<f32>() {
-            Ok(v) if v.is_finite() && (v == 0.0 || v.abs() >= f32::MIN_POSITIVE) => {
-                Ok(v)
-            }
-            Ok(v) if v.is_finite() => {
-                Err(format!("f32 literal {s:?} is subnormal, outside the admitted domain"))
-            }
+            Ok(v) if v.is_finite() && (v == 0.0 || v.abs() >= f32::MIN_POSITIVE) => Ok(v),
+            Ok(v) if v.is_finite() => Err(format!(
+                "f32 literal {s:?} is subnormal, outside the admitted domain"
+            )),
             Ok(_) => Err(format!("f32 literal {s:?} is not finite")),
             Err(_) => Err(format!("f32 literal {s:?} is not a decimal float")),
         }
@@ -249,13 +251,17 @@ fn check_ir(ir: &crate::schema::KernelIr) -> Result<(), String> {
             }
             E::U32 { value } => {
                 if element != crate::schema::Element::U32 {
-                    return Err("a u32 literal is not part of the bundle's numeric profile".to_string());
+                    return Err(
+                        "a u32 literal is not part of the bundle's numeric profile".to_string()
+                    );
                 }
                 u32_literal(value).map(|_| ())
             }
             E::F32 { value } => {
                 if element != crate::schema::Element::F32 {
-                    return Err("an f32 literal is not part of the bundle's numeric profile".to_string());
+                    return Err(
+                        "an f32 literal is not part of the bundle's numeric profile".to_string()
+                    );
                 }
                 f32_literal(value).map(|_| ())
             }
@@ -263,14 +269,19 @@ fn check_ir(ir: &crate::schema::KernelIr) -> Result<(), String> {
             E::Intrinsic { op, args } => {
                 let float_op = matches!(op.as_str(), "f32Add" | "f32Subtract" | "f32Multiply");
                 if float_op && element != crate::schema::Element::F32 {
-                    return Err(format!("intrinsic {op} requires the {}", crate::schema::NUMERIC_PROFILE_F32));
+                    return Err(format!(
+                        "intrinsic {op} requires the {}",
+                        crate::schema::NUMERIC_PROFILE_F32
+                    ));
                 }
                 if !float_op && element != crate::schema::Element::U32 {
-                    return Err(format!("integer intrinsic {op} is not part of the bundle's numeric profile"));
+                    return Err(format!(
+                        "integer intrinsic {op} is not part of the bundle's numeric profile"
+                    ));
                 }
                 let expected = match op.as_str() {
-                    "add" | "subtract" | "multiply" | "bitwiseAnd" | "bitwiseOr"
-                    | "bitwiseXor" | "f32Add" | "f32Subtract" | "f32Multiply" => 2,
+                    "add" | "subtract" | "multiply" | "bitwiseAnd" | "bitwiseOr" | "bitwiseXor"
+                    | "f32Add" | "f32Subtract" | "f32Multiply" => 2,
                     "bitwiseNot" => 1,
                     other => return Err(format!("unknown intrinsic {other:?}")),
                 };
@@ -287,7 +298,9 @@ fn check_ir(ir: &crate::schema::KernelIr) -> Result<(), String> {
             }
             E::Compare { op, left, right } => {
                 if element != crate::schema::Element::U32 {
-                    return Err("comparisons are not part of the bundle's numeric profile".to_string());
+                    return Err(
+                        "comparisons are not part of the bundle's numeric profile".to_string()
+                    );
                 }
                 if !matches!(op.as_str(), "eq" | "ne" | "lt" | "le" | "gt" | "ge") {
                     return Err(format!("unknown comparison {op:?}"));
@@ -303,7 +316,11 @@ fn check_ir(ir: &crate::schema::KernelIr) -> Result<(), String> {
                 check_expr(arity, locals, helpers, element, right)
             }
             E::Not { value } => check_expr(arity, locals, helpers, element, value),
-            E::Conditional { condition, then, r#else } => {
+            E::Conditional {
+                condition,
+                then,
+                r#else,
+            } => {
                 check_expr(arity, locals, helpers, element, condition)?;
                 check_expr(arity, locals, helpers, element, then)?;
                 check_expr(arity, locals, helpers, element, r#else)
@@ -351,7 +368,11 @@ fn check_ir(ir: &crate::schema::KernelIr) -> Result<(), String> {
                 }
                 Ok(())
             }
-            S::If { condition, then, r#else } => {
+            S::If {
+                condition,
+                then,
+                r#else,
+            } => {
                 check_expr(arity, locals, helpers, element, condition)?;
                 let mut t = locals.clone();
                 check_stmt(arity, &mut t, helpers, element, then)?;
@@ -365,11 +386,7 @@ fn check_ir(ir: &crate::schema::KernelIr) -> Result<(), String> {
     if ir.helpers.len() > 128 {
         return Err("more than 128 helpers".to_string());
     }
-    let helpers: Vec<(u32, usize)> = ir
-        .helpers
-        .iter()
-        .map(|h| (h.id, h.params.len()))
-        .collect();
+    let helpers: Vec<(u32, usize)> = ir.helpers.iter().map(|h| (h.id, h.params.len())).collect();
     for (i, (id, _)) in helpers.iter().enumerate() {
         if helpers[..i].iter().any(|(other, _)| other == id) {
             return Err(format!("duplicate helper id {id}"));
@@ -377,7 +394,13 @@ fn check_ir(ir: &crate::schema::KernelIr) -> Result<(), String> {
     }
     for helper in &ir.helpers {
         let mut locals = Vec::new();
-        check_stmt(helper.params.len() as u32, &mut locals, &helpers, element, &helper.body)?;
+        check_stmt(
+            helper.params.len() as u32,
+            &mut locals,
+            &helpers,
+            element,
+            &helper.body,
+        )?;
     }
     let mut locals = Vec::new();
     check_stmt(ir.input_arity, &mut locals, &helpers, element, &ir.body)?;
@@ -411,24 +434,23 @@ pub fn check_requirements(bundle: &KernelBundle) -> Result<(), String> {
         if group != Some(0) || index != Some(i as u64) {
             return Err(format!("binding {i} is not group 0 binding {i}"));
         }
-        let expected_role = if i < bundle.input_arity as usize { "input" } else { "output" };
+        let expected_role = if i < bundle.input_arity as usize {
+            "input"
+        } else {
+            "output"
+        };
         if binding.get("role").and_then(|v| v.as_str()) != Some(expected_role) {
             return Err(format!("binding {i} role is not {expected_role}"));
         }
         let element = bundle.kernel_ir.element()?;
         if binding.get("element").and_then(|v| v.as_str()) != Some(element.name()) {
-            return Err(format!(
-                "binding {i} element is not {}",
-                element.name()
-            ));
+            return Err(format!("binding {i} element is not {}", element.name()));
         }
     }
     let numeric = reqs
         .get("numeric")
         .ok_or_else(|| "requirements.numeric is missing".to_string())?;
-    if numeric.get("profile").and_then(|v| v.as_str())
-        != Some(bundle.numeric_profile.as_str())
-    {
+    if numeric.get("profile").and_then(|v| v.as_str()) != Some(bundle.numeric_profile.as_str()) {
         return Err("requirements.numeric.profile disagrees with the bundle".to_string());
     }
     let element = bundle.kernel_ir.element()?;
@@ -466,7 +488,9 @@ pub fn check_requirements(bundle: &KernelBundle) -> Result<(), String> {
         .and_then(|v| v.as_array())
         .ok_or_else(|| "requirements.numeric.operations is missing".to_string())?;
     if ops.is_empty() || ops.iter().any(|o| o.as_str().is_none()) {
-        return Err("requirements.numeric.operations must name the admitted operations".to_string());
+        return Err(
+            "requirements.numeric.operations must name the admitted operations".to_string(),
+        );
     }
     Ok(())
 }

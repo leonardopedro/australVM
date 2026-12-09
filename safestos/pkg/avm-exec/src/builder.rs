@@ -65,6 +65,9 @@ pub enum BuildError {
     PathTooLong(String),
     /// The capability gate refused, or the process could not be spawned.
     Runner(RunnerError),
+    /// A produced ELF the requested target profile would refuse. The stage is
+    /// fail-closed: its tree is reported but never stored as an output.
+    Audit { path: String, message: String },
 }
 
 impl fmt::Display for BuildError {
@@ -88,6 +91,9 @@ impl fmt::Display for BuildError {
                 write!(f, "path does not fit a ustar header: {path}")
             }
             BuildError::Runner(e) => write!(f, "{e}"),
+            BuildError::Audit { path, message } => {
+                write!(f, "output ELF {path} fails the target audit: {message}")
+            }
         }
     }
 }
@@ -547,6 +553,11 @@ pub struct Builder<'a> {
     work_root: PathBuf,
     toolchain: Option<HostToolchain>,
     runtime: BuildRuntime,
+    /// The profile every produced ELF is audited against before the output is
+    /// stored (Task 2.2's fail-closed check). `None` keeps the executor
+    /// profile-agnostic, which a bootstrap stage that predates a userland
+    /// needs.
+    audit: Option<crate::elf_audit::Target>,
     /// A caller-chosen work directory instead of a fresh tempdir, so a stage's
     /// output path is the same on every run. That matters for a tool that
     /// bakes its own prefix into generated files (musl-gcc writes its output
@@ -564,6 +575,7 @@ impl<'a> Builder<'a> {
             work_root,
             toolchain: None,
             runtime: BuildRuntime::default(),
+            audit: None,
             fixed_work: None,
         }
     }
@@ -572,6 +584,14 @@ impl<'a> Builder<'a> {
     /// before the build and kept afterwards, which makes `out_dir` stable.
     pub fn with_work_dir(mut self, dir: PathBuf) -> Self {
         self.fixed_work = Some(dir);
+        self
+    }
+
+    /// Audit every produced ELF against `target` before the output archive is
+    /// stored. A refused image makes [`Self::build`] fail, so a package that
+    /// would not start on the target is never addressable (Task 2.2).
+    pub fn with_elf_audit(mut self, target: crate::elf_audit::Target) -> Self {
+        self.audit = Some(target);
         self
     }
 
@@ -667,6 +687,12 @@ impl<'a> Builder<'a> {
             &binds,
         )?;
 
+        if output.status.success() {
+            if let Some(target) = self.audit {
+                self.audit_output(&out_dir, target)?;
+            }
+        }
+
         let (archive, files, bytes) = canonical_archive(&out_dir)?;
         let tree_digest = archive_digest(&archive);
         // A failed script leaves a partial tree: it is reported and hashed so
@@ -691,6 +717,39 @@ impl<'a> Builder<'a> {
             out_dir,
             _work: keep,
         })
+    }
+
+    /// Judge every ELF in the output tree by `target`. A single refusal fails
+    /// the stage before [`BuildStore::put_output`], so a tree the profile
+    /// would not start is reported but never addressable.
+    fn audit_output(
+        &self,
+        dir: &Path,
+        target: crate::elf_audit::Target,
+    ) -> Result<(), BuildError> {
+        let mut entries: BTreeMap<String, Entry> = BTreeMap::new();
+        collect(dir, dir, &mut entries)?;
+        for (relative, entry) in &entries {
+            let Entry::File { path: on_disk, .. } = entry else {
+                continue;
+            };
+            let mut magic = [0u8; 4];
+            let mut file = std::fs::File::open(on_disk)?;
+            if std::io::Read::read_exact(&mut file, &mut magic).is_err()
+                || magic != *b"\x7fELF"
+            {
+                continue;
+            }
+            drop(file);
+            let bytes = std::fs::read(on_disk)?;
+            crate::elf_audit::check_auto(&bytes, target).map_err(|error| {
+                BuildError::Audit {
+                    path: relative.clone(),
+                    message: error.to_string(),
+                }
+            })?;
+        }
+        Ok(())
     }
 
     /// Extract a stored output archive at `dest` with the same runtime `tar`
@@ -1028,11 +1087,72 @@ pub struct PkgMeta {
     pub files: Vec<PkgFile>,
 }
 
+/// §3.2's `<26-char-b32>-<name>` slot name: base32 (lowercase, RFC 4648) of
+/// the first 16 digest bytes, the same 26 characters `build-chain` uses for a
+/// dependency's `$ORIGIN/../../<slot>/lib` hop. One function so the packager
+/// and the build wrapper cannot name the same tree differently.
+pub fn slot_dirname(tree_digest: &str, name: &str) -> Result<String, BuildError> {
+    let digest = tree_digest.as_bytes();
+    if digest.len() != 64 || !digest.iter().all(u8::is_ascii_hexdigit) {
+        return Err(BuildError::Spec(format!(
+            "`{tree_digest}` is not a 32-byte hex tree digest"
+        )));
+    }
+    if name.is_empty() || name.contains('/') || name.contains('\\') || name.contains('\0') {
+        return Err(BuildError::Spec(format!(
+            "`{name}` is not a single package name"
+        )));
+    }
+    const ALPHABET: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
+    let mut out = String::with_capacity(26);
+    let mut buffer: u32 = 0;
+    let mut bits = 0;
+    for index in 0..16 {
+        let byte = u8::from_str_radix(&tree_digest[index * 2..index * 2 + 2], 16)
+            .map_err(|e| BuildError::Spec(format!("tree digest: {e}")))?;
+        buffer = (buffer << 8) | byte as u32;
+        bits += 8;
+        while bits >= 5 {
+            bits -= 5;
+            out.push(ALPHABET[((buffer >> bits) & 0x1f) as usize] as char);
+        }
+    }
+    if bits > 0 {
+        out.push(ALPHABET[((buffer << (5 - bits)) & 0x1f) as usize] as char);
+    }
+    Ok(format!("{out}-{name}"))
+}
+
+/// The digest of a tree exactly as `build-chain` addresses an output: the
+/// canonical archive's BLAKE3, before any package metadata is added.
+pub fn tree_digest(root: &Path) -> Result<String, BuildError> {
+    let (archive, _, _) = canonical_archive(root)?;
+    Ok(archive_digest(&archive))
+}
+
+/// The canonical slot name for `root`, under `name` (the package's name).
+pub fn store_dirname(root: &Path, name: &str) -> Result<String, BuildError> {
+    slot_dirname(&tree_digest(root)?, name)
+}
+
 impl PkgMeta {
+    /// Fills `store_dirname` from the tree when the caller left it empty, and
+    /// leaves an explicit one alone: an archive staged before the slot scheme
+    /// existed keeps the name it was published under. A package built by this
+    /// crate starts with `store_dirname: String::new()` and gets the canonical
+    /// `<26-char-b32>-<name>` slot, the one the build wrappers target.
+    pub fn derive_store_slot(&mut self, root: &Path) -> Result<(), BuildError> {
+        if self.store_dirname.is_empty() {
+            self.store_dirname = store_dirname(root, &self.upstream_pkg)?;
+        }
+        Ok(())
+    }
+
     /// A metadata record with the fields a tree can be measured for filled in:
     /// `files` sorted by path with each digest computed from the bytes on
     /// disk. `prefix_mode` is the tree's own answer (any `/data/data/` string
-    /// makes it `pinned`), not a caller's claim.
+    /// makes it `pinned`), not a caller's claim. An empty `store_dirname` is
+    /// filled with the canonical slot (see [`Self::derive_store_slot`]).
     pub fn measure(root: &Path, mut meta: PkgMeta) -> Result<PkgMeta, BuildError> {
         let mut entries: BTreeMap<String, Entry> = BTreeMap::new();
         collect(root, root, &mut entries)?;
@@ -1059,6 +1179,7 @@ impl PkgMeta {
         }
         meta.prefix_mode = if pinned { "pinned" } else { "relocatable" }.to_string();
         meta.files = files;
+        meta.derive_store_slot(root)?;
         Ok(meta)
     }
 }
@@ -1095,7 +1216,9 @@ fn digest_file(path: &Path) -> Result<(String, bool), BuildError> {
 /// A canonical archive that also carries `meta` as its reserved entry, so the
 /// package's inventory travels with the bytes it describes.
 pub fn canonical_package(root: &Path, meta: &PkgMeta) -> Result<(Vec<u8>, usize, u64), BuildError> {
-    let json = serde_json::to_vec_pretty(meta)
+    let mut meta = meta.clone();
+    meta.derive_store_slot(root)?;
+    let json = serde_json::to_vec_pretty(&meta)
         .map_err(|e| BuildError::Spec(format!("package metadata: {e}")))?;
     let mut generated = BTreeMap::new();
     generated.insert(PKG_META_ENTRY.to_string(), json);
@@ -2288,6 +2411,85 @@ mod tests {
         // The archive's own bytes are untouched: expansion is a projection.
         let (again, _, _) = canonical_package(src.path(), &meta).unwrap();
         assert_eq!(again, archive);
+    }
+
+    /// §3.2: the packager names a tree's slot from the same digest and
+    /// base32 alphabet `build-chain` uses for its `$ORIGIN` hop, so the two
+    /// can never disagree about where a dependency lives.
+    #[test]
+    fn the_store_slot_is_derived_from_the_same_tree_digest_as_the_build_wrapper() {
+        assert_eq!(
+            slot_dirname(&"00".repeat(32), "openssl").unwrap(),
+            "aaaaaaaaaaaaaaaaaaaaaaaaaa-openssl"
+        );
+        assert_eq!(
+            slot_dirname(&"ff".repeat(32), "x").unwrap(),
+            format!("{}-x", "7".repeat(25) + "4")
+        );
+        assert_ne!(
+            slot_dirname(&"01".repeat(32), "x").unwrap(),
+            slot_dirname(&"02".repeat(32), "x").unwrap()
+        );
+        assert!(slot_dirname("not-a-digest", "x").is_err());
+        assert!(slot_dirname(&"00".repeat(32), "a/b").is_err());
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("f"), b"payload").unwrap();
+        let digest = tree_digest(dir.path()).unwrap();
+        assert_eq!(
+            store_dirname(dir.path(), "demo").unwrap(),
+            slot_dirname(&digest, "demo").unwrap()
+        );
+
+        // A package built with an empty slot gets the canonical one, and the
+        // archive carries it; an explicit slot (a legacy archive) is kept.
+        let mut meta = blank_meta();
+        meta.store_dirname = String::new();
+        let measured = PkgMeta::measure(dir.path(), meta).unwrap();
+        assert_eq!(measured.store_dirname, store_dirname(dir.path(), "x").unwrap());
+        let (archive, _, _) = canonical_package(dir.path(), &measured).unwrap();
+        assert_eq!(
+            read_package_meta(&archive).unwrap().store_dirname,
+            measured.store_dirname
+        );
+        assert_eq!(PkgMeta::measure(dir.path(), blank_meta()).unwrap().store_dirname, "dir-x");
+    }
+
+    /// Task 2.2: a produced ELF the profile would refuse fails the stage
+    /// before its output is stored; a tree with no ELF is unaffected.
+    #[test]
+    fn an_elf_the_profile_refuses_is_not_stored() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = avm_cas::ChunkStore::open(dir.path().join("store")).unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let runner = runner();
+        let script = "mkdir -p \"$out/bin\"\nprintf '\\177ELFnot-an-elf' > \"$out/bin/bad\"\n";
+        let spec = BuildSpec::new("demo", "1", script.to_string());
+        let builder = Builder::new(&runner, &store, work.path().to_path_buf())
+            .with_elf_audit(crate::elf_audit::Target::PosixGeneric);
+        let error = builder.build(&spec).expect_err("a refused ELF is an error");
+        let text = error.to_string();
+        assert!(text.contains("bin/bad"), "{text}");
+        assert!(text.contains("target audit"), "{text}");
+        assert!(
+            store
+                .find_output("demo", "1", &spec.derivation_hash())
+                .unwrap()
+                .is_none(),
+            "a refused tree must not be addressable"
+        );
+
+        let plain = BuildSpec::new(
+            "demo",
+            "1",
+            "printf 'text' > \"$out/readme\"\n".to_string(),
+        );
+        let builder = Builder::new(&runner, &store, work.path().to_path_buf())
+            .with_elf_audit(crate::elf_audit::Target::PosixGeneric);
+        assert!(
+            builder.build(&plain).unwrap().succeeded(),
+            "a non-ELF tree still builds"
+        );
     }
 
     fn blank_meta() -> PkgMeta {

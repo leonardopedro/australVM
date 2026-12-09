@@ -189,9 +189,7 @@ impl<'a> Evaluator<'a> {
             }
             Expr::Compare { op, left, right } => {
                 if self.element != Element::U32 {
-                    return Err(
-                        "comparisons are not part of this numeric profile".to_string()
-                    );
+                    return Err("comparisons are not part of this numeric profile".to_string());
                 }
                 let a = self.eval_expr(left, params, locals, depth)?.as_u32()?;
                 let b = self.eval_expr(right, params, locals, depth)?.as_u32()?;
@@ -219,7 +217,11 @@ impl<'a> Evaluator<'a> {
             Expr::Not { value } => {
                 Value::Bool(!self.eval_expr(value, params, locals, depth)?.as_bool()?)
             }
-            Expr::Conditional { condition, then, r#else } => {
+            Expr::Conditional {
+                condition,
+                then,
+                r#else,
+            } => {
                 let c = self
                     .eval_expr(condition, params, locals, depth)?
                     .as_bool()?;
@@ -250,11 +252,7 @@ impl<'a> Evaluator<'a> {
                         (Value::U32(_), ValueType::U32)
                         | (Value::F32(_), ValueType::F32)
                         | (Value::Bool(_), ValueType::Bool) => {}
-                        _ => {
-                            return Err(format!(
-                                "helper {helper} argument has the wrong type"
-                            ))
-                        }
+                        _ => return Err(format!("helper {helper} argument has the wrong type")),
                     }
                 }
                 self.exec_stmt(&h.body, &vals, depth + 1)?
@@ -300,7 +298,11 @@ impl<'a> Evaluator<'a> {
                 }
                 Ok(None)
             }
-            Stmt::If { condition, then, r#else } => {
+            Stmt::If {
+                condition,
+                then,
+                r#else,
+            } => {
                 let c = self
                     .eval_expr(condition, params, locals, depth)?
                     .as_bool()?;
@@ -340,10 +342,7 @@ impl<'a> Evaluator<'a> {
         }
         let mut out = Vec::with_capacity(n);
         for i in 0..n {
-            let params: Vec<Value> = inputs
-                .iter()
-                .map(|v| self.element.decode(v[i]))
-                .collect();
+            let params: Vec<Value> = inputs.iter().map(|v| self.element.decode(v[i])).collect();
             let v = self
                 .exec_stmt(&self.ir.body, &params, 0)?
                 .ok_or_else(|| format!("kernel body returned no value at index {i}"))?;

@@ -36,8 +36,9 @@ pub mod runner;
 pub mod verify;
 
 pub use builder::{
-    archive_digest, canonical_archive, hermetic_path, BuildError, BuildOutcome, BuildRuntime,
-    BuildSpec, BuildStore, Builder, HostToolchain, HERMETIC_WORK_ROOT, STDENV_BUILD,
+    archive_digest, canonical_archive, hermetic_path, slot_dirname, store_dirname, tree_digest,
+    BuildError, BuildOutcome, BuildRuntime, BuildSpec, BuildStore, Builder, HostToolchain,
+    HERMETIC_WORK_ROOT, STDENV_BUILD,
 };
 pub use cell_builder::{
     build_cell, parse_avce, AvceData, AvceDoc, AvceFn, AvceReloc, BuildCell, CellError, CellView,

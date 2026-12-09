@@ -493,10 +493,35 @@ mod tests {
     /// signal has none. Reading that absence as `-1` described a status no
     /// process can exit with, which is how an abort reached the host as
     /// `status -1` instead of `SIGABRT`.
+    ///
+    /// The status is taken from a child the kernel really killed, not built
+    /// with `ExitStatus::from_raw`: a hand-made status is the same guess the
+    /// formatter makes, so it agreed with a wrong decoding as readily as a
+    /// right one.
     #[test]
     fn a_signalled_worker_names_its_signal_not_a_status() {
-        let message = describe_worker_status(&std::process::ExitStatus::from_raw(6));
-        assert!(message.contains("killed by signal 6"), "{message}");
+        let mut child = std::process::Command::new("sh")
+            .arg("-c")
+            .arg("kill -ABRT $$")
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn a shell that kills itself");
+        let status = child.wait().expect("reap the killed shell");
+        let signal = libc::SIGABRT;
+        // Guard the premise: a shell that exited normally would make the
+        // assertions below measure the exit-code branch instead.
+        assert_eq!(
+            status.signal(),
+            Some(signal),
+            "{status:?} was not signalled"
+        );
+        assert_eq!(status.code(), None, "a signalled status has no code");
+
+        let message = describe_worker_status(&status);
+        assert!(
+            message.contains(&format!("killed by signal {signal}")),
+            "{message}"
+        );
         assert!(!message.contains("-1"), "{message}");
     }
 
