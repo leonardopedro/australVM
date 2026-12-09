@@ -3942,6 +3942,95 @@ mod net_tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    /// NET03: a proxy hop is a dial to the proxy. A `CONNECT` tunnel carries
+    /// the client to a target the endpoint list does not name, so what the
+    /// grant decides is whether the *proxy* may be reached — the policy is not
+    /// transitive. Granting the proxy completes the hop; naming only the
+    /// target refuses the proxy before it is contacted, and a direct dial to
+    /// the target is denied in the same run even though the tunnel worked.
+    #[test]
+    fn a_proxy_hop_is_a_dial_to_the_proxy_under_the_same_policy() {
+        // Allowed: only the proxy is granted. The target is reachable through
+        // the granted tunnel, and a direct dial to it is still denied.
+        let base = scratch("proxy_ok");
+        let (proxy_listener, proxy_port) = listener();
+        let (target_listener, target_port) = listener();
+        proxy_listener.set_nonblocking(false).unwrap();
+        target_listener.set_nonblocking(false).unwrap();
+        let proxy = std::thread::spawn(move || {
+            if let Ok((mut client, _)) = proxy_listener.accept() {
+                let mut request = [0u8; 256];
+                let read = client.read(&mut request).unwrap_or(0);
+                let text = String::from_utf8_lossy(&request[..read]).to_string();
+                let authority = text
+                    .lines()
+                    .next()
+                    .and_then(|line| line.strip_prefix("CONNECT "))
+                    .map(str::trim)
+                    .unwrap_or("")
+                    .to_string();
+                if let Ok(mut upstream) = std::net::TcpStream::connect(&authority) {
+                    let mut buf = [0u8; 16];
+                    if let Ok(n) = upstream.read(&mut buf) {
+                        let _ = client.write_all(&buf[..n]);
+                    }
+                }
+            }
+        });
+        let target = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = target_listener.accept() {
+                let _ = stream.write_all(b"pong");
+            }
+        });
+        let caps = net_caps(&base, policy(proxy_port, &["127.0.0.0/8"]), "net_proxy_ok");
+        let handle = caps.open(Kind::Net).unwrap();
+        caps.dial(handle, "net_proxy_ok", "127.0.0.1", proxy_port, false)
+            .unwrap();
+        let connect = format!("CONNECT 127.0.0.1:{target_port}\n");
+        caps.net_write(handle, "net_proxy_ok", connect.as_bytes())
+            .unwrap();
+        let mut response = Vec::new();
+        while response.len() < 4 {
+            response.extend(caps.net_read(handle, "net_proxy_ok", 16).unwrap());
+        }
+        assert_eq!(response, b"pong", "the granted proxy carried the hop");
+        caps.close(handle, "net_proxy_ok").unwrap();
+
+        // The same run's direct dial does not inherit the tunnel's reach: the
+        // target is not an endpoint of the grant, so it is refused.
+        let handle = caps.open(Kind::Net).unwrap();
+        let direct = caps.dial(handle, "net_proxy_ok", "127.0.0.1", target_port, false);
+        assert!(matches!(direct, Err(NetError::Denied(_))), "{direct:?}");
+        proxy.join().unwrap();
+        target.join().unwrap();
+        let _ = std::fs::remove_dir_all(&base);
+
+        // Denied: naming only the target does not grant the proxy that would
+        // reach it. The proxy's accept count stays zero.
+        let base = scratch("proxy_denied");
+        let (proxy_listener, proxy_port) = listener();
+        let (count, accepts) = count_accepts(proxy_listener, Duration::from_millis(300));
+        let (_target_listener, target_port) = listener();
+        let policy = NetPolicy::new(
+            &[format!("127.0.0.1:{target_port}")],
+            &["127.0.0.0/8".to_string()],
+            Vec::new(),
+            Duration::from_millis(2000),
+        )
+        .unwrap();
+        let caps = net_caps(&base, policy, "net_proxy_denied");
+        let handle = caps.open(Kind::Net).unwrap();
+        let denied = caps.dial(handle, "net_proxy_denied", "127.0.0.1", proxy_port, false);
+        assert!(matches!(denied, Err(NetError::Denied(_))), "{denied:?}");
+        accepts.join().unwrap();
+        assert_eq!(
+            count.load(Ordering::SeqCst),
+            0,
+            "an ungranted proxy must accept nothing"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     /// NET02: a name inside the endpoint list but resolving outside the
     /// approved ranges is refused at resolution time, before connecting.
     #[test]
