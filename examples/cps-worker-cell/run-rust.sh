@@ -76,6 +76,20 @@ set -euo pipefail
 DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 ROOT=$(cd "$DIR/../.." && pwd)
 
+# Check a translation report's shape. The object's arch is the host's, so the
+# fields after `arch=` are what is pinned; the two arch names are the ones the
+# translator knows. A count that legitimately differs by arch is passed in by
+# the caller, measured on each side rather than assumed equal.
+expect_translation() { # label, expected fields after `arch=`, report
+  local label=$1 expected=$2 report=$3
+  case $report in
+    *"arch=aarch64 $expected"* | *"arch=x86_64 $expected"*) return 0 ;;
+  esac
+  printf '  [fail] %s: expected "%s" for aarch64 or x86_64, got: %s\n' \
+    "$label" "$expected" "$report" >&2
+  return 1
+}
+
 pick() { # what, then candidates; print the first that exists
   local what=$1
   shift
@@ -153,6 +167,15 @@ SEED=000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f
 ALLOW=$ROOT/safestos/pkg/policies/allow.cedar
 DENY_CALL=$DIR/deny-call-cap-read.cedar
 
+HOST_ARCH=$(uname -m)
+# On x86_64 the default PIC model routes the extern through the GOT
+# (`R_X86_64_GOTPCRELX`), which a flat cell does not apply. The capability
+# fixtures are position-dependent (their cell is linked at `--base`), so they
+# are built with the static model there; aarch64 keeps the toolchain default
+# and every recorded shape it already had.
+x86_static_args=()
+[ "$HOST_ARCH" = x86_64 ] && x86_static_args=(-C relocation-model=static)
+
 rm -rf "$WORK"
 mkdir -p "$WORK"
 
@@ -171,13 +194,8 @@ echo "  [ok] RustConst.o ($(stat -c%s "$WORK/RustConst.o") B)"
 echo "== translate (avce-from-object)"
 report=$("$AVM_AVCE_FROM_OBJECT" "$WORK/RustConst.o" -o "$WORK/RustConst.avce")
 printf '  %s\n' "$report"
-case $report in
-  *"arch=aarch64 functions=1 data=0 imports=0 relocations=0"*) ;;
-  *)
-    echo "  [fail] the object did not translate to one import-free body" >&2
-    exit 1
-    ;;
-esac
+expect_translation "the object did not translate to one import-free body" \
+  "functions=1 data=0 imports=0 relocations=0" "$report" || exit 1
 
 echo "== build (avm-pkg build)"
 "$AVM_PKG" --store "$WORK/store" --prefix "$WORK/prefix" init >/dev/null
@@ -219,17 +237,12 @@ else
 fi
 
 echo "== capability import (a Rust object resolved to the host handle)"
-"$AVM_RUSTC" "${rustc_args[@]}" -o "$WORK/RustCapRead.o" "$DIR/RustCapRead.rs"
+"$AVM_RUSTC" "${rustc_args[@]}" "${x86_static_args[@]}" -o "$WORK/RustCapRead.o" "$DIR/RustCapRead.rs"
 echo "  [ok] RustCapRead.o ($(stat -c%s "$WORK/RustCapRead.o") B)"
 report=$("$AVM_AVCE_FROM_OBJECT" "$WORK/RustCapRead.o" -o "$WORK/RustCapRead.avce")
 printf '  %s\n' "$report"
-case $report in
-  *"data=0 imports=1 relocations=1"*) ;;
-  *)
-    echo "  [fail] the capability call did not translate to one import" >&2
-    exit 1
-    ;;
-esac
+expect_translation "the capability call did not translate to one import" \
+  "functions=1 data=0 imports=1 relocations=1" "$report" || exit 1
 capdrv=$(sha256sum "$WORK/RustCapRead.avce" | cut -d' ' -f1)
 build=$("$AVM_PKG" --store "$WORK/store" build "$WORK/RustCapRead.avce" \
   --sign "$SEED" --drv "$capdrv" --name rust-cap-read --version 1.0.0 \
@@ -259,17 +272,15 @@ echo "== data region (a Rust string literal read from the cell)"
 # data-section relocation the cell now carries (`data=1`). The pointer the
 # entry passes to `au_cap_read` therefore names bytes inside the mapped cell,
 # not a host allocation: no `--cap-name` is given to the loader.
-"$AVM_RUSTC" "${rustc_args[@]}" -o "$WORK/RustStr.o" "$DIR/RustStr.rs"
+"$AVM_RUSTC" "${rustc_args[@]}" "${x86_static_args[@]}" -o "$WORK/RustStr.o" "$DIR/RustStr.rs"
 echo "  [ok] RustStr.o ($(stat -c%s "$WORK/RustStr.o") B)"
 report=$("$AVM_AVCE_FROM_OBJECT" "$WORK/RustStr.o" -o "$WORK/RustStr.avce")
 printf '  %s\n' "$report"
-case $report in
-  *"functions=1 data=1 imports=1 relocations=3"*) ;;
-  *)
-    echo "  [fail] the string literal did not translate to one data symbol" >&2
-    exit 1
-    ;;
-esac
+# aarch64 carries ADRP+ADD for the literal; the x86 `lea` is one disp32.
+str_relocations=3
+[ "$HOST_ARCH" = x86_64 ] && str_relocations=2
+expect_translation "the string literal did not translate to one data symbol" \
+  "functions=1 data=1 imports=1 relocations=$str_relocations" "$report" || exit 1
 strdrv=$(sha256sum "$WORK/RustStr.avce" | cut -d' ' -f1)
 build=$("$AVM_PKG" --store "$WORK/store" build "$WORK/RustStr.avce" \
   --sign "$SEED" --drv "$strdrv" --name rust-str --version 1.0.0 \
@@ -289,13 +300,12 @@ echo "== data relocations (a pointer table in .rodata)"
 echo "  [ok] RustPtrTable.o ($(stat -c%s "$WORK/RustPtrTable.o") B)"
 report=$("$AVM_AVCE_FROM_OBJECT" "$WORK/RustPtrTable.o" -o "$WORK/RustPtrTable.avce")
 printf '  %s\n' "$report"
-case $report in
-  *"functions=1 data=3 imports=0 relocations=4"*) ;;
-  *)
-    echo "  [fail] the pointer table did not translate to three data symbols" >&2
-    exit 1
-    ;;
-esac
+# The three PREL32 entries plus the entry's reference on aarch64; x86_64's
+# RIP-relative table needs three in total (`R_X86_64_PC32` each).
+table_relocations=4
+[ "$HOST_ARCH" = x86_64 ] && table_relocations=3
+expect_translation "the pointer table did not translate to three data symbols" \
+  "functions=1 data=3 imports=0 relocations=$table_relocations" "$report" || exit 1
 tabdrv=$(sha256sum "$WORK/RustPtrTable.avce" | cut -d' ' -f1)
 build=$("$AVM_PKG" --store "$WORK/store" build "$WORK/RustPtrTable.avce" \
   --sign "$SEED" --drv "$tabdrv" --name rust-ptr-table --version 1.0.0 \
@@ -354,11 +364,11 @@ else
       ;;
   esac
   echo "  [ok] linked without an executor: both PC32 fields name .rodata symbols"
-  if [ "$(uname -m)" = x86_64 ]; then
+  if [ "$HOST_ARCH" = x86_64 ]; then
     expect_x0 158 "both literals read through lea" "$WORK/rust-str-x86.avm" \
       --policy "$ALLOW" --base 0x10000000
   else
-    echo "  [gap] not executed: this host is $(uname -m), and cps_worker is host-native"
+    echo "  [gap] not executed: this host is $HOST_ARCH, and cps_worker is host-native"
   fi
 fi
 
