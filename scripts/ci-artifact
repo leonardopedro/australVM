@@ -9,7 +9,9 @@ through the REST API with a token, so this script is the way in:
     scripts/ci-artifact capstd-probe
     scripts/ci-artifact capstd-probe --run 12345
     scripts/ci-artifact capstd-probe --branch master --latest
+    scripts/ci-artifact capstd-probe --all-runs  # newest across every run
     scripts/ci-artifact --list     # artifacts of the latest run, no download
+    scripts/ci-artifact --list --all-runs          # ... across every run
     scripts/ci-artifact capstd-probe --dir /tmp/probe   # keep the files
 
 By default the run is the latest one on the current branch, the artifact is
@@ -17,6 +19,14 @@ matched by exact name, and its files are printed to stdout (a text file as its
 own contents, a binary one as a size line). `--dir` writes them there instead
 and prints the paths, so the transcript can be read with `less` or grepped
 without a second call.
+
+`--all-runs` searches the repository's artifacts instead of one run's: the
+query is `/repos/{repo}/actions/artifacts`, restricted to the exact name, and
+the newest match wins (by creation time). That is how a transcript is found
+when its run is not the latest push — a scheduled or manually dispatched
+workflow, or one on another branch. `--branch` narrows the same search. The
+artifact's own `workflow_run` supplies the run id, commit and branch printed
+before its contents, so the answer still names what produced it.
 
 The token is read from `GH_TOKEN`, then `GITHUB_TOKEN`, and never written
 anywhere or printed. It needs `actions:read` on this repository (a fine-grained
@@ -157,6 +167,33 @@ def artifacts_of(repo, run_id, token):
     return data.get("artifacts", [])
 
 
+def repo_artifacts(repo, token, name=None):
+    """Artifacts across every run in the repository, newest first.
+
+    The repository endpoint's `name` filter is an exact match, so a lookup by
+    artifact name does not have to page through unrelated runs. Ordering is
+    made explicit rather than taken from the response: `created_at` is ISO-8601
+    and sorts lexically, with `id` as the tie-break.
+    """
+    query = f"{API}/repos/{repo}/actions/artifacts?per_page=100"
+    if name:
+        query += f"&name={urllib.parse.quote(name)}"
+    artifacts = get_json(query, token).get("artifacts", [])
+    artifacts.sort(key=lambda a: (a.get("created_at", ""), a.get("id", 0)),
+                   reverse=True)
+    return artifacts
+
+
+def print_run_line(run):
+    if not run:
+        print("run (unknown)")
+        return
+    print(
+        f"run {run.get('id', '?')}  {str(run.get('head_sha', ''))[:12]}  "
+        f"{run.get('head_branch', '?')}"
+    )
+
+
 def print_contents(name, payload, out_dir):
     if out_dir:
         path = os.path.join(out_dir, name)
@@ -189,6 +226,9 @@ def main():
     parser.add_argument("--run", type=int, help="run id (default: latest on the branch)")
     parser.add_argument("--latest", action="store_true",
                         help="with --branch: newest run of that branch")
+    parser.add_argument("--all-runs", action="store_true",
+                        help="search every run in the repository, not just the "
+                             "latest one on the branch")
     parser.add_argument("--list", action="store_true",
                         help="list the run's artifacts and stop")
     parser.add_argument("--dir", help="write the artifact's files here instead of printing")
@@ -196,6 +236,8 @@ def main():
 
     if not args.name and not args.list:
         parser.error("an artifact name is required (or --list)")
+    if args.run is not None and args.all_runs:
+        parser.error("--run and --all-runs are mutually exclusive")
 
     token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
     if not token:
@@ -210,39 +252,62 @@ def main():
         die(2, "ci-artifact: no repository. Pass --repo OWNER/NAME.")
 
     run_id = args.run
-    if run_id is None:
-        branch = args.branch or current_branch()
-        query = f"{API}/repos/{repo}/actions/runs?per_page=1"
-        if branch:
-            query += f"&branch={urllib.parse.quote(branch)}"
-        runs = get_json(query, token).get("workflow_runs", [])
-        if not runs:
-            die(1, f"ci-artifact: no runs for {repo}"
-                   + (f" on {branch}" if branch else ""))
-        run_id = runs[0]["id"]
-
-    run = get_json(f"{API}/repos/{repo}/actions/runs/{run_id}", token)
-    print(
-        f"run {run['id']}  {run['name']}  {run['event']}  "
-        f"{run['head_sha'][:12]}  {run['status']}/{run.get('conclusion')}  "
-        f"{run['head_branch']}"
-    )
-
-    artifacts = artifacts_of(repo, run_id, token)
-    if args.list:
+    if args.all_runs:
+        artifacts = repo_artifacts(repo, token, None if args.list else args.name)
+        if args.branch:
+            artifacts = [
+                a for a in artifacts
+                if (a.get("workflow_run") or {}).get("head_branch") == args.branch
+            ]
+        scope = f"{repo}" + (f" on {args.branch}" if args.branch else "")
+        if args.list:
+            if not artifacts:
+                print(f"(no artifacts in any run of {scope})")
+            for artifact in artifacts:
+                run = artifact.get("workflow_run") or {}
+                print(f"  run {run.get('id', '?'):<12} {artifact['name']:<34} "
+                      f"{artifact['size_in_bytes']:>9} B  {artifact['created_at']}  "
+                      f"expired={artifact['expired']}")
+            return 0
         if not artifacts:
-            print("(no artifacts)")
-        for artifact in artifacts:
-            print(f"  {artifact['name']:<40} {artifact['size_in_bytes']:>9} B  "
-                  f"{artifact['created_at']}  expired={artifact['expired']}")
-        return 0
+            die(1, f"ci-artifact: no artifact named {args.name!r} in any run of "
+                   f"{scope}")
+        artifact = artifacts[0]
+        print_run_line(artifact.get("workflow_run"))
+    else:
+        if run_id is None:
+            branch = args.branch or current_branch()
+            query = f"{API}/repos/{repo}/actions/runs?per_page=1"
+            if branch:
+                query += f"&branch={urllib.parse.quote(branch)}"
+            runs = get_json(query, token).get("workflow_runs", [])
+            if not runs:
+                die(1, f"ci-artifact: no runs for {repo}"
+                       + (f" on {branch}" if branch else ""))
+            run_id = runs[0]["id"]
 
-    matched = [a for a in artifacts if a["name"] == args.name]
-    if not matched:
-        available = ", ".join(a["name"] for a in artifacts) or "(none)"
-        die(1, f"ci-artifact: no artifact named {args.name!r} in run {run_id}; "
-               f"available: {available}")
-    artifact = matched[0]
+        run = get_json(f"{API}/repos/{repo}/actions/runs/{run_id}", token)
+        print(
+            f"run {run['id']}  {run['name']}  {run['event']}  "
+            f"{run['head_sha'][:12]}  {run['status']}/{run.get('conclusion')}  "
+            f"{run['head_branch']}"
+        )
+
+        artifacts = artifacts_of(repo, run_id, token)
+        if args.list:
+            if not artifacts:
+                print("(no artifacts)")
+            for artifact in artifacts:
+                print(f"  {artifact['name']:<40} {artifact['size_in_bytes']:>9} B  "
+                      f"{artifact['created_at']}  expired={artifact['expired']}")
+            return 0
+
+        matched = [a for a in artifacts if a["name"] == args.name]
+        if not matched:
+            available = ", ".join(a["name"] for a in artifacts) or "(none)"
+            die(1, f"ci-artifact: no artifact named {args.name!r} in run {run_id}; "
+                   f"available: {available}")
+        artifact = matched[0]
     if artifact.get("expired"):
         die(1, f"ci-artifact: artifact {args.name!r} has expired; re-run the job")
 

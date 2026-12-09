@@ -411,6 +411,60 @@ jobs:
           fi
 
   # ---------------------------------------------------------------------------
+  # U20/U26: `capstd-net` asserts two fixtures by name; this job runs the whole
+  # capstd-enabled suite, both halves: the integration file `capstd_tests`
+  # (manifest archetype/grants, hotswap escalation refusal, path traversal, and
+  # D09's instance capabilities) and every `net_tests` fixture (NET01–NET06).
+  # Both targets are built in the same minimal configuration they were measured
+  # under — `test-stubs` for the C runtime symbols, `capstd` for the socket and
+  # fs family, no Cedar and no kernel — because `capstd` is not a default feature
+  # and a default build compiles the fixtures out without saying so.
+  #
+  # A run that compiles out or filters away a suite must fail: cargo exits 0 on
+  # "0 filtered out", so each log has to carry a non-zero `test result: ok.`
+  # line. Both targets run even when the first fails, so one red log does not
+  # hide the other.
+  # ---------------------------------------------------------------------------
+  capstd-suite:
+    name: capstd test suite (U20/U26)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # actions/checkout@v4
+      - name: Checkout unfer as sibling (unfer_protocol is a path dep)
+        run: git clone --depth 1 --branch main https://github.com/leonardopedro/unfer.git ../unfer
+      - name: Checkout dynamic-arctic as sibling (unfer_consensus dep)
+        run: git clone --depth 1 --branch main https://github.com/leonardopedro/dynamic-arctic.git ../dynamic-arctic
+      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87  # dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@49a0bdc70d2e1b713ca9e2869b211fcce03d3c1c  # Swatinem/rust-cache@v2
+        with:
+          workspaces: safestos/cranelift
+      - name: run capstd_tests and the full net fixture suite
+        run: |
+          set -o pipefail
+          status=0
+          cargo test --no-default-features --features test-stubs,capstd \
+            --test capstd_tests --manifest-path safestos/cranelift/Cargo.toml \
+            2>&1 | tee "$RUNNER_TEMP/capstd-tests.log" || status=$?
+          cargo test --no-default-features --features test-stubs,capstd \
+            --lib net_tests --manifest-path safestos/cranelift/Cargo.toml \
+            2>&1 | tee "$RUNNER_TEMP/capstd-net-all.log" || status=$?
+          for log in "$RUNNER_TEMP/capstd-tests.log" "$RUNNER_TEMP/capstd-net-all.log"; do
+            grep -Eq '^test result: ok\. [1-9][0-9]* passed' "$log" || {
+              echo "::error title=capstd suite::no non-zero 'test result: ok.' in $log"
+              status=1
+            }
+          done
+          if [ "$status" -ne 0 ]; then
+            for log in "$RUNNER_TEMP/capstd-tests.log" "$RUNNER_TEMP/capstd-net-all.log"; do
+              tail -20 "$log" | while IFS= read -r line; do
+                echo "::error title=capstd suite::$line"
+              done
+            done
+            exit "$status"
+          fi
+
+  # ---------------------------------------------------------------------------
   # U26: executing a Rust object as a cell needs a host-native `cps_worker`.
   # `run-rust.sh` translates, builds and links the x86_64 objects on any host,
   # but the aarch64 development host reports the executor half as a `[gap]`;
