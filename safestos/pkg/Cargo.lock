@@ -188,6 +188,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "avm-termux"
+version = "0.1.0"
+dependencies = [
+ "avm-eval",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "avm-virtio"
 version = "0.1.0"
 dependencies = [
