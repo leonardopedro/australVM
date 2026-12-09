@@ -183,16 +183,79 @@ jobs:
           path: termux-packages
           fetch-depth: 1
 
+      # The image is Termux's own builder, but the two things its toolchain
+      # cannot start without are asserted here: `fuse-overlayfs` (the
+      # standalone-toolchain overlay) and an NDK whose `Pkg.Revision` matches
+      # `properties.sh`. A thinner image fails on this step, naming which one,
+      # instead of inside a package's configure with a missing-command error.
+      - name: provision the cross toolchain
+        working-directory: termux-packages
+        run: |
+          set -eu
+          if [ "$(uname -m)" != "x86_64" ]; then
+            echo "the toolchain image is amd64; this runner is $(uname -m)" >&2
+            exit 1
+          fi
+
+          if ! command -v fuse-overlayfs >/dev/null 2>&1; then
+            echo "fuse-overlayfs is missing; installing it"
+            if [ "$(id -u)" = "0" ]; then
+              apt-get update -qq
+              DEBIAN_FRONTEND=noninteractive apt-get install -y -qq fuse-overlayfs
+            else
+              sudo -n apt-get update -qq
+              sudo -n env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq fuse-overlayfs
+            fi
+          fi
+          fuse-overlayfs --version
+
+          # `properties.sh` is the single source of the version and the path;
+          # `setup-android-sdk.sh` downloads exactly that NDK when it is absent.
+          . ./scripts/properties.sh
+          ndk="${NDK:-$HOME/lib/android-ndk-r$TERMUX_NDK_VERSION}"
+          if ! grep -s -q "Pkg.Revision = $TERMUX_NDK_VERSION_NUM" "$ndk/source.properties"; then
+            echo "NDK $TERMUX_NDK_VERSION is not at $ndk; installing it"
+            ./scripts/setup-android-sdk.sh
+          fi
+          grep -q "Pkg.Revision = $TERMUX_NDK_VERSION_NUM" "$ndk/source.properties"
+          test -x "$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/clang"
+          echo "NDK $TERMUX_NDK_VERSION at $ndk"
+
       # The member list is the committed tier manifest, not a copy here: a
       # tier that gains a package gains it in the build the same commit.
       - name: build every tier-0 member
         working-directory: termux-packages
         run: |
           set -eu
-          read -r -a members <<<"$(python3 -c 'import json,sys; t=json.load(open(sys.argv[1]))["tiers"][0]; sys.exit("tier 0 is not bootstrap") if t["name"] != "bootstrap" else print(" ".join(t["members"]))' \
-            "$GITHUB_WORKSPACE/safestos/pkg/termux/tiers/aarch64.json")"
+          mapfile -t members < <(python3 -c 'import json,sys; t=json.load(open(sys.argv[1]))["tiers"][0]; sys.exit("tier 0 is not bootstrap") if t["name"] != "bootstrap" else print("\n".join(t["members"]))' \
+            "$GITHUB_WORKSPACE/safestos/pkg/termux/tiers/aarch64.json")
           echo "tier 0: ${members[*]}"
           ./build-package.sh -a aarch64 "${members[@]}"
+
+      # `build-package.sh` exiting 0 is not evidence that configure was cross:
+      # a recipe without a configure script skips it. Every config.log the
+      # build left must therefore be an aarch64 Android configure run through
+      # the NDK clang, or the build above did not do what it claims.
+      - name: the configure was a cross configure
+        run: |
+          set -eu
+          shopt -s nullglob
+          logs=("$HOME"/.termux-build/*/build/config.log)
+          if [ "${#logs[@]}" -eq 0 ]; then
+            echo "no package ran configure; the tier never exercised the cross toolchain" >&2
+            exit 1
+          fi
+          for log in "${logs[@]}"; do
+            grep -q -- "--host=aarch64-linux-android" "$log" || {
+              echo "$log did not configure for aarch64-linux-android" >&2
+              exit 1
+            }
+            grep -q "aarch64-linux-android.*clang" "$log" || {
+              echo "$log did not use the NDK clang" >&2
+              exit 1
+            }
+          done
+          echo "cross configure: ${#logs[@]} package(s)"
 
       - name: upload the aarch64 packages
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # actions/upload-artifact@v4
