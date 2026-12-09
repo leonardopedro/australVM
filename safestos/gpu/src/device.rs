@@ -147,10 +147,11 @@ pub(crate) fn request(
                 }
                 many => {
                     return Err(ProbeError::Failed(format!(
-                    "adapter selector {name:?} is ambiguous ({} matches: {}); use --adapter-index",
-                    many.len(),
-                    describe(&all)
-                )))
+                        "adapter selector {name:?} is ambiguous ({} matches: {}); \
+                         use --adapter-index",
+                        many.len(),
+                        describe(&all)
+                    )))
                 }
             };
             if let Some(index) = index {
