@@ -244,7 +244,11 @@ shell, so the `nix-shell -p python3 --run …` wrapper is part of each command:
   order fetches the older artifact). `--branch` narrows that search on
   `workflow_run.head_branch`; `--run` together with `--all-runs` is a usage
   error (exit 2). An expired or missing artifact is exit 1 and says to re-run
-  the job, since Actions keeps artifacts 90 days.
+  the job, since Actions keeps artifacts 90 days. `--selftest` pins the
+  newest-first sort (including the `id` tie-break), the branch filter and the
+  usage error with no token and no network, by driving `main` over a fixture
+  shaped like the endpoint's unsorted answer; mutating any one of them turns it
+  red.
 - `scripts/au2mm0` — reflects an Austral kernel's obligations to integer
   polynomials and decides them twice (symbolic expansion + exact sampling),
   refusing `div`/`float` as a gap. `emit` writes

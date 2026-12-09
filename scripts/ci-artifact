@@ -13,6 +13,7 @@ through the REST API with a token, so this script is the way in:
     scripts/ci-artifact --list     # artifacts of the latest run, no download
     scripts/ci-artifact --list --all-runs          # ... across every run
     scripts/ci-artifact capstd-probe --dir /tmp/probe   # keep the files
+    scripts/ci-artifact --selftest  # pin ordering, branch filter, usage guard
 
 By default the run is the latest one on the current branch, the artifact is
 matched by exact name, and its files are printed to stdout (a text file as its
@@ -36,6 +37,11 @@ requests an hour without a token.
 
 The repository is `origin`'s, unless `--repo OWNER/NAME` says otherwise.
 
+`--selftest` needs no token and makes no request: it hands `repo_artifacts` a
+fixture shaped like the endpoint's real answer (unsorted, an older row before a
+newer one, two rows sharing a creation time) and drives `main` through the
+newest-pick, `--branch` and `--run` + `--all-runs` paths.
+
 Exit: 0 the artifact was read, 1 the API refused / the artifact is missing or
 expired / the download failed, 2 cannot run (no token / no python / no
 repository), 64 bad usage.
@@ -47,6 +53,7 @@ shell that carries one:
 """
 
 import argparse
+import contextlib
 import io
 import json
 import os
@@ -184,6 +191,16 @@ def repo_artifacts(repo, token, name=None):
     return artifacts
 
 
+def filter_branch(artifacts, branch):
+    """Keep one branch's artifacts; a row with no `workflow_run` is not on it."""
+    if not branch:
+        return artifacts
+    return [
+        a for a in artifacts
+        if (a.get("workflow_run") or {}).get("head_branch") == branch
+    ]
+
+
 def print_run_line(run):
     if not run:
         print("run (unknown)")
@@ -214,6 +231,157 @@ def print_contents(name, payload, out_dir):
     print(text, end="" if text.endswith("\n") else "\n")
 
 
+def selftest():
+    """Pin the newest-first sort, the branch filter and the usage guard.
+
+    The fixture is the shape the repository endpoint really returns (measured
+    2026-12-09: an older row before a newer one, and ids that do not track
+    creation time). `main` is driven end to end with `get_json` and
+    `download_zip` replaced, so the filter is exercised where it runs rather
+    than through a copy of it. No token, no network.
+    """
+
+    def row(aid, created, branch, run_id):
+        artifact = {
+            "id": aid,
+            "name": "capstd-probe",
+            "size_in_bytes": 1,
+            "created_at": created,
+            "expired": False,
+        }
+        if branch is not None:
+            artifact["workflow_run"] = {
+                "id": run_id,
+                "head_branch": branch,
+                "head_sha": "a" * 40,
+            }
+        return artifact
+
+    unsorted = [
+        row(100, "2026-12-09T10:00:00Z", "master", 1),
+        row(130, "2026-12-09T13:00:00Z", "feature", 2),
+        row(90, "2026-12-09T12:00:00Z", "master", 3),
+        row(202, "2026-12-09T11:00:00Z", "master", 4),
+        row(201, "2026-12-09T11:00:00Z", "master", 5),
+        row(50, "2026-12-09T09:00:00Z", None, None),
+    ]
+    newest_first = [130, 90, 202, 201, 100, 50]
+    on_master = [90, 202, 201, 100]
+
+    urls, downloaded = [], []
+
+    def fake_get_json(url, token):
+        urls.append(url)
+        return {"artifacts": [dict(a) for a in unsorted]}
+
+    def fake_download_zip(repo, artifact_id, token):
+        downloaded.append(artifact_id)
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, "w") as archive:
+            archive.writestr("transcript.txt", f"artifact {artifact_id}\n")
+        return buffer.getvalue()
+
+    checks = []
+
+    def check(name, held, detail=""):
+        checks.append((name, held, detail))
+
+    def run_main(argv):
+        saved = sys.argv
+        out, err = io.StringIO(), io.StringIO()
+        try:
+            sys.argv = ["ci-artifact"] + argv
+            with contextlib.redirect_stdout(out), \
+                    contextlib.redirect_stderr(err):
+                try:
+                    code = main()
+                except SystemExit as exc:
+                    code = exc.code if isinstance(exc.code, int) else 1
+        finally:
+            sys.argv = saved
+        return code, out.getvalue(), err.getvalue()
+
+    global get_json, download_zip
+    real_get_json, real_download_zip = get_json, download_zip
+    saved_tokens = {k: os.environ.get(k) for k in ("GH_TOKEN", "GITHUB_TOKEN")}
+    try:
+        os.environ["GH_TOKEN"] = "selftest-placeholder"
+        get_json = fake_get_json
+        download_zip = fake_download_zip
+
+        artifacts = repo_artifacts("owner/repo", "token", "capstd-probe")
+        check("the response is ordered newest first",
+              [a["id"] for a in artifacts] == newest_first,
+              f"got {[a['id'] for a in artifacts]}")
+        check("a newer row sorts before an older one with a larger id",
+              artifacts[:2] == [unsorted[1], unsorted[2]])
+        check("equal creation times break the tie by descending id",
+              [a["id"] for a in artifacts
+               if a["created_at"] == "2026-12-09T11:00:00Z"] == [202, 201])
+        check("the name is sent as the endpoint's exact-match query",
+              any(u.endswith("actions/artifacts?per_page=100&name=capstd-probe")
+                  for u in urls))
+        check("one branch keeps only its rows, in order",
+              [a["id"] for a in filter_branch(artifacts, "master")]
+              == on_master)
+        check("a row with no workflow_run belongs to no branch",
+              50 not in [a["id"] for a in filter_branch(artifacts, "master")])
+        check("the unfiltered search is returned untouched",
+              filter_branch(artifacts, None) is artifacts)
+
+        code, out, _ = run_main(["capstd-probe", "--all-runs",
+                                 "--repo", "owner/repo"])
+        check("the default search picks the newest artifact anywhere",
+              code == 0 and out.startswith("run 2 ")
+              and downloaded[-1] == 130,
+              f"exit {code}, out {out.splitlines()[:1]}, downloaded {downloaded[-1:]}")
+
+        code, out, _ = run_main(["capstd-probe", "--all-runs", "--branch",
+                                 "master", "--repo", "owner/repo"])
+        check("a branch search picks the newest artifact on that branch",
+              code == 0 and out.startswith("run 3 ")
+              and downloaded[-1] == 90,
+              f"exit {code}, out {out.splitlines()[:1]}, downloaded {downloaded[-1:]}")
+
+        code, out, _ = run_main(["--list", "--all-runs", "--branch", "master",
+                                 "--repo", "owner/repo"])
+        rows = [line for line in out.splitlines() if line.startswith("  run ")]
+        check("the list shows only that branch's rows, newest first",
+              code == 0 and len(rows) == len(on_master)
+              and rows[0].startswith("  run 3 ")
+              and "  run 2 " not in out,
+              f"exit {code}, {len(rows)} row(s)")
+        check("listing every run sends no name filter",
+              urls[-1].endswith("actions/artifacts?per_page=100"),
+              urls[-1])
+
+        before = len(urls)
+        code, _, err = run_main(["capstd-probe", "--run", "1", "--all-runs"])
+        check("run plus all-runs is a usage error, not a lookup",
+              code == 2 and "mutually exclusive" in err
+              and len(urls) == before,
+              f"exit {code}, {len(urls) - before} request(s)")
+    finally:
+        get_json = real_get_json
+        download_zip = real_download_zip
+        for key, value in saved_tokens.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+
+    failed = [c for c in checks if not c[1]]
+    for name, held, detail in checks:
+        print(f"[{'pass' if held else 'fail'}] ci-artifact selftest: {name}"
+              + (f" ({detail})" if detail and not held else ""))
+    if failed:
+        print(f"ci-artifact selftest: {len(failed)} of {len(checks)} "
+              f"claim(s) failed")
+        return 1
+    print(f"[pass] ci-artifact selftest: {len(checks)} claim(s) hold")
+    return 0
+
+
 def main():
     parser = argparse.ArgumentParser(
         prog="ci-artifact",
@@ -232,12 +400,17 @@ def main():
     parser.add_argument("--list", action="store_true",
                         help="list the run's artifacts and stop")
     parser.add_argument("--dir", help="write the artifact's files here instead of printing")
+    parser.add_argument("--selftest", action="store_true",
+                        help="pin the ordering, branch filter and usage guard "
+                             "offline")
     args = parser.parse_args()
 
-    if not args.name and not args.list:
+    if not args.name and not args.list and not args.selftest:
         parser.error("an artifact name is required (or --list)")
     if args.run is not None and args.all_runs:
         parser.error("--run and --all-runs are mutually exclusive")
+    if args.selftest:
+        return selftest()
 
     token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
     if not token:
@@ -254,11 +427,7 @@ def main():
     run_id = args.run
     if args.all_runs:
         artifacts = repo_artifacts(repo, token, None if args.list else args.name)
-        if args.branch:
-            artifacts = [
-                a for a in artifacts
-                if (a.get("workflow_run") or {}).get("head_branch") == args.branch
-            ]
+        artifacts = filter_branch(artifacts, args.branch)
         scope = f"{repo}" + (f" on {args.branch}" if args.branch else "")
         if args.list:
             if not artifacts:
