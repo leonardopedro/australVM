@@ -1148,8 +1148,7 @@ pub mod caps {
     /// NET05: the process-wide counter every capability set stamps into its
     /// handles. No two sets share a generation, so the same table index in two
     /// instances is two different tokens.
-    static NEXT_GENERATION: std::sync::atomic::AtomicU64 =
-        std::sync::atomic::AtomicU64::new(1);
+    static NEXT_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
     fn next_generation() -> u64 {
         NEXT_GENERATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst) & 0x7fff_ffff
@@ -4169,8 +4168,16 @@ mod net_tests {
             }
         });
 
-        let first = net_caps(&base.join("first"), policy(port, &["127.0.0.0/8"]), "same_mod");
-        let second = net_caps(&base.join("second"), policy(port, &["127.0.0.0/8"]), "same_mod");
+        let first = net_caps(
+            &base.join("first"),
+            policy(port, &["127.0.0.0/8"]),
+            "same_mod",
+        );
+        let second = net_caps(
+            &base.join("second"),
+            policy(port, &["127.0.0.0/8"]),
+            "same_mod",
+        );
         let token = first.open(Kind::Net).unwrap();
         let sibling = second.open(Kind::Net).unwrap();
         assert_ne!(
