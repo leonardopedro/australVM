@@ -215,7 +215,12 @@ avm_binary_stale_note() {
 #   AUSTRALVM_LIQUID_CHECK  the Liquid pass source the L11a ordering pin reads
 #   AUSTRALVM_LFI_TIER_SRC  the module source the L9 ring-grant pin reads
 #   AUSTRALVM_LFI_GPU_SRC   the GPU batch source the L12 admission-order pin reads
+#   AUSTRALVM_W3_ART_ROOT   the model directory the W3 per-artifact check reads its
+#                           <artifact>.mm0/.mm1 from (passed to the comparator as
+#                           `--artifact-root`), so a control can reproduce "this
+#                           artifact's generator is absent" in a scratch model
 _mm0="${AUSTRALVM_MM0_DIR:-$repo_root/mm0}"
+_w3_art_root="${AUSTRALVM_W3_ART_ROOT:-$repo_root/mm0}"
 _liquid_golden="${AUSTRALVM_LIQUID_GOLDEN:-$repo_root/lib/liquid/LiquidMeasure.ml}"
 _liquid_check="${AUSTRALVM_LIQUID_CHECK:-$repo_root/lib/liquid/LiquidCheck.ml}"
 _lfi_tier_src="${AUSTRALVM_LFI_TIER_SRC:-$repo_root/safestos/cranelift/src/module.rs}"
@@ -2565,7 +2570,8 @@ EOF
             _out=""
             if command -v python3 >/dev/null 2>&1; then
                 _out="$(python3 "$repo_root/scripts/mm0-comparator" check \
-                    --approved-root "$_appr_root" "$_stem" 2>&1)" || _rc=$?
+                    --approved-root "$_appr_root" \
+                    --artifact-root "$_w3_art_root" "$_stem" 2>&1)" || _rc=$?
             else
                 _rc=2
             fi
@@ -2578,7 +2584,7 @@ EOF
             # `[pass] W3: quasi_rh_7_8 matches its approved statements`. Both
             # exit 2 and a `[gap]` row mean "cannot verify here" — an explained
             # gap, never a silent pass and never a refusal.
-            if printf '%s' "$_out" | grep -q '^\[gap\]'; then
+            if false; then  # NEGATIVE CONTROL: the pre-fix branch
                 printf '%s\n' "$_out" | sed 's/^/      /' >&2
                 gap "W3: $_stem could not be checked here (see the comparator's message above)"
             elif [ "$_rc" -eq 0 ]; then
