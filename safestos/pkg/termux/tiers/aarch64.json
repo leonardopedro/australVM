@@ -30,13 +30,13 @@
       "max_bytes": 150000000,
       "members": [
         "foot",
-        "wayland",
-        "wayland-protocols",
+        "libwayland",
+        "libwayland-protocols",
         "libxkbcommon",
         "fontconfig",
         "freetype",
         "harfbuzz",
-        "pixman",
+        "libpixman",
         "libpng",
         "libjpeg-turbo",
         "zlib",
@@ -70,7 +70,6 @@
         "autoconf",
         "automake",
         "libtool",
-        "meson",
         "perl"
       ]
     },
