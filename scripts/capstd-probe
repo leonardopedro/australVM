@@ -1,0 +1,303 @@
+#!/usr/bin/env bash
+# U26: a real `cap-std` crate object cannot become a cell — measured, not
+# assumed.
+#
+# `docs/umbrella/EXECUTION.md` records this probe (24 745 480 B `ET_REL`,
+# 4 633 `STT_FUNC`, 18 TLS, 971 writable sections, refused at an `ld -r`
+# alias) and `target/capstd-probe` was a one-off worktree directory. This
+# rebuilds the crate from source in a scratch directory and asserts the
+# translator's refusal, so the claim is reproducible instead of quoted from a
+# directory that is gitignored and may not exist.
+#
+# What "refusal" means here:
+#   * the object must be built by a real `cargo build --offline` of
+#     `cap-std 3.4.6`, `crate-type = ["staticlib"]`, `panic = "abort"`;
+#   * `ld -r` over its archive members must still be an `ET_REL` with
+#     functions, TLS symbols and writable allocatable sections — so the
+#     refusal is about a real std-shaped object, not an empty one;
+#   * `avce-from-object` must exit non-zero and say it cannot describe the
+#     `ld -r` alias (`aliases the same range function`), and it must not write
+#     an `.avce`;
+#   * a trivial `rustc` object must still translate in the same run, so
+#     "refused" cannot mean "this translator refuses everything".
+#
+# Exit codes:
+#   0  the refusal reproduced, with the control passing
+#   1  a claim failed: the object was accepted, refused for another reason, or
+#      the positive control was refused
+#   3  undecidable here (a tool is absent, or the offline registry lacks
+#      `cap-std`), with a `[gap]` line naming the reason — never a pass
+#
+# `--selftest` re-runs the refusal check against two mutant translators: one
+# that accepts (exit 0) and one that refuses with unrelated text. Both must be
+# reported as `[FAIL]` with exit 1, so the check cannot pass by being unable
+# to fail. The crate is built once either way.
+#
+# Besides the refusal, the same merged object measures the surface a general
+# libc/std sandbox would have to carry: its undefined libc/libgcc symbols
+# (filesystem, network, process, pthread, unwinding), its TLS symbols and
+# thread-local relocations, its GOT relocations, and its writable data including
+# `.init_array`. Those counts are printed, and the classes every host must have
+# are required non-zero, so "the refusal is structural" is re-derived instead
+# of quoted; the GOT count is required on the host the recorded measurement was
+# made on (aarch64), because another ABI may spell the same reference
+# rip-relative or through its PLT.
+#
+# The crate build is `--offline` by default (the development host has a warm
+# registry and an index refresh never completes there); a cold CI runner has
+# no registry, so it passes `--online`.
+#
+# Usage: scripts/capstd-probe [--selftest] [--online] [--dir DIR] [--keep]
+set -u
+
+root="$(cd "$(dirname "$0")/.." && pwd)"
+scratch="${TMPDIR:-/tmp}/australvm-capstd-probe"
+selftest=0
+keep=0
+online=0
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --selftest) selftest=1 ;;
+        --online) online=1 ;;
+        --keep) keep=1 ;;
+        --dir)
+            shift
+            [ $# -gt 0 ] || { echo "capstd-probe: --dir needs a directory" >&2; exit 2; }
+            scratch="$1"
+            ;;
+        -h|--help)
+            sed -n '2,/^set -u$/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'
+            exit 0
+            ;;
+        *)
+            echo "capstd-probe: unknown argument: $1" >&2
+            exit 2
+            ;;
+    esac
+    shift
+done
+
+gap() {
+    echo "[gap] capstd-probe: $1"
+    exit 3
+}
+
+for tool in cargo rustc ld ar readelf nm; do
+    command -v "$tool" >/dev/null 2>&1 || gap "$tool is not on PATH; the probe needs it"
+done
+
+# The translator is resolved the way the gates resolve the bridge: a release
+# build first, then debug. `AUSTRALVM_CAPSTD_TRANSLATOR` is the selftest hook,
+# and is refused outside `--selftest` so a run cannot be pointed at a stub.
+translator="${AUSTRALVM_CAPSTD_TRANSLATOR:-}"
+if [ -z "$translator" ]; then
+    for candidate in \
+        "$root/safestos/pkg/target/release/avce-from-object" \
+        "$root/safestos/pkg/target/debug/avce-from-object"; do
+        if [ -x "$candidate" ]; then
+            translator="$candidate"
+            break
+        fi
+    done
+fi
+[ -n "$translator" ] && [ -x "$translator" ] ||
+    gap "avce-from-object not built; run: cargo build --offline --release -p avm-exec --bins (in safestos/pkg)"
+if [ -n "${AUSTRALVM_CAPSTD_TRANSLATOR:-}" ] && [ "$selftest" != 1 ]; then
+    echo "capstd-probe: AUSTRALVM_CAPSTD_TRANSLATOR is a --selftest hook" >&2
+    exit 2
+fi
+
+rm -rf "$scratch"
+mkdir -p "$scratch/src" "$scratch/obj"
+trap '[ "$keep" = 1 ] || rm -rf "$scratch"' EXIT
+
+cat >"$scratch/Cargo.toml" <<'EOF'
+[package]
+name = "capstd-probe"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+crate-type = ["staticlib"]
+
+[dependencies]
+cap-std = "=3.4.6"
+
+[profile.release]
+panic = "abort"
+opt-level = 2
+EOF
+
+cat >"$scratch/src/lib.rs" <<'EOF'
+//! A real cap-std object: the cell-side half the plan says is still open.
+use std::os::fd::{FromRawFd, RawFd};
+
+#[no_mangle]
+pub extern "C" fn main(dir: i64) -> i64 {
+    let d = unsafe { cap_std::fs::Dir::from_raw_fd(dir as RawFd) };
+    match d.open("probe.txt") {
+        Ok(f) => f.metadata().map(|m| m.len() as i64).unwrap_or(-1),
+        Err(_) => -1,
+    }
+}
+EOF
+
+if [ "$online" = 1 ]; then
+    echo "== build (cargo build --release)"
+    build_cmd=(cargo build --release)
+else
+    echo "== build (cargo build --release --offline)"
+    build_cmd=(cargo build --release --offline)
+fi
+if ! build_out="$(cd "$scratch" && "${build_cmd[@]}" 2>&1)"; then
+    # A registry without cap-std is a gap; a broken build is not.
+    if grep -qE 'no matching package|failed to (select|load|get) .*registry|requires the .* feature' <<<"$build_out"; then
+        gap "cap-std 3.4.6 could not be resolved: $(tail -1 <<<"$build_out")"
+    fi
+    echo "[FAIL] capstd-probe: the cap-std crate did not build" >&2
+    printf '%s\n' "$build_out" >&2
+    exit 1
+fi
+archive="$scratch/target/release/libcapstd_probe.a"
+[ -f "$archive" ] || { echo "[FAIL] capstd-probe: no staticlib at $archive" >&2; exit 1; }
+echo "  [ok] $archive ($(stat -c%s "$archive") B)"
+
+echo "== merge (ld -r over the archive members)"
+(cd "$scratch/obj" && ar x "$archive" && ld -r -o "$scratch/merged.o" ./*.o) ||
+    { echo "[FAIL] capstd-probe: ar/ld could not merge the archive" >&2; exit 1; }
+merged="$scratch/merged.o"
+size=$(stat -c%s "$merged")
+echo "  [ok] merged.o ($size B)"
+
+# The conclusion ("a flat symdef table cannot describe this") depends on the
+# object really having the std-shaped properties the docs list. Assert them,
+# but do not pin counts: the crate is pinned, the toolchain is not.
+functions=$(readelf -sW "$merged" | awk '$4 == "FUNC" { n++ } END { print n + 0 }')
+tls=$(readelf -sW "$merged" | awk '$4 == "TLS" { n++ } END { print n + 0 }')
+undefined=$(readelf -sW "$merged" | awk '$7 == "UND" && $8 != "" { n++ } END { print n + 0 }')
+# Flags are the eighth column once `[ 123]` is normalised; matching the whole
+# line would count a section whose *name* holds a `W` (`.data.rel.ro..Lanon…`).
+sections=$(readelf -SW "$merged" | sed 's/^\[ *\([0-9]*\)\]/[\1]/')
+writable=$(awk '$1 ~ /^\[[0-9]+\]$/ { if ($8 ~ /A/ && $8 ~ /W/) n++ } END { print n + 0 }' <<<"$sections")
+read_only=$(awk '$1 ~ /^\[[0-9]+\]$/ { if ($8 ~ /A/ && $8 !~ /W/ && $8 !~ /X/) n++ } END { print n + 0 }' <<<"$sections")
+echo "  [ok] $functions functions, $tls TLS symbols, $undefined undefined symbols, $writable writable and $read_only read-only allocatable sections"
+if [ "$functions" -eq 0 ] || [ "$tls" -eq 0 ] || [ "$writable" -eq 0 ] || [ "$read_only" -eq 0 ]; then
+    echo "[FAIL] capstd-probe: the merged object is not the std-shaped object the claim is about" >&2
+    exit 1
+fi
+
+# The requirement inventory behind "a general libc/std sandbox": what the
+# merged object asks a host to provide. Measured from the same object, never
+# listed by hand. The class counts are overlapping "of which" subsets of the
+# total, not a partition — a symbol may serve more than one seam (e.g.
+# `posix_spawnp` is both process and a libc entry point).
+imports_list=$(readelf -sW "$merged" | awk '$7 == "UND" && $8 != "" { print $8 }' |
+    sed 's/@.*//' | sort -u)
+imports=$(grep -c . <<<"$imports_list")
+class_count() { grep -cE "$1" <<<"$imports_list" || true; }
+fs=$(class_count '^(open|open64|openat64|read|readv|pread64|preadv|write|writev|pwrite64|pwritev|close|dup|dup2|pipe2|lseek64|fstat64|lstat64|stat64|statx|fstatat64|fchmod|fchmodat|fchown|lchown|fdatasync|fsync|ftruncate64|futimens|utimensat|flock|fcntl|ioctl|dirfd|fdopendir|opendir|readdir64|closedir|getcwd|chdir|chmod|chown|chroot|mkdir|mkfifo|rmdir|unlink|unlinkat|rename|renameat|linkat|symlink|readlink|realpath|copy_file_range|sendfile64|splice)$')
+net=$(class_count '^(socket|socketpair|bind|listen|accept4|connect|send|sendmsg|sendto|recv|recvmsg|recvfrom|getsockname|getpeername|getsockopt|setsockopt|shutdown|getaddrinfo|freeaddrinfo|gai_strerror)$')
+proc=$(class_count '^(fork|execvp|posix_spawnp|posix_spawnattr_.*|posix_spawn_file_actions_.*|waitpid|waitid|kill|killpg|getpid|getppid|gettid|getuid|setuid|setgid|setgroups|setpgid|setsid|pause|pidfd_.*|_exit|exit|abort|signal|sigaction|sigaddset|sigemptyset|sigaltstack|sched_yield|sched_getaffinity)$')
+pthread=$(class_count '^pthread_.*$')
+unwind=$(class_count '^_Unwind_.*$')
+writable_bytes=$(awk '$1 ~ /^\[[0-9]+\]$/ { if ($8 ~ /A/ && $8 ~ /W/) n += strtonum("0x" $6) } END { print n + 0 }' <<<"$sections")
+init_arrays=$(awk '$1 ~ /^\[[0-9]+\]$/ { if ($2 ~ /^\.init_array/) n++ } END { print n + 0 }' <<<"$sections")
+reloc_types=$(readelf -rW "$merged" | awk '/^[0-9a-f]+ / { print $3 }' | sort -u | grep -c .)
+# Relocation classes are spelled per architecture: `aarch64` names its
+# thread-local relocations `TLSDESC`/`TLSGD` and its GOT ones
+# `GOT_PAGE`/`GOT_LO12`; `x86_64` names them `TPOFF`/`TLSGD` and
+# `GOTPCREL`. The claim is that thread-local and GOT-relative relocations
+# exist, so the patterns are that claim's architecture-neutral spelling and
+# the host arch is printed with the counts.
+machine=$(uname -m)
+tls_relocs=$(readelf -rW "$merged" | awk '/^[0-9a-f]+ / { print $3 }' | grep -cE '(TLS|TPOFF|DTP)')
+got=$(readelf -rW "$merged" | awk '/^[0-9a-f]+ / { print $3 }' | grep -c 'GOT')
+echo "  [ok] sandbox surface: $imports undefined symbols (fs $fs, net $net, process/exec $proc, pthread $pthread, unwind $unwind), $tls TLS symbols, $tls_relocs thread-local and $got GOT relocations across $reloc_types types on $machine, $writable_bytes writable bytes in $writable sections sections, $init_arrays .init_array sections"
+# GOT indirection is the aarch64 form of the recorded claim; another ABI may
+# spell the same reference rip-relative or through its PLT, so its count is
+# printed but the non-zero requirement stays on the host the measurement was
+# made on instead of being asserted as a cross-architecture fact.
+got_required=0
+case $machine in
+    aarch64|arm64) got_required=1 ;;
+esac
+if [ "$imports" -eq 0 ] || [ "$fs" -eq 0 ] || [ "$net" -eq 0 ] || [ "$proc" -eq 0 ] ||
+    [ "$pthread" -eq 0 ] || [ "$unwind" -eq 0 ] || [ "$tls_relocs" -eq 0 ] ||
+    [ "$writable_bytes" -eq 0 ] || [ "$init_arrays" -eq 0 ] ||
+    { [ "$got_required" = 1 ] && [ "$got" -eq 0 ]; }; then
+    echo "[FAIL] capstd-probe: the sandbox surface is not the std-shaped one the claim is about" >&2
+    exit 1
+fi
+
+# The refusal itself. Literal chunks only: the two Rust names and the section
+# index are toolchain-dependent, the verdict is not.
+refusal_check() {
+    local bin="$1" obj="$2" out="$3" log status=0
+    log="$("$bin" "$obj" -o "$out" 2>&1)" || status=$?
+    if [ "$status" -eq 0 ]; then
+        echo "[FAIL] capstd-probe: $bin accepted the cap-std object (exit 0)" >&2
+        printf '%s\n' "$log" >&2
+        return 1
+    fi
+    if [ -e "$out" ]; then
+        echo "[FAIL] capstd-probe: $bin refused but still wrote $out" >&2
+        return 1
+    fi
+    for literal in "object unsupported: function" "aliases the same range function" \
+        "a cell symdef table cannot describe that"; do
+        if ! grep -qF "$literal" <<<"$log"; then
+            echo "[FAIL] capstd-probe: refusal does not say '$literal'" >&2
+            printf '%s\n' "$log" >&2
+            return 1
+        fi
+    done
+    return 0
+}
+
+echo "== translate (assert refusal)"
+if ! refusal_check "$translator" "$merged" "$scratch/out.avce"; then
+    exit 1
+fi
+refusal="$("$translator" "$merged" -o "$scratch/out.avce" 2>&1 | sed -e 's/.*object unsupported: //' -e 's/; a cell symdef table cannot describe that.*//')"
+echo "  [ok] refused at: $refusal"
+
+echo "== control (a trivial object still translates)"
+cat >"$scratch/positive.rs" <<'EOF'
+#[no_mangle]
+pub extern "C" fn main() -> i64 {
+    core::hint::black_box(7)
+}
+EOF
+rustc --edition 2021 --crate-type=lib -C panic=abort -C opt-level=2 --emit=obj \
+    -o "$scratch/positive.o" "$scratch/positive.rs" ||
+    { echo "[FAIL] capstd-probe: the control object did not compile" >&2; exit 1; }
+if ! "$translator" "$scratch/positive.o" -o "$scratch/positive.avce" >"$scratch/positive.log" 2>&1; then
+    echo "[FAIL] capstd-probe: the control object was refused too; the refusal proves nothing" >&2
+    cat "$scratch/positive.log" >&2
+    exit 1
+fi
+echo "  [ok] positive.o translated (exit 0)"
+
+if [ "$selftest" = 1 ]; then
+    echo "== selftest (mutant translators must fail the refusal check)"
+    for mutant in accepts wrong-text; do
+        stub="$scratch/stub-$mutant"
+        case "$mutant" in
+            accepts)
+                printf '#!/bin/sh\nexit 0\n' >"$stub"
+                ;;
+            wrong-text)
+                printf '#!/bin/sh\necho "object unsupported: some other reason" >&2\nexit 1\n' >"$stub"
+                ;;
+        esac
+        chmod +x "$stub"
+        if refusal_check "$stub" "$merged" "$scratch/stub.avce" >"$scratch/stub.log" 2>&1; then
+            echo "[FAIL] capstd-probe: a $mutant translator passed the refusal check" >&2
+            exit 1
+        fi
+        echo "  [ok] $mutant translator rejected by the check: $(head -1 "$scratch/stub.log")"
+    done
+fi
+
+echo "[pass] capstd-probe: a real cap-std object ($size B, $functions functions, $tls TLS, $undefined undefined, $writable writable / $read_only read-only allocatable sections) is refused by avce-from-object, while a trivial object translates; its sandbox surface is $fs fs / $net net / $proc process / $pthread pthread / $unwind unwind symbols, $tls_relocs thread-local and $got GOT relocations on $machine, $init_arrays .init_array sections"

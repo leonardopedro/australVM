@@ -617,8 +617,14 @@ impl Replayer {
         let mut child = command
             .spawn()
             .map_err(|e| format!("the GPU replayer could not be started: {e}"))?;
-        let stdin = child.stdin.take().map(|s| Box::new(s) as Box<dyn Write + Send>);
-        let stdout = child.stdout.take().map(|s| Box::new(s) as Box<dyn Read + Send>);
+        let stdin = child
+            .stdin
+            .take()
+            .map(|s| Box::new(s) as Box<dyn Write + Send>);
+        let stdout = child
+            .stdout
+            .take()
+            .map(|s| Box::new(s) as Box<dyn Read + Send>);
         Ok(Replayer {
             child: Some(child),
             stdin,

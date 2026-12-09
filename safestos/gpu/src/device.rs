@@ -4,7 +4,9 @@
 //! does not infer hardware from `/dev/dri` nodes or `nvidia-smi`; the evidence
 //! is the adapter wgpu actually returns.
 
-use wgpu::{Backends, DeviceType, Instance, InstanceDescriptor, PowerPreference, RequestAdapterOptions};
+use wgpu::{
+    Backends, DeviceType, Instance, InstanceDescriptor, PowerPreference, RequestAdapterOptions,
+};
 
 #[derive(Debug, Clone)]
 pub struct AdapterEvidence {
@@ -122,12 +124,11 @@ pub(crate) fn request(
 
     let adapters = pollster::block_on(instance.enumerate_adapters(instance_backends()));
     if adapters.is_empty() {
-        return Err(ProbeError::Unavailable("no adapter: enumeration returned none".to_string()));
+        return Err(ProbeError::Unavailable(
+            "no adapter: enumeration returned none".to_string(),
+        ));
     }
-    let all = adapters
-        .iter()
-        .map(evidence_for)
-        .collect::<Vec<_>>();
+    let all = adapters.iter().map(evidence_for).collect::<Vec<_>>();
     let chosen = match (&selection.name, selection.index) {
         (Some(name), index) => {
             let needle = name.to_ascii_lowercase();
@@ -146,7 +147,8 @@ pub(crate) fn request(
                 }
                 many => {
                     return Err(ProbeError::Failed(format!(
-                        "adapter selector {name:?} is ambiguous ({} matches: {}); use --adapter-index",
+                        "adapter selector {name:?} is ambiguous ({} matches: {}); \
+                         use --adapter-index",
                         many.len(),
                         describe(&all)
                     )))
@@ -203,10 +205,19 @@ mod tests {
 
     #[test]
     fn only_gpu_types_count_as_physical() {
-        assert_eq!(classify(DeviceType::DiscreteGpu), ("discrete-gpu".to_string(), true));
-        assert_eq!(classify(DeviceType::IntegratedGpu), ("integrated-gpu".to_string(), true));
+        assert_eq!(
+            classify(DeviceType::DiscreteGpu),
+            ("discrete-gpu".to_string(), true)
+        );
+        assert_eq!(
+            classify(DeviceType::IntegratedGpu),
+            ("integrated-gpu".to_string(), true)
+        );
         assert_eq!(classify(DeviceType::Cpu), ("cpu".to_string(), false));
-        assert_eq!(classify(DeviceType::VirtualGpu), ("virtual-gpu".to_string(), false));
+        assert_eq!(
+            classify(DeviceType::VirtualGpu),
+            ("virtual-gpu".to_string(), false)
+        );
         assert_eq!(classify(DeviceType::Other), ("unknown".to_string(), false));
     }
 }

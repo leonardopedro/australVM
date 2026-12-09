@@ -27,6 +27,8 @@ pub struct Mock {
     pub covers: HashMap<String, Vec<u8>>,
     pub manifests: HashMap<String, Vec<u8>>,
     pub derivations: HashMap<String, String>,
+    /// Manifests published under each package name (`index/<name>/<hex>`).
+    pub index: HashMap<String, BTreeSet<String>>,
     /// `Authorization` header value per request, in arrival order.
     pub auth: Vec<String>,
 }
@@ -252,6 +254,23 @@ pub fn handle_ranged(
             Some(bytes) => (200, Vec::new(), bytes.clone()),
             None => (404, Vec::new(), b"not found\n".to_vec()),
         },
+        ("PUT", "index", name) => {
+            let hex = parts.next().unwrap_or_default().to_string();
+            state.index.entry(name.to_string()).or_default().insert(hex);
+            (201, Vec::new(), b"stored\n".to_vec())
+        }
+        ("GET", "index", name) => {
+            let manifests: Vec<&String> = state
+                .index
+                .get(name)
+                .map(|entries| entries.iter().collect())
+                .unwrap_or_default();
+            (
+                200,
+                Vec::new(),
+                serde_json::to_vec(&serde_json::json!({ "manifests": manifests })).unwrap(),
+            )
+        }
         ("PUT", "derivations", id) => {
             state
                 .derivations

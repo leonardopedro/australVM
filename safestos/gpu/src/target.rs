@@ -39,7 +39,8 @@ pub const WORD_BYTES: usize = 16;
 
 /// What this boundary does and does not establish, quoted in outputs so a
 /// reader never has to infer it.
-pub const LIMITS: &str = "identifies the native container (ELF64/EM_CUDA, .text.* byte count, digests); \
+pub const LIMITS: &str =
+    "identifies the native container (ELF64/EM_CUDA, .text.* byte count, digests); \
 it does not decode SASS and does not relate it to the PTX operand, memory or ABI semantics";
 
 /// How concrete an artifact is. Ordered: a higher tier is the only thing that
@@ -155,20 +156,39 @@ pub const SCHEMA: &str = "austral.gpu.boundary.v1";
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Refusal {
     /// The artifact is less concrete than the policy requires.
-    BelowPolicy { required: Tier, found: Tier },
+    BelowPolicy {
+        required: Tier,
+        found: Tier,
+    },
     /// A native claim with no bytes to identify.
-    Uncaptured { reason: String },
+    Uncaptured {
+        reason: String,
+    },
     /// The bytes are not the recorded ones.
-    Identity { recorded: String, got: String },
+    Identity {
+        recorded: String,
+        got: String,
+    },
     /// The bytes are not a native container this module can identify.
-    Unidentifiable { reason: String },
+    Unidentifiable {
+        reason: String,
+    },
     /// The container agrees on identity but disagrees on what it holds.
-    BlobDrift { field: String, recorded: String, got: String },
+    BlobDrift {
+        field: String,
+        recorded: String,
+        got: String,
+    },
     /// A native record must carry the virtual subject it was linked from.
     NoSubject,
-    UnknownTier { text: String },
+    UnknownTier {
+        text: String,
+    },
     /// A `.text.*` section that is not a whole number of instruction words.
-    UnevenText { section: String, size: usize },
+    UnevenText {
+        section: String,
+        size: usize,
+    },
 }
 
 impl std::fmt::Display for Refusal {
@@ -193,9 +213,16 @@ impl std::fmt::Display for Refusal {
                  bytes"
             ),
             Refusal::Unidentifiable { reason } => {
-                write!(f, "the bytes are not an identifiable native container: {reason}")
+                write!(
+                    f,
+                    "the bytes are not an identifiable native container: {reason}"
+                )
             }
-            Refusal::BlobDrift { field, recorded, got } => write!(
+            Refusal::BlobDrift {
+                field,
+                recorded,
+                got,
+            } => write!(
                 f,
                 "the blob's {field} is {got}, the record identified {recorded}"
             ),
@@ -280,10 +307,14 @@ fn text_sections(bytes: &[u8]) -> Result<Vec<(String, usize, usize)>, Refusal> {
     if bytes.len() < 64 || &bytes[..4] != b"\x7fELF" {
         return Err(bad("no ELF magic".to_string()));
     }
-    let shoff = read_u64(bytes, 40).ok_or_else(|| bad("truncated ELF header".to_string()))? as usize;
-    let shentsize = read_u16(bytes, 58).ok_or_else(|| bad("truncated ELF header".to_string()))? as usize;
-    let shnum = read_u16(bytes, 60).ok_or_else(|| bad("truncated ELF header".to_string()))? as usize;
-    let shstrndx = read_u16(bytes, 62).ok_or_else(|| bad("truncated ELF header".to_string()))? as usize;
+    let shoff =
+        read_u64(bytes, 40).ok_or_else(|| bad("truncated ELF header".to_string()))? as usize;
+    let shentsize =
+        read_u16(bytes, 58).ok_or_else(|| bad("truncated ELF header".to_string()))? as usize;
+    let shnum =
+        read_u16(bytes, 60).ok_or_else(|| bad("truncated ELF header".to_string()))? as usize;
+    let shstrndx =
+        read_u16(bytes, 62).ok_or_else(|| bad("truncated ELF header".to_string()))? as usize;
     if shentsize < 64 || shnum == 0 {
         return Err(bad("no section table".to_string()));
     }
@@ -297,7 +328,13 @@ fn text_sections(bytes: &[u8]) -> Result<Vec<(String, usize, usize)>, Refusal> {
     };
     let names = section(shstrndx).ok_or_else(|| bad("no section-name table".to_string()))?;
     let names = bytes
-        .get(names.2..names.2.checked_add(names.3).ok_or_else(|| bad("truncated names".to_string()))?)
+        .get(
+            names.2
+                ..names
+                    .2
+                    .checked_add(names.3)
+                    .ok_or_else(|| bad("truncated names".to_string()))?,
+        )
         .ok_or_else(|| bad("truncated section-name table".to_string()))?;
     let name_at = |offset: u32| -> String {
         let rest = match names.get(offset as usize..) {
@@ -340,7 +377,10 @@ pub fn listing(bytes: &[u8]) -> Result<Listing, Refusal> {
     let mut listed = Vec::new();
     for (name, offset, size) in sections {
         if size % WORD_BYTES != 0 {
-            return Err(Refusal::UnevenText { section: name, size });
+            return Err(Refusal::UnevenText {
+                section: name,
+                size,
+            });
         }
         let count = size / WORD_BYTES;
         for index in 0..count {
@@ -350,7 +390,12 @@ pub fn listing(bytes: &[u8]) -> Result<Listing, Refusal> {
             lines.push_str(&format!("{at:08x} {hex}\n"));
         }
         words += count;
-        listed.push(ListedSection { name, offset, size, words: count });
+        listed.push(ListedSection {
+            name,
+            offset,
+            size,
+            words: count,
+        });
     }
     if words == 0 {
         return Err(Refusal::Unidentifiable {
@@ -423,16 +468,23 @@ pub fn identify(file: &str, bytes: &[u8]) -> Result<Blob, Refusal> {
         return Err(bad(format!("ELF class {} is not 64-bit", bytes[4])));
     }
     if bytes[5] != 1 {
-        return Err(bad(format!("ELF data encoding {} is not little-endian", bytes[5])));
+        return Err(bad(format!(
+            "ELF data encoding {} is not little-endian",
+            bytes[5]
+        )));
     }
     let machine = read_u16(bytes, 18).ok_or_else(|| bad("truncated ELF header".to_string()))?;
     if machine != EM_CUDA {
         return Err(bad(format!("e_machine is {machine}, not {EM_CUDA} (CUDA)")));
     }
-    let shoff = read_u64(bytes, 40).ok_or_else(|| bad("truncated ELF header".to_string()))? as usize;
-    let shentsize = read_u16(bytes, 58).ok_or_else(|| bad("truncated ELF header".to_string()))? as usize;
-    let shnum = read_u16(bytes, 60).ok_or_else(|| bad("truncated ELF header".to_string()))? as usize;
-    let shstrndx = read_u16(bytes, 62).ok_or_else(|| bad("truncated ELF header".to_string()))? as usize;
+    let shoff =
+        read_u64(bytes, 40).ok_or_else(|| bad("truncated ELF header".to_string()))? as usize;
+    let shentsize =
+        read_u16(bytes, 58).ok_or_else(|| bad("truncated ELF header".to_string()))? as usize;
+    let shnum =
+        read_u16(bytes, 60).ok_or_else(|| bad("truncated ELF header".to_string()))? as usize;
+    let shstrndx =
+        read_u16(bytes, 62).ok_or_else(|| bad("truncated ELF header".to_string()))? as usize;
     if shentsize < 64 || shnum == 0 {
         return Err(bad("no section table".to_string()));
     }
@@ -446,7 +498,13 @@ pub fn identify(file: &str, bytes: &[u8]) -> Result<Blob, Refusal> {
     };
     let names = section(shstrndx).ok_or_else(|| bad("no section-name table".to_string()))?;
     let names = bytes
-        .get(names.2..names.2.checked_add(names.3).ok_or_else(|| bad("truncated names".to_string()))?)
+        .get(
+            names.2
+                ..names
+                    .2
+                    .checked_add(names.3)
+                    .ok_or_else(|| bad("truncated names".to_string()))?,
+        )
         .ok_or_else(|| bad("truncated section-name table".to_string()))?;
     let name_at = |offset: u32| -> String {
         let start = offset as usize;
@@ -485,7 +543,9 @@ pub fn identify(file: &str, bytes: &[u8]) -> Result<Blob, Refusal> {
         });
     }
     if sass_bytes == 0 {
-        return Err(bad("the container holds no `.text.*` bytes to execute".to_string()));
+        return Err(bad(
+            "the container holds no `.text.*` bytes to execute".to_string()
+        ));
     }
     Ok(Blob {
         file: file.to_string(),
@@ -563,9 +623,17 @@ impl BoundaryRecord {
                 })
             }
         };
-        compare("size", recorded.size.to_string(), identified.size.to_string())?;
+        compare(
+            "size",
+            recorded.size.to_string(),
+            identified.size.to_string(),
+        )?;
         compare("machine", recorded.machine.clone(), identified.machine)?;
-        compare("sass_bytes", recorded.sass_bytes.to_string(), identified.sass_bytes.to_string())?;
+        compare(
+            "sass_bytes",
+            recorded.sass_bytes.to_string(),
+            identified.sass_bytes.to_string(),
+        )?;
         if recorded.sections.len() != identified.sections.len() {
             return Err(Refusal::BlobDrift {
                 field: "section count".to_string(),
@@ -576,7 +644,11 @@ impl BoundaryRecord {
         for (a, b) in recorded.sections.iter().zip(&identified.sections) {
             compare("section name", a.name.clone(), b.name.clone())?;
             compare("section size", a.size.to_string(), b.size.to_string())?;
-            compare(&format!("section {} digest", a.name), a.sha256.clone(), b.sha256.clone())?;
+            compare(
+                &format!("section {} digest", a.name),
+                a.sha256.clone(),
+                b.sha256.clone(),
+            )?;
         }
         Ok(())
     }
@@ -684,7 +756,10 @@ mod tests {
         let err = record.verify(Tier::Native, None).unwrap_err();
         assert!(matches!(
             err,
-            Refusal::BelowPolicy { required: Tier::Native, found: Tier::Ptx }
+            Refusal::BelowPolicy {
+                required: Tier::Native,
+                found: Tier::Ptx
+            }
         ));
         // The message names the consequence, not just the numbers.
         let text = err.to_string();
@@ -703,7 +778,10 @@ mod tests {
         );
         assert!(matches!(
             record.verify(Tier::Ptx, None),
-            Err(Refusal::BelowPolicy { required: Tier::Ptx, found: Tier::Wgsl })
+            Err(Refusal::BelowPolicy {
+                required: Tier::Ptx,
+                found: Tier::Wgsl
+            })
         ));
         assert!(record.verify(Tier::Wgsl, None).is_ok());
     }
@@ -730,7 +808,10 @@ mod tests {
             Err(Refusal::Unidentifiable { .. })
         ));
         assert!(matches!(
-            identify("native.cubin", b"not an elf at all, but long enough to pass the length check"),
+            identify(
+                "native.cubin",
+                b"not an elf at all, but long enough to pass the length check"
+            ),
             Err(Refusal::Unidentifiable { .. })
         ));
     }
@@ -807,7 +888,10 @@ mod tests {
         assert_eq!(listed.sections[0].words, 2);
         assert_eq!(listed.sections[0].size, 32);
         // The digest is a function of the words, so different text differs.
-        assert_ne!(listed.listing_sha256, listing(&container(&[1u8; 32])).unwrap().listing_sha256);
+        assert_ne!(
+            listed.listing_sha256,
+            listing(&container(&[1u8; 32])).unwrap().listing_sha256
+        );
     }
 
     #[test]

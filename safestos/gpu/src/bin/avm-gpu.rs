@@ -107,11 +107,7 @@ fn reference_reduce_command(dir: &str, inputs_path: &str) -> i32 {
         Ok(i) => i,
         Err(e) => return fail(&e),
     };
-    match avm_gpu::reduce_run::cpu_reduce(
-        loaded.strategy(),
-        &loaded.bundle.kernel_ir,
-        &input,
-    ) {
+    match avm_gpu::reduce_run::cpu_reduce(loaded.strategy(), &loaded.bundle.kernel_ir, &input) {
         Err(e) => fail(&e),
         Ok(output) => {
             ok_json(serde_json::json!({
@@ -138,8 +134,8 @@ fn reference_reduce_command(dir: &str, inputs_path: &str) -> i32 {
 }
 
 fn read_inputs(path: &str, element: schema::Element) -> Result<Vec<Vec<u32>>, String> {
-    let metadata = std::fs::metadata(path)
-        .map_err(|e| format!("cannot read inputs {path}: {e}"))?;
+    let metadata =
+        std::fs::metadata(path).map_err(|e| format!("cannot read inputs {path}: {e}"))?;
     if metadata.len() > artifact::MAX_INPUT_JSON_BYTES {
         return Err(format!(
             "inputs file is {} bytes, over the {}-byte limit",
@@ -148,8 +144,7 @@ fn read_inputs(path: &str, element: schema::Element) -> Result<Vec<Vec<u32>>, St
         ));
     }
     let bytes = std::fs::read(path).map_err(|e| format!("cannot read inputs {path}: {e}"))?;
-    artifact::strict_json_check(&bytes)
-        .map_err(|e| format!("inputs JSON is not strict: {e}"))?;
+    artifact::strict_json_check(&bytes).map_err(|e| format!("inputs JSON is not strict: {e}"))?;
     #[derive(serde::Deserialize)]
     #[serde(deny_unknown_fields)]
     struct Inputs {
@@ -163,13 +158,11 @@ fn read_inputs(path: &str, element: schema::Element) -> Result<Vec<Vec<u32>>, St
         for (j, n) in array.iter().enumerate() {
             match element {
                 schema::Element::U32 => {
-                    let v = n.as_u64().ok_or_else(|| {
-                        format!("inputs[{i}][{j}] is not an unsigned integer")
-                    })?;
+                    let v = n
+                        .as_u64()
+                        .ok_or_else(|| format!("inputs[{i}][{j}] is not an unsigned integer"))?;
                     if v > u32::MAX as u64 {
-                        return Err(format!(
-                            "inputs[{i}][{j}] = {v} is outside [0,4294967295]"
-                        ));
+                        return Err(format!("inputs[{i}][{j}] = {v} is outside [0,4294967295]"));
                     }
                     values.push(v as u32);
                 }
@@ -195,7 +188,10 @@ fn read_inputs(path: &str, element: schema::Element) -> Result<Vec<Vec<u32>>, St
 /// Render output words as profile values: u32 integers for the default
 /// profile, finite f32 numbers for wgsl-f32-v1. A non-finite f32 result is a
 /// profile violation, not something to print as null.
-fn output_values(loaded: &avm_gpu::LoadedBundle, words: &[u32]) -> Result<serde_json::Value, String> {
+fn output_values(
+    loaded: &avm_gpu::LoadedBundle,
+    words: &[u32],
+) -> Result<serde_json::Value, String> {
     match loaded.bundle.kernel_ir.element()? {
         schema::Element::U32 => Ok(serde_json::json!(words)),
         schema::Element::F32 => {
@@ -231,13 +227,11 @@ fn reference_command(dir: &str, inputs_path: &str) -> i32 {
         Ok(i) => i,
         Err(e) => return fail(&e),
     };
-    let mut evaluator = match reference::Evaluator::new(
-        &loaded.bundle.kernel_ir,
-        reference::Limits::default(),
-    ) {
-        Ok(e) => e,
-        Err(e) => return fail(&e),
-    };
+    let mut evaluator =
+        match reference::Evaluator::new(&loaded.bundle.kernel_ir, reference::Limits::default()) {
+            Ok(e) => e,
+            Err(e) => return fail(&e),
+        };
     match evaluator.run(&inputs) {
         Err(e) => fail(&e),
         Ok(output) => {
@@ -508,27 +502,22 @@ fn compare_reduce_command(
     };
     let iterations = iterations.max(1);
 
-    let reduction = match run_with_iterations(
-        &loaded,
-        &input,
-        require_hardware,
-        &selection,
-        iterations,
-    ) {
-        Ok(r) => r,
-        Err(ReduceFailure::Unavailable(message)) => {
-            if require_hardware {
-                return fail(&format!("no physical adapter is available: {message}"));
+    let reduction =
+        match run_with_iterations(&loaded, &input, require_hardware, &selection, iterations) {
+            Ok(r) => r,
+            Err(ReduceFailure::Unavailable(message)) => {
+                if require_hardware {
+                    return fail(&format!("no physical adapter is available: {message}"));
+                }
+                ok_json(serde_json::json!({
+                    "status": "gap",
+                    "device_kind": "unavailable",
+                    "message": message,
+                }));
+                return 77;
             }
-            ok_json(serde_json::json!({
-                "status": "gap",
-                "device_kind": "unavailable",
-                "message": message,
-            }));
-            return 77;
-        }
-        Err(ReduceFailure::Refused(message)) => return fail(&message),
-    };
+            Err(ReduceFailure::Refused(message)) => return fail(&message),
+        };
     let mapped = match avm_gpu::run::run_with_iterations(
         &map,
         &[input.clone()],
@@ -538,7 +527,9 @@ fn compare_reduce_command(
     ) {
         Ok(r) => r,
         Err(avm_gpu::run::RunFailure::Unavailable(message)) => {
-            return fail(&format!("map run found no adapter after the reduction: {message}"))
+            return fail(&format!(
+                "map run found no adapter after the reduction: {message}"
+            ))
         }
         Err(avm_gpu::run::RunFailure::Refused(message)) => return fail(&message),
     };
@@ -599,7 +590,11 @@ fn compare_reduce_command(
             },
         },
     }));
-    if agreement { 0 } else { 1 }
+    if agreement {
+        0
+    } else {
+        1
+    }
 }
 
 #[cfg(not(feature = "device"))]
@@ -725,8 +720,14 @@ fn parse_device_flags(args: &[String]) -> Result<DeviceFlags, String> {
         match args[i].as_str() {
             "--require-hardware" => require = true,
             "--list" => list = true,
-            "--inputs" | "--map" | "--iterations" | "--trace" | "--trace-frames"
-            | "--batch-budget" | "--ui-tick-ms" | "--inject-device-loss-after" => {
+            "--inputs"
+            | "--map"
+            | "--iterations"
+            | "--trace"
+            | "--trace-frames"
+            | "--batch-budget"
+            | "--ui-tick-ms"
+            | "--inject-device-loss-after" => {
                 if args.get(i + 1).is_none() {
                     return Err(format!("{} needs a value", args[i]));
                 }
@@ -907,7 +908,9 @@ fn replay_command(
                 command.arg("--device");
             }
             if let Some(after) = inject_loss {
-                command.arg("--inject-device-loss-after").arg(after.to_string());
+                command
+                    .arg("--inject-device-loss-after")
+                    .arg(after.to_string());
             }
             match avm_gpu::replayer::Replayer::spawn(command) {
                 Ok(worker) => worker,
@@ -979,9 +982,13 @@ fn replay_command(
     let mut lost_code: Option<i64> = None;
     let mut ticks: Vec<f64> = Vec::new();
     let mut missed = 0u64;
+    // Only the presenting path fills this in, so a build without `device` has
+    // nothing to assign to the binding and must not ask it to be mutable.
+    #[cfg(feature = "device")]
     let mut present_json: Option<serde_json::Value> = None;
+    #[cfg(not(feature = "device"))]
+    let present_json: Option<serde_json::Value> = None;
     let probe_body = bodies.last().cloned();
-    let body_count = bodies.len();
 
     if present {
         // L12 C.3 (2) against a compositor: the frames are submitted on a
@@ -995,7 +1002,7 @@ fn replay_command(
             let stop = std::sync::Arc::new(AtomicBool::new(false));
             let thread_stop = std::sync::Arc::clone(&stop);
             let (sender, receiver) = std::sync::mpsc::channel();
-            let limit = (body_count as u64).saturating_mul(2).saturating_add(120);
+            let limit = (bodies.len() as u64).saturating_mul(2).saturating_add(120);
             let handle = std::thread::spawn(move || {
                 let mut worker = worker;
                 for body in bodies {
@@ -1408,9 +1415,9 @@ fn main() {
                 ([_dir], Some(_trace)) if present && ui_tick_ms.is_some() => {
                     fail("--present and --ui-tick-ms are exclusive")
                 }
-                ([_dir], Some(_trace)) if worker_socket.is_some() && inject_loss.is_some() => {
-                    fail("--inject-device-loss-after starts a worker; --worker-socket attaches to one")
-                }
+                ([_dir], Some(_trace)) if worker_socket.is_some() && inject_loss.is_some() => fail(
+                    "--inject-device-loss-after starts a worker; --worker-socket attaches to one",
+                ),
                 ([dir], Some(trace)) => replay_command(
                     dir,
                     &trace,
@@ -1484,5 +1491,3 @@ fn main() {
     };
     std::process::exit(code);
 }
-
-

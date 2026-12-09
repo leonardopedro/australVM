@@ -141,7 +141,10 @@ impl App {
         if self.refresh_mhz.is_none() {
             // A window only knows its monitor once the compositor has placed
             // it, which is later than `resumed`.
-            self.refresh_mhz = gpu.window.current_monitor().and_then(|m| m.refresh_rate_millihertz());
+            self.refresh_mhz = gpu
+                .window
+                .current_monitor()
+                .and_then(|m| m.refresh_rate_millihertz());
         }
         let now = Instant::now();
         if let Some(last) = self.last_present {
@@ -178,7 +181,6 @@ impl App {
                 .create_window(attributes)
                 .map_err(|e| format!("the compositor refused a window: {e}"))?,
         );
-
 
         // The display handle is the event loop's own connection, which is what
         // wgpu 29 asks for when it will present on Wayland through GLES.
@@ -247,12 +249,7 @@ impl ApplicationHandler for App {
         }
     }
 
-    fn window_event(
-        &mut self,
-        event_loop: &ActiveEventLoop,
-        _id: WindowId,
-        event: WindowEvent,
-    ) {
+    fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::Resized(size) => {
@@ -273,7 +270,9 @@ impl ApplicationHandler for App {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        if self.error.is_some() || self.stop.load(Ordering::Relaxed) || self.frames >= self.max_frames
+        if self.error.is_some()
+            || self.stop.load(Ordering::Relaxed)
+            || self.frames >= self.max_frames
         {
             event_loop.exit();
             return;

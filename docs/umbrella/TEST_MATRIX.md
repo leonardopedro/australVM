@@ -123,9 +123,9 @@ the `capstd` feature is not capability enforcement coverage.
 | FS09 | Binary `umbrella --project` run with granted/ungranted fs roots and a granted/ungranted dial | Granted run matches the independent reference and leaves the outside sentinel unchanged; ungranted write is refused (UK-4001) and creates nothing; granted dial reads PONG; ungranted dial returns a refusal with zero connections accepted | U19/U22 |
 | NET01 | Granted loopback endpoint vs denied endpoint | Allowed response observed; denied server accepts zero connection | U20 |
 | NET02 | DNS answer/re-resolution changes to denied address | Check actual dial target under policy; denied marker untouched | U20 |
-| NET03 | HTTP redirect/proxy/socket reuse crosses authority | Policy reapplied at new destination; no unauthorized dial | U20 |
+| NET03 | HTTP redirect/proxy/socket reuse crosses authority | A redirect is a new dial under the same policy; a `CONNECT` proxy hop is a dial to the *proxy*, so granting it carries the hop while granting only the target refuses the proxy (zero accepts) and a direct dial to the tunnel's target is still denied | U20 |
 | NET04 | TLS wrong name/cert, peer closes, connect/read timeout | Typed refusal/failure; no insecure fallback | U20 |
-| NET05 | Capability revoked on reconnect or another instance reuses socket token | Current owner/policy enforced per declared lifetime | U20/U18 |
+| NET05 | Capability revoked on reconnect or another instance reuses socket token | Every handle token carries a per-instance generation; a token reused by a sibling or reloaded instance is refused by generation | U20/U18 |
 | NET06 | Unsupported UDP/listen/raw-socket feature requested | Explicit refusal; no implicit ambient networking | U20 |
 
 ## Isolation, packaging and release behavior
@@ -147,6 +147,16 @@ the `capstd` feature is not capability enforcement coverage.
 | PKG05 | Repeated worker generations/reload | Bounded fd/RSS/temp growth under measured budget; no old callback execution | U18/U30 |
 | PKG06 | Strict release runner omits a case or hides a skip | Coverage/required-case gate fails | U28/U29 |
 | PKG07 | RUSTC_WRAPPER/RUSTFLAGS, Cargo config or loader environment substitutes a tool/dependency | Declared override policy refuses or records a new build/provider identity; no silent substitution | U05/U06/U25 |
+
+The U26 cell lane is measured in two profiles. `ci.yml`'s `x86_64 cell execution
+(U26)` job runs `examples/cps-worker-cell/run-rust.sh` once against the debug
+`cps_worker`/`avm-pkg`/`avce-from-object` and once against their release builds —
+the profile a cell is shipped with — naming all three tool paths explicitly so
+the release pass cannot silently fall back to debug. Both passes assert the same
+measured values (the entry's `x42`, a capability read `x11`, a refused name
+`x-1`, a `.rodata` literal `x11`, the table's `x97`, both `lea` literals `x158`)
+and fail on any `[gap]`; a `cfg` that differs by profile therefore surfaces as a
+red job instead of a debug-only pass.
 
 ## Optional compiler-oracle extension
 

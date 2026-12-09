@@ -35,8 +35,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 "#;
 
 /// The bundle's `wgsl_sha256` for the clamp entry, as emitted.
-const REAL_WGSL_SHA256: &str =
-    "468a150d1e195ffc1670bd45783da8574905ac2c35c0cb865d99439732ad3161";
+const REAL_WGSL_SHA256: &str = "468a150d1e195ffc1670bd45783da8574905ac2c35c0cb865d99439732ad3161";
 
 fn clamp_ir() -> KernelIr {
     KernelIr {
@@ -124,7 +123,10 @@ fn the_parsed_shader_and_the_kernel_ir_agree() {
         }
     }
     let err = witness(&wgsl, &reflect_ir(&other).unwrap()).unwrap_err();
-    assert!(err.contains("does not match the KernelIR comparison"), "{err}");
+    assert!(
+        err.contains("does not match the KernelIR comparison"),
+        "{err}"
+    );
 
     let mut other = clamp_ir();
     if let Stmt::Seq { items } = &mut other.body {
@@ -153,10 +155,9 @@ fn a_reversed_comparator_reflects_as_the_join_and_breaks_the_witness() {
 
 #[test]
 fn a_changed_literal_or_operand_is_refused_against_the_ir() {
-    let literal = REAL_WGSL.replace("(p0 > 100u)", "(p0 > 101u)").replace(
-        "return 100u;",
-        "return 101u;",
-    );
+    let literal = REAL_WGSL
+        .replace("(p0 > 100u)", "(p0 > 101u)")
+        .replace("return 100u;", "return 101u;");
     let r = reflect(&literal, 1).unwrap();
     assert_eq!(r.literal, "101");
     let err = witness(&r, &reflect_ir(&clamp_ir()).unwrap()).unwrap_err();
@@ -167,12 +168,18 @@ fn a_changed_literal_or_operand_is_refused_against_the_ir() {
     // is a bool literal and not the reflected fragment).
     let operand = REAL_WGSL.replace("(p0 > 100u)", "(101u > 100u)");
     let err = reflect(&operand, 1).unwrap_err();
-    assert!(err.contains("the reflected fragment compares the parameter"), "{err}");
+    assert!(
+        err.contains("the reflected fragment compares the parameter"),
+        "{err}"
+    );
 
     // A high branch that returns something else is refused too.
     let branch = REAL_WGSL.replace("return 100u;", "return 101u;");
     let err = reflect(&branch, 1).unwrap_err();
-    assert!(err.contains("the reflected clamp returns the literal"), "{err}");
+    assert!(
+        err.contains("the reflected clamp returns the literal"),
+        "{err}"
+    );
 }
 
 #[test]
@@ -190,7 +197,10 @@ fn a_changed_storage_role_or_width_is_refused() {
     // A signed shader of the same width is still not the reflected u32.
     let width = REAL_WGSL
         .replace("array<u32>", "array<i32>")
-        .replace("fn scalar_entry(p0: u32) -> u32", "fn scalar_entry(p0: i32) -> i32")
+        .replace(
+            "fn scalar_entry(p0: u32) -> u32",
+            "fn scalar_entry(p0: i32) -> i32",
+        )
         .replace("(p0 > 100u)", "(p0 > 100)")
         .replace("return 100u;", "return 100;");
     let err = reflect(&width, 1).unwrap_err();
@@ -244,7 +254,13 @@ fn the_artifact_binds_both_subjects_and_a_recomputed_digest_does_not_help() {
     let mutated = REAL_WGSL.replace("(p0 > 100u)", "(p0 < 100u)");
     let mutated_sha = sha256_hex(mutated.as_bytes());
     assert_ne!(mutated_sha, REAL_WGSL_SHA256);
-    let err = check_artifact(&fresh, REAL_WGSL_SHA256, &ir_sha(), &mm0.replace(REAL_WGSL_SHA256, &mutated_sha)).unwrap_err();
+    let err = check_artifact(
+        &fresh,
+        REAL_WGSL_SHA256,
+        &ir_sha(),
+        &mm0.replace(REAL_WGSL_SHA256, &mutated_sha),
+    )
+    .unwrap_err();
     assert!(err.contains("bound to WGSL subject"), "{err}");
 
     // An artifact regenerated from the mutated shader is refused against the
@@ -253,7 +269,10 @@ fn the_artifact_binds_both_subjects_and_a_recomputed_digest_does_not_help() {
         &reflect(&mutated, 1).unwrap(),
         &reflect_ir(&clamp_ir()).unwrap(),
     );
-    assert!(mutated_reflection.is_err(), "the witness refuses the reversal");
+    assert!(
+        mutated_reflection.is_err(),
+        "the witness refuses the reversal"
+    );
     let forged = reflect(&mutated, 1).unwrap();
     let (forged_mm0, _) = render(&forged, &mutated_sha, &ir_sha());
     let err = check_artifact(&fresh, &mutated_sha, &ir_sha(), &forged_mm0).unwrap_err();

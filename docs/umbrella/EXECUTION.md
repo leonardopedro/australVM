@@ -2362,9 +2362,13 @@ the build had configured out (`cannot find function
 the capstd-disabled stub build skips it. Measured: `cargo test --offline
 --no-default-features --features test-stubs --test capstd_tests` → 6 passed,
 including `capstd_stub_returns_error`, 0 failed (2026-12-08, aarch64). The
-capstd-*enabled* suite (`SUITE_CAPSTD`) still cannot run offline here (uncached
-`cap-primitives`), so the enabled half remains an explained gap. `FS07`'s
-removed/renamed-root cases remain.
+capstd-*enabled* suite (`SUITE_CAPSTD`) now runs offline too — the registry
+carries `cap-primitives`, which the dependency graph of `scripts/capstd-probe`
+pulled. Measured, both profiles: `cargo test --offline [--release]
+--no-default-features --features test-stubs,capstd --test capstd_tests` →
+**6 passed**, 0 failed, the count the harness pins, so the gap note is retired
+rather than carried. `FS07`'s removed/renamed-root cases landed in U19's plan
+entry (`18 passed`, 2026-12-08).
 
 ## U20 — bounded network capabilities (2026-11-26)
 
@@ -2411,7 +2415,7 @@ list, the address ranges, the deadline, or keep the same anchor; a new endpoint,
 range, dropped/lengthened deadline or changed anchor is refused with UK-4001.
 
 **Measured.** `cd safestos/cranelift && cargo test --offline
---no-default-features --features cedar,tier1-rs --lib net` → **14 passed**: the
+--no-default-features --features cedar,tier1-rs --lib net` → **16 passed**: the
 endpoint/cidr/PEM parsers; a policy with an endpoint but no range refusing a
 resolvable name; a handle without a policy never being issued; a denied endpoint
 whose listener counts **zero** accepted connections; an allowed loopback dial
@@ -2421,13 +2425,18 @@ accepts); TLS accepting a certificate for `127.0.0.1` under the granted CA and
 refusing the same CA's `good.test`-only certificate for that address as
 `CAP_ERR_TLS`, with no connection retained; ABI `rs_cap_net_open`/`dial`/
 `revoke`/`write` and `udp`/`listen`/`raw-socket` returning
-`CAP_ERR_UNSUPPORTED`; and the manifest swap test narrowing endpoints/ranges/
+`CAP_ERR_UNSUPPORTED`; a handle token from a sibling instance's generation
+refused (the reused socket token) while the issuing set still dials and reads
+`pong`; and the manifest swap test narrowing endpoints/ranges/
 deadline while refusing every widening direction; a resolver that does not
 answer releases the caller at the deadline while a real lookup still returns
 its addresses; and an executed HTTP redirect fixture where the second hop is a
 fresh checked dial — followed successfully when both endpoints are granted, and
 refused with **zero** connections to the target when only the redirecting
-endpoint is. The TLS fixtures are local
+endpoint is; and an executed `CONNECT` proxy hop, where granting the proxy
+carries the hop to a target the endpoint list does not name while a direct dial
+to that same target is still refused in the same run, and where granting only
+the target refuses the proxy with **zero** accepts. The TLS fixtures are local
 (CA, a `localhost`+`127.0.0.1` server certificate and a `good.test`-only one,
 same key) under `tests/fixtures/tls/`; no public network is contacted. The U19
 regression run `--lib fs_tests` → **14 passed**. Umbrella `cargo test --offline
@@ -2451,10 +2460,17 @@ anchor is a file named by the manifest, not the host's system root store; a
 module with no `net_ca` cannot use TLS at all. Only outbound TCP is represented.
 The project wiring is measured at the document/`InstanceCaps` level and by
 `cargo check` of the binary, not by a full project run that dials (no fixture
-project executes a network call yet); NET03's redirect is an executed loopback
-fixture, while a real proxy hop and a cross-instance socket-token reuse are not
-fixtured; NET05 is measured for handle revocation, not for a socket token reused
-by another instance.
+project executes a network call yet); NET03's redirect and proxy hop are
+executed loopback fixtures, and the hop's verdict is the proxy's, not the
+tunnel target's — the fixture makes that boundary visible rather than claiming
+the target was vetted. NET05 (2026-12-09): every
+handle token is `(generation << 32) | index`, stamped from a process-wide
+counter, so a socket token reused by a sibling or reloaded instance (whose
+table also starts at 1) is refused by generation before the policy or the
+table is consulted; `net_tests::
+a_socket_token_from_another_instance_generation_is_refused` measures that (and
+that the issuing set's token still dials and reads `pong`), and the same test
+fails with the generation comparison disabled.
 
 ## U22 — a capability workflow example (bounded start, 2026-11-27)
 
@@ -4264,7 +4280,12 @@ machine and truncation).
 object, translates it to one 12-byte body with 0 imports and 0 relocations,
 builds a 7 487 B signed cell, and `load --exec cps_worker` reports
 `entry=main x0=42 … bti=off`; its control hands the translator the worker
-executable and requires the refusal to name `ET_REL`.
+executable and requires the refusal to name `ET_REL`. On a host whose
+`cps_worker` cannot start at all (measured 2026-12-09: a missing interpreter)
+the script reports each executor step as `[gap]` and still measures
+translation, cell build and the executor-free link checks — exit 0 with five
+executor steps, the bti posture and the x86 host half as `[gap]`, and
+`RustStrX86` still linked with `symbols=3`.
 
 Branch protection follows the CPS path's opt-in. The default object is
 unpadded and runs with `bti=off`; under `AVM_LFI_BTI=1` the script adds
@@ -4367,12 +4388,28 @@ back through the table (`x0=97`). The same data path on x86_64 is
 `RustStrX86.rs`: rustc uses `lea reg, [rip + .lit]`, so the literal arrives as
 `R_X86_64_PC32` (`X86PCRel4`, addend `-4`). It is 1 280 B built for
 `x86_64-linux-android` — the only x86_64 core this toolchain carries, and a
-plain SysV `ET_REL` object with no C-library dependency — translates to
-`arch=x86_64 functions=1 data=1 imports=0 relocations=1`, becomes a 7 638 B
-cell that links with `symbols=2`, and the disp32 patch is pinned
-host-independently by `x86_pcrel32_reaches_a_data_symbol` (asserting
-`S + A - P`). `run-rust.sh` exits 0, but the execution half is a `[gap]` off
-x86_64: `cps_worker` is host-native and this host is aarch64.
+plain SysV `ET_REL` object with no C-library dependency. It carries **two**
+literals (`"probe.txt"`, `".lock"`), so it measures more than one data symbol:
+translates to `arch=x86_64 functions=1 data=2 imports=0 relocations=2`, becomes
+a 7 785 B cell that links with `symbols=3`, i.e. two PC32 fields each naming
+distinct `.rodata`, and the patch is pinned host-independently by
+`x86_pcrel32_reaches_a_data_symbol` (asserting `S + A - P`). On x86_64 the
+entry reads both first bytes and returns `'p' + '.'` = 158. That execution is
+a `[gap]` on this aarch64 host (`cps_worker` is host-native) and is measured
+on an x86_64 runner by `ci.yml`'s `x86_64 cell execution (U26)` job: run
+`48274379280`, job `148200186237` completes with `x0=42`, `11`, `-1`, `11`,
+`97` and `158` and no `[gap]` line. That job builds debug tools (execution is
+what it measures), pins `run-rust.sh`'s translation shapes per arch (`lea` is
+one disp32, the pointer table three relocations), and builds the capability
+fixtures with `-C relocation-model=static`, because the default x86_64 PIC
+model routes the extern through `R_X86_64_GOTPCRELX`, a relocation a flat cell
+does not apply; it installs the `x86_64-linux-android` core explicitly, since
+the toolchain action's `targets:` input did not leave it where `rustc --print
+target-libdir` sees it (measured: the first run reported its no-core `[gap]`).
+It then runs the same example against a **release** build of `cps_worker`,
+`avm-pkg` and `avce-from-object` — the profile a cell ships with — with the
+three paths named explicitly so the pass cannot silently fall back to the
+debug binaries `pick` would otherwise choose.
 
 **Still open:** GOT-mediated data, mutable data (`.data`, `.bss`) and TLS, and
 an `ADRP` target more than ±4 GiB away.
@@ -4383,7 +4420,7 @@ With data relocations landed, the remaining question was whether a real
 `cap-std` crate object could now become a cell. Measured, not assumed: a crate
 (`cap-std 3.4.6`, `crate-type = ["staticlib"]`, `panic = "abort"`, one
 `Dir::from_raw_fd(...).open("probe.txt")`) builds offline; `ld -r` on its 455
-archive members gives a 24 745 480 B `ET_REL` with **4 633** `STT_FUNC`,
+archive members gives a 24 745 288 B `ET_REL` with **4 633** `STT_FUNC`,
 **18** TLS, **178** undefined symbols, **971** writable and **3 516** read-only
 allocatable sections. `avce-from-object` refuses it at
 `CString::into_c_string` aliasing `into_boxed_c_str` (an `ld -r` merge a flat
@@ -4392,6 +4429,53 @@ a cell has no writable data, no TLS and no GOT, and `verify_cell` refuses the
 supervisor calls std's I/O path contains. Turning that object into a cell
 would require a general libc/std sandbox, which U26's scope explicitly
 excludes. The limit stays open with this measurement attached.
+
+`scripts/capstd-probe` reproduces the probe from source in a scratch directory
+and asserts the refusal, so this is not a number quoted from a gitignored
+directory: it rebuilds `cap-std 3.4.6`, merges the archive with `ld -r`,
+requires the object to have functions, TLS and writable sections, requires
+`avce-from-object` to exit non-zero with `aliases the same range function`
+(and to write no `.avce`), and translates a trivial object in the same run so
+"refused" cannot mean "refuses everything". `--selftest` requires two mutant
+translators (one accepting, one refusing with other text) to fail that check.
+A missing tool or an offline registry without `cap-std` is a `[gap]` (exit 3),
+never a pass. Re-measured here: `scripts/capstd-probe --selftest` → `[pass]`, the
+counts above, refusal at the alias and both mutants rejected. The probe runs in
+CI (`.github/workflows/ci.yml`, job `capstd-probe`) with `--online`, because a
+cold runner has no offline registry; the crate is pinned `=3.4.6` there. The
+job publishes the transcript as the `capstd-probe` artifact (also on failure),
+because a job log needs admin rights; `scripts/ci-artifact capstd-probe` reads
+it back in the terminal with a token from `GH_TOKEN` (`--all-runs` finds the
+newest transcript across every workflow run, for when its run was not the
+latest push).
+
+#### What a general libc/std sandbox would have to carry (measured 2026-12-08)
+
+The same merged object answers the question instead of the plan asserting it.
+`scripts/capstd-probe` prints this surface on every run and requires each class
+to be non-zero, so the numbers below cannot rot into a claim about an object
+that no longer has the property:
+
+| requirement | measured on the `ld -r` object |
+| --- | --- |
+| **libc entry points** | **178** undefined symbols; of which **57** filesystem (`open`, `read`, `fstatat`, `chdir`, `ioctl`, …), **20** network (`socket`, `connect`, `getaddrinfo`, …), **39** process/exec (`fork`, `execvp`, `posix_spawn*`, `kill`, `sigaction`, `chroot`, `setuid`, …, overlapping classes), **14** pthread, **12** `_Unwind_*`, plus `dlsym`, `dl_iterate_phdr`, `syscall`, `mmap64`, `mprotect`, `__errno_location`, `environ`, `__dso_handle` |
+| **dynamic TLS** | **18** TLS symbols (`std::thread::current`, `panic_count`, `RandomState` keys, …) and, on aarch64, **212** TLSDESC relocations (4 kinds × 53) — a thread pointer, a per-thread block and a TLSDESC resolver |
+| **writable, initialised data** | **50 088** writable bytes across **971** sections, including **2** `.init_array` sections — a writable copy per load and initialisers that run before entry |
+| **GOT indirection** | **1 572** aarch64 GOT relocations (787 `ADR_GOT_PAGE` + 785 `LD64_GOT_LO12_NC`) among **19** relocation types — a GOT slot is a pointer written at load, which the read-only cell data plan does not have |
+| **an alias-free symdef view** | `ld -r` makes `CString::into_c_string` and `into_boxed_c_str` share one range; a flat symdef table cannot describe that, so a loader would need per-object cells (no `ld -r`) or a real section/symbol table with aliases |
+| **supervisor operations** | `fork`, `execvp`, `posix_spawn*`, `kill`, `chroot`, `setuid`/`setgid`/`setgroups`, `setsid`, `pause`, `pidfd_*` are in the 39 process entries; the LFI verifier refuses supervisor instructions, so these must be absent, refused at load, or re-expressed as capability-checked host calls (the `au_cap_*` model) |
+
+The first three rows are why the answer is a sandbox and not a translator fix:
+the object asks the host for process-wide, mutable and per-thread state that a
+cell's read-only image and symbol-grant ABI do not have. The last two are why
+the same object is also refused statically, before any of that state matters.
+This is a measurement of *one* crate on *one* host; it is not a claim that any
+`cap-std` object needs exactly these counts. `scripts/capstd-probe` classifies
+the relocation classes by architecture — an aarch64 object names them
+`TLSDESC`/`GOT_PAGE`, an x86_64 one `TPOFF`/`GOTPCREL` — and prints the host
+arch with the counts, so the CI job's x86_64 runner checks the same claim
+instead of aarch64's spelling (that spelling mismatch failed the job's first
+run on 2026-12-09).
 
 ### U27 — platform metadata validated per fact; two-host parity not measured (2026-12-06)
 

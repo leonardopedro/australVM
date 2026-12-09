@@ -47,7 +47,9 @@ fn is_comparison(op: BinaryOperator) -> bool {
 fn is_invocation_x(f: &Function, h: Handle<Expression>) -> bool {
     match f.expressions[h] {
         Expression::Access { base, index } => match f.expressions[base] {
-            Expression::FunctionArgument(0) => matches!(f.expressions[index], Expression::Literal(_)),
+            Expression::FunctionArgument(0) => {
+                matches!(f.expressions[index], Expression::Literal(_))
+            }
             _ => false,
         },
         Expression::AccessIndex { base, index } => {
@@ -137,9 +139,7 @@ impl Audit {
                 Statement::Break | Statement::Continue => {
                     return Err("loop control is not part of the v1 wrapper".to_string())
                 }
-                Statement::Kill => {
-                    return Err("kill is not part of the v1 wrapper".to_string())
-                }
+                Statement::Kill => return Err("kill is not part of the v1 wrapper".to_string()),
                 Statement::ControlBarrier(_) | Statement::MemoryBarrier(_) => {
                     return Err("barriers are not part of the v1 wrapper".to_string())
                 }
@@ -153,9 +153,7 @@ impl Audit {
                     let (base, index) = match f.expressions[*pointer] {
                         Expression::Access { base, index } => (base, index),
                         _ => {
-                            return Err(
-                                "output store is not an indexed storage access".to_string()
-                            )
+                            return Err("output store is not an indexed storage access".to_string())
                         }
                     };
                     let g = as_global(f, base)
@@ -179,11 +177,7 @@ impl Audit {
                 Statement::WorkGroupUniformLoad { .. } => {
                     return Err("workgroup loads are not part of the v1 wrapper".to_string())
                 }
-                other => {
-                    return Err(format!(
-                        "statement {other:?} is not part of the v1 wrapper"
-                    ))
-                }
+                other => return Err(format!("statement {other:?} is not part of the v1 wrapper")),
             }
         }
         Ok(())
@@ -238,7 +232,10 @@ pub fn audit(module: &Module, input_arity: u32) -> Result<(), String> {
         }
         if binding.binding < input_arity {
             if !access.contains(StorageAccess::LOAD) || access.contains(StorageAccess::STORE) {
-                return Err(format!("input binding {} is not read-only", binding.binding));
+                return Err(format!(
+                    "input binding {} is not read-only",
+                    binding.binding
+                ));
             }
             inputs.push(h);
         } else if binding.binding == input_arity {

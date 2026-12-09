@@ -282,9 +282,12 @@ fn a_served_worker_answers_two_sessions_and_stays_up() {
 
     let body = admitted.wire_batch().unwrap().encode().unwrap();
     for session in 0..2 {
-        let mut replayer = Replayer::connect(&socket)
-            .unwrap_or_else(|e| panic!("session {session}: {e}"));
-        assert!(!replayer.owns_worker(), "an attached handle owns no process");
+        let mut replayer =
+            Replayer::connect(&socket).unwrap_or_else(|e| panic!("session {session}: {e}"));
+        assert!(
+            !replayer.owns_worker(),
+            "an attached handle owns no process"
+        );
         let out = replayer.submit(&body).unwrap();
         assert_eq!(out.len(), 8, "session {session} answered the batch");
         assert_eq!(replayer.teardown(), 0);

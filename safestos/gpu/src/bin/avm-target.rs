@@ -63,7 +63,10 @@ fn uncaptured(message: &str) -> i32 {
 }
 
 fn unavailable(message: &str) -> i32 {
-    eprintln!("{}", serde_json::json!({"status": "unavailable", "message": message}));
+    eprintln!(
+        "{}",
+        serde_json::json!({"status": "unavailable", "message": message})
+    );
     77
 }
 
@@ -99,7 +102,9 @@ fn read_bundle(dir: &Path) -> Result<Bundle, String> {
         serde_json::from_str(&meta).map_err(|e| format!("bundle.json is not JSON: {e}"))?;
     let schema = v.get("schema").and_then(|s| s.as_str()).unwrap_or("");
     if schema != "austral.gpu.mlir.v1" {
-        return Err(format!("bundle.json is schema {schema:?}, not austral.gpu.mlir.v1"));
+        return Err(format!(
+            "bundle.json is schema {schema:?}, not austral.gpu.mlir.v1"
+        ));
     }
     let number = |path: &[&str]| -> Result<usize, String> {
         let mut cur = &v;
@@ -124,7 +129,10 @@ fn read_bundle(dir: &Path) -> Result<Bundle, String> {
     let recorded = v
         .get("derivatives")
         .and_then(|d| d.as_array())
-        .and_then(|rows| rows.iter().find(|r| r.get("stage").and_then(|s| s.as_str()) == Some("ptx")))
+        .and_then(|rows| {
+            rows.iter()
+                .find(|r| r.get("stage").and_then(|s| s.as_str()) == Some("ptx"))
+        })
         .and_then(|r| r.get("sha256"))
         .and_then(|s| s.as_str())
         .unwrap_or("");
@@ -172,11 +180,15 @@ fn abi_of(bundle: &Bundle, capability: Option<(i32, i32)>) -> Result<Abi, String
 }
 
 fn claim(args: &[String]) -> i32 {
-    let (Some(dir), Some(tier), Some(out)) = (args.first(), arg(args, "--tier"), arg(args, "--out")) else {
+    let (Some(dir), Some(tier), Some(out)) =
+        (args.first(), arg(args, "--tier"), arg(args, "--out"))
+    else {
         return usage();
     };
     let Some(tier) = Tier::parse(tier) else {
-        return refuse(&Refusal::UnknownTier { text: arg(args, "--tier").unwrap_or("").to_string() });
+        return refuse(&Refusal::UnknownTier {
+            text: arg(args, "--tier").unwrap_or("").to_string(),
+        });
     };
     if tier == Tier::Native {
         return refusal_for_native_claim();
@@ -205,13 +217,8 @@ fn claim(args: &[String]) -> i32 {
             tier.as_str()
         ));
     }
-    let record = BoundaryRecord::virtual_artifact(
-        &bundle.entry,
-        tier,
-        bundle.ptx_sha256.clone(),
-        abi,
-        gap,
-    );
+    let record =
+        BoundaryRecord::virtual_artifact(&bundle.entry, tier, bundle.ptx_sha256.clone(), abi, gap);
     match std::fs::write(out, serde_json::to_string_pretty(&record).unwrap() + "\n") {
         Ok(()) => {
             println!(
@@ -226,7 +233,10 @@ fn claim(args: &[String]) -> i32 {
             0
         }
         Err(e) => {
-            eprintln!("{}", serde_json::json!({"status": "error", "message": format!("cannot write {out}: {e}")}));
+            eprintln!(
+                "{}",
+                serde_json::json!({"status": "error", "message": format!("cannot write {out}: {e}")})
+            );
             1
         }
     }
@@ -246,7 +256,9 @@ fn capture(args: &[String]) -> i32 {
     let (Some(dir), Some(out)) = (args.first(), arg(args, "--out")) else {
         return usage();
     };
-    let device: i32 = arg(args, "--device").and_then(|d| d.parse().ok()).unwrap_or(0);
+    let device: i32 = arg(args, "--device")
+        .and_then(|d| d.parse().ok())
+        .unwrap_or(0);
     let bundle = match read_bundle(Path::new(dir)) {
         Ok(b) => b,
         Err(e) => return uncaptured(&e),
@@ -265,7 +277,10 @@ fn capture(args: &[String]) -> i32 {
     let image = match driver.link(&bundle.ptx) {
         Ok(bytes) => bytes,
         Err(e) => {
-            eprintln!("{}", serde_json::json!({"status": "error", "message": format!("the driver refused to link the PTX: {e}")}));
+            eprintln!(
+                "{}",
+                serde_json::json!({"status": "error", "message": format!("the driver refused to link the PTX: {e}")})
+            );
             return 1;
         }
     };
@@ -275,11 +290,17 @@ fn capture(args: &[String]) -> i32 {
     };
     let out = PathBuf::from(out);
     if let Err(e) = std::fs::create_dir_all(&out) {
-        eprintln!("{}", serde_json::json!({"status": "error", "message": format!("cannot create {}: {e}", out.display())}));
+        eprintln!(
+            "{}",
+            serde_json::json!({"status": "error", "message": format!("cannot create {}: {e}", out.display())})
+        );
         return 1;
     }
     if let Err(e) = std::fs::write(out.join("native.cubin"), &image) {
-        eprintln!("{}", serde_json::json!({"status": "error", "message": format!("cannot write the blob: {e}")}));
+        eprintln!(
+            "{}",
+            serde_json::json!({"status": "error", "message": format!("cannot write the blob: {e}")})
+        );
         return 1;
     }
     let record = BoundaryRecord {
@@ -292,8 +313,14 @@ fn capture(args: &[String]) -> i32 {
         abi,
         device: Some(DeviceFacts {
             name: driver.device.name.clone(),
-            capability: format!("{}.{}", driver.device.capability.0, driver.device.capability.1),
-            chip: format!("sm_{}{}", driver.device.capability.0, driver.device.capability.1),
+            capability: format!(
+                "{}.{}",
+                driver.device.capability.0, driver.device.capability.1
+            ),
+            chip: format!(
+                "sm_{}{}",
+                driver.device.capability.0, driver.device.capability.1
+            ),
             driver_version: driver.device.driver_version,
         }),
         blob: Some(blob.clone()),
@@ -301,7 +328,10 @@ fn capture(args: &[String]) -> i32 {
     };
     let text = serde_json::to_string_pretty(&record).unwrap() + "\n";
     if let Err(e) = std::fs::write(out.join("native.json"), text) {
-        eprintln!("{}", serde_json::json!({"status": "error", "message": format!("cannot write the record: {e}")}));
+        eprintln!(
+            "{}",
+            serde_json::json!({"status": "error", "message": format!("cannot write the record: {e}")})
+        );
         return 1;
     }
     println!(
@@ -334,7 +364,9 @@ fn link(args: &[String]) -> i32 {
     let (Some(ptx), Some(out)) = (args.first(), arg(args, "--out")) else {
         return usage();
     };
-    let device: i32 = arg(args, "--device").and_then(|d| d.parse().ok()).unwrap_or(0);
+    let device: i32 = arg(args, "--device")
+        .and_then(|d| d.parse().ok())
+        .unwrap_or(0);
     let text = match std::fs::read_to_string(ptx) {
         Ok(t) => t,
         Err(e) => return uncaptured(&format!("cannot read {ptx}: {e}")),
@@ -346,7 +378,10 @@ fn link(args: &[String]) -> i32 {
     let image = match driver.link(&text) {
         Ok(bytes) => bytes,
         Err(e) => {
-            eprintln!("{}", serde_json::json!({"status": "error", "message": format!("the driver refused to link the PTX: {e}")}));
+            eprintln!(
+                "{}",
+                serde_json::json!({"status": "error", "message": format!("the driver refused to link the PTX: {e}")})
+            );
             return 1;
         }
     };
@@ -355,8 +390,13 @@ fn link(args: &[String]) -> i32 {
         Err(r) => return refuse(&r),
     };
     let out = PathBuf::from(out);
-    if let Err(e) = std::fs::create_dir_all(&out).and_then(|_| std::fs::write(out.join("native.cubin"), &image)) {
-        eprintln!("{}", serde_json::json!({"status": "error", "message": format!("cannot write the linked blob: {e}")}));
+    if let Err(e) =
+        std::fs::create_dir_all(&out).and_then(|_| std::fs::write(out.join("native.cubin"), &image))
+    {
+        eprintln!(
+            "{}",
+            serde_json::json!({"status": "error", "message": format!("cannot write the linked blob: {e}")})
+        );
         return 1;
     }
     println!(
@@ -453,7 +493,11 @@ fn check(args: &[String]) -> i32 {
     let required = match arg(args, "--policy").unwrap_or("native") {
         text => match Tier::parse(text) {
             Some(t) => t,
-            None => return refuse(&Refusal::UnknownTier { text: text.to_string() }),
+            None => {
+                return refuse(&Refusal::UnknownTier {
+                    text: text.to_string(),
+                })
+            }
         },
     };
     let text = match std::fs::read_to_string(path) {
@@ -463,7 +507,10 @@ fn check(args: &[String]) -> i32 {
     let record: BoundaryRecord = match serde_json::from_str(&text) {
         Ok(r) => r,
         Err(e) => {
-            eprintln!("{}", serde_json::json!({"status": "error", "message": format!("{path} is not a boundary record: {e}")}));
+            eprintln!(
+                "{}",
+                serde_json::json!({"status": "error", "message": format!("{path} is not a boundary record: {e}")})
+            );
             return 1;
         }
     };
