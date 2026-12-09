@@ -90,7 +90,8 @@ device), and reconciled with
     cell's text section, and `scripts/lfi-aarch64-crosscheck` disassembles those
     bytes with GNU `objdump` and requires its forbidden/clean verdict to equal
     the scan's on every fixture that reaches property 4 (7 compared: 4 clean, 3
-    forbidden), skipping the cells refused before the scan and the x86 fixture.
+    forbidden as of that build; the 2026-12-09 block below re-counts them),
+    skipping the cells refused before the scan and the x86 fixture.
     It then blinds its own disassembler and requires the comparison to catch
     the `svc` fixture, so a comparison that could not fail is red. Gate:
     `LFI: an independent AArch64 disassembly agrees with the scan (L4)`; no
@@ -116,7 +117,33 @@ device), and reconciled with
     two admissions (a branch into the padding, a branch within the body) and two
     refusals (past and before the section), and the crosscheck now reads each
     decoded branch's printed target and requires its inside/outside verdict to
-    equal the scan's (11 compared: 6 clean, 3 forbidden, 2 leaving).
+    equal the scan's (11 compared: 6 clean, 3 forbidden, 2 leaving as of that
+    build; 13 in the 2026-12-09 block below).
+  - **L4 (system group is an allowlist, 2026-12-09):** property 4 named two
+    classes of a six-class space — the `0xD530` `mrs` and `0xD510` `msr`
+    prefixes — and admitted the rest, so `at s1e1r, x0` (`0xd5087800`) and
+    `tlbi vmalle1` (`0xd508871f`), both assembled with `aarch64-linux-gnu-as`
+    and read back with `objdump` for this check, passed the scan. It is now an
+    **allowlist** over the whole `0xD5` group: a word may be a hint
+    (`0xD5032…`, the `bti` landing pads and `paciasp`/`autiasp` included), a
+    barrier (`0xD5033…`), an `msr`-immediate PSTATE write (`0xD5034…`) or
+    `dc`/`ic` maintenance (`0xD50B7…`); every other `0xD5` word is refused with
+    its encoding named, and `mrs`/`msr` keep their own message because a clock
+    read is the side channel the tier forbids. Measured the same day:
+    `verify.rs::a_system_instruction_outside_the_allowed_classes_is_refused`
+    decides `at`/`tlbi`/`ic iallu` (three refusals), the barriers test decides
+    nine allowed words across the four classes (hints, barriers, `daifset`,
+    `dc cvau`/`ic ivau`), and `lfi-verify --selftest` now holds **16 cases (5
+    admitted, 11 refused)** with two new fixtures (`at-in-text`, `tlbi-in-text`).
+    `scripts/lfi-aarch64-crosscheck` reads the same classes from objdump — `at`,
+    `sys`, `sysl`, `tlbi` are forbidden, `ic ivau` is allowed and `ic iallu` is
+    not — and reports `compared=13 clean=6 forbidden=5 leaves=2` plus the one
+    real `Ring` cell, clean on both sides. Negative control measured in place:
+    with the allowlist's condition replaced by `if false` the new test fails
+    (the file restored from a copy, digest re-checked), so the refusal is the
+    class check rather than the pass. What stays open is the `0xD6` group
+    (`eret`, `drps`), which is UNDEFINED at EL0 and is not claimed either way,
+    and the indirect branches of property 5, which name no immediate.
   - **L7 (staging built 2026-12-07; executor built 2026-12-08):** linking
     Rust+`cap-std` + Austral `.avm` cells into `cps_worker` + `avm-exec`
     `linker.rs`. The linker and provider admission are built and tested in
@@ -223,7 +250,7 @@ that makes it true or the stage that would.
 | "The OCaml compiler lowers Austral directly to CLIF, then a Why3-extracted OCaml pass verifies the CLIF." | OCaml lowers to the compact **CPS IR** in `lib/CpsGen.ml` (opcode table `lib/Cps_codec.ml`). The Rust bridge decodes those bytes and builds CLIF in `safestos/cranelift/src/cps.rs`. No CLIF exists in the OCaml process. | Run the verified gate **over CPS IR**, in OCaml, before any artifact is written. Treat the Rust lowering as a second, separately measured gate (cranelift verifier + ISA census + fuzz). |
 | "Why3 is used only by the proposal." | Why3 is already a production seam: `lib/why3_plugin/authorize_gate.mlw` → pinned `lib/authorize_gate.ml` (S36), `npu_dma_gate.mlw` → `npu_dma_gate.ml`, `lib/liquid/LiquidWhy3.ml` (subprocess VC proving), `lib/liquid/subset/liquid_measure.mlw` → `LiquidMeasure`, driver `lib/why3_plugin/unfer_ocaml.drv`, gates in `scripts/verify-invariants`. | Reuse that exact pattern. The new gate is `lib/why3_plugin/cps_gate.mlw` → `lib/Cps_gate.ml` + `lib/Cps_gate.mli`, and the gate re-extracts and re-proves it. |
 | "TCO is already `return_call` / `return_call_indirect`." | Only a **self** tail call becomes a loop (`CpsGen.body_has_self_tail`, `cps.rs::self_tail_target`). `BlockManager::emit_return_call` emits `call` followed by `return`, and the comment says so. | TCO for non-self calls is L4 work, tied to the LFI frame layout; it is not assumed here. |
-| "Reserve x21/x18 and emit `[x21, wN, uxtw]`." | Baseline had crates.io `cranelift 0.131` with no register pinning; L4/L5 bumped `safestos/cranelift` to crates.io **`cranelift 0.138`**, enabling `enable_pinned_reg` (`x21`), `x18` exclusion, `enter_jit_in`, and `get_pinned_reg()` clamping (with 64-bit arena window, not 32-bit `uxtw`), while `lfi-verify` remains unimplemented. | Keep 64-bit `x21` pinning + `select_spectre_guard` on Cranelift 0.138 (synced across Umbrella lockfiles via `scripts/check-lockfiles`); complete `lfi-verify` / `scripts/lfi-object-check` in L4. |
+| "Reserve x21/x18 and emit `[x21, wN, uxtw]`." | Baseline had crates.io `cranelift 0.131` with no register pinning; L4/L5 bumped `safestos/cranelift` to crates.io **`cranelift 0.138`**, enabling `enable_pinned_reg` (`x21`), `x18` exclusion, `enter_jit_in`, and `get_pinned_reg()` clamping (with 64-bit arena window, not 32-bit `uxtw`). `lfi-verify` was built in L4 afterwards — `avm_exec::verify::verify_cell` runs inside `load_with_bti` (`LFI-4003`), with the binary and `scripts/lfi-object-check` — and what stayed open there is the scan's instruction coverage, not a missing tool. | Keep 64-bit `x21` pinning + `select_spectre_guard` on Cranelift 0.138 (synced across Umbrella lockfiles via `scripts/check-lockfiles`); the scan now treats the system group as an allowlist (L4, 2026-12-09). |
 | "Android `isolatedProcess` service must be built." | `../termux-app` already ships `OpenShellSandboxService` with `android:isolatedProcess="true"` (`app/src/main/AndroidManifest.xml`), and its worker only receives a socket FD from the daemon. | Reuse that service shape for the LFI arena host; the missing piece is the sealed-memory/arena handoff and watchdog, not process isolation itself. |
 | "The allowlist is a new subsystem." | `../unfer` supplies the grant model: 18 `uk_*` + 5 `uz_*` symbols, `ManifestAuthEngine`, `check_call_permission`, UK-4001 in `src/auth.rs`, `modhost`. | The LFI gate is the ambient-authority floor *beneath* the manifest engine: it removes clocks/syscalls/threads/raw I/O from the reachable surface; `uk_*`/`uz_*`/`rs_*` remain manifest-granted. |
 
@@ -747,9 +774,9 @@ Done (elevated, 2026-12-05):
   fixed 12-bit prefixes `0xD53`/`0xD51` the scan masks); (5) every direct
   branch (`b`, `bl`, `b.cond`, `cbz`/`cbnz`, `tbz`/`tbnz`) names a target inside
   the code region, so a relative jump cannot leave the mapping whose bytes were
-  scanned. Property 4 is a mask over the forms it names, not a general decoder;
-  property 5 decodes branch immediates and nothing else. The module
-  documentation says so.
+  scanned. Property 4 is an allowlist over the system group plus explicit
+  exception-call words, not a general decoder; property 5 decodes branch
+  immediates and nothing else. The module documentation says so.
 - **Helper reachability (2026-12-07; narrowed by version 3, 2026-12-08).** The
   scan covers the **whole code region** (`0..data_start`), not each symdef's
   recorded range: a body can branch to an offset no symdef names (a target
@@ -2037,8 +2064,11 @@ scripts/check-jit-parity          # every case; `scripts/check-jit-parity spans`
    exclusion on Cranelift 0.138, `enter_jit` / `pinned_entry_call`, and
    `sandbox_clamp_addr` reading `get_pinned_reg()` are landed in L5.
    `lfi-verify` / `scripts/lfi-object-check` landed in L4 on 2026-12-05
-   (`avm_exec::verify::verify_cell` inside `load_with_bti`, `LFI-4003`); the
-   open part there is the scan's instruction coverage, not a missing tool.
+   (`avm_exec::verify::verify_cell` inside `load_with_bti`, `LFI-4003`). The
+   scan's system group is an allowlist since 2026-12-09 (`at`/`sys`/`sysl`/
+   `tlbi` refused by class, not by two prefixes); what remains open is the
+   `0xD6` group (`eret`/`drps`, UNDEFINED at EL0) and indirect branches, which
+   carry no immediate for property 5 to read.
 3. L2: fuel units. The implementation counts **loop back edges and self-tail
    restarts**, so runtime is proportional to iterations, not instructions.
    Confirm that is the intended accounting before shipping a default budget.

@@ -4445,6 +4445,10 @@ check "LFI: the loader admits a .avm cell through lfi-verify before relocating i
         && grep -q 'fn a_relocation_outside_every_body_or_naming_an_unknown_symbol_is_refused' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
         && grep -q 'fn a_direct_branch_that_leaves_the_text_is_refused' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
         && grep -q 'outside this cell' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'word >> 12, 0xD5032 | 0xD5033 | 0xD5034 | 0xD50B7' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'fn a_system_instruction_outside_the_allowed_classes_is_refused' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q '"at-in-text"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q '"tlbi-in-text"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
         && grep -q 'fn emit_fixtures_to' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
         && grep -q 'fn dump_text_to' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
         && test -x '$repo_root/scripts/lfi-object-check' \

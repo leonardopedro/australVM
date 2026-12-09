@@ -264,14 +264,19 @@ fn fixtures() -> Vec<Fixture> {
             vec!["uk_version".to_string()],
             Expect::Admit,
         ),
-        // The barriers and the `msr`-immediate form the executor itself writes
-        // are not system-register accesses: `0xD50` is the prefix the scan lets
-        // through, and this admission is what proves it does.
+        // The four classes the scan allows inside the system group — hints,
+        // barriers, the `msr`-immediate PSTATE write and cache maintenance —
+        // are not system-register accesses, and this admission is what proves
+        // the allow side is exactly them. Every word assembled with
+        // `aarch64-linux-gnu-as` and read back with `objdump`.
         single(
             "barrier-and-daifset",
             "aarch64",
             &[
                 BTI_C,
+                0xD503_201F, // nop (hint)
+                0xD503_233F, // paciasp (hint space)
+                0xD503_221F, // esb
                 0xD503_3F9F, // dsb sy
                 0xD503_3FDF, // isb
                 0xD503_42DF, // msr daifset, #2
@@ -349,6 +354,25 @@ fn fixtures() -> Vec<Fixture> {
             vec![],
             vec![],
             Expect::Refuse("msr"),
+        ),
+        // EL1-only system instructions the two-prefix mask never named. `at`
+        // and `tlbi` are refused by encoding class, so a word nobody listed is
+        // not admitted by default.
+        single(
+            "at-in-text",
+            "aarch64",
+            &[BTI_C, 0xD508_7800], // at s1e1r, x0
+            vec![],
+            vec![],
+            Expect::Refuse("system instruction"),
+        ),
+        single(
+            "tlbi-in-text",
+            "aarch64",
+            &[BTI_C, 0xD508_871F], // tlbi vmalle1
+            vec![],
+            vec![],
+            Expect::Refuse("system instruction"),
         ),
         single(
             "x86-syscall",

@@ -115,6 +115,17 @@ disassemble() {
             }
             if (m == "svc" || m == "hvc" || m == "smc" || m == "mrs") bad = 1
             if (m == "syscall" || m == "sysenter") bad = 1
+            # The system group is an allowlist in the scan (`hints`, `barriers`,
+            # `msr`-immediate, `dc`/`ic` maintenance), so every other system
+            # mnemonic is forbidden here too. `at`, `sys`, `sysl` and `tlbi` are
+            # the EL1-only ones an early two-prefix mask admitted.
+            if (m == "at" || m == "sys" || m == "sysl" || m == "tlbi" || m == "ic") {
+                # `ic ivau` is the maintenance form the executor uses; `ic
+                # iallu` is EL1-only and the scan refuses it. Classify by the
+                # operand: `ivau` is admitted, anything else under `ic` is not.
+                if (m == "ic" && $(k + 1) == "ivau,") next
+                bad = 1
+            }
             # `msr daifset, #2` and `msr spsel, #1` are the immediate form the
             # executor uses; the register form writes a named system register
             # from a register, so no operand is a `#` literal.
@@ -202,7 +213,7 @@ compare() {
             scan=clean
         elif printf '%s' "$out" | grep -q "outside this cell's text"; then
             scan=leaves
-        elif printf '%s' "$out" | grep -qE '`(svc|hvc|smc|mrs|msr|syscall|sysenter)`'; then
+        elif printf '%s' "$out" | grep -qE '`(svc|hvc|smc|mrs|msr|syscall|sysenter)`|contains the system instruction'; then
             scan=forbidden
         else
             # Refused before property 4 (landing pad, relocation): the scan's
@@ -301,7 +312,7 @@ compare_real() {
             scan=clean
         elif printf '%s' "$out" | grep -q "outside this cell's text"; then
             scan=leaves
-        elif printf '%s' "$out" | grep -qE '`(svc|hvc|smc|mrs|msr|syscall|sysenter)`'; then
+        elif printf '%s' "$out" | grep -qE '`(svc|hvc|smc|mrs|msr|syscall|sysenter)`|contains the system instruction'; then
             scan=forbidden
         else
             echo "skip $label: refused for another property"

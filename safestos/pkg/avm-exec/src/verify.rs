@@ -27,10 +27,14 @@
 //!    syscall surface it does not have. The aarch64 `mrs`/`msr` **register**
 //!    forms are refused too: they read or write privileged and counter state,
 //!    and `cntvct_el0`/`pmccntr_el0` are the clock a timing side channel
-//!    needs — the tier's rule is that a module has no clock. (The `0xD50`
-//!    prefix the scan lets through is the barrier, cache-maintenance and
-//!    landing-pad set; `msr`-immediate `daifset`/`daifclr` is `0xD50` as well
-//!    and writes no data.) The scan covers the **whole text section**, not
+//!    needs — the tier's rule is that a module has no clock. The rest of the
+//!    system group (`0xD5…`) is an **allowlist** rather than a mask over the
+//!    two `mrs`/`msr` prefixes: a cell may carry only hints (including the
+//!    `bti` landing pads and `paciasp`/`autiasp`), barriers, `msr`-immediate
+//!    `daifset`/`daifclr` PSTATE writes and `dc`/`ic` cache maintenance, and
+//!    every other `0xD5` word is refused — `at`, `sys`, `sysl` and `tlbi` are
+//!    EL1-only, so a scan that named only two prefixes admitted them. The scan
+//!    covers the **whole text section**, not
 //!    only each symdef's recorded range, so a branch into text between bodies
 //!    (this is a scan, not a disassembler, and an immediate is not decoded)
 //!    finds no unscanned byte; the loader runs it over the cell and every
@@ -241,6 +245,22 @@ fn forbid_supervisor_calls(view: &CellView<'_>, arch: &str) -> Result<(), String
                         owner(offset)
                     )));
                 }
+                // The rest of the system group is an allowlist, not a mask over
+                // the two `mrs`/`msr` prefixes: those prefixes named two classes
+                // of a six-class space, so `at s1e1r, x0` (`0xd5087800`) and
+                // `tlbi vmalle1` (`0xd508871f`) — both assembled and read back
+                // for this check — were admitted. The four classes an EL0 cell
+                // and this executor genuinely use are the whole allow side;
+                // every other `0xD5` word is EL1-only or a system-register
+                // transfer already refused above.
+                if word & 0xFF00_0000 == 0xD500_0000
+                    && !matches!(word >> 12, 0xD5032 | 0xD5033 | 0xD5034 | 0xD50B7)
+                {
+                    return Err(refuse(format!(
+                        "{} contains the system instruction {word:#010x} at offset {offset}: a cell may carry only hints (`0xd5032…`), barriers (`0xd5033…`), `msr`-immediate PSTATE writes (`0xd5034…`) and `dc`/`ic` maintenance (`0xd50b7…`); `at`, `sys`, `sysl` and `tlbi` are EL1-only",
+                        owner(offset)
+                    )));
+                }
                 // A direct branch is the one place an immediate names an
                 // address, so it is also the one place a `.avm` cell could
                 // jump into a mapping nobody scanned. Cross-cell calls are
@@ -434,12 +454,58 @@ mod tests {
         }
     }
 
+    /// The system group is an allowlist: an EL1-only word the old two-prefix
+    /// mask did not name is refused by its encoding class rather than admitted.
+    /// `at s1e1r, x0` and `tlbi vmalle1` were measured with
+    /// `aarch64-linux-gnu-as`; both pass the `0xD530`/`0xD510` masks.
+    #[test]
+    fn a_system_instruction_outside_the_allowed_classes_is_refused() {
+        for (word, name) in [
+            (0xD508_7800u32, "at s1e1r, x0"),
+            (0xD508_871F, "tlbi vmalle1"),
+            (0xD508_751F, "ic iallu"),
+        ] {
+            let doc = avce(
+                "aarch64",
+                vec![AvceFn {
+                    name: "main".to_string(),
+                    body: padded_body(&[BTI_C, word, 0xD65F03C0]),
+                    relocs: Vec::new(),
+                }],
+                vec![],
+            );
+            let refused = verify_cell(&cell(&doc), &VerifyOptions::default())
+                .expect_err("an EL1-only system instruction has no place in a cell");
+            assert!(refused.starts_with(LFI_VERIFY), "{name}: {refused}");
+            assert!(
+                refused.contains("system instruction"),
+                "{name}: the refusal must say what class it refused: {refused}"
+            );
+            assert!(
+                refused.contains(&format!("{word:#010x}")),
+                "{name}: {refused}"
+            );
+        }
+    }
+
     #[test]
     fn barriers_and_cache_maintenance_are_not_mistaken_for_system_registers() {
-        // The executor itself emits `dsb`/`isb`/`dc cvau`/`ic ivau` on aarch64,
-        // all at the `0xD50` prefix the system-register mask permits, so a cell
-        // carrying one is not refused by the widened scan.
-        for word in [0xD5033F9Fu32, 0xD5033FDF, 0xD50B7B20, 0xD50B7520] {
+        // The four classes the scan allows inside the system group, every word
+        // assembled with `aarch64-linux-gnu-as` and read back with `objdump`:
+        // hints (`nop`, `paciasp`, `autiasp`, `esb`), barriers (`dsb`, `isb`),
+        // the `msr`-immediate PSTATE write (`daifset`), and cache maintenance
+        // (`dc cvau`, `ic ivau`). The executor emits several of these itself.
+        for word in [
+            0xD503201Fu32, // nop
+            0xD503233F,    // paciasp
+            0xD50323BF,    // autiasp
+            0xD503221F,    // esb
+            0xD5033F9F,    // dsb sy
+            0xD5033FDF,    // isb
+            0xD50342DF,    // msr daifset, #2
+            0xD50B7B20,    // dc cvau, x0
+            0xD50B7520,    // ic ivau, x0
+        ] {
             let doc = avce(
                 "aarch64",
                 vec![AvceFn {
