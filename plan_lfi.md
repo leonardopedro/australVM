@@ -870,6 +870,17 @@ Started (this revision):
   through `enter_jit`, and reads the cell — a raw call would clamp against
   whatever x21 last held. `verify-invariants` pins the trampoline, the
   `get_pinned_reg` read and `ModuleHost`'s use of `enter_jit` as wiring.
+Done (2026-12-09): **the offset half measured in the x21/base combination it is
+about.** `pinned_reg_entry_installs_the_arena_base`'s child now enters the same
+three boundary addresses as the immediate-base test — `base + limit`,
+`base + 2^32 + 8` and `base - 8` — through `enter_jit`, so the base is the value
+the entry installed in x21 rather than a `iconst` baked at emission, plus an
+out-of-region store. The expected value is the clamped base cell (11) in every
+case; a clamp that read a stale x21, or that trusted a 32-bit offset (which
+would read `base + 8`), returns 22. So the sentence below — the offset is not a
+bound — is now measured with the pinned base and not only derived from the
+immediate form. The masking claim itself stays arithmetic and is not a run:
+`uextend` of the low 32 bits of `2^32 + 8` is 8.
 Remaining:
 - `[x21, wN, uxtw]`: the base half is done, the offset half is **not a bound**
   (2026-12-08), so the software clamp stays. When the reservation is on the
@@ -880,7 +891,8 @@ Remaining:
   `[limits] arena_bytes` (8 MiB by default), so an offset of `2^32 + 8`
   truncates to 8 and names a cell *inside* the region. The three shapes that
   form would need a checked pass to catch are measured in
-  `sandbox_intrinsics_clamp_to_the_configured_region`: the byte at
+  `sandbox_intrinsics_clamp_to_the_configured_region` (immediate base) and in
+  `pinned_reg_entry_installs_the_arena_base`'s child (base in x21): the byte at
   `base + limit` (the limit is exclusive), `base + 2^32 + 8` (a legal 32-bit
   offset and far outside a 32-byte region, which the clamp redirects to the
   base rather than reading as its low word), and `base - 8` (a difference that
