@@ -231,13 +231,34 @@ def theory_entries(stem: str, artifact_root: Path) -> list[tuple[str, str]]:
            or re.search(r"^--\s*Target theory\s*:\s*(\S+)", text, re.M))
     if src:
         rel = src.group(1).strip()
-        # Header paths are spelled relative to the repo (`docs/…`) or to the
-        # workspace (`australVM/docs/…`, which lean2mm0 emits); try both.
-        for base in (AVM, MM0, AVM.parent):
-            cand = (base / rel)
-            if cand.exists():
+        # Header paths are spelled relative to the repo (`docs/…`), to the
+        # workspace (`unfer/…`, naming a sibling checkout), or — since
+        # 2026-12-08 — to the project *by name*: `lean2mm0` writes the literal
+        # `australVM/` so its artifacts are byte-identical in a checkout whose
+        # directory is named differently (a worktree). The name is mapped onto
+        # this AVM first, because the workspace-relative guess would resolve
+        # `australVM/docs/cic.mm0` to a sibling checkout of the same project and
+        # then fail `relative_to` (measured 2026-12-08 in
+        # `australVM-lfi-sweep`: `ValueError: '/home/…/australVM/docs/cic.mm0'
+        # is not in the subpath of '…/australVM-lfi-sweep'`). A candidate outside
+        # this repository is skipped instead of raising.
+        # The literal the emitter writes is the *project's* name, not this
+        # checkout's directory name — that is what makes the artifacts portable
+        # (see `scripts/lean2mm0`'s header), so the mapping keys on the literal
+        # and not on `AVM.name`, which in a worktree names the worktree.
+        project = "australVM/"
+        candidates = []
+        if rel.startswith(project):
+            candidates.append(AVM / rel[len(project):])
+        candidates += [AVM / rel, MM0 / rel, AVM.parent / rel]
+        for cand in candidates:
+            if not cand.exists():
+                continue
+            try:
                 return [(cand.resolve().relative_to(AVM).as_posix(),
                          cand.read_text())]
+            except ValueError:
+                continue
         return [(rel, "")]
     for cand in sorted((AVM / "docs").glob("*.mm0")):
         rel = cand.relative_to(AVM).as_posix()
