@@ -4019,6 +4019,12 @@ fn merge_tree(src: &Path, dest: &Path) -> Result<(), String> {
 /// Compiler and linker wrappers for one stage: each tool is invoked with the
 /// merged sysroot on its search path and with a relative `DT_RUNPATH` naming
 /// the package's own `lib` and every declared dependency's slot (Task 2.2).
+/// The merge is a set of dependency outputs, not a complete sysroot, so it is
+/// added with `-isystem`/`-L` after the caller's own flags: `--sysroot` would
+/// replace the toolchain's headers and crt objects with a tree that holds only
+/// the declared dependencies, which fails on a stock compiler the moment a
+/// recipe includes a system header (measured 2026-12-09 on Ubuntu 24.04/gcc 13:
+/// `stdio.h: No such file or directory`).
 /// `--enable-new-dtags` is what makes that entry `RUNPATH` rather than
 /// `RPATH`, the tag Android's linker honours.
 fn write_dependency_wrappers(
@@ -4040,8 +4046,7 @@ fn write_dependency_wrappers(
     }
     let sysroot_flags = match sysroot {
         Some(path) => format!(
-            "--sysroot='{}' -isystem '{}' -L'{}'",
-            path.display(),
+            "-isystem '{}' -L'{}'",
             path.join("include").display(),
             path.join("lib").display()
         ),
@@ -4052,11 +4057,7 @@ fn write_dependency_wrappers(
          -Wl,-rpath,'{rpath}'"
     );
     let link_search = match sysroot {
-        Some(path) => format!(
-            "--sysroot='{}' -L'{}' ",
-            path.display(),
-            path.join("lib").display()
-        ),
+        Some(path) => format!("-L'{}' ", path.join("lib").display()),
         None => String::new(),
     };
     let link_flags = format!(
@@ -9508,7 +9509,18 @@ cp '{plan}' "$PLAN"
         ];
         write_dependency_wrappers(&wrappers, Some(&sysroot), &deps).unwrap();
         let cc = std::fs::read_to_string(wrappers.join("cc")).unwrap();
-        assert!(cc.contains("--sysroot='") && cc.contains("-isystem '"), "{cc}");
+        assert!(
+            cc.contains(&format!("-isystem '{}'", sysroot.join("include").display())),
+            "the dependency headers are on the search path: {cc}"
+        );
+        assert!(
+            cc.contains(&format!("-L'{}'", sysroot.join("lib").display())),
+            "the dependency libs are on the search path: {cc}"
+        );
+        assert!(
+            !cc.contains("--sysroot"),
+            "a merged dependency tree is not a sysroot: {cc}"
+        );
         assert!(cc.contains("--enable-new-dtags"), "{cc}");
         assert!(cc.contains("max-page-size=16384"), "{cc}");
         assert!(
