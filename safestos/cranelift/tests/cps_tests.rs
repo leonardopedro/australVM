@@ -757,7 +757,10 @@ fn pinned_reg_child_reads_the_arena_base() {
     // that trusted a 32-bit offset, would read `buf[1]` (22) instead of the
     // clamped base cell (11).
     let oob = |name: &str, addr: i64| {
-        let ptr = compile(&cps_v1_named(name, &body_call_args("__sandbox_load", &[addr])));
+        let ptr = compile(&cps_v1_named(
+            name,
+            &body_call_args("__sandbox_load", &[addr]),
+        ));
         unsafe { enter_jit(ptr as usize, &[]) }
     };
     assert_eq!(
