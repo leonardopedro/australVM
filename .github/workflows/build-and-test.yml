@@ -515,9 +515,17 @@ jobs:
   # ── Cranelift JIT + safestos integration stack ────────────────────
   # H1 (PLAN_HARNESS): maintenance-invariant gate. Requires the sibling
   # unfer checkout (the gate cross-checks the symbol census against unfer_ffi).
+  #
+  # The job cap is 75, not 45, because 45 is the run: the green tree at
+  # `fd0f812ad` used 32m46s (19m06s `make bridge` + 10m41s gate), and run
+  # 48411502943 at `26475bf93` was cancelled at exactly 45m13s mid-gate — a
+  # colder cargo target and a gate that grew with the tier-0 merge. Neither
+  # the bridge build nor the gate failed anything; the budget was the whole
+  # reason. The step's own cap (30) stays: it is the gate's, and measured
+  # separately.
   verify-invariants:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 75
 
     steps:
       - name: Checkout australVM
