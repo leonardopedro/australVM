@@ -5452,6 +5452,31 @@ case $_t0_audit_status in
         ;;
 esac
 
+# Two claims about the tier-0 job are text, and text regresses silently: the
+# cross-configure step's search and the dispatch target's answer to each HTTP
+# status. `scripts/pkg-termux-avm-selftest` reads the step's block out of the
+# workflow (never a retyped copy) and runs it over stub build trees, then drives
+# `make dispatch-pkg-termux-avm` against a stub `curl` — so it makes no network
+# call. Its assertions were mutation-tested: searching only `<pkg>/build`,
+# dropping the `host-build` exclusion, giving 403 the 401 wording, and breaking
+# the run-id parse each make it fail; a no-op substitution was itself caught,
+# because it left the selftest green.
+_t0_job_status=0
+_t0_job_log="$(bash "$repo_root/scripts/pkg-termux-avm-selftest" 2>&1)" \
+    || _t0_job_status=$?
+case $_t0_job_status in
+    0)
+        check "pkg: the tier-0 cross-configure search and dispatch branches hold" true
+        ;;
+    2)
+        gap "pkg: tier-0 cross-configure/dispatch selftest not exercised ($(printf '%s\n' "$_t0_job_log" | tail -1))"
+        ;;
+    *)
+        printf '%s\n' "$_t0_job_log" | tail -5 | sed 's/^/    /' >&2
+        check "pkg: the tier-0 cross-configure search and dispatch branches hold" false
+        ;;
+esac
+
 # --- Egison: the generated rules and the conformance oracle ------------------
 # PLAN_egison.md ships its rule modules as generator output, not hand-written
 # Austral: `scripts/egison-gen` reads `rules.egison` and emits one module per

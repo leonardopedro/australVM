@@ -1,0 +1,214 @@
+#!/usr/bin/env bash
+# selftest — pins the two claims about the tier-0 job that are *text*, not
+# compiled code, and so can regress without any compiler noticing:
+#
+#   * `the configure was a cross configure` in `.github/workflows/
+#     pkg-termux-avm.yml`. The step's `run:` block is read out of the workflow
+#     itself — never retyped here — and exercised over stub build trees.
+#     `config.log` must be found in `build`, `src` and `multilib-build` (the
+#     three places Termux's `TERMUX_PKG_BUILDDIR` moves to), `host-build` must
+#     be ignored (a build-machine configure is not the claim), and a host
+#     configure inside a package must be refused. Reverting the step to
+#     `$HOME/.termux-build/*/build/config.log` fails the `src` and
+#     `multilib-build` cases; dropping the `host-build` exclusion fails the
+#     ignored case.
+#
+#   * `make dispatch-pkg-termux-avm`'s answer to each HTTP status. A stub `curl`
+#     is the only `curl` on PATH, so this makes no network call: it answers
+#     204/401/403/404/422/500 and a transport failure, and the target's own text
+#     has to name what happened. A 403 read as a 401 sends an operator to
+#     regenerate a token that was never the problem, which is the failure this
+#     pins.
+#
+# Exit 0 = every branch holds; 1 = a branch regressed (the message names which);
+# 2 = a tool this needs is absent, which `verify-invariants` reports as an
+# explained gap rather than a pass.
+set -u
+
+root="$(cd "$(dirname "$0")/.." && pwd)"
+wf="$root/.github/workflows/pkg-termux-avm.yml"
+step_name="the configure was a cross configure"
+
+for tool in awk make sed grep find mktemp; do
+    if ! command -v "$tool" >/dev/null 2>&1; then
+        echo "selftest: $tool is not on PATH" >&2
+        exit 2
+    fi
+done
+[ -f "$wf" ] || { echo "selftest: $wf does not exist" >&2; exit 2; }
+
+tmp="$(mktemp -d)"
+trap 'rm -rf "${tmp:-}"' EXIT
+fails=0
+fail() { echo "selftest: $*" >&2; fails=$((fails + 1)); }
+
+# --- the cross-configure step, extracted from the workflow it lives in --------
+step="$tmp/cross-configure.sh"
+awk -v want="      - name: $step_name" '
+    $0 == want { found = 1; next }
+    found && /^        run: \|$/ { inrun = 1; next }
+    inrun {
+        if ($0 == "") { print ""; next }
+        if ($0 !~ /^          /) { exit }
+        sub(/^          /, ""); print
+    }
+' "$wf" >"$step"
+if [ ! -s "$step" ]; then
+    fail "no step named '$step_name' with a run block in $(basename "$wf")"
+    exit 1
+fi
+
+cross='configure: ... --host=aarch64-linux-android ... CC=/ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android24-clang'
+hostonly='configure: ... --host=x86_64-pc-linux-gnu ... CC=gcc'
+
+# tree <root> — the layouts a tier-0 build leaves behind. The host-build log is
+# the one that must be invisible: Termux builds helper tools for the *build*
+# machine there, and their configure is a host configure by design.
+tree() {
+    local r="$1"
+    rm -rf "$r"
+    mkdir -p "$r/bash/build" "$r/grep/src" "$r/gawk/multilib-build" \
+        "$r/ncurses/host-build" "$r/_cache/x/build" "$r/.built-packages"
+    printf '%s\n' "$cross" >"$r/bash/build/config.log"
+    printf '%s\n' "$cross" >"$r/grep/src/config.log"
+    printf '%s\n' "$cross" >"$r/gawk/multilib-build/config.log"
+    printf '%s\n' "$hostonly" >"$r/ncurses/host-build/config.log"
+    printf '%s\n' "$hostonly" >"$r/_cache/x/build/config.log"
+}
+
+# expect <label> <0|1> <text> <top> — run the extracted step against <top>.
+expect() {
+    local label="$1" want="$2" text="$3" top="$4" out rc
+    out="$(TERMUX_TOPDIR="$top" bash "$step" 2>&1)"
+    rc=$?
+    if [ "$rc" != "$want" ]; then
+        fail "$label: exit $rc, wanted $want ($(printf '%s\n' "$out" | tail -1))"
+        return
+    fi
+    case "$out" in
+        *"$text"*) ;;
+        *) fail "$label: output does not contain '$text'" ;;
+    esac
+}
+
+tree "$tmp/good"
+expect "build/src/multilib logs are found, host-build is ignored" 0 \
+    "cross configure: 3 config.log(s) under $tmp/good" "$tmp/good"
+
+mkdir -p "$tmp/good/openssl/build"
+printf '%s\n' "$hostonly" >"$tmp/good/openssl/build/config.log"
+expect "a host configure inside a package is refused" 1 \
+    "$tmp/good/openssl/build/config.log did not configure for aarch64-linux-android" \
+    "$tmp/good"
+
+printf '%s\n' 'configure: --host=aarch64-linux-android CC=/usr/bin/gcc' \
+    >"$tmp/good/openssl/build/config.log"
+expect "a cross host with a non-NDK compiler is refused" 1 \
+    "$tmp/good/openssl/build/config.log did not use the NDK clang" "$tmp/good"
+rm -rf "$tmp/good/openssl"
+
+mkdir -p "$tmp/none"
+expect "a build with no configure at all is refused" 1 \
+    "no package ran configure under $tmp/none" "$tmp/none"
+
+expect "a missing build root is refused as such" 1 \
+    "no build directory at $tmp/absent" "$tmp/absent"
+
+# TERMUX_TOPDIR unset must fall back to $HOME/.termux-build, which is the
+# default `termux_step_setup_variables.sh` uses.
+tree "$tmp/home/.termux-build"
+home_out="$(unset TERMUX_TOPDIR; HOME="$tmp/home" bash "$step" 2>&1)"
+home_rc=$?
+case "$home_out:$home_rc" in
+    *"cross configure: 3 config.log(s) under $tmp/home/.termux-build:0") ;;
+    *) fail "unset TERMUX_TOPDIR does not resolve \$HOME/.termux-build (exit $home_rc)" ;;
+esac
+
+# --- the dispatch target's response branches ---------------------------------
+stub="$tmp/bin"
+mkdir -p "$stub"
+cat >"$stub/curl" <<'STUB'
+#!/usr/bin/env bash
+# Fake curl for the dispatch target: writes its body where -o points and prints
+# the status where -w %{http_code} would. No network.
+out=""; url=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -o) out="${2:-}"; shift 2 ;;
+        -w) shift 2 ;;
+        -H|--data|-X) shift 2 ;;
+        -*) shift ;;
+        *) url="$1"; shift ;;
+    esac
+done
+if [ "${AVM_STUB_TRANSPORT:-}" = 1 ]; then
+    echo "curl: (6) Could not resolve host: api.github.com" >&2
+    exit 6
+fi
+case "$url" in
+    */dispatches)
+        [ -n "$out" ] && printf '{"message":"stub"}\n' >"$out"
+        printf '%s\n' "${AVM_STUB_STATUS:-204}"
+        ;;
+    */runs\?*)
+        cat <<'JSON'
+{
+  "total_count": 1,
+  "workflow_runs": [
+    {
+      "id": 4242,
+      "name": "pkg termux translation"
+    }
+  ]
+}
+JSON
+        ;;
+    *) printf 'stub curl: unexpected url %s\n' "$url" >&2; exit 64 ;;
+esac
+STUB
+chmod +x "$stub/curl"
+
+# dispatch <label> <ok|fail> <text> <env...>
+dispatch() {
+    local label="$1" want="$2" text="$3" out rc
+    shift 3
+    # `$@` first: `env` parses `-u` only before its assignments.
+    out="$(env "$@" PATH="$stub:$PATH" make -s -C "$root" dispatch-pkg-termux-avm 2>&1)"
+    rc=$?
+    if { [ "$want" = ok ] && [ "$rc" != 0 ]; } || { [ "$want" = fail ] && [ "$rc" = 0 ]; }; then
+        fail "$label: exit $rc, wanted $want ($(printf '%s\n' "$out" | tail -1))"
+        return
+    fi
+    case "$out" in
+        *"$text"*) ;;
+        *) fail "$label: output does not contain '$text'" ;;
+    esac
+}
+
+dispatch "no token is named before any request" fail "no token in GH_TOKEN" \
+    -u GH_TOKEN -u GITHUB_TOKEN
+dispatch "204 dispatches and resolves the run" ok "actions/runs/4242" \
+    GH_TOKEN=t AVM_STUB_STATUS=204
+dispatch "REF selects the branch" ok "on my-branch" \
+    GH_TOKEN=t AVM_STUB_STATUS=204 REF=my-branch
+# Every refusal is a non-zero exit with the reason on stderr: a dispatch that
+# answered 403 did not dispatch, and returning 0 would let a caller believe it
+# had.
+dispatch "401 is a rejected token" fail "the token was rejected" \
+    GH_TOKEN=t AVM_STUB_STATUS=401
+dispatch "403 is a permission, not a token, problem" fail "may not dispatch here" \
+    GH_TOKEN=t AVM_STUB_STATUS=403
+dispatch "404 names the workflow and ref" fail "no workflow file pkg-termux-avm.yml on master" \
+    GH_TOKEN=t AVM_STUB_STATUS=404
+dispatch "422 is reported as a bad ref" fail "bad ref: master" \
+    GH_TOKEN=t AVM_STUB_STATUS=422
+dispatch "an unlisted status is reported with its code" fail "answered HTTP 500" \
+    GH_TOKEN=t AVM_STUB_STATUS=500
+dispatch "a transport failure is not reported as HTTP" fail "network or TLS" \
+    GH_TOKEN=t AVM_STUB_TRANSPORT=1
+
+if [ "$fails" -ne 0 ]; then
+    echo "selftest: $fails branch(es) regressed" >&2
+    exit 1
+fi
+echo "selftest: cross-configure search and dispatch branches hold"

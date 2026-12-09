@@ -16,6 +16,11 @@ Two facts about the job's shape, because they explain most "nothing ran" reads:
   `ghcr.io/termux/package-builder` image, the audit on a plain `ubuntu-latest`
   that only sees the uploaded `.deb`s. A failure in the second cannot be caused
   by the image.
+- The cross-configure step and the dispatch target's status branches are pinned
+  by `scripts/pkg-termux-avm-selftest`, which `scripts/verify-invariants` runs.
+  It reads this workflow's step and drives the target against a stub `curl`, so
+  it needs neither a token nor a run — and a change to the wording below is a
+  change to that selftest too.
 
 ## `translate` (every event)
 
