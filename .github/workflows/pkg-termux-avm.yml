@@ -98,15 +98,10 @@ jobs:
               --tier "$tier" >"$out/report.json"
             # `missing` is the tier's own claim about its members; a member the
             # pinned tree does not carry is a broken pin, not a smaller tier.
-            python3 - "$out/report.json" "$tier" <<'EOF'
-          import json, sys
-          report = json.load(open(sys.argv[1]))
-          missing = report["tier"]["missing"]
-          if missing:
-              sys.exit(f"tier {sys.argv[2]}: members missing from the pinned tree: {missing}")
-          print(f"tier {sys.argv[2]}: {report['derivations']} derivation(s), "
-                f"{report['sources']} source(s), {report['subpackages']} subpackage(s)")
-          EOF
+            # One line, no heredoc: a heredoc body inside a `run:` block keeps
+            # its YAML indentation, so its terminator never reaches column 0 and
+            # bash reads the rest of the step as heredoc text.
+            python3 -c 'import json,sys; r=json.load(open(sys.argv[1])); m=r["tier"]["missing"]; sys.exit("tier %s: members missing from the pinned tree: %s" % (sys.argv[2], m)) if m else print("tier %s: %d derivation(s), %d source(s), %d subpackage(s)" % (sys.argv[2], r["derivations"], r["sources"], r["subpackages"]))' "$out/report.json" "$tier"
           done
 
       # The plans must resolve as one graph each: a dependency edge that
