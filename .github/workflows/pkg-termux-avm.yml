@@ -1,10 +1,6 @@
-# Sprint 3 — the Termux → avm-pkg build farm, started with the translation half.
+# Sprint 3 — the Termux → avm-pkg build farm.
 #
-# This job does not build Android binaries: the stage scripts from
-# `termux2avm` are shims that run the recipe's own `termux_step_*` on the
-# runner, and a host compiler would produce host ELF, which
-# `build-chain --audit-profile android-aarch64` must refuse. What is proven
-# here is the input to a build farm:
+# The `translate` job proves the input to a build farm:
 #
 #   * `termux2avm` translates a real, pinned `termux-packages` checkout
 #     without refusing a recipe (a refusal is a red step, and its message
@@ -18,6 +14,16 @@
 # Publishing is gated twice: never on a pull request, and only when the R2
 # repository variables/secrets are present, so a fork's PR stays green without
 # credentials while a dispatch or a scheduled run publishes.
+#
+# The `build-tier0-aarch64` job is the build itself, and it runs only on a
+# dispatch because a cold tier-0 build compiles fifteen packages. Its driver is
+# Termux's own `build-package.sh` inside the pinned `package-builder` image:
+# the scripts `termux2avm` emits call `termux_step_configure` only when the
+# recipe defines it, and the default configure/make steps live in
+# `termux-packages/scripts/build`, which only `build-package.sh` sources — so
+# `build-chain` cannot configure these packages cross. What avm-pkg contributes
+# is the rule: `avm-pkg audit --profile android-aarch64` judges every ELF in the
+# produced payloads, so a host or wrong-ABI image is red before publication.
 name: pkg termux translation
 
 on:
@@ -150,5 +156,119 @@ jobs:
             target/termux/tier-*/plan.json
             target/termux/publish.json
             target/termux-bundle.tar.sha256
+          if-no-files-found: warn
+          retention-days: 30
+
+  # Termux's `build-package.sh` needs the sysroot pieces of the packages a tier
+  # member depends on; it fetches them itself (`termux_step_get_dependencies`),
+  # so the image is enough and nothing is pre-installed here.
+  build-tier0-aarch64:
+    name: build tier 0 for aarch64 in the Termux toolchain image
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    container:
+      # The amd64 image's own manifest digest, not the moving `latest` tag: the
+      # toolchain a run used has to be a fact this repository names.
+      image: ghcr.io/termux/package-builder@sha256:a58b8997261502293853b8e59005de40c8f691e05ec04dc4dd48b7bbc6f5072b
+    steps:
+      - name: checkout australVM
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # actions/checkout@v4
+
+      - name: checkout the pinned termux-packages tree
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # actions/checkout@v4
+        with:
+          repository: termux/termux-packages
+          ref: ${{ env.TERMUX_PACKAGES_REV }}
+          path: termux-packages
+          fetch-depth: 1
+
+      # The member list is the committed tier manifest, not a copy here: a
+      # tier that gains a package gains it in the build the same commit.
+      - name: build every tier-0 member
+        working-directory: termux-packages
+        run: |
+          set -eu
+          members=$(python3 -c 'import json,sys; t=json.load(open(sys.argv[1]))["tiers"][0]; sys.exit("tier 0 is not bootstrap") if t["name"] != "bootstrap" else print(" ".join(t["members"]))' \
+            "$GITHUB_WORKSPACE/safestos/pkg/termux/tiers/aarch64.json")
+          echo "tier 0: $members"
+          ./build-package.sh -a aarch64 $members
+
+      - name: upload the aarch64 packages
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # actions/upload-artifact@v4
+        with:
+          name: pkg-termux-tier0-debs
+          path: termux-packages/output/*.deb
+          if-no-files-found: error
+          retention-days: 30
+
+  audit-tier0-aarch64:
+    name: audit tier 0 against android-aarch64 and publish
+    needs: build-tier0-aarch64
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: checkout australVM
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # actions/checkout@v4
+
+      - name: install rust
+        uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          rustflags: ""
+
+      - name: build avm-pkg
+        working-directory: safestos/pkg
+        run: cargo build --release -p avm-cli
+
+      - name: download the aarch64 packages
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # actions/download-artifact@v4
+        with:
+          name: pkg-termux-tier0-debs
+          path: debs
+
+      # The payload is the .deb's data tree, which is what a device installs:
+      # auditing the archive itself would only judge its compression.
+      - name: audit every produced ELF
+        run: |
+          set -eu
+          mkdir -p target/tier0/payload
+          for deb in debs/*.deb; do
+            dpkg-deb -x "$deb" "target/tier0/payload/$(basename "$deb" .deb)"
+          done
+          safestos/pkg/target/release/avm-pkg audit target/tier0/payload \
+            --profile android-aarch64 | tee target/tier0/audit.json
+
+      - name: publish the aarch64 packages to R2
+        # `vars`, not the step's own `env`: a step `if` is evaluated before that
+        # step's `env` is in scope, so `env.R2_BUCKET` would read as empty.
+        if: vars.R2_BUCKET != ''
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          AWS_ENDPOINT_URL_S3: ${{ secrets.R2_ENDPOINT }}
+          AWS_REGION: auto
+          R2_BUCKET: ${{ vars.R2_BUCKET }}
+        run: |
+          set -eu
+          AVM="$GITHUB_WORKSPACE/safestos/pkg/target/release"
+          tar --sort=name --mtime='@0' --owner=0 --group=0 --numeric-owner \
+            -C debs -cf target/tier0-debs.tar .
+          id=$("$AVM/avm-pkg" --store target/tier0-store put target/tier0-debs.tar \
+                 --name termux-tier0-aarch64 \
+                 --version "$TERMUX_PACKAGES_REV" | cut -d' ' -f1)
+          "$AVM/avm-pkg" --store target/tier0-store push "$id" \
+            --remote "s3://$R2_BUCKET/termux/aarch64/$TERMUX_PACKAGES_REV/tier0/" \
+            > target/tier0/publish.json
+          echo "published $id under s3://$R2_BUCKET/termux/aarch64/$TERMUX_PACKAGES_REV/tier0/" \
+            | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: upload the audit evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # actions/upload-artifact@v4
+        with:
+          name: pkg-termux-tier0-audit
+          path: |
+            target/tier0/audit.json
+            target/tier0/publish.json
           if-no-files-found: warn
           retention-days: 30
