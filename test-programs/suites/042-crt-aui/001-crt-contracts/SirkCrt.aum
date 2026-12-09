@@ -1,0 +1,41 @@
+module body SirkCrt is
+    """
+    The bodies are the ABI stubs the Rust CRT checkers are bound to at link
+    time; the packet's subject is the *contract surface*, so each stub forwards
+    a value it was given and lets the liquid pass check the hand-off.
+    """
+    record CrtFrame: Free is
+        channels: Int64;
+        range: Int64;
+        scale: Int64;
+    end;
+
+    record ExactCrtRat: Free is
+        quantInt: Int64;
+        den: Int64;
+        scale: Int64;
+        range: Int64;
+    end;
+
+    pragma Liquid_Requires(Contract => "channels >= 2 && range > 0 && scale > 0");
+    function crtFrame(channels: Int64, range: Int64, scale: Int64): CrtFrame is
+        return CrtFrame(channels => channels, range => range, scale => scale);
+    end;
+
+    pragma Liquid_Requires(Contract => "den > 0 && scale > 0 && quantInt >= 0 && 2 * scale * quantInt + den < range * den");
+    function exactCrtRat(quantInt: Int64, den: Int64, scale: Int64, range: Int64): ExactCrtRat is
+        return ExactCrtRat(quantInt => quantInt, den => den, scale => scale, range => range);
+    end;
+
+    pragma Liquid_Requires(Contract => "den > 0 && quotient >= 0 && den * quotient == scale");
+    pragma Liquid_Ensures(Contract => "result == quotient");
+    function crtDivisibility(den: Int64, quotient: Int64, scale: Int64): Int64 is
+        return quotient;
+    end;
+
+    pragma Liquid_Requires(Contract => "rank > 0 && f0 > 0 && scale > 0 && rank <= f0 * scale");
+    pragma Liquid_Ensures(Contract => "result == rank");
+    function crtRankBudget(rank: Int64, f0: Int64, scale: Int64): Int64 is
+        return rank;
+    end;
+end module body.
