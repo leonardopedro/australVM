@@ -47,10 +47,128 @@ pub struct Translation {
     pub skipped_dependencies: BTreeSet<String>,
 }
 
+/// One staged build wave (Task 2.3): the packages it installs and the disk
+/// budget it must stay under. `remainder` marks the catch-all tier whose
+/// members are every package not named by an earlier one.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Tier {
+    pub tier: u32,
+    pub name: String,
+    pub max_bytes: u64,
+    #[serde(default)]
+    pub members: Vec<String>,
+    #[serde(default)]
+    pub remainder: bool,
+}
+
+/// `termux/tiers/aarch64.json`: the staged aarch64 tiers a build farm runs in
+/// order. Tier 0 is the bootstrap userland, Tier 1 the IDE + Wayland set,
+/// Tier 2 the dev toolchains, Tier 3 everything else.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct TierManifest {
+    pub schema: u32,
+    pub arch: String,
+    pub tiers: Vec<Tier>,
+}
+
+impl TierManifest {
+    pub fn parse(text: &str) -> Result<TierManifest, Error> {
+        let manifest: TierManifest = serde_json::from_str(text)
+            .map_err(|e| Error::Tier(format!("tier manifest: {e}")))?;
+        if manifest.schema != 1 {
+            return Err(Error::Tier(format!(
+                "tier manifest schema {} is not supported (expected 1)",
+                manifest.schema
+            )));
+        }
+        Ok(manifest)
+    }
+
+    pub fn tier(&self, tier: u32) -> Option<&Tier> {
+        self.tiers.iter().find(|entry| entry.tier == tier)
+    }
+}
+
+/// The selection a tier makes of a whole translation.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TierSelection {
+    /// The derivations the tier installs, including their dependencies.
+    pub translation: Translation,
+    /// Tier members with no derivation in the recipe set, sorted. A member
+    /// that is absent because the tree is a subset is reported, never silently
+    /// narrowed into a smaller tier.
+    pub missing: Vec<String>,
+}
+
+impl Translation {
+    /// The sub-graph one tier builds: its members plus the transitive
+    /// dependencies those members name inside the same plan, so the emitted
+    /// `plan.json` still resolves. A remainder tier selects everything.
+    pub fn select_tier(
+        &self,
+        manifest: &TierManifest,
+        tier: u32,
+    ) -> Result<TierSelection, Error> {
+        let entry = manifest
+            .tier(tier)
+            .ok_or_else(|| Error::Tier(format!("the tier manifest has no tier {tier}")))?;
+        if entry.remainder {
+            return Ok(TierSelection {
+                translation: self.clone(),
+                missing: Vec::new(),
+            });
+        }
+        let names: BTreeMap<&str, &Derived> = self
+            .derivations
+            .iter()
+            .map(|derived| (derived.name.as_str(), derived))
+            .collect();
+        let mut selected: BTreeSet<String> = BTreeSet::new();
+        let mut missing = Vec::new();
+        for member in &entry.members {
+            if names.contains_key(member.as_str()) {
+                selected.insert(member.clone());
+            } else {
+                missing.push(member.clone());
+            }
+        }
+        // Dependencies are in the same plan by construction; a name that is
+        // not would already have failed `Plan::resolve`, so the closure only
+        // adds derivations that exist.
+        let mut pending: Vec<String> = selected.iter().cloned().collect();
+        while let Some(name) = pending.pop() {
+            let Some(derived) = names.get(name.as_str()) else {
+                continue;
+            };
+            for dependency in &derived.dependencies {
+                if names.contains_key(dependency.as_str()) && selected.insert(dependency.clone()) {
+                    pending.push(dependency.clone());
+                }
+            }
+        }
+        missing.sort();
+        let derivations = self
+            .derivations
+            .iter()
+            .filter(|derived| selected.contains(&derived.name))
+            .cloned()
+            .collect();
+        Ok(TierSelection {
+            translation: Translation {
+                derivations,
+                skipped_dependencies: self.skipped_dependencies.clone(),
+            },
+            missing,
+        })
+    }
+}
+
 /// A recipe this translator cannot read.
 #[derive(Debug)]
 pub enum Error {
     Io(std::io::Error),
+    /// The tier manifest is unreadable or names no such tier.
+    Tier(String),
     /// A required assignment is absent or is not a literal this translator can
     /// copy without evaluating the shell.
     Field {
@@ -64,6 +182,7 @@ impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Error::Io(e) => write!(f, "{e}"),
+            Error::Tier(message) => write!(f, "{message}"),
             Error::Field {
                 recipe,
                 field,
@@ -543,6 +662,119 @@ mod tests {
         }
         let order = eval.resolve(None).unwrap().order;
         assert_eq!(order, ["libfoo", "app", "app-tools"]);
+    }
+
+    #[test]
+    fn a_tier_selects_its_members_and_their_dependencies() {
+        let root = fixture();
+        let translation = translate(root.path()).unwrap();
+        let manifest = TierManifest {
+            schema: 1,
+            arch: "aarch64".into(),
+            tiers: vec![
+                Tier {
+                    tier: 0,
+                    name: "bootstrap".into(),
+                    max_bytes: 30_000_000,
+                    members: vec!["app".into()],
+                    remainder: false,
+                },
+                Tier {
+                    tier: 1,
+                    name: "rest".into(),
+                    max_bytes: 150_000_000,
+                    members: vec!["app".into(), "absent".into()],
+                    remainder: false,
+                },
+                Tier {
+                    tier: 2,
+                    name: "optional-full".into(),
+                    max_bytes: 1,
+                    members: Vec::new(),
+                    remainder: true,
+                },
+            ],
+        };
+
+        let tier0 = translation.select_tier(&manifest, 0).unwrap();
+        let names: Vec<&str> = tier0
+            .translation
+            .derivations
+            .iter()
+            .map(|derived| derived.name.as_str())
+            .collect();
+        assert_eq!(names, ["app", "libfoo"], "a dependency comes with its member");
+        assert!(tier0.missing.is_empty());
+
+        let tier1 = translation.select_tier(&manifest, 1).unwrap();
+        assert_eq!(tier1.missing, ["absent".to_string()]);
+        assert_eq!(tier1.translation.derivations.len(), 2);
+
+        assert_eq!(
+            translation
+                .select_tier(&manifest, 2)
+                .unwrap()
+                .translation,
+            translation,
+            "a remainder tier selects the whole set"
+        );
+        assert!(translation.select_tier(&manifest, 9).is_err());
+    }
+
+    #[test]
+    fn the_committed_aarch64_tier_manifest_is_ordered_and_within_budget() {
+        let manifest =
+            TierManifest::parse(include_str!("../../termux/tiers/aarch64.json")).unwrap();
+        assert_eq!(manifest.arch, "aarch64");
+        let numbers: Vec<u32> = manifest.tiers.iter().map(|tier| tier.tier).collect();
+        assert_eq!(numbers, [0, 1, 2, 3], "tiers run in build order");
+
+        let mut budgets = Vec::new();
+        let mut seen: BTreeSet<&str> = BTreeSet::new();
+        for tier in &manifest.tiers {
+            budgets.push(tier.max_bytes);
+            if tier.remainder {
+                assert!(tier.members.is_empty(), "the remainder names no members");
+            }
+            for member in &tier.members {
+                assert!(!member.is_empty());
+                assert!(
+                    seen.insert(member.as_str()),
+                    "`{member}` is staged twice"
+                );
+            }
+        }
+        assert!(budgets.windows(2).all(|pair| pair[0] < pair[1]));
+
+        let tier0 = manifest.tier(0).unwrap();
+        assert_eq!(tier0.members.len(), 15);
+        assert_eq!(tier0.max_bytes, 30_000_000);
+        let tier1 = manifest.tier(1).unwrap();
+        for name in [
+            "foot",
+            "wayland",
+            "libxkbcommon",
+            "fontconfig",
+            "git",
+            "ripgrep",
+            "curl",
+        ] {
+            assert!(tier1.members.iter().any(|member| member == name), "{name}");
+        }
+        let tier2 = manifest.tier(2).unwrap();
+        for name in [
+            "clang",
+            "llvm",
+            "rust",
+            "rust-analyzer",
+            "python",
+            "cmake",
+            "ninja",
+            "nodejs",
+        ] {
+            assert!(tier2.members.iter().any(|member| member == name), "{name}");
+        }
+        assert!(manifest.tier(3).unwrap().remainder);
     }
 
     #[test]

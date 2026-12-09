@@ -6,6 +6,8 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+const VALUE_FLAGS: &[&str] = &["--plan", "--scripts", "--tiers", "--tier"];
+
 fn flag<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
     args.iter()
         .position(|arg| arg == name)
@@ -13,15 +15,36 @@ fn flag<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
         .map(String::as_str)
 }
 
+/// The first operand, with every flag's value skipped.
+fn positional(args: &[String]) -> Option<&str> {
+    let mut index = 0;
+    while index < args.len() {
+        let arg = args[index].as_str();
+        if VALUE_FLAGS.contains(&arg) {
+            index += 2;
+            continue;
+        }
+        if arg.starts_with('-') && arg.len() > 1 {
+            index += 1;
+            continue;
+        }
+        return Some(arg);
+    }
+    None
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|arg| arg == "--help" || arg == "-h") {
         println!(
             "usage: termux2avm <recipes-dir> --plan <plan.json> --scripts <dir>\n\
+             \x20      [--tiers <tiers.json> --tier <n>]\n\
              \n\
              Reads every <recipes-dir>/<package>/build.sh (and its\n\
              *.subpackage.sh files) and writes a deterministic stdenv.build\n\
-             plan plus one stage script per derivation."
+             plan plus one stage script per derivation. With --tiers/--tier,\n\
+             only that tier's members and their transitive dependencies are\n\
+             emitted; members with no recipe are reported, not dropped."
         );
         return ExitCode::SUCCESS;
     }
@@ -38,27 +61,39 @@ fn main() -> ExitCode {
 }
 
 fn run(args: &[String]) -> Result<serde_json::Value, String> {
-    let positional = |name: &str| -> Option<&str> { flag(args, name) };
-    let recipes = args
-        .iter()
-        .enumerate()
-        .filter(|(index, arg)| {
-            !arg.starts_with('-')
-                && !matches!(
-                    args.get(index.wrapping_sub(1)).map(String::as_str),
-                    Some("--plan" | "--scripts")
-                )
-        })
-        .map(|(_, arg)| arg.as_str())
-        .next()
-        .ok_or_else(|| "needs a recipes directory".to_string())?;
-    let plan = positional("--plan")
+    let recipes = positional(args).ok_or_else(|| "needs a recipes directory".to_string())?;
+    let plan = flag(args, "--plan")
         .ok_or_else(|| "--plan <plan.json> names the file to write".to_string())?;
-    let scripts =
-        positional("--scripts").ok_or_else(|| "--scripts <dir> names where stage scripts go".to_string())?;
+    let scripts = flag(args, "--scripts")
+        .ok_or_else(|| "--scripts <dir> names where stage scripts go".to_string())?;
 
     let translation =
         avm_termux::translate(&PathBuf::from(recipes)).map_err(|error| error.to_string())?;
+    let (translation, tier) = match (flag(args, "--tier"), flag(args, "--tiers")) {
+        (None, None) => (translation, None),
+        (Some(number), Some(manifest)) => {
+            let text = std::fs::read_to_string(manifest)
+                .map_err(|error| format!("read {manifest}: {error}"))?;
+            let manifest = avm_termux::TierManifest::parse(&text)
+                .map_err(|error| error.to_string())?;
+            let number: u32 = number
+                .parse()
+                .map_err(|error| format!("--tier `{number}`: {error}"))?;
+            let selection = translation
+                .select_tier(&manifest, number)
+                .map_err(|error| error.to_string())?;
+            (
+                selection.translation,
+                Some(serde_json::json!({
+                    "manifest": manifest,
+                    "tier": number,
+                    "missing": selection.missing,
+                })),
+            )
+        }
+        (Some(_), None) => return Err("--tier needs --tiers <file>".to_string()),
+        (None, Some(_)) => return Err("--tiers needs --tier <n>".to_string()),
+    };
     translation
         .write(&PathBuf::from(plan), &PathBuf::from(scripts))
         .map_err(|error| error.to_string())?;
@@ -80,5 +115,6 @@ fn run(args: &[String]) -> Result<serde_json::Value, String> {
         "derivations": translation.derivations.len(),
         "subpackages": subpackages,
         "skipped_dependencies": translation.skipped_dependencies,
+        "tier": tier,
     }))
 }

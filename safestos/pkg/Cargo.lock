@@ -192,6 +192,7 @@ name = "avm-termux"
 version = "0.1.0"
 dependencies = [
  "avm-eval",
+ "serde",
  "serde_json",
  "tempfile",
 ]

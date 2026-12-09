@@ -1028,11 +1028,72 @@ pub struct PkgMeta {
     pub files: Vec<PkgFile>,
 }
 
+/// §3.2's `<26-char-b32>-<name>` slot name: base32 (lowercase, RFC 4648) of
+/// the first 16 digest bytes, the same 26 characters `build-chain` uses for a
+/// dependency's `$ORIGIN/../../<slot>/lib` hop. One function so the packager
+/// and the build wrapper cannot name the same tree differently.
+pub fn slot_dirname(tree_digest: &str, name: &str) -> Result<String, BuildError> {
+    let digest = tree_digest.as_bytes();
+    if digest.len() != 64 || !digest.iter().all(u8::is_ascii_hexdigit) {
+        return Err(BuildError::Spec(format!(
+            "`{tree_digest}` is not a 32-byte hex tree digest"
+        )));
+    }
+    if name.is_empty() || name.contains('/') || name.contains('\\') || name.contains('\0') {
+        return Err(BuildError::Spec(format!(
+            "`{name}` is not a single package name"
+        )));
+    }
+    const ALPHABET: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
+    let mut out = String::with_capacity(26);
+    let mut buffer: u32 = 0;
+    let mut bits = 0;
+    for index in 0..16 {
+        let byte = u8::from_str_radix(&tree_digest[index * 2..index * 2 + 2], 16)
+            .map_err(|e| BuildError::Spec(format!("tree digest: {e}")))?;
+        buffer = (buffer << 8) | byte as u32;
+        bits += 8;
+        while bits >= 5 {
+            bits -= 5;
+            out.push(ALPHABET[((buffer >> bits) & 0x1f) as usize] as char);
+        }
+    }
+    if bits > 0 {
+        out.push(ALPHABET[((buffer << (5 - bits)) & 0x1f) as usize] as char);
+    }
+    Ok(format!("{out}-{name}"))
+}
+
+/// The digest of a tree exactly as `build-chain` addresses an output: the
+/// canonical archive's BLAKE3, before any package metadata is added.
+pub fn tree_digest(root: &Path) -> Result<String, BuildError> {
+    let (archive, _, _) = canonical_archive(root)?;
+    Ok(archive_digest(&archive))
+}
+
+/// The canonical slot name for `root`, under `name` (the package's name).
+pub fn store_dirname(root: &Path, name: &str) -> Result<String, BuildError> {
+    slot_dirname(&tree_digest(root)?, name)
+}
+
 impl PkgMeta {
+    /// Fills `store_dirname` from the tree when the caller left it empty, and
+    /// leaves an explicit one alone: an archive staged before the slot scheme
+    /// existed keeps the name it was published under. A package built by this
+    /// crate starts with `store_dirname: String::new()` and gets the canonical
+    /// `<26-char-b32>-<name>` slot, the one the build wrappers target.
+    pub fn derive_store_slot(&mut self, root: &Path) -> Result<(), BuildError> {
+        if self.store_dirname.is_empty() {
+            self.store_dirname = store_dirname(root, &self.upstream_pkg)?;
+        }
+        Ok(())
+    }
+
     /// A metadata record with the fields a tree can be measured for filled in:
     /// `files` sorted by path with each digest computed from the bytes on
     /// disk. `prefix_mode` is the tree's own answer (any `/data/data/` string
-    /// makes it `pinned`), not a caller's claim.
+    /// makes it `pinned`), not a caller's claim. An empty `store_dirname` is
+    /// filled with the canonical slot (see [`Self::derive_store_slot`]).
     pub fn measure(root: &Path, mut meta: PkgMeta) -> Result<PkgMeta, BuildError> {
         let mut entries: BTreeMap<String, Entry> = BTreeMap::new();
         collect(root, root, &mut entries)?;
@@ -1059,6 +1120,7 @@ impl PkgMeta {
         }
         meta.prefix_mode = if pinned { "pinned" } else { "relocatable" }.to_string();
         meta.files = files;
+        meta.derive_store_slot(root)?;
         Ok(meta)
     }
 }
@@ -1095,7 +1157,9 @@ fn digest_file(path: &Path) -> Result<(String, bool), BuildError> {
 /// A canonical archive that also carries `meta` as its reserved entry, so the
 /// package's inventory travels with the bytes it describes.
 pub fn canonical_package(root: &Path, meta: &PkgMeta) -> Result<(Vec<u8>, usize, u64), BuildError> {
-    let json = serde_json::to_vec_pretty(meta)
+    let mut meta = meta.clone();
+    meta.derive_store_slot(root)?;
+    let json = serde_json::to_vec_pretty(&meta)
         .map_err(|e| BuildError::Spec(format!("package metadata: {e}")))?;
     let mut generated = BTreeMap::new();
     generated.insert(PKG_META_ENTRY.to_string(), json);
@@ -2288,6 +2352,48 @@ mod tests {
         // The archive's own bytes are untouched: expansion is a projection.
         let (again, _, _) = canonical_package(src.path(), &meta).unwrap();
         assert_eq!(again, archive);
+    }
+
+    /// §3.2: the packager names a tree's slot from the same digest and
+    /// base32 alphabet `build-chain` uses for its `$ORIGIN` hop, so the two
+    /// can never disagree about where a dependency lives.
+    #[test]
+    fn the_store_slot_is_derived_from_the_same_tree_digest_as_the_build_wrapper() {
+        assert_eq!(
+            slot_dirname(&"00".repeat(32), "openssl").unwrap(),
+            "aaaaaaaaaaaaaaaaaaaaaaaaaa-openssl"
+        );
+        assert_eq!(
+            slot_dirname(&"ff".repeat(32), "x").unwrap(),
+            format!("{}-x", "7".repeat(25) + "4")
+        );
+        assert_ne!(
+            slot_dirname(&"01".repeat(32), "x").unwrap(),
+            slot_dirname(&"02".repeat(32), "x").unwrap()
+        );
+        assert!(slot_dirname("not-a-digest", "x").is_err());
+        assert!(slot_dirname(&"00".repeat(32), "a/b").is_err());
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("f"), b"payload").unwrap();
+        let digest = tree_digest(dir.path()).unwrap();
+        assert_eq!(
+            store_dirname(dir.path(), "demo").unwrap(),
+            slot_dirname(&digest, "demo").unwrap()
+        );
+
+        // A package built with an empty slot gets the canonical one, and the
+        // archive carries it; an explicit slot (a legacy archive) is kept.
+        let mut meta = blank_meta();
+        meta.store_dirname = String::new();
+        let measured = PkgMeta::measure(dir.path(), meta).unwrap();
+        assert_eq!(measured.store_dirname, store_dirname(dir.path(), "x").unwrap());
+        let (archive, _, _) = canonical_package(dir.path(), &measured).unwrap();
+        assert_eq!(
+            read_package_meta(&archive).unwrap().store_dirname,
+            measured.store_dirname
+        );
+        assert_eq!(PkgMeta::measure(dir.path(), blank_meta()).unwrap().store_dirname, "dir-x");
     }
 
     fn blank_meta() -> PkgMeta {

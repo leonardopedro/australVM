@@ -3624,7 +3624,8 @@ fn cmd_build_chain(ctx: &Ctx, args: &[String]) -> Result<String, String> {
             // §3.2's relative slot name for the `$ORIGIN` hop this build's
             // wrapper emits: derived from the dependency's own tree digest, so
             // the same output always points at the same install slot.
-            let slot = slot_dirname(outcome.tree_digest(), dependency);
+            let slot = avm_exec::slot_dirname(outcome.tree_digest(), dependency)
+                .map_err(|e| format!("`{dependency}`: {e}"))?;
             dep_outputs.push((slot, outcome.out_dir().to_path_buf()));
             if runtime_supplier.is_none()
                 && outcome.out_dir().join("bin/sh").exists()
@@ -3792,36 +3793,6 @@ fn cmd_build_chain(ctx: &Ctx, args: &[String]) -> Result<String, String> {
         built.push((name.clone(), outcome));
     }
     Ok(envelope(&report).to_string())
-}
-
-/// The `<26-char-b32>-<name>` slot a package built to `tree_digest`
-/// occupies: base32 (lowercase, RFC 4648) of the first 16 digest bytes, the
-/// same 26 characters the store layout uses. The build wrapper's relative
-/// `$ORIGIN` hop and the installed slot are therefore one value.
-fn slot_dirname(tree_digest: &str, name: &str) -> String {
-    let mut bytes = [0u8; 16];
-    for (index, byte) in bytes.iter_mut().enumerate() {
-        let hex = tree_digest
-            .get(index * 2..index * 2 + 2)
-            .unwrap_or("00");
-        *byte = u8::from_str_radix(hex, 16).unwrap_or(0);
-    }
-    const ALPHABET: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
-    let mut out = String::with_capacity(26);
-    let mut buffer: u32 = 0;
-    let mut bits = 0;
-    for byte in bytes {
-        buffer = (buffer << 8) | byte as u32;
-        bits += 8;
-        while bits >= 5 {
-            bits -= 5;
-            out.push(ALPHABET[((buffer >> bits) & 0x1f) as usize] as char);
-        }
-    }
-    if bits > 0 {
-        out.push(ALPHABET[((buffer << (5 - bits)) & 0x1f) as usize] as char);
-    }
-    format!("{out}-{name}")
 }
 
 /// §3.2's temporary per-package sysroot: the union of the declared
@@ -5755,6 +5726,143 @@ mod tests {
             "b2",
             "the rebuilt stage ran the edited script inside the root"
         );
+    }
+
+    /// A host program by name, for tests that need a real compiler.
+    fn find_on_host_path(program: &str) -> Option<PathBuf> {
+        let path = std::env::var_os("PATH")?;
+        std::env::split_paths(&path)
+            .map(|dir| dir.join(program))
+            .find(|candidate| candidate.is_file())
+    }
+
+    /// Task 2.2 end to end: `build-chain` compiles a dependency through the
+    /// merged sysroot, links the dependent with the wrapper's relative
+    /// `$ORIGIN` RUNPATH, and the result runs once the two slots sit beside
+    /// each other as they will after install.
+    #[test]
+    fn build_chain_links_a_dependency_through_the_merged_sysroot() {
+        if find_on_host_path("cc").is_none() && find_on_host_path("gcc").is_none() {
+            eprintln!("SKIP (explained gap, not a pass): no `cc`/`gcc` on the host PATH");
+            return;
+        }
+        let ts = TempStore::new();
+        cmd_init(&ts.ctx).unwrap();
+        let scripts = ts._dir.path().join("scripts");
+        std::fs::create_dir_all(&scripts).unwrap();
+        write(
+            &scripts.join("base.sh"),
+            b"mkdir -p \"$out/share\"\nprintf 'base\n' > \"$out/share/base\"\n",
+        );
+        write(
+            &scripts.join("libfoo.sh"),
+            b"mkdir -p \"$out/lib\" \"$out/include\"\n\
+              cat > foo.h <<'EOF'\n\
+              int foo(void);\n\
+              EOF\n\
+              cat > foo.c <<'EOF'\n\
+              int foo(void) { return 7; }\n\
+              EOF\n\
+              cc -fPIC -shared -o \"$out/lib/libfoo.so\" foo.c\n\
+              cp foo.h \"$out/include/foo.h\"\n",
+        );
+        write(
+            &scripts.join("app.sh"),
+            b"mkdir -p \"$out/bin\"\n\
+              cat > app.c <<'EOF'\n\
+              #include <foo.h>\n\
+              #include <stdio.h>\n\
+              int main(void) { printf(\"%d\\n\", foo()); return 0; }\n\
+              EOF\n\
+              cc app.c -lfoo -o \"$out/bin/app\"\n",
+        );
+        let plan = ts._dir.path().join("plan.json");
+        std::fs::write(
+            &plan,
+            serde_json::json!({
+                "derivations": [
+                    {"name": "base", "version": "1", "builder_symbol": "stdenv.build",
+                     "dependencies": [], "sources": [], "env_vars": []},
+                    {"name": "libfoo", "version": "1", "builder_symbol": "stdenv.build",
+                     "dependencies": ["base"], "sources": [], "env_vars": []},
+                    {"name": "app", "version": "1", "builder_symbol": "stdenv.build",
+                     "dependencies": ["libfoo"], "sources": [], "env_vars": []},
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let work = ts._dir.path().join("work");
+        let text = cmd_build_chain(
+            &ts.ctx,
+            &[
+                plan.display().to_string(),
+                "--scripts".into(),
+                scripts.display().to_string(),
+                "--work".into(),
+                work.display().to_string(),
+            ],
+        )
+        .unwrap();
+        let report: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let stage = |name: &str| -> &serde_json::Value {
+            report["stages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|entry| entry["derivation"] == name)
+                .unwrap_or_else(|| panic!("no stage {name} in {text}"))
+        };
+
+        let app = work.join("stages/app/out/bin/app");
+        let bytes = std::fs::read(&app).unwrap();
+        let facts = avm_exec::audit(&bytes).unwrap();
+        let lib_slot =
+            avm_exec::slot_dirname(stage("libfoo")["tree_digest"].as_str().unwrap(), "libfoo")
+                .unwrap();
+        assert!(
+            facts.rpath.is_empty(),
+            "--enable-new-dtags must produce RUNPATH, not RPATH: {:?}",
+            facts.rpath
+        );
+        assert_eq!(
+            facts.runpath[..2],
+            [
+                "$ORIGIN/../lib".to_string(),
+                format!("$ORIGIN/../../{lib_slot}/lib"),
+            ],
+            "the wrapper must name its own lib and the dependency's slot: {:?}",
+            facts.runpath
+        );
+
+        // The install layout: app and its dependency in sibling slots. The
+        // merged sysroot is removed first, so only the relative hop can resolve
+        // the library (the host cc records its own absolute search dirs in
+        // RUNPATH, and that tree must not be what makes this pass).
+        std::fs::remove_dir_all(work.join("sysroots/app")).unwrap();
+        let install = tempfile::tempdir().unwrap();
+        let app_slot = avm_exec::slot_dirname(
+            stage("app")["tree_digest"].as_str().unwrap(),
+            "app",
+        )
+        .unwrap();
+        std::fs::create_dir_all(install.path().join(&app_slot).join("bin")).unwrap();
+        std::fs::create_dir_all(install.path().join(&lib_slot).join("lib")).unwrap();
+        std::fs::copy(&app, install.path().join(&app_slot).join("bin/app")).unwrap();
+        std::fs::copy(
+            work.join("stages/libfoo/out/lib/libfoo.so"),
+            install.path().join(&lib_slot).join("lib/libfoo.so"),
+        )
+        .unwrap();
+        let run = Command::new(install.path().join(app_slot).join("bin/app"))
+            .output()
+            .unwrap();
+        assert!(
+            run.status.success(),
+            "the dependency did not resolve at $ORIGIN: {}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&run.stdout), "7\n");
     }
 
     #[test]
@@ -9002,24 +9110,6 @@ cp '{plan}' "$PLAN"
             "the old link must resolve"
         );
         assert!(ts.ctx.prefix.join("profile/bin/new").exists());
-    }
-
-    /// The wrapper's `$ORIGIN` hop and the installed slot are one value: the
-    /// `<26-char-b32>-<name>` name is the store layout's, not a second scheme.
-    #[test]
-    fn the_dependency_slot_name_is_the_store_layouts_base32() {
-        assert_eq!(
-            slot_dirname(&"00".repeat(32), "openssl"),
-            "aaaaaaaaaaaaaaaaaaaaaaaaaa-openssl"
-        );
-        assert_eq!(
-            slot_dirname(&"ff".repeat(32), "x"),
-            format!("{}-x", "7".repeat(25) + "4")
-        );
-        assert_ne!(
-            slot_dirname(&"01".repeat(32), "x"),
-            slot_dirname(&"02".repeat(32), "x")
-        );
     }
 
     /// Task 2.2: dependency outputs merge into one sysroot, and the generated
