@@ -26,7 +26,7 @@ by a body that hands back the bare `Int64` the kernel computed — dropping the
 tag drops both hypotheses with it.
 
 The Rust side of the same leg is `crt_frame_parity_and_n12_controls` and the
-`rns_*` tile admissions in [hardware_bounds_validation.rs](../../../unfer/prob_kernel/tests/hardware_bounds_validation.rs);
+`rns_*` tile admissions in [hardware_bounds_validation.rs](../../../../unfer/prob_kernel/tests/hardware_bounds_validation.rs);
 the Why3 goals and their OCaml parity golden are pinned in
 [LiquidConstraints.ml](../../../lib/liquid/LiquidConstraints.ml) (`crt_goals`)
 against [crt-goals.txt](../../../lib/liquid/golden/crt-goals.txt).

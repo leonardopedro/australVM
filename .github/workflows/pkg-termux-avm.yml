@@ -24,6 +24,11 @@
 # `build-chain` cannot configure these packages cross. What avm-pkg contributes
 # is the rule: `avm-pkg audit --profile android-aarch64` judges every ELF in the
 # produced payloads, so a host or wrong-ABI image is red before publication.
+#
+# Triage starts in `docs/pkg-termux-avm.md`: it lists the job's steps in order,
+# what each one proves, and the message each one fails with, so a red run is
+# read against a written expectation. Dispatch it from the repo with
+# `GH_TOKEN=<pat> make dispatch-pkg-termux-avm`.
 name: pkg termux translation
 
 on:
@@ -236,13 +241,41 @@ jobs:
       # a recipe without a configure script skips it. Every config.log the
       # build left must therefore be an aarch64 Android configure run through
       # the NDK clang, or the build above did not do what it claims.
+      #
+      # Where that log lives is Termux's own variable, not a fixed path:
+      # `termux_step_setup_variables.sh` sets
+      # `TERMUX_PKG_BUILDDIR=$TERMUX_TOPDIR/$TERMUX_PKG_NAME/build` (TERMUX_TOPDIR
+      # defaults to `$HOME/.termux-build`), `termux_step_start_build.sh` moves it
+      # to `$TERMUX_PKG_SRCDIR` when `TERMUX_PKG_BUILD_IN_SRC=true`, and
+      # `termux_step_setup_toolchain.sh` moves it to `multilib-build` for the
+      # 32-bit pass. Recipes may also point it somewhere of their own inside the
+      # package's topdir. So search each package's topdir and only exclude the
+      # directories that are *not* the cross build: `host-build` (tools for the
+      # build machine — its configure is a host configure and must not be held to
+      # this), plus the cache and subpackage staging trees.
       - name: the configure was a cross configure
         run: |
           set -eu
           shopt -s nullglob
-          logs=("$HOME"/.termux-build/*/build/config.log)
+          top="${TERMUX_TOPDIR:-$HOME/.termux-build}"
+          if [ ! -d "$top" ]; then
+            echo "no build directory at $top; build-package.sh never ran" >&2
+            exit 1
+          fi
+          logs=()
+          for pkgdir in "$top"/*/; do
+            pkg="${pkgdir%/}"
+            # `_cache`, `_databackups`, `.built-packages`: build-farm state.
+            case "${pkg##*/}" in _*|.*) continue ;; esac
+            while IFS= read -r log; do
+              logs+=("$log")
+            done < <(find "$pkg" -name config.log -type f \
+              -not -path "$pkg/host-build/*" \
+              -not -path "$pkg/cache/*" \
+              -not -path "$pkg/subpackages/*" 2>/dev/null)
+          done
           if [ "${#logs[@]}" -eq 0 ]; then
-            echo "no package ran configure; the tier never exercised the cross toolchain" >&2
+            echo "no package ran configure under $top; the tier never exercised the cross toolchain" >&2
             exit 1
           fi
           for log in "${logs[@]}"; do
@@ -255,7 +288,7 @@ jobs:
               exit 1
             }
           done
-          echo "cross configure: ${#logs[@]} package(s)"
+          echo "cross configure: ${#logs[@]} config.log(s) under $top"
 
       - name: upload the aarch64 packages
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # actions/upload-artifact@v4
