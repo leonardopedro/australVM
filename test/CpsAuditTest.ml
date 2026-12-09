@@ -75,6 +75,42 @@ let test_forbidden_symbol_is_refused_wherever_it_is_nested _ =
       assert_bool "is LFI-2001"
         (Str.string_match (Str.regexp ".*LFI-2001.*") msg 0)
 
+(* L5: the table is load-bearing per *name*. Until this test, `clock_gettime`
+   was the only entry any test exercised, so dropping `svc` — the entry the
+   plan cites for "a forbidden name with no ISA flag behind it" — or
+   special-casing a name in the classifier would have left the suite green.
+   The loop walks the policy's own table, so it cannot drift from it; the two
+   `List.mem` checks pin that the names the plan quotes are still in it, which
+   a loop over the table alone would not notice. *)
+let contains hay needle =
+  try ignore (Str.search_forward (Str.regexp_string needle) hay 0); true
+  with Not_found -> false
+
+let test_every_forbidden_name_in_the_table_is_refused _ =
+  let policy = Cps_audit.default_policy () in
+  let table = policy.forbidden in
+  assert_bool "svc is in the forbidden table" (List.mem "svc" table);
+  assert_bool "clock_gettime is in the forbidden table"
+    (List.mem "clock_gettime" table);
+  List.iter
+    (fun sym ->
+      match Cps_audit.check ~module_name:"m" [ fn "run" (call sym) ] with
+      | Ok _ -> assert_failure (Printf.sprintf "%S was admitted" sym)
+      | Error msg ->
+          assert_bool (Printf.sprintf "%S is LFI-2001" sym)
+            (contains msg "LFI-2001");
+          assert_bool (Printf.sprintf "the diagnostic names %S" sym)
+            (contains msg sym))
+    table
+
+let test_an_unlisted_host_name_is_admitted _ =
+  (* The other direction: the loop above would also hold for a gate that
+     refused every external name. `uk_version` is ordinary and outside the
+     table, so deny-list mode has to admit it. *)
+  match Cps_audit.check ~module_name:"m" [ fn "run" (call "uk_version") ] with
+  | Ok _ -> ()
+  | Error msg -> assert_failure ("an unlisted name was refused: " ^ msg)
+
 let test_allowlist_mode_refuses_an_unlisted_call _ =
   let policy = { Cps_audit.allow = Some [ "uk_version" ]; forbidden = [] } in
   assert_error ~contains:"LFI-2002"
@@ -165,6 +201,10 @@ let suite =
          "internal calls are admitted" >:: test_internal_calls_are_admitted;
          "a nested forbidden call is refused"
          >:: test_forbidden_symbol_is_refused_wherever_it_is_nested;
+         "every forbidden name in the table is refused"
+         >:: test_every_forbidden_name_in_the_table_is_refused;
+         "an unlisted host name is admitted in deny-list mode"
+         >:: test_an_unlisted_host_name_is_admitted;
          "allowlist refuses an unlisted call"
          >:: test_allowlist_mode_refuses_an_unlisted_call;
          "allowlist admits a listed call"

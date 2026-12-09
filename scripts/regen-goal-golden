@@ -1,0 +1,99 @@
+#!/usr/bin/env bash
+# regen-goal-golden — re-pin a Liquid parity golden from the Rust leg.
+#
+# The goldens under `lib/liquid/golden/` are not this repository's emission:
+# each is `prob_kernel`'s, one `id<TAB>body` per goal, printed by an example in
+# `../unfer`. `lib/liquid/dune` generates the corresponding module
+# (`Tent2mGolden`, `CrtGolden`) from the file, and `test/LiquidVCTest.ml`
+# compares this leg's own goal set against it — so the figures have to be the
+# Rust leg's, and replacing them means asking that leg again rather than editing
+# the file. This script is that one command, for each goal set:
+#
+#   tent2m   `cargo run -p prob_kernel --example tent2m_goals`
+#            → lib/liquid/golden/tent2m-goals.txt (UL3, the Tent2M §8 bounds)
+#   crt      `cargo run -p prob_kernel --example crt_goals`
+#            → lib/liquid/golden/crt-goals.txt   (UL3b, the CRT guards)
+#
+# Usage: scripts/regen-goal-golden <tent2m|crt> [--check]
+#
+#   (no --check)   run the example and write the golden
+#   --check        run it and fail if the golden is stale, leaving the tree
+#                  alone (the shape the CI gate uses)
+#
+# `UNFER` overrides the sibling checkout's location (default: the repository
+# next to this one).
+set -euo pipefail
+
+ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+UNFER=${UNFER:-$(cd "$ROOT/.." && pwd)/unfer}
+
+usage() {
+  sed -n '2,24p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+}
+
+set_name=""
+check=0
+for arg in "$@"; do
+  case "$arg" in
+    tent2m | crt) set_name=$arg ;;
+    --check) check=1 ;;
+    -h | --help)
+      usage
+      exit 0
+      ;;
+    *)
+      echo "regen-goal-golden: unknown argument: $arg" >&2
+      exit 2
+      ;;
+  esac
+done
+
+case "$set_name" in
+  tent2m)
+    example=tent2m_goals
+    GOLDEN="$ROOT/lib/liquid/golden/tent2m-goals.txt"
+    ;;
+  crt)
+    example=crt_goals
+    GOLDEN="$ROOT/lib/liquid/golden/crt-goals.txt"
+    ;;
+  "")
+    echo "regen-goal-golden: no goal set named (tent2m or crt)" >&2
+    usage >&2
+    exit 2
+    ;;
+esac
+
+if [ ! -f "$UNFER/prob_kernel/Cargo.toml" ]; then
+  echo "regen-goal-golden: no prob_kernel at $UNFER (set UNFER to the checkout)" >&2
+  exit 1
+fi
+
+tmp=$(mktemp)
+trap 'rm -f "$tmp"' EXIT
+
+# The example prints the goal set and nothing else, so its stdout *is* the file.
+(cd "$UNFER" && cargo run -q -p prob_kernel --example "$example") >"$tmp"
+
+# A cargo that failed, or an example that printed nothing, must not blank the
+# golden: every line is `id<TAB>body` with both sides non-empty.
+goals=$(grep -c $'\t' "$tmp" || true)
+if [ "$goals" -eq 0 ]; then
+  echo "regen-goal-golden: the example emitted no \`id<TAB>body\` line" >&2
+  exit 1
+fi
+if ! awk -F'\t' 'NF < 2 || $1 == "" || $2 == "" { exit 1 }' "$tmp"; then
+  echo "regen-goal-golden: the example emitted a line that is not \`id<TAB>body\`" >&2
+  exit 1
+fi
+
+if [ "$check" -eq 1 ]; then
+  if ! diff -u "$GOLDEN" "$tmp"; then
+    echo "regen-goal-golden: the $set_name golden is stale; run scripts/regen-goal-golden $set_name" >&2
+    exit 1
+  fi
+  echo "regen-goal-golden: $set_name golden matches the Rust leg ($goals goal(s))"
+else
+  cp "$tmp" "$GOLDEN"
+  echo "regen-goal-golden: wrote $GOLDEN ($goals goal(s))"
+fi

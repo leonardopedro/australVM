@@ -33,7 +33,8 @@ device), and reconciled with
     (`avm-exec/src/bin/lfi-verify.rs`, `--selftest`), and
     `scripts/lfi-object-check` wired into `verify-invariants`.
   - **L6 / L7:** per-module `PROT_NONE`-guarded bump arena (`guard | arena | guard`,
-    `[limits] arena_bytes`, `LFI-6001`), exec'd worker `safestos/cranelift/src/bin/cps_worker.rs`
+    `[limits] arena_bytes`, `LFI-6001`), `[limits] allowlist` host policy over the
+    kernel grants (`LFI-6002`), exec'd worker `safestos/cranelift/src/bin/cps_worker.rs`
     (`isolation::call_exec`, fd 3 CPS, fd 4 fixed-base sealed memfd arena, fd 5
     result pipe, `LFI-7001`..`LFI-7004`), and `../termux-app` worker hardening
     (W^X, `PR_SET_SPECULATION_CTRL`, affinity, watchdog).
@@ -690,10 +691,39 @@ Done:
   its toy, and the two PC08 fragments. Their *statements* are byte-identical;
   only the pinned digests moved, which is what the gate's citation checks
   exist to make visible.
+- **The timer prohibition is closed, on the path this section's Blocked list
+  used to call name-gated only (recorded 2026-12-08).** Two layers, and both
+  refuse `cntvct_el0`/`pmccntr_el0`: the CPS *name* gate is
+  `lib/Cps_audit.ml`'s `forbidden_symbols`, which lists both counters beside
+  the libc clocks (`clock_gettime`, `gettimeofday`, `nanosleep`, …) and refuses
+  a call by name; the *instruction* gate is `verify.rs` property 4, which
+  refuses every `mrs`/`msr` register form over the whole code region, with the
+  three encodings pinned in
+  `verify.rs::a_system_register_access_in_the_text_is_refused` (`mrs x0,
+  cntvct_el0` 0xD53BE040, `mrs x0, pmccntr_el0` 0xD53B9D00, `msr cntvct_el0,
+  x0` 0xD51BE040). The scan runs over the cell **and** every provider before
+  `link_cells` (`loader.rs::
+  a_provider_with_a_supervisor_call_is_refused_before_linking`), so a helper
+  cannot carry the clock for an owner whose own text is clean. A name gate
+  cannot see a register read inside text the compiler emitted, which is what
+  the mask adds; the mask cannot see a call to a libc symbol, which is what
+  the name gate adds.
 Blocked:
-- SSBS and the `cntvct_el0`/`pmccntr_el0` prohibition have no seam in 0.138:
-  an emitted instruction is not expressible through the current CLIF, and the
-  CPS name gate is the only timer-side control today.
+- **SSBS: no seam in the JIT, and the seam that exists is not this layer's.**
+  cranelift-codegen 0.138's CLIF has no system-register write, so
+  `apply_isa_hardening` cannot ask the backend to raise `PSTATE.SSBS` the way
+  it asks the ISA builder for `use_bti`/`use_csdb`; the barrier this path does
+  emit is measured (`csdb` right after the `csel`, above). The kernel interface
+  is `prctl(PR_SET_SPECULATION_CTRL, PR_SPEC_STORE_BYPASS,
+  PR_SPEC_DISABLE_NOEXEC)`, and that attribute is **per-thread**: JIT'd module
+  code runs on whichever thread calls it, so setting it once at compile time
+  would cover the compiling thread and not the execution. The worker that owns
+  the executing thread applies it (`sandbox.harden` in
+  `../termux-app/openshell-android/src/sandbox.rs`, L7, reported as
+  `unsupported`/`refused` when the kernel will not). What stays unclaimed is
+  the in-process JIT path: its mitigation is the `csdb` after the clamp, not
+  SSBS, and calling that "hardened" would be the kind of claim this plan
+  exists to avoid.
 - `scripts/clif2mm0` and `clif_dump` still need the width/flag checks; the
   object digest certificate (`W5`) stays the drift alarm.
 Done (elevated, 2026-12-05):
@@ -841,6 +871,17 @@ Started (this revision):
   through `enter_jit`, and reads the cell — a raw call would clamp against
   whatever x21 last held. `verify-invariants` pins the trampoline, the
   `get_pinned_reg` read and `ModuleHost`'s use of `enter_jit` as wiring.
+Done (2026-12-09): **the offset half measured in the x21/base combination it is
+about.** `pinned_reg_entry_installs_the_arena_base`'s child now enters the same
+three boundary addresses as the immediate-base test — `base + limit`,
+`base + 2^32 + 8` and `base - 8` — through `enter_jit`, so the base is the value
+the entry installed in x21 rather than a `iconst` baked at emission, plus an
+out-of-region store. The expected value is the clamped base cell (11) in every
+case; a clamp that read a stale x21, or that trusted a 32-bit offset (which
+would read `base + 8`), returns 22. So the sentence below — the offset is not a
+bound — is now measured with the pinned base and not only derived from the
+immediate form. The masking claim itself stays arithmetic and is not a run:
+`uextend` of the low 32 bits of `2^32 + 8` is 8.
 Remaining:
 - `[x21, wN, uxtw]`: the base half is done, the offset half is **not a bound**
   (2026-12-08), so the software clamp stays. When the reservation is on the
@@ -851,7 +892,8 @@ Remaining:
   `[limits] arena_bytes` (8 MiB by default), so an offset of `2^32 + 8`
   truncates to 8 and names a cell *inside* the region. The three shapes that
   form would need a checked pass to catch are measured in
-  `sandbox_intrinsics_clamp_to_the_configured_region`: the byte at
+  `sandbox_intrinsics_clamp_to_the_configured_region` (immediate base) and in
+  `pinned_reg_entry_installs_the_arena_base`'s child (base in x21): the byte at
   `base + limit` (the limit is exclusive), `base + 2^32 + 8` (a legal 32-bit
   offset and far outside a 32-byte region, which the clamp redirects to the
   base rather than reading as its low word), and `base - 8` (a difference that
@@ -860,10 +902,22 @@ Remaining:
   of `2^32 + 8` is 8. CLIF also has no base+offset form that pins the base to
   x21, so the checked lowering keeps subtract / compare /
   `select_spectre_guard` until such a pass exists.
-- `svc` is forbidden by the CPS symbol gate (`Cps_audit` deny-list), not by
-  an ISA flag: cranelift has no setting that removes the instruction.
+- `svc` is unreachable for two measured reasons, and neither is an ISA flag.
+  The CPS opcode table has no `svc` (`ISA_REGISTRY` in
+  `safestos/cranelift/src/isa.rs`, mirrored by `mm0/isa.mm0` and held to it by
+  `test/CpsCodecTest.ml`), so no CPS byte can lower to the instruction; and the
+  symbol gate refuses the *names* — `svc`, `__svc`, `syscall`, `prctl`, … — as
+  `test/CpsAuditTest.ml`'s `every forbidden name in the table is refused`
+  measures: it walks `Cps_audit.default_policy ()`'s own table, requires
+  `LFI-2001` naming each entry, and admits an unlisted `uk_version` in the same
+  run so the loop cannot pass for a gate that refuses everything. Dropping
+  `svc` from the table fails that test (the loop alone would not notice, which
+  is why the name is also asserted present). A cranelift flag that removes the
+  instruction is not among those `hardened_flags()` sets
+  (`safestos/cranelift/src/lib.rs`), so a future opcode would need the name gate
+  plus a source-level check rather than a flag.
 
-### L6 — unfer manifest and host policy (arena and per-module regions done)
+### L6 — unfer manifest and host policy (arena, per-module regions and allowlist done)
 Done:
 - **The arena.** `cps::install_arena(bytes)` reserves one anonymous mapping
   (`MAP_NORESERVE`, page-rounded) and installs it both as the sandbox region
@@ -905,6 +959,22 @@ Done:
   `module::tests::a_hosted_module_cannot_disable_checked_memory`.
 - Fuel and the manifest decision are unchanged: `auth.rs` stays the principal
   for `uk_*`/`uz_*`/`rs_*`, and the LFI gate cannot grant what it denies.
+- `[limits] allowlist = "<file>"` is host policy *over* that decision, not a
+  second grant list: the named file (relative to the module directory) holds
+  one kernel symbol per line, `#` starts a comment, and it narrows `[grants]
+  kernel`/`zenodo` to the intersection. A grant the file omits refuses the
+  load (`LFI-6002` naming the omitting file and each dropped symbol) rather
+  than being dropped, so a typo in the file cannot read as a denied symbol; a
+  symbol the file names but the manifest did not grant stays ungranted; a
+  missing or empty file is an error rather than "no policy" or "allow
+  nothing". `ModuleHost::load` and `swap` apply it to the engine they install
+  (`module::restrict_kernel_grants`), and `modhost authorize` applies the same
+  file to its one-symbol decision. Tests:
+  `module::tests::the_allowlist_file_narrows_kernel_grants` (parsing, the
+  narrowing, the refusal naming only the omitted grant, the missing and empty
+  file) and `tests/module_tests.rs::the_allowlist_file_gates_a_loaded_module`
+  (a real load refused, then admitted once the file names the grant; removing
+  the load-time call makes it panic).
 Remaining:
 - Address-space isolation is L7's `[limits] isolate = "process"` (see §L7), not
   something per-module regions can give alone: the guards make a region's own
@@ -922,8 +992,6 @@ Remaining:
   the mapping is exactly that size, so the budget is also the region.
 - The wall-clock watchdog (SIGKILL of the isolated worker) as the backstop for
   fuel bugs is still L7's: `AVM_FUEL_BUDGET` bounds iterations, not time.
-- Optionally an allowlist file in `[limits]`; `modhost` reports the decision
-  today through its own manifest output.
 
 ### L7 — termux-app isolated worker
 Reuse `OpenShellSandboxService`'s pattern (isolated UID, SELinux

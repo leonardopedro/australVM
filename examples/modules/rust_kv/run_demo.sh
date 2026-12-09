@@ -25,6 +25,14 @@ BRIDGE="${BRIDGE:-$ROOT/safestos/cranelift/target/release/libaustral_cranelift_b
 UMBRELLA="${UMBRELLA:-$ROOT/umbrella/target/debug/umbrella}"
 SCRATCH="$(mktemp -d "${TMPDIR:-/tmp}/rust-kv.XXXXXX")"
 KEEP="${KEEP:-0}"
+# `--offline` is this development host's default: a crates.io index refresh
+# never completes here, while the same build offline finishes. A CI runner has
+# no warm registry on a cold cache, so offline resolution there fails with
+# "no matching package named `libc` found" and reports this case as a gap.
+# `CARGO_FLAGS` is therefore defined-but-empty in CI (see
+# `.github/workflows/build-and-test.yml`), and the `-` form is load-bearing:
+# `:-` would treat empty as unset and put `--offline` back on a cold runner.
+CARGO_FLAGS="${CARGO_FLAGS---offline}"
 
 cleanup() {
     if [ "$KEEP" = "1" ]; then
@@ -51,7 +59,8 @@ command -v rustc >/dev/null 2>&1 && rustc --version >/dev/null 2>&1 \
 command -v sha256sum >/dev/null 2>&1 \
     || missing "sha256sum is not on PATH"
 if [ ! -x "$UMBRELLA" ]; then
-    cargo build --offline --manifest-path "$ROOT/umbrella/Cargo.toml" --bin umbrella \
+    # shellcheck disable=SC2086 # CARGO_FLAGS is a deliberately split flag list
+    cargo build $CARGO_FLAGS --manifest-path "$ROOT/umbrella/Cargo.toml" --bin umbrella \
         || missing "umbrella could not be built (cargo/rustc unusable)"
 fi
 export LD_LIBRARY_PATH="$(dirname "$BRIDGE"):$ROOT${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"

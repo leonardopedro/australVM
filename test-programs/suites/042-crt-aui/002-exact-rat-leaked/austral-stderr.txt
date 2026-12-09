@@ -1,0 +1,35 @@
+{
+  "module": "SirkCrt",
+  "kind": "Declaration Error",
+  "text": [
+    { "type": "text", "content": "The interface declaration for " },
+    { "type": "code", "content": "exactCrtRat" },
+    { "type": "text", "content": " and its implementation " },
+    { "type": "text", "content": "have different return types" }
+  ],
+  "span": {
+    "filename": "test-programs/suites/042-crt-aui/002-exact-rat-leaked/SirkCrt.aui",
+    "startp": { "line": 50, "column": 124 },
+    "end": { "line": 51, "column": 95 }
+  },
+  "context": [
+    [
+      48,
+      "    function crtFrame(channels: Int64, range: Int64, scale: Int64): CrtFrame;"
+    ],
+    [ 49, "" ],
+    [
+      50,
+      "    pragma Liquid_Requires(Contract => \"den > 0 && scale > 0 && quantInt >= 0 && 2 * scale * quantInt + den < range * den\");"
+    ],
+    [
+      51,
+      "    function exactCrtRat(quantInt: Int64, den: Int64, scale: Int64, range: Int64): ExactCrtRat;"
+    ],
+    [ 52, "" ],
+    [
+      53,
+      "    pragma Liquid_Requires(Contract => \"den > 0 && quotient >= 0 && den * quotient == scale\");"
+    ]
+  ]
+}
