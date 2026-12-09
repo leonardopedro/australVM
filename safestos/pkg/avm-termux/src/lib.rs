@@ -430,6 +430,12 @@ pub fn translate_all(roots: &[PathBuf]) -> Result<Translation, Error> {
 /// script keeps the fallback it always had.
 const TERMUX_STEP_LIB: &str = r##"if [ -n "${AVM_TERMUX_SCRIPTDIR:-}" ]; then
     export TERMUX_SCRIPTDIR="$AVM_TERMUX_SCRIPTDIR"
+    # `scripts/properties.sh` resolves its own root from this and refuses a
+    # value that is not a checkout, so it is derived, never passed through.
+    export TERMUX_PKGS__BUILD__REPO_ROOT_DIR="$AVM_TERMUX_SCRIPTDIR"
+    # `termux_step_start_build` re-reads the recipe from this path.
+    : "${TERMUX_PKG_BUILDER_SCRIPT:=$TERMUX_PKG_BUILDER_DIR/build.sh}"
+    export TERMUX_PKG_BUILDER_SCRIPT
     : "${TERMUX_ON_DEVICE_BUILD:=false}"
     : "${TERMUX_APP_PACKAGE:=com.termux}"
     export TERMUX_ON_DEVICE_BUILD TERMUX_APP_PACKAGE
@@ -437,6 +443,11 @@ const TERMUX_STEP_LIB: &str = r##"if [ -n "${AVM_TERMUX_SCRIPTDIR:-}" ]; then
         scripts/build/termux_error_exit.sh \
         scripts/build/termux_download.sh \
         scripts/build/termux_step_setup_variables.sh \
+        scripts/build/termux_step_handle_buildarch.sh \
+        scripts/build/termux_step_start_build.sh \
+        scripts/build/termux_step_setup_build_folders.sh \
+        scripts/build/termux_step_create_timestamp_file.sh \
+        scripts/build/termux_step_override_config_scripts.sh \
         scripts/build/termux_extract_dep_info.sh \
         scripts/build/termux_download_deb_pac.sh \
         scripts/build/termux_step_get_dependencies.sh \
@@ -444,15 +455,41 @@ const TERMUX_STEP_LIB: &str = r##"if [ -n "${AVM_TERMUX_SCRIPTDIR:-}" ]; then
         scripts/build/termux_step_setup_toolchain.sh \
         scripts/build/configure/termux_step_configure.sh \
         scripts/build/termux_step_make.sh \
-        scripts/build/termux_step_make_install.sh; do
+        scripts/build/termux_step_make_install.sh \
+        scripts/properties.sh; do
         if [ ! -f "$TERMUX_SCRIPTDIR/$lib" ]; then
             echo "termux2avm: $lib is missing under $TERMUX_SCRIPTDIR" >&2
             exit 1
         fi
         . "$TERMUX_SCRIPTDIR/$lib"
     done
-    # The library computes the device prefix and build directories; this stage
-    # owns its own, so they are re-asserted after it has run.
+fi
+"##;
+
+/// The setup steps `build-package.sh` runs before the steps a stage calls, in
+/// its order. `termux_step_setup_variables` is a *function*: sourcing the file
+/// only defines it, so without these calls `TERMUX_HOST_PLATFORM`,
+/// `TERMUX_ARCH_BITS` and the toolchain wrappers never exist and
+/// `termux_step_configure` dies on the first variable it reads. The recipe is
+/// sourced first because these steps read the `TERMUX_PKG_*` it sets.
+///
+/// `termux_step_get_source` and `termux_step_get_dependencies` are deliberately
+/// not called: build-chain unpacks the plan's sources and threads each
+/// dependency's output itself. Everything after this stage's paths are
+/// re-asserted is the layout the library computed, with only the prefix, build
+/// dir and source dir belonging to this stage.
+const TERMUX_STEP_SETUP: &str = r##"if [ -n "${AVM_TERMUX_SCRIPTDIR:-}" ]; then
+    # Before the calls as well as after: the toolchain step links `sh` into the
+    # prefix, and the device prefix does not exist here.
+    export TERMUX_PREFIX="$out"
+    mkdir -p "$TERMUX_PREFIX/bin"
+    termux_step_setup_variables
+    # `termux_step_handle_buildarch` is device bookkeeping (it writes
+    # /data/TERMUX_ARCH and swaps /data/data), so it is not called here: this
+    # stage has no device filesystem, and it carries one arch per plan.
+    termux_step_start_build
+    termux_step_override_config_scripts
+    termux_step_setup_toolchain
     export TERMUX_PREFIX="$out"
     export TERMUX_PKG_BUILDDIR="$PWD"
     export TERMUX_PKG_SRCDIR="$PWD/src"
@@ -505,8 +542,11 @@ fn package_script(
     out.push_str(
         "set -a\n\
          . \"$TERMUX_PKG_BUILDER_DIR/build.sh\"\n\
-         set +a\n\
-         command -v termux_step_make >/dev/null 2>&1 || termux_step_make() {\n\
+         set +a\n",
+    );
+    out.push_str(TERMUX_STEP_SETUP);
+    out.push_str(
+        "command -v termux_step_make >/dev/null 2>&1 || termux_step_make() {\n\
              make -j\"${TERMUX_PKG_MAKE_PROCESSES:-1}\"\n\
          }\n\
          command -v termux_step_make_install >/dev/null 2>&1 || termux_step_make_install() {\n\
@@ -1037,6 +1077,28 @@ mod tests {
             app.script
                 .contains("scripts/build/termux_step_setup_variables.sh"),
             "{}",
+            app.script
+        );
+        // The definitions are not the layout: the setup steps must be called
+        // after the recipe, or no TERMUX_HOST_PLATFORM exists to configure with.
+        for call in [
+            "termux_step_setup_variables",
+            "termux_step_start_build",
+            "termux_step_setup_toolchain",
+        ] {
+            let at = app
+                .script
+                .find(&format!("    {call}\n"))
+                .unwrap_or_else(|| panic!("{call} is not called: {}", app.script));
+            let recipe = app
+                .script
+                .find(". \"$TERMUX_PKG_BUILDER_DIR/build.sh\"")
+                .expect("the recipe is sourced");
+            assert!(recipe < at, "{call} must run after the recipe is sourced");
+        }
+        assert!(
+            app.script.contains("export TERMUX_PREFIX=\"$out\""),
+            "the stage re-asserts its own prefix: {}",
             app.script
         );
         let library = app
