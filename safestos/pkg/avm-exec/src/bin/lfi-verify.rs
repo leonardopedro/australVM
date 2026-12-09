@@ -351,6 +351,28 @@ fn fixtures() -> Vec<Fixture> {
             vec![],
             Expect::Refuse("drps"),
         ),
+        // An indirect branch names no address in its encoding, so the two
+        // registers whose contents this tree defines are the part of that form
+        // the scan can refuse: `x21` is the sandbox base L5 installs at entry
+        // (`enable_pinned_reg`, set by `enter_jit_in`), an arena mapping the
+        // cell may write and never execute, and `x18` is the platform register
+        // the JIT's register environment reserves.
+        single(
+            "branch-through-arena-base",
+            "aarch64",
+            &[BTI_C, 0xD61F_02A0], // br x21
+            vec![],
+            vec![],
+            Expect::Refuse("br x21"),
+        ),
+        single(
+            "branch-through-platform-register",
+            "aarch64",
+            &[BTI_C, 0xD61F_0240], // br x18
+            vec![],
+            vec![],
+            Expect::Refuse("br x18"),
+        ),
         single(
             "unpadded-entry",
             "aarch64",

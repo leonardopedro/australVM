@@ -154,19 +154,35 @@ device), and reconciled with
     other word in the class is refused with its encoding. Measured the same
     day: `verify.rs::the_branch_register_group_admits_only_calls_and_returns`
     admits `br x0`/`blr x16`/`ret` and refuses `eret`/`drps` by name;
-    `lfi-verify --selftest` now holds **19 cases (6 admitted, 13 refused)**
-    with three new fixtures (`indirect-branch-calls`, `eret-in-text`,
-    `drps-in-text`), and `scripts/lfi-aarch64-crosscheck` classifies both
-    exception returns as forbidden on its own (`compared=16 clean=7
-    forbidden=7 leaves=2`, plus the real `examples/lfi-ring` cell still clean,
-    so the new refusal does not hit emitted text). Negative control measured in
-    place: with the class condition replaced by `if false` the new test fails
-    (the file restored from a copy, digest re-checked). What remains of
-    property 5 is the *indirect* branches, which carry no immediate — the
-    argument there is the landing pads plus the sandbox mapping, which `cps.rs`
-    arms `PROT_READ | PROT_WRITE` and never executable, so a `br` into
-    module-written words faults on fetch; the cell format still carries no
-    per-word target-free guarantee (see “Not claimed” under L4).
+    `lfi-verify --selftest` now holds **21 cases (6 admitted, 15 refused)**
+    with five new fixtures (`indirect-branch-calls`, `eret-in-text`,
+    `drps-in-text`, and the two below for the register bound), and
+    `scripts/lfi-aarch64-crosscheck` classifies them on its own
+    (`compared=18 clean=7 forbidden=9 leaves=2`, plus the real
+    `examples/lfi-ring` cell still clean, so neither refusal hits emitted
+    text). Negative control measured in place: with the class condition
+    replaced by `if false` the new test fails (the file restored from a copy,
+    digest re-checked).
+  - **L4 (indirect branches bounded by register, 2026-12-09):** `br`, `blr` and
+    `ret` name no address, so the scan cannot read their target — but the
+    contents of two registers *are* defined by this tree, and a branch through
+    either is refused **by name**: `x21`, where L5's pinned register holds the
+    sandbox base at entry (`enter_jit_in`, `run_guest_in_arena`), so the target
+    is a non-executable arena mapping; and `x18`, the platform register the
+    JIT's register environment reserves and no lowering writes. Every other
+    register stays admitted (`blr x16` is what a veneer reads), so the check is
+    a named bound rather than a ban on the class. Measured the same day:
+    `verify.rs::an_indirect_branch_through_a_nameable_register_is_refused`
+    refuses `br`/`blr`/`ret x21` and `br`/`blr x18` with the form and the
+    register in the message, and still admits `br x0`/`blr x16`/`ret`; the two
+    fixtures (`branch-through-arena-base`, `branch-through-platform-register`)
+    are refused by `--selftest`, and the crosscheck's own disassembler calls
+    `br`/`blr`/`ret` through `x18`/`x21` forbidden and still agrees with the
+    scan on every comparable fixture. Negative control measured in place: with
+    `x21`'s arm renumbered to a register the check never sees, the new test
+    fails (the file restored from a copy, digest `f35892d3…` re-checked). This
+    bounds the *spelling* and not the register's provenance — `mov x9, x21; br
+    x9` is still admitted — which is what “Not claimed” under L4 now says.
   - **L7 (staging built 2026-12-07; executor built 2026-12-08):** linking
     Rust+`cap-std` + Austral `.avm` cells into `cps_worker` + `avm-exec`
     `linker.rs`. The linker and provider admission are built and tested in
@@ -862,25 +878,29 @@ Done (elevated, 2026-12-05):
   barrier/immediate words and the branch targets are read the same way by an
   independent decoder; it does not prove the mask exhaustive over every
   system-register encoding.
-- Not claimed: property 5 decodes only *direct* branches. `br`/`blr` name their
-  target in a register, so no immediate tells the verifier where they go; what
-  bounds them is that the text carries no supervisor call (property 4, every
-  byte of it), every entry is a `bti c` landing pad (property 1), and a cell has
-  no capability that computes another mapping's address — the linker patches
-  absolute provider addresses into the relocated copy, not into words the
-  module can name. The group they belong to **is** checked: since 2026-12-09
-  every word of the branch-register class is either `br`/`blr`/`ret` or a
-  refusal (`eret`/`drps` by name, anything else by encoding), so an indirect
-  branch is a form the scan admitted rather than a word it never read. The
-  second bound is the mapping: the sandbox `cps.rs` arms is
-  `PROT_READ | PROT_WRITE`, never executable, so a branch into module-written
-  words faults on fetch instead of running them. That is the argument, not a
-  decode, and the plan states it as such.
+- Not claimed: property 5 does not *track* what an indirect branch reads. The
+  register bound above is a bound on the spelling: `x18` and `x21` are refused
+  by name, but a cell that copies `x21` into `x9` first, or loads the base from
+  its own data, branches through a register the decode cannot attribute and is
+  admitted. What bounds those is the rest of the tier: the text carries no
+  supervisor call (property 4, every byte of it), every entry is a `bti c`
+  landing pad (property 1), a cell has no capability that computes another
+  mapping's address — the linker patches absolute provider addresses into the
+  relocated copy, not into words the module can name — and the sandbox
+  `cps.rs` arms is `PROT_READ | PROT_WRITE`, never executable, so a branch into
+  module-written words faults on fetch instead of running them. The group
+  itself **is** checked: since 2026-12-09 every word of the branch-register
+  class is either `br`/`blr`/`ret` or a refusal (`eret`/`drps` by name,
+  anything else by encoding), so an indirect branch is a form the scan admitted
+  rather than a word it never read. That is the argument, not a decode, and the
+  plan states it as such.
 Blocked:
-- Register-indirect branches (`br`/`blr`) are not decoded, per “Not claimed”
-  above; closing them needs a feature the cell format does not carry (a
-  per-word target-free guarantee, e.g. hardware BTI on every byte or a sandbox
-  that faults a branch outside `PROT_BTI`-mapped text), not another mask.
+- Register-indirect branches (`br`/`blr`) are not tracked, per “Not claimed”
+  above: the two registers whose contents this tree defines are refused, but
+  the value's provenance is not. Closing that needs a feature the cell format
+  does not carry (a per-word target-free guarantee, e.g. hardware BTI on every
+  byte or a sandbox that faults a branch outside `PROT_BTI`-mapped text) or a
+  checked pass that tracks the copies — not another mask.
 
 ### L5 — LFI register/ABI adaptation (started)
 **Decision (2026-12-03): neither A nor B as stated — use Cranelift's own

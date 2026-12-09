@@ -4466,6 +4466,10 @@ check "LFI: the loader admits a .avm cell through lfi-verify before relocating i
         && grep -q '0xD69F_03E0 => Some(\"eret\")' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
         && grep -q '0xD6BF_03E0 => Some(\"drps\")' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
         && grep -q 'fn the_branch_register_group_admits_only_calls_and_returns' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'fn an_indirect_branch_through_a_nameable_register_is_refused' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'an address this scan never admitted' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q '"branch-through-arena-base"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q '"branch-through-platform-register"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
         && grep -q '"eret-in-text"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
         && grep -q '"drps-in-text"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
         && grep -q '"indirect-branch-calls"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \

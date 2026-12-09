@@ -278,7 +278,9 @@ fn forbid_supervisor_calls(view: &CellView<'_>, arch: &str) -> Result<(), String
                 // Both are UNDEFINED at EL0; refusing them keeps the "no
                 // supervisor instruction" claim a property of the scan. Every
                 // other word in the class is refused with its encoding, so a
-                // form nobody listed is not admitted by default.
+                // form nobody listed is not admitted by default. What the three
+                // admitted forms read is bounded too, where a register's
+                // contents can be named (see the `x18`/`x21` case below).
                 if word >> 25 == 0x6B {
                     let named = match word {
                         0xD69F_03E0 => Some("eret"),
@@ -289,6 +291,41 @@ fn forbid_supervisor_calls(view: &CellView<'_>, arch: &str) -> Result<(), String
                     let call =
                         matches!(word & 0xFFFF_FC1F, 0xD61F_0000 | 0xD63F_0000 | 0xD65F_0000)
                             && (word >> 5) & 0x1F != 31;
+                    if call {
+                        // An indirect branch reads a register, not an
+                        // immediate, so the scan sees no address to check. Two
+                        // registers can still be named from this tree's own
+                        // conventions instead of guessed: x21 is where L5's
+                        // pinned register holds the sandbox base at entry
+                        // (`enter_jit_in` sets it), a non-executable arena
+                        // mapping, and x18 is the platform register the JIT's
+                        // register environment reserves and no lowering writes.
+                        // A branch through either is a jump to an address no
+                        // scan here ever admitted. Every other register stays
+                        // admitted: its contents are a value this decode cannot
+                        // see, and the landing pads are what bound those.
+                        let register = (word >> 5) & 0x1F;
+                        let why = match register {
+                            18 => Some(
+                                "x18 is the platform register this tree's register environment reserves",
+                            ),
+                            21 => Some(
+                                "x21 is where L5's pinned register holds the sandbox base at entry (a non-executable arena mapping)",
+                            ),
+                            _ => None,
+                        };
+                        if let Some(why) = why {
+                            let form = match word & 0xFFFF_FC1F {
+                                0xD61F_0000 => "br",
+                                0xD63F_0000 => "blr",
+                                _ => "ret",
+                            };
+                            return Err(refuse(format!(
+                                "{} contains `{form} x{register}` at offset {offset}: {why}, so the branch targets an address this scan never admitted",
+                                owner(offset)
+                            )));
+                        }
+                    }
                     if !call {
                         let refused = match named {
                             Some(name) => format!(
@@ -600,6 +637,62 @@ mod tests {
                 refused.contains(&format!("`{name}`")),
                 "{name}: the refusal must name the form: {refused}"
             );
+        }
+    }
+
+    /// The register an indirect branch reads is the one address in this class
+    /// the decode cannot see, so the two registers whose contents this tree
+    /// *can* name are refused: `x21` holds the sandbox base L5 installs at
+    /// entry, `x18` is the platform register. A branch through any other
+    /// register stays admitted — `x16` is what a veneer's `blr x16` reads — so
+    /// the check is a named bound, not a ban on indirect branches.
+    #[test]
+    fn an_indirect_branch_through_a_nameable_register_is_refused() {
+        for (word, form, register) in [
+            (0xD61F_02A0u32, "br", "x21"),
+            (0xD63F_02A0, "blr", "x21"),
+            (0xD65F_02A0, "ret", "x21"),
+            (0xD61F_0240, "br", "x18"),
+            (0xD63F_0240, "blr", "x18"),
+        ] {
+            let doc = avce(
+                "aarch64",
+                vec![AvceFn {
+                    name: "main".to_string(),
+                    body: padded_body(&[BTI_C, word, 0xD65F03C0]),
+                    relocs: Vec::new(),
+                }],
+                vec![],
+            );
+            let refused = verify_cell(&cell(&doc), &VerifyOptions::default())
+                .expect_err("a branch through the arena base or platform register has no target");
+            assert!(
+                refused.starts_with(LFI_VERIFY),
+                "{form} {register}: {refused}"
+            );
+            assert!(
+                refused.contains(&format!("`{form} {register}`")),
+                "{form} {register}: the refusal must name the form and register: {refused}"
+            );
+            assert!(
+                refused.contains("an address this scan never admitted"),
+                "{form} {register}: the refusal must say what it bounds: {refused}"
+            );
+        }
+        // The same opcode through a register the tree says nothing about is
+        // still admitted, so the bound cannot pass by refusing the class.
+        for word in [0xD61F_0200u32, 0xD63F_0200, 0xD65F_03C0] {
+            let doc = avce(
+                "aarch64",
+                vec![AvceFn {
+                    name: "main".to_string(),
+                    body: padded_body(&[BTI_C, word]),
+                    relocs: Vec::new(),
+                }],
+                vec![],
+            );
+            verify_cell(&cell(&doc), &VerifyOptions::default())
+                .unwrap_or_else(|error| panic!("{word:#010x}: {error}"));
         }
     }
 
