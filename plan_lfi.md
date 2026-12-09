@@ -1438,18 +1438,32 @@ would make it true, so the gap is specific rather than "UI work"):
   page's `head` — the layout `RingLayout`/`ring_push` install — refusing `-1`
   (layout/null page), `-2` (full), `-3` (tail past head) and `-4` (frame larger
   than the slot) without advancing `head`. The payload length is derived from
-  the grammar before a byte is written, so a `-4` never runs past the slot. No
-  CLI hands a module the host's page yet, so `examples/lfi-ring/RingFrameDemo.aum`
-  installs the control page `ipc::ring_init` would install in an allocated
-  region, pushes both frames, and decodes what it wrote — frame lengths (112
-  and 69), both tags, the node/kind/text/int productions, the slot headers and
-  `head == 2` — returning `ExitSuccess` only if every byte is the wire
-  `ui.rs` reads. It is a runnable suite case (`034-lfi-ring/003-push-a-tree`,
-  compiled to C and executed by `test-programs/runner.py`), not a compile-only
-  fixture. What this still does not measure is the host decoding the module's
-  page in one process: no deployment calls `ModuleHost::hand_ring_page` yet, so
-  the two halves agree on the bytes and each is tested, but the round trip
-  through one live mount remains the deployment's job.
+  the grammar before a byte is written, so a `-4` never runs past the slot.
+  `examples/lfi-ring/RingFrameDemo.aum` installs the control page
+  `ipc::ring_init` would install in an allocated region (it is a suite case
+  that runs without a host, and stays one), pushes both frames, and decodes
+  what it wrote — frame lengths (112 and 69), both tags, the node/kind/text/int
+  productions, the slot headers and `head == 2` — returning `ExitSuccess` only
+  if every byte is the wire `ui.rs` reads. It is a runnable suite case
+  (`034-lfi-ring/003-push-a-tree`, compiled to C and executed by
+  `test-programs/runner.py`), not a compile-only fixture.
+
+  Done (live mount, 2026-12-09): the round trip the paragraph above used to
+  leave to a deployment is measured through the host's own page API.
+  `tests/ipc.rs::the_host_mounts_the_tree_a_module_pushed_into_its_page` calls
+  `ModuleHost::hand_ring_page` (the page inside the module's arena, generation
+  5), pushes a description into **those bytes**, mounts with
+  `ModuleHost::mount_ui`, and requires the result to equal `ui::mount` of the
+  same tree — then pushes a patch and requires `patch_ui` to move the themed
+  `accent` and leave the pinned `fg` alone. A second mount on the emptied ring
+  is `LFI_UI_FRAME`, not an empty tree. Before this, the ring page was only
+  exercised against a `Vec<u8>` and `mount_ui`/`patch_ui` by nothing, so the
+  host half of the boundary was tested against a buffer rather than against the
+  page it hands out. Measured negative control: passing
+  `page.generation + 1` to `mount_from_ring` inside `mount_ui` (restored by
+  `git checkout`, digest re-checked) makes the test fail. `verify-invariants`
+  names it in the L10 pin. The case where a *deployment* hands the page to a
+  module entry is `modhost host --ring-page` (§L9).
 - **C. The renderer.** gpui-mobile / ratex / Bevy / smithay adapters are the host
   repository's work, not this plan's, and nothing here measures them. If a
   retained-tree crate is ever adopted it enters at this stage, vendored at a

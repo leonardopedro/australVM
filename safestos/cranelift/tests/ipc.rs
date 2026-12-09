@@ -109,6 +109,95 @@ fn the_host_hands_a_granted_module_its_ring_page() {
     assert!(stale.contains("run 7"), "{stale}");
 }
 
+/// L10 stage B through the host's own page: the tree a module pushed into the
+/// page `hand_ring_page` installed is the tree `mount_ui` mounts, and a patch on
+/// that page moves only the node and token the boundary allows. This is the
+/// round trip the plan called "the deployment's job" — before it, the ring page
+/// was only exercised by pushing bytes into a `Vec`, and `mount_ui`/`patch_ui`
+/// by nothing at all, so the host half of the UI boundary was tested against a
+/// buffer rather than against the page it hands out.
+#[test]
+fn the_host_mounts_the_tree_a_module_pushed_into_its_page() {
+    use austral_cranelift_bridge::module::{ModuleHost, ModuleManifest, RingPage};
+    use austral_cranelift_bridge::ui::{self, Element, Kind, Patch, Policy};
+
+    let _serial = serial();
+    let (base, _len) = arena();
+    let layout = ipc::RingLayout::new(4, 512);
+    let manifest = ModuleManifest::from_toml_str(
+        "[module]\nname = \"ui_mod\"\nversion = \"0.1.0\"\n\n[limits]\nipc = \"ring\"\n",
+    )
+    .expect("a ring manifest");
+    let mut host = ModuleHost::new();
+    host.set_ring_allowed(true);
+    let page = host
+        .hand_ring_page(&manifest, layout, 5)
+        .expect("a granted module gets a page");
+    assert!(
+        cps::arena_contains(base, page.base),
+        "the page {:#x} must sit in the module's arena at {base:#x}",
+        page.base
+    );
+
+    // The page as the module writes it. Each use takes a fresh slice because the
+    // module and the host are the same process here; the page itself is the one
+    // `hand_ring_page` allocated and returned only as this `RingPage`.
+    let page_bytes = |page: &RingPage, layout: ipc::RingLayout| -> &'static mut [u8] {
+        // SAFETY: `hand_ring_page` handed out exactly `layout.span()` bytes at
+        // `page.base` inside the installed arena, and the test holds the serial
+        // lock for as long as it reads or writes them.
+        unsafe { std::slice::from_raw_parts_mut(page.base as *mut u8, layout.span()) }
+    };
+
+    let policy = Policy::new().pinned("fg", 0x11).themed("accent");
+    let tree = Element::new(Kind::Panel)
+        .set("accent", 0x21)
+        .child(Element::new(Kind::Label).set("fg", 0x99));
+
+    // What the module's `pushDescribe` writes: the same frame, into the page the
+    // host just installed at its generation.
+    ipc::ring_push(
+        page_bytes(&page, layout),
+        layout,
+        &ui::describe_message(&tree),
+    )
+    .expect("a description fits the slot");
+
+    let mounted = host
+        .mount_ui(&page, &policy)
+        .expect("the host mounts what the module pushed");
+    assert_eq!(
+        mounted,
+        ui::mount(&tree, &policy).expect("the same tree mounts directly"),
+        "a ring mount through the host page must equal a direct mount"
+    );
+    assert_eq!(mounted.nodes().len(), 2);
+    // The frame is consumed, so a second mount has nothing to read and says so
+    // rather than mounting an empty tree.
+    let again = host
+        .mount_ui(&page, &policy)
+        .expect_err("an empty ring is not an empty mount");
+    assert!(again.starts_with(ui::LFI_UI_FRAME), "{again}");
+
+    // A patch travels the same page, addresses the id the mount issued, and
+    // moves only the token the host left themed.
+    ipc::ring_push(
+        page_bytes(&page, layout),
+        layout,
+        &ui::patch_message(&Patch::new(1).set("accent", 0x31).set("fg", 0x99)),
+    )
+    .expect("a patch fits the slot");
+    let patched = host
+        .patch_ui(&page, &mounted, &policy)
+        .expect("the host applies what the module pushed");
+    assert_eq!(patched.style.get("accent"), Some(&0x31));
+    assert_eq!(
+        patched.style.get("fg"),
+        Some(&0x11),
+        "a pinned token stays the host's through the host's own page"
+    );
+}
+
 /// Gate 1: "a ring message copies nothing" — the host's copy counter is the
 /// evidence. A port send is one copy and its receive is a second, so the same
 /// payload costs two on the mediated path and zero on the ring.
