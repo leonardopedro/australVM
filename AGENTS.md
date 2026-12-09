@@ -171,6 +171,23 @@ shell, so the `nix-shell -p python3 --run …` wrapper is part of each command:
   as an explained gap, never as a false failure.
 - `scripts/check-links` — relative markdown links resolve
   (CI: `.github/workflows/linkcheck.yml`).
+- `scripts/capstd-probe` — rebuilds the `cap-std 3.4.6` staticlib probe in a
+  scratch directory and asserts `avce-from-object`'s refusal (`aliases the same
+  range function`, no `.avce` written), after requiring the `ld -r`-merged
+  object to carry functions, TLS and writable/read-only allocatable sections.
+  A trivial object must translate in the same run, so "refused" cannot mean
+  "refuses everything"; `--selftest` requires an accepting stub and a
+  wrong-message stub to fail the check. It also measures the object's libc/std
+  surface (undefined symbols by seam, TLS/thread-local, GOT, writable bytes,
+  `.init_array`) and requires every class non-zero — the numbers behind "a
+  general libc/std sandbox would be needed" are re-derived, not quoted.
+  `--online` builds against a live registry (the CI job needs it; the default
+  stays `--offline` for a warm host) and the crate is pinned `=3.4.6`. Exit 0
+  refused-with-control, 1 a claim failed, 3 a missing tool or an unresolvable
+  `cap-std` (`[gap]`). Runs in CI (`.github/workflows/ci.yml`,
+  job `capstd-probe`, with `--selftest --online`). This is the measurement
+  behind the U26 cap-std limit, not a re-quote of the gitignored
+  `target/capstd-probe`.
 - `scripts/pkg-chain-report-check LOG_A LOG_B [--write DIR]` — the scheduled
   two-root chain job's assertions: the first log must be a build and the second
   a hydration at `work-a`/`work-b`, each stage's host and guest root must be its
@@ -214,6 +231,24 @@ shell, so the `nix-shell -p python3 --run …` wrapper is part of each command:
   how the 403 rate-limit wall appeared). The repo comes from `origin`.
   `python3` is not on the host PATH, so run it as
   `nix-shell -p python3 --run "scripts/ci-logs …"`.
+- `scripts/ci-artifact [NAME]` — downloads a GitHub Actions artifact through
+  the REST API and prints its files (`--dir` writes them instead), with
+  `GH_TOKEN` (or `GITHUB_TOKEN`) from the environment; a missing token is exit
+  2 with the export line, never an unauthenticated fallback. By default it
+  looks in the newest run on the current branch (`--repo OWNER/NAME`,
+  `--branch`, `--run <id>`, `--list`). `--all-runs` searches every run in the
+  repository via `/repos/{repo}/actions/artifacts`, whose `name` filter is an
+  exact match, and orders the response itself by `created_at` then `id` — the
+  endpoint does not return it sorted (measured 2026-12-09: the second
+  `capstd-probe` row was 43 s newer than the first, so taking the response
+  order fetches the older artifact). `--branch` narrows that search on
+  `workflow_run.head_branch`; `--run` together with `--all-runs` is a usage
+  error (exit 2). An expired or missing artifact is exit 1 and says to re-run
+  the job, since Actions keeps artifacts 90 days. `--selftest` pins the
+  newest-first sort (including the `id` tie-break), the branch filter and the
+  usage error with no token and no network, by driving `main` over a fixture
+  shaped like the endpoint's unsorted answer; mutating any one of them turns it
+  red.
 - `scripts/au2mm0` — reflects an Austral kernel's obligations to integer
   polynomials and decides them twice (symbolic expansion + exact sampling),
   refusing `div`/`float` as a gap. `emit` writes

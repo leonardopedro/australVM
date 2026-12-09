@@ -51,10 +51,20 @@ COMMANDS (implemented over the real subsystems):
   init                         create the store and prefix layout
   put <file> [--name N] [--version V] [--sign <seed-hex32>] [--drv <hex32>]
                                ingest a file as a cell; prints its manifest hash
+  audit <path>... --profile <name>
+                               judge every ELF under each file or directory
+                               against one profile, without installing it:
+                               a directory is walked, non-ELF files are
+                               counted and skipped, and any refusal names the
+                               file and exits 1. --profile is required: an
+                               Android payload accepted as `posix-generic`
+                               would skip exactly the rules it needs.
   get <manifest-hex> [-o FILE] [--hot-limit SZ]
                                hydrate through the ephemeral hot store
   stat <manifest-hex>          manifest as JSON
   install <manifest-hex> [--name N] [--prefix <dir>] [--profile <name>]
+        [--allow-signer KEY]... [--claim FILE --trust KEY...]
+        [--remote LOCATOR [--plan FILE]]
                                project a cell into the prefix (§11.2): the
                                payload under lib/avm/, an ELF payload into
                                bin/<name> at mode 0700 (audited against the
@@ -63,7 +73,37 @@ COMMANDS (implemented over the real subsystems):
                                under share/avm/, and a record in
                                etc/avm/installed.toml. A payload that the
                                profile would not start is refused before
-                               anything is projected.
+                               anything is projected. A canonical package
+                               archive installs isolated instead: unpacked
+                               into <prefix>/s/<dir>/ (Android) or
+                               <prefix>/pkg/<dir>/, verified against its
+                               own .avm-pkg-meta.json inventory, with
+                               @STORE_ROOT@/@SELF@ expanded on the copy and
+                               profile/bin linked at it. A signed manifest
+                               is always verified; --allow-signer also
+                               demands one of the listed ML-DSA-65 keys,
+                               and --claim runs the D24 gate (signature,
+                               epoch, freshness, evidence coverage) before
+                               anything is written. A package's `dep_dirs`
+                               are resolved and installed first: a slot
+                               already present satisfies its dependency,
+                               a stored manifest names one, and --remote
+                               resolves the rest through the repository
+                               (the `index/<name>` a push publishes, or
+                               the --plan that built the closure) before
+                               it is projected. `profile` points at an
+                               immutable generation switched with one
+                               rename, so a reader keeps the old view.
+  upgrade <manifest-hex> [same flags as install]
+                               install a package over one already installed
+                               under the same name: the new slot is
+                               projected and linked, then the previous
+                               slot and its profile/bin links are dropped
+  remove <name>                drop a package's slot, its profile/bin links
+                               and its record; a dependency slot nothing
+                               else references is pruned with it, and the
+                               store root and every other package are
+                               untouched
   store-stats                  cold-store counters as JSON
   hot-stats                    hot-store budget, dir, and scratch usage
   hot-bench [<manifest-hex>] [--size SZ] [--acquire N] [--fault-ins R]
@@ -117,12 +157,17 @@ COMMANDS (implemented over the real subsystems):
   build-chain <plan.json> --scripts <dir> [--target NAME]
         [--work <dir>] [--policy <cedar.txt>] [--hermetic]
         [--sysroot <dir>] [--tool-path <dir>]... [--bind SRC[:DST]]...
-        [--env KEY=VALUE]...
+        [--env KEY=VALUE]... [--audit-profile NAME]
                                run a plan dependency-first. Each stage's own
                                `sources` are fetched, and each dependency's
                                stored output archive is added as a source, so
                                `dependencies` is a real content-address edge,
-                               not just an ordering hint. A dependency's
+                               not just an ordering hint. A derivation's
+                               `source_urls` (a translated recipe's literal
+                               TERMUX_PKG_SRCURL/SHA256 pairs) are downloaded
+                               and refused unless they hash to the pin, then
+                               ingested and fed in as `sources`, so a Termux
+                               tree needs no manual checkout. A dependency's
                                output directory is bound at its built path
                                and exported as AVM_<NAME>_OUT.
                                The first dependency output carrying bin/sh
@@ -130,7 +175,12 @@ COMMANDS (implemented over the real subsystems):
                                unpacker: that is how stage 3's busybox
                                supplies `sh` and `tar` to stage 4, while
                                stages 1-3 use the host toolchain. The report
-                               names the supplier per stage.
+                               names the supplier per stage. A per-stage
+                               merged dependency sysroot and cc/ld wrappers
+                               emit relative `$ORIGIN` RUNPATH entries;
+                               --audit-profile makes every produced ELF
+                               fail-closed against that profile before its
+                               output is stored.
   build-derivation <plan.json> --name <derivation> --script <file>
         [--work <dir>] [--policy <cedar.txt>] [--hermetic]
         [--sysroot <dir>] [--tool-path <dir>]...
@@ -312,9 +362,11 @@ fn resolve_prefix(
     (PathBuf::from(profile.default_prefix()), "profile")
 }
 
-/// `--store`/`AVM_PKG_STORE` win; otherwise the store is `<prefix>/store`, so
-/// no command's result depends on the shell's cwd.
-fn resolve_store(explicit: Option<PathBuf>, prefix: &Path) -> PathBuf {
+/// `--store`/`AVM_PKG_STORE` win; otherwise the chunk store is
+/// `<prefix>/store` (§11.1), so no command's result depends on the shell's
+/// cwd. Package slots live beside it in the profile's own directory (§3.2),
+/// which is [`Target::store_root_for`] and deliberately not this path.
+fn resolve_store(explicit: Option<PathBuf>, prefix: &Path, _profile: Target) -> PathBuf {
     explicit.unwrap_or_else(|| prefix.join("store"))
 }
 
@@ -325,14 +377,12 @@ fn plan_prefix(cmd: &str, args: &[String]) -> Option<PathBuf> {
     if !matches!(cmd, "eval" | "lock" | "drv-hash" | "build") {
         return None;
     }
-    let path = flag(args, "--plan")
-        .map(str::to_string)
-        .or_else(|| {
-            positionals(args)
-                .into_iter()
-                .find(|p| p.ends_with(".json"))
-                .map(str::to_string)
-        })?;
+    let path = flag(args, "--plan").map(str::to_string).or_else(|| {
+        positionals(args)
+            .into_iter()
+            .find(|p| p.ends_with(".json"))
+            .map(str::to_string)
+    })?;
     let text = std::fs::read_to_string(&path).ok()?;
     let plan: serde_json::Value = serde_json::from_str(&text).ok()?;
     plan.get("prefix")
@@ -426,7 +476,7 @@ fn run(argv: &[String]) -> Result<Option<String>, i32> {
         plan_prefix(cmd, args),
         profile,
     );
-    let store_dir = resolve_store(store, &prefix);
+    let store_dir = resolve_store(store, &prefix, profile);
     let ctx = Ctx {
         store_dir,
         prefix,
@@ -437,8 +487,11 @@ fn run(argv: &[String]) -> Result<Option<String>, i32> {
     let result = match cmd.as_str() {
         "init" => cmd_init(&ctx),
         "put" => cmd_put(&ctx, args),
+        "audit" => cmd_audit(&ctx, args),
         "stat" => cmd_stat(&ctx, args),
         "install" => cmd_install(&ctx, args),
+        "upgrade" => cmd_upgrade(&ctx, args),
+        "remove" => cmd_remove(&ctx, args),
         "store-stats" => cmd_store_stats(&ctx),
         "hot-stats" => cmd_hot_stats(&ctx, args),
         "hot-bench" => cmd_hot_bench(&ctx, args),
@@ -568,6 +621,18 @@ fn ensure_layout(prefix: &Path) -> Result<(), String> {
 /// can be audited against the store it came from. A payload the profile would
 /// refuse is refused before anything is written.
 fn cmd_install(ctx: &Ctx, args: &[String]) -> Result<String, String> {
+    run_install(ctx, args, false)
+}
+
+/// `upgrade <manifest-hex>`: install a package over one already recorded under
+/// the same name. The new slot is projected and linked first, so a refused
+/// upgrade leaves the installed version working; only then is the previous
+/// slot — and the `profile/bin` links that pointed into it — dropped.
+fn cmd_upgrade(ctx: &Ctx, args: &[String]) -> Result<String, String> {
+    run_install(ctx, args, true)
+}
+
+fn run_install(ctx: &Ctx, args: &[String], upgrade: bool) -> Result<String, String> {
     let id_hex = *positionals(args)
         .first()
         .ok_or_else(|| "install needs a manifest hash".to_string())?;
@@ -580,21 +645,122 @@ fn cmd_install(ctx: &Ctx, args: &[String]) -> Result<String, String> {
         None => ctx.profile,
     };
     let store = open_store(ctx)?;
-    let manifest = store.get_manifest(&id).map_err(|e| e.to_string())?;
+
+    // §G5: a signature the manifest carries is always verified, and the
+    // signer/D24 policy is applied before anything is read out of the store
+    // or written into the prefix — a refused upgrade must leave the installed
+    // version exactly as it was.
+    let trust = trust_from(args)?;
+    let claim_report = match flag(args, "--claim") {
+        Some(path) => Some(verify_bundle_claim(args, path)?),
+        None => None,
+    };
+    // §3.2: a package archive names the slots its `$ORIGIN` hops reach in its
+    // own `dep_dirs`. With a repository (and the plan that built the closure)
+    // those slots are resolved and pulled before anything is projected.
+    let remote = match flag(args, "--remote") {
+        Some(_) => Some(pack_repo_from(args)?),
+        None => None,
+    };
+    if flag(args, "--plan").is_some() && remote.is_none() {
+        return Err(
+            "--plan resolves dependency slots through the repository, so it needs --remote"
+                .to_string(),
+        );
+    }
+    let manifest = match store.get_manifest(&id) {
+        Ok(manifest) => manifest,
+        Err(error) => match remote.as_ref() {
+            Some(repo) => hydrate_manifest(&store, repo, &id, &trust)?,
+            None => return Err(error.to_string()),
+        },
+    };
+    check_manifest_trust(&manifest, &trust)?;
     let name = flag(args, "--name")
         .map(str::to_string)
         .unwrap_or_else(|| manifest.name.clone());
-    let payload = store
-        .read_assembled(&manifest)
-        .map_err(|e| e.to_string())?;
+
+    // `upgrade` replaces what is recorded under this name, so the previous
+    // record is read before the install rewrites it.
+    let previous = if upgrade {
+        let current = std::fs::read_to_string(records_path(&prefix)).unwrap_or_default();
+        match installed_package(&current, &name) {
+            Some(found) => Some(found),
+            None => {
+                return Err(format!(
+                    "{name} is not installed here (installed: {}); use `install` for a first \
+                     installation",
+                    installed_names(&current)
+                ))
+            }
+        }
+    } else {
+        None
+    };
+
+    let payload = store.read_assembled(&manifest).map_err(|e| e.to_string())?;
+
+    // A canonical package archive installs into its own isolated slot under
+    // the store root (§3.2). A bare payload keeps the single-file projection
+    // below, so cells staged before the package format still install.
+    if let Ok(meta) = avm_exec::builder::read_package_meta(&payload) {
+        let directory = single_component(&meta.store_dirname)?;
+        // Dependencies first: the package links into `profile/bin` and its
+        // `$ORIGIN` hops must already resolve when it lands.
+        let plan = flag(args, "--plan").map(load_plan).transpose()?;
+        let dependencies = install_dependencies(
+            &prefix,
+            profile,
+            &store,
+            remote.as_ref(),
+            plan.as_ref(),
+            &trust,
+            &meta,
+        )?;
+        // The named package is what the user asked for: an explicit install.
+        let report = install_package(&prefix, profile, &manifest, &name, &payload, &meta, true)?;
+        let mut out: serde_json::Value =
+            serde_json::from_str(&report).map_err(|e| format!("{name}: install report: {e}"))?;
+        out["upgraded"] = serde_json::json!(upgrade);
+        out["dependencies"] = serde_json::Value::Array(dependencies);
+        if let Some((previous_dir, previous_root)) = previous {
+            if previous_dir != directory {
+                let (previous_slot, unlinked) =
+                    remove_projection(&prefix, profile, &previous_dir, Path::new(&previous_root))?;
+                out["previous"] = serde_json::json!({
+                    "store_dir": previous_slot.display().to_string(),
+                    "bin": unlinked,
+                });
+            } else {
+                // Same slot: the install replaced it in place.
+                out["previous"] = serde_json::Value::Null;
+            }
+        } else {
+            out["previous"] = serde_json::Value::Null;
+        }
+        // The old version's dependency closure is not the new one's: a slot
+        // only it referenced is pruned the same way `remove` prunes it.
+        if upgrade {
+            out["pruned"] = serde_json::Value::Array(prune_dependency_slots(&prefix, profile)?);
+        }
+        if let Some(claim) = claim_report {
+            out["claim"] = claim;
+        }
+        return Ok(out.to_string());
+    }
+    if upgrade {
+        return Err(format!(
+            "{name}: `upgrade` replaces an isolated package slot, and this cell is a single-file \
+             payload — install it instead"
+        ));
+    }
 
     // Audit before writing: a refused image must not leave a half-installed
-    // package behind.
+    // package behind. The role comes from the image itself, so a package that
+    // ships a `.so` is judged as a library rather than refused for having no
+    // entry point.
     let audit = if payload.starts_with(b"\x7fELF") {
-        Some(
-            elf_audit::check(&payload, profile)
-                .map_err(|e| format!("{name}: {e}"))?,
-        )
+        Some(elf_audit::check_auto(&payload, profile).map_err(|e| format!("{name}: {e}"))?)
     } else {
         None
     };
@@ -607,7 +773,8 @@ fn cmd_install(ctx: &Ctx, args: &[String]) -> Result<String, String> {
     if let Some(parent) = lib_path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
     }
-    std::fs::write(&lib_path, &payload).map_err(|e| format!("write {}: {e}", lib_path.display()))?;
+    std::fs::write(&lib_path, &payload)
+        .map_err(|e| format!("write {}: {e}", lib_path.display()))?;
 
     let mut bin_rel: Option<PathBuf> = None;
     if audit.is_some() {
@@ -651,7 +818,7 @@ fn cmd_install(ctx: &Ctx, args: &[String]) -> Result<String, String> {
         &share_rel,
     )?;
 
-    Ok(serde_json::json!({
+    let mut out = serde_json::json!({
         "prefix": prefix.display().to_string(),
         "profile": profile.name(),
         "name": name,
@@ -666,8 +833,11 @@ fn cmd_install(ctx: &Ctx, args: &[String]) -> Result<String, String> {
             "interp": a.interp,
             "page_align": a.page_align,
         })),
-    })
-    .to_string())
+    });
+    if let Some(claim) = claim_report {
+        out["claim"] = claim;
+    }
+    Ok(out.to_string())
 }
 
 /// Rewrites `<prefix>/etc/avm/installed.toml`, replacing a record with the
@@ -681,29 +851,1072 @@ fn record_install(
     bin_rel: Option<&Path>,
     share_rel: &Path,
 ) -> Result<(), String> {
-    let path = prefix.join("etc").join("avm").join("installed.toml");
+    let identity = hex(&manifest.identity_digest());
+    let mut record = Record::new("installed");
+    record.set_str("name", name);
+    record.set_str("version", &manifest.version);
+    record.set_str("identity", &identity);
+    record.set_str("lib", &lib_rel.display().to_string());
+    if let Some(bin) = bin_rel {
+        record.set_str("bin", &bin.display().to_string());
+    }
+    record.set_str("share", &share_rel.display().to_string());
+    rewrite_records(prefix, |current| {
+        let mut records = parse_records(current);
+        records.retain(|existing| {
+            !(existing.kind == "installed"
+                && existing.text("identity").as_deref() == Some(identity.as_str()))
+        });
+        records.push(record);
+        recompute_refcounts(&mut records);
+        Ok((render_records(&records), ()))
+    })
+}
+
+/// One path component, or a refusal: a `store_dirname` comes from a package's
+/// metadata, which is remote input, so it can never name a parent or a path.
+fn single_component(name: &str) -> Result<String, String> {
+    use std::path::Component;
+    let mut parts = Path::new(name).components();
+    match (parts.next(), parts.next()) {
+        (Some(Component::Normal(part)), None) => Ok(part.to_string_lossy().into_owned()),
+        _ => Err(format!(
+            "store directory `{name}` is not a single path component"
+        )),
+    }
+}
+
+/// `install` for a canonical package archive (§3.2): unpack into a staging
+/// slot beside its destination, verify the archive's own inventory, audit the
+/// ELF images for the profile, expand the placeholders on the projected copy,
+/// then swap the slot into place and point `profile/bin` at it.
+fn install_package(
+    prefix: &Path,
+    profile: Target,
+    manifest: &Manifest,
+    name: &str,
+    payload: &[u8],
+    meta: &avm_exec::builder::PkgMeta,
+    explicit: bool,
+) -> Result<String, String> {
+    use avm_exec::builder::{expand_placeholders, extract_canonical, PkgMeta};
+
+    let directory = single_component(&meta.store_dirname)?;
+    let store_root = profile.store_root_for(prefix);
+    let slot = store_root.join(&directory);
+    let staging = store_root.join(format!(".{directory}.staging"));
+    if staging.exists() {
+        std::fs::remove_dir_all(&staging)
+            .map_err(|e| format!("clear {}: {e}", staging.display()))?;
+    }
+    std::fs::create_dir_all(&staging).map_err(|e| format!("create {}: {e}", staging.display()))?;
+
+    let extracted = extract_canonical(&mut &payload[..], &staging)
+        .map_err(|e| format!("{name}: cannot unpack the package: {e}"))?;
+    let stored: &PkgMeta = extracted.meta.as_ref().unwrap_or(meta);
+    if stored.store_dirname != meta.store_dirname {
+        return Err(format!(
+            "{name}: the archive's own metadata names `{}`, the manifest's names `{}`",
+            stored.store_dirname, meta.store_dirname
+        ));
+    }
+
+    // The archive's inventory is the authority: a file that does not match
+    // its recorded digest is a corrupt or substituted package, and the
+    // staging directory is discarded rather than projected.
+    for file in &stored.files {
+        let path = staging.join(&file.path);
+        let bytes = std::fs::read(&path).map_err(|e| {
+            format!(
+                "{name}: {} is in the inventory but not the archive: {e}",
+                file.path
+            )
+        })?;
+        if bytes.len() as u64 != file.size {
+            return Err(format!(
+                "{name}: {} is {} bytes, the inventory records {}",
+                file.path,
+                bytes.len(),
+                file.size
+            ));
+        }
+        let digest = blake3::hash(&bytes).to_hex().to_string();
+        if digest != file.blake3 {
+            return Err(format!(
+                "{name}: {} does not hash to the inventory's digest",
+                file.path
+            ));
+        }
+    }
+
+    // Every image must satisfy the profile for the role it actually has, so
+    // a package shipping a 4 KiB-aligned arm64 binary is refused here rather
+    // than by the device's loader.
+    let mut audited = 0usize;
+    for file in &stored.files {
+        let path = staging.join(&file.path);
+        let mut magic = [0u8; 4];
+        let Ok(mut handle) = std::fs::File::open(&path) else {
+            continue;
+        };
+        if std::io::Read::read_exact(&mut handle, &mut magic).is_err() || magic != *b"\x7fELF" {
+            continue;
+        }
+        let bytes = std::fs::read(&path).map_err(|e| format!("{name}: {}: {e}", file.path))?;
+        elf_audit::check_auto(&bytes, profile)
+            .map_err(|e| format!("{name}: {}: {e}", file.path))?;
+        audited += 1;
+    }
+
+    // The stored bytes keep `@STORE_ROOT@`/`@SELF@`; the projected copy names
+    // the resolved root, which is what lets one artifact serve two prefixes.
+    let expanded = expand_placeholders(&staging, &store_root, &slot)
+        .map_err(|e| format!("{name}: cannot expand placeholders: {e}"))?;
+
+    if slot.exists() {
+        std::fs::remove_dir_all(&slot).map_err(|e| format!("replace {}: {e}", slot.display()))?;
+    }
+    if let Some(parent) = slot.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
+    }
+    std::fs::rename(&staging, &slot)
+        .map_err(|e| format!("move {} into place: {e}", staging.display()))?;
+
+    // `profile/bin` is the one flat directory a user (and a `#!` line) sees;
+    // every entry is a relative symlink into the package's own slot. The links
+    // live in an immutable generation that `profile` points at, so an install
+    // changes what `profile/bin` resolves to with one rename of a symlink.
+    let linked = update_profile_generation(prefix, |links| {
+        let mut linked = Vec::new();
+        for file in &stored.files {
+            if !file.path.starts_with("bin/") || file.mode & 0o111 == 0 {
+                continue;
+            }
+            let leaf = file.path.trim_start_matches("bin/");
+            if leaf.is_empty() || leaf.contains('/') {
+                continue;
+            }
+            // From `<prefix>/profile.generations/<n>/bin` the store root is
+            // three levels up, beside `profile.generations`.
+            let target = Path::new("..")
+                .join("..")
+                .join("..")
+                .join(profile.store_dirname())
+                .join(&directory)
+                .join(&file.path);
+            links.insert(leaf.to_string(), target);
+            linked.push(leaf.to_string());
+        }
+        linked
+    })?;
+
+    record_package_install(
+        prefix,
+        name,
+        manifest,
+        stored,
+        &directory,
+        &store_root,
+        &expanded,
+        explicit,
+    )?;
+
+    Ok(serde_json::json!({
+        "prefix": prefix.display().to_string(),
+        "profile": profile.name(),
+        "name": name,
+        "version": manifest.version,
+        "identity": hex(&manifest.identity_digest()),
+        "layout": "isolated",
+        "store_dir": slot.display().to_string(),
+        "prefix_mode": stored.prefix_mode,
+        "files": stored.files.len(),
+        "expanded": expanded,
+        "audited": audited,
+        "bin": linked,
+    })
+    .to_string())
+}
+
+/// The `<name>` half of a canonical `<26-char-b32>-<name>` slot directory.
+/// The hash is base32, whose alphabet has no `-`, so the first `-` separates
+/// the two halves even when the package name itself has dashes.
+fn dep_name(dir: &str) -> Result<&str, String> {
+    match dir.split_once('-') {
+        Some((hash, name)) if !hash.is_empty() && !name.is_empty() && !name.contains('/') => {
+            Ok(name)
+        }
+        _ => Err(format!(
+            "dependency directory `{dir}` is not `<hash>-<name>`"
+        )),
+    }
+}
+
+/// Fetch one manifest and every chunk it needs from `repo` into the local
+/// store: the same missing-only walk `pull` makes, without the report.
+fn hydrate_manifest(
+    store: &ChunkStore,
+    repo: &PackRepo,
+    id: &Digest,
+    trust: &TrustOpts,
+) -> Result<Manifest, String> {
+    let bytes = block_on(repo.get_manifest(id)).map_err(|e| e.to_string())?;
+    let manifest =
+        Manifest::from_bytes(&bytes).map_err(|e| format!("remote manifest {}: {e}", hex(id)))?;
+    if manifest.identity_digest() != *id {
+        return Err(format!(
+            "remote manifest {} does not hash to its identity",
+            hex(id)
+        ));
+    }
+    // Trust is decided before a byte is fetched.
+    check_manifest_trust(&manifest, trust)?;
+    let lookup = block_on(repo.lookup(&manifest.chunks)).map_err(|e| e.to_string())?;
+    if !lookup.missing.is_empty() {
+        return Err(format!(
+            "{} chunk(s) of manifest {} are in no repository pack (first {})",
+            lookup.missing.len(),
+            hex(id),
+            hex(&lookup.missing[0])
+        ));
+    }
+    let want: std::collections::HashSet<Digest> = manifest.chunks.iter().copied().collect();
+    let mut raws: Vec<Vec<u8>> = Vec::new();
+    for pack_id in &lookup.packs {
+        let pack_bytes = block_on(repo.get_pack(pack_id)).map_err(|e| e.to_string())?;
+        let pack = Pack::open(&pack_bytes).map_err(|e| e.to_string())?;
+        for hash in pack.hashes() {
+            if !want.contains(&hash) || store.has_chunk(&hash) {
+                continue;
+            }
+            let chunk = pack
+                .chunk(&hash)
+                .ok_or_else(|| format!("pack {} lost chunk {}", hex(pack_id), hex(&hash)))?;
+            raws.push(chunk.to_vec());
+        }
+    }
+    store.put_chunks(raws).map_err(|e| e.to_string())?;
+    store.put_manifest(&manifest).map_err(|e| e.to_string())?;
+    Ok(manifest)
+}
+
+/// Resolve `deps` — a package's `dep_dirs` — to stored manifests, pulling each
+/// missing one from `repo`, and recurse into their own `dep_dirs`. The result
+/// is dependency-first, so installing it in order never projects a package
+/// before the slots its `$ORIGIN` hops name.
+///
+/// A directory already present under `slot_root` is satisfied and not walked:
+/// the name encodes the derivation, so its closure was resolved when it was
+/// installed. A directory that is neither installed nor resolvable is a
+/// refusal that names the plan and the repository, never a silent skip.
+#[allow(clippy::too_many_arguments)]
+fn resolve_dependencies(
+    store: &ChunkStore,
+    repo: Option<&PackRepo>,
+    plan: Option<&Plan>,
+    slot_root: &Path,
+    trust: &TrustOpts,
+    deps: &[String],
+    seen: &mut std::collections::BTreeSet<String>,
+    out: &mut Vec<(Manifest, avm_exec::builder::PkgMeta)>,
+) -> Result<(), String> {
+    for dir in deps {
+        let dir = single_component(dir)?;
+        if slot_root.join(&dir).is_dir() {
+            seen.insert(dir);
+            continue;
+        }
+        if !seen.insert(dir.clone()) {
+            continue;
+        }
+        let name = dep_name(&dir)?.to_string();
+        let id = match plan {
+            Some(plan) => {
+                let repo = repo.ok_or_else(|| {
+                    format!("{dir}: a plan resolves dependencies through the repository, which needs --remote")
+                })?;
+                let graph = plan.resolve(None).map_err(|e| e.to_string())?;
+                let drv = *graph.ids.get(&name).ok_or_else(|| {
+                    format!(
+                        "{dir} names derivation `{name}`, which the plan does not have \
+                         (available: {})",
+                        plan.all_names().join(", ")
+                    )
+                })?;
+                let found = block_on(repo.lookup_derivations(&[drv])).map_err(|e| e.to_string())?;
+                match found.get(&drv).and_then(|found| *found) {
+                    Some(id) => id,
+                    None => {
+                        return Err(format!(
+                            "{dir}: the repository has no manifest for derivation `{name}` ({})",
+                            hex(&drv)
+                        ))
+                    }
+                }
+            }
+            None => match stored_slot(store, &name, &dir)? {
+                // A stored manifest is evidence that needs no round trip.
+                Some(id) => id,
+                None => match repo {
+                    // No plan needed: the repository's name index says which
+                    // manifests were published under this package name.
+                    Some(repo) => resolve_indexed(store, repo, trust, &name, &dir)?,
+                    None => {
+                        return Err(format!(
+                            "{dir} is not installed and no stored manifest names it; pass \
+                             --remote <locator> (its name index resolves the slot) or \
+                             --plan <plan.json>"
+                        ))
+                    }
+                },
+            },
+        };
+        let manifest = match store.get_manifest(&id) {
+            Ok(stored) => stored,
+            Err(_) => match repo {
+                Some(repo) => hydrate_manifest(store, repo, &id, trust)?,
+                None => {
+                    return Err(format!(
+                        "{dir}: manifest {} is not in this store, and no --remote names a \
+                         repository to pull it from",
+                        hex(&id)
+                    ))
+                }
+            },
+        };
+        let payload = store.read_assembled(&manifest).map_err(|e| e.to_string())?;
+        let meta = avm_exec::builder::read_package_meta(&payload).map_err(|e| {
+            format!(
+                "{dir}: manifest {} is not a canonical package: {e}",
+                hex(&id)
+            )
+        })?;
+        if meta.store_dirname != dir {
+            return Err(format!(
+                "{dir}: manifest {} is package `{}`, not the slot this package needs",
+                hex(&id),
+                meta.store_dirname
+            ));
+        }
+        resolve_dependencies(
+            store,
+            repo,
+            plan,
+            slot_root,
+            trust,
+            &meta.dep_dirs,
+            seen,
+            out,
+        )?;
+        out.push((manifest, meta));
+    }
+    Ok(())
+}
+
+/// Which stored manifest owns the slot `dir`, if one is in the local store.
+/// The archive's own metadata is the evidence, so two manifests claiming the
+/// same slot is a refusal rather than a pick.
+fn stored_slot(store: &ChunkStore, name: &str, dir: &str) -> Result<Option<Digest>, String> {
+    let mut hits = Vec::new();
+    for candidate in store.list_manifests().map_err(|e| e.to_string())? {
+        let stored = store.get_manifest(&candidate).map_err(|e| e.to_string())?;
+        if stored.name != name {
+            continue;
+        }
+        let Ok(payload) = store.read_assembled(&stored) else {
+            continue;
+        };
+        let Ok(meta) = avm_exec::builder::read_package_meta(&payload) else {
+            continue;
+        };
+        if meta.store_dirname == dir {
+            hits.push(candidate);
+        }
+    }
+    match hits.as_slice() {
+        [] => Ok(None),
+        [id] => Ok(Some(*id)),
+        many => Err(format!(
+            "{} stored manifests claim {dir} — refusing an ambiguous dependency",
+            many.len()
+        )),
+    }
+}
+
+/// Resolve one `dep_dirs` entry through the repository's name index: every
+/// manifest published under the package name, narrowed to the one whose own
+/// archive names the slot this package reaches.
+fn resolve_indexed(
+    store: &ChunkStore,
+    repo: &PackRepo,
+    trust: &TrustOpts,
+    name: &str,
+    dir: &str,
+) -> Result<Digest, String> {
+    let candidates = block_on(repo.lookup_name(name)).map_err(|e| e.to_string())?;
+    if candidates.is_empty() {
+        return Err(format!(
+            "{dir}: the repository's name index has no manifest for `{name}`; publish it with \
+             `push <manifest> --remote <locator>` or pass --plan <plan.json>"
+        ));
+    }
+    let published = candidates.len();
+    let mut hits = Vec::new();
+    for candidate in candidates {
+        let manifest = match store.get_manifest(&candidate) {
+            Ok(stored) => stored,
+            Err(_) => hydrate_manifest(store, repo, &candidate, trust)?,
+        };
+        let payload = store.read_assembled(&manifest).map_err(|e| e.to_string())?;
+        let Ok(meta) = avm_exec::builder::read_package_meta(&payload) else {
+            continue;
+        };
+        if meta.store_dirname == dir {
+            hits.push(candidate);
+        }
+    }
+    match hits.as_slice() {
+        [id] => Ok(*id),
+        [] => Err(format!(
+            "{dir}: the repository publishes {published} manifest(s) for `{name}`, none of them \
+             naming this slot"
+        )),
+        many => Err(format!(
+            "{} published manifests claim {dir} — refusing an ambiguous dependency",
+            many.len()
+        )),
+    }
+}
+
+/// Project a package's dependency closure into its own slots, dependency-first.
+/// Each dependency is a package in the profile, so it is installed the same way
+/// the named package is (its own record and `profile/bin` links included).
+fn install_dependencies(
+    prefix: &Path,
+    profile: Target,
+    store: &ChunkStore,
+    repo: Option<&PackRepo>,
+    plan: Option<&Plan>,
+    trust: &TrustOpts,
+    meta: &avm_exec::builder::PkgMeta,
+) -> Result<Vec<serde_json::Value>, String> {
+    if meta.dep_dirs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let slot_root = profile.store_root_for(prefix);
+    let mut seen = std::collections::BTreeSet::new();
+    let mut resolved = Vec::new();
+    resolve_dependencies(
+        store,
+        repo,
+        plan,
+        &slot_root,
+        trust,
+        &meta.dep_dirs,
+        &mut seen,
+        &mut resolved,
+    )?;
+    let mut reports = Vec::new();
+    for (manifest, meta) in resolved {
+        let payload = store.read_assembled(&manifest).map_err(|e| e.to_string())?;
+        let report = install_package(
+            prefix,
+            profile,
+            &manifest,
+            &manifest.name,
+            &payload,
+            &meta,
+            false,
+        )?;
+        reports.push(
+            serde_json::from_str(&report)
+                .map_err(|e| format!("{}: install report: {e}", manifest.name))?,
+        );
+    }
+    Ok(reports)
+}
+
+/// One `[[section]]` of `installed.toml`: its kind and fields in the order
+/// they were written. Values are kept as the file spells them (a quoted
+/// string, a number, a one-line array), so a rewrite does not re-encode what
+/// another tool wrote.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Record {
+    kind: String,
+    fields: Vec<(String, String)>,
+}
+
+impl Record {
+    fn new(kind: &str) -> Record {
+        Record {
+            kind: kind.to_string(),
+            fields: Vec::new(),
+        }
+    }
+
+    /// The field as data: a quoted string is unquoted, anything else (a
+    /// number, an array) is its own text.
+    fn text(&self, key: &str) -> Option<String> {
+        let raw = self
+            .fields
+            .iter()
+            .find(|(name, _)| name == key)
+            .map(|(_, value)| value.as_str())?;
+        Some(
+            match raw.strip_prefix('"').and_then(|rest| rest.rsplit_once('"')) {
+                Some((value, "")) => value.to_string(),
+                _ => raw.to_string(),
+            },
+        )
+    }
+
+    fn set_str(&mut self, key: &str, value: &str) {
+        self.set_raw(key, format!("\"{value}\""));
+    }
+
+    fn set_raw(&mut self, key: &str, value: String) {
+        match self.fields.iter_mut().find(|(name, _)| name == key) {
+            Some(field) => field.1 = value,
+            None => self.fields.push((key.to_string(), value)),
+        }
+    }
+
+    fn set_list(&mut self, key: &str, values: &[String]) {
+        let rendered: Vec<String> = values.iter().map(|value| format!("\"{value}\"")).collect();
+        self.set_raw(key, format!("[{}]", rendered.join(", ")));
+    }
+
+    fn list(&self, key: &str) -> Vec<String> {
+        let Some(raw) = self
+            .fields
+            .iter()
+            .find(|(name, _)| name == key)
+            .map(|(_, value)| value.as_str())
+        else {
+            return Vec::new();
+        };
+        raw.trim_matches(|c| c == '[' || c == ']')
+            .split(',')
+            .map(str::trim)
+            .filter(|item| !item.is_empty())
+            .map(|item| item.trim_matches('"').to_string())
+            .collect()
+    }
+
+    fn set_bool(&mut self, key: &str, value: bool) {
+        self.set_raw(key, value.to_string());
+    }
+
+    fn boolean(&self, key: &str) -> Option<bool> {
+        match self.text(key)?.as_str() {
+            "true" => Some(true),
+            "false" => Some(false),
+            _ => None,
+        }
+    }
+
+    fn count(&self, key: &str) -> Option<usize> {
+        self.text(key)?.parse().ok()
+    }
+}
+
+fn parse_records(text: &str) -> Vec<Record> {
+    let mut out: Vec<Record> = Vec::new();
+    let mut current: Option<Record> = None;
+    for line in text.lines() {
+        let line = line.trim_end();
+        if let Some(kind) = line
+            .strip_prefix("[[")
+            .and_then(|rest| rest.strip_suffix("]]"))
+        {
+            if let Some(record) = current.take() {
+                out.push(record);
+            }
+            current = Some(Record::new(kind.trim()));
+            continue;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let Some((key, value)) = trimmed.split_once('=') else {
+            continue;
+        };
+        if let Some(record) = current.as_mut() {
+            record.set_raw(key.trim(), value.trim().to_string());
+        }
+    }
+    if let Some(record) = current {
+        out.push(record);
+    }
+    out
+}
+
+fn render_records(records: &[Record]) -> String {
+    let mut out = String::from(HEADER);
+    for record in records {
+        out.push_str(&format!("[[{}]]\n", record.kind));
+        for (key, value) in &record.fields {
+            out.push_str(key);
+            out.push_str(" = ");
+            out.push_str(value);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+/// Recomputes `refcount` on every `[[package]]` record: the packages whose
+/// `deps` name its slot, plus one when it was installed explicitly. A record
+/// written before refcounts existed had to be explicit (only a dependency
+/// install writes `explicit = false`), so a legacy prefix is never pruned.
+fn recompute_refcounts(records: &mut [Record]) {
+    let mut counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for record in records.iter().filter(|record| record.kind == "package") {
+        if record.boolean("explicit").unwrap_or(true) {
+            if let Some(dir) = record.text("store_dir") {
+                *counts.entry(dir).or_default() += 1;
+            }
+        }
+        for dep in record.list("deps") {
+            *counts.entry(dep).or_default() += 1;
+        }
+    }
+    for record in records.iter_mut().filter(|record| record.kind == "package") {
+        let count = record
+            .text("store_dir")
+            .and_then(|dir| counts.get(&dir).copied())
+            .unwrap_or(0);
+        record.set_raw("refcount", count.to_string());
+    }
+}
+
+/// Drops the `[[package]]` records nothing references any more, in place, and
+/// returns them in the order they went: a dependency that was never installed
+/// by name and that no surviving package names.
+fn prune_unreferenced(records: &mut Vec<Record>) -> Vec<Record> {
+    let mut pruned = Vec::new();
+    loop {
+        recompute_refcounts(records);
+        let Some(index) = records.iter().position(|record| {
+            record.kind == "package"
+                && record.boolean("explicit") == Some(false)
+                && record.count("refcount") == Some(0)
+        }) else {
+            break;
+        };
+        pruned.push(records.remove(index));
+    }
+    pruned
+}
+
+/// Drops the slots of every package nothing references any more, then forgets
+/// their records. The records are rewritten only after the slots are gone, so
+/// a failed removal leaves the prefix describing what it still has.
+fn prune_dependency_slots(
+    prefix: &Path,
+    profile: Target,
+) -> Result<Vec<serde_json::Value>, String> {
+    let pruned = rewrite_records(prefix, |current| {
+        let mut records = parse_records(current);
+        let pruned = prune_unreferenced(&mut records);
+        // Nothing is rewritten on this pass: records are dropped only after
+        // the slots are gone.
+        Ok((current.to_string(), pruned))
+    })?;
+    if pruned.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut report = Vec::new();
+    for record in &pruned {
+        let (Some(directory), Some(store_root)) =
+            (record.text("store_dir"), record.text("store_root"))
+        else {
+            continue;
+        };
+        let (slot, links) =
+            remove_projection(prefix, profile, &directory, Path::new(&store_root))?;
+        report.push(serde_json::json!({
+            "name": record.text("name"),
+            "store_dir": slot.display().to_string(),
+            "bin": links,
+        }));
+    }
+
+    let pruned_dirs: std::collections::HashSet<String> = pruned
+        .iter()
+        .filter_map(|record| record.text("store_dir"))
+        .collect();
+    rewrite_records(prefix, |current| {
+        let mut records = parse_records(current);
+        records.retain(|record| {
+            !(record.kind == "package"
+                && record
+                    .text("store_dir")
+                    .is_some_and(|dir| pruned_dirs.contains(&dir)))
+        });
+        recompute_refcounts(&mut records);
+        Ok((render_records(&records), ()))
+    })?;
+    Ok(report)
+}
+
+/// `etc/avm/installed.toml` beside the packages it records.
+fn records_path(prefix: &Path) -> PathBuf {
+    prefix.join("etc").join("avm").join("installed.toml")
+}
+
+/// Reads and rewrites the record file while holding `flock` on it, then
+/// replaces it atomically: two installs racing in one prefix must not lose
+/// each other's record, and a crash must not leave half a file.
+fn rewrite_records<T>(
+    prefix: &Path,
+    edit: impl FnOnce(&str) -> Result<(String, T), String>,
+) -> Result<T, String> {
+    use std::io::{Read as _, Seek, SeekFrom, Write as _};
+
+    let path = records_path(prefix);
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
     }
-    let identity = hex(&manifest.identity_digest());
-    let existing = std::fs::read_to_string(&path).unwrap_or_default();
-    let mut kept = String::from("# written by `avm-pkg install` (PLAN_avm_pkg.md §11.2)\n");
-    for block in existing.split("[[installed]]").skip(1) {
-        if !block.contains(&format!("identity = \"{identity}\"")) {
-            kept.push_str("[[installed]]");
-            kept.push_str(block);
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path)
+        .map_err(|e| format!("open {}: {e}", path.display()))?;
+    file.lock()
+        .map_err(|e| format!("lock {}: {e}", path.display()))?;
+    let mut current = String::new();
+    file.read_to_string(&mut current)
+        .map_err(|e| format!("read {}: {e}", path.display()))?;
+    let (updated, value) = edit(&current)?;
+    if updated != current {
+        let tmp = path.with_extension("toml.tmp");
+        std::fs::write(&tmp, updated.as_bytes())
+            .map_err(|e| format!("write {}: {e}", tmp.display()))?;
+        std::fs::rename(&tmp, &path).map_err(|e| format!("replace {}: {e}", path.display()))?;
+        file.seek(SeekFrom::Start(0)).ok();
+        let _ = file.flush();
+    }
+    let _ = file.unlock();
+    Ok(value)
+}
+
+/// Adds (or replaces) one `[[package]]` record: the slot it owns, the root it
+/// was projected under, and the files whose placeholders were expanded.
+#[allow(clippy::too_many_arguments)]
+fn record_package_install(
+    prefix: &Path,
+    name: &str,
+    manifest: &Manifest,
+    meta: &avm_exec::builder::PkgMeta,
+    directory: &str,
+    store_root: &Path,
+    expanded: &[String],
+    explicit: bool,
+) -> Result<(), String> {
+    let mut record = Record::new("package");
+    record.set_str("name", name);
+    record.set_str("version", &manifest.version);
+    record.set_str("identity", &hex(&manifest.identity_digest()));
+    record.set_str("store_dir", directory);
+    record.set_str("store_root", &store_root.display().to_string());
+    record.set_str("prefix_mode", &meta.prefix_mode);
+    record.set_raw("files", meta.files.len().to_string());
+    record.set_raw("expanded", expanded.len().to_string());
+    // The slots this package's `$ORIGIN` hops reach, and whether it was asked
+    // for by name: the two facts a refcount is computed from.
+    record.set_list("deps", &meta.dep_dirs);
+    record.set_bool("explicit", explicit);
+    rewrite_records(prefix, |current| {
+        let mut records = parse_records(current);
+        // A dependency installed over an explicit install stays explicit: the
+        // prefix still holds it because someone asked for it.
+        if records.iter().any(|existing| {
+            existing.kind == "package"
+                && existing.text("name").as_deref() == Some(name)
+                && existing.boolean("explicit") == Some(true)
+        }) {
+            record.set_bool("explicit", true);
+        }
+        records.retain(|existing| {
+            !(existing.kind == "package" && existing.text("name").as_deref() == Some(name))
+        });
+        records.push(record);
+        recompute_refcounts(&mut records);
+        Ok((render_records(&records), ()))
+    })
+}
+
+const HEADER: &str = "# written by `avm-pkg install` (PLAN_avm_pkg.md §11.2)\n";
+
+/// The `[[package]]` record for `name`, as `(store_dir, store_root)`.
+fn installed_package(current: &str, name: &str) -> Option<(String, String)> {
+    parse_records(current)
+        .into_iter()
+        .filter(|record| record.kind == "package" && record.text("name").as_deref() == Some(name))
+        .find_map(|record| Some((record.text("store_dir")?, record.text("store_root")?)))
+}
+
+/// The installed names, for a refusal that says what the prefix does hold.
+fn installed_names(current: &str) -> String {
+    let names: Vec<String> = parse_records(current)
+        .into_iter()
+        .filter(|record| record.kind == "package")
+        .filter_map(|record| record.text("name"))
+        .collect();
+    if names.is_empty() {
+        "none".to_string()
+    } else {
+        names.join(", ")
+    }
+}
+
+/// Points `<prefix>/profile` at a new generation holding the active one's
+/// `bin` links after `edit`, written into a fresh directory and switched into
+/// place with one rename: a reader sees the old generation or the new one,
+/// never a half-written `bin`. A generation is immutable once current, which
+/// is what lets `install` and `remove` change `profile/bin` under a shell
+/// that already resolved the old tree.
+fn update_profile_generation<T>(
+    prefix: &Path,
+    edit: impl FnOnce(&mut std::collections::BTreeMap<String, PathBuf>) -> T,
+) -> Result<T, String> {
+    let generations = prefix.join("profile.generations");
+    std::fs::create_dir_all(&generations)
+        .map_err(|e| format!("create {}: {e}", generations.display()))?;
+    let mut links: std::collections::BTreeMap<String, PathBuf> = std::collections::BTreeMap::new();
+    if let Some((active, migrated)) = active_profile_dir(prefix, &generations)? {
+        if let Ok(entries) = std::fs::read_dir(active.join("bin")) {
+            for entry in entries.flatten() {
+                let leaf = entry.file_name().to_string_lossy().into_owned();
+                let Ok(target) = std::fs::read_link(entry.path()) else {
+                    continue;
+                };
+                // A migrated plain directory sits one level closer to the
+                // store, so its links need one more `..` to mean the same.
+                let target = if migrated {
+                    Path::new("..").join(target)
+                } else {
+                    target
+                };
+                links.insert(leaf, target);
+            }
         }
     }
-    kept.push_str("[[installed]]\n");
-    kept.push_str(&format!("name = \"{name}\"\n"));
-    kept.push_str(&format!("version = \"{}\"\n", manifest.version));
-    kept.push_str(&format!("identity = \"{identity}\"\n"));
-    kept.push_str(&format!("lib = \"{}\"\n", lib_rel.display()));
-    if let Some(bin) = bin_rel {
-        kept.push_str(&format!("bin = \"{}\"\n", bin.display()));
+    let before = links.clone();
+    let value = edit(&mut links);
+    if links == before {
+        return Ok(value);
     }
-    kept.push_str(&format!("share = \"{}\"\n", share_rel.display()));
-    std::fs::write(&path, kept).map_err(|e| format!("write {}: {e}", path.display()))
+    let generation = unique_generation(&generations)?;
+    let staging = generations.join(format!(".{generation}.staging"));
+    let _ = std::fs::remove_dir_all(&staging);
+    let build = (|| -> Result<(), String> {
+        std::fs::create_dir_all(staging.join("bin"))
+            .map_err(|e| format!("create {}: {e}", staging.display()))?;
+        for (leaf, target) in &links {
+            let link = staging.join("bin").join(leaf);
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(target, &link)
+                .map_err(|e| format!("link {}: {e}", link.display()))?;
+        }
+        std::fs::rename(&staging, generations.join(&generation))
+            .map_err(|e| format!("move {} into place: {e}", staging.display()))
+    })();
+    if let Err(error) = build {
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err(error);
+    }
+    avm_cas::deploy::switch_symlink(
+        prefix,
+        "profile",
+        &Path::new("profile.generations").join(&generation),
+    )
+    .map_err(|e| e.to_string())?;
+    prune_generations(&generations);
+    Ok(value)
+}
+
+/// The `profile` directory in force, migrating a plain directory into a
+/// generation once: a prefix installed by an older version has `profile/bin`
+/// as a real directory whose links sit one level closer to the store.
+fn active_profile_dir(
+    prefix: &Path,
+    generations: &Path,
+) -> Result<Option<(PathBuf, bool)>, String> {
+    let profile = prefix.join("profile");
+    let meta = match std::fs::symlink_metadata(&profile) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("read {}: {e}", profile.display())),
+    };
+    if meta.is_dir() {
+        let generation = unique_generation(generations)?;
+        let destination = generations.join(&generation);
+        std::fs::rename(&profile, &destination)
+            .map_err(|e| format!("move {} into place: {e}", profile.display()))?;
+        avm_cas::deploy::switch_symlink(
+            prefix,
+            "profile",
+            &Path::new("profile.generations").join(&generation),
+        )
+        .map_err(|e| e.to_string())?;
+        return Ok(Some((destination, true)));
+    }
+    if !meta.file_type().is_symlink() {
+        return Err(format!(
+            "{} is neither a directory nor a symlink; refusing to replace it",
+            profile.display()
+        ));
+    }
+    let target =
+        std::fs::read_link(&profile).map_err(|e| format!("read {}: {e}", profile.display()))?;
+    let resolved = if target.is_absolute() {
+        target.clone()
+    } else {
+        prefix.join(&target)
+    };
+    // Only a generation this module built is ours to replace: a foreign
+    // `profile` symlink keeps its links at a depth this layout cannot copy.
+    let inside = std::fs::canonicalize(&resolved)
+        .ok()
+        .zip(std::fs::canonicalize(generations).ok())
+        .is_some_and(|(target, root)| target.parent() == Some(root.as_path()));
+    if !inside {
+        return Err(format!(
+            "{} points at {} (not a profile generation); refusing to replace it",
+            profile.display(),
+            target.display()
+        ));
+    }
+    Ok(Some((resolved, false)))
+}
+
+/// The next unused generation number under `<prefix>/profile.generations`.
+fn unique_generation(generations: &Path) -> Result<String, String> {
+    let mut highest = 0u32;
+    if let Ok(entries) = std::fs::read_dir(generations) {
+        for entry in entries.flatten() {
+            if let Ok(number) = entry.file_name().to_string_lossy().parse::<u32>() {
+                highest = highest.max(number);
+            }
+        }
+    }
+    Ok((highest + 1).to_string())
+}
+
+/// Keeps the current generation and the one before it: enough for a reader
+/// that already resolved the old path, without growing without bound.
+fn prune_generations(generations: &Path) {
+    let mut numbers: Vec<u32> = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(generations) {
+        for entry in entries.flatten() {
+            if let Ok(number) = entry.file_name().to_string_lossy().parse::<u32>() {
+                numbers.push(number);
+            }
+        }
+    }
+    numbers.sort_unstable();
+    for number in numbers.into_iter().rev().skip(2) {
+        let _ = std::fs::remove_dir_all(generations.join(number.to_string()));
+    }
+}
+
+/// Drops one package's slot and the `profile/bin` links that point into it.
+/// Shared by `remove` and by `upgrade`, which drops the slot the previous
+/// version owned once the new one is in place. The links are dropped by
+/// switching to a generation without them, never by editing the active one.
+fn remove_projection(
+    prefix: &Path,
+    profile: Target,
+    directory: &str,
+    store_root: &Path,
+) -> Result<(PathBuf, Vec<String>), String> {
+    let slot = store_root.join(single_component(directory)?);
+    if slot.exists() {
+        std::fs::remove_dir_all(&slot).map_err(|e| format!("remove {}: {e}", slot.display()))?;
+    }
+    // A `profile/bin` entry is ours to drop when its (relative) target names
+    // this slot; anything else belongs to another package or the user. Both
+    // components are matched, so a same-named binary in another slot stays.
+    let marker = format!("/{}/{directory}/", profile.store_dirname());
+    let unlinked = update_profile_generation(prefix, |links| {
+        let before: Vec<String> = links.keys().cloned().collect();
+        links.retain(|_, target| !target.to_string_lossy().contains(&marker));
+        before
+            .into_iter()
+            .filter(|leaf| !links.contains_key(leaf))
+            .collect::<Vec<String>>()
+    })?;
+    Ok((slot, unlinked))
+}
+
+/// `remove <name>`: drops the package's slot and its `profile/bin` links, and
+/// forgets its record. The store root and any other package are untouched.
+fn cmd_remove(ctx: &Ctx, args: &[String]) -> Result<String, String> {
+    let name = *positionals(args)
+        .first()
+        .ok_or_else(|| "remove needs a package name".to_string())?;
+    let prefix = flag(args, "--prefix")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| ctx.prefix.clone());
+    let profile = match flag(args, "--profile") {
+        Some(name) => Target::parse(name).ok_or_else(|| format!("unknown --profile `{name}`"))?,
+        None => ctx.profile,
+    };
+
+    // The record is read under the lock, and what the removal will drop is
+    // decided from it; the slots and links go first, so a failed removal
+    // leaves the prefix describing what it has.
+    let (directory, store_root) = rewrite_records(&prefix, |current| {
+        let mut records = parse_records(current);
+        let Some(index) = records.iter().position(|record| {
+            record.kind == "package" && record.text("name").as_deref() == Some(name)
+        }) else {
+            return Err(format!(
+                "{name} is not installed here (installed: {})",
+                installed_names(current)
+            ));
+        };
+        let removed = records.remove(index);
+        let directory = removed
+            .text("store_dir")
+            .ok_or_else(|| format!("{name}: record names no store directory"))?;
+        let store_root = removed
+            .text("store_root")
+            .ok_or_else(|| format!("{name}: record names no store root"))?;
+        // Nothing is rewritten on this pass: records are dropped only after
+        // the slots are gone.
+        Ok((current.to_string(), (directory, store_root)))
+    })?;
+
+    let (slot, unlinked) = remove_projection(&prefix, profile, &directory, Path::new(&store_root))?;
+
+    // Only now is the record dropped: the prefix never claims a package whose
+    // files are still there. A dependency that no surviving package names goes
+    // with the package that pulled it, transitively.
+    rewrite_records(&prefix, |current| {
+        let mut records = parse_records(current);
+        records.retain(|record| {
+            !(record.kind == "package" && record.text("name").as_deref() == Some(name))
+        });
+        recompute_refcounts(&mut records);
+        Ok((render_records(&records), ()))
+    })?;
+    let pruned_report = prune_dependency_slots(&prefix, profile)?;
+
+    Ok(serde_json::json!({
+        "prefix": prefix.display().to_string(),
+        "name": name,
+        "removed": slot.display().to_string(),
+        "bin": unlinked,
+        "pruned": pruned_report,
+    })
+    .to_string())
 }
 
 fn flag<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
@@ -758,6 +1971,7 @@ const VALUE_FLAGS: &[&str] = &[
     "--store",
     "--prefix",
     "--profile",
+    "--audit-profile",
     "--name",
     "--version",
     "--sign",
@@ -789,6 +2003,8 @@ const VALUE_FLAGS: &[&str] = &[
     "--region",
     "--pack-key",
     "--allow-signer",
+    "--claim",
+    "--trust",
     "--hot-limit",
     "--size",
     "--acquire",
@@ -828,6 +2044,72 @@ fn cps_helper(args: &[String]) -> PathBuf {
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("AVM_CPS2CELL").map(PathBuf::from))
         .unwrap_or_else(|| PathBuf::from("cps2cell"))
+}
+
+/// `audit <path>... --profile NAME` — judge every ELF under the given paths
+/// against one profile, without installing anything. The same fail-closed rule
+/// `install` and `build-chain` use, exposed on its own so a tree built by
+/// another driver (a Termux `build-package.sh` tree, a `.deb` payload) can be
+/// judged before it is published.
+fn cmd_audit(_ctx: &Ctx, args: &[String]) -> Result<String, String> {
+    let paths = positionals(args);
+    if paths.is_empty() {
+        return Err("audit needs at least one file or directory".to_string());
+    }
+    let profile = match flag(args, "--profile") {
+        Some(name) => {
+            Target::parse(name).ok_or_else(|| format!("unknown --profile `{name}`"))?
+        }
+        None => {
+            return Err("audit needs --profile NAME, the profile the ELFs must satisfy"
+                .to_string())
+        }
+    };
+    let mut files = Vec::new();
+    for path in paths {
+        collect_files(Path::new(path), &mut files)?;
+    }
+    files.sort();
+    let mut audited = 0usize;
+    let mut skipped = 0usize;
+    for path in &files {
+        let bytes = std::fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+        if !bytes.starts_with(b"\x7fELF") {
+            skipped += 1;
+            continue;
+        }
+        elf_audit::check_auto(&bytes, profile)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        audited += 1;
+    }
+    Ok(serde_json::json!({
+        "profile": profile.name(),
+        "audited": audited,
+        "skipped": skipped,
+    })
+    .to_string())
+}
+
+/// Every regular file under `path`, in a stable order. A symlink is followed
+/// when it names a file: a package tree links its own binaries.
+fn collect_files(path: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+    let meta = std::fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    if meta.is_dir() {
+        let mut entries: Vec<PathBuf> = std::fs::read_dir(path)
+            .map_err(|e| format!("{}: {e}", path.display()))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("{}: {e}", path.display()))?
+            .into_iter()
+            .map(|entry| entry.path())
+            .collect();
+        entries.sort();
+        for entry in entries {
+            collect_files(&entry, out)?;
+        }
+    } else if meta.is_file() {
+        out.push(path.to_path_buf());
+    }
+    Ok(())
 }
 
 fn cmd_put(ctx: &Ctx, args: &[String]) -> Result<String, String> {
@@ -2213,6 +3495,46 @@ fn absolute_work(path: &str) -> Result<PathBuf, String> {
 /// them. Folding them into each derivation's hash is what keeps a cached
 /// output from outliving a stricter helper: otherwise editing a check would
 /// leave a stored "success" for a build that check never ran on.
+/// Download one recipe source, refuse it unless it hashes to the plan's
+/// sha256, then ingest it so the stage can read it by content address.
+fn hydrate_source(
+    store: &avm_cas::ChunkStore,
+    name: &str,
+    version: &str,
+    url: &str,
+    want: &str,
+) -> Result<String, String> {
+    use sha2::Digest;
+    let client = reqwest::blocking::Client::builder()
+        .timeout(std::time::Duration::from_secs(600))
+        .build()
+        .map_err(|e| format!("source {url}: {e}"))?;
+    let response = client
+        .get(url)
+        .send()
+        .map_err(|e| format!("source {url}: {e}"))?;
+    let status = response.status();
+    if !status.is_success() {
+        return Err(format!("source {url}: HTTP {status}"));
+    }
+    let bytes = response
+        .bytes()
+        .map_err(|e| format!("source {url}: {e}"))?;
+    let got = sha2::Sha256::digest(&bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    if got != want {
+        return Err(format!(
+            "source {url}: sha256 {got}, but the plan pins {want}"
+        ));
+    }
+    let (manifest, _) = store
+        .put_reader(name, version, std::io::Cursor::new(&bytes[..]), None, None)
+        .map_err(|e| format!("source {url}: {e}"))?;
+    Ok(hex(&manifest.identity_digest()))
+}
+
 fn stage_support_digest(dir: &Path) -> Result<String, String> {
     let mut files: Vec<(String, Vec<u8>)> = Vec::new();
     for entry in std::fs::read_dir(dir).map_err(|e| format!("read {}: {e}", dir.display()))? {
@@ -2281,6 +3603,12 @@ fn cmd_build_chain(ctx: &Ctx, args: &[String]) -> Result<String, String> {
     let graph = plan
         .resolve(flag(args, "--target"))
         .map_err(|e| e.to_string())?;
+    let audit_target = match flag(args, "--audit-profile") {
+        Some(name) => Some(
+            Target::parse(name).ok_or_else(|| format!("unknown --audit-profile `{name}`"))?,
+        ),
+        None => None,
+    };
 
     let policy = match flag(args, "--policy") {
         Some(path) => std::fs::read_to_string(path).map_err(|e| format!("read {path}: {e}"))?,
@@ -2350,6 +3678,10 @@ fn cmd_build_chain(ctx: &Ctx, args: &[String]) -> Result<String, String> {
 
     let mut built: Vec<(String, StageResult)> = Vec::new();
     let mut report: Vec<serde_json::Value> = Vec::new();
+    // sha256 -> stored manifest digest, so a source shared by many stages is
+    // downloaded once and every stage gets the same content address.
+    let mut hydrated: std::collections::BTreeMap<String, String> =
+        std::collections::BTreeMap::new();
     let envelope = |stages: &[serde_json::Value]| {
         serde_json::json!({
             "work_root": work.display().to_string(),
@@ -2385,12 +3717,47 @@ fn cmd_build_chain(ctx: &Ctx, args: &[String]) -> Result<String, String> {
             .map_err(|e| format!("read {}: {e}", script_path.display()))?;
         let mut spec = avm_exec::BuildSpec::from_json(value, script).map_err(|e| e.to_string())?;
         spec.support_digest = Some(support_digest.clone());
+        // A translated recipe names its downloads by URL and sha256; hydrate
+        // each into the store and hand the stage the content address, so a
+        // `termux2avm` plan builds with no manual source checkout.
+        let mut hydrated_here = 0usize;
+        if let Some(entries) = value.get("source_urls") {
+            let entries = entries.as_array().ok_or_else(|| {
+                format!("`{name}`: source_urls must be an array")
+            })?;
+            for entry in entries {
+                let url = entry
+                    .get("url")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| format!("`{name}`: source_urls needs a `url`"))?;
+                let sha256 = entry
+                    .get("sha256")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| format!("`{name}`: source_urls needs a `sha256`"))?;
+                let digest = match hydrated.get(sha256) {
+                    Some(digest) => digest.clone(),
+                    None => {
+                        let version = value
+                            .get("version")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("0");
+                        let digest =
+                            hydrate_source(&store, name, version, url, sha256)?;
+                        hydrated.insert(sha256.to_string(), digest.clone());
+                        hydrated_here += 1;
+                        digest
+                    }
+                };
+                spec.sources.push(digest);
+            }
+        }
 
         // Dependency outputs first: the first dependency archive that carries
         // a shell is also this stage's unpacker, so an archive holding `tar`
         // must be unpacked before the ones it will unpack.
         let own_sources = std::mem::take(&mut spec.sources);
         let mut sources = Vec::with_capacity(dependencies.len() + own_sources.len());
+        let mut dep_outputs: Vec<(String, PathBuf)> = Vec::new();
         let mut runtime = avm_exec::BuildRuntime::default();
         let mut runtime_supplier: Option<String> = None;
         let mut dependency_env: Vec<(String, String)> = Vec::new();
@@ -2424,6 +3791,12 @@ fn cmd_build_chain(ctx: &Ctx, args: &[String]) -> Result<String, String> {
                 dependency_out.display().to_string(),
             ));
             toolchain.path.push(outcome.out_dir().to_path_buf());
+            // §3.2's relative slot name for the `$ORIGIN` hop this build's
+            // wrapper emits: derived from the dependency's own tree digest, so
+            // the same output always points at the same install slot.
+            let slot = avm_exec::slot_dirname(outcome.tree_digest(), dependency)
+                .map_err(|e| format!("`{dependency}`: {e}"))?;
+            dep_outputs.push((slot, outcome.out_dir().to_path_buf()));
             if runtime_supplier.is_none()
                 && outcome.out_dir().join("bin/sh").exists()
                 && outcome.out_dir().join("bin/tar").exists()
@@ -2435,6 +3808,30 @@ fn cmd_build_chain(ctx: &Ctx, args: &[String]) -> Result<String, String> {
         }
         sources.extend(own_sources);
         spec.sources = sources;
+
+        // Task 2.2: a per-package merged sysroot of exactly the declared
+        // dependencies, plus compiler/linker wrappers that turn `-L`/`-l`
+        // resolution into relative `$ORIGIN` RUNPATH entries. The sysroot is
+        // built outside the stage directory because a rebuild clears it.
+        let merged_sysroot = if dep_outputs.is_empty() {
+            None
+        } else {
+            let dest = work.join("sysroots").join(name);
+            let outs: Vec<PathBuf> = dep_outputs.iter().map(|(_, out)| out.clone()).collect();
+            merge_dependency_sysroot(&dest, &outs)?;
+            Some(dest)
+        };
+        let wrapper_dir = if dep_outputs.is_empty() {
+            None
+        } else {
+            let dir = work.join("wrappers").join(name);
+            write_dependency_wrappers(&dir, merged_sysroot.as_deref(), &dep_outputs)?;
+            Some(dir)
+        };
+        if let Some(sysroot) = &merged_sysroot {
+            spec.env_vars
+                .push(("AVM_DEP_SYSROOT".to_string(), sysroot.display().to_string()));
+        }
         spec.env_vars.extend(common_env.iter().cloned());
         spec.env_vars.extend(dependency_env);
 
@@ -2465,6 +3862,24 @@ fn cmd_build_chain(ctx: &Ctx, args: &[String]) -> Result<String, String> {
         stage_toolchain
             .binds
             .push((shell, PathBuf::from("/bin/sh")));
+        if let Some(dir) = &wrapper_dir {
+            if declares_toolchain {
+                stage_toolchain.path.insert(0, dir.clone());
+                if let Some(sysroot) = &merged_sysroot {
+                    stage_toolchain
+                        .binds
+                        .push((sysroot.clone(), sysroot.clone()));
+                }
+            } else {
+                // A build that did not declare a toolchain keeps the host
+                // PATH; the wrappers go in front of it instead of replacing it.
+                let host = std::env::var("PATH").unwrap_or_default();
+                spec.env_vars.push((
+                    "PATH".to_string(),
+                    format!("{}:{host}", dir.display()),
+                ));
+            }
+        }
         // A stage builds in a stable directory, not a fresh tempdir: a cached
         // output is materialized at the path it was built at, and a tool that
         // bakes its own prefix into generated files (musl-gcc's specs) then
@@ -2483,6 +3898,10 @@ fn cmd_build_chain(ctx: &Ctx, args: &[String]) -> Result<String, String> {
             builder.with_host_toolchain(stage_toolchain)
         } else {
             builder
+        };
+        let builder = match audit_target {
+            Some(target) => builder.with_elf_audit(target),
+            None => builder,
         };
         // The derivation's input hash decides its output, so a manifest
         // stored under the same hash is this stage already built: hydrate it
@@ -2535,6 +3954,8 @@ fn cmd_build_chain(ctx: &Ctx, args: &[String]) -> Result<String, String> {
             "tar": runtime_supplier.unwrap_or_else(|| "host".to_string()),
             "stdout_tail": outcome.stdout_tail(),
             "hermetic": runner.hermetic_active(),
+            "audited": audit_target.is_some(),
+            "sources_hydrated": hydrated_here,
         });
         report.push(entry);
         if !outcome.succeeded() {
@@ -2548,6 +3969,132 @@ fn cmd_build_chain(ctx: &Ctx, args: &[String]) -> Result<String, String> {
         built.push((name.clone(), outcome));
     }
     Ok(envelope(&report).to_string())
+}
+
+/// §3.2's temporary per-package sysroot: the union of the declared
+/// dependencies' output trees, so a recipe's `#include`/`-l` probes find the
+/// headers and libraries of exactly the packages it declared. Files are
+/// symlinks to the dependency's output, which keeps the merge O(deps) instead
+/// of copying every tree for every package.
+fn merge_dependency_sysroot(dest: &Path, outs: &[PathBuf]) -> Result<(), String> {
+    if dest.exists() {
+        std::fs::remove_dir_all(dest)
+            .map_err(|e| format!("clear {}: {e}", dest.display()))?;
+    }
+    std::fs::create_dir_all(dest).map_err(|e| format!("create {}: {e}", dest.display()))?;
+    for out in outs {
+        merge_tree(out, dest)?;
+    }
+    Ok(())
+}
+
+fn merge_tree(src: &Path, dest: &Path) -> Result<(), String> {
+    let mut entries: Vec<PathBuf> = std::fs::read_dir(src)
+        .map_err(|e| format!("read {}: {e}", src.display()))?
+        .flatten()
+        .map(|entry| entry.path())
+        .collect();
+    entries.sort();
+    for entry in entries {
+        let name = entry
+            .file_name()
+            .ok_or_else(|| format!("{} has no file name", entry.display()))?;
+        let target = dest.join(name);
+        let meta = std::fs::metadata(&entry)
+            .map_err(|e| format!("read {}: {e}", entry.display()))?;
+        if meta.is_dir() {
+            std::fs::create_dir_all(&target)
+                .map_err(|e| format!("create {}: {e}", target.display()))?;
+            merge_tree(&entry, &target)?;
+        } else {
+            let _ = std::fs::remove_file(&target);
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(&entry, &target)
+                .map_err(|e| format!("link {}: {e}", target.display()))?;
+        }
+    }
+    Ok(())
+}
+
+/// Compiler and linker wrappers for one stage: each tool is invoked with the
+/// merged sysroot on its search path and with a relative `DT_RUNPATH` naming
+/// the package's own `lib` and every declared dependency's slot (Task 2.2).
+/// The merge is a set of dependency outputs, not a complete sysroot, so it is
+/// added with `-isystem`/`-L` after the caller's own flags: `--sysroot` would
+/// replace the toolchain's headers and crt objects with a tree that holds only
+/// the declared dependencies, which fails on a stock compiler the moment a
+/// recipe includes a system header (measured 2026-12-09 on Ubuntu 24.04/gcc 13:
+/// `stdio.h: No such file or directory`).
+/// `--enable-new-dtags` is what makes that entry `RUNPATH` rather than
+/// `RPATH`, the tag Android's linker honours.
+fn write_dependency_wrappers(
+    dir: &Path,
+    sysroot: Option<&Path>,
+    deps: &[(String, PathBuf)],
+) -> Result<(), String> {
+    if dir.exists() {
+        std::fs::remove_dir_all(dir).map_err(|e| format!("clear {}: {e}", dir.display()))?;
+    }
+    std::fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
+
+    let mut slots: Vec<&str> = deps.iter().map(|(slot, _)| slot.as_str()).collect();
+    slots.sort_unstable();
+    slots.dedup();
+    let mut rpath = String::from("$ORIGIN/../lib");
+    for slot in slots {
+        rpath.push_str(&format!(":$ORIGIN/../../{slot}/lib"));
+    }
+    let sysroot_flags = match sysroot {
+        Some(path) => format!(
+            "-isystem '{}' -L'{}'",
+            path.join("include").display(),
+            path.join("lib").display()
+        ),
+        None => String::new(),
+    };
+    let compile_flags = format!(
+        "{sysroot_flags} -Wl,--enable-new-dtags -Wl,-z,max-page-size=16384 \
+         -Wl,-rpath,'{rpath}'"
+    );
+    let link_search = match sysroot {
+        Some(path) => format!("-L'{}' ", path.join("lib").display()),
+        None => String::new(),
+    };
+    let link_flags = format!(
+        "{link_search}--enable-new-dtags -z max-page-size=16384 -rpath '{rpath}'"
+    );
+    let preamble = "#!/bin/sh\n\
+         # generated by `avm-pkg build-chain` (PLAN_termux_avm_pkg.md §3.2)\n\
+         self=$(CDPATH= cd -- \"$(dirname -- \"$0\")\" && pwd)\n\
+         oldifs=$IFS\n\
+         IFS=:\n\
+         rest=\n\
+         for d in $PATH; do\n\
+         \x20   [ \"$d\" = \"$self\" ] || rest=\"${rest:+$rest:}$d\"\n\
+         done\n\
+         IFS=$oldifs\n\
+         PATH=$rest\n\
+         export PATH\n\
+         ";
+    for tool in ["cc", "gcc", "g++", "c++", "clang", "clang++"] {
+        write_wrapper(dir, tool, &format!("{preamble}exec {tool} {compile_flags} \"$@\"\n"))?;
+    }
+    for tool in ["ld", "ld.lld", "lld", "gold"] {
+        write_wrapper(dir, tool, &format!("{preamble}exec {tool} {link_flags} \"$@\"\n"))?;
+    }
+    Ok(())
+}
+
+fn write_wrapper(dir: &Path, tool: &str, body: &str) -> Result<(), String> {
+    let path = dir.join(tool);
+    std::fs::write(&path, body).map_err(|e| format!("write {}: {e}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+            .map_err(|e| format!("chmod {}: {e}", path.display()))?;
+    }
+    Ok(())
 }
 
 /// Compile Austral source modules to an AVCE container, returning the
@@ -2762,6 +4309,9 @@ fn push_packs(ctx: &Ctx, args: &[String], id: &Digest) -> Result<String, String>
     if let Some(drv) = manifest.drv_hash {
         block_on(repo.put_derivation(&drv, id)).map_err(|e| e.to_string())?;
     }
+    // The name index is what lets an `install` resolve a package's `dep_dirs`
+    // without the build plan that produced them.
+    block_on(repo.put_name_index(&manifest.name, id)).map_err(|e| e.to_string())?;
     Ok(serde_json::json!({
         "manifest": hex(id),
         "name": manifest.name,
@@ -2772,6 +4322,7 @@ fn push_packs(ctx: &Ctx, args: &[String], id: &Digest) -> Result<String, String>
         "pack": pack_id.map(|p| hex(&p)),
         "remote": repo.label(),
         "signed": signer.is_some(),
+        "index": manifest.name,
         "note": "one immutable L0 pack of the chunks no pack covered; no store copy, no re-chunking",
     })
     .to_string())
@@ -3065,19 +4616,19 @@ fn cmd_serve(_ctx: &Ctx, args: &[String]) -> Result<String, String> {
 /// Sign an emitted bundle payload (`umbrella --emit-bundle-manifest`) into a
 /// D24 ML-DSA-65 envelope. Shared by `deploy --bundle/--sign` and `claim sign`.
 fn sign_bundle_claim(args: &[String]) -> Result<serde_json::Value, String> {
-    let path = flag(args, "--bundle").ok_or_else(|| "--sign needs --bundle <payload>".to_string())?;
-    let seed_hex = flag(args, "--sign").ok_or_else(|| "--bundle needs --sign <seed-hex32>".to_string())?;
+    let path =
+        flag(args, "--bundle").ok_or_else(|| "--sign needs --bundle <payload>".to_string())?;
+    let seed_hex =
+        flag(args, "--sign").ok_or_else(|| "--bundle needs --sign <seed-hex32>".to_string())?;
     let payload = std::fs::read(path).map_err(|e| format!("read bundle {path}: {e}"))?;
     let seed = unhex(seed_hex).map_err(|e| format!("bad --sign seed: {e}"))?;
     let key = avm_manifest::claim::signing_key_from_seed(&seed)
         .map_err(|e| format!("bad --sign seed: {e}"))?;
-    let epoch = parse_claim_u64(args, "--epoch")?.ok_or_else(|| {
-        "--sign needs --epoch (the policy epoch goes into the claim)".to_string()
-    })?;
+    let epoch = parse_claim_u64(args, "--epoch")?
+        .ok_or_else(|| "--sign needs --epoch (the policy epoch goes into the claim)".to_string())?;
     let issued_unix = parse_claim_u64(args, "--issued-unix")?.unwrap_or_else(now_unix);
-    let out = flag(args, "--claim-out").ok_or_else(|| {
-        "--sign needs --claim-out <file> for the signed envelope".to_string()
-    })?;
+    let out = flag(args, "--claim-out")
+        .ok_or_else(|| "--sign needs --claim-out <file> for the signed envelope".to_string())?;
     let frame = avm_manifest::claim::sign_claim(&payload, epoch, issued_unix, &key);
     std::fs::write(out, &frame).map_err(|e| format!("write claim {out}: {e}"))?;
     Ok(serde_json::json!({
@@ -3122,8 +4673,7 @@ fn verify_bundle_claim(args: &[String], path: &str) -> Result<serde_json::Value,
             .into_iter()
             .map(|spec| {
                 let (field, class) = spec.split_once('=').ok_or_else(|| {
-                    "--require needs FIELD=CLASS (e.g. cps=symbolic-invariant-proved)"
-                        .to_string()
+                    "--require needs FIELD=CLASS (e.g. cps=symbolic-invariant-proved)".to_string()
                 })?;
                 let class = avm_manifest::evidence::EvidenceClass::parse(class)
                     .ok_or_else(|| format!("--require names unknown class `{class}`"))?;
@@ -3141,8 +4691,7 @@ fn verify_bundle_claim(args: &[String], path: &str) -> Result<serde_json::Value,
     .map_err(|e| format!("claim refused: {e}"))?;
 
     if let Some(out) = flag(args, "--payload-out") {
-        std::fs::write(out, envelope.payload)
-            .map_err(|e| format!("write payload {out}: {e}"))?;
+        std::fs::write(out, envelope.payload).map_err(|e| format!("write payload {out}: {e}"))?;
     }
     Ok(serde_json::json!({
         "verified": path,
@@ -3672,10 +5221,7 @@ mod tests {
 
         // Read-through into a fresh store: the chunks come back as the ranges
         // the plan named, and the manifest is persisted last (fail-closed).
-        let dst = Ctx::at(
-            ts._dir.path().join("dst"),
-            ts._dir.path().join("prefix"),
-        );
+        let dst = Ctx::at(ts._dir.path().join("dst"), ts._dir.path().join("prefix"));
         let out = ts._dir.path().join("out.bin");
         let pull = cmd_pull(
             &dst,
@@ -4357,6 +5903,328 @@ mod tests {
             "b2",
             "the rebuilt stage ran the edited script inside the root"
         );
+    }
+
+    /// A host program by name, for tests that need a real compiler.
+    fn find_on_host_path(program: &str) -> Option<PathBuf> {
+        let path = std::env::var_os("PATH")?;
+        std::env::split_paths(&path)
+            .map(|dir| dir.join(program))
+            .find(|candidate| candidate.is_file())
+    }
+
+    /// One-shot loopback HTTP server for a source download.
+    fn serve_source(body: Vec<u8>) -> String {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut socket) = stream else { continue };
+                let mut head = [0u8; 2048];
+                let _ = socket.read(&mut head);
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = socket.write_all(response.as_bytes());
+                let _ = socket.write_all(&body);
+                let _ = socket.flush();
+            }
+        });
+        base
+    }
+
+    /// A translated plan's `source_urls` are hydrated by `build-chain` itself:
+    /// the stage receives the verified bytes as a content-addressed source,
+    /// and a mismatched sha256 refuses before the stage runs.
+    #[test]
+    fn build_chain_hydrates_a_plan_source_url() {
+        use sha2::Digest;
+        let ts = TempStore::new();
+        cmd_init(&ts.ctx).unwrap();
+        let body = b"from the mirror\n";
+        let sha = sha2::Sha256::digest(body)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        let base = serve_source(body.to_vec());
+        let scripts = ts._dir.path().join("scripts");
+        std::fs::create_dir_all(&scripts).unwrap();
+        write(
+            &scripts.join("demo.sh"),
+            b"cat source-0 > \"$out/copied\"\n",
+        );
+        let plan = ts._dir.path().join("plan.json");
+        let entry = |sha: &str| {
+            serde_json::json!({
+                "derivations": [
+                    {"name": "demo", "version": "1", "builder_symbol": "stdenv.build",
+                     "dependencies": [], "sources": [],
+                     "source_urls": [{"url": format!("{base}/demo.tar.gz"), "sha256": sha}],
+                     "env_vars": []},
+                ]
+            })
+        };
+        std::fs::write(&plan, entry(&sha).to_string()).unwrap();
+        let args = vec![
+            plan.display().to_string(),
+            "--scripts".into(),
+            scripts.display().to_string(),
+            "--work".into(),
+            ts._dir.path().join("work").display().to_string(),
+        ];
+        let report: serde_json::Value =
+            serde_json::from_str(&cmd_build_chain(&ts.ctx, &args).unwrap()).unwrap();
+        assert_eq!(report["stages"][0]["sources_hydrated"], 1);
+        assert_eq!(
+            std::fs::read_to_string(ts._dir.path().join("work/stages/demo/out/copied")).unwrap(),
+            "from the mirror\n"
+        );
+
+        // A different pin refuses the bytes the server served, before any
+        // stage script runs.
+        std::fs::write(&plan, entry(&"0".repeat(64)).to_string()).unwrap();
+        let error = cmd_build_chain(
+            &ts.ctx,
+            &[
+                plan.display().to_string(),
+                "--scripts".into(),
+                scripts.display().to_string(),
+                "--work".into(),
+                ts._dir.path().join("refused").display().to_string(),
+            ],
+        )
+        .unwrap_err();
+        assert!(error.contains("plan pins"), "{error}");
+        assert!(
+            !ts._dir.path().join("refused/stages/demo/out/copied").exists(),
+            "a refused source must not run the stage"
+        );
+    }
+
+    /// Task 2.2 end to end: `build-chain` compiles a dependency through the
+    /// merged sysroot, links the dependent with the wrapper's relative
+    /// `$ORIGIN` RUNPATH, and the result runs once the two slots sit beside
+    /// each other as they will after install.
+    #[test]
+    fn build_chain_links_a_dependency_through_the_merged_sysroot() {
+        if find_on_host_path("cc").is_none() && find_on_host_path("gcc").is_none() {
+            eprintln!("SKIP (explained gap, not a pass): no `cc`/`gcc` on the host PATH");
+            return;
+        }
+        let ts = TempStore::new();
+        cmd_init(&ts.ctx).unwrap();
+        let scripts = ts._dir.path().join("scripts");
+        std::fs::create_dir_all(&scripts).unwrap();
+        write(
+            &scripts.join("base.sh"),
+            b"mkdir -p \"$out/share\"\nprintf 'base\n' > \"$out/share/base\"\n",
+        );
+        write(
+            &scripts.join("libfoo.sh"),
+            b"mkdir -p \"$out/lib\" \"$out/include\"\n\
+              cat > foo.h <<'EOF'\n\
+              int foo(void);\n\
+              EOF\n\
+              cat > foo.c <<'EOF'\n\
+              int foo(void) { return 7; }\n\
+              EOF\n\
+              cc -fPIC -shared -o \"$out/lib/libfoo.so\" foo.c\n\
+              cp foo.h \"$out/include/foo.h\"\n",
+        );
+        write(
+            &scripts.join("app.sh"),
+            b"mkdir -p \"$out/bin\"\n\
+              cat > app.c <<'EOF'\n\
+              #include <foo.h>\n\
+              #include <stdio.h>\n\
+              int main(void) { printf(\"%d\\n\", foo()); return 0; }\n\
+              EOF\n\
+              cc app.c -lfoo -o \"$out/bin/app\"\n",
+        );
+        let plan = ts._dir.path().join("plan.json");
+        std::fs::write(
+            &plan,
+            serde_json::json!({
+                "derivations": [
+                    {"name": "base", "version": "1", "builder_symbol": "stdenv.build",
+                     "dependencies": [], "sources": [], "env_vars": []},
+                    {"name": "libfoo", "version": "1", "builder_symbol": "stdenv.build",
+                     "dependencies": ["base"], "sources": [], "env_vars": []},
+                    {"name": "app", "version": "1", "builder_symbol": "stdenv.build",
+                     "dependencies": ["libfoo"], "sources": [], "env_vars": []},
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let work = ts._dir.path().join("work");
+        let text = cmd_build_chain(
+            &ts.ctx,
+            &[
+                plan.display().to_string(),
+                "--scripts".into(),
+                scripts.display().to_string(),
+                "--work".into(),
+                work.display().to_string(),
+            ],
+        )
+        .unwrap();
+        let report: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let stage = |name: &str| -> &serde_json::Value {
+            report["stages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|entry| entry["derivation"] == name)
+                .unwrap_or_else(|| panic!("no stage {name} in {text}"))
+        };
+
+        let app = work.join("stages/app/out/bin/app");
+        let bytes = std::fs::read(&app).unwrap();
+        let facts = avm_exec::audit(&bytes).unwrap();
+        let lib_slot =
+            avm_exec::slot_dirname(stage("libfoo")["tree_digest"].as_str().unwrap(), "libfoo")
+                .unwrap();
+        assert!(
+            facts.rpath.is_empty(),
+            "--enable-new-dtags must produce RUNPATH, not RPATH: {:?}",
+            facts.rpath
+        );
+        assert_eq!(
+            facts.runpath[..2],
+            [
+                "$ORIGIN/../lib".to_string(),
+                format!("$ORIGIN/../../{lib_slot}/lib"),
+            ],
+            "the wrapper must name its own lib and the dependency's slot: {:?}",
+            facts.runpath
+        );
+
+        // The install layout: app and its dependency in sibling slots. The
+        // merged sysroot is removed first, so only the relative hop can resolve
+        // the library (the host cc records its own absolute search dirs in
+        // RUNPATH, and that tree must not be what makes this pass).
+        std::fs::remove_dir_all(work.join("sysroots/app")).unwrap();
+        let install = tempfile::tempdir().unwrap();
+        let app_slot = avm_exec::slot_dirname(
+            stage("app")["tree_digest"].as_str().unwrap(),
+            "app",
+        )
+        .unwrap();
+        std::fs::create_dir_all(install.path().join(&app_slot).join("bin")).unwrap();
+        std::fs::create_dir_all(install.path().join(&lib_slot).join("lib")).unwrap();
+        std::fs::copy(&app, install.path().join(&app_slot).join("bin/app")).unwrap();
+        std::fs::copy(
+            work.join("stages/libfoo/out/lib/libfoo.so"),
+            install.path().join(&lib_slot).join("lib/libfoo.so"),
+        )
+        .unwrap();
+        let run = Command::new(install.path().join(app_slot).join("bin/app"))
+            .output()
+            .unwrap();
+        assert!(
+            run.status.success(),
+            "the dependency did not resolve at $ORIGIN: {}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&run.stdout), "7\n");
+    }
+
+    /// `--audit-profile` is fail-closed: a produced ELF the profile refuses
+    /// makes the stage fail before its output is stored; without the flag the
+    /// same stage builds.
+    #[test]
+    fn build_chain_audit_profile_fails_closed() {
+        let ts = TempStore::new();
+        cmd_init(&ts.ctx).unwrap();
+        let scripts = ts._dir.path().join("scripts");
+        std::fs::create_dir_all(&scripts).unwrap();
+        write(
+            &scripts.join("bad.sh"),
+            b"mkdir -p \"$out/bin\"\nprintf '\\177ELFnot-an-elf' > \"$out/bin/bad\"\n",
+        );
+        let plan = ts._dir.path().join("plan.json");
+        std::fs::write(
+            &plan,
+            serde_json::json!({
+                "derivations": [
+                    {"name": "bad", "version": "1", "builder_symbol": "stdenv.build",
+                     "dependencies": [], "sources": [], "env_vars": []},
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let run = |work: &std::path::Path, extra: &[String]| {
+            let mut args = vec![
+                plan.display().to_string(),
+                "--scripts".into(),
+                scripts.display().to_string(),
+                "--work".into(),
+                work.display().to_string(),
+            ];
+            args.extend_from_slice(extra);
+            cmd_build_chain(&ts.ctx, &args)
+        };
+
+        let error = run(
+            &ts._dir.path().join("audited"),
+            &["--audit-profile".into(), "posix-generic".into()],
+        )
+        .unwrap_err();
+        assert!(error.contains("bin/bad"), "{error}");
+        assert!(error.contains("target audit"), "{error}");
+
+        let report: serde_json::Value =
+            serde_json::from_str(&run(&ts._dir.path().join("plain"), &[]).unwrap()).unwrap();
+        assert_eq!(report["stages"][0]["audited"], false);
+        assert_eq!(report["stages"][0]["status"], "success");
+    }
+
+    /// `audit` is the profile rule without the install: a malformed ELF is
+    /// refused by the name of the file that carries it, a tree of plain files
+    /// is counted and skipped, and a missing `--profile` is a usage error
+    /// rather than a default.
+    #[test]
+    fn audit_refuses_a_malformed_elf_and_skips_plain_files() {
+        let ts = TempStore::new();
+        let tree = ts._dir.path().join("payload");
+        std::fs::create_dir_all(tree.join("bin")).unwrap();
+        write(&tree.join("README"), b"not an elf\n");
+        write(&tree.join("bin/broken"), b"\x7fELFjunk");
+
+        let error = cmd_audit(
+            &ts.ctx,
+            &[
+                tree.display().to_string(),
+                "--profile".into(),
+                "android-aarch64".into(),
+            ],
+        )
+        .unwrap_err();
+        assert!(error.contains("bin/broken"), "{error}");
+
+        std::fs::remove_file(tree.join("bin/broken")).unwrap();
+        let report: serde_json::Value = serde_json::from_str(
+            &cmd_audit(
+                &ts.ctx,
+                &[
+                    tree.display().to_string(),
+                    "--profile".into(),
+                    "android-aarch64".into(),
+                ],
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(report["audited"], 0);
+        assert_eq!(report["skipped"], 1);
+
+        let error = cmd_audit(&ts.ctx, &[tree.display().to_string()]).unwrap_err();
+        assert!(error.contains("--profile"), "{error}");
     }
 
     #[test]
@@ -6366,16 +8234,8 @@ cp '{plan}' "$PLAN"
 
     fn claim_payload() -> Vec<u8> {
         let fields = [
-            "module",
-            "profile",
-            "schema",
-            "sources",
-            "features",
-            "grants",
-            "cps",
-            "provider",
-            "adapters",
-            "exports",
+            "module", "profile", "schema", "sources", "features", "grants", "cps", "provider",
+            "adapters", "exports",
         ];
         let evidence: serde_json::Map<String, serde_json::Value> = fields
             .into_iter()
@@ -6594,9 +8454,15 @@ cp '{plan}' "$PLAN"
         out[4] = 2; // ELFCLASS64
         out[5] = 1; // little endian
         out[6] = 1;
-        let put16 = |out: &mut Vec<u8>, at: usize, v: u16| out[at..at + 2].copy_from_slice(&v.to_le_bytes());
-        let put32 = |out: &mut Vec<u8>, at: usize, v: u32| out[at..at + 4].copy_from_slice(&v.to_le_bytes());
-        let put64 = |out: &mut Vec<u8>, at: usize, v: u64| out[at..at + 8].copy_from_slice(&v.to_le_bytes());
+        let put16 = |out: &mut Vec<u8>, at: usize, v: u16| {
+            out[at..at + 2].copy_from_slice(&v.to_le_bytes())
+        };
+        let put32 = |out: &mut Vec<u8>, at: usize, v: u32| {
+            out[at..at + 4].copy_from_slice(&v.to_le_bytes())
+        };
+        let put64 = |out: &mut Vec<u8>, at: usize, v: u64| {
+            out[at..at + 8].copy_from_slice(&v.to_le_bytes())
+        };
         put16(&mut out, 16, 2); // ET_EXEC
         put64(&mut out, 24, entry);
         put64(&mut out, 32, phoff as u64);
@@ -6645,7 +8511,12 @@ cp '{plan}' "$PLAN"
         let env = Some(PathBuf::from("/env"));
         let plan = Some(PathBuf::from("/plan"));
         assert_eq!(
-            resolve_prefix(flag.clone(), env.clone(), plan.clone(), Target::PosixGeneric),
+            resolve_prefix(
+                flag.clone(),
+                env.clone(),
+                plan.clone(),
+                Target::PosixGeneric
+            ),
             (PathBuf::from("/flag"), "flag")
         );
         assert_eq!(
@@ -6662,19 +8533,39 @@ cp '{plan}' "$PLAN"
         );
         assert_eq!(
             resolve_prefix(None, None, None, Target::AndroidAarch64),
-            (PathBuf::from("/data/data/com.termux/files/usr"), "profile")
+            (PathBuf::from("/data/data/app.suzuri/files"), "profile")
         );
     }
 
-    /// §11.1: the store is `<prefix>/store` unless a store is named.
+    /// §11.1: the store is the profile's directory under the prefix unless a
+    /// store is named — `store` on a host prefix, `s` on Android (§3.2).
     #[test]
     fn store_follows_the_prefix_unless_it_is_named() {
         assert_eq!(
-            resolve_store(None, Path::new("/pre")),
+            resolve_store(None, Path::new("/pre"), Target::PosixGeneric),
             PathBuf::from("/pre/store")
         );
+        // §11.1's chunk store is `<prefix>/store` on every profile; the
+        // package slots are the profile's own directory (`s` on Android,
+        // `pkg` elsewhere) and are not this path.
         assert_eq!(
-            resolve_store(Some(PathBuf::from("/elsewhere")), Path::new("/pre")),
+            resolve_store(
+                None,
+                Path::new("/data/data/app.suzuri/files"),
+                Target::AndroidAarch64
+            ),
+            PathBuf::from("/data/data/app.suzuri/files/store")
+        );
+        assert_eq!(
+            Target::AndroidAarch64.store_root_for(Path::new("/data/data/app.suzuri/files")),
+            PathBuf::from("/data/data/app.suzuri/files/s")
+        );
+        assert_eq!(
+            resolve_store(
+                Some(PathBuf::from("/elsewhere")),
+                Path::new("/pre"),
+                Target::PosixGeneric
+            ),
             PathBuf::from("/elsewhere")
         );
     }
@@ -6718,7 +8609,8 @@ cp '{plan}' "$PLAN"
         let ts = TempStore::new();
         let id = store_file(&ts.ctx, b"AVMC cell bytes", "greet", "1.0");
         let report: serde_json::Value =
-            serde_json::from_str(&cmd_install(&ts.ctx, std::slice::from_ref(&id)).unwrap()).unwrap();
+            serde_json::from_str(&cmd_install(&ts.ctx, std::slice::from_ref(&id)).unwrap())
+                .unwrap();
         assert_eq!(report["name"], "greet");
         assert_eq!(report["identity"], id);
         assert!(report["bin"].is_null(), "{report}");
@@ -6764,11 +8656,8 @@ cp '{plan}' "$PLAN"
         let ts = TempStore::new();
         let payload = elf64(Some("/lib64/ld-linux-x86-64.so.2"), 0x4000, 0x401000);
         let id = store_file(&ts.ctx, &payload, "hello", "2.12");
-        let error = cmd_install(
-            &ts.ctx,
-            &[id, "--profile".into(), "android-aarch64".into()],
-        )
-        .unwrap_err();
+        let error =
+            cmd_install(&ts.ctx, &[id, "--profile".into(), "android-aarch64".into()]).unwrap_err();
         assert!(error.contains("/system/bin/linker64"), "{error}");
         assert!(!ts.ctx.prefix.join("bin/hello").exists());
         assert!(!ts.ctx.prefix.join("lib/avm/hello-2.12").exists());
@@ -6784,5 +8673,868 @@ cp '{plan}' "$PLAN"
         cmd_install(&ts.ctx, std::slice::from_ref(&id)).unwrap();
         let record = std::fs::read_to_string(ts.ctx.prefix.join("etc/avm/installed.toml")).unwrap();
         assert_eq!(record.matches("[[installed]]").count(), 1, "{record}");
+    }
+
+    /// A canonical package archive installs into its own slot (not the old
+    /// single-file projection), with the placeholders expanded on the
+    /// projected copy and `profile/bin` pointing at it; `remove` takes all of
+    /// it back out. §3.2 / Sprint 1 Task 1.4.
+    #[test]
+    #[cfg(unix)]
+    fn a_package_archive_installs_into_an_isolated_slot_and_removes() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let ts = TempStore::new();
+        let tree = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tree.path().join("bin")).unwrap();
+        std::fs::create_dir_all(tree.path().join("share/doc")).unwrap();
+        std::fs::write(
+            tree.path().join("bin/hello"),
+            b"#!/bin/sh\nexec @SELF@/bin/hello.real \"$@\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(
+            tree.path().join("bin/hello"),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        std::fs::write(
+            tree.path().join("share/doc/notes"),
+            b"rendered from @STORE_ROOT@\n",
+        )
+        .unwrap();
+        let meta = avm_exec::builder::PkgMeta::measure(
+            tree.path(),
+            avm_exec::builder::PkgMeta {
+                schema: 1,
+                upstream_pkg: "hello".into(),
+                upstream_ver: "2.12".into(),
+                prefix_mode: String::new(),
+                store_dirname: "dir-hello".into(),
+                dep_dirs: vec![],
+                hooks: vec![],
+                copyright_relpath: Some("share/doc/notes".into()),
+                files: vec![],
+            },
+        )
+        .unwrap();
+        let (archive, _, _) = avm_exec::builder::canonical_package(tree.path(), &meta).unwrap();
+        let id = store_file(&ts.ctx, &archive, "hello", "2.12");
+
+        let report: serde_json::Value =
+            serde_json::from_str(&cmd_install(&ts.ctx, std::slice::from_ref(&id)).unwrap())
+                .unwrap();
+        assert_eq!(report["layout"], "isolated", "{report}");
+        assert_eq!(report["files"], 2);
+        let slot = ts.ctx.prefix.join("pkg/dir-hello");
+        assert_eq!(report["store_dir"], slot.display().to_string());
+        // Expanded on the projected copy...
+        assert_eq!(
+            std::fs::read_to_string(slot.join("bin/hello")).unwrap(),
+            format!("#!/bin/sh\nexec {}/bin/hello.real \"$@\"\n", slot.display())
+        );
+        assert_eq!(
+            std::fs::read_to_string(slot.join("share/doc/notes")).unwrap(),
+            format!("rendered from {}\n", ts.ctx.prefix.join("pkg").display())
+        );
+        // ...while the archive it came from still names the placeholders, so
+        // the same cell installs at another prefix unchanged.
+        assert!(String::from_utf8_lossy(&archive).contains("@SELF@"));
+
+        let link = ts.ctx.prefix.join("profile/bin/hello");
+        assert_eq!(
+            std::fs::read_link(&link).unwrap(),
+            PathBuf::from("../../../pkg/dir-hello/bin/hello")
+        );
+        let record = std::fs::read_to_string(ts.ctx.prefix.join("etc/avm/installed.toml")).unwrap();
+        assert!(record.contains("[[package]]"), "{record}");
+        assert!(record.contains("store_dir = \"dir-hello\""), "{record}");
+
+        let removed: serde_json::Value =
+            serde_json::from_str(&cmd_remove(&ts.ctx, &["hello".to_string()]).unwrap()).unwrap();
+        assert_eq!(removed["name"], "hello");
+        assert_eq!(removed["bin"], serde_json::json!(["hello"]));
+        assert!(!slot.exists());
+        assert!(link.symlink_metadata().is_err());
+        let record = std::fs::read_to_string(ts.ctx.prefix.join("etc/avm/installed.toml")).unwrap();
+        assert!(!record.contains("dir-hello"), "{record}");
+
+        // A second removal has nothing to remove, and says which names exist.
+        let error = cmd_remove(&ts.ctx, &["hello".to_string()]).unwrap_err();
+        assert!(error.contains("not installed"), "{error}");
+    }
+
+    /// One package archive holding `bin/<leaf>`, under the slot `dir`.
+    fn package_cell(ctx: &Ctx, dir: &str, name: &str, leaf: &str, version: &str) -> String {
+        use std::os::unix::fs::PermissionsExt;
+        let tree = tempfile::tempdir().unwrap();
+        let bin = tree.path().join("bin").join(leaf);
+        std::fs::create_dir_all(bin.parent().unwrap()).unwrap();
+        std::fs::write(&bin, format!("#!/bin/sh\n# {version}\n")).unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let meta = avm_exec::builder::PkgMeta::measure(
+            tree.path(),
+            avm_exec::builder::PkgMeta {
+                schema: 1,
+                upstream_pkg: name.into(),
+                upstream_ver: version.into(),
+                prefix_mode: String::new(),
+                store_dirname: dir.into(),
+                dep_dirs: vec![],
+                hooks: vec![],
+                copyright_relpath: None,
+                files: vec![],
+            },
+        )
+        .unwrap();
+        let (archive, _, _) = avm_exec::builder::canonical_package(tree.path(), &meta).unwrap();
+        store_file(ctx, &archive, name, version)
+    }
+
+    /// `put --sign` into the store, for the signer-policy tests.
+    fn store_file_signed(
+        ctx: &Ctx,
+        bytes: &[u8],
+        name: &str,
+        version: &str,
+        seed: [u8; 32],
+    ) -> String {
+        let path = ctx.store_dir.join(format!("{name}-{version}-signed.cell"));
+        std::fs::create_dir_all(&ctx.store_dir).unwrap();
+        std::fs::write(&path, bytes).unwrap();
+        let out = cmd_put(
+            ctx,
+            &[
+                path.display().to_string(),
+                "--name".into(),
+                name.into(),
+                "--version".into(),
+                version.into(),
+                "--sign".into(),
+                avm_cas::engine::hex(&seed),
+            ],
+        )
+        .unwrap();
+        out.split_whitespace().next().unwrap().to_string()
+    }
+
+    /// `--allow-signer` demands a signature from a listed key: an unsigned
+    /// cell and a foreign signer are both refused before anything is written,
+    /// and the recorded signer installs.
+    #[test]
+    #[cfg(unix)]
+    fn install_enforces_the_signer_allowlist() {
+        let ts = TempStore::new();
+        let seed = [0x42u8; 32];
+        let trusted = avm_cas::engine::hex(&avm_manifest::verifying_key_bytes(
+            &avm_manifest::claim::signing_key_from_seed(&seed).unwrap(),
+        ));
+        let other = avm_cas::engine::hex(&avm_manifest::verifying_key_bytes(
+            &avm_manifest::claim::signing_key_from_seed(&[0x43u8; 32]).unwrap(),
+        ));
+
+        let unsigned = store_file(&ts.ctx, b"AVMC unsigned", "plain", "1");
+        let error = cmd_install(
+            &ts.ctx,
+            &[unsigned, "--allow-signer".into(), trusted.clone()],
+        )
+        .unwrap_err();
+        assert!(error.contains("unsigned"), "{error}");
+
+        let id = store_file_signed(&ts.ctx, b"AVMC signed", "signme", "1", seed);
+        let error =
+            cmd_install(&ts.ctx, &[id.clone(), "--allow-signer".into(), other]).unwrap_err();
+        assert!(error.contains("untrusted key"), "{error}");
+        assert!(!ts.ctx.prefix.join("lib/avm/signme-1").exists());
+
+        let report: serde_json::Value = serde_json::from_str(
+            &cmd_install(&ts.ctx, &[id, "--allow-signer".into(), trusted]).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(report["name"], "signme");
+    }
+
+    /// The D24 gate runs before a package is unpacked: a claim signed by a key
+    /// outside `--trust` leaves the prefix untouched, and a trusted claim at
+    /// the required epoch installs.
+    #[test]
+    #[cfg(unix)]
+    fn install_runs_the_d24_claim_gate_before_writing() {
+        let ts = TempStore::new();
+        let id = package_cell(&ts.ctx, "dir-claimed", "claimed", "claimed", "1");
+        let key = avm_manifest::claim::signing_key_from_seed(&[0x42u8; 32]).unwrap();
+        let trusted = avm_cas::engine::hex(&avm_manifest::verifying_key_bytes(&key));
+        let other = avm_cas::engine::hex(&avm_manifest::verifying_key_bytes(
+            &avm_manifest::claim::signing_key_from_seed(&[0x43u8; 32]).unwrap(),
+        ));
+
+        let claim = ts._dir.path().join("claim.avmc");
+        std::fs::write(
+            &claim,
+            avm_manifest::claim::sign_claim(&claim_payload(), 7, 1_000, &key),
+        )
+        .unwrap();
+        let claim_arg = claim.display().to_string();
+
+        let error = cmd_install(
+            &ts.ctx,
+            &[
+                id.clone(),
+                "--claim".into(),
+                claim_arg.clone(),
+                "--trust".into(),
+                other,
+            ],
+        )
+        .unwrap_err();
+        assert!(error.contains("not trusted"), "{error}");
+        assert!(!ts.ctx.prefix.join("pkg/dir-claimed").exists());
+        assert!(!ts.ctx.prefix.join("etc/avm/installed.toml").exists());
+
+        let report: serde_json::Value = serde_json::from_str(
+            &cmd_install(
+                &ts.ctx,
+                &[
+                    id,
+                    "--claim".into(),
+                    claim_arg,
+                    "--trust".into(),
+                    trusted,
+                    "--epoch".into(),
+                    "7".into(),
+                ],
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(report["claim"]["epoch"], 7);
+        assert!(ts.ctx.prefix.join("pkg/dir-claimed").is_dir());
+    }
+
+    /// `upgrade` projects the new slot and link first, then drops the slot the
+    /// previous version owned; it refuses a name that is not installed and a
+    /// payload that owns no slot.
+    #[test]
+    #[cfg(unix)]
+    fn upgrade_replaces_the_previous_slot_and_its_links() {
+        let ts = TempStore::new();
+        let first = package_cell(&ts.ctx, "dir-hello-1", "hello", "hello", "1");
+        let second = package_cell(&ts.ctx, "dir-hello-2", "hello", "hello2", "2");
+        let other = package_cell(&ts.ctx, "dir-other", "other", "other", "1");
+
+        let error = cmd_upgrade(&ts.ctx, std::slice::from_ref(&second)).unwrap_err();
+        assert!(error.contains("not installed"), "{error}");
+
+        cmd_install(&ts.ctx, std::slice::from_ref(&first)).unwrap();
+        let old_slot = ts.ctx.prefix.join("pkg/dir-hello-1");
+        assert!(old_slot.is_dir());
+
+        let report: serde_json::Value =
+            serde_json::from_str(&cmd_upgrade(&ts.ctx, std::slice::from_ref(&second)).unwrap())
+                .unwrap();
+        assert_eq!(report["upgraded"], true);
+        assert_eq!(
+            report["previous"]["store_dir"],
+            old_slot.display().to_string()
+        );
+        assert_eq!(report["previous"]["bin"], serde_json::json!(["hello"]));
+        assert!(!old_slot.exists());
+        assert!(ts.ctx.prefix.join("pkg/dir-hello-2").is_dir());
+        // The old leaf is gone with its slot; the new one points at the new
+        // slot, relatively.
+        assert!(ts
+            .ctx
+            .prefix
+            .join("profile/bin/hello")
+            .symlink_metadata()
+            .is_err());
+        assert_eq!(
+            std::fs::read_link(ts.ctx.prefix.join("profile/bin/hello2")).unwrap(),
+            PathBuf::from("../../../pkg/dir-hello-2/bin/hello2")
+        );
+        let record = std::fs::read_to_string(ts.ctx.prefix.join("etc/avm/installed.toml")).unwrap();
+        assert_eq!(record.matches("[[package]]").count(), 1, "{record}");
+        assert!(record.contains("dir-hello-2"), "{record}");
+        assert!(!record.contains("dir-hello-1"), "{record}");
+
+        // A single-file payload has no slot to replace.
+        let plain = store_file(&ts.ctx, b"AVMC cell bytes", "hello", "3");
+        let error = cmd_upgrade(&ts.ctx, &[plain]).unwrap_err();
+        assert!(error.contains("single-file"), "{error}");
+
+        // Upgrading one package leaves another's slot in place.
+        cmd_install(&ts.ctx, std::slice::from_ref(&other)).unwrap();
+        assert!(ts.ctx.prefix.join("pkg/dir-other").is_dir());
+        assert!(ts.ctx.prefix.join("pkg/dir-hello-2").is_dir());
+    }
+
+    /// One package archive under the slot `dir`, carrying `deps` and (with
+    /// `--drv`) the derivation the plan gives it; returns the manifest hash.
+    fn dep_cell(ctx: &Ctx, dir: &str, name: &str, drv: Option<&str>) -> String {
+        use std::os::unix::fs::PermissionsExt;
+        let tree = tempfile::tempdir().unwrap();
+        let bin = tree.path().join("bin").join(name);
+        std::fs::create_dir_all(bin.parent().unwrap()).unwrap();
+        std::fs::write(&bin, b"#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let meta = avm_exec::builder::PkgMeta::measure(
+            tree.path(),
+            avm_exec::builder::PkgMeta {
+                schema: 1,
+                upstream_pkg: name.into(),
+                upstream_ver: "1".into(),
+                prefix_mode: String::new(),
+                store_dirname: dir.into(),
+                dep_dirs: vec![],
+                hooks: vec![],
+                copyright_relpath: None,
+                files: vec![],
+            },
+        )
+        .unwrap();
+        let (archive, _, _) = avm_exec::builder::canonical_package(tree.path(), &meta).unwrap();
+        let path = ctx.store_dir.join(format!("{name}-{dir}.cell"));
+        std::fs::create_dir_all(&ctx.store_dir).unwrap();
+        std::fs::write(&path, &archive).unwrap();
+        let mut args = vec![
+            path.display().to_string(),
+            "--name".into(),
+            name.into(),
+            "--version".into(),
+            "1".into(),
+        ];
+        if let Some(drv) = drv {
+            args.push("--drv".into());
+            args.push(drv.into());
+        }
+        cmd_put(ctx, &args)
+            .unwrap()
+            .split_whitespace()
+            .next()
+            .unwrap()
+            .to_string()
+    }
+
+    /// One plan file holding a single derivation; returns its path and the
+    /// Merkle id the plan itself resolves it to.
+    fn one_derivation_plan(path: &Path, name: &str) -> ([u8; 32], String) {
+        let doc = serde_json::json!({
+            "derivations": [{
+                "name": name,
+                "version": "1",
+                "builder_symbol": "stdenv.build",
+                "dependencies": [],
+                "sources": [],
+                "env_vars": [],
+            }],
+        });
+        std::fs::write(path, serde_json::to_vec_pretty(&doc).unwrap()).unwrap();
+        let plan = load_plan(&path.display().to_string()).unwrap();
+        let id = plan.resolve(None).unwrap().ids[name];
+        (id, path.display().to_string())
+    }
+
+    /// `install --remote --plan` walks a package's `dep_dirs` through the
+    /// repository's derivation index: the dependency's manifest and chunks
+    /// are pulled, its slot is projected before the package that links it, and
+    /// both are recorded. §3.2 / Sprint 1 Task 1.4.
+    #[test]
+    #[cfg(unix)]
+    fn install_pulls_a_packages_dep_dirs_from_the_repository() {
+        let src = TempStore::new();
+        let dst = TempStore::new();
+        let plan_path = src._dir.path().join("plan.json");
+        let (drv, plan_arg) = one_derivation_plan(&plan_path, "libgreet");
+        let dep_id = dep_cell(
+            &src.ctx,
+            "aaaaaaaaaaaaaaaaaaaaaaaaaa-libgreet",
+            "libgreet",
+            Some(&hex(&drv)),
+        );
+
+        // The repository holds only the dependency: the named package is
+        // local, which is what makes the pull part of `install`.
+        let remote = src._dir.path().join("repo");
+        let spec = format!("fs:{}", remote.display());
+        cmd_push(&src.ctx, &[dep_id.clone(), "--remote".into(), spec.clone()]).unwrap();
+
+        // The target archive names the slot its `$ORIGIN` hops reach.
+        let tree = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tree.path().join("bin")).unwrap();
+        std::fs::write(tree.path().join("bin/app"), b"#!/bin/sh\n").unwrap();
+        let meta = avm_exec::builder::PkgMeta::measure(
+            tree.path(),
+            avm_exec::builder::PkgMeta {
+                schema: 1,
+                upstream_pkg: "app".into(),
+                upstream_ver: "1".into(),
+                prefix_mode: String::new(),
+                store_dirname: "bbbbbbbbbbbbbbbbbbbbbbbbbb-app".into(),
+                dep_dirs: vec!["aaaaaaaaaaaaaaaaaaaaaaaaaa-libgreet".into()],
+                hooks: vec![],
+                copyright_relpath: None,
+                files: vec![],
+            },
+        )
+        .unwrap();
+        let (archive, _, _) = avm_exec::builder::canonical_package(tree.path(), &meta).unwrap();
+        let app_id = store_file(&dst.ctx, &archive, "app", "1");
+
+        let report: serde_json::Value = serde_json::from_str(
+            &cmd_install(
+                &dst.ctx,
+                &[app_id, "--remote".into(), spec, "--plan".into(), plan_arg],
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            report["dependencies"].as_array().unwrap().len(),
+            1,
+            "{report}"
+        );
+        assert_eq!(report["dependencies"][0]["name"], "libgreet");
+
+        let dep_slot = dst
+            .ctx
+            .prefix
+            .join("pkg/aaaaaaaaaaaaaaaaaaaaaaaaaa-libgreet");
+        assert!(dep_slot.join("bin/libgreet").is_file(), "{report}");
+        assert!(dst
+            .ctx
+            .prefix
+            .join("pkg/bbbbbbbbbbbbbbbbbbbbbbbbbb-app")
+            .is_dir());
+        assert_eq!(
+            std::fs::read_link(dst.ctx.prefix.join("profile/bin/libgreet")).unwrap(),
+            PathBuf::from("../../../pkg/aaaaaaaaaaaaaaaaaaaaaaaaaa-libgreet/bin/libgreet")
+        );
+
+        // The dependency was pulled, not merely referenced: its manifest is
+        // now in this store, and both slots are recorded.
+        let store = open_store(&dst.ctx).unwrap();
+        let pulled = unhex(&dep_id).unwrap();
+        assert!(store.get_manifest(&pulled).is_ok());
+        let record =
+            std::fs::read_to_string(dst.ctx.prefix.join("etc/avm/installed.toml")).unwrap();
+        assert!(
+            record.contains("store_dir = \"aaaaaaaaaaaaaaaaaaaaaaaaaa-libgreet\""),
+            "{record}"
+        );
+        assert!(
+            record.contains("store_dir = \"bbbbbbbbbbbbbbbbbbbbbbbbbb-app\""),
+            "{record}"
+        );
+    }
+
+    /// The repository's name index resolves a `dep_dirs` slot with no plan:
+    /// `push` publishes `index/<name>/<manifest>`, and `install --remote`
+    /// picks the manifest whose own archive names the slot.
+    #[test]
+    #[cfg(unix)]
+    fn install_resolves_a_dependency_through_the_repositorys_name_index() {
+        let src = TempStore::new();
+        let dst = TempStore::new();
+        let dep_dir = "aaaaaaaaaaaaaaaaaaaaaaaaaa-libgreet";
+        let dep_id = linked_cell(&src.ctx, dep_dir, "libgreet", &[]);
+        let remote = src._dir.path().join("repo");
+        let spec = format!("fs:{}", remote.display());
+        cmd_push(&src.ctx, &[dep_id.clone(), "--remote".into(), spec.clone()]).unwrap();
+
+        let app = linked_cell(
+            &dst.ctx,
+            "bbbbbbbbbbbbbbbbbbbbbbbbbb-app",
+            "app",
+            &[dep_dir.to_string()],
+        );
+        let report: serde_json::Value =
+            serde_json::from_str(&cmd_install(&dst.ctx, &[app, "--remote".into(), spec]).unwrap())
+                .unwrap();
+        assert_eq!(report["dependencies"][0]["name"], "libgreet", "{report}");
+        assert!(dst.ctx.prefix.join(format!("pkg/{dep_dir}")).is_dir());
+        let record =
+            std::fs::read_to_string(dst.ctx.prefix.join("etc/avm/installed.toml")).unwrap();
+        assert_eq!(
+            record_named(&record, "libgreet").boolean("explicit"),
+            Some(false)
+        );
+    }
+
+    /// A dependency that is neither installed nor named by a stored manifest
+    /// is a refusal — never a package projected with a dangling `$ORIGIN` hop.
+    #[test]
+    #[cfg(unix)]
+    fn install_refuses_an_unresolvable_dependency() {
+        let ts = TempStore::new();
+        let tree = tempfile::tempdir().unwrap();
+        std::fs::write(tree.path().join("file"), b"payload").unwrap();
+        let meta = avm_exec::builder::PkgMeta::measure(
+            tree.path(),
+            avm_exec::builder::PkgMeta {
+                schema: 1,
+                upstream_pkg: "app".into(),
+                upstream_ver: "1".into(),
+                prefix_mode: String::new(),
+                store_dirname: "bbbbbbbbbbbbbbbbbbbbbbbbbb-app".into(),
+                dep_dirs: vec!["cccccccccccccccccccccccccc-missing".into()],
+                hooks: vec![],
+                copyright_relpath: None,
+                files: vec![],
+            },
+        )
+        .unwrap();
+        let (archive, _, _) = avm_exec::builder::canonical_package(tree.path(), &meta).unwrap();
+        let id = store_file(&ts.ctx, &archive, "app", "1");
+
+        let error = cmd_install(&ts.ctx, std::slice::from_ref(&id)).unwrap_err();
+        assert!(error.contains("no stored manifest names it"), "{error}");
+        assert!(
+            error.contains("cccccccccccccccccccccccccc-missing"),
+            "{error}"
+        );
+        assert!(!ts
+            .ctx
+            .prefix
+            .join("pkg/bbbbbbbbbbbbbbbbbbbbbbbbbb-app")
+            .exists());
+
+        // A plan only resolves through the repository it names.
+        let plan_path = ts._dir.path().join("plan.json");
+        one_derivation_plan(&plan_path, "missing");
+        let error = cmd_install(
+            &ts.ctx,
+            &[id, "--plan".into(), plan_path.display().to_string()],
+        )
+        .unwrap_err();
+        assert!(error.contains("needs --remote"), "{error}");
+    }
+
+    /// A package whose inventory does not match its bytes is refused before
+    /// anything is projected into the prefix.
+    #[test]
+    #[cfg(unix)]
+    fn a_package_that_does_not_match_its_inventory_is_refused() {
+        let ts = TempStore::new();
+        let tree = tempfile::tempdir().unwrap();
+        std::fs::write(tree.path().join("file"), b"original").unwrap();
+        let mut meta = avm_exec::builder::PkgMeta::measure(
+            tree.path(),
+            avm_exec::builder::PkgMeta {
+                schema: 1,
+                upstream_pkg: "odd".into(),
+                upstream_ver: "1".into(),
+                prefix_mode: String::new(),
+                store_dirname: "dir-odd".into(),
+                dep_dirs: vec![],
+                hooks: vec![],
+                copyright_relpath: None,
+                files: vec![],
+            },
+        )
+        .unwrap();
+        meta.files[0].blake3 = "00".repeat(32);
+        let (archive, _, _) = avm_exec::builder::canonical_package(tree.path(), &meta).unwrap();
+        let id = store_file(&ts.ctx, &archive, "odd", "1");
+        let error = cmd_install(&ts.ctx, std::slice::from_ref(&id)).unwrap_err();
+        assert!(error.contains("does not hash"), "{error}");
+        assert!(!ts.ctx.prefix.join("pkg/dir-odd").exists());
+        let record = std::fs::read_to_string(ts.ctx.prefix.join("etc/avm/installed.toml"));
+        assert!(
+            record.map(|r| !r.contains("dir-odd")).unwrap_or(true),
+            "a refused install must not be recorded"
+        );
+    }
+
+    /// One package archive holding `bin/<name>` under the slot `dir`, naming
+    /// `deps` as the slots its `$ORIGIN` hops reach.
+    fn linked_cell(ctx: &Ctx, dir: &str, name: &str, deps: &[String]) -> String {
+        use std::os::unix::fs::PermissionsExt;
+        let tree = tempfile::tempdir().unwrap();
+        let bin = tree.path().join("bin").join(name);
+        std::fs::create_dir_all(bin.parent().unwrap()).unwrap();
+        std::fs::write(&bin, b"#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let meta = avm_exec::builder::PkgMeta::measure(
+            tree.path(),
+            avm_exec::builder::PkgMeta {
+                schema: 1,
+                upstream_pkg: name.into(),
+                upstream_ver: "1".into(),
+                prefix_mode: String::new(),
+                store_dirname: dir.into(),
+                dep_dirs: deps.to_vec(),
+                hooks: vec![],
+                copyright_relpath: None,
+                files: vec![],
+            },
+        )
+        .unwrap();
+        let (archive, _, _) = avm_exec::builder::canonical_package(tree.path(), &meta).unwrap();
+        store_file(ctx, &archive, name, "1")
+    }
+
+    /// One `[[package]]` record by name, out of the file's text.
+    fn record_named(current: &str, name: &str) -> Record {
+        parse_records(current)
+            .into_iter()
+            .find(|record| record.text("name").as_deref() == Some(name))
+            .unwrap_or_else(|| panic!("no record for {name} in {current}"))
+    }
+
+    /// `install` records a dependency with `explicit = false` and a refcount
+    /// counting the packages that name it; `remove` drops a dependency only
+    /// when the package it came in with was the last one holding it.
+    #[test]
+    #[cfg(unix)]
+    fn remove_prunes_a_dependency_no_other_package_references() {
+        let ts = TempStore::new();
+        let dep = "aaaaaaaaaaaaaaaaaaaaaaaaaa-libgreet";
+        linked_cell(&ts.ctx, dep, "libgreet", &[]);
+        let app = linked_cell(
+            &ts.ctx,
+            "bbbbbbbbbbbbbbbbbbbbbbbbbb-app",
+            "app",
+            &[dep.to_string()],
+        );
+        let other = linked_cell(
+            &ts.ctx,
+            "cccccccccccccccccccccccccc-other",
+            "other",
+            &[dep.to_string()],
+        );
+
+        cmd_install(&ts.ctx, std::slice::from_ref(&app)).unwrap();
+        let text = std::fs::read_to_string(ts.ctx.prefix.join("etc/avm/installed.toml")).unwrap();
+        assert_eq!(
+            record_named(&text, "libgreet").boolean("explicit"),
+            Some(false)
+        );
+        assert_eq!(record_named(&text, "libgreet").count("refcount"), Some(1));
+        assert_eq!(record_named(&text, "app").boolean("explicit"), Some(true));
+        assert_eq!(record_named(&text, "app").count("refcount"), Some(1));
+        assert_eq!(
+            record_named(&text, "app").list("deps"),
+            vec![dep.to_string()]
+        );
+
+        // A second package that names the same slot raises its refcount.
+        cmd_install(&ts.ctx, std::slice::from_ref(&other)).unwrap();
+        let text = std::fs::read_to_string(ts.ctx.prefix.join("etc/avm/installed.toml")).unwrap();
+        assert_eq!(record_named(&text, "libgreet").count("refcount"), Some(2));
+
+        // Removing one of them keeps the slot: the other still reaches it.
+        cmd_remove(&ts.ctx, &["app".to_string()]).unwrap();
+        let dep_slot = ts.ctx.prefix.join(format!("pkg/{dep}"));
+        assert!(dep_slot.is_dir());
+        assert!(ts.ctx.prefix.join("profile/bin/libgreet").exists());
+        let text = std::fs::read_to_string(ts.ctx.prefix.join("etc/avm/installed.toml")).unwrap();
+        assert_eq!(record_named(&text, "libgreet").count("refcount"), Some(1));
+
+        // Removing the last one prunes the dependency with it.
+        let removed: serde_json::Value =
+            serde_json::from_str(&cmd_remove(&ts.ctx, &["other".to_string()]).unwrap()).unwrap();
+        assert_eq!(removed["pruned"][0]["name"], "libgreet");
+        assert!(!dep_slot.exists());
+        assert!(ts
+            .ctx
+            .prefix
+            .join("profile/bin/libgreet")
+            .symlink_metadata()
+            .is_err());
+        let text = std::fs::read_to_string(ts.ctx.prefix.join("etc/avm/installed.toml")).unwrap();
+        assert!(!text.contains("[[package]]"), "{text}");
+    }
+
+    /// `upgrade` replaces the record with the new version's `deps`, so a slot
+    /// only the old closure named is pruned with it, while a slot both
+    /// versions reach stays.
+    #[test]
+    #[cfg(unix)]
+    fn upgrade_prunes_a_dependency_the_new_version_no_longer_references() {
+        let ts = TempStore::new();
+        let keep = "aaaaaaaaaaaaaaaaaaaaaaaaaa-libkeep";
+        let drop = "bbbbbbbbbbbbbbbbbbbbbbbbbb-libdrop";
+        linked_cell(&ts.ctx, keep, "libkeep", &[]);
+        linked_cell(&ts.ctx, drop, "libdrop", &[]);
+        let old = linked_cell(
+            &ts.ctx,
+            "cccccccccccccccccccccccccc-app-v1",
+            "app",
+            &[keep.to_string(), drop.to_string()],
+        );
+        cmd_install(&ts.ctx, &[old]).unwrap();
+        assert!(ts.ctx.prefix.join(format!("pkg/{drop}")).is_dir());
+        assert!(ts.ctx.prefix.join(format!("pkg/{keep}")).is_dir());
+
+        let new = linked_cell(
+            &ts.ctx,
+            "dddddddddddddddddddddddddd-app-v2",
+            "app",
+            &[keep.to_string()],
+        );
+        let report: serde_json::Value =
+            serde_json::from_str(&cmd_upgrade(&ts.ctx, &[new]).unwrap()).unwrap();
+        assert_eq!(report["upgraded"], true);
+        assert_eq!(
+            report["previous"]["store_dir"],
+            ts.ctx
+                .prefix
+                .join("pkg/cccccccccccccccccccccccccc-app-v1")
+                .display()
+                .to_string()
+        );
+        assert_eq!(report["pruned"][0]["name"], "libdrop");
+
+        // The new slot is projected and the old one is gone; the kept
+        // dependency was not pruned and still reads with refcount 1.
+        assert!(ts
+            .ctx
+            .prefix
+            .join("pkg/dddddddddddddddddddddddddd-app-v2")
+            .is_dir());
+        assert!(!ts
+            .ctx
+            .prefix
+            .join("pkg/cccccccccccccccccccccccccc-app-v1")
+            .exists());
+        assert!(ts.ctx.prefix.join(format!("pkg/{keep}")).is_dir());
+        assert!(!ts.ctx.prefix.join(format!("pkg/{drop}")).exists());
+        assert!(ts
+            .ctx
+            .prefix
+            .join("profile/bin/libdrop")
+            .symlink_metadata()
+            .is_err());
+        assert!(ts.ctx.prefix.join("profile/bin/libkeep").exists());
+
+        let text = std::fs::read_to_string(ts.ctx.prefix.join("etc/avm/installed.toml")).unwrap();
+        assert!(!text.contains("libdrop"), "{text}");
+        assert_eq!(record_named(&text, "libkeep").count("refcount"), Some(1));
+        assert_eq!(record_named(&text, "app").count("refcount"), Some(1));
+        assert_eq!(record_named(&text, "app").list("deps"), vec![keep.to_string()]);
+    }
+
+    /// `profile` is a symlink to an immutable generation, switched with one
+    /// rename: an install keeps the previous generation whole.
+    #[test]
+    #[cfg(unix)]
+    fn install_switches_the_profile_generation() {
+        let ts = TempStore::new();
+        let one = package_cell(&ts.ctx, "dir-one", "one", "one", "1");
+        let two = package_cell(&ts.ctx, "dir-two", "two", "two", "1");
+        cmd_install(&ts.ctx, std::slice::from_ref(&one)).unwrap();
+        cmd_install(&ts.ctx, std::slice::from_ref(&two)).unwrap();
+
+        let profile = ts.ctx.prefix.join("profile");
+        assert!(
+            profile.symlink_metadata().unwrap().file_type().is_symlink(),
+            "profile must be a switched symlink"
+        );
+        let active = std::fs::read_link(&profile).unwrap();
+        assert!(active.starts_with("profile.generations"), "{active:?}");
+        // Both entries are visible through the one active generation.
+        assert!(ts.ctx.prefix.join("profile/bin/one").exists());
+        assert!(ts.ctx.prefix.join("profile/bin/two").exists());
+        let generations: Vec<String> = std::fs::read_dir(ts.ctx.prefix.join("profile.generations"))
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(generations.len(), 2, "{generations:?}");
+    }
+
+    /// A `profile/bin` written by an older version (a real directory, links one
+    /// level shallower) is migrated into a generation and keeps resolving.
+    #[test]
+    #[cfg(unix)]
+    fn a_plain_profile_directory_is_migrated_into_a_generation() {
+        let ts = TempStore::new();
+        let slot = ts.ctx.prefix.join("pkg/dir-old");
+        std::fs::create_dir_all(slot.join("bin")).unwrap();
+        std::fs::write(slot.join("bin/old"), b"#!/bin/sh\n").unwrap();
+        std::fs::create_dir_all(ts.ctx.prefix.join("profile/bin")).unwrap();
+        std::os::unix::fs::symlink(
+            "../../pkg/dir-old/bin/old",
+            ts.ctx.prefix.join("profile/bin/old"),
+        )
+        .unwrap();
+
+        let id = package_cell(&ts.ctx, "dir-new", "new", "new", "1");
+        cmd_install(&ts.ctx, std::slice::from_ref(&id)).unwrap();
+
+        let link = ts.ctx.prefix.join("profile/bin/old");
+        assert_eq!(
+            std::fs::read_link(&link).unwrap(),
+            PathBuf::from("../../../pkg/dir-old/bin/old")
+        );
+        assert!(
+            std::fs::read_to_string(&link).is_ok(),
+            "the old link must resolve"
+        );
+        assert!(ts.ctx.prefix.join("profile/bin/new").exists());
+    }
+
+    /// Task 2.2: dependency outputs merge into one sysroot, and the generated
+    /// compiler/linker wrappers carry the sysroot plus relative `$ORIGIN`
+    /// RUNPATH entries for every declared dependency.
+    #[test]
+    fn build_chain_merges_dependencies_and_wraps_the_linker() {
+        let root = tempfile::tempdir().unwrap();
+        let lib = root.path().join("libout");
+        let tool = root.path().join("toolout");
+        for (out, header, libfile) in [
+            (&lib, "libfoo.h", "libfoo.so"),
+            (&tool, "app.h", "libtool.so"),
+        ] {
+            std::fs::create_dir_all(out.join("include")).unwrap();
+            std::fs::create_dir_all(out.join("lib")).unwrap();
+            std::fs::write(out.join("include").join(header), b"// header").unwrap();
+            std::fs::write(out.join("lib").join(libfile), b"\x7fELF").unwrap();
+        }
+        let sysroot = root.path().join("sysroot");
+        merge_dependency_sysroot(&sysroot, &[lib.clone(), tool.clone()]).unwrap();
+        assert_eq!(
+            std::fs::read(sysroot.join("include/libfoo.h")).unwrap(),
+            b"// header"
+        );
+        assert_eq!(
+            std::fs::read(sysroot.join("lib/libtool.so")).unwrap(),
+            b"\x7fELF"
+        );
+
+        let wrappers = root.path().join("wrappers");
+        let deps = vec![
+            ("aaaaaaaaaaaaaaaaaaaaaaaaaa-libfoo".to_string(), lib),
+            ("bbbbbbbbbbbbbbbbbbbbbbbbbb-tool".to_string(), tool),
+        ];
+        write_dependency_wrappers(&wrappers, Some(&sysroot), &deps).unwrap();
+        let cc = std::fs::read_to_string(wrappers.join("cc")).unwrap();
+        assert!(
+            cc.contains(&format!("-isystem '{}'", sysroot.join("include").display())),
+            "the dependency headers are on the search path: {cc}"
+        );
+        assert!(
+            cc.contains(&format!("-L'{}'", sysroot.join("lib").display())),
+            "the dependency libs are on the search path: {cc}"
+        );
+        assert!(
+            !cc.contains("--sysroot"),
+            "a merged dependency tree is not a sysroot: {cc}"
+        );
+        assert!(cc.contains("--enable-new-dtags"), "{cc}");
+        assert!(cc.contains("max-page-size=16384"), "{cc}");
+        assert!(
+            cc.contains("-rpath,'$ORIGIN/../lib:$ORIGIN/../../aaaaaaaaaaaaaaaaaaaaaaaaaa-libfoo/lib:$ORIGIN/../../bbbbbbbbbbbbbbbbbbbbbbbbbb-tool/lib'"),
+            "{cc}"
+        );
+        let ld = std::fs::read_to_string(wrappers.join("ld")).unwrap();
+        assert!(ld.contains("-rpath '$ORIGIN/../lib"), "{ld}");
+        assert!(!ld.contains("-Wl,"), "the linker wrapper passes ld flags directly: {ld}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(wrappers.join("cc")).unwrap().permissions().mode();
+            assert_eq!(mode & 0o111, 0o111, "a wrapper must be executable");
+        }
     }
 }

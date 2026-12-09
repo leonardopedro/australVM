@@ -184,17 +184,11 @@ pub fn serial_map_sum<F: Fn(u32) -> u32>(mapper: F, input: &[u32]) -> u32 {
 /// The tiled schedule: pass 0 maps and partially sums, later passes only sum
 /// the previous pass's partials until one remains. Short tails add the
 /// identity; padding is never mapped.
-pub fn tiled_map_sum<F: Fn(u32) -> u32>(
-    mapper: F,
-    input: &[u32],
-) -> Result<u32, ScheduleError> {
+pub fn tiled_map_sum<F: Fn(u32) -> u32>(mapper: F, input: &[u32]) -> Result<u32, ScheduleError> {
     tiled_map_sum_for(Strategy::OnePerLane, mapper, input)
 }
 
-pub fn tiled_map_sum_x4<F: Fn(u32) -> u32>(
-    mapper: F,
-    input: &[u32],
-) -> Result<u32, ScheduleError> {
+pub fn tiled_map_sum_x4<F: Fn(u32) -> u32>(mapper: F, input: &[u32]) -> Result<u32, ScheduleError> {
     tiled_map_sum_for(Strategy::FourPerLane, mapper, input)
 }
 
@@ -214,7 +208,8 @@ pub fn tiled_map_sum_for<F: Fn(u32) -> u32>(
                 for lane in 0..TILE {
                     if let Some(i) = partition_index(group, lane) {
                         if i < current.len() {
-                            acc = acc.wrapping_add(if map { mapper(current[i]) } else { current[i] });
+                            acc =
+                                acc.wrapping_add(if map { mapper(current[i]) } else { current[i] });
                         }
                     }
                 }
@@ -224,7 +219,11 @@ pub fn tiled_map_sum_for<F: Fn(u32) -> u32>(
                     for lane in 0..TILE {
                         if let Some(i) = partition_index_x4(group, lane, j) {
                             if i < current.len() {
-                                acc = acc.wrapping_add(if map { mapper(current[i]) } else { current[i] });
+                                acc = acc.wrapping_add(if map {
+                                    mapper(current[i])
+                                } else {
+                                    current[i]
+                                });
                             }
                         }
                     }
@@ -280,11 +279,27 @@ pub struct LaunchPlan {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PlanError {
     Schedule(ScheduleError),
-    PassCountMismatch { declared: usize, derived: usize },
-    CountMismatch { pass: usize, declared: usize, derived: usize },
-    ExtentMismatch { pass: usize, declared: usize, derived: usize },
-    IdentityMismatch { declared: u32 },
-    RoleMismatch { pass: usize, declared: Role },
+    PassCountMismatch {
+        declared: usize,
+        derived: usize,
+    },
+    CountMismatch {
+        pass: usize,
+        declared: usize,
+        derived: usize,
+    },
+    ExtentMismatch {
+        pass: usize,
+        declared: usize,
+        derived: usize,
+    },
+    IdentityMismatch {
+        declared: u32,
+    },
+    RoleMismatch {
+        pass: usize,
+        declared: Role,
+    },
 }
 
 impl fmt::Display for PlanError {
@@ -318,7 +333,11 @@ impl fmt::Display for PlanError {
             PlanError::RoleMismatch { pass, declared } => write!(
                 f,
                 "pass {pass} declares role {declared}, the schedule derives {}",
-                if *pass == 0 { Role::MapperInput } else { Role::PartialInput }
+                if *pass == 0 {
+                    Role::MapperInput
+                } else {
+                    Role::PartialInput
+                }
             ),
         }
     }
@@ -338,7 +357,13 @@ pub fn derive_plan_x4(n: usize) -> Result<LaunchPlan, ScheduleError> {
 fn derive_plan_for(elements_per_group: usize, n: usize) -> Result<LaunchPlan, ScheduleError> {
     let counts = schedule_for(elements_per_group, n)?;
     let roles = (0..counts.len())
-        .map(|pass| if pass == 0 { Role::MapperInput } else { Role::PartialInput })
+        .map(|pass| {
+            if pass == 0 {
+                Role::MapperInput
+            } else {
+                Role::PartialInput
+            }
+        })
         .collect();
     let extents = counts
         .iter()
@@ -418,18 +443,14 @@ mod tests {
 
     /// The shared deterministic input, documented in `docs/gpu/REDUCE_U32.md`.
     fn value(i: usize) -> u32 {
-        (i as u32)
-            .wrapping_mul(2_654_435_761)
-            .wrapping_add(12_345)
+        (i as u32).wrapping_mul(2_654_435_761).wrapping_add(12_345)
     }
 
     fn input(n: usize) -> Vec<u32> {
         (0..n).map(value).collect()
     }
 
-    const SIZES: [usize; 9] = [
-        0, 1, 63, 64, 65, 4_095, 4_096, 4_097, 1_048_576,
-    ];
+    const SIZES: [usize; 9] = [0, 1, 63, 64, 65, 4_095, 4_096, 4_097, 1_048_576];
 
     #[test]
     fn schedule_matches_the_named_sizes() {

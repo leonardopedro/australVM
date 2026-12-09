@@ -152,10 +152,7 @@ fn audit_accepts_the_generated_wrapper_shape() {
 
 #[test]
 fn audit_rejects_removed_guard() {
-    let wgsl = BASE_WGSL.replace(
-        "    if (i >= arrayLength(&input0)) { return; }\n",
-        "",
-    );
+    let wgsl = BASE_WGSL.replace("    if (i >= arrayLength(&input0)) { return; }\n", "");
     let err = audit(&wgsl, 1).unwrap_err();
     assert!(err.contains("no dominating bounds guard"), "{err}");
 }
@@ -169,11 +166,12 @@ fn audit_rejects_off_by_one_write_index() {
 
 #[test]
 fn audit_rejects_a_derived_index_local() {
-    let wgsl = BASE_WGSL.replace(
-        "    let i = gid.x;",
-        "    var j = gid.x + 1u;\n    let i = gid.x;",
-    )
-    .replace("output0[i] =", "output0[j] =");
+    let wgsl = BASE_WGSL
+        .replace(
+            "    let i = gid.x;",
+            "    var j = gid.x + 1u;\n    let i = gid.x;",
+        )
+        .replace("output0[i] =", "output0[j] =");
     let err = audit(&wgsl, 1).unwrap_err();
     assert!(err.contains("store"), "{err}");
 }
@@ -195,7 +193,10 @@ fn audit_rejects_helper_storage_access() {
         "fn scalar_entry(p0: u32) -> u32 {\n    return input0[0] + p0;\n}",
     );
     let err = audit(&wgsl, 1).unwrap_err();
-    assert!(err.contains("scalar helper accesses a storage global"), "{err}");
+    assert!(
+        err.contains("scalar helper accesses a storage global"),
+        "{err}"
+    );
 }
 
 #[test]
@@ -215,7 +216,12 @@ fn reference_uses_wrapping_u32_semantics() {
     bundle.kernel_ir.body = Stmt::Return {
         value: Expr::Intrinsic {
             op: "add".to_string(),
-            args: vec![Expr::Param { index: 0 }, Expr::U32 { value: "1".to_string() }],
+            args: vec![
+                Expr::Param { index: 0 },
+                Expr::U32 {
+                    value: "1".to_string(),
+                },
+            ],
         },
     };
     let mut ev = crate::reference::Evaluator::new(&bundle.kernel_ir, Default::default()).unwrap();

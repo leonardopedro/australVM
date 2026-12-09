@@ -143,6 +143,35 @@ fn http_pack_repository_round_trips_the_wire_protocol_with_bearer_auth() {
 }
 
 #[test]
+fn http_name_index_publishes_and_lists_manifests() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let state = Arc::new(Mutex::new(Mock::default()));
+    serve_plain(listener, state.clone());
+    let repo = PackRepo::open(&format!("http://{addr}")).unwrap();
+
+    // One empty object per entry: publishing the same id twice is a no-op,
+    // and a second version is a list rather than a replacement.
+    let older: Digest = [2u8; 32];
+    let newer: Digest = [1u8; 32];
+    block_on(repo.put_name_index("openssl", &older)).unwrap();
+    block_on(repo.put_name_index("openssl", &newer)).unwrap();
+    block_on(repo.put_name_index("openssl", &older)).unwrap();
+    assert_eq!(
+        block_on(repo.lookup_name("openssl")).unwrap(),
+        vec![newer, older],
+        "a name lists every published manifest, sorted and deduplicated"
+    );
+    assert!(
+        block_on(repo.lookup_name("absent")).unwrap().is_empty(),
+        "an absent name is an empty list, not an error"
+    );
+
+    let state = state.lock().unwrap();
+    assert_eq!(state.index["openssl"].len(), 2);
+}
+
+#[test]
 fn https_needs_the_ca_file_and_accepts_it() {
     use rcgen::{CertifiedKey, generate_simple_self_signed};
 

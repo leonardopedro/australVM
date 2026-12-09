@@ -6,11 +6,13 @@
 
 pub mod artifact;
 pub mod batch;
+#[cfg(feature = "service")]
+pub mod coordinator;
 #[cfg(feature = "device")]
 pub mod device;
+pub mod nvlaunch;
 #[cfg(feature = "device")]
 pub mod present;
-pub mod nvlaunch;
 pub mod reduce;
 pub mod reduce_artifact;
 pub mod reduce_audit;
@@ -19,12 +21,10 @@ pub mod reference;
 pub mod replayer;
 pub mod run;
 pub mod schema;
-pub mod target;
-pub mod trace;
-#[cfg(feature = "service")]
-pub mod coordinator;
 #[cfg(feature = "service")]
 pub mod service;
+pub mod target;
+pub mod trace;
 pub mod validate;
 pub mod wgsl_reflect;
 pub mod wrapper;

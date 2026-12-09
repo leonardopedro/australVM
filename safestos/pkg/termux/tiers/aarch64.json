@@ -1,0 +1,84 @@
+{
+  "schema": 1,
+  "arch": "aarch64",
+  "tiers": [
+    {
+      "tier": 0,
+      "name": "bootstrap",
+      "max_bytes": 30000000,
+      "members": [
+        "bash",
+        "coreutils",
+        "dash",
+        "diffutils",
+        "findutils",
+        "gawk",
+        "grep",
+        "gzip",
+        "sed",
+        "tar",
+        "xz-utils",
+        "ncurses",
+        "readline",
+        "libandroid-support",
+        "openssl"
+      ]
+    },
+    {
+      "tier": 1,
+      "name": "ide-wayland",
+      "max_bytes": 150000000,
+      "members": [
+        "foot",
+        "libwayland",
+        "libwayland-protocols",
+        "libxkbcommon",
+        "fontconfig",
+        "freetype",
+        "harfbuzz",
+        "libpixman",
+        "libpng",
+        "libjpeg-turbo",
+        "zlib",
+        "git",
+        "curl",
+        "ripgrep",
+        "less",
+        "nano",
+        "openssh",
+        "ca-certificates"
+      ]
+    },
+    {
+      "tier": 2,
+      "name": "toolchains",
+      "max_bytes": 1500000000,
+      "members": [
+        "clang",
+        "llvm",
+        "lld",
+        "rust",
+        "rust-analyzer",
+        "python",
+        "python-pip",
+        "cmake",
+        "ninja",
+        "nodejs",
+        "make",
+        "pkg-config",
+        "binutils",
+        "autoconf",
+        "automake",
+        "libtool",
+        "perl"
+      ]
+    },
+    {
+      "tier": 3,
+      "name": "optional-full",
+      "max_bytes": 12000000000,
+      "members": [],
+      "remainder": true
+    }
+  ]
+}

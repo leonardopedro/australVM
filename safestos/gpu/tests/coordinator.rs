@@ -9,7 +9,9 @@
 #![cfg(feature = "service")]
 
 use avm_gpu::coordinator::{Budget, Coordinator, Identity, Outcome};
-use avm_gpu::service::{BUSY, COMPLETE, DEVICE_LOST, LIMIT_REFUSED, PENDING, STALE, UNKNOWN_HANDLE};
+use avm_gpu::service::{
+    BUSY, COMPLETE, DEVICE_LOST, LIMIT_REFUSED, PENDING, STALE, UNKNOWN_HANDLE,
+};
 use std::sync::mpsc::channel;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -84,10 +86,12 @@ fn the_second_device_completes_while_the_first_is_held() {
     );
 
     // The other device's worker is independent of the blocked one.
-    let free_job = coordinator
-        .submit(second_context, second_generation, 64, || Outcome::Complete);
+    let free_job = coordinator.submit(second_context, second_generation, 64, || Outcome::Complete);
     assert!(free_job > 0 && free_job != held_job);
-    assert_eq!(wait_terminal(&coordinator, second_context, free_job), COMPLETE);
+    assert_eq!(
+        wait_terminal(&coordinator, second_context, free_job),
+        COMPLETE
+    );
     assert_eq!(
         coordinator.poll(first_context, held_job),
         PENDING,
@@ -95,7 +99,10 @@ fn the_second_device_completes_while_the_first_is_held() {
     );
 
     release.send(()).unwrap();
-    assert_eq!(wait_terminal(&coordinator, first_context, held_job), COMPLETE);
+    assert_eq!(
+        wait_terminal(&coordinator, first_context, held_job),
+        COMPLETE
+    );
     assert_eq!(coordinator.result(second_context, free_job), 0);
     assert_eq!(coordinator.result(first_context, held_job), 0);
     assert_eq!(coordinator.teardown(first), 0);

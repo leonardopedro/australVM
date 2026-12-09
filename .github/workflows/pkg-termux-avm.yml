@@ -1,0 +1,373 @@
+# Sprint 3 — the Termux → avm-pkg build farm.
+#
+# The `translate` job proves the input to a build farm:
+#
+#   * `termux2avm` translates a real, pinned `termux-packages` checkout
+#     without refusing a recipe (a refusal is a red step, and its message
+#     names the recipe, not a later stage);
+#   * every emitted plan resolves as an `avm-eval` graph (`avm-pkg eval`),
+#     one per committed tier, with no tier member missing from the checkout;
+#   * the bundle is content-addressed and pushed to the R2 pack repository
+#     (`s3://` with the Cloudflare endpoint and path-style addressing), so a
+#     later, real build job consumes the exact plan this run translated.
+#
+# Publishing is gated twice: never on a pull request, and only when the R2
+# repository variables/secrets are present, so a fork's PR stays green without
+# credentials while a dispatch or a scheduled run publishes.
+#
+# The `build-tier0-aarch64` job is the build itself, and it runs only on a
+# dispatch because a cold tier-0 build compiles fifteen packages. Its driver is
+# Termux's own `build-package.sh` inside the pinned `package-builder` image:
+# the scripts `termux2avm` emits call `termux_step_configure` only when the
+# recipe defines it, and the default configure/make steps live in
+# `termux-packages/scripts/build`, which only `build-package.sh` sources — so
+# `build-chain` cannot configure these packages cross. What avm-pkg contributes
+# is the rule: `avm-pkg audit --profile android-aarch64` judges every ELF in the
+# produced payloads, so a host or wrong-ABI image is red before publication.
+#
+# Triage starts in `docs/pkg-termux-avm.md`: it lists the job's steps in order,
+# what each one proves, and the message each one fails with, so a red run is
+# read against a written expectation. Dispatch it from the repo with
+# `GH_TOKEN=<pat> make dispatch-pkg-termux-avm`.
+name: pkg termux translation
+
+on:
+  schedule:
+    - cron: "0 8 * * 1" # Mondays 08:00 UTC, after the hermetic chain
+  workflow_dispatch:
+  push:
+    paths:
+      - ".github/workflows/pkg-termux-avm.yml"
+      - "safestos/pkg/avm-termux/**"
+      - "safestos/pkg/termux/tiers/**"
+  pull_request:
+    paths:
+      - ".github/workflows/pkg-termux-avm.yml"
+      - "safestos/pkg/avm-termux/**"
+      - "safestos/pkg/termux/tiers/**"
+
+concurrency:
+  group: pkg-termux-${{ github.event_name }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  # The checkout the translation is measured against. Moving the pin is a
+  # commit, so the plan a run publishes names its recipe tree.
+  TERMUX_PACKAGES_REV: 8a7997c494f81548c6aca792c310eaa679545c58
+
+jobs:
+  translate:
+    name: translate every tier and publish to R2
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: checkout australVM
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # actions/checkout@v4
+
+      - name: install rust
+        uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          rustflags: ""
+
+      - name: cache avm-pkg build
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # actions/cache@v4
+        with:
+          path: ${{ github.workspace }}/safestos/pkg/target
+          key: avm-termux-${{ runner.os }}-${{ hashFiles('safestos/pkg/Cargo.lock', 'safestos/pkg/avm-termux/**', 'safestos/pkg/termux/tiers/**') }}
+          restore-keys: |
+            avm-termux-${{ runner.os }}-
+            avm-pkg-${{ runner.os }}-
+
+      - name: checkout the pinned termux-packages tree
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # actions/checkout@v4
+        with:
+          repository: termux/termux-packages
+          ref: ${{ env.TERMUX_PACKAGES_REV }}
+          path: termux-packages
+          fetch-depth: 1
+
+      - name: build the translator and avm-pkg
+        working-directory: safestos/pkg
+        run: cargo build --release -p avm-termux -p avm-cli
+
+      # One directory per tier: the plan, its stage scripts, and the report
+      # `termux2avm` printed. A translation refusal or a tier member the
+      # checkout lacks fails here, before anything is published.
+      - name: translate every committed tier
+        run: |
+          set -eu
+          AVM="$GITHUB_WORKSPACE/safestos/pkg/target/release"
+          mkdir -p target/termux
+          for tier in 0 1 2 3; do
+            out="target/termux/tier-$tier"
+            mkdir -p "$out/scripts"
+            "$AVM/termux2avm" termux-packages/packages termux-packages/x11-packages \
+              --plan "$out/plan.json" \
+              --scripts "$out/scripts" \
+              --tiers safestos/pkg/termux/tiers/aarch64.json \
+              --tier "$tier" >"$out/report.json"
+            # `missing` is the tier's own claim about its members; a member the
+            # pinned tree does not carry is a broken pin, not a smaller tier.
+            # One line, no heredoc: a heredoc here terminates only if YAML
+            # dedenting puts its delimiter at column 0, and an indented one
+            # silently turns the rest of the step into heredoc text.
+            python3 -c 'import json,sys; r=json.load(open(sys.argv[1])); m=r["tier"]["missing"]; sys.exit("tier %s: members missing from the pinned tree: %s" % (sys.argv[2], m)) if m else print("tier %s: %d derivation(s), %d source(s), %d subpackage(s)" % (sys.argv[2], r["derivations"], r["sources"], r["subpackages"]))' "$out/report.json" "$tier"
+          done
+
+      # The plans must resolve as one graph each: a dependency edge that
+      # points outside the tier is exactly what the selection closure exists
+      # to prevent, and `eval` refuses it by name.
+      - name: resolve each tier plan
+        run: |
+          set -eu
+          AVM="$GITHUB_WORKSPACE/safestos/pkg/target/release"
+          for tier in 0 1 2 3; do
+            "$AVM/avm-pkg" eval "target/termux/tier-$tier/plan.json" >/dev/null
+          done
+
+      - name: publish the translated bundle to R2
+        if: github.event_name != 'pull_request' && env.R2_BUCKET != ''
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          AWS_ENDPOINT_URL_S3: ${{ secrets.R2_ENDPOINT }}
+          AWS_REGION: auto
+          R2_BUCKET: ${{ vars.R2_BUCKET }}
+        run: |
+          set -eu
+          AVM="$GITHUB_WORKSPACE/safestos/pkg/target/release"
+          # A deterministic bundle: the same recipes and plans always produce
+          # the same bytes, so the push is content-addressed, not a timestamp.
+          tar --sort=name --mtime='@0' --owner=0 --group=0 --numeric-owner \
+            -C target/termux -cf target/termux-bundle.tar .
+          sha256sum target/termux-bundle.tar > target/termux-bundle.tar.sha256
+          id=$("$AVM/avm-pkg" --store target/termux-store put target/termux-bundle.tar \
+                 --name termux-aarch64 \
+                 --version "$TERMUX_PACKAGES_REV" | cut -d' ' -f1)
+          "$AVM/avm-pkg" --store target/termux-store push "$id" \
+            --remote "s3://$R2_BUCKET/termux/aarch64/$TERMUX_PACKAGES_REV/" \
+            > target/termux/publish.json
+          echo "published $id under s3://$R2_BUCKET/termux/aarch64/$TERMUX_PACKAGES_REV/" \
+            | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: upload the translation evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # actions/upload-artifact@v4
+        with:
+          name: pkg-termux-translation
+          path: |
+            target/termux/tier-*/report.json
+            target/termux/tier-*/plan.json
+            target/termux/publish.json
+            target/termux-bundle.tar.sha256
+          if-no-files-found: warn
+          retention-days: 30
+
+  # Termux's `build-package.sh` needs the sysroot pieces of the packages a tier
+  # member depends on; it fetches them itself (`termux_step_get_dependencies`),
+  # so the image is enough and nothing is pre-installed here.
+  build-tier0-aarch64:
+    name: build tier 0 for aarch64 in the Termux toolchain image
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    container:
+      # The amd64 image's own manifest digest, not the moving `latest` tag: the
+      # toolchain a run used has to be a fact this repository names.
+      image: ghcr.io/termux/package-builder@sha256:a58b8997261502293853b8e59005de40c8f691e05ec04dc4dd48b7bbc6f5072b
+    steps:
+      - name: checkout australVM
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # actions/checkout@v4
+
+      - name: checkout the pinned termux-packages tree
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # actions/checkout@v4
+        with:
+          repository: termux/termux-packages
+          ref: ${{ env.TERMUX_PACKAGES_REV }}
+          path: termux-packages
+          fetch-depth: 1
+
+      # The image is Termux's own builder, but the two things its toolchain
+      # cannot start without are asserted here: `fuse-overlayfs` (the
+      # standalone-toolchain overlay) and an NDK whose `Pkg.Revision` matches
+      # `properties.sh`. A thinner image fails on this step, naming which one,
+      # instead of inside a package's configure with a missing-command error.
+      - name: provision the cross toolchain
+        working-directory: termux-packages
+        run: |
+          set -eu
+          if [ "$(uname -m)" != "x86_64" ]; then
+            echo "the toolchain image is amd64; this runner is $(uname -m)" >&2
+            exit 1
+          fi
+
+          if ! command -v fuse-overlayfs >/dev/null 2>&1; then
+            echo "fuse-overlayfs is missing; installing it"
+            if [ "$(id -u)" = "0" ]; then
+              apt-get update -qq
+              DEBIAN_FRONTEND=noninteractive apt-get install -y -qq fuse-overlayfs
+            else
+              sudo -n apt-get update -qq
+              sudo -n env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq fuse-overlayfs
+            fi
+          fi
+          fuse-overlayfs --version
+
+          # `properties.sh` is the single source of the version and the path;
+          # `setup-android-sdk.sh` downloads exactly that NDK when it is absent.
+          . ./scripts/properties.sh
+          ndk="${NDK:-$HOME/lib/android-ndk-r$TERMUX_NDK_VERSION}"
+          if ! grep -s -q "Pkg.Revision = $TERMUX_NDK_VERSION_NUM" "$ndk/source.properties"; then
+            echo "NDK $TERMUX_NDK_VERSION is not at $ndk; installing it"
+            ./scripts/setup-android-sdk.sh
+          fi
+          grep -q "Pkg.Revision = $TERMUX_NDK_VERSION_NUM" "$ndk/source.properties"
+          test -x "$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/clang"
+          echo "NDK $TERMUX_NDK_VERSION at $ndk"
+
+      # The member list is the committed tier manifest, not a copy here: a
+      # tier that gains a package gains it in the build the same commit.
+      - name: build every tier-0 member
+        working-directory: termux-packages
+        run: |
+          set -eu
+          mapfile -t members < <(python3 -c 'import json,sys; t=json.load(open(sys.argv[1]))["tiers"][0]; sys.exit("tier 0 is not bootstrap") if t["name"] != "bootstrap" else print("\n".join(t["members"]))' \
+            "$GITHUB_WORKSPACE/safestos/pkg/termux/tiers/aarch64.json")
+          echo "tier 0: ${members[*]}"
+          ./build-package.sh -a aarch64 "${members[@]}"
+
+      # `build-package.sh` exiting 0 is not evidence that configure was cross:
+      # a recipe without a configure script skips it. Every config.log the
+      # build left must therefore be an aarch64 Android configure run through
+      # the NDK clang, or the build above did not do what it claims.
+      #
+      # Where that log lives is Termux's own variable, not a fixed path:
+      # `termux_step_setup_variables.sh` sets
+      # `TERMUX_PKG_BUILDDIR=$TERMUX_TOPDIR/$TERMUX_PKG_NAME/build` (TERMUX_TOPDIR
+      # defaults to `$HOME/.termux-build`), `termux_step_start_build.sh` moves it
+      # to `$TERMUX_PKG_SRCDIR` when `TERMUX_PKG_BUILD_IN_SRC=true`, and
+      # `termux_step_setup_toolchain.sh` moves it to `multilib-build` for the
+      # 32-bit pass. Recipes may also point it somewhere of their own inside the
+      # package's topdir. So search each package's topdir and only exclude the
+      # directories that are *not* the cross build: `host-build` (tools for the
+      # build machine — its configure is a host configure and must not be held to
+      # this), plus the cache and subpackage staging trees.
+      - name: the configure was a cross configure
+        run: |
+          set -eu
+          shopt -s nullglob
+          top="${TERMUX_TOPDIR:-$HOME/.termux-build}"
+          if [ ! -d "$top" ]; then
+            echo "no build directory at $top; build-package.sh never ran" >&2
+            exit 1
+          fi
+          logs=()
+          for pkgdir in "$top"/*/; do
+            pkg="${pkgdir%/}"
+            # `_cache`, `_databackups`, `.built-packages`: build-farm state.
+            case "${pkg##*/}" in _*|.*) continue ;; esac
+            while IFS= read -r log; do
+              logs+=("$log")
+            done < <(find "$pkg" -name config.log -type f \
+              -not -path "$pkg/host-build/*" \
+              -not -path "$pkg/cache/*" \
+              -not -path "$pkg/subpackages/*" 2>/dev/null)
+          done
+          if [ "${#logs[@]}" -eq 0 ]; then
+            echo "no package ran configure under $top; the tier never exercised the cross toolchain" >&2
+            exit 1
+          fi
+          for log in "${logs[@]}"; do
+            grep -q -- "--host=aarch64-linux-android" "$log" || {
+              echo "$log did not configure for aarch64-linux-android" >&2
+              exit 1
+            }
+            grep -q "aarch64-linux-android.*clang" "$log" || {
+              echo "$log did not use the NDK clang" >&2
+              exit 1
+            }
+          done
+          echo "cross configure: ${#logs[@]} config.log(s) under $top"
+
+      - name: upload the aarch64 packages
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # actions/upload-artifact@v4
+        with:
+          name: pkg-termux-tier0-debs
+          path: termux-packages/output/*.deb
+          if-no-files-found: error
+          retention-days: 30
+
+  audit-tier0-aarch64:
+    name: audit tier 0 against android-aarch64 and publish
+    needs: build-tier0-aarch64
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: checkout australVM
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # actions/checkout@v4
+
+      - name: install rust
+        uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          rustflags: ""
+
+      - name: build avm-pkg
+        working-directory: safestos/pkg
+        run: cargo build --release -p avm-cli
+
+      - name: download the aarch64 packages
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # actions/download-artifact@v4
+        with:
+          name: pkg-termux-tier0-debs
+          path: debs
+
+      # The payload is the .deb's data tree, which is what a device installs:
+      # auditing the archive itself would only judge its compression. The
+      # extraction and the audit live in scripts/pkg-tier0-audit, whose selftest
+      # builds a synthetic .deb and requires a host ELF to be refused, so this
+      # step and the gate exercise the same code.
+      - name: extract the payloads and audit every produced ELF
+        run: |
+          set -eu
+          mkdir -p target/tier0
+          scripts/pkg-tier0-audit extract \
+            --debs debs \
+            --payload target/tier0/payload \
+            --avm safestos/pkg/target/release/avm-pkg \
+            --profile android-aarch64 | tee target/tier0/audit.json
+
+      - name: publish the aarch64 packages to R2
+        # `vars`, not the step's own `env`: a step `if` is evaluated before that
+        # step's `env` is in scope, so `env.R2_BUCKET` would read as empty.
+        if: vars.R2_BUCKET != ''
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          AWS_ENDPOINT_URL_S3: ${{ secrets.R2_ENDPOINT }}
+          AWS_REGION: auto
+          R2_BUCKET: ${{ vars.R2_BUCKET }}
+        run: |
+          set -eu
+          AVM="$GITHUB_WORKSPACE/safestos/pkg/target/release"
+          tar --sort=name --mtime='@0' --owner=0 --group=0 --numeric-owner \
+            -C debs -cf target/tier0-debs.tar .
+          id=$("$AVM/avm-pkg" --store target/tier0-store put target/tier0-debs.tar \
+                 --name termux-tier0-aarch64 \
+                 --version "$TERMUX_PACKAGES_REV" | cut -d' ' -f1)
+          "$AVM/avm-pkg" --store target/tier0-store push "$id" \
+            --remote "s3://$R2_BUCKET/termux/aarch64/$TERMUX_PACKAGES_REV/tier0/" \
+            > target/tier0/publish.json
+          echo "published $id under s3://$R2_BUCKET/termux/aarch64/$TERMUX_PACKAGES_REV/tier0/" \
+            | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: upload the audit evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # actions/upload-artifact@v4
+        with:
+          name: pkg-termux-tier0-audit
+          path: |
+            target/tier0/audit.json
+            target/tier0/publish.json
+          if-no-files-found: warn
+          retention-days: 30
