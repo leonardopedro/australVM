@@ -149,7 +149,7 @@ COMMANDS (implemented over the real subsystems):
   build-chain <plan.json> --scripts <dir> [--target NAME]
         [--work <dir>] [--policy <cedar.txt>] [--hermetic]
         [--sysroot <dir>] [--tool-path <dir>]... [--bind SRC[:DST]]...
-        [--env KEY=VALUE]...
+        [--env KEY=VALUE]... [--audit-profile NAME]
                                run a plan dependency-first. Each stage's own
                                `sources` are fetched, and each dependency's
                                stored output archive is added as a source, so
@@ -162,7 +162,12 @@ COMMANDS (implemented over the real subsystems):
                                unpacker: that is how stage 3's busybox
                                supplies `sh` and `tar` to stage 4, while
                                stages 1-3 use the host toolchain. The report
-                               names the supplier per stage.
+                               names the supplier per stage. A per-stage
+                               merged dependency sysroot and cc/ld wrappers
+                               emit relative `$ORIGIN` RUNPATH entries;
+                               --audit-profile makes every produced ELF
+                               fail-closed against that profile before its
+                               output is stored.
   build-derivation <plan.json> --name <derivation> --script <file>
         [--work <dir>] [--policy <cedar.txt>] [--hermetic]
         [--sysroot <dir>] [--tool-path <dir>]...
@@ -1952,6 +1957,7 @@ const VALUE_FLAGS: &[&str] = &[
     "--store",
     "--prefix",
     "--profile",
+    "--audit-profile",
     "--name",
     "--version",
     "--sign",
@@ -3477,6 +3483,12 @@ fn cmd_build_chain(ctx: &Ctx, args: &[String]) -> Result<String, String> {
     let graph = plan
         .resolve(flag(args, "--target"))
         .map_err(|e| e.to_string())?;
+    let audit_target = match flag(args, "--audit-profile") {
+        Some(name) => Some(
+            Target::parse(name).ok_or_else(|| format!("unknown --audit-profile `{name}`"))?,
+        ),
+        None => None,
+    };
 
     let policy = match flag(args, "--policy") {
         Some(path) => std::fs::read_to_string(path).map_err(|e| format!("read {path}: {e}"))?,
@@ -3729,6 +3741,10 @@ fn cmd_build_chain(ctx: &Ctx, args: &[String]) -> Result<String, String> {
         } else {
             builder
         };
+        let builder = match audit_target {
+            Some(target) => builder.with_elf_audit(target),
+            None => builder,
+        };
         // The derivation's input hash decides its output, so a manifest
         // stored under the same hash is this stage already built: hydrate it
         // instead of running the script. The hash covers the sources (a
@@ -3780,6 +3796,7 @@ fn cmd_build_chain(ctx: &Ctx, args: &[String]) -> Result<String, String> {
             "tar": runtime_supplier.unwrap_or_else(|| "host".to_string()),
             "stdout_tail": outcome.stdout_tail(),
             "hermetic": runner.hermetic_active(),
+            "audited": audit_target.is_some(),
         });
         report.push(entry);
         if !outcome.succeeded() {
@@ -5863,6 +5880,57 @@ mod tests {
             String::from_utf8_lossy(&run.stderr)
         );
         assert_eq!(String::from_utf8_lossy(&run.stdout), "7\n");
+    }
+
+    /// `--audit-profile` is fail-closed: a produced ELF the profile refuses
+    /// makes the stage fail before its output is stored; without the flag the
+    /// same stage builds.
+    #[test]
+    fn build_chain_audit_profile_fails_closed() {
+        let ts = TempStore::new();
+        cmd_init(&ts.ctx).unwrap();
+        let scripts = ts._dir.path().join("scripts");
+        std::fs::create_dir_all(&scripts).unwrap();
+        write(
+            &scripts.join("bad.sh"),
+            b"mkdir -p \"$out/bin\"\nprintf '\\177ELFnot-an-elf' > \"$out/bin/bad\"\n",
+        );
+        let plan = ts._dir.path().join("plan.json");
+        std::fs::write(
+            &plan,
+            serde_json::json!({
+                "derivations": [
+                    {"name": "bad", "version": "1", "builder_symbol": "stdenv.build",
+                     "dependencies": [], "sources": [], "env_vars": []},
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let run = |work: &std::path::Path, extra: &[String]| {
+            let mut args = vec![
+                plan.display().to_string(),
+                "--scripts".into(),
+                scripts.display().to_string(),
+                "--work".into(),
+                work.display().to_string(),
+            ];
+            args.extend_from_slice(extra);
+            cmd_build_chain(&ts.ctx, &args)
+        };
+
+        let error = run(
+            &ts._dir.path().join("audited"),
+            &["--audit-profile".into(), "posix-generic".into()],
+        )
+        .unwrap_err();
+        assert!(error.contains("bin/bad"), "{error}");
+        assert!(error.contains("target audit"), "{error}");
+
+        let report: serde_json::Value =
+            serde_json::from_str(&run(&ts._dir.path().join("plain"), &[]).unwrap()).unwrap();
+        assert_eq!(report["stages"][0]["audited"], false);
+        assert_eq!(report["stages"][0]["status"], "success");
     }
 
     #[test]

@@ -65,6 +65,9 @@ pub enum BuildError {
     PathTooLong(String),
     /// The capability gate refused, or the process could not be spawned.
     Runner(RunnerError),
+    /// A produced ELF the requested target profile would refuse. The stage is
+    /// fail-closed: its tree is reported but never stored as an output.
+    Audit { path: String, message: String },
 }
 
 impl fmt::Display for BuildError {
@@ -88,6 +91,9 @@ impl fmt::Display for BuildError {
                 write!(f, "path does not fit a ustar header: {path}")
             }
             BuildError::Runner(e) => write!(f, "{e}"),
+            BuildError::Audit { path, message } => {
+                write!(f, "output ELF {path} fails the target audit: {message}")
+            }
         }
     }
 }
@@ -547,6 +553,11 @@ pub struct Builder<'a> {
     work_root: PathBuf,
     toolchain: Option<HostToolchain>,
     runtime: BuildRuntime,
+    /// The profile every produced ELF is audited against before the output is
+    /// stored (Task 2.2's fail-closed check). `None` keeps the executor
+    /// profile-agnostic, which a bootstrap stage that predates a userland
+    /// needs.
+    audit: Option<crate::elf_audit::Target>,
     /// A caller-chosen work directory instead of a fresh tempdir, so a stage's
     /// output path is the same on every run. That matters for a tool that
     /// bakes its own prefix into generated files (musl-gcc writes its output
@@ -564,6 +575,7 @@ impl<'a> Builder<'a> {
             work_root,
             toolchain: None,
             runtime: BuildRuntime::default(),
+            audit: None,
             fixed_work: None,
         }
     }
@@ -572,6 +584,14 @@ impl<'a> Builder<'a> {
     /// before the build and kept afterwards, which makes `out_dir` stable.
     pub fn with_work_dir(mut self, dir: PathBuf) -> Self {
         self.fixed_work = Some(dir);
+        self
+    }
+
+    /// Audit every produced ELF against `target` before the output archive is
+    /// stored. A refused image makes [`Self::build`] fail, so a package that
+    /// would not start on the target is never addressable (Task 2.2).
+    pub fn with_elf_audit(mut self, target: crate::elf_audit::Target) -> Self {
+        self.audit = Some(target);
         self
     }
 
@@ -667,6 +687,12 @@ impl<'a> Builder<'a> {
             &binds,
         )?;
 
+        if output.status.success() {
+            if let Some(target) = self.audit {
+                self.audit_output(&out_dir, target)?;
+            }
+        }
+
         let (archive, files, bytes) = canonical_archive(&out_dir)?;
         let tree_digest = archive_digest(&archive);
         // A failed script leaves a partial tree: it is reported and hashed so
@@ -691,6 +717,39 @@ impl<'a> Builder<'a> {
             out_dir,
             _work: keep,
         })
+    }
+
+    /// Judge every ELF in the output tree by `target`. A single refusal fails
+    /// the stage before [`BuildStore::put_output`], so a tree the profile
+    /// would not start is reported but never addressable.
+    fn audit_output(
+        &self,
+        dir: &Path,
+        target: crate::elf_audit::Target,
+    ) -> Result<(), BuildError> {
+        let mut entries: BTreeMap<String, Entry> = BTreeMap::new();
+        collect(dir, dir, &mut entries)?;
+        for (relative, entry) in &entries {
+            let Entry::File { path: on_disk, .. } = entry else {
+                continue;
+            };
+            let mut magic = [0u8; 4];
+            let mut file = std::fs::File::open(on_disk)?;
+            if std::io::Read::read_exact(&mut file, &mut magic).is_err()
+                || magic != *b"\x7fELF"
+            {
+                continue;
+            }
+            drop(file);
+            let bytes = std::fs::read(on_disk)?;
+            crate::elf_audit::check_auto(&bytes, target).map_err(|error| {
+                BuildError::Audit {
+                    path: relative.clone(),
+                    message: error.to_string(),
+                }
+            })?;
+        }
+        Ok(())
     }
 
     /// Extract a stored output archive at `dest` with the same runtime `tar`
@@ -2394,6 +2453,43 @@ mod tests {
             measured.store_dirname
         );
         assert_eq!(PkgMeta::measure(dir.path(), blank_meta()).unwrap().store_dirname, "dir-x");
+    }
+
+    /// Task 2.2: a produced ELF the profile would refuse fails the stage
+    /// before its output is stored; a tree with no ELF is unaffected.
+    #[test]
+    fn an_elf_the_profile_refuses_is_not_stored() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = avm_cas::ChunkStore::open(dir.path().join("store")).unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let runner = runner();
+        let script = "mkdir -p \"$out/bin\"\nprintf '\\177ELFnot-an-elf' > \"$out/bin/bad\"\n";
+        let spec = BuildSpec::new("demo", "1", script.to_string());
+        let builder = Builder::new(&runner, &store, work.path().to_path_buf())
+            .with_elf_audit(crate::elf_audit::Target::PosixGeneric);
+        let error = builder.build(&spec).expect_err("a refused ELF is an error");
+        let text = error.to_string();
+        assert!(text.contains("bin/bad"), "{text}");
+        assert!(text.contains("target audit"), "{text}");
+        assert!(
+            store
+                .find_output("demo", "1", &spec.derivation_hash())
+                .unwrap()
+                .is_none(),
+            "a refused tree must not be addressable"
+        );
+
+        let plain = BuildSpec::new(
+            "demo",
+            "1",
+            "printf 'text' > \"$out/readme\"\n".to_string(),
+        );
+        let builder = Builder::new(&runner, &store, work.path().to_path_buf())
+            .with_elf_audit(crate::elf_audit::Target::PosixGeneric);
+        assert!(
+            builder.build(&plain).unwrap().succeeded(),
+            "a non-ELF tree still builds"
+        );
     }
 
     fn blank_meta() -> PkgMeta {
