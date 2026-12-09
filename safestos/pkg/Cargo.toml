@@ -6,6 +6,7 @@ members = [
     "avm-eval",
     "avm-exec",
     "avm-cli",
+    "avm-termux",
     "avm-virtio",
     "avm-vmm",
 ]

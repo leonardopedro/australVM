@@ -719,6 +719,11 @@ fn run_install(ctx: &Ctx, args: &[String], upgrade: bool) -> Result<String, Stri
         } else {
             out["previous"] = serde_json::Value::Null;
         }
+        // The old version's dependency closure is not the new one's: a slot
+        // only it referenced is pruned the same way `remove` prunes it.
+        if upgrade {
+            out["pruned"] = serde_json::Value::Array(prune_dependency_slots(&prefix, profile)?);
+        }
         if let Some(claim) = claim_report {
             out["claim"] = claim;
         }
@@ -1486,6 +1491,58 @@ fn prune_unreferenced(records: &mut Vec<Record>) -> Vec<Record> {
     pruned
 }
 
+/// Drops the slots of every package nothing references any more, then forgets
+/// their records. The records are rewritten only after the slots are gone, so
+/// a failed removal leaves the prefix describing what it still has.
+fn prune_dependency_slots(
+    prefix: &Path,
+    profile: Target,
+) -> Result<Vec<serde_json::Value>, String> {
+    let pruned = rewrite_records(prefix, |current| {
+        let mut records = parse_records(current);
+        let pruned = prune_unreferenced(&mut records);
+        // Nothing is rewritten on this pass: records are dropped only after
+        // the slots are gone.
+        Ok((current.to_string(), pruned))
+    })?;
+    if pruned.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut report = Vec::new();
+    for record in &pruned {
+        let (Some(directory), Some(store_root)) =
+            (record.text("store_dir"), record.text("store_root"))
+        else {
+            continue;
+        };
+        let (slot, links) =
+            remove_projection(prefix, profile, &directory, Path::new(&store_root))?;
+        report.push(serde_json::json!({
+            "name": record.text("name"),
+            "store_dir": slot.display().to_string(),
+            "bin": links,
+        }));
+    }
+
+    let pruned_dirs: std::collections::HashSet<String> = pruned
+        .iter()
+        .filter_map(|record| record.text("store_dir"))
+        .collect();
+    rewrite_records(prefix, |current| {
+        let mut records = parse_records(current);
+        records.retain(|record| {
+            !(record.kind == "package"
+                && record
+                    .text("store_dir")
+                    .is_some_and(|dir| pruned_dirs.contains(&dir)))
+        });
+        recompute_refcounts(&mut records);
+        Ok((render_records(&records), ()))
+    })?;
+    Ok(report)
+}
+
 /// `etc/avm/installed.toml` beside the packages it records.
 fn records_path(prefix: &Path) -> PathBuf {
     prefix.join("etc").join("avm").join("installed.toml")
@@ -1796,7 +1853,7 @@ fn cmd_remove(ctx: &Ctx, args: &[String]) -> Result<String, String> {
     // The record is read under the lock, and what the removal will drop is
     // decided from it; the slots and links go first, so a failed removal
     // leaves the prefix describing what it has.
-    let (directory, store_root, pruned) = rewrite_records(&prefix, |current| {
+    let (directory, store_root) = rewrite_records(&prefix, |current| {
         let mut records = parse_records(current);
         let Some(index) = records.iter().position(|record| {
             record.kind == "package" && record.text("name").as_deref() == Some(name)
@@ -1813,52 +1870,25 @@ fn cmd_remove(ctx: &Ctx, args: &[String]) -> Result<String, String> {
         let store_root = removed
             .text("store_root")
             .ok_or_else(|| format!("{name}: record names no store root"))?;
-        // A dependency that no surviving package names goes with the package
-        // that pulled it, transitively.
-        let pruned = prune_unreferenced(&mut records);
         // Nothing is rewritten on this pass: records are dropped only after
         // the slots are gone.
-        Ok((current.to_string(), (directory, store_root, pruned)))
+        Ok((current.to_string(), (directory, store_root)))
     })?;
 
     let (slot, unlinked) = remove_projection(&prefix, profile, &directory, Path::new(&store_root))?;
 
-    let mut pruned_report = Vec::new();
-    for record in &pruned {
-        let (Some(directory), Some(store_root)) =
-            (record.text("store_dir"), record.text("store_root"))
-        else {
-            continue;
-        };
-        let (slot, links) =
-            remove_projection(&prefix, profile, &directory, Path::new(&store_root))?;
-        pruned_report.push(serde_json::json!({
-            "name": record.text("name"),
-            "store_dir": slot.display().to_string(),
-            "bin": links,
-        }));
-    }
-
-    // Only now are the records dropped: the prefix never claims a package
-    // whose files are still there.
-    let pruned_dirs: std::collections::HashSet<String> = pruned
-        .iter()
-        .filter_map(|record| record.text("store_dir"))
-        .collect();
+    // Only now is the record dropped: the prefix never claims a package whose
+    // files are still there. A dependency that no surviving package names goes
+    // with the package that pulled it, transitively.
     rewrite_records(&prefix, |current| {
         let mut records = parse_records(current);
         records.retain(|record| {
-            if record.kind != "package" {
-                return true;
-            }
-            record.text("name").as_deref() != Some(name)
-                && !record
-                    .text("store_dir")
-                    .is_some_and(|dir| pruned_dirs.contains(&dir))
+            !(record.kind == "package" && record.text("name").as_deref() == Some(name))
         });
         recompute_refcounts(&mut records);
         Ok((render_records(&records), ()))
     })?;
+    let pruned_report = prune_dependency_slots(&prefix, profile)?;
 
     Ok(serde_json::json!({
         "prefix": prefix.display().to_string(),
@@ -3557,6 +3587,7 @@ fn cmd_build_chain(ctx: &Ctx, args: &[String]) -> Result<String, String> {
         // must be unpacked before the ones it will unpack.
         let own_sources = std::mem::take(&mut spec.sources);
         let mut sources = Vec::with_capacity(dependencies.len() + own_sources.len());
+        let mut dep_outputs: Vec<(String, PathBuf)> = Vec::new();
         let mut runtime = avm_exec::BuildRuntime::default();
         let mut runtime_supplier: Option<String> = None;
         let mut dependency_env: Vec<(String, String)> = Vec::new();
@@ -3590,6 +3621,11 @@ fn cmd_build_chain(ctx: &Ctx, args: &[String]) -> Result<String, String> {
                 dependency_out.display().to_string(),
             ));
             toolchain.path.push(outcome.out_dir().to_path_buf());
+            // §3.2's relative slot name for the `$ORIGIN` hop this build's
+            // wrapper emits: derived from the dependency's own tree digest, so
+            // the same output always points at the same install slot.
+            let slot = slot_dirname(outcome.tree_digest(), dependency);
+            dep_outputs.push((slot, outcome.out_dir().to_path_buf()));
             if runtime_supplier.is_none()
                 && outcome.out_dir().join("bin/sh").exists()
                 && outcome.out_dir().join("bin/tar").exists()
@@ -3601,6 +3637,30 @@ fn cmd_build_chain(ctx: &Ctx, args: &[String]) -> Result<String, String> {
         }
         sources.extend(own_sources);
         spec.sources = sources;
+
+        // Task 2.2: a per-package merged sysroot of exactly the declared
+        // dependencies, plus compiler/linker wrappers that turn `-L`/`-l`
+        // resolution into relative `$ORIGIN` RUNPATH entries. The sysroot is
+        // built outside the stage directory because a rebuild clears it.
+        let merged_sysroot = if dep_outputs.is_empty() {
+            None
+        } else {
+            let dest = work.join("sysroots").join(name);
+            let outs: Vec<PathBuf> = dep_outputs.iter().map(|(_, out)| out.clone()).collect();
+            merge_dependency_sysroot(&dest, &outs)?;
+            Some(dest)
+        };
+        let wrapper_dir = if dep_outputs.is_empty() {
+            None
+        } else {
+            let dir = work.join("wrappers").join(name);
+            write_dependency_wrappers(&dir, merged_sysroot.as_deref(), &dep_outputs)?;
+            Some(dir)
+        };
+        if let Some(sysroot) = &merged_sysroot {
+            spec.env_vars
+                .push(("AVM_DEP_SYSROOT".to_string(), sysroot.display().to_string()));
+        }
         spec.env_vars.extend(common_env.iter().cloned());
         spec.env_vars.extend(dependency_env);
 
@@ -3631,6 +3691,24 @@ fn cmd_build_chain(ctx: &Ctx, args: &[String]) -> Result<String, String> {
         stage_toolchain
             .binds
             .push((shell, PathBuf::from("/bin/sh")));
+        if let Some(dir) = &wrapper_dir {
+            if declares_toolchain {
+                stage_toolchain.path.insert(0, dir.clone());
+                if let Some(sysroot) = &merged_sysroot {
+                    stage_toolchain
+                        .binds
+                        .push((sysroot.clone(), sysroot.clone()));
+                }
+            } else {
+                // A build that did not declare a toolchain keeps the host
+                // PATH; the wrappers go in front of it instead of replacing it.
+                let host = std::env::var("PATH").unwrap_or_default();
+                spec.env_vars.push((
+                    "PATH".to_string(),
+                    format!("{}:{host}", dir.display()),
+                ));
+            }
+        }
         // A stage builds in a stable directory, not a fresh tempdir: a cached
         // output is materialized at the path it was built at, and a tool that
         // bakes its own prefix into generated files (musl-gcc's specs) then
@@ -3714,6 +3792,161 @@ fn cmd_build_chain(ctx: &Ctx, args: &[String]) -> Result<String, String> {
         built.push((name.clone(), outcome));
     }
     Ok(envelope(&report).to_string())
+}
+
+/// The `<26-char-b32>-<name>` slot a package built to `tree_digest`
+/// occupies: base32 (lowercase, RFC 4648) of the first 16 digest bytes, the
+/// same 26 characters the store layout uses. The build wrapper's relative
+/// `$ORIGIN` hop and the installed slot are therefore one value.
+fn slot_dirname(tree_digest: &str, name: &str) -> String {
+    let mut bytes = [0u8; 16];
+    for (index, byte) in bytes.iter_mut().enumerate() {
+        let hex = tree_digest
+            .get(index * 2..index * 2 + 2)
+            .unwrap_or("00");
+        *byte = u8::from_str_radix(hex, 16).unwrap_or(0);
+    }
+    const ALPHABET: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
+    let mut out = String::with_capacity(26);
+    let mut buffer: u32 = 0;
+    let mut bits = 0;
+    for byte in bytes {
+        buffer = (buffer << 8) | byte as u32;
+        bits += 8;
+        while bits >= 5 {
+            bits -= 5;
+            out.push(ALPHABET[((buffer >> bits) & 0x1f) as usize] as char);
+        }
+    }
+    if bits > 0 {
+        out.push(ALPHABET[((buffer << (5 - bits)) & 0x1f) as usize] as char);
+    }
+    format!("{out}-{name}")
+}
+
+/// §3.2's temporary per-package sysroot: the union of the declared
+/// dependencies' output trees, so a recipe's `#include`/`-l` probes find the
+/// headers and libraries of exactly the packages it declared. Files are
+/// symlinks to the dependency's output, which keeps the merge O(deps) instead
+/// of copying every tree for every package.
+fn merge_dependency_sysroot(dest: &Path, outs: &[PathBuf]) -> Result<(), String> {
+    if dest.exists() {
+        std::fs::remove_dir_all(dest)
+            .map_err(|e| format!("clear {}: {e}", dest.display()))?;
+    }
+    std::fs::create_dir_all(dest).map_err(|e| format!("create {}: {e}", dest.display()))?;
+    for out in outs {
+        merge_tree(out, dest)?;
+    }
+    Ok(())
+}
+
+fn merge_tree(src: &Path, dest: &Path) -> Result<(), String> {
+    let mut entries: Vec<PathBuf> = std::fs::read_dir(src)
+        .map_err(|e| format!("read {}: {e}", src.display()))?
+        .flatten()
+        .map(|entry| entry.path())
+        .collect();
+    entries.sort();
+    for entry in entries {
+        let name = entry
+            .file_name()
+            .ok_or_else(|| format!("{} has no file name", entry.display()))?;
+        let target = dest.join(name);
+        let meta = std::fs::metadata(&entry)
+            .map_err(|e| format!("read {}: {e}", entry.display()))?;
+        if meta.is_dir() {
+            std::fs::create_dir_all(&target)
+                .map_err(|e| format!("create {}: {e}", target.display()))?;
+            merge_tree(&entry, &target)?;
+        } else {
+            let _ = std::fs::remove_file(&target);
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(&entry, &target)
+                .map_err(|e| format!("link {}: {e}", target.display()))?;
+        }
+    }
+    Ok(())
+}
+
+/// Compiler and linker wrappers for one stage: each tool is invoked with the
+/// merged sysroot on its search path and with a relative `DT_RUNPATH` naming
+/// the package's own `lib` and every declared dependency's slot (Task 2.2).
+/// `--enable-new-dtags` is what makes that entry `RUNPATH` rather than
+/// `RPATH`, the tag Android's linker honours.
+fn write_dependency_wrappers(
+    dir: &Path,
+    sysroot: Option<&Path>,
+    deps: &[(String, PathBuf)],
+) -> Result<(), String> {
+    if dir.exists() {
+        std::fs::remove_dir_all(dir).map_err(|e| format!("clear {}: {e}", dir.display()))?;
+    }
+    std::fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
+
+    let mut slots: Vec<&str> = deps.iter().map(|(slot, _)| slot.as_str()).collect();
+    slots.sort_unstable();
+    slots.dedup();
+    let mut rpath = String::from("$ORIGIN/../lib");
+    for slot in slots {
+        rpath.push_str(&format!(":$ORIGIN/../../{slot}/lib"));
+    }
+    let sysroot_flags = match sysroot {
+        Some(path) => format!(
+            "--sysroot='{}' -isystem '{}' -L'{}'",
+            path.display(),
+            path.join("include").display(),
+            path.join("lib").display()
+        ),
+        None => String::new(),
+    };
+    let compile_flags = format!(
+        "{sysroot_flags} -Wl,--enable-new-dtags -Wl,-z,max-page-size=16384 \
+         -Wl,-rpath,'{rpath}'"
+    );
+    let link_search = match sysroot {
+        Some(path) => format!(
+            "--sysroot='{}' -L'{}' ",
+            path.display(),
+            path.join("lib").display()
+        ),
+        None => String::new(),
+    };
+    let link_flags = format!(
+        "{link_search}--enable-new-dtags -z max-page-size=16384 -rpath '{rpath}'"
+    );
+    let preamble = "#!/bin/sh\n\
+         # generated by `avm-pkg build-chain` (PLAN_termux_avm_pkg.md §3.2)\n\
+         self=$(CDPATH= cd -- \"$(dirname -- \"$0\")\" && pwd)\n\
+         oldifs=$IFS\n\
+         IFS=:\n\
+         rest=\n\
+         for d in $PATH; do\n\
+         \x20   [ \"$d\" = \"$self\" ] || rest=\"${rest:+$rest:}$d\"\n\
+         done\n\
+         IFS=$oldifs\n\
+         PATH=$rest\n\
+         export PATH\n\
+         ";
+    for tool in ["cc", "gcc", "g++", "c++", "clang", "clang++"] {
+        write_wrapper(dir, tool, &format!("{preamble}exec {tool} {compile_flags} \"$@\"\n"))?;
+    }
+    for tool in ["ld", "ld.lld", "lld", "gold"] {
+        write_wrapper(dir, tool, &format!("{preamble}exec {tool} {link_flags} \"$@\"\n"))?;
+    }
+    Ok(())
+}
+
+fn write_wrapper(dir: &Path, tool: &str, body: &str) -> Result<(), String> {
+    let path = dir.join(tool);
+    std::fs::write(&path, body).map_err(|e| format!("write {}: {e}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+            .map_err(|e| format!("chmod {}: {e}", path.display()))?;
+    }
+    Ok(())
 }
 
 /// Compile Austral source modules to an AVCE container, returning the
@@ -8642,6 +8875,75 @@ cp '{plan}' "$PLAN"
         assert!(!text.contains("[[package]]"), "{text}");
     }
 
+    /// `upgrade` replaces the record with the new version's `deps`, so a slot
+    /// only the old closure named is pruned with it, while a slot both
+    /// versions reach stays.
+    #[test]
+    #[cfg(unix)]
+    fn upgrade_prunes_a_dependency_the_new_version_no_longer_references() {
+        let ts = TempStore::new();
+        let keep = "aaaaaaaaaaaaaaaaaaaaaaaaaa-libkeep";
+        let drop = "bbbbbbbbbbbbbbbbbbbbbbbbbb-libdrop";
+        linked_cell(&ts.ctx, keep, "libkeep", &[]);
+        linked_cell(&ts.ctx, drop, "libdrop", &[]);
+        let old = linked_cell(
+            &ts.ctx,
+            "cccccccccccccccccccccccccc-app-v1",
+            "app",
+            &[keep.to_string(), drop.to_string()],
+        );
+        cmd_install(&ts.ctx, &[old]).unwrap();
+        assert!(ts.ctx.prefix.join(format!("pkg/{drop}")).is_dir());
+        assert!(ts.ctx.prefix.join(format!("pkg/{keep}")).is_dir());
+
+        let new = linked_cell(
+            &ts.ctx,
+            "dddddddddddddddddddddddddd-app-v2",
+            "app",
+            &[keep.to_string()],
+        );
+        let report: serde_json::Value =
+            serde_json::from_str(&cmd_upgrade(&ts.ctx, &[new]).unwrap()).unwrap();
+        assert_eq!(report["upgraded"], true);
+        assert_eq!(
+            report["previous"]["store_dir"],
+            ts.ctx
+                .prefix
+                .join("pkg/cccccccccccccccccccccccccc-app-v1")
+                .display()
+                .to_string()
+        );
+        assert_eq!(report["pruned"][0]["name"], "libdrop");
+
+        // The new slot is projected and the old one is gone; the kept
+        // dependency was not pruned and still reads with refcount 1.
+        assert!(ts
+            .ctx
+            .prefix
+            .join("pkg/dddddddddddddddddddddddddd-app-v2")
+            .is_dir());
+        assert!(!ts
+            .ctx
+            .prefix
+            .join("pkg/cccccccccccccccccccccccccc-app-v1")
+            .exists());
+        assert!(ts.ctx.prefix.join(format!("pkg/{keep}")).is_dir());
+        assert!(!ts.ctx.prefix.join(format!("pkg/{drop}")).exists());
+        assert!(ts
+            .ctx
+            .prefix
+            .join("profile/bin/libdrop")
+            .symlink_metadata()
+            .is_err());
+        assert!(ts.ctx.prefix.join("profile/bin/libkeep").exists());
+
+        let text = std::fs::read_to_string(ts.ctx.prefix.join("etc/avm/installed.toml")).unwrap();
+        assert!(!text.contains("libdrop"), "{text}");
+        assert_eq!(record_named(&text, "libkeep").count("refcount"), Some(1));
+        assert_eq!(record_named(&text, "app").count("refcount"), Some(1));
+        assert_eq!(record_named(&text, "app").list("deps"), vec![keep.to_string()]);
+    }
+
     /// `profile` is a symlink to an immutable generation, switched with one
     /// rename: an install keeps the previous generation whole.
     #[test]
@@ -8700,5 +9002,76 @@ cp '{plan}' "$PLAN"
             "the old link must resolve"
         );
         assert!(ts.ctx.prefix.join("profile/bin/new").exists());
+    }
+
+    /// The wrapper's `$ORIGIN` hop and the installed slot are one value: the
+    /// `<26-char-b32>-<name>` name is the store layout's, not a second scheme.
+    #[test]
+    fn the_dependency_slot_name_is_the_store_layouts_base32() {
+        assert_eq!(
+            slot_dirname(&"00".repeat(32), "openssl"),
+            "aaaaaaaaaaaaaaaaaaaaaaaaaa-openssl"
+        );
+        assert_eq!(
+            slot_dirname(&"ff".repeat(32), "x"),
+            format!("{}-x", "7".repeat(25) + "4")
+        );
+        assert_ne!(
+            slot_dirname(&"01".repeat(32), "x"),
+            slot_dirname(&"02".repeat(32), "x")
+        );
+    }
+
+    /// Task 2.2: dependency outputs merge into one sysroot, and the generated
+    /// compiler/linker wrappers carry the sysroot plus relative `$ORIGIN`
+    /// RUNPATH entries for every declared dependency.
+    #[test]
+    fn build_chain_merges_dependencies_and_wraps_the_linker() {
+        let root = tempfile::tempdir().unwrap();
+        let lib = root.path().join("libout");
+        let tool = root.path().join("toolout");
+        for (out, header, libfile) in [
+            (&lib, "libfoo.h", "libfoo.so"),
+            (&tool, "app.h", "libtool.so"),
+        ] {
+            std::fs::create_dir_all(out.join("include")).unwrap();
+            std::fs::create_dir_all(out.join("lib")).unwrap();
+            std::fs::write(out.join("include").join(header), b"// header").unwrap();
+            std::fs::write(out.join("lib").join(libfile), b"\x7fELF").unwrap();
+        }
+        let sysroot = root.path().join("sysroot");
+        merge_dependency_sysroot(&sysroot, &[lib.clone(), tool.clone()]).unwrap();
+        assert_eq!(
+            std::fs::read(sysroot.join("include/libfoo.h")).unwrap(),
+            b"// header"
+        );
+        assert_eq!(
+            std::fs::read(sysroot.join("lib/libtool.so")).unwrap(),
+            b"\x7fELF"
+        );
+
+        let wrappers = root.path().join("wrappers");
+        let deps = vec![
+            ("aaaaaaaaaaaaaaaaaaaaaaaaaa-libfoo".to_string(), lib),
+            ("bbbbbbbbbbbbbbbbbbbbbbbbbb-tool".to_string(), tool),
+        ];
+        write_dependency_wrappers(&wrappers, Some(&sysroot), &deps).unwrap();
+        let cc = std::fs::read_to_string(wrappers.join("cc")).unwrap();
+        assert!(cc.contains("--sysroot='") && cc.contains("-isystem '"), "{cc}");
+        assert!(cc.contains("--enable-new-dtags"), "{cc}");
+        assert!(cc.contains("max-page-size=16384"), "{cc}");
+        assert!(
+            cc.contains("-rpath,'$ORIGIN/../lib:$ORIGIN/../../aaaaaaaaaaaaaaaaaaaaaaaaaa-libfoo/lib:$ORIGIN/../../bbbbbbbbbbbbbbbbbbbbbbbbbb-tool/lib'"),
+            "{cc}"
+        );
+        let ld = std::fs::read_to_string(wrappers.join("ld")).unwrap();
+        assert!(ld.contains("-rpath '$ORIGIN/../lib"), "{ld}");
+        assert!(!ld.contains("-Wl,"), "the linker wrapper passes ld flags directly: {ld}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(wrappers.join("cc")).unwrap().permissions().mode();
+            assert_eq!(mode & 0o111, 0o111, "a wrapper must be executable");
+        }
     }
 }

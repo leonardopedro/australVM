@@ -302,6 +302,38 @@ fn s3_round_trips_objects_with_a_signed_request_per_operation() {
 }
 
 #[test]
+fn s3_name_index_lists_every_published_manifest() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let state = Arc::new(Mutex::new(Mock::default()));
+    serve(listener, state.clone());
+    let repo = repo(addr);
+
+    let older: Digest = [2u8; 32];
+    let newer: Digest = [1u8; 32];
+    block_on(repo.put_name_index("openssl", &older)).unwrap();
+    block_on(repo.put_name_index("openssl", &newer)).unwrap();
+    block_on(repo.put_name_index("openssl", &older)).unwrap();
+    assert_eq!(
+        block_on(repo.lookup_name("openssl")).unwrap(),
+        vec![newer, older],
+        "a name lists every published manifest, sorted and deduplicated"
+    );
+    assert!(
+        block_on(repo.lookup_name("absent")).unwrap().is_empty(),
+        "an absent name is an empty list, not an error"
+    );
+
+    // The entry is its own empty object under the locator's prefix, which is
+    // what lets a static bucket serve the same index.
+    let state = state.lock().unwrap();
+    assert_eq!(
+        state.objects.get(&format!("avm/index/openssl/{}", hex(&newer))),
+        Some(&Vec::new())
+    );
+}
+
+#[test]
 fn a_payload_hash_covers_the_body_not_a_constant() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
