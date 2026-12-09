@@ -4406,6 +4406,10 @@ model routes the extern through `R_X86_64_GOTPCRELX`, a relocation a flat cell
 does not apply; it installs the `x86_64-linux-android` core explicitly, since
 the toolchain action's `targets:` input did not leave it where `rustc --print
 target-libdir` sees it (measured: the first run reported its no-core `[gap]`).
+It then runs the same example against a **release** build of `cps_worker`,
+`avm-pkg` and `avce-from-object` — the profile a cell ships with — with the
+three paths named explicitly so the pass cannot silently fall back to the
+debug binaries `pick` would otherwise choose.
 
 **Still open:** GOT-mediated data, mutable data (`.data`, `.bss`) and TLS, and
 an `ADRP` target more than ±4 GiB away.
@@ -4438,7 +4442,10 @@ A missing tool or an offline registry without `cap-std` is a `[gap]` (exit 3),
 never a pass. Re-measured here: `scripts/capstd-probe --selftest` → `[pass]`, the
 counts above, refusal at the alias and both mutants rejected. The probe runs in
 CI (`.github/workflows/ci.yml`, job `capstd-probe`) with `--online`, because a
-cold runner has no offline registry; the crate is pinned `=3.4.6` there.
+cold runner has no offline registry; the crate is pinned `=3.4.6` there. The
+job publishes the transcript as the `capstd-probe` artifact (also on failure),
+because a job log needs admin rights; `scripts/ci-artifact capstd-probe` reads
+it back in the terminal with a token from `GH_TOKEN`.
 
 #### What a general libc/std sandbox would have to carry (measured 2026-12-08)
 
