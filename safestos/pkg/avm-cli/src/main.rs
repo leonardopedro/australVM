@@ -154,7 +154,12 @@ COMMANDS (implemented over the real subsystems):
                                `sources` are fetched, and each dependency's
                                stored output archive is added as a source, so
                                `dependencies` is a real content-address edge,
-                               not just an ordering hint. A dependency's
+                               not just an ordering hint. A derivation's
+                               `source_urls` (a translated recipe's literal
+                               TERMUX_PKG_SRCURL/SHA256 pairs) are downloaded
+                               and refused unless they hash to the pin, then
+                               ingested and fed in as `sources`, so a Termux
+                               tree needs no manual checkout. A dependency's
                                output directory is bound at its built path
                                and exported as AVM_<NAME>_OUT.
                                The first dependency output carrying bin/sh
@@ -3415,6 +3420,46 @@ fn absolute_work(path: &str) -> Result<PathBuf, String> {
 /// them. Folding them into each derivation's hash is what keeps a cached
 /// output from outliving a stricter helper: otherwise editing a check would
 /// leave a stored "success" for a build that check never ran on.
+/// Download one recipe source, refuse it unless it hashes to the plan's
+/// sha256, then ingest it so the stage can read it by content address.
+fn hydrate_source(
+    store: &avm_cas::ChunkStore,
+    name: &str,
+    version: &str,
+    url: &str,
+    want: &str,
+) -> Result<String, String> {
+    use sha2::Digest;
+    let client = reqwest::blocking::Client::builder()
+        .timeout(std::time::Duration::from_secs(600))
+        .build()
+        .map_err(|e| format!("source {url}: {e}"))?;
+    let response = client
+        .get(url)
+        .send()
+        .map_err(|e| format!("source {url}: {e}"))?;
+    let status = response.status();
+    if !status.is_success() {
+        return Err(format!("source {url}: HTTP {status}"));
+    }
+    let bytes = response
+        .bytes()
+        .map_err(|e| format!("source {url}: {e}"))?;
+    let got = sha2::Sha256::digest(&bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    if got != want {
+        return Err(format!(
+            "source {url}: sha256 {got}, but the plan pins {want}"
+        ));
+    }
+    let (manifest, _) = store
+        .put_reader(name, version, std::io::Cursor::new(&bytes[..]), None, None)
+        .map_err(|e| format!("source {url}: {e}"))?;
+    Ok(hex(&manifest.identity_digest()))
+}
+
 fn stage_support_digest(dir: &Path) -> Result<String, String> {
     let mut files: Vec<(String, Vec<u8>)> = Vec::new();
     for entry in std::fs::read_dir(dir).map_err(|e| format!("read {}: {e}", dir.display()))? {
@@ -3558,6 +3603,10 @@ fn cmd_build_chain(ctx: &Ctx, args: &[String]) -> Result<String, String> {
 
     let mut built: Vec<(String, StageResult)> = Vec::new();
     let mut report: Vec<serde_json::Value> = Vec::new();
+    // sha256 -> stored manifest digest, so a source shared by many stages is
+    // downloaded once and every stage gets the same content address.
+    let mut hydrated: std::collections::BTreeMap<String, String> =
+        std::collections::BTreeMap::new();
     let envelope = |stages: &[serde_json::Value]| {
         serde_json::json!({
             "work_root": work.display().to_string(),
@@ -3593,6 +3642,40 @@ fn cmd_build_chain(ctx: &Ctx, args: &[String]) -> Result<String, String> {
             .map_err(|e| format!("read {}: {e}", script_path.display()))?;
         let mut spec = avm_exec::BuildSpec::from_json(value, script).map_err(|e| e.to_string())?;
         spec.support_digest = Some(support_digest.clone());
+        // A translated recipe names its downloads by URL and sha256; hydrate
+        // each into the store and hand the stage the content address, so a
+        // `termux2avm` plan builds with no manual source checkout.
+        let mut hydrated_here = 0usize;
+        if let Some(entries) = value.get("source_urls") {
+            let entries = entries.as_array().ok_or_else(|| {
+                format!("`{name}`: source_urls must be an array")
+            })?;
+            for entry in entries {
+                let url = entry
+                    .get("url")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| format!("`{name}`: source_urls needs a `url`"))?;
+                let sha256 = entry
+                    .get("sha256")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| format!("`{name}`: source_urls needs a `sha256`"))?;
+                let digest = match hydrated.get(sha256) {
+                    Some(digest) => digest.clone(),
+                    None => {
+                        let version = value
+                            .get("version")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("0");
+                        let digest =
+                            hydrate_source(&store, name, version, url, sha256)?;
+                        hydrated.insert(sha256.to_string(), digest.clone());
+                        hydrated_here += 1;
+                        digest
+                    }
+                };
+                spec.sources.push(digest);
+            }
+        }
 
         // Dependency outputs first: the first dependency archive that carries
         // a shell is also this stage's unpacker, so an archive holding `tar`
@@ -3797,6 +3880,7 @@ fn cmd_build_chain(ctx: &Ctx, args: &[String]) -> Result<String, String> {
             "stdout_tail": outcome.stdout_tail(),
             "hermetic": runner.hermetic_active(),
             "audited": audit_target.is_some(),
+            "sources_hydrated": hydrated_here,
         });
         report.push(entry);
         if !outcome.succeeded() {
@@ -5751,6 +5835,97 @@ mod tests {
         std::env::split_paths(&path)
             .map(|dir| dir.join(program))
             .find(|candidate| candidate.is_file())
+    }
+
+    /// One-shot loopback HTTP server for a source download.
+    fn serve_source(body: Vec<u8>) -> String {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut socket) = stream else { continue };
+                let mut head = [0u8; 2048];
+                let _ = socket.read(&mut head);
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = socket.write_all(response.as_bytes());
+                let _ = socket.write_all(&body);
+                let _ = socket.flush();
+            }
+        });
+        base
+    }
+
+    /// A translated plan's `source_urls` are hydrated by `build-chain` itself:
+    /// the stage receives the verified bytes as a content-addressed source,
+    /// and a mismatched sha256 refuses before the stage runs.
+    #[test]
+    fn build_chain_hydrates_a_plan_source_url() {
+        use sha2::Digest;
+        let ts = TempStore::new();
+        cmd_init(&ts.ctx).unwrap();
+        let body = b"from the mirror\n";
+        let sha = sha2::Sha256::digest(body)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        let base = serve_source(body.to_vec());
+        let scripts = ts._dir.path().join("scripts");
+        std::fs::create_dir_all(&scripts).unwrap();
+        write(
+            &scripts.join("demo.sh"),
+            b"cat source-0 > \"$out/copied\"\n",
+        );
+        let plan = ts._dir.path().join("plan.json");
+        let entry = |sha: &str| {
+            serde_json::json!({
+                "derivations": [
+                    {"name": "demo", "version": "1", "builder_symbol": "stdenv.build",
+                     "dependencies": [], "sources": [],
+                     "source_urls": [{"url": format!("{base}/demo.tar.gz"), "sha256": sha}],
+                     "env_vars": []},
+                ]
+            })
+        };
+        std::fs::write(&plan, entry(&sha).to_string()).unwrap();
+        let args = vec![
+            plan.display().to_string(),
+            "--scripts".into(),
+            scripts.display().to_string(),
+            "--work".into(),
+            ts._dir.path().join("work").display().to_string(),
+        ];
+        let report: serde_json::Value =
+            serde_json::from_str(&cmd_build_chain(&ts.ctx, &args).unwrap()).unwrap();
+        assert_eq!(report["stages"][0]["sources_hydrated"], 1);
+        assert_eq!(
+            std::fs::read_to_string(ts._dir.path().join("work/stages/demo/out/copied")).unwrap(),
+            "from the mirror\n"
+        );
+
+        // A different pin refuses the bytes the server served, before any
+        // stage script runs.
+        std::fs::write(&plan, entry(&"0".repeat(64)).to_string()).unwrap();
+        let error = cmd_build_chain(
+            &ts.ctx,
+            &[
+                plan.display().to_string(),
+                "--scripts".into(),
+                scripts.display().to_string(),
+                "--work".into(),
+                ts._dir.path().join("refused").display().to_string(),
+            ],
+        )
+        .unwrap_err();
+        assert!(error.contains("plan pins"), "{error}");
+        assert!(
+            !ts._dir.path().join("refused/stages/demo/out/copied").exists(),
+            "a refused source must not run the stage"
+        );
     }
 
     /// Task 2.2 end to end: `build-chain` compiles a dependency through the
