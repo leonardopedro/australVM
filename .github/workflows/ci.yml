@@ -421,13 +421,13 @@ jobs:
             exit 1
           fi
       # Job logs need admin rights, so a red example publishes the lines that
-      # explain it. The assertion above names the missing expectation; these
-      # annotations carry the actual `[fail]` text (the value that ran).
+      # explain it. GitHub shows at most ten annotations per step, so the
+      # transcript is condensed into one: each section header and the failing
+      # lines, joined with ` ;; ` instead of one annotation per line.
       - name: report the example transcript on failure
         if: failure()
         run: |
           log="$RUNNER_TEMP/run-rust.log"
           [ -f "$log" ] || exit 0
-          tail -40 "$log" | while IFS= read -r line; do
-            echo "::error title=run-rust::$line"
-          done
+          detail=$(grep -E '^(== |  \[(fail|gap)\]|  \[ok\].*x0=)' "$log" | tail -12 | paste -sd '~' -)
+          echo "::error title=run-rust transcript::${detail//\~/ ;; }"
