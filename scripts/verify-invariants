@@ -4361,7 +4361,13 @@ check "LFI: ring mode is granted by the host, not claimed by the manifest (L9)" 
         && grep -q 'ring_allowed: false' '$_lfi_tier_src' \
         && grep -q 'fn set_ring_allowed(&mut self, allowed: bool)' '$_lfi_tier_src' \
         && grep -q 'new_manifest.ipc_ring && !old_handle.manifest.ipc_ring' '$_lfi_tier_src' \
-        && grep -q -- '--allow-ring' '$repo_root/safestos/cranelift/src/bin/modhost.rs'"
+        && grep -q -- '--allow-ring' '$repo_root/safestos/cranelift/src/bin/modhost.rs' \
+        && grep -q -- '--ring-page' '$repo_root/safestos/cranelift/src/bin/modhost.rs' \
+        && grep -q 'host.hand_ring_page(&manifest, layout, RING_PAGE_GENERATION)' '$repo_root/safestos/cranelift/src/bin/modhost.rs' \
+        && grep -q 'fn the_ring_page_is_handed_to_the_entry_as_four_words' '$repo_root/safestos/cranelift/tests/modhost_cli.rs' \
+        && awk '/if ring_page \\{/,/^    \\}$/' '$repo_root/safestos/cranelift/src/bin/modhost.rs' \
+            | grep -o 'call_args.push(page[^)]*)' | paste -sd, - \
+            | grep -q 'call_args.push(page.base as i64),call_args.push(page.layout.slots as i64),call_args.push(page.layout.slot_bytes as i64),call_args.push(page.generation as i64)'"
 
 # L10: the order inside `walk` *is* the boundary. The subtree's `set` rules are
 # applied first and every host-pinned token is overwritten after them, so the

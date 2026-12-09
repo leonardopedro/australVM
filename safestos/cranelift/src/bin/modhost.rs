@@ -40,10 +40,21 @@ const USAGE_AUTHORIZE: &str =
     "usage: modhost authorize <manifest.toml> <module> <uk_symbol> [--json]";
 const USAGE_HOST: &str = "usage: modhost host <module-dir> --call <ep> [--args ...] \
                            [--args-json <json>] [--repeat N] [--swap <dir>] \
-                           [--peer <node>] [--allow-ring] [--allow-gpu] \
+                           [--peer <node>] [--allow-ring] [--ring-page] [--allow-gpu] \
                            [--gpu-bundle <bundle.json> --gpu-wgsl <shader.wgsl>] \
                            [--gpu-replayer <gpu_replayer>] [--gpu-device] \
                            [--gpu-trace <file>] [--batch-file <bytes>] [--json]";
+
+/// L9: the ring page a `--ring-page` run hands its entry: eight slots of the
+/// example binding's width, the layout `examples/lfi-ring/RingDemo.aum` carries.
+/// The module is told the layout as four words (`attachRing(base, slots,
+/// slotBytes, generation)`), so it never has to trust the page to describe
+/// itself.
+const RING_PAGE_SLOTS: u32 = 8;
+const RING_PAGE_SLOT_BYTES: u32 = 64;
+/// L9: the run counter stamped on that page; `ipc::ring_pop` refuses a page read
+/// with another run's counter (`LFI-7106`).
+const RING_PAGE_GENERATION: u64 = 1;
 
 /// L12: the ring page a GPU module's submissions land in. Four slots of the
 /// message cap is one frame's worth of batches in flight; a host that wants
@@ -296,6 +307,8 @@ fn cmd_host(args: &[String]) -> ExitCode {
     let mut swap_dir: Option<String> = None;
     let mut peer: Option<String> = None;
     let mut allow_ring = false;
+    // L9: hand the module a ring control page and pass it to the entry.
+    let mut ring_page = false;
     let mut allow_gpu = false;
     // L12: the artifact the host has validated (bundle + shader), the batch
     // bytes staged into the module's arena, and the tier's report mode.
@@ -365,6 +378,13 @@ fn cmd_host(args: &[String]) -> ExitCode {
             // L9: grant the zero-copy ring tier to a module whose manifest asks
             // for it (`[limits] ipc = "ring"`). Off by default.
             "--allow-ring" => allow_ring = true,
+            // L9: the deployment side of `hand_ring_page`. The page is
+            // allocated inside the module's own arena and its four describing
+            // words are appended to the call's arguments, in `attachRing`'s
+            // order. The tier is still the host's grant: without `--allow-ring`
+            // the load of a ring manifest is refused (`LFI-7102`), and this
+            // flag does not grant what `--allow-ring` withholds.
+            "--ring-page" => ring_page = true,
             // L12: grant the GPU batch tier to a module whose manifest asks for
             // it (`[limits] gpu = "batch"`). Off by default.
             "--allow-gpu" => allow_gpu = true,
@@ -598,6 +618,59 @@ fn cmd_host(args: &[String]) -> ExitCode {
             return ExitCode::from(1);
         }
     };
+
+    // L9: hand the module its ring control page. `hand_ring_page` is the tier
+    // decision *and* the allocation: it refuses a manifest that did not ask for
+    // `ipc = "ring"` (`LFI-7102`), and otherwise returns a page inside the
+    // module's installed arena, initialised with the layout and stamped with
+    // the run's generation. What a module gets is the four words its
+    // `attachRing` takes, appended to the call's arguments in that order — the
+    // page's address and the layout the host just installed.
+    if ring_page {
+        let manifest = match host.get(&module_name) {
+            Some(handle) => handle.manifest.clone(),
+            None => {
+                eprintln!("modhost: module '{module_name}' is not loaded");
+                return ExitCode::from(1);
+            }
+        };
+        let layout =
+            austral_cranelift_bridge::ipc::RingLayout::new(RING_PAGE_SLOTS, RING_PAGE_SLOT_BYTES);
+        match host.hand_ring_page(&manifest, layout, RING_PAGE_GENERATION) {
+            Ok(page) => {
+                call_args.push(page.base as i64);
+                call_args.push(page.layout.slots as i64);
+                call_args.push(page.layout.slot_bytes as i64);
+                call_args.push(page.generation as i64);
+                emit(
+                    json,
+                    serde_json::json!({
+                        "event": "ring_page", "base": page.base,
+                        "slots": page.layout.slots,
+                        "slot_bytes": page.layout.slot_bytes,
+                        "generation": page.generation,
+                    }),
+                );
+                if !json {
+                    println!(
+                        "modhost: the module's ring page is at {:#x} ({}x{} bytes, generation {})",
+                        page.base, page.layout.slots, page.layout.slot_bytes, page.generation
+                    );
+                }
+            }
+            Err(e) => {
+                emit(
+                    json,
+                    serde_json::json!({
+                        "event": "error", "kind": "ring_page_failed",
+                        "detail": format!("ring page failed: {e}"),
+                    }),
+                );
+                eprintln!("modhost: ring page failed: {e}");
+                return ExitCode::from(1);
+            }
+        }
+    }
 
     for call_idx in 0..repeat {
         if repeat > 1 && !json {

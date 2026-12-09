@@ -1281,8 +1281,27 @@ hand one to a manifest that never asked. `tests/ipc.rs::
 the_host_hands_a_granted_module_its_ring_page` measures the whole handshake:
 the page lies inside the arena, a message pushed on **those bytes** pops back
 unchanged with the host's generation, and a page read with another run's
-generation is refused (`LFI-7106`). What a deployment still has to do is call
-it — `modhost` answers the grant question and no CLI passes a page today.
+generation is refused (`LFI-7106`).
+
+Done (deployment half, 2026-12-09): the CLI that hands the page over is `modhost
+host --ring-page`. It calls `hand_ring_page` with the layout the example binding
+carries (`RING_PAGE_SLOTS` 8 x `RING_PAGE_SLOT_BYTES` 64, generation
+`RING_PAGE_GENERATION`), appends the four words `attachRing(base, slots,
+slotBytes, generation)` takes to the call's arguments **in that order**, and
+prints the page (`modhost: the module's ring page is at 0x… (8x64 bytes,
+generation 1)`; under `--json` a `ring_page` event with `base`, `slots`,
+`slot_bytes`, `generation`). Both directions of the tier decision still decide
+it: a ring manifest on a host without `--allow-ring` is refused at load
+(`LFI-7102`), and `--ring-page` on a manifest that never asked answers `does not
+ask` rather than a page. `tests/modhost_cli.rs::
+the_ring_page_is_handed_to_the_entry_as_four_words` runs the real binary over a
+synthesized module whose `run(base, slots, slotBytes, generation)` returns
+`generation`; the result is the host's `1`, not the `0` a module that was passed
+nothing would read. Measured negative control: with the handoff's `if ring_page`
+rewritten to `if false` in place (restored, digest re-checked) the test fails
+(`0 passed; 1 failed`), so the pass is the arguments arriving rather than the
+call returning at all. `verify-invariants` pins the flag, the `hand_ring_page`
+call, the test's name and the four pushes' order, inside the L9 tier check.
 
 Acceptance gates for L9 (each is a test in the tree, and both halves are pinned
 by `scripts/verify-invariants` as `LFI: the L9 transport is pointer-free and
@@ -2039,8 +2058,9 @@ scripts/check-jit-parity          # every case; `scripts/check-jit-parity spans`
    never "assumed": a manifest cannot widen its own tier and a swap may not
    widen it either). The host entry that *hands* the page over is now
    `ModuleHost::hand_ring_page`, with `tests/ipc.rs::
-   the_host_hands_a_granted_module_its_ring_page`; what remains is a deployment
-   that calls it, since no CLI in this tree passes a page to an entry point yet.
+   the_host_hands_a_granted_module_its_ring_page`; the deployment that calls it
+   is `modhost host --ring-page` (§L9, measured 2026-12-09 by
+   `tests/modhost_cli.rs::the_ring_page_is_handed_to_the_entry_as_four_words`).
 8. L10: is a retained-tree crate (the `fynix` shape: `no_std` + alloc, `set`/
    `show` rules, fine-grained patches) vendored behind the host boundary, or is
    §L10's contract implemented as a thin host-side table with no crate at all?
