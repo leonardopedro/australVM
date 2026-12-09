@@ -3446,13 +3446,30 @@ EOF
             # the perturbation *was* a gate run, and `-` where the probe is exercised
             # in-gate instead. Both are re-read for shape — a refusal exits non-zero,
             # and a total is `<n> passed, <n> explained gap(s), <n> failed` — because
-            # a row claiming exit 0 for a perturbation would be evidence of nothing
-            # being caught, and a `-` in one column with a number in the other is a
-            # row nobody can reproduce.
+            # a row claiming exit 0 for an ordinary perturbation would be evidence of
+            # nothing being caught, and a `-` in one column with a number in the
+            # other is a row nobody can reproduce.
+            #
+            # One green gate is recordable: a gap-path control. The comparator's own
+            # contract prints `[gap]` rows and exits 0 ("gaps are printed, not
+            # failed"), so a case that drifts the input into "cannot re-derive here"
+            # must NOT turn the gate red — its evidence is the gap line appearing and
+            # the artifact's pass line not, both named in the row. That shape is
+            # allowed only when the recorded line is a `gap "…"` call the gate makes,
+            # so exit 0 cannot be used to excuse a drift the gate failed to catch.
             case "$_p_exit" in
                 -)
                     [ "$_p_total" = "-" ] \
                         || _w3_probe_bad="$_w3_probe_bad $_p_name(records a total without an exit status)"
+                    ;;
+                0)
+                    if grep -qF "gap \"$_p_line" "$repo_root/scripts/verify-invariants" \
+                            && printf '%s' "$_p_total" \
+                                | grep -qE '^[0-9]+ passed, [0-9]+ explained gap\(s\), 0 failed$'; then
+                        :
+                    else
+                        _w3_probe_bad="$_w3_probe_bad $_p_name(records exit 0 without a held gap-path line and a 0-failed total)"
+                    fi
                     ;;
                 ''|*[!0-9]*)
                     _w3_probe_bad="$_w3_probe_bad $_p_name(gate exit '$_p_exit' is not a number or -)"
