@@ -422,6 +422,43 @@ pub fn translate_all(roots: &[PathBuf]) -> Result<Translation, Error> {
     })
 }
 
+/// The step library `build-package.sh` sources for the steps a stage calls, in
+/// its order. A recipe overrides a few steps and inherits the rest, so a script
+/// that sources only `build.sh` has no `termux_step_configure` to run and falls
+/// back to a bare `make` — which is why a cross configure is impossible without
+/// this. It is opt-in: `AVM_TERMUX_SCRIPTDIR` names the checkout, so unset the
+/// script keeps the fallback it always had.
+const TERMUX_STEP_LIB: &str = r##"if [ -n "${AVM_TERMUX_SCRIPTDIR:-}" ]; then
+    export TERMUX_SCRIPTDIR="$AVM_TERMUX_SCRIPTDIR"
+    : "${TERMUX_ON_DEVICE_BUILD:=false}"
+    : "${TERMUX_APP_PACKAGE:=com.termux}"
+    export TERMUX_ON_DEVICE_BUILD TERMUX_APP_PACKAGE
+    for lib in \
+        scripts/build/termux_error_exit.sh \
+        scripts/build/termux_download.sh \
+        scripts/build/termux_step_setup_variables.sh \
+        scripts/build/termux_extract_dep_info.sh \
+        scripts/build/termux_download_deb_pac.sh \
+        scripts/build/termux_step_get_dependencies.sh \
+        scripts/build/toolchain/termux_setup_toolchain_30.sh \
+        scripts/build/termux_step_setup_toolchain.sh \
+        scripts/build/configure/termux_step_configure.sh \
+        scripts/build/termux_step_make.sh \
+        scripts/build/termux_step_make_install.sh; do
+        if [ ! -f "$TERMUX_SCRIPTDIR/$lib" ]; then
+            echo "termux2avm: $lib is missing under $TERMUX_SCRIPTDIR" >&2
+            exit 1
+        fi
+        . "$TERMUX_SCRIPTDIR/$lib"
+    done
+    # The library computes the device prefix and build directories; this stage
+    # owns its own, so they are re-asserted after it has run.
+    export TERMUX_PREFIX="$out"
+    export TERMUX_PKG_BUILDDIR="$PWD"
+    export TERMUX_PKG_SRCDIR="$PWD/src"
+fi
+"##;
+
 /// The script a package derivation runs: the recipe's own shell, with the
 /// framework's flat defaults for the steps it does not define.
 fn package_script(
@@ -464,6 +501,7 @@ fn package_script(
         out.push_str(&external.join(" "));
         out.push('\n');
     }
+    out.push_str(TERMUX_STEP_LIB);
     out.push_str(
         "set -a\n\
          . \"$TERMUX_PKG_BUILDER_DIR/build.sh\"\n\
@@ -973,6 +1011,46 @@ mod tests {
         )
         .unwrap();
         root
+    }
+
+    /// The library is opt-in and comes before the recipe: unset,
+    /// `AVM_TERMUX_SCRIPTDIR` leaves the script what it always was, and a
+    /// recipe that defines its own step still wins over the inherited one.
+    #[test]
+    fn the_stage_script_sources_termux_steps_only_when_a_checkout_is_named() {
+        let root = fixture();
+        let one = translate(root.path()).unwrap();
+        let app = one.derivations.iter().find(|d| d.name == "app").unwrap();
+        assert!(
+            app.script
+                .contains("if [ -n \"${AVM_TERMUX_SCRIPTDIR:-}\" ]; then"),
+            "{}",
+            app.script
+        );
+        assert!(
+            app.script
+                .contains("scripts/build/configure/termux_step_configure.sh"),
+            "{}",
+            app.script
+        );
+        assert!(
+            app.script
+                .contains("scripts/build/termux_step_setup_variables.sh"),
+            "{}",
+            app.script
+        );
+        let library = app
+            .script
+            .find("termux_step_configure.sh")
+            .expect("the library is named");
+        let recipe = app
+            .script
+            .find(". \"$TERMUX_PKG_BUILDER_DIR/build.sh\"")
+            .expect("the recipe is sourced");
+        assert!(
+            library < recipe,
+            "the library must be sourced before the recipe, so a recipe's own step wins"
+        );
     }
 
     #[test]
