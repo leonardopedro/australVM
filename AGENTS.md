@@ -797,19 +797,28 @@ shell, so the `nix-shell -p python3 --run …` wrapper is part of each command:
   still green. One full gate run.
 - `scripts/w3-drift-controls` — one case for each of the thirteen checks the
   census classified `copy`, plus the certification run with an approval present
-  (`<case>`, `--list`, `all`, `-j N`); 15 cases: Phase D's two
+  (`<case>`, `--list`, `all`, `-j N`); 19 cases: Phase D's two
   trust splits and its four coverage/vocabulary claims, the W8 hypothesis pin,
   the `clif_step` vocabulary and pinned citations, the witness's axiom table, the
   memsafe edge census, the Liquid golden, the refinement's certificate with an
-  approval present, and `mm0-toolchain-gap` (the gate's "absent tool is a gap"
+  approval present, the three LFI pins (`lfi-tier-refusal`, `l10-mount-order`,
+  `l12-admission-order`), the rename-staging scan (`bridge-stage-truncation`),
+  `comparator-gap` (the W3 branch that reads the comparator's answer: the
+  per-artifact check is pointed at a scratch model missing `pairing/gen_mm0.py`,
+  so generation is `[gap]` with exit 0, and the run must print the `[gap]` and
+  none of the `[pass] W3: <artifact> matches …` a fix-less gate printed), and
+  `mm0-toolchain-gap` (the gate's "absent tool is a gap"
   branch: `mm0-rs`/`mm0-c` are taken out of `PATH` and the four W9.3 measures
   must read `[gap]` with the run still exiting 0 — otherwise every control above
   that needs a green baseline is unrunnable on a host without them). Each builds
   a scratch copy, drifts one claim in it, runs the
   whole gate with the read-only override that points at the copy
-  (`AUSTRALVM_MM0_DIR`, `AUSTRALVM_LIQUID_GOLDEN`, or the existing
-  `AUSTRALVM_CLIF` / `AUSTRALVM_APPROVED_ROOT`), and requires exit 1 with the
-  expected `[FAIL]` line — plus at least one `[pass]` line the drift does not
+  (`AUSTRALVM_MM0_DIR`, `AUSTRALVM_LIQUID_GOLDEN`, `AUSTRALVM_W3_ART_ROOT`, or
+  the existing `AUSTRALVM_CLIF` / `AUSTRALVM_APPROVED_ROOT`), and requires the
+  verdict the drift belongs to: exit 1 with the expected `[FAIL]` line — or,
+  for `comparator-gap`, the `[gap]` line and the absence of the `[pass]` a
+  gate that only reads the comparator's exit code printed — plus at least one
+  `[pass]` line the drift does not
   touch, because an expected failure alone is also what a run that broke
   wholesale prints. Since 2026-11-19 every case carries that second half; the
   nine that did not (`phase-d-theory-coverage`, `phase-d-imported-theory`,
