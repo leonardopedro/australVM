@@ -395,7 +395,7 @@ jobs:
       - name: build cps_worker (the executor)
         run: cargo build --release --bin cps_worker --manifest-path safestos/cranelift/Cargo.toml
       - name: build avce-from-object and avm-pkg
-        run: cargo build --release -p avm-exec --bins -p avm-cli --bins --manifest-path safestos/pkg/Cargo.toml
+        run: cargo build --release -p avm-exec -p avm-cli --bins --manifest-path safestos/pkg/Cargo.toml
       - name: run the Rust-object cell example on x86_64
         run: |
           set -o pipefail
