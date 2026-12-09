@@ -323,7 +323,7 @@ jobs:
   # stub and at a wrong-message stub, each of which must be reported as a
   # failure — a refusal check that cannot fail is a red job, not a green one.
   # The same run prints the object's measured libc/std surface (undefined
-  # symbols by seam, TLS/TLSDESC, GOT, writable bytes, `.init_array`), which is
+  # symbols by seam, TLS/thread-local, GOT, writable bytes, `.init_array`), which is
   # what "a general libc/std sandbox" would have to carry.
   #
   # `--online` is the CI counterpart of the probe's default offline build: a
