@@ -148,6 +148,16 @@ the `capstd` feature is not capability enforcement coverage.
 | PKG06 | Strict release runner omits a case or hides a skip | Coverage/required-case gate fails | U28/U29 |
 | PKG07 | RUSTC_WRAPPER/RUSTFLAGS, Cargo config or loader environment substitutes a tool/dependency | Declared override policy refuses or records a new build/provider identity; no silent substitution | U05/U06/U25 |
 
+The U26 cell lane is measured in two profiles. `ci.yml`'s `x86_64 cell execution
+(U26)` job runs `examples/cps-worker-cell/run-rust.sh` once against the debug
+`cps_worker`/`avm-pkg`/`avce-from-object` and once against their release builds —
+the profile a cell is shipped with — naming all three tool paths explicitly so
+the release pass cannot silently fall back to debug. Both passes assert the same
+measured values (the entry's `x42`, a capability read `x11`, a refused name
+`x-1`, a `.rodata` literal `x11`, the table's `x97`, both `lea` literals `x158`)
+and fail on any `[gap]`; a `cfg` that differs by profile therefore surfaces as a
+red job instead of a debug-only pass.
+
 ## Optional compiler-oracle extension
 
 These cases gate only the direct-Rust-import feature. Stable generated adapters

@@ -4445,7 +4445,9 @@ CI (`.github/workflows/ci.yml`, job `capstd-probe`) with `--online`, because a
 cold runner has no offline registry; the crate is pinned `=3.4.6` there. The
 job publishes the transcript as the `capstd-probe` artifact (also on failure),
 because a job log needs admin rights; `scripts/ci-artifact capstd-probe` reads
-it back in the terminal with a token from `GH_TOKEN`.
+it back in the terminal with a token from `GH_TOKEN` (`--all-runs` finds the
+newest transcript across every workflow run, for when its run was not the
+latest push).
 
 #### What a general libc/std sandbox would have to carry (measured 2026-12-08)
 
