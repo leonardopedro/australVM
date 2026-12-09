@@ -901,8 +901,20 @@ Remaining:
   of `2^32 + 8` is 8. CLIF also has no base+offset form that pins the base to
   x21, so the checked lowering keeps subtract / compare /
   `select_spectre_guard` until such a pass exists.
-- `svc` is forbidden by the CPS symbol gate (`Cps_audit` deny-list), not by
-  an ISA flag: cranelift has no setting that removes the instruction.
+- `svc` is unreachable for two measured reasons, and neither is an ISA flag.
+  The CPS opcode table has no `svc` (`ISA_REGISTRY` in
+  `safestos/cranelift/src/isa.rs`, mirrored by `mm0/isa.mm0` and held to it by
+  `test/CpsCodecTest.ml`), so no CPS byte can lower to the instruction; and the
+  symbol gate refuses the *names* — `svc`, `__svc`, `syscall`, `prctl`, … — as
+  `test/CpsAuditTest.ml`'s `every forbidden name in the table is refused`
+  measures: it walks `Cps_audit.default_policy ()`'s own table, requires
+  `LFI-2001` naming each entry, and admits an unlisted `uk_version` in the same
+  run so the loop cannot pass for a gate that refuses everything. Dropping
+  `svc` from the table fails that test (the loop alone would not notice, which
+  is why the name is also asserted present). A cranelift flag that removes the
+  instruction is not among those `hardened_flags()` sets
+  (`safestos/cranelift/src/lib.rs`), so a future opcode would need the name gate
+  plus a source-level check rather than a flag.
 
 ### L6 — unfer manifest and host policy (arena and per-module regions done)
 Done:
