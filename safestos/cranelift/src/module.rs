@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 
 use crate::auth::{self, ManifestAuthEngine};
@@ -93,6 +93,13 @@ pub struct ModuleManifest {
     /// bounds memory growth and the address range in one number. Absent uses
     /// `cps::DEFAULT_ARENA_BYTES`.
     pub arena_bytes: Option<u64>,
+    /// PLAN_lfi.md L6: `[limits] allowlist = "host.txt"` — a file (relative to
+    /// the module directory) naming the kernel symbols the host permits. It
+    /// only narrows `[grants] kernel`/`zenodo`: a grant the file omits is a
+    /// load-time refusal (`LFI-6002`), not a silent drop, and a symbol the file
+    /// names but the manifest does not grant stays ungranted. Absent means the
+    /// manifest's grants are the whole answer (the historical behaviour).
+    pub allowlist: Option<String>,
     /// PLAN_lfi.md L7: `[limits] isolate = "process"` — run every entry in a
     /// fresh forked address space with its arena shared, instead of on this
     /// thread's. The module keeps its heap and its result; it cannot write the
@@ -274,6 +281,7 @@ impl ModuleManifest {
             }
         }
         let arena_bytes = arena_bytes.map(|a| a as u64);
+        let allowlist = parse_allowlist(v.get("limits").and_then(|l| l.get("allowlist")))?;
         let isolate_process = match v.get("limits").and_then(|l| l.get("isolate")) {
             None => false,
             Some(toml::Value::String(s)) if s == "thread" => false,
@@ -484,6 +492,7 @@ impl ModuleManifest {
             fuel: fuel.map(|f| f as u64),
             sandbox,
             arena_bytes,
+            allowlist,
             isolate_process,
             ipc_ring,
             gpu_batch,
@@ -901,8 +910,12 @@ impl ModuleHost {
             .verification
             .check_evidence(module_dir, manifest.strict)?;
 
-        let engine = ManifestAuthEngine::from_toml_str(&toml_str)
+        let mut engine = ManifestAuthEngine::from_toml_str(&toml_str)
             .map_err(|e| format!("manifest auth error: {e}"))?;
+        // PLAN_lfi.md L6: `[limits] allowlist` is host policy over the
+        // manifest's grants, so it has to be applied to the engine that is
+        // installed, not checked next to it.
+        restrict_kernel_grants(&mut engine, module_dir, manifest.allowlist.as_deref())?;
 
         // D08: this module gets its own immutable identity and its grants are
         // merged with the modules already loaded, not swapped in over them. The
@@ -1452,8 +1465,16 @@ impl ModuleHost {
         let new_cps_data = std::fs::read(&cps_path)
             .map_err(|e| format!("cannot read {}: {e}", cps_path.display()))?;
 
-        let engine = ManifestAuthEngine::from_toml_str(&toml_str)
+        let mut engine = ManifestAuthEngine::from_toml_str(&toml_str)
             .map_err(|e| format!("manifest auth error: {e}"))?;
+        // PLAN_lfi.md L6: the replacement's own allowlist narrows its grants,
+        // and a file that omits a grant refuses the swap rather than letting
+        // the replacement run under authority the host's file did not allow.
+        restrict_kernel_grants(
+            &mut engine,
+            new_module_dir,
+            new_manifest.allowlist.as_deref(),
+        )?;
         // D08: the replacement compiles under the module's *current* identity
         // (same name, same profile), so the gate sees this module's grants. On a
         // failed swap the grants are rolled back and the old handle — and its
@@ -1769,6 +1790,81 @@ fn arena_bytes_for(manifest: &ModuleManifest) -> usize {
         .arena_bytes
         .and_then(|a| usize::try_from(a).ok())
         .unwrap_or(crate::cps::DEFAULT_ARENA_BYTES)
+}
+
+/// PLAN_lfi.md L6: `[limits] allowlist` is a path to the host's kernel-symbol
+/// allowlist. A non-string value is refused rather than read as absent, and an
+/// empty string names no file.
+fn parse_allowlist(value: Option<&toml::Value>) -> Result<Option<String>, String> {
+    match value {
+        None => Ok(None),
+        Some(toml::Value::String(s)) if s.trim().is_empty() => {
+            Err("[limits] allowlist must name a file (an empty string names none)".to_string())
+        }
+        Some(toml::Value::String(s)) => Ok(Some(s.clone())),
+        Some(_) => Err("[limits] allowlist must be a path string".to_string()),
+    }
+}
+
+/// The allowlist a manifest declares, read from the raw TOML. `modhost
+/// authorize` decides one symbol from a manifest *path* rather than a loaded
+/// module, and has to apply the same file the loader would.
+pub fn allowlist_from_toml_str(s: &str) -> Result<Option<String>, String> {
+    let v: toml::Value = toml::from_str(s).map_err(|e| format!("TOML parse error: {e}"))?;
+    parse_allowlist(v.get("limits").and_then(|l| l.get("allowlist")))
+}
+
+/// Read a `[limits] allowlist` file: one kernel symbol per line, `#` starts a
+/// comment, blank lines are ignored. A missing or empty file is an error — the
+/// first cannot be told from a typo, and the second would silently forbid
+/// every grant the manifest made.
+fn read_allowlist(path: &Path) -> Result<BTreeSet<String>, String> {
+    let text = std::fs::read_to_string(path).map_err(|e| {
+        format!(
+            "LFI-6002: cannot read [limits] allowlist {}: {e}",
+            path.display()
+        )
+    })?;
+    let mut symbols = BTreeSet::new();
+    for line in text.lines() {
+        let line = line.split('#').next().unwrap_or("").trim();
+        symbols.extend(line.split_whitespace().map(String::from));
+    }
+    if symbols.is_empty() {
+        return Err(format!(
+            "LFI-6002: [limits] allowlist {} names no symbol; an empty file is refused rather \
+             than read as allow-nothing (or as no policy)",
+            path.display()
+        ));
+    }
+    Ok(symbols)
+}
+
+/// PLAN_lfi.md L6: narrow `engine`'s kernel grants to a `[limits] allowlist`,
+/// resolved relative to `module_dir`. A grant the file does not name refuses
+/// the load: dropping it silently would make a typo in the file
+/// indistinguishable from a symbol the host meant to deny.
+pub fn restrict_kernel_grants(
+    engine: &mut ManifestAuthEngine,
+    module_dir: &Path,
+    allowlist: Option<&str>,
+) -> Result<(), String> {
+    let Some(rel) = allowlist else {
+        return Ok(());
+    };
+    let path = module_dir.join(rel);
+    let allowed = read_allowlist(&path)?;
+    let dropped = engine.retain_kernel_grants(&allowed);
+    if !dropped.is_empty() {
+        return Err(format!(
+            "LFI-6002: [limits] allowlist {} does not name {} granted kernel symbol(s) ({}); a \
+             grant the host's allowlist omits is refused, not silently dropped",
+            path.display(),
+            dropped.len(),
+            dropped.join(", ")
+        ));
+    }
+    Ok(())
 }
 
 /// `(name -> entry pointer, arena base)`: the base is `None` only when the
@@ -2156,6 +2252,77 @@ memory_bytes = 134217728
         assert_eq!(super::arena_bytes_for(&sized), 65536);
         assert!(manifest("arena_bytes = 0").is_err());
         assert!(manifest("arena_bytes = \"64k\"").is_err());
+    }
+
+    /// PLAN_lfi.md L6: `[limits] allowlist` is host policy over the manifest's
+    /// grants. It narrows them, never widens them; a grant the file omits
+    /// refuses the load instead of being dropped; and a missing or empty file
+    /// is an error rather than an empty policy.
+    #[test]
+    fn the_allowlist_file_narrows_kernel_grants() {
+        use super::{read_allowlist, restrict_kernel_grants};
+        use crate::auth::ManifestAuthEngine;
+
+        let dir = std::env::temp_dir().join(format!("avm-allowlist-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+
+        let manifest = |limits: &str| {
+            ModuleManifest::from_toml_str(&format!(
+                "[module]\nname = \"m\"\n\n[grants]\nkernel = [\"uk_version\", \"uk_alloc\"]\n\n\
+                 [limits]\n{limits}"
+            ))
+        };
+        // Absent: the manifest's grants are the whole answer (the old path).
+        assert_eq!(manifest("").expect("parses").allowlist, None);
+        let guarded = manifest("allowlist = \"guarded.txt\"").expect("parses");
+        assert_eq!(guarded.allowlist.as_deref(), Some("guarded.txt"));
+        // A non-string, or a string naming no file, is refused rather than
+        // read as absent (which would silently skip the host's policy).
+        assert!(manifest("allowlist = 1").is_err());
+        assert!(manifest("allowlist = \"\"").is_err());
+
+        let toml =
+            "[module]\nname = \"m\"\n\n[grants]\nkernel = [\"uk_version\", \"uk_alloc\"]\n\n\
+                    [limits]\nallowlist = \"guarded.txt\"";
+        let parsed = ModuleManifest::from_toml_str(toml).expect("manifest parses");
+        let engine = || ManifestAuthEngine::from_toml_str(toml).expect("engine parses");
+
+        // Comments and blank lines are allowed, and a granted symbol the file
+        // does not name reads as a refusal naming that symbol (not a drop).
+        std::fs::write(
+            dir.join("guarded.txt"),
+            "# host policy\n\nuk_version  # read\n",
+        )
+        .expect("write allowlist");
+        let mut partial = engine();
+        let reason = restrict_kernel_grants(&mut partial, &dir, parsed.allowlist.as_deref())
+            .expect_err("uk_alloc is not listed");
+        assert!(reason.contains("LFI-6002"), "got: {reason}");
+        assert!(reason.contains("uk_alloc"), "got: {reason}");
+        assert!(!reason.contains("uk_version"), "got: {reason}");
+
+        // Listing both grants admits the module, and a name the manifest did
+        // not grant is still not granted by the file.
+        std::fs::write(
+            dir.join("guarded.txt"),
+            "uk_version\nuk_alloc # heap\nuk_extra\n",
+        )
+        .expect("write allowlist");
+        let mut engine = engine();
+        restrict_kernel_grants(&mut engine, &dir, parsed.allowlist.as_deref()).expect("admitted");
+        assert!(engine.is_granted("m", "uk_version"));
+        assert!(engine.is_granted("m", "uk_alloc"));
+        assert!(!engine.is_granted("m", "uk_extra"), "the file cannot grant");
+
+        // A file that cannot be read, or names nothing, is an error: reading a
+        // typo as "no policy" would disable the host's allowlist silently.
+        let missing = read_allowlist(&dir.join("missing.txt")).expect_err("missing file");
+        assert!(missing.contains("LFI-6002"), "got: {missing}");
+        std::fs::write(dir.join("empty.txt"), "# nothing\n\n").expect("write empty file");
+        assert!(read_allowlist(&dir.join("empty.txt")).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

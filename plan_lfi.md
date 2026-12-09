@@ -33,7 +33,8 @@ device), and reconciled with
     (`avm-exec/src/bin/lfi-verify.rs`, `--selftest`), and
     `scripts/lfi-object-check` wired into `verify-invariants`.
   - **L6 / L7:** per-module `PROT_NONE`-guarded bump arena (`guard | arena | guard`,
-    `[limits] arena_bytes`, `LFI-6001`), exec'd worker `safestos/cranelift/src/bin/cps_worker.rs`
+    `[limits] arena_bytes`, `LFI-6001`), `[limits] allowlist` host policy over the
+    kernel grants (`LFI-6002`), exec'd worker `safestos/cranelift/src/bin/cps_worker.rs`
     (`isolation::call_exec`, fd 3 CPS, fd 4 fixed-base sealed memfd arena, fd 5
     result pipe, `LFI-7001`..`LFI-7004`), and `../termux-app` worker hardening
     (W^X, `PR_SET_SPECULATION_CTRL`, affinity, watchdog).
@@ -916,7 +917,7 @@ Remaining:
   (`safestos/cranelift/src/lib.rs`), so a future opcode would need the name gate
   plus a source-level check rather than a flag.
 
-### L6 — unfer manifest and host policy (arena and per-module regions done)
+### L6 — unfer manifest and host policy (arena, per-module regions and allowlist done)
 Done:
 - **The arena.** `cps::install_arena(bytes)` reserves one anonymous mapping
   (`MAP_NORESERVE`, page-rounded) and installs it both as the sandbox region
@@ -958,6 +959,22 @@ Done:
   `module::tests::a_hosted_module_cannot_disable_checked_memory`.
 - Fuel and the manifest decision are unchanged: `auth.rs` stays the principal
   for `uk_*`/`uz_*`/`rs_*`, and the LFI gate cannot grant what it denies.
+- `[limits] allowlist = "<file>"` is host policy *over* that decision, not a
+  second grant list: the named file (relative to the module directory) holds
+  one kernel symbol per line, `#` starts a comment, and it narrows `[grants]
+  kernel`/`zenodo` to the intersection. A grant the file omits refuses the
+  load (`LFI-6002` naming the omitting file and each dropped symbol) rather
+  than being dropped, so a typo in the file cannot read as a denied symbol; a
+  symbol the file names but the manifest did not grant stays ungranted; a
+  missing or empty file is an error rather than "no policy" or "allow
+  nothing". `ModuleHost::load` and `swap` apply it to the engine they install
+  (`module::restrict_kernel_grants`), and `modhost authorize` applies the same
+  file to its one-symbol decision. Tests:
+  `module::tests::the_allowlist_file_narrows_kernel_grants` (parsing, the
+  narrowing, the refusal naming only the omitted grant, the missing and empty
+  file) and `tests/module_tests.rs::the_allowlist_file_gates_a_loaded_module`
+  (a real load refused, then admitted once the file names the grant; removing
+  the load-time call makes it panic).
 Remaining:
 - Address-space isolation is L7's `[limits] isolate = "process"` (see §L7), not
   something per-module regions can give alone: the guards make a region's own
@@ -975,8 +992,6 @@ Remaining:
   the mapping is exactly that size, so the budget is also the region.
 - The wall-clock watchdog (SIGKILL of the isolated worker) as the backstop for
   fuel bugs is still L7's: `AVM_FUEL_BUDGET` bounds iterations, not time.
-- Optionally an allowlist file in `[limits]`; `modhost` reports the decision
-  today through its own manifest output.
 
 ### L7 — termux-app isolated worker
 Reuse `OpenShellSandboxService`'s pattern (isolated UID, SELinux

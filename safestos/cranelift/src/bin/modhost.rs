@@ -123,7 +123,7 @@ fn cmd_authorize(manifest_path: &str, principal: &str, symbol: &str, json: bool)
             return ExitCode::from(2);
         }
     };
-    let engine = match ManifestAuthEngine::from_toml_str(&toml) {
+    let mut engine = match ManifestAuthEngine::from_toml_str(&toml) {
         Ok(e) => e,
         Err(e) => {
             emit(
@@ -137,6 +137,42 @@ fn cmd_authorize(manifest_path: &str, principal: &str, symbol: &str, json: bool)
             return ExitCode::from(2);
         }
     };
+    // PLAN_lfi.md L6: `authorize` answers one symbol from a manifest *path*, so
+    // it applies the same `[limits] allowlist` the loader would. A manifest
+    // whose file cannot be read is refused rather than answered: the decision
+    // would otherwise describe a policy the host cannot enforce.
+    let allowlist = match austral_cranelift_bridge::module::allowlist_from_toml_str(&toml) {
+        Ok(a) => a,
+        Err(e) => {
+            emit(
+                json,
+                serde_json::json!({
+                    "event": "error", "kind": "manifest_invalid",
+                    "detail": format!("invalid manifest: {e}"),
+                }),
+            );
+            eprintln!("modhost: invalid manifest: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    let manifest_dir = Path::new(manifest_path)
+        .parent()
+        .unwrap_or_else(|| Path::new("."));
+    if let Err(e) = austral_cranelift_bridge::module::restrict_kernel_grants(
+        &mut engine,
+        manifest_dir,
+        allowlist.as_deref(),
+    ) {
+        emit(
+            json,
+            serde_json::json!({
+                "event": "error", "kind": "allowlist_refused",
+                "detail": &e,
+            }),
+        );
+        eprintln!("UK-4001 CallDenied: {e}");
+        return ExitCode::from(1);
+    }
     auth::set_auth_engine(Box::new(engine));
 
     match auth::check(principal, "Call", symbol) {
