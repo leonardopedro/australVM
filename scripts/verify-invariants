@@ -3403,14 +3403,21 @@ EOF
             _w3_probe_n=$((_w3_probe_n + 1))
             # An artifact is a §W3 row, or — for the controls behind the checks the
             # census classifies `copy` outside §W3 — a model file the gate reads:
-            # `mm0/<name>.mm0`, or the Liquid golden under `lib/liquid/`. Naming the
+            # `mm0/<name>.mm0`, or the Liquid golden under `lib/liquid/`; or, when
+            # the drift moved a source file rather than a model, a repository-
+            # relative path to one (`safestos/cranelift/src/module.rs`). Naming the
             # file the perturbation moved is the point; the allowance is a name that
-            # exists in the tree, not free text.
+            # exists in the tree, not free text — the path must contain a `/`, hold
+            # no `..`, and be an existing file.
             case " $_w3_tab_pending $_w3_tab_appr " in
                 *" $_p_art "*) ;;
                 *)
                     if [ -f "$repo_root/mm0/$_p_art.mm0" ] \
                             || [ -f "$repo_root/lib/liquid/$_p_art.ml" ]; then
+                        :
+                    elif [ "${_p_art#*/}" != "$_p_art" ] \
+                            && [ "${_p_art#*..}" = "$_p_art" ] \
+                            && [ -f "$repo_root/$_p_art" ]; then
                         :
                     else
                         _w3_probe_bad="$_w3_probe_bad $_p_name(artifact '$_p_art' is neither a §W3 row nor a file the gate reads)"
