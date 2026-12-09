@@ -690,10 +690,39 @@ Done:
   its toy, and the two PC08 fragments. Their *statements* are byte-identical;
   only the pinned digests moved, which is what the gate's citation checks
   exist to make visible.
+- **The timer prohibition is closed, on the path this section's Blocked list
+  used to call name-gated only (recorded 2026-12-08).** Two layers, and both
+  refuse `cntvct_el0`/`pmccntr_el0`: the CPS *name* gate is
+  `lib/Cps_audit.ml`'s `forbidden_symbols`, which lists both counters beside
+  the libc clocks (`clock_gettime`, `gettimeofday`, `nanosleep`, …) and refuses
+  a call by name; the *instruction* gate is `verify.rs` property 4, which
+  refuses every `mrs`/`msr` register form over the whole code region, with the
+  three encodings pinned in
+  `verify.rs::a_system_register_access_in_the_text_is_refused` (`mrs x0,
+  cntvct_el0` 0xD53BE040, `mrs x0, pmccntr_el0` 0xD53B9D00, `msr cntvct_el0,
+  x0` 0xD51BE040). The scan runs over the cell **and** every provider before
+  `link_cells` (`loader.rs::
+  a_provider_with_a_supervisor_call_is_refused_before_linking`), so a helper
+  cannot carry the clock for an owner whose own text is clean. A name gate
+  cannot see a register read inside text the compiler emitted, which is what
+  the mask adds; the mask cannot see a call to a libc symbol, which is what
+  the name gate adds.
 Blocked:
-- SSBS and the `cntvct_el0`/`pmccntr_el0` prohibition have no seam in 0.138:
-  an emitted instruction is not expressible through the current CLIF, and the
-  CPS name gate is the only timer-side control today.
+- **SSBS: no seam in the JIT, and the seam that exists is not this layer's.**
+  cranelift-codegen 0.138's CLIF has no system-register write, so
+  `apply_isa_hardening` cannot ask the backend to raise `PSTATE.SSBS` the way
+  it asks the ISA builder for `use_bti`/`use_csdb`; the barrier this path does
+  emit is measured (`csdb` right after the `csel`, above). The kernel interface
+  is `prctl(PR_SET_SPECULATION_CTRL, PR_SPEC_STORE_BYPASS,
+  PR_SPEC_DISABLE_NOEXEC)`, and that attribute is **per-thread**: JIT'd module
+  code runs on whichever thread calls it, so setting it once at compile time
+  would cover the compiling thread and not the execution. The worker that owns
+  the executing thread applies it (`sandbox.harden` in
+  `../termux-app/openshell-android/src/sandbox.rs`, L7, reported as
+  `unsupported`/`refused` when the kernel will not). What stays unclaimed is
+  the in-process JIT path: its mitigation is the `csdb` after the clamp, not
+  SSBS, and calling that "hardened" would be the kind of claim this plan
+  exists to avoid.
 - `scripts/clif2mm0` and `clif_dump` still need the width/flag checks; the
   object digest certificate (`W5`) stays the drift alarm.
 Done (elevated, 2026-12-05):
