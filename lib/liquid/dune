@@ -31,22 +31,28 @@
  (flags :standard -w -39-50)
  (modules LiquidTypes LiquidParse LiquidConstraints LiquidInfer LiquidWhy3
           TotalityCheck LiquidIndexClosure LiquidIndex LiquidSplitPilot LiquidCheck
-          LiquidMeasure LiquidSubset LiquidDescent LiquidFamily Tent2mGolden))
+          LiquidMeasure LiquidSubset LiquidDescent LiquidFamily Tent2mGolden
+          CrtGolden))
 
-; UL3: the Tent2M parity golden, generated rather than read.
+; UL3/UL3b: the parity goldens, generated rather than read.
 ;
-; `Tent2mGolden` is produced by the rule below from golden/tent2m-goals.txt,
-; which holds the goal set `cargo run -p prob_kernel --example tent2m_goals`
-; prints. The test that compares it (`test/LiquidVCTest.ml`) links this library,
-; so the golden arrives as an ordinary compile dependency.
+; `Tent2mGolden` and `CrtGolden` are produced by the rules below from
+; golden/tent2m-goals.txt and golden/crt-goals.txt, which hold the goal sets
+; `cargo run -p prob_kernel --example tent2m_goals` and `... --example
+; crt_goals` print. The test that compares them (`test/LiquidVCTest.ml`) links
+; this library, so each golden arrives as an ordinary compile dependency.
 ;
-; It is deliberately not a file the test reads at run time: dune stages only
+; They are deliberately not files the test reads at run time: dune stages only
 ; what a stanza declares, so on a clean `_build` a `../lib/liquid/golden/...`
 ; read would report a missing golden instead of the figure drift the comparison
 ; exists to see. Generating the module moves that failure to the goal set.
+;
+; One generator for both: the input shape is identical (`id<TAB>body` per
+; line), so a second copy of the walker would be a second place for a silently
+; dropped goal to hide.
 (executable
- (name gen_tent2m_golden)
- (modules gen_tent2m_golden))
+ (name gen_goal_golden)
+ (modules gen_goal_golden))
 
 (rule
  (target Tent2mGolden.ml)
@@ -54,4 +60,12 @@
  (action
   (with-stdout-to
    %{target}
-   (run ./gen_tent2m_golden.exe %{dep:golden/tent2m-goals.txt}))))
+   (run ./gen_goal_golden.exe Tent2mGolden %{dep:golden/tent2m-goals.txt}))))
+
+(rule
+ (target CrtGolden.ml)
+ (deps golden/crt-goals.txt)
+ (action
+  (with-stdout-to
+   %{target}
+   (run ./gen_goal_golden.exe CrtGolden %{dep:golden/crt-goals.txt}))))
