@@ -607,7 +607,14 @@ PY
 # generation is unverifiable exactly as it was there. The gap must appear, the
 # comparator's own `[gap]` line and its `0 approved, 1 gap(s)` summary (the
 # exit-0 evidence) must be quoted, and the pass line the pre-fix gate printed
-# must not.
+# must not. Measured in both directions 2026-12-09: with the branch present the
+# run is `261 passed, 26 explained gap(s), 0 failed` and the case holds; with the
+# branch rewritten to `if false;` the gate returns to `275 passed, 12 explained
+# gap(s), 0 failed` — the silent pass of 2026-12-08 — and this case exits 1 at the
+# `[gap]` assertion (`FAIL comparator-gap: [gap] W3: slot_layout could not be
+# checked here did not appear`). The revert was made in place under a trap, with
+# the file's digest re-checked before and after, so a case that could not fail
+# is a measured refusal rather than an assumed one.
 case_comparator-gap() {
     mkdir -p "$cw/mm0/pairing" || exit 2
     for f in "$ROOT"/mm0/*.mm0 "$ROOT"/mm0/*.mm1; do
