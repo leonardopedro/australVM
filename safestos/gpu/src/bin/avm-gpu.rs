@@ -982,9 +982,13 @@ fn replay_command(
     let mut lost_code: Option<i64> = None;
     let mut ticks: Vec<f64> = Vec::new();
     let mut missed = 0u64;
+    // Only the presenting path fills this in, so a build without `device` has
+    // nothing to assign to the binding and must not ask it to be mutable.
+    #[cfg(feature = "device")]
     let mut present_json: Option<serde_json::Value> = None;
+    #[cfg(not(feature = "device"))]
+    let present_json: Option<serde_json::Value> = None;
     let probe_body = bodies.last().cloned();
-    let body_count = bodies.len();
 
     if present {
         // L12 C.3 (2) against a compositor: the frames are submitted on a
@@ -998,7 +1002,7 @@ fn replay_command(
             let stop = std::sync::Arc::new(AtomicBool::new(false));
             let thread_stop = std::sync::Arc::clone(&stop);
             let (sender, receiver) = std::sync::mpsc::channel();
-            let limit = (body_count as u64).saturating_mul(2).saturating_add(120);
+            let limit = (bodies.len() as u64).saturating_mul(2).saturating_add(120);
             let handle = std::thread::spawn(move || {
                 let mut worker = worker;
                 for body in bodies {
