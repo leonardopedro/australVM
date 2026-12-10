@@ -448,7 +448,21 @@ Done:
 - The budget is read at emission time from `AVM_FUEL_BUDGET`, falling back to
   the host's `cps::set_fuel_budget`. **Zero is the default and emits nothing**,
   so the pinned certificate/object-digest path is byte-identical (the full
-  `cps_tests` suite, 44 cases, still passes unmetered).
+  `cps_tests` suite, 52 passed / 9 ignored, still passes unmetered).
+- **The off path is measured on the object bytes (2026-12-10).**
+  `cps_tests::fuel_off_capture_matches_the_pinned_object_digest` re-execs a
+  child twice — the object digest is defined for the first compilation in a
+  fresh process — over a fixed `while (1) {}` module. With `AVM_FUEL_BUDGET`
+  removed the capture imports nothing starting `au_fuel` and its digest equals
+  the pinned `d506239b66ec…` (aarch64 codegen, pinned arch-scoped the way W5's
+  certificate is); the same module compiled with a budget of 5 imports
+  `au_fuel_exhausted` and digests differently, so the digest is shown to be
+  sensitive to the metering it is supposed to miss on the off path. Negative
+  control measured in place: changing the counter's install condition from
+  `budget > 0` to `budget >= 0` fails the test with `an unmetered module
+  imported ["au_fuel_exhausted"]` (the file restored from a copy, digest
+  re-checked). CI runs the binary through `.github/workflows/ci.yml`'s `cargo
+  test --manifest-path safestos/cranelift/Cargo.toml`.
 - Test: `loop_traps_when_fuel_is_exhausted` re-execs
   `fuel_trap_child_exit` with a budget of 5 and requires SIGABRT plus the
   message — the same uncatchable-abort pattern the arithmetic-overflow tests
@@ -471,8 +485,6 @@ Remaining:
 - Per-function loop fuel and the shared call budget are independent knobs, so
   the bound inside one entry is still `calls × per-function budget`; only the
   *chain* across entries is bounded by the reset.
-- Test the budget's *off* byte-identity explicitly (today it follows from the
-  conditional emission, not from a captured digest).
 - Gate: `cargo test --test cps_tests`; `scripts/isa-census` still covers all
   23 opcodes (no new opcode was introduced).
 

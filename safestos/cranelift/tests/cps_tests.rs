@@ -604,6 +604,113 @@ fn loop_traps_when_fuel_is_exhausted() {
     assert_trapped(&out, "Fuel budget exhausted");
 }
 
+/// L2: with the budget off (`0`), the lowering emits nothing extra, and that
+/// is measured on the *object bytes* rather than inferred from the `if`
+/// around `emit_fuel_step`. The object digest is defined for the first
+/// compilation in a fresh process, so each side re-execs the test binary (the
+/// caveat on `austral_object_fingerprint`); the same run prints the capture's
+/// imports, which is where "nothing extra" is visible without a digest.
+///
+/// The pinned digest is this architecture's codegen, exactly as W5's
+/// certificate is arch-scoped, so it is asserted only on aarch64; the
+/// import-set and off-vs-on checks are the same everywhere.
+#[test]
+fn fuel_off_capture_matches_the_pinned_object_digest() {
+    let off = fuel_capture(None);
+    let on = fuel_capture(Some("5"));
+    assert!(
+        !off.imports.iter().any(|name| name.starts_with("au_fuel")),
+        "an unmetered module imported {:?}",
+        off.imports
+    );
+    assert!(
+        on.imports.iter().any(|name| name == "au_fuel_exhausted"),
+        "a metered loop imported {:?}",
+        on.imports
+    );
+    assert_ne!(
+        off.digest, on.digest,
+        "metering must change the object bytes; equal digests mean the budget emission is not in them"
+    );
+    #[cfg(target_arch = "aarch64")]
+    assert_eq!(
+        off.digest, "d506239b66ec2bfa0d7524f5b49fce32fc583bd8a171b68c0f6990e5dd19faf6",
+        "the unmetered capture moved; re-capture only with a deliberate lowering change"
+    );
+}
+
+struct FuelCapture {
+    digest: String,
+    imports: Vec<String>,
+}
+
+/// Run [`fuel_capture_child`] with `budget` in `AVM_FUEL_BUDGET` (or removed
+/// for the unmetered side) and read what it printed.
+fn fuel_capture(budget: Option<&str>) -> FuelCapture {
+    let mut command =
+        std::process::Command::new(std::env::current_exe().expect("test binary path"));
+    command.args([
+        "--exact",
+        "fuel_capture_child",
+        "--nocapture",
+        "--ignored",
+        "--test-threads=1",
+    ]);
+    match budget {
+        Some(value) => command.env("AVM_FUEL_BUDGET", value),
+        None => command.env_remove("AVM_FUEL_BUDGET"),
+    };
+    let out = command.output().expect("re-exec the test binary");
+    assert!(
+        out.status.success(),
+        "fuel capture child failed for budget {budget:?}: status {:?}\nstderr: {}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    // With `--nocapture` the harness writes `test <name> ... ` without a
+    // newline before the test's own stdout, so the field is a whitespace
+    // token, not a whole line.
+    let field = |key: &str| -> String {
+        let needle = format!("{key}=");
+        stdout
+            .split_whitespace()
+            .find_map(|word| word.strip_prefix(&needle))
+            .unwrap_or_else(|| panic!("child printed no {key}:\n{stdout}"))
+            .to_string()
+    };
+    FuelCapture {
+        digest: field("digest"),
+        imports: field("imports")
+            .split(',')
+            .filter(|name| !name.is_empty())
+            .map(str::to_string)
+            .collect(),
+    }
+}
+
+/// Child half of `fuel_off_capture_matches_the_pinned_object_digest`: the
+/// fingerprint first, because it is defined for the first compilation in a
+/// fresh process, then a second capture for the import list.
+#[test]
+#[ignore]
+fn fuel_capture_child() {
+    let cps = cps_v1_named("fuel_capture", &body_forever_loop());
+    let ptr = unsafe {
+        austral_cranelift_bridge::fingerprint::austral_object_fingerprint(cps.as_ptr(), cps.len())
+    };
+    assert!(!ptr.is_null(), "the fuel fixture did not compile");
+    let digest = unsafe { std::ffi::CString::from_raw(ptr) }
+        .into_string()
+        .expect("ascii digest");
+    let mut capture =
+        austral_cranelift_bridge::capture::CaptureModule::new().expect("capture module");
+    austral_cranelift_bridge::cps::compile_cps_to_clif(&mut capture, &cps)
+        .expect("the fuel fixture compiles");
+    println!("digest={digest}");
+    println!("imports={}", capture.imports().join(","));
+}
+
 /// The per-function counter cannot see a chain of calls (each callee is a
 /// fresh frame), so `au_fuel_step` spends a shared budget on every call. Five
 /// calls into a mutual recursion must abort, not recurse until the stack dies.
