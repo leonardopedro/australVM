@@ -478,7 +478,7 @@ test-rust:
 
 .PHONY: test-rust-locked
 test-rust-locked:
-	cargo test --offline -j $(CARGO_JOBS) $(CARGO_TEST_FLAGS) --manifest-path safestos/cranelift/Cargo.toml
+	cargo test --offline -j $(CARGO_JOBS) --manifest-path safestos/cranelift/Cargo.toml $(CARGO_TEST_FLAGS)
 
 # The suite body itself: one place, so `make test`, `make test-suite` and
 # `make test-all` cannot drift apart on what "the suite" is.
