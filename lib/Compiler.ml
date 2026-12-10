@@ -236,6 +236,11 @@ let prepare_module ?(after_typing = fun (_: typed_module) -> ())
       let combined: SmallCombined.combined_module = DesugaringPass.desugar combined in
       let (env, linked): (env * linked_module) = extract env combined int_file_id body_file_id in
       let typed: typed_module = augment_module env linked in
+      (* UL1: the module's own pragmas reach the typed passes. The profile
+         declaration (`pragma Liquid_Profile(Ultrafinitist)`) is a statement
+         about the module, and the typed AST carries per-declaration pragmas
+         only, so the liquid pass would otherwise see no profile at all. *)
+      Compiler_plugin.set_module_pragmas pragmas;
       (* S36 WhyML plugin seam: every registered compiler pass runs on the
          typed module after typing and before codegen. A VerdictReject
          aborts compilation — the machine-verified authorization gate

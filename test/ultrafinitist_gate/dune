@@ -1,0 +1,9 @@
+; UL1: the ultrafinitist profile gate (`lib/liquid/UltrafinitistGate.ml`). A
+; suite of its own (like test/hw_lane_pragma and test/lrat_bv_check) so the
+; shared `test/dune` does not grow a stanza; it drives the real compiler
+; binary, so the `austral.exe` dependency is explicit for `dune runtest`.
+(tests
+ (names UltrafinitistGateTest)
+ (modules UltrafinitistGateTest)
+ (libraries austral_lib ounit2 unix)
+ (deps ../../bin/austral.exe))

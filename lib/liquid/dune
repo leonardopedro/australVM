@@ -30,9 +30,9 @@
  (wrapped false)
  (flags :standard -w -39-50)
  (modules LiquidTypes LiquidParse LiquidConstraints LiquidInfer LiquidWhy3
-          TotalityCheck LiquidIndexClosure LiquidIndex LiquidSplitPilot LiquidCheck
-          LiquidMeasure LiquidSubset LiquidDescent LiquidFamily Tent2mGolden
-          CrtGolden))
+          TotalityCheck UltrafinitistGate LiquidIndexClosure LiquidIndex
+          LiquidSplitPilot LiquidCheck LiquidMeasure LiquidSubset LiquidDescent
+          LiquidFamily Tent2mGolden CrtGolden))
 
 ; UL3/UL3b: the parity goldens, generated rather than read.
 ;

@@ -59,6 +59,42 @@ Anything outside the fragment is **unchecked**, not rejected — unless the
 module manifest sets `[verify] liquid = "required"`, in which case
 refinement-level violations (T1–T5) are compile errors.
 
+### 1.1 The ultrafinitist profile (UL1, normative)
+
+A module may declare
+
+```
+pragma Liquid_Profile(Ultrafinitist);
+```
+
+which states that its refinement obligations claim the finite-carrier profile
+`U-SMK_{D,M,R,B}` of `../unfer/docs/ULTRAFINITIST_LIQUID_COMPILER.md` §1. The
+profile is **orthogonal to the lowering lane**: the same pragma names the lane
+(`emit`/`standalone`/`sirk`/`pcnl`) and the profile, and a module may declare
+one of each (`Sirk` + `Ultrafinitist`) without either being a conflict. A
+`typed_pass` sees per-declaration pragmas only, so the module-level ones reach
+the liquid pass through `Compiler_plugin.set_module_pragmas`.
+
+Under the profile, `lib/liquid/UltrafinitistGate.ml` refuses `E6040` two
+shapes that have no horizon:
+
+- **UF1 (A1)** — an unbounded carrier: the TRL sort `List[T]`, or any type of
+the module that reaches itself through its own slots. The rule is structural,
+not a name test, so a recursive `Chain` is refused exactly as a recursive
+`List` is. A fixed extent is admitted: `Span[T, N]`, a record of spans, a
+scalar.
+- **UF2 (A3/N1)** — an unrestricted product, `x * y` with both factors
+  unknown. One literal factor is a fixed scaling (`2 * n`) and stays in the
+  fragment; two unknown factors range over a Diophantine set, which is the
+  undecidable shape `U-SMK` excludes.
+
+A module that declared no profile is untouched: the gate never rejects code
+that did not opt in. Loops are deliberately out of its scope — iteration is
+budgeted by the P1 ledger rows (`../unfer/docs/UL5_REFINEMENT.md` §8), and
+refusing every `while` here would refuse the SIRK/PCNL kernels the profile
+exists for. Acceptance: `test/ultrafinitist_gate/` (6 cases, through the real
+compiler).
+
 ---
 
 ## 2. TRL — the Total Refinement Logic (normative)

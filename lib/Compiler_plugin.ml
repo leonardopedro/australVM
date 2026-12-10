@@ -36,6 +36,23 @@ type entry =
 
 let registry : entry list ref = ref []
 
+(** UL1: the pragmas of the module being prepared. A `typed_pass` sees the
+    typed module, which carries *per-declaration* pragmas only, and the
+    ultrafinitist profile is a statement about the module: `LiquidCheck` reads
+    it here rather than widening every pass signature for one declaration.
+    `Compiler.prepare_module` sets it before the passes run, so a later
+    declaration-level pragma cannot be mistaken for the module's.
+
+    The default is empty, which is what a caller that never prepared a module
+    (a unit test handing a `Tast` straight to a pass) should see: no profile
+    declared, nothing to enforce. *)
+let module_pragmas : Common.pragma list ref = ref []
+
+let set_module_pragmas (pragmas : Common.pragma list) : unit =
+  module_pragmas := pragmas
+
+let get_module_pragmas () : Common.pragma list = !module_pragmas
+
 (** D18: the compile-wide required-liquid posture. It lives on the plugin seam
     because the liquid library cannot depend on `Compiler` (that would be a
     cycle); `Compiler.liquid_required` aliases this ref, so the CLI has one

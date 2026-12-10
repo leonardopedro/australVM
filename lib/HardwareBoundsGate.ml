@@ -404,6 +404,15 @@ let verdict_of_json (json: Yojson.Basic.t) : verdict =
     would admit a module whose path was never checked). *)
 let lanes = [ "emit"; "standalone"; "sirk"; "pcnl" ]
 
+(** UL1: the *profiles* a module may declare with the same pragma. A profile is
+    not a lowering lane: it says which axiom profile the module's refinement
+    obligations claim (`docs/ULTRAFINITIST_LIQUID_COMPILER.md` §1,
+    `lib/liquid/UltrafinitistGate.ml`), where a lane says where its lowering
+    runs. Keeping them apart is what lets a SIRK module be both
+    `Liquid_Profile(Sirk)` and `Liquid_Profile(Ultrafinitist)` without one
+    silently overwriting the other. *)
+let profiles = [ "ultrafinitist" ]
+
 (** UL1: the lanes a module declares for itself. `pragma
     Liquid_Profile(<lane>)` is a statement about the module — where its lowering
     runs — so it belongs beside the module's other claims, not in the shell of
@@ -426,6 +435,19 @@ let profile_lane (profiles: string list) : (string option * string option) =
   | first :: rest ->
       if List.for_all (( = ) first) rest then (Some first, None)
       else (None, Some (String.concat "`, `" profiles))
+
+(** The declared names, split into lanes and profiles. Only the lane half can
+    conflict, because there is exactly one lowering lane to be in; two lanes
+    are a contradiction, and a lane plus a profile is not. *)
+let lanes_of (names : string list) : string list =
+  List.filter (fun name -> List.mem name lanes) names
+
+(** The first declared name that is neither a lane nor a profile, or `None`.
+    `E6001` refuses it rather than dropping it silently. *)
+let unknown_name (names : string list) : string option =
+  List.find_opt
+    (fun name -> (not (List.mem name lanes)) && not (List.mem name profiles))
+    names
 
 (** The lane this build is executed in: the module's own declaration when it has
     one, else `AUSTRAL_HW_LANE` (which stays for a tree that has not been
@@ -496,7 +518,13 @@ let verify_certificate (verdict: verdict) : verdict =
     receives `<module>.cnf` and `<module>.lrat`. *)
 let gate ?(outdir = "") ?(pragmas : pragma list = []) (mono: mono_module)
     : verdict option =
-  let profile, conflict = profile_lane (declared_profiles pragmas) in
+  (* UL1: a declared name is either a lowering lane or a profile, and only the
+     lane half can conflict — a module may claim `Sirk` and the ultrafinitist
+     profile at once, but not two lanes. A name that is neither is still
+     refused (`E6001`) rather than silently dropped. *)
+  let declared = declared_profiles pragmas in
+  let profile, conflict = profile_lane (lanes_of declared) in
+  let unknown = unknown_name declared in
   let lane = declared_lane ~profile () in
   let unadmitted code what =
     let module_name = match mono with MonoModule (name, _) -> mod_name_string name in
@@ -519,6 +547,14 @@ let gate ?(outdir = "") ?(pragmas : pragma list = []) (mono: mono_module)
             `pragma Liquid_Profile(<lane>)` names where the module's lowering \
             runs, so it may not say two different things"
            declared)
+  | None when Option.is_some unknown ->
+      unadmitted "E6001"
+        (Printf.sprintf
+           "`%s` is not a lowering lane; `pragma Liquid_Profile(<lane>)` and \
+            AUSTRAL_HW_LANE declare `emit` (the default), `standalone`, `sirk` \
+            or `pcnl`, and the profile the same pragma may name is \
+            `ultrafinitist`"
+           (Option.get unknown))
   | None when not (List.mem lane lanes) ->
       unadmitted "E6001"
         (Printf.sprintf

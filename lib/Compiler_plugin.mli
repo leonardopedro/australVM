@@ -70,6 +70,14 @@ val constants_of :
 val decl_pragmas_of :
   Stages.Tast.typed_module -> (Identifier.identifier * Common.pragma list) list
 
+(** The module-level pragmas of the module being prepared (UL1's profile
+    declaration among them), set by `Compiler.prepare_module` before the typed
+    passes run and empty for a caller that never prepared a module. *)
+val set_module_pragmas : Common.pragma list -> unit
+
+(** Read back what [set_module_pragmas] was last given. *)
+val get_module_pragmas : unit -> Common.pragma list
+
 (** Drop every registered pass (test/QA reset). *)
 val reset : unit -> unit
 

@@ -405,6 +405,17 @@ let check (m : typed_module) : Compiler_plugin.verdict =
   match check_module ~bound:[ "result" ] m with
   | Some msg -> Compiler_plugin.VerdictReject msg
   | None ->
+  (* UL1: the ultrafinitist profile. It runs after the contract pass — a
+     malformed contract keeps its own, span-accurate diagnostic rather than a
+     profile refusal — and before anything is emitted, because a contract the
+     finite carrier cannot state must not reach a `.mlw`. Inert for a module
+     that declared no profile: the gate never rejects code that did not opt
+     in. *)
+  match
+    UltrafinitistGate.check ~pragmas:(Compiler_plugin.get_module_pragmas ()) m
+  with
+  | Some msg -> Compiler_plugin.VerdictReject msg
+  | None ->
      match totality m with
      | Some msg -> Compiler_plugin.VerdictReject msg
      | None ->
