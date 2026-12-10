@@ -4568,6 +4568,9 @@ fi
 # unclamped CLIF function that no Austral source can express, so it is pinned by
 # `cps.rs::sandbox_audit_tests` and is not claimed here.
 if _lfi_accept_report=$(bash "$repo_root/scripts/lfi-acceptance" 2>&1); then
+    # Print the sub-report, so the gate transcript carries each case line the
+    # pass rests on instead of only the summary. Indented like a `[detail]`.
+    printf '%s\n' "$_lfi_accept_report" | sed 's/^/  /'
     check "LFI: L8's acceptance transcripts (a)–(f) hold (L8)" true
 else
     _lfi_accept_rc=$?
