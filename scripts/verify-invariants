@@ -5562,6 +5562,30 @@ case $_t0_job_status in
         ;;
 esac
 
+# Reading a dispatched tier-0 run means reading what
+# `scripts/pkg-termux-avm-triage` prints (job logs are 403 for anyone but an
+# admin), so its header, step and annotation lines and its 0/1/2 exit statuses
+# are load-bearing text. `scripts/pkg-termux-avm-triage-selftest` replays the
+# API through the reader's `--fixtures DIR` answer source with the proxy
+# pointed at a closed port, so it pins those shapes with no token and no
+# network call. Mutation-tested: changing the cap note and returning 1 instead
+# of 2 for an unjudgeable answer each turn it red.
+_t0_triage_status=0
+_t0_triage_log="$(bash "$repo_root/scripts/pkg-termux-avm-triage-selftest" 2>&1)" \
+    || _t0_triage_status=$?
+case $_t0_triage_status in
+    0)
+        check "pkg: the triage reader's shapes and exit statuses hold" true
+        ;;
+    2)
+        gap "pkg: triage reader selftest not exercised ($(printf '%s\n' "$_t0_triage_log" | tail -1))"
+        ;;
+    *)
+        printf '%s\n' "$_t0_triage_log" | tail -5 | sed 's/^/    /' >&2
+        check "pkg: the triage reader's shapes and exit statuses hold" false
+        ;;
+esac
+
 # The avm-pkg step's name carries the workspace totals (`(N passed / M ignored,
 # measured DATE)`), and the README banner and §3 of `PLAN_avm_pkg.md` carry the
 # same number. Three copies of one number drift, so `avm-test-census declared`

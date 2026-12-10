@@ -1,0 +1,222 @@
+#!/usr/bin/env bash
+# selftest — pins what `scripts/pkg-termux-avm-triage` prints and what it exits
+# with, without a token and without a network call.
+#
+# The reader is driven through `--fixtures DIR`, which answers each API request
+# from a JSON file; the rendering, the verdicts and the exit statuses are the
+# code paths a real run uses, so a shape that drifts here is a shape an operator
+# will read wrong. Every invocation also has `http_proxy`/`https_proxy` pointed
+# at a closed port, so if the fixtures branch ever fell through to the network
+# the case would fail rather than silently pass.
+#
+# Pinned:
+#   * a green run: header, one line per job, `every job is success or skipped`,
+#     exit 0 (byte-exact);
+#   * a red run: the failed step, the annotations, the ten-annotation cap note
+#     and `N job(s) not green`, exit 1 (byte-exact);
+#   * the annotation endpoint's other shape (`{"annotations": [...]}`);
+#   * a missing annotation answer is reported, not read as zero;
+#   * an unfinished run is `not judged yet`, exit 1 — never green;
+#   * a missing answer (`run.json`, an empty job list, no dispatch at all) is
+#     exit 2, the "nothing was judged" status the docstring promises; before
+#     this, `raise SystemExit("…")` exited 1 and was indistinguishable from red;
+#   * the latest-dispatch lookup (`runs.json`) resolves the id it then reads.
+#
+# Exit 0 = every shape holds; 1 = one regressed (the message names which);
+# 2 = a tool this needs is absent, which `verify-invariants` reports as an
+# explained gap rather than a pass.
+set -u
+
+root="$(cd "$(dirname "$0")/.." && pwd)"
+script="$root/scripts/pkg-termux-avm-triage"
+
+[ -f "$script" ] || { echo "selftest: $script does not exist" >&2; exit 2; }
+for tool in python3 mktemp diff cat; do
+    if ! command -v "$tool" >/dev/null 2>&1; then
+        echo "selftest: $tool is not on PATH" >&2
+        exit 2
+    fi
+done
+
+tmp="$(mktemp -d)"
+trap 'rm -rf "${tmp:-}"' EXIT
+fails=0
+fail() { echo "selftest: $*" >&2; fails=$((fails + 1)); }
+
+# A closed port: any attempt to reach the API instead of the fixtures fails.
+dead_proxy='http://127.0.0.1:9'
+
+out="$tmp/out"
+err="$tmp/err"
+rc=0
+invoke() { # invoke <fixture dir> [args...]
+    local dir="$1"
+    shift
+    env -u GH_TOKEN -u GITHUB_TOKEN \
+        http_proxy="$dead_proxy" https_proxy="$dead_proxy" \
+        python3 "$script" --fixtures "$dir" "$@" >"$out" 2>"$err"
+    rc=$?
+}
+
+expect_rc() { # <label> <want>
+    local label="$1" want="$2"
+    [ "$rc" = "$want" ] || fail "$label: exit $rc, wanted $want ($(tail -1 "$err"))"
+}
+expect_out() { # <label> <text>
+    local label="$1" text="$2"
+    grep -qF -- "$text" "$out" || fail "$label: stdout does not contain '$text'"
+}
+expect_err() { # <label> <text>
+    local label="$1" text="$2"
+    grep -qF -- "$text" "$err" || fail "$label: stderr does not contain '$text'"
+}
+expect_golden() { # <label> <expected file>
+    local label="$1" want="$2"
+    diff -u "$want" "$out" >"$tmp/diff" 2>&1 || {
+        fail "$label: stdout shape changed"
+        head -20 "$tmp/diff" | sed 's/^/    /' >&2
+    }
+}
+
+# --- fixtures ---------------------------------------------------------------
+mkf() { mkdir -p "$tmp/$1"; }
+write() { printf '%s\n' "$2" >"$tmp/$1"; }
+
+green_run='{"id": 7, "name": "pkg termux translation", "status": "completed", "conclusion": "success", "head_branch": "master", "head_sha": "deadbeef", "event": "workflow_dispatch", "html_url": "https://example.invalid/run/7"}'
+red_run='{"id": 7, "name": "pkg termux translation", "status": "completed", "conclusion": "failure", "head_branch": "master", "head_sha": "deadbeef", "event": "workflow_dispatch", "html_url": "https://example.invalid/run/7"}'
+green_jobs='{"jobs": [
+ {"id": 1001, "name": "build-tier0-aarch64", "status": "completed", "conclusion": "success",
+  "steps": [{"number": 1, "name": "Checkout", "status": "completed", "conclusion": "success"}]},
+ {"id": 1002, "name": "publish", "status": "completed", "conclusion": "skipped", "steps": []}
+]}'
+red_jobs='{"jobs": [
+ {"id": 1001, "name": "build-tier0-aarch64", "status": "completed", "conclusion": "failure",
+  "steps": [{"number": 1, "name": "Checkout", "status": "completed", "conclusion": "success"},
+            {"number": 2, "name": "Audit payload", "status": "completed", "conclusion": "failure"}]}
+]}'
+
+mkf green
+write green/run.json "$green_run"
+write green/jobs.json "$green_jobs"
+# A `workflow_runs` entry is a full run object, not just an id; the header is
+# printed from it.
+write green/runs.json '{"workflow_runs": [{"id": 4242, "name": "pkg termux translation", "status": "completed", "conclusion": "success", "head_branch": "master", "head_sha": "deadbeef", "event": "workflow_dispatch", "html_url": "https://example.invalid/run/4242"}]}'
+
+mkf red
+write red/run.json "$red_run"
+write red/jobs.json "$red_jobs"
+{
+    printf '[\n'
+    for i in 1 2 3 4 5 6 7 8 9 10; do
+        printf ' {"annotation_level": "failure", "message": "annotation %d\\n"}%s\n' \
+            "$i" "$([ "$i" = 10 ] || printf ',')"
+    done
+    printf ']\n'
+} >"$tmp/red/annotations-1001.json"
+
+# --- a green run: byte-exact ------------------------------------------------
+cat >"$tmp/green.expect" <<'EOT'
+run 7  completed/success  pkg termux translation on master  https://example.invalid/run/7
+head deadbeef  event workflow_dispatch
+
+job build-tier0-aarch64: completed/success
+
+job publish: completed/skipped
+
+every job is success or skipped
+EOT
+invoke "$tmp/green" --run 7
+expect_rc "a success run is green" 0
+expect_golden "the green run's shape" "$tmp/green.expect"
+
+# --- a red run: the failed step, the annotations, the cap note --------------
+cat >"$tmp/red.expect" <<'EOT'
+run 7  completed/failure  pkg termux translation on master  https://example.invalid/run/7
+head deadbeef  event workflow_dispatch
+
+job build-tier0-aarch64: completed/failure
+  step 2. Audit payload: failure
+
+  build-tier0-aarch64: 10 annotation(s)
+    [failure] annotation 1
+    [failure] annotation 2
+    [failure] annotation 3
+    [failure] annotation 4
+    [failure] annotation 5
+    [failure] annotation 6
+    [failure] annotation 7
+    [failure] annotation 8
+    [failure] annotation 9
+    [failure] annotation 10
+    (at the 10-annotation cap: anything after these was dropped by GitHub)
+
+1 job(s) not green; triage against docs/pkg-termux-avm.md
+EOT
+invoke "$tmp/red" --run 7
+expect_rc "a failed job is red" 1
+expect_golden "the red run's shape" "$tmp/red.expect"
+
+# --- the annotation endpoint's object shape, and no cap note under ten ------
+mkf object
+write object/run.json "$red_run"
+write object/jobs.json "$red_jobs"
+write object/annotations-1001.json \
+    '{"annotations": [{"annotation_level": "error", "message": "first"}, {"annotation_level": "warning", "message": "second"}]}'
+invoke "$tmp/object" --run 7
+expect_rc "the object annotation shape is accepted" 1
+expect_out "the object shape prints its annotations" "[error] first"
+expect_out "the object shape prints every annotation" "[warning] second"
+grep -qF -- "annotation(s)" "$out" || fail "the object shape loses the annotation count"
+grep -qF -- "annotation cap" "$out" && fail "fewer than ten annotations must not claim the cap"
+
+# --- a missing annotation answer is reported, never read as zero ------------
+mkf noann
+write noann/run.json "$red_run"
+write noann/jobs.json "$red_jobs"
+invoke "$tmp/noann" --run 7
+expect_rc "a missing annotation answer is still a red run" 1
+expect_out "a missing annotation answer names the file" "cannot read annotations: cannot read fixture"
+expect_out "a missing annotation answer says none were published" "no annotations published (read the step name above)"
+
+# --- an unfinished run is never green --------------------------------------
+mkf running
+write running/run.json '{"id": 7, "name": "pkg termux translation", "status": "in_progress", "conclusion": null, "head_branch": "master", "head_sha": "deadbeef", "event": "workflow_dispatch", "html_url": "https://example.invalid/run/7"}'
+write running/jobs.json "$green_jobs"
+invoke "$tmp/running" --run 7
+expect_rc "an unfinished run is not judged" 1
+expect_out "an unfinished run says so" "run is in_progress: not judged yet"
+
+# --- nothing to judge is exit 2, distinct from red -------------------------
+mkf empty
+invoke "$tmp/empty" --run 7
+expect_rc "a missing run answer is a tooling error" 2
+expect_err "a missing run answer names the fixture" "cannot read fixture"
+
+mkf nojobs
+write nojobs/run.json "$green_run"
+write nojobs/jobs.json '{"jobs": []}'
+invoke "$tmp/nojobs" --run 7
+expect_rc "a run with no jobs yet is a tooling error" 2
+expect_err "a run with no jobs yet says so" "lists no jobs yet"
+
+mkf nodispatch
+write nodispatch/runs.json '{"workflow_runs": []}'
+invoke "$tmp/nodispatch"
+expect_rc "no dispatch ever recorded is a tooling error" 2
+expect_err "no dispatch ever recorded says so" "no workflow_dispatch run of pkg-termux-avm.yml"
+
+# --- the latest-dispatch lookup resolves the id it then reads --------------
+invoke "$tmp/green"
+expect_rc "the latest dispatch resolves" 0
+expect_out "the latest dispatch's id is the one read" "run 4242  completed/success"
+
+# --- usage errors keep argparse's exit 2 -----------------------------------
+env -u GH_TOKEN -u GITHUB_TOKEN python3 "$script" --not-a-flag >"$out" 2>"$err"
+rc=$?
+expect_rc "an unknown flag is a usage error" 2
+
+if [ "$fails" -ne 0 ]; then
+    echo "selftest: $fails shape(s) regressed" >&2
+    exit 1
+fi
+echo "selftest: triage output shapes, annotation forms and exit statuses hold"
