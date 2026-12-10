@@ -16,7 +16,11 @@
 set -eu
 
 usage() {
-    sed -n '9,13p' "$0" | sed 's/^# \{0,1\}//' >&2
+    # Matched by shape, not by line number: the synopsis lines are the ones
+    # that start with the program's own name, so growing the header prose above
+    # them cannot silently turn `usage` into a quote of the wrong paragraph
+    # (measured 2026-12-10: a two-line header edit did exactly that).
+    sed -n '/^#   pkg-tier0-audit /p' "$0" | sed 's/^# \{0,1\}//' >&2
     exit 64
 }
 
