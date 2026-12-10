@@ -5537,32 +5537,18 @@ check_py "pkg: the two-root job's work-root assertions refuse every drift" \
 # Exit 2 is what is left after trying: no cargo, a failed build, a `help` still
 # without `audit`, or no locatable `dpkg-deb`. The gap quotes the script's line.
 #
-# `dpkg-deb` is not in the devshell, so this locates it rather than requiring a
-# caller to prepend it to PATH: a store copy first, then `nix build` of the
-# same package, and only then a gap. The store root is a variable so the gap
-# branch can be exercised (an empty store root and no `nix`), which is how the
-# "could not locate it" line is known to be reachable.
-_t0_dpkg_bin=""
-if ! command -v dpkg-deb >/dev/null 2>&1; then
-    _t0_dpkg_bin="$(ls -d "${AVM_NIX_STORE:-/nix/store}"/*-dpkg-[0-9]*/bin 2>/dev/null \
-        | sort -V | tail -1)"
-    [ -x "$_t0_dpkg_bin/dpkg-deb" ] || _t0_dpkg_bin=""
-    if [ -z "$_t0_dpkg_bin" ] && command -v nix >/dev/null 2>&1; then
-        _t0_dpkg_bin="$(nix build --no-link --print-out-paths nixpkgs#dpkg 2>/dev/null \
-            | tail -1)/bin"
-        [ -x "$_t0_dpkg_bin/dpkg-deb" ] || _t0_dpkg_bin=""
-    fi
-fi
+# `dpkg-deb` is not in the devshell, so the script locates it itself — PATH, a
+# nix store copy, then `nix build nixpkgs#dpkg` — instead of requiring a caller
+# to prepend it. Those three arms are the script's own assertion: its selftest
+# answers `absent` for either tool and drives the store scan, the build and the
+# refusal before it builds anything, so a search that rots down to the arm this
+# host happens to satisfy fails this row rather than passing on its luck.
 _t0_audit_status=0
-_t0_audit_log="$(PATH="${_t0_dpkg_bin:+$_t0_dpkg_bin:}$PATH" \
-    bash "$repo_root/scripts/pkg-tier0-audit" selftest 2>&1)" \
+_t0_audit_log="$(bash "$repo_root/scripts/pkg-tier0-audit" selftest 2>&1)" \
     || _t0_audit_status=$?
 case $_t0_audit_status in
     0)
         check "pkg: the tier-0 extract+audit refuses a host ELF in a synthetic .deb" true
-        # Naming where the tool came from keeps a located pass distinguishable
-        # from the caller having supplied one on PATH.
-        [ -n "$_t0_dpkg_bin" ] && echo "       (dpkg-deb located at $_t0_dpkg_bin)"
         ;;
     2)
         # Exit 2 is either tool being missing, or a build too old to have
@@ -5577,6 +5563,48 @@ case $_t0_audit_status in
         check "pkg: the tier-0 extract+audit refuses a host ELF in a synthetic .deb" false
         ;;
 esac
+
+# The row above cannot show the repair path: by the time it runs, an earlier row
+# has usually left an `avm-pkg` in this checkout, so a tree with none — a fresh
+# clone, or one whose artifact directory was cleaned — is not what was measured.
+# This row takes that away by moving the artifact directory to an empty one
+# (`AVM_PKG_TARGET_DIR`, which both the search and the build read), so the
+# selftest has to build its own before it can judge anything, and then requires
+# the binary to be in that directory: a pass that quietly found one elsewhere
+# would leave the row green over a build that never ran. It costs a cold
+# `avm-cli` build (measured 2026-12-10: 71 s, 1.9 GiB, `-j 2`) and deletes the
+# directory afterwards. The directory is created *inside* the ignored
+# `safestos/pkg/target/`, not under `TMPDIR`: that is a 16 GiB tmpfs on this
+# host, and the first measured run of this row used the whole of it and failed
+# the build with no space left (2026-12-10, `verify-invariants` gap "cargo build
+# of avm-pkg failed"), which is a red a gate cannot afford to manufacture.
+mkdir -p "$repo_root/safestos/pkg/target"
+_t0_ab_root="$(mktemp -d "$repo_root/safestos/pkg/target/t0-auto-build.XXXXXX")"
+_t0_ab_status=0
+_t0_ab_log="$(AVM_PKG_TARGET_DIR="$_t0_ab_root" bash "$repo_root/scripts/pkg-tier0-audit" selftest 2>&1)" \
+    || _t0_ab_status=$?
+case $_t0_ab_status in
+    0)
+        if [ -x "$_t0_ab_root/debug/avm-pkg" ]; then
+            check "pkg: the tier-0 audit builds its own avm-pkg in a tree with none" true
+        else
+            printf '%s\n' "$_t0_ab_log" | tail -3 | sed 's/^/    /' >&2
+            check "pkg: the tier-0 audit builds its own avm-pkg in a tree with none" false
+        fi
+        ;;
+    2)
+        # The build's own last lines are what says *why* it did not run; the
+        # reason line alone cannot distinguish a missing cargo from a full disk.
+        printf '%s\n' "$_t0_ab_log" | tail -3 | sed 's/^/    /' >&2
+        gap "pkg: the tier-0 auto-build not exercised ($(printf '%s\n' "$_t0_ab_log" \
+            | sed -n 's/^\(selftest\|pkg-tier0-audit\): //p' | head -1))"
+        ;;
+    *)
+        printf '%s\n' "$_t0_ab_log" | tail -3 | sed 's/^/    /' >&2
+        check "pkg: the tier-0 audit builds its own avm-pkg in a tree with none" false
+        ;;
+esac
+rm -rf "$_t0_ab_root"
 
 # Two claims about the tier-0 job are text, and text regresses silently: the
 # cross-configure step's search and the dispatch target's answer to each HTTP

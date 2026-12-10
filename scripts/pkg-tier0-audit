@@ -13,6 +13,12 @@
 # `selftest` exit 2 with the reason, which `verify-invariants` reports as an
 # explained gap instead of a pass.
 #
+# `dpkg-deb` is not in the devshell, so it is located the same way from both
+# modes: on PATH, then a nix store copy, then `nix build nixpkgs#dpkg`. The
+# selftest drives all three branches and the refusal after them, because a
+# search whose only exercised arm is the one this host happens to satisfy is a
+# search that can rot in the other two.
+#
 #   pkg-tier0-audit extract --debs DIR --payload DIR --avm PATH [--profile NAME]
 #   pkg-tier0-audit selftest [--avm PATH]
 set -eu
@@ -46,22 +52,69 @@ while [ $# -gt 0 ]; do
     esac
 done
 
+# The one question the two searches below ask about a tool. It is a function so
+# the selftest can answer "absent" for `dpkg-deb` or `nix` without emptying
+# PATH — the store scan still needs `ls`/`sort`/`tail`.
+have() { command -v "$1" >/dev/null 2>&1; }
+
+# A store copy first (no network, and it is what the devshell's closure already
+# carries), then `nix build` of the same package. `AVM_NIX_STORE` is a variable
+# so the refusal below is reachable in a test.
+dpkg_deb=""
+find_dpkg_deb() {
+    if have dpkg-deb; then
+        dpkg_deb="$(command -v dpkg-deb)"
+        return 0
+    fi
+    local candidate
+    candidate="$(ls -d "${AVM_NIX_STORE:-/nix/store}"/*-dpkg-[0-9]*/bin 2>/dev/null \
+        | sort -V | tail -1)"
+    if [ -x "$candidate/dpkg-deb" ]; then
+        dpkg_deb="$candidate/dpkg-deb"
+        return 0
+    fi
+    if have nix; then
+        candidate="$(nix build --no-link --print-out-paths nixpkgs#dpkg 2>/dev/null \
+            | tail -1)/bin"
+        if [ -x "$candidate/dpkg-deb" ]; then
+            dpkg_deb="$candidate/dpkg-deb"
+            return 0
+        fi
+    fi
+    return 1
+}
+
+resolve_dpkg_deb() {
+    find_dpkg_deb && return
+    echo "pkg-tier0-audit: no dpkg-deb on PATH, under ${AVM_NIX_STORE:-/nix/store}," \
+        "or buildable with nix; the tier-0 audit was not exercised" >&2
+    exit 2
+}
+
 # The binary is a build artifact of this tree, so its absence is repaired rather
 # than reported. `-j 2` because a cold build here is large enough to exhaust a
 # 30 GiB host at default parallelism, and `--manifest-path` so the build does not
 # depend on the caller's cwd. The profile follows the binary that was stale; a
 # missing one is built debug, which judges an ELF exactly as well.
+#
+# `AVM_PKG_TARGET_DIR` moves the artifact directory (both the search below and
+# the build's `--target-dir`), so a caller can require a build with nothing on
+# disk to find: the gate's auto-build row does exactly that, and an empty target
+# dir is otherwise indistinguishable from a warm one.
+pkg_target="${AVM_PKG_TARGET_DIR:-$root/safestos/pkg/target}"
 build_avm() {
     command -v cargo >/dev/null 2>&1 || {
         echo "pkg-tier0-audit: no cargo to build avm-pkg with; the tier-0 audit was not exercised" >&2
         exit 2
     }
-    local manifest="$root/safestos/pkg/Cargo.toml"
-    if [ "${avm##*/target/}" = "release/avm-pkg" ]; then
-        cargo build -j "${AVM_BUILD_JOBS:-2}" --release -p avm-cli --manifest-path "$manifest"
-    else
-        cargo build -j "${AVM_BUILD_JOBS:-2}" -p avm-cli --manifest-path "$manifest"
-    fi || {
+    local manifest="$root/safestos/pkg/Cargo.toml" args=()
+    case "$avm" in
+        */release/avm-pkg) args+=(--release) ;;
+    esac
+    # `${args[@]+...}` because an empty array is an unbound variable under
+    # `set -u` in the bash 3.2 that ships on macOS.
+    cargo build -j "${AVM_BUILD_JOBS:-2}" ${args[@]+"${args[@]}"} \
+        --target-dir "$pkg_target" -p avm-cli --manifest-path "$manifest" || {
         echo "pkg-tier0-audit: cargo build of avm-pkg failed; the tier-0 audit was not exercised" >&2
         exit 2
     }
@@ -78,7 +131,7 @@ resolve_avm() {
     if ! find_avm; then
         build_avm
         find_avm || {
-            echo "pkg-tier0-audit: the avm-pkg build left no binary under $root/safestos/pkg/target" >&2
+            echo "pkg-tier0-audit: the avm-pkg build left no binary under $pkg_target" >&2
             exit 2
         }
     fi
@@ -87,8 +140,8 @@ resolve_avm() {
 find_avm() {
     local candidate
     for candidate in \
-        "$root/safestos/pkg/target/release/avm-pkg" \
-        "$root/safestos/pkg/target/debug/avm-pkg"; do
+        "$pkg_target/release/avm-pkg" \
+        "$pkg_target/debug/avm-pkg"; do
         if [ -x "$candidate" ]; then
             avm="$candidate"
             return 0
@@ -128,7 +181,7 @@ extract_and_audit() {
         found=1
         name="$(basename "$deb" .deb)"
         rm -rf "$payload/$name"
-        dpkg-deb -x "$deb" "$payload/$name"
+        "$dpkg_deb" -x "$deb" "$payload/$name"
     done
     [ "$found" = 1 ] || { echo "pkg-tier0-audit: no .deb under $debs" >&2; return 1; }
     "$avm" audit "$payload" --profile "$profile"
@@ -137,10 +190,7 @@ extract_and_audit() {
 selftest() {
     resolve_avm
     require_audit
-    if ! command -v dpkg-deb >/dev/null 2>&1; then
-        echo "selftest: dpkg-deb is not on PATH" >&2
-        exit 2
-    fi
+    resolve_dpkg_deb
     local tmp elf
     tmp="$(mktemp -d)"
     # The trap runs at script exit, when the local has gone out of scope; the
@@ -148,6 +198,63 @@ selftest() {
     trap 'rm -rf "${tmp:-}"' EXIT
     elf="$(command -v bash)"
     [ -n "$elf" ] || { echo "selftest: no bash binary to use as payload" >&2; exit 2; }
+
+    # The `dpkg-deb` search is driven branch by branch before anything is built:
+    # a store copy and a `nix build` are what a host without the package on PATH
+    # relies on, and neither is exercised by the run above, which used whichever
+    # arm this host satisfied.
+    local real_dpkg="$dpkg_deb"
+    # Named like a store entry (`<hash>-dpkg-<version>`), because that prefix is
+    # what the store scan's glob matches; the version matters to `sort -V`.
+    mkdir -p "$tmp/store/abc123-dpkg-1.21.0/bin" "$tmp/emptystore" "$tmp/nixout/bin" "$tmp/bin"
+    ln -sf "$real_dpkg" "$tmp/store/abc123-dpkg-1.21.0/bin/dpkg-deb"
+    ln -sf "$real_dpkg" "$tmp/nixout/bin/dpkg-deb"
+    # A `nix` that answers the one query the search makes, pointing at the shim
+    # above: the `nix build` arm is exercised without a network or a store entry.
+    printf '#!/bin/sh\nprintf "%%s\\n" "%s/nixout"\n' "$tmp" >"$tmp/bin/nix"
+    chmod +x "$tmp/bin/nix"
+
+    # <label> <store root> <tools to answer absent> <want> — one `find_dpkg_deb`
+    # call with those tools hidden, in a subshell so neither `have` nor
+    # `dpkg_deb` leaks. The store root is exported inside it: a `VAR=x f` prefix
+    # on a function call does not reach a command substitution under bash here.
+    dpkg_search_case() {
+        local label="$1" store="$2" deny="$3" want="$4" got
+        got="$(export AVM_NIX_STORE="$store"
+            have() {
+                case " $deny " in *" $1 "*) return 1 ;; esac
+                command -v "$1" >/dev/null 2>&1
+            }
+            if find_dpkg_deb; then printf '%s' "$dpkg_deb"; fi)"
+        if [ "$got" != "$want" ]; then
+            echo "selftest: dpkg-deb search ($label) found '${got:-nothing}'," \
+                "wanted '${want:-nothing}'" >&2
+            return 1
+        fi
+    }
+
+    # 0. All three arms, in the order the search takes them: PATH, a store copy,
+    #    and a `nix build`. The last case hides every source and must refuse.
+    dpkg_search_case "PATH" "${AVM_NIX_STORE:-/nix/store}" "" "$real_dpkg" || return 1
+    dpkg_search_case "nix store" "$tmp/store" "dpkg-deb nix" \
+        "$tmp/store/abc123-dpkg-1.21.0/bin/dpkg-deb" || return 1
+    PATH="$tmp/bin:$PATH" dpkg_search_case "nix build" "$tmp/emptystore" \
+        "dpkg-deb" "$tmp/nixout/bin/dpkg-deb" || return 1
+    local no_tool_status=0
+    (export AVM_NIX_STORE="$tmp/emptystore"
+        have() {
+            case " $1 " in ' dpkg-deb ' | ' nix ') return 1 ;; esac
+            command -v "$1" >/dev/null 2>&1
+        }
+        resolve_dpkg_deb) >"$tmp/no-dpkg.log" 2>&1 || no_tool_status=$?
+    if [ "$no_tool_status" != 2 ]; then
+        echo "selftest: a host with no dpkg-deb anywhere exited $no_tool_status, not 2" >&2
+        return 1
+    fi
+    grep -q 'no dpkg-deb on PATH' "$tmp/no-dpkg.log" || {
+        echo "selftest: the refusal does not say what it could not find" >&2
+        return 1
+    }
 
     control() {
         mkdir -p "$1/DEBIAN"
@@ -161,7 +268,7 @@ selftest() {
     control "$tmp/elf"
     cp "$elf" "$tmp/elf/data/usr/bin/thing"
     chmod +x "$tmp/elf/data/usr/bin/thing"
-    dpkg-deb --build "$tmp/elf" "$tmp/debs/host_1_aarch64.deb" >/dev/null
+    "$dpkg_deb" --build "$tmp/elf" "$tmp/debs/host_1_aarch64.deb" >/dev/null
     if extract_and_audit "$tmp/debs" "$tmp/payload-bad" >"$tmp/bad.log" 2>&1; then
         echo "selftest: a host ELF was accepted under $profile" >&2
         return 1
@@ -178,7 +285,7 @@ selftest() {
     control "$tmp/scripts"
     printf '#!/bin/sh\necho hi\n' >"$tmp/scripts/data/usr/bin/script"
     chmod +x "$tmp/scripts/data/usr/bin/script"
-    dpkg-deb --build "$tmp/scripts" "$tmp/debs/scripts_1_aarch64.deb" >/dev/null
+    "$dpkg_deb" --build "$tmp/scripts" "$tmp/debs/scripts_1_aarch64.deb" >/dev/null
     extract_and_audit "$tmp/debs" "$tmp/payload-ok" >"$tmp/ok.json"
     grep -q '"audited":0' "$tmp/ok.json" || {
         echo "selftest: a scripts-only payload did not report audited:0" >&2
@@ -196,7 +303,8 @@ selftest() {
         echo "selftest: a bundle with no .deb passed" >&2
         return 1
     fi
-    echo "selftest: host ELF refused, scripts skipped, empty bundle refused"
+    echo "selftest: dpkg-deb located three ways and refused when absent;" \
+        "host ELF refused, scripts skipped, empty bundle refused"
 }
 
 case "$mode" in
@@ -205,6 +313,7 @@ case "$mode" in
         [ -n "$payload" ] || usage
         resolve_avm
         require_audit
+        resolve_dpkg_deb
         extract_and_audit "$debs" "$payload"
         ;;
     selftest) selftest ;;

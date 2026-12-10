@@ -154,10 +154,15 @@ Signatures:
 
 The extraction and the audit are `scripts/pkg-tier0-audit`, whose `selftest`
 requires a host ELF to be refused, so this job and the `verify-invariants` gate
-exercise the same code. The gate locates `dpkg-deb` itself; here the runner
-provides it. The gate also builds `avm-pkg` itself (debug, `-j 2`) when the
-checkout has no binary or one that predates the `audit` subcommand, so a stale
-build is repaired instead of being reported as an absent tool.
+exercise the same code. Both modes locate `dpkg-deb` the same way — `PATH`, a
+nix store copy, then `nix build nixpkgs#dpkg` — and the selftest drives all
+three arms plus the refusal, so neither the gate nor the job depends on a
+caller having put the package on `PATH`. The script also builds `avm-pkg`
+itself (debug, `-j 2`) when the checkout has no binary or one that predates the
+`audit` subcommand, so a stale build is repaired instead of being reported as
+an absent tool; the gate has a second row that runs the selftest with
+`AVM_PKG_TARGET_DIR` pointing at an empty directory, which is the only way to
+measure that repair when an earlier row has already left a binary behind.
 
 Signatures:
 
