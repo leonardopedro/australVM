@@ -505,6 +505,11 @@ w9:
 # workflow's runs page. What each step of the job proves, in order, and the
 # message each one fails with, is in `docs/pkg-termux-avm.md`: triage a red run
 # against that document instead of re-deriving the job's expectations.
+#
+# Reading that run is `make triage-pkg-termux-avm` (`RUN=<id>` for an older one):
+# the run's job log answers 403 without admin rights, so it prints the job and
+# step table and the annotations each red step published — the only readable
+# view of the failure, and the one `docs/pkg-termux-avm.md` is written against.
 REPO ?= leonardopedro/australVM
 PKG_WORKFLOW ?= pkg-termux-avm.yml
 REF ?= master
@@ -547,9 +552,23 @@ dispatch-pkg-termux-avm:
 	  | sed -n 's/^ *"id": \([0-9][0-9]*\),.*/\1/p' | head -n 1)"; \
 	if [ -n "$$run" ]; then \
 	  echo "run: https://github.com/$(REPO)/actions/runs/$$run"; \
+	  echo "triage: make triage-pkg-termux-avm RUN=$$run"; \
 	else \
 	  echo "run: https://github.com/$(REPO)/actions/workflows/$(PKG_WORKFLOW)"; \
+	  echo "triage: make triage-pkg-termux-avm"; \
 	fi
+
+# The dispatch's other half, and it needs no token: the job list and a step's
+# annotations are readable on a public repository, while `…/logs` is not. The
+# script owns the API shapes; this target only names the repo and the run.
+.PHONY: triage-pkg-termux-avm
+triage-pkg-termux-avm:
+	@command -v python3 >/dev/null 2>&1 || { \
+	  echo "python3 is not on PATH here; the repo runs it through the wrapper:" >&2; \
+	  echo "  nix-shell -p python3 --run \"python3 scripts/pkg-termux-avm-triage [--run ID]\"" >&2; \
+	  exit 2; \
+	}
+	@python3 "$(CURDIR)/scripts/pkg-termux-avm-triage" --repo "$(REPO)" $(if $(RUN),--run $(RUN),)
 
 .PHONY: loader
 loader:
