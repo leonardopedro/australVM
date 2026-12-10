@@ -28,6 +28,15 @@ The repository is `origin`'s, unless `--repo OWNER/NAME` says otherwise.
 is how `scripts/ci-logs-selftest` pins what this prints and what it exits with,
 using the same listing, table, log and verdict code a real run goes through.
 
+`CI_LOGS_API` overrides the API base URL. It exists for the selftest's local
+stub server, which is the only way to drive the error paths (a 403's rate-limit
+and `actions:read` hints, and a log's 302 to a signed URL that must be fetched
+*without* the token) through the same request code a live run uses.
+
+The 302 is followed by hand and the signed URL is fetched with no
+`Authorization` header: the storage host rejects a forwarded token, and the
+stub refuses the request when it sees one, which is what pins that behaviour.
+
 Exit: 0 the log(s) were read, 1 the API refused or the request failed,
 2 cannot run (no token / no python / no repository / an unreadable fixture),
 64 bad usage.
@@ -42,6 +51,8 @@ import urllib.error
 import urllib.request
 
 API = "https://api.github.com"
+# `CI_LOGS_API` replaces it; `main` assigns it before any request is built.
+API_OVERRIDE_ENV = "CI_LOGS_API"
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -110,6 +121,15 @@ def current_branch():
         return None
 
 
+def http_hint(code, body):
+    """The two 403s this tool sees, told apart by the API's message."""
+    if code == 403 and "rate limit" in body.lower():
+        return " (this is the unauthenticated limit; is the token exported?)"
+    if code in (401, 403):
+        return " (does the token have actions:read on this repository?)"
+    return ""
+
+
 def request(url, token, accept="application/vnd.github+json"):
     req = urllib.request.Request(
         url,
@@ -129,12 +149,7 @@ def request(url, token, accept="application/vnd.github+json"):
             body = json.loads(body).get("message", body)
         except ValueError:
             pass
-        hint = ""
-        if e.code == 403 and "rate limit" in body.lower():
-            hint = " (this is the unauthenticated limit; is the token exported?)"
-        elif e.code in (401, 403):
-            hint = " (does the token have actions:read on this repository?)"
-        die(1, f"ci-logs: {url} -> HTTP {e.code}: {body}{hint}")
+        die(1, f"ci-logs: {url} -> HTTP {e.code}: {body}{http_hint(e.code, body)}")
     except urllib.error.URLError as e:
         die(1, f"ci-logs: {url} -> {e.reason}")
 
@@ -233,7 +248,16 @@ def print_jobs(jobs, token, repo, show_logs, only_job, fixtures=None):
                 with urllib.request.urlopen(location, timeout=120) as resp:
                     write_out(resp.read())
             else:
-                die(1, f"ci-logs: job {job['id']} log -> HTTP {e.code}")
+                body = e.read().decode("utf-8", "replace").strip()
+                try:
+                    body = json.loads(body).get("message", body)
+                except ValueError:
+                    pass
+                die(
+                    1,
+                    f"ci-logs: job {job['id']} log -> HTTP {e.code}: {body}"
+                    f"{http_hint(e.code, body)}",
+                )
         except urllib.error.URLError as e:
             die(1, f"ci-logs: job {job['id']} log -> {e.reason}")
 
@@ -256,6 +280,11 @@ def main():
     parser.add_argument("--fixtures", metavar="DIR",
                         help="answer every request from DIR (offline; no token)")
     args = parser.parse_args()
+
+    global API
+    override = os.environ.get(API_OVERRIDE_ENV)
+    if override:
+        API = override.rstrip("/")
 
     token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
     if not token:

@@ -516,6 +516,24 @@ jobs:
           cargo test --locked --offline --no-default-features \
             --manifest-path umbrella/Cargo.toml --test cross_target -- --nocapture
 
+  # The plan's "which checks have no measured failure" paragraph quotes four
+  # counts that only `scripts/check-census` measures, and it exits 1 when the
+  # gate gains a `check "…"` statement or the paragraph stops quoting a number
+  # without the other side moving. Both sides are plain files, so this needs
+  # nothing but the checkout and python3 — and it runs as its own job, in
+  # seconds, rather than as a step in `verify-invariants`, where the same
+  # drift would surface only after that job's bridge build and gate (~47 min).
+  census:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # actions/checkout@v4
+      # The script is bash that `exec`s python3 (same wrapper as the gate's own
+      # probe scripts), so it is run with `bash`, not handed to the interpreter:
+      # `python3 scripts/check-census` dies on line 1 with a SyntaxError.
+      - name: the plan quotes the gate's measured census
+        run: bash scripts/check-census
+
   # ── Cranelift JIT + safestos integration stack ────────────────────
   # H1 (PLAN_HARNESS): maintenance-invariant gate. Requires the sibling
   # unfer checkout (the gate cross-checks the symbol census against unfer_ffi).
@@ -617,6 +635,10 @@ jobs:
             echo "::error title=verify-invariants failed (exit $status)::$reason"
           fi
           exit $status
+
+      # The plan's census quote is re-measured by the dedicated `census` job
+      # above, which needs neither a build nor the nix shell; this job does not
+      # repeat it.
 
       # The capability lane is NOT run here yet. It was tried in the shell that
       # built the bridge (run `47292689780`, step 10) and HAR02 came back
