@@ -1962,6 +1962,7 @@ fn compile_cps_binary(
         fn au_free(ptr: *mut u8);
         fn au_make_span(data: i64, size: i64) -> *mut u8;
         fn au_fuel_step();
+        fn au_fuel_charge(steps: i64);
         fn au_fuel_exhausted();
     }
     builder.symbol("au_print_int", au_print_int as *const u8);
@@ -1974,6 +1975,8 @@ fn compile_cps_binary(
     // au_fuel_step`. `au_fuel_exhausted` stays registered because older
     // modules were compiled against it, but no lowering emits it any more.
     builder.symbol("au_fuel_step", au_fuel_step as *const u8);
+    // L2: the host-work charge a metered kernel call spends before it runs.
+    builder.symbol("au_fuel_charge", au_fuel_charge as *const u8);
     builder.symbol("au_fuel_exhausted", au_fuel_exhausted as *const u8);
     builder.symbol("au_exit", au_exit as *const u8);
     builder.symbol("au_alloc", au_alloc as *const u8);

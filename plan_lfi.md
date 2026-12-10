@@ -476,7 +476,7 @@ Done:
 - The budget is read at emission time from `AVM_FUEL_BUDGET`, falling back to
   the host's `cps::set_fuel_budget`. **Zero is the default and emits nothing**,
   so the pinned certificate/object-digest path is byte-identical (the full
-  `cps_tests` suite, 53 passed / 11 ignored, still passes unmetered).
+  `cps_tests` suite, 55 passed / 15 ignored, still passes unmetered).
 - **The off path is measured on the object bytes (2026-12-10).**
   `cps_tests::fuel_off_capture_matches_the_pinned_object_digest` re-execs a
   child twice — the object digest is defined for the first compilation in a
@@ -509,6 +509,32 @@ Done:
   `fuel_trap_child_exit` with a budget of 5 and requires SIGABRT plus the
   message — the same uncatchable-abort pattern the arithmetic-overflow tests
   use, because a recoverable budget failure would let a guest spin on it.
+- **Host work is charged from the same budget (2026-12-10).** A step alone
+  made one `uk_*` call free however much host work it declared, so a metered
+  entry could hand the kernel a megabyte under a 100-step budget. Every kernel
+  call (`uk_*`/`uz_*`/`rs_*`) now spends `max(0, last arg) / HOST_BYTES_PER_STEP`
+  steps *before* it runs (`emit_host_work_charge` emits `au_fuel_charge`), the
+  unfer ABI's `(…, ptr, len)` / `(…, buf, cap)` word being the last argument;
+  `au_alloc`/`au_calloc` charge `1 + bytes / HOST_BYTES_PER_STEP` themselves,
+  because the special-cased record/union opcodes never pay a call step.
+  `HOST_BYTES_PER_STEP` is 256. Measured by
+  `cps_tests::a_kernel_call_pays_for_the_bytes_it_declares` (a two-argument
+  `uk_test_charge` handed 100 000 bytes costs 390 steps: at a budget of 100 the
+  call aborts before the kernel is entered, at 10 000 it returns its argument)
+  and `cps_tests::an_allocation_pays_for_the_bytes_it_asks_for` (a 1 MiB record
+  costs 4097: aborts at 100, allocates at 10 000). Negative control measured in
+  place: making `emit_host_work_charge` a no-op and dropping `au_alloc`'s charge
+  fails both tests at the child's "granted more host work/bytes" panic;
+  restored, both pass.
+- **Both metering sites are pinned to the one symbol (2026-12-10).**
+  `verify-invariants` requires `emit_fuel_step` (the loop back edge and
+  self-tail restart) to route through `emit_global_fuel_step`, the only place
+  `"au_fuel_step"` is declared, with at least two call sites emitting it, and
+  `emit_host_work_charge` to declare `"au_fuel_charge"` —
+  `LFI: the loop-turn and call steps both spend the shared au_fuel_step (L2)`.
+  The pin is a comparison: a scratch copy whose loop-turn wrapper leaves the
+  shared emitter must fail it (`LFI: the fuel-site pin refuses a loop turn that
+  left the shared step (L2)`), so a pin that could only ever pass is red.
 
 Remaining:
 - The shared budget is thread-local and armed at compile time; a host that
@@ -522,9 +548,15 @@ Remaining:
   module host's `JITBuilder` never registered `au_fuel_step`/
   `au_fuel_exhausted`, so a metered hosted module could not finalize; both are
   registered now.
-- The bound counts CPS steps, not host work: one `au_*` call (alloc, print, a
-  kernel `uk_*` call) is one step however long it runs, and the entry itself is
-  not charged, so a budget of `n` admits `n` steps.
+- The charge is what the caller *declared*: a kernel that does work
+  independently of its length word (its own simulation loop, not the buffer it
+  was handed) is outside what a call-site charge can see, and the entry itself
+  is still not charged, so a budget of `n` admits `n` declared steps plus the
+  bytes those steps pay for.
+- The print intrinsics (`au_print_int`, `au_printf`, `au_print_span`) are
+  constant-charge calls: their argument is a value, not a byte count, and
+  pricing `au_print_int(1e18)` by its value would refuse a cheap print. Only
+  allocation and the kernel ABI declare work in bytes.
 - Gate: `cargo test --test cps_tests`; `scripts/isa-census` still covers all
   23 opcodes (no new opcode was introduced).
 

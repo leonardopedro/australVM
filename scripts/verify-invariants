@@ -4242,6 +4242,43 @@ check "LFI: the unmetered fuel path is pinned by its object bytes (L2)" \
         && awk '/fn fuel_off_capture_matches_the_pinned_object_digest/,/^}/' '$repo_root/safestos/cranelift/tests/cps_tests.rs' | grep -q 'd506239b66ec2bfa0d7524f5b49fce32fc583bd8a171b68c0f6990e5dd19faf6' \
         && grep -q 'fn fuel_capture_child' '$repo_root/safestos/cranelift/tests/cps_tests.rs'"
 
+# L2: the loop-turn step and the call step spend the same runtime symbol.
+# `emit_global_fuel_step` is the one place `au_fuel_step` is declared, the
+# loop-turn wrapper `emit_fuel_step` routes through it, and both call sites do
+# too — so a rewrite that gave the loop its own counter again would leave one
+# metering site naming a symbol the other no longer uses. `emit_host_work_charge`
+# is pinned beside it because the two halves of the budget are read together:
+# a call that pays its step but not the bytes it declares is still free.
+# The pin is a comparison, so it carries the same rule as every other one here:
+# a scratch copy whose loop-turn wrapper no longer routes through the shared
+# emitter must fail it, and the mutation must actually have applied.
+_lfi_cps_src="${AUSTRALVM_LFI_CPS_SRC:-$repo_root/safestos/cranelift/src/cps.rs}"
+_lfi_fuel_sites() {
+    local src="$1"
+    awk '/fn emit_fuel_step</,/^    }/' "$src" | grep -q 'emit_global_fuel_step' || return 1
+    awk '/fn emit_global_fuel_step</,/^    }/' "$src" | grep -q '"au_fuel_step"' || return 1
+    awk '/fn emit_host_work_charge</,/^    }/' "$src" | grep -q '"au_fuel_charge"' || return 1
+    [ "$(grep -c '"au_fuel_step"' "$src")" -eq 1 ] || return 1
+    [ "$(grep -c 'emit_fuel_step(jit)?' "$src")" -ge 2 ] || return 1
+    [ "$(grep -c 'emit_global_fuel_step(jit)?' "$src")" -ge 2 ]
+}
+if _lfi_fuel_sites "$_lfi_cps_src"; then
+    check "LFI: the loop-turn and call steps both spend the shared au_fuel_step (L2)" true
+else
+    check "LFI: the loop-turn and call steps both spend the shared au_fuel_step (L2)" false
+fi
+_lfi_fuel_probe="$(mktemp -d)"
+sed 's/^        self\.emit_global_fuel_step(jit)$/        Ok(())  \/\/ drifted/' \
+    "$_lfi_cps_src" > "$_lfi_fuel_probe/cps.rs"
+_lfi_fuel_drifted=""
+if ! cmp -s "$_lfi_cps_src" "$_lfi_fuel_probe/cps.rs" \
+        && ! _lfi_fuel_sites "$_lfi_fuel_probe/cps.rs"; then
+    _lfi_fuel_drifted=yes
+fi
+rm -rf "$_lfi_fuel_probe"
+check "LFI: the fuel-site pin refuses a loop turn that left the shared step (L2)" \
+    test "$_lfi_fuel_drifted" = yes
+
 check "LFI: the hosted compile path passes the manifest's checked-memory request (LFI-3002)" \
     bash -c "grep -q 'compile_cps_to_clif_checked_in_region(' '$repo_root/safestos/cranelift/src/module.rs' \
         && grep -q 'manifest.sandbox,' '$repo_root/safestos/cranelift/src/module.rs' \

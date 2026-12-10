@@ -439,6 +439,23 @@ fn run_trap_child(opcode: &str, kind: &str) -> std::process::Output {
         .expect("re-exec the test binary")
 }
 
+/// Re-execute one of the `#[ignore]`d fuel children with a budget from the
+/// environment. The budget is read at emission time, and an exhausted budget
+/// aborts (SIGABRT), which is uncatchable in-process.
+fn run_fuel_child(child: &str, budget: &str) -> std::process::Output {
+    std::process::Command::new(std::env::current_exe().expect("test binary path"))
+        .args([
+            "--exact",
+            child,
+            "--nocapture",
+            "--ignored",
+            "--test-threads=1",
+        ])
+        .env("AVM_FUEL_BUDGET", budget)
+        .output()
+        .expect("re-exec the test binary")
+}
+
 fn assert_trapped(out: &std::process::Output, expected: &str) {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
@@ -860,6 +877,46 @@ fn one_entry_spends_one_budget_on_loops_and_calls() {
     );
 }
 
+/// L2: host work is charged too. A kernel call declares the bytes it is asked
+/// to handle in its last argument (the unfer ABI's `(…, ptr, len)` and
+/// `(…, buf, cap)` shapes), and the charge is spent *before* the call runs:
+/// 100 000 bytes at `HOST_BYTES_PER_STEP` (256) is 390 steps, so a budget of
+/// 100 must abort without entering the kernel, while 10 000 lets the same call
+/// return its argument. Without the charge both halves return, because one
+/// call is one step however much host work it declares.
+#[test]
+fn a_kernel_call_pays_for_the_bytes_it_declares() {
+    let trapped = run_fuel_child("fuel_host_charge_child_exit", "100");
+    assert_trapped(&trapped, "Fuel budget exhausted");
+
+    let fits = run_fuel_child("fuel_host_charge_fits_child_exit", "10000");
+    assert!(
+        fits.status.success(),
+        "a 390-step host work charge must fit in a budget of 10000: status {:?}\nstderr: {}",
+        fits.status,
+        String::from_utf8_lossy(&fits.stderr)
+    );
+}
+
+/// L2: the allocator charges its bytes the same way — 1 MiB is 4097 steps — so
+/// a budget of 100 aborts before the memory is handed out, while 10 000 lets
+/// the same record construction return a pointer. Without the charge both
+/// halves allocate, because the special-cased record opcode never pays a call
+/// step.
+#[test]
+fn an_allocation_pays_for_the_bytes_it_asks_for() {
+    let trapped = run_fuel_child("fuel_alloc_charge_child_exit", "100");
+    assert_trapped(&trapped, "Fuel budget exhausted");
+
+    let fits = run_fuel_child("fuel_alloc_charge_fits_child_exit", "10000");
+    assert!(
+        fits.status.success(),
+        "a 4097-step allocation charge must fit in a budget of 10000: status {:?}\nstderr: {}",
+        fits.status,
+        String::from_utf8_lossy(&fits.stderr)
+    );
+}
+
 /// L4: `AVM_LFI_BTI=1` puts a `bti` landing pad at function entry. Since
 /// cranelift-codegen 0.138 the setting exists (as an ISA setting), so a
 /// successful compile without a pad is the case this test forbids; an older
@@ -1214,6 +1271,71 @@ fn fuel_entry_bound_fits_child_exit() {
     let run: fn(i64) -> i64 = unsafe { std::mem::transmute(ptr) };
     assert_eq!(run(100), 0);
     println!("entry-bound=returned");
+}
+
+/// The kernel symbol the host-work charge is measured against. It returns the
+/// byte count it was handed, so the fitting half proves the call really ran.
+extern "C" fn uk_test_charge(_handle: i64, bytes: i64) -> i64 {
+    bytes
+}
+
+/// Not a test of its own: the aborting half of
+/// `a_kernel_call_pays_for_the_bytes_it_declares`. The test symbol is
+/// registered before this thread's first compile, which is when the JIT builds
+/// its symbol table.
+#[test]
+#[ignore]
+fn fuel_host_charge_child_exit() {
+    austral_cranelift_bridge::register_static_symbol(
+        "uk_test_charge",
+        uk_test_charge as *const u8,
+    )
+    .expect("register the test kernel symbol");
+    let cps = cps_v1_named(
+        "child_host_charge",
+        &body_call_import_2args("uk_test_charge", 0, 100_000),
+    );
+    let _ = execute(compile(&cps));
+    panic!("the kernel call was granted more host work than the budget holds");
+}
+
+/// Not a test of its own: the same call under a budget the declared host work
+/// fits in, so the parent can show the charge refuses the overrun rather than
+/// the module.
+#[test]
+#[ignore]
+fn fuel_host_charge_fits_child_exit() {
+    austral_cranelift_bridge::register_static_symbol(
+        "uk_test_charge",
+        uk_test_charge as *const u8,
+    )
+    .expect("register the test kernel symbol");
+    let cps = cps_v1_named(
+        "child_host_charge_fits",
+        &body_call_import_2args("uk_test_charge", 0, 100_000),
+    );
+    assert_eq!(execute(compile(&cps)), 100_000);
+    println!("host-charge=returned");
+}
+
+/// Not a test of its own: the aborting half of
+/// `an_allocation_pays_for_the_bytes_it_asks_for` — a 1 MiB record under a
+/// budget of 100 must abort inside `au_alloc`, before the memory is handed out.
+#[test]
+#[ignore]
+fn fuel_alloc_charge_child_exit() {
+    let cps = cps_v1_named("child_alloc_charge", &body_tail_union(1 << 20, 0, &[]));
+    let _ = execute(compile(&cps));
+    panic!("the allocation was granted more bytes than the budget pays for");
+}
+
+/// Not a test of its own: the same allocation under a budget its bytes fit in.
+#[test]
+#[ignore]
+fn fuel_alloc_charge_fits_child_exit() {
+    let cps = cps_v1_named("child_alloc_charge_fits", &body_tail_union(1 << 20, 0, &[]));
+    assert_ne!(execute(compile(&cps)), 0, "the record was allocated");
+    println!("alloc-charge=allocated");
 }
 
 /// Not a test of its own: the child half of the two tests above. Ignored so it

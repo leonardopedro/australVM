@@ -363,6 +363,14 @@ pub extern "C" fn au_fuel_step() {
     crate::cps::global_fuel_step();
 }
 
+/// PLAN_lfi.md L2: the host-work half of the same budget. A kernel call spends
+/// the bytes its last argument declares *before* it runs, and the allocators
+/// spend the bytes they hand out, so a long host call is not free.
+#[no_mangle]
+pub extern "C" fn au_fuel_charge(steps: i64) {
+    crate::cps::global_fuel_charge(steps);
+}
+
 /// PLAN_lfi.md L2: re-arm the shared call budget at an entry point. A host
 /// that invokes an entry more than once calls this before each invocation;
 /// `budget <= 0` disarms it (the compiler's own path).
@@ -392,6 +400,11 @@ pub extern "C" fn au_alloc(size: i64) -> *mut u8 {
     if size <= 0 {
         return std::ptr::null_mut();
     }
+    // L2: handing out `size` bytes is host work proportional to `size`, so it
+    // is charged before the allocation: a metered guest cannot ask the host for
+    // more memory than its remaining budget pays for. Unmetered runs have no
+    // armed counter and this is a no-op.
+    crate::cps::global_fuel_charge(1 + size / crate::cps::HOST_BYTES_PER_STEP);
     match crate::cps::arena_alloc(size as usize) {
         crate::cps::ArenaAlloc::NotInstalled => unsafe { libc::malloc(size as usize) as *mut u8 },
         crate::cps::ArenaAlloc::Ok(ptr) => ptr,
@@ -426,6 +439,8 @@ pub extern "C" fn au_calloc(elem_size: i64, count: i64) -> *mut u8 {
         Some(total) if total > 0 => total,
         _ => return std::ptr::null_mut(),
     };
+    // L2: same rule as `au_alloc` — zeroing `total` bytes is host work.
+    crate::cps::global_fuel_charge(1 + total / crate::cps::HOST_BYTES_PER_STEP);
     match crate::cps::arena_alloc(total as usize) {
         crate::cps::ArenaAlloc::NotInstalled => unsafe {
             libc::calloc(1, total as usize) as *mut u8
@@ -1033,6 +1048,7 @@ pub extern "C" fn cranelift_init() -> i64 {
             builder.symbol("au_exit", au_exit as *const u8);
             builder.symbol("au_fuel_exhausted", au_fuel_exhausted as *const u8);
             builder.symbol("au_fuel_step", au_fuel_step as *const u8);
+            builder.symbol("au_fuel_charge", au_fuel_charge as *const u8);
             builder.symbol("au_alloc", au_alloc as *const u8);
             builder.symbol("au_calloc", au_calloc as *const u8);
             builder.symbol("au_free", au_free as *const u8);
@@ -2243,6 +2259,7 @@ fn cranelift_swap_binary_impl(ir_ptr: *const u8, ir_len: usize) -> *const c_void
         builder.symbol("au_exit", au_exit as *const u8);
         builder.symbol("au_fuel_exhausted", au_fuel_exhausted as *const u8);
         builder.symbol("au_fuel_step", au_fuel_step as *const u8);
+        builder.symbol("au_fuel_charge", au_fuel_charge as *const u8);
         builder.symbol("au_alloc", au_alloc as *const u8);
         builder.symbol("au_free", au_free as *const u8);
         builder.symbol("au_make_span", au_make_span as *const u8);

@@ -61,16 +61,47 @@ pub fn set_global_fuel(budget: Option<i64>) {
 /// suffix on purpose: one counter means one diagnosis, and it cannot say
 /// which kind of step was the last one.
 pub fn global_fuel_step() {
+    global_fuel_charge(1);
+}
+
+/// L2: spend `steps` at once. A host call is charged for the work it declares
+/// (see [`HOST_BYTES_PER_STEP`]) before it runs, so one call cannot be granted
+/// more host work than the budget still holds; `au_alloc`/`au_calloc` charge
+/// the bytes they are asked to hand out. A request larger than what is left is
+/// the same uncatchable abort as a single exhausted step — the message is
+/// shared so there is still one diagnosis.
+pub fn global_fuel_charge(steps: i64) {
+    if steps <= 0 {
+        return;
+    }
     GLOBAL_FUEL.with(|slot| {
         let mut left = slot.borrow_mut();
-        if let Some(n) = *left {
-            if n <= 0 {
+        match *left {
+            Some(n) if steps > n => {
                 eprintln!("Austral: Fuel budget exhausted");
                 std::process::abort();
             }
-            *left = Some(n - 1);
+            Some(n) => *left = Some(n - steps),
+            None => {}
         }
     });
+}
+
+/// L2: the unit host work is charged in. A kernel call declares the bytes it is
+/// asked to handle in its last argument (the unfer ABI's `(…, ptr, len)` and
+/// `(…, buf, cap)` shapes), and allocation declares its size, so charging one
+/// step per this many bytes is what stops a single host call from being free.
+/// The unit is a policy number, not a measurement: the charge bounds the work a
+/// caller *declared*, and a host function that does more than its arguments say
+/// is outside what any call-site charge can see.
+pub const HOST_BYTES_PER_STEP: i64 = 256;
+
+/// L2: the per-call host names whose last argument is the byte count they are
+/// asked to handle. `au_*` names are compiled straight into the runtime, so
+/// they charge themselves (`au_alloc`, `au_calloc`); a kernel call is the one
+/// shape the lowering can price at the call site.
+pub fn host_work_is_declared_in_last_arg(name: &str) -> bool {
+    name.starts_with("uk_") || name.starts_with("uz_") || name.starts_with("rs_")
 }
 
 static FUEL_BUDGET: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
@@ -1181,6 +1212,40 @@ impl<'a, 'b> BlockManager<'a, 'b> {
         self.emit_global_fuel_step(jit)
     }
 
+    /// L2: the host-work half of the budget. A kernel call carries the byte
+    /// count it is asked to handle as its last argument, so it spends that
+    /// many bytes' worth of steps *before* the call runs: a guest cannot hand
+    /// the host a megabyte of work under a hundred-step budget, and a call that
+    /// declares more than is left aborts. A call with no arguments
+    /// (`uk_version`) declares no host work and spends only its step. Emitted
+    /// only when this compile is metered, so the unmetered path — the one the
+    /// pinned object digest describes — stays byte-identical.
+    fn emit_host_work_charge<M: Module>(
+        &mut self,
+        jit: &mut M,
+        callee: &str,
+        args: &[Value],
+    ) -> Result<(), String> {
+        if !METERED.with(|flag| flag.get()) || !host_work_is_declared_in_last_arg(callee) {
+            return Ok(());
+        }
+        let Some(&declared) = args.last() else {
+            return Ok(());
+        };
+        // A negative word is not a length; clamping it to zero keeps the
+        // charge from ever becoming a credit, so no argument can buy the
+        // caller steps back.
+        let zero = self.builder.ins().iconst(types::I64, 0);
+        let negative = self.builder.ins().icmp(IntCC::SignedLessThan, declared, zero);
+        let bytes = self.builder.ins().select(negative, zero, declared);
+        let unit = self.builder.ins().iconst(types::I64, HOST_BYTES_PER_STEP);
+        let steps = self.builder.ins().sdiv(bytes, unit);
+        let fid = declare_import(jit, "au_fuel_charge", 1)?;
+        let fref = jit.declare_func_in_func(fid, self.builder.func);
+        self.builder.ins().call(fref, &[steps]);
+        Ok(())
+    }
+
     fn ensure_terminated(&mut self, merge_block: Option<Block>) {
         if !self.terminated {
             if let Some(target) = merge_block {
@@ -1598,7 +1663,10 @@ fn emit_expr<M: Module>(
                 jit.declare_func_in_func(fid, mgr.builder.func)
             };
             // L2: every call spends the shared budget, not only tail calls, so
-            // a call chain (including ordinary recursion) is bounded too.
+            // a call chain (including ordinary recursion) is bounded too, and a
+            // kernel call additionally pays for the host work its last argument
+            // declares.
+            mgr.emit_host_work_charge(jit, &func_name, &args)?;
             mgr.emit_global_fuel_step(jit)?;
             let call = mgr.builder.ins().call(func_ref, &args);
             let results = mgr.builder.inst_results(call);
@@ -2169,6 +2237,7 @@ fn emit_stmt_list<M: Module>(
                         let fid = declare_import(jit, &func_name, args.len())?;
                         jit.declare_func_in_func(fid, mgr.builder.func)
                     };
+                    mgr.emit_host_work_charge(jit, &func_name, &args)?;
                     mgr.emit_global_fuel_step(jit)?;
                     mgr.emit_return_call(func_ref, &args);
                 } else {
