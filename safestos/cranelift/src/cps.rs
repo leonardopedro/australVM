@@ -1230,6 +1230,12 @@ const MAX_FIELD_OFFSET: i64 = 1 << 16;
 /// for a region narrower than 4 GiB — would be refused here by name instead of
 /// being read as a bound, and an unchecked compile (which may dereference raw
 /// pointers by design) is not audited at all.
+///
+/// The address is only half of `[address, #off]`: the displacement is audited
+/// too, at `MAX_FIELD_OFFSET`. An access can name a blessed address and then
+/// step past the record with its own immediate — the allocator rule would have
+/// admitted `au_alloc() + 8` stored at `#(1 GiB)`, because the pointer is
+/// in-arena by construction while the displacement beside it was never read.
 fn audit_sandbox_addresses(
     func: &cranelift_codegen::ir::Function,
     name: &str,
@@ -1238,25 +1244,43 @@ fn audit_sandbox_addresses(
     use cranelift_codegen::ir::{InstructionData, Opcode, ValueDef};
     for block in func.layout.blocks() {
         for inst in func.layout.block_insts(block) {
-            let (kind, addrs): (&str, Vec<Value>) = match &func.dfg.insts[inst] {
-                InstructionData::Load { arg, .. } => ("load", vec![*arg]),
-                // A store's value list is `(value, address)`: the address is
-                // `args[1]`. Reading `args[0]` audited the *stored value*, so
-                // every checked module that stored anything was refused at load
-                // with LFI-5001 naming its own entry point (measured
-                // 2026-12-09: L8's transcripts a, c, d and e all failed this
-                // way while a load-only unit test stayed green).
-                InstructionData::Store { args, .. } => ("store", vec![args[1]]),
-                // Read-modify-write traffic is memory traffic, and the atomics
-                // carry their address first (`atomic_rmw p, x`, `atomic_cas p,
-                // e, x`). Nothing in the lowering emits them today, so this
-                // covers a path that does not exist yet — which is the point:
-                // without these arms the pass would run, print nothing, and
-                // return Ok for a module whose only access was an atomic.
-                InstructionData::AtomicRmw { args, .. } => ("atomic_rmw", vec![args[0]]),
-                InstructionData::AtomicCas { args, .. } => ("atomic_cas", vec![args[0]]),
-                _ => continue,
-            };
+            let (kind, addrs, immediate): (&str, Vec<Value>, Option<i32>) =
+                match &func.dfg.insts[inst] {
+                    InstructionData::Load { arg, offset, .. } => {
+                        ("load", vec![*arg], Some(i32::from(*offset)))
+                    }
+                    // A store's value list is `(value, address)`: the address is
+                    // `args[1]`. Reading `args[0]` audited the *stored value*, so
+                    // every checked module that stored anything was refused at load
+                    // with LFI-5001 naming its own entry point (measured
+                    // 2026-12-09: L8's transcripts a, c, d and e all failed this
+                    // way while a load-only unit test stayed green).
+                    InstructionData::Store { args, offset, .. } => {
+                        ("store", vec![args[1]], Some(i32::from(*offset)))
+                    }
+                    // Read-modify-write traffic is memory traffic, and the atomics
+                    // carry their address first (`atomic_rmw p, x`, `atomic_cas p,
+                    // e, x`). Nothing in the lowering emits them today, so this
+                    // covers a path that does not exist yet — which is the point:
+                    // without these arms the pass would run, print nothing, and
+                    // return Ok for a module whose only access was an atomic.
+                    // The atomics carry no displacement of their own — the address
+                    // in `args[0]` is the whole access — so there is no immediate
+                    // to bound beside it (`load_store_offset` does not list them
+                    // either).
+                    InstructionData::AtomicRmw { args, .. } => ("atomic_rmw", vec![args[0]], None),
+                    InstructionData::AtomicCas { args, .. } => ("atomic_cas", vec![args[0]], None),
+                    _ => continue,
+                };
+            if let Some(offset) = immediate {
+                if !field_offset_bytes(i64::from(offset)) {
+                    return Err(format!(
+                        "LFI-5001: function '{name}' has a {kind} at immediate offset {offset}, \
+                         which is outside the field-offset bound 0..={MAX_FIELD_OFFSET}; a checked \
+                         module may reach into a record's fields, not past them"
+                    ));
+                }
+            }
             for addr in addrs {
                 let clamped = matches!(
                     func.dfg.value_def(addr),
@@ -1357,9 +1381,17 @@ fn field_offset(func: &cranelift_codegen::ir::Function, value: Value) -> bool {
         InstructionData::UnaryImm {
             opcode: Opcode::Iconst,
             imm,
-        } => (0..=MAX_FIELD_OFFSET).contains(&i64::from(*imm)),
+        } => field_offset_bytes(i64::from(*imm)),
         _ => false,
     }
+}
+
+/// The same bound as `field_offset`, for the displacement an access carries in
+/// the instruction itself. Negative offsets are refused: the lowering always
+/// adds `(index - 1) * 8` to the record's own pointer, so a negative
+/// displacement addresses whatever lies before the record.
+fn field_offset_bytes(offset: i64) -> bool {
+    (0..=MAX_FIELD_OFFSET).contains(&offset)
 }
 
 /// L4: refuse a function whose body contains an indirect call. The lowering
@@ -3025,8 +3057,9 @@ mod sandbox_audit_tests {
     /// One function that returns `load(p)`. With `clamped`, `p` is first put
     /// through the shape `sandbox_clamp_addr` emits (subtract, unsigned
     /// compare, `select_spectre_guard`); without it the access reads `p`
-    /// directly — the shape a bare `[x21, wN, uxtw]` access would have.
-    fn body(clamped: bool, cfg: TargetFrontendConfig) -> Function {
+    /// directly — the shape a bare `[x21, wN, uxtw]` access would have. The
+    /// access's own displacement is `offset`, the `#imm` of `[address, #imm]`.
+    fn body(clamped: bool, cfg: TargetFrontendConfig, offset: i32) -> Function {
         let mut sig = Signature::new(cfg.default_call_conv);
         sig.params.push(AbiParam::new(types::I64));
         sig.returns.push(AbiParam::new(types::I64));
@@ -3048,7 +3081,7 @@ mod sandbox_audit_tests {
             } else {
                 p
             };
-            let v = b.ins().load(types::I64, MemFlagsData::new(), addr, 0);
+            let v = b.ins().load(types::I64, MemFlagsData::new(), addr, offset);
             b.ins().return_(&[v]);
             b.finalize(cfg);
         }
@@ -3058,7 +3091,7 @@ mod sandbox_audit_tests {
     /// The same shape for a store: `store(value, addr)`, so the address is the
     /// second operand of the value list. A store's *value* is never the thing
     /// audited, which is the distinction a load-only test cannot see.
-    fn storing_body(clamped: bool, cfg: TargetFrontendConfig) -> Function {
+    fn storing_body(clamped: bool, cfg: TargetFrontendConfig, offset: i32) -> Function {
         let mut sig = Signature::new(cfg.default_call_conv);
         sig.params.push(AbiParam::new(types::I64));
         let mut func = Function::with_name_signature(UserFuncName::user(0, 0), sig);
@@ -3080,7 +3113,7 @@ mod sandbox_audit_tests {
                 p
             };
             let v = b.ins().iconst(types::I64, 42);
-            b.ins().store(MemFlagsData::new(), v, addr, 0);
+            b.ins().store(MemFlagsData::new(), v, addr, offset);
             b.ins().return_(&[]);
             b.finalize(cfg);
         }
@@ -3185,22 +3218,22 @@ mod sandbox_audit_tests {
     #[test]
     fn the_sandbox_audit_refuses_an_unclamped_access() {
         let jit = JITModule::new(JITBuilder::new(default_libcall_names()).unwrap());
-        let unclamped = body(false, jit.target_config());
+        let unclamped = body(false, jit.target_config(), 0);
         let reason = audit_sandbox_addresses(&unclamped, "drifty", None)
             .expect_err("an unclamped load is refused");
         assert!(reason.contains("LFI-5001"), "got: {reason}");
         assert!(reason.contains("drifty"), "got: {reason}");
-        let clamped = body(true, jit.target_config());
+        let clamped = body(true, jit.target_config(), 0);
         audit_sandbox_addresses(&clamped, "clamped", None).expect("the clamp satisfies the audit");
 
         // A store is audited on its address (`args[1]`), not its value: the
         // unclamped store is refused and the clamped one admitted, so an
         // implementation that audits the stored value cannot pass this test.
-        let storing = storing_body(false, jit.target_config());
+        let storing = storing_body(false, jit.target_config(), 0);
         let reason = audit_sandbox_addresses(&storing, "storing", None)
             .expect_err("an unclamped store is refused");
         assert!(reason.contains("LFI-5001"), "got: {reason}");
-        let storing_clamped = storing_body(true, jit.target_config());
+        let storing_clamped = storing_body(true, jit.target_config(), 0);
         audit_sandbox_addresses(&storing_clamped, "storing clamped", None)
             .expect("a store through the clamp satisfies the audit");
         // A pointer nobody blessed is still refused: the allocator rule is an
@@ -3295,6 +3328,50 @@ mod sandbox_audit_tests {
             let clamped = atomic_body(true, cfg, cas);
             audit_sandbox_addresses(&clamped, "atomic clamped", None)
                 .expect("an atomic through the clamp satisfies the audit");
+        }
+    }
+
+    /// The displacement is audited with the address. `[clamp(p), #imm]` names a
+    /// blessed address and can still step past the arena, so the pass has to
+    /// read the instruction's own offset: before this, the address was checked
+    /// and the `#imm` beside it was not. Both the load and the store arm are
+    /// exercised, because they are separate matches over separate `offset`
+    /// fields.
+    #[test]
+    fn the_sandbox_audit_bounds_the_access_immediate_offset() {
+        let jit = JITModule::new(JITBuilder::new(default_libcall_names()).unwrap());
+        let cfg = jit.target_config();
+        let near = i32::try_from(MAX_FIELD_OFFSET).expect("the bound fits in an Offset32");
+        for offset in [0, near] {
+            let load = body(true, cfg, offset);
+            audit_sandbox_addresses(&load, "near load", None)
+                .expect("a displacement within the bound is a field offset");
+            let store = storing_body(true, cfg, offset);
+            audit_sandbox_addresses(&store, "near store", None)
+                .expect("a displacement within the bound is a field offset");
+        }
+        // Past the bound, and behind the record: the lowering adds
+        // `(index - 1) * 8`, so a negative displacement is never a field
+        // either.
+        for offset in [near + 8, -8] {
+            let load = body(true, cfg, offset);
+            let reason = audit_sandbox_addresses(&load, "far load", None)
+                .expect_err("a displacement outside the bound is refused");
+            assert!(reason.contains("LFI-5001"), "got: {reason}");
+            assert!(
+                reason.contains("load"),
+                "the refusal names the access: {reason}"
+            );
+            assert!(reason.contains("offset"), "got: {reason}");
+
+            let store = storing_body(true, cfg, offset);
+            let reason = audit_sandbox_addresses(&store, "far store", None)
+                .expect_err("a clamped address does not bless its displacement");
+            assert!(reason.contains("LFI-5001"), "got: {reason}");
+            assert!(
+                reason.contains("store"),
+                "the refusal names the access: {reason}"
+            );
         }
     }
 }
