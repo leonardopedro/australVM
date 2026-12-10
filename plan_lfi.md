@@ -27,7 +27,9 @@ device), and reconciled with
     for `AVM_LFI_BTI=1` (`bti c` + `PROT_BTI` in JIT, `CaptureModule`/`cps2cell`,
     `avm-exec` `load_with_bti` `LFI-4002` + `AVM_CELL_BTI=1`, `exec-image-aarch64.rs`),
     and `x21` pinned arena register (`enable_pinned_reg` + `x18` exclusion +
-    `enter_jit_in` + `sandbox_clamp_addr` via `get_pinned_reg()`).
+    `enter_jit_in` + `sandbox_clamp_addr` via `get_pinned_reg()`), plus the
+    checked address audit `audit_sandbox_addresses` (`LFI-5001`) every checked
+    compile runs before `define_function`.
   - **L4 (verification):** `lfi-verify` (`avm_exec::verify::verify_cell`, called
     by `load_with_bti` before `link_cells`, `LFI-4003`), its binary
     (`avm-exec/src/bin/lfi-verify.rs`, `--selftest`), and
@@ -262,7 +264,14 @@ device), and reconciled with
     `LFI-5001` audit, which runs at *load*: a lost clamp or a lost allocator leg
     turns them red with `modhost: load failed: LFI-5001` before they run — that is
     how both audit defects of 2026-12-09 reached the gate, and (f) is the case
-    that keeps the allocator leg measured after the fix. The audit's refusing
+    that keeps the allocator leg measured after the fix. Negative control,
+    measured 2026-12-10: deleting only the allocator leg (`if !clamped &&
+    !address_comes_from_allocator(…)` rewritten to `if !clamped`) and rebuilding
+    the bridge turns (a), (c), (d), (e) and (f) red at load with exactly
+    `modhost: load failed: LFI-5001: function 'main' has a store whose address is
+    neither the sandbox clamp's select_spectre_guard nor a pointer the host
+    allocator returned`, while (b) still passes — the run exercises the allocator
+    leg, not the audit wholesale. The audit's refusing
     direction needs an unclamped CLIF function no Austral source can express, so
     it stays with `cps.rs::sandbox_audit_tests`. The sealed-arena half of (e) is
     a stated gap (device/termux-app), not a claim.
@@ -1101,7 +1110,26 @@ Remaining:
   masking claim itself is arithmetic, not a run: `uextend` of the low 32 bits
   of `2^32 + 8` is 8. CLIF also has no base+offset form that pins the base to
   x21, so the checked lowering keeps subtract / compare /
-  `select_spectre_guard` until such a pass exists.
+  `select_spectre_guard`; what exists now is the pass that would refuse the
+  `uxtw` form if it were emitted unclamped (below), not an alternative lowering
+  that needs it.
+Done (2026-12-09): **the checked pass that `[x21, wN, uxtw]` must satisfy.**
+Every checked compile runs `cps.rs::audit_sandbox_addresses` over each emitted
+CLIF function after `audit_direct_calls` and before `define_function`: every
+`load`/`store` must take its address from `select_spectre_guard`, the value
+`sandbox_clamp_addr` returns. A lowering that instead addressed
+`base + uextend(wN)` — the 32-bit `uxtw` form, whose offset wraps for a region
+narrower than 4 GiB — is refused as `LFI-5001` naming the function, and the
+audit is skipped for an unchecked compile, which may dereference raw pointers by
+design. Tests: `sandbox_audit_tests::the_sandbox_audit_refuses_an_unclamped_access`
+builds both functions (a bare load, and the subtract / compare /
+`select_spectre_guard` shape) and requires the first to be refused with
+`LFI-5001` and the second to pass; `region_override_tests` compile
+`__sandbox_load` with `require_sandbox`, so they prove the audit accepts what
+the lowering really emits. Negative control, measured: making
+`sandbox_clamp_addr` return its input (dropping the guard) turns
+`a_compile_uses_the_region_it_was_given` red with `LFI-5001: function 'f0' has a
+memory access whose address is not the sandbox clamp's select_spectre_guard`.
 - `svc` is unreachable for two measured reasons, and neither is an ISA flag.
   The CPS opcode table has no `svc` (`ISA_REGISTRY` in
   `safestos/cranelift/src/isa.rs`, mirrored by `mm0/isa.mm0` and held to it by

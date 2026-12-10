@@ -1195,20 +1195,7 @@ the artifact, so `mm0-c` checks them too.
   holds under `-j 2` (the same 14 `holds` as at `-j 1`), which is the check that
   the cases really are independent: own scratch tree, own `TMPDIR`, repository
   read-only. Those two rows predate the recorder and were entered from the runs'
-  own gate logs; every row after them is written by the run itself.
-
-  The newest row is the 19-case sweep of 2026-12-09: all nineteen held in
-  **4167 s at `-j 4`** (219 s each, `19/19`, `gap` 0, `died` `-`, recorded from
-  `1c81c0966`). It is the first row that names `bridge-stage-truncation` and
-  `comparator-gap`, which joined the case list after the rows above, and
-  `liquid-golden` held in it because the sweep ran where why3 is on `PATH` (in
-  `.#ocaml` it is the one case that reads `not covered`, `gap` = 1). The
-  per-case `mm0` copies were made by GNU `cp`, which is CoW on this ZFS host —
-  the host's default `cp` (uutils) does not reflink a recursive copy and writes
-  21 GB per case — so the wall clock is gate work, not four materialised
-  corpora.
-
-  Reproduce
+  own gate logs; every row after them is written by the run itself. Reproduce
   with `W3_DRIFT_RECORD=docs/data/w3/drift-timings.tsv bash
   scripts/w3-drift-controls -j 2 all`, under `nix develop`. The five read-only
   `*-drift-control` scripts are separate scripts and write no row of their own;
@@ -1236,14 +1223,14 @@ the artifact, so `mm0-c` checks them too.
 
   **Which checks have no measured failure.** Every check in the gate was counted
   against the evidence, and the counter is `scripts/check-census` — the numbers
-  below are its output on this tree, not a hand count. Of 382 `check` statements,
-  233 distinct texts remain once a trailing count parenthetical (`($n name(s))`,
+  below are its output on this tree, not a hand count. Of 390 `check` statements,
+  238 distinct texts remain once a trailing count parenthetical (`($n name(s))`,
   `($_w3_rows row(s), …)`, `(9 structural / 0 grounded)`) is dropped: it reports a
-  number, not a different claim. 30 of those 233 have a measured perturbed-tree
+  number, not a different claim. 30 of those 238 have a measured perturbed-tree
   run (`probes.tsv`, one whole-gate run each; a row may name a `gap` line or a
-  per-artifact name rather than one of the 233 texts verbatim, which is why the
+  per-artifact name rather than one of the 238 texts verbatim, which is why the
   row count is not the covered count), and   `scripts/check-census` reports
-  69 distinct texts with neither: `scripts/check-census -v` names them and they
+  73 distinct texts with neither: `scripts/check-census -v` names them and they
   are the CI, GPU, distributed-trace and LFI checks added by later plans, which
   this table has not absorbed. The count is quoted rather than rounded to zero
   because a check this table does not name is exactly what the census exists to
@@ -1382,6 +1369,7 @@ the artifact, so `mm0-c` checks them too.
   | `W5 (checked): the certificate's obj digest is the bridge's digest of the emitted object` | derived | recomputes the object digest through the bridge |
   | `W5 (checked): the bridge the gate loads is the release artifact it was built from` | derived | compares the repo-root copy against the release artifact as it stood at gate start *or* as it stands now — a rebuild that lands mid-run cannot have contributed a digest this run compared, so it is noted rather than failed; a copy matching neither predates both, and that stale root copy measuring the kernel with an old bridge is the silent pass `scripts/obj-drift-control` found once |
   | `W5: the bridge-identity check accepts a copy current at start or now, and refuses one that is neither` | control | exercises the digest rule in both directions, including an empty digest |
+  | `W5: the deploy note is silent on a matching copy, and names make stage-bridge on a stale one` | control | exercises the start-time note in both directions: silent on equal or absent digests, and carrying the deploy it names when the pair differs |
   | `W6: no certificate claims a float path is proved` | none | scans the committed artifacts for the claim; testing it means editing one |
   | `W7: a certificate with a flipped coefficient is refused` | control | flips one coefficient in a scratch certificate and requires the refusal |
   | `W8: a table entry moved off its byte breaks its proof` | control | moves an `enc_add` entry to another byte in a scratch `.mm1` |
