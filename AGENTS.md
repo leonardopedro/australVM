@@ -81,6 +81,28 @@ in-process via native `uk_*` symbols registered in the JIT.
   was 1.99.1, and `cargo clippy` died with `E0514: found crate … compiled by an
   incompatible version of rustc`). Keep them listed in `devShells.default` and
   `devShells.ocaml`, and run lint through the shell: `make lint`.
+  The Rust **test** suites go through `make test-rust`, never a bare
+  `cargo test`, and that is a memory rule as much as a shell one: cargo
+  spawns one `rustc` per core and the suites link 23 test binaries, so at the
+  default 12 jobs the run was OOM-killed on this 30 GiB host (2026-12-10),
+  while `make test-rust`'s `-j $(CARGO_JOBS)` cap finished green at a 11.05 GiB
+  peak (`docs/data/build/2026-12-10-cargo-test-memory.tsv`). The target takes
+  `CARGO_TEST_FLAGS` to narrow the run, e.g. `--lib` or
+  `'--test cps_tests --test module_tests'`.
+  The **bridge** build has the same rule one level up. `make bridge` is
+  serialized on `.bridge.lock` (two sessions can share this checkout, and two
+  `--release` builds at once is what the job cap cannot bound), and it runs
+  cargo through `scripts/mem-guard`, which waits until `MemAvailable` is at
+  least `BRIDGE_MIN_AVAIL_GIB` (12) and runs the build in a
+  `systemd-run --user --scope` with `MemoryMax=BRIDGE_MEM_MAX_GIB` (18) and
+  swap off — so an overrun kills the build's own cgroup, not the desktop.
+  Measured 2026-12-10 11:33: a `-j 4` bridge build beside a concurrent link and
+  the gate's Lean runs ended in a *global* OOM (kernel
+  `constraint=CONSTRAINT_NONE`, `task=rustc anon-rss:2891316kB`), not a scoped
+  one; the guarded rebuild measured `MemoryMax=19327352832`, `MemoryCurrent`
+  9.6 GiB at three minutes and finished in 6m48. A host without systemd (a CI
+  container) runs the command unguarded, and `--wait 0`/`AVM_MEM_SCOPE=0` opt
+  out of either half.
 - **When `nix develop` itself will not build (measured 2026-11-13, aarch64).**
   This channel's `alt-ergo` fails inside its own build (`ocamlopt: I/O error:
   as --debug-prefix-map …` — no assembler reachable in that sandbox), and since

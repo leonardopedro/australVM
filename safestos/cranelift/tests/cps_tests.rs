@@ -655,7 +655,7 @@ fn fuel_off_capture_matches_the_pinned_object_digest() {
         off.imports
     );
     assert!(
-        on.imports.iter().any(|name| name == "au_fuel_exhausted"),
+        on.imports.iter().any(|name| name == "au_fuel_step"),
         "a metered loop imported {:?}",
         on.imports
     );
@@ -742,9 +742,8 @@ fn fuel_capture_child() {
     println!("imports={}", capture.imports().join(","));
 }
 
-/// The per-function counter cannot see a chain of calls (each callee is a
-/// fresh frame), so `au_fuel_step` spends a shared budget on every call. Five
-/// calls into a mutual recursion must abort, not recurse until the stack dies.
+/// `au_fuel_step` spends one shared budget on every call, so five calls into
+/// a mutual recursion must abort rather than recurse until the stack dies.
 #[test]
 fn tail_calls_are_bounded_by_the_shared_budget() {
     let out = std::process::Command::new(std::env::current_exe().expect("test binary path"))
@@ -758,7 +757,107 @@ fn tail_calls_are_bounded_by_the_shared_budget() {
         .env("AVM_FUEL_BUDGET", "5")
         .output()
         .expect("re-exec the test binary");
-    assert_trapped(&out, "Fuel budget exhausted (calls)");
+    assert_trapped(&out, "Fuel budget exhausted");
+}
+
+/// Body `if p0 == 0 { return <next>(turns) } else { return <self>(p0 - 1) }`:
+/// `turns` loop turns (a self-tail restart each) and then one hand-over.
+/// `next == None` returns `0` instead, so the pair terminates.
+fn body_turns_then_call(self_name: &str, next: Option<&str>, turns: i64) -> Vec<u8> {
+    let mut then = Vec::new();
+    then.push(0x07); // return
+    match next {
+        Some(name) => {
+            then.push(0x04); // App
+            write_str(&mut then, name);
+            write_u32(&mut then, 1);
+            then.push(0x01);
+            write_i64(&mut then, turns);
+        }
+        None => {
+            then.push(0x01);
+            write_i64(&mut then, 0);
+        }
+    }
+
+    let mut otherwise = Vec::new();
+    otherwise.push(0x07); // return
+    otherwise.push(0x04); // App of the function itself
+    write_str(&mut otherwise, self_name);
+    write_u32(&mut otherwise, 1);
+    otherwise.push(0x06); // Sub p0 - 1
+    otherwise.push(0x02);
+    write_str(&mut otherwise, "p0");
+    otherwise.push(0x01);
+    write_i64(&mut otherwise, 1);
+
+    let mut body = Vec::new();
+    body.push(0x08); // if
+    body.push(0x14); // CmpEq p0 0
+    body.push(0x02);
+    write_str(&mut body, "p0");
+    body.push(0x01);
+    write_i64(&mut body, 0);
+    write_u32(&mut body, then.len() as u32);
+    body.extend(then);
+    write_u32(&mut body, otherwise.len() as u32);
+    body.extend(otherwise);
+    body
+}
+
+/// A v2 module of two one-parameter functions, `run` and `partner`, each of
+/// which runs `turns` self-tail turns before `run` hands over once.
+fn entry_bound_module(turns: i64) -> Vec<u8> {
+    let mut buf = Vec::new();
+    write_u32(&mut buf, 0x43505332); // magic v2
+    write_str(&mut buf, "entrybound");
+    write_u32(&mut buf, 2);
+    for (name, body) in [
+        ("run", body_turns_then_call("run", Some("partner"), turns)),
+        ("partner", body_turns_then_call("partner", None, turns)),
+    ] {
+        write_str(&mut buf, name);
+        write_u32(&mut buf, 1);
+        write_str(&mut buf, "p0");
+        buf.push(0x01); // i64 return
+        write_u32(&mut buf, body.len() as u32);
+        buf.extend_from_slice(&body);
+    }
+    buf
+}
+
+/// L2: one budget bounds one entry's *work* — loop turns and calls out of the
+/// same counter — rather than `calls × per-function budget`. The fixture runs
+/// 100 turns in `run`, hands over once, and runs 100 in `partner`: 201 metered
+/// steps. The per-function SSA counter this replaced gave each function its
+/// own budget, so at 150 the same fixture returned 0; the shared counter makes
+/// it abort inside `partner`'s loop. The second half shows the bound is not
+/// refusing the work itself: at 1000 the same module returns.
+#[test]
+fn one_entry_spends_one_budget_on_loops_and_calls() {
+    let run = |child: &str, budget: &str| {
+        std::process::Command::new(std::env::current_exe().expect("test binary path"))
+            .args([
+                "--exact",
+                child,
+                "--nocapture",
+                "--ignored",
+                "--test-threads=1",
+            ])
+            .env("AVM_FUEL_BUDGET", budget)
+            .output()
+            .expect("re-exec the test binary")
+    };
+    let trapped = run("fuel_entry_bound_child_exit", "150");
+    assert_trapped(&trapped, "Fuel budget exhausted");
+
+    let fits = run("fuel_entry_bound_fits_child_exit", "1000");
+    assert!(
+        fits.status.success(),
+        "201 metered steps must fit in a budget of 1000: status {:?}\nstderr: {}",
+        fits.status,
+        String::from_utf8_lossy(&fits.stderr)
+    );
 }
 
 /// L4: `AVM_LFI_BTI=1` puts a `bti` landing pad at function entry. Since
@@ -1092,6 +1191,29 @@ fn fuel_trap_child_exit() {
     let cps = cps_v1_named("child_fuel_loop", &body_forever_loop());
     let _ = execute(compile(&cps));
     panic!("the child left the metered loop instead of exhausting its budget");
+}
+
+/// Not a test of its own: the child half of
+/// `one_entry_spends_one_budget_on_loops_and_calls`. Expected to abort inside
+/// `partner`'s loop when the shared budget runs out.
+#[test]
+#[ignore]
+fn fuel_entry_bound_child_exit() {
+    let ptr = compile(&entry_bound_module(100));
+    let run: fn(i64) -> i64 = unsafe { std::mem::transmute(ptr) };
+    let _ = run(100);
+    panic!("the entry escaped its shared budget");
+}
+
+/// Not a test of its own: the same fixture under a budget the work fits in, so
+/// the parent can show the bound refuses the overrun rather than the module.
+#[test]
+#[ignore]
+fn fuel_entry_bound_fits_child_exit() {
+    let ptr = compile(&entry_bound_module(100));
+    let run: fn(i64) -> i64 = unsafe { std::mem::transmute(ptr) };
+    assert_eq!(run(100), 0);
+    println!("entry-bound=returned");
 }
 
 /// Not a test of its own: the child half of the two tests above. Ignored so it

@@ -4568,6 +4568,9 @@ fi
 # unclamped CLIF function that no Austral source can express, so it is pinned by
 # `cps.rs::sandbox_audit_tests` and is not claimed here.
 if _lfi_accept_report=$(bash "$repo_root/scripts/lfi-acceptance" 2>&1); then
+    # Print the sub-report, so the gate transcript carries each case line the
+    # pass rests on instead of only the summary. Indented like a `[detail]`.
+    printf '%s\n' "$_lfi_accept_report" | sed 's/^/  /'
     check "LFI: L8's acceptance transcripts (a)–(f) hold (L8)" true
 else
     _lfi_accept_rc=$?
@@ -5523,8 +5526,16 @@ check_py "pkg: the two-root job's work-root assertions refuse every drift" \
 # scripts must be counted and skipped, and a bundle with no package must be
 # refused rather than publish an empty audit. The refusal assertions were
 # mutation-tested — `|| true` on the audit, and dropping the empty-bundle
-# check, each make it fail. Exit 2 is an absent `dpkg-deb`/`avm-pkg`, which is
-# a gap, not a pass.
+# check, each make it fail. Exit 2 means the row could not be exercised, which
+# is a gap, not a pass. There are several ways to be unexercisable and the gap
+# used to assert all of them at once ("dpkg-deb or avm-pkg absent"), so it
+# quoted none: it named an absent tool while a 2026-12-07 build without the
+# `audit` subcommand sat on disk and answered the dispatch with a usage dump.
+# The script now probes the binary's `help` listing for the subcommand, and —
+# because the binary is this tree's build artifact — rebuilds it when it is
+# missing or predates `audit`, so the commonest form of that gap repairs itself.
+# Exit 2 is what is left after trying: no cargo, a failed build, a `help` still
+# without `audit`, or no locatable `dpkg-deb`. The gap quotes the script's line.
 #
 # `dpkg-deb` is not in the devshell, so this locates it rather than requiring a
 # caller to prepend it to PATH: a store copy first, then `nix build` of the
@@ -5554,7 +5565,12 @@ case $_t0_audit_status in
         [ -n "$_t0_dpkg_bin" ] && echo "       (dpkg-deb located at $_t0_dpkg_bin)"
         ;;
     2)
-        gap "pkg: tier-0 extract+audit not exercised (dpkg-deb or avm-pkg absent; no store copy under ${AVM_NIX_STORE:-/nix/store} and no nix build)"
+        # Exit 2 is either tool being missing, or a build too old to have
+        # `audit`; the script names which, so quote it rather than asserting a
+        # cause the gate did not measure.
+        _t0_reason="$(printf '%s\n' "$_t0_audit_log" \
+            | sed -n 's/^\(selftest\|pkg-tier0-audit\): //p' | head -1)"
+        gap "pkg: tier-0 extract+audit not exercised (${_t0_reason:-no reason reported})"
         ;;
     *)
         printf '%s\n' "$_t0_audit_log" | tail -3 | sed 's/^/    /' >&2

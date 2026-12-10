@@ -14,17 +14,18 @@ thread_local! {
     static SELF_TAIL: RefCell<Option<(Block, Vec<String>)>> = const { RefCell::new(None) };
 }
 
-// PLAN_lfi.md L2: the fuel counter of the function currently being emitted.
-// `None` is the historic unmetered path, and it must stay byte-identical: the
-// W5 object digest is pinned against it. A budget is opt-in per compile
-// (`AVM_FUEL_BUDGET`, or the host's `set_fuel_budget`), and only then is a
-// decrement inserted at loop back edges and self-tail restarts.
+// PLAN_lfi.md L2: whether this compile meters at all. `false` is the historic
+// unmetered path, and it must stay byte-identical: the W5 object digest is
+// pinned against it. A budget is opt-in per compile (`AVM_FUEL_BUDGET`, or the
+// host's `set_fuel_budget`), and only then is a step inserted at loop back
+// edges, self-tail restarts and calls.
 thread_local! {
-    static FUEL: RefCell<Option<Variable>> = const { RefCell::new(None) };
-    // L2: the budget shared by every function in this thread. The per-function
-    // SSA counter bounds a loop; this one bounds a *chain* of calls, which the
-    // SSA counter cannot see because each callee gets a fresh function frame.
-    // Every call spends it, tail or not. `None` means unmetered.
+    static METERED: Cell<bool> = const { Cell::new(false) };
+    // L2: the one budget an entry's work comes out of. Every call spends it,
+    // tail or not, and so does every loop turn (`emit_fuel_step`); a
+    // per-function counter would bound each function's loop separately and so
+    // allow `calls × per-function budget` steps in one entry. `None` means
+    // unmetered.
     static GLOBAL_FUEL: RefCell<Option<i64>> = const { RefCell::new(None) };
     // L3: a hosted module compiles with checked memory only. Raw `Deref`
     // (0x20), `Store` (0x30), `__slot_get` and `__deref` are refused, so a
@@ -53,15 +54,18 @@ pub fn set_global_fuel(budget: Option<i64>) {
     GLOBAL_FUEL.with(|slot| *slot.borrow_mut() = budget);
 }
 
-/// The runtime half of the shared budget: one decrement per call.
-/// Returning when the budget is exhausted would let a guest recurse forever
-/// one call per decrement, so exhaustion aborts.
+/// The runtime half of the shared budget: one decrement per metered step,
+/// whether that step is a call or a loop turn.
+/// Returning when the budget is exhausted would let a guest keep running one
+/// step per decrement, so exhaustion aborts. The message has no call/loop
+/// suffix on purpose: one counter means one diagnosis, and it cannot say
+/// which kind of step was the last one.
 pub fn global_fuel_step() {
     GLOBAL_FUEL.with(|slot| {
         let mut left = slot.borrow_mut();
         if let Some(n) = *left {
             if n <= 0 {
-                eprintln!("Austral: Fuel budget exhausted (calls)");
+                eprintln!("Austral: Fuel budget exhausted");
                 std::process::abort();
             }
             *left = Some(n - 1);
@@ -1138,10 +1142,9 @@ impl<'a, 'b> BlockManager<'a, 'b> {
     }
 
     /// L2: one shared-budget step before a call. Emitted only when this
-    /// compile is metered (the same condition that installed the SSA fuel
-    /// counter), so the unmetered path stays byte-identical.
+    /// compile is metered, so the unmetered path stays byte-identical.
     fn emit_global_fuel_step<M: Module>(&mut self, jit: &mut M) -> Result<(), String> {
-        let metered = FUEL.with(|slot| slot.borrow().is_some());
+        let metered = METERED.with(|flag| flag.get());
         if !metered {
             return Ok(());
         }
@@ -1167,40 +1170,15 @@ impl<'a, 'b> BlockManager<'a, 'b> {
         }
     }
 
-    /// One metered step: decrement the fuel SSA value and branch to a trap
-    /// block when it reaches zero. The trap block calls the runtime's
-    /// `au_fuel_exhausted` (which aborts with a stable message) and then
-    /// traps, so the verifier sees a terminated block even though the call
-    /// is expected never to return. With no budget installed this emits
-    /// nothing, keeping the historic code path byte-identical.
+    /// L2: one metered step at a loop back edge or a self-tail restart. It is
+    /// the *same* shared counter a call spends, so an entry's loop turns and
+    /// its calls come out of one budget. It used to decrement a per-function
+    /// SSA value, which bounded each function's loop on its own and therefore
+    /// allowed `calls × per-function budget` steps in one entry — the product
+    /// the shared budget exists to remove. Exhaustion aborts inside
+    /// `au_fuel_step`, so the trap is the same SIGABRT a call overrun gets.
     fn emit_fuel_step<M: Module>(&mut self, jit: &mut M) -> Result<(), String> {
-        let fuel = FUEL.with(|slot| *slot.borrow());
-        let Some(var) = fuel else {
-            return Ok(());
-        };
-        let one = self.builder.ins().iconst(types::I64, 1);
-        let old = self.builder.use_var(var);
-        let next = self.builder.ins().isub(old, one);
-        self.builder.def_var(var, next);
-        let zero = self.builder.ins().iconst(types::I64, 0);
-        let exhausted = self
-            .builder
-            .ins()
-            .icmp(IntCC::SignedLessThanOrEqual, next, zero);
-        let trap_block = self.create_block();
-        let ok_block = self.create_block();
-        self.builder
-            .ins()
-            .brif(exhausted, trap_block, &[], ok_block, &[]);
-        self.switch_to_block(trap_block);
-        let fid = declare_import(jit, "au_fuel_exhausted", 0)?;
-        let fref = jit.declare_func_in_func(fid, self.builder.func);
-        self.builder.ins().call(fref, &[]);
-        self.builder
-            .ins()
-            .trap(cranelift::codegen::ir::TrapCode::unwrap_user(1));
-        self.switch_to_block(ok_block);
-        Ok(())
+        self.emit_global_fuel_step(jit)
     }
 
     fn ensure_terminated(&mut self, merge_block: Option<Block>) {
@@ -1230,6 +1208,12 @@ const MAX_FIELD_OFFSET: i64 = 1 << 16;
 /// for a region narrower than 4 GiB — would be refused here by name instead of
 /// being read as a bound, and an unchecked compile (which may dereference raw
 /// pointers by design) is not audited at all.
+///
+/// The address is only half of `[address, #off]`: the displacement is audited
+/// too, at `MAX_FIELD_OFFSET`. An access can name a blessed address and then
+/// step past the record with its own immediate — the allocator rule would have
+/// admitted `au_alloc() + 8` stored at `#(1 GiB)`, because the pointer is
+/// in-arena by construction while the displacement beside it was never read.
 fn audit_sandbox_addresses(
     func: &cranelift_codegen::ir::Function,
     name: &str,
@@ -1238,25 +1222,55 @@ fn audit_sandbox_addresses(
     use cranelift_codegen::ir::{InstructionData, Opcode, ValueDef};
     for block in func.layout.blocks() {
         for inst in func.layout.block_insts(block) {
-            let (kind, addrs): (&str, Vec<Value>) = match &func.dfg.insts[inst] {
-                InstructionData::Load { arg, .. } => ("load", vec![*arg]),
+            let (kind, addrs, immediate): (&str, Vec<Value>, Option<i32>) = match &func.dfg.insts
+                [inst]
+            {
+                InstructionData::Load { arg, offset, .. } => {
+                    ("load", vec![*arg], Some(i32::from(*offset)))
+                }
                 // A store's value list is `(value, address)`: the address is
                 // `args[1]`. Reading `args[0]` audited the *stored value*, so
                 // every checked module that stored anything was refused at load
                 // with LFI-5001 naming its own entry point (measured
                 // 2026-12-09: L8's transcripts a, c, d and e all failed this
                 // way while a load-only unit test stayed green).
-                InstructionData::Store { args, .. } => ("store", vec![args[1]]),
+                InstructionData::Store { args, offset, .. } => {
+                    ("store", vec![args[1]], Some(i32::from(*offset)))
+                }
                 // Read-modify-write traffic is memory traffic, and the atomics
                 // carry their address first (`atomic_rmw p, x`, `atomic_cas p,
                 // e, x`). Nothing in the lowering emits them today, so this
                 // covers a path that does not exist yet — which is the point:
                 // without these arms the pass would run, print nothing, and
                 // return Ok for a module whose only access was an atomic.
-                InstructionData::AtomicRmw { args, .. } => ("atomic_rmw", vec![args[0]]),
-                InstructionData::AtomicCas { args, .. } => ("atomic_cas", vec![args[0]]),
+                // The atomics carry no displacement of their own — the address
+                // in `args[0]` is the whole access — so there is no immediate
+                // to bound beside it (`load_store_offset` does not list them
+                // either).
+                InstructionData::AtomicRmw { args, .. } => ("atomic_rmw", vec![args[0]], None),
+                InstructionData::AtomicCas { args, .. } => ("atomic_cas", vec![args[0]], None),
+                // The same access with the displacement folded into the
+                // address (`[x, #0]` written as `LoadNoOffset`). It carries
+                // no immediate to bound, but it is the *same* memory
+                // traffic, so leaving it to `_ => continue` made it a
+                // bypass: a body whose only access used this form was
+                // audited as if it touched nothing and returned Ok.
+                InstructionData::LoadNoOffset { arg, .. } => ("load_no_offset", vec![*arg], None),
+                // As with `store`, the value list is `(value, address)`.
+                InstructionData::StoreNoOffset { args, .. } => {
+                    ("store_no_offset", vec![args[1]], None)
+                }
                 _ => continue,
             };
+            if let Some(offset) = immediate {
+                if !field_offset_bytes(i64::from(offset)) {
+                    return Err(format!(
+                        "LFI-5001: function '{name}' has a {kind} at immediate offset {offset}, \
+                         which is outside the field-offset bound 0..={MAX_FIELD_OFFSET}; a checked \
+                         module may reach into a record's fields, not past them"
+                    ));
+                }
+            }
             for addr in addrs {
                 let clamped = matches!(
                     func.dfg.value_def(addr),
@@ -1357,9 +1371,17 @@ fn field_offset(func: &cranelift_codegen::ir::Function, value: Value) -> bool {
         InstructionData::UnaryImm {
             opcode: Opcode::Iconst,
             imm,
-        } => (0..=MAX_FIELD_OFFSET).contains(&i64::from(*imm)),
+        } => field_offset_bytes(i64::from(*imm)),
         _ => false,
     }
+}
+
+/// The same bound as `field_offset`, for the displacement an access carries in
+/// the instruction itself. Negative offsets are refused: the lowering always
+/// adds `(index - 1) * 8` to the record's own pointer, so a negative
+/// displacement addresses whatever lies before the record.
+fn field_offset_bytes(offset: i64) -> bool {
+    (0..=MAX_FIELD_OFFSET).contains(&offset)
 }
 
 /// L4: refuse a function whose body contains an indirect call. The lowering
@@ -2559,17 +2581,9 @@ pub fn compile_cps_to_clif_checked<M: Module>(
                 vars.insert(pname, var);
             }
 
-            // L2: install this function's fuel counter. Zero leaves
-            // `CURRENT_FUEL` as `None`, so no instruction is emitted and the
-            // pinned unmetered path is untouched.
-            if budget > 0 {
-                let fuel_var = mgr.builder.declare_var(types::I64);
-                let initial = mgr.builder.ins().iconst(types::I64, budget);
-                mgr.builder.def_var(fuel_var, initial);
-                FUEL.with(|slot| *slot.borrow_mut() = Some(fuel_var));
-            } else {
-                FUEL.with(|slot| *slot.borrow_mut() = None);
-            }
+            // L2: switch metering on for this function's body. Zero emits no
+            // instruction at all, so the pinned unmetered path is untouched.
+            METERED.with(|flag| flag.set(budget > 0));
 
             // A restart block so a tail self call can jump back instead of
             // recursing (see `self_tail_target`). Only when the body really
@@ -2599,7 +2613,7 @@ pub fn compile_cps_to_clif_checked<M: Module>(
             if restart_block.is_some() {
                 SELF_TAIL.with(|slot| *slot.borrow_mut() = None);
             }
-            FUEL.with(|slot| *slot.borrow_mut() = None);
+            METERED.with(|flag| flag.set(false));
             emitted?;
 
             mgr.ensure_terminated(None);
@@ -3025,8 +3039,9 @@ mod sandbox_audit_tests {
     /// One function that returns `load(p)`. With `clamped`, `p` is first put
     /// through the shape `sandbox_clamp_addr` emits (subtract, unsigned
     /// compare, `select_spectre_guard`); without it the access reads `p`
-    /// directly — the shape a bare `[x21, wN, uxtw]` access would have.
-    fn body(clamped: bool, cfg: TargetFrontendConfig) -> Function {
+    /// directly — the shape a bare `[x21, wN, uxtw]` access would have. The
+    /// access's own displacement is `offset`, the `#imm` of `[address, #imm]`.
+    fn body(clamped: bool, cfg: TargetFrontendConfig, offset: i32) -> Function {
         let mut sig = Signature::new(cfg.default_call_conv);
         sig.params.push(AbiParam::new(types::I64));
         sig.returns.push(AbiParam::new(types::I64));
@@ -3048,7 +3063,7 @@ mod sandbox_audit_tests {
             } else {
                 p
             };
-            let v = b.ins().load(types::I64, MemFlagsData::new(), addr, 0);
+            let v = b.ins().load(types::I64, MemFlagsData::new(), addr, offset);
             b.ins().return_(&[v]);
             b.finalize(cfg);
         }
@@ -3058,7 +3073,7 @@ mod sandbox_audit_tests {
     /// The same shape for a store: `store(value, addr)`, so the address is the
     /// second operand of the value list. A store's *value* is never the thing
     /// audited, which is the distinction a load-only test cannot see.
-    fn storing_body(clamped: bool, cfg: TargetFrontendConfig) -> Function {
+    fn storing_body(clamped: bool, cfg: TargetFrontendConfig, offset: i32) -> Function {
         let mut sig = Signature::new(cfg.default_call_conv);
         sig.params.push(AbiParam::new(types::I64));
         let mut func = Function::with_name_signature(UserFuncName::user(0, 0), sig);
@@ -3080,7 +3095,7 @@ mod sandbox_audit_tests {
                 p
             };
             let v = b.ins().iconst(types::I64, 42);
-            b.ins().store(MemFlagsData::new(), v, addr, 0);
+            b.ins().store(MemFlagsData::new(), v, addr, offset);
             b.ins().return_(&[]);
             b.finalize(cfg);
         }
@@ -3185,22 +3200,22 @@ mod sandbox_audit_tests {
     #[test]
     fn the_sandbox_audit_refuses_an_unclamped_access() {
         let jit = JITModule::new(JITBuilder::new(default_libcall_names()).unwrap());
-        let unclamped = body(false, jit.target_config());
+        let unclamped = body(false, jit.target_config(), 0);
         let reason = audit_sandbox_addresses(&unclamped, "drifty", None)
             .expect_err("an unclamped load is refused");
         assert!(reason.contains("LFI-5001"), "got: {reason}");
         assert!(reason.contains("drifty"), "got: {reason}");
-        let clamped = body(true, jit.target_config());
+        let clamped = body(true, jit.target_config(), 0);
         audit_sandbox_addresses(&clamped, "clamped", None).expect("the clamp satisfies the audit");
 
         // A store is audited on its address (`args[1]`), not its value: the
         // unclamped store is refused and the clamped one admitted, so an
         // implementation that audits the stored value cannot pass this test.
-        let storing = storing_body(false, jit.target_config());
+        let storing = storing_body(false, jit.target_config(), 0);
         let reason = audit_sandbox_addresses(&storing, "storing", None)
             .expect_err("an unclamped store is refused");
         assert!(reason.contains("LFI-5001"), "got: {reason}");
-        let storing_clamped = storing_body(true, jit.target_config());
+        let storing_clamped = storing_body(true, jit.target_config(), 0);
         audit_sandbox_addresses(&storing_clamped, "storing clamped", None)
             .expect("a store through the clamp satisfies the audit");
         // A pointer nobody blessed is still refused: the allocator rule is an
@@ -3296,6 +3311,153 @@ mod sandbox_audit_tests {
             audit_sandbox_addresses(&clamped, "atomic clamped", None)
                 .expect("an atomic through the clamp satisfies the audit");
         }
+    }
+
+    /// The displacement is audited with the address. `[clamp(p), #imm]` names a
+    /// blessed address and can still step past the arena, so the pass has to
+    /// read the instruction's own offset: before this, the address was checked
+    /// and the `#imm` beside it was not. Both the load and the store arm are
+    /// exercised, because they are separate matches over separate `offset`
+    /// fields.
+    #[test]
+    fn the_sandbox_audit_bounds_the_access_immediate_offset() {
+        let jit = JITModule::new(JITBuilder::new(default_libcall_names()).unwrap());
+        let cfg = jit.target_config();
+        let near = i32::try_from(MAX_FIELD_OFFSET).expect("the bound fits in an Offset32");
+        for offset in [0, near] {
+            let load = body(true, cfg, offset);
+            audit_sandbox_addresses(&load, "near load", None)
+                .expect("a displacement within the bound is a field offset");
+            let store = storing_body(true, cfg, offset);
+            audit_sandbox_addresses(&store, "near store", None)
+                .expect("a displacement within the bound is a field offset");
+        }
+        // Past the bound, and behind the record: the lowering adds
+        // `(index - 1) * 8`, so a negative displacement is never a field
+        // either.
+        for offset in [near + 8, -8] {
+            let load = body(true, cfg, offset);
+            let reason = audit_sandbox_addresses(&load, "far load", None)
+                .expect_err("a displacement outside the bound is refused");
+            assert!(reason.contains("LFI-5001"), "got: {reason}");
+            assert!(
+                reason.contains("load"),
+                "the refusal names the access: {reason}"
+            );
+            assert!(reason.contains("offset"), "got: {reason}");
+
+            let store = storing_body(true, cfg, offset);
+            let reason = audit_sandbox_addresses(&store, "far store", None)
+                .expect_err("a clamped address does not bless its displacement");
+            assert!(reason.contains("LFI-5001"), "got: {reason}");
+            assert!(
+                reason.contains("store"),
+                "the refusal names the access: {reason}"
+            );
+        }
+    }
+
+    /// Rewrite every `load`/`store` into its no-displacement form
+    /// (`LoadNoOffset`/`StoreNoOffset`), which is the same traffic with the
+    /// `#imm` folded into the address. Returns how many were rewritten, so a
+    /// fixture that lost its access cannot make the test below vacuous.
+    fn without_immediate(func: &mut Function) -> usize {
+        use cranelift_codegen::ir::InstructionData;
+        let insts: Vec<_> = func
+            .layout
+            .blocks()
+            .flat_map(|block| func.layout.block_insts(block).collect::<Vec<_>>())
+            .collect();
+        let mut rewritten = 0;
+        for inst in insts {
+            match func.dfg.insts[inst] {
+                InstructionData::Load {
+                    opcode,
+                    arg,
+                    flags,
+                    offset,
+                } if i32::from(offset) == 0 => {
+                    func.dfg.insts[inst] = InstructionData::LoadNoOffset { opcode, arg, flags };
+                    rewritten += 1;
+                }
+                InstructionData::Store {
+                    opcode,
+                    args,
+                    flags,
+                    offset,
+                } if i32::from(offset) == 0 => {
+                    func.dfg.insts[inst] = InstructionData::StoreNoOffset {
+                        opcode,
+                        args,
+                        flags,
+                    };
+                    rewritten += 1;
+                }
+                _ => {}
+            }
+        }
+        rewritten
+    }
+
+    /// The last two access forms the audit could miss: `LoadNoOffset` and
+    /// `StoreNoOffset` carry no `#imm`, so the displacement rule has nothing to
+    /// bound — but they are the same memory traffic, and going to `_ =>
+    /// continue` audited a body that used only this form as if it touched no
+    /// memory at all (the pass printed nothing and returned `Ok`). The clamp
+    /// is still admitted under both names and a raw address is still refused by
+    /// name, which is what makes these arms a check rather than a match.
+    #[test]
+    fn the_sandbox_audit_covers_the_no_offset_access_forms() {
+        let jit = JITModule::new(JITBuilder::new(default_libcall_names()).unwrap());
+        let cfg = jit.target_config();
+
+        let mut clamped_load = body(true, cfg, 0);
+        assert_eq!(
+            without_immediate(&mut clamped_load),
+            1,
+            "the load was rewritten"
+        );
+        audit_sandbox_addresses(&clamped_load, "clamped no-offset load", None)
+            .expect("a no-offset load through the clamp satisfies the audit");
+
+        let mut raw_load = body(false, cfg, 0);
+        assert_eq!(
+            without_immediate(&mut raw_load),
+            1,
+            "the load was rewritten"
+        );
+        let reason = audit_sandbox_addresses(&raw_load, "raw no-offset load", None)
+            .expect_err("a no-offset load on a raw address is refused");
+        assert!(reason.contains("LFI-5001"), "got: {reason}");
+        assert!(
+            reason.contains("load_no_offset"),
+            "the refusal names the access form: {reason}"
+        );
+
+        // A store's no-offset form keeps the value list `(value, address)`, so
+        // the address is still `args[1]`.
+        let mut clamped_store = storing_body(true, cfg, 0);
+        assert_eq!(
+            without_immediate(&mut clamped_store),
+            1,
+            "the store was rewritten"
+        );
+        audit_sandbox_addresses(&clamped_store, "clamped no-offset store", None)
+            .expect("a no-offset store through the clamp satisfies the audit");
+
+        let mut raw_store = storing_body(false, cfg, 0);
+        assert_eq!(
+            without_immediate(&mut raw_store),
+            1,
+            "the store was rewritten"
+        );
+        let reason = audit_sandbox_addresses(&raw_store, "raw no-offset store", None)
+            .expect_err("a no-offset store on a raw address is refused");
+        assert!(reason.contains("LFI-5001"), "got: {reason}");
+        assert!(
+            reason.contains("store_no_offset"),
+            "the refusal names the access form: {reason}"
+        );
     }
 }
 

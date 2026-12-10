@@ -1,0 +1,26 @@
+# Peak memory of the bridge crate's *test* build at the job cap, measured
+# 2026-12-10 because `README`-level commands said "cargo test" and that command
+# is what the OOM killer took next: the `CARGO_JOBS` comment in the Makefile
+# caps `cargo build --release`, but a bare `cargo test` still spawns one `rustc`
+# per core (12 here) and links the crate's test binaries.
+#
+# Method: the same command the new `make test-rust` target runs — `cargo test
+# --offline -j 4` in `safestos/cranelift`, under `nix develop` for the shell's
+# rustc — inside a transient `systemd-run --user --scope` with `MemoryMax=26G`
+# and `MemorySwapMax=0`. A scope's properties are gone once it exits, so
+# `cgroup_peak_gib` is read from `/sys/fs/cgroup<path>/memory.peak` *inside* the
+# scope after the test run (a high-water mark, so reading at the end is exact
+# for everything that already happened). `test_totals` sums the `test result:`
+# lines over the 23 test targets.
+#
+# The dependency cache was warm: the run immediately before this one was a bare
+# `cargo test` at cargo's default 12 jobs, and it was killed after the library
+# and dependencies compiled, before the test binaries finished linking. So this
+# row measures the test-binary half of a cold build; the dependency half is
+# what `2026-12-10-cargo-jobs-memory.tsv` measures at the same cap (15.2 GiB for
+# the release profile, which is the heavier of the two profiles here).
+#
+# Host: 12 cores, 30 GiB RAM, 8 GiB swap.
+#
+# date	rev	jobs	command	cgroup_peak_gib	cargo_rc	test_totals	outcome
+2026-12-10	2d158e256	4	cargo test --offline -j 4	11.05	0	339 passed / 0 failed / 12 ignored	completed; `make test-rust` runs this command, green on every test target

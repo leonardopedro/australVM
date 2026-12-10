@@ -126,9 +126,28 @@ CARGO_FLAGS ?= --offline
 # limit would not have stopped the kills above. 4 is that measurement's result,
 # not a guess.
 CARGO_JOBS ?= $(shell n=$$(nproc 2>/dev/null || echo 2); echo $$(( n > 4 ? 4 : n )))
+# The cap above bounds *one* build. Two of them at once still took this host
+# down: 2026-12-10 11:33, a `-j 4` bridge build beside a concurrent link and
+# the gate's Lean runs, kernel `constraint=CONSTRAINT_NONE … task=rustc
+# anon-rss:2891316kB` — a *global* OOM, which killed the build with nothing
+# local to attribute it to (an earlier one at 11:24 killed an `ld`). So a
+# bridge build is also (a) serialized on its own lock, because two sessions
+# share this checkout, and (b) run through `scripts/mem-guard`, which waits for
+# headroom and confines the build to a `MemoryMax` scope so a kill lands there.
+# The cap is above the measured cold peak (15.16 GiB at `-j 4`,
+# `docs/data/build/2026-12-10-cargo-jobs-memory.tsv`) and below what the host
+# has once the desktop and a Lean run are resident.
+BRIDGE_LOCK := .bridge.lock
+BRIDGE_MEM_MAX_GIB ?= 18
+BRIDGE_MIN_AVAIL_GIB ?= 12
 .PHONY: bridge
 bridge: lib/BuiltInModules.ml | check-dune
-	cargo build --release -j $(CARGO_JOBS) $(CARGO_FLAGS) --manifest-path safestos/cranelift/Cargo.toml
+	@flock --timeout 3600 $(BRIDGE_LOCK) $(MAKE) --no-print-directory bridge-build
+
+.PHONY: bridge-build
+bridge-build:
+	@scripts/mem-guard $(BRIDGE_MIN_AVAIL_GIB) $(BRIDGE_MEM_MAX_GIB) -- \
+	  cargo build --release -j $(CARGO_JOBS) $(CARGO_FLAGS) --manifest-path safestos/cranelift/Cargo.toml
 # `check-bridge-fresh` compares mtimes, but cargo compares fingerprints: after a
 # no-op rebuild it leaves the `.so` older than a source whose bytes it has
 # already seen, and the gate then refuses a link that is in fact current. The
@@ -439,6 +458,28 @@ test-all:
 .PHONY: test-locked
 test-locked: test-drift-locked $(BIN) | check-bridge-fresh stage-bridge
 	@$(MAKE) --no-print-directory run-suites
+
+# ── The bridge crate's Rust suites ─────────────────────────────────────────
+# A bare `cargo test` is the same peak-memory step `CARGO_JOBS` caps for
+# `make bridge`, only worse: it spawns one `rustc` per core *and* links the
+# crate's 23 test binaries. Measured 2026-12-10 on this 30 GiB host, a bare
+# `cargo test` at cargo's default 12 jobs was OOM-killed; `-j 4` finishes
+# green, peaking at 11.05 GiB (`docs/data/build/2026-12-10-cargo-test-memory.tsv`).
+# So the suites have their own entry point, and it passes the cap:
+#   make test-rust                                    # every test target
+#   make test-rust CARGO_TEST_FLAGS=--lib             # one target
+#   make test-rust CARGO_TEST_FLAGS='--test cps_tests --test module_tests'
+# Run it inside `nix develop` like any other cargo command (AGENTS.md, shell
+# discipline). The lock is the same one tree-editing runs take, because a
+# concurrent `make bridge` would otherwise rebuild the same target dir.
+CARGO_TEST_FLAGS ?=
+.PHONY: test-rust
+test-rust:
+	@flock --timeout 3600 $(TREE_LOCK) $(MAKE) --no-print-directory test-rust-locked
+
+.PHONY: test-rust-locked
+test-rust-locked:
+	cargo test --offline -j $(CARGO_JOBS) --manifest-path safestos/cranelift/Cargo.toml $(CARGO_TEST_FLAGS)
 
 # The suite body itself: one place, so `make test`, `make test-suite` and
 # `make test-all` cannot drift apart on what "the suite" is.

@@ -441,21 +441,33 @@ Done:
 - `cps.rs::compile_cps_to_clif_with_budget` is the explicit seam the module
   host uses; `compile_cps_to_clif` keeps its env-driven default for the
   compiler's own path.
-- Every call (tail or ordinary) spends a **shared** budget:
-  `compile_cps_to_clif_with_budget` arms `GLOBAL_FUEL`, `emit_global_fuel_step`
-  emits `au_fuel_step` before the call, and exhaustion aborts with
-  `Austral: Fuel budget exhausted (calls)`. The per-function SSA counter cannot
-  bound mutual recursion (each callee is a fresh frame); this can.
-  `austral_reset_fuel(n)` re-arms the shared counter at an entry point.
-- `cps.rs::BlockManager::emit_fuel_step` decrements a per-function fuel SSA
-  value at every `While` back edge and every self-tail restart, then branches
-  to a trap block at `<= 0`. The trap block calls `au_fuel_exhausted`
-  (`lib.rs`, SIGABRT with the stable message `Austral: Fuel budget exhausted`)
-  and then emits a `TrapCode::unwrap_user(1)` terminator.
+- One **shared** budget bounds one entry's whole work: every call (tail or
+  ordinary) and every loop turn spends it. `compile_cps_to_clif_with_budget`
+  arms `GLOBAL_FUEL`, `emit_global_fuel_step` emits `au_fuel_step` before a
+  call, `emit_fuel_step` (a `While` back edge and a self-tail restart) emits
+  the same call, and exhaustion aborts with
+  `Austral: Fuel budget exhausted`. One counter means one message: with both
+  kinds of step on it, a call/loop suffix would be guessing which step was the
+  last. `austral_reset_fuel(n)` re-arms the counter at an entry point.
+- **The bound is the budget itself, not `calls × per-function budget`
+  (2026-12-10).** `emit_fuel_step` used to decrement a per-function SSA value
+  and branch to a trap block calling `au_fuel_exhausted` (`lib.rs`,
+  `TrapCode::unwrap_user(1)`). That bounded each function's loop on its own, so
+  two functions that looped `n` times each before handing over ran
+  `calls × n` steps inside one entry under a budget of `m ≥ n` — the product is
+  what the shared counter removes; `METERED` now decides only whether a step is
+  emitted at all. Measured by
+  `cps_tests::one_entry_spends_one_budget_on_loops_and_calls`: two functions run
+  100 self-tail turns each with one hand-over between them (201 metered steps),
+  which at a budget of 150 must abort (`assert_trapped`: SIGABRT plus the
+  message), while the same module at 1000 must return `0` — so the bound
+  refuses the overrun, not the work. Negative control measured in place: making
+  `emit_fuel_step` a no-op (loop turns stop spending the shared budget) fails
+  the test with `the entry escaped its shared budget`; restored, it passes.
 - The budget is read at emission time from `AVM_FUEL_BUDGET`, falling back to
   the host's `cps::set_fuel_budget`. **Zero is the default and emits nothing**,
   so the pinned certificate/object-digest path is byte-identical (the full
-  `cps_tests` suite, 52 passed / 9 ignored, still passes unmetered).
+  `cps_tests` suite, 53 passed / 11 ignored, still passes unmetered).
 - **The off path is measured on the object bytes (2026-12-10).**
   `cps_tests::fuel_off_capture_matches_the_pinned_object_digest` re-execs a
   child twice — the object digest is defined for the first compilation in a
@@ -463,11 +475,11 @@ Done:
   removed the capture imports nothing starting `au_fuel` and its digest equals
   the pinned `d506239b66ec…` (aarch64 codegen, pinned arch-scoped the way W5's
   certificate is); the same module compiled with a budget of 5 imports
-  `au_fuel_exhausted` and digests differently, so the digest is shown to be
+  `au_fuel_step` and digests differently, so the digest is shown to be
   sensitive to the metering it is supposed to miss on the off path. Negative
-  control measured in place: changing the counter's install condition from
+  control measured in place: changing the install condition from
   `budget > 0` to `budget >= 0` fails the test with `an unmetered module
-  imported ["au_fuel_exhausted"]` (the file restored from a copy, digest
+  imported ["au_fuel_step"]` (the file restored from a copy, digest
   re-checked). CI runs the binary through `.github/workflows/ci.yml`'s `cargo
   test --manifest-path safestos/cranelift/Cargo.toml`. `verify-invariants` pins
   that measurement (`LFI: the unmetered fuel path is pinned by its object bytes
@@ -501,9 +513,9 @@ Remaining:
   module host's `JITBuilder` never registered `au_fuel_step`/
   `au_fuel_exhausted`, so a metered hosted module could not finalize; both are
   registered now.
-- Per-function loop fuel and the shared call budget are independent knobs, so
-  the bound inside one entry is still `calls × per-function budget`; only the
-  *chain* across entries is bounded by the reset.
+- The bound counts CPS steps, not host work: one `au_*` call (alloc, print, a
+  kernel `uk_*` call) is one step however long it runs, and the entry itself is
+  not charged, so a budget of `n` admits `n` steps.
 - Gate: `cargo test --test cps_tests`; `scripts/isa-census` still covers all
   23 opcodes (no new opcode was introduced).
 
@@ -1314,7 +1326,7 @@ exits 0.
 `LFI-2001: Denied: function 'main' calls forbidden host symbol 'clock_gettime'`
 and no `module.cps` is written, so nothing can be loaded around the gate.
 - (c) `Fuel.aum` loops forever; with `[limits] fuel = 100` the host dies on
-SIGABRT (status 134) with `Austral: Fuel budget exhausted (calls)`.
+SIGABRT (status 134) with `Austral: Fuel budget exhausted`.
 - (d) `Oob.aum` reads through a reference to address 4096, which no mapping of
 the cell owns; with `--lfi-sandbox` the read names `__sandbox_load`, the
 clamped access lands in the arena and the host exits 0 instead of faulting.
