@@ -4965,7 +4965,12 @@ updated with it.
 
 **Limit:** the nightly workflow is `schedule`/`workflow_dispatch` only, and no
 token is available here, so the fix is verified locally (one case, 953 s, held)
-and the next scheduled slot is what confirms the full sweep. The 15-case sweep's
-step (150 min) and job (240 min) caps are unchanged: at ~1000 s per case and four
-concurrent gate runs, four waves are ~67 min, so the case bound was the binding
-one.
+and the next scheduled slot is what confirms the full sweep. The step (150 min)
+and job (240 min) caps were sized from ~1000 s per case and four concurrent gate
+runs (~67 min of waves), and that sizing did not survive the runner: run
+`48598847243` (2026-12-10, the 14:37 slot) was killed at the 150 min step bound
+with the sweep still running and **no case refused** — the run carries no
+`make test-drift failed` annotation, only `timed out after 150 minutes`. The same
+19-case sweep is 69 min at `-j 4` on this host (the 2026-12-09 row), and the
+runner's 18-case green run was 1 h 43 m, so the caps are now 220 min (step) and
+280 min (job); the case bound stays 2400 s.
