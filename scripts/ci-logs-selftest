@@ -43,7 +43,7 @@ for tool in python3 mktemp diff cat; do
 done
 
 tmp="$(mktemp -d)"
-trap 'rm -rf "${tmp:-}"' EXIT
+trap 'kill "${stub_pid:-0}" 2>/dev/null; rm -rf "${tmp:-}"' EXIT
 fails=0
 fail() { echo "selftest: $*" >&2; fails=$((fails + 1)); }
 
@@ -55,6 +55,12 @@ invoke() { # invoke <fixture dir> [args...]
     shift
     env GH_TOKEN=t http_proxy="$dead_proxy" https_proxy="$dead_proxy" \
         python3 "$script" --repo "$repo" --fixtures "$dir" "$@" >"$out" 2>"$err"
+    rc=$?
+}
+invoke_api() { # the local stub server, through CI_LOGS_API
+    env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY \
+        GH_TOKEN=t CI_LOGS_API="$stub_base" python3 "$script" --repo o/n "$@" \
+        >"$out" 2>"$err"
     rc=$?
 }
 invoke_nodir() { # no --fixtures: the "cannot run" checks
@@ -220,6 +226,108 @@ expect_err "no runs names the repository" "no runs for $repo"
 invoke "$tmp/fx" --job no-such-job
 expect_rc "a --job that matches nothing is an API answer" 1
 expect_err "a --job that matches nothing says so" "no job of that run matches 'no-such-job'"
+
+# --- the HTTP error paths, through a local stub server --------------------
+# Fixture replay never builds a request, so these paths need a server: a log's
+# 302 to a signed URL (which must be fetched *without* the token — the stub
+# refuses it when it sees one) and the two 403 hints. `CI_LOGS_API` points the
+# same `request`/redirect code at 127.0.0.1 instead of api.github.com.
+cat >"$tmp/stub.py" <<'PY'
+import json, sys
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+run = {"id": 900, "name": "Build and Test", "event": "push",
+       "head_sha": "31166ad5a1234567890", "status": "completed",
+       "conclusion": "failure", "head_branch": "master",
+       "created_at": "2026-12-10T11:00:00Z"}
+jobs = {"total_count": 2, "jobs": [
+    {"id": 501, "name": "verify-invariants", "status": "completed",
+     "conclusion": "failure",
+     "steps": [{"name": "run the gate", "status": "completed",
+                "conclusion": "failure"}]},
+    {"id": 502, "name": "jit-stack", "status": "completed",
+     "conclusion": "success", "steps": []}]}
+LOG = b"stub: the log body\n"
+
+
+class H(BaseHTTPRequestHandler):
+    def log_message(self, *a):
+        pass
+
+    def send_json(self, code, obj, headers=()):
+        body = json.dumps(obj).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        for k, v in headers:
+            self.send_header(k, v)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        path = self.path.split("?")[0]
+        if path == "/repos/o/n/actions/runs/900":
+            return self.send_json(200, run)
+        if path == "/repos/o/n/actions/runs/901":
+            return self.send_json(
+                403, {"message": "API rate limit exceeded for 203.0.113.7."})
+        if path == "/repos/o/n/actions/runs/900/jobs":
+            return self.send_json(200, jobs)
+        if path == "/repos/o/n/actions/jobs/501/logs":
+            port = self.server.server_address[1]
+            self.send_response(302)
+            self.send_header("Location", f"http://127.0.0.1:{port}/signed/501")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        if path == "/signed/501":
+            if self.headers.get("Authorization"):
+                return self.send_json(
+                    403, {"message": "the signed URL must not carry the token"})
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(LOG)))
+            self.end_headers()
+            self.wfile.write(LOG)
+            return
+        if path == "/repos/o/n/actions/jobs/502/logs":
+            return self.send_json(
+                403, {"message": "Resource not accessible by integration"})
+        self.send_json(404, {"message": "Not Found"})
+
+
+srv = HTTPServer(("127.0.0.1", 0), H)
+with open(sys.argv[1], "w") as f:
+    f.write(str(srv.server_address[1]))
+srv.serve_forever()
+PY
+python3 "$tmp/stub.py" "$tmp/port" >"$tmp/stub.log" 2>&1 &
+stub_pid=$!
+stub_base=""
+for _ in $(seq 1 200); do
+    if [ -s "$tmp/port" ]; then
+        stub_base="http://127.0.0.1:$(cat "$tmp/port")"
+        break
+    fi
+    sleep 0.05
+done
+if [ -z "$stub_base" ]; then
+    fail "the stub server did not start"
+else
+    invoke_api --run 900
+    expect_rc "a 302 log redirect is followed by hand" 0
+    expect_out "the 302 body is the log" "stub: the log body"
+    expect_out "the 302 log keeps its header above it" "--- log 501"
+
+    invoke_api --run 900 --job jit-stack
+    expect_rc "a 403 on a log is an API refusal" 1
+    expect_err "a 403 on a log names actions:read" \
+        "(does the token have actions:read on this repository?)"
+
+    invoke_api --run 901
+    expect_rc "a rate-limited 403 is an API refusal" 1
+    expect_err "a rate-limited 403 points at the token" \
+        "(this is the unauthenticated limit; is the token exported?)"
+fi
 
 if [ "$fails" -ne 0 ]; then
     echo "selftest: $fails shape(s) regressed" >&2
