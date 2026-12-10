@@ -374,6 +374,10 @@ jobs:
       # gate's own text was never the problem. A gate that is within a minute of
       # its cap reports a scheduling accident as a red gate, so the headroom is
       # the measurement, not a guess. The job's own cap (240) is unchanged.
+      #
+      # Measured after the change: 13m39s in run 48411502943 (22:18:27 →
+      # 22:32:06) and 17m12s in the standalone job of run 48424373452 — both
+      # green, the slower one under half the new cap.
       - name: verify-invariants (against the built tree)
         timeout-minutes: 30
         run: nix develop "git+file://$PWD#ocaml" -c bash scripts/verify-invariants
