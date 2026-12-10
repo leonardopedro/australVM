@@ -4893,3 +4893,42 @@ now reports 16/16. Measured: `--package` `[pass]`; `cargo test --locked
 it as uncovered; the fault half is two refusal paths, not the injected-crash
 fixtures the robustness lane already runs, and the prefix still carries no
 `avm-manifest` signature or `.avm` cell (U25/U26).
+
+## U24 — the weekly lane's `pthread_self` UB and a stale ASan pin (2026-12-10)
+
+The weekly lane had been red on every push since 2026-12-07 (ten runs), and its
+step log needs admin rights, so the failure was reproduced from the current tree
+instead: `python3 scripts/test-umbrella --lane nightly --strict --json` →
+**3 pass, 2 fail**, on two independent causes.
+
+**`MIRI_ADAPTER_RT` exited 1 on real UB, not a stale count.** Miri reported
+`callbacks::thread_key` → `pthread_self` as *"calling a function with return
+type u64 passing return place of type `*mut std::ffi::c_void`"*
+(`safestos/adapter-rt/src/callbacks.rs:71`): the declaration chose a pointer
+return because `pthread_t` is a pointer on Darwin and `unsigned long` on Linux,
+and the comment asserted the two shared an ABI. They do not share a *guaranteed*
+one, and Miri refuses the mismatch outright — the first test to open a callback
+scope (`a_call_affine_scope_refuses_another_thread`) aborted the run at test 10
+of 35. The declaration is now per family: `-> usize` on Linux/Android (where
+`pthread_t` is `unsigned long`, word-sized on both 32- and 64-bit targets) and
+`-> *mut c_void` everywhere else unix.
+
+**`ASAN_UMBRELLA_LIB` failed on a stale pin**: it ran 226 tests against 223. The
+four `#[test]` functions that landed after the 223 measurement — the run-cache
+key's path-dependency and build-script-input tests, the relative `--cratedir`
+resolution test and capstd's live-quota test — had not moved the pin, so the
+case was red on bookkeeping rather than on a sanitizer finding.
+
+Verified on this Linux/aarch64 host, same command: `--lane nightly --strict
+--json` → **5 selected, 5 pass, 0 fail, 0 gap, exit 0** (cases 201 700.5 ms):
+`MIRI_ADAPTER_RT` 39 passed (39.16 s interpreted), `MIRI_UMBRELLA_FUZZ_FRAMES`
+3 passed, `ASAN_ADAPTER_RT` 39 passed, `ASAN_UMBRELLA_LIB` **226 passed**,
+`ASAN_UMBRELLA_WORKER_IPC` 19 passed. The miri run alone was also checked
+directly (`cargo +nightly miri test --locked --offline --manifest-path
+safestos/adapter-rt/Cargo.toml` → exit 0, 35 + 2 + 2 test results), so the 39 is
+the crate's four binaries, not one.
+
+**Limit:** the fix is exercised on the host's nightly (2026-12-09 here); CI
+installs that day's nightly, so a future Miri tightening is the weekly lane's to
+report. The `worker_ipc` and `fuzz_frames` cases were not changed and are only
+covered by the lane run above.

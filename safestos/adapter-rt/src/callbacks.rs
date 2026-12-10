@@ -43,30 +43,44 @@ use std::ffi::c_void;
 use std::fmt;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-/// A thread identity that does not initialise Rust's thread-local storage.
-///
-/// `std::thread::current()` registers a TLS destructor inside the loaded
-/// cdylib; after `dlclose` that destructor points at unmapped code and faults
-/// the process at teardown (measured: SIGSEGV at library drop, only when the
-/// borrow wrapper ran). `pthread_self` is a plain libc call with no such
-/// bookkeeping. On a non-unix host the key is `0`, so the affinity check is
-/// inert there; the generated wrappers and fixtures are unix builds.
-///
-/// The symbol is declared here rather than through the `libc` crate: an
-/// installed prefix ships this rlib alone, and a crate dependency would make
-/// `rustc` look for that dependency's metadata beside it (the wrapper build
-/// then fails with `E0463` even though the rlib is present). Declaring the one
-/// C symbol keeps [`crate`](self) dependency-free, which is what its Cargo.toml
-/// promises the generated adapters.
-#[cfg(unix)]
+// A thread identity that does not initialise Rust's thread-local storage.
+//
+// `std::thread::current()` registers a TLS destructor inside the loaded
+// cdylib; after `dlclose` that destructor points at unmapped code and faults
+// the process at teardown (measured: SIGSEGV at library drop, only when the
+// borrow wrapper ran). `pthread_self` is a plain libc call with no such
+// bookkeeping. On a non-unix host the key is `0`, so the affinity check is
+// inert there; the generated wrappers and fixtures are unix builds.
+//
+// The symbol is declared here rather than through the `libc` crate: an
+// installed prefix ships this rlib alone, and a crate dependency would make
+// `rustc` look for that dependency's metadata beside it (the wrapper build
+// then fails with `E0463` even though the rlib is present). Declaring the one
+// C symbol keeps `crate` dependency-free, which is what its Cargo.toml
+// promises the generated adapters.
+// `pthread_t` is `unsigned long` on Linux and Android, and an opaque pointer on
+// Darwin and the BSDs. The two are not interchangeable: a word-sized return and
+// a pointer return share a register ABI on 64-bit targets, but Rust does not
+// guarantee it and Miri refuses the pointer declaration outright — "calling a
+// function with return type u64 passing return place of type *mut
+// std::ffi::c_void" (the nightly lane reported it as `MIRI_ADAPTER_RT` UB,
+// measured 2026-12-10). Each family gets the type it really has.
+#[cfg(all(unix, any(target_os = "linux", target_os = "android")))]
 unsafe extern "C" {
-    // `pthread_t` is pointer-sized on the unix targets this crate is built for
-    // (a pointer on Darwin, `unsigned long` on Linux); a pointer return has the
-    // same ABI on both and is cast to the key's word type.
+    fn pthread_self() -> usize;
+}
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
+unsafe extern "C" {
     fn pthread_self() -> *mut c_void;
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, any(target_os = "linux", target_os = "android")))]
+fn thread_key() -> usize {
+    unsafe { pthread_self() }
+}
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
 fn thread_key() -> usize {
     unsafe { pthread_self() as usize }
 }

@@ -275,8 +275,13 @@ NIGHTLY = {
         # schema/posture tests. The pin is the measured total, not a sum of
         # remembered increments: 218 on 2026-12-06 with
         # `--no-default-features --lib`; 223 after U27's five ELF-platform
-        # checks joined `cargo::tests` (2026-12-06).
-        "passed": 223,
+        # checks joined `cargo::tests` (2026-12-06); 226 on 2026-12-10, when
+        # four `#[test]` functions had landed without the pin moving — the run
+        # cache key's path-dependency and build-script-input tests, the
+        # relative `--cratedir` resolution test, and capstd's live-quota test
+        # (`umbrella/src/{cache,cargo,capstd}.rs`) — so the weekly lane had
+        # been red on a stale pin rather than on a failing test.
+        "passed": 226,
         "asan_options": "detect_leaks=1:verbosity=1",
     },
     "ASAN_UMBRELLA_WORKER_IPC": {
