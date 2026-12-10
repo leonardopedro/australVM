@@ -1,0 +1,11 @@
+[pass] L8(a) a real workload executes: main: 281474830692352
+[pass] L8(b) a forbidden symbol is refused at L1: LFI-2001: Denied: function 'main' calls forbidden host symbol 'clock_gettime' (raw clocks, sysca…
+[pass] L8(c) a fuel overrun is killed: status 134, Austral: Fuel budget exhausted (calls)
+[pass] L8(d) an out-of-arena read is clamped by __sandbox_load; the host survives (status 0)
+[pass] L8(e) the entry runs in the exec'd cps_worker (status 0, cps_worker)
+[pass] L8(e) the overrun is the worker's: LFI-7003: the isolated worker was killed by signal 6 before returning a result, the host survives
+[pass] L8(e) the exec'd worker is found beside the binary, with the release fallback unset
+[pass] L8(e) with the sibling moved away the run is refused: the worker is the staged one
+[pass] L8(f) a checked record store passes the address audit and lands: main: 281474839015440 (status 0)
+  [gap] L7's sealed-arena half (memfd seals, W^X, watchdog) is in termux-app and needs a device; this host exercises the exec'd worker, not the seal
+lfi-acceptance: L8 (a)–(f) hold (9 transcripts; sealed arena not measured here)
