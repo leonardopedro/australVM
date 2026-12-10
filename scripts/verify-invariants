@@ -5341,6 +5341,31 @@ check "CI: every workflow runner label is a hosted image or self-hosted ($_ci_ru
 check "CI: every workflow needs: names a job in the same file ($_ci_needs reference(s))" \
     test -z "$_ci_need_bad"
 
+# Reading a failed run's log without admin rights goes through
+# `scripts/ci-logs`, so what it prints and exits with is load-bearing:
+# `scripts/ci-logs-selftest` replays the API through its `--fixtures DIR`
+# answer source with the proxy on a closed port, and pins the `--list`, table,
+# `--no-logs`, `--job` and `--run` shapes byte-exact plus exit 0/1/2/64. It
+# caught a real ordering bug: the raw log bytes bypassed the text buffer, so a
+# redirected run printed the log above the `--- log` line announcing it.
+# Mutation-tested: dropping that flush, exiting 2 instead of 64 on a usage
+# error, and rewording the no-match message each turn it red.
+_ci_logs_status=0
+_ci_logs_log="$(bash "$repo_root/scripts/ci-logs-selftest" 2>&1)" \
+    || _ci_logs_status=$?
+case $_ci_logs_status in
+    0)
+        check "CI: the ci-logs reader's listing, table, log and exit statuses hold" true
+        ;;
+    2)
+        gap "CI: ci-logs selftest not exercised ($(printf '%s\n' "$_ci_logs_log" | tail -1))"
+        ;;
+    *)
+        printf '%s\n' "$_ci_logs_log" | tail -5 | sed 's/^/    /' >&2
+        check "CI: the ci-logs reader's listing, table, log and exit statuses hold" false
+        ;;
+esac
+
 # --- CI: the scheduled umbrella run is flagged when it is missing or red ------
 # The live question is asked of the runs API by
 # `.github/workflows/umbrella-schedule-check.yml`, and this gate makes no
@@ -5501,13 +5526,16 @@ check_py "pkg: the two-root job's work-root assertions refuse every drift" \
 # scripts must be counted and skipped, and a bundle with no package must be
 # refused rather than publish an empty audit. The refusal assertions were
 # mutation-tested — `|| true` on the audit, and dropping the empty-bundle
-# check, each make it fail. Exit 2 is an absent `dpkg-deb`/`avm-pkg`, which is
-# a gap, not a pass. There are two ways to be unexercisable and the gap used to
-# assert both at once ("dpkg-deb or avm-pkg absent"), so it quoted neither: it
-# named an absent tool while a 2026-12-07 build without the `audit` subcommand
-# sat on disk and answered the dispatch with a usage dump. The script now probes
-# the binary's `help` listing for the subcommand and exits 2 with the real
-# reason, and the gap quotes that line.
+# check, each make it fail. Exit 2 means the row could not be exercised, which
+# is a gap, not a pass. There are several ways to be unexercisable and the gap
+# used to assert all of them at once ("dpkg-deb or avm-pkg absent"), so it
+# quoted none: it named an absent tool while a 2026-12-07 build without the
+# `audit` subcommand sat on disk and answered the dispatch with a usage dump.
+# The script now probes the binary's `help` listing for the subcommand, and —
+# because the binary is this tree's build artifact — rebuilds it when it is
+# missing or predates `audit`, so the commonest form of that gap repairs itself.
+# Exit 2 is what is left after trying: no cargo, a failed build, a `help` still
+# without `audit`, or no locatable `dpkg-deb`. The gap quotes the script's line.
 #
 # `dpkg-deb` is not in the devshell, so this locates it rather than requiring a
 # caller to prepend it to PATH: a store copy first, then `nix build` of the
@@ -5572,6 +5600,30 @@ case $_t0_job_status in
     *)
         printf '%s\n' "$_t0_job_log" | tail -5 | sed 's/^/    /' >&2
         check "pkg: the tier-0 cross-configure search and dispatch branches hold" false
+        ;;
+esac
+
+# Reading a dispatched tier-0 run means reading what
+# `scripts/pkg-termux-avm-triage` prints (job logs are 403 for anyone but an
+# admin), so its header, step and annotation lines and its 0/1/2 exit statuses
+# are load-bearing text. `scripts/pkg-termux-avm-triage-selftest` replays the
+# API through the reader's `--fixtures DIR` answer source with the proxy
+# pointed at a closed port, so it pins those shapes with no token and no
+# network call. Mutation-tested: changing the cap note and returning 1 instead
+# of 2 for an unjudgeable answer each turn it red.
+_t0_triage_status=0
+_t0_triage_log="$(bash "$repo_root/scripts/pkg-termux-avm-triage-selftest" 2>&1)" \
+    || _t0_triage_status=$?
+case $_t0_triage_status in
+    0)
+        check "pkg: the triage reader's shapes and exit statuses hold" true
+        ;;
+    2)
+        gap "pkg: triage reader selftest not exercised ($(printf '%s\n' "$_t0_triage_log" | tail -1))"
+        ;;
+    *)
+        printf '%s\n' "$_t0_triage_log" | tail -5 | sed 's/^/    /' >&2
+        check "pkg: the triage reader's shapes and exit statuses hold" false
         ;;
 esac
 

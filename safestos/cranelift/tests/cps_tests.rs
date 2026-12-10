@@ -813,10 +813,7 @@ fn entry_bound_module(turns: i64) -> Vec<u8> {
     write_str(&mut buf, "entrybound");
     write_u32(&mut buf, 2);
     for (name, body) in [
-        (
-            "run",
-            body_turns_then_call("run", Some("partner"), turns),
-        ),
+        ("run", body_turns_then_call("run", Some("partner"), turns)),
         ("partner", body_turns_then_call("partner", None, turns)),
     ] {
         write_str(&mut buf, name);

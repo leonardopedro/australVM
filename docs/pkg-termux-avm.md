@@ -18,6 +18,11 @@ Two facts about the job's shape, because they explain most "nothing ran" reads:
   without admin rights. A step publishes at most ten annotations, so a job
   showing ten may have dropped more — the census in `avm-pkg` is written for
   that cap, and for the tier-0 jobs the ten are the failure signatures below.
+  Exit 0 is "every job green or skipped", 1 is red or unfinished, and 2 means
+  nothing could be judged (an unreadable answer), which is never a green run.
+  The reader's printed shapes are pinned offline by
+  `scripts/pkg-termux-avm-triage-selftest` (fixtures via `--fixtures DIR`, no
+  token, no network), which `scripts/verify-invariants` runs.
 - The two build jobs run in different runners: tier 0 inside the pinned
   `ghcr.io/termux/package-builder` image, the audit on a plain `ubuntu-latest`
   that only sees the uploaded `.deb`s. A failure in the second cannot be caused
@@ -150,13 +155,16 @@ Signatures:
 The extraction and the audit are `scripts/pkg-tier0-audit`, whose `selftest`
 requires a host ELF to be refused, so this job and the `verify-invariants` gate
 exercise the same code. The gate locates `dpkg-deb` itself; here the runner
-provides it.
+provides it. The gate also builds `avm-pkg` itself (debug, `-j 2`) when the
+checkout has no binary or one that predates the `audit` subcommand, so a stale
+build is repaired instead of being reported as an absent tool.
 
 Signatures:
 
-- `scripts/pkg-tier0-audit` exit 2 — its tooling (dpkg) is absent. In this job
-  that means the runner image changed; it is a gap, not a finding about the
-  packages.
+- `scripts/pkg-tier0-audit` exit 2 — its tooling is absent, or the tree could not
+  produce `avm-pkg`: `dpkg-deb` not locatable, no `cargo`, the build failed, or
+  the rebuilt binary's `help` still lacks `audit`. It is a gap, not a finding
+  about the packages.
 - exit 1 with an ELF named — that binary's `e_machine`/ABI is not aarch64
   Android. Check whether the file came from the host build (`host-build` tools
   must not be packaged) or from a recipe that bypassed `CC`.

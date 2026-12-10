@@ -1,0 +1,228 @@
+#!/usr/bin/env bash
+# selftest — pins what `scripts/ci-logs` prints and what it exits with, without
+# a token and without a network call.
+#
+# `ci-logs` is driven through `--fixtures DIR`, which answers every request from
+# files (`runs.json`, `run.json`, `jobs.json`, `log-<job id>.txt`); the run
+# listing, the job/step table, the log bytes and the `--job`/`--list`/`--no-logs`
+# branches are the code a real run goes through, so a shape that drifts here is
+# a shape an operator reads wrong. Every invocation has `http_proxy` and
+# `https_proxy` pointed at a closed port, so a fall-through to the network fails
+# instead of silently passing.
+#
+# Pinned:
+#   * `--list` prints one line per run and nothing else (byte-exact, exit 0);
+#   * the default path prints the branch's runs, the newest run again, the
+#     job/step table, and the log of the *failed* job only (byte-exact, exit 0);
+#   * `--no-logs` prints the table and no `--- log` line;
+#   * `--job` selects by substring and fetches that job's log even when it is
+#     green (a green job's log is how a passing step's evidence is read);
+#   * `--run` does not list runs first;
+#   * exit 2 for "cannot run": no token, a repo without OWNER/NAME, an
+#     unreadable or unparsable fixture;
+#   * exit 64 for a usage error (argparse's own 2 would read as "cannot run");
+#   * exit 1 for "the API answered but there is nothing to read": no runs on the
+#     branch, a `--job` filter that matches nothing.
+#
+# Exit 0 = every shape holds; 1 = one regressed (the message names which);
+# 2 = a tool this needs is absent, which `verify-invariants` reports as an
+# explained gap rather than a pass.
+set -u
+
+root="$(cd "$(dirname "$0")/.." && pwd)"
+script="$root/scripts/ci-logs"
+repo=leonardopedro/australVM
+dead_proxy='http://127.0.0.1:9'
+
+[ -f "$script" ] || { echo "selftest: $script does not exist" >&2; exit 2; }
+for tool in python3 mktemp diff cat; do
+    if ! command -v "$tool" >/dev/null 2>&1; then
+        echo "selftest: $tool is not on PATH" >&2
+        exit 2
+    fi
+done
+
+tmp="$(mktemp -d)"
+trap 'rm -rf "${tmp:-}"' EXIT
+fails=0
+fail() { echo "selftest: $*" >&2; fails=$((fails + 1)); }
+
+out="$tmp/out"
+err="$tmp/err"
+rc=0
+invoke() { # invoke <fixture dir> [args...]
+    local dir="$1"
+    shift
+    env GH_TOKEN=t http_proxy="$dead_proxy" https_proxy="$dead_proxy" \
+        python3 "$script" --repo "$repo" --fixtures "$dir" "$@" >"$out" 2>"$err"
+    rc=$?
+}
+invoke_nodir() { # no --fixtures: the "cannot run" checks
+    env -u GH_TOKEN -u GITHUB_TOKEN \
+        http_proxy="$dead_proxy" https_proxy="$dead_proxy" \
+        python3 "$script" "$@" >"$out" 2>"$err"
+    rc=$?
+}
+
+expect_rc() { # <label> <want>
+    local label="$1" want="$2"
+    [ "$rc" = "$want" ] || fail "$label: exit $rc, wanted $want ($(tail -1 "$err"))"
+}
+expect_out() { # <label> <text>
+    local label="$1" text="$2"
+    grep -qF -- "$text" "$out" || fail "$label: stdout does not contain '$text'"
+}
+expect_no_out() { # <label> <text>
+    local label="$1" text="$2"
+    ! grep -qF -- "$text" "$out" || fail "$label: stdout must not contain '$text'"
+}
+expect_err() { # <label> <text>
+    local label="$1" text="$2"
+    grep -qF -- "$text" "$err" || fail "$label: stderr does not contain '$text'"
+}
+expect_golden() { # <label> <expected file>
+    local label="$1" want="$2"
+    diff -u "$want" "$out" >"$tmp/diff" 2>&1 || {
+        fail "$label: stdout shape changed"
+        head -20 "$tmp/diff" | sed 's/^/    /' >&2
+    }
+}
+
+# --- fixtures ---------------------------------------------------------------
+mkf() { mkdir -p "$tmp/$1"; }
+write() { printf '%s\n' "$2" >"$tmp/$1"; }
+
+run900='{"id": 900, "name": "Build and Test", "event": "push", "head_sha": "31166ad5a1234567890", "status": "completed", "conclusion": "failure", "head_branch": "master", "created_at": "2026-12-10T11:00:00Z"}'
+run899='{"id": 899, "name": "Build and Test", "event": "push", "head_sha": "06452ce64abcdef1234", "status": "completed", "conclusion": "success", "head_branch": "master", "created_at": "2026-12-10T09:00:00Z"}'
+jobs_json='{"total_count": 2, "jobs": [
+ {"id": 501, "name": "verify-invariants", "status": "completed", "conclusion": "failure",
+  "steps": [{"name": "checkout", "status": "completed", "conclusion": "success"},
+            {"name": "run the gate", "status": "completed", "conclusion": "failure"}]},
+ {"id": 502, "name": "jit-stack", "status": "completed", "conclusion": "success",
+  "steps": [{"name": "checkout", "status": "completed", "conclusion": "success"}]}
+]}'
+
+mkf fx
+write fx/runs.json "{\"workflow_runs\": [$run900, $run899]}"
+write fx/run.json "$run900"
+write fx/jobs.json "$jobs_json"
+write fx/log-501.txt 'gate: 264 passed, 20 explained gap(s), 1 failed'
+write fx/log-502.txt 'jit-stack: every span accounted for'
+
+# --- --list: one line per run, nothing else --------------------------------
+cat >"$tmp/list.expect" <<'EOT'
+run 900  Build and Test  push  31166ad5a123  completed/failure  master  2026-12-10T11:00:00Z
+run 899  Build and Test  push  06452ce64abc  completed/success  master  2026-12-10T09:00:00Z
+EOT
+invoke "$tmp/fx" --list
+expect_rc "--list is green" 0
+expect_golden "the --list shape" "$tmp/list.expect"
+
+# --- the default path: runs, the newest run, the table, the failed log -----
+cat >"$tmp/default.expect" <<'EOT'
+run 900  Build and Test  push  31166ad5a123  completed/failure  master  2026-12-10T11:00:00Z
+run 899  Build and Test  push  06452ce64abc  completed/success  master  2026-12-10T09:00:00Z
+run 900  Build and Test  push  31166ad5a123  completed/failure  master  2026-12-10T11:00:00Z
+
+=== job 501  verify-invariants  [failure]
+         success  checkout
+         failure  run the gate
+--- log 501 verify-invariants
+gate: 264 passed, 20 explained gap(s), 1 failed
+
+=== job 502  jit-stack  [success]
+         success  checkout
+EOT
+invoke "$tmp/fx"
+expect_rc "the default path is green" 0
+expect_golden "the default shape (only the failed job's log)" "$tmp/default.expect"
+
+# --- --no-logs: the table, no log ------------------------------------------
+invoke "$tmp/fx" --no-logs
+expect_rc "--no-logs is green" 0
+expect_out "--no-logs keeps the table" "=== job 501  verify-invariants  [failure]"
+expect_no_out "--no-logs fetches no log" "--- log"
+expect_no_out "--no-logs prints no log bytes" "264 passed"
+
+# --- --job: substring select, log even when green --------------------------
+cat >"$tmp/job.expect" <<'EOT'
+run 900  Build and Test  push  31166ad5a123  completed/failure  master  2026-12-10T11:00:00Z
+run 899  Build and Test  push  06452ce64abc  completed/success  master  2026-12-10T09:00:00Z
+run 900  Build and Test  push  31166ad5a123  completed/failure  master  2026-12-10T11:00:00Z
+
+=== job 502  jit-stack  [success]
+         success  checkout
+--- log 502 jit-stack
+jit-stack: every span accounted for
+EOT
+invoke "$tmp/fx" --job jit-stack
+expect_rc "--job is green" 0
+expect_golden "the --job shape (a green job's log)" "$tmp/job.expect"
+
+# --- --run: no listing before the run --------------------------------------
+cat >"$tmp/run.expect" <<'EOT'
+run 900  Build and Test  push  31166ad5a123  completed/failure  master  2026-12-10T11:00:00Z
+
+=== job 501  verify-invariants  [failure]
+         success  checkout
+         failure  run the gate
+
+=== job 502  jit-stack  [success]
+         success  checkout
+EOT
+invoke "$tmp/fx" --run 900 --no-logs
+expect_rc "--run is green" 0
+expect_golden "the --run shape (no listing)" "$tmp/run.expect"
+
+# --- exit 2: cannot run ----------------------------------------------------
+invoke_nodir --run 900
+expect_rc "no token is a cannot-run" 2
+expect_err "no token names GH_TOKEN" "no token. Export GH_TOKEN"
+
+env GH_TOKEN=t python3 "$script" --repo nobody >"$out" 2>"$err"
+rc=$?
+expect_rc "a repo without OWNER/NAME is a cannot-run" 2
+expect_err "a repo without OWNER/NAME says what to pass" "Pass --repo OWNER/NAME"
+
+mkf empty
+invoke "$tmp/empty" --run 900
+expect_rc "a missing run fixture is a cannot-run" 2
+expect_err "a missing run fixture names the file" "cannot read fixture"
+
+mkf badjson
+write badjson/run.json "$run900"
+write badjson/jobs.json 'not json'
+invoke "$tmp/badjson" --run 900
+expect_rc "an unparsable fixture is a cannot-run" 2
+expect_err "an unparsable fixture says so" "fixture jobs.json is not JSON"
+
+mkf nolog
+write nolog/run.json "$run900"
+write nolog/jobs.json "$jobs_json"
+invoke "$tmp/nolog" --job jit-stack
+expect_rc "a requested log with no fixture is a cannot-run" 2
+expect_err "a requested log with no fixture names it" "cannot read fixture"
+
+# --- exit 64: usage --------------------------------------------------------
+env GH_TOKEN=t python3 "$script" --not-a-flag >"$out" 2>"$err"
+rc=$?
+expect_rc "an unknown flag is a usage error" 64
+expect_err "an unknown flag prints the usage" "usage: ci-logs"
+expect_err "an unknown flag names the argument" "unrecognized arguments"
+
+# --- exit 1: nothing to read ----------------------------------------------
+mkf noruns
+write noruns/runs.json '{"workflow_runs": []}'
+invoke "$tmp/noruns"
+expect_rc "no runs on the branch is an API answer" 1
+expect_err "no runs names the repository" "no runs for $repo"
+
+invoke "$tmp/fx" --job no-such-job
+expect_rc "a --job that matches nothing is an API answer" 1
+expect_err "a --job that matches nothing says so" "no job of that run matches 'no-such-job'"
+
+if [ "$fails" -ne 0 ]; then
+    echo "selftest: $fails shape(s) regressed" >&2
+    exit 1
+fi
+echo "selftest: ci-logs listing, table, log and exit statuses hold"
