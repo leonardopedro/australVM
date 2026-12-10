@@ -1,0 +1,84 @@
+#!/usr/bin/env bash
+# mem-guard — keep a heavy build from taking the host down with it.
+#
+# Usage: scripts/mem-guard MIN_GIB CAP_GIB [--wait SECONDS] -- command...
+#
+# Two guards, each with its own evidence on this host:
+#
+#   * Wait until `MemAvailable` is at least MIN_GIB, for at most `--wait`
+#     seconds (default 600). Starting a build into memory the rest of the host
+#     has already spent is starting a build the kernel will kill. The
+#     2026-12-10 11:33 kill was a *global* OOM — kernel
+#     `constraint=CONSTRAINT_NONE`, `task=rustc anon-rss:2891316kB` — beside a
+#     concurrent link and the gate's Lean runs, not a cgroup limit.
+#   * Run the command in a transient `systemd-run --user --scope` with
+#     `MemoryMax=CAP_GIB` and `MemorySwapMax=0` when the user manager accepts
+#     one, so a kill lands in the build's own cgroup. That is the shape
+#     `docs/data/build/2026-12-10-cargo-jobs-memory.tsv` measured (`-j 12` was
+#     killed inside its own scope, `oom_memcg=…/jmem-12.scope`, and the host
+#     survived). Where the memory controller is not delegated far enough for
+#     the scope to be enforced (`docs/lean4mm0.md` records that on this host),
+#     the probe below fails and the command runs unconfined rather than not at
+#     all.
+#
+# A host without `/proc` or systemd — a CI container — waits on nothing and
+# runs the command unchanged. Either guard is opt-out: `--wait 0` skips only
+# the wait, `AVM_MEM_SCOPE=0` skips only the scope.
+#
+# Exit: the command's own status, or 3 when the wait expired with the host
+# still short of MIN_GIB (nothing is executed in that case).
+set -uo pipefail
+
+usage() {
+    echo "usage: scripts/mem-guard MIN_GIB CAP_GIB [--wait SECONDS] -- command..." >&2
+}
+
+[ $# -ge 2 ] || { usage; exit 64; }
+min_gib=$1
+cap_gib=$2
+shift 2
+
+wait_s=600
+while [ $# -gt 0 ] && [ "$1" != "--" ]; do
+    case "$1" in
+        --wait) wait_s=${2:-}; shift 2 || { usage; exit 64; } ;;
+        *) echo "mem-guard: unknown option '$1'" >&2; usage; exit 64 ;;
+    esac
+done
+[ "${1:-}" = "--" ] || { usage; exit 64; }
+shift
+[ $# -gt 0 ] || { echo "mem-guard: no command after --" >&2; exit 64; }
+case "$min_gib$cap_gib$wait_s" in
+    *[!0-9]*) echo "mem-guard: MIN_GIB, CAP_GIB and --wait must be whole numbers" >&2; exit 64 ;;
+esac
+
+avail_gib() {
+    awk '/^MemAvailable:/ { printf "%d\n", $2 / 1048576 }' /proc/meminfo 2>/dev/null
+}
+
+if avail=$(avail_gib) && [ -n "$avail" ]; then
+    deadline=$((SECONDS + wait_s))
+    announced=0
+    while [ "$avail" -lt "$min_gib" ]; do
+        if [ "$SECONDS" -ge "$deadline" ]; then
+            echo "mem-guard: not starting: MemAvailable is ${avail} GiB, below the ${min_gib} GiB floor, after waiting ${wait_s}s" >&2
+            echo "mem-guard: free memory and rerun, or pass --wait 0 to skip the wait" >&2
+            exit 3
+        fi
+        if [ "$announced" = 0 ]; then
+            echo "mem-guard: MemAvailable ${avail} GiB < ${min_gib} GiB; waiting up to ${wait_s}s for the host to drain" >&2
+            announced=1
+        fi
+        sleep 5
+        avail=$(avail_gib) || break
+    done
+fi
+
+if [ "${AVM_MEM_SCOPE:-1}" != 0 ] && command -v systemd-run >/dev/null 2>&1; then
+    if systemd-run --user --scope -q -p "MemoryMax=${cap_gib}G" -p MemorySwapMax=0 \
+        -- true >/dev/null 2>&1; then
+        exec systemd-run --user --scope -q -p "MemoryMax=${cap_gib}G" -p MemorySwapMax=0 \
+            -- "$@"
+    fi
+fi
+exec "$@"
