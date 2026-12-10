@@ -528,8 +528,11 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # actions/checkout@v4
+      # The script is bash that `exec`s python3 (same wrapper as the gate's own
+      # probe scripts), so it is run with `bash`, not handed to the interpreter:
+      # `python3 scripts/check-census` dies on line 1 with a SyntaxError.
       - name: the plan quotes the gate's measured census
-        run: python3 scripts/check-census
+        run: bash scripts/check-census
 
   # ── Cranelift JIT + safestos integration stack ────────────────────
   # H1 (PLAN_HARNESS): maintenance-invariant gate. Requires the sibling
