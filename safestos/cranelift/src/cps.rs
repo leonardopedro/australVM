@@ -1214,6 +1214,109 @@ impl<'a, 'b> BlockManager<'a, 'b> {
     }
 }
 
+/// L5's checked pass: a checked function's memory traffic must take its
+/// address from a clamp. `sandbox_clamp_addr` returns the value
+/// `select_spectre_guard` yields (the requested address or the arena base), so
+/// every `load`/`store` in a sandboxed function has to read an address defined
+/// by that instruction, or one the host allocator returned (a record's fields
+/// are stored at `au_alloc`'s pointer). A lowering that addressed memory as
+/// `base + uextend(wN)` — the `[x21, wN, uxtw]` form, whose 32-bit offset wraps
+/// for a region narrower than 4 GiB — would be refused here by name instead of
+/// being read as a bound, and an unchecked compile (which may dereference raw
+/// pointers by design) is not audited at all.
+fn audit_sandbox_addresses(
+    func: &cranelift_codegen::ir::Function,
+    name: &str,
+    alloc_index: Option<u32>,
+) -> Result<(), String> {
+    use cranelift_codegen::ir::{InstructionData, Opcode, ValueDef};
+    for block in func.layout.blocks() {
+        for inst in func.layout.block_insts(block) {
+            let (kind, addrs): (&str, Vec<Value>) = match &func.dfg.insts[inst] {
+                InstructionData::Load { arg, .. } => ("load", vec![*arg]),
+                // A store's value list is `(value, address)`: the address is
+                // `args[1]`. Reading `args[0]` audited the *stored value*, so
+                // every checked module that stored anything was refused at load
+                // with LFI-5001 naming its own entry point (measured
+                // 2026-12-09: L8's transcripts a, c, d and e all failed this
+                // way while a load-only unit test stayed green).
+                InstructionData::Store { args, .. } => ("store", vec![args[1]]),
+                _ => continue,
+            };
+            for addr in addrs {
+                let clamped = matches!(
+                    func.dfg.value_def(addr),
+                    ValueDef::Result(def, 0)
+                        if matches!(
+                            func.dfg.insts[def],
+                            InstructionData::Ternary {
+                                opcode: Opcode::SelectSpectreGuard,
+                                ..
+                            }
+                        )
+                );
+                if !clamped && !address_comes_from_allocator(func, addr, alloc_index, 0) {
+                    return Err(format!(
+                        "LFI-5001: function '{name}' has a {kind} whose address is neither \
+                         the sandbox clamp's select_spectre_guard nor a pointer the host \
+                         allocator returned; a checked module may not dereference an address \
+                         it produced itself"
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The other address producer the lowering trusts: `__record_new` and
+/// `__union_new` store a record's fields at the pointer `au_alloc` returned, at
+/// a constant field offset (`iadd`, or the store's own offset immediate). That
+/// pointer is fresh arena memory the host handed out, so it is in-arena by
+/// construction and never went through the clamp — which is why the audit has
+/// to accept it and why a rule that only knew about
+/// `select_spectre_guard` refused every checked module that built a record
+/// (measured 2026-12-09: L8's transcripts a, c, d and e all failed at load
+/// with LFI-5001 naming `main`).
+fn address_comes_from_allocator(
+    func: &cranelift_codegen::ir::Function,
+    value: Value,
+    alloc_index: Option<u32>,
+    depth: u8,
+) -> bool {
+    use cranelift_codegen::ir::{ExternalName, InstructionData, Opcode, ValueDef};
+    // A field offset is a few `iadd`s deep; a bound this small keeps the walk
+    // from following a long chain of arithmetic looking for a blessed root.
+    if depth > 8 {
+        return false;
+    }
+    let ValueDef::Result(def, 0) = func.dfg.value_def(value) else {
+        return false;
+    };
+    match &func.dfg.insts[def] {
+        InstructionData::Binary {
+            opcode: Opcode::Iadd,
+            args,
+        } => args
+            .iter()
+            .any(|a| address_comes_from_allocator(func, *a, alloc_index, depth + 1)),
+        InstructionData::Call { func_ref, .. } => {
+            let Some(index) = alloc_index else {
+                return false;
+            };
+            match func.dfg.ext_funcs[*func_ref].name {
+                ExternalName::User(r) => func
+                    .params
+                    .user_named_funcs()
+                    .get(r)
+                    .is_some_and(|n| n.namespace == 0 && n.index == index),
+                _ => false,
+            }
+        }
+        _ => false,
+    }
+}
+
 /// L4: refuse a function whose body contains an indirect call. The lowering
 /// emits only direct `call`s, so a computed target can only arrive from a bug
 /// or a smuggled pointer; it is not something the sandbox may execute.
@@ -2437,6 +2540,24 @@ pub fn compile_cps_to_clif_checked<M: Module>(
         // and the object is refused rather than executed.
         audit_direct_calls(&ctx.func, &name)?;
 
+        // L5: a checked module's address arithmetic is audited, not assumed.
+        // The audit is skipped for an unchecked compile, which is allowed to
+        // dereference raw pointers, so it is conditioned on the same flag that
+        // makes `require_checked_memory` refuse those opcodes.
+        if sandbox_required() {
+            // Which `FuncId` is the allocator here? `get_name` answers without
+            // declaring anything, so a module that never builds a record keeps
+            // no `au_alloc` import. `namespace: 0, index: id` is the name
+            // `Module::declare_func_in_func` writes into the function's own
+            // name table, so the audit can recognise the call by identity
+            // rather than by a string it cannot see from the IR.
+            let alloc_index = match jit.get_name("au_alloc") {
+                Some(cranelift_module::FuncOrDataId::Func(id)) => Some(id.as_u32()),
+                _ => None,
+            };
+            audit_sandbox_addresses(&ctx.func, &name, alloc_index)?;
+        }
+
         // Verified against the *ISA*, not just the shared flags: the pinned
         // register (L5) is an ISA-level fact, and a flags-only verifier
         // reports `GetPinnedReg/SetPinnedReg need an ISA!` for the sandbox
@@ -2815,6 +2936,182 @@ mod a10_live_grant_tests {
         // test leaves the process-global state it found.
         auth::set_auth_engine(Box::new(auth::DenyAll));
         auth::set_deployment_principal(String::new());
+    }
+}
+
+#[cfg(test)]
+mod sandbox_audit_tests {
+    use super::{audit_sandbox_addresses, declare_import};
+    use cranelift::prelude::*;
+    use cranelift_codegen::ir::{Function, UserFuncName};
+    use cranelift_codegen::isa::TargetFrontendConfig;
+    use cranelift_jit::{JITBuilder, JITModule};
+    use cranelift_module::{default_libcall_names, Module};
+
+    /// One function that returns `load(p)`. With `clamped`, `p` is first put
+    /// through the shape `sandbox_clamp_addr` emits (subtract, unsigned
+    /// compare, `select_spectre_guard`); without it the access reads `p`
+    /// directly — the shape a bare `[x21, wN, uxtw]` access would have.
+    fn body(clamped: bool, cfg: TargetFrontendConfig) -> Function {
+        let mut sig = Signature::new(cfg.default_call_conv);
+        sig.params.push(AbiParam::new(types::I64));
+        sig.returns.push(AbiParam::new(types::I64));
+        let mut func = Function::with_name_signature(UserFuncName::user(0, 0), sig);
+        let mut bcx = FunctionBuilderContext::new();
+        {
+            let mut b = FunctionBuilder::new(&mut func, &mut bcx);
+            let block = b.create_block();
+            b.append_block_params_for_function_params(block);
+            b.switch_to_block(block);
+            b.seal_block(block);
+            let p = b.block_params(block)[0];
+            let addr = if clamped {
+                let base = b.ins().iconst(types::I64, 0x1000);
+                let limit = b.ins().iconst(types::I64, 4096);
+                let offset = b.ins().isub(p, base);
+                let ok = b.ins().icmp(IntCC::UnsignedLessThan, offset, limit);
+                b.ins().select_spectre_guard(ok, p, base)
+            } else {
+                p
+            };
+            let v = b.ins().load(types::I64, MemFlagsData::new(), addr, 0);
+            b.ins().return_(&[v]);
+            b.finalize(cfg);
+        }
+        func
+    }
+
+    /// The same shape for a store: `store(value, addr)`, so the address is the
+    /// second operand of the value list. A store's *value* is never the thing
+    /// audited, which is the distinction a load-only test cannot see.
+    fn storing_body(clamped: bool, cfg: TargetFrontendConfig) -> Function {
+        let mut sig = Signature::new(cfg.default_call_conv);
+        sig.params.push(AbiParam::new(types::I64));
+        let mut func = Function::with_name_signature(UserFuncName::user(0, 0), sig);
+        let mut bcx = FunctionBuilderContext::new();
+        {
+            let mut b = FunctionBuilder::new(&mut func, &mut bcx);
+            let block = b.create_block();
+            b.append_block_params_for_function_params(block);
+            b.switch_to_block(block);
+            b.seal_block(block);
+            let p = b.block_params(block)[0];
+            let addr = if clamped {
+                let base = b.ins().iconst(types::I64, 0x1000);
+                let limit = b.ins().iconst(types::I64, 4096);
+                let offset = b.ins().isub(p, base);
+                let ok = b.ins().icmp(IntCC::UnsignedLessThan, offset, limit);
+                b.ins().select_spectre_guard(ok, p, base)
+            } else {
+                p
+            };
+            let v = b.ins().iconst(types::I64, 42);
+            b.ins().store(MemFlagsData::new(), v, addr, 0);
+            b.ins().return_(&[]);
+            b.finalize(cfg);
+        }
+        func
+    }
+
+    /// The lowering's second trusted address producer, built the way the
+    /// lowering builds it: call an imported symbol (an `ExternalName::User`
+    /// naming the import's `FuncId` under namespace 0), then store a field at
+    /// `result + offset` — the shape `__record_new`/`__union_new` emit. The
+    /// callee is a parameter so the same body can call `au_alloc` or another
+    /// import for the identity check below.
+    fn allocating_body(
+        jit: &mut JITModule,
+        cfg: TargetFrontendConfig,
+        callee: cranelift_module::FuncId,
+    ) -> Function {
+        let mut sig = Signature::new(cfg.default_call_conv);
+        sig.returns.push(AbiParam::new(types::I64));
+        let mut func = Function::with_name_signature(UserFuncName::user(0, 0), sig);
+        // Declared before the builder borrows `func`, exactly as the lowering
+        // does (`jit.declare_func_in_func(alloc_fid, mgr.builder.func)`).
+        let fref = jit.declare_func_in_func(callee, &mut func);
+        let mut bcx = FunctionBuilderContext::new();
+        {
+            let mut b = FunctionBuilder::new(&mut func, &mut bcx);
+            let block = b.create_block();
+            b.switch_to_block(block);
+            b.seal_block(block);
+            let size = b.ins().iconst(types::I64, 24);
+            let call = b.ins().call(fref, &[size]);
+            let ptr = b.inst_results(call)[0];
+            let field = b.ins().iconst(types::I64, 7);
+            let offset = b.ins().iconst(types::I64, 8);
+            let field_addr = b.ins().iadd(ptr, offset);
+            b.ins().store(MemFlagsData::new(), field, field_addr, 0);
+            b.ins().return_(&[ptr]);
+            b.finalize(cfg);
+        }
+        func
+    }
+
+    /// PLAN_lfi.md L5's checked pass: an address the clamp did not produce is
+    /// refused by name, and the `select_spectre_guard` form the lowering really
+    /// emits is accepted — so a future `[x21, wN, uxtw]` access cannot be
+    /// introduced without the pass seeing it.
+    #[test]
+    fn the_sandbox_audit_refuses_an_unclamped_access() {
+        let jit = JITModule::new(JITBuilder::new(default_libcall_names()).unwrap());
+        let unclamped = body(false, jit.target_config());
+        let reason = audit_sandbox_addresses(&unclamped, "drifty", None)
+            .expect_err("an unclamped load is refused");
+        assert!(reason.contains("LFI-5001"), "got: {reason}");
+        assert!(reason.contains("drifty"), "got: {reason}");
+        let clamped = body(true, jit.target_config());
+        audit_sandbox_addresses(&clamped, "clamped", None).expect("the clamp satisfies the audit");
+
+        // A store is audited on its address (`args[1]`), not its value: the
+        // unclamped store is refused and the clamped one admitted, so an
+        // implementation that audits the stored value cannot pass this test.
+        let storing = storing_body(false, jit.target_config());
+        let reason = audit_sandbox_addresses(&storing, "storing", None)
+            .expect_err("an unclamped store is refused");
+        assert!(reason.contains("LFI-5001"), "got: {reason}");
+        let storing_clamped = storing_body(true, jit.target_config());
+        audit_sandbox_addresses(&storing_clamped, "storing clamped", None)
+            .expect("a store through the clamp satisfies the audit");
+        // A pointer nobody blessed is still refused: the allocator rule is an
+        // identity check, not "any call result is fine", so an address read
+        // from a bare block parameter keeps failing.
+        audit_sandbox_addresses(&unclamped, "unallocated", Some(0))
+            .expect_err("an address that is neither clamped nor allocator-produced is refused");
+    }
+
+    /// The allocator rule is an *identity* check on the callee, not "a call
+    /// result", and it is keyed by the `FuncId` the module actually bound to
+    /// `au_alloc` — so this pins the trusted producer against a synthetic
+    /// imported call without needing a live arena. Both directions matter: a
+    /// field store at `au_alloc() + 8` must be admitted (it is in-arena by
+    /// construction and never went through the clamp), and any other import's
+    /// result must still be refused.
+    #[test]
+    fn the_sandbox_audit_trusts_the_au_alloc_import_and_no_other_callee() {
+        let mut jit = JITModule::new(JITBuilder::new(default_libcall_names()).unwrap());
+        let cfg = jit.target_config();
+        let alloc = declare_import(&mut jit, "au_alloc", 1).expect("au_alloc declares");
+        let calloc = declare_import(&mut jit, "au_calloc", 1).expect("au_calloc declares");
+        let alloc_index = alloc.as_u32();
+        assert_ne!(alloc_index, calloc.as_u32(), "the imports are distinct ids");
+
+        let record = allocating_body(&mut jit, cfg, alloc);
+        audit_sandbox_addresses(&record, "record", Some(alloc_index))
+            .expect("a field store at the allocator's pointer is in-arena by construction");
+        // Neither a missing index nor a different import's id may bless it:
+        // the rule must name `au_alloc`, not "some call".
+        let reason = audit_sandbox_addresses(&record, "record", None)
+            .expect_err("without an allocator entry point nothing is trusted");
+        assert!(reason.contains("LFI-5001"), "got: {reason}");
+        audit_sandbox_addresses(&record, "record", Some(calloc.as_u32()))
+            .expect_err("a different import's id must not bless au_alloc's result");
+
+        let other = allocating_body(&mut jit, cfg, calloc);
+        let reason = audit_sandbox_addresses(&other, "other", Some(alloc_index))
+            .expect_err("au_alloc's id must not bless another import's result");
+        assert!(reason.contains("LFI-5001"), "got: {reason}");
     }
 }
 
