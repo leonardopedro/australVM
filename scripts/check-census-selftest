@@ -1,0 +1,167 @@
+#!/usr/bin/env bash
+# selftest — pins what `scripts/check-census` measures, what it exits with, and
+# the line the `census` CI job's step fails with.
+#
+# `check-census` reads its four inputs relative to its own directory's parent
+# (`scripts/check-census`, `scripts/verify-invariants`,
+# `PLAN_sota_kernel_verification.md`, `docs/data/w3/probes.tsv`), so this stages
+# those files in a scratch root and mutates the *copy* of the plan. The
+# repository's plan is never edited; a failing selftest leaves the tree exactly
+# as it was.
+#
+# Pinned:
+#   * on this tree: exit 0, seven count lines in order, an empty stderr;
+#   * a plan that quotes a `check` statement count the tree does not measure:
+#     exit 1, the six count lines still on stdout, and the exact annotation
+#     `check-census: the plan does not quote the measured census
+#     (<the quote>)` on stderr, naming the quote that drifted;
+#   * a plan that quotes the wrong number of distinct texts: exit 1 and the
+#     same prefix, annotated with *that* quote — the message names which one;
+#   * no python3 on PATH: exit 2 (the docstring's "cannot run").
+#
+# Exit 0 = every shape holds; 1 = one regressed (the message names which);
+# 2 = a tool this needs is absent, which `verify-invariants` reports as an
+# explained gap rather than a pass.
+set -u
+
+root="$(cd "$(dirname "$0")/.." && pwd)"
+script="$root/scripts/check-census"
+prefix="check-census: the plan does not quote the measured census"
+
+[ -f "$script" ] || { echo "selftest: $script does not exist" >&2; exit 2; }
+for tool in python3 mktemp diff cp grep; do
+    if ! command -v "$tool" >/dev/null 2>&1; then
+        echo "selftest: $tool is not on PATH" >&2
+        exit 2
+    fi
+done
+
+tmp="$(mktemp -d)"
+trap 'rm -rf "${tmp:-}"' EXIT
+fails=0
+fail() { echo "selftest: $*" >&2; fails=$((fails + 1)); }
+
+out="$tmp/out"
+err="$tmp/err"
+rc=0
+invoke() { # invoke <staged root>
+    # The script is bash that `exec`s python3, so it is run with bash —
+    # `python3 scripts/check-census` dies on line 1 with a SyntaxError.
+    bash "$1/scripts/check-census" >"$out" 2>"$err"
+    rc=$?
+}
+
+stage() { # stage <name> -> $tmp/<name>
+    local dir="$tmp/$1"
+    mkdir -p "$dir/scripts" "$dir/docs/data/w3"
+    cp "$root/scripts/check-census" "$dir/scripts/check-census"
+    cp "$root/scripts/verify-invariants" "$dir/scripts/verify-invariants"
+    cp "$root/PLAN_sota_kernel_verification.md" "$dir/PLAN_sota_kernel_verification.md"
+    cp "$root/docs/data/w3/probes.tsv" "$dir/docs/data/w3/probes.tsv"
+}
+
+expect_rc() { # <label> <want>
+    local label="$1" want="$2"
+    [ "$rc" = "$want" ] || fail "$label: exit $rc, wanted $want ($(tail -1 "$err"))"
+}
+expect_out() { # <label> <text>
+    local label="$1" text="$2"
+    grep -qF -- "$text" "$out" || fail "$label: stdout does not contain '$text'"
+}
+expect_err() { # <label> <text>
+    local label="$1" text="$2"
+    grep -qF -- "$text" "$err" || fail "$label: stderr does not contain '$text'"
+}
+expect_match() { # <label> <extended regex>
+    local label="$1" re="$2"
+    grep -qE -- "$re" "$out" || fail "$label: stdout matches no '$re'"
+}
+expect_absent() { # <label> <file>
+    local label="$1" file="$2"
+    [ ! -s "$file" ] || fail "$label: $(head -3 "$file" | sed 's/^/    /')"
+}
+
+# --- the real tree: measured, quoted, exit 0 --------------------------------
+invoke "$root"
+expect_rc "the real plan quotes the census" 0
+expect_absent "a green census writes nothing to stderr" "$err"
+
+# The counts move with the gate, so their shapes are pinned here and their
+# *values* are pinned by the plan (exit 0 above). The lines are what an
+# operator reads; reordering or dropping one is the regression.
+expect_match "statements is a number" '^statements  [0-9]+$'
+expect_match "distinct is a number" '^distinct    [0-9]+$'
+expect_match "table rows names its exact matches" \
+    '^table rows  [0-9]+ \([0-9]+ matched a distinct text exactly\)$'
+expect_match "probe rows names its matches" \
+    '^probe rows  [0-9]+ \([0-9]+ matched\)$'
+expect_match "covered is a number" '^covered     [0-9]+$'
+expect_match "neither is a number" '^neither     [0-9]+$'
+expect_match "by class counts every class in order" \
+    '^by class    control [0-9]+, derived [0-9]+, copy [0-9]+, tool [0-9]+, none [0-9]+$'
+
+statements="$(sed -n 's/^statements  \([0-9][0-9]*\)$/\1/p' "$out")"
+distinct="$(sed -n 's/^distinct    \([0-9][0-9]*\)$/\1/p' "$out")"
+[ -n "$statements" ] && [ -n "$distinct" ] || {
+    fail "the real tree did not print the statement and distinct counts"
+    statements=0
+    distinct=0
+}
+want_statements="$(python3 -c 'import sys; print(int(sys.argv[1]) + 1)' "$statements")"
+want_distinct="$(python3 -c 'import sys; print(int(sys.argv[1]) + 1)' "$distinct")"
+
+# --- a plan quoting the wrong statement count -------------------------------
+stage wrong-statements
+python3 - "$tmp/wrong-statements/PLAN_sota_kernel_verification.md" \
+    "$statements" "$want_statements" <<'PY' || fail "could not edit the staged plan"
+import sys
+path, was, now = sys.argv[1], sys.argv[2], sys.argv[3]
+text = open(path).read()
+quoted = f"{was} `check` statements"
+if quoted not in text:
+    sys.exit(f"the plan does not contain {quoted!r}")
+open(path, "w").write(text.replace(quoted, f"{now} `check` statements", 1))
+PY
+invoke "$tmp/wrong-statements"
+expect_rc "a wrong statement quote fails the census job" 1
+expect_out "a failing census still prints the counts" "statements  $statements"
+expect_err "the annotation names the drifted quote" \
+    "$prefix ($statements \`check\` statements)"
+[ "$(wc -l <"$err")" -eq 1 ] || fail "the annotation is one line, not $(wc -l <"$err")"
+
+# --- a plan quoting the wrong distinct-text count ---------------------------
+stage wrong-distinct
+python3 - "$tmp/wrong-distinct/PLAN_sota_kernel_verification.md" \
+    "$distinct" "$want_distinct" <<'PY' || fail "could not edit the staged plan"
+import sys
+path, was, now = sys.argv[1], sys.argv[2], sys.argv[3]
+text = open(path).read()
+quoted = f"{was} distinct texts"
+if quoted not in text:
+    sys.exit(f"the plan does not contain {quoted!r}")
+open(path, "w").write(text.replace(quoted, f"{now} distinct texts", 1))
+PY
+invoke "$tmp/wrong-distinct"
+expect_rc "a wrong distinct quote fails the census job" 1
+expect_err "the annotation names the distinct quote, not the first one" \
+    "$prefix ($distinct distinct texts)"
+
+# --- exit 2: python3 is not on PATH ----------------------------------------
+# Everything before the interpreter check is `dirname` plus shell builtins, so
+# a PATH holding bash and dirname is a real "cannot run" and not a crash.
+mkdir -p "$tmp/bin"
+for tool in bash dirname; do
+    ln -s "$(command -v "$tool")" "$tmp/bin/$tool" || fail "could not link $tool"
+done
+env PATH="$tmp/bin" "$tmp/bin/bash" "$root/scripts/check-census" \
+    >"$out" 2>"$err"
+rc=$?
+expect_rc "no python3 is a cannot-run" 2
+expect_err "no python3 says how to supply it" "needs python3"
+expect_absent "a cannot-run prints no counts" "$out"
+
+if [ "$fails" -ne 0 ]; then
+    echo "selftest: $fails census shape(s) regressed" >&2
+    exit 1
+fi
+echo "selftest: check-census counts, exit statuses and failure annotation hold"
