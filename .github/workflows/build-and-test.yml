@@ -534,6 +534,15 @@ jobs:
       - name: the plan quotes the gate's measured census
         run: bash scripts/check-census
 
+      # The check above reports drift with one stderr line, and that line is the
+      # whole annotation an operator reads from this job. The selftest stages
+      # the check's four inputs in a scratch root and pins that line, the
+      # 0/1/2 exit statuses and the count-line shapes, so a reworded message or
+      # an exit status that reads like "nothing to do" fails here in seconds.
+      # It needs nothing but python3, which the hosted image has.
+      - name: the census selftest pins its counts, exit statuses and annotation
+        run: bash scripts/check-census-selftest
+
   # ── Cranelift JIT + safestos integration stack ────────────────────
   # H1 (PLAN_HARNESS): maintenance-invariant gate. Requires the sibling
   # unfer checkout (the gate cross-checks the symbol census against unfer_ffi).
