@@ -237,10 +237,9 @@ fn forbid_supervisor_calls(view: &CellView<'_>, arch: &str) -> Result<(), String
                     let fallthrough = (index + 1 < words.len()).then_some(index + 1);
                     match branch_target(word, index * 4) {
                         Some((target, name)) => {
-                            let lands = (target >= 0
-                                && (target as usize) < code.len()
-                                && target % 4 == 0)
-                                .then_some(target as usize / 4);
+                            let lands =
+                                (target >= 0 && (target as usize) < code.len() && target % 4 == 0)
+                                    .then_some(target as usize / 4);
                             match name {
                                 "b" | "bl" => lands.into_iter().collect(),
                                 _ => lands.into_iter().chain(fallthrough).collect(),
@@ -249,7 +248,10 @@ fn forbid_supervisor_calls(view: &CellView<'_>, arch: &str) -> Result<(), String
                         None if matches!(
                             word & 0xFFFF_FC1F,
                             0xD61F_0000 | 0xD63F_0000 | 0xD65F_0000
-                        ) => Vec::new(),
+                        ) =>
+                        {
+                            Vec::new()
+                        }
                         None => fallthrough.into_iter().collect(),
                     }
                 })
@@ -959,13 +961,7 @@ mod tests {
         // `mov x5, x21`; `cbz x0, +8`; `mov x5, x0`; `br x5`: the two arms
         // disagree about x5 at the join, so nothing is proven and the branch
         // is admitted — the merge is an intersection, not a union.
-        let words = vec![
-            BTI_C,
-            0xAA15_03E5,
-            0xB400_0040,
-            0xAA00_03E5,
-            0xD61F_00A0,
-        ];
+        let words = vec![BTI_C, 0xAA15_03E5, 0xB400_0040, 0xAA00_03E5, 0xD61F_00A0];
         let doc = avce(
             "aarch64",
             vec![AvceFn {
