@@ -636,28 +636,9 @@ jobs:
           fi
           exit $status
 
-      # The plan's "which checks have no measured failure" paragraph quotes
-      # this script's output, and the paragraph went stale twice in one day
-      # (once when the gate grew past 382 statements, once after the ci-logs
-      # check) because re-measuring it was a manual `make check-census`. A
-      # check added or reworded without the paragraph re-quoted now fails
-      # here, under its own name, with the measured numbers in the log — and
-      # as an annotation too, since a failed step's log answers 403 for this
-      # repository (see the gate step above). It reads only the tree, so it
-      # needs no build, no token and no network.
-      - name: gate check census (the plan's quote is current)
-        run: |
-          set +e
-          out=$(nix develop "git+file://$PWD#ocaml" -c bash scripts/check-census 2>&1)
-          status=$?
-          printf '%s\n' "$out"
-          if [ $status -ne 0 ]; then
-            reason=$(printf '%s\n' "$out" | head -n 10 |
-              sed 's/%/%25/g' |
-              awk '{printf "%s%s", (NR>1?"%0A":""), $0}')
-            echo "::error title=check-census failed (exit $status)::$reason"
-          fi
-          exit $status
+      # The plan's census quote is re-measured by the dedicated `census` job
+      # above, which needs neither a build nor the nix shell; this job does not
+      # repeat it.
 
       # The capability lane is NOT run here yet. It was tried in the shell that
       # built the bridge (run `47292689780`, step 10) and HAR02 came back
