@@ -312,7 +312,7 @@ lane as required cases, so neither can silently shrink:
 |---|---|---|
 | `SUITE_UMBRELLA_CLI` | `cargo test --test cli` (U03 grammar, exit contracts, JSON, non-UTF-8 path) | 9 |
 | `SUITE_UMBRELLA_ENTRY` | `cargo test --test entry` (U04 strict entry from the umbrella side) | 12 |
-| `SUITE_UMBRELLA_DRIVER` | `cargo test --bin umbrella` (U15/UR17: a panicked entry is an error; a real `i64::MIN` is a result) | 2 |
+| `SUITE_UMBRELLA_DRIVER` | `cargo test --bin umbrella` (U15/UR17: a panicked entry is an error; a real `i64::MIN` is a result; a relative `--cratedir` is resolved before cargo sees it) | 3 |
 | `SUITE_UMBRELLA_CARGO` | `cargo test --test cargo_select` (U05 selection and explicit build options over a real fixture-workspace stream) | 5 |
 | `SUITE_ADAPTERS` | `cargo test --lib adapters --release` in `safestos/adapter-rt` (U11 scalar word encoding; U10b moved the module and its tests here) | 9 |
 | `SUITE_SCALAR_ABI` | `cargo test --test scalar_abi --release` (U11 scalar encoding across the C ABI) | 6 |
@@ -4932,3 +4932,40 @@ the crate's four binaries, not one.
 installs that day's nightly, so a future Miri tightening is the weekly lane's to
 report. The `worker_ipc` and `fuzz_frames` cases were not changed and are only
 covered by the lane run above.
+
+## The nightly gate's umbrella pin and the drift-control case bound (2026-12-10)
+
+The `Nightly gate` run on `7ae7c3d` (run `48477893319`) failed two of its jobs,
+and neither log is readable without admin rights, so both were reproduced from
+the tree.
+
+**`umbrella-fast-lanes`: a stale pinned count.** The annotation the workflow
+publishes named it exactly: `SUITE_UMBRELLA_DRIVER ran 3 tests, pinned 2`. The
+third `--bin umbrella` test is the relative `--cratedir` resolution the installed
+adapter-runtime fix added (`umbrella/src/main.rs`), so the suite's behaviour was
+right and only the pin was behind. Measured here: `python3
+scripts/test-umbrella --case SUITE_UMBRELLA_DRIVER --strict` → **1 pass, 3
+passed**. The pin is 3 (`scripts/test-umbrella` and the pinned-total table
+above).
+
+**`drift-controls`: the case bound had fallen below one gate run.** Thirteen
+cases failed with `the gate run produced no summary line`, which is what an exit
+124 looks like — `timeout` truncates the log before the gate's
+`verify-invariants: …` summary — and the sweep's own line said so:
+`[FAIL] Phase D: slot_layout.mm0 states its theory coverage` on a run that had
+been terminated, not refused. Reproduced: the same case under the 900 s bound
+was killed at 900 s (`gate: Terminated (exit 124)`), and under a raised bound the
+same case **finished and held at 953 s** on a 2-core host, with the gate printing
+`268 passed, 13 explained gap(s), 9 failed` for the drifted copy. The 900 s bound
+came from a 222 s measurement on a 12-core host (2026-12-07); the gate has since
+grown (the tier-0 merge added 321 lines to `scripts/verify-invariants` and more
+corpus work), so the bound now sits below a healthy run. It is **2400 s** (~2.5x
+the measurement), and the workflow and `Makefile` comments that quoted 900 s were
+updated with it.
+
+**Limit:** the nightly workflow is `schedule`/`workflow_dispatch` only, and no
+token is available here, so the fix is verified locally (one case, 953 s, held)
+and the next scheduled slot is what confirms the full sweep. The 15-case sweep's
+step (150 min) and job (240 min) caps are unchanged: at ~1000 s per case and four
+concurrent gate runs, four waves are ~67 min, so the case bound was the binding
+one.
