@@ -18,6 +18,11 @@
 #   * `--job` selects by substring and fetches that job's log even when it is
 #     green (a green job's log is how a passing step's evidence is read);
 #   * `--run` does not list runs first;
+#   * the jobs list follows `total_count` across pages: a run whose jobs need
+#     `jobs.json` and `jobs-2.json` prints both pages' jobs (byte-exact), a job
+#     from page 2 is selectable by `--job`, and a page 1 whose `total_count` is
+#     already met stops there — the pagination is the API's count, not "always
+#     read a second page";
 #   * exit 2 for "cannot run": no token, a repo without OWNER/NAME, an
 #     unreadable or unparsable fixture;
 #   * exit 64 for a usage error (argparse's own 2 would read as "cannot run");
@@ -179,6 +184,69 @@ EOT
 invoke "$tmp/fx" --run 900 --no-logs
 expect_rc "--run is green" 0
 expect_golden "the --run shape (no listing)" "$tmp/run.expect"
+
+# --- jobs pagination: `total_count` decides the pages ----------------------
+# `jobs_of` asks for page 2 only while the jobs it has number fewer than the
+# API's `total_count`, so a run above one page is exactly what this pins.
+page1='{"total_count": 3, "jobs": [
+ {"id": 501, "name": "verify-invariants", "status": "completed", "conclusion": "failure",
+  "steps": [{"name": "checkout", "status": "completed", "conclusion": "success"},
+            {"name": "run the gate", "status": "completed", "conclusion": "failure"}]},
+ {"id": 502, "name": "jit-stack", "status": "completed", "conclusion": "success",
+  "steps": [{"name": "checkout", "status": "completed", "conclusion": "success"}]}
+]}'
+page2='{"total_count": 3, "jobs": [
+ {"id": 503, "name": "census", "status": "completed", "conclusion": "success",
+  "steps": [{"name": "the plan quotes the measured census", "status": "completed", "conclusion": "success"}]}
+]}'
+mkf paged
+write paged/run.json "$run900"
+write paged/jobs.json "$page1"
+write paged/jobs-2.json "$page2"
+write paged/log-503.txt 'census: the plan quotes the measured census'
+
+cat >"$tmp/paged.expect" <<'EOT'
+run 900  Build and Test  push  31166ad5a123  completed/failure  master  2026-12-10T11:00:00Z
+
+=== job 501  verify-invariants  [failure]
+         success  checkout
+         failure  run the gate
+
+=== job 502  jit-stack  [success]
+         success  checkout
+
+=== job 503  census  [success]
+         success  the plan quotes the measured census
+EOT
+invoke "$tmp/paged" --run 900 --no-logs
+expect_rc "a two-page jobs list is green" 0
+expect_golden "the two-page table keeps page 2's job" "$tmp/paged.expect"
+
+cat >"$tmp/paged-job.expect" <<'EOT'
+run 900  Build and Test  push  31166ad5a123  completed/failure  master  2026-12-10T11:00:00Z
+
+=== job 503  census  [success]
+         success  the plan quotes the measured census
+--- log 503 census
+census: the plan quotes the measured census
+EOT
+invoke "$tmp/paged" --run 900 --job census
+expect_rc "--job selects a job from page 2" 0
+expect_golden "a page-2 job's log is fetched" "$tmp/paged-job.expect"
+
+# The control: page 1 already reports every job, and no page-2 fixture exists.
+# Reading page 2 anyway would exit 2 on the missing file, so exit 0 with no
+# `census` job is what shows the stop is `total_count` and not a fixed count.
+mkf paged-one
+write paged-one/run.json "$run900"
+write paged-one/jobs.json '{"total_count": 2, "jobs": [
+ {"id": 501, "name": "verify-invariants", "status": "completed", "conclusion": "failure", "steps": []},
+ {"id": 502, "name": "jit-stack", "status": "completed", "conclusion": "success", "steps": []}
+]}'
+invoke "$tmp/paged-one" --run 900 --no-logs
+expect_rc "a satisfied total_count needs no page 2" 0
+expect_out "page 1 is printed" "=== job 501  verify-invariants  [failure]"
+expect_no_out "no page 2 is read" "=== job 503"
 
 # --- exit 2: cannot run ----------------------------------------------------
 invoke_nodir --run 900
