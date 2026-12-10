@@ -18,6 +18,11 @@ Two facts about the job's shape, because they explain most "nothing ran" reads:
   without admin rights. A step publishes at most ten annotations, so a job
   showing ten may have dropped more — the census in `avm-pkg` is written for
   that cap, and for the tier-0 jobs the ten are the failure signatures below.
+  Exit 0 is "every job green or skipped", 1 is red or unfinished, and 2 means
+  nothing could be judged (an unreadable answer), which is never a green run.
+  The reader's printed shapes are pinned offline by
+  `scripts/pkg-termux-avm-triage-selftest` (fixtures via `--fixtures DIR`, no
+  token, no network), which `scripts/verify-invariants` runs.
 - The two build jobs run in different runners: tier 0 inside the pinned
   `ghcr.io/termux/package-builder` image, the audit on a plain `ubuntu-latest`
   that only sees the uploaded `.deb`s. A failure in the second cannot be caused

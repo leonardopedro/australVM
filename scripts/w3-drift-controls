@@ -133,12 +133,16 @@ JOBS="${W3_DRIFT_JOBS:-1}"
 # case never sees another case's files or the gate's `mktemp -d` results.
 # A case is one whole gate run, so a gate that never finishes used to hang the
 # whole sweep — and with it `make test` and the concurrency group it holds. The
-# bound is per case: measured 2026-12-07, one run is 222 s on a 12-core host, and
-# two concurrent runs cost the same 222/224 s, so `W3_DRIFT_CASE_TIMEOUT` (900 s
-# by default, ~4x the measurement) only ever fires on a run that is not
-# progressing. `timeout` exits 124, which is not the exit 1 a control expects, so
-# a timed-out case fails *as that case*, by name, instead of stopping the sweep.
-W3_DRIFT_CASE_TIMEOUT="${W3_DRIFT_CASE_TIMEOUT:-900}"
+# bound is per case and it has to clear the gate's real cost, or it kills healthy
+# runs: 900 s did exactly that (measured 2026-12-10 — the same case run with a
+# raised bound finished and held at 953 s on a 2-core host, one minute past the
+# old bound, and the nightly gate's 13 terminated cases all read "produced no
+# summary line" because exit 124 truncates the log before the gate's summary).
+# `W3_DRIFT_CASE_TIMEOUT` is 2400 s by default, ~2.5x that measurement, so it
+# only ever fires on a run that is not progressing. `timeout` exits 124, which is
+# not the exit 1 a control expects, so a timed-out case fails *as that case*, by
+# name, instead of stopping the sweep.
+W3_DRIFT_CASE_TIMEOUT="${W3_DRIFT_CASE_TIMEOUT:-2400}"
 case_timeout() {
     if command -v timeout >/dev/null 2>&1; then
         timeout "$W3_DRIFT_CASE_TIMEOUT" "$@"

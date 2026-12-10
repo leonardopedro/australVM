@@ -15,9 +15,11 @@
 # descriptor golden and the U30 inventory still run in `build-and-test.yml`,
 # and `umbrella-cross-target` keeps its own job there.
 #
-# Bounds are unchanged: `W3_DRIFT_CASE_TIMEOUT` (900 s) per gate run inside the
-# sweep names the stuck case, the sweep's step 150 min / job 240 min, and the
-# lane job 180 min.
+# Bounds: `W3_DRIFT_CASE_TIMEOUT` (2400 s) per gate run inside the sweep names
+# the stuck case, the sweep's step 150 min / job 240 min, and the lane job 180
+# min. The case bound was 900 s and cut healthy runs: run 48477893319
+# (2026-12-10) failed 13 cases with "produced no summary line" after the same
+# gate, run with a raised bound on a 2-core host, finished and held at 953 s.
 #
 # Two slots, twelve hours apart, at :17 and :37 rather than :00. GitHub's
 # `schedule` event is delayed "during periods of high loads … the start of every

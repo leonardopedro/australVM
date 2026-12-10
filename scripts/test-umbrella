@@ -460,10 +460,13 @@ SUITES = {
     # private `run_entry`, so these two pin the sentinel/error distinction at
     # the place the binary decides it: a panicked entry is an error, a real
     # `i64::MIN` domain value is still a result.
+    # The third test is the relative `--cratedir` resolution the installed
+    # adapter runtime fix added (`main.rs`); the pin is the measured total, and
+    # the nightly gate caught it stale before this line did.
     "SUITE_UMBRELLA_DRIVER": (
         os.path.join(ROOT, "umbrella", "Cargo.toml"),
         ["--bin", "umbrella"],
-        2,
+        3,
         False,
     ),
     # U25 item 2: `scripts/install-umbrella` stages a prefix, the test moves it

@@ -20,6 +20,12 @@ No token is needed: the job list and the annotation endpoints are public for a
 public repository. `GH_TOKEN`/`GITHUB_TOKEN` is used when it is set, which a
 private repository needs.
 
+`--fixtures DIR` replays the same run from JSON files instead of the network,
+which is how `scripts/pkg-termux-avm-triage-selftest` pins the printed shapes:
+`run.json`, `jobs.json`, `runs.json` (the latest-dispatch lookup) and
+`annotations-<job id>.json` are read from DIR. The rendering, the verdicts and
+the exit statuses are the same code paths; only `get` differs.
+
 Exit status: 0 the run finished and every job is success or skipped; 1 the run
 is unfinished or a job is red; 2 a usage/network/API error (nothing was judged).
 """
@@ -39,7 +45,20 @@ WORKFLOW = "pkg-termux-avm.yml"
 ANNOTATION_CAP = 10
 
 
-def get(url, token):
+class ApiError(Exception):
+    """Nothing was judged: the answer needed to judge the run is missing."""
+
+
+def get(url, token, fixtures=None, fixture=None):
+    if fixtures is not None:
+        path = os.path.join(fixtures, fixture or os.path.basename(url))
+        try:
+            with open(path, encoding="utf-8") as f:
+                return json.load(f)
+        except OSError as e:
+            raise ApiError("cannot read fixture %s: %s" % (path, e.strerror or e))
+        except ValueError as e:
+            raise ApiError("fixture %s is not JSON: %s" % (path, e))
     req = urllib.request.Request(url, headers={"Accept": "application/vnd.github+json"})
     if token:
         req.add_header("Authorization", "Bearer " + token)
@@ -49,34 +68,32 @@ def get(url, token):
             return json.load(r)
     except urllib.error.HTTPError as e:
         detail = e.read().decode("utf-8", "replace").strip()
-        raise SystemExit(
-            "triage: %s answered HTTP %d: %s" % (url, e.code, detail or e.reason)
-        )
+        raise ApiError("%s answered HTTP %d: %s" % (url, e.code, detail or e.reason))
     except urllib.error.URLError as e:
-        raise SystemExit("triage: cannot reach %s: %s" % (url, e.reason))
+        raise ApiError("cannot reach %s: %s" % (url, e.reason))
 
 
-def latest_dispatch_run(repo, token):
+def latest_dispatch_run(repo, token, fixtures):
     url = "%s/repos/%s/actions/workflows/%s/runs?event=workflow_dispatch&per_page=1" % (
         API,
         repo,
         WORKFLOW,
     )
-    runs = get(url, token).get("workflow_runs", [])
+    runs = get(url, token, fixtures, "runs.json").get("workflow_runs", [])
     if not runs:
-        raise SystemExit(
-            "triage: no workflow_dispatch run of %s on %s has ever been recorded"
+        raise ApiError(
+            "no workflow_dispatch run of %s on %s has ever been recorded"
             % (WORKFLOW, repo)
         )
     return runs[0]
 
 
-def run(repo, run_id, token):
+def run(repo, run_id, token, fixtures):
     if run_id is None:
-        r = latest_dispatch_run(repo, token)
+        r = latest_dispatch_run(repo, token, fixtures)
         run_id = r["id"]
     else:
-        r = get("%s/repos/%s/actions/runs/%s" % (API, repo, run_id), token)
+        r = get("%s/repos/%s/actions/runs/%s" % (API, repo, run_id), token, fixtures, "run.json")
     status, conclusion = r.get("status"), r.get("conclusion")
     print(
         "run %s  %s/%s  %s on %s  %s"
@@ -95,15 +112,15 @@ def run(repo, run_id, token):
     return run_id, status, conclusion
 
 
-def jobs(repo, run_id, token):
+def jobs(repo, run_id, token, fixtures):
     url = "%s/repos/%s/actions/runs/%s/jobs?per_page=100" % (API, repo, run_id)
-    found = get(url, token).get("jobs", [])
+    found = get(url, token, fixtures, "jobs.json").get("jobs", [])
     if not found:
-        raise SystemExit("triage: run %s lists no jobs yet" % run_id)
+        raise ApiError("run %s lists no jobs yet" % run_id)
     return found
 
 
-def annotations(repo, job_id, token):
+def annotations(repo, job_id, token, fixtures):
     # A job id is a check-run id, and the annotations are read through the
     # repository-scoped endpoint: the unscoped `/check-runs/<id>/annotations`
     # answers 404 for a public repo's run (measured 2026-12-10 on job
@@ -111,8 +128,8 @@ def annotations(repo, job_id, token):
     # taken at face value.
     url = "%s/repos/%s/check-runs/%s/annotations" % (API, repo, job_id)
     try:
-        body = get(url, token)
-    except SystemExit as e:
+        body = get(url, token, fixtures, "annotations-%s.json" % job_id)
+    except ApiError as e:
         print("    cannot read annotations: %s" % e)
         return []
     # This endpoint answers a bare list (the check-runs object form is the one
@@ -129,12 +146,22 @@ def main():
         default=os.environ.get("REPO", "leonardopedro/australVM"),
         help="OWNER/NAME (default: $REPO, else leonardopedro/australVM)",
     )
+    p.add_argument(
+        "--fixtures",
+        metavar="DIR",
+        help="read each API answer from DIR (offline replay; no token, no network)",
+    )
     a = p.parse_args()
     token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
-    run_id, status, _conclusion = run(a.repo, a.run, token)
+    try:
+        run_id, status, _conclusion = run(a.repo, a.run, token, a.fixtures)
+        found = jobs(a.repo, run_id, token, a.fixtures)
+    except ApiError as e:
+        print("triage: %s" % e, file=sys.stderr)
+        return 2
 
     red = []
-    for j in jobs(a.repo, run_id, token):
+    for j in found:
         print("\njob %s: %s/%s" % (j.get("name"), j.get("status"), j.get("conclusion") or "-"))
         for s in j.get("steps") or []:
             mark = s.get("conclusion") or s.get("status")
@@ -143,7 +170,7 @@ def main():
         if j.get("conclusion") not in ("success", "skipped"):
             red.append(j)
     for j in red:
-        ann = annotations(a.repo, j["id"], token)
+        ann = annotations(a.repo, j["id"], token, a.fixtures)
         if not ann:
             print("\n  %s: no annotations published (read the step name above)" % j.get("name"))
             continue
