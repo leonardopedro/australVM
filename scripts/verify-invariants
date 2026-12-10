@@ -5526,13 +5526,16 @@ check_py "pkg: the two-root job's work-root assertions refuse every drift" \
 # scripts must be counted and skipped, and a bundle with no package must be
 # refused rather than publish an empty audit. The refusal assertions were
 # mutation-tested — `|| true` on the audit, and dropping the empty-bundle
-# check, each make it fail. Exit 2 is an absent `dpkg-deb`/`avm-pkg`, which is
-# a gap, not a pass. There are two ways to be unexercisable and the gap used to
-# assert both at once ("dpkg-deb or avm-pkg absent"), so it quoted neither: it
-# named an absent tool while a 2026-12-07 build without the `audit` subcommand
-# sat on disk and answered the dispatch with a usage dump. The script now probes
-# the binary's `help` listing for the subcommand and exits 2 with the real
-# reason, and the gap quotes that line.
+# check, each make it fail. Exit 2 means the row could not be exercised, which
+# is a gap, not a pass. There are several ways to be unexercisable and the gap
+# used to assert all of them at once ("dpkg-deb or avm-pkg absent"), so it
+# quoted none: it named an absent tool while a 2026-12-07 build without the
+# `audit` subcommand sat on disk and answered the dispatch with a usage dump.
+# The script now probes the binary's `help` listing for the subcommand, and —
+# because the binary is this tree's build artifact — rebuilds it when it is
+# missing or predates `audit`, so the commonest form of that gap repairs itself.
+# Exit 2 is what is left after trying: no cargo, a failed build, a `help` still
+# without `audit`, or no locatable `dpkg-deb`. The gap quotes the script's line.
 #
 # `dpkg-deb` is not in the devshell, so this locates it rather than requiring a
 # caller to prepend it to PATH: a store copy first, then `nix build` of the

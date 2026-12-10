@@ -6,14 +6,20 @@
 # same code over a synthetic `.deb` (`dpkg-deb --build`) whose answer is known:
 # a host ELF must be refused under `android-aarch64`, and a payload of scripts
 # must be counted and skipped rather than refused. Two things have to be there
-# for either: `dpkg-deb`, and an `avm-pkg` that implements `audit`. Either one
-# missing — including a build older than the subcommand — and `selftest` exits 2
-# with the reason, which `verify-invariants` reports as an explained gap instead
-# of a pass.
+# for either: `dpkg-deb`, and an `avm-pkg` that implements `audit`. The binary is
+# this tree's build artifact, so a missing or superseded one is rebuilt here
+# rather than reported: only a tree that cannot produce it at all — no cargo, a
+# failed build, or a `help` that still lacks `audit` afterwards — makes
+# `selftest` exit 2 with the reason, which `verify-invariants` reports as an
+# explained gap instead of a pass.
 #
 #   pkg-tier0-audit extract --debs DIR --payload DIR --avm PATH [--profile NAME]
 #   pkg-tier0-audit selftest [--avm PATH]
 set -eu
+
+# The candidates and the build are anchored at the checkout this script lives in,
+# so the script works from any cwd; a `--avm` path stays relative to the caller's.
+root="$(cd "$(dirname "$0")/.." && pwd)"
 
 usage() {
     # Matched by shape, not by line number: the synopsis lines are the ones
@@ -40,24 +46,55 @@ while [ $# -gt 0 ]; do
     esac
 done
 
+# The binary is a build artifact of this tree, so its absence is repaired rather
+# than reported. `-j 2` because a cold build here is large enough to exhaust a
+# 30 GiB host at default parallelism, and `--manifest-path` so the build does not
+# depend on the caller's cwd. The profile follows the binary that was stale; a
+# missing one is built debug, which judges an ELF exactly as well.
+build_avm() {
+    command -v cargo >/dev/null 2>&1 || {
+        echo "pkg-tier0-audit: no cargo to build avm-pkg with; the tier-0 audit was not exercised" >&2
+        exit 2
+    }
+    local manifest="$root/safestos/pkg/Cargo.toml"
+    if [ "${avm##*/target/}" = "release/avm-pkg" ]; then
+        cargo build -j "${AVM_BUILD_JOBS:-2}" --release -p avm-cli --manifest-path "$manifest"
+    else
+        cargo build -j "${AVM_BUILD_JOBS:-2}" -p avm-cli --manifest-path "$manifest"
+    fi || {
+        echo "pkg-tier0-audit: cargo build of avm-pkg failed; the tier-0 audit was not exercised" >&2
+        exit 2
+    }
+}
+
 # The built binary, named once: the workflow passes it, and the selftest falls
 # back to whichever build this checkout has (a release build is what the job
-# uses; a debug one is enough to judge an ELF).
+# uses; a debug one is enough to judge an ELF), building one when there is none.
 resolve_avm() {
     if [ -n "$avm" ]; then
         [ -x "$avm" ] || { echo "pkg-tier0-audit: --avm $avm is not executable" >&2; exit 2; }
         return
     fi
+    if ! find_avm; then
+        build_avm
+        find_avm || {
+            echo "pkg-tier0-audit: the avm-pkg build left no binary under $root/safestos/pkg/target" >&2
+            exit 2
+        }
+    fi
+}
+
+find_avm() {
+    local candidate
     for candidate in \
-        safestos/pkg/target/release/avm-pkg \
-        safestos/pkg/target/debug/avm-pkg; do
+        "$root/safestos/pkg/target/release/avm-pkg" \
+        "$root/safestos/pkg/target/debug/avm-pkg"; do
         if [ -x "$candidate" ]; then
             avm="$candidate"
-            return
+            return 0
         fi
     done
-    echo "pkg-tier0-audit: no avm-pkg binary (build it, or pass --avm)" >&2
-    exit 2
+    return 1
 }
 
 # Presence is not capability. A binary built before the `audit` subcommand
@@ -66,11 +103,16 @@ resolve_avm() {
 # absent tool while a stale build sat on disk. `help` lists the implemented
 # commands and opens no store, so it is the probe: it costs one process, creates
 # nothing, and stays right for a build that predates `help` itself (that one
-# answers the usage too, and so is diagnosed as stale here).
+# answers the usage too, and so is diagnosed as stale and rebuilt here).
 require_audit() {
+    if "$avm" help 2>/dev/null | grep -q '^  audit '; then
+        return
+    fi
+    echo "pkg-tier0-audit: $avm predates the 'audit' subcommand; rebuilding it" >&2
+    build_avm
     if ! "$avm" help 2>/dev/null | grep -q '^  audit '; then
-        echo "pkg-tier0-audit: $avm is a stale build without the 'audit' subcommand;" \
-            "rebuild it with: cargo build -p avm-cli --manifest-path safestos/pkg/Cargo.toml" >&2
+        echo "pkg-tier0-audit: $avm still has no 'audit' subcommand after a rebuild;" \
+            "the tier-0 audit was not exercised" >&2
         exit 2
     fi
 }
