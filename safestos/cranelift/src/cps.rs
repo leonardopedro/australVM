@@ -14,17 +14,18 @@ thread_local! {
     static SELF_TAIL: RefCell<Option<(Block, Vec<String>)>> = const { RefCell::new(None) };
 }
 
-// PLAN_lfi.md L2: the fuel counter of the function currently being emitted.
-// `None` is the historic unmetered path, and it must stay byte-identical: the
-// W5 object digest is pinned against it. A budget is opt-in per compile
-// (`AVM_FUEL_BUDGET`, or the host's `set_fuel_budget`), and only then is a
-// decrement inserted at loop back edges and self-tail restarts.
+// PLAN_lfi.md L2: whether this compile meters at all. `false` is the historic
+// unmetered path, and it must stay byte-identical: the W5 object digest is
+// pinned against it. A budget is opt-in per compile (`AVM_FUEL_BUDGET`, or the
+// host's `set_fuel_budget`), and only then is a step inserted at loop back
+// edges, self-tail restarts and calls.
 thread_local! {
-    static FUEL: RefCell<Option<Variable>> = const { RefCell::new(None) };
-    // L2: the budget shared by every function in this thread. The per-function
-    // SSA counter bounds a loop; this one bounds a *chain* of calls, which the
-    // SSA counter cannot see because each callee gets a fresh function frame.
-    // Every call spends it, tail or not. `None` means unmetered.
+    static METERED: Cell<bool> = const { Cell::new(false) };
+    // L2: the one budget an entry's work comes out of. Every call spends it,
+    // tail or not, and so does every loop turn (`emit_fuel_step`); a
+    // per-function counter would bound each function's loop separately and so
+    // allow `calls × per-function budget` steps in one entry. `None` means
+    // unmetered.
     static GLOBAL_FUEL: RefCell<Option<i64>> = const { RefCell::new(None) };
     // L3: a hosted module compiles with checked memory only. Raw `Deref`
     // (0x20), `Store` (0x30), `__slot_get` and `__deref` are refused, so a
@@ -53,15 +54,18 @@ pub fn set_global_fuel(budget: Option<i64>) {
     GLOBAL_FUEL.with(|slot| *slot.borrow_mut() = budget);
 }
 
-/// The runtime half of the shared budget: one decrement per call.
-/// Returning when the budget is exhausted would let a guest recurse forever
-/// one call per decrement, so exhaustion aborts.
+/// The runtime half of the shared budget: one decrement per metered step,
+/// whether that step is a call or a loop turn.
+/// Returning when the budget is exhausted would let a guest keep running one
+/// step per decrement, so exhaustion aborts. The message has no call/loop
+/// suffix on purpose: one counter means one diagnosis, and it cannot say
+/// which kind of step was the last one.
 pub fn global_fuel_step() {
     GLOBAL_FUEL.with(|slot| {
         let mut left = slot.borrow_mut();
         if let Some(n) = *left {
             if n <= 0 {
-                eprintln!("Austral: Fuel budget exhausted (calls)");
+                eprintln!("Austral: Fuel budget exhausted");
                 std::process::abort();
             }
             *left = Some(n - 1);
@@ -1138,10 +1142,9 @@ impl<'a, 'b> BlockManager<'a, 'b> {
     }
 
     /// L2: one shared-budget step before a call. Emitted only when this
-    /// compile is metered (the same condition that installed the SSA fuel
-    /// counter), so the unmetered path stays byte-identical.
+    /// compile is metered, so the unmetered path stays byte-identical.
     fn emit_global_fuel_step<M: Module>(&mut self, jit: &mut M) -> Result<(), String> {
-        let metered = FUEL.with(|slot| slot.borrow().is_some());
+        let metered = METERED.with(|flag| flag.get());
         if !metered {
             return Ok(());
         }
@@ -1167,40 +1170,15 @@ impl<'a, 'b> BlockManager<'a, 'b> {
         }
     }
 
-    /// One metered step: decrement the fuel SSA value and branch to a trap
-    /// block when it reaches zero. The trap block calls the runtime's
-    /// `au_fuel_exhausted` (which aborts with a stable message) and then
-    /// traps, so the verifier sees a terminated block even though the call
-    /// is expected never to return. With no budget installed this emits
-    /// nothing, keeping the historic code path byte-identical.
+    /// L2: one metered step at a loop back edge or a self-tail restart. It is
+    /// the *same* shared counter a call spends, so an entry's loop turns and
+    /// its calls come out of one budget. It used to decrement a per-function
+    /// SSA value, which bounded each function's loop on its own and therefore
+    /// allowed `calls × per-function budget` steps in one entry — the product
+    /// the shared budget exists to remove. Exhaustion aborts inside
+    /// `au_fuel_step`, so the trap is the same SIGABRT a call overrun gets.
     fn emit_fuel_step<M: Module>(&mut self, jit: &mut M) -> Result<(), String> {
-        let fuel = FUEL.with(|slot| *slot.borrow());
-        let Some(var) = fuel else {
-            return Ok(());
-        };
-        let one = self.builder.ins().iconst(types::I64, 1);
-        let old = self.builder.use_var(var);
-        let next = self.builder.ins().isub(old, one);
-        self.builder.def_var(var, next);
-        let zero = self.builder.ins().iconst(types::I64, 0);
-        let exhausted = self
-            .builder
-            .ins()
-            .icmp(IntCC::SignedLessThanOrEqual, next, zero);
-        let trap_block = self.create_block();
-        let ok_block = self.create_block();
-        self.builder
-            .ins()
-            .brif(exhausted, trap_block, &[], ok_block, &[]);
-        self.switch_to_block(trap_block);
-        let fid = declare_import(jit, "au_fuel_exhausted", 0)?;
-        let fref = jit.declare_func_in_func(fid, self.builder.func);
-        self.builder.ins().call(fref, &[]);
-        self.builder
-            .ins()
-            .trap(cranelift::codegen::ir::TrapCode::unwrap_user(1));
-        self.switch_to_block(ok_block);
-        Ok(())
+        self.emit_global_fuel_step(jit)
     }
 
     fn ensure_terminated(&mut self, merge_block: Option<Block>) {
@@ -2591,17 +2569,9 @@ pub fn compile_cps_to_clif_checked<M: Module>(
                 vars.insert(pname, var);
             }
 
-            // L2: install this function's fuel counter. Zero leaves
-            // `CURRENT_FUEL` as `None`, so no instruction is emitted and the
-            // pinned unmetered path is untouched.
-            if budget > 0 {
-                let fuel_var = mgr.builder.declare_var(types::I64);
-                let initial = mgr.builder.ins().iconst(types::I64, budget);
-                mgr.builder.def_var(fuel_var, initial);
-                FUEL.with(|slot| *slot.borrow_mut() = Some(fuel_var));
-            } else {
-                FUEL.with(|slot| *slot.borrow_mut() = None);
-            }
+            // L2: switch metering on for this function's body. Zero emits no
+            // instruction at all, so the pinned unmetered path is untouched.
+            METERED.with(|flag| flag.set(budget > 0));
 
             // A restart block so a tail self call can jump back instead of
             // recursing (see `self_tail_target`). Only when the body really
@@ -2631,7 +2601,7 @@ pub fn compile_cps_to_clif_checked<M: Module>(
             if restart_block.is_some() {
                 SELF_TAIL.with(|slot| *slot.borrow_mut() = None);
             }
-            FUEL.with(|slot| *slot.borrow_mut() = None);
+            METERED.with(|flag| flag.set(false));
             emitted?;
 
             mgr.ensure_terminated(None);

@@ -1968,10 +1968,11 @@ fn compile_cps_binary(
     builder.symbol("au_printf", au_printf as *const u8);
     builder.symbol("au_print_bool", au_print_bool as *const u8);
     builder.symbol("au_print_span", au_print_span as *const u8);
-    // L2: the hosted path always compiles metered, so both halves of the
-    // budget (`au_fuel_step` per call, `au_fuel_exhausted` per loop back edge)
-    // must resolve here; without them a hosted module failed to finalize with
-    // `can't resolve symbol au_fuel_step`.
+    // L2: the hosted path always compiles metered, so the shared step
+    // `au_fuel_step` (spent by both calls and loop turns) must resolve here;
+    // without it a hosted module failed to finalize with `can't resolve symbol
+    // au_fuel_step`. `au_fuel_exhausted` stays registered because older
+    // modules were compiled against it, but no lowering emits it any more.
     builder.symbol("au_fuel_step", au_fuel_step as *const u8);
     builder.symbol("au_fuel_exhausted", au_fuel_exhausted as *const u8);
     builder.symbol("au_exit", au_exit as *const u8);

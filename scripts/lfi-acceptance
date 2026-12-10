@@ -184,7 +184,7 @@ if compile "$dir" "$sources/Fuel.aum" Fuel:main --allow-all; then
     rc=$?
     printf '%s\n' "$out" >"$show"
     if [ "$rc" -eq 134 ] && printf '%s' "$out" | grep -q 'Austral: Fuel budget exhausted'; then
-        pass "L8(c) a fuel overrun is killed: status $rc, $(printf '%s' "$out" | grep -o 'Austral: Fuel budget exhausted[^)]*)' | head -1)"
+        pass "L8(c) a fuel overrun is killed: status $rc, $(printf '%s' "$out" | grep -o 'Austral: Fuel budget exhausted' | head -1)"
     else
         fail "L8(c) the fuel overrun was not a SIGABRT with the budget message (status $rc)"
     fi
