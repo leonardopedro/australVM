@@ -262,14 +262,7 @@ device), and reconciled with
     `LFI-5001` audit, which runs at *load*: a lost clamp or a lost allocator leg
     turns them red with `modhost: load failed: LFI-5001` before they run — that is
     how both audit defects of 2026-12-09 reached the gate, and (f) is the case
-    that keeps the allocator leg measured after the fix. Negative control,
-    measured 2026-12-10: deleting only the allocator leg (`if !clamped &&
-    !address_comes_from_allocator(…)` rewritten to `if !clamped`) and rebuilding
-    the bridge turns (a), (c), (d), (e) and (f) red at load with exactly
-    `modhost: load failed: LFI-5001: function 'main' has a store whose address is
-    neither the sandbox clamp's select_spectre_guard nor a pointer the host
-    allocator returned`, while (b) still passes — the run exercises the allocator
-    leg, not the audit wholesale. The audit's refusing
+    that keeps the allocator leg measured after the fix. The audit's refusing
     direction needs an unclamped CLIF function no Austral source can express, so
     it stays with `cps.rs::sandbox_audit_tests`. The sealed-arena half of (e) is
     a stated gap (device/termux-app), not a claim.
