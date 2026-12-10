@@ -954,10 +954,11 @@ shell, so the `nix-shell -p python3 --run …` wrapper is part of each command:
   count, which is the gap — so a table that grows without the paragraph moving
   is caught here, and `make check-census` runs it. Kept out of
   `verify-invariants` because it reads the plan's prose rather than an artifact,
-  which also means nothing runs it for you: adding a `check` to
-  `scripts/verify-invariants` makes it exit 1 until the plan quotes the new
-  numbers. Last measured 2026-11-19, after the merge: `225 statements, 137
-  distinct, 22 probe rows (20 matched), 0 neither, copy 0`.
+  so `build-and-test.yml` runs it as its own `census` job (checkout + python3,
+  seconds) rather than a step in the long gate job: adding a `check` to
+  `scripts/verify-invariants` now fails a pull request until the plan quotes the
+  new numbers. Last measured 2026-12-10 at `ac81f6288`: `394 statements, 240
+  distinct, 30 probe rows (25 matched), 164 covered, 76 neither, copy 0`.
 - `scripts/lib/arch.sh` — the one recorded-arch reader for the W5 object
   digest (`avm_recorded_arch`, `avm_host_arch`, `avm_arch_gap`), sourced by
   `verify-invariants`, `obj-drift-control` and `w5-arch-gap-control` so all
