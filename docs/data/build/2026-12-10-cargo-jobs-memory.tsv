@@ -1,0 +1,31 @@
+# Peak memory of one cold `cargo build --release` of the bridge crate at two job
+# counts, measured 2026-12-10 because `CARGO_JOBS` in the Makefile caps this and
+# the cap needs a number behind it (the global OOM kills of 2026-12-09 came from
+# this step — see the `CARGO_JOBS` comment).
+#
+# Method, so the rows are reproducible rather than retyped: each build gets its
+# own fresh `CARGO_TARGET_DIR` (same command the `bridge` recipe runs, `--offline`,
+# default release profile with `lto = true`) and runs inside a transient
+# `systemd-run --user --scope` with `MemoryMax` and `MemorySwapMax=0`, so a kill
+# lands in that build's cgroup and nowhere else. `cgroup_peak_gib` is the kernel's
+# own `memory.peak` for the scope (the exact high-water mark); the two `rustc`
+# columns come from a 0.2 s sampler inside the scope (largest single `rustc` RSS,
+# and the summed RSS of all `rustc` processes), and can read above the cgroup peak
+# because they are sampled maxima of overlapping per-process RSS.
+#
+# Host: 12 cores, 30 GiB RAM, 8 GiB swap. Sources: `safestos/cranelift` as of the
+# row's rev; `ca5ea00dc` and `2b028a93b` differ only in `tests/cps_tests.rs` and
+# `Cargo.lock` is unchanged between them, so the two builds compiled the same lib
+# and bins (tests are not built by `cargo build`).
+#
+# date	rev	jobs	memmax_gib	cargo_rc	wall_s	cgroup_peak_gib	peak_rustc_sum_gib	peak_rustc_single_gib	outcome
+2026-12-10	ca5ea00dc	4	24	0	767.97	15.16	16.15	3.77	completed; systemd: "Consumed 45min 10.927s CPU time over 12min 47.972s wall clock time, 15.1G memory peak"
+2026-12-10	2b028a93b	12	20	-	520.09	19.98	20.38	3.09	not completed; kernel OOM killer inside the scope at the cap: "The kernel OOM killer killed some processes in this unit", "Failed with result 'oom-kill'", systemd: "Consumed 45min 2.239s CPU time over 8min 40.090s wall clock time, 20G memory peak"; kernel log: "constraint=CONSTRAINT_MEMCG … oom_memcg=…/jmem-12.scope … task=rustc … anon-rss:3160312kB", so every kill landed in the build's own cgroup
+#
+# Reading: what scales with `-j` is the *sum* (15.2 GiB → 20 GiB+ at the cap, and
+# the 12-job build had already spent the same ~45 CPU-minutes in 8m40 that the
+# 4-job build spent in 12m48 when it was killed). The largest single `rustc` does
+# not scale (3.8 GiB vs 3.1 GiB), which is why a per-process limit would not have
+# stopped the 2026-12-09 kills: they were the aggregate of one job per core. A
+# 12-job build does not fit in this host's 30 GiB while anything else is running,
+# which is what the cap of 4 is for; `-j 4` finishes inside 16 GiB.

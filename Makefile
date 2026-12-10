@@ -117,6 +117,14 @@ CARGO_FLAGS ?= --offline
 # and the certificate pins are untouched; the default is capped at 4 jobs and a
 # bigger host raises it:
 #   make bridge CARGO_JOBS=8
+# What the cap is worth, measured 2026-12-10 on this same 30 GiB host
+# (`docs/data/build/2026-12-10-cargo-jobs-memory.tsv`): a cold `-j 4` build peaks
+# at 15.2 GiB and finishes in 12m48s; `-j 12` reaches the 20 GiB cap it was given
+# and is OOM-killed inside that cgroup, so it cannot finish here at all. The
+# largest single `rustc` is about the same in both (3.8 vs 3.1 GiB) — it is the
+# sum that scales, which is why the aggregate needs the cap and a per-process
+# limit would not have stopped the kills above. 4 is that measurement's result,
+# not a guess.
 CARGO_JOBS ?= $(shell n=$$(nproc 2>/dev/null || echo 2); echo $$(( n > 4 ? 4 : n )))
 .PHONY: bridge
 bridge: lib/BuiltInModules.ml | check-dune
