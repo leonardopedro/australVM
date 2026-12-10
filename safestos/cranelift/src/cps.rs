@@ -1222,34 +1222,46 @@ fn audit_sandbox_addresses(
     use cranelift_codegen::ir::{InstructionData, Opcode, ValueDef};
     for block in func.layout.blocks() {
         for inst in func.layout.block_insts(block) {
-            let (kind, addrs, immediate): (&str, Vec<Value>, Option<i32>) =
-                match &func.dfg.insts[inst] {
-                    InstructionData::Load { arg, offset, .. } => {
-                        ("load", vec![*arg], Some(i32::from(*offset)))
-                    }
-                    // A store's value list is `(value, address)`: the address is
-                    // `args[1]`. Reading `args[0]` audited the *stored value*, so
-                    // every checked module that stored anything was refused at load
-                    // with LFI-5001 naming its own entry point (measured
-                    // 2026-12-09: L8's transcripts a, c, d and e all failed this
-                    // way while a load-only unit test stayed green).
-                    InstructionData::Store { args, offset, .. } => {
-                        ("store", vec![args[1]], Some(i32::from(*offset)))
-                    }
-                    // Read-modify-write traffic is memory traffic, and the atomics
-                    // carry their address first (`atomic_rmw p, x`, `atomic_cas p,
-                    // e, x`). Nothing in the lowering emits them today, so this
-                    // covers a path that does not exist yet — which is the point:
-                    // without these arms the pass would run, print nothing, and
-                    // return Ok for a module whose only access was an atomic.
-                    // The atomics carry no displacement of their own — the address
-                    // in `args[0]` is the whole access — so there is no immediate
-                    // to bound beside it (`load_store_offset` does not list them
-                    // either).
-                    InstructionData::AtomicRmw { args, .. } => ("atomic_rmw", vec![args[0]], None),
-                    InstructionData::AtomicCas { args, .. } => ("atomic_cas", vec![args[0]], None),
-                    _ => continue,
-                };
+            let (kind, addrs, immediate): (&str, Vec<Value>, Option<i32>) = match &func.dfg.insts
+                [inst]
+            {
+                InstructionData::Load { arg, offset, .. } => {
+                    ("load", vec![*arg], Some(i32::from(*offset)))
+                }
+                // A store's value list is `(value, address)`: the address is
+                // `args[1]`. Reading `args[0]` audited the *stored value*, so
+                // every checked module that stored anything was refused at load
+                // with LFI-5001 naming its own entry point (measured
+                // 2026-12-09: L8's transcripts a, c, d and e all failed this
+                // way while a load-only unit test stayed green).
+                InstructionData::Store { args, offset, .. } => {
+                    ("store", vec![args[1]], Some(i32::from(*offset)))
+                }
+                // Read-modify-write traffic is memory traffic, and the atomics
+                // carry their address first (`atomic_rmw p, x`, `atomic_cas p,
+                // e, x`). Nothing in the lowering emits them today, so this
+                // covers a path that does not exist yet — which is the point:
+                // without these arms the pass would run, print nothing, and
+                // return Ok for a module whose only access was an atomic.
+                // The atomics carry no displacement of their own — the address
+                // in `args[0]` is the whole access — so there is no immediate
+                // to bound beside it (`load_store_offset` does not list them
+                // either).
+                InstructionData::AtomicRmw { args, .. } => ("atomic_rmw", vec![args[0]], None),
+                InstructionData::AtomicCas { args, .. } => ("atomic_cas", vec![args[0]], None),
+                // The same access with the displacement folded into the
+                // address (`[x, #0]` written as `LoadNoOffset`). It carries
+                // no immediate to bound, but it is the *same* memory
+                // traffic, so leaving it to `_ => continue` made it a
+                // bypass: a body whose only access used this form was
+                // audited as if it touched nothing and returned Ok.
+                InstructionData::LoadNoOffset { arg, .. } => ("load_no_offset", vec![*arg], None),
+                // As with `store`, the value list is `(value, address)`.
+                InstructionData::StoreNoOffset { args, .. } => {
+                    ("store_no_offset", vec![args[1]], None)
+                }
+                _ => continue,
+            };
             if let Some(offset) = immediate {
                 if !field_offset_bytes(i64::from(offset)) {
                     return Err(format!(
@@ -3343,6 +3355,109 @@ mod sandbox_audit_tests {
                 "the refusal names the access: {reason}"
             );
         }
+    }
+
+    /// Rewrite every `load`/`store` into its no-displacement form
+    /// (`LoadNoOffset`/`StoreNoOffset`), which is the same traffic with the
+    /// `#imm` folded into the address. Returns how many were rewritten, so a
+    /// fixture that lost its access cannot make the test below vacuous.
+    fn without_immediate(func: &mut Function) -> usize {
+        use cranelift_codegen::ir::InstructionData;
+        let insts: Vec<_> = func
+            .layout
+            .blocks()
+            .flat_map(|block| func.layout.block_insts(block).collect::<Vec<_>>())
+            .collect();
+        let mut rewritten = 0;
+        for inst in insts {
+            match func.dfg.insts[inst] {
+                InstructionData::Load {
+                    opcode,
+                    arg,
+                    flags,
+                    offset,
+                } if i32::from(offset) == 0 => {
+                    func.dfg.insts[inst] = InstructionData::LoadNoOffset { opcode, arg, flags };
+                    rewritten += 1;
+                }
+                InstructionData::Store {
+                    opcode,
+                    args,
+                    flags,
+                    offset,
+                } if i32::from(offset) == 0 => {
+                    func.dfg.insts[inst] = InstructionData::StoreNoOffset {
+                        opcode,
+                        args,
+                        flags,
+                    };
+                    rewritten += 1;
+                }
+                _ => {}
+            }
+        }
+        rewritten
+    }
+
+    /// The last two access forms the audit could miss: `LoadNoOffset` and
+    /// `StoreNoOffset` carry no `#imm`, so the displacement rule has nothing to
+    /// bound — but they are the same memory traffic, and going to `_ =>
+    /// continue` audited a body that used only this form as if it touched no
+    /// memory at all (the pass printed nothing and returned `Ok`). The clamp
+    /// is still admitted under both names and a raw address is still refused by
+    /// name, which is what makes these arms a check rather than a match.
+    #[test]
+    fn the_sandbox_audit_covers_the_no_offset_access_forms() {
+        let jit = JITModule::new(JITBuilder::new(default_libcall_names()).unwrap());
+        let cfg = jit.target_config();
+
+        let mut clamped_load = body(true, cfg, 0);
+        assert_eq!(
+            without_immediate(&mut clamped_load),
+            1,
+            "the load was rewritten"
+        );
+        audit_sandbox_addresses(&clamped_load, "clamped no-offset load", None)
+            .expect("a no-offset load through the clamp satisfies the audit");
+
+        let mut raw_load = body(false, cfg, 0);
+        assert_eq!(
+            without_immediate(&mut raw_load),
+            1,
+            "the load was rewritten"
+        );
+        let reason = audit_sandbox_addresses(&raw_load, "raw no-offset load", None)
+            .expect_err("a no-offset load on a raw address is refused");
+        assert!(reason.contains("LFI-5001"), "got: {reason}");
+        assert!(
+            reason.contains("load_no_offset"),
+            "the refusal names the access form: {reason}"
+        );
+
+        // A store's no-offset form keeps the value list `(value, address)`, so
+        // the address is still `args[1]`.
+        let mut clamped_store = storing_body(true, cfg, 0);
+        assert_eq!(
+            without_immediate(&mut clamped_store),
+            1,
+            "the store was rewritten"
+        );
+        audit_sandbox_addresses(&clamped_store, "clamped no-offset store", None)
+            .expect("a no-offset store through the clamp satisfies the audit");
+
+        let mut raw_store = storing_body(false, cfg, 0);
+        assert_eq!(
+            without_immediate(&mut raw_store),
+            1,
+            "the store was rewritten"
+        );
+        let reason = audit_sandbox_addresses(&raw_store, "raw no-offset store", None)
+            .expect_err("a no-offset store on a raw address is refused");
+        assert!(reason.contains("LFI-5001"), "got: {reason}");
+        assert!(
+            reason.contains("store_no_offset"),
+            "the refusal names the access form: {reason}"
+        );
     }
 }
 
