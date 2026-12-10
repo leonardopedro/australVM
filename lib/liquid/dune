@@ -32,15 +32,15 @@
  (modules LiquidTypes LiquidParse LiquidConstraints LiquidInfer LiquidWhy3
           TotalityCheck UltrafinitistGate LiquidIndexClosure LiquidIndex
           LiquidSplitPilot LiquidCheck LiquidMeasure LiquidSubset LiquidDescent
-          LiquidFamily Tent2mGolden CrtGolden))
+          LiquidFamily GramDecide Tent2mGolden CrtGolden TrlUGoalGolden))
 
-; UL3/UL3b: the parity goldens, generated rather than read.
+; UL2/UL3/UL3b: the parity goldens, generated rather than read.
 ;
-; `Tent2mGolden` and `CrtGolden` are produced by the rules below from
-; golden/tent2m-goals.txt and golden/crt-goals.txt, which hold the goal sets
-; `cargo run -p prob_kernel --example tent2m_goals` and `... --example
-; crt_goals` print. The test that compares them (`test/LiquidVCTest.ml`) links
-; this library, so each golden arrives as an ordinary compile dependency.
+; `Tent2mGolden`, `CrtGolden` and `TrlUGoalGolden` are produced by the rules
+; below from golden/{tent2m,crt,trl-u}-goals.txt, which hold the goal sets
+; `cargo run -p prob_kernel --example {tent2m_goals,crt_goals,trl_u_goals}`
+; print. The test that compares them (`test/LiquidVCTest.ml`) links this
+; library, so each golden arrives as an ordinary compile dependency.
 ;
 ; They are deliberately not files the test reads at run time: dune stages only
 ; what a stanza declares, so on a clean `_build` a `../lib/liquid/golden/...`
@@ -69,3 +69,14 @@
   (with-stdout-to
    %{target}
    (run ./gen_goal_golden.exe CrtGolden %{dep:golden/crt-goals.txt}))))
+
+; UL2: the general TRL-U sort obligations, `cargo run -p prob_kernel --example
+; trl_u_goals`. Same shape as the two above, so it is the same generator and
+; the same rule, only a third name.
+(rule
+ (target TrlUGoalGolden.ml)
+ (deps golden/trl-u-goals.txt)
+ (action
+  (with-stdout-to
+   %{target}
+   (run ./gen_goal_golden.exe TrlUGoalGolden %{dep:golden/trl-u-goals.txt}))))

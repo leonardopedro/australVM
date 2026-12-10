@@ -1,0 +1,5 @@
+d0_wire_carrier	carrier_ok 3 4
+d1_bracket_ordered	enclosure_ok 1 2 3 4
+d2_mix_simplex	0 <= 1 /\ 0 <= 1 /\ 0 <= 2 /\ 1 + 1 + 2 = 4
+d3_gram_psd	(0 < 1 /\ 0 <= 1) /\ (0 < 1 /\ 0 <= 0) /\ (0 < 1 /\ 0 <= 0)
+d3_gram_rank	1 <= 3

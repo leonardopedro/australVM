@@ -88,6 +88,10 @@ scalar.
   fragment; two unknown factors range over a Diophantine set, which is the
   undecidable shape `U-SMK` excludes.
 
+The gate runs first among `LiquidCheck`'s pre-emission gates, ahead of `dump m`
+and of the contract pass: a refinement over a carrier the profile cannot state
+must not reach a `.mlw`, and that refusal must not depend on the prover.
+
 A module that declared no profile is untouched: the gate never rejects code
 that did not opt in. Loops are deliberately out of its scope — iteration is
 budgeted by the P1 ledger rows (`../unfer/docs/UL5_REFINEMENT.md` §8), and
@@ -905,6 +909,44 @@ Why3's environment (measures, lemmas, grant-lattice predicates) and, via
 Generated `.mlw` files are pinned under `lib/liquid/golden/` and byte-diffed
 in CI (the `authorize_gate.mlw` discipline of WHYML_CYCLE). Extraction output
 is pinned the same way when Cycle B is exercised.
+
+### 8.5 UL2 — the `TRL-U` sort obligations, and the decided Gram certificate
+
+`PLAN_ULTRAFINITIST_LIQUID_COMPILER.md`'s `TRL-U` section adds four sorts whose
+obligations are stated in integer arithmetic, because Why3 has no rational
+sort: `Rat` (`carrier_ok num den` — A1's carrier, `den > 0` and
+`|num| < 2⁶²·den`), `Enclosure` (`enclosure_ok` — an ordered pair, i.e. two
+positive denominators and `lo ≤ hi`), `ProbVec` (one identity: every numerator
+nonnegative and their sum equal to the common denominator) and
+`GramCert[m, R]` (`psd` over the `decideGram` pivots, plus `rank ≤ R`).
+
+`LiquidConstraints.trl_u_goals` renders those four and `trl_u_mlw` emits them in
+a module that declares the two predicates and the four interval lemmas — the
+theory `prob_kernel::whyml::trl_u_emit` fixes. The bodies are byte-identical to
+that leg's rendering: `lib/liquid/golden/trl-u-goals.txt` **is** the Rust
+emission (`cargo run -p prob_kernel --example trl_u_goals`, re-pinned only by
+`scripts/regen-goal-golden trl_u`), and `test/LiquidVCTest.ml` compares the two
+goal for goal.
+
+The `Gram` arm is not a transcription. `lib/liquid/GramDecide.ml` decides the
+matrix locally — exact `ℚ`, LDLᵀ, the same order of checks and the same
+refusal texts as `usmk::decide_gram` (empty / non-square / non-symmetric /
+`NotPsd` at an index / `RankExceeded`) — and only the witness it derived is
+stated, so the emitter cannot emit a `psd` goal about a matrix that is not PSD.
+Two deliberate departures from the plan's wording, both stated:
+
+- **Not an extraction.** `lib/why3_plugin/unfer_ocaml.drv` maps Why3 `int` to a
+  native OCaml `int`; `decideGram`'s internals are products of three carrier
+  entries, and the Rust leg stays sound only because every operation is
+  `checked_*`. Extracted into native `int` those products wrap silently, and a
+  wrapped intermediate is a *wrong decision* rather than an error. `GramDecide`
+  uses `Z` (already an `austral_liquid` dependency) and re-checks the A1 carrier
+  explicitly, so it refuses the same matrices the Rust leg refuses instead of
+  deciding them at another scale.
+- **Not behind a `Compiler_plugin` ref.** The decider is an emitter component of
+  the same library as the goals it feeds; `austral_core` cannot depend on
+  `austral_liquid` (nor on Zarith), so a plugin hook would have had to erase the
+  rational type at the seam. The seam is for passes, and this is not one.
 
 ---
 

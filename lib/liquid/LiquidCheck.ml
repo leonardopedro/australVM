@@ -374,6 +374,17 @@ let check (m : typed_module) : Compiler_plugin.verdict =
      branch. Inert — and therefore harmless — for every other module. Runs
      next to L11a, before anything is emitted, for the same reason: nothing
      the fragment did not admit should reach a `.mlw`. *)
+  (* UL1: the ultrafinitist profile, first among the gates that must run before
+     anything is emitted. A contract over a carrier the finite profile cannot
+     state has to be refused here rather than handed to the solver, and it is
+     the cheapest of these — so it runs beside L11a/L11c and ahead of `dump m`.
+     Inert for a module that declared no profile: the gate never rejects code
+     that did not opt in. *)
+  match
+    UltrafinitistGate.check ~pragmas:(Compiler_plugin.get_module_pragmas ()) m
+  with
+  | Some msg -> Compiler_plugin.VerdictReject msg
+  | None ->
   match LiquidSplitPilot.check_module m with
   | Some msg -> Compiler_plugin.VerdictReject msg
   | None ->
@@ -403,17 +414,6 @@ let check (m : typed_module) : Compiler_plugin.verdict =
        Some (LiquidWhy3.verdict ~where_:"the L11d.2 split VCs" o)
   in
   match check_module ~bound:[ "result" ] m with
-  | Some msg -> Compiler_plugin.VerdictReject msg
-  | None ->
-  (* UL1: the ultrafinitist profile. It runs after the contract pass — a
-     malformed contract keeps its own, span-accurate diagnostic rather than a
-     profile refusal — and before anything is emitted, because a contract the
-     finite carrier cannot state must not reach a `.mlw`. Inert for a module
-     that declared no profile: the gate never rejects code that did not opt
-     in. *)
-  match
-    UltrafinitistGate.check ~pragmas:(Compiler_plugin.get_module_pragmas ()) m
-  with
   | Some msg -> Compiler_plugin.VerdictReject msg
   | None ->
      match totality m with

@@ -4,7 +4,8 @@
 # The goldens under `lib/liquid/golden/` are not this repository's emission:
 # each is `prob_kernel`'s, one `id<TAB>body` per goal, printed by an example in
 # `../unfer`. `lib/liquid/dune` generates the corresponding module
-# (`Tent2mGolden`, `CrtGolden`) from the file, and `test/LiquidVCTest.ml`
+# (`Tent2mGolden`, `CrtGolden`, `TrlUGoalGolden`) from the file, and
+# `test/LiquidVCTest.ml`
 # compares this leg's own goal set against it — so the figures have to be the
 # Rust leg's, and replacing them means asking that leg again rather than editing
 # the file. This script is that one command, for each goal set:
@@ -13,8 +14,10 @@
 #            → lib/liquid/golden/tent2m-goals.txt (UL3, the Tent2M §8 bounds)
 #   crt      `cargo run -p prob_kernel --example crt_goals`
 #            → lib/liquid/golden/crt-goals.txt   (UL3b, the CRT guards)
+#   trl_u    `cargo run -p prob_kernel --example trl_u_goals`
+#            → lib/liquid/golden/trl-u-goals.txt (UL2, the TRL-U sort obligations)
 #
-# Usage: scripts/regen-goal-golden <tent2m|crt> [--check]
+# Usage: scripts/regen-goal-golden <tent2m|crt|trl_u> [--check]
 #
 #   (no --check)   run the example and write the golden
 #   --check        run it and fail if the golden is stale, leaving the tree
@@ -35,7 +38,7 @@ set_name=""
 check=0
 for arg in "$@"; do
   case "$arg" in
-    tent2m | crt) set_name=$arg ;;
+    tent2m | crt | trl_u) set_name=$arg ;;
     --check) check=1 ;;
     -h | --help)
       usage
@@ -57,8 +60,12 @@ case "$set_name" in
     example=crt_goals
     GOLDEN="$ROOT/lib/liquid/golden/crt-goals.txt"
     ;;
+  trl_u)
+    example=trl_u_goals
+    GOLDEN="$ROOT/lib/liquid/golden/trl-u-goals.txt"
+    ;;
   "")
-    echo "regen-goal-golden: no goal set named (tent2m or crt)" >&2
+    echo "regen-goal-golden: no goal set named (tent2m, crt or trl_u)" >&2
     usage >&2
     exit 2
     ;;

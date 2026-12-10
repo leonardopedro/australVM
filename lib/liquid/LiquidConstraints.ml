@@ -1154,6 +1154,245 @@ let crt_mlw ~(module_name : string) (bounds : crt_bound list) : string =
       theory = [];
     }
 
+(* ── UL2: the general `TRL-U` obligations, stated by this leg ──────────────
+
+   The two sections above state *particular* kernel families (the `§8` tent
+   bounds, the UL3b CRT guards). This one states the `TRL-U` **sorts**
+   themselves — the four kinds `prob_kernel::whyml`'s `TrlUKind` re-checks for
+   every witness the kernel synthesizes:
+
+     `Rat`        a canonical `num/den` inside the A1 carrier (`den > 0`,
+                  `|v| < 2⁶²`)                        → goal `carrier_ok`
+     `Enclosure`  an ordered rational pair, `lo <= hi`   → goal `enclosure_ok`
+     `ProbVec`    a nonnegative vector summing to one    → goal `simplex`
+     `Gram`       a `decideGram` certificate             → goals `psd`, `rank`
+
+   The decision half matters for the last one: a `Gram` certificate is not
+   *asserted* here. {!GramDecide} decides the matrix (exact `ℚ`, LDLᵀ, the same
+   algorithm and the same refusals as `usmk::decide_gram`), and only then are
+   the pivots it derived stated as goals — so the emitter cannot emit a PSD goal
+   about a matrix that is not PSD, and the goal it does emit is one it has
+   already satisfied.
+
+   Why3 has no rational sort, so the same integer discipline applies as in the
+   sections above: `carrier_ok` and `enclosure_ok` are *predicates over `int`*
+   declared once in the emitted module (the theory `whyml::trl_u_emit` fixes),
+   and `ProbVec` is one integer equation over the common denominator. Every
+   body is byte-identical to `prob_kernel::whyml`'s rendering of the same
+   declaration, because `lib/liquid/golden/trl-u-goals.txt` is that leg's own
+   output; `test/LiquidVCTest.ml` holds the two together. *)
+
+(** A `TRL-U` obligation `usmk` would refuse and this leg must refuse too,
+    rather than state a weaker statement. The payload is the Rust leg's message
+    where there is one. *)
+exception Trl_u_domain of string
+
+(** A rational in the A1 carrier: the `Rat` sort. `|num|, den < 2⁶²` is
+    checked here, because a goal about a number outside the carrier is not the
+    theorem's statement. *)
+let trl_u_carrier_bound = Z.shift_left Z.one 62
+
+let trl_u_checked (what : string) (q : TentQ.t) : TentQ.t =
+  let too_big v = Z.compare (Z.abs v) trl_u_carrier_bound >= 0 in
+  if Z.sign (TentQ.den q) <= 0 then
+    raise (Trl_u_domain (Printf.sprintf "%s: the denominator must be positive" what));
+  if too_big (TentQ.num q) || too_big (TentQ.den q) then
+    raise
+      (Trl_u_domain
+         (Printf.sprintf
+            "%s: %s is outside the A1 carrier (-2^62, 2^62)" what
+            (TentQ.to_string q)));
+  q
+
+(** One `TRL-U` sort obligation. The `Gram` arm carries the witness the
+    decision produced, so a caller cannot state a pivot list it did not derive. *)
+type trl_u_obligation =
+  | TrlURat of TentQ.t
+  | TrlUEnclosure of { e_lo : TentQ.t; e_hi : TentQ.t }
+  | TrlUProbVec of { p_den : Z.t; p_nums : Z.t list }
+  | TrlUGram of { g_dim : int; g_rank : int; g_rank_bound : int; g_pivots : TentQ.t list }
+
+(** One obligation as the statement a Why3 goal has to make. `tu_index` is the
+    declaration's position — the Rust leg's `d{n}_` prefix — so a goal name here
+    is the same identifier there. *)
+type trl_u_bound = {
+  tu_index : int;
+  tu_name : string;
+  tu_obligation : trl_u_obligation;
+}
+
+(** The `Rat` sort: a canonical rational inside the A1 carrier. *)
+let trl_u_rat ~(index : int) ~(name : string) ~(value : TentQ.t) : trl_u_bound =
+  { tu_index = index; tu_name = name;
+    tu_obligation = TrlURat (trl_u_checked name value) }
+
+(** The `Enclosure` sort: an ordered pair. An inverted pair is refused
+    (`usmk::Enclosure::new`'s `InvertedEnclosure`) rather than stated as a goal
+    that cannot hold — the point of the sort is that it *is* ordered. *)
+let trl_u_enclosure ~(index : int) ~(name : string) ~(lo : TentQ.t)
+    ~(hi : TentQ.t) : trl_u_bound =
+  let lo = trl_u_checked (name ^ " (lo)") lo in
+  let hi = trl_u_checked (name ^ " (hi)") hi in
+  if TentQ.compare lo hi > 0 then
+    raise
+      (Trl_u_domain
+         (Printf.sprintf "enclosure endpoints are inverted: lo = %s, hi = %s"
+            (TentQ.to_string lo) (TentQ.to_string hi)));
+  { tu_index = index; tu_name = name; tu_obligation = TrlUEnclosure { e_lo = lo; e_hi = hi } }
+
+(** The `ProbVec` sort: nonnegative entries over one denominator, summing to
+    it. The common denominator is the lcm of the entries' — `whyml`'s
+    `TrlUDeclaration::prob_vec`, which does the same, so the equation is one
+    integer identity rather than one per entry. *)
+let trl_u_prob_vec ~(index : int) ~(name : string) ~(entries : TentQ.t list)
+    : trl_u_bound =
+  if entries = [] then raise (Trl_u_domain "probability vector is empty");
+  List.iter (fun q -> ignore (trl_u_checked name q)) entries;
+  List.iteri
+    (fun i q ->
+      if Z.sign (TentQ.num q) < 0 then
+        raise
+          (Trl_u_domain
+             (Printf.sprintf "probability entry %d is negative: %s" i
+                (TentQ.to_string q))))
+    entries;
+  let den =
+    List.fold_left (fun acc q ->
+        let g = Z.gcd acc (TentQ.den q) in
+        Z.div (Z.mul acc (TentQ.den q)) (if Z.equal g Z.zero then Z.one else g))
+      Z.one entries
+  in
+  let nums =
+    List.map (fun q -> Z.mul (TentQ.num q) (Z.div den (TentQ.den q))) entries
+  in
+  let sum = List.fold_left Z.add Z.zero nums in
+  if not (Z.equal sum den) then
+    raise
+      (Trl_u_domain
+         (Printf.sprintf "probability vector does not sum to 1 (sum = %s)"
+            (TentQ.to_string (TentQ.make sum den))));
+  { tu_index = index; tu_name = name; tu_obligation = TrlUProbVec { p_den = den; p_nums = nums } }
+
+(** The `GramCert[m, R]` sort: **decided**, not asserted.
+
+    The matrix is cleared into `ℚ` pairs and handed to {!GramDecide.decide},
+    which either raises with the Rust leg's message or returns the pivots and
+    rank. Only the returned witness is stated, so the `psd` goal is about a
+    matrix the local checker has already accepted, and the `rank` goal is about
+    the rank it computed rather than one the caller claimed. *)
+let trl_u_gram ~(index : int) ~(name : string) ~(rank_bound : int)
+    ~(matrix : TentQ.t array array) : trl_u_bound =
+  let to_rat q = (TentQ.num q, TentQ.den q) in
+  let g = Array.map (Array.map to_rat) matrix in
+  match GramDecide.decide ~rank_bound g with
+  | w ->
+     let pivots = List.map (fun (n, d) -> TentQ.make n d) w.GramDecide.pivots in
+     { tu_index = index; tu_name = name;
+       tu_obligation =
+         TrlUGram { g_dim = w.GramDecide.dim; g_rank = w.GramDecide.rank;
+                   g_rank_bound = rank_bound; g_pivots = pivots } }
+  | exception GramDecide.Gram_domain msg -> raise (Trl_u_domain msg)
+
+(** The goals one `TRL-U` obligation states, spelled the way
+    `prob_kernel::whyml`'s `build_trl_u_mlw` spells them: `id_carrier` for the
+    `Rat` sort, `id_ordered` for the `Enclosure`, `id_simplex` for the vector,
+    and `id_psd` / `id_rank` for the certificate. Byte-identical to the Rust
+    renderer's bodies, because `lib/liquid/golden/trl-u-goals.txt` is that
+    leg's own output. *)
+let trl_u_goals (bounds : trl_u_bound list) : goal list =
+  let rule =
+    "§3.1 TRL-U (a sort obligation on exact integers; A1's carrier is stated \
+     in the goal, not assumed)"
+  in
+  let goal id body =
+    { gname = id; grule = rule; gbinder = ""; gassumes = None; gbody = body; gsyms = [] }
+  in
+  List.concat_map
+    (fun (b : trl_u_bound) ->
+      let id = Printf.sprintf "d%d_%s" b.tu_index (tent_slug b.tu_name) in
+      match b.tu_obligation with
+      | TrlURat q ->
+         [ goal (id ^ "_carrier")
+             (Printf.sprintf "carrier_ok %s %s" (tent_lit (TentQ.num q))
+                (tent_lit (TentQ.den q))) ]
+      | TrlUEnclosure { e_lo; e_hi } ->
+         [ goal (id ^ "_ordered")
+             (Printf.sprintf "enclosure_ok %s %s %s %s"
+                (tent_lit (TentQ.num e_lo)) (tent_lit (TentQ.den e_lo))
+                (tent_lit (TentQ.num e_hi)) (tent_lit (TentQ.den e_hi))) ]
+      | TrlUProbVec { p_den; p_nums } when p_nums <> [] ->
+         let nonneg =
+           String.concat " /\\ "
+             (List.map (fun n -> Printf.sprintf "0 <= %s" (tent_lit n)) p_nums)
+         in
+         let sum =
+           String.concat " + " (List.map tent_lit p_nums)
+         in
+         [ goal (id ^ "_simplex")
+             (Printf.sprintf "%s /\\ %s = %s" nonneg sum (tent_lit p_den)) ]
+      | TrlUProbVec _ -> []
+      | TrlUGram { g_rank; g_rank_bound; g_pivots; _ } ->
+         let nonneg =
+           match g_pivots with
+           | [] -> "True"
+           | pivots ->
+              String.concat " /\\ "
+                (List.map
+                   (fun q ->
+                     Printf.sprintf "(0 < %s /\\ 0 <= %s)"
+                       (tent_lit (TentQ.den q)) (tent_lit (TentQ.num q)))
+                   pivots)
+         in
+         [ goal (id ^ "_psd") nonneg;
+           goal (id ^ "_rank")
+             (Printf.sprintf "%d <= %d" g_rank g_rank_bound) ])
+    bounds
+
+(** The `.mlw` a set of `TRL-U` obligations is.
+
+    Unlike the two sections above this one cannot delegate to {!to_mlw}: the
+    goals are stated with the `carrier_ok` / `enclosure_ok` *predicates*, and
+    those are part of the theory `whyml::trl_u_emit` fixes — a module that used
+    them without declaring them would be an unbound symbol, which Why3 rejects
+    by exiting 1, the status this repository's goldens exist to keep from being
+    read as a refusal. So the preamble below is that theory, transcribed: the
+    two constants (A1's carrier bound and the `2⁻⁴⁸` grid), the two predicates,
+    and the four interval lemmas `TRL_U_THEORY_GOALS` counts. *)
+let trl_u_mlw ~(module_name : string) (bounds : trl_u_bound list) : string =
+  let b = Buffer.create 1024 in
+  let line fmt = Printf.ksprintf (Buffer.add_string b) fmt in
+  line "(* Generated by LiquidConstraints (PLAN_ULTRAFINITIST_LIQUID_COMPILER UL2).\n";
+  line "   The TRL-U sort obligations: the theory is prob_kernel::whyml's\n";
+  line "   (carrier 2^62, grid 2^-48), the figures are this leg's, decided in\n";
+  line "   GramDecide/1 before they are stated. Do not edit by hand. *)\n";
+  line "\nmodule %s\n" module_name;
+  line "  use int.Int\n";
+  line "\n  constant carrier_bound : int = %s\n"
+    (Z.to_string trl_u_carrier_bound);
+  line "  constant grid_denominator : int = %s\n"
+    (Z.to_string (Z.shift_left Z.one 48));
+  line "\n  (* The TRL-U `Rat` sort: a canonical num/den pair, den > 0, inside A1. *)\n";
+  line "  predicate carrier_ok (num den: int) =\n";
+  line "    0 < den /\\ - carrier_bound * den < num /\\ num < carrier_bound * den\n";
+  line "\n  (* The TRL-U `Enclosure` sort: an ordered pair of rationals. *)\n";
+  line "  predicate enclosure_ok (lo_n lo_d hi_n hi_d: int) =\n";
+  line "    0 < lo_d /\\ 0 < hi_d /\\ lo_n * hi_d <= hi_n * lo_d\n";
+  line "\n  (* The interval rules every Enclosure operation relies on. *)\n";
+  line "  lemma interval_add_sound:\n";
+  line "    forall a b c d: int. a <= b -> c <= d -> a + c <= b + d\n";
+  line "  lemma interval_neg_sound: forall a b: int. a <= b -> - b <= - a\n";
+  line "  lemma enclosure_contains:\n";
+  line "    forall lo hi x: int. lo <= x -> x <= hi -> lo <= hi\n";
+  line "  lemma grid_scale_monotone:\n";
+  line "    forall a b: int. a <= b -> a * grid_denominator <= b * grid_denominator\n";
+  List.iter
+    (fun (g : goal) ->
+      line "\n  (* %s — %s *)\n" g.gname g.grule;
+      line "  goal %s: %s\n" g.gname g.gbody)
+    (trl_u_goals bounds);
+  line "\nend\n";
+  Buffer.contents b
+
 (* ── call sites: §5.6 APPLICATION ────────────────────────────────────────── *)
 
 (** Everything the caller side of a call needs: the callee's `Requires` and the

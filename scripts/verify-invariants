@@ -4885,6 +4885,78 @@ for ul5_rows in Tiles LoopRows Release Erasure Enclosure; do
       --rows="$repo_root/mm0/rows/$ul5_rows.json"
 done
 
+# --- UL1: the ultrafinitist profile's own acceptance, and its wiring ---------
+#
+# `test/ultrafinitist_gate/` (6 cases through the real compiler) is the profile's
+# acceptance; the part that can regress *silently* is the wiring that puts that
+# gate in the build at all. A gate that is extracted but never called, or called
+# after the `.mlw` is dumped, or handed no module pragmas, leaves the suite green
+# and enforces nothing -- so those four facts are pinned here, cheaply, in the
+# same spirit as L10 Cycle B and L11a above.
+check "UL1: UltrafinitistGate is a module of austral_liquid" \
+    grep -q 'UltrafinitistGate' "$repo_root/lib/liquid/dune"
+
+# Ordering is the claim: a contract over a carrier the finite profile cannot
+# state has to be refused *before* `dump m` writes it into a `.mlw` — which in
+# `LiquidCheck.check` sits above the contract pass, so "after check_module" would
+# be too late — and the refusal must not depend on the prover.
+check "UL1: the liquid pass enforces the profile before emission" \
+    bash -c "awk '/check_module ~bound/ && !c { c=NR } /UltrafinitistGate.check/ && !g { g=NR } /^  dump m;/ && !d { d=NR } END { exit !(c && g && d && g < d && g < c) }' '$_liquid_check'"
+
+# The profile is a second vocabulary beside the lanes. Pinning the three
+# conjuncts that keep it from being one: the list, the split, and the refusal
+# of a name that is neither (a profile folded into `lanes` would make
+# `Sirk` + `Ultrafinitist` a conflict, which is the mistake this row exists for).
+check "UL1: the profile is a second vocabulary beside the lowering lanes" \
+    bash -c "grep -qF 'let profiles = [ \"ultrafinitist\" ]' '$repo_root/lib/HardwareBoundsGate.ml' && grep -qF 'profile_lane (lanes_of declared)' '$repo_root/lib/HardwareBoundsGate.ml' && grep -qF 'unknown_name declared' '$repo_root/lib/HardwareBoundsGate.ml'"
+
+# Without this the pass sees the typed module, which carries per-declaration
+# pragmas only, so the gate would be inert on every module and its suite --
+# which sets the ref itself -- would still pass.
+check "UL1: the module's pragmas reach the typed pass before it runs" \
+    bash -c "awk '/Compiler_plugin.set_module_pragmas pragmas;/ && !s { s=NR } /Compiler_plugin.run_on_typed typed/ && !r { r=NR } END { exit !(s && r && s < r) }' '$repo_root/lib/Compiler.ml'"
+
+check "UL1: the profile's acceptance drives the real compiler" \
+    grep -q 'austral.exe' "$repo_root/test/ultrafinitist_gate/dune"
+
+# Both refusals and the inertness control have to stay in the suite: a future
+# edit that drops the no-profile case would turn "the gate never rejects code
+# that did not opt in" into an untested claim.
+check "UL1: the acceptance still states UF1, UF2 and the inertness control" \
+    bash -c "grep -qF 'UF1 (A1)' '$repo_root/test/ultrafinitist_gate/UltrafinitistGateTest.ml' && grep -qF 'UF2 (A3/N1)' '$repo_root/test/ultrafinitist_gate/UltrafinitistGateTest.ml' && grep -qF 'no_profile_is_untouched' '$repo_root/test/ultrafinitist_gate/UltrafinitistGateTest.ml'"
+
+# --- UL2: the TRL-U sort obligations, and the decided Gram certificate ------
+#
+# The goal set itself is pinned by `test/LiquidVCTest.ml` against
+# `golden/trl-u-goals.txt` (which is `../unfer`'s emission, held current by
+# `scripts/regen-goal-golden trl_u --check`). What can regress *silently* is the
+# decision half: a `Gram` obligation that merely transcribes a pivot list states
+# a PSD goal about a matrix nothing checked. So the wiring is the claim -- the
+# decider exists, the obligation constructor calls it, and the emitted module
+# declares the predicates its goals use (an undeclared `carrier_ok` is an
+# unbound symbol, which Why3 rejects by exiting 1, the status this repository's
+# gates exist to keep from being read as a refusal).
+check "UL2: GramDecide is a module of austral_liquid" \
+    grep -q 'GramDecide' "$repo_root/lib/liquid/dune"
+
+# The call, not the docstring: the comment above `trl_u_gram` spells
+# `{!GramDecide.decide}`, so a looser pattern matches the prose first and a
+# backwards anchor would pass a file that stopped calling the decider.
+check "UL2: a Gram certificate is decided before it is stated" \
+    bash -c "awk '/let trl_u_gram/ && !f { f=NR } /match GramDecide.decide ~rank_bound/ && !d { d=NR } END { exit !(f && d && f < d) }' '$repo_root/lib/liquid/LiquidConstraints.ml'"
+
+check "UL2: the decider enforces the A1 carrier the Rust leg refuses on" \
+    bash -c "grep -qF 'let carrier_bound = Z.shift_left Z.one 62' '$repo_root/lib/liquid/GramDecide.ml' && grep -qF 'exceeds the U-SMK carrier' '$repo_root/lib/liquid/GramDecide.ml'"
+
+check "UL2: the TRL-U module declares the predicates its goals use" \
+    bash -c "grep -qF 'predicate carrier_ok (num den: int)' '$repo_root/lib/liquid/LiquidConstraints.ml' && grep -qF 'predicate enclosure_ok (lo_n lo_d hi_n hi_d: int)' '$repo_root/lib/liquid/LiquidConstraints.ml' && grep -qF 'let trl_u_mlw' '$repo_root/lib/liquid/LiquidConstraints.ml'"
+
+check "UL2: the TRL-U golden is generated from the Rust leg's file" \
+    bash -c "grep -qF 'golden/trl-u-goals.txt' '$repo_root/lib/liquid/dune' && grep -qF 'TrlUGoalGolden' '$repo_root/lib/liquid/dune'"
+
+check "UL2: regen-goal-golden knows the trl_u goal set" \
+    bash -c "grep -qF 'trl_u) ' '$repo_root/scripts/regen-goal-golden' && grep -qF 'lib/liquid/golden/trl-u-goals.txt' '$repo_root/scripts/regen-goal-golden'"
+
 # --- Liquid Cycle B: the production wiring for the extracted pass ---
 #
 # LiquidSubsetTest registers the pass itself, because Vm_plugin.boot does not run
