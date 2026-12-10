@@ -166,9 +166,13 @@ Signatures:
   `bash dash grep` build carry that prefix, `attr`'s `DT_RUNPATH` being exactly
   it. This is not a wrong-ABI finding; it is the rule saying a payload built for
   Termux's own prefix cannot be installed under another application id. The step
-  cannot go green until the payload is relocated to `$ORIGIN`-relative paths or
-  audited against a profile whose prefix is Termux's — a decision about the
-  installer, not about this job.
+  cannot go green until the payload is relocated to `$ORIGIN`-relative paths:
+  `judge` calls `scan_contamination` before any profile rule
+  (`safestos/pkg/avm-exec/src/elf_audit.rs`) and the refusal is pinned under
+  `posix-generic` as well as the Android profiles, so "audit it against a
+  profile whose prefix is Termux's" is not a choice the profiles offer — it
+  would be a change to gate G1 itself. Either way the decision is about what the
+  installer promises, not about this job.
 
 ## What a local proxy run measured (2026-12-09)
 
