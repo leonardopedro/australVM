@@ -1215,6 +1215,11 @@ impl<'a, 'b> BlockManager<'a, 'b> {
     }
 }
 
+/// Largest field offset the audit will follow from an allocation. Records, and
+/// the string/span structs, are small; a larger constant is not a field offset
+/// and is refused rather than being treated as a trustworthy bound.
+const MAX_FIELD_OFFSET: i64 = 1 << 16;
+
 /// L5's checked pass: a checked function's memory traffic must take its
 /// address from a clamp. `sandbox_clamp_addr` returns the value
 /// `select_spectre_guard` yields (the requested address or the arena base), so
@@ -1242,6 +1247,14 @@ fn audit_sandbox_addresses(
                 // 2026-12-09: L8's transcripts a, c, d and e all failed this
                 // way while a load-only unit test stayed green).
                 InstructionData::Store { args, .. } => ("store", vec![args[1]]),
+                // Read-modify-write traffic is memory traffic, and the atomics
+                // carry their address first (`atomic_rmw p, x`, `atomic_cas p,
+                // e, x`). Nothing in the lowering emits them today, so this
+                // covers a path that does not exist yet — which is the point:
+                // without these arms the pass would run, print nothing, and
+                // return Ok for a module whose only access was an atomic.
+                InstructionData::AtomicRmw { args, .. } => ("atomic_rmw", vec![args[0]]),
+                InstructionData::AtomicCas { args, .. } => ("atomic_cas", vec![args[0]]),
                 _ => continue,
             };
             for addr in addrs {
@@ -1295,12 +1308,26 @@ fn address_comes_from_allocator(
         return false;
     };
     match &func.dfg.insts[def] {
+        // One side is the allocator's pointer, the other a compile-time field
+        // offset. A *runtime* operand is refused: `iadd(au_alloc(n), x)` admits
+        // any address in the arena the module can compute, which is the
+        // arbitrary pointer arithmetic the clamp exists to prevent, and the
+        // walk cannot tell a field offset from a stolen length. The lowering
+        // passes only literals here — `__ptr_slot_get`'s offset is resolved
+        // from the record's own field table in `Compiler_cps.ml`, and every
+        // `slot_load_expr` call site passes `IntLit` — so the constant rule is
+        // what is actually emitted, not a narrowing of it (measured
+        // 2026-12-10: `dune build @runtest`, 448 tests, and L8's transcripts
+        // a–e all green under it).
         InstructionData::Binary {
             opcode: Opcode::Iadd,
             args,
-        } => args
-            .iter()
-            .any(|a| address_comes_from_allocator(func, *a, alloc_index, depth + 1)),
+        } => {
+            (address_comes_from_allocator(func, args[0], alloc_index, depth + 1)
+                && field_offset(func, args[1]))
+                || (address_comes_from_allocator(func, args[1], alloc_index, depth + 1)
+                    && field_offset(func, args[0]))
+        }
         InstructionData::Call { func_ref, .. } => {
             let Some(index) = alloc_index else {
                 return false;
@@ -1314,6 +1341,23 @@ fn address_comes_from_allocator(
                 _ => false,
             }
         }
+        _ => false,
+    }
+}
+
+/// A compile-time, non-negative, bounded field offset: an `iconst` holding
+/// `0..=MAX_FIELD_OFFSET`. Anything else — a block parameter, a load, an
+/// `iadd` of the module's own making — is not a field offset.
+fn field_offset(func: &cranelift_codegen::ir::Function, value: Value) -> bool {
+    use cranelift_codegen::ir::{InstructionData, Opcode, ValueDef};
+    let ValueDef::Result(def, 0) = func.dfg.value_def(value) else {
+        return false;
+    };
+    match &func.dfg.insts[def] {
+        InstructionData::UnaryImm {
+            opcode: Opcode::Iconst,
+            imm,
+        } => (0..=MAX_FIELD_OFFSET).contains(&i64::from(*imm)),
         _ => false,
     }
 }
@@ -2971,9 +3015,9 @@ mod a10_live_grant_tests {
 
 #[cfg(test)]
 mod sandbox_audit_tests {
-    use super::{audit_sandbox_addresses, declare_import};
+    use super::{audit_sandbox_addresses, declare_import, MAX_FIELD_OFFSET};
     use cranelift::prelude::*;
-    use cranelift_codegen::ir::{Function, UserFuncName};
+    use cranelift_codegen::ir::{AtomicRmwOp, Function, UserFuncName};
     use cranelift_codegen::isa::TargetFrontendConfig;
     use cranelift_jit::{JITBuilder, JITModule};
     use cranelift_module::{default_libcall_names, Module};
@@ -3043,6 +3087,14 @@ mod sandbox_audit_tests {
         func
     }
 
+    /// Which offset a synthetic field store adds to the allocator's pointer:
+    /// the literal the lowering emits, or a value only a caller can supply.
+    #[derive(Clone, Copy)]
+    enum FieldOffset {
+        Const(i64),
+        Runtime,
+    }
+
     /// The lowering's second trusted address producer, built the way the
     /// lowering builds it: call an imported symbol (an `ExternalName::User`
     /// naming the import's `FuncId` under namespace 0), then store a field at
@@ -3053,8 +3105,11 @@ mod sandbox_audit_tests {
         jit: &mut JITModule,
         cfg: TargetFrontendConfig,
         callee: cranelift_module::FuncId,
+        offset: FieldOffset,
     ) -> Function {
         let mut sig = Signature::new(cfg.default_call_conv);
+        // A runtime offset has to come from somewhere the audit cannot resolve.
+        sig.params.push(AbiParam::new(types::I64));
         sig.returns.push(AbiParam::new(types::I64));
         let mut func = Function::with_name_signature(UserFuncName::user(0, 0), sig);
         // Declared before the builder borrows `func`, exactly as the lowering
@@ -3064,16 +3119,60 @@ mod sandbox_audit_tests {
         {
             let mut b = FunctionBuilder::new(&mut func, &mut bcx);
             let block = b.create_block();
+            b.append_block_params_for_function_params(block);
             b.switch_to_block(block);
             b.seal_block(block);
+            let runtime = b.block_params(block)[0];
             let size = b.ins().iconst(types::I64, 24);
             let call = b.ins().call(fref, &[size]);
             let ptr = b.inst_results(call)[0];
             let field = b.ins().iconst(types::I64, 7);
-            let offset = b.ins().iconst(types::I64, 8);
-            let field_addr = b.ins().iadd(ptr, offset);
+            let delta = match offset {
+                FieldOffset::Const(n) => b.ins().iconst(types::I64, n),
+                FieldOffset::Runtime => runtime,
+            };
+            let field_addr = b.ins().iadd(ptr, delta);
             b.ins().store(MemFlagsData::new(), field, field_addr, 0);
             b.ins().return_(&[ptr]);
+            b.finalize(cfg);
+        }
+        func
+    }
+
+    /// An address-only body whose traffic is atomic: `atomic_rmw p, x` or
+    /// `atomic_cas p, e, x`, both of which take the address in `args[0]`.
+    fn atomic_body(clamped: bool, cfg: TargetFrontendConfig, cas: bool) -> Function {
+        let mut sig = Signature::new(cfg.default_call_conv);
+        sig.params.push(AbiParam::new(types::I64));
+        sig.returns.push(AbiParam::new(types::I64));
+        let mut func = Function::with_name_signature(UserFuncName::user(0, 0), sig);
+        let mut bcx = FunctionBuilderContext::new();
+        {
+            let mut b = FunctionBuilder::new(&mut func, &mut bcx);
+            let block = b.create_block();
+            b.append_block_params_for_function_params(block);
+            b.switch_to_block(block);
+            b.seal_block(block);
+            let p = b.block_params(block)[0];
+            let addr = if clamped {
+                let base = b.ins().iconst(types::I64, 0x1000);
+                let limit = b.ins().iconst(types::I64, 4096);
+                let offset = b.ins().isub(p, base);
+                let ok = b.ins().icmp(IntCC::UnsignedLessThan, offset, limit);
+                b.ins().select_spectre_guard(ok, p, base)
+            } else {
+                p
+            };
+            let old = if cas {
+                let expected = b.ins().iconst(types::I64, 0);
+                let new = b.ins().iconst(types::I64, 1);
+                b.ins().atomic_cas(MemFlagsData::new(), addr, expected, new)
+            } else {
+                let x = b.ins().iconst(types::I64, 1);
+                b.ins()
+                    .atomic_rmw(types::I64, MemFlagsData::new(), AtomicRmwOp::Add, addr, x)
+            };
+            b.ins().return_(&[old]);
             b.finalize(cfg);
         }
         func
@@ -3127,7 +3226,7 @@ mod sandbox_audit_tests {
         let alloc_index = alloc.as_u32();
         assert_ne!(alloc_index, calloc.as_u32(), "the imports are distinct ids");
 
-        let record = allocating_body(&mut jit, cfg, alloc);
+        let record = allocating_body(&mut jit, cfg, alloc, FieldOffset::Const(8));
         audit_sandbox_addresses(&record, "record", Some(alloc_index))
             .expect("a field store at the allocator's pointer is in-arena by construction");
         // Neither a missing index nor a different import's id may bless it:
@@ -3138,10 +3237,65 @@ mod sandbox_audit_tests {
         audit_sandbox_addresses(&record, "record", Some(calloc.as_u32()))
             .expect_err("a different import's id must not bless au_alloc's result");
 
-        let other = allocating_body(&mut jit, cfg, calloc);
+        let other = allocating_body(&mut jit, cfg, calloc, FieldOffset::Const(8));
         let reason = audit_sandbox_addresses(&other, "other", Some(alloc_index))
             .expect_err("au_alloc's id must not bless another import's result");
         assert!(reason.contains("LFI-5001"), "got: {reason}");
+    }
+
+    /// The offset half of the allocator rule: a field offset is a compile-time
+    /// constant, and a bounded one. `iadd(au_alloc(), n)` at a literal is the
+    /// shape `__record_new`/`__union_new` emit; the same `iadd` with a value
+    /// the module computed is arbitrary arena arithmetic, and the pass must say
+    /// so rather than "a blessed root appears somewhere in this expression".
+    #[test]
+    fn the_sandbox_audit_trusts_only_a_bounded_constant_field_offset() {
+        let mut jit = JITModule::new(JITBuilder::new(default_libcall_names()).unwrap());
+        let cfg = jit.target_config();
+        let alloc = declare_import(&mut jit, "au_alloc", 1).expect("au_alloc declares");
+        let alloc_index = Some(alloc.as_u32());
+
+        let near = allocating_body(&mut jit, cfg, alloc, FieldOffset::Const(MAX_FIELD_OFFSET));
+        audit_sandbox_addresses(&near, "near", alloc_index)
+            .expect("the largest field offset is still a field offset");
+
+        let runtime = allocating_body(&mut jit, cfg, alloc, FieldOffset::Runtime);
+        let reason = audit_sandbox_addresses(&runtime, "runtime", alloc_index)
+            .expect_err("a runtime offset on the allocator's pointer is refused");
+        assert!(reason.contains("LFI-5001"), "got: {reason}");
+        assert!(reason.contains("runtime"), "got: {reason}");
+
+        let far = allocating_body(
+            &mut jit,
+            cfg,
+            alloc,
+            FieldOffset::Const(MAX_FIELD_OFFSET + 8),
+        );
+        audit_sandbox_addresses(&far, "far", alloc_index)
+            .expect_err("an offset past MAX_FIELD_OFFSET is not a field offset");
+    }
+
+    /// Read-modify-write traffic is audited like any other access, on the
+    /// address in `args[0]` of `atomic_rmw`/`atomic_cas`. No lowering path
+    /// emits an atomic today; this pins the verdict so the first one cannot
+    /// arrive unaudited and pass by default.
+    #[test]
+    fn the_sandbox_audit_refuses_an_unclamped_atomic() {
+        let jit = JITModule::new(JITBuilder::new(default_libcall_names()).unwrap());
+        let cfg = jit.target_config();
+        for cas in [false, true] {
+            let raw = atomic_body(false, cfg, cas);
+            let reason = audit_sandbox_addresses(&raw, "atomic", None)
+                .expect_err("an atomic on a raw address is refused");
+            assert!(reason.contains("LFI-5001"), "got: {reason}");
+            assert!(
+                reason.contains(if cas { "atomic_cas" } else { "atomic_rmw" }),
+                "the refusal names the atomic: {reason}"
+            );
+            let clamped = atomic_body(true, cfg, cas);
+            audit_sandbox_addresses(&clamped, "atomic clamped", None)
+                .expect("an atomic through the clamp satisfies the audit");
+        }
     }
 }
 
