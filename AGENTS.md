@@ -216,6 +216,18 @@ shell, so the `nix-shell -p python3 --run …` wrapper is part of each command:
   from rotting. `make annotation-selftests` runs it and
   `scripts/avm-hot-bench-report`'s selftest locally (plain bash: no dune, no
   bridge).
+  The workspace total is written down three times — this step's own name
+  (`(N passed / M ignored, measured DATE)`), the README banner and §3 of
+  `PLAN_avm_pkg.md` — so `declared [ROOT]` compares them (exit 1, naming the
+  site that moved) and `expect <log> [ROOT]` compares the same declarations
+  with the log's census, including the plan's `(N of them)` binary count. The
+  gate runs `declared`, which needs no cargo, so a half-edit is red before any
+  run; the avm-pkg step runs `expect` on green, so the number in the step name
+  cannot outlive a real run. Neither can know the total without a log, and the
+  gate has none — it checks agreement, not measurement. Both modes have
+  selftest cases over a fixture tree (agreeing, README drift, plan drift,
+  matching log, stale log), and breaking the step-name comparison or the log
+  comparison was mutation-tested to fail them.
 - `scripts/avm-hot-bench-report [--status N] [--reference|--not-reference]
   <out>` — the avm-pkg job's hot-store smoke reporting half. It prints the
   report, then: nothing on success; the last three lines as `::error

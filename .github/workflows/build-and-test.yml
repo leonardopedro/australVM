@@ -825,6 +825,13 @@ jobs:
           log="$RUNNER_TEMP/avm-pkg-tests.log"
           status=0
           cargo test --workspace 2>&1 | tee "$log" || status=$?
+          # The count in this step's own name is a claim about the log above:
+          # `expect` compares it (and the README/plan copies) with what the
+          # census read, so the name cannot outlive a real run. Only on green —
+          # a red suite has no total to compare.
+          if [ "$status" -eq 0 ]; then
+            bash "$GITHUB_WORKSPACE/scripts/avm-test-census" expect "$log" "$GITHUB_WORKSPACE"
+          fi
           # Exits with cargo's status, so the step still fails on a red suite.
           bash "$GITHUB_WORKSPACE/scripts/avm-test-census" --status "$status" "$log"
 

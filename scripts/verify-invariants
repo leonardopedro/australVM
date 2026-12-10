@@ -5562,6 +5562,26 @@ case $_t0_job_status in
         ;;
 esac
 
+# The avm-pkg step's name carries the workspace totals (`(N passed / M ignored,
+# measured DATE)`), and the README banner and §3 of `PLAN_avm_pkg.md` carry the
+# same number. Three copies of one number drift, so `avm-test-census declared`
+# compares them; it needs no cargo, so a half-edit is red here before any run.
+# What it cannot know is today's true total: the measured comparison is
+# `avm-test-census expect "$log"`, run by the step itself on the log the census
+# just read, which is the only place that log exists.
+_avm_totals_status=0
+_avm_totals_log="$(bash "$repo_root/scripts/avm-test-census" declared "$repo_root" 2>&1)" \
+    || _avm_totals_status=$?
+case $_avm_totals_status in
+    0)
+        check "pkg: the avm-pkg test totals are one number in the step name, README and plan" true
+        ;;
+    *)
+        printf '%s\n' "$_avm_totals_log" | tail -3 | sed 's/^/    /' >&2
+        check "pkg: the avm-pkg test totals are one number in the step name, README and plan" false
+        ;;
+esac
+
 # --- Egison: the generated rules and the conformance oracle ------------------
 # PLAN_egison.md ships its rule modules as generator output, not hand-written
 # Austral: `scripts/egison-gen` reads `rules.egison` and emits one module per

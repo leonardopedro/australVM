@@ -1,0 +1,170 @@
+#!/usr/bin/env python3
+"""Triage the `pkg termux translation` run a dispatch started.
+
+`make dispatch-pkg-termux-avm` ends at a run URL. Reading that run is not a
+`curl` of a log, though: GitHub answers `…/jobs/<id>/logs` and `…/runs/<id>/logs`
+with 403 (`Must have admin rights to Repository`) for anyone but an admin, so
+the failure has to be read from what *is* readable — the job list, each job's
+steps, and the annotations a step published. This prints exactly those, in
+order, and stops at the first job that is not green, because the steps after it
+never ran.
+
+The step/annotation pairing is what `docs/pkg-termux-avm.md` should be read
+against: the doc lists the jobs' steps in order, what each proves, and the
+message each fails with, so a signature in the annotations is the finding.
+
+    nix-shell -p python3 --run \
+      "python3 scripts/pkg-termux-avm-triage [--run ID] [--repo OWNER/NAME]"
+
+No token is needed: the job list and the annotation endpoints are public for a
+public repository. `GH_TOKEN`/`GITHUB_TOKEN` is used when it is set, which a
+private repository needs.
+
+Exit status: 0 the run finished and every job is success or skipped; 1 the run
+is unfinished or a job is red; 2 a usage/network/API error (nothing was judged).
+"""
+
+import argparse
+import json
+import os
+import sys
+import urllib.error
+import urllib.request
+
+API = "https://api.github.com"
+WORKFLOW = "pkg-termux-avm.yml"
+# A step's annotations are capped: GitHub keeps ten per step, so a job that
+# published more than that has had the rest dropped and this says so rather
+# than implying the list is complete.
+ANNOTATION_CAP = 10
+
+
+def get(url, token):
+    req = urllib.request.Request(url, headers={"Accept": "application/vnd.github+json"})
+    if token:
+        req.add_header("Authorization", "Bearer " + token)
+    req.add_header("User-Agent", "pkg-termux-avm-triage")
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            return json.load(r)
+    except urllib.error.HTTPError as e:
+        detail = e.read().decode("utf-8", "replace").strip()
+        raise SystemExit(
+            "triage: %s answered HTTP %d: %s" % (url, e.code, detail or e.reason)
+        )
+    except urllib.error.URLError as e:
+        raise SystemExit("triage: cannot reach %s: %s" % (url, e.reason))
+
+
+def latest_dispatch_run(repo, token):
+    url = "%s/repos/%s/actions/workflows/%s/runs?event=workflow_dispatch&per_page=1" % (
+        API,
+        repo,
+        WORKFLOW,
+    )
+    runs = get(url, token).get("workflow_runs", [])
+    if not runs:
+        raise SystemExit(
+            "triage: no workflow_dispatch run of %s on %s has ever been recorded"
+            % (WORKFLOW, repo)
+        )
+    return runs[0]
+
+
+def run(repo, run_id, token):
+    if run_id is None:
+        r = latest_dispatch_run(repo, token)
+        run_id = r["id"]
+    else:
+        r = get("%s/repos/%s/actions/runs/%s" % (API, repo, run_id), token)
+    status, conclusion = r.get("status"), r.get("conclusion")
+    print(
+        "run %s  %s/%s  %s on %s  %s"
+        % (
+            run_id,
+            r.get("status"),
+            r.get("conclusion") or "-",
+            r.get("name"),
+            r.get("head_branch"),
+            r.get("html_url", ""),
+        )
+    )
+    head = r.get("head_sha") or ""
+    if head:
+        print("head %s  event %s" % (head, r.get("event")))
+    return run_id, status, conclusion
+
+
+def jobs(repo, run_id, token):
+    url = "%s/repos/%s/actions/runs/%s/jobs?per_page=100" % (API, repo, run_id)
+    found = get(url, token).get("jobs", [])
+    if not found:
+        raise SystemExit("triage: run %s lists no jobs yet" % run_id)
+    return found
+
+
+def annotations(repo, job_id, token):
+    # A job id is a check-run id, and the annotations are read through the
+    # repository-scoped endpoint: the unscoped `/check-runs/<id>/annotations`
+    # answers 404 for a public repo's run (measured 2026-12-10 on job
+    # 148938350578), which reads as "no annotations" if the return value is
+    # taken at face value.
+    url = "%s/repos/%s/check-runs/%s/annotations" % (API, repo, job_id)
+    try:
+        body = get(url, token)
+    except SystemExit as e:
+        print("    cannot read annotations: %s" % e)
+        return []
+    # This endpoint answers a bare list (the check-runs object form is the one
+    # with an `annotations` key), so both shapes are accepted rather than
+    # crashing on the shape it actually returns.
+    return body if isinstance(body, list) else body.get("annotations", [])
+
+
+def main():
+    p = argparse.ArgumentParser(description="triage the tier-0 dispatch run")
+    p.add_argument("--run", type=int, help="run id (default: the latest dispatch)")
+    p.add_argument(
+        "--repo",
+        default=os.environ.get("REPO", "leonardopedro/australVM"),
+        help="OWNER/NAME (default: $REPO, else leonardopedro/australVM)",
+    )
+    a = p.parse_args()
+    token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
+    run_id, status, _conclusion = run(a.repo, a.run, token)
+
+    red = []
+    for j in jobs(a.repo, run_id, token):
+        print("\njob %s: %s/%s" % (j.get("name"), j.get("status"), j.get("conclusion") or "-"))
+        for s in j.get("steps") or []:
+            mark = s.get("conclusion") or s.get("status")
+            if mark not in ("success", "skipped"):
+                print("  step %s. %s: %s" % (s.get("number"), s.get("name"), mark))
+        if j.get("conclusion") not in ("success", "skipped"):
+            red.append(j)
+    for j in red:
+        ann = annotations(a.repo, j["id"], token)
+        if not ann:
+            print("\n  %s: no annotations published (read the step name above)" % j.get("name"))
+            continue
+        print("\n  %s: %d annotation(s)" % (j.get("name"), len(ann)))
+        for a_ in ann:
+            print("    [%s] %s" % (a_.get("annotation_level"), (a_.get("message") or "").strip()))
+        if len(ann) >= ANNOTATION_CAP:
+            print(
+                "    (at the %d-annotation cap: anything after these was dropped by GitHub)"
+                % ANNOTATION_CAP
+            )
+
+    if status != "completed":
+        print("\nrun is %s: not judged yet" % status)
+        return 1
+    if red:
+        print("\n%d job(s) not green; triage against docs/pkg-termux-avm.md" % len(red))
+        return 1
+    print("\nevery job is success or skipped")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
