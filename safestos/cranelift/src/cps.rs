@@ -1236,7 +1236,10 @@ impl<'a, 'b> BlockManager<'a, 'b> {
         // charge from ever becoming a credit, so no argument can buy the
         // caller steps back.
         let zero = self.builder.ins().iconst(types::I64, 0);
-        let negative = self.builder.ins().icmp(IntCC::SignedLessThan, declared, zero);
+        let negative = self
+            .builder
+            .ins()
+            .icmp(IntCC::SignedLessThan, declared, zero);
         let bytes = self.builder.ins().select(negative, zero, declared);
         let unit = self.builder.ins().iconst(types::I64, HOST_BYTES_PER_STEP);
         let steps = self.builder.ins().sdiv(bytes, unit);

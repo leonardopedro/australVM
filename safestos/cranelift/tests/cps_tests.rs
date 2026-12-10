@@ -1286,11 +1286,8 @@ extern "C" fn uk_test_charge(_handle: i64, bytes: i64) -> i64 {
 #[test]
 #[ignore]
 fn fuel_host_charge_child_exit() {
-    austral_cranelift_bridge::register_static_symbol(
-        "uk_test_charge",
-        uk_test_charge as *const u8,
-    )
-    .expect("register the test kernel symbol");
+    austral_cranelift_bridge::register_static_symbol("uk_test_charge", uk_test_charge as *const u8)
+        .expect("register the test kernel symbol");
     let cps = cps_v1_named(
         "child_host_charge",
         &body_call_import_2args("uk_test_charge", 0, 100_000),
@@ -1305,11 +1302,8 @@ fn fuel_host_charge_child_exit() {
 #[test]
 #[ignore]
 fn fuel_host_charge_fits_child_exit() {
-    austral_cranelift_bridge::register_static_symbol(
-        "uk_test_charge",
-        uk_test_charge as *const u8,
-    )
-    .expect("register the test kernel symbol");
+    austral_cranelift_bridge::register_static_symbol("uk_test_charge", uk_test_charge as *const u8)
+        .expect("register the test kernel symbol");
     let cps = cps_v1_named(
         "child_host_charge_fits",
         &body_call_import_2args("uk_test_charge", 0, 100_000),
