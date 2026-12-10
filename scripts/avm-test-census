@@ -6,7 +6,10 @@
 # step needs admin rights to read, so the per-binary split is reported as
 # annotations, which the run page shows on its own: one line per test binary
 # (name + passed/failed/ignored) plus, on failure, the failure lines the census
-# does not already carry (`failures:`, the test names, the `error:` line). This
+# does not already carry (`failures:`, the test names, the `error:` line). A
+# green run reports every binary; a red one reports only the binaries that are
+# not `ok` and then the tail, because GitHub keeps ten annotations per step and
+# the workspace has more than ten binaries. This
 # script is that half of the step, so the failure path (`::error`, not
 # `::notice`; the census lines; the annotated tail) has a fixture in the repo —
 # `avm-test-census.golden`, next to this script, holds the exact output of every
@@ -65,35 +68,51 @@ census() {  # LOGFILE OUTFILE
 # `avm-pkg test output` says nothing new — and GitHub shows at most ten
 # annotations per step, so the repeats would push the actual failure off the
 # page. Progress lines are therefore dropped (`Compiling`, `Running`,
-# `Doc-tests`, `Finished`) and the last 20 *kept* lines are reported, with the
+# `Doc-tests`, `Finished`) and the last N *kept* lines are reported, with the
 # SGR sequences cargo emits on the runner stripped, as the census does.
-fail_tail() {  # LOGFILE
-    awk '
+fail_tail() {  # LOGFILE [LIMIT]
+    awk -v limit="${2:-20}" '
       {
         line = $0
         gsub(/\033\[[0-9;]*m/, "", line)
         if (line ~ /^[[:space:]]*(Compiling|Running|Doc-tests|Finished)[[:space:]]/) next
         if (line ~ /^test result:/) next
         n++
-        buf[n % 20] = line
+        buf[n % limit] = line
       }
       END {
-        first = (n > 20) ? n - 19 : 1
+        first = (n > limit) ? n - limit + 1 : 1
         for (i = first; i <= n; i++)
-            printf "::error title=avm-pkg test output::%s\n", buf[i % 20]
+            printf "::error title=avm-pkg test output::%s\n", buf[i % limit]
       }
     ' "$1"
 }
 
+# Green runs report every binary. A red one spends its annotation slots on the
+# failure instead: the census lines that are not `test result: ok.` (the FAILED
+# binary, or the did-not-compile line) come first and the failure tail follows,
+# because GitHub keeps the first ten annotations and a workspace with ten or
+# more test binaries used to fill all ten with green lines, hiding the failing
+# one entirely (measured on run 48484030081, 2026-12-10: ten annotations, every
+# one `ok`, no way to name the failure from the page).
 report() {  # STATUS LOGFILE
-    local status=$1 log=$2 out level
+    local status=$1 log=$2 out red
     out=$(mktemp) || exit 2
     census "$log" "$out"
-    if [ "$status" -eq 0 ]; then level=notice; else level=error; fi
-    while IFS= read -r line; do
-        printf '::%s title=avm-pkg test census::%s\n' "$level" "$line"
-    done < "$out"
-    if [ "$status" -ne 0 ]; then fail_tail "$log"; fi
+    if [ "$status" -eq 0 ]; then
+        while IFS= read -r line; do
+            printf '::notice title=avm-pkg test census::%s\n' "$line"
+        done < "$out"
+    else
+        red=$(grep -cv 'test result: ok\.' "$out")
+        grep -v 'test result: ok\.' "$out" |
+            while IFS= read -r line; do
+                printf '::error title=avm-pkg test census::%s\n' "$line"
+            done
+        # Ten slots per step: whatever the failure lines did not use goes to
+        # the tail, which is where the test name and the error line are.
+        fail_tail "$log" $((10 - red > 0 ? 10 - red : 1))
+    fi
     rm -f "$out"
 }
 
@@ -180,6 +199,28 @@ selftest() {
     echo $? > "$tmp/broken.out.rc"
     same_rc 101 "$tmp/broken.out" "compile-failure path"
     expect_golden "compile-failure path" "$tmp/broken" compile-failure
+
+    # A red run in a workspace with more test binaries than the step has
+    # annotation slots: the green lines must not take the slots the failure
+    # needs. This is the shape of run 48484030081 — twelve `ok` binaries ahead
+    # of the failing one, ten annotations, none of them the failure.
+    {
+        for i in 1 2 3 4 5 6 7 8 9 10 11 12; do
+            printf '%s\n' "     Running unittests src/lib.rs (/w/safestos/pkg/target/debug/deps/late_$i-0123456789ab)"
+            if [ "$i" -eq 12 ]; then
+                printf '%s\n' 'test result: FAILED. 8 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s'
+            else
+                printf '%s\n' 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s'
+            fi
+        done
+        printf '%s\n' 'failures:'
+        printf '%s\n' '    late::tests::the_last_binary_fails'
+        printf '%s\n' 'error: test failed, to rerun pass `--lib`'
+    } > "$tmp/red-many.log"
+    bash "$SELF" --status 101 "$tmp/red-many.log" > "$tmp/red-many.out" 2>&1
+    echo $? > "$tmp/red-many.out.rc"
+    same_rc 101 "$tmp/red-many.out" "red path, many binaries"
+    expect_golden "red path, many binaries" "$tmp/red-many" red-many
 
     # An unknown argument is a usage error, never a silent census of nothing.
     bash "$SELF" --bogus "$tmp/green.log" > "$tmp/usage.out" 2>&1
