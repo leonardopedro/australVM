@@ -136,13 +136,18 @@ the totality pass shipped as a flat `lib/Totality.ml` — see §2 and §4.8.
 | Capability gating (`EPERM` w/o `NetworkCap`) | blocked at type + OS level | **live build path**: `build --policy` on a policy that does not permit `Execute` exits 1 with `EPERM: capability denied for action Execute` and no builder process exists (a marker-writing stand-in compiler never runs; nothing is recorded in the store); the permit control reaches the compiler, so the refusal is Cedar's. A permitted build's compiler runs in the granted namespaces, where an outbound connect finds no route (`sandboxed_child_cannot_reach_outside`). **Live load path**: `avm-pkg load --policy` asks `Execute`, then one `Call:<symbol>` per declared import, against the cell's own table — a cell that may run but may not call `au_alloc` exits 1 with `EPERM: capability denied for action "Call:au_alloc"` before relocation, and the permit control links the image and runs it through the runner | pass (both paths; the loader's executor is named by the caller, §4.14) |
 | Language totality | 100 % of unbounded constructs rejected at compile time | **pass for the shipped v1 rule set** (while / call cycles / foreign, embed, fptr): rejected at compile time under `--pkg-totality=true` — red probe `BadDrv.aum` (`rule 1`) leaves `rotten` absent from plan.json, control without the flag compiles and records `unproven` | pass |
 
-Suite: `cargo test --workspace` → **199 passed, 0 failed, 6 ignored**, exit 0
-(2026-11-27 re-run on this checkout; the Sprint 6 hardening added 16 tests and
+Suite: `cargo test --workspace` → **392 passed, 0 failed, 6 ignored**, exit 0
+(2026-12-10 re-run on this checkout; the figure was 199 at the 2026-11-27
+measurement below, and the Sprint 6 hardening added 16 tests and
 Sprint 7's manifest/trait seams added 8 — see §9.2 and §9.3. Earlier runs:
 158 after Sprint 6, 142 on 2026-11-26 (avm-vmm had gained the `EINTR`
-retry test), 141 on 2026-11-21, 137 on 2026-11-18. Per crate now:
-avm-cas 44 + the `bootstrap_recipes` binary (1 passed, 1 ignored), avm-cli
-25, avm-eval 25, avm-exec 17, avm-manifest 6, avm-virtio 19, avm-vmm 29;
+retry test), 141 on 2026-11-21, 137 on 2026-11-18. Per test binary now
+(22 of them):
+avm-cas 70, avm-cli 67 (the `avm_pkg` binary), avm-exec 97 + its
+`avce_from_object` binary 4, avm-manifest 37, avm-eval 25, avm-virtio 19,
+avm-vmm 29, avm-termux 7, the ten `pack_*` suites 36, and the
+`bootstrap_recipes` binary (1 passed, 1 ignored); `lfi_verify` and
+`termux2avm` run no tests yet and still report `ok`;
 the six ignored
 are the heavy/timing acceptances: hot-store ×4, the 5,000-node warm-eval,
 and the real-payload Bootstrap round trip, each exercised separately in
@@ -1459,7 +1464,9 @@ tests. HTTP/3 had no loopback server at 7.3; §9.4 adds one (`pack_h3.rs`).
 Measured 2026-11-27, real server + real client: a 300 000-byte blob (6
 chunks) pushed to a loopback `avm-uploadd` as **one** pack, pulled into a
 fresh store as **one** pack fetch, `cmp` byte-identical. Workspace:
-`cargo test --workspace` → **199 passed / 6 ignored / 0 failed** (see §9.5);
+`cargo test --workspace` → **199 passed / 6 ignored / 0 failed** at that
+measurement, **392 passed / 6 ignored / 0 failed** re-measured 2026-12-10
+(per binary in §9.5);
 `cargo clippy -p avm-cas --all-targets -D warnings` clean, and
 `cargo clippy -p avm-uploadd -p graft-avm --no-deps -D warnings` clean.
 `../graft` remains uncommitted by that repo's policy ("never commit without
@@ -1529,10 +1536,11 @@ derivations all round-trip; the same repository opened without `--ca-file`
 is refused. `pack_http.rs` and `pack_h3.rs` share `tests/support/mod.rs`, so
 the two transports serve one repository implementation.
 
-Measured 2026-11-28: `cargo test --workspace` → **199 passed / 6 ignored /
-0 failed** (avm-cas 67 + bootstrap 1, pack_h3 1, pack_http 2, pack_s3 3,
-avm-cli 28, avm-eval 25, avm-exec 17, avm-manifest 6, avm-virtio 19,
-avm-vmm 29); `cargo clippy -p avm-cas --all-targets -D warnings` clean;
+Measured 2026-12-10 (the 2026-11-28 figure was 199): `cargo test --workspace` →
+**392 passed / 6 ignored / 0 failed** (avm-cas 70 + bootstrap 1, pack_h3 3,
+pack_http 3, pack_s3 4, avm-cli 67, avm-eval 25, avm-exec 97 + 4, avm-manifest
+37, avm-virtio 19, avm-vmm 29, avm-termux 7; the remaining `pack_*` suites
+make up the difference); `cargo clippy -p avm-cas --all-targets -D warnings` clean;
 graft-avm **29 passed**, `cargo clippy -p graft-avm --all-targets --no-deps -D
 warnings` clean. Not covered: a real S3 endpoint (no credentials here) and a
 public HTTP/3 server; both are exercised only against loopback mocks, and the
@@ -1619,7 +1627,8 @@ backend is only self-consistent. No binary prints a skip (a pass) unless
 silent gap. Measured 2026-11-28 with nixpkgs
 `minio-2025-10-15T17-29-55Z` (insecure package, allowed explicitly): **1
 passed**, 0.35 s including bucket creation, and the loopback mock's three
-tests still pass unchanged. Workspace: **199 passed / 6 ignored / 0 failed** (graft-avm and avm-uploadd
+tests still pass unchanged. Workspace: **392 passed / 6 ignored / 0 failed**
+(re-measured 2026-12-10; 199 on 2026-11-28; graft-avm and avm-uploadd
 are `../graft` and counted separately, above).
 
 ## §9.6 Sprint 8.3 record — started 2026-11-28
