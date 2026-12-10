@@ -1,0 +1,11 @@
+w5-resample-drift-control: tree: 95995695e6ba… (root and release copies agree)
+w5-resample-drift-control: default run: gate exited 0 — verify-invariants: 277 passed, 13 explained gap(s), 0 failed
+w5-resample-drift-control:   note: a bridge copy was absent when sampled; re-sampled while the replacement settled
+w5-resample-drift-control:   [pass] W5 (checked): the bridge the gate loads is the release artifact it was built from
+w5-resample-drift-control:   the copy was held 1.04 s (absent→restored), then the gate re-sampled and passed
+w5-resample-drift-control: held — an absent copy was re-sampled and the bridge identity still passes
+w5-resample-drift-control:   [gap]  W5: loaded bridge is the release artifact (one of the two copies is absent)
+w5-resample-drift-control:   [pass] W5: the bridge-copy scan refuses the direct form and ignores the rename form
+w5-resample-drift-control:   the copy was held 0.00 s (absent→restored) with AUSTRALVM_W5_PRESENT_TRIES=0
+w5-resample-drift-control: held — with the retry disabled the same hold reads as a missing bridge, so the pass above is the re-sample
+w5-resample-drift-control: held — both directions measured, and the bridge copy is back to 95995695e6ba…

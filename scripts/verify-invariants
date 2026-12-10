@@ -505,8 +505,12 @@ _cl_loaded="$repo_root/libaustral_cranelift_bridge.so"
 # artifact (one of the two copies is absent)`, which tells the reader a bridge is
 # missing when it is only being replaced. Re-sample the absence too, and let the
 # digest loop below decide what is really wrong once the file settles.
+# The count is `AUSTRALVM_W5_PRESENT_TRIES` so the control that exercises this
+# window in the other direction (`scripts/w5-resample-drift-control`) can run the
+# same block with the retry disabled and require the gap the loop now prevents;
+# an absence held across the whole window still gaps either way.
 _cl_present_tries=0
-while [ "$_cl_present_tries" -lt 3 ] &&
+while [ "$_cl_present_tries" -lt "${AUSTRALVM_W5_PRESENT_TRIES:-3}" ] &&
       { [ ! -f "$_cl_built" ] || [ ! -f "$_cl_loaded" ]; }; do
     sleep 1
     _cl_present_tries=$((_cl_present_tries + 1))

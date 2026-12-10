@@ -214,9 +214,11 @@ HOST_LOADER = /lib64/ld-linux-x86-64.so.2
 # Both halves run `DRIFT_JOBS` gate runs at a time (default: one per core).
 # Concurrency is sound because the controls are independent: each writes only
 # its own scratch copy, takes its own `TMPDIR` for the gate's `mktemp -d` roots,
-# and reads the repository without writing it. The exception is
-# `obj-drift-control` and `subst-obligation-drift-control`, which edit the tree
-# and rebuild, so they stay last and serial. Measured 2026-11-18 on a two-core host, everything
+# and reads the repository without writing it. The exceptions are
+# `w5-resample-drift-control`, which moves the root bridge copy aside for a
+# second to exercise the W5 re-sample (a parallel gate would read that as a
+# missing bridge), and `obj-drift-control` and `subst-obligation-drift-control`,
+# which edit the tree and rebuild, so those three stay last and serial. Measured 2026-11-18 on a two-core host, everything
 # holding either way: the then-14 `w3-drift-controls` cases take 62m43s at -j 1
 # and 44m9s at -j 2 (`mm0-toolchain-gap` joined as the 15th afterwards; 15/15 in
 # 18m49s at -j 12 on 2026-11-20), the read-only controls 22m44s serial and
@@ -297,6 +299,8 @@ drift-controls: | check-bridge-fresh stage-bridge
 	@bash scripts/w3-drift-controls -j $(DRIFT_JOBS) all
 	@printf '%s\n' $(READ_ONLY_CONTROLS) \
 	  | xargs -P $(DRIFT_JOBS) -I{} bash -c 'echo "--- {}"; bash {}'
+	@echo "--- scripts/w5-resample-drift-control (holds the root bridge copy aside: serial)"
+	@bash scripts/w5-resample-drift-control
 	@echo "--- scripts/obj-drift-control (edits the tree, rebuilds: serial)"
 	@obj_log="$$(mktemp)"; \
 	  AVM_TREE_LOCK_HELD=1 OBJ_DRIFT_GATE_LOG="$$obj_log" bash scripts/obj-drift-control; rc=$$?; \
