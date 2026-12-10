@@ -5502,7 +5502,12 @@ check_py "pkg: the two-root job's work-root assertions refuse every drift" \
 # refused rather than publish an empty audit. The refusal assertions were
 # mutation-tested — `|| true` on the audit, and dropping the empty-bundle
 # check, each make it fail. Exit 2 is an absent `dpkg-deb`/`avm-pkg`, which is
-# a gap, not a pass.
+# a gap, not a pass. There are two ways to be unexercisable and the gap used to
+# assert both at once ("dpkg-deb or avm-pkg absent"), so it quoted neither: it
+# named an absent tool while a 2026-12-07 build without the `audit` subcommand
+# sat on disk and answered the dispatch with a usage dump. The script now probes
+# the binary's `help` listing for the subcommand and exits 2 with the real
+# reason, and the gap quotes that line.
 #
 # `dpkg-deb` is not in the devshell, so this locates it rather than requiring a
 # caller to prepend it to PATH: a store copy first, then `nix build` of the
@@ -5532,7 +5537,12 @@ case $_t0_audit_status in
         [ -n "$_t0_dpkg_bin" ] && echo "       (dpkg-deb located at $_t0_dpkg_bin)"
         ;;
     2)
-        gap "pkg: tier-0 extract+audit not exercised (dpkg-deb or avm-pkg absent; no store copy under ${AVM_NIX_STORE:-/nix/store} and no nix build)"
+        # Exit 2 is either tool being missing, or a build too old to have
+        # `audit`; the script names which, so quote it rather than asserting a
+        # cause the gate did not measure.
+        _t0_reason="$(printf '%s\n' "$_t0_audit_log" \
+            | sed -n 's/^\(selftest\|pkg-tier0-audit\): //p' | head -1)"
+        gap "pkg: tier-0 extract+audit not exercised (${_t0_reason:-no reason reported})"
         ;;
     *)
         printf '%s\n' "$_t0_audit_log" | tail -3 | sed 's/^/    /' >&2

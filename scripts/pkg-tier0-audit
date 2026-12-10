@@ -5,9 +5,11 @@
 # It is a script rather than two inline workflow steps so `selftest` can run the
 # same code over a synthetic `.deb` (`dpkg-deb --build`) whose answer is known:
 # a host ELF must be refused under `android-aarch64`, and a payload of scripts
-# must be counted and skipped rather than refused. `dpkg-deb` is the one tool
-# that has to exist for either; absent, `selftest` exits 2, which
-# `verify-invariants` reports as an explained gap instead of a pass.
+# must be counted and skipped rather than refused. Two things have to be there
+# for either: `dpkg-deb`, and an `avm-pkg` that implements `audit`. Either one
+# missing — including a build older than the subcommand — and `selftest` exits 2
+# with the reason, which `verify-invariants` reports as an explained gap instead
+# of a pass.
 #
 #   pkg-tier0-audit extract --debs DIR --payload DIR --avm PATH [--profile NAME]
 #   pkg-tier0-audit selftest [--avm PATH]
@@ -54,6 +56,21 @@ resolve_avm() {
     exit 2
 }
 
+# Presence is not capability. A binary built before the `audit` subcommand
+# still answers the dispatch — with the usage dump and status 2, from inside
+# `set -e`, which reads exactly like "no binary" and made the gate report an
+# absent tool while a stale build sat on disk. `help` lists the implemented
+# commands and opens no store, so it is the probe: it costs one process, creates
+# nothing, and stays right for a build that predates `help` itself (that one
+# answers the usage too, and so is diagnosed as stale here).
+require_audit() {
+    if ! "$avm" help 2>/dev/null | grep -q '^  audit '; then
+        echo "pkg-tier0-audit: $avm is a stale build without the 'audit' subcommand;" \
+            "rebuild it with: cargo build -p avm-cli --manifest-path safestos/pkg/Cargo.toml" >&2
+        exit 2
+    fi
+}
+
 # <debs dir> <payload dir> — extraction and audit, the two things the job does.
 extract_and_audit() {
     local debs="$1" payload="$2" deb name
@@ -73,6 +90,7 @@ extract_and_audit() {
 
 selftest() {
     resolve_avm
+    require_audit
     if ! command -v dpkg-deb >/dev/null 2>&1; then
         echo "selftest: dpkg-deb is not on PATH" >&2
         exit 2
@@ -140,6 +158,7 @@ case "$mode" in
         [ -n "$debs" ] || usage
         [ -n "$payload" ] || usage
         resolve_avm
+        require_audit
         extract_and_audit "$debs" "$payload"
         ;;
     selftest) selftest ;;
