@@ -5338,6 +5338,31 @@ check "CI: every workflow runner label is a hosted image or self-hosted ($_ci_ru
 check "CI: every workflow needs: names a job in the same file ($_ci_needs reference(s))" \
     test -z "$_ci_need_bad"
 
+# Reading a failed run's log without admin rights goes through
+# `scripts/ci-logs`, so what it prints and exits with is load-bearing:
+# `scripts/ci-logs-selftest` replays the API through its `--fixtures DIR`
+# answer source with the proxy on a closed port, and pins the `--list`, table,
+# `--no-logs`, `--job` and `--run` shapes byte-exact plus exit 0/1/2/64. It
+# caught a real ordering bug: the raw log bytes bypassed the text buffer, so a
+# redirected run printed the log above the `--- log` line announcing it.
+# Mutation-tested: dropping that flush, exiting 2 instead of 64 on a usage
+# error, and rewording the no-match message each turn it red.
+_ci_logs_status=0
+_ci_logs_log="$(bash "$repo_root/scripts/ci-logs-selftest" 2>&1)" \
+    || _ci_logs_status=$?
+case $_ci_logs_status in
+    0)
+        check "CI: the ci-logs reader's listing, table, log and exit statuses hold" true
+        ;;
+    2)
+        gap "CI: ci-logs selftest not exercised ($(printf '%s\n' "$_ci_logs_log" | tail -1))"
+        ;;
+    *)
+        printf '%s\n' "$_ci_logs_log" | tail -5 | sed 's/^/    /' >&2
+        check "CI: the ci-logs reader's listing, table, log and exit statuses hold" false
+        ;;
+esac
+
 # --- CI: the scheduled umbrella run is flagged when it is missing or red ------
 # The live question is asked of the runs API by
 # `.github/workflows/umbrella-schedule-check.yml`, and this gate makes no
