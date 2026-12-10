@@ -4469,15 +4469,21 @@ check "LFI: the loader admits a .avm cell through lfi-verify before relocating i
         && grep -q 'fn an_indirect_branch_through_a_nameable_register_is_refused' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
         && grep -q 'an address this scan never admitted' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
         && grep -q 'fn an_indirect_branch_through_a_copied_register_is_refused' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
-        && grep -q 'fn a_copy_chain_ends_at_an_undecoded_word_or_a_branch_target' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'fn a_copy_chain_ends_at_an_undecoded_word' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'fn a_copy_chain_survives_a_branch_target' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
         && grep -q 'copied from x{origin} at offset' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
         && grep -q 'fn effect(word: u32) -> Option<Effect>' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
-        && grep -q 'provenance = \[None; 32\]' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'type Provenance = \[Option<(usize, usize)>; 32\]' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'fn merge(a: Provenance, b: Provenance) -> Provenance' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'fn transfer(word: u32, at: usize, mut state: Provenance) -> Provenance' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'states\[successor\] = Some(merged)' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
         && grep -q '"branch-through-arena-base"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
         && grep -q '"branch-through-platform-register"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
         && grep -q '"branch-through-copied-arena-base"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
         && grep -q '"branch-through-copied-platform-register"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
         && grep -q '"branch-through-copied-other-register"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q '"branch-through-copied-arena-base-after-a-branch"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q '"branch-through-a-copy-on-one-path-only"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
         && grep -q '"eret-in-text"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
         && grep -q '"drps-in-text"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
         && grep -q '"indirect-branch-calls"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
@@ -4488,6 +4494,9 @@ check "LFI: the loader admits a .avm cell through lfi-verify before relocating i
         && test -x '$repo_root/scripts/lfi-object-check' \
         && test -x '$repo_root/scripts/lfi-aarch64-crosscheck' \
         && test -x '$repo_root/scripts/lfi-acceptance' \
+        && test -x '$repo_root/scripts/l4-copy-drift-control' \
+        && grep -qF 'state = [None; 32]; // l4-copy-control: the pass carries nothing' '$repo_root/scripts/l4-copy-drift-control' \
+        && grep -qF '[FAIL] LFI: an independent AArch64 disassembly agrees with the scan (L4)' '$repo_root/scripts/l4-copy-drift-control' \
         && test -f '$repo_root/examples/lfi-acceptance/Workload.aum' \
         && test -f '$repo_root/examples/lfi-acceptance/Denied.aum' \
         && test -f '$repo_root/examples/lfi-acceptance/Fuel.aum' \

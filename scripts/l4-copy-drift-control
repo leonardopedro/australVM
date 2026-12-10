@@ -1,0 +1,155 @@
+#!/usr/bin/env bash
+# L4 copy-pass negative control.
+#
+# `verify.rs::forbid_supervisor_calls` carries a register's provenance across a
+# `mov` chain, and since the CFG dataflow it carries it across branch targets too
+# (`transfer`/`merge`). A source pin alone cannot show that this pass is what
+# refuses a laundered `br x21`: `scripts/verify-invariants` greps the names, and
+# a pass that kept the names but proved nothing would still satisfy them. This
+# control makes the pass prove nothing — `transfer` clears the state on entry to
+# every word, so no copy is ever carried — rebuilds `lfi-verify`, and requires
+# **the gate** to refuse the tree:
+#
+#   [FAIL] LFI: an independent AArch64 disassembly agrees with the scan (L4)
+#
+# because the scan now admits `branch-through-copied-arena-base` and its
+# siblings while GNU objdump still classifies them forbidden. The gate's shape
+# pin is required to stay green in the same run: it reads names, and that is
+# exactly the difference this control is about. A `[pass]` line the mutation
+# cannot touch (`LFI: the loader admits a .avm cell through lfi-verify before
+# relocating it (L4)`) is required too, so the expected `[FAIL]` is not also
+# what a gate broken at startup prints.
+#
+# The file is mutated in place because the gate reads the tree, not a copy, and
+# the rebuilt binary is what `scripts/lfi-aarch64-crosscheck` runs; the trap
+# restores the original bytes and rebuilds them, and the restore is asserted by
+# digest, then the crosscheck is re-run and required green. That is the failure
+# mode that matters here — leaving a weakened verifier behind — so the restore
+# path is part of the measurement.
+#
+# This is not in `READ_ONLY_CONTROLS`: it edits the tree and rebuilds twice.
+# `dune` is not needed, but cargo and the gate are, so run it in the flake:
+#
+#   nix develop "git+file://$PWD" -c bash scripts/l4-copy-drift-control
+set -u
+
+repo_root="$(cd "$(dirname "$0")/.." && pwd)"
+source_file="$repo_root/safestos/pkg/avm-exec/src/verify.rs"
+manifest="$repo_root/safestos/pkg/Cargo.toml"
+binary="$repo_root/safestos/pkg/target/release/lfi-verify"
+
+anchor='fn transfer(word: u32, at: usize, mut state: Provenance) -> Provenance {'
+mutation='    state = [None; 32]; // l4-copy-control: the pass carries nothing'
+expected_fail='[FAIL] LFI: an independent AArch64 disassembly agrees with the scan (L4)'
+untouched_pass='[pass] LFI: the loader admits a .avm cell through lfi-verify before relocating it (L4)'
+crosscheck="$repo_root/scripts/lfi-aarch64-crosscheck"
+
+if [ ! -f "$source_file" ]; then
+    echo "l4-copy-drift-control: missing $source_file" >&2
+    exit 1
+fi
+if [ "$(grep -c -x -F "$anchor" "$source_file")" -ne 1 ]; then
+    echo "l4-copy-drift-control: expected exactly one transfer definition in $source_file:" >&2
+    echo "    $anchor" >&2
+    echo "  the control is anchored to the pass it weakens; update this line with it" >&2
+    exit 1
+fi
+
+build() {
+    cargo build --release --manifest-path "$manifest" -p avm-exec --bin lfi-verify >/dev/null 2>"$1"
+}
+
+scratch="$(mktemp -d "${TMPDIR:-/tmp}/avm-l4-copy.XXXXXX")"
+backup="$scratch/verify.rs.orig"
+cp "$source_file" "$backup"
+original_sha="$(sha256sum "$backup" | cut -d' ' -f1)"
+
+# The built binary is backed up beside the source: an interrupted run must not
+# leave a verifier that proves nothing for the next gate run to trust.
+restore() {
+    cp "$backup" "$source_file"
+    if [ -f "$scratch/lfi-verify.orig" ]; then
+        cp "$scratch/lfi-verify.orig" "$binary"
+    fi
+}
+trap 'restore; rm -rf "$scratch"' EXIT INT TERM
+
+if [ -x "$binary" ]; then
+    cp "$binary" "$scratch/lfi-verify.orig"
+fi
+
+# Insert the clear as the first statement of `transfer`. Nothing else changes:
+# the same names, the same effect table, the same refusal text — only the state
+# the pass carries, which is the thing the fixtures measure.
+awk -v anchor="$anchor" -v mutation="$mutation" '
+    $0 == anchor {
+        print
+        print mutation
+        applied++
+        next
+    }
+    { print }
+    END { exit applied == 1 ? 0 : 1 }
+' "$backup" >"$scratch/verify.rs.mutated" || {
+    echo "l4-copy-drift-control: the mutation did not apply" >&2
+    exit 1
+}
+cp "$scratch/verify.rs.mutated" "$source_file"
+
+if ! build "$scratch/mutated-build.log"; then
+    sed 's/^/    /' "$scratch/mutated-build.log" >&2
+    echo "l4-copy-drift-control: the mutated verifier did not build" >&2
+    exit 1
+fi
+
+# The gate is the measurement, so it runs whole. Its own `[FAIL]` line names the
+# pin; the crosscheck's per-fixture lines are in the same log and are printed
+# only when the control fails, so a red run is readable.
+log="$scratch/gate.log"
+bash "$repo_root/scripts/verify-invariants" >"$log" 2>&1
+gate_status=$?
+
+restore
+restored_sha="$(sha256sum "$source_file" | cut -d' ' -f1)"
+if [ "$restored_sha" != "$original_sha" ]; then
+    echo "l4-copy-drift-control: the restore did not reproduce the original bytes" >&2
+    exit 1
+fi
+if ! build "$scratch/restored-build.log"; then
+    sed 's/^/    /' "$scratch/restored-build.log" >&2
+    echo "l4-copy-drift-control: could not rebuild after restoring $source_file" >&2
+    exit 1
+fi
+
+failed=0
+if [ "$gate_status" -eq 0 ]; then
+    echo "l4-copy-drift-control: the gate admitted a tree whose copy pass proves nothing" >&2
+    failed=1
+elif ! grep -qF "$expected_fail" "$log"; then
+    echo "l4-copy-drift-control: the gate failed without the copy-pass line:" >&2
+    echo "    $expected_fail" >&2
+    failed=1
+fi
+if ! grep -qF "$untouched_pass" "$log"; then
+    echo "l4-copy-drift-control: an unrelated L4 line went red, so the failure is not attributable:" >&2
+    echo "    $untouched_pass" >&2
+    failed=1
+fi
+
+# The tree is back; the verifier that answered the gate above was the mutated
+# one, so the restored binary is rebuilt and re-measured rather than trusted.
+if ! "$crosscheck" >"$scratch/restored-crosscheck.log" 2>&1; then
+    sed 's/^/    /' "$scratch/restored-crosscheck.log" >&2
+    echo "l4-copy-drift-control: the restored tree does not pass the crosscheck" >&2
+    exit 1
+fi
+
+if [ "$failed" -ne 0 ]; then
+    echo "--- gate log tail ---" >&2
+    tail -40 "$log" >&2
+    exit 1
+fi
+
+echo "l4-copy-drift-control: the weakened copy pass built, and the gate refused it with \`$expected_fail\`"
+echo "l4-copy-drift-control: restored bytes and rebuilt binary re-pass the crosscheck ($(tail -1 "$scratch/restored-crosscheck.log"))"
+exit 0

@@ -183,34 +183,58 @@ device), and reconciled with
     `x21`'s arm renumbered to a register the check never sees, the new test
     fails (the file restored from a copy, digest `f35892d3…` re-checked). This
     bounds the *spelling*; the copy pass below carries the bound to the value
-    within a block, and “Not claimed” under L4 states where it stops.
-  - **L4 (indirect branches follow register copies, 2026-12-09):** the bound
-    above read only the number the branch word names, so `mov x9, x21; br x9`
-    was admitted. `verify.rs::forbid_supervisor_calls` now keeps a block-local
-    provenance table: a decoded `mov Xd, Xm` (`effect`'s `Copy`) sets
-    `provenance[dst]`, a decoded write (`Writes`) clears that register, any
-    word the pass does not decode (a load, a store, an unlisted form) drops the
-    whole block's provenance, and every entry and every direct-branch target
-    starts a new block (`resets`), so the pass never carries a copy across
-    control flow. A `br`/`blr`/`ret` through a register whose origin is `x18`
-    or `x21` is refused with the copy's offset and the origin's reason.
-    Measured the same day:
+    through the control-flow graph, and “Not claimed” under L4 states where it
+    stops.
+  - **L4 (indirect branches follow register copies, 2026-12-09; the copies
+    cross branch targets since 2026-12-10):** the bound above read only the
+    number the branch word names, so `mov x9, x21; br x9` was admitted.
+    `verify.rs::forbid_supervisor_calls` first kept a block-local provenance
+    table; it now runs a forward **must-analysis over the control-flow graph**
+    built from the text. One node per decoded word: a conditional branch has
+    its target and its fall-through, an unconditional `b` only its target, `bl`
+    leaves for its callee and no edge returns (a return is not this pass's to
+    follow), `br`/`blr`/`ret` end a path, and every entry is seeded with the
+    empty state. `transfer` applies one word to the state entering it — a
+    decoded `mov Xd, Xm` (`effect`'s `Copy`) sets `state[dst]`, a decoded write
+    (`Writes`) clears it, a word the pass does not decode (a load, a store, an
+    unlisted form) clears the whole state — and `merge` keeps only the entries
+    every predecessor agrees on, so a join is an intersection and never a guess
+    about which arm ran. A `br`/`blr`/`ret` through a register whose origin is
+    `x18` or `x21` is refused with the copy's offset and the origin's reason,
+    wherever in the graph the copy was made.
+    Measured 2026-12-09–10:
     `verify.rs::an_indirect_branch_through_a_copied_register_is_refused`
     refuses `mov x5, x21; br x5`, `mov x6, x18; blr x6` and the two-step
     `mov x5, x21; mov x7, x5; ret x7`;
-    `a_copy_chain_ends_at_an_undecoded_word_or_a_branch_target` pins the two
-    places the pass stops (`ldr x5, [x0]` and a `b` whose target is the `br`),
-    so the admission is a stated limit rather than an accident. `--selftest`
-    holds **24 cases (7 admitted, 17 refused)** with three new fixtures
-    (`branch-through-copied-arena-base`,
-    `branch-through-copied-platform-register`, and
-    `branch-through-copied-other-register` admitted), and
-    `scripts/lfi-aarch64-crosscheck`'s disassembler follows the same `mov`
-    chain — `compared=21 clean=8 forbidden=11 leaves=2`, and the real
-    `examples/lfi-ring` cell is still clean, so the pass does not refuse text
-    this tree emits. Negative control measured in place: with the `x21` copy
-    origin renumbered, the new test fails (the file restored from a copy,
-    digest re-checked).
+    `a_copy_chain_survives_a_branch_target` refuses `mov x5, x21; b +4; br x5`
+    (the copy crosses the target) and still admits
+    `mov x5, x21; cbz x0, +8; mov x5, x0; br x5` (the arms disagree at the
+    join, so nothing is proven); and `a_copy_chain_ends_at_an_undecoded_word`
+    pins the remaining stop (`ldr x5, [x0]`), so that admission is a stated
+    limit rather than an accident. `--selftest` holds **26 cases (8 admitted,
+    18 refused)** with five copy fixtures (the three straight-line ones above,
+    `branch-through-copied-arena-base-after-a-branch` refused, and
+    `branch-through-a-copy-on-one-path-only` admitted), and
+    `scripts/lfi-aarch64-crosscheck`'s disassembler follows the same chain
+    across branch words — **compared=23 clean=9 forbidden=12 leaves=2** — and
+    the real `examples/lfi-ring` cell is still clean, so the pass does not
+    refuse text this tree emits. `cargo test -p avm-exec --lib` **97 passed**.
+    Negative controls measured in place: with the `x21` copy origin renumbered
+    the copy test fails, and with the `b`/`bl` edge dropped the dataflow test
+    fails (the file restored from a copy each time, digest re-checked).
+    `scripts/l4-copy-drift-control` measures the same weakening through **the
+    gate**: it makes `transfer` clear the state on entry to every word,
+    rebuilds `lfi-verify`, and requires the whole gate to exit non-zero with
+    `[FAIL] LFI: an independent AArch64 disassembly agrees with the scan (L4)`
+    while the shape pin and the loader's L4 line stay `[pass]`; it then
+    restores the source bytes and the binary, checks the digest, and re-runs
+    the crosscheck green (measured 2026-12-10: exit 0 for the control, the
+    gate refused, the restored crosscheck held). Its wiring — the script at
+    the path above, the `state = [None; 32]; // l4-copy-control` anchor and the
+    expected `[FAIL]` line — is pinned by
+    `LFI: the loader admits a .avm cell through lfi-verify before relocating it
+    (L4)`, so a rename of the pass or of the verdict fails the gate rather than
+    silently orphaning the control.
   - **L7 (staging built 2026-12-07; executor built 2026-12-08):** linking
     Rust+`cap-std` + Austral `.avm` cells into `cps_worker` + `avm-exec`
     `linker.rs`. The linker and provider admission are built and tested in
@@ -906,17 +930,19 @@ Done (elevated, 2026-12-05):
   barrier/immediate words and the branch targets are read the same way by an
   independent decoder; it does not prove the mask exhaustive over every
   system-register encoding.
-- Not claimed: property 5 does not *track* what an indirect branch reads
-  beyond one straight-line block. The register bound refuses `x18` and `x21` by
-  name and the copy pass follows `mov` chains inside a block, so `mov x9, x21;
-  br x9` is now refused; but a cell that spills the value (`str`/`ldr`), passes
-  it through an instruction the pass does not decode, or carries it across a
-  branch target — both pinned as admitted by
-  `a_copy_chain_ends_at_an_undecoded_word_or_a_branch_target` — or loads the
-  base from its own data, branches through a register the decode cannot
-  attribute and is admitted. The pass refuses only what a block proves; it is
-  not a dataflow over the control-flow graph. What bounds those is the rest of
-  the tier: the text carries no
+- Not claimed: property 5 does not trace a value through the words it does not
+  model. The register bound refuses `x18` and `x21` by name, and the copy pass
+  is now a must-analysis over the control-flow graph — a `mov` chain survives
+  a branch target when every path agrees and is dropped where two arms do not
+  (`a_copy_chain_survives_a_branch_target`) — so `mov x9, x21; br x9` and a
+  copy that crosses a branch are both refused. But a cell that spills the value
+  (`str`/`ldr`), passes it through an instruction the pass does not decode
+  (which clears the state, pinned by
+  `a_copy_chain_ends_at_an_undecoded_word`), or loads the base from its own
+  data, branches through a register the decode cannot attribute and is
+  admitted. The pass refuses only what the graph proves about *registers*; it
+  is not a memory model, so a store and a later load are not connected. What
+  bounds those is the rest of the tier: the text carries no
   supervisor call (property 4, every byte of it), every entry is a `bti c`
   landing pad (property 1), a cell has no capability that computes another
   mapping's address — the linker patches absolute provider addresses into the
@@ -929,15 +955,17 @@ Done (elevated, 2026-12-05):
   rather than a word it never read. That is the argument, not a decode, and the
   plan states it as such.
 Blocked:
-- Register-indirect branches (`br`/`blr`) are not tracked *across* blocks, per
+- Register-indirect branches (`br`/`blr`) are not tracked *through memory*, per
   “Not claimed” above: the two registers whose contents this tree defines are
-  refused by name and the value's provenance is followed through `mov` copies
-  within one straight-line block, but a spill, an undecoded word or a branch
-  target drops it. Closing the rest needs a feature the cell format does not
-  carry (a per-word target-free guarantee, e.g. hardware BTI on every byte or a
-  sandbox that faults a branch outside `PROT_BTI`-mapped text) or a full
-  dataflow over the control-flow graph — a block-local pass, which now exists,
-  is not enough.
+  refused by name, the value's provenance is followed through `mov` copies
+  across branch targets (a must-analysis that intersects at joins), and a word
+  the pass does not decode clears the state rather than guess. Closing the rest
+  needs a memory model the pass does not have — a `str`/`ldr` pair with its
+  addressing arithmetic, plus enough aliasing to say the spill is the same
+  value — or a feature the cell format does not carry (a per-word target-free
+  guarantee, e.g. hardware BTI on every byte or a sandbox that faults a branch
+  outside `PROT_BTI`-mapped text). The control-flow half of the old gap is
+  closed; the memory half is not.
 
 ### L5 — LFI register/ABI adaptation (started)
 **Decision (2026-12-03): neither A nor B as stated — use Cranelift's own

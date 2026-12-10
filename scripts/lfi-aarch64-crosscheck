@@ -157,8 +157,11 @@ disassemble() {
             # A branch through a register the block copied one of those into
             # names the same address, so the copy is followed here the way the
             # scan follows it: `mov xD, xM` propagates the origin, and any
-            # other instruction drops what this side knew (the scan is
-            # block-local in the same way).
+            # other non-branch instruction drops what this side knew. A branch
+            # word does not drop it (`tracked` below), because the scan follows
+            # a copy across a branch target; a listed overwrite still clears
+            # the entry, which is how the one-path-only fixture reaches the
+            # same admission on both sides.
             if ((m == "br" || m == "blr" || m == "ret") && (($(k + 1)) in copy)) bad = 1
             # The system group is an allowlist in the scan (`hints`, `barriers`,
             # `msr`-immediate, `dc`/`ic` maintenance), so every other system
@@ -187,13 +190,17 @@ disassemble() {
                 else delete copy[dst]
                 tracked = 1
             }
-            if (!tracked) for (r in copy) delete copy[r]
             # A direct branch prints its target as a bare hex operand
             # (`b 0x44`, `cbz x0, 0x8c`, `b.eq 0x84  // b.none`). The first
             # such operand after the mnemonic, before any `//` comment, is the
             # target; a target at or past the end of the blob is in another
             # mapping.
             is_branch = (m == "b" || m == "bl" || m == "cbz" || m == "cbnz" || m == "tbz" || m == "tbnz" || m ~ /^b\.[a-z]+$/)
+            # The scan carries a copy across a branch target, so this side
+            # keeps the map across the branch word too (the join itself is
+            # read in listing order; see the one-path-only fixture).
+            if (is_branch) tracked = 1
+            if (!tracked) for (r in copy) delete copy[r]
             if (is_branch) {
                 target = ""
                 for (j = k + 1; j <= NF; j++) {

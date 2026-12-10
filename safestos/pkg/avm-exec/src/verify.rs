@@ -218,35 +218,74 @@ fn forbid_supervisor_calls(view: &CellView<'_>, arch: &str) -> Result<(), String
     match arch {
         "aarch64" => {
             let (words, _) = view.text[..code.len()].as_chunks::<4>();
-            // Every entry and every direct branch target is a place control
-            // reaches without falling through the word before it, so the
-            // straight-line provenance starts empty there. A target the scan
-            // cannot decode is simply not in the set (and the word it lands on
-            // is scanned on its own terms).
-            let mut resets: Vec<usize> = view
-                .symdefs
+            // Provenance is a forward must-analysis over the control-flow
+            // graph, not a straight-line table: a `mov` chain that crosses a
+            // branch target keeps its origin when every path into that word
+            // agrees on it, and loses it where two paths disagree. The graph
+            // has one node per decoded word. A conditional branch carries an
+            // edge to its target and to its fall-through; an unconditional
+            // `b` only to its target; `bl` leaves for its callee and no edge
+            // comes back (a return is not this pass's to follow); and
+            // `br`/`blr`/`ret` end a path, because what they reach is not in
+            // the encoding. A target the scan cannot decode has no successor,
+            // and the word it lands on is scanned on its own terms.
+            let successors: Vec<Vec<usize>> = words
                 .iter()
-                .map(|s| s.offset as usize)
-                .filter(|&at| at < code.len())
+                .enumerate()
+                .map(|(index, word)| {
+                    let word = u32::from_le_bytes(*word);
+                    let fallthrough = (index + 1 < words.len()).then_some(index + 1);
+                    match branch_target(word, index * 4) {
+                        Some((target, name)) => {
+                            let lands = (target >= 0
+                                && (target as usize) < code.len()
+                                && target % 4 == 0)
+                                .then_some(target as usize / 4);
+                            match name {
+                                "b" | "bl" => lands.into_iter().collect(),
+                                _ => lands.into_iter().chain(fallthrough).collect(),
+                            }
+                        }
+                        None if matches!(
+                            word & 0xFFFF_FC1F,
+                            0xD61F_0000 | 0xD63F_0000 | 0xD65F_0000
+                        ) => Vec::new(),
+                        None => fallthrough.into_iter().collect(),
+                    }
+                })
                 .collect();
-            for (index, word) in words.iter().enumerate() {
-                if let Some((target, _)) = branch_target(u32::from_le_bytes(*word), index * 4) {
-                    if target >= 0 && (target as usize) < code.len() && target % 4 == 0 {
-                        resets.push(target as usize);
+            // `states[i]` is the provenance entering word `i`; `None` is "no
+            // path on this graph has reached it yet". Every entry is seeded
+            // with the empty state, because a function may be called from
+            // anywhere and starts with nothing proven.
+            let mut states: Vec<Option<Provenance>> = vec![None; words.len()];
+            let mut work: std::collections::VecDeque<usize> = std::collections::VecDeque::new();
+            for symdef in &view.symdefs {
+                let at = symdef.offset as usize;
+                if at < code.len() && at % 4 == 0 && states[at / 4].is_none() {
+                    states[at / 4] = Some([None; 32]);
+                    work.push_back(at / 4);
+                }
+            }
+            while let Some(index) = work.pop_front() {
+                let state = states[index].expect("a queued word has a state");
+                let out = transfer(u32::from_le_bytes(words[index]), index * 4, state);
+                for &successor in &successors[index] {
+                    let merged = match states[successor] {
+                        // Only what every predecessor agrees on survives a
+                        // join; anything else is not proven.
+                        Some(existing) => merge(existing, out),
+                        None => out,
+                    };
+                    if states[successor] != Some(merged) {
+                        states[successor] = Some(merged);
+                        work.push_back(successor);
                     }
                 }
             }
-            // `provenance[r]` is the register `r` was copied from and the
-            // offset of the copy, while the block proves it. `None` is "not
-            // known to hold a named register", which admits the branch — the
-            // same verdict as before this pass existed.
-            let mut provenance: [Option<(usize, usize)>; 32] = [None; 32];
             for (index, word) in words.iter().enumerate() {
                 let offset = index * 4;
                 let word = u32::from_le_bytes(*word);
-                if resets.contains(&offset) {
-                    provenance = [None; 32];
-                }
                 let supervisor_call = match word & 0xFFE0_001F {
                     0xD400_0001 => Some("svc"),
                     0xD400_0002 => Some("hvc"),
@@ -345,7 +384,9 @@ fn forbid_supervisor_calls(view: &CellView<'_>, arch: &str) -> Result<(), String
                             )));
                         }
                         // A copy of one of those registers carries the same
-                        // address, so the block's provenance is read here too.
+                        // address, so the provenance entering this word is
+                        // read here too.
+                        let provenance = states[index].unwrap_or([None; 32]);
                         if let Some((origin, copied_at)) = provenance[register as usize] {
                             let why = named_register(origin as u32).unwrap_or("a named register");
                             return Err(refuse(format!(
@@ -382,22 +423,6 @@ fn forbid_supervisor_calls(view: &CellView<'_>, arch: &str) -> Result<(), String
                             code.len()
                         )));
                     }
-                }
-                // Update what this word does to the block's provenance. A word
-                // the pass does not decode drops it rather than keep a copy
-                // alive across an instruction that may have overwritten it —
-                // the pass refuses only what it can prove.
-                match effect(word) {
-                    Some(Effect::Copy { dst, src }) => {
-                        provenance[dst] = if named_register(src as u32).is_some() {
-                            Some((src, offset))
-                        } else {
-                            provenance[src]
-                        };
-                    }
-                    Some(Effect::Writes { dst }) => provenance[dst] = None,
-                    Some(Effect::Inert) => {}
-                    None => provenance = [None; 32],
                 }
             }
         }
@@ -439,9 +464,46 @@ fn named_register(register: u32) -> Option<&'static str> {
     }
 }
 
-/// What a word does to the block's register provenance. Only the forms this
-/// pass decodes are named; anything else is `None`, which drops the block's
-/// provenance (never fails open on a register the word might overwrite).
+/// What each register is known to hold, per word of the scan: the register a
+/// `mov` chain copied it from and the offset of the first copy. `None` is "not
+/// known to hold a named register", which admits the branch.
+type Provenance = [Option<(usize, usize)>; 32];
+
+/// Join two provenances where two control-flow paths meet: keep only the
+/// entries both agree on, which is what makes the branch check a must-analysis
+/// instead of a guess about which path ran.
+fn merge(a: Provenance, b: Provenance) -> Provenance {
+    let mut out = [None; 32];
+    for register in 0..32 {
+        if a[register].is_some() && a[register] == b[register] {
+            out[register] = a[register];
+        }
+    }
+    out
+}
+
+/// Apply one word to the state entering it. A word the pass does not decode
+/// clears the state rather than keep a copy alive across an instruction that
+/// may have overwritten it — the pass refuses only what it can prove.
+fn transfer(word: u32, at: usize, mut state: Provenance) -> Provenance {
+    match effect(word) {
+        Some(Effect::Copy { dst, src }) => {
+            state[dst] = if named_register(src as u32).is_some() {
+                Some((src, at))
+            } else {
+                state[src]
+            };
+        }
+        Some(Effect::Writes { dst }) => state[dst] = None,
+        Some(Effect::Inert) => {}
+        None => state = [None; 32],
+    }
+    state
+}
+
+/// What a word does to the register provenance. Only the forms this pass
+/// decodes are named; anything else is `None`, which clears the provenance
+/// (never fails open on a register the word might overwrite).
 enum Effect {
     /// `mov Xd, Xm` — `Xd` now holds whatever `Xm` held.
     Copy { dst: usize, src: usize },
@@ -850,31 +912,71 @@ mod tests {
         }
     }
 
-    /// The pass is block-local, and says so by admitting the two places its
-    /// provenance ends: a word it does not decode, and control arriving at a
-    /// target. Neither may be read as a refusal, and neither may be read as a
-    /// check — the plan's “Not claimed” records the gap both leave open.
+    /// A word the pass does not decode still ends a `mov` chain: a load's
+    /// result is not something the scan can attribute, so the branch after it
+    /// is admitted. The plan's “Not claimed” records the gap this leaves.
     #[test]
-    fn a_copy_chain_ends_at_an_undecoded_word_or_a_branch_target() {
-        for words in [
-            // `mov x5, x21`; `ldr x5, [x0]`; `br x5` — the load is undecoded.
-            vec![BTI_C, 0xAA15_03E5, 0xF940_0005, 0xD61F_00A0],
-            // `mov x5, x21`; `b +4` (to the `br`); `br x5` — the branch lands
-            // on a new block, whose provenance starts empty.
-            vec![BTI_C, 0xAA15_03E5, 0x1400_0001, 0xD61F_00A0],
-        ] {
-            let doc = avce(
-                "aarch64",
-                vec![AvceFn {
-                    name: "main".to_string(),
-                    body: padded_body(&words),
-                    relocs: Vec::new(),
-                }],
-                vec![],
-            );
-            verify_cell(&cell(&doc), &VerifyOptions::default())
-                .expect("the block-local pass refuses only what it proves");
-        }
+    fn a_copy_chain_ends_at_an_undecoded_word() {
+        // `mov x5, x21`; `ldr x5, [x0]`; `br x5`.
+        let words = vec![BTI_C, 0xAA15_03E5, 0xF940_0005, 0xD61F_00A0];
+        let doc = avce(
+            "aarch64",
+            vec![AvceFn {
+                name: "main".to_string(),
+                body: padded_body(&words),
+                relocs: Vec::new(),
+            }],
+            vec![],
+        );
+        verify_cell(&cell(&doc), &VerifyOptions::default())
+            .expect("an undecoded word is not a proof about what the register holds");
+    }
+
+    /// The pass follows a copy across a branch target, because provenance is a
+    /// dataflow over the control-flow graph now rather than a straight-line
+    /// table: a `b` to the `br` carries the state, and a join keeps only what
+    /// every path agrees on (`merge`), so an overwrite on one arm drops it.
+    /// `cbz x0, +8` is `0xb4000040`.
+    #[test]
+    fn a_copy_chain_survives_a_branch_target() {
+        // `mov x5, x21`; `b +4`; `br x5`: one path into the branch, and it
+        // carries the copy, so the laundered branch is still refused.
+        let words = vec![BTI_C, 0xAA15_03E5, 0x1400_0001, 0xD61F_00A0];
+        let doc = avce(
+            "aarch64",
+            vec![AvceFn {
+                name: "main".to_string(),
+                body: padded_body(&words),
+                relocs: Vec::new(),
+            }],
+            vec![],
+        );
+        let refused = verify_cell(&cell(&doc), &VerifyOptions::default())
+            .expect_err("a copy that crosses a branch target is still a copy");
+        assert!(refused.contains("`br x5`"), "{refused}");
+        assert!(refused.contains("copied from x21"), "{refused}");
+
+        // `mov x5, x21`; `cbz x0, +8`; `mov x5, x0`; `br x5`: the two arms
+        // disagree about x5 at the join, so nothing is proven and the branch
+        // is admitted — the merge is an intersection, not a union.
+        let words = vec![
+            BTI_C,
+            0xAA15_03E5,
+            0xB400_0040,
+            0xAA00_03E5,
+            0xD61F_00A0,
+        ];
+        let doc = avce(
+            "aarch64",
+            vec![AvceFn {
+                name: "main".to_string(),
+                body: padded_body(&words),
+                relocs: Vec::new(),
+            }],
+            vec![],
+        );
+        verify_cell(&cell(&doc), &VerifyOptions::default())
+            .expect("a join keeps only what every path proves");
     }
 
     /// A cell laid out by hand: `build_cell` will not place a reloc past the

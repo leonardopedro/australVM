@@ -401,6 +401,29 @@ fn fixtures() -> Vec<Fixture> {
             vec![],
             Expect::Admit,
         ),
+        // The pass is a dataflow, so the copy is still proven after control
+        // reaches the `br` through a branch target (`b +4`).
+        single(
+            "branch-through-copied-arena-base-after-a-branch",
+            "aarch64",
+            // mov x5, x21; b +4; br x5
+            &[BTI_C, 0xAA15_03E5, 0x1400_0001, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        // The same shape with one arm overwriting x5 before the join: the
+        // paths disagree, so the branch stays admitted (the merge keeps only
+        // what every path proves). `cbz x0, +8` = `0xb4000040`.
+        single(
+            "branch-through-a-copy-on-one-path-only",
+            "aarch64",
+            // mov x5, x21; cbz x0, +8; mov x5, x0; br x5
+            &[BTI_C, 0xAA15_03E5, 0xB400_0040, 0xAA00_03E5, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Admit,
+        ),
         single(
             "unpadded-entry",
             "aarch64",
