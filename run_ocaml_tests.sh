@@ -1,6 +1,11 @@
 #!/usr/bin/env bash
 # Build + run the australVM OCaml test suites inside the project's own nix
-# dev shell — the same flow CI runs (`nix-shell --command 'make test'`).
+# dev shell — the same flow CI runs (`nix develop .#ocaml -c 'make test'`).
+#
+# Use the flake shell, not a bare `nix-shell` (AGENTS.md, the glibc note): the
+# suite needs `digestif` and the `eqaf` it propagates, which only the flake's
+# `buildInputs` provide. Outside the shell `dune build @runtest` stops at
+# `digestif/dune-package … Error: Library "eqaf" not found`.
 #
 # The flake (nixos-unstable) pins an OCaml + rustc pair on one glibc, so the
 # cranelift bridge .so and the OCaml test binaries stay link-compatible; the
