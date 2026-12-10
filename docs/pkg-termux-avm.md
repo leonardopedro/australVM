@@ -154,3 +154,49 @@ Signatures:
 - exit 1 with an ELF named — that binary's `e_machine`/ABI is not aarch64
   Android. Check whether the file came from the host build (`host-build` tools
   must not be packaged) or from a recipe that bypassed `CC`.
+- `read <payload>/…/copyright: No such file or directory (os error 2)` — a
+  *dangling* symlink aborted the walk. Measured 2026-12-09: Termux ships
+  `share/doc/<pkg>/copyright -> ../../LICENSES/<id>.txt` and the `LICENSES`
+  tree is not in the package, so a payload has thirty of them in a three-package
+  subset. Fixed in `collect_files`: a link that names nothing is skipped, since
+  it cannot be an ELF.
+- `ELF text names the upstream prefix `/data/data/com.termux/files/usr/lib`,
+  which this application id cannot reach` — gate G1's contamination rule, and
+  **it refuses every stock Termux package**: 154 ELFs in the 90 `.deb`s of a
+  `bash dash grep` build carry that prefix, `attr`'s `DT_RUNPATH` being exactly
+  it. This is not a wrong-ABI finding; it is the rule saying a payload built for
+  Termux's own prefix cannot be installed under another application id. The step
+  cannot go green until the payload is relocated to `$ORIGIN`-relative paths:
+  `judge` calls `scan_contamination` before any profile rule
+  (`safestos/pkg/avm-exec/src/elf_audit.rs`) and the refusal is pinned under
+  `posix-generic` as well as the Android profiles, so "audit it against a
+  profile whose prefix is Termux's" is not a choice the profiles offer — it
+  would be a change to gate G1 itself. Either way the decision is about what the
+  installer promises, not about this job.
+
+## What a local proxy run measured (2026-12-09)
+
+No dispatch could be made (no token in the environment), so the three steps were
+run directly in the pinned image with `podman`, over the pinned
+`termux-packages` tree. It measures the steps, not the runner:
+
+- **3 passed**, both branches: `fuse-overlayfs version 1.13` straight from the
+  image, and `NDK 30 at /root/lib/android-ndk-r30` after `setup-android-sdk.sh`
+  ran (the image has no NDK under `$HOME`).
+- **5 passed against a real tree**: after building `bash dash grep` (and their
+  dependency closure), the step printed `cross configure: 32 config.log(s) under
+  /root/.termux-build` and exited 0. The logs sit at
+  `<topdir>/<pkg>/build/config.log` and carry `--host=aarch64-linux-android` and
+  `…/aarch64-linux-android24-clang`, so the two greps match real output rather
+  than only the stub trees of `scripts/pkg-termux-avm-selftest`.
+- **4 cannot complete under rootless `podman`**: the `less` tarball carries
+  uid/gid 197609 (its release was built on Windows) and a user namespace cannot
+  `chown` to it, so `tar` exits inside `termux_step_get_source`. As root those
+  chowns succeed, so this is the local environment and not the job; the proxy
+  run sets `TAR_OPTIONS="--no-same-owner --no-same-permissions"` to continue.
+  `fuse-overlayfs` needs `--device /dev/fuse --cap-add SYS_ADMIN` here, for the
+  same reason: the overlay mount is what `termux_setup_toolchain_30.sh` does.
+- **6 was reached** and failed twice, in the two ways listed above: the dangling
+  `copyright` link (now fixed) and then the Termux-prefix refusal. So the tier-0
+  job's first real run will be red at step 6 for the prefix reason, whatever
+  step 4 does.

@@ -367,8 +367,19 @@ jobs:
       # shell and unfer checked out at `main` as a sibling. It used to live in
       # `nix-pkg`, which cannot run it: that job keeps unfer at the digest pin
       # and never builds the bridge.
+      #
+      # The cap is 30, not 15, because 15 was the run: the green tree at
+      # `fd0f812ad` took 14m18s (20:48:59 → 21:03:17), and run 48380145082 at
+      # `4aef467ec` was killed at exactly 15 minutes with no failing check — the
+      # gate's own text was never the problem. A gate that is within a minute of
+      # its cap reports a scheduling accident as a red gate, so the headroom is
+      # the measurement, not a guess. The job's own cap (240) is unchanged.
+      #
+      # Measured after the change: 13m39s in run 48411502943 (22:18:27 →
+      # 22:32:06) and 17m12s in the standalone job of run 48424373452 — both
+      # green, the slower one under half the new cap.
       - name: verify-invariants (against the built tree)
-        timeout-minutes: 15
+        timeout-minutes: 30
         run: nix develop "git+file://$PWD#ocaml" -c bash scripts/verify-invariants
 
       # The default run compiles `DEFAULT_SUITES`, and the collector refuses a
@@ -508,9 +519,17 @@ jobs:
   # ── Cranelift JIT + safestos integration stack ────────────────────
   # H1 (PLAN_HARNESS): maintenance-invariant gate. Requires the sibling
   # unfer checkout (the gate cross-checks the symbol census against unfer_ffi).
+  #
+  # The job cap is 75, not 45, because 45 is the run: the green tree at
+  # `fd0f812ad` used 32m46s (19m06s `make bridge` + 10m41s gate), and run
+  # 48411502943 at `26475bf93` was cancelled at exactly 45m13s mid-gate — a
+  # colder cargo target and a gate that grew with the tier-0 merge. Neither
+  # the bridge build nor the gate failed anything; the budget was the whole
+  # reason. The step's own cap (30) stays: it is the gate's, and measured
+  # separately.
   verify-invariants:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 75
 
     steps:
       - name: Checkout australVM

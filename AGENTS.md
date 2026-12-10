@@ -202,8 +202,13 @@ shell, so the `nix-shell -p python3 --run …` wrapper is part of each command:
   line already carries the result and GitHub shows ten annotations per step —
   and the "did not compile" line when no `test result:` appeared). `--status` is
   cargo's exit status, which the script
-  exits with, so the step still fails on a red suite. `selftest` exercises the
-  green, red, compile-failure and usage paths, diffing each case's output
+  exits with, so the step still fails on a red suite. A red run annotates the
+  binaries that are not `ok` and then the tail, never the green lines first:
+  the workspace has more test binaries than the ten annotation slots a step
+  gets, and a run whose first ten lines were all `ok` (48484030081) named no
+  failure at all. `selftest` exercises the
+  green, red, red-in-a-workspace-of-twelve, compile-failure and usage paths,
+  diffing each case's output
   against its block in `scripts/avm-test-census.golden` — levels, both titles
   and the message text byte for byte, not by substring — so the red path, the
   one the step is read through, has its own case. The avm-pkg job runs
