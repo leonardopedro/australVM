@@ -496,8 +496,39 @@ fn sandbox_intrinsics_clamp_to_the_configured_region() {
         refused.contains("LFI-3001"),
         "an unconfigured sandbox must refuse with LFI-3001, got: {refused}"
     );
+    let refused_addr = compile_error(&cps_v1_named(
+        "sandbox_addr_no_region",
+        &body_call_args("__sandbox_addr", &[base as i64]),
+    ));
+    assert!(
+        refused_addr.contains("LFI-3001"),
+        "an unconfigured __sandbox_addr must refuse with LFI-3001, got: {refused_addr}"
+    );
 
     set_sandbox_region(base, 32);
+
+    // L3: the address-producing intrinsic. `__sandbox_addr` is the checked form
+    // of `__ptr_slot_get`; it hands back the address itself (not a load), so an
+    // in-arena address is unchanged and an out-of-arena one is redirected to
+    // the base, exactly as the load's clamp does.
+    let addr_in = compile(&cps_v1_named(
+        "sandbox_addr_in",
+        &body_call_args("__sandbox_addr", &[base as i64 + 8]),
+    ));
+    assert_eq!(
+        execute(addr_in),
+        base as i64 + 8,
+        "an in-arena address passes through unchanged"
+    );
+    let addr_oob = compile(&cps_v1_named(
+        "sandbox_addr_oob",
+        &body_call_args("__sandbox_addr", &[base as i64 + 1024]),
+    ));
+    assert_eq!(
+        execute(addr_oob),
+        base as i64,
+        "an out-of-arena address must be clamped to the arena base"
+    );
 
     let in_bounds = compile(&cps_v1_named(
         "sandbox_load_in",

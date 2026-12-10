@@ -45,6 +45,15 @@ let slot_load_expr ~sandbox (ptr: cps_expr) (offset: cps_expr) : cps_expr =
   if sandbox then App ("__sandbox_load", [ Add (ptr, offset) ])
   else App ("__slot_get", [ ptr; offset ])
 
+(* `MPointerSlotAccessor` denotes the field's *address*, so the sandbox cannot
+   rewrite it into a load (`__sandbox_load` would yield the field's value). It
+   returns the address itself, clamped: the enclosing dereference is rewritten
+   too, but an address handed on by the module is not always dereferenced here,
+   and a raw `base + off` would escape the region the clamp bounds. *)
+let ptr_slot_addr_expr ~sandbox (ptr: cps_expr) (offset: cps_expr) : cps_expr =
+  if sandbox then App ("__sandbox_addr", [ Add (ptr, offset) ])
+  else App ("__ptr_slot_get", [ ptr; offset ])
+
 (* The width of the memory traffic through a pointer of this element type.
    Registers are 64-bit words in this model, but memory follows the C back
    end's element width: a `Span[Nat8]` element is a byte and a `Span[Int32]`
@@ -1549,7 +1558,8 @@ let rec convert_expr (expr: Mt.mexpr): CpsGen.cps_expr =
         | Some v -> v
         | None -> convert_expr e
       in
-      App ("__ptr_slot_get", [base; IntLit (Int64.of_int offset)])
+      ptr_slot_addr_expr ~sandbox:(sandbox_lowering ()) base
+        (IntLit (Int64.of_int offset))
   | Mt.MArrayIndex (arr, idx, _) -> (
       match tile_of_base arr, int_constant idx with
       | Some tile, Some index ->

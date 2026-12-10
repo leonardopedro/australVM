@@ -271,6 +271,51 @@ let test_generic_borrow_two_fields_keep_their_offsets _ =
       \    return readSpread(&p);\n\
        end;" ]
 
+let contains haystack needle =
+  let n = String.length needle and h = String.length haystack in
+  let rec go i = i + n <= h && (String.sub haystack i n = needle || go (i + 1)) in
+  n = 0 || go 0
+
+(* L3: `p->field` denotes the field's *address* (`MPointerSlotAccessor`), and
+   under the sandbox that address must be the checked form. This compiles the
+   real fixture with the lowering's own switch on, so it measures the site the
+   pure helper is wired into, not just the helper: the raw form left a
+   `base + off` a hosted module could hand on past its enclosing dereference. *)
+let test_sandbox_lowers_a_pointer_slot_address _ =
+  let saved = !Compiler_cps.sandbox_enabled in
+  Fun.protect
+    ~finally:(fun () -> Compiler_cps.sandbox_enabled := saved)
+    (fun () ->
+      Compiler_cps.sandbox_enabled := true;
+      let (env, mono) =
+        source_module
+          [ "generic [R: Region]\n\
+             \    function readHi(p: &[Pair, R]): Int64 is\n\
+             \        return p->hi;\n\
+             \    end;";
+            "function caller(): Int64 is\n\
+             \    let p: Pair := Pair(lo => 1, hi => 2);\n\
+             \    return readHi(&p);\n\
+             \     end;" ]
+      in
+      ignore env;
+      let (funcs, _) = Compiler_cps.compile_module_cps mono in
+      let body =
+        match
+          List.find_opt
+            (fun (f: CpsGen.function_def) ->
+              String.length f.CpsGen.name >= 10
+              && String.sub f.CpsGen.name 0 10 = "monomorph_")
+            funcs
+        with
+        | Some f -> CpsGen.string_of_stmt f.CpsGen.body
+        | None -> assert_failure "the fixture has no monomorphised readHi"
+      in
+      if not (contains body "__sandbox_addr") then
+        assert_failure ("a sandboxed pointer slot address is not clamped: " ^ body);
+      if contains body "__ptr_slot_get" then
+        assert_failure ("a sandboxed compile still carries the raw address form: " ^ body))
+
 let suite =
   "CpsFieldRead" >::: [
       "a field read emits one load" >:: test_one_field_read_is_one_load;
@@ -283,6 +328,8 @@ let suite =
       >:: test_generic_borrow_reads_both_fields_at_their_own_offsets;
       "a generic borrow keeps each field's offset in one expression"
       >:: test_generic_borrow_two_fields_keep_their_offsets;
+      "a sandboxed pointer slot address is clamped"
+      >:: test_sandbox_lowers_a_pointer_slot_address;
     ]
 
 let () = run_test_tt_main suite

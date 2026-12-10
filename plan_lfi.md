@@ -558,8 +558,6 @@ Remaining:
   or span still falls back to an `__array_index` call no backend defines; that
   arm is unreachable for well-typed input (those three are the only indexable
   heads), so it stays a loud unresolved symbol rather than a guessed lowering.
-- `__ptr_slot_get` yields a raw address and relies on the enclosing
-  dereference being rewritten.
 - Span construction and the embed store were the two gaps the index lowering
   exposed, and both are lowered now (2026-12-07). `Memory.span`/`spanWrite`
   embed `au_make_span($1, $2)`, which is a bridge symbol: the CPS
@@ -710,6 +708,24 @@ Remaining:
   emit happen inside one call: every behavioural check above stays green if the
   lowering were reverted to reading the process-global region, and the pin is
   what refuses that.
+
+- **A pointer slot address is checked, not raw (2026-12-10).** `p->f`
+  (`MPointerSlotAccessor`) denotes the field's *address*, so the sandbox cannot
+  rewrite it into a load. `Compiler_cps.ptr_slot_addr_expr` emits
+  `__sandbox_addr(base + off)` under `--lfi-sandbox`; `cps.rs` clamps it with
+  the same `select_spectre_guard` compare `__sandbox_load` uses and refuses
+  `LFI-3001` with no region, and the unchecked `__ptr_slot_get` is now refused
+  by `require_checked_memory` in a hosted compile in both expression and tail
+  positions — so a sandboxed artifact cannot carry a raw address past its
+  enclosing dereference. Measured three ways: `CpsAuditTest`'s `sandbox
+  lowering shapes` pins both front-end forms, `CpsFieldReadTest`'s `a sandboxed
+  pointer slot address is clamped` compiles a real `p->hi` through a borrow
+  with the switch on, and `cps_tests::sandbox_intrinsics_clamp_to_the_configured_region`
+  asserts an in-arena address passes through, an out-of-arena one becomes the
+  base, and no region refuses. Negative control: reverting the helper to the
+  raw form fails the field-read test with
+  `__sandbox_load(__ptr_slot_get(p_tmp_ref4, 8))`, and the file was restored
+  byte-identically.
 
 Remaining (found while measuring the above):
 - The clamped access still reads from a computed 64-bit address; the 32-bit

@@ -936,6 +936,7 @@ fn check_intrinsic_arity(name: &str, arg_count: u32) -> Result<(), String> {
         "__union_new" => 2,
         "__sandbox_load" => 1,
         "__sandbox_store" => 2,
+        "__sandbox_addr" => 1,
         _ => return Ok(()),
     };
     if (arg_count as usize) < min {
@@ -1407,7 +1408,10 @@ fn emit_expr<M: Module>(
                 // denotes the *address* (the C backend wraps it in `AddressOf`)
                 // and the lowering applies `Deref` to it, so this must not load:
                 // doing so made every `record->field` read a load of the field
-                // as an address.
+                // as an address. It is the unchecked form: a hosted compile
+                // must have rewritten it to `__sandbox_addr`, so a raw one is
+                // a raw address and is refused (L3).
+                require_checked_memory("__ptr_slot_get")?;
                 let ptr = args[0];
                 let offset_val = args[1];
                 return Ok(mgr.builder.ins().iadd(ptr, offset_val));
@@ -1436,6 +1440,17 @@ fn emit_expr<M: Module>(
                     .builder
                     .ins()
                     .load(types::I64, MemFlagsData::new(), addr, 0));
+            } else if func_name == "__sandbox_addr" {
+                // L3: (addr) -> a *checked* address, for a site that needs the
+                // address rather than a load (the pointer slot accessor). The
+                // clamp is the same one `__sandbox_load` applies, so an
+                // address that escapes this module still names the arena.
+                if sandbox_region().is_none() {
+                    return Err("LFI-3001: __sandbox_addr compiled with no sandbox region \
+                                configured (call set_sandbox_region first)"
+                        .to_string());
+                }
+                return Ok(sandbox_clamp_addr(mgr, args[0]));
             } else if func_name == "__sandbox_store" {
                 // L3: (addr, value) -> unit. An out-of-arena address is
                 // redirected to the arena base, never dereferenced.
@@ -1925,7 +1940,22 @@ fn emit_stmt_list<M: Module>(
                         mgr.emit_return(&[diff]);
                         return Ok(());
                     }
+                    if func_name == "__sandbox_addr" {
+                        // Same intrinsic as the emit_expr arm; see the comment there.
+                        if sandbox_region().is_none() {
+                            return Err("LFI-3001: __sandbox_addr compiled with no sandbox \
+                                        region configured (call set_sandbox_region first)"
+                                .to_string());
+                        }
+                        let addr = sandbox_clamp_addr(mgr, args[0]);
+                        mgr.builder.ins().return_(&[addr]);
+                        mgr.terminated = true;
+                        return Ok(());
+                    }
                     if func_name == "__slot_get" || func_name == "__ptr_slot_get" {
+                        if func_name == "__ptr_slot_get" {
+                            require_checked_memory("__ptr_slot_get")?;
+                        }
                         let ptr = args[0];
                         let offset_val = args[1];
                         let addr = mgr.builder.ins().iadd(ptr, offset_val);
