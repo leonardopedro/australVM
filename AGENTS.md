@@ -81,6 +81,14 @@ in-process via native `uk_*` symbols registered in the JIT.
   was 1.99.1, and `cargo clippy` died with `E0514: found crate … compiled by an
   incompatible version of rustc`). Keep them listed in `devShells.default` and
   `devShells.ocaml`, and run lint through the shell: `make lint`.
+  The Rust **test** suites go through `make test-rust`, never a bare
+  `cargo test`, and that is a memory rule as much as a shell one: cargo
+  spawns one `rustc` per core and the suites link 23 test binaries, so at the
+  default 12 jobs the run was OOM-killed on this 30 GiB host (2026-12-10),
+  while `make test-rust`'s `-j $(CARGO_JOBS)` cap finished green at a 11.05 GiB
+  peak (`docs/data/build/2026-12-10-cargo-test-memory.tsv`). The target takes
+  `CARGO_TEST_FLAGS` to narrow the run, e.g. `--lib` or
+  `'--test cps_tests --test module_tests'`.
 - **When `nix develop` itself will not build (measured 2026-11-13, aarch64).**
   This channel's `alt-ergo` fails inside its own build (`ocamlopt: I/O error:
   as --debug-prefix-map …` — no assembler reachable in that sandbox), and since
