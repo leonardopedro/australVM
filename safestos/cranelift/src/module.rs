@@ -1878,6 +1878,13 @@ pub fn restrict_kernel_grants(
 /// arena arrives as a sealed memfd (mapped by the caller), the module's code is
 /// re-emitted from its CPS bytes, and the result goes back over a pipe. The
 /// only state carried across the boundary is what this returns.
+///
+/// The fuel budget is mandatory here, not a caller option: `fuel <= 0` is the
+/// compiler's "emit no metering" default, and a worker that accepted it would
+/// run whatever module it was handed unbounded. The host already passes a
+/// positive budget (`fuel_budget_for`), so this refusal is for the boundary
+/// itself — a `--fuel 0` on the worker's command line, or a future caller —
+/// not a narrowing of what a module can ask for.
 pub fn run_guest_in_arena(
     cps: &[u8],
     entry: &str,
@@ -1885,6 +1892,12 @@ pub fn run_guest_in_arena(
     args: &[i64],
     fuel: i64,
 ) -> Result<(i64, usize), String> {
+    if fuel <= 0 {
+        return Err(format!(
+            "LFI-7006: the isolated worker refuses an unmetered module (the fuel budget \
+             must be a positive iteration count, got {fuel})"
+        ));
+    }
     let (functions, base) = compile_cps_binary(cps, fuel, true, 0, false, Some(arena_base))?;
     let base = base.ok_or_else(|| "LFI-7004: the worker's arena was not installed".to_string())?;
     let ptr = functions.get(entry).copied().ok_or_else(|| {
@@ -2333,6 +2346,24 @@ memory_bytes = 134217728
             ModuleManifest::from_toml_str("[module]\nname = \"m\"\n\n[limits]\nfuel = 77")
                 .expect("manifest parses");
         assert_eq!(super::fuel_budget_for(&bounded), 77);
+    }
+
+    /// L7/L2: the exec'd worker's entry refuses a zero or negative budget
+    /// before it compiles. Zero is the compiler's "emit no metering" default,
+    /// so accepting it here would let the worker run an unbounded module; the
+    /// refusal comes first, which is why an empty CPS buffer is enough to
+    /// exercise it.
+    #[test]
+    fn the_worker_refuses_an_unmetered_run() {
+        for fuel in [0, -1, -10_000] {
+            let reason = super::run_guest_in_arena(&[], "main", 0, &[], fuel)
+                .expect_err("an unmetered run must be refused");
+            assert!(reason.contains("LFI-7006"), "got: {reason}");
+            assert!(
+                reason.contains(&format!("got {fuel}")),
+                "the refusal names the budget it saw: {reason}"
+            );
+        }
     }
 
     #[test]

@@ -462,15 +462,27 @@ Done:
   `budget > 0` to `budget >= 0` fails the test with `an unmetered module
   imported ["au_fuel_exhausted"]` (the file restored from a copy, digest
   re-checked). CI runs the binary through `.github/workflows/ci.yml`'s `cargo
-  test --manifest-path safestos/cranelift/Cargo.toml`.
+  test --manifest-path safestos/cranelift/Cargo.toml`. `verify-invariants` pins
+  that measurement (`LFI: the unmetered fuel path is pinned by its object bytes
+  (L2)`): the test's name, the pinned digest and the re-exec'd child half must
+  all still be in `cps_tests.rs`, so a rename or a deleted pin is red instead of
+  silently leaving no check behind.
+- **The exec'd worker refuses an unmetered module (2026-12-10).**
+  `module::run_guest_in_arena` — L7's worker entry, what `cps_worker` calls —
+  returns `LFI-7006` for `fuel <= 0` before it compiles. Zero is the
+  compiler's "emit no metering" default, so a worker that accepted it would run
+  whatever CPS it was handed unbounded; the host already passes a positive
+  budget, so this closes the boundary itself (`--fuel 0` on the worker's command
+  line, or a future caller) rather than narrowing what a module may request.
+  `module_tests::the_worker_refuses_an_unmetered_run` measures the refusal for
+  `0`, `-1` and `-10_000`; the check precedes the compile, which is why an empty
+  CPS buffer is enough to exercise it.
 - Test: `loop_traps_when_fuel_is_exhausted` re-execs
   `fuel_trap_child_exit` with a budget of 5 and requires SIGABRT plus the
   message — the same uncatchable-abort pattern the arithmetic-overflow tests
   use, because a recoverable budget failure would let a guest spin on it.
 
 Remaining:
-- Make the budget mandatory in the termux-app worker (L7); the hosted path is
-  metered now, the standalone compiler is not.
 - The shared budget is thread-local and armed at compile time; a host that
   calls an entry point repeatedly must reset it per invocation with
   `austral_reset_fuel`. `ModuleHost::call` now does this itself from
@@ -1228,7 +1240,10 @@ fd 3, the arena memfd on fd 4, the result pipe on fd 5 — so the worker inherit
 nothing of the host image: no heap, no JIT, no other module's mapping. The
 worker maps the arena at the parent's address, compiles the module's CPS for
 itself (`module::run_guest_in_arena`), runs the entry and returns
-`(result, used)`, which the parent publishes with `cps::set_arena_used`. Two
+`(result, used)`, which the parent publishes with `cps::set_arena_used`. The
+budget it compiles with is mandatory: `run_guest_in_arena` refuses `fuel <= 0`
+with `LFI-7006` before compiling (§L2), so the worker cannot be asked to run
+unmetered code. Two
 properties make the handoff possible and are pinned by tests: a shared arena is
 backed by a memfd (`cps::arena_shared_fd`) instead of `MAP_ANONYMOUS`, and it
 is reserved in a fixed low region (`SHARED_ARENA_BASE`, 256 MiB slots) rather

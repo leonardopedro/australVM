@@ -4229,6 +4229,19 @@ fi
 # *hosted* entry point still asks for checked memory and that the admission walk
 # still audits indirect calls, so neither refusal can quietly become reachable
 # only from a test.
+# L2: the unmetered path is the one the pinned certificate/object digests
+# describe, so it is measured on the object bytes instead of assumed. The
+# behavioural half is `cps_tests::fuel_off_capture_matches_the_pinned_object_digest`
+# — a fresh child compiles a fixed `while (1) {}` module with no budget, requires
+# no `au_fuel*` import and compares the digest to the pin, then compiles it with
+# a budget and requires the import and a different digest. The function name,
+# the pinned digest and the child half are all checked here because a rename or
+# a deleted pin would leave the gate green with no measurement behind it.
+check "LFI: the unmetered fuel path is pinned by its object bytes (L2)" \
+    bash -c "awk '/fn fuel_off_capture_matches_the_pinned_object_digest/,/^}/' '$repo_root/safestos/cranelift/tests/cps_tests.rs' | grep -q 'au_fuel' \
+        && awk '/fn fuel_off_capture_matches_the_pinned_object_digest/,/^}/' '$repo_root/safestos/cranelift/tests/cps_tests.rs' | grep -q 'd506239b66ec2bfa0d7524f5b49fce32fc583bd8a171b68c0f6990e5dd19faf6' \
+        && grep -q 'fn fuel_capture_child' '$repo_root/safestos/cranelift/tests/cps_tests.rs'"
+
 check "LFI: the hosted compile path passes the manifest's checked-memory request (LFI-3002)" \
     bash -c "grep -q 'compile_cps_to_clif_checked_in_region(' '$repo_root/safestos/cranelift/src/module.rs' \
         && grep -q 'manifest.sandbox,' '$repo_root/safestos/cranelift/src/module.rs' \
