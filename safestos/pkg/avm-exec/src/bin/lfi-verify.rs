@@ -264,14 +264,19 @@ fn fixtures() -> Vec<Fixture> {
             vec!["uk_version".to_string()],
             Expect::Admit,
         ),
-        // The barriers and the `msr`-immediate form the executor itself writes
-        // are not system-register accesses: `0xD50` is the prefix the scan lets
-        // through, and this admission is what proves it does.
+        // The four classes the scan allows inside the system group — hints,
+        // barriers, the `msr`-immediate PSTATE write and cache maintenance —
+        // are not system-register accesses, and this admission is what proves
+        // the allow side is exactly them. Every word assembled with
+        // `aarch64-linux-gnu-as` and read back with `objdump`.
         single(
             "barrier-and-daifset",
             "aarch64",
             &[
                 BTI_C,
+                0xD503_201F, // nop (hint)
+                0xD503_233F, // paciasp (hint space)
+                0xD503_221F, // esb
                 0xD503_3F9F, // dsb sy
                 0xD503_3FDF, // isb
                 0xD503_42DF, // msr daifset, #2
@@ -318,6 +323,107 @@ fn fixtures() -> Vec<Fixture> {
             vec![],
             Expect::Refuse("outside this cell's text"),
         ),
+        // The branch-register group: an indirect call and a return are the
+        // forms a cell carries (`br x0`, `blr x16`, `ret`), and the exception
+        // return is what it may not — `eret` (`0xd69f03e0`) and `drps`
+        // (`0xd6bf03e0`) are UNDEFINED at EL0.
+        single(
+            "indirect-branch-calls",
+            "aarch64",
+            &[BTI_C, 0xD61F_0000, 0xD63F_0200, 0xD65F03C0], // br x0, blr x16, ret
+            vec![],
+            vec![],
+            Expect::Admit,
+        ),
+        single(
+            "eret-in-text",
+            "aarch64",
+            &[BTI_C, 0xD69F_03E0],
+            vec![],
+            vec![],
+            Expect::Refuse("eret"),
+        ),
+        single(
+            "drps-in-text",
+            "aarch64",
+            &[BTI_C, 0xD6BF_03E0],
+            vec![],
+            vec![],
+            Expect::Refuse("drps"),
+        ),
+        // An indirect branch names no address in its encoding, so the two
+        // registers whose contents this tree defines are the part of that form
+        // the scan can refuse: `x21` is the sandbox base L5 installs at entry
+        // (`enable_pinned_reg`, set by `enter_jit_in`), an arena mapping the
+        // cell may write and never execute, and `x18` is the platform register
+        // the JIT's register environment reserves.
+        single(
+            "branch-through-arena-base",
+            "aarch64",
+            &[BTI_C, 0xD61F_02A0], // br x21
+            vec![],
+            vec![],
+            Expect::Refuse("br x21"),
+        ),
+        single(
+            "branch-through-platform-register",
+            "aarch64",
+            &[BTI_C, 0xD61F_0240], // br x18
+            vec![],
+            vec![],
+            Expect::Refuse("br x18"),
+        ),
+        // A `mov` of a named register carries the same address, so the scan's
+        // block-local copy tracking refuses the laundered form too — and the
+        // same opcode through a copy of a register the tree says nothing about
+        // is still admitted, which is what keeps it a bound and not a ban.
+        single(
+            "branch-through-copied-arena-base",
+            "aarch64",
+            &[BTI_C, 0xAA15_03E5, 0xD61F_00A0], // mov x5, x21; br x5
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
+            "branch-through-copied-platform-register",
+            "aarch64",
+            &[BTI_C, 0xAA12_03E6, 0xD63F_00C0], // mov x6, x18; blr x6
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x18"),
+        ),
+        single(
+            "branch-through-copied-other-register",
+            "aarch64",
+            &[BTI_C, 0xAA00_03E5, 0xD61F_00A0], // mov x5, x0; br x5
+            vec![],
+            vec![],
+            Expect::Admit,
+        ),
+        // The pass is a dataflow, so the copy is still proven after control
+        // reaches the `br` through a branch target (`b +4`).
+        single(
+            "branch-through-copied-arena-base-after-a-branch",
+            "aarch64",
+            // mov x5, x21; b +4; br x5
+            &[BTI_C, 0xAA15_03E5, 0x1400_0001, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        // The same shape with one arm overwriting x5 before the join: the
+        // paths disagree, so the branch stays admitted (the merge keeps only
+        // what every path proves). `cbz x0, +8` = `0xb4000040`.
+        single(
+            "branch-through-a-copy-on-one-path-only",
+            "aarch64",
+            // mov x5, x21; cbz x0, +8; mov x5, x0; br x5
+            &[BTI_C, 0xAA15_03E5, 0xB400_0040, 0xAA00_03E5, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Admit,
+        ),
         single(
             "unpadded-entry",
             "aarch64",
@@ -349,6 +455,25 @@ fn fixtures() -> Vec<Fixture> {
             vec![],
             vec![],
             Expect::Refuse("msr"),
+        ),
+        // EL1-only system instructions the two-prefix mask never named. `at`
+        // and `tlbi` are refused by encoding class, so a word nobody listed is
+        // not admitted by default.
+        single(
+            "at-in-text",
+            "aarch64",
+            &[BTI_C, 0xD508_7800], // at s1e1r, x0
+            vec![],
+            vec![],
+            Expect::Refuse("system instruction"),
+        ),
+        single(
+            "tlbi-in-text",
+            "aarch64",
+            &[BTI_C, 0xD508_871F], // tlbi vmalle1
+            vec![],
+            vec![],
+            Expect::Refuse("system instruction"),
         ),
         single(
             "x86-syscall",

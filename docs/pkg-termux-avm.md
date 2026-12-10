@@ -12,6 +12,12 @@ Two facts about the job's shape, because they explain most "nothing ran" reads:
   about the container job. Dispatch with
   `GH_TOKEN=<pat> make dispatch-pkg-termux-avm` (see the Makefile target for the
   token's required scopes).
+- A dispatched run is read with `make triage-pkg-termux-avm` (`RUN=<id>` for an
+  older one). It needs no token: the job list, each job's steps and a red
+  step's annotations are readable, while `…/jobs/<id>/logs` answers 403
+  without admin rights. A step publishes at most ten annotations, so a job
+  showing ten may have dropped more — the census in `avm-pkg` is written for
+  that cap, and for the tier-0 jobs the ten are the failure signatures below.
 - The two build jobs run in different runners: tier 0 inside the pinned
   `ghcr.io/termux/package-builder` image, the audit on a plain `ubuntu-latest`
   that only sees the uploaded `.deb`s. A failure in the second cannot be caused

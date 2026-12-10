@@ -23,6 +23,13 @@
 ::error title=avm-pkg test output::failures:
 ::error title=avm-pkg test output::    eval::tests::rejects_a_bad_digest
 ::error title=avm-pkg test output::error: test failed, to rerun pass `--lib`
+# Twelve binaries, the twelfth red: only the failing line and the tail, because
+# the step has ten annotation slots and the eleven green lines would take them.
+[red-many]
+::error title=avm-pkg test census::late_12: test result: FAILED. 8 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out
+::error title=avm-pkg test output::failures:
+::error title=avm-pkg test output::    late::tests::the_last_binary_fails
+::error title=avm-pkg test output::error: test failed, to rerun pass `--lib`
 [compile-failure]
 ::error title=avm-pkg test census::[avm-pkg] no test binary reported a result: the workspace did not compile
 ::error title=avm-pkg test output::error[E0432]: unresolved import `crate::missing`

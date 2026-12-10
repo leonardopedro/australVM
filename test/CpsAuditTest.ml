@@ -166,7 +166,17 @@ let test_sandbox_lowering_shapes _ =
     (Compiler_cps.slot_load_expr ~sandbox:false p (IntLit 8L));
   assert_equal
     (App ("__sandbox_load", [ Add (p, IntLit 8L) ]))
-    (Compiler_cps.slot_load_expr ~sandbox:true p (IntLit 8L))
+    (Compiler_cps.slot_load_expr ~sandbox:true p (IntLit 8L));
+  (* The address-producing form is not a load: the sandbox rewrites it to a
+     clamped address, never to `__sandbox_load` (which would yield the field's
+     value). Leaving it as `__ptr_slot_get` under the sandbox was the raw
+     address a hosted module could carry past its enclosing dereference. *)
+  assert_equal
+    (App ("__ptr_slot_get", [ p; IntLit 8L ]))
+    (Compiler_cps.ptr_slot_addr_expr ~sandbox:false p (IntLit 8L));
+  assert_equal
+    (App ("__sandbox_addr", [ Add (p, IntLit 8L) ]))
+    (Compiler_cps.ptr_slot_addr_expr ~sandbox:true p (IntLit 8L))
 
 (* L3: a span index is `s.data + k * sizeof(T)`, not a symbol no backend
    defines. The data word load is what the sandbox rewrites (`__slot_get` →

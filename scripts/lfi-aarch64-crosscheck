@@ -145,6 +145,35 @@ disassemble() {
             }
             if (m == "svc" || m == "hvc" || m == "smc" || m == "mrs") bad = 1
             if (m == "syscall" || m == "sysenter") bad = 1
+            # The branch-register group is an allowlist in the scan too (`br`,
+            # `blr`, `ret`); the exception returns are the supervisor forms in
+            # it, UNDEFINED at EL0.
+            if (m == "eret" || m == "drps") bad = 1
+            # A branch through x21 (the sandbox base L5 installs at entry) or
+            # x18 (the platform register) names an address the scan refuses, so
+            # the register form is forbidden here too.
+            if ((m == "br" || m == "blr" || m == "ret") &&
+                ($(k + 1) == "x21" || $(k + 1) == "x18")) bad = 1
+            # A branch through a register the block copied one of those into
+            # names the same address, so the copy is followed here the way the
+            # scan follows it: `mov xD, xM` propagates the origin, and any
+            # other non-branch instruction drops what this side knew. A branch
+            # word does not drop it (`tracked` below), because the scan follows
+            # a copy across a branch target; a listed overwrite still clears
+            # the entry, which is how the one-path-only fixture reaches the
+            # same admission on both sides.
+            if ((m == "br" || m == "blr" || m == "ret") && (($(k + 1)) in copy)) bad = 1
+            # The system group is an allowlist in the scan (`hints`, `barriers`,
+            # `msr`-immediate, `dc`/`ic` maintenance), so every other system
+            # mnemonic is forbidden here too. `at`, `sys`, `sysl` and `tlbi` are
+            # the EL1-only ones an early two-prefix mask admitted.
+            if (m == "at" || m == "sys" || m == "sysl" || m == "tlbi" || m == "ic") {
+                # `ic ivau` is the maintenance form the executor uses; `ic
+                # iallu` is EL1-only and the scan refuses it. Classify by the
+                # operand: `ivau` is admitted, anything else under `ic` is not.
+                if (m == "ic" && $(k + 1) == "ivau,") next
+                bad = 1
+            }
             # `msr daifset, #2` and `msr spsel, #1` are the immediate form the
             # executor uses; the register form writes a named system register
             # from a register, so no operand is a `#` literal.
@@ -152,12 +181,26 @@ disassemble() {
                 immediate = ($(k + 1) ~ /^#/ || $(k + 2) ~ /^#/)
                 if (!immediate) bad = 1
             }
+            tracked = 0
+            if (m == "mov" && $(k + 1) ~ /^x[0-9]+,$/) {
+                dst = $(k + 1); sub(/,/, "", dst)
+                src = $(k + 2)
+                if (src == "x21" || src == "x18") copy[dst] = src
+                else if (src in copy) copy[dst] = copy[src]
+                else delete copy[dst]
+                tracked = 1
+            }
             # A direct branch prints its target as a bare hex operand
             # (`b 0x44`, `cbz x0, 0x8c`, `b.eq 0x84  // b.none`). The first
             # such operand after the mnemonic, before any `//` comment, is the
             # target; a target at or past the end of the blob is in another
             # mapping.
             is_branch = (m == "b" || m == "bl" || m == "cbz" || m == "cbnz" || m == "tbz" || m == "tbnz" || m ~ /^b\.[a-z]+$/)
+            # The scan carries a copy across a branch target, so this side
+            # keeps the map across the branch word too (the join itself is
+            # read in listing order; see the one-path-only fixture).
+            if (is_branch) tracked = 1
+            if (!tracked) for (r in copy) delete copy[r]
             if (is_branch) {
                 target = ""
                 for (j = k + 1; j <= NF; j++) {
@@ -232,7 +275,9 @@ compare() {
             scan=clean
         elif printf '%s' "$out" | grep -q "outside this cell's text"; then
             scan=leaves
-        elif printf '%s' "$out" | grep -qE '`(svc|hvc|smc|mrs|msr|syscall|sysenter)`'; then
+        elif printf '%s' "$out" | grep -qE '`(svc|hvc|smc|mrs|msr|syscall|sysenter|eret|drps)`|contains the system instruction|contains the branch-register instruction'; then
+            scan=forbidden
+        elif printf '%s' "$out" | grep -q "an address this scan never admitted"; then
             scan=forbidden
         else
             # Refused before property 4 (landing pad, relocation): the scan's
@@ -331,7 +376,9 @@ compare_real() {
             scan=clean
         elif printf '%s' "$out" | grep -q "outside this cell's text"; then
             scan=leaves
-        elif printf '%s' "$out" | grep -qE '`(svc|hvc|smc|mrs|msr|syscall|sysenter)`'; then
+        elif printf '%s' "$out" | grep -qE '`(svc|hvc|smc|mrs|msr|syscall|sysenter|eret|drps)`|contains the system instruction|contains the branch-register instruction'; then
+            scan=forbidden
+        elif printf '%s' "$out" | grep -q "an address this scan never admitted"; then
             scan=forbidden
         else
             echo "skip $label: refused for another property"

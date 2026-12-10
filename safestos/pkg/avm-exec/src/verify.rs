@@ -27,10 +27,20 @@
 //!    syscall surface it does not have. The aarch64 `mrs`/`msr` **register**
 //!    forms are refused too: they read or write privileged and counter state,
 //!    and `cntvct_el0`/`pmccntr_el0` are the clock a timing side channel
-//!    needs — the tier's rule is that a module has no clock. (The `0xD50`
-//!    prefix the scan lets through is the barrier, cache-maintenance and
-//!    landing-pad set; `msr`-immediate `daifset`/`daifclr` is `0xD50` as well
-//!    and writes no data.) The scan covers the **whole text section**, not
+//!    needs — the tier's rule is that a module has no clock. The rest of the
+//!    system group (`0xD5…`) is an **allowlist** rather than a mask over the
+//!    two `mrs`/`msr` prefixes: a cell may carry only hints (including the
+//!    `bti` landing pads and `paciasp`/`autiasp`), barriers, `msr`-immediate
+//!    `daifset`/`daifclr` PSTATE writes and `dc`/`ic` cache maintenance, and
+//!    every other `0xD5` word is refused — `at`, `sys`, `sysl` and `tlbi` are
+//!    EL1-only, so a scan that named only two prefixes admitted them. The
+//!    **branch-register group** (`0xD6…`/`0xD7…`, class bits `1101011`) is an
+//!    allowlist for the same reason: `br`, `blr` and `ret` are the forms a cell
+//!    may carry, and `eret` (`0xd69f03e0`) and `drps` (`0xd6bf03e0`) are refused
+//!    by name — both return from an exception a cell never took and are
+//!    UNDEFINED at EL0, so leaving them out is what makes "no supervisor
+//!    instruction" a property of the scan rather than of the hardware. The scan
+//!    covers the **whole text section**, not
 //!    only each symdef's recorded range, so a branch into text between bodies
 //!    (this is a scan, not a disassembler, and an immediate is not decoded)
 //!    finds no unscanned byte; the loader runs it over the cell and every
@@ -42,8 +52,10 @@
 //!    `Arm64Call` relocation's job — its word holds a zero immediate before
 //!    linking — so a branch that already leaves the cell here is a jump into a
 //!    mapping this verifier never scanned. Register-indirect `br`/`blr` name no
-//!    target in the instruction and are covered by the landing pads, not by
-//!    this decode.
+//!    target in the instruction and are covered by the landing pads (property
+//!    1) and by the sandbox mapping, which is armed read/write and never
+//!    executable (`cps.rs`), not by this decode — a jump into module-written
+//!    words faults on fetch instead of executing them.
 //!
 //! The verdict is a [`Report`] on success; the caller prints it and maps. This
 //! is deliberately not a proof: `scripts/lfi-object-check` runs
@@ -206,6 +218,73 @@ fn forbid_supervisor_calls(view: &CellView<'_>, arch: &str) -> Result<(), String
     match arch {
         "aarch64" => {
             let (words, _) = view.text[..code.len()].as_chunks::<4>();
+            // Provenance is a forward must-analysis over the control-flow
+            // graph, not a straight-line table: a `mov` chain that crosses a
+            // branch target keeps its origin when every path into that word
+            // agrees on it, and loses it where two paths disagree. The graph
+            // has one node per decoded word. A conditional branch carries an
+            // edge to its target and to its fall-through; an unconditional
+            // `b` only to its target; `bl` leaves for its callee and no edge
+            // comes back (a return is not this pass's to follow); and
+            // `br`/`blr`/`ret` end a path, because what they reach is not in
+            // the encoding. A target the scan cannot decode has no successor,
+            // and the word it lands on is scanned on its own terms.
+            let successors: Vec<Vec<usize>> = words
+                .iter()
+                .enumerate()
+                .map(|(index, word)| {
+                    let word = u32::from_le_bytes(*word);
+                    let fallthrough = (index + 1 < words.len()).then_some(index + 1);
+                    match branch_target(word, index * 4) {
+                        Some((target, name)) => {
+                            let lands =
+                                (target >= 0 && (target as usize) < code.len() && target % 4 == 0)
+                                    .then_some(target as usize / 4);
+                            match name {
+                                "b" | "bl" => lands.into_iter().collect(),
+                                _ => lands.into_iter().chain(fallthrough).collect(),
+                            }
+                        }
+                        None if matches!(
+                            word & 0xFFFF_FC1F,
+                            0xD61F_0000 | 0xD63F_0000 | 0xD65F_0000
+                        ) =>
+                        {
+                            Vec::new()
+                        }
+                        None => fallthrough.into_iter().collect(),
+                    }
+                })
+                .collect();
+            // `states[i]` is the provenance entering word `i`; `None` is "no
+            // path on this graph has reached it yet". Every entry is seeded
+            // with the empty state, because a function may be called from
+            // anywhere and starts with nothing proven.
+            let mut states: Vec<Option<Provenance>> = vec![None; words.len()];
+            let mut work: std::collections::VecDeque<usize> = std::collections::VecDeque::new();
+            for symdef in &view.symdefs {
+                let at = symdef.offset as usize;
+                if at < code.len() && at % 4 == 0 && states[at / 4].is_none() {
+                    states[at / 4] = Some([None; 32]);
+                    work.push_back(at / 4);
+                }
+            }
+            while let Some(index) = work.pop_front() {
+                let state = states[index].expect("a queued word has a state");
+                let out = transfer(u32::from_le_bytes(words[index]), index * 4, state);
+                for &successor in &successors[index] {
+                    let merged = match states[successor] {
+                        // Only what every predecessor agrees on survives a
+                        // join; anything else is not proven.
+                        Some(existing) => merge(existing, out),
+                        None => out,
+                    };
+                    if states[successor] != Some(merged) {
+                        states[successor] = Some(merged);
+                        work.push_back(successor);
+                    }
+                }
+            }
             for (index, word) in words.iter().enumerate() {
                 let offset = index * 4;
                 let word = u32::from_le_bytes(*word);
@@ -240,6 +319,97 @@ fn forbid_supervisor_calls(view: &CellView<'_>, arch: &str) -> Result<(), String
                         "{} contains `{name}` at offset {offset}: a cell has no system register (a clock is a side channel)",
                         owner(offset)
                     )));
+                }
+                // The rest of the system group is an allowlist, not a mask over
+                // the two `mrs`/`msr` prefixes: those prefixes named two classes
+                // of a six-class space, so `at s1e1r, x0` (`0xd5087800`) and
+                // `tlbi vmalle1` (`0xd508871f`) — both assembled and read back
+                // for this check — were admitted. The four classes an EL0 cell
+                // and this executor genuinely use are the whole allow side;
+                // every other `0xD5` word is EL1-only or a system-register
+                // transfer already refused above.
+                if word & 0xFF00_0000 == 0xD500_0000
+                    && !matches!(word >> 12, 0xD5032 | 0xD5033 | 0xD5034 | 0xD50B7)
+                {
+                    return Err(refuse(format!(
+                        "{} contains the system instruction {word:#010x} at offset {offset}: a cell may carry only hints (`0xd5032…`), barriers (`0xd5033…`), `msr`-immediate PSTATE writes (`0xd5034…`) and `dc`/`ic` maintenance (`0xd50b7…`); `at`, `sys`, `sysl` and `tlbi` are EL1-only",
+                        owner(offset)
+                    )));
+                }
+                // The branch-register group is the other place a word names
+                // control flow, and it is an allowlist for the same reason the
+                // system group is: `br`/`blr`/`ret` are what a cell carries (an
+                // indirect call's target is in a register this decode cannot
+                // see, and the landing pads gate where it may land), while
+                // `eret` and `drps` return from an exception a cell never took.
+                // Both are UNDEFINED at EL0; refusing them keeps the "no
+                // supervisor instruction" claim a property of the scan. Every
+                // other word in the class is refused with its encoding, so a
+                // form nobody listed is not admitted by default. What the three
+                // admitted forms read is bounded too, where a register's
+                // contents can be named (see the `x18`/`x21` case below), and
+                // the block's `mov` copies are followed so a laundered copy of
+                // one of those registers is refused with it.
+                if word >> 25 == 0x6B {
+                    let named = match word {
+                        0xD69F_03E0 => Some("eret"),
+                        0xD6BF_03E0 => Some("drps"),
+                        _ => None,
+                    };
+                    // Bits 9:5 are Rn; 31 is UNDEFINED for all three forms.
+                    let call =
+                        matches!(word & 0xFFFF_FC1F, 0xD61F_0000 | 0xD63F_0000 | 0xD65F_0000)
+                            && (word >> 5) & 0x1F != 31;
+                    if call {
+                        // An indirect branch reads a register, not an
+                        // immediate, so the scan sees no address to check. Two
+                        // registers can still be named from this tree's own
+                        // conventions instead of guessed: x21 is where L5's
+                        // pinned register holds the sandbox base at entry
+                        // (`enter_jit_in` sets it), a non-executable arena
+                        // mapping, and x18 is the platform register the JIT's
+                        // register environment reserves and no lowering writes.
+                        // A branch through either is a jump to an address no
+                        // scan here ever admitted. Every other register stays
+                        // admitted: its contents are a value this decode cannot
+                        // see, and the landing pads are what bound those.
+                        let register = (word >> 5) & 0x1F;
+                        let form = match word & 0xFFFF_FC1F {
+                            0xD61F_0000 => "br",
+                            0xD63F_0000 => "blr",
+                            _ => "ret",
+                        };
+                        if let Some(why) = named_register(register) {
+                            return Err(refuse(format!(
+                                "{} contains `{form} x{register}` at offset {offset}: {why}, so the branch targets an address this scan never admitted",
+                                owner(offset)
+                            )));
+                        }
+                        // A copy of one of those registers carries the same
+                        // address, so the provenance entering this word is
+                        // read here too.
+                        let provenance = states[index].unwrap_or([None; 32]);
+                        if let Some((origin, copied_at)) = provenance[register as usize] {
+                            let why = named_register(origin as u32).unwrap_or("a named register");
+                            return Err(refuse(format!(
+                                "{} contains `{form} x{register}` at offset {offset}: x{register} was copied from x{origin} at offset {copied_at} ({why}), so the branch targets an address this scan never admitted",
+                                owner(offset)
+                            )));
+                        }
+                    }
+                    if !call {
+                        let refused = match named {
+                            Some(name) => format!(
+                                "{} contains `{name}` at offset {offset}: a cell may carry only `br`, `blr` and `ret` from the branch-register group, and `eret`/`drps` return from an exception a cell never took",
+                                owner(offset)
+                            ),
+                            None => format!(
+                                "{} contains the branch-register instruction {word:#010x} at offset {offset}: a cell may carry only `br`, `blr` and `ret`",
+                                owner(offset)
+                            ),
+                        };
+                        return Err(refuse(refused));
+                    }
                 }
                 // A direct branch is the one place an immediate names an
                 // address, so it is also the one place a `.avm` cell could
@@ -282,6 +452,114 @@ fn forbid_supervisor_calls(view: &CellView<'_>, arch: &str) -> Result<(), String
         }
     }
     Ok(())
+}
+
+/// The registers whose contents this tree defines, and why a branch through
+/// one is a jump to an address the scan never admitted.
+fn named_register(register: u32) -> Option<&'static str> {
+    match register {
+        18 => Some("x18 is the platform register this tree's register environment reserves"),
+        21 => Some(
+            "x21 is where L5's pinned register holds the sandbox base at entry (a non-executable arena mapping)",
+        ),
+        _ => None,
+    }
+}
+
+/// What each register is known to hold, per word of the scan: the register a
+/// `mov` chain copied it from and the offset of the first copy. `None` is "not
+/// known to hold a named register", which admits the branch.
+type Provenance = [Option<(usize, usize)>; 32];
+
+/// Join two provenances where two control-flow paths meet: keep only the
+/// entries both agree on, which is what makes the branch check a must-analysis
+/// instead of a guess about which path ran.
+fn merge(a: Provenance, b: Provenance) -> Provenance {
+    let mut out = [None; 32];
+    for register in 0..32 {
+        if a[register].is_some() && a[register] == b[register] {
+            out[register] = a[register];
+        }
+    }
+    out
+}
+
+/// Apply one word to the state entering it. A word the pass does not decode
+/// clears the state rather than keep a copy alive across an instruction that
+/// may have overwritten it — the pass refuses only what it can prove.
+fn transfer(word: u32, at: usize, mut state: Provenance) -> Provenance {
+    match effect(word) {
+        Some(Effect::Copy { dst, src }) => {
+            state[dst] = if named_register(src as u32).is_some() {
+                Some((src, at))
+            } else {
+                state[src]
+            };
+        }
+        Some(Effect::Writes { dst }) => state[dst] = None,
+        Some(Effect::Inert) => {}
+        None => state = [None; 32],
+    }
+    state
+}
+
+/// What a word does to the register provenance. Only the forms this pass
+/// decodes are named; anything else is `None`, which clears the provenance
+/// (never fails open on a register the word might overwrite).
+enum Effect {
+    /// `mov Xd, Xm` — `Xd` now holds whatever `Xm` held.
+    Copy { dst: usize, src: usize },
+    /// A decoded write to `dst`, which ends any copy that lived there.
+    Writes { dst: usize },
+    /// A word that writes no general-purpose register.
+    Inert,
+}
+
+/// Classify `word` for the copy-tracking pass. The masks are the A64 class
+/// bits of the data-processing forms whose destination is bits 4:0; every
+/// unmasked form is reported as undecoded on purpose.
+fn effect(word: u32) -> Option<Effect> {
+    // `mov Xd, Xm` is the `orr Xd, xzr, Xm` alias: fixed sf/opc/shift/N, a zero
+    // `imm6`, and `Rn` = 31. Checked before the logical group, which also
+    // matches the alias.
+    if word & 0xFFE0_FC00 == 0xAA00_0000 && (word >> 5) & 0x1F == 31 {
+        return Some(Effect::Copy {
+            dst: (word & 0x1F) as usize,
+            src: ((word >> 16) & 0x1F) as usize,
+        });
+    }
+    // `bl` and `blr` write the link register; the other branches write none.
+    if word & 0xFC00_0000 == 0x9400_0000 || word & 0xFFFF_FC1F == 0xD63F_0000 {
+        return Some(Effect::Writes { dst: 30 });
+    }
+    // b, cbz/cbnz, tbz/tbnz, b.cond, br, ret, and the system group's hints,
+    // barriers, PSTATE writes and `dc`/`ic` maintenance.
+    if word & 0xFC00_0000 == 0x1400_0000
+        || matches!(word & 0x7E00_0000, 0x3400_0000 | 0x3600_0000)
+        || word & 0xFF00_0000 == 0x5400_0000
+        || matches!(word & 0xFFFF_FC1F, 0xD61F_0000 | 0xD65F_0000)
+        || word & 0xFF00_0000 == 0xD500_0000
+    {
+        return Some(Effect::Inert);
+    }
+    let writes_rd = word & 0x1F80_0000 == 0x1100_0000 // add/sub (immediate)
+        || word & 0x1F20_0000 == 0x0B00_0000 // add/sub (shifted register)
+        || word & 0x1F20_0000 == 0x0B20_0000 // add/sub (extended register)
+        || word & 0x1F00_0000 == 0x0A00_0000 // logical (shifted register)
+        || word & 0x1F80_0000 == 0x1200_0000 // logical (immediate)
+        || word & 0x1F80_0000 == 0x1280_0000 // move wide
+        || word & 0x1F80_0000 == 0x1300_0000 // bitfield
+        || word & 0x1F80_0000 == 0x1380_0000 // extract
+        || word & 0x1FE0_0000 == 0x1A80_0000 // conditional select
+        || word & 0x1FE0_0000 == 0x1AC0_0000 // data-processing (2 source)
+        || word & 0x1F00_0000 == 0x1B00_0000 // data-processing (3 source)
+        || word & 0x1F00_0000 == 0x1000_0000; // adr/adrp
+    if writes_rd {
+        return Some(Effect::Writes {
+            dst: (word & 0x1F) as usize,
+        });
+    }
+    None
 }
 
 /// The target of a direct branch, as an instruction offset from the start of
@@ -434,12 +712,58 @@ mod tests {
         }
     }
 
+    /// The system group is an allowlist: an EL1-only word the old two-prefix
+    /// mask did not name is refused by its encoding class rather than admitted.
+    /// `at s1e1r, x0` and `tlbi vmalle1` were measured with
+    /// `aarch64-linux-gnu-as`; both pass the `0xD530`/`0xD510` masks.
+    #[test]
+    fn a_system_instruction_outside_the_allowed_classes_is_refused() {
+        for (word, name) in [
+            (0xD508_7800u32, "at s1e1r, x0"),
+            (0xD508_871F, "tlbi vmalle1"),
+            (0xD508_751F, "ic iallu"),
+        ] {
+            let doc = avce(
+                "aarch64",
+                vec![AvceFn {
+                    name: "main".to_string(),
+                    body: padded_body(&[BTI_C, word, 0xD65F03C0]),
+                    relocs: Vec::new(),
+                }],
+                vec![],
+            );
+            let refused = verify_cell(&cell(&doc), &VerifyOptions::default())
+                .expect_err("an EL1-only system instruction has no place in a cell");
+            assert!(refused.starts_with(LFI_VERIFY), "{name}: {refused}");
+            assert!(
+                refused.contains("system instruction"),
+                "{name}: the refusal must say what class it refused: {refused}"
+            );
+            assert!(
+                refused.contains(&format!("{word:#010x}")),
+                "{name}: {refused}"
+            );
+        }
+    }
+
     #[test]
     fn barriers_and_cache_maintenance_are_not_mistaken_for_system_registers() {
-        // The executor itself emits `dsb`/`isb`/`dc cvau`/`ic ivau` on aarch64,
-        // all at the `0xD50` prefix the system-register mask permits, so a cell
-        // carrying one is not refused by the widened scan.
-        for word in [0xD5033F9Fu32, 0xD5033FDF, 0xD50B7B20, 0xD50B7520] {
+        // The four classes the scan allows inside the system group, every word
+        // assembled with `aarch64-linux-gnu-as` and read back with `objdump`:
+        // hints (`nop`, `paciasp`, `autiasp`, `esb`), barriers (`dsb`, `isb`),
+        // the `msr`-immediate PSTATE write (`daifset`), and cache maintenance
+        // (`dc cvau`, `ic ivau`). The executor emits several of these itself.
+        for word in [
+            0xD503201Fu32, // nop
+            0xD503233F,    // paciasp
+            0xD50323BF,    // autiasp
+            0xD503221F,    // esb
+            0xD5033F9F,    // dsb sy
+            0xD5033FDF,    // isb
+            0xD50342DF,    // msr daifset, #2
+            0xD50B7B20,    // dc cvau, x0
+            0xD50B7520,    // ic ivau, x0
+        ] {
             let doc = avce(
                 "aarch64",
                 vec![AvceFn {
@@ -452,6 +776,203 @@ mod tests {
             verify_cell(&cell(&doc), &VerifyOptions::default())
                 .expect("a barrier or cache op is not a system-register access");
         }
+    }
+
+    /// The branch-register group is an allowlist too. An indirect call and a
+    /// return are the forms a cell carries; the exception return (`eret`) and
+    /// the debug restore (`drps`) are refused by name, because both return from
+    /// an exception a cell never took and are UNDEFINED at EL0. `br x0`,
+    /// `blr x16` and `ret` were assembled with `aarch64-linux-gnu-as`; `eret`
+    /// (`0xd69f03e0`) and `drps` (`0xd6bf03e0`) as `objdump` prints them.
+    #[test]
+    fn the_branch_register_group_admits_only_calls_and_returns() {
+        for word in [0xD61F_0000u32, 0xD63F_0200, 0xD65F_03C0] {
+            let doc = avce(
+                "aarch64",
+                vec![AvceFn {
+                    name: "main".to_string(),
+                    body: padded_body(&[BTI_C, word]),
+                    relocs: Vec::new(),
+                }],
+                vec![],
+            );
+            verify_cell(&cell(&doc), &VerifyOptions::default())
+                .unwrap_or_else(|error| panic!("{word:#010x}: {error}"));
+        }
+        for (word, name) in [(0xD69F_03E0u32, "eret"), (0xD6BF_03E0, "drps")] {
+            let doc = avce(
+                "aarch64",
+                vec![AvceFn {
+                    name: "main".to_string(),
+                    body: padded_body(&[BTI_C, word, 0xD65F03C0]),
+                    relocs: Vec::new(),
+                }],
+                vec![],
+            );
+            let refused = verify_cell(&cell(&doc), &VerifyOptions::default())
+                .expect_err("an exception return has no place in a cell");
+            assert!(refused.starts_with(LFI_VERIFY), "{name}: {refused}");
+            assert!(
+                refused.contains(&format!("`{name}`")),
+                "{name}: the refusal must name the form: {refused}"
+            );
+        }
+    }
+
+    /// The register an indirect branch reads is the one address in this class
+    /// the decode cannot see, so the two registers whose contents this tree
+    /// *can* name are refused: `x21` holds the sandbox base L5 installs at
+    /// entry, `x18` is the platform register. A branch through any other
+    /// register stays admitted — `x16` is what a veneer's `blr x16` reads — so
+    /// the check is a named bound, not a ban on indirect branches.
+    #[test]
+    fn an_indirect_branch_through_a_nameable_register_is_refused() {
+        for (word, form, register) in [
+            (0xD61F_02A0u32, "br", "x21"),
+            (0xD63F_02A0, "blr", "x21"),
+            (0xD65F_02A0, "ret", "x21"),
+            (0xD61F_0240, "br", "x18"),
+            (0xD63F_0240, "blr", "x18"),
+        ] {
+            let doc = avce(
+                "aarch64",
+                vec![AvceFn {
+                    name: "main".to_string(),
+                    body: padded_body(&[BTI_C, word, 0xD65F03C0]),
+                    relocs: Vec::new(),
+                }],
+                vec![],
+            );
+            let refused = verify_cell(&cell(&doc), &VerifyOptions::default())
+                .expect_err("a branch through the arena base or platform register has no target");
+            assert!(
+                refused.starts_with(LFI_VERIFY),
+                "{form} {register}: {refused}"
+            );
+            assert!(
+                refused.contains(&format!("`{form} {register}`")),
+                "{form} {register}: the refusal must name the form and register: {refused}"
+            );
+            assert!(
+                refused.contains("an address this scan never admitted"),
+                "{form} {register}: the refusal must say what it bounds: {refused}"
+            );
+        }
+        // The same opcode through a register the tree says nothing about is
+        // still admitted, so the bound cannot pass by refusing the class.
+        for word in [0xD61F_0200u32, 0xD63F_0200, 0xD65F_03C0] {
+            let doc = avce(
+                "aarch64",
+                vec![AvceFn {
+                    name: "main".to_string(),
+                    body: padded_body(&[BTI_C, word]),
+                    relocs: Vec::new(),
+                }],
+                vec![],
+            );
+            verify_cell(&cell(&doc), &VerifyOptions::default())
+                .unwrap_or_else(|error| panic!("{word:#010x}: {error}"));
+        }
+    }
+
+    /// A copy of a named register carries the same address, so the block's
+    /// `mov` chains are followed: the bound is on what the register holds, not
+    /// only on the number the branch word names. Encodings assembled with
+    /// `aarch64-linux-gnu-as` (`mov x5, x21` = `0xaa1503e5`, `mov x6, x18` =
+    /// `0xaa1203e6`, `mov x7, x5` = `0xaa0503e7`).
+    #[test]
+    fn an_indirect_branch_through_a_copied_register_is_refused() {
+        for (words, form, origin) in [
+            (vec![BTI_C, 0xAA15_03E5, 0xD61F_00A0], "br x5", "x21"),
+            (vec![BTI_C, 0xAA12_03E6, 0xD63F_00C0], "blr x6", "x18"),
+            (
+                vec![BTI_C, 0xAA15_03E5, 0xAA05_03E7, 0xD65F_00E0],
+                "ret x7",
+                "x21",
+            ),
+        ] {
+            let doc = avce(
+                "aarch64",
+                vec![AvceFn {
+                    name: "main".to_string(),
+                    body: padded_body(&words),
+                    relocs: Vec::new(),
+                }],
+                vec![],
+            );
+            let refused = verify_cell(&cell(&doc), &VerifyOptions::default())
+                .expect_err("a branch through a copy of a named register has no target");
+            assert!(refused.starts_with(LFI_VERIFY), "{form}: {refused}");
+            assert!(
+                refused.contains(&format!("`{form}`")),
+                "{form}: the refusal must name the form and register: {refused}"
+            );
+            assert!(
+                refused.contains(&format!("copied from {origin}")),
+                "{form}: the refusal must say where the value came from: {refused}"
+            );
+        }
+    }
+
+    /// A word the pass does not decode still ends a `mov` chain: a load's
+    /// result is not something the scan can attribute, so the branch after it
+    /// is admitted. The plan's “Not claimed” records the gap this leaves.
+    #[test]
+    fn a_copy_chain_ends_at_an_undecoded_word() {
+        // `mov x5, x21`; `ldr x5, [x0]`; `br x5`.
+        let words = vec![BTI_C, 0xAA15_03E5, 0xF940_0005, 0xD61F_00A0];
+        let doc = avce(
+            "aarch64",
+            vec![AvceFn {
+                name: "main".to_string(),
+                body: padded_body(&words),
+                relocs: Vec::new(),
+            }],
+            vec![],
+        );
+        verify_cell(&cell(&doc), &VerifyOptions::default())
+            .expect("an undecoded word is not a proof about what the register holds");
+    }
+
+    /// The pass follows a copy across a branch target, because provenance is a
+    /// dataflow over the control-flow graph now rather than a straight-line
+    /// table: a `b` to the `br` carries the state, and a join keeps only what
+    /// every path agrees on (`merge`), so an overwrite on one arm drops it.
+    /// `cbz x0, +8` is `0xb4000040`.
+    #[test]
+    fn a_copy_chain_survives_a_branch_target() {
+        // `mov x5, x21`; `b +4`; `br x5`: one path into the branch, and it
+        // carries the copy, so the laundered branch is still refused.
+        let words = vec![BTI_C, 0xAA15_03E5, 0x1400_0001, 0xD61F_00A0];
+        let doc = avce(
+            "aarch64",
+            vec![AvceFn {
+                name: "main".to_string(),
+                body: padded_body(&words),
+                relocs: Vec::new(),
+            }],
+            vec![],
+        );
+        let refused = verify_cell(&cell(&doc), &VerifyOptions::default())
+            .expect_err("a copy that crosses a branch target is still a copy");
+        assert!(refused.contains("`br x5`"), "{refused}");
+        assert!(refused.contains("copied from x21"), "{refused}");
+
+        // `mov x5, x21`; `cbz x0, +8`; `mov x5, x0`; `br x5`: the two arms
+        // disagree about x5 at the join, so nothing is proven and the branch
+        // is admitted — the merge is an intersection, not a union.
+        let words = vec![BTI_C, 0xAA15_03E5, 0xB400_0040, 0xAA00_03E5, 0xD61F_00A0];
+        let doc = avce(
+            "aarch64",
+            vec![AvceFn {
+                name: "main".to_string(),
+                body: padded_body(&words),
+                relocs: Vec::new(),
+            }],
+            vec![],
+        );
+        verify_cell(&cell(&doc), &VerifyOptions::default())
+            .expect("a join keeps only what every path proves");
     }
 
     /// A cell laid out by hand: `build_cell` will not place a reloc past the

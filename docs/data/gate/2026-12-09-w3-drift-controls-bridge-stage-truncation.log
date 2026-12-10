@@ -1,5 +1,5 @@
-== bridge-stage-truncation (764s)
-  gate: verify-invariants: 272 passed, 12 explained gap(s), 2 failed (exit 1)
+== bridge-stage-truncation (422s)
+  gate: verify-invariants: 266 passed, 17 explained gap(s), 1 failed (exit 1)
   [FAIL] W5: no Makefile recipe copies straight onto a bridge copy (stage by rename)
   detail: libaustral_cranelift_bridge.so
   [pass] W5: the bridge-copy scan refuses the direct form and ignores the rename form

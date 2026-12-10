@@ -107,9 +107,28 @@ $(BIN): $(SRC) | check-bridge-fresh check-bridge-copy check-dune
 # either in the cargo cache or a path dep into ../unfer, so the network is not
 # needed; if a *new* crate is ever added, run `make bridge CARGO_FLAGS=` once.
 CARGO_FLAGS ?= --offline
+# rustc parallelism is this tree's peak-memory step, and it is what the global
+# OOM killer has been taking: measured 2026-12-09 on a 30 GiB host, four global
+# OOMs in one hour each ended with `Out of memory: Killed process … (rustc)
+# anon-rss:3568924kB` while `cargo build --release` runs were in flight (and one
+# took the coding session with it). Cargo spawns one job per core (12 here) and
+# the release profile's `lto = true` adds a single large link process on top.
+# `-j` changes scheduling only, never the emitted bytes, so the W5 object digest
+# and the certificate pins are untouched; the default is capped at 4 jobs and a
+# bigger host raises it:
+#   make bridge CARGO_JOBS=8
+# What the cap is worth, measured 2026-12-10 on this same 30 GiB host
+# (`docs/data/build/2026-12-10-cargo-jobs-memory.tsv`): a cold `-j 4` build peaks
+# at 15.2 GiB and finishes in 12m48s; `-j 12` reaches the 20 GiB cap it was given
+# and is OOM-killed inside that cgroup, so it cannot finish here at all. The
+# largest single `rustc` is about the same in both (3.8 vs 3.1 GiB) — it is the
+# sum that scales, which is why the aggregate needs the cap and a per-process
+# limit would not have stopped the kills above. 4 is that measurement's result,
+# not a guess.
+CARGO_JOBS ?= $(shell n=$$(nproc 2>/dev/null || echo 2); echo $$(( n > 4 ? 4 : n )))
 .PHONY: bridge
 bridge: lib/BuiltInModules.ml | check-dune
-	cargo build --release $(CARGO_FLAGS) --manifest-path safestos/cranelift/Cargo.toml
+	cargo build --release -j $(CARGO_JOBS) $(CARGO_FLAGS) --manifest-path safestos/cranelift/Cargo.toml
 # `check-bridge-fresh` compares mtimes, but cargo compares fingerprints: after a
 # no-op rebuild it leaves the `.so` older than a source whose bytes it has
 # already seen, and the gate then refuses a link that is in fact current. The
@@ -203,9 +222,11 @@ HOST_LOADER = /lib64/ld-linux-x86-64.so.2
 # Both halves run `DRIFT_JOBS` gate runs at a time (default: one per core).
 # Concurrency is sound because the controls are independent: each writes only
 # its own scratch copy, takes its own `TMPDIR` for the gate's `mktemp -d` roots,
-# and reads the repository without writing it. The exception is
-# `obj-drift-control` and `subst-obligation-drift-control`, which edit the tree
-# and rebuild, so they stay last and serial. Measured 2026-11-18 on a two-core host, everything
+# and reads the repository without writing it. The exceptions are
+# `w5-resample-drift-control`, which moves the root bridge copy aside for a
+# second to exercise the W5 re-sample (a parallel gate would read that as a
+# missing bridge), and `obj-drift-control` and `subst-obligation-drift-control`,
+# which edit the tree and rebuild, so those three stay last and serial. Measured 2026-11-18 on a two-core host, everything
 # holding either way: the then-14 `w3-drift-controls` cases take 62m43s at -j 1
 # and 44m9s at -j 2 (`mm0-toolchain-gap` joined as the 15th afterwards; 15/15 in
 # 18m49s at -j 12 on 2026-11-20), the read-only controls 22m44s serial and
@@ -276,7 +297,7 @@ annotation-selftests:
 lint:
 	@nix develop "git+file://$(CURDIR)#ocaml" -c bash -c '\
 	  set -o pipefail; set -e; \
-	  cargo clippy --manifest-path safestos/cranelift/Cargo.toml --all-targets -- -D warnings; \
+	  cargo clippy -j $(CARGO_JOBS) --manifest-path safestos/cranelift/Cargo.toml --all-targets -- -D warnings; \
 	  cargo fmt --manifest-path safestos/cranelift/Cargo.toml -- --check; \
 	  echo "--- lint clean: clippy -D warnings and fmt --check (safestos/cranelift)"'
 
@@ -286,6 +307,8 @@ drift-controls: | check-bridge-fresh stage-bridge
 	@bash scripts/w3-drift-controls -j $(DRIFT_JOBS) all
 	@printf '%s\n' $(READ_ONLY_CONTROLS) \
 	  | xargs -P $(DRIFT_JOBS) -I{} bash -c 'echo "--- {}"; bash {}'
+	@echo "--- scripts/w5-resample-drift-control (holds the root bridge copy aside: serial)"
+	@bash scripts/w5-resample-drift-control
 	@echo "--- scripts/obj-drift-control (edits the tree, rebuilds: serial)"
 	@obj_log="$$(mktemp)"; \
 	  AVM_TREE_LOCK_HELD=1 OBJ_DRIFT_GATE_LOG="$$obj_log" bash scripts/obj-drift-control; rc=$$?; \
@@ -491,6 +514,11 @@ w9:
 # workflow's runs page. What each step of the job proves, in order, and the
 # message each one fails with, is in `docs/pkg-termux-avm.md`: triage a red run
 # against that document instead of re-deriving the job's expectations.
+#
+# Reading that run is `make triage-pkg-termux-avm` (`RUN=<id>` for an older one):
+# the run's job log answers 403 without admin rights, so it prints the job and
+# step table and the annotations each red step published — the only readable
+# view of the failure, and the one `docs/pkg-termux-avm.md` is written against.
 REPO ?= leonardopedro/australVM
 PKG_WORKFLOW ?= pkg-termux-avm.yml
 REF ?= master
@@ -533,9 +561,23 @@ dispatch-pkg-termux-avm:
 	  | sed -n 's/^ *"id": \([0-9][0-9]*\),.*/\1/p' | head -n 1)"; \
 	if [ -n "$$run" ]; then \
 	  echo "run: https://github.com/$(REPO)/actions/runs/$$run"; \
+	  echo "triage: make triage-pkg-termux-avm RUN=$$run"; \
 	else \
 	  echo "run: https://github.com/$(REPO)/actions/workflows/$(PKG_WORKFLOW)"; \
+	  echo "triage: make triage-pkg-termux-avm"; \
 	fi
+
+# The dispatch's other half, and it needs no token: the job list and a step's
+# annotations are readable on a public repository, while `…/logs` is not. The
+# script owns the API shapes; this target only names the repo and the run.
+.PHONY: triage-pkg-termux-avm
+triage-pkg-termux-avm:
+	@command -v python3 >/dev/null 2>&1 || { \
+	  echo "python3 is not on PATH here; the repo runs it through the wrapper:" >&2; \
+	  echo "  nix-shell -p python3 --run \"python3 scripts/pkg-termux-avm-triage [--run ID]\"" >&2; \
+	  exit 2; \
+	}
+	@python3 "$(CURDIR)/scripts/pkg-termux-avm-triage" --repo "$(REPO)" $(if $(RUN),--run $(RUN),)
 
 .PHONY: loader
 loader:

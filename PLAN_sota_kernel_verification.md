@@ -1195,7 +1195,20 @@ the artifact, so `mm0-c` checks them too.
   holds under `-j 2` (the same 14 `holds` as at `-j 1`), which is the check that
   the cases really are independent: own scratch tree, own `TMPDIR`, repository
   read-only. Those two rows predate the recorder and were entered from the runs'
-  own gate logs; every row after them is written by the run itself. Reproduce
+  own gate logs; every row after them is written by the run itself.
+
+  The newest row is the 19-case sweep of 2026-12-09: all nineteen held in
+  **4167 s at `-j 4`** (219 s each, `19/19`, `gap` 0, `died` `-`, recorded from
+  `1c81c0966`). It is the first row that names `bridge-stage-truncation` and
+  `comparator-gap`, which joined the case list after the rows above, and
+  `liquid-golden` held in it because the sweep ran where why3 is on `PATH` (in
+  `.#ocaml` it is the one case that reads `not covered`, `gap` = 1). The
+  per-case `mm0` copies were made by GNU `cp`, which is CoW on this ZFS host —
+  the host's default `cp` (uutils) does not reflink a recursive copy and writes
+  21 GB per case — so the wall clock is gate work, not four materialised
+  corpora.
+
+  Reproduce
   with `W3_DRIFT_RECORD=docs/data/w3/drift-timings.tsv bash
   scripts/w3-drift-controls -j 2 all`, under `nix develop`. The five read-only
   `*-drift-control` scripts are separate scripts and write no row of their own;
@@ -1226,11 +1239,11 @@ the artifact, so `mm0-c` checks them too.
   below are its output on this tree, not a hand count. Of 382 `check` statements,
   233 distinct texts remain once a trailing count parenthetical (`($n name(s))`,
   `($_w3_rows row(s), …)`, `(9 structural / 0 grounded)`) is dropped: it reports a
-  number, not a different claim. 26 of those 233 have a measured perturbed-tree
+  number, not a different claim. 30 of those 233 have a measured perturbed-tree
   run (`probes.tsv`, one whole-gate run each; a row may name a `gap` line or a
   per-artifact name rather than one of the 233 texts verbatim, which is why the
   row count is not the covered count), and   `scripts/check-census` reports
-  73 distinct texts with neither: `scripts/check-census -v` names them and they
+  69 distinct texts with neither: `scripts/check-census -v` names them and they
   are the CI, GPU, distributed-trace and LFI checks added by later plans, which
   this table has not absorbed. The count is quoted rather than rounded to zero
   because a check this table does not name is exactly what the census exists to

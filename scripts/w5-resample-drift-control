@@ -1,0 +1,214 @@
+#!/usr/bin/env bash
+# w5-resample-drift-control — the W5 absent-copy re-sample, exercised end to end.
+#
+# `make bridge` replaces the release artifact by removing it and hard-linking the
+# new build, and `make stage-bridge` swaps the root copy by rename. A gate that
+# samples during either window sees a *missing* bridge rather than a moved one,
+# and used to print `[gap] W5: loaded bridge is the release artifact (one of the
+# two copies is absent)` on a healthy tree (measured 2026-12-09: the artifact was
+# held aside for 1.2 s across the presence test). The gate now re-samples the
+# absence up to `AUSTRALVM_W5_PRESENT_TRIES` times (default 3) before deciding.
+#
+# A microseconds-wide window cannot be scheduled against a real cargo build, so
+# this control produces it directly: it moves the *root* copy aside while the
+# gate is at the second `mm0` emitter self-test block (the line ~0.1 s before the
+# W5 presence sample, measured on an idle host), waits for the gate to react to
+# it, and restores the copy by rename. The root copy is the one moved because
+# `cargo` hard-links the release artifact into `target/release/deps/`, and the
+# code path under test — `[ ! -f "$_cl_built" ] || [ ! -f "$_cl_loaded" ]` — is
+# the same for either copy. It runs the gate twice:
+#
+#   1. with the retry at its default: the gate says a copy was absent when
+#      sampled, re-samples, and still passes. Nothing else may be red.
+#   2. with `AUSTRALVM_W5_PRESENT_TRIES=0`: the same hold produces the gap, so the
+#      first run's pass is the loop's doing and not a hold that missed.
+#
+# What this does not prove: the window's real width (the hold is as long as it
+# takes the gate to react, not the length of a cargo link), and the release copy
+# specifically — disclosed rather than implied. The tree is restored on every
+# exit path and the restore is checked against the digest taken at start.
+#
+# Needs a staged bridge and a full gate, so run it from the shell the gate runs
+# in: `nix develop "git+file://$PWD#ocaml" -c bash scripts/w5-resample-drift-control`.
+set -uo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+REL="safestos/cranelift/target/release/libaustral_cranelift_bridge.so"
+BUILT="$ROOT/$REL"
+LOADED="$ROOT/libaustral_cranelift_bridge.so"
+HOLD="$LOADED.w5hold"
+SCRATCH="$(mktemp -d "${TMPDIR:-/tmp}/w5-resample.XXXXXX")"
+HELD=0
+
+say() { printf 'w5-resample-drift-control: %s\n' "$*"; }
+fail() { say "FAIL: $*"; exit 1; }
+
+restore() {
+    if [ "$HELD" = 1 ] && [ -f "$HOLD" ]; then
+        mv -f "$HOLD" "$LOADED"
+        HELD=0
+    fi
+}
+cleanup() { restore; rm -rf "$SCRATCH"; }
+trap cleanup EXIT
+trap 'exit 130' INT TERM
+
+if ! command -v python3 >/dev/null 2>&1; then
+    say "[gap] python3 is not on PATH; the gate cannot be read for the W5 lines"
+    exit 2
+fi
+
+# The verdict this control reads is about two copies that agree. Starting from a
+# tree where they already disagree would measure the deploy problem instead, so
+# say which one this is rather than reporting it as a resample failure.
+for f in "$BUILT" "$LOADED"; do
+    [ -f "$f" ] || { say "[gap] no bridge at $f; build and stage it first (make bridge, make stage-bridge)"; exit 2; }
+done
+start_sha="$(sha256sum "$LOADED" | awk '{print $1}')"
+built_sha="$(sha256sum "$BUILT" | awk '{print $1}')"
+if [ "$start_sha" != "$built_sha" ]; then
+    say "[gap] the two bridge copies already differ ($(printf '%s' "$start_sha" | cut -c1-12)… vs $(printf '%s' "$built_sha" | cut -c1-12)…); deploy first: make stage-bridge"
+    exit 2
+fi
+
+GATE_PASS='[pass] W5 (checked): the bridge the gate loads is the release artifact'
+GATE_GAP='W5: loaded bridge is the release artifact (one of the two copies is absent)'
+NOTE='a bridge copy was absent when sampled; re-sampled while the replacement settled'
+UNTOUCHED='[pass] W5: the bridge-copy scan refuses the direct form and ignores the rename form'
+TRIGGER='all four anchors refuse tampered input'
+
+# run_case <label> <tries> <watch-pattern>
+# Sets CASE_LOG to the gate's log. Returns the gate's exit status, or 3 when the
+# hold missed the sample (a scheduling failure with its own message), so "the
+# window was missed" never reads as "the gate passed".
+CASE_LOG=""
+CASE_EVENTS=""
+run_case() {
+    local label="$1" tries="$2" watch="$3"
+    local log="$SCRATCH/$label.log" events="$SCRATCH/$label.events"
+    local gp rc count deadline script_sha
+    CASE_LOG="$log"
+    CASE_EVENTS="$events"
+    : > "$events"
+    : > "$log"
+    # Another session editing `verify-invariants` while bash is reading it makes
+    # the run die at whatever line it had not reached yet (measured 2026-12-09:
+    # `line 5594: else`, from a file being rewritten beside this run). That is not
+    # a verdict about the hold, so a changed gate script makes the case
+    # inconclusive (exit 4) rather than measured.
+    script_sha="$(sha256sum "$ROOT/scripts/verify-invariants" | awk '{print $1}')"
+
+    AUSTRALVM_W5_PRESENT_TRIES="$tries" bash "$ROOT/scripts/verify-invariants" \
+        >"$log" 2>&1 &
+    gp=$!
+
+    # The trigger is the second emitter self-test block; waiting for it (rather
+    # than sleeping a guessed number of seconds) is what puts the hold close to
+    # the sample. A gate that ends first is reported, not waited on.
+    deadline=$((SECONDS + 2700))
+    count=0
+    while [ "$SECONDS" -lt "$deadline" ]; do
+        count="$(grep -c "$TRIGGER" "$log" 2>/dev/null || true)"
+        [ "${count:-0}" -ge 2 ] && break
+        kill -0 "$gp" 2>/dev/null || break
+        sleep 0.02
+    done
+    echo "trigger=${count:-0} t=$(date +%s.%N)" >> "$events"
+    if [ "${count:-0}" -lt 2 ] || ! kill -0 "$gp" 2>/dev/null; then
+        wait "$gp"
+        echo "gate exit=$? t=$(date +%s.%N)" >> "$events"
+        say "$label: the gate reached no W5 sample to hold (trigger count ${count:-0}); see $log" >&2
+        return 3
+    fi
+
+    mv "$LOADED" "$HOLD"
+    HELD=1
+    echo "absent t=$(date +%s.%N)" >> "$events"
+
+    # Restore as soon as the gate has reacted to the absence, so the hold is
+    # just long enough: the retry's own 1 s sleep then finds the copy back.
+    deadline=$((SECONDS + 120))
+    while [ "$SECONDS" -lt "$deadline" ]; do
+        if grep -Fq "$watch" "$log" 2>/dev/null; then break; fi
+        kill -0 "$gp" 2>/dev/null || break
+        sleep 0.02
+    done
+    restore
+    echo "restored t=$(date +%s.%N)" >> "$events"
+
+    wait "$gp"
+    rc=$?
+    echo "gate exit=$rc t=$(date +%s.%N)" >> "$events"
+    if [ "$(sha256sum "$ROOT/scripts/verify-invariants" | awk '{print $1}')" != "$script_sha" ]; then
+        say "$label: scripts/verify-invariants changed during the run (another session); this case measures nothing" >&2
+        return 4
+    fi
+    return "$rc"
+}
+
+hold_secs() { # hold_secs <events> — the absent→restored span, from the events file
+    awk '{t=$2; sub(/^t=/, "", t)} /^absent/{a=t} /^restored/{r=t}
+         END { if (a != "" && r != "") printf "%.2f s", r - a }' "$1"
+}
+
+require() { # require <log> <literal> <what>
+    grep -Fq "$2" "$1" || { grep -F 'W5' "$1" >&2; fail "$3: the gate never printed: $2"; }
+}
+require_absent() { # require_absent <log> <literal> <what>
+    ! grep -Fq "$2" "$1" || { fail "$3: the gate printed: $2"; }
+}
+
+say "tree: $(printf '%s' "$start_sha" | cut -c1-12)… (root and release copies agree)"
+
+# ── 1. the retry at its default: an absent copy at sample time still passes ──
+run_case default "${AUSTRALVM_W5_PRESENT_TRIES:-3}" "$NOTE"
+rc=$?
+log1="$CASE_LOG"
+[ "$rc" -eq 3 ] && fail "default: the hold never landed on the W5 sample (see $log1)"
+[ "$rc" -eq 4 ] && { say "[gap] the gate script was edited during the run; re-run when the tree is quiet"; exit 2; }
+grep -Eq 'verify-invariants: [0-9]+ passed' "$log1" ||
+    fail "default: the gate did not reach its summary line ($(tail -1 "$log1")) — the run was cut short, not measured"
+# The gate's own total is not this control's verdict — other checks can be red
+# for reasons this hold does not touch — so it is printed, and the W5 lines below
+# are what is asserted.
+say "default run: gate exited $rc — $(tail -1 "$log1")"
+require "$log1" "$NOTE" "default"
+require "$log1" "$GATE_PASS" "default"
+# Only the identity line is this control's business: the obj digest below it is
+# a comparison against the certificate's pin, which a concurrent rebuild can move
+# legitimately, and refusing that here would blame the hold for it.
+require_absent "$log1" "$GATE_GAP" "default"
+require_absent "$log1" "[FAIL] W5 (checked): the bridge the gate loads" "default"
+require "$log1" "$UNTOUCHED" "default"
+# The log goes away with the scratch root, so the transcript carries the lines
+# the control just read and how long the copy was actually held.
+hh_hold="$(hold_secs "$CASE_EVENTS")"
+for l in "$NOTE" "$GATE_PASS"; do
+    say "  $(grep -F "$l" "$log1" | head -1 | sed 's/^ *//')"
+done
+say "  the copy was held ${hh_hold:-?} (absent→restored), then the gate re-sampled and passed"
+say "held — an absent copy was re-sampled and the bridge identity still passes"
+
+# ── 2. the same hold with the retry disabled: the gap the loop prevents ──────
+run_case noretry 0 "$GATE_GAP"
+rc=$?
+log2="$CASE_LOG"
+[ "$rc" -eq 3 ] && fail "noretry: the hold never landed on the W5 sample (see $log2)"
+[ "$rc" -eq 4 ] && { say "[gap] the gate script was edited during the run; re-run when the tree is quiet"; exit 2; }
+grep -Eq 'verify-invariants: [0-9]+ passed' "$log2" ||
+    fail "noretry: the gate did not reach its summary line ($(tail -1 "$log2")) — the run was cut short, not measured"
+require "$log2" "$GATE_GAP" "noretry (the presence pin is load-bearing)"
+require_absent "$log2" "$NOTE" "noretry"
+require_absent "$log2" "$GATE_PASS" "noretry"
+require "$log2" "$UNTOUCHED" "noretry"
+nr_hold="$(hold_secs "$CASE_EVENTS")"
+for l in "$GATE_GAP" "$UNTOUCHED"; do
+    say "  $(grep -F "$l" "$log2" | head -1 | sed 's/^ *//')"
+done
+say "  the copy was held ${nr_hold:-?} (absent→restored) with AUSTRALVM_W5_PRESENT_TRIES=0"
+say "held — with the retry disabled the same hold reads as a missing bridge, so the pass above is the re-sample"
+
+now_sha="$(sha256sum "$LOADED" | awk '{print $1}')"
+[ "$now_sha" = "$start_sha" ] ||
+    fail "the tree was not restored: $LOADED is $(printf '%s' "$now_sha" | cut -c1-12)…, not $(printf '%s' "$start_sha" | cut -c1-12)…"
+say "held — both directions measured, and the bridge copy is back to $(printf '%s' "$start_sha" | cut -c1-12)…"

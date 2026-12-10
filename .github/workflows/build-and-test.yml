@@ -815,7 +815,7 @@ jobs:
       # the `selftest` below runs in the job that depends on it. The expected
       # annotation lines are `scripts/avm-test-census.golden`, diffed byte for
       # byte, so the text a reader will see is reviewable here.
-      - name: Run avm-pkg tests (199 passed / 6 ignored, measured 2026-11-28)
+      - name: Run avm-pkg tests (392 passed / 6 ignored, measured 2026-12-10)
         working-directory: safestos/pkg
         run: |
           # `pipefail` is load-bearing: without it `tee`'s 0 would report a
@@ -825,6 +825,20 @@ jobs:
           log="$RUNNER_TEMP/avm-pkg-tests.log"
           status=0
           cargo test --workspace 2>&1 | tee "$log" || status=$?
+          # The count in this step's own name is a claim about the log above:
+          # `expect` compares it (and the README/plan copies) with what the
+          # census read, so the name cannot outlive a real run. Only on green —
+          # a red suite has no total to compare. Its own status has to fail the
+          # step: this is not the last command, and without `exit` the census
+          # below would answer for it and the stale count would be a log line
+          # nobody can read (the job log is 403 without admin).
+          if [ "$status" -eq 0 ]; then
+            totals="$(bash "$GITHUB_WORKSPACE/scripts/avm-test-census" expect "$log" "$GITHUB_WORKSPACE" 2>&1)" || {
+              printf '::error title=avm-pkg test totals::%s\n' "$(printf '%s\n' "$totals" | tail -1)"
+              exit 1
+            }
+            printf '%s\n' "$totals"
+          fi
           # Exits with cargo's status, so the step still fails on a red suite.
           bash "$GITHUB_WORKSPACE/scripts/avm-test-census" --status "$status" "$log"
 

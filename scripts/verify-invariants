@@ -498,6 +498,25 @@ fi
 # contributed to any digest this run compares, so it must not fail the run.
 _cl_built="$repo_root/$_cl_rel"
 _cl_loaded="$repo_root/libaustral_cranelift_bridge.so"
+# A release build replaces this artifact by removing it and hard-linking the new
+# one, so a *presence* test can land inside that window exactly as a digest
+# sample can. Measured 2026-12-09 by holding the artifact aside for 1.2 s across
+# this line: a healthy tree printed `[gap] W5: loaded bridge is the release
+# artifact (one of the two copies is absent)`, which tells the reader a bridge is
+# missing when it is only being replaced. Re-sample the absence too, and let the
+# digest loop below decide what is really wrong once the file settles.
+# The count is `AUSTRALVM_W5_PRESENT_TRIES` so the control that exercises this
+# window in the other direction (`scripts/w5-resample-drift-control`) can run the
+# same block with the retry disabled and require the gap the loop now prevents;
+# an absence held across the whole window still gaps either way.
+_cl_present_tries=0
+while [ "$_cl_present_tries" -lt "${AUSTRALVM_W5_PRESENT_TRIES:-3}" ] &&
+      { [ ! -f "$_cl_built" ] || [ ! -f "$_cl_loaded" ]; }; do
+    sleep 1
+    _cl_present_tries=$((_cl_present_tries + 1))
+    [ "$_cl_present_tries" -eq 1 ] &&
+        echo "      note: a bridge copy was absent when sampled; re-sampled while the replacement settled" >&2
+done
 if [ -f "$_cl_built" ] && [ -f "$_cl_loaded" ]; then
     _cl_loaded_sha="$(sha256sum "$_cl_loaded" | awk '{print $1}')"
     _cl_built_now="$(sha256sum "$_cl_built" | awk '{print $1}')"
@@ -3403,14 +3422,21 @@ EOF
             _w3_probe_n=$((_w3_probe_n + 1))
             # An artifact is a §W3 row, or — for the controls behind the checks the
             # census classifies `copy` outside §W3 — a model file the gate reads:
-            # `mm0/<name>.mm0`, or the Liquid golden under `lib/liquid/`. Naming the
+            # `mm0/<name>.mm0`, or the Liquid golden under `lib/liquid/`; or, when
+            # the drift moved a source file rather than a model, a repository-
+            # relative path to one (`safestos/cranelift/src/module.rs`). Naming the
             # file the perturbation moved is the point; the allowance is a name that
-            # exists in the tree, not free text.
+            # exists in the tree, not free text — the path must contain a `/`, hold
+            # no `..`, and be an existing file.
             case " $_w3_tab_pending $_w3_tab_appr " in
                 *" $_p_art "*) ;;
                 *)
                     if [ -f "$repo_root/mm0/$_p_art.mm0" ] \
                             || [ -f "$repo_root/lib/liquid/$_p_art.ml" ]; then
+                        :
+                    elif [ "${_p_art#*/}" != "$_p_art" ] \
+                            && [ "${_p_art#*..}" = "$_p_art" ] \
+                            && [ -f "$repo_root/$_p_art" ]; then
                         :
                     else
                         _w3_probe_bad="$_w3_probe_bad $_p_name(artifact '$_p_art' is neither a §W3 row nor a file the gate reads)"
@@ -4203,6 +4229,19 @@ fi
 # *hosted* entry point still asks for checked memory and that the admission walk
 # still audits indirect calls, so neither refusal can quietly become reachable
 # only from a test.
+# L2: the unmetered path is the one the pinned certificate/object digests
+# describe, so it is measured on the object bytes instead of assumed. The
+# behavioural half is `cps_tests::fuel_off_capture_matches_the_pinned_object_digest`
+# — a fresh child compiles a fixed `while (1) {}` module with no budget, requires
+# no `au_fuel*` import and compares the digest to the pin, then compiles it with
+# a budget and requires the import and a different digest. The function name,
+# the pinned digest and the child half are all checked here because a rename or
+# a deleted pin would leave the gate green with no measurement behind it.
+check "LFI: the unmetered fuel path is pinned by its object bytes (L2)" \
+    bash -c "awk '/fn fuel_off_capture_matches_the_pinned_object_digest/,/^}/' '$repo_root/safestos/cranelift/tests/cps_tests.rs' | grep -q 'au_fuel' \
+        && awk '/fn fuel_off_capture_matches_the_pinned_object_digest/,/^}/' '$repo_root/safestos/cranelift/tests/cps_tests.rs' | grep -q 'd506239b66ec2bfa0d7524f5b49fce32fc583bd8a171b68c0f6990e5dd19faf6' \
+        && grep -q 'fn fuel_capture_child' '$repo_root/safestos/cranelift/tests/cps_tests.rs'"
+
 check "LFI: the hosted compile path passes the manifest's checked-memory request (LFI-3002)" \
     bash -c "grep -q 'compile_cps_to_clif_checked_in_region(' '$repo_root/safestos/cranelift/src/module.rs' \
         && grep -q 'manifest.sandbox,' '$repo_root/safestos/cranelift/src/module.rs' \
@@ -4361,7 +4400,13 @@ check "LFI: ring mode is granted by the host, not claimed by the manifest (L9)" 
         && grep -q 'ring_allowed: false' '$_lfi_tier_src' \
         && grep -q 'fn set_ring_allowed(&mut self, allowed: bool)' '$_lfi_tier_src' \
         && grep -q 'new_manifest.ipc_ring && !old_handle.manifest.ipc_ring' '$_lfi_tier_src' \
-        && grep -q -- '--allow-ring' '$repo_root/safestos/cranelift/src/bin/modhost.rs'"
+        && grep -q -- '--allow-ring' '$repo_root/safestos/cranelift/src/bin/modhost.rs' \
+        && grep -q -- '--ring-page' '$repo_root/safestos/cranelift/src/bin/modhost.rs' \
+        && grep -q 'host.hand_ring_page(&manifest, layout, RING_PAGE_GENERATION)' '$repo_root/safestos/cranelift/src/bin/modhost.rs' \
+        && grep -q 'fn the_ring_page_is_handed_to_the_entry_as_four_words' '$repo_root/safestos/cranelift/tests/modhost_cli.rs' \
+        && awk '/if ring_page \\{/,/^    \\}$/' '$repo_root/safestos/cranelift/src/bin/modhost.rs' \
+            | grep -o 'call_args.push(page[^)]*)' | paste -sd, - \
+            | grep -q 'call_args.push(page.base as i64),call_args.push(page.layout.slots as i64),call_args.push(page.layout.slot_bytes as i64),call_args.push(page.generation as i64)'"
 
 # L10: the order inside `walk` *is* the boundary. The subtree's `set` rules are
 # applied first and every host-pinned token is overwritten after them, so the
@@ -4414,7 +4459,8 @@ check "LFI: the UI boundary is a table, not a callback (L10)" \
         && grep -q 'fn a_ring_module_mounts_by_pushing_one_description_frame' '$repo_root/safestos/cranelift/tests/ui.rs' \
         && grep -q 'fn a_ring_module_patches_a_node_it_owns_through_the_same_page' '$repo_root/safestos/cranelift/tests/ui.rs' \
         && grep -q 'fn a_port_message_mounts_and_patches_the_same_tree' '$repo_root/safestos/cranelift/tests/ui.rs' \
-        && grep -q 'fn a_frame_outside_the_grammar_or_the_kind_vocabulary_is_refused' '$repo_root/safestos/cranelift/tests/ui.rs'"
+        && grep -q 'fn a_frame_outside_the_grammar_or_the_kind_vocabulary_is_refused' '$repo_root/safestos/cranelift/tests/ui.rs' \
+        && grep -q 'fn the_host_mounts_the_tree_a_module_pushed_into_its_page' '$repo_root/safestos/cranelift/tests/ipc.rs'"
 
 # L4 (elevated): a `.avm` cell is admitted by `lfi-verify` *before* the loader
 # relocates or maps it. The shape pin holds the wiring even where the binary is
@@ -4431,11 +4477,43 @@ check "LFI: the loader admits a .avm cell through lfi-verify before relocating i
         && grep -q 'fn a_relocation_outside_every_body_or_naming_an_unknown_symbol_is_refused' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
         && grep -q 'fn a_direct_branch_that_leaves_the_text_is_refused' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
         && grep -q 'outside this cell' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'word >> 12, 0xD5032 | 0xD5033 | 0xD5034 | 0xD50B7' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'fn a_system_instruction_outside_the_allowed_classes_is_refused' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'word >> 25 == 0x6B' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q '0xD69F_03E0 => Some(\"eret\")' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q '0xD6BF_03E0 => Some(\"drps\")' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'fn the_branch_register_group_admits_only_calls_and_returns' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'fn an_indirect_branch_through_a_nameable_register_is_refused' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'an address this scan never admitted' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'fn an_indirect_branch_through_a_copied_register_is_refused' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'fn a_copy_chain_ends_at_an_undecoded_word' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'fn a_copy_chain_survives_a_branch_target' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'copied from x{origin} at offset' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'fn effect(word: u32) -> Option<Effect>' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'type Provenance = \[Option<(usize, usize)>; 32\]' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'fn merge(a: Provenance, b: Provenance) -> Provenance' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'fn transfer(word: u32, at: usize, mut state: Provenance) -> Provenance' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'states\[successor\] = Some(merged)' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q '"branch-through-arena-base"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q '"branch-through-platform-register"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q '"branch-through-copied-arena-base"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q '"branch-through-copied-platform-register"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q '"branch-through-copied-other-register"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q '"branch-through-copied-arena-base-after-a-branch"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q '"branch-through-a-copy-on-one-path-only"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q '"eret-in-text"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q '"drps-in-text"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q '"indirect-branch-calls"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q '"at-in-text"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q '"tlbi-in-text"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
         && grep -q 'fn emit_fixtures_to' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
         && grep -q 'fn dump_text_to' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
         && test -x '$repo_root/scripts/lfi-object-check' \
         && test -x '$repo_root/scripts/lfi-aarch64-crosscheck' \
         && test -x '$repo_root/scripts/lfi-acceptance' \
+        && test -x '$repo_root/scripts/l4-copy-drift-control' \
+        && grep -qF 'state = [None; 32]; // l4-copy-control: the pass carries nothing' '$repo_root/scripts/l4-copy-drift-control' \
+        && grep -qF '[FAIL] LFI: an independent AArch64 disassembly agrees with the scan (L4)' '$repo_root/scripts/l4-copy-drift-control' \
         && test -f '$repo_root/examples/lfi-acceptance/Workload.aum' \
         && test -f '$repo_root/examples/lfi-acceptance/Denied.aum' \
         && test -f '$repo_root/examples/lfi-acceptance/Fuel.aum' \
@@ -4478,19 +4556,26 @@ fi
 
 # L8: the acceptance transcripts. One script runs a workload, a forbidden
 # symbol (L1, `LFI-2001`), a fuel overrun (SIGABRT), a clamped out-of-arena read
-# (L3, `__sandbox_load`) and the same entry under `isolate = "process"` (L7,
-# `LFI-7003` with the host alive), each from `examples/lfi-acceptance/`. It needs
-# the built compiler, `modhost`, the bridge `.so` and `cps_worker`, so a host
-# without them is an explained `[gap]`, never a pass.
+# (L3, `__sandbox_load`), a checked record store at the allocator's pointer (L5,
+# `LFI-5001`'s accepting side) and the same entry under `isolate = "process"`
+# (L7, `LFI-7003` with the host alive), each from `examples/lfi-acceptance/`. It
+# needs the built compiler, `modhost`, the bridge `.so` and `cps_worker`, so a
+# host without them is an explained `[gap]`, never a pass.
+# The audit of `LFI-5001` runs at *load*, so these four accepting cases are its
+# end-to-end evidence: a lost clamp or a lost allocator leg turns them red with
+# `modhost: load failed: LFI-5001` before any of them runs (measured 2026-12-09,
+# which is how both defects reached this gate). The refusing direction needs an
+# unclamped CLIF function that no Austral source can express, so it is pinned by
+# `cps.rs::sandbox_audit_tests` and is not claimed here.
 if _lfi_accept_report=$(bash "$repo_root/scripts/lfi-acceptance" 2>&1); then
-    check "LFI: L8's acceptance transcripts (a)–(e) hold (L8)" true
+    check "LFI: L8's acceptance transcripts (a)–(f) hold (L8)" true
 else
     _lfi_accept_rc=$?
     if [ "$_lfi_accept_rc" -eq 2 ]; then
         gap "LFI: lfi-acceptance needs a built austral, modhost, bridge .so and cps_worker (${_lfi_accept_report##*$'\n'})"
     else
         echo "$_lfi_accept_report" | sed 's/^/    /'
-        check "LFI: L8's acceptance transcripts (a)–(e) hold (L8)" false
+        check "LFI: L8's acceptance transcripts (a)–(f) hold (L8)" false
     fi
 fi
 
@@ -5474,6 +5559,26 @@ case $_t0_job_status in
     *)
         printf '%s\n' "$_t0_job_log" | tail -5 | sed 's/^/    /' >&2
         check "pkg: the tier-0 cross-configure search and dispatch branches hold" false
+        ;;
+esac
+
+# The avm-pkg step's name carries the workspace totals (`(N passed / M ignored,
+# measured DATE)`), and the README banner and §3 of `PLAN_avm_pkg.md` carry the
+# same number. Three copies of one number drift, so `avm-test-census declared`
+# compares them; it needs no cargo, so a half-edit is red here before any run.
+# What it cannot know is today's true total: the measured comparison is
+# `avm-test-census expect "$log"`, run by the step itself on the log the census
+# just read, which is the only place that log exists.
+_avm_totals_status=0
+_avm_totals_log="$(bash "$repo_root/scripts/avm-test-census" declared "$repo_root" 2>&1)" \
+    || _avm_totals_status=$?
+case $_avm_totals_status in
+    0)
+        check "pkg: the avm-pkg test totals are one number in the step name, README and plan" true
+        ;;
+    *)
+        printf '%s\n' "$_avm_totals_log" | tail -3 | sed 's/^/    /' >&2
+        check "pkg: the avm-pkg test totals are one number in the step name, README and plan" false
         ;;
 esac
 

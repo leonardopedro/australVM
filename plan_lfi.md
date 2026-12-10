@@ -90,7 +90,8 @@ device), and reconciled with
     cell's text section, and `scripts/lfi-aarch64-crosscheck` disassembles those
     bytes with GNU `objdump` and requires its forbidden/clean verdict to equal
     the scan's on every fixture that reaches property 4 (7 compared: 4 clean, 3
-    forbidden), skipping the cells refused before the scan and the x86 fixture.
+    forbidden as of that build; the 2026-12-09 block below re-counts them),
+    skipping the cells refused before the scan and the x86 fixture.
     It then blinds its own disassembler and requires the comparison to catch
     the `svc` fixture, so a comparison that could not fail is red. Gate:
     `LFI: an independent AArch64 disassembly agrees with the scan (L4)`; no
@@ -116,7 +117,124 @@ device), and reconciled with
     two admissions (a branch into the padding, a branch within the body) and two
     refusals (past and before the section), and the crosscheck now reads each
     decoded branch's printed target and requires its inside/outside verdict to
-    equal the scan's (11 compared: 6 clean, 3 forbidden, 2 leaving).
+    equal the scan's (11 compared: 6 clean, 3 forbidden, 2 leaving as of that
+    build; 13 in the 2026-12-09 block below).
+  - **L4 (system group is an allowlist, 2026-12-09):** property 4 named two
+    classes of a six-class space — the `0xD530` `mrs` and `0xD510` `msr`
+    prefixes — and admitted the rest, so `at s1e1r, x0` (`0xd5087800`) and
+    `tlbi vmalle1` (`0xd508871f`), both assembled with `aarch64-linux-gnu-as`
+    and read back with `objdump` for this check, passed the scan. It is now an
+    **allowlist** over the whole `0xD5` group: a word may be a hint
+    (`0xD5032…`, the `bti` landing pads and `paciasp`/`autiasp` included), a
+    barrier (`0xD5033…`), an `msr`-immediate PSTATE write (`0xD5034…`) or
+    `dc`/`ic` maintenance (`0xD50B7…`); every other `0xD5` word is refused with
+    its encoding named, and `mrs`/`msr` keep their own message because a clock
+    read is the side channel the tier forbids. Measured the same day:
+    `verify.rs::a_system_instruction_outside_the_allowed_classes_is_refused`
+    decides `at`/`tlbi`/`ic iallu` (three refusals), the barriers test decides
+    nine allowed words across the four classes (hints, barriers, `daifset`,
+    `dc cvau`/`ic ivau`), and `lfi-verify --selftest` held **16 cases (5
+    admitted, 11 refused)** at that build, with two new fixtures (`at-in-text`,
+    `tlbi-in-text`).
+    `scripts/lfi-aarch64-crosscheck` reads the same classes from objdump — `at`,
+    `sys`, `sysl`, `tlbi` are forbidden, `ic ivau` is allowed and `ic iallu` is
+    not — and reports `compared=13 clean=6 forbidden=5 leaves=2` plus the one
+    real `Ring` cell, clean on both sides. Negative control measured in place:
+    with the allowlist's condition replaced by `if false` the new test fails
+    (the file restored from a copy, digest re-checked), so the refusal is the
+    class check rather than the pass.
+  - **L4 (branch-register group is an allowlist, 2026-12-09):** the `0xD6`
+    group (`0xD6…`/`0xD7…`, class bits `1101011`) was the last place a word
+    named control flow without being looked at: `eret` (`0xd69f03e0`) and
+    `drps` (`0xd6bf03e0`), both UNDEFINED at EL0, sat in a scan that refuses
+    `at`/`tlbi` for exactly that reason, so the two halves of "no supervisor
+    instruction" disagreed with each other. It is now an allowlist: `br`,
+    `blr` and `ret` are the forms a cell carries (`Rn` = 31 is UNDEFINED for
+    all three and is refused), `eret`/`drps` are refused **by name**, and any
+    other word in the class is refused with its encoding. Measured the same
+    day: `verify.rs::the_branch_register_group_admits_only_calls_and_returns`
+    admits `br x0`/`blr x16`/`ret` and refuses `eret`/`drps` by name;
+    `lfi-verify --selftest` now holds **24 cases (7 admitted, 17 refused)**
+    with eight new fixtures (`indirect-branch-calls`, `eret-in-text`,
+    `drps-in-text`, the two below for the register bound, and the three below
+    for the copy pass), and
+    `scripts/lfi-aarch64-crosscheck` classifies them on its own
+    (`compared=21 clean=8 forbidden=11 leaves=2`, plus the real
+    `examples/lfi-ring` cell still clean, so neither refusal hits emitted
+    text). Negative control measured in place: with the class condition
+    replaced by `if false` the new test fails (the file restored from a copy,
+    digest re-checked).
+  - **L4 (indirect branches bounded by register, 2026-12-09):** `br`, `blr` and
+    `ret` name no address, so the scan cannot read their target — but the
+    contents of two registers *are* defined by this tree, and a branch through
+    either is refused **by name**: `x21`, where L5's pinned register holds the
+    sandbox base at entry (`enter_jit_in`, `run_guest_in_arena`), so the target
+    is a non-executable arena mapping; and `x18`, the platform register the
+    JIT's register environment reserves and no lowering writes. Every other
+    register stays admitted (`blr x16` is what a veneer reads), so the check is
+    a named bound rather than a ban on the class. Measured the same day:
+    `verify.rs::an_indirect_branch_through_a_nameable_register_is_refused`
+    refuses `br`/`blr`/`ret x21` and `br`/`blr x18` with the form and the
+    register in the message, and still admits `br x0`/`blr x16`/`ret`; the two
+    fixtures (`branch-through-arena-base`, `branch-through-platform-register`)
+    are refused by `--selftest`, and the crosscheck's own disassembler calls
+    `br`/`blr`/`ret` through `x18`/`x21` forbidden and still agrees with the
+    scan on every comparable fixture. Negative control measured in place: with
+    `x21`'s arm renumbered to a register the check never sees, the new test
+    fails (the file restored from a copy, digest `f35892d3…` re-checked). This
+    bounds the *spelling*; the copy pass below carries the bound to the value
+    through the control-flow graph, and “Not claimed” under L4 states where it
+    stops.
+  - **L4 (indirect branches follow register copies, 2026-12-09; the copies
+    cross branch targets since 2026-12-10):** the bound above read only the
+    number the branch word names, so `mov x9, x21; br x9` was admitted.
+    `verify.rs::forbid_supervisor_calls` first kept a block-local provenance
+    table; it now runs a forward **must-analysis over the control-flow graph**
+    built from the text. One node per decoded word: a conditional branch has
+    its target and its fall-through, an unconditional `b` only its target, `bl`
+    leaves for its callee and no edge returns (a return is not this pass's to
+    follow), `br`/`blr`/`ret` end a path, and every entry is seeded with the
+    empty state. `transfer` applies one word to the state entering it — a
+    decoded `mov Xd, Xm` (`effect`'s `Copy`) sets `state[dst]`, a decoded write
+    (`Writes`) clears it, a word the pass does not decode (a load, a store, an
+    unlisted form) clears the whole state — and `merge` keeps only the entries
+    every predecessor agrees on, so a join is an intersection and never a guess
+    about which arm ran. A `br`/`blr`/`ret` through a register whose origin is
+    `x18` or `x21` is refused with the copy's offset and the origin's reason,
+    wherever in the graph the copy was made.
+    Measured 2026-12-09–10:
+    `verify.rs::an_indirect_branch_through_a_copied_register_is_refused`
+    refuses `mov x5, x21; br x5`, `mov x6, x18; blr x6` and the two-step
+    `mov x5, x21; mov x7, x5; ret x7`;
+    `a_copy_chain_survives_a_branch_target` refuses `mov x5, x21; b +4; br x5`
+    (the copy crosses the target) and still admits
+    `mov x5, x21; cbz x0, +8; mov x5, x0; br x5` (the arms disagree at the
+    join, so nothing is proven); and `a_copy_chain_ends_at_an_undecoded_word`
+    pins the remaining stop (`ldr x5, [x0]`), so that admission is a stated
+    limit rather than an accident. `--selftest` holds **26 cases (8 admitted,
+    18 refused)** with five copy fixtures (the three straight-line ones above,
+    `branch-through-copied-arena-base-after-a-branch` refused, and
+    `branch-through-a-copy-on-one-path-only` admitted), and
+    `scripts/lfi-aarch64-crosscheck`'s disassembler follows the same chain
+    across branch words — **compared=23 clean=9 forbidden=12 leaves=2** — and
+    the real `examples/lfi-ring` cell is still clean, so the pass does not
+    refuse text this tree emits. `cargo test -p avm-exec --lib` **97 passed**.
+    Negative controls measured in place: with the `x21` copy origin renumbered
+    the copy test fails, and with the `b`/`bl` edge dropped the dataflow test
+    fails (the file restored from a copy each time, digest re-checked).
+    `scripts/l4-copy-drift-control` measures the same weakening through **the
+    gate**: it makes `transfer` clear the state on entry to every word,
+    rebuilds `lfi-verify`, and requires the whole gate to exit non-zero with
+    `[FAIL] LFI: an independent AArch64 disassembly agrees with the scan (L4)`
+    while the shape pin and the loader's L4 line stay `[pass]`; it then
+    restores the source bytes and the binary, checks the digest, and re-runs
+    the crosscheck green (measured 2026-12-10: exit 0 for the control, the
+    gate refused, the restored crosscheck held). Its wiring — the script at
+    the path above, the `state = [None; 32]; // l4-copy-control` anchor and the
+    expected `[FAIL]` line — is pinned by
+    `LFI: the loader admits a .avm cell through lfi-verify before relocating it
+    (L4)`, so a rename of the pass or of the verdict fails the gate rather than
+    silently orphaning the control.
   - **L7 (staging built 2026-12-07; executor built 2026-12-08):** linking
     Rust+`cap-std` + Austral `.avm` cells into `cps_worker` + `avm-exec`
     `linker.rs`. The linker and provider admission are built and tested in
@@ -135,12 +253,19 @@ device), and reconciled with
     and `scripts/lfi-acceptance` measures a staged directory running an isolate
     entry with the release fallback absent (and refusing it once the sibling
     worker is moved away).
-  - **L8 (built 2026-12-07):** `scripts/lfi-acceptance` runs the (a)–(e)
-    transcripts over four modules in `examples/lfi-acceptance/` (workload, a
-    forbidden symbol, a fuel overrun, an out-of-arena read), hosted by
-    `modhost`; every case asserts its diagnostic. Gate: `LFI: L8's acceptance
-    transcripts (a)–(e) hold (L8)`. The sealed-arena half of (e) is a stated
-    gap (device/termux-app), not a claim.
+  - **L8 (built 2026-12-07; (f) added 2026-12-10):** `scripts/lfi-acceptance`
+    runs the (a)–(f) transcripts over five modules in `examples/lfi-acceptance/`
+    (workload, a forbidden symbol, a fuel overrun, an out-of-arena read, a record
+    store through the allocator's pointer), hosted by `modhost`; every case
+    asserts its diagnostic. Gate: `LFI: L8's acceptance transcripts (a)–(f) hold
+    (L8)`. (a), (c), (d) and (f) are also the end-to-end evidence for L5's
+    `LFI-5001` audit, which runs at *load*: a lost clamp or a lost allocator leg
+    turns them red with `modhost: load failed: LFI-5001` before they run — that is
+    how both audit defects of 2026-12-09 reached the gate, and (f) is the case
+    that keeps the allocator leg measured after the fix. The audit's refusing
+    direction needs an unclamped CLIF function no Austral source can express, so
+    it stays with `cps.rs::sandbox_audit_tests`. The sealed-arena half of (e) is
+    a stated gap (device/termux-app), not a claim.
   - **L10 stage B (built 2026-12-07):** the Austral-side encoder
     (`Ring.pushDescribe`/`pushPatch` in `examples/lfi-ring`) writes the
     `UI_TAG_DESCRIBE` / `UI_TAG_PATCH` frames into the ring page, and
@@ -223,7 +348,7 @@ that makes it true or the stage that would.
 | "The OCaml compiler lowers Austral directly to CLIF, then a Why3-extracted OCaml pass verifies the CLIF." | OCaml lowers to the compact **CPS IR** in `lib/CpsGen.ml` (opcode table `lib/Cps_codec.ml`). The Rust bridge decodes those bytes and builds CLIF in `safestos/cranelift/src/cps.rs`. No CLIF exists in the OCaml process. | Run the verified gate **over CPS IR**, in OCaml, before any artifact is written. Treat the Rust lowering as a second, separately measured gate (cranelift verifier + ISA census + fuzz). |
 | "Why3 is used only by the proposal." | Why3 is already a production seam: `lib/why3_plugin/authorize_gate.mlw` → pinned `lib/authorize_gate.ml` (S36), `npu_dma_gate.mlw` → `npu_dma_gate.ml`, `lib/liquid/LiquidWhy3.ml` (subprocess VC proving), `lib/liquid/subset/liquid_measure.mlw` → `LiquidMeasure`, driver `lib/why3_plugin/unfer_ocaml.drv`, gates in `scripts/verify-invariants`. | Reuse that exact pattern. The new gate is `lib/why3_plugin/cps_gate.mlw` → `lib/Cps_gate.ml` + `lib/Cps_gate.mli`, and the gate re-extracts and re-proves it. |
 | "TCO is already `return_call` / `return_call_indirect`." | Only a **self** tail call becomes a loop (`CpsGen.body_has_self_tail`, `cps.rs::self_tail_target`). `BlockManager::emit_return_call` emits `call` followed by `return`, and the comment says so. | TCO for non-self calls is L4 work, tied to the LFI frame layout; it is not assumed here. |
-| "Reserve x21/x18 and emit `[x21, wN, uxtw]`." | Baseline had crates.io `cranelift 0.131` with no register pinning; L4/L5 bumped `safestos/cranelift` to crates.io **`cranelift 0.138`**, enabling `enable_pinned_reg` (`x21`), `x18` exclusion, `enter_jit_in`, and `get_pinned_reg()` clamping (with 64-bit arena window, not 32-bit `uxtw`), while `lfi-verify` remains unimplemented. | Keep 64-bit `x21` pinning + `select_spectre_guard` on Cranelift 0.138 (synced across Umbrella lockfiles via `scripts/check-lockfiles`); complete `lfi-verify` / `scripts/lfi-object-check` in L4. |
+| "Reserve x21/x18 and emit `[x21, wN, uxtw]`." | Baseline had crates.io `cranelift 0.131` with no register pinning; L4/L5 bumped `safestos/cranelift` to crates.io **`cranelift 0.138`**, enabling `enable_pinned_reg` (`x21`), `x18` exclusion, `enter_jit_in`, and `get_pinned_reg()` clamping (with 64-bit arena window, not 32-bit `uxtw`). `lfi-verify` was built in L4 afterwards — `avm_exec::verify::verify_cell` runs inside `load_with_bti` (`LFI-4003`), with the binary and `scripts/lfi-object-check` — and what stayed open there is the scan's instruction coverage, not a missing tool. | Keep 64-bit `x21` pinning + `select_spectre_guard` on Cranelift 0.138 (synced across Umbrella lockfiles via `scripts/check-lockfiles`); the scan now treats the system group as an allowlist (L4, 2026-12-09). |
 | "Android `isolatedProcess` service must be built." | `../termux-app` already ships `OpenShellSandboxService` with `android:isolatedProcess="true"` (`app/src/main/AndroidManifest.xml`), and its worker only receives a socket FD from the daemon. | Reuse that service shape for the LFI arena host; the missing piece is the sealed-memory/arena handoff and watchdog, not process isolation itself. |
 | "The allowlist is a new subsystem." | `../unfer` supplies the grant model: 18 `uk_*` + 5 `uz_*` symbols, `ManifestAuthEngine`, `check_call_permission`, UK-4001 in `src/auth.rs`, `modhost`. | The LFI gate is the ambient-authority floor *beneath* the manifest engine: it removes clocks/syscalls/threads/raw I/O from the reachable surface; `uk_*`/`uz_*`/`rs_*` remain manifest-granted. |
 
@@ -330,15 +455,41 @@ Done:
 - The budget is read at emission time from `AVM_FUEL_BUDGET`, falling back to
   the host's `cps::set_fuel_budget`. **Zero is the default and emits nothing**,
   so the pinned certificate/object-digest path is byte-identical (the full
-  `cps_tests` suite, 44 cases, still passes unmetered).
+  `cps_tests` suite, 52 passed / 9 ignored, still passes unmetered).
+- **The off path is measured on the object bytes (2026-12-10).**
+  `cps_tests::fuel_off_capture_matches_the_pinned_object_digest` re-execs a
+  child twice — the object digest is defined for the first compilation in a
+  fresh process — over a fixed `while (1) {}` module. With `AVM_FUEL_BUDGET`
+  removed the capture imports nothing starting `au_fuel` and its digest equals
+  the pinned `d506239b66ec…` (aarch64 codegen, pinned arch-scoped the way W5's
+  certificate is); the same module compiled with a budget of 5 imports
+  `au_fuel_exhausted` and digests differently, so the digest is shown to be
+  sensitive to the metering it is supposed to miss on the off path. Negative
+  control measured in place: changing the counter's install condition from
+  `budget > 0` to `budget >= 0` fails the test with `an unmetered module
+  imported ["au_fuel_exhausted"]` (the file restored from a copy, digest
+  re-checked). CI runs the binary through `.github/workflows/ci.yml`'s `cargo
+  test --manifest-path safestos/cranelift/Cargo.toml`. `verify-invariants` pins
+  that measurement (`LFI: the unmetered fuel path is pinned by its object bytes
+  (L2)`): the test's name, the pinned digest and the re-exec'd child half must
+  all still be in `cps_tests.rs`, so a rename or a deleted pin is red instead of
+  silently leaving no check behind.
+- **The exec'd worker refuses an unmetered module (2026-12-10).**
+  `module::run_guest_in_arena` — L7's worker entry, what `cps_worker` calls —
+  returns `LFI-7006` for `fuel <= 0` before it compiles. Zero is the
+  compiler's "emit no metering" default, so a worker that accepted it would run
+  whatever CPS it was handed unbounded; the host already passes a positive
+  budget, so this closes the boundary itself (`--fuel 0` on the worker's command
+  line, or a future caller) rather than narrowing what a module may request.
+  `module_tests::the_worker_refuses_an_unmetered_run` measures the refusal for
+  `0`, `-1` and `-10_000`; the check precedes the compile, which is why an empty
+  CPS buffer is enough to exercise it.
 - Test: `loop_traps_when_fuel_is_exhausted` re-execs
   `fuel_trap_child_exit` with a budget of 5 and requires SIGABRT plus the
   message — the same uncatchable-abort pattern the arithmetic-overflow tests
   use, because a recoverable budget failure would let a guest spin on it.
 
 Remaining:
-- Make the budget mandatory in the termux-app worker (L7); the hosted path is
-  metered now, the standalone compiler is not.
 - The shared budget is thread-local and armed at compile time; a host that
   calls an entry point repeatedly must reset it per invocation with
   `austral_reset_fuel`. `ModuleHost::call` now does this itself from
@@ -353,8 +504,6 @@ Remaining:
 - Per-function loop fuel and the shared call budget are independent knobs, so
   the bound inside one entry is still `calls × per-function budget`; only the
   *chain* across entries is bounded by the reset.
-- Test the budget's *off* byte-identity explicitly (today it follows from the
-  conditional emission, not from a captured digest).
 - Gate: `cargo test --test cps_tests`; `scripts/isa-census` still covers all
   23 opcodes (no new opcode was introduced).
 
@@ -416,8 +565,6 @@ Remaining:
   or span still falls back to an `__array_index` call no backend defines; that
   arm is unreachable for well-typed input (those three are the only indexable
   heads), so it stays a loud unresolved symbol rather than a guessed lowering.
-- `__ptr_slot_get` yields a raw address and relies on the enclosing
-  dereference being rewritten.
 - Span construction and the embed store were the two gaps the index lowering
   exposed, and both are lowered now (2026-12-07). `Memory.span`/`spanWrite`
   embed `au_make_span($1, $2)`, which is a bridge symbol: the CPS
@@ -568,6 +715,24 @@ Remaining:
   emit happen inside one call: every behavioural check above stays green if the
   lowering were reverted to reading the process-global region, and the pin is
   what refuses that.
+
+- **A pointer slot address is checked, not raw (2026-12-10).** `p->f`
+  (`MPointerSlotAccessor`) denotes the field's *address*, so the sandbox cannot
+  rewrite it into a load. `Compiler_cps.ptr_slot_addr_expr` emits
+  `__sandbox_addr(base + off)` under `--lfi-sandbox`; `cps.rs` clamps it with
+  the same `select_spectre_guard` compare `__sandbox_load` uses and refuses
+  `LFI-3001` with no region, and the unchecked `__ptr_slot_get` is now refused
+  by `require_checked_memory` in a hosted compile in both expression and tail
+  positions — so a sandboxed artifact cannot carry a raw address past its
+  enclosing dereference. Measured three ways: `CpsAuditTest`'s `sandbox
+  lowering shapes` pins both front-end forms, `CpsFieldReadTest`'s `a sandboxed
+  pointer slot address is clamped` compiles a real `p->hi` through a borrow
+  with the switch on, and `cps_tests::sandbox_intrinsics_clamp_to_the_configured_region`
+  asserts an in-arena address passes through, an out-of-arena one becomes the
+  base, and no region refuses. Negative control: reverting the helper to the
+  raw form fails the field-read test with
+  `__sandbox_load(__ptr_slot_get(p_tmp_ref4, 8))`, and the file was restored
+  byte-identically.
 
 Remaining (found while measuring the above):
 - The clamped access still reads from a computed 64-bit address; the 32-bit
@@ -747,9 +912,9 @@ Done (elevated, 2026-12-05):
   fixed 12-bit prefixes `0xD53`/`0xD51` the scan masks); (5) every direct
   branch (`b`, `bl`, `b.cond`, `cbz`/`cbnz`, `tbz`/`tbnz`) names a target inside
   the code region, so a relative jump cannot leave the mapping whose bytes were
-  scanned. Property 4 is a mask over the forms it names, not a general decoder;
-  property 5 decodes branch immediates and nothing else. The module
-  documentation says so.
+  scanned. Property 4 is an allowlist over the system group plus explicit
+  exception-call words, not a general decoder; property 5 decodes branch
+  immediates and nothing else. The module documentation says so.
 - **Helper reachability (2026-12-07; narrowed by version 3, 2026-12-08).** The
   scan covers the **whole code region** (`0..data_start`), not each symdef's
   recorded range: a body can branch to an offset no symdef names (a target
@@ -812,19 +977,42 @@ Done (elevated, 2026-12-05):
   barrier/immediate words and the branch targets are read the same way by an
   independent decoder; it does not prove the mask exhaustive over every
   system-register encoding.
-- Not claimed: property 5 decodes only *direct* branches. `br`/`blr` name their
-  target in a register, so no immediate tells the verifier where they go; what
-  bounds them is that the text carries no supervisor call (property 4, every
-  byte of it), every entry is a `bti c` landing pad (property 1), and a cell has
-  no capability that computes another mapping's address — the linker patches
-  absolute provider addresses into the relocated copy, not into words the
-  module can name. That is the argument, not a decode, and the plan states it as
-  such.
+- Not claimed: property 5 does not trace a value through the words it does not
+  model. The register bound refuses `x18` and `x21` by name, and the copy pass
+  is now a must-analysis over the control-flow graph — a `mov` chain survives
+  a branch target when every path agrees and is dropped where two arms do not
+  (`a_copy_chain_survives_a_branch_target`) — so `mov x9, x21; br x9` and a
+  copy that crosses a branch are both refused. But a cell that spills the value
+  (`str`/`ldr`), passes it through an instruction the pass does not decode
+  (which clears the state, pinned by
+  `a_copy_chain_ends_at_an_undecoded_word`), or loads the base from its own
+  data, branches through a register the decode cannot attribute and is
+  admitted. The pass refuses only what the graph proves about *registers*; it
+  is not a memory model, so a store and a later load are not connected. What
+  bounds those is the rest of the tier: the text carries no
+  supervisor call (property 4, every byte of it), every entry is a `bti c`
+  landing pad (property 1), a cell has no capability that computes another
+  mapping's address — the linker patches absolute provider addresses into the
+  relocated copy, not into words the module can name — and the sandbox
+  `cps.rs` arms is `PROT_READ | PROT_WRITE`, never executable, so a branch into
+  module-written words faults on fetch instead of running them. The group
+  itself **is** checked: since 2026-12-09 every word of the branch-register
+  class is either `br`/`blr`/`ret` or a refusal (`eret`/`drps` by name,
+  anything else by encoding), so an indirect branch is a form the scan admitted
+  rather than a word it never read. That is the argument, not a decode, and the
+  plan states it as such.
 Blocked:
-- Register-indirect branches (`br`/`blr`) are not decoded, per “Not claimed”
-  above; closing them needs a feature the cell format does not carry (a
-  per-word target-free guarantee, e.g. hardware BTI on every byte or a sandbox
-  that faults a branch outside `PROT_BTI`-mapped text), not another mask.
+- Register-indirect branches (`br`/`blr`) are not tracked *through memory*, per
+  “Not claimed” above: the two registers whose contents this tree defines are
+  refused by name, the value's provenance is followed through `mov` copies
+  across branch targets (a must-analysis that intersects at joins), and a word
+  the pass does not decode clears the state rather than guess. Closing the rest
+  needs a memory model the pass does not have — a `str`/`ldr` pair with its
+  addressing arithmetic, plus enough aliasing to say the spill is the same
+  value — or a feature the cell format does not carry (a per-word target-free
+  guarantee, e.g. hardware BTI on every byte or a sandbox that faults a branch
+  outside `PROT_BTI`-mapped text). The control-flow half of the old gap is
+  closed; the memory half is not.
 
 ### L5 — LFI register/ABI adaptation (started)
 **Decision (2026-12-03): neither A nor B as stated — use Cranelift's own
@@ -1075,7 +1263,10 @@ fd 3, the arena memfd on fd 4, the result pipe on fd 5 — so the worker inherit
 nothing of the host image: no heap, no JIT, no other module's mapping. The
 worker maps the arena at the parent's address, compiles the module's CPS for
 itself (`module::run_guest_in_arena`), runs the entry and returns
-`(result, used)`, which the parent publishes with `cps::set_arena_used`. Two
+`(result, used)`, which the parent publishes with `cps::set_arena_used`. The
+budget it compiles with is mandatory: `run_guest_in_arena` refuses `fuel <= 0`
+with `LFI-7006` before compiling (§L2), so the worker cannot be asked to run
+unmetered code. Two
 properties make the handoff possible and are pinned by tests: a shared arena is
 backed by a memfd (`cps::arena_shared_fd`) instead of `MAP_ANONYMOUS`, and it
 is reserved in a fixed low region (`SHARED_ARENA_BASE`, 256 MiB slots) rather
@@ -1109,13 +1300,14 @@ are stated as gaps by the acceptance run rather than claimed.
 A module that (a) computes a real workload, (b) attempts a forbidden symbol
 and is refused at L1, (c) overruns fuel and is killed at L2/L6, (d) attempts an
 out-of-bounds access and stays in its arena at L3, (e) runs as an isolated
-worker with a sealed arena at L7. Each failure mode gets its diagnostic code in
-the transcript.
+worker with a sealed arena at L7, (f) allocates a record and stores into it, so
+the load-time `LFI-5001` audit has to trust the allocator's pointer as well as
+the clamp. Each failure mode gets its diagnostic code in the transcript.
 
 Done (2026-12-07): `scripts/lfi-acceptance` compiles and hosts one module per
 behaviour from `examples/lfi-acceptance/` through this tree's own `austral` and
 `modhost`, and the transcript is the evidence (measured on this aarch64 host,
-all six lines `[pass]`):
+all nine lines `[pass]` after (f) joined on 2026-12-10):
 - (a) `Workload.aum` runs its loop and returns; `modhost` prints `main: …` and
 exits 0.
 - (b) `Denied.aum` imports `clock_gettime`; the **compile** is refused with
@@ -1132,6 +1324,21 @@ a host abort: the worker aborts and the host answers `LFI-7003: the isolated
 worker was killed by signal 6 before returning a result`, exiting 1. It said
 `exited with status -1` until the signalled case was separated from an exit
 code: a signal has none, and `-1` read as one.
+
+Added 2026-12-10, reconciling the transcripts with L5's `LFI-5001` audit:
+- (f) `Record.aum` allocates a record (`Pair(left => 0, right => 0)`), writes
+both fields through a reference and reads one back. Its store address descends
+from `__record_new` — the lowering's call to `au_alloc` — so the load only
+succeeds because `audit_sandbox_addresses` trusts the allocator's pointer as
+well as the clamp. The case asserts `__record_new` is in the emitted CPS before
+it runs, so a lowering that stopped allocating there could not leave the case
+silently measuring nothing, and it fails by name when the load answers
+`LFI-5001`. Measured that day on this x86_64 host: all nine lines `[pass]` (the
+other eight unchanged), `main: 281474839015440` for (f). The *refusing*
+direction stays with `cps.rs::sandbox_audit_tests`, which builds the
+`au_alloc`-shaped body and refuses it when the allocator index is absent or
+names another import — no Austral source can express an unclamped checked
+access, which is why (f) can only pin the accepting side.
 
 Still open, and stated by the script on every run: L7's *sealed*-arena half
 (`memfd` seals, `PR_SET_SPECULATION_CTRL`, W^X transition, watchdog) lives in
@@ -1281,8 +1488,27 @@ hand one to a manifest that never asked. `tests/ipc.rs::
 the_host_hands_a_granted_module_its_ring_page` measures the whole handshake:
 the page lies inside the arena, a message pushed on **those bytes** pops back
 unchanged with the host's generation, and a page read with another run's
-generation is refused (`LFI-7106`). What a deployment still has to do is call
-it — `modhost` answers the grant question and no CLI passes a page today.
+generation is refused (`LFI-7106`).
+
+Done (deployment half, 2026-12-09): the CLI that hands the page over is `modhost
+host --ring-page`. It calls `hand_ring_page` with the layout the example binding
+carries (`RING_PAGE_SLOTS` 8 x `RING_PAGE_SLOT_BYTES` 64, generation
+`RING_PAGE_GENERATION`), appends the four words `attachRing(base, slots,
+slotBytes, generation)` takes to the call's arguments **in that order**, and
+prints the page (`modhost: the module's ring page is at 0x… (8x64 bytes,
+generation 1)`; under `--json` a `ring_page` event with `base`, `slots`,
+`slot_bytes`, `generation`). Both directions of the tier decision still decide
+it: a ring manifest on a host without `--allow-ring` is refused at load
+(`LFI-7102`), and `--ring-page` on a manifest that never asked answers `does not
+ask` rather than a page. `tests/modhost_cli.rs::
+the_ring_page_is_handed_to_the_entry_as_four_words` runs the real binary over a
+synthesized module whose `run(base, slots, slotBytes, generation)` returns
+`generation`; the result is the host's `1`, not the `0` a module that was passed
+nothing would read. Measured negative control: with the handoff's `if ring_page`
+rewritten to `if false` in place (restored, digest re-checked) the test fails
+(`0 passed; 1 failed`), so the pass is the arguments arriving rather than the
+call returning at all. `verify-invariants` pins the flag, the `hand_ring_page`
+call, the test's name and the four pushes' order, inside the L9 tier check.
 
 Acceptance gates for L9 (each is a test in the tree, and both halves are pinned
 by `scripts/verify-invariants` as `LFI: the L9 transport is pointer-free and
@@ -1419,18 +1645,32 @@ would make it true, so the gap is specific rather than "UI work"):
   page's `head` — the layout `RingLayout`/`ring_push` install — refusing `-1`
   (layout/null page), `-2` (full), `-3` (tail past head) and `-4` (frame larger
   than the slot) without advancing `head`. The payload length is derived from
-  the grammar before a byte is written, so a `-4` never runs past the slot. No
-  CLI hands a module the host's page yet, so `examples/lfi-ring/RingFrameDemo.aum`
-  installs the control page `ipc::ring_init` would install in an allocated
-  region, pushes both frames, and decodes what it wrote — frame lengths (112
-  and 69), both tags, the node/kind/text/int productions, the slot headers and
-  `head == 2` — returning `ExitSuccess` only if every byte is the wire
-  `ui.rs` reads. It is a runnable suite case (`034-lfi-ring/003-push-a-tree`,
-  compiled to C and executed by `test-programs/runner.py`), not a compile-only
-  fixture. What this still does not measure is the host decoding the module's
-  page in one process: no deployment calls `ModuleHost::hand_ring_page` yet, so
-  the two halves agree on the bytes and each is tested, but the round trip
-  through one live mount remains the deployment's job.
+  the grammar before a byte is written, so a `-4` never runs past the slot.
+  `examples/lfi-ring/RingFrameDemo.aum` installs the control page
+  `ipc::ring_init` would install in an allocated region (it is a suite case
+  that runs without a host, and stays one), pushes both frames, and decodes
+  what it wrote — frame lengths (112 and 69), both tags, the node/kind/text/int
+  productions, the slot headers and `head == 2` — returning `ExitSuccess` only
+  if every byte is the wire `ui.rs` reads. It is a runnable suite case
+  (`034-lfi-ring/003-push-a-tree`, compiled to C and executed by
+  `test-programs/runner.py`), not a compile-only fixture.
+
+  Done (live mount, 2026-12-09): the round trip the paragraph above used to
+  leave to a deployment is measured through the host's own page API.
+  `tests/ipc.rs::the_host_mounts_the_tree_a_module_pushed_into_its_page` calls
+  `ModuleHost::hand_ring_page` (the page inside the module's arena, generation
+  5), pushes a description into **those bytes**, mounts with
+  `ModuleHost::mount_ui`, and requires the result to equal `ui::mount` of the
+  same tree — then pushes a patch and requires `patch_ui` to move the themed
+  `accent` and leave the pinned `fg` alone. A second mount on the emptied ring
+  is `LFI_UI_FRAME`, not an empty tree. Before this, the ring page was only
+  exercised against a `Vec<u8>` and `mount_ui`/`patch_ui` by nothing, so the
+  host half of the boundary was tested against a buffer rather than against the
+  page it hands out. Measured negative control: passing
+  `page.generation + 1` to `mount_from_ring` inside `mount_ui` (restored by
+  `git checkout`, digest re-checked) makes the test fail. `verify-invariants`
+  names it in the L10 pin. The case where a *deployment* hands the page to a
+  module entry is `modhost host --ring-page` (§L9).
 - **C. The renderer.** gpui-mobile / ratex / Bevy / smithay adapters are the host
   repository's work, not this plan's, and nothing here measures them. If a
   retained-tree crate is ever adopted it enters at this stage, vendored at a
@@ -2004,8 +2244,13 @@ scripts/check-jit-parity          # every case; `scripts/check-jit-parity spans`
    exclusion on Cranelift 0.138, `enter_jit` / `pinned_entry_call`, and
    `sandbox_clamp_addr` reading `get_pinned_reg()` are landed in L5.
    `lfi-verify` / `scripts/lfi-object-check` landed in L4 on 2026-12-05
-   (`avm_exec::verify::verify_cell` inside `load_with_bti`, `LFI-4003`); the
-   open part there is the scan's instruction coverage, not a missing tool.
+   (`avm_exec::verify::verify_cell` inside `load_with_bti`, `LFI-4003`). The
+   scan's system group is an allowlist since 2026-12-09 (`at`/`sys`/`sysl`/
+   `tlbi` refused by class, not by two prefixes), and the branch-register group
+   joined it the same day (`br`/`blr`/`ret` admitted, `eret`/`drps` refused by
+   name); what remains open is the indirect branches, which carry no immediate
+   for property 5 to read — bounded by the landing pads and the
+   non-executable sandbox mapping, not by a decode.
 3. L2: fuel units. The implementation counts **loop back edges and self-tail
    restarts**, so runtime is proportional to iterations, not instructions.
    Confirm that is the intended accounting before shipping a default budget.
@@ -2039,8 +2284,9 @@ scripts/check-jit-parity          # every case; `scripts/check-jit-parity spans`
    never "assumed": a manifest cannot widen its own tier and a swap may not
    widen it either). The host entry that *hands* the page over is now
    `ModuleHost::hand_ring_page`, with `tests/ipc.rs::
-   the_host_hands_a_granted_module_its_ring_page`; what remains is a deployment
-   that calls it, since no CLI in this tree passes a page to an entry point yet.
+   the_host_hands_a_granted_module_its_ring_page`; the deployment that calls it
+   is `modhost host --ring-page` (§L9, measured 2026-12-09 by
+   `tests/modhost_cli.rs::the_ring_page_is_handed_to_the_entry_as_four_words`).
 8. L10: is a retained-tree crate (the `fynix` shape: `no_std` + alloc, `set`/
    `show` rules, fine-grained patches) vendored behind the host boundary, or is
    §L10's contract implemented as a thin host-side table with no crate at all?

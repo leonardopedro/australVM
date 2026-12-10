@@ -6,7 +6,10 @@
 # step needs admin rights to read, so the per-binary split is reported as
 # annotations, which the run page shows on its own: one line per test binary
 # (name + passed/failed/ignored) plus, on failure, the failure lines the census
-# does not already carry (`failures:`, the test names, the `error:` line). This
+# does not already carry (`failures:`, the test names, the `error:` line). A
+# green run reports every binary; a red one reports only the binaries that are
+# not `ok` and then the tail, because GitHub keeps ten annotations per step and
+# the workspace has more than ten binaries. This
 # script is that half of the step, so the failure path (`::error`, not
 # `::notice`; the census lines; the annotated tail) has a fixture in the repo —
 # `avm-test-census.golden`, next to this script, holds the exact output of every
@@ -65,36 +68,157 @@ census() {  # LOGFILE OUTFILE
 # `avm-pkg test output` says nothing new — and GitHub shows at most ten
 # annotations per step, so the repeats would push the actual failure off the
 # page. Progress lines are therefore dropped (`Compiling`, `Running`,
-# `Doc-tests`, `Finished`) and the last 20 *kept* lines are reported, with the
+# `Doc-tests`, `Finished`) and the last N *kept* lines are reported, with the
 # SGR sequences cargo emits on the runner stripped, as the census does.
-fail_tail() {  # LOGFILE
-    awk '
+fail_tail() {  # LOGFILE [LIMIT]
+    awk -v limit="${2:-20}" '
       {
         line = $0
         gsub(/\033\[[0-9;]*m/, "", line)
         if (line ~ /^[[:space:]]*(Compiling|Running|Doc-tests|Finished)[[:space:]]/) next
         if (line ~ /^test result:/) next
         n++
-        buf[n % 20] = line
+        buf[n % limit] = line
       }
       END {
-        first = (n > 20) ? n - 19 : 1
+        first = (n > limit) ? n - limit + 1 : 1
         for (i = first; i <= n; i++)
-            printf "::error title=avm-pkg test output::%s\n", buf[i % 20]
+            printf "::error title=avm-pkg test output::%s\n", buf[i % limit]
       }
     ' "$1"
 }
 
+# Green runs report every binary. A red one spends its annotation slots on the
+# failure instead: the census lines that are not `test result: ok.` (the FAILED
+# binary, or the did-not-compile line) come first and the failure tail follows,
+# because GitHub keeps the first ten annotations and a workspace with ten or
+# more test binaries used to fill all ten with green lines, hiding the failing
+# one entirely (measured on run 48484030081, 2026-12-10: ten annotations, every
+# one `ok`, no way to name the failure from the page).
 report() {  # STATUS LOGFILE
-    local status=$1 log=$2 out level
+    local status=$1 log=$2 out red
     out=$(mktemp) || exit 2
     census "$log" "$out"
-    if [ "$status" -eq 0 ]; then level=notice; else level=error; fi
-    while IFS= read -r line; do
-        printf '::%s title=avm-pkg test census::%s\n' "$level" "$line"
-    done < "$out"
-    if [ "$status" -ne 0 ]; then fail_tail "$log"; fi
+    if [ "$status" -eq 0 ]; then
+        while IFS= read -r line; do
+            printf '::notice title=avm-pkg test census::%s\n' "$line"
+        done < "$out"
+    else
+        red=$(grep -cv 'test result: ok\.' "$out")
+        grep -v 'test result: ok\.' "$out" |
+            while IFS= read -r line; do
+                printf '::error title=avm-pkg test census::%s\n' "$line"
+            done
+        # Ten slots per step: whatever the failure lines did not use goes to
+        # the tail, which is where the test name and the error line are.
+        fail_tail "$log" $((10 - red > 0 ? 10 - red : 1))
+    fi
     rm -f "$out"
+}
+
+# ── the declared totals ─────────────────────────────────────────────────────
+# The workspace total is written down three times — this step's own name, the
+# README banner, and the `Suite:` line in `PLAN_avm_pkg.md` — and three copies
+# of one number drift. `declared` compares them and needs no cargo, so the gate
+# can run it on every push and a half-edit (the step name moved, the README not)
+# is red before any run. It cannot know today's true total, though: the measured
+# comparison is `expect LOG`, which the step runs on the log it just read, so
+# the number in the name cannot outlive a real run either.
+read_workflow() {  # FILE -> "PASSED IGNORED DATE"
+    sed -n 's/^      - name: Run avm-pkg tests (\([0-9][0-9]*\) passed \/ \([0-9][0-9]*\) ignored, measured \([0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]\))$/\1 \2 \3/p' "$1"
+}
+read_readme() {  # FILE -> "PASSED IGNORED FAILED"
+    sed -n 's/^cargo test --manifest-path safestos\/pkg\/Cargo.toml --workspace[[:space:]][[:space:]]*# \([0-9][0-9]*\) passed, \([0-9][0-9]*\) ignored, \([0-9][0-9]*\) failed$/\1 \2 \3/p' "$1"
+}
+read_plan() {  # FILE -> "PASSED IGNORED FAILED"
+    sed -n 's/^Suite: `cargo test --workspace`.*\*\*\([0-9][0-9]*\) passed, \([0-9][0-9]*\) failed, \([0-9][0-9]*\) ignored\*\*.*$/\1 \3 \2/p' "$1"
+}
+read_plan_bins() {  # FILE -> the "(N of them)" figure, or empty
+    sed -n '/^Per test binary now$/{n;s/^(\([0-9][0-9]*\) of them):$/\1/p;}' "$1"
+}
+
+# totals_of_log LOGFILE -> "BINS PASSED FAILED IGNORED" over the census lines,
+# counting test binaries only (a doc-test target is not one of the "22 of them").
+log_totals() {  # LOGFILE
+    local out
+    out=$(mktemp) || return 2
+    census "$1" "$out"
+    awk '
+      /^doc-tests / { next }
+      {
+        bins++
+        if (match($0, /[0-9]+ passed/)) passed += substr($0, RSTART, RLENGTH) + 0
+        if (match($0, /[0-9]+ failed/)) failed += substr($0, RSTART, RLENGTH) + 0
+        if (match($0, /[0-9]+ ignored/)) ignored += substr($0, RSTART, RLENGTH) + 0
+      }
+      END { printf "%d %d %d %d\n", bins, passed, failed, ignored }
+    ' "$out"
+    rm -f "$out"
+}
+
+# declared ROOT — the gate's half. Prints what each site says, or the first site
+# that disagrees; exits 1 on any disagreement.
+declared() {  # ROOT
+    local root=$1 fail=0 wf readme plan
+    wf=$(read_workflow "$root/.github/workflows/build-and-test.yml")
+    readme=$(read_readme "$root/README.md")
+    plan=$(read_plan "$root/PLAN_avm_pkg.md")
+    case "$wf" in
+        '') printf '%s: the avm-pkg step name in .github/workflows/build-and-test.yml carries no "(N passed / M ignored, measured DATE)"\n' "$(basename "$SELF")" >&2
+            return 1 ;;
+    esac
+    case "$readme" in
+        '') printf '%s: the README banner carries no "# N passed, M ignored, F failed"\n' "$(basename "$SELF")" >&2
+            return 1 ;;
+    esac
+    case "$plan" in
+        '') printf '%s: the plan carries no "Suite: `cargo test --workspace` → **N passed, F failed, M ignored**" line\n' "$(basename "$SELF")" >&2
+            return 1 ;;
+    esac
+    local wf_p wf_i wf_date re_p re_i re_f pl_p pl_i pl_f
+    set -- $wf; wf_p=$1; wf_i=$2; wf_date=$3
+    set -- $readme; re_p=$1; re_i=$2; re_f=$3
+    set -- $plan; pl_p=$1; pl_i=$2; pl_f=$3
+    if [ "$wf_p" != "$re_p" ] || [ "$wf_i" != "$re_i" ]; then
+        printf '%s: README.md says %s passed / %s ignored; the workflow step name says %s passed / %s ignored\n' \
+            "$(basename "$SELF")" "$re_p" "$re_i" "$wf_p" "$wf_i" >&2
+        fail=1
+    fi
+    if [ "$wf_p" != "$pl_p" ] || [ "$wf_i" != "$pl_i" ] || [ "$pl_f" != "0" ]; then
+        printf '%s: PLAN_avm_pkg.md says %s passed / %s ignored / %s failed; the workflow step name says %s passed / %s ignored\n' \
+            "$(basename "$SELF")" "$pl_p" "$pl_i" "$pl_f" "$wf_p" "$wf_i" >&2
+        fail=1
+    fi
+    [ "$fail" -eq 0 ] || return 1
+    printf 'avm-pkg test totals: %s passed / %s ignored / 0 failed (measured %s)\n' "$wf_p" "$wf_i" "$wf_date"
+    printf '  .github/workflows/build-and-test.yml step name: %s passed / %s ignored\n' "$wf_p" "$wf_i"
+    printf '  README.md:                                      %s passed / %s ignored / %s failed\n' "$re_p" "$re_i" "$re_f"
+    printf '  PLAN_avm_pkg.md §3:                             %s passed / %s ignored / %s failed\n' "$pl_p" "$pl_i" "$pl_f"
+}
+
+# expect LOGFILE ROOT — the step's half: the declarations above must equal what
+# the census read, so the step name is a claim about this run, not a memory.
+expect_totals() {  # LOGFILE ROOT
+    local log=$1 root=$2 bins passed failed ignored plan_bins expect_declared
+    expect_declared=$(declared "$root") || return 1
+    set -- $(log_totals "$log"); bins=$1; passed=$2; failed=$3; ignored=$4
+    set -- $(read_workflow "$root/.github/workflows/build-and-test.yml")
+    if [ "$1" != "$passed" ] || [ "$2" != "$ignored" ] || [ "$failed" != "0" ]; then
+        printf '%s: the log has %s passed / %s ignored / %s failed over %s binaries; the step name says %s passed / %s ignored\n' \
+            "$(basename "$SELF")" "$passed" "$ignored" "$failed" "$bins" "$1" "$2" >&2
+        return 1
+    fi
+    # `expect` gets the exact same run the plan's breakdown was written from, so
+    # a binary that came or went is named here rather than silently absorbed.
+    plan_bins=$(read_plan_bins "$root/PLAN_avm_pkg.md")
+    if [ -n "$plan_bins" ] && [ "$plan_bins" != "$bins" ]; then
+        printf '%s: the log has %s test binaries; PLAN_avm_pkg.md says %s\n' \
+            "$(basename "$SELF")" "$bins" "$plan_bins" >&2
+        return 1
+    fi
+    printf '%s\n' "$expect_declared"
+    printf '  the log:                                        %s passed / %s ignored / %s failed over %s binaries\n' \
+        "$passed" "$ignored" "$failed" "$bins"
 }
 
 # ── selftest ────────────────────────────────────────────────────────────────
@@ -181,13 +305,108 @@ selftest() {
     same_rc 101 "$tmp/broken.out" "compile-failure path"
     expect_golden "compile-failure path" "$tmp/broken" compile-failure
 
+    # A red run in a workspace with more test binaries than the step has
+    # annotation slots: the green lines must not take the slots the failure
+    # needs. This is the shape of run 48484030081 — twelve `ok` binaries ahead
+    # of the failing one, ten annotations, none of them the failure.
+    {
+        for i in 1 2 3 4 5 6 7 8 9 10 11 12; do
+            printf '%s\n' "     Running unittests src/lib.rs (/w/safestos/pkg/target/debug/deps/late_$i-0123456789ab)"
+            if [ "$i" -eq 12 ]; then
+                printf '%s\n' 'test result: FAILED. 8 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s'
+            else
+                printf '%s\n' 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s'
+            fi
+        done
+        printf '%s\n' 'failures:'
+        printf '%s\n' '    late::tests::the_last_binary_fails'
+        printf '%s\n' 'error: test failed, to rerun pass `--lib`'
+    } > "$tmp/red-many.log"
+    bash "$SELF" --status 101 "$tmp/red-many.log" > "$tmp/red-many.out" 2>&1
+    echo $? > "$tmp/red-many.out.rc"
+    same_rc 101 "$tmp/red-many.out" "red path, many binaries"
+    expect_golden "red path, many binaries" "$tmp/red-many" red-many
+
     # An unknown argument is a usage error, never a silent census of nothing.
     bash "$SELF" --bogus "$tmp/green.log" > "$tmp/usage.out" 2>&1
     echo $? > "$tmp/usage.out.rc"
     same_rc 2 "$tmp/usage.out" "usage path"
 
+    # The declared totals, on a fixture tree: three sites writing one number.
+    # `declared` must accept them while they agree and name the site that moved
+    # when one does — the gate runs exactly this, so a half-edit (the step name
+    # bumped, the README not) is the case that matters.
+    fx="$tmp/totals"
+    mkdir -p "$fx/.github/workflows"
+    printf '%s\n' '      - name: Run avm-pkg tests (3 passed / 1 ignored, measured 2026-12-10)' \
+        > "$fx/.github/workflows/build-and-test.yml"
+    printf '%s\n' 'cargo test --manifest-path safestos/pkg/Cargo.toml --workspace   # 3 passed, 1 ignored, 0 failed' \
+        > "$fx/README.md"
+    printf '%s\n' 'Suite: `cargo test --workspace` → **3 passed, 0 failed, 1 ignored**, exit 0' \
+        'Per test binary now' '(2 of them):' > "$fx/PLAN_avm_pkg.md"
+
+    text() { # file -> its whole stdout, for the substring checks below
+        cat "$1" 2>/dev/null
+    }
+    bash "$SELF" declared "$fx" > "$tmp/declared.out" 2>&1
+    echo $? > "$tmp/declared.out.rc"
+    same_rc 0 "$tmp/declared.out" "declared totals agree"
+    case "$(text "$tmp/declared.out")" in
+        *"avm-pkg test totals: 3 passed / 1 ignored / 0 failed"*) ;;
+        *) bad "declared totals agree: no total in the output" ;;
+    esac
+
+    printf '%s\n' 'cargo test --manifest-path safestos/pkg/Cargo.toml --workspace   # 2 passed, 1 ignored, 0 failed' \
+        > "$fx/README.md"
+    bash "$SELF" declared "$fx" > "$tmp/drifted.out" 2>&1
+    echo $? > "$tmp/drifted.out.rc"
+    same_rc 1 "$tmp/drifted.out" "declared totals disagree"
+    case "$(text "$tmp/drifted.out")" in
+        *"README.md says 2 passed / 1 ignored; the workflow step name says 3 passed / 1 ignored"*) ;;
+        *) bad "declared totals disagree: the message does not name README against the step name" ;;
+    esac
+    printf '%s\n' 'cargo test --manifest-path safestos/pkg/Cargo.toml --workspace   # 3 passed, 1 ignored, 0 failed' \
+        > "$fx/README.md"
+    printf '%s\n' 'Suite: `cargo test --workspace` → **2 passed, 0 failed, 1 ignored**, exit 0' \
+        'Per test binary now' '(2 of them):' > "$fx/PLAN_avm_pkg.md"
+    bash "$SELF" declared "$fx" > "$tmp/plan-drift.out" 2>&1
+    echo $? > "$tmp/plan-drift.out.rc"
+    same_rc 1 "$tmp/plan-drift.out" "declared totals disagree with the plan"
+    case "$(text "$tmp/plan-drift.out")" in
+        *"PLAN_avm_pkg.md says 2 passed / 1 ignored / 0 failed; the workflow step name says 3 passed / 1 ignored"*) ;;
+        *) bad "declared totals disagree with the plan: the message does not name the plan" ;;
+    esac
+    printf '%s\n' 'Suite: `cargo test --workspace` → **3 passed, 0 failed, 1 ignored**, exit 0' \
+        'Per test binary now' '(2 of them):' > "$fx/PLAN_avm_pkg.md"
+
+    # The step's half: the same declarations against the log the census read. A
+    # log that agrees passes; one that does not is refused, because that is the
+    # whole point of writing the number in the step name.
+    {
+        printf '%s\n' '     Running unittests src/lib.rs (/w/safestos/pkg/target/debug/deps/aa-0123456789ab)'
+        printf '%s\n' 'test result: ok. 2 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.01s'
+        printf '%s\n' '     Running unittests src/lib.rs (/w/safestos/pkg/target/debug/deps/bb-0123456789ab)'
+        printf '%s\n' 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s'
+    } > "$tmp/totals-ok.log"
+    bash "$SELF" expect "$tmp/totals-ok.log" "$fx" > "$tmp/expect.out" 2>&1
+    echo $? > "$tmp/expect.out.rc"
+    same_rc 0 "$tmp/expect.out" "expect against a matching log"
+    case "$(text "$tmp/expect.out")" in
+        *"the log:                                        3 passed / 1 ignored / 0 failed over 2 binaries"*) ;;
+        *) bad "expect against a matching log: the log's totals are not reported" ;;
+    esac
+
+    sed 's/ok. 1 passed/ok. 0 passed/' "$tmp/totals-ok.log" > "$tmp/totals-stale.log"
+    bash "$SELF" expect "$tmp/totals-stale.log" "$fx" > "$tmp/expect-stale.out" 2>&1
+    echo $? > "$tmp/expect-stale.out.rc"
+    same_rc 1 "$tmp/expect-stale.out" "expect against a stale step name"
+    case "$(text "$tmp/expect-stale.out")" in
+        *"the log has 2 passed / 1 ignored / 0 failed over 2 binaries; the step name says 3 passed / 1 ignored"*) ;;
+        *) bad "expect against a stale step name: the message does not compare the log with the name" ;;
+    esac
+
     if [ "$failed" -eq 0 ]; then
-        say "selftest: green, red, compile-failure and usage paths all hold"
+        say "selftest: green, red, compile-failure, usage and declared-totals paths all hold"
         say "selftest: output matches $(basename "$GOLDEN") byte for byte"
         return 0
     fi
@@ -195,13 +414,25 @@ selftest() {
 }
 
 usage() {
-    printf 'usage: %s [--status N] LOGFILE\n       %s selftest\n' "$(basename "$SELF")" "$(basename "$SELF")" >&2
+    printf 'usage: %s [--status N] LOGFILE\n       %s selftest\n       %s declared [ROOT]\n       %s expect LOGFILE [ROOT]\n' \
+        "$(basename "$SELF")" "$(basename "$SELF")" "$(basename "$SELF")" "$(basename "$SELF")" >&2
     exit 2
 }
 
 main() {
     case "${1:-}" in
         selftest) [ $# -eq 1 ] || usage; selftest; exit $? ;;
+        declared)
+            [ $# -le 2 ] || usage
+            declared "${2:-$(cd "$(dirname "$SELF")/.." && pwd)}"
+            exit $?
+            ;;
+        expect)
+            [ $# -ge 2 ] && [ $# -le 3 ] || usage
+            [ -f "$2" ] || { printf '%s: no such log: %s\n' "$(basename "$SELF")" "$2" >&2; exit 2; }
+            expect_totals "$2" "${3:-$(cd "$(dirname "$SELF")/.." && pwd)}"
+            exit $?
+            ;;
         -h | --help) usage ;;
     esac
     local status=0

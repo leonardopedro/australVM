@@ -202,8 +202,13 @@ shell, so the `nix-shell -p python3 --run …` wrapper is part of each command:
   line already carries the result and GitHub shows ten annotations per step —
   and the "did not compile" line when no `test result:` appeared). `--status` is
   cargo's exit status, which the script
-  exits with, so the step still fails on a red suite. `selftest` exercises the
-  green, red, compile-failure and usage paths, diffing each case's output
+  exits with, so the step still fails on a red suite. A red run annotates the
+  binaries that are not `ok` and then the tail, never the green lines first:
+  the workspace has more test binaries than the ten annotation slots a step
+  gets, and a run whose first ten lines were all `ok` (48484030081) named no
+  failure at all. `selftest` exercises the
+  green, red, red-in-a-workspace-of-twelve, compile-failure and usage paths,
+  diffing each case's output
   against its block in `scripts/avm-test-census.golden` — levels, both titles
   and the message text byte for byte, not by substring — so the red path, the
   one the step is read through, has its own case. The avm-pkg job runs
@@ -211,6 +216,18 @@ shell, so the `nix-shell -p python3 --run …` wrapper is part of each command:
   from rotting. `make annotation-selftests` runs it and
   `scripts/avm-hot-bench-report`'s selftest locally (plain bash: no dune, no
   bridge).
+  The workspace total is written down three times — this step's own name
+  (`(N passed / M ignored, measured DATE)`), the README banner and §3 of
+  `PLAN_avm_pkg.md` — so `declared [ROOT]` compares them (exit 1, naming the
+  site that moved) and `expect <log> [ROOT]` compares the same declarations
+  with the log's census, including the plan's `(N of them)` binary count. The
+  gate runs `declared`, which needs no cargo, so a half-edit is red before any
+  run; the avm-pkg step runs `expect` on green, so the number in the step name
+  cannot outlive a real run. Neither can know the total without a log, and the
+  gate has none — it checks agreement, not measurement. Both modes have
+  selftest cases over a fixture tree (agreeing, README drift, plan drift,
+  matching log, stale log), and breaking the step-name comparison or the log
+  comparison was mutation-tested to fail them.
 - `scripts/avm-hot-bench-report [--status N] [--reference|--not-reference]
   <out>` — the avm-pkg job's hot-store smoke reporting half. It prints the
   report, then: nothing on success; the last three lines as `::error

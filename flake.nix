@@ -91,6 +91,19 @@
           ocamlPackages.sexplib
           ocamlPackages.ppx_sexp_conv
           ocamlPackages.zarith
+          # `digestif` is a *virtual* OCaml library — its `dune-package` says
+          # `(requires eqaf)`, and eqaf 0.10 supplies the constant-time
+          # primitives it is built on.
+          # `dune build @runtest` pulls digestif in (through the hash helpers),
+          # so this entry is load-bearing for the suite and not just for the
+          # library build: without a shell that carries it, dune stops at
+          # `File …/site-lib/digestif/dune-package, line 150: Error: Library
+          # "eqaf" not found` — three levels from the cause, because the
+          # missing thing is the transitive dep's findlib path, not digestif.
+          # nixpkgs propagates eqaf with digestif, so this one entry is
+          # enough; do not hand-assemble OCAMLPATH around it (an OCAMLPATH
+          # built from a subset of store paths reproduces the same error for
+          # reasons the message cannot show).
           ocamlPackages.digestif
 
           # Why3 verification engine (docs/LIQUID.md §2.3).
@@ -399,6 +412,12 @@
             ocamlPackages.sexplib
             ocamlPackages.ppx_sexp_conv
             ocamlPackages.zarith
+            # Required for the same reason as the entry of the same name in
+            # `buildInputs`: digestif is virtual and `dune build @runtest`
+            # resolves it, with its propagated `eqaf`, only from a shell that
+            # lists it. Measured 2026-12-09 on this aarch64 host:
+            # `nix develop .#ocaml -c dune build @runtest` → exit 0, 42 test
+            # executables, 448 tests.
             ocamlPackages.digestif
             # The MM0 replay (PC05a/PC05b, Phase D, W2…): this shell has no
             # prover, so it must carry the verifier explicitly rather than
