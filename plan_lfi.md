@@ -253,12 +253,19 @@ device), and reconciled with
     and `scripts/lfi-acceptance` measures a staged directory running an isolate
     entry with the release fallback absent (and refusing it once the sibling
     worker is moved away).
-  - **L8 (built 2026-12-07):** `scripts/lfi-acceptance` runs the (a)–(e)
-    transcripts over four modules in `examples/lfi-acceptance/` (workload, a
-    forbidden symbol, a fuel overrun, an out-of-arena read), hosted by
-    `modhost`; every case asserts its diagnostic. Gate: `LFI: L8's acceptance
-    transcripts (a)–(e) hold (L8)`. The sealed-arena half of (e) is a stated
-    gap (device/termux-app), not a claim.
+  - **L8 (built 2026-12-07; (f) added 2026-12-10):** `scripts/lfi-acceptance`
+    runs the (a)–(f) transcripts over five modules in `examples/lfi-acceptance/`
+    (workload, a forbidden symbol, a fuel overrun, an out-of-arena read, a record
+    store through the allocator's pointer), hosted by `modhost`; every case
+    asserts its diagnostic. Gate: `LFI: L8's acceptance transcripts (a)–(f) hold
+    (L8)`. (a), (c), (d) and (f) are also the end-to-end evidence for L5's
+    `LFI-5001` audit, which runs at *load*: a lost clamp or a lost allocator leg
+    turns them red with `modhost: load failed: LFI-5001` before they run — that is
+    how both audit defects of 2026-12-09 reached the gate, and (f) is the case
+    that keeps the allocator leg measured after the fix. The audit's refusing
+    direction needs an unclamped CLIF function no Austral source can express, so
+    it stays with `cps.rs::sandbox_audit_tests`. The sealed-arena half of (e) is
+    a stated gap (device/termux-app), not a claim.
   - **L10 stage B (built 2026-12-07):** the Austral-side encoder
     (`Ring.pushDescribe`/`pushPatch` in `examples/lfi-ring`) writes the
     `UI_TAG_DESCRIBE` / `UI_TAG_PATCH` frames into the ring page, and
@@ -1293,13 +1300,14 @@ are stated as gaps by the acceptance run rather than claimed.
 A module that (a) computes a real workload, (b) attempts a forbidden symbol
 and is refused at L1, (c) overruns fuel and is killed at L2/L6, (d) attempts an
 out-of-bounds access and stays in its arena at L3, (e) runs as an isolated
-worker with a sealed arena at L7. Each failure mode gets its diagnostic code in
-the transcript.
+worker with a sealed arena at L7, (f) allocates a record and stores into it, so
+the load-time `LFI-5001` audit has to trust the allocator's pointer as well as
+the clamp. Each failure mode gets its diagnostic code in the transcript.
 
 Done (2026-12-07): `scripts/lfi-acceptance` compiles and hosts one module per
 behaviour from `examples/lfi-acceptance/` through this tree's own `austral` and
 `modhost`, and the transcript is the evidence (measured on this aarch64 host,
-all six lines `[pass]`):
+all nine lines `[pass]` after (f) joined on 2026-12-10):
 - (a) `Workload.aum` runs its loop and returns; `modhost` prints `main: …` and
 exits 0.
 - (b) `Denied.aum` imports `clock_gettime`; the **compile** is refused with
@@ -1316,6 +1324,21 @@ a host abort: the worker aborts and the host answers `LFI-7003: the isolated
 worker was killed by signal 6 before returning a result`, exiting 1. It said
 `exited with status -1` until the signalled case was separated from an exit
 code: a signal has none, and `-1` read as one.
+
+Added 2026-12-10, reconciling the transcripts with L5's `LFI-5001` audit:
+- (f) `Record.aum` allocates a record (`Pair(left => 0, right => 0)`), writes
+both fields through a reference and reads one back. Its store address descends
+from `__record_new` — the lowering's call to `au_alloc` — so the load only
+succeeds because `audit_sandbox_addresses` trusts the allocator's pointer as
+well as the clamp. The case asserts `__record_new` is in the emitted CPS before
+it runs, so a lowering that stopped allocating there could not leave the case
+silently measuring nothing, and it fails by name when the load answers
+`LFI-5001`. Measured that day on this x86_64 host: all nine lines `[pass]` (the
+other eight unchanged), `main: 281474839015440` for (f). The *refusing*
+direction stays with `cps.rs::sandbox_audit_tests`, which builds the
+`au_alloc`-shaped body and refuses it when the allocator index is absent or
+names another import — no Austral source can express an unclamped checked
+access, which is why (f) can only pin the accepting side.
 
 Still open, and stated by the script on every run: L7's *sealed*-arena half
 (`memfd` seals, `PR_SET_SPECULATION_CTRL`, W^X transition, watchdog) lives in

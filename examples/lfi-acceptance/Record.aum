@@ -1,0 +1,44 @@
+-- L8 (f): a checked module that allocates a record and stores into it. The
+-- store's address is the pointer the host allocator returned (`au_alloc`, via
+-- `Pair(…)`), not a clamped address, so it is the second address producer
+-- `audit_sandbox_addresses` (LFI-5001) has to trust: an audit that only knew
+-- `select_spectre_guard` refused every checked module that built a record
+-- (measured 2026-12-09, `LFI-5001` naming `main` at load). The read-back makes
+-- this an execution rather than a load: a load that reached the audit and
+-- passed still has to show the stores landed, and `main` returns failure if
+-- either write did not.
+
+module body Record is
+    --- `Int64` has no literal form in an assignment position, so the word value
+    --- the wide store writes comes from a constant.
+    constant wideValue: Int64 := 11;
+
+    record Pair: Free is
+        left: Int32;
+        right: Int64;
+    end;
+
+    generic [R: Region]
+    function fill(pair: &![Pair, R]): Int64 is
+        pair->left := 7;
+        pair->right := wideValue;
+        return pair->right;
+    end;
+
+    generic [R: Region]
+    function leftOf(pair: &[Pair, R]): Int32 is
+        return pair->left;
+    end;
+
+    function main(): ExitCode is
+        var pair: Pair := Pair(left => 0, right => 0);
+        let seen: Int64 := fill(&!pair);
+        let left: Int32 := leftOf(&pair);
+        if seen = wideValue then
+            if left = 7 then
+                return ExitSuccess();
+            end if;
+        end if;
+        return ExitFailure();
+    end;
+end module body.

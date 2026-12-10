@@ -4556,19 +4556,26 @@ fi
 
 # L8: the acceptance transcripts. One script runs a workload, a forbidden
 # symbol (L1, `LFI-2001`), a fuel overrun (SIGABRT), a clamped out-of-arena read
-# (L3, `__sandbox_load`) and the same entry under `isolate = "process"` (L7,
-# `LFI-7003` with the host alive), each from `examples/lfi-acceptance/`. It needs
-# the built compiler, `modhost`, the bridge `.so` and `cps_worker`, so a host
-# without them is an explained `[gap]`, never a pass.
+# (L3, `__sandbox_load`), a checked record store at the allocator's pointer (L5,
+# `LFI-5001`'s accepting side) and the same entry under `isolate = "process"`
+# (L7, `LFI-7003` with the host alive), each from `examples/lfi-acceptance/`. It
+# needs the built compiler, `modhost`, the bridge `.so` and `cps_worker`, so a
+# host without them is an explained `[gap]`, never a pass.
+# The audit of `LFI-5001` runs at *load*, so these four accepting cases are its
+# end-to-end evidence: a lost clamp or a lost allocator leg turns them red with
+# `modhost: load failed: LFI-5001` before any of them runs (measured 2026-12-09,
+# which is how both defects reached this gate). The refusing direction needs an
+# unclamped CLIF function that no Austral source can express, so it is pinned by
+# `cps.rs::sandbox_audit_tests` and is not claimed here.
 if _lfi_accept_report=$(bash "$repo_root/scripts/lfi-acceptance" 2>&1); then
-    check "LFI: L8's acceptance transcripts (a)–(e) hold (L8)" true
+    check "LFI: L8's acceptance transcripts (a)–(f) hold (L8)" true
 else
     _lfi_accept_rc=$?
     if [ "$_lfi_accept_rc" -eq 2 ]; then
         gap "LFI: lfi-acceptance needs a built austral, modhost, bridge .so and cps_worker (${_lfi_accept_report##*$'\n'})"
     else
         echo "$_lfi_accept_report" | sed 's/^/    /'
-        check "LFI: L8's acceptance transcripts (a)–(e) hold (L8)" false
+        check "LFI: L8's acceptance transcripts (a)–(f) hold (L8)" false
     fi
 fi
 

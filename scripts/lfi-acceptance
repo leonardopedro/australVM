@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # lfi-acceptance — L8's end-to-end acceptance transcripts.
 #
-# One run, five behaviours, each from a module in `examples/lfi-acceptance/`
+# One run, six behaviours, each from a module in `examples/lfi-acceptance/`
 # compiled by this tree's own `austral` and hosted by `modhost`:
 #
 #   (a) Workload.aum     computes a loop and checks its result  -> executes
@@ -13,11 +13,28 @@
 #   (d) Oob.aum          reads at an address it does not own    -> clamped by
 #                                                                `__sandbox_load`,
 #                                                                host survives
+#   (f) Record.aum       allocates a record and stores into it  -> the load
+#                                                                passes, so the
+#                                                                `LFI-5001` audit
+#                                                                trusts the
+#                                                                allocator's
+#                                                                pointer as well as
+#                                                                the clamp
 #   (e) Workload/Fuel    under `[limits] isolate = "process"`    -> runs in the
 #                                                                exec'd cps_worker;
 #                                                                the same overrun
 #                                                                is LFI-7003, not
 #                                                                a host abort
+#
+# (a), (c), (d) and (f) are the end-to-end half of the `LFI-5001` check: every
+# checked compile is audited before `define_function`, and a module is refused at
+# *load* — `modhost: load failed: LFI-5001 …` — if its memory traffic takes an
+# address from neither the clamp nor the allocator. That is how the two audit
+# defects of 2026-12-09 reached the gate (a store audited by its value, and a
+# record store through `au_alloc`'s pointer), so the accepting side is measured
+# here on the real lowering rather than only in the crate's own unit tests; the
+# refusing side stays with `cps.rs::sandbox_audit_tests`, which can build an
+# unclamped CLIF function that no Austral source can express.
 #
 # Each case prints `[pass]` or `[fail]` with the observed line, so the
 # transcript is the evidence. The sealed-arena/device half of L7 is **not**
@@ -271,10 +288,49 @@ else
     fail "L8(e) removing the sibling worker did not refuse the run (status $rc) — the staged claim is unmeasured"
 fi
 
+# ── (f) a checked module's record store passes the address audit ────────────
+# The store's address descends from `__record_new` (the lowering's call to
+# `au_alloc`), so this is the leg of `LFI-5001` that has nothing to do with
+# `select_spectre_guard`: an audit that only knew the clamp refused every
+# checked module that built a record (measured 2026-12-09, at load). The case
+# pins that the address really comes from there — `__record_new` must be in the
+# CPS, or the case would stop measuring the leg it exists for — and then runs it:
+# a load that accepted the store still has to show the two writes landed.
+#
+# The *refusing* direction is not reachable from source (the lowering is the only
+# producer of a checked address), so it stays with
+# `cps.rs::sandbox_audit_tests::the_sandbox_audit_trusts_the_au_alloc_import_and_no_other_callee`,
+# which builds an `au_alloc`-shaped body and refuses it when the allocator index
+# is absent or names another import.
+dir="$work/f"
+mkdir -p "$dir"
+show="$dir/compile.log"
+if compile "$dir" "$sources/Record.aum" Record:main --allow-all --lfi-sandbox; then
+    if ! grep -q '__record_new' "$dir/module.cps"; then
+        fail "L8(f) the record module allocated through something other than __record_new, so it does not measure the allocator leg"
+    else
+        manifest "$dir" record main 1000000 'arena_bytes = 65536'
+        show="$dir/run.log"
+        out="$(host "$dir" --call main 2>&1)"
+        rc=$?
+        printf '%s\n' "$out" >"$show"
+        if [ "$rc" -eq 0 ] && printf '%s' "$out" | grep -q "loaded 'record'" &&
+            printf '%s' "$out" | grep -q '^main: '; then
+            pass "L8(f) a checked record store passes the address audit and lands: $(printf '%s' "$out" | grep '^main: ' | head -1) (status 0)"
+        elif printf '%s' "$out" | grep -q 'LFI-5001'; then
+            fail "L8(f) the address audit refused a record store through the allocator's pointer"
+        else
+            fail "L8(f) the record module did not run (status $rc)"
+        fi
+    fi
+else
+    fail "L8(f) the record module did not compile"
+fi
+
 echo "  [gap] L7's sealed-arena half (memfd seals, W^X, watchdog) is in termux-app and needs a device; this host exercises the exec'd worker, not the seal" >&2
 
 if [ "$fails" -ne 0 ]; then
     echo "lfi-acceptance: $fails of $((passes + fails)) transcript(s) failed" >&2
     exit 1
 fi
-echo "lfi-acceptance: L8 (a)–(e) hold ($passes transcripts; sealed arena not measured here)"
+echo "lfi-acceptance: L8 (a)–(f) hold ($passes transcripts; sealed arena not measured here)"
