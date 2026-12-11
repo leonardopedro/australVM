@@ -82,7 +82,7 @@ state P6 rather than inventing a bound.
      "origin": "proved"}
   ],
   "coverage": {
-    "loops": {"visited": 1, "rows": 1, "uncountable": 0},
+    "loops": {"visited": 1, "rows": 1, "uncountable": 0, "mono": 1},
     "releases": {"sites": 1, "rows": 1},
     "erasures": {"pass": "cps", "functions": 3, "rows": 3},
     "enclosures": {"rows": 1}
@@ -125,7 +125,13 @@ state P6 rather than inventing a bound.
   `visited` (`RefinementRows.count_loops`'s figure: every `while` the shape-only
   walk found — never the producing walk's own counter), `rows` (those whose
   endpoints are literals) and `uncountable` (that walk's figure minus the rows,
-  which produce none by design); `visited = rows + uncountable` must hold.
+  which produce none by design); `visited = rows + uncountable` must hold. But
+  both of those walks walk the *CPS*, so a lowering that never emitted a loop
+  shortens them together with the rows. `mono` is the monomorphic tree's own
+  loop count — `HardwareBoundsGate` walks the tree before the lowering — and
+  the two must agree: `visited = mono`, or `RefinementRows.merge` and
+  `scripts/refinement-ledger-rows` refuse the document rather than state a row
+  set that agrees with a walk which missed the loop.
   `releases` states the release `sites` — `count_discards`'s count of the
   lowering's `Discard` statements, refused unless the producing walk saw the
   same number — and the `rows` that name them; a value released twice is one

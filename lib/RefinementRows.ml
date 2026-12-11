@@ -549,9 +549,60 @@ let check_produced (what: string) (p: produced) : (string * Yojson.Basic.t) list
       groups
   | _ -> raise (Incomplete (Printf.sprintf "the %s producer reported no coverage" what))
 
+(* P1's third denominator. `count_loops_of` is independent of the producing
+   walk, but both walk the *CPS*: a lowering that never emitted a `for`/`while`
+   gives the row set and its denominator the same shortfall, so the arithmetic
+   closes while the build is missing a loop. The placement plan walks the
+   monomorphic tree before the lowering (`HardwareBoundsGate`), so its loop
+   count is the tree's own — and the two must agree. A plan that states no
+   figure cannot anchor anything, so it is refused rather than left unchecked. *)
+let loop_anchor (plan_rows: Yojson.Basic.t) : int =
+  match plan_rows with
+  | `Assoc fields -> (
+      match List.assoc_opt "mono_loops" fields with
+      | Some (`Int n) -> n
+      | _ ->
+          raise
+            (Incomplete
+               "the placement plan states no monomorphic loop count: the loop \
+                denominator would be the CPS walk's own figure, which a \
+                lowering that dropped a loop shortens together with the rows"))
+  | _ ->
+      raise
+        (Incomplete
+           "the placement rows are not an object, so they carry no monomorphic \
+            loop count to anchor P1's denominator")
+
 let merge ?releases ?erasures ?enclosures (plan_rows: Yojson.Basic.t)
     (loops: produced) : Yojson.Basic.t =
+  let anchor = loop_anchor plan_rows in
   let groups = ref (check_produced "loop" loops) in
+  (* The CPS walk and the monomorphic tree must have seen the same loops. This
+     is the check the producer cannot make for itself: its rows and its own
+     denominator move together, so only a walk from before the lowering can tell
+     a module with one loop from a module whose second one was never emitted. *)
+  (match List.assoc_opt "loops" !groups with
+   | Some (`Assoc coverage) -> (
+       match List.assoc_opt "visited" coverage with
+       | Some (`Int visited) when visited = anchor -> ()
+       | Some (`Int visited) ->
+           raise
+             (Incomplete
+                (Printf.sprintf
+                   "the loop walk visited %d loop(s) of the %d the monomorphic \
+                    tree has: a lowering that dropped one shortens the rows and \
+                    their denominator together, so the row set cannot be stated"
+                   visited anchor))
+       | _ ->
+           raise
+             (Incomplete
+                "the loop producer's coverage carries no integer `visited` to \
+                 anchor against the monomorphic tree"))
+   | _ ->
+       raise
+         (Incomplete
+            "the loop producer's coverage carries no `loops` denominator to \
+             anchor against the monomorphic tree"));
   let put key value fields =
     match value with
     | Some p ->
@@ -577,7 +628,19 @@ let merge ?releases ?erasures ?enclosures (plan_rows: Yojson.Basic.t)
       let fields = put "enclosures" enclosures fields in
       (* The denominators travel with the rows, one entry per clause that
          produced any: a reader can then re-do this arithmetic without the
-         producer, and `scripts/refinement-ledger-rows` does. *)
+         producer, and `scripts/refinement-ledger-rows` does. P1's carries the
+         monomorphic tree's figure as `mono`, so the *other* walk that anchored
+         it is read back rather than trusted. *)
+      let groups =
+        List.map
+          (fun (key, entry) ->
+            match key, entry with
+            | "loops", `Assoc coverage ->
+                ("loops", `Assoc (coverage @ [ ("mono", `Int anchor) ]))
+            | _ -> (key, entry))
+          !groups
+      in
       `Assoc
-        (("coverage", `Assoc !groups) :: List.remove_assoc "coverage" fields)
+        (("coverage", `Assoc groups)
+         :: List.remove_assoc "coverage" (List.remove_assoc "mono_loops" fields))
   | other -> other

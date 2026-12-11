@@ -443,7 +443,42 @@ let test_the_loop_rows_account_for_every_loop _ =
   let json = Yojson.Basic.to_string (RefinementRows.merge (HardwareBoundsGate.refinement_rows_json mono) loops) in
   assert_bool json
     (contains json
-       "\"coverage\":{\"loops\":{\"visited\":2,\"rows\":2,\"uncountable\":0}}")
+       "\"coverage\":{\"loops\":{\"visited\":2,\"rows\":2,\"uncountable\":0,\"mono\":2}}")
+
+(* The denominator above is still a walk of the CPS, so a lowering that never
+   emitted one of the fixture's two loops would shorten the rows and the
+   denominator together. The placement plan walks the monomorphic tree, before
+   the lowering, and `merge` refuses a CPS walk that disagrees with it: here the
+   producer is handed one of the two functions, as a short walk would. *)
+let test_the_mono_tree_anchors_the_loop_denominator _ =
+  let _env, mono = source_module ~name:"LoopRows" loop_fixture in
+  let (funcs, _) = Compiler_cps.compile_module_cps mono in
+  let shorter =
+    List.filter (fun (f: CpsGen.function_def) -> f.CpsGen.name <> "countTen") funcs
+  in
+  let loops = RefinementRows.loop_rows ~step_max:1024 ~module_name:"LoopRows" shorter in
+  (* The short walk is self-consistent: one loop seen, one row stated. *)
+  if RefinementRows.count_loops_of shorter <> 1 then
+    assert_failure "the shortened function list should carry one loop";
+  (match RefinementRows.merge (HardwareBoundsGate.refinement_rows_json mono) loops with
+   | _ ->
+       assert_failure
+         "merge stated a loop set the monomorphic tree says is one subject short"
+   | exception RefinementRows.Incomplete _ -> ());
+  (* The tree's own count is what refused it: the plan states two loops. *)
+  let plan = Yojson.Basic.from_string (HardwareBoundsGate.plan_json mono) in
+  let step_loops =
+    match plan with
+    | `Assoc fields -> (
+        match List.assoc_opt "step_loops" fields with
+        | Some (`List steps) -> List.length steps
+        | _ -> assert_failure "the plan carries no step_loops")
+    | _ -> assert_failure "the plan is not an object"
+  in
+  if step_loops <> 2 then
+    assert_failure
+      (Printf.sprintf "the monomorphic tree should have two loops, the plan says %d"
+         step_loops)
 
 (* A loop whose endpoints are not literals has no row — deliberately — and the
    denominator has to say so. A build that dropped it without saying anything
@@ -477,12 +512,13 @@ let test_an_uncountable_loop_is_reported_as_uncountable _ =
   let json =
     Yojson.Basic.to_string
       (RefinementRows.merge
-         (`Assoc [ ("module", `String "Uncountable"); ("lane", `String "emit") ])
+         (`Assoc [ ("module", `String "Uncountable"); ("lane", `String "emit");
+                   ("mono_loops", `Int 1) ])
          loops)
   in
   assert_bool json
     (contains json
-       "\"coverage\":{\"loops\":{\"visited\":1,\"rows\":0,\"uncountable\":1}}")
+       "\"coverage\":{\"loops\":{\"visited\":1,\"rows\":0,\"uncountable\":1,\"mono\":1}}")
 
 (* The producer-side refusal: a row set that is shorter than its own
    denominator is not a shorter claim, it is an incomplete one, and `merge`
@@ -500,7 +536,10 @@ let test_the_merge_refuses_a_short_row_set _ =
                               [ ("visited", `Int 2); ("rows", `Int 2);
                                 ("uncountable", `Int 0) ]) ] }
   in
-  let plan = `Assoc [ ("module", `String "M"); ("lane", `String "emit") ] in
+  let plan =
+    `Assoc [ ("module", `String "M"); ("lane", `String "emit");
+             ("mono_loops", `Int 2) ]
+  in
   match RefinementRows.merge plan short with
   | _ -> assert_failure "merge stated a row set shorter than its denominator"
   | exception RefinementRows.Incomplete _ -> ()
@@ -773,6 +812,8 @@ let suite =
       "a bounded loop keeps the inclusive endpoint" >:: test_bounded_loop_is_inclusive;
       "MFor lowers to CmpLte" >:: test_hand_built_for_lowers_to_cmplte;
       "the loop rows account for every loop" >:: test_the_loop_rows_account_for_every_loop;
+      "the monomorphic tree anchors the loop denominator"
+      >:: test_the_mono_tree_anchors_the_loop_denominator;
       "an uncountable loop is reported as uncountable"
         >:: test_an_uncountable_loop_is_reported_as_uncountable;
       "the merge refuses a short row set" >:: test_the_merge_refuses_a_short_row_set;

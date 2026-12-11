@@ -299,6 +299,22 @@ def check_coverage(rows: dict) -> None:
                 raise RowError(
                     f"the loops coverage visits {visited} loop(s) but accounts for "
                     f"{emitted} row(s) and {uncountable} uncountable one(s)")
+            # `visited` is the *CPS* walk, so a lowering that never emitted a
+            # loop shortens the rows and this figure together. `mono` is the
+            # monomorphic tree's own count — a walk from before the lowering —
+            # and the two must agree; without the second figure a document's
+            # loop denominator is only the same walk that produced its rows.
+            mono = entry.get("mono")
+            if not isinstance(mono, int):
+                raise RowError(
+                    "the loops coverage needs an integer `mono` — the "
+                    "monomorphic tree's loop count is the denominator `visited` "
+                    "is checked against")
+            if mono != visited:
+                raise RowError(
+                    f"the monomorphic tree has {mono} loop(s) but the CPS walk "
+                    f"visited {visited} — the lowering or the walk dropped one, "
+                    f"and the rows would be short without saying so")
         if key == "releases":
             sites = entry.get("sites")
             if not isinstance(sites, int):
@@ -721,14 +737,14 @@ def selftest() -> int:
     two_loops = [{"clause": "P1"}, {"clause": "P1"}]
     check_coverage({"loops": two_loops,
                     "coverage": {"loops": {"visited": 3, "rows": 2,
-                                            "uncountable": 1}}})
+                                            "uncountable": 1, "mono": 3}}})
     check_coverage({"releases": [{"clause": "P2"}],
                     "coverage": {"releases": {"sites": 2, "rows": 1}}})
     # A group the walk saw and found no countable subject in is *stated*, not
     # omitted: the denominator carries the difference.
     check_coverage({"loops": [],
                     "coverage": {"loops": {"visited": 2, "rows": 0,
-                                           "uncountable": 2}}})
+                                           "uncountable": 2, "mono": 2}}})
     check_coverage({"erasures": [{"clause": "P4"}],
                     "coverage": {"erasures": {"functions": 1, "rows": 1}}})
     # `spans`/`arena` carry no denominator, so a plan-only document with an
@@ -739,11 +755,19 @@ def selftest() -> int:
         "a row list shorter than its own denominator": {
             "loops": two_loops,
             "coverage": {"loops": {"visited": 3, "rows": 3,
-                                    "uncountable": 0}}},
+                                    "uncountable": 0, "mono": 3}}},
         "loops whose denominator does not add up": {
             "loops": two_loops,
             "coverage": {"loops": {"visited": 4, "rows": 2,
-                                    "uncountable": 1}}},
+                                    "uncountable": 1, "mono": 4}}},
+        "a CPS walk shorter than the monomorphic tree": {
+            "loops": two_loops,
+            "coverage": {"loops": {"visited": 2, "rows": 2,
+                                    "uncountable": 0, "mono": 3}}},
+        "a loops coverage with no monomorphic figure": {
+            "loops": two_loops,
+            "coverage": {"loops": {"visited": 2, "rows": 2,
+                                    "uncountable": 0}}},
         "rows with no coverage at all": {"loops": two_loops},
         "a coverage entry for rows the build did not emit": {
             "coverage": {"erasures": {"rows": 1}}},
@@ -762,7 +786,8 @@ def selftest() -> int:
         "a reported group its coverage leaves out": {
             "loops": two_loops,
             "erasures": [{"clause": "P4"}],
-            "coverage": {"loops": {"visited": 3, "rows": 2, "uncountable": 1}}},
+            "coverage": {"loops": {"visited": 3, "rows": 2, "uncountable": 1,
+                                    "mono": 3}}},
         "a group reported empty without a denominator": {
             "loops": [],
             "coverage": {"erasures": {"rows": 0}}},
