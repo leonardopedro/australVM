@@ -37,6 +37,18 @@
 # lower bound (> 150 min, exact value unmeasured since no run has finished this
 # content); 220 min leaves the ~25 min build inside the 280 min job.
 #
+# So the step measures itself instead of being estimated: it appends one row per
+# attempt to `docs/data/w3/nightly-drift-clocks.tsv` (date, rev, run, attempt,
+# outcome, wall clock, note), and a failure or the 220 min step timeout uploads
+# the w3 sweep's per-case logs under `drift-logs/w3/runs/<id>/<case>/`, its
+# `timings.tsv`, and that clock table as the `nightly-drift-<run id>` artifact.
+# A timeout kills the step's shell before its own row is written, so a
+# `timed-out` row is reconstructed from the start stamp in the same artifact —
+# otherwise the next kill again leaves only a `timed out after 220 minutes`
+# annotation, as run 48598847243 did at 150 min. CI cannot commit, so the row
+# lands in the tracked table in the checkout and is preserved by the artifact;
+# committing it stays an owner act, as with the other evidence tables.
+#
 # Two slots, twelve hours apart, at :17 and :37 rather than :00. GitHub's
 # `schedule` event is delayed "during periods of high loads … the start of every
 # hour" and, "if the load is sufficiently high enough, some queued jobs may be
@@ -122,9 +134,15 @@ jobs:
         run: cargo build --release --manifest-path ../unfer/Cargo.toml -p logos
 
       - name: make test-drift (the gate's self-tests)
+        id: drift
         timeout-minutes: 220
         run: |
           set +e
+          mkdir -p drift-logs/w3
+          start=$(date +%s)
+          printf '%s\t%s\t%s\t%s\n' "$start" "$GITHUB_SHA" \
+            "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" >drift-logs/step-start.tsv
+          export W3_DRIFT_LOGS="$PWD/drift-logs/w3"
           out=$(nix develop -c bash -c 'export UNFER_LOGOS_BIN=$PWD/../unfer/target/release/logos; make test-drift' 2>&1)
           status=$?
           printf '%s\n' "$out"
@@ -136,7 +154,48 @@ jobs:
               awk '{printf "%s%s", (NR>1?"%0A":""), $0}')
             echo "::error title=make test-drift failed (exit $status)::$reason"
           fi
+          # The step's own measured clock, one row per attempt. A timeout kills
+          # this shell first, so the failure step below writes that row instead.
+          wall=$(( $(date +%s) - start ))
+          outcome=success
+          note=green
+          if [ $status -ne 0 ]; then outcome=failed; note='the step failed; see the annotations'; fi
+          printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+            "$(date -u -d "@$start" +%F)" "${GITHUB_SHA:0:9}" "$GITHUB_RUN_ID" \
+            "$GITHUB_RUN_ATTEMPT" "$outcome" "$wall" "$note" \
+            >>docs/data/w3/nightly-drift-clocks.tsv
+          echo "drift step: $outcome in ${wall}s — appended to docs/data/w3/nightly-drift-clocks.tsv"
           exit $status
+
+      # A step timeout is a failed step, so these run after it. The first one
+      # reconstructs the row the killed shell could not write; the second keeps
+      # the per-case transcripts, the w3 timing file and that table.
+      - name: record the drift step's wall clock (failure or timeout)
+        if: failure() && steps.drift.outcome == 'failure'
+        run: |
+          set +e
+          [ -f drift-logs/step-start.tsv ] || exit 0
+          IFS=$'\t' read -r start rev run attempt <drift-logs/step-start.tsv
+          awk -F'\t' -v r="$run" -v a="$attempt" \
+            '$3==r && $4==a {found=1} END{exit !found}' \
+            docs/data/w3/nightly-drift-clocks.tsv && exit 0
+          wall=$(( $(date +%s) - start ))
+          printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+            "$(date -u -d "@$start" +%F)" "${rev:0:9}" "$run" "$attempt" \
+            timed-out "$wall" 'step bound hit; the sweep did not finish' \
+            >>docs/data/w3/nightly-drift-clocks.tsv
+          echo "drift step: timed out after ${wall}s"
+
+      - name: upload drift logs and measured clock
+        if: failure() && steps.drift.outcome == 'failure'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # actions/upload-artifact@v4
+        with:
+          name: nightly-drift-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            drift-logs/
+            docs/data/w3/nightly-drift-clocks.tsv
+          if-no-files-found: warn
+          retention-days: 14
 
   # ── Umbrella fast lanes (cli, build, abi, capability, package) ──────
   # The step moved here unchanged; it was step 16 of `build-and-test-linux`.
