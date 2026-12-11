@@ -293,7 +293,20 @@ device), and reconciled with
     makes it that case ((b) `LFI-2001`, (d) `__sandbox_load`, (e) the worker's
     `LFI-700x`, (f) `__record_new` and `LFI-5001`), and its control `LFI: the
     transcript pin refuses a removed transcript in turn (L8)` removes one marker
-    per mutant and requires the pin to fail on each. The sealed-arena half
+    per mutant and requires the pin to fail on each. Both pins have a
+    whole-gate red transcript, measured 2026-12-11 and recorded as rows in
+    `docs/data/w3/probes.tsv`: with a scratch `cps.rs` whose allocator conjunct
+    is gone (`!clamped && !address_comes_from_allocator(…)` → `!clamped`) the L5
+    pin prints `[FAIL] LFI: the LFI-5001 audit keeps its clamp, allocator and
+    field-offset legs (L5)` and its control `[FAIL] … the audit-leg pin refuses
+    each removed leg in turn (L5)` — the base no longer holds the line its
+    `allocator-removed` mutant rewrites, so the control reports `the mutation did
+    not apply` rather than a held pin — and with one `L8(a)` pass line renamed in
+    `scripts/lfi-acceptance` the L8 pin and its control go red the same way. Both
+    runs read `312 passed, 12 explained gap(s), 4 failed`, exit 1, with the other
+    308 checks green; rows `lfi-audit-leg-allocator`,
+    `lfi-audit-leg-allocator-control`, `lfi-transcript-a`,
+    `lfi-transcript-a-control`. The sealed-arena half
     of (e) is a stated gap (device/termux-app), not a claim.
   - **L10 stage B (built 2026-12-07):** the Austral-side encoder
     (`Ring.pushDescribe`/`pushPatch` in `examples/lfi-ring`) writes the
