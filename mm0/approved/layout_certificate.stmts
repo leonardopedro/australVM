@@ -6,9 +6,9 @@
 -- theory mismatch against this file.
 -- artifact: layout_certificate
 -- theory: docs/cic.mm0 sha256:718ed4ab37e49d19356bb854642cae7ced0e0ceffdc757ebc7878d5f256bc11b
--- closure-sha256: 9e8383b802d5d53bf6dcc3d5fd9095d5aa01db9ee48fd74b8a909b55ecb54916
+-- closure-sha256: eb09355ea6d540503617f4028456ff7f6b54b2b30aedad6f27f6c80656c969b8
 -- theory-sha256: f906599cee3197ce9323a58116169010c2377c76e0501ea1cbd86d27fd65564f
--- statements-sha256: 21ca8dfb2453f87e53f246d0e4b5651de8dac1aa38d39d9653f2f88fff29b430
+-- statements-sha256: 905440f57007ef56f9dadb2a16264329681f7962b6c5d6791d5ece6a99cc70a2
 
 provable sort Prop;
 sort Term;
@@ -54,33 +54,66 @@ axiom net_isomorphism_step (t u cert: Term):
 term l0: nat;
 prefix l0: $0$ prec max;
 term l1: nat;
-prefix l1: $3$ prec max;
+prefix l1: $2$ prec max;
 term l2: nat;
-prefix l2: $5$ prec max;
+prefix l2: $3$ prec max;
 term l3: nat;
-prefix l3: $13$ prec max;
+prefix l3: $4$ prec max;
 term l4: nat;
-prefix l4: $16$ prec max;
+prefix l4: $5$ prec max;
 term l5: nat;
-prefix l5: $32$ prec max;
-def l6: Term = $ ttrue $;
-def l7: Term = $ ttrue $;
-def l8: Term = $ ttrue $;
-def l9: Term = $ ttrue $;
-def l10: Term = $ (tapp (tapp (tprim 13) (tapp (tapp (tprim 13) (tapp (tapp (tprim 13) (tapp (tapp (tprim 5) (tint 0)) (tint 32))) (tapp (tapp (tprim 5) (tint 16)) (tint 32)))) ttrue)) (tapp (tapp (tprim 3) (tint 0)) (tint 0))) $;
-def l11: Term = $ ttrue $;
-def l12: Term = $ (tapp (tapp (tprim 13) (tapp (tapp (tprim 3) (tint 16)) (tint 16))) (tapp (tapp (tprim 5) (tint 16)) (tint 32))) $;
-def l13: Term = $ (tapp (tapp (tprim 3) (tint 16)) (tint 16)) $;
-axiom l14: $ teq (tint (teval 3 0 0)) ttrue $;
-axiom l15: $ teq (tint (teval 3 16 16)) ttrue $;
-axiom l16: $ teq (tint (teval 5 0 32)) ttrue $;
-axiom l17: $ teq (tint (teval 5 16 32)) ttrue $;
-axiom l18: $ teq (tapp (tapp (tprim 13) ttrue) ttrue) ttrue $;
-theorem l19: $ teq l6 ttrue $;
-theorem l20: $ teq l7 ttrue $;
-theorem l21: $ teq l8 ttrue $;
-theorem l22: $ teq l9 ttrue $;
-theorem l23: $ teq l10 ttrue $;
-theorem l24: $ teq l11 ttrue $;
-theorem l25: $ teq l12 ttrue $;
-theorem l26: $ teq l13 ttrue $;
+prefix l5: $6$ prec max;
+term l6: nat;
+prefix l6: $8$ prec max;
+term l7: nat;
+prefix l7: $13$ prec max;
+term l8: nat;
+prefix l8: $15$ prec max;
+term l9: nat;
+prefix l9: $16$ prec max;
+term l10: nat;
+prefix l10: $30$ prec max;
+term l11: nat;
+prefix l11: $32$ prec max;
+term l12: nat;
+prefix l12: $64$ prec max;
+def l13: Term = $ ttrue $;
+def l14: Term = $ ttrue $;
+def l15: Term = $ ttrue $;
+def l16: Term = $ ttrue $;
+def l17: Term = $ (tapp (tapp (tprim 13) (tapp (tapp (tprim 13) (tapp (tapp (tprim 13) (tapp (tapp (tprim 5) (tint 0)) (tint 32))) (tapp (tapp (tprim 5) (tint 16)) (tint 32)))) ttrue)) (tapp (tapp (tprim 3) (tint 0)) (tint 0))) $;
+def l18: Term = $ ttrue $;
+def l19: Term = $ (tapp (tapp (tprim 13) (tapp (tapp (tprim 3) (tint 16)) (tint 16))) (tapp (tapp (tprim 5) (tint 16)) (tint 32))) $;
+def l20: Term = $ (tapp (tapp (tprim 3) (tint 16)) (tint 16)) $;
+def l21: Term = $ (tapp (tapp (tprim 13) (tapp (tapp (tprim 13) (tapp (tapp (tprim 13) (tapp (tapp (tprim 13) (tapp (tapp (tprim 13) (tapp (tapp (tprim 13) (tapp (tapp (tprim 13) ttrue) ttrue)) (tapp (tapp (tprim 13) ttrue) ttrue))) (tapp (tapp (tprim 5) (tapp (tapp (tentity 0) (tint 32)) (tint 2))) (tint 32)))) (tapp (tapp (tprim 13) (tapp (tapp (tprim 13) (tapp (tapp (tprim 13) ttrue) ttrue)) (tapp (tapp (tprim 13) ttrue) ttrue))) (tapp (tapp (tprim 5) (tapp (tapp (tentity 0) (tint 16)) (tint 2))) (tint 16))))) (tapp (tapp (tprim 13) (tapp (tapp (tprim 13) (tapp (tapp (tprim 13) ttrue) ttrue)) (tapp (tapp (tprim 13) ttrue) ttrue))) (tapp (tapp (tprim 5) (tapp (tapp (tentity 0) (tint 64)) (tint 4))) (tint 64))))) (tapp (tapp (tprim 13) (tapp (tapp (tprim 13) (tapp (tapp (tprim 13) ttrue) ttrue)) (tapp (tapp (tprim 13) ttrue) ttrue))) (tapp (tapp (tprim 5) (tapp (tapp (tentity 0) (tint 30)) (tint 6))) (tint 30))))) (tapp (tapp (tprim 13) (tapp (tapp (tprim 13) (tapp (tapp (tprim 13) ttrue) ttrue)) (tapp (tapp (tprim 13) ttrue) ttrue))) (tapp (tapp (tprim 5) (tapp (tapp (tentity 0) (tint 8)) (tint 2))) (tint 8)))) $;
+def l22: Term = $ (tapp (tapp (tprim 13) (tapp (tapp (tprim 13) (tapp (tapp (tprim 13) (tapp (tapp (tprim 13) (tapp (tapp (tprim 13) (tapp (tapp (tprim 13) (tapp (tapp (tprim 13) ttrue) ttrue)) (tapp (tapp (tprim 13) ttrue) ttrue))) (tapp (tapp (tprim 5) (tapp (tapp (tentity 0) (tint 32)) (tint 2))) (tint 32)))) (tapp (tapp (tprim 13) (tapp (tapp (tprim 13) (tapp (tapp (tprim 13) ttrue) ttrue)) (tapp (tapp (tprim 13) ttrue) ttrue))) (tapp (tapp (tprim 5) (tapp (tapp (tentity 0) (tint 16)) (tint 2))) (tint 16))))) (tapp (tapp (tprim 13) (tapp (tapp (tprim 13) (tapp (tapp (tprim 13) ttrue) ttrue)) (tapp (tapp (tprim 13) ttrue) ttrue))) (tapp (tapp (tprim 5) (tapp (tapp (tentity 0) (tint 64)) (tint 4))) (tint 64))))) (tapp (tapp (tprim 13) (tapp (tapp (tprim 13) (tapp (tapp (tprim 13) ttrue) ttrue)) (tapp (tapp (tprim 13) ttrue) ttrue))) (tapp (tapp (tprim 5) (tapp (tapp (tentity 0) (tint 30)) (tint 2))) (tint 30))))) (tapp (tapp (tprim 13) (tapp (tapp (tprim 13) (tapp (tapp (tprim 13) ttrue) ttrue)) (tapp (tapp (tprim 13) ttrue) ttrue))) (tapp (tapp (tprim 5) (tapp (tapp (tentity 0) (tint 8)) (tint 2))) (tint 8)))) $;
+def l23: Term = $ (tapp (tapp (tprim 13) (tapp (tapp (tprim 13) ttrue) ttrue)) ttrue) $;
+def l24: Term = $ (tapp (tapp (tprim 13) (tapp (tapp (tprim 13) (tapp (tapp (tprim 13) (tapp (tapp (tprim 5) (tapp (tapp (tentity 0) (tint 32)) (tint 2))) (tint 32))) ttrue)) (tapp (tapp (tprim 13) (tapp (tapp (tprim 5) (tapp (tapp (tentity 0) (tint 8)) (tint 2))) (tint 8))) ttrue))) ttrue) $;
+axiom l25: $ teq (tint (teval 3 0 0)) ttrue $;
+axiom l26: $ teq (tint (teval 3 16 16)) ttrue $;
+axiom l27: $ teq (tint (teval 5 0 32)) ttrue $;
+axiom l28: $ teq (tint (teval 5 4 8)) ttrue $;
+axiom l29: $ teq (tint (teval 5 5 30)) ttrue $;
+axiom l30: $ teq (tint (teval 5 8 16)) ttrue $;
+axiom l31: $ teq (tint (teval 5 15 30)) ttrue $;
+axiom l32: $ teq (tint (teval 5 16 32)) ttrue $;
+axiom l33: $ teq (tint (teval 5 16 64)) ttrue $;
+axiom l34: $ teq (tapp (tapp (tprim 13) ttrue) ttrue) ttrue $;
+axiom l35: $ teq (tapp (tapp (tentity 0) (tint 16)) (tint 2)) (tint 8) $;
+axiom l36: $ teq (tapp (tapp (tentity 0) (tint 30)) (tint 2)) (tint 15) $;
+axiom l37: $ teq (tapp (tapp (tentity 0) (tint 30)) (tint 6)) (tint 5) $;
+axiom l38: $ teq (tapp (tapp (tentity 0) (tint 32)) (tint 2)) (tint 16) $;
+axiom l39: $ teq (tapp (tapp (tentity 0) (tint 64)) (tint 4)) (tint 16) $;
+axiom l40: $ teq (tapp (tapp (tentity 0) (tint 8)) (tint 2)) (tint 4) $;
+theorem l41: $ teq l13 ttrue $;
+theorem l42: $ teq l14 ttrue $;
+theorem l43: $ teq l15 ttrue $;
+theorem l44: $ teq l16 ttrue $;
+theorem l45: $ teq l17 ttrue $;
+theorem l46: $ teq l18 ttrue $;
+theorem l47: $ teq l19 ttrue $;
+theorem l48: $ teq l20 ttrue $;
+theorem l49: $ teq l21 ttrue $;
+theorem l50: $ teq l22 ttrue $;
+theorem l51: $ teq l23 ttrue $;
+theorem l52: $ teq l24 ttrue $;

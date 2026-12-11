@@ -123,7 +123,13 @@ rather than inventing a bound.
   against the declared `StackMax` (`stack_max`). Each ceiling is the host's or
   `null`: a `null` means the host declared none, and the script refuses to state
   that half rather than check an invented budget. The figures are the plan's, so
-  the certificate and the row cannot disagree about them.
+  the certificate and the row cannot disagree about them. `Undeclared.json` is
+  the pinned case with no `StepMax` and no `StackMax` — only the arena ceiling is
+  declared — so its instance carries `passes_are_within_the_arena` /
+  `arena_is_not_negative` and *no* `pass_steps_in_the_step_bound`,
+  `step_bound_is_not_negative`, `pass_depth_in_the_stack_bound` or
+  `stack_bound_is_not_negative`; the test that writes it also pins that neither
+  figure is filled in from a default.
 * `releases` — one row per (function, value) the lowering releases. `value` is
   the CPS local the edge frees (the `case` lowering spills its scrutinee into
   `__match_scrutinee` and releases the copy, so that is the name a row can
@@ -243,7 +249,7 @@ range and its arithmetic consequence; the enclosure itself is inherited from the
 ```sh
 AUSTRAL_REFINEMENT_ROWS_DIR=$PWD/mm0/rows \
   ./_build/default/test/CpsLoopLoweringTest.exe      # the tests write the rows
-for rows in Tiles LoopRows Release Erasure Enclosure Symbolic; do
+for rows in Tiles LoopRows Release Erasure Enclosure Symbolic Undeclared; do
   scripts/refinement-ledger-rows generate --rows=mm0/rows/$rows.json
   scripts/refinement-ledger-rows verify   --rows=mm0/rows/$rows.json
 done

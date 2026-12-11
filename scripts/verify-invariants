@@ -378,8 +378,8 @@ check_py "Phase D: generated MM0/MM1 in sync with the pinned lean4export" \
 check "Phase D: gap_certificate pins its trust split (9 structural / 0 grounded)" \
     grep -q -- '-- trust-split: structural=9 grounded=0 certificates=9' \
     "$_mm0/gap_certificate.mm0"
-check "Phase D: layout_certificate pins its trust split (3 structural / 5 grounded)" \
-    grep -q -- '-- trust-split: structural=3 grounded=5 certificates=8' \
+check "Phase D: layout_certificate pins its trust split (7 structural / 5 grounded)" \
+    grep -q -- '-- trust-split: structural=7 grounded=5 certificates=12' \
     "$_mm0/layout_certificate.mm0"
 # `scripts/lean2mm0` also writes a `-- theory coverage:` line into each artifact
 # (docs/lean4mm0.md §9.4) so a reader can tell a checked rule from a reserved
@@ -5092,11 +5092,13 @@ check "LFI: the GPU benchmark measures the replayed frame beside the direct run 
 # `Tiles` reports P3/P6 from the placement plan; `LoopRows` reports P1 and
 # `Release` reports P2, both from the CPS lowering; `Erasure` reports P4 (the
 # two serializations a pass emits) and `Enclosure` reports P5 (the bounds the
-# Liquid leg declares). For each: the committed rows must still be what the
+# Liquid leg declares). `Symbolic` carries P1's runtime-bound form and
+# `Undeclared` is the P6 case where the host declared no `StepMax`/`StackMax`,
+# so its instance states the arena half only. For each: the committed rows must still be what the
 # script generates (drift), the ground edge must refuse each way a row can be
 # wrong (selftest, once), and — when the toolchain is here — the instance must
 # compile and re-check under `mm0-c`.
-for ul5_rows in Tiles LoopRows Release Erasure Enclosure Symbolic; do
+for ul5_rows in Tiles LoopRows Release Erasure Enclosure Symbolic Undeclared; do
   check_py "UL5: $ul5_rows rows generate their committed instance (no drift)" \
       python3 "$repo_root/scripts/refinement-ledger-rows" check \
       --rows="$repo_root/mm0/rows/$ul5_rows.json"
@@ -5114,7 +5116,7 @@ check_py "UL5: trusted_edges.json's gate refuses a wrong edge (selftest)" \
     python3 "$repo_root/scripts/check-trusted-edges" selftest
 # The toolchain half is a [gap] when `mm0-rs`/`mm0-c` are absent, never a pass:
 # its exit code 2 is that case and `check_py` reports it as an explained gap.
-for ul5_rows in Tiles LoopRows Release Erasure Enclosure Symbolic; do
+for ul5_rows in Tiles LoopRows Release Erasure Enclosure Symbolic Undeclared; do
   check_py_gap_ok "UL5: the $ul5_rows instance compiles and re-checks (mm0-rs + mm0-c)" \
       python3 "$repo_root/scripts/refinement-ledger-rows" verify \
       --rows="$repo_root/mm0/rows/$ul5_rows.json"

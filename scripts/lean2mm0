@@ -156,6 +156,10 @@ SOURCES: list[dict] = [
             "row_even_verified",
             "image_too_small_verified",
             "grid_image_small_verified",
+            "swizzle_row_images_verified",
+            "swizzle_grid_images_verified",
+            "swizzle_rotations_verified",
+            "swizzle_composition_verified",
         ],
     },
     {
@@ -232,7 +236,7 @@ SETMM_LABELS: dict[str, str] = {
 # Widening is allowed; claiming it is not is the bug. Edit this table.
 BUDGETS: dict[str, dict[str, int]] = {
     "gap_certificate":    {"structural": 9, "grounded": 0, "certificates": 9},
-    "layout_certificate": {"structural": 3, "grounded": 5, "certificates": 8},
+    "layout_certificate": {"structural": 7, "grounded": 5, "certificates": 12},
     "quasi_rh_certificate": {"structural": 9, "grounded": 0, "certificates": 9},
     # A statement artifact has no Bool-rfl certificates: `statements` counts
     # the *asserted* axioms (truth = the proof of record in the header), and

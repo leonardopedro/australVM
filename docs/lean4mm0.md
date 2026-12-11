@@ -315,7 +315,7 @@ Phase D's remaining piece — the *theorem* side — is landed:
   23 passed / 2 explained gaps (why3 absent) / 0 failed.
 * **Second source — `layout_certificate` (follow-up iteration)**: the same
   emitter now drives a second pinned nanoda-verified export,
-  `../timepiece/Layout.lean` → `mm0/layout_certificate.{mm0,mm1}` — eight
+  `../timepiece/Layout.lean` → `mm0/layout_certificate.{mm0,mm1}` — twelve
   rfl certificates over shapes gap never exercised: a source-defined
   inductive (`OuterState`), list constructors/recursors (`List.rec`/
   `casesOn` machinery), `Nat.mod`, `HMod`, and Bool chains over `&&`/`||`/`!`.
@@ -323,14 +323,18 @@ Phase D's remaining piece — the *theorem* side — is landed:
   registered from the export's own `inductive` blocks) and demand-driven
   IHs — thunks forced only where the kernel would reduce them, which turns
   the 32×32-grid `eraseDup` scan from quadratic to linear (2.3 s, not 20+
-  min). mm0-rs + mm0-c accept it (3 sorts, 34 term/def, 24 ax/thm).
+  min). mm0-rs + mm0-c accept it (3 sorts, 45 term/def, 39 ax/thm; the four
+  `swizzle_*` certificates were added later — see below).
 * **Trust split — pinned per def, not prose**: the emitter tags every
   `<x>_checked` in the artifact itself and counts the classes in the file
   header, so the trust story cannot rot away from the code. The split:
-  * `layout_certificate`: **3 structural / 5 grounded**. Structural:
+  * `layout_certificate`: **7 structural / 5 grounded**. Structural:
     `conflict_pair`, `image_too_small`, `grid_image_small` — scalar prim
     spines (and/or/not, eq, lt) whose reduction mm0-c checks step by step
-    via congruence, `prim_eval` bridges and grounded instances. Grounded:
+    via congruence, `prim_eval` bridges and grounded instances — plus the
+    four `swizzle_*` certificates (the generalized image-size family and the
+    rotation composition), whose `Nat.mod`/eq spines are structural too.
+    Grounded:
     `bijective`, `lookup_inverse`, `insert_existing`, `insert_new`,
     `row_even` — list computations (`nodup`/`all`/`map` over
     `brecOn` machinery) with no agent in the signature, evaluated to
@@ -405,7 +409,7 @@ changes:
 
 ```
 gap_certificate      structural=9 grounded=0 certificates=9
-layout_certificate   structural=3 grounded=5 certificates=8
+layout_certificate   structural=7 grounded=5 certificates=12
 ```
 
 The reasoning: a regression inside the encoder (an unfold that stops firing, a

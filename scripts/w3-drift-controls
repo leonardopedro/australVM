@@ -247,15 +247,15 @@ case_phase-d-trust-split-gap() {
         "$cw/mm0/gap_certificate.mm0"
     gate_run "$cw/g" AUSTRALVM_MM0_DIR="$cw/mm0" || true
     expect_fail "Phase D: gap_certificate pins its trust split (9 structural / 0 grounded)" "$cw/g" &&
-    expect_pass "Phase D: layout_certificate pins its trust split (3 structural / 5 grounded)" "$cw/g"
+    expect_pass "Phase D: layout_certificate pins its trust split (7 structural / 5 grounded)" "$cw/g"
 }
 
 case_phase-d-trust-split-layout() {
     mm0_copy "$cw/mm0"
-    sed -i 's/structural=3 grounded=5 certificates=8/structural=4 grounded=5 certificates=8/' \
+    sed -i 's/structural=7 grounded=5 certificates=12/structural=8 grounded=5 certificates=12/' \
         "$cw/mm0/layout_certificate.mm0"
     gate_run "$cw/g" AUSTRALVM_MM0_DIR="$cw/mm0" || true
-    expect_fail "Phase D: layout_certificate pins its trust split (3 structural / 5 grounded)" "$cw/g" &&
+    expect_fail "Phase D: layout_certificate pins its trust split (7 structural / 5 grounded)" "$cw/g" &&
     expect_pass "Phase D: gap_certificate pins its trust split (9 structural / 0 grounded)" "$cw/g"
 }
 

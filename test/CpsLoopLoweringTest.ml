@@ -411,6 +411,42 @@ let test_a_source_allocator_tile_executes _ =
   | exception Error.Austral_error e ->
       assert_failure ("the buffer fixture failed the frontend:\n" ^ error_text e)
 
+(* The refusal half of the call anchor: a buffer that *escapes* is not a tile.
+   Handing the pointer to another function — the recognizer's "a call that
+   hands the pointer out" — puts the elements behind a name the promotion does
+   not control, so the whole buffer stays a memory allocation. The recognizer
+   keeps a tile whole or not at all; this pins the refusal end of that, where
+   the allocation is visible and the plan claims no registers. *)
+let test_an_escaping_allocator_buffer_is_not_a_tile _ =
+  let aum =
+    tile_source ~imports:"Address, allocateBuffer"
+      [ "function peek(p: Address[Float64]): Float64 is\n\
+        \        return p[0];\n\
+         end;";
+        "function escaped(): Float64 is\n\
+        \        var t: Address[Float64] := allocateBuffer(4);\n\
+        \        t[0] := 1.5;\n\
+        \        return peek(t);\n\
+         end;" ]
+  in
+  match prepare_source aum with
+  | _, prepared ->
+      let json = HardwareBoundsGate.plan_json prepared.Compiler.prepared_mono in
+      assert_bool ("the escaping buffer was claimed as a tile: " ^ json)
+        (contains json "\"registers\":[]");
+      let (funcs, _) = Compiler_cps.compile_module_cps prepared.Compiler.prepared_mono in
+      let lowered =
+        match List.find_opt (fun (f: CpsGen.function_def) -> f.CpsGen.name = "escaped") funcs with
+        | Some f -> CpsGen.string_of_stmt f.CpsGen.body
+        | None -> assert_failure "no CPS function named escaped"
+      in
+      (* The refusal is a placement, not an error: the allocation is still
+         emitted, because a buffer that escapes really does need memory. *)
+      assert_bool ("the escaping buffer's allocation was dropped: " ^ lowered)
+        (contains lowered "monomorph_")
+  | exception Error.Austral_error e ->
+      assert_failure ("the escape fixture failed the frontend:\n" ^ error_text e)
+
 (* UL5's producer: the rows `scripts/refinement-ledger-rows` certifies.
 
    The producer is in `HardwareBoundsGate.refinement_rows_json` — it reports the
@@ -463,6 +499,38 @@ let test_the_refinement_rows_report_the_tile _ =
   assert_bool json (contains json "\"stack_max\":64");
   assert_bool json (contains json "\"steps\":");
   assert_bool json (contains json "\"depth\":")
+
+(* P6's other half: a host that declares no `StepMax` and no `StackMax` still
+   has a walk, so the row states the figures and puts `null` where the ceilings
+   would be. That is the case `scripts/refinement-ledger-rows` refuses to
+   state, and pinning it keeps "the host declared none" from drifting into a
+   default: a `null` that became `1024` would certify a budget nobody declared.
+   The arena ceiling is still there, so the group also shows the mixed case —
+   one half stated, two halves left out of the instance. *)
+let test_a_host_that_declares_no_bounds_states_none _ =
+  let open Stages.Mtast in
+  let decl =
+    MFunction
+      ( Id.fresh_decl_id (),
+        Identifier.make_ident "tileFn",
+        [],
+        MonoType.MonoDoubleFloat,
+        tile_body () )
+  in
+  let mono = MonoModule (Identifier.make_mod_name "Undeclared", [ decl ]) in
+  let rows = HardwareBoundsGate.refinement_rows_json ~compiler_arena:declared_arena mono in
+  let json = Yojson.Basic.to_string rows in
+  write_rows json "Undeclared";
+  assert_bool json (contains json "\"clause\":\"P6\"");
+  assert_bool json (contains json "\"cap\":65536");
+  assert_bool json (contains json "\"step_max\":null");
+  assert_bool json (contains json "\"stack_max\":null");
+  (* The figures are still the walk's, so the row is "no ceiling declared"
+     rather than "nothing measured". *)
+  assert_bool json (contains json "\"steps\":");
+  assert_bool json (contains json "\"depth\":");
+  assert_bool ("an absent ceiling was filled in: " ^ json)
+    (not (contains json "\"stack_max\":64"))
 
 (* P1's rows come from the loops whose count is a number: `for i from A to B`
    with literal endpoints runs `B - A + 1` times. The measure is one more than
@@ -1006,8 +1074,12 @@ let suite =
       >:: test_a_source_allocator_buffer_is_a_register_tile;
   "a source allocator tile executes"
       >:: test_a_source_allocator_tile_executes;
+      "an escaping allocateBuffer buffer is not a tile"
+      >:: test_an_escaping_allocator_buffer_is_not_a_tile;
       "the refinement rows report the tile's spans and the pass's three bounds"
       >:: test_the_refinement_rows_report_the_tile;
+      "a host with no StepMax or StackMax gets no bound stated"
+      >:: test_a_host_that_declares_no_bounds_states_none;
       "the refinement rows report a literal-bound loop's count"
       >:: test_the_refinement_rows_report_a_loop;
       "the refinement rows report a release's target edge"

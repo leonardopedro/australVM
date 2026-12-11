@@ -359,7 +359,7 @@ verify-invariants: 157 passed, 8 explained gap(s), 0 failed
   [gap]  W3: store_projection_toy has no approved statements (run scripts/mm0-comparator approve store_projection_toy, then commit mm0/approved/)
   [gap]  W3: liquid_split has no approved statements (run scripts/mm0-comparator approve liquid_split, then commit mm0/approved/)
 w3-pending: isa(193 stmt) liquid_split(91 stmt) slot_layout(23 stmt) store_projection(11 stmt) store_projection_toy(70 stmt)
-w3-approved: flux1d_certificate(100 stmt) gap_certificate(107 stmt) layout_certificate(69 stmt) linearity_certificate(67 stmt) linearity_certificate_spans(71 stmt) quasi_rh_7_8(3 stmt) quasi_rh_certificate(99 stmt) service_isolation_certificate(44 stmt)
+w3-approved: flux1d_certificate(100 stmt) gap_certificate(107 stmt) layout_certificate(102 stmt) linearity_certificate(67 stmt) linearity_certificate_spans(71 stmt) quasi_rh_7_8(3 stmt) quasi_rh_certificate(99 stmt) service_isolation_certificate(44 stmt)
   [pass] W3: the plan's §W3 stmts column matches what each artifact holds (5 row(s), 0 approved)
   [pass] W3: every pending §W3 row's artifact re-derives into a staging (5 row(s))
   [pass] W3: an approved §W3 row passes when the approved copy holds what it says
@@ -956,7 +956,7 @@ the artifact, so `mm0-c` checks them too.
   [pass] W3: slot_layout matches its approved statements
   [pass] W3: store_projection matches its approved statements
   [pass] W3: store_projection_toy matches its approved statements
-  w3-approved: flux1d_certificate(100 stmt) gap_certificate(107 stmt) isa(193 stmt) layout_certificate(69 stmt) linearity_certificate(67 stmt) linearity_certificate_spans(71 stmt) liquid_split(41 stmt) quasi_rh_7_8(3 stmt) quasi_rh_certificate(99 stmt) service_isolation_certificate(44 stmt) slot_layout(23 stmt) store_projection(11 stmt) store_projection_toy(70 stmt)
+  w3-approved: flux1d_certificate(100 stmt) gap_certificate(107 stmt) isa(193 stmt) layout_certificate(102 stmt) linearity_certificate(67 stmt) linearity_certificate_spans(71 stmt) liquid_split(41 stmt) quasi_rh_7_8(3 stmt) quasi_rh_certificate(99 stmt) service_isolation_certificate(44 stmt) slot_layout(23 stmt) store_projection(11 stmt) store_projection_toy(70 stmt)
   [pass] W3: the plan's §W3 stmts column matches what each artifact holds (5 row(s), 5 approved)
   [pass] W3: every pending §W3 row's artifact re-derives into a staging (0 row(s))
   [pass] W3: an approved §W3 row passes when the approved copy holds what it says
@@ -1228,11 +1228,11 @@ the artifact, so `mm0-c` checks them too.
   lands without this paragraph moving fails the run. Of 423 `check` statements,
   263 distinct texts remain once a trailing count parenthetical (`($n name(s))`,
   `($_w3_rows row(s), …)`, `(9 structural / 0 grounded)`) is dropped: it reports a
-  number, not a different claim. 35 of those 263 have a measured perturbed-tree
+  number, not a different claim. 37 of those 263 have a measured perturbed-tree
   run (`probes.tsv`, one whole-gate run each; a row may name a `gap` line or a
   per-artifact name rather than one of the 263 texts verbatim, which is why the
   row count is not the covered count), and   `scripts/check-census` reports
-  94 distinct texts with neither: `scripts/check-census -v` names them and they
+     92 distinct texts with neither: `scripts/check-census -v` names them and they
   are the CI, GPU, distributed-trace, proof-chain, LFI, bridging and packaging
   checks added by later plans, which this table has not absorbed. The count is
   quoted rather than rounded to zero because a check this table does not name is
@@ -3034,7 +3034,7 @@ Two things this pins down that a count could not:
   facts about the compiler — they are the model's, cited as such.
 - **The counts are gate-pinned, the names are not.** `verify-invariants` prints
   `w3-approved: flux1d_certificate(100 stmt) gap_certificate(107 stmt)
-  isa(193 stmt) layout_certificate(69 stmt) linearity_certificate(67 stmt)
+  isa(193 stmt) layout_certificate(102 stmt) linearity_certificate(67 stmt)
   linearity_certificate_spans(71 stmt) liquid_split(41 stmt) quasi_rh_7_8(3 stmt)
   quasi_rh_certificate(99 stmt) service_isolation_certificate(44 stmt)
   slot_layout(23 stmt) store_projection(11 stmt) store_projection_toy(70 stmt)`

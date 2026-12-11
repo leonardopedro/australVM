@@ -128,7 +128,7 @@ axiom net_isomorphism_step (t u cert: Term):
 --
 -- Source of record : timepiece/Layout.lean
 -- Kernel export    : unfer/prob_kernel/tests/fixtures/layout_bijective.ndjson
---   sha256 fda42b53b789d1c9a2976399ff161f4dec39dd32c86827ea495375ad005d294b  (lean4export 3.1.0, re-verified by nanoda
+--   sha256 9a692bae71822e83bdd2fef9af585e93b321f2440fc01316addbf0c91f2a57ac  (lean4export 3.1.0, re-verified by nanoda
 --   in unfer's prob_kernel suite)
 -- Target theory    : australVM/docs/cic.mm0 (embedded verbatim below)
 --
@@ -138,10 +138,10 @@ axiom net_isomorphism_step (t u cert: Term):
 -- by congruence + prim_eval + grounded instances; mm0-c checks every
 -- step against docs/cic.mm0.
 --
--- trust-split: structural=3 grounded=5 certificates=8
+-- trust-split: structural=7 grounded=5 certificates=12
 --
 -- Trust split (tagged on each def below — structural vs grounded):
---   3 structural: the net spine is checked by mm0-c step by step
+--   7 structural: the net spine is checked by mm0-c step by step
 --     (congruence teq_app, prim_eval bridges, grounded instances); its
 --     literal leaves — e.g. a List.length the kernel reduced — were
 --     evaluated by the emitter and cross-checked against the net's
@@ -157,11 +157,18 @@ axiom net_isomorphism_step (t u cert: Term):
 -- emitted arithmetic reads exactly like the certificate:
 --   teq (tint (teval 1 19875 555)) (tint 19320)   -- 19875 - 555
 term n0: nat; prefix n0: $0$ prec max;
+term n2: nat; prefix n2: $2$ prec max;
 term n3: nat; prefix n3: $3$ prec max;
+term n4: nat; prefix n4: $4$ prec max;
 term n5: nat; prefix n5: $5$ prec max;
+term n6: nat; prefix n6: $6$ prec max;
+term n8: nat; prefix n8: $8$ prec max;
 term n13: nat; prefix n13: $13$ prec max;
+term n15: nat; prefix n15: $15$ prec max;
 term n16: nat; prefix n16: $16$ prec max;
+term n30: nat; prefix n30: $30$ prec max;
 term n32: nat; prefix n32: $32$ prec max;
+term n64: nat; prefix n64: $64$ prec max;
 
 -- bijective_verified: Lean def `bijective_checked`, reduced to true by kernel rfl.
 --   grounded: body evaluated to its literal (trust split above).
@@ -195,6 +202,22 @@ def image_too_small_checked: Term = $ (tapp (tapp (tprim 13) (tapp (tapp (tprim 
 --   structural: net spine checked by mm0-c (trust split above).
 def grid_image_small_checked: Term = $ (tapp (tapp (tprim 3) (tint 16)) (tint 16)) $;
 
+-- swizzle_row_images_verified: Lean def `swizzle_row_images_checked`, reduced to true by kernel rfl.
+--   structural: net spine checked by mm0-c (trust split above).
+def swizzle_row_images_checked: Term = $ (tapp (tapp (tprim 13) (tapp (tapp (tprim 13) (tapp (tapp (tprim 13) (tapp (tapp (tprim 13) (tapp (tapp (tprim 13) (tapp (tapp (tprim 13) (tapp (tapp (tprim 13) ttrue) ttrue)) (tapp (tapp (tprim 13) ttrue) ttrue))) (tapp (tapp (tprim 5) (tapp (tapp (tentity 0) (tint 32)) (tint 2))) (tint 32)))) (tapp (tapp (tprim 13) (tapp (tapp (tprim 13) (tapp (tapp (tprim 13) ttrue) ttrue)) (tapp (tapp (tprim 13) ttrue) ttrue))) (tapp (tapp (tprim 5) (tapp (tapp (tentity 0) (tint 16)) (tint 2))) (tint 16))))) (tapp (tapp (tprim 13) (tapp (tapp (tprim 13) (tapp (tapp (tprim 13) ttrue) ttrue)) (tapp (tapp (tprim 13) ttrue) ttrue))) (tapp (tapp (tprim 5) (tapp (tapp (tentity 0) (tint 64)) (tint 4))) (tint 64))))) (tapp (tapp (tprim 13) (tapp (tapp (tprim 13) (tapp (tapp (tprim 13) ttrue) ttrue)) (tapp (tapp (tprim 13) ttrue) ttrue))) (tapp (tapp (tprim 5) (tapp (tapp (tentity 0) (tint 30)) (tint 6))) (tint 30))))) (tapp (tapp (tprim 13) (tapp (tapp (tprim 13) (tapp (tapp (tprim 13) ttrue) ttrue)) (tapp (tapp (tprim 13) ttrue) ttrue))) (tapp (tapp (tprim 5) (tapp (tapp (tentity 0) (tint 8)) (tint 2))) (tint 8)))) $;
+
+-- swizzle_grid_images_verified: Lean def `swizzle_grid_images_checked`, reduced to true by kernel rfl.
+--   structural: net spine checked by mm0-c (trust split above).
+def swizzle_grid_images_checked: Term = $ (tapp (tapp (tprim 13) (tapp (tapp (tprim 13) (tapp (tapp (tprim 13) (tapp (tapp (tprim 13) (tapp (tapp (tprim 13) (tapp (tapp (tprim 13) (tapp (tapp (tprim 13) ttrue) ttrue)) (tapp (tapp (tprim 13) ttrue) ttrue))) (tapp (tapp (tprim 5) (tapp (tapp (tentity 0) (tint 32)) (tint 2))) (tint 32)))) (tapp (tapp (tprim 13) (tapp (tapp (tprim 13) (tapp (tapp (tprim 13) ttrue) ttrue)) (tapp (tapp (tprim 13) ttrue) ttrue))) (tapp (tapp (tprim 5) (tapp (tapp (tentity 0) (tint 16)) (tint 2))) (tint 16))))) (tapp (tapp (tprim 13) (tapp (tapp (tprim 13) (tapp (tapp (tprim 13) ttrue) ttrue)) (tapp (tapp (tprim 13) ttrue) ttrue))) (tapp (tapp (tprim 5) (tapp (tapp (tentity 0) (tint 64)) (tint 4))) (tint 64))))) (tapp (tapp (tprim 13) (tapp (tapp (tprim 13) (tapp (tapp (tprim 13) ttrue) ttrue)) (tapp (tapp (tprim 13) ttrue) ttrue))) (tapp (tapp (tprim 5) (tapp (tapp (tentity 0) (tint 30)) (tint 2))) (tint 30))))) (tapp (tapp (tprim 13) (tapp (tapp (tprim 13) (tapp (tapp (tprim 13) ttrue) ttrue)) (tapp (tapp (tprim 13) ttrue) ttrue))) (tapp (tapp (tprim 5) (tapp (tapp (tentity 0) (tint 8)) (tint 2))) (tint 8)))) $;
+
+-- swizzle_rotations_verified: Lean def `swizzle_rotations_checked`, reduced to true by kernel rfl.
+--   structural: net spine checked by mm0-c (trust split above).
+def swizzle_rotations_checked: Term = $ (tapp (tapp (tprim 13) (tapp (tapp (tprim 13) ttrue) ttrue)) ttrue) $;
+
+-- swizzle_composition_verified: Lean def `swizzle_composition_checked`, reduced to true by kernel rfl.
+--   structural: net spine checked by mm0-c (trust split above).
+def swizzle_composition_checked: Term = $ (tapp (tapp (tprim 13) (tapp (tapp (tprim 13) (tapp (tapp (tprim 13) (tapp (tapp (tprim 5) (tapp (tapp (tentity 0) (tint 32)) (tint 2))) (tint 32))) ttrue)) (tapp (tapp (tprim 13) (tapp (tapp (tprim 5) (tapp (tapp (tentity 0) (tint 8)) (tint 2))) (tint 8))) ttrue))) ttrue) $;
+
 -- Ground evaluation of int64 redexes, via cic.mm0's prim_eval schema:
 --   prim_eval gives  teq redex (tint (teval op a b)); the bridge below
 --   grounds the uninterpreted `teval` at this instance (cic.mm0:
@@ -203,7 +226,12 @@ def grid_image_small_checked: Term = $ (tapp (tapp (tprim 3) (tint 16)) (tint 16
 axiom teval_ground_eq_0_0: $ teq (tint (teval 3 0 0)) ttrue $;
 axiom teval_ground_eq_16_16: $ teq (tint (teval 3 16 16)) ttrue $;
 axiom teval_ground_lt_0_32: $ teq (tint (teval 5 0 32)) ttrue $;
+axiom teval_ground_lt_4_8: $ teq (tint (teval 5 4 8)) ttrue $;
+axiom teval_ground_lt_5_30: $ teq (tint (teval 5 5 30)) ttrue $;
+axiom teval_ground_lt_8_16: $ teq (tint (teval 5 8 16)) ttrue $;
+axiom teval_ground_lt_15_30: $ teq (tint (teval 5 15 30)) ttrue $;
 axiom teval_ground_lt_16_32: $ teq (tint (teval 5 16 32)) ttrue $;
+axiom teval_ground_lt_16_64: $ teq (tint (teval 5 16 64)) ttrue $;
 
 -- Directly grounded redexes: bool-valued prims (cic.mm0's prim_eval
 -- codomain is tint), the unary not, and integer division — the agent
@@ -211,6 +239,12 @@ axiom teval_ground_lt_16_32: $ teq (tint (teval 5 16 32)) ttrue $;
 -- so Nat.div is a symbol-level application; its symbol table:
 --   tentity 0 = idiv (integer division)
 axiom ground_and_1_1: $ teq (tapp (tapp (tprim 13) ttrue) ttrue) ttrue $;
+axiom ground_idiv_16_2: $ teq (tapp (tapp (tentity 0) (tint 16)) (tint 2)) (tint 8) $;
+axiom ground_idiv_30_2: $ teq (tapp (tapp (tentity 0) (tint 30)) (tint 2)) (tint 15) $;
+axiom ground_idiv_30_6: $ teq (tapp (tapp (tentity 0) (tint 30)) (tint 6)) (tint 5) $;
+axiom ground_idiv_32_2: $ teq (tapp (tapp (tentity 0) (tint 32)) (tint 2)) (tint 16) $;
+axiom ground_idiv_64_4: $ teq (tapp (tapp (tentity 0) (tint 64)) (tint 4)) (tint 16) $;
+axiom ground_idiv_8_2: $ teq (tapp (tapp (tentity 0) (tint 8)) (tint 2)) (tint 4) $;
 
 pub theorem bijective_verified: $ teq bijective_checked ttrue $ = '(teq_refl);
 pub theorem lookup_inverse_verified: $ teq lookup_inverse_checked ttrue $ = '(teq_refl);
@@ -220,4 +254,8 @@ pub theorem conflict_pair_verified: $ teq conflict_pair_checked ttrue $ = '(teq_
 pub theorem row_even_verified: $ teq row_even_checked ttrue $ = '(teq_refl);
 pub theorem image_too_small_verified: $ teq image_too_small_checked ttrue $ = '(teq_trans (teq_app (teq_app teq_refl (teq_trans (teq_app (teq_app teq_refl teq_refl) teq_refl) (teq_trans prim_eval teval_ground_eq_16_16))) (teq_trans (teq_app (teq_app teq_refl teq_refl) teq_refl) (teq_trans prim_eval teval_ground_lt_16_32))) ground_and_1_1);
 pub theorem grid_image_small_verified: $ teq grid_image_small_checked ttrue $ = '(teq_trans (teq_app (teq_app teq_refl teq_refl) teq_refl) (teq_trans prim_eval teval_ground_eq_16_16));
+pub theorem swizzle_row_images_verified: $ teq swizzle_row_images_checked ttrue $ = '(teq_trans (teq_app (teq_app teq_refl (teq_trans (teq_app (teq_app teq_refl (teq_trans (teq_app (teq_app teq_refl (teq_trans (teq_app (teq_app teq_refl (teq_trans (teq_app (teq_app teq_refl (teq_trans (teq_app (teq_app teq_refl (teq_trans (teq_app (teq_app teq_refl teq_refl) teq_refl) ground_and_1_1)) (teq_trans (teq_app (teq_app teq_refl teq_refl) teq_refl) ground_and_1_1)) ground_and_1_1)) (teq_trans (teq_app (teq_app teq_refl (teq_trans (teq_app (teq_app teq_refl teq_refl) teq_refl) ground_idiv_32_2)) teq_refl) (teq_trans prim_eval teval_ground_lt_16_32))) ground_and_1_1)) (teq_trans (teq_app (teq_app teq_refl (teq_trans (teq_app (teq_app teq_refl (teq_trans (teq_app (teq_app teq_refl teq_refl) teq_refl) ground_and_1_1)) (teq_trans (teq_app (teq_app teq_refl teq_refl) teq_refl) ground_and_1_1)) ground_and_1_1)) (teq_trans (teq_app (teq_app teq_refl (teq_trans (teq_app (teq_app teq_refl teq_refl) teq_refl) ground_idiv_16_2)) teq_refl) (teq_trans prim_eval teval_ground_lt_8_16))) ground_and_1_1)) ground_and_1_1)) (teq_trans (teq_app (teq_app teq_refl (teq_trans (teq_app (teq_app teq_refl (teq_trans (teq_app (teq_app teq_refl teq_refl) teq_refl) ground_and_1_1)) (teq_trans (teq_app (teq_app teq_refl teq_refl) teq_refl) ground_and_1_1)) ground_and_1_1)) (teq_trans (teq_app (teq_app teq_refl (teq_trans (teq_app (teq_app teq_refl teq_refl) teq_refl) ground_idiv_64_4)) teq_refl) (teq_trans prim_eval teval_ground_lt_16_64))) ground_and_1_1)) ground_and_1_1)) (teq_trans (teq_app (teq_app teq_refl (teq_trans (teq_app (teq_app teq_refl (teq_trans (teq_app (teq_app teq_refl teq_refl) teq_refl) ground_and_1_1)) (teq_trans (teq_app (teq_app teq_refl teq_refl) teq_refl) ground_and_1_1)) ground_and_1_1)) (teq_trans (teq_app (teq_app teq_refl (teq_trans (teq_app (teq_app teq_refl teq_refl) teq_refl) ground_idiv_30_6)) teq_refl) (teq_trans prim_eval teval_ground_lt_5_30))) ground_and_1_1)) ground_and_1_1)) (teq_trans (teq_app (teq_app teq_refl (teq_trans (teq_app (teq_app teq_refl (teq_trans (teq_app (teq_app teq_refl teq_refl) teq_refl) ground_and_1_1)) (teq_trans (teq_app (teq_app teq_refl teq_refl) teq_refl) ground_and_1_1)) ground_and_1_1)) (teq_trans (teq_app (teq_app teq_refl (teq_trans (teq_app (teq_app teq_refl teq_refl) teq_refl) ground_idiv_8_2)) teq_refl) (teq_trans prim_eval teval_ground_lt_4_8))) ground_and_1_1)) ground_and_1_1);
+pub theorem swizzle_grid_images_verified: $ teq swizzle_grid_images_checked ttrue $ = '(teq_trans (teq_app (teq_app teq_refl (teq_trans (teq_app (teq_app teq_refl (teq_trans (teq_app (teq_app teq_refl (teq_trans (teq_app (teq_app teq_refl (teq_trans (teq_app (teq_app teq_refl (teq_trans (teq_app (teq_app teq_refl (teq_trans (teq_app (teq_app teq_refl teq_refl) teq_refl) ground_and_1_1)) (teq_trans (teq_app (teq_app teq_refl teq_refl) teq_refl) ground_and_1_1)) ground_and_1_1)) (teq_trans (teq_app (teq_app teq_refl (teq_trans (teq_app (teq_app teq_refl teq_refl) teq_refl) ground_idiv_32_2)) teq_refl) (teq_trans prim_eval teval_ground_lt_16_32))) ground_and_1_1)) (teq_trans (teq_app (teq_app teq_refl (teq_trans (teq_app (teq_app teq_refl (teq_trans (teq_app (teq_app teq_refl teq_refl) teq_refl) ground_and_1_1)) (teq_trans (teq_app (teq_app teq_refl teq_refl) teq_refl) ground_and_1_1)) ground_and_1_1)) (teq_trans (teq_app (teq_app teq_refl (teq_trans (teq_app (teq_app teq_refl teq_refl) teq_refl) ground_idiv_16_2)) teq_refl) (teq_trans prim_eval teval_ground_lt_8_16))) ground_and_1_1)) ground_and_1_1)) (teq_trans (teq_app (teq_app teq_refl (teq_trans (teq_app (teq_app teq_refl (teq_trans (teq_app (teq_app teq_refl teq_refl) teq_refl) ground_and_1_1)) (teq_trans (teq_app (teq_app teq_refl teq_refl) teq_refl) ground_and_1_1)) ground_and_1_1)) (teq_trans (teq_app (teq_app teq_refl (teq_trans (teq_app (teq_app teq_refl teq_refl) teq_refl) ground_idiv_64_4)) teq_refl) (teq_trans prim_eval teval_ground_lt_16_64))) ground_and_1_1)) ground_and_1_1)) (teq_trans (teq_app (teq_app teq_refl (teq_trans (teq_app (teq_app teq_refl (teq_trans (teq_app (teq_app teq_refl teq_refl) teq_refl) ground_and_1_1)) (teq_trans (teq_app (teq_app teq_refl teq_refl) teq_refl) ground_and_1_1)) ground_and_1_1)) (teq_trans (teq_app (teq_app teq_refl (teq_trans (teq_app (teq_app teq_refl teq_refl) teq_refl) ground_idiv_30_2)) teq_refl) (teq_trans prim_eval teval_ground_lt_15_30))) ground_and_1_1)) ground_and_1_1)) (teq_trans (teq_app (teq_app teq_refl (teq_trans (teq_app (teq_app teq_refl (teq_trans (teq_app (teq_app teq_refl teq_refl) teq_refl) ground_and_1_1)) (teq_trans (teq_app (teq_app teq_refl teq_refl) teq_refl) ground_and_1_1)) ground_and_1_1)) (teq_trans (teq_app (teq_app teq_refl (teq_trans (teq_app (teq_app teq_refl teq_refl) teq_refl) ground_idiv_8_2)) teq_refl) (teq_trans prim_eval teval_ground_lt_4_8))) ground_and_1_1)) ground_and_1_1);
+pub theorem swizzle_rotations_verified: $ teq swizzle_rotations_checked ttrue $ = '(teq_trans (teq_app (teq_app teq_refl (teq_trans (teq_app (teq_app teq_refl teq_refl) teq_refl) ground_and_1_1)) teq_refl) ground_and_1_1);
+pub theorem swizzle_composition_verified: $ teq swizzle_composition_checked ttrue $ = '(teq_trans (teq_app (teq_app teq_refl (teq_trans (teq_app (teq_app teq_refl (teq_trans (teq_app (teq_app teq_refl (teq_trans (teq_app (teq_app teq_refl (teq_trans (teq_app (teq_app teq_refl teq_refl) teq_refl) ground_idiv_32_2)) teq_refl) (teq_trans prim_eval teval_ground_lt_16_32))) teq_refl) ground_and_1_1)) (teq_trans (teq_app (teq_app teq_refl (teq_trans (teq_app (teq_app teq_refl (teq_trans (teq_app (teq_app teq_refl teq_refl) teq_refl) ground_idiv_8_2)) teq_refl) (teq_trans prim_eval teval_ground_lt_4_8))) teq_refl) ground_and_1_1)) ground_and_1_1)) teq_refl) ground_and_1_1);
 

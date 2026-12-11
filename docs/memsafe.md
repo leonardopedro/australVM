@@ -214,7 +214,7 @@ st_owned --e_unbor-> st_owned         (see §5.1)
 Every certificate is `run <timeline> st_idle st_idle`, derived by
 `run_cons` once per event with `run_nil` at the end. There is no grounded
 class: `-- trust-split: structural=17 grounded=0`. That is the sharpest
-difference from the Lean-side certificates, where 5 of 8 `layout_certificate`
+difference from the Lean-side certificates, where 5 of 12 `layout_certificate`
 definitions rest on the emitter's own evaluation; here the verifier checks
 every step, and the artifact says so.
 
