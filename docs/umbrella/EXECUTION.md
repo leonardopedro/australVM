@@ -4970,7 +4970,17 @@ and job (240 min) caps were sized from ~1000 s per case and four concurrent gate
 runs (~67 min of waves), and that sizing did not survive the runner: run
 `48598847243` (2026-12-10, the 14:37 slot) was killed at the 150 min step bound
 with the sweep still running and **no case refused** — the run carries no
-`make test-drift failed` annotation, only `timed out after 150 minutes`. The same
-19-case sweep is 69 min at `-j 4` on this host (the 2026-12-09 row), and the
-runner's 18-case green run was 1 h 43 m, so the caps are now 220 min (step) and
-280 min (job); the case bound stays 2400 s.
+`make test-drift failed` annotation, only `timed out after 150 minutes`.
+The measured step clocks say 150 min was enough for the sweep as it stood on
+2026-12-07 and is not enough now:
+run `47871210142` (green) spent 1 h 43 m 20 s in the step on 17
+`w3-drift-controls` cases + 9 read-only controls + `obj-drift-control` (~47 min
+of slack), while the 12-10 content (19 cases + 11 read-only +
+`w5-resample-drift-control` + `obj-drift-control`) was still running when the
+same bound killed it at 9013 s. The two red sweeps before it (`48477893319`,
+`48329908063`: 76.3 and 74.6 min) aborted on the old 900 s case bound, so they
+say nothing about sweep length. The w3 half alone is 69 min at `-j 4` on this
+host (the 2026-12-09 row). The current requirement is therefore a measured lower
+bound — more than 150 min, exact value unknown because no run has yet finished
+this content — so the caps are now 220 min (step) and 280 min (job); the case
+bound stays 2400 s.
