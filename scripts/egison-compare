@@ -1,0 +1,307 @@
+#!/usr/bin/env python3
+# Part of the Austral project, under the Apache License v2.0 with LLVM Exceptions.
+# See LICENSE file for details.
+#
+# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+"""E5's reference half: Sweet Egison differential checks and the timing ratio.
+
+`examples/egison/comparator/EgisonComparator.hs` implements the frozen
+`docs/data/egison/benchmark_manifest.json` workloads with sweet-egison's
+matchers (`List`, `Multiset`, `Set`) and `dfs`/`bfs`. This script is the job
+that runs it:
+
+  * differential: every checksum the comparator prints must equal the
+    manifest's frozen value, i.e. the reference implementation agrees with the
+    model that the Austral side was validated against. A mismatch is exit 1.
+  * timing: each workload is timed in its own process (`--iterations 1`), so a
+    sample is the first evaluation and cannot be served from a constant a
+    previous sample built. The script takes the median over `--samples` runs.
+  * ratio: with `--austral <report>`, the committed Austral-side report is read
+    and the Austral/Sweet ratio is reported per row with a geometric mean per
+    family and overall.
+
+The comparator is found from `--comparator`, `$EGISON_COMPARATOR`, or `PATH`.
+Build it with `nix build .#egison-comparator`, or enter the pinned shell with
+`nix develop .#egison`. Absent a comparator, the differential and ratio are
+reported as an explained `[gap]` (exit 0) unless `--require` is given, because a
+host without the pinned GHC is the normal PR case.
+
+Four manifest rows are `*_setup_*` (target construction, not a pattern match)
+and five are the editor family (not Egison); they are named as not comparable
+instead of being silently dropped.
+
+Usage:
+  scripts/egison-compare [--comparator PATH] [--manifest PATH]
+                         [--samples N] [--austral PATH] [--write PATH]
+                         [--require] [--quiet]
+"""
+
+import argparse
+import json
+import math
+import os
+import platform
+import shutil
+import statistics
+import subprocess
+import sys
+import time
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+DEFAULT_MANIFEST = os.path.join(ROOT, "docs", "data", "egison", "benchmark_manifest.json")
+
+
+def find_comparator(explicit):
+    if explicit:
+        return explicit if os.path.isfile(explicit) else None
+    env = os.environ.get("EGISON_COMPARATOR")
+    if env:
+        return env if os.path.isfile(env) else None
+    return shutil.which("egison-comparator")
+
+
+def load_manifest(path):
+    with open(path, encoding="utf-8") as handle:
+        return json.load(handle)
+
+
+def comparable_rows(manifest):
+    """Rule-side rows: a setup row builds a target, an editor row is not Egison."""
+    rows, skipped = [], {"setup": 0, "editor": 0}
+    for row in manifest["workloads"]:
+        kind = row["model"]["kind"]
+        if kind == "setup":
+            skipped["setup"] += 1
+        elif kind == "markup":
+            skipped["editor"] += 1
+        else:
+            rows.append(row)
+    return rows, skipped
+
+
+def parse_output(text):
+    """Rows of `id checksum rows min_us median_us` from the comparator."""
+    rows = {}
+    for line in text.splitlines():
+        if not line.strip() or line.startswith("#"):
+            continue
+        parts = line.split()
+        if len(parts) != 5:
+            continue
+        name, checksum, count, low, median = parts
+        rows[name] = {
+            "checksum": int(checksum),
+            "rows": int(count),
+            "min_us": float(low),
+            "median_us": float(median),
+        }
+    return rows
+
+
+def run_samples(comparator, samples, quiet):
+    """Median per workload over fresh processes, one timed evaluation each."""
+    collected = {}
+    for sample in range(samples):
+        result = subprocess.run(
+            [comparator, "--iterations", "1"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=1800,
+        )
+        if result.returncode != 0:
+            sys.stderr.write(result.stderr)
+            raise SystemExit(3)
+        for name, values in parse_output(result.stdout).items():
+            collected.setdefault(name, []).append(values)
+        if not quiet:
+            print("sample %d/%d ran" % (sample + 1, samples), file=sys.stderr)
+    median = {}
+    for name, runs in collected.items():
+        median[name] = medians(runs)
+    return median
+
+
+def medians(runs):
+    return {
+        "checksum": runs[0]["checksum"],
+        "rows": runs[0]["rows"],
+        "min_us": min(run["min_us"] for run in runs),
+        "median_us": statistics.median(run["median_us"] for run in runs),
+    }
+
+
+def read_austral(path):
+    """id -> median_ms from the committed `scripts/egison-bench` report."""
+    times = {}
+    with open(path, encoding="utf-8") as handle:
+        for line in handle:
+            if line.startswith("#") or not line.strip():
+                continue
+            cells = line.rstrip("\n").split("\t")
+            if cells[0] == "authoring" or len(cells) < 5:
+                continue
+            try:
+                times[cells[1]] = float(cells[4])
+            except ValueError:
+                continue
+    return times
+
+
+def geometric_mean(values):
+    if not values:
+        return None
+    return math.exp(sum(math.log(v) for v in values) / len(values))
+
+
+def report(rows, measured, austral):
+    """Print the differential verdict and, when possible, the ratios."""
+    failures = 0
+    ratios = {}
+    expected = {row["id"] for row in rows}
+    for extra in sorted(set(measured) - expected):
+        print("FAIL %s: the comparator printed a workload the manifest does not freeze" % extra)
+        failures += 1
+    print("%-22s %-12s %12s %8s %12s %10s" % ("id", "family", "sweet_us", "rows", "austral_ms", "ratio"))
+    for row in rows:
+        name = row["id"]
+        if name not in measured:
+            print("FAIL %s: the comparator printed no row" % name)
+            failures += 1
+            continue
+        got = measured[name]
+        if got["checksum"] != row["expected"]:
+            print(
+                "FAIL %s: manifest pins %r, sweet-egison computes %r"
+                % (name, row["expected"], got["checksum"])
+            )
+            failures += 1
+            continue
+        austral_ms = austral.get(name)
+        ratio = (austral_ms * 1000.0 / got["median_us"]) if austral_ms and got["median_us"] else None
+        if ratio is not None:
+            ratios.setdefault(row["family"], []).append(ratio)
+            ratios.setdefault("all", []).append(ratio)
+        # A workload under half a microsecond rounds to 0; its ratio is then a
+        # lower bound (any true time below 1 us gives at least this ratio), not
+        # a number to feed the geometric mean.
+        bound = (austral_ms * 1000.0) if austral_ms is not None and not got["median_us"] else None
+        print(
+            "%-22s %-12s %12.1f %8d %12s %10s"
+            % (
+                name,
+                row["family"],
+                got["median_us"],
+                got["rows"],
+                "%.3f" % austral_ms if austral_ms is not None else "-",
+                "%.1fx" % ratio if ratio is not None else (">%.0fx" % bound if bound is not None else "-"),
+            )
+        )
+    if measured and failures == 0:
+        print("\nall %d comparator checksums reproduce the frozen values" % len(rows))
+    if ratios:
+        print("\nAustral/Sweet ratio (geometric mean of per-row ratios):")
+        for family in sorted(ratios):
+            label = "overall" if family == "all" else family
+            print("  %-12s %.2fx over %d row(s)" % (label, geometric_mean(ratios[family]), len(ratios[family])))
+    elif measured:
+        print("\n[gap] E5 ratio: no Austral-side report given (--austral PATH); timings only.")
+    return failures
+
+
+def write_report(path, manifest_path, rows, measured, austral, manifest, samples):
+    facts = {
+        "date": time.strftime("%Y-%m-%d"),
+        "host": platform.node() or "unknown",
+        "machine": platform.machine(),
+        "python": platform.python_version(),
+    }
+    if os.path.exists(path):
+        print("refusing to overwrite %s (remove it first)" % path)
+        return 1
+    ratios = {}
+    lines = [
+        "# PLAN_egison.md E5, Sweet Egison side. Manifest: %s" % os.path.basename(manifest_path),
+        "# Comparator: sweet-egison %s, GHC %s, flags %s"
+        % (
+            manifest["comparator"]["sweet_egison"],
+            manifest["comparator"]["ghc"],
+            " ".join(manifest["comparator"]["flags"]),
+        ),
+        "# Samples: %d process-isolated first-evaluation runs per workload, median taken" % samples,
+        "# Host: %s %s, %s" % (facts["host"], facts["machine"], platform.platform()),
+        "# Date: %s" % facts["date"],
+        "id\tfamily\tchecksum\trows\tsweet_median_us\taustral_median_ms\tratio",
+    ]
+    for row in rows:
+        got = measured.get(row["id"])
+        if got is None:
+            continue
+        austral_ms = austral.get(row["id"])
+        ratio = (austral_ms * 1000.0 / got["median_us"]) if austral_ms and got["median_us"] else None
+        bound = (austral_ms * 1000.0) if austral_ms is not None and not got["median_us"] else None
+        if ratio is not None:
+            ratios.setdefault(row["family"], []).append(ratio)
+            ratios.setdefault("all", []).append(ratio)
+        lines.append(
+            "%s\t%s\t%d\t%d\t%.1f\t%s\t%s"
+            % (
+                row["id"],
+                row["family"],
+                got["checksum"],
+                got["rows"],
+                got["median_us"],
+                "%.3f" % austral_ms if austral_ms is not None else "-",
+                "%.4f" % ratio if ratio is not None else (">%.4f" % bound if bound is not None else "-"),
+            )
+        )
+    if ratios:
+        lines.append("")
+        lines.append("# Austral/Sweet geometric mean")
+        for family in sorted(ratios):
+            label = "overall" if family == "all" else family
+            lines.append("# %s\t%.4f\t%d" % (label, geometric_mean(ratios[family]), len(ratios[family])))
+    with open(path, "w", encoding="utf-8") as handle:
+        handle.write("\n".join(lines) + "\n")
+    return 0
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--comparator", help="comparator binary (default: $EGISON_COMPARATOR or PATH)")
+    parser.add_argument("--manifest", default=DEFAULT_MANIFEST)
+    parser.add_argument("--samples", type=int, default=5)
+    parser.add_argument("--austral", help="Austral-side report from scripts/egison-bench")
+    parser.add_argument("--write", help="write a comparator TSV report here")
+    parser.add_argument("--require", action="store_true", help="a missing comparator is exit 2")
+    parser.add_argument("--quiet", action="store_true")
+    args = parser.parse_args()
+
+    manifest = load_manifest(args.manifest)
+    comparator = find_comparator(args.comparator)
+    pin = manifest["comparator"]
+    if comparator is None:
+        print(
+            "[gap] E5 comparator: no egison-comparator on PATH, in $EGISON_COMPARATOR, "
+            "or at --comparator; build it with `nix build .#egison-comparator` "
+            "(sweet-egison %s, GHC %s, %s)"
+            % (pin["sweet_egison"], pin["ghc"], " ".join(pin["flags"]))
+        )
+        return 2 if args.require else 0
+
+    rows, skipped = comparable_rows(manifest)
+    measured = run_samples(comparator, max(1, args.samples), args.quiet)
+    austral = read_austral(args.austral) if args.austral else {}
+    failures = report(rows, measured, austral)
+    if args.write:
+        failures += write_report(args.write, args.manifest, rows, measured, austral, manifest, args.samples)
+    if skipped["setup"] or skipped["editor"]:
+        print(
+            "not comparable: %d setup row(s) build a target, %d editor row(s) are not Egison"
+            % (skipped["setup"], skipped["editor"])
+        )
+    return 1 if failures else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

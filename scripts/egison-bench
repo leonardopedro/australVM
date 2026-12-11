@@ -20,9 +20,11 @@ Two limits are reported rather than hidden:
     on every call. The manifest's `*_setup_*` entries measure that construction
     alone so the report can carry it; the plan's "build inputs outside the
     timer" is otherwise not expressible through this interface.
-  * The comparator half — Sweet Egison 0.1.2.1 on GHC 9.10.3 with `-O2`, and
-    the miniEgison data point — needs GHC, which this host does not have. No
-    ratio is reported; the run prints a `[gap]` line instead.
+  * The comparator half is `scripts/egison-compare`, which runs the flake-built
+    sweet-egison binary against the same manifest (differential) and against this
+    report (ratio). This script only says whether that binary is present, so the
+    Austral slice does not depend on a Haskell toolchain. The miniEgison data
+    point remains a reported gap.
 
 The editor family is measured through the same generated request module
 `scripts/mathed-replay` uses, so the five T5/T8 operations are timed on the
@@ -42,6 +44,7 @@ import importlib.util
 import json
 import os
 import platform
+import shutil
 import statistics
 import subprocess
 import sys
@@ -403,6 +406,14 @@ def authoring_costs(editor_paths):
     return costs
 
 
+def comparator_binary():
+    """The E5 reference binary, if this host has one (`nix build .#egison-comparator`)."""
+    path = os.environ.get("EGISON_COMPARATOR")
+    if path and os.path.isfile(path):
+        return path
+    return shutil.which("egison-comparator")
+
+
 def host_facts():
     return {
         "host": platform.node() or "unknown",
@@ -450,7 +461,12 @@ def write_report(path, rows, results, costs, failures, force):
         "#   manifest's *_setup_* rows measure that construction alone.",
         "# Host: %s %s, %s, %s CPUs" % (facts["host"], facts["machine"], facts["platform"], facts["cpus"]),
         "# Tree: australVM %s, %s" % (revision, facts["date"]),
-        "# Comparator: [gap] Sweet Egison 0.1.2.1 / GHC 9.10.3 absent; no ratio measured.",
+        (
+            "# Comparator: measured by scripts/egison-compare (sweet-egison 0.1.2.1, GHC 9.10.3); "
+            "run it with --austral %s for the ratio." % path
+            if comparator_binary()
+            else "# Comparator: [gap] Sweet Egison 0.1.2.1 / GHC 9.10.3 absent; no ratio measured."
+        ),
         "# egison_bench_failures=%d" % failures,
         "family\tid\tentry\titerations\tmedian_ms\tmin_ms\tmax_ms\texpected",
     ]
@@ -541,16 +557,23 @@ def main():
         for name, value in costs:
             print("authoring %-22s %.3f %s" % (name, value, "ms" if name == "editor_one_shot" else "us"))
 
-    print(
-        "\n[gap] E5 comparator: %s %s on GHC %s with %s is absent on this host; "
-        "the plan's AustralVM/Sweet ratio is not measured."
-        % (
-            manifest["comparator"]["sweet_egison"],
-            "and miniEgison",
-            manifest["comparator"]["ghc"],
-            " ".join(manifest["comparator"]["flags"]),
+    comparator = comparator_binary()
+    if comparator:
+        print(
+            "\nE5 comparator: %s is present; run scripts/egison-compare --austral <this report> "
+            "for the AustralVM/Sweet ratio." % comparator
         )
-    )
+    else:
+        print(
+            "\n[gap] E5 comparator: %s %s on GHC %s with %s is absent on this host; "
+            "the plan's AustralVM/Sweet ratio is not measured."
+            % (
+                manifest["comparator"]["sweet_egison"],
+                "and miniEgison",
+                manifest["comparator"]["ghc"],
+                " ".join(manifest["comparator"]["flags"]),
+            )
+        )
 
     if failures:
         print("\n%d benchmark failure(s)" % failures)

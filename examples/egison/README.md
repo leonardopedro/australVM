@@ -77,13 +77,46 @@ The measured Austral side is `docs/data/egison/2026-12-11-bench.tsv`
 the Fock rows time the already-ported consumers on a fixed six- or
 eight-operator string.
 
-Three limits are reported rather than hidden. `call` takes no arguments, so an
+Two limits are reported rather than hidden. `call` takes no arguments, so an
 entry rebuilds its input on every call — the manifest's `*_setup_*` rows
 measure that construction alone instead of claiming it sits outside the timer.
-The comparator half needs GHC 9.10.3 and Sweet Egison 0.1.2.1, which this host
-does not have, so the plan's AustralVM/Sweet ratio stays a reported gap. The
-fair-search family uses the list two-choice stream, because the set rule has no
-producer/stream cursor; that set variant is untested.
+The fair-search family uses the list two-choice stream, because the set rule has
+no producer/stream cursor; that set variant is untested.
+
+### Sweet Egison comparator
+
+`examples/egison/comparator/EgisonComparator.hs` is the reference half: the same
+23 rule-side workloads expressed with sweet-egison's `List`, `Multiset` and
+`Set` matchers and `dfs`/`bfs`. `flake.nix` builds it as
+`packages.egison-comparator` on the pinned toolchain (sweet-egison 0.1.2.1, GHC
+9.10.3, `-O2`), and `devShells.egison` carries it next to the harness:
+
+```sh
+nix build .#egison-comparator
+nix develop .#egison -c scripts/egison-compare \
+  --austral docs/data/egison/2026-12-11-bench.tsv
+```
+
+`scripts/egison-compare` fails when a checksum disagrees with the frozen
+manifest (the differential), samples each workload in a fresh process (the
+timing), and with an Austral-side report prints the per-row ratio and its
+geometric mean per family. `--require` makes a missing comparator exit 2, for a
+job that must not pass without it. The measured reference report is
+`docs/data/egison/2026-12-11-compare.tsv`: all 23 checksums agree, and the
+Austral/Sweet ratio is 6.9× overall — 16.7× on list scans, 11.5× on non-free
+collections, 3.2× on Fock and 1.4× on fair search. Fair search is the loss: the
+fixed BFS prefixes run 0.1–0.6× (Sweet is faster) while the first-result rows
+are ahead, so that family needs a profile before the milestone can claim it.
+
+Four caveats travel with those numbers. The Austral time includes the JIT
+server `call` round-trip and target construction, which flatters Austral on
+sub-millisecond rows. Sweet's fair-search rows enumerate the prime list while
+the rule scans the odd series with primality tests: the matched rows and order
+agree, the internal work does not. Sweet's `Set` treats equal values at
+different positions as distinct, so `set_repeat_400` supplies the 200 distinct
+values, matching the rule's dedup at construction. The editor rows are not
+Egison and are excluded, and miniEgison remains absent, so that secondary data
+point is still a gap.
 
 ## Calling one runner by hand
 

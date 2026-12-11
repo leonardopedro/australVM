@@ -5,14 +5,14 @@
   "notes": [
     "Inputs, sizes, strategy and result demand are fixed here; the benchmark harness recomputes every expected value from an independent Python model and refuses a drifted manifest before timing anything.",
     "The JIT server's `call` takes no arguments, so each entry rebuilds its target. The *_setup_* rows measure that construction alone; report them beside the timed row rather than pretending it is outside the timer.",
-    "The comparator half of E5 is unmeasured on this host: GHC 9.10.3 and Sweet Egison 0.1.2.1 are absent, so no ratio is reported."
+    "The comparator half is `examples/egison/comparator/EgisonComparator.hs`, built reproducibly as `packages.egison-comparator` in flake.nix (sweet-egison 0.1.2.1 on GHC 9.10.3, -O2). `scripts/egison-compare` checks its 23 rule-side checksums against this file and reports the Austral/Sweet ratio; four setup rows and five editor rows are not comparable."
   ],
   "comparator": {
     "sweet_egison": "0.1.2.1",
     "ghc": "9.10.3",
     "flags": ["-O2"],
     "mini_egison": "d72c4eeb39bda8fe19d81e90fb31871fc48a3582",
-    "status": "absent on this host — the plan's AustralVM/Sweet ratio is a reported gap, not a number"
+    "status": "built as `nix build .#egison-comparator`; differential and ratios recorded in docs/data/egison/2026-12-11-compare.tsv. miniEgison remains a reported gap."
   },
   "iterations": 5,
   "workloads": [
@@ -114,7 +114,7 @@
       "entry": "bd_dedup_200",
       "model": {"kind": "dedup_mod", "n": 200, "modulus": 100},
       "expected": 97261527,
-      "demand": "4950 distinct of 19900 rows (caller-side nub)"
+      "demand": "5050 distinct of 19900 rows (caller-side nub, self-pairs included)"
     },
     {
       "id": "unordered_dedup_400",
@@ -124,7 +124,7 @@
       "entry": "bd_dedup_400",
       "model": {"kind": "dedup_mod", "n": 400, "modulus": 200},
       "expected": 404013163,
-      "demand": "19900 distinct of 79800 rows (caller-side nub)"
+      "demand": "20100 distinct of 79800 rows (caller-side nub, self-pairs included)"
     },
     {
       "id": "perm2_200",
