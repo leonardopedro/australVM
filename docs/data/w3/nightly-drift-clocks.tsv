@@ -1,0 +1,6 @@
+date	rev	run	attempt	outcome	wall_s	note
+2026-12-07	0e89b8c69	47871210142	1	success	6200	green: 17 w3 cases + 9 read-only controls + obj-drift-control
+2026-12-09	e686449e3	48200449507	1	failed	4530	aborted on the old 900 s case bound; not a sweep-length measurement
+2026-12-09	ab192f917	48329908063	1	failed	4476	aborted on the old 900 s case bound; not a sweep-length measurement
+2026-12-10	7ae7c3d65	48477893319	1	failed	4576	aborted on the old 900 s case bound; not a sweep-length measurement
+2026-12-10	29387a0e4	48598847243	1	timed-out	9013	killed by the 150 min step bound with the sweep unfinished
