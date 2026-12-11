@@ -1,0 +1,22 @@
+--
+-- PLAN_egison.md's E4: the five velysterm T5/T8 editor rules as an Austral
+-- test adapter. The caller keeps the wire format (`{op, body}` in,
+-- `{markup}` out), tokenisation and formatting, as E4 requires; this module
+-- receives the pre-sliced body as `Egison.Core` target cells and prints the
+-- rewritten cell sequence.
+--
+-- SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+import Egison.Core (
+    Target
+);
+
+module Egison.MathedAdapter is
+    """
+    Run one editor rule over a pre-sliced body and print the result cells, one
+    `Int64` per line, in the encoded form `scripts/mathed-replay` documents.
+    Op codes: 1 `rewrite`, 2 `rewrite/assoc`, 3 `rewrite/distrib`,
+    4 `select`, 5 `select/pattern`. Returns 0 so the JIT server prints a
+    `RESULT` line after the payload.
+    """
+    function render(op: Int64, cells: Target, count: Index): Int64;
+end module.

@@ -1,0 +1,380 @@
+#!/usr/bin/env python3
+# Part of the Austral project, under the Apache License v2.0 with LLVM Exceptions.
+# See LICENSE file for details.
+#
+# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+"""Replay velysterm's five T5/T8 editor goldens through the Austral adapter.
+
+PLAN_egison.md's E4 asks that the five editor rules be ported to a test adapter
+using the existing request format, and that all five velysterm goldens replay
+byte-for-byte. The upstream wire format is `{op, body}` in and `{markup}` out
+(`../velysterm/tools/mathed_rules/README.md`): the caller tokenises the body,
+the rule computes the markup, and the caller formats the response. This script
+is that caller. It reads the committed fixtures in
+`examples/egison/mathed_goldens/`, encodes each body as `Egison.Core` target
+cells, compiles `examples/egison/MathedAdapter` once with a generated request
+module whose five zero-argument entries carry the fixtures, calls them in one
+JIT process, decodes the printed cells back to markup, and compares the full
+response bytes with the golden's `expected` (or the `{"markup":…}` response its
+`markup` field implies).
+
+Cell encoding (a second copy lives in `examples/egison/MathedAdapter.aum`):
+
+  * a real token is `name_id * 4 + dagger * 2 + contracted`, with
+    `name_id >= 0`; `dagger` is the `†` suffix and `contracted` is the
+    `⟨name⟩` cell `rewrite` produces;
+  * the reserved operator tokens are negative: `(` -1, `)` -2, `+` -3,
+    `-` -4, `*` -5, `/` -6, which makes Haskell's `isParenOrOp` `cell < 0`;
+  * a `select` statement is the three cells `(name, form, inner)`, with form 1
+    for `self(<inner>)`, 2 for `compute(<inner>)` and 0 otherwise.
+
+The fixtures are copied under `examples/egison/mathed_goldens/` so this runs in
+CI, where the sibling velysterm checkout is absent. `SHA256SUMS` pins the
+copies, so editing one to match new adapter output is a refusal rather than a
+silent re-recording; when the sibling is present, the copies are also
+re-checked against it and the current revision is printed, so a fixture change
+upstream is visible.
+"""
+
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+GOLDENS = os.path.join(ROOT, "examples", "egison", "mathed_goldens")
+SIBLING_TESTS = os.path.join(
+    os.path.dirname(ROOT), "velysterm", "tools", "mathed_rules", "tests"
+)
+SIBLING_REPO = os.path.dirname(os.path.dirname(SIBLING_TESTS))
+
+RESERVED = {"(": -1, ")": -2, "+": -3, "-": -4, "*": -5, "/": -6}
+LITERAL = {value: key for key, value in RESERVED.items()}
+OP_CODES = {
+    "rewrite": 1,
+    "rewrite/assoc": 2,
+    "rewrite/distrib": 3,
+    "select": 4,
+    "select/pattern": 5,
+}
+SELECT_OPS = ("select", "select/pattern")
+
+
+def json_markup(markup):
+    """The byte form `MathedRules.hs`'s `jsonEscape` produces for `markup`."""
+    escaped = markup.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
+    return '{"markup":"' + escaped + '"}'
+
+
+def load_fixture(path):
+    """Return (name, op, body, expected response bytes) for one fixture."""
+    with open(path, encoding="utf-8") as handle:
+        data = json.load(handle)
+    if "input" in data:
+        request = json.loads(data["input"])
+        return (
+            os.path.basename(path),
+            request["op"],
+            request["body"],
+            data["expected"],
+        )
+    return (
+        os.path.basename(path),
+        data["op"],
+        data["body"],
+        json_markup(data["markup"]),
+    )
+
+
+class Names:
+    """The per-fixture token table the cells index into."""
+
+    def __init__(self):
+        self.values = []
+        self.ids = {}
+
+    def intern(self, name):
+        if name not in self.ids:
+            self.ids[name] = len(self.values)
+            self.values.append(name)
+        return self.ids[name]
+
+
+def encode(op, body, names):
+    if op in SELECT_OPS:
+        cells = []
+        for statement in body.split(";"):
+            name, _, value = statement.partition(":")
+            name = name.strip()
+            value = value.strip()
+            form, inner = 0, -1
+            for prefix, code in (("self(", 1), ("compute(", 2)):
+                if value.startswith(prefix) and value.endswith(")"):
+                    form = code
+                    # Exactly `prefix ++ name ++ ")"`, as the Haskell value
+                    # pattern is: `self( a )` does not select, so the
+                    # interior is kept verbatim (no trimming).
+                    inner = names.intern(value[len(prefix) : -1])
+            cells.extend([names.intern(name), form, inner])
+        return cells
+    cells = []
+    for token in body.split(","):
+        token = token.strip()
+        if token in RESERVED:
+            cells.append(RESERVED[token])
+        else:
+            dagger = token.endswith("†")
+            name = token[:-1].strip() if dagger else token
+            cells.append(names.intern(name) * 4 + (2 if dagger else 0))
+    return cells
+
+
+def entry_name(op):
+    return "ma_" + op.replace("/", "_")
+
+
+def generate_module(cases):
+    """One request module holding a zero-argument entry per fixture."""
+    lines = [
+        "-- Generated by scripts/mathed-replay from examples/egison/mathed_goldens.",
+        "-- Do not edit: the replay regenerates it in a scratch directory.",
+        "import Egison.Core (",
+        "    Target,",
+        "    allocate,",
+        "    put,",
+        "    release",
+        ");",
+        "import Egison.MathedAdapter (",
+        "    render",
+        ");",
+        "",
+        "module body Egison.MathedRequest is",
+    ]
+    for _, op, _, cells in cases:
+        lines.append("    function %s(): Int64 is" % entry_name(op))
+        lines.append("        var cells: Target := allocate(%d);" % max(len(cells), 1))
+        for index, cell in enumerate(cells):
+            value = str(cell) if cell >= 0 else "(0 - %d)" % -cell
+            lines.append("        put(cells, %d, %s : Int64);" % (index, value))
+        lines.append(
+            "        let answer: Int64 := render(%d, cells, %d);"
+            % (OP_CODES[op], len(cells))
+        )
+        lines.append("        release(cells);")
+        lines.append("        return answer;")
+        lines.append("    end;")
+        lines.append("")
+    lines.append("end module body.")
+    return "\n".join(lines) + "\n"
+
+
+def decode(op, cells, names):
+    if op in SELECT_OPS:
+        return ";".join(names.values[cell // 4] for cell in cells)
+    tokens = []
+    for cell in cells:
+        if cell < 0:
+            tokens.append(LITERAL[cell])
+        else:
+            name = names.values[cell // 4]
+            tokens.append("⟨%s⟩" % name if cell % 2 else name)
+    return " ".join(tokens)
+
+
+def run_adapter(cases):
+    """Compile the adapter once and return each entry's printed cells."""
+    generated = tempfile.mkdtemp(prefix="mathed-replay-")
+    cert_dir = tempfile.mkdtemp(prefix="mathed-hw-")
+    try:
+        module = os.path.join(generated, "MathedRequest.aum")
+        with open(module, "w", encoding="utf-8") as handle:
+            handle.write(generate_module(cases))
+        command = [
+            "./austral",
+            "compile",
+            "stdlib/egison/Core.aui,stdlib/egison/Core.aum",
+            "examples/egison/MathedAdapter.aui,examples/egison/MathedAdapter.aum",
+            module,
+            "--target-type=tc",
+            "--jit-server",
+            "--allow-all",
+        ]
+        script = "".join(
+            "call %s\n" % entry_name(op) for _, op, _, _ in cases
+        ) + "exit\n"
+        env = dict(os.environ)
+        env["AUSTRAL_HW_CERT_DIR"] = cert_dir
+        env["LD_LIBRARY_PATH"] = os.pathsep.join(
+            [
+                ROOT,
+                os.path.join(ROOT, "safestos", "cranelift", "target", "release"),
+            ]
+            + ([env["LD_LIBRARY_PATH"]] if env.get("LD_LIBRARY_PATH") else [])
+        )
+        result = subprocess.run(
+            command,
+            input=script.encode(),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            cwd=ROOT,
+            env=env,
+            timeout=300,
+        )
+        if result.returncode != 0:
+            return None, result.stderr.decode("utf-8", "replace")
+        return split_responses(result.stdout.decode("utf-8", "replace")), ""
+    finally:
+        shutil.rmtree(generated, ignore_errors=True)
+        shutil.rmtree(cert_dir, ignore_errors=True)
+
+
+def split_responses(output):
+    """One cell list per `call`, split on the server's `RESULT`/`ERROR` lines."""
+    responses = []
+    cells = []
+    started = False
+    for line in output.splitlines():
+        if line.startswith("READY"):
+            started = True
+            continue
+        if not started:
+            continue
+        if line.startswith("RESULT"):
+            responses.append(cells)
+            cells = []
+        elif line.startswith("ERROR"):
+            raise RuntimeError(line)
+        elif line.strip():
+            cells.append(int(line))
+    return responses
+
+
+def check_sums():
+    """Hold the copies to `SHA256SUMS`, so a locally edited fixture is refused.
+
+    The fixture is its own oracle: a hand edit would otherwise replay as a new
+    expectation instead of a mismatch. Updating the pin is the deliberate act
+    (with the `REVISION` note), the same shape as the repo's other goldens.
+    """
+    failures = 0
+    pinned = {}
+    with open(os.path.join(GOLDENS, "SHA256SUMS"), encoding="utf-8") as handle:
+        for line in handle:
+            digest, name = line.split()
+            pinned[name] = digest
+    for name, digest in sorted(pinned.items()):
+        path = os.path.join(GOLDENS, name)
+        if not os.path.isfile(path):
+            print("FAIL %s: pinned in SHA256SUMS but missing" % name)
+            failures += 1
+            continue
+        with open(path, "rb") as handle:
+            actual = hashlib.sha256(handle.read()).hexdigest()
+        if actual != digest:
+            print("FAIL %s: sha256 %s, pinned %s" % (name, actual, digest))
+            failures += 1
+        else:
+            print("ok   %s matches SHA256SUMS" % name)
+    return failures
+
+
+def check_copies():
+    """Report the sibling revision, and fail when a copy no longer matches it."""
+    if not os.path.isdir(SIBLING_TESTS):
+        print(
+            "note: ../velysterm is absent, so the copies were not re-checked "
+            "against upstream (revision recorded in "
+            "examples/egison/mathed_goldens/REVISION)"
+        )
+        return 0
+    revision = subprocess.run(
+        ["git", "-C", SIBLING_REPO, "rev-parse", "HEAD"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    if revision.returncode == 0:
+        print("ok   velysterm revision %s" % revision.stdout.strip())
+    failures = 0
+    for name in sorted(os.listdir(GOLDENS)):
+        if not name.endswith(".json"):
+            continue
+        source = os.path.join(SIBLING_TESTS, name)
+        if not os.path.isfile(source):
+            print("FAIL %s: upstream no longer holds this fixture" % name)
+            failures += 1
+            continue
+        with open(os.path.join(GOLDENS, name), "rb") as handle:
+            copy = handle.read()
+        with open(source, "rb") as handle:
+            upstream = handle.read()
+        if copy != upstream:
+            print("FAIL %s: copy differs from %s" % (name, source))
+            failures += 1
+        else:
+            print("ok   %s matches upstream" % name)
+    return failures
+
+
+def main():
+    if not os.path.isfile("./austral") or not os.path.isfile(
+        "safestos/cranelift/target/release/libaustral_cranelift_bridge.so"
+    ):
+        print(
+            "[gap] mathed-replay: need ./austral and the bridge "
+            "(safestos/cranelift/target/release/libaustral_cranelift_bridge.so)"
+        )
+        return 0
+
+    failures = check_sums() + check_copies()
+    paths = sorted(
+        os.path.join(GOLDENS, name)
+        for name in os.listdir(GOLDENS)
+        if name.endswith(".json")
+    )
+    if len(paths) != 5:
+        print("FAIL mathed_goldens: expected five fixtures, found %d" % len(paths))
+        return 1
+
+    cases = []
+    names_by_op = []
+    for path in paths:
+        name, op, body, expected = load_fixture(path)
+        if op not in OP_CODES:
+            print("FAIL %s: unknown op %r" % (name, op))
+            return 1
+        names = Names()
+        cases.append((name, op, expected, encode(op, body, names)))
+        names_by_op.append(names)
+
+    responses, error = run_adapter(cases)
+    if responses is None:
+        print("FAIL mathed-replay: %s" % error.strip())
+        return 1
+    if len(responses) != len(cases):
+        print(
+            "FAIL mathed-replay: expected %d responses, got %d"
+            % (len(cases), len(responses))
+        )
+        return 1
+
+    for (name, op, expected, _), cells, names in zip(cases, responses, names_by_op):
+        got = json_markup(decode(op, cells, names))
+        if got == expected:
+            print("ok   %s → %s" % (name, got))
+        else:
+            print("FAIL %s: expected %s, got %s" % (name, expected, got))
+            failures += 1
+
+    if failures:
+        print("\n%d editor-golden failure(s)" % failures)
+        return 1
+    print("\nall five velysterm editor goldens replay byte-for-byte")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

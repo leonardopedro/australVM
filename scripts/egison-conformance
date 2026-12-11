@@ -37,6 +37,12 @@ rewrite (swap the first violation, delete an equal-mode pair, contract a
 multiset pair) stays in the caller; the ordered events are `normalOrder'` and
 `wickContractions` transcribed, so a ported consumer is checked against the
 same oracle as the rules it consumes.
+
+E4's other half, the five velysterm T5/T8 editor rules, is replayed by
+`scripts/mathed-replay`: it encodes each golden body as target cells, runs
+`examples/egison/MathedAdapter` once, and compares the response bytes with the
+committed fixture. Its failures are this suite's failures, so the gate's one
+Egison conformance line covers both halves.
 """
 
 import os
@@ -602,6 +608,24 @@ def plan_pin(pattern):
     return int(found[0])
 
 
+def run_mathed_replay():
+    """E4's editor goldens, through their own adapter and harness."""
+    replay = os.path.join(ROOT, "scripts", "mathed-replay")
+    result = subprocess.run(
+        [sys.executable, replay],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        cwd=ROOT,
+        timeout=300,
+    )
+    for line in result.stdout.decode("utf-8", "replace").splitlines():
+        print(line)
+    if result.returncode != 0:
+        print(result.stderr.decode("utf-8", "replace").strip())
+        return 1
+    return 0
+
+
 def main():
     failures = 0
     for rule, runner, functions in CASES:
@@ -636,6 +660,7 @@ def main():
             failures += 1
         else:
             print("ok   plan.demand[%s] = %d (pinned in PLAN_egison.md)" % (name, pinned))
+    failures += run_mathed_replay()
     if failures:
         print("\n%d conformance failure(s)" % failures)
         return 1

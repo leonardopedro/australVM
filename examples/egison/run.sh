@@ -32,5 +32,5 @@ echo "# typecheck the minimal JIT entry point"
     examples/egison/AdjacentPairJit.aui,examples/egison/AdjacentPairJit.aum \
     --target-type=tc
 
-echo "# differential conformance (eight JIT processes)"
+echo "# differential conformance (ten rule processes, then the editor-golden replay)"
 scripts/egison-conformance
