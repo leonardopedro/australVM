@@ -81,8 +81,8 @@
 -- capture this file was generated from. A stale digest means the
 -- comment describes files that have changed, and the gate fails.
 -- cites: mm0/proof_chain/native/add.capture sha256=e857a235efbf31286f361b638ae603989de3d3ea0adc7c1e6c38b39df7bde83c
--- cites: mm0/clif.mm0 sha256=64c9b662373926d046e0b209a669a631e248a1caf930514cbb32cf0f2aa55d39
--- cites: mm0/isa.mm0 sha256=296a5a65095680245e1bff584c192ffbc2950dc38e5ff47bbf80b434fd209870
+-- cites: mm0/clif.mm0 sha256=b26c89354212442e66f00d9254d824ddfc5d53fa491e8777e69752295b83f10b
+-- cites: mm0/isa.mm0 sha256=61eebfc3b3d19ff254940394f6ea1ef71c618daf399ce8f920b036018f261c66
 --
 -- MODEL. The arithmetic core is specified and *proved* in
 -- `mm0/proof_chain/native/X86Arith.lean` (sha256=a2ff52767659f5683da0584457ef06f004c86ca1aa60156422b2798deb0b9d13),
