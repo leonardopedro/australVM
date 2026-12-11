@@ -32,9 +32,14 @@
 # Exit 0 = every shape holds; 1 = one regressed (the message names which);
 # 2 = a tool this needs is absent, which `verify-invariants` reports as an
 # explained gap rather than a pass.
+#
+# `CI_LOGS_SELFTEST_ROOT` replays a *different* root's `scripts/ci-logs`, which
+# is how `scripts/selftest-mutation-control` runs these pins against a mutated
+# copy: a pin that no longer measures the reader must go red there.
 set -u
 
-root="$(cd "$(dirname "$0")/.." && pwd)"
+root="${CI_LOGS_SELFTEST_ROOT:-$(cd "$(dirname "$0")/.." && pwd)}"
+root="$(cd "$root" && pwd)"
 script="$root/scripts/ci-logs"
 repo=leonardopedro/australVM
 dead_proxy='http://127.0.0.1:9'
