@@ -1,0 +1,22 @@
+{
+  "module": "PcnlSupport",
+  "kind": "Declaration Error",
+  "text": [
+    { "type": "text", "content": "The interface declaration for " },
+    { "type": "code", "content": "admitTrain" },
+    { "type": "text", "content": " and its implementation " },
+    { "type": "text", "content": "have different return types" }
+  ],
+  "span": {
+    "filename": "test-programs/suites/043-pcnl-aui/002-testsplit-leak-refused/PcnlSupport.aui",
+    "startp": { "line": 21, "column": 52 },
+    "end": { "line": 22, "column": 52 }
+  },
+  "context": [
+    [ 19, "    end;" ],
+    [ 20, "" ],
+    [ 21, "    pragma Liquid_Requires(Contract => \"train > 0\");" ],
+    [ 22, "    function admitTrain(train: Int64): EvidencePool;" ],
+    [ 23, "end module." ]
+  ]
+}

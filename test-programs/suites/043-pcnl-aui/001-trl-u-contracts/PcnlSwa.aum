@@ -1,0 +1,46 @@
+module body PcnlSwa is
+    """
+    The checkpoint records its provenance verbatim. `average` is only
+    implementable because `BasinId` and `Window` are distinct types: a caller
+    cannot silently average across basins, since the basin argument is not the
+    window argument.
+    """
+    record BasinId: Free is
+        id: Int64;
+    end;
+
+    record Window: Free is
+        count: Int64;
+    end;
+
+    record SwaAverage: Free is
+        basin: BasinId;
+        window: Window;
+        spacing: Int64;
+        snapshots: Int64;
+    end;
+
+    pragma Liquid_Requires(Contract => "n > 0");
+    function basin(n: Int64): BasinId is
+        return BasinId(id => n);
+    end;
+
+    pragma Liquid_Requires(Contract => "n > 0");
+    function window(n: Int64): Window is
+        return Window(count => n);
+    end;
+
+    pragma Liquid_Requires(Contract => "spacing > 0 && snapshots > 0");
+    function average(b: BasinId, w: Window, spacing: Int64, snapshots: Int64): SwaAverage is
+        -- The checkpoint carries the basin and the window as their own types,
+        -- so their payloads never have to be unpacked into interchangeable
+        -- `Int64`s: that interchange is the mistake fixture 004 makes.
+        return SwaAverage(basin => b, window => w, spacing => spacing, snapshots => snapshots);
+    end;
+
+    pragma Liquid_Requires(Contract => "observed == declared");
+    pragma Liquid_Ensures(Contract => "result == declared");
+    function aligned(observed: Int64, declared: Int64): Int64 is
+        return declared;
+    end;
+end module body.

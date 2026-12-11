@@ -23,11 +23,19 @@
 # The sweep's step bound was 150 min and cut a healthy sweep: run 48598847243
 # (2026-12-10, the 14:37 slot) was killed at 150 min with the sweep still
 # running and no case refused — the run carries no `make test-drift failed`
-# annotation, only `timed out after 150 minutes`. The same 19-case sweep is
-# 69 min at `-j 4` on the development host (2026-12-09 row in
-# `docs/data/w3/drift-timings.tsv`) and the runner's 18-case green run was
-# 1 h 43 m, so the runner is ~1.5-2x slower and the step needs more than 150
-# min; 220 min leaves the ~25 min build inside the 280 min job.
+# annotation, only `timed out after 150 minutes`. Measured step clocks
+# (`/actions/runs/<id>/jobs`, step `make test-drift`): the green run
+# `47871210142` (2026-12-07) spent 1 h 43 m 20 s on 17 `w3-drift-controls`
+# cases + 9 read-only controls + `obj-drift-control`, so 150 min held for that
+# content with ~47 min of slack; the 12-10 sweep (19 cases + 11 read-only +
+# `w5-resample-drift-control` + `obj-drift-control`) was still running when the
+# same bound killed it at 9013 s. The two earlier red sweeps (`48477893319`,
+# `48329908063`: 76.3 and 74.6 min) aborted on the old 900 s case bound and so
+# measure nothing about sweep length. The w3 half alone is 69 min at `-j 4` on
+# the development host (2026-12-09 row in `docs/data/w3/drift-timings.tsv`), so
+# the step was too small by measurement, and the current requirement is a
+# lower bound (> 150 min, exact value unmeasured since no run has finished this
+# content); 220 min leaves the ~25 min build inside the 280 min job.
 #
 # Two slots, twelve hours apart, at :17 and :37 rather than :00. GitHub's
 # `schedule` event is delayed "during periods of high loads … the start of every

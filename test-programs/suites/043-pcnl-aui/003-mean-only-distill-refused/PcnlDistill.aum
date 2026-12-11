@@ -1,0 +1,13 @@
+module body PcnlDistill is
+    -- The implementation certifies from the mean alone: it has a dimension and
+    -- no spread. That is the collapse the Rust leg refuses, here caught earlier
+    -- — the value it would return is not a `SpreadCert` at all.
+    record MeanTarget: Free is
+        dim: Int64;
+    end;
+
+    pragma Liquid_Requires(Contract => "spreadNum > 0 && spreadDen > 0");
+    function certify(dim: Int64, spreadNum: Int64, spreadDen: Int64): MeanTarget is
+        return MeanTarget(dim => dim);
+    end;
+end module body.
