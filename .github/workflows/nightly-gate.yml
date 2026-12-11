@@ -16,8 +16,9 @@
 # and `umbrella-cross-target` keeps its own job there.
 #
 # Bounds: `W3_DRIFT_CASE_TIMEOUT` (2400 s) per gate run inside the sweep names
-# the stuck case, the sweep's step 220 min / job 280 min, and the lane job 180
-# min. The case bound was 900 s and cut healthy runs: run 48477893319
+# the stuck case, the sweep's step 310 min / job 360 min (the GitHub-hosted job
+# ceiling), and the lane job 180 min. The case bound was 900 s and cut healthy
+# runs: run 48477893319
 # (2026-12-10) failed 13 cases with "produced no summary line" after the same
 # gate, run with a raised bound on a 2-core host, finished and held at 953 s.
 # The sweep's step bound was 150 min and cut a healthy sweep: run 48598847243
@@ -33,9 +34,18 @@
 # `48329908063`: 76.3 and 74.6 min) aborted on the old 900 s case bound and so
 # measure nothing about sweep length. The w3 half alone is 69 min at `-j 4` on
 # the development host (2026-12-09 row in `docs/data/w3/drift-timings.tsv`), so
-# the step was too small by measurement, and the current requirement is a
-# lower bound (> 150 min, exact value unmeasured since no run has finished this
-# content); 220 min leaves the ~25 min build inside the 280 min job.
+# the step was too small by measurement.
+#
+# 220 min was tried and was cut as well: run 48734993198 (2026-12-11, the 02:17
+# slot, delivered 07:16Z) was killed at 13212 s (220.2 min) with the sweep still
+# running — again only `timed out after 220 minutes`, no `make test-drift
+# failed` annotation, so no case refused. The requirement is therefore above
+# 220 min and its exact value is still unmeasured, because no run has finished
+# this content; the caps are now 310 min (step) and 360 min (job), which is the
+# ceiling GitHub-hosted job timeouts allow, with the measured ~29 min build
+# still inside it. If 310 min is cut too, the sweep is longer than one hosted
+# job and has to be split, not raised. That 02:17 run predates the logs below,
+# so it left no per-case transcript; the next kill will have one.
 #
 # So the step measures itself instead of being estimated: it appends one row per
 # attempt to `docs/data/w3/nightly-drift-clocks.tsv` (date, rev, run, attempt,
@@ -84,7 +94,7 @@ concurrency:
 jobs:
   drift-controls:
     runs-on: ubuntu-latest
-    timeout-minutes: 280
+    timeout-minutes: 360
 
     steps:
       - name: checkout
@@ -135,7 +145,7 @@ jobs:
 
       - name: make test-drift (the gate's self-tests)
         id: drift
-        timeout-minutes: 220
+        timeout-minutes: 310
         run: |
           set +e
           mkdir -p drift-logs/w3
