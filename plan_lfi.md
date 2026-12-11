@@ -576,6 +576,19 @@ Done:
   place: replacing both charges with `global_fuel_charge(0)` fails the
   aborting half on `au_exit` (`overflow must abort, not return a wrapped
   value`, with the diagnostic already printed); restored, it passes.
+  Since 2026-12-11 the same one step covers the arithmetic intrinsics: the
+  trapping `Int64` quartet, the `Float64` arithmetic/comparison/conversion
+  group and the remote-named `au_f*` helpers each charge at entry, so a
+  float-heavy guest cannot chain free host operations. Measured by
+  `cps_tests::arithmetic_intrinsics_pay_exactly_one_step` over those twenty
+  intrinsics, the same two bounds per name (abort at 0, finish at 1). The gate
+  requires each of those bodies to carry the charge and pins the measurement's
+  child name (`const_charge_child_exit`) beside the test names, because a
+  re-exec whose `--exact` filter matches no test still exits 0 and would leave
+  the intrinsics unmeasured. Negative control measured in place: replacing
+  `au_f64_ne`'s charge with `global_fuel_charge(0)` fails the aborting half
+  (`overflow must abort, not return a wrapped value`, empty stderr); restored,
+  it passes.
 - **Both metering sites are pinned to the one symbol (2026-12-10).**
   `verify-invariants` requires `emit_fuel_step` (the loop back edge and
   self-tail restart) to route through `emit_global_fuel_step`, the only place

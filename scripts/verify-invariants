@@ -4285,8 +4285,28 @@ _lfi_fuel_sites() {
         | grep -q 'global_fuel_charge(1)' || return 1
     awk '/pub extern "C" fn au_free/,/^}/' "$_lfi_lib_src" \
         | grep -q 'global_fuel_charge(1)' || return 1
+    # The trapping-`Int64` and `Float64` families are one host operation each,
+    # so every body charges one step too. Naming each symbol (rather than the
+    # family) is what makes a new intrinsic visible here instead of silently
+    # free.
+    local arith_fn
+    for arith_fn in au_trapping_add au_trapping_subtract au_trapping_multiply \
+        au_trapping_divide au_f64_add au_f64_subtract au_f64_multiply \
+        au_f64_divide au_f64_lt au_f64_le au_f64_gt au_f64_ge au_f64_eq \
+        au_f64_ne au_f32_to_f64 au_f64_to_f32 au_fadd au_fsub au_fmul au_fdiv; do
+        awk "/pub extern \"C\" fn $arith_fn\\(/,/^}/" "$_lfi_lib_src" \
+            | grep -q 'global_fuel_charge(1)' || return 1
+    done
     grep -q 'fn a_print_pays_for_the_bytes_it_writes' "$_lfi_tests" || return 1
-    grep -q 'fn a_constant_charge_intrinsic_pays_exactly_one_step' "$_lfi_tests"
+    grep -q 'fn a_constant_charge_intrinsic_pays_exactly_one_step' "$_lfi_tests" || return 1
+    grep -q 'fn arithmetic_intrinsics_pay_exactly_one_step' "$_lfi_tests" || return 1
+    # The behavioural half re-execs this binary at `--exact <child>`. A harness
+    # filter that matches no test still exits 0 (``running 0 tests``), so a
+    # renamed child leaves the pair re-executing nothing and the intrinsic
+    # unmeasured. Pin the declaration and the name the helper passes, together,
+    # so the measurement cannot be lost to a rename.
+    grep -q 'fn const_charge_child_exit' "$_lfi_tests" || return 1
+    grep -q '"const_charge_child_exit"' "$_lfi_tests"
 }
 
 # The pin reads `cps.rs`/`lib.rs`, but what a hosted run loads is the bridge

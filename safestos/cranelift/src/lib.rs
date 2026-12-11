@@ -531,6 +531,12 @@ pub extern "C" fn au_free(ptr: *mut u8) {
 // the JIT must provide the same symbols or any module using arithmetic fails
 // to finalize with "can't resolve symbol Austral.Pervasive::trappingAdd".
 // Semantics mirror BuiltInModules.ml: abort on overflow / divide by zero.
+//
+// L2: each one is constant charge — one step for the one host operation,
+// charged at entry, whether or not it aborts. The CPS `-`/`*` opcodes reach
+// `trappingSubtract`/`trappingMultiply` only on the overflow branch (a call
+// step is paid at the call site), and the `+`/`/` call form pays its own call
+// step, so the charge prices the intrinsic's own work and not the caller's.
 fn trapping_abort(what: &str) -> ! {
     eprintln!("Austral: {what}");
     std::process::abort();
@@ -538,6 +544,7 @@ fn trapping_abort(what: &str) -> ! {
 
 #[no_mangle]
 pub extern "C" fn au_trapping_add(lhs: i64, rhs: i64) -> i64 {
+    crate::cps::global_fuel_charge(1);
     match lhs.checked_add(rhs) {
         Some(v) => v,
         None => trapping_abort("Overflow in trappingAdd (Int64)"),
@@ -546,6 +553,7 @@ pub extern "C" fn au_trapping_add(lhs: i64, rhs: i64) -> i64 {
 
 #[no_mangle]
 pub extern "C" fn au_trapping_subtract(lhs: i64, rhs: i64) -> i64 {
+    crate::cps::global_fuel_charge(1);
     match lhs.checked_sub(rhs) {
         Some(v) => v,
         None => trapping_abort("Overflow in trappingSubtract (Int64)"),
@@ -554,6 +562,7 @@ pub extern "C" fn au_trapping_subtract(lhs: i64, rhs: i64) -> i64 {
 
 #[no_mangle]
 pub extern "C" fn au_trapping_multiply(lhs: i64, rhs: i64) -> i64 {
+    crate::cps::global_fuel_charge(1);
     match lhs.checked_mul(rhs) {
         Some(v) => v,
         None => trapping_abort("Overflow in trappingMultiply (Int64)"),
@@ -570,6 +579,7 @@ fn trapping_divide_checked(lhs: i64, rhs: i64) -> Option<i64> {
 
 #[no_mangle]
 pub extern "C" fn au_trapping_divide(lhs: i64, rhs: i64) -> i64 {
+    crate::cps::global_fuel_charge(1);
     match trapping_divide_checked(lhs, rhs) {
         // `checked_div` returns None for BOTH division by zero AND overflow
         // (`i64::MIN / -1`). The raw `lhs / rhs` form silently wrapped to
@@ -590,6 +600,12 @@ pub extern "C" fn au_trapping_divide(lhs: i64, rhs: i64) -> i64 {
 // JIT has. Semantics mirror `BuiltInModules.ml`'s `instance
 // TrappingArithmetic(Float64)`: IEEE arithmetic for `+ - *`, and a division by
 // zero aborts, exactly as the native compiler's `if (rhs == 0.0) abort` does.
+//
+// L2: every function in this group — arithmetic, comparison, width conversion —
+// is one host operation on its two words, so each charges one step at entry,
+// before the work. The CPS call that reached it paid its own call step; this
+// is the cost of the intrinsic, so a float-heavy guest cannot do unbounded
+// host work through a chain of free calls.
 fn f64_div_checked(lhs: u64, rhs: u64) -> Option<u64> {
     let rhs = f64::from_bits(rhs);
     if rhs == 0.0 {
@@ -601,21 +617,25 @@ fn f64_div_checked(lhs: u64, rhs: u64) -> Option<u64> {
 
 #[no_mangle]
 pub extern "C" fn au_f64_add(lhs: u64, rhs: u64) -> u64 {
+    crate::cps::global_fuel_charge(1);
     (f64::from_bits(lhs) + f64::from_bits(rhs)).to_bits()
 }
 
 #[no_mangle]
 pub extern "C" fn au_f64_subtract(lhs: u64, rhs: u64) -> u64 {
+    crate::cps::global_fuel_charge(1);
     (f64::from_bits(lhs) - f64::from_bits(rhs)).to_bits()
 }
 
 #[no_mangle]
 pub extern "C" fn au_f64_multiply(lhs: u64, rhs: u64) -> u64 {
+    crate::cps::global_fuel_charge(1);
     (f64::from_bits(lhs) * f64::from_bits(rhs)).to_bits()
 }
 
 #[no_mangle]
 pub extern "C" fn au_f64_divide(lhs: u64, rhs: u64) -> u64 {
+    crate::cps::global_fuel_charge(1);
     match f64_div_checked(lhs, rhs) {
         Some(v) => v,
         None => trapping_abort("Division by zero in trappingDivide (Float64)"),
@@ -632,31 +652,37 @@ pub extern "C" fn au_f64_divide(lhs: u64, rhs: u64) -> u64 {
 // NaN is false except `!=`.
 #[no_mangle]
 pub extern "C" fn au_f64_lt(lhs: u64, rhs: u64) -> u64 {
+    crate::cps::global_fuel_charge(1);
     (f64::from_bits(lhs) < f64::from_bits(rhs)) as u64
 }
 
 #[no_mangle]
 pub extern "C" fn au_f64_le(lhs: u64, rhs: u64) -> u64 {
+    crate::cps::global_fuel_charge(1);
     (f64::from_bits(lhs) <= f64::from_bits(rhs)) as u64
 }
 
 #[no_mangle]
 pub extern "C" fn au_f64_gt(lhs: u64, rhs: u64) -> u64 {
+    crate::cps::global_fuel_charge(1);
     (f64::from_bits(lhs) > f64::from_bits(rhs)) as u64
 }
 
 #[no_mangle]
 pub extern "C" fn au_f64_ge(lhs: u64, rhs: u64) -> u64 {
+    crate::cps::global_fuel_charge(1);
     (f64::from_bits(lhs) >= f64::from_bits(rhs)) as u64
 }
 
 #[no_mangle]
 pub extern "C" fn au_f64_eq(lhs: u64, rhs: u64) -> u64 {
+    crate::cps::global_fuel_charge(1);
     (f64::from_bits(lhs) == f64::from_bits(rhs)) as u64
 }
 
 #[no_mangle]
 pub extern "C" fn au_f64_ne(lhs: u64, rhs: u64) -> u64 {
+    crate::cps::global_fuel_charge(1);
     (f64::from_bits(lhs) != f64::from_bits(rhs)) as u64
 }
 
@@ -665,6 +691,7 @@ pub extern "C" fn au_f64_ne(lhs: u64, rhs: u64) -> u64 {
 /// low 32 bits are decoded and the upper half is ignored rather than trusted.
 #[no_mangle]
 pub extern "C" fn au_f32_to_f64(bits: u64) -> u64 {
+    crate::cps::global_fuel_charge(1);
     f64::to_bits(f32::from_bits((bits & 0xffff_ffff) as u32) as f64)
 }
 
@@ -672,6 +699,7 @@ pub extern "C" fn au_f32_to_f64(bits: u64) -> u64 {
 /// `F32` decode shape. The cast rounds to nearest-even, like C.
 #[no_mangle]
 pub extern "C" fn au_f64_to_f32(bits: u64) -> u64 {
+    crate::cps::global_fuel_charge(1);
     (f64::from_bits(bits) as f32).to_bits() as u64
 }
 
@@ -696,30 +724,35 @@ pub(crate) fn register_float_symbols(builder: &mut JITBuilder) {
 }
 
 /// Float64 arithmetic over the CPS one-word representation (remote naming).
+/// L2: one host operation each, so each charges one step at entry.
 fn float_bits(lhs: i64, rhs: i64) -> (f64, f64) {
     (f64::from_bits(lhs as u64), f64::from_bits(rhs as u64))
 }
 
 #[no_mangle]
 pub extern "C" fn au_fadd(lhs: i64, rhs: i64) -> i64 {
+    crate::cps::global_fuel_charge(1);
     let (a, b) = float_bits(lhs, rhs);
     (a + b).to_bits() as i64
 }
 
 #[no_mangle]
 pub extern "C" fn au_fsub(lhs: i64, rhs: i64) -> i64 {
+    crate::cps::global_fuel_charge(1);
     let (a, b) = float_bits(lhs, rhs);
     (a - b).to_bits() as i64
 }
 
 #[no_mangle]
 pub extern "C" fn au_fmul(lhs: i64, rhs: i64) -> i64 {
+    crate::cps::global_fuel_charge(1);
     let (a, b) = float_bits(lhs, rhs);
     (a * b).to_bits() as i64
 }
 
 #[no_mangle]
 pub extern "C" fn au_fdiv(lhs: i64, rhs: i64) -> i64 {
+    crate::cps::global_fuel_charge(1);
     let (a, b) = float_bits(lhs, rhs);
     (a / b).to_bits() as i64
 }

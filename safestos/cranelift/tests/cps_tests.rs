@@ -981,6 +981,50 @@ fn a_constant_charge_intrinsic_pays_exactly_one_step() {
     }
 }
 
+/// L2: the arithmetic intrinsics are constant charge too — the trapping
+/// `Int64` quartet, the `Float64` arithmetic/comparison/conversion group, and
+/// the remote-named `au_f*` helpers are each one host operation on their
+/// words, so each spends exactly one step. Measured the same way as the host
+/// intrinsics above: a child at a budget of 0 must abort before the operation
+/// returns, and at 1 it must finish, which pins an integer charge at one from
+/// both sides.
+#[test]
+fn arithmetic_intrinsics_pay_exactly_one_step() {
+    for op in [
+        "trapping_add",
+        "trapping_subtract",
+        "trapping_multiply",
+        "trapping_divide",
+        "f64_add",
+        "f64_subtract",
+        "f64_multiply",
+        "f64_divide",
+        "f64_lt",
+        "f64_le",
+        "f64_gt",
+        "f64_ge",
+        "f64_eq",
+        "f64_ne",
+        "f32_to_f64",
+        "f64_to_f32",
+        "fadd",
+        "fsub",
+        "fmul",
+        "fdiv",
+    ] {
+        let trapped = run_const_charge_child(op, "0");
+        assert_trapped(&trapped, "Fuel budget exhausted");
+
+        let fits = run_const_charge_child(op, "1");
+        assert!(
+            fits.status.success(),
+            "{op}: a one-step charge must fit in a budget of 1: status {:?}\nstderr: {}",
+            fits.status,
+            String::from_utf8_lossy(&fits.stderr)
+        );
+    }
+}
+
 /// L4: `AVM_LFI_BTI=1` puts a `bti` landing pad at function entry. Since
 /// cranelift-codegen 0.138 the setting exists (as an ISA setting), so a
 /// successful compile without a pad is the case this test forbids; an older
@@ -1455,12 +1499,110 @@ fn const_charge_child_exit() {
         std::ptr::null_mut()
     };
     austral_cranelift_bridge::cps::set_global_fuel(Some(budget));
+    let b64 = |f: f64| f.to_bits();
     match op.as_str() {
         "exit" => austral_cranelift_bridge::au_exit(0),
         "free" => austral_cranelift_bridge::au_free(ptr),
         "make_span" => {
             let span = austral_cranelift_bridge::au_make_span(0, 0);
             assert!(!span.is_null(), "the span box was allocated");
+        }
+        // The trapping arithmetic intrinsics: defined operands, so the arm is
+        // the returning path and not `trapping_abort`.
+        "trapping_add" => {
+            assert_eq!(austral_cranelift_bridge::au_trapping_add(1, 2), 3);
+        }
+        "trapping_subtract" => {
+            assert_eq!(austral_cranelift_bridge::au_trapping_subtract(1, 2), -1);
+        }
+        "trapping_multiply" => {
+            assert_eq!(austral_cranelift_bridge::au_trapping_multiply(6, 7), 42);
+        }
+        "trapping_divide" => {
+            assert_eq!(austral_cranelift_bridge::au_trapping_divide(6, 3), 2);
+        }
+        // The Float64 instance of `TrappingArithmetic`.
+        "f64_add" => {
+            assert_eq!(
+                austral_cranelift_bridge::au_f64_add(b64(1.5), b64(2.25)),
+                b64(3.75)
+            );
+        }
+        "f64_subtract" => {
+            assert_eq!(
+                austral_cranelift_bridge::au_f64_subtract(b64(1.5), b64(2.25)),
+                b64(-0.75)
+            );
+        }
+        "f64_multiply" => {
+            assert_eq!(
+                austral_cranelift_bridge::au_f64_multiply(b64(1.5), b64(2.25)),
+                b64(1.5 * 2.25)
+            );
+        }
+        "f64_divide" => {
+            assert_eq!(
+                austral_cranelift_bridge::au_f64_divide(b64(1.5), b64(2.25)),
+                b64(1.5 / 2.25)
+            );
+        }
+        // The comparison half; each must return the one-word boolean, so a
+        // body that spent its charge and then forgot the result is caught.
+        "f64_lt" => assert_eq!(austral_cranelift_bridge::au_f64_lt(b64(1.0), b64(2.0)), 1),
+        "f64_le" => assert_eq!(austral_cranelift_bridge::au_f64_le(b64(2.0), b64(2.0)), 1),
+        "f64_gt" => assert_eq!(austral_cranelift_bridge::au_f64_gt(b64(2.0), b64(1.0)), 1),
+        "f64_ge" => assert_eq!(austral_cranelift_bridge::au_f64_ge(b64(2.0), b64(2.0)), 1),
+        "f64_eq" => assert_eq!(austral_cranelift_bridge::au_f64_eq(b64(2.0), b64(2.0)), 1),
+        "f64_ne" => assert_eq!(austral_cranelift_bridge::au_f64_ne(b64(1.0), b64(2.0)), 1),
+        // Width conversions.
+        "f32_to_f64" => {
+            assert_eq!(
+                austral_cranelift_bridge::au_f32_to_f64(1.5f32.to_bits() as u64),
+                b64(1.5)
+            );
+        }
+        "f64_to_f32" => {
+            assert_eq!(
+                austral_cranelift_bridge::au_f64_to_f32(b64(1.5)),
+                1.5f32.to_bits() as u64
+            );
+        }
+        // The remote-named Float64 helpers, which take the bits as i64.
+        "fadd" => {
+            assert_eq!(
+                austral_cranelift_bridge::au_fadd(
+                    1.5f64.to_bits() as i64,
+                    2.25f64.to_bits() as i64
+                ),
+                3.75f64.to_bits() as i64
+            );
+        }
+        "fsub" => {
+            assert_eq!(
+                austral_cranelift_bridge::au_fsub(
+                    1.5f64.to_bits() as i64,
+                    2.25f64.to_bits() as i64
+                ),
+                (-0.75f64).to_bits() as i64
+            );
+        }
+        "fmul" => {
+            assert_eq!(
+                austral_cranelift_bridge::au_fmul(
+                    1.5f64.to_bits() as i64,
+                    2.25f64.to_bits() as i64
+                ),
+                (1.5f64 * 2.25).to_bits() as i64
+            );
+        }
+        "fdiv" => {
+            assert_eq!(
+                austral_cranelift_bridge::au_fdiv(
+                    1.5f64.to_bits() as i64,
+                    2.25f64.to_bits() as i64
+                ),
+                (1.5f64 / 2.25).to_bits() as i64
+            );
         }
         other => panic!("unknown intrinsic {other:?}"),
     }
