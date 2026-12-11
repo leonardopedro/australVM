@@ -5943,6 +5943,107 @@ mod tests {
         );
     }
 
+    /// The merged dependency sysroot is named by its *guest* path in the hashed
+    /// environment, so the same inputs at two `--work` roots are one derivation:
+    /// the second root must hydrate the dependent stage instead of rebuilding
+    /// it. Naming the host path (`<work>/sysroots/<name>`) made `beta`'s
+    /// `drv_hash` differ per root while its tree stayed identical — the pair
+    /// check found work-b rebuilding musl/busybox/hello for exactly this reason.
+    #[test]
+    fn build_chain_hydrates_a_dependent_stage_at_a_second_work_root() {
+        let probe = avm_exec::Runner::new(
+            avm_exec::Sandbox::new(
+                serde_json::json!([]),
+                "permit(principal, action, resource);",
+            )
+            .unwrap(),
+        )
+        .hermetic(true);
+        if !probe.hermetic_active() {
+            eprintln!(
+                "host grants no pivot tier ({:?}); cross-root hydration not demonstrated here",
+                probe.isolation()
+            );
+            return;
+        }
+        let ts = TempStore::new();
+        cmd_init(&ts.ctx).unwrap();
+        let scripts = ts._dir.path().join("scripts");
+        std::fs::create_dir_all(&scripts).unwrap();
+        write(&scripts.join("alpha.sh"), b"printf 'a1' > \"$out/value\"\n");
+        write(
+            &scripts.join("beta.sh"),
+            b"read -r v < \"$AVM_ALPHA_OUT/value\"\nprintf '%s' \"$v\" > \"$out/copy\"\n",
+        );
+        let plan = ts._dir.path().join("plan.json");
+        std::fs::write(
+            &plan,
+            serde_json::json!({
+                "derivations": [
+                    {"name": "alpha", "version": "1", "builder_symbol": "stdenv.build",
+                     "dependencies": [], "sources": [], "env_vars": []},
+                    {"name": "beta", "version": "1", "builder_symbol": "stdenv.build",
+                     "dependencies": ["alpha"], "sources": [], "env_vars": []},
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let run = |work: &Path| {
+            let json = cmd_build_chain(
+                &ts.ctx,
+                &[
+                    plan.display().to_string(),
+                    "--scripts".into(),
+                    scripts.display().to_string(),
+                    "--work".into(),
+                    work.display().to_string(),
+                    "--hermetic".into(),
+                ],
+            )
+            .unwrap();
+            serde_json::from_str::<serde_json::Value>(&json).unwrap()
+        };
+        let stage = |report: &serde_json::Value, name: &str| {
+            report["stages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|s| s["derivation"] == name)
+                .unwrap()
+                .clone()
+        };
+
+        let work_a = ts._dir.path().join("work-a");
+        let first = run(&work_a);
+        assert_eq!(stage(&first, "alpha")["cached"], false);
+        assert_eq!(stage(&first, "beta")["cached"], false);
+
+        // Same inputs, different directory: only the work root moved.
+        let work_b = ts._dir.path().join("work-b");
+        let second = run(&work_b);
+        assert_eq!(
+            stage(&second, "beta")["cached"],
+            true,
+            "a dependent stage must hydrate at a new work root; a host path in its \
+             hashed env would rebuild it"
+        );
+        assert_eq!(
+            stage(&second, "beta")["stored_digest"],
+            stage(&first, "beta")["stored_digest"],
+            "the normalized derivation key is the same at both roots"
+        );
+        assert_eq!(
+            stage(&second, "beta")["tree_digest"],
+            stage(&first, "beta")["tree_digest"]
+        );
+        assert_eq!(
+            std::fs::read_to_string(work_b.join("stages/beta/out/copy")).unwrap(),
+            "a1",
+            "the hydrated stage materialized the first root's output"
+        );
+    }
+
     /// A host program by name, for tests that need a real compiler.
     fn find_on_host_path(program: &str) -> Option<PathBuf> {
         let path = std::env::var_os("PATH")?;

@@ -3421,6 +3421,12 @@ came out of the run:
   different derivations while producing identical trees. The env now carries
   the guest path in a hermetic run (`avm_exec::hermetic_path`), like
   `AVM_*_OUT` already did, and the two-root pair hydrates.
+  `build_chain_hydrates_a_dependent_stage_at_a_second_work_root` pins the fix
+  (it fails when the host path is restored, checked both ways), and
+  `make chain-pair` reproduces the whole experiment locally: it clears the
+  roots and the content-addressed store so the first root must build, records
+  both reports, and runs `pkg-chain-report-check --non-reference-host` on the
+  pair.
 
 One deviation, measured rather than assumed: the chain keeps **one** prefix
 (`target/pkg-prefix`) across its two work roots instead of `<work>/prefix`.

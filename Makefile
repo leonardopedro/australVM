@@ -459,6 +459,39 @@ test-all:
 test-locked: test-drift-locked $(BIN) | check-bridge-fresh stage-bridge
 	@$(MAKE) --no-print-directory run-suites
 
+# ── The bootstrap chain, at two work roots ──────────────────────────────────
+# `.github/workflows/pkg-chain.yml` runs the four-stage chain at two roots and
+# checks the pair, but its verdict needs a runner and a workflow log. This
+# target reproduces the same experiment locally: work-a must build (`cached:
+# false`), work-b must hydrate (`cached: true`) with identical digests, and the
+# two reports must name the same prefix and profile. Inputs are the ones the
+# job fetches — `target/pkg-sources` plus a release `avm-pkg` — and absent
+# inputs make the chain exit 2 naming them, never a silent skip. The chain
+# needs `cc`/`patch`/`make`/`tar` and `python3` for the checker, so run it in
+# `nix develop` like the Rust suites (AGENTS.md, shell discipline). The chain
+# never installs, so both roots share one prefix; a same-profile pair naming
+# two prefixes is refused (§11.5).
+#   make chain-pair                                   # work-a then work-b
+#   make chain-pair CHAIN_WORK_ROOT=/tmp/chain        # elsewhere
+# `--non-reference-host` is right here for the same reason it is right on any
+# non-reference runner: the pinned digest table names the reference host's
+# compiler, and stages 1 and 4 embed host-built bytes.
+#
+# The pair starts from an empty store and clean roots, because its first claim
+# is that work-a *builds*; a store left by an earlier run would make work-a
+# hydrate and the checker would refuse the pair ("the first root reused a
+# manifest instead of building"). The store is content-addressed and rebuilt
+# from the pinned tarballs, so clearing it loses nothing but time.
+CHAIN_WORK_ROOT ?= target/pkg-chain
+CHAIN_REPORT_FLAGS ?= --non-reference-host
+.PHONY: chain-pair
+chain-pair:
+	@rm -rf "$(CHAIN_WORK_ROOT)/work-a" "$(CHAIN_WORK_ROOT)/work-b" target/pkg-store
+	@mkdir -p "$(CHAIN_WORK_ROOT)"
+	@bash -o pipefail -c './scripts/pkg-bootstrap-chain --work "$(CHAIN_WORK_ROOT)/work-a" 2>&1 | tee "$(CHAIN_WORK_ROOT)/chain.log"'
+	@bash -o pipefail -c './scripts/pkg-bootstrap-chain --work "$(CHAIN_WORK_ROOT)/work-b" 2>&1 | tee "$(CHAIN_WORK_ROOT)/chain-b.log"'
+	@nix-shell -p python3 --run 'python3 scripts/pkg-chain-report-check "$(CHAIN_WORK_ROOT)/chain.log" "$(CHAIN_WORK_ROOT)/chain-b.log" --write "$(CHAIN_WORK_ROOT)" $(CHAIN_REPORT_FLAGS)'
+
 # ── The bridge crate's Rust suites ─────────────────────────────────────────
 # A bare `cargo test` is the same peak-memory step `CARGO_JOBS` caps for
 # `make bridge`, only worse: it spawns one `rustc` per core *and* links the
