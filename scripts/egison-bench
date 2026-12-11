@@ -423,6 +423,25 @@ def write_report(path, rows, results, costs, failures, force):
         stdout=subprocess.PIPE,
         text=True,
     ).stdout.strip() or "unknown"
+    # A report written mid-edit must not name a revision whose tree cannot
+    # reproduce it: mark the measured paths dirty when they differ from HEAD.
+    pending = subprocess.run(
+        [
+            "git",
+            "-C",
+            ROOT,
+            "status",
+            "--porcelain",
+            "--",
+            "scripts/egison-bench",
+            "examples/egison",
+            "stdlib/egison",
+        ],
+        stdout=subprocess.PIPE,
+        text=True,
+    ).stdout.strip()
+    if pending:
+        revision += "-dirty"
     lines = [
         "# PLAN_egison.md E5, Austral side only. Manifest:",
         "#   docs/data/egison/benchmark_manifest.json (frozen before optimisation)",
