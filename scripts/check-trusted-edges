@@ -123,7 +123,14 @@ def check_lowering_edges(edges: dict, text: str | None = None) -> None:
     record.
     """
     if text is None:
-        text = TRANSFER.read_text()
+        # A deleted certificate is a refusal, not a traceback: an edge whose
+        # consumer has been removed is exactly the drift this rule is for.
+        try:
+            text = TRANSFER.read_text()
+        except OSError:
+            raise EdgeError(
+                f"{TRANSFER} is missing, so no lowering edge can name the "
+                "theorem that consumes it") from None
     lowering = {i: e for i, e in edges.items() if e["kind"] == "lowering"}
     markers = {m.group(1): m.group(2) for m in MARKER.finditer(text)}
     only_model = sorted(set(lowering) - set(markers))
@@ -268,7 +275,18 @@ def selftest(base: dict) -> int:
             print(f"[FAIL] selftest: the gate accepted {what}")
         except EdgeError:
             refused += 1
-    expected = len(cases) + len(origin_cases) + len(lowering_cases)
+    # … and a deleted certificate is a refusal, not a traceback.
+    global TRANSFER
+    real = TRANSFER
+    TRANSFER = pathlib.Path("/nonexistent/transfer.mm0")
+    try:
+        check_lowering_edges({"ul6.probe": {"id": "ul6.probe", "kind": "lowering"}})
+        print("[FAIL] selftest: the gate accepted a deleted certificate")
+    except EdgeError:
+        refused += 1
+    finally:
+        TRANSFER = real
+    expected = len(cases) + len(origin_cases) + len(lowering_cases) + 1
     if refused != expected:
         print(f"[FAIL] selftest: {refused}/{expected} bad file(s) refused")
         return 1
