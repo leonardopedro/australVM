@@ -25,7 +25,9 @@ import Egison.Core (
     ChecksumOf,
     reduce,
     get,
-    release
+    release,
+    put,
+    allocate
 );
 import Egison.Producer (
     Producer,
@@ -40,25 +42,8 @@ module body Egison.Rules.SetPairs is
         position: Index;
         inner: Index;
         strategy: SearchStrategy;
-    end;
-
-    """
-    Whether the value at `at` does not occur at an earlier index. A set has
-    no positions, so the first occurrence of each value stands for the
-    element and a repeated value is not a second element.
-    """
-    function isRepresentative(target: Target, at: Index): Bool is
-        let value: Int64 := get(target, at);
-        var earlier: Index := 0;
-        var fresh: Bool := true;
-        while (earlier < at) and fresh do
-            if get(target, earlier) = value then
-                fresh := false;
-            else
-                earlier := earlier + 1;
-            end if;
-        end while;
-        return fresh;
+        reps: Target;
+        repCount: Index;
     end;
 
     function start(target: Target, count: Index): Cursor is
@@ -66,12 +51,34 @@ module body Egison.Rules.SetPairs is
     end;
 
     function startWith(target: Target, count: Index, strategy: SearchStrategy): Cursor is
+        var reps: Target := allocate(count);
+        var repCount: Index := 0;
+        var at: Index := 0;
+        while at < count do
+            let value: Int64 := get(target, at);
+            var seen: Bool := false;
+            var k: Index := 0;
+            while (k < repCount) and (not seen) do
+                if get(reps, k) = value then
+                    seen := true;
+                else
+                    k := k + 1;
+                end if;
+            end while;
+            if not seen then
+                put(reps, repCount, value);
+                repCount := repCount + 1;
+            end if;
+            at := at + 1;
+        end while;
         return Cursor(
             target => target,
             count => count,
             position => 0,
             inner => 0,
-            strategy => strategy
+            strategy => strategy,
+            reps => reps,
+            repCount => repCount
         );
     end;
 
@@ -96,18 +103,18 @@ module body Egison.Rules.SetPairs is
                 var scanning: Bool := true;
                 while scanning do
                     scanning := false;
-                    if i >= cursor->count then
-                        cursor->position := cursor->count;
+                    if i >= cursor->repCount then
+                        cursor->position := cursor->repCount;
                     else
-                        if isRepresentative(cursor->target, i) then
-                            if j >= cursor->count then
+                        if true then
+                            if j >= cursor->repCount then
                                 i := i + 1;
                                 j := 0 : Index;
                                 scanning := true;
                             else
-                                if isRepresentative(cursor->target, j) then
-                                    let left: Int64 := get(cursor->target, i);
-                                    let right: Int64 := get(cursor->target, j);
+                                if true then
+                                    let left: Int64 := get(cursor->reps, i);
+                                    let right: Int64 := get(cursor->reps, j);
                                     answer := Found(value => PairOf(left => left, right => right));
                                     cursor->position := i;
                                     cursor->inner := j + 1;
@@ -130,8 +137,9 @@ module body Egison.Rules.SetPairs is
     end;
 
     function finish(cursor: Cursor): Unit is
-        let { target: Target, count: Index, position: Index, inner: Index, strategy: SearchStrategy } := cursor;
+        let { target: Target, count: Index, position: Index, inner: Index, strategy: SearchStrategy, reps: Target, repCount: Index } := cursor;
         release(target);
+        release(reps);
         return nil;
     end;
 

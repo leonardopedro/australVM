@@ -157,7 +157,7 @@ VECTOR_IMPL = """import Egison.Core (
     ChecksumOf,
     reduce,
     get,
-    release{predicate_imports}
+    release{predicate_imports}{cursor_imports}
 );
 import Egison.Producer (
     Producer,
@@ -171,7 +171,7 @@ module body Egison.Rules.{module} is
         count: Index;
         position: Index;
         inner: Index;
-        strategy: SearchStrategy;
+        strategy: SearchStrategy;{cursor_fields}
     end;
 {cursor_helpers}
     function start(target: Target, count: Index): Cursor is
@@ -179,12 +179,12 @@ module body Egison.Rules.{module} is
     end;
 
     function startWith(target: Target, count: Index, strategy: SearchStrategy): Cursor is
-        return Cursor(
+{start_extra}        return Cursor(
             target => target,
             count => count,
             position => 0,
             inner => {initial_inner},
-            strategy => strategy
+            strategy => strategy{start_fields}
         );
     end;
 
@@ -212,8 +212,8 @@ module body Egison.Rules.{module} is
     end;
 
     function finish(cursor: Cursor): Unit is
-        let {{ target: Target, count: Index, position: Index, inner: Index, strategy: SearchStrategy }} := cursor;
-        release(target);
+        let {{ target: Target, count: Index, position: Index, inner: Index, strategy: SearchStrategy{finish_fields} }} := cursor;
+        release(target);{finish_release}
         return nil;
     end;
 
@@ -683,26 +683,26 @@ SET_STREAM_IMPL = '''
     end;
 '''
 
-SET_HELPER = '''\
-
-    """
-    Whether the value at `at` does not occur at an earlier index. A set has
-    no positions, so the first occurrence of each value stands for the
-    element and a repeated value is not a second element.
-    """
-    function isRepresentative(target: Target, at: Index): Bool is
-        let value: Int64 := get(target, at);
-        var earlier: Index := 0;
-        var fresh: Bool := true;
-        while (earlier < at) and fresh do
-            if get(target, earlier) = value then
-                fresh := false;
-            else
-                earlier := earlier + 1;
+SET_BUILD_REPRESENTATIVES = '''        var reps: Target := allocate(count);
+        var repCount: Index := 0;
+        var at: Index := 0;
+        while at < count do
+            let value: Int64 := get(target, at);
+            var seen: Bool := false;
+            var k: Index := 0;
+            while (k < repCount) and (not seen) do
+                if get(reps, k) = value then
+                    seen := true;
+                else
+                    k := k + 1;
+                end if;
+            end while;
+            if not seen then
+                put(reps, repCount, value);
+                repCount := repCount + 1;
             end if;
+            at := at + 1;
         end while;
-        return fresh;
-    end;
 '''
 
 SET_BODY = '''\
@@ -710,18 +710,18 @@ SET_BODY = '''\
                 var scanning: Bool := true;
                 while scanning do
                     scanning := false;
-                    if i >= cursor->count then
-                        cursor->position := cursor->count;
+                    if i >= cursor->repCount then
+                        cursor->position := cursor->repCount;
                     else
                         if {left_condition} then
-                            if j >= cursor->count then
+                            if j >= cursor->repCount then
                                 i := i + 1;
                                 j := 0 : Index;
                                 scanning := true;
                             else
                                 if {right_condition} then
-                                    let left: Int64 := get(cursor->target, i);
-                                    let right: Int64 := get(cursor->target, j);
+                                    let left: Int64 := get(cursor->reps, i);
+                                    let right: Int64 := get(cursor->reps, j);
                                     answer := Found(value => PairOf(left => left, right => right));
                                     cursor->position := i;
                                     cursor->inner := j + 1;
@@ -1237,23 +1237,30 @@ def render(rule):
         ),
         cursor_helpers="",
         predicate_imports="",
+        cursor_imports="",
+        cursor_fields="",
+        start_extra="",
+        start_fields="",
+        finish_fields="",
+        finish_release="",
     )
 
 
 def render_set(rule, module, header, params):
-    """The `set_pairs` template: an unordered set with repeated selection."""
+    """The `set_pairs` template: an unordered set with repeated selection.
+
+    The cursor keeps a representative list: every distinct value, in first
+    occurrence order, built once when the cursor starts. A candidate pair then
+    reads two cells of that list instead of walking the original target from
+    its start, which made every pair an O(n) scan.
+    """
     left = params["left"]
     right = params["right"]
     predicates = left["predicates"] + right["predicates"]
     conditions = {}
     for binder, index in ((left, "i"), (right, "j")):
-        terms = ["isRepresentative(cursor->target, %s)" % index]
-        call = predicate_call(
-            binder["predicates"], "get(cursor->target, %s)" % index
-        )
-        if call:
-            terms.append(call)
-        conditions[index] = " and ".join(terms)
+        call = predicate_call(binder["predicates"], "get(cursor->reps, %s)" % index)
+        conditions[index] = call if call else "true"
     # The stream carries no buffer, so its first-occurrence test and predicates
     # are stated over the computed values; the indices are in scope as
     # `leftIndex`/`rightIndex` in both orderings the impl emits.
@@ -1302,8 +1309,14 @@ def render_set(rule, module, header, params):
             left_condition=stream_conditions["leftIndex"],
             right_condition=stream_conditions["rightIndex"],
         ),
-        cursor_helpers=SET_HELPER,
+        cursor_helpers="",
         predicate_imports=predicate_imports(predicates),
+        cursor_imports=",\n    put,\n    allocate",
+        cursor_fields="\n        reps: Target;\n        repCount: Index;",
+        start_extra=SET_BUILD_REPRESENTATIVES,
+        start_fields=",\n            reps => reps,\n            repCount => repCount",
+        finish_fields=", reps: Target, repCount: Index",
+        finish_release="\n        release(reps);",
     )
     return header + interface, header + body
 
