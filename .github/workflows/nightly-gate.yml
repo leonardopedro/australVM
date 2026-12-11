@@ -190,7 +190,7 @@ jobs:
         if: failure() && steps.drift.outcome == 'failure'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # actions/upload-artifact@v4
         with:
-          name: nightly-drift-${{ github.run_id }}
+          name: nightly-drift-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
             drift-logs/
             docs/data/w3/nightly-drift-clocks.tsv
