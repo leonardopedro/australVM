@@ -4,7 +4,7 @@
 -- this file. `mm0-c` checks these proofs against the specification on every run
 -- that compiles them, so the statements and their proofs cannot disagree.
 --
--- WHAT IS PROVED (14 theorems, 0 sorry):
+-- WHAT IS PROVED (18 theorems, 0 sorry):
 --
 --   p2_a_settled_row_has_one_target_edge   a settled row emits one target edge
 --   p2_the_row_pairs_its_edges             the row's edges and uses are one count
@@ -20,6 +20,12 @@
 --   p6_a_pass_in_a_shared_arena_fits       a shared budget bounds the first pass
 --   p6_the_second_pass_fits_too            … and the second one
 --   p6_the_declared_arena_is_not_negative  the declared `CompilerArena` is >= 0
+--   p6_a_pass_fits_the_step_bound          a StepMax over a pass and a loop
+--                                          bounds the pass's own walk
+--   p6_the_loop_fits_the_step_bound        … and the loop's measure
+--   p6_a_pass_fits_the_stack_bound         a StackMax over two nested walks
+--                                          bounds the outer one
+--   p6_the_declared_stack_is_not_negative  the declared `StackMax` is >= 0
 --
 -- Every proof is one premise or two composed by `ieq_trans`, which is what the
 -- declarations allow: `ieq` is an equivalence with congruence in `plus`, and
@@ -61,10 +67,17 @@ term edges (r: Row): Idx;
 term off (r: Row): Idx;
 term len (r: Row): Idx;
 term extent (b: Row): Idx;
--- P6's figures: the bytes the pass's own walk allocates, and the declared
--- `CompilerArena` the host profile gives it.
+-- P6's figures: the bytes the pass's own walk allocates, the declared
+-- `CompilerArena` the host profile gives it, the steps that walk took and the
+-- depth it recursed to, against the declared `StackMax`. The compiler's own
+-- `StepMax` is P1's `step_max`: N10 says the compiler stays inside the same
+-- bound it enforces on the programs it admits, so there is one declared budget,
+-- not two.
 term arena (p: Row): Idx;
 term arena_cap: Idx;
+term pass_steps (p: Row): Idx;
+term depth (p: Row): Idx;
+term stack_max: Idx;
 -- P1's figures: the iterations a loop row took, the measure the source's
 -- totality check gave it, and the declared `StepMax` every lowering must reach
 -- `Return` within.
@@ -184,3 +197,11 @@ pub theorem p6_the_second_pass_fits_too (p q: Row) (h: $ le (plus (arena p) (are
   $ le (arena q) arena_cap $ = '(le_trans (le_plus_right) (h));
 pub theorem p6_the_declared_arena_is_not_negative:
   $ le zero arena_cap $ = '(le_zero);
+pub theorem p6_a_pass_fits_the_step_bound (p q: Row) (h: $ le (plus (pass_steps p) (measure q)) step_max $):
+  $ le (pass_steps p) step_max $ = '(le_trans (le_plus_left) (h));
+pub theorem p6_the_loop_fits_the_step_bound (p q: Row) (h: $ le (plus (pass_steps p) (measure q)) step_max $):
+  $ le (measure q) step_max $ = '(le_trans (le_plus_right) (h));
+pub theorem p6_a_pass_fits_the_stack_bound (p q: Row) (h: $ le (plus (depth p) (depth q)) stack_max $):
+  $ le (depth p) stack_max $ = '(le_trans (le_plus_left) (h));
+pub theorem p6_the_declared_stack_is_not_negative:
+  $ le zero stack_max $ = '(le_zero);

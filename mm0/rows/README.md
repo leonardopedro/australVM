@@ -40,14 +40,17 @@ instead of the last test overwriting the others:
 # the test
 AUSTRAL_REFINEMENT_ROWS=$PWD/mm0/rows/Tiles.json \
 AUSTRAL_REFINEMENT_ROWS_DIR=$PWD/mm0/rows \
-AUSTRAL_COMPILER_ARENA=4096 \
   ./_build/default/test/CpsLoopLoweringTest.exe
 ```
 
-`AUSTRAL_COMPILER_ARENA` is the host's declared `CompilerArena` (the ceiling the
-fleet profile in `prob_kernel/fleet_profiles` gives the compiler). It has no
-default: an absent ceiling writes `"cap": null`, and the script then refuses to
-state P6 rather than inventing a bound.
+The suite states the three P6 ceilings as constants (`65536` bytes of compiler
+arena, `StepMax` `1024`, `StackMax` `64`) so a run with no environment
+reproduces the committed rows byte for byte. A real compile reads them from
+`AUSTRAL_COMPILER_ARENA`, `AUSTRAL_STEP_MAX` and `AUSTRAL_STACK_MAX`
+(`HardwareBoundsGate.declared_ceilings`) — the ceilings the fleet profile in
+`prob_kernel/fleet_profiles` gives the compiler. None has a default: an absent
+ceiling writes `null`, and the script then refuses to state that half of P6
+rather than inventing a bound.
 
 ## Schema
 
@@ -66,7 +69,8 @@ state P6 rather than inventing a bound.
      "iterations": {"var": "n", "offset": 1},
      "measure": {"var": "n", "offset": 2}, "symbolic": true}
   ],
-  "arena": {"clause": "P6", "pass": "emit", "bytes": 1824, "cap": 4096},
+  "arena": {"clause": "P6", "pass": "emit", "bytes": 1824, "cap": 65536,
+            "steps": 19, "step_max": 1024, "depth": 7, "stack_max": 64},
   "releases": [
     {"clause": "P2", "value": "Release.readMaybe __match_scrutinee",
      "release": "rs_maybe__adapter__free", "edges": 1, "settled": true,
@@ -110,8 +114,16 @@ state P6 rather than inventing a bound.
   check, so the row does not claim it. A loop whose *start* is also symbolic has
   no single-symbol form and produces **no row**; the coverage counts it under
   `uncountable`.
-* `arena` — the compiler arena the plan charges (`nodes * arena_per_node`).
-  `cap` is the host's ceiling or `null`.
+* `arena` — P6's three self-bounds, all read from the plan the walk already
+  built. `bytes` is the arena the pass charges (`nodes * arena_per_node`) against
+  the host's `CompilerArena` (`cap`); `steps` is the walk's own node count
+  against the declared `StepMax` (`step_max`, the same budget a P1 row's measure
+  is checked against — the compiler stays inside the bound it imposes); and
+  `depth` is the deepest nesting of the declarations the walk recursed into
+  against the declared `StackMax` (`stack_max`). Each ceiling is the host's or
+  `null`: a `null` means the host declared none, and the script refuses to state
+  that half rather than check an invented budget. The figures are the plan's, so
+  the certificate and the row cannot disagree about them.
 * `releases` — one row per (function, value) the lowering releases. `value` is
   the CPS local the edge frees (the `case` lowering spills its scrutinee into
   `__match_scrutinee` and releases the copy, so that is the name a row can
@@ -200,7 +212,9 @@ committed P5 row's `origin` against it; `verify-invariants` runs both.
 
 The comparisons are decided by `scripts/refinement-ledger-rows` before it emits
 anything: `off + size <= extent`, `off % size == 0`, `off == index * size`,
-`bytes <= cap` when a cap exists, for a loop `iterations >= 0`,
+`bytes <= cap`, `steps <= step_max` and `depth <= stack_max` (each pair only
+when its ceiling exists, and a negative figure is refused either way), for a
+loop `iterations >= 0`,
 `measure == iterations + 1`, `measure <= step_max`, for a release
 `edges == 1` with `settled: true`, for an erasure `bytes == ghost_bytes` with an
 artifact on both sides, and for an enclosure `lo <= hi` with an `origin` named.
@@ -211,9 +225,12 @@ re-derives each span's containment through `mm0/refinement_ledger.mm0`'s
 ledger's axioms by the ledger's rules.
 
 What this does **not** give: no comparison is decided by MM0 itself (`Idx` is
-uninterpreted — that is the ground edge above). P1's rows cover the
-literal-endpoint case only: a loop toward a runtime bound is `Totality` rule 1's
-shape, and its count is not a number. P2's row is the target half only: which
+uninterpreted — that is the ground edge above). P1's rows state a *form* for a
+runtime bound (`iterations = n + k`) but not the numeric step check: a symbolic
+measure is never compared with the constant `StepMax`, so such a row carries no
+`step_max` and claims nothing about it. P6's `steps`/`depth` figures are the
+compiler's own walk, not a re-derivation of its recursion: the walk reports what
+it did, and the script checks the arithmetic. P2's row is the target half only: which
 source consumption the edge belongs to is the certificate's timeline, not this
   report. P4's rows are taken at the pass a serialization exists for, one per
   function of that pass's population, so they do not claim byte-indifference for
@@ -226,7 +243,7 @@ range and its arithmetic consequence; the enclosure itself is inherited from the
 ```sh
 AUSTRAL_REFINEMENT_ROWS_DIR=$PWD/mm0/rows \
   ./_build/default/test/CpsLoopLoweringTest.exe      # the tests write the rows
-for rows in Tiles LoopRows Release Erasure Enclosure; do
+for rows in Tiles LoopRows Release Erasure Enclosure Symbolic; do
   scripts/refinement-ledger-rows generate --rows=mm0/rows/$rows.json
   scripts/refinement-ledger-rows verify   --rows=mm0/rows/$rows.json
 done

@@ -41,10 +41,13 @@
 --   range is non-empty and holds its value.
 --
 --   P6 (compiler self-bound). Every pass's row reports the bytes its own walk
---   allocates against the declared `CompilerArena`; a budget that covers the
---   passes charged together covers each of them.
+--   allocates against the declared `CompilerArena`, the steps it took against
+--   the declared `StepMax`, and the depth it recursed to against the declared
+--   `StackMax`; a budget that covers the passes charged together covers each of
+--   them, and the compiler's `StepMax` is the same one a program's loop is
+--   bounded by (N10).
 --
--- WHAT IS PROVED (14 theorems, 0 sorry) — see the `.mm1` for the table.
+-- WHAT IS PROVED (18 theorems, 0 sorry) — see the `.mm1` for the table.
 --
 -- WHAT IS ASSUMED, AND WHY. MM0 has no arithmetic: `Idx` is uninterpreted, and
 -- `plus`/`ieq`/`le` are uninterpreted terms, so the profile's laws arrive as
@@ -92,10 +95,17 @@ term edges (r: Row): Idx;
 term off (r: Row): Idx;
 term len (r: Row): Idx;
 term extent (b: Row): Idx;
--- P6's figures: the bytes the pass's own walk allocates, and the declared
--- `CompilerArena` the host profile gives it.
+-- P6's figures: the bytes the pass's own walk allocates, the declared
+-- `CompilerArena` the host profile gives it, the steps that walk took and the
+-- depth it recursed to, against the declared `StackMax`. The compiler's own
+-- `StepMax` is P1's `step_max`: N10 says the compiler stays inside the same
+-- bound it enforces on the programs it admits, so there is one declared budget,
+-- not two.
 term arena (p: Row): Idx;
 term arena_cap: Idx;
+term pass_steps (p: Row): Idx;
+term depth (p: Row): Idx;
+term stack_max: Idx;
 -- P1's figures: the iterations a loop row took, the measure the source's
 -- totality check gave it, and the declared `StepMax` every lowering must reach
 -- `Return` within.
@@ -185,6 +195,9 @@ term pass_row: Row;
 axiom erased_0: $ erased erasure_0 $;
 axiom erased_1: $ erased erasure_1 $;
 axiom erased_2: $ erased erasure_2 $;
+axiom passes_are_within_the_arena: $ le (arena pass_row) arena_cap $;
+axiom a_pass_is_within_the_step_bound: $ le (pass_steps pass_row) step_max $;
+axiom a_pass_keeps_its_stack: $ le (depth pass_row) stack_max $;
 
 -- ── The clauses, instantiated ──────────────────────────────────────
 pub theorem p4_an_erased_row_emits_same_bytes (r: Row)
@@ -199,3 +212,9 @@ pub theorem erasure_2_emits_the_same_bytes: $ ieq (bytes erasure_2) (ghost_bytes
 -- the emit pass allocates 2880 bytes
 pub theorem arena_row_is_not_negative: $ le zero (arena pass_row) $ = '(le_zero);
 pub theorem arena_is_not_negative: $ le zero arena_cap $ = '(le_zero);
+-- the walk's 30 step(s) against a StepMax of 1024
+pub theorem pass_steps_in_the_step_bound: $ le (pass_steps pass_row) step_max $ = '(a_pass_is_within_the_step_bound);
+pub theorem step_bound_is_not_negative: $ le zero step_max $ = '(le_zero);
+-- the walk's 8-deepest declaration against a StackMax of 64
+pub theorem pass_depth_in_the_stack_bound: $ le (depth pass_row) stack_max $ = '(a_pass_keeps_its_stack);
+pub theorem stack_bound_is_not_negative: $ le zero stack_max $ = '(le_zero);

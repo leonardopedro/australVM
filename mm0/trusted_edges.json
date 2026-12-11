@@ -5,7 +5,7 @@
     {
       "id": "ul5.pass_emission",
       "kind": "pass_emission",
-      "statement": "A build reports its UL5 rows: the P3 byte spans and the P6 compiler arena from the placement plan (`HardwareBoundsGate.refinement_rows_json`), P1's loop counts and P2's release edges from a walk of the lowered CPS (`RefinementRows.loop_rows`, `RefinementRows.release_rows`), P4's annotated and stripped serializations (`RefinementRows.erasure_rows`), and P5's declared ranges from the Liquid leg's own §6 goals (`LiquidConstraints.declared_ranges`). The gate cannot re-derive these figures — they are what the build saw — so it trusts the emission and checks the arithmetic over what was emitted.",
+      "statement": "A build reports its UL5 rows: the P3 byte spans and P6's compiler arena, walk steps and recursion depth from the placement plan (`HardwareBoundsGate.refinement_rows_json`), P1's loop counts and P2's release edges from a walk of the lowered CPS (`RefinementRows.loop_rows`, `RefinementRows.release_rows`), P4's annotated and stripped serializations (`RefinementRows.erasure_rows`), and P5's declared ranges from the Liquid leg's own §6 goals (`LiquidConstraints.declared_ranges`). The gate cannot re-derive these figures — they are what the build saw — so it trusts the emission and checks the arithmetic over what was emitted.",
       "producers": [
         "lib/HardwareBoundsGate.ml",
         "lib/RefinementRows.ml",

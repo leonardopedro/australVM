@@ -18,6 +18,15 @@
      ...
      let s: F64 := t[2];
 
+   The anchor has two shapes. The first is the in-function embed above. The
+   second is a *call*: `var t := allocateBuffer(4)` lowers to
+   `t = monomorph_(Id.MonoId n)(4)`, and the `au_calloc` sits in that
+   monomorph's body. The mono id is opaque, so the
+   callee is identified by its shape — one `MReturn`, the `au_calloc` embed,
+   and the embed's count its own parameter ({!allocators_of_decls}). A
+   fixed-size allocator, a wrapper returning something else, or one with two
+   returns is not an allocator and grants nothing.
+
    The recognizer refuses anything it cannot see through, and a refusal is
    silent rather than an error: an unrecognized buffer is a memory placement,
    exactly as before, and makes no register claim. A refusal *must* also be
@@ -62,21 +71,86 @@ type tile = {
   t_indices : int list;
 }
 
-(* `au_calloc($1, $2)` with a literal count, as the anchor for a tile. The
-   embed's result type carries the element type; the count is the one thing the
-   footprint needs and the only thing a caller can make dynamic. *)
-let tile_alloc (expr: mexpr) : (mono_ty * int) option =
-  match expr with
-  | MEmbed (ty, code, [ _size; MIntConstant text ]) when String.trim code = "au_calloc($1, $2)" -> (
-      match int_of_string_opt (String.trim text) with
-      | Some len when len > 0 -> Some (ty, len)
-      | _ -> None)
-  | _ -> None
-
 let element_of (ty: mono_ty) : mono_ty option =
   match ty with
   | MonoPointer element | MonoAddress element | MonoSpan (element, _) | MonoSpanMut (element, _) ->
       Some element
+  | _ -> None
+
+(* `au_calloc($1, $2)` with a literal count, as the anchor for a tile. The
+   embed's result type carries the element type; the count is the one thing the
+   footprint needs and the only thing a caller can make dynamic. *)
+(* The *call* anchor: a buffer from `Memory.allocateBuffer(count)` is the same
+   shape one step removed — the call's result type carries the element type
+   and the argument carries the count, but the `au_calloc` sits in the callee.
+   The mono id is opaque (`Id.MonoId n`), so the identity is the callee's own
+   shape: a function monomorph whose single `MReturn` is an `au_calloc` embed
+   whose count argument names one of its own parameters. A fixed-size allocator,
+   a wrapper that returns something else, or a function with two returns is not
+   the allocator and grants nothing. `allocators_of_decls` is that table. *)
+type allocators = (Id.mono_id * mono_ty) list
+
+let rec returns (s: mstmt) : mexpr list =
+  match s with
+  | MReturn value -> [ value ]
+  | MBlock (first, second) -> returns first @ returns second
+  | MIf (_, then_branch, else_branch) -> returns then_branch @ returns else_branch
+  | MWhile (_, body) | MFor (_, _, _, body) | MBorrow { body; _ } -> returns body
+  | MLet (_, _, body) | MDestructure (_, _, body) -> returns body
+  | MCase (_, whens, _) ->
+      List.concat_map (fun (MTypedWhen (_, _, branch)) -> returns branch) whens
+  | MSkip | MAssign _ | MAssignVar _ | MInitialAssign _ | MDiscarding _
+  | MLetTmp _ | MAssignTmp _ ->
+      []
+
+(* The allocation a monomorphized allocator performs: one return, the
+   `au_calloc` embed, and its count is the function's own parameter. *)
+let allocator_result (params: mvalue_parameter list) (body: mstmt) : mono_ty option =
+  let names =
+    List.map (fun (MValueParameter (id, _)) -> ident_string id) params
+  in
+  let count_is_a_parameter (e: mexpr) : bool =
+    match e with
+    | MLocalVar (q, _) | MTemporary (q, _) | MParamVar (q, _) ->
+        List.mem (ident_string q) names
+    | _ -> false
+  in
+  match returns body with
+  | [ MEmbed (ty, code, [ _size; count ]) ]
+    when String.trim code = "au_calloc($1, $2)" && count_is_a_parameter count -> (
+      match element_of ty with Some _ -> Some ty | None -> None)
+  | _ -> None
+
+let allocators_of_decls (decls: mdecl list) : allocators =
+  List.filter_map
+    (function
+      | MFunctionMonomorph (id, params, _rt, body) ->
+          Option.map (fun ty -> (id, ty)) (allocator_result params body)
+      | _ -> None)
+    decls
+
+(* A literal count, through the casts the frontend writes around an index
+   (`allocateBuffer(4)` monomorphizes the argument with an `Index` cast). *)
+let rec literal_int (e: mexpr) : int option =
+  match e with
+  | MIntConstant text -> int_of_string_opt (String.trim text)
+  | MCast (inner, _) | MTypecast (inner, _) -> literal_int inner
+  | _ -> None
+
+let tile_alloc ?(allocators = []) (expr: mexpr) : (mono_ty * int) option =
+  match expr with
+  | MEmbed (ty, code, [ _size; count ]) when String.trim code = "au_calloc($1, $2)" -> (
+      match literal_int count with
+      | Some len when len > 0 -> Some (ty, len)
+      | _ -> None)
+  | MGenericFuncall (id, [ count ], _rt) when List.mem_assoc id allocators -> (
+      (* The element type is the allocator's: `Memory.allocateBuffer[T]` returns
+         `Address[T]`, and the embed's type is that `T`. The call's own result
+         type is the same type, but taking it from the callee means a call whose
+         declared type is a lie grants nothing. *)
+      match literal_int count, List.assoc_opt id allocators with
+      | Some len, Some ty when len > 0 -> Some (ty, len)
+      | _ -> None)
   | _ -> None
 
 (* An index the lowering can resolve at compile time. *)
@@ -212,20 +286,23 @@ let drop_first (s: mstmt) : mstmt = match s with MBlock (_, rest) -> rest | _ ->
    keeps the embed in the initial assignment itself, so both shapes are the
    same anchor. The second component is the temporary the lowering must
    decline, or the tile's own name when there is none. *)
-let anchor_of (allocs: (string, mono_ty * int) Hashtbl.t) (name: identifier) (rhs: mexpr)
-    : ((mono_ty * int) * string) option =
+let anchor_of ?(allocators = []) (allocs: (string, mono_ty * int) Hashtbl.t) (name: identifier)
+    (rhs: mexpr) : ((mono_ty * int) * string) option =
   match rhs with
   | MTemporary (tmp, _) -> (
       match Hashtbl.find_opt allocs (ident_string tmp) with
       | Some entry -> Some (entry, ident_string tmp)
       | None -> None)
-  | _ -> Option.map (fun entry -> (entry, ident_string name)) (tile_alloc rhs)
+  | _ ->
+      Option.map
+        (fun entry -> (entry, ident_string name))
+        (tile_alloc ~allocators rhs)
 
-let tile_of_let (allocs: (string, mono_ty * int) Hashtbl.t) (name: identifier) (body: mstmt) :
-    tile option =
+let tile_of_let ?(allocators = []) (allocs: (string, mono_ty * int) Hashtbl.t)
+    (name: identifier) (body: mstmt) : tile option =
   match first_stmt body with
   | MInitialAssign (q, rhs) when binds_q (ident_string name) q -> (
-      match anchor_of allocs name rhs with
+      match anchor_of ~allocators allocs name rhs with
       | None -> None
       | Some ((pointer_ty, len), tmp_name) -> (
           match element_of pointer_ty with
@@ -264,17 +341,17 @@ let tile_of_let (allocs: (string, mono_ty * int) Hashtbl.t) (name: identifier) (
   | _ -> None
 
 (* Every static tile a function body allocates, in binding order. *)
-let tiles (body: mstmt) : tile list =
+let tiles ?(allocators = []) (body: mstmt) : tile list =
   let allocs : (string, mono_ty * int) Hashtbl.t = Hashtbl.create 8 in
   let found = ref [] in
   let rec stmt_iter (s: mstmt) : unit =
     (match s with
     | MLetTmp (tmp, _, value) -> (
-        match tile_alloc value with
+        match tile_alloc ~allocators value with
         | Some entry -> Hashtbl.replace allocs (ident_string tmp) entry
         | None -> ())
     | MLet (name, _, body) -> (
-        match tile_of_let allocs name body with
+        match tile_of_let ~allocators allocs name body with
         | Some tile -> found := tile :: !found
         | None -> ())
     | _ -> ());
