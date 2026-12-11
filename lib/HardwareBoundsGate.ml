@@ -339,9 +339,18 @@ let refinement_rows_json ?compiler_arena (mono: mono_module) : Yojson.Basic.t =
   in
   let lane = match placement "lane" with Some (`String l) -> l | _ -> "emit" in
   let arena = match placement "arena_bytes" with Some (`Int n) -> n | _ -> 0 in
+  (* The monomorphic tree's own loop count. The CPS walk in `RefinementRows`
+     counts the `While`s the lowering emitted, so it cannot notice a `for`/`while`
+     the lowering never emitted: that build reports one fewer subject and every
+     figure it states still adds up. This walk is over the tree before the
+     lowering, so it is the denominator a short CPS walk has to match. *)
+  let mono_loops =
+    match placement "step_loops" with Some (`List loops) -> `Int (List.length loops) | _ -> `Int 0
+  in
   `Assoc
     [ ("module", (match placement "module" with Some v -> v | None -> `String ""));
       ("lane", `String lane);
+      ("mono_loops", mono_loops);
       ("spans", `List spans);
       ( "arena",
         `Assoc

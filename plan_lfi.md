@@ -535,6 +535,15 @@ Done:
   The pin is a comparison: a scratch copy whose loop-turn wrapper leaves the
   shared emitter must fail it (`LFI: the fuel-site pin refuses a loop turn that
   left the shared step (L2)`), so a pin that could only ever pass is red.
+- **The control sweep holds on the metered lowering (2026-12-10).**
+  `make drift-controls` at `ea869ef1e`, in a detached worktree so no concurrent
+  session could move the bridge under it: `w3-drift-controls: 19 case(s) held
+  in 75m59s with -j 6` (all nineteen, none skipped), the eleven read-only
+  controls, `w5-resample-drift-control`, `obj-drift-control` and
+  `subst-obligation-drift-control` all held, and the same tree's gate reads
+  `283 passed, 15 explained gap(s), 0 failed` (a worktree carries none of the
+  gitignored corpora, which is why its gap count is higher than the checkout's).
+  The row is in `docs/data/w3/drift-timings.tsv`.
 
 Remaining:
 - The shared budget is thread-local and armed at compile time; a host that
