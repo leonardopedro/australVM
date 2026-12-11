@@ -23,6 +23,15 @@
 //! compilation invocation, not of the derivation's inputs — recording
 //! `proven` must never flip a Merkle id.
 //!
+//! `JOBS` is *not* added to that exclusion list, and must not be. A plan's
+//! `env_vars` are declarations its author made, and this hash is computed by
+//! walking the plan without building anything, so it has no way to tell a
+//! parallelism knob from an input and no reason to: ignoring one here would
+//! make two differently-declared plans share an id, breaking the closure
+//! guard's direction. The build-time key that ignores `JOBS` is
+//! `avm_exec::NON_IDENTITY_ENV`, and it answers a different question — what
+//! one stage's assembled environment decides.
+//!
 //! # Closure digest (freshness guard, §4.2)
 //!
 //! [`calculate_closure_digest`] hashes the *same information* as
