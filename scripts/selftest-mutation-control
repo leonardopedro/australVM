@@ -2,18 +2,20 @@
 # mutation control — each selftest must go red when the script it pins moves.
 #
 # `scripts/ci-logs-selftest` and `scripts/check-census-selftest` pin text and
-# exit statuses of scripts that are edited by hand, so a pin that no longer
-# measures anything passes exactly as quietly as one that still does. This
-# control mutates a scratch *copy* of each pinned script (never the tree) and
-# requires the selftest to fail, which is the one observation a passing selftest
-# cannot make about itself.
+# exit statuses of scripts that are edited by hand, and `scripts/w3-emitter-
+# drift-control --selftest` / `scripts/w93-closure-drift-control --selftest` pin
+# gate messages and verdicts the same way. A pin that no longer measures anything
+# passes exactly as quietly as one that still does. This control mutates a
+# scratch *copy* of each pinned script (never the tree) and requires the selftest
+# to fail, which is the one observation a passing selftest cannot make about
+# itself.
 #
 # Every family also runs its selftest against an unmutated copy first: mutations
 # are applied to a staged root, and if that staging broke the harness the
 # selftest would be red for the wrong reason. A mutation whose pattern does not
 # match is reported as a failure too — a control that applies nothing measures
-# nothing. The two selftests read `CI_LOGS_SELFTEST_ROOT` /
-# `CHECK_CENSUS_SELFTEST_ROOT` for exactly this.
+# nothing. The selftests read `CI_LOGS_SELFTEST_ROOT`, `CHECK_CENSUS_SELFTEST_ROOT`,
+# `W3_EMITTER_SELFTEST_ROOT` and `W93_CLOSURE_SELFTEST_ROOT` for exactly this.
 #
 # Cases:
 #   ci-logs/jobs-stop      `jobs_of` returns after page 1 — the two-page table
@@ -27,6 +29,14 @@
 #                          the job, not pass it silently.
 #   census/distinct-quote  the distinct-texts quote is dropped from `want` —
 #                          the selftest's second quote case must go unannounced.
+#   w3-emitter/detail      the gate's emitter [detail] is reworded — the
+#                          control's selftest pins `EMITTERS says`, so its
+#                          transcripts and the gate stop agreeing.
+#   w3-emitter/verdict     the verdict's detail guard is dropped — a transcript
+#                          with no [detail] must be refused, not accepted.
+#   w93-closure/detail     the gate's §W9.3 closure [detail] is reworded — the
+#                          control's selftest pins `§W9.3 closure:`.
+#   w93-closure/verdict    the same dropped detail guard on the closure verdict.
 #
 # Exit 0 = every mutation was caught and every control run was green;
 # 1 = a mutation survived, a control run was red, or a mutation did not apply;
@@ -96,6 +106,36 @@ census_case() { # census_case <label> <old> <new>
     [ "$rc" = 1 ] && caught=$((caught + 1))
 }
 
+# The two drift controls need the gate's source (they pin its messages), the plan
+# they perturb, and their own script: a root where all three are staged.
+drift_root() { # drift_root <dir> <control-script>
+    mkdir -p "$1/scripts"
+    cp "$repo_root/scripts/verify-invariants" "$1/scripts/verify-invariants"
+    cp "$repo_root/PLAN_sota_kernel_verification.md" \
+        "$1/PLAN_sota_kernel_verification.md"
+    cp "$repo_root/scripts/$2" "$1/scripts/$2"
+}
+
+drift_case() { # drift_case <family> <control> <root-var> <label> <relpath> <old> <new>
+    local family="$1" control="$2" rootvar="$3" label="$4"
+    local dir="$tmp/$family-$label" rc=0
+    drift_root "$dir" "$control"
+    mutate "$dir/$5" "$6" "$7" \
+        || { fail "$family/$label: the mutation did not apply"; return; }
+    env "$rootvar=$dir" bash "$dir/scripts/$control" --selftest \
+        >"$tmp/log" 2>&1 || rc=$?
+    [ "$rc" = 1 ] || fail "$family/$label: the selftest exited $rc, wanted 1 ($(tail -1 "$tmp/log"))"
+    [ "$rc" = 1 ] && caught=$((caught + 1))
+}
+
+drift_plain() { # drift_plain <family> <control> <root-var>
+    local family="$1" control="$2" rootvar="$3" dir="$tmp/$1-plain" rc=0
+    drift_root "$dir" "$control"
+    env "$rootvar=$dir" bash "$dir/scripts/$control" --selftest \
+        >"$tmp/log" 2>&1 || rc=$?
+    [ "$rc" = 0 ] || fail "$family/plain: the staged copy is red, so a mutation's red is not the pin ($(tail -1 "$tmp/log"))"
+}
+
 # --- the control: the staged, unmutated copies must be green ---------------
 rc=0
 ci_root "$tmp/ci-plain"
@@ -108,6 +148,9 @@ census_root "$tmp/census-plain"
 env CHECK_CENSUS_SELFTEST_ROOT="$tmp/census-plain" \
     bash "$repo_root/scripts/check-census-selftest" >"$tmp/log" 2>&1 || rc=$?
 [ "$rc" = 0 ] || fail "census/plain: the staged copy is red, so a mutation's red is not the pin ($(tail -1 "$tmp/log"))"
+
+drift_plain w3-emitter w3-emitter-drift-control W3_EMITTER_SELFTEST_ROOT
+drift_plain w93-closure w93-closure-drift-control W93_CLOSURE_SELFTEST_ROOT
 
 # --- ci-logs: pagination and its stop condition ----------------------------
 ci_case jobs-stop 'page += 1' 'return jobs'
@@ -124,8 +167,25 @@ census_case distinct-quote \
     '    f"{len(distinct)} distinct texts",' \
     '    # the distinct-texts quote is no longer checked'
 
+# --- the drift controls' selftest paths: a gate message and the verdict ------
+# The gate's [detail] is what the control's verdict greps for, and its selftest
+# pins the same fragment against the gate's source; a reworded detail must turn
+# that pin red. The guard is the verdict itself: dropped, a transcript with no
+# [detail] would read as a hold.
+drift_case w3-emitter w3-emitter-drift-control W3_EMITTER_SELFTEST_ROOT \
+    detail scripts/verify-invariants 'EMITTERS says' 'EMITTERS holds'
+drift_case w3-emitter w3-emitter-drift-control W3_EMITTER_SELFTEST_ROOT \
+    verdict scripts/w3-emitter-drift-control \
+    'if ! grep -F "$EMITTER_DETAIL" "$log" | grep -qF "$EMITTER_DETAIL_ISA"; then' \
+    'if false; then'
+drift_case w93-closure w93-closure-drift-control W93_CLOSURE_SELFTEST_ROOT \
+    detail scripts/verify-invariants '§W9.3 closure:' '§W9.3 digest:'
+drift_case w93-closure w93-closure-drift-control W93_CLOSURE_SELFTEST_ROOT \
+    verdict scripts/w93-closure-drift-control \
+    'if [ -z "$detail" ]; then' 'if false; then'
+
 if [ "$fails" -ne 0 ]; then
     echo "mutation-control: $fails case(s) regressed" >&2
     exit 1
 fi
-echo "mutation-control: 5 mutation(s) caught, 2 unmutated control(s) green"
+echo "mutation-control: 9 mutation(s) caught, 4 unmutated control(s) green"

@@ -5483,10 +5483,15 @@ esac
 # does. `scripts/selftest-mutation-control` mutates a scratch copy of
 # `scripts/ci-logs` and of `scripts/check-census` and requires each selftest (the
 # one above and `check-census-selftest`, which runs in the `census` job) to go
-# red — after first running both against an unmutated copy, so a red cannot be
-# the staging breaking the harness. It touches no tracked file and needs nothing
-# but python3; exit 2 is its documented "python3 absent", read here as a gap.
-check_py_gap_ok "CI: both selftests go red when the script they pin moves (mutation control)" \
+# red; the same way it rewords a message in a scratch copy of this script (and
+# drops each drift control's detail guard in a scratch copy of the control) and
+# requires `scripts/w3-emitter-drift-control --selftest` and
+# `scripts/w93-closure-drift-control --selftest` to go red, so the pins those
+# controls hold against this file are measured without a gate run. Every family
+# first runs against an unmutated copy, so a red cannot be the staging breaking
+# the harness. It touches no tracked file and needs nothing but python3; exit 2
+# is its documented "python3 absent", read here as a gap.
+check_py_gap_ok "CI: every selftest goes red when the script it pins moves (mutation control)" \
     bash "$repo_root/scripts/selftest-mutation-control"
 
 # --- CI: the scheduled umbrella run is flagged when it is missing or red ------

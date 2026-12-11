@@ -27,19 +27,32 @@
 #      emitter checks. The perturbation must be isolated to the digest column, so
 #      the fail is that column's claim and not a broken tree.
 #
+# `--selftest` exercises the parts that need no gate run: the plan perturbation,
+# every literal this control pins in the gate's source, and the verdict itself
+# against synthetic transcripts (one that holds, one missing the drift [FAIL],
+# one missing its [detail]). That is the path `scripts/selftest-mutation-control`
+# mutates, so a control whose verdict stopped refusing a missed drift, or whose
+# pins stopped matching the gate, is caught without a gate run.
+# `W93_CLOSURE_SELFTEST_ROOT` points the selftest at a staged root; the mutation
+# control never touches the tree.
+#
 # The repository is never edited — the perturbed plan lives in a scratch
 # directory and `mm0/approved/` is only read. Nothing here can approve an
 # artifact.
 #
-# Usage: scripts/w93-closure-drift-control   (run under `nix develop`: the gate
-#                                            needs python3)
-# Exit: 0 the control holds, 1 it does not, 2 could not run.
+# Usage: scripts/w93-closure-drift-control [--selftest]   (run under `nix develop`:
+#                                                         the gate needs python3)
+# Exit: 0 the control holds (the selftest passes), 1 it does not, 2 could not run.
 set -uo pipefail
 
-ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+ROOT="${W93_CLOSURE_SELFTEST_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
 PLAN="$ROOT/PLAN_sota_kernel_verification.md"
 GATE="$ROOT/scripts/verify-invariants"
 ART=store_projection_toy
+
+FAIL_NAME="W9.3: the composition table's closure digests match the files it records"
+FAIL_LINE="[FAIL] $FAIL_NAME"
+DETAIL_HEAD='§W9.3 closure:'
 
 say()  { printf '%s\n' "$*"; }
 fail() { printf 'w93-closure-drift-control: FAIL %s\n' "$*" >&2; }
@@ -51,16 +64,24 @@ command -v python3 >/dev/null 2>&1 || {
 [ -f "$PLAN" ] || { fail "no plan at $PLAN"; exit 2; }
 [ -f "$GATE" ] || { fail "no gate at $GATE"; exit 2; }
 
-work="$(mktemp -d)"
-trap 'rm -rf "$work"' EXIT INT TERM
-perturbed="$work/PLAN.md"
-prefixes="$work/prefixes"
+# The lines the perturbation must leave untouched. Matched without the counts
+# parenthetical the gate appends (`(4 row(s), N from mm0/approved/)`): N follows
+# the tree's approvals, and a control that retyped it would go red the day an
+# artifact is approved while the check it names is still green. One list feeds
+# both the verdict (as `[pass] <name>`) and the selftest's source pins.
+pass_names() {
+    cat <<'WANT'
+W9.3: the composition table's counts match the files it records
+W9.3: an approved copy that drops an axiom fails the composition counts
+W3: the plan's §W3 stmts column matches what each artifact holds
+W3: every §W3 emitter cell names a real command
+WANT
+}
 
-# ── 1. the perturbation: one cell, one row ─────────────────────────────────
-python3 - "$PLAN" "$perturbed" "$ART" "$prefixes" <<'PY' || exit 2
+perturb() { # perturb <plan> <dst>: prints "<drifted12> <real12>"
+    python3 - "$1" "$2" "$ART" <<'PY'
 import pathlib, sys
-src, dst, art, pref = (pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]),
-                       sys.argv[3], pathlib.Path(sys.argv[4]))
+src, dst, art = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]), sys.argv[3]
 rows = src.read_text().splitlines(keepends=True)
 hits = 0
 row_prefix = f"| `{art}` | 70 |"
@@ -75,12 +96,127 @@ for i, line in enumerate(rows):
     drifted = ("1" if real[0] != "1" else "2") + real[1:]
     cells[4] = cells[4].replace(real, drifted)
     rows[i] = "|".join(cells)
-    pref.write_text(f"{drifted[:12]} {real[:12]}\n")
+    print(f"{drifted[:12]} {real[:12]}")
     hits += 1
 if hits != 1:
     raise SystemExit(f"expected one `{art}` row with a 70 stmts cell, found {hits}")
 dst.write_text("".join(rows))
 PY
+}
+
+closure_verdict() { # closure_verdict <gate log> <drifted12> <real12>: 0 = holds
+    local log="$1" new12="$2" old12="$3" want missing="" detail
+    if ! grep -qF "$FAIL_LINE" "$log"; then
+        printf "  no '%s' in the run\n" "$FAIL_LINE" >&2
+        return 1
+    fi
+    # As in the counts control, the source word follows the row's state.
+    detail="$(grep -F "[detail] $DETAIL_HEAD" "$log" \
+        | grep -E "$ART\\(says '$new12…', (staging|approved) '$old12…'\\)")"
+    if [ -z "$detail" ]; then
+        grep -F "[detail] $DETAIL_HEAD" "$log" | sed 's/^/  /' >&2
+        printf '  the detail does not name %s with both digest prefixes\n' "$ART" >&2
+        return 1
+    fi
+    while IFS= read -r want; do
+        grep -qF "[pass] $want" "$log" || missing="$missing
+  $want"
+    done <<EOF
+$(pass_names)
+EOF
+    if [ -n "$missing" ]; then
+        printf '  the perturbation took other lines with it:%s\n' "$missing" >&2
+        return 1
+    fi
+    return 0
+}
+
+selftest() {
+    local work rc=0 needle n=0 out new12 old12
+    work="$(mktemp -d)"
+
+    # 1. the perturbation still finds its row and rewrites the digest cell
+    if ! out="$(perturb "$PLAN" "$work/PLAN.md")"; then
+        fail "the perturbation did not produce the drifted digest"
+        rm -rf "$work"
+        return 1
+    fi
+    read -r new12 old12 <<<"$out"
+    if [ -z "$new12" ] || [ -z "$old12" ] || [ "$new12" = "$old12" ]; then
+        fail "the perturbation recorded no differing prefixes"
+        rm -rf "$work"
+        return 1
+    fi
+    grep -qF "| \`$ART\` | 70 |" "$work/PLAN.md" || {
+        fail "the copy no longer carries the 70 stmts cell"
+        rm -rf "$work"
+        return 1
+    }
+
+    # 2. every literal the verdict pins is still a sentence the gate emits
+    while IFS= read -r needle; do
+        n=$((n + 1))
+        if ! grep -qF "$needle" "$GATE"; then
+            fail "the gate no longer says '$needle'"
+            rm -rf "$work"
+            return 1
+        fi
+    done <<EOF
+$FAIL_NAME
+$DETAIL_HEAD
+$(pass_names)
+EOF
+
+    # 3. the verdict itself: one transcript that holds, two that must not
+    local held="$work/held.log" missed="$work/missed.log" nodetail="$work/nodetail.log"
+    {
+        printf '%s\n' "$FAIL_LINE"
+        printf "  [detail] %s %s(says '%s…', staging '%s…')\n" \
+            "$DETAIL_HEAD" "$ART" "$new12" "$old12"
+        while IFS= read -r needle; do
+            printf '[pass] %s (1 row(s))\n' "$needle"
+        done <<EOF
+$(pass_names)
+EOF
+    } > "$held"
+    tail -n +2 "$held" > "$missed"
+    grep -vF "$DETAIL_HEAD" "$held" > "$nodetail"
+
+    if ! closure_verdict "$held" "$new12" "$old12" 2>"$work/verdict.err"; then
+        sed 's/^/  /' "$work/verdict.err" >&2
+        fail "the verdict refuses a transcript that holds"
+        rc=1
+    fi
+    if closure_verdict "$missed" "$new12" "$old12" 2>/dev/null; then
+        fail "the verdict accepts a transcript without the drift [FAIL]"
+        rc=1
+    fi
+    if closure_verdict "$nodetail" "$new12" "$old12" 2>/dev/null; then
+        fail "the verdict accepts a transcript without the closure detail"
+        rc=1
+    fi
+
+    [ "$rc" -eq 0 ] && say "w93-closure-drift-control: selftest ok — digest on a plan copy, $n pinned literal(s) in the gate, verdict held/missed/no-detail"
+    rm -rf "$work"
+    return "$rc"
+}
+
+case "${1:-}" in
+    --selftest) selftest; exit $? ;;
+    "") ;;
+    *) say "usage: scripts/w93-closure-drift-control [--selftest]"; exit 2 ;;
+esac
+
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT INT TERM
+perturbed="$work/PLAN.md"
+prefixes="$work/prefixes"
+
+# ── 1. the perturbation: one cell, one row ─────────────────────────────────
+if ! perturb "$PLAN" "$perturbed" >"$prefixes"; then
+    fail "the copy does not carry the drifted digest"
+    exit 2
+fi
 read -r new12 old12 <"$prefixes" || { fail "the perturbation recorded no prefixes"; exit 2; }
 [ -n "$new12" ] && [ -n "$old12" ] && [ "$new12" != "$old12" ] \
     || { fail "the drifted cell did not differ from the real digest"; exit 2; }
@@ -100,41 +236,12 @@ if [ "$rc" -eq 0 ]; then
     exit 1
 fi
 
-# ── 3. it failed for the right reason ──────────────────────────────────────
-line='[FAIL] W9.3: the composition table'"'"'s closure digests match the files it records'
-if ! grep -qF "$line" "$work/gate.log"; then
-    fail "no '$line' in the run"
+# ── 3. it failed for the right reason, and only there ──────────────────────
+if ! closure_verdict "$work/gate.log" "$new12" "$old12" 2>"$work/verdict.err"; then
+    sed 's/^/w93-closure-drift-control: FAIL /' "$work/verdict.err" >&2
     exit 1
 fi
-# As in the counts control, the source word follows the row's state.
-detail="$ART(says '$new12…', ... '$old12…')"
-if ! grep -F '[detail] §W9.3 closure:' "$work/gate.log" \
-        | grep -qE "$ART\\(says '$new12…', (staging|approved) '$old12…'\\)"; then
-    grep -F '[detail] §W9.3 closure:' "$work/gate.log" | sed 's/^/  /' >&2
-    fail "the detail does not name $ART with both digest prefixes"
-    exit 1
-fi
-say "detail:    $(grep -F '[detail] §W9.3 closure:' "$work/gate.log" \
-    | grep -E "$ART\(says '$new12…', (staging|approved) '$old12…'\)" | head -1 | sed 's/^ *//')"
-
-# ── 4. everything else still passes ────────────────────────────────────────
-# Matched without the counts parenthetical the gate appends (`(4 row(s), N from
-# mm0/approved/)`): N follows the tree's approvals, and a control that retyped
-# it would go red the day an artifact is approved while the check it names is
-# still green.
-missing=""
-while IFS= read -r want; do
-    grep -qF "$want" "$work/gate.log" || missing="$missing
-  $want"
-done <<'WANT'
-[pass] W9.3: the composition table's counts match the files it records
-[pass] W9.3: an approved copy that drops an axiom fails the composition counts
-[pass] W3: the plan's §W3 stmts column matches what each artifact holds
-[pass] W3: every §W3 emitter cell names a real command
-WANT
-if [ -n "$missing" ]; then
-    fail "the perturbation took other lines with it:$missing"
-    exit 1
-fi
+say "detail:    $(grep -F "[detail] $DETAIL_HEAD" "$work/gate.log" \
+    | grep -E "$ART\\(says '$new12…', (staging|approved) '$old12…'\\)" | head -1 | sed 's/^ *//')"
 say "control:   holds — one drifted digest, the closure [FAIL], every count and §W3 line unchanged"
 exit 0

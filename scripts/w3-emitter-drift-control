@@ -27,17 +27,35 @@
 #      so a drifted plan fails it too, which is the gate telling the same truth
 #      twice. Measured: exactly those three lines turn red, nothing else.
 #
+# `--selftest` exercises the parts that need no gate run: the plan perturbation,
+# every literal this control pins in the gate's source, and the verdict itself
+# against synthetic transcripts (one that holds, one missing the drift [FAIL],
+# one missing its [detail], one carrying an unrelated [FAIL]). That is the path
+# `scripts/selftest-mutation-control` mutates, so a control whose verdict stopped
+# refusing a missed drift, or whose pins stopped matching the gate, is caught
+# without a gate run. `W3_EMITTER_SELFTEST_ROOT` points the selftest at a staged
+# root; the mutation control never touches the tree.
+#
 # The repository is never edited — the perturbed plan lives in a scratch directory
 # and `mm0/approved/` is only read. Nothing here can approve an artifact.
 #
-# Usage: scripts/w3-emitter-drift-control   (run under `nix develop`: the gate
-#                                           needs python3 for the comparator)
-# Exit: 0 the control holds, 1 it does not, 2 could not run.
+# Usage: scripts/w3-emitter-drift-control [--selftest]   (run under `nix develop`:
+#                                                        the gate needs python3)
+# Exit: 0 the control holds (the selftest passes), 1 it does not, 2 could not run.
 set -uo pipefail
 
-ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+ROOT="${W3_EMITTER_SELFTEST_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
 PLAN="$ROOT/PLAN_sota_kernel_verification.md"
 GATE="$ROOT/scripts/verify-invariants"
+
+FAIL_NAME='W3: every §W3 emitter cell names a real command'
+FAIL_LINE="[FAIL] $FAIL_NAME"
+EMITTER_DETAIL='§W3 emitter column:'
+EMITTER_DETAIL_ISA="isa(cell says 'scripts/toy-witness check', EMITTERS says 'scripts/isa-encdec check')"
+APPROVED_FAIL_NAME="W3: every approved §W3 row's emitter still produces its approved copy"
+APPROVED_FAIL_LINE="[FAIL] $APPROVED_FAIL_NAME"
+APPROVED_DETAIL="isa(the row says 'scripts/toy-witness check', the registry says 'scripts/isa-encdec check' for it)"
+REGISTRY_FAIL_NAME='W3: an approved §W3 row whose emitter left the registry is refused'
 
 say()  { printf '%s\n' "$*"; }
 fail() { printf 'w3-emitter-drift-control: FAIL %s\n' "$*" >&2; }
@@ -49,12 +67,19 @@ command -v python3 >/dev/null 2>&1 || {
 [ -f "$PLAN" ] || { fail "no plan at $PLAN"; exit 2; }
 [ -f "$GATE" ] || { fail "no gate at $GATE"; exit 2; }
 
-work="$(mktemp -d)"
-trap 'rm -rf "$work"' EXIT INT TERM
-perturbed="$work/PLAN.md"
+# The §W3 lines the perturbation must leave untouched. One list feeds both the
+# verdict (as `[pass] <name>`) and the selftest's source pins (as `<name>`), so a
+# reworded pass line is caught once, not in two places that can drift apart.
+pass_names() {
+    cat <<'WANT'
+W3: the plan's §W3 stmts column matches what each artifact holds
+W3: every pending §W3 row's artifact re-derives into a staging
+W3: stage-approvals' artifact list is the §W3 table's rows
+WANT
+}
 
-# ── 1. the perturbation: one cell, one row ─────────────────────────────────
-python3 - "$PLAN" "$perturbed" <<'PY' || exit 2
+perturb() { # perturb <plan> <dst>: rewrite the isa row's emitter cell in a copy
+    python3 - "$1" "$2" <<'PY' || return 1
 import pathlib, sys
 src, dst = (pathlib.Path(p) for p in sys.argv[1:3])
 rows = src.read_text().splitlines(keepends=True)
@@ -77,7 +102,135 @@ if hits != 1:
     raise SystemExit(f"expected one `mm0/isa.mm0` row, found {hits}")
 dst.write_text("".join(rows))
 PY
-grep -q '| `mm0/isa.mm0` |.*| `scripts/toy-witness check` |' "$perturbed" || {
+    grep -q '| `mm0/isa.mm0` |.*| `scripts/toy-witness check` |' "$2"
+}
+
+emitter_verdict() { # emitter_verdict <gate log>: 0 = the control holds
+    local log="$1" want missing=""
+    if ! grep -qF "$FAIL_LINE" "$log"; then
+        printf "  no '%s' in the run\n" "$FAIL_LINE" >&2
+        return 1
+    fi
+    if ! grep -F "$EMITTER_DETAIL" "$log" | grep -qF "$EMITTER_DETAIL_ISA"; then
+        grep -F "$EMITTER_DETAIL" "$log" | sed 's/^/  /' >&2
+        printf '  the detail does not name isa with both commands\n' >&2
+        return 1
+    fi
+    while IFS= read -r want; do
+        grep -qF "[pass] $want" "$log" || missing="$missing
+  $want"
+    done <<EOF
+$(pass_names)
+EOF
+    if [ -n "$missing" ]; then
+        printf '  the perturbation took other §W3 lines with it:%s\n' "$missing" >&2
+        return 1
+    fi
+    # isa is an approved row, so the same cell is what the approved-emitter check
+    # reads: the drift must move that line too, and only it. Before the approvals
+    # landed every §W3 row was pending and this line was in the list above.
+    if ! grep -qF "$APPROVED_FAIL_LINE" "$log"; then
+        printf '  the drifted emitter did not move the approved-emitter line\n' >&2
+        return 1
+    fi
+    if ! grep -qF "$APPROVED_DETAIL" "$log"; then
+        printf '  the approved-emitter detail does not name isa with both commands\n' >&2
+        return 1
+    fi
+    local dir
+    dir="$(mktemp -d)"
+    grep '^\[FAIL\] ' "$log" | sed 's/^\[FAIL\] //' > "$dir/fails.txt"
+    printf '%s\n' "$FAIL_NAME" "$APPROVED_FAIL_NAME" "$REGISTRY_FAIL_NAME" \
+        > "$dir/expected.txt"
+    if ! diff -u "$dir/expected.txt" "$dir/fails.txt" > "$dir/fails.diff"; then
+        sed 's/^/  /' "$dir/fails.diff" >&2
+        printf '  the run did not fail exactly the checks the cell feeds\n' >&2
+        rm -rf "$dir"
+        return 1
+    fi
+    rm -rf "$dir"
+    return 0
+}
+
+selftest() {
+    local work rc=0 needle n=0
+    work="$(mktemp -d)"
+
+    # 1. the perturbation still finds its row and writes the drifted cell
+    if ! perturb "$PLAN" "$work/PLAN.md" >/dev/null; then
+        fail "the perturbation did not produce the drifted cell"
+        rm -rf "$work"
+        return 1
+    fi
+
+    # 2. every literal the verdict pins is still a sentence the gate emits
+    while IFS= read -r needle; do
+        n=$((n + 1))
+        if ! grep -qF "$needle" "$GATE"; then
+            fail "the gate no longer says '$needle'"
+            rm -rf "$work"
+            return 1
+        fi
+    done <<EOF
+$FAIL_NAME
+EMITTERS says
+the row says
+$(pass_names)
+$REGISTRY_FAIL_NAME
+EOF
+
+    # 3. the verdict itself: one transcript that holds, three that must not
+    local held="$work/held.log" missed="$work/missed.log"
+    local nodetail="$work/nodetail.log" extra="$work/extra.log"
+    {
+        printf '%s\n' "$FAIL_LINE"
+        printf '  [detail] %s %s\n' "$EMITTER_DETAIL" "$EMITTER_DETAIL_ISA"
+        while IFS= read -r needle; do printf '[pass] %s\n' "$needle"; done <<EOF
+$(pass_names)
+EOF
+        printf '%s\n' "$APPROVED_FAIL_LINE"
+        printf '  [detail] %s\n' "$APPROVED_DETAIL"
+        printf '[FAIL] %s\n' "$REGISTRY_FAIL_NAME"
+    } > "$held"
+    tail -n +2 "$held" > "$missed"
+    grep -vF "$EMITTER_DETAIL" "$held" > "$nodetail"
+    { cat "$held"; printf '[FAIL] %s\n' 'W3: some unrelated check'; } > "$extra"
+
+    if ! emitter_verdict "$held" 2>"$work/verdict.err"; then
+        sed 's/^/  /' "$work/verdict.err" >&2
+        fail "the verdict refuses a transcript that holds"
+        rc=1
+    fi
+    if emitter_verdict "$missed" 2>/dev/null; then
+        fail "the verdict accepts a transcript without the drift [FAIL]"
+        rc=1
+    fi
+    if emitter_verdict "$nodetail" 2>/dev/null; then
+        fail "the verdict accepts a transcript without the drifted detail"
+        rc=1
+    fi
+    if emitter_verdict "$extra" 2>/dev/null; then
+        fail "the verdict accepts a transcript with an unrelated [FAIL]"
+        rc=1
+    fi
+
+    [ "$rc" -eq 0 ] && say "w3-emitter-drift-control: selftest ok — drift on a plan copy, $n pinned literal(s) in the gate, verdict held/missed/no-detail/extra"
+    rm -rf "$work"
+    return "$rc"
+}
+
+case "${1:-}" in
+    --selftest) selftest; exit $? ;;
+    "") ;;
+    *) say "usage: scripts/w3-emitter-drift-control [--selftest]"; exit 2 ;;
+esac
+
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT INT TERM
+perturbed="$work/PLAN.md"
+
+# ── 1. the perturbation: one cell, one row ─────────────────────────────────
+perturb "$PLAN" "$perturbed" || {
     fail "the copy does not carry the drifted cell"
     exit 2
 }
@@ -97,58 +250,12 @@ if [ "$rc" -eq 0 ]; then
     exit 1
 fi
 
-# ── 3. it failed for the right reason ──────────────────────────────────────
-line='[FAIL] W3: every §W3 emitter cell names a real command'
-if ! grep -qF "$line" "$work/gate.log"; then
-    fail "no '$line' in the run"
-    exit 1
-fi
-if ! grep -F '§W3 emitter column:' "$work/gate.log" \
-        | grep -qF "isa(cell says 'scripts/toy-witness check', EMITTERS says 'scripts/isa-encdec check')"; then
-    grep -F '§W3 emitter column:' "$work/gate.log" | sed 's/^/  /' >&2
-    fail "the detail does not name isa with both commands"
+# ── 3. it failed for the right reason, and only there ──────────────────────
+if ! emitter_verdict "$work/gate.log" 2>"$work/verdict.err"; then
+    sed 's/^/w3-emitter-drift-control: FAIL /' "$work/verdict.err" >&2
     exit 1
 fi
 say "detail:    isa(cell says 'scripts/toy-witness check', EMITTERS says 'scripts/isa-encdec check')"
-
-# ── 4. everything else in §W3 still passes, and one derived line moved ─────
-missing=""
-while IFS= read -r want; do
-    grep -qF "$want" "$work/gate.log" || missing="$missing
-  $want"
-done <<'WANT'
-[pass] W3: the plan's §W3 stmts column matches what each artifact holds
-[pass] W3: every pending §W3 row's artifact re-derives into a staging
-[pass] W3: stage-approvals' artifact list is the §W3 table's rows
-WANT
-if [ -n "$missing" ]; then
-    fail "the perturbation took other §W3 lines with it:$missing"
-    exit 1
-fi
-# isa is an approved row, so the same cell is what the approved-emitter check
-# reads: the drift must move that line too, and only it. Before the approvals
-# landed every §W3 row was pending and this line was in the list above.
-grep -qF '[FAIL] W3: every approved §W3 row'"'"'s emitter still produces its approved copy' \
-    "$work/gate.log" || {
-    fail "the drifted emitter did not move the approved-emitter line"
-    exit 1
-}
-grep -qF "isa(the row says 'scripts/toy-witness check', the registry says 'scripts/isa-encdec check' for it)" \
-    "$work/gate.log" || {
-    fail "the approved-emitter detail does not name isa with both commands"
-    exit 1
-}
-grep '^\[FAIL\] ' "$work/gate.log" | sed 's/^\[FAIL\] //' > "$work/fails.txt"
-cat > "$work/expected.txt" <<'EXPECTED'
-W3: every §W3 emitter cell names a real command
-W3: every approved §W3 row's emitter still produces its approved copy
-W3: an approved §W3 row whose emitter left the registry is refused
-EXPECTED
-if ! diff -u "$work/expected.txt" "$work/fails.txt" > "$work/fails.diff"; then
-    sed 's/^/  /' "$work/fails.diff" >&2
-    fail "the run did not fail exactly the checks the cell feeds"
-    exit 1
-fi
 say "control:   holds — one drifted cell, the emitter [FAIL] and isa's approved copy with it,"
 say "           every independent §W3 line unchanged"
 exit 0
