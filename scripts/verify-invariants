@@ -4277,7 +4277,16 @@ _lfi_fuel_sites() {
         awk "/pub extern \"C\" fn $print_fn/,/^}/" "$_lfi_lib_src" \
             | grep -q 'charge_print_bytes' || return 1
     done
-    grep -q 'fn a_print_pays_for_the_bytes_it_writes' "$_lfi_tests"
+    # The rest of the runtime is constant charge: one step for the host work a
+    # small intrinsic does regardless of its argument (`au_exit` writes one
+    # diagnostic, `au_free` returns one system allocation). `au_make_span`
+    # pays through `au_alloc`, which already charges its bytes.
+    awk '/pub extern "C" fn au_exit/,/^}/' "$_lfi_lib_src" \
+        | grep -q 'global_fuel_charge(1)' || return 1
+    awk '/pub extern "C" fn au_free/,/^}/' "$_lfi_lib_src" \
+        | grep -q 'global_fuel_charge(1)' || return 1
+    grep -q 'fn a_print_pays_for_the_bytes_it_writes' "$_lfi_tests" || return 1
+    grep -q 'fn a_constant_charge_intrinsic_pays_exactly_one_step' "$_lfi_tests"
 }
 
 # The pin reads `cps.rs`/`lib.rs`, but what a hosted run loads is the bridge
@@ -4289,15 +4298,25 @@ _lfi_fuel_sites() {
 # lean on that ordering. The scratch-copy control sets `AUSTRALVM_LFI_CPS_SRC`,
 # whose fresh mtime says nothing about the loaded bridge, so the comparison is
 # skipped there.
-_lfi_stale_src=""
-if [ -z "${AUSTRALVM_LFI_CPS_SRC:-}" ] && [ -f "$_bridge_so" ]; then
-    for _lfi_src in "$repo_root/safestos/cranelift/src/cps.rs" \
-                    "$repo_root/safestos/cranelift/src/lib.rs"; do
-        if [ -f "$_lfi_src" ] && [ "$_lfi_src" -nt "$_bridge_so" ]; then
-            _lfi_stale_src="$_lfi_src"
-            break
+# The decision is a function so its failing half can be exercised here: it
+# prints the first source newer than the loaded bridge and nothing when the
+# bridge is current.
+_lfi_stale_bridge_src() {
+    local so="$1"
+    shift
+    local src
+    for src in "$@"; do
+        if [ -f "$src" ] && [ "$src" -nt "$so" ]; then
+            printf '%s\n' "$src"
+            return 0
         fi
     done
+}
+_lfi_stale_src=""
+if [ -z "${AUSTRALVM_LFI_CPS_SRC:-}" ] && [ -f "$_bridge_so" ]; then
+    _lfi_stale_src="$(_lfi_stale_bridge_src "$_bridge_so" \
+        "$repo_root/safestos/cranelift/src/cps.rs" \
+        "$repo_root/safestos/cranelift/src/lib.rs")"
 fi
 if [ -n "$_lfi_stale_src" ]; then
     echo "  [detail] $_lfi_stale_src is newer than $_bridge_so: the bridge the gate loads predates the source this pin reads, so this is a stale build, not a regression in the lowering — rebuild it: make bridge" >&2
@@ -4318,6 +4337,32 @@ fi
 rm -rf "$_lfi_fuel_probe"
 check "LFI: the fuel-site pin refuses a loop turn that left the shared step (L2)" \
     test "$_lfi_fuel_drifted" = yes
+
+# The stale-bridge refusal has only one direction in a normal run (the loaded
+# bridge is current, so the pin passes), so the gate stamps a scratch pair both
+# ways: a bridge older than its sources must name the newer source, and a
+# bridge newer than both must name nothing. A comparison that never fired, or
+# one that fired on a current bridge, would otherwise print the same green
+# line as the real check.
+_lfi_stale_probe="$(mktemp -d)"
+: > "$_lfi_stale_probe/cps.rs"
+: > "$_lfi_stale_probe/lib.rs"
+: > "$_lfi_stale_probe/bridge.so"
+touch -t 202601010000 "$_lfi_stale_probe/bridge.so"
+touch -t 202601020000 "$_lfi_stale_probe/cps.rs" "$_lfi_stale_probe/lib.rs"
+_lfi_stale_control=no
+_lfi_stale_got="$(_lfi_stale_bridge_src "$_lfi_stale_probe/bridge.so" \
+    "$_lfi_stale_probe/cps.rs" "$_lfi_stale_probe/lib.rs")"
+if [ "$_lfi_stale_got" = "$_lfi_stale_probe/cps.rs" ]; then
+    touch -t 202601030000 "$_lfi_stale_probe/bridge.so"
+    if [ -z "$(_lfi_stale_bridge_src "$_lfi_stale_probe/bridge.so" \
+        "$_lfi_stale_probe/cps.rs" "$_lfi_stale_probe/lib.rs")" ]; then
+        _lfi_stale_control=yes
+    fi
+fi
+rm -rf "$_lfi_stale_probe"
+check "LFI: the stale-bridge pin names a newer source and accepts a current bridge (L2)" \
+    test "$_lfi_stale_control" = yes
 
 check "LFI: the hosted compile path passes the manifest's checked-memory request (LFI-3002)" \
     bash -c "grep -q 'compile_cps_to_clif_checked_in_region(' '$repo_root/safestos/cranelift/src/module.rs' \

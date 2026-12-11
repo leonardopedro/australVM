@@ -368,8 +368,13 @@ pub extern "C" fn au_print_span(span: *const u8, kind: i64) {
     let _ = out.flush();
 }
 
+/// L2: ending a metered module is host work — one formatted diagnostic and the
+/// write that carries it — so it costs one step, charged before the text is
+/// built. Constant rather than proportional to the code: the argument is a
+/// value, not a byte count.
 #[no_mangle]
 pub extern "C" fn au_exit(code: i64) {
+    crate::cps::global_fuel_charge(1);
     eprintln!("Austral: Exit with code {code}");
 }
 
@@ -513,6 +518,10 @@ pub extern "C" fn au_free(ptr: *mut u8) {
     if ptr.is_null() || crate::cps::arena_owns(ptr as u64) {
         return;
     }
+    // L2: returning system memory is host work, and a constant amount of it:
+    // one step, charged before the allocator call. Nothing is charged for the
+    // two cases above, where this call hands nothing back.
+    crate::cps::global_fuel_charge(1);
     unsafe { libc::free(ptr as *mut libc::c_void) }
 }
 
