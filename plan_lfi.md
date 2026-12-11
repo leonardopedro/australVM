@@ -634,7 +634,11 @@ Done:
   `314 passed, 15 explained gap(s), 0 failed`
   ([transcript](docs/data/gate/2026-12-11-ocaml-shell-l2-arith.log)): the pin at
   line 434 now requires all twenty arithmetic bodies to charge and names the
-  measurement's child, so the coverage grew without a new gate line.
+  measurement's child, so the coverage grew without a new gate line. When the
+  P6/allocateBuffer work landed as merge `692bf5760` (merged tree
+  `d6ccfa8ce`), the same gate read the same totals
+  ([transcript](docs/data/gate/2026-12-11-ocaml-shell-l2-arith-merged.log)), so
+  the charges and their pin survive the merge.
 
 Remaining:
 - The shared budget is thread-local and armed at compile time; a host that
