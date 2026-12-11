@@ -628,7 +628,13 @@ Done:
   detached worktree, no uncommitted edits — the gate reads
   `314 passed, 15 explained gap(s), 0 failed`
   ([transcript](docs/data/gate/2026-12-11-ocaml-shell-l2-constant-charge.log)),
-  with the three L2 pins at transcript lines 434–436.
+  with the three L2 pins at transcript lines 434–436. Re-measured again at
+  `86f438540` (the arithmetic-intrinsic charges inside that same pin, on top of
+  the other session's L5/L8 probe commit) the committed tree still reads
+  `314 passed, 15 explained gap(s), 0 failed`
+  ([transcript](docs/data/gate/2026-12-11-ocaml-shell-l2-arith.log)): the pin at
+  line 434 now requires all twenty arithmetic bodies to charge and names the
+  measurement's child, so the coverage grew without a new gate line.
 
 Remaining:
 - The shared budget is thread-local and armed at compile time; a host that
