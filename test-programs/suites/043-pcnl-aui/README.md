@@ -26,6 +26,32 @@ Four interfaces, with bodies, no entrypoint:
   dimension and no spread; `SpreadCert` has both. A mean-only target is not a
   certificate by construction (`UsmkError::SpreadCollapsed`).
 
+## 006 — the rest of the module surface (compile-only)
+
+Six more interface/body pairs, one per `pcnl` module the four prohibitions do
+not cover. They state the invariant each Rust module actually enforces, in the
+same integer-stated form as `PcnlSimplex`:
+
+- **`PcnlSatisficing`** — `Φ_{τ,κ,α}`'s parameters (`τ > 0`, `κ > 0`,
+  `0 ≤ α < κ`, `δ > 0`), the plateau identity `Φ = α·L` inside `{L ≤ τ}` for
+  the flat/huberized hinges (the `Softplus` family is deliberately not claimed),
+  and the gradient factor's floor `κ·ψ′ + α ≥ α`.
+- **`PcnlEnsembleDiag`** — the five axes as ratios: in-region fraction ≤ 1,
+  `2·tv ≤ 1` (R15's S2 pair is `tv = 1/4`), Jensen–Shannon nonnegativity, and
+  `ECE ≤ MCE`.
+- **`PcnlRlTrack`** — the offline corpus (`transitions/classes/features > 0`,
+  `β ≥ 0`), the loss' nonnegativity, KL to the uniform reference, and the
+  schedule's `horizon ≥ 1`, `γ ∈ [0, 1]`.
+- **`PcnlCertificate`** — prior mass `a ∈ (0, 1]`, `Ψ ≤ b`, `ω ∈ (0, 1]`,
+  `Z_lo > 0`, the mixture coefficient `ω·Z_lo`, and the D0 separation: changing
+  only the proposal leaves the target hash alone.
+- **`PcnlManifest`** — the FNV-1a offset basis (`0xcbf29ce484222325`, the
+  hash of the empty input) and the flat key order
+  `code < model < data < target < sampler < phases < metric < work`.
+- **`PcnlContinual`** — at least one particle, the standard-deviation floor,
+  `1 ≤ rank ≤ dim` for the low-rank summary, and a nonnegative sequential
+  exponent weight.
+
 ## 002–005 — the four refusals
 
 Each fixture is an implementation that tries the prohibited move, with the

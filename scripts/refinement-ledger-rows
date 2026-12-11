@@ -132,6 +132,20 @@ def check_arena(arena: dict) -> None:
             "the compiler is outside the bound it imposes on modules")
 
 
+def _symbolic_figure(loop: dict, key: str) -> dict:
+    figure = loop.get(key)
+    if not isinstance(figure, dict):
+        raise RowError(
+            f"{loop['loop']}: a symbolic `{key}` is {{'var': <name>, 'offset': <int>}}, "
+            f"got {figure!r}")
+    var, offset = figure.get("var"), figure.get("offset")
+    if not isinstance(var, str) or not var:
+        raise RowError(f"{loop['loop']}: `{key}.var` is {var!r}, not a name")
+    if not isinstance(offset, int) or isinstance(offset, bool):
+        raise RowError(f"{loop['loop']}: `{key}.offset` is {offset!r}, not an integer")
+    return figure
+
+
 def check_loop(loop: dict) -> None:
     """P1's figures: the count, its measure, and the host's `StepMax`.
 
@@ -139,11 +153,45 @@ def check_loop(loop: dict) -> None:
     `p1_the_iterations_are_within_measure` takes (`steps + 1 <= measure`) — and
     with a declared budget the measure must fit it, which is the ledger's
     `a_loops_measure_is_within_the_step_bound` read for this loop.
+
+    A runtime bound states a *symbolic* count instead: `iterations = n + k` and
+    `measure = n + k + 1` over one symbol, which is the same identity written
+    in the form. The offset relation is checked here; the identity itself is
+    what the instance's `loop_i_steps`/`loop_i_measure` axioms state and
+    `loop_i_spends_one` derives. Such a row carries no `step_max`, because
+    comparing a symbolic measure with a constant is the numeric check and this
+    is exactly where it cannot be made.
     """
     for key in ("loop", "iterations", "measure"):
         if key not in loop:
             raise RowError(f"loop row is missing `{key}`: {loop}")
+    if loop.get("symbolic", False):
+        budget = loop.get("step_max")
+        if budget is not None:
+            raise RowError(
+                f"{loop['loop']}: a symbolic row states StepMax {budget!r}, but a "
+                "symbolic measure cannot be compared with a constant; state the row "
+                "without a budget or the loop as uncountable")
+        iterations = _symbolic_figure(loop, "iterations")
+        measure = _symbolic_figure(loop, "measure")
+        if iterations["var"] != measure["var"]:
+            raise RowError(
+                f"{loop['loop']}: iterations are in `{iterations['var']}` but the "
+                f"measure in `{measure['var']}` — one symbol per row")
+        if iterations["offset"] < 0:
+            raise RowError(
+                f"{loop['loop']}: the count form `{iterations['var']} {iterations['offset']:+d}` "
+                "is negative for small bounds; this producer states nonnegative forms")
+        if measure["offset"] != iterations["offset"] + 1:
+            raise RowError(
+                f"{loop['loop']}: measure offset {measure['offset']} is not the "
+                f"iteration offset + 1 ({iterations['offset'] + 1})")
+        return
     iterations, measure = loop["iterations"], loop["measure"]
+    if not isinstance(iterations, int) or isinstance(iterations, bool):
+        raise RowError(f"{loop['loop']}: `iterations` is {iterations!r}, not an integer")
+    if not isinstance(measure, int) or isinstance(measure, bool):
+        raise RowError(f"{loop['loop']}: `measure` is {measure!r}, not an integer")
     if iterations < 0:
         raise RowError(f"{loop['loop']}: {iterations} iteration(s) is negative")
     if measure != iterations + 1:
@@ -161,37 +209,67 @@ def check_loop(loop: dict) -> None:
             "would not reach Return in time")
 
 
-def check_release(release: dict) -> None:
-    """P2's target half: how many release edges the lowering emitted.
+def numerals(k: int) -> str:
+    """The left-nested numeral for `k`: `N_0 = zero`, `N_{k+1} = (plus N_k one)`.
 
-    The row is only reported for a value the lowering releases, and it is
-    `settled` exactly when there is one edge for it — the hypothesis
-    `p2_a_settled_row_has_one_target_edge` takes. Two edges for one value is a
-    double release, which is what the clause forbids, so it is refused here
-    rather than certified as an unsettled row.
+    Left-nested on purpose: the ledger's `plus_assoc` rewrites
+    `(plus (plus b N_k) one)` to `(plus b (plus N_k one))`, which is literally
+    `N_{k+1}` only if the numeral is built the same way.
     """
-    for key in ("value", "release", "edges", "settled"):
+    e = "zero"
+    for _ in range(k):
+        e = f"(plus {e} one)"
+    return e
+
+
+def check_release(release: dict) -> None:
+    """P2's two halves: the source consumption and the target release edge.
+
+    The row is only reported for a value the lowering releases, and it now
+    names both sides: `origin` is the source variable `LinearityCheck` counted
+    uses of, `uses` how many times, `edges` the release sites `Compiler_cps`
+    emitted. The clause is the pairing — `edges == uses` is the ledger's
+    `edges_follow_uses` read as an equation — and `settled` is exactly the
+    one-and-one case, the hypothesis `p2_a_settled_row_has_one_target_edge`
+    takes. Two edges for one value is a double release; two uses for one edge
+    is a release that is not the value's consumption. Both are refused here
+    rather than certified.
+    """
+    for key in ("value", "release", "origin", "uses", "edges", "settled"):
         if key not in release:
             raise RowError(f"release row is missing `{key}`: {release}")
+    origin = release["origin"]
+    if not isinstance(origin, str) or not origin:
+        raise RowError(
+            f"{release['value']}: the row names no source variable, so its edge "
+            "is not paired with a consumption")
+    uses = release["uses"]
+    if not isinstance(uses, int):
+        raise RowError(f"{release['value']}: `uses` is {uses!r}, not an integer")
+    if uses < 1:
+        raise RowError(
+            f"{release['value']}: the source ledger records {uses} consumption(s) "
+            f"of `{origin}`; a release edge needs one to be its consumption")
     edges = release["edges"]
-    if edges < 0:
-        raise RowError(f"{release['value']}: {edges} release edge(s) is negative")
+    if not isinstance(edges, int) or edges < 0:
+        raise RowError(f"{release['value']}: {edges!r} release edge(s)")
     if edges == 0:
         raise RowError(
             f"{release['value']}: a reported row has no release edge; a value the "
             "lowering does not release is not this clause's subject")
+    if edges != uses:
+        raise RowError(
+            f"{release['value']}: the lowering emits {edges} release edge(s) "
+            f"(`{release['release']}`) but the source records {uses} consumption(s) "
+            f"of `{origin}` — the two halves of P2 disagree")
     settled = release["settled"]
     if not isinstance(settled, bool):
         raise RowError(f"{release['value']}: `settled` is {settled!r}, not a boolean")
-    if edges != 1:
+    if settled != (edges == 1 and uses == 1):
         raise RowError(
-            f"{release['value']}: the lowering emits {edges} release edge(s) "
-            f"(`{release['release']}`) for one value; a settled row has one — the "
-            "value would be released more than once")
-    if not settled:
-        raise RowError(
-            f"{release['value']}: the row is not settled, so it cannot be paired "
-            "with its consumption")
+            f"{release['value']}: `settled` is {settled}, but the row is "
+            f"{uses} source consumption(s) to {edges} target edge(s) — a settled "
+            "row is one of each")
 
 
 def check_erasure(erasure: dict) -> None:
@@ -315,6 +393,15 @@ def check_coverage(rows: dict) -> None:
                     f"the monomorphic tree has {mono} loop(s) but the CPS walk "
                     f"visited {visited} — the lowering or the walk dropped one, "
                     f"and the rows would be short without saying so")
+            symbolic = entry.get("symbolic", 0)
+            if not isinstance(symbolic, int) or isinstance(symbolic, bool):
+                raise RowError(
+                    "the loops coverage needs an integer `symbolic` — the rows "
+                    "whose count is a form rather than a number")
+            if not 0 <= symbolic <= emitted:
+                raise RowError(
+                    f"the loops coverage counts {symbolic} symbolic row(s) of "
+                    f"{emitted} — a subset cannot exceed its set")
         if key == "releases":
             sites = entry.get("sites")
             if not isinstance(sites, int):
@@ -323,6 +410,18 @@ def check_coverage(rows: dict) -> None:
                 raise RowError(
                     f"the builds names {emitted} released value(s) but the lowering "
                     f"emits {sites} release site(s)")
+            # The source half has its own denominator: every row must carry the
+            # conservation figure it was paired with, so a producer that dropped
+            # the pairing cannot leave `sites` looking complete.
+            sources = entry.get("sources")
+            if not isinstance(sources, int):
+                raise RowError(
+                    "the releases coverage needs an integer `sources` — the "
+                    "number of rows whose source consumption was paired")
+            if sources != emitted:
+                raise RowError(
+                    f"the releases coverage pairs {sources} source consumption(s) "
+                    f"with {emitted} row(s) — a release edge is unpaired")
         if key == "erasures":
             functions = entry.get("functions")
             if not isinstance(functions, int):
@@ -401,14 +500,35 @@ def facts(rows: dict) -> tuple[list[str], list[str]]:
         terms.append(f"term span_{i}: Row;\n")
         terms.append(f"term tile_{i}: Row;\n")
         axioms.append(f"axiom ends_{i}: $ ends span_{i} tile_{i} $;\n")
-    for i, _loop in enumerate(rows.get("loops", [])):
+    for i, loop in enumerate(rows.get("loops", [])):
         terms.append(f"term loop_{i}: Row;\n")
+        if loop.get("symbolic", False):
+            # A symbolic row's figures are one symbol plus an offset. The two
+            # definitions are stated so the instance names the form the script
+            # checked (`measure.offset == iterations.offset + 1`); MM0 cannot
+            # build the `plus`-chain in a proof term, so the identity itself is
+            # the same axiom a numeric row carries — the offset arithmetic is
+            # what the script re-checks, and it is the clause's content.
+            offset = loop["iterations"]["offset"]
+            terms.append(f"term loop_{i}_bound: Idx;\n")
+            axioms.append(
+                f"axiom loop_{i}_steps: $ ieq (steps loop_{i}) "
+                f"(plus loop_{i}_bound {numerals(offset)}) $;\n")
+            axioms.append(
+                f"axiom loop_{i}_measure: $ ieq (measure loop_{i}) "
+                f"(plus loop_{i}_bound {numerals(offset + 1)}) $;\n")
         axioms.append(
             f"axiom loop_{i}_spends_one: $ le (plus (steps loop_{i}) one) "
             f"(measure loop_{i}) $;\n")
-    for i, _release in enumerate(rows.get("releases", [])):
+    for i, release in enumerate(rows.get("releases", [])):
         terms.append(f"term release_{i}: Row;\n")
         axioms.append(f"axiom settled_{i}: $ settled release_{i} $;\n")
+        # The source figure itself, not only the settled flag: `uses = 1` is
+        # what makes `edges_follow_uses` give the theorem its conclusion, and
+        # stating it is what stops `uses` from being an uninterpreted term the
+        # instance never pins.
+        axioms.append(
+            f"axiom uses_{i}_is_one: $ ieq (uses release_{i}) one $;\n")
     for i, _erasure in enumerate(rows.get("erasures", [])):
         terms.append(f"term erasure_{i}: Row;\n")
         axioms.append(f"axiom erased_{i}: $ erased erasure_{i} $;\n")
@@ -468,11 +588,20 @@ def theorems(rows: dict) -> list[tuple[str, str]]:
             " (a_loops_measure_is_within_the_step_bound))",
         ))
     for i, loop in enumerate(rows.get("loops", [])):
-        out.append((
-            f"-- {loop['loop']}: for ... from {loop['from']} to {loop['to']} runs "
-            f"{loop['iterations']} time(s)",
-            "",
-        ))
+        if loop.get("symbolic", False):
+            it = loop["iterations"]
+            out.append((
+                f"-- {loop['loop']}: for ... from {loop['from']} to {loop['to']} runs "
+                f"{it['var']} {it['offset']:+d} time(s), measured "
+                f"{it['var']} {it['offset'] + 1:+d}",
+                "",
+            ))
+        else:
+            out.append((
+                f"-- {loop['loop']}: for ... from {loop['from']} to {loop['to']} runs "
+                f"{loop['iterations']} time(s)",
+                "",
+            ))
         out.append((
             f"theorem loop_{i}_within_measure: $ le (steps loop_{i}) "
             f"(measure loop_{i}) $",
@@ -675,6 +804,32 @@ def selftest() -> int:
     loop_good = {"loop": "M.f i", "iterations": 11, "measure": 12, "step_max": 1024}
     check_loop(loop_good)
     check_loop({"loop": "M.f i", "iterations": 11, "measure": 12, "step_max": None})
+    # A runtime bound: the same identity in symbolic form.
+    loop_sym = {"loop": "M.f i", "from": 0, "to": "n",
+                "iterations": {"var": "n", "offset": 1},
+                "measure": {"var": "n", "offset": 2}, "symbolic": True}
+    check_loop(loop_sym)
+    loop_sym_cases = {
+        "a symbolic row with no symbol": {**loop_sym,
+            "iterations": {"var": "", "offset": 1}},
+        "a symbolic offset that is not an integer": {**loop_sym,
+            "iterations": {"var": "n", "offset": 1.5}},
+        "a symbolic measure one short": {**loop_sym,
+            "measure": {"var": "n", "offset": 1}},
+        "a symbolic row over two symbols": {**loop_sym,
+            "measure": {"var": "m", "offset": 2}},
+        "a negative symbolic count": {**loop_sym,
+            "iterations": {"var": "n", "offset": -1},
+            "measure": {"var": "n", "offset": 0}},
+        "a symbolic row that claims a StepMax comparison": {**loop_sym,
+            "step_max": 1024},
+    }
+    for what, loop in loop_sym_cases.items():
+        try:
+            check_loop(loop)
+            print(f"[FAIL] selftest: the ground edge accepted {what}")
+        except RowError:
+            refused += 1
     loop_cases = {
         "a measure that is not iterations + 1": {**loop_good, "measure": 11},
         "a negative iteration count": {**loop_good, "iterations": -1, "measure": 0},
@@ -687,15 +842,23 @@ def selftest() -> int:
             print(f"[FAIL] selftest: the ground edge accepted {what}")
         except RowError:
             refused += 1
-    release_good = {"value": "M.f tmp", "release": "rs_x__free", "edges": 1,
-                    "settled": True}
+    release_good = {"value": "M.f tmp", "release": "rs_x__free", "origin": "outcome",
+                    "uses": 1, "edges": 1, "settled": True}
     check_release(release_good)
+    # A source value used twice with its release edge is still a legal pairing
+    # of *figures* — it is simply not a settled row.
+    check_release({**release_good, "uses": 2, "edges": 2, "settled": False})
     release_cases = {
         "a double release": {**release_good, "edges": 2, "settled": False},
-        "a row with no edge": {**release_good, "edges": 0, "settled": False},
+        "a row with no edge": {**release_good, "edges": 0, "uses": 0, "settled": False},
         "a settled flag that is not a boolean": {**release_good, "settled": 1},
         "a settled row flagged unsettled": {**release_good, "settled": False},
         "a negative edge count": {**release_good, "edges": -1, "settled": False},
+        "a row whose source half is missing": {k: v for k, v in release_good.items() if k != "origin"},
+        "a row whose uses are missing": {k: v for k, v in release_good.items() if k != "uses"},
+        "a source with no consumption": {**release_good, "uses": 0, "settled": False},
+        "edges and uses that disagree": {**release_good, "uses": 2, "settled": False},
+        "a settled row over two uses": {**release_good, "uses": 2, "edges": 2, "settled": True},
     }
     for what, release in release_cases.items():
         try:
@@ -739,7 +902,8 @@ def selftest() -> int:
                     "coverage": {"loops": {"visited": 3, "rows": 2,
                                             "uncountable": 1, "mono": 3}}})
     check_coverage({"releases": [{"clause": "P2"}],
-                    "coverage": {"releases": {"sites": 2, "rows": 1}}})
+                    "coverage": {"releases": {"sites": 2, "rows": 1,
+                                              "sources": 1}}})
     # A group the walk saw and found no countable subject in is *stated*, not
     # omitted: the denominator carries the difference.
     check_coverage({"loops": [],
@@ -773,7 +937,13 @@ def selftest() -> int:
             "coverage": {"erasures": {"rows": 1}}},
         "more released values than release sites": {
             "releases": [{"clause": "P2"}, {"clause": "P2"}],
-            "coverage": {"releases": {"sites": 1, "rows": 2}}},
+            "coverage": {"releases": {"sites": 1, "rows": 2, "sources": 2}}},
+        "an unpaired release edge": {
+            "releases": [{"clause": "P2"}, {"clause": "P2"}],
+            "coverage": {"releases": {"sites": 2, "rows": 2, "sources": 1}}},
+        "a release coverage with no source figure": {
+            "releases": [{"clause": "P2"}],
+            "coverage": {"releases": {"sites": 1, "rows": 1}}},
         "an erasure row set shorter than its pass's population": {
             "erasures": [{"clause": "P4"}],
             "coverage": {"erasures": {"functions": 2, "rows": 1}}},
@@ -799,6 +969,7 @@ def selftest() -> int:
         except RowError:
             refused += 1
     expected = (len(span_cases) + len(arena_cases) + len(loop_cases)
+                + len(loop_sym_cases)
                 + len(release_cases) + len(erasure_cases) + len(enclosure_cases)
                 + len(coverage_cases))
     if refused != expected:

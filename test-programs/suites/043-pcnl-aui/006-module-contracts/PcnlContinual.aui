@@ -1,0 +1,43 @@
+-- UL4: sequential Bayesian updates for a pCNL posterior
+-- (`../unfer/pcnl/src/continual.rs`).
+--
+-- The recursion is `π_t ∝ π_{t−1}·exp(−λ·N_t·mean_loss_t)`, and the kernel is
+-- unchanged: the approximation is in the *prior summary*, not in the sampler.
+-- The requirements are the ones `ContinualError` refuses:
+--
+--   * at least one particle (`Empty`), and a positive standard deviation
+--     (`BadStd`) — `stdFloor` states the clamp that keeps a degenerate
+--     coordinate positive rather than silently zero;
+--   * `1 ≤ rank ≤ dim` for the low-rank summary (`Basis(BadRank)`), so the
+--     residual is isotropic over at least the empty set;
+--   * a nonnegative weight for the sequential exponent, since
+--     `exp(−λ·N·mean_loss)` is only a tilt when `λ·N ≥ 0`.
+--
+-- R11 measured the low-rank summary as an alternative and did not adopt it as
+-- the default; that is a measurement, not a contract, and this interface says
+-- so by not encoding a preference between the two summaries.
+module PcnlContinual is
+    """
+    A posterior summary: the particle count, the parameter dimension and the
+    floor the per-coordinate widths are clamped by.
+    """
+    record Posterior: Free is
+        particles: Int64;
+        dim: Int64;
+        minStd: Int64;
+    end;
+
+    pragma Liquid_Requires(Contract => "particles > 0 && dim > 0 && minStd > 0");
+    function diagonal(particles: Int64, dim: Int64, minStd: Int64): Posterior;
+
+    pragma Liquid_Requires(Contract => "dim > 0 && rank > 0 && rank <= dim && minStd > 0");
+    function lowRank(dim: Int64, rank: Int64, minStd: Int64): Posterior;
+
+    pragma Liquid_Requires(Contract => "std > 0 && minStd > 0");
+    pragma Liquid_Ensures(Contract => "result >= minStd");
+    function stdFloor(std: Int64, minStd: Int64): Int64;
+
+    pragma Liquid_Requires(Contract => "tilt > 0 && count > 0 && lossNum >= 0");
+    pragma Liquid_Ensures(Contract => "result >= 0");
+    function sequentialWeight(tilt: Int64, count: Int64, lossNum: Int64): Int64;
+end module.

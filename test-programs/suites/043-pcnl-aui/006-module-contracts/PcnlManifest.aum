@@ -1,0 +1,38 @@
+module body PcnlManifest is
+    """
+    The identity is recorded verbatim; the two structural figures are the
+    requirements' to establish.
+    """
+    record RunIdentity: Free is
+        revision: Int64;
+        dirtyFiles: Int64;
+        nonFinite: Int64;
+    end;
+
+    pragma Liquid_Requires(Contract => "revision > 0 && dirtyFiles >= 0 && nonFinite >= 0");
+    function identity(revision: Int64, dirtyFiles: Int64, nonFinite: Int64): RunIdentity is
+        return RunIdentity(revision => revision, dirtyFiles => dirtyFiles, nonFinite => nonFinite);
+    end;
+
+    pragma Liquid_Requires(Contract => "seed == -3750763034362895579");
+    pragma Liquid_Ensures(Contract => "result == seed");
+    function fnvEmpty(seed: Int64): Int64 is
+        -- Hashing nothing leaves the offset basis: the published vector for
+        -- `fnv1a(b"")`, which the module's test asserts.
+        return seed;
+    end;
+
+    pragma Liquid_Requires(Contract => "code < model && model < data && data < target && target < sampler && sampler < phases && phases < metric && metric < work");
+    pragma Liquid_Ensures(Contract => "result > 0");
+    function keyOrder(code: Int64, model: Int64, data: Int64, target: Int64, sampler: Int64, phases: Int64, metric: Int64, work: Int64): Int64 is
+        -- The distance from the first key to the last: positive exactly
+        -- because the chain is strictly increasing.
+        return work - code;
+    end;
+
+    pragma Liquid_Requires(Contract => "count >= 0");
+    pragma Liquid_Ensures(Contract => "result == count");
+    function eventCount(count: Int64): Int64 is
+        return count;
+    end;
+end module body.

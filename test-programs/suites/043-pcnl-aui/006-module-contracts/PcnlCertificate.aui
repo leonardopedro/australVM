@@ -1,0 +1,49 @@
+-- UL4: the machine-reviewable claim record and its first reference
+-- certificate (`../unfer/pcnl/src/certificate.rs`).
+--
+-- D0's acceptance test is that three identities stay apart: *what* is sampled
+-- (`TargetIdentity`), *how* it is moved (`KernelIdentity`) and *what is
+-- proved* (`Certificate`). `reidentify` states the half an interface can: a
+-- target hash passes through unchanged when only the proposal hash changes, so
+-- two runs that differ in the frozen proposal are the same target and not the
+-- same kernel.
+--
+-- The certificate itself is `Z_lo = a·exp(−b) > 0` from a verified region of
+-- prior mass `a ∈ (0, 1]` and `Ψ ≤ b`, and the mixture coefficient
+-- `c = ω·Z_lo/M` with `ω ∈ (0, 1]` and `M ≥ 1`. `zLower` states the strict
+-- positivity (the part `Z_lo > 0` needs); `coefficient` states the numerator
+-- `ω·Z_lo` over the denominator `ωDen·M`, which is why `M` appears in the
+-- requirement and not in the result.
+--
+-- A zero prior mass or a zero mixture weight is refused here for the same
+-- reason the Rust side refuses it: `c = 0` is not a certificate, it is a
+-- statement that the kernel never proposes.
+module PcnlCertificate is
+    """
+    A claim: the verified region's prior mass, its potential ceiling, the
+    mixture weight and the number of independence-kernel components.
+    """
+    record Claim: Free is
+        priorMassNum: Int64;
+        priorMassDen: Int64;
+        psiBound: Int64;
+        omegaNum: Int64;
+        omegaDen: Int64;
+        components: Int64;
+    end;
+
+    pragma Liquid_Requires(Contract => "priorMassNum > 0 && priorMassNum <= priorMassDen && priorMassDen > 0 && psiBound >= 0 && omegaNum > 0 && omegaNum <= omegaDen && omegaDen > 0 && components > 0");
+    function claim(priorMassNum: Int64, priorMassDen: Int64, psiBound: Int64, omegaNum: Int64, omegaDen: Int64, components: Int64): Claim;
+
+    pragma Liquid_Requires(Contract => "massNum > 0 && massNum <= massDen && massDen > 0 && psiBound >= 0");
+    pragma Liquid_Ensures(Contract => "result > 0");
+    function zLower(massNum: Int64, massDen: Int64, psiBound: Int64): Int64;
+
+    pragma Liquid_Requires(Contract => "omegaNum > 0 && omegaNum <= omegaDen && omegaDen > 0 && zNum > 0 && components > 0");
+    pragma Liquid_Ensures(Contract => "result == omegaNum * zNum");
+    function coefficient(omegaNum: Int64, omegaDen: Int64, zNum: Int64, components: Int64): Int64;
+
+    pragma Liquid_Requires(Contract => "targetHash > 0 && proposalHash > 0");
+    pragma Liquid_Ensures(Contract => "result == targetHash");
+    function reidentify(targetHash: Int64, proposalHash: Int64): Int64;
+end module.

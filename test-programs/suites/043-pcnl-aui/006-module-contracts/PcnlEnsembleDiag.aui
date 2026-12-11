@@ -1,0 +1,56 @@
+-- UL4: the shared ensemble/compressed-model diagnostics
+-- (`../unfer/pcnl/src/ensemble_diag.rs`).
+--
+-- Five axes, and each number is a *ratio or a bound* rather than a bare float:
+-- the interface states them the way the Rust module's unit tests check them,
+-- as integers over a common denominator.
+--
+--   * `region` — the fraction of configurations inside `{L ≤ τ}`: at most the
+--     population, by construction (`in_region_fraction` divides by the finite
+--     count, so the count cannot exceed it).
+--   * `tvDistance` — the S2 pair R15 reports: `tv = 1/4`, stated as
+--     `2·tvNum ≤ tvDen`, which is exactly `tv ≤ 1/2` for a two-member
+--     comparison.
+--   * `jsGap` — Jensen–Shannon nonnegativity, the identity the module's own
+--     tests assert.
+--   * `calibrationBound` — ECE ≤ MCE, the relation the two-bin test measures
+--     (0.37 ≤ 0.42); a single bin reports equality.
+--
+-- `klBound` is deliberately absent: Pinsker already lives in `PcnlSimplex`,
+-- and duplicating the sort here would give two spellings of one claim.
+module PcnlEnsembleDiag is
+    """
+    One report of the five axes. `trainNum/trainDen` is the in-region fit,
+    `tvNum/tvDen` the teacher–student TV, `klNum/klDen` the KL and
+    `jsNum/jsDen` the dark-knowledge gap.
+    """
+    record DiagnosticSet: Free is
+        trainNum: Int64;
+        trainDen: Int64;
+        tvNum: Int64;
+        tvDen: Int64;
+        klNum: Int64;
+        klDen: Int64;
+        jsNum: Int64;
+        jsDen: Int64;
+    end;
+
+    pragma Liquid_Requires(Contract => "trainDen > 0 && trainNum >= 0 && trainNum <= trainDen && tvDen > 0 && tvNum >= 0 && 2 * tvNum <= tvDen && klDen > 0 && klNum >= 0 && jsDen > 0 && jsNum >= 0");
+    function diagnostics(trainNum: Int64, trainDen: Int64, tvNum: Int64, tvDen: Int64, klNum: Int64, klDen: Int64, jsNum: Int64, jsDen: Int64): DiagnosticSet;
+
+    pragma Liquid_Requires(Contract => "total > 0 && inside >= 0 && inside <= total");
+    pragma Liquid_Ensures(Contract => "result == inside");
+    function regionFraction(inside: Int64, total: Int64): Int64;
+
+    pragma Liquid_Requires(Contract => "tvNum >= 0 && tvDen > 0 && 2 * tvNum <= tvDen");
+    pragma Liquid_Ensures(Contract => "result == tvNum");
+    function tvDistance(tvNum: Int64, tvDen: Int64): Int64;
+
+    pragma Liquid_Requires(Contract => "jsNum >= 0 && jsDen > 0");
+    pragma Liquid_Ensures(Contract => "result == jsNum");
+    function jsGap(jsNum: Int64, jsDen: Int64): Int64;
+
+    pragma Liquid_Requires(Contract => "eceNum >= 0 && eceDen > 0 && mceNum >= 0 && mceDen > 0 && eceNum * mceDen <= mceNum * eceDen");
+    pragma Liquid_Ensures(Contract => "result == eceNum");
+    function calibrationBound(eceNum: Int64, eceDen: Int64, mceNum: Int64, mceDen: Int64): Int64;
+end module.

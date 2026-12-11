@@ -1,0 +1,41 @@
+-- UL4: the satisficing "good-enough region" surface
+-- (`../unfer/pcnl/src/satisficing.rs`).
+--
+-- `Φ_{τ,κ,α}(θ) = κ·ψ_δ(L(θ) − τ) + α·L(θ)` with `L ≥ 0`. The parameters are
+-- validated, not documented: `tau > 0`, `kappa > 0`, `0 ≤ alpha < kappa` (the
+-- tilt must stay gentle, or the potential rewards memorization again) and
+-- `delta > 0`.
+--
+-- `plateauPhi` states the property R15.3d needed from the flat/huberized hinge
+-- families: inside the declared set `{L ≤ τ}` the hinge term is identically
+-- zero, so the only contribution is `α·L`. The `Softplus` family is *not*
+-- claimed here — its `ψ′ ≈ ½` at the boundary is exactly why it was not used
+-- for the layer measurement — and the docstring says so rather than leaving
+-- the reader to infer it.
+--
+-- `weight` is the gradient factor `κ·ψ′ + α` the kernel multiplies the inner
+-- gradient by. `ψ′ ∈ [0, 1]` for the declared families, so the factor never
+-- falls below `alpha`: the plateau does not switch the objective off.
+module PcnlSatisficing is
+    """
+    The declared parameters of `Φ`, admitted only when they are the ones the
+    potential's nonnegativity argument requires.
+    """
+    record SatisficingConfig: Free is
+        tau: Int64;
+        kappa: Int64;
+        alpha: Int64;
+        delta: Int64;
+    end;
+
+    pragma Liquid_Requires(Contract => "tau > 0 && kappa > 0 && alpha >= 0 && alpha < kappa && delta > 0");
+    function config(tau: Int64, kappa: Int64, alpha: Int64, delta: Int64): SatisficingConfig;
+
+    pragma Liquid_Requires(Contract => "tau > 0 && loss >= 0 && loss <= tau && alpha >= 0");
+    pragma Liquid_Ensures(Contract => "result == alpha * loss");
+    function plateauPhi(tau: Int64, alpha: Int64, loss: Int64): Int64;
+
+    pragma Liquid_Requires(Contract => "kappa > 0 && alpha >= 0 && alpha < kappa && psiPrime >= 0 && psiPrime <= 1");
+    pragma Liquid_Ensures(Contract => "result >= alpha");
+    function weight(kappa: Int64, alpha: Int64, psiPrime: Int64): Int64;
+end module.

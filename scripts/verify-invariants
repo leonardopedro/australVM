@@ -5076,7 +5076,7 @@ check "LFI: the GPU benchmark measures the replayed frame beside the direct run 
 # script generates (drift), the ground edge must refuse each way a row can be
 # wrong (selftest, once), and — when the toolchain is here — the instance must
 # compile and re-check under `mm0-c`.
-for ul5_rows in Tiles LoopRows Release Erasure Enclosure; do
+for ul5_rows in Tiles LoopRows Release Erasure Enclosure Symbolic; do
   check_py "UL5: $ul5_rows rows generate their committed instance (no drift)" \
       python3 "$repo_root/scripts/refinement-ledger-rows" check \
       --rows="$repo_root/mm0/rows/$ul5_rows.json"
@@ -5094,7 +5094,7 @@ check_py "UL5: trusted_edges.json's gate refuses a wrong edge (selftest)" \
     python3 "$repo_root/scripts/check-trusted-edges" selftest
 # The toolchain half is a [gap] when `mm0-rs`/`mm0-c` are absent, never a pass:
 # its exit code 2 is that case and `check_py` reports it as an explained gap.
-for ul5_rows in Tiles LoopRows Release Erasure Enclosure; do
+for ul5_rows in Tiles LoopRows Release Erasure Enclosure Symbolic; do
   check_py_gap_ok "UL5: the $ul5_rows instance compiles and re-checks (mm0-rs + mm0-c)" \
       python3 "$repo_root/scripts/refinement-ledger-rows" verify \
       --rows="$repo_root/mm0/rows/$ul5_rows.json"
@@ -5188,6 +5188,25 @@ for ul4_case in testsplit-leak:admitTrain mean-only-distill:certify unaligned-sw
   ul4_needle=${ul4_case##*:}
   check "UL4: the $ul4_name refusal is captured and names its prohibition" \
       bash -c "f='$repo_root/test-programs/suites/043-pcnl-aui/*$ul4_name*/austral-stderr.txt'; grep -q '\"kind\": \"\(Type\|Declaration\) Error\"' \$f && grep -q '$ul4_needle' \$f"
+done
+
+# 006 is the rest of the surface: the six modules the four prohibitions do not
+# cover, each stating the invariant its Rust module enforces. The runner
+# discovers and compiles the fixture, so what a passing suite cannot notice is
+# whether the contract is still *the module's* claim rather than a stub that
+# compiles — each row names the one string that carries that module's
+# requirement.
+for ul4_pair in \
+    "PcnlSatisficing:alpha < kappa" \
+    "PcnlEnsembleDiag:eceNum * mceDen <= mceNum * eceDen" \
+    "PcnlRlTrack:horizon >= 1" \
+    "PcnlCertificate:result == omegaNum * zNum" \
+    "PcnlManifest:-3750763034362895579" \
+    "PcnlContinual:rank <= dim"; do
+  ul4_mod=${ul4_pair%%:*}
+  ul4_needle=${ul4_pair##*:}
+  check "UL4: the $ul4_mod contract states its module's invariant" \
+      bash -c "grep -qF -- '$ul4_needle' '$repo_root/test-programs/suites/043-pcnl-aui/006-module-contracts/$ul4_mod.aui'"
 done
 
 # --- Liquid Cycle B: the production wiring for the extracted pass ---

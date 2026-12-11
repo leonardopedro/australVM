@@ -85,6 +85,13 @@ let enabled = ref false
 let path: (int * int) list ref = ref []
 let branch_ids = ref 0
 let current: (string * string * row list ref) option ref = ref None
+(* How many times the checker saw a variable used in the function being
+   checked, by any type — including the ones the timeline ledger does not
+   record. UL5's P2 pairs a release edge with its *source* consumption, and the
+   released value is often a Free type (the checked-adapter union), so the
+   count cannot come from the linear timelines alone. Keyed by function. *)
+let uses: ((string * string), int) Hashtbl.t = Hashtbl.create 8
+let current_uses: (string, int) Hashtbl.t = Hashtbl.create 8
 (* Completed functions, most recent first. Reversed on export. *)
 let completed: (string * string * row list) list ref = ref []
 
@@ -93,7 +100,9 @@ let set_enabled (b: bool): unit =
   if not b then begin
     path := [];
     current := None;
-    completed := []
+    completed := [];
+    Hashtbl.reset uses;
+    Hashtbl.reset current_uses
   end
 
 let is_enabled (): bool = !enabled
@@ -102,13 +111,28 @@ let clear (): unit =
   path := [];
   branch_ids := 0;
   current := None;
-  completed := []
+  completed := [];
+  Hashtbl.reset uses;
+  Hashtbl.reset current_uses
+
+(* Move the open function's use counts into the by-function table. Called when
+   the function closes, whichever hook closes it. *)
+let flush_uses (): unit =
+  match !current with
+  | Some (name, _, _) ->
+      Hashtbl.iter
+        (fun var n -> Hashtbl.replace uses (name, var) n)
+        current_uses
+  | None -> ()
 
 let begin_function ~(name: string) ~(kind: string): unit =
-  if not !enabled then () else
-  (match !current with
-   | Some (n, k, rows) -> completed := (n, k, List.rev !rows) :: !completed
-   | None -> ());
+  if !enabled then begin
+    flush_uses ();
+    (match !current with
+     | Some (n, k, rows) -> completed := (n, k, List.rev !rows) :: !completed
+     | None -> ());
+    Hashtbl.reset current_uses
+  end;
   path := [];
   current := Some (name, kind, ref [])
 
@@ -116,7 +140,9 @@ let end_function (): unit =
   if not !enabled then () else
   match !current with
   | Some (n, k, rows) ->
+     flush_uses ();
      completed := (n, k, List.rev !rows) :: !completed;
+     Hashtbl.reset current_uses;
      current := None
   | None -> ()
 
@@ -139,6 +165,19 @@ let record ~(var: string) ~(ty: string) ~(depth: int) (event: event): unit =
   | Some (_, _, rows) ->
      rows := { var; ty; depth; event; path = !path } :: !rows
   | None -> ()
+
+(** Count [n] uses of [var] in the function being checked. Called by
+    {!LinearityCheck} for every variable of the table, whatever its universe,
+    because P2's released values are not always linear. *)
+let note_use ~(var: string) ~(n: int): unit =
+  if !enabled && n > 0 then
+    Hashtbl.replace current_uses var
+      (Option.value (Hashtbl.find_opt current_uses var) ~default:0 + n)
+
+(** The use count recorded for a variable, `None` when the checker never saw it
+    used in that function. *)
+let uses_of ~(function_name: string) ~(var: string): int option =
+  Hashtbl.find_opt uses (function_name, var)
 
 (* ── path arithmetic ───────────────────────────────────────────────────── *)
 
@@ -203,6 +242,56 @@ let timelines (rows: row list): timeline list =
     maximal
 
 (* ── JSON export ───────────────────────────────────────────────────────── *)
+
+(** The functions checked since the last {!clear}, each with its rows. The P2
+    pairing reads {!consumed_variables}; this is the raw form a caller (or a
+    failure message) needs to see what the checker actually recorded. *)
+let completed_functions (): (string * string * row list) list = List.rev !completed
+
+(** The `(function, variable, uses)` triples P2's source half needs: how often
+    the checker saw the variable used, and — for the linear types the timeline
+    ledger records — whether every path consumes it exactly once, as the last
+    event. The two are kept together because the released value is often a
+    Free type (the checked-adapter union), which has no timeline at all: the
+    count is then the whole source answer, and the automaton's per-path
+    uniqueness is checked where it exists. A variable with a timeline whose
+    path ends owned is *not* listed: that is a discipline the automaton
+    rejects, not a consumption an edge may be paired with. *)
+let consumed_variables (): (string * string * int) list =
+  let consumes_once_on_a_path (t: timeline): bool =
+    match List.rev t.t_events with
+    | (Consume | Drop) :: rest ->
+        not
+          (List.exists
+             (function Consume | Drop -> true | _ -> false)
+             rest)
+    | _ -> false
+  in
+  List.concat_map
+    (fun (name, _kind, rows) ->
+      let tls = timelines rows in
+      let vars =
+        let from_timelines =
+          List.map (fun (t: timeline) -> t.t_var) tls
+        in
+        Hashtbl.fold
+          (fun (fn, var) _ acc ->
+            if String.equal fn name && not (List.mem var acc) then
+              acc @ [ var ]
+            else acc)
+          uses from_timelines
+      in
+      List.filter_map
+        (fun var ->
+          let mine =
+            List.filter (fun (t: timeline) -> String.equal t.t_var var) tls
+          in
+          match Hashtbl.find_opt uses (name, var) with
+          | Some n when n > 0 && List.for_all consumes_once_on_a_path mine ->
+              Some (name, var, n)
+          | _ -> None)
+        vars)
+    (List.rev !completed)
 
 let timeline_json (t: timeline): Yojson.Safe.t =
   `Assoc [

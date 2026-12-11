@@ -423,6 +423,11 @@ let rec check_var_in_expr (tbl: state_tbl) (depth: loop_depth) (name: identifier
   let apps: appearances = count name expr in
   (* Destructure apps. *)
   let { consumed: int; } = apps in
+  (* UL5 P2: the same appearances are the *source* use count a release edge is
+     paired with. Recorded for every variable, not only the linear-ish ones:
+     the value a CPS release frees is typically a Free type (the
+     checked-adapter union), which has no timeline to read a count from. *)
+  LinearityLedger.note_use ~var:(ident_string name) ~n:consumed;
   (* What is the current state of this variable? *)
   let state: var_state = get_state tbl name in
   (* Make a tuple with the variable's state, and the partitioned appearances. *)

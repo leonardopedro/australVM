@@ -181,6 +181,7 @@ axiom the_range_ends_above_the_value (r: Row) (h: $ enclosed r $):
 term release_0: Row;
 term pass_row: Row;
 axiom settled_0: $ settled release_0 $;
+axiom uses_0_is_one: $ ieq (uses release_0) one $;
 
 -- ── The clauses, instantiated ──────────────────────────────────────
 pub theorem p2_a_settled_row_has_one_target_edge (r: Row)
