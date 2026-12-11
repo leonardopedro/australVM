@@ -3699,10 +3699,18 @@ fn cmd_build_chain(ctx: &Ctx, args: &[String]) -> Result<String, String> {
     // downloaded once and every stage gets the same content address.
     let mut hydrated: std::collections::BTreeMap<String, String> =
         std::collections::BTreeMap::new();
+    // §11.9: the run names the prefix it resolved beside its work root, so a
+    // report checker can hold two runs to the profile's one prefix. The
+    // reported spelling is the absolute one the caller passed, because that is
+    // what `--prefix` named and what both chain runs must agree on.
+    let prefix = absolute(&ctx.prefix);
     let envelope = |stages: &[serde_json::Value]| {
         serde_json::json!({
             "work_root": work.display().to_string(),
             "guest_work_root": guest_work_root.as_ref().map(|p| p.display().to_string()),
+            "prefix": prefix.display().to_string(),
+            "prefix_source": ctx.prefix_source,
+            "profile": ctx.profile.name(),
             "stages": stages,
         })
     };
@@ -3846,8 +3854,21 @@ fn cmd_build_chain(ctx: &Ctx, args: &[String]) -> Result<String, String> {
             Some(dir)
         };
         if let Some(sysroot) = &merged_sysroot {
+            // The merged sysroot lives under the run's work root, so its host
+            // path differs between two `--work` directories. Name the guest
+            // path in a hermetic run, the same way dependency outputs are
+            // named: this value is part of the hashed environment, and a host
+            // path here made the second root rebuild every dependent stage
+            // (same trees, different `drv_hash`) instead of hydrating them.
+            let value = if runner.hermetic_active() {
+                avm_exec::hermetic_path(&work, sysroot)
+                    .display()
+                    .to_string()
+            } else {
+                sysroot.display().to_string()
+            };
             spec.env_vars
-                .push(("AVM_DEP_SYSROOT".to_string(), sysroot.display().to_string()));
+                .push(("AVM_DEP_SYSROOT".to_string(), value));
         }
         spec.env_vars.extend(common_env.iter().cloned());
         spec.env_vars.extend(dependency_env);
@@ -8639,6 +8660,47 @@ cp '{plan}' "$PLAN"
             assert!(ts.ctx.prefix.join(dir).is_dir(), "{dir} missing");
         }
         assert!(ts.ctx.store_dir.is_dir());
+    }
+
+    /// §11.6 gate 11.1: the prefix is deployment, not identity. The same
+    /// input built under two prefixes prints one identity, so a recipe built
+    /// for `/usr/local` and for an app's private directory is one artifact.
+    #[test]
+    fn a_prefix_does_not_move_a_cells_identity() {
+        let ts = TempStore::new();
+        let avce = ts._dir.path().join("cell.avce");
+        write(&avce, &avce_bytes());
+        let other = ts._dir.path().join("second-prefix");
+        let second = Ctx {
+            store_dir: ts.ctx.store_dir.clone(),
+            prefix: other,
+            prefix_source: "flag",
+            profile: Target::AndroidAarch64,
+        };
+        let build = |ctx: &Ctx| {
+            let json = cmd_build(
+                ctx,
+                &[
+                    avce.display().to_string(),
+                    "--name".into(),
+                    "same".into(),
+                    "--version".into(),
+                    "1".into(),
+                    "--drv".into(),
+                    hex(&[5u8; 32]),
+                    "--sign".into(),
+                    hex(&[9u8; 32]),
+                ],
+            )
+            .unwrap();
+            let report: serde_json::Value = serde_json::from_str(&json).unwrap();
+            report["identity"].as_str().unwrap().to_string()
+        };
+        assert_eq!(
+            build(&ts.ctx),
+            build(&second),
+            "the resolved prefix must not enter the hashed bytes"
+        );
     }
 
     /// A payload that is not an ELF still installs: the `lib` and `share`

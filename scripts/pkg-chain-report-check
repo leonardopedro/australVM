@@ -17,7 +17,7 @@
 # cannot pass by being unable to fail.
 #
 # Exit 0 when both reports hold; 1 when a report is absent, malformed, names the
-# wrong root, or disagrees with the other; 2 on a usage error.
+# wrong root or prefix, or disagrees with the other; 2 on a usage error.
 import json
 import pathlib
 import subprocess
@@ -76,6 +76,9 @@ def read(name):
         )
     if not isinstance(doc.get("work_root"), str):
         sys.exit(f"{name}: the run does not name its host work root")
+    for field in ("prefix", "profile"):
+        if not isinstance(doc.get(field), str):
+            sys.exit(f"{name}: the run does not name its {field}")
     for entry in report:
         want = f"{GUEST_ROOT}/stages/{entry.get('derivation')}"
         if entry.get("guest_work_root") != want:
@@ -126,6 +129,17 @@ def check(first_log, second_log, pins=True):
             sys.exit(
                 f"the report names work root {doc['work_root']}, expected .../{suffix}"
             )
+
+    # §11.5: one profile resolves one prefix per deployment. Two roots that
+    # disagree about it are not the same layout measured twice.
+    if (
+        first_doc["profile"] == second_doc["profile"]
+        and first_doc["prefix"] != second_doc["prefix"]
+    ):
+        sys.exit(
+            f"the two runs share profile {first_doc['profile']!r} but name "
+            f"prefixes {first_doc['prefix']!r} and {second_doc['prefix']!r}"
+        )
 
     built = [entry["derivation"] for entry in first if entry.get("cached") is not False]
     if built:
@@ -216,6 +230,8 @@ def baseline():
         return {
             "work_root": root,
             "guest_work_root": GUEST_ROOT,
+            "prefix": "/tmp/avm-chain/pkg-prefix",
+            "profile": "posix-generic",
             "stages": [stage(name, root, cached) for name in EXPECTED],
         }
 
@@ -302,6 +318,17 @@ def selftest():
             "hello: host work root '/tmp/avm-chain/work-a/out' is not its stage directory",
             lambda d: d["stages"][3].update(work_root="/tmp/avm-chain/work-a/out"),
         )
+        drift(
+            "prefix under one profile",
+            "share profile 'posix-generic' but name prefixes "
+            "'/tmp/avm-chain/other-prefix' and '/tmp/avm-chain/pkg-prefix'",
+            lambda d: d.update(prefix="/tmp/avm-chain/other-prefix"),
+        )
+        drift(
+            "missing prefix",
+            "the run does not name its prefix",
+            lambda d: d.pop("prefix"),
+        )
         # The non-reference-host mode must drop only the pin comparison: a
         # cross-root disagreement is the job's real claim and stays refused.
         stale = json.loads(json.dumps(first))
@@ -346,7 +373,7 @@ def selftest():
         if failures:
             print(f"[FAIL] pkg: {len(failures)} chain report control(s) were not refused")
             return 1
-        print("[pass] pkg: the chain job's work-root assertions refuse every drift")
+        print("[pass] pkg: the chain job's work-root and prefix assertions refuse every drift")
         return 0
     finally:
         for path in root.iterdir():

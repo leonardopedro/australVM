@@ -215,7 +215,7 @@ byte-exactly through the hot store (`cmp` clean), and `eval plan2.json
 hello` reports `closure_hits:["hello"]` with `visited:[]` — the stored
 build is adopted without re-hashing the derivation.
 
-**Bootstrap payloads, measured (2026-11-18).** The four source tarballs
+**Bootstrap payloads, measured (2026-12-11).** The four source tarballs
 were fetched over TLS at the versions `Bootstrap.aum` names, ingested with
 `avm-pkg put <tarball> --name <pkg> --version <ver>`, and then hydrated
 back out of the store and compared byte-for-byte with the tarball's
@@ -223,21 +223,22 @@ sha256 — all four match:
 
 | recipe | tarball (upstream sha256) | store cell |
 |---|---|---|
-| `bootstrap_seed` (tcc) | `tcc-0.9.27.tar.bz2` (`de23af78…ceb9c`) | `7dc71ad0…0609fa` |
-| `musl` | `musl-1.2.5.tar.gz` (`a9a118bb…c75e4`) | `0a42487e…75967f` |
-| `busybox` | `busybox-1.36.1.tar.bz2` (`b8cc24c9…de314`) | `a366c85f…3baf27` |
-| `hello` | `hello-2.12.tar.gz` (`cf04af86…bad0ab`) | `a9ea00d9…b6a1f6` |
+| `bootstrap_seed` (tcc) | `tcc-0.9.27.tar.bz2` (`de23af78…ceb9c`) | `d68aa181…0e7db6` |
+| `musl` | `musl-1.2.5.tar.gz` (`a9a118bb…c75e4`) | `3fcd1907…dbcb39` |
+| `busybox` | `busybox-1.36.1.tar.bz2` (`b8cc24c9…de314`) | `dc1d7523…29b757` |
+| `hello` | `hello-2.12.tar.gz` (`cf04af86…bad0ab`) | `e6e7a109…6081ff` |
 
 Recompiling the recipes with `--emit-derivations --pkg-totality=true`
 yields a plan.json whose four entries carry those `sources` and
 `totality: proven`; `avm-pkg drv-hash plan.json hello` resolves the chain
-(`81ad6f11…9a495` for `hello`; it moved when `hello` gained its `busybox`
-build dependency in §9.14). The tarballs live in `target/pkg-sources/`
+(`87709ae1…b4dd20` for `hello`; it moved when `hello` gained its `busybox`
+build dependency in §9.14, and again with the `FORMAT_V5` identities below).
+The tarballs live in `target/pkg-sources/`
 and the populated store in `target/pkg-store/` (both git-ignored); the
 cell digests are reproducible from the `put` commands because the
 identity covers name+version+content. Checked, not assumed: repeating the
-four `puts` into a **fresh** store printed exactly the four digests pinned
-in `Bootstrap.aum` — re-measured 2026-11-18 on a store rebuilt from scratch
+four `puts` into a **fresh** store printed exactly the four digests then
+pinned in `Bootstrap.aum` — re-measured 2026-11-18 on a store rebuilt from scratch
 by the commands below, where the four upstream `sha256sum`s also match the
 prefixes above (`de23af78…`, `a9a118bb…`, `b8cc24c9…`, `cf04af86…`). The
 `#[ignore]`d acceptance fails loudly with `NOT COVERED (never a pass)` when
@@ -253,7 +254,18 @@ stopped at its first stage with `source 55b85fce… not found` (run
 `sha256` pins (`de23af78…`, `a9a118bb…`, `b8cc24c9…`, `cf04af86…`), and
 ingesting them into two fresh stores printed the same four identities each
 time — `7dc71ad0…0609fa`, `0a42487e…75967f`, `a366c85f…3baf27`,
-`a9ea00d9…b6a1f6` — which are the values `Bootstrap.aum` now names.
+`a9ea00d9…b6a1f6` — which were the values `Bootstrap.aum` then named.
+
+**Identity moved again with `FORMAT_V5` (re-measured 2026-12-11).** The
+prefix description Sprint 10 added to the encoded manifest
+(`prefix_profile`/`prefix_mode`) is a format bump, so it moves every cell
+identity exactly the way `FORMAT_V4` did: the chain stopped at
+`bootstrap_seed` with `source 7dc71ad0… not found`. The tarballs still
+match their upstream `sha256` pins, and ingesting them into two fresh
+stores printed the same four identities each time — `d68aa181…0e7db6`,
+`3fcd1907…dbcb39`, `dc1d7523…29b757`, `e6e7a109…6081ff` — which are the
+values `Bootstrap.aum` and the table above now name. A prefix never enters
+the identity (gate 11.1); the format version does.
 
 ```sh
 # from the repo root
@@ -891,14 +903,13 @@ puts the callee in another cell. CI runs the script after the linker control.
 8. ~~**Nix comparison (5.3)**~~ **DONE** — 1,000-node warm evaluation
    4.33 ms vs Nix's 36.68 ms (8.5×), ten rebuilds 1.77 MB vs 10.49 MB
    (83.1 % less); method and caveats in §4.12, rows in §3.
-9. **One configurable install prefix, Android-compatible layout (§11)** — the
-   store root is still a per-shell choice (`--store`, else `AVM_PKG_STORE`,
-   else `./avm-store`; `avm-cli/src/main.rs:245-249`), so a package cannot
-   name another at a fixed path and nothing can be installed where Android
-   allows it (the app's private directory; `/usr`, `/tmp` and shared storage
-   do not work there). §11 fixes one prefix per deployment, keeps that path
-   out of the hashed bytes, and adds the `android-*` profiles with their ELF
-   audits, measured against the `../termux-app` installer's own checks.
+9. ~~**One configurable install prefix, Android-compatible layout (§11)**~~
+   **DONE** — the store is `<prefix>/store` unless `--store`/
+   `AVM_PKG_STORE` names one, the prefix resolves once per deployment
+   (`--prefix` > `AVM_PREFIX` > the plan > the profile default), the
+   placeholder/`$ORIGIN` rules keep the path out of the hashed bytes, and the
+   `android-*`/`termux-host` profiles audit ELF roles and the weakest
+   `p_align`. Execution record and per-gate evidence in §11.8.
 
 ## §6 CI
 
@@ -3291,10 +3302,10 @@ Each Android rule is a refusal, not a warning:
 - `avm-cas/src/pack_repo.rs` — unauthenticated static HTTPS `Range` reads for
   public Cloudflare R2 buckets alongside `s3://` SigV4 writes.
 - `plan.json` — an optional top-level `"prefix"`; `--for`/`--drv` unchanged.
-- `scripts/pkg-bootstrap-chain` — `--work` stays the scratch root, but the
-  sysroot and the four stages are projected under `<work>/prefix`, so the chain
-  exercises the layout instead of a flat directory; the report gains
-  `prefix=` beside `work_root=`.
+- `scripts/pkg-bootstrap-chain` — `--work` stays the scratch root and the
+  chain creates a writable prefix through `init`; the report gains `prefix=`
+  beside `work_root=` (one prefix across both roots — see §11.8 for why a
+  per-root prefix cannot satisfy the refusal below).
 - `scripts/pkg-chain-report-check` — one more refusal: two logs produced with
   the same profile must name the same `prefix`.
 
@@ -3336,3 +3347,84 @@ Not claimed here: a run on a device. This host has no Android runtime, so 11.7
 is measured on the ELF the profile ships — the same substitution
 `../termux-app`'s `run-herdr-vm.sh` makes when it runs a staged asset on a
 same-architecture Linux kernel instead of a device.
+
+### §11.8 Sprint 10 execution record (2026-12-11)
+
+All four tasks are shipped. The evidence is the named tests rather than a
+run count, so a row stays checkable by the suite that owns it.
+
+- **Task 10.1 (prefix resolution and layout).** `resolve_prefix` implements
+  the four-rule order and `resolve_store` makes the store `<prefix>/store`;
+  `ensure_layout` creates §11.2's directories from `init` and `install`
+  (`avm-cli/src/main.rs`). Tests:
+  `prefix_precedence_is_flag_then_env_then_plan_then_profile`,
+  `store_follows_the_prefix_unless_it_is_named`,
+  `a_plans_prefix_is_read_only_where_a_plan_is_meant`,
+  `init_creates_the_prefix_layout` (gates 11.2–11.3). Gate 11.1 is
+  `a_prefix_does_not_move_a_cells_identity`: the same input built under two
+  prefixes prints one `identity`, so the prefix never enters the hashed
+  bytes.
+- **Task 10.2 (identity under relocation).** `expand_placeholders` rewrites
+  `@PREFIX@`/`@STORE_ROOT@`/`@SELF@` at projection while the stored archive
+  keeps them, pinned by
+  `a_package_archive_installs_into_an_isolated_slot_and_removes` (gates 11.5–
+  11.6); `Manifest` `FORMAT_V5` adds `prefix_profile`/`prefix_mode` under the
+  ML-DSA-65 encoding and keeps `FORMAT_V4` verifiable
+  (`format_5_carries_the_prefix_description_and_keeps_it_signed`);
+  `canonical_archive` streams PAX; `pack_repo.rs` reads a public bucket with
+  unauthenticated HTTPS `Range`. Gate 11.8 is **not covered as a separate
+  recursive scan**: the prefix it would search for is written into a
+  projected file on purpose (11.6), so a scan of the projected tree would
+  contradict the gate above it. The checkable half is the stored archive —
+  the only bytes the store keeps — and that is the assertion the test makes.
+- **Task 10.3 (Android profile and Termux conversion).** `elf_audit.rs`
+  splits `ElfRole::Executable`/`SharedLibrary`, requires
+  `/system/bin/linker64` and `e_entry != 0` for an executable, audits the
+  **minimum** `PT_LOAD` `p_align` (refusing 4 KiB on arm64) and tags
+  `/data/data/...` literals `PrefixMode::Pinned`; the `--layout=isolated`
+  install writes `s`/`pkg` slots at `0700`/`0600` and switches `profile/`
+  atomically. Tests: `profiles_name_their_prefix_and_loader`,
+  `an_upstream_termux_prefix_is_refused_and_a_pinned_root_is_tagged`,
+  `install_refuses_an_android_image_built_for_the_host_loader` (gate 11.7).
+- **Task 10.4 (chain and CI).** `build-chain`'s envelope now names
+  `prefix`, `prefix_source` and `profile` beside `work_root`;
+  `scripts/pkg-bootstrap-chain` passes `--profile posix-generic --prefix`,
+  refuses a report naming another prefix, and prints `prefix=`.
+  `scripts/pkg-chain-report-check` refuses a same-profile pair whose
+  prefixes disagree, plus a missing `prefix`/`profile`; both drifts are in
+  its `--selftest` (gate 11.9). The gate also exercises the producer side
+  without a build: its stub engine is run once naming a prefix the chain
+  never passed (`STUB_PREFIX`) and once with the field dropped
+  (`STUB_DROP_PREFIX=1`), and `verify-invariants` requires exit 1 naming the
+  prefix both times (`pkg: the chain script refuses a report about another
+  prefix (and one that drops it)`), with the drift recorded in
+  `docs/data/w3/probes.tsv` as `chain-prefix-loss`. That keeps a dropped
+  `prefix` a red gate rather than a silent gap: the checker's `read()` would
+  catch it in the scheduled job, and this catches it before the job does.
+
+**The chain was run at both roots (2026-12-11).** With the sources fetched
+and digest-checked, the sysroot built, and the plan emitted, work-a built all
+four stages (`cached: false`) and work-b hydrated all four (`cached: true`)
+with identical `tree_digest`/`stored_digest`/`support_digest`; both reports
+named `prefix: <root>/target/pkg-prefix`, `profile: posix-generic`, and
+`scripts/pkg-chain-report-check --non-reference-host` exited 0. Two findings
+came out of the run:
+
+- The source identities pinned in `Bootstrap.aum` were stale: `FORMAT_V5`
+  moved every store identity (the same consequence the ML-DSA migration had),
+  so the chain stopped at its first stage with `source 7dc71ad0… not found`.
+  Re-measured into two fresh stores and re-pinned in `Bootstrap.aum` and §3.
+- The pair check caught a real path-dependence bug: work-b rebuilt
+  musl/busybox/hello instead of hydrating them. `build-chain` put the merged
+  dependency sysroot into the hashed environment as a **host** path
+  (`AVM_DEP_SYSROOT=<work>/sysroots/<name>`), so the two roots hashed
+  different derivations while producing identical trees. The env now carries
+  the guest path in a hermetic run (`avm_exec::hermetic_path`), like
+  `AVM_*_OUT` already did, and the two-root pair hydrates.
+
+One deviation, measured rather than assumed: the chain keeps **one** prefix
+(`target/pkg-prefix`) across its two work roots instead of `<work>/prefix`.
+§11.5's second rule — two logs produced with the same profile must name the
+same prefix — makes a per-root prefix impossible, and the chain never
+installs, so a prefix inside the work root would exercise no additional
+layout. The comment at `scripts/pkg-bootstrap-chain` carries the reason.

@@ -5908,16 +5908,30 @@ else
         check "pkg: a degraded chain run exits 1 and does not claim hermeticity" false
     fi
     # The chain script also refuses a report whose run-level `work_root` is not
-    # the `--work` it was given. A stub engine answers that question without a
-    # build: it prints a four-stage hermetic envelope for a directory the
-    # script never named (exit 1, naming both roots) and for the one it did
-    # (exit 0), so the comparison is exercised in both directions.
+    # the `--work` it was given, and whose `prefix` is not the `--prefix` it
+    # passed. A stub engine answers those questions without a build: it prints
+    # a four-stage hermetic envelope for a directory the script never named
+    # (exit 1, naming both roots) and for the one it did (exit 0), echoing the
+    # `--prefix` from its own argv. `STUB_PREFIX` overrides that echo and
+    # `STUB_DROP_PREFIX=1` omits the field, so the two prefix checks are
+    # exercised against a report that names another prefix and one that lost
+    # the field — the second is what makes a producer regression (`prefix`
+    # dropped from the envelope) a red gate rather than a silent gap.
     _pc_stub="$_pc_tmp/stub-avm-pkg"
     cat >"$_pc_stub" <<'STUB'
 #!/bin/sh
+prefix=""
+prev=""
+for arg in "$@"; do
+    [ "$prev" = "--prefix" ] && prefix=$arg
+    prev=$arg
+done
+[ -n "${STUB_PREFIX:-}" ] && prefix=$STUB_PREFIX
+prefix_field="\"prefix\":\"$prefix\","
+[ "${STUB_DROP_PREFIX:-0}" = 1 ] && prefix_field=""
 case "$*" in
     *build-chain*)
-        printf '{"work_root":"%s","guest_work_root":"/avm/work","stages":[' "$STUB_ROOT"
+        printf '{"work_root":"%s","guest_work_root":"/avm/work",%s"profile":"posix-generic","stages":[' "$STUB_ROOT" "$prefix_field"
         i=0
         while [ "$i" -lt 4 ]; do
             [ "$i" -gt 0 ] && printf ','
@@ -5947,6 +5961,28 @@ STUB
         tail -2 "$_pc_tmp/stub-bad.log" | sed 's/^/    /' >&2
         check "pkg: the chain script refuses a report about another work root" false
     fi
+    # §11.9's report field: a producer that names some other prefix, or drops
+    # the field, must stop the chain instead of reading as this run's envelope.
+    _pc_prefix_foreign=0
+    STUB_ROOT="$_pc_root" STUB_PREFIX=/somewhere/else/prefix \
+        "$_pc_chain" --avm-pkg "$_pc_stub" --work "$_pc_root" \
+        >"$_pc_tmp/stub-prefix.log" 2>&1 || _pc_prefix_foreign=$?
+    _pc_prefix_dropped=0
+    STUB_ROOT="$_pc_root" STUB_DROP_PREFIX=1 \
+        "$_pc_chain" --avm-pkg "$_pc_stub" --work "$_pc_root" \
+        >"$_pc_tmp/stub-noprefix.log" 2>&1 || _pc_prefix_dropped=$?
+    if [ "$_pc_prefix_foreign" -eq 1 ] &&
+        grep -q "not the --prefix this script passed" "$_pc_tmp/stub-prefix.log" &&
+        [ "$_pc_prefix_dropped" -eq 1 ] &&
+        grep -q "not the --prefix this script passed" "$_pc_tmp/stub-noprefix.log"; then
+        check "pkg: the chain script refuses a report about another prefix (and one that drops it)" true
+    else
+        echo "  stub prefix: foreign exit $_pc_prefix_foreign (want 1)," \
+            "dropped exit $_pc_prefix_dropped (want 1)" >&2
+        tail -2 "$_pc_tmp/stub-prefix.log" | sed 's/^/    /' >&2
+        tail -2 "$_pc_tmp/stub-noprefix.log" | sed 's/^/    /' >&2
+        check "pkg: the chain script refuses a report about another prefix (and one that drops it)" false
+    fi
     rm -rf "$_pc_tmp"
 fi
 
@@ -5954,9 +5990,10 @@ fi
 # scripts/pkg-chain-report-check (the workflow runs it over the two logs).
 # `--selftest` hands it a valid build-then-hydrate pair, then drifts that pair
 # one field at a time — the run-level work root and guest root, a stage's host
-# and guest root — and requires the refusal each time, so the work-root checks
-# cannot pass by being unable to fail. It needs no chain run: the baseline is
-# built from the pinned measurement, and the mutations are what is under test.
+# and guest root, and the prefix one profile resolves — and requires the
+# refusal each time, so those checks cannot pass by being unable to fail. It
+# needs no chain run: the baseline is built from the pinned measurement, and
+# the mutations are what is under test.
 check_py "pkg: the two-root job's work-root assertions refuse every drift" \
     python3 "$repo_root/scripts/pkg-chain-report-check" --selftest
 
