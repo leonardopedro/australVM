@@ -1023,6 +1023,15 @@ PY
         if command -v mm0-rs >/dev/null 2>&1 && command -v mm0-c >/dev/null 2>&1; then
             check_py "PC03: composition, discharge and premise controls" \
                 python3 "$repo_root/scripts/pc03-compose"
+            # UL6's transfer half: `SourceSafe ∧ Refines ⇒ TargetSafe` for the
+            # two residual lowerings, assembled over the same word theory as
+            # PC03. The script also holds the certificate to
+            # `mm0/trusted_edges.json` (each `lowering` edge must be the premise
+            # of a stated, proved theorem and vice versa) and refuses four
+            # mutations of the premise, the edge and the proof. A lowering's
+            # bound law is the trusted half; the transfer is the checked half.
+            check_py "UL6: backend transfer certificate and its trusted edges" \
+                python3 "$repo_root/scripts/ul6-transfer"
             # PC06 applies that composition to G13's memory plan. It checks the
             # plan theorem, the shared-theorem reuse, the residual table against
             # the docs and the generator's obligation slots, and refuses forged
@@ -1869,9 +1878,42 @@ PY
             _cactual="$(sha256sum "$repo_root/$_cpath" 2>/dev/null | cut -d' ' -f1)"
             [ "$_cactual" = "$_cpin" ] || _proj_bad="$_proj_bad $_cpath"
         done <<< "$_proj_cites"
-        if [ "$_proj_n" -ge 3 ] && [ -z "$_proj_bad" ]; then
+        # … and the two halves of one artifact must cite the same upstream. A
+        # `.mm0`/`.mm1` pair is one file in two parts — statements and proof —
+        # and `mm0-c` reads them together, but a cite lives in a comment, so
+        # nothing in the toolchain forces them to agree. It has already drifted
+        # once: when the layout certificate was re-emitted, `store_projection.mm0`
+        # was re-pinned and `store_projection.mm1` kept the previous `clif.mm0`
+        # and `isa.mm0` digests, i.e. the proof half went on describing a
+        # repository state that no longer existed while only the `.mm0` half was
+        # checked. That is the same claim as above (does the memory layer still
+        # describe the tree?) one level up, so it is one check: a pair whose two
+        # halves disagree fails it. Pairs where one half carries no citations at
+        # all are a stub, not a disagreement, and are skipped (the toy model's
+        # `.mm1` is one) — the rule is for two halves that both make a claim.
+        _pair_bad=""
+        _pair_n=0
+        while IFS= read -r _pair0; do
+            _pair1="${_pair0%.mm0}.mm1"
+            [ -f "$_pair1" ] || continue
+            _pair_cites0="$(sed -n 's/^-- cites: \([^ ]*\) sha256=\([0-9a-f]\{64\}\)$/\1 \2/p' \
+                "$_pair0" | sort)"
+            [ -n "$_pair_cites0" ] || continue
+            _pair_cites1="$(sed -n 's/^-- cites: \([^ ]*\) sha256=\([0-9a-f]\{64\}\)$/\1 \2/p' \
+                "$_pair1" | sort)"
+            [ -n "$_pair_cites1" ] || continue
+            _pair_n=$((_pair_n + 1))
+            [ "$_pair_cites0" = "$_pair_cites1" ] \
+                || _pair_bad="$_pair_bad ${_pair0#"$repo_root"/}"
+        done < <(find "$repo_root/mm0" -name '*.mm0' | sort)
+        _pair_detail=""
+        if [ "$_pair_n" -lt 3 ] || [ -n "$_pair_bad" ]; then
+            _pair_detail="digest-header mismatch${_pair_bad:-(only $_pair_n pair(s) compared, expected >= 3)}: a .mm0 and its .mm1 must carry one citation set"
+        fi
+        if [ "$_proj_n" -ge 3 ] && [ -z "$_proj_bad" ] && [ -z "$_pair_detail" ]; then
             check "W9.3: the projection's citations still match their artifacts ($_proj_n pinned)" true
         else
+            [ -z "$_pair_detail" ] || echo "  [detail] $_pair_detail" >&2
             echo "  [detail] stale citations:${_proj_bad:- none} of $_proj_n (expected >= 3)" >&2
             check "W9.3: the projection's citations still match their artifacts" false
         fi

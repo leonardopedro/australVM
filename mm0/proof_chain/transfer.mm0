@@ -1,0 +1,110 @@
+-- transfer.mm0 — UL6's backend transfer: SourceSafe ∧ Refines ⇒ TargetSafe.
+--
+-- layer: UL6 backend transfer
+-- status: theory fragment — `scripts/ul6-transfer` assembles it after
+--   `mm0/proof_chain/word.mm0` and the matching proofs after `word.mm1`.
+--
+-- WHY A FRAGMENT, AND WHY NO AXIOMS. MM0 has no import form: a specification is
+-- one file. This layer therefore reuses PC02 by assembly exactly as
+-- `relation.mm0` (PC03) does — `u32`, `ule`, `ueq`, `uzero`, `u100`,
+-- `source_clamp` and its two bounds come from `word.mm0` — and the fragment
+-- declares no sort, axiom, delimiter or `provable sort` of its own, which
+-- `scripts/ul6-transfer` refuses rather than trusts.
+--
+-- WHAT IS TRUSTED AND WHAT IS PROVED. What a lowering does to a word is not
+-- derivable in this theory: it is what the pass measured. So each lowering is a
+-- *term* (`cpu_admit`, `gpu_admit`) and its bound law is an explicit *premise*
+-- of every transfer theorem, never a rule. The premise is the half that
+-- `mm0/trusted_edges.json` records as unchecked, naming the producer that owes
+-- it; the certificate here is the step from "the edge's image is in bounds" and
+-- "the target is that image" to "the target is safe", which is the arithmetic
+-- this file can refuse.
+--
+-- THE TWO RESIDUAL LOWERINGS. `cpu_admit` is the CPU edge: a CLIF word (the
+-- shape `mm0/clif.mm0` states) to the word the ISA model admits (`mm0/isa.mm0`,
+-- the RV64 memory model the store projection is stated over). `gpu_admit` is
+-- the GPU edge: a word the MLIR pass carries (`mm0/mlir_pass.mm0`) to the word
+-- its target observes. UL6's layout half certifies the index law the tiles of
+-- those lowerings are placed under; this half certifies the transfer of the
+-- safety predicate across them.
+--
+-- ONE END TRANSFERS, THE OTHER IS A CARRIER LAW. Safety is a word bound at both
+-- ends (`safe_hi`, `safe_lo`), and the two ends are not symmetric: only the
+-- upper end travels with an edge. The lower end is `ule uzero x`, which
+-- `word.mm0`'s least-element law already gives for *every* word, so a transfer
+-- theorem for it would be a premise that earns nothing — `safe_lo_any` says so
+-- once, and the certificate's content is the upper end.
+--
+-- NO AXIOMS. Every declaration below is a term, a definition or a theorem. The
+-- edge relations are *definitions* (a lowering's edge is the value
+-- correspondence it claims), so a changed lowering has to change the equation
+-- and re-check rather than being granted by a new name.
+
+-- ── The safety predicate, both ends ─────────────────────────────────────
+def safe_hi (x: u32): Prop = $ ule x u100 $;
+def safe_lo (x: u32): Prop = $ ule uzero x $;
+
+-- The lower end holds for every word, so nothing about a lowering can move it.
+theorem safe_lo_any (x: u32): $ safe_lo x $;
+
+-- ── The two residual lowering edges ─────────────────────────────────────
+term cpu_admit (x: u32): u32;
+term gpu_admit (x: u32): u32;
+
+-- The equations are written source-first, the direction PC02's order law
+-- composes (`ueq_sub_le` takes `ueq x y` and `ule x z` to `ule y z`, so the
+-- target is the object the bound is transferred *to*). An edge written the
+-- other way is the `ueq_symm` of this one, not another definition.
+def refines_cpu (src tgt: u32): Prop = $ ueq (cpu_admit src) tgt $;
+def refines_gpu (src tgt: u32): Prop = $ ueq (gpu_admit src) tgt $;
+
+-- Unfolding helpers. A `def`-typed hypothesis is transparent in a goal but not
+-- in argument position, so each edge hands its `ueq` to the proof through one
+-- named, checked step instead of relying on the elaborator to unfold it.
+theorem refines_cpu_word (src tgt: u32) (h: $ refines_cpu src tgt $):
+  $ ueq (cpu_admit src) tgt $;
+theorem refines_gpu_word (src tgt: u32) (h: $ refines_gpu src tgt $):
+  $ ueq (gpu_admit src) tgt $;
+
+-- ── SourceSafe: what the source side contributes ────────────────────────
+-- These are PC02's clamp bound and the carrier's least-element law, named as
+-- the source half of the claim. They are re-derived here (not restated as
+-- axioms) so a changed clamp or a changed carrier breaks this layer too.
+theorem source_safe_hi (x: u32): $ safe_hi (source_clamp x) $;
+theorem source_safe_lo (x: u32): $ safe_lo (source_clamp x) $;
+
+-- ── Refines ⇒ TargetSafe ────────────────────────────────────────────────
+-- `hlaw` is the trusted half: the lowering's image is inside the bound. It is
+-- a premise, so a build that has not measured the image cannot instantiate
+-- these theorems at all.
+theorem cpu_transfer_hi (src tgt: u32)
+    (hlaw: $ ule (cpu_admit src) u100 $)
+    (href: $ refines_cpu src tgt $): $ safe_hi tgt $;
+theorem gpu_transfer_hi (src tgt: u32)
+    (hlaw: $ ule (gpu_admit src) u100 $)
+    (href: $ refines_gpu src tgt $): $ safe_hi tgt $;
+
+-- ── The composed pairing: source → CPU edge → GPU edge ──────────────────
+-- The residual pairing the plan names is the two lowerings in sequence, so the
+-- composition is stated over the CPU image rather than over an arbitrary mid
+-- word: the GPU edge's source *is* `cpu_admit src`, and its bound law is the
+-- premise. This is the same one-step transfer applied at the second hop.
+theorem cpu_gpu_transfer_hi (src tgt: u32)
+    (hmid: $ refines_gpu (cpu_admit src) tgt $)
+    (hlaw: $ ule (gpu_admit (cpu_admit src)) u100 $): $ safe_hi tgt $;
+
+-- ── SourceSafe and Refines together ─────────────────────────────────────
+-- The full claim at the admitted source function: the source side is the
+-- clamp, whose image the lowering carries, and whose in-bounds-ness is the one
+-- premise left to the producer. `source_safe_hi` is what makes this the
+-- source-safe instance and not a fresh assumption.
+theorem cpu_transfer_from_clamp (x tgt: u32)
+    (hlaw: $ ule (cpu_admit (source_clamp x)) u100 $)
+    (href: $ refines_cpu (source_clamp x) tgt $): $ safe_hi tgt $;
+
+-- The recorded edges. Each line binds an id in `mm0/trusted_edges.json` to the
+-- theorem that consumes its premise; `scripts/check-trusted-edges` requires the
+-- two files to name the same set, in both directions, so neither can grow an
+-- edge the other has not heard of.
+-- edge: ul6.cpu_clif_isa theorem: cpu_transfer_hi
+-- edge: ul6.gpu_mlir_target theorem: gpu_transfer_hi

@@ -1,0 +1,61 @@
+-- transfer.mm1 — proofs for mm0/proof_chain/transfer.mm0 (UL6).
+--
+-- A fragment, like the specification: `scripts/ul6-transfer` assembles it after
+-- `mm0/proof_chain/word.mm1`, so the declarations below start where
+-- `relation.mm1`'s do — the shared word theory is the prefix's, and repeating
+-- it here would redeclare it.
+--
+-- Every transfer proof is one application of the word order's equality-rewrite
+-- law (`ueq_sub_le`, which rewrites the *right* argument of `ule` — the reason
+-- the edge equations are written source-first) to the lowering's bound
+-- premise. The two `_word` helpers are the one place a `def`-typed hypothesis
+-- is unfolded: outside a goal position mm0-rs does not do it, and writing it
+-- once here is what keeps each transfer one step. The source pair is PC02's
+-- clamp bound and the carrier's least-element law. A changed edge definition, a
+-- changed clamp or a changed bound no longer unifies with these terms — which
+-- is the point: the only thing that can stay trusted is the measured bound
+-- law, never the step that consumes it.
+
+-- ── Safety, both ends ───────────────────────────────────────────────────
+def safe_hi (x: u32): Prop = $ ule x u100 $;
+def safe_lo (x: u32): Prop = $ ule uzero x $;
+
+pub theorem safe_lo_any (x: u32): $ safe_lo x $ = '(uzero_le);
+
+term cpu_admit (x: u32): u32;
+term gpu_admit (x: u32): u32;
+
+def refines_cpu (src tgt: u32): Prop = $ ueq (cpu_admit src) tgt $;
+def refines_gpu (src tgt: u32): Prop = $ ueq (gpu_admit src) tgt $;
+
+pub theorem refines_cpu_word (src tgt: u32) (h: $ refines_cpu src tgt $):
+  $ ueq (cpu_admit src) tgt $ = 'h;
+
+pub theorem refines_gpu_word (src tgt: u32) (h: $ refines_gpu src tgt $):
+  $ ueq (gpu_admit src) tgt $ = 'h;
+
+pub theorem source_safe_hi (x: u32): $ safe_hi (source_clamp x) $
+  = '(clamp_upper);
+
+pub theorem source_safe_lo (x: u32): $ safe_lo (source_clamp x) $
+  = '(uzero_le);
+
+pub theorem cpu_transfer_hi (src tgt: u32)
+    (hlaw: $ ule (cpu_admit src) u100 $)
+    (href: $ refines_cpu src tgt $): $ safe_hi tgt $
+  = '(ueq_sub_le (refines_cpu_word (href)) (hlaw));
+
+pub theorem gpu_transfer_hi (src tgt: u32)
+    (hlaw: $ ule (gpu_admit src) u100 $)
+    (href: $ refines_gpu src tgt $): $ safe_hi tgt $
+  = '(ueq_sub_le (refines_gpu_word (href)) (hlaw));
+
+pub theorem cpu_gpu_transfer_hi (src tgt: u32)
+    (hmid: $ refines_gpu (cpu_admit src) tgt $)
+    (hlaw: $ ule (gpu_admit (cpu_admit src)) u100 $): $ safe_hi tgt $
+  = '(ueq_sub_le (refines_gpu_word (hmid)) (hlaw));
+
+pub theorem cpu_transfer_from_clamp (x tgt: u32)
+    (hlaw: $ ule (cpu_admit (source_clamp x)) u100 $)
+    (href: $ refines_cpu (source_clamp x) tgt $): $ safe_hi tgt $
+  = '(ueq_sub_le (refines_cpu_word (href)) (hlaw));

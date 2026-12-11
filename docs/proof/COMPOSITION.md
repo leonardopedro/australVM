@@ -9,6 +9,10 @@ The specification is `mm0/proof_chain/relation.mm0`; the checked proofs are
 `mm0/proof_chain/relation.mm1`. `scripts/pc03-compose` assembles and checks
 them; `scripts/verify-invariants` runs that script.
 
+The backend transfer this layer's edges feed (`SourceSafe ∧ Refines ⇒
+TargetSafe` for the CPU and GPU lowerings) is its own fragment over the same
+word theory: see [TRANSFER.md](TRANSFER.md).
+
 ## Assembly, not import
 
 MM0 has no import form: a specification is one file. PC03 therefore reuses PC02

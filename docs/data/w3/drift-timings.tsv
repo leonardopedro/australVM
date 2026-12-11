@@ -11,3 +11,5 @@ date	rev	jobs	requested	wall_s	per_case_s	held	gap	outcome	cases	died
 2026-12-09	d7a6a6222	1	1	786	786	1/1	0	held	comparator-gap	-
 2026-12-09	1c81c0966	4	19	4167	219	19/19	0	held	phase-d-trust-split-gap phase-d-trust-split-layout phase-d-theory-coverage phase-d-imported-theory phase-d-self-vocabulary phase-d-measured-coverage isa-hypothesis-pin clif-vocabulary clif-citations witness-axiom memsafe-edge lfi-tier-refusal l10-mount-order l12-admission-order liquid-golden cert-approved w3-approved-row bridge-stage-truncation comparator-gap	-
 2026-12-10	ea869ef1e	6	19	4559	239	19/19	0	held	phase-d-trust-split-gap phase-d-trust-split-layout phase-d-theory-coverage phase-d-imported-theory phase-d-self-vocabulary phase-d-measured-coverage isa-hypothesis-pin clif-vocabulary clif-citations witness-axiom memsafe-edge lfi-tier-refusal l10-mount-order l12-admission-order liquid-golden cert-approved w3-approved-row bridge-stage-truncation comparator-gap	-
+2026-12-11	dd4cd896a	1	1	1099	1099	1/1	0	held	phase-d-trust-split-gap	-
+2026-12-11	65683fe4d	1	1	1088	1088	1/1	0	held	phase-d-trust-split-layout	-
