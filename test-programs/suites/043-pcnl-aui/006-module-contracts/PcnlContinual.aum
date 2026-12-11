@@ -1,0 +1,39 @@
+module body PcnlContinual is
+    """
+    The summaries record their admitted shapes; the floor and the sequential
+    weight are the two figures the requirements bound.
+    """
+    record Posterior: Free is
+        particles: Int64;
+        dim: Int64;
+        minStd: Int64;
+    end;
+
+    pragma Liquid_Requires(Contract => "particles > 0 && dim > 0 && minStd > 0");
+    function diagonal(particles: Int64, dim: Int64, minStd: Int64): Posterior is
+        return Posterior(particles => particles, dim => dim, minStd => minStd);
+    end;
+
+    pragma Liquid_Requires(Contract => "dim > 0 && rank > 0 && rank <= dim && minStd > 0");
+    function lowRank(dim: Int64, rank: Int64, minStd: Int64): Posterior is
+        -- The rank's bound is the requirement; the summary carries the
+        -- dimension it is a rank of, not the rank itself.
+        return Posterior(particles => 1, dim => dim, minStd => minStd);
+    end;
+
+    pragma Liquid_Requires(Contract => "std > 0 && minStd > 0");
+    pragma Liquid_Ensures(Contract => "result >= minStd");
+    function stdFloor(std: Int64, minStd: Int64): Int64 is
+        -- `max(std, minStd)` with `std > 0`: the body returns the floor, which
+        -- is the only branch the postcondition needs.
+        return minStd;
+    end;
+
+    pragma Liquid_Requires(Contract => "tilt > 0 && count > 0 && lossNum >= 0");
+    pragma Liquid_Ensures(Contract => "result >= 0");
+    function sequentialWeight(tilt: Int64, count: Int64, lossNum: Int64): Int64 is
+        -- `λ·N·mean_loss` over the loss' denominator: every factor is
+        -- nonnegative, so the exponent's weight is too.
+        return (tilt * count) * lossNum;
+    end;
+end module body.

@@ -37,6 +37,15 @@ val event_token : event -> string
 (** The [docs/memsafe.mm0] constructor of an event, used by [ledger2mm0]. *)
 val event_rule : event -> string
 
+(** Count [n] uses of [var] in the function being checked. Called for every
+    variable of the checker's table, whatever its universe, because P2's
+    released values are not always linear. Ignored when recording is off. *)
+val note_use : var:string -> n:int -> unit
+
+(** How often the checker saw [var] used in [function_name]; [None] when it
+    never did. *)
+val uses_of : function_name:string -> var:string -> int option
+
 (** One recorded decision. [path] is innermost-first: [(branch_id, arm)]. *)
 type row = {
     var: string;
@@ -95,6 +104,20 @@ val record : var:string -> ty:string -> depth:int -> event -> unit
     Timelines are ordered by path then by first appearance of the variable;
     maximal paths are ordered by their label. *)
 val timelines : row list -> timeline list
+
+(** The functions checked since the last {!clear}, each with its raw rows.
+    {!consumed_variables} is the derived view; this is what the checker
+    recorded, for callers that need to say so in a failure. *)
+val completed_functions : unit -> (string * string * row list) list
+
+(** The [(function, variable, uses)] triples UL5's P2 *source* half needs:
+    how often the checker saw the variable used, and, for the linear types the
+    timeline ledger records, whether every path consumes it exactly once as
+    the last event. A Free-typed released value (the checked-adapter union)
+    has no timeline, so the count is the whole source answer there; a variable
+    whose timeline ends owned is absent — that is a discipline the automaton
+    rejects, not a consumption an edge may be paired with. *)
+val consumed_variables : unit -> (string * string * int) list
 
 (** The human-readable form of a branch path: ["entry"] when empty, else
     ["b0.a0/b2.a1"] (outermost first). Deterministic, so it is safe to pin in

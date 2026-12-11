@@ -300,6 +300,36 @@ let checked_option_adapters = Hashtbl.create 4
    union and drops the entry, so one linear value has one release. *)
 let checked_owned_locals : (string, string) Hashtbl.t = Hashtbl.create 4
 
+(* UL5 P2's source half. `checked_owned_locals` knows which *CPS* local owns a
+   checked-adapter union; the release edge the lowering emits is only half of
+   the clause, whose other half is the source consumption the linearity ledger
+   recorded. A copy moves ownership (`let t = value`), so the source variable
+   is remembered as the owner's *root*: naming the monomorphizer's temporary
+   would pair the edge with a variable `LinearityCheck` never saw. *)
+let owned_roots : (string, string) Hashtbl.t = Hashtbl.create 4
+
+let owned_root (name: string): string =
+  Option.value (Hashtbl.find_opt owned_roots name) ~default:name
+
+(* `(function, CPS value) -> source variable`, filled while lowering. Reset per
+   module: a stale entry would pair this build's release with another run's
+   variable, which is exactly the kind of link that reads as checked and is
+   not. *)
+let release_origins : ((string * string), string) Hashtbl.t = Hashtbl.create 8
+
+(* Set around each body's conversion (the CPS level names a release by the
+   value it frees, and `__match_scrutinee` repeats in every function). *)
+let current_cps_function = ref ""
+
+let note_release_origin ~(value: string) ~(origin: string): unit =
+  Hashtbl.replace release_origins (!current_cps_function, value) origin
+
+(** The source variable a CPS release edge consumes, when the lowering recorded
+    one. [None] means the edge has no source half, which is a gap the producer
+    must refuse rather than a pairing it may assume. *)
+let release_origin ~(function_name: string) ~(value: string): string option =
+  Hashtbl.find_opt release_origins (function_name, value)
+
 (* E6033 / design (a): the static tiles this function keeps in registers.
    Populated once per function by [prepare_tiles] from {!RegTile} — the same
    description the placement walk reports as a `registers` entry, so the
@@ -447,7 +477,7 @@ let rec checked_value_free (expr: Mt.mexpr): (string * string option) option =
         (Hashtbl.find_opt checked_option_adapters decl_id)
   | Mt.MLocalVar (id, _) | Mt.MTemporary (id, _) | Mt.MParamVar (id, _) ->
       let name = ident_string id in
-      Option.map (fun free -> (free, Some name))
+      Option.map (fun free -> (free, Some (owned_root name)))
         (Hashtbl.find_opt checked_owned_locals name)
   | Mt.MCast (e, _) | Mt.MTypecast (e, _) -> checked_value_free e
   | _ -> None
@@ -458,6 +488,10 @@ let rec checked_value_free (expr: Mt.mexpr): (string * string option) option =
    released once. Any other value clears a previous ownership, so a rebound
    name is never released twice. *)
 let register_checked_owned (name: string) (src: Mt.mexpr): unit =
+  (match src with
+   | Mt.MLocalVar (id, _) | Mt.MTemporary (id, _) | Mt.MParamVar (id, _) ->
+       Hashtbl.replace owned_roots name (owned_root (ident_string id))
+   | _ -> Hashtbl.replace owned_roots name name);
   match checked_value_free src with
   | Some (free, owner) ->
     (match owner with
@@ -1741,6 +1775,15 @@ let caller_release_setup (expr: Mt.mexpr): (CpsGen.cps_stmt * string) option =
             | Some name -> Hashtbl.remove checked_owned_locals name
             | None -> ())
           bound;
+        (* P2's source half: each hoisted value's release names the source
+           variable the linearity ledger recorded, not the `__xfer_*` binding
+           the hoist introduced. *)
+        List.iter
+          (fun (_, name, _, local) ->
+            match local with
+            | Some origin -> note_release_origin ~value:name ~origin
+            | None -> ())
+          bound;
         let ret_name = fresh_xfer_name "ret" in
         let call_expr =
           xfer_hoisting := true;
@@ -1940,7 +1983,12 @@ let rec convert_stmt (stmt: Mt.mstmt): CpsGen.cps_stmt =
         | None -> (None, None)
       in
       (match owned_local with
-       | Some name -> Hashtbl.remove checked_owned_locals name
+       | Some name ->
+           Hashtbl.remove checked_owned_locals name;
+           (* The freed union's source half: the variable whose timeline the
+              linearity ledger states (and whose root survives the copies the
+              monomorphizer hoisted). *)
+           note_release_origin ~value:tmp_name ~origin:name
        | None -> ());
       (* 0x0A, not a chain of `If`s. The JIT's match instruction evaluates the
          scrutinee once and dispatches on the tag, which is exactly what the
@@ -2225,6 +2273,8 @@ let build_cps_function (decl: Mt.mdecl): CpsGen.function_def option =
       current_return_type := ret_ty;
       Hashtbl.reset local_types;
       Hashtbl.reset checked_owned_locals;
+      Hashtbl.reset owned_roots;
+      current_cps_function := func_name;
       register_owned_parameters (callee_decl_key decl_id) params;
       prepare_tiles body;
       let body_stmt = convert_stmt body in
@@ -2241,6 +2291,8 @@ let build_cps_function (decl: Mt.mdecl): CpsGen.function_def option =
       current_return_type := ret_ty;
       Hashtbl.reset local_types;
       Hashtbl.reset checked_owned_locals;
+      Hashtbl.reset owned_roots;
+      current_cps_function := func_name;
       register_owned_parameters (callee_mono_key id) params;
       prepare_tiles body;
       let body_stmt = convert_stmt body in
@@ -2257,6 +2309,8 @@ let build_cps_function (decl: Mt.mdecl): CpsGen.function_def option =
       current_return_type := ret_ty;
       Hashtbl.reset local_types;
       Hashtbl.reset checked_owned_locals;
+      Hashtbl.reset owned_roots;
+      current_cps_function := func_name;
       register_owned_parameters (callee_mono_key id) params;
       prepare_tiles body;
       let body_stmt = convert_stmt body in
@@ -2297,6 +2351,8 @@ let build_concrete_method_function
   current_return_type := ret_ty;
   Hashtbl.reset local_types;
   Hashtbl.reset checked_owned_locals;
+  Hashtbl.reset owned_roots;
+  current_cps_function := func_name;
   register_owned_parameters (callee_meth_key id) params;
   prepare_tiles body;
   let body_stmt = convert_stmt body in
@@ -2523,6 +2579,9 @@ let compile_module_cps (mono_module: Mt.mono_module): (CpsGen.function_def list 
           | _ -> ())
         decls;
       Hashtbl.reset checked_owned_fn_params;
+      (* One module's releases, one table: `convert_until_stable` re-converts
+         bodies, so the reset is here rather than in each pass. *)
+      Hashtbl.reset release_origins;
       Hashtbl.reset checked_param_conflicts;
       let rec convert_until_stable () =
         checked_transfers_changed := false;

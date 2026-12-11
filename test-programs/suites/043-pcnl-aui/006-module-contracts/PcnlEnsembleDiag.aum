@@ -1,0 +1,47 @@
+module body PcnlEnsembleDiag is
+    """
+    Each function returns the figure its requirement admitted; the bound is
+    the requirement, not a recomputation a caller could skip.
+    """
+    record DiagnosticSet: Free is
+        trainNum: Int64;
+        trainDen: Int64;
+        tvNum: Int64;
+        tvDen: Int64;
+        klNum: Int64;
+        klDen: Int64;
+        jsNum: Int64;
+        jsDen: Int64;
+    end;
+
+    pragma Liquid_Requires(Contract => "trainDen > 0 && trainNum >= 0 && trainNum <= trainDen && tvDen > 0 && tvNum >= 0 && 2 * tvNum <= tvDen && klDen > 0 && klNum >= 0 && jsDen > 0 && jsNum >= 0");
+    function diagnostics(trainNum: Int64, trainDen: Int64, tvNum: Int64, tvDen: Int64, klNum: Int64, klDen: Int64, jsNum: Int64, jsDen: Int64): DiagnosticSet is
+        return DiagnosticSet(trainNum => trainNum, trainDen => trainDen, tvNum => tvNum, tvDen => tvDen, klNum => klNum, klDen => klDen, jsNum => jsNum, jsDen => jsDen);
+    end;
+
+    pragma Liquid_Requires(Contract => "total > 0 && inside >= 0 && inside <= total");
+    pragma Liquid_Ensures(Contract => "result == inside");
+    function regionFraction(inside: Int64, total: Int64): Int64 is
+        -- The fraction's numerator: `total` is the finite population it was
+        -- divided by, which the requirement bounds it with.
+        return inside;
+    end;
+
+    pragma Liquid_Requires(Contract => "tvNum >= 0 && tvDen > 0 && 2 * tvNum <= tvDen");
+    pragma Liquid_Ensures(Contract => "result == tvNum");
+    function tvDistance(tvNum: Int64, tvDen: Int64): Int64 is
+        return tvNum;
+    end;
+
+    pragma Liquid_Requires(Contract => "jsNum >= 0 && jsDen > 0");
+    pragma Liquid_Ensures(Contract => "result == jsNum");
+    function jsGap(jsNum: Int64, jsDen: Int64): Int64 is
+        return jsNum;
+    end;
+
+    pragma Liquid_Requires(Contract => "eceNum >= 0 && eceDen > 0 && mceNum >= 0 && mceDen > 0 && eceNum * mceDen <= mceNum * eceDen");
+    pragma Liquid_Ensures(Contract => "result == eceNum");
+    function calibrationBound(eceNum: Int64, eceDen: Int64, mceNum: Int64, mceDen: Int64): Int64 is
+        return eceNum;
+    end;
+end module body.

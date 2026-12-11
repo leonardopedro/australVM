@@ -64,22 +64,36 @@ type produced = { rows: Yojson.Basic.t list; coverage: Yojson.Basic.t }
 
 exception Incomplete of string
 
-type literal_env = (string * int64) list
+(* What a loop endpoint resolves to. `Lit` is a number and gets the literal
+   row; `Sym` is a name the lowering never assigned a literal — a parameter, or
+   a temporary standing for one — and gets a *symbolic* row (`iterations = n`,
+   `measure = n + 1`). Reaching this through the alias chain is what makes the
+   symbolic form the source's own bound rather than a CPS temporary: `_t141`
+   alone would name a variable nobody can read. *)
+type bound = Lit of int64 | Sym of string
+
+type literal_env = (string * bound) list
 
 (* The CPS spills both endpoints into temporaries (`let _t141 = 10; ... while
    (i <= _t141)`), and the induction variable itself is a let-bound alias
    (`let i = _t140`), so a literal is whatever a chain of such bindings ends at.
-   A name bound to anything else — a parameter, a call — is *not* a literal and
-   is dropped, which is what makes a runtime bound produce no row. *)
-let resolve (env: literal_env) (e: CpsGen.cps_expr) : int64 option =
+   A name bound to a call is dropped (no bound at all): its value is a runtime
+   result, and this walk does not model it. *)
+let resolve_bound (env: literal_env) (e: CpsGen.cps_expr) : bound option =
   match e with
-  | CpsGen.IntLit n -> Some n
-  | CpsGen.Var name -> List.assoc_opt name env
+  | CpsGen.IntLit n -> Some (Lit n)
+  | CpsGen.Var name -> (
+      match List.assoc_opt name env with
+      | Some b -> Some b
+      | None -> Some (Sym name))
   | _ -> None
 
+let resolve (env: literal_env) (e: CpsGen.cps_expr) : int64 option =
+  match resolve_bound env e with Some (Lit n) -> Some n | _ -> None
+
 let bind (env: literal_env) (name: string) (value: CpsGen.cps_expr) : literal_env =
-  match resolve env value with
-  | Some n -> (name, n) :: List.remove_assoc name env
+  match resolve_bound env value with
+  | Some b -> (name, b) :: List.remove_assoc name env
   | None -> List.remove_assoc name env
 
 (* The independent traversal: statement shape only, no literal environment and
@@ -172,27 +186,37 @@ let rec walk (step_max: int option) (label: string)
       let counted =
         match condition with
         | CpsGen.CmpLte (induction, bound) -> (
-            match resolve env induction, resolve env bound with
-            | Some lo, Some hi -> Some (induction, lo, hi, Int64.succ (Int64.sub hi lo))
+            match resolve env induction, resolve_bound env bound with
+            | Some lo, Some (Lit hi) ->
+                Some (induction, lo, `Lit hi, Int64.succ (Int64.sub hi lo))
+            | Some lo, Some (Sym name) ->
+                (* `for i from A to n` runs `n - A + 1`: one symbol, one offset,
+                   and the offset is what the row states. *)
+                Some (induction, lo, `Sym name, Int64.succ (Int64.neg lo))
             | _ -> None)
         | CpsGen.CmpLt (induction, bound) -> (
-            match resolve env induction, resolve env bound with
-            | Some lo, Some hi -> Some (induction, lo, hi, Int64.sub hi lo)
+            match resolve env induction, resolve_bound env bound with
+            | Some lo, Some (Lit hi) ->
+                Some (induction, lo, `Lit hi, Int64.sub hi lo)
+            | Some lo, Some (Sym name) ->
+                Some (induction, lo, `Sym name, Int64.neg lo)
             | _ -> None)
         | _ -> None
       in
+      let name =
+        match counted with
+        | Some (CpsGen.Var n, _, _, _) -> n
+        | _ -> "<induction>"
+      in
+      let int64_to_int n =
+        if Int64.compare n (Int64.of_int max_int) > 0 then max_int
+        else Int64.to_int n
+      in
       (match counted with
-       | Some (induction, lo, hi, raw) ->
+       | Some (_, lo, `Lit hi, raw) ->
            (* A loop whose bound is already passed runs zero times: the count is a
               number, and it cannot be negative. *)
            let iterations = if Int64.compare raw 0L < 0 then 0L else raw in
-           let name =
-             match induction with CpsGen.Var name -> name | _ -> "<induction>"
-           in
-           let int64_to_int n =
-             if Int64.compare n (Int64.of_int max_int) > 0 then max_int
-             else Int64.to_int n
-           in
            acc :=
              `Assoc
                [ ("clause", `String "P1");
@@ -207,13 +231,39 @@ let rec walk (step_max: int option) (label: string)
                  ( "step_max",
                    match step_max with Some budget -> `Int budget | None -> `Null )
                ]
-             :: !acc;
-           let body_env =
-             match induction with CpsGen.Var name -> List.remove_assoc name env | _ -> env
-           in
+             :: !acc
+       | Some (_, lo, `Sym symbol, offset) when Int64.compare offset 0L >= 0 ->
+           (* A runtime bound states a *symbolic* count rather than no row: the
+              form is `iterations = n + k`, `measure = n + k + 1` in the same
+              symbol, so the measure premise is still an identity of the form,
+              and `scripts/refinement-ledger-rows` re-checks the offset
+              relation. Only nonnegative forms are stated: `n - 3` is negative
+              for small `n`, and the loop would then run zero times, which is
+              not the form this row claims. `step_max` is absent on purpose —
+              comparing a symbolic measure with a constant is the numeric
+              check, so a symbolic row does not claim it. *)
+           let sym = Int64.to_int offset in
+           acc :=
+             `Assoc
+               [ ("clause", `String "P1");
+                 ("loop", `String (label ^ " " ^ name));
+                 ("from", `Int (int64_to_int lo));
+                 ("to", `String symbol);
+                 ( "iterations",
+                   `Assoc [ ("var", `String symbol); ("offset", `Int sym) ] );
+                 ( "measure",
+                   `Assoc
+                     [ ("var", `String symbol); ("offset", `Int (sym + 1)) ] );
+                 ("symbolic", `Bool true) ]
+             :: !acc
+       | _ -> ());
+      (match counted with
+       | Some (CpsGen.Var _ as induction, _, _, _) ->
+           let body_env = List.remove_assoc name env in
            ignore (walk step_max label body_env acc seen_loops seen_discards body);
+           ignore induction;
            env
-       | None ->
+       | Some _ | None ->
            ignore (walk step_max label env acc seen_loops seen_discards body);
            env))
 
@@ -233,10 +283,21 @@ let loop_rows ?step_max ?module_name (funcs: CpsGen.function_def list)
   if !seen_loops <> visited then incomplete "loop" !seen_loops visited;
   let rows = List.rev !acc in
   let produced = List.length rows in
-  (* A loop whose endpoints are not literals has no row *by design*; the
-     denominator says how many the independent walk saw, so the shortfall is a
-     stated figure rather than an absent one — and the producer's own counter
-     cannot make it agree with itself, because `visited` is not its. *)
+  let symbolic =
+    List.fold_left
+      (fun n row ->
+        match row with
+        | `Assoc fields when List.mem_assoc "symbolic" fields -> n + 1
+        | _ -> n)
+      0 rows
+  in
+  (* A loop whose endpoints resolve to no form at all (a call's result, or a
+     symbolic start) has no row *by design*; the denominator says how many the
+     independent walk saw, so the shortfall is a stated figure rather than an
+     absent one — and the producer's own counter cannot make it agree with
+     itself, because `visited` is not its. `symbolic` is the part of `rows`
+     whose count is a form rather than a number, stated separately so the
+     numeric rows are still countable. *)
   { rows;
     coverage =
       `Assoc
@@ -244,7 +305,8 @@ let loop_rows ?step_max ?module_name (funcs: CpsGen.function_def list)
             `Assoc
               [ ("visited", `Int visited);
                 ("rows", `Int produced);
-                ("uncountable", `Int (visited - produced)) ] ) ] }
+                ("uncountable", `Int (visited - produced));
+                ("symbolic", `Int symbolic) ] ) ] }
 
 (* ── P2: the target edge count ────────────────────────────────────────────
 
@@ -298,8 +360,9 @@ let rec releases ?(sites: int ref option) (acc: (string * string) list ref)
    pairing one consumption with two releases. A value with no release produces
    no row — it is not a settled row's counterexample but simply not this
    clause's subject. *)
-let release_rows ?module_name (funcs: CpsGen.function_def list)
-  : produced =
+let release_rows ?module_name
+    ?(consumed: (string * string * int) list option)
+    (funcs: CpsGen.function_def list) : produced =
   let sites = ref 0 in
   let rows =
   List.concat_map
@@ -325,12 +388,64 @@ let release_rows ?module_name (funcs: CpsGen.function_def list)
               found
           in
           let edges = List.length symbols in
+          (* The source half, when the caller has one: `Compiler_cps` records
+             the source variable each release edge frees, and the linearity
+             ledger's timelines are the certificate that says that variable is
+             consumed exactly once. Both halves are stated on the row, and a
+             release without a source consumption — or a variable the ledger
+             never saw — is refused here rather than shipped as a pairing
+             nobody checked. *)
+          let origin, source =
+            match consumed with
+            | None -> (None, [])
+            | Some set -> (
+                match
+                  Compiler_cps.release_origin
+                    ~function_name:f.CpsGen.name ~value
+                with
+                | None ->
+                    raise
+                      (Incomplete
+                         (Printf.sprintf
+                            "the lowering releases %s.%s but recorded no source \
+                             variable for it: the target edge has no source half \
+                             to pair with" label value))
+                | Some var ->
+                    (match
+                       List.find_opt
+                         (fun (fn, v, _) ->
+                           String.equal fn f.CpsGen.name
+                           && String.equal v var)
+                         set
+                     with
+                     | None ->
+                         raise
+                           (Incomplete
+                              (Printf.sprintf
+                                 "the source ledger records no single consumption \
+                                  of %s in %s, yet the lowering releases %s.%s: \
+                                  the two halves of P2 disagree" var
+                                 f.CpsGen.name label value))
+                     | Some (_, _, uses) ->
+                         (Some uses,
+                          [ ("origin", `String var); ("uses", `Int uses) ])))
+          in
+          (* A settled row is one source consumption *and* one target edge:
+             `edges = 1` alone would pair a release with no consumption. When
+             no source half was requested the row keeps the target-only
+             meaning it had (an unpaired edge is not a settled one, but this
+             producer is not the one alleging the pairing). *)
+          let settled =
+            edges = 1
+            && (match origin with Some uses -> uses = 1 | None -> true)
+          in
           `Assoc
-            [ ("clause", `String "P2");
-              ("value", `String (label ^ " " ^ value));
-              ("release", `String (List.hd symbols));
-              ("edges", `Int edges);
-              ("settled", `Bool (edges = 1)) ])
+            ([ ("clause", `String "P2");
+               ("value", `String (label ^ " " ^ value));
+               ("release", `String (List.hd symbols));
+               ("edges", `Int edges);
+               ("settled", `Bool settled) ]
+             @ source))
         values)
     funcs
   in
@@ -344,10 +459,11 @@ let release_rows ?module_name (funcs: CpsGen.function_def list)
          (Printf.sprintf
             "the release rows name %d value(s) but the lowering emits %d release \
              site(s): a row was invented rather than measured" produced sites));
-  { rows;
-    coverage =
-      `Assoc
-        [ ("releases", `Assoc [ ("sites", `Int sites); ("rows", `Int produced) ]) ] }
+  let coverage =
+    [ ("sites", `Int sites); ("rows", `Int produced) ]
+    @ (match consumed with Some _ -> [ ("sources", `Int produced) ] | None -> [])
+  in
+  { rows; coverage = `Assoc [ ("releases", `Assoc coverage) ] }
 
 (* ── P4: the erasure measurement, per pass and per function ───────────────
 
@@ -549,9 +665,60 @@ let check_produced (what: string) (p: produced) : (string * Yojson.Basic.t) list
       groups
   | _ -> raise (Incomplete (Printf.sprintf "the %s producer reported no coverage" what))
 
+(* P1's third denominator. `count_loops_of` is independent of the producing
+   walk, but both walk the *CPS*: a lowering that never emitted a `for`/`while`
+   gives the row set and its denominator the same shortfall, so the arithmetic
+   closes while the build is missing a loop. The placement plan walks the
+   monomorphic tree before the lowering (`HardwareBoundsGate`), so its loop
+   count is the tree's own — and the two must agree. A plan that states no
+   figure cannot anchor anything, so it is refused rather than left unchecked. *)
+let loop_anchor (plan_rows: Yojson.Basic.t) : int =
+  match plan_rows with
+  | `Assoc fields -> (
+      match List.assoc_opt "mono_loops" fields with
+      | Some (`Int n) -> n
+      | _ ->
+          raise
+            (Incomplete
+               "the placement plan states no monomorphic loop count: the loop \
+                denominator would be the CPS walk's own figure, which a \
+                lowering that dropped a loop shortens together with the rows"))
+  | _ ->
+      raise
+        (Incomplete
+           "the placement rows are not an object, so they carry no monomorphic \
+            loop count to anchor P1's denominator")
+
 let merge ?releases ?erasures ?enclosures (plan_rows: Yojson.Basic.t)
     (loops: produced) : Yojson.Basic.t =
+  let anchor = loop_anchor plan_rows in
   let groups = ref (check_produced "loop" loops) in
+  (* The CPS walk and the monomorphic tree must have seen the same loops. This
+     is the check the producer cannot make for itself: its rows and its own
+     denominator move together, so only a walk from before the lowering can tell
+     a module with one loop from a module whose second one was never emitted. *)
+  (match List.assoc_opt "loops" !groups with
+   | Some (`Assoc coverage) -> (
+       match List.assoc_opt "visited" coverage with
+       | Some (`Int visited) when visited = anchor -> ()
+       | Some (`Int visited) ->
+           raise
+             (Incomplete
+                (Printf.sprintf
+                   "the loop walk visited %d loop(s) of the %d the monomorphic \
+                    tree has: a lowering that dropped one shortens the rows and \
+                    their denominator together, so the row set cannot be stated"
+                   visited anchor))
+       | _ ->
+           raise
+             (Incomplete
+                "the loop producer's coverage carries no integer `visited` to \
+                 anchor against the monomorphic tree"))
+   | _ ->
+       raise
+         (Incomplete
+            "the loop producer's coverage carries no `loops` denominator to \
+             anchor against the monomorphic tree"));
   let put key value fields =
     match value with
     | Some p ->
@@ -577,7 +744,19 @@ let merge ?releases ?erasures ?enclosures (plan_rows: Yojson.Basic.t)
       let fields = put "enclosures" enclosures fields in
       (* The denominators travel with the rows, one entry per clause that
          produced any: a reader can then re-do this arithmetic without the
-         producer, and `scripts/refinement-ledger-rows` does. *)
+         producer, and `scripts/refinement-ledger-rows` does. P1's carries the
+         monomorphic tree's figure as `mono`, so the *other* walk that anchored
+         it is read back rather than trusted. *)
+      let groups =
+        List.map
+          (fun (key, entry) ->
+            match key, entry with
+            | "loops", `Assoc coverage ->
+                ("loops", `Assoc (coverage @ [ ("mono", `Int anchor) ]))
+            | _ -> (key, entry))
+          !groups
+      in
       `Assoc
-        (("coverage", `Assoc !groups) :: List.remove_assoc "coverage" fields)
+        (("coverage", `Assoc groups)
+         :: List.remove_assoc "coverage" (List.remove_assoc "mono_loops" fields))
   | other -> other

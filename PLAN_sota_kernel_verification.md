@@ -1225,14 +1225,14 @@ the artifact, so `mm0-c` checks them too.
   against the evidence, and the counter is `scripts/check-census` — the numbers
   below are its output on this tree, not a hand count. It runs in CI on every
   push and pull request (`build-and-test.yml`'s `census` job), so a `check` that
-  lands without this paragraph moving fails the run. Of 414 `check` statements,
-  257 distinct texts remain once a trailing count parenthetical (`($n name(s))`,
+  lands without this paragraph moving fails the run. Of 423 `check` statements,
+  263 distinct texts remain once a trailing count parenthetical (`($n name(s))`,
   `($_w3_rows row(s), …)`, `(9 structural / 0 grounded)`) is dropped: it reports a
-  number, not a different claim. 30 of those 257 have a measured perturbed-tree
+  number, not a different claim. 35 of those 263 have a measured perturbed-tree
   run (`probes.tsv`, one whole-gate run each; a row may name a `gap` line or a
-  per-artifact name rather than one of the 243 texts verbatim, which is why the
+  per-artifact name rather than one of the 263 texts verbatim, which is why the
   row count is not the covered count), and   `scripts/check-census` reports
-  92 distinct texts with neither: `scripts/check-census -v` names them and they
+  94 distinct texts with neither: `scripts/check-census -v` names them and they
   are the CI, GPU, distributed-trace, proof-chain, LFI, bridging and packaging
   checks added by later plans, which this table has not absorbed. The count is
   quoted rather than rounded to zero because a check this table does not name is
@@ -1419,6 +1419,10 @@ the artifact, so `mm0-c` checks them too.
   | `Egison: the conformance pin has a negative control` | none | the control script's existence; the gate cannot run it, because it runs the gate |
   | `Egison: the conformance control moves the copy through the gate's own hook` | none | greps the control for the hook it names, and the gate for that hook |
   | `Egison: the conformance control drifts an expectation the oracle declares` | none | compares an expectation in the oracle with the control's copy of it |
+  | `LFI: the LFI-5001 audit keeps its clamp, allocator and field-offset legs` | none | greps the audit body for the three recognisers, their refusal wording and the three behavioural test names; the row below carries the mutation |
+  | `LFI: the audit-leg pin refuses each removed leg in turn` | control | writes a scratch copy per leg (clamp, allocator, field-offset) and one with the refusal gone, and requires the pin to fail on each, with the mutation checked as applied |
+  | `LFI: the L8 acceptance script still runs its six transcripts` | none | greps `scripts/lfi-acceptance` for each transcript pass line and the marker that makes it that case (b, d, e, f); the row below carries the mutation |
+  | `LFI: the transcript pin refuses a removed transcript in turn` | control | writes a scratch copy of the script per removed marker (a, b, d, f) and requires the pin to fail on each, with the mutation checked as applied |
 
   In the Egison section the two `derived` rows are the ones with a measured
   failure, one drift control each (named in the row); the six `none` pins that

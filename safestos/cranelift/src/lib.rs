@@ -177,10 +177,22 @@ extern "C" {
 // symbol resolution). The OCaml side's `rust_bridge.c` provides identical
 // definitions for its own CAMLprims; ELF interposition makes the
 // executable's copies win at runtime, so the behavior is unchanged.
+/// L2: printing is host work proportional to the text it emits, so a metered
+/// guest cannot hand the host a megabyte span to format under a 100-step
+/// budget. The call step is already paid at the call site, so this charges only
+/// the bytes beyond the first `HOST_BYTES_PER_STEP`: `au_print_int(1)` writes
+/// 2 bytes and costs nothing extra, while a 30 KiB byte span costs 117 steps.
+fn charge_print_bytes(bytes: usize) {
+    crate::cps::global_fuel_charge((bytes as i64) / crate::cps::HOST_BYTES_PER_STEP);
+}
+
 #[no_mangle]
 pub extern "C" fn au_print_int(i: i64) {
     use std::io::Write;
-    println!("{i}");
+    let text = i.to_string();
+    // The newline `println!` appends is part of what this call writes.
+    charge_print_bytes(text.len() + 1);
+    println!("{text}");
     let _ = std::io::stdout().flush();
 }
 
@@ -212,8 +224,11 @@ pub extern "C" fn au_printf(fmt: *const u8, value: i64) -> i64 {
         return 0;
     }
     let format = unsafe { std::slice::from_raw_parts(data, len) };
-    let stdout = std::io::stdout();
-    let mut out = stdout.lock();
+    // Built before anything is written so the output's byte count (which is
+    // what the charge prices) is known, and so an exhausted budget aborts
+    // before a partial line reaches stdout. A `Vec<u8>` rather than a `String`
+    // keeps literal bytes that are not valid UTF-8 byte-for-byte.
+    let mut out_bytes: Vec<u8> = Vec::with_capacity(len);
     let mut i = 0;
     while i < len {
         if format[i] == b'%' && i + 1 < len {
@@ -235,14 +250,18 @@ pub extern "C" fn au_printf(fmt: *const u8, value: i64) -> i64 {
                 None
             };
             if let Some(text) = text {
-                let _ = out.write_all(text.as_bytes());
+                out_bytes.extend_from_slice(text.as_bytes());
                 i = j + 1;
                 continue;
             }
         }
-        let _ = out.write_all(&[format[i]]);
+        out_bytes.push(format[i]);
         i += 1;
     }
+    charge_print_bytes(out_bytes.len());
+    let stdout = std::io::stdout();
+    let mut out = stdout.lock();
+    let _ = out.write_all(&out_bytes);
     let _ = out.flush();
     0
 }
@@ -255,6 +274,7 @@ pub extern "C" fn au_printf(fmt: *const u8, value: i64) -> i64 {
 pub extern "C" fn au_print_bool(value: i64) {
     use std::io::Write;
     let text = if value != 0 { "true" } else { "false" };
+    charge_print_bytes(text.len());
     let stdout = std::io::stdout();
     let mut out = stdout.lock();
     let _ = out.write_all(text.as_bytes());
@@ -296,8 +316,10 @@ pub extern "C" fn au_print_span(span: *const u8, kind: i64) {
         6 | 7 | 12 => 4,
         _ => 8,
     };
-    let stdout = std::io::stdout();
-    let mut out = stdout.lock();
+    // As in `au_printf`, the text is built before it is written so the charge
+    // prices exactly the bytes this call emits and an exhausted budget aborts
+    // with nothing on stdout.
+    let mut out_bytes: Vec<u8> = Vec::with_capacity(len * width);
     for i in 0..len {
         let at = unsafe { data.add(i * width) };
         // `Printable(Nat8).printSpan` prints a byte span as text — one raw
@@ -306,11 +328,11 @@ pub extern "C" fn au_print_span(span: *const u8, kind: i64) {
         // separator `printSpanElements` writes.
         if kind == 2 {
             let byte = unsafe { std::ptr::read_unaligned(at) };
-            let _ = out.write_all(&[byte]);
+            out_bytes.push(byte);
             continue;
         }
         if i > 0 {
-            let _ = out.write_all(b" ");
+            out_bytes.push(b' ');
         }
         let text = match kind {
             1 => {
@@ -337,13 +359,22 @@ pub extern "C" fn au_print_span(span: *const u8, kind: i64) {
                 format!("{:.6}", f64::from_bits(bits))
             }
         };
-        let _ = out.write_all(text.as_bytes());
+        out_bytes.extend_from_slice(text.as_bytes());
     }
+    charge_print_bytes(out_bytes.len());
+    let stdout = std::io::stdout();
+    let mut out = stdout.lock();
+    let _ = out.write_all(&out_bytes);
     let _ = out.flush();
 }
 
+/// L2: ending a metered module is host work — one formatted diagnostic and the
+/// write that carries it — so it costs one step, charged before the text is
+/// built. Constant rather than proportional to the code: the argument is a
+/// value, not a byte count.
 #[no_mangle]
 pub extern "C" fn au_exit(code: i64) {
+    crate::cps::global_fuel_charge(1);
     eprintln!("Austral: Exit with code {code}");
 }
 
@@ -487,6 +518,10 @@ pub extern "C" fn au_free(ptr: *mut u8) {
     if ptr.is_null() || crate::cps::arena_owns(ptr as u64) {
         return;
     }
+    // L2: returning system memory is host work, and a constant amount of it:
+    // one step, charged before the allocator call. Nothing is charged for the
+    // two cases above, where this call hands nothing back.
+    crate::cps::global_fuel_charge(1);
     unsafe { libc::free(ptr as *mut libc::c_void) }
 }
 

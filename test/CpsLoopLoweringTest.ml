@@ -443,12 +443,49 @@ let test_the_loop_rows_account_for_every_loop _ =
   let json = Yojson.Basic.to_string (RefinementRows.merge (HardwareBoundsGate.refinement_rows_json mono) loops) in
   assert_bool json
     (contains json
-       "\"coverage\":{\"loops\":{\"visited\":2,\"rows\":2,\"uncountable\":0}}")
+       "\"coverage\":{\"loops\":{\"visited\":2,\"rows\":2,\"uncountable\":0,\"symbolic\":0,\"mono\":2}}")
 
-(* A loop whose endpoints are not literals has no row — deliberately — and the
-   denominator has to say so. A build that dropped it without saying anything
-   would look exactly like a module with one fewer loop. *)
-let test_an_uncountable_loop_is_reported_as_uncountable _ =
+(* The denominator above is still a walk of the CPS, so a lowering that never
+   emitted one of the fixture's two loops would shorten the rows and the
+   denominator together. The placement plan walks the monomorphic tree, before
+   the lowering, and `merge` refuses a CPS walk that disagrees with it: here the
+   producer is handed one of the two functions, as a short walk would. *)
+let test_the_mono_tree_anchors_the_loop_denominator _ =
+  let _env, mono = source_module ~name:"LoopRows" loop_fixture in
+  let (funcs, _) = Compiler_cps.compile_module_cps mono in
+  let shorter =
+    List.filter (fun (f: CpsGen.function_def) -> f.CpsGen.name <> "countTen") funcs
+  in
+  let loops = RefinementRows.loop_rows ~step_max:1024 ~module_name:"LoopRows" shorter in
+  (* The short walk is self-consistent: one loop seen, one row stated. *)
+  if RefinementRows.count_loops_of shorter <> 1 then
+    assert_failure "the shortened function list should carry one loop";
+  (match RefinementRows.merge (HardwareBoundsGate.refinement_rows_json mono) loops with
+   | _ ->
+       assert_failure
+         "merge stated a loop set the monomorphic tree says is one subject short"
+   | exception RefinementRows.Incomplete _ -> ());
+  (* The tree's own count is what refused it: the plan states two loops. *)
+  let plan = Yojson.Basic.from_string (HardwareBoundsGate.plan_json mono) in
+  let step_loops =
+    match plan with
+    | `Assoc fields -> (
+        match List.assoc_opt "step_loops" fields with
+        | Some (`List steps) -> List.length steps
+        | _ -> assert_failure "the plan carries no step_loops")
+    | _ -> assert_failure "the plan is not an object"
+  in
+  if step_loops <> 2 then
+    assert_failure
+      (Printf.sprintf "the monomorphic tree should have two loops, the plan says %d"
+         step_loops)
+
+(* A runtime-bound loop states a *symbolic* count rather than no row: the form
+   `iterations = n`, `measure = n + 1` is still an identity, and the script
+   re-checks the offset relation. A loop whose endpoints resolve to no form at
+   all (here, a symbolic start) still has no row, and the denominator has to
+   say so. *)
+let test_a_runtime_bound_states_a_symbolic_count _ =
   let open Stages.Mtast in
   (* Built at the Mtast level: the frontend casts a `for` bound to `Index`, so a
      source fixture cannot carry a runtime bound without a cast the type checker
@@ -471,18 +508,60 @@ let test_an_uncountable_loop_is_reported_as_uncountable _ =
   in
   if RefinementRows.count_loops_of funcs <> 1 then
     assert_failure "the hand-built function should contain one loop";
-  let loops = RefinementRows.loop_rows ~step_max:1024 ~module_name:"Uncountable" funcs in
-  if List.length loops.RefinementRows.rows <> 0 then
-    assert_failure "a runtime bound must not produce a P1 row";
+  let loops = RefinementRows.loop_rows ~step_max:1024 ~module_name:"Symbolic" funcs in
+  if List.length loops.RefinementRows.rows <> 1 then
+    assert_failure "a runtime bound should state a symbolic P1 row";
   let json =
     Yojson.Basic.to_string
       (RefinementRows.merge
-         (`Assoc [ ("module", `String "Uncountable"); ("lane", `String "emit") ])
+         (`Assoc [ ("module", `String "Symbolic"); ("lane", `String "emit");
+                   ("mono_loops", `Int 1) ])
          loops)
   in
+  (* `for i from 0 to n` runs `n` times and spends `n + 1`: one symbol, offset
+     one, and no `step_max` — a symbolic measure is not compared with a
+     constant by this producer. *)
+  if not (contains json "\"symbolic\":true") then
+    assert_failure ("the runtime-bound row is not symbolic: " ^ json);
   assert_bool json
     (contains json
-       "\"coverage\":{\"loops\":{\"visited\":1,\"rows\":0,\"uncountable\":1}}")
+       "\"iterations\":{\"var\":\"n\",\"offset\":1},\"measure\":{\"var\":\"n\",\"offset\":2}");
+  assert_bool json
+    (contains json
+       "\"coverage\":{\"loops\":{\"visited\":1,\"rows\":1,\"uncountable\":0,\"symbolic\":1,\"mono\":1}}");
+  write_rows json "Symbolic";
+  (* A start that is not a literal leaves no single-symbol form, so the loop
+     stays uncountable — stated, not silently dropped. *)
+  let symbolic_start =
+    MFor (Identifier.make_ident "i",
+          MTemporary (Identifier.make_ident "m", MonoInteger (Unsigned, Width32)),
+          MTemporary (Identifier.make_ident "n", MonoInteger (Unsigned, Width32)),
+          MAssignVar (Identifier.make_qident
+                        (Identifier.make_mod_name "Uncountable",
+                         Identifier.make_ident "acc",
+                         Identifier.make_ident "acc"),
+                      MTemporary (Identifier.make_ident "t",
+                                  MonoInteger (Unsigned, Width32))))
+  in
+  let funcs2 =
+    [ { CpsGen.name = "between"; params = [ "m"; "n" ];
+        return_type = CpsGen.Unit; body = Compiler_cps.convert_stmt symbolic_start } ]
+  in
+  let loops2 =
+    RefinementRows.loop_rows ~step_max:1024 ~module_name:"Symbolic" funcs2
+  in
+  if List.length loops2.RefinementRows.rows <> 0 then
+    assert_failure "a symbolic start must not claim a single-symbol count";
+  let json2 =
+    Yojson.Basic.to_string
+      (RefinementRows.merge
+         (`Assoc [ ("module", `String "Symbolic"); ("lane", `String "emit");
+                   ("mono_loops", `Int 1) ])
+         loops2)
+  in
+  assert_bool json2
+    (contains json2
+       "\"coverage\":{\"loops\":{\"visited\":1,\"rows\":0,\"uncountable\":1,\"symbolic\":0,\"mono\":1}}")
 
 (* The producer-side refusal: a row set that is shorter than its own
    denominator is not a shorter claim, it is an incomplete one, and `merge`
@@ -500,7 +579,10 @@ let test_the_merge_refuses_a_short_row_set _ =
                               [ ("visited", `Int 2); ("rows", `Int 2);
                                 ("uncountable", `Int 0) ]) ] }
   in
-  let plan = `Assoc [ ("module", `String "M"); ("lane", `String "emit") ] in
+  let plan =
+    `Assoc [ ("module", `String "M"); ("lane", `String "emit");
+             ("mono_loops", `Int 2) ]
+  in
   match RefinementRows.merge plan short with
   | _ -> assert_failure "merge stated a row set shorter than its denominator"
   | exception RefinementRows.Incomplete _ -> ()
@@ -531,13 +613,46 @@ let release_source =
   ^ "end module body.\n"
 
 let test_the_refinement_rows_report_a_release _ =
-  match prepare_source release_source with
+  (* P2 pairs two halves: the source consumption the linearity ledger records
+     and the release edge the lowering emits. The ledger is off by default
+     (`--emit-linearity-ledger`), so the test turns it on for this compile and
+     reads the *consumed* variables back from it — the checker's answer, not a
+     second reading of the source. *)
+  LinearityLedger.clear ();
+  LinearityLedger.set_enabled true;
+  let prepared_result =
+    try prepare_source release_source with exn -> (LinearityLedger.set_enabled false; raise exn)
+  in
+  let consumed = LinearityLedger.consumed_variables () in
+  LinearityLedger.set_enabled false;
+  match prepared_result with
   | (_, prepared) ->
       let (funcs, _) = Compiler_cps.compile_module_cps prepared.Compiler.prepared_mono in
       (if Sys.getenv_opt "AUSTRAL_DEBUG_CPS" <> None then
          List.iter (fun (f: CpsGen.function_def) ->
            Printf.eprintf "=== %s\n%s\n%!" f.CpsGen.name (CpsGen.string_of_stmt f.CpsGen.body)) funcs);
-      let releases = RefinementRows.release_rows ~module_name:"Release" funcs in
+      (* The fixture names its value `outcome`, and the ledger consumed it. *)
+      if not (List.exists (fun (f, v, _) -> f = "readMaybe" && v = "outcome") consumed) then
+        assert_failure
+          ("the source ledger should consume `outcome` in `readMaybe`; it lists "
+           ^ String.concat ", "
+               (List.map (fun (f, v, n) -> f ^ "." ^ v ^ "=" ^ string_of_int n) consumed)
+           ^ " and recorded "
+           ^ String.concat "; "
+               (List.map
+                  (fun (f, _, rows) ->
+                    f ^ "="
+                    ^ String.concat " "
+                        (List.map
+                           (fun (r: LinearityLedger.row) ->
+                             r.LinearityLedger.var ^ "["
+                             ^ LinearityLedger.event_token r.LinearityLedger.event
+                             ^ "]")
+                           rows))
+                  (LinearityLedger.completed_functions ())));
+      let releases =
+        RefinementRows.release_rows ~module_name:"Release" ~consumed funcs
+      in
       let rows =
         RefinementRows.merge ~releases
           (HardwareBoundsGate.refinement_rows_json prepared.Compiler.prepared_mono)
@@ -552,7 +667,16 @@ let test_the_refinement_rows_report_a_release _ =
       assert_bool json
         (contains json
            "{\"clause\":\"P2\",\"value\":\"Release.readMaybe __match_scrutinee\",\
-            \"release\":\"rs_maybe__adapter__free\",\"edges\":1,\"settled\":true}")
+            \"release\":\"rs_maybe__adapter__free\",\"edges\":1,\"settled\":true,\
+            \"origin\":\"outcome\",\"uses\":1}");
+      (* The refusal half: a source variable the ledger never consumed cannot
+         pair with a release edge, so the producer must not state that row. *)
+      (match
+         RefinementRows.release_rows ~module_name:"Release"
+           ~consumed:[ ("readMaybe", "somethingElse", 1) ] funcs
+       with
+       | _ -> assert_failure "a release paired with a variable no timeline consumes"
+       | exception RefinementRows.Incomplete _ -> ())
   | exception Error.Austral_error e ->
       assert_failure ("the release fixture failed the frontend:\n" ^ error_text e)
 
@@ -773,8 +897,10 @@ let suite =
       "a bounded loop keeps the inclusive endpoint" >:: test_bounded_loop_is_inclusive;
       "MFor lowers to CmpLte" >:: test_hand_built_for_lowers_to_cmplte;
       "the loop rows account for every loop" >:: test_the_loop_rows_account_for_every_loop;
+      "the monomorphic tree anchors the loop denominator"
+      >:: test_the_mono_tree_anchors_the_loop_denominator;
       "an uncountable loop is reported as uncountable"
-        >:: test_an_uncountable_loop_is_reported_as_uncountable;
+        >:: test_a_runtime_bound_states_a_symbolic_count;
       "the merge refuses a short row set" >:: test_the_merge_refuses_a_short_row_set;
       "a static tile is recognized" >:: test_a_static_tile_is_recognized;
       "a dynamic index is not a tile" >:: test_a_dynamic_index_is_not_a_tile;

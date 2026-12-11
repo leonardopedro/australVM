@@ -1,0 +1,43 @@
+-- UL4: the non-RLCD offline-RL training-loss surface
+-- (`../unfer/pcnl/src/rl_track.rs`).
+--
+-- `L_RL(θ) = Σ w_t·[−log π_θ(a_t|s_t)]/Σ w_t + β·mean KL(π_θ ‖ π_ref)` is
+-- nonnegative because every term is: `β ≥ 0`, `w_t ≥ 0`, and a KL is. That is
+-- the property `Φ_{τ,κ,α}` consumes, so it is what the contract states rather
+-- than a comment above the formula.
+--
+-- The two configurations `RlLoss::new` and the campaign schedule validate are
+-- kept apart on purpose: a loss with no transitions or a weight vector that
+-- sums to zero is a different mistake from a schedule whose `γ` left `[0, 1]`
+-- or whose horizon is zero, and each is refused where it is built.
+--
+-- `multistep` returns the horizon a `≥ 1` requirement admitted: a zero-step
+-- return is a one-step return with the discount silently dropped, which is the
+-- regression the module's validation exists to prevent.
+module PcnlRlTrack is
+    """
+    The offline corpus a loss is built from: sizes, and the reference-policy
+    KL weight `β`.
+    """
+    record RlSpec: Free is
+        transitions: Int64;
+        classes: Int64;
+        features: Int64;
+        beta: Int64;
+    end;
+
+    pragma Liquid_Requires(Contract => "transitions > 0 && classes > 0 && features > 0 && beta >= 0");
+    function spec(transitions: Int64, classes: Int64, features: Int64, beta: Int64): RlSpec;
+
+    pragma Liquid_Requires(Contract => "lossNum >= 0 && lossDen > 0 && beta >= 0");
+    pragma Liquid_Ensures(Contract => "result >= 0");
+    function weightedLoss(lossNum: Int64, lossDen: Int64, beta: Int64): Int64;
+
+    pragma Liquid_Requires(Contract => "klNum >= 0 && klDen > 0");
+    pragma Liquid_Ensures(Contract => "result == klNum");
+    function klToUniform(klNum: Int64, klDen: Int64): Int64;
+
+    pragma Liquid_Requires(Contract => "horizon >= 1 && gammaDen > 0 && gammaNum >= 0 && gammaNum <= gammaDen");
+    pragma Liquid_Ensures(Contract => "result == horizon");
+    function multistep(gammaNum: Int64, gammaDen: Int64, horizon: Int64): Int64;
+end module.

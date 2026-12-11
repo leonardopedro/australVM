@@ -1,0 +1,6 @@
+The remaining six `pcnl` modules the four prohibitions do not cover, as
+interface/body pairs with no entrypoint: satisficing's parameter admissibility
+and plateau, the ensemble diagnostics' five integer-stated ratios, the RL
+loss's nonnegativity and schedule bounds, the certificate's `Z_lo > 0` and
+mixture coefficient, the manifest's FNV offset basis and flat key order, and
+the continual posterior's particle/rank/floor requirements.

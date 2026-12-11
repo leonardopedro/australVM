@@ -456,6 +456,25 @@ fn run_fuel_child(child: &str, budget: &str) -> std::process::Output {
         .expect("re-exec the test binary")
 }
 
+/// Re-execute `const_charge_child_exit` with a budget and the name of the
+/// intrinsic to call. Same re-exec pattern as `run_fuel_child`; the budget is
+/// armed directly, because the intrinsic — not a compiled module — is the unit
+/// under test.
+fn run_const_charge_child(op: &str, budget: &str) -> std::process::Output {
+    std::process::Command::new(std::env::current_exe().expect("test binary path"))
+        .args([
+            "--exact",
+            "const_charge_child_exit",
+            "--nocapture",
+            "--ignored",
+            "--test-threads=1",
+        ])
+        .env("AVM_FUEL_BUDGET", budget)
+        .env("AVM_CONST_CHARGE", op)
+        .output()
+        .expect("re-exec the test binary")
+}
+
 fn assert_trapped(out: &std::process::Output, expected: &str) {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
@@ -917,6 +936,51 @@ fn an_allocation_pays_for_the_bytes_it_asks_for() {
     );
 }
 
+/// L2: the print intrinsics are charged by the bytes they write, not by their
+/// value — `au_print_int(1)` writes two bytes and is free beyond its call
+/// step, while a 30 000-byte `Span[Nat8]` writes 30 000 bytes, 117 steps at
+/// `HOST_BYTES_PER_STEP` (256). A budget of 100 must abort inside the intrinsic
+/// before any text reaches stdout; 10 000 must let the same span out. Without
+/// the charge both halves print, because a call step alone does not price the
+/// output a guest asks the host to format.
+#[test]
+fn a_print_pays_for_the_bytes_it_writes() {
+    let trapped = run_fuel_child("fuel_print_charge_child_exit", "100");
+    assert_trapped(&trapped, "Fuel budget exhausted");
+
+    let fits = run_fuel_child("fuel_print_charge_fits_child_exit", "10000");
+    assert!(
+        fits.status.success(),
+        "a 117-step print charge must fit in a budget of 10000: status {:?}\nstderr: {}",
+        fits.status,
+        String::from_utf8_lossy(&fits.stderr)
+    );
+}
+
+/// L2: the intrinsics whose work does not scale with an argument are constant
+/// charge — one step each. `au_exit` writes one diagnostic, `au_free` returns
+/// a system allocation, and `au_make_span` allocates its 16-byte box through
+/// `au_alloc` (the charge is that allocator's). A budget of 0 must abort
+/// before the intrinsic's own work runs; a budget of 1 must let it finish.
+/// Since the charge is an integer, those two bounds pin it at exactly one: a
+/// missing charge lets the first half return, and a charge of two aborts the
+/// second.
+#[test]
+fn a_constant_charge_intrinsic_pays_exactly_one_step() {
+    for op in ["exit", "free", "make_span"] {
+        let trapped = run_const_charge_child(op, "0");
+        assert_trapped(&trapped, "Fuel budget exhausted");
+
+        let fits = run_const_charge_child(op, "1");
+        assert!(
+            fits.status.success(),
+            "{op}: a one-step charge must fit in a budget of 1: status {:?}\nstderr: {}",
+            fits.status,
+            String::from_utf8_lossy(&fits.stderr)
+        );
+    }
+}
+
 /// L4: `AVM_LFI_BTI=1` puts a `bti` landing pad at function entry. Since
 /// cranelift-codegen 0.138 the setting exists (as an ISA setting), so a
 /// successful compile without a pad is the case this test forbids; an older
@@ -1330,6 +1394,77 @@ fn fuel_alloc_charge_fits_child_exit() {
     let cps = cps_v1_named("child_alloc_charge_fits", &body_tail_union(1 << 20, 0, &[]));
     assert_ne!(execute(compile(&cps)), 0, "the record was allocated");
     println!("alloc-charge=allocated");
+}
+
+/// The span the print-charge children hand `au_print_span`: 30 000 `Nat8`
+/// elements, which print as 30 000 raw bytes (117 steps), so the parent can
+/// tell a budget that prices the output from one that does not.
+fn print_charge_data() -> Vec<u8> {
+    vec![b'x'; 30_000]
+}
+
+/// Not a test of its own: the aborting half of
+/// `a_print_pays_for_the_bytes_it_writes`. The budget is armed directly rather
+/// than by a compile, because the intrinsic is the unit under test.
+#[test]
+#[ignore]
+fn fuel_print_charge_child_exit() {
+    let budget: i64 = std::env::var("AVM_FUEL_BUDGET")
+        .expect("the parent passes the budget")
+        .parse()
+        .expect("a numeric budget");
+    austral_cranelift_bridge::cps::set_global_fuel(Some(budget));
+    let data = print_charge_data();
+    let span = [data.as_ptr() as i64, data.len() as i64];
+    austral_cranelift_bridge::au_print_span(span.as_ptr() as *const u8, 2);
+    panic!("the print was granted more bytes than the budget pays for");
+}
+
+/// Not a test of its own: the same span under a budget its bytes fit in.
+#[test]
+#[ignore]
+fn fuel_print_charge_fits_child_exit() {
+    let budget: i64 = std::env::var("AVM_FUEL_BUDGET")
+        .expect("the parent passes the budget")
+        .parse()
+        .expect("a numeric budget");
+    austral_cranelift_bridge::cps::set_global_fuel(Some(budget));
+    let data = print_charge_data();
+    let span = [data.as_ptr() as i64, data.len() as i64];
+    austral_cranelift_bridge::au_print_span(span.as_ptr() as *const u8, 2);
+    println!("print-charge=printed");
+}
+
+/// Not a test of its own: the child half of
+/// `a_constant_charge_intrinsic_pays_exactly_one_step`. `AVM_CONST_CHARGE`
+/// names the intrinsic to call, because a free needs a pointer that exists
+/// before the budget is armed and a span must allocate under it.
+#[test]
+#[ignore]
+fn const_charge_child_exit() {
+    let op = std::env::var("AVM_CONST_CHARGE").expect("the parent names the intrinsic");
+    let budget: i64 = std::env::var("AVM_FUEL_BUDGET")
+        .expect("the parent passes the budget")
+        .parse()
+        .expect("a numeric budget");
+    // Allocated unmetered so the `free` case measures only its own charge;
+    // `make_span` allocates under the armed budget on purpose.
+    let ptr = if op == "free" {
+        austral_cranelift_bridge::au_alloc(8)
+    } else {
+        std::ptr::null_mut()
+    };
+    austral_cranelift_bridge::cps::set_global_fuel(Some(budget));
+    match op.as_str() {
+        "exit" => austral_cranelift_bridge::au_exit(0),
+        "free" => austral_cranelift_bridge::au_free(ptr),
+        "make_span" => {
+            let span = austral_cranelift_bridge::au_make_span(0, 0);
+            assert!(!span.is_null(), "the span box was allocated");
+        }
+        other => panic!("unknown intrinsic {other:?}"),
+    }
+    println!("constant-charge={op}");
 }
 
 /// Not a test of its own: the child half of the two tests above. Ignored so it

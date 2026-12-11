@@ -4252,10 +4252,17 @@ check "LFI: the unmetered fuel path is pinned by its object bytes (L2)" \
 # metering site naming a symbol the other no longer uses. `emit_host_work_charge`
 # is pinned beside it because the two halves of the budget are read together:
 # a call that pays its step but not the bytes it declares is still free.
+# The print intrinsics charge the text they emit through one helper, so a
+# print that skipped it would be a free host call again (`au_print_span` can
+# be handed a megabyte span): each body must route through it, and the
+# behavioural half must still be named in `cps_tests.rs`.
+#
 # The pin is a comparison, so it carries the same rule as every other one here:
 # a scratch copy whose loop-turn wrapper no longer routes through the shared
 # emitter must fail it, and the mutation must actually have applied.
 _lfi_cps_src="${AUSTRALVM_LFI_CPS_SRC:-$repo_root/safestos/cranelift/src/cps.rs}"
+_lfi_lib_src="$repo_root/safestos/cranelift/src/lib.rs"
+_lfi_tests="$repo_root/safestos/cranelift/tests/cps_tests.rs"
 _lfi_fuel_sites() {
     local src="$1"
     awk '/fn emit_fuel_step</,/^    }/' "$src" | grep -q 'emit_global_fuel_step' || return 1
@@ -4263,9 +4270,58 @@ _lfi_fuel_sites() {
     awk '/fn emit_host_work_charge</,/^    }/' "$src" | grep -q '"au_fuel_charge"' || return 1
     [ "$(grep -c '"au_fuel_step"' "$src")" -eq 1 ] || return 1
     [ "$(grep -c 'emit_fuel_step(jit)?' "$src")" -ge 2 ] || return 1
-    [ "$(grep -c 'emit_global_fuel_step(jit)?' "$src")" -ge 2 ]
+    [ "$(grep -c 'emit_global_fuel_step(jit)?' "$src")" -ge 2 ] || return 1
+    awk '/^fn charge_print_bytes/,/^}/' "$_lfi_lib_src" | grep -q 'global_fuel_charge' || return 1
+    local print_fn
+    for print_fn in au_print_int au_printf au_print_bool au_print_span; do
+        awk "/pub extern \"C\" fn $print_fn/,/^}/" "$_lfi_lib_src" \
+            | grep -q 'charge_print_bytes' || return 1
+    done
+    # The rest of the runtime is constant charge: one step for the host work a
+    # small intrinsic does regardless of its argument (`au_exit` writes one
+    # diagnostic, `au_free` returns one system allocation). `au_make_span`
+    # pays through `au_alloc`, which already charges its bytes.
+    awk '/pub extern "C" fn au_exit/,/^}/' "$_lfi_lib_src" \
+        | grep -q 'global_fuel_charge(1)' || return 1
+    awk '/pub extern "C" fn au_free/,/^}/' "$_lfi_lib_src" \
+        | grep -q 'global_fuel_charge(1)' || return 1
+    grep -q 'fn a_print_pays_for_the_bytes_it_writes' "$_lfi_tests" || return 1
+    grep -q 'fn a_constant_charge_intrinsic_pays_exactly_one_step' "$_lfi_tests"
 }
-if _lfi_fuel_sites "$_lfi_cps_src"; then
+
+# The pin reads `cps.rs`/`lib.rs`, but what a hosted run loads is the bridge
+# `.so`. If the bridge predates either source, a green pin would describe a
+# library the gate does not have: that is a stale build, not a result about
+# the lowering, so the pin fails with the staleness named instead of passing
+# on source text. `make` guards a link with `check-bridge-fresh`, but the gate
+# is also run by hand and by controls that copy sources, so the pin cannot
+# lean on that ordering. The scratch-copy control sets `AUSTRALVM_LFI_CPS_SRC`,
+# whose fresh mtime says nothing about the loaded bridge, so the comparison is
+# skipped there.
+# The decision is a function so its failing half can be exercised here: it
+# prints the first source newer than the loaded bridge and nothing when the
+# bridge is current.
+_lfi_stale_bridge_src() {
+    local so="$1"
+    shift
+    local src
+    for src in "$@"; do
+        if [ -f "$src" ] && [ "$src" -nt "$so" ]; then
+            printf '%s\n' "$src"
+            return 0
+        fi
+    done
+}
+_lfi_stale_src=""
+if [ -z "${AUSTRALVM_LFI_CPS_SRC:-}" ] && [ -f "$_bridge_so" ]; then
+    _lfi_stale_src="$(_lfi_stale_bridge_src "$_bridge_so" \
+        "$repo_root/safestos/cranelift/src/cps.rs" \
+        "$repo_root/safestos/cranelift/src/lib.rs")"
+fi
+if [ -n "$_lfi_stale_src" ]; then
+    echo "  [detail] $_lfi_stale_src is newer than $_bridge_so: the bridge the gate loads predates the source this pin reads, so this is a stale build, not a regression in the lowering — rebuild it: make bridge" >&2
+    check "LFI: the loop-turn and call steps both spend the shared au_fuel_step (L2)" false
+elif _lfi_fuel_sites "$_lfi_cps_src"; then
     check "LFI: the loop-turn and call steps both spend the shared au_fuel_step (L2)" true
 else
     check "LFI: the loop-turn and call steps both spend the shared au_fuel_step (L2)" false
@@ -4281,6 +4337,32 @@ fi
 rm -rf "$_lfi_fuel_probe"
 check "LFI: the fuel-site pin refuses a loop turn that left the shared step (L2)" \
     test "$_lfi_fuel_drifted" = yes
+
+# The stale-bridge refusal has only one direction in a normal run (the loaded
+# bridge is current, so the pin passes), so the gate stamps a scratch pair both
+# ways: a bridge older than its sources must name the newer source, and a
+# bridge newer than both must name nothing. A comparison that never fired, or
+# one that fired on a current bridge, would otherwise print the same green
+# line as the real check.
+_lfi_stale_probe="$(mktemp -d)"
+: > "$_lfi_stale_probe/cps.rs"
+: > "$_lfi_stale_probe/lib.rs"
+: > "$_lfi_stale_probe/bridge.so"
+touch -t 202601010000 "$_lfi_stale_probe/bridge.so"
+touch -t 202601020000 "$_lfi_stale_probe/cps.rs" "$_lfi_stale_probe/lib.rs"
+_lfi_stale_control=no
+_lfi_stale_got="$(_lfi_stale_bridge_src "$_lfi_stale_probe/bridge.so" \
+    "$_lfi_stale_probe/cps.rs" "$_lfi_stale_probe/lib.rs")"
+if [ "$_lfi_stale_got" = "$_lfi_stale_probe/cps.rs" ]; then
+    touch -t 202601030000 "$_lfi_stale_probe/bridge.so"
+    if [ -z "$(_lfi_stale_bridge_src "$_lfi_stale_probe/bridge.so" \
+        "$_lfi_stale_probe/cps.rs" "$_lfi_stale_probe/lib.rs")" ]; then
+        _lfi_stale_control=yes
+    fi
+fi
+rm -rf "$_lfi_stale_probe"
+check "LFI: the stale-bridge pin names a newer source and accepts a current bridge (L2)" \
+    test "$_lfi_stale_control" = yes
 
 check "LFI: the hosted compile path passes the manifest's checked-memory request (LFI-3002)" \
     bash -c "grep -q 'compile_cps_to_clif_checked_in_region(' '$repo_root/safestos/cranelift/src/module.rs' \
@@ -4622,6 +4704,136 @@ else
     fi
 fi
 
+# L8: the acceptance line above rests on `scripts/lfi-acceptance` running six
+# transcripts, and a script that quietly lost one of them still exits 0 on the
+# rest — the gate would keep printing a green (a)–(f) line over five cases. The
+# pin reads the script for each transcript's own pass line and for the marker
+# that makes it that case: (b) the `LFI-2001` refusal, (d) `__sandbox_load`,
+# (e) the worker's `LFI-700x` and the staged-worker run, (f) `__record_new` and
+# the `LFI-5001` wording. The gate still *runs* the script for the verdict; this
+# only keeps the verdict's subject from shrinking under it.
+#
+# Like the audit-leg pin below, the control removes one marker per mutant —
+# (a)'s pass line, (b)'s `LFI-2001`, (d)'s clamp call, (f)'s allocator call —
+# and requires the pin to fail on each, with the mutation checked as applied.
+_lfi_accept_transcripts() {
+    local src="$1"
+    grep -q 'L8(a) a real workload executes' "$src" || return 1
+    grep -q 'L8(b) a forbidden symbol is refused at L1' "$src" || return 1
+    grep -q 'LFI-2001' "$src" || return 1
+    grep -q 'L8(c) a fuel overrun is killed' "$src" || return 1
+    grep -q 'L8(d) an out-of-arena read is clamped by __sandbox_load' "$src" || return 1
+    grep -q 'L8(e) the entry runs in the exec' "$src" || return 1
+    grep -q 'LFI-700' "$src" || return 1
+    grep -q 'L8(f) a checked record store passes the address audit' "$src" || return 1
+    grep -q 'allocated through something other than __record_new' "$src" || return 1
+    grep -q 'LFI-5001' "$src" || return 1
+}
+if _lfi_accept_transcripts "$repo_root/scripts/lfi-acceptance"; then
+    check "LFI: the L8 acceptance script still runs its six transcripts (L8)" true
+else
+    check "LFI: the L8 acceptance script still runs its six transcripts (L8)" false
+fi
+_lfi_accept_probe="$(mktemp -d)"
+_lfi_accept_src="$repo_root/scripts/lfi-acceptance"
+sed 's/L8(a) a real workload executes/L8(a) a real workload runs/' \
+    "$_lfi_accept_src" > "$_lfi_accept_probe/case-a-removed.sh"
+sed 's/LFI-2001/LFI-9999/' \
+    "$_lfi_accept_src" > "$_lfi_accept_probe/case-b-removed.sh"
+sed 's/__sandbox_load/__sandbox_innocent/' \
+    "$_lfi_accept_src" > "$_lfi_accept_probe/case-d-removed.sh"
+sed 's/__record_new/__record_old/' \
+    "$_lfi_accept_src" > "$_lfi_accept_probe/case-f-removed.sh"
+_lfi_accept_rejected=""
+for _lfi_mutant in case-a-removed case-b-removed case-d-removed case-f-removed; do
+    if cmp -s "$_lfi_accept_src" "$_lfi_accept_probe/$_lfi_mutant.sh"; then
+        _lfi_accept_rejected="$_lfi_mutant: the mutation did not apply"
+    elif _lfi_accept_transcripts "$_lfi_accept_probe/$_lfi_mutant.sh"; then
+        _lfi_accept_rejected="$_lfi_mutant: the pin still held"
+    fi
+    [ -z "$_lfi_accept_rejected" ] || break
+done
+rm -rf "$_lfi_accept_probe"
+if [ -n "$_lfi_accept_rejected" ]; then
+    echo "  [detail] $_lfi_accept_rejected" >&2
+fi
+check "LFI: the transcript pin refuses a removed transcript in turn (L8)" \
+    test -z "$_lfi_accept_rejected"
+
+# L5: the three legs of the `LFI-5001` audit stay enabled — the clamp leg
+# (`select_spectre_guard`, the address the lowering blessed), the allocator leg
+# (`address_comes_from_allocator`, the `au_alloc`/`au_calloc` pointer a record
+# store lands on), and the field-offset bound (`field_offset_bytes`, which keeps
+# a blessed address from stepping past the record). The acceptance case (f)
+# above is the allocator leg's accepting side, and a rewrite to `if !clamped`
+# fails it — but passing (f) alone cannot tell "the leg is enabled" from "the
+# audit stopped refusing": an audit that returned `Ok(())` unconditionally (or
+# one whose clamp arm had been replaced) admits the same store and keeps every
+# L8 line green. The clamp and field-offset legs have no acceptance transcript
+# at all. The pin therefore reads the audit's own body — the three recognisers,
+# the refusal text each leg words, and the `LFI-5001` refusal itself — and
+# requires the three unit tests to still exist by name, because they are the
+# behavioural halves the gate names rather than runs.
+#
+# Like the L2 fuel-site pin, this one carries its own control: one scratch copy
+# per leg with that leg removed, plus one whose refusal is gone, must each fail
+# it, and each mutation must actually have applied, so a pin that could only
+# ever pass is red instead of green.
+_lfi_audit_legs() {
+    local src="$1"
+    local audit
+    audit="$(awk '/^fn audit_sandbox_addresses/,/^}/' "$src")"
+    # Clamp: an access is blessed when it is the sandbox clamp's guard.
+    printf '%s\n' "$audit" | grep -q 'Opcode::SelectSpectreGuard' || return 1
+    # Allocator: the second blessed producer, and the wording that names it.
+    printf '%s\n' "$audit" \
+        | grep -q '!clamped && !address_comes_from_allocator(func, addr, alloc_index, 0)' \
+        || return 1
+    printf '%s\n' "$audit" | grep -q 'nor a pointer the host' || return 1
+    printf '%s\n' "$audit" | grep -q 'allocator returned' || return 1
+    # Field-offset bound: a blessed address does not bless its displacement.
+    printf '%s\n' "$audit" \
+        | grep -q '!field_offset_bytes(i64::from(offset))' || return 1
+    printf '%s\n' "$audit" | grep -q 'outside the field-offset bound' || return 1
+    # The refusal itself.
+    printf '%s\n' "$audit" | grep -q 'LFI-5001: function' || return 1
+    printf '%s\n' "$audit" | grep -q 'return Err(format!' || return 1
+    # The behavioural halves, by name.
+    grep -q 'fn the_sandbox_audit_refuses_an_unclamped_access' "$src" || return 1
+    grep -q 'fn the_sandbox_audit_trusts_the_au_alloc_import_and_no_other_callee' "$src" \
+        || return 1
+    grep -q 'fn the_sandbox_audit_bounds_the_access_immediate_offset' "$src" || return 1
+}
+if _lfi_audit_legs "$_lfi_cps_src"; then
+    check "LFI: the LFI-5001 audit keeps its clamp, allocator and field-offset legs (L5)" true
+else
+    check "LFI: the LFI-5001 audit keeps its clamp, allocator and field-offset legs (L5)" false
+fi
+_lfi_audit_probe="$(mktemp -d)"
+sed 's/Opcode::SelectSpectreGuard/Opcode::Iadd/' \
+    "$_lfi_cps_src" > "$_lfi_audit_probe/clamp-removed.rs"
+sed 's/!clamped && !address_comes_from_allocator(func, addr, alloc_index, 0)/!clamped/' \
+    "$_lfi_cps_src" > "$_lfi_audit_probe/allocator-removed.rs"
+sed 's/if !field_offset_bytes(i64::from(offset))/if false/' \
+    "$_lfi_cps_src" > "$_lfi_audit_probe/field-bound-removed.rs"
+sed 's/return Err(format!/return Ok(()); \/\/ drifted/' \
+    "$_lfi_cps_src" > "$_lfi_audit_probe/refusal-removed.rs"
+_lfi_audit_rejected=""
+for _lfi_mutant in clamp-removed allocator-removed field-bound-removed refusal-removed; do
+    if cmp -s "$_lfi_cps_src" "$_lfi_audit_probe/$_lfi_mutant.rs"; then
+        _lfi_audit_rejected="$_lfi_mutant: the mutation did not apply"
+    elif _lfi_audit_legs "$_lfi_audit_probe/$_lfi_mutant.rs"; then
+        _lfi_audit_rejected="$_lfi_mutant: the pin still held"
+    fi
+    [ -z "$_lfi_audit_rejected" ] || break
+done
+rm -rf "$_lfi_audit_probe"
+if [ -n "$_lfi_audit_rejected" ]; then
+    echo "  [detail] $_lfi_audit_rejected" >&2
+fi
+check "LFI: the audit-leg pin refuses each removed leg in turn (L5)" \
+    test -z "$_lfi_audit_rejected"
+
 # L12 (stage A): a module's GPU batch is a *description* admitted against an
 # artifact this host validated, with no device involved. The ordering pin is the
 # load-bearing one: `Artifacts::admit` must run `validate_wgsl` (Naga plus the
@@ -4864,7 +5076,7 @@ check "LFI: the GPU benchmark measures the replayed frame beside the direct run 
 # script generates (drift), the ground edge must refuse each way a row can be
 # wrong (selftest, once), and — when the toolchain is here — the instance must
 # compile and re-check under `mm0-c`.
-for ul5_rows in Tiles LoopRows Release Erasure Enclosure; do
+for ul5_rows in Tiles LoopRows Release Erasure Enclosure Symbolic; do
   check_py "UL5: $ul5_rows rows generate their committed instance (no drift)" \
       python3 "$repo_root/scripts/refinement-ledger-rows" check \
       --rows="$repo_root/mm0/rows/$ul5_rows.json"
@@ -4882,7 +5094,7 @@ check_py "UL5: trusted_edges.json's gate refuses a wrong edge (selftest)" \
     python3 "$repo_root/scripts/check-trusted-edges" selftest
 # The toolchain half is a [gap] when `mm0-rs`/`mm0-c` are absent, never a pass:
 # its exit code 2 is that case and `check_py` reports it as an explained gap.
-for ul5_rows in Tiles LoopRows Release Erasure Enclosure; do
+for ul5_rows in Tiles LoopRows Release Erasure Enclosure Symbolic; do
   check_py_gap_ok "UL5: the $ul5_rows instance compiles and re-checks (mm0-rs + mm0-c)" \
       python3 "$repo_root/scripts/refinement-ledger-rows" verify \
       --rows="$repo_root/mm0/rows/$ul5_rows.json"
@@ -4976,6 +5188,25 @@ for ul4_case in testsplit-leak:admitTrain mean-only-distill:certify unaligned-sw
   ul4_needle=${ul4_case##*:}
   check "UL4: the $ul4_name refusal is captured and names its prohibition" \
       bash -c "f='$repo_root/test-programs/suites/043-pcnl-aui/*$ul4_name*/austral-stderr.txt'; grep -q '\"kind\": \"\(Type\|Declaration\) Error\"' \$f && grep -q '$ul4_needle' \$f"
+done
+
+# 006 is the rest of the surface: the six modules the four prohibitions do not
+# cover, each stating the invariant its Rust module enforces. The runner
+# discovers and compiles the fixture, so what a passing suite cannot notice is
+# whether the contract is still *the module's* claim rather than a stub that
+# compiles — each row names the one string that carries that module's
+# requirement.
+for ul4_pair in \
+    "PcnlSatisficing:alpha < kappa" \
+    "PcnlEnsembleDiag:eceNum * mceDen <= mceNum * eceDen" \
+    "PcnlRlTrack:horizon >= 1" \
+    "PcnlCertificate:result == omegaNum * zNum" \
+    "PcnlManifest:-3750763034362895579" \
+    "PcnlContinual:rank <= dim"; do
+  ul4_mod=${ul4_pair%%:*}
+  ul4_needle=${ul4_pair##*:}
+  check "UL4: the $ul4_mod contract states its module's invariant" \
+      bash -c "grep -qF -- '$ul4_needle' '$repo_root/test-programs/suites/043-pcnl-aui/006-module-contracts/$ul4_mod.aui'"
 done
 
 # --- Liquid Cycle B: the production wiring for the extracted pass ---

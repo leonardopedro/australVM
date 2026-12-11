@@ -61,12 +61,16 @@ state P6 rather than inventing a bound.
   ],
   "loops": [
     {"clause": "P1", "loop": "LoopRows.countTen i", "from": 0, "to": 10,
-     "iterations": 11, "measure": 12, "step_max": 1024}
+     "iterations": 11, "measure": 12, "step_max": 1024},
+    {"clause": "P1", "loop": "Symbolic.upto i", "from": 0, "to": "n",
+     "iterations": {"var": "n", "offset": 1},
+     "measure": {"var": "n", "offset": 2}, "symbolic": true}
   ],
   "arena": {"clause": "P6", "pass": "emit", "bytes": 1824, "cap": 4096},
   "releases": [
     {"clause": "P2", "value": "Release.readMaybe __match_scrutinee",
-     "release": "rs_maybe__adapter__free", "edges": 1, "settled": true}
+     "release": "rs_maybe__adapter__free", "edges": 1, "settled": true,
+     "origin": "outcome", "uses": 1}
   ],
   "erasures": [
     {"clause": "P4", "value": "Erasure.nudge", "pass": "cps",
@@ -82,8 +86,9 @@ state P6 rather than inventing a bound.
      "origin": "proved"}
   ],
   "coverage": {
-    "loops": {"visited": 1, "rows": 1, "uncountable": 0},
-    "releases": {"sites": 1, "rows": 1},
+    "loops": {"visited": 2, "rows": 2, "uncountable": 0, "symbolic": 1,
+              "mono": 2},
+    "releases": {"sites": 1, "rows": 1, "sources": 1},
     "erasures": {"pass": "cps", "functions": 3, "rows": 3},
     "enclosures": {"rows": 1}
   }
@@ -92,12 +97,19 @@ state P6 rather than inventing a bound.
 
 * `spans` — one row per constant index of a `reg` tile (`RegTile` recognized the
   tile; `off = index * size`, `extent = len * size`).
-* `loops` — one row per `while` whose comparison has two literal endpoints. The
-  measure is `iterations + 1` (one iteration spends one unit of it, which is the
-  premise `p1_the_iterations_are_within_measure` takes); `step_max` is the host's
-  declared `StepMax` or `null`. A loop with a runtime bound produces **no row**,
-  deliberately: rounding it to the type's range would certify a claim nobody
-  made.
+* `loops` — one row per `while` whose count has a form. With two literal
+  endpoints the row is numeric: `iterations` is `B - A + 1`, `measure` is one
+  more (one iteration spends one unit of it, the premise
+  `p1_the_iterations_are_within_measure` takes), and `step_max` is the host's
+  declared `StepMax` or `null`. A **runtime bound** states a *symbolic* count
+  instead: `symbolic: true`, `iterations` = `{"var": n, "offset": k}` and
+  `measure` = the same symbol at `k + 1` (`Symbolic.json` is the instance).
+  Only nonnegative forms are stated (`n - 3` is negative for small `n`, where
+  the loop runs zero times — a different claim), and such a row carries **no**
+  `step_max`: comparing a symbolic measure with a constant is the numeric
+  check, so the row does not claim it. A loop whose *start* is also symbolic has
+  no single-symbol form and produces **no row**; the coverage counts it under
+  `uncountable`.
 * `arena` — the compiler arena the plan charges (`nodes * arena_per_node`).
   `cap` is the host's ceiling or `null`.
 * `releases` — one row per (function, value) the lowering releases. `value` is
@@ -106,9 +118,14 @@ state P6 rather than inventing a bound.
   carry), `release` is the symbol the edge calls, and `edges` is how many
   release statements the lowering emitted for it. A settled row has one edge —
   the ledger's `p2_a_settled_row_has_one_target_edge` — and the script refuses
-  two rather than pairing one consumption with a double release. The source
-  half (`uses`) is `linearity_certificate.mm0`'s timeline, not this file. A
-  value with no release produces **no row**.
+  two rather than pairing one consumption with a double release. `origin` is
+  the **source** variable the edge consumes, which `Compiler_cps` records at
+  the release site (through the copies the monomorphizer hoisted, so it names
+  the source's variable and not a temporary), and `uses` is how often
+  `LinearityCheck` saw that variable used in its function — recorded for every
+  type, because the released value is usually a Free union the linear timeline
+  does not cover. `edges == uses` is the pairing; `settled` is the 1-and-1 case.
+  A value with no release produces **no row**.
 * `erasures` — one row per (module, pass, function) where a stripped build
   exists. The example above is the committed `Erasure` fixture, whose pass
   carries three functions, so the group is three rows with three different
@@ -125,11 +142,20 @@ state P6 rather than inventing a bound.
   `visited` (`RefinementRows.count_loops`'s figure: every `while` the shape-only
   walk found — never the producing walk's own counter), `rows` (those whose
   endpoints are literals) and `uncountable` (that walk's figure minus the rows,
-  which produce none by design); `visited = rows + uncountable` must hold.
+  which produce none by design), and `symbolic` (the part of `rows` whose count
+  is a form rather than a number); `visited = rows + uncountable` must hold. But
+  both of those walks walk the *CPS*, so a lowering that never emitted a loop
+  shortens them together with the rows. `mono` is the monomorphic tree's own
+  loop count — `HardwareBoundsGate` walks the tree before the lowering — and
+  the two must agree: `visited = mono`, or `RefinementRows.merge` and
+  `scripts/refinement-ledger-rows` refuse the document rather than state a row
+  set that agrees with a walk which missed the loop.
   `releases` states the release `sites` — `count_discards`'s count of the
   lowering's `Discard` statements, refused unless the producing walk saw the
-  same number — and the `rows` that name them; a value released twice is one
-  row, so `rows <= sites`. `erasures` states `population`'s figure — the pass's
+  same number — the `rows` that name them (a value released twice is one row, so
+  `rows <= sites`), and `sources`: the number of rows whose source consumption
+  was paired, which must equal `rows` so an unpaired edge cannot hide behind a
+  complete denominator. `erasures` states `population`'s figure — the pass's
   `functions`, read from the build's function list — and the annotated and
   stripped builds must have the same population (same names, same order) to be
   compared at all, so a function the stripped build dropped is a short row

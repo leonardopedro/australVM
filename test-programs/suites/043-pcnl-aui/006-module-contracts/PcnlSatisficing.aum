@@ -1,0 +1,31 @@
+module body PcnlSatisficing is
+    """
+    The constructors return what their requirements admitted; nothing here
+    recomputes the potential, because the contract *is* the claim.
+    """
+    record SatisficingConfig: Free is
+        tau: Int64;
+        kappa: Int64;
+        alpha: Int64;
+        delta: Int64;
+    end;
+
+    pragma Liquid_Requires(Contract => "tau > 0 && kappa > 0 && alpha >= 0 && alpha < kappa && delta > 0");
+    function config(tau: Int64, kappa: Int64, alpha: Int64, delta: Int64): SatisficingConfig is
+        return SatisficingConfig(tau => tau, kappa => kappa, alpha => alpha, delta => delta);
+    end;
+
+    pragma Liquid_Requires(Contract => "tau > 0 && loss >= 0 && loss <= tau && alpha >= 0");
+    pragma Liquid_Ensures(Contract => "result == alpha * loss");
+    function plateauPhi(tau: Int64, alpha: Int64, loss: Int64): Int64 is
+        -- `tau` is the set's ceiling: the requirement is what says this call is
+        -- inside the plateau, where the hinge term is zero by construction.
+        return alpha * loss;
+    end;
+
+    pragma Liquid_Requires(Contract => "kappa > 0 && alpha >= 0 && alpha < kappa && psiPrime >= 0 && psiPrime <= 1");
+    pragma Liquid_Ensures(Contract => "result >= alpha");
+    function weight(kappa: Int64, alpha: Int64, psiPrime: Int64): Int64 is
+        return (kappa * psiPrime) + alpha;
+    end;
+end module body.

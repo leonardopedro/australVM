@@ -1,0 +1,37 @@
+module body PcnlRlTrack is
+    """
+    The constructors record their admitted inputs; the nonnegativity is
+    carried by the requirements the caller had to establish.
+    """
+    record RlSpec: Free is
+        transitions: Int64;
+        classes: Int64;
+        features: Int64;
+        beta: Int64;
+    end;
+
+    pragma Liquid_Requires(Contract => "transitions > 0 && classes > 0 && features > 0 && beta >= 0");
+    function spec(transitions: Int64, classes: Int64, features: Int64, beta: Int64): RlSpec is
+        return RlSpec(transitions => transitions, classes => classes, features => features, beta => beta);
+    end;
+
+    pragma Liquid_Requires(Contract => "lossNum >= 0 && lossDen > 0 && beta >= 0");
+    pragma Liquid_Ensures(Contract => "result >= 0");
+    function weightedLoss(lossNum: Int64, lossDen: Int64, beta: Int64): Int64 is
+        -- The loss numerator the requirement bounded from below: the KL term
+        -- is `β` times a nonnegative figure, so the sum cannot dip below zero.
+        return lossNum;
+    end;
+
+    pragma Liquid_Requires(Contract => "klNum >= 0 && klDen > 0");
+    pragma Liquid_Ensures(Contract => "result == klNum");
+    function klToUniform(klNum: Int64, klDen: Int64): Int64 is
+        return klNum;
+    end;
+
+    pragma Liquid_Requires(Contract => "horizon >= 1 && gammaDen > 0 && gammaNum >= 0 && gammaNum <= gammaDen");
+    pragma Liquid_Ensures(Contract => "result == horizon");
+    function multistep(gammaNum: Int64, gammaDen: Int64, horizon: Int64): Int64 is
+        return horizon;
+    end;
+end module body.

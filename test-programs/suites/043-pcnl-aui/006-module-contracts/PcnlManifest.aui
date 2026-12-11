@@ -1,0 +1,45 @@
+-- UL4: the run manifest (`../unfer/pcnl/src/manifest.rs`).
+--
+-- A manifest is the identity a table needs before any number in it can be
+-- re-checked, and its two structural claims are:
+--
+--   * **the flat key order** — code < model < data < target < sampler <
+--     phases < metric < work. The module's own test asserts exactly this
+--     chain, because a key that moves between sections makes two manifests
+--     differ for a reason that is not the run;
+--   * **the FNV-1a offset basis** — the identity function here, not a
+--     security primitive. `fnvEmpty` pins the basis as the hash of the empty
+--     input (`0xcbf29ce484222325`), which is the constant the module's test
+--     checks against the published vector.
+--
+-- The module deliberately does *not* claim exact resumption or clean-tree
+-- certainty; `eventCount` states the one figure that must stay a count — the
+-- non-finite events a run recorded, so "none" is a zero and not a missing
+-- field.
+module PcnlManifest is
+    """
+    The identity half of a run: revision, dirty-file count and the non-finite
+    event count. `wall_seconds`/`peak_mem_mb` are nullable in the JSON, so they
+    are not part of this record.
+    """
+    record RunIdentity: Free is
+        revision: Int64;
+        dirtyFiles: Int64;
+        nonFinite: Int64;
+    end;
+
+    pragma Liquid_Requires(Contract => "revision > 0 && dirtyFiles >= 0 && nonFinite >= 0");
+    function identity(revision: Int64, dirtyFiles: Int64, nonFinite: Int64): RunIdentity;
+
+    pragma Liquid_Requires(Contract => "seed == -3750763034362895579");
+    pragma Liquid_Ensures(Contract => "result == seed");
+    function fnvEmpty(seed: Int64): Int64;
+
+    pragma Liquid_Requires(Contract => "code < model && model < data && data < target && target < sampler && sampler < phases && phases < metric && metric < work");
+    pragma Liquid_Ensures(Contract => "result > 0");
+    function keyOrder(code: Int64, model: Int64, data: Int64, target: Int64, sampler: Int64, phases: Int64, metric: Int64, work: Int64): Int64;
+
+    pragma Liquid_Requires(Contract => "count >= 0");
+    pragma Liquid_Ensures(Contract => "result == count");
+    function eventCount(count: Int64): Int64;
+end module.

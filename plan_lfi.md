@@ -273,8 +273,28 @@ device), and reconciled with
     allocator returned`, while (b) still passes — the run exercises the allocator
     leg, not the audit wholesale. The audit's refusing
     direction needs an unclamped CLIF function no Austral source can express, so
-    it stays with `cps.rs::sandbox_audit_tests`. The sealed-arena half of (e) is
-    a stated gap (device/termux-app), not a claim.
+    it stays with `cps.rs::sandbox_audit_tests`. Passing (f) alone cannot tell
+    "the leg is enabled" from "the audit stopped refusing" (an audit returning
+    `Ok(())` admits the same store), so the gate also pins all three legs in
+    source: `LFI: the LFI-5001 audit keeps its clamp, allocator and field-offset
+    legs (L5)` requires the clamp recogniser (`Opcode::SelectSpectreGuard`), the
+    allocator conjunct and its wording (`nor a pointer the host`, `allocator
+    returned`), the field-offset bound (`!field_offset_bytes(i64::from(offset))`,
+    `outside the field-offset bound`), the `LFI-5001` refusal itself, and the
+    three behavioural test names. Its control `LFI: the audit-leg pin refuses
+    each removed leg in turn (L5)` writes one scratch copy of `cps.rs` per leg —
+    clamp (`SelectSpectreGuard` → `Iadd`), allocator (`if !clamped`), field offset
+    (`if false`) — plus one with the refusal gone (`return Err(format!`
+    replaced), and requires the pin to fail on each, with the mutation checked
+    as applied. The acceptance line itself can shrink the same way: a script
+    that lost one of its six transcripts still exits 0 on the rest, so
+    `LFI: the L8 acceptance script still runs its six transcripts (L8)` reads
+    `scripts/lfi-acceptance` for each transcript's pass line and the marker that
+    makes it that case ((b) `LFI-2001`, (d) `__sandbox_load`, (e) the worker's
+    `LFI-700x`, (f) `__record_new` and `LFI-5001`), and its control `LFI: the
+    transcript pin refuses a removed transcript in turn (L8)` removes one marker
+    per mutant and requires the pin to fail on each. The sealed-arena half
+    of (e) is a stated gap (device/termux-app), not a claim.
   - **L10 stage B (built 2026-12-07):** the Austral-side encoder
     (`Ring.pushDescribe`/`pushPatch` in `examples/lfi-ring`) writes the
     `UI_TAG_DESCRIBE` / `UI_TAG_PATCH` frames into the ring page, and
@@ -526,24 +546,76 @@ Done:
   place: making `emit_host_work_charge` a no-op and dropping `au_alloc`'s charge
   fails both tests at the child's "granted more host work/bytes" panic;
   restored, both pass.
+- **Printing is charged by the bytes it writes (2026-12-11).** The print
+  intrinsics were constant-charge calls: their argument is a value, not a byte
+  count, so `au_print_span` could be handed a megabyte span that cost one call
+  step. `au_print_int`, `au_printf`, `au_print_bool` and `au_print_span` now
+  build their text first and spend `len / HOST_BYTES_PER_STEP` steps through
+  `charge_print_bytes` *before* writing any of it — the call step is still paid
+  at the call site, so `au_print_int(1)` stays free beyond it, while a 30 KiB
+  span is 117 steps and an exhausted budget aborts with nothing on stdout.
+  `au_printf` and `au_print_span` buffer into a `Vec<u8>` (not a `String`) so
+  literal bytes that are not UTF-8 are written byte-for-byte. Measured by
+  `cps_tests::a_print_pays_for_the_bytes_it_writes`: a 30 000-byte
+  `Span[Nat8]` aborts at a budget of 100 and prints at 10 000. Negative control
+  measured in place: making `charge_print_bytes` a no-op fails the aborting
+  half (`the print was granted more bytes than the budget pays for`); restored,
+  it passes.
+- **The runtime's remaining intrinsics are constant-charge (2026-12-11).**
+  With printing priced by its bytes, what is left in the `au_*` runtime is the
+  host work that does not scale with an argument: `au_exit` formats and writes
+  one diagnostic, and `au_free` returns one system allocation, so each now
+  spends one step *before* it does that work. `au_make_span` keeps paying
+  through `au_alloc`, which charges the 16-byte box it allocates; a null or
+  arena-owned `au_free` hands nothing back and is not charged. Measured by
+  `cps_tests::a_constant_charge_intrinsic_pays_exactly_one_step`: each of the
+  three is re-exec'd as a child at a budget of 0 (the abort must land inside
+  the intrinsic, before its work) and at 1 (it must finish), so an integer
+  charge is pinned at exactly one from both sides — no charge lets the first
+  half return, a charge of two aborts the second. Negative control measured in
+  place: replacing both charges with `global_fuel_charge(0)` fails the
+  aborting half on `au_exit` (`overflow must abort, not return a wrapped
+  value`, with the diagnostic already printed); restored, it passes.
 - **Both metering sites are pinned to the one symbol (2026-12-10).**
   `verify-invariants` requires `emit_fuel_step` (the loop back edge and
   self-tail restart) to route through `emit_global_fuel_step`, the only place
-  `"au_fuel_step"` is declared, with at least two call sites emitting it, and
-  `emit_host_work_charge` to declare `"au_fuel_charge"` —
+  `"au_fuel_step"` is declared, with at least two call sites emitting it,
+  `emit_host_work_charge` to declare `"au_fuel_charge"`, every print body to
+  charge through `charge_print_bytes`, and `au_exit`/`au_free` to charge their
+  one step —
   `LFI: the loop-turn and call steps both spend the shared au_fuel_step (L2)`.
   The pin is a comparison: a scratch copy whose loop-turn wrapper leaves the
   shared emitter must fail it (`LFI: the fuel-site pin refuses a loop turn that
   left the shared step (L2)`), so a pin that could only ever pass is red.
+  Since 2026-12-11 the pin also refuses a **stale bridge**: the pin reads
+  `cps.rs`/`lib.rs`, but what a hosted run loads is the `.so`, so when either
+  source is newer than the bridge the gate loads it fails with a `[detail]`
+  naming the staleness and `make bridge` rather than passing on source text the
+  loaded library does not contain. `check-bridge-fresh` only guards a link;
+  the gate is also run by hand, and the comparison is skipped when
+  `AUSTRALVM_LFI_CPS_SRC` points at a scratch copy (whose fresh mtime says
+  nothing about the loaded bridge). A normal run only takes the green
+  direction, so the gate also exercises the refusal in both directions —
+  `LFI: the stale-bridge pin names a newer source and accepts a current bridge
+  (L2)` stamps a scratch pair (a bridge older than its sources must name the
+  newer one; a bridge newer than both must name nothing), and a comparison
+  that never fired or one that fired on a current bridge fails it.
 - **The control sweep holds on the metered lowering (2026-12-10).**
   `make drift-controls` at `ea869ef1e`, in a detached worktree so no concurrent
   session could move the bridge under it: `w3-drift-controls: 19 case(s) held
   in 75m59s with -j 6` (all nineteen, none skipped), the eleven read-only
   controls, `w5-resample-drift-control`, `obj-drift-control` and
   `subst-obligation-drift-control` all held, and the same tree's gate reads
-  `283 passed, 15 explained gap(s), 0 failed` (a worktree carries none of the
-  gitignored corpora, which is why its gap count is higher than the checkout's).
-  The row is in `docs/data/w3/drift-timings.tsv`.
+  `283 passed, 15 explained gap(s), 0 failed`
+  ([transcript](docs/data/gate/2026-12-11-ocaml-shell-l2-fuel-sweep.log); a
+  worktree carries none of the gitignored corpora, which is why its gap count
+  is higher than the checkout's). The row is in
+  `docs/data/w3/drift-timings.tsv`. Re-measured on the committed tree after the
+  concurrent sessions' L5, L8 and ul5/ul4 work landed — `f61eba3c9` in a
+  detached worktree, no uncommitted edits — the gate reads
+  `314 passed, 15 explained gap(s), 0 failed`
+  ([transcript](docs/data/gate/2026-12-11-ocaml-shell-l2-constant-charge.log)),
+  with the three L2 pins at transcript lines 434–436.
 
 Remaining:
 - The shared budget is thread-local and armed at compile time; a host that
@@ -562,10 +634,6 @@ Remaining:
   was handed) is outside what a call-site charge can see, and the entry itself
   is still not charged, so a budget of `n` admits `n` declared steps plus the
   bytes those steps pay for.
-- The print intrinsics (`au_print_int`, `au_printf`, `au_print_span`) are
-  constant-charge calls: their argument is a value, not a byte count, and
-  pricing `au_print_int(1e18)` by its value would refuse a cheap print. Only
-  allocation and the kernel ABI declare work in bytes.
 - Gate: `cargo test --test cps_tests`; `scripts/isa-census` still covers all
   23 opcodes (no new opcode was introduced).
 
