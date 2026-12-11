@@ -4982,8 +4982,13 @@ same bound killed it at 9013 s. The two red sweeps before it (`48477893319`,
 say nothing about sweep length. The w3 half alone is 69 min at `-j 4` on this
 host (the 2026-12-09 row). The current requirement is therefore a measured lower
 bound — more than 150 min, exact value unknown because no run has yet finished
-this content — so the caps are now 220 min (step) and 280 min (job); the case
-bound stays 2400 s.
+this content. A 220 min step bound was tried on 2026-12-11 and cut as well: run
+`48734993198` (the 02:17 slot, delivered 07:16Z) was killed at 13212 s with the
+sweep still running, and its only annotation was `timed out after 220 minutes`
+— no case was refused. The requirement is therefore above 220 min, so the caps
+are now 310 min (step) and 360 min (job, the GitHub-hosted ceiling); the case
+bound stays 2400 s. A 310 min cut would mean the sweep is longer than one hosted
+job and has to be split, not raised again.
 The step now measures itself: each attempt appends one row to
 `docs/data/w3/nightly-drift-clocks.tsv` (date, rev, run, attempt, outcome, wall
 clock, note), and a failure or the 220 min timeout uploads the w3 sweep's
@@ -4991,6 +4996,8 @@ per-case logs under `drift-logs/w3/runs/<id>/<case>/`, its `timings.tsv` and
 that table as the `nightly-drift-<run id>` artifact, so the next kill is
 measurable instead of leaving only a `timed out` annotation. The rows already in
 the table are step clocks read from `/actions/runs/<id>/jobs`: 6200 s green on
-2026-12-07, and 4530/4476/4576 s cut by the old 900 s case bound plus 9013 s cut
-by the 150 min bound — the last four are not sweep-length measurements. CI has
+2026-12-07, 4530/4476/4576 s cut by the old 900 s case bound, 9013 s cut by the
+150 min bound and 13212 s cut by the 220 min bound — the last five are kills or
+aborts, not sweep-length measurements. The 2026-12-11 kill predates the
+artifact, so it carries no per-case logs. CI has
 no push here, so a new row is preserved by the artifact for an owner to commit.

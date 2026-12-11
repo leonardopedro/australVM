@@ -4,3 +4,4 @@ date	rev	run	attempt	outcome	wall_s	note
 2026-12-09	ab192f917	48329908063	1	failed	4476	aborted on the old 900 s case bound; not a sweep-length measurement
 2026-12-10	7ae7c3d65	48477893319	1	failed	4576	aborted on the old 900 s case bound; not a sweep-length measurement
 2026-12-10	29387a0e4	48598847243	1	timed-out	9013	killed by the 150 min step bound with the sweep unfinished
+2026-12-11	d7f942a32	48734993198	1	timed-out	13212	killed by the 220 min step bound with the sweep unfinished; no case refused, no per-case logs (predates the artifact)
