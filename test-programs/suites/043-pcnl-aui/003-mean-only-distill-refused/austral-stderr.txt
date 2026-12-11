@@ -1,0 +1,28 @@
+{
+  "module": "PcnlDistill",
+  "kind": "Declaration Error",
+  "text": [
+    { "type": "text", "content": "The interface declaration for " },
+    { "type": "code", "content": "certify" },
+    { "type": "text", "content": " and its implementation " },
+    { "type": "text", "content": "have different return types" }
+  ],
+  "span": {
+    "filename": "test-programs/suites/043-pcnl-aui/003-mean-only-distill-refused/PcnlDistill.aui",
+    "startp": { "line": 18, "column": 73 },
+    "end": { "line": 19, "column": 81 }
+  },
+  "context": [
+    [ 16, "    end;" ],
+    [ 17, "" ],
+    [
+      18,
+      "    pragma Liquid_Requires(Contract => \"spreadNum > 0 && spreadDen > 0\");"
+    ],
+    [
+      19,
+      "    function certify(dim: Int64, spreadNum: Int64, spreadDen: Int64): SpreadCert;"
+    ],
+    [ 20, "end module." ]
+  ]
+}

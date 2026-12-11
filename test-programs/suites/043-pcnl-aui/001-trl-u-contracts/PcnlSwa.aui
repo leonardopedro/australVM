@@ -1,0 +1,63 @@
+-- UL4: the PCNL intra-basin SWA surface (`../unfer/pcnl/src/swa.rs`).
+--
+-- Weight-space averaging is only meaningful inside one connected basin: a
+-- checkpoint records the basin it was collected in, the window length and the
+-- snapshot count, and averaging across two basins is a different (and false)
+-- claim. `usmk::swa_mean` refuses mixed basins (`UsmkError::MixedBasins`)
+-- rather than averaging anyway.
+--
+-- The interface makes the two identifiers *different types* — `BasinId` and
+-- `Window` — so the alignment is not a runtime comparison a caller can forget
+-- but a fact the type checker holds: swapping the two arguments is a type
+-- error (fixture 004). The `aligned` requirement is the remaining case where
+-- both are known at runtime, and it is stated as the equality it is.
+--
+-- `spacing` and `snapshots` are separate because a window of `n` snapshots
+-- taken every `k` restarts spans `(n - 1) * k` steps, not `n`: the checkpoint
+-- carries both so a consumer cannot reconstruct one from the other.
+module PcnlSwa is
+    """
+    The SWA checkpoint's provenance: which basin, which window, and how many
+    snapshots it actually averaged.
+    """
+    record BasinId: Free is
+        """
+        The connected basin the snapshots were collected in.
+        """
+        id: Int64;
+    end;
+
+    record Window: Free is
+        """
+        A window length. Not a basin, and not interchangeable with one.
+        """
+        count: Int64;
+    end;
+
+    record SwaAverage: Free is
+        """
+        The averaged checkpoint: the basin and window it was collected in,
+        plus spacing and snapshot count.
+        """
+        basin: BasinId;
+        window: Window;
+        spacing: Int64;
+        snapshots: Int64;
+    end;
+
+    pragma Liquid_Requires(Contract => "n > 0");
+    function basin(n: Int64): BasinId;
+
+    pragma Liquid_Requires(Contract => "n > 0");
+    function window(n: Int64): Window;
+
+    -- The alignment itself is the *types*: a `Window` is not a `BasinId`, so
+    -- the two cannot be passed in each other's place (fixture 004). The
+    -- contract states only what the scalars have to be.
+    pragma Liquid_Requires(Contract => "spacing > 0 && snapshots > 0");
+    function average(b: BasinId, w: Window, spacing: Int64, snapshots: Int64): SwaAverage;
+
+    pragma Liquid_Requires(Contract => "observed == declared");
+    pragma Liquid_Ensures(Contract => "result == declared");
+    function aligned(observed: Int64, declared: Int64): Int64;
+end module.

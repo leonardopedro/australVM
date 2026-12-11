@@ -1,0 +1,29 @@
+module body PcnlSwa is
+    record BasinId: Free is
+        id: Int64;
+    end;
+
+    record Window: Free is
+        count: Int64;
+    end;
+
+    record SwaAverage: Free is
+        basin: BasinId;
+        window: Window;
+        spacing: Int64;
+        snapshots: Int64;
+    end;
+
+    pragma Liquid_Requires(Contract => "spacing > 0 && snapshots > 0");
+    function average(b: BasinId, w: Window, spacing: Int64, snapshots: Int64): SwaAverage is
+        return SwaAverage(basin => b, window => w, spacing => spacing, snapshots => snapshots);
+    end;
+
+    -- The mistake: the window is passed where the basin belongs. Under a shared
+    -- `Int64` this would be an unaligned average that compiles; here it is a
+    -- type error at the call, which is the whole reason the two are separate
+    -- types.
+    function sweep(b: BasinId, w: Window): SwaAverage is
+        return average(w, b, 1, 1);
+    end;
+end module body.

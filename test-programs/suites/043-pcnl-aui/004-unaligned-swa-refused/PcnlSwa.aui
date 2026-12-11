@@ -1,0 +1,29 @@
+-- UL4 refusal: a checkpoint cannot be averaged across basins.
+--
+-- The alignment is the *types*. `BasinId` and `Window` are different records,
+-- so the two arguments of `average` cannot be exchanged, and the caller below
+-- that tries is refused at the call site — before any runtime comparison could
+-- be forgotten. (The Rust leg's counterpart is `usmk::swa_mean`'s
+-- `UsmkError::MixedBasins`.)
+module PcnlSwa is
+    """
+    A basin and a window, deliberately not the same type.
+    """
+    record BasinId: Free is
+        id: Int64;
+    end;
+
+    record Window: Free is
+        count: Int64;
+    end;
+
+    record SwaAverage: Free is
+        basin: BasinId;
+        window: Window;
+        spacing: Int64;
+        snapshots: Int64;
+    end;
+
+    pragma Liquid_Requires(Contract => "spacing > 0 && snapshots > 0");
+    function average(b: BasinId, w: Window, spacing: Int64, snapshots: Int64): SwaAverage;
+end module.

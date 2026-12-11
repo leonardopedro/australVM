@@ -1,0 +1,25 @@
+{
+  "module": "PcnlIds",
+  "kind": "Type Error",
+  "text": [
+    { "type": "text", "content": "Expected a value of type " },
+    { "type": "type", "content": "DtId" },
+    { "type": "text", "content": ", but got a value of type " },
+    { "type": "type", "content": "CanaryId" },
+    { "type": "text", "content": "." }
+  ],
+  "span": {
+    "filename": "test-programs/suites/043-pcnl-aui/005-canary-dt-coercion-refused/PcnlIds.aum",
+    "startp": { "line": 20, "column": 8 },
+    "end": { "line": 20, "column": 25 }
+  },
+  "context": [
+    [
+      18, "    -- provenance leak; as distinct types the call does not type."
+    ],
+    [ 19, "    function leakCanary(c: CanaryId): Int64 is" ],
+    [ 20, "        return dtGate(c);" ],
+    [ 21, "    end;" ],
+    [ 22, "end module body." ]
+  ]
+}

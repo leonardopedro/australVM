@@ -4957,6 +4957,24 @@ check "UL2: the TRL-U golden is generated from the Rust leg's file" \
 check "UL2: regen-goal-golden knows the trl_u goal set" \
     bash -c "grep -qF 'trl_u) ' '$repo_root/scripts/regen-goal-golden' && grep -qF 'lib/liquid/golden/trl-u-goals.txt' '$repo_root/scripts/regen-goal-golden'"
 
+# --- UL4: the PCNL `.aui` surface, wired and refusing ---------------------------------
+#
+# `test-programs/runner.py` refuses a suite directory the tuple does not name
+# (and a name with no directory), so wiring is already structural. What is
+# pinned here is the half a passing suite cannot notice: that each of the four
+# prohibitions is a *captured compiler refusal* rather than a check somebody
+# reworded, and that the suite is in the default run at all — 043 is new, and a
+# suite outside `DEFAULT_SUITES` compiles in no default run.
+check "UL4: the PCNL .aui suite is in the default run" \
+    grep -q '"043-pcnl-aui",' "$repo_root/test-programs/runner.py"
+
+for ul4_case in testsplit-leak:admitTrain mean-only-distill:certify unaligned-swa:BasinId canary-dt:DtId; do
+  ul4_name=${ul4_case%%:*}
+  ul4_needle=${ul4_case##*:}
+  check "UL4: the $ul4_name refusal is captured and names its prohibition" \
+      bash -c "f='$repo_root/test-programs/suites/043-pcnl-aui/*$ul4_name*/austral-stderr.txt'; grep -q '\"kind\": \"\(Type\|Declaration\) Error\"' \$f && grep -q '$ul4_needle' \$f"
+done
+
 # --- Liquid Cycle B: the production wiring for the extracted pass ---
 #
 # LiquidSubsetTest registers the pass itself, because Vm_plugin.boot does not run
