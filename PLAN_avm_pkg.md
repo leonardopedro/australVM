@@ -1062,6 +1062,8 @@ none of the v2 work in §§8–9 is implemented yet.
    `Runner::new` runs `Isolation::probe()` on every instantiation,
    spawning up to three throwaway `unshare` child processes instead of
    caching the host capability probe in a process-wide `OnceLock`.
+   *(Shipped 2026-11-30, Sprint 6.4: `probe()` is a `OnceLock` and
+   `Runner::new` takes the cached value.)*
 2. **Incomplete mount-namespace surgery, JSON text handoff, and
    single-arch linking (`runner.rs:21-28`, `loader.rs:210-245`,
    `linker.rs:69-105`).**
@@ -1079,6 +1081,9 @@ none of the v2 work in §§8–9 is implemented yet.
    `cmd_stat` and `cmd_get` read `args.first()` instead of
    `positionals(args)` (failing if flags precede the manifest hash); and
    `cmd_put` reports `"bad --seed"` for `--sign`.
+   *(All three shipped: `VALUE_FLAGS` lists the three value flags, both
+   commands read `positionals(args).first()`, and the error names
+   `--sign`.)*
 4. **Bootstrap recipe execution and totality expressiveness
    (`stdlib/pkg/Bootstrap.aum`, `lib/DerivAst.ml`, `lib/Totality.ml`).**
    `Bootstrap.aum` pins source digests and exports `plan.json`, but
@@ -1088,6 +1093,11 @@ none of the v2 work in §§8–9 is implemented yet.
    descending folds, and the four bootstrap C packages (`tcc` → `musl` →
    `busybox` → `hello`) build end to end on the host but are not yet driven
    as one hermetic derivation chain.
+   *(Resolved or superseded: `DerivAst.ml` folds a `Stdenv.stdenv(...)` call in
+   a constant initializer (its own error text says so), `Totality.ml` admits
+   structurally descending recursion and fold-based iteration (§9.10; the
+   counting-`while` admission was withdrawn 2026-12-06, §9.11), and the four
+   stages are one hermetic chain (§9.12–§9.14, run again 2026-12-11).)*
 
 ---
 
@@ -2580,13 +2590,15 @@ must have the same address).
 
 | stage | stored output | tree digest | sh / tar |
 |---|---|---|---|
-| `bootstrap_seed` (tcc) | `7e0c14c3…4e38ee` | `e56996e7…73894a5` | host / host |
-| `musl` | `2449b5a6…72a80c` | `58b407af…707df8` | host / host |
-| `busybox` | `6c682f2a…d49172` | `c383ab38…ebc492c2` | host / host |
-| `hello` | `feff8c14…2b154c` | `f05a2d87…694f351e` | busybox / busybox |
+| `bootstrap_seed` (tcc) | `de1677a6…3def75` | `4fccee50…be0982` | host / host |
+| `musl` | `292d3686…7e0f6a` | `58b407af…707df8` | host / host |
+| `busybox` | `c5063dd6…466d93` | `7b3db123…f57ab0` | host / host |
+| `hello` | `cda3b6df…7a920f` | `65142f95…0f7f5e` | busybox / busybox |
 
-Both columns are the **reference host's** measurement, and only that host can
-reproduce them, because two of the chain's inputs are not machine-independent:
+Both columns are the **2026-12-11 re-measurement on the development host**
+(the table below is the one `scripts/pkg-chain-report-check` pins), and only a
+host with the same compiler and flake inputs reproduces them, because two of
+the chain's inputs are not machine-independent:
 every `stored_digest` is a manifest identity over the derivation key, and the
 key carries `AVM_HOSTCC`/`AVM_HOSTCC_LIB` — absolute paths from the calling
 environment — so a stage whose output bytes are identical still addresses
@@ -2599,11 +2611,14 @@ digests for `musl` and `busybox` *did* match, which is the same finding from the
 other side — those two trees are the chain's own compilers' output over the
 same sources. Run 12, `--non-reference-host`, was green.
 
-The `stored output` column is now owed a re-measurement: `JOBS` left the
-derivation key (§11.8, `avm_exec::NON_IDENTITY_ENV`), so every manifest
-identity moves even though no tree digest does. Only the reference host can
-compute the new values, and the checker asserts this table there alone, so it
-keeps the old numbers with that reason rather than a guess.
+The re-measurement was taken from a clean `target/pkg-store` with
+`scripts/pkg-bootstrap-chain`: work-a built all four (`cached: false`) and
+work-b at another `JOBS` width hydrated all four (`cached: true`) with exactly
+these digests, so the pair asserts them from both sides. Three trees moved and
+one did not (`musl`): the host toolchain the key names moved since the previous
+measurement, and stages 1 and 4 embed host-built bytes; every `stored_digest`
+moved because `JOBS` left the key (§11.8, `avm_exec::NON_IDENTITY_ENV`), which
+is also why another `JOBS` width no longer changes the stored column.
 
 All four tree digests are the same at every `--work` root, not just across a
 rebuild at the same one. tcc, musl and hello had named their build or
@@ -3453,7 +3468,11 @@ came out of the run:
   hydrated all four (`cached: true`) with equal `tree_digest`/`stored_digest`,
   and `pkg-chain-report-check --non-reference-host` exited 0. The old key's
   value for the same stage was `bdaaa1e1…`, which is how the two runs before
-  the fix differed with the same trees.
+  the fix differed with the same trees. §9.14's digest table is re-pinned to
+  that pair. `avm-eval`'s plan-level hash keeps hashing every declared
+  `env_vars` entry: it walks the plan without building anything and cannot
+  tell a knob from an input, and skipping one there would let two differently
+  declared plans share an id (`hash.rs`'s module doc records the decision).
 
 One deviation, measured rather than assumed: the chain keeps **one** prefix
 (`target/pkg-prefix`) across its two work roots instead of `<work>/prefix`.
