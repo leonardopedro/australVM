@@ -83,7 +83,7 @@ term uextend__i8__r_i64 (a: val): op;   -- 32 use(s), 1 operand(s), 1 result(s)
 -- step has to refine into:
 -- cites: mm0/isa.mm0 sha256=61eebfc3b3d19ff254940394f6ea1ef71c618daf399ce8f920b036018f261c66
 -- cites: mm0/linearity_certificate.mm0 sha256=376c077d1ed4cb4d5b222e956e65b115028beb83a2557749d2c830b737bcecb8
--- cites: mm0/layout_certificate.mm0 sha256=e702f22cc44abda6242e0622c555441a6e82cfb8c56fcd2507d7c27aa00f30ac
+-- cites: mm0/layout_certificate.mm0 sha256=c5b6a09256f045a0066bb7f053caec38740fff8ab1d2ee8689c7691f8db80563
 -- cites: mm0/flux1d_certificate.mm0 sha256=d76c1792d96b6905140d1a08cd621dbea5b8a210b15de62a5e64356e863844c8
 -- cites: mm0/slot_layout.mm0 sha256=67b61dc15a3b6bcc5bfe1da2a39edea08f0305e9c1978e1a9625cfa152a8965d
 -- cites: mm0/approved/isa.stmts sha256=21dcf49056068c4ad51c5dac133590ba4a060d27dab60ed0b4bfe3bcf3ecec48

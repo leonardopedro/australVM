@@ -378,9 +378,17 @@ check_py "Phase D: generated MM0/MM1 in sync with the pinned lean4export" \
 check "Phase D: gap_certificate pins its trust split (9 structural / 0 grounded)" \
     grep -q -- '-- trust-split: structural=9 grounded=0 certificates=9' \
     "$_mm0/gap_certificate.mm0"
-check "Phase D: layout_certificate pins its trust split (7 structural / 5 grounded)" \
-    grep -q -- '-- trust-split: structural=7 grounded=5 certificates=12' \
-    "$_mm0/layout_certificate.mm0"
+# The trust-split assertion also pins the artifact's `not-certified:` line: the
+# 2026-12-11 Layout.lean rework replaced the two `swizzle_*_images` instances with
+# general theorems (every `a`, `b`, `m` with `0 < m`), which this emitter cannot
+# re-derive — a quantified statement has no closed Bool spine, and `teq` has no
+# induction. Naming them inside this check rather than a new one keeps the
+# artifact's coverage statement and its `not-certified:` line one claim (and the
+# gate's census unchanged): a set that shrank 12 → 10 without saying so would
+# read exactly like two proofs that were never there.
+check "Phase D: layout_certificate pins its trust split (5 structural / 5 grounded)" \
+    bash -c "grep -q -- '-- trust-split: structural=5 grounded=5 certificates=10' '"$_mm0"/layout_certificate.mm0' \
+        && grep -q -- '-- not-certified: row_image_eq, grid_image_eq' '"$_mm0"/layout_certificate.mm0'"
 # `scripts/lean2mm0` also writes a `-- theory coverage:` line into each artifact
 # (docs/lean4mm0.md §9.4) so a reader can tell a checked rule from a reserved
 # one. The line is generated, so `check` above already pins it against the

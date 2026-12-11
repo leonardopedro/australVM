@@ -128,7 +128,7 @@ axiom net_isomorphism_step (t u cert: Term):
 --
 -- Source of record : timepiece/Layout.lean
 -- Kernel export    : unfer/prob_kernel/tests/fixtures/layout_bijective.ndjson
---   sha256 9a692bae71822e83bdd2fef9af585e93b321f2440fc01316addbf0c91f2a57ac  (lean4export 3.1.0, re-verified by nanoda
+--   sha256 1bdbba02271a06185fe24c710a472b7ec6abaffa72022f6cfadc8bfa96f69350  (lean4export 3.1.0, re-verified by nanoda
 --   in unfer's prob_kernel suite)
 -- Target theory    : australVM/docs/cic.mm0 (embedded verbatim below)
 --
@@ -138,10 +138,10 @@ axiom net_isomorphism_step (t u cert: Term):
 -- by congruence + prim_eval + grounded instances; mm0-c checks every
 -- step against docs/cic.mm0.
 --
--- trust-split: structural=7 grounded=5 certificates=12
+-- trust-split: structural=5 grounded=5 certificates=10
 --
 -- Trust split (tagged on each def below — structural vs grounded):
---   7 structural: the net spine is checked by mm0-c step by step
+--   5 structural: the net spine is checked by mm0-c step by step
 --     (congruence teq_app, prim_eval bridges, grounded instances); its
 --     literal leaves — e.g. a List.length the kernel reduced — were
 --     evaluated by the emitter and cross-checked against the net's
@@ -151,6 +151,13 @@ axiom net_isomorphism_step (t u cert: Term):
 --     the emitter evaluated it. The anchor is nanoda's kernel-verified rfl
 --     plus the emitter's two independent paths (evaluator vs net), not a
 --     structural proof — mm0-c verifies only the resulting tautology.
+-- not-certified: row_image_eq, grid_image_eq
+--   In the pinned export and nanoda-checked, but not a closed Bool
+--   reduction this emitter can re-derive (cic.mm0's teq layer has no
+--   induction), so they are named here rather than dropped:
+--     row_image_eq — general over every (a, m) with 0 < m — the image of x ↦ a·x (mod m) is the subgroup gcd a m·Z/mZ
+--     grid_image_eq — general over every (a, b, m) with 0 < m — the two-coefficient image is the subgroup gcd (gcd a b) m·Z/mZ
+
 -- theory coverage: used=tapp,tint,ttrue,tprim,tentity,teval unused=tvar,tabs,tf64,tfalse,tcon,tnil,tcons,tfold,tdup,tera,tsubst
 
 -- Ground numerals: declared once, written as decimal tokens so the
@@ -161,14 +168,10 @@ term n2: nat; prefix n2: $2$ prec max;
 term n3: nat; prefix n3: $3$ prec max;
 term n4: nat; prefix n4: $4$ prec max;
 term n5: nat; prefix n5: $5$ prec max;
-term n6: nat; prefix n6: $6$ prec max;
 term n8: nat; prefix n8: $8$ prec max;
 term n13: nat; prefix n13: $13$ prec max;
-term n15: nat; prefix n15: $15$ prec max;
 term n16: nat; prefix n16: $16$ prec max;
-term n30: nat; prefix n30: $30$ prec max;
 term n32: nat; prefix n32: $32$ prec max;
-term n64: nat; prefix n64: $64$ prec max;
 
 -- bijective_verified: Lean def `bijective_checked`, reduced to true by kernel rfl.
 --   grounded: body evaluated to its literal (trust split above).
@@ -202,14 +205,6 @@ def image_too_small_checked: Term = $ (tapp (tapp (tprim 13) (tapp (tapp (tprim 
 --   structural: net spine checked by mm0-c (trust split above).
 def grid_image_small_checked: Term = $ (tapp (tapp (tprim 3) (tint 16)) (tint 16)) $;
 
--- swizzle_row_images_verified: Lean def `swizzle_row_images_checked`, reduced to true by kernel rfl.
---   structural: net spine checked by mm0-c (trust split above).
-def swizzle_row_images_checked: Term = $ (tapp (tapp (tprim 13) (tapp (tapp (tprim 13) (tapp (tapp (tprim 13) (tapp (tapp (tprim 13) (tapp (tapp (tprim 13) (tapp (tapp (tprim 13) (tapp (tapp (tprim 13) ttrue) ttrue)) (tapp (tapp (tprim 13) ttrue) ttrue))) (tapp (tapp (tprim 5) (tapp (tapp (tentity 0) (tint 32)) (tint 2))) (tint 32)))) (tapp (tapp (tprim 13) (tapp (tapp (tprim 13) (tapp (tapp (tprim 13) ttrue) ttrue)) (tapp (tapp (tprim 13) ttrue) ttrue))) (tapp (tapp (tprim 5) (tapp (tapp (tentity 0) (tint 16)) (tint 2))) (tint 16))))) (tapp (tapp (tprim 13) (tapp (tapp (tprim 13) (tapp (tapp (tprim 13) ttrue) ttrue)) (tapp (tapp (tprim 13) ttrue) ttrue))) (tapp (tapp (tprim 5) (tapp (tapp (tentity 0) (tint 64)) (tint 4))) (tint 64))))) (tapp (tapp (tprim 13) (tapp (tapp (tprim 13) (tapp (tapp (tprim 13) ttrue) ttrue)) (tapp (tapp (tprim 13) ttrue) ttrue))) (tapp (tapp (tprim 5) (tapp (tapp (tentity 0) (tint 30)) (tint 6))) (tint 30))))) (tapp (tapp (tprim 13) (tapp (tapp (tprim 13) (tapp (tapp (tprim 13) ttrue) ttrue)) (tapp (tapp (tprim 13) ttrue) ttrue))) (tapp (tapp (tprim 5) (tapp (tapp (tentity 0) (tint 8)) (tint 2))) (tint 8)))) $;
-
--- swizzle_grid_images_verified: Lean def `swizzle_grid_images_checked`, reduced to true by kernel rfl.
---   structural: net spine checked by mm0-c (trust split above).
-def swizzle_grid_images_checked: Term = $ (tapp (tapp (tprim 13) (tapp (tapp (tprim 13) (tapp (tapp (tprim 13) (tapp (tapp (tprim 13) (tapp (tapp (tprim 13) (tapp (tapp (tprim 13) (tapp (tapp (tprim 13) ttrue) ttrue)) (tapp (tapp (tprim 13) ttrue) ttrue))) (tapp (tapp (tprim 5) (tapp (tapp (tentity 0) (tint 32)) (tint 2))) (tint 32)))) (tapp (tapp (tprim 13) (tapp (tapp (tprim 13) (tapp (tapp (tprim 13) ttrue) ttrue)) (tapp (tapp (tprim 13) ttrue) ttrue))) (tapp (tapp (tprim 5) (tapp (tapp (tentity 0) (tint 16)) (tint 2))) (tint 16))))) (tapp (tapp (tprim 13) (tapp (tapp (tprim 13) (tapp (tapp (tprim 13) ttrue) ttrue)) (tapp (tapp (tprim 13) ttrue) ttrue))) (tapp (tapp (tprim 5) (tapp (tapp (tentity 0) (tint 64)) (tint 4))) (tint 64))))) (tapp (tapp (tprim 13) (tapp (tapp (tprim 13) (tapp (tapp (tprim 13) ttrue) ttrue)) (tapp (tapp (tprim 13) ttrue) ttrue))) (tapp (tapp (tprim 5) (tapp (tapp (tentity 0) (tint 30)) (tint 2))) (tint 30))))) (tapp (tapp (tprim 13) (tapp (tapp (tprim 13) (tapp (tapp (tprim 13) ttrue) ttrue)) (tapp (tapp (tprim 13) ttrue) ttrue))) (tapp (tapp (tprim 5) (tapp (tapp (tentity 0) (tint 8)) (tint 2))) (tint 8)))) $;
-
 -- swizzle_rotations_verified: Lean def `swizzle_rotations_checked`, reduced to true by kernel rfl.
 --   structural: net spine checked by mm0-c (trust split above).
 def swizzle_rotations_checked: Term = $ (tapp (tapp (tprim 13) (tapp (tapp (tprim 13) ttrue) ttrue)) ttrue) $;
@@ -227,11 +222,7 @@ axiom teval_ground_eq_0_0: $ teq (tint (teval 3 0 0)) ttrue $;
 axiom teval_ground_eq_16_16: $ teq (tint (teval 3 16 16)) ttrue $;
 axiom teval_ground_lt_0_32: $ teq (tint (teval 5 0 32)) ttrue $;
 axiom teval_ground_lt_4_8: $ teq (tint (teval 5 4 8)) ttrue $;
-axiom teval_ground_lt_5_30: $ teq (tint (teval 5 5 30)) ttrue $;
-axiom teval_ground_lt_8_16: $ teq (tint (teval 5 8 16)) ttrue $;
-axiom teval_ground_lt_15_30: $ teq (tint (teval 5 15 30)) ttrue $;
 axiom teval_ground_lt_16_32: $ teq (tint (teval 5 16 32)) ttrue $;
-axiom teval_ground_lt_16_64: $ teq (tint (teval 5 16 64)) ttrue $;
 
 -- Directly grounded redexes: bool-valued prims (cic.mm0's prim_eval
 -- codomain is tint), the unary not, and integer division — the agent
@@ -239,11 +230,7 @@ axiom teval_ground_lt_16_64: $ teq (tint (teval 5 16 64)) ttrue $;
 -- so Nat.div is a symbol-level application; its symbol table:
 --   tentity 0 = idiv (integer division)
 axiom ground_and_1_1: $ teq (tapp (tapp (tprim 13) ttrue) ttrue) ttrue $;
-axiom ground_idiv_16_2: $ teq (tapp (tapp (tentity 0) (tint 16)) (tint 2)) (tint 8) $;
-axiom ground_idiv_30_2: $ teq (tapp (tapp (tentity 0) (tint 30)) (tint 2)) (tint 15) $;
-axiom ground_idiv_30_6: $ teq (tapp (tapp (tentity 0) (tint 30)) (tint 6)) (tint 5) $;
 axiom ground_idiv_32_2: $ teq (tapp (tapp (tentity 0) (tint 32)) (tint 2)) (tint 16) $;
-axiom ground_idiv_64_4: $ teq (tapp (tapp (tentity 0) (tint 64)) (tint 4)) (tint 16) $;
 axiom ground_idiv_8_2: $ teq (tapp (tapp (tentity 0) (tint 8)) (tint 2)) (tint 4) $;
 
 theorem bijective_verified: $ teq bijective_checked ttrue $;
@@ -254,8 +241,6 @@ theorem conflict_pair_verified: $ teq conflict_pair_checked ttrue $;
 theorem row_even_verified: $ teq row_even_checked ttrue $;
 theorem image_too_small_verified: $ teq image_too_small_checked ttrue $;
 theorem grid_image_small_verified: $ teq grid_image_small_checked ttrue $;
-theorem swizzle_row_images_verified: $ teq swizzle_row_images_checked ttrue $;
-theorem swizzle_grid_images_verified: $ teq swizzle_grid_images_checked ttrue $;
 theorem swizzle_rotations_verified: $ teq swizzle_rotations_checked ttrue $;
 theorem swizzle_composition_verified: $ teq swizzle_composition_checked ttrue $;
 
