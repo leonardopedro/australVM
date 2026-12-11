@@ -76,9 +76,9 @@
 -- declarations, and the ISA model the projection has to reach. A stale digest
 -- means this comment is describing files that have since changed, and the gate
 -- fails.
--- cites: mm0/clif.mm0 sha256=b26c89354212442e66f00d9254d824ddfc5d53fa491e8777e69752295b83f10b
+-- cites: mm0/clif.mm0 sha256=280c287e1911100e01df65aadc9aa9c7e20743200132bb75e0440921c09bc58f
 -- cites: mm0/statements/rv64_memory.mm0 sha256=ab0e372d5288bafcc18813cd2f610e266cc04468061a5f6f7713004ddfdffa5b
--- cites: mm0/isa.mm0 sha256=61eebfc3b3d19ff254940394f6ea1ef71c618daf399ce8f920b036018f261c66
+-- cites: mm0/isa.mm0 sha256=0982071a473f944a637ba791ede29ccbd85a5323ab3c682d738ed3816acd94a3
 --
 -- certificate: the statements above are the owner's approval, pinned in
 --   `mm0/approved/store_projection.stmts`; the claim itself stays unproved.
