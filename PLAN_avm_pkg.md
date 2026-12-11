@@ -1062,6 +1062,8 @@ none of the v2 work in §§8–9 is implemented yet.
    `Runner::new` runs `Isolation::probe()` on every instantiation,
    spawning up to three throwaway `unshare` child processes instead of
    caching the host capability probe in a process-wide `OnceLock`.
+   *(Shipped 2026-11-30, Sprint 6.4: `probe()` is a `OnceLock` and
+   `Runner::new` takes the cached value.)*
 2. **Incomplete mount-namespace surgery, JSON text handoff, and
    single-arch linking (`runner.rs:21-28`, `loader.rs:210-245`,
    `linker.rs:69-105`).**
@@ -1079,6 +1081,9 @@ none of the v2 work in §§8–9 is implemented yet.
    `cmd_stat` and `cmd_get` read `args.first()` instead of
    `positionals(args)` (failing if flags precede the manifest hash); and
    `cmd_put` reports `"bad --seed"` for `--sign`.
+   *(All three shipped: `VALUE_FLAGS` lists the three value flags, both
+   commands read `positionals(args).first()`, and the error names
+   `--sign`.)*
 4. **Bootstrap recipe execution and totality expressiveness
    (`stdlib/pkg/Bootstrap.aum`, `lib/DerivAst.ml`, `lib/Totality.ml`).**
    `Bootstrap.aum` pins source digests and exports `plan.json`, but
@@ -1088,6 +1093,11 @@ none of the v2 work in §§8–9 is implemented yet.
    descending folds, and the four bootstrap C packages (`tcc` → `musl` →
    `busybox` → `hello`) build end to end on the host but are not yet driven
    as one hermetic derivation chain.
+   *(Resolved or superseded: `DerivAst.ml` folds a `Stdenv.stdenv(...)` call in
+   a constant initializer (its own error text says so), `Totality.ml` admits
+   structurally descending recursion and fold-based iteration (§9.10; the
+   counting-`while` admission was withdrawn 2026-12-06, §9.11), and the four
+   stages are one hermetic chain (§9.12–§9.14, run again 2026-12-11).)*
 
 ---
 
