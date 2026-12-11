@@ -610,7 +610,12 @@ Done:
   ([transcript](docs/data/gate/2026-12-11-ocaml-shell-l2-fuel-sweep.log); a
   worktree carries none of the gitignored corpora, which is why its gap count
   is higher than the checkout's). The row is in
-  `docs/data/w3/drift-timings.tsv`.
+  `docs/data/w3/drift-timings.tsv`. Re-measured on the committed tree after the
+  concurrent sessions' L5, L8 and ul5/ul4 work landed — `f61eba3c9` in a
+  detached worktree, no uncommitted edits — the gate reads
+  `314 passed, 15 explained gap(s), 0 failed`
+  ([transcript](docs/data/gate/2026-12-11-ocaml-shell-l2-constant-charge.log)),
+  with the three L2 pins at transcript lines 434–436.
 
 Remaining:
 - The shared budget is thread-local and armed at compile time; a host that
