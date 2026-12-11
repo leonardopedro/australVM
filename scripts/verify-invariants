@@ -4252,10 +4252,17 @@ check "LFI: the unmetered fuel path is pinned by its object bytes (L2)" \
 # metering site naming a symbol the other no longer uses. `emit_host_work_charge`
 # is pinned beside it because the two halves of the budget are read together:
 # a call that pays its step but not the bytes it declares is still free.
+# The print intrinsics charge the text they emit through one helper, so a
+# print that skipped it would be a free host call again (`au_print_span` can
+# be handed a megabyte span): each body must route through it, and the
+# behavioural half must still be named in `cps_tests.rs`.
+#
 # The pin is a comparison, so it carries the same rule as every other one here:
 # a scratch copy whose loop-turn wrapper no longer routes through the shared
 # emitter must fail it, and the mutation must actually have applied.
 _lfi_cps_src="${AUSTRALVM_LFI_CPS_SRC:-$repo_root/safestos/cranelift/src/cps.rs}"
+_lfi_lib_src="$repo_root/safestos/cranelift/src/lib.rs"
+_lfi_tests="$repo_root/safestos/cranelift/tests/cps_tests.rs"
 _lfi_fuel_sites() {
     local src="$1"
     awk '/fn emit_fuel_step</,/^    }/' "$src" | grep -q 'emit_global_fuel_step' || return 1
@@ -4263,9 +4270,39 @@ _lfi_fuel_sites() {
     awk '/fn emit_host_work_charge</,/^    }/' "$src" | grep -q '"au_fuel_charge"' || return 1
     [ "$(grep -c '"au_fuel_step"' "$src")" -eq 1 ] || return 1
     [ "$(grep -c 'emit_fuel_step(jit)?' "$src")" -ge 2 ] || return 1
-    [ "$(grep -c 'emit_global_fuel_step(jit)?' "$src")" -ge 2 ]
+    [ "$(grep -c 'emit_global_fuel_step(jit)?' "$src")" -ge 2 ] || return 1
+    awk '/^fn charge_print_bytes/,/^}/' "$_lfi_lib_src" | grep -q 'global_fuel_charge' || return 1
+    local print_fn
+    for print_fn in au_print_int au_printf au_print_bool au_print_span; do
+        awk "/pub extern \"C\" fn $print_fn/,/^}/" "$_lfi_lib_src" \
+            | grep -q 'charge_print_bytes' || return 1
+    done
+    grep -q 'fn a_print_pays_for_the_bytes_it_writes' "$_lfi_tests"
 }
-if _lfi_fuel_sites "$_lfi_cps_src"; then
+
+# The pin reads `cps.rs`/`lib.rs`, but what a hosted run loads is the bridge
+# `.so`. If the bridge predates either source, a green pin would describe a
+# library the gate does not have: that is a stale build, not a result about
+# the lowering, so the pin fails with the staleness named instead of passing
+# on source text. `make` guards a link with `check-bridge-fresh`, but the gate
+# is also run by hand and by controls that copy sources, so the pin cannot
+# lean on that ordering. The scratch-copy control sets `AUSTRALVM_LFI_CPS_SRC`,
+# whose fresh mtime says nothing about the loaded bridge, so the comparison is
+# skipped there.
+_lfi_stale_src=""
+if [ -z "${AUSTRALVM_LFI_CPS_SRC:-}" ] && [ -f "$_bridge_so" ]; then
+    for _lfi_src in "$repo_root/safestos/cranelift/src/cps.rs" \
+                    "$repo_root/safestos/cranelift/src/lib.rs"; do
+        if [ -f "$_lfi_src" ] && [ "$_lfi_src" -nt "$_bridge_so" ]; then
+            _lfi_stale_src="$_lfi_src"
+            break
+        fi
+    done
+fi
+if [ -n "$_lfi_stale_src" ]; then
+    echo "  [detail] $_lfi_stale_src is newer than $_bridge_so: the bridge the gate loads predates the source this pin reads, so this is a stale build, not a regression in the lowering — rebuild it: make bridge" >&2
+    check "LFI: the loop-turn and call steps both spend the shared au_fuel_step (L2)" false
+elif _lfi_fuel_sites "$_lfi_cps_src"; then
     check "LFI: the loop-turn and call steps both spend the shared au_fuel_step (L2)" true
 else
     check "LFI: the loop-turn and call steps both spend the shared au_fuel_step (L2)" false

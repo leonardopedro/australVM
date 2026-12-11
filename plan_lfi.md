@@ -526,24 +526,50 @@ Done:
   place: making `emit_host_work_charge` a no-op and dropping `au_alloc`'s charge
   fails both tests at the child's "granted more host work/bytes" panic;
   restored, both pass.
+- **Printing is charged by the bytes it writes (2026-12-11).** The print
+  intrinsics were constant-charge calls: their argument is a value, not a byte
+  count, so `au_print_span` could be handed a megabyte span that cost one call
+  step. `au_print_int`, `au_printf`, `au_print_bool` and `au_print_span` now
+  build their text first and spend `len / HOST_BYTES_PER_STEP` steps through
+  `charge_print_bytes` *before* writing any of it — the call step is still paid
+  at the call site, so `au_print_int(1)` stays free beyond it, while a 30 KiB
+  span is 117 steps and an exhausted budget aborts with nothing on stdout.
+  `au_printf` and `au_print_span` buffer into a `Vec<u8>` (not a `String`) so
+  literal bytes that are not UTF-8 are written byte-for-byte. Measured by
+  `cps_tests::a_print_pays_for_the_bytes_it_writes`: a 30 000-byte
+  `Span[Nat8]` aborts at a budget of 100 and prints at 10 000. Negative control
+  measured in place: making `charge_print_bytes` a no-op fails the aborting
+  half (`the print was granted more bytes than the budget pays for`); restored,
+  it passes.
 - **Both metering sites are pinned to the one symbol (2026-12-10).**
   `verify-invariants` requires `emit_fuel_step` (the loop back edge and
   self-tail restart) to route through `emit_global_fuel_step`, the only place
-  `"au_fuel_step"` is declared, with at least two call sites emitting it, and
-  `emit_host_work_charge` to declare `"au_fuel_charge"` —
+  `"au_fuel_step"` is declared, with at least two call sites emitting it,
+  `emit_host_work_charge` to declare `"au_fuel_charge"`, and every print body
+  to charge through `charge_print_bytes` —
   `LFI: the loop-turn and call steps both spend the shared au_fuel_step (L2)`.
   The pin is a comparison: a scratch copy whose loop-turn wrapper leaves the
   shared emitter must fail it (`LFI: the fuel-site pin refuses a loop turn that
   left the shared step (L2)`), so a pin that could only ever pass is red.
+  Since 2026-12-11 the pin also refuses a **stale bridge**: the pin reads
+  `cps.rs`/`lib.rs`, but what a hosted run loads is the `.so`, so when either
+  source is newer than the bridge the gate loads it fails with a `[detail]`
+  naming the staleness and `make bridge` rather than passing on source text the
+  loaded library does not contain. `check-bridge-fresh` only guards a link;
+  the gate is also run by hand, and the comparison is skipped when
+  `AUSTRALVM_LFI_CPS_SRC` points at a scratch copy (whose fresh mtime says
+  nothing about the loaded bridge).
 - **The control sweep holds on the metered lowering (2026-12-10).**
   `make drift-controls` at `ea869ef1e`, in a detached worktree so no concurrent
   session could move the bridge under it: `w3-drift-controls: 19 case(s) held
   in 75m59s with -j 6` (all nineteen, none skipped), the eleven read-only
   controls, `w5-resample-drift-control`, `obj-drift-control` and
   `subst-obligation-drift-control` all held, and the same tree's gate reads
-  `283 passed, 15 explained gap(s), 0 failed` (a worktree carries none of the
-  gitignored corpora, which is why its gap count is higher than the checkout's).
-  The row is in `docs/data/w3/drift-timings.tsv`.
+  `283 passed, 15 explained gap(s), 0 failed`
+  ([transcript](docs/data/gate/2026-12-11-ocaml-shell-l2-fuel-sweep.log); a
+  worktree carries none of the gitignored corpora, which is why its gap count
+  is higher than the checkout's). The row is in
+  `docs/data/w3/drift-timings.tsv`.
 
 Remaining:
 - The shared budget is thread-local and armed at compile time; a host that
@@ -562,10 +588,6 @@ Remaining:
   was handed) is outside what a call-site charge can see, and the entry itself
   is still not charged, so a budget of `n` admits `n` declared steps plus the
   bytes those steps pay for.
-- The print intrinsics (`au_print_int`, `au_printf`, `au_print_span`) are
-  constant-charge calls: their argument is a value, not a byte count, and
-  pricing `au_print_int(1e18)` by its value would refuse a cheap print. Only
-  allocation and the kernel ABI declare work in bytes.
 - Gate: `cargo test --test cps_tests`; `scripts/isa-census` still covers all
   23 opcodes (no new opcode was introduced).
 
