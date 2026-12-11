@@ -3447,6 +3447,13 @@ came out of the run:
   still hashed, so the filter is `JOBS` and not the environment), and
   `make chain-pair` pins `JOBS` (`CHAIN_JOBS`, default 4) so a repeat run is
   the same experiment even though its address no longer depends on it.
+  Measured 2026-12-11 on this host from a clean `target/pkg-store`: work-a at
+  `JOBS=4` built all four (`cached: false`, `bootstrap_seed`
+  `stored_digest` `de1677a6…`, the value the key now has), work-b at `JOBS=6`
+  hydrated all four (`cached: true`) with equal `tree_digest`/`stored_digest`,
+  and `pkg-chain-report-check --non-reference-host` exited 0. The old key's
+  value for the same stage was `bdaaa1e1…`, which is how the two runs before
+  the fix differed with the same trees.
 
 One deviation, measured rather than assumed: the chain keeps **one** prefix
 (`target/pkg-prefix`) across its two work roots instead of `<work>/prefix`.
