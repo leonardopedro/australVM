@@ -1,0 +1,176 @@
+#!/usr/bin/env bash
+# mathed-replay-drift-control — the editor-golden replay, exercised.
+#
+# `scripts/mathed-replay` compiles `examples/egison/MathedAdapter` once and
+# compares each fixture's response bytes with the copied golden, so a rule that
+# formats different markup is a red gate. That comparison can only fire on a
+# tree whose adapter and goldens already disagree, which is why it needs a
+# control. This one builds scratch trees that symlink the real compiler,
+# library, adapter interface and fixtures, and drifts exactly one thing in each:
+#
+#   1. the adapter's output: `rewriteAll` marks the *next* interned name when it
+#      contracts `a† a`, so `golden_rewrite.json` replays as `⟨b⟩ b` instead of
+#      `⟨a⟩ b`. The other four rules do not contract, so they must still pass —
+#      a wholesale failure would not tell us the comparison is what fired.
+#   2. a copied golden: the scratch copy of `golden_select.json` expects
+#      `{"markup":"a;b"}` while the adapter answers `a;c`. The scratch goldens
+#      directory keeps the real `SHA256SUMS` and (when present) the sibling
+#      `../velysterm` copies, so the pin and the upstream comparison also report
+#      the edit; the control requires the *byte comparison* line as well, with
+#      both values, because that is the claim the replay exists for.
+#
+# Both directions are required. The unmutated scratch tree must replay all five
+# goldens first (exit 0, five `ok … →` lines), and each drifted tree must exit 1
+# with four remaining replay passes and a failure naming the one drifted
+# fixture. Requiring only the failure would let a tree that cannot run at all
+# pass as a control.
+#
+# The repository is only read; every copy lives under `$TMPDIR`. Exit 0 held,
+# 1 failed, 2 not exercised here (no python3, `./austral` or the bridge). Three
+# replay runs, each of which compiles the adapter once.
+set -uo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+REPLAY="$ROOT/scripts/mathed-replay"
+GOLDENS="$ROOT/examples/egison/mathed_goldens"
+ADAPTER="$ROOT/examples/egison/MathedAdapter"
+
+say() { printf 'mathed-replay-drift-control: %s\n' "$*"; }
+fail() { say "FAIL: $*"; exit 1; }
+
+if ! command -v python3 >/dev/null 2>&1; then
+    say "[gap] python3 is not on PATH; the replay cannot run"
+    exit 2
+fi
+
+bridge_dir="$ROOT"
+bridge="$ROOT/libaustral_cranelift_bridge.so"
+if [ ! -f "$bridge" ]; then
+    bridge_dir="$ROOT/safestos/cranelift/target/release"
+    bridge="$bridge_dir/libaustral_cranelift_bridge.so"
+fi
+if [ ! -x "$ROOT/austral" ] || [ ! -f "$bridge" ]; then
+    say "[gap] the replay needs ./austral and the bridge; not exercised here"
+    exit 2
+fi
+
+scratch="$(mktemp -d "${TMPDIR:-/tmp}/mathed-replay-drift-XXXXXX")"
+trap 'rm -rf "$scratch"' EXIT
+
+# replay_tree <name>: a scratch root whose `scripts/mathed-replay` sees the real
+# compiler, library and adapter interface. The caller fills `examples/egison`.
+replay_tree() {
+    local tree="$scratch/$1"
+    mkdir -p "$tree/scripts" "$tree/examples/egison"
+    cp "$REPLAY" "$tree/scripts/mathed-replay"
+    ln -s "$ROOT/austral" "$tree/austral"
+    ln -s "$ROOT/stdlib" "$tree/stdlib"
+    ln -s "$ROOT/safestos" "$tree/safestos"
+    ln -s "$ADAPTER.aui" "$tree/examples/egison/MathedAdapter.aui"
+    printf '%s\n' "$tree"
+}
+
+run_replay() {
+    LD_LIBRARY_PATH="$bridge_dir:$ROOT${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+        python3 "$1/scripts/mathed-replay" 2>&1
+}
+
+# The replay's per-fixture verdict lines (`ok   x.json → …`), not the
+# SHA-pin/upstream lines that also start with `ok`.
+replayed() { grep -c '^ok   golden_.*\.json → ' <<<"$1" || true; }
+
+# 1. Pristine scratch tree: all five replay before any drift.
+pristine="$(replay_tree pristine)"
+ln -s "$ADAPTER.aum" "$pristine/examples/egison/MathedAdapter.aum"
+ln -s "$GOLDENS" "$pristine/examples/egison/mathed_goldens"
+pristine_out="$(run_replay "$pristine")"
+pristine_rc=$?
+if [ "$pristine_rc" -ne 0 ]; then
+    printf '%s\n' "$pristine_out" | sed 's/^/    /' >&2
+    fail "the unmutated scratch tree does not replay (exit $pristine_rc)"
+fi
+if [ "$(replayed "$pristine_out")" -ne 5 ]; then
+    printf '%s\n' "$pristine_out" | sed 's/^/    /' >&2
+    fail "the unmutated scratch tree replayed $(replayed "$pristine_out") of 5 goldens"
+fi
+say "the unmutated scratch tree replays all five goldens"
+
+# 2. Drift the adapter's output. The contraction marks the next name instead of
+#    its own, which changes only `rewrite`; a replacement that did not apply
+#    exactly once is a control failure, not a skip.
+adapter_tree="$(replay_tree adapter)"
+ln -s "$GOLDENS" "$adapter_tree/examples/egison/mathed_goldens"
+if ! python3 - "$ADAPTER.aum" "$adapter_tree/examples/egison/MathedAdapter.aum" <<'PY'
+import sys
+src, dst = sys.argv[1], sys.argv[2]
+text = open(src, encoding="utf-8").read()
+old = "put(buffer, i, markCell(cellName(left)));"
+new = "put(buffer, i, markCell(cellName(left) + 1));"
+if text.count(old) != 1:
+    sys.exit("expected exactly one contraction mark in the adapter, found %d"
+             % text.count(old))
+open(dst, "w", encoding="utf-8").write(text.replace(old, new))
+PY
+then
+    fail "could not drift the adapter copy"
+fi
+adapter_out="$(run_replay "$adapter_tree")"
+adapter_rc=$?
+if [ "$adapter_rc" -ne 1 ]; then
+    printf '%s\n' "$adapter_out" | sed 's/^/    /' >&2
+    fail "the adapter drift did not fail the replay (exit $adapter_rc, expected 1)"
+fi
+if ! grep -Fq 'FAIL golden_rewrite.json: expected {"markup":"⟨a⟩ b"}, got {"markup":"⟨b⟩ b"}' <<<"$adapter_out"; then
+    printf '%s\n' "$adapter_out" | sed 's/^/    /' >&2
+    fail "the adapter drift did not fail golden_rewrite.json with both markups"
+fi
+if [ "$(replayed "$adapter_out")" -ne 4 ]; then
+    printf '%s\n' "$adapter_out" | sed 's/^/    /' >&2
+    fail "the adapter drift left $(replayed "$adapter_out") replay passes (expected 4)"
+fi
+say "drifted the adapter; golden_rewrite.json replays ⟨b⟩ b and the other four pass"
+
+# 3. Drift a copied golden. `expected` is the replay's own oracle; a hand edit
+#    has to be refused by the byte comparison even though the scratch copy also
+#    trips the SHA pin (and upstream, when the sibling is checked out).
+golden_tree="$(replay_tree golden)"
+ln -s "$ADAPTER.aum" "$golden_tree/examples/egison/MathedAdapter.aum"
+mkdir -p "$golden_tree/examples/egison/mathed_goldens"
+for name in "$GOLDENS"/*.json "$GOLDENS"/SHA256SUMS "$GOLDENS"/REVISION; do
+    base="$(basename "$name")"
+    if [ "$base" = "golden_select.json" ]; then
+        continue
+    fi
+    ln -s "$name" "$golden_tree/examples/egison/mathed_goldens/$base"
+done
+if ! python3 - "$GOLDENS/golden_select.json" \
+        "$golden_tree/examples/egison/mathed_goldens/golden_select.json" <<'PY'
+import json, sys
+src, dst = sys.argv[1], sys.argv[2]
+data = json.load(open(src, encoding="utf-8"))
+data["expected"] = data["expected"].replace('"a;c"', '"a;b"')
+if data["expected"].count("a;b") != 1:
+    sys.exit("expected exactly one a;c response in golden_select.json")
+json.dump(data, open(dst, "w", encoding="utf-8"), ensure_ascii=False)
+PY
+then
+    fail "could not drift the golden copy"
+fi
+golden_out="$(run_replay "$golden_tree")"
+golden_rc=$?
+if [ "$golden_rc" -ne 1 ]; then
+    printf '%s\n' "$golden_out" | sed 's/^/    /' >&2
+    fail "the golden drift did not fail the replay (exit $golden_rc, expected 1)"
+fi
+if ! grep -Fq 'FAIL golden_select.json: expected {"markup":"a;b"}, got {"markup":"a;c"}' <<<"$golden_out"; then
+    printf '%s\n' "$golden_out" | sed 's/^/    /' >&2
+    fail "the golden drift did not fail golden_select.json with both values"
+fi
+if [ "$(replayed "$golden_out")" -ne 4 ]; then
+    printf '%s\n' "$golden_out" | sed 's/^/    /' >&2
+    fail "the golden drift left $(replayed "$golden_out") replay passes (expected 4)"
+fi
+say "drifted a golden; golden_select.json fails on its bytes and the other four pass"
+
+say "held: pristine 5/5, adapter drift 1 failure + 4 passes, golden drift 1 failure + 4 passes"
+exit 0
