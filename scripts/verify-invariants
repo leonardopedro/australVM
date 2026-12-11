@@ -71,7 +71,10 @@ check_py_gap_ok() {
     case "$rc" in
         0) PASSED=$((PASSED + 1)); echo "[pass] $name" ;;
         2) gap "$name (toolchain absent)" ;;
-        *) fail "$name" ;;
+        # Not `fail`: there is no such helper in this script, so it used to print
+        # "fail: command not found" and count neither a pass nor a failure — a
+        # red check that read as a green one.
+        *) check "$name" false ;;
     esac
 }
 
@@ -5474,6 +5477,17 @@ case $_ci_logs_status in
         check "CI: the ci-logs reader's listing, table, log and exit statuses hold" false
         ;;
 esac
+
+# A selftest's pins are text and exit statuses about a script that is edited by
+# hand, so one that stops measuring anything passes as quietly as one that still
+# does. `scripts/selftest-mutation-control` mutates a scratch copy of
+# `scripts/ci-logs` and of `scripts/check-census` and requires each selftest (the
+# one above and `check-census-selftest`, which runs in the `census` job) to go
+# red — after first running both against an unmutated copy, so a red cannot be
+# the staging breaking the harness. It touches no tracked file and needs nothing
+# but python3; exit 2 is its documented "python3 absent", read here as a gap.
+check_py_gap_ok "CI: both selftests go red when the script they pin moves (mutation control)" \
+    bash "$repo_root/scripts/selftest-mutation-control"
 
 # --- CI: the scheduled umbrella run is flagged when it is missing or red ------
 # The live question is asked of the runs API by

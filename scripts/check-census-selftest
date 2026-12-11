@@ -22,9 +22,14 @@
 # Exit 0 = every shape holds; 1 = one regressed (the message names which);
 # 2 = a tool this needs is absent, which `verify-invariants` reports as an
 # explained gap rather than a pass.
+#
+# `CHECK_CENSUS_SELFTEST_ROOT` pins a *different* root's four inputs, which is
+# how `scripts/selftest-mutation-control` runs these pins against a mutated copy
+# of `check-census`: a pin that no longer measures it must go red there.
 set -u
 
-root="$(cd "$(dirname "$0")/.." && pwd)"
+root="${CHECK_CENSUS_SELFTEST_ROOT:-$(cd "$(dirname "$0")/.." && pwd)}"
+root="$(cd "$root" && pwd)"
 script="$root/scripts/check-census"
 prefix="check-census: the plan does not quote the measured census"
 
