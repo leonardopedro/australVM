@@ -1,0 +1,53 @@
+-- UL4: the PCNL vector-distillation surface (`../unfer/pcnl/src/distill.rs`,
+-- `usmk::VectorDistillTarget::certify_uncertainty`).
+--
+-- A vector target carries a *spread*: the spread is what distinguishes it from
+-- a mean-only target, and a mean-only target cannot certify dispersion
+-- (`UsmkError::SpreadCollapsed`). The interface makes that structural rather
+-- than advisory — `MeanTarget` has no spread field at all, so the two are not
+-- the same shape and a mean-only value cannot be passed where a spread
+-- certificate is required (fixture 003).
+--
+-- `spreadNum > 0` is stated on the constructor as well, because a zero spread
+-- is the collapse expressed as a number rather than as a missing field: both
+-- spellings of "no dispersion" are refused.
+module PcnlDistill is
+    """
+    A distillation target whose dispersion is certificate-bearing.
+    """
+    record VectorTarget: Free is
+        dim: Int64;
+        spreadNum: Int64;
+        spreadDen: Int64;
+    end;
+
+    record MeanTarget: Free is
+        """
+        A mean-only target: `dim` entries and nothing about dispersion.
+        """
+        dim: Int64;
+    end;
+
+    record SpreadCert: Free is
+        """
+        The certified spread: numerator and denominator of `E‖θ − mean‖²`.
+        """
+        dim: Int64;
+        spreadNum: Int64;
+        spreadDen: Int64;
+    end;
+
+    pragma Liquid_Requires(Contract => "dim > 0 && spreadDen > 0 && spreadNum > 0");
+    function vectorTarget(dim: Int64, spreadNum: Int64, spreadDen: Int64): VectorTarget;
+
+    pragma Liquid_Requires(Contract => "dim > 0");
+    function meanTarget(dim: Int64): MeanTarget;
+
+    pragma Liquid_Requires(Contract => "spreadNum > 0 && spreadDen > 0");
+    pragma Liquid_Ensures(Contract => "result == spreadNum");
+    function certify(dim: Int64, spreadNum: Int64, spreadDen: Int64): SpreadCert;
+
+    pragma Liquid_Requires(Contract => "spreadNum > 0 && spreadDen > 0");
+    pragma Liquid_Ensures(Contract => "result == spreadNum");
+    function spreadUpper(spreadNum: Int64, spreadDen: Int64): Int64;
+end module.

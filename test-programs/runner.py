@@ -408,6 +408,13 @@ DEFAULT_SUITES: tuple[str, ...] = (
     # `q.den | S` hypothesis as stated requirements, and the body that drops the
     # tag and hands back a bare `Int64` is refused.
     "042-crt-aui",
+    # 043-pcnl-aui: UL4's `.aui` surface for `../unfer/pcnl` — the transfer
+    # pool's N6 requirements, the exact simplex, the SWA basin/window pair and
+    # the distillation spread certificate. The four refusals are the
+    # prohibitions the packet names: a test-split leak, a mean-only target, an
+    # unaligned average and a canary-to-DT coercion, each a type error rather
+    # than a runtime check.
+    "043-pcnl-aui",
 )
 
 

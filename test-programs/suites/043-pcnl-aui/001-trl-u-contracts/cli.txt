@@ -1,0 +1,1 @@
+./austral compile --target-type=c $DIR/PcnlSupport.aui,$DIR/PcnlSupport.aum $DIR/PcnlSimplex.aui,$DIR/PcnlSimplex.aum $DIR/PcnlSwa.aui,$DIR/PcnlSwa.aum $DIR/PcnlDistill.aui,$DIR/PcnlDistill.aum --no-entrypoint --output=$C_PATH --error-format=json

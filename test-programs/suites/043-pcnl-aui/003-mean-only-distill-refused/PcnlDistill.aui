@@ -1,0 +1,20 @@
+-- UL4 refusal: a mean-only target cannot certify dispersion.
+--
+-- `SpreadCert` has a spread; `MeanTarget` has one number and nothing else.
+-- `usmk::VectorDistillTarget::certify_uncertainty` refuses the collapse with
+-- `UsmkError::SpreadCollapsed`, and the interface says the same thing
+-- structurally: a certificate is not a mean. The body below is the mean-only
+-- implementation, and it does not meet the return type.
+module PcnlDistill is
+    """
+    The certificate a dispersion claim needs.
+    """
+    record SpreadCert: Free is
+        dim: Int64;
+        spreadNum: Int64;
+        spreadDen: Int64;
+    end;
+
+    pragma Liquid_Requires(Contract => "spreadNum > 0 && spreadDen > 0");
+    function certify(dim: Int64, spreadNum: Int64, spreadDen: Int64): SpreadCert;
+end module.

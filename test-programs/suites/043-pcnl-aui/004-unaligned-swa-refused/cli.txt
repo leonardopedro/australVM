@@ -1,0 +1,1 @@
+./austral compile --target-type=c $DIR/PcnlSwa.aui,$DIR/PcnlSwa.aum --no-entrypoint --output=$C_PATH --error-format=json

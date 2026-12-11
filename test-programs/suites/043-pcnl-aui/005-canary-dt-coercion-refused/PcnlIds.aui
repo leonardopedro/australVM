@@ -1,0 +1,23 @@
+-- UL4 refusal: a canary observation cannot be read as a decision-tree
+-- observation.
+--
+-- The two are content-addressed ids of different provenance (`pcnl/src/certificate.rs`
+-- tags them apart for the same reason), and the interface makes them separate
+-- types, so `dtGate` — which reads a decision-tree id — does not accept a
+-- canary id. The body below tries the coercion and is refused at the call.
+module PcnlIds is
+    """
+    Two provenance-tagged ids that must not be interchangeable.
+    """
+    record CanaryId: Free is
+        digest: Int64;
+    end;
+
+    record DtId: Free is
+        digest: Int64;
+    end;
+
+    pragma Liquid_Requires(Contract => "digest >= 0");
+    pragma Liquid_Ensures(Contract => "result == digest");
+    function dtGate(id: DtId): Int64;
+end module.

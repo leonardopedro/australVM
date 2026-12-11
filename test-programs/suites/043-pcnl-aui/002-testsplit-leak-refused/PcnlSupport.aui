@@ -1,0 +1,23 @@
+-- UL4 refusal (N6): a pool that can carry the test split is not the pool a
+-- transfer stream may draw from.
+--
+-- `EvidencePool` has no `testSplit` field at all. That is the prohibition
+-- expressed as a type rather than as a checked condition: there is no value of
+-- this shape whose test-split count could be cleared, so an implementation
+-- returning the wider `SupportPool` (`../unfer/prob_kernel/src/usmk.rs`'s
+-- `TransferPool`, whose Rust constructor refuses the tag) does not satisfy
+-- this interface. The body below is that implementation, and the compiler
+-- refuses it.
+module PcnlSupport is
+    """
+    The evidence pool: train, unlabelled and OOD counts. No test split.
+    """
+    record EvidencePool: Free is
+        train: Int64;
+        unlabeled: Int64;
+        ood: Int64;
+    end;
+
+    pragma Liquid_Requires(Contract => "train > 0");
+    function admitTrain(train: Int64): EvidencePool;
+end module.

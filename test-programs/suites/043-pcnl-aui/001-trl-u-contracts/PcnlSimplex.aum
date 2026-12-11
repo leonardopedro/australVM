@@ -1,0 +1,23 @@
+module body PcnlSimplex is
+    """
+    The constructor records what it was given: the simplex law is the
+    requirement, so a caller that has not established `numeratorSum == den` has
+    no `ProbVec` to pass on.
+    """
+    record ProbVec: Free is
+        entries: Int64;
+        numeratorSum: Int64;
+        den: Int64;
+    end;
+
+    pragma Liquid_Requires(Contract => "entries > 0 && den > 0 && numeratorSum == den");
+    function simplex(entries: Int64, numeratorSum: Int64, den: Int64): ProbVec is
+        return ProbVec(entries => entries, numeratorSum => numeratorSum, den => den);
+    end;
+
+    pragma Liquid_Requires(Contract => "tvNum >= 0 && tvDen > 0 && klNum >= 0 && klDen > 0 && 2 * tvNum * tvNum * klDen <= klNum * tvDen * tvDen");
+    pragma Liquid_Ensures(Contract => "result == klNum");
+    function klBound(tvNum: Int64, tvDen: Int64, klNum: Int64, klDen: Int64): Int64 is
+        return klNum;
+    end;
+end module body.

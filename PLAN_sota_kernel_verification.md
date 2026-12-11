@@ -1225,14 +1225,14 @@ the artifact, so `mm0-c` checks them too.
   against the evidence, and the counter is `scripts/check-census` — the numbers
   below are its output on this tree, not a hand count. It runs in CI on every
   push and pull request (`build-and-test.yml`'s `census` job), so a `check` that
-  lands without this paragraph moving fails the run. Of 412 `check` statements,
-  255 distinct texts remain once a trailing count parenthetical (`($n name(s))`,
+  lands without this paragraph moving fails the run. Of 414 `check` statements,
+  257 distinct texts remain once a trailing count parenthetical (`($n name(s))`,
   `($_w3_rows row(s), …)`, `(9 structural / 0 grounded)`) is dropped: it reports a
-  number, not a different claim. 30 of those 255 have a measured perturbed-tree
+  number, not a different claim. 30 of those 257 have a measured perturbed-tree
   run (`probes.tsv`, one whole-gate run each; a row may name a `gap` line or a
   per-artifact name rather than one of the 243 texts verbatim, which is why the
   row count is not the covered count), and   `scripts/check-census` reports
-  90 distinct texts with neither: `scripts/check-census -v` names them and they
+  92 distinct texts with neither: `scripts/check-census -v` names them and they
   are the CI, GPU, distributed-trace, proof-chain, LFI, bridging and packaging
   checks added by later plans, which this table has not absorbed. The count is
   quoted rather than rounded to zero because a check this table does not name is

@@ -1,0 +1,23 @@
+{
+  "module": "PcnlSwa",
+  "kind": "Type Error",
+  "text": [
+    { "type": "text", "content": "Expected a value of type " },
+    { "type": "type", "content": "BasinId" },
+    { "type": "text", "content": ", but got a value of type " },
+    { "type": "type", "content": "Window" },
+    { "type": "text", "content": "." }
+  ],
+  "span": {
+    "filename": "test-programs/suites/043-pcnl-aui/004-unaligned-swa-refused/PcnlSwa.aum",
+    "startp": { "line": 27, "column": 8 },
+    "end": { "line": 27, "column": 35 }
+  },
+  "context": [
+    [ 25, "    -- types." ],
+    [ 26, "    function sweep(b: BasinId, w: Window): SwaAverage is" ],
+    [ 27, "        return average(w, b, 1, 1);" ],
+    [ 28, "    end;" ],
+    [ 29, "end module body." ]
+  ]
+}

@@ -1,0 +1,17 @@
+module body PcnlSupport is
+    -- The implementation keeps the wide shape, what `usmk::TransferPool` is
+    -- before `admit` has refused a `TestSplit` tag. The interface has no field
+    -- for that count, so this is the leak the fixture exists to show is
+    -- unspellable: the return type differs.
+    record SupportPool: Free is
+        train: Int64;
+        unlabeled: Int64;
+        ood: Int64;
+        testSplit: Int64;
+    end;
+
+    pragma Liquid_Requires(Contract => "train > 0");
+    function admitTrain(train: Int64): SupportPool is
+        return SupportPool(train => train, unlabeled => 0, ood => 0, testSplit => 0);
+    end;
+end module body.

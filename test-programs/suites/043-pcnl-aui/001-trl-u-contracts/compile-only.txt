@@ -1,0 +1,2 @@
+Three interface/body pairs plus the simplex, with no entrypoint: the packet
+is the contract surface, so there is nothing to run.

@@ -1,0 +1,24 @@
+module body PcnlSupport is
+    """
+    The pool constructor is the whole implementation: the requirements are the
+    contract, and the record it returns is exactly the Rust `TransferPool`'s
+    two fields after `admit` has accepted them.
+    """
+    record SupportPool: Free is
+        train: Int64;
+        unlabeled: Int64;
+        ood: Int64;
+        testSplit: Int64;
+        adaptationFrozen: Bool;
+    end;
+
+    pragma Liquid_Requires(Contract => "train >= 0 && unlabeled >= 0 && ood >= 0 && testSplit >= 0 && testSplit == 0 && adaptationFrozen == true");
+    function admit(train: Int64, unlabeled: Int64, ood: Int64, testSplit: Int64, adaptationFrozen: Bool): SupportPool is
+        return SupportPool(train => train, unlabeled => unlabeled, ood => ood, testSplit => testSplit, adaptationFrozen => adaptationFrozen);
+    end;
+
+    pragma Liquid_Requires(Contract => "train > 0 && testSplit == 0 && adaptationFrozen == true");
+    function admitTrain(train: Int64, testSplit: Int64, adaptationFrozen: Bool): SupportPool is
+        return SupportPool(train => train, unlabeled => 0, ood => 0, testSplit => testSplit, adaptationFrozen => adaptationFrozen);
+    end;
+end module body.

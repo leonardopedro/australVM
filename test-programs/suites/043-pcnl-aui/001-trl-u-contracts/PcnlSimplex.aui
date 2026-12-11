@@ -1,0 +1,35 @@
+-- UL4: the PCNL probability surface — `usmk::ProbVec`, the TRL-U `ProbVec[K]`
+-- sort (`../unfer/prob_kernel/src/usmk.rs`, `whyml::TrlUKind::ProbVec`).
+--
+-- The sort is not "a vector of numbers": it is a vector of *nonnegative*
+-- entries over one common denominator that sums to that denominator exactly.
+-- Both halves are stated here, in the integer form the Why3 leg emits, so a
+-- caller cannot hand over a histogram that lost a little mass to rounding and
+-- call it a distribution. `den > 0` is separate because a zero denominator
+-- makes the sum vacuous.
+--
+-- `klBound` is the Pinsker consequence the ensemble diagnostics rely on
+-- (`usmk::ProbVec::pinsker_holds`): `2 * tv * tv <= klNum / klDen`. It is a
+-- *requirement* rather than a postcondition — the bound is what a caller must
+-- have established about its two distributions before a return bound may lean
+-- on it.
+module PcnlSimplex is
+    """
+    The simplex face of a PCNL distribution, exact and integer-stated.
+    """
+    record ProbVec: Free is
+        """
+        `K` nonnegative numerators over the common denominator `den`.
+        """
+        entries: Int64;
+        numeratorSum: Int64;
+        den: Int64;
+    end;
+
+    pragma Liquid_Requires(Contract => "entries > 0 && den > 0 && numeratorSum == den");
+    function simplex(entries: Int64, numeratorSum: Int64, den: Int64): ProbVec;
+
+    pragma Liquid_Requires(Contract => "tvNum >= 0 && tvDen > 0 && klNum >= 0 && klDen > 0 && 2 * tvNum * tvNum * klDen <= klNum * tvDen * tvDen");
+    pragma Liquid_Ensures(Contract => "result == klNum");
+    function klBound(tvNum: Int64, tvDen: Int64, klNum: Int64, klDen: Int64): Int64;
+end module.

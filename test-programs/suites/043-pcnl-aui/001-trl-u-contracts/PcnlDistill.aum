@@ -1,0 +1,44 @@
+module body PcnlDistill is
+    """
+    Each constructor returns the record its requirements admitted. `certify`
+    exists so that a caller has to name the spread it is certifying: the
+    mean-only shape has no field to pass here.
+    """
+    record VectorTarget: Free is
+        dim: Int64;
+        spreadNum: Int64;
+        spreadDen: Int64;
+    end;
+
+    record MeanTarget: Free is
+        dim: Int64;
+    end;
+
+    record SpreadCert: Free is
+        dim: Int64;
+        spreadNum: Int64;
+        spreadDen: Int64;
+    end;
+
+    pragma Liquid_Requires(Contract => "dim > 0 && spreadDen > 0 && spreadNum > 0");
+    function vectorTarget(dim: Int64, spreadNum: Int64, spreadDen: Int64): VectorTarget is
+        return VectorTarget(dim => dim, spreadNum => spreadNum, spreadDen => spreadDen);
+    end;
+
+    pragma Liquid_Requires(Contract => "dim > 0");
+    function meanTarget(dim: Int64): MeanTarget is
+        return MeanTarget(dim => dim);
+    end;
+
+    pragma Liquid_Requires(Contract => "spreadNum > 0 && spreadDen > 0");
+    pragma Liquid_Ensures(Contract => "result == spreadNum");
+    function certify(dim: Int64, spreadNum: Int64, spreadDen: Int64): SpreadCert is
+        return SpreadCert(dim => dim, spreadNum => spreadNum, spreadDen => spreadDen);
+    end;
+
+    pragma Liquid_Requires(Contract => "spreadNum > 0 && spreadDen > 0");
+    pragma Liquid_Ensures(Contract => "result == spreadNum");
+    function spreadUpper(spreadNum: Int64, spreadDen: Int64): Int64 is
+        return spreadNum;
+    end;
+end module body.

@@ -1,0 +1,131 @@
+#!/usr/bin/env bash
+# mutation control — each selftest must go red when the script it pins moves.
+#
+# `scripts/ci-logs-selftest` and `scripts/check-census-selftest` pin text and
+# exit statuses of scripts that are edited by hand, so a pin that no longer
+# measures anything passes exactly as quietly as one that still does. This
+# control mutates a scratch *copy* of each pinned script (never the tree) and
+# requires the selftest to fail, which is the one observation a passing selftest
+# cannot make about itself.
+#
+# Every family also runs its selftest against an unmutated copy first: mutations
+# are applied to a staged root, and if that staging broke the harness the
+# selftest would be red for the wrong reason. A mutation whose pattern does not
+# match is reported as a failure too — a control that applies nothing measures
+# nothing. The two selftests read `CI_LOGS_SELFTEST_ROOT` /
+# `CHECK_CENSUS_SELFTEST_ROOT` for exactly this.
+#
+# Cases:
+#   ci-logs/jobs-stop      `jobs_of` returns after page 1 — the two-page table
+#                          must lose its page-2 job.
+#   ci-logs/total-count    the stop is off by one (`>` not `>=`) — a list that
+#                          already holds `total_count` jobs must still ask for
+#                          the page that is absent.
+#   census/annotation      the drift annotation is reworded — its exact text is
+#                          the whole annotation the `census` job prints.
+#   census/exit            the drift exit becomes 0 — a drifted quote must fail
+#                          the job, not pass it silently.
+#   census/distinct-quote  the distinct-texts quote is dropped from `want` —
+#                          the selftest's second quote case must go unannounced.
+#
+# Exit 0 = every mutation was caught and every control run was green;
+# 1 = a mutation survived, a control run was red, or a mutation did not apply;
+# 2 = python3 is absent, which `verify-invariants` reports as an explained gap.
+set -u
+
+here="$(cd "$(dirname "$0")" && pwd)"
+repo_root="$(cd "$here/.." && pwd)"
+
+for tool in python3 mktemp cp; do
+    if ! command -v "$tool" >/dev/null 2>&1; then
+        echo "mutation-control: $tool is not on PATH" >&2
+        exit 2
+    fi
+done
+
+tmp="$(mktemp -d)"
+trap 'rm -rf "${tmp:-}"' EXIT
+fails=0
+caught=0
+fail() { echo "mutation-control: $*" >&2; fails=$((fails + 1)); }
+
+mutate() { # mutate <file> <old> <new> <label>; exactly one occurrence
+    python3 - "$1" "$2" "$3" <<'PY'
+import sys
+path, old, new = sys.argv[1:4]
+text = open(path).read()
+if text.count(old) != 1:
+    sys.exit(f"the pattern occurs {text.count(old)} time(s), wanted exactly 1")
+open(path, "w").write(text.replace(old, new, 1))
+PY
+}
+
+ci_root() { # ci_root <dir>
+    mkdir -p "$1/scripts"
+    cp "$repo_root/scripts/ci-logs" "$1/scripts/ci-logs"
+}
+
+ci_case() { # ci_case <label> <old> <new>
+    local label="ci-logs/$1" dir="$tmp/ci-$1" rc=0
+    ci_root "$dir"
+    mutate "$dir/scripts/ci-logs" "$2" "$3" \
+        || { fail "$label: the mutation did not apply"; return; }
+    env CI_LOGS_SELFTEST_ROOT="$dir" bash "$repo_root/scripts/ci-logs-selftest" \
+        >"$tmp/log" 2>&1 || rc=$?
+    [ "$rc" = 1 ] || fail "$label: the selftest exited $rc, wanted 1 ($(tail -1 "$tmp/log"))"
+    [ "$rc" = 1 ] && caught=$((caught + 1))
+}
+
+census_root() { # census_root <dir>: the four inputs the selftest stages
+    mkdir -p "$1/scripts" "$1/docs/data/w3"
+    cp "$repo_root/scripts/check-census" "$1/scripts/check-census"
+    cp "$repo_root/scripts/verify-invariants" "$1/scripts/verify-invariants"
+    cp "$repo_root/PLAN_sota_kernel_verification.md" \
+        "$1/PLAN_sota_kernel_verification.md"
+    cp "$repo_root/docs/data/w3/probes.tsv" "$1/docs/data/w3/probes.tsv"
+}
+
+census_case() { # census_case <label> <old> <new>
+    local label="census/$1" dir="$tmp/census-$1" rc=0
+    census_root "$dir"
+    mutate "$dir/scripts/check-census" "$2" "$3" \
+        || { fail "$label: the mutation did not apply"; return; }
+    env CHECK_CENSUS_SELFTEST_ROOT="$dir" \
+        bash "$repo_root/scripts/check-census-selftest" >"$tmp/log" 2>&1 || rc=$?
+    [ "$rc" = 1 ] || fail "$label: the selftest exited $rc, wanted 1 ($(tail -1 "$tmp/log"))"
+    [ "$rc" = 1 ] && caught=$((caught + 1))
+}
+
+# --- the control: the staged, unmutated copies must be green ---------------
+rc=0
+ci_root "$tmp/ci-plain"
+env CI_LOGS_SELFTEST_ROOT="$tmp/ci-plain" bash "$repo_root/scripts/ci-logs-selftest" \
+    >"$tmp/log" 2>&1 || rc=$?
+[ "$rc" = 0 ] || fail "ci-logs/plain: the staged copy is red, so a mutation's red is not the pin ($(tail -1 "$tmp/log"))"
+
+rc=0
+census_root "$tmp/census-plain"
+env CHECK_CENSUS_SELFTEST_ROOT="$tmp/census-plain" \
+    bash "$repo_root/scripts/check-census-selftest" >"$tmp/log" 2>&1 || rc=$?
+[ "$rc" = 0 ] || fail "census/plain: the staged copy is red, so a mutation's red is not the pin ($(tail -1 "$tmp/log"))"
+
+# --- ci-logs: pagination and its stop condition ----------------------------
+ci_case jobs-stop 'page += 1' 'return jobs'
+ci_case total-count \
+    'len(jobs) >= data.get("total_count", 0)' \
+    'len(jobs) > data.get("total_count", 0)'
+
+# --- check-census: the annotation, the drift exit, the second quote --------
+census_case annotation \
+    'the plan does not quote the measured census' \
+    'the plan disagrees with the measured census'
+census_case exit '    sys.exit(1)' '    sys.exit(0)'
+census_case distinct-quote \
+    '    f"{len(distinct)} distinct texts",' \
+    '    # the distinct-texts quote is no longer checked'
+
+if [ "$fails" -ne 0 ]; then
+    echo "mutation-control: $fails case(s) regressed" >&2
+    exit 1
+fi
+echo "mutation-control: 5 mutation(s) caught, 2 unmutated control(s) green"

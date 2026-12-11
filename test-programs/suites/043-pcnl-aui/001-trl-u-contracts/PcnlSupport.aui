@@ -1,0 +1,39 @@
+-- UL4: the PCNL evidence-provenance surface (`../unfer/pcnl/src/`).
+--
+-- The pool a transfer stream may draw from is `usmk::TransferPool`: a set of
+-- support tags and the fact that adaptation was frozen before the stream
+-- opened. Both are *requirements* here rather than prose in a docstring,
+-- because each is a way the evidence can be contaminated:
+--
+--   * `testSplit == 0` is N6's disjointness rule. A pool that has seen the
+--     test split can no longer be evidence about a policy's generalization,
+--     and the Rust constructor refuses it (`UsmkError::TestSplitLeak`) rather
+--     than down-weighting it.
+--   * `adaptationFrozen` is the other half of the same rule (D0): an
+--     unfrozen adaptation means the pool itself moved under the measurement.
+--
+-- The `SupportTag` names themselves are the `usmk` vocabulary — `Train`,
+-- `UnlabeledPool`, `Ood`, `TestSplit` — carried as counts so the interface can
+-- state the disjointness arithmetic without an enum crossing the ABI.
+module PcnlSupport is
+    """
+    The evidence pool a transfer/reflect stream draws from, with N6's two
+    admissibility requirements stated on the interface.
+    """
+    record SupportPool: Free is
+        """
+        The four support counts of `usmk::SupportTag` and the frozen flag.
+        """
+        train: Int64;
+        unlabeled: Int64;
+        ood: Int64;
+        testSplit: Int64;
+        adaptationFrozen: Bool;
+    end;
+
+    pragma Liquid_Requires(Contract => "train >= 0 && unlabeled >= 0 && ood >= 0 && testSplit >= 0 && testSplit == 0 && adaptationFrozen == true");
+    function admit(train: Int64, unlabeled: Int64, ood: Int64, testSplit: Int64, adaptationFrozen: Bool): SupportPool;
+
+    pragma Liquid_Requires(Contract => "train > 0 && testSplit == 0 && adaptationFrozen == true");
+    function admitTrain(train: Int64, testSplit: Int64, adaptationFrozen: Bool): SupportPool;
+end module.
