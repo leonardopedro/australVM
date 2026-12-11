@@ -1228,7 +1228,7 @@ the artifact, so `mm0-c` checks them too.
   lands without this paragraph moving fails the run. Of 423 `check` statements,
   263 distinct texts remain once a trailing count parenthetical (`($n name(s))`,
   `($_w3_rows row(s), …)`, `(9 structural / 0 grounded)`) is dropped: it reports a
-  number, not a different claim. 31 of those 263 have a measured perturbed-tree
+  number, not a different claim. 35 of those 263 have a measured perturbed-tree
   run (`probes.tsv`, one whole-gate run each; a row may name a `gap` line or a
   per-artifact name rather than one of the 263 texts verbatim, which is why the
   row count is not the covered count), and   `scripts/check-census` reports
