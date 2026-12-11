@@ -81,7 +81,7 @@ term uextend__i8__r_i64 (a: val): op;   -- 32 use(s), 1 operand(s), 1 result(s)
 -- content and pinned by digest — the same four artifacts `mm0/isa.mm0`
 -- cites for `linear`/`typed`/`in_bounds`, plus the ISA model the CLIF
 -- step has to refine into:
--- cites: mm0/isa.mm0 sha256=61eebfc3b3d19ff254940394f6ea1ef71c618daf399ce8f920b036018f261c66
+-- cites: mm0/isa.mm0 sha256=0982071a473f944a637ba791ede29ccbd85a5323ab3c682d738ed3816acd94a3
 -- cites: mm0/linearity_certificate.mm0 sha256=376c077d1ed4cb4d5b222e956e65b115028beb83a2557749d2c830b737bcecb8
 -- cites: mm0/layout_certificate.mm0 sha256=c5b6a09256f045a0066bb7f053caec38740fff8ab1d2ee8689c7691f8db80563
 -- cites: mm0/flux1d_certificate.mm0 sha256=d76c1792d96b6905140d1a08cd621dbea5b8a210b15de62a5e64356e863844c8
