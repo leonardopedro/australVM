@@ -30,6 +30,13 @@ twin-prime rule, and its `primePairs.hs` row asks for the same on the
 `(p, p+6)` rule at 50 and 128 results. `tp_scale_*` and `sp_*` measure them,
 and this script compares each demand with the count the plan states, so the
 plan's figures are pins rather than prose.
+
+PLAN_egison.md's E4 ports B9b's Fock consumers onto the library. The runners
+encode an operator as `position * 64 + mode * 2 + op` and the application
+rewrite (swap the first violation, delete an equal-mode pair, contract a
+multiset pair) stays in the caller; the ordered events are `normalOrder'` and
+`wickContractions` transcribed, so a ported consumer is checked against the
+same oracle as the rules it consumes.
 """
 
 import os
@@ -292,6 +299,80 @@ def expected_unordered():
     return aggregate(values)
 
 
+def fold_events(events):
+    """The event-stream fold the Fock runners use (`h*131 + value`)."""
+    total = 0
+    for value in events:
+        total = (total * 131 + value) % MODULUS
+    return total
+
+
+def normal_order_events(codes):
+    """B9b's `normalOrder'`: delta term first when the modes match, then the
+    swapped string. A normal-ordered term appends coefficient, codes, 100."""
+    events = []
+
+    def visit(ops):
+        position = None
+        for i in range(len(ops) - 1):
+            if ops[i] % 2 == 0 and ops[i + 1] % 2 == 1:
+                position = i
+                break
+        if position is None:
+            events.extend([1] + list(ops) + [100])
+            return
+        m1, m2 = ops[position] // 2, ops[position + 1] // 2
+        if m1 == m2:
+            visit(ops[:position] + ops[position + 2:])
+        visit(
+            ops[:position]
+            + [ops[position + 1], ops[position]]
+            + ops[position + 2:]
+        )
+
+    visit(list(codes))
+    return events
+
+
+def wick_events(codes):
+    """B9b's `wickContractions`: every ordered (Annihilate, Create) pair in
+    multiset-cons order, with its delta and its residual operator string."""
+    events = []
+    for i in range(len(codes)):
+        for j in range(len(codes)):
+            if i == j:
+                continue
+            if codes[i] % 2 == 0 and codes[j] % 2 == 1:
+                lo, hi = min(i, j), max(i, j)
+                remaining = [codes[k] for k in range(len(codes)) if k not in (lo, hi)]
+                delta = 1 if codes[i] // 2 == codes[j] // 2 else 0
+                events.extend([i, j, delta] + remaining + [100])
+    return events
+
+
+def poker_rows(hand, limit):
+    """B9b's `pokerHands`, bounded to the requested prefix."""
+    rows = [
+        (hand[i], hand[j])
+        for i in range(len(hand))
+        for j in range(len(hand))
+        if i != j
+    ]
+    return rows[:limit]
+
+
+def unordered_rows(values):
+    """B9b's `unorderedPairs`: (min, max) then `nub` in first-occurrence order."""
+    rows = []
+    for i in range(len(values)):
+        for j in range(len(values)):
+            if i != j:
+                pair = (min(values[i], values[j]), max(values[i], values[j]))
+                if pair not in rows:
+                    rows.append(pair)
+    return rows
+
+
 def expected_duplicate():
     seq = [1, 1, 2]
     pairs = [
@@ -382,6 +463,38 @@ CASES = [
             ("tp_scale", fold_checksum(twin_prefix(50)[0])),
             ("tp_scale_demand", twin_prefix(50)[1]),
             ("tp_scale_alloc", 0),
+        ],
+    ),
+    (
+        "ListPairs",
+        "FockOrderRunner",
+        [
+            # B9b's normal-order scan. `fo_guard_later` is the post-match guard
+            # case: A1 C2 fails the equal-mode test and A3 C3 later passes it.
+            ("fo_hamiltonian", fold_events(normal_order_events([2, 3, 4, 5]))),
+            ("fo_guard", fold_events(normal_order_events([2, 5]))),
+            ("fo_guard_later", fold_events(normal_order_events([2, 5, 6, 7]))),
+            ("fo_empty", fold_events(normal_order_events([]))),
+        ],
+    ),
+    (
+        "MultisetPairs",
+        "FockPairsRunner",
+        [
+            ("fp_wick", fold_events(wick_events([2, 3, 4, 5]))),
+            ("fp_wick_guard", fold_events(wick_events([2, 5]))),
+            (
+                "fp_poker",
+                fold_events(
+                    [value for row in poker_rows([1, 2, 3, 4, 5], 10) for value in row]
+                ),
+            ),
+            (
+                "fp_unordered",
+                fold_events(
+                    [value for row in unordered_rows([3, 1, 2, 1]) for value in row]
+                ),
+            ),
         ],
     ),
     (

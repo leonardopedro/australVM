@@ -1,0 +1,6 @@
+module Example.EgisonFockOrderRunner is
+    function fo_hamiltonian(): Int64;
+    function fo_guard(): Int64;
+    function fo_guard_later(): Int64;
+    function fo_empty(): Int64;
+end module.

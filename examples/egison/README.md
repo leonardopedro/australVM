@@ -16,6 +16,8 @@ JIT server drives zero-argument entry functions with `call`.
 | `TwinPrimeRunner` | `TwinPrime` | the nine-row twin-prime prefix over `3, 5, 7, …` under both strategies, its reach, the stride-1 `Limit(1)`, and the plan's first-50 prefix with its demand and allocation counts |
 | `SexyPrimeRunner` | `SexyPrime` | the `(p, p+6)` prefix over the same odd series, its stride-1 `Limit(1)`, and the plan's first-50 and first-128 prefixes with their checksums, demand counts and allocation |
 | `AdjacentPairJit` | `AdjacentPair` | the smallest entry: `checksum()` on `[1,3,4,6]` is 4584 |
+| `FockOrderRunner` | `ListPairs` | E4: B9b's normal-order scan over `position*64 + mode*2 + op` cells, the cross-mode guard, a later candidate passing it, and the empty string |
+| `FockPairsRunner` | `MultisetPairs` | E4: B9b's Wick contractions, poker pairs and `nub`-deduplicated unordered pairs |
 
 Run everything with:
 
@@ -25,7 +27,18 @@ examples/egison/run.sh
 
 That typechecks all eight rules together, typechecks the minimal entry, and
 then runs `scripts/egison-conformance`, which computes the ordered results in
-Python and compares them with the checksums from eight separate JIT processes.
+Python and compares them with the checksums from ten separate JIT processes.
+
+The two Fock consumers are the E4 port of B9b's Haskell functions. The
+application-level rewrite (swap, delete an equal-mode pair, drop a contracted
+occurrence) and `nub` stay in the caller as the plan requires; the matcher
+supplies the ordered decompositions. GHC is absent on this host, so the
+oracle is the Haskell definitions transcribed into Python, and the pin is
+`scripts/egison-conformance` comparing them with the JIT — not a replay of a
+runnable Sweet Egison binary, which stays a reported gap. One case covers the
+plan's post-match guard requirement: `A1 C2 A3 C3` has its first violation
+fail the equal-mode test and its later one pass it, and both are in the
+ordered event stream.
 
 ## Calling one runner by hand
 
