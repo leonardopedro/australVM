@@ -273,8 +273,21 @@ device), and reconciled with
     allocator returned`, while (b) still passes — the run exercises the allocator
     leg, not the audit wholesale. The audit's refusing
     direction needs an unclamped CLIF function no Austral source can express, so
-    it stays with `cps.rs::sandbox_audit_tests`. The sealed-arena half of (e) is
-    a stated gap (device/termux-app), not a claim.
+    it stays with `cps.rs::sandbox_audit_tests`. Passing (f) alone cannot tell
+    "the leg is enabled" from "the audit stopped refusing" (an audit returning
+    `Ok(())` admits the same store), so the gate also pins all three legs in
+    source: `LFI: the LFI-5001 audit keeps its clamp, allocator and field-offset
+    legs (L5)` requires the clamp recogniser (`Opcode::SelectSpectreGuard`), the
+    allocator conjunct and its wording (`nor a pointer the host`, `allocator
+    returned`), the field-offset bound (`!field_offset_bytes(i64::from(offset))`,
+    `outside the field-offset bound`), the `LFI-5001` refusal itself, and the
+    three behavioural test names. Its control `LFI: the audit-leg pin refuses
+    each removed leg in turn (L5)` writes one scratch copy of `cps.rs` per leg —
+    clamp (`SelectSpectreGuard` → `Iadd`), allocator (`if !clamped`), field offset
+    (`if false`) — plus one with the refusal gone (`return Err(format!`
+    replaced), and requires the pin to fail on each, with the mutation checked
+    as applied. The sealed-arena half
+    of (e) is a stated gap (device/termux-app), not a claim.
   - **L10 stage B (built 2026-12-07):** the Austral-side encoder
     (`Ring.pushDescribe`/`pushPatch` in `examples/lfi-ring`) writes the
     `UI_TAG_DESCRIBE` / `UI_TAG_PATCH` frames into the ring page, and

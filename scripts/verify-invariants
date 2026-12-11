@@ -4659,6 +4659,80 @@ else
     fi
 fi
 
+# L5: the three legs of the `LFI-5001` audit stay enabled — the clamp leg
+# (`select_spectre_guard`, the address the lowering blessed), the allocator leg
+# (`address_comes_from_allocator`, the `au_alloc`/`au_calloc` pointer a record
+# store lands on), and the field-offset bound (`field_offset_bytes`, which keeps
+# a blessed address from stepping past the record). The acceptance case (f)
+# above is the allocator leg's accepting side, and a rewrite to `if !clamped`
+# fails it — but passing (f) alone cannot tell "the leg is enabled" from "the
+# audit stopped refusing": an audit that returned `Ok(())` unconditionally (or
+# one whose clamp arm had been replaced) admits the same store and keeps every
+# L8 line green. The clamp and field-offset legs have no acceptance transcript
+# at all. The pin therefore reads the audit's own body — the three recognisers,
+# the refusal text each leg words, and the `LFI-5001` refusal itself — and
+# requires the three unit tests to still exist by name, because they are the
+# behavioural halves the gate names rather than runs.
+#
+# Like the L2 fuel-site pin, this one carries its own control: one scratch copy
+# per leg with that leg removed, plus one whose refusal is gone, must each fail
+# it, and each mutation must actually have applied, so a pin that could only
+# ever pass is red instead of green.
+_lfi_audit_legs() {
+    local src="$1"
+    local audit
+    audit="$(awk '/^fn audit_sandbox_addresses/,/^}/' "$src")"
+    # Clamp: an access is blessed when it is the sandbox clamp's guard.
+    printf '%s\n' "$audit" | grep -q 'Opcode::SelectSpectreGuard' || return 1
+    # Allocator: the second blessed producer, and the wording that names it.
+    printf '%s\n' "$audit" \
+        | grep -q '!clamped && !address_comes_from_allocator(func, addr, alloc_index, 0)' \
+        || return 1
+    printf '%s\n' "$audit" | grep -q 'nor a pointer the host' || return 1
+    printf '%s\n' "$audit" | grep -q 'allocator returned' || return 1
+    # Field-offset bound: a blessed address does not bless its displacement.
+    printf '%s\n' "$audit" \
+        | grep -q '!field_offset_bytes(i64::from(offset))' || return 1
+    printf '%s\n' "$audit" | grep -q 'outside the field-offset bound' || return 1
+    # The refusal itself.
+    printf '%s\n' "$audit" | grep -q 'LFI-5001: function' || return 1
+    printf '%s\n' "$audit" | grep -q 'return Err(format!' || return 1
+    # The behavioural halves, by name.
+    grep -q 'fn the_sandbox_audit_refuses_an_unclamped_access' "$src" || return 1
+    grep -q 'fn the_sandbox_audit_trusts_the_au_alloc_import_and_no_other_callee' "$src" \
+        || return 1
+    grep -q 'fn the_sandbox_audit_bounds_the_access_immediate_offset' "$src" || return 1
+}
+if _lfi_audit_legs "$_lfi_cps_src"; then
+    check "LFI: the LFI-5001 audit keeps its clamp, allocator and field-offset legs (L5)" true
+else
+    check "LFI: the LFI-5001 audit keeps its clamp, allocator and field-offset legs (L5)" false
+fi
+_lfi_audit_probe="$(mktemp -d)"
+sed 's/Opcode::SelectSpectreGuard/Opcode::Iadd/' \
+    "$_lfi_cps_src" > "$_lfi_audit_probe/clamp-removed.rs"
+sed 's/!clamped && !address_comes_from_allocator(func, addr, alloc_index, 0)/!clamped/' \
+    "$_lfi_cps_src" > "$_lfi_audit_probe/allocator-removed.rs"
+sed 's/if !field_offset_bytes(i64::from(offset))/if false/' \
+    "$_lfi_cps_src" > "$_lfi_audit_probe/field-bound-removed.rs"
+sed 's/return Err(format!/return Ok(()); \/\/ drifted/' \
+    "$_lfi_cps_src" > "$_lfi_audit_probe/refusal-removed.rs"
+_lfi_audit_rejected=""
+for _lfi_mutant in clamp-removed allocator-removed field-bound-removed refusal-removed; do
+    if cmp -s "$_lfi_cps_src" "$_lfi_audit_probe/$_lfi_mutant.rs"; then
+        _lfi_audit_rejected="$_lfi_mutant: the mutation did not apply"
+    elif _lfi_audit_legs "$_lfi_audit_probe/$_lfi_mutant.rs"; then
+        _lfi_audit_rejected="$_lfi_mutant: the pin still held"
+    fi
+    [ -z "$_lfi_audit_rejected" ] || break
+done
+rm -rf "$_lfi_audit_probe"
+if [ -n "$_lfi_audit_rejected" ]; then
+    echo "  [detail] $_lfi_audit_rejected" >&2
+fi
+check "LFI: the audit-leg pin refuses each removed leg in turn (L5)" \
+    test -z "$_lfi_audit_rejected"
+
 # L12 (stage A): a module's GPU batch is a *description* admitted against an
 # artifact this host validated, with no device involved. The ordering pin is the
 # load-bearing one: `Artifacts::admit` must run `validate_wgsl` (Naga plus the
