@@ -4659,6 +4659,62 @@ else
     fi
 fi
 
+# L8: the acceptance line above rests on `scripts/lfi-acceptance` running six
+# transcripts, and a script that quietly lost one of them still exits 0 on the
+# rest — the gate would keep printing a green (a)–(f) line over five cases. The
+# pin reads the script for each transcript's own pass line and for the marker
+# that makes it that case: (b) the `LFI-2001` refusal, (d) `__sandbox_load`,
+# (e) the worker's `LFI-700x` and the staged-worker run, (f) `__record_new` and
+# the `LFI-5001` wording. The gate still *runs* the script for the verdict; this
+# only keeps the verdict's subject from shrinking under it.
+#
+# Like the audit-leg pin below, the control removes one marker per mutant —
+# (a)'s pass line, (b)'s `LFI-2001`, (d)'s clamp call, (f)'s allocator call —
+# and requires the pin to fail on each, with the mutation checked as applied.
+_lfi_accept_transcripts() {
+    local src="$1"
+    grep -q 'L8(a) a real workload executes' "$src" || return 1
+    grep -q 'L8(b) a forbidden symbol is refused at L1' "$src" || return 1
+    grep -q 'LFI-2001' "$src" || return 1
+    grep -q 'L8(c) a fuel overrun is killed' "$src" || return 1
+    grep -q 'L8(d) an out-of-arena read is clamped by __sandbox_load' "$src" || return 1
+    grep -q 'L8(e) the entry runs in the exec' "$src" || return 1
+    grep -q 'LFI-700' "$src" || return 1
+    grep -q 'L8(f) a checked record store passes the address audit' "$src" || return 1
+    grep -q 'allocated through something other than __record_new' "$src" || return 1
+    grep -q 'LFI-5001' "$src" || return 1
+}
+if _lfi_accept_transcripts "$repo_root/scripts/lfi-acceptance"; then
+    check "LFI: the L8 acceptance script still runs its six transcripts (L8)" true
+else
+    check "LFI: the L8 acceptance script still runs its six transcripts (L8)" false
+fi
+_lfi_accept_probe="$(mktemp -d)"
+_lfi_accept_src="$repo_root/scripts/lfi-acceptance"
+sed 's/L8(a) a real workload executes/L8(a) a real workload runs/' \
+    "$_lfi_accept_src" > "$_lfi_accept_probe/case-a-removed.sh"
+sed 's/LFI-2001/LFI-9999/' \
+    "$_lfi_accept_src" > "$_lfi_accept_probe/case-b-removed.sh"
+sed 's/__sandbox_load/__sandbox_innocent/' \
+    "$_lfi_accept_src" > "$_lfi_accept_probe/case-d-removed.sh"
+sed 's/__record_new/__record_old/' \
+    "$_lfi_accept_src" > "$_lfi_accept_probe/case-f-removed.sh"
+_lfi_accept_rejected=""
+for _lfi_mutant in case-a-removed case-b-removed case-d-removed case-f-removed; do
+    if cmp -s "$_lfi_accept_src" "$_lfi_accept_probe/$_lfi_mutant.sh"; then
+        _lfi_accept_rejected="$_lfi_mutant: the mutation did not apply"
+    elif _lfi_accept_transcripts "$_lfi_accept_probe/$_lfi_mutant.sh"; then
+        _lfi_accept_rejected="$_lfi_mutant: the pin still held"
+    fi
+    [ -z "$_lfi_accept_rejected" ] || break
+done
+rm -rf "$_lfi_accept_probe"
+if [ -n "$_lfi_accept_rejected" ]; then
+    echo "  [detail] $_lfi_accept_rejected" >&2
+fi
+check "LFI: the transcript pin refuses a removed transcript in turn (L8)" \
+    test -z "$_lfi_accept_rejected"
+
 # L5: the three legs of the `LFI-5001` audit stay enabled — the clamp leg
 # (`select_spectre_guard`, the address the lowering blessed), the allocator leg
 # (`address_comes_from_allocator`, the `au_alloc`/`au_calloc` pointer a record

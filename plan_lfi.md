@@ -286,7 +286,14 @@ device), and reconciled with
     clamp (`SelectSpectreGuard` → `Iadd`), allocator (`if !clamped`), field offset
     (`if false`) — plus one with the refusal gone (`return Err(format!`
     replaced), and requires the pin to fail on each, with the mutation checked
-    as applied. The sealed-arena half
+    as applied. The acceptance line itself can shrink the same way: a script
+    that lost one of its six transcripts still exits 0 on the rest, so
+    `LFI: the L8 acceptance script still runs its six transcripts (L8)` reads
+    `scripts/lfi-acceptance` for each transcript's pass line and the marker that
+    makes it that case ((b) `LFI-2001`, (d) `__sandbox_load`, (e) the worker's
+    `LFI-700x`, (f) `__record_new` and `LFI-5001`), and its control `LFI: the
+    transcript pin refuses a removed transcript in turn (L8)` removes one marker
+    per mutant and requires the pin to fail on each. The sealed-arena half
     of (e) is a stated gap (device/termux-app), not a claim.
   - **L10 stage B (built 2026-12-07):** the Austral-side encoder
     (`Ring.pushDescribe`/`pushPatch` in `examples/lfi-ring`) writes the
@@ -554,12 +561,28 @@ Done:
   measured in place: making `charge_print_bytes` a no-op fails the aborting
   half (`the print was granted more bytes than the budget pays for`); restored,
   it passes.
+- **The runtime's remaining intrinsics are constant-charge (2026-12-11).**
+  With printing priced by its bytes, what is left in the `au_*` runtime is the
+  host work that does not scale with an argument: `au_exit` formats and writes
+  one diagnostic, and `au_free` returns one system allocation, so each now
+  spends one step *before* it does that work. `au_make_span` keeps paying
+  through `au_alloc`, which charges the 16-byte box it allocates; a null or
+  arena-owned `au_free` hands nothing back and is not charged. Measured by
+  `cps_tests::a_constant_charge_intrinsic_pays_exactly_one_step`: each of the
+  three is re-exec'd as a child at a budget of 0 (the abort must land inside
+  the intrinsic, before its work) and at 1 (it must finish), so an integer
+  charge is pinned at exactly one from both sides — no charge lets the first
+  half return, a charge of two aborts the second. Negative control measured in
+  place: replacing both charges with `global_fuel_charge(0)` fails the
+  aborting half on `au_exit` (`overflow must abort, not return a wrapped
+  value`, with the diagnostic already printed); restored, it passes.
 - **Both metering sites are pinned to the one symbol (2026-12-10).**
   `verify-invariants` requires `emit_fuel_step` (the loop back edge and
   self-tail restart) to route through `emit_global_fuel_step`, the only place
   `"au_fuel_step"` is declared, with at least two call sites emitting it,
-  `emit_host_work_charge` to declare `"au_fuel_charge"`, and every print body
-  to charge through `charge_print_bytes` —
+  `emit_host_work_charge` to declare `"au_fuel_charge"`, every print body to
+  charge through `charge_print_bytes`, and `au_exit`/`au_free` to charge their
+  one step —
   `LFI: the loop-turn and call steps both spend the shared au_fuel_step (L2)`.
   The pin is a comparison: a scratch copy whose loop-turn wrapper leaves the
   shared emitter must fail it (`LFI: the fuel-site pin refuses a loop turn that
@@ -571,7 +594,12 @@ Done:
   loaded library does not contain. `check-bridge-fresh` only guards a link;
   the gate is also run by hand, and the comparison is skipped when
   `AUSTRALVM_LFI_CPS_SRC` points at a scratch copy (whose fresh mtime says
-  nothing about the loaded bridge).
+  nothing about the loaded bridge). A normal run only takes the green
+  direction, so the gate also exercises the refusal in both directions —
+  `LFI: the stale-bridge pin names a newer source and accepts a current bridge
+  (L2)` stamps a scratch pair (a bridge older than its sources must name the
+  newer one; a bridge newer than both must name nothing), and a comparison
+  that never fired or one that fired on a current bridge fails it.
 - **The control sweep holds on the metered lowering (2026-12-10).**
   `make drift-controls` at `ea869ef1e`, in a detached worktree so no concurrent
   session could move the bridge under it: `w3-drift-controls: 19 case(s) held
