@@ -2599,6 +2599,12 @@ digests for `musl` and `busybox` *did* match, which is the same finding from the
 other side — those two trees are the chain's own compilers' output over the
 same sources. Run 12, `--non-reference-host`, was green.
 
+The `stored output` column is now owed a re-measurement: `JOBS` left the
+derivation key (§11.8, `avm_exec::NON_IDENTITY_ENV`), so every manifest
+identity moves even though no tree digest does. Only the reference host can
+compute the new values, and the checker asserts this table there alone, so it
+keeps the old numbers with that reason rather than a guess.
+
 All four tree digests are the same at every `--work` root, not just across a
 rebuild at the same one. tcc, musl and hello had named their build or
 `musl-gcc` prefix in generated files (`tcc` embeds `$out/lib/tcc`,
@@ -3427,6 +3433,20 @@ came out of the run:
   roots and the content-addressed store so the first root must build, records
   both reports, and runs `pkg-chain-report-check --non-reference-host` on the
   pair.
+- Why `bootstrap_seed`'s stored digest moved between two fresh-store runs with
+  the same tree: `JOBS` is passed as `--env`, and `derivation_hash` covers
+  every `env_vars` entry, so `--jobs 6` and the default `4` are two cells.
+  Measured on a one-stage plan: `JOBS=4` and `JOBS=6` give one `tree_digest`
+  (`2940aefd…`) and two `stored_digest`s (`78e48f34…` / `b6883026…`). The
+  archive is canonical, so this is the key and not the bytes. Decided:
+  `JOBS` is not an input. `avm_exec::NON_IDENTITY_ENV` names it, and
+  `BuildSpec::derivation_hash` leaves it out while `build` still exports it
+  to the stage, so rebuilding at another width hydrates the cell the same
+  inputs produced instead of addressing a new one. Pinned by
+  `changing_parallelism_reuses_the_stage` (a plan-level `env_vars` entry is
+  still hashed, so the filter is `JOBS` and not the environment), and
+  `make chain-pair` pins `JOBS` (`CHAIN_JOBS`, default 4) so a repeat run is
+  the same experiment even though its address no longer depends on it.
 
 One deviation, measured rather than assumed: the chain keeps **one** prefix
 (`target/pkg-prefix`) across its two work roots instead of `<work>/prefix`.

@@ -473,6 +473,7 @@ test-locked: test-drift-locked $(BIN) | check-bridge-fresh stage-bridge
 # two prefixes is refused (§11.5).
 #   make chain-pair                                   # work-a then work-b
 #   make chain-pair CHAIN_WORK_ROOT=/tmp/chain        # elsewhere
+#   make chain-pair CHAIN_JOBS=6                      # more compilers, same cells
 # `--non-reference-host` is right here for the same reason it is right on any
 # non-reference runner: the pinned digest table names the reference host's
 # compiler, and stages 1 and 4 embed host-built bytes.
@@ -482,14 +483,18 @@ test-locked: test-drift-locked $(BIN) | check-bridge-fresh stage-bridge
 # hydrate and the checker would refuse the pair ("the first root reused a
 # manifest instead of building"). The store is content-addressed and rebuilt
 # from the pinned tarballs, so clearing it loses nothing but time.
+# `JOBS` is pinned so repeated runs are the same experiment: the chain still
+# exports it to every stage (it is not part of the derivation key, so a width
+# change cannot miss the store), and the pair's two roots agree on it.
 CHAIN_WORK_ROOT ?= target/pkg-chain
+CHAIN_JOBS ?= 4
 CHAIN_REPORT_FLAGS ?= --non-reference-host
 .PHONY: chain-pair
 chain-pair:
 	@rm -rf "$(CHAIN_WORK_ROOT)/work-a" "$(CHAIN_WORK_ROOT)/work-b" target/pkg-store
 	@mkdir -p "$(CHAIN_WORK_ROOT)"
-	@bash -o pipefail -c './scripts/pkg-bootstrap-chain --work "$(CHAIN_WORK_ROOT)/work-a" 2>&1 | tee "$(CHAIN_WORK_ROOT)/chain.log"'
-	@bash -o pipefail -c './scripts/pkg-bootstrap-chain --work "$(CHAIN_WORK_ROOT)/work-b" 2>&1 | tee "$(CHAIN_WORK_ROOT)/chain-b.log"'
+	@JOBS=$(CHAIN_JOBS) bash -o pipefail -c './scripts/pkg-bootstrap-chain --work "$(CHAIN_WORK_ROOT)/work-a" 2>&1 | tee "$(CHAIN_WORK_ROOT)/chain.log"'
+	@JOBS=$(CHAIN_JOBS) bash -o pipefail -c './scripts/pkg-bootstrap-chain --work "$(CHAIN_WORK_ROOT)/work-b" 2>&1 | tee "$(CHAIN_WORK_ROOT)/chain-b.log"'
 	@nix-shell -p python3 --run 'python3 scripts/pkg-chain-report-check "$(CHAIN_WORK_ROOT)/chain.log" "$(CHAIN_WORK_ROOT)/chain-b.log" --write "$(CHAIN_WORK_ROOT)" $(CHAIN_REPORT_FLAGS)'
 
 # ── The bridge crate's Rust suites ─────────────────────────────────────────

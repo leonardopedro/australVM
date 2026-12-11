@@ -48,6 +48,15 @@ use crate::runner::{Runner, RunnerError};
 /// The builder symbol this executor implements.
 pub const STDENV_BUILD: &str = "stdenv.build";
 
+/// Environment entries that steer how a build runs without deciding what it
+/// produces, so they are exported to the stage but left out of
+/// [`BuildSpec::derivation_hash`]. `JOBS` is the one such knob today: it sets
+/// how many compilers run at once, and a canonical archive cannot record that.
+/// Hashing it made `--jobs 6` and the default `4` two cells over the same
+/// inputs, so a rebuild at another width missed the store instead of
+/// hydrating it (measured on the bootstrap chain's `bootstrap_seed`).
+pub const NON_IDENTITY_ENV: &[&str] = &["JOBS"];
+
 /// A build that cannot run, or that ran and could not be addressed.
 #[derive(Debug)]
 pub enum BuildError {
@@ -265,6 +274,9 @@ impl BuildSpec {
     /// inputs at any `--work` root are the same derivation and hydrate the
     /// same output. Host tools outside the spec (the compiler on `PATH`) are
     /// not part of it, which is the same boundary the store's address has.
+    /// Nor is a knob in [`NON_IDENTITY_ENV`]: `JOBS` is exported to the stage
+    /// but does not address it, so changing build parallelism reuses the cell
+    /// the same inputs already produced.
     pub fn derivation_hash(&self) -> String {
         fn field(hasher: &mut blake3::Hasher, bytes: &[u8]) {
             hasher.update(&(bytes.len() as u64).to_le_bytes());
@@ -278,8 +290,13 @@ impl BuildSpec {
         for source in &self.sources {
             field(&mut hasher, source.as_bytes());
         }
-        hasher.update(&(self.env_vars.len() as u64).to_le_bytes());
-        for (key, value) in &self.env_vars {
+        let identity_env: Vec<&(String, String)> = self
+            .env_vars
+            .iter()
+            .filter(|(key, _)| !NON_IDENTITY_ENV.contains(&key.as_str()))
+            .collect();
+        hasher.update(&(identity_env.len() as u64).to_le_bytes());
+        for (key, value) in identity_env {
             field(&mut hasher, key.as_bytes());
             field(&mut hasher, value.as_bytes());
         }
@@ -1912,6 +1929,30 @@ mod tests {
             .unwrap()
             .is_none());
         assert!(store.find_output("demo", "2", &drv).unwrap().is_none());
+    }
+
+    /// Parallelism is not an input: the same stage at `JOBS=4` and `JOBS=6`
+    /// addresses one cell, so a rebuild at another width hydrates what the
+    /// first produced. A variable no stage ignores still separates cells, so
+    /// the filter is `JOBS` and not the whole environment.
+    #[test]
+    fn changing_parallelism_reuses_the_stage() {
+        let spec = build_spec(": > \"$out/hello\"\n");
+        let mut wide = spec.clone();
+        wide.env_vars.push(("JOBS".into(), "6".into()));
+        assert_eq!(
+            spec.derivation_hash(),
+            wide.derivation_hash(),
+            "JOBS must not address a derivation"
+        );
+
+        let mut flags = spec.clone();
+        flags.env_vars.push(("CFLAGS".into(), "-O2".into()));
+        assert_ne!(
+            spec.derivation_hash(),
+            flags.derivation_hash(),
+            "an input the script reads must still address it"
+        );
     }
 
     #[test]

@@ -3946,7 +3946,8 @@ fn cmd_build_chain(ctx: &Ctx, args: &[String]) -> Result<String, String> {
         // instead of running the script. The hash covers the sources (a
         // dependency's stored output is one), the env, the stage script and
         // the support files that script can call, so editing any of them
-        // rebuilds.
+        // rebuilds. A knob in `avm_exec::NON_IDENTITY_ENV` (`JOBS`) is
+        // exported but not hashed: parallelism does not change the archive.
         let drv_hash = spec.derivation_hash();
         let found = avm_exec::BuildStore::find_output(&store, &spec.name, &spec.version, &drv_hash)
             .map_err(|e| format!("`{name}`: {e}"))?;

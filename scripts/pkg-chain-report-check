@@ -51,6 +51,12 @@ PINNED_TREES = {
     "busybox": "c383ab38a26fa441231324e258854fead61632ca92b0042a0b919ed9ebc492c2",
     "hello": "f05a2d87d990a0c3847ca7da097598aa868f3fd3714908f69bab8956694f351e",
 }
+# Owed a re-measurement on the reference host: these were taken while
+# `JOBS` was part of the derivation key. It is not any more
+# (`avm_exec::NON_IDENTITY_ENV`), so every `stored_digest` moves even though no
+# tree does. Only that host can produce the new values (the key carries its
+# `AVM_HOSTCC` paths), and the workflows assert this table only on it, so the
+# old numbers stay with their reason instead of being guessed.
 PINNED_STORED = {
     "bootstrap_seed": "7e0c14c3ff9d07c01aa27d3be5904948104834369f13375d5c131967c34e38ee",
     "musl": "2449b5a6add204217c477dc164c55afb1e4f76eb274874e6f3170edf5e72a80c",

@@ -1056,7 +1056,14 @@ shell, so the `nix-shell -p python3 --run …` wrapper is part of each command:
   with no root copy: `157 passed, 8 explained gap(s), 0 failed` in 197 s.
 - Entry points outside `scripts/`: the `Makefile` (`make all` / `make test` /
   `make test-suite` / `make test-drift` / `make test-all` / `make bridge`, all guarded by `check-bridge-fresh`; `make w9` for the two
-  lean-shell checks below), `run-examples.sh`,
+  lean-shell checks below; `make chain-pair` for the two-root bootstrap
+  experiment — it clears `target/pkg-store` and both work roots so the first
+  root must build, runs `scripts/pkg-bootstrap-chain` at each, and checks the
+  pair with `--non-reference-host`, pinning `JOBS` (`CHAIN_JOBS`, default 4)
+  because `NON_IDENTITY_ENV` keeps that knob out of the derivation key); it
+  needs a release `avm-pkg` and
+  `target/pkg-sources`, and a missing input is the chain's own exit 2, never a
+  silent skip), `run-examples.sh`,
   `test-programs/runner.py`, `demo_module/run_demo.sh`.
 
 ```bash
