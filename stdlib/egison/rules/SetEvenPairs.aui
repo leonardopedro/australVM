@@ -40,6 +40,37 @@ module Egison.Rules.SetEvenPairs is
     """
     function startProducer(producer: Producer, strategy: SearchStrategy): Cursor;
 
+    """
+    Start a cursor over the unbounded series `first, first+step, ...` with
+    both set binders selecting independently. Nothing is allocated: cell `k`
+    is computed from `k`. A set has no positions, so a cell that repeats an
+    earlier value is not a second element; a strictly increasing series
+    (`step > 0`) has none and skips that scan. `BreadthFirst` takes the fair
+    diagonal order (by `x+y`, then `x`), which reaches both infinite choices;
+    `DepthFirst` fixes the first choice and walks the second.
+    """
+    type StreamCursor: Linear;
+
+    function startStream(seriesFirst: Int64, seriesStep: Int64, seriesStrategy: SearchStrategy): StreamCursor;
+
+    generic [R: Region]
+    function advanceStream(cursor: &![StreamCursor, R]): Verdict;
+
+    function finishStream(cursor: StreamCursor): Unit;
+
+    """
+    The highest series index the search has read so far: the input a prefix
+    demanded.
+    """
+    generic [R: Region]
+    function streamReach(cursor: &![StreamCursor, R]): Int64;
+
+    """
+    The target cells the search has materialised so far. A formula source
+    stores none, so this stays 0 while `streamReach` grows.
+    """
+    generic [R: Region]
+    function streamAllocated(cursor: &![StreamCursor, R]): Int64;
 
     generic [R: Region]
     function advance(cursor: &![Cursor, R]): Verdict;

@@ -1,5 +1,11 @@
 import Egison.Core (
     Target,
+    Pair,
+    PairOf,
+    Verdict,
+    Found,
+    Done,
+    Limit,
     FoldMode,
     SearchStrategy,
     DepthFirst,
@@ -17,7 +23,13 @@ import Egison.Rules.SetPairs (
     finish,
     foldRows,
     foldRowsWith,
-    foldRowsProducer
+    foldRowsProducer,
+    StreamCursor,
+    startStream,
+    advanceStream,
+    finishStream,
+    streamReach,
+    streamAllocated
 );
 
 module body Example.EgisonSetRunner is
@@ -105,5 +117,119 @@ module body Example.EgisonSetRunner is
         put(target, 2, 2 : Int64);
         let source: Producer := startSource(target, 3);
         return foldRowsProducer(source, BreadthFirst(), ChecksumOf());
+    end;
+
+    ---
+    --- The two-infinite-choice workload: both set binders range over the
+    --- unbounded series 0, 1, 2, ... and the caller bounds demand by the row
+    --- count. Nothing is materialised, so `streamReach` is the input a prefix
+    --- demanded and `streamAllocated` stays 0.
+    ---
+    function foldStreamRow(total: Int64, left: Int64, right: Int64): Int64 is
+        var h: Int64 := total * 131;
+        h := h - ((h / 1000000007) * 1000000007);
+        h := h + (left * 31);
+        h := h + right;
+        h := h - ((h / 1000000007) * 1000000007);
+        return h;
+    end;
+
+    function setStreamPrefix(strategy: SearchStrategy, rows: Index): Int64 is
+        var cursor: StreamCursor := startStream(0 : Int64, 1 : Int64, strategy);
+        var total: Int64 := 0;
+        var steps: Index := 0;
+        var running: Bool := true;
+        while running and (steps < rows) do
+            let verdict: Verdict := advanceStream(&!cursor);
+            case verdict of
+                when Found(value: Pair) do
+                    case value of
+                        when PairOf(left: Int64, right: Int64) do
+                            total := foldStreamRow(total, left, right);
+                    end case;
+                when Done do
+                    running := false;
+                when Limit(code: Int64) do
+                    running := false;
+            end case;
+            steps := steps + 1;
+        end while;
+        finishStream(cursor);
+        return total;
+    end;
+
+    function ss_first(): Int64 is
+        return setStreamPrefix(BreadthFirst(), 1);
+    end;
+
+    function ss_prefix_50(): Int64 is
+        return setStreamPrefix(BreadthFirst(), 50);
+    end;
+
+    function ss_prefix_dfs_50(): Int64 is
+        return setStreamPrefix(DepthFirst(), 50);
+    end;
+
+    function ss_singleton_first(): Int64 is
+        var cursor: StreamCursor := startStream(0 : Int64, 0 : Int64, BreadthFirst());
+        let verdict: Verdict := advanceStream(&!cursor);
+        var answer: Int64 := (-1) : Int64;
+        case verdict of
+            when Found(value: Pair) do
+                case value of
+                    when PairOf(left: Int64, right: Int64) do
+                        answer := (left * 31) + right;
+                end case;
+            when Done do
+                skip;
+            when Limit(code: Int64) do
+                skip;
+        end case;
+        finishStream(cursor);
+        return answer;
+    end;
+
+    function setStreamReach(rows: Index): Int64 is
+        var cursor: StreamCursor := startStream(0 : Int64, 1 : Int64, BreadthFirst());
+        var steps: Index := 0;
+        while steps < rows do
+            let verdict: Verdict := advanceStream(&!cursor);
+            case verdict of
+                when Found(value: Pair) do
+                    skip;
+                when Done do
+                    skip;
+                when Limit(code: Int64) do
+                    skip;
+            end case;
+            steps := steps + 1;
+        end while;
+        let reach: Int64 := streamReach(&!cursor);
+        finishStream(cursor);
+        return reach;
+    end;
+
+    function ss_reach_50(): Int64 is
+        return setStreamReach(50);
+    end;
+
+    function ss_alloc_50(): Int64 is
+        var cursor: StreamCursor := startStream(0 : Int64, 1 : Int64, BreadthFirst());
+        var steps: Index := 0;
+        while steps < 50 do
+            let verdict: Verdict := advanceStream(&!cursor);
+            case verdict of
+                when Found(value: Pair) do
+                    skip;
+                when Done do
+                    skip;
+                when Limit(code: Int64) do
+                    skip;
+            end case;
+            steps := steps + 1;
+        end while;
+        let cells: Int64 := streamAllocated(&!cursor);
+        finishStream(cursor);
+        return cells;
     end;
 end module body.

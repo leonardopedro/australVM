@@ -195,4 +195,119 @@ module body Egison.Rules.SetPairs is
         return foldCursor(startProducer(producer, strategy), mode);
     end;
 
+    record StreamCursor: Linear is
+        seriesFirst: Int64;
+        seriesStep: Int64;
+        seriesIndex: Int64;
+        seriesSum: Int64;
+        seriesReach: Int64;
+        seriesStrategy: SearchStrategy;
+    end;
+
+    function streamValue(seriesFirst: Int64, seriesStep: Int64, at: Int64): Int64 is
+        return seriesFirst + (seriesStep * at);
+    end;
+
+    """
+    Whether cell `at` is the first occurrence of its value. A strictly
+    increasing series has no repeats, so the common case is O(1); any other
+    series scans the earlier cells, because a repeated value is one element.
+    """
+    function streamRepresentative(seriesFirst: Int64, seriesStep: Int64, at: Int64): Bool is
+        if seriesStep > (0 : Int64) then
+            return true;
+        end if;
+        let value: Int64 := streamValue(seriesFirst, seriesStep, at);
+        var earlier: Int64 := 0;
+        var fresh: Bool := true;
+        while (earlier < at) and fresh do
+            if streamValue(seriesFirst, seriesStep, earlier) = value then
+                fresh := false;
+            else
+                earlier := earlier + (1 : Int64);
+            end if;
+        end while;
+        return fresh;
+    end;
+
+    function startStream(seriesFirst: Int64, seriesStep: Int64, seriesStrategy: SearchStrategy): StreamCursor is
+        return StreamCursor(
+            seriesFirst => seriesFirst,
+            seriesStep => seriesStep,
+            seriesIndex => 0 : Int64,
+            seriesSum => 0 : Int64,
+            seriesReach => 0 : Int64,
+            seriesStrategy => seriesStrategy
+        );
+    end;
+
+    generic [R: Region]
+    function advanceStream(cursor: &![StreamCursor, R]): Verdict is
+        var sum: Int64 := cursor->seriesSum;
+        var i: Int64 := cursor->seriesIndex;
+        var searching: Bool := true;
+        while searching do
+            if isBreadthFirst(cursor->seriesStrategy) then
+                if i > sum then
+                    sum := sum + (1 : Int64);
+                    i := 0 : Int64;
+                end if;
+                let leftIndex: Int64 := i;
+                let rightIndex: Int64 := sum - i;
+                let left: Int64 := streamValue(cursor->seriesFirst, cursor->seriesStep, leftIndex);
+                let right: Int64 := streamValue(cursor->seriesFirst, cursor->seriesStep, rightIndex);
+                if sum > cursor->seriesReach then
+                    cursor->seriesReach := sum;
+                end if;
+                if i >= sum then
+                    cursor->seriesSum := sum + (1 : Int64);
+                    cursor->seriesIndex := 0 : Int64;
+                else
+                    cursor->seriesSum := sum;
+                    cursor->seriesIndex := i + (1 : Int64);
+                end if;
+                if streamRepresentative(cursor->seriesFirst, cursor->seriesStep, leftIndex) then
+                    if streamRepresentative(cursor->seriesFirst, cursor->seriesStep, rightIndex) then
+                        return Found(value => PairOf(left => left, right => right));
+                    end if;
+                end if;
+                sum := cursor->seriesSum;
+                i := cursor->seriesIndex;
+            else
+                let leftIndex: Int64 := 0 : Int64;
+                let rightIndex: Int64 := cursor->seriesSum;
+                let left: Int64 := streamValue(cursor->seriesFirst, cursor->seriesStep, leftIndex);
+                let right: Int64 := streamValue(cursor->seriesFirst, cursor->seriesStep, rightIndex);
+                if rightIndex > cursor->seriesReach then
+                    cursor->seriesReach := rightIndex;
+                end if;
+                cursor->seriesSum := rightIndex + (1 : Int64);
+                if streamRepresentative(cursor->seriesFirst, cursor->seriesStep, leftIndex) then
+                    if streamRepresentative(cursor->seriesFirst, cursor->seriesStep, rightIndex) then
+                        return Found(value => PairOf(left => left, right => right));
+                    end if;
+                end if;
+                sum := cursor->seriesSum;
+                i := cursor->seriesIndex;
+            end if;
+        end while;
+        return Done();
+    end;
+
+    function finishStream(cursor: StreamCursor): Unit is
+        let { seriesFirst: Int64, seriesStep: Int64, seriesIndex: Int64, seriesSum: Int64, seriesReach: Int64, seriesStrategy: SearchStrategy } := cursor;
+        return nil;
+    end;
+
+    generic [R: Region]
+    function streamReach(cursor: &![StreamCursor, R]): Int64 is
+        return cursor->seriesReach;
+    end;
+
+    generic [R: Region]
+    function streamAllocated(cursor: &![StreamCursor, R]): Int64 is
+        let cells: Int64 := (0 : Int64);
+        return cells;
+    end;
+
 end module body.

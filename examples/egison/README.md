@@ -77,11 +77,19 @@ The measured Austral side is `docs/data/egison/2026-12-11-bench.tsv`
 the Fock rows time the already-ported consumers on a fixed six- or
 eight-operator string.
 
-Two limits are reported rather than hidden. `call` takes no arguments, so an
+One limit is reported rather than hidden: `call` takes no arguments, so an
 entry rebuilds its input on every call — the manifest's `*_setup_*` rows
 measure that construction alone instead of claiming it sits outside the timer.
-The fair-search family uses the list two-choice stream, because the set rule has
-no producer/stream cursor; that set variant is untested.
+
+The set rule now carries the two-infinite-choice stream cursor the fair-search
+family needed: `startStream`/`advanceStream` over `first, first+step, ...`,
+with both set binders selecting independently, fair diagonal BFS order
+(`x+y`, then `x`) and lexicographic DFS, set semantics (a repeated value is not
+a second element), `streamReach` as the demanded input and `streamAllocated`
+as zero. `scripts/egison-conformance` pins the first 50 BFS rows, the DFS
+prefix, the reach, the singleton set and the allocation count against the
+Python model (`ss_*` in `examples/egison/SetRunner.aum`). The manifest
+predates the cursor, so the set variant is not yet one of the frozen E5 rows.
 
 ### Sweet Egison comparator
 
