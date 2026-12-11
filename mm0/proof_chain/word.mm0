@@ -54,6 +54,13 @@ axiom ueq_trans (x y z: u32): $ ueq x y $ > $ ueq y z $ > $ ueq x z $;
 -- orientation `x = y, x <= z  ⊢  y <= z`; the reverse is `ueq_symm`.
 axiom ueq_sub_le (x y z: u32): $ ueq x y $ > $ ule x z $ > $ ule y z $;
 
+-- Transitivity of the order. The clamp proof does not need it (a meet's
+-- bounds are its own laws), but a *plan* bound does: a word the placement plan
+-- placed is at most the plan's ceiling, and the ceiling is at most the model's
+-- bound, which is one `ule` after another. Interpreting it over Nat32 is what
+-- `scripts/pc02-controls` samples, like the other order laws.
+axiom ule_trans (x y z: u32): $ ule x y $ > $ ule y z $ > $ ule x z $;
+
 term umeet (x y: u32): u32;
 term ujoin (x y: u32): u32;
 

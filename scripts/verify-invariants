@@ -1036,9 +1036,13 @@ PY
             # PC03's relation, so its chain theorems spend PC03's clamp edge as
             # the first hop. The script also holds the certificate to
             # `mm0/trusted_edges.json` (each `lowering` edge must be the premise
-            # of a stated, proved theorem and vice versa) and refuses four
-            # mutations of the premise, the edge and the proof. A lowering's
-            # bound law is the trusted half; the transfer is the checked half.
+            # of a stated, proved theorem and vice versa) and refuses six
+            # mutations of the placement-plan premises, the edge and the proof.
+            # The bound is the plan's two facts (it placed the lowering's image,
+            # its ceiling is in bounds), so the transfer is checked from a
+            # placement plan up and the plan's own figures are the trusted half.
+            # The state theorems quantify over the state's cells, so one proof
+            # covers every word the pass carries.
             check_py "UL6: backend transfer certificate and its trusted edges" \
                 python3 "$repo_root/scripts/ul6-transfer"
             # PC06 applies that composition to G13's memory plan. It checks the

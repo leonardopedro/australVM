@@ -18,8 +18,11 @@ script is what makes the certificate mean something:
     may name an edge the file does not declare. The two halves cannot drift —
     an edge nobody certified and a certificate leaning on nothing are both
     refused;
-  * mutates the premise, the edge definition and the proof term, and requires
-    mm0-c or mm0-rs to refuse each mutation;
+  * mutates the placement-plan premises, the edge definition and the proof
+    terms, and requires mm0-c or mm0-rs to refuse each mutation. The bound is
+    two plan facts (the plan placed the lowering's image; its ceiling is inside
+    the model's bound), so neither a weakened ceiling nor a plan premise taken
+    at the source word can be smuggled in;
   * runs a finite control showing both that the transfer holds on measured
     words and that its bound premise is load-bearing.
 
@@ -174,26 +177,39 @@ def main() -> int:
                 return fail(name, "mutation still checked")
             return True
 
-        # 1. The bound premise replaced by an unrelated equality: the step that
-        #    consumes it must stop being a bound.
+        # 1. The plan's ceiling premise replaced by an unrelated equality: the
+        #    step that consumes it must stop being a bound.
         if ok:
             ok = refused(
-                "UL6: an unrelated premise in place of the bound law is refused",
+                "UL6: an unrelated premise in place of the plan's ceiling is refused",
                 spec.read_text().replace(
-                    "(hlaw: $ ule (cpu_admit src) u100 $)",
-                    "(hlaw: $ ueq (cpu_admit src) u100 $)",
+                    "(hceil: $ ule plan_ceiling u100 $)",
+                    "(hceil: $ ueq plan_ceiling u100 $)",
                     1,
                 ),
                 None,
             )
-        # 2. The upper bound raised past the admitted model: the premise the
-        #    proof consumes is no longer the premise the statement states.
+        # 2. The ceiling raised past the admitted model: the premise the proof
+        #    consumes is no longer the premise the statement states.
         if ok:
             ok = refused(
-                "UL6: a bound law outside the admitted model is refused",
+                "UL6: a plan ceiling outside the admitted model is refused",
                 spec.read_text().replace(
-                    "(hlaw: $ ule (cpu_admit src) u100 $)",
-                    "(hlaw: $ ule (cpu_admit src) u101 $)",
+                    "(hceil: $ ule plan_ceiling u100 $)",
+                    "(hceil: $ ule plan_ceiling u101 $)",
+                    1,
+                ),
+                None,
+            )
+        # 2b. The plan premise taken at the lowering's *source* instead of its
+        #     image: a plan that placed the source word says nothing about the
+        #     word the lowering emitted, so the step no longer composes.
+        if ok:
+            ok = refused(
+                "UL6: a plan premise about the source word, not the image, is refused",
+                spec.read_text().replace(
+                    "(hplan: $ plan_places (cpu_admit src) $)",
+                    "(hplan: $ plan_places src $)",
                     1,
                 ),
                 None,
@@ -205,9 +221,9 @@ def main() -> int:
                 spec.read_text(),
                 WORD_MM1.read_text()
                 + REL_MM1.read_text()
-                + proof_src.replace(
-                    "(ueq_sub_le (refines_cpu_word (href)) (hlaw))",
-                    "(ueq_sub_le (refines_gpu_word (href)) (hlaw))",
+                +                 proof_src.replace(
+                    "(refines_cpu_word (href))",
+                    "(refines_gpu_word (href))",
                     1,
                 ),
             )
@@ -232,9 +248,9 @@ def main() -> int:
                 spec.read_text(),
                 WORD_MM1.read_text()
                 + REL_MM1.read_text()
-                + proof_src.replace(
-                    "(cpu_transfer_hi (hlaw) (href))",
-                    "(cpu_transfer_hi (hlaw) (hsrc))",
+                +                 proof_src.replace(
+                    "(cpu_transfer_hi (hplan) (hceil) (href))",
+                    "(cpu_transfer_hi (hplan) (hceil) (hsrc))",
                     1,
                 ),
             )

@@ -44,6 +44,7 @@ theorem ujoin_lub | vars 3:u32 | premises 2 | applies - | stmt 9decc9852f12404b 
 theorem ujoin_ub_l | vars 2:u32 | premises 0 | applies - | stmt d4033fd0aa7219dd | closure -
 theorem ujoin_ub_r | vars 2:u32 | premises 0 | applies - | stmt c977530f1a5d2a97 | closure -
 theorem ule_refl | vars 1:u32 | premises 0 | applies - | stmt 9f4e1adfa2c265a6 | closure -
+theorem ule_trans | vars 3:u32 | premises 2 | applies - | stmt 576f257c203ec675 | closure ule_trans#0,ule_trans#1
 theorem umeet_greatest | vars 3:u32 | premises 2 | applies - | stmt 8d79106907e2122a | closure umeet_greatest#0,umeet_greatest#1
 theorem umeet_lb_l | vars 2:u32 | premises 0 | applies - | stmt 65767e9715affb5e | closure -
 theorem umeet_lb_r | vars 2:u32 | premises 0 | applies - | stmt 5162204eba1455f1 | closure -

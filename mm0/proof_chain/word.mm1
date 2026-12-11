@@ -25,6 +25,7 @@ axiom ueq_symm (x y: u32): $ ueq x y $ > $ ueq y x $;
 axiom ueq_trans (x y z: u32): $ ueq x y $ > $ ueq y z $ > $ ueq x z $;
 
 axiom ueq_sub_le (x y z: u32): $ ueq x y $ > $ ule x z $ > $ ule y z $;
+axiom ule_trans (x y z: u32): $ ule x y $ > $ ule y z $ > $ ule x z $;
 
 term umeet (x y: u32): u32;
 term ujoin (x y: u32): u32;
