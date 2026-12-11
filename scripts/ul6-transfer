@@ -2,9 +2,11 @@
 """ul6-transfer — UL6's `SourceSafe ∧ Refines ⇒ TargetSafe` certificate.
 
 `mm0/proof_chain/transfer.mm0` states the transfer and `.mm1` proves it, as a
-fragment assembled after PC02's `word.mm0`/`word.mm1` (MM0 has no import form,
-so composition is assembly — the same route `scripts/pc03-compose` takes for
-PC03). This script is what makes the certificate mean something:
+fragment assembled after PC02's `word.mm0`/`.mm1` *and* PC03's
+`relation.mm0`/`.mm1` (MM0 has no import form, so composition is assembly — the
+same route `scripts/pc03-compose` takes for PC03). PC03 supplies the chain's
+first hop (`edge_src_ir`, `edge1_bound`); this file supplies the second. This
+script is what makes the certificate mean something:
 
   * assembles the two files and checks them with the real toolchain;
   * pins that the fragment declares no sort, axiom, delimiter or `provable
@@ -38,6 +40,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 WORD_MM0 = ROOT / "mm0/proof_chain/word.mm0"
 WORD_MM1 = ROOT / "mm0/proof_chain/word.mm1"
+REL_MM0 = ROOT / "mm0/proof_chain/relation.mm0"
+REL_MM1 = ROOT / "mm0/proof_chain/relation.mm1"
 TR_MM0 = ROOT / "mm0/proof_chain/transfer.mm0"
 TR_MM1 = ROOT / "mm0/proof_chain/transfer.mm1"
 EDGES = ROOT / "mm0/trusted_edges.json"
@@ -96,8 +100,12 @@ def main() -> int:
         spec = tmp_path / "all.mm0"
         proof = tmp_path / "all.mm1"
         mmb = tmp_path / "all.mmb"
-        spec.write_text(WORD_MM0.read_text() + spec_src)
-        proof.write_text(WORD_MM1.read_text() + proof_src)
+        # Word, then PC03's relation, then this layer: the assembled
+        # specification's order is the declaration order mm0-c matches
+        # positionally, and the chain theorems consume PC03's edge from the
+        # middle.
+        spec.write_text(WORD_MM0.read_text() + REL_MM0.read_text() + spec_src)
+        proof.write_text(WORD_MM1.read_text() + REL_MM1.read_text() + proof_src)
 
         compiled = run(["mm0-rs", "compile", str(proof), str(mmb)])
         if compiled.returncode != 0:
@@ -111,7 +119,7 @@ def main() -> int:
             if re.search(r"\d+ sorts, \d+ term/def, \d+ ax/thm", line)
         ]
         if shape:
-            print(f"  [detail] {shape[-1]} — UL6 assembled word+transfer")
+            print(f"  [detail] {shape[-1]} — UL6 assembled word+relation+transfer")
 
         checked = subprocess.run(
             ["mm0-c", str(mmb)], stdin=spec.open(), capture_output=True, text=True
@@ -196,6 +204,7 @@ def main() -> int:
                 "UL6: consuming the wrong lowering's edge is refused",
                 spec.read_text(),
                 WORD_MM1.read_text()
+                + REL_MM1.read_text()
                 + proof_src.replace(
                     "(ueq_sub_le (refines_cpu_word (href)) (hlaw))",
                     "(ueq_sub_le (refines_gpu_word (href)) (hlaw))",
@@ -213,6 +222,21 @@ def main() -> int:
                     1,
                 ),
                 None,
+            )
+        # 5. The composition's hops swapped: PC03's clamp edge where the
+        #    lowering's edge is needed. The two edges are different relations,
+        #    so the chain theorem cannot be instantiated at the wrong one.
+        if ok:
+            ok = refused(
+                "UL6: the clamp chain's first hop used as the lowering edge is refused",
+                spec.read_text(),
+                WORD_MM1.read_text()
+                + REL_MM1.read_text()
+                + proof_src.replace(
+                    "(cpu_transfer_hi (hlaw) (href))",
+                    "(cpu_transfer_hi (hlaw) (hsrc))",
+                    1,
+                ),
             )
 
     # ── Finite control: the transfer holds, and the premise is load-bearing ──

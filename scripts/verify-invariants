@@ -1024,8 +1024,9 @@ PY
             check_py "PC03: composition, discharge and premise controls" \
                 python3 "$repo_root/scripts/pc03-compose"
             # UL6's transfer half: `SourceSafe ∧ Refines ⇒ TargetSafe` for the
-            # two residual lowerings, assembled over the same word theory as
-            # PC03. The script also holds the certificate to
+            # two residual lowerings, assembled over PC02's word theory *and*
+            # PC03's relation, so its chain theorems spend PC03's clamp edge as
+            # the first hop. The script also holds the certificate to
             # `mm0/trusted_edges.json` (each `lowering` edge must be the premise
             # of a stated, proved theorem and vice versa) and refuses four
             # mutations of the premise, the edge and the proof. A lowering's

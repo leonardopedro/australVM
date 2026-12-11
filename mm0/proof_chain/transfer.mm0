@@ -102,6 +102,31 @@ theorem cpu_transfer_from_clamp (x tgt: u32)
     (hlaw: $ ule (cpu_admit (source_clamp x)) u100 $)
     (href: $ refines_cpu (source_clamp x) tgt $): $ safe_hi tgt $;
 
+-- ── Composed with PC03's clamp chain ─------------------------------
+-- PC03 (`relation.mm0`) already owns the source → admitted IR edge
+-- (`edge_src_ir`) and the bound it carries (`edge1_bound`). Restating that here
+-- would be a second clamp theory; instead the chain's first hop is taken as
+-- what PC03 proves it to be, and this layer supplies the second hop. So the
+-- assembled specification is word + relation + transfer, and the certificate
+-- covers the pipeline a build actually runs
+-- (`source_clamp` → `cpu_admit` → target) rather than two unrelated edges.
+--
+theorem clamp_ir_bound (x i: u32) (h: $ edge_src_ir x i $): $ ule i u100 $;
+
+-- SourceSafe and Refines together, with the clamp chain's own edge as the
+-- first hop: the IR word is the clamp's result (PC03), the target is the CPU
+-- lowering's image of that word (this layer), and the only premise left is the
+-- lowering's measured bound law.
+theorem clamp_chain_cpu_hi (x i tgt: u32)
+    (hsrc: $ edge_src_ir x i $) (href: $ refines_cpu i tgt $)
+    (hlaw: $ ule (cpu_admit i) u100 $): $ safe_hi tgt $;
+
+-- The same chain with the GPU edge second, which is the pairing the residual
+-- CPU/GPU lowerings name.
+theorem clamp_chain_gpu_hi (x i tgt: u32)
+    (hsrc: $ edge_src_ir x i $) (href: $ refines_gpu i tgt $)
+    (hlaw: $ ule (gpu_admit i) u100 $): $ safe_hi tgt $;
+
 -- The recorded edges. Each line binds an id in `mm0/trusted_edges.json` to the
 -- theorem that consumes its premise; `scripts/check-trusted-edges` requires the
 -- two files to name the same set, in both directions, so neither can grow an

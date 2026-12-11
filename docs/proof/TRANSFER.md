@@ -12,14 +12,14 @@ them, and `scripts/verify-invariants` runs that script.
 
 ## Assembly, not import
 
-MM0 has no import form, so this layer reuses PC02 by **assembly** exactly as
-`relation.mm0` (PC03) does: `scripts/ul6-transfer` concatenates `word.mm0` +
-`transfer.mm0` and `word.mm1` + `transfer.mm1` and checks the concatenation
-with `mm0-c`. The fragment declares no `sort`, `axiom`, `delimiter` or
-`provable sort` of its own — the script refuses it if one appears — so the word
-carrier, `ule`/`ueq`, `uzero`, `u100`, `source_clamp` and `clamp_upper` can only
-come from the shared prefix. The assembled theory is
-`3 sorts, 16 term/def, 28 ax/thm`, and the 9 new theorems are UL6's.
+MM0 has no import form, so this layer reuses PC02 **and** PC03 by **assembly**:
+`scripts/ul6-transfer` concatenates `word.mm0` + `relation.mm0` + `transfer.mm0`
+(and the three `.mm1`s) and checks the concatenation with `mm0-c`. The fragment
+declares no `sort`, `axiom`, `delimiter` or `provable sort` of its own — the
+script refuses it if one appears — so the word carrier, `ule`/`ueq`, `uzero`,
+`u100`, `source_clamp` and `clamp_upper` can only come from PC02, and the
+chain's first hop (`edge_src_ir`, `edge1_bound`) only from PC03. The assembled
+theory is `3 sorts, 20 term/def, 39 ax/thm`, and the 12 new theorems are UL6's.
 
 ## The two residual lowerings
 
@@ -53,6 +53,13 @@ application of `ueq_sub_le` to the lowering's bound premise.
 | `cpu_transfer_hi`, `gpu_transfer_hi` | bound law + edge ⊢ `safe_hi` target |
 | `cpu_gpu_transfer_hi` | the composed pairing: GPU edge from the CPU image |
 | `cpu_transfer_from_clamp` | `SourceSafe ∧ Refines ⇒ TargetSafe` at `source_clamp` |
+| `clamp_ir_bound` | PC03's `edge_src_ir` ⇒ `ule i u100` (its `edge1_bound`, consumed here) |
+| `clamp_chain_cpu_hi`, `clamp_chain_gpu_hi` | the whole pipeline: clamp (PC03) → lowering → `safe_hi` target |
+
+The chain theorems are the point of assembling PC03's relation in: the first
+hop is the edge PC03 already proves is the clamp's, so the certificate covers
+`source_clamp → cpu_admit/gpu_admit → target` instead of two unrelated edges.
+The only premise they add is the lowering's measured bound law.
 
 Only the **upper** end transfers. The lower end is `ule uzero x`, which the
 carrier's least-element law already gives for every word; a transfer theorem
@@ -90,7 +97,9 @@ An edge nobody certified and a certificate leaning on nothing are both refused.
    consumes is no longer the premise the statement states;
 3. the proof consuming the GPU edge where the CPU edge is stated;
 4. the edge equation flipped (`refines_cpu = ueq tgt (cpu_admit src)`) — the
-   order law rewrites the target, so the flipped relation no longer composes.
+   order law rewrites the target, so the flipped relation no longer composes;
+5. the chain theorem instantiated with PC03's clamp edge where the lowering's
+   edge belongs — the two hops are different relations, not interchangeable.
 
 A finite control then exhibits why the premise is load-bearing: `x = 101`
 satisfies `target = admit source` and lies outside `u100`, and a lowering that

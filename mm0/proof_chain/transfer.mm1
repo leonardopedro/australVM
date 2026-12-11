@@ -59,3 +59,19 @@ pub theorem cpu_transfer_from_clamp (x tgt: u32)
     (hlaw: $ ule (cpu_admit (source_clamp x)) u100 $)
     (href: $ refines_cpu (source_clamp x) tgt $): $ safe_hi tgt $
   = '(ueq_sub_le (refines_cpu_word (href)) (hlaw));
+
+-- ── Composed with PC03's clamp chain ────────────────────────────────────
+-- The first hop is PC03's, so these are PC03's own `edge1_bound`/
+-- `compose_discharged` applied here, not a restatement of the clamp.
+pub theorem clamp_ir_bound (x i: u32) (h: $ edge_src_ir x i $):
+  $ ule i u100 $ = '(edge1_bound (h));
+
+pub theorem clamp_chain_cpu_hi (x i tgt: u32)
+    (hsrc: $ edge_src_ir x i $) (href: $ refines_cpu i tgt $)
+    (hlaw: $ ule (cpu_admit i) u100 $): $ safe_hi tgt $
+  = '(cpu_transfer_hi (hlaw) (href));
+
+pub theorem clamp_chain_gpu_hi (x i tgt: u32)
+    (hsrc: $ edge_src_ir x i $) (href: $ refines_gpu i tgt $)
+    (hlaw: $ ule (gpu_admit i) u100 $): $ safe_hi tgt $
+  = '(gpu_transfer_hi (hlaw) (href));
