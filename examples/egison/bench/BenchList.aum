@@ -1,0 +1,152 @@
+--
+-- PLAN_egison.md's E5 list-scan and caller-side-deduplication workloads.
+--
+-- The matcher supplies the decompositions (`list_pairs` gives every `i < j`
+-- position pair); the scan predicates and the dedup table are the caller's, as
+-- E4 requires. `scripts/egison-bench` compares every result with the manifest's
+-- model before timing, and measures the target construction separately through
+-- `bl_setup_*`.
+--
+-- SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+import Egison.Core (
+    Target,
+    Pair,
+    PairOf,
+    Verdict,
+    Found,
+    Done,
+    Limit,
+    ChecksumOf,
+    allocate,
+    put,
+    get,
+    release
+);
+import Egison.Rules.ListPairs (
+    Cursor,
+    start,
+    advance,
+    finish,
+    foldRows
+);
+
+module body Example.EgisonBenchList is
+    function ascending(count: Index): Target is
+        var target: Target := allocate(count);
+        var i: Index := 0;
+        var value: Int64 := 0;
+        while i < count do
+            put(target, i, value);
+            i := i + 1;
+            value := value + 1;
+        end while;
+        return target;
+    end;
+
+    function repeated(count: Index, modulus: Int64): Target is
+        var target: Target := allocate(count);
+        var i: Index := 0;
+        var value: Int64 := 0;
+        while i < count do
+            put(target, i, value);
+            i := i + 1;
+            value := value + 1;
+            if value = modulus then
+                value := 0 : Int64;
+            else
+                skip;
+            end if;
+        end while;
+        return target;
+    end;
+
+    function setup(count: Index): Int64 is
+        let target: Target := ascending(count);
+        let last: Int64 := get(target, count - 1);
+        release(target);
+        return last;
+    end;
+
+    function comb2(count: Index): Int64 is
+        return foldRows(ascending(count), count, ChecksumOf());
+    end;
+
+    --- First `i < j` pair (in the rule's DFS order) whose values sum to
+    --- `goal`; returns its checksum row, or -1 when there is none.
+    function firstWithSum(count: Index, goal: Int64): Int64 is
+        var cursor: Cursor := start(ascending(count), count);
+        var answer: Int64 := 0 - 1;
+        var running: Bool := true;
+        while running do
+            let verdict: Verdict := advance(&!cursor);
+            case verdict of
+                when Found(value: Pair) do
+                    case value of
+                        when PairOf(left: Int64, right: Int64) do
+                            if (left + right) = goal then
+                                answer := (left * 31) + right;
+                                running := false;
+                            else
+                                skip;
+                            end if;
+                    end case;
+                when Done do
+                    running := false;
+                when Limit(code: Int64) do
+                    running := false;
+            end case;
+        end while;
+        finish(cursor);
+        return answer;
+    end;
+
+    function unorderedRaw(count: Index, modulus: Int64): Int64 is
+        return foldRows(repeated(count, modulus), count, ChecksumOf());
+    end;
+
+    function bl_comb2_1600(): Int64 is
+        var count: Index := 1600;
+        return comb2(count);
+    end;
+
+    function bl_comb2_3200(): Int64 is
+        var count: Index := 3200;
+        return comb2(count);
+    end;
+
+    function bl_setup_3200(): Int64 is
+        var count: Index := 3200;
+        return setup(count);
+    end;
+
+    function bl_setup_400(): Int64 is
+        var count: Index := 400;
+        return setup(count);
+    end;
+
+    function bl_first_start(): Int64 is
+        var count: Index := 3200;
+        return firstWithSum(count, 1 : Int64);
+    end;
+
+    function bl_first_end(): Int64 is
+        var count: Index := 3200;
+        return firstWithSum(count, 6397 : Int64);
+    end;
+
+    function bl_none(): Int64 is
+        var count: Index := 3200;
+        return firstWithSum(count, (-5) : Int64);
+    end;
+
+    function bl_unordered_raw_200(): Int64 is
+        var count: Index := 200;
+        return unorderedRaw(count, 100 : Int64);
+    end;
+
+    function bl_unordered_raw_400(): Int64 is
+        var count: Index := 400;
+        return unorderedRaw(count, 200 : Int64);
+    end;
+
+end module body.

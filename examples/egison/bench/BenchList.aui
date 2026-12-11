@@ -1,0 +1,33 @@
+--
+-- PLAN_egison.md's E5 list-scan and caller-side-deduplication workloads.
+--
+-- These entries exist to be timed by `scripts/egison-bench`, not to pin new
+-- semantics: every checksum is compared with the manifest's Python model before
+-- a sample is taken, and the shapes are already covered by the conformance
+-- suite at small sizes. The target is rebuilt by each call because the JIT
+-- server's `call` takes no arguments; `bl_setup_3200`/`bl_setup_400` measure
+-- that construction alone so the report can carry it separately.
+--
+-- SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+module Example.EgisonBenchList is
+    --- The comb2 workload: every ordered pair of positions `i < j` over
+    --- `0 .. n-1`, folded with the order-sensitive checksum.
+    function bl_comb2_1600(): Int64;
+    function bl_comb2_3200(): Int64;
+
+    --- Target construction only, returned as its last cell so it cannot be
+    --- optimised away.
+    function bl_setup_3200(): Int64;
+    function bl_setup_400(): Int64;
+
+    --- First-hit scans: stop at the first pair whose values sum to the goal.
+    function bl_first_start(): Int64;
+    function bl_first_end(): Int64;
+    function bl_none(): Int64;
+
+    --- Unordered pairs before caller-side deduplication, over repeated values
+    --- (`value = position % modulus`). The deduplicated side is
+    --- `examples/egison/bench/BenchDedup`.
+    function bl_unordered_raw_200(): Int64;
+    function bl_unordered_raw_400(): Int64;
+end module.

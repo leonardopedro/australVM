@@ -1,0 +1,16 @@
+--
+-- PLAN_egison.md's E5 non-free-collection workload over a multiset
+-- (`perm2.hs`): every ordered pair of distinct positions.
+--
+-- SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+module Example.EgisonBenchMultiset is
+    function bm_perm2_200(): Int64;
+    function bm_perm2_400(): Int64;
+
+    --- A small duplicate-valued target, so an accidental deduplication changes
+    --- the checksum.
+    function bm_perm2_duplicate(): Int64;
+
+    --- Target construction only.
+    function bm_setup_400(): Int64;
+end module.

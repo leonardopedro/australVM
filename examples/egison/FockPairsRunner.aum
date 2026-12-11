@@ -247,4 +247,19 @@ module body Example.EgisonFockPairsRunner is
         put(target, 1, 69 : Int64);
         return wick(target, 2);
     end;
+
+    """
+    E5: exhaustive Wick contractions of the fixed six-operator string
+    `A1 C1 A2 C2 A3 C3`.
+    """
+    function fp_bench_wick(): Int64 is
+        var target: Target := allocate(6);
+        put(target, 0, 2 : Int64);
+        put(target, 1, 67 : Int64);
+        put(target, 2, 132 : Int64);
+        put(target, 3, 197 : Int64);
+        put(target, 4, 262 : Int64);
+        put(target, 5, 327 : Int64);
+        return wick(target, 6);
+    end;
 end module body.

@@ -1,0 +1,65 @@
+--
+-- PLAN_egison.md's E5 non-free-collection workload over a multiset
+-- (`perm2.hs`): every ordered pair of distinct positions, folded with the
+-- order-sensitive checksum. `scripts/egison-bench` compares each result with
+-- the manifest's model before timing.
+--
+-- SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+import Egison.Core (
+    Target,
+    ChecksumOf,
+    allocate,
+    put,
+    get,
+    release
+);
+import Egison.Rules.MultisetPairs (
+    foldRows
+);
+
+module body Example.EgisonBenchMultiset is
+    function ascending(count: Index): Target is
+        var target: Target := allocate(count);
+        var i: Index := 0;
+        var value: Int64 := 0;
+        while i < count do
+            put(target, i, value);
+            i := i + 1;
+            value := value + 1;
+        end while;
+        return target;
+    end;
+
+    function perm2(count: Index): Int64 is
+        return foldRows(ascending(count), count, ChecksumOf());
+    end;
+
+    function bm_perm2_200(): Int64 is
+        var count: Index := 200;
+        return perm2(count);
+    end;
+
+    function bm_perm2_400(): Int64 is
+        var count: Index := 400;
+        return perm2(count);
+    end;
+
+    function bm_perm2_duplicate(): Int64 is
+        var target: Target := allocate(5);
+        put(target, 0, 1 : Int64);
+        put(target, 1, 1 : Int64);
+        put(target, 2, 2 : Int64);
+        put(target, 3, 3 : Int64);
+        put(target, 4, 3 : Int64);
+        var count: Index := 5;
+        return foldRows(target, count, ChecksumOf());
+    end;
+
+    function bm_setup_400(): Int64 is
+        var count: Index := 400;
+        let target: Target := ascending(count);
+        let last: Int64 := get(target, count - 1);
+        release(target);
+        return last;
+    end;
+end module body.

@@ -236,4 +236,41 @@ module body Example.EgisonFockOrderRunner is
         var target: Target := allocate(1);
         return normalFold(target, 0, 0);
     end;
+
+    """
+    E5: full normal ordering of the fixed eight-operator string
+    `A1 C1 A2 C2 A3 C3 A4 C4`. `scripts/egison-bench` times it and checks the
+    result against the same `normalOrder'` model the conformance suite uses.
+    """
+    function fo_bench_order(): Int64 is
+        var target: Target := allocate(8);
+        put(target, 0, 2 : Int64);
+        put(target, 1, 67 : Int64);
+        put(target, 2, 132 : Int64);
+        put(target, 3, 197 : Int64);
+        put(target, 4, 262 : Int64);
+        put(target, 5, 327 : Int64);
+        put(target, 6, 392 : Int64);
+        put(target, 7, 457 : Int64);
+        return normalFold(target, 8, 0);
+    end;
+
+    """
+    E5: the first adjacent violation alone on the same string, without the
+    normal-ordering recursion around it.
+    """
+    function fo_bench_first(): Int64 is
+        var target: Target := allocate(8);
+        put(target, 0, 2 : Int64);
+        put(target, 1, 67 : Int64);
+        put(target, 2, 132 : Int64);
+        put(target, 3, 197 : Int64);
+        put(target, 4, 262 : Int64);
+        put(target, 5, 327 : Int64);
+        put(target, 6, 392 : Int64);
+        put(target, 7, 457 : Int64);
+        let answer: Int64 := firstViolation(target, 8);
+        release(target);
+        return answer;
+    end;
 end module body.

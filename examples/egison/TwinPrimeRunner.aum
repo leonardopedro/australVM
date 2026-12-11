@@ -58,6 +58,28 @@ module body Example.EgisonTwinPrimeRunner is
         return TwinPrefix(DepthFirst(), 9);
     end;
 
+    ---
+    --- E5: time to the first result on the same unbounded odd series.
+    ---
+    function tp_first(): Int64 is
+        var cursor: StreamCursor := startStream(3 : Int64, 2 : Int64, DepthFirst());
+        let verdict: Verdict := advanceStream(&!cursor);
+        var answer: Int64 := 0 - 1;
+        case verdict of
+            when Found(value: Pair) do
+                case value of
+                    when PairOf(left: Int64, right: Int64) do
+                        answer := (left * 31) + right;
+                end case;
+            when Done do
+                skip;
+            when Limit(code: Int64) do
+                answer := (-1) : Int64;
+        end case;
+        finishStream(cursor);
+        return answer;
+    end;
+
     function tp_prefix_bfs(): Int64 is
         return TwinPrefix(BreadthFirst(), 9);
     end;
