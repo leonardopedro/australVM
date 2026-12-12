@@ -4991,7 +4991,7 @@ bound stays 2400 s. A 310 min cut would mean the sweep is longer than one hosted
 job and has to be split, not raised again.
 The step now measures itself: each attempt appends one row to
 `docs/data/w3/nightly-drift-clocks.tsv` (date, rev, run, attempt, outcome, wall
-clock, note), and a failure or the 220 min timeout uploads the w3 sweep's
+clock, note), and a failure or the step timeout uploads the w3 sweep's
 per-case logs under `drift-logs/w3/runs/<id>/<case>/`, its `timings.tsv` and
 that table as the `nightly-drift-<run id>` artifact, so the next kill is
 measurable instead of leaving only a `timed out` annotation. The rows already in
@@ -5021,7 +5021,10 @@ control's verdict and maps that exit 2 to a gap only when the control says
 `[gap]` itself, so the next refusal names the control instead of reaching the
 annotation as `Error 123`. (A `1 failed` line did appear in some transcripts of
 this content, but not in the control's own run, whose exit-0 requirement
-passed; it is a separate red this paragraph cannot attribute.) Because Make
+passed; the next day's run shows it is the gate's own baseline red on the
+hosted runner — the transcripts repeat `1 failed` around `baseline: running the
+unperturbed gate to record this host's failures` — which is a different red from
+the control's, and still unattributed in detail here.) Because Make
 aborted at the read-only layer,
 `w5-resample-drift-control` and `obj-drift-control` never started, so 303 min is
 a lower bound on the parallel half alone and 310 min is below what this content
@@ -5029,3 +5032,30 @@ needs; the next bound decision needs a run that reaches those two serial
 controls. The artifact exists (`nightly-drift-48845272438-1`, 274 KB) but the
 artifact API returns 401 without a token, so its per-case logs, `timings.tsv`
 and this table's CI-written row are still unread here.
+
+The 2026-12-12 02:17 slot (delivered 07:12Z, run `48945714629`, head
+`5ea985454`) answered with a different red at the same layer. `make test-drift`
+ended at 13373 s (223 min), and the annotation named one control —
+`egison-conformance-drift-control: FAIL: the scratch copy of the oracle does not
+accept its own tree` — because the copy held four symlinked entries and one
+copied script while `scripts/egison-conformance` had begun running
+`scripts/mathed-replay`, which reads `safestos/`, `stdlib/` and `./austral` from
+the oracle's ROOT: the pristine run died at `can't open file
+…/scripts/mathed-replay` before it could testify about any drift. The control
+now takes the tree whole — every top-level entry symlinked, `scripts/` copied —
+which is what this host was checked with: the pristine copy reaches its 60 `ok`
+lines and its goldens, and stops only on `can't resolve symbol
+Austral.Pervasive::print`, this host's Dec 7 `austral` against `8ba77f0b1`
+(Dec 8, "let a JIT module print"). Two measurements come out of that run. The
+read-only layer is comparable across hosts and moves by more than 25%: 13373 s
+here against 18194 s the day before, while doing strictly more work (the egison
+replay did not exist in the earlier head), so a fixed cap is measuring the host
+as much as the sweep. And the layer's own refusal is not systematic:
+`w5-arch-gap-control` held, which it can only do when the gate reaches and
+prints the arch line, so this runner *did* derive the object digest that the
+2026-12-11 runner could not. The W5 object capture therefore varies with the
+host, and the `[gap]`/exit 2 the control states is the right verdict on the
+hosts that cannot derive it. Both serial controls are still ahead: the sweep
+stops at the read-only layer whenever a control there is red, so no run has yet
+measured `w5-resample-drift-control` or `obj-drift-control`, and 310 min remains
+untested as a bound rather than proven too small.
