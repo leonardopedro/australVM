@@ -25,6 +25,19 @@ measured object:
   A construct the front end still cannot lower is checked live: naming it as
   `--entry` is a refusal with the reason (exit 2), not "no such function".
 
+A second anchor, pinned in `mm0/fixtures/npu_dma_gate.ocaml_iso.json`, holds the
+edge to the two constructs UL7b.1 added rather than relaxing a refusal:
+
+* `lib/npu_dma_gate.ml` — the second pinned extraction. `dma_ok` reads a
+  **module-level constant** (`let max_npu_sram : int = 262144`, inlined at each
+  read, so no constant table crosses the wire) and reads `buf.offset`
+  **twice**; the AustralVM module spells the second read as
+  `clone buf -> b1, b2;`. Both sides reduce to the same normal form, and the
+  report's `sym_expr_*` is pinned as well, so the constant inlining and the
+  duplicator placement are visible in the fixture rather than only hashed.
+* `dma_verdict` is the same `if` over two scalar reads (`clone offset1 -> o1,
+  o2;`), so its report goes through the `Ite` agent *and* the duplicator.
+
 Controls, each of which must be a *difference* (exit 1) and never "could not
 compare" (exit 2) — the distinction the whole bridge rests on:
 
@@ -36,6 +49,13 @@ compare" (exit 2) — the distinction the whole bridge rests on:
   that admits a missing grant);
 * the branches swapped in the extraction: `then 0 else 1` → `then 1 else 0`
   (the verdicts invert), which is only caught if the branch is load-bearing.
+
+The npu anchor has its own controls, one per construct it pins: the mutant
+module `NpuDmaGateMutant.aum` (`size` projected for `offset`, and `262145` for
+the SRAM size) on **both** entries, the SRAM constant mutated on the OCaml side,
+and the second read of `buf.offset` replaced by a literal in the extraction.
+The last two say the inlined constant and the duplicated projection are
+load-bearing, not incidental.
 
 `--update` rewrites the fixture (only a deliberate, reviewed regeneration).
 
@@ -64,6 +84,19 @@ AUTHORIZE_PORTS = ("p0:[Int64]", "p1:[Int64]", "result:Bool")
 VERDICT_PORTS = ("p0:[Int64]", "p1:[Int64]", "result:Int64")
 FIELDS = ("equivalent", "verified", "ports", "unf_hash_ml", "unf_hash_austral",
           "witness", "not_lowered")
+
+NPU_FIXTURE = ROOT / "mm0" / "fixtures" / "npu_dma_gate.ocaml_iso.json"
+NPU_ML = ROOT / "lib" / "npu_dma_gate.ml"
+NPU_AUM = UNFER / "logos" / "testdata" / "ocaml_iso" / "NpuDmaGate.aum"
+NPU_MUTANT_AUM = UNFER / "logos" / "testdata" / "ocaml_iso" / "NpuDmaGateMutant.aum"
+NPU_ENTRY = "dma_ok"
+NPU_VERDICT_ENTRY = "dma_verdict"
+NPU_PORTS = ("p0:npu_buffer", "p1:Int64", "result:Bool")
+NPU_VERDICT_PORTS = ("p0:Int64", "p1:Int64", "result:Int64")
+# The npu fixture also pins the normal form itself: the inlined constant and the
+# duplicator's placement are the two things UL7b.1 added, and a hash would not
+# show either of them.
+NPU_FIELDS = FIELDS + ("sym_expr_ml", "sym_expr_austral")
 
 
 class Failure(Exception):
@@ -108,24 +141,32 @@ def compare(logos, ocaml, austral, entry=ENTRY):
     return result.returncode, None
 
 
+def check_pinned(report, pinned, ports, label, fields=FIELDS):
+    """One pinned entry: same fields, same ports, a witness, nothing skipped."""
+    for key in fields:
+        expect(key in report, f"{label} has no `{key}`: {json.dumps(report)}")
+        expect(pinned is not None and key in pinned,
+               f"the fixture pins no `{key}` for {label}; regenerate with --update")
+        expect(report[key] == pinned[key],
+               f"{label} `{key}` is {report[key]!r}, the fixture says "
+               f"{pinned[key]!r} — regenerate with --update only if the "
+               "extraction or the module really changed")
+    expect(report["equivalent"] is True, f"{label} is not reported equivalent")
+    expect(report["verified"] is True,
+           f"the {label} report is not reproduced from its own normal form")
+    expect(isinstance(report["witness"], list) and report["witness"],
+           f"{label}: an equivalence with no checked witness is not a verdict "
+           "(N13.4.1)")
+    expect(report["ports"] == list(ports),
+           f"{label} ports are {report['ports']!r}")
+    expect(report["not_lowered"] == [],
+           f"{label} still has definitions outside the fragment: "
+           f"{report['not_lowered']!r}")
+
+
 def check_report(report, fixture):
     """The anchor report has to say exactly what the fixture says."""
-    for key in FIELDS:
-        expect(key in report, f"the report has no `{key}`: {json.dumps(report)}")
-        expect(report[key] == fixture[key],
-               f"the anchor's `{key}` is {report[key]!r}, the fixture says "
-               f"{fixture[key]!r} — regenerate with --update only if the "
-               "extraction or the module really changed")
-    expect(report["equivalent"] is True, "the anchor is not reported equivalent")
-    expect(report["verified"] is True,
-           "the anchor report is not reproduced from its own normal form")
-    expect(isinstance(report["witness"], list) and report["witness"],
-           "an equivalence with no checked witness is not a verdict (N13.4.1)")
-    expect(report["ports"] == list(AUTHORIZE_PORTS),
-           f"the anchor's ports are {report['ports']!r}")
-    expect(report["not_lowered"] == [],
-           f"the anchor still has definitions outside the fragment: "
-           f"{report['not_lowered']!r}")
+    check_pinned(report, fixture, AUTHORIZE_PORTS, "the anchor")
 
 
 def check_conditional(report, fixture):
@@ -134,20 +175,27 @@ def check_conditional(report, fixture):
     expect(isinstance(pinned, dict),
            "the fixture pins no `conditional_entry`; the conditional agent is "
            "unmeasured — regenerate with --update")
-    for key in FIELDS:
-        expect(report.get(key) == pinned[key],
-               f"the conditional entry's `{key}` is {report.get(key)!r}, the "
-               f"fixture says {pinned[key]!r}")
-    expect(report["equivalent"] is True,
-           "`gate_verdict` is not reported equivalent")
-    expect(report["verified"] is True,
-           "the `gate_verdict` report is not reproduced from its own normal form")
-    expect(report["witness"],
-           "an equivalence with no checked witness is not a verdict (N13.4.1)")
-    expect(report["ports"] == list(VERDICT_PORTS),
-           f"`gate_verdict`'s ports are {report['ports']!r}")
-    expect(report["not_lowered"] == [],
-           f"`gate_verdict` did not lower: {report['not_lowered']!r}")
+    check_pinned(report, pinned, VERDICT_PORTS, "`gate_verdict`")
+
+
+def check_npu(report, verdict, fixture):
+    """The npu anchor: constant inlining and a duplicated read, both pinned."""
+    check_pinned(report, fixture, NPU_PORTS, "`dma_ok`", fields=NPU_FIELDS)
+    pinned = fixture.get("verdict_entry")
+    expect(isinstance(pinned, dict),
+           "the fixture pins no `verdict_entry`; `dma_verdict` is unmeasured — "
+           "regenerate with --update")
+    check_pinned(verdict, pinned, NPU_VERDICT_PORTS, "`dma_verdict`",
+                 fields=NPU_FIELDS)
+    # The two constructs UL7b.1 added have to be *visible* in the normal form,
+    # not merely tolerated: the constant is inlined as a literal, and the second
+    # read of `buf.offset` is a duplicator rather than a second projection.
+    expect("262144" in report["sym_expr_austral"],
+           "the SRAM size did not inline as a literal: "
+           f"{report['sym_expr_austral']}")
+    expect("<dup>" in verdict["sym_expr_austral"],
+           "`dma_verdict`'s repeated read did not become a duplicator: "
+           f"{verdict['sym_expr_austral']}")
 
 
 def check_mutations(logos, where):
@@ -199,6 +247,51 @@ def check_mutations(logos, where):
     return len(controls)
 
 
+def check_npu_mutations(logos, where):
+    """Each npu control must be a difference (exit 1), never a refusal."""
+    ml_text = NPU_ML.read_text()
+    controls = {
+        # One module for both entries: `size` projected for `offset` in `dma_ok`,
+        # `262145` for the SRAM size in `dma_verdict`.
+        f"the npu mutant module on `{NPU_ENTRY}`": (NPU_ML, NPU_MUTANT_AUM, NPU_ENTRY),
+        f"the npu mutant module on `{NPU_VERDICT_ENTRY}`":
+            (NPU_ML, NPU_MUTANT_AUM, NPU_VERDICT_ENTRY),
+    }
+
+    # The inlined constant: `let max_npu_sram : int = 262144` -> 262145.
+    expect(ml_text.count("max_npu_sram : int = 262144") == 1,
+           "the extraction's SRAM constant is not `max_npu_sram : int = 262144`; "
+           "the constant control has nothing to flip")
+    shifted = where / "npu_shifted.ml"
+    shifted.write_text(ml_text.replace("max_npu_sram : int = 262144",
+                                       "max_npu_sram : int = 262145"))
+    controls["the inlined SRAM constant mutated in the extraction"] = \
+        (shifted, NPU_AUM, NPU_ENTRY)
+
+    # The second read of the record field replaced by a literal, so the module
+    # no longer needs the duplicator: a difference only if that read is carried.
+    expect(ml_text.count("(max_npu_sram - buf.offset)") == 1,
+           "the extraction no longer ends `(max_npu_sram - buf.offset)`; the "
+           "shared-read control has nothing to flip")
+    unshared = where / "npu_unshared.ml"
+    unshared.write_text(ml_text.replace("(max_npu_sram - buf.offset)",
+                                        "(max_npu_sram - 0)"))
+    controls["the second read of `buf.offset` replaced in the extraction"] = \
+        (unshared, NPU_AUM, NPU_ENTRY)
+
+    for what, (ml, aum, entry) in controls.items():
+        code, report = compare(logos, ml, aum, entry=entry)
+        expect(code == 1, f"{what} exited {code}; a difference is exit 1, and "
+                          "exit 2 would mean it did not run")
+        if report is not None:
+            expect(report["equivalent"] is False,
+                   f"{what} was reported equivalent: {json.dumps(report)}")
+            expect(report["witness"] is None,
+                   f"{what} carries a witness, so the witness is not "
+                   f"load-bearing: {json.dumps(report)}")
+    return len(controls)
+
+
 def check_entry_refusal(logos, where):
     """An out-of-fragment definition is refused with its reason, never silently.
 
@@ -247,12 +340,27 @@ def main(argv):
                                 entry=VERDICT_ENTRY)
         expect(code == 0, f"the conditional entry did not compare (exit {code}): "
                           f"{json.dumps(verdict) if verdict else 'no report'}")
+        for path in (NPU_ML, NPU_AUM, NPU_MUTANT_AUM):
+            expect(path.is_file(), f"{path} is missing")
+        npu_code, npu = compare(logos, NPU_ML, NPU_AUM, entry=NPU_ENTRY)
+        expect(npu_code == 0, f"the npu anchor did not compare (exit {npu_code}): "
+                              f"{json.dumps(npu) if npu else 'no report'}")
+        npu_code, npu_verdict = compare(logos, NPU_ML, NPU_AUM,
+                                        entry=NPU_VERDICT_ENTRY)
+        expect(npu_code == 0,
+               f"the npu conditional entry did not compare (exit {npu_code}): "
+               f"{json.dumps(npu_verdict) if npu_verdict else 'no report'}")
         if update:
             pinned = dict(report)
             pinned["conditional_entry"] = verdict
             FIXTURE.parent.mkdir(parents=True, exist_ok=True)
             FIXTURE.write_text(json.dumps(pinned, indent=2, sort_keys=True) + "\n")
+            npu_pinned = dict(npu)
+            npu_pinned["verdict_entry"] = npu_verdict
+            NPU_FIXTURE.write_text(json.dumps(npu_pinned, indent=2,
+                                             sort_keys=True) + "\n")
             print(f"[ok] wrote {FIXTURE.relative_to(ROOT)}")
+            print(f"[ok] wrote {NPU_FIXTURE.relative_to(ROOT)}")
             return 0
         expect(FIXTURE.is_file(), f"{FIXTURE} is missing; the edge is unpinned")
         fixture = json.loads(FIXTURE.read_text())
@@ -260,8 +368,18 @@ def main(argv):
             expect(key in fixture, f"the fixture has no `{key}`")
         check_report(report, fixture)
         check_conditional(verdict, fixture)
+        # Its own handler, so a red line names the npu fixture and not the
+        # authorize one.
+        try:
+            expect(NPU_FIXTURE.is_file(),
+                   f"{NPU_FIXTURE} is missing; the npu edge is unpinned")
+            check_npu(npu, npu_verdict, json.loads(NPU_FIXTURE.read_text()))
+        except Failure as why:
+            print(f"[FAIL] {NPU_FIXTURE.relative_to(ROOT)}: {why}")
+            return 1
         with tempfile.TemporaryDirectory() as tmp:
             controls = check_mutations(logos, Path(tmp))
+            npu_controls = check_npu_mutations(logos, Path(tmp))
             check_entry_refusal(logos, Path(tmp))
     except Failure as why:
         print(f"[FAIL] {FIXTURE.relative_to(ROOT)}: {why}")
@@ -271,6 +389,11 @@ def main(argv):
           f"({verdict['ports']}) compares through the `Ite` agent with nothing "
           f"left unlowered, and {controls} control(s) are differences, not "
           "refusals")
+    print(f"[ok] {NPU_FIXTURE.relative_to(ROOT)}: the npu_dma_gate anchor compares "
+          f"({npu['ports']}) with the SRAM size inlined and `buf.offset` "
+          f"duplicated, its conditional entry ({npu_verdict['ports']}) compares "
+          f"through the `Ite` agent with nothing left unlowered, and "
+          f"{npu_controls} control(s) are differences, not refusals")
     return 0
 
 
