@@ -5,3 +5,4 @@ date	rev	run	attempt	outcome	wall_s	note
 2026-12-10	7ae7c3d65	48477893319	1	failed	4576	aborted on the old 900 s case bound; not a sweep-length measurement
 2026-12-10	29387a0e4	48598847243	1	timed-out	9013	killed by the 150 min step bound with the sweep unfinished
 2026-12-11	d7f942a32	48734993198	1	timed-out	13212	killed by the 220 min step bound with the sweep unfinished; no case refused, no per-case logs (predates the artifact)
+2026-12-11	dd4cd896a	48845272438	1	failed	18194	not the bound: ended red at 303 min because w5-arch-gap-control refused (exit 2), with w5-resample and obj-drift still ahead; artifact uploaded but its download needs a token
