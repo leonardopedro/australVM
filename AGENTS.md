@@ -871,7 +871,7 @@ shell, so the `nix-shell -p python3 --run …` wrapper is part of each command:
   still green. One full gate run.
 - `scripts/w3-drift-controls` — one case for each of the thirteen checks the
   census classified `copy`, plus the certification run with an approval present
-  (`<case>`, `--list`, `all`, `-j N`); 20 cases: Phase D's two
+  (`<case>`, `--list`, `all`, `-j N`); 21 cases: Phase D's two
   trust splits and its four coverage/vocabulary claims, the W8 hypothesis pin,
   the `clif_step` vocabulary and pinned citations, the witness's axiom table, the
   memsafe edge census, the Liquid golden, the refinement's certificate with an
@@ -884,9 +884,9 @@ shell, so the `nix-shell -p python3 --run …` wrapper is part of each command:
   `mm0-toolchain-gap` (the gate's "absent tool is a gap"
   branch: `mm0-rs`/`mm0-c` are taken out of `PATH` and the four W9.3 measures
   must read `[gap]` with the run still exiting 0 — otherwise every control above
-  that needs a green baseline is unrunnable on a host without them; it was added
-  in `4c7fce429` and is **not** in the current `CASES` — `--list` is the
-  authority and restoring it is an open item), and `pinned-export-gap` (the
+  that needs a green baseline is unrunnable on a host without them; added in
+  `4c7fce429`, dropped from `CASES` by a later edit, and restored on 2026-12-12 so
+  `--list` and this paragraph agree), and `pinned-export-gap` (the
   mirror case: the certificate's recorded `-- Kernel export` digest is zeroed in
   a scratch `mm0/` copy, so the four checks that read the sibling `unfer`
   fixture must become `[gap]` with the run still exiting 0 and the digest it
@@ -916,7 +916,10 @@ shell, so the `nix-shell -p python3 --run …` wrapper is part of each command:
   joined as the 15th; the row the tree holds for it is
   `2026-11-21\t4c7fce42\t12\t15\t452\t30\t14/15\theld` — 15 requested in 452s at
   `-j 12`, 14 held and `liquid-golden` a `[gap]` for the absent why3. An earlier
-  unrecorded pass took 18m49s for the same 15.) A case this shell
+  unrecorded pass took 18m49s for the same 15. Re-measured after the 2026-12-12
+  restoration: `2026-12-12\t2342723e0\t1\t1\t758\t758\t1/1\t0\theld`, the gate
+  reading 274 passed / 46 explained gap(s) / 0 failed against 306 / 18 / 0 with
+  the toolchain present.) A case this shell
   cannot exercise is counted apart from `held` in the recorded row, so the row
   cannot claim a hold for a case that did not run. The last
   `copy` row, `W3: $_stem matches its approved statements`, is
