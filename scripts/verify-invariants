@@ -754,7 +754,16 @@ if [ -f "$_flux_obl" ] && command -v python3 >/dev/null 2>&1; then
                 _obj="${_obj_line%% *}"
                 _obj_arch="${_obj_line##*arch=}"
             else
-                gap "W5: object digest not re-derivable (see $_cert_tmp/obj.log)"
+                # The bridge's own refusal names which input is missing — an
+                # absent `austral_object_fingerprint` (a stale cdylib) or CPS
+                # bytes it cannot compile — and it is one line, so it belongs in
+                # the gap: the temp file it used to point at is deleted with the
+                # run, which is why the nightly's `[gap]` could not be read back
+                # (measured 2026-12-12: the runner's gap was the whole story and
+                # it said only `see /tmp/.../obj.log`).
+                _obj_why="$(head -n 1 "$_cert_tmp/obj.log" 2>/dev/null \
+                    | tr -s '[:space:]' ' ' | sed 's/^ //; s/ $//')"
+                gap "W5: object digest not re-derivable (${_obj_why:-no reason written to $_cert_tmp/obj.log})"
             fi
             _cert_code="--code $_cert_tmp/flux1d.cps"
             [ -n "$_obj" ] && _cert_code="$_cert_code --obj $_obj --obj-arch $_obj_arch"
