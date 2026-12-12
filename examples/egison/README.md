@@ -102,16 +102,66 @@ cells, 40.8 -> 2.4 ms at 200 and 79.6 -> 2.5 ms for the 400-cell/200-distinct
 case, with the 2x-n scaling dropping from 7.4x to 3.7x. The readings are in
 `docs/data/egison/set-representative-profile.tsv`.
 
-The non-free rows are the largest remaining gap against Sweet (13-14x on
-`unordered_raw`, 4.6-7.4x on `perm2`/`set_pairs`/`set_repeat`), so their
-per-row cost is decomposed in `docs/data/egison/non-free-profile.tsv`: the
-same generated cursors driven with the manifest checksum, with `SumOf`, and
-with advance only, interleaved in one JIT server. At 400 cells the cursor
-advance is 72-76% of the row (46-48 ns/row, against 13.7 ns for the same two
-`get`s in a plain loop, so ~33 ns/row is the cursor/verdict machinery), the
-checksum's two divisions cost 9.8-11.9 ns/row, and `reduce` plus the `Pair`
-destructure ~5; multiset DFS pays another 11 ns/row for its per-candidate
-division that BFS's wrapping advance does not. Target construction is under 1%.
+The non-free rows are the largest gap against Sweet (3.6-3.7x on
+`unordered_raw`, 2.5-4.1x on `perm2`/`set_pairs`/`set_repeat`), so their
+per-row cost is decomposed in `docs/data/egison/non-free-profile.tsv`:
+`scripts/egison-profile` writes scratch modules that drive the same generated
+cursors with the manifest checksum, with `SumOf`, and with advance only,
+interleaved in one JIT server (minima over the rounds, and the manifest
+checksum checked first). At 400 cells a stepping row still costs 26-29 ns: the
+two `get`s and the loop are 13.3 ns in a plain scan, the checksum's two
+divisions 10.9-11.6 ns, and ~13-15 ns is the cursor machinery itself. A
+*folded* row is 6.4-6.9 ns cheaper than that cursor round trip, because it
+builds no verdict at all. Target construction is under 1%.
+
+The multiset row followed the profile: its DFS advance rebuilt
+`(outside, inner)` with `k / count` per candidate and fell through a shared
+wrapper that built a `Done` and a loop frame on every call, so it trailed the
+division-free BFS by 11 ns/row. The cursor now carries `outer` and increments
+it with subtraction, and the body returns its row itself, which takes DFS
+to the BFS cost (27.2 vs 28.3 ns of advance) with every checksum unchanged.
+
+The next profile named the row's two allocations: `Verdict.Found` carried a
+`Pair`, so the CPS lowering called `__union_new` twice per row and the fold
+destructured the inner pair again through `reduce`. `Found` now carries the
+two `Int64`s itself and the fold calls `reduceValues(mode, left, right)`, which
+is one allocation and one dispatch less per row: same-host A/B over 30
+interleaved rounds, the list cursor went 47.1 -> 37.8 ns/row and its checksum
+63.3 -> 54.0, the multiset 36.4 -> 28.2 and 52.4 -> 43.4, the set 44.0 -> 34.4
+and 59.8 -> 50.9.
+
+That left the verdict itself. The enumeration now lives in `advanceRow`, which
+runs the old advance body and writes the row into two cursor fields, returning
+a `Bool`; `advance` is the wrapper that rebuilds a `Found` for callers that
+want a `Verdict`, and `foldCursor` loops on `advanceRow` and reads the cursor's
+`left`/`right`. The enumeration exists once, and a folded row allocates
+nothing: the checksum went 54.0 -> 33.2 ns/row on the list, 43.4 -> 32.4 on the
+multiset and 50.9 -> 30.6 on the set.
+
+A *stepping* caller that only tests the row avoids the verdict the same way,
+through `advanceRow` plus `rowLeft`/`rowRight`. The benchmark's first-hit scan
+uses it: `first_hit_end` went 309.9 -> 87.5 ms and `no_hit` 312.0 -> 87.6 ms,
+which is 3.7x of Sweet instead of 13.2x. A plain nested loop doing the same two
+reads and test is 61 ms, so the cursor is now within 1.4x of what this JIT can
+do without one.
+
+The 2026-12-12 bench/compare reports were re-recorded after all three changes:
+`bm_perm2_400` 9.91 -> 5.25 ms, `bm_perm2_200` 2.55 -> 1.35 ms, the perm2 ratio
+against Sweet 6.41x/6.82x -> 3.29x/3.61x, `list_scan` 9.09x -> 5.09x, and the
+overall geometric mean 4.12x -> 2.86x, with every checksum unchanged.
+
+### E5 release status
+
+`PLAN_egison.md` proposes an overall weighted ratio ≤ 1.25 with no primary case
+above 2.0. Measured 2026-12-12 (`docs/data/egison/2026-12-12-compare.tsv`):
+overall **2.86x**, fair_search 1.64x, non_free 2.67x, fock 4.97x, list_scan
+5.09x. The milestone stays open. The two smallest cases (`first_hit_start`
+16.5x, `sexy_first`) are one 0.03-0.1 ms call each, so their ratio is call and
+setup cost, not search cost. The list-scan scans are 3.7-3.9x and bounded below
+by the JIT's own nested loop (61 ms for `no_hit` against our 87.6 ms), so
+closing them means closing that floor, not the cursor alone. E0's pinned
+Haskell oracle is a reported gap on this host (no GHC); every other stage's
+exit test passes through the release JIT.
 
 ### Sweet Egison comparator
 

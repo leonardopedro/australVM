@@ -403,6 +403,82 @@ fn a_modules_submission_is_admitted_from_the_hosts_port_inbox() {
     remove_inbox();
 }
 
+// ---------------------------------------------------------------------------
+// L2: `au_gpu_submit` is a host call, so it pays for the bytes it copies out of
+// the module's arena at `HOST_BYTES_PER_STEP` (256), charged before the copy.
+// 1 KiB is 4 steps: a budget of 3 must abort before the body is framed, a
+// budget of 4 must accept the same submission. Without the charge both halves
+// accept, because one call is one step however much host work it declares.
+// Exhaustion is an uncatchable abort, so the measurement re-execs this binary.
+// ---------------------------------------------------------------------------
+
+fn run_gpu_fuel_child(budget: &str) -> std::process::Output {
+    std::process::Command::new(std::env::current_exe().expect("test binary path"))
+        .args([
+            "--exact",
+            "gpu_fuel_child_exit",
+            "--nocapture",
+            "--ignored",
+            "--test-threads=1",
+        ])
+        .env("AVM_GPU_FUEL_BUDGET", budget)
+        .output()
+        .expect("re-exec the test binary")
+}
+
+#[test]
+fn au_gpu_submit_pays_for_the_bytes_it_copies() {
+    let trapped = run_gpu_fuel_child("3");
+    let stderr = String::from_utf8_lossy(&trapped.stderr);
+    assert!(
+        !trapped.status.success(),
+        "a 4-step charge must abort under a budget of 3 (stderr: {stderr})"
+    );
+    assert!(
+        stderr.contains("Fuel budget exhausted"),
+        "expected the shared exhaustion message on stderr, got: {stderr}"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        assert_eq!(
+            trapped.status.signal(),
+            Some(6),
+            "exhaustion must abort (SIGABRT), not exit with a code: {stderr}"
+        );
+    }
+
+    let fits = run_gpu_fuel_child("4");
+    assert!(
+        fits.status.success(),
+        "a 4-step charge must fit in a budget of 4: status {:?}\nstderr: {}",
+        fits.status,
+        String::from_utf8_lossy(&fits.stderr)
+    );
+}
+
+/// Not a test of its own: the measured half of
+/// `au_gpu_submit_pays_for_the_bytes_it_copies`. The arena and the sink are
+/// installed before the budget is armed, so only the submit's own charge is
+/// spent; a budget the 1 KiB body fits in must leave the frame accepted.
+#[test]
+#[ignore]
+fn gpu_fuel_child_exit() {
+    let budget: i64 = std::env::var("AVM_GPU_FUEL_BUDGET")
+        .expect("the parent passes the budget")
+        .parse()
+        .expect("a numeric budget");
+    let ptr = module_bytes(&[0u8; 1024]);
+    install_port_inbox(1, 1).expect("the port queue becomes the inbox");
+    cps::set_global_fuel(Some(budget));
+    assert_eq!(
+        au_gpu_submit(ptr, 1024),
+        SUBMIT_ACCEPTED,
+        "the body fit the budget, so the frame must be accepted"
+    );
+    remove_inbox();
+}
+
 /// The submission path refuses what the host would: no sink (the tier was not
 /// granted), a pointer outside the module's arena, and a body past the batch
 /// cap. Each is an answer the module sees, not a host-side panic.

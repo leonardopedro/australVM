@@ -62,6 +62,21 @@ module Egison.Rules.ListPairs is
     generic [R: Region]
     function streamReach(cursor: &![StreamCursor, R]): Int64;
 
+    """
+    Advance to the next row without building a `Verdict`: returns `true` and
+    leaves the two values readable through `rowLeft`/`rowRight`, or `false` at
+    the end of the search. A caller that only tests the row saves one
+    allocation per row.
+    """
+    generic [R: Region]
+    function advanceRow(cursor: &![Cursor, R]): Bool;
+
+    generic [R: Region]
+    function rowLeft(cursor: &![Cursor, R]): Int64;
+
+    generic [R: Region]
+    function rowRight(cursor: &![Cursor, R]): Int64;
+
     generic [R: Region]
     function advance(cursor: &![Cursor, R]): Verdict;
 

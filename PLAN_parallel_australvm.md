@@ -6,7 +6,7 @@ Parallel workstream 2 of 3. Companion plans: `unfer/PLAN_parallel_unfer.md`,
 ## System context
 
 Three repos form one system:
-- **unfer** — the kernel: `prob_kernel::Session`, `unfer_ffi` (18 `uk_*` + 5 `uz_*` C
+- **unfer** — the kernel: `prob_kernel::Session`, `unfer_ffi` (92 `uk_*` + 5 `uz_*` C
   symbols), `unfer_protocol`, 6 Austral modules, plus `logos` (CNL compiler), `ode_sirk`,
   `unfer_consensus` (QuePaxa federation), `unfer_data` (encrypted data plane),
   `unfer_identity` (DID). Plan A phases 1 (A1–A5) complete; A6–A10 pending.

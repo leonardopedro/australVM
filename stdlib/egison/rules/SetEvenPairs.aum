@@ -23,7 +23,7 @@ import Egison.Core (
     isBreadthFirst,
     SumOf,
     ChecksumOf,
-    reduce,
+    reduceValues,
     get,
     release,
     EvenPredicate,
@@ -46,6 +46,8 @@ module body Egison.Rules.SetEvenPairs is
         strategy: SearchStrategy;
         reps: Target;
         repCount: Index;
+        left: Int64;
+        right: Int64;
     end;
 
     function start(target: Target, count: Index): Cursor is
@@ -80,7 +82,9 @@ module body Egison.Rules.SetEvenPairs is
             inner => 0,
             strategy => strategy,
             reps => reps,
-            repCount => repCount
+            repCount => repCount,
+            left => 0 : Int64,
+            right => 0 : Int64
         );
     end;
 
@@ -92,9 +96,9 @@ module body Egison.Rules.SetEvenPairs is
     end;
 
     generic [R: Region]
-    function advance(cursor: &![Cursor, R]): Verdict is
+    function advanceRow(cursor: &![Cursor, R]): Bool is
         var i: Index := cursor->position;
-        var answer: Verdict := Done();
+        var found: Bool := false;
         var searching: Bool := true;
         while searching do
             if (cursor->count = 0) then
@@ -117,7 +121,9 @@ module body Egison.Rules.SetEvenPairs is
                                 if admitPredicate(EvenPredicate(), get(cursor->reps, j)) then
                                     let left: Int64 := get(cursor->reps, i);
                                     let right: Int64 := get(cursor->reps, j);
-                                    answer := Found(value => PairOf(left => left, right => right));
+                                    cursor->left := left;
+                                    cursor->right := right;
+                                    found := true;
                                     cursor->position := i;
                                     cursor->inner := j + 1;
                                 else
@@ -135,11 +141,29 @@ module body Egison.Rules.SetEvenPairs is
                 searching := false;
             end if;
         end while;
-        return answer;
+        return found;
+    end;
+
+    generic [R: Region]
+    function advance(cursor: &![Cursor, R]): Verdict is
+        if advanceRow(&~cursor) then
+            return Found(left => cursor->left, right => cursor->right);
+        end if;
+        return Done();
+    end;
+
+    generic [R: Region]
+    function rowLeft(cursor: &![Cursor, R]): Int64 is
+        return cursor->left;
+    end;
+
+    generic [R: Region]
+    function rowRight(cursor: &![Cursor, R]): Int64 is
+        return cursor->right;
     end;
 
     function finish(cursor: Cursor): Unit is
-        let { target: Target, count: Index, position: Index, inner: Index, strategy: SearchStrategy, reps: Target, repCount: Index } := cursor;
+        let { target: Target, count: Index, position: Index, inner: Index, strategy: SearchStrategy, reps: Target, repCount: Index, left: Int64, right: Int64 } := cursor;
         release(target);
         release(reps);
         return nil;
@@ -154,8 +178,8 @@ module body Egison.Rules.SetEvenPairs is
         let step: Verdict := advance(&!cursor);
         var answer: Option[Pair] := None();
         case step of
-            when Found(value: Pair) do
-                answer := Some(value => value);
+            when Found(left: Int64, right: Int64) do
+                answer := Some(value => PairOf(left => left, right => right));
             when Done do
                 skip;
             when Limit(code: Int64) do
@@ -168,25 +192,16 @@ module body Egison.Rules.SetEvenPairs is
     function foldCursor(cursor: Cursor, mode: FoldMode): Int64 is
         var c: Cursor := cursor;
         var total: Int64 := 0;
-        var running: Bool := true;
-        while running do
-            let verdict: Verdict := advance(&!c);
-            case verdict of
-                when Found(value: Pair) do
-                    let row: Int64 := reduce(mode, value);
-                    case mode of
-                        when SumOf do
-                            total := total + row;
-                        when ChecksumOf do
-                            total := total * 131;
-                            total := total - ((total / 1000000007) * 1000000007);
-                            total := total + row;
-                            total := total - ((total / 1000000007) * 1000000007);
-                    end case;
-                when Done do
-                    running := false;
-                when Limit(code: Int64) do
-                    running := false;
+        while advanceRow(&!c) do
+            let row: Int64 := reduceValues(mode, c.left, c.right);
+            case mode of
+                when SumOf do
+                    total := total + row;
+                when ChecksumOf do
+                    total := total * 131;
+                    total := total - ((total / 1000000007) * 1000000007);
+                    total := total + row;
+                    total := total - ((total / 1000000007) * 1000000007);
             end case;
         end while;
         finish(c);
@@ -278,7 +293,7 @@ module body Egison.Rules.SetEvenPairs is
                 end if;
                 if streamRepresentative(cursor->seriesFirst, cursor->seriesStep, leftIndex) and admitPredicate(EvenPredicate(), left) then
                     if streamRepresentative(cursor->seriesFirst, cursor->seriesStep, rightIndex) and admitPredicate(EvenPredicate(), right) then
-                        return Found(value => PairOf(left => left, right => right));
+                        return Found(left => left, right => right);
                     end if;
                 end if;
                 sum := cursor->seriesSum;
@@ -294,7 +309,7 @@ module body Egison.Rules.SetEvenPairs is
                 cursor->seriesSum := rightIndex + (1 : Int64);
                 if streamRepresentative(cursor->seriesFirst, cursor->seriesStep, leftIndex) and admitPredicate(EvenPredicate(), left) then
                     if streamRepresentative(cursor->seriesFirst, cursor->seriesStep, rightIndex) and admitPredicate(EvenPredicate(), right) then
-                        return Found(value => PairOf(left => left, right => right));
+                        return Found(left => left, right => right);
                     end if;
                 end if;
                 sum := cursor->seriesSum;

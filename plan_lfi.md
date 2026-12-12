@@ -392,7 +392,7 @@ that makes it true or the stage that would.
 | "TCO is already `return_call` / `return_call_indirect`." | Only a **self** tail call becomes a loop (`CpsGen.body_has_self_tail`, `cps.rs::self_tail_target`). `BlockManager::emit_return_call` emits `call` followed by `return`, and the comment says so. | TCO for non-self calls is L4 work, tied to the LFI frame layout; it is not assumed here. |
 | "Reserve x21/x18 and emit `[x21, wN, uxtw]`." | Baseline had crates.io `cranelift 0.131` with no register pinning; L4/L5 bumped `safestos/cranelift` to crates.io **`cranelift 0.138`**, enabling `enable_pinned_reg` (`x21`), `x18` exclusion, `enter_jit_in`, and `get_pinned_reg()` clamping (with 64-bit arena window, not 32-bit `uxtw`). `lfi-verify` was built in L4 afterwards — `avm_exec::verify::verify_cell` runs inside `load_with_bti` (`LFI-4003`), with the binary and `scripts/lfi-object-check` — and what stayed open there is the scan's instruction coverage, not a missing tool. | Keep 64-bit `x21` pinning + `select_spectre_guard` on Cranelift 0.138 (synced across Umbrella lockfiles via `scripts/check-lockfiles`); the scan now treats the system group as an allowlist (L4, 2026-12-09). |
 | "Android `isolatedProcess` service must be built." | `../termux-app` already ships `OpenShellSandboxService` with `android:isolatedProcess="true"` (`app/src/main/AndroidManifest.xml`), and its worker only receives a socket FD from the daemon. | Reuse that service shape for the LFI arena host; the missing piece is the sealed-memory/arena handoff and watchdog, not process isolation itself. |
-| "The allowlist is a new subsystem." | `../unfer` supplies the grant model: 18 `uk_*` + 5 `uz_*` symbols, `ManifestAuthEngine`, `check_call_permission`, UK-4001 in `src/auth.rs`, `modhost`. | The LFI gate is the ambient-authority floor *beneath* the manifest engine: it removes clocks/syscalls/threads/raw I/O from the reachable surface; `uk_*`/`uz_*`/`rs_*` remain manifest-granted. |
+| "The allowlist is a new subsystem." | `../unfer` supplies the grant model: 92 `uk_*` + 5 `uz_*` symbols, `ManifestAuthEngine`, `check_call_permission`, UK-4001 in `src/auth.rs`, `modhost`. | The LFI gate is the ambient-authority floor *beneath* the manifest engine: it removes clocks/syscalls/threads/raw I/O from the reachable surface; `uk_*`/`uz_*`/`rs_*` remain manifest-granted. |
 
 The rest of the original sketch — nested OS isolation, W^X loading, speculation
 controls, quantized trampolines, wall-clock watchdog — is sound and survives,
@@ -602,6 +602,50 @@ Done:
   `au_f64_ne`'s charge with `global_fuel_charge(0)` fails the aborting half
   (`overflow must abort, not return a wrapped value`, empty stderr); restored,
   it passes.
+- **Every `au_*` runtime symbol states its price (2026-12-11).** With the
+  arithmetic group priced, the host authority was the last free runtime
+  surface: all eighteen `au_dist_*` verbs and the four `au_channel_*` verbs run
+  host work (a transport submit, an authority mutation, a contract build) whose
+  argument is an opaque handle or id, never a byte count, so a metered guest
+  could drive them without spending anything. They now spend one step each,
+  charged in the one funnel per family — `distributed::dispatch` for the
+  eighteen verbs, `au_channel_acquire`/`with_contract`/`au_channel_release` for
+  the channel group — *before* the transport or the registry is touched, so a
+  zero budget refuses the verb instead of letting it run. `au_gpu_submit`
+  (L12) is the one call whose argument *is* a length: it copies the declared
+  body out of the module's arena, so it pays `len / HOST_BYTES_PER_STEP`
+  before the copy, the same price the print group pays for the bytes it writes.
+  Measured by `cps_tests::host_authority_intrinsics_pay_exactly_one_step`
+  (`dist_reset` and `channel_acquire`, abort at 0 and finish at 1, the same
+  two-sided bounds as the intrinsics above). Negative control measured in
+  place: deleting the step from `dispatch` fails the aborting half
+  (`overflow must abort, not return a wrapped value`, empty stderr); restored,
+  it passes. `au_gpu_submit` sits behind the `gpu-batch` feature, which the
+  default build does not compile, so its charge is pinned in source by the
+  gate rather than re-exec'd here. With every charge in place the whole bridge
+  suite is green: `make test-rust` runs 29 test binaries and 347 tests with 0
+  failed, so the new accounting breaks no existing test.
+  The whole runtime's price list, which is what the gate's L2 pin now checks
+  one symbol at a time:
+
+  | symbol(s) | charge |
+  | --- | --- |
+  | `au_print_int`, `au_printf`, `au_print_bool`, `au_print_span` | `bytes / HOST_BYTES_PER_STEP`, charged before any byte is written; the call step is the caller's |
+  | `au_alloc`, `au_calloc` | `1 + bytes / HOST_BYTES_PER_STEP`, charged before the allocation |
+  | `au_make_span` | pays through its `au_alloc(16)`: one step for the 16-byte box, no separate charge |
+  | `au_free` | 1; 0 for a null or arena-owned pointer, which hands nothing back |
+  | `au_exit` | 1, charged before the diagnostic |
+  | `au_fuel_step`, `au_fuel_charge`, `au_fuel_exhausted`, `austral_reset_fuel` | none — this *is* the meter; charging it would make a budget cost budget |
+  | `au_trapping_add/subtract/multiply/divide` | 1 each, charged at entry whether or not it aborts |
+  | `au_f64_add/subtract/multiply/divide`, `au_f64_lt/le/gt/ge/eq/ne`, `au_f32_to_f64`, `au_f64_to_f32` | 1 each |
+  | `au_fadd`, `au_fsub`, `au_fmul`, `au_fdiv` | 1 each |
+  | `au_dist_reset/introduce/retire/issue_token/token_wire/adopt_wire/open_request/submit/retry/wait/cancel_wait/release_request/respond/receipt_code/receipt_release/authorize/release_token/release_resource` | 1 each, in `dispatch` |
+  | `au_channel_acquire`, `au_channel_ordered`, `au_channel_exactly_once`, `au_channel_release` | 1 each |
+  | `au_gpu_submit` | `len / HOST_BYTES_PER_STEP`, charged before the body is copied |
+
+  `austral_reset_fuel`/`austral_set_sandbox_region` are host control calls,
+  not guest work: they arm the meter and the clamp and are not registered as
+  module-callable symbols, which is why they carry no price of their own.
 - **Both metering sites are pinned to the one symbol (2026-12-10).**
   `verify-invariants` requires `emit_fuel_step` (the loop back edge and
   self-tail restart) to route through `emit_global_fuel_step`, the only place

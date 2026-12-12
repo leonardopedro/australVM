@@ -218,6 +218,10 @@ avm_binary_stale_note() {
 #   AUSTRALVM_LIQUID_CHECK  the Liquid pass source the L11a ordering pin reads
 #   AUSTRALVM_LFI_TIER_SRC  the module source the L9 ring-grant pin reads
 #   AUSTRALVM_LFI_GPU_SRC   the GPU batch source the L12 admission-order pin reads
+#   AUSTRALVM_LFI_CPS_SRC   the CPS lowering source the L2 fuel-site pin reads
+#   AUSTRALVM_LFI_LIB_SRC   the runtime source the L2 fuel-site pin reads (the
+#                           `au_*` cost table and its charges), so a control can
+#                           drop one charge in a scratch copy of `lib.rs`
 #   AUSTRALVM_W3_ART_ROOT   the model directory the W3 per-artifact check reads its
 #                           <artifact>.mm0/.mm1 from (passed to the comparator as
 #                           `--artifact-root`), so a control can reproduce "this
@@ -352,6 +356,51 @@ if command -v lean >/dev/null 2>&1 || command -v nix >/dev/null 2>&1; then
 else
     gap "D21: Lean induction shell (tooling absent: neither lean nor nix on PATH)"
 fi
+
+# --- UL7b: the Why3-extracted OCaml ⇄ AustralVM translator edge -------------
+# The N13.4 edge is trusted (nothing in MM0 re-derives "these two programs
+# compute the same function"), so it is held to three measured objects, each a
+# script of its own so it can be re-run without the whole sweep:
+#
+#   check-ocaml-anchor         replays the edge against the pinned
+#                              `lib/authorize_gate.ml` + the fixture, with four
+#                              controls that must be *differences* (exit 1) and
+#                              never "could not compare" (exit 2);
+#   check-why3-extraction-pins re-extracts the three linked `.ml` modules from
+#                              their `.mlw` and compares byte for byte;
+#   check-why3-a1-range        the A1 no-wrap band, plus `--selftest` so the
+#                              band's own rules cannot pass by matching nothing.
+#
+# The anchor reads the fixture and the two `.aum` modules from the sibling
+# `unfer` checkout and needs a built `logos`, so a workspace without them is an
+# explained gap (the fixture cannot be resolved, the comparison cannot run),
+# never a pass. `check_py_gap_ok` covers the pins' documented exit 2.
+_ul7b_run() {
+    local name="$1" out
+    shift
+    if out=$("$@" 2>&1); then
+        printf '%s\n' "$out" | sed 's/^/    /'
+        check "$name" true
+    else
+        printf '%s\n' "$out"
+        check "$name" false
+    fi
+}
+_ul7b_logos="${UNFER_LOGOS_BIN:-$repo_root/../unfer/target/debug/logos}"
+if [ ! -d "$repo_root/../unfer/logos/testdata/ocaml_iso" ]; then
+    gap "UL7b: the OCaml ⇄ AustralVM anchor compares (sibling unfer repo not present at ../unfer, so the fixture and both .aum modules cannot be resolved)"
+elif [ ! -x "$_ul7b_logos" ] && ! command -v logos >/dev/null 2>&1; then
+    gap "UL7b: the OCaml ⇄ AustralVM anchor compares (tooling absent: no logos binary; build it in ../unfer with cargo build -p logos --bin logos)"
+else
+    _ul7b_run "UL7b: the authorize_gate anchor compares, conditionals included, with differences as controls" \
+        python3 "$repo_root/scripts/check-ocaml-anchor"
+fi
+check_py_gap_ok "UL7b: the three extracted .ml modules are byte-identical to why3 extract of their .mlw" \
+    python3 "$repo_root/scripts/check-why3-extraction-pins"
+_ul7b_run "UL7b: every spec with integer arithmetic declares the A1 no-wrap bound" \
+    python3 "$repo_root/scripts/check-why3-a1-range"
+_ul7b_run "UL7b: the A1 no-wrap band refuses each way a spec can leave it" \
+    python3 "$repo_root/scripts/check-why3-a1-range" --selftest
 
 # --- Phase D: the Lean4 -> DeltaNets -> MM0 certificate (docs/lean4mm0.md §5) ---
 #
@@ -4390,7 +4439,10 @@ check "LFI: the unmetered fuel path is pinned by its object bytes (L2)" \
 # a scratch copy whose loop-turn wrapper no longer routes through the shared
 # emitter must fail it, and the mutation must actually have applied.
 _lfi_cps_src="${AUSTRALVM_LFI_CPS_SRC:-$repo_root/safestos/cranelift/src/cps.rs}"
-_lfi_lib_src="$repo_root/safestos/cranelift/src/lib.rs"
+_lfi_lib_src="${AUSTRALVM_LFI_LIB_SRC:-$repo_root/safestos/cranelift/src/lib.rs}"
+_lfi_dist_src="$repo_root/safestos/cranelift/src/distributed.rs"
+_lfi_channel_src="$repo_root/safestos/cranelift/src/channel_contracts.rs"
+_lfi_gpu_submit_src="$repo_root/safestos/cranelift/src/gpu_batch.rs"
 _lfi_tests="$repo_root/safestos/cranelift/tests/cps_tests.rs"
 _lfi_fuel_sites() {
     local src="$1"
@@ -4426,9 +4478,23 @@ _lfi_fuel_sites() {
         awk "/pub extern \"C\" fn $arith_fn\\(/,/^}/" "$_lfi_lib_src" \
             | grep -q 'global_fuel_charge(1)' || return 1
     done
+    # The D17/D19 host authority is runtime calls too. The Distributed verbs
+    # all funnel through `dispatch` and the channel verbs through three entry
+    # points, so charging there covers every symbol, and a symbol that stopped
+    # charging would be a free host call with an argument-sized body.
+    awk '/^fn dispatch/,/^}/' "$_lfi_dist_src" \
+        | grep -q 'global_fuel_charge(1)' || return 1
+    local channel_fn
+    for channel_fn in au_channel_acquire au_channel_release; do
+        awk "/pub extern \"C\" fn $channel_fn\\(/,/^}/" "$_lfi_channel_src" \
+            | grep -q 'global_fuel_charge(1)' || return 1
+    done
+    awk '/^fn with_contract/,/^}/' "$_lfi_channel_src" \
+        | grep -q 'global_fuel_charge(1)' || return 1
     grep -q 'fn a_print_pays_for_the_bytes_it_writes' "$_lfi_tests" || return 1
     grep -q 'fn a_constant_charge_intrinsic_pays_exactly_one_step' "$_lfi_tests" || return 1
     grep -q 'fn arithmetic_intrinsics_pay_exactly_one_step' "$_lfi_tests" || return 1
+    grep -q 'fn host_authority_intrinsics_pay_exactly_one_step' "$_lfi_tests" || return 1
     # The behavioural half re-execs this binary at `--exact <child>`. A harness
     # filter that matches no test still exits 0 (``running 0 tests``), so a
     # renamed child leaves the pair re-executing nothing and the intrinsic
@@ -4436,6 +4502,26 @@ _lfi_fuel_sites() {
     # so the measurement cannot be lost to a rename.
     grep -q 'fn const_charge_child_exit' "$_lfi_tests" || return 1
     grep -q '"const_charge_child_exit"' "$_lfi_tests"
+}
+
+# L12 stage B's `au_gpu_submit` copies a declared byte count out of the module's
+# arena, so it pays `len / HOST_BYTES_PER_STEP` like the print group (the call
+# step is the caller's). Two things have to hold together, and a source grep for
+# the charge alone would miss the first: the module is compiled only under the
+# `gpu-batch` feature (a host grants the tier), and the charge is measured by a
+# test that only that feature builds. So the pin reads the wiring, the charge in
+# the body, and the test's own name — the same rule the other metering pins
+# follow. Its control (below) drifts the charge out of a scratch copy.
+_lfi_gpu_tests="$repo_root/safestos/cranelift/tests/gpu_batch.rs"
+_lfi_gpu_batch_sites() {
+    local src="$1"
+    awk '/^#\[cfg\(feature = "gpu-batch"\)\]$/{ getline; if ($0 == "pub mod gpu_batch;") found = 1 } END { exit !found }' \
+        "$_lfi_lib_src" || return 1
+    awk '/pub extern "C" fn au_gpu_submit/,/^}/' "$src" \
+        | grep -q 'global_fuel_charge(len / cps::HOST_BYTES_PER_STEP)' || return 1
+    grep -q 'fn au_gpu_submit_pays_for_the_bytes_it_copies' "$_lfi_gpu_tests" || return 1
+    grep -q 'fn gpu_fuel_child_exit' "$_lfi_gpu_tests" || return 1
+    grep -q '"gpu_fuel_child_exit"' "$_lfi_gpu_tests"
 }
 
 # The pin reads `cps.rs`/`lib.rs`, but what a hosted run loads is the bridge
@@ -4462,7 +4548,8 @@ _lfi_stale_bridge_src() {
     done
 }
 _lfi_stale_src=""
-if [ -z "${AUSTRALVM_LFI_CPS_SRC:-}" ] && [ -f "$_bridge_so" ]; then
+if [ -z "${AUSTRALVM_LFI_CPS_SRC:-}" ] && [ -z "${AUSTRALVM_LFI_LIB_SRC:-}" ] \
+        && [ -f "$_bridge_so" ]; then
     _lfi_stale_src="$(_lfi_stale_bridge_src "$_bridge_so" \
         "$repo_root/safestos/cranelift/src/cps.rs" \
         "$repo_root/safestos/cranelift/src/lib.rs")"
@@ -4486,6 +4573,25 @@ fi
 rm -rf "$_lfi_fuel_probe"
 check "LFI: the fuel-site pin refuses a loop turn that left the shared step (L2)" \
     test "$_lfi_fuel_drifted" = yes
+
+# The gpu-submit charge is a comparison with its own control: the same scratch
+# copy with the charge line removed must fail the pin, so a pin that only read
+# the test name (or only the feature wiring) cannot pass as a measurement.
+_lfi_gpu_probe="$(mktemp -d)"
+sed 's/^    cps::global_fuel_charge(len \/ cps::HOST_BYTES_PER_STEP);$/    \/\/ drifted/' \
+    "$_lfi_gpu_submit_src" > "$_lfi_gpu_probe/gpu_batch.rs"
+_lfi_gpu_drifted=""
+if ! cmp -s "$_lfi_gpu_submit_src" "$_lfi_gpu_probe/gpu_batch.rs" \
+        && ! _lfi_gpu_batch_sites "$_lfi_gpu_probe/gpu_batch.rs"; then
+    _lfi_gpu_drifted=yes
+fi
+rm -rf "$_lfi_gpu_probe"
+_lfi_gpu_held=""
+if _lfi_gpu_batch_sites "$_lfi_gpu_submit_src"; then
+    _lfi_gpu_held=yes
+fi
+check "LFI: au_gpu_submit prices the bytes it copies under the gpu-batch feature (L2)" \
+    test "$_lfi_gpu_held$_lfi_gpu_drifted" = yesyes
 
 # The stale-bridge refusal has only one direction in a normal run (the loaded
 # bridge is current, so the pin passes), so the gate stamps a scratch pair both

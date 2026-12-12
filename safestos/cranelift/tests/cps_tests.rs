@@ -1025,6 +1025,28 @@ fn arithmetic_intrinsics_pay_exactly_one_step() {
     }
 }
 
+/// L2: the D17/D19 host authority verbs are constant charge as well.
+/// `au_dist_*` all funnel through `distributed::dispatch` and the channel
+/// verbs through `au_channel_acquire`/`with_contract`/`au_channel_release`,
+/// so each verb spends exactly one step before the transport or the registry
+/// is touched. Measured the same way as the intrinsics above: a budget of 0
+/// must abort, a budget of 1 must finish.
+#[test]
+fn host_authority_intrinsics_pay_exactly_one_step() {
+    for op in ["dist_reset", "channel_acquire"] {
+        let trapped = run_const_charge_child(op, "0");
+        assert_trapped(&trapped, "Fuel budget exhausted");
+
+        let fits = run_const_charge_child(op, "1");
+        assert!(
+            fits.status.success(),
+            "{op}: a one-step charge must fit in a budget of 1: status {:?}\nstderr: {}",
+            fits.status,
+            String::from_utf8_lossy(&fits.stderr)
+        );
+    }
+}
+
 /// L4: `AVM_LFI_BTI=1` puts a `bti` landing pad at function entry. Since
 /// cranelift-codegen 0.138 the setting exists (as an ISA setting), so a
 /// successful compile without a pad is the case this test forbids; an older
@@ -1602,6 +1624,21 @@ fn const_charge_child_exit() {
                     2.25f64.to_bits() as i64
                 ),
                 (1.5f64 / 2.25).to_bits() as i64
+            );
+        }
+        // The D17/D19 host authority. `dist_reset` is the one Distributed verb
+        // with no argument, and it must still spend a step (the transport or
+        // the local authority is host work). The channel acquire builds a
+        // contract, so at a budget of 1 it must return a live handle; the
+        // handle is left in the child's table, which is freed at exit.
+        "dist_reset" => {
+            assert_eq!(austral_cranelift_bridge::distributed::au_dist_reset(), 0);
+        }
+        "channel_acquire" => {
+            let handle = austral_cranelift_bridge::channel_contracts::au_channel_acquire();
+            assert!(
+                handle > 0,
+                "a live submission contract must yield a handle, got {handle}"
             );
         }
         other => panic!("unknown intrinsic {other:?}"),

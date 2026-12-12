@@ -21,7 +21,9 @@ module Egison.Core is
     type Target: Free;
 
     """
-    One matched row. A rule binds its two selected values into this pair.
+    One matched row, as the pair a `firstRow` returns. A cursor hands its row
+    out through the flat `Found` case instead, so enumerating a row does not
+    allocate a pair the fold immediately destructures.
     """
     union Pair: Free is
         case PairOf is
@@ -35,7 +37,7 @@ module Egison.Core is
     conflating it with an empty search.
     """
     union Verdict: Free is
-        case Found is value: Pair;
+        case Found is left: Int64; right: Int64;
         case Done;
         case Limit is code: Int64;
     end;
@@ -97,9 +99,9 @@ module Egison.Core is
     end;
 
     """
-    Apply a fold mode to one row.
+    Apply a fold mode to the two values a `Found` carries.
     """
-    function reduce(mode: FoldMode, row: Pair): Int64;
+    function reduceValues(mode: FoldMode, left: Int64, right: Int64): Int64;
 
     """
     Allocate a target of `count` Int64 cells. Aborts on allocation failure.

@@ -78,26 +78,23 @@ module body Example.EgisonBenchDedup is
         while running do
             let verdict: Verdict := advance(&!cursor);
             case verdict of
-                when Found(value: Pair) do
-                    case value of
-                        when PairOf(left: Int64, right: Int64) do
-                            var low: Int64 := left;
-                            var high: Int64 := right;
-                            if left > right then
-                                low := right;
-                                high := left;
-                            else
-                                skip;
-                            end if;
-                            if firstSeen(seen, (low * modulus) + high) = 1 then
-                                total := total * 131;
-                                total := total - ((total / 1000000007) * 1000000007);
-                                total := total + ((low * 31) + high);
-                                total := total - ((total / 1000000007) * 1000000007);
-                            else
-                                skip;
-                            end if;
-                    end case;
+                when Found(left: Int64, right: Int64) do
+                    var low: Int64 := left;
+                    var high: Int64 := right;
+                    if left > right then
+                        low := right;
+                        high := left;
+                    else
+                        skip;
+                    end if;
+                    if firstSeen(seen, (low * modulus) + high) = 1 then
+                        total := total * 131;
+                        total := total - ((total / 1000000007) * 1000000007);
+                        total := total + ((low * 31) + high);
+                        total := total - ((total / 1000000007) * 1000000007);
+                    else
+                        skip;
+                    end if;
                 when Done do
                     running := false;
                 when Limit(code: Int64) do

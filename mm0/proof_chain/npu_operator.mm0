@@ -83,7 +83,7 @@
 -- cites: mm0/proof_chain/npu/quantdot.toml sha256=431f201371ab966ad3acb57c615c0a603023a61dbe6d4b1dfc880f4cccf029ff
 -- cites: examples/npu/QuantDot.aui sha256=2453f657f101d4a386f4f8e4d564c018112405c54c108d7a14fc8ee079bfe410
 -- cites: examples/npu/QuantDot.aum sha256=e42a14641fdd07470142684c433eec7498650e61c2454b090cb428c8bbb587bb
--- cites: lib/npu_dma_gate.ml sha256=89ff0df88c6b334187eab7455dfc803bb7ba6f5fef7278a69b60c91f23d88673
+-- cites: lib/npu_dma_gate.ml sha256=d73504fe23d381ffec1590099c4dc8641691eb38cea77462982962fa210f1ded
 --
 -- certificate: [gap] — one stated obligation per stage, no proof. No
 --   `mm0/approved/npu_operator.stmts` exists, so this is not a W3 statement of

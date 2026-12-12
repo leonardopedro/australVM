@@ -951,7 +951,10 @@ fn install_gpu_tier(
             if !json {
                 println!(
                     "modhost: GPU replayer {exe} started (pid {}, executor {})",
-                    replayer.id(),
+                    replayer
+                        .id()
+                        .map(|pid| pid.to_string())
+                        .unwrap_or_else(|| "unknown".into()),
                     if gpu_device { "device" } else { "reference" }
                 );
             }

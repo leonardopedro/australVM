@@ -86,18 +86,15 @@ module body Example.EgisonFockOrderRunner is
         while running do
             let verdict: Verdict := advance(&!cursor);
             case verdict of
-                when Found(value: Pair) do
-                    case value of
-                        when PairOf(left: Int64, right: Int64) do
-                            let leftPos: Int64 := left / 64;
-                            let rightPos: Int64 := right / 64;
-                            if ((rightPos = (leftPos + 1)) and (opOf(left) = 0)) and (opOf(right) = 1) then
-                                answer := ((leftPos * 100) + (modeOf(left) * 10)) + modeOf(right);
-                                running := false;
-                            else
-                                skip;
-                            end if;
-                    end case;
+                when Found(left: Int64, right: Int64) do
+                    let leftPos: Int64 := left / 64;
+                    let rightPos: Int64 := right / 64;
+                    if ((rightPos = (leftPos + 1)) and (opOf(left) = 0)) and (opOf(right) = 1) then
+                        answer := ((leftPos * 100) + (modeOf(left) * 10)) + modeOf(right);
+                        running := false;
+                    else
+                        skip;
+                    end if;
                 when Done do
                     running := false;
                 when Limit(code: Int64) do

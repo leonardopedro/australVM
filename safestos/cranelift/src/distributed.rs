@@ -850,6 +850,12 @@ pub fn apply(authority: &mut Authority, operation: Operation) -> i64 {
 }
 
 fn dispatch(operation: Operation) -> i64 {
+    // L2: every `au_dist_*` verb is one host operation whose argument is an
+    // opaque handle or id, never a byte count, so a metered guest cannot make
+    // the host do unbounded work by passing a large number. One step is charged
+    // before the transport or the local authority is touched, so a zero budget
+    // refuses the call instead of letting it run and failing afterwards.
+    crate::cps::global_fuel_charge(1);
     {
         let mut slot = transport()
             .lock()

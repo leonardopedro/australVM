@@ -56,7 +56,10 @@ COMMANDS (implemented over the real subsystems):
                                against one profile, without installing it:
                                a directory is walked, non-ELF files are
                                counted and skipped, and any refusal names the
-                               file and exits 1. --profile is required: an
+                               file and exits 1. --report instead judges
+                               every file and prints each ELF's alignment,
+                               interpreter, and RPATH/RUNPATH. --profile is
+                               required: an
                                Android payload accepted as `posix-generic`
                                would skip exactly the rules it needs.
   get <manifest-hex> [-o FILE] [--hot-limit SZ]
@@ -2046,11 +2049,16 @@ fn cps_helper(args: &[String]) -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("cps2cell"))
 }
 
-/// `audit <path>... --profile NAME` — judge every ELF under the given paths
-/// against one profile, without installing anything. The same fail-closed rule
-/// `install` and `build-chain` use, exposed on its own so a tree built by
-/// another driver (a Termux `build-package.sh` tree, a `.deb` payload) can be
-/// judged before it is published.
+/// `audit <path>... --profile NAME [--report]` — judge every ELF under the
+/// given paths against one profile, without installing anything. The same
+/// fail-closed rule `install` and `build-chain` use, exposed on its own so a
+/// tree built by another driver (a Termux `build-package.sh` tree, a `.deb`
+/// payload) can be judged before it is published.
+///
+/// `--report` judges every file instead of stopping at the first refusal and
+/// prints the facts each verdict was reached from. Gate G2 asks for the
+/// alignment, interpreter, and runpath of every ELF in a tier, and a
+/// fail-closed walk only ever names the first one that is wrong.
 fn cmd_audit(_ctx: &Ctx, args: &[String]) -> Result<String, String> {
     let paths = positionals(args);
     if paths.is_empty() {
@@ -2070,24 +2078,72 @@ fn cmd_audit(_ctx: &Ctx, args: &[String]) -> Result<String, String> {
         collect_files(Path::new(path), &mut files)?;
     }
     files.sort();
+    let report = args.iter().any(|arg| arg == "--report");
     let mut audited = 0usize;
+    let mut refused = 0usize;
     let mut skipped = 0usize;
+    let mut rows = Vec::new();
     for path in &files {
         let bytes = std::fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
         if !bytes.starts_with(b"\x7fELF") {
             skipped += 1;
             continue;
         }
-        elf_audit::check_auto(&bytes, profile)
-            .map_err(|e| format!("{}: {e}", path.display()))?;
-        audited += 1;
+        let verdict = elf_audit::check_auto(&bytes, profile);
+        if !report {
+            verdict.map_err(|e| format!("{}: {e}", path.display()))?;
+            audited += 1;
+            continue;
+        }
+
+        let mut row = serde_json::json!({
+            "path": path.display().to_string(),
+        });
+        match elf_audit::audit(&bytes) {
+            Ok(facts) => {
+                row["role"] = serde_json::json!(match elf_audit::role_of(&facts) {
+                    elf_audit::ElfRole::Executable => "executable",
+                    elf_audit::ElfRole::SharedLibrary => "shared_library",
+                });
+                row["class"] = serde_json::json!(facts.class);
+                row["e_type"] = serde_json::json!(facts.e_type);
+                row["entry"] = serde_json::json!(facts.entry);
+                row["interp"] = serde_json::json!(facts.interp);
+                row["page_align"] = serde_json::json!(facts.page_align);
+                row["rpath"] = serde_json::json!(facts.rpath);
+                row["runpath"] = serde_json::json!(facts.runpath);
+                row["prefix_mode"] = serde_json::json!(match facts.prefix_mode {
+                    elf_audit::PrefixMode::Relocatable => "relocatable",
+                    elf_audit::PrefixMode::Pinned => "pinned",
+                });
+            }
+            Err(error) => {
+                row["facts"] = serde_json::json!(error.to_string());
+            }
+        }
+        match verdict {
+            Ok(_) => {
+                audited += 1;
+                row["verdict"] = serde_json::json!("ok");
+            }
+            Err(error) => {
+                refused += 1;
+                row["verdict"] = serde_json::json!("refused");
+                row["error"] = serde_json::json!(error.to_string());
+            }
+        }
+        rows.push(row);
     }
-    Ok(serde_json::json!({
+    let mut out = serde_json::json!({
         "profile": profile.name(),
         "audited": audited,
         "skipped": skipped,
-    })
-    .to_string())
+    });
+    if report {
+        out["refused"] = serde_json::json!(refused);
+        out["files"] = serde_json::json!(rows);
+    }
+    Ok(out.to_string())
 }
 
 /// Every regular file under `path`, in a stable order. A symlink is followed

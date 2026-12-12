@@ -1,69 +1,97 @@
 # E5 non-free collections: where the per-row time goes, same host (aarch64, 12 CPUs).
 #
-# The non-free rows are the largest remaining Austral/Sweet gap (4.6-6.8x on
-# perm2/set_pairs, 13-14x on unordered_raw). The committed reports give the
-# totals; this file decomposes one row's cost into the parts a change could
-# touch, with the same generated cursors the benchmark drives.
+# The non-free rows were the largest remaining Austral/Sweet gap (13-14x on
+# unordered_raw, 4.6-7.4x on perm2/set_pairs/set_repeat). The committed reports
+# give the totals; this file decomposes one row's cost into the parts a change
+# can touch, with the same generated cursors the benchmark drives.
 #
-# Method. Four scratch modules (not committed) import the real generated rules
-# and expose the same enumeration four ways:
+# Method. `scripts/egison-profile` writes four scratch modules (to a temp
+# directory, so nothing in the tree is touched) that import the real generated
+# rules and expose the same enumeration four ways:
 #   checksum  foldRows(target, count, ChecksumOf())      - the manifest's row fold
 #   sum       foldRows(target, count, SumOf())           - same cursor, no division
-#   count     start/advance loop, matched Pair discarded  - cursor advance only
+#   count     start/advance loop, the row's values discarded - cursor advance only
 #   scan      nested loop, `get` at i and j, no cursor    - plain target reads
-# plus, for the multiset, foldRowsWith(..., BreadthFirst(), ChecksumOf()) — its
-# advance has no division/modulo, DFS's does. All entries run interleaved in one
-# JIT server (`call` round-trip included, like scripts/egison-bench), 25-60
-# rounds each, minimum taken: medians on this host are bimodal under other
-# users' load (a slow sample is ~2x), so the median is not a stable estimator.
-# The bench entries themselves are interleaved in the same process, so the
-# decomposition is a same-run comparison, not a comparison with yesterday's log.
+# plus, for the multiset, the same fold and count under BreadthFirst. All entries
+# run interleaved in one JIT server (`call` round-trip included, like
+# scripts/egison-bench), 25-60 rounds each, minimum taken: medians on this host
+# are bimodal under other users' load (a slow sample is ~2x), so the median is
+# not a stable estimator. The bench entries themselves are interleaved in the
+# same process, so the decomposition is a same-run comparison.
 #
 # Sizes: list_pairs/unordered_raw_400 = 200 values over 400 cells, 79800 rows;
 # multiset_pairs/perm2_400 = 400 values, 159600 ordered pairs;
 # set_pairs_200 = 200 distinct values, 40000 rows.
 #
-# Measured 2026-12-12. Absolute times track the committed 2026-12-12 reports
-# (list 4.9-5.0 vs 10.19 median; multiset 10.2-10.5 vs 9.91; set 2.43-2.46 vs
-# 2.42) within the host's run-to-run spread; the ratios below are the finding.
+# Measured 2026-12-12. Re-running the script reproduces these within a few
+# percent on a quiet host; a loaded host raises every row together, so the
+# proportions are the stable part.
 #
 # workload	entry	rows	min_ms	ns_per_row
-list_pairs_400	bl_unordered_raw_400	79800	4.967	62.2
-list_pairs_400	checksum	79800	4.899	61.4
-list_pairs_400	sum	79800	4.118	51.6
-list_pairs_400	count	79800	3.712	46.5
-list_pairs_400	plain_scan	79800	1.094	13.7
-multiset_pairs_400	bm_perm2_400	159600	10.183	63.8
-multiset_pairs_400	checksum	159600	10.464	65.6
-multiset_pairs_400	sum	159600	8.570	53.7
-multiset_pairs_400	count	159600	7.720	48.4
-multiset_pairs_400	bfs_checksum	159600	8.663	54.3
-set_pairs_200	bs_pairs_200	40000	2.430	60.8
-set_pairs_200	checksum	40000	2.461	61.5
-set_pairs_200	sum	40000	1.990	49.8
-set_pairs_200	count	40000	1.770	44.3
+list_pairs_400	bl_unordered_raw_400	79800	2.688	33.7
+list_pairs_400	checksum	79800	2.649	33.2
+list_pairs_400	sum	79800	1.735	21.7
+list_pairs_400	count	79800	2.282	28.6
+list_pairs_400	plain_scan	79800	1.065	13.3
+list_pairs_400	bfs_checksum	79800	3.297	41.3
+multiset_pairs_400	bm_perm2_400	159600	5.059	31.7
+multiset_pairs_400	checksum	159600	5.172	32.4
+multiset_pairs_400	sum	159600	3.313	20.8
+multiset_pairs_400	count	159600	4.349	27.2
+multiset_pairs_400	bfs_count	159600	4.520	28.3
+multiset_pairs_400	bfs_checksum	159600	5.214	32.7
+set_pairs_200	bs_pairs_200	40000	1.213	30.3
+set_pairs_200	checksum	40000	1.224	30.6
+set_pairs_200	sum	40000	0.786	19.7
+set_pairs_200	count	40000	1.051	26.3
 #
-# Decomposition, ns per row (checksum minus sum, sum minus count, count):
-#   workload	cursor_advance	reduce+Pair_parse	checksum_arithmetic	total
-list_pairs_400	46.5	5.1	9.8	61.4
-multiset_pairs_400	48.4	5.3	11.9	65.6
-set_pairs_200	44.3	5.5	11.7	61.5
+# Decomposition, ns per row. `cursor_advance` is the `count` entry (a full
+# advance round trip), `fold_saving` is what folding avoids against that round
+# trip (checksum - count - checksum_arithmetic; negative because the fold builds
+# no verdict), and `checksum_arithmetic` is checksum - sum:
+#   workload	cursor_advance	fold_saving	checksum_arithmetic	total
+list_pairs_400	28.6	-6.9	11.5	33.2
+multiset_pairs_400	27.2	-6.4	11.6	32.4
+set_pairs_200	26.3	-6.6	10.9	30.6
 #
 # Reading:
-#   * The cursor advance is 72-76% of every row: two `get`s, the cursor stores,
-#     and the `PairOf`/`Found` the CPS lowering allocates per row. The plain
-#     scan does the same two reads and loop in 13.7 ns/row, so ~33 ns/row is the
-#     cursor machinery itself, not the target reads.
-#   * The manifest checksum's two `total / 1000000007` divisions cost 9.8-11.9
-#     ns/row (one per family). The fold is part of the frozen workload, so this
-#     is a cost the comparison pays by construction, not a rule defect.
-#   * `reduce(mode, Pair)` plus the case destructure costs ~5 ns/row.
-#   * Multiset DFS pays 11.3 ns/row more than the same fold under BFS, whose
-#     advance wraps with subtraction instead of `k / count` and `k - outer*count`
-#     per candidate. The row set is identical; the checksum differs by order.
+#   * A folded row builds no verdict at all. `advanceRow` runs the old advance
+#     body and writes the row into two cursor fields, returning a `Bool`;
+#     `advance` is the wrapper that rebuilds a `Found`, and `foldCursor` loops
+#     on `advanceRow` and reads `c.left`/`c.right`. One enumeration, three
+#     readers: `advance` still allocates one verdict per step, the fold and
+#     `advanceRow` callers allocate none. Same script, before/after: checksum
+#     list 54.0 -> 33.2, multiset 43.4 -> 32.4, set 50.9 -> 30.6 ns/row; the
+#     fold is now 6.4-6.9 ns/row *cheaper* than a cursor round trip, where it
+#     used to cost 3.8-5.4 ns/row more.
+#   * The committed 2026-12-12 bench/compare reports were re-recorded after it:
+#     `bm_perm2_400` 9.91 -> 5.23 ms, `bm_perm2_200` 2.55 -> 1.40 ms, the perm2
+#     ratio against Sweet 6.41x/6.82x -> 3.29x/3.61x, the overall geometric mean
+#     4.12x -> 2.86x, every checksum unchanged.
+#   * A stepping row is still the largest share of a non-free row (26-29
+#     ns/row): two `get`s, the cursor stores, and the one `Found` the lowering
+#     allocates per row. The plain scan does the same two reads and loop in
+#     13.3 ns/row, so ~13-15 ns/row is the cursor machinery itself, not the
+#     target reads.
+#   * The multiset's DFS advance rebuilds (outside, inner) incrementally: it
+#     used to divide `k / count` and multiply `count * count` per candidate, and
+#     fell through a shared wrapper that built a `Done` and a loop frame on
+#     every call. It now carries `outer`, advances by subtraction, and returns
+#     its row itself, so DFS matches the division-free BFS (27.2 vs 28.3 ns of
+#     advance now).
+#   * The manifest checksum's two `total / 1000000007` divisions cost 10.9-11.6
+#     ns/row. The fold is part of the frozen workload, so this is a cost the
+#     comparison pays by construction, not a rule defect.
 #   * Target construction is not a factor at these sizes: the manifest's setup
-#     rows measure 0.011 ms (400 cells) and 0.035 ms (200 cells), under 1%.
-#   * Sweet Egison needs 8.7-9.7 ns per row for the same workloads (committed
-#     2026-12-12 compare report), so the whole Austral row is ~6-7x its cost and
-#     the cursor's own share is ~3.5x: the lever is the per-row allocation and
-#     dispatch in the cursor/verdict path, not the enumeration arithmetic.
+#     rows measure 0.011 ms (400 cells) and 0.036 ms (200 cells), under 1%.
+#   * A stepping call that only tests the row no longer pays the verdict
+#     either: `advanceRow` plus `rowLeft`/`rowRight` is the same enumeration
+#     with the row left in the cursor. The benchmark's first-hit scan went
+#     309.9 -> 87.5 ms and `no_hit` 312.0 -> 87.6 ms (13.2x -> 3.7x of Sweet);
+#     a plain nested loop with the same two reads and test is 61 ms, so this
+#     path is within 1.4x of what this JIT does without a cursor at all.
+#   * Sweet Egison needs 8.6-9.8 ns per row for the same workloads (committed
+#     2026-12-12 compare report). `set_repeat` is now 2.5x its cost, `perm2` and
+#     `set_pairs` 3.4-4.7x, and `unordered_raw` 4.1-4.3x. The remaining lever is
+#     the per-row verdict the stepping API allocates, which a fold no longer
+#     pays.

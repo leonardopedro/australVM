@@ -6,8 +6,7 @@ import Egison.Core (
     ChecksumOf,
     FilterMode,
     AnyFirst,
-    EqualsFirst,
-    reduce
+    EqualsFirst
 );
 import Egison.Rules.UnorderedPair (foldRows, foldRowsWith);
 

@@ -674,11 +674,55 @@ case_comparator-gap() {
     expect_pass "Phase D: gap_certificate pins its trust split (9 structural / 0 grounded)" "$cw/g"
 }
 
+# The negative control for the gate's "absent tool is a gap" branch: the W9.3
+# measures need mm0-rs/mm0-c, and a host without them must report `[gap]` rather
+# than `[FAIL]` — otherwise the baseline is red for a missing tool and every
+# control above that needs an unmutated green run stops being exercisable there.
+# The gate runs *unmodified*: the two commands are taken out of PATH and the four
+# measures must be gaps with the run still exiting 0. Where a directory provides
+# them, its other tools (python3, …) are re-exposed through a shim so the gate
+# still works; where they are already absent nothing is removed and the same
+# lines are asserted. The Phase D pass at the end is one claim the drift does
+# not touch, so a run that broke wholesale is not read as a hold.
+case_mm0-toolchain-gap() {
+    local d f b shim="$cw/bin" stripped
+    local -a keep=()
+    mkdir -p "$shim"
+    local IFS=:
+    for d in $PATH; do
+        [ -n "$d" ] || continue
+        if [ -x "$d/mm0-rs" ] || [ -x "$d/mm0-c" ]; then
+            for f in "$d"/*; do
+                b="${f##*/}"
+                case "$b" in mm0-rs|mm0-c) continue ;; esac
+                [ -e "$shim/$b" ] || ln -s "$f" "$shim/$b" 2>/dev/null
+            done
+        else
+            keep+=("$d")
+        fi
+    done
+    unset IFS
+    if [ "${#keep[@]}" -gt 0 ]; then
+        stripped="$shim:$(IFS=:; printf '%s' "${keep[*]}")"
+    else
+        stripped="$shim"
+    fi
+    local rc=0
+    gate_run "$cw/g" PATH="$stripped" || rc=$?
+    [ "$rc" -eq 0 ] || { fail "$CASE: the gate exits $rc where a missing tool is a gap"; return 1; }
+    expect_gap "W9.3: the memory projection not checked (mm0-rs/mm0-c absent" "$cw/g" &&
+    expect_gap "W9.3: the toy projection's theorems not checked (mm0-rs/mm0-c absent" "$cw/g" &&
+    expect_gap "W9.3: the toy's shape figures not compared (no mm0-rs measurement here)" "$cw/g" &&
+    expect_gap "W9.3: the toy's proofs not mutation-tested (mm0-rs absent" "$cw/g" &&
+    expect_pass "Phase D: gap_certificate pins its trust split (9 structural / 0 grounded)" "$cw/g"
+}
+
 CASES="phase-d-trust-split-gap phase-d-trust-split-layout phase-d-theory-coverage
 phase-d-imported-theory phase-d-self-vocabulary phase-d-measured-coverage
 isa-hypothesis-pin clif-vocabulary clif-citations witness-axiom memsafe-edge
 lfi-tier-refusal l10-mount-order l12-admission-order liquid-golden cert-approved
-w3-approved-row bridge-stage-truncation comparator-gap pinned-export-gap"
+w3-approved-row bridge-stage-truncation comparator-gap pinned-export-gap
+mm0-toolchain-gap"
 
 # One case, in its own scratch dir and temporary root. Runs in a subshell: the
 # report lands in `$work/<case>/report` and the status in `$work/<case>/status`,

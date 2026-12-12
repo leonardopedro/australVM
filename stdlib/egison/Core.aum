@@ -78,16 +78,13 @@ module body Egison.Core is
         end case;
     end;
 
-    function reduce(mode: FoldMode, row: Pair): Int64 is
-        case row of
-            when PairOf(left: Int64, right: Int64) do
-                case mode of
-                    when SumOf do
-                        return left + right;
-                    when ChecksumOf do
-                        let scaled: Int64 := left * 31;
-                        return scaled + right;
-                end case;
+    function reduceValues(mode: FoldMode, left: Int64, right: Int64): Int64 is
+        case mode of
+            when SumOf do
+                return left + right;
+            when ChecksumOf do
+                let scaled: Int64 := left * 31;
+                return scaled + right;
         end case;
     end;
 

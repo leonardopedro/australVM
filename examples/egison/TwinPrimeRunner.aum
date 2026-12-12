@@ -27,16 +27,13 @@ module body Example.EgisonTwinPrimeRunner is
         while running and (steps < rows) do
             let verdict: Verdict := advanceStream(&!cursor);
             case verdict of
-                when Found(value: Pair) do
-                    case value of
-                        when PairOf(left: Int64, right: Int64) do
-                            let scaled: Int64 := left * 31;
-                            total := total * 131;
-                            total := total - ((total / 1000000007) * 1000000007);
-                            total := total + scaled;
-                            total := total + right;
-                            total := total - ((total / 1000000007) * 1000000007);
-                    end case;
+                when Found(left: Int64, right: Int64) do
+                    let scaled: Int64 := left * 31;
+                    total := total * 131;
+                    total := total - ((total / 1000000007) * 1000000007);
+                    total := total + scaled;
+                    total := total + right;
+                    total := total - ((total / 1000000007) * 1000000007);
                 when Done do
                     running := false;
                 when Limit(code: Int64) do
@@ -66,11 +63,8 @@ module body Example.EgisonTwinPrimeRunner is
         let verdict: Verdict := advanceStream(&!cursor);
         var answer: Int64 := 0 - 1;
         case verdict of
-            when Found(value: Pair) do
-                case value of
-                    when PairOf(left: Int64, right: Int64) do
-                        answer := (left * 31) + right;
-                end case;
+            when Found(left: Int64, right: Int64) do
+                answer := (left * 31) + right;
             when Done do
                 skip;
             when Limit(code: Int64) do
@@ -90,7 +84,7 @@ module body Example.EgisonTwinPrimeRunner is
         while steps < rows do
             let verdict: Verdict := advanceStream(&!cursor);
             case verdict of
-                when Found(value: Pair) do
+                when Found(left: Int64, right: Int64) do
                     skip;
                 when Done do
                     skip;
@@ -129,7 +123,7 @@ module body Example.EgisonTwinPrimeRunner is
         while steps < 50 do
             let verdict: Verdict := advanceStream(&!cursor);
             case verdict of
-                when Found(value: Pair) do
+                when Found(left: Int64, right: Int64) do
                     skip;
                 when Done do
                     skip;
@@ -152,7 +146,7 @@ module body Example.EgisonTwinPrimeRunner is
         let verdict: Verdict := advanceStream(&!cursor);
         var result: Int64 := 0;
         case verdict of
-            when Found(value: Pair) do
+            when Found(left: Int64, right: Int64) do
                 result := (-1) : Int64;
             when Done do
                 result := (-2) : Int64;
