@@ -102,6 +102,17 @@ cells, 40.8 -> 2.4 ms at 200 and 79.6 -> 2.5 ms for the 400-cell/200-distinct
 case, with the 2x-n scaling dropping from 7.4x to 3.7x. The readings are in
 `docs/data/egison/set-representative-profile.tsv`.
 
+The non-free rows are the largest remaining gap against Sweet (13-14x on
+`unordered_raw`, 4.6-7.4x on `perm2`/`set_pairs`/`set_repeat`), so their
+per-row cost is decomposed in `docs/data/egison/non-free-profile.tsv`: the
+same generated cursors driven with the manifest checksum, with `SumOf`, and
+with advance only, interleaved in one JIT server. At 400 cells the cursor
+advance is 72-76% of the row (46-48 ns/row, against 13.7 ns for the same two
+`get`s in a plain loop, so ~33 ns/row is the cursor/verdict machinery), the
+checksum's two divisions cost 9.8-11.9 ns/row, and `reduce` plus the `Pair`
+destructure ~5; multiset DFS pays another 11 ns/row for its per-candidate
+division that BFS's wrapping advance does not. Target construction is under 1%.
+
 ### Sweet Egison comparator
 
 `examples/egison/comparator/EgisonComparator.hs` is the reference half: the same
