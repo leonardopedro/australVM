@@ -102,16 +102,24 @@ cells, 40.8 -> 2.4 ms at 200 and 79.6 -> 2.5 ms for the 400-cell/200-distinct
 case, with the 2x-n scaling dropping from 7.4x to 3.7x. The readings are in
 `docs/data/egison/set-representative-profile.tsv`.
 
-The non-free rows are the largest remaining gap against Sweet (13-14x on
+The non-free rows are the largest gap against Sweet (13-14x on
 `unordered_raw`, 4.6-7.4x on `perm2`/`set_pairs`/`set_repeat`), so their
 per-row cost is decomposed in `docs/data/egison/non-free-profile.tsv`: the
 same generated cursors driven with the manifest checksum, with `SumOf`, and
 with advance only, interleaved in one JIT server. At 400 cells the cursor
-advance is 72-76% of the row (46-48 ns/row, against 13.7 ns for the same two
-`get`s in a plain loop, so ~33 ns/row is the cursor/verdict machinery), the
-checksum's two divisions cost 9.8-11.9 ns/row, and `reduce` plus the `Pair`
-destructure ~5; multiset DFS pays another 11 ns/row for its per-candidate
-division that BFS's wrapping advance does not. Target construction is under 1%.
+advance is 72-76% of a list or set row (46-48 ns/row, against 13.7 ns for the
+same two `get`s in a plain loop, so ~33 ns/row is the cursor/verdict
+machinery), the checksum's two divisions cost 9.8-11.7 ns/row, and `reduce`
+plus the `Pair` destructure ~5. Target construction is under 1%.
+
+The multiset row followed the profile: its DFS advance rebuilt
+`(outside, inner)` with `k / count` per candidate and fell through a shared
+wrapper that built a `Done` and a loop frame on every call, so it trailed the
+division-free BFS by 11 ns/row. The cursor now carries `outer` and increments
+it with subtraction, and the body returns its verdict itself, which takes DFS
+to the BFS cost (35.8 vs 36.7 ns of advance) and `bm_perm2_400` from 9.9 to
+8.4 ms (`perm2_200` 2.55 to 2.17 ms) with every checksum unchanged. The
+committed 2026-12-12 reports still carry the pre-change `perm2` timings.
 
 ### Sweet Egison comparator
 

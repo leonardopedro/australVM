@@ -40,6 +40,7 @@ module body Egison.Rules.MultisetPairs is
         position: Index;
         inner: Index;
         strategy: SearchStrategy;
+        outer: Index;
     end;
 
     function start(target: Target, count: Index): Cursor is
@@ -47,12 +48,19 @@ module body Egison.Rules.MultisetPairs is
     end;
 
     function startWith(target: Target, count: Index, strategy: SearchStrategy): Cursor is
+        var initialInner: Index := 0;
+        if isBreadthFirst(strategy) then
+            initialInner := 1 : Index;
+        else
+            skip;
+        end if;
         return Cursor(
             target => target,
             count => count,
             position => 0,
-            inner => 1,
-            strategy => strategy
+            inner => initialInner,
+            strategy => strategy,
+            outer => 0
         );
     end;
 
@@ -99,39 +107,42 @@ module body Egison.Rules.MultisetPairs is
         else
             skip;
         end if;
-        var i: Index := cursor->position;
-        var answer: Verdict := Done();
-        var searching: Bool := true;
-        while searching do
-            if (cursor->count = 0) then
-                searching := false;
-                cursor->position := cursor->count;
-            else
                 var k: Index := cursor->position;
-                var outer: Index := k / cursor->count;
-                var innerIndex: Index := k - (outer * cursor->count);
-                while (outer = innerIndex) and (k < (cursor->count * cursor->count)) do
+                var outer: Index := cursor->outer;
+                var innerIndex: Index := cursor->inner;
+                while (outer = innerIndex) and (outer < cursor->count) do
                     k := k + 1;
-                    outer := k / cursor->count;
-                    innerIndex := k - (outer * cursor->count);
+                    innerIndex := innerIndex + 1;
+                    if innerIndex = cursor->count then
+                        innerIndex := 0 : Index;
+                        outer := outer + 1;
+                    else
+                        skip;
+                    end if;
                 end while;
-                if k >= (cursor->count * cursor->count) then
-                    searching := false;
+                if outer >= cursor->count then
                     cursor->position := k;
+                    return Done();
                 else
                     let left: Int64 := get(cursor->target, outer);
                     let right: Int64 := get(cursor->target, innerIndex);
-                    answer := Found(value => PairOf(left => left, right => right));
                     cursor->position := k + 1;
-                    searching := false;
+                    innerIndex := innerIndex + 1;
+                    if innerIndex = cursor->count then
+                        innerIndex := 0 : Index;
+                        outer := outer + 1;
+                    else
+                        skip;
+                    end if;
+                    cursor->outer := outer;
+                    cursor->inner := innerIndex;
+                    return Found(value => PairOf(left => left, right => right));
                 end if;
-            end if;
-        end while;
-        return answer;
+        return Done();
     end;
 
     function finish(cursor: Cursor): Unit is
-        let { target: Target, count: Index, position: Index, inner: Index, strategy: SearchStrategy } := cursor;
+        let { target: Target, count: Index, position: Index, inner: Index, strategy: SearchStrategy, outer: Index } := cursor;
         release(target);
         return nil;
     end;

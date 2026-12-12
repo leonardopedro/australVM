@@ -141,6 +141,24 @@ module Egison.Rules.{module} is
 end module.
 '''
 
+# The DFS half of `advance`: a body that fills `answer` and clears `searching`.
+# A template whose body returns its verdict itself (the multiset) substitutes
+# the body alone, so its advance does not build a `Done` and a loop frame per
+# call that the returned value immediately discards.
+DFS_FRAMEWORK = """        var i: Index := cursor->position;
+        var answer: Verdict := Done();
+        var searching: Bool := true;
+        while searching do
+            if ({bound}) then
+                searching := false;
+                cursor->position := cursor->count;
+            else
+{body}
+            end if;
+        end while;
+        return answer;
+"""
+
 VECTOR_IMPL = """import Egison.Core (
     Target,
     Pair,
@@ -197,19 +215,7 @@ module body Egison.Rules.{module} is
 
     generic [R: Region]
     function advance(cursor: &![Cursor, R]): Verdict is
-{bfs_branch}        var i: Index := cursor->position;
-        var answer: Verdict := Done();
-        var searching: Bool := true;
-        while searching do
-            if ({bound}) then
-                searching := false;
-                cursor->position := cursor->count;
-            else
-{body}
-            end if;
-        end while;
-        return answer;
-    end;
+{bfs_branch}{dfs_block}    end;
 
     function finish(cursor: Cursor): Unit is
         let {{ target: Target, count: Index, position: Index, inner: Index, strategy: SearchStrategy{finish_fields} }} := cursor;
@@ -1211,6 +1217,16 @@ def render(rule):
         )
     else:  # pragma: no cover - classify() is exhaustive
         die("internal: no template for %s" % template)
+    # The multiset DFS advance keeps its (outer, innerIndex) decomposition in
+    # the cursor and increments it with subtraction, so a candidate costs no
+    # division; `inner` is the BFS offset for the other strategy, so `startWith`
+    # seeds it 0 under DFS and 1 under BFS.
+    multiset = template == "multiset_pairs"
+    dfs_block = (
+        body + "\n        return Done();\n"
+        if multiset
+        else DFS_FRAMEWORK.format(bound=bound, body=body)
+    )
     interface = INTERFACE.format(
         module=module,
         rule=rule["name"],
@@ -1230,7 +1246,8 @@ def render(rule):
         module=module,
         bound=bound,
         body=body,
-        initial_inner="1",
+        dfs_block=dfs_block,
+        initial_inner="initialInner" if multiset else "1",
         bfs_branch=bfs_branch,
         stream_impl=(
             LIST_PAIRS_STREAM_IMPL if template == "list_pairs" else ""
@@ -1238,10 +1255,19 @@ def render(rule):
         cursor_helpers="",
         predicate_imports="",
         cursor_imports="",
-        cursor_fields="",
-        start_extra="",
-        start_fields="",
-        finish_fields="",
+        cursor_fields="\n        outer: Index;" if multiset else "",
+        start_extra=(
+            "        var initialInner: Index := 0;\n"
+            "        if isBreadthFirst(strategy) then\n"
+            "            initialInner := 1 : Index;\n"
+            "        else\n"
+            "            skip;\n"
+            "        end if;\n"
+        )
+        if multiset
+        else "",
+        start_fields=",\n            outer => 0" if multiset else "",
+        finish_fields=", outer: Index" if multiset else "",
         finish_release="",
     )
 
@@ -1296,13 +1322,17 @@ def render_set(rule, module, header, params):
         first_args="target: Target, count: Index",
         fold_args="target: Target, count: Index",
     )
+    set_body = SET_BODY.format(
+        left_condition=conditions["i"],
+        right_condition=conditions["j"],
+    )
     body = VECTOR_IMPL.format(
         module=module,
         bound="cursor->count = 0",
         initial_inner="0",
-        body=SET_BODY.format(
-            left_condition=conditions["i"],
-            right_condition=conditions["j"],
+        body=set_body,
+        dfs_block=DFS_FRAMEWORK.format(
+            bound="cursor->count = 0", body=set_body
         ),
         bfs_branch="",
         stream_impl=SET_STREAM_IMPL.format(
@@ -1377,22 +1407,35 @@ def render_stream_adjacent(rule, module, header, params):
 
 
 MULTISET_BODY = """                var k: Index := cursor->position;
-                var outer: Index := k / cursor->count;
-                var innerIndex: Index := k - (outer * cursor->count);
-                while (outer = innerIndex) and (k < (cursor->count * cursor->count)) do
+                var outer: Index := cursor->outer;
+                var innerIndex: Index := cursor->inner;
+                while (outer = innerIndex) and (outer < cursor->count) do
                     k := k + 1;
-                    outer := k / cursor->count;
-                    innerIndex := k - (outer * cursor->count);
+                    innerIndex := innerIndex + 1;
+                    if innerIndex = cursor->count then
+                        innerIndex := 0 : Index;
+                        outer := outer + 1;
+                    else
+                        skip;
+                    end if;
                 end while;
-                if k >= (cursor->count * cursor->count) then
-                    searching := false;
+                if outer >= cursor->count then
                     cursor->position := k;
+                    return Done();
                 else
                     let left: Int64 := get(cursor->target, outer);
                     let right: Int64 := get(cursor->target, innerIndex);
-                    answer := Found(value => PairOf(left => left, right => right));
                     cursor->position := k + 1;
-                    searching := false;
+                    innerIndex := innerIndex + 1;
+                    if innerIndex = cursor->count then
+                        innerIndex := 0 : Index;
+                        outer := outer + 1;
+                    else
+                        skip;
+                    end if;
+                    cursor->outer := outer;
+                    cursor->inner := innerIndex;
+                    return Found(value => PairOf(left => left, right => right));
                 end if;"""
 
 
