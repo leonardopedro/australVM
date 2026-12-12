@@ -10,11 +10,15 @@
 # and runs the gate with `AUSTRALVM_EGISON_CONFORMANCE` pointing at it.
 #
 # The oracle resolves its tree from its own location, the way the generator
-# does, so the copy is given a tree by symlink: `stdlib/`, `examples/`,
-# `austral` and `PLAN_egison.md` are the real ones. Symlinking rather than
-# copying is the point — the modules, the compiler and the plan are exactly what
-# the committed run measures, and the only thing that differs is the enumeration
-# under test.
+# does, so the copy is given a tree: every top-level entry by symlink and
+# `scripts/` by copy. Symlinking rather than copying is the point — the modules,
+# the compiler and the plan are exactly what the committed run measures, and the
+# only thing that differs is the enumeration under test. The tree is taken whole
+# rather than as a list of entries because a list rots the moment the oracle
+# grows a dependency: run 48945714629 was red because `scripts/egison-conformance`
+# had begun running `scripts/mathed-replay` (which reads `safestos/`, `stdlib/`
+# and `./austral` in turn) and the copy carried neither, so the pristine run
+# failed before it could testify about anything.
 #
 # It requires
 #   - the unperturbed copy to accept first, so the later failure is the drift
@@ -56,14 +60,17 @@ fi
 
 scratch="$(mktemp -d "${TMPDIR:-/tmp}/egison-conf-drift-XXXXXX")"
 trap 'rm -rf "$scratch"' EXIT
-mkdir -p "$scratch/scripts"
-cp "$ROOT/scripts/egison-conformance" "$scratch/scripts/egison-conformance"
 # The oracle's ROOT is `dirname(dirname(__file__))`, so the copy needs the tree
-# it reads. Symlinks keep the modules, compiler and plan identical to the real
-# run; only the enumeration below is written into the copy.
-for link in stdlib examples austral PLAN_egison.md; do
-    ln -s "$ROOT/$link" "$scratch/$link"
+# it reads — including the sibling scripts it runs, one of which compiles through
+# `./austral` and loads the bridge from `safestos/cranelift/target/release`.
+# Every top-level entry but `scripts` is symlinked and `scripts` is copied, so a
+# new dependency inside `scripts/` is carried without editing this list.
+for entry in "$ROOT"/*; do
+    name="${entry##*/}"
+    [ "$name" = scripts ] && continue
+    ln -s "$entry" "$scratch/$name"
 done
+cp -a "$ROOT/scripts" "$scratch/scripts"
 oracle="$scratch/scripts/egison-conformance"
 
 run_oracle() {
