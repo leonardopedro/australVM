@@ -39,6 +39,9 @@ fn registry() -> &'static Mutex<Registry> {
 /// [`STATUS_CONTRACT_INVALID`] instead of a handle.
 #[no_mangle]
 pub extern "C" fn au_channel_acquire() -> i64 {
+    // L2: building the contract and taking a table slot is one host operation,
+    // charged before the work so an exhausted budget refuses it.
+    crate::cps::global_fuel_charge(1);
     let contract = match consensus_live_submission_contract() {
         Ok(contract) => contract,
         Err(_) => return STATUS_CONTRACT_INVALID,
@@ -59,6 +62,8 @@ pub extern "C" fn au_channel_acquire() -> i64 {
 }
 
 fn with_contract(handle: i64, probe: impl FnOnce(&ChannelContract) -> bool) -> i64 {
+    // L2: both probe verbs are one constant host lookup under one step.
+    crate::cps::global_fuel_charge(1);
     if handle <= 0 {
         return STATUS_INVALID;
     }
@@ -87,6 +92,9 @@ pub extern "C" fn au_channel_exactly_once(handle: i64) -> i64 {
 /// Release the handle. A second release is refused.
 #[no_mangle]
 pub extern "C" fn au_channel_release(handle: i64) -> i64 {
+    // L2: releasing a slot is one host operation, charged before the registry
+    // is touched.
+    crate::cps::global_fuel_charge(1);
     if handle <= 0 {
         return STATUS_INVALID;
     }

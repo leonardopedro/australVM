@@ -218,6 +218,10 @@ avm_binary_stale_note() {
 #   AUSTRALVM_LIQUID_CHECK  the Liquid pass source the L11a ordering pin reads
 #   AUSTRALVM_LFI_TIER_SRC  the module source the L9 ring-grant pin reads
 #   AUSTRALVM_LFI_GPU_SRC   the GPU batch source the L12 admission-order pin reads
+#   AUSTRALVM_LFI_CPS_SRC   the CPS lowering source the L2 fuel-site pin reads
+#   AUSTRALVM_LFI_LIB_SRC   the runtime source the L2 fuel-site pin reads (the
+#                           `au_*` cost table and its charges), so a control can
+#                           drop one charge in a scratch copy of `lib.rs`
 #   AUSTRALVM_W3_ART_ROOT   the model directory the W3 per-artifact check reads its
 #                           <artifact>.mm0/.mm1 from (passed to the comparator as
 #                           `--artifact-root`), so a control can reproduce "this
@@ -4426,7 +4430,10 @@ check "LFI: the unmetered fuel path is pinned by its object bytes (L2)" \
 # a scratch copy whose loop-turn wrapper no longer routes through the shared
 # emitter must fail it, and the mutation must actually have applied.
 _lfi_cps_src="${AUSTRALVM_LFI_CPS_SRC:-$repo_root/safestos/cranelift/src/cps.rs}"
-_lfi_lib_src="$repo_root/safestos/cranelift/src/lib.rs"
+_lfi_lib_src="${AUSTRALVM_LFI_LIB_SRC:-$repo_root/safestos/cranelift/src/lib.rs}"
+_lfi_dist_src="$repo_root/safestos/cranelift/src/distributed.rs"
+_lfi_channel_src="$repo_root/safestos/cranelift/src/channel_contracts.rs"
+_lfi_gpu_submit_src="$repo_root/safestos/cranelift/src/gpu_batch.rs"
 _lfi_tests="$repo_root/safestos/cranelift/tests/cps_tests.rs"
 _lfi_fuel_sites() {
     local src="$1"
@@ -4462,9 +4469,28 @@ _lfi_fuel_sites() {
         awk "/pub extern \"C\" fn $arith_fn\\(/,/^}/" "$_lfi_lib_src" \
             | grep -q 'global_fuel_charge(1)' || return 1
     done
+    # The D17/D19 host authority and the L12 GPU batch submit are runtime
+    # calls too. The Distributed verbs all funnel through `dispatch` and the
+    # channel verbs through three entry points, so charging there covers
+    # every symbol; `au_gpu_submit` copies a declared byte count, so it pays
+    # `len / HOST_BYTES_PER_STEP` like the print group (the call step is the
+    # caller's), and a symbol that stopped charging would be a free host call
+    # with an argument-sized body.
+    awk '/^fn dispatch/,/^}/' "$_lfi_dist_src" \
+        | grep -q 'global_fuel_charge(1)' || return 1
+    local channel_fn
+    for channel_fn in au_channel_acquire au_channel_release; do
+        awk "/pub extern \"C\" fn $channel_fn\\(/,/^}/" "$_lfi_channel_src" \
+            | grep -q 'global_fuel_charge(1)' || return 1
+    done
+    awk '/^fn with_contract/,/^}/' "$_lfi_channel_src" \
+        | grep -q 'global_fuel_charge(1)' || return 1
+    awk '/pub extern "C" fn au_gpu_submit/,/^}/' "$_lfi_gpu_submit_src" \
+        | grep -q 'global_fuel_charge(len / cps::HOST_BYTES_PER_STEP)' || return 1
     grep -q 'fn a_print_pays_for_the_bytes_it_writes' "$_lfi_tests" || return 1
     grep -q 'fn a_constant_charge_intrinsic_pays_exactly_one_step' "$_lfi_tests" || return 1
     grep -q 'fn arithmetic_intrinsics_pay_exactly_one_step' "$_lfi_tests" || return 1
+    grep -q 'fn host_authority_intrinsics_pay_exactly_one_step' "$_lfi_tests" || return 1
     # The behavioural half re-execs this binary at `--exact <child>`. A harness
     # filter that matches no test still exits 0 (``running 0 tests``), so a
     # renamed child leaves the pair re-executing nothing and the intrinsic
@@ -4498,7 +4524,8 @@ _lfi_stale_bridge_src() {
     done
 }
 _lfi_stale_src=""
-if [ -z "${AUSTRALVM_LFI_CPS_SRC:-}" ] && [ -f "$_bridge_so" ]; then
+if [ -z "${AUSTRALVM_LFI_CPS_SRC:-}" ] && [ -z "${AUSTRALVM_LFI_LIB_SRC:-}" ] \
+        && [ -f "$_bridge_so" ]; then
     _lfi_stale_src="$(_lfi_stale_bridge_src "$_bridge_so" \
         "$repo_root/safestos/cranelift/src/cps.rs" \
         "$repo_root/safestos/cranelift/src/lib.rs")"

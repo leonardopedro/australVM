@@ -250,6 +250,11 @@ pub extern "C" fn au_gpu_submit(ptr: i64, len: i64) -> i64 {
     if len < 0 || len as usize > MAX_BATCH_BYTES {
         return SUBMIT_BAD_BUFFER;
     }
+    // L2: the call step was paid at the call site, but copying the body out of
+    // the module's arena is host work proportional to its length, so the bytes
+    // are charged before the copy (`MAX_BATCH_BYTES` bounds it, but a budget
+    // smaller than that must still refuse an oversized body).
+    cps::global_fuel_charge(len / cps::HOST_BYTES_PER_STEP);
     let start = ptr as u64;
     let len = len as usize;
     if len > 0 {
