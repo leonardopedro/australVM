@@ -327,7 +327,7 @@ lint:
 	  echo "--- lint clean: clippy -D warnings and fmt --check (safestos/cranelift)"'
 
 # The sweep in two halves, which is also how the nightly runs it: the parallel
-# half (the w3 cases, then the read-only controls) and the serial half (the
+# half (the read-only controls, then the w3 cases) and the serial half (the
 # three controls that move the root bridge copy aside or edit the tree and
 # rebuild). The split is a measurement, not a preference: a red anywhere in the
 # parallel half used to end this recipe before the serial controls started, and
@@ -336,23 +336,19 @@ lint:
 # `egison-conformance-drift-control` — so neither serial control has ever run in
 # CI. As separate jobs each half gets its own step bound and neither can starve
 # the other; `drift-controls` still runs both, in order, for a local sweep.
+#
+# Inside the parallel half the read-only controls run *first*, and neither half
+# of it aborts the other. Both were bought by run 49000688847 (2026-12-12): the
+# w3 sweep died red on `pinned-export-gap`, make stopped at the recipe line, and
+# 12 read-only controls — `w5-arch-gap-control` among them, the very control the
+# previous night had died on — never ran at all. Each half's status is kept and
+# both are reported at the end, so a red in one still leaves the other's
+# transcripts in the step log.
 .PHONY: drift-parallel
 drift-parallel: | check-bridge-fresh stage-bridge
 	@echo "--- drift controls: the parallel half, one full gate run each, $(DRIFT_JOBS) at a time"
-	@bash scripts/w3-drift-controls -j $(DRIFT_JOBS) all
-# Each read-only control reports through this wrapper so the parallel half names
-# its verdicts: without it a failure here was only xargs' `Error 123`, which is
-# how run 48845272438's annotation ended without saying which control refused.
-# A control that exits 2 *and* says `[gap]` itself is "not exercised in this
-# shell" (no interpreter, no bridge, a host that cannot derive a digest) and is
-# reported as a gap, the same verdict `w3-drift-controls` gives its own cases
-# and `drift-controls` already maps for `obj-drift-control`. Exit 2 without that
-# `[gap]` line — the `fail …; exit 2` setup paths — and every other non-zero
-# code stay red, so a broken control cannot pass as an explained gap.
-# The control's output is streamed, not buffered: a step timeout kills this
-# shell, and swallowed output would leave the killed run with no transcript of
-# the control it died in. `tee` keeps a copy only for the verdict grep.
-	@printf '%s\n' $(READ_ONLY_CONTROLS) \
+	@ro_rc=0; w3_rc=0; \
+	  printf '%s\n' $(READ_ONLY_CONTROLS) \
 	  | xargs -P $(DRIFT_JOBS) -I{} bash -c ' \
 	      echo "--- {}"; \
 	      log="$$(mktemp)"; \
@@ -364,7 +360,25 @@ drift-parallel: | check-bridge-fresh stage-bridge
 	      else \
 	        echo "[FAIL] {} exited $$rc" >&2; rm -f "$$log"; exit 1; \
 	      fi; \
-	      rm -f "$$log"'
+	      rm -f "$$log"' || ro_rc=$$?; \
+	  echo "--- scripts/w3-drift-controls -j $(DRIFT_JOBS) all (after the read-only controls)"; \
+	  bash scripts/w3-drift-controls -j $(DRIFT_JOBS) all || w3_rc=$$?; \
+	  if [ "$$ro_rc" -ne 0 ] || [ "$$w3_rc" -ne 0 ]; then \
+	    echo "--- drift controls: read-only half exit $$ro_rc, w3 cases exit $$w3_rc" >&2; \
+	    exit 1; \
+	  fi
+# Each read-only control reports through the wrapper above so the parallel half
+# names its verdicts: without it a failure here was only xargs' `Error 123`, which
+# is how run 48845272438's annotation ended without saying which control refused.
+# A control that exits 2 *and* says `[gap]` itself is "not exercised in this
+# shell" (no interpreter, no bridge, a host that cannot derive a digest) and is
+# reported as a gap, the same verdict `w3-drift-controls` gives its own cases
+# and `drift-controls` already maps for `obj-drift-control`. Exit 2 without that
+# `[gap]` line — the `fail …; exit 2` setup paths — and every other non-zero
+# code stay red, so a broken control cannot pass as an explained gap.
+# The control's output is streamed, not buffered: a step timeout kills this
+# shell, and swallowed output would leave the killed run with no transcript of
+# the control it died in. `tee` keeps a copy only for the verdict grep.
 
 .PHONY: drift-serial
 drift-serial: | check-bridge-fresh stage-bridge
@@ -468,10 +482,12 @@ live-erased:
 
 # Every case a control runs is one whole `verify-invariants` run, so a gate that
 # stops making progress used to stop the sweep. `scripts/w3-drift-controls`
-# bounds each one (`W3_DRIFT_CASE_TIMEOUT`, 2400 s; measured 2026-12-10 at
+# bounds each one (`W3_DRIFT_CASE_TIMEOUT`, 4800 s; measured 2026-12-10 at
 # 953 s on a 2-core host for a run alone after the tier-0 merge grew the gate,
 # so 900 s — the earlier bound, from a 222 s measurement — killed healthy runs
-# one minute before they finished) and reports it as that case's failure.
+# one minute before they finished, and the 2400 s that replaced it killed
+# `pinned-export-gap` on the runner under `-j 4` on 2026-12-12) and reports it as
+# that case's failure, naming the bound and the elapsed clock when it fires.
 #
 # `make test` is the suite alone, which is minutes. The controls are the gate's
 # own self-tests: 23 whole `verify-invariants` runs (each ~5 min; the 15-case W3

@@ -7,3 +7,5 @@ date	rev	run	attempt	outcome	wall_s	note
 2026-12-11	d7f942a32	48734993198	1	timed-out	13212	killed by the 220 min step bound with the sweep unfinished; no case refused, no per-case logs (predates the artifact)
 2026-12-11	dd4cd896a	48845272438	1	failed	18194	not the bound: ended red at 303 min because w5-arch-gap-control refused (exit 2), with w5-resample and obj-drift still ahead; artifact uploaded but its download needs a token
 2026-12-12	5ea985454	48945714629	1	failed	13373	red at the read-only half's end: egison-conformance-drift-control could not start, its copy lacking scripts/mathed-replay; w5-arch-gap-control held here, so this host did derive the object digest; both serial controls still ahead
+2026-12-12	627aac187	49000688847	1	failed	13265	parallel half: red in pinned-export-gap, killed at the 2400 s per-case bound (exit 124) under -j 4; make stopped at Makefile:337, so the read-only controls (w5-arch-gap-control among them) never ran
+2026-12-12	627aac187	49000688847	1	success	3807	serial half: green; w5-resample, obj-drift and subst-obligation ran in CI for the first time, 2.4x under the 150 min bound
