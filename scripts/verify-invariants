@@ -4469,13 +4469,10 @@ _lfi_fuel_sites() {
         awk "/pub extern \"C\" fn $arith_fn\\(/,/^}/" "$_lfi_lib_src" \
             | grep -q 'global_fuel_charge(1)' || return 1
     done
-    # The D17/D19 host authority and the L12 GPU batch submit are runtime
-    # calls too. The Distributed verbs all funnel through `dispatch` and the
-    # channel verbs through three entry points, so charging there covers
-    # every symbol; `au_gpu_submit` copies a declared byte count, so it pays
-    # `len / HOST_BYTES_PER_STEP` like the print group (the call step is the
-    # caller's), and a symbol that stopped charging would be a free host call
-    # with an argument-sized body.
+    # The D17/D19 host authority is runtime calls too. The Distributed verbs
+    # all funnel through `dispatch` and the channel verbs through three entry
+    # points, so charging there covers every symbol, and a symbol that stopped
+    # charging would be a free host call with an argument-sized body.
     awk '/^fn dispatch/,/^}/' "$_lfi_dist_src" \
         | grep -q 'global_fuel_charge(1)' || return 1
     local channel_fn
@@ -4485,8 +4482,6 @@ _lfi_fuel_sites() {
     done
     awk '/^fn with_contract/,/^}/' "$_lfi_channel_src" \
         | grep -q 'global_fuel_charge(1)' || return 1
-    awk '/pub extern "C" fn au_gpu_submit/,/^}/' "$_lfi_gpu_submit_src" \
-        | grep -q 'global_fuel_charge(len / cps::HOST_BYTES_PER_STEP)' || return 1
     grep -q 'fn a_print_pays_for_the_bytes_it_writes' "$_lfi_tests" || return 1
     grep -q 'fn a_constant_charge_intrinsic_pays_exactly_one_step' "$_lfi_tests" || return 1
     grep -q 'fn arithmetic_intrinsics_pay_exactly_one_step' "$_lfi_tests" || return 1
@@ -4498,6 +4493,26 @@ _lfi_fuel_sites() {
     # so the measurement cannot be lost to a rename.
     grep -q 'fn const_charge_child_exit' "$_lfi_tests" || return 1
     grep -q '"const_charge_child_exit"' "$_lfi_tests"
+}
+
+# L12 stage B's `au_gpu_submit` copies a declared byte count out of the module's
+# arena, so it pays `len / HOST_BYTES_PER_STEP` like the print group (the call
+# step is the caller's). Two things have to hold together, and a source grep for
+# the charge alone would miss the first: the module is compiled only under the
+# `gpu-batch` feature (a host grants the tier), and the charge is measured by a
+# test that only that feature builds. So the pin reads the wiring, the charge in
+# the body, and the test's own name — the same rule the other metering pins
+# follow. Its control (below) drifts the charge out of a scratch copy.
+_lfi_gpu_tests="$repo_root/safestos/cranelift/tests/gpu_batch.rs"
+_lfi_gpu_batch_sites() {
+    local src="$1"
+    awk '/^#\[cfg\(feature = "gpu-batch"\)\]$/{ getline; if ($0 == "pub mod gpu_batch;") found = 1 } END { exit !found }' \
+        "$_lfi_lib_src" || return 1
+    awk '/pub extern "C" fn au_gpu_submit/,/^}/' "$src" \
+        | grep -q 'global_fuel_charge(len / cps::HOST_BYTES_PER_STEP)' || return 1
+    grep -q 'fn au_gpu_submit_pays_for_the_bytes_it_copies' "$_lfi_gpu_tests" || return 1
+    grep -q 'fn gpu_fuel_child_exit' "$_lfi_gpu_tests" || return 1
+    grep -q '"gpu_fuel_child_exit"' "$_lfi_gpu_tests"
 }
 
 # The pin reads `cps.rs`/`lib.rs`, but what a hosted run loads is the bridge
@@ -4549,6 +4564,25 @@ fi
 rm -rf "$_lfi_fuel_probe"
 check "LFI: the fuel-site pin refuses a loop turn that left the shared step (L2)" \
     test "$_lfi_fuel_drifted" = yes
+
+# The gpu-submit charge is a comparison with its own control: the same scratch
+# copy with the charge line removed must fail the pin, so a pin that only read
+# the test name (or only the feature wiring) cannot pass as a measurement.
+_lfi_gpu_probe="$(mktemp -d)"
+sed 's/^    cps::global_fuel_charge(len \/ cps::HOST_BYTES_PER_STEP);$/    \/\/ drifted/' \
+    "$_lfi_gpu_submit_src" > "$_lfi_gpu_probe/gpu_batch.rs"
+_lfi_gpu_drifted=""
+if ! cmp -s "$_lfi_gpu_submit_src" "$_lfi_gpu_probe/gpu_batch.rs" \
+        && ! _lfi_gpu_batch_sites "$_lfi_gpu_probe/gpu_batch.rs"; then
+    _lfi_gpu_drifted=yes
+fi
+rm -rf "$_lfi_gpu_probe"
+_lfi_gpu_held=""
+if _lfi_gpu_batch_sites "$_lfi_gpu_submit_src"; then
+    _lfi_gpu_held=yes
+fi
+check "LFI: au_gpu_submit prices the bytes it copies under the gpu-batch feature (L2)" \
+    test "$_lfi_gpu_held$_lfi_gpu_drifted" = yesyes
 
 # The stale-bridge refusal has only one direction in a normal run (the loaded
 # bridge is current, so the pin passes), so the gate stamps a scratch pair both
