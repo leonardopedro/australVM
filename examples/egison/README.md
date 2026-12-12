@@ -104,13 +104,15 @@ case, with the 2x-n scaling dropping from 7.4x to 3.7x. The readings are in
 
 The non-free rows are the largest gap against Sweet (13-14x on
 `unordered_raw`, 4.6-7.4x on `perm2`/`set_pairs`/`set_repeat`), so their
-per-row cost is decomposed in `docs/data/egison/non-free-profile.tsv`: the
-same generated cursors driven with the manifest checksum, with `SumOf`, and
-with advance only, interleaved in one JIT server. At 400 cells the cursor
-advance is 72-76% of a list or set row (46-48 ns/row, against 13.7 ns for the
-same two `get`s in a plain loop, so ~33 ns/row is the cursor/verdict
-machinery), the checksum's two divisions cost 9.8-11.7 ns/row, and `reduce`
-plus the `Pair` destructure ~5. Target construction is under 1%.
+per-row cost is decomposed in `docs/data/egison/non-free-profile.tsv`:
+`scripts/egison-profile` writes scratch modules that drive the same generated
+cursors with the manifest checksum, with `SumOf`, and with advance only,
+interleaved in one JIT server (minima over the rounds, and the manifest
+checksum checked first). At 400 cells the cursor advance is 72-76% of a list
+or set row (46-48 ns/row, against 13.7 ns for the same two `get`s in a plain
+loop, so ~33 ns/row is the cursor/verdict machinery), the checksum's two
+divisions cost 9.8-11.7 ns/row, and `reduce` plus the `Pair` destructure ~5.
+Target construction is under 1%.
 
 The multiset row followed the profile: its DFS advance rebuilt
 `(outside, inner)` with `k / count` per candidate and fell through a shared

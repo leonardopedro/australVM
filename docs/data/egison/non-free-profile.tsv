@@ -5,8 +5,9 @@
 # give the totals; this file decomposes one row's cost into the parts a change
 # can touch, with the same generated cursors the benchmark drives.
 #
-# Method. Four scratch modules (not committed) import the real generated rules
-# and expose the same enumeration four ways:
+# Method. `scripts/egison-profile` writes four scratch modules (to a temp
+# directory, so nothing in the tree is touched) that import the real generated
+# rules and expose the same enumeration four ways:
 #   checksum  foldRows(target, count, ChecksumOf())      - the manifest's row fold
 #   sum       foldRows(target, count, SumOf())           - same cursor, no division
 #   count     start/advance loop, matched Pair discarded  - cursor advance only
@@ -23,7 +24,9 @@
 # set_pairs_200 = 200 distinct values, 40000 rows.
 #
 # Measured 2026-12-12. The list and set rows are unchanged by the multiset fix
-# below; the multiset row was re-measured after it.
+# below; the multiset row was re-measured after it. Re-running the script
+# reproduces these within a few percent on a quiet host; a loaded host raises
+# every row together, so the proportions are the stable part.
 #
 # workload	entry	rows	min_ms	ns_per_row
 list_pairs_400	bl_unordered_raw_400	79800	4.967	62.2
