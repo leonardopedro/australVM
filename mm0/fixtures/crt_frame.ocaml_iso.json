@@ -1,0 +1,111 @@
+{
+  "equivalent": true,
+  "not_lowered": [],
+  "ports": [
+    "p0:Int64",
+    "p1:Int64",
+    "p2:Int64",
+    "p3:Int64",
+    "result:Bool"
+  ],
+  "sym_expr_austral": "(lam x0 (lam x1 (lam x2 (lam x3 (Lt64 (Add64 (Mul64 (Mul64 2 x2) x0) <dup>) (Mul64 x3 <dup>))))))",
+  "sym_expr_ml": "(lam x0 (lam x1 (lam x2 (lam x3 (Lt64 (Add64 (Mul64 (Mul64 2 x2) x0) <dup>) (Mul64 x3 <dup>))))))",
+  "unf_hash_austral": "80dc0a4b4afebb7c58e7db8dac9bcf9f8be4366055d12777a6f8c67412cfba61",
+  "unf_hash_ml": "80dc0a4b4afebb7c58e7db8dac9bcf9f8be4366055d12777a6f8c67412cfba61",
+  "verdict_entry": {
+    "equivalent": true,
+    "not_lowered": [],
+    "ports": [
+      "p0:Int64",
+      "p1:Int64",
+      "p2:Int64",
+      "result:Int64"
+    ],
+    "sym_expr_austral": "(lam x0 (lam x1 (lam x2 (ite (Eq64 (Mul64 x0 x1) x2) 0 1))))",
+    "sym_expr_ml": "(lam x0 (lam x1 (lam x2 (ite (Eq64 (Mul64 x0 x1) x2) 0 1))))",
+    "unf_hash_austral": "bb82208dd0066b0357bb29bfbbd6dd8b7ce3c5735bc9a06da4ac7eac69110a15",
+    "unf_hash_ml": "bb82208dd0066b0357bb29bfbbd6dd8b7ce3c5735bc9a06da4ac7eac69110a15",
+    "verified": true,
+    "witness": [
+      [
+        0,
+        0
+      ],
+      [
+        5,
+        5
+      ],
+      [
+        4,
+        4
+      ],
+      [
+        3,
+        3
+      ],
+      [
+        2,
+        2
+      ],
+      [
+        1,
+        1
+      ],
+      [
+        6,
+        6
+      ],
+      [
+        7,
+        7
+      ]
+    ]
+  },
+  "verified": true,
+  "witness": [
+    [
+      0,
+      0
+    ],
+    [
+      7,
+      7
+    ],
+    [
+      6,
+      6
+    ],
+    [
+      5,
+      5
+    ],
+    [
+      3,
+      3
+    ],
+    [
+      2,
+      2
+    ],
+    [
+      1,
+      1
+    ],
+    [
+      4,
+      4
+    ],
+    [
+      10,
+      10
+    ],
+    [
+      8,
+      8
+    ],
+    [
+      9,
+      9
+    ]
+  ]
+}

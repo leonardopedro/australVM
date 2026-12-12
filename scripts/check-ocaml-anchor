@@ -98,6 +98,26 @@ NPU_VERDICT_PORTS = ("p0:Int64", "p1:Int64", "result:Int64")
 # show either of them.
 NPU_FIELDS = FIELDS + ("sym_expr_ml", "sym_expr_austral")
 
+# The third port (UL7b.4): the UL3b `CrtFrame` contract of the SIRK kernels,
+# `test-programs/suites/042-crt-aui/001-crt-contracts/SirkCrt.aui`. It is the
+# first port whose body is a *product* rather than a subtraction, so the two
+# things it adds are measured rather than assumed: the margin is the
+# cross-multiplied `2·S·q + den < P·den` the `.aui` states, and the duplicator
+# is the one `den` inside it. Its spec is `lib/why3_plugin/crt_frame.mlw` and
+# the extraction pinned here is `lib/crt_frame.ml`.
+CRT_FIXTURE = ROOT / "mm0" / "fixtures" / "crt_frame.ocaml_iso.json"
+CRT_ML = ROOT / "lib" / "crt_frame.ml"
+CRT_AUM = UNFER / "logos" / "testdata" / "ocaml_iso" / "CrtFrame.aum"
+CRT_MUTANT_AUM = UNFER / "logos" / "testdata" / "ocaml_iso" / "CrtFrameMutant.aum"
+CRT_ENTRY = "crt_rounding_ok"
+CRT_VERDICT_ENTRY = "crt_verdict"
+CRT_PORTS = ("p0:Int64", "p1:Int64", "p2:Int64", "p3:Int64", "result:Bool")
+CRT_VERDICT_PORTS = ("p0:Int64", "p1:Int64", "p2:Int64", "result:Int64")
+# As with the npu fixture: a hash would not show that the multiplication order
+# survived extraction or where the duplicator sits, so the normal form is pinned
+# too.
+CRT_FIELDS = FIELDS + ("sym_expr_ml", "sym_expr_austral")
+
 
 class Failure(Exception):
     pass
@@ -292,6 +312,61 @@ def check_npu_mutations(logos, where):
     return len(controls)
 
 
+def check_crt(report, verdict, fixture):
+    """The CrtFrame port: the cross-multiplied margin, both entries pinned."""
+    check_pinned(report, fixture, CRT_PORTS, "`crt_rounding_ok`",
+                 fields=CRT_FIELDS)
+    pinned = fixture.get("verdict_entry")
+    expect(isinstance(pinned, dict),
+           "the fixture pins no `verdict_entry`; `crt_verdict` is unmeasured — "
+           "regenerate with --update")
+    check_pinned(verdict, pinned, CRT_VERDICT_PORTS, "`crt_verdict`",
+                 fields=CRT_FIELDS)
+    # The margin has to be a *product* compared with a product, with `den`
+    # duplicated: an extraction that had flattened it to an addition (the
+    # mutant's shape) or dropped the duplicator would otherwise still hash.
+    shape = report["sym_expr_austral"]
+    expect("Lt64" in shape and shape.count("Mul64") == 3,
+           "`crt_rounding_ok` is not `(2*S*q + den) < (P*den)` in the net — "
+           f"three products expected: {shape}")
+    expect("<dup>" in shape,
+           "`crt_rounding_ok`'s second `den` read did not become a duplicator: "
+           f"{shape}")
+    expect("<dup>" not in verdict["sym_expr_austral"],
+           "`crt_verdict` carries a duplicator it should not: "
+           f"{verdict['sym_expr_austral']}")
+
+
+def check_crt_mutations(logos, where):
+    """Each CrtFrame control must be a difference (exit 1), never a refusal."""
+    ml_text = CRT_ML.read_text()
+    mutated_ml = where / "crt_mutated.ml"
+    expect(ml_text.count("(2 * scale)") == 1,
+           "the extraction's margin is not `(2 * scale)`; the constant control "
+           "has nothing to flip")
+    mutated_ml.write_text(ml_text.replace("(2 * scale)", "(3 * scale)"))
+
+    controls = {
+        f"the crt mutant module on `{CRT_ENTRY}`":
+            (CRT_ML, CRT_MUTANT_AUM, CRT_ENTRY),
+        f"the crt mutant module on `{CRT_VERDICT_ENTRY}`":
+            (CRT_ML, CRT_MUTANT_AUM, CRT_VERDICT_ENTRY),
+        "a crt OCaml constant mutation (`2 * scale` -> `3 * scale`)":
+            (mutated_ml, CRT_AUM, CRT_ENTRY),
+    }
+    for what, (ml, aum, entry) in controls.items():
+        code, report = compare(logos, ml, aum, entry=entry)
+        expect(code == 1, f"{what} exited {code}; a difference is exit 1, and "
+                          "exit 2 would mean it did not run")
+        if report is not None:
+            expect(report["equivalent"] is False,
+                   f"{what} was reported equivalent: {json.dumps(report)}")
+            expect(report["witness"] is None,
+                   f"{what} carries a witness, so the witness is not "
+                   f"load-bearing: {json.dumps(report)}")
+    return len(controls)
+
+
 def check_entry_refusal(logos, where):
     """An out-of-fragment definition is refused with its reason, never silently.
 
@@ -350,6 +425,16 @@ def main(argv):
         expect(npu_code == 0,
                f"the npu conditional entry did not compare (exit {npu_code}): "
                f"{json.dumps(npu_verdict) if npu_verdict else 'no report'}")
+        for path in (CRT_ML, CRT_AUM, CRT_MUTANT_AUM):
+            expect(path.is_file(), f"{path} is missing")
+        crt_code, crt = compare(logos, CRT_ML, CRT_AUM, entry=CRT_ENTRY)
+        expect(crt_code == 0, f"the crt anchor did not compare (exit {crt_code}): "
+                              f"{json.dumps(crt) if crt else 'no report'}")
+        crt_code, crt_verdict = compare(logos, CRT_ML, CRT_AUM,
+                                        entry=CRT_VERDICT_ENTRY)
+        expect(crt_code == 0,
+               f"the crt conditional entry did not compare (exit {crt_code}): "
+               f"{json.dumps(crt_verdict) if crt_verdict else 'no report'}")
         if update:
             pinned = dict(report)
             pinned["conditional_entry"] = verdict
@@ -359,8 +444,13 @@ def main(argv):
             npu_pinned["verdict_entry"] = npu_verdict
             NPU_FIXTURE.write_text(json.dumps(npu_pinned, indent=2,
                                              sort_keys=True) + "\n")
+            crt_pinned = dict(crt)
+            crt_pinned["verdict_entry"] = crt_verdict
+            CRT_FIXTURE.write_text(json.dumps(crt_pinned, indent=2,
+                                             sort_keys=True) + "\n")
             print(f"[ok] wrote {FIXTURE.relative_to(ROOT)}")
             print(f"[ok] wrote {NPU_FIXTURE.relative_to(ROOT)}")
+            print(f"[ok] wrote {CRT_FIXTURE.relative_to(ROOT)}")
             return 0
         expect(FIXTURE.is_file(), f"{FIXTURE} is missing; the edge is unpinned")
         fixture = json.loads(FIXTURE.read_text())
@@ -377,9 +467,17 @@ def main(argv):
         except Failure as why:
             print(f"[FAIL] {NPU_FIXTURE.relative_to(ROOT)}: {why}")
             return 1
+        try:
+            expect(CRT_FIXTURE.is_file(),
+                   f"{CRT_FIXTURE} is missing; the crt edge is unpinned")
+            check_crt(crt, crt_verdict, json.loads(CRT_FIXTURE.read_text()))
+        except Failure as why:
+            print(f"[FAIL] {CRT_FIXTURE.relative_to(ROOT)}: {why}")
+            return 1
         with tempfile.TemporaryDirectory() as tmp:
             controls = check_mutations(logos, Path(tmp))
             npu_controls = check_npu_mutations(logos, Path(tmp))
+            crt_controls = check_crt_mutations(logos, Path(tmp))
             check_entry_refusal(logos, Path(tmp))
     except Failure as why:
         print(f"[FAIL] {FIXTURE.relative_to(ROOT)}: {why}")
@@ -394,6 +492,11 @@ def main(argv):
           f"duplicated, its conditional entry ({npu_verdict['ports']}) compares "
           f"through the `Ite` agent with nothing left unlowered, and "
           f"{npu_controls} control(s) are differences, not refusals")
+    print(f"[ok] {CRT_FIXTURE.relative_to(ROOT)}: the crt_frame anchor compares "
+          f"({crt['ports']}) with the cross-multiplied margin and one duplicator, "
+          f"its conditional entry ({crt_verdict['ports']}) compares through the "
+          f"`Ite` agent with nothing left unlowered, and {crt_controls} control(s) "
+          "are differences, not refusals")
     return 0
 
 

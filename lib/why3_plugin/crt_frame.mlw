@@ -1,0 +1,102 @@
+(*
+  UL7b.4 — the `CrtFrame` anchor port (PLAN_ULTRAFINITIST_LIQUID_COMPILER.md).
+
+  The contract being ported is, on the AustralVM side,
+  `test-programs/suites/042-crt-aui/001-crt-contracts/SirkCrt.aui` — the finite
+  precision surface of the SIRK kernels (`../unfer/prob_kernel/src/usmk.rs`):
+  the CRT frame is `k` pairwise-coprime channels reconstructing the range `P` at
+  the scale `S`, and a value is exact on it only under the two hypotheses the
+  zero-rounding theorem charges — `den | S`, and the centered wraparound margin
+  `2·S·|q| + 1 < P`.
+
+  Both are stated here in the integer form the `.aui` states them in: the margin
+  is cross-multiplied by the (positive) denominator and divisibility is named by
+  the quotient it has to be, so nothing here divides. The rank budget is
+  `m <= F₀·S` (`crtRoundingTerm_le`) — a *requirement*, not a theorem: at a
+  fixed `S` a larger rank cannot be paid for, which is the fixed-precision floor
+  N12.1 refuses to promote.
+
+  The A1 no-wrap band (UL7b.2 / N13.2, `scripts/check-why3-a1-range`) is stated
+  per function, not once for the module: these are products of in-band values,
+  and a product is not in band because its factors are. Each hypothesis the
+  guard needs is a `requires` clause, so a caller that cannot discharge the
+  product's band cannot call the guard and then claim the margin.
+
+  Verify and extract with the Why3 toolchain (see `unfer_ocaml.drv` in this
+  directory — the stock `ocaml64` driver maps Why3 int to Zarith Z.t, which
+  would pull the zarith library into the compiler plugin; `unfer_ocaml.drv`
+  maps int to native OCaml int, matching the plugin contract):
+    why3 prove -P alt-ergo crt_frame.mlw
+    why3 extract -D unfer_ocaml.drv crt_frame.mlw -o crt_frame.ml
+
+  `lib/crt_frame.ml` is the byte-for-byte extraction of this file:
+  `scripts/check-why3-extraction-pins` re-extracts it and refuses a byte of
+  drift. Do not edit the `.ml` by hand — edit this spec.
+*)
+
+module CrtFrame
+  use int.Int
+
+  (* A1 no-wrap band, copied from `a1_no_wrap.mlw` (the template this file is
+     held to by `scripts/check-why3-a1-range`); the literal is 2^62 and the
+     check requires it to stay that. *)
+  constant a1_bound : int = 4611686018427387904
+  predicate in_band (v: int) = - a1_bound < v < a1_bound
+
+  (* The centered wraparound margin of `ExactCrtRat`, with `q = quant_int` and
+     `S = scale`: `2·S·|q| + 1 < P` cross-multiplied — `2·S·q + den < P·den`
+     for `q >= 0`.
+
+     The `.aui` states the sign side conditions (`den > 0`, `scale > 0`,
+     `quant_int >= 0`) as a `Liquid_Requires`, and they stay a `requires` here
+     rather than being re-checked in the body: they are the caller's hypothesis,
+     and a body that re-tested them would read `den`, `scale` and `quant_int`
+     twice each — which the OCaml-DN fragment's one-wire-per-binder rule cannot
+     lower with more than one duplicated binder in one function. The guard
+     itself is only the margin. *)
+  let crt_rounding_ok (quant_int: int) (den: int) (scale: int) (range: int) : bool
+    requires { 0 < den /\ 0 < scale /\ 0 <= quant_int }
+    requires { in_band quant_int /\ in_band den /\ in_band scale /\ in_band range }
+    requires { in_band (2 * scale) }
+    requires { in_band (2 * scale * quant_int + den) }
+    requires { in_band (range * den) }
+    ensures { result = True <->
+              2 * scale * quant_int + den < range * den }
+  = 2 * scale * quant_int + den < range * den
+
+  (* `crtRound_exact_of_dvd`: the zero-rounding guard, with divisibility named
+     by the quotient (`den * quotient = scale`) rather than by `mod`, so the
+     extracted OCaml carries a product instead of a division. `den > 0` and
+     `quotient >= 0` are the `.aui`'s `Liquid_Requires`, stated as such. *)
+  let crt_divisibility_ok (den: int) (quotient: int) (scale: int) : bool
+    requires { 0 < den /\ 0 <= quotient }
+    requires { in_band den /\ in_band quotient /\ in_band scale }
+    requires { in_band (den * quotient) }
+    ensures { result = True <-> den * quotient = scale }
+  = den * quotient = scale
+
+  (* `crtRoundingTerm_le`: the rank-uniform budget `m <= F₀·S`.
+
+     The body is the budget, and the positivity the `.aui` requires is a
+     hypothesis — which is also what makes the `True` half a theorem rather
+     than a re-test: `result = True` implies the budget, and the signs come
+     from `requires`, not from the guard. That is the fixed-precision floor
+     N12.1 states as a contract instead of a convergence claim. *)
+  let crt_rank_budget_ok (rank: int) (f0: int) (scale: int) : bool
+    requires { 0 < rank /\ 0 < f0 /\ 0 < scale }
+    requires { in_band rank /\ in_band f0 /\ in_band scale }
+    requires { in_band (f0 * scale) }
+    ensures { result = True -> rank <= f0 * scale }
+  = rank <= f0 * scale
+
+  (* The compiler-pass entrypoint, in the shape `authorize_gate`/`npu_dma_gate`
+     use: 0 = the value is exact on this frame, 1 = it is not. This is the
+     entry the anchor compares through the `Ite` agent. *)
+  let crt_verdict (den: int) (quotient: int) (scale: int) : int
+    requires { 0 < den /\ 0 <= quotient }
+    requires { in_band den /\ in_band quotient /\ in_band scale }
+    requires { in_band (den * quotient) }
+    ensures { result = 0 <-> den * quotient = scale }
+    ensures { in_band result }
+  = if den * quotient = scale then 0 else 1
+end
