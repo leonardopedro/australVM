@@ -5001,3 +5001,18 @@ the table are step clocks read from `/actions/runs/<id>/jobs`: 6200 s green on
 aborts, not sweep-length measurements. The 2026-12-11 kill predates the
 artifact, so it carries no per-case logs. CI has
 no push here, so a new row is preserved by the artifact for an owner to commit.
+
+The 310 min bound was exercised next and was **not** reached: run `48845272438`
+(the 14:37 slot, delivered 18:15Z) ended `make test-drift` at 18194 s (303 min)
+with the annotation `make test-drift failed (exit 2)`, no timeout. The red is a
+control, not the sweep's clock — the w3 cases and the read-only controls ran,
+and `w5-arch-gap-control` refused with `the gate did not state: W5: object
+digest not comparable (recorded arch=aarch64, this host is riscv64)` on an
+x86_64 runner whose baseline gate already reported `1 failed` (a check the
+annotations do not name). Because Make aborted at the read-only layer,
+`w5-resample-drift-control` and `obj-drift-control` never started, so 303 min is
+a lower bound on the parallel half alone and 310 min is below what this content
+needs; the next bound decision needs a run that reaches those two serial
+controls. The artifact exists (`nightly-drift-48845272438-1`, 274 KB) but the
+artifact API returns 401 without a token, so its per-case logs, `timings.tsv`
+and this table's CI-written row are still unread here.
