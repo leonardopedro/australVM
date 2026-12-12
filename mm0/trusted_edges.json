@@ -46,6 +46,20 @@
       "checker": "mm0/proof_chain/transfer.mm0",
       "checked": "the same refusals as `ul6.cpu_clif_isa`, at this edge: the statement and proof exist, the fragment is axiom-free, and a weakened ceiling, a ceiling past the model, a plan premise about the wrong word, or a flipped edge stops checking.",
       "unchecked": "that the MLIR pass emits a word inside the bound. The GPU edge is the one with a second, measured half — `mm0/proof_chain/clamp_wgsl.mm0` and the PC05 reflection — but that half is a different artifact and is not silently identified with this premise: this entry trusts the producer, and `scripts/ul6-transfer` checks only what the certificate consumes."
+    },
+    {
+      "id": "ul7b.ocaml_dn_translation",
+      "kind": "driver",
+      "statement": "A Why3-extracted OCaml module and an AustralVM module compute the same function, as decided by `unfer/logos`'s three translators — `ocaml_front.rs`'s `ocaml2coreir` (the `OCaml-DN` front end for `why3 extract -D unfer_ocaml.drv` output), `translate.rs`'s `austral2coreir`, and `deltanet/compiler.rs`'s net builder. Those files are in the sibling `unfer` checkout, so the edge names the two artifacts that side produces here as its producers, and the translator sources in this sentence: MM0 cannot re-derive any of it, and the translators are the TCB of every `UL7b` property transfer. The measurement it is pinned to is `lib/authorize_gate.ml` (the in-tree pinned extraction of `lib/why3_plugin/authorize_gate.mlw`) against the `AuthorizeGate` folds.",
+      "producers": [
+        "lib/authorize_gate.ml",
+        "mm0/fixtures/authorize_gate.ocaml_iso.json"
+      ],
+      "artifact": "mm0/fixtures/authorize_gate.ocaml_iso.json",
+      "consumer": "scripts/check-ocaml-anchor",
+      "checker": "lib/why3_plugin/authorize_gate.mlw",
+      "checked": "that the pinned report regenerates field by field — `equivalent`, `verified`, the ordered ports (`[Int64]`, `[Int64]` -> `Bool`), both UNF hashes, the witness pair list — and that the witness is present and non-empty, so a digest is never accepted in place of it (N13.4.1); that a one-literal mutation of either side (the OCaml fold seed, the Austral `mem` seed) is a *difference* (exit 1) and carries no witness, never `could not compare` (exit 2); that the declared mismatch `AuthorizeGateOr.aum` (the step's `and` -> `or`, a gate that admits a missing grant) is likewise exit 1; that the extraction's conditional `gate_verdict` (`if authorize grants required then 0 else 1`) compares too — the fixture pins it as a second entry, it carries a non-empty witness, and the anchor's `not_lowered` list is empty, so the branch is compared through the reducer's `Ite` agent rather than dropped; that swapping its arms (`then 0 else 1` -> `then 1 else 0`) is a fourth difference control (exit 1); and that an out-of-fragment definition (`try`, in a synthetic module the script writes) is still *reported* as not lowered beside a function that does lower, with naming it as `--entry` a refusal (exit 2) that says it is outside the fragment.",
+      "unchecked": "that the extraction is a faithful model of the `.mlw` — Why3 proves the postconditions of the `.mlw`, and `unfer_ocaml.drv` maps its unbounded `int` onto OCaml's 63-bit `int`, so the transferred property is only as good as the `.mlw`'s A1 no-wrap range postconditions, which this edge does not read (`UL7b.2`); that the two signatures' sorts are *the same* type rather than the same spelling (`int list` and `[Int64]` are compared as text, so a module declaring a different list type under the same name would compare); and that extensional equality of the reduced nets says anything about Austral linearity, `MemSpace` bounds or `avm-pkg` capability isolation (N13.5) — it does not."
     }
   ]
 }
