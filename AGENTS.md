@@ -28,8 +28,9 @@ in-process via native `uk_*` symbols registered in the JIT.
 
 - `cargo build` (default features) → Cedar engine is the default authorizer.
 - `cargo build --no-default-features --features unfer-kernel` → `AllowAll`
-  default authorizer (used by `demo_module/run_demo.sh` for the live JIT
-  execution demo); the manifest gate is then exercised explicitly via `modhost`.
+  default authorizer; no script builds that configuration, so every demo goes
+  through `modhost` and the manifest gate explicitly
+  (`examples/modules/demo_hosted/run_demo.sh` is the live JIT execution demo).
 - `crate-type` includes `rlib` so in-crate bins (`modhost`) link the bridge; the
   OCaml side still links the `cdylib`/`staticlib` at
   `safestos/cranelift/target/release/libaustral_cranelift_bridge.{a,so}` — so
@@ -1086,7 +1087,7 @@ shell, so the `nix-shell -p python3 --run …` wrapper is part of each command:
   needs a release `avm-pkg` and
   `target/pkg-sources`, and a missing input is the chain's own exit 2, never a
   silent skip), `run-examples.sh`,
-  `test-programs/runner.py`, `demo_module/run_demo.sh`.
+  `test-programs/runner.py`, `examples/modules/demo_hosted/run_demo.sh`.
 
 ```bash
 nix-shell -p python3 --run "bash scripts/verify-invariants"
