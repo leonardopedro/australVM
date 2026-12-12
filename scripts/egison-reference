@@ -1,0 +1,471 @@
+#!/usr/bin/env python3
+# Part of the Austral project, under the Apache License v2.0 with LLVM Exceptions.
+# See LICENSE file for details.
+#
+# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+"""E5's reference job: paired warm ratios against the pinned Sweet Egison.
+
+`PLAN_egison.md` asks for the two implementations to be alternated on one
+host over at least 20 paired samples, with the raw data retained and a paired
+bootstrap 95% interval published. This script is that job:
+
+  * each pair runs the pinned comparator (`examples/egison/comparator`) and
+    the Austral side (`scripts/egison-bench`'s own measurement path) once, in
+    an order that alternates between pairs, so a load drift that favours one
+    implementation cannot tilt every sample the same way;
+  * the comparator's checksums are compared with the manifest on every run,
+    so a timing is never published next to a differential disagreement;
+  * a case's statistic is the median of its per-pair ratios; a family's is the
+    geometric mean of its case medians, and the overall figure weights the
+    families equally, as the plan's threshold specifies;
+  * the interval is a percentile bootstrap over pair indices (the same
+    resample is applied to every case, which keeps the pairing), 10 000
+    resamples by default with a recorded seed;
+  * `--write` records the raw pairs and the summary. A report is never
+    overwritten: a re-run is a new file.
+
+A comparator exit status or a checksum mismatch is exit 1. A missing
+comparator is an explained `[gap]` (exit 0) unless `--require` is given.
+Rows the comparator times below one microsecond print 0; their ratio is a
+lower bound and they are excluded from the interval, as in
+`scripts/egison-compare`.
+
+Usage:
+  scripts/egison-reference [--comparator PATH] [--manifest PATH]
+                           [--pairs N] [--bootstrap N] [--seed N]
+                           [--write PATH] [--require] [--quiet]
+"""
+
+import argparse
+import contextlib
+import hashlib
+import importlib.machinery
+import importlib.util
+import io
+import json
+import math
+import os
+import platform
+import random
+import statistics
+import subprocess
+import sys
+import time
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+DEFAULT_MANIFEST = os.path.join(ROOT, "docs", "data", "egison", "benchmark_manifest.json")
+
+
+def load_script(name, path):
+    """Load a project script (no `.py` suffix) as a module."""
+    loader = importlib.machinery.SourceFileLoader(name, path)
+    spec = importlib.util.spec_from_loader(name, loader)
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module
+
+
+bench = load_script("egison_bench", os.path.join(ROOT, "scripts", "egison-bench"))
+compare = load_script("egison_compare", os.path.join(ROOT, "scripts", "egison-compare"))
+
+
+def geometric_mean(values):
+    if not values:
+        return None
+    return math.exp(sum(math.log(value) for value in values) / len(values))
+
+
+def percentile(sorted_values, fraction):
+    """Nearest-rank percentile, so a reported bound is an observed statistic."""
+    if not sorted_values:
+        return None
+    index = int(round(fraction * (len(sorted_values) - 1)))
+    return sorted_values[index]
+
+
+def run_comparator(path, rows, quiet):
+    result = subprocess.run(
+        [path, "--iterations", "1"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        timeout=1800,
+    )
+    if result.returncode != 0:
+        sys.stderr.write(result.stderr)
+        raise RuntimeError("the comparator exited %d" % result.returncode)
+    measured = compare.parse_output(result.stdout)
+    expected = {row["id"]: row for row in rows}
+    for name in sorted(set(measured) - set(expected)):
+        raise RuntimeError("the comparator printed an unfrozen workload %s" % name)
+    for row in rows:
+        got = measured.get(row["id"])
+        if got is None:
+            raise RuntimeError("the comparator printed no row for %s" % row["id"])
+        if got["checksum"] != row["expected"]:
+            raise RuntimeError(
+                "%s: manifest pins %r, sweet-egison computes %r"
+                % (row["id"], row["expected"], got["checksum"])
+            )
+    if not quiet:
+        print("  comparator: %d rows, checksums match" % len(rows), file=sys.stderr)
+    return (
+        {name: values["median_us"] for name, values in measured.items()},
+        {name: values["rows"] for name, values in measured.items()},
+    )
+
+
+def run_austral(rows, quiet):
+    buffer = io.StringIO()
+    with contextlib.redirect_stdout(buffer):
+        results, failures = bench.measure(rows, 1)
+    if failures:
+        raise RuntimeError("the Austral benchmark reported %d failure(s)" % failures)
+    if not quiet:
+        print("  austral: %d rows measured" % len(results), file=sys.stderr)
+    return {result["row"]["id"]: result["median_ms"] for result in results}
+
+
+def case_series(rows, samples):
+    """id -> per-pair ratio (None where the comparator time rounded to 0)."""
+    series = {}
+    for row in rows:
+        values = []
+        for sample in samples:
+            sweet_us = sample["sweet"].get(row["id"])
+            austral_ms = sample["austral"].get(row["id"])
+            if not sweet_us or austral_ms is None:
+                values.append(None)
+            else:
+                values.append(austral_ms * 1000.0 / sweet_us)
+        series[row["id"]] = values
+    return series
+
+
+def case_medians(rows, series, indices):
+    medians = {}
+    for row in rows:
+        values = [series[row["id"]][index] for index in indices]
+        usable = [value for value in values if value is not None]
+        medians[row["id"]] = statistics.median(usable) if usable else None
+    return medians
+
+
+def family_means(rows, medians):
+    families = {}
+    for row in rows:
+        value = medians[row["id"]]
+        if value is not None:
+            families.setdefault(row["family"], []).append(value)
+    means = {name: geometric_mean(values) for name, values in families.items()}
+    overall = geometric_mean([value for value in means.values() if value is not None])
+    return means, overall
+
+
+def bootstrap(rows, series, pairs, resamples, seed):
+    """Percentile intervals over pair indices, the same resample for every row."""
+    rng = random.Random(seed)
+    per_case = {row["id"]: [] for row in rows}
+    per_family = {}
+    overall = []
+    all_indices = list(range(pairs))
+    for _ in range(resamples):
+        indices = [rng.choice(all_indices) for _ in range(pairs)]
+        medians = case_medians(rows, series, indices)
+        for row in rows:
+            if medians[row["id"]] is not None:
+                per_case[row["id"]].append(medians[row["id"]])
+        means, total = family_means(rows, medians)
+        for name, value in means.items():
+            per_family.setdefault(name, []).append(value)
+        if total is not None:
+            overall.append(total)
+    intervals = {
+        "case": {
+            name: (percentile(sorted(values), 0.025), percentile(sorted(values), 0.975))
+            for name, values in per_case.items()
+            if values
+        },
+        "family": {
+            name: (percentile(sorted(values), 0.025), percentile(sorted(values), 0.975))
+            for name, values in per_family.items()
+            if values
+        },
+        "overall": (
+            percentile(sorted(overall), 0.025),
+            percentile(sorted(overall), 0.975),
+        )
+        if overall
+        else (None, None),
+    }
+    return intervals
+
+
+def load_facts():
+    revision = subprocess.run(
+        ["git", "-C", ROOT, "rev-parse", "--short", "HEAD"],
+        stdout=subprocess.PIPE,
+        text=True,
+    ).stdout.strip() or "unknown"
+    pending = subprocess.run(
+        [
+            "git",
+            "-C",
+            ROOT,
+            "status",
+            "--porcelain",
+            "--",
+            "scripts/egison-bench",
+            "scripts/egison-reference",
+            "examples/egison",
+            "stdlib/egison",
+        ],
+        stdout=subprocess.PIPE,
+        text=True,
+    ).stdout.strip()
+    if pending:
+        revision += "-dirty"
+    load = os.getloadavg() if hasattr(os, "getloadavg") else (None, None, None)
+    return {
+        "revision": revision,
+        "date": time.strftime("%Y-%m-%d"),
+        "host": platform.node() or "unknown",
+        "machine": platform.machine(),
+        "platform": platform.platform(),
+        "cpus": os.cpu_count(),
+        "load": load,
+    }
+
+
+def comparator_digest(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for chunk in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def write_report(path, manifest, rows, samples, series, medians, means, overall, intervals, args, facts, digest, seconds):
+    if os.path.exists(path):
+        print("refusing to overwrite %s (remove it first)" % path)
+        return 1
+    lines = [
+        "# PLAN_egison.md E5 reference job: paired warm ratios against the pinned comparator",
+        "# Manifest: %s" % os.path.basename(args.manifest),
+        "# Comparator: sweet-egison %s, GHC %s, flags %s, sha256 %s"
+        % (
+            manifest["comparator"]["sweet_egison"],
+            manifest["comparator"]["ghc"],
+            " ".join(manifest["comparator"]["flags"]),
+            digest,
+        ),
+        "# Method: %d pairs, alternating implementation order, one process-isolated"
+        % args.pairs,
+        "#   first-evaluation run each; a case's statistic is the median of its",
+        "#   per-pair ratios, a family's the geometric mean of its case medians, and",
+        "#   the overall figure weights the families equally.",
+        "# Interval: percentile bootstrap over pair indices, %d resamples, seed %d,"
+        % (args.bootstrap, args.seed),
+        "#   the same resample applied to every case (paired).",
+        "# Host: %s %s, %s, %s CPUs, load %.2f/%.2f/%.2f"
+        % (
+            facts["host"],
+            facts["machine"],
+            facts["platform"],
+            facts["cpus"],
+            facts["load"][0] or 0.0,
+            facts["load"][1] or 0.0,
+            facts["load"][2] or 0.0,
+        ),
+        "# Tree: australVM %s, %s; wall %.1f s" % (facts["revision"], facts["date"], seconds),
+        "",
+        "# Raw pairs: order is the implementation that ran first in that pair.",
+        "pair\torder\tid\tsweet_median_us\taustral_median_ms\tratio",
+    ]
+    for index, sample in enumerate(samples):
+        for row in rows:
+            ratio = series[row["id"]][index]
+            lines.append(
+                "%d\t%s\t%s\t%.0f\t%.3f\t%s"
+                % (
+                    index + 1,
+                    sample["order"],
+                    row["id"],
+                    sample["sweet"].get(row["id"], 0.0),
+                    sample["austral"].get(row["id"], 0.0),
+                    "%.4f" % ratio if ratio is not None else ">0",
+                )
+            )
+    lines.append("")
+    lines.append("# Summary: per-case median of the paired ratios and its 95% interval")
+    lines.append("id\tfamily\trows\tsweet_median_us\taustral_median_ms\tratio_median\tci_low\tci_high")
+    for row in rows:
+        ratio = medians[row["id"]]
+        sweet = statistics.median(sample["sweet"].get(row["id"], 0.0) for sample in samples)
+        austral = statistics.median(sample["austral"].get(row["id"], 0.0) for sample in samples)
+        low, high = intervals["case"].get(row["id"], (None, None))
+        lines.append(
+            "%s\t%s\t%d\t%.0f\t%.3f\t%s\t%s\t%s"
+            % (
+                row["id"],
+                row["family"],
+                samples[0]["counts"].get(row["id"], 0),
+                sweet,
+                austral,
+                "%.4f" % ratio if ratio is not None else ">0",
+                "%.4f" % low if low is not None else "-",
+                "%.4f" % high if high is not None else "-",
+            )
+        )
+    lines.append("")
+    lines.append("# Family geometric means (cases weighted within a family) and their intervals")
+    for name in sorted(means):
+        low, high = intervals["family"].get(name, (None, None))
+        lines.append(
+            "# %s\t%.4f\t%s\t%s"
+            % (
+                name,
+                means[name],
+                "%.4f" % low if low is not None else "-",
+                "%.4f" % high if high is not None else "-",
+            )
+        )
+    low, high = intervals["overall"]
+    lines.append(
+        "# overall\t%.4f\t%s\t%s"
+        % (
+            overall,
+            "%.4f" % low if low is not None else "-",
+            "%.4f" % high if high is not None else "-",
+        )
+    )
+    with open(path, "w", encoding="utf-8") as handle:
+        handle.write("\n".join(lines) + "\n")
+    print("wrote %s" % path)
+    return 0
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--comparator", help="comparator binary (default: $EGISON_COMPARATOR or PATH)")
+    parser.add_argument("--manifest", default=DEFAULT_MANIFEST)
+    parser.add_argument("--pairs", type=int, default=20, help="paired samples (plan minimum: 20)")
+    parser.add_argument("--bootstrap", type=int, default=10000)
+    parser.add_argument("--seed", type=int, default=20261212)
+    parser.add_argument("--write", help="write the raw pairs and summary here")
+    parser.add_argument("--require", action="store_true", help="a missing comparator is exit 2")
+    parser.add_argument("--quiet", action="store_true")
+    args = parser.parse_args()
+
+    with open(args.manifest, encoding="utf-8") as handle:
+        manifest = json.load(handle)
+    comparator = compare.find_comparator(args.comparator)
+    pin = manifest["comparator"]
+    if comparator is None:
+        print(
+            "[gap] E5 reference: no egison-comparator on PATH, in $EGISON_COMPARATOR, "
+            "or at --comparator; build it with `nix build .#egison-comparator` "
+            "(sweet-egison %s, GHC %s, %s)"
+            % (pin["sweet_egison"], pin["ghc"], " ".join(pin["flags"]))
+        )
+        return 2 if args.require else 0
+    if args.pairs < 1 or args.bootstrap < 1:
+        print("--pairs and --bootstrap must be at least 1")
+        return 2
+
+    rows, skipped = compare.comparable_rows(manifest)
+    facts = load_facts()
+    digest = comparator_digest(comparator)
+    started = time.perf_counter()
+    samples = []
+    try:
+        for index in range(args.pairs):
+            order = "sweet" if index % 2 == 0 else "austral"
+            sample = {"order": order, "sweet": {}, "austral": {}}
+            if not args.quiet:
+                print("pair %d/%d (%s first)" % (index + 1, args.pairs, order), file=sys.stderr)
+            if order == "sweet":
+                sample["sweet"], sample["counts"] = run_comparator(comparator, rows, args.quiet)
+                sample["austral"] = run_austral(rows, args.quiet)
+            else:
+                sample["austral"] = run_austral(rows, args.quiet)
+                sample["sweet"], sample["counts"] = run_comparator(comparator, rows, args.quiet)
+            samples.append(sample)
+    except RuntimeError as error:
+        print("FAIL E5 reference: %s" % error)
+        return 1
+
+    series = case_series(rows, samples)
+    indices = list(range(args.pairs))
+    medians = case_medians(rows, series, indices)
+    means, overall = family_means(rows, medians)
+    intervals = bootstrap(rows, series, args.pairs, args.bootstrap, args.seed)
+    elapsed = time.perf_counter() - started
+
+    print(
+        "\n%-22s %-12s %10s %10s %10s"
+        % ("id", "family", "sweet_us", "austral_ms", "ratio")
+    )
+    for row in rows:
+        ratio = medians[row["id"]]
+        low, high = intervals["case"].get(row["id"], (None, None))
+        print(
+            "%-22s %-12s %10.1f %10.3f %10s"
+            % (
+                row["id"],
+                row["family"],
+                statistics.median(sample["sweet"].get(row["id"], 0.0) for sample in samples),
+                statistics.median(sample["austral"].get(row["id"], 0.0) for sample in samples),
+                "%.2fx" % ratio if ratio is not None else ">0",
+            )
+        )
+        if low is not None:
+            print("   95%% interval %.2fx .. %.2fx" % (low, high))
+    print("\nfamily geometric means (95% bootstrap interval):")
+    for name in sorted(means):
+        low, high = intervals["family"].get(name, (None, None))
+        print(
+            "  %-12s %.2fx%s"
+            % (name, means[name], "  [%.2f, %.2f]" % (low, high) if low is not None else "")
+        )
+    low, high = intervals["overall"]
+    print(
+        "  %-12s %.2fx%s"
+        % (
+            "overall",
+            overall,
+            "  [%.2f, %.2f]" % (low, high) if low is not None else "",
+        )
+    )
+    worst = max((value for value in medians.values() if value is not None), default=None)
+    met = overall is not None and worst is not None and overall <= 1.25 and worst <= 2.0
+    print(
+        "\nE5 threshold (overall <= 1.25, no case > 2.0): %s (overall %.2f, worst case %.2fx)"
+        % ("met" if met else "open", overall, worst if worst is not None else float("nan"))
+    )
+    if skipped["setup"] or skipped["editor"]:
+        print(
+            "not comparable: %d setup row(s) build a target, %d editor row(s) are not Egison"
+            % (skipped["setup"], skipped["editor"])
+        )
+    if args.write:
+        return write_report(
+            args.write,
+            manifest,
+            rows,
+            samples,
+            series,
+            medians,
+            means,
+            overall,
+            intervals,
+            args,
+            facts,
+            digest,
+            elapsed,
+        )
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
