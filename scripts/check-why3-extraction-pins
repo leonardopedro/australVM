@@ -41,6 +41,8 @@ PINS = (
     ("npu_dma_gate.mlw", "lib/npu_dma_gate.ml"),
     ("cps_gate.mlw", "lib/Cps_gate.ml"),
     ("authorize_gate.mlw", "lib/authorize_gate.ml"),
+    ("crt_frame.mlw", "lib/crt_frame.ml"),
+    ("tent2m.mlw", "lib/tent2m.ml"),
 )
 
 

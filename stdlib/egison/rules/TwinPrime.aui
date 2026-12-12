@@ -32,6 +32,21 @@ module Egison.Rules.TwinPrime is
     generic [R: Region]
     function advanceStream(cursor: &![StreamCursor, R]): Verdict;
 
+    """
+    Advance to the next row without building a `Verdict`: `true` with the row
+    readable through `streamRowLeft`/`streamRowRight`. A stride mismatch is
+    not a row, so this reports `false`; `advanceStream` is what reports the
+    `Limit` the caller can distinguish from an exhausted search.
+    """
+    generic [R: Region]
+    function advanceStreamRow(cursor: &![StreamCursor, R]): Bool;
+
+    generic [R: Region]
+    function streamRowLeft(cursor: &![StreamCursor, R]): Int64;
+
+    generic [R: Region]
+    function streamRowRight(cursor: &![StreamCursor, R]): Int64;
+
     function finishStream(cursor: StreamCursor): Unit;
 
     """

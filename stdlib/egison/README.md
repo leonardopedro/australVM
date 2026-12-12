@@ -19,9 +19,10 @@ The reference pins are recorded rather than executed here:
   `unconsWith` rule motivate the multiset/list distinction: list `cons` has
   one split, multiset `cons` has one per occurrence. v1 specializes the two
   matchers as separate types, as E0 requires.
-- **GHC is absent on this host**, so the pinned Haskell oracle was not run.
-  That is a reported gap, not a conformance pass (see
-  `scripts/egison-conformance` for what *is* measured).
+- **GHC comes from the flake** (`nix build .#egison-comparator`,
+  sweet-egison 0.1.2.1 on GHC 9.10.3, `-O2`); it is not on the host PATH. A
+  host without that binary reports the oracle as a gap, never a pass (see
+  `scripts/egison-conformance` for what is measured without it).
 
 ## Layout
 
@@ -98,6 +99,9 @@ union StreamCursor: Linear is ...;   -- opaque
 function startStream(seriesFirst: Int64, seriesStep: Int64,
                      strategy: SearchStrategy): StreamCursor;
 function advanceStream(cursor: &![StreamCursor, R]): Verdict;
+function advanceStreamRow(cursor: &![StreamCursor, R]): Bool;
+function streamRowLeft(cursor: &![StreamCursor, R]): Int64;
+function streamRowRight(cursor: &![StreamCursor, R]): Int64;
 function finishStream(cursor: StreamCursor): Unit;
 function streamReach(cursor: &![StreamCursor, R]): Int64;
 function streamAllocated(cursor: &![StreamCursor, R]): Int64;
@@ -178,7 +182,9 @@ never reports `Done`, so the caller bounds demand by row count exactly as for
   leaves the row readable through `rowLeft`/`rowRight`, or `false` at the end
   of the search. A fold loops on it, and a caller that only tests the row
   should too, so neither pays an allocation per row. `advance` is a wrapper
-  over it.
+  over it. `advanceStreamRow` is the same step for a `StreamCursor`, with
+  `streamRowLeft`/`streamRowRight`; `advanceStream` wraps it, so the stride
+  `Limit` is still visible there.
 - `firstRow` is the "first result only" helper and `foldRows` consumes the
   whole search. Both consume the target they are given.
 - `Cursor` is linear, so early close is explicit: stop calling `advance` and

@@ -1,0 +1,159 @@
+{
+  "equivalent": true,
+  "not_lowered": [],
+  "ports": [
+    "p0:Int64",
+    "p1:Int64",
+    "p2:Int64",
+    "p3:Int64",
+    "result:Bool"
+  ],
+  "sym_expr_austral": "(lam x0 (lam x1 (lam x2 (lam x3 (And (And (And (Lt64 0 <dup>) (Lt64 0 <dup>)) (Le64 0 <dup>)) (Lt64 (Add64 (Mul64 (Mul64 2 <dup>) <dup>) <dup>) (Mul64 x3 <dup>)))))))",
+  "sym_expr_ml": "(lam x0 (lam x1 (lam x2 (lam x3 (And (And (And (Lt64 0 <dup>) (Lt64 0 <dup>)) (Le64 0 <dup>)) (Lt64 (Add64 (Mul64 (Mul64 2 <dup>) <dup>) <dup>) (Mul64 x3 <dup>)))))))",
+  "unf_hash_austral": "f06d4198179495aa217e7508765297e72d23d031b282d5c9c1d86fc4e5a00f3b",
+  "unf_hash_ml": "f06d4198179495aa217e7508765297e72d23d031b282d5c9c1d86fc4e5a00f3b",
+  "verdict_entry": {
+    "equivalent": true,
+    "not_lowered": [],
+    "ports": [
+      "p0:Int64",
+      "p1:Int64",
+      "p2:Int64",
+      "result:Int64"
+    ],
+    "sym_expr_austral": "(lam x0 (lam x1 (lam x2 (ite (Eq64 (Mul64 x0 x1) x2) 0 1))))",
+    "sym_expr_ml": "(lam x0 (lam x1 (lam x2 (ite (Eq64 (Mul64 x0 x1) x2) 0 1))))",
+    "unf_hash_austral": "bb82208dd0066b0357bb29bfbbd6dd8b7ce3c5735bc9a06da4ac7eac69110a15",
+    "unf_hash_ml": "bb82208dd0066b0357bb29bfbbd6dd8b7ce3c5735bc9a06da4ac7eac69110a15",
+    "verified": true,
+    "witness": [
+      [
+        0,
+        0
+      ],
+      [
+        5,
+        5
+      ],
+      [
+        4,
+        4
+      ],
+      [
+        3,
+        3
+      ],
+      [
+        2,
+        2
+      ],
+      [
+        1,
+        1
+      ],
+      [
+        6,
+        6
+      ],
+      [
+        7,
+        7
+      ]
+    ]
+  },
+  "verified": true,
+  "witness": [
+    [
+      0,
+      0
+    ],
+    [
+      4,
+      4
+    ],
+    [
+      15,
+      15
+    ],
+    [
+      9,
+      9
+    ],
+    [
+      8,
+      8
+    ],
+    [
+      3,
+      3
+    ],
+    [
+      2,
+      2
+    ],
+    [
+      1,
+      1
+    ],
+    [
+      5,
+      5
+    ],
+    [
+      11,
+      11
+    ],
+    [
+      10,
+      10
+    ],
+    [
+      13,
+      13
+    ],
+    [
+      14,
+      14
+    ],
+    [
+      7,
+      7
+    ],
+    [
+      20,
+      20
+    ],
+    [
+      19,
+      19
+    ],
+    [
+      18,
+      18
+    ],
+    [
+      17,
+      17
+    ],
+    [
+      22,
+      22
+    ],
+    [
+      6,
+      6
+    ],
+    [
+      21,
+      21
+    ],
+    [
+      12,
+      12
+    ],
+    [
+      16,
+      16
+    ]
+  ]
+}

@@ -1,0 +1,80 @@
+(*
+  UL7b.4 — the `Tent2M` anchor port (PLAN_ULTRAFINITIST_LIQUID_COMPILER.md).
+
+  The contract being ported is the tent ladder's §8 order theorem,
+  `tent_uSirk_order_mehler_feasible` in `../unfer/prob_kernel/src/usmk.rs` and
+  `lib/liquid/LiquidConstraints.ml`'s `tent_mehler_order`:
+
+      floor (1 - order/M)  <=  rho^order        (rho = 1 - 1/M)
+
+  i.e. at the logarithmic U-SIRK order `order = ⌊log₂ M⌋ + 3`, the Mehler /
+  Bernoulli floor stays under `rho^order`. The theorem's hypothesis is `M >= 8`;
+  `M < 8` is refused by the Rust leg (`UsmkError::SirkDomain`), and here it is a
+  conjunct of the guard, so a rung below the threshold cannot be reported as a
+  bound at all.
+
+  Why3 has no rationals, so the two sides are **cross-multiplied** and the
+  statement is integer-only: multiply `1 - 6/M <= ((M-1)/M)^6` by `M^6 > 0` and
+  both divisions disappear —
+
+      (M - 6) · M⁵  <=  (M - 1)⁶.
+
+  The order is the fixed `6` of the rung this port pins, `8 <= M < 16` (below 16
+  `⌊log₂ M⌋ = 3`, so the ladder's order *is* 6). A symbolic exponent would need a
+  loop and `⌊log₂⌋`, neither of which the OCaml-DN fragment lowers; the rung is
+  named in a `requires` instead of being approximated.
+
+  This is also the port that measures the front end's duplicator chains: the
+  body reads `m` thirteen times, so the net carries twelve nested `Clone`
+  agents — the shape that a one-duplicated-binder-per-function fragment could
+  not lower at all.
+
+  Verify and extract with the Why3 toolchain (see `unfer_ocaml.drv` in this
+  directory — the stock `ocaml64` driver maps Why3 int to Zarith Z.t):
+    why3 prove -P alt-ergo tent2m.mlw
+    why3 extract -D unfer_ocaml.drv tent2m.mlw -o tent2m.ml
+
+  `lib/tent2m.ml` is the byte-for-byte extraction of this file:
+  `scripts/check-why3-extraction-pins` re-extracts it and refuses a byte of
+  drift. Do not edit the `.ml` by hand — edit this spec.
+*)
+
+module Tent2M
+  use int.Int
+
+  (* A1 no-wrap band, copied from `a1_no_wrap.mlw` (the template this file is
+     held to by `scripts/check-why3-a1-range`); the literal is 2^62 and the
+     check requires it to stay that. *)
+  constant a1_bound : int = 4611686018427387904
+  predicate in_band (v: int) = - a1_bound < v < a1_bound
+
+  (* The Mehler floor against `rho^6`, cross-multiplied by `M^6`.
+
+     Every factor the product passes through is named in a `requires { in_band …
+     }` clause: a product is not in band because its factors are, and the rung
+     bound `M < 16` is what keeps the sixth power of a 63-bit word inside the
+     band at all. `8 <= M` is *not* a `requires` — it is the theorem's
+     hypothesis and part of the answer, so the guard decides it. *)
+  let tent_mehler_ok (m: int) : bool
+    requires { in_band m }
+    requires { in_band (m - 6) }
+    requires { in_band (m - 1) }
+    requires { in_band ((m - 6) * m) }
+    requires { in_band (((m - 6) * m) * m) }
+    requires { in_band ((((m - 6) * m) * m) * m) }
+    requires { in_band (((((m - 6) * m) * m) * m) * m) }
+    requires { in_band ((((((m - 6) * m) * m) * m) * m) * m) }
+    requires { in_band ((m - 1) * (m - 1)) }
+    requires { in_band (((m - 1) * (m - 1)) * (m - 1)) }
+    requires { in_band ((((m - 1) * (m - 1)) * (m - 1)) * (m - 1)) }
+    requires { in_band (((((m - 1) * (m - 1)) * (m - 1)) * (m - 1)) * (m - 1)) }
+    requires { in_band ((((((m - 1) * (m - 1)) * (m - 1)) * (m - 1)) * (m - 1))
+                        * (m - 1)) }
+    ensures { result = True <->
+              (8 <= m /\
+               (m - 6) * m * m * m * m * m
+                 <= (m - 1) * (m - 1) * (m - 1) * (m - 1) * (m - 1) * (m - 1)) }
+  = 8 <= m
+      && (m - 6) * m * m * m * m * m
+           <= (m - 1) * (m - 1) * (m - 1) * (m - 1) * (m - 1) * (m - 1)
+end

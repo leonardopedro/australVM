@@ -47,6 +47,7 @@ time rather than emitted as a search that can never match.
 
 `list_pairs` and both `set` rules also emit an unbounded entry point over the
 series `first, first+step, ...`: `startStream`/`advanceStream`/`finishStream`,
+the verdict-free `advanceStreamRow` with `streamRowLeft`/`streamRowRight`,
 `streamReach` (the highest cell index read) and `streamAllocated` (the target
 cells materialised, always 0). Nothing is allocated there, so the source has no
 length and never reports `Done`; `BreadthFirst` takes the fair diagonal order
@@ -283,19 +284,7 @@ module body Egison.Rules.{module} is
     function foldCursor(cursor: Cursor, mode: FoldMode): Int64 is
         var c: Cursor := cursor;
         var total: Int64 := 0;
-        while advanceRow(&!c) do
-            let row: Int64 := reduceValues(mode, c.left, c.right);
-            case mode of
-                when SumOf do
-                    total := total + row;
-                when ChecksumOf do
-                    total := total * 131;
-                    total := total - ((total / 1000000007) * 1000000007);
-                    total := total + row;
-                    total := total - ((total / 1000000007) * 1000000007);
-            end case;
-        end while;
-        finish(c);
+{fold_loop}        finish(c);
         return total;
     end;
 
@@ -461,6 +450,52 @@ module body Egison.Rules.{module} is
 end module body.
 """
 
+# A row's contribution, shared by the generic and fused fold loops. The
+# division is the manifest checksum's own arithmetic, not a rule cost.
+FOLD_ROW = """{pad}let row: Int64 := reduceValues(mode, {left}, {right});
+{pad}case mode of
+{pad}    when SumOf do
+{pad}        total := total + row;
+{pad}    when ChecksumOf do
+{pad}        total := total * 131;
+{pad}        total := total - ((total / 1000000007) * 1000000007);
+{pad}        total := total + row;
+{pad}        total := total - ((total / 1000000007) * 1000000007);
+{pad}end case;
+"""
+
+
+def fold_row(pad, left, right):
+    return FOLD_ROW.format(pad=pad, left=left, right=right)
+
+
+DEFAULT_FOLD_LOOP = """        while advanceRow(&!c) do
+""" + fold_row("            ", "c.left", "c.right") + """        end while;
+"""
+
+# `list_pairs` is the one rule whose rows are the full `i < j` join: a fold
+# over 5.1M rows pays a `advanceRow` call, its search loop and two cursor
+# stores per row. The DFS order is exactly the nested loop below, so the fold
+# walks it directly and leaves the generic stepping path for breadth-first
+# (whose order is a different traversal).
+LIST_PAIRS_FOLD_LOOP = """        if isBreadthFirst(c.strategy) then
+            while advanceRow(&!c) do
+""" + fold_row("                ", "c.left", "c.right") + """            end while;
+        else
+            var count: Index := c.count;
+            var i: Index := c.position;
+            while (i + 2) <= count do
+                let left: Int64 := get(c.target, i);
+                var j: Index := i + 1;
+                while j < count do
+                    let right: Int64 := get(c.target, j);
+""" + fold_row("                    ", "left", "right") + """                    j := j + 1;
+                end while;
+                i := i + 1;
+            end while;
+        end if;
+"""
+
 ADJACENT_BODY = """                let left: Int64 := get(cursor->target, i);
                 let right: Int64 := get(cursor->target, i + 1);
                 if right = (left + {offset}) then
@@ -502,6 +537,21 @@ LIST_PAIRS_STREAM_SIGNATURES = '''    """
     generic [R: Region]
     function advanceStream(cursor: &![StreamCursor, R]): Verdict;
 
+    """
+    Advance to the next row without building a `Verdict`: `true` with the row
+    readable through `streamRowLeft`/`streamRowRight`. An unbounded source
+    never exhausts, so this reports `false` only when the search itself has
+    none left.
+    """
+    generic [R: Region]
+    function advanceStreamRow(cursor: &![StreamCursor, R]): Bool;
+
+    generic [R: Region]
+    function streamRowLeft(cursor: &![StreamCursor, R]): Int64;
+
+    generic [R: Region]
+    function streamRowRight(cursor: &![StreamCursor, R]): Int64;
+
     function finishStream(cursor: StreamCursor): Unit;
 
     """
@@ -520,6 +570,8 @@ LIST_PAIRS_STREAM_IMPL = '''
         seriesSum: Int64;
         seriesReach: Int64;
         seriesStrategy: SearchStrategy;
+        left: Int64;
+        right: Int64;
     end;
 
     function startStream(seriesFirst: Int64, seriesStep: Int64, seriesStrategy: SearchStrategy): StreamCursor is
@@ -529,12 +581,22 @@ LIST_PAIRS_STREAM_IMPL = '''
             seriesIndex => 0 : Int64,
             seriesSum => 1 : Int64,
             seriesReach => 1 : Int64,
-            seriesStrategy => seriesStrategy
+            seriesStrategy => seriesStrategy,
+            left => 0 : Int64,
+            right => 0 : Int64
         );
     end;
 
     generic [R: Region]
     function advanceStream(cursor: &![StreamCursor, R]): Verdict is
+        if advanceStreamRow(&~cursor) then
+            return Found(left => cursor->left, right => cursor->right);
+        end if;
+        return Done();
+    end;
+
+    generic [R: Region]
+    function advanceStreamRow(cursor: &![StreamCursor, R]): Bool is
         var sum: Int64 := cursor->seriesSum;
         var i: Int64 := cursor->seriesIndex;
         if isBreadthFirst(cursor->seriesStrategy) then
@@ -556,7 +618,9 @@ LIST_PAIRS_STREAM_IMPL = '''
                 cursor->seriesIndex := i + (1 : Int64);
                 cursor->seriesSum := sum;
             end if;
-            return Found(left => left, right => right);
+            cursor->left := left;
+            cursor->right := right;
+            return true;
         else
             skip;
         end if;
@@ -571,12 +635,24 @@ LIST_PAIRS_STREAM_IMPL = '''
         else
             skip;
         end if;
-        return Found(left => left, right => right);
+        cursor->left := left;
+        cursor->right := right;
+        return true;
     end;
 
     function finishStream(cursor: StreamCursor): Unit is
-        let { seriesFirst: Int64, seriesStep: Int64, seriesIndex: Int64, seriesSum: Int64, seriesReach: Int64, seriesStrategy: SearchStrategy } := cursor;
+        let { seriesFirst: Int64, seriesStep: Int64, seriesIndex: Int64, seriesSum: Int64, seriesReach: Int64, seriesStrategy: SearchStrategy, left: Int64, right: Int64 } := cursor;
         return nil;
+    end;
+
+    generic [R: Region]
+    function streamRowLeft(cursor: &![StreamCursor, R]): Int64 is
+        return cursor->left;
+    end;
+
+    generic [R: Region]
+    function streamRowRight(cursor: &![StreamCursor, R]): Int64 is
+        return cursor->right;
     end;
 
     generic [R: Region]
@@ -601,6 +677,21 @@ SET_STREAM_SIGNATURES = '''    """
 
     generic [R: Region]
     function advanceStream(cursor: &![StreamCursor, R]): Verdict;
+
+    """
+    Advance to the next row without building a `Verdict`: `true` with the row
+    readable through `streamRowLeft`/`streamRowRight`. An unbounded source
+    never exhausts, so this reports `false` only when the search itself has
+    none left.
+    """
+    generic [R: Region]
+    function advanceStreamRow(cursor: &![StreamCursor, R]): Bool;
+
+    generic [R: Region]
+    function streamRowLeft(cursor: &![StreamCursor, R]): Int64;
+
+    generic [R: Region]
+    function streamRowRight(cursor: &![StreamCursor, R]): Int64;
 
     function finishStream(cursor: StreamCursor): Unit;
 
@@ -627,6 +718,8 @@ SET_STREAM_IMPL = '''
         seriesSum: Int64;
         seriesReach: Int64;
         seriesStrategy: SearchStrategy;
+        left: Int64;
+        right: Int64;
     end;
 
     function streamValue(seriesFirst: Int64, seriesStep: Int64, at: Int64): Int64 is
@@ -662,12 +755,22 @@ SET_STREAM_IMPL = '''
             seriesIndex => 0 : Int64,
             seriesSum => 0 : Int64,
             seriesReach => 0 : Int64,
-            seriesStrategy => seriesStrategy
+            seriesStrategy => seriesStrategy,
+            left => 0 : Int64,
+            right => 0 : Int64
         );
     end;
 
     generic [R: Region]
     function advanceStream(cursor: &![StreamCursor, R]): Verdict is
+        if advanceStreamRow(&~cursor) then
+            return Found(left => cursor->left, right => cursor->right);
+        end if;
+        return Done();
+    end;
+
+    generic [R: Region]
+    function advanceStreamRow(cursor: &![StreamCursor, R]): Bool is
         var sum: Int64 := cursor->seriesSum;
         var i: Int64 := cursor->seriesIndex;
         var searching: Bool := true;
@@ -693,7 +796,9 @@ SET_STREAM_IMPL = '''
                 end if;
                 if {left_condition} then
                     if {right_condition} then
-                        return Found(left => left, right => right);
+                        cursor->left := left;
+                        cursor->right := right;
+                        return true;
                     end if;
                 end if;
                 sum := cursor->seriesSum;
@@ -709,19 +814,31 @@ SET_STREAM_IMPL = '''
                 cursor->seriesSum := rightIndex + (1 : Int64);
                 if {left_condition} then
                     if {right_condition} then
-                        return Found(left => left, right => right);
+                        cursor->left := left;
+                        cursor->right := right;
+                        return true;
                     end if;
                 end if;
                 sum := cursor->seriesSum;
                 i := cursor->seriesIndex;
             end if;
         end while;
-        return Done();
+        return false;
     end;
 
     function finishStream(cursor: StreamCursor): Unit is
-        let {{ seriesFirst: Int64, seriesStep: Int64, seriesIndex: Int64, seriesSum: Int64, seriesReach: Int64, seriesStrategy: SearchStrategy }} := cursor;
+        let {{ seriesFirst: Int64, seriesStep: Int64, seriesIndex: Int64, seriesSum: Int64, seriesReach: Int64, seriesStrategy: SearchStrategy, left: Int64, right: Int64 }} := cursor;
         return nil;
+    end;
+
+    generic [R: Region]
+    function streamRowLeft(cursor: &![StreamCursor, R]): Int64 is
+        return cursor->left;
+    end;
+
+    generic [R: Region]
+    function streamRowRight(cursor: &![StreamCursor, R]): Int64 is
+        return cursor->right;
     end;
 
     generic [R: Region]
@@ -817,6 +934,21 @@ module Egison.Rules.{module} is
     generic [R: Region]
     function advanceStream(cursor: &![StreamCursor, R]): Verdict;
 
+    """
+    Advance to the next row without building a `Verdict`: `true` with the row
+    readable through `streamRowLeft`/`streamRowRight`. A stride mismatch is
+    not a row, so this reports `false`; `advanceStream` is what reports the
+    `Limit` the caller can distinguish from an exhausted search.
+    """
+    generic [R: Region]
+    function advanceStreamRow(cursor: &![StreamCursor, R]): Bool;
+
+    generic [R: Region]
+    function streamRowLeft(cursor: &![StreamCursor, R]): Int64;
+
+    generic [R: Region]
+    function streamRowRight(cursor: &![StreamCursor, R]): Int64;
+
     function finishStream(cursor: StreamCursor): Unit;
 
     """
@@ -854,6 +986,8 @@ module body Egison.Rules.{module} is
         seriesIndex: Int64;
         seriesReach: Int64;
         seriesStrategy: SearchStrategy;
+        left: Int64;
+        right: Int64;
     end;
 
     function startStream(seriesFirst: Int64, seriesStep: Int64, seriesStrategy: SearchStrategy): StreamCursor is
@@ -862,7 +996,9 @@ module body Egison.Rules.{module} is
             seriesStep => seriesStep,
             seriesIndex => 0 : Int64,
             seriesReach => 0 : Int64,
-            seriesStrategy => seriesStrategy
+            seriesStrategy => seriesStrategy,
+            left => 0 : Int64,
+            right => 0 : Int64
         );
     end;
 
@@ -871,6 +1007,18 @@ module body Egison.Rules.{module} is
         let step: Int64 := cursor->seriesStep;
         if step /= ({stride} : Int64) then
             return Limit(code => 1 : Int64);
+        end if;
+        if advanceStreamRow(&~cursor) then
+            return Found(left => cursor->left, right => cursor->right);
+        end if;
+        return Done();
+    end;
+
+    generic [R: Region]
+    function advanceStreamRow(cursor: &![StreamCursor, R]): Bool is
+        let step: Int64 := cursor->seriesStep;
+        if step /= ({stride} : Int64) then
+            return false;
         end if;
         var index: Int64 := cursor->seriesIndex;
         var searching: Bool := true;
@@ -886,17 +1034,29 @@ module body Egison.Rules.{module} is
             if {left_condition} then
                 if {right_condition} then
                     cursor->seriesIndex := index + (1 : Int64);
-                    return Found(left => left, right => right);
+                    cursor->left := left;
+                    cursor->right := right;
+                    return true;
                 end if;
             end if;
             index := index + (1 : Int64);
         end while;
-        return Done();
+        return false;
     end;
 
     function finishStream(cursor: StreamCursor): Unit is
-        let {{ seriesFirst: Int64, seriesStep: Int64, seriesIndex: Int64, seriesReach: Int64, seriesStrategy: SearchStrategy }} := cursor;
+        let {{ seriesFirst: Int64, seriesStep: Int64, seriesIndex: Int64, seriesReach: Int64, seriesStrategy: SearchStrategy, left: Int64, right: Int64 }} := cursor;
         return nil;
+    end;
+
+    generic [R: Region]
+    function streamRowLeft(cursor: &![StreamCursor, R]): Int64 is
+        return cursor->left;
+    end;
+
+    generic [R: Region]
+    function streamRowRight(cursor: &![StreamCursor, R]): Int64 is
+        return cursor->right;
     end;
 
     generic [R: Region]
@@ -1302,6 +1462,9 @@ def render(rule):
         dfs_block=dfs_block,
         initial_inner="initialInner" if multiset else "1",
         bfs_branch=bfs_branch,
+        fold_loop=(
+            LIST_PAIRS_FOLD_LOOP if template == "list_pairs" else DEFAULT_FOLD_LOOP
+        ),
         stream_impl=(
             LIST_PAIRS_STREAM_IMPL if template == "list_pairs" else ""
         ),
@@ -1384,6 +1547,7 @@ def render_set(rule, module, header, params):
         bound="cursor->count = 0",
         initial_inner="0",
         body=set_body,
+        fold_loop=DEFAULT_FOLD_LOOP,
         dfs_block=DFS_FRAMEWORK.format(
             bound="cursor->count = 0", body=set_body
         ),
