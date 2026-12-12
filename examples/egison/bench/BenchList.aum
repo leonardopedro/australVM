@@ -12,10 +12,6 @@ import Egison.Core (
     Target,
     Pair,
     PairOf,
-    Verdict,
-    Found,
-    Done,
-    Limit,
     ChecksumOf,
     allocate,
     put,
@@ -25,7 +21,9 @@ import Egison.Core (
 import Egison.Rules.ListPairs (
     Cursor,
     start,
-    advance,
+    advanceRow,
+    rowLeft,
+    rowRight,
     finish,
     foldRows
 );
@@ -77,21 +75,15 @@ module body Example.EgisonBenchList is
         var cursor: Cursor := start(ascending(count), count);
         var answer: Int64 := 0 - 1;
         var running: Bool := true;
-        while running do
-            let verdict: Verdict := advance(&!cursor);
-            case verdict of
-                when Found(left: Int64, right: Int64) do
-                    if (left + right) = goal then
-                        answer := (left * 31) + right;
-                        running := false;
-                    else
-                        skip;
-                    end if;
-                when Done do
-                    running := false;
-                when Limit(code: Int64) do
-                    running := false;
-            end case;
+        while running and advanceRow(&!cursor) do
+            let left: Int64 := rowLeft(&!cursor);
+            let right: Int64 := rowRight(&!cursor);
+            if (left + right) = goal then
+                answer := (left * 31) + right;
+                running := false;
+            else
+                skip;
+            end if;
         end while;
         finish(cursor);
         return answer;

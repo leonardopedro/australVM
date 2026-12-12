@@ -55,19 +55,19 @@ multiset_pairs_400	27.2	-6.4	11.6	32.4
 set_pairs_200	26.3	-6.6	10.9	30.6
 #
 # Reading:
-#   * A folded row builds no verdict at all. `advance` is now a wrapper over
-#     `nextRow`, which runs the old advance body and writes the row into two
-#     cursor fields, returning a `Bool`; `advance` rebuilds a `Found` for
-#     stepping callers, and `foldCursor` loops on `nextRow` and reads
-#     `c.left`/`c.right`. One enumeration, two readers: the cursor still
-#     allocates one verdict per step, the fold allocates none. Same script,
-#     before/after: checksum list 54.0 -> 33.2, multiset 43.4 -> 32.4, set
-#     50.9 -> 30.6 ns/row; the fold is now 6.4-6.9 ns/row *cheaper* than a
-#     cursor round trip, where it used to cost 3.8-5.4 ns/row more.
+#   * A folded row builds no verdict at all. `advanceRow` runs the old advance
+#     body and writes the row into two cursor fields, returning a `Bool`;
+#     `advance` is the wrapper that rebuilds a `Found`, and `foldCursor` loops
+#     on `advanceRow` and reads `c.left`/`c.right`. One enumeration, three
+#     readers: `advance` still allocates one verdict per step, the fold and
+#     `advanceRow` callers allocate none. Same script, before/after: checksum
+#     list 54.0 -> 33.2, multiset 43.4 -> 32.4, set 50.9 -> 30.6 ns/row; the
+#     fold is now 6.4-6.9 ns/row *cheaper* than a cursor round trip, where it
+#     used to cost 3.8-5.4 ns/row more.
 #   * The committed 2026-12-12 bench/compare reports were re-recorded after it:
 #     `bm_perm2_400` 9.91 -> 5.23 ms, `bm_perm2_200` 2.55 -> 1.40 ms, the perm2
-#     ratio against Sweet 6.41x/6.82x -> 3.38x/3.75x, the overall geometric mean
-#     4.12x -> 2.89x, every checksum unchanged.
+#     ratio against Sweet 6.41x/6.82x -> 3.29x/3.61x, the overall geometric mean
+#     4.12x -> 2.86x, every checksum unchanged.
 #   * A stepping row is still the largest share of a non-free row (26-29
 #     ns/row): two `get`s, the cursor stores, and the one `Found` the lowering
 #     allocates per row. The plain scan does the same two reads and loop in
@@ -84,6 +84,12 @@ set_pairs_200	26.3	-6.6	10.9	30.6
 #     comparison pays by construction, not a rule defect.
 #   * Target construction is not a factor at these sizes: the manifest's setup
 #     rows measure 0.011 ms (400 cells) and 0.036 ms (200 cells), under 1%.
+#   * A stepping call that only tests the row no longer pays the verdict
+#     either: `advanceRow` plus `rowLeft`/`rowRight` is the same enumeration
+#     with the row left in the cursor. The benchmark's first-hit scan went
+#     309.9 -> 87.5 ms and `no_hit` 312.0 -> 87.6 ms (13.2x -> 3.7x of Sweet);
+#     a plain nested loop with the same two reads and test is 61 ms, so this
+#     path is within 1.4x of what this JIT does without a cursor at all.
 #   * Sweet Egison needs 8.6-9.8 ns per row for the same workloads (committed
 #     2026-12-12 compare report). `set_repeat` is now 2.5x its cost, `perm2` and
 #     `set_pairs` 3.4-4.7x, and `unordered_raw` 4.1-4.3x. The remaining lever is

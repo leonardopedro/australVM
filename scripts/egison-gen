@@ -111,6 +111,21 @@ module Egison.Rules.{module} is
 
 {producer_signatures}
 {stream_signatures}
+    """
+    Advance to the next row without building a `Verdict`: returns `true` and
+    leaves the two values readable through `rowLeft`/`rowRight`, or `false` at
+    the end of the search. A caller that only tests the row saves one
+    allocation per row.
+    """
+    generic [R: Region]
+    function advanceRow(cursor: &![Cursor, R]): Bool;
+
+    generic [R: Region]
+    function rowLeft(cursor: &![Cursor, R]): Int64;
+
+    generic [R: Region]
+    function rowRight(cursor: &![Cursor, R]): Int64;
+
     generic [R: Region]
     function advance(cursor: &![Cursor, R]): Verdict;
 
@@ -218,15 +233,25 @@ module body Egison.Rules.{module} is
     end;
 
     generic [R: Region]
-    function nextRow(cursor: &![Cursor, R]): Bool is
+    function advanceRow(cursor: &![Cursor, R]): Bool is
 {bfs_branch}{dfs_block}    end;
 
     generic [R: Region]
     function advance(cursor: &![Cursor, R]): Verdict is
-        if nextRow(&~cursor) then
+        if advanceRow(&~cursor) then
             return Found(left => cursor->left, right => cursor->right);
         end if;
         return Done();
+    end;
+
+    generic [R: Region]
+    function rowLeft(cursor: &![Cursor, R]): Int64 is
+        return cursor->left;
+    end;
+
+    generic [R: Region]
+    function rowRight(cursor: &![Cursor, R]): Int64 is
+        return cursor->right;
     end;
 
     function finish(cursor: Cursor): Unit is
@@ -258,7 +283,7 @@ module body Egison.Rules.{module} is
     function foldCursor(cursor: Cursor, mode: FoldMode): Int64 is
         var c: Cursor := cursor;
         var total: Int64 := 0;
-        while nextRow(&!c) do
+        while advanceRow(&!c) do
             let row: Int64 := reduceValues(mode, c.left, c.right);
             case mode of
                 when SumOf do
@@ -335,7 +360,7 @@ module body Egison.Rules.{module} is
     end;
 
     generic [R: Region]
-    function nextRow(cursor: &![Cursor, R]): Bool is
+    function advanceRow(cursor: &![Cursor, R]): Bool is
         var phase: Index := cursor->phase;
         var found: Bool := false;
         var searching: Bool := true;
@@ -366,10 +391,20 @@ module body Egison.Rules.{module} is
 
     generic [R: Region]
     function advance(cursor: &![Cursor, R]): Verdict is
-        if nextRow(&~cursor) then
+        if advanceRow(&~cursor) then
             return Found(left => cursor->left, right => cursor->right);
         end if;
         return Done();
+    end;
+
+    generic [R: Region]
+    function rowLeft(cursor: &![Cursor, R]): Int64 is
+        return cursor->left;
+    end;
+
+    generic [R: Region]
+    function rowRight(cursor: &![Cursor, R]): Int64 is
+        return cursor->right;
     end;
 
     function finish(cursor: Cursor): Unit is
@@ -400,7 +435,7 @@ module body Egison.Rules.{module} is
     function foldCursor(cursor: Cursor, mode: FoldMode): Int64 is
         var c: Cursor := cursor;
         var total: Int64 := 0;
-        while nextRow(&!c) do
+        while advanceRow(&!c) do
             let row: Int64 := reduceValues(mode, c.left, c.right);
             case mode of
                 when SumOf do

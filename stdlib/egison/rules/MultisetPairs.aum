@@ -76,7 +76,7 @@ module body Egison.Rules.MultisetPairs is
     end;
 
     generic [R: Region]
-    function nextRow(cursor: &![Cursor, R]): Bool is
+    function advanceRow(cursor: &![Cursor, R]): Bool is
         if isBreadthFirst(cursor->strategy) then
             var i: Index := cursor->position;
             var offset: Index := cursor->inner;
@@ -151,10 +151,20 @@ module body Egison.Rules.MultisetPairs is
 
     generic [R: Region]
     function advance(cursor: &![Cursor, R]): Verdict is
-        if nextRow(&~cursor) then
+        if advanceRow(&~cursor) then
             return Found(left => cursor->left, right => cursor->right);
         end if;
         return Done();
+    end;
+
+    generic [R: Region]
+    function rowLeft(cursor: &![Cursor, R]): Int64 is
+        return cursor->left;
+    end;
+
+    generic [R: Region]
+    function rowRight(cursor: &![Cursor, R]): Int64 is
+        return cursor->right;
     end;
 
     function finish(cursor: Cursor): Unit is
@@ -186,7 +196,7 @@ module body Egison.Rules.MultisetPairs is
     function foldCursor(cursor: Cursor, mode: FoldMode): Int64 is
         var c: Cursor := cursor;
         var total: Int64 := 0;
-        while nextRow(&!c) do
+        while advanceRow(&!c) do
             let row: Int64 := reduceValues(mode, c.left, c.right);
             case mode of
                 when SumOf do
