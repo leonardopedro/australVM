@@ -599,6 +599,48 @@ PY
     expect_pass "Phase D: gap_certificate pins its trust split (9 structural / 0 grounded)" "$cw/g"
 }
 
+# The pinned-export guard: an input the gate does not have is an explained gap,
+# not four failures. The two Phase D certificates pin a `-- Kernel export`
+# fixture that lives in the sibling `unfer` checkout, so a workspace whose
+# sibling is absent or at another revision cannot measure the emitter — and the
+# four checks that read it (`lean2mm0 check`, the emitter self-test, the
+# `mm0-rs`/`mm0-c` re-verification and the comparator's self-test) reported that
+# as four `[FAIL]` lines about the emitter (measured 2026-12-11). This case is
+# what keeps the guard narrow: it drifts the *recorded digest* in a scratch
+# copy — the fixture on disk is untouched, and so is the sibling repository —
+# so the gate must report those four `[gap]` lines, name the digest it found,
+# and still exit 0. A fixture that matches its pin but a drifted emitter must
+# still fail; that direction is the rest of Phase D's cases, which run with the
+# real fixture in place.
+case_pinned-export-gap() {
+    mm0_copy "$cw/mm0"
+    # Zero the digest the certificate records, so the pinned fixture is no longer
+    # the one it names. The fixture itself is never moved or edited.
+    mutate "$cw/mm0/gap_certificate.mm0" <<'PY' || return 1
+import re, sys
+p = sys.argv[1]
+s = open(p).read()
+new, n = re.subn(r'^--   sha256 [0-9a-f]{64}', '--   sha256 ' + '0' * 64, s,
+                 count=1, flags=re.M)
+if not n:
+    sys.exit(1)
+open(p, 'w').write(new)
+PY
+    local rc=0
+    gate_run "$cw/g" AUSTRALVM_MM0_DIR="$cw/mm0" || rc=$?
+    if [ "$rc" -ne 0 ]; then
+        fail "$CASE: the gate exited $rc — an unavailable pinned export is an explained gap, not a failure"
+        return 1
+    fi
+    expect_gap "Phase D: generated MM0/MM1 in sync with the pinned lean4export" "$cw/g" &&
+    expect_gap "Phase D: emitter self-test (both trust anchors refuse tampered input)" "$cw/g" &&
+    expect_gap "Phase D: mm0-rs elaborates and mm0-c re-verifies the certificate" "$cw/g" &&
+    expect_gap "W3: comparator self-test (all three negative controls refuse)" "$cw/g" &&
+    expect_line "pinned export is not the one gap_certificate.mm0 records" "$cw/g" &&
+    expect_absent "[FAIL]" "$cw/g" &&
+    expect_pass "Phase D: layout_certificate pins its trust split (5 structural / 5 grounded)" "$cw/g"
+}
+
 # The W3 branch that reads the comparator's answer. `mm0-comparator check`
 # prints `[gap]` rows and exits 0 by contract ("gaps are printed, not failed"),
 # so an artifact whose statement stream cannot be re-derived here is a gap the
@@ -636,7 +678,7 @@ CASES="phase-d-trust-split-gap phase-d-trust-split-layout phase-d-theory-coverag
 phase-d-imported-theory phase-d-self-vocabulary phase-d-measured-coverage
 isa-hypothesis-pin clif-vocabulary clif-citations witness-axiom memsafe-edge
 lfi-tier-refusal l10-mount-order l12-admission-order liquid-golden cert-approved
-w3-approved-row bridge-stage-truncation comparator-gap"
+w3-approved-row bridge-stage-truncation comparator-gap pinned-export-gap"
 
 # One case, in its own scratch dir and temporary root. Runs in a subshell: the
 # report lands in `$work/<case>/report` and the status in `$work/<case>/status`,

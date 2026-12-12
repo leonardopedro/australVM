@@ -368,8 +368,45 @@ check "Phase D: lean2mm0 emitter present" \
     test -f "$repo_root/scripts/lean2mm0"
 check "Phase D: generated certificate artifacts present" \
     bash -c "test -f '$repo_root/mm0/gap_certificate.mm0' && test -f '$repo_root/mm0/gap_certificate.mm1' && test -f '$repo_root/mm0/layout_certificate.mm0' && test -f '$repo_root/mm0/layout_certificate.mm1'"
-check_py "Phase D: generated MM0/MM1 in sync with the pinned lean4export" \
-    python3 "$repo_root/scripts/lean2mm0" check
+# The pinned exports live in the sibling `unfer` checkout, so a workspace whose
+# `unfer` is at another revision (or a clone that carries no sibling at all)
+# cannot measure the emitter: `check` would report the certificate set as
+# drifted when the input it compares against is simply not here. That is an
+# input the gate does not have, and the four checks that read it say so as
+# explained gaps instead of four failures.
+#
+# The guard is deliberately narrow: it fires only when a certificate artifact's
+# `-- Kernel export` fixture is absent or its sha256 differs from the digest the
+# *committed artifact* records. A fixture that matches its pin but an emitter
+# that has drifted still runs the checks and still fails — otherwise removing
+# the sibling would be a way to silence the emitter.
+_pinned_export_gap() {  # prints a reason and returns 0 when an export is unavailable
+    local stem art path sha actual
+    for stem in gap_certificate layout_certificate; do
+        art="$_mm0/$stem.mm0"
+        [ -f "$art" ] || continue
+        path="$(sed -n 's/^-- Kernel export  *: //p' "$art")"
+        sha="$(sed -n 's/^--   sha256 \([0-9a-f]\{64\}\).*/\1/p' "$art")"
+        [ -n "$path" ] && [ -n "$sha" ] || continue
+        if [ ! -f "$repo_root/../$path" ]; then
+            printf 'pinned export absent: %s' "$path"
+            return 0
+        fi
+        actual="$(sha256sum "$repo_root/../$path" | cut -d' ' -f1)"
+        if [ "$actual" != "$sha" ]; then
+            printf 'pinned export is not the one %s records: %s (says %s, found %s)' \
+                "$stem.mm0" "$path" "$sha" "$actual"
+            return 0
+        fi
+    done
+    return 1
+}
+if _export_gap="$(_pinned_export_gap)"; then
+    gap "Phase D: generated MM0/MM1 in sync with the pinned lean4export (not measurable: $_export_gap)"
+else
+    check_py "Phase D: generated MM0/MM1 in sync with the pinned lean4export" \
+        python3 "$repo_root/scripts/lean2mm0" check
+fi
 # The trust split is a pinned contract, not a statistic: generation fails when
 # the grounded set widens (`check` above would catch it), and this asserts the
 # *artifact* states its split, so a reader of the certificate cannot mistake an
@@ -462,9 +499,15 @@ done
 # Both anchors of the trust story must refuse tampered input. This needs no mm0
 # toolchain: the mutation is caught before any .mmb exists, which is exactly the
 # point — it tests the emitter's cross-checks, not the verifier.
-check_py "Phase D: emitter self-test (both trust anchors refuse tampered input)" \
-    python3 "$repo_root/scripts/lean2mm0" selftest
-if command -v mm0-rs >/dev/null 2>&1 && command -v mm0-c >/dev/null 2>&1; then
+if [ -n "${_export_gap:-}" ]; then
+    gap "Phase D: emitter self-test (both trust anchors refuse tampered input) (not measurable: $_export_gap)"
+else
+    check_py "Phase D: emitter self-test (both trust anchors refuse tampered input)" \
+        python3 "$repo_root/scripts/lean2mm0" selftest
+fi
+if [ -n "${_export_gap:-}" ]; then
+    gap "Phase D: mm0-rs elaborates and mm0-c re-verifies the certificate (not measurable: $_export_gap)"
+elif command -v mm0-rs >/dev/null 2>&1 && command -v mm0-c >/dev/null 2>&1; then
     check_py "Phase D: mm0-rs elaborates and mm0-c re-verifies the certificate" \
         python3 "$repo_root/scripts/lean2mm0" verify
 else
@@ -3860,8 +3903,12 @@ EOF
             gap "W3: the no-op staging control not run (no $_sa_first staging to copy)"
         fi
     fi
-    check_py "W3: comparator self-test (all three negative controls refuse)" \
-        python3 "$repo_root/scripts/mm0-comparator" selftest
+    if [ -n "${_export_gap:-}" ]; then
+        gap "W3: comparator self-test (all three negative controls refuse) (not measurable: $_export_gap)"
+    else
+        check_py "W3: comparator self-test (all three negative controls refuse)" \
+            python3 "$repo_root/scripts/mm0-comparator" selftest
+    fi
 else
     gap "W3: scripts/mm0-comparator absent — approved statements are not gated"
 fi

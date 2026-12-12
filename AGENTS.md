@@ -871,7 +871,7 @@ shell, so the `nix-shell -p python3 --run …` wrapper is part of each command:
   still green. One full gate run.
 - `scripts/w3-drift-controls` — one case for each of the thirteen checks the
   census classified `copy`, plus the certification run with an approval present
-  (`<case>`, `--list`, `all`, `-j N`); 19 cases: Phase D's two
+  (`<case>`, `--list`, `all`, `-j N`); 20 cases: Phase D's two
   trust splits and its four coverage/vocabulary claims, the W8 hypothesis pin,
   the `clif_step` vocabulary and pinned citations, the witness's axiom table, the
   memsafe edge census, the Liquid golden, the refinement's certificate with an
@@ -884,7 +884,14 @@ shell, so the `nix-shell -p python3 --run …` wrapper is part of each command:
   `mm0-toolchain-gap` (the gate's "absent tool is a gap"
   branch: `mm0-rs`/`mm0-c` are taken out of `PATH` and the four W9.3 measures
   must read `[gap]` with the run still exiting 0 — otherwise every control above
-  that needs a green baseline is unrunnable on a host without them). Each builds
+  that needs a green baseline is unrunnable on a host without them; it was added
+  in `4c7fce429` and is **not** in the current `CASES` — `--list` is the
+  authority and restoring it is an open item), and `pinned-export-gap` (the
+  mirror case: the certificate's recorded `-- Kernel export` digest is zeroed in
+  a scratch `mm0/` copy, so the four checks that read the sibling `unfer`
+  fixture must become `[gap]` with the run still exiting 0 and the digest it
+  found named; a fixture that matches its pin with a drifted emitter must still
+  fail, which is every other Phase D case). Each builds
   a scratch copy, drifts one claim in it, runs the
   whole gate with the read-only override that points at the copy
   (`AUSTRALVM_MM0_DIR`, `AUSTRALVM_LIQUID_GOLDEN`, `AUSTRALVM_W3_ART_ROOT`, or
