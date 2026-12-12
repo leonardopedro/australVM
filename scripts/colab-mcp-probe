@@ -1,0 +1,393 @@
+#!/usr/bin/env python3
+"""colab-mcp-probe — is the registered local Colab MCP proxy sane?
+
+The ``colab-mcp`` entry in ``.agents/mcp.json`` (what Freebuff loads) and
+``.mcp.json`` (other MCP clients) launches Google's open-source local
+proxy, ``googlecolab/colab-mcp``, over stdio via ``uvx``
+(``docs/colab-mcp.md``). A registration is not a measurement, so this
+script re-derives it. It checks, in order:
+
+* both config files exist, parse, and hold the expected local
+  ``colab-mcp`` registration (Freebuff's strict stdio schema allows only
+  ``type``/``command``/``args``/``env``; ``.mcp.json`` additionally
+  carries the upstream README's ``timeout``);
+* the server actually launches: it spawns the configured command,
+  performs ``initialize`` + ``notifications/initialized`` +
+  ``tools/list`` over stdio, and checks the server advertises
+  ``tools.listChanged`` and — before any browser is connected — exactly
+  the one injected tool ``open_colab_browser_connection``;
+* the notebook-editing tools only appear after that tool succeeds
+  against a signed-in Colab browser session. With ``--connect`` the
+  probe calls it (it opens/uses the browser session), requires the
+  ``notifications/tools/list_changed`` notification and the measured
+  8-tool post-connection set, and makes one read-only ``get_cells``
+  call, reporting only the cell count — never cell source, which is
+  the user's notebook content. Without ``--connect`` the browser
+  connection is reported as a ``[gap]`` (never a pass).
+
+No credentials are involved or read: this proxy authenticates through
+the browser session, not through JSON config. ``COLAB_MCP_TOKEN`` is not
+used by the local proxy (it belongs to the separate remote endpoint
+``https://colaboratory.googleapis.com/mcp``; see the doc).
+
+Usage:
+    scripts/colab-mcp-probe [--json] [--connect]
+    scripts/colab-mcp-probe --selftest
+
+Exit: 0 launched and listed (browser gap reported unless ``--connect``
+succeeded; a refused ``--connect`` connection is exit 1 — the session
+did not connect), 1 a claim disagreed (config drift, missing/extra
+tool, no listChanged), 2 could not run (no uvx/git, server did not
+answer, network unavailable).
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+CONFIGS = [ROOT / ".agents" / "mcp.json", ROOT / ".mcp.json"]
+SERVER_NAME = "colab-mcp"
+EXPECTED_COMMAND = "uvx"
+EXPECTED_ARGS = ["git+https://github.com/googlecolab/colab-mcp"]
+EXPECTED_FREEBUFF = {
+    "type": "stdio",
+    "command": EXPECTED_COMMAND,
+    "args": EXPECTED_ARGS,
+}
+EXPECTED_OTHER = {**EXPECTED_FREEBUFF, "timeout": 30000}
+EXPECTED_TOOLS = ["open_colab_browser_connection"]
+# Measured 2026-12-12 with a signed-in browser session: calling
+# open_colab_browser_connection returned true, the server emitted
+# notifications/tools/list_changed, and tools/list then held exactly
+# these 8 tools.
+POST_CONNECTION_TOOLS = [
+    "open_colab_browser_connection",
+    "add_code_cell",
+    "add_text_cell",
+    "delete_cell",
+    "get_cells",
+    "move_cell",
+    "run_code_cell",
+    "update_cell",
+]
+REMOTE_URL = "https://colaboratory.googleapis.com/mcp"
+
+# First-run `uvx git+...` builds the package (measured ~40 s cold on
+# this host, <2 s warm). Generous, but bounded.
+LAUNCH_TIMEOUT_S = 240
+
+
+def check_configs() -> list[str]:
+    """Registration drift in either config file, as findings."""
+    findings: list[str] = []
+    expected_by_path = {
+        ROOT / ".agents" / "mcp.json": EXPECTED_FREEBUFF,
+        ROOT / ".mcp.json": EXPECTED_OTHER,
+    }
+    for cfg in CONFIGS:
+        try:
+            data = json.loads(cfg.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            findings.append(f"{cfg.relative_to(ROOT)}: unreadable ({exc})")
+            continue
+        entry = data.get("mcpServers", {}).get(SERVER_NAME)
+        want = expected_by_path[cfg]
+        if entry != want:
+            findings.append(
+                f"{cfg.relative_to(ROOT)}: {SERVER_NAME} entry is {entry!r}, "
+                f"expected {want!r}")
+        servers = data.get("mcpServers", {})
+        if "colab" in servers:
+            findings.append(
+                f"{cfg.relative_to(ROOT)}: stale remote 'colab' entry "
+                f"({servers['colab']!r}); the local proxy replaced it — "
+                "see docs/colab-mcp.md")
+    return findings
+
+
+def tool_names(payload: dict) -> list[str]:
+    tools = payload.get("result", {}).get("tools", [])
+    return [t.get("name", "?") for t in tools]
+
+
+def list_changed(payload: dict) -> bool:
+    caps = payload.get("result", {}).get("capabilities", {})
+    return caps.get("tools", {}).get("listChanged") is True
+
+
+def call_result(payload: dict) -> bool | None:
+    """Boolean structured result of a tools/call reply, or None."""
+    structured = payload.get("result", {}).get("structuredContent")
+    if isinstance(structured, dict) and "result" in structured:
+        return bool(structured["result"])
+    return None
+
+
+def cell_count(payload: dict) -> int | None:
+    """Number of cells in a get_cells reply — count only, never source."""
+    structured = payload.get("result", {}).get("structuredContent")
+    if isinstance(structured, dict) and isinstance(structured.get("cells"), list):
+        return len(structured["cells"])
+    text = ""
+    for block in payload.get("result", {}).get("content", []):
+        if block.get("type") == "text":
+            text += block.get("text", "")
+    try:
+        cells = json.loads(text).get("cells")
+    except (json.JSONDecodeError, AttributeError):
+        return None
+    return len(cells) if isinstance(cells, list) else None
+
+
+def launch_and_list(connect: bool = False) -> tuple[dict, dict, dict]:
+    """Spawn the server; return (initialize, tools/list, notifications).
+
+    With ``connect``, after the pre-connection tools/list it calls
+    open_colab_browser_connection, waits for the reply and the
+    list_changed notification, then re-lists. The returned tools/list
+    is the post-connection one; notifications records every
+    notification method seen (name only). Raises RuntimeError
+    (-> exit 2) if uvx/git is missing or the server does not answer
+    within LAUNCH_TIMEOUT_S.
+    """
+    if shutil.which(EXPECTED_COMMAND) is None:
+        raise RuntimeError(f"{EXPECTED_COMMAND} not on PATH (install uv)")
+    if shutil.which("git") is None:
+        raise RuntimeError("git not on PATH (uvx builds from the git URL)")
+
+    proc = subprocess.Popen(
+        [EXPECTED_COMMAND, *EXPECTED_ARGS],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+        bufsize=1,
+    )
+    replies: dict[int, dict] = {}
+    notifications: list[str] = []
+
+    def reader() -> None:
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            try:
+                obj = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(obj.get("id"), int):
+                replies[obj["id"]] = obj
+            elif isinstance(obj.get("method"), str):
+                notifications.append(obj["method"])
+
+    threading.Thread(target=reader, daemon=True).start()
+
+    def send(obj: dict) -> None:
+        assert proc.stdin is not None
+        proc.stdin.write(json.dumps(obj) + "\n")
+        proc.stdin.flush()
+
+    def wait_for(rid: int, timeout: float, what: str) -> dict:
+        deadline = time.time() + timeout
+        while time.time() < deadline and rid not in replies:
+            if proc.poll() is not None:
+                raise RuntimeError(
+                    f"server exited early (rc={proc.returncode}) before "
+                    f"answering {what}")
+            time.sleep(0.1)
+        if rid not in replies:
+            raise RuntimeError(f"server did not answer {what} within "
+                               f"{timeout:g}s")
+        return replies[rid]
+
+    try:
+        send({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+              "params": {"protocolVersion": "2024-11-05", "capabilities": {},
+                         "clientInfo": {"name": "colab-mcp-probe",
+                                        "version": "1"}}})
+        init_payload = wait_for(1, LAUNCH_TIMEOUT_S, "initialize")
+        send({"jsonrpc": "2.0", "method": "notifications/initialized",
+              "params": {}})
+        send({"jsonrpc": "2.0", "id": 2, "method": "tools/list",
+              "params": {}})
+        list_payload = wait_for(2, 60, "tools/list")
+        if connect:
+            send({"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                  "params": {"name": "open_colab_browser_connection",
+                             "arguments": {}}})
+            replies[3] = wait_for(3, 120,
+                                  "tools/call open_colab_browser_connection")
+            deadline = time.time() + 10
+            while (time.time() < deadline
+                   and "notifications/tools/list_changed" not in notifications):
+                time.sleep(0.1)
+            send({"jsonrpc": "2.0", "id": 4, "method": "tools/list",
+                  "params": {}})
+            list_payload = wait_for(4, 60, "post-connection tools/list")
+            send({"jsonrpc": "2.0", "id": 5, "method": "tools/call",
+                  "params": {"name": "get_cells", "arguments": {}}})
+            replies[5] = wait_for(5, 60, "tools/call get_cells")
+        return init_payload, list_payload, {"replies": replies,
+                                            "notifications": notifications}
+    finally:
+        try:
+            if proc.stdin is not None:
+                proc.stdin.close()
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc.terminate()
+
+
+def probe(connect: bool = False) -> tuple[list[str], list[str], str]:
+    """(findings, ok-lines, browser line). Raises RuntimeError if unrunnable."""
+    findings = check_configs()
+    ok: list[str] = []
+    if not findings:
+        ok.append("configs: .agents/mcp.json and .mcp.json both register "
+                  f"{SERVER_NAME} -> {EXPECTED_COMMAND} {' '.join(EXPECTED_ARGS)}")
+
+    init_payload, list_payload, extra = launch_and_list(connect)
+
+    if "error" in init_payload:
+        findings.append(f"initialize: server error {init_payload['error']!r}")
+        return findings, ok, ""
+    server_info = init_payload.get("result", {}).get("serverInfo", {})
+    ok.append(f"initialize: server {server_info.get('name', '?')}"
+              f" v{server_info.get('version', '?')} over stdio")
+
+    if list_changed(init_payload):
+        ok.append("capabilities: tools.listChanged is advertised "
+                  "(notebook tools arrive via this notification)")
+    else:
+        findings.append("capabilities: tools.listChanged not advertised")
+
+    names = tool_names(list_payload)
+    if connect:
+        if call_result(extra['replies'].get(3, {})) is True:
+            ok.append("connect: open_colab_browser_connection returned true")
+        else:
+            findings.append("connect: open_colab_browser_connection did "
+                            "not return true (no signed-in Colab session?)")
+        if "notifications/tools/list_changed" in extra["notifications"]:
+            ok.append("connect: server emitted "
+                      "notifications/tools/list_changed")
+        else:
+            findings.append("connect: no notifications/tools/list_changed "
+                            "after the connection call")
+        ok.append(f"tools/list: {len(names)} tool(s) after connection")
+        missing = [t for t in POST_CONNECTION_TOOLS if t not in names]
+        unexpected = [t for t in names if t not in POST_CONNECTION_TOOLS]
+        if missing:
+            findings.append(
+                f"tools/list: missing post-connection tools: {missing}")
+        if unexpected:
+            findings.append(
+                f"tools/list: unexpected post-connection tools: {unexpected}")
+        if not missing and not unexpected:
+            ok.append("tools: post-connection set is exactly the measured "
+                      "8-tool notebook set")
+        n = cell_count(extra["replies"].get(5, {}))
+        if n is None:
+            findings.append("get_cells: reply held no readable cells list")
+        else:
+            ok.append(f"get_cells: connected notebook reads back {n} "
+                      "cell(s) (count only; source is not printed)")
+        return findings, ok, ""
+    ok.append(f"tools/list: {len(names)} tool(s) before any browser "
+              "connection")
+    missing = [t for t in EXPECTED_TOOLS if t not in names]
+    extra = [t for t in names if t not in EXPECTED_TOOLS]
+    if missing:
+        findings.append(f"tools/list: missing expected tools: {missing}")
+    if extra:
+        findings.append(f"tools/list: unexpected pre-connection tools: {extra}")
+    if not missing and not extra:
+        ok.append("tools: pre-connection set is exactly "
+                  "open_colab_browser_connection")
+
+    browser_line = (
+        "[gap] browser: notebook tools need a signed-in Colab browser "
+        "session — call open_colab_browser_connection with a Colab tab "
+        "signed in (Google Pro tier is inherited from that session); "
+        "not exercised by this probe. See docs/colab-mcp.md"
+    )
+    return findings, ok, browser_line
+
+
+def selftest() -> int:
+    bad = 0
+
+    def expect(label: str, got: object, want: object) -> None:
+        nonlocal bad
+        ok = got == want
+        bad += 0 if ok else 1
+        print(f"{'ok  ' if ok else 'FAIL'} {label}: got {got!r}, want {want!r}")
+
+    expect("tool_names reads the advertised set",
+           tool_names({"result": {"tools": [{"name": "a"}, {"name": "b"}]}}),
+           [ "a", "b"])
+    expect("list_changed reads the advertised capability",
+           list_changed({"result": {"capabilities":
+                                    {"tools": {"listChanged": True}}}}),
+           True)
+    expect("list_changed refuses a missing capability",
+           list_changed({"result": {"capabilities": {}}}), False)
+    expect("configs on disk hold the expected registration",
+           check_configs(), [])
+    expect("expected Freebuff entry is the strict stdio shape",
+           EXPECTED_FREEBUFF,
+           {"type": "stdio", "command": "uvx",
+            "args": ["git+https://github.com/googlecolab/colab-mcp"]})
+    expect("remote URL is documented, not registered",
+           REMOTE_URL, "https://colaboratory.googleapis.com/mcp")
+    expect("call_result reads the structured boolean",
+           call_result({"result": {"structuredContent": {"result": True}}}),
+           True)
+    expect("call_result refuses a missing result",
+           call_result({"result": {}}), None)
+    expect("cell_count counts cells without exposing source",
+           cell_count({"result": {"structuredContent":
+                                   {"cells": [{"id": "x"}, {"id": "y"}]}}}),
+           2)
+    expect("post-connection set starts with the connect tool",
+           POST_CONNECTION_TOOLS[0], "open_colab_browser_connection")
+    print("colab-mcp-probe: selftest "
+          + ("OK" if bad == 0 else f"{bad} failure(s)"))
+    return 0 if bad == 0 else 1
+
+
+def main(argv: list[str]) -> int:
+    if "--selftest" in argv:
+        return selftest()
+    want_json = "--json" in argv
+    connect = "--connect" in argv
+    try:
+        findings, ok, browser_line = probe(connect)
+    except RuntimeError as exc:
+        print(f"colab-mcp-probe: [gap] {exc}", file=sys.stderr)
+        return 2
+    if want_json:
+        print(json.dumps(
+            {"findings": findings, "ok": ok, "browser": browser_line},
+            indent=2))
+    else:
+        for line in ok:
+            print(f"[pass] {line}")
+        if browser_line:
+            print(browser_line)
+        for f in findings:
+            print(f"[FAIL] {f}", file=sys.stderr)
+    return 1 if findings else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

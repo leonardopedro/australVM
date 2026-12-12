@@ -18,6 +18,12 @@
 # `Cargo.lock` is unchanged between them, so the two builds compiled the same lib
 # and bins (tests are not built by `cargo build`).
 #
+# Re-measured 2026-12-12: `/proc/meminfo` on this host reports MemTotal
+# 15636936 kB (about 14.9 GiB) and SwapTotal 16777212 kB, so the 30 GiB /
+# 8 GiB line above describes the December 10 host, not the current one.
+# The 2026-12-12 bridge rebuild used `-j 1` under a 10 GiB cap and a 4 GiB
+# floor (about 22 minutes, exit 0; `target/make-bridge-2026-12-12.log`).
+#
 # date	rev	jobs	memmax_gib	cargo_rc	wall_s	cgroup_peak_gib	peak_rustc_sum_gib	peak_rustc_single_gib	outcome
 2026-12-10	ca5ea00dc	4	24	0	767.97	15.16	16.15	3.77	completed; systemd: "Consumed 45min 10.927s CPU time over 12min 47.972s wall clock time, 15.1G memory peak"
 2026-12-10	2b028a93b	12	20	-	520.09	19.98	20.38	3.09	not completed; kernel OOM killer inside the scope at the cap: "The kernel OOM killer killed some processes in this unit", "Failed with result 'oom-kill'", systemd: "Consumed 45min 2.239s CPU time over 8min 40.090s wall clock time, 20G memory peak"; kernel log: "constraint=CONSTRAINT_MEMCG … oom_memcg=…/jmem-12.scope … task=rustc … anon-rss:3160312kB", so every kill landed in the build's own cgroup

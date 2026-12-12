@@ -4968,6 +4968,29 @@ gate. A bound hit now prints the bound and the elapsed clock, so the next kill
 names itself instead of reading as a gate with no summary. The workflow and
 `Makefile` comments that quoted the earlier numbers were updated with them.
 
+Two additions since then push that clock inside a run, because a case that dies
+at the bound has to name *what* took the bound and not only that it died. Every
+gate run now prints `[clock] <section>: start` on entering each of its 38
+sections, the section's clock when it leaves, and the slowest five at exit; the
+`TERM`/`INT` trap reports the section in flight, so `timeout`'s SIGTERM leaves a
+`cut short: the gate ended inside this section` line naming the consumer (the
+exit status a control sees is still `124`). The `[clock]` prefix is deliberately
+outside `[pass]`/`[gap]`/`[FAIL]`, so no control's matcher, probe shape check or
+`check-census` count reads it. And each case's model copy is now selective: a
+scratch `mm0/` carries what the gate reads through `AUSTRALVM_MM0_DIR`, which is
+top-level `*.mm0` only, while `mm0/statements/` (667 MB) and `mm0/metamath/`
+(81 MB) stay behind — `scripts/mem-refines` names
+`mm0/statements/rv64_memory.mm0` at the repository root, and nothing reads those
+directories through the copy. Measured 2026-12-12: a copy is 2.8 MB and 160
+files instead of 750 MB and 2295, so a 21-case sweep writes ~60 MB instead of
+~15 GB, and two 120 s gate runs — one against the trimmed copy, one against a
+full one — are identical over the first 167 non-`[clock]` lines. The copy's own
+clock is recorded as `<case>/copy-seconds` beside `gate-seconds`, so I/O is not
+read as gate work when a case is killed. Re-measured with both in place:
+`phase-d-trust-split-gap` held at **1131 s** on this 2-core host (`302 passed,
+21 explained gap(s), 13 failed`), `W2/W5/W6` alone taking 519 s, `Egison` 190 s,
+`pkg` 172 s and `logos` 127 s — the sections a 2400 s kill now names.
+
 **Limit:** the nightly workflow is `schedule`/`workflow_dispatch` only, and no
 token is available here, so the fix is verified locally (one case, 953 s, held)
 and the next scheduled slot is what confirms the full sweep. The step (150 min)
