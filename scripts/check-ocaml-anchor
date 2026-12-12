@@ -120,6 +120,21 @@ CRT_VERDICT_PORTS = ("p0:Int64", "p1:Int64", "p2:Int64", "result:Int64")
 # too.
 CRT_FIELDS = FIELDS + ("sym_expr_ml", "sym_expr_austral")
 
+# The fourth port (UL7b.4): the tent ladder's §8 order theorem
+# (`tent_uSirk_order_mehler_feasible`, `usmk::tent_mehler_order`), cross-multiplied
+# by `M^6` so nothing divides and nothing is a float. Its spec is
+# `lib/why3_plugin/tent2m.mlw` and the extraction pinned here is `lib/tent2m.ml`.
+# The body reads `m` thirteen times, so this is also the entry that measures the
+# front end's duplicator *chain*: twelve nested `Clone` agents, where the CrtFrame
+# port had three.
+TENT_FIXTURE = ROOT / "mm0" / "fixtures" / "tent2m.ocaml_iso.json"
+TENT_ML = ROOT / "lib" / "tent2m.ml"
+TENT_AUM = UNFER / "logos" / "testdata" / "ocaml_iso" / "Tent2M.aum"
+TENT_MUTANT_AUM = UNFER / "logos" / "testdata" / "ocaml_iso" / "Tent2MMutant.aum"
+TENT_ENTRY = "tent_mehler_ok"
+TENT_PORTS = ("p0:Int64", "result:Bool")
+TENT_FIELDS = FIELDS + ("sym_expr_ml", "sym_expr_austral")
+
 
 class Failure(Exception):
     pass
@@ -292,12 +307,12 @@ def check_npu_mutations(logos, where):
 
     # The second read of the record field replaced by a literal, so the module
     # no longer needs the duplicator: a difference only if that read is carried.
-    expect(ml_text.count("(max_npu_sram - buf.offset)") == 1,
-           "the extraction no longer ends `(max_npu_sram - buf.offset)`; the "
+    expect(ml_text.count("max_npu_sram - buf.offset") == 1,
+           "the extraction no longer ends `max_npu_sram - buf.offset`; the "
            "shared-read control has nothing to flip")
     unshared = where / "npu_unshared.ml"
-    unshared.write_text(ml_text.replace("(max_npu_sram - buf.offset)",
-                                        "(max_npu_sram - 0)"))
+    unshared.write_text(ml_text.replace("max_npu_sram - buf.offset",
+                                        "max_npu_sram - 0"))
     controls["the second read of `buf.offset` replaced in the extraction"] = \
         (unshared, NPU_AUM, NPU_ENTRY)
 
@@ -346,14 +361,61 @@ def check_crt(report, verdict, fixture):
            f"{verdict['sym_expr_austral']}")
 
 
+def check_tent(report, fixture):
+    """The Tent2M port: the cross-multiplied Mehler bound, one entry pinned."""
+    check_pinned(report, fixture, TENT_PORTS, "`tent_mehler_ok`",
+                 fields=TENT_FIELDS)
+    # The bound has to survive extraction as the cross-multiplied form: six
+    # `(m-1)` factors against five `m` factors beside `(m-6)`, and the theorem's
+    # `M >= 8` as a conjunct rather than a caller `requires` it could skip.
+    shape = report["sym_expr_austral"]
+    expect("Le64 8" in shape,
+           "`tent_mehler_ok` does not decide the ladder's `M >= 8` threshold in "
+           f"its body: {shape}")
+    expect(shape.count("Sub64") == 7 and shape.count("Mul64") == 10,
+           "`tent_mehler_ok` is not `(M-6)·M⁵ <= (M-1)⁶` in the net — 7 "
+           f"subtractions and 10 products expected: {shape}")
+    expect(shape.count("<dup>") == 13,
+           "`tent_mehler_ok` reads `m` thirteen times, so thirteen copies are "
+           f"expected; got {shape.count('<dup>')}: {shape}")
+
+
+def check_tent_mutations(logos, where):
+    """Each Tent2M control must be a difference (exit 1), never a refusal."""
+    ml_text = TENT_ML.read_text()
+    mutated_ml = where / "tent_mutated.ml"
+    expect(ml_text.count("8 <= m") == 1,
+           "the extraction does not state the ladder's threshold once as "
+           "`8 <= m`; the constant control has nothing to flip")
+    mutated_ml.write_text(ml_text.replace("8 <= m", "9 <= m"))
+
+    controls = {
+        f"the tent2m mutant module on `{TENT_ENTRY}` (M >= 7 for M >= 8)":
+            (TENT_ML, TENT_MUTANT_AUM, TENT_ENTRY),
+        "a tent2m OCaml threshold mutation (`8 <= m` -> `9 <= m`)":
+            (mutated_ml, TENT_AUM, TENT_ENTRY),
+    }
+    for what, (ml, aum, entry) in controls.items():
+        code, report = compare(logos, ml, aum, entry=entry)
+        expect(code == 1, f"{what} exited {code}; a difference is exit 1, and "
+                          "exit 2 would mean it did not run")
+        if report is not None:
+            expect(report["equivalent"] is False,
+                   f"{what} was reported equivalent: {json.dumps(report)}")
+            expect(report["witness"] is None,
+                   f"{what} carries a witness, so the witness is not "
+                   f"load-bearing: {json.dumps(report)}")
+    return len(controls)
+
+
 def check_crt_mutations(logos, where):
     """Each CrtFrame control must be a difference (exit 1), never a refusal."""
     ml_text = CRT_ML.read_text()
     mutated_ml = where / "crt_mutated.ml"
-    expect(ml_text.count("(2 * scale)") == 1,
-           "the extraction's margin is not `(2 * scale)`; the constant control "
+    expect(ml_text.count("2 * scale") == 1,
+           "the extraction's margin is not `2 * scale`; the constant control "
            "has nothing to flip")
-    mutated_ml.write_text(ml_text.replace("(2 * scale)", "(3 * scale)"))
+    mutated_ml.write_text(ml_text.replace("2 * scale", "3 * scale"))
 
     controls = {
         f"the crt mutant module on `{CRT_ENTRY}`":
@@ -444,6 +506,11 @@ def main(argv):
         expect(crt_code == 0,
                f"the crt conditional entry did not compare (exit {crt_code}): "
                f"{json.dumps(crt_verdict) if crt_verdict else 'no report'}")
+        for path in (TENT_ML, TENT_AUM, TENT_MUTANT_AUM):
+            expect(path.is_file(), f"{path} is missing")
+        tent_code, tent = compare(logos, TENT_ML, TENT_AUM, entry=TENT_ENTRY)
+        expect(tent_code == 0, f"the tent2m anchor did not compare (exit {tent_code}): "
+                               f"{json.dumps(tent) if tent else 'no report'}")
         if update:
             pinned = dict(report)
             pinned["conditional_entry"] = verdict
@@ -457,9 +524,12 @@ def main(argv):
             crt_pinned["verdict_entry"] = crt_verdict
             CRT_FIXTURE.write_text(json.dumps(crt_pinned, indent=2,
                                              sort_keys=True) + "\n")
+            TENT_FIXTURE.write_text(json.dumps(dict(tent), indent=2,
+                                               sort_keys=True) + "\n")
             print(f"[ok] wrote {FIXTURE.relative_to(ROOT)}")
             print(f"[ok] wrote {NPU_FIXTURE.relative_to(ROOT)}")
             print(f"[ok] wrote {CRT_FIXTURE.relative_to(ROOT)}")
+            print(f"[ok] wrote {TENT_FIXTURE.relative_to(ROOT)}")
             return 0
         expect(FIXTURE.is_file(), f"{FIXTURE} is missing; the edge is unpinned")
         fixture = json.loads(FIXTURE.read_text())
@@ -483,10 +553,18 @@ def main(argv):
         except Failure as why:
             print(f"[FAIL] {CRT_FIXTURE.relative_to(ROOT)}: {why}")
             return 1
+        try:
+            expect(TENT_FIXTURE.is_file(),
+                   f"{TENT_FIXTURE} is missing; the tent2m edge is unpinned")
+            check_tent(tent, json.loads(TENT_FIXTURE.read_text()))
+        except Failure as why:
+            print(f"[FAIL] {TENT_FIXTURE.relative_to(ROOT)}: {why}")
+            return 1
         with tempfile.TemporaryDirectory() as tmp:
             controls = check_mutations(logos, Path(tmp))
             npu_controls = check_npu_mutations(logos, Path(tmp))
             crt_controls = check_crt_mutations(logos, Path(tmp))
+            tent_controls = check_tent_mutations(logos, Path(tmp))
             check_entry_refusal(logos, Path(tmp))
     except Failure as why:
         print(f"[FAIL] {FIXTURE.relative_to(ROOT)}: {why}")
@@ -507,6 +585,10 @@ def main(argv):
           f"its conditional entry ({crt_verdict['ports']}) compares through the "
           f"`Ite` agent with nothing left unlowered, and {crt_controls} control(s) "
           "are differences, not refusals")
+    print(f"[ok] {TENT_FIXTURE.relative_to(ROOT)}: the tent2m anchor compares "
+          f"({tent['ports']}) with the cross-multiplied Mehler bound, the ladder's "
+          f"`M >= 8` decided in the body and 13 duplicator copies, and "
+          f"{tent_controls} control(s) are differences, not refusals")
     return 0
 
 
