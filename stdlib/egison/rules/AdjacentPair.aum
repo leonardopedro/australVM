@@ -40,6 +40,8 @@ module body Egison.Rules.AdjacentPair is
         position: Index;
         inner: Index;
         strategy: SearchStrategy;
+        left: Int64;
+        right: Int64;
     end;
 
     function start(target: Target, count: Index): Cursor is
@@ -52,7 +54,9 @@ module body Egison.Rules.AdjacentPair is
             count => count,
             position => 0,
             inner => 1,
-            strategy => strategy
+            strategy => strategy,
+            left => 0 : Int64,
+            right => 0 : Int64
         );
     end;
 
@@ -64,9 +68,9 @@ module body Egison.Rules.AdjacentPair is
     end;
 
     generic [R: Region]
-    function advance(cursor: &![Cursor, R]): Verdict is
+    function nextRow(cursor: &![Cursor, R]): Bool is
         var i: Index := cursor->position;
-        var answer: Verdict := Done();
+        var found: Bool := false;
         var searching: Bool := true;
         while searching do
             if ((i + 2) > cursor->count) then
@@ -76,7 +80,9 @@ module body Egison.Rules.AdjacentPair is
                 let left: Int64 := get(cursor->target, i);
                 let right: Int64 := get(cursor->target, i + 1);
                 if right = (left + 2) then
-                    answer := Found(left => left, right => right);
+                    cursor->left := left;
+                    cursor->right := right;
+                    found := true;
                     cursor->position := i + 1;
                     searching := false;
                 else
@@ -84,11 +90,19 @@ module body Egison.Rules.AdjacentPair is
                 end if;
             end if;
         end while;
-        return answer;
+        return found;
+    end;
+
+    generic [R: Region]
+    function advance(cursor: &![Cursor, R]): Verdict is
+        if nextRow(&~cursor) then
+            return Found(left => cursor->left, right => cursor->right);
+        end if;
+        return Done();
     end;
 
     function finish(cursor: Cursor): Unit is
-        let { target: Target, count: Index, position: Index, inner: Index, strategy: SearchStrategy } := cursor;
+        let { target: Target, count: Index, position: Index, inner: Index, strategy: SearchStrategy, left: Int64, right: Int64 } := cursor;
         release(target);
         return nil;
     end;
@@ -116,25 +130,16 @@ module body Egison.Rules.AdjacentPair is
     function foldCursor(cursor: Cursor, mode: FoldMode): Int64 is
         var c: Cursor := cursor;
         var total: Int64 := 0;
-        var running: Bool := true;
-        while running do
-            let verdict: Verdict := advance(&!c);
-            case verdict of
-                when Found(left: Int64, right: Int64) do
-                    let row: Int64 := reduceValues(mode, left, right);
-                    case mode of
-                        when SumOf do
-                            total := total + row;
-                        when ChecksumOf do
-                            total := total * 131;
-                            total := total - ((total / 1000000007) * 1000000007);
-                            total := total + row;
-                            total := total - ((total / 1000000007) * 1000000007);
-                    end case;
-                when Done do
-                    running := false;
-                when Limit(code: Int64) do
-                    running := false;
+        while nextRow(&!c) do
+            let row: Int64 := reduceValues(mode, c.left, c.right);
+            case mode of
+                when SumOf do
+                    total := total + row;
+                when ChecksumOf do
+                    total := total * 131;
+                    total := total - ((total / 1000000007) * 1000000007);
+                    total := total + row;
+                    total := total - ((total / 1000000007) * 1000000007);
             end case;
         end while;
         finish(c);

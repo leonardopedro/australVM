@@ -173,7 +173,9 @@ never reports `Done`, so the caller bounds demand by row count exactly as for
   search and is never collapsed into one. `Found` carries the row's two values
   as `left`/`right` (flat, so a row allocates one verdict rather than a verdict
   and a `Pair`); `firstRow` rebuilds the `Pair` its `Option[Pair]` returns, and
-  a fold uses `reduceValues(mode, left, right)`.
+  a fold uses `reduceValues(mode, left, right)`. A fold does not call
+  `advance`: it loops on the private `nextRow`, which writes the row into the
+  cursor, so a folded row allocates no verdict at all.
 - `firstRow` is the "first result only" helper and `foldRows` consumes the
   whole search. Both consume the target they are given.
 - `Cursor` is linear, so early close is explicit: stop calling `advance` and

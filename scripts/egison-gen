@@ -146,7 +146,7 @@ end module.
 # the body alone, so its advance does not build a `Done` and a loop frame per
 # call that the returned value immediately discards.
 DFS_FRAMEWORK = """        var i: Index := cursor->position;
-        var answer: Verdict := Done();
+        var found: Bool := false;
         var searching: Bool := true;
         while searching do
             if ({bound}) then
@@ -156,7 +156,7 @@ DFS_FRAMEWORK = """        var i: Index := cursor->position;
 {body}
             end if;
         end while;
-        return answer;
+        return found;
 """
 
 VECTOR_IMPL = """import Egison.Core (
@@ -190,6 +190,8 @@ module body Egison.Rules.{module} is
         position: Index;
         inner: Index;
         strategy: SearchStrategy;{cursor_fields}
+        left: Int64;
+        right: Int64;
     end;
 {cursor_helpers}
     function start(target: Target, count: Index): Cursor is
@@ -202,7 +204,9 @@ module body Egison.Rules.{module} is
             count => count,
             position => 0,
             inner => {initial_inner},
-            strategy => strategy{start_fields}
+            strategy => strategy{start_fields},
+            left => 0 : Int64,
+            right => 0 : Int64
         );
     end;
 
@@ -214,11 +218,19 @@ module body Egison.Rules.{module} is
     end;
 
     generic [R: Region]
-    function advance(cursor: &![Cursor, R]): Verdict is
+    function nextRow(cursor: &![Cursor, R]): Bool is
 {bfs_branch}{dfs_block}    end;
 
+    generic [R: Region]
+    function advance(cursor: &![Cursor, R]): Verdict is
+        if nextRow(&~cursor) then
+            return Found(left => cursor->left, right => cursor->right);
+        end if;
+        return Done();
+    end;
+
     function finish(cursor: Cursor): Unit is
-        let {{ target: Target, count: Index, position: Index, inner: Index, strategy: SearchStrategy{finish_fields} }} := cursor;
+        let {{ target: Target, count: Index, position: Index, inner: Index, strategy: SearchStrategy{finish_fields}, left: Int64, right: Int64 }} := cursor;
         release(target);{finish_release}
         return nil;
     end;
@@ -246,25 +258,16 @@ module body Egison.Rules.{module} is
     function foldCursor(cursor: Cursor, mode: FoldMode): Int64 is
         var c: Cursor := cursor;
         var total: Int64 := 0;
-        var running: Bool := true;
-        while running do
-            let verdict: Verdict := advance(&!c);
-            case verdict of
-                when Found(left: Int64, right: Int64) do
-                    let row: Int64 := reduceValues(mode, left, right);
-                    case mode of
-                        when SumOf do
-                            total := total + row;
-                        when ChecksumOf do
-                            total := total * 131;
-                            total := total - ((total / 1000000007) * 1000000007);
-                            total := total + row;
-                            total := total - ((total / 1000000007) * 1000000007);
-                    end case;
-                when Done do
-                    running := false;
-                when Limit(code: Int64) do
-                    running := false;
+        while nextRow(&!c) do
+            let row: Int64 := reduceValues(mode, c.left, c.right);
+            case mode of
+                when SumOf do
+                    total := total + row;
+                when ChecksumOf do
+                    total := total * 131;
+                    total := total - ((total / 1000000007) * 1000000007);
+                    total := total + row;
+                    total := total - ((total / 1000000007) * 1000000007);
             end case;
         end while;
         finish(c);
@@ -311,6 +314,8 @@ module body Egison.Rules.{module} is
         filter: FilterMode;
         phase: Index;
         strategy: SearchStrategy;
+        left: Int64;
+        right: Int64;
     end;
 
     function start(firstValue: Int64, secondValue: Int64, filter: FilterMode): Cursor is
@@ -323,14 +328,16 @@ module body Egison.Rules.{module} is
             secondValue => secondValue,
             filter => filter,
             phase => 0,
-            strategy => strategy
+            strategy => strategy,
+            left => 0 : Int64,
+            right => 0 : Int64
         );
     end;
 
     generic [R: Region]
-    function advance(cursor: &![Cursor, R]): Verdict is
+    function nextRow(cursor: &![Cursor, R]): Bool is
         var phase: Index := cursor->phase;
-        var answer: Verdict := Done();
+        var found: Bool := false;
         var searching: Bool := true;
         while searching do
             if phase > 1 then
@@ -344,7 +351,9 @@ module body Egison.Rules.{module} is
                     right := cursor->firstValue;
                 end if;
                 if admit(cursor->filter, left) then
-                    answer := Found(left => left, right => right);
+                    cursor->left := left;
+                    cursor->right := right;
+                    found := true;
                     cursor->phase := phase + 1;
                     searching := false;
                 else
@@ -352,11 +361,19 @@ module body Egison.Rules.{module} is
                 end if;
             end if;
         end while;
-        return answer;
+        return found;
+    end;
+
+    generic [R: Region]
+    function advance(cursor: &![Cursor, R]): Verdict is
+        if nextRow(&~cursor) then
+            return Found(left => cursor->left, right => cursor->right);
+        end if;
+        return Done();
     end;
 
     function finish(cursor: Cursor): Unit is
-        let {{ firstValue: Int64, secondValue: Int64, filter: FilterMode, phase: Index, strategy: SearchStrategy }} := cursor;
+        let {{ firstValue: Int64, secondValue: Int64, filter: FilterMode, phase: Index, strategy: SearchStrategy, left: Int64, right: Int64 }} := cursor;
         return nil;
     end;
 
@@ -383,25 +400,16 @@ module body Egison.Rules.{module} is
     function foldCursor(cursor: Cursor, mode: FoldMode): Int64 is
         var c: Cursor := cursor;
         var total: Int64 := 0;
-        var running: Bool := true;
-        while running do
-            let verdict: Verdict := advance(&!c);
-            case verdict of
-                when Found(left: Int64, right: Int64) do
-                    let row: Int64 := reduceValues(mode, left, right);
-                    case mode of
-                        when SumOf do
-                            total := total + row;
-                        when ChecksumOf do
-                            total := total * 131;
-                            total := total - ((total / 1000000007) * 1000000007);
-                            total := total + row;
-                            total := total - ((total / 1000000007) * 1000000007);
-                    end case;
-                when Done do
-                    running := false;
-                when Limit(code: Int64) do
-                    running := false;
+        while nextRow(&!c) do
+            let row: Int64 := reduceValues(mode, c.left, c.right);
+            case mode of
+                when SumOf do
+                    total := total + row;
+                when ChecksumOf do
+                    total := total * 131;
+                    total := total - ((total / 1000000007) * 1000000007);
+                    total := total + row;
+                    total := total - ((total / 1000000007) * 1000000007);
             end case;
         end while;
         finish(c);
@@ -421,7 +429,9 @@ end module body.
 ADJACENT_BODY = """                let left: Int64 := get(cursor->target, i);
                 let right: Int64 := get(cursor->target, i + 1);
                 if right = (left + {offset}) then
-                    answer := Found(left => left, right => right);
+                    cursor->left := left;
+                    cursor->right := right;
+                    found := true;
                     cursor->position := i + 1;
                     searching := false;
                 else
@@ -438,7 +448,9 @@ LIST_PAIRS_BODY = """                let left: Int64 := get(cursor->target, i);
                     cursor->position := i;
                     cursor->inner := nextInner;
                 end if;
-                answer := Found(left => left, right => right);
+                cursor->left := left;
+                cursor->right := right;
+                found := true;
                 searching := false;"""
 
 
@@ -728,7 +740,9 @@ SET_BODY = '''\
                                 if {right_condition} then
                                     let left: Int64 := get(cursor->reps, i);
                                     let right: Int64 := get(cursor->reps, j);
-                                    answer := Found(left => left, right => right);
+                                    cursor->left := left;
+                                    cursor->right := right;
+                                    found := true;
                                     cursor->position := i;
                                     cursor->inner := j + 1;
                                 else
@@ -1110,10 +1124,12 @@ LIST_PAIRS_BFS = '''            var i: Index := cursor->position;
                 end if;
                 cursor->position := next;
                 cursor->inner := nextSpan;
-                return Found(left => left, right => right);
+                cursor->left := left;
+                cursor->right := right;
+                return true;
             end while;
             cursor->position := cursor->count;
-            return Done();
+            return false;
 '''
 
 MULTISET_BFS = '''            var i: Index := cursor->position;
@@ -1142,10 +1158,12 @@ MULTISET_BFS = '''            var i: Index := cursor->position;
                 end if;
                 cursor->position := next;
                 cursor->inner := nextOffset;
-                return Found(left => left, right => right);
+                cursor->left := left;
+                cursor->right := right;
+                return true;
             end while;
             cursor->position := cursor->count;
-            return Done();
+            return false;
 '''
 
 
@@ -1223,7 +1241,7 @@ def render(rule):
     # seeds it 0 under DFS and 1 under BFS.
     multiset = template == "multiset_pairs"
     dfs_block = (
-        body + "\n        return Done();\n"
+        body + "\n        return false;\n"
         if multiset
         else DFS_FRAMEWORK.format(bound=bound, body=body)
     )
@@ -1421,7 +1439,7 @@ MULTISET_BODY = """                var k: Index := cursor->position;
                 end while;
                 if outer >= cursor->count then
                     cursor->position := k;
-                    return Done();
+                    return false;
                 else
                     let left: Int64 := get(cursor->target, outer);
                     let right: Int64 := get(cursor->target, innerIndex);
@@ -1435,7 +1453,9 @@ MULTISET_BODY = """                var k: Index := cursor->position;
                     end if;
                     cursor->outer := outer;
                     cursor->inner := innerIndex;
-                    return Found(left => left, right => right);
+                    cursor->left := left;
+                    cursor->right := right;
+                    return true;
                 end if;"""
 
 

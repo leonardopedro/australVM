@@ -41,6 +41,8 @@ module body Egison.Rules.MultisetPairs is
         inner: Index;
         strategy: SearchStrategy;
         outer: Index;
+        left: Int64;
+        right: Int64;
     end;
 
     function start(target: Target, count: Index): Cursor is
@@ -60,7 +62,9 @@ module body Egison.Rules.MultisetPairs is
             position => 0,
             inner => initialInner,
             strategy => strategy,
-            outer => 0
+            outer => 0,
+            left => 0 : Int64,
+            right => 0 : Int64
         );
     end;
 
@@ -72,7 +76,7 @@ module body Egison.Rules.MultisetPairs is
     end;
 
     generic [R: Region]
-    function advance(cursor: &![Cursor, R]): Verdict is
+    function nextRow(cursor: &![Cursor, R]): Bool is
         if isBreadthFirst(cursor->strategy) then
             var i: Index := cursor->position;
             var offset: Index := cursor->inner;
@@ -100,10 +104,12 @@ module body Egison.Rules.MultisetPairs is
                 end if;
                 cursor->position := next;
                 cursor->inner := nextOffset;
-                return Found(left => left, right => right);
+                cursor->left := left;
+                cursor->right := right;
+                return true;
             end while;
             cursor->position := cursor->count;
-            return Done();
+            return false;
         else
             skip;
         end if;
@@ -122,7 +128,7 @@ module body Egison.Rules.MultisetPairs is
                 end while;
                 if outer >= cursor->count then
                     cursor->position := k;
-                    return Done();
+                    return false;
                 else
                     let left: Int64 := get(cursor->target, outer);
                     let right: Int64 := get(cursor->target, innerIndex);
@@ -136,13 +142,23 @@ module body Egison.Rules.MultisetPairs is
                     end if;
                     cursor->outer := outer;
                     cursor->inner := innerIndex;
-                    return Found(left => left, right => right);
+                    cursor->left := left;
+                    cursor->right := right;
+                    return true;
                 end if;
+        return false;
+    end;
+
+    generic [R: Region]
+    function advance(cursor: &![Cursor, R]): Verdict is
+        if nextRow(&~cursor) then
+            return Found(left => cursor->left, right => cursor->right);
+        end if;
         return Done();
     end;
 
     function finish(cursor: Cursor): Unit is
-        let { target: Target, count: Index, position: Index, inner: Index, strategy: SearchStrategy, outer: Index } := cursor;
+        let { target: Target, count: Index, position: Index, inner: Index, strategy: SearchStrategy, outer: Index, left: Int64, right: Int64 } := cursor;
         release(target);
         return nil;
     end;
@@ -170,25 +186,16 @@ module body Egison.Rules.MultisetPairs is
     function foldCursor(cursor: Cursor, mode: FoldMode): Int64 is
         var c: Cursor := cursor;
         var total: Int64 := 0;
-        var running: Bool := true;
-        while running do
-            let verdict: Verdict := advance(&!c);
-            case verdict of
-                when Found(left: Int64, right: Int64) do
-                    let row: Int64 := reduceValues(mode, left, right);
-                    case mode of
-                        when SumOf do
-                            total := total + row;
-                        when ChecksumOf do
-                            total := total * 131;
-                            total := total - ((total / 1000000007) * 1000000007);
-                            total := total + row;
-                            total := total - ((total / 1000000007) * 1000000007);
-                    end case;
-                when Done do
-                    running := false;
-                when Limit(code: Int64) do
-                    running := false;
+        while nextRow(&!c) do
+            let row: Int64 := reduceValues(mode, c.left, c.right);
+            case mode of
+                when SumOf do
+                    total := total + row;
+                when ChecksumOf do
+                    total := total * 131;
+                    total := total - ((total / 1000000007) * 1000000007);
+                    total := total + row;
+                    total := total - ((total / 1000000007) * 1000000007);
             end case;
         end while;
         finish(c);

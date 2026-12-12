@@ -102,24 +102,24 @@ cells, 40.8 -> 2.4 ms at 200 and 79.6 -> 2.5 ms for the 400-cell/200-distinct
 case, with the 2x-n scaling dropping from 7.4x to 3.7x. The readings are in
 `docs/data/egison/set-representative-profile.tsv`.
 
-The non-free rows are the largest gap against Sweet (11.9-13.5x on
-`unordered_raw`, 4.4-6.1x on `perm2`/`set_pairs`/`set_repeat`), so their
+The non-free rows are the largest gap against Sweet (4.1-4.3x on
+`unordered_raw`, 2.5-4.7x on `perm2`/`set_pairs`/`set_repeat`), so their
 per-row cost is decomposed in `docs/data/egison/non-free-profile.tsv`:
 `scripts/egison-profile` writes scratch modules that drive the same generated
 cursors with the manifest checksum, with `SumOf`, and with advance only,
 interleaved in one JIT server (minima over the rounds, and the manifest
-checksum checked first). At 400 cells the cursor advance is 69-75% of a list
-or set row (34-38 ns/row, against 13.4 ns for the same two `get`s in a plain
-loop, so ~24 ns/row is the cursor/verdict machinery), the checksum's two
-divisions cost 11.1-12.0 ns/row, and `reduceValues` plus its dispatch 3.8-5.4.
-Target construction is under 1%.
+checksum checked first). At 400 cells a stepping row still costs 26-29 ns: the
+two `get`s and the loop are 13.3 ns in a plain scan, the checksum's two
+divisions 10.9-11.6 ns, and ~13-15 ns is the cursor machinery itself. A
+*folded* row is 6.4-6.9 ns cheaper than that cursor round trip, because it
+builds no verdict at all. Target construction is under 1%.
 
 The multiset row followed the profile: its DFS advance rebuilt
 `(outside, inner)` with `k / count` per candidate and fell through a shared
 wrapper that built a `Done` and a loop frame on every call, so it trailed the
 division-free BFS by 11 ns/row. The cursor now carries `outer` and increments
-it with subtraction, and the body returns its verdict itself, which takes DFS
-to the BFS cost (28.2 vs 28.1 ns of advance) with every checksum unchanged.
+it with subtraction, and the body returns its row itself, which takes DFS
+to the BFS cost (27.2 vs 28.3 ns of advance) with every checksum unchanged.
 
 The next profile named the row's two allocations: `Verdict.Found` carried a
 `Pair`, so the CPS lowering called `__union_new` twice per row and the fold
@@ -128,9 +128,18 @@ two `Int64`s itself and the fold calls `reduceValues(mode, left, right)`, which
 is one allocation and one dispatch less per row: same-host A/B over 30
 interleaved rounds, the list cursor went 47.1 -> 37.8 ns/row and its checksum
 63.3 -> 54.0, the multiset 36.4 -> 28.2 and 52.4 -> 43.4, the set 44.0 -> 34.4
-and 59.8 -> 50.9. The 2026-12-12 bench/compare reports were re-recorded after
-both fixes: `bm_perm2_400` 9.91 -> 6.87 ms, `bm_perm2_200` 2.55 -> 1.76 ms, and
-the perm2 ratio against Sweet 6.41x/6.82x -> 4.40x/4.73x.
+and 59.8 -> 50.9.
+
+That left the verdict itself. `advance` is now a wrapper over `nextRow`, which
+runs the old advance body and writes the row into two cursor fields, returning
+a `Bool`; `advance` rebuilds a `Found` for stepping callers, and `foldCursor`
+loops on `nextRow` and reads the cursor's `left`/`right`. The enumeration
+exists once, and a folded row allocates nothing: the checksum went 54.0 -> 33.2
+ns/row on the list, 43.4 -> 32.4 on the multiset and 50.9 -> 30.6 on the set.
+The 2026-12-12 bench/compare reports were re-recorded after all three changes:
+`bm_perm2_400` 9.91 -> 5.23 ms, `bm_perm2_200` 2.55 -> 1.40 ms, the perm2 ratio
+against Sweet 6.41x/6.82x -> 3.38x/3.75x, and the overall geometric mean
+4.12x -> 2.89x, with every checksum unchanged.
 
 ### Sweet Egison comparator
 
