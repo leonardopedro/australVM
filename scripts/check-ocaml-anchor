@@ -18,9 +18,12 @@ measured object:
   field by field — `equivalent`, `verified`, the ordered ports, both UNF
   hashes, the witness and the list of definitions that were *not* lowered. A
   digest alone is never accepted in place of the witness (N13.4.1).
-* `gate_verdict` is the one function of the extraction with no net agent (it is
-  an `if`); the report must name it, and asking for it as `--entry` must be a
-  refusal with the reason (exit 2), not "no such function".
+* `gate_verdict` is the extraction's conditional (`if authorize … then 0 else
+  1`). It used to have no net agent and was reported as not lowered; the
+  reducer now carries an `Ite` agent, so it is *compared* — the fixture pins
+  that second entry too (ports `result:Int64`), and `not_lowered` must be empty.
+  A construct the front end still cannot lower is checked live: naming it as
+  `--entry` is a refusal with the reason (exit 2), not "no such function".
 
 Controls, each of which must be a *difference* (exit 1) and never "could not
 compare" (exit 2) — the distinction the whole bridge rests on:
@@ -30,7 +33,9 @@ compare" (exit 2) — the distinction the whole bridge rests on:
 * Austral mutation: `mem_step`'s seed `false` → `true` (every element "is in"
   every list);
 * the declared mismatch `AuthorizeGateOr.aum`: the step's `and` → `or` (a gate
-  that admits a missing grant).
+  that admits a missing grant);
+* the branches swapped in the extraction: `then 0 else 1` → `then 1 else 0`
+  (the verdicts invert), which is only caught if the branch is load-bearing.
 
 `--update` rewrites the fixture (only a deliberate, reviewed regeneration).
 
@@ -54,6 +59,9 @@ ANCHOR_ML = ROOT / "lib" / "authorize_gate.ml"
 ANCHOR_AUM = UNFER / "logos" / "testdata" / "ocaml_iso" / "AuthorizeGate.aum"
 MISMATCH_AUM = UNFER / "logos" / "testdata" / "ocaml_iso" / "AuthorizeGateOr.aum"
 ENTRY = "authorize"
+VERDICT_ENTRY = "gate_verdict"
+AUTHORIZE_PORTS = ("p0:[Int64]", "p1:[Int64]", "result:Bool")
+VERDICT_PORTS = ("p0:[Int64]", "p1:[Int64]", "result:Int64")
 FIELDS = ("equivalent", "verified", "ports", "unf_hash_ml", "unf_hash_austral",
           "witness", "not_lowered")
 
@@ -113,14 +121,33 @@ def check_report(report, fixture):
            "the anchor report is not reproduced from its own normal form")
     expect(isinstance(report["witness"], list) and report["witness"],
            "an equivalence with no checked witness is not a verdict (N13.4.1)")
-    expect(report["ports"] == ["p0:[Int64]", "p1:[Int64]", "result:Bool"],
+    expect(report["ports"] == list(AUTHORIZE_PORTS),
            f"the anchor's ports are {report['ports']!r}")
-    skipped = report["not_lowered"]
-    expect([row.get("name") for row in skipped] == ["gate_verdict"],
-           f"`gate_verdict` is not reported as not lowered: {skipped!r}")
-    expect("if" in skipped[0].get("reason", ""),
-           f"the reason for skipping `gate_verdict` does not name the construct: "
-           f"{skipped[0]!r}")
+    expect(report["not_lowered"] == [],
+           f"the anchor still has definitions outside the fragment: "
+           f"{report['not_lowered']!r}")
+
+
+def check_conditional(report, fixture):
+    """The conditional entry compares, and it compares *through* the branch."""
+    pinned = fixture.get("conditional_entry")
+    expect(isinstance(pinned, dict),
+           "the fixture pins no `conditional_entry`; the conditional agent is "
+           "unmeasured — regenerate with --update")
+    for key in FIELDS:
+        expect(report.get(key) == pinned[key],
+               f"the conditional entry's `{key}` is {report.get(key)!r}, the "
+               f"fixture says {pinned[key]!r}")
+    expect(report["equivalent"] is True,
+           "`gate_verdict` is not reported equivalent")
+    expect(report["verified"] is True,
+           "the `gate_verdict` report is not reproduced from its own normal form")
+    expect(report["witness"],
+           "an equivalence with no checked witness is not a verdict (N13.4.1)")
+    expect(report["ports"] == list(VERDICT_PORTS),
+           f"`gate_verdict`'s ports are {report['ports']!r}")
+    expect(report["not_lowered"] == [],
+           f"`gate_verdict` did not lower: {report['not_lowered']!r}")
 
 
 def check_mutations(logos, where):
@@ -145,13 +172,22 @@ def check_mutations(logos, where):
         aum_text.replace("fold(mem_step(x), false, l)",
                          "fold(mem_step(x), true, l)"))
 
+    # The conditional's arms swapped: a difference only if the `Ite` agent
+    # carries the branch, so this control is what makes it load-bearing.
+    swapped = where / "swapped.ml"
+    expect(ml_text.count("then 0 else 1") == 1,
+           "the extraction's verdict is not `then 0 else 1`; the branch "
+           "control has nothing to flip")
+    swapped.write_text(ml_text.replace("then 0 else 1", "then 1 else 0"))
+
     controls = {
-        "an OCaml literal mutation (the gate's seed)": (mutated_ml, ANCHOR_AUM),
-        "an Austral literal mutation (`mem`'s seed)": (ANCHOR_ML, mutated_aum),
-        "the declared mismatch (`and` -> `or`)": (ANCHOR_ML, MISMATCH_AUM),
+        "an OCaml literal mutation (the gate's seed)": (mutated_ml, ANCHOR_AUM, ENTRY),
+        "an Austral literal mutation (`mem`'s seed)": (ANCHOR_ML, mutated_aum, ENTRY),
+        "the declared mismatch (`and` -> `or`)": (ANCHOR_ML, MISMATCH_AUM, ENTRY),
+        "the branches swapped in the extraction": (swapped, ANCHOR_AUM, VERDICT_ENTRY),
     }
-    for what, (ml, aum) in controls.items():
-        code, report = compare(logos, ml, aum)
+    for what, (ml, aum, entry) in controls.items():
+        code, report = compare(logos, ml, aum, entry=entry)
         expect(code == 1, f"{what} exited {code}; a difference is exit 1, and "
                           "exit 2 would mean it did not run")
         if report is not None:
@@ -163,17 +199,38 @@ def check_mutations(logos, where):
     return len(controls)
 
 
-def check_entry_refusal(logos):
-    """The unlowered function is refused with its reason, never silently."""
-    code, report = compare(logos, ANCHOR_ML, ANCHOR_AUM, entry="gate_verdict")
-    expect(code == 2, f"naming the unlowered `gate_verdict` exited {code}; "
-                      "an out-of-fragment subject is exit 2")
+def check_entry_refusal(logos, where):
+    """An out-of-fragment definition is refused with its reason, never silently.
+
+    Nothing in the anchor is outside the fragment any more, so this is checked
+    on a synthetic module: `try` still has no net agent, it must be *reported*
+    by name beside a function that does lower, and asking for it as the entry
+    must be a refusal that names the construct.
+    """
+    source = where / "reported.ml"
+    source.write_text(
+        "let ok (x: int) : int = x + 1\n"
+        "let uses_exn (x: int) : int = try x with Failure _ -> 0\n")
+    austral = where / "reported.aum"
+    austral.write_text(
+        "function ok(x: Int64): Int64 is return (x + 1); end;\n")
+    code, report = compare(logos, source, austral, entry="ok")
+    expect(code == 0, f"the lowered function beside an unlowered one exited {code}")
+    expect([row.get("name") for row in report["not_lowered"]] == ["uses_exn"],
+           f"`uses_exn` is not reported as not lowered: "
+           f"{report['not_lowered']!r}")
+    expect("try" in report["not_lowered"][0].get("reason", ""),
+           "the reason for skipping `uses_exn` does not name the construct: "
+           f"{report['not_lowered'][0]!r}")
+    code, report = compare(logos, source, austral, entry="uses_exn")
+    expect(code == 2, f"naming the unlowered entry exited {code}; an "
+                      "out-of-fragment subject is exit 2")
     expect(report is None, "a refusal printed a report")
-    result = run([logos, "iso-ocaml", str(ANCHOR_ML), str(ANCHOR_AUM),
-                  "--entry", "gate_verdict"])
+    result = run([logos, "iso-ocaml", str(source), str(austral),
+                  "--entry", "uses_exn"])
     expect(result.returncode == 2, f"exit {result.returncode}")
     expect("outside the OCaml-DN fragment" in result.stderr,
-           f"the refusal does not say the subject is outside the fragment: "
+           "the refusal does not say the subject is outside the fragment: "
            f"{result.stderr}")
 
 
@@ -186,9 +243,15 @@ def main(argv):
         code, report = compare(logos, ANCHOR_ML, ANCHOR_AUM)
         expect(code == 0, f"the anchor did not compare (exit {code}): "
                           f"{json.dumps(report) if report else 'no report'}")
+        code, verdict = compare(logos, ANCHOR_ML, ANCHOR_AUM,
+                                entry=VERDICT_ENTRY)
+        expect(code == 0, f"the conditional entry did not compare (exit {code}): "
+                          f"{json.dumps(verdict) if verdict else 'no report'}")
         if update:
+            pinned = dict(report)
+            pinned["conditional_entry"] = verdict
             FIXTURE.parent.mkdir(parents=True, exist_ok=True)
-            FIXTURE.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n")
+            FIXTURE.write_text(json.dumps(pinned, indent=2, sort_keys=True) + "\n")
             print(f"[ok] wrote {FIXTURE.relative_to(ROOT)}")
             return 0
         expect(FIXTURE.is_file(), f"{FIXTURE} is missing; the edge is unpinned")
@@ -196,16 +259,17 @@ def main(argv):
         for key in FIELDS:
             expect(key in fixture, f"the fixture has no `{key}`")
         check_report(report, fixture)
+        check_conditional(verdict, fixture)
         with tempfile.TemporaryDirectory() as tmp:
             controls = check_mutations(logos, Path(tmp))
-        check_entry_refusal(logos)
+            check_entry_refusal(logos, Path(tmp))
     except Failure as why:
         print(f"[FAIL] {FIXTURE.relative_to(ROOT)}: {why}")
         return 1
-    skipped = report["not_lowered"][0]
     print(f"[ok] {FIXTURE.relative_to(ROOT)}: the authorize_gate anchor compares "
-          f"({report['ports']}) with a checked witness; {skipped['name']} is "
-          f"reported as not lowered; {controls} control(s) are differences, not "
+          f"({report['ports']}) with a checked witness, its conditional entry "
+          f"({verdict['ports']}) compares through the `Ite` agent with nothing "
+          f"left unlowered, and {controls} control(s) are differences, not "
           "refusals")
     return 0
 

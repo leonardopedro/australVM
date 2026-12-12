@@ -9,13 +9,26 @@
    bound. By the WhyML postcondition (proved by Why3, extraction
    semantics-preserving):
 
-     dma_verdict offset bytes = 0  <->  offset + bytes <= MAX_NPU_SRAM
+     dma_verdict offset bytes = 0  <->  offset + bytes <= max_npu_sram
+
+   `lib/npu_dma_gate.ml` is the byte-for-byte output of
+
+     why3 extract -D unfer_ocaml.drv npu_dma_gate.mlw -o npu_dma_gate.ml
+
+   re-checked by `scripts/check-why3-extraction-pins`; edit the `.mlw`, not the
+   extraction. The value computation never adds the two terms (it compares
+   `bytes <= max_npu_sram - offset`), so a 2^62-byte transfer cannot wrap into a
+   "safe" verdict; the A1 no-wrap band in the spec is what makes that
+   subtraction faithful.
 *)
 
-(** Physical safety of an async DMA load: true iff the transfer stays inside
-    the NPU SRAM. `buf` is the `(size, offset)` pair (the linear NPU buffer). *)
-val dma_ok : int * int -> int -> bool
+(** The linear NPU buffer: `offset` is where the transfer starts. *)
+type npu_buffer = { size: int; offset: int }
 
-(** The compiler-pass decision: 0 = allow (offset + bytes <= MAX_NPU_SRAM),
+(** Physical safety of an async DMA load: true iff the transfer stays inside
+    the NPU SRAM. *)
+val dma_ok : npu_buffer -> int -> bool
+
+(** The compiler-pass decision: 0 = allow (offset + bytes <= max_npu_sram),
     1 = reject. Why3-verified postcondition. *)
 val dma_verdict : int -> int -> int

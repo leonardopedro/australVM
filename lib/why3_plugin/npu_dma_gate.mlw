@@ -17,13 +17,17 @@
   The extracted OCaml module satisfies the postcondition below
   (Why3 extraction is semantics-preserving).
 
-  The pinned `lib/npu_dma_gate.ml` is **not** this extraction. It compares
-  `offset <= max_npu_sram - bytes` instead of summing, so it is safe without
-  any band; this spec states the summed form `uk_whyml_emit` produces, which is
-  the form that wraps on a 63-bit `int`, and proves it sound *under the A1
-  no-wrap band* (`a1_no_wrap.mlw`, `scripts/check-why3-a1-range`): with
-  `in_band (offset + bytes)` required, the sum cannot wrap, so the extracted
-  OCaml and DeltaNet's `Add64` both compute the Why3 value.
+  The postcondition is about the *sum*, but no program expression computes it:
+  both bodies compare `bytes <= max_npu_sram - offset`, which cannot wrap on the
+  extracted 63-bit `int`, and Why3 proves the two forms equivalent over the
+  integers. The A1 no-wrap band (`a1_no_wrap.mlw`,
+  `scripts/check-why3-a1-range`) is what makes the subtraction faithful, since
+  the subtraction is the thing that runs.
+
+  `lib/npu_dma_gate.ml` is the byte-for-byte extraction of this file:
+  `scripts/check-why3-extraction-pins` re-extracts it with `unfer_ocaml.drv` and
+  refuses a byte of drift, the same contract `cps_gate.mlw` has with
+  `lib/Cps_gate.ml`. Do not edit the `.ml` by hand — edit this spec.
 *)
 
 module NpuDmaGate
@@ -50,21 +54,24 @@ module NpuDmaGate
 
   (* Soundness + completeness of the physical-safety check: the async
      DMA load is safe iff the transfer stays inside the SRAM. *)
+  (* The body compares the two terms instead of adding them. `offset + bytes`
+     would wrap on the *extracted* 63-bit `int` and turn a 2^62-byte transfer
+     into a "safe" verdict; `bytes <= max_npu_sram - offset` cannot wrap while
+     `offset` is in band, and it is the same predicate over integers, so the
+     postcondition below is still the addition — proved here, not run. *)
   let dma_ok (buf: npu_buffer) (bytes: int) : bool
     requires { 0 <= buf.offset /\ 0 <= bytes }
-    requires { in_band buf.offset /\ in_band bytes }
-    requires { in_band (buf.offset + bytes) }
+    requires { in_band buf.offset /\ in_band bytes /\ in_band max_npu_sram }
     ensures { result = True <-> buf.offset + bytes <= max_npu_sram }
-  = buf.offset + bytes <= max_npu_sram
+  = buf.offset <= max_npu_sram && bytes <= max_npu_sram - buf.offset
 
   (* The compiler-pass entrypoint: 0 = allow, 1 = reject. The
      compiler loads the extracted OCaml and refuses any module whose
      declared DMA transfer would overflow the NPU SRAM. *)
   let dma_verdict (offset: int) (bytes: int) : int
     requires { 0 <= offset /\ 0 <= bytes }
-    requires { in_band offset /\ in_band bytes }
-    requires { in_band (offset + bytes) }
+    requires { in_band offset /\ in_band bytes /\ in_band max_npu_sram }
     ensures { result = 0 <-> offset + bytes <= max_npu_sram }
     ensures { in_band result }
-  = if offset + bytes <= max_npu_sram then 0 else 1
+  = if offset <= max_npu_sram && bytes <= max_npu_sram - offset then 0 else 1
 end

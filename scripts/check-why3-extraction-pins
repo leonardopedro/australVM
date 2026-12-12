@@ -1,0 +1,95 @@
+#!/usr/bin/env python3
+"""check-why3-extraction-pins — a pinned extraction is the extraction.
+
+Three WhyML specs in `lib/why3_plugin/` are extracted to OCaml that the
+compiler links (`unfer_ocaml.drv` maps Why3 `int` to native OCaml `int`). The
+`.ml` files are checked in because dune needs real modules, and a checked-in
+file is a second implementation the moment somebody edits it by hand — so each
+one is pinned to the spec it came from and this script re-extracts it:
+
+    lib/why3_plugin/npu_dma_gate.mlw  ->  lib/npu_dma_gate.ml
+    lib/why3_plugin/cps_gate.mlw      ->  lib/Cps_gate.ml
+    lib/why3_plugin/authorize_gate.mlw -> lib/authorize_gate.ml
+
+The comparison is byte for byte, against a real `why3 extract` run — not a
+re-generation check, not a digest. It also proves each spec first, because
+extraction is semantics-preserving only for a source whose obligations hold;
+`why3` absent is a reported gap (exit 2), never a pass.
+
+Why this is a separate script from `scripts/verify-invariants`: these are the
+same three pins that gate already carries, here in one place with the A1 and
+N13.4 scripts, so the pinned extractions can be re-checked without running the
+whole invariant sweep. `verify-invariants` remains authoritative for the pair it
+has always checked (`cps_gate.mlw` ⇄ `Cps_gate.mlw`, `liquid_measure.mlw` ⇄ its
+golden); this script adds `npu_dma_gate` and `authorize_gate`, whose `.ml`
+headers used to claim an extraction they were not.
+
+Exit codes: 0 ok, 1 drift or a failed proof, 2 the toolchain is missing.
+"""
+
+from __future__ import annotations
+
+import pathlib
+import shutil
+import subprocess
+import sys
+import tempfile
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+DRIVER = ROOT / "lib" / "why3_plugin" / "unfer_ocaml.drv"
+PINS = (
+    ("npu_dma_gate.mlw", "lib/npu_dma_gate.ml"),
+    ("cps_gate.mlw", "lib/Cps_gate.ml"),
+    ("authorize_gate.mlw", "lib/authorize_gate.ml"),
+)
+
+
+class Failure(Exception):
+    pass
+
+
+def run(command):
+    return subprocess.run(command, text=True, errors="replace",
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+
+def main() -> int:
+    why3 = shutil.which("why3")
+    if why3 is None:
+        print("[gap] why3 is not on PATH: the extraction pins were not re-checked")
+        return 2
+    failed = 0
+    with tempfile.TemporaryDirectory() as tmp:
+        for spec, pinned in PINS:
+            mlw = ROOT / "lib" / "why3_plugin" / spec
+            out = pathlib.Path(tmp) / pathlib.Path(pinned).name
+            if not mlw.is_file() or not (ROOT / pinned).is_file():
+                print(f"[FAIL] {spec} ⇄ {pinned}: one side is missing")
+                failed += 1
+                continue
+            proof = run([why3, "prove", "-P", "alt-ergo", str(mlw)])
+            if proof.returncode != 0 or "Invalid" in proof.stdout or "Unknown" in proof.stdout:
+                print(f"[FAIL] {spec}: why3 prove did not conclude")
+                failed += 1
+                continue
+            extract = run([why3, "extract", "-D", str(DRIVER), str(mlw), "-o", str(out)])
+            if extract.returncode != 0 or not out.is_file():
+                print(f"[FAIL] {spec}: extraction failed\n{extract.stderr.strip()[:400]}")
+                failed += 1
+                continue
+            if out.read_bytes() != (ROOT / pinned).read_bytes():
+                print(f"[FAIL] {pinned} is not the extraction of {spec}; the spec is the "
+                      "source of truth — regenerate the pin, do not edit it by hand")
+                diff = run(["diff", "-u", str(ROOT / pinned), str(out)])
+                print("\n".join(diff.stdout.splitlines()[:20]))
+                failed += 1
+                continue
+            print(f"[ok] {pinned}: byte-identical to why3 extract of {spec}, and its goals are Valid")
+    if failed:
+        return 1
+    print(f"[ok] {len(PINS)} extraction pin(s) re-derived and byte-identical")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
