@@ -353,6 +353,51 @@ else
     gap "D21: Lean induction shell (tooling absent: neither lean nor nix on PATH)"
 fi
 
+# --- UL7b: the Why3-extracted OCaml ⇄ AustralVM translator edge -------------
+# The N13.4 edge is trusted (nothing in MM0 re-derives "these two programs
+# compute the same function"), so it is held to three measured objects, each a
+# script of its own so it can be re-run without the whole sweep:
+#
+#   check-ocaml-anchor         replays the edge against the pinned
+#                              `lib/authorize_gate.ml` + the fixture, with four
+#                              controls that must be *differences* (exit 1) and
+#                              never "could not compare" (exit 2);
+#   check-why3-extraction-pins re-extracts the three linked `.ml` modules from
+#                              their `.mlw` and compares byte for byte;
+#   check-why3-a1-range        the A1 no-wrap band, plus `--selftest` so the
+#                              band's own rules cannot pass by matching nothing.
+#
+# The anchor reads the fixture and the two `.aum` modules from the sibling
+# `unfer` checkout and needs a built `logos`, so a workspace without them is an
+# explained gap (the fixture cannot be resolved, the comparison cannot run),
+# never a pass. `check_py_gap_ok` covers the pins' documented exit 2.
+_ul7b_run() {
+    local name="$1" out
+    shift
+    if out=$("$@" 2>&1); then
+        printf '%s\n' "$out" | sed 's/^/    /'
+        check "$name" true
+    else
+        printf '%s\n' "$out"
+        check "$name" false
+    fi
+}
+_ul7b_logos="${UNFER_LOGOS_BIN:-$repo_root/../unfer/target/debug/logos}"
+if [ ! -d "$repo_root/../unfer/logos/testdata/ocaml_iso" ]; then
+    gap "UL7b: the OCaml ⇄ AustralVM anchor compares (sibling unfer repo not present at ../unfer, so the fixture and both .aum modules cannot be resolved)"
+elif [ ! -x "$_ul7b_logos" ] && ! command -v logos >/dev/null 2>&1; then
+    gap "UL7b: the OCaml ⇄ AustralVM anchor compares (tooling absent: no logos binary; build it in ../unfer with cargo build -p logos --bin logos)"
+else
+    _ul7b_run "UL7b: the authorize_gate anchor compares, conditionals included, with differences as controls" \
+        python3 "$repo_root/scripts/check-ocaml-anchor"
+fi
+check_py_gap_ok "UL7b: the three extracted .ml modules are byte-identical to why3 extract of their .mlw" \
+    python3 "$repo_root/scripts/check-why3-extraction-pins"
+_ul7b_run "UL7b: every spec with integer arithmetic declares the A1 no-wrap bound" \
+    python3 "$repo_root/scripts/check-why3-a1-range"
+_ul7b_run "UL7b: the A1 no-wrap band refuses each way a spec can leave it" \
+    python3 "$repo_root/scripts/check-why3-a1-range" --selftest
+
 # --- Phase D: the Lean4 -> DeltaNets -> MM0 certificate (docs/lean4mm0.md §5) ---
 #
 # gap_certificate.{mm0,mm1} and layout_certificate.{mm0,mm1} are generated
