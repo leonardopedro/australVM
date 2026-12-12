@@ -622,7 +622,9 @@ Done:
   (`overflow must abort, not return a wrapped value`, empty stderr); restored,
   it passes. `au_gpu_submit` sits behind the `gpu-batch` feature, which the
   default build does not compile, so its charge is pinned in source by the
-  gate rather than re-exec'd here.
+  gate rather than re-exec'd here. With every charge in place the whole bridge
+  suite is green: `make test-rust` runs 29 test binaries and 347 tests with 0
+  failed, so the new accounting breaks no existing test.
   The whole runtime's price list, which is what the gate's L2 pin now checks
   one symbol at a time:
 
