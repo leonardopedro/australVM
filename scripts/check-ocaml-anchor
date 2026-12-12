@@ -102,9 +102,11 @@ NPU_FIELDS = FIELDS + ("sym_expr_ml", "sym_expr_austral")
 # `test-programs/suites/042-crt-aui/001-crt-contracts/SirkCrt.aui`. It is the
 # first port whose body is a *product* rather than a subtraction, so the two
 # things it adds are measured rather than assumed: the margin is the
-# cross-multiplied `2·S·q + den < P·den` the `.aui` states, and the duplicator
-# is the one `den` inside it. Its spec is `lib/why3_plugin/crt_frame.mlw` and
-# the extraction pinned here is `lib/crt_frame.ml`.
+# cross-multiplied `2·S·q + den < P·den` the `.aui` states, and the body also
+# decides the `.aui`'s sign conditions, which is what makes `den` (three reads),
+# `scale` and `quant_int` (two each) into nested duplicators. Its spec is
+# `lib/why3_plugin/crt_frame.mlw` and the extraction pinned here is
+# `lib/crt_frame.ml`.
 CRT_FIXTURE = ROOT / "mm0" / "fixtures" / "crt_frame.ocaml_iso.json"
 CRT_ML = ROOT / "lib" / "crt_frame.ml"
 CRT_AUM = UNFER / "logos" / "testdata" / "ocaml_iso" / "CrtFrame.aum"
@@ -322,16 +324,23 @@ def check_crt(report, verdict, fixture):
            "regenerate with --update")
     check_pinned(verdict, pinned, CRT_VERDICT_PORTS, "`crt_verdict`",
                  fields=CRT_FIELDS)
-    # The margin has to be a *product* compared with a product, with `den`
-    # duplicated: an extraction that had flattened it to an addition (the
-    # mutant's shape) or dropped the duplicator would otherwise still hash.
+    # The margin has to be a *product* compared with a product, and the `.aui`'s
+    # three sign conditions have to be *decided in the body*, each on its own
+    # copy: an extraction that had flattened the right-hand product (the
+    # mutant's shape), or that dropped the sign guard back into a `requires`,
+    # would otherwise still hash.
     shape = report["sym_expr_austral"]
     expect("Lt64" in shape and shape.count("Mul64") == 3,
            "`crt_rounding_ok` is not `(2*S*q + den) < (P*den)` in the net — "
            f"three products expected: {shape}")
-    expect("<dup>" in shape,
-           "`crt_rounding_ok`'s second `den` read did not become a duplicator: "
-           f"{shape}")
+    expect(shape.count("Lt64 0") == 2 and "Le64 0" in shape,
+           "`crt_rounding_ok` does not decide `den > 0`, `scale > 0` and "
+           f"`quant_int >= 0` in its body: {shape}")
+    # `den` is read three times and `scale`/`quant_int` twice each, so the two
+    # duplicated binders that used to be refused are what this entry measures.
+    expect(shape.count("<dup>") == 7,
+           "`crt_rounding_ok` should carry 7 copies (den 3, scale 2, "
+           f"quant_int 2, range 1); got {shape.count('<dup>')}: {shape}")
     expect("<dup>" not in verdict["sym_expr_austral"],
            "`crt_verdict` carries a duplicator it should not: "
            f"{verdict['sym_expr_austral']}")
@@ -493,7 +502,8 @@ def main(argv):
           f"through the `Ite` agent with nothing left unlowered, and "
           f"{npu_controls} control(s) are differences, not refusals")
     print(f"[ok] {CRT_FIXTURE.relative_to(ROOT)}: the crt_frame anchor compares "
-          f"({crt['ports']}) with the cross-multiplied margin and one duplicator, "
+          f"({crt['ports']}) with the cross-multiplied margin, the `.aui` signs "
+          f"decided in the body and 7 duplicator copies, "
           f"its conditional entry ({crt_verdict['ports']}) compares through the "
           f"`Ite` agent with nothing left unlowered, and {crt_controls} control(s) "
           "are differences, not refusals")

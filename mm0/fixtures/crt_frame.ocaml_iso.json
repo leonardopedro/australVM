@@ -8,10 +8,10 @@
     "p3:Int64",
     "result:Bool"
   ],
-  "sym_expr_austral": "(lam x0 (lam x1 (lam x2 (lam x3 (Lt64 (Add64 (Mul64 (Mul64 2 x2) x0) <dup>) (Mul64 x3 <dup>))))))",
-  "sym_expr_ml": "(lam x0 (lam x1 (lam x2 (lam x3 (Lt64 (Add64 (Mul64 (Mul64 2 x2) x0) <dup>) (Mul64 x3 <dup>))))))",
-  "unf_hash_austral": "80dc0a4b4afebb7c58e7db8dac9bcf9f8be4366055d12777a6f8c67412cfba61",
-  "unf_hash_ml": "80dc0a4b4afebb7c58e7db8dac9bcf9f8be4366055d12777a6f8c67412cfba61",
+  "sym_expr_austral": "(lam x0 (lam x1 (lam x2 (lam x3 (And (And (And (Lt64 0 <dup>) (Lt64 0 <dup>)) (Le64 0 <dup>)) (Lt64 (Add64 (Mul64 (Mul64 2 <dup>) <dup>) <dup>) (Mul64 x3 <dup>)))))))",
+  "sym_expr_ml": "(lam x0 (lam x1 (lam x2 (lam x3 (And (And (And (Lt64 0 <dup>) (Lt64 0 <dup>)) (Le64 0 <dup>)) (Lt64 (Add64 (Mul64 (Mul64 2 <dup>) <dup>) <dup>) (Mul64 x3 <dup>)))))))",
+  "unf_hash_austral": "f06d4198179495aa217e7508765297e72d23d031b282d5c9c1d86fc4e5a00f3b",
+  "unf_hash_ml": "f06d4198179495aa217e7508765297e72d23d031b282d5c9c1d86fc4e5a00f3b",
   "verdict_entry": {
     "equivalent": true,
     "not_lowered": [],
@@ -68,16 +68,20 @@
       0
     ],
     [
-      7,
-      7
+      4,
+      4
     ],
     [
-      6,
-      6
+      15,
+      15
     ],
     [
-      5,
-      5
+      9,
+      9
+    ],
+    [
+      8,
+      8
     ],
     [
       3,
@@ -92,20 +96,64 @@
       1
     ],
     [
-      4,
-      4
+      5,
+      5
+    ],
+    [
+      11,
+      11
     ],
     [
       10,
       10
     ],
     [
-      8,
-      8
+      13,
+      13
     ],
     [
-      9,
-      9
+      14,
+      14
+    ],
+    [
+      7,
+      7
+    ],
+    [
+      20,
+      20
+    ],
+    [
+      19,
+      19
+    ],
+    [
+      18,
+      18
+    ],
+    [
+      17,
+      17
+    ],
+    [
+      22,
+      22
+    ],
+    [
+      6,
+      6
+    ],
+    [
+      21,
+      21
+    ],
+    [
+      12,
+      12
+    ],
+    [
+      16,
+      16
     ]
   ]
 }

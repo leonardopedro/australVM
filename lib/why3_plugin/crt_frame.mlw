@@ -16,11 +16,21 @@
   fixed `S` a larger rank cannot be paid for, which is the fixed-precision floor
   N12.1 refuses to promote.
 
+  The `.aui` states its sign side conditions (`den > 0`, `scale > 0`,
+  `quant_int >= 0`) as a `Liquid_Requires`; here they are part of the guard
+  itself, so a caller does not have to discharge them to learn that the frame is
+  exact — `crt_rounding_ok` is the whole decision, signs included, and the
+  postcondition says so. That is what the OCaml-DN fragment's duplicators make
+  possible: the body reads `den` three times, `scale` and `quant_int` twice
+  each, and each repeated binder gets its own `Clone` (the Austral twin spells
+  the same three `clone …;` statements).
+
   The A1 no-wrap band (UL7b.2 / N13.2, `scripts/check-why3-a1-range`) is stated
   per function, not once for the module: these are products of in-band values,
-  and a product is not in band because its factors are. Each hypothesis the
-  guard needs is a `requires` clause, so a caller that cannot discharge the
-  product's band cannot call the guard and then claim the margin.
+  and a product is not in band because its factors are. Each arithmetic operand
+  of a guard is named in a `requires { in_band … }` clause, so a caller that
+  cannot discharge the product's band cannot call the guard and then claim the
+  margin.
 
   Verify and extract with the Why3 toolchain (see `unfer_ocaml.drv` in this
   directory — the stock `ocaml64` driver maps Why3 int to Zarith Z.t, which
@@ -45,53 +55,52 @@ module CrtFrame
 
   (* The centered wraparound margin of `ExactCrtRat`, with `q = quant_int` and
      `S = scale`: `2·S·|q| + 1 < P` cross-multiplied — `2·S·q + den < P·den`
-     for `q >= 0`.
-
-     The `.aui` states the sign side conditions (`den > 0`, `scale > 0`,
-     `quant_int >= 0`) as a `Liquid_Requires`, and they stay a `requires` here
-     rather than being re-checked in the body: they are the caller's hypothesis,
-     and a body that re-tested them would read `den`, `scale` and `quant_int`
-     twice each — which the OCaml-DN fragment's one-wire-per-binder rule cannot
-     lower with more than one duplicated binder in one function. The guard
-     itself is only the margin. *)
+     for `q >= 0`. The signs the margin's cross-multiplication is only valid
+     under are decided here rather than assumed: `den` three times, `scale` and
+     `quant_int` twice each, which is three duplicators in the net and three
+     `clone …;` statements on the Austral side. *)
   let crt_rounding_ok (quant_int: int) (den: int) (scale: int) (range: int) : bool
-    requires { 0 < den /\ 0 < scale /\ 0 <= quant_int }
     requires { in_band quant_int /\ in_band den /\ in_band scale /\ in_band range }
     requires { in_band (2 * scale) }
     requires { in_band (2 * scale * quant_int + den) }
     requires { in_band (range * den) }
     ensures { result = True <->
-              2 * scale * quant_int + den < range * den }
-  = 2 * scale * quant_int + den < range * den
+              (0 < den /\ 0 < scale /\ 0 <= quant_int /\
+               2 * scale * quant_int + den < range * den) }
+  = 0 < den && 0 < scale && 0 <= quant_int
+      && 2 * scale * quant_int + den < range * den
 
   (* `crtRound_exact_of_dvd`: the zero-rounding guard, with divisibility named
      by the quotient (`den * quotient = scale`) rather than by `mod`, so the
-     extracted OCaml carries a product instead of a division. `den > 0` and
-     `quotient >= 0` are the `.aui`'s `Liquid_Requires`, stated as such. *)
+     extracted OCaml carries a product instead of a division. The signs are
+     decided, as above. *)
   let crt_divisibility_ok (den: int) (quotient: int) (scale: int) : bool
-    requires { 0 < den /\ 0 <= quotient }
     requires { in_band den /\ in_band quotient /\ in_band scale }
     requires { in_band (den * quotient) }
-    ensures { result = True <-> den * quotient = scale }
-  = den * quotient = scale
+    ensures { result = True <->
+              (0 < den /\ 0 <= quotient /\ den * quotient = scale) }
+  = 0 < den && 0 <= quotient && den * quotient = scale
 
   (* `crtRoundingTerm_le`: the rank-uniform budget `m <= F₀·S`.
 
-     The body is the budget, and the positivity the `.aui` requires is a
-     hypothesis — which is also what makes the `True` half a theorem rather
-     than a re-test: `result = True` implies the budget, and the signs come
-     from `requires`, not from the guard. That is the fixed-precision floor
-     N12.1 states as a contract instead of a convergence claim. *)
+     The body is the budget with its positivity, and the postcondition is the
+     whole decision: `result = True` iff the rank fits the fixed-precision
+     floor — `rank` and `f0` twice each, `scale` twice, so three duplicators
+     here too. That is the floor N12.1 states as a contract instead of a
+     convergence claim. *)
   let crt_rank_budget_ok (rank: int) (f0: int) (scale: int) : bool
-    requires { 0 < rank /\ 0 < f0 /\ 0 < scale }
     requires { in_band rank /\ in_band f0 /\ in_band scale }
     requires { in_band (f0 * scale) }
-    ensures { result = True -> rank <= f0 * scale }
-  = rank <= f0 * scale
+    ensures { result = True <->
+              (0 < rank /\ 0 < f0 /\ 0 < scale /\ rank <= f0 * scale) }
+  = 0 < rank && 0 < f0 && 0 < scale && rank <= f0 * scale
 
   (* The compiler-pass entrypoint, in the shape `authorize_gate`/`npu_dma_gate`
      use: 0 = the value is exact on this frame, 1 = it is not. This is the
-     entry the anchor compares through the `Ite` agent. *)
+     entry the anchor compares through the `Ite` agent, and it is the one guard
+     that keeps its positivity as a `requires`: it returns a *code*, so the
+     signs are the caller's hypothesis about the frame, not part of the answer
+     being compared. *)
   let crt_verdict (den: int) (quotient: int) (scale: int) : int
     requires { 0 < den /\ 0 <= quotient }
     requires { in_band den /\ in_band quotient /\ in_band scale }
