@@ -10,7 +10,7 @@
 # rules and expose the same enumeration four ways:
 #   checksum  foldRows(target, count, ChecksumOf())      - the manifest's row fold
 #   sum       foldRows(target, count, SumOf())           - same cursor, no division
-#   count     start/advance loop, matched Pair discarded  - cursor advance only
+#   count     start/advance loop, the row's values discarded - cursor advance only
 #   scan      nested loop, `get` at i and j, no cursor    - plain target reads
 # plus, for the multiset, the same fold and count under BreadthFirst. All entries
 # run interleaved in one JIT server (`call` round-trip included, like
@@ -23,57 +23,64 @@
 # multiset_pairs/perm2_400 = 400 values, 159600 ordered pairs;
 # set_pairs_200 = 200 distinct values, 40000 rows.
 #
-# Measured 2026-12-12. The list and set rows are unchanged by the multiset fix
-# below; the multiset row was re-measured after it. Re-running the script
-# reproduces these within a few percent on a quiet host; a loaded host raises
-# every row together, so the proportions are the stable part.
+# Measured 2026-12-12. Re-running the script reproduces these within a few
+# percent on a quiet host; a loaded host raises every row together, so the
+# proportions are the stable part.
 #
 # workload	entry	rows	min_ms	ns_per_row
-list_pairs_400	bl_unordered_raw_400	79800	4.967	62.2
-list_pairs_400	checksum	79800	4.899	61.4
-list_pairs_400	sum	79800	4.118	51.6
-list_pairs_400	count	79800	3.712	46.5
-list_pairs_400	plain_scan	79800	1.094	13.7
-multiset_pairs_400	bm_perm2_400	159600	8.422	52.8
-multiset_pairs_400	checksum	159600	8.440	52.9
-multiset_pairs_400	sum	159600	6.577	41.2
-multiset_pairs_400	count	159600	5.714	35.8
-multiset_pairs_400	bfs_count	159600	5.862	36.7
-multiset_pairs_400	bfs_checksum	159600	8.514	53.4
-set_pairs_200	bs_pairs_200	40000	2.430	60.8
-set_pairs_200	checksum	40000	2.461	61.5
-set_pairs_200	sum	40000	1.990	49.8
-set_pairs_200	count	40000	1.770	44.3
+list_pairs_400	bl_unordered_raw_400	79800	4.415	55.3
+list_pairs_400	checksum	79800	4.306	54.0
+list_pairs_400	sum	79800	3.353	42.0
+list_pairs_400	count	79800	3.017	37.8
+list_pairs_400	plain_scan	79800	1.070	13.4
+multiset_pairs_400	bm_perm2_400	159600	6.937	43.5
+multiset_pairs_400	checksum	159600	6.932	43.4
+multiset_pairs_400	sum	159600	5.103	32.0
+multiset_pairs_400	count	159600	4.499	28.2
+multiset_pairs_400	bfs_count	159600	4.487	28.1
+multiset_pairs_400	bfs_checksum	159600	7.177	45.0
+set_pairs_200	bs_pairs_200	40000	2.036	50.9
+set_pairs_200	checksum	40000	2.036	50.9
+set_pairs_200	sum	40000	1.593	39.8
+set_pairs_200	count	40000	1.378	34.4
 #
 # Decomposition, ns per row (checksum minus sum, sum minus count, count):
-#   workload	cursor_advance	reduce+Pair_parse	checksum_arithmetic	total
-list_pairs_400	46.5	5.1	9.8	61.4
-multiset_pairs_400	35.8	5.4	11.7	52.9
-set_pairs_200	44.3	5.5	11.7	61.5
+#   workload	cursor_advance	reduce+dispatch	checksum_arithmetic	total
+list_pairs_400	37.8	4.2	12.0	54.0
+multiset_pairs_400	28.2	3.8	11.5	43.4
+set_pairs_200	34.4	5.4	11.1	50.9
 #
 # Reading:
-#   * The multiset row is 52.9 ns, not 65.6: its DFS advance used to rebuild
-#     (outside, inner) from the position with `k / count` and a per-row
-#     `count * count`, and it fell through a shared wrapper that built a `Done`
-#     and a loop frame on every call. The cursor now carries `outer` and
-#     increments it with subtraction, and the body returns its verdict itself
-#     (like BFS's advance): 48.4 -> 35.8 ns of advance, and DFS now matches BFS
-#     (36.7 ns advance, 53.4 ns checksum) instead of trailing it by 11 ns/row.
-#     `bm_perm2_400` measures 9.9 -> 8.4 ms and `bm_perm2_200` 2.55 -> 2.17 ms on
-#     this host, checksums unchanged; the committed 2026-12-12 bench/compare
-#     reports predate the change and still carry the old two rows.
-#   * The other two families are unchanged and still spend 72-76% of the row in
-#     the cursor advance: two `get`s, the cursor stores, and the `PairOf`/`Found`
-#     the CPS lowering allocates per row. The plain scan does the same two reads
-#     and loop in 13.7 ns/row, so ~33 ns/row is the cursor machinery itself, not
-#     the target reads.
-#   * The manifest checksum's two `total / 1000000007` divisions cost 9.8-11.7
+#   * A row is no longer two allocations. `Verdict.Found` used to carry a
+#     `Pair`, so the CPS lowering called `__union_new` twice per row and the
+#     fold destructured the inner pair again through `reduce`. `Found` now
+#     carries the two `Int64`s itself and the fold calls
+#     `reduceValues(mode, left, right)`: one allocation and one dispatch less
+#     per row. Same-host before/after, each side measured in one process over
+#     30 interleaved rounds: list count 47.1 -> 37.8 and checksum 63.3 -> 54.0,
+#     multiset 36.4 -> 28.2 and 52.4 -> 43.4, set 44.0 -> 34.4 and 59.8 -> 50.9
+#     (ns/row). The committed 2026-12-12 bench/compare reports were re-recorded
+#     after the change: `bm_perm2_400` 9.91 -> 6.87 ms, `bm_perm2_200`
+#     2.55 -> 1.76 ms, and the perm2 ratio against Sweet 6.41x/6.82x ->
+#     4.40x/4.73x, every checksum unchanged.
+#   * The multiset's DFS advance rebuilds (outside, inner) incrementally: it
+#     used to divide `k / count` and multiply `count * count` per candidate, and
+#     fell through a shared wrapper that built a `Done` and a loop frame on
+#     every call. It now carries `outer`, advances by subtraction, and returns
+#     its verdict itself, so DFS matches the division-free BFS instead of
+#     trailing it by 11 ns/row (28.2 vs 28.1 ns of advance now).
+#   * The cursor advance is still the largest share of a non-free row (69-75%):
+#     two `get`s, the cursor stores, and the one `Found` the lowering allocates
+#     per row. The plain scan does the same two reads and loop in 13.4 ns/row,
+#     so ~24 ns/row (list) is the cursor machinery itself, not the target reads.
+#   * The manifest checksum's two `total / 1000000007` divisions cost 11.1-12.0
 #     ns/row. The fold is part of the frozen workload, so this is a cost the
 #     comparison pays by construction, not a rule defect.
-#   * `reduce(mode, Pair)` plus the case destructure costs ~5.4 ns/row.
+#   * `reduceValues` plus its mode dispatch costs 3.8-5.4 ns/row.
 #   * Target construction is not a factor at these sizes: the manifest's setup
-#     rows measure 0.011 ms (400 cells) and 0.035 ms (200 cells), under 1%.
-#   * Sweet Egison needs 8.7-9.7 ns per row for the same workloads (committed
-#     2026-12-12 compare report), so a whole Austral row is ~5-7x its cost and
-#     the cursor's own share is ~3.5x: the remaining lever is the per-row
-#     allocation and dispatch in the cursor/verdict path, not the arithmetic.
+#     rows measure 0.011 ms (400 cells) and 0.036 ms (200 cells), under 1%.
+#   * Sweet Egison needs 8.6-9.8 ns per row for the same workloads (committed
+#     2026-12-12 compare report). `perm2` and `set_pairs` are now 4.4-6.1x its
+#     cost and `unordered_raw` is 11.9-13.5x (that row spends most of its time
+#     in `get`, not in the row). The remaining lever is the per-row allocation
+#     and dispatch in the cursor/verdict path, not the arithmetic.

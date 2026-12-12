@@ -80,16 +80,13 @@ module body Example.EgisonBenchList is
         while running do
             let verdict: Verdict := advance(&!cursor);
             case verdict of
-                when Found(value: Pair) do
-                    case value of
-                        when PairOf(left: Int64, right: Int64) do
-                            if (left + right) = goal then
-                                answer := (left * 31) + right;
-                                running := false;
-                            else
-                                skip;
-                            end if;
-                    end case;
+                when Found(left: Int64, right: Int64) do
+                    if (left + right) = goal then
+                        answer := (left * 31) + right;
+                        running := false;
+                    else
+                        skip;
+                    end if;
                 when Done do
                     running := false;
                 when Limit(code: Int64) do

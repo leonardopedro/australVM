@@ -23,7 +23,7 @@ import Egison.Core (
     isBreadthFirst,
     SumOf,
     ChecksumOf,
-    reduce,
+    reduceValues,
     get,
     release,
     EvenPredicate,
@@ -117,7 +117,7 @@ module body Egison.Rules.SetEvenPairs is
                                 if admitPredicate(EvenPredicate(), get(cursor->reps, j)) then
                                     let left: Int64 := get(cursor->reps, i);
                                     let right: Int64 := get(cursor->reps, j);
-                                    answer := Found(value => PairOf(left => left, right => right));
+                                    answer := Found(left => left, right => right);
                                     cursor->position := i;
                                     cursor->inner := j + 1;
                                 else
@@ -154,8 +154,8 @@ module body Egison.Rules.SetEvenPairs is
         let step: Verdict := advance(&!cursor);
         var answer: Option[Pair] := None();
         case step of
-            when Found(value: Pair) do
-                answer := Some(value => value);
+            when Found(left: Int64, right: Int64) do
+                answer := Some(value => PairOf(left => left, right => right));
             when Done do
                 skip;
             when Limit(code: Int64) do
@@ -172,8 +172,8 @@ module body Egison.Rules.SetEvenPairs is
         while running do
             let verdict: Verdict := advance(&!c);
             case verdict of
-                when Found(value: Pair) do
-                    let row: Int64 := reduce(mode, value);
+                when Found(left: Int64, right: Int64) do
+                    let row: Int64 := reduceValues(mode, left, right);
                     case mode of
                         when SumOf do
                             total := total + row;
@@ -278,7 +278,7 @@ module body Egison.Rules.SetEvenPairs is
                 end if;
                 if streamRepresentative(cursor->seriesFirst, cursor->seriesStep, leftIndex) and admitPredicate(EvenPredicate(), left) then
                     if streamRepresentative(cursor->seriesFirst, cursor->seriesStep, rightIndex) and admitPredicate(EvenPredicate(), right) then
-                        return Found(value => PairOf(left => left, right => right));
+                        return Found(left => left, right => right);
                     end if;
                 end if;
                 sum := cursor->seriesSum;
@@ -294,7 +294,7 @@ module body Egison.Rules.SetEvenPairs is
                 cursor->seriesSum := rightIndex + (1 : Int64);
                 if streamRepresentative(cursor->seriesFirst, cursor->seriesStep, leftIndex) and admitPredicate(EvenPredicate(), left) then
                     if streamRepresentative(cursor->seriesFirst, cursor->seriesStep, rightIndex) and admitPredicate(EvenPredicate(), right) then
-                        return Found(value => PairOf(left => left, right => right));
+                        return Found(left => left, right => right);
                     end if;
                 end if;
                 sum := cursor->seriesSum;

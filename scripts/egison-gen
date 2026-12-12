@@ -173,7 +173,7 @@ VECTOR_IMPL = """import Egison.Core (
     isBreadthFirst,
     SumOf,
     ChecksumOf,
-    reduce,
+    reduceValues,
     get,
     release{predicate_imports}{cursor_imports}
 );
@@ -232,8 +232,8 @@ module body Egison.Rules.{module} is
         let step: Verdict := advance(&!cursor);
         var answer: Option[Pair] := None();
         case step of
-            when Found(value: Pair) do
-                answer := Some(value => value);
+            when Found(left: Int64, right: Int64) do
+                answer := Some(value => PairOf(left => left, right => right));
             when Done do
                 skip;
             when Limit(code: Int64) do
@@ -250,8 +250,8 @@ module body Egison.Rules.{module} is
         while running do
             let verdict: Verdict := advance(&!c);
             case verdict of
-                when Found(value: Pair) do
-                    let row: Int64 := reduce(mode, value);
+                when Found(left: Int64, right: Int64) do
+                    let row: Int64 := reduceValues(mode, left, right);
                     case mode of
                         when SumOf do
                             total := total + row;
@@ -300,7 +300,7 @@ PAIR_IMPL = """import Egison.Core (
     DepthFirst,
     SumOf,
     ChecksumOf,
-    reduce,
+    reduceValues,
     admit
 );
 
@@ -344,7 +344,7 @@ module body Egison.Rules.{module} is
                     right := cursor->firstValue;
                 end if;
                 if admit(cursor->filter, left) then
-                    answer := Found(value => PairOf(left => left, right => right));
+                    answer := Found(left => left, right => right);
                     cursor->phase := phase + 1;
                     searching := false;
                 else
@@ -369,8 +369,8 @@ module body Egison.Rules.{module} is
         let step: Verdict := advance(&!cursor);
         var answer: Option[Pair] := None();
         case step of
-            when Found(value: Pair) do
-                answer := Some(value => value);
+            when Found(left: Int64, right: Int64) do
+                answer := Some(value => PairOf(left => left, right => right));
             when Done do
                 skip;
             when Limit(code: Int64) do
@@ -387,8 +387,8 @@ module body Egison.Rules.{module} is
         while running do
             let verdict: Verdict := advance(&!c);
             case verdict of
-                when Found(value: Pair) do
-                    let row: Int64 := reduce(mode, value);
+                when Found(left: Int64, right: Int64) do
+                    let row: Int64 := reduceValues(mode, left, right);
                     case mode of
                         when SumOf do
                             total := total + row;
@@ -421,7 +421,7 @@ end module body.
 ADJACENT_BODY = """                let left: Int64 := get(cursor->target, i);
                 let right: Int64 := get(cursor->target, i + 1);
                 if right = (left + {offset}) then
-                    answer := Found(value => PairOf(left => left, right => right));
+                    answer := Found(left => left, right => right);
                     cursor->position := i + 1;
                     searching := false;
                 else
@@ -438,7 +438,7 @@ LIST_PAIRS_BODY = """                let left: Int64 := get(cursor->target, i);
                     cursor->position := i;
                     cursor->inner := nextInner;
                 end if;
-                answer := Found(value => PairOf(left => left, right => right));
+                answer := Found(left => left, right => right);
                 searching := false;"""
 
 
@@ -509,7 +509,7 @@ LIST_PAIRS_STREAM_IMPL = '''
                 cursor->seriesIndex := i + (1 : Int64);
                 cursor->seriesSum := sum;
             end if;
-            return Found(value => PairOf(left => left, right => right));
+            return Found(left => left, right => right);
         else
             skip;
         end if;
@@ -524,7 +524,7 @@ LIST_PAIRS_STREAM_IMPL = '''
         else
             skip;
         end if;
-        return Found(value => PairOf(left => left, right => right));
+        return Found(left => left, right => right);
     end;
 
     function finishStream(cursor: StreamCursor): Unit is
@@ -646,7 +646,7 @@ SET_STREAM_IMPL = '''
                 end if;
                 if {left_condition} then
                     if {right_condition} then
-                        return Found(value => PairOf(left => left, right => right));
+                        return Found(left => left, right => right);
                     end if;
                 end if;
                 sum := cursor->seriesSum;
@@ -662,7 +662,7 @@ SET_STREAM_IMPL = '''
                 cursor->seriesSum := rightIndex + (1 : Int64);
                 if {left_condition} then
                     if {right_condition} then
-                        return Found(value => PairOf(left => left, right => right));
+                        return Found(left => left, right => right);
                     end if;
                 end if;
                 sum := cursor->seriesSum;
@@ -728,7 +728,7 @@ SET_BODY = '''\
                                 if {right_condition} then
                                     let left: Int64 := get(cursor->reps, i);
                                     let right: Int64 := get(cursor->reps, j);
-                                    answer := Found(value => PairOf(left => left, right => right));
+                                    answer := Found(left => left, right => right);
                                     cursor->position := i;
                                     cursor->inner := j + 1;
                                 else
@@ -837,7 +837,7 @@ module body Egison.Rules.{module} is
             if {left_condition} then
                 if {right_condition} then
                     cursor->seriesIndex := index + (1 : Int64);
-                    return Found(value => PairOf(left => left, right => right));
+                    return Found(left => left, right => right);
                 end if;
             end if;
             index := index + (1 : Int64);
@@ -1110,7 +1110,7 @@ LIST_PAIRS_BFS = '''            var i: Index := cursor->position;
                 end if;
                 cursor->position := next;
                 cursor->inner := nextSpan;
-                return Found(value => PairOf(left => left, right => right));
+                return Found(left => left, right => right);
             end while;
             cursor->position := cursor->count;
             return Done();
@@ -1142,7 +1142,7 @@ MULTISET_BFS = '''            var i: Index := cursor->position;
                 end if;
                 cursor->position := next;
                 cursor->inner := nextOffset;
-                return Found(value => PairOf(left => left, right => right));
+                return Found(left => left, right => right);
             end while;
             cursor->position := cursor->count;
             return Done();
@@ -1435,7 +1435,7 @@ MULTISET_BODY = """                var k: Index := cursor->position;
                     end if;
                     cursor->outer := outer;
                     cursor->inner := innerIndex;
-                    return Found(value => PairOf(left => left, right => right));
+                    return Found(left => left, right => right);
                 end if;"""
 
 

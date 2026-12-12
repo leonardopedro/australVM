@@ -60,7 +60,7 @@ module body Egison.Rules.TwinPrime is
             if admitPredicate(PrimePredicate(), left) then
                 if admitPredicate(PrimePredicate(), right) then
                     cursor->seriesIndex := index + (1 : Int64);
-                    return Found(value => PairOf(left => left, right => right));
+                    return Found(left => left, right => right);
                 end if;
             end if;
             index := index + (1 : Int64);

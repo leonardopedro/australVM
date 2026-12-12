@@ -23,7 +23,7 @@ import Egison.Core (
     isBreadthFirst,
     SumOf,
     ChecksumOf,
-    reduce,
+    reduceValues,
     get,
     release
 );
@@ -86,7 +86,7 @@ module body Egison.Rules.ListPairs is
                 end if;
                 cursor->position := next;
                 cursor->inner := nextSpan;
-                return Found(value => PairOf(left => left, right => right));
+                return Found(left => left, right => right);
             end while;
             cursor->position := cursor->count;
             return Done();
@@ -112,7 +112,7 @@ module body Egison.Rules.ListPairs is
                     cursor->position := i;
                     cursor->inner := nextInner;
                 end if;
-                answer := Found(value => PairOf(left => left, right => right));
+                answer := Found(left => left, right => right);
                 searching := false;
             end if;
         end while;
@@ -134,8 +134,8 @@ module body Egison.Rules.ListPairs is
         let step: Verdict := advance(&!cursor);
         var answer: Option[Pair] := None();
         case step of
-            when Found(value: Pair) do
-                answer := Some(value => value);
+            when Found(left: Int64, right: Int64) do
+                answer := Some(value => PairOf(left => left, right => right));
             when Done do
                 skip;
             when Limit(code: Int64) do
@@ -152,8 +152,8 @@ module body Egison.Rules.ListPairs is
         while running do
             let verdict: Verdict := advance(&!c);
             case verdict of
-                when Found(value: Pair) do
-                    let row: Int64 := reduce(mode, value);
+                when Found(left: Int64, right: Int64) do
+                    let row: Int64 := reduceValues(mode, left, right);
                     case mode of
                         when SumOf do
                             total := total + row;
@@ -228,7 +228,7 @@ module body Egison.Rules.ListPairs is
                 cursor->seriesIndex := i + (1 : Int64);
                 cursor->seriesSum := sum;
             end if;
-            return Found(value => PairOf(left => left, right => right));
+            return Found(left => left, right => right);
         else
             skip;
         end if;
@@ -243,7 +243,7 @@ module body Egison.Rules.ListPairs is
         else
             skip;
         end if;
-        return Found(value => PairOf(left => left, right => right));
+        return Found(left => left, right => right);
     end;
 
     function finishStream(cursor: StreamCursor): Unit is

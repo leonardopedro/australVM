@@ -104,14 +104,11 @@ module body Example.EgisonAdjacentRunner is
         while running and (steps < 2) do
             let verdict: Verdict := advance(&!cursor);
             case verdict of
-                when Found(value: Pair) do
-                    case value of
-                        when PairOf(left: Int64, right: Int64) do
-                            let scaled: Int64 := left * 31;
-                            total := total * 131;
-                            total := total + scaled;
-                            total := total + right;
-                    end case;
+                when Found(left: Int64, right: Int64) do
+                    let scaled: Int64 := left * 31;
+                    total := total * 131;
+                    total := total + scaled;
+                    total := total + right;
                 when Done do
                     running := false;
                 when Limit(code: Int64) do

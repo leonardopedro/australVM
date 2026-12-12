@@ -4,45 +4,45 @@
 #   each entry rebuilds its input because `call` takes no arguments, and the
 #   manifest's *_setup_* rows measure that construction alone.
 # Host: leo-Yoga-Slim-7-14Q8X9 aarch64, Linux-7.3.0-15-generic-aarch64-with-glibc2.44, 12 CPUs
-# Tree: australVM 140182a7a-dirty, 2026-12-12
+# Tree: australVM 87840dc4a-dirty, 2026-12-12
 # Comparator: [gap] Sweet Egison 0.1.2.1 / GHC 9.10.3 absent; no ratio measured.
 # egison_bench_failures=0
 family	id	entry	iterations	median_ms	min_ms	max_ms	expected
-list_scan	comb2_1600	bl_comb2_1600	5	104.955	78.583	160.031	950140535
-list_scan	comb2_3200	bl_comb2_3200	5	658.770	651.538	669.263	757650442
-list_scan	list_setup_3200	bl_setup_3200	5	0.049	0.048	0.053	3199
+list_scan	comb2_1600	bl_comb2_1600	5	71.194	70.271	137.654	950140535
+list_scan	comb2_3200	bl_comb2_3200	5	597.242	547.364	613.669	757650442
+list_scan	list_setup_3200	bl_setup_3200	5	0.117	0.049	0.126	3199
 list_scan	list_setup_400	bl_setup_400	5	0.011	0.011	0.011	399
-list_scan	first_hit_start	bl_first_start	5	0.034	0.034	0.035	1
-list_scan	first_hit_end	bl_first_end	5	581.154	518.423	622.472	102337
-list_scan	no_hit	bl_none	5	584.844	530.870	594.108	-1
-non_free	unordered_raw_200	bl_unordered_raw_200	5	2.573	2.533	2.652	123360676
-non_free	unordered_raw_400	bl_unordered_raw_400	5	10.193	10.011	10.624	673844846
-non_free	unordered_dedup_200	bd_dedup_200	5	1.260	1.251	1.265	97261527
-non_free	unordered_dedup_400	bd_dedup_400	5	4.614	4.587	4.628	404013163
-non_free	perm2_200	bm_perm2_200	5	2.551	2.474	2.556	629924559
-non_free	perm2_400	bm_perm2_400	5	9.907	9.867	10.185	91252626
-non_free	perm2_duplicate	bm_perm2_duplicate	5	0.034	0.009	0.035	466897785
-non_free	multiset_setup_400	bm_setup_400	5	0.011	0.011	0.011	399
-non_free	set_pairs_100	bs_pairs_100	5	0.652	0.640	0.693	74159473
-non_free	set_pairs_200	bs_pairs_200	5	2.422	2.416	2.434	301674548
-non_free	set_repeat_400	bs_repeat_400	5	2.514	2.503	2.517	301674548
-non_free	set_setup_200	bs_setup_200	5	0.035	0.033	0.038	199
+list_scan	first_hit_start	bl_first_start	5	0.031	0.030	0.032	1
+list_scan	first_hit_end	bl_first_end	5	384.322	382.794	536.629	102337
+list_scan	no_hit	bl_none	5	384.791	383.653	538.951	-1
+non_free	unordered_raw_200	bl_unordered_raw_200	5	2.288	2.266	2.493	123360676
+non_free	unordered_raw_400	bl_unordered_raw_400	5	9.760	9.048	9.897	673844846
+non_free	unordered_dedup_200	bd_dedup_200	5	1.057	1.054	1.061	97261527
+non_free	unordered_dedup_400	bd_dedup_400	5	3.862	3.828	3.880	404013163
+non_free	perm2_200	bm_perm2_200	5	1.760	1.753	1.818	629924559
+non_free	perm2_400	bm_perm2_400	5	6.869	6.867	6.875	91252626
+non_free	perm2_duplicate	bm_perm2_duplicate	5	0.009	0.009	0.037	466897785
+non_free	multiset_setup_400	bm_setup_400	5	0.011	0.010	0.011	399
+non_free	set_pairs_100	bs_pairs_100	5	0.611	0.572	0.619	74159473
+non_free	set_pairs_200	bs_pairs_200	5	2.081	2.076	2.090	301674548
+non_free	set_repeat_400	bs_repeat_400	5	2.185	2.176	2.195	301674548
+non_free	set_setup_200	bs_setup_200	5	0.036	0.035	0.043	199
 fair_search	set_stream_first	bs_stream_first	5	0.008	0.008	0.008	0
-fair_search	set_stream_prefix_50	bs_stream_prefix_50	5	0.011	0.011	0.014	745447649
-fair_search	twin_first	tp_first	5	0.033	0.008	0.033	98
-fair_search	twin_prefix_50	tp_scale	5	0.116	0.116	0.123	281225786
-fair_search	sexy_first	sp_first	5	0.097	0.095	0.099	166
-fair_search	sexy_prefix_50	sp_scale_50	5	0.047	0.047	0.050	756875008
-fair_search	sexy_prefix_128	sp_scale_128	5	0.220	0.179	0.240	622269045
-fock	fock_normal_order	fo_bench_order	5	0.155	0.067	0.156	831594763
-fock	fock_first_violation	fo_bench_first	5	0.007	0.006	0.007	11
-fock	fock_wick	fp_bench_wick	5	0.104	0.043	0.104	38677359
-editor_rules	editor_rewrite	ma_rewrite	5	0.094	0.092	0.114	⟨a⟩ b
-editor_rules	editor_assoc	ma_rewrite_assoc	5	0.012	0.011	0.014	a + ( b + c )
-editor_rules	editor_distrib	ma_rewrite_distrib	5	0.011	0.011	0.014	a * b + a * c
-editor_rules	editor_select	ma_select	5	0.008	0.008	0.009	a;c
+fair_search	set_stream_prefix_50	bs_stream_prefix_50	5	0.010	0.010	0.011	745447649
+fair_search	twin_first	tp_first	5	0.036	0.035	0.043	98
+fair_search	twin_prefix_50	tp_scale	5	0.139	0.116	0.161	281225786
+fair_search	sexy_first	sp_first	5	0.095	0.012	0.098	166
+fair_search	sexy_prefix_50	sp_scale_50	5	0.047	0.046	0.048	756875008
+fair_search	sexy_prefix_128	sp_scale_128	5	0.181	0.176	0.217	622269045
+fock	fock_normal_order	fo_bench_order	5	0.062	0.061	0.067	831594763
+fock	fock_first_violation	fo_bench_first	5	0.008	0.008	0.047	11
+fock	fock_wick	fp_bench_wick	5	0.099	0.036	0.102	38677359
+editor_rules	editor_rewrite	ma_rewrite	5	0.094	0.010	0.098	⟨a⟩ b
+editor_rules	editor_assoc	ma_rewrite_assoc	5	0.011	0.011	0.012	a + ( b + c )
+editor_rules	editor_distrib	ma_rewrite_distrib	5	0.011	0.011	0.012	a * b + a * c
+editor_rules	editor_select	ma_select	5	0.008	0.008	0.008	a;c
 editor_rules	editor_select_pattern	ma_select_pattern	5	0.008	0.008	0.008	x;z
 # authoring path (wire format), measured outside the rule rows: json decode/format in microseconds per fixture pass; the one-shot replay in milliseconds per run, including the JIT compile the upstream Haskell binary does not pay
-authoring	editor_json_decode	-	-	11.354	-	-	us per fixture pass
-authoring	editor_json_format	-	-	11.325	-	-	us per fixture pass
-authoring	editor_one_shot	-	-	10480.606	-	-	ms per run
+authoring	editor_json_decode	-	-	11.403	-	-	us per fixture pass
+authoring	editor_json_format	-	-	11.217	-	-	us per fixture pass
+authoring	editor_one_shot	-	-	10663.685	-	-	ms per run

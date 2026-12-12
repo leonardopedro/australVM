@@ -23,7 +23,7 @@ import Egison.Core (
     isBreadthFirst,
     SumOf,
     ChecksumOf,
-    reduce,
+    reduceValues,
     get,
     release
 );
@@ -100,7 +100,7 @@ module body Egison.Rules.MultisetPairs is
                 end if;
                 cursor->position := next;
                 cursor->inner := nextOffset;
-                return Found(value => PairOf(left => left, right => right));
+                return Found(left => left, right => right);
             end while;
             cursor->position := cursor->count;
             return Done();
@@ -136,7 +136,7 @@ module body Egison.Rules.MultisetPairs is
                     end if;
                     cursor->outer := outer;
                     cursor->inner := innerIndex;
-                    return Found(value => PairOf(left => left, right => right));
+                    return Found(left => left, right => right);
                 end if;
         return Done();
     end;
@@ -156,8 +156,8 @@ module body Egison.Rules.MultisetPairs is
         let step: Verdict := advance(&!cursor);
         var answer: Option[Pair] := None();
         case step of
-            when Found(value: Pair) do
-                answer := Some(value => value);
+            when Found(left: Int64, right: Int64) do
+                answer := Some(value => PairOf(left => left, right => right));
             when Done do
                 skip;
             when Limit(code: Int64) do
@@ -174,8 +174,8 @@ module body Egison.Rules.MultisetPairs is
         while running do
             let verdict: Verdict := advance(&!c);
             case verdict of
-                when Found(value: Pair) do
-                    let row: Int64 := reduce(mode, value);
+                when Found(left: Int64, right: Int64) do
+                    let row: Int64 := reduceValues(mode, left, right);
                     case mode of
                         when SumOf do
                             total := total + row;

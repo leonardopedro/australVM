@@ -23,7 +23,7 @@ import Egison.Core (
     isBreadthFirst,
     SumOf,
     ChecksumOf,
-    reduce,
+    reduceValues,
     get,
     release
 );
@@ -76,7 +76,7 @@ module body Egison.Rules.AdjacentPair is
                 let left: Int64 := get(cursor->target, i);
                 let right: Int64 := get(cursor->target, i + 1);
                 if right = (left + 2) then
-                    answer := Found(value => PairOf(left => left, right => right));
+                    answer := Found(left => left, right => right);
                     cursor->position := i + 1;
                     searching := false;
                 else
@@ -102,8 +102,8 @@ module body Egison.Rules.AdjacentPair is
         let step: Verdict := advance(&!cursor);
         var answer: Option[Pair] := None();
         case step of
-            when Found(value: Pair) do
-                answer := Some(value => value);
+            when Found(left: Int64, right: Int64) do
+                answer := Some(value => PairOf(left => left, right => right));
             when Done do
                 skip;
             when Limit(code: Int64) do
@@ -120,8 +120,8 @@ module body Egison.Rules.AdjacentPair is
         while running do
             let verdict: Verdict := advance(&!c);
             case verdict of
-                when Found(value: Pair) do
-                    let row: Int64 := reduce(mode, value);
+                when Found(left: Int64, right: Int64) do
+                    let row: Int64 := reduceValues(mode, left, right);
                     case mode of
                         when SumOf do
                             total := total + row;

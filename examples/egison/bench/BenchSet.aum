@@ -103,11 +103,8 @@ module body Example.EgisonBenchSet is
         while steps < rows do
             let verdict: Verdict := advanceStream(&!cursor);
             case verdict of
-                when Found(value: Pair) do
-                    case value of
-                        when PairOf(left: Int64, right: Int64) do
-                            total := foldStreamRow(total, left, right);
-                    end case;
+                when Found(left: Int64, right: Int64) do
+                    total := foldStreamRow(total, left, right);
                 when Done do
                     skip;
                 when Limit(code: Int64) do

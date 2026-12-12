@@ -12,14 +12,14 @@ server, and dividing each phase by the row count:
 
   checksum  foldRows(target, count, ChecksumOf())       the manifest's row fold
   sum       foldRows(target, count, SumOf())            same cursor, no division
-  count     start/advance loop, the matched Pair dropped
+  count     start/advance loop, the row's values dropped
   scan      nested loop, `get` at i and j, no cursor (list only)
   bfs       the multiset fold/count under BreadthFirst, whose advance has no
             division
 
 The bench entry is interleaved with them in the same process, so the numbers are
 a same-run comparison rather than a comparison with a recorded log. The per-row
-figures that come out are: the cursor advance (count), the reduce/destructure
+figures that come out are: the cursor advance (count), the reduce/dispatch
 (checksum - sum for the checksum case is arithmetic, sum - count is the reduce),
 and the checksum arithmetic.
 
@@ -76,7 +76,6 @@ end module.
 
 LIST_AUM = HEADER + """import Egison.Core (
     Target,
-    Pair,
     Verdict,
     Found,
     Done,
@@ -133,7 +132,7 @@ module body Profile.EgisonNonFreeList is
         var running: Bool := true;
         while running do
             case advance(&!cursor) of
-                when Found(value: Pair) do
+                when Found(left: Int64, right: Int64) do
                     total := total + 1;
                 when Done do
                     running := false;
@@ -181,7 +180,6 @@ end module.
 
 MULTISET_AUM = HEADER + """import Egison.Core (
     Target,
-    Pair,
     Verdict,
     Found,
     Done,
@@ -221,7 +219,7 @@ module body Profile.EgisonNonFreeMultiset is
         var running: Bool := true;
         while running do
             case advance(&!cursor) of
-                when Found(value: Pair) do
+                when Found(left: Int64, right: Int64) do
                     total := total + 1;
                 when Done do
                     running := false;
@@ -270,7 +268,6 @@ end module.
 
 SET_AUM = HEADER + """import Egison.Core (
     Target,
-    Pair,
     Verdict,
     Found,
     Done,
@@ -318,7 +315,7 @@ module body Profile.EgisonNonFreeSet is
         var running: Bool := true;
         while running do
             case advance(&!cursor) of
-                when Found(value: Pair) do
+                when Found(left: Int64, right: Int64) do
                     total := total + 1;
                 when Done do
                     running := false;
@@ -515,7 +512,7 @@ def run_family(name, family, rounds, expected, scratch):
     reduced = per_row("sum") - cursor
     arithmetic = total - per_row("sum")
     print(
-        "decomposition (ns/row): cursor %.1f  reduce+Pair %.1f  checksum %.1f  total %.1f"
+        "decomposition (ns/row): cursor %.1f  reduce+dispatch %.1f  checksum %.1f  total %.1f"
         % (cursor, reduced, arithmetic, total)
     )
     return 0

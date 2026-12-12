@@ -93,33 +93,30 @@ module body Example.EgisonFockPairsRunner is
         while running do
             let verdict: Verdict := advance(&!cursor);
             case verdict of
-                when Found(value: Pair) do
-                    case value of
-                        when PairOf(left: Int64, right: Int64) do
-                            if (opOf(left) = 0) and (opOf(right) = 1) then
-                                let leftPos: Int64 := left / 64;
-                                let rightPos: Int64 := right / 64;
-                                var lo: Int64 := leftPos;
-                                var hi: Int64 := rightPos;
-                                if rightPos < leftPos then
-                                    lo := rightPos;
-                                    hi := leftPos;
-                                else
-                                    skip;
-                                end if;
-                                acc := foldEvent(acc, leftPos);
-                                acc := foldEvent(acc, rightPos);
-                                if modeOf(left) = modeOf(right) then
-                                    acc := foldEvent(acc, 1);
-                                else
-                                    acc := foldEvent(acc, 0);
-                                end if;
-                                acc := emitRemaining(acc, cells, count, lo, hi);
-                                acc := foldEvent(acc, 100);
-                            else
-                                skip;
-                            end if;
-                    end case;
+                when Found(left: Int64, right: Int64) do
+                    if (opOf(left) = 0) and (opOf(right) = 1) then
+                        let leftPos: Int64 := left / 64;
+                        let rightPos: Int64 := right / 64;
+                        var lo: Int64 := leftPos;
+                        var hi: Int64 := rightPos;
+                        if rightPos < leftPos then
+                            lo := rightPos;
+                            hi := leftPos;
+                        else
+                            skip;
+                        end if;
+                        acc := foldEvent(acc, leftPos);
+                        acc := foldEvent(acc, rightPos);
+                        if modeOf(left) = modeOf(right) then
+                            acc := foldEvent(acc, 1);
+                        else
+                            acc := foldEvent(acc, 0);
+                        end if;
+                        acc := emitRemaining(acc, cells, count, lo, hi);
+                        acc := foldEvent(acc, 100);
+                    else
+                        skip;
+                    end if;
                 when Done do
                     running := false;
                 when Limit(code: Int64) do
@@ -147,12 +144,9 @@ module body Example.EgisonFockPairsRunner is
         while rows < 10 do
             let verdict: Verdict := advance(&!cursor);
             case verdict of
-                when Found(value: Pair) do
-                    case value of
-                        when PairOf(left: Int64, right: Int64) do
-                            acc := foldEvent(acc, left);
-                            acc := foldEvent(acc, right);
-                    end case;
+                when Found(left: Int64, right: Int64) do
+                    acc := foldEvent(acc, left);
+                    acc := foldEvent(acc, right);
                     rows := rows + 1;
                 when Done do
                     rows := 10 : Int64;
@@ -183,37 +177,34 @@ module body Example.EgisonFockPairsRunner is
         while running do
             let verdict: Verdict := advance(&!cursor);
             case verdict of
-                when Found(value: Pair) do
-                    case value of
-                        when PairOf(left: Int64, right: Int64) do
-                            var lo: Int64 := left;
-                            var hi: Int64 := right;
-                            if right < left then
-                                lo := right;
-                                hi := left;
-                            else
-                                skip;
-                            end if;
-                            var known: Bool := false;
-                            var k: Index := 0;
-                            while k < pairs do
-                                if (get(seen, k * 2) = lo) and (get(seen, (k * 2) + 1) = hi) then
-                                    known := true;
-                                else
-                                    skip;
-                                end if;
-                                k := k + 1;
-                            end while;
-                            if known then
-                                skip;
-                            else
-                                put(seen, pairs * 2, lo);
-                                put(seen, (pairs * 2) + 1, hi);
-                                pairs := pairs + 1;
-                                acc := foldEvent(acc, lo);
-                                acc := foldEvent(acc, hi);
-                            end if;
-                    end case;
+                when Found(left: Int64, right: Int64) do
+                    var lo: Int64 := left;
+                    var hi: Int64 := right;
+                    if right < left then
+                        lo := right;
+                        hi := left;
+                    else
+                        skip;
+                    end if;
+                    var known: Bool := false;
+                    var k: Index := 0;
+                    while k < pairs do
+                        if (get(seen, k * 2) = lo) and (get(seen, (k * 2) + 1) = hi) then
+                            known := true;
+                        else
+                            skip;
+                        end if;
+                        k := k + 1;
+                    end while;
+                    if known then
+                        skip;
+                    else
+                        put(seen, pairs * 2, lo);
+                        put(seen, (pairs * 2) + 1, hi);
+                        pairs := pairs + 1;
+                        acc := foldEvent(acc, lo);
+                        acc := foldEvent(acc, hi);
+                    end if;
                 when Done do
                     running := false;
                 when Limit(code: Int64) do

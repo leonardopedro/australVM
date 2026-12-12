@@ -110,16 +110,13 @@ module body Example.EgisonListPairsRunner is
         while running and (steps < 9) do
             let verdict: Verdict := advance(&!cursor);
             case verdict of
-                when Found(value: Pair) do
-                    case value of
-                        when PairOf(left: Int64, right: Int64) do
-                            let scaled: Int64 := left * 31;
-                            total := total * 131;
-                            total := total - ((total / 1000000007) * 1000000007);
-                            total := total + scaled;
-                            total := total + right;
-                            total := total - ((total / 1000000007) * 1000000007);
-                    end case;
+                when Found(left: Int64, right: Int64) do
+                    let scaled: Int64 := left * 31;
+                    total := total * 131;
+                    total := total - ((total / 1000000007) * 1000000007);
+                    total := total + scaled;
+                    total := total + right;
+                    total := total - ((total / 1000000007) * 1000000007);
                 when Done do
                     running := false;
                 when Limit(code: Int64) do
@@ -153,16 +150,13 @@ module body Example.EgisonListPairsRunner is
         while running and (steps < rows) do
             let verdict: Verdict := advanceStream(&!cursor);
             case verdict of
-                when Found(value: Pair) do
-                    case value of
-                        when PairOf(left: Int64, right: Int64) do
-                            let scaled: Int64 := left * 31;
-                            total := total * 131;
-                            total := total - ((total / 1000000007) * 1000000007);
-                            total := total + scaled;
-                            total := total + right;
-                            total := total - ((total / 1000000007) * 1000000007);
-                    end case;
+                when Found(left: Int64, right: Int64) do
+                    let scaled: Int64 := left * 31;
+                    total := total * 131;
+                    total := total - ((total / 1000000007) * 1000000007);
+                    total := total + scaled;
+                    total := total + right;
+                    total := total - ((total / 1000000007) * 1000000007);
                 when Done do
                     running := false;
                 when Limit(code: Int64) do
@@ -188,7 +182,7 @@ module body Example.EgisonListPairsRunner is
         while steps < 9 do
             let verdict: Verdict := advanceStream(&!cursor);
             case verdict of
-                when Found(value: Pair) do
+                when Found(left: Int64, right: Int64) do
                     skip;
                 when Done do
                     skip;
