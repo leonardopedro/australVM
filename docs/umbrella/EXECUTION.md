@@ -4987,8 +4987,9 @@ this content. A 220 min step bound was tried on 2026-12-11 and cut as well: run
 sweep still running, and its only annotation was `timed out after 220 minutes`
 — no case was refused. The requirement is therefore above 220 min, so the caps
 are now 310 min (step) and 360 min (job, the GitHub-hosted ceiling); the case
-bound stays 2400 s. A 310 min cut would mean the sweep is longer than one hosted
-job and has to be split, not raised again.
+bound stays 2400 s. A 310 min cut would have meant the sweep is longer than one
+hosted job; it was never cut, but the two runs below showed the cap was never
+the obstacle either, so the sweep is split instead (§ next-but-one paragraph).
 The step now measures itself: each attempt appends one row to
 `docs/data/w3/nightly-drift-clocks.tsv` (date, rev, run, attempt, outcome, wall
 clock, note), and a failure or the step timeout uploads the w3 sweep's
@@ -5059,3 +5060,18 @@ hosts that cannot derive it. Both serial controls are still ahead: the sweep
 stops at the read-only layer whenever a control there is red, so no run has yet
 measured `w5-resample-drift-control` or `obj-drift-control`, and 310 min remains
 untested as a bound rather than proven too small.
+
+The nightly therefore runs the sweep as two jobs, not one longer one.
+`drift-controls` is the parallel half (`make test-drift-parallel`: the L14.2
+model, the w3 cases and the read-only controls) under the measured 310 min step
+cap, and `drift-serial` is the three tree-moving controls that
+`make test-drift-serial` runs — `w5-resample-drift-control`,
+`obj-drift-control` and `subst-obligation-drift-control` — under 150 min, a
+bound with no measurement behind it yet, corrected from the first row it writes.
+They share no `needs`, so they run concurrently and neither can starve the other; the read-only half's
+twice-measured reds (18194 s and 13373 s) are what a single job made the serial
+half pay for. Each job builds its own bridge (~20 min) and writes its own row to
+`docs/data/w3/nightly-drift-clocks.tsv`, whose note now starts `parallel half:`
+or `serial half:` — two rows per run, and the two-row shape is what the table's
+`note` column is for. `make test-drift` still runs both halves, in order, for a
+local sweep.

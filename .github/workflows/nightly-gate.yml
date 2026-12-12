@@ -41,19 +41,35 @@
 # running — again only `timed out after 220 minutes`, no `make test-drift
 # failed` annotation, so no case refused. The requirement is therefore above
 # 220 min and its exact value is still unmeasured, because no run has finished
-# this content; the caps are now 310 min (step) and 360 min (job), which is the
-# ceiling GitHub-hosted job timeouts allow, with the measured ~29 min build
-# still inside it. If 310 min is cut too, the sweep is longer than one hosted
-# job and has to be split, not raised. That 02:17 run predates the logs below,
-# so it left no per-case transcript; the next kill will have one.
+# this content; the caps were raised to 310 min (step) and 360 min (job), which
+# is the ceiling GitHub-hosted job timeouts allow, with the measured ~29 min
+# build still inside it.
 #
-# So the step measures itself instead of being estimated: it appends one row per
-# attempt to `docs/data/w3/nightly-drift-clocks.tsv` (date, rev, run, attempt,
-# outcome, wall clock, note), and a failure or the step timeout uploads
-# the w3 sweep's per-case logs under `drift-logs/w3/runs/<id>/<case>/`, its
-# `timings.tsv`, and that clock table as the `nightly-drift-<run id>` artifact.
-# The failure annotation carries a `---- cause ----` section as well: the `--- `
-# block headers and the refusing control's own `W5:` lines. Run 48845272438's red
+# Raising it was the wrong fix, and two runs say so: `48845272438` ended at
+# 18194 s on a refusal in the read-only half and `48945714629` at 13373 s on
+# another, so the cap was never reached while the half's own controls kept
+# ending the recipe — and the serial half (`w5-resample-drift-control`,
+# `obj-drift-control`) has never run in CI at all. The sweep is therefore split
+# into two jobs, `drift-controls` (the w3 cases and the read-only controls) and
+# `drift-serial` (the three controls that move the root bridge copy aside or
+# edit the tree and rebuild). They run concurrently, each with its own checkout,
+# build and step bound, so a red read-only control no longer starves the serial
+# half: the read-only job is still `make test-drift-parallel` under the measured
+# 310 min cap, and the serial job is `make test-drift-serial` under 150 min,
+# which is a bound with no measurement behind it yet and is corrected from the
+# first row it writes. A local `make test-drift` still runs both halves in
+# order. That 02:17 run predates the logs below, so it left no per-case
+# transcript; the next kill will have one.
+#
+# So each half's step measures itself instead of being estimated: it appends one
+# row per attempt to `docs/data/w3/nightly-drift-clocks.tsv` (date, rev, run,
+# attempt, outcome, wall clock, note), with the note starting `parallel half:` or
+# `serial half:` because two rows now describe one run, and a failure or the step
+# timeout uploads the w3 sweep's per-case logs under
+# `drift-logs/w3/runs/<id>/<case>/`, its `timings.tsv`, and that clock table as
+# the `nightly-drift-{parallel,serial}-<run id>` artifact. The failure annotation
+# carries a `---- cause ----` section as well: the `--- ` block headers and the
+# refusing control's own `W5:` lines. Run 48845272438's red
 # could not be attributed from the run page — the FAIL line named the control
 # but not why the gate never reached its branch — and the step log answers 403
 # anonymously while the artifact answers 401, so the annotation is the only
@@ -149,7 +165,7 @@ jobs:
       - name: build logos (kernel gate binary)
         run: cargo build --release --manifest-path ../unfer/Cargo.toml -p logos
 
-      - name: make test-drift (the gate's self-tests)
+      - name: make test-drift-parallel (the w3 cases and read-only controls)
         id: drift
         timeout-minutes: 310
         run: |
@@ -159,7 +175,7 @@ jobs:
           printf '%s\t%s\t%s\t%s\n' "$start" "$GITHUB_SHA" \
             "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" >drift-logs/step-start.tsv
           export W3_DRIFT_LOGS="$PWD/drift-logs/w3"
-          out=$(nix develop -c bash -c 'export UNFER_LOGOS_BIN=$PWD/../unfer/target/release/logos; make test-drift' 2>&1)
+          out=$(nix develop -c bash -c 'export UNFER_LOGOS_BIN=$PWD/../unfer/target/release/logos; make test-drift-parallel' 2>&1)
           status=$?
           printf '%s\n' "$out"
           if [ $status -ne 0 ]; then
@@ -179,19 +195,19 @@ jobs:
                 printf '%s\n' '---- tail ----' "$tail_lines"
               } | sed 's/%/%25/g' |
               awk '{printf "%s%s", (NR>1?"%0A":""), $0}')
-            echo "::error title=make test-drift failed (exit $status)::$reason"
+            echo "::error title=make test-drift-parallel failed (exit $status)::$reason"
           fi
           # The step's own measured clock, one row per attempt. A timeout kills
           # this shell first, so the failure step below writes that row instead.
           wall=$(( $(date +%s) - start ))
           outcome=success
-          note=green
-          if [ $status -ne 0 ]; then outcome=failed; note='the step failed; see the annotations'; fi
+          note='parallel half: green'
+          if [ $status -ne 0 ]; then outcome=failed; note='parallel half: the step failed; see the annotations'; fi
           printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
             "$(date -u -d "@$start" +%F)" "${GITHUB_SHA:0:9}" "$GITHUB_RUN_ID" \
             "$GITHUB_RUN_ATTEMPT" "$outcome" "$wall" "$note" \
             >>docs/data/w3/nightly-drift-clocks.tsv
-          echo "drift step: $outcome in ${wall}s — appended to docs/data/w3/nightly-drift-clocks.tsv"
+          echo "drift step (parallel half): $outcome in ${wall}s — appended to docs/data/w3/nightly-drift-clocks.tsv"
           exit $status
 
       # A step timeout is a failed step, so these run after it. The first one
@@ -209,15 +225,135 @@ jobs:
           wall=$(( $(date +%s) - start ))
           printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
             "$(date -u -d "@$start" +%F)" "${rev:0:9}" "$run" "$attempt" \
-            timed-out "$wall" 'step bound hit; the sweep did not finish' \
+            timed-out "$wall" 'parallel half: step bound hit; the sweep did not finish' \
             >>docs/data/w3/nightly-drift-clocks.tsv
-          echo "drift step: timed out after ${wall}s"
+          echo "drift step (parallel half): timed out after ${wall}s"
 
       - name: upload drift logs and measured clock
         if: failure() && steps.drift.outcome == 'failure'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # actions/upload-artifact@v4
         with:
-          name: nightly-drift-${{ github.run_id }}-${{ github.run_attempt }}
+          name: nightly-drift-parallel-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            drift-logs/
+            docs/data/w3/nightly-drift-clocks.tsv
+          if-no-files-found: warn
+          retention-days: 14
+
+  # ── The serial half: the controls that move or edit the tree ────────
+  # `w5-resample-drift-control` moves the root bridge copy aside and
+  # `obj-drift-control`/`subst-obligation-drift-control` patch the tree and
+  # rebuild, so they cannot run beside a parallel gate. In its own job they run
+  # whatever the read-only half did — which is the point of the split: no run has
+  # ever reached them, because a red control in that half ended the recipe first
+  # (runs 48845272438 and 48945714629). The build is repeated here (~20 min) so
+  # the two halves are independent; 150 min is a bound with nothing behind it
+  # yet, and the row this step writes is what will correct it.
+  drift-serial:
+    runs-on: ubuntu-latest
+    timeout-minutes: 210
+
+    steps:
+      - name: checkout
+        uses: actions/checkout@a37ce9120846195fa4ece8f58b268e6043cb2f26  # actions/checkout@v3
+
+      - name: Checkout unfer as sibling (bridge path dep)
+        run: git clone --depth 1 --branch main https://github.com/leonardopedro/unfer.git ../unfer
+      - name: Checkout dynamic-arctic as sibling (unfer_consensus dep)
+        run: git clone --depth 1 --branch main https://github.com/leonardopedro/dynamic-arctic.git ../dynamic-arctic
+
+      - name: Reclaim runner disk (unused preinstalled toolchains)
+        run: |
+          df -h / | tail -1
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+            /usr/local/share/boost /opt/hostedtoolcache/CodeQL
+          sudo apt-get clean
+          df -h / | tail -1
+
+      - name: install nix
+        uses: nixbuild/nix-quick-install-action@5bb6a3b3abe66fd09bbf250dce8ada94f856a703  # nixbuild/nix-quick-install-action@v30
+
+      - name: nix cache
+        uses: nix-community/cache-nix-action@d8cff2f74b9341e0d90fbf3c0c0212a161ceaef6  # nix-community/cache-nix-action@v6
+        with:
+          primary-key: nix-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('**/*.nix', '**/flake.lock') }}
+          restore-prefixes-first-match: nix-${{ runner.os }}-${{ runner.arch }}
+
+      - name: make (build bridge + compiler)
+        run: |
+          set +e
+          out=$(nix develop -c bash -c 'make bridge' 2>&1)
+          status=$?
+          printf '%s\n' "$out"
+          if [ $status -ne 0 ]; then
+            reason=$(printf '%s\n' "$out" | tail -n 20 | sed 's/%/%25/g' |
+              awk '{printf "%s%s", (NR>1?"%0A":""), $0}')
+            echo "::error title=make bridge failed (exit $status)::$reason"
+          fi
+          exit $status
+
+      # `obj-drift-control` and `w5-resample-drift-control` run gates too, so the
+      # same kernel binary the read-only job builds is needed here.
+      - name: build logos (kernel gate binary)
+        run: cargo build --release --manifest-path ../unfer/Cargo.toml -p logos
+
+      - name: make test-drift-serial (tree-moving controls)
+        id: drift
+        timeout-minutes: 150
+        run: |
+          set +e
+          mkdir -p drift-logs/w3
+          start=$(date +%s)
+          printf '%s\t%s\t%s\t%s\n' "$start" "$GITHUB_SHA" \
+            "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" >drift-logs/step-start.tsv
+          export W3_DRIFT_LOGS="$PWD/drift-logs/w3"
+          out=$(nix develop -c bash -c 'export UNFER_LOGOS_BIN=$PWD/../unfer/target/release/logos; make test-drift-serial' 2>&1)
+          status=$?
+          printf '%s\n' "$out"
+          if [ $status -ne 0 ]; then
+            fails=$(printf '%s\n' "$out" | grep -E '(^|[[:space:]])[Ff][Aa][Ii][Ll]' | tail -n 40)
+            context=$(printf '%s\n' "$out" | grep -E '^(--- |.*W5: )' | tail -n 20)
+            tail_lines=$(printf '%s\n' "$out" | tail -n 25)
+            reason=$( {
+                printf '%s\n' '---- fail ----' "$fails"
+                printf '%s\n' '---- cause ----' "$context"
+                printf '%s\n' '---- tail ----' "$tail_lines"
+              } | sed 's/%/%25/g' |
+              awk '{printf "%s%s", (NR>1?"%0A":""), $0}')
+            echo "::error title=make test-drift-serial failed (exit $status)::$reason"
+          fi
+          wall=$(( $(date +%s) - start ))
+          outcome=success
+          note='serial half: green'
+          if [ $status -ne 0 ]; then outcome=failed; note='serial half: the step failed; see the annotations'; fi
+          printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+            "$(date -u -d "@$start" +%F)" "${GITHUB_SHA:0:9}" "$GITHUB_RUN_ID" \
+            "$GITHUB_RUN_ATTEMPT" "$outcome" "$wall" "$note" \
+            >>docs/data/w3/nightly-drift-clocks.tsv
+          echo "drift step (serial half): $outcome in ${wall}s — appended to docs/data/w3/nightly-drift-clocks.tsv"
+          exit $status
+
+      - name: record the serial step's wall clock (failure or timeout)
+        if: failure() && steps.drift.outcome == 'failure'
+        run: |
+          set +e
+          [ -f drift-logs/step-start.tsv ] || exit 0
+          IFS=$'\t' read -r start rev run attempt <drift-logs/step-start.tsv
+          awk -F'\t' -v r="$run" -v a="$attempt" \
+            '$3==r && $4==a {found=1} END{exit !found}' \
+            docs/data/w3/nightly-drift-clocks.tsv && exit 0
+          wall=$(( $(date +%s) - start ))
+          printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+            "$(date -u -d "@$start" +%F)" "${rev:0:9}" "$run" "$attempt" \
+            timed-out "$wall" 'serial half: step bound hit; the sweep did not finish' \
+            >>docs/data/w3/nightly-drift-clocks.tsv
+          echo "drift step (serial half): timed out after ${wall}s"
+
+      - name: upload serial drift logs and measured clock
+        if: failure() && steps.drift.outcome == 'failure'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # actions/upload-artifact@v4
+        with:
+          name: nightly-drift-serial-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
             drift-logs/
             docs/data/w3/nightly-drift-clocks.tsv

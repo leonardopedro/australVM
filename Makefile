@@ -321,9 +321,19 @@ lint:
 	  cargo fmt --manifest-path safestos/cranelift/Cargo.toml -- --check; \
 	  echo "--- lint clean: clippy -D warnings and fmt --check (safestos/cranelift)"'
 
-.PHONY: drift-controls
-drift-controls: | check-bridge-fresh stage-bridge
-	@echo "--- drift controls: one full gate run each, $(DRIFT_JOBS) at a time"
+# The sweep in two halves, which is also how the nightly runs it: the parallel
+# half (the w3 cases, then the read-only controls) and the serial half (the
+# three controls that move the root bridge copy aside or edit the tree and
+# rebuild). The split is a measurement, not a preference: a red anywhere in the
+# parallel half used to end this recipe before the serial controls started, and
+# both 2026-12 runs did exactly that — `48845272438` at 18194 s on
+# `w5-arch-gap-control`, `48945714629` at 13373 s on
+# `egison-conformance-drift-control` — so neither serial control has ever run in
+# CI. As separate jobs each half gets its own step bound and neither can starve
+# the other; `drift-controls` still runs both, in order, for a local sweep.
+.PHONY: drift-parallel
+drift-parallel: | check-bridge-fresh stage-bridge
+	@echo "--- drift controls: the parallel half, one full gate run each, $(DRIFT_JOBS) at a time"
 	@bash scripts/w3-drift-controls -j $(DRIFT_JOBS) all
 # Each read-only control reports through this wrapper so the parallel half names
 # its verdicts: without it a failure here was only xargs' `Error 123`, which is
@@ -350,6 +360,9 @@ drift-controls: | check-bridge-fresh stage-bridge
 	        echo "[FAIL] {} exited $$rc" >&2; rm -f "$$log"; exit 1; \
 	      fi; \
 	      rm -f "$$log"'
+
+.PHONY: drift-serial
+drift-serial: | check-bridge-fresh stage-bridge
 	@echo "--- scripts/w5-resample-drift-control (holds the root bridge copy aside: serial)"
 	@bash scripts/w5-resample-drift-control
 	@echo "--- scripts/obj-drift-control (edits the tree, rebuilds: serial)"
@@ -371,6 +384,14 @@ drift-controls: | check-bridge-fresh stage-bridge
 	@echo "--- scripts/subst-obligation-drift-control (edits the tree, rebuilds: serial)"
 	@bash scripts/subst-obligation-drift-control
 
+# Both halves, the order `make test-drift` has always used. A recipe that only
+# recursed would lose the prerequisite check on the sub-makes' behalf, so the
+# guard stays here too.
+.PHONY: drift-controls
+drift-controls: | check-bridge-fresh stage-bridge
+	@$(MAKE) --no-print-directory drift-parallel
+	@$(MAKE) --no-print-directory drift-serial
+
 # ── Drift controls in both shells ───────────────────────────────────────────
 # `drift-controls` runs in whatever shell it is invoked from, and one of its
 # cases — `liquid-golden` — needs why3, which `.#ocaml` does not carry. That case
@@ -381,10 +402,12 @@ drift-controls: | check-bridge-fresh stage-bridge
 # build (see AGENTS.md) gets the `[gap]` line and its reason, never a green.
 # The case is required to report `holds`, not merely to exit 0, because the
 # runner exits 0 for a case it skipped — the same `[gap]` this target exists to
-# remove would otherwise read as a pass.
-.PHONY: drift-controls-all
-drift-controls-all: | check-bridge-fresh stage-bridge
-	@$(MAKE) --no-print-directory drift-controls
+# remove would otherwise read as a pass. It is a target of its own so the split
+# halves can both fold it in: `liquid-golden` is a w3 case, so it rides with the
+# parallel half in CI and must not be lost when the serial half moves to its own
+# job.
+.PHONY: liquid-golden-check
+liquid-golden-check:
 	@if command -v why3 >/dev/null 2>&1; then \
 	  echo "liquid-golden: covered by the sweep above (this shell carries why3)"; \
 	elif ! command -v nix >/dev/null 2>&1; then \
@@ -398,6 +421,18 @@ drift-controls-all: | check-bridge-fresh stage-bridge
 	  printf '%s\n' "$$out" | grep -q "  holds" \
 	    || { echo "liquid-golden: FAIL the case did not report holding" >&2; exit 1; }; \
 	fi
+
+.PHONY: drift-controls-all
+drift-controls-all: | check-bridge-fresh stage-bridge
+	@$(MAKE) --no-print-directory drift-controls
+	@$(MAKE) --no-print-directory liquid-golden-check
+
+# The parallel half with the prover case folded in, which is what the nightly's
+# read-only job runs.
+.PHONY: drift-parallel-all
+drift-parallel-all: | check-bridge-fresh stage-bridge
+	@$(MAKE) --no-print-directory drift-parallel
+	@$(MAKE) --no-print-directory liquid-golden-check
 
 # ── The tree lock ───────────────────────────────────────────────────────────
 # `make test-drift` runs controls that patch the tree in place (obj-drift-control
@@ -473,6 +508,23 @@ test-drift:
 
 .PHONY: test-drift-locked
 test-drift-locked: live-erased $(BIN) drift-controls-all | check-bridge-fresh stage-bridge
+
+# One half each, for the two nightly jobs. `live-erased` rides with the parallel
+# half (it is quick and needs no rebuild), so the halves together still run
+# everything `make test-drift` runs.
+.PHONY: test-drift-parallel
+test-drift-parallel:
+	@flock --timeout 3600 $(TREE_LOCK) $(MAKE) --no-print-directory test-drift-parallel-locked
+
+.PHONY: test-drift-parallel-locked
+test-drift-parallel-locked: live-erased $(BIN) drift-parallel-all | check-bridge-fresh stage-bridge
+
+.PHONY: test-drift-serial
+test-drift-serial:
+	@flock --timeout 3600 $(TREE_LOCK) $(MAKE) --no-print-directory test-drift-serial-locked
+
+.PHONY: test-drift-serial-locked
+test-drift-serial-locked: $(BIN) drift-serial | check-bridge-fresh stage-bridge
 
 # Both halves, in the order `make test` used to run them.
 .PHONY: test-all
