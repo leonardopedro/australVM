@@ -343,6 +343,12 @@ let static_tiles : (string, RegTile.tile) Hashtbl.t = Hashtbl.create 8
    the lowering declines that one embed rather than calling `au_calloc`. *)
 let tile_temps : (string, RegTile.tile) Hashtbl.t = Hashtbl.create 8
 
+(* The allocator monomorphs of the module being compiled (`Memory.allocateBuffer`
+   and any function with its shape), from {!RegTile.allocators_of_decls}. Set
+   once per `compile_module_cps`; empty means only an in-function `au_calloc`
+   can anchor a tile. *)
+let tile_allocators : RegTile.allocators ref = ref []
+
 (* One CPS variable per element, in the calling convention. *)
 let tile_var (tile: RegTile.tile) (index: int) : string =
   Printf.sprintf "__tile_%s_%d" tile.RegTile.t_name index
@@ -1913,7 +1919,7 @@ let rec convert_stmt (stmt: Mt.mstmt): CpsGen.cps_stmt =
            Assign (ident_string (original_name q), narrow_float_literal (local_type q) src))
   | Mt.MInitialAssign (q, src)
     when (match Hashtbl.find_opt static_tiles (ident_string (original_name q)) with
-          | Some _ -> RegTile.tile_alloc src <> None
+          | Some _ -> RegTile.tile_alloc ~allocators:!tile_allocators src <> None
           | None -> false) ->
       (* The buffer this would allocate was recognized as a static tile: its
          elements are the registers, so there is nothing to allocate and
@@ -2249,7 +2255,7 @@ let prepare_tiles (body: Mt.mstmt) : unit =
       (fun (tile: RegTile.tile) ->
         Hashtbl.replace static_tiles tile.RegTile.t_name tile;
         Hashtbl.replace tile_temps tile.RegTile.t_tmp tile)
-      (RegTile.tiles body)
+      (RegTile.tiles ~allocators:!tile_allocators body)
 
 let register_owned_parameters (key: string)
     (params: Mt.mvalue_parameter list): unit =
@@ -2381,6 +2387,10 @@ let compile_module_cps (mono_module: Mt.mono_module): (CpsGen.function_def list 
   | Mt.MonoModule (name, decls) ->
       (* U15: union layouts must be known before the foreign pass classifies an
          `Option` result, regardless of where the union declaration sits. *)
+      (* The allocator monomorphs first: a `var t := allocateBuffer(4)` is a tile
+         only if the walk can see the callee's `au_calloc`, and every declaration
+         below is converted under the same table. *)
+      tile_allocators := RegTile.allocators_of_decls decls;
       List.iter
         (function
           | Mt.MUnionMonomorph (id, cases) ->

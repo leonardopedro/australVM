@@ -68,8 +68,9 @@ jobs:
         run: |
           nix develop -c bash -c 'export LD_LIBRARY_PATH=$PWD/safestos/cranelift/target/release; python3 concat_builtins.py && dune runtest'
       # UL5 (docs/UL5_REFINEMENT.md §8): a rows file is what the build walked, so
-      # the five committed instances (`Tiles`, `LoopRows`, `Release`, `Erasure`,
-      # `Enclosure`) are re-derived here rather than trusted.
+      # the seven committed instances (`Tiles`, `LoopRows`, `Release`, `Erasure`,
+      # `Enclosure`, `Symbolic`, `Undeclared` — the last one a host that declared
+      # no `StepMax`/`StackMax`) are re-derived here rather than trusted.
       # The suite writes the rows it measured (`AUSTRAL_REFINEMENT_ROWS_DIR`),
       # `diff` catches a figure that moved, and `refinement-ledger-rows check`
       # re-states the MM0 instance from those same rows — so a re-pin that updated
@@ -82,9 +83,9 @@ jobs:
             export LD_LIBRARY_PATH=$PWD/safestos/cranelift/target/release; \
             dune build test/CpsLoopLoweringTest.exe; \
             rows=$(mktemp -d); \
-            AUSTRAL_REFINEMENT_ROWS_DIR=$rows AUSTRAL_COMPILER_ARENA=4096 \
+            AUSTRAL_REFINEMENT_ROWS_DIR=$rows \
               ./_build/default/test/CpsLoopLoweringTest.exe; \
-            for group in Tiles LoopRows Release Erasure Enclosure; do \
+            for group in Tiles LoopRows Release Erasure Enclosure Symbolic Undeclared; do \
               diff -u mm0/rows/$group.json $rows/$group.json; \
               python3 scripts/refinement-ledger-rows check --rows=$rows/$group.json; \
             done'

@@ -27,6 +27,7 @@ order is required to be a lattice:
 | `ujoin_ub_l`, `ujoin_ub_r` | each argument is below `join x y` |
 | `ujoin_lub` | `join x y` is below any common upper bound |
 | `uzero_le` | `uzero` is below every word |
+| `ule_trans` | `x <= y` and `y <= z` imply `x <= z` (the placement plan's ceiling step, UL6) |
 
 `ueq` is equality with reflexivity, symmetry, transitivity and the one
 rewriting rule the clamp proof uses (`ueq_sub_le`).

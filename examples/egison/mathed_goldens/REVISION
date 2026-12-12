@@ -1,0 +1,19 @@
+# velysterm editor-rule goldens (copied)
+
+These five fixtures are the T5/T8 request/response pairs from
+
+    ../velysterm/tools/mathed_rules/tests/
+
+Copied verbatim (byte-identical) at:
+
+| field | value |
+| --- | --- |
+| velysterm revision | `d21e008a52bb61bc4d471898f7fd198ce89db5ed` |
+| last commit touching the fixtures | `c3ea2c65b6689adde3701b0886016cfde99b8eea` (2026-09-05, "T8: egison rule engine grows up — assoc/distrib/select-pattern ops") |
+| source binary | `tools/mathed_rules/haskell/MathedRules.hs` |
+
+`scripts/mathed-replay` replays each one through
+`examples/egison/MathedAdapter` and compares the response bytes. When the
+sibling checkout is present the replay also re-checks these copies against it
+byte-for-byte and prints that checkout's current revision, so a copy that
+drifted from upstream fails instead of passing on its own copy of the answer.

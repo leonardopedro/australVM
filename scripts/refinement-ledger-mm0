@@ -30,14 +30,16 @@ WHAT IS STATED.
     edge declared (`lo`, `hi`). P5's claim at the row level is their arithmetic
     consequence — the enclosure is non-empty, and a non-negative range holds a
     non-negative value — not a proof about `au_f64_*`, which is the edge's.
-  * Every pass's row reports the bytes its own walk allocates (`arena`), against
-    the declared `CompilerArena` (`arena_cap`). P6's claim at the row level is
-    the `E6009` shape: a host budget that covers the passes *charged together*
-    covers each of them (`arena p + arena q <= arena_cap => arena p <=
-    arena_cap`), so the compiler is subject to the bound it imposes on the
-    programs it admits.
+  * Every pass's row reports the bytes its own walk allocates (`arena`) against
+    the declared `CompilerArena` (`arena_cap`), the steps that walk took
+    (`pass_steps`) against the declared `StepMax`, and how deep it recursed
+    (`depth`) against the declared `StackMax`. P6's claim at the row level is
+    the `E6009` shape each time: a host budget that covers the passes *charged
+    together* covers each of them, and a `StepMax` that covers the walk and a
+    loop's measure covers both — so the compiler is subject to every bound it
+    imposes on the programs it admits.
 
-WHAT IS PROVED (14 theorems, 0 sorry).
+WHAT IS PROVED (18 theorems, 0 sorry).
 
   p2_a_settled_row_has_one_target_edge   settled ⇒ one target edge
   p2_the_row_pairs_its_edges             the row's edges and uses are the same
@@ -57,6 +59,12 @@ WHAT IS PROVED (14 theorems, 0 sorry).
   p6_a_pass_in_a_shared_arena_fits       a shared budget bounds the first pass
   p6_the_second_pass_fits_too            … and the second one
   p6_the_declared_arena_is_not_negative  the declared `CompilerArena` is >= 0
+  p6_a_pass_fits_the_step_bound          a StepMax over the walk and a loop
+                                         bounds the walk
+  p6_the_loop_fits_the_step_bound        … and the loop
+  p6_a_pass_fits_the_stack_bound         a StackMax over two nested walks
+                                         bounds the outer one
+  p6_the_declared_stack_is_not_negative  the declared `StackMax` is >= 0
 
 WHAT IS ASSUMED, AND WHY. MM0 has no arithmetic, so `Idx` is uninterpreted and
 `plus`/`ieq`/`le` are uninterpreted terms. `ieq` gets reflexivity, symmetry,
@@ -134,10 +142,13 @@ HEADER = """\
 --   range is non-empty and holds its value.
 --
 --   P6 (compiler self-bound). Every pass's row reports the bytes its own walk
---   allocates against the declared `CompilerArena`; a budget that covers the
---   passes charged together covers each of them.
+--   allocates against the declared `CompilerArena`, the steps it took against
+--   the declared `StepMax`, and the depth it recursed to against the declared
+--   `StackMax`; a budget that covers the passes charged together covers each of
+--   them, and the compiler's `StepMax` is the same one a program's loop is
+--   bounded by (N10).
 --
--- WHAT IS PROVED (14 theorems, 0 sorry) — see the `.mm1` for the table.
+-- WHAT IS PROVED (18 theorems, 0 sorry) — see the `.mm1` for the table.
 --
 -- WHAT IS ASSUMED, AND WHY. MM0 has no arithmetic: `Idx` is uninterpreted, and
 -- `plus`/`ieq`/`le` are uninterpreted terms, so the profile's laws arrive as
@@ -187,10 +198,17 @@ term edges (r: Row): Idx;
 term off (r: Row): Idx;
 term len (r: Row): Idx;
 term extent (b: Row): Idx;
--- P6's figures: the bytes the pass's own walk allocates, and the declared
--- `CompilerArena` the host profile gives it.
+-- P6's figures: the bytes the pass's own walk allocates, the declared
+-- `CompilerArena` the host profile gives it, the steps that walk took and the
+-- depth it recursed to, against the declared `StackMax`. The compiler's own
+-- `StepMax` is P1's `step_max`: N10 says the compiler stays inside the same
+-- bound it enforces on the programs it admits, so there is one declared budget,
+-- not two.
 term arena (p: Row): Idx;
 term arena_cap: Idx;
+term pass_steps (p: Row): Idx;
+term depth (p: Row): Idx;
+term stack_max: Idx;
 -- P1's figures: the iterations a loop row took, the measure the source's
 -- totality check gave it, and the declared `StepMax` every lowering must reach
 -- `Return` within.
@@ -354,6 +372,26 @@ THEOREMS = {
         "(le_trans (le_plus_right) (h))"),
     "p6_the_declared_arena_is_not_negative": (
         "", "$ le zero arena_cap $", "(le_zero)"),
+    # P6's other two figures. A `StepMax` that covers the compiler's walk and a
+    # loop's measure covers each of them, so a pass and a program it admits are
+    # bounded by the same declared figure; a `StackMax` covering two nested walks
+    # bounds each. Both are the arena's shape because both are the same budget
+    # claim, and both are stated so the compiler cannot escape a bound it
+    # imposes.
+    "p6_a_pass_fits_the_step_bound": (
+        "(p q: Row) (h: $ le (plus (pass_steps p) (measure q)) step_max $)",
+        "$ le (pass_steps p) step_max $",
+        "(le_trans (le_plus_left) (h))"),
+    "p6_the_loop_fits_the_step_bound": (
+        "(p q: Row) (h: $ le (plus (pass_steps p) (measure q)) step_max $)",
+        "$ le (measure q) step_max $",
+        "(le_trans (le_plus_right) (h))"),
+    "p6_a_pass_fits_the_stack_bound": (
+        "(p q: Row) (h: $ le (plus (depth p) (depth q)) stack_max $)",
+        "$ le (depth p) stack_max $",
+        "(le_trans (le_plus_left) (h))"),
+    "p6_the_declared_stack_is_not_negative": (
+        "", "$ le zero stack_max $", "(le_zero)"),
 }
 
 AXIOMS = [
@@ -376,7 +414,7 @@ MM1_HEADER = """\
 -- this file. `mm0-c` checks these proofs against the specification on every run
 -- that compiles them, so the statements and their proofs cannot disagree.
 --
--- WHAT IS PROVED (14 theorems, 0 sorry):
+-- WHAT IS PROVED (18 theorems, 0 sorry):
 --
 --   p2_a_settled_row_has_one_target_edge   a settled row emits one target edge
 --   p2_the_row_pairs_its_edges             the row's edges and uses are one count
@@ -392,6 +430,12 @@ MM1_HEADER = """\
 --   p6_a_pass_in_a_shared_arena_fits       a shared budget bounds the first pass
 --   p6_the_second_pass_fits_too            … and the second one
 --   p6_the_declared_arena_is_not_negative  the declared `CompilerArena` is >= 0
+--   p6_a_pass_fits_the_step_bound          a StepMax over a pass and a loop
+--                                          bounds the pass's own walk
+--   p6_the_loop_fits_the_step_bound        … and the loop's measure
+--   p6_a_pass_fits_the_stack_bound         a StackMax over two nested walks
+--                                          bounds the outer one
+--   p6_the_declared_stack_is_not_negative  the declared `StackMax` is >= 0
 --
 -- Every proof is one premise or two composed by `ieq_trans`, which is what the
 -- declarations allow: `ieq` is an equivalence with congruence in `plus`, and

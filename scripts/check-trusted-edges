@@ -32,8 +32,14 @@ import sys
 AVM = pathlib.Path(__file__).resolve().parent.parent
 EDGES = AVM / "mm0" / "trusted_edges.json"
 ROWS = AVM / "mm0" / "rows"
+TRANSFER = AVM / "mm0" / "proof_chain" / "transfer.mm0"
 
-KINDS = {"pass_emission", "native_bridge", "driver", "kernel_abi", "runtime"}
+KINDS = {"pass_emission", "native_bridge", "driver", "kernel_abi", "runtime",
+         "lowering"}
+# The line a certificate uses to bind a trusted edge to the theorem whose
+# premise it is; `mm0/proof_chain/transfer.mm0` is where UL6's two live.
+MARKER = re.compile(r"^-- edge: ([a-z][a-z0-9_.]*) theorem: ([a-z][a-z0-9_]*)$",
+                    re.M)
 REQUIRED = ("id", "kind", "statement", "producers", "artifact", "consumer",
             "checker", "checked", "unchecked")
 ID_SHAPE = re.compile(r"^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+$")
@@ -107,6 +113,40 @@ def check_origins(edges: dict) -> None:
                            f"{rows_file.name}: {value!r}")
 
 
+def check_lowering_edges(edges: dict, text: str | None = None) -> None:
+    """A `lowering` edge and the certificate that consumes it must agree.
+
+    The transfer layer states its premise as a hypothesis, so the id here and
+    the theorem there are two halves of one claim: an edge declared here that
+    no certificate names is a bound nobody transfers, and a marker naming an
+    undeclared id is a certificate leaning on a producer the file does not
+    record.
+    """
+    if text is None:
+        # A deleted certificate is a refusal, not a traceback: an edge whose
+        # consumer has been removed is exactly the drift this rule is for.
+        try:
+            text = TRANSFER.read_text()
+        except OSError:
+            raise EdgeError(
+                f"{TRANSFER} is missing, so no lowering edge can name the "
+                "theorem that consumes it") from None
+    lowering = {i: e for i, e in edges.items() if e["kind"] == "lowering"}
+    markers = {m.group(1): m.group(2) for m in MARKER.finditer(text)}
+    only_model = sorted(set(lowering) - set(markers))
+    only_cert = sorted(set(markers) - set(lowering))
+    if only_model or only_cert:
+        raise EdgeError(
+            "the lowering edges and mm0/proof_chain/transfer.mm0 do not name "
+            f"the same set: only in trusted_edges.json {only_model}, only in the "
+            f"certificate {only_cert}")
+    for ident, theorem in sorted(markers.items()):
+        if not re.search(rf"^(pub )?theorem {re.escape(theorem)}\b", text, re.M):
+            raise EdgeError(
+                f"{ident}: the certificate names `{theorem}` as its consumer, and "
+                "transfer.mm0 does not state it")
+
+
 def check(document: dict) -> None:
     if document.get("schema") != 1:
         raise EdgeError(f"schema is {document.get('schema')!r}, not 1")
@@ -130,6 +170,7 @@ def check(document: dict) -> None:
             f"the pass_emission edge's artifact is {artifact!r}, not 'mm0/rows': "
             "the edge has to name the rows the gate actually checks")
     check_origins(seen)
+    check_lowering_edges(seen)
 
 
 def mutate(base: dict, mutate):
@@ -210,7 +251,42 @@ def selftest(base: dict) -> int:
             print(f"[FAIL] selftest: the gate accepted {what}")
         except EdgeError:
             refused += 1
-    expected = len(cases) + len(origin_cases)
+    # The lowering-edge cross-check, exercised directly: the certificate and
+    # the model must name the same set, and a marker must point at a theorem
+    # the certificate actually states.
+    low_base = {"ul6.probe": {"id": "ul6.probe", "kind": "lowering"}}
+    good_text = ("theorem probe_transfer (x: u32): Prop;\n"
+                 "-- edge: ul6.probe theorem: probe_transfer\n")
+    try:
+        check_lowering_edges(low_base, good_text)
+    except EdgeError as why:
+        print(f"[FAIL] selftest: the gate refused a well-formed lowering edge: {why}")
+    lowering_cases = {
+        "a lowering edge no certificate names": (
+            low_base, "theorem probe_transfer (x: u32): Prop;\n"),
+        "a certificate marker with no declared edge": (
+            {"ul6.other": {"id": "ul6.other", "kind": "driver"}}, good_text),
+        "a marker naming a theorem the certificate lacks": (
+            low_base, "-- edge: ul6.probe theorem: probe_transfer\n"),
+    }
+    for what, (edges, text) in lowering_cases.items():
+        try:
+            check_lowering_edges(edges, text)
+            print(f"[FAIL] selftest: the gate accepted {what}")
+        except EdgeError:
+            refused += 1
+    # … and a deleted certificate is a refusal, not a traceback.
+    global TRANSFER
+    real = TRANSFER
+    TRANSFER = pathlib.Path("/nonexistent/transfer.mm0")
+    try:
+        check_lowering_edges({"ul6.probe": {"id": "ul6.probe", "kind": "lowering"}})
+        print("[FAIL] selftest: the gate accepted a deleted certificate")
+    except EdgeError:
+        refused += 1
+    finally:
+        TRANSFER = real
+    expected = len(cases) + len(origin_cases) + len(lowering_cases) + 1
     if refused != expected:
         print(f"[FAIL] selftest: {refused}/{expected} bad file(s) refused")
         return 1

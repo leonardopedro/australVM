@@ -1,0 +1,14 @@
+--
+-- PLAN_egison.md's E5 set workload: pairs over the set's distinct values, with
+-- the same set selected twice so the same position may be chosen again, plus a
+-- repeated-value target that must behave as its distinct values.
+--
+-- SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+module Example.EgisonBenchSet is
+    function bs_pairs_100(): Int64;
+    function bs_pairs_200(): Int64;
+    function bs_repeat_400(): Int64;
+
+    --- Target construction only.
+    function bs_setup_200(): Int64;
+end module.

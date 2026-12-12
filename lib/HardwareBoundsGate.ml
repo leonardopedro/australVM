@@ -92,10 +92,12 @@ let new_walk () =
 
 (* The declaration's tiles, installed before its body is walked. A tile's
    elements are CPS variables, so the pointer itself places no word — reporting
-   both would charge the buffer to memory it does not occupy. *)
-let set_tiles (w: walk) (body: mstmt) : unit =
+   both would charge the buffer to memory it does not occupy. `allocators` is
+   the module's allocator monomorphs, so a `Memory.allocateBuffer(n)` buffer and
+   the CPS lowering's own tile set agree about what stays resident. *)
+let set_tiles ?(allocators = []) (w: walk) (body: mstmt) : unit =
   Hashtbl.reset w.tiles;
-  let tiles = RegTile.tiles body in
+  let tiles = RegTile.tiles ~allocators body in
   List.iter (fun (tile: RegTile.tile) -> Hashtbl.replace w.tiles tile.RegTile.t_name tile) tiles;
   w.regs <- List.rev_append tiles w.regs
 
@@ -227,6 +229,60 @@ let json_of_placement (p: placement) : Yojson.Basic.t =
       ("first", `Int p.p_first);
       ("last", `Int p.p_last) ]
 
+(* ── P6's other two figures ─────────────────────────────────────────────────
+   The arena is not the only bound a pass has: N10 says the compiler stays
+   inside the same `StepMax` it enforces on the programs it admits, and its own
+   recursion is what a `StackMax` bounds. Both figures are properties of the
+   declaration before the lowering, so they are read here, from the AST the walk
+   itself recurses into — `steps` is the walk's own node count (the plan's
+   `arena_bytes / ARENA_PER_NODE`), and `depth` is the deepest nesting of the
+   declaration's statement/expression tree. *)
+let rec expr_depth (e: mexpr) : int =
+  match e with
+  | MNilConstant | MBoolConstant _ | MIntConstant _ | MFloatConstant _
+  | MStringConstant _ | MConstVar _ | MParamVar _ | MGenericFunVar _
+  | MConcreteFunVar _ | MLocalVar _ | MTemporary _ | MSizeOf _ ->
+      1
+  | MDeref inner | MCast (inner, _) | MNegation inner | MTypecast (inner, _) ->
+      1 + expr_depth inner
+  | MArrayIndex (base, index, _) | MSpanIndex (base, index, _) ->
+      1 + max (expr_depth base) (expr_depth index)
+  | MComparison (_, left, right) | MConjunction (left, right)
+  | MDisjunction (left, right) ->
+      1 + max (expr_depth left) (expr_depth right)
+  | MIfExpression (condition, then_value, else_value) ->
+      1 + max (expr_depth condition) (max (expr_depth then_value) (expr_depth else_value))
+  | MRecordConstructor (_, fields) | MUnionConstructor (_, _, fields) ->
+      1 + List.fold_left (fun n (_, field) -> max n (expr_depth field)) 0 fields
+  | MConcreteFuncall (_, _, args, _) | MGenericFuncall (_, args, _)
+  | MConcreteMethodCall (_, _, args, _) | MGenericMethodCall (_, _, args, _)
+  | MFptrCall (_, args, _) | MEmbed (_, _, args) ->
+      1 + List.fold_left (fun n arg -> max n (expr_depth arg)) 0 args
+  | MSlotAccessor (inner, _, _) | MPointerSlotAccessor (inner, _, _) ->
+      1 + expr_depth inner
+
+let rec stmt_depth (s: mstmt) : int =
+  match s with
+  | MSkip -> 1
+  | MReturn value | MDiscarding value | MAssignTmp (_, value) -> 1 + expr_depth value
+  | MAssign (left, right) -> 1 + max (expr_depth left) (expr_depth right)
+  | MAssignVar (_, value) | MInitialAssign (_, value) | MLetTmp (_, _, value) ->
+      1 + expr_depth value
+  | MLet (_, _, body) -> 1 + stmt_depth body
+  | MDestructure (_, value, body) -> 1 + max (expr_depth value) (stmt_depth body)
+  | MBlock (first, second) -> 1 + max (stmt_depth first) (stmt_depth second)
+  | MIf (condition, then_branch, else_branch) ->
+      1 + max (expr_depth condition) (max (stmt_depth then_branch) (stmt_depth else_branch))
+  | MWhile (condition, body) -> 1 + max (expr_depth condition) (stmt_depth body)
+  | MFor (_, from_value, to_value, body) ->
+      1 + max (expr_depth from_value) (max (expr_depth to_value) (stmt_depth body))
+  | MCase (scrutinee, whens, _default) ->
+      1 + max (expr_depth scrutinee)
+            (List.fold_left
+               (fun n (MTypedWhen (_, _, branch)) -> max n (stmt_depth branch))
+               0 whens)
+  | MBorrow { body; _ } -> 1 + stmt_depth body
+
 (* The placement plan the Rust pass reads: the placements this walk found, the
    lane the build declared, and the step numbers of its loops. `seams` is empty
    on purpose — the plan claims *which* loops are steps, the lane's hops are
@@ -236,15 +292,16 @@ let json_of_placement (p: placement) : Yojson.Basic.t =
    what a body with no recognized tile really does. *)
 let plan_json ?(lane = "emit") (MonoModule (module_name, decls) : mono_module) : string =
   let w = new_walk () in
+  let allocators = RegTile.allocators_of_decls decls in
   List.iter
     (fun decl ->
       match decl with
       | MFunction (_, _name, params, _rt, body) ->
-          set_tiles w body;
+          set_tiles ~allocators w body;
           let last = walk_stmt w body in
           List.iter (fun param -> place_param w param ~last) params
       | MFunctionMonomorph (id, params, _rt, body) ->
-          set_tiles w body;
+          set_tiles ~allocators w body;
           let last = walk_stmt w body in
           let name = mono_label id in
           List.iter
@@ -252,7 +309,7 @@ let plan_json ?(lane = "emit") (MonoModule (module_name, decls) : mono_module) :
               place w ("param " ^ ident_string param ^ "@" ^ name) ~first:1 ~last:(last + 1))
             params
       | MMethodMonomorph (id, params, _rt, body) ->
-          set_tiles w body;
+          set_tiles ~allocators w body;
           let last = walk_stmt w body in
           let name = mono_label id in
           List.iter
@@ -268,6 +325,19 @@ let plan_json ?(lane = "emit") (MonoModule (module_name, decls) : mono_module) :
     decls;
   let placements = List.rev_map json_of_placement w.out in
   let step_loops = List.rev_map (fun step -> `Int step) w.loops in
+  (* P6's step and stack figures, taken from the same declarations the walk
+     visited: the walk's node count, and the deepest declaration's nesting. *)
+  let steps = w.nodes in
+  let depth =
+    List.fold_left
+      (fun deepest decl ->
+        match decl with
+        | MFunction (_, _, _, _, body) | MFunctionMonomorph (_, _, _, body)
+        | MMethodMonomorph (_, _, _, body) ->
+            max deepest (stmt_depth body)
+        | _ -> deepest)
+      0 decls
+  in
   Yojson.Basic.to_string
     (`Assoc
       [ ("module", `String (mod_name_string module_name));
@@ -276,7 +346,9 @@ let plan_json ?(lane = "emit") (MonoModule (module_name, decls) : mono_module) :
         ("placements", `List placements);
         ("seams", `List []);
         ("registers", `List (List.rev_map json_of_tile w.regs));
-        ("arena_bytes", `Int (w.nodes * arena_per_node)) ])
+        ("arena_bytes", `Int (w.nodes * arena_per_node));
+        ("steps", `Int steps);
+        ("depth", `Int depth) ])
 
 (* ── UL5's refinement rows ─────────────────────────────────────────────────
    `docs/UL5_REFINEMENT.md` §8 says the relation reaches MM0 as a *ledger*: one
@@ -302,7 +374,8 @@ let dtype_bytes = function
   | "i8" | "i4" | "fp4" -> 1
   | _ -> 1
 
-let refinement_rows_json ?compiler_arena (mono: mono_module) : Yojson.Basic.t =
+let refinement_rows_json ?compiler_arena ?step_max ?stack_max (mono: mono_module)
+    : Yojson.Basic.t =
   let plan = Yojson.Basic.from_string (plan_json mono) in
   let placement key = match plan with `Assoc fields -> List.assoc_opt key fields | _ -> None in
   let ints = function `List items -> List.filter_map (function `Int n -> Some n | _ -> None) items | _ -> [] in
@@ -339,6 +412,8 @@ let refinement_rows_json ?compiler_arena (mono: mono_module) : Yojson.Basic.t =
   in
   let lane = match placement "lane" with Some (`String l) -> l | _ -> "emit" in
   let arena = match placement "arena_bytes" with Some (`Int n) -> n | _ -> 0 in
+  let steps = match placement "steps" with Some (`Int n) -> n | _ -> 0 in
+  let depth = match placement "depth" with Some (`Int n) -> n | _ -> 0 in
   (* The monomorphic tree's own loop count. The CPS walk in `RefinementRows`
      counts the `While`s the lowering emitted, so it cannot notice a `for`/`while`
      the lowering never emitted: that build reports one fewer subject and every
@@ -358,7 +433,25 @@ let refinement_rows_json ?compiler_arena (mono: mono_module) : Yojson.Basic.t =
             ("pass", `String lane);
             ("bytes", `Int arena);
             ( "cap",
-              match compiler_arena with Some cap -> `Int cap | None -> `Null ) ] ) ]
+              match compiler_arena with Some cap -> `Int cap | None -> `Null );
+            ("steps", `Int steps);
+            (* `step_max`/`stack_max` are host figures like the arena; absent
+               means the host declared none, and the row says `null` rather
+               than inventing a budget. *)
+            ("step_max", match step_max with Some b -> `Int b | None -> `Null);
+            ("depth", `Int depth);
+            ("stack_max", match stack_max with Some b -> `Int b | None -> `Null) ] ) ]
+
+(* The host's declared P6 ceilings. All three are host figures, so an absent
+   one leaves `null` rather than a default: `scripts/refinement-ledger-rows`
+   then refuses to state that half instead of checking a budget nobody set. *)
+let declared_ceilings () : int option * int option * int option =
+  let read name =
+    match Sys.getenv_opt name with
+    | Some text -> int_of_string_opt (String.trim text)
+    | None -> None
+  in
+  (read "AUSTRAL_COMPILER_ARENA", read "AUSTRAL_STEP_MAX", read "AUSTRAL_STACK_MAX")
 
 let string_member key (json: Yojson.Basic.t) : string option =
   match json with
@@ -578,15 +671,12 @@ let gate ?(outdir = "") ?(pragmas : pragma list = []) (mono: mono_module)
        `scripts/refinement-ledger-rows` refuses to state P6 from it. *)
     (match Sys.getenv_opt "AUSTRAL_REFINEMENT_ROWS" with
      | Some path when String.trim path <> "" -> (
-         let arena =
-           match Sys.getenv_opt "AUSTRAL_COMPILER_ARENA" with
-           | Some text -> int_of_string_opt (String.trim text)
-           | None -> None
-         in
+         let (arena, step_max, stack_max) = declared_ceilings () in
          try
            let oc = open_out (String.trim path) in
            output_string oc
-             (Yojson.Basic.to_string (refinement_rows_json ?compiler_arena:arena mono));
+             (Yojson.Basic.to_string
+                (refinement_rows_json ?compiler_arena:arena ?step_max ?stack_max mono));
            close_out oc
          with _ -> ())
      | _ -> ());

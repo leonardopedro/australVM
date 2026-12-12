@@ -1,0 +1,265 @@
+-- PLAN_egison.md's E4: B9b's multiset consumers (Wick contractions, poker
+-- pairs, unordered pairs) over the library's multiset matcher.
+--
+-- `$x : $y : _` over an occurrence index is the multiset cons the Haskell
+-- oracle writes; the caller applies the residual rewrite (remove the two
+-- contracted operators, note whether the modes match) and the `nub` the plan
+-- keeps on the caller side.
+--
+-- SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+import Egison.Core (
+    Target,
+    Pair,
+    PairOf,
+    Verdict,
+    Found,
+    Done,
+    Limit,
+    allocate,
+    put,
+    get,
+    release
+);
+import Egison.Rules.MultisetPairs (
+    Cursor,
+    start,
+    advance,
+    finish
+);
+
+module body Example.EgisonFockPairsRunner is
+    function foldEvent(acc: Int64, value: Int64): Int64 is
+        var total: Int64 := acc * 131;
+        total := total - ((total / 1000000007) * 1000000007);
+        total := total + value;
+        total := total - ((total / 1000000007) * 1000000007);
+        return total;
+    end;
+
+    function codeOf(cell: Int64): Int64 is
+        return cell - ((cell / 64) * 64);
+    end;
+
+    function modeOf(cell: Int64): Int64 is
+        return codeOf(cell) / 2;
+    end;
+
+    function opOf(cell: Int64): Int64 is
+        let code: Int64 := codeOf(cell);
+        return code - ((code / 2) * 2);
+    end;
+
+    function copyCells(cells: Target, count: Index): Target is
+        var copy: Target := allocate(count);
+        var i: Index := 0;
+        while i < count do
+            put(copy, i, get(cells, i));
+            i := i + 1;
+        end while;
+        return copy;
+    end;
+
+    """
+    Append the codes of every operator except the two contracted positions,
+    in position order. Positions are stable here (nothing is removed from the
+    caller's target), so the residual string keeps its own order.
+    """
+    function emitRemaining(acc: Int64, cells: Target, count: Index, lo: Int64, hi: Int64): Int64 is
+        var out: Int64 := acc;
+        var i: Index := 0;
+        var seen: Int64 := 0;
+        while i < count do
+            if (seen = lo) or (seen = hi) then
+                skip;
+            else
+                out := foldEvent(out, codeOf(get(cells, i)));
+            end if;
+            seen := seen + 1;
+            i := i + 1;
+        end while;
+        return out;
+    end;
+
+    """
+    B9b's `wickContractions`: every ordered (Annihilate, Create) occurrence
+    pair, in multiset-cons order. A contraction appends its two positions,
+    its delta (1 when the modes match) and the residual codes.
+    """
+    function wick(cells: Target, count: Index): Int64 is
+        let probe: Target := copyCells(cells, count);
+        var cursor: Cursor := start(probe, count);
+        var acc: Int64 := 0;
+        var running: Bool := true;
+        while running do
+            let verdict: Verdict := advance(&!cursor);
+            case verdict of
+                when Found(value: Pair) do
+                    case value of
+                        when PairOf(left: Int64, right: Int64) do
+                            if (opOf(left) = 0) and (opOf(right) = 1) then
+                                let leftPos: Int64 := left / 64;
+                                let rightPos: Int64 := right / 64;
+                                var lo: Int64 := leftPos;
+                                var hi: Int64 := rightPos;
+                                if rightPos < leftPos then
+                                    lo := rightPos;
+                                    hi := leftPos;
+                                else
+                                    skip;
+                                end if;
+                                acc := foldEvent(acc, leftPos);
+                                acc := foldEvent(acc, rightPos);
+                                if modeOf(left) = modeOf(right) then
+                                    acc := foldEvent(acc, 1);
+                                else
+                                    acc := foldEvent(acc, 0);
+                                end if;
+                                acc := emitRemaining(acc, cells, count, lo, hi);
+                                acc := foldEvent(acc, 100);
+                            else
+                                skip;
+                            end if;
+                    end case;
+                when Done do
+                    running := false;
+                when Limit(code: Int64) do
+                    running := false;
+            end case;
+        end while;
+        finish(cursor);
+        return acc;
+    end;
+
+    """
+    B9b's `pokerHands`: the first ten `$x : $y : _` rows of a multiset hand,
+    before any caller-side deduplication.
+    """
+    function fp_poker(): Int64 is
+        var target: Target := allocate(5);
+        put(target, 0, 1 : Int64);
+        put(target, 1, 2 : Int64);
+        put(target, 2, 3 : Int64);
+        put(target, 3, 4 : Int64);
+        put(target, 4, 5 : Int64);
+        var cursor: Cursor := start(target, 5);
+        var acc: Int64 := 0;
+        var rows: Int64 := 0;
+        while rows < 10 do
+            let verdict: Verdict := advance(&!cursor);
+            case verdict of
+                when Found(value: Pair) do
+                    case value of
+                        when PairOf(left: Int64, right: Int64) do
+                            acc := foldEvent(acc, left);
+                            acc := foldEvent(acc, right);
+                    end case;
+                    rows := rows + 1;
+                when Done do
+                    rows := 10 : Int64;
+                when Limit(code: Int64) do
+                    rows := 10 : Int64;
+            end case;
+        end while;
+        finish(cursor);
+        return acc;
+    end;
+
+    """
+    B9b's `unorderedPairs [3,1,2,1]`: the multiset rows folded to
+    (min, max), then `nub` in first-occurrence order. The dedup table is the
+    caller's, not the matcher's.
+    """
+    function fp_unordered(): Int64 is
+        var target: Target := allocate(4);
+        put(target, 0, 3 : Int64);
+        put(target, 1, 1 : Int64);
+        put(target, 2, 2 : Int64);
+        put(target, 3, 1 : Int64);
+        var seen: Target := allocate(32);
+        var cursor: Cursor := start(target, 4);
+        var acc: Int64 := 0;
+        var pairs: Index := 0;
+        var running: Bool := true;
+        while running do
+            let verdict: Verdict := advance(&!cursor);
+            case verdict of
+                when Found(value: Pair) do
+                    case value of
+                        when PairOf(left: Int64, right: Int64) do
+                            var lo: Int64 := left;
+                            var hi: Int64 := right;
+                            if right < left then
+                                lo := right;
+                                hi := left;
+                            else
+                                skip;
+                            end if;
+                            var known: Bool := false;
+                            var k: Index := 0;
+                            while k < pairs do
+                                if (get(seen, k * 2) = lo) and (get(seen, (k * 2) + 1) = hi) then
+                                    known := true;
+                                else
+                                    skip;
+                                end if;
+                                k := k + 1;
+                            end while;
+                            if known then
+                                skip;
+                            else
+                                put(seen, pairs * 2, lo);
+                                put(seen, (pairs * 2) + 1, hi);
+                                pairs := pairs + 1;
+                                acc := foldEvent(acc, lo);
+                                acc := foldEvent(acc, hi);
+                            end if;
+                    end case;
+                when Done do
+                    running := false;
+                when Limit(code: Int64) do
+                    running := false;
+            end case;
+        end while;
+        finish(cursor);
+        release(seen);
+        return acc;
+    end;
+
+    """
+    Wick over B9b's hamiltonian `A1 C1 A2 C2`: three contractions, in the
+    order the multiset matcher yields them.
+    """
+    function fp_wick(): Int64 is
+        var target: Target := allocate(4);
+        put(target, 0, 2 : Int64);
+        put(target, 1, 67 : Int64);
+        put(target, 2, 132 : Int64);
+        put(target, 3, 197 : Int64);
+        return wick(target, 4);
+    end;
+
+    """
+    Wick over a single cross-mode pair, whose delta is 0.
+    """
+    function fp_wick_guard(): Int64 is
+        var target: Target := allocate(2);
+        put(target, 0, 2 : Int64);
+        put(target, 1, 69 : Int64);
+        return wick(target, 2);
+    end;
+
+    """
+    E5: exhaustive Wick contractions of the fixed six-operator string
+    `A1 C1 A2 C2 A3 C3`.
+    """
+    function fp_bench_wick(): Int64 is
+        var target: Target := allocate(6);
+        put(target, 0, 2 : Int64);
+        put(target, 1, 67 : Int64);
+        put(target, 2, 132 : Int64);
+        put(target, 3, 197 : Int64);
+        put(target, 4, 262 : Int64);
+        put(target, 5, 327 : Int64);
+        return wick(target, 6);
+    end;
+end module body.

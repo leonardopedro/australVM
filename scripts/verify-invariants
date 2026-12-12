@@ -378,9 +378,17 @@ check_py "Phase D: generated MM0/MM1 in sync with the pinned lean4export" \
 check "Phase D: gap_certificate pins its trust split (9 structural / 0 grounded)" \
     grep -q -- '-- trust-split: structural=9 grounded=0 certificates=9' \
     "$_mm0/gap_certificate.mm0"
-check "Phase D: layout_certificate pins its trust split (3 structural / 5 grounded)" \
-    grep -q -- '-- trust-split: structural=3 grounded=5 certificates=8' \
-    "$_mm0/layout_certificate.mm0"
+# The trust-split assertion also pins the artifact's `not-certified:` line: the
+# 2026-12-11 Layout.lean rework replaced the two `swizzle_*_images` instances with
+# general theorems (every `a`, `b`, `m` with `0 < m`), which this emitter cannot
+# re-derive — a quantified statement has no closed Bool spine, and `teq` has no
+# induction. Naming them inside this check rather than a new one keeps the
+# artifact's coverage statement and its `not-certified:` line one claim (and the
+# gate's census unchanged): a set that shrank 12 → 10 without saying so would
+# read exactly like two proofs that were never there.
+check "Phase D: layout_certificate pins its trust split (5 structural / 5 grounded)" \
+    bash -c "grep -q -- '-- trust-split: structural=5 grounded=5 certificates=10' '"$_mm0"/layout_certificate.mm0' \
+        && grep -q -- '-- not-certified: row_image_eq, grid_image_eq' '"$_mm0"/layout_certificate.mm0'"
 # `scripts/lean2mm0` also writes a `-- theory coverage:` line into each artifact
 # (docs/lean4mm0.md §9.4) so a reader can tell a checked rule from a reserved
 # one. The line is generated, so `check` above already pins it against the
@@ -1023,6 +1031,20 @@ PY
         if command -v mm0-rs >/dev/null 2>&1 && command -v mm0-c >/dev/null 2>&1; then
             check_py "PC03: composition, discharge and premise controls" \
                 python3 "$repo_root/scripts/pc03-compose"
+            # UL6's transfer half: `SourceSafe ∧ Refines ⇒ TargetSafe` for the
+            # two residual lowerings, assembled over PC02's word theory *and*
+            # PC03's relation, so its chain theorems spend PC03's clamp edge as
+            # the first hop. The script also holds the certificate to
+            # `mm0/trusted_edges.json` (each `lowering` edge must be the premise
+            # of a stated, proved theorem and vice versa) and refuses six
+            # mutations of the placement-plan premises, the edge and the proof.
+            # The bound is the plan's two facts (it placed the lowering's image,
+            # its ceiling is in bounds), so the transfer is checked from a
+            # placement plan up and the plan's own figures are the trusted half.
+            # The state theorems quantify over the state's cells, so one proof
+            # covers every word the pass carries.
+            check_py "UL6: backend transfer certificate and its trusted edges" \
+                python3 "$repo_root/scripts/ul6-transfer"
             # PC06 applies that composition to G13's memory plan. It checks the
             # plan theorem, the shared-theorem reuse, the residual table against
             # the docs and the generator's obligation slots, and refuses forged
@@ -1869,9 +1891,60 @@ PY
             _cactual="$(sha256sum "$repo_root/$_cpath" 2>/dev/null | cut -d' ' -f1)"
             [ "$_cactual" = "$_cpin" ] || _proj_bad="$_proj_bad $_cpath"
         done <<< "$_proj_cites"
-        if [ "$_proj_n" -ge 3 ] && [ -z "$_proj_bad" ]; then
+        # … and the two halves of one artifact must cite the same upstream. A
+        # `.mm0`/`.mm1` pair is one file in two parts — statements and proof —
+        # and `mm0-c` reads them together, but a cite lives in a comment, so
+        # nothing in the toolchain forces them to agree. It has already drifted
+        # once: when the layout certificate was re-emitted, `store_projection.mm0`
+        # was re-pinned and `store_projection.mm1` kept the previous `clif.mm0`
+        # and `isa.mm0` digests, i.e. the proof half went on describing a
+        # repository state that no longer existed while only the `.mm0` half was
+        # checked. That is the same claim as above (does the memory layer still
+        # describe the tree?) one level up, so it is one check: a pair whose two
+        # halves disagree fails it. Pairs where one half carries no citations at
+        # all are a stub, not a disagreement, and are skipped (the toy model's
+        # `.mm1` is one) — the rule is for two halves that both make a claim.
+        # The same rule for every citation-bearing `.mm0`/`.mm1` under `mm0/`,
+        # in two halves: each pinned digest must still be the digest of the file
+        # it names (the two files W9.3 checks above are not the only ones that
+        # cite, and `mm0/isa.mm0`'s own pins were unchecked), and the two halves
+        # of one artifact must carry one citation set. One loop for both so the
+        # cost is one `find`, not two.
+        _pin_bad=""
+        _pin_n=0
+        _pair_bad=""
+        _pair_n=0
+        while IFS= read -r _cf; do
+            _cf_cites="$(sed -n 's/^-- cites: \([^ ]*\) sha256=\([0-9a-f]\{64\}\)$/\1 \2/p' \
+                "$_cf")"
+            [ -n "$_cf_cites" ] || continue
+            while read -r _cpath _cpin; do
+                [ -n "$_cpath" ] || continue
+                _pin_n=$((_pin_n + 1))
+                _cactual="$(sha256sum "$repo_root/$_cpath" 2>/dev/null | cut -d' ' -f1)"
+                [ "$_cactual" = "$_cpin" ] \
+                    || _pin_bad="$_pin_bad ${_cf#"$repo_root"/}"
+            done <<< "$_cf_cites"
+            case "$_cf" in *.mm0) ;; *) continue ;; esac
+            _cf_mate="${_cf%.mm0}.mm1"
+            [ -f "$_cf_mate" ] || continue
+            _cf_cites1="$(sed -n 's/^-- cites: \([^ ]*\) sha256=\([0-9a-f]\{64\}\)$/\1 \2/p' \
+                "$_cf_mate" | sort)"
+            [ -n "$_cf_cites1" ] || continue
+            _pair_n=$((_pair_n + 1))
+            [ "$(printf '%s\n' "$_cf_cites" | sort)" = "$_cf_cites1" ] \
+                || _pair_bad="$_pair_bad ${_cf#"$repo_root"/}"
+        done < <(find "$repo_root/mm0" \( -name '*.mm0' -o -name '*.mm1' \) | sort)
+        _pair_detail=""
+        [ "$_pin_n" -ge 5 ] && [ -z "$_pin_bad" ] \
+            || _pair_detail="stale citation pin(s):${_pin_bad:- none} of $_pin_n (expected >= 5)"
+        if [ "$_pair_n" -lt 3 ] || [ -n "$_pair_bad" ]; then
+            _pair_detail="${_pair_detail:+$_pair_detail; }digest-header mismatch${_pair_bad:-(only $_pair_n pair(s) compared, expected >= 3)}: a .mm0 and its .mm1 must carry one citation set"
+        fi
+        if [ "$_proj_n" -ge 3 ] && [ -z "$_proj_bad" ] && [ -z "$_pair_detail" ]; then
             check "W9.3: the projection's citations still match their artifacts ($_proj_n pinned)" true
         else
+            [ -z "$_pair_detail" ] || echo "  [detail] $_pair_detail" >&2
             echo "  [detail] stale citations:${_proj_bad:- none} of $_proj_n (expected >= 3)" >&2
             check "W9.3: the projection's citations still match their artifacts" false
         fi
@@ -4285,8 +4358,28 @@ _lfi_fuel_sites() {
         | grep -q 'global_fuel_charge(1)' || return 1
     awk '/pub extern "C" fn au_free/,/^}/' "$_lfi_lib_src" \
         | grep -q 'global_fuel_charge(1)' || return 1
+    # The trapping-`Int64` and `Float64` families are one host operation each,
+    # so every body charges one step too. Naming each symbol (rather than the
+    # family) is what makes a new intrinsic visible here instead of silently
+    # free.
+    local arith_fn
+    for arith_fn in au_trapping_add au_trapping_subtract au_trapping_multiply \
+        au_trapping_divide au_f64_add au_f64_subtract au_f64_multiply \
+        au_f64_divide au_f64_lt au_f64_le au_f64_gt au_f64_ge au_f64_eq \
+        au_f64_ne au_f32_to_f64 au_f64_to_f32 au_fadd au_fsub au_fmul au_fdiv; do
+        awk "/pub extern \"C\" fn $arith_fn\\(/,/^}/" "$_lfi_lib_src" \
+            | grep -q 'global_fuel_charge(1)' || return 1
+    done
     grep -q 'fn a_print_pays_for_the_bytes_it_writes' "$_lfi_tests" || return 1
-    grep -q 'fn a_constant_charge_intrinsic_pays_exactly_one_step' "$_lfi_tests"
+    grep -q 'fn a_constant_charge_intrinsic_pays_exactly_one_step' "$_lfi_tests" || return 1
+    grep -q 'fn arithmetic_intrinsics_pay_exactly_one_step' "$_lfi_tests" || return 1
+    # The behavioural half re-execs this binary at `--exact <child>`. A harness
+    # filter that matches no test still exits 0 (``running 0 tests``), so a
+    # renamed child leaves the pair re-executing nothing and the intrinsic
+    # unmeasured. Pin the declaration and the name the helper passes, together,
+    # so the measurement cannot be lost to a rename.
+    grep -q 'fn const_charge_child_exit' "$_lfi_tests" || return 1
+    grep -q '"const_charge_child_exit"' "$_lfi_tests"
 }
 
 # The pin reads `cps.rs`/`lib.rs`, but what a hosted run loads is the bridge
@@ -5072,11 +5165,13 @@ check "LFI: the GPU benchmark measures the replayed frame beside the direct run 
 # `Tiles` reports P3/P6 from the placement plan; `LoopRows` reports P1 and
 # `Release` reports P2, both from the CPS lowering; `Erasure` reports P4 (the
 # two serializations a pass emits) and `Enclosure` reports P5 (the bounds the
-# Liquid leg declares). For each: the committed rows must still be what the
+# Liquid leg declares). `Symbolic` carries P1's runtime-bound form and
+# `Undeclared` is the P6 case where the host declared no `StepMax`/`StackMax`,
+# so its instance states the arena half only. For each: the committed rows must still be what the
 # script generates (drift), the ground edge must refuse each way a row can be
 # wrong (selftest, once), and — when the toolchain is here — the instance must
 # compile and re-check under `mm0-c`.
-for ul5_rows in Tiles LoopRows Release Erasure Enclosure Symbolic; do
+for ul5_rows in Tiles LoopRows Release Erasure Enclosure Symbolic Undeclared; do
   check_py "UL5: $ul5_rows rows generate their committed instance (no drift)" \
       python3 "$repo_root/scripts/refinement-ledger-rows" check \
       --rows="$repo_root/mm0/rows/$ul5_rows.json"
@@ -5094,7 +5189,7 @@ check_py "UL5: trusted_edges.json's gate refuses a wrong edge (selftest)" \
     python3 "$repo_root/scripts/check-trusted-edges" selftest
 # The toolchain half is a [gap] when `mm0-rs`/`mm0-c` are absent, never a pass:
 # its exit code 2 is that case and `check_py` reports it as an explained gap.
-for ul5_rows in Tiles LoopRows Release Erasure Enclosure Symbolic; do
+for ul5_rows in Tiles LoopRows Release Erasure Enclosure Symbolic Undeclared; do
   check_py_gap_ok "UL5: the $ul5_rows instance compiles and re-checks (mm0-rs + mm0-c)" \
       python3 "$repo_root/scripts/refinement-ledger-rows" verify \
       --rows="$repo_root/mm0/rows/$ul5_rows.json"
@@ -5844,16 +5939,30 @@ else
         check "pkg: a degraded chain run exits 1 and does not claim hermeticity" false
     fi
     # The chain script also refuses a report whose run-level `work_root` is not
-    # the `--work` it was given. A stub engine answers that question without a
-    # build: it prints a four-stage hermetic envelope for a directory the
-    # script never named (exit 1, naming both roots) and for the one it did
-    # (exit 0), so the comparison is exercised in both directions.
+    # the `--work` it was given, and whose `prefix` is not the `--prefix` it
+    # passed. A stub engine answers those questions without a build: it prints
+    # a four-stage hermetic envelope for a directory the script never named
+    # (exit 1, naming both roots) and for the one it did (exit 0), echoing the
+    # `--prefix` from its own argv. `STUB_PREFIX` overrides that echo and
+    # `STUB_DROP_PREFIX=1` omits the field, so the two prefix checks are
+    # exercised against a report that names another prefix and one that lost
+    # the field — the second is what makes a producer regression (`prefix`
+    # dropped from the envelope) a red gate rather than a silent gap.
     _pc_stub="$_pc_tmp/stub-avm-pkg"
     cat >"$_pc_stub" <<'STUB'
 #!/bin/sh
+prefix=""
+prev=""
+for arg in "$@"; do
+    [ "$prev" = "--prefix" ] && prefix=$arg
+    prev=$arg
+done
+[ -n "${STUB_PREFIX:-}" ] && prefix=$STUB_PREFIX
+prefix_field="\"prefix\":\"$prefix\","
+[ "${STUB_DROP_PREFIX:-0}" = 1 ] && prefix_field=""
 case "$*" in
     *build-chain*)
-        printf '{"work_root":"%s","guest_work_root":"/avm/work","stages":[' "$STUB_ROOT"
+        printf '{"work_root":"%s","guest_work_root":"/avm/work",%s"profile":"posix-generic","stages":[' "$STUB_ROOT" "$prefix_field"
         i=0
         while [ "$i" -lt 4 ]; do
             [ "$i" -gt 0 ] && printf ','
@@ -5883,6 +5992,28 @@ STUB
         tail -2 "$_pc_tmp/stub-bad.log" | sed 's/^/    /' >&2
         check "pkg: the chain script refuses a report about another work root" false
     fi
+    # §11.9's report field: a producer that names some other prefix, or drops
+    # the field, must stop the chain instead of reading as this run's envelope.
+    _pc_prefix_foreign=0
+    STUB_ROOT="$_pc_root" STUB_PREFIX=/somewhere/else/prefix \
+        "$_pc_chain" --avm-pkg "$_pc_stub" --work "$_pc_root" \
+        >"$_pc_tmp/stub-prefix.log" 2>&1 || _pc_prefix_foreign=$?
+    _pc_prefix_dropped=0
+    STUB_ROOT="$_pc_root" STUB_DROP_PREFIX=1 \
+        "$_pc_chain" --avm-pkg "$_pc_stub" --work "$_pc_root" \
+        >"$_pc_tmp/stub-noprefix.log" 2>&1 || _pc_prefix_dropped=$?
+    if [ "$_pc_prefix_foreign" -eq 1 ] &&
+        grep -q "not the --prefix this script passed" "$_pc_tmp/stub-prefix.log" &&
+        [ "$_pc_prefix_dropped" -eq 1 ] &&
+        grep -q "not the --prefix this script passed" "$_pc_tmp/stub-noprefix.log"; then
+        check "pkg: the chain script refuses a report about another prefix (and one that drops it)" true
+    else
+        echo "  stub prefix: foreign exit $_pc_prefix_foreign (want 1)," \
+            "dropped exit $_pc_prefix_dropped (want 1)" >&2
+        tail -2 "$_pc_tmp/stub-prefix.log" | sed 's/^/    /' >&2
+        tail -2 "$_pc_tmp/stub-noprefix.log" | sed 's/^/    /' >&2
+        check "pkg: the chain script refuses a report about another prefix (and one that drops it)" false
+    fi
     rm -rf "$_pc_tmp"
 fi
 
@@ -5890,9 +6021,10 @@ fi
 # scripts/pkg-chain-report-check (the workflow runs it over the two logs).
 # `--selftest` hands it a valid build-then-hydrate pair, then drifts that pair
 # one field at a time — the run-level work root and guest root, a stage's host
-# and guest root — and requires the refusal each time, so the work-root checks
-# cannot pass by being unable to fail. It needs no chain run: the baseline is
-# built from the pinned measurement, and the mutations are what is under test.
+# and guest root, and the prefix one profile resolves — and requires the
+# refusal each time, so those checks cannot pass by being unable to fail. It
+# needs no chain run: the baseline is built from the pinned measurement, and
+# the mutations are what is under test.
 check_py "pkg: the two-root job's work-root assertions refuse every drift" \
     python3 "$repo_root/scripts/pkg-chain-report-check" --selftest
 

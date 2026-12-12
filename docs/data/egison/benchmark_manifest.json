@@ -1,0 +1,340 @@
+{
+  "plan": "PLAN_egison.md §What counts as competitive — frozen 2026-12-11, before any optimisation",
+  "frozen": "2026-12-11",
+  "fold": "h = (h*131 + left*31 + right) mod 1000000007 per matched row, in the rule's own result order",
+  "notes": [
+    "Inputs, sizes, strategy and result demand are fixed here; the benchmark harness recomputes every expected value from an independent Python model and refuses a drifted manifest before timing anything.",
+    "The JIT server's `call` takes no arguments, so each entry rebuilds its target. The *_setup_* rows measure that construction alone; report them beside the timed row rather than pretending it is outside the timer.",
+    "The comparator half is `examples/egison/comparator/EgisonComparator.hs`, built reproducibly as `packages.egison-comparator` in flake.nix (sweet-egison 0.1.2.1 on GHC 9.10.3, -O2). `scripts/egison-compare` checks its 23 rule-side checksums against this file and reports the Austral/Sweet ratio; four setup rows and five editor rows are not comparable."
+  ],
+  "comparator": {
+    "sweet_egison": "0.1.2.1",
+    "ghc": "9.10.3",
+    "flags": ["-O2"],
+    "mini_egison": "d72c4eeb39bda8fe19d81e90fb31871fc48a3582",
+    "status": "built as `nix build .#egison-comparator`; differential and ratios recorded in docs/data/egison/2026-12-11-compare.tsv. miniEgison remains a reported gap."
+  },
+  "iterations": 5,
+  "workloads": [
+    {
+      "id": "comb2_1600",
+      "family": "list_scan",
+      "rule": "ListPairs",
+      "module": "examples/egison/bench/BenchList",
+      "entry": "bl_comb2_1600",
+      "model": {"kind": "comb2", "n": 1600},
+      "expected": 950140535,
+      "demand": "1279200 rows (every i<j pair)"
+    },
+    {
+      "id": "comb2_3200",
+      "family": "list_scan",
+      "rule": "ListPairs",
+      "module": "examples/egison/bench/BenchList",
+      "entry": "bl_comb2_3200",
+      "model": {"kind": "comb2", "n": 3200},
+      "expected": 757650442,
+      "demand": "5118400 rows (every i<j pair)"
+    },
+    {
+      "id": "list_setup_3200",
+      "family": "list_scan",
+      "rule": "ListPairs",
+      "module": "examples/egison/bench/BenchList",
+      "entry": "bl_setup_3200",
+      "model": {"kind": "setup", "n": 3200},
+      "expected": 3199,
+      "demand": "target construction only"
+    },
+    {
+      "id": "list_setup_400",
+      "family": "list_scan",
+      "rule": "ListPairs",
+      "module": "examples/egison/bench/BenchList",
+      "entry": "bl_setup_400",
+      "model": {"kind": "setup", "n": 400},
+      "expected": 399,
+      "demand": "target construction only"
+    },
+    {
+      "id": "first_hit_start",
+      "family": "list_scan",
+      "rule": "ListPairs",
+      "module": "examples/egison/bench/BenchList",
+      "entry": "bl_first_start",
+      "model": {"kind": "first_sum", "n": 3200, "goal": 1},
+      "expected": 1,
+      "demand": "1 row, first hit"
+    },
+    {
+      "id": "first_hit_end",
+      "family": "list_scan",
+      "rule": "ListPairs",
+      "module": "examples/egison/bench/BenchList",
+      "entry": "bl_first_end",
+      "model": {"kind": "first_sum", "n": 3200, "goal": 6397},
+      "expected": 102337,
+      "demand": "5118400 rows, last hit"
+    },
+    {
+      "id": "no_hit",
+      "family": "list_scan",
+      "rule": "ListPairs",
+      "module": "examples/egison/bench/BenchList",
+      "entry": "bl_none",
+      "model": {"kind": "first_sum", "n": 3200, "goal": -5},
+      "expected": -1,
+      "demand": "5118400 rows, no hit"
+    },
+    {
+      "id": "unordered_raw_200",
+      "family": "non_free",
+      "rule": "ListPairs",
+      "module": "examples/egison/bench/BenchList",
+      "entry": "bl_unordered_raw_200",
+      "model": {"kind": "rows_mod", "n": 200, "modulus": 100},
+      "expected": 123360676,
+      "demand": "19900 rows over 100 distinct values"
+    },
+    {
+      "id": "unordered_raw_400",
+      "family": "non_free",
+      "rule": "ListPairs",
+      "module": "examples/egison/bench/BenchList",
+      "entry": "bl_unordered_raw_400",
+      "model": {"kind": "rows_mod", "n": 400, "modulus": 200},
+      "expected": 673844846,
+      "demand": "79800 rows over 200 distinct values"
+    },
+    {
+      "id": "unordered_dedup_200",
+      "family": "non_free",
+      "rule": "ListPairs",
+      "module": "examples/egison/bench/BenchDedup",
+      "entry": "bd_dedup_200",
+      "model": {"kind": "dedup_mod", "n": 200, "modulus": 100},
+      "expected": 97261527,
+      "demand": "5050 distinct of 19900 rows (caller-side nub, self-pairs included)"
+    },
+    {
+      "id": "unordered_dedup_400",
+      "family": "non_free",
+      "rule": "ListPairs",
+      "module": "examples/egison/bench/BenchDedup",
+      "entry": "bd_dedup_400",
+      "model": {"kind": "dedup_mod", "n": 400, "modulus": 200},
+      "expected": 404013163,
+      "demand": "20100 distinct of 79800 rows (caller-side nub, self-pairs included)"
+    },
+    {
+      "id": "perm2_200",
+      "family": "non_free",
+      "rule": "MultisetPairs",
+      "module": "examples/egison/bench/BenchMultiset",
+      "entry": "bm_perm2_200",
+      "model": {"kind": "perm2", "n": 200},
+      "expected": 629924559,
+      "demand": "39800 rows (ordered distinct positions)"
+    },
+    {
+      "id": "perm2_400",
+      "family": "non_free",
+      "rule": "MultisetPairs",
+      "module": "examples/egison/bench/BenchMultiset",
+      "entry": "bm_perm2_400",
+      "model": {"kind": "perm2", "n": 400},
+      "expected": 91252626,
+      "demand": "159600 rows (ordered distinct positions)"
+    },
+    {
+      "id": "perm2_duplicate",
+      "family": "non_free",
+      "rule": "MultisetPairs",
+      "module": "examples/egison/bench/BenchMultiset",
+      "entry": "bm_perm2_duplicate",
+      "model": {"kind": "perm2_values", "values": [1, 1, 2, 3, 3]},
+      "expected": 466897785,
+      "demand": "20 rows on [1,1,2,3,3] (multiplicity preserved)"
+    },
+    {
+      "id": "multiset_setup_400",
+      "family": "non_free",
+      "rule": "MultisetPairs",
+      "module": "examples/egison/bench/BenchMultiset",
+      "entry": "bm_setup_400",
+      "model": {"kind": "setup", "n": 400},
+      "expected": 399,
+      "demand": "target construction only"
+    },
+    {
+      "id": "set_pairs_100",
+      "family": "non_free",
+      "rule": "SetPairs",
+      "module": "examples/egison/bench/BenchSet",
+      "entry": "bs_pairs_100",
+      "model": {"kind": "set_pairs", "n": 100},
+      "expected": 74159473,
+      "demand": "10000 rows (distinct values, repeated selection allowed)"
+    },
+    {
+      "id": "set_pairs_200",
+      "family": "non_free",
+      "rule": "SetPairs",
+      "module": "examples/egison/bench/BenchSet",
+      "entry": "bs_pairs_200",
+      "model": {"kind": "set_pairs", "n": 200},
+      "expected": 301674548,
+      "demand": "40000 rows (distinct values, repeated selection allowed)"
+    },
+    {
+      "id": "set_repeat_400",
+      "family": "non_free",
+      "rule": "SetPairs",
+      "module": "examples/egison/bench/BenchSet",
+      "entry": "bs_repeat_400",
+      "model": {"kind": "set_repeat", "n": 400, "modulus": 200},
+      "expected": 301674548,
+      "demand": "40000 rows over 400 cells with 200 distinct values"
+    },
+    {
+      "id": "set_setup_200",
+      "family": "non_free",
+      "rule": "SetPairs",
+      "module": "examples/egison/bench/BenchSet",
+      "entry": "bs_setup_200",
+      "model": {"kind": "setup", "n": 200},
+      "expected": 199,
+      "demand": "target construction only"
+    },
+    {
+      "id": "twin_first",
+      "family": "fair_search",
+      "rule": "TwinPrime",
+      "module": "examples/egison/TwinPrimeRunner",
+      "entry": "tp_first",
+      "model": {"kind": "twin_first"},
+      "expected": 98,
+      "demand": "first result"
+    },
+    {
+      "id": "twin_prefix_50",
+      "family": "fair_search",
+      "rule": "TwinPrime",
+      "module": "examples/egison/TwinPrimeRunner",
+      "entry": "tp_scale",
+      "model": {"kind": "twin_prefix", "rows": 50},
+      "expected": 281225786,
+      "demand": "50 results (743 odd-series cells, 0 materialised)"
+    },
+    {
+      "id": "sexy_first",
+      "family": "fair_search",
+      "rule": "SexyPrime",
+      "module": "examples/egison/SexyPrimeRunner",
+      "entry": "sp_first",
+      "model": {"kind": "sexy_first"},
+      "expected": 166,
+      "demand": "first result"
+    },
+    {
+      "id": "sexy_prefix_50",
+      "family": "fair_search",
+      "rule": "SexyPrime",
+      "module": "examples/egison/SexyPrimeRunner",
+      "entry": "sp_scale_50",
+      "model": {"kind": "sexy_prefix", "rows": 50},
+      "expected": 756875008,
+      "demand": "50 results (283 odd-series cells, 0 materialised)"
+    },
+    {
+      "id": "sexy_prefix_128",
+      "family": "fair_search",
+      "rule": "SexyPrime",
+      "module": "examples/egison/SexyPrimeRunner",
+      "entry": "sp_scale_128",
+      "model": {"kind": "sexy_prefix", "rows": 128},
+      "expected": 622269045,
+      "demand": "128 results (998 odd-series cells, 0 materialised)"
+    },
+    {
+      "id": "fock_normal_order",
+      "family": "fock",
+      "rule": "ListPairs",
+      "module": "examples/egison/FockOrderRunner",
+      "entry": "fo_bench_order",
+      "model": {"kind": "fock_order", "codes": [2, 3, 4, 5, 6, 7, 8, 9]},
+      "expected": 831594763,
+      "demand": "full normal ordering of A1 C1 A2 C2 A3 C3 A4 C4 (16 terms)"
+    },
+    {
+      "id": "fock_first_violation",
+      "family": "fock",
+      "rule": "ListPairs",
+      "module": "examples/egison/FockOrderRunner",
+      "entry": "fo_bench_first",
+      "model": {"kind": "fock_first", "codes": [2, 67, 132, 197, 262, 327, 392, 457]},
+      "expected": 11,
+      "demand": "first adjacent violation of the same string"
+    },
+    {
+      "id": "fock_wick",
+      "family": "fock",
+      "rule": "MultisetPairs",
+      "module": "examples/egison/FockPairsRunner",
+      "entry": "fp_bench_wick",
+      "model": {"kind": "fock_wick", "codes": [2, 3, 4, 5, 6, 7]},
+      "expected": 38677359,
+      "demand": "exhaustive Wick contractions of A1 C1 A2 C2 A3 C3 (9 pairs)"
+    },
+    {
+      "id": "editor_rewrite",
+      "family": "editor_rules",
+      "rule": "MathedAdapter",
+      "module": "examples/egison/MathedAdapter",
+      "entry": "ma_rewrite",
+      "model": {"kind": "markup", "fixture": "golden_rewrite.json"},
+      "expected": "⟨a⟩ b",
+      "demand": "one golden request"
+    },
+    {
+      "id": "editor_assoc",
+      "family": "editor_rules",
+      "rule": "MathedAdapter",
+      "module": "examples/egison/MathedAdapter",
+      "entry": "ma_rewrite_assoc",
+      "model": {"kind": "markup", "fixture": "golden_assoc.json"},
+      "expected": "a + ( b + c )",
+      "demand": "one golden request"
+    },
+    {
+      "id": "editor_distrib",
+      "family": "editor_rules",
+      "rule": "MathedAdapter",
+      "module": "examples/egison/MathedAdapter",
+      "entry": "ma_rewrite_distrib",
+      "model": {"kind": "markup", "fixture": "golden_distrib.json"},
+      "expected": "a * b + a * c",
+      "demand": "one golden request"
+    },
+    {
+      "id": "editor_select",
+      "family": "editor_rules",
+      "rule": "MathedAdapter",
+      "module": "examples/egison/MathedAdapter",
+      "entry": "ma_select",
+      "model": {"kind": "markup", "fixture": "golden_select.json"},
+      "expected": "a;c",
+      "demand": "one golden request"
+    },
+    {
+      "id": "editor_select_pattern",
+      "family": "editor_rules",
+      "rule": "MathedAdapter",
+      "module": "examples/egison/MathedAdapter",
+      "entry": "ma_select_pattern",
+      "model": {"kind": "markup", "fixture": "golden_select_pattern.json"},
+      "expected": "x;z",
+      "demand": "one golden request"
+    }
+  ]
+}

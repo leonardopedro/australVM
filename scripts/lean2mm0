@@ -156,7 +156,27 @@ SOURCES: list[dict] = [
             "row_even_verified",
             "image_too_small_verified",
             "grid_image_small_verified",
+            "swizzle_rotations_verified",
+            "swizzle_composition_verified",
         ],
+        # The 2026-12-11 rework of Layout.lean replaced the two `rfl`
+        # instances `swizzle_row_images_verified`/`swizzle_grid_images_verified`
+        # with general theorems over every `(a, b, m)` with `0 < m`. They stay
+        # in the export (nanoda type-checks them), but they cannot become
+        # certificates here: this emitter only re-derives a *closed Bool*
+        # reduction, and cic.mm0's `teq` layer has no induction, so a
+        # quantified statement has no finite spine to reduce. Naming them keeps
+        # the gap legible — a certificate set that silently shrank from 12 to
+        # 10 would read as "nothing was there", not "two proofs are outside
+        # this artifact's reach".
+        "not_certified": {
+            "row_image_eq":
+                "general over every (a, m) with 0 < m — the image of "
+                "x ↦ a·x (mod m) is the subgroup gcd a m·Z/mZ",
+            "grid_image_eq":
+                "general over every (a, b, m) with 0 < m — the two-coefficient "
+                "image is the subgroup gcd (gcd a b) m·Z/mZ",
+        },
     },
     {
         "stem": "quasi_rh_certificate",
@@ -232,7 +252,12 @@ SETMM_LABELS: dict[str, str] = {
 # Widening is allowed; claiming it is not is the bug. Edit this table.
 BUDGETS: dict[str, dict[str, int]] = {
     "gap_certificate":    {"structural": 9, "grounded": 0, "certificates": 9},
-    "layout_certificate": {"structural": 3, "grounded": 5, "certificates": 8},
+    # 2026-12-11: the two swizzle image-instance certificates were structural
+    # (1 grounded / 5 structural on the swizzle group), so dropping them moves
+    # 2 from `structural` and leaves `grounded` at 5. This is a *narrowing* of
+    # the certificate set, not a movement toward `grounded`: the two are now
+    # general theorems the artifact records as `not-certified` above.
+    "layout_certificate": {"structural": 5, "grounded": 5, "certificates": 10},
     "quasi_rh_certificate": {"structural": 9, "grounded": 0, "certificates": 9},
     # A statement artifact has no Bool-rfl certificates: `statements` counts
     # the *asserted* axioms (truth = the proof of record in the header), and
@@ -1430,6 +1455,23 @@ def generate_source(src: dict, tamper: str | None = None) -> tuple[str, str]:
                              f"  expected {expected}\n"
                              f"  found    {found}")
 
+    # Theorems the export carries that are deliberately *not* certificates
+    # (a quantified statement has no closed Bool spine for mm0-c to check).
+    # Both ends are pinned: a name that vanished from the export is a stale
+    # exclusion and a name that became a certificate is a contradiction, so the
+    # exclusion list cannot quietly stop describing the source.
+    not_certified: dict[str, str] = src.get("not_certified", {})
+    for nm in not_certified:
+        rec = ex.decls.get(nm)
+        if rec is None or rec[0] != "thm":
+            raise TranspileError(
+                f"{stem}: `not_certified` names {nm}, which the export does "
+                "not declare as a theorem")
+    overlap = [nm for nm in not_certified if nm in found]
+    if overlap:
+        raise TranspileError(
+            f"{stem}: {overlap} listed as both certificate and not_certified")
+
     # encode every certificate; cross-check evaluator vs net reduction
     reg = Registry()
     encoded: list[tuple[str, str, Node, str]] = []   # (thm, defname, node, proof)
@@ -1516,6 +1558,17 @@ def generate_source(src: dict, tamper: str | None = None) -> tuple[str, str]:
         "--     structural proof — mm0-c verifies only the resulting tautology.",
         "",
     ]
+    if not_certified:
+        # Before the trailing blank: this is part of the header, not of the
+        # declaration stream the `coverage` scan reads.
+        header[-1:-1] = [
+            "-- not-certified: " + ", ".join(not_certified),
+            "--   In the pinned export and nanoda-checked, but not a closed Bool",
+            "--   reduction this emitter can re-derive (cic.mm0's teq layer has no",
+            "--   induction), so they are named here rather than dropped:",
+            *[f"--     {nm} — {why}" for nm, why in not_certified.items()],
+            "",
+        ]
 
     def_lines: list[str] = []
     for thm, defname, node, _ in encoded:

@@ -17,7 +17,7 @@
 # cannot pass by being unable to fail.
 #
 # Exit 0 when both reports hold; 1 when a report is absent, malformed, names the
-# wrong root, or disagrees with the other; 2 on a usage error.
+# wrong root or prefix, or disagrees with the other; 2 on a usage error.
 import json
 import pathlib
 import subprocess
@@ -45,17 +45,26 @@ GUEST_ROOT = "/avm/work"
 # A run on another machine passes `--non-reference-host`, which keeps every
 # other assertion (hermetic, build-then-hydrate, equal digests across the two
 # roots) and prints the digests it measured instead of comparing them here.
+# Measured 2026-12-11 from a clean `target/pkg-store` on the development host:
+# work-a built all four stages, and work-b at another `JOBS` width hydrated
+# them with these same digests. `JOBS` is not part of the key any more, so this
+# table — unlike the one it replaces — does not move when the width does.
 PINNED_TREES = {
-    "bootstrap_seed": "e56996e70ba6858dd877170cb51218f36309cb820cd3f2aaac6eb481573894a5",
+    "bootstrap_seed": "4fccee503298298171ac037a170005ffcabf8de3854faf84c69a50b5cdbe0982",
     "musl": "58b407af72906385f6eaeb7be11f782455898da3f47febbdcc1be75540707df8",
-    "busybox": "c383ab38a26fa441231324e258854fead61632ca92b0042a0b919ed9ebc492c2",
-    "hello": "f05a2d87d990a0c3847ca7da097598aa868f3fd3714908f69bab8956694f351e",
+    "busybox": "7b3db123a431ecd5e252f0e8dacfeafa503bba8dd060bd83c0f5b60afbf57ab0",
+    "hello": "65142f95cdb179102abbeabbfab2771f90ae8815d4bdcff6ec77c25d050f7f5e",
 }
+# Each `stored_digest` is a manifest identity over the derivation key, so it
+# carries `AVM_HOSTCC`/`AVM_HOSTCC_LIB` and only a host with the same compiler
+# and flake inputs reproduces it. The numbers below are that host's 2026-12-11
+# measurement, taken together with the trees above; the workflows run
+# `--non-reference-host` because their runner is a different host.
 PINNED_STORED = {
-    "bootstrap_seed": "7e0c14c3ff9d07c01aa27d3be5904948104834369f13375d5c131967c34e38ee",
-    "musl": "2449b5a6add204217c477dc164c55afb1e4f76eb274874e6f3170edf5e72a80c",
-    "busybox": "6c682f2ae09eb51bff32896f4cba42d1067e7bc2edb215a9484f505de0d49172",
-    "hello": "feff8c14fab23916bca4cdc551c3b96140237d072d37d3f0a814ceefd22b154c",
+    "bootstrap_seed": "de1677a610472f1a95b20e0f49f2aeed1a841bc6e50e6431b9c6426ef93def75",
+    "musl": "292d36861db0b2a66c39b7495b975b00b46fd88f4da0a45c94af37ddc07e0f6a",
+    "busybox": "c5063dd659d118bc8e8c46ed51adfc4e9d6d779679f72816fdc1792caa466d93",
+    "hello": "cda3b6dfc271998fa7733468091ee8a24db2a2958af1d9e1d961df65627a920f",
 }
 
 
@@ -76,6 +85,9 @@ def read(name):
         )
     if not isinstance(doc.get("work_root"), str):
         sys.exit(f"{name}: the run does not name its host work root")
+    for field in ("prefix", "profile"):
+        if not isinstance(doc.get(field), str):
+            sys.exit(f"{name}: the run does not name its {field}")
     for entry in report:
         want = f"{GUEST_ROOT}/stages/{entry.get('derivation')}"
         if entry.get("guest_work_root") != want:
@@ -126,6 +138,17 @@ def check(first_log, second_log, pins=True):
             sys.exit(
                 f"the report names work root {doc['work_root']}, expected .../{suffix}"
             )
+
+    # §11.5: one profile resolves one prefix per deployment. Two roots that
+    # disagree about it are not the same layout measured twice.
+    if (
+        first_doc["profile"] == second_doc["profile"]
+        and first_doc["prefix"] != second_doc["prefix"]
+    ):
+        sys.exit(
+            f"the two runs share profile {first_doc['profile']!r} but name "
+            f"prefixes {first_doc['prefix']!r} and {second_doc['prefix']!r}"
+        )
 
     built = [entry["derivation"] for entry in first if entry.get("cached") is not False]
     if built:
@@ -216,6 +239,8 @@ def baseline():
         return {
             "work_root": root,
             "guest_work_root": GUEST_ROOT,
+            "prefix": "/tmp/avm-chain/pkg-prefix",
+            "profile": "posix-generic",
             "stages": [stage(name, root, cached) for name in EXPECTED],
         }
 
@@ -302,6 +327,17 @@ def selftest():
             "hello: host work root '/tmp/avm-chain/work-a/out' is not its stage directory",
             lambda d: d["stages"][3].update(work_root="/tmp/avm-chain/work-a/out"),
         )
+        drift(
+            "prefix under one profile",
+            "share profile 'posix-generic' but name prefixes "
+            "'/tmp/avm-chain/other-prefix' and '/tmp/avm-chain/pkg-prefix'",
+            lambda d: d.update(prefix="/tmp/avm-chain/other-prefix"),
+        )
+        drift(
+            "missing prefix",
+            "the run does not name its prefix",
+            lambda d: d.pop("prefix"),
+        )
         # The non-reference-host mode must drop only the pin comparison: a
         # cross-root disagreement is the job's real claim and stays refused.
         stale = json.loads(json.dumps(first))
@@ -346,7 +382,7 @@ def selftest():
         if failures:
             print(f"[FAIL] pkg: {len(failures)} chain report control(s) were not refused")
             return 1
-        print("[pass] pkg: the chain job's work-root assertions refuse every drift")
+        print("[pass] pkg: the chain job's work-root and prefix assertions refuse every drift")
         return 0
     finally:
         for path in root.iterdir():

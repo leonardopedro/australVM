@@ -182,6 +182,19 @@
           dynamic-mvector data-reify unordered-containers directory time aeson
         ]);
 
+        # E0/E5's Sweet Egison reference half. `PLAN_egison.md` pins the
+        # comparator to sweet-egison 0.1.2.1 on GHC 9.10.3 with `-O2`, and
+        # `docs/data/egison/benchmark_manifest.json` records that pin; the
+        # channel's `haskell.packages.ghc9103` is exactly that compiler, and
+        # moving `nixpkgs` is what would move it. The comparator is kept out of
+        # `ghcEnv` on purpose: nothing in the from-mm/MM0 path needs Egison, and
+        # folding it in would make the mm0 shell carry an unused package set.
+        egisonPkgs = pkgs.haskell.packages.ghc9103;
+        egisonGhc = egisonPkgs.ghcWithPackages (p: [
+          p.sweet-egison
+          p.containers
+        ]);
+
       in {
         packages.default = pkgs.stdenv.mkDerivation {
           pname = "austral";
@@ -220,6 +233,37 @@
         # Same channel as why3/alt-ergo, so driver and prover versions move
         # together; `why3 config detect` records it in ~/.why3.conf.
         packages.z3 = pkgsWhy3.z3;
+
+        # The Sweet Egison comparator (`scripts/egison-compare`): the frozen
+        # E5 workloads expressed with sweet-egison's matchers, built with the
+        # pinned GHC/flags so the reference side is reproducible instead of a
+        # host store path. The manifest and the Haskell source both name the pin;
+        # `scripts/egison-compare` compares the workload checksums, and
+        # `packages.egison-comparator` is the binary that makes the differential
+        # and timing job runnable without a GHC in the host profile.
+        #
+        #     nix build .#egison-comparator
+        #     nix develop .#egison -c scripts/egison-compare --require
+        packages.egison-comparator = pkgs.stdenv.mkDerivation {
+          pname = "egison-comparator";
+          version = "0.1.0";
+          # Only the comparator source: the workload list is compiled in, and a
+          # `src = ./.` here would copy the whole worktree (including build
+          # directories) before compiling one module.
+          src = ./examples/egison/comparator;
+          nativeBuildInputs = [ egisonGhc ];
+          buildPhase = ''
+            runHook preBuild
+            ghc -O2 -package sweet-egison -package containers \
+              EgisonComparator.hs -o egison-comparator
+            runHook postBuild
+          '';
+          installPhase = ''
+            runHook preInstall
+            install -Dm755 egison-comparator $out/bin/egison-comparator
+            runHook postInstall
+          '';
+        };
 
         # The frozen MM0 toolchain — the Phase-D root of trust
         # (docs/lean4mm0.md §5, CI `phase-d` job): `mm0-rs` elaborates the
@@ -574,6 +618,20 @@
         # Shell for iterating on the from-mm build: nix develop .#mm0hs
         devShells.mm0hs = pkgs.mkShell {
           packages = [ ghcEnv pkgs.alex pkgs.happy ];
+        };
+
+        # The E5 comparator shell: GHC 9.10.3 and sweet-egison 0.1.2.1 next to
+        # the harness, so `scripts/egison-compare` can be run without a host
+        # GHC. Separate from `.ocaml`/`default` for the same reason as `.lean`:
+        # the OCaml build must not depend on a Haskell store closure.
+        devShells.egison = pkgs.mkShell {
+          packages = [
+            egisonGhc
+            self.packages.${system}.egison-comparator
+            pkgs.python3
+          ];
+          EGISON_COMPARATOR =
+            "${self.packages.${system}.egison-comparator}/bin/egison-comparator";
         };
       });
 }

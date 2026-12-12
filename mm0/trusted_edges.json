@@ -5,7 +5,7 @@
     {
       "id": "ul5.pass_emission",
       "kind": "pass_emission",
-      "statement": "A build reports its UL5 rows: the P3 byte spans and the P6 compiler arena from the placement plan (`HardwareBoundsGate.refinement_rows_json`), P1's loop counts and P2's release edges from a walk of the lowered CPS (`RefinementRows.loop_rows`, `RefinementRows.release_rows`), P4's annotated and stripped serializations (`RefinementRows.erasure_rows`), and P5's declared ranges from the Liquid leg's own §6 goals (`LiquidConstraints.declared_ranges`). The gate cannot re-derive these figures — they are what the build saw — so it trusts the emission and checks the arithmetic over what was emitted.",
+      "statement": "A build reports its UL5 rows: the P3 byte spans and P6's compiler arena, walk steps and recursion depth from the placement plan (`HardwareBoundsGate.refinement_rows_json`), P1's loop counts and P2's release edges from a walk of the lowered CPS (`RefinementRows.loop_rows`, `RefinementRows.release_rows`), P4's annotated and stripped serializations (`RefinementRows.erasure_rows`), and P5's declared ranges from the Liquid leg's own §6 goals (`LiquidConstraints.declared_ranges`). The gate cannot re-derive these figures — they are what the build saw — so it trusts the emission and checks the arithmetic over what was emitted.",
       "producers": [
         "lib/HardwareBoundsGate.ml",
         "lib/RefinementRows.ml",
@@ -16,6 +16,36 @@
       "checker": "mm0/refinement_ledger.mm0",
       "checked": "every figure's arithmetic, decided by `scripts/refinement-ledger-rows` before anything is written (`off + size <= extent`, `off == index * size`, `bytes <= cap`, `measure == iterations + 1` and `measure <= step_max`, `edges == 1` for a settled row, `bytes == ghost_bytes` for an erasure, `lo <= hi` for an enclosure), and that the stated instance follows from `mm0/refinement_ledger.mm0`'s axioms by its rules.",
       "unchecked": "that the producer walked the code it says it walked, and that the row set is complete: a row a build never reports is not a row MM0 can refuse. The negative controls in `test/RefinementCounterexamplesTest.ml` and the producers' own tests are what keep the emission from being a licence — a producer that dropped a fact could not emit an instance MM0 accepts, but nothing here can tell a producer that silently emitted fewer rows."
+    },
+    {
+      "id": "ul6.cpu_clif_isa",
+      "kind": "lowering",
+      "statement": "The CPU lowering's admitted word is inside the model's bound — and it is the *placement plan* that says so: the plan placed the lowering's image (`plan_places (cpu_admit src)`) and the plan's own ceiling is at most the model's bound (`ule plan_ceiling u100`). `mm0/proof_chain/transfer.mm0` carries the two as the premises of `cpu_transfer_hi` (and of `cpu_transfer_from_clamp` at the admitted source function, and of `cpu_state_cell_hi` per cell of a state); `plan_ceiling_bound` is the one step between them and the bound the transfer consumes. The certificate proves `SourceSafe ∧ Refines ⇒ TargetSafe` *given* those two, and `scripts/ul6-transfer` refuses to run the assembly without them.",
+      "producers": [
+        "safestos/cranelift/src/isa.rs",
+        "safestos/cranelift/src/hardware_gate.rs",
+        "lib/HardwareBoundsGate.ml"
+      ],
+      "artifact": "mm0/isa.mm0",
+      "consumer": "scripts/ul6-transfer",
+      "checker": "mm0/proof_chain/transfer.mm0",
+      "checked": "that the edges are stated as definitions (`refines_cpu`, `refines_cpu_cell`), that the transfer theorem naming the edge is stated and proved with no `sorry`, that the fragment grants itself no sort, axiom or delimiter, and that the plan premise is load-bearing: a ceiling weakened to an equality, a ceiling raised past the model, a plan premise taken at the source word instead of the lowering's image, or a flipped edge orientation all fail `mm0-rs`/`mm0-c` in `scripts/ul6-transfer`.",
+      "unchecked": "that the pass's placement plan really placed the words it says it placed, and that its ceiling is the highest it placed. MM0 cannot see the plan: `plan_ceiling` is an uninterpreted word and `plan_places` an uninterpreted predicate, so a plan that omitted a word, or one whose ceiling was not the maximum, would still satisfy every proof here. What keeps the premise from being a licence is `HardwareBoundsGate`'s `off + size <= extent` rows (the same rows `mm0/refinement_ledger.mm0` checks arithmetic over through `ul5.pass_emission`) and the pass's own tests — the certificate transfers an in-bounds word, it does not establish the bound is honoured."
+    },
+    {
+      "id": "ul6.gpu_mlir_target",
+      "kind": "lowering",
+      "statement": "The GPU lowering's emitted word is inside the model's bound, by the same placement plan: the plan placed the word the MLIR pass emits (`plan_places (gpu_admit src)`) and its ceiling is within the model's bound. Those are the premises of `gpu_transfer_hi`, of `cpu_gpu_transfer_hi` at the composed pairing's second hop (taken at the CPU image), and of `gpu_state_cell_hi` per cell of a state.",
+      "producers": [
+        "lib/gpu/Gpu_mlir.ml",
+        "lib/gpu/Gpu_obligations.ml",
+        "lib/HardwareBoundsGate.ml"
+      ],
+      "artifact": "mm0/mlir_pass.mm0",
+      "consumer": "scripts/ul6-transfer",
+      "checker": "mm0/proof_chain/transfer.mm0",
+      "checked": "the same refusals as `ul6.cpu_clif_isa`, at this edge: the statement and proof exist, the fragment is axiom-free, and a weakened ceiling, a ceiling past the model, a plan premise about the wrong word, or a flipped edge stops checking.",
+      "unchecked": "that the MLIR pass emits a word inside the bound. The GPU edge is the one with a second, measured half — `mm0/proof_chain/clamp_wgsl.mm0` and the PC05 reflection — but that half is a different artifact and is not silently identified with this premise: this entry trusts the producer, and `scripts/ul6-transfer` checks only what the certificate consumes."
     }
   ]
 }

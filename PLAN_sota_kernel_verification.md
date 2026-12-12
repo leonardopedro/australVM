@@ -359,7 +359,7 @@ verify-invariants: 157 passed, 8 explained gap(s), 0 failed
   [gap]  W3: store_projection_toy has no approved statements (run scripts/mm0-comparator approve store_projection_toy, then commit mm0/approved/)
   [gap]  W3: liquid_split has no approved statements (run scripts/mm0-comparator approve liquid_split, then commit mm0/approved/)
 w3-pending: isa(193 stmt) liquid_split(91 stmt) slot_layout(23 stmt) store_projection(11 stmt) store_projection_toy(70 stmt)
-w3-approved: flux1d_certificate(100 stmt) gap_certificate(107 stmt) layout_certificate(69 stmt) linearity_certificate(67 stmt) linearity_certificate_spans(71 stmt) quasi_rh_7_8(3 stmt) quasi_rh_certificate(99 stmt) service_isolation_certificate(44 stmt)
+w3-approved: flux1d_certificate(100 stmt) gap_certificate(107 stmt) layout_certificate(102 stmt) linearity_certificate(67 stmt) linearity_certificate_spans(71 stmt) quasi_rh_7_8(3 stmt) quasi_rh_certificate(99 stmt) service_isolation_certificate(44 stmt)
   [pass] W3: the plan's §W3 stmts column matches what each artifact holds (5 row(s), 0 approved)
   [pass] W3: every pending §W3 row's artifact re-derives into a staging (5 row(s))
   [pass] W3: an approved §W3 row passes when the approved copy holds what it says
@@ -915,7 +915,7 @@ the artifact, so `mm0-c` checks them too.
   | `mm0/store_projection.mm0` | the load+store projection claim, three pinned cites, a certificate naming the approval | 11 | none — states its own vocabulary | `[pass]`, approved in `mm0/approved/`; the claim itself stays unproved (§W9.3) | `5c201a800d1190c5074ecc07cbb5bd3c1f74dbf05148097f064ece4ec73af5a2` |
   | `mm0/store_projection_toy.mm0` | the toy model's 28 theorem *statements* and its 20 cited axioms (proofs live in the `.mm1`, checked by `mm0-c`) | 70 | none — compile+check is the gate | `[pass]`, approved in `mm0/approved/` | `abed1393972165e893db24bc34325017ae4f7b94be3284f8f4e33415369a220e` |
   | `mm0/liquid_split.mm0` | L11d's split law: extent conservation, disjoint halves and non-interference of the halves' writes, all guarded by `ok_split`; 10 residual premises, 10 proved theorems, no `sorry` | 41 | `scripts/liquid-split-mm0 check` — **registered** in `EMITTERS` | `[pass]`, approved in `mm0/approved/` | `00aff128a87dd3e2d95b96e262713d4c081aba9489ec222b3153a63a58f96e5b` |
-  | `mm0/refinement_ledger.mm0` | UL5's refinement-ledger arithmetic cores, one per clause: P1's loop count (inside the measure, hence inside `StepMax`), P2's consumption counts (a settled row has one source use and one target edge), P3's byte ranges (adjacent halves, a zero-based first half and a last half ending at the extent cover it), P4's erasure (an erased row's annotated and stripped builds are the same bytes, and per-row equality telescopes), P5's enclosures (a declared range is non-empty and holds its value), and P6's compiler self-bound (a `CompilerArena` that covers the passes charged together covers each pass); 21 residual premises, 14 proved theorems, no `sorry` | 65 | `scripts/refinement-ledger-mm0 check` — **registered** in `EMITTERS` | `[pass]`, approved in `mm0/approved/` | `9d5e0eb865a12dd681df8b95f02b9955c8a1108b6a9915f4ba65d7feb207cb2e` |
+  | `mm0/refinement_ledger.mm0` | UL5's refinement-ledger arithmetic cores, one per clause: P1's loop count (inside the measure, hence inside `StepMax`), P2's consumption counts (a settled row has one source use and one target edge), P3's byte ranges (adjacent halves, a zero-based first half and a last half ending at the extent cover it), P4's erasure (an erased row's annotated and stripped builds are the same bytes, and per-row equality telescopes), P5's enclosures (a declared range is non-empty and holds its value), and P6's compiler self-bound (a `CompilerArena` that covers the passes charged together covers each pass, a `StepMax` that covers the compiler's walk and a loop's measure covers both, and a `StackMax` that covers two nested walks covers the outer one); 21 residual premises, 18 proved theorems, no `sorry` | 72 | `scripts/refinement-ledger-mm0 check` — **registered** in `EMITTERS` | `[pass]`, approved in `mm0/approved/` | `31b83a64b44e5ddced8d9b603de9daa7b72dd916a9c105d4e3df369d6a163c88` |
   | `mm0/distributed_trace.mm0` | D20's finite request trace: one 10-event run of the state-bound automaton, with accept/reject requiring `st_durable` and carrying the pending request's exact `(request, digest, epoch)`; five trace mutations are refused | 42 | `scripts/distributed2mm0 check` — **registered** in `EMITTERS` | `[gap]`, awaiting owner commit | — |
 
   The fifth row is L11d's split law (`PLAN_liquid_types.md` L11d), which that
@@ -956,7 +956,7 @@ the artifact, so `mm0-c` checks them too.
   [pass] W3: slot_layout matches its approved statements
   [pass] W3: store_projection matches its approved statements
   [pass] W3: store_projection_toy matches its approved statements
-  w3-approved: flux1d_certificate(100 stmt) gap_certificate(107 stmt) isa(193 stmt) layout_certificate(69 stmt) linearity_certificate(67 stmt) linearity_certificate_spans(71 stmt) liquid_split(41 stmt) quasi_rh_7_8(3 stmt) quasi_rh_certificate(99 stmt) service_isolation_certificate(44 stmt) slot_layout(23 stmt) store_projection(11 stmt) store_projection_toy(70 stmt)
+  w3-approved: flux1d_certificate(100 stmt) gap_certificate(107 stmt) isa(193 stmt) layout_certificate(102 stmt) linearity_certificate(67 stmt) linearity_certificate_spans(71 stmt) liquid_split(41 stmt) quasi_rh_7_8(3 stmt) quasi_rh_certificate(99 stmt) service_isolation_certificate(44 stmt) slot_layout(23 stmt) store_projection(11 stmt) store_projection_toy(70 stmt)
   [pass] W3: the plan's §W3 stmts column matches what each artifact holds (5 row(s), 5 approved)
   [pass] W3: every pending §W3 row's artifact re-derives into a staging (0 row(s))
   [pass] W3: an approved §W3 row passes when the approved copy holds what it says
@@ -1225,14 +1225,14 @@ the artifact, so `mm0-c` checks them too.
   against the evidence, and the counter is `scripts/check-census` — the numbers
   below are its output on this tree, not a hand count. It runs in CI on every
   push and pull request (`build-and-test.yml`'s `census` job), so a `check` that
-  lands without this paragraph moving fails the run. Of 423 `check` statements,
-  263 distinct texts remain once a trailing count parenthetical (`($n name(s))`,
+  lands without this paragraph moving fails the run. Of 425 `check` statements,
+  264 distinct texts remain once a trailing count parenthetical (`($n name(s))`,
   `($_w3_rows row(s), …)`, `(9 structural / 0 grounded)`) is dropped: it reports a
-  number, not a different claim. 35 of those 263 have a measured perturbed-tree
+  number, not a different claim. 38 of those 264 have a measured perturbed-tree
   run (`probes.tsv`, one whole-gate run each; a row may name a `gap` line or a
-  per-artifact name rather than one of the 263 texts verbatim, which is why the
+  per-artifact name rather than one of the 264 texts verbatim, which is why the
   row count is not the covered count), and   `scripts/check-census` reports
-  94 distinct texts with neither: `scripts/check-census -v` names them and they
+     92 distinct texts with neither: `scripts/check-census -v` names them and they
   are the CI, GPU, distributed-trace, proof-chain, LFI, bridging and packaging
   checks added by later plans, which this table has not absorbed. The count is
   quoted rather than rounded to zero because a check this table does not name is
@@ -3034,7 +3034,7 @@ Two things this pins down that a count could not:
   facts about the compiler — they are the model's, cited as such.
 - **The counts are gate-pinned, the names are not.** `verify-invariants` prints
   `w3-approved: flux1d_certificate(100 stmt) gap_certificate(107 stmt)
-  isa(193 stmt) layout_certificate(69 stmt) linearity_certificate(67 stmt)
+  isa(193 stmt) layout_certificate(102 stmt) linearity_certificate(67 stmt)
   linearity_certificate_spans(71 stmt) liquid_split(41 stmt) quasi_rh_7_8(3 stmt)
   quasi_rh_certificate(99 stmt) service_isolation_certificate(44 stmt)
   slot_layout(23 stmt) store_projection(11 stmt) store_projection_toy(70 stmt)`

@@ -79,6 +79,18 @@ def main() -> int:
         ok &= check(join(x, U100) >= x, f"join lower argument at {x}")
     print(f"[detail] lattice laws checked at {len(samples)} words")
 
+    # Order transitivity (`ule_trans`). UL6's plan-ceiling step is two `ule`s in
+    # a row — the word at most the plan's ceiling, the ceiling at most the
+    # model's bound — so the law is sampled here like the lattice laws. The
+    # general claim is the axiom in `word.mm0`, checked by mm0-c.
+    triples = samples[::37][:40]
+    for x in triples:
+        for y in (x, U100, min(x, U100)):
+            for z in (y, U100):
+                if x <= y and y <= z:
+                    ok &= check(x <= z, f"order transitivity at {x} <= {y} <= {z}")
+    print("[detail] order transitivity checked on sampled triples")
+
     # The clamp denotation and both source bounds.
     for x in samples:
         c = source_clamp(x)

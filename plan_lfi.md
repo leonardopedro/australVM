@@ -293,7 +293,20 @@ device), and reconciled with
     makes it that case ((b) `LFI-2001`, (d) `__sandbox_load`, (e) the worker's
     `LFI-700x`, (f) `__record_new` and `LFI-5001`), and its control `LFI: the
     transcript pin refuses a removed transcript in turn (L8)` removes one marker
-    per mutant and requires the pin to fail on each. The sealed-arena half
+    per mutant and requires the pin to fail on each. Both pins have a
+    whole-gate red transcript, measured 2026-12-11 and recorded as rows in
+    `docs/data/w3/probes.tsv`: with a scratch `cps.rs` whose allocator conjunct
+    is gone (`!clamped && !address_comes_from_allocator(…)` → `!clamped`) the L5
+    pin prints `[FAIL] LFI: the LFI-5001 audit keeps its clamp, allocator and
+    field-offset legs (L5)` and its control `[FAIL] … the audit-leg pin refuses
+    each removed leg in turn (L5)` — the base no longer holds the line its
+    `allocator-removed` mutant rewrites, so the control reports `the mutation did
+    not apply` rather than a held pin — and with one `L8(a)` pass line renamed in
+    `scripts/lfi-acceptance` the L8 pin and its control go red the same way. Both
+    runs read `312 passed, 12 explained gap(s), 4 failed`, exit 1, with the other
+    308 checks green; rows `lfi-audit-leg-allocator`,
+    `lfi-audit-leg-allocator-control`, `lfi-transcript-a`,
+    `lfi-transcript-a-control`. The sealed-arena half
     of (e) is a stated gap (device/termux-app), not a claim.
   - **L10 stage B (built 2026-12-07):** the Austral-side encoder
     (`Ring.pushDescribe`/`pushPatch` in `examples/lfi-ring`) writes the
@@ -576,6 +589,19 @@ Done:
   place: replacing both charges with `global_fuel_charge(0)` fails the
   aborting half on `au_exit` (`overflow must abort, not return a wrapped
   value`, with the diagnostic already printed); restored, it passes.
+  Since 2026-12-11 the same one step covers the arithmetic intrinsics: the
+  trapping `Int64` quartet, the `Float64` arithmetic/comparison/conversion
+  group and the remote-named `au_f*` helpers each charge at entry, so a
+  float-heavy guest cannot chain free host operations. Measured by
+  `cps_tests::arithmetic_intrinsics_pay_exactly_one_step` over those twenty
+  intrinsics, the same two bounds per name (abort at 0, finish at 1). The gate
+  requires each of those bodies to carry the charge and pins the measurement's
+  child name (`const_charge_child_exit`) beside the test names, because a
+  re-exec whose `--exact` filter matches no test still exits 0 and would leave
+  the intrinsics unmeasured. Negative control measured in place: replacing
+  `au_f64_ne`'s charge with `global_fuel_charge(0)` fails the aborting half
+  (`overflow must abort, not return a wrapped value`, empty stderr); restored,
+  it passes.
 - **Both metering sites are pinned to the one symbol (2026-12-10).**
   `verify-invariants` requires `emit_fuel_step` (the loop back edge and
   self-tail restart) to route through `emit_global_fuel_step`, the only place
@@ -615,7 +641,17 @@ Done:
   detached worktree, no uncommitted edits — the gate reads
   `314 passed, 15 explained gap(s), 0 failed`
   ([transcript](docs/data/gate/2026-12-11-ocaml-shell-l2-constant-charge.log)),
-  with the three L2 pins at transcript lines 434–436.
+  with the three L2 pins at transcript lines 434–436. Re-measured again at
+  `86f438540` (the arithmetic-intrinsic charges inside that same pin, on top of
+  the other session's L5/L8 probe commit) the committed tree still reads
+  `314 passed, 15 explained gap(s), 0 failed`
+  ([transcript](docs/data/gate/2026-12-11-ocaml-shell-l2-arith.log)): the pin at
+  line 434 now requires all twenty arithmetic bodies to charge and names the
+  measurement's child, so the coverage grew without a new gate line. When the
+  P6/allocateBuffer work landed as merge `692bf5760` (merged tree
+  `d6ccfa8ce`), the same gate read the same totals
+  ([transcript](docs/data/gate/2026-12-11-ocaml-shell-l2-arith-merged.log)), so
+  the charges and their pin survive the merge.
 
 Remaining:
 - The shared budget is thread-local and armed at compile time; a host that

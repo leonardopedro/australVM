@@ -1,0 +1,591 @@
+#!/usr/bin/env python3
+# Part of the Austral project, under the Apache License v2.0 with LLVM Exceptions.
+# See LICENSE file for details.
+#
+# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+"""E5: run the frozen Egison workload manifest and report the Austral side.
+
+`docs/data/egison/benchmark_manifest.json` freezes the workloads before any
+optimisation: inputs, sizes, search strategy, result demand and the expected
+ordered checksum. This script re-derives every expected value from an
+independent Python model (the same models `scripts/egison-conformance` uses for
+the shapes it already pins), refuses a manifest whose frozen value disagrees,
+then compiles each (rule, consumer) once, calls each entry in one JIT server and
+checks the result before a sample is taken. Timing is per `call` wall time on
+the CPS/JIT server.
+
+Two limits are reported rather than hidden:
+
+  * The JIT server's `call` takes no arguments, so an entry rebuilds its input
+    on every call. The manifest's `*_setup_*` entries measure that construction
+    alone so the report can carry it; the plan's "build inputs outside the
+    timer" is otherwise not expressible through this interface.
+  * The comparator half is `scripts/egison-compare`, which runs the flake-built
+    sweet-egison binary against the same manifest (differential) and against this
+    report (ratio). This script only says whether that binary is present, so the
+    Austral slice does not depend on a Haskell toolchain. The miniEgison data
+    point remains a reported gap.
+
+The editor family is measured through the same generated request module
+`scripts/mathed-replay` uses, so the five T5/T8 operations are timed on the
+identical goldens. Its wire-format costs are reported separately: JSON request
+decoding and response formatting are Python microbenchmarks, and one cold
+`scripts/mathed-replay` invocation is reported as the one-shot authoring path
+(it includes the JIT compile, which the upstream Haskell binary does not pay).
+
+Usage:
+  scripts/egison-bench [--manifest PATH] [--iterations N] [--check]
+                       [--write PATH] [--force]
+"""
+
+import argparse
+import importlib.machinery
+import importlib.util
+import json
+import os
+import platform
+import shutil
+import statistics
+import subprocess
+import sys
+import tempfile
+import time
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+DEFAULT_MANIFEST = os.path.join(ROOT, "docs", "data", "egison", "benchmark_manifest.json")
+MODULUS = 1000000007
+
+
+def load_script(name, path):
+    """Load a project script (no `.py` suffix) as a module."""
+    loader = importlib.machinery.SourceFileLoader(name, path)
+    spec = importlib.util.spec_from_loader(name, loader)
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module
+
+
+conformance = load_script("egison_conformance", os.path.join(ROOT, "scripts", "egison-conformance"))
+replay = load_script("mathed_replay", os.path.join(ROOT, "scripts", "mathed-replay"))
+
+
+def fold(rows):
+    total = 0
+    for left, right in rows:
+        total = (total * 131 + (left * 31 + right)) % MODULUS
+    return total
+
+
+def model(spec):
+    """The independent expected value for one manifest workload."""
+    kind = spec["kind"]
+    if kind == "comb2":
+        n = spec["n"]
+        return fold([(i, j) for i in range(n) for j in range(i + 1, n)])
+    if kind == "setup":
+        return spec["n"] - 1
+    if kind == "first_sum":
+        n, goal = spec["n"], spec["goal"]
+        for i in range(n):
+            for j in range(i + 1, n):
+                if i + j == goal:
+                    return i * 31 + j
+        return -1
+    if kind == "rows_mod":
+        n, modulus = spec["n"], spec["modulus"]
+        values = [i % modulus for i in range(n)]
+        return fold([(values[i], values[j]) for i in range(n) for j in range(i + 1, n)])
+    if kind == "dedup_mod":
+        n, modulus = spec["n"], spec["modulus"]
+        values = [i % modulus for i in range(n)]
+        seen, rows = set(), []
+        for i in range(n):
+            for j in range(i + 1, n):
+                pair = tuple(sorted((values[i], values[j])))
+                if pair not in seen:
+                    seen.add(pair)
+                    rows.append(pair)
+        return fold(rows)
+    if kind == "perm2":
+        n = spec["n"]
+        return fold([(i, j) for i in range(n) for j in range(n) if i != j])
+    if kind == "perm2_values":
+        values = spec["values"]
+        n = len(values)
+        return fold([(values[i], values[j]) for i in range(n) for j in range(n) if i != j])
+    if kind == "set_pairs":
+        n = spec["n"]
+        return fold([(i, j) for i in range(n) for j in range(n)])
+    if kind == "set_repeat":
+        n, modulus = spec["n"], spec["modulus"]
+        distinct = []
+        for i in range(n):
+            value = i % modulus
+            if value not in distinct:
+                distinct.append(value)
+        return fold([(a, b) for a in distinct for b in distinct])
+    if kind == "twin_first":
+        left, right = conformance.twin_prefix(1)[0][0]
+        return left * 31 + right
+    if kind == "twin_prefix":
+        return conformance.fold_checksum(conformance.twin_prefix(spec["rows"])[0])
+    if kind == "sexy_first":
+        left, right = conformance.sexy_prefix(1)[0][0]
+        return left * 31 + right
+    if kind == "sexy_prefix":
+        return conformance.fold_checksum(conformance.sexy_prefix(spec["rows"])[0])
+    if kind == "fock_order":
+        codes = [cell % 64 for cell in spec["codes"]]
+        return conformance.fold_events(conformance.normal_order_events(codes))
+    if kind == "fock_first":
+        codes = [cell % 64 for cell in spec["codes"]]
+        for i in range(len(codes) - 1):
+            if codes[i] % 2 == 0 and codes[i + 1] % 2 == 1:
+                return i * 100 + (codes[i] // 2) * 10 + (codes[i + 1] // 2)
+        return -1
+    if kind == "fock_wick":
+        codes = [cell % 64 for cell in spec["cells"]] if "cells" in spec else [
+            cell % 64 for cell in spec["codes"]
+        ]
+        return conformance.fold_events(conformance.wick_events(codes))
+    if kind == "markup":
+        name, op, body, expected = replay.load_fixture(
+            os.path.join(ROOT, "examples", "egison", "mathed_goldens", spec["fixture"])
+        )
+        return json.loads(expected)["markup"]
+    raise ValueError("unknown model kind %r" % kind)
+
+
+def verify_manifest(rows):
+    """Recompute every expected value; a disagreement means the pin is stale."""
+    failures = 0
+    for row in rows:
+        recomputed = model(row["model"])
+        if recomputed != row["expected"]:
+            print(
+                "FAIL %s: manifest pins %r, the model computes %r; the benchmark "
+                "manifest is stale" % (row["id"], row["expected"], recomputed)
+            )
+            failures += 1
+    return failures
+
+
+def module_sources(row):
+    if row["rule"] == "MathedAdapter":
+        return [
+            "stdlib/egison/Core.aui,stdlib/egison/Core.aum",
+            "examples/egison/MathedAdapter.aui,examples/egison/MathedAdapter.aum",
+        ]
+    rule = row["rule"]
+    module = row["module"]
+    return [
+        "stdlib/egison/Core.aui,stdlib/egison/Core.aum",
+        "stdlib/egison/Producer.aui,stdlib/egison/Producer.aum",
+        "stdlib/egison/rules/%s.aui,stdlib/egison/rules/%s.aum" % (rule, rule),
+        "%s.aui,%s.aum" % (module, module),
+    ]
+
+
+class Server:
+    """One resident JIT server, driven through its `call` protocol."""
+
+    def __init__(self, command, stderr_path):
+        env = dict(os.environ)
+        env["LD_LIBRARY_PATH"] = os.pathsep.join(
+            [
+                ROOT,
+                os.path.join(ROOT, "safestos", "cranelift", "target", "release"),
+            ]
+            + ([env["LD_LIBRARY_PATH"]] if env.get("LD_LIBRARY_PATH") else [])
+        )
+        env["AUSTRAL_HW_CERT_DIR"] = tempfile.mkdtemp(prefix="egison-bench-certs-")
+        self.cert_dir = env["AUSTRAL_HW_CERT_DIR"]
+        self.stderr = open(stderr_path, "w+b")
+        self.proc = subprocess.Popen(
+            command,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=self.stderr,
+            cwd=ROOT,
+            env=env,
+        )
+        self.read_until(lambda line: line.startswith("READY"), "READY")
+
+    def read_until(self, predicate, what):
+        while True:
+            line = self.proc.stdout.readline().decode("utf-8", "replace").strip()
+            if not line:
+                if self.proc.poll() is not None:
+                    raise RuntimeError("server exited before %s" % what)
+                continue
+            if line.startswith("ERROR"):
+                raise RuntimeError(line)
+            if predicate(line):
+                return line
+
+    def call(self, entry, printed=False):
+        """Run one entry; returns (RESULT value, printed cells, milliseconds)."""
+        start = time.perf_counter()
+        self.proc.stdin.write(("call %s\n" % entry).encode())
+        self.proc.stdin.flush()
+        cells = []
+        while True:
+            line = self.proc.stdout.readline().decode("utf-8", "replace").strip()
+            if line.startswith("RESULT"):
+                value = int(line.split()[1])
+                break
+            if line.startswith("ERROR"):
+                raise RuntimeError(line)
+            if not line:
+                if self.proc.poll() is not None:
+                    raise RuntimeError("server exited during call %s" % entry)
+                continue
+            cells.append(int(line))
+        elapsed = (time.perf_counter() - start) * 1000.0
+        return value, cells, elapsed
+
+    def close(self):
+        try:
+            self.proc.stdin.write(b"exit\n")
+            self.proc.stdin.flush()
+        except (BrokenPipeError, ValueError):
+            pass
+        try:
+            self.proc.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            self.proc.kill()
+            self.proc.wait()
+        self.stderr.close()
+        import shutil
+
+        shutil.rmtree(self.cert_dir, ignore_errors=True)
+
+    def stderr_tail(self):
+        self.stderr.seek(0)
+        text = self.stderr.read().decode("utf-8", "replace")
+        return "\n".join(text.splitlines()[-15:])
+
+
+def editor_cases(rows):
+    cases = []
+    names = {}
+    for row in rows:
+        name, op, body, expected = replay.load_fixture(
+            os.path.join(ROOT, "examples", "egison", "mathed_goldens", row["model"]["fixture"])
+        )
+        table = replay.Names()
+        cells = replay.encode(op, body, table)
+        cases.append((name, op, expected, cells))
+        names[row["entry"]] = (op, table)
+    return cases, names
+
+
+def measure(rows, iterations):
+    """Check every row, then time it. Returns (results, failures)."""
+    failures = 0
+    results = []
+    groups = {}
+    for row in rows:
+        key = (row["rule"], row["module"])
+        groups.setdefault(key, []).append(row)
+    for (rule, module), group_rows in groups.items():
+        stderr_path = tempfile.mkstemp(prefix="egison-bench-stderr-")[1]
+        command = [os.path.join(ROOT, "austral"), "compile"] + module_sources(group_rows[0]) + [
+            "--target-type=tc",
+            "--jit-server",
+            "--allow-all",
+        ]
+        if rule == "MathedAdapter":
+            cases, _ = editor_cases(group_rows)
+            generated = tempfile.mkdtemp(prefix="egison-bench-request-")
+            path = os.path.join(generated, "MathedRequest.aum")
+            with open(path, "w", encoding="utf-8") as handle:
+                handle.write(replay.generate_module(cases))
+            command.append(path)
+        server = None
+        try:
+            server = Server(command, stderr_path)
+            for row in group_rows:
+                value, cells, _ = server.call(row["entry"], printed=rule == "MathedAdapter")
+                if rule == "MathedAdapter":
+                    op, table = editor_names[row["entry"]]
+                    got = replay.decode(op, cells, table)
+                    ok = got == row["expected"]
+                    shown = got
+                else:
+                    ok = value == row["expected"]
+                    shown = value
+                if not ok:
+                    print(
+                        "FAIL %s: expected %r, got %r"
+                        % (row["id"], row["expected"], shown)
+                    )
+                    failures += 1
+                    continue
+                samples = []
+                if iterations > 0:
+                    for _ in range(iterations):
+                        value, cells, elapsed = server.call(
+                            row["entry"], printed=rule == "MathedAdapter"
+                        )
+                        if rule == "MathedAdapter":
+                            if replay.decode(op, cells, table) != row["expected"]:
+                                print("FAIL %s: drifted during timing" % row["id"])
+                                failures += 1
+                                break
+                        elif value != row["expected"]:
+                            print("FAIL %s: drifted during timing" % row["id"])
+                            failures += 1
+                            break
+                        samples.append(elapsed)
+                if samples:
+                    results.append(
+                        {
+                            "row": row,
+                            "iterations": len(samples),
+                            "median_ms": statistics.median(samples),
+                            "min_ms": min(samples),
+                            "max_ms": max(samples),
+                        }
+                    )
+        except (RuntimeError, OSError) as error:
+            print("FAIL %s: %s" % (module, error))
+            if server is not None:
+                print(server.stderr_tail())
+            else:
+                with open(stderr_path, "rb") as handle:
+                    tail = handle.read().decode("utf-8", "replace").splitlines()[-15:]
+                print("\n".join(tail))
+            failures += 1
+        finally:
+            if server is not None:
+                server.close()
+            os.unlink(stderr_path)
+    return results, failures
+
+
+def authoring_costs(editor_paths):
+    """The wire-format split E5 asks the editor family to report separately."""
+    costs = []
+    fixtures = [
+        os.path.join(ROOT, "examples", "egison", "mathed_goldens", os.path.basename(path))
+        for path in editor_paths
+    ]
+    if fixtures:
+        passes = 200 * len(fixtures)
+        start = time.perf_counter()
+        for _ in range(200):
+            for path in fixtures:
+                with open(path, encoding="utf-8") as handle:
+                    data = json.load(handle)
+                if "input" in data:
+                    json.loads(data["input"])
+        costs.append(("editor_json_decode", (time.perf_counter() - start) * 1e6 / passes))
+        start = time.perf_counter()
+        for _ in range(200):
+            for path in fixtures:
+                with open(path, encoding="utf-8") as handle:
+                    data = json.load(handle)
+                markup = data["markup"] if "markup" in data else json.loads(data["expected"])["markup"]
+                replay.json_markup(markup)
+        costs.append(("editor_json_format", (time.perf_counter() - start) * 1e6 / passes))
+    replay_script = os.path.join(ROOT, "scripts", "mathed-replay")
+    if fixtures and os.path.isfile(replay_script):
+        start = time.perf_counter()
+        result = subprocess.run(
+            [sys.executable, replay_script],
+            cwd=ROOT,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=300,
+        )
+        elapsed = (time.perf_counter() - start) * 1000.0
+        costs.append(("editor_one_shot", elapsed))
+        if result.returncode != 0:
+            costs.append(("editor_one_shot_failed", result.returncode))
+    return costs
+
+
+def comparator_binary():
+    """The E5 reference binary, if this host has one (`nix build .#egison-comparator`)."""
+    path = os.environ.get("EGISON_COMPARATOR")
+    if path and os.path.isfile(path):
+        return path
+    return shutil.which("egison-comparator")
+
+
+def host_facts():
+    return {
+        "host": platform.node() or "unknown",
+        "machine": platform.machine(),
+        "platform": platform.platform(),
+        "cpus": os.cpu_count(),
+        "date": time.strftime("%Y-%m-%d"),
+    }
+
+
+def write_report(path, rows, results, costs, failures, force):
+    if os.path.exists(path) and not force:
+        print("refusing to overwrite %s (pass --force)" % path)
+        return 1
+    facts = host_facts()
+    revision = subprocess.run(
+        ["git", "-C", ROOT, "rev-parse", "--short", "HEAD"],
+        stdout=subprocess.PIPE,
+        text=True,
+    ).stdout.strip() or "unknown"
+    # A report written mid-edit must not name a revision whose tree cannot
+    # reproduce it: mark the measured paths dirty when they differ from HEAD.
+    pending = subprocess.run(
+        [
+            "git",
+            "-C",
+            ROOT,
+            "status",
+            "--porcelain",
+            "--",
+            "scripts/egison-bench",
+            "examples/egison",
+            "stdlib/egison",
+        ],
+        stdout=subprocess.PIPE,
+        text=True,
+    ).stdout.strip()
+    if pending:
+        revision += "-dirty"
+    lines = [
+        "# PLAN_egison.md E5, Austral side only. Manifest:",
+        "#   docs/data/egison/benchmark_manifest.json (frozen before optimisation)",
+        "# Method: per-`call` wall time on the CPS/JIT server, after one warmup call;",
+        "#   each entry rebuilds its input because `call` takes no arguments, and the",
+        "#   manifest's *_setup_* rows measure that construction alone.",
+        "# Host: %s %s, %s, %s CPUs" % (facts["host"], facts["machine"], facts["platform"], facts["cpus"]),
+        "# Tree: australVM %s, %s" % (revision, facts["date"]),
+        (
+            "# Comparator: measured by scripts/egison-compare (sweet-egison 0.1.2.1, GHC 9.10.3); "
+            "run it with --austral %s for the ratio." % path
+            if comparator_binary()
+            else "# Comparator: [gap] Sweet Egison 0.1.2.1 / GHC 9.10.3 absent; no ratio measured."
+        ),
+        "# egison_bench_failures=%d" % failures,
+        "family\tid\tentry\titerations\tmedian_ms\tmin_ms\tmax_ms\texpected",
+    ]
+    for result in results:
+        row = result["row"]
+        lines.append(
+            "%s\t%s\t%s\t%d\t%.3f\t%.3f\t%.3f\t%s"
+            % (
+                row["family"],
+                row["id"],
+                row["entry"],
+                result["iterations"],
+                result["median_ms"],
+                result["min_ms"],
+                result["max_ms"],
+                row["expected"],
+            )
+        )
+    if costs:
+        lines.append(
+            "# authoring path (wire format), measured outside the rule rows: "
+            "json decode/format in microseconds per fixture pass; the one-shot "
+            "replay in milliseconds per run, including the JIT compile the "
+            "upstream Haskell binary does not pay"
+        )
+        for name, value in costs:
+            lines.append(
+                "authoring\t%s\t-\t-\t%.3f\t-\t-\t%s"
+                % (name, value, "ms per run" if name == "editor_one_shot" else "us per fixture pass")
+            )
+    with open(path, "w", encoding="utf-8") as handle:
+        handle.write("\n".join(lines) + "\n")
+    print("wrote %s" % path)
+    return 0
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--manifest", default=DEFAULT_MANIFEST)
+    parser.add_argument("--iterations", type=int, default=None)
+    parser.add_argument("--check", action="store_true", help="verify only, no timings")
+    parser.add_argument("--write", default=None)
+    parser.add_argument("--force", action="store_true")
+    args = parser.parse_args()
+
+    with open(args.manifest, encoding="utf-8") as handle:
+        manifest = json.load(handle)
+    rows = manifest["workloads"]
+    iterations = 0 if args.check else (
+        args.iterations if args.iterations is not None else manifest.get("iterations", 5)
+    )
+
+    failures = verify_manifest(rows)
+    if failures:
+        print("%d manifest pin(s) disagree with the models" % failures)
+        return 1
+
+    global editor_names
+    editor_names = {}
+    if any(row["rule"] == "MathedAdapter" for row in rows):
+        _, editor_names = editor_cases([row for row in rows if row["rule"] == "MathedAdapter"])
+
+    results, measure_failures = measure(rows, iterations)
+    failures += measure_failures
+
+    print("\n%-18s %-26s %10s %10s %10s" % ("family", "id", "median_ms", "min_ms", "max_ms"))
+    for result in results:
+        print(
+            "%-18s %-26s %10.3f %10.3f %10.3f"
+            % (
+                result["row"]["family"],
+                result["row"]["id"],
+                result["median_ms"],
+                result["min_ms"],
+                result["max_ms"],
+            )
+        )
+
+    costs = []
+    if not args.check and any(row["rule"] == "MathedAdapter" for row in rows):
+        editor_rows = [row for row in rows if row["rule"] == "MathedAdapter"]
+        costs = authoring_costs(
+            [
+                os.path.join("examples", "egison", "mathed_goldens", row["model"]["fixture"])
+                for row in editor_rows
+            ]
+        )
+        for name, value in costs:
+            print("authoring %-22s %.3f %s" % (name, value, "ms" if name == "editor_one_shot" else "us"))
+
+    comparator = comparator_binary()
+    if comparator:
+        print(
+            "\nE5 comparator: %s is present; run scripts/egison-compare --austral <this report> "
+            "for the AustralVM/Sweet ratio." % comparator
+        )
+    else:
+        print(
+            "\n[gap] E5 comparator: %s %s on GHC %s with %s is absent on this host; "
+            "the plan's AustralVM/Sweet ratio is not measured."
+            % (
+                manifest["comparator"]["sweet_egison"],
+                "and miniEgison",
+                manifest["comparator"]["ghc"],
+                " ".join(manifest["comparator"]["flags"]),
+            )
+        )
+
+    if failures:
+        print("\n%d benchmark failure(s)" % failures)
+        return 1
+    if args.check:
+        print("\nall %d manifest workloads reproduce their frozen checksums" % len(rows))
+        return 0
+    if args.write:
+        return write_report(args.write, rows, results, costs, failures, args.force)
+    print("\nall %d manifest workloads reproduce; pass --write PATH to record the report" % len(rows))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

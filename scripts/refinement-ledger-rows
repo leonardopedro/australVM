@@ -116,20 +116,33 @@ def check_span(span: dict) -> None:
 
 
 def check_arena(arena: dict) -> None:
-    """The P6 figures. `cap: null` means the host declared no ceiling."""
+    """The P6 figures: the walk's bytes, steps and depth against the host's
+    declared `CompilerArena`, `StepMax` and `StackMax`. A `null` ceiling means
+    the host declared none, and only that half goes unstated."""
     if "bytes" not in arena:
         raise RowError(f"arena row is missing `bytes`: {arena}")
     if arena["bytes"] < 0:
         raise RowError(f"arena bytes {arena['bytes']} is negative")
-    cap = arena.get("cap")
-    if cap is None:
-        return
-    if cap < 0:
-        raise RowError(f"the declared arena {cap} is negative")
-    if arena["bytes"] > cap:
-        raise RowError(
-            f"the pass allocates {arena['bytes']} bytes against an arena of {cap}: "
-            "the compiler is outside the bound it imposes on modules")
+    for what in ("steps", "depth"):
+        figure = arena.get(what)
+        if not isinstance(figure, int) or isinstance(figure, bool):
+            raise RowError(f"the pass's `{what}` is {figure!r}, not an integer")
+        if figure < 0:
+            raise RowError(f"the pass's {what} {figure} is negative")
+    for figure, bound in (("bytes", "cap"), ("steps", "step_max"),
+                          ("depth", "stack_max")):
+        ceiling = arena.get(bound)
+        if ceiling is None:
+            continue
+        if not isinstance(ceiling, int) or isinstance(ceiling, bool):
+            raise RowError(f"the declared {bound} {ceiling!r} is not an integer")
+        if ceiling < 0:
+            raise RowError(f"the declared {bound} {ceiling} is negative")
+        if arena[figure] > ceiling:
+            raise RowError(
+                f"the pass's {figure} is {arena[figure]} against a declared {bound} "
+                f"of {ceiling}: the compiler is outside the bound it imposes on "
+                "modules")
 
 
 def _symbolic_figure(loop: dict, key: str) -> dict:
@@ -547,6 +560,14 @@ def facts(rows: dict) -> tuple[list[str], list[str]]:
         if arena.get("cap") is not None:
             axioms.append(
                 "axiom passes_are_within_the_arena: $ le (arena pass_row) arena_cap $;\n")
+        if arena.get("step_max") is not None:
+            axioms.append(
+                "axiom a_pass_is_within_the_step_bound: "
+                "$ le (pass_steps pass_row) step_max $;\n")
+        if arena.get("stack_max") is not None:
+            axioms.append(
+                "axiom a_pass_keeps_its_stack: "
+                "$ le (depth pass_row) stack_max $;\n")
     return terms, axioms
 
 
@@ -698,6 +719,36 @@ def theorems(rows: dict) -> list[tuple[str, str]]:
             "theorem arena_is_not_negative: $ le zero arena_cap $",
             "(le_zero)",
         ))
+        if arena.get("step_max") is not None:
+            out.append((
+                f"-- the walk's {arena.get('steps')} step(s) against a StepMax of "
+                f"{arena['step_max']}",
+                "",
+            ))
+            out.append((
+                "theorem pass_steps_in_the_step_bound: "
+                "$ le (pass_steps pass_row) step_max $",
+                "(a_pass_is_within_the_step_bound)",
+            ))
+            out.append((
+                "theorem step_bound_is_not_negative: $ le zero step_max $",
+                "(le_zero)",
+            ))
+        if arena.get("stack_max") is not None:
+            out.append((
+                f"-- the walk's {arena.get('depth')}-deepest declaration against a "
+                f"StackMax of {arena['stack_max']}",
+                "",
+            ))
+            out.append((
+                "theorem pass_depth_in_the_stack_bound: "
+                "$ le (depth pass_row) stack_max $",
+                "(a_pass_keeps_its_stack)",
+            ))
+            out.append((
+                "theorem stack_bound_is_not_negative: $ le zero stack_max $",
+                "(le_zero)",
+            ))
     return out
 
 
@@ -784,9 +835,21 @@ def selftest() -> int:
         "a negative offset": {**good, "index": 0, "off": -8},
     }
     arena_cases = {
-        "an arena over the cap": {"bytes": 8192, "cap": 4096},
-        "a negative arena": {"bytes": -1, "cap": 4096},
-        "a negative cap": {"bytes": 16, "cap": -1},
+        "an arena over the cap": {"bytes": 8192, "cap": 4096, "steps": 4,
+                                 "step_max": 1024, "depth": 3, "stack_max": 64},
+        "a negative arena": {"bytes": -1, "cap": 4096, "steps": 4,
+                             "step_max": 1024, "depth": 3, "stack_max": 64},
+        "a negative cap": {"bytes": 16, "cap": -1, "steps": 4,
+                           "step_max": 1024, "depth": 3, "stack_max": 64},
+        "a walk over the StepMax": {"bytes": 16, "cap": 4096, "steps": 2048,
+                                    "step_max": 1024, "depth": 3, "stack_max": 64},
+        "a negative step count": {"bytes": 16, "cap": 4096, "steps": -1,
+                                  "step_max": 1024, "depth": 3, "stack_max": 64},
+        "a declaration deeper than the StackMax": {
+            "bytes": 16, "cap": 4096, "steps": 4, "step_max": 1024,
+            "depth": 96, "stack_max": 64},
+        "a walk with no step figure": {"bytes": 16, "cap": 4096, "depth": 3,
+                                       "stack_max": 64},
     }
     refused = 0
     for what, span in span_cases.items():
@@ -894,8 +957,10 @@ def selftest() -> int:
             print(f"[FAIL] selftest: the ground edge accepted {what}")
         except RowError:
             refused += 1
-    check_arena({"bytes": 16, "cap": None})
-    check_arena({"bytes": 16, "cap": 32})
+    check_arena({"bytes": 16, "cap": None, "steps": 4, "step_max": None,
+                 "depth": 3, "stack_max": None})
+    check_arena({"bytes": 16, "cap": 32, "steps": 4, "step_max": 1024,
+                 "depth": 3, "stack_max": 64})
     # Completeness: a document whose rows and denominators agree is accepted ...
     two_loops = [{"clause": "P1"}, {"clause": "P1"}]
     check_coverage({"loops": two_loops,

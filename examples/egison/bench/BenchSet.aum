@@ -1,0 +1,72 @@
+--
+-- PLAN_egison.md's E5 set workload, over the generated set matcher. The rule
+-- enumerates each pair of representatives (a repeated value is not a new
+-- element), so `bs_repeat_400` over `position % 200` must agree with
+-- `bs_pairs_200`; the bench manifest pins both.
+--
+-- SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+import Egison.Core (
+    Target,
+    ChecksumOf,
+    allocate,
+    put,
+    get,
+    release
+);
+import Egison.Rules.SetPairs (
+    foldRows
+);
+
+module body Example.EgisonBenchSet is
+    function ascending(count: Index): Target is
+        var target: Target := allocate(count);
+        var i: Index := 0;
+        var value: Int64 := 0;
+        while i < count do
+            put(target, i, value);
+            i := i + 1;
+            value := value + 1;
+        end while;
+        return target;
+    end;
+
+    function repeated(count: Index, modulus: Int64): Target is
+        var target: Target := allocate(count);
+        var i: Index := 0;
+        var value: Int64 := 0;
+        while i < count do
+            put(target, i, value);
+            i := i + 1;
+            value := value + 1;
+            if value = modulus then
+                value := 0 : Int64;
+            else
+                skip;
+            end if;
+        end while;
+        return target;
+    end;
+
+    function bs_pairs_100(): Int64 is
+        var count: Index := 100;
+        return foldRows(ascending(count), count, ChecksumOf());
+    end;
+
+    function bs_pairs_200(): Int64 is
+        var count: Index := 200;
+        return foldRows(ascending(count), count, ChecksumOf());
+    end;
+
+    function bs_repeat_400(): Int64 is
+        var count: Index := 400;
+        return foldRows(repeated(count, 200 : Int64), count, ChecksumOf());
+    end;
+
+    function bs_setup_200(): Int64 is
+        var count: Index := 200;
+        let target: Target := ascending(count);
+        let last: Int64 := get(target, count - 1);
+        release(target);
+        return last;
+    end;
+end module body.

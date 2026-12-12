@@ -41,10 +41,13 @@
 --   range is non-empty and holds its value.
 --
 --   P6 (compiler self-bound). Every pass's row reports the bytes its own walk
---   allocates against the declared `CompilerArena`; a budget that covers the
---   passes charged together covers each of them.
+--   allocates against the declared `CompilerArena`, the steps it took against
+--   the declared `StepMax`, and the depth it recursed to against the declared
+--   `StackMax`; a budget that covers the passes charged together covers each of
+--   them, and the compiler's `StepMax` is the same one a program's loop is
+--   bounded by (N10).
 --
--- WHAT IS PROVED (14 theorems, 0 sorry) — see the `.mm1` for the table.
+-- WHAT IS PROVED (18 theorems, 0 sorry) — see the `.mm1` for the table.
 --
 -- WHAT IS ASSUMED, AND WHY. MM0 has no arithmetic: `Idx` is uninterpreted, and
 -- `plus`/`ieq`/`le` are uninterpreted terms, so the profile's laws arrive as
@@ -92,10 +95,17 @@ term edges (r: Row): Idx;
 term off (r: Row): Idx;
 term len (r: Row): Idx;
 term extent (b: Row): Idx;
--- P6's figures: the bytes the pass's own walk allocates, and the declared
--- `CompilerArena` the host profile gives it.
+-- P6's figures: the bytes the pass's own walk allocates, the declared
+-- `CompilerArena` the host profile gives it, the steps that walk took and the
+-- depth it recursed to, against the declared `StackMax`. The compiler's own
+-- `StepMax` is P1's `step_max`: N10 says the compiler stays inside the same
+-- bound it enforces on the programs it admits, so there is one declared budget,
+-- not two.
 term arena (p: Row): Idx;
 term arena_cap: Idx;
+term pass_steps (p: Row): Idx;
+term depth (p: Row): Idx;
+term stack_max: Idx;
 -- P1's figures: the iterations a loop row took, the measure the source's
 -- totality check gave it, and the declared `StepMax` every lowering must reach
 -- `Return` within.
@@ -180,9 +190,14 @@ axiom the_range_ends_above_the_value (r: Row) (h: $ enclosed r $):
 -- ── This build's rows ──────────────────────────────────────────────
 term loop_0: Row;
 term loop_0_bound: Idx;
+term loop_1: Row;
+term loop_1_bound: Idx;
 axiom loop_0_steps: $ ieq (steps loop_0) (plus loop_0_bound (plus zero one)) $;
 axiom loop_0_measure: $ ieq (measure loop_0) (plus loop_0_bound (plus (plus zero one) one)) $;
 axiom loop_0_spends_one: $ le (plus (steps loop_0) one) (measure loop_0) $;
+axiom loop_1_steps: $ ieq (steps loop_1) (plus loop_1_bound zero) $;
+axiom loop_1_measure: $ ieq (measure loop_1) (plus loop_1_bound (plus zero one)) $;
+axiom loop_1_spends_one: $ le (plus (steps loop_1) one) (measure loop_1) $;
 
 -- ── The clauses, instantiated ──────────────────────────────────────
 pub theorem p1_the_iterations_are_within_measure (l: Row)
@@ -194,3 +209,6 @@ pub theorem p1_a_loop_fits_the_step_bound (l: Row)
 -- Symbolic.upto i: for ... from 0 to n runs n +1 time(s), measured n +2
 pub theorem loop_0_within_measure: $ le (steps loop_0) (measure loop_0) $ = '(p1_the_iterations_are_within_measure (loop_0_spends_one));
 pub theorem loop_0_fits_the_step_bound: $ le (steps loop_0) step_max $ = '(p1_a_loop_fits_the_step_bound (loop_0_spends_one));
+-- Symbolic.uptoFromOne i: for ... from 1 to n runs n +0 time(s), measured n +1
+pub theorem loop_1_within_measure: $ le (steps loop_1) (measure loop_1) $ = '(p1_the_iterations_are_within_measure (loop_1_spends_one));
+pub theorem loop_1_fits_the_step_bound: $ le (steps loop_1) step_max $ = '(p1_a_loop_fits_the_step_bound (loop_1_spends_one));

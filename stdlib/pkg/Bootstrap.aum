@@ -30,14 +30,21 @@ name+version+content, so re-ingesting with the same name and version
 reproduces it exactly; a recipe that named an unhashed digest would claim
 an input the store cannot resolve.
 
-These four hexes were re-measured on 2026-12-08. The ML-DSA-65 migration
-made the manifest format part of the unsigned encoding (`FORMAT_V4` in
-`safestos/pkg/avm-manifest`), which moved every cell identity in the
-store, so the values recorded on 2026-11-18 no longer reproduced: the
-chain stopped at its first stage with `source 55b85fce… not found`. The
-tarballs' upstream sha256 are unchanged (checked against the pins), and
+These four hexes were re-measured on 2026-12-11. `FORMAT_V5`
+(`safestos/pkg/avm-manifest`) adds the prefix description
+(`prefix_profile`/`prefix_mode`) to the encoded manifest, which moved every
+cell identity in the store, so the values recorded on 2026-12-08 no longer
+reproduced: the chain stopped at its first stage with `source 7dc71ad0… not
+found`. The same thing happened once before, for the same reason: the
+ML-DSA-65 migration made the manifest format part of the unsigned encoding
+(`FORMAT_V4`) and moved every identity, so the 2026-11-18 values stopped
+reproducing (`source 55b85fce… not found`).
+
+The tarballs' upstream sha256 are unchanged (checked against the pins), and
 ingesting each one into two fresh stores printed the same four values
-each time, so these are the current identities of the same bytes.
+each time, so these are the current identities of the same bytes. A prefix
+itself never enters the identity (gate 11.1); the *format version* does, so
+this list moves only with a format bump.
 """
 import Derivation (Derivation, List, Nil, Cons, Pair);
 
@@ -46,7 +53,7 @@ module body Bootstrap is
         name => "bootstrap_seed",
         version => "0.1.0",
         sources => Cons(
-            head => "7dc71ad0d1edfb062a37313aaaffc448e9b99cbb587f338d9ebfa54e7c0609fa",
+            head => "d68aa181ba533c92f7f3a43c9988c2c0a60178b29c7a5873a2c82913d70e7db6",
             tail => Nil(): List[Span[Nat8, Static]]),
         dependencies => Nil(): List[Span[Nat8, Static]],
         env_vars => Cons(
@@ -59,7 +66,7 @@ module body Bootstrap is
         name => "musl",
         version => "1.2.5",
         sources => Cons(
-            head => "0a42487ea6162c9bb89a06eb11ea3c0b78aee86b79b8c4089eaf54b2db75967f",
+            head => "3fcd1907ad2ecbecda96eb5c010a1b78167678e17dacec0bffc5788633dbcb39",
             tail => Nil(): List[Span[Nat8, Static]]),
         dependencies => Cons(
             head => "bootstrap_seed",
@@ -72,7 +79,7 @@ module body Bootstrap is
         name => "busybox",
         version => "1.36.1",
         sources => Cons(
-            head => "a366c85f55131b0c748e1e763000d7bdb01745a62d1cd0360d8ac72c523baf27",
+            head => "dc1d75230fe6e29f5e34c61eef21c928a005f52eae3e7f81025936f67629b757",
             tail => Nil(): List[Span[Nat8, Static]]),
         dependencies => Cons(
             head => "musl",
@@ -87,7 +94,7 @@ module body Bootstrap is
         name => "hello",
         version => "2.12",
         sources => Cons(
-            head => "a9ea00d96e65a2fe550f50560635f6eb57776f57a57bed2ff1a2def205b6a1f6",
+            head => "e6e7a109ec6f683cd0ac7ac58bccfbb674f3f3a5bd812e8c89c49a80026081ff",
             tail => Nil(): List[Span[Nat8, Static]]),
         dependencies => Cons(
             head => "musl",

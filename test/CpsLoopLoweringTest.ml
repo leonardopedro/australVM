@@ -328,20 +328,21 @@ let test_a_pointer_index_is_read_only _ =
       assert_bool ("the refusal does not say it is read-only: " ^ rendered)
         (contains rendered "read-only")
 
-(* Reachability, the anchor half, now that the index operator exists: a buffer
-   from `Memory.allocateBuffer` still makes no register claim. The fixture
-   indexes it at literals — the same shape as the tile above — but the
-   allocation lowers to a call of the monomorphized `allocateBuffer`
-   (`addr = monomorph_(Id.MonoId 13)(4)`), whose *own* body is
-   `return au_calloc(8, count)`. The recognizer looks for the `au_calloc`
-   embed and the `MArrayIndex` uses in the body it is judging, and this body
-   has neither, so the buffer stays in memory.
+(* Reachability, the anchor half: a buffer from `Memory.allocateBuffer` is a
+   register tile when the *call* is the anchor. The fixture indexes it at
+   literals, and the allocation lowers to a call of the monomorphized
+   `allocateBuffer` (`addr = monomorph_(Id.MonoId 13)(4)`), whose own body is
+   `return au_calloc(8, count)` — so the anchor and the uses sit in different
+   functions. The recognizer links them: a function monomorph with one return,
+   the `au_calloc` embed, and that embed's count its own parameter is the
+   allocator, and a call to it with a literal count is the tile's anchor. The
+   mono id is opaque, so that *shape* is the identity; a fixed-size allocator or
+   one that returns something else is not an allocator and grants nothing.
 
-   That is the honest boundary: `a[k]` makes a buffer *indexable*, but a tile
-   is only claimed when the allocation anchor and every use sit in the same
-   function. This test fails the day the frontend inlines the allocator or
-   otherwise lets a source module carry its own anchor. *)
-let test_a_source_allocator_buffer_makes_no_register_claim _ =
+   The buffer never escapes (the recognizer refuses any use that is not a
+   constant index), so promoting it is sound: the elements become variables and
+   the allocation disappears from the emitted CPS. *)
+let test_a_source_allocator_buffer_is_a_register_tile _ =
   let aum =
     tile_source ~imports:"Address, allocateBuffer"
       [ "function tileSum(): Float64 is\n\
@@ -356,11 +357,95 @@ let test_a_source_allocator_buffer_makes_no_register_claim _ =
   match prepare_source aum with
   | _, prepared ->
       let json = HardwareBoundsGate.plan_json prepared.Compiler.prepared_mono in
-      assert_bool ("a source buffer became a register claim: " ^ json)
-        (contains json "\"registers\":[]")
+      assert_bool ("the allocateBuffer tile was not claimed: " ^ json)
+        (contains json
+           "\"registers\":[{\"name\":\"reg t\",\"dtype\":\"f64\",\"len\":4,\"indices\":[0,3]}]");
+      let (funcs, _) = Compiler_cps.compile_module_cps prepared.Compiler.prepared_mono in
+      let lowered =
+        match List.find_opt (fun (f: CpsGen.function_def) -> f.CpsGen.name = "tileSum") funcs with
+        | Some f -> CpsGen.string_of_stmt f.CpsGen.body
+        | None -> assert_failure "no CPS function named tileSum"
+      in
+      assert_bool ("the tile's allocator call survived: " ^ lowered)
+        (not (contains lowered "monomorph_"));
+      assert_bool ("the buffer's elements are not variables: " ^ lowered)
+        (contains lowered "__tile_t_3")
   | exception Error.Austral_error e ->
       assert_failure
         ("the buffer fixture failed the frontend:\n" ^ error_text e)
+
+(* The same promotion executes: the elements are registers, so a JIT run of the
+   fixture returns 1.5 + 2.5 as an f64 bit pattern. A lowering that kept the
+   pointer but pointed it at a dead zero would fail here, not in the plan. *)
+let test_a_source_allocator_tile_executes _ =
+  let aum =
+    tile_source ~imports:"Address, allocateBuffer"
+      [ "function tileSum(): Float64 is\n\
+        \        var t: Address[Float64] := allocateBuffer(4);\n\
+        \        t[0] := 1.5;\n\
+        \        t[3] := 2.5;\n\
+        \        let a: Float64 := t[0];\n\
+        \        let b: Float64 := t[3];\n\
+        \        return a + b;\n\
+         end;" ]
+  in
+  match prepare_source aum with
+  | _, prepared ->
+      let (funcs, _) = Compiler_cps.compile_module_cps prepared.Compiler.prepared_mono in
+      let fn =
+        match List.find_opt (fun (f: CpsGen.function_def) -> f.CpsGen.name = "tileSum") funcs with
+        | Some f -> f
+        | None -> assert_failure "no CPS function named tileSum"
+      in
+      assert_bool "the JIT bridge did not initialize"
+        (CamlCompiler_rust_bridge.initialize ());
+      let (ptr, err) =
+        CamlCompiler_rust_bridge.compile_binary (CpsGen.serialize_functions [ fn ])
+      in
+      if ptr = Int64.zero then
+        assert_failure
+          ("the allocateBuffer tile did not compile: "
+           ^ (match err with Some message -> message | None -> "unknown"));
+      assert_equal ~printer:Int64.to_string 0x4010000000000000L
+        (CamlCompiler_rust_bridge.execute_function ptr)
+  | exception Error.Austral_error e ->
+      assert_failure ("the buffer fixture failed the frontend:\n" ^ error_text e)
+
+(* The refusal half of the call anchor: a buffer that *escapes* is not a tile.
+   Handing the pointer to another function — the recognizer's "a call that
+   hands the pointer out" — puts the elements behind a name the promotion does
+   not control, so the whole buffer stays a memory allocation. The recognizer
+   keeps a tile whole or not at all; this pins the refusal end of that, where
+   the allocation is visible and the plan claims no registers. *)
+let test_an_escaping_allocator_buffer_is_not_a_tile _ =
+  let aum =
+    tile_source ~imports:"Address, allocateBuffer"
+      [ "function peek(p: Address[Float64]): Float64 is\n\
+        \        return p[0];\n\
+         end;";
+        "function escaped(): Float64 is\n\
+        \        var t: Address[Float64] := allocateBuffer(4);\n\
+        \        t[0] := 1.5;\n\
+        \        return peek(t);\n\
+         end;" ]
+  in
+  match prepare_source aum with
+  | _, prepared ->
+      let json = HardwareBoundsGate.plan_json prepared.Compiler.prepared_mono in
+      assert_bool ("the escaping buffer was claimed as a tile: " ^ json)
+        (contains json "\"registers\":[]");
+      let (funcs, _) = Compiler_cps.compile_module_cps prepared.Compiler.prepared_mono in
+      let lowered =
+        match List.find_opt (fun (f: CpsGen.function_def) -> f.CpsGen.name = "escaped") funcs with
+        | Some f -> CpsGen.string_of_stmt f.CpsGen.body
+        | None -> assert_failure "no CPS function named escaped"
+      in
+      (* The refusal is a placement, not an error: the allocation is still
+         emitted, because a buffer that escapes really does need memory. *)
+      assert_bool ("the escaping buffer's allocation was dropped: " ^ lowered)
+        (contains lowered "monomorph_")
+  | exception Error.Austral_error e ->
+      assert_failure ("the escape fixture failed the frontend:\n" ^ error_text e)
 
 (* UL5's producer: the rows `scripts/refinement-ledger-rows` certifies.
 
@@ -371,6 +456,20 @@ let test_a_source_allocator_buffer_makes_no_register_claim _ =
    script finding its rows) and by `scripts/refinement-ledger-rows` (the figures
    and the MM0 instance). Setting `AUSTRAL_REFINEMENT_ROWS` writes the rows the
    committed artifact is generated from, which is how `mm0/rows/` is refreshed. *)
+(* The host's declared P6 ceilings. The suite states them as constants rather
+   than reading the environment so `dune runtest` with no environment reproduces
+   the committed rows byte for byte; a real compile reads the same three figures
+   from `AUSTRAL_COMPILER_ARENA`/`AUSTRAL_STEP_MAX`/`AUSTRAL_STACK_MAX`
+   (`HardwareBoundsGate.declared_ceilings`), and a row with an absent ceiling
+   says `null` rather than inventing a budget. *)
+let declared_arena = 65536
+let declared_step_max = 1024
+let declared_stack_max = 64
+
+let plan_rows ~mono () =
+  HardwareBoundsGate.refinement_rows_json ~compiler_arena:declared_arena
+    ~step_max:declared_step_max ~stack_max:declared_stack_max mono
+
 let test_the_refinement_rows_report_the_tile _ =
   let open Stages.Mtast in
   let decl =
@@ -382,8 +481,7 @@ let test_the_refinement_rows_report_the_tile _ =
         tile_body () )
   in
   let rows =
-    HardwareBoundsGate.refinement_rows_json ~compiler_arena:4096
-      (MonoModule (tile_module_name, [ decl ]))
+    plan_rows ~mono:(MonoModule (tile_module_name, [ decl ])) ()
   in
   let json = Yojson.Basic.to_string rows in
   write_rows json "Tiles";
@@ -392,9 +490,47 @@ let test_the_refinement_rows_report_the_tile _ =
   assert_bool json (contains json "\"tile\":\"reg t\"");
   assert_bool json (contains json "\"off\":24");
   assert_bool json (contains json "\"extent\":32");
-  (* The arena is the plan's own figure against the host's declared ceiling. *)
+  (* P6's three figures are the plan's own: the arena the walk charges, the
+     steps it took and the depth it recursed to, each against the host's
+     declared ceiling. *)
   assert_bool json (contains json "\"clause\":\"P6\"");
-  assert_bool json (contains json "\"cap\":4096")
+  assert_bool json (contains json "\"cap\":65536");
+  assert_bool json (contains json "\"step_max\":1024");
+  assert_bool json (contains json "\"stack_max\":64");
+  assert_bool json (contains json "\"steps\":");
+  assert_bool json (contains json "\"depth\":")
+
+(* P6's other half: a host that declares no `StepMax` and no `StackMax` still
+   has a walk, so the row states the figures and puts `null` where the ceilings
+   would be. That is the case `scripts/refinement-ledger-rows` refuses to
+   state, and pinning it keeps "the host declared none" from drifting into a
+   default: a `null` that became `1024` would certify a budget nobody declared.
+   The arena ceiling is still there, so the group also shows the mixed case —
+   one half stated, two halves left out of the instance. *)
+let test_a_host_that_declares_no_bounds_states_none _ =
+  let open Stages.Mtast in
+  let decl =
+    MFunction
+      ( Id.fresh_decl_id (),
+        Identifier.make_ident "tileFn",
+        [],
+        MonoType.MonoDoubleFloat,
+        tile_body () )
+  in
+  let mono = MonoModule (Identifier.make_mod_name "Undeclared", [ decl ]) in
+  let rows = HardwareBoundsGate.refinement_rows_json ~compiler_arena:declared_arena mono in
+  let json = Yojson.Basic.to_string rows in
+  write_rows json "Undeclared";
+  assert_bool json (contains json "\"clause\":\"P6\"");
+  assert_bool json (contains json "\"cap\":65536");
+  assert_bool json (contains json "\"step_max\":null");
+  assert_bool json (contains json "\"stack_max\":null");
+  (* The figures are still the walk's, so the row is "no ceiling declared"
+     rather than "nothing measured". *)
+  assert_bool json (contains json "\"steps\":");
+  assert_bool json (contains json "\"depth\":");
+  assert_bool ("an absent ceiling was filled in: " ^ json)
+    (not (contains json "\"stack_max\":64"))
 
 (* P1's rows come from the loops whose count is a number: `for i from A to B`
    with literal endpoints runs `B - A + 1` times. The measure is one more than
@@ -409,7 +545,7 @@ let test_the_refinement_rows_report_a_loop _ =
        Printf.eprintf "=== %s\n%s\n%!" f.CpsGen.name (CpsGen.string_of_stmt f.CpsGen.body)) funcs);
   let loops = RefinementRows.loop_rows ~step_max:1024 ~module_name:"LoopRows" funcs in
   let rows =
-    RefinementRows.merge (HardwareBoundsGate.refinement_rows_json mono) loops
+    RefinementRows.merge (plan_rows ~mono ()) loops
   in
   let json = Yojson.Basic.to_string rows in
   write_rows json "LoopRows";
@@ -440,7 +576,7 @@ let test_the_loop_rows_account_for_every_loop _ =
   let rows = List.length loops.RefinementRows.rows in
   if rows <> 2 then
     assert_failure (Printf.sprintf "two countable loops should produce two rows, got %d" rows);
-  let json = Yojson.Basic.to_string (RefinementRows.merge (HardwareBoundsGate.refinement_rows_json mono) loops) in
+  let json = Yojson.Basic.to_string (RefinementRows.merge (plan_rows ~mono ()) loops) in
   assert_bool json
     (contains json
        "\"coverage\":{\"loops\":{\"visited\":2,\"rows\":2,\"uncountable\":0,\"symbolic\":0,\"mono\":2}}")
@@ -460,7 +596,7 @@ let test_the_mono_tree_anchors_the_loop_denominator _ =
   (* The short walk is self-consistent: one loop seen, one row stated. *)
   if RefinementRows.count_loops_of shorter <> 1 then
     assert_failure "the shortened function list should carry one loop";
-  (match RefinementRows.merge (HardwareBoundsGate.refinement_rows_json mono) loops with
+  (match RefinementRows.merge (plan_rows ~mono ()) loops with
    | _ ->
        assert_failure
          "merge stated a loop set the monomorphic tree says is one subject short"
@@ -502,20 +638,38 @@ let test_a_runtime_bound_states_a_symbolic_count _ =
                                   MonoInteger (Unsigned, Width32))))
   in
   let lowered = Compiler_cps.convert_stmt stmt in
+  (* The inclusive form one off zero: `for i from 1 to n` runs `n - 1 + 1`, so
+     its count is the symbol with a *zero* offset rather than one. Both forms
+     are committed, because the offset relation `measure = iterations + 1` is
+     only distinguishable from `iterations = n` by a second row. *)
+  let inclusive =
+    Compiler_cps.convert_stmt
+      (MFor (Identifier.make_ident "i",
+             MIntConstant "1",
+             MTemporary (Identifier.make_ident "n", MonoInteger (Unsigned, Width32)),
+             MAssignVar (Identifier.make_qident
+                           (Identifier.make_mod_name "Uncountable",
+                            Identifier.make_ident "acc",
+                            Identifier.make_ident "acc"),
+                         MTemporary (Identifier.make_ident "t",
+                                     MonoInteger (Unsigned, Width32)))))
+  in
   let funcs =
     [ { CpsGen.name = "upto"; params = [ "n" ];
-        return_type = CpsGen.Unit; body = lowered } ]
+        return_type = CpsGen.Unit; body = lowered };
+      { CpsGen.name = "uptoFromOne"; params = [ "n" ];
+        return_type = CpsGen.Unit; body = inclusive } ]
   in
-  if RefinementRows.count_loops_of funcs <> 1 then
-    assert_failure "the hand-built function should contain one loop";
+  if RefinementRows.count_loops_of funcs <> 2 then
+    assert_failure "the hand-built functions should contain two loops";
   let loops = RefinementRows.loop_rows ~step_max:1024 ~module_name:"Symbolic" funcs in
-  if List.length loops.RefinementRows.rows <> 1 then
-    assert_failure "a runtime bound should state a symbolic P1 row";
+  if List.length loops.RefinementRows.rows <> 2 then
+    assert_failure "both runtime bounds should state a symbolic P1 row";
   let json =
     Yojson.Basic.to_string
       (RefinementRows.merge
          (`Assoc [ ("module", `String "Symbolic"); ("lane", `String "emit");
-                   ("mono_loops", `Int 1) ])
+                   ("mono_loops", `Int 2) ])
          loops)
   in
   (* `for i from 0 to n` runs `n` times and spends `n + 1`: one symbol, offset
@@ -526,9 +680,13 @@ let test_a_runtime_bound_states_a_symbolic_count _ =
   assert_bool json
     (contains json
        "\"iterations\":{\"var\":\"n\",\"offset\":1},\"measure\":{\"var\":\"n\",\"offset\":2}");
+  (* `for i from 1 to n` is the same symbol at offset zero. *)
   assert_bool json
     (contains json
-       "\"coverage\":{\"loops\":{\"visited\":1,\"rows\":1,\"uncountable\":0,\"symbolic\":1,\"mono\":1}}");
+       "\"iterations\":{\"var\":\"n\",\"offset\":0},\"measure\":{\"var\":\"n\",\"offset\":1}");
+  assert_bool json
+    (contains json
+       "\"coverage\":{\"loops\":{\"visited\":2,\"rows\":2,\"uncountable\":0,\"symbolic\":2,\"mono\":2}}");
   write_rows json "Symbolic";
   (* A start that is not a literal leaves no single-symbol form, so the loop
      stays uncountable — stated, not silently dropped. *)
@@ -655,7 +813,7 @@ let test_the_refinement_rows_report_a_release _ =
       in
       let rows =
         RefinementRows.merge ~releases
-          (HardwareBoundsGate.refinement_rows_json prepared.Compiler.prepared_mono)
+          (plan_rows ~mono:prepared.Compiler.prepared_mono ())
           (RefinementRows.loop_rows funcs)
       in
       let json = Yojson.Basic.to_string rows in
@@ -727,7 +885,7 @@ let test_the_refinement_rows_report_an_erasure _ =
   in
   let rows =
     RefinementRows.merge ~erasures
-      (HardwareBoundsGate.refinement_rows_json mono)
+      (plan_rows ~mono ())
       (RefinementRows.loop_rows annotated)
   in
   let json = Yojson.Basic.to_string rows in
@@ -830,7 +988,7 @@ let test_the_refinement_rows_report_an_enclosure _ =
       in
       let rows =
         RefinementRows.merge ~enclosures
-          (HardwareBoundsGate.refinement_rows_json prepared.Compiler.prepared_mono)
+          (plan_rows ~mono:prepared.Compiler.prepared_mono ())
           (RefinementRows.loop_rows [])
       in
       let json = Yojson.Basic.to_string rows in
@@ -912,10 +1070,16 @@ let suite =
       >:: test_a_source_tile_is_a_register_array;
       "a Pointer index is read-only" >:: test_a_pointer_index_is_read_only;
       "a source tile executes out of registers" >:: test_a_source_tile_executes;
-      "a source allocator buffer makes no register claim (the anchor gap)"
-      >:: test_a_source_allocator_buffer_makes_no_register_claim;
-      "the refinement rows report the tile's spans and the arena"
+      "a source allocator buffer is a register tile (the call anchor)"
+      >:: test_a_source_allocator_buffer_is_a_register_tile;
+  "a source allocator tile executes"
+      >:: test_a_source_allocator_tile_executes;
+      "an escaping allocateBuffer buffer is not a tile"
+      >:: test_an_escaping_allocator_buffer_is_not_a_tile;
+      "the refinement rows report the tile's spans and the pass's three bounds"
       >:: test_the_refinement_rows_report_the_tile;
+      "a host with no StepMax or StackMax gets no bound stated"
+      >:: test_a_host_that_declares_no_bounds_states_none;
       "the refinement rows report a literal-bound loop's count"
       >:: test_the_refinement_rows_report_a_loop;
       "the refinement rows report a release's target edge"

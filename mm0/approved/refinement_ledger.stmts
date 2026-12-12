@@ -5,9 +5,9 @@
 -- `scripts/mm0-comparator check` refuses any statement, closure or
 -- theory mismatch against this file.
 -- artifact: refinement_ledger
--- closure-sha256: b6701e32f35926aaaaaccf833a669130925337ab03f7dabe443e9dd020e616ff
+-- closure-sha256: 5edd8481d123aa99467595a356ac25ec308514d7ca5c3662968a6c092c5df76c
 -- theory-sha256: e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
--- statements-sha256: 9d5e0eb865a12dd681df8b95f02b9955c8a1108b6a9915f4ba65d7feb207cb2e
+-- statements-sha256: 31b83a64b44e5ddced8d9b603de9daa7b72dd916a9c105d4e3df369d6a163c88
 
 provable sort Prop;
 delimiter $ ( ) $;
@@ -25,74 +25,85 @@ term l10 (r: l6): l0;
 term l11 (b: l6): l0;
 term l12 (p: l6): l0;
 term l13: l0;
-term l14 (l: l6): l0;
-term l15 (l: l6): l0;
+term l14 (p: l6): l0;
+term l15 (p: l6): l0;
 term l16: l0;
-term l17 (r: l6): l0;
-term l18 (r: l6): l0;
-term l19 (r: l6): l0;
+term l17 (l: l6): l0;
+term l18 (l: l6): l0;
+term l19: l0;
 term l20 (r: l6): l0;
 term l21 (r: l6): l0;
-term l22 (r: l6): Prop;
-term l23 (r: l6): Prop;
-term l24 (r: l6): Prop;
-term l25 (l r: l6): Prop;
-term l26 (l b: l6): Prop;
-term l27 (r b: l6): Prop;
-axiom l28 (x: l0): $ l4 x x $;
-axiom l29 (x y: l0) (h: $ l4 x y $): $ l4 y x $;
-axiom l30 (x y z: l0) (h1: $ l4 x y $) (h2: $ l4 y z $): $ l4 x z $;
-axiom l31 (a b c d: l0) (h1: $ l4 a b $) (h2: $ l4 c d $):
+term l22 (r: l6): l0;
+term l23 (r: l6): l0;
+term l24 (r: l6): l0;
+term l25 (r: l6): Prop;
+term l26 (r: l6): Prop;
+term l27 (r: l6): Prop;
+term l28 (l r: l6): Prop;
+term l29 (l b: l6): Prop;
+term l30 (r b: l6): Prop;
+axiom l31 (x: l0): $ l4 x x $;
+axiom l32 (x y: l0) (h: $ l4 x y $): $ l4 y x $;
+axiom l33 (x y z: l0) (h1: $ l4 x y $) (h2: $ l4 y z $): $ l4 x z $;
+axiom l34 (a b c d: l0) (h1: $ l4 a b $) (h2: $ l4 c d $):
   $ l4 (l3 a c) (l3 b d) $;
-axiom l32 (x: l0): $ l4 (l3 l1 x) x $;
-axiom l33 (x: l0): $ l4 (l3 x l1) x $;
-axiom l34 (x y z: l0):
+axiom l35 (x: l0): $ l4 (l3 l1 x) x $;
+axiom l36 (x: l0): $ l4 (l3 x l1) x $;
+axiom l37 (x y z: l0):
   $ l4 (l3 (l3 x y) z) (l3 x (l3 y z)) $;
-axiom l35 (x: l0): $ l5 l1 x $;
-axiom l36 (x y: l0): $ l5 x (l3 x y) $;
-axiom l37 (x y: l0): $ l5 y (l3 x y) $;
-axiom l38 (x y z: l0) (h1: $ l5 x y $) (h2: $ l5 y z $): $ l5 x z $;
-axiom l39 (x y z: l0) (h: $ l4 (l3 x y) z $): $ l5 x z $;
-axiom l40 (r: l6) (h: $ l22 r $): $ l4 (l7 r) l2 $;
-axiom l41 (r: l6): $ l4 (l8 r) (l7 r) $;
-axiom l42 (l r: l6) (h: $ l25 l r $):
+axiom l38 (x: l0): $ l5 l1 x $;
+axiom l39 (x y: l0): $ l5 x (l3 x y) $;
+axiom l40 (x y: l0): $ l5 y (l3 x y) $;
+axiom l41 (x y z: l0) (h1: $ l5 x y $) (h2: $ l5 y z $): $ l5 x z $;
+axiom l42 (x y z: l0) (h: $ l4 (l3 x y) z $): $ l5 x z $;
+axiom l43 (r: l6) (h: $ l25 r $): $ l4 (l7 r) l2 $;
+axiom l44 (r: l6): $ l4 (l8 r) (l7 r) $;
+axiom l45 (l r: l6) (h: $ l28 l r $):
   $ l4 (l3 (l9 l) (l10 l)) (l9 r) $;
-axiom l43 (l b: l6) (h: $ l26 l b $): $ l4 (l9 l) l1 $;
-axiom l44 (r b: l6) (h: $ l27 r b $):
+axiom l46 (l b: l6) (h: $ l29 l b $): $ l4 (l9 l) l1 $;
+axiom l47 (r b: l6) (h: $ l30 r b $):
   $ l4 (l3 (l9 r) (l10 r)) (l11 b) $;
-axiom l45 (l: l6):
-  $ l5 (l15 l) l16 $;
-axiom l46 (r: l6) (h: $ l23 r $):
-  $ l4 (l17 r) (l18 r) $;
-axiom l47 (r: l6) (h: $ l24 r $):
-  $ l5 (l19 r) (l21 r) $;
-axiom l48 (r: l6) (h: $ l24 r $):
-  $ l5 (l21 r) (l20 r) $;
-theorem l49 (l: l6) (h: $ l5 (l3 (l14 l) l2) (l15 l) $):
-  $ l5 (l14 l) (l15 l) $;
-theorem l50 (l: l6) (h: $ l5 (l3 (l14 l) l2) (l15 l) $):
-  $ l5 (l14 l) l16 $;
-theorem l51 (r: l6) (h: $ l22 r $):
+axiom l48 (l: l6):
+  $ l5 (l18 l) l19 $;
+axiom l49 (r: l6) (h: $ l26 r $):
+  $ l4 (l20 r) (l21 r) $;
+axiom l50 (r: l6) (h: $ l27 r $):
+  $ l5 (l22 r) (l24 r) $;
+axiom l51 (r: l6) (h: $ l27 r $):
+  $ l5 (l24 r) (l23 r) $;
+theorem l52 (l: l6) (h: $ l5 (l3 (l17 l) l2) (l18 l) $):
+  $ l5 (l17 l) (l18 l) $;
+theorem l53 (l: l6) (h: $ l5 (l3 (l17 l) l2) (l18 l) $):
+  $ l5 (l17 l) l19 $;
+theorem l54 (r: l6) (h: $ l25 r $):
   $ l4 (l8 r) l2 $;
-theorem l52 (r: l6):
+theorem l55 (r: l6):
   $ l4 (l3 (l8 r) l1) (l7 r) $;
-theorem l53 (l r b: l6) (hf: $ l26 l b $) (ha: $ l25 l r $) (hl: $ l27 r b $):
+theorem l56 (l r b: l6) (hf: $ l29 l b $) (ha: $ l28 l r $) (hl: $ l30 r b $):
   $ l4 (l3 (l10 l) (l10 r)) (l11 b) $;
-theorem l54 (l r b: l6) (hf: $ l26 l b $) (ha: $ l25 l r $) (hl: $ l27 r b $):
+theorem l57 (l r b: l6) (hf: $ l29 l b $) (ha: $ l28 l r $) (hl: $ l30 r b $):
   $ l5 (l10 l) (l11 b) $;
-theorem l55 (l: l6):
+theorem l58 (l: l6):
   $ l5 l1 (l10 l) $;
-theorem l56 (r: l6) (h: $ l23 r $):
-  $ l4 (l17 r) (l18 r) $;
-theorem l57 (p q: l6) (h1: $ l23 p $) (h2: $ l23 q $) (h3: $ l4 (l18 p) (l18 q) $):
-  $ l4 (l17 p) (l17 q) $;
-theorem l58 (r: l6) (h: $ l24 r $):
-  $ l5 (l19 r) (l20 r) $;
-theorem l59 (r: l6) (h: $ l24 r $) (hn: $ l5 l1 (l19 r) $):
-  $ l5 l1 (l21 r) $;
-theorem l60 (p q: l6) (h: $ l5 (l3 (l12 p) (l12 q)) l13 $):
+theorem l59 (r: l6) (h: $ l26 r $):
+  $ l4 (l20 r) (l21 r) $;
+theorem l60 (p q: l6) (h1: $ l26 p $) (h2: $ l26 q $) (h3: $ l4 (l21 p) (l21 q) $):
+  $ l4 (l20 p) (l20 q) $;
+theorem l61 (r: l6) (h: $ l27 r $):
+  $ l5 (l22 r) (l23 r) $;
+theorem l62 (r: l6) (h: $ l27 r $) (hn: $ l5 l1 (l22 r) $):
+  $ l5 l1 (l24 r) $;
+theorem l63 (p q: l6) (h: $ l5 (l3 (l12 p) (l12 q)) l13 $):
   $ l5 (l12 p) l13 $;
-theorem l61 (p q: l6) (h: $ l5 (l3 (l12 p) (l12 q)) l13 $):
+theorem l64 (p q: l6) (h: $ l5 (l3 (l12 p) (l12 q)) l13 $):
   $ l5 (l12 q) l13 $;
-theorem l62:
+theorem l65:
   $ l5 l1 l13 $;
+theorem l66 (p q: l6) (h: $ l5 (l3 (l14 p) (l18 q)) l19 $):
+  $ l5 (l14 p) l19 $;
+theorem l67 (p q: l6) (h: $ l5 (l3 (l14 p) (l18 q)) l19 $):
+  $ l5 (l18 q) l19 $;
+theorem l68 (p q: l6) (h: $ l5 (l3 (l15 p) (l15 q)) l16 $):
+  $ l5 (l15 p) l16 $;
+theorem l69:
+  $ l5 l1 l16 $;

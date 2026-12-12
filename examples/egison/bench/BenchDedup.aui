@@ -1,0 +1,13 @@
+--
+-- PLAN_egison.md's E5 caller-side deduplication workload: the same matcher
+-- rows as `BenchList`'s raw entries, canonicalised to `(min, max)` and
+-- deduplicated by the caller. Kept apart from `BenchList` because the marker
+-- table needs an `Int64 -> Index` step, which is a no-op `@embed` and so needs
+-- `pragma Unsafe_Module`; the values it indexes are the bounded pair keys the
+-- manifest's model recomputes.
+--
+-- SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+module Example.EgisonBenchDedup is
+    function bd_dedup_200(): Int64;
+    function bd_dedup_400(): Int64;
+end module.

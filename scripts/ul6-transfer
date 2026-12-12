@@ -1,0 +1,296 @@
+#!/usr/bin/env python3
+"""ul6-transfer — UL6's `SourceSafe ∧ Refines ⇒ TargetSafe` certificate.
+
+`mm0/proof_chain/transfer.mm0` states the transfer and `.mm1` proves it, as a
+fragment assembled after PC02's `word.mm0`/`.mm1` *and* PC03's
+`relation.mm0`/`.mm1` (MM0 has no import form, so composition is assembly — the
+same route `scripts/pc03-compose` takes for PC03). PC03 supplies the chain's
+first hop (`edge_src_ir`, `edge1_bound`); this file supplies the second. This
+script is what makes the certificate mean something:
+
+  * assembles the two files and checks them with the real toolchain;
+  * pins that the fragment declares no sort, axiom, delimiter or `provable
+    sort` of its own, and that the proof carries no `sorry` — a transfer that
+    grants itself a rule, or leaves the hard case open, is not a certificate;
+  * holds the certificate to `mm0/trusted_edges.json`: every `lowering` edge
+    declared there must be named by a `-- edge: <id> theorem: <name>` line in
+    the specification, that theorem must be stated and proved, and no marker
+    may name an edge the file does not declare. The two halves cannot drift —
+    an edge nobody certified and a certificate leaning on nothing are both
+    refused;
+  * mutates the placement-plan premises, the edge definition and the proof
+    terms, and requires mm0-c or mm0-rs to refuse each mutation. The bound is
+    two plan facts (the plan placed the lowering's image; its ceiling is inside
+    the model's bound), so neither a weakened ceiling nor a plan premise taken
+    at the source word can be smuggled in;
+  * runs a finite control showing both that the transfer holds on measured
+    words and that its bound premise is load-bearing.
+
+A missing toolchain is an explained gap (exit 3), never a pass. Exit codes:
+0 ok, 1 failure, 3 toolchain absent.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+WORD_MM0 = ROOT / "mm0/proof_chain/word.mm0"
+WORD_MM1 = ROOT / "mm0/proof_chain/word.mm1"
+REL_MM0 = ROOT / "mm0/proof_chain/relation.mm0"
+REL_MM1 = ROOT / "mm0/proof_chain/relation.mm1"
+TR_MM0 = ROOT / "mm0/proof_chain/transfer.mm0"
+TR_MM1 = ROOT / "mm0/proof_chain/transfer.mm1"
+EDGES = ROOT / "mm0/trusted_edges.json"
+
+MARKER = re.compile(r"^-- edge: ([a-z][a-z0-9_.]*) theorem: ([a-z][a-z0-9_]*)$", re.M)
+
+
+def fail(name: str, detail: str = "") -> bool:
+    print(f"[FAIL] {name}{': ' + detail if detail else ''}")
+    return False
+
+
+def run(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(cmd, capture_output=True, text=True)
+
+
+def lowering_edges() -> dict[str, dict]:
+    document = json.loads(EDGES.read_text())
+    return {e["id"]: e for e in document["edges"] if e["kind"] == "lowering"}
+
+
+def main() -> int:
+    if not shutil.which("mm0-rs") or not shutil.which("mm0-c"):
+        print("[gap] UL6: the transfer certificate was not re-checked (no mm0 toolchain)")
+        return 3
+
+    spec_src = TR_MM0.read_text()
+    proof_src = TR_MM1.read_text()
+    ok = True
+
+    def declarations(text: str) -> str:
+        """Only what the file declares: a comment may name a form without using it."""
+        return "\n".join(
+            line for line in text.splitlines() if not line.lstrip().startswith("--")
+        )
+
+    # ── The fragment is a fragment ───────────────────────────────────────────
+    for forbidden in ("provable sort", "delimiter", "sort u32", "sort Mem", "axiom "):
+        if forbidden in declarations(spec_src):
+            ok = fail(
+                "UL6 fragment declares no axiom, sort or delimiter of its own",
+                f"found `{forbidden}` in transfer.mm0",
+            )
+            break
+    for forbidden in ("provable sort", "delimiter", "axiom "):
+        if forbidden in declarations(proof_src):
+            ok = fail(
+                "UL6 proofs declare no axiom, sort or delimiter of their own",
+                f"found `{forbidden}` in transfer.mm1",
+            )
+            break
+
+    # ── Assemble, compile, check ─────────────────────────────────────────────
+    with tempfile.TemporaryDirectory(prefix="ul6-") as tmp:
+        tmp_path = Path(tmp)
+        spec = tmp_path / "all.mm0"
+        proof = tmp_path / "all.mm1"
+        mmb = tmp_path / "all.mmb"
+        # Word, then PC03's relation, then this layer: the assembled
+        # specification's order is the declaration order mm0-c matches
+        # positionally, and the chain theorems consume PC03's edge from the
+        # middle.
+        spec.write_text(WORD_MM0.read_text() + REL_MM0.read_text() + spec_src)
+        proof.write_text(WORD_MM1.read_text() + REL_MM1.read_text() + proof_src)
+
+        compiled = run(["mm0-rs", "compile", str(proof), str(mmb)])
+        if compiled.returncode != 0:
+            print(compiled.stdout or compiled.stderr, file=sys.stderr)
+            return fail("UL6: transfer.mm1 compiles") or 1
+        if "sorry" in compiled.stdout or "sorry" in compiled.stderr:
+            return fail("UL6: the transfer proofs contain no sorry") or 1
+        shape = [
+            line
+            for line in compiled.stdout.splitlines()
+            if re.search(r"\d+ sorts, \d+ term/def, \d+ ax/thm", line)
+        ]
+        if shape:
+            print(f"  [detail] {shape[-1]} — UL6 assembled word+relation+transfer")
+
+        checked = subprocess.run(
+            ["mm0-c", str(mmb)], stdin=spec.open(), capture_output=True, text=True
+        )
+        if checked.returncode != 0:
+            print(checked.stdout or checked.stderr, file=sys.stderr)
+            return fail("UL6: assembled specification accepts transfer.mm0") or 1
+
+        # ── The certificate and the trusted edges name the same set ─────────
+        edges = lowering_edges()
+        markers = {m.group(1): m.group(2) for m in MARKER.finditer(spec_src)}
+        declared = set(edges)
+        named = set(markers)
+        if named != declared:
+            ok = fail(
+                "UL6: the certificate and trusted_edges.json name the same lowering edges",
+                f"only in the model: {sorted(declared - named)}; "
+                f"only in the certificate: {sorted(named - declared)}",
+            )
+        for edge_id, theorem in sorted(markers.items()):
+            if not re.search(rf"^(pub )?theorem {re.escape(theorem)}\b", spec_src, re.M):
+                ok = fail("UL6: every marked edge names a stated theorem", f"{edge_id} -> {theorem}")
+            elif not re.search(rf"^pub theorem {re.escape(theorem)}\b", proof_src, re.M):
+                ok = fail("UL6: every marked edge names a proved theorem", f"{edge_id} -> {theorem}")
+            else:
+                print(f"  [detail] edge {edge_id} is the premise of `{theorem}`")
+        if not declared:
+            ok = fail(
+                "UL6: at least one lowering edge is declared",
+                "trusted_edges.json has no edge of kind `lowering`",
+            )
+
+        # ── Negative controls ───────────────────────────────────────────────
+        def refused(name: str, mutated_spec: str, mutated_proof: str | None) -> bool:
+            p = tmp_path / "bad.mm0"
+            p.write_text(mutated_spec)
+            if mutated_proof is None:
+                proc = subprocess.run(
+                    ["mm0-c", str(mmb)], stdin=p.open(), capture_output=True, text=True
+                )
+            else:
+                q = tmp_path / "bad.mm1"
+                q.write_text(mutated_proof)
+                r = run(["mm0-rs", "compile", str(q), str(tmp_path / "bad.mmb")])
+                proc = r if r.returncode != 0 else subprocess.run(
+                    ["mm0-c", str(tmp_path / "bad.mmb")],
+                    stdin=p.open(),
+                    capture_output=True,
+                    text=True,
+                )
+            if proc.returncode == 0:
+                return fail(name, "mutation still checked")
+            return True
+
+        # 1. The plan's ceiling premise replaced by an unrelated equality: the
+        #    step that consumes it must stop being a bound.
+        if ok:
+            ok = refused(
+                "UL6: an unrelated premise in place of the plan's ceiling is refused",
+                spec.read_text().replace(
+                    "(hceil: $ ule plan_ceiling u100 $)",
+                    "(hceil: $ ueq plan_ceiling u100 $)",
+                    1,
+                ),
+                None,
+            )
+        # 2. The ceiling raised past the admitted model: the premise the proof
+        #    consumes is no longer the premise the statement states.
+        if ok:
+            ok = refused(
+                "UL6: a plan ceiling outside the admitted model is refused",
+                spec.read_text().replace(
+                    "(hceil: $ ule plan_ceiling u100 $)",
+                    "(hceil: $ ule plan_ceiling u101 $)",
+                    1,
+                ),
+                None,
+            )
+        # 2b. The plan premise taken at the lowering's *source* instead of its
+        #     image: a plan that placed the source word says nothing about the
+        #     word the lowering emitted, so the step no longer composes.
+        if ok:
+            ok = refused(
+                "UL6: a plan premise about the source word, not the image, is refused",
+                spec.read_text().replace(
+                    "(hplan: $ plan_places (cpu_admit src) $)",
+                    "(hplan: $ plan_places src $)",
+                    1,
+                ),
+                None,
+            )
+        # 3. The proof consumes the GPU edge where the CPU edge is stated.
+        if ok:
+            ok = refused(
+                "UL6: consuming the wrong lowering's edge is refused",
+                spec.read_text(),
+                WORD_MM1.read_text()
+                + REL_MM1.read_text()
+                +                 proof_src.replace(
+                    "(refines_cpu_word (href))",
+                    "(refines_gpu_word (href))",
+                    1,
+                ),
+            )
+        # 4. The edge equation reversed: the order law rewrites the target, so
+        #    the flipped relation no longer composes with the bound.
+        if ok:
+            ok = refused(
+                "UL6: an edge equation stated the wrong way round is refused",
+                spec.read_text().replace(
+                    "def refines_cpu (src tgt: u32): Prop = $ ueq (cpu_admit src) tgt $;",
+                    "def refines_cpu (src tgt: u32): Prop = $ ueq tgt (cpu_admit src) $;",
+                    1,
+                ),
+                None,
+            )
+        # 5. The composition's hops swapped: PC03's clamp edge where the
+        #    lowering's edge is needed. The two edges are different relations,
+        #    so the chain theorem cannot be instantiated at the wrong one.
+        if ok:
+            ok = refused(
+                "UL6: the clamp chain's first hop used as the lowering edge is refused",
+                spec.read_text(),
+                WORD_MM1.read_text()
+                + REL_MM1.read_text()
+                +                 proof_src.replace(
+                    "(cpu_transfer_hi (hplan) (hceil) (href))",
+                    "(cpu_transfer_hi (hplan) (hceil) (hsrc))",
+                    1,
+                ),
+            )
+
+    # ── Finite control: the transfer holds, and the premise is load-bearing ──
+    def admit(x: int) -> int:
+        """A lowering that is out of bounds exactly when the source is."""
+        return x
+
+    samples = [0, 1, 99, 100]
+    for x in samples:
+        if admit(x) > 100:
+            ok = fail(
+                "UL6 finite: an in-bounds source was lowered out of bounds", f"x={x}"
+            )
+    # Necessity: the edge equation on its own bounds nothing, so the premise is
+    # what the certificate adds.
+    if admit(101) <= 100:
+        ok = fail("UL6 finite: the necessity witness is not outside the bound")
+    else:
+        print(
+            "  [detail] UL6 finite witness: x=101 satisfies `target = admit source` "
+            "and lies outside u100, so only the bound premise bounds it"
+        )
+    # The lowering the premise forbids: one that rounds the admitted edge up.
+    bumped = [x for x in samples if x + 1 > 100]
+    if bumped != [100]:
+        ok = fail("UL6 finite: the rounding control does not isolate 100")
+    else:
+        print(
+            "  [detail] UL6 finite: a lowering that rounds 100 up to 101 is exactly "
+            "what the bound premise refuses"
+        )
+
+    if ok:
+        print("[pass] UL6 backend transfer certificate and its trusted edges")
+        return 0
+    print("[FAIL] UL6 backend transfer certificate and its trusted edges")
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

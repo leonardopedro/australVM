@@ -1,3 +1,4 @@
 module Example.EgisonSexyPrimeRunner is
     function sp_prefix(): Int64;
+    function sp_first(): Int64;
 end module.

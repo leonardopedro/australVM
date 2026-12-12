@@ -1,0 +1,276 @@
+-- PLAN_egison.md's E4: B9b's normal-order scan, ported to the library.
+--
+-- The scan is a list matcher: `_ ++ $x : _ ++ $y : _` over a target whose
+-- cells encode `position * 64 + mode * 2 + op` (op: Annihilate = 0,
+-- Create = 1). The caller keeps the application-level rewrite (swap the
+-- first violation, and for equal modes delete the pair as a delta term),
+-- which is exactly the split PLAN_egison.md draws between matching and
+-- application transformations.
+--
+-- `scripts/egison-conformance` computes the same ordered terms in Python and
+-- compares the event checksums, so this consumer is pinned like every other
+-- rule rather than trusted.
+--
+-- SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+import Egison.Core (
+    Target,
+    Pair,
+    PairOf,
+    Verdict,
+    Found,
+    Done,
+    Limit,
+    allocate,
+    put,
+    get,
+    release
+);
+import Egison.Rules.ListPairs (
+    Cursor,
+    start,
+    advance,
+    finish
+);
+
+module body Example.EgisonFockOrderRunner is
+    """
+    The order-sensitive fold every event stream in this runner uses:
+    `h*131 + value` modulo 1000000007.
+    """
+    function foldEvent(acc: Int64, value: Int64): Int64 is
+        var total: Int64 := acc * 131;
+        total := total - ((total / 1000000007) * 1000000007);
+        total := total + value;
+        total := total - ((total / 1000000007) * 1000000007);
+        return total;
+    end;
+
+    function codeOf(cell: Int64): Int64 is
+        return cell - ((cell / 64) * 64);
+    end;
+
+    function modeOf(cell: Int64): Int64 is
+        return codeOf(cell) / 2;
+    end;
+
+    function opOf(cell: Int64): Int64 is
+        let code: Int64 := codeOf(cell);
+        return code - ((code / 2) * 2);
+    end;
+
+    function copyCells(cells: Target, count: Index): Target is
+        var copy: Target := allocate(count);
+        var i: Index := 0;
+        while i < count do
+            put(copy, i, get(cells, i));
+            i := i + 1;
+        end while;
+        return copy;
+    end;
+
+    """
+    The first adjacent Annihilate-then-Create pair as `position*100 + m1*10 +
+    m2`, or -1 when the string is normal ordered. A cursor over a copy is
+    consumed by `finish`, so the caller's target stays readable.
+    """
+    function firstViolation(cells: Target, count: Index): Int64 is
+        if count < 2 then
+            return 0 - 1;
+        else
+            skip;
+        end if;
+        let probe: Target := copyCells(cells, count);
+        var cursor: Cursor := start(probe, count);
+        var answer: Int64 := 0 - 1;
+        var running: Bool := true;
+        while running do
+            let verdict: Verdict := advance(&!cursor);
+            case verdict of
+                when Found(value: Pair) do
+                    case value of
+                        when PairOf(left: Int64, right: Int64) do
+                            let leftPos: Int64 := left / 64;
+                            let rightPos: Int64 := right / 64;
+                            if ((rightPos = (leftPos + 1)) and (opOf(left) = 0)) and (opOf(right) = 1) then
+                                answer := ((leftPos * 100) + (modeOf(left) * 10)) + modeOf(right);
+                                running := false;
+                            else
+                                skip;
+                            end if;
+                    end case;
+                when Done do
+                    running := false;
+                when Limit(code: Int64) do
+                    running := false;
+            end case;
+        end while;
+        finish(cursor);
+        return answer;
+    end;
+
+    """
+    Drop the pair at `pos`/`pos+1` and re-encode the survivors at 0.. so the
+    next scan still sees consecutive cells as adjacent.
+    """
+    function without(cells: Target, count: Index, pos: Int64): Target is
+        var out: Target := allocate(count - 2);
+        var i: Index := 0;
+        var written: Index := 0;
+        var writtenValue: Int64 := 0;
+        var seen: Int64 := 0;
+        while i < count do
+            if (seen = pos) or (seen = (pos + 1)) then
+                skip;
+            else
+                put(out, written, (writtenValue * 64) + codeOf(get(cells, i)));
+                written := written + 1;
+                writtenValue := writtenValue + 1;
+            end if;
+            seen := seen + 1;
+            i := i + 1;
+        end while;
+        return out;
+    end;
+
+    """
+    Exchange the codes at `pos` and `pos+1`, keeping every position.
+    """
+    function swapped(cells: Target, count: Index, pos: Int64): Target is
+        var out: Target := allocate(count);
+        var i: Index := 0;
+        var seen: Int64 := 0;
+        while i < count do
+            var code: Int64 := codeOf(get(cells, i));
+            if seen = pos then
+                code := codeOf(get(cells, i + 1));
+            else if seen = (pos + 1) then
+                code := codeOf(get(cells, i - 1));
+            else
+                skip;
+            end if;
+            put(out, i, (seen * 64) + code);
+            seen := seen + 1;
+            i := i + 1;
+        end while;
+        return out;
+    end;
+
+    """
+    `normalOrder'` from B9b: the delta term (equal modes, pair deleted) comes
+    before the swapped term, and a cross-mode violation has no delta term.
+    Each finished term appends its coefficient, its codes and a 100
+    separator.
+    """
+    function normalFold(cells: Target, count: Index, acc: Int64): Int64 is
+        let violation: Int64 := firstViolation(cells, count);
+        if violation < 0 then
+            var out: Int64 := foldEvent(acc, 1);
+            var i: Index := 0;
+            while i < count do
+                out := foldEvent(out, codeOf(get(cells, i)));
+                i := i + 1;
+            end while;
+            return foldEvent(out, 100);
+        else
+            skip;
+        end if;
+        let pos: Int64 := violation / 100;
+        let rest: Int64 := violation - (pos * 100);
+        let m1: Int64 := rest / 10;
+        let m2: Int64 := rest - (m1 * 10);
+        var next: Int64 := acc;
+        if m1 = m2 then
+            let deltaCells: Target := without(cells, count, pos);
+            next := normalFold(deltaCells, count - 2, next);
+            release(deltaCells);
+        else
+            skip;
+        end if;
+        let mainCells: Target := swapped(cells, count, pos);
+        let answer: Int64 := normalFold(mainCells, count, next);
+        release(mainCells);
+        return answer;
+    end;
+
+    """
+    B9b's hamiltonian: `A1 C1 A2 C2` gives the ordered terms
+    `([] , 1), (C2 A2, 1), (C1 A1, 1), (C1 A1 C2 A2, 1)`.
+    """
+    function fo_hamiltonian(): Int64 is
+        var target: Target := allocate(4);
+        put(target, 0, 2 : Int64);
+        put(target, 1, 67 : Int64);
+        put(target, 2, 132 : Int64);
+        put(target, 3, 197 : Int64);
+        return normalFold(target, 4, 0);
+    end;
+
+    """
+    One cross-mode violation, `A1 C2`: the pair cannot annihilate, so the only
+    term is the swapped string.
+    """
+    function fo_guard(): Int64 is
+        var target: Target := allocate(2);
+        put(target, 0, 2 : Int64);
+        put(target, 1, 69 : Int64);
+        return normalFold(target, 2, 0);
+    end;
+
+    """
+    The first candidate fails the equal-mode guard and a later one passes:
+    `A1 C2 A3 C3`.
+    """
+    function fo_guard_later(): Int64 is
+        var target: Target := allocate(4);
+        put(target, 0, 2 : Int64);
+        put(target, 1, 69 : Int64);
+        put(target, 2, 134 : Int64);
+        put(target, 3, 199 : Int64);
+        return normalFold(target, 4, 0);
+    end;
+
+    """
+    The empty string is normal ordered: one term, coefficient 1, no codes.
+    """
+    function fo_empty(): Int64 is
+        var target: Target := allocate(1);
+        return normalFold(target, 0, 0);
+    end;
+
+    """
+    E5: full normal ordering of the fixed eight-operator string
+    `A1 C1 A2 C2 A3 C3 A4 C4`. `scripts/egison-bench` times it and checks the
+    result against the same `normalOrder'` model the conformance suite uses.
+    """
+    function fo_bench_order(): Int64 is
+        var target: Target := allocate(8);
+        put(target, 0, 2 : Int64);
+        put(target, 1, 67 : Int64);
+        put(target, 2, 132 : Int64);
+        put(target, 3, 197 : Int64);
+        put(target, 4, 262 : Int64);
+        put(target, 5, 327 : Int64);
+        put(target, 6, 392 : Int64);
+        put(target, 7, 457 : Int64);
+        return normalFold(target, 8, 0);
+    end;
+
+    """
+    E5: the first adjacent violation alone on the same string, without the
+    normal-ordering recursion around it.
+    """
+    function fo_bench_first(): Int64 is
+        var target: Target := allocate(8);
+        put(target, 0, 2 : Int64);
+        put(target, 1, 67 : Int64);
+        put(target, 2, 132 : Int64);
+        put(target, 3, 197 : Int64);
+        put(target, 4, 262 : Int64);
+        put(target, 5, 327 : Int64);
+        put(target, 6, 392 : Int64);
+        put(target, 7, 457 : Int64);
+        let answer: Int64 := firstViolation(target, 8);
+        release(target);
+        return answer;
+    end;
+end module body.
