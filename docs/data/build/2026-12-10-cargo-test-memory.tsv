@@ -22,5 +22,9 @@
 #
 # Host: 12 cores, 30 GiB RAM, 8 GiB swap.
 #
+# Re-measured 2026-12-12: `/proc/meminfo` on this host reports MemTotal
+# 15636936 kB (about 14.9 GiB), so the 11.05 GiB peak above has almost no
+# headroom here; the December 10 row describes the December 10 host.
+#
 # date	rev	jobs	command	cgroup_peak_gib	cargo_rc	test_totals	outcome
 2026-12-10	2d158e256	4	cargo test --offline -j 4	11.05	0	339 passed / 0 failed / 12 ignored	completed; `make test-rust` runs this command, green on every test target
