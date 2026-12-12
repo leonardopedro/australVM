@@ -16,3 +16,4 @@ date	rev	jobs	requested	wall_s	per_case_s	held	gap	outcome	cases	died
 2026-12-11	116640fa0	1	1	1048	1048	1/1	0	held	phase-d-trust-split-layout	-
 2026-12-12	2342723e0	1	1	758	758	1/1	0	held	mm0-toolchain-gap	-
 2026-12-12	a79a0b7ab	1	1	746	746	1/1	0	held	mm0-toolchain-gap	-
+2026-12-12	543ab940f	2	21	10065	479	20/21	1	held	phase-d-trust-split-gap phase-d-trust-split-layout phase-d-theory-coverage phase-d-imported-theory phase-d-self-vocabulary phase-d-measured-coverage isa-hypothesis-pin clif-vocabulary clif-citations witness-axiom memsafe-edge lfi-tier-refusal l10-mount-order l12-admission-order liquid-golden cert-approved w3-approved-row bridge-stage-truncation comparator-gap pinned-export-gap mm0-toolchain-gap	-
