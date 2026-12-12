@@ -325,8 +325,31 @@ lint:
 drift-controls: | check-bridge-fresh stage-bridge
 	@echo "--- drift controls: one full gate run each, $(DRIFT_JOBS) at a time"
 	@bash scripts/w3-drift-controls -j $(DRIFT_JOBS) all
+# Each read-only control reports through this wrapper so the parallel half names
+# its verdicts: without it a failure here was only xargs' `Error 123`, which is
+# how run 48845272438's annotation ended without saying which control refused.
+# A control that exits 2 *and* says `[gap]` itself is "not exercised in this
+# shell" (no interpreter, no bridge, a host that cannot derive a digest) and is
+# reported as a gap, the same verdict `w3-drift-controls` gives its own cases
+# and `drift-controls` already maps for `obj-drift-control`. Exit 2 without that
+# `[gap]` line — the `fail …; exit 2` setup paths — and every other non-zero
+# code stay red, so a broken control cannot pass as an explained gap.
+# The control's output is streamed, not buffered: a step timeout kills this
+# shell, and swallowed output would leave the killed run with no transcript of
+# the control it died in. `tee` keeps a copy only for the verdict grep.
 	@printf '%s\n' $(READ_ONLY_CONTROLS) \
-	  | xargs -P $(DRIFT_JOBS) -I{} bash -c 'echo "--- {}"; bash {}'
+	  | xargs -P $(DRIFT_JOBS) -I{} bash -c ' \
+	      echo "--- {}"; \
+	      log="$$(mktemp)"; \
+	      bash {} 2>&1 | tee "$$log"; rc=$${PIPESTATUS[0]}; \
+	      if [ "$$rc" -eq 0 ]; then \
+	        echo "[pass] {}"; \
+	      elif [ "$$rc" -eq 2 ] && grep -qF ": [gap] " "$$log"; then \
+	        echo "[gap] {}: not exercised in this shell (the control said why above)"; \
+	      else \
+	        echo "[FAIL] {} exited $$rc" >&2; rm -f "$$log"; exit 1; \
+	      fi; \
+	      rm -f "$$log"'
 	@echo "--- scripts/w5-resample-drift-control (holds the root bridge copy aside: serial)"
 	@bash scripts/w5-resample-drift-control
 	@echo "--- scripts/obj-drift-control (edits the tree, rebuilds: serial)"
