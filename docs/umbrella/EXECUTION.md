@@ -5008,8 +5008,21 @@ with the annotation `make test-drift failed (exit 2)`, no timeout. The red is a
 control, not the sweep's clock — the w3 cases and the read-only controls ran,
 and `w5-arch-gap-control` refused with `the gate did not state: W5: object
 digest not comparable (recorded arch=aarch64, this host is riscv64)` on an
-x86_64 runner whose baseline gate already reported `1 failed` (a check the
-annotations do not name). Because Make aborted at the read-only layer,
+x86_64 runner. The control checks the gate's exit code before that line, and it
+reported `did not state` rather than `exited N`, so that gate run was green
+(0 failed) and the arch line was never *reached*: the branch before it — one of
+`W5: CPS bytes not emitted`, `… object digest not re-deriv…`, `… code
+fingerprint not re-derivable` — fired, i.e. the runner could not derive the
+object digest the branch compares. Which of the three it was is written in the
+unreadable artifact, not in the annotation. So the control was demanding a
+branch its host cannot reach, and `scripts/w5-arch-gap-control` now states that
+as `[gap]`/exit 2 instead; the parallel half of `make drift-controls` names each
+control's verdict and maps that exit 2 to a gap only when the control says
+`[gap]` itself, so the next refusal names the control instead of reaching the
+annotation as `Error 123`. (A `1 failed` line did appear in some transcripts of
+this content, but not in the control's own run, whose exit-0 requirement
+passed; it is a separate red this paragraph cannot attribute.) Because Make
+aborted at the read-only layer,
 `w5-resample-drift-control` and `obj-drift-control` never started, so 303 min is
 a lower bound on the parallel half alone and 310 min is below what this content
 needs; the next bound decision needs a run that reaches those two serial

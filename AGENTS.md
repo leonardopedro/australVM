@@ -996,6 +996,18 @@ shell, so the `nix-shell -p python3 --run …` wrapper is part of each command:
   arch and requires the gate to exit 0 with `W5: object digest not comparable
   (recorded arch=…, this host is …)`, no obj `[pass]`, and the cps `[pass]`
   still there. Read-only, one full gate run; in `READ_ONLY_CONTROLS`.
+  A host that cannot derive the object at all (`W5: CPS bytes not emitted`,
+  `… object digest not re-deriv…`, `… code fingerprint not re-derivable`) never
+  reaches the arch branch, so the control prints the gate's W5 lines, says
+  `[gap]` and exits 2 — "not exercised in this shell", never a pass and never a
+  failure of the arch branch. That path was added after run `48845272438`
+  (2026-12-11): the control refused with `the gate did not state: …` on a runner
+  whose gate had exited 0, which means the line was never reached rather than
+  wrong. The parallel half of `make drift-controls` names every control's
+  verdict (`[pass]`, `[gap] …`, `[FAIL] … exited N`) and maps exit 2 to a gap
+  only when the control's own output says `[gap]`, so a `fail …; exit 2` setup
+  error stays red — before that, a refusal reached the annotation as xargs'
+  `Error 123` and the control's name had to be guessed from the log tail.
 - W5's failed comparisons carry a staleness line. The certificate's `cps=`/`obj=`
   digests describe one `austral` and one bridge build, so when a comparison
   fails the gate prints `staleness: — austral is newer (…T14:08:25) than
