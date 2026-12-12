@@ -15,3 +15,4 @@ date	rev	jobs	requested	wall_s	per_case_s	held	gap	outcome	cases	died
 2026-12-11	65683fe4d	1	1	1088	1088	1/1	0	held	phase-d-trust-split-layout	-
 2026-12-11	116640fa0	1	1	1048	1048	1/1	0	held	phase-d-trust-split-layout	-
 2026-12-12	2342723e0	1	1	758	758	1/1	0	held	mm0-toolchain-gap	-
+2026-12-12	a79a0b7ab	1	1	746	746	1/1	0	held	mm0-toolchain-gap	-
