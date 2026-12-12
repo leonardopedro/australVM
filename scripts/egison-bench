@@ -124,6 +124,10 @@ def model(spec):
             if value not in distinct:
                 distinct.append(value)
         return fold([(a, b) for a in distinct for b in distinct])
+    if kind == "set_stream_first":
+        return conformance.set_stream_rows(1)[0]
+    if kind == "set_stream_prefix":
+        return conformance.set_stream_rows(spec["rows"])[0]
     if kind == "twin_first":
         left, right = conformance.twin_prefix(1)[0][0]
         return left * 31 + right

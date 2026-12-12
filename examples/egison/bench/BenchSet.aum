@@ -7,6 +7,13 @@
 -- SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 import Egison.Core (
     Target,
+    Pair,
+    PairOf,
+    Verdict,
+    Found,
+    Done,
+    Limit,
+    BreadthFirst,
     ChecksumOf,
     allocate,
     put,
@@ -14,7 +21,11 @@ import Egison.Core (
     release
 );
 import Egison.Rules.SetPairs (
-    foldRows
+    foldRows,
+    StreamCursor,
+    startStream,
+    advanceStream,
+    finishStream
 );
 
 module body Example.EgisonBenchSet is
@@ -68,5 +79,51 @@ module body Example.EgisonBenchSet is
         let last: Int64 := get(target, count - 1);
         release(target);
         return last;
+    end;
+
+    ---
+    --- The two-infinite-choice set workload: both binders range over the
+    --- unbounded series 0, 1, 2, ... and the row count is the only bound. The
+    --- fair BFS order is the diagonal `x+y`, so the two choices advance
+    --- together instead of the first one never leaving cell 0.
+    ---
+    function foldStreamRow(total: Int64, left: Int64, right: Int64): Int64 is
+        var h: Int64 := total * 131;
+        h := h - ((h / 1000000007) * 1000000007);
+        h := h + (left * 31);
+        h := h + right;
+        h := h - ((h / 1000000007) * 1000000007);
+        return h;
+    end;
+
+    function streamPrefix(rows: Index): Int64 is
+        var cursor: StreamCursor := startStream(0 : Int64, 1 : Int64, BreadthFirst());
+        var total: Int64 := 0;
+        var steps: Index := 0;
+        while steps < rows do
+            let verdict: Verdict := advanceStream(&!cursor);
+            case verdict of
+                when Found(value: Pair) do
+                    case value of
+                        when PairOf(left: Int64, right: Int64) do
+                            total := foldStreamRow(total, left, right);
+                    end case;
+                when Done do
+                    skip;
+                when Limit(code: Int64) do
+                    skip;
+            end case;
+            steps := steps + 1;
+        end while;
+        finishStream(cursor);
+        return total;
+    end;
+
+    function bs_stream_first(): Int64 is
+        return streamPrefix(1);
+    end;
+
+    function bs_stream_prefix_50(): Int64 is
+        return streamPrefix(50);
     end;
 end module body.

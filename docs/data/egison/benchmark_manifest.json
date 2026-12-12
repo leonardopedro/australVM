@@ -5,7 +5,8 @@
   "notes": [
     "Inputs, sizes, strategy and result demand are fixed here; the benchmark harness recomputes every expected value from an independent Python model and refuses a drifted manifest before timing anything.",
     "The JIT server's `call` takes no arguments, so each entry rebuilds its target. The *_setup_* rows measure that construction alone; report them beside the timed row rather than pretending it is outside the timer.",
-    "The comparator half is `examples/egison/comparator/EgisonComparator.hs`, built reproducibly as `packages.egison-comparator` in flake.nix (sweet-egison 0.1.2.1 on GHC 9.10.3, -O2). `scripts/egison-compare` checks its 23 rule-side checksums against this file and reports the Austral/Sweet ratio; four setup rows and five editor rows are not comparable."
+    "The comparator half is `examples/egison/comparator/EgisonComparator.hs`, built reproducibly as `packages.egison-comparator` in flake.nix (sweet-egison 0.1.2.1 on GHC 9.10.3, -O2). `scripts/egison-compare` checks its 25 rule-side checksums against this file and reports the Austral/Sweet ratio; four setup rows and five editor rows are not comparable.",
+    "The set_stream_* rows were added 2026-12-12, after the generated set rule gained its unbounded stream cursor; the expected values come from the same independent Python model (conformance.set_stream_rows) as the other rows, and the comparator's input is the same unbounded series."
   ],
   "comparator": {
     "sweet_egison": "0.1.2.1",
@@ -255,6 +256,26 @@
       "model": {"kind": "sexy_prefix", "rows": 128},
       "expected": 622269045,
       "demand": "128 results (998 odd-series cells, 0 materialised)"
+    },
+    {
+      "id": "set_stream_first",
+      "family": "fair_search",
+      "rule": "SetPairs",
+      "module": "examples/egison/bench/BenchSet",
+      "entry": "bs_stream_first",
+      "model": {"kind": "set_stream_first"},
+      "expected": 0,
+      "demand": "first result"
+    },
+    {
+      "id": "set_stream_prefix_50",
+      "family": "fair_search",
+      "rule": "SetPairs",
+      "module": "examples/egison/bench/BenchSet",
+      "entry": "bs_stream_prefix_50",
+      "model": {"kind": "set_stream_prefix", "rows": 50},
+      "expected": 745447649,
+      "demand": "50 results (streamReach 9, 0 materialised)"
     },
     {
       "id": "fock_normal_order",
