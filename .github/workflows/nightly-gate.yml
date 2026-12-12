@@ -49,9 +49,15 @@
 #
 # So the step measures itself instead of being estimated: it appends one row per
 # attempt to `docs/data/w3/nightly-drift-clocks.tsv` (date, rev, run, attempt,
-# outcome, wall clock, note), and a failure or the 220 min step timeout uploads
+# outcome, wall clock, note), and a failure or the step timeout uploads
 # the w3 sweep's per-case logs under `drift-logs/w3/runs/<id>/<case>/`, its
 # `timings.tsv`, and that clock table as the `nightly-drift-<run id>` artifact.
+# The failure annotation carries a `---- cause ----` section as well: the `--- `
+# block headers and the refusing control's own `W5:` lines. Run 48845272438's red
+# could not be attributed from the run page — the FAIL line named the control
+# but not why the gate never reached its branch — and the step log answers 403
+# anonymously while the artifact answers 401, so the annotation is the only
+# surface a reader without a token gets.
 # A timeout kills the step's shell before its own row is written, so a
 # `timed-out` row is reconstructed from the start stamp in the same artifact —
 # otherwise the next kill again leaves only a `timed out after 220 minutes`
@@ -158,9 +164,20 @@ jobs:
           printf '%s\n' "$out"
           if [ $status -ne 0 ]; then
             fails=$(printf '%s\n' "$out" | grep -E '(^|[[:space:]])[Ff][Aa][Ii][Ll]' | tail -n 40)
+            # The refusal names the control but rarely the cause: a control that
+            # refuses because the gate never reached its branch says so with a
+            # `W5:` line above the FAIL, and the `---` header names the block
+            # it belongs to. Those lines are why run 48845272438's red could
+            # not be attributed from the run page — the step log answers 403
+            # anonymously and the artifact 401, so the annotation is the only
+            # surface a reader without a token gets.
+            context=$(printf '%s\n' "$out" | grep -E '^(--- |.*W5: )' | tail -n 20)
             tail_lines=$(printf '%s\n' "$out" | tail -n 25)
-            reason=$(printf '%s\n---- tail ----\n%s\n' "$fails" "$tail_lines" |
-              sed 's/%/%25/g' |
+            reason=$( {
+                printf '%s\n' '---- fail ----' "$fails"
+                printf '%s\n' '---- cause ----' "$context"
+                printf '%s\n' '---- tail ----' "$tail_lines"
+              } | sed 's/%/%25/g' |
               awk '{printf "%s%s", (NR>1?"%0A":""), $0}')
             echo "::error title=make test-drift failed (exit $status)::$reason"
           fi
