@@ -138,11 +138,15 @@ JOBS="${W3_DRIFT_JOBS:-1}"
 # raised bound finished and held at 953 s on a 2-core host, one minute past the
 # old bound, and the nightly gate's 13 terminated cases all read "produced no
 # summary line" because exit 124 truncates the log before the gate's summary).
-# `W3_DRIFT_CASE_TIMEOUT` is 2400 s by default, ~2.5x that measurement, so it
-# only ever fires on a run that is not progressing. `timeout` exits 124, which is
-# not the exit 1 a control expects, so a timed-out case fails *as that case*, by
-# name, instead of stopping the sweep.
-W3_DRIFT_CASE_TIMEOUT="${W3_DRIFT_CASE_TIMEOUT:-2400}"
+# `W3_DRIFT_CASE_TIMEOUT` is 4800 s by default. 2400 s was measured on the
+# hosted runner as too tight rather than as a hung gate: the 2026-12-12 nightly
+# (run 49000688847) killed `pinned-export-gap` at 2400 s under `-j 4`, and that
+# case skips the expensive Phase D checks, so the four concurrent gate runs were
+# the cost, not a stall. `timeout` exits 124, which is not the exit 1 a control
+# expects, so a timed-out case fails *as that case*, by name, instead of stopping
+# the sweep — and `gate_run` prints the bound and the elapsed clock it died at,
+# because a truncated log otherwise reads as a gate that produced no summary.
+W3_DRIFT_CASE_TIMEOUT="${W3_DRIFT_CASE_TIMEOUT:-4800}"
 case_timeout() {
     if command -v timeout >/dev/null 2>&1; then
         timeout "$W3_DRIFT_CASE_TIMEOUT" "$@"
@@ -153,15 +157,26 @@ case_timeout() {
 
 gate_run() {   # log, then VAR=value … for the gate's environment
     local log="$1"; shift
-    local rc=0 dir n
+    local rc=0 dir n start_s=$SECONDS elapsed
     ( cd "$ROOT" && case_timeout env "$@" bash scripts/verify-invariants ) >"$log" 2>&1 || rc=$?
+    elapsed=$(( SECONDS - start_s ))
     # Kept per run: a case that runs the gate twice keeps both logs, numbered in
     # the order they ran, instead of the second overwriting the first.
     dir="$RUN_DIR/$CASE"
     mkdir -p "$dir"
-    n=$(ls -1 "$dir" | wc -l)
+    # Only the gate logs are numbered: `gate-seconds` lives in the same
+    # directory, and counting it would skip a number on a case's second run.
+    n=$(ls -1 "$dir"/*.log 2>/dev/null | wc -l)
     cp "$log" "$dir/$(printf '%02d' $((n + 1)))-$(basename "$log").log"
-    say "  gate: $(tail -1 "$log") (exit $rc)"
+    # The clock beside every gate run, so a case that just fits the bound is
+    # visible as that and a bound hit names itself instead of reading as a gate
+    # that failed to produce a summary.
+    printf '%s\n' "$elapsed" >>"$dir/gate-seconds"
+    if [ "$rc" -eq 124 ]; then
+        say "  gate: killed at the ${W3_DRIFT_CASE_TIMEOUT}s per-case bound after ${elapsed}s (exit 124, log: $dir/$(printf '%02d' $((n + 1)))-$(basename "$log").log) — raise W3_DRIFT_CASE_TIMEOUT if the gate was progressing"
+    else
+        say "  gate: $(tail -1 "$log") (exit $rc, ${elapsed}s)"
+    fi
     return "$rc"
 }
 expect_fail() {  # log, check text
@@ -628,6 +643,10 @@ open(p, 'w').write(new)
 PY
     local rc=0
     gate_run "$cw/g" AUSTRALVM_MM0_DIR="$cw/mm0" || rc=$?
+    if [ "$rc" -eq 124 ]; then
+        fail "$CASE: the gate was killed at the ${W3_DRIFT_CASE_TIMEOUT}s per-case bound — that is not a verdict about the pinned export"
+        return 1
+    fi
     if [ "$rc" -ne 0 ]; then
         fail "$CASE: the gate exited $rc — an unavailable pinned export is an explained gap, not a failure"
         return 1

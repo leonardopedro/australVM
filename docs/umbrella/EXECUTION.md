@@ -4959,9 +4959,14 @@ same case **finished and held at 953 s** on a 2-core host, with the gate printin
 `268 passed, 13 explained gap(s), 9 failed` for the drifted copy. The 900 s bound
 came from a 222 s measurement on a 12-core host (2026-12-07); the gate has since
 grown (the tier-0 merge added 321 lines to `scripts/verify-invariants` and more
-corpus work), so the bound now sits below a healthy run. It is **2400 s** (~2.5x
-the measurement), and the workflow and `Makefile` comments that quoted 900 s were
-updated with it.
+corpus work), so the bound now sits below a healthy run. It is **4800 s** now
+(5x the measurement): 2400 s replaced 900 s on 2026-12-10 and was itself too
+tight on the hosted runner — run `49000688847` (2026-12-12) killed
+`pinned-export-gap` at 2400 s under `-j 4`, and that case skips the expensive
+Phase D checks, so the four concurrent gate runs were the cost and not a hung
+gate. A bound hit now prints the bound and the elapsed clock, so the next kill
+names itself instead of reading as a gate with no summary. The workflow and
+`Makefile` comments that quoted the earlier numbers were updated with them.
 
 **Limit:** the nightly workflow is `schedule`/`workflow_dispatch` only, and no
 token is available here, so the fix is verified locally (one case, 953 s, held)
@@ -4987,7 +4992,7 @@ this content. A 220 min step bound was tried on 2026-12-11 and cut as well: run
 sweep still running, and its only annotation was `timed out after 220 minutes`
 — no case was refused. The requirement is therefore above 220 min, so the caps
 are now 310 min (step) and 360 min (job, the GitHub-hosted ceiling); the case
-bound stays 2400 s. A 310 min cut would have meant the sweep is longer than one
+bound is 4800 s since the 2026-12-12 kill described above. A 310 min cut would have meant the sweep is longer than one
 hosted job; it was never cut, but the two runs below showed the cap was never
 the obstacle either, so the sweep is split instead (§ next-but-one paragraph).
 The step now measures itself: each attempt appends one row to
@@ -5056,18 +5061,25 @@ as much as the sweep. And the layer's own refusal is not systematic:
 prints the arch line, so this runner *did* derive the object digest that the
 2026-12-11 runner could not. The W5 object capture therefore varies with the
 host, and the `[gap]`/exit 2 the control states is the right verdict on the
-hosts that cannot derive it. Both serial controls are still ahead: the sweep
-stops at the read-only layer whenever a control there is red, so no run has yet
-measured `w5-resample-drift-control` or `obj-drift-control`, and 310 min remains
-untested as a bound rather than proven too small.
+hosts that cannot derive it. At that point both serial controls were still
+ahead — the sweep stopped at the read-only layer whenever a control there was
+red, so no run had measured `w5-resample-drift-control` or `obj-drift-control`
+— and 310 min remained untested as a bound rather than proven too small. Run
+`49000688847` (2026-12-12) closed the gap from the other side: its parallel
+half died red in `pinned-export-gap` at the 2400 s case bound, so the read-only
+controls (the arch-gap control among them) never ran at all, while the serial
+half ran all three tree-moving controls for the first time and finished green in
+3807 s, 2.4x inside its 150 min bound. The parallel half now runs the read-only
+controls *before* the w3 cases and keeps both statuses, so a red case can no
+longer hide them, and the case bound is 4800 s with a printed clock.
 
 The nightly therefore runs the sweep as two jobs, not one longer one.
 `drift-controls` is the parallel half (`make test-drift-parallel`: the L14.2
 model, the w3 cases and the read-only controls) under the measured 310 min step
 cap, and `drift-serial` is the three tree-moving controls that
 `make test-drift-serial` runs — `w5-resample-drift-control`,
-`obj-drift-control` and `subst-obligation-drift-control` — under 150 min, a
-bound with no measurement behind it yet, corrected from the first row it writes.
+`obj-drift-control` and `subst-obligation-drift-control` — under 150 min, which
+its first row now measures: 3807 s green (run `49000688847`).
 They share no `needs`, so they run concurrently and neither can starve the other; the read-only half's
 twice-measured reds (18194 s and 13373 s) are what a single job made the serial
 half pay for. Each job builds its own bridge (~20 min) and writes its own row to
