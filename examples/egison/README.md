@@ -72,21 +72,40 @@ scripts/egison-bench --check                                  # correctness only
 scripts/egison-bench --write docs/data/egison/<date>-bench.tsv
 ```
 
-The measured Austral side is `docs/data/egison/2026-12-11-bench.tsv`
-(aarch64, 12 CPUs). The bench consumers live in `examples/egison/bench/`, and
-the Fock rows time the already-ported consumers on a fixed six- or
-eight-operator string.
+The measured Austral side is `docs/data/egison/2026-12-12-bench.tsv`
+(aarch64, 12 CPUs); `2026-12-11-bench.tsv` is kept as the first snapshot (32
+rows, before the set stream and its representative-list fix). The bench
+consumers live in `examples/egison/bench/`, and the Fock rows time the
+already-ported consumers on a fixed six- or eight-operator string.
 
-Two limits are reported rather than hidden. `call` takes no arguments, so an
+One limit is reported rather than hidden: `call` takes no arguments, so an
 entry rebuilds its input on every call — the manifest's `*_setup_*` rows
 measure that construction alone instead of claiming it sits outside the timer.
-The fair-search family uses the list two-choice stream, because the set rule has
-no producer/stream cursor; that set variant is untested.
+
+The set rule now carries the two-infinite-choice stream cursor the fair-search
+family needed: `startStream`/`advanceStream` over `first, first+step, ...`,
+with both set binders selecting independently, fair diagonal BFS order
+(`x+y`, then `x`) and lexicographic DFS, set semantics (a repeated value is not
+a second element), `streamReach` as the demanded input and `streamAllocated`
+as zero. `scripts/egison-conformance` pins the first 50 BFS rows, the DFS
+prefix, the reach, the singleton set and the allocation count against the
+Python model (`ss_*` in `examples/egison/SetRunner.aum`). The frozen manifest
+then gained `set_stream_first` and `set_stream_prefix_50` (2026-12-12), timed
+in `BenchSet` and implemented in the comparator over the same unbounded
+series; both checksums agree with Sweet.
+
+The set matcher's representative test used to walk the target on every
+candidate cell, so a full enumeration was cubic. The cursor now builds the
+distinct values once (`reps`/`repCount`) and each pair reads two cells: rows
+and order are unchanged, and the measured effect is 5.5 -> 0.65 ms at 100
+cells, 40.8 -> 2.4 ms at 200 and 79.6 -> 2.5 ms for the 400-cell/200-distinct
+case, with the 2x-n scaling dropping from 7.4x to 3.7x. The readings are in
+`docs/data/egison/set-representative-profile.tsv`.
 
 ### Sweet Egison comparator
 
 `examples/egison/comparator/EgisonComparator.hs` is the reference half: the same
-23 rule-side workloads expressed with sweet-egison's `List`, `Multiset` and
+25 rule-side workloads expressed with sweet-egison's `List`, `Multiset` and
 `Set` matchers and `dfs`/`bfs`. `flake.nix` builds it as
 `packages.egison-comparator` on the pinned toolchain (sweet-egison 0.1.2.1, GHC
 9.10.3, `-O2`), and `devShells.egison` carries it next to the harness:
@@ -94,7 +113,7 @@ no producer/stream cursor; that set variant is untested.
 ```sh
 nix build .#egison-comparator
 nix develop .#egison -c scripts/egison-compare \
-  --austral docs/data/egison/2026-12-11-bench.tsv
+  --austral docs/data/egison/2026-12-12-bench.tsv
 ```
 
 `scripts/egison-compare` fails when a checksum disagrees with the frozen
@@ -102,11 +121,15 @@ manifest (the differential), samples each workload in a fresh process (the
 timing), and with an Austral-side report prints the per-row ratio and its
 geometric mean per family. `--require` makes a missing comparator exit 2, for a
 job that must not pass without it. The measured reference report is
-`docs/data/egison/2026-12-11-compare.tsv`: all 23 checksums agree, and the
-Austral/Sweet ratio is 6.9× overall — 16.7× on list scans, 11.5× on non-free
-collections, 3.2× on Fock and 1.4× on fair search. Fair search is the loss: the
-fixed BFS prefixes run 0.1–0.6× (Sweet is faster) while the first-result rows
-are ahead, so that family needs a profile before the milestone can claim it.
+`docs/data/egison/2026-12-12-compare.tsv`: all 25 checksums agree, and the
+Austral/Sweet ratio is 5.1× overall — 17.1× on list scans, 4.9× on non-free
+collections, 10.5× on Fock and 1.8× on fair search. The overall and non-free
+figures are lower than the 2026-12-11 snapshot (6.9× / 11.5×) because that
+snapshot's set rows were still paying the cubic representative scan, which
+flattered the ratio; the absolute times fell 17–32× (see the profile file).
+Fair search is no longer a pure loss: the set-stream rows run 2.2× (50 rows)
+and 8.0× (first row), while the prime-prefix rows remain 0.1–0.6× because the
+comparator enumerates primes and the rule scans the odd series.
 
 Four caveats travel with those numbers. The Austral time includes the JIT
 server `call` round-trip and target construction, which flatters Austral on

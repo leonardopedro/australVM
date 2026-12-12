@@ -1,0 +1,25 @@
+# Set matcher representative scan: before/after, same host (aarch64, 12 CPUs).
+#
+# Before: `advance` called `isRepresentative(target, at)` for every candidate
+# cell, and each call walked the target from index 0. A full set enumeration is
+# O(n^2) pairs, so that made it O(n^3) with a repeated O(n) walk per pair.
+# After: the cursor builds the distinct-value list once in `startWith`
+# (`reps`/`repCount`, one extra Target, released in `finish`), and each pair
+# reads two list cells: O(1) per pair, O(n^2) build, O(n^2) enumeration.
+#
+# Measured with scripts/egison-bench at 5 samples per row after a warm call,
+# before and after the generator change, same manifest models (checksums
+# unchanged; scripts/egison-conformance: 74 ok both times).
+#
+# workload	before_median_ms	after_median_ms	speedup
+set_pairs_100	5.535	0.646	8.57
+set_pairs_200	40.847	2.416	16.91
+set_repeat_400	79.629	2.515	31.66
+#
+# Scaling, same row at 2x n: before 40.847 / 5.535 = 7.38x (cubic: 2^3 = 8),
+# after 2.416 / 0.646 = 3.74x (quadratic: 2^2 = 4). set_repeat_400 is the
+# duplicate-heavy case (400 cells, 200 distinct values) the old scan penalised
+# most: every rejected duplicate re-walked the target.
+#
+# The committed E5 reports (2026-12-11-bench.tsv and -compare.tsv) are the
+# pre-optimisation snapshot and were not rewritten.

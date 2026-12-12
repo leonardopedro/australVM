@@ -11,4 +11,8 @@ module Example.EgisonBenchSet is
 
     --- Target construction only.
     function bs_setup_200(): Int64;
+
+    --- The two-infinite-choice set workload over the unbounded series.
+    function bs_stream_first(): Int64;
+    function bs_stream_prefix_50(): Int64;
 end module.

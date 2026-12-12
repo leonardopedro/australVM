@@ -29,10 +29,12 @@
 --     `[1,1,2]` yields nine pairs), while the Austral rule's construction folds
 --     duplicates before matching; the manifest's model is over the distinct
 --     values, so that is the input supplied here.
---   * the fair-search rows enumerate the prime list rather than testing each
---     odd-series cell for primality. The matched set and its BFS order are the
---     same (verified by checksum), but the number of candidates tested is not;
---     the comparator never claims an equal internal work count.
+--   * the prime fair-search rows enumerate the prime list rather than testing
+--     each odd-series cell for primality. The matched set and its BFS order are
+--     the same (verified by checksum), but the number of candidates tested is
+--     not; the comparator never claims an equal internal work count. The
+--     `set_stream_*` rows match the unbounded series directly, because a set's
+--     two independent choices are what the BFS diagonal is for.
 --
 -- SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 {-# LANGUAGE BangPatterns #-}
@@ -89,6 +91,8 @@ workloads =
   , ("sexy_first", \_ -> runSexy 1)
   , ("sexy_prefix_50", \_ -> runSexy 50)
   , ("sexy_prefix_128", \_ -> runSexy 128)
+  , ("set_stream_first", \_ -> runSetStream 1)
+  , ("set_stream_prefix_50", \_ -> runSetStream 50)
   , ("fock_normal_order", \_ -> runNormalOrder [2, 3, 4, 5, 6, 7, 8, 9])
   , ("fock_first_violation", \_ -> runFirstViolation [2, 3, 4, 5, 6, 7])
   , ("fock_wick", \_ -> runWick [2, 3, 4, 5, 6, 7])
@@ -151,6 +155,14 @@ runSet values =
   let pairs = matchAll dfs values (Set Eql)
         [[mc| $x : $y : _ -> (x, y) |]]
   in (foldRows pairs, length values * length values)
+
+-- | The first `n` rows of the two-infinite-choice set search: both binders
+-- select from the unbounded series, matched with the library's BFS.
+runSetStream :: Int -> (Int, Int)
+runSetStream n =
+  let pairs = take n $ matchAll bfs [0 ..] (Set Eql)
+        [[mc| $x : $y : _ -> (x, y) |]]
+  in (foldRows pairs, length pairs)
 
 -- ---- fair search -----------------------------------------------------------
 

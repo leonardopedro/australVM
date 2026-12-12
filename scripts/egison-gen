@@ -45,13 +45,17 @@ gap 1); `sexy_prime` binds `(p, p + 6)` over the same odd series, where stride
 adjacent, or an offset the stride does not divide, is refused at generation
 time rather than emitted as a search that can never match.
 
-`list_pairs` also emits an unbounded entry point over the series
-`first, first+step, ...`: `startStream`/`advanceStream`/`finishStream` and
-`streamReach`, and `streamAllocated` reports the target cells it materialised
-(always 0). Nothing is allocated there, so the source has no length and
-never reports `Done`; `BreadthFirst` takes the fair diagonal order (by `i+j`,
-then `i`) because the bounded round order would never leave span 1, and
-`DepthFirst` takes the lexicographic one.
+`list_pairs` and both `set` rules also emit an unbounded entry point over the
+series `first, first+step, ...`: `startStream`/`advanceStream`/`finishStream`,
+`streamReach` (the highest cell index read) and `streamAllocated` (the target
+cells materialised, always 0). Nothing is allocated there, so the source has no
+length and never reports `Done`; `BreadthFirst` takes the fair diagonal order
+(by `i+j`, then `i`) because the bounded round order would never leave span 1,
+and `DepthFirst` takes the lexicographic one. The set stream is the
+two-infinite-choice search: both binders range over the unbounded series and a
+set keeps repeated values as one element, so a cell that repeats an earlier
+value is skipped (a strictly increasing series has no repeats and needs no
+scan).
 
 Run with `--check` in CI: it regenerates into a scratch directory and fails
 if the committed files differ, so the generator and the tree cannot drift.
@@ -153,7 +157,7 @@ VECTOR_IMPL = """import Egison.Core (
     ChecksumOf,
     reduce,
     get,
-    release{predicate_imports}
+    release{predicate_imports}{cursor_imports}
 );
 import Egison.Producer (
     Producer,
@@ -167,7 +171,7 @@ module body Egison.Rules.{module} is
         count: Index;
         position: Index;
         inner: Index;
-        strategy: SearchStrategy;
+        strategy: SearchStrategy;{cursor_fields}
     end;
 {cursor_helpers}
     function start(target: Target, count: Index): Cursor is
@@ -175,12 +179,12 @@ module body Egison.Rules.{module} is
     end;
 
     function startWith(target: Target, count: Index, strategy: SearchStrategy): Cursor is
-        return Cursor(
+{start_extra}        return Cursor(
             target => target,
             count => count,
             position => 0,
             inner => {initial_inner},
-            strategy => strategy
+            strategy => strategy{start_fields}
         );
     end;
 
@@ -208,8 +212,8 @@ module body Egison.Rules.{module} is
     end;
 
     function finish(cursor: Cursor): Unit is
-        let {{ target: Target, count: Index, position: Index, inner: Index, strategy: SearchStrategy }} := cursor;
-        release(target);
+        let {{ target: Target, count: Index, position: Index, inner: Index, strategy: SearchStrategy{finish_fields} }} := cursor;
+        release(target);{finish_release}
         return nil;
     end;
 
@@ -529,26 +533,176 @@ LIST_PAIRS_STREAM_IMPL = '''
 '''
 
 
-SET_HELPER = '''\
+SET_STREAM_SIGNATURES = '''    """
+    Start a cursor over the unbounded series `first, first+step, ...` with
+    both set binders selecting independently. Nothing is allocated: cell `k`
+    is computed from `k`. A set has no positions, so a cell that repeats an
+    earlier value is not a second element; a strictly increasing series
+    (`step > 0`) has none and skips that scan. `BreadthFirst` takes the fair
+    diagonal order (by `x+y`, then `x`), which reaches both infinite choices;
+    `DepthFirst` fixes the first choice and walks the second.
+    """
+    type StreamCursor: Linear;
+
+    function startStream(seriesFirst: Int64, seriesStep: Int64, seriesStrategy: SearchStrategy): StreamCursor;
+
+    generic [R: Region]
+    function advanceStream(cursor: &![StreamCursor, R]): Verdict;
+
+    function finishStream(cursor: StreamCursor): Unit;
 
     """
-    Whether the value at `at` does not occur at an earlier index. A set has
-    no positions, so the first occurrence of each value stands for the
-    element and a repeated value is not a second element.
+    The highest series index the search has read so far: the input a prefix
+    demanded.
     """
-    function isRepresentative(target: Target, at: Index): Bool is
-        let value: Int64 := get(target, at);
-        var earlier: Index := 0;
+    generic [R: Region]
+    function streamReach(cursor: &![StreamCursor, R]): Int64;
+
+    """
+    The target cells the search has materialised so far. A formula source
+    stores none, so this stays 0 while `streamReach` grows.
+    """
+    generic [R: Region]
+    function streamAllocated(cursor: &![StreamCursor, R]): Int64;
+'''
+
+SET_STREAM_IMPL = '''
+    record StreamCursor: Linear is
+        seriesFirst: Int64;
+        seriesStep: Int64;
+        seriesIndex: Int64;
+        seriesSum: Int64;
+        seriesReach: Int64;
+        seriesStrategy: SearchStrategy;
+    end;
+
+    function streamValue(seriesFirst: Int64, seriesStep: Int64, at: Int64): Int64 is
+        return seriesFirst + (seriesStep * at);
+    end;
+
+    """
+    Whether cell `at` is the first occurrence of its value. A strictly
+    increasing series has no repeats, so the common case is O(1); any other
+    series scans the earlier cells, because a repeated value is one element.
+    """
+    function streamRepresentative(seriesFirst: Int64, seriesStep: Int64, at: Int64): Bool is
+        if seriesStep > (0 : Int64) then
+            return true;
+        end if;
+        let value: Int64 := streamValue(seriesFirst, seriesStep, at);
+        var earlier: Int64 := 0;
         var fresh: Bool := true;
         while (earlier < at) and fresh do
-            if get(target, earlier) = value then
+            if streamValue(seriesFirst, seriesStep, earlier) = value then
                 fresh := false;
             else
-                earlier := earlier + 1;
+                earlier := earlier + (1 : Int64);
             end if;
         end while;
         return fresh;
     end;
+
+    function startStream(seriesFirst: Int64, seriesStep: Int64, seriesStrategy: SearchStrategy): StreamCursor is
+        return StreamCursor(
+            seriesFirst => seriesFirst,
+            seriesStep => seriesStep,
+            seriesIndex => 0 : Int64,
+            seriesSum => 0 : Int64,
+            seriesReach => 0 : Int64,
+            seriesStrategy => seriesStrategy
+        );
+    end;
+
+    generic [R: Region]
+    function advanceStream(cursor: &![StreamCursor, R]): Verdict is
+        var sum: Int64 := cursor->seriesSum;
+        var i: Int64 := cursor->seriesIndex;
+        var searching: Bool := true;
+        while searching do
+            if isBreadthFirst(cursor->seriesStrategy) then
+                if i > sum then
+                    sum := sum + (1 : Int64);
+                    i := 0 : Int64;
+                end if;
+                let leftIndex: Int64 := i;
+                let rightIndex: Int64 := sum - i;
+                let left: Int64 := streamValue(cursor->seriesFirst, cursor->seriesStep, leftIndex);
+                let right: Int64 := streamValue(cursor->seriesFirst, cursor->seriesStep, rightIndex);
+                if sum > cursor->seriesReach then
+                    cursor->seriesReach := sum;
+                end if;
+                if i >= sum then
+                    cursor->seriesSum := sum + (1 : Int64);
+                    cursor->seriesIndex := 0 : Int64;
+                else
+                    cursor->seriesSum := sum;
+                    cursor->seriesIndex := i + (1 : Int64);
+                end if;
+                if {left_condition} then
+                    if {right_condition} then
+                        return Found(value => PairOf(left => left, right => right));
+                    end if;
+                end if;
+                sum := cursor->seriesSum;
+                i := cursor->seriesIndex;
+            else
+                let leftIndex: Int64 := 0 : Int64;
+                let rightIndex: Int64 := cursor->seriesSum;
+                let left: Int64 := streamValue(cursor->seriesFirst, cursor->seriesStep, leftIndex);
+                let right: Int64 := streamValue(cursor->seriesFirst, cursor->seriesStep, rightIndex);
+                if rightIndex > cursor->seriesReach then
+                    cursor->seriesReach := rightIndex;
+                end if;
+                cursor->seriesSum := rightIndex + (1 : Int64);
+                if {left_condition} then
+                    if {right_condition} then
+                        return Found(value => PairOf(left => left, right => right));
+                    end if;
+                end if;
+                sum := cursor->seriesSum;
+                i := cursor->seriesIndex;
+            end if;
+        end while;
+        return Done();
+    end;
+
+    function finishStream(cursor: StreamCursor): Unit is
+        let {{ seriesFirst: Int64, seriesStep: Int64, seriesIndex: Int64, seriesSum: Int64, seriesReach: Int64, seriesStrategy: SearchStrategy }} := cursor;
+        return nil;
+    end;
+
+    generic [R: Region]
+    function streamReach(cursor: &![StreamCursor, R]): Int64 is
+        return cursor->seriesReach;
+    end;
+
+    generic [R: Region]
+    function streamAllocated(cursor: &![StreamCursor, R]): Int64 is
+        let cells: Int64 := (0 : Int64);
+        return cells;
+    end;
+'''
+
+SET_BUILD_REPRESENTATIVES = '''        var reps: Target := allocate(count);
+        var repCount: Index := 0;
+        var at: Index := 0;
+        while at < count do
+            let value: Int64 := get(target, at);
+            var seen: Bool := false;
+            var k: Index := 0;
+            while (k < repCount) and (not seen) do
+                if get(reps, k) = value then
+                    seen := true;
+                else
+                    k := k + 1;
+                end if;
+            end while;
+            if not seen then
+                put(reps, repCount, value);
+                repCount := repCount + 1;
+            end if;
+            at := at + 1;
+        end while;
 '''
 
 SET_BODY = '''\
@@ -556,18 +710,18 @@ SET_BODY = '''\
                 var scanning: Bool := true;
                 while scanning do
                     scanning := false;
-                    if i >= cursor->count then
-                        cursor->position := cursor->count;
+                    if i >= cursor->repCount then
+                        cursor->position := cursor->repCount;
                     else
                         if {left_condition} then
-                            if j >= cursor->count then
+                            if j >= cursor->repCount then
                                 i := i + 1;
                                 j := 0 : Index;
                                 scanning := true;
                             else
                                 if {right_condition} then
-                                    let left: Int64 := get(cursor->target, i);
-                                    let right: Int64 := get(cursor->target, j);
+                                    let left: Int64 := get(cursor->reps, i);
+                                    let right: Int64 := get(cursor->reps, j);
                                     answer := Found(value => PairOf(left => left, right => right));
                                     cursor->position := i;
                                     cursor->inner := j + 1;
@@ -1083,23 +1237,46 @@ def render(rule):
         ),
         cursor_helpers="",
         predicate_imports="",
+        cursor_imports="",
+        cursor_fields="",
+        start_extra="",
+        start_fields="",
+        finish_fields="",
+        finish_release="",
     )
 
 
 def render_set(rule, module, header, params):
-    """The `set_pairs` template: an unordered set with repeated selection."""
+    """The `set_pairs` template: an unordered set with repeated selection.
+
+    The cursor keeps a representative list: every distinct value, in first
+    occurrence order, built once when the cursor starts. A candidate pair then
+    reads two cells of that list instead of walking the original target from
+    its start, which made every pair an O(n) scan.
+    """
     left = params["left"]
     right = params["right"]
     predicates = left["predicates"] + right["predicates"]
     conditions = {}
     for binder, index in ((left, "i"), (right, "j")):
-        terms = ["isRepresentative(cursor->target, %s)" % index]
-        call = predicate_call(
-            binder["predicates"], "get(cursor->target, %s)" % index
-        )
+        call = predicate_call(binder["predicates"], "get(cursor->reps, %s)" % index)
+        conditions[index] = call if call else "true"
+    # The stream carries no buffer, so its first-occurrence test and predicates
+    # are stated over the computed values; the indices are in scope as
+    # `leftIndex`/`rightIndex` in both orderings the impl emits.
+    stream_conditions = {}
+    for binder, index, value in (
+        (left, "leftIndex", "left"),
+        (right, "rightIndex", "right"),
+    ):
+        terms = [
+            "streamRepresentative(cursor->seriesFirst, cursor->seriesStep, %s)"
+            % index
+        ]
+        call = predicate_call(binder["predicates"], value)
         if call:
             terms.append(call)
-        conditions[index] = " and ".join(terms)
+        stream_conditions[index] = " and ".join(terms)
     interface = INTERFACE.format(
         module=module,
         rule=rule["name"],
@@ -1113,7 +1290,7 @@ def render_set(rule, module, header, params):
         producer_import="import Egison.Producer (Producer);",
         producer_signatures=PRODUCER_SIGNATURES,
         producer_fold_signature=PRODUCER_FOLD_SIGNATURE,
-        stream_signatures="",
+        stream_signatures=SET_STREAM_SIGNATURES,
         open_signature="function start(target: Target, count: Index): Cursor;",
         with_args="target: Target, count: Index",
         first_args="target: Target, count: Index",
@@ -1128,9 +1305,18 @@ def render_set(rule, module, header, params):
             right_condition=conditions["j"],
         ),
         bfs_branch="",
-        stream_impl="",
-        cursor_helpers=SET_HELPER,
+        stream_impl=SET_STREAM_IMPL.format(
+            left_condition=stream_conditions["leftIndex"],
+            right_condition=stream_conditions["rightIndex"],
+        ),
+        cursor_helpers="",
         predicate_imports=predicate_imports(predicates),
+        cursor_imports=",\n    put,\n    allocate",
+        cursor_fields="\n        reps: Target;\n        repCount: Index;",
+        start_extra=SET_BUILD_REPRESENTATIVES,
+        start_fields=",\n            reps => reps,\n            repCount => repCount",
+        finish_fields=", reps: Target, repCount: Index",
+        finish_release="\n        release(reps);",
     )
     return header + interface, header + body
 

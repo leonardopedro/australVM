@@ -211,6 +211,27 @@ def expected_set_duplicate():
     return fold_checksum([(a, b) for a in values for b in values])
 
 
+def set_stream_rows(rows, strategy="bfs"):
+    """The set rule over the unbounded series `0, 1, 2, ...`, two choices.
+
+    A set keeps both choices independent, so `(x, x)` is a row. The fair order
+    is the diagonal `x + y`, with `x` ascending; the DFS order fixes `x` at
+    cell 0 and walks `y`. Returned with the highest cell index read.
+    """
+    if strategy == "dfs":
+        pairs = [(0, j) for j in range(rows)]
+    else:
+        pairs = []
+        diagonal = 0
+        while len(pairs) < rows:
+            for i in range(diagonal + 1):
+                pairs.append((i, diagonal - i))
+                if len(pairs) == rows:
+                    break
+            diagonal += 1
+    return fold_checksum(pairs), max(i + j for i, j in pairs)
+
+
 def is_prime(value):
     if value < 2:
         return False
@@ -440,10 +461,19 @@ CASES = [
             ("set_exhaustive", expected_set_pairs()),
             ("set_bfs_exhaustive", expected_set_pairs()),
             ("set_duplicate", expected_set_duplicate()),
-            (
-                "set_producer",
+                        ("set_producer",
                 fold_checksum([(a, b) for a in (0, 1, 2) for b in (0, 1, 2)]),
             ),
+            # The two-infinite-choice workload: both binders range over the
+            # unbounded series, so the caller bounds demand by row count. The
+            # reach is the highest cell a 50-row prefix read, and the formula
+            # source materialises nothing.
+            ("ss_first", set_stream_rows(1)[0]),
+            ("ss_prefix_50", set_stream_rows(50)[0]),
+            ("ss_prefix_dfs_50", set_stream_rows(50, "dfs")[0]),
+            ("ss_reach_50", set_stream_rows(50)[1]),
+            ("ss_alloc_50", 0),
+            ("ss_singleton_first", 0),
         ],
     ),
     (
