@@ -85,7 +85,11 @@ in-process via native `uk_*` symbols registered in the JIT.
   The Rust **test** suites go through `make test-rust`, never a bare
   `cargo test`, and that is a memory rule as much as a shell one: cargo
   spawns one `rustc` per core and the suites link 23 test binaries, so at the
-  default 12 jobs the run was OOM-killed on this 30 GiB host (2026-12-10),
+  default 12 jobs the run was OOM-killed on this 30 GiB host (2026-12-10;
+  re-measured 2026-12-12: `/proc/meminfo` reports MemTotal 15636936 kB,
+  about 14.9 GiB, with 15 GiB swap, so the December 10 figures describe a
+  larger host or a host before a memory change, and the 12 GiB floor below
+  cannot be met here),
   while `make test-rust`'s `-j $(CARGO_JOBS)` cap finished green at a 11.05 GiB
   peak (`docs/data/build/2026-12-10-cargo-test-memory.tsv`). The target takes
   `CARGO_TEST_FLAGS` to narrow the run, e.g. `--lib` or
@@ -97,6 +101,12 @@ in-process via native `uk_*` symbols registered in the JIT.
   least `BRIDGE_MIN_AVAIL_GIB` (12) and runs the build in a
   `systemd-run --user --scope` with `MemoryMax=BRIDGE_MEM_MAX_GIB` (18) and
   swap off — so an overrun kills the build's own cgroup, not the desktop.
+  On the 14.9 GiB host measured 2026-12-12 that floor and cap do not fit:
+  the 2026-12-12 bridge rebuild ran with `BRIDGE_MIN_AVAIL_GIB=4`,
+  `BRIDGE_MEM_MAX_GIB=10` and `CARGO_JOBS=1` (one `rustc` at a time, about
+  22 minutes), and `MemAvailable` stayed near 3.4 GiB at the link peak.
+  On a small host, lower the three values together; do not raise the floor
+  above MemTotal, because `mem-guard` then waits the full timeout and exits 3.
   Measured 2026-12-10 11:33: a `-j 4` bridge build beside a concurrent link and
   the gate's Lean runs ended in a *global* OOM (kernel
   `constraint=CONSTRAINT_NONE`, `task=rustc anon-rss:2891316kB`), not a scoped
@@ -113,7 +123,12 @@ in-process via native `uk_*` symbols registered in the JIT.
   `make all` and `make test` (measured: 161 tests, 18 suites, 0 failures on a
   clean `_build` on 2026-11-13; re-measured 2026-11-20 as `284 tests` across
   `30 suites`; re-measured 2026-11-26 as `328 tests` across `34 suites` — the
-  suites the distributed merge added, plus the goal-name stability test. All
+  suites the distributed merge added, plus the goal-name stability test;
+  re-measured 2026-12-12 as `444 tests` across `41 suites`, 0 failures, by
+  running the 41 `_build/default/test/*.exe` binaries one at a time, each in
+  a `MemoryMax` scope (34 suites at 4 GiB; the seven Liquid suites need 8 GiB;
+  a parallel `make test` OOM-killed a test binary and the agent on this host
+  at 23:04–23:10 on 2026-12-12). All
   `dune runtest --force` runs, all `OK`) and **not** enough for anything that
   must *prove* —
   `LiquidWhy3.prove` then takes its structured-skip path. Use `.#ocaml` to build,

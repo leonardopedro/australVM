@@ -108,7 +108,9 @@ $(BIN): $(SRC) | check-bridge-fresh check-bridge-copy check-dune
 # needed; if a *new* crate is ever added, run `make bridge CARGO_FLAGS=` once.
 CARGO_FLAGS ?= --offline
 # rustc parallelism is this tree's peak-memory step, and it is what the global
-# OOM killer has been taking: measured 2026-12-09 on a 30 GiB host, four global
+# measured 2026-12-09 on a 30 GiB host (re-measured 2026-12-12: this host
+# reports MemTotal 15636936 kB, about 14.9 GiB, so the 12/18 GiB defaults
+# below do not fit it — see AGENTS.md), four global
 # OOMs in one hour each ended with `Out of memory: Killed process … (rustc)
 # anon-rss:3568924kB` while `cargo build --release` runs were in flight (and one
 # took the coding session with it). Cargo spawns one job per core (12 here) and
@@ -118,6 +120,7 @@ CARGO_FLAGS ?= --offline
 # bigger host raises it:
 #   make bridge CARGO_JOBS=8
 # What the cap is worth, measured 2026-12-10 on this same 30 GiB host
+# (see the 14.9 GiB re-measurement above)
 # (`docs/data/build/2026-12-10-cargo-jobs-memory.tsv`): a cold `-j 4` build peaks
 # at 15.2 GiB and finishes in 12m48s; `-j 12` reaches the 20 GiB cap it was given
 # and is OOM-killed inside that cgroup, so it cannot finish here at all. The
@@ -136,7 +139,9 @@ CARGO_JOBS ?= $(shell n=$$(nproc 2>/dev/null || echo 2); echo $$(( n > 4 ? 4 : n
 # headroom and confines the build to a `MemoryMax` scope so a kill lands there.
 # The cap is above the measured cold peak (15.16 GiB at `-j 4`,
 # `docs/data/build/2026-12-10-cargo-jobs-memory.tsv`) and below what the host
-# has once the desktop and a Lean run are resident.
+# has once the desktop and a Lean run are resident. On a 14.9 GiB host none
+# of that fits: use `make bridge BRIDGE_MIN_AVAIL_GIB=4 BRIDGE_MEM_MAX_GIB=10
+# CARGO_JOBS=1` (measured 2026-12-12, about 22 minutes, green).
 BRIDGE_LOCK := .bridge.lock
 BRIDGE_MEM_MAX_GIB ?= 18
 BRIDGE_MIN_AVAIL_GIB ?= 12
@@ -595,6 +600,9 @@ chain-pair:
 # crate's 23 test binaries. Measured 2026-12-10 on this 30 GiB host, a bare
 # `cargo test` at cargo's default 12 jobs was OOM-killed; `-j 4` finishes
 # green, peaking at 11.05 GiB (`docs/data/build/2026-12-10-cargo-test-memory.tsv`).
+# Re-measured 2026-12-12: this host reports MemTotal 15636936 kB (about
+# 14.9 GiB), so an 11.05 GiB peak leaves almost no room — run `CARGO_JOBS=1`
+# here, and expect the OCaml suite the same way (see AGENTS.md).
 # So the suites have their own entry point, and it passes the cap:
 #   make test-rust                                    # every test target
 #   make test-rust CARGO_TEST_FLAGS=--lib             # one target
