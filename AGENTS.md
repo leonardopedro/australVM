@@ -918,7 +918,7 @@ shell, so the `nix-shell -p python3 --run …` wrapper is part of each command:
   `-j 12`, 14 held and `liquid-golden` a `[gap]` for the absent why3. An earlier
   unrecorded pass took 18m49s for the same 15. Re-measured after the 2026-12-12
   restoration: `2026-12-12\ta79a0b7ab\t1\t1\t746\t746\t1/1\t0\theld`, the gate
-  reading 274 passed / 46 explained gap(s) / 0 failed against 306 / 18 / 0 with
+  reading 276 passed / 48 explained gap(s) / 0 failed against 308 / 20 / 0 with
   the toolchain present.) A case this shell
   cannot exercise is counted apart from `held` in the recorded row, so the row
   cannot claim a hold for a case that did not run. The last
