@@ -136,14 +136,15 @@ the totality pass shipped as a flat `lib/Totality.ml` — see §2 and §4.8.
 | Capability gating (`EPERM` w/o `NetworkCap`) | blocked at type + OS level | **live build path**: `build --policy` on a policy that does not permit `Execute` exits 1 with `EPERM: capability denied for action Execute` and no builder process exists (a marker-writing stand-in compiler never runs; nothing is recorded in the store); the permit control reaches the compiler, so the refusal is Cedar's. A permitted build's compiler runs in the granted namespaces, where an outbound connect finds no route (`sandboxed_child_cannot_reach_outside`). **Live load path**: `avm-pkg load --policy` asks `Execute`, then one `Call:<symbol>` per declared import, against the cell's own table — a cell that may run but may not call `au_alloc` exits 1 with `EPERM: capability denied for action "Call:au_alloc"` before relocation, and the permit control links the image and runs it through the runner | pass (both paths; the loader's executor is named by the caller, §4.14) |
 | Language totality | 100 % of unbounded constructs rejected at compile time | **pass for the shipped v1 rule set** (while / call cycles / foreign, embed, fptr): rejected at compile time under `--pkg-totality=true` — red probe `BadDrv.aum` (`rule 1`) leaves `rotten` absent from plan.json, control without the flag compiles and records `unproven` | pass |
 
-Suite: `cargo test --workspace` → **392 passed, 0 failed, 6 ignored**, exit 0
-(2026-12-10 re-run on this checkout; the figure was 199 at the 2026-11-27
+Suite: `cargo test --workspace` → **395 passed, 0 failed, 6 ignored**, exit 0
+(2026-12-12 re-run on this checkout; the figure was 392 at the 2026-12-10
+measurement, and 199 at the 2026-11-27
 measurement below, and the Sprint 6 hardening added 16 tests and
 Sprint 7's manifest/trait seams added 8 — see §9.2 and §9.3. Earlier runs:
 158 after Sprint 6, 142 on 2026-11-26 (avm-vmm had gained the `EINTR`
 retry test), 141 on 2026-11-21, 137 on 2026-11-18. Per test binary now
 (22 of them):
-avm-cas 70, avm-cli 67 (the `avm_pkg` binary), avm-exec 97 + its
+avm-cas 70, avm-cli 69 (the `avm_pkg` binary), avm-exec 98 + its
 `avce_from_object` binary 4, avm-manifest 37, avm-eval 25, avm-virtio 19,
 avm-vmm 29, avm-termux 7, the ten `pack_*` suites 36, and the
 `bootstrap_recipes` binary (1 passed, 1 ignored); `lfi_verify` and
