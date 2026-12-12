@@ -1,0 +1,77 @@
+(*
+   A1 no-wrap contract template — `PLAN_ULTRAFINITIST_LIQUID_COMPILER.md`
+   UL7b.2 / N13.2, and the shape `scripts/check-why3-a1-range` holds every
+   spec in this directory to.
+
+   The problem this template exists for. A `.mlw` spec here is proved over
+   Why3's **unbounded** `int` and then extracted. Two things happen to that
+   integer on the way to a running gate:
+
+     • `unfer_ocaml.drv` maps `int` to OCaml's **63-bit** native `int`, whose
+       range is ±2^62 — so `max_int + 1` wraps to `min_int` and a comparison
+       after the wrap answers a question nobody asked. Measured: the naive
+       `offset + bytes <= max_npu_sram` in `npu_dma_gate.mlw` accepted a
+       2^62-byte DMA transfer (`lib/npu_dma_gate.ml` records the fix);
+     • DeltaNet's `+` is `Add64`, i.e. **modular** arithmetic, so the net's
+       result agrees with Why3's only when no wrap happens either.
+
+   A postcondition stated only over Why3 `int` is therefore silent about both
+   of the sides it is supposed to transfer to. The band closes that gap: if
+   every value an arithmetic operator touches satisfies `|v| < 2^62`, the
+   value is representable in a 63-bit word, one addition of two in-band values
+   stays inside a signed 64-bit word (`add_headroom` below), and the extracted
+   OCaml and the net's `Add64` both compute the Why3 result.
+
+   How to use it. Either `use a1_no_wrap.A1` from a spec in this directory
+   (running Why3 with `-L lib/why3_plugin`), or copy the two declarations —
+   the predicate is two lines and the check requires the bound's literal to be
+   exactly 2^62 wherever it is written. Then, in every `let` whose body does
+   integer `+`, `-` or `*`:
+
+     requires { in_band <operand> }          for each operand of the operator
+     ensures  { in_band result }             when the result is an `int`
+
+   The operand clauses are the caller's obligation, not a theorem: no band is
+   closed under addition, so a function that adds has to say that the sum it
+   receives is in band. `check-why3-a1-range` refuses a spec whose arithmetic
+   operand is not named in a `requires` with the band, and whose `int` result
+   has no `ensures { in_band result }`. It recognises the band by these two
+   declarations — Why3 rejects an unregistered `meta`, so a marker line could
+   not be checked and the declarations are the machine-readable half.
+
+   This module is proved by `why3 prove -P alt-ergo` in
+   `scripts/check-why3-a1-range`, so the template itself is the positive
+   control: the lemmas below are the facts a spec may spend.
+*)
+
+module A1
+
+  use int.Int
+
+  (* 2^62, written out rather than computed: the check requires this literal,
+     so a spec cannot state a band that does not fit the extracted word. *)
+  constant a1_bound : int = 4611686018427387904
+
+  (* The band. Strict on both sides, so `2^62` itself is not admitted and every
+     in-band value is representable in OCaml's 63-bit `int` without relying on
+     the asymmetry of two's complement. *)
+  predicate in_band (v: int) = - a1_bound < v < a1_bound
+
+  (* `|v| < 2^62` is exactly "the value fits", and negation preserves it —
+     unary minus is the one integer operation that cannot leave the band of an
+     in-band value. *)
+  lemma neg_in_band: forall v. in_band v -> in_band (- v)
+
+  (* The headroom one addition needs: two in-band values stay inside a signed
+     64-bit word (|a + b| < 2^63). That is the most that can be said — `+` is
+     not closed on the band — which is why the operand clauses above are
+     hypotheses and the sum's own band is a separate `requires`. *)
+  lemma add_headroom:
+    forall a b. in_band a -> in_band b ->
+      - (2 * a1_bound) < a + b < 2 * a1_bound
+
+  (* Zero is in band, which is what makes the `Nil`/`0` seeds of the extracted
+     list folds admissible. *)
+  lemma zero_in_band: in_band 0
+
+end

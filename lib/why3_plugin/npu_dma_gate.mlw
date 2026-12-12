@@ -3,7 +3,7 @@
   program:     NPU DMA gate (GPU.md)
   module:      NpuDmaGate
   entrypoint:  dma_verdict
-  property:    dma_ok buf bytes = true  <->  buf.offset + bytes <= MAX_NPU_SRAM
+  property:    dma_ok buf bytes = true  <->  buf.offset + bytes <= max_npu_sram
                (an async DMA load never overflows the NPU SRAM; the
                hardware invariant from GPU.md).
   proof goals: 2 (dma_ok postcondition + gate_verdict postcondition)
@@ -16,13 +16,32 @@
     why3 extract -D unfer_ocaml.drv npu_dma_gate.mlw -o npu_dma_gate.ml
   The extracted OCaml module satisfies the postcondition below
   (Why3 extraction is semantics-preserving).
+
+  The pinned `lib/npu_dma_gate.ml` is **not** this extraction. It compares
+  `offset <= max_npu_sram - bytes` instead of summing, so it is safe without
+  any band; this spec states the summed form `uk_whyml_emit` produces, which is
+  the form that wraps on a 63-bit `int`, and proves it sound *under the A1
+  no-wrap band* (`a1_no_wrap.mlw`, `scripts/check-why3-a1-range`): with
+  `in_band (offset + bytes)` required, the sum cannot wrap, so the extracted
+  OCaml and DeltaNet's `Add64` both compute the Why3 value.
 *)
 
 module NpuDmaGate
   use int.Int
 
-  (* Hardware constant: NPU SRAM capacity in bytes (256 KiB). *)
-  val constant MAX_NPU_SRAM : int = 262144
+  (* A1 no-wrap band (UL7b.2 / N13.2): the extracted OCaml carries Why3's
+     unbounded `int` in a 63-bit native `int`, and DeltaNet's `+` is `Add64`,
+     so a `+` of two in-band values is a statement about the same word on all
+     three sides. Copied from `a1_no_wrap.mlw` (the template this file is held
+     to by `scripts/check-why3-a1-range`); the literal is 2^62 and the check
+     requires it to stay that. *)
+  constant a1_bound : int = 4611686018427387904
+  predicate in_band (v: int) = - a1_bound < v < a1_bound
+
+  (* Hardware constant: NPU SRAM capacity in bytes (256 KiB). A program
+     constant is `let constant`: a bare `constant` is a logic symbol, which
+     program code cannot read. *)
+  let constant max_npu_sram : int = 262144
 
   (* A linear NPU memory buffer: the transfer region is
      [offset, offset + bytes). The buffer is a Linear Resource — the
@@ -33,14 +52,19 @@ module NpuDmaGate
      DMA load is safe iff the transfer stays inside the SRAM. *)
   let dma_ok (buf: npu_buffer) (bytes: int) : bool
     requires { 0 <= buf.offset /\ 0 <= bytes }
-    ensures { result = True <-> buf.offset + bytes <= MAX_NPU_SRAM }
-  = buf.offset + bytes <= MAX_NPU_SRAM
+    requires { in_band buf.offset /\ in_band bytes }
+    requires { in_band (buf.offset + bytes) }
+    ensures { result = True <-> buf.offset + bytes <= max_npu_sram }
+  = buf.offset + bytes <= max_npu_sram
 
   (* The compiler-pass entrypoint: 0 = allow, 1 = reject. The
      compiler loads the extracted OCaml and refuses any module whose
      declared DMA transfer would overflow the NPU SRAM. *)
   let dma_verdict (offset: int) (bytes: int) : int
     requires { 0 <= offset /\ 0 <= bytes }
-    ensures { result = 0 <-> offset + bytes <= MAX_NPU_SRAM }
-  = if offset + bytes <= MAX_NPU_SRAM then 0 else 1
+    requires { in_band offset /\ in_band bytes }
+    requires { in_band (offset + bytes) }
+    ensures { result = 0 <-> offset + bytes <= max_npu_sram }
+    ensures { in_band result }
+  = if offset + bytes <= max_npu_sram then 0 else 1
 end

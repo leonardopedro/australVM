@@ -1,0 +1,336 @@
+#!/usr/bin/env python3
+"""check-why3-a1-range — a UL7b spec must state the A1 no-wrap band.
+
+`PLAN_ULTRAFINITIST_LIQUID_COMPILER.md` UL7b.2 / N13.2: a `.mlw` here is proved
+over Why3's *unbounded* `int` and then extracted into OCaml's **63-bit** native
+`int` (`lib/why3_plugin/unfer_ocaml.drv`) and lowered into DeltaNet's **modular**
+`Add64`. A postcondition stated only over Why3 `int` therefore says nothing
+about either target: `max_int + 1` wraps to `min_int` in OCaml, and `Add64`
+wraps by definition. The measured case is `npu_dma_gate.mlw`, whose naive
+`offset + bytes <= max_npu_sram` accepted a 2^62-byte DMA transfer
+(`lib/npu_dma_gate.ml` records the repair).
+
+The band closes the gap: if every value an integer operator touches satisfies
+`|v| < 2^62`, the value is representable in a 63-bit word and the extracted
+OCaml and the net agree with the Why3 proof. `lib/why3_plugin/a1_no_wrap.mlw`
+is the template (it also carries the two lemmas that are what remains true —
+negation preserves the band, one addition of two in-band values stays inside a
+signed 64-bit word).
+
+What this check refuses, per spec file:
+
+  R1  no band declaration at all — neither a local
+      `constant a1_bound : int = 4611686018427387904` nor `use a1_no_wrap.A1`;
+  R2  a band whose bound is not 2^62 (the literal is checked, so a spec cannot
+      quietly widen the band past the extracted word), or an `in_band`
+      predicate that is not `- a1_bound < v < a1_bound`;
+  R3  a program `let` whose body performs integer `+`, `-` or `*` where an
+      operand is not named in a `requires` that also names the band — the
+      operand band is a caller hypothesis, not a theorem;
+  R4  a program `let` returning `int` with no `ensures { in_band result }`.
+
+Rules R3/R4 are deliberately about what the *source text* shows; the check is a
+lint over the spec, and it is complemented by `why3 prove` (run when the
+toolchain is present) and by `scripts/verify-invariants`' extraction pins. It
+reads identifiers, so an operand written as a compound expression is reported
+by its base name rather than silently skipped.
+
+Selftest: `--selftest` re-runs the rules over synthetic specs, one per way a
+spec can be wrong, and requires each to be refused. Default subject set is
+`lib/why3_plugin/*.mlw`.
+
+Exit codes: 0 ok, 1 failure.
+"""
+
+from __future__ import annotations
+
+import pathlib
+import re
+import shutil
+import subprocess
+import sys
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+PLUGIN = ROOT / "lib" / "why3_plugin"
+TEMPLATE = "a1_no_wrap.mlw"
+BOUND = "4611686018427387904"
+BAND_SHAPE = re.compile(r"-\s*a1_bound\s*<\s*(\w+)\s*<\s*a1_bound")
+BAND_DECL = re.compile(r"^\s*(?:let\s+constant|constant)\s+a1_bound\s*:\s*int\s*=\s*(\d+)\s*$",
+                       re.M)
+# `a1_bound` written with another literal anywhere is a drifted band.
+OTHER_BOUND = re.compile(r"\ba1_bound\s*(?::\s*int\s*)?=\s*(\d+)")
+USE_TEMPLATE = re.compile(r"^\s*use\s+a1_no_wrap\.A1\s*$", re.M)
+OPERAND = r"([A-Za-z_][A-Za-z0-9_.]*)"
+ARITH = re.compile(rf"{OPERAND}\s*([-+*])\s*{OPERAND}")
+BLOCK_START = re.compile(r"^  (?:let\s+rec|let\s+constant|let|val)\b")
+CONSTRAINT = re.compile(r"^\s*(requires|ensures|variant|raises|diverges|reads|writes)\b")
+
+
+class Failure(Exception):
+    """A spec the check refuses."""
+
+
+def strip_comments(text: str) -> str:
+    """WhyML comments are `(* … *)` and nest; the rules look at code only."""
+    out = []
+    depth = 0
+    i = 0
+    while i < len(text):
+        pair = text[i:i + 2]
+        if depth == 0 and pair == "(*":
+            depth = 1
+            out.append("  ")
+            i += 2
+        elif depth and pair == "(*":
+            depth += 1
+            i += 2
+        elif depth and pair == "*)":
+            depth -= 1
+            i += 2
+        elif depth:
+            out.append("\n" if text[i] == "\n" else " ")
+            i += 1
+        else:
+            out.append(text[i])
+            i += 1
+    return "".join(out)
+
+
+def blocks(code: str):
+    """Split a module into `(head, body)` pairs, one per program declaration."""
+    lines = code.splitlines()
+    starts = [n for n, line in enumerate(lines) if BLOCK_START.match(line)]
+    for index, start in enumerate(starts):
+        end = starts[index + 1] if index + 1 < len(starts) else len(lines)
+        chunk = lines[start:end]
+        split = len(chunk)
+        for n, line in enumerate(chunk):
+            if n and CONSTRAINT.match(line):
+                split = n
+                break
+        head = "\n".join(chunk[:split])
+        body = "\n".join(chunk[split:])
+        yield head, body
+
+
+def name_of(head: str) -> str:
+    match = re.search(r"\b(let\s+rec|let\s+constant|let|val)\s+(\w+)", head)
+    return match.group(2) if match else "<unnamed>"
+
+
+def check_band(code: str, where: str) -> None:
+    """R1 and R2: the band is declared, and it is 2^62."""
+    if USE_TEMPLATE.search(code):
+        return
+    declared = BAND_DECL.search(code)
+    if not declared:
+        raise Failure(
+            f"{where}: no A1 no-wrap band. Add "
+            f'`constant a1_bound : int = {BOUND}` (2^62) and '
+            "`predicate in_band (v: int) = - a1_bound < v < a1_bound`, or "
+            "`use a1_no_wrap.A1` — see `lib/why3_plugin/a1_no_wrap.mlw`.")
+    for literal in OTHER_BOUND.findall(code):
+        if literal != BOUND:
+            raise Failure(
+                f"{where}: the band's bound is written as {literal}, not "
+                f"{BOUND} (2^62). The band is the width the extracted OCaml "
+                "`int` really has; widening it makes the postcondition silent "
+                "about the code that runs.")
+    shape = BAND_SHAPE.search(code)
+    if not shape:
+        raise Failure(
+            f"{where}: `in_band` is not stated as "
+            "`- a1_bound < v < a1_bound`. The strict band is what makes every "
+            "admitted value representable in the 63-bit extracted word.")
+    if shape.group(1) not in ("v", "x"):
+        raise Failure(f"{where}: `in_band`'s argument is `{shape.group(1)}`, not a value name")
+
+
+def check_function(head: str, body: str, where: str) -> None:
+    """R3 and R4: the arithmetic operands and the result carry the band."""
+    name = name_of(head)
+    if re.search(r"\blet\s+constant\b", head):
+        return  # a constant declaration, not a program function
+    constraints = "\n".join(
+        line for line in body.splitlines() if CONSTRAINT.match(line))
+    arithmetic = "\n".join(
+        line for line in body.splitlines() if not CONSTRAINT.match(line))
+    operands = set()
+    for left, _op, right in ARITH.findall(arithmetic):
+        for operand in (left, right):
+            if operand.startswith("a1_bound") or operand == "result":
+                continue
+            operands.add(operand)
+    for operand in sorted(operands):
+        guarded = any(
+            any(
+                expr.strip() == operand
+                for m in re.finditer(r"in_band\s*(?:\(([^()]*)\)|([\w.]+))", line)
+                for expr in (m.group(1) or m.group(2) or "",))
+            for line in constraints.splitlines())
+        if not guarded:
+            raise Failure(
+                f"{where}: `{name}` does integer arithmetic on `{operand}` "
+                "with no `requires { in_band " + operand + " }`. One addition "
+                "of two in-band values stays inside a signed 64-bit word and "
+                "no more, so the band of every operand is the caller's "
+                "hypothesis (N13.2).")
+    returns_int = re.search(r"\)\s*:\s*int\b", head) is not None
+    if returns_int and operands:
+        if not any("in_band result" in line for line in constraints.splitlines()):
+            raise Failure(
+                f"{where}: `{name}` returns `int` after integer arithmetic "
+                "with no `ensures { in_band result }` — the result is the "
+                "value the extracted OCaml and `Add64` carry.")
+
+
+def has_arithmetic(code: str) -> bool:
+    """Integer `+`, `-` or `*` in a program body (constraint lines excluded)."""
+    for head, body in blocks(code):
+        if re.search(r"\blet\s+constant\b", head):
+            continue
+        body = "\n".join(
+            line for line in body.splitlines() if not CONSTRAINT.match(line))
+        if ARITH.search(body):
+            return True
+    return False
+
+
+def check_text(text: str, where: str) -> None:
+    code = strip_comments(text)
+    # A spec with no integer arithmetic has no wrap to bound: the band is a
+    # claim about the values an operator touches, and there are none. As soon
+    # as there is an operator, every operand and every result has to carry it.
+    if has_arithmetic(code):
+        check_band(code, where)
+    for head, body in blocks(code):
+        check_function(head, body, where)
+
+
+def check_file(path: pathlib.Path) -> None:
+    check_text(path.read_text(), str(path.relative_to(ROOT)))
+
+
+def prove(paths, note) -> int:
+    """Run the proofs when Why3 is available; report the gap when it is not."""
+    why3 = shutil.which("why3")
+    if why3 is None:
+        note("why3 is not on PATH: the band was checked textually only, and "
+             "the specs were not re-proved")
+        return 0
+    failed = 0
+    for path in paths:
+        result = subprocess.run([why3, "prove", "-P", "alt-ergo", str(path)],
+                                text=True, errors="replace",
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        if result.returncode != 0 or "Invalid" in result.stdout or "Unknown" in result.stdout:
+            failed += 1
+            print(f"[FAIL] {path.relative_to(ROOT)}: why3 prove did not conclude")
+            print("\n".join(result.stdout.splitlines()[-6:]))
+    return failed
+
+
+GOOD = """module Good
+  use int.Int
+  constant a1_bound : int = 4611686018427387904
+  predicate in_band (v: int) = - a1_bound < v < a1_bound
+  let constant cap : int = 262144
+  let add (offset: int) (bytes: int) : int
+    requires { in_band offset /\\ in_band bytes }
+    requires { in_band (offset + bytes) }
+    ensures { result = offset + bytes }
+    ensures { in_band result }
+  = offset + bytes
+end
+"""
+
+
+def selftest() -> int:
+    cases = {
+        "no band declaration": GOOD.replace(
+            "  constant a1_bound : int = 4611686018427387904\n"
+            "  predicate in_band (v: int) = - a1_bound < v < a1_bound\n", ""),
+        "a band wider than the extracted word": GOOD.replace(
+            f"= {BOUND}", "= 9223372036854775808"),
+        "an in_band predicate that is not the strict band": GOOD.replace(
+            "- a1_bound < v < a1_bound", "0 <= v <= a1_bound"),
+        "an unguarded arithmetic operand": GOOD.replace(
+            "    requires { in_band offset /\\ in_band bytes }\n", ""),
+        "an int result with no band clause": GOOD.replace(
+            "    ensures { in_band result }\n", ""),
+    }
+    refused = 0
+    for what, spec in cases.items():
+        try:
+            check_text(spec, "probe")
+            print(f"[FAIL] selftest: the check accepted {what}")
+        except Failure:
+            refused += 1
+    # … and the two ways of carrying the band both pass.
+    accepted = {
+        "a copied band": GOOD,
+        "the template `use`": GOOD.replace(
+            "  constant a1_bound : int = 4611686018427387904\n"
+            "  predicate in_band (v: int) = - a1_bound < v < a1_bound\n",
+            "  use a1_no_wrap.A1\n"),
+        "a spec with no arithmetic": (
+            "module Quiet\n  use int.Int\n  use a1_no_wrap.A1\n"
+            "  let gate (x: list int) : int\n"
+            "    ensures { result = 0 }\n"
+            "  = 0\nend\n"),
+    }
+    for what, spec in accepted.items():
+        try:
+            check_text(spec, "probe")
+        except Failure as why:
+            print(f"[FAIL] selftest: the check refused {what}: {why}")
+            refused += 1
+    expected = len(cases)
+    if refused != expected:
+        print(f"[FAIL] selftest: {refused} refusal(s), expected {expected}")
+        return 1
+    print(f"[ok] selftest: {expected}/{expected} bad spec(s) refused, "
+          f"{len(accepted)} good spec(s) accepted")
+    return 0
+
+
+def main(argv: list[str]) -> int:
+    gaps: list[str] = []
+    note = gaps.append
+    if "--selftest" in argv[1:]:
+        code = selftest()
+        for gap in gaps:
+            print(f"[note] {gap}")
+        return code
+    files = [pathlib.Path(a) for a in argv[1:]]
+    if not files:
+        files = sorted(p for p in PLUGIN.glob("*.mlw"))
+    if not files:
+        print(f"[FAIL] {PLUGIN.relative_to(ROOT)} has no spec to check")
+        return 1
+    failed = 0
+    for path in files:
+        try:
+            check_file(path)
+        except Failure as why:
+            failed += 1
+            print(f"[FAIL] {why}")
+    if failed:
+        return 1
+    failed = prove(files, note)
+    for gap in gaps:
+        print(f"[note] {gap}")
+    if failed:
+        return 1
+    banded, quiet = [], []
+    for path in files:
+        code = strip_comments(path.read_text())
+        (banded if has_arithmetic(code) else quiet).append(path.name)
+    print(f"[ok] A1 no-wrap band: {len(banded)} spec(s) with integer arithmetic "
+          f"declare |v| < 2^62 and guard every operand ({', '.join(banded) or 'none'}); "
+          f"{len(quiet)} spec(s) with none ({', '.join(quiet) or 'none'})")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

@@ -1,0 +1,214 @@
+#!/usr/bin/env python3
+"""N13.4: replay the OCaml→AustralVM translator edge against the pinned anchor.
+
+`mm0/trusted_edges.json` records the edge this script checks: `logos`'s
+`ocaml2coreir` (the `why3 extract -D unfer_ocaml.drv` front end), `austral2coreir`
+and the DeltaNet reducer decide whether a Why3-proved OCaml module and an
+AustralVM module compute the same function. Nothing in MM0 can re-derive that
+verdict, so the edge is trusted and this script is what holds the trust to a
+measured object:
+
+* `lib/authorize_gate.ml` — the **pinned extraction** in this tree, whose
+  `.mlw` postconditions are `authorize grants required = true  <->  required
+  subset-of grants` and `gate_verdict … = 0` for the same predicate. It is
+  compared against `AuthorizeGate.aum`, the same two folds spelled on the
+  AustralVM side (one copy of that module: the one `unfer`'s own UL7b gate
+  uses, so the two gates check the same text).
+* the report is compared with `mm0/fixtures/authorize_gate.ocaml_iso.json`
+  field by field — `equivalent`, `verified`, the ordered ports, both UNF
+  hashes, the witness and the list of definitions that were *not* lowered. A
+  digest alone is never accepted in place of the witness (N13.4.1).
+* `gate_verdict` is the one function of the extraction with no net agent (it is
+  an `if`); the report must name it, and asking for it as `--entry` must be a
+  refusal with the reason (exit 2), not "no such function".
+
+Controls, each of which must be a *difference* (exit 1) and never "could not
+compare" (exit 2) — the distinction the whole bridge rests on:
+
+* OCaml mutation: the fold seed `true` → `false` (the gate then rejects
+  everything);
+* Austral mutation: `mem_step`'s seed `false` → `true` (every element "is in"
+  every list);
+* the declared mismatch `AuthorizeGateOr.aum`: the step's `and` → `or` (a gate
+  that admits a missing grant).
+
+`--update` rewrites the fixture (only a deliberate, reviewed regeneration).
+
+Exit codes: 0 ok, 1 failure.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+UNFER = ROOT.parent / "unfer"
+FIXTURE = ROOT / "mm0" / "fixtures" / "authorize_gate.ocaml_iso.json"
+ANCHOR_ML = ROOT / "lib" / "authorize_gate.ml"
+ANCHOR_AUM = UNFER / "logos" / "testdata" / "ocaml_iso" / "AuthorizeGate.aum"
+MISMATCH_AUM = UNFER / "logos" / "testdata" / "ocaml_iso" / "AuthorizeGateOr.aum"
+ENTRY = "authorize"
+FIELDS = ("equivalent", "verified", "ports", "unf_hash_ml", "unf_hash_austral",
+          "witness", "not_lowered")
+
+
+class Failure(Exception):
+    pass
+
+
+def expect(condition, message):
+    if not condition:
+        raise Failure(message)
+
+
+def run(command, **kwargs):
+    return subprocess.run(command, text=True, errors="replace",
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, **kwargs)
+
+
+def tool(name, env, default):
+    value = os.environ.get(env)
+    if value:
+        return value
+    if default and Path(default).is_file():
+        return str(default)
+    found = shutil.which(name)
+    if found:
+        return found
+    raise Failure(f"{name} is not available (set {env}, or build it in "
+                  f"{UNFER} with `cargo build -p logos --bin logos`)")
+
+
+def compare(logos, ocaml, austral, entry=ENTRY):
+    """Run the comparison; return (exit code, report or None)."""
+    command = [logos, "iso-ocaml", str(ocaml), str(austral), "--json"]
+    if entry:
+        command += ["--entry", entry]
+    result = run(command)
+    if "--json" in command and result.returncode in (0, 1):
+        try:
+            return result.returncode, json.loads(result.stdout)
+        except json.JSONDecodeError as exc:
+            raise Failure(f"logos iso-ocaml printed no report: {exc}\n"
+                          f"{result.stdout}{result.stderr}") from None
+    return result.returncode, None
+
+
+def check_report(report, fixture):
+    """The anchor report has to say exactly what the fixture says."""
+    for key in FIELDS:
+        expect(key in report, f"the report has no `{key}`: {json.dumps(report)}")
+        expect(report[key] == fixture[key],
+               f"the anchor's `{key}` is {report[key]!r}, the fixture says "
+               f"{fixture[key]!r} — regenerate with --update only if the "
+               "extraction or the module really changed")
+    expect(report["equivalent"] is True, "the anchor is not reported equivalent")
+    expect(report["verified"] is True,
+           "the anchor report is not reproduced from its own normal form")
+    expect(isinstance(report["witness"], list) and report["witness"],
+           "an equivalence with no checked witness is not a verdict (N13.4.1)")
+    expect(report["ports"] == ["p0:[Int64]", "p1:[Int64]", "result:Bool"],
+           f"the anchor's ports are {report['ports']!r}")
+    skipped = report["not_lowered"]
+    expect([row.get("name") for row in skipped] == ["gate_verdict"],
+           f"`gate_verdict` is not reported as not lowered: {skipped!r}")
+    expect("if" in skipped[0].get("reason", ""),
+           f"the reason for skipping `gate_verdict` does not name the construct: "
+           f"{skipped[0]!r}")
+
+
+def check_mutations(logos, where):
+    """A one-literal change on either side must be a difference, exit 1."""
+    ml_text = ANCHOR_ML.read_text()
+    aum_text = ANCHOR_AUM.read_text()
+
+    # `authorize`'s seed: `true` -> `false`. Two occurrences of `true` exist
+    # (the seed and none else in the extraction), so anchor the replacement.
+    mutated_ml = where / "mutated.ml"
+    expect(ml_text.count("| [] -> true") == 1,
+           "the extraction's `authorize` seed is not `| [] -> true`; the "
+           "mutation control has nothing to flip")
+    mutated_ml.write_text(ml_text.replace("| [] -> true", "| [] -> false"))
+
+    # `mem_step`'s seed: `false` -> `true`.
+    mutated_aum = where / "mutated.aum"
+    expect(aum_text.count("fold(mem_step(x), false, l)") == 1,
+           "the Austral module's `mem` is not `fold(mem_step(x), false, l)`; "
+           "the mutation control has nothing to flip")
+    mutated_aum.write_text(
+        aum_text.replace("fold(mem_step(x), false, l)",
+                         "fold(mem_step(x), true, l)"))
+
+    controls = {
+        "an OCaml literal mutation (the gate's seed)": (mutated_ml, ANCHOR_AUM),
+        "an Austral literal mutation (`mem`'s seed)": (ANCHOR_ML, mutated_aum),
+        "the declared mismatch (`and` -> `or`)": (ANCHOR_ML, MISMATCH_AUM),
+    }
+    for what, (ml, aum) in controls.items():
+        code, report = compare(logos, ml, aum)
+        expect(code == 1, f"{what} exited {code}; a difference is exit 1, and "
+                          "exit 2 would mean it did not run")
+        if report is not None:
+            expect(report["equivalent"] is False,
+                   f"{what} was reported equivalent: {json.dumps(report)}")
+            expect(report["witness"] is None,
+                   f"{what} carries a witness, so the witness is not load-bearing: "
+                   f"{json.dumps(report)}")
+    return len(controls)
+
+
+def check_entry_refusal(logos):
+    """The unlowered function is refused with its reason, never silently."""
+    code, report = compare(logos, ANCHOR_ML, ANCHOR_AUM, entry="gate_verdict")
+    expect(code == 2, f"naming the unlowered `gate_verdict` exited {code}; "
+                      "an out-of-fragment subject is exit 2")
+    expect(report is None, "a refusal printed a report")
+    result = run([logos, "iso-ocaml", str(ANCHOR_ML), str(ANCHOR_AUM),
+                  "--entry", "gate_verdict"])
+    expect(result.returncode == 2, f"exit {result.returncode}")
+    expect("outside the OCaml-DN fragment" in result.stderr,
+           f"the refusal does not say the subject is outside the fragment: "
+           f"{result.stderr}")
+
+
+def main(argv):
+    update = "--update" in argv[1:]
+    logos = tool("logos", "UNFER_LOGOS_BIN", UNFER / "target" / "debug" / "logos")
+    try:
+        for path in (ANCHOR_ML, ANCHOR_AUM, MISMATCH_AUM):
+            expect(path.is_file(), f"{path} is missing")
+        code, report = compare(logos, ANCHOR_ML, ANCHOR_AUM)
+        expect(code == 0, f"the anchor did not compare (exit {code}): "
+                          f"{json.dumps(report) if report else 'no report'}")
+        if update:
+            FIXTURE.parent.mkdir(parents=True, exist_ok=True)
+            FIXTURE.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n")
+            print(f"[ok] wrote {FIXTURE.relative_to(ROOT)}")
+            return 0
+        expect(FIXTURE.is_file(), f"{FIXTURE} is missing; the edge is unpinned")
+        fixture = json.loads(FIXTURE.read_text())
+        for key in FIELDS:
+            expect(key in fixture, f"the fixture has no `{key}`")
+        check_report(report, fixture)
+        with tempfile.TemporaryDirectory() as tmp:
+            controls = check_mutations(logos, Path(tmp))
+        check_entry_refusal(logos)
+    except Failure as why:
+        print(f"[FAIL] {FIXTURE.relative_to(ROOT)}: {why}")
+        return 1
+    skipped = report["not_lowered"][0]
+    print(f"[ok] {FIXTURE.relative_to(ROOT)}: the authorize_gate anchor compares "
+          f"({report['ports']}) with a checked witness; {skipped['name']} is "
+          f"reported as not lowered; {controls} control(s) are differences, not "
+          "refusals")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

@@ -1,0 +1,73 @@
+{
+  "equivalent": true,
+  "not_lowered": [
+    {
+      "name": "gate_verdict",
+      "reason": "`if`/`match`/`function` is outside the OCaml-DN fragment: the reducer has no conditional agent, so a branch would be silently dropped"
+    }
+  ],
+  "ports": [
+    "p0:[Int64]",
+    "p1:[Int64]",
+    "result:Bool"
+  ],
+  "sym_expr_austral": "(lam x0 (lam x1 (fold (lam x3 (lam x4 (And (fold (lam x7 (lam x8 (Or (Eq64 x3 x7) x8))) false x0) x4))) true x1)))",
+  "sym_expr_ml": "(lam x0 (lam x1 (fold (lam x3 (lam x4 (And (fold (lam x7 (lam x8 (Or (Eq64 x3 x7) x8))) false x0) x4))) true x1)))",
+  "unf_hash_austral": "bc4e0f3accf44aed2cfd9bcee38c8c1c548538e908e107e293d5d6bf69248d60",
+  "unf_hash_ml": "bc4e0f3accf44aed2cfd9bcee38c8c1c548538e908e107e293d5d6bf69248d60",
+  "verified": true,
+  "witness": [
+    [
+      0,
+      0
+    ],
+    [
+      6,
+      6
+    ],
+    [
+      5,
+      5
+    ],
+    [
+      4,
+      4
+    ],
+    [
+      3,
+      3
+    ],
+    [
+      2,
+      2
+    ],
+    [
+      1,
+      1
+    ],
+    [
+      12,
+      12
+    ],
+    [
+      10,
+      10
+    ],
+    [
+      9,
+      9
+    ],
+    [
+      8,
+      8
+    ],
+    [
+      7,
+      7
+    ],
+    [
+      11,
+      11
+    ]
+  ]
+}
