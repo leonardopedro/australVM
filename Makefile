@@ -380,8 +380,15 @@ drift-parallel: | check-bridge-fresh stage-bridge
 # shell, and swallowed output would leave the killed run with no transcript of
 # the control it died in. `tee` keeps a copy only for the verdict grep.
 
+# The three tree-moving controls share the parallel half's baseline guard: one
+# unperturbed `scripts/gate-baseline` run first, so a red tree stops them with a
+# single named verdict instead of three failures inherited from the same checks.
 .PHONY: drift-serial
 drift-serial: | check-bridge-fresh stage-bridge
+	@if [ "$${W3_DRIFT_BASELINE:-1}" != 0 ]; then \
+	  echo "--- baseline: one unperturbed gate before the tree-moving controls"; \
+	  scripts/gate-baseline || exit $$?; \
+	fi
 	@echo "--- scripts/w5-resample-drift-control (holds the root bridge copy aside: serial)"
 	@bash scripts/w5-resample-drift-control
 	@echo "--- scripts/obj-drift-control (edits the tree, rebuilds: serial)"
@@ -407,9 +414,13 @@ drift-serial: | check-bridge-fresh stage-bridge
 # recursed would lose the prerequisite check on the sub-makes' behalf, so the
 # guard stays here too.
 .PHONY: drift-controls
+# The parallel half runs the baseline guard; when both halves run in one
+# invocation the serial half skips its own copy of that gate, because the tree it
+# would check is the one just measured. The standalone serial job (and
+# `make test-drift-serial`) still runs it.
 drift-controls: | check-bridge-fresh stage-bridge
 	@$(MAKE) --no-print-directory drift-parallel
-	@$(MAKE) --no-print-directory drift-serial
+	@W3_DRIFT_BASELINE=0 $(MAKE) --no-print-directory drift-serial
 
 # ── Drift controls in both shells ───────────────────────────────────────────
 # `drift-controls` runs in whatever shell it is invoked from, and one of its
@@ -482,11 +493,11 @@ live-erased:
 
 # Every case a control runs is one whole `verify-invariants` run, so a gate that
 # stops making progress used to stop the sweep. `scripts/w3-drift-controls`
-# bounds each one (`W3_DRIFT_CASE_TIMEOUT`, 3600 s; the two slowest cases
-# measured 1131 s and 1150 s on a 2-core host on 2026-12-12/13, and 2400 s —
-# which had replaced the 900 s bound from a 222 s measurement — killed
-# `pinned-export-gap` on the runner under `-j 4`, so 3600 s is 3.1x a measured
-# case and clear of the point a contended run is known to reach) and reports it
+# bounds each one (`W3_DRIFT_CASE_TIMEOUT`, 2700 s; run 49073037852 measured ten
+# CI gate runs at 1663–1745 s each on 2026-12-13, and 2400 s — which had
+# replaced the 900 s bound from a 222 s measurement — killed `pinned-export-gap`
+# on the runner under `-j 4`, so 2700 s is 1.55x the slowest measured case and
+# clear of the point a contended run is known to reach) and reports it
 # as that case's failure, naming the bound, the elapsed clock and the section
 # the gate was inside when it fires.
 #
@@ -601,9 +612,26 @@ chain-pair:
 # checkout another session is editing. Preparing one by hand is four commands in
 # the wrong order for one of them to be remembered (`git worktree add`, the two
 # sibling links, `make bridge`, `make all`) plus the two Rust binaries the LFI
-# and GPU checks execute (`lfi-verify`, `avm-gpu`); forgetting the links fails
-# `make bridge` with `no matching package named 'arctic'`, and forgetting the
-# binaries turns two gate checks into setup failures that read like drift.
+# and GPU checks execute (`lfi-verify`, `avm-gpu`, `avm-target`); forgetting the
+# links fails `make bridge` with `no matching package named 'arctic'`, and
+# forgetting the binaries turns two gate checks into setup failures that read
+# like drift. `avm-gpu`/`avm-target` are **release** builds because that is the
+# path G16b/G18/G21a/PC10 look for a checker at: measured 2026-12-13, a debug
+# `avm-gpu` left those four as `[gap]` "not built" on a worktree that had one,
+# and a release `avm-gpu`/`avm-target` still left G21a and PC10 asking for
+# `avm-nvlaunch`, so the device-launch binary is built here too (`nvidia` is a
+# dlopen path, no CUDA toolkit needed at build time).
+#
+# `avm-gpu` carries `--features device` because without it `avm-gpu run` answers
+# "device execution is not built into this crate" and `G16b device` can never
+# run, whatever the host has; with it the dispatch is attempted and the gap (if
+# any) names why — measured 2026-12-13 on the aarch64 host here, the message
+# moved from "feature `device`, G10" to one host-capability sentence,
+# "no GPU adapter on this host: vulkan and gl driver libraries could not be
+# loaded; metal and dx12 support is not compiled in" (wgpu's per-backend
+# verdicts regrouped in `device.rs`), i.e. the shell's missing loader rather
+# than the build. It costs about a minute of cargo and leaves the CPU/profile
+# checks unchanged.
 #
 # The links go *beside* the worktree, not inside it: `safestos/cranelift`
 # resolves its path dependencies as `../../../unfer` and `../../../dynamic-arctic`,
@@ -641,13 +669,36 @@ gate-worktree:
 	  make -C "$$wt" bridge; \
 	  make -C "$$wt" all; \
 	  ( cd "$$wt/safestos/pkg" && cargo build -p avm-exec --bin lfi-verify ); \
-	  ( cd "$$wt/safestos/gpu" && cargo build ); \
+	  ( cd "$$wt/safestos/gpu" && cargo build --release --features device --bin avm-gpu && \
+	    cargo build --release --features nvidia --bin avm-target --bin avm-nvlaunch ); \
 	  echo "--- gate worktree ready: $$wt at $$(git -C "$$wt" rev-parse --short HEAD)"; \
 	  echo "---   bridge: $$wt/libaustral_cranelift_bridge.so"; \
 	  echo "---   lfi-verify: $$wt/safestos/pkg/target/debug/lfi-verify"; \
-	  echo "---   avm-gpu: $$wt/safestos/gpu/target/debug/avm-gpu"; \
+	  echo "---   avm-gpu: $$wt/safestos/gpu/target/release/avm-gpu"; \
+	  echo "---   avm-target: $$wt/safestos/gpu/target/release/avm-target"; \
+	  echo "---   avm-nvlaunch: $$wt/safestos/gpu/target/release/avm-nvlaunch"; \
 	  echo "--- run the gate there:"; \
 	  echo "---   ( cd $$wt && nix develop \"git+file://$$wt#ocaml\" -c bash scripts/verify-invariants )"'
+
+# ── Record a gate transcript ────────────────────────────────────────────────
+# The last step of `gate-worktree` is a gate run, and its output is evidence for
+# one commit: it belongs in `docs/data/gate/` with a README row whose numbers are
+# read off the run. Doing that by hand is how a transcript ends up named for a
+# different commit than the one it measured, so this target runs the gate in the
+# prepared worktree and writes both (`scripts/gate-transcript`). The worktree is
+# refreshed first, which is what keeps the recorded commit the tree's HEAD.
+#
+#   make gate-transcript                      # today's file, no suffix
+#   make gate-transcript GATE_SUFFIX=head     # a second run at the same commit
+#
+# The recipe exits with the gate's status: a red run still records its transcript
+# and row, because that is the run whose record matters. A named file is never
+# overwritten — a transcript is evidence for one run.
+GATE_SUFFIX ?=
+GATE_TMPDIR ?= $(dir $(GATE_WORKTREE))tmp
+.PHONY: gate-transcript
+gate-transcript: | gate-worktree
+	@bash scripts/gate-transcript --worktree "$(GATE_WORKTREE)" --tmpdir "$(GATE_TMPDIR)" $(if $(GATE_SUFFIX),--suffix "$(GATE_SUFFIX)",)
 
 # ── The bridge crate's Rust suites ─────────────────────────────────────────
 # A bare `cargo test` is the same peak-memory step `CARGO_JOBS` caps for

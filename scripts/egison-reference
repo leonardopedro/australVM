@@ -263,7 +263,9 @@ def write_report(path, manifest, rows, samples, series, medians, means, overall,
         % args.pairs,
         "#   first-evaluation run each; a case's statistic is the median of its",
         "#   per-pair ratios, a family's the geometric mean of its case medians, and",
-        "#   the overall figure weights the families equally.",
+        "#   the overall figure weights the families equally. A manifest row with an",
+        "#   `entry_batch` is timed as that many operations over one prebuilt input,",
+        "#   recorded per operation (target construction outside the timer).",
         "# Interval: percentile bootstrap over pair indices, %d resamples, seed %d,"
         % (args.bootstrap, args.seed),
         "#   the same resample applied to every case (paired).",
@@ -339,6 +341,20 @@ def write_report(path, manifest, rows, samples, series, medians, means, overall,
             "%.4f" % high if high is not None else "-",
         )
     )
+    lines.append("")
+    lines.append(
+        "# Per-case threshold: each case against --bound %.2f (the plan's per-case limit)"
+        % args.bound
+    )
+    lines.append("id\tratio\tbound\tverdict")
+    for row in sorted(rows, key=lambda item: (-(medians[item["id"]] or 0.0), item["id"])):
+        ratio = medians[row["id"]]
+        if ratio is None:
+            continue
+        lines.append(
+            "%s\t%.4f\t%.2f\t%s"
+            % (row["id"], ratio, args.bound, "over" if ratio > args.bound else "within")
+        )
     with open(path, "w", encoding="utf-8") as handle:
         handle.write("\n".join(lines) + "\n")
     print("wrote %s" % path)
@@ -354,6 +370,22 @@ def main():
     parser.add_argument("--seed", type=int, default=20261212)
     parser.add_argument("--write", help="write the raw pairs and summary here")
     parser.add_argument("--require", action="store_true", help="a missing comparator is exit 2")
+    parser.add_argument(
+        "--bound",
+        type=float,
+        default=2.0,
+        help="per-case ratio bound for the threshold table (plan: 2.0)",
+    )
+    parser.add_argument(
+        "--enforce-bound",
+        action="store_true",
+        help="exit 1 when a case is over --bound, naming every one",
+    )
+    parser.add_argument(
+        "--annotations",
+        action="store_true",
+        help="print a GitHub warning annotation per case over --bound (names it on the run page)",
+    )
     parser.add_argument("--quiet", action="store_true")
     args = parser.parse_args()
 
@@ -438,16 +470,68 @@ def main():
         )
     )
     worst = max((value for value in medians.values() if value is not None), default=None)
-    met = overall is not None and worst is not None and overall <= 1.25 and worst <= 2.0
+    met = overall is not None and worst is not None and overall <= 1.25 and worst <= args.bound
     print(
-        "\nE5 threshold (overall <= 1.25, no case > 2.0): %s (overall %.2f, worst case %.2fx)"
-        % ("met" if met else "open", overall, worst if worst is not None else float("nan"))
+        "\nE5 threshold (overall <= 1.25, no case > %.2f): %s (overall %.2f, worst case %.2fx)"
+        % (
+            args.bound,
+            "met" if met else "open",
+            overall,
+            worst if worst is not None else float("nan"),
+        )
+    )
+    print("\nper-case threshold (each case <= %.2fx):" % args.bound)
+    print("  %-22s %-12s %9s %9s %8s" % ("id", "family", "ratio", "bound", "verdict"))
+    over = []
+    measured = 0
+    for row in sorted(rows, key=lambda item: (-(medians[item["id"]] or 0.0), item["id"])):
+        ratio = medians[row["id"]]
+        if ratio is None:
+            print("  %-22s %-12s %9s %9.2f %8s" % (row["id"], row["family"], "-", args.bound, "no data"))
+            continue
+        measured += 1
+        verdict = "over" if ratio > args.bound else "within"
+        if verdict == "over":
+            over.append((row["id"], ratio))
+        print(
+            "  %-22s %-12s %8.2fx %8.2fx %8s"
+            % (row["id"], row["family"], ratio, args.bound, verdict)
+        )
+    print(
+        "  %d of %d measured case(s) within %.2fx%s"
+        % (
+            measured - len(over),
+            measured,
+            args.bound,
+            "; over: " + ", ".join(name for name, _ in over) if over else "",
+        )
     )
     if skipped["setup"] or skipped["editor"]:
         print(
             "not comparable: %d setup row(s) build a target, %d editor row(s) are not Egison"
             % (skipped["setup"], skipped["editor"])
         )
+    if args.annotations:
+        for name, ratio in over:
+            print(
+                "::warning title=case over %.2fx::%s is %.2fx the comparator (bound %.2fx)"
+                % (args.bound, name, ratio, args.bound)
+            )
+        print(
+            "::notice title=per-case threshold::%d of %d case(s) within %.2fx%s"
+            % (
+                measured - len(over),
+                measured,
+                args.bound,
+                ("; over: " + ", ".join(name for name, _ in over)) if over else "",
+            )
+        )
+    if over and args.enforce_bound:
+        print(
+            "FAIL E5 bound: %d case(s) over %.2fx: %s"
+            % (len(over), args.bound, ", ".join("%s %.2fx" % item for item in over))
+        )
+        return 1
     if args.write:
         return write_report(
             args.write,

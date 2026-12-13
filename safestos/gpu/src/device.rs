@@ -104,6 +104,62 @@ fn instance_backends() -> Backends {
     Backends::VULKAN | Backends::GL | Backends::METAL | Backends::DX12
 }
 
+/// One crisp host-capability sentence from wgpu's per-backend verdicts.
+///
+/// `request_adapter`'s error lists every backend it tried — "No suitable
+/// graphics adapter found; noop not requested, vulkan drivers/libraries could
+/// not be loaded, metal support not compiled in, …" — which is accurate and
+/// unreadable in a gate transcript. The same clauses are regrouped into what
+/// this host lacks: libraries that would not load, and backends this build does
+/// not carry. A clause whose wording this does not recognise (a new wgpu
+/// message) keeps wgpu's own text, so nothing is silently dropped.
+fn host_capability(error: &(impl std::fmt::Display + ?Sized)) -> String {
+    let text = error.to_string();
+    let mut unloadable: Vec<&str> = Vec::new();
+    let mut uncompiled: Vec<&str> = Vec::new();
+    for clause in text.split([',', ';']) {
+        let mut words = clause.split_whitespace();
+        let Some(backend) = words.next() else {
+            continue;
+        };
+        let reason = words.collect::<Vec<_>>().join(" ");
+        match reason.as_str() {
+            "drivers/libraries could not be loaded" => unloadable.push(backend),
+            "support not compiled in" => uncompiled.push(backend),
+            _ => {}
+        }
+    }
+    if unloadable.is_empty() && uncompiled.is_empty() {
+        return format!("no GPU adapter on this host ({text})");
+    }
+    let mut parts: Vec<String> = Vec::new();
+    if !unloadable.is_empty() {
+        parts.push(format!(
+            "{} driver libraries could not be loaded",
+            join_words(&unloadable)
+        ));
+    }
+    if !uncompiled.is_empty() {
+        parts.push(format!(
+            "{} support is not compiled in",
+            join_words(&uncompiled)
+        ));
+    }
+    format!("no GPU adapter on this host: {}", parts.join("; "))
+}
+
+fn join_words(names: &[&str]) -> String {
+    match names {
+        [] => String::new(),
+        [one] => (*one).to_string(),
+        [a, b] => format!("{a} and {b}"),
+        _ => {
+            let (last, rest) = names.split_last().expect("non-empty");
+            format!("{} and {last}", rest.join(", "))
+        }
+    }
+}
+
 /// Enumerate and return an adapter plus its classified evidence. `probe` and
 /// the runner both go through this, so they cannot disagree about the adapter.
 pub(crate) fn request(
@@ -117,7 +173,7 @@ pub(crate) fn request(
             force_fallback_adapter: false,
             compatible_surface: None,
         }))
-        .map_err(|e| ProbeError::Unavailable(format!("no adapter: {e}")))?;
+        .map_err(|e| ProbeError::Unavailable(host_capability(&e)))?;
         let evidence = evidence_for(&adapter);
         return Ok((adapter, evidence));
     }
@@ -125,7 +181,7 @@ pub(crate) fn request(
     let adapters = pollster::block_on(instance.enumerate_adapters(instance_backends()));
     if adapters.is_empty() {
         return Err(ProbeError::Unavailable(
-            "no adapter: enumeration returned none".to_string(),
+            "no GPU adapter on this host (enumeration returned none)".to_string(),
         ));
     }
     let all = adapters.iter().map(evidence_for).collect::<Vec<_>>();
@@ -234,6 +290,53 @@ pub fn to_json(e: &AdapterEvidence) -> serde_json::Value {
         "max_storage_buffer_binding_size": e.max_storage_buffer_binding_size,
         "max_compute_workgroups_per_dimension": e.max_compute_workgroups_per_dimension,
     })
+}
+
+#[cfg(test)]
+mod host_capability_tests {
+    use super::host_capability;
+
+    /// The sentence a gate transcript reads: wgpu's clauses regrouped by what
+    /// the host lacks, with the `not requested` backends (noop, webgpu) and the
+    /// `No suitable graphics adapter found` preamble dropped.
+    #[test]
+    fn wgpu_clauses_become_one_host_capability_sentence() {
+        assert_eq!(
+            host_capability(
+                "No suitable graphics adapter found; noop not requested, vulkan \
+                 drivers/libraries could not be loaded, metal support not compiled \
+                 in, dx12 support not compiled in, gl drivers/libraries could not \
+                 be loaded, webgpu not requested"
+            ),
+            "no GPU adapter on this host: vulkan and gl driver libraries could not \
+             be loaded; metal and dx12 support is not compiled in"
+        );
+    }
+
+    /// A phrasing this does not recognise is quoted, never dropped: a wgpu
+    /// upgrade has to read as a finding, not as a bare "no adapter".
+    #[test]
+    fn unknown_wgpu_wording_is_quoted() {
+        assert_eq!(
+            host_capability("some future verdict"),
+            "no GPU adapter on this host (some future verdict)"
+        );
+    }
+
+    /// Three backends are joined as a list, which is where a two-backend
+    /// `a and b` form would otherwise misread.
+    #[test]
+    fn three_unloadable_backends_are_joined_as_a_list() {
+        assert_eq!(
+            host_capability(
+                "vulkan drivers/libraries could not be loaded, gl drivers/libraries \
+                 could not be loaded, webgpu drivers/libraries could not be loaded, \
+                 metal support not compiled in"
+            ),
+            "no GPU adapter on this host: vulkan, gl and webgpu driver libraries \
+             could not be loaded; metal support is not compiled in"
+        );
+    }
 }
 
 #[cfg(test)]

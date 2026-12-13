@@ -2009,6 +2009,47 @@ PY
             _have_mm0=false
         fi
 
+        # Every `-- cites:` digest under the model directory is a claim about
+        # the file it names. A stale pin used to surface only through the §W9.3
+        # projection check, whose text names the projection rather than the
+        # citing file (run 49073037852: the digest in
+        # `mm0/proof_chain/npu_operator.mm0`). This is the census for all of
+        # them: it reads every citation-bearing `.mm0`/`.mm1` under `$_mm0` —
+        # the directory the other model checks read, so a control's copy is what
+        # is measured — and names each citing file whose pin no longer hashes
+        # its target. It needs no `mm0-rs`, and `AUSTRALVM_CLIF` is included
+        # when set because that is the file the refinement checks read.
+        _pin_bad=""; _pin_n=0
+        _pin_files="$(find "$_mm0" \( -name '*.mm0' -o -name '*.mm1' \) | sort)"
+        if [ -n "${AUSTRALVM_CLIF:-}" ] && [ -f "$AUSTRALVM_CLIF" ]; then
+            _pin_files="$(printf '%s\n%s\n' "$_pin_files" "$AUSTRALVM_CLIF" | sort -u)"
+        fi
+        while IFS= read -r _cf; do
+            [ -n "$_cf" ] || continue
+            _cf_cites="$(sed -n 's/^-- cites: \([^ ]*\) sha256=\([0-9a-f]\{64\}\)$/\1 \2/p' \
+                "$_cf")"
+            [ -n "$_cf_cites" ] || continue
+            _cshow="$_cf"; _cshow="${_cshow#"$repo_root"/}"
+            [ "$_cshow" != "$_cf" ] || _cshow="$_cf"
+            while read -r _cpath _cpin; do
+                [ -n "$_cpath" ] || continue
+                _pin_n=$((_pin_n + 1))
+                _cactual="$(sha256sum "$repo_root/$_cpath" 2>/dev/null | cut -d' ' -f1)"
+                [ "$_cactual" = "$_cpin" ] \
+                    || _pin_bad="$_pin_bad $_cshow(cites $_cpath)"
+            done <<< "$_cf_cites"
+        done <<< "$_pin_files"
+        _pin_detail=""
+        [ "$_pin_n" -ge 5 ] || _pin_detail="only $_pin_n citation pin(s) under $_mm0 (expected >= 5)"
+        [ -z "$_pin_bad" ] \
+            || _pin_detail="${_pin_detail:+$_pin_detail; }stale citation pin(s):$_pin_bad"
+        if [ -z "$_pin_detail" ]; then
+            check "Citations: every pinned digest under mm0/ matches the file it names ($_pin_n pinned)" true
+        else
+            echo "  [detail] $_pin_detail" >&2
+            check "Citations: every pinned digest under mm0/ matches the file it names" false
+        fi
+
         # W9.3, statement half: `mm0/store_projection.mm0` names the claim that
         # survives the refutation, with pinned citations and no assertion. Same
         # discipline as `clif.mm0`: sorts and terms only, so `mm0-c` accepting
@@ -2078,27 +2119,17 @@ PY
         # halves disagree fails it. Pairs where one half carries no citations at
         # all are a stub, not a disagreement, and are skipped (the toy model's
         # `.mm1` is one) — the rule is for two halves that both make a claim.
-        # The same rule for every citation-bearing `.mm0`/`.mm1` under `mm0/`,
-        # in two halves: each pinned digest must still be the digest of the file
-        # it names (the two files W9.3 checks above are not the only ones that
-        # cite, and `mm0/isa.mm0`'s own pins were unchecked), and the two halves
-        # of one artifact must carry one citation set. One loop for both so the
-        # cost is one `find`, not two.
-        _pin_bad=""
-        _pin_n=0
+        # The two halves of one artifact must carry one citation set: a
+        # `.mm0`/`.mm1` pair is one file in two parts, and a cite lives in a
+        # comment, so nothing in the toolchain forces the halves to agree. (The
+        # halves' *currency* is the `Citations:` check above; this is the pair
+        # rule.) Pairs where one half carries no citations at all are skipped.
         _pair_bad=""
         _pair_n=0
         while IFS= read -r _cf; do
             _cf_cites="$(sed -n 's/^-- cites: \([^ ]*\) sha256=\([0-9a-f]\{64\}\)$/\1 \2/p' \
                 "$_cf")"
             [ -n "$_cf_cites" ] || continue
-            while read -r _cpath _cpin; do
-                [ -n "$_cpath" ] || continue
-                _pin_n=$((_pin_n + 1))
-                _cactual="$(sha256sum "$repo_root/$_cpath" 2>/dev/null | cut -d' ' -f1)"
-                [ "$_cactual" = "$_cpin" ] \
-                    || _pin_bad="$_pin_bad ${_cf#"$repo_root"/}"
-            done <<< "$_cf_cites"
             case "$_cf" in *.mm0) ;; *) continue ;; esac
             _cf_mate="${_cf%.mm0}.mm1"
             [ -f "$_cf_mate" ] || continue
@@ -2108,12 +2139,10 @@ PY
             _pair_n=$((_pair_n + 1))
             [ "$(printf '%s\n' "$_cf_cites" | sort)" = "$_cf_cites1" ] \
                 || _pair_bad="$_pair_bad ${_cf#"$repo_root"/}"
-        done < <(find "$repo_root/mm0" \( -name '*.mm0' -o -name '*.mm1' \) | sort)
+        done < <(find "$_mm0" \( -name '*.mm0' -o -name '*.mm1' \) | sort)
         _pair_detail=""
-        [ "$_pin_n" -ge 5 ] && [ -z "$_pin_bad" ] \
-            || _pair_detail="stale citation pin(s):${_pin_bad:- none} of $_pin_n (expected >= 5)"
         if [ "$_pair_n" -lt 3 ] || [ -n "$_pair_bad" ]; then
-            _pair_detail="${_pair_detail:+$_pair_detail; }digest-header mismatch${_pair_bad:-(only $_pair_n pair(s) compared, expected >= 3)}: a .mm0 and its .mm1 must carry one citation set"
+            _pair_detail="digest-header mismatch${_pair_bad:-(only $_pair_n pair(s) compared, expected >= 3)}: a .mm0 and its .mm1 must carry one citation set"
         fi
         if [ "$_proj_n" -ge 3 ] && [ -z "$_proj_bad" ] && [ -z "$_pair_detail" ]; then
             check "W9.3: the projection's citations still match their artifacts ($_proj_n pinned)" true

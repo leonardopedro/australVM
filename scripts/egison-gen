@@ -131,7 +131,7 @@ module Egison.Rules.{module} is
     function advance(cursor: &![Cursor, R]): Verdict;
 
     function finish(cursor: Cursor): Unit;
-
+{finish_keeping_signature}
     """
     The first row, or `None` for an empty search. Consumes the target.
     """
@@ -261,6 +261,11 @@ module body Egison.Rules.{module} is
         return nil;
     end;
 
+    function finishKeeping(cursor: Cursor): Target is
+        let {{ target: Target, count: Index, position: Index, inner: Index, strategy: SearchStrategy{finish_fields}, left: Int64, right: Int64 }} := cursor;{finish_release}
+        return target;
+    end;
+
     function firstRow(target: Target, count: Index): Option[Pair] is
         return firstRowWith(target, count, DepthFirst());
     end;
@@ -302,6 +307,16 @@ module body Egison.Rules.{module} is
 {stream_impl}
 end module body.
 """
+
+# Only a rule whose cursor owns a target can hand one back; the unordered pair's
+# cursor is the (first, second) pair itself, so its interface omits this.
+FINISH_KEEPING_SIGNATURE = '''
+    """
+    Close the cursor and hand its target back instead of releasing it, so a
+    caller can scan the same source again (and release it once, at the end).
+    """
+    function finishKeeping(cursor: Cursor): Target;
+'''
 
 PAIR_IMPL = """import Egison.Core (
     Target,
@@ -491,6 +506,45 @@ LIST_PAIRS_FOLD_LOOP = """        if isBreadthFirst(c.strategy) then
                     let right: Int64 := get(c.target, j);
 """ + fold_row("                    ", "left", "right") + """                    j := j + 1;
                 end while;
+                i := i + 1;
+            end while;
+        end if;
+"""
+
+# `set_pairs` rows are the full `reps x reps` product over the representative
+# list, so its DFS order is the nested loop below and the fold walks it
+# directly: the generic `advanceRow` path pays a call, its search loop and
+# four cursor stores per row over 40k rows (measured 2026-12-13 on
+# `set_pairs_200`: 31 -> 15 ns/row). The rule's own predicates are the same
+# ones `advanceRow` applies — `set_even_pairs` admits only even values, and
+# dropping them changes both the rows and the checksum — so each binder's
+# condition is rendered against the value the loop already read.
+SET_PAIRS_FOLD_LOOP = """        if isBreadthFirst(c.strategy) then
+            while advanceRow(&!c) do
+""" + fold_row("                ", "c.left", "c.right") + """            end while;
+        else
+            var reps: Index := c.repCount;
+            var i: Index := c.position;
+            while i < reps do
+                let left: Int64 := get(c.reps, i);
+                if {left_condition} then
+                    var j: Index := 0;
+                    if i = c.position then
+                        j := c.inner;
+                    else
+                        skip;
+                    end if;
+                    while j < reps do
+                        let right: Int64 := get(c.reps, j);
+                        if {right_condition} then
+""" + fold_row("                            ", "left", "right") + """                        else
+                            skip;
+                        end if;
+                        j := j + 1;
+                    end while;
+                else
+                    skip;
+                end if;
                 i := i + 1;
             end while;
         end if;
@@ -1388,6 +1442,7 @@ def render(rule):
             producer_signatures="",
             producer_fold_signature="",
             stream_signatures="",
+            finish_keeping_signature="",
             open_signature="function start(firstValue: Int64, secondValue: Int64, filter: FilterMode): Cursor;",
             with_args="firstValue: Int64, secondValue: Int64, filter: FilterMode",
             first_args="firstValue: Int64, secondValue: Int64, filter: FilterMode",
@@ -1450,6 +1505,7 @@ def render(rule):
         stream_signatures=(
             LIST_PAIRS_STREAM_SIGNATURES if template == "list_pairs" else ""
         ),
+        finish_keeping_signature=FINISH_KEEPING_SIGNATURE,
         open_signature="function start(target: Target, count: Index): Cursor;",
         with_args="target: Target, count: Index",
         first_args="target: Target, count: Index",
@@ -1533,6 +1589,7 @@ def render_set(rule, module, header, params):
         producer_signatures=PRODUCER_SIGNATURES,
         producer_fold_signature=PRODUCER_FOLD_SIGNATURE,
         stream_signatures=SET_STREAM_SIGNATURES,
+        finish_keeping_signature=FINISH_KEEPING_SIGNATURE,
         open_signature="function start(target: Target, count: Index): Cursor;",
         with_args="target: Target, count: Index",
         first_args="target: Target, count: Index",
@@ -1547,7 +1604,14 @@ def render_set(rule, module, header, params):
         bound="cursor->count = 0",
         initial_inner="0",
         body=set_body,
-        fold_loop=DEFAULT_FOLD_LOOP,
+        fold_loop=SET_PAIRS_FOLD_LOOP.format(
+            left_condition=conditions["i"]
+            .replace("get(cursor->reps, i)", "left")
+            .replace("cursor->", "c."),
+            right_condition=conditions["j"]
+            .replace("get(cursor->reps, j)", "right")
+            .replace("cursor->", "c."),
+        ),
         dfs_block=DFS_FRAMEWORK.format(
             bound="cursor->count = 0", body=set_body
         ),

@@ -173,6 +173,11 @@ module body Egison.Rules.MultisetPairs is
         return nil;
     end;
 
+    function finishKeeping(cursor: Cursor): Target is
+        let { target: Target, count: Index, position: Index, inner: Index, strategy: SearchStrategy, outer: Index, left: Int64, right: Int64 } := cursor;
+        return target;
+    end;
+
     function firstRow(target: Target, count: Index): Option[Pair] is
         return firstRowWith(target, count, DepthFirst());
     end;

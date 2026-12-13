@@ -74,6 +74,23 @@ module body Example.EgisonTwinPrimeRunner is
         return answer;
     end;
 
+    ---
+    --- E5: the same first result, repeated inside one call. `scripts/egison-bench`
+    --- times the batch and records the per-operation cost, so the JIT call is
+    --- outside the measurement; the single-call entry above stays as the
+    --- differential witness.
+    ---
+    function tp_first_batch(): Int64 is
+        var repeats: Int64 := 512;
+        var total: Int64 := 0;
+        var index: Int64 := 0;
+        while index < repeats do
+            total := total + tp_first();
+            index := index + 1;
+        end while;
+        return total;
+    end;
+
     function tp_prefix_bfs(): Int64 is
         return TwinPrefix(BreadthFirst(), 9);
     end;

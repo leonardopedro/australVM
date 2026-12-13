@@ -193,7 +193,7 @@ def report(rows, measured, austral):
                 row["family"],
                 got["median_us"],
                 got["rows"],
-                "%.3f" % austral_ms if austral_ms is not None else "-",
+                "%.6f" % austral_ms if austral_ms is not None else "-",
                 "%.1fx" % ratio if ratio is not None else (">%.0fx" % bound if bound is not None else "-"),
             )
         )
@@ -251,7 +251,7 @@ def write_report(path, manifest_path, rows, measured, austral, manifest, samples
                 got["checksum"],
                 got["rows"],
                 got["median_us"],
-                "%.3f" % austral_ms if austral_ms is not None else "-",
+                "%.6f" % austral_ms if austral_ms is not None else "-",
                 "%.4f" % ratio if ratio is not None else (">%.4f" % bound if bound is not None else "-"),
             )
         )

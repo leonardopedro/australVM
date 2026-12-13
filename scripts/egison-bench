@@ -18,8 +18,11 @@ Two limits are reported rather than hidden:
 
   * The JIT server's `call` takes no arguments, so an entry rebuilds its input
     on every call. The manifest's `*_setup_*` entries measure that construction
-    alone so the report can carry it; the plan's "build inputs outside the
-    timer" is otherwise not expressible through this interface.
+    alone so the report can carry it. The one-row workloads, where that
+    construction is most of the call, also name an `entry_batch` and a
+    `repeat`: the batch builds the input once and runs the operation that many
+    times inside one call, and the report records it per operation, which is
+    the plan's "build inputs outside the timer".
   * The comparator half is `scripts/egison-compare`, which runs the flake-built
     sweet-egison binary against the same manifest (differential) and against this
     report (ratio). This script only says whether that binary is present, so the
@@ -171,6 +174,26 @@ def verify_manifest(rows):
                 "manifest is stale" % (row["id"], row["expected"], recomputed)
             )
             failures += 1
+        if "entry_batch" in row:
+            repeats = row.get("repeat", 0)
+            if repeats < 2:
+                print(
+                    "FAIL %s: a batched entry needs repeat >= 2, not %r"
+                    % (row["id"], repeats)
+                )
+                failures += 1
+            elif row.get("expected_batch") != row["expected"] * repeats:
+                print(
+                    "FAIL %s: the batched entry pins %r, but %d x %r is %r"
+                    % (
+                        row["id"],
+                        row.get("expected_batch"),
+                        repeats,
+                        row["expected"],
+                        row["expected"] * repeats,
+                    )
+                )
+                failures += 1
     return failures
 
 
@@ -310,19 +333,25 @@ def measure(rows, iterations):
         try:
             server = Server(command, stderr_path)
             for row in group_rows:
-                value, cells, _ = server.call(row["entry"], printed=rule == "MathedAdapter")
+                # A batched row runs the same operation `repeat` times inside
+                # one call, over an input built once, so the recorded time is
+                # per operation and the construction is outside the timer.
+                entry = row.get("entry_batch", row["entry"])
+                repeats = int(row.get("repeat", 1)) if "entry_batch" in row else 1
+                expected = row.get("expected_batch", row["expected"])
+                value, cells, _ = server.call(entry, printed=rule == "MathedAdapter")
                 if rule == "MathedAdapter":
                     op, table = editor_names[row["entry"]]
                     got = replay.decode(op, cells, table)
                     ok = got == row["expected"]
                     shown = got
                 else:
-                    ok = value == row["expected"]
+                    ok = value == expected
                     shown = value
                 if not ok:
                     print(
                         "FAIL %s: expected %r, got %r"
-                        % (row["id"], row["expected"], shown)
+                        % (row["id"], expected, shown)
                     )
                     failures += 1
                     continue
@@ -330,22 +359,24 @@ def measure(rows, iterations):
                 if iterations > 0:
                     for _ in range(iterations):
                         value, cells, elapsed = server.call(
-                            row["entry"], printed=rule == "MathedAdapter"
+                            entry, printed=rule == "MathedAdapter"
                         )
                         if rule == "MathedAdapter":
                             if replay.decode(op, cells, table) != row["expected"]:
                                 print("FAIL %s: drifted during timing" % row["id"])
                                 failures += 1
                                 break
-                        elif value != row["expected"]:
+                        elif value != expected:
                             print("FAIL %s: drifted during timing" % row["id"])
                             failures += 1
                             break
-                        samples.append(elapsed)
+                        samples.append(elapsed / repeats)
                 if samples:
                     results.append(
                         {
                             "row": row,
+                            "entry": entry,
+                            "repeat": repeats,
                             "iterations": len(samples),
                             "median_ms": statistics.median(samples),
                             "min_ms": min(samples),
@@ -462,7 +493,9 @@ def write_report(path, rows, results, costs, failures, force):
         "#   docs/data/egison/benchmark_manifest.json (frozen before optimisation)",
         "# Method: per-`call` wall time on the CPS/JIT server, after one warmup call;",
         "#   each entry rebuilds its input because `call` takes no arguments, and the",
-        "#   manifest's *_setup_* rows measure that construction alone.",
+        "#   manifest's *_setup_* rows measure that construction alone. A row with an",
+        "#   `entry_batch` runs that entry `repeat` times over one prebuilt input and",
+        "#   is recorded per operation, so its construction is outside the timer.",
         "# Host: %s %s, %s, %s CPUs" % (facts["host"], facts["machine"], facts["platform"], facts["cpus"]),
         "# Tree: australVM %s, %s" % (revision, facts["date"]),
         (
@@ -472,21 +505,22 @@ def write_report(path, rows, results, costs, failures, force):
             else "# Comparator: [gap] Sweet Egison 0.1.2.1 / GHC 9.10.3 absent; no ratio measured."
         ),
         "# egison_bench_failures=%d" % failures,
-        "family\tid\tentry\titerations\tmedian_ms\tmin_ms\tmax_ms\texpected",
+        "family\tid\tentry\titerations\tmedian_ms\tmin_ms\tmax_ms\texpected\trepeat",
     ]
     for result in results:
         row = result["row"]
         lines.append(
-            "%s\t%s\t%s\t%d\t%.3f\t%.3f\t%.3f\t%s"
+            "%s\t%s\t%s\t%d\t%.6f\t%.6f\t%.6f\t%s\t%d"
             % (
                 row["family"],
                 row["id"],
-                row["entry"],
+                result["entry"],
                 result["iterations"],
                 result["median_ms"],
                 result["min_ms"],
                 result["max_ms"],
                 row["expected"],
+                result["repeat"],
             )
         )
     if costs:

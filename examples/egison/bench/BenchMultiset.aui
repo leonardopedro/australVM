@@ -11,6 +11,10 @@ module Example.EgisonBenchMultiset is
     --- the checksum.
     function bm_perm2_duplicate(): Int64;
 
+    --- `bm_perm2_duplicate` repeated over one prebuilt target: the timed path
+    --- for the one-row case, so target construction is outside the timer.
+    function bm_perm2_duplicate_batch(): Int64;
+
     --- Target construction only.
     function bm_setup_400(): Int64;
 end module.

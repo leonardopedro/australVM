@@ -84,6 +84,7 @@ generic [R: Region]
 function advance(cursor: &![Cursor, R]): Verdict;
 
 function finish(cursor: Cursor): Unit;
+function finishKeeping(cursor: Cursor): Target;   -- hand the target back, no release
 
 function firstRow(...): Option[Pair];
 function firstRowWith(...same arguments..., strategy: SearchStrategy): Option[Pair];
@@ -170,7 +171,10 @@ never reports `Done`, so the caller bounds demand by row count exactly as for
 `startStream`.
 
 - `start` consumes the target (for the list/multiset rules) and `finish`
-  consumes the cursor; the cursor releases the buffer in `finish`. Calling
+  consumes the cursor; the cursor releases the buffer in `finish`.
+  `finishKeeping` is the same close without the release, returning the target
+  so a caller can scan the same source again (the benchmark harness uses it to
+  time a repeated scan with the input built once). Calling
   `finish` twice, or using the cursor after it, is a linearity error and is
   pinned by `test-programs/suites/040-egison/`.
 - `advance` returns `Found`, `Done`, or `Limit`; a `Limit` is not an empty
@@ -185,6 +189,14 @@ never reports `Done`, so the caller bounds demand by row count exactly as for
   over it. `advanceStreamRow` is the same step for a `StreamCursor`, with
   `streamRowLeft`/`streamRowRight`; `advanceStream` wraps it, so the stride
   `Limit` is still visible there.
+- `foldRows` walks the depth-first order directly for the rules whose rows are
+  a plain join of position ranges (`ListPairs`' `i < j`, `SetPairs` and
+  `SetEvenPairs`' `reps x reps`), so a fold does not pay `advanceRow`'s call
+  and cursor stores per row. The rows and their order are unchanged (the fold
+  reads `position`/`inner` so a resumed cursor continues where it stopped),
+  breadth-first still uses `advanceRow` because its order is a different
+  traversal, and every checksum the bench freezes is unchanged. The stepping
+  API is untouched.
 - `firstRow` is the "first result only" helper and `foldRows` consumes the
   whole search. Both consume the target they are given.
 - `Cursor` is linear, so early close is explicit: stop calling `advance` and

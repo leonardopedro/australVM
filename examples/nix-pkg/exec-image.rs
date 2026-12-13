@@ -27,26 +27,197 @@
 //! `GNU_PROPERTY_AARCH64_FEATURE_1_BTI` note — or the pads are advisory. This
 //! file maps x86_64 only, so it never sees that variable.
 //!
-//! x86_64-linux only. The stubs do not trap on overflow — these cells
-//! compute small constants; `cps2cell`'s own trapping path is unchanged and
-//! tested in the bridge. Compile with plain `rustc` (no cargo, no deps).
+//! The stub page is the same table the AArch64 executor maps (same names, same
+//! bodies, same traps), printed with `--stubs` so the caller passes those
+//! addresses to `avm-pkg load --resolve` instead of keeping a second copy. The
+//! integer arithmetic stubs trap on signed overflow (`jo` → `int3`, so the
+//! process dies of `SIGTRAP` instead of wrapping); the Float64 ones do not —
+//! IEEE arithmetic has no overflow trap. `--selftest SYMBOL A B [C]` calls one
+//! entry directly, which is how the traps are observed rather than claimed.
+//!
+//! x86_64-linux only. Compile with plain `rustc` (no cargo, no deps); to run the
+//! stub page on a non-x86_64 host, build it statically for emulation:
+//!
+//! ```text
+//! rustc --target x86_64-unknown-linux-musl -O \
+//!       -C linker=rust-lld -C link-self-contained=yes -o exec-image exec-image.rs
+//! qemu-x86_64 ./exec-image --selftest au_f64_lt <bits> <bits>
+//! ```
 
-use std::ffi::{c_void, OsString};
+use std::ffi::c_void;
 use std::io::Write;
 
 const CELL_BASE: u64 = 0x1000_0000;
 const STUB_BASE: u64 = 0x2000_0000;
 const PAGE: usize = 4096;
 
-// Helpers the CPS lowering calls. `cell_builder`'s cells import them by
-// these names; the loader patches call sites with whatever address the
-// caller passes to `--resolve`, so run.sh passes the addresses below.
-const TRAPPING_MUL: u64 = STUB_BASE + 16;
-// 32-byte stride: each stub is 20 bytes, so 16 would overlap its neighbour.
-const F_ADD: u64 = STUB_BASE + 32;
-const F_SUB: u64 = STUB_BASE + 64;
-const F_MUL: u64 = STUB_BASE + 96;
-const F_DIV: u64 = STUB_BASE + 128;
+// Helpers the CPS lowering calls. `cell_builder`'s cells import them by these
+// names; the loader patches call sites with whatever address the caller passes
+// to `--resolve`, so the table — not a constant in a caller — owns the offsets,
+// and the first five keep the addresses earlier revisions of this file used.
+const TRAPPING_ADD: u64 = 0x00;
+const TRAPPING_MUL: u64 = 0x10;
+const F_ADD: u64 = 0x20;
+const F_SUB: u64 = 0x40;
+const F_MUL: u64 = 0x60;
+const F_DIV: u64 = 0x80;
+const TRAPPING_SUB: u64 = 0xa0;
+const IF_EXPR: u64 = 0xc0;
+const F_LT: u64 = 0xe0;
+const F_LE: u64 = 0x100;
+const F_GT: u64 = 0x120;
+const F_GE: u64 = 0x140;
+const F_EQ: u64 = 0x160;
+const F_NE: u64 = 0x180;
+
+// `rax = rdi + rsi`, then `jo trap`: `int3` is this host's `SIGTRAP`, the same
+// observation the AArch64 page makes with `brk #1`.
+const ADD_TRAPPING: [u8; 10] = [
+    0x48, 0x89, 0xf8, // mov rax, rdi
+    0x48, 0x01, 0xf0, // add rax, rsi
+    0x70, 0x01, // jo +1 (over the `ret`, onto `int3`)
+    0xc3, // ret
+    0xcc, // int3
+];
+const SUB_TRAPPING: [u8; 10] = [
+    0x48, 0x89, 0xf8, // mov rax, rdi
+    0x48, 0x29, 0xf0, // sub rax, rsi
+    0x70, 0x01, // jo +1
+    0xc3, // ret
+    0xcc, // int3
+];
+// `imul` sets OF exactly when the 64-bit product does not fit, including
+// INT64_MIN * -1, so no divide-back check is needed.
+const MUL_TRAPPING: [u8; 11] = [
+    0x48, 0x89, 0xf8, // mov rax, rdi
+    0x48, 0x0f, 0xaf, 0xc6, // imul rax, rsi
+    0x70, 0x01, // jo +1
+    0xc3, // ret
+    0xcc, // int3
+];
+// `cond != 0 ? then : else` — the CPS lowering has already computed both arms.
+const IF_BODY: [u8; 12] = [
+    0x48, 0x83, 0xff, 0x00, // cmp rdi, 0
+    0x48, 0x89, 0xd0, // mov rax, rdx
+    0x48, 0x0f, 0x45, 0xc6, // cmovne rax, rsi
+    0xc3, // ret
+];
+
+/// `movq xmm0, rdi; movq xmm1, rsi; <op>sd xmm0, xmm1; movq rax, xmm0; ret`
+/// — the Float64 helpers take and return the IEEE bit pattern in one word, so
+/// the CPS ABI is unchanged. The SSE opcodes are add 0x58, sub 0x5c, mul 0x59,
+/// div 0x5e.
+const fn float_stub(sse: u8) -> [u8; 20] {
+    [
+        0x66, 0x48, 0x0f, 0x6e, 0xc7, // movq xmm0, rdi
+        0x66, 0x48, 0x0f, 0x6e, 0xce, // movq xmm1, rsi
+        0xf2, 0x0f, sse, 0xc1, // <op>sd xmm0, xmm1
+        0x66, 0x48, 0x0f, 0x7e, 0xc0, // movq rax, xmm0
+        0xc3, // ret
+    ]
+}
+
+const F_ADD_BYTES: [u8; 20] = float_stub(0x58);
+const F_SUB_BYTES: [u8; 20] = float_stub(0x5c);
+const F_MUL_BYTES: [u8; 20] = float_stub(0x59);
+const F_DIV_BYTES: [u8; 20] = float_stub(0x5e);
+
+/// The Float64 comparisons: `ucomisd` then the *ordered* condition. Unordered
+/// (NaN) sets ZF=PF=CF=1, so `lt`/`le`/`eq` AND with `setnp` and `gt`/`ge` need
+/// only `seta`/`setae` (both require CF=0). `ne` ORs in `setp`, because the
+/// bridge's `f64` `!=` — like OCaml's `<>` — is true for a NaN pair.
+///
+/// The operands arrive as bit patterns in `rdi`/`rsi` (one-word CPS ABI), so the
+/// load into `xmm0`/`xmm1` comes first, exactly as in `float_stub`. Without it
+/// `ucomisd` reads whatever the caller left in the vector registers, which made
+/// `le`/`ge`/`eq`/`ne` agree with the expected answer by accident on zeroed
+/// registers while `lt` was wrong — measured under `qemu-x86_64`.
+const fn compare_stub(set: u8) -> [u8; 27] {
+    [
+        0x66, 0x48, 0x0f, 0x6e, 0xc7, // movq xmm0, rdi
+        0x66, 0x48, 0x0f, 0x6e, 0xce, // movq xmm1, rsi
+        0x66, 0x0f, 0x2e, 0xc1, // ucomisd xmm0, xmm1
+        0x0f, set, 0xc0, // set<cc> al
+        0x0f, 0x9b, 0xc1, // setnp cl
+        0x20, 0xc8, // and al, cl
+        0x48, 0x0f, 0xb6, 0xc0, // movzx rax, al
+        0xc3, // ret
+    ]
+}
+
+/// The same, for a condition whose unordered case is the *true* answer.
+const fn compare_ne_stub() -> [u8; 27] {
+    [
+        0x66, 0x48, 0x0f, 0x6e, 0xc7, // movq xmm0, rdi
+        0x66, 0x48, 0x0f, 0x6e, 0xce, // movq xmm1, rsi
+        0x66, 0x0f, 0x2e, 0xc1, // ucomisd xmm0, xmm1
+        0x0f, 0x95, 0xc0, // setne al
+        0x0f, 0x9a, 0xc1, // setp cl
+        0x08, 0xc8, // or al, cl
+        0x48, 0x0f, 0xb6, 0xc0, // movzx rax, al
+        0xc3, // ret
+    ]
+}
+
+/// `gt`/`ge` are the two comparisons that need no `setnp` guard.
+const GT_BYTES: [u8; 22] = [
+    0x66, 0x48, 0x0f, 0x6e, 0xc7, // movq xmm0, rdi
+    0x66, 0x48, 0x0f, 0x6e, 0xce, // movq xmm1, rsi
+    0x66, 0x0f, 0x2e, 0xc1, // ucomisd xmm0, xmm1
+    0x0f, 0x97, 0xc0, // seta al  (CF=0 && ZF=0; unordered has CF=1)
+    0x48, 0x0f, 0xb6, 0xc0, // movzx rax, al
+    0xc3, // ret
+];
+const GE_BYTES: [u8; 22] = [
+    0x66, 0x48, 0x0f, 0x6e, 0xc7, // movq xmm0, rdi
+    0x66, 0x48, 0x0f, 0x6e, 0xce, // movq xmm1, rsi
+    0x66, 0x0f, 0x2e, 0xc1, // ucomisd xmm0, xmm1
+    0x0f, 0x93, 0xc0, // setae al (CF=0; unordered has CF=1)
+    0x48, 0x0f, 0xb6, 0xc0, // movzx rax, al
+    0xc3, // ret
+];
+const LT_BYTES: [u8; 27] = compare_stub(0x92); // setb
+const LE_BYTES: [u8; 27] = compare_stub(0x96); // setbe
+const EQ_BYTES: [u8; 27] = compare_stub(0x94); // sete
+const NE_BYTES: [u8; 27] = compare_ne_stub();
+
+/// (symbol the cell imports, offset in the stub page, body).
+///
+/// A Float64 cell imports the bridge's remote names (`au_f64_multiply`, not
+/// `au_fmul`), so both spellings are mapped: the legacy `au_f*` names are what
+/// `run.sh` already resolved and they are the same body, so a table that named
+/// only one set would either break that script or leave a built cell
+/// unlinked.
+const STUBS: [(&str, u64, &[u8]); 18] = [
+    ("Austral.Pervasive::trappingAdd", TRAPPING_ADD, &ADD_TRAPPING),
+    ("Austral.Pervasive::trappingMultiply", TRAPPING_MUL, &MUL_TRAPPING),
+    ("Austral.Pervasive::trappingSubtract", TRAPPING_SUB, &SUB_TRAPPING),
+    ("__if_expr", IF_EXPR, &IF_BODY),
+    ("au_f64_add", F_ADD, &F_ADD_BYTES),
+    ("au_fadd", F_ADD, &F_ADD_BYTES),
+    ("au_f64_subtract", F_SUB, &F_SUB_BYTES),
+    ("au_fsub", F_SUB, &F_SUB_BYTES),
+    ("au_f64_multiply", F_MUL, &F_MUL_BYTES),
+    ("au_fmul", F_MUL, &F_MUL_BYTES),
+    ("au_f64_divide", F_DIV, &F_DIV_BYTES),
+    ("au_fdiv", F_DIV, &F_DIV_BYTES),
+    ("au_f64_lt", F_LT, &LT_BYTES),
+    ("au_f64_le", F_LE, &LE_BYTES),
+    ("au_f64_gt", F_GT, &GT_BYTES),
+    ("au_f64_ge", F_GE, &GE_BYTES),
+    ("au_f64_eq", F_EQ, &EQ_BYTES),
+    ("au_f64_ne", F_NE, &NE_BYTES),
+];
+
+/// The table `--resolve` wants, as `SYMBOL=0xADDR` lines (one per alias, since
+/// the loader matches by name).
+fn stub_table() -> String {
+    STUBS
+        .iter()
+        .map(|(name, offset, _)| format!("{name}={:#x}", STUB_BASE + offset))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
 
 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
 mod imp {
@@ -89,57 +260,81 @@ mod imp {
         Ok(p as *mut u8)
     }
 
-    /// Integer, then Float64, helper stubs.
-    ///
-    /// The integer ones compute in rax; the `au_f*` ones take two IEEE bit
-    /// patterns in rdi/rsi and return one in rax, which is the CPS one-word
-    /// ABI (`Compiler_cps.float_arith_helper`). Overflow trapping is
-    /// deliberately absent — these are small-constant test cells (see the
-    /// header).
+    /// Write every entry of [`STUBS`] into the page, then make it executable.
+    /// Aliases share an offset and write the same bytes twice, which is how the
+    /// two symbol spellings reach one body.
     fn install_stubs() -> Result<(), String> {
         let page = map_at(STUB_BASE, PAGE, PROT_READ | PROT_WRITE)?;
-        // trappingAdd: rax = rdi + rsi; ret
-        let add: [u8; 7] = [
-            0x48, 0x89, 0xf8, // mov rax, rdi
-            0x48, 0x01, 0xf0, // add rax, rsi
-            0xc3, // ret
-        ];
-        // trappingMultiply: rax = rdi * rsi; ret
-        let mul: [u8; 8] = [
-            0x48, 0x89, 0xf8, // mov rax, rdi
-            0x48, 0x0f, 0xaf, 0xc6, // imul rax, rsi
-            0xc3, // ret
-        ];
-        // The `au_f*` helpers take the two Float64 bit patterns in rdi/rsi
-        // and return the result's bit pattern in rax (the CPS one-word ABI):
-        // movq xmm0, rdi; movq xmm1, rsi; <op>sd xmm0, xmm1; movq rax, xmm0.
-        // The last byte of each op is the SSE opcode: add 0x58, sub 0x5c,
-        // mul 0x59, div 0x5e.
-        let float_stub = |sse: u8| -> [u8; 20] {
-            [
-                0x66, 0x48, 0x0f, 0x6e, 0xc7, // movq xmm0, rdi
-                0x66, 0x48, 0x0f, 0x6e, 0xce, // movq xmm1, rsi
-                0xf2, 0x0f, sse, 0xc1, // <op>sd xmm0, xmm1
-                0x66, 0x48, 0x0f, 0x7e, 0xc0, // movq rax, xmm0
-                0xc3, // ret
-            ]
-        };
-        let fadd = float_stub(0x58);
-        let fsub = float_stub(0x5c);
-        let fmul = float_stub(0x59);
-        let fdiv = float_stub(0x5e);
-        unsafe {
-            std::ptr::copy_nonoverlapping(add.as_ptr(), page, add.len());
-            let at = |addr: u64| page.add((addr - STUB_BASE) as usize);
-            std::ptr::copy_nonoverlapping(mul.as_ptr(), at(TRAPPING_MUL), mul.len());
-            std::ptr::copy_nonoverlapping(fadd.as_ptr(), at(F_ADD), fadd.len());
-            std::ptr::copy_nonoverlapping(fsub.as_ptr(), at(F_SUB), fsub.len());
-            std::ptr::copy_nonoverlapping(fmul.as_ptr(), at(F_MUL), fmul.len());
-            std::ptr::copy_nonoverlapping(fdiv.as_ptr(), at(F_DIV), fdiv.len());
+        for (name, offset, bytes) in STUBS.iter() {
+            let next = STUBS
+                .iter()
+                .filter(|(_, o, _)| *o > *offset)
+                .map(|(_, o, _)| *o)
+                .min()
+                .unwrap_or(PAGE as u64);
+            assert!(
+                *offset + bytes.len() as u64 <= next,
+                "stub {name} is {} bytes and would overrun the entry at {next:#x}",
+                bytes.len()
+            );
+            // SAFETY: `offset` is inside the page mapped above and the assert
+            // keeps the body from reaching the next entry's first byte.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    bytes.as_ptr(),
+                    page.add(*offset as usize),
+                    bytes.len(),
+                )
+            };
         }
         if unsafe { mprotect(page as *mut c_void, PAGE, PROT_READ | PROT_EXEC) } != 0 {
-            return Err("mprotect of the stub page failed".into());
+            return Err(format!(
+                "mprotect of the stub page failed: {}",
+                std::io::Error::last_os_error()
+            ));
         }
+        Ok(())
+    }
+
+    /// Call one stub directly: `--selftest SYMBOL A B` prints `result=<i64>`.
+    ///
+    /// A zero-argument cell folds its constants, so the lowered arithmetic
+    /// never reaches the helper and the trap would otherwise be a claim about
+    /// machine code nobody executed. Calling the page directly is what makes it
+    /// an observation: an overflowing pair dies of `SIGTRAP` here too.
+    fn selftest(symbol: &str, args: &[i64]) -> Result<(), String> {
+        let offset = STUBS
+            .iter()
+            .find(|(name, _, _)| *name == symbol)
+            .map(|(_, offset, _)| *offset)
+            .ok_or_else(|| {
+                format!(
+                    "--selftest: {:?} is not one of {}",
+                    symbol,
+                    STUBS.iter().map(|(n, _, _)| *n).collect::<Vec<_>>().join(", ")
+                )
+            })?;
+        install_stubs()?;
+        let address = STUB_BASE + offset;
+        // SAFETY: the page was mapped RX above, this entry is one of the stubs
+        // written there, and the CPS ABI for these helpers is integer arguments
+        // in rdi/rsi/rdx with the result in rax. The arity is the caller's to
+        // state, so a two-argument call of the three-argument stub is a usage
+        // error rather than an uninitialised rdx.
+        let result = match args.len() {
+            2 => {
+                let f: unsafe extern "C" fn(i64, i64) -> i64 =
+                    unsafe { std::mem::transmute(address as usize) };
+                unsafe { f(args[0], args[1]) }
+            }
+            3 => {
+                let f: unsafe extern "C" fn(i64, i64, i64) -> i64 =
+                    unsafe { std::mem::transmute(address as usize) };
+                unsafe { f(args[0], args[1], args[2]) }
+            }
+            n => return Err(format!("--selftest takes two or three arguments, got {n}")),
+        };
+        println!("result={result}");
         Ok(())
     }
 
@@ -226,17 +421,55 @@ mod imp {
 
     pub fn main() -> Result<(), String> {
         let mut image: Option<std::path::PathBuf> = None;
+        let mut print_stubs = false;
+        let mut selftest_call: Option<(String, Vec<i64>)> = None;
         let mut args = std::env::args_os().skip(1);
         while let Some(a) = args.next() {
-            if a == OsString::from("--image") {
-                image = Some(
-                    args.next()
-                        .map(std::path::PathBuf::from)
-                        .ok_or_else(|| "--image needs a path".to_string())?,
-                );
+            match a.to_str() {
+                Some("--stubs") => print_stubs = true,
+                Some("--selftest") => {
+                    let symbol = args
+                        .next()
+                        .and_then(|s| s.to_str().map(str::to_string))
+                        .ok_or_else(|| "--selftest needs SYMBOL A B".to_string())?;
+                    // `--selftest` is a terminal mode, so the rest of the
+                    // command line is its arguments: numbers up to three, then
+                    // anything else stops the list.
+                    let rest: Vec<String> = args
+                        .by_ref()
+                        .filter_map(|s| s.to_str().map(str::to_string))
+                        .collect();
+                    let mut numbers = Vec::new();
+                    for raw in &rest {
+                        match raw.parse::<i64>() {
+                            Ok(value) if numbers.len() < 3 => numbers.push(value),
+                            _ => break,
+                        }
+                    }
+                    if numbers.len() < 2 {
+                        return Err("--selftest needs SYMBOL A B [C]".into());
+                    }
+                    selftest_call = Some((symbol, numbers));
+                }
+                Some("--image") => {
+                    image = Some(
+                        args.next()
+                            .map(std::path::PathBuf::from)
+                            .ok_or_else(|| "--image needs a path".to_string())?,
+                    );
+                }
+                _ => {}
             }
         }
-        let image = image.ok_or_else(|| "usage: exec-image --image PATH".to_string())?;
+        if print_stubs {
+            println!("{}", stub_table());
+            return Ok(());
+        }
+        if let Some((symbol, numbers)) = selftest_call {
+            return selftest(&symbol, &numbers);
+        }
+        let image = image
+            .ok_or_else(|| "usage: exec-image (--image PATH | --stubs)".to_string())?;
         let doc = std::fs::read_to_string(&image)
             .map_err(|e| format!("read {}: {e}", image.display()))?;
 

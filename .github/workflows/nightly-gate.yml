@@ -15,14 +15,17 @@
 # descriptor golden and the U30 inventory still run in `build-and-test.yml`,
 # and `umbrella-cross-target` keeps its own job there.
 #
-# Bounds: `W3_DRIFT_CASE_TIMEOUT` (3600 s) per gate run inside the sweep names
+# Bounds: `W3_DRIFT_CASE_TIMEOUT` (2700 s) per gate run inside the sweep names
 # the stuck case, the sweep's step 310 min / job 360 min (the GitHub-hosted job
-# ceiling), and the lane job 180 min. The case bound is 3600 s because the gate
-# now clocks each of its sections: the two slowest cases measured 1131 s and
-# 1150 s on a 2-core host (519–533 s of each in `W2/W5/W6`), so 3600 s is 3.1x a
-# serial run, and 2400 s was too tight on the runner rather than saving a stall —
+# ceiling), and the lane job 180 min. The case bound is 2700 s because the gate
+# now clocks each of its sections: run 49073037852 (2026-12-13) measured ten
+# gate runs at 1663–1745 s each (709–725 s of each in `W2/W5/W6`), so 2700 s is
+# 1.55x the slowest measured case, and 2400 s was too tight on the runner rather than saving a stall —
 # run 49000688847 (2026-12-12) killed `pinned-export-gap` at 2400 s under `-j 4`,
-# where four concurrent gate runs were the cost. A timeout now prints its bound,
+# where four concurrent gate runs were the cost. Each half also pays one
+# unperturbed baseline gate run (`scripts/gate-baseline`, ~28 min) before its
+# cases, which turns a red tree into one named verdict instead of letting every
+# case inherit it. A timeout now prints its bound,
 # the elapsed clock it died at and the section the gate was inside. The case
 # bound was 900 s and cut healthy runs: run 48477893319
 # (2026-12-10) failed 13 cases with "produced no summary line" after the same
@@ -184,6 +187,42 @@ jobs:
           out=$(nix develop -c bash -c 'export UNFER_LOGOS_BIN=$PWD/../unfer/target/release/logos; make test-drift-parallel' 2>&1)
           status=$?
           printf '%s\n' "$out"
+          # A green run uploads no logs artifact and its step log answers 403
+          # anonymously, so the job summary is the only surface that survives a
+          # green sweep for a reader without a token. The sweep's verdict line,
+          # its per-case clocks and the slowest-section roll-up go there too, in
+          # a fenced block so the columns are not markdown-indented away.
+          {
+            printf '### drift-controls (parallel half)\n\n```\n'
+            printf '%s\n' "$out" \
+              | grep -E '^(baseline: |w3-drift-controls: |timing: |slowest sections across the sweep|  +[0-9]+s  )' || true
+            printf '```\n'
+          } >>"$GITHUB_STEP_SUMMARY"
+          # The job summary is not in the REST API, so a green run's clocks are
+          # unreadable without a token. Re-publish the same lines (and the per-
+          # case `gate:` clocks) as check-run notices: annotations are public
+          # through `/check-runs/<job id>/annotations` for a green run too,
+          # which is how run #9's red tail was read without a token.
+          # Each `gate:` line is printed inside its case's `== name (Ns)` report,
+          # so carry that name onto the line; without it the public clocks are
+          # an unattributed list and `scripts/nightly-record` cannot build one
+          # clock per case. The line is indented (`  gate: …`) by
+          # `report_case`, so the selector accepts the indent and strips it
+          # before the `[case] ` prefix — matching only a column-0 `gate:`
+          # dropped every clock (found 2026-12-13, before run #10).
+          printf '%s\n' "$out" \
+            | awk '
+                /^== .* \([0-9]+s\)$/ { c=$0; sub(/^== /,"",c); sub(/ \([0-9]+s\)$/,"",c); next }
+                /^[[:space:]]*gate: / {
+                  line=$0; sub(/^[[:space:]]+/, "", line)
+                  if (c != "") print "[" c "] " line; else print line
+                  next
+                }
+                /^(baseline: |\[FAIL\] baseline: |w3-drift-controls: |timing: |slowest sections across the sweep|  +[0-9]+s  )/ { print }' \
+            | head -n 40 \
+            | while IFS= read -r line; do
+                printf '::notice title=drift-controls summary::%s\n' "${line//'%'/%25}"
+              done
           if [ $status -ne 0 ]; then
             fails=$(printf '%s\n' "$out" | grep -E '(^|[[:space:]])[Ff][Aa][Ii][Ll]' | tail -n 40)
             # The refusal names the control but rarely the cause: a control that
@@ -328,6 +367,14 @@ jobs:
               awk '{printf "%s%s", (NR>1?"%0A":""), $0}')
             echo "::error title=make test-drift-serial failed (exit $status)::$reason"
           fi
+          # Same anonymous surface as the parallel half: a green run's baseline
+          # verdict and timing are only in the step log otherwise.
+          printf '%s\n' "$out" \
+            | grep -E '^(baseline: |\[FAIL\] baseline: |timing: )' \
+            | head -n 20 \
+            | while IFS= read -r line; do
+                printf '::notice title=drift-serial summary::%s\n' "${line//'%'/%25}"
+              done
           wall=$(( $(date +%s) - start ))
           outcome=success
           note='serial half: green'

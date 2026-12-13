@@ -4959,14 +4959,15 @@ same case **finished and held at 953 s** on a 2-core host, with the gate printin
 `268 passed, 13 explained gap(s), 9 failed` for the drifted copy. The 900 s bound
 came from a 222 s measurement on a 12-core host (2026-12-07); the gate has since
 grown (the tier-0 merge added 321 lines to `scripts/verify-invariants` and more
-corpus work), so the bound now sits below a healthy run. It is **3600 s** now,
-set from the clocks the gate prints rather than from one total: the two slowest
-cases measure 1131 s and 1150 s (below), so 3600 s is 3.1x a serial run, and it
-stays above the 2400 s that replaced 900 s on 2026-12-10 — the value the hosted
-runner measured as too tight, not as a hung gate: run `49000688847`
-(2026-12-12) killed `pinned-export-gap` at 2400 s under `-j 4`, where the four
-concurrent gate runs were the cost. A bound hit prints the bound, the elapsed
-clock and the section the gate was inside, so the next kill names itself
+corpus work), so the bound now sits below a healthy run. It is **2700 s** now,
+set from the clocks the gate prints rather than from one total: run
+`49073037852` (2026-12-13) measured ten CI gate runs at 1663–1745 s each, so
+2700 s is 1.55x the slowest, and it stays above the 2400 s that replaced 900 s
+on 2026-12-10 — the value the hosted runner measured as too tight, not as a hung
+gate: run `49000688847` (2026-12-12) killed `pinned-export-gap` at 2400 s under
+`-j 4`, where the four concurrent gate runs were the cost. A bound hit prints
+the bound, the elapsed clock and the section the gate was inside, so the next
+kill names itself
 instead of reading as a gate with no summary. The workflow and `Makefile`
 comments that quoted the earlier numbers were updated with them.
 
@@ -5008,7 +5009,10 @@ listing it prints the five largest sections across every case, each with the
 case that spent it (`slowest sections across the sweep (per gate run, largest
 first):` and `  519s  <case>  <section>` rows), so a green run names its costly
 cases in its own transcript rather than leaving them in run directories a green
-run does not upload.
+run does not upload. The nightly workflow also copies that roll-up, the sweep's
+verdict and its `timing:` line into `$GITHUB_STEP_SUMMARY`, because a green run
+uploads no logs artifact and its step log answers 403 anonymously — the job
+summary is the one surface a reader without a token can still see.
 
 **Limit:** the nightly workflow is `schedule`/`workflow_dispatch` only, and no
 token is available here, so the fix is verified locally (one case, 953 s, held)
@@ -5034,8 +5038,9 @@ this content. A 220 min step bound was tried on 2026-12-11 and cut as well: run
 sweep still running, and its only annotation was `timed out after 220 minutes`
 — no case was refused. The requirement is therefore above 220 min, so the caps
 are now 310 min (step) and 360 min (job, the GitHub-hosted ceiling); the case
-bound is 3600 s: 3.1x the slowest measured case (1150 s) and above the
-2400 s the 2026-12-12 runner showed too tight (described above). A 310 min cut would have meant the sweep is longer than one
+bound is 2700 s: 1.55x the slowest of run `49073037852`'s ten gate clocks
+(1745 s) and above the 2400 s the 2026-12-12 runner showed too tight (described
+above). A 310 min cut would have meant the sweep is longer than one
 hosted job; it was never cut, but the two runs below showed the cap was never
 the obstacle either, so the sweep is split instead (§ next-but-one paragraph).
 The step now measures itself: each attempt appends one row to
@@ -5049,7 +5054,14 @@ the table are step clocks read from `/actions/runs/<id>/jobs`: 6200 s green on
 150 min bound and 13212 s cut by the 220 min bound — the last five are kills or
 aborts, not sweep-length measurements. The 2026-12-11 kill predates the
 artifact, so it carries no per-case logs. CI has
-no push here, so a new row is preserved by the artifact for an owner to commit.
+no push here, so a new row is still an owner commit — but reading it no longer
+needs the artifact or a token. Since 2026-12-13 each job also emits its
+baseline verdict, `timing:` line, per-case `gate:` clocks (prefixed `[case]`)
+and section roll-up as `::notice` annotations, which
+`/check-runs/<job id>/annotations` serves publicly for a green run;
+`scripts/nightly-record --run <id> --write` turns them into the table's two rows
+and refuses a duplicate. A run that predates the notices (run #9) exits 2 with
+that reason, and the artifact remains the only place with the per-case logs.
 
 The 310 min bound was exercised next and was **not** reached: run `48845272438`
 (the 14:37 slot, delivered 18:15Z) ended `make test-drift` at 18194 s (303 min)
@@ -5114,8 +5126,61 @@ controls (the arch-gap control among them) never ran at all, while the serial
 half ran all three tree-moving controls for the first time and finished green in
 3807 s, 2.4x inside its 150 min bound. The parallel half now runs the read-only
 controls *before* the w3 cases and keeps both statuses, so a red case can no
-longer hide them, and the case bound is 3600 s with a printed clock and the
-section the gate was inside when it fires.
+longer hide them, and the case bound was raised to 3600 s with a printed clock
+and the section the gate was inside when it fires.
+
+Run `49073037852` (2026-12-13) is the first sweep at the 3600 s bound (lowered
+to 2700 s after its clocks were read), and the first whose per-case gate clocks
+could be read without a token: the job logs
+answer 403 and the artifact 401, but the check-run annotation is public and
+carries the workflow's `---- tail ----` block, whose `gate: … (exit 1, <N>s;
+slowest …)` lines give a run's wall clock and its three costliest sections. Its
+serial half was green in **2807 s**, 1000 s faster than run `49000688847`'s
+3807 s and 3.2x inside the 150 min cap. The parallel half ended **red at 14751 s**
+(246 min), 64 min inside the 310 min cap — so the bound was not the obstacle.
+Two controls failed: `w3-emitter-drift-control` and
+`l11a-ordering-drift-control`, which printed `control: the gate failed on the
+unmutated copy (exit 1)`. That second line is the finding, and the annotation is
+enough to name it: a drifted run's `diff -u` inside the emitter control lists
+three §W3 failures the cell feeds (`every §W3 emitter cell names a real command`,
+the approved-row emitter and the in-gate retired-emitter control) **plus** three
+it does not — `PC11: the NPU branch's inspectable stages are checked and its
+opaque cut is named`, `PC11: the NPU inventory's controls refuse`, and `W9.3:
+the projection's citations still match their artifacts` — so the gate was
+already red before the perturbation. The check-run annotation for the same-rev
+`verify-invariants` job (150866981875) names the cause:
+`[FAIL] PC11: cited artifact lib/npu_dma_gate.ml has sha256 cef0a5355634…, the
+artifact pins d73504fe23d3…`. `mm0/proof_chain/npu_operator.mm0` still pinned
+the digest `e0bd16627` changed, so `scripts/npu-profile check` exits 1; the gate
+counts its two `PC11` checks as failed (the sub-log's own `[FAIL] PC11: cited
+artifact …` line is echoed, not counted) and the all-`mm0` citation sweep fails
+the W9.3 projection check on the same file. All three are the tree's, not the
+runner's: the pin is checked with `sha256sum` against a committed file, and no
+missing toolchain produces it. `0fd44ab02` re-pins the digest; the re-run
+recorded at `docs/data/gate/2026-12-13-ocaml-shell-green.log` (`325 passed, 11
+explained gap(s), 0 failed`) is the green measurement, with the red row's three
+failures reading `[pass]`. The `4 failed` in the tail's `gate:`
+lines is therefore not a four-check baseline: the same-rev CI job counts three,
+and those lines are case runs (the three tree failures plus that case's own
+drift, where it adds one), while the emitter case's `6 failed` is the same three
+plus its own three. The annotation's fourth `[FAIL]` line is the NPU script's
+own `cited artifact …` line — echoed by the gate, not a gate check. The ten lines
+do answer the section question: every one took **1663–1745 s**, of which `W2/W5/W6`
+spent **709–725 s** (~42%), `pkg` **310–344 s** (~19%) and `Egison`
+**166–192 s** (~10%). At ~1700 s a case the 2700 s bound is 1.55x the measured
+cost rather than near it, and the gap between runs is small (82 s wall, 16 s in
+`W2/W5/W6`), so the lowering is argued from a stable per-case cost.
+
+The sweep also stops at a red baseline now: `scripts/w3-drift-controls` runs the
+unperturbed gate once before the cases (`W3_DRIFT_BASELINE`, default 1) and
+aborts with `[FAIL] baseline: the gate is red before any drift` plus the gate's
+`[FAIL]` lines, so a recurrence of this shape reads as one verdict in ~30 min
+instead of two control failures after 4 h. The stale pin itself is now one named
+line: the new `Citations: every pinned digest under mm0/ matches the file it
+names` check scans every `-- cites:` line under `mm0/` (and `AUSTRALVM_CLIF`
+when set) and prints `mm0/proof_chain/npu_operator.mm0(cites
+lib/npu_dma_gate.ml)`, rather than surfacing only through the §W9.3 projection
+check's name. `clif-citations` measures its failure.
 
 The nightly therefore runs the sweep as two jobs, not one longer one.
 `drift-controls` is the parallel half (`make test-drift-parallel`: the L14.2
@@ -5123,11 +5188,17 @@ model, the w3 cases and the read-only controls) under the measured 310 min step
 cap, and `drift-serial` is the three tree-moving controls that
 `make test-drift-serial` runs — `w5-resample-drift-control`,
 `obj-drift-control` and `subst-obligation-drift-control` — under 150 min, which
-its first row now measures: 3807 s green (run `49000688847`).
+its first row now measures: 3807 s green (run `49000688847`). It now opens with
+the same `scripts/gate-baseline` guard as the parallel half, so a red tree stops
+all three at one named verdict; the 3807 s row predates that gate run, so the
+first measurement with it adds one unperturbed gate (~28 min, still well inside
+the cap).
 They share no `needs`, so they run concurrently and neither can starve the other; the read-only half's
 twice-measured reds (18194 s and 13373 s) are what a single job made the serial
 half pay for. Each job builds its own bridge (~20 min) and writes its own row to
 `docs/data/w3/nightly-drift-clocks.tsv`, whose note now starts `parallel half:`
 or `serial half:` — two rows per run, and the two-row shape is what the table's
-`note` column is for. `make test-drift` still runs both halves, in order, for a
-local sweep.
+`note` column is for. Each job also publishes those clocks as public notices, so
+`scripts/nightly-record --run <id> --write` can append the same two rows from a
+checkout with no token, then `git diff`/commit them. `make test-drift` still
+runs both halves, in order, for a local sweep.

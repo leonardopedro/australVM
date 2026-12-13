@@ -1225,10 +1225,10 @@ the artifact, so `mm0-c` checks them too.
   against the evidence, and the counter is `scripts/check-census` — the numbers
   below are its output on this tree, not a hand count. It runs in CI on every
   push and pull request (`build-and-test.yml`'s `census` job), so a `check` that
-  lands without this paragraph moving fails the run. Of 428 `check` statements,
-  265 distinct texts remain once a trailing count parenthetical (`($n name(s))`,
+  lands without this paragraph moving fails the run. Of 430 `check` statements,
+  266 distinct texts remain once a trailing count parenthetical (`($n name(s))`,
   `($_w3_rows row(s), …)`, `(9 structural / 0 grounded)`) is dropped: it reports a
-  number, not a different claim. 40 of those 265 have a measured perturbed-tree
+  number, not a different claim. 41 of those 266 have a measured perturbed-tree
   run (`probes.tsv`, one whole-gate run each; a row may name a `gap` line or a
   per-artifact name rather than one of the 265 texts verbatim, which is why the
   row count is not the covered count), and   `scripts/check-census` reports
@@ -1396,7 +1396,8 @@ the artifact, so `mm0-c` checks them too.
   | `W9.3: the memory projection is stated as vocabulary, accepted by mm0-c` | tool | needs `mm0-rs` + `mm0-c` |
   | `W9.3: the no-sorry scan does not count banned words inside comments` | control | puts a banned word inside a comment in a scratch file and requires no hit |
   | `W9.3: the no-sorry scan refuses an injected sorry that Lean itself accepts` | control | injects a `sorry` Lean accepts into a scratch copy and requires the scan to refuse it |
-  | `W9.3: the projection's citations still match their artifacts` | derived | recomputes each pinned citation digest |
+  | `Citations: every pinned digest under mm0/ matches the file it names` | derived | recomputes every `-- cites:` digest under `mm0/` and names the citing file; `clif-citations` measures the failure |
+  | `W9.3: the projection's citations still match their artifacts` | derived | recomputes the projection's own three pinned digests and compares its `.mm0`/`.mm1` citation set (all pins are the `Citations:` row) |
   | `W9.3: the toy model proves the stated projection, not a neighbour` | derived | compares the toy's pin with the projection's digest |
   | `W9.3: the toy projection's theorems check without sorry` | tool | needs `mm0-rs` + `mm0-c` |
   | `W9.3: the toy's axioms hold in a concrete model (no counterexample)` | tool | needs `rustc` for `scripts/toy-witness` |

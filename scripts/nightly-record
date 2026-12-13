@@ -1,0 +1,291 @@
+#!/usr/bin/env python3
+"""nightly-record — turn a nightly run's public notices into drift-table rows.
+
+A green nightly publishes no artifact and its step log answers 403 anonymously,
+so the clocks live in two places a reader without a token cannot reach: the job
+summary (not in the REST API) and the uploaded logs. Since 2026-12-13 the
+workflow also emits the same lines as `::notice` check-run annotations, which
+`/check-runs/<job id>/annotations` serves publicly for a green run too. This
+reader collects them for the `drift-controls` and `drift-serial` jobs and builds
+one row per half in the shape `docs/data/w3/nightly-drift-clocks.tsv` records:
+
+    date  rev  run  attempt  outcome  wall_s  note
+
+The note keeps what the notices carry: the half's verdict, the baseline verdict,
+the `timing:` line, the three slowest sections and one clock per case (the
+workflow prefixes each `gate:` line with `[case]`). `--write` appends the rows;
+without it they are only printed, so a reader can inspect before committing.
+
+Usage:
+    scripts/nightly-record [--run RUN_ID] [--write]
+
+Exit: 0 rows printed (and written with `--write`), 2 no notices to read (a run
+that predates the notice publish, or an API/rate-limit failure), 1 a row could
+not be built.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import sys
+import urllib.error
+import urllib.request
+from datetime import datetime
+from pathlib import Path
+
+REPO = "leonardopedro/australVM"
+API = f"https://api.github.com/repos/{REPO}"
+WORKFLOW = "nightly-gate.yml"
+ROOT = Path(__file__).resolve().parent.parent
+TABLE = ROOT / "docs" / "data" / "w3" / "nightly-drift-clocks.tsv"
+HALVES = ("drift-controls", "drift-serial")
+
+
+def die(msg: str, code: int = 2) -> "NoReturn":
+    print(f"nightly-record: {msg}", file=sys.stderr)
+    raise SystemExit(code)
+
+
+def api(path: str) -> object:
+    req = urllib.request.Request(
+        f"{API}{path}",
+        headers={
+            "Accept": "application/vnd.github+json",
+            "User-Agent": "australVM-nightly-record",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            return json.load(resp)
+    except urllib.error.HTTPError as e:
+        if e.code == 403:
+            die(
+                "GitHub answered 403 (the anonymous 60 requests/hour limit). "
+                "Wait for the limit to reset; this reader never sends a token."
+            )
+        die(f"GET {path}: HTTP {e.code}")
+    except urllib.error.URLError as e:
+        die(f"GET {path}: {e.reason}")
+
+
+def latest_run() -> dict:
+    runs = api(f"/actions/workflows/{WORKFLOW}/runs?per_page=1")
+    assert isinstance(runs, dict)
+    if not runs.get("workflow_runs"):
+        die("the nightly workflow has no runs")
+    return runs["workflow_runs"][0]
+
+
+def get_run(run_id: int | None) -> dict:
+    if run_id is None:
+        return latest_run()
+    run = api(f"/actions/runs/{run_id}")
+    assert isinstance(run, dict)
+    if "head_sha" not in run:
+        die(f"run {run_id} is not readable")
+    return run
+
+
+def get_jobs(run_id: int) -> dict[str, dict]:
+    jobs = api(f"/actions/runs/{run_id}/jobs?per_page=100")
+    assert isinstance(jobs, dict)
+    return {j.get("name", ""): j for j in jobs.get("jobs", [])}
+
+
+def notices(job_id: int) -> list[str]:
+    anns = api(f"/check-runs/{job_id}/annotations?per_page=100")
+    if not isinstance(anns, list):
+        return []
+    out: list[str] = []
+    for a in anns:
+        if a.get("annotation_level") != "notice":
+            continue
+        title = a.get("title") or ""
+        if title.startswith("drift-controls") or title.startswith("drift-serial"):
+            out.append(a.get("message") or "")
+    return out
+
+
+def parse_notices(messages: list[str]) -> dict:
+    """Read the clock lines out of the notice messages."""
+    parsed = {
+        "baseline": None,      # "green" / "red" / None
+        "baseline_line": None,
+        "verdict": None,
+        "timing": None,
+        "gates": [],           # [(case, seconds or "?", verdict)]
+        "slowest": [],         # ["720s  case  section", ...]
+    }
+    gate_re = re.compile(r"^\[([^\]]+)\] gate: (.*)$")
+    gate_sec_re = re.compile(r"\(exit (-?\d+), (\d+)s")
+    # A gate killed at the per-case bound prints "after Ns" instead of the
+    # `(exit 124, Ns)` shape; the clock is still a clock.
+    killed_sec_re = re.compile(r"\bafter (\d+)s")
+
+    for m in messages:
+        if m.startswith("baseline: "):
+            parsed["baseline"] = "green"
+            parsed["baseline_line"] = m
+        elif m.startswith("[FAIL] baseline: "):
+            parsed["baseline"] = "red"
+            parsed["baseline_line"] = m
+        elif m.startswith("w3-drift-controls: "):
+            parsed["verdict"] = m
+        elif m.startswith("timing: "):
+            parsed["timing"] = m
+        else:
+            g = gate_re.match(m)
+            if g:
+                sec = gate_sec_re.search(g.group(2))
+                if sec:
+                    secs = sec.group(2)
+                else:
+                    killed = killed_sec_re.search(g.group(2))
+                    secs = killed.group(1) if killed else "?"
+                parsed["gates"].append((g.group(1), secs, g.group(2)))
+            elif re.match(r"^  +\d+s  ", m):
+                parsed["slowest"].append(m.strip())
+    return parsed
+
+
+def job_seconds(job: dict) -> int | None:
+    try:
+        start = datetime.fromisoformat(job["started_at"].replace("Z", "+00:00"))
+        end = datetime.fromisoformat(job["completed_at"].replace("Z", "+00:00"))
+    except (KeyError, TypeError, ValueError):
+        return None
+    return int((end - start).total_seconds())
+
+
+def note_for(half: str, job: dict, parsed: dict) -> str:
+    outcome = job.get("conclusion") or "unknown"
+    label = "parallel" if half == "drift-controls" else "serial"
+    parts = [f"{label} half: {parsed['verdict'] or outcome}"]
+    if parsed["baseline"]:
+        parts.append(f"baseline {parsed['baseline']}")
+    elif outcome == "success":
+        parts.append("baseline not published (run predates the notice)")
+    if parsed["timing"]:
+        parts.append(parsed["timing"])
+        m = re.search(r"in (\d+)s at -j", parsed["timing"])
+        if m:
+            parts.append(f"wall {m.group(1)}s")
+    else:
+        secs = job_seconds(job)
+        if secs is not None:
+            parts.append(f"wall {secs}s")
+    if parsed["slowest"]:
+        parts.append("slowest " + " | ".join(parsed["slowest"][:3]))
+    if parsed["gates"]:
+        parts.append(
+            "gates " + ", ".join(f"{c}={s}s" for c, s, _ in parsed["gates"])
+        )
+    return "; ".join(parts).replace("\t", " ").replace("\n", " ")
+
+
+def row_for(run: dict, half: str, job: dict, parsed: dict) -> str:
+    date = (run.get("created_at") or "")[:10] or "unknown"
+    rev = (run.get("head_sha") or "unknown")[:9]
+    wall = "?"
+    if parsed["timing"]:
+        m = re.search(r"in (\d+)s at -j", parsed["timing"])
+        if m:
+            wall = m.group(1)
+    if wall == "?":
+        secs = job_seconds(job)
+        wall = str(secs) if secs is not None else "?"
+    return "\t".join(
+        [
+            date,
+            rev,
+            str(run.get("id", "?")),
+            str(run.get("run_attempt", 1)),
+            job.get("conclusion") or "unknown",
+            wall,
+            note_for(half, job, parsed),
+        ]
+    )
+
+
+def already_recorded(row: str) -> bool:
+    if not TABLE.is_file():
+        return False
+    fields = row.split("\t")
+    key = (fields[2], fields[3], fields[6].split(" half:")[0])
+    for line in TABLE.read_text().splitlines():
+        if not line or line.startswith("#"):
+            continue
+        old = line.split("\t")
+        if len(old) < 7:
+            continue
+        try:
+            same = (old[2], old[3], old[6].split(" half:")[0]) == key
+        except IndexError:
+            continue
+        if same:
+            return True
+    return False
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(
+        description="Turn a nightly run's public drift notices into table rows."
+    )
+    ap.add_argument("--run", type=int, help="nightly run id (default: the latest)")
+    ap.add_argument(
+        "--write", action="store_true", help="append the rows to the drift table"
+    )
+    args = ap.parse_args()
+
+    run = get_run(args.run)
+    jobs = get_jobs(int(run["id"]))
+    rows: list[str] = []
+    missing: list[str] = []
+    for half in HALVES:
+        job = jobs.get(half)
+        if job is None:
+            missing.append(f"{half} (job absent)")
+            continue
+        if not job.get("id"):
+            missing.append(f"{half} (no check-run id)")
+            continue
+        messages = notices(int(job["id"]))
+        if not messages:
+            missing.append(f"{half} (no notice annotations)")
+            continue
+        parsed = parse_notices(messages)
+        rows.append(row_for(run, half, job, parsed))
+
+    if not rows:
+        die(
+            f"run {run.get('id')} ({str(run.get('head_sha'))[:9]}) has no drift "
+            "notice annotations to read"
+            + (f": {', '.join(missing)}" if missing else "")
+            + ". Notices are published from 2026-12-13 onward; earlier runs "
+            "(including #9) only have the failure annotation."
+        )
+
+    for row in rows:
+        print(row)
+
+    if args.write:
+        TABLE.parent.mkdir(parents=True, exist_ok=True)
+        appended = 0
+        with TABLE.open("a") as fh:
+            for row in rows:
+                if already_recorded(row):
+                    print(f"nightly-record: already recorded: {row.split(chr(9))[2]} "
+                          f"{row.split(chr(9))[6].split(':')[0]}", file=sys.stderr)
+                    continue
+                fh.write(row + "\n")
+                appended += 1
+        print(f"nightly-record: appended {appended} row(s) to {TABLE}", file=sys.stderr)
+    if missing:
+        print("nightly-record: not read: " + ", ".join(missing), file=sys.stderr)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

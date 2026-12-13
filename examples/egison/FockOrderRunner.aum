@@ -29,7 +29,8 @@ import Egison.Rules.ListPairs (
     Cursor,
     start,
     advance,
-    finish
+    finish,
+    finishKeeping
 );
 
 module body Example.EgisonFockOrderRunner is
@@ -269,5 +270,55 @@ module body Example.EgisonFockOrderRunner is
         let answer: Int64 := firstViolation(target, 8);
         release(target);
         return answer;
+    end;
+
+    """
+    E5: the same first-violation scan repeated over one prebuilt string, with
+    the answers summed. `scripts/egison-bench` times this for
+    `fock_first_violation` and divides by `repeats`, so the construction is
+    outside the timed path and each scan hands the target back instead of
+    copying it.
+    """
+    function fo_bench_first_batch(): Int64 is
+        var target: Target := allocate(8);
+        put(target, 0, 2 : Int64);
+        put(target, 1, 67 : Int64);
+        put(target, 2, 132 : Int64);
+        put(target, 3, 197 : Int64);
+        put(target, 4, 262 : Int64);
+        put(target, 5, 327 : Int64);
+        put(target, 6, 392 : Int64);
+        put(target, 7, 457 : Int64);
+        var total: Int64 := 0;
+        var k: Int64 := 0;
+        var repeats: Int64 := 512;
+        while k < repeats do
+            var cursor: Cursor := start(target, 8);
+            var answer: Int64 := 0 - 1;
+            var running: Bool := true;
+            while running do
+                let verdict: Verdict := advance(&!cursor);
+                case verdict of
+                    when Found(left: Int64, right: Int64) do
+                        let leftPos: Int64 := left / 64;
+                        let rightPos: Int64 := right / 64;
+                        if ((rightPos = (leftPos + 1)) and (opOf(left) = 0)) and (opOf(right) = 1) then
+                            answer := ((leftPos * 100) + (modeOf(left) * 10)) + modeOf(right);
+                            running := false;
+                        else
+                            skip;
+                        end if;
+                    when Done do
+                        running := false;
+                    when Limit(code: Int64) do
+                        running := false;
+                end case;
+            end while;
+            target := finishKeeping(cursor);
+            total := total + answer;
+            k := k + 1;
+        end while;
+        release(target);
+        return total;
     end;
 end module body.
