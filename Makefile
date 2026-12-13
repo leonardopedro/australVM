@@ -601,9 +601,15 @@ chain-pair:
 # checkout another session is editing. Preparing one by hand is four commands in
 # the wrong order for one of them to be remembered (`git worktree add`, the two
 # sibling links, `make bridge`, `make all`) plus the two Rust binaries the LFI
-# and GPU checks execute (`lfi-verify`, `avm-gpu`); forgetting the links fails
-# `make bridge` with `no matching package named 'arctic'`, and forgetting the
-# binaries turns two gate checks into setup failures that read like drift.
+# and GPU checks execute (`lfi-verify`, `avm-gpu`, `avm-target`); forgetting the
+# links fails `make bridge` with `no matching package named 'arctic'`, and
+# forgetting the binaries turns two gate checks into setup failures that read
+# like drift. `avm-gpu`/`avm-target` are **release** builds because that is the
+# path G16b/G18/G21a/PC10 look for a checker at: measured 2026-12-13, a debug
+# `avm-gpu` left those four as `[gap]` "not built" on a worktree that had one,
+# and a release `avm-gpu`/`avm-target` still left G21a and PC10 asking for
+# `avm-nvlaunch`, so the device-launch binary is built here too (`nvidia` is a
+# dlopen path, no CUDA toolkit needed at build time).
 #
 # The links go *beside* the worktree, not inside it: `safestos/cranelift`
 # resolves its path dependencies as `../../../unfer` and `../../../dynamic-arctic`,
@@ -641,13 +647,36 @@ gate-worktree:
 	  make -C "$$wt" bridge; \
 	  make -C "$$wt" all; \
 	  ( cd "$$wt/safestos/pkg" && cargo build -p avm-exec --bin lfi-verify ); \
-	  ( cd "$$wt/safestos/gpu" && cargo build ); \
+	  ( cd "$$wt/safestos/gpu" && cargo build --release --bin avm-gpu && \
+	    cargo build --release --features nvidia --bin avm-target --bin avm-nvlaunch ); \
 	  echo "--- gate worktree ready: $$wt at $$(git -C "$$wt" rev-parse --short HEAD)"; \
 	  echo "---   bridge: $$wt/libaustral_cranelift_bridge.so"; \
 	  echo "---   lfi-verify: $$wt/safestos/pkg/target/debug/lfi-verify"; \
-	  echo "---   avm-gpu: $$wt/safestos/gpu/target/debug/avm-gpu"; \
+	  echo "---   avm-gpu: $$wt/safestos/gpu/target/release/avm-gpu"; \
+	  echo "---   avm-target: $$wt/safestos/gpu/target/release/avm-target"; \
+	  echo "---   avm-nvlaunch: $$wt/safestos/gpu/target/release/avm-nvlaunch"; \
 	  echo "--- run the gate there:"; \
 	  echo "---   ( cd $$wt && nix develop \"git+file://$$wt#ocaml\" -c bash scripts/verify-invariants )"'
+
+# ── Record a gate transcript ────────────────────────────────────────────────
+# The last step of `gate-worktree` is a gate run, and its output is evidence for
+# one commit: it belongs in `docs/data/gate/` with a README row whose numbers are
+# read off the run. Doing that by hand is how a transcript ends up named for a
+# different commit than the one it measured, so this target runs the gate in the
+# prepared worktree and writes both (`scripts/gate-transcript`). The worktree is
+# refreshed first, which is what keeps the recorded commit the tree's HEAD.
+#
+#   make gate-transcript                      # today's file, no suffix
+#   make gate-transcript GATE_SUFFIX=head     # a second run at the same commit
+#
+# The recipe exits with the gate's status: a red run still records its transcript
+# and row, because that is the run whose record matters. A named file is never
+# overwritten — a transcript is evidence for one run.
+GATE_SUFFIX ?=
+GATE_TMPDIR ?= $(dir $(GATE_WORKTREE))tmp
+.PHONY: gate-transcript
+gate-transcript: | gate-worktree
+	@bash scripts/gate-transcript --worktree "$(GATE_WORKTREE)" --tmpdir "$(GATE_TMPDIR)" $(if $(GATE_SUFFIX),--suffix "$(GATE_SUFFIX)",)
 
 # ── The bridge crate's Rust suites ─────────────────────────────────────────
 # A bare `cargo test` is the same peak-memory step `CARGO_JOBS` caps for

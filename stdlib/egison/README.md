@@ -84,6 +84,7 @@ generic [R: Region]
 function advance(cursor: &![Cursor, R]): Verdict;
 
 function finish(cursor: Cursor): Unit;
+function finishKeeping(cursor: Cursor): Target;   -- hand the target back, no release
 
 function firstRow(...): Option[Pair];
 function firstRowWith(...same arguments..., strategy: SearchStrategy): Option[Pair];
@@ -170,7 +171,10 @@ never reports `Done`, so the caller bounds demand by row count exactly as for
 `startStream`.
 
 - `start` consumes the target (for the list/multiset rules) and `finish`
-  consumes the cursor; the cursor releases the buffer in `finish`. Calling
+  consumes the cursor; the cursor releases the buffer in `finish`.
+  `finishKeeping` is the same close without the release, returning the target
+  so a caller can scan the same source again (the benchmark harness uses it to
+  time a repeated scan with the input built once). Calling
   `finish` twice, or using the cursor after it, is a linearity error and is
   pinned by `test-programs/suites/040-egison/`.
 - `advance` returns `Found`, `Done`, or `Limit`; a `Limit` is not an empty

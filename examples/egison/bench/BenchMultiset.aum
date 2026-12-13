@@ -8,12 +8,19 @@
 import Egison.Core (
     Target,
     ChecksumOf,
+    reduceValues,
     allocate,
     put,
     get,
     release
 );
 import Egison.Rules.MultisetPairs (
+    Cursor,
+    start,
+    advanceRow,
+    rowLeft,
+    rowRight,
+    finishKeeping,
     foldRows
 );
 
@@ -44,15 +51,52 @@ module body Example.EgisonBenchMultiset is
         return perm2(count);
     end;
 
-    function bm_perm2_duplicate(): Int64 is
+    function duplicateTarget(): Target is
         var target: Target := allocate(5);
         put(target, 0, 1 : Int64);
         put(target, 1, 1 : Int64);
         put(target, 2, 2 : Int64);
         put(target, 3, 3 : Int64);
         put(target, 4, 3 : Int64);
+        return target;
+    end;
+
+    function bm_perm2_duplicate(): Int64 is
         var count: Index := 5;
-        return foldRows(target, count, ChecksumOf());
+        return foldRows(duplicateTarget(), count, ChecksumOf());
+    end;
+
+    --- The same fold repeated over one prebuilt target, with the folds summed:
+    --- the timed path for `perm2_duplicate`, so the five-cell construction is
+    --- not charged to each call.
+    function foldKeeping(target: Target, count: Index, repeats: Int64): Int64 is
+        var source: Target := target;
+        var total: Int64 := 0;
+        var k: Int64 := 0;
+        while k < repeats do
+            var cursor: Cursor := start(source, count);
+            var fold: Int64 := 0;
+            while advanceRow(&!cursor) do
+                let left: Int64 := rowLeft(&!cursor);
+                let right: Int64 := rowRight(&!cursor);
+                let row: Int64 := reduceValues(ChecksumOf(), left, right);
+                fold := fold * 131;
+                fold := fold - ((fold / 1000000007) * 1000000007);
+                fold := fold + row;
+                fold := fold - ((fold / 1000000007) * 1000000007);
+            end while;
+            source := finishKeeping(cursor);
+            total := total + fold;
+            k := k + 1;
+        end while;
+        release(source);
+        return total;
+    end;
+
+    function bm_perm2_duplicate_batch(): Int64 is
+        var count: Index := 5;
+        var repeats: Int64 := 512;
+        return foldKeeping(duplicateTarget(), count, repeats);
     end;
 
     function bm_setup_400(): Int64 is

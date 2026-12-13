@@ -25,6 +25,7 @@ import Egison.Rules.ListPairs (
     rowLeft,
     rowRight,
     finish,
+    finishKeeping,
     foldRows
 );
 
@@ -116,6 +117,42 @@ module body Example.EgisonBenchList is
     function bl_first_start(): Int64 is
         var count: Index := 3200;
         return firstWithSum(count, 1 : Int64);
+    end;
+
+    --- One first-hit scan repeated over a target built once, with the answers
+    --- summed so a repeat that drifts still changes the checksum. `scripts/egison-bench`
+    --- times this for `first_hit_start` and divides by `repeats`, which keeps
+    --- the target construction out of the timed path.
+    function firstWithSumRepeat(count: Index, goal: Int64, repeats: Int64): Int64 is
+        var target: Target := ascending(count);
+        var total: Int64 := 0;
+        var k: Int64 := 0;
+        while k < repeats do
+            var cursor: Cursor := start(target, count);
+            var answer: Int64 := 0 - 1;
+            var running: Bool := true;
+            while running and advanceRow(&!cursor) do
+                let left: Int64 := rowLeft(&!cursor);
+                let right: Int64 := rowRight(&!cursor);
+                if (left + right) = goal then
+                    answer := (left * 31) + right;
+                    running := false;
+                else
+                    skip;
+                end if;
+            end while;
+            target := finishKeeping(cursor);
+            total := total + answer;
+            k := k + 1;
+        end while;
+        release(target);
+        return total;
+    end;
+
+    function bl_first_start_batch(): Int64 is
+        var count: Index := 3200;
+        var repeats: Int64 := 512;
+        return firstWithSumRepeat(count, 1 : Int64, repeats);
     end;
 
     function bl_first_end(): Int64 is

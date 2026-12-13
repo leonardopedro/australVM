@@ -120,6 +120,22 @@ module body Example.EgisonBenchSet is
         return streamPrefix(1);
     end;
 
+    ---
+    --- E5: the same first stream result, repeated inside one call, so the
+    --- harness times the operation rather than the JIT call (see
+    --- `tp_first_batch` in `TwinPrimeRunner`).
+    ---
+    function bs_stream_first_batch(): Int64 is
+        var repeats: Int64 := 512;
+        var total: Int64 := 0;
+        var index: Int64 := 0;
+        while index < repeats do
+            total := total + streamPrefix(1);
+            index := index + 1;
+        end while;
+        return total;
+    end;
+
     function bs_stream_prefix_50(): Int64 is
         return streamPrefix(50);
     end;

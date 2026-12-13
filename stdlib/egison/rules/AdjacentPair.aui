@@ -62,6 +62,12 @@ module Egison.Rules.AdjacentPair is
     function finish(cursor: Cursor): Unit;
 
     """
+    Close the cursor and hand its target back instead of releasing it, so a
+    caller can scan the same source again (and release it once, at the end).
+    """
+    function finishKeeping(cursor: Cursor): Target;
+
+    """
     The first row, or `None` for an empty search. Consumes the target.
     """
     function firstRow(target: Target, count: Index): Option[Pair];

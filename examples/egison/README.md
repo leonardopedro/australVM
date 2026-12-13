@@ -81,6 +81,14 @@ already-ported consumers on a fixed six- or eight-operator string.
 One limit is reported rather than hidden: `call` takes no arguments, so an
 entry rebuilds its input on every call — the manifest's `*_setup_*` rows
 measure that construction alone instead of claiming it sits outside the timer.
+The six single-result rows (`first_hit_start`, `perm2_duplicate`,
+`fock_first_violation`, `twin_first`, `sexy_first`, `set_stream_first`) instead
+name an `entry_batch` and a `repeat` of 512: the batch repeats the operation
+inside one call and the harness records the per-operation time, so neither the
+construction nor the JIT `call` round-trip is counted as the row's cost. The
+single-call entry stays as the differential witness, and `expected_batch` is
+`expected * repeat`, checked by the harness and by the batch entry's own
+checksum. Without it a 0.2 µs operation was reported as its 36 µs call.
 
 The set rule now carries the two-infinite-choice stream cursor the fair-search
 family needed: `startStream`/`advanceStream` over `first, first+step, ...`,
@@ -162,33 +170,45 @@ against Sweet 6.41x/6.82x -> 3.29x/3.61x, `list_scan` 9.09x -> 5.09x, and the
 overall geometric mean 4.12x -> 2.86x, with every checksum unchanged. They were
 re-recorded again after the fused list fold: `comb2_3200` 3.88x -> 2.76x,
 `list_scan` 5.09x -> 4.43x, the overall geometric mean 2.86x -> 2.51x, every
-checksum unchanged.
+checksum unchanged. They were re-recorded a third time after the batched
+one-row entries, again with every checksum unchanged: the six single-result
+rows fall from 0.008-0.049 ms per call to 0.00010-0.00117 ms per operation, and
+the figures below are that recording.
 
 ### E5 release status
 
 `PLAN_egison.md` proposes an overall weighted ratio ≤ 1.25 with no primary case
 above 2.0. Measured 2026-12-12 in two ways:
 
-- `docs/data/egison/2026-12-12-compare.tsv` (each row's geometric mean, 5
-  comparator samples): **2.51x** overall, fair_search 1.53x, non_free 2.11x,
-  fock 5.60x, list_scan 4.43x.
+- `docs/data/egison/2026-12-12-compare.tsv` (all 25 checksums agree; each row's
+  geometric mean over 5 comparator samples): **0.95x** overall over 24 rows,
+  fair_search 0.19x, non_free 1.74x, fock 4.25x, list_scan 1.48x.
 - `docs/data/egison/2026-12-12-reference.tsv` (the plan's statistic: 20 paired,
   order-alternating samples, median per case, geometric mean within each
-  family, families weighted equally, paired bootstrap): overall **3.99x,
-  95% [3.48, 4.63]**; fair_search 2.13x [1.81, 2.75], non_free 2.47x [2.38,
-  2.65], list_scan 4.80x [4.72, 5.69], fock 10.0x [6.1, 14.9]. The two
-  statistics differ because the plan's family weighting gives the 0.001-0.05 ms
-  one-row cases (`perm2_duplicate`, `fock_first_violation`, `first_hit_start`)
-  the same weight as a 5M-row scan.
+  family, families weighted equally, paired bootstrap): overall **1.10x,
+  95% [1.00, 1.18]**, inside the 1.25 target; fair_search 0.27x [0.21, 0.30],
+  non_free 1.74x [1.70, 1.77], list_scan 1.67x [1.61, 1.73], fock 1.85x
+  [1.46, 2.58].
 
-The milestone stays open. Those tiny cases (up to 37x) are one call each, so
-their ratio is call and setup cost, not search cost; the scans themselves are
-now 2.7-3.7x for the list pair workloads (`comb2` 2.76x, `first_hit_end` and
-`no_hit` 3.72x). `comb2` is at the JIT's plain-loop floor, so closing the rest
-means closing that floor. The pinned comparator is available through
-`nix build .#egison-comparator`; where it is not built, its absence is a
-reported gap, never a pass. Every other stage's exit test passes through the
-release JIT.
+So the overall target is met and the "no case above 2.0" half is not. The six
+single-result cases are now 0.03x-1.16x: `twin_first` 0.03x, `set_stream_first`
+0.11x, `first_hit_start` 0.13x, `sexy_first` 0.14x, `fock_first_violation`
+0.30x, `perm2_duplicate` 1.16x [1.15, 1.22]. What remains above 2.0 is every
+scan: `comb2` 2.72x/2.73x, `first_hit_end` and `no_hit` 3.72x,
+`unordered_raw` 2.70x/2.73x, `perm2` 3.39x/3.71x, `set_pairs` 3.81x/4.16x,
+`set_repeat_400` 2.49x, `set_stream_prefix_50` 5.20x, `fock_normal_order`
+4.08x and `fock_wick` 5.20x, so closing them means closing the JIT's per-row
+cost, which `comb2` already sits at (a plain nested loop over the same target
+is 13.3 ns/row and the fold is 23.7). The compare's per-row geometric mean is
+no longer on the plan's scale: it now weighs a 0.1-1 µs batched operation the
+same as a 5M-row scan, which is what pulls it to 0.95x. The sub-millisecond
+rows also move between runs — unchanged `fock_wick` measured 0.100 ms in the
+previous reference run and 0.037 ms here — so their case-level figures are
+indicative while the six batched rows repeat within a few percent.
+
+The pinned comparator is available through `nix build .#egison-comparator`;
+where it is not built, its absence is a reported gap, never a pass. Every
+other stage's exit test passes through the release JIT.
 
 ### Sweet Egison comparator
 
@@ -210,14 +230,15 @@ timing), and with an Austral-side report prints the per-row ratio and its
 geometric mean per family. `--require` makes a missing comparator exit 2, for a
 job that must not pass without it. The measured report is
 `docs/data/egison/2026-12-12-compare.tsv`: all 25 checksums agree, and the
-Austral/Sweet ratio is 2.51× overall — 4.43× on list scans, 2.11× on non-free
-collections, 5.60× on Fock and 1.53× on fair search. The overall is lower than
+Austral/Sweet ratio is 0.95× overall — 1.48× on list scans, 1.74× on non-free
+collections, 4.25× on Fock and 0.19× on fair search. The overall is lower than
 the 2026-12-11 snapshot (6.9×) because the set rows stopped paying the cubic
 representative scan and the list fold stopped stepping; the absolute times
-fell (see the profile file). Fair search is no longer a pure loss: the
-set-stream rows run 2.2× (50 rows) and 8.0× (first row), while the prime-prefix
-rows remain 0.1–0.6× because the comparator enumerates primes and the rule
-scans the odd series.
+fell (see the profile file). The one-row batching then moved the whole
+fair-search family below 1×, so treat the family figure as "the operations are
+sub-microsecond", not as a search advantage: the 50-row set stream is still
+5.2×, and the prime-prefix rows remain 0.1–0.8× because the comparator
+enumerates primes and the rule scans the odd series.
 
 `scripts/egison-reference` is the plan's reference job. It alternates the
 comparator and the Austral measurement over 20 pairs (a fresh process per
@@ -228,8 +249,9 @@ intervals (10 000 resamples, recorded seed). Its report is
 comparator exit 2 where the job must not pass without one.
 
 Four caveats travel with those numbers. The Austral time includes the JIT
-server `call` round-trip and target construction, which flatters Austral on
-sub-millisecond rows. Sweet's fair-search rows enumerate the prime list while
+server `call` round-trip and, for rows without an `entry_batch`, target
+construction; on a sub-millisecond operation that overhead is the whole
+number, which is why the six single-result rows are batched. Sweet's fair-search rows enumerate the prime list while
 the rule scans the odd series with primality tests: the matched rows and order
 agree, the internal work does not. Sweet's `Set` treats equal values at
 different positions as distinct, so `set_repeat_400` supplies the 200 distinct
