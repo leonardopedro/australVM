@@ -22,7 +22,10 @@
 # gate runs at 1663–1745 s each (709–725 s of each in `W2/W5/W6`), so 2700 s is
 # 1.55x the slowest measured case, and 2400 s was too tight on the runner rather than saving a stall —
 # run 49000688847 (2026-12-12) killed `pinned-export-gap` at 2400 s under `-j 4`,
-# where four concurrent gate runs were the cost. A timeout now prints its bound,
+# where four concurrent gate runs were the cost. Each half also pays one
+# unperturbed baseline gate run (`scripts/gate-baseline`, ~28 min) before its
+# cases, which turns a red tree into one named verdict instead of letting every
+# case inherit it. A timeout now prints its bound,
 # the elapsed clock it died at and the section the gate was inside. The case
 # bound was 900 s and cut healthy runs: run 48477893319
 # (2026-12-10) failed 13 cases with "produced no summary line" after the same
@@ -192,7 +195,7 @@ jobs:
           {
             printf '### drift-controls (parallel half)\n\n```\n'
             printf '%s\n' "$out" \
-              | grep -E '^(w3-drift-controls: |timing: |slowest sections across the sweep|  +[0-9]+s  )' || true
+              | grep -E '^(baseline: |w3-drift-controls: |timing: |slowest sections across the sweep|  +[0-9]+s  )' || true
             printf '```\n'
           } >>"$GITHUB_STEP_SUMMARY"
           if [ $status -ne 0 ]; then

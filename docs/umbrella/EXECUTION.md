@@ -5181,7 +5181,11 @@ model, the w3 cases and the read-only controls) under the measured 310 min step
 cap, and `drift-serial` is the three tree-moving controls that
 `make test-drift-serial` runs — `w5-resample-drift-control`,
 `obj-drift-control` and `subst-obligation-drift-control` — under 150 min, which
-its first row now measures: 3807 s green (run `49000688847`).
+its first row now measures: 3807 s green (run `49000688847`). It now opens with
+the same `scripts/gate-baseline` guard as the parallel half, so a red tree stops
+all three at one named verdict; the 3807 s row predates that gate run, so the
+first measurement with it adds one unperturbed gate (~28 min, still well inside
+the cap).
 They share no `needs`, so they run concurrently and neither can starve the other; the read-only half's
 twice-measured reds (18194 s and 13373 s) are what a single job made the serial
 half pay for. Each job builds its own bridge (~20 min) and writes its own row to
