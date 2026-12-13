@@ -556,6 +556,13 @@ jobs:
       - name: the census selftest pins its counts, exit statuses and annotation
         run: bash scripts/check-census-selftest
 
+      # The TODO-ledger gate was hand-run until now: it needs only grep, and its
+      # absence from CI meant an unledgered marker could land on master and stay
+      # there. Its own scan is what decides, so the step is the gate verbatim —
+      # no `|| true`, because a marker in an unledgered file is the finding.
+      - name: every code marker sits in a ledgered file
+        run: bash scripts/check-todo-ledger
+
   # ── Cranelift JIT + safestos integration stack ────────────────────
   # H1 (PLAN_HARNESS): maintenance-invariant gate. Requires the sibling
   # unfer checkout (the gate cross-checks the symbol census against unfer_ffi).
