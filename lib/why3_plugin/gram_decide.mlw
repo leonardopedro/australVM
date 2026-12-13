@@ -1,0 +1,83 @@
+(*
+  UL7b.4 — the `decideGram` anchor port (PLAN_ULTRAFINITIST_LIQUID_COMPILER.md).
+
+  The contract being ported is A3's `decideGram`: `decide_gram` in
+  `../unfer/prob_kernel/src/usmk.rs` and its OCaml leg
+  `lib/liquid/GramDecide.ml`, which decide `G ⪰ 0 ∧ rank G ≤ R` for a symmetric
+  rational Gram matrix by LDLᵀ — pivots in order, a negative pivot a refusal
+  (`NotPsd at i`), a positive pivot with rank above `R` a refusal
+  (`RankExceeded`). This is the matrix the reduced SIRK system is evolved with,
+  and `H_proj = W† H_raw W` is only a certificate when it is positive
+  semidefinite on the subspace.
+
+  Why3 has no rationals and the fragment has no loops, divisions or dynamic
+  matrices, so this port states the *same decision* on the smallest instance
+  where the decision is not trivial, and in the integer form the .mlw can
+  carry: `G = [[a, b], [b, d]]` written for the numerator triple of a common
+  positive denominator. Scaling a matrix by a positive constant does not move
+  any minor's sign, so `psd` and `rank` below are the rational decision, and
+  LDLᵀ on a `2 × 2` is exactly the two principal minors:
+
+    - `a = b = d = 0`            rank 0
+    - `a > 0 ∧ a·d − b² > 0`     rank 2 (both pivots positive)
+    - `a > 0 ∧ a·d − b² = 0`     rank 1 (second pivot vanishes)
+    - `a = 0 ∧ b = 0 ∧ d > 0`    rank 1 (the mirror of the case above)
+    - otherwise                  not positive semidefinite — refused
+
+  `a·d − b²` is cross-multiplied: the second pivot of rational LDLᵀ is
+  `(a·d − b²)/a`, and only its sign is asked for, so nothing divides. The
+  `(unit, string) result` carrier the OCaml leg returns is not in this
+  fragment (a `string` payload is not a carrier the net agent lowers); the
+  guard decides the same thing as a `Bool`, and each refusal is a `False`.
+
+  Verify and extract with the Why3 toolchain (see `unfer_ocaml.drv` in this
+  directory — the stock `ocaml64` driver maps Why3 int to Zarith Z.t):
+    why3 prove -P alt-ergo gram_decide.mlw
+    why3 extract -D unfer_ocaml.drv gram_decide.mlw -o gram_decide.ml
+
+  `lib/gram_decide.ml` is the byte-for-byte extraction of this file:
+  `scripts/check-why3-extraction-pins` re-extracts it and refuses a byte of
+  drift. Do not edit the `.ml` by hand — edit this spec.
+*)
+
+module GramDecide
+  use int.Int
+
+  (* A1 no-wrap band, copied from `a1_no_wrap.mlw` (the template this file is
+     held to by `scripts/check-why3-a1-range`); the literal is 2^62 and the
+     check requires it to stay that. *)
+  constant a1_bound : int = 4611686018427387904
+  predicate in_band (v: int) = - a1_bound < v < a1_bound
+
+  (* `GramDecide.decide`'s answer, as a predicate: positive semidefinite, by the
+     two principal minors of the scaled integer form. *)
+  predicate psd (a b d: int) =
+       (a = 0 /\ b = 0 /\ d = 0)
+    \/ (0 < a /\ 0 <= a * d - b * b)
+    \/ (0 < d /\ 0 <= a * d - b * b)
+
+  (* The rank LDLᵀ derives — the number of positive pivots. Only asked for when
+     `psd` holds. *)
+  function rank (a b d: int) : int =
+    if a = 0 /\ b = 0 /\ d = 0 then 0
+    else if 0 < a * d - b * b then 2
+    else 1
+
+  (* `decideGram G R`: the decision, in the branch order of the LDLᵀ pivots.
+
+     The second branch needs `0 < a` on top of the positive second pivot: a
+     negative definite matrix has `a·d − b² > 0` too (`a = d = −1, b = 0`
+     gives `1`), and it is the *first* pivot that says which side of zero the
+     form is on. The third branch is the rank-1 case, where the second pivot
+     vanishes and the form is decided by whichever diagonal entry is positive. *)
+  let gram_decide (a: int) (b: int) (d: int) (bound: int) : bool
+    requires { in_band a /\ in_band b /\ in_band d /\ in_band bound }
+    requires { in_band (a * d) }
+    requires { in_band (b * b) }
+    requires { in_band (a * d - b * b) }
+    ensures { result = True <-> psd a b d /\ rank a b d <= bound }
+  = if a = 0 && b = 0 && d = 0 then 0 <= bound
+    else if 0 < a && 0 < a * d - b * b then 1 < bound
+    else if 0 <= a * d - b * b && (0 < a || (b = 0 && 0 < d)) then 0 < bound
+    else false
+end
