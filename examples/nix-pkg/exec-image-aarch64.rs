@@ -46,27 +46,38 @@
 //! with `--stubs`, so the caller passes exactly those addresses to
 //! `avm-pkg load --resolve` instead of hard-coding them in a second place:
 //!
+//! A Float64 cell imports the bridge's remote names instead:
+//! `au_f64_add`/`_subtract`/`_multiply`/`_divide` for arithmetic and
+//! `au_f64_lt`/`_le`/`_gt`/`_ge`/`_eq`/`_ne` for comparisons
+//! (`Compiler_cps.float_arith_call` and `float_compare_call`), with the value
+//! being the IEEE bit pattern in one word. The table names those spellings, not
+//! `au_fadd`: the symbol a built cell carries is what `--resolve` has to supply,
+//! or the loader refuses the link.
+//!
 //! ```text
 //! Austral.Pervasive::trappingAdd=0x20000000
-//! Austral.Pervasive::trappingSubtract=0x20000010
-//! Austral.Pervasive::trappingMultiply=0x20000020
-//! __if_expr=0x20000030
+//! Austral.Pervasive::trappingSubtract=0x20000040
+//! Austral.Pervasive::trappingMultiply=0x20000080
+//! __if_expr=0x200000c0
+//! au_f64_multiply=0x20000180
+//! au_f64_gt=0x20000280
 //! ```
 //!
 //! The stubs are hand-encoded (the executor is compiled with plain `rustc` and
 //! has no assembler): each starts with `bti c`, so the page can be mapped
-//! `PROT_BTI` when the cell's own text is. **They do not trap**, so an arithmetic
-//! helper reached out of range would wrap instead of stopping the process.
+//! `PROT_BTI` when the cell's own text is. The three integer arithmetic stubs
+//! trap on signed overflow (`brk #1`, so the process dies of `SIGTRAP` instead
+//! of wrapping); the float stubs do not — IEEE arithmetic has no overflow trap
+//! and the bridge's own `f64` helpers wrap to ±∞ the same way.
 //!
 //! What the stubs are worth is measured, not assumed: without the table the
 //! loader refuses such a cell outright (`unresolved symbol ...`), so the table is
-//! what makes it executable; and replacing `__if_expr`'s body changes the
-//! executed value, so that helper *is* entered. The three arithmetic stubs were
-//! not observed to be entered — the lowering's guarded fast path computes in
-//! range inline, and an intentionally overflowing cell wrapped to `-2^63` with
-//! the stub bodies changed as well. They are a link-time requirement for these
-//! cells, and their overflow behaviour is this executor's gap, not a property of
-//! the cells.
+//! what makes it executable; a zero-argument cell folds its arithmetic inline,
+//! so `--selftest SYMBOL A B` calls each entry directly and the trap on overflow
+//! is an observation (`SIGTRAP`) rather than a claim about machine code nobody
+//! executed. `scripts/check-synthesis-verify` drives both, and its Float64
+//! candidate is executed with `au_f64_multiply`/`au_f64_gt` resolved from this
+//! table.
 //!
 //! AArch64-linux only. Compile with plain `rustc` (no cargo, no deps).
 
@@ -97,8 +108,46 @@ const STUB_BASE: u64 = 0x2000_0000;
 const FMOV_D0_X0: u32 = 0x9e670000;
 const FMOV_D1_X1: u32 = 0x9e670021;
 const FMOV_X0_D0: u32 = 0x9e660000;
+/// `fcmp d0, d1` — sets N/Z/C/V the way the ordered/unordered conditions below
+/// expect (an unordered pair sets N=0, Z=0, C=1, V=1).
+const FCMP_D0_D1: u32 = 0x1e612000;
 
-const STUBS: [(&str, u64, [u32; 8]); 8] = [
+/// `cset x0, <cond>` — `csinc x0, xzr, xzr, <!cond>`, so the value is 1 exactly
+/// when the condition holds and 0 otherwise (the Bool word the CPS ABI wants).
+const fn cset(cond: u32) -> u32 {
+    0x9a9f07e0 | ((cond ^ 1) << 12)
+}
+
+// The AArch64 condition codes the float comparisons use. `mi`/`ls`/`gt`/`ge`
+// are the *ordered* forms: an unordered (NaN) pair sets V, which makes each of
+// them false, exactly as the bridge's Rust `f64` comparisons behave.
+const COND_EQ: u32 = 0x0;
+const COND_NE: u32 = 0x1;
+const COND_MI: u32 = 0x4;
+const COND_LS: u32 = 0x9;
+const COND_GE: u32 = 0xA;
+const COND_GT: u32 = 0xC;
+
+/// One float comparison stub: compare the two IEEE patterns as doubles, then
+/// materialise the ordered condition as 0/1 in x0.
+const fn fcmp_stub(cond: u32) -> [u32; 8] {
+    [
+        0xd503245f,
+        FMOV_D0_X0,
+        FMOV_D1_X1,
+        FCMP_D0_D1,
+        cset(cond),
+        0xd65f03c0,
+        0,
+        0,
+    ]
+}
+
+// A cell that does float arithmetic imports the bridge's remote names
+// (`Compiler_cps.float_arith_call` / `float_compare_call`), not `au_fadd`: the
+// `au_f64_*` spelling is what a built cell carries, so it is what the table has
+// to name or the loader refuses the link (`unresolved symbol`).
+const STUBS: [(&str, u64, [u32; 8]); 14] = [
     // adds x0, x0, x1; b.vs trap; ret; brk #1
     (
         "Austral.Pervasive::trappingAdd",
@@ -133,7 +182,7 @@ const STUBS: [(&str, u64, [u32; 8]); 8] = [
     ),
     // fadd d0, d0, d1
     (
-        "au_fadd",
+        "au_f64_add",
         0x100,
         [
             0xd503245f, FMOV_D0_X0, FMOV_D1_X1, 0x1e612800, FMOV_X0_D0, 0xd65f03c0, 0, 0,
@@ -141,7 +190,7 @@ const STUBS: [(&str, u64, [u32; 8]); 8] = [
     ),
     // fsub d0, d0, d1
     (
-        "au_fsub",
+        "au_f64_subtract",
         0x140,
         [
             0xd503245f, FMOV_D0_X0, FMOV_D1_X1, 0x1e613800, FMOV_X0_D0, 0xd65f03c0, 0, 0,
@@ -149,7 +198,7 @@ const STUBS: [(&str, u64, [u32; 8]); 8] = [
     ),
     // fmul d0, d0, d1
     (
-        "au_fmul",
+        "au_f64_multiply",
         0x180,
         [
             0xd503245f, FMOV_D0_X0, FMOV_D1_X1, 0x1e610800, FMOV_X0_D0, 0xd65f03c0, 0, 0,
@@ -157,12 +206,19 @@ const STUBS: [(&str, u64, [u32; 8]); 8] = [
     ),
     // fdiv d0, d0, d1
     (
-        "au_fdiv",
+        "au_f64_divide",
         0x1C0,
         [
             0xd503245f, FMOV_D0_X0, FMOV_D1_X1, 0x1e611800, FMOV_X0_D0, 0xd65f03c0, 0, 0,
         ],
     ),
+    // The six ordered comparisons the CPS front lowers `< <= > >= = <>` to.
+    ("au_f64_lt", 0x200, fcmp_stub(COND_MI)),
+    ("au_f64_le", 0x240, fcmp_stub(COND_LS)),
+    ("au_f64_gt", 0x280, fcmp_stub(COND_GT)),
+    ("au_f64_ge", 0x2C0, fcmp_stub(COND_GE)),
+    ("au_f64_eq", 0x300, fcmp_stub(COND_EQ)),
+    ("au_f64_ne", 0x340, fcmp_stub(COND_NE)),
 ];
 
 /// The table `--resolve` wants, as `SYMBOL=0xADDR` lines.

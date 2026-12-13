@@ -101,6 +101,9 @@ TMPDIR="$tmpdir" nix develop "git+file://$worktree#$shell" -c \
     bash -c 'cd "$1" && bash scripts/verify-invariants' gate-transcript "$worktree" >"$log" 2>&1
 rc=$?
 echo "EXIT:$rc" >>"$log"
+# A sub-gate that colors a refusal would put escape bytes in the transcript and
+# in the row's gap list; the log is read as text, so the colors are dropped.
+sed -i -E 's/\x1b\[[0-9;]*[A-Za-z]//g' "$log"
 
 # The run has to name the tree it measured: several checks print absolute
 # repository paths, and a transcript with none of them is a run whose repository
