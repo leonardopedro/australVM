@@ -5149,8 +5149,10 @@ counts its two `PC11` checks as failed (the sub-log's own `[FAIL] PC11: cited
 artifact …` line is echoed, not counted) and the all-`mm0` citation sweep fails
 the W9.3 projection check on the same file. All three are the tree's, not the
 runner's: the pin is checked with `sha256sum` against a committed file, and no
-missing toolchain produces it. `0fd44ab02` re-pins the digest, which is why a
-gate at that commit or later is green. The `4 failed` in the tail's `gate:`
+missing toolchain produces it. `0fd44ab02` re-pins the digest; the re-run
+recorded at `docs/data/gate/2026-12-13-ocaml-shell-green.log` (`325 passed, 11
+explained gap(s), 0 failed`) is the green measurement, with the red row's three
+failures reading `[pass]`. The `4 failed` in the tail's `gate:`
 lines is therefore not a four-check baseline: the same-rev CI job counts three,
 and those lines are case runs (the three tree failures plus that case's own
 drift, where it adds one), while the emitter case's `6 failed` is the same three
