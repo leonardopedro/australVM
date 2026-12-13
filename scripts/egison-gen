@@ -131,7 +131,7 @@ module Egison.Rules.{module} is
     function advance(cursor: &![Cursor, R]): Verdict;
 
     function finish(cursor: Cursor): Unit;
-
+{finish_keeping_signature}
     """
     The first row, or `None` for an empty search. Consumes the target.
     """
@@ -261,6 +261,11 @@ module body Egison.Rules.{module} is
         return nil;
     end;
 
+    function finishKeeping(cursor: Cursor): Target is
+        let {{ target: Target, count: Index, position: Index, inner: Index, strategy: SearchStrategy{finish_fields}, left: Int64, right: Int64 }} := cursor;{finish_release}
+        return target;
+    end;
+
     function firstRow(target: Target, count: Index): Option[Pair] is
         return firstRowWith(target, count, DepthFirst());
     end;
@@ -302,6 +307,16 @@ module body Egison.Rules.{module} is
 {stream_impl}
 end module body.
 """
+
+# Only a rule whose cursor owns a target can hand one back; the unordered pair's
+# cursor is the (first, second) pair itself, so its interface omits this.
+FINISH_KEEPING_SIGNATURE = '''
+    """
+    Close the cursor and hand its target back instead of releasing it, so a
+    caller can scan the same source again (and release it once, at the end).
+    """
+    function finishKeeping(cursor: Cursor): Target;
+'''
 
 PAIR_IMPL = """import Egison.Core (
     Target,
@@ -1388,6 +1403,7 @@ def render(rule):
             producer_signatures="",
             producer_fold_signature="",
             stream_signatures="",
+            finish_keeping_signature="",
             open_signature="function start(firstValue: Int64, secondValue: Int64, filter: FilterMode): Cursor;",
             with_args="firstValue: Int64, secondValue: Int64, filter: FilterMode",
             first_args="firstValue: Int64, secondValue: Int64, filter: FilterMode",
@@ -1450,6 +1466,7 @@ def render(rule):
         stream_signatures=(
             LIST_PAIRS_STREAM_SIGNATURES if template == "list_pairs" else ""
         ),
+        finish_keeping_signature=FINISH_KEEPING_SIGNATURE,
         open_signature="function start(target: Target, count: Index): Cursor;",
         with_args="target: Target, count: Index",
         first_args="target: Target, count: Index",
@@ -1533,6 +1550,7 @@ def render_set(rule, module, header, params):
         producer_signatures=PRODUCER_SIGNATURES,
         producer_fold_signature=PRODUCER_FOLD_SIGNATURE,
         stream_signatures=SET_STREAM_SIGNATURES,
+        finish_keeping_signature=FINISH_KEEPING_SIGNATURE,
         open_signature="function start(target: Target, count: Index): Cursor;",
         with_args="target: Target, count: Index",
         first_args="target: Target, count: Index",

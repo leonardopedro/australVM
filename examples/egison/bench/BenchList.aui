@@ -23,6 +23,10 @@ module Example.EgisonBenchList is
     --- First-hit scans: stop at the first pair whose values sum to the goal.
     function bl_first_start(): Int64;
     function bl_first_end(): Int64;
+
+    --- `bl_first_start` repeated over one prebuilt target (the timed path for
+    --- the one-row case, so target construction is outside the timer).
+    function bl_first_start_batch(): Int64;
     function bl_none(): Int64;
 
     --- Unordered pairs before caller-side deduplication, over repeated values

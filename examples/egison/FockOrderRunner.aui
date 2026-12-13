@@ -5,4 +5,8 @@ module Example.EgisonFockOrderRunner is
     function fo_empty(): Int64;
     function fo_bench_order(): Int64;
     function fo_bench_first(): Int64;
+
+    --- `fo_bench_first` repeated over one prebuilt string (the timed path for
+    --- the one-row case).
+    function fo_bench_first_batch(): Int64;
 end module.

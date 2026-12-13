@@ -14,5 +14,6 @@ module Example.EgisonBenchSet is
 
     --- The two-infinite-choice set workload over the unbounded series.
     function bs_stream_first(): Int64;
+    function bs_stream_first_batch(): Int64;
     function bs_stream_prefix_50(): Int64;
 end module.

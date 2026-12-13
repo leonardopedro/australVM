@@ -115,6 +115,21 @@ module body Example.EgisonSexyPrimeRunner is
         return answer;
     end;
 
+    ---
+    --- E5: the same first result, repeated inside one call, so the harness can
+    --- time the operation instead of the JIT call (see `tp_first_batch`).
+    ---
+    function sp_first_batch(): Int64 is
+        var repeats: Int64 := 512;
+        var total: Int64 := 0;
+        var index: Int64 := 0;
+        while index < repeats do
+            total := total + sp_first();
+            index := index + 1;
+        end while;
+        return total;
+    end;
+
     function sp_prefix_bfs(): Int64 is
         return SexyPrefix(BreadthFirst(), 9);
     end;

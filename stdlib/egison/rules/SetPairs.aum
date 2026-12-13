@@ -167,6 +167,12 @@ module body Egison.Rules.SetPairs is
         return nil;
     end;
 
+    function finishKeeping(cursor: Cursor): Target is
+        let { target: Target, count: Index, position: Index, inner: Index, strategy: SearchStrategy, reps: Target, repCount: Index, left: Int64, right: Int64 } := cursor;
+        release(reps);
+        return target;
+    end;
+
     function firstRow(target: Target, count: Index): Option[Pair] is
         return firstRowWith(target, count, DepthFirst());
     end;
