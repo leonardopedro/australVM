@@ -611,6 +611,14 @@ chain-pair:
 # `avm-nvlaunch`, so the device-launch binary is built here too (`nvidia` is a
 # dlopen path, no CUDA toolkit needed at build time).
 #
+# `avm-gpu` carries `--features device` because without it `avm-gpu run` answers
+# "device execution is not built into this crate" and `G16b device` can never
+# run, whatever the host has; with it the dispatch is attempted and the gap (if
+# any) names why — measured 2026-12-13 on the aarch64 host here, the message
+# moved from "feature `device`, G10" to "no adapter: … vulkan drivers/libraries
+# could not be loaded", i.e. the shell's missing loader rather than the build.
+# It costs about a minute of cargo and leaves the CPU/profile checks unchanged.
+#
 # The links go *beside* the worktree, not inside it: `safestos/cranelift`
 # resolves its path dependencies as `../../../unfer` and `../../../dynamic-arctic`,
 # so from `<parent>/australVM` the sibling must sit at `<parent>/unfer`. A link
@@ -647,7 +655,7 @@ gate-worktree:
 	  make -C "$$wt" bridge; \
 	  make -C "$$wt" all; \
 	  ( cd "$$wt/safestos/pkg" && cargo build -p avm-exec --bin lfi-verify ); \
-	  ( cd "$$wt/safestos/gpu" && cargo build --release --bin avm-gpu && \
+	  ( cd "$$wt/safestos/gpu" && cargo build --release --features device --bin avm-gpu && \
 	    cargo build --release --features nvidia --bin avm-target --bin avm-nvlaunch ); \
 	  echo "--- gate worktree ready: $$wt at $$(git -C "$$wt" rev-parse --short HEAD)"; \
 	  echo "---   bridge: $$wt/libaustral_cranelift_bridge.so"; \
