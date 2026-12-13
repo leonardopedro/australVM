@@ -595,6 +595,60 @@ chain-pair:
 	@JOBS=$(CHAIN_JOBS) bash -o pipefail -c './scripts/pkg-bootstrap-chain --work "$(CHAIN_WORK_ROOT)/work-b" 2>&1 | tee "$(CHAIN_WORK_ROOT)/chain-b.log"'
 	@nix-shell -p python3 --run 'python3 scripts/pkg-chain-report-check "$(CHAIN_WORK_ROOT)/chain.log" "$(CHAIN_WORK_ROOT)/chain-b.log" --write "$(CHAIN_WORK_ROOT)" $(CHAIN_REPORT_FLAGS)'
 
+# ── A clean worktree, prepared for a gate run ───────────────────────────────
+# A gate transcript that names a commit has to come from a tree that only holds
+# that commit, so the run is made in a detached worktree instead of the shared
+# checkout another session is editing. Preparing one by hand is four commands in
+# the wrong order for one of them to be remembered (`git worktree add`, the two
+# sibling links, `make bridge`, `make all`) plus the two Rust binaries the LFI
+# and GPU checks execute (`lfi-verify`, `avm-gpu`); forgetting the links fails
+# `make bridge` with `no matching package named 'arctic'`, and forgetting the
+# binaries turns two gate checks into setup failures that read like drift.
+#
+# The links go *beside* the worktree, not inside it: `safestos/cranelift`
+# resolves its path dependencies as `../../../unfer` and `../../../dynamic-arctic`,
+# so from `<parent>/australVM` the sibling must sit at `<parent>/unfer`. A link
+# inside the worktree gives cargo the same `no matching package` error.
+#
+# The whole recipe runs inside the flake's `ocaml` shell, because dune exists
+# only there (AGENTS.md) and so does the rust that must match this tree. It is
+# safe to re-run: an existing worktree is reused after checking it is clean —
+# never reset, since that would delete work a caller left there — and moved to
+# the requested ref. `make bridge`'s mem guard still applies; pass its knobs on
+# the command line when this host needs them (`CARGO_JOBS=1`,
+# `BRIDGE_MIN_AVAIL_GIB=4 BRIDGE_MEM_MAX_GIB=10`, measured 2026-12-12).
+GATE_WORKTREE ?= /var/tmp/avm-gate/australVM
+GATE_WORKTREE_REF ?= HEAD
+.PHONY: gate-worktree
+gate-worktree:
+	@nix develop "git+file://$(CURDIR)#ocaml" -c bash -c '\
+	  set -euo pipefail; \
+	  root="$(CURDIR)"; wt="$(GATE_WORKTREE)"; ref="$(GATE_WORKTREE_REF)"; \
+	  parent="$$(dirname "$$wt")"; \
+	  if [ -e "$$wt/.git" ]; then \
+	    if [ -n "$$(git -C "$$wt" status --porcelain)" ]; then \
+	      echo "error: $$wt holds uncommitted work; refusing to reuse it as a gate worktree." >&2; \
+	      echo "       Move that work out first (the recipe never resets a worktree)." >&2; \
+	      exit 1; \
+	    fi; \
+	    git -C "$$wt" checkout --detach "$$(git -C "$$root" rev-parse "$$ref")"; \
+	  else \
+	    mkdir -p "$$parent"; \
+	    git -C "$$root" worktree add --detach "$$wt" "$$ref"; \
+	  fi; \
+	  ln -sfn "$$root/../unfer" "$$parent/unfer"; \
+	  ln -sfn "$$root/../dynamic-arctic" "$$parent/dynamic-arctic"; \
+	  make -C "$$wt" bridge; \
+	  make -C "$$wt" all; \
+	  ( cd "$$wt/safestos/pkg" && cargo build -p avm-exec --bin lfi-verify ); \
+	  ( cd "$$wt/safestos/gpu" && cargo build ); \
+	  echo "--- gate worktree ready: $$wt at $$(git -C "$$wt" rev-parse --short HEAD)"; \
+	  echo "---   bridge: $$wt/libaustral_cranelift_bridge.so"; \
+	  echo "---   lfi-verify: $$wt/safestos/pkg/target/debug/lfi-verify"; \
+	  echo "---   avm-gpu: $$wt/safestos/gpu/target/debug/avm-gpu"; \
+	  echo "--- run the gate there:"; \
+	  echo "---   ( cd $$wt && nix develop \"git+file://$$wt#ocaml\" -c bash scripts/verify-invariants )"'
+
 # ── The bridge crate's Rust suites ─────────────────────────────────────────
 # A bare `cargo test` is the same peak-memory step `CARGO_JOBS` caps for
 # `make bridge`, only worse: it spawns one `rustc` per core *and* links the
