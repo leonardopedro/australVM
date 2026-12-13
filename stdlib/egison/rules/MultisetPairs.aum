@@ -23,7 +23,6 @@ import Egison.Core (
     isBreadthFirst,
     SumOf,
     ChecksumOf,
-    reduceValues,
     get,
     release
 );
@@ -202,14 +201,13 @@ module body Egison.Rules.MultisetPairs is
         var c: Cursor := cursor;
         var total: Int64 := 0;
         while advanceRow(&!c) do
-            let row: Int64 := reduceValues(mode, c.left, c.right);
             case mode of
                 when SumOf do
-                    total := total + row;
+                    total := total + (c.left + c.right);
                 when ChecksumOf do
                     total := total * 131;
                     total := total - ((total / 1000000007) * 1000000007);
-                    total := total + row;
+                    total := total + ((c.left * 31) + c.right);
                     total := total - ((total / 1000000007) * 1000000007);
             end case;
         end while;

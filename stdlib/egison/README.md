@@ -192,11 +192,13 @@ never reports `Done`, so the caller bounds demand by row count exactly as for
 - `foldRows` walks the depth-first order directly for the rules whose rows are
   a plain join of position ranges (`ListPairs`' `i < j`, `SetPairs` and
   `SetEvenPairs`' `reps x reps`), so a fold does not pay `advanceRow`'s call
-  and cursor stores per row. The rows and their order are unchanged (the fold
-  reads `position`/`inner` so a resumed cursor continues where it stopped),
-  breadth-first still uses `advanceRow` because its order is a different
-  traversal, and every checksum the bench freezes is unchanged. The stepping
-  API is untouched.
+  and cursor stores per row. The row itself is applied inline — the mode's
+  `left + right` or `h*131 + (left*31 + right)` — instead of a call to
+  `reduceValues`, which is kept for callers that want a row as a value. The
+  rows and their order are unchanged (the fold reads `position`/`inner` so a
+  resumed cursor continues where it stopped), breadth-first still uses
+  `advanceRow` because its order is a different traversal, and every checksum
+  the bench freezes is unchanged. The stepping API is untouched.
 - `firstRow` is the "first result only" helper and `foldRows` consumes the
   whole search. Both consume the target they are given.
 - `Cursor` is linear, so early close is explicit: stop calling `advance` and
