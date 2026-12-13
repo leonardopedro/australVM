@@ -414,9 +414,13 @@ drift-serial: | check-bridge-fresh stage-bridge
 # recursed would lose the prerequisite check on the sub-makes' behalf, so the
 # guard stays here too.
 .PHONY: drift-controls
+# The parallel half runs the baseline guard; when both halves run in one
+# invocation the serial half skips its own copy of that gate, because the tree it
+# would check is the one just measured. The standalone serial job (and
+# `make test-drift-serial`) still runs it.
 drift-controls: | check-bridge-fresh stage-bridge
 	@$(MAKE) --no-print-directory drift-parallel
-	@$(MAKE) --no-print-directory drift-serial
+	@W3_DRIFT_BASELINE=0 $(MAKE) --no-print-directory drift-serial
 
 # ── Drift controls in both shells ───────────────────────────────────────────
 # `drift-controls` runs in whatever shell it is invoked from, and one of its
