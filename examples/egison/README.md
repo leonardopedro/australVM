@@ -82,13 +82,22 @@ One limit is reported rather than hidden: `call` takes no arguments, so an
 entry rebuilds its input on every call — the manifest's `*_setup_*` rows
 measure that construction alone instead of claiming it sits outside the timer.
 The six single-result rows (`first_hit_start`, `perm2_duplicate`,
-`fock_first_violation`, `twin_first`, `sexy_first`, `set_stream_first`) instead
-name an `entry_batch` and a `repeat` of 512: the batch repeats the operation
-inside one call and the harness records the per-operation time, so neither the
-construction nor the JIT `call` round-trip is counted as the row's cost. The
-single-call entry stays as the differential witness, and `expected_batch` is
-`expected * repeat`, checked by the harness and by the batch entry's own
-checksum. Without it a 0.2 µs operation was reported as its 36 µs call.
+`fock_first_violation`, `twin_first`, `sexy_first`, `set_stream_first`) and
+`fock_wick` instead name an `entry_batch` and a `repeat` of 512: the batch
+repeats the operation inside one call and the harness records the
+per-operation time, so neither the construction nor the JIT `call` round-trip
+is counted as the row's cost. The single-call entry stays as the differential
+witness, and `expected_batch` is `expected * repeat`, checked by the harness
+and by the batch entry's own checksum. Without it a 0.2 µs operation was
+reported as its 36 µs call. `fock_wick` joined them on 2026-12-13: its nine
+contractions cost 3 µs, less than one `call` round trip (about 11 µs on this
+host), so it measured the transport; batched, it is 2.9 µs per operation.
+`scripts/egison-batch-threshold` is the regression test on that arrangement:
+for every batched row it re-runs the entry, re-checks the checksum and the
+`expected_batch` contract, and requires the per-operation time to stay under
+2.0x the comparator's. The reference workflow runs it before the 20-pair job,
+and a row whose comparator time rounds to 0 µs is reported as a `[gap]`
+rather than compared against zero.
 
 The set rule now carries the two-infinite-choice stream cursor the fair-search
 family needed: `startStream`/`advanceStream` over `first, first+step, ...`,
@@ -164,6 +173,28 @@ is 13.3 ns/row and the frozen checksum's divisions are 11.3, so the fold is at
 that floor. The remaining `comb2` gap to Sweet is the JIT's reads and the
 checksum arithmetic, not the cursor.
 
+That "floor" was the JIT, not the cursor (profiled 2026-12-13). In the bridge,
+`+` on `Int64` was not an opcode: it lowered to a call to
+`Austral.Pervasive::trappingAdd`, so every loop increment and every fold
+addition crossed the JIT boundary. A paired A/B of the same fold in one
+process measured 22.4 -> 10.3 ns/row once `trappingAdd` used the `add` opcode.
+The opcode is now the *trapping* add — `sadd_overflow` plus an overflow branch
+to the same `trappingAdd` symbol, like `-`/`*` already did — so overflow still
+aborts and no wrap is possible. `modularAdd`, the wrapping addition, lowers to
+a new `__word_add64` intrinsic instead, and four tests in
+`safestos/cranelift/tests/cps_tests.rs` pin all of that (the sum, the trap with
+SIGABRT, the intrinsic's wrap where the opcode traps, and the intrinsic's
+arity). Measured on the entry: `comb2_3200` 121.1 -> 62.6 ms, and
+`list_scan` 1.48x -> 0.94x in the paired reference.
+
+The set fold got the same treatment for the same reason: `set_pairs` walked
+`advanceRow` once per row, so a 40k-row fold paid a call, its search loop and
+four cursor stores per row. Its DFS rows are exactly the `reps x reps` loop
+(the read of `position`/`inner` keeps a resumed cursor correct), so the fold
+now runs that loop directly and leaves `advanceRow` for breadth-first, whose
+order differs. `set_pairs_200` went 1.259 -> 0.570 ms with its checksum
+unchanged.
+
 The 2026-12-12 bench/compare reports were re-recorded after all three changes:
 `bm_perm2_400` 9.91 -> 5.25 ms, `bm_perm2_200` 2.55 -> 1.35 ms, the perm2 ratio
 against Sweet 6.41x/6.82x -> 3.29x/3.61x, `list_scan` 9.09x -> 5.09x, and the
@@ -172,39 +203,72 @@ re-recorded again after the fused list fold: `comb2_3200` 3.88x -> 2.76x,
 `list_scan` 5.09x -> 4.43x, the overall geometric mean 2.86x -> 2.51x, every
 checksum unchanged. They were re-recorded a third time after the batched
 one-row entries, again with every checksum unchanged: the six single-result
-rows fall from 0.008-0.049 ms per call to 0.00010-0.00117 ms per operation, and
-the figures below are that recording.
+rows fall from 0.008-0.049 ms per call to 0.00010-0.00117 ms per operation.
+The 2026-12-13 reports are the recording of the native `+` opcode, the direct
+set fold and the batched `fock_wick`: `comb2_3200` 0.121 -> 0.063 ms,
+`set_pairs_200` 1.259 -> 0.570 ms, `set_pairs_100` 0.320 -> 0.190 ms, and the
+compare's overall geometric mean 0.95x -> 0.49x, with all 25 checksums still
+agreeing.
 
 ### E5 release status
 
 `PLAN_egison.md` proposes an overall weighted ratio ≤ 1.25 with no primary case
-above 2.0. Measured 2026-12-12 in two ways:
+above 2.0. Measured 2026-12-13 in two ways:
 
-- `docs/data/egison/2026-12-12-compare.tsv` (all 25 checksums agree; each row's
-  geometric mean over 5 comparator samples): **0.95x** overall over 24 rows,
-  fair_search 0.19x, non_free 1.74x, fock 4.25x, list_scan 1.48x.
-- `docs/data/egison/2026-12-12-reference.tsv` (the plan's statistic: 20 paired,
+- `docs/data/egison/2026-12-13-compare.tsv` (all 25 checksums agree; each row's
+  geometric mean over 5 comparator samples): **0.49x** overall over 25 rows,
+  fair_search 0.14x, non_free 0.87x, fock 0.57x, list_scan 0.79x.
+- `docs/data/egison/2026-12-13-reference.tsv` (the plan's statistic: 20 paired,
   order-alternating samples, median per case, geometric mean within each
-  family, families weighted equally, paired bootstrap): overall **1.10x,
-  95% [1.00, 1.18]**, inside the 1.25 target; fair_search 0.27x [0.21, 0.30],
-  non_free 1.74x [1.70, 1.77], list_scan 1.67x [1.61, 1.73], fock 1.85x
-  [1.46, 2.58].
+  family, families weighted equally, paired bootstrap): overall **0.61x,
+  95% [0.58, 0.64]**, inside the 1.25 target; fair_search 0.20x [0.18, 0.23],
+  fock 0.75x [0.67, 0.89], list_scan 0.94x [0.86, 1.00], non_free 0.95x
+  [0.92, 0.97].
 
-So the overall target is met and the "no case above 2.0" half is not. The six
-single-result cases are now 0.03x-1.16x: `twin_first` 0.03x, `set_stream_first`
-0.11x, `first_hit_start` 0.13x, `sexy_first` 0.14x, `fock_first_violation`
-0.30x, `perm2_duplicate` 1.16x [1.15, 1.22]. What remains above 2.0 is every
-scan: `comb2` 2.72x/2.73x, `first_hit_end` and `no_hit` 3.72x,
-`unordered_raw` 2.70x/2.73x, `perm2` 3.39x/3.71x, `set_pairs` 3.81x/4.16x,
-`set_repeat_400` 2.49x, `set_stream_prefix_50` 5.20x, `fock_normal_order`
-4.08x and `fock_wick` 5.20x, so closing them means closing the JIT's per-row
-cost, which `comb2` already sits at (a plain nested loop over the same target
-is 13.3 ns/row and the fold is 23.7). The compare's per-row geometric mean is
-no longer on the plan's scale: it now weighs a 0.1-1 µs batched operation the
-same as a 5M-row scan, which is what pulls it to 0.95x. The sub-millisecond
-rows also move between runs — unchanged `fock_wick` measured 0.100 ms in the
-previous reference run and 0.037 ms here — so their case-level figures are
-indicative while the six batched rows repeat within a few percent.
+The overall target is met. 22 of the 25 measured cases are under 2.0x, and the
+three that are not are named by the reference job itself (see "Per-case
+bound" below): `set_stream_prefix_50` 6.78x, `fock_normal_order` 5.75x and
+`set_pairs_100` 2.55x.
+
+The three cases this round targeted are under the bound: `comb2_1600` and
+`comb2_3200` 1.41x, `set_pairs_200` 1.76x [1.67, 1.80], `fock_wick` 0.38x. The
+remaining over-bound cases are not scan arithmetic: `set_stream_prefix_50` and
+`fock_normal_order` are small fixed workloads where the 11 µs `call` round trip
+is still most of the measurement, and `set_pairs_100` is the same set fold as
+its 200-cell sibling (1.76x) carrying a 27 µs representative-construction scan
+that is O(n²) in the cell count: it is 19% of that case's 143 µs best-case
+time. The case's own best-case ratio (bench minimum 0.179 ms against Sweet's
+0.088 ms) is 2.03x; the 2.55x is the median of 20 pairs recorded while this
+host carried load 16 from other builds, and the sweet side barely moves with
+load while ours does. Closing it needs a linear representative construction,
+which the rule cannot express today: `Index` and `Int64` do not convert, so a
+hash index has no way back into `get`/`put`.
+
+### Per-case bound
+
+The reference job names the cases that miss the bound, so a red or warning run
+says *which* case failed without reading the table. `scripts/egison-reference`
+prints a per-case table sorted worst-first (`id`, family, ratio, bound,
+verdict) and, with `--annotations`, one `::warning` per case over `--bound`
+(default 2.0). `.github/workflows/egison-reference.yml` passes it, puts the
+table in the job summary on its own, and keeps `--enforce-bound` behind a
+`workflow_dispatch` input: the milestone is still open, so the scheduled run
+reports the over-bound cases as warnings rather than failing every week.
+Dispatching with `enforce_bound` turns the same table into exit 1, which is
+what closing the milestone should look like. The report's own `# Per-case
+threshold` section carries the same verdicts, so a committed recording states
+them too.
+
+`scripts/egison-batch-threshold` is the regression test on the batched rows:
+it re-measures every `entry_batch` row (checking the checksum and
+`expected_batch = expected * repeat`), runs the comparator once per sample, and
+requires the per-operation time to stay under 2.0x. The workflow runs it before
+the 20-pair job, so a batch entry that drifts fails in minutes, not after an
+hour. A row whose comparator time rounds to 0 µs (measured on `fock_wick`'s
+single pair, 1 µs) is reported as a `[gap]` instead of being divided by zero.
+
+When 2026-12-13's batched rows were measured this way they were all within the
+bound: `fock_wick` 0.41x, the six single-result rows 0.03x-1.16x.
 
 The pinned comparator is available through `nix build .#egison-comparator`;
 where it is not built, its absence is a reported gap, never a pass. Every

@@ -293,4 +293,13 @@ cell is read. It needs no compiler, and there is no `--cells` to fall back on.
   supplies the meaning of the bits. The traps are observed, not assumed:
   both executors print their table with `--stubs` and call one entry with
   `--selftest SYMBOL A B [C]`, so an overflowing pair dies of `SIGTRAP`
-  (`scripts/check-synthesis-verify` in `../unfer` drives exactly that).
+  (`scripts/check-synthesis-verify` in `../unfer` drives exactly that, and also
+  runs the x86_64 page under `qemu-x86_64` — which it installs itself when the
+  host is not x86_64 — since the AArch64 host cannot run it natively). Running
+  that page is what caught the Float64 comparisons reading `xmm0`/`xmm1` before
+  loading them from the argument registers — `lt` was wrong and `le`/`ge`/`eq`/
+  `ne` only looked right on zeroed registers. A whole x86_64 cell is executed
+  the same way: `cps2cell … x86_64-unknown-linux-gnu` captures the text on this
+  host (the bridge enables Cranelift's `x86` backend for exactly that), `avm-pkg`
+  signs it, and `load --exec` runs it through a wrapper that `exec`s the
+  emulator.

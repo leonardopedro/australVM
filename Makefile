@@ -626,9 +626,12 @@ chain-pair:
 # "device execution is not built into this crate" and `G16b device` can never
 # run, whatever the host has; with it the dispatch is attempted and the gap (if
 # any) names why — measured 2026-12-13 on the aarch64 host here, the message
-# moved from "feature `device`, G10" to "no adapter: … vulkan drivers/libraries
-# could not be loaded", i.e. the shell's missing loader rather than the build.
-# It costs about a minute of cargo and leaves the CPU/profile checks unchanged.
+# moved from "feature `device`, G10" to one host-capability sentence,
+# "no GPU adapter on this host: vulkan and gl driver libraries could not be
+# loaded; metal and dx12 support is not compiled in" (wgpu's per-backend
+# verdicts regrouped in `device.rs`), i.e. the shell's missing loader rather
+# than the build. It costs about a minute of cargo and leaves the CPU/profile
+# checks unchanged.
 #
 # The links go *beside* the worktree, not inside it: `safestos/cranelift`
 # resolves its path dependencies as `../../../unfer` and `../../../dynamic-arctic`,

@@ -253,4 +253,20 @@ module body Example.EgisonFockPairsRunner is
         put(target, 5, 327 : Int64);
         return wick(target, 6);
     end;
+
+    """
+    E5: `fp_bench_wick` repeated inside one call. The 9-pair workload is
+    smaller than one JIT round trip (about 11 us), so a single call measures
+    the call and not the contraction; the manifest's `repeat` divides this
+    total back to a per-operation time.
+    """
+    function fp_bench_wick_batch(): Int64 is
+        var total: Int64 := 0;
+        var index: Index := 0;
+        while index < 512 do
+            total := total + fp_bench_wick();
+            index := index + 1;
+        end while;
+        return total;
+    end;
 end module body.

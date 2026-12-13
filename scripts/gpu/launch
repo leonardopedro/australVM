@@ -79,6 +79,27 @@ def run(cmd: list[str], env: dict | None = None) -> subprocess.CompletedProcess:
     return subprocess.run(cmd, capture_output=True, text=True, env=env)
 
 
+def unavailable_message(done: subprocess.CompletedProcess) -> str:
+    """The probe's own one-line reason, not the JSON envelope around it.
+
+    `avm-nvlaunch probe` answers exit 77 with
+    `{"status":"unavailable","message":"…"}`, and the message is already the
+    host-capability sentence (no CUDA driver library, no device, …). Printing
+    the envelope in a `[gap]` line buries that sentence in punctuation, so the
+    message is unwrapped; a probe that printed something else is quoted whole.
+    """
+    # The probe answers on stderr in the unavailable path (stdout carries the
+    # successful device description), so both streams are tried.
+    for stream in (done.stdout, done.stderr):
+        try:
+            payload = json.loads((stream or "").strip())
+        except json.JSONDecodeError:
+            continue
+        if isinstance(payload, dict) and isinstance(payload.get("message"), str):
+            return payload["message"]
+    return (done.stderr or done.stdout or "no reason reported").strip()
+
+
 def sha(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
@@ -360,8 +381,7 @@ def check(write: bool) -> int:
                    "--bin avm-nvlaunch)")
     probe = run([str(LAUNCH_BIN), "probe"])
     if probe.returncode == 77:
-        detail = probe.stderr.strip() or probe.stdout.strip()
-        return gap(f"no device or driver is available ({detail})")
+        return gap(unavailable_message(probe))
     if probe.returncode != 0:
         return fail(f"the device probe failed: {probe.stderr.strip()}")
     device = json.loads(probe.stdout)

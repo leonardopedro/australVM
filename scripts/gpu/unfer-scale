@@ -33,6 +33,7 @@ Usage:
 import argparse
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -189,8 +190,21 @@ def main() -> int:
         # 3. The integration itself.
         run_proc = run([binary, bundle])
         if run_proc.returncode == 77:
-            print(run_proc.stdout.strip() or run_proc.stderr.strip(), file=sys.stderr)
-            print("[gap] G18: no physical adapter ran the kernel", file=sys.stderr)
+            # The example exits 77 with `{"status":"gap","message":…}` and
+            # the message is the host-capability sentence (no adapter, with
+            # wgpu's per-backend verdict already regrouped). Lift that literal
+            # out rather than echoing the envelope, so the gap line is the one
+            # sentence a reader needs.
+            message = ""
+            match = re.search(r'"message"\s*:\s*("(?:[^"\\]|\\.)*")',
+                              run_proc.stdout)
+            if match:
+                try:
+                    message = json.loads(match.group(1))
+                except json.JSONDecodeError:
+                    message = ""
+            print(f"[gap] G18: {message or 'no physical adapter ran the kernel'}",
+                  file=sys.stderr)
             return 77 if args.require_hardware else 3
         if run_proc.returncode != 0:
             raise Failure(f"the unfer example failed (exit {run_proc.returncode}):\n"

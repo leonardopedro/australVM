@@ -24,7 +24,11 @@ cranelift = "0.138"
 cranelift-jit = "0.138"
 cranelift-module = "0.138"
 cranelift-native = "0.138"
-cranelift-codegen = { version = "0.138", features = ["arm64"] }
+# `x86` is here for `cps2cell ... x86_64-unknown-linux-gnu`: a cell for the
+# other host is captured on this one (and executed there, or under
+# `qemu-x86_64`), so both backends have to be compiled in. (Cranelift 0.138
+# spells this feature `x86`; there is no `x64`.)
+cranelift-codegen = { version = "0.138", features = ["arm64", "x86"] }
 cranelift-frontend = "0.138"
 # Capture backend (src/capture.rs): the Module trait's control-plane
 # parameter lives in this crate; already in the lock as a transitive dep.

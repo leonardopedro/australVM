@@ -1,0 +1,579 @@
+# PLAN_egison.md E5 reference job: paired warm ratios against the pinned comparator
+# Manifest: benchmark_manifest.json
+# Comparator: sweet-egison 0.1.2.1, GHC 9.10.3, flags -O2, sha256 25e6b27d20f31767d94fa21212db4870f490c14ebb4f0c497fe51b52ca2ca678
+# Method: 20 pairs, alternating implementation order, one process-isolated
+#   first-evaluation run each; a case's statistic is the median of its
+#   per-pair ratios, a family's the geometric mean of its case medians, and
+#   the overall figure weights the families equally. A manifest row with an
+#   `entry_batch` is timed as that many operations over one prebuilt input,
+#   recorded per operation (target construction outside the timer).
+# Interval: percentile bootstrap over pair indices, 10000 resamples, seed 20261212,
+#   the same resample applied to every case (paired).
+# Host: leo-Yoga-Slim-7-14Q8X9 aarch64, Linux-7.3.0-15-generic-aarch64-with-glibc2.44, 12 CPUs, load 1.72/2.72/4.06
+# Tree: australVM aca96ad3c-dirty, 2026-12-13; wall 1912.3 s
+
+# Raw pairs: order is the implementation that ran first in that pair.
+pair	order	id	sweet_median_us	austral_median_ms	ratio
+1	sweet	comb2_1600	11130	20.041	1.8006
+1	sweet	comb2_3200	44450	65.382	1.4709
+1	sweet	first_hit_start	2	0.000	0.1542
+1	sweet	first_hit_end	23465	46.863	1.9971
+1	sweet	no_hit	23550	47.082	1.9992
+1	sweet	unordered_raw_200	194	0.289	1.4879
+1	sweet	unordered_raw_400	723	1.077	1.4896
+1	sweet	unordered_dedup_200	3640	0.564	0.1548
+1	sweet	unordered_dedup_400	12606	1.967	0.1560
+1	sweet	perm2_200	373	0.744	1.9941
+1	sweet	perm2_400	1570	2.588	1.6484
+1	sweet	perm2_duplicate	1	0.001	0.7980
+1	sweet	set_pairs_100	88	0.180	2.0490
+1	sweet	set_pairs_200	344	0.624	1.8134
+1	sweet	set_repeat_400	555	0.682	1.2291
+1	sweet	twin_first	6	0.000	0.0415
+1	sweet	twin_prefix_50	191	0.114	0.5994
+1	sweet	sexy_first	2	0.000	0.1018
+1	sweet	sexy_prefix_50	211	0.091	0.4332
+1	sweet	sexy_prefix_128	1741	0.150	0.0859
+1	sweet	set_stream_first	2	0.000	0.0528
+1	sweet	set_stream_prefix_50	5	0.034	6.8126
+1	sweet	fock_normal_order	20	0.385	19.2502
+1	sweet	fock_first_violation	1	0.000	0.1865
+1	sweet	fock_wick	8	0.003	0.3723
+2	austral	comb2_1600	11137	15.679	1.4078
+2	austral	comb2_3200	44319	62.504	1.4103
+2	austral	first_hit_start	2	0.000	0.1259
+2	austral	first_hit_end	23523	46.750	1.9874
+2	austral	no_hit	23553	46.724	1.9838
+2	austral	unordered_raw_200	193	0.293	1.5207
+2	austral	unordered_raw_400	720	0.988	1.3719
+2	austral	unordered_dedup_200	4055	0.577	0.1423
+2	austral	unordered_dedup_400	13428	1.959	0.1459
+2	austral	perm2_200	373	0.715	1.9162
+2	austral	perm2_400	1569	2.545	1.6222
+2	austral	perm2_duplicate	1	0.001	0.7295
+2	austral	set_pairs_100	89	0.226	2.5439
+2	austral	set_pairs_200	344	0.622	1.8078
+2	austral	set_repeat_400	672	0.639	0.9516
+2	austral	twin_first	7	0.000	0.0355
+2	austral	twin_prefix_50	205	0.115	0.5600
+2	austral	sexy_first	2	0.000	0.1456
+2	austral	sexy_prefix_50	223	0.045	0.2039
+2	austral	sexy_prefix_128	1871	0.157	0.0840
+2	austral	set_stream_first	2	0.000	0.0519
+2	austral	set_stream_prefix_50	5	0.033	6.6252
+2	austral	fock_normal_order	21	0.088	4.1667
+2	austral	fock_first_violation	1	0.000	0.1856
+2	austral	fock_wick	12	0.003	0.2458
+3	sweet	comb2_1600	11124	15.706	1.4119
+3	sweet	comb2_3200	44295	62.567	1.4125
+3	sweet	first_hit_start	2	0.000	0.0526
+3	sweet	first_hit_end	23739	46.797	1.9713
+3	sweet	no_hit	23568	46.755	1.9838
+3	sweet	unordered_raw_200	189	0.346	1.8312
+3	sweet	unordered_raw_400	720	1.024	1.4225
+3	sweet	unordered_dedup_200	3482	0.594	0.1707
+3	sweet	unordered_dedup_400	12247	2.007	0.1639
+3	sweet	perm2_200	376	0.643	1.7100
+3	sweet	perm2_400	1537	2.506	1.6307
+3	sweet	perm2_duplicate	1	0.001	0.6473
+3	sweet	set_pairs_100	88	0.180	2.0478
+3	sweet	set_pairs_200	348	0.569	1.6342
+3	sweet	set_repeat_400	550	0.630	1.1458
+3	sweet	twin_first	5	0.000	0.0171
+3	sweet	twin_prefix_50	192	0.071	0.3719
+3	sweet	sexy_first	2	0.000	0.1488
+3	sweet	sexy_prefix_50	206	0.118	0.5719
+3	sweet	sexy_prefix_128	1735	0.191	0.1102
+3	sweet	set_stream_first	1	0.000	0.1027
+3	sweet	set_stream_prefix_50	5	0.034	6.7188
+3	sweet	fock_normal_order	20	0.134	6.7188
+3	sweet	fock_first_violation	0	0.000	>0
+3	sweet	fock_wick	7	0.003	0.4350
+4	austral	comb2_1600	11138	15.682	1.4080
+4	austral	comb2_3200	44349	62.497	1.4092
+4	austral	first_hit_start	2	0.000	0.0665
+4	austral	first_hit_end	23490	46.736	1.9896
+4	austral	no_hit	23540	46.755	1.9862
+4	austral	unordered_raw_200	192	0.292	1.5218
+4	austral	unordered_raw_400	718	1.026	1.4296
+4	austral	unordered_dedup_200	3630	0.584	0.1608
+4	austral	unordered_dedup_400	12715	2.003	0.1576
+4	austral	perm2_200	376	0.681	1.8102
+4	austral	perm2_400	1543	2.550	1.6527
+4	austral	perm2_duplicate	1	0.001	0.6419
+4	austral	set_pairs_100	88	0.187	2.1230
+4	austral	set_pairs_200	347	0.584	1.6836
+4	austral	set_repeat_400	551	0.676	1.2276
+4	austral	twin_first	6	0.000	0.0419
+4	austral	twin_prefix_50	189	0.154	0.8141
+4	austral	sexy_first	3	0.000	0.0908
+4	austral	sexy_prefix_50	207	0.117	0.5649
+4	austral	sexy_prefix_128	1753	0.192	0.1094
+4	austral	set_stream_first	2	0.000	0.0539
+4	austral	set_stream_prefix_50	5	0.035	6.9376
+4	austral	fock_normal_order	20	0.134	6.7189
+4	austral	fock_first_violation	1	0.000	0.1647
+4	austral	fock_wick	8	0.003	0.3800
+5	sweet	comb2_1600	11138	15.681	1.4079
+5	sweet	comb2_3200	44348	62.528	1.4099
+5	sweet	first_hit_start	2	0.000	0.0532
+5	sweet	first_hit_end	23456	46.786	1.9946
+5	sweet	no_hit	23507	46.758	1.9891
+5	sweet	unordered_raw_200	190	0.291	1.5304
+5	sweet	unordered_raw_400	716	1.027	1.4342
+5	sweet	unordered_dedup_200	3522	0.588	0.1671
+5	sweet	unordered_dedup_400	12316	2.001	0.1625
+5	sweet	perm2_200	376	0.728	1.9369
+5	sweet	perm2_400	1543	2.597	1.6828
+5	sweet	perm2_duplicate	1	0.001	0.8267
+5	sweet	set_pairs_100	88	0.227	2.5788
+5	sweet	set_pairs_200	348	0.623	1.7915
+5	sweet	set_repeat_400	549	0.634	1.1545
+5	sweet	twin_first	6	0.000	0.0137
+5	sweet	twin_prefix_50	183	0.071	0.3893
+5	sweet	sexy_first	2	0.000	0.0818
+5	sweet	sexy_prefix_50	205	0.029	0.1402
+5	sweet	sexy_prefix_128	1718	0.106	0.0617
+5	sweet	set_stream_first	1	0.000	0.1044
+5	sweet	set_stream_prefix_50	5	0.035	7.0208
+5	sweet	fock_normal_order	24	0.135	5.6185
+5	sweet	fock_first_violation	1	0.000	0.2790
+5	sweet	fock_wick	8	0.003	0.3726
+6	austral	comb2_1600	11144	15.711	1.4098
+6	austral	comb2_3200	44401	62.629	1.4105
+6	austral	first_hit_start	2	0.000	0.0353
+6	austral	first_hit_end	23524	46.838	1.9911
+6	austral	no_hit	23512	46.830	1.9917
+6	austral	unordered_raw_200	194	0.249	1.2838
+6	austral	unordered_raw_400	719	0.992	1.3800
+6	austral	unordered_dedup_200	3968	0.575	0.1449
+6	austral	unordered_dedup_400	13422	2.015	0.1501
+6	austral	perm2_200	380	0.744	1.9573
+6	austral	perm2_400	1546	2.570	1.6626
+6	austral	perm2_duplicate	1	0.001	0.7501
+6	austral	set_pairs_100	88	0.238	2.6989
+6	austral	set_pairs_200	349	0.616	1.7653
+6	austral	set_repeat_400	551	0.693	1.2579
+6	austral	twin_first	6	0.000	0.0424
+6	austral	twin_prefix_50	212	0.159	0.7520
+6	austral	sexy_first	3	0.000	0.0708
+6	austral	sexy_prefix_50	217	0.129	0.5933
+6	austral	sexy_prefix_128	1804	0.200	0.1106
+6	austral	set_stream_first	2	0.000	0.0539
+6	austral	set_stream_prefix_50	5	0.033	6.5938
+6	austral	fock_normal_order	21	0.048	2.2966
+6	austral	fock_first_violation	1	0.000	0.1917
+6	austral	fock_wick	7	0.003	0.4341
+7	sweet	comb2_1600	11151	15.786	1.4156
+7	sweet	comb2_3200	44352	62.688	1.4134
+7	sweet	first_hit_start	2	0.000	0.1337
+7	sweet	first_hit_end	23496	46.835	1.9933
+7	sweet	no_hit	23547	46.878	1.9908
+7	sweet	unordered_raw_200	193	0.291	1.5102
+7	sweet	unordered_raw_400	726	1.085	1.4951
+7	sweet	unordered_dedup_200	4085	0.493	0.1207
+7	sweet	unordered_dedup_400	13509	1.977	0.1464
+7	sweet	perm2_200	378	0.715	1.8924
+7	sweet	perm2_400	1553	2.551	1.6425
+7	sweet	perm2_duplicate	1	0.001	0.8151
+7	sweet	set_pairs_100	88	0.238	2.6989
+7	sweet	set_pairs_200	348	0.628	1.8050
+7	sweet	set_repeat_400	551	0.631	1.1451
+7	sweet	twin_first	7	0.000	0.0229
+7	sweet	twin_prefix_50	212	0.113	0.5329
+7	sweet	sexy_first	3	0.000	0.0699
+7	sweet	sexy_prefix_50	219	0.044	0.2005
+7	sweet	sexy_prefix_128	1881	0.150	0.0796
+7	sweet	set_stream_first	2	0.000	0.0528
+7	sweet	set_stream_prefix_50	5	0.035	6.9062
+7	sweet	fock_normal_order	21	0.089	4.2238
+7	sweet	fock_first_violation	1	0.000	0.2277
+7	sweet	fock_wick	8	0.003	0.3684
+8	austral	comb2_1600	11137	15.690	1.4088
+8	austral	comb2_3200	44582	62.517	1.4023
+8	austral	first_hit_start	2	0.000	0.1226
+8	austral	first_hit_end	23523	46.763	1.9880
+8	austral	no_hit	23556	46.704	1.9827
+8	austral	unordered_raw_200	188	0.298	1.5875
+8	austral	unordered_raw_400	726	1.026	1.4127
+8	austral	unordered_dedup_200	3520	0.581	0.1649
+8	austral	unordered_dedup_400	12285	1.950	0.1587
+8	austral	perm2_200	371	0.727	1.9605
+8	austral	perm2_400	1547	2.590	1.6743
+8	austral	perm2_duplicate	1	0.001	0.7190
+8	austral	set_pairs_100	88	0.227	2.5793
+8	austral	set_pairs_200	344	0.626	1.8192
+8	austral	set_repeat_400	556	0.684	1.2309
+8	austral	twin_first	6	0.000	0.0418
+8	austral	twin_prefix_50	187	0.160	0.8531
+8	austral	sexy_first	2	0.000	0.1542
+8	austral	sexy_prefix_50	206	0.074	0.3570
+8	austral	sexy_prefix_128	1724	0.108	0.0628
+8	austral	set_stream_first	2	0.000	0.0526
+8	austral	set_stream_prefix_50	5	0.010	1.9168
+8	austral	fock_normal_order	20	0.135	6.7736
+8	austral	fock_first_violation	0	0.000	>0
+8	austral	fock_wick	7	0.003	0.4349
+9	sweet	comb2_1600	11131	15.665	1.4073
+9	sweet	comb2_3200	44299	62.550	1.4120
+9	sweet	first_hit_start	1	0.000	0.1089
+9	sweet	first_hit_end	23448	46.736	1.9932
+9	sweet	no_hit	24031	46.747	1.9453
+9	sweet	unordered_raw_200	187	0.258	1.3787
+9	sweet	unordered_raw_400	723	0.985	1.3620
+9	sweet	unordered_dedup_200	3527	0.575	0.1631
+9	sweet	unordered_dedup_400	12476	2.008	0.1610
+9	sweet	perm2_200	372	0.671	1.8029
+9	sweet	perm2_400	1550	2.543	1.6407
+9	sweet	perm2_duplicate	1	0.001	0.7210
+9	sweet	set_pairs_100	88	0.226	2.5716
+9	sweet	set_pairs_200	343	0.615	1.7939
+9	sweet	set_repeat_400	557	0.635	1.1403
+9	sweet	twin_first	6	0.000	0.0413
+9	sweet	twin_prefix_50	198	0.157	0.7931
+9	sweet	sexy_first	2	0.000	0.1047
+9	sweet	sexy_prefix_50	208	0.045	0.2169
+9	sweet	sexy_prefix_128	1742	0.203	0.1167
+9	sweet	set_stream_first	2	0.000	0.0533
+9	sweet	set_stream_prefix_50	5	0.035	6.9376
+9	sweet	fock_normal_order	19	0.136	7.1383
+9	sweet	fock_first_violation	0	0.000	>0
+9	sweet	fock_wick	7	0.003	0.4248
+10	austral	comb2_1600	11181	15.719	1.4058
+10	austral	comb2_3200	44708	62.557	1.3992
+10	austral	first_hit_start	2	0.000	0.0556
+10	austral	first_hit_end	23589	46.732	1.9811
+10	austral	no_hit	23625	46.726	1.9778
+10	austral	unordered_raw_200	203	0.293	1.4417
+10	austral	unordered_raw_400	726	1.024	1.4099
+10	austral	unordered_dedup_200	3758	0.531	0.1414
+10	austral	unordered_dedup_400	12924	2.008	0.1554
+10	austral	perm2_200	377	0.636	1.6864
+10	austral	perm2_400	1589	2.506	1.5770
+10	austral	perm2_duplicate	2	0.001	0.3273
+10	austral	set_pairs_100	88	0.228	2.5918
+10	austral	set_pairs_200	344	0.571	1.6593
+10	austral	set_repeat_400	648	0.680	1.0488
+10	austral	twin_first	8	0.000	0.0159
+10	austral	twin_prefix_50	184	0.097	0.5282
+10	austral	sexy_first	4	0.000	0.0735
+10	austral	sexy_prefix_50	210	0.119	0.5682
+10	austral	sexy_prefix_128	1829	0.150	0.0822
+10	austral	set_stream_first	1	0.000	0.0711
+10	austral	set_stream_prefix_50	5	0.009	1.8750
+10	austral	fock_normal_order	22	0.070	3.1676
+10	austral	fock_first_violation	0	0.000	>0
+10	austral	fock_wick	7	0.003	0.4325
+11	sweet	comb2_1600	11185	15.610	1.3956
+11	sweet	comb2_3200	44379	62.473	1.4077
+11	sweet	first_hit_start	2	0.000	0.0542
+11	sweet	first_hit_end	23535	46.718	1.9850
+11	sweet	no_hit	23566	46.709	1.9820
+11	sweet	unordered_raw_200	192	0.296	1.5392
+11	sweet	unordered_raw_400	722	1.023	1.4169
+11	sweet	unordered_dedup_200	3781	0.578	0.1528
+11	sweet	unordered_dedup_400	12369	2.015	0.1629
+11	sweet	perm2_200	372	0.727	1.9548
+11	sweet	perm2_400	1551	2.593	1.6717
+11	sweet	perm2_duplicate	1	0.001	0.8157
+11	sweet	set_pairs_100	89	0.228	2.5650
+11	sweet	set_pairs_200	344	0.621	1.8066
+11	sweet	set_repeat_400	555	0.680	1.2245
+11	sweet	twin_first	9	0.000	0.0279
+11	sweet	twin_prefix_50	182	0.148	0.8116
+11	sweet	sexy_first	3	0.000	0.0684
+11	sweet	sexy_prefix_50	206	0.047	0.2265
+11	sweet	sexy_prefix_128	1721	0.127	0.0740
+11	sweet	set_stream_first	1	0.000	0.1132
+11	sweet	set_stream_prefix_50	5	0.036	7.2500
+11	sweet	fock_normal_order	20	0.136	6.8126
+11	sweet	fock_first_violation	0	0.000	>0
+11	sweet	fock_wick	7	0.003	0.4350
+12	austral	comb2_1600	11179	15.661	1.4009
+12	austral	comb2_3200	44623	62.512	1.4009
+12	austral	first_hit_start	2	0.000	0.1263
+12	austral	first_hit_end	23584	46.740	1.9819
+12	austral	no_hit	23622	46.714	1.9776
+12	austral	unordered_raw_200	200	0.293	1.4654
+12	austral	unordered_raw_400	728	1.025	1.4078
+12	austral	unordered_dedup_200	3728	0.586	0.1572
+12	austral	unordered_dedup_400	12665	2.011	0.1588
+12	austral	perm2_200	373	0.721	1.9337
+12	austral	perm2_400	1562	2.592	1.6593
+12	austral	perm2_duplicate	1	0.001	0.8322
+12	austral	set_pairs_100	88	0.181	2.0615
+12	austral	set_pairs_200	343	0.574	1.6741
+12	austral	set_repeat_400	554	0.639	1.1535
+12	austral	twin_first	10	0.000	0.0249
+12	austral	twin_prefix_50	182	0.074	0.4061
+12	austral	sexy_first	4	0.000	0.0742
+12	austral	sexy_prefix_50	207	0.120	0.5774
+12	austral	sexy_prefix_128	1732	0.150	0.0868
+12	austral	set_stream_first	1	0.000	0.1068
+12	austral	set_stream_prefix_50	5	0.036	7.2708
+12	austral	fock_normal_order	22	0.092	4.1857
+12	austral	fock_first_violation	1	0.000	0.1878
+12	austral	fock_wick	8	0.003	0.3803
+13	sweet	comb2_1600	11150	15.701	1.4081
+13	sweet	comb2_3200	44353	62.745	1.4147
+13	sweet	first_hit_start	2	0.000	0.0770
+13	sweet	first_hit_end	23503	47.009	2.0001
+13	sweet	no_hit	23537	47.005	1.9971
+13	sweet	unordered_raw_200	198	0.293	1.4781
+13	sweet	unordered_raw_400	734	1.026	1.3973
+13	sweet	unordered_dedup_200	3721	0.586	0.1576
+13	sweet	unordered_dedup_400	12494	2.003	0.1603
+13	sweet	perm2_200	370	0.719	1.9422
+13	sweet	perm2_400	1554	2.593	1.6683
+13	sweet	perm2_duplicate	1	0.001	0.8142
+13	sweet	set_pairs_100	88	0.227	2.5835
+13	sweet	set_pairs_200	344	0.577	1.6770
+13	sweet	set_repeat_400	556	0.635	1.1421
+13	sweet	twin_first	7	0.000	0.0357
+13	sweet	twin_prefix_50	181	0.159	0.8779
+13	sweet	sexy_first	4	0.000	0.0732
+13	sweet	sexy_prefix_50	208	0.046	0.2189
+13	sweet	sexy_prefix_128	1733	0.149	0.0862
+13	sweet	set_stream_first	2	0.000	0.0528
+13	sweet	set_stream_prefix_50	5	0.036	7.2814
+13	sweet	fock_normal_order	23	0.087	3.7772
+13	sweet	fock_first_violation	1	0.000	0.2694
+13	sweet	fock_wick	8	0.003	0.3787
+14	austral	comb2_1600	11123	15.697	1.4112
+14	austral	comb2_3200	44331	62.549	1.4110
+14	austral	first_hit_start	2	0.000	0.1271
+14	austral	first_hit_end	23530	47.774	2.0303
+14	austral	no_hit	23547	46.686	1.9827
+14	austral	unordered_raw_200	195	0.292	1.4965
+14	austral	unordered_raw_400	725	1.025	1.4134
+14	austral	unordered_dedup_200	3527	0.536	0.1519
+14	austral	unordered_dedup_400	12407	1.971	0.1589
+14	austral	perm2_200	373	0.672	1.8017
+14	austral	perm2_400	1567	2.537	1.6190
+14	austral	perm2_duplicate	1	0.001	0.7234
+14	austral	set_pairs_100	88	0.227	2.5841
+14	austral	set_pairs_200	343	0.639	1.8632
+14	austral	set_repeat_400	635	0.693	1.0915
+14	austral	twin_first	7	0.000	0.0357
+14	austral	twin_prefix_50	183	0.156	0.8504
+14	austral	sexy_first	2	0.000	0.0851
+14	austral	sexy_prefix_50	206	0.056	0.2708
+14	austral	sexy_prefix_128	1835	0.147	0.0802
+14	austral	set_stream_first	2	0.000	0.0566
+14	austral	set_stream_prefix_50	5	0.036	7.1876
+14	austral	fock_normal_order	21	0.069	3.3036
+14	austral	fock_first_violation	0	0.000	>0
+14	austral	fock_wick	8	0.003	0.3814
+15	sweet	comb2_1600	11148	15.715	1.4097
+15	sweet	comb2_3200	44293	62.581	1.4129
+15	sweet	first_hit_start	2	0.000	0.0536
+15	sweet	first_hit_end	23484	46.803	1.9930
+15	sweet	no_hit	23501	48.122	2.0476
+15	sweet	unordered_raw_200	194	0.251	1.2935
+15	sweet	unordered_raw_400	733	1.024	1.3971
+15	sweet	unordered_dedup_200	3538	0.564	0.1595
+15	sweet	unordered_dedup_400	12401	2.018	0.1627
+15	sweet	perm2_200	377	0.719	1.9083
+15	sweet	perm2_400	1614	2.591	1.6055
+15	sweet	perm2_duplicate	1	0.001	0.8133
+15	sweet	set_pairs_100	88	0.180	2.0425
+15	sweet	set_pairs_200	344	0.570	1.6575
+15	sweet	set_repeat_400	556	0.652	1.1724
+15	sweet	twin_first	8	0.000	0.0313
+15	sweet	twin_prefix_50	190	0.186	0.9786
+15	sweet	sexy_first	4	0.000	0.0735
+15	sweet	sexy_prefix_50	211	0.074	0.3517
+15	sweet	sexy_prefix_128	1748	0.112	0.0642
+15	sweet	set_stream_first	1	0.000	0.1085
+15	sweet	set_stream_prefix_50	5	0.035	7.0000
+15	sweet	fock_normal_order	21	0.070	3.3210
+15	sweet	fock_first_violation	0	0.000	>0
+15	sweet	fock_wick	7	0.003	0.4085
+16	austral	comb2_1600	11160	15.742	1.4106
+16	austral	comb2_3200	44409	62.592	1.4094
+16	austral	first_hit_start	2	0.000	0.1278
+16	austral	first_hit_end	23563	46.758	1.9844
+16	austral	no_hit	24203	46.739	1.9311
+16	austral	unordered_raw_200	197	0.292	1.4808
+16	austral	unordered_raw_400	714	1.026	1.4365
+16	austral	unordered_dedup_200	4246	0.528	0.1243
+16	austral	unordered_dedup_400	14652	1.943	0.1326
+16	austral	perm2_200	453	0.720	1.5887
+16	austral	perm2_400	1568	2.589	1.6513
+16	austral	perm2_duplicate	1	0.001	0.7787
+16	austral	set_pairs_100	98	0.140	1.4307
+16	austral	set_pairs_200	344	0.618	1.7980
+16	austral	set_repeat_400	704	0.683	0.9699
+16	austral	twin_first	6	0.001	0.1125
+16	austral	twin_prefix_50	220	0.116	0.5272
+16	austral	sexy_first	3	0.000	0.0793
+16	austral	sexy_prefix_50	226	0.032	0.1413
+16	austral	sexy_prefix_128	2024	0.106	0.0525
+16	austral	set_stream_first	3	0.000	0.0349
+16	austral	set_stream_prefix_50	6	0.035	5.7813
+16	austral	fock_normal_order	22	0.091	4.1383
+16	austral	fock_first_violation	1	0.000	0.1866
+16	austral	fock_wick	8	0.003	0.3881
+17	sweet	comb2_1600	11196	15.757	1.4074
+17	sweet	comb2_3200	44829	62.740	1.3995
+17	sweet	first_hit_start	2	0.000	0.0777
+17	sweet	first_hit_end	23658	46.830	1.9794
+17	sweet	no_hit	23662	47.948	2.0264
+17	sweet	unordered_raw_200	193	0.359	1.8604
+17	sweet	unordered_raw_400	719	1.036	1.4412
+17	sweet	unordered_dedup_200	3806	0.588	0.1546
+17	sweet	unordered_dedup_400	13692	2.020	0.1475
+17	sweet	perm2_200	383	0.725	1.8935
+17	sweet	perm2_400	1561	2.609	1.6715
+17	sweet	perm2_duplicate	2	0.001	0.4054
+17	sweet	set_pairs_100	88	0.227	2.5799
+17	sweet	set_pairs_200	350	0.617	1.7616
+17	sweet	set_repeat_400	553	0.640	1.1578
+17	sweet	twin_first	8	0.000	0.0254
+17	sweet	twin_prefix_50	230	0.096	0.4185
+17	sweet	sexy_first	3	0.000	0.1006
+17	sweet	sexy_prefix_50	227	0.125	0.5497
+17	sweet	sexy_prefix_128	1938	0.177	0.0913
+17	sweet	set_stream_first	2	0.000	0.0526
+17	sweet	set_stream_prefix_50	5	0.034	6.7502
+17	sweet	fock_normal_order	23	0.135	5.8764
+17	sweet	fock_first_violation	1	0.000	0.2783
+17	sweet	fock_wick	20	0.003	0.1471
+18	austral	comb2_1600	11141	15.786	1.4169
+18	austral	comb2_3200	44384	62.744	1.4137
+18	austral	first_hit_start	2	0.000	0.1192
+18	austral	first_hit_end	23787	46.851	1.9696
+18	austral	no_hit	23458	46.856	1.9974
+18	austral	unordered_raw_200	193	0.366	1.8942
+18	austral	unordered_raw_400	711	1.073	1.5093
+18	austral	unordered_dedup_200	3751	0.580	0.1547
+18	austral	unordered_dedup_400	12797	2.023	0.1581
+18	austral	perm2_200	380	0.832	2.1900
+18	austral	perm2_400	1543	2.980	1.9313
+18	austral	perm2_duplicate	1	0.001	0.7295
+18	austral	set_pairs_100	87	0.140	1.6110
+18	austral	set_pairs_200	343	0.530	1.5466
+18	austral	set_repeat_400	554	0.640	1.1544
+18	austral	twin_first	5	0.000	0.0246
+18	austral	twin_prefix_50	202	0.096	0.4757
+18	austral	sexy_first	2	0.000	0.0686
+18	austral	sexy_prefix_50	212	0.030	0.1437
+18	austral	sexy_prefix_128	1777	0.108	0.0610
+18	austral	set_stream_first	2	0.000	0.0522
+18	austral	set_stream_prefix_50	5	0.033	6.6876
+18	austral	fock_normal_order	21	0.133	6.3393
+18	austral	fock_first_violation	0	0.000	>0
+18	austral	fock_wick	5	0.003	0.6163
+19	sweet	comb2_1600	11169	16.244	1.4543
+19	sweet	comb2_3200	44331	64.657	1.4585
+19	sweet	first_hit_start	2	0.000	0.0621
+19	sweet	first_hit_end	23526	46.744	1.9869
+19	sweet	no_hit	23503	46.852	1.9935
+19	sweet	unordered_raw_200	192	0.351	1.8305
+19	sweet	unordered_raw_400	721	1.057	1.4661
+19	sweet	unordered_dedup_200	3795	0.492	0.1295
+19	sweet	unordered_dedup_400	12554	1.951	0.1554
+19	sweet	perm2_200	377	0.638	1.6914
+19	sweet	perm2_400	1540	2.507	1.6279
+19	sweet	perm2_duplicate	1	0.001	0.6514
+19	sweet	set_pairs_100	88	0.141	1.6016
+19	sweet	set_pairs_200	349	0.530	1.5188
+19	sweet	set_repeat_400	550	0.590	1.0719
+19	sweet	twin_first	6	0.000	0.0205
+19	sweet	twin_prefix_50	215	0.096	0.4460
+19	sweet	sexy_first	3	0.000	0.1043
+19	sweet	sexy_prefix_50	218	0.118	0.5390
+19	sweet	sexy_prefix_128	1857	0.192	0.1032
+19	sweet	set_stream_first	3	0.000	0.0237
+19	sweet	set_stream_prefix_50	5	0.009	1.8646
+19	sweet	fock_normal_order	21	0.136	6.4882
+19	sweet	fock_first_violation	1	0.000	0.2771
+19	sweet	fock_wick	8	0.003	0.3789
+20	austral	comb2_1600	11130	16.231	1.4583
+20	austral	comb2_3200	44338	64.735	1.4600
+20	austral	first_hit_start	1	0.000	0.2365
+20	austral	first_hit_end	23576	46.769	1.9837
+20	austral	no_hit	23512	46.785	1.9898
+20	austral	unordered_raw_200	191	0.302	1.5800
+20	austral	unordered_raw_400	719	1.019	1.4174
+20	austral	unordered_dedup_200	3597	0.540	0.1502
+20	austral	unordered_dedup_400	12542	1.977	0.1576
+20	austral	perm2_200	375	0.680	1.8145
+20	austral	perm2_400	1540	2.552	1.6571
+20	austral	perm2_duplicate	1	0.001	0.6436
+20	austral	set_pairs_100	87	0.141	1.6212
+20	austral	set_pairs_200	347	0.529	1.5242
+20	austral	set_repeat_400	550	0.590	1.0725
+20	austral	twin_first	6	0.000	0.0418
+20	austral	twin_prefix_50	199	0.113	0.5666
+20	austral	sexy_first	2	0.000	0.0636
+20	austral	sexy_prefix_50	206	0.030	0.1469
+20	austral	sexy_prefix_128	1729	0.114	0.0657
+20	austral	set_stream_first	1	0.000	0.0701
+20	austral	set_stream_prefix_50	5	0.010	1.9376
+20	austral	fock_normal_order	20	0.135	6.7371
+20	austral	fock_first_violation	0	0.000	>0
+20	austral	fock_wick	6	0.003	0.5070
+
+# Summary: per-case median of the paired ratios and its 95% interval
+id	family	rows	sweet_median_us	austral_median_ms	ratio_median	ci_low	ci_high
+comb2_1600	list_scan	1279200	11142	15.708	1.4092	1.4079	1.4115
+comb2_3200	list_scan	5118400	44352	62.574	1.4108	1.4093	1.4131
+first_hit_start	list_scan	1	2	0.000	0.0933	0.0589	0.1261
+first_hit_end	list_scan	1	23525	46.778	1.9877	1.9841	1.9931
+no_hit	list_scan	0	23548	46.756	1.9876	1.9827	1.9926
+unordered_raw_200	non_free	19900	193	0.293	1.5154	1.4795	1.5596
+unordered_raw_400	non_free	79800	722	1.025	1.4171	1.4088	1.4354
+unordered_dedup_200	non_free	5050	3724	0.576	0.1546	0.1475	0.1585
+unordered_dedup_400	non_free	20100	12580	2.003	0.1579	0.1554	0.1596
+perm2_200	non_free	39800	376	0.719	1.9009	1.8066	1.9396
+perm2_400	non_free	159600	1552	2.579	1.6520	1.6357	1.6655
+perm2_duplicate	non_free	20	1	0.001	0.7295	0.6852	0.8057
+set_pairs_100	non_free	10000	88	0.226	2.5545	2.0484	2.5796
+set_pairs_200	non_free	40000	344	0.616	1.7635	1.6667	1.8015
+set_repeat_400	non_free	40000	554	0.640	1.1497	1.1159	1.1651
+twin_first	fair_search	1	6	0.000	0.0334	0.0247	0.0414
+twin_prefix_50	fair_search	50	192	0.115	0.5633	0.5015	0.8023
+sexy_first	fair_search	1	3	0.000	0.0805	0.0733	0.1012
+sexy_prefix_50	fair_search	50	209	0.065	0.3113	0.2104	0.5444
+sexy_prefix_128	fair_search	128	1750	0.150	0.0831	0.0698	0.0891
+set_stream_first	fair_search	1	2	0.000	0.0536	0.0527	0.0706
+set_stream_prefix_50	fair_search	50	5	0.034	6.7814	6.6095	6.9688
+fock_normal_order	fock	16	21	0.134	5.7475	4.1525	6.7188
+fock_first_violation	fock	1	1	0.000	0.1917	0.1865	0.2771
+fock_wick	fock	9	8	0.003	0.3847	0.3788	0.4333
+
+# Family geometric means (cases weighted within a family) and their intervals
+# fair_search	0.2031	0.1825	0.2274
+# fock	0.7511	0.6687	0.8854
+# list_scan	0.9398	0.8571	0.9983
+# non_free	0.9536	0.9209	0.9659
+# overall	0.6081	0.5839	0.6372
+
+# Per-case threshold: each case against --bound 2.00 (the plan's per-case limit)
+id	ratio	bound	verdict
+set_stream_prefix_50	6.7814	2.00	over
+fock_normal_order	5.7475	2.00	over
+set_pairs_100	2.5545	2.00	over
+first_hit_end	1.9877	2.00	within
+no_hit	1.9876	2.00	within
+perm2_200	1.9009	2.00	within
+set_pairs_200	1.7635	2.00	within
+perm2_400	1.6520	2.00	within
+unordered_raw_200	1.5154	2.00	within
+unordered_raw_400	1.4171	2.00	within
+comb2_3200	1.4108	2.00	within
+comb2_1600	1.4092	2.00	within
+set_repeat_400	1.1497	2.00	within
+perm2_duplicate	0.7295	2.00	within
+twin_prefix_50	0.5633	2.00	within
+fock_wick	0.3847	2.00	within
+sexy_prefix_50	0.3113	2.00	within
+fock_first_violation	0.1917	2.00	within
+unordered_dedup_400	0.1579	2.00	within
+unordered_dedup_200	0.1546	2.00	within
+first_hit_start	0.0933	2.00	within
+sexy_prefix_128	0.0831	2.00	within
+sexy_first	0.0805	2.00	within
+set_stream_first	0.0536	2.00	within
+twin_first	0.0334	2.00	within

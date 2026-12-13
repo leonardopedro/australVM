@@ -436,7 +436,11 @@ pub mod driver {
                         CStr::from_ptr(e).to_string_lossy().into_owned()
                     }
                 };
-                return Err(format!("cannot load {path}: {err}"));
+                // The driver's own `dlerror` already names the library it tried
+                // and why it would not load; the prefix says what that means for
+                // the host (no CUDA driver, so no device), which is the line a
+                // gate transcript reads.
+                return Err(format!("no CUDA driver library on this host ({err})"));
             }
             macro_rules! sym {
                 ($name:literal, $ty:ty) => {{

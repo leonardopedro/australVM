@@ -322,9 +322,12 @@
       "rule": "MultisetPairs",
       "module": "examples/egison/FockPairsRunner",
       "entry": "fp_bench_wick",
+      "entry_batch": "fp_bench_wick_batch",
+      "repeat": 512,
+      "expected_batch": 19802807808,
       "model": {"kind": "fock_wick", "codes": [2, 3, 4, 5, 6, 7]},
       "expected": 38677359,
-      "demand": "exhaustive Wick contractions of A1 C1 A2 C2 A3 C3 (9 pairs)"
+      "demand": "exhaustive Wick contractions of A1 C1 A2 C2 A3 C3 (9 pairs); the batched entry repeats it 512 times so the JIT round trip is not the measurement"
     },
     {
       "id": "editor_rewrite",

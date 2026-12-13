@@ -244,8 +244,7 @@ def check_boundary(write: bool) -> int:
                    "nvidia --manifest-path safestos/gpu/Cargo.toml --bin avm-nvlaunch)")
     probe = launch.run([str(PROBE_BIN), "probe"])
     if probe.returncode == 77:
-        return gap(f"no device or driver is available "
-                   f"({(probe.stderr or probe.stdout).strip()})")
+        return gap(launch.unavailable_message(probe))
     if probe.returncode != 0:
         return fail(f"the device probe failed: {probe.stderr.strip()}")
     device = json.loads(probe.stdout)

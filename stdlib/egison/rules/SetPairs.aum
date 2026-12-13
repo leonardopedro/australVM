@@ -196,18 +196,55 @@ module body Egison.Rules.SetPairs is
     function foldCursor(cursor: Cursor, mode: FoldMode): Int64 is
         var c: Cursor := cursor;
         var total: Int64 := 0;
-        while advanceRow(&!c) do
-            let row: Int64 := reduceValues(mode, c.left, c.right);
-            case mode of
-                when SumOf do
-                    total := total + row;
-                when ChecksumOf do
-                    total := total * 131;
-                    total := total - ((total / 1000000007) * 1000000007);
-                    total := total + row;
-                    total := total - ((total / 1000000007) * 1000000007);
-            end case;
-        end while;
+        if isBreadthFirst(c.strategy) then
+            while advanceRow(&!c) do
+                let row: Int64 := reduceValues(mode, c.left, c.right);
+                case mode of
+                    when SumOf do
+                        total := total + row;
+                    when ChecksumOf do
+                        total := total * 131;
+                        total := total - ((total / 1000000007) * 1000000007);
+                        total := total + row;
+                        total := total - ((total / 1000000007) * 1000000007);
+                end case;
+            end while;
+        else
+            var reps: Index := c.repCount;
+            var i: Index := c.position;
+            while i < reps do
+                let left: Int64 := get(c.reps, i);
+                if true then
+                    var j: Index := 0;
+                    if i = c.position then
+                        j := c.inner;
+                    else
+                        skip;
+                    end if;
+                    while j < reps do
+                        let right: Int64 := get(c.reps, j);
+                        if true then
+                            let row: Int64 := reduceValues(mode, left, right);
+                            case mode of
+                                when SumOf do
+                                    total := total + row;
+                                when ChecksumOf do
+                                    total := total * 131;
+                                    total := total - ((total / 1000000007) * 1000000007);
+                                    total := total + row;
+                                    total := total - ((total / 1000000007) * 1000000007);
+                            end case;
+                        else
+                            skip;
+                        end if;
+                        j := j + 1;
+                    end while;
+                else
+                    skip;
+                end if;
+                i := i + 1;
+            end while;
+        end if;
         finish(c);
         return total;
     end;
