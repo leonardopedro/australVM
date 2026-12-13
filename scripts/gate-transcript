@@ -1,0 +1,142 @@
+#!/usr/bin/env bash
+# Run the whole gate in a prepared worktree and record its transcript.
+#
+#   scripts/gate-transcript --worktree /var/tmp/avm-gate/australVM [--suffix green]
+#   make gate-transcript GATE_SUFFIX=green          (prepares the worktree first)
+#
+# `docs/data/gate/README.md` says a prose `passed`/`gap` count cannot be
+# re-read once the tree moves, so every count points at a transcript here. That
+# makes recording one three steps a person can get wrong: run the gate on the
+# right tree, name the file after the commit it measured, and write a row whose
+# numbers come from the run rather than from memory. This script is the three
+# as one command.
+#
+# What it refuses, and why:
+#   * a worktree with uncommitted work — a transcript names a commit, and a
+#     dirty tree is not that commit;
+#   * a log file that already exists — a transcript is evidence for one run, so
+#     a second run at the same commit/shell is asked for a `--suffix` instead of
+#     silently replacing the first;
+#   * a run whose footer (`verify-invariants: N passed, M explained gap(s), K
+#     failed`) is missing — without it there is no summary to record, and a row
+#     with an invented one is worse than no row.
+#
+# Exit status is the gate's, so `make gate-transcript` fails where the gate
+# failed; the transcript and its row are written either way, because a red run
+# is exactly the run whose record matters.
+#
+# The counted gaps are the lines the gate indents with two spaces (`[gap]  …`);
+# the ones with one space are a sub-gate's detail and are not what the footer
+# counts, which is why the row quotes the footer's number and lists only the
+# counted lines.
+set -uo pipefail
+
+here="$(cd "$(dirname "$0")" && pwd)"
+root="$(cd "$here/.." && pwd)"
+
+usage() {
+    sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'
+}
+
+worktree="${AVM_GATE_WORKTREE:-/var/tmp/avm-gate/australVM}"
+tmpdir=""
+suffix=""
+shell="ocaml"
+force=0
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --worktree) worktree="${2:-}"; shift 2 ;;
+        --tmpdir) tmpdir="${2:-}"; shift 2 ;;
+        --suffix) suffix="${2:-}"; shift 2 ;;
+        --shell) shell="${2:-}"; shift 2 ;;
+        --force) force=1; shift ;;
+        -h|--help) usage; exit 0 ;;
+        *) echo "gate-transcript: unknown argument '$1'" >&2; usage >&2; exit 64 ;;
+    esac
+done
+
+[ -n "$worktree" ] || { echo "gate-transcript: --worktree is empty" >&2; exit 64; }
+[ -d "$worktree/.git" ] || [ -f "$worktree/.git" ] || {
+    echo "gate-transcript: '$worktree' is not a git worktree; prepare one: make gate-worktree" >&2
+    exit 1
+}
+
+dirty="$(git -C "$worktree" status --porcelain)"
+if [ -n "$dirty" ]; then
+    echo "gate-transcript: '$worktree' has uncommitted work, so a transcript there would not name a commit:" >&2
+    printf '%s\n' "$dirty" | sed 's/^/  /' >&2
+    exit 1
+fi
+
+rev="$(git -C "$worktree" rev-parse --short HEAD)" || exit 1
+command -v nix >/dev/null 2>&1 || { echo "gate-transcript: nix is not on PATH" >&2; exit 1; }
+
+[ -n "$tmpdir" ] || tmpdir="$(cd "$worktree/.." && pwd)/tmp"
+mkdir -p "$tmpdir"
+
+date_str="$(date +%F)"
+name="$date_str-$shell-shell${suffix:+-$suffix}.log"
+log="$root/docs/data/gate/$name"
+readme="$root/docs/data/gate/README.md"
+[ -d "$root/docs/data/gate" ] || { echo "gate-transcript: $root/docs/data/gate does not exist" >&2; exit 1; }
+[ -f "$readme" ] || { echo "gate-transcript: $readme does not exist" >&2; exit 1; }
+
+if [ -e "$log" ] && [ "$force" -eq 0 ]; then
+    echo "gate-transcript: $log already exists; a transcript is evidence for one run." >&2
+    echo "                 Name a second run at the same commit with --suffix (make gate-transcript GATE_SUFFIX=…)." >&2
+    exit 1
+fi
+if grep -qF "($name)" "$readme"; then
+    echo "gate-transcript: $readme already records $name; refusing to write a second row for it." >&2
+    exit 1
+fi
+
+echo "--- gate: $worktree at $rev ($shell shell), TMPDIR=$tmpdir"
+# `cd` inside the shell, not before it: the gate resolves its repository root
+# from the script it runs, so invoking it from the caller's checkout would
+# measure that checkout — the exact mistake this transcript then attributes to
+# the worktree's commit.
+TMPDIR="$tmpdir" nix develop "git+file://$worktree#$shell" -c \
+    bash -c 'cd "$1" && bash scripts/verify-invariants' gate-transcript "$worktree" >"$log" 2>&1
+rc=$?
+echo "EXIT:$rc" >>"$log"
+
+# The run has to name the tree it measured: several checks print absolute
+# repository paths, and a transcript with none of them is a run whose repository
+# root was not the worktree (e.g. one started from the caller's checkout).
+if ! grep -qF "$worktree" "$log"; then
+    echo "gate-transcript: $log never names $worktree, so it did not measure that tree." >&2
+    echo "                 The run is kept for inspection; no row was written." >&2
+    exit "$rc"
+fi
+
+summary="$(grep -E '^verify-invariants: [0-9]+ passed, [0-9]+ explained gap\(s\), [0-9]+ failed$' "$log" | tail -n 1)"
+if [ -z "$summary" ]; then
+    echo "gate-transcript: no footer in $log; the run did not reach the summary." >&2
+    echo "                 The transcript is kept (a red run is a record); no row was written." >&2
+    exit "$rc"
+fi
+
+gaps="$(grep -E '^\[gap\]  ' "$log" | sed 's/^\[gap\]  //' | paste -sd ';' - | sed 's/;/; /g')"
+gaps="${gaps//|/\\|}"
+[ -n "$gaps" ] || gaps="none"
+
+command_line='`nix develop "git+file://$PWD#'"$shell"'" -c bash scripts/verify-invariants`'
+row="| [\`$name\`]($name) | $command_line | $date_str, \`$rev\` — clean detached worktree at \`$worktree\` prepared by \`make gate-worktree\`; \`TMPDIR=$tmpdir\` | \`$summary\` (exit $rc) — counted gaps: $gaps |"
+
+# The table's first row follows its separator; inserting there keeps the file's
+# newest-first order, which is a claim the README's footer prose repeats.
+separator="$(grep -n '^|---|---|---|---|$' "$readme" | head -n 1 | cut -d: -f1)"
+if [ -z "$separator" ]; then
+    echo "gate-transcript: no table header in $readme; the transcript is at $log" >&2
+    exit "$rc"
+fi
+tmp_readme="$(mktemp)"
+awk -v n="$separator" -v row="$row" 'NR==n { print; print row; next } { print }' "$readme" >"$tmp_readme"
+mv "$tmp_readme" "$readme"
+
+echo "--- transcript: $log"
+echo "--- row added to: $readme"
+echo "--- $summary (exit $rc)"
+exit "$rc"
