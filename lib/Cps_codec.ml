@@ -31,6 +31,7 @@ type op =
   | If           (* 0x08 *)
   | While        (* 0x09 *)
   | Match        (* 0x0A *)
+  | Div          (* 0x0B *)
   | Cmp_lt       (* 0x10 *)
   | Cmp_gt       (* 0x11 *)
   | Cmp_lte      (* 0x12 *)
@@ -47,7 +48,7 @@ type op =
 
 (** The subset, in the order `ISA_REGISTRY` and `mm0/isa.mm0` use. *)
 let all = [
-  Int_lit; Var; Let; App; Add; Sub; Return; If; While; Match;
+  Int_lit; Var; Let; App; Add; Sub; Return; If; While; Match; Div;
   Cmp_lt; Cmp_gt; Cmp_lte; Cmp_gte; Cmp_eq; Cmp_neq;
   And; Or; Mul; Not; Deref; String_lit; Store;
 ]
@@ -64,6 +65,7 @@ let to_byte = function
   | If -> 0x08
   | While -> 0x09
   | Match -> 0x0A
+  | Div -> 0x0B
   | Cmp_lt -> 0x10
   | Cmp_gt -> 0x11
   | Cmp_lte -> 0x12
@@ -92,6 +94,7 @@ let of_byte = function
   | 0x08 -> Some If
   | 0x09 -> Some While
   | 0x0A -> Some Match
+  | 0x0B -> Some Div
   | 0x10 -> Some Cmp_lt
   | 0x11 -> Some Cmp_gt
   | 0x12 -> Some Cmp_lte
@@ -120,6 +123,7 @@ let name = function
   | If -> "if"
   | While -> "while"
   | Match -> "match"
+  | Div -> "div"
   | Cmp_lt -> "cmp_lt"
   | Cmp_gt -> "cmp_gt"
   | Cmp_lte -> "cmp_lte"

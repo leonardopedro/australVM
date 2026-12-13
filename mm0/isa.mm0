@@ -2,9 +2,9 @@
 -- PLAN_sota_kernel_verification.md).
 --
 -- layer: ISA
--- instruction-table: cps-v2, 23 opcodes, measured by scripts/isa-census
--- proof-status: theory — 26 proved theorems (the encdec round trip for each of
---   the 23 emitted opcodes, and the three step refinements `add_refines`,
+-- instruction-table: cps-v2, 24 opcodes, measured by scripts/isa-census
+-- proof-status: theory — 27 proved theorems (the encdec round trip for each of
+--   the 24 emitted opcodes, and the three step refinements `add_refines`,
 --   `mul_refines`, `sub_refines`) and ONE cited hypothesis
 --   (`bounds_from_layout`), zero `sorry`. The split matters: what is proved is
 --   the byte layer's self-consistency and that one ISA step is one CPS-IR step;
@@ -15,11 +15,11 @@
 --   live in `mm0/isa.mm1` — the file mm0-rs compiles — and mm0-c checks them
 --   against this specification.
 --
--- theory coverage: used=n1,radd,rmul,rneg,req,reg,setreg,neq,linear,typed,mem,slots,run_add,run_sub,run_mul,run_move,ir_add,ir_mul,ir_sub,ienc,idec,ieq,beq,n2,n3,n4,n5,n6,n7,n8,n9,n10,n16,n17,n18,n19,n20,n21,n22,n23,n24,n25,n32,n33,n48,ins_int_lit,ins_var,ins_let,ins_app,ins_add,ins_sub,ins_return,ins_if,ins_while,ins_match,ins_cmp_lt,ins_cmp_gt,ins_cmp_lte,ins_cmp_gte,ins_cmp_eq,ins_cmp_neq,ins_and,ins_or,ins_mul,ins_not,ins_deref,ins_string_lit,ins_store unused=n0,scons
+-- theory coverage: used=n1,radd,rmul,rneg,req,reg,setreg,neq,linear,typed,mem,slots,run_add,run_sub,run_mul,run_move,ir_add,ir_mul,ir_sub,ienc,idec,ieq,beq,n2,n3,n4,n5,n6,n7,n8,n9,n10,n11,n16,n17,n18,n19,n20,n21,n22,n23,n24,n25,n32,n33,n48,ins_int_lit,ins_var,ins_let,ins_app,ins_add,ins_sub,ins_return,ins_if,ins_while,ins_match,ins_div,ins_cmp_lt,ins_cmp_gt,ins_cmp_lte,ins_cmp_gte,ins_cmp_eq,ins_cmp_neq,ins_and,ins_or,ins_mul,ins_not,ins_deref,ins_string_lit,ins_store unused=n0,scons
 --
 -- cites: mm0/linearity_certificate.mm0 sha256=376c077d1ed4cb4d5b222e956e65b115028beb83a2557749d2c830b737bcecb8
 -- cites: mm0/layout_certificate.mm0 sha256=c5b6a09256f045a0066bb7f053caec38740fff8ab1d2ee8689c7691f8db80563
--- cites: mm0/flux1d_certificate.mm0 sha256=d76c1792d96b6905140d1a08cd621dbea5b8a210b15de62a5e64356e863844c8
+-- cites: mm0/flux1d_certificate.mm0 sha256=e17f1a44783195159bdb3358b8a9e4bca2c4da10c662922b96af7075c3174e4a
 -- cites: mm0/slot_layout.mm0 sha256=67b61dc15a3b6bcc5bfe1da2a39edea08f0305e9c1978e1a9625cfa152a8965d
 --
 -- unchecked-citations: 0
@@ -81,6 +81,7 @@ term n1: nat; prefix n1: $1$ prec max;
 -- op 0x08 if
 -- op 0x09 while
 -- op 0x0A match
+-- op 0x0B div
 -- op 0x10 cmp_lt
 -- op 0x11 cmp_gt
 -- op 0x12 cmp_lte
@@ -223,6 +224,7 @@ term n7: nat; prefix n7: $7$ prec max;
 term n8: nat; prefix n8: $8$ prec max;
 term n9: nat; prefix n9: $9$ prec max;
 term n10: nat; prefix n10: $10$ prec max;
+term n11: nat; prefix n11: $11$ prec max;
 term n16: nat; prefix n16: $16$ prec max;
 term n17: nat; prefix n17: $17$ prec max;
 term n18: nat; prefix n18: $18$ prec max;
@@ -248,6 +250,7 @@ term ins_return: Ins;
 term ins_if: Ins;
 term ins_while: Ins;
 term ins_match: Ins;
+term ins_div: Ins;
 term ins_cmp_lt: Ins;
 term ins_cmp_gt: Ins;
 term ins_cmp_lte: Ins;
@@ -294,6 +297,9 @@ theorem encdec_while: $ ieq (idec (ienc ins_while)) ins_while $;
 axiom enc_match: $ beq (ienc ins_match) n10 $;
 axiom dec_match: $ ieq (idec n10) ins_match $;
 theorem encdec_match: $ ieq (idec (ienc ins_match)) ins_match $;
+axiom enc_div: $ beq (ienc ins_div) n11 $;
+axiom dec_div: $ ieq (idec n11) ins_div $;
+theorem encdec_div: $ ieq (idec (ienc ins_div)) ins_div $;
 axiom enc_cmp_lt: $ beq (ienc ins_cmp_lt) n16 $;
 axiom dec_cmp_lt: $ ieq (idec n16) ins_cmp_lt $;
 theorem encdec_cmp_lt: $ ieq (idec (ienc ins_cmp_lt)) ins_cmp_lt $;

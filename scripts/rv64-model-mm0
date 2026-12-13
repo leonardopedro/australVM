@@ -240,6 +240,10 @@ MAP = {
     "add": ("model", "alu", "add"),
     "sub": ("model", "alu", "sub"),
     "mul": ("model", "alu", "mul"),
+    # `sdiv`; RV64.div saturates where the opcode aborts (division by zero and
+    # `i64::MIN / -1`), and that difference is the same one `add` already has
+    # (RV64.add wraps, the opcode traps). Neither is stated here.
+    "div": ("model", "alu", "div"),
     "and": ("model", "alu", "and"),
     "or": ("model", "alu", "or"),
     "not": ("model", "alu", "xori"),      # not x == xori x, -1
