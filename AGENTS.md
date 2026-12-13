@@ -406,10 +406,12 @@ shell, so the `nix-shell -p python3 --run …` wrapper is part of each command:
   modules whose CPS path produces a function and censuses the union (one module
   only measures one kernel), and requires the opcodes left unexercised to be
   exactly its `UNREACHABLE_OPCODES` pin. That pin is **empty since 2026-11-14**
-  (23 of 23 emitted, 905 reads): `sub`/`mul` now come from
+  (23 of 23 emitted; 905 reads at that measurement, **1173 reads at the
+  2026-12-13 re-measurement**): `sub`/`mul` come from
   `Compiler_cps.trapping_arith_op` turning the Pervasive
   `trappingSubtract`/`trappingMultiply` calls into 0x06/0x18 (the JIT keeps the
-  trap-on-overflow contract via `emit_trapping_arith`), and `match` is one 0x0A
+  trap-on-overflow contract via `emit_trapping_arith`), `add` comes from the
+  same function turning `trappingAdd` into 0x05, and `match` is one 0x0A
   instead of a `CmpEq`+`If` chain. An opcode that stops being emitted without a
   reason written in the pin fails the census, so coverage cannot silently
   regress. `scripts/isa-hypotheses <isa.mm0>` refuses a
@@ -1129,9 +1131,13 @@ shell, so the `nix-shell -p python3 --run …` wrapper is part of each command:
   is the layout `make bridge` leaves and CI has. Measured from a clean tree
   on 2026-12-12: `309 passed, 20 explained gap(s), 0 failed`; the earlier
   `157 passed, 8 explained gap(s)` in 197 s was the same job when the gate ran
-  157 checks. Re-measured 2026-12-13 after the Why3 prover registration fix
+  157 checks.   Re-measured 2026-12-13 after the Why3 prover registration fix
   (below): `332 passed, 14 explained gap(s), 0 failed` — the six checks that
-  turned from gap into pass are the alt-ergo proofs, which now run.
+  turned from gap into pass are the alt-ergo proofs, which now run. Re-measured
+  again the same day after the derived artifacts were re-done (`clif2mm0
+  --write`, the `flux1d` pin, the PC08 captures and the restored pkg prefix
+  check): `333 passed, 14 explained gap(s), 0 failed`, recorded as
+  `docs/data/gate/2026-12-13-ocaml-shell-pc08-citations.log`.
 - Entry points outside `scripts/`: the `Makefile` (`make all` / `make test` /
   `make test-suite` / `make test-drift` / `make test-all` / `make bridge`, all guarded by `check-bridge-fresh`; `make w9` for the two
   lean-shell checks below; `make chain-pair` for the two-root bootstrap
