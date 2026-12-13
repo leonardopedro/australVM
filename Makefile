@@ -302,12 +302,15 @@ check-census:
 # scripts carry a `selftest` that diffs its output against a checked-in golden
 # file (`scripts/*.golden`), and the job runs each one before the step that
 # depends on it; this target is the same two commands on a host where the runner
-# is not available. Plain bash, no dune and no bridge, so it works even where
-# the flake does not build.
+# is not available. The third is `scripts/nightly-record selftest`: it extracts
+# the nightly notice awk from the workflow and feeds it through the row reader,
+# so the emitter and the parser cannot drift apart silently. Plain bash except
+# that last one, which needs python3 (the devshell carries it).
 .PHONY: annotation-selftests
 annotation-selftests:
 	@bash scripts/avm-test-census selftest
 	@bash scripts/avm-hot-bench-report selftest
+	@python3 scripts/nightly-record selftest
 
 # ── Lint: the CI `clippy (deny warnings)` step, locally ──────────────────────
 # Two reasons this enters the shell itself instead of trusting the caller's

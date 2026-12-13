@@ -29,6 +29,8 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import shutil
+import subprocess
 import sys
 import urllib.error
 import urllib.request
@@ -229,15 +231,140 @@ def already_recorded(row: str) -> bool:
     return False
 
 
+# ── selftest ────────────────────────────────────────────────────────────────
+# The extraction the notices depend on lives in the workflow, not in this
+# script, so the selftest reads the awk program *out of the workflow* rather
+# than copying it: a copied selector would keep passing after the emitter
+# moved. The sample is a real `report_case` transcript shape (the per-case
+# `gate:` lines are indented; the killed-at-bound line says `after Ns`).
+SAMPLE = """\
+== differential-load (123s)
+  gate: verify-invariants: 325 passed, 11 explained gap(s), 0 failed (exit 0, 123s; slowest 40s X, 30s Y)
+  holds
+== sensor-profile (2700s)
+  gate: killed at the 2700s per-case bound after 2700s (exit 124, log: /tmp/x/01-g.log) — raise W3_DRIFT_CASE_TIMEOUT if the gate was progressing
+== w9-model (300s)
+  gate: verify-invariants: 320 passed, 12 explained gap(s), 12 failed (exit 1, 300s)
+  [FAIL] w9-model: the control did not hold
+w3-drift-controls: 2 case(s) held, 1 not covered in this shell, in 44m9s with -j 2
+timing: 2/3 case(s) in 3123s at -j 2 (1561s each) — /tmp/w3/drift/timings.tsv
+baseline: verify-invariants: 325 passed, 11 explained gap(s), 0 failed (exit 0)
+slowest sections across the sweep (per gate run, largest first):
+   1840s  sensor-profile  some section
+"""
+
+
+def notice_awk() -> str:
+    """The drifted `drift-controls` notice selector, read from the workflow."""
+    text = (ROOT / ".github" / "workflows" / "nightly-gate.yml").read_text()
+    for m in re.finditer(r"\| awk '\n(.*?)' ", text, re.S):
+        program = m.group(1)
+        if "gate:" in program and "== .*" in program:
+            return program
+    raise SystemExit(
+        "nightly-record: cannot find the notice awk program in "
+        ".github/workflows/nightly-gate.yml"
+    )
+
+
+def run_awk(program: str) -> list[str]:
+    proc = subprocess.run(
+        ["awk", program], input=SAMPLE, text=True, capture_output=True
+    )
+    if proc.returncode != 0:
+        raise SystemExit(
+            f"nightly-record: the workflow awk failed (exit {proc.returncode}): "
+            f"{proc.stderr.strip()}"
+        )
+    return [line for line in proc.stdout.splitlines() if line.strip()]
+
+
+def selftest() -> int:
+    if shutil.which("awk") is None:
+        print("nightly-record: selftest needs awk", file=sys.stderr)
+        return 2
+
+    failures = 0
+
+    def expect(cond: bool, what: str) -> None:
+        nonlocal failures
+        if cond:
+            print(f"[ok] {what}")
+        else:
+            failures += 1
+            print(f"[FAIL] {what}", file=sys.stderr)
+
+    lines = run_awk(notice_awk())
+    parsed = parse_notices(lines)
+    expect(parsed["baseline"] == "green", "the baseline line is read as green")
+    expect(
+        (parsed["verdict"] or "").startswith("w3-drift-controls: 2 case(s) held"),
+        "the sweep verdict line is read",
+    )
+    expect(
+        re.search(r"in 3123s at -j 2", parsed["timing"] or "") is not None,
+        "the timing line is read",
+    )
+    expect(
+        [g[0] for g in parsed["gates"]]
+        == ["differential-load", "sensor-profile", "w9-model"],
+        "each gate clock is attributed to its case",
+    )
+    expect(
+        [g[1] for g in parsed["gates"]] == ["123", "2700", "300"],
+        "the exit clock and the killed-at-bound clock are both read",
+    )
+    expect(
+        lines[0].startswith("[differential-load] gate: verify-invariants: "),
+        "the notice shape the reader parses is emitted (single space after ])",
+    )
+    expect(
+        parsed["slowest"] == ["1840s  sensor-profile  some section"],
+        "the slowest-section row is read",
+    )
+    note = note_for("drift-controls", {"conclusion": "failure"}, parsed)
+    expect(
+        "gates differential-load=123s, sensor-profile=2700s, w9-model=300s" in note,
+        "the row note carries the per-case clocks",
+    )
+
+    # Negative control: the selector that only matched column-0 `gate:` lines
+    # (the 2026-12-13 bug) must miss every indented clock, so this selftest is
+    # red on the defect rather than passing for the same reason it did before.
+    program = notice_awk()
+    strict = program.replace("/^[[:space:]]*gate: /", "/^gate: /")
+    expect(strict != program, "the column-0 mutation applies to the selector")
+    if strict != program:
+        broken = parse_notices(run_awk(strict))
+        expect(not broken["gates"], "the column-0 selector finds no gate clocks")
+        expect(not any(line.startswith("[") for line in run_awk(strict)),
+               "the column-0 selector emits no [case] line")
+
+    if failures:
+        print(f"nightly-record selftest: {failures} failure(s)", file=sys.stderr)
+        return 1
+    print("nightly-record selftest: the notice extraction and the reader agree")
+    return 0
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(
         description="Turn a nightly run's public drift notices into table rows."
+    )
+    ap.add_argument(
+        "command",
+        nargs="?",
+        choices=["selftest"],
+        help="selftest: check the workflow's notice awk against this reader",
     )
     ap.add_argument("--run", type=int, help="nightly run id (default: the latest)")
     ap.add_argument(
         "--write", action="store_true", help="append the rows to the drift table"
     )
     args = ap.parse_args()
+
+    if args.command == "selftest":
+        return selftest()
 
     run = get_run(args.run)
     jobs = get_jobs(int(run["id"]))
