@@ -28,31 +28,31 @@
 # proportions are the stable part.
 #
 # workload	entry	rows	min_ms	ns_per_row
-list_pairs_400	bl_unordered_raw_400	79800	2.688	33.7
-list_pairs_400	checksum	79800	2.649	33.2
-list_pairs_400	sum	79800	1.735	21.7
-list_pairs_400	count	79800	2.282	28.6
-list_pairs_400	plain_scan	79800	1.065	13.3
-list_pairs_400	bfs_checksum	79800	3.297	41.3
-multiset_pairs_400	bm_perm2_400	159600	5.059	31.7
-multiset_pairs_400	checksum	159600	5.172	32.4
-multiset_pairs_400	sum	159600	3.313	20.8
-multiset_pairs_400	count	159600	4.349	27.2
+list_pairs_400	bl_unordered_raw_400	79800	1.847	23.1
+list_pairs_400	checksum	79800	1.892	23.7
+list_pairs_400	sum	79800	0.989	12.4
+list_pairs_400	count	79800	2.233	28.0
+list_pairs_400	plain_scan	79800	1.061	13.3
+list_pairs_400	bfs_checksum	79800	3.271	41.0
+multiset_pairs_400	bm_perm2_400	159600	5.119	32.1
+multiset_pairs_400	checksum	159600	5.164	32.4
+multiset_pairs_400	sum	159600	3.316	20.8
+multiset_pairs_400	count	159600	4.354	27.3
 multiset_pairs_400	bfs_count	159600	4.520	28.3
-multiset_pairs_400	bfs_checksum	159600	5.214	32.7
-set_pairs_200	bs_pairs_200	40000	1.213	30.3
-set_pairs_200	checksum	40000	1.224	30.6
+multiset_pairs_400	bfs_checksum	159600	5.315	33.3
+set_pairs_200	bs_pairs_200	40000	1.244	31.1
+set_pairs_200	checksum	40000	1.235	30.9
 set_pairs_200	sum	40000	0.786	19.7
-set_pairs_200	count	40000	1.051	26.3
+set_pairs_200	count	40000	1.050	26.3
 #
 # Decomposition, ns per row. `cursor_advance` is the `count` entry (a full
 # advance round trip), `fold_saving` is what folding avoids against that round
 # trip (checksum - count - checksum_arithmetic; negative because the fold builds
 # no verdict), and `checksum_arithmetic` is checksum - sum:
 #   workload	cursor_advance	fold_saving	checksum_arithmetic	total
-list_pairs_400	28.6	-6.9	11.5	33.2
-multiset_pairs_400	27.2	-6.4	11.6	32.4
-set_pairs_200	26.3	-6.6	10.9	30.6
+list_pairs_400	28.0	-15.6	11.3	23.7
+multiset_pairs_400	27.3	-6.5	11.6	32.4
+set_pairs_200	26.3	-6.6	11.2	30.9
 #
 # Reading:
 #   * A folded row builds no verdict at all. `advanceRow` runs the old advance
@@ -62,12 +62,18 @@ set_pairs_200	26.3	-6.6	10.9	30.6
 #     readers: `advance` still allocates one verdict per step, the fold and
 #     `advanceRow` callers allocate none. Same script, before/after: checksum
 #     list 54.0 -> 33.2, multiset 43.4 -> 32.4, set 50.9 -> 30.6 ns/row; the
-#     fold is now 6.4-6.9 ns/row *cheaper* than a cursor round trip, where it
-#     used to cost 3.8-5.4 ns/row more.
+#     multiset and set folds are 6.5-6.6 ns/row *cheaper* than a cursor round
+#     trip (the fused list fold below is 15.6), where they used to cost
+#     3.8-5.4 ns/row more.
+#   * The list fold then stopped stepping altogether: `list_pairs` is exactly a
+#     nested `i < j` loop, so its DFS fold walks `i`/`j` itself (`advanceRow`
+#     remains the generic path, used for breadth-first). The list checksum went
+#     33.2 -> 23.7 ns/row and `comb2_3200` 172.0 -> 122.3 ms; the fold now saves
+#     15.6 ns/row against a stepping round trip and sits at the plain-scan
+#     floor (13.3) plus the checksum's divisions (11.3).
 #   * The committed 2026-12-12 bench/compare reports were re-recorded after it:
-#     `bm_perm2_400` 9.91 -> 5.23 ms, `bm_perm2_200` 2.55 -> 1.40 ms, the perm2
-#     ratio against Sweet 6.41x/6.82x -> 3.29x/3.61x, the overall geometric mean
-#     4.12x -> 2.86x, every checksum unchanged.
+#     `comb2_3200` 3.88x -> 2.76x of Sweet, `list_scan` 5.09x -> 4.43x, the
+#     overall geometric mean 2.86x -> 2.51x, every checksum unchanged.
 #   * A stepping row is still the largest share of a non-free row (26-29
 #     ns/row): two `get`s, the cursor stores, and the one `Found` the lowering
 #     allocates per row. The plain scan does the same two reads and loop in
@@ -79,7 +85,7 @@ set_pairs_200	26.3	-6.6	10.9	30.6
 #     every call. It now carries `outer`, advances by subtraction, and returns
 #     its row itself, so DFS matches the division-free BFS (27.2 vs 28.3 ns of
 #     advance now).
-#   * The manifest checksum's two `total / 1000000007` divisions cost 10.9-11.6
+#   * The manifest checksum's two `total / 1000000007` divisions cost 11.2-11.6
 #     ns/row. The fold is part of the frozen workload, so this is a cost the
 #     comparison pays by construction, not a rule defect.
 #   * Target construction is not a factor at these sizes: the manifest's setup

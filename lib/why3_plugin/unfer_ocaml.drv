@@ -46,12 +46,15 @@ module bool.Ite
 end
 
 module bool.Bool
-  syntax val andb  "%1 && %2"      prec 12 11 12
-  syntax val orb   "%1 || %2"      prec 13 12 13
-  syntax val (=)   "%1 = %2"       prec 11 11 10
-  syntax val xorb  "%1 <> %2"      prec 11 11 10
+  (* Same convention as the arithmetic table below: OCaml's levels, lower
+     binds tighter. `&&` is 3 and `||` is 2 in OCaml, so they sit looser than
+     the comparisons (8) and tighter than `if`. *)
+  syntax val andb  "%1 && %2"      prec 10 10 9
+  syntax val orb   "%1 || %2"      prec 12 12 11
+  syntax val (=)   "%1 = %2"       prec 8 8 7
+  syntax val xorb  "%1 <> %2"      prec 8 8 7
   syntax val notb  "not %1"        prec 4 3
-  syntax val implb "not %1 || %2"  prec 13 3 13
+  syntax val implb "not %1 || %2"  prec 12 13 12
 end
 
 module list.List
@@ -84,15 +87,27 @@ module int.Int
   syntax val zero "0"
   syntax val one  "1"
 
-  syntax val (<)   "%1 < %2"      prec 11 10 10
-  syntax val (<=)  "%1 <= %2"     prec 11 10 10
-  syntax val (>)   "%1 > %2"      prec 11 10 10
-  syntax val (>=)  "%1 >= %2"     prec 11 10 10
-  syntax val (=)   "%1 = %2"      prec 11 10 10
+  (* Precedences are OCaml's own levels, written the way Why3's stock
+     `c.drv` writes them: a *lower* number binds tighter, `prec p pl pr`
+     requires `pl` of the left operand and `pr` of the right, and a child is
+     parenthesised when its `p` is strictly greater than what is required —
+     which is why a left-associative operator gives its right operand `p-1`.
 
-  syntax val  (+)   "%1 + %2"      prec 14 13 14
-  syntax val  (-)   "%1 - %2"      prec 14 13 14
-  syntax val  ( * ) "%1 * %2"      prec 15 14 15
+     Until 2026-12-13 this table had `*` tighter than `+`/`-` *and* accepted a
+     `+`/`-` on either side, so `(m - 6) * m` extracted as `m - 6 * m`: the
+     same expression only if it is re-parsed the way the printer meant, which
+     the compiled OCaml does not do. None of the four older anchors had a
+     subtraction under a product, so the pin re-derivation stayed green and
+     nothing caught it; the Tent2M bound is the first that does. *)
+  syntax val  (<)   "%1 < %2"      prec 8 8 7
+  syntax val  (<=)  "%1 <= %2"     prec 8 8 7
+  syntax val  (>)   "%1 > %2"      prec 8 8 7
+  syntax val  (>=)  "%1 >= %2"     prec 8 8 7
+  syntax val  (=)   "%1 = %2"      prec 8 8 7
+
+  syntax val  (+)   "%1 + %2"      prec 6 6 5
+  syntax val  (-)   "%1 - %2"      prec 6 6 5
+  syntax val  ( * ) "%1 * %2"      prec 5 5 4
   syntax val  (-_)  "-%1"          prec 4 3
 end
 
@@ -106,6 +121,6 @@ module int.MinMax
 end
 
 module int.ComputerDivision
-  syntax val div "Stdlib.(/)" prec 14 13 14
-  syntax val mod "Stdlib.(mod)" prec 14 13 14
+  syntax val div "Stdlib.(/)" prec 5 5 4
+  syntax val mod "Stdlib.(mod)" prec 5 5 4
 end

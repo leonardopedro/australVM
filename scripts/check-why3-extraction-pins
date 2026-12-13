@@ -1,15 +1,19 @@
 #!/usr/bin/env python3
 """check-why3-extraction-pins — a pinned extraction is the extraction.
 
-Three WhyML specs in `lib/why3_plugin/` are extracted to OCaml that the
-compiler links (`unfer_ocaml.drv` maps Why3 `int` to native OCaml `int`). The
-`.ml` files are checked in because dune needs real modules, and a checked-in
-file is a second implementation the moment somebody edits it by hand — so each
-one is pinned to the spec it came from and this script re-extracts it:
+The WhyML specs in `lib/why3_plugin/` that this tree links are extracted to
+OCaml (`unfer_ocaml.drv` maps Why3 `int` to native OCaml `int`). The `.ml` files
+are checked in because dune needs real modules, and a checked-in file is a
+second implementation the moment somebody edits it by hand — so each one is
+pinned to the spec it came from and this script re-extracts it:
 
     lib/why3_plugin/npu_dma_gate.mlw  ->  lib/npu_dma_gate.ml
     lib/why3_plugin/cps_gate.mlw      ->  lib/Cps_gate.ml
     lib/why3_plugin/authorize_gate.mlw -> lib/authorize_gate.ml
+    lib/why3_plugin/crt_frame.mlw     ->  lib/crt_frame.ml
+    lib/why3_plugin/tent2m.mlw        ->  lib/tent2m.ml
+    lib/why3_plugin/gram_decide.mlw   ->  lib/gram_decide.ml
+    lib/why3_plugin/pcnl_witness.mlw  ->  lib/pcnl_witness.ml
 
 The comparison is byte for byte, against a real `why3 extract` run — not a
 re-generation check, not a digest. It also proves each spec first, because
@@ -61,6 +65,10 @@ PINS = (
     ("npu_dma_gate.mlw", "lib/npu_dma_gate.ml"),
     ("cps_gate.mlw", "lib/Cps_gate.ml"),
     ("authorize_gate.mlw", "lib/authorize_gate.ml"),
+    ("crt_frame.mlw", "lib/crt_frame.ml"),
+    ("tent2m.mlw", "lib/tent2m.ml"),
+    ("gram_decide.mlw", "lib/gram_decide.ml"),
+    ("pcnl_witness.mlw", "lib/pcnl_witness.ml"),
 )
 
 

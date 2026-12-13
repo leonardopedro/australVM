@@ -20,9 +20,62 @@ GAPS=0
 # still honoured — the root is created inside it — so the w3 controls keep
 # their per-case isolation.
 GATE_TMP="$(mktemp -d "${TMPDIR:-/tmp}/verify-invariants.XXXXXX")"
-trap 'rm -rf "$GATE_TMP"' EXIT
 TMPDIR="$GATE_TMP"
 export TMPDIR
+
+# ── per-section wall clock ───────────────────────────────────────────────────
+# A drift case is exactly one gate run, so a case killed at the per-case bound
+# used to name the case and nothing else: the log just stopped mid-file, and
+# the time could not be attributed to a part of the gate (measured 2026-12-12,
+# run 49000688847: `pinned-export-gap` killed at 2400 s). Every section now
+# prints a start line and its clock when it finishes, and the exit trap prints
+# the slowest ones. A killed run's last start line names the section that ate
+# the bound, because that line is already on the log when the process dies.
+#
+# The lines are `[clock] …`, deliberately outside the `[pass]`/`[gap]`/`[FAIL]`
+# prefixes the gate's readers match on, so no assertion (a drift control's
+# `expect_*`, the probes' shape checks, `check-census`) can read them as one.
+_clock_start=$SECONDS
+_clock_file="$GATE_TMP/clock.tsv"
+_clock_name=""
+_clock_section_start=$_clock_start
+
+section() {  # section <name>
+    local now=$SECONDS
+    if [ -n "$_clock_name" ]; then
+        printf '[clock] %s: %ss\n' "$_clock_name" "$(( now - _clock_section_start ))"
+        printf '%s\t%s\n' "$(( now - _clock_section_start ))" "$_clock_name" >>"$_clock_file"
+    fi
+    _clock_name="$1"
+    _clock_section_start=$now
+    printf '[clock] %s: start\n' "$1"
+}
+
+clock_report() {  # the section in flight, then the slowest finished ones
+    # Reported once: the TERM trap reports and then exits, which would otherwise
+    # let the EXIT trap print the same summary a second time.
+    [ -z "${_clock_reported:-}" ] || return 0
+    _clock_reported=1
+    local now=$SECONDS
+    if [ -n "$_clock_name" ]; then
+        printf '[clock] %s: %ss (cut short: the gate ended inside this section)\n' \
+            "$_clock_name" "$(( now - _clock_section_start ))"
+        printf '%s\t%s\n' "$(( now - _clock_section_start ))" "$_clock_name" >>"$_clock_file"
+        _clock_name=""
+    fi
+    [ -s "$_clock_file" ] || return 0
+    printf '[clock] total: %ss\n' "$(( now - _clock_start ))"
+    printf '[clock] slowest sections:\n'
+    sort -rn "$_clock_file" | head -5 | while IFS=$'\t' read -r _clock_secs _clock_section; do
+        printf '[clock]   %6ss  %s\n' "$_clock_secs" "$_clock_section"
+    done
+}
+
+trap 'clock_report; rm -rf "$GATE_TMP"' EXIT
+# `timeout` kills with SIGTERM, which by default runs no trap: the section the
+# run was inside is exactly the evidence a per-case bound needs, so report it
+# and exit 143. `timeout` still reports its own 124 to the calling control.
+trap 'clock_report; rm -rf "$GATE_TMP"; exit 143' TERM INT
 
 check() {
     local name="$1"
@@ -243,6 +296,7 @@ _lfi_gpu_src="${AUSTRALVM_LFI_GPU_SRC:-$repo_root/safestos/gpu/src/batch.rs}"
 _appr_root="${AUSTRALVM_APPROVED_ROOT:-$repo_root/mm0/approved}"
 
 # --- H1.12a UNFER_SYMBOLS census is the single uk_* registration point ---
+section "H1.12a UNFER_SYMBOLS census is the single uk_* registration point"
 check "S29: UNFER_SYMBOLS table present" \
     grep -q "pub(crate) const UNFER_SYMBOLS" "$repo_root/safestos/cranelift/src/lib.rs"
 check "S29: UNFER_SYMBOLS registers into the Cranelift JIT" \
@@ -262,10 +316,13 @@ else
 fi
 
 # --- D00: the distributed execution record and contract inventory ---
+section "D00: the distributed execution record and contract inventory"
 # `scripts/check-distributed-contracts` validates docs/distributed/EXECUTION.md's
 # baseline block and docs/distributed/contracts.tsv: the exact headers, unique
 # ids, a known class/repo/status, and every referenced path and evidence file
-# (repo `U` paths resolve against ../unfer). `--selftest` mutates each rule and
+# (repo `U` paths resolve against ../unfer and must be in its HEAD tree, so a
+# row cannot pass on a file only that checkout's uncommitted work creates).
+# `--selftest` mutates each rule and
 # requires the refusal, so the checker cannot pass by being unable to fail.
 # Structure only, by construction: a valid row says the record is well-formed,
 # never that a guarantee holds. The `U` rows need the sibling checkout, so its
@@ -282,6 +339,7 @@ else
 fi
 
 # --- D21: the three claims, symbolically proved with Why3 -------------------
+section "D21: the three claims, symbolically proved with Why3"
 # Each theory is discharged by Why3 with Z3 only, and each gate pins the goal
 # count (6 epoch, 15 fence, 22 replay) so a theory emptied of lemmas cannot pass
 # by proving nothing. Why3 is an optional toolchain here: when it is absent the
@@ -370,6 +428,7 @@ else
 fi
 
 # --- UL7b: the Why3-extracted OCaml ⇄ AustralVM translator edge -------------
+section "UL7b: the Why3-extracted OCaml ⇄ AustralVM translator edge"
 # The N13.4 edge is trusted (nothing in MM0 re-derives "these two programs
 # compute the same function"), so it is held to three measured objects, each a
 # script of its own so it can be re-run without the whole sweep:
@@ -415,6 +474,7 @@ _ul7b_run "UL7b: the A1 no-wrap band refuses each way a spec can leave it" \
     python3 "$repo_root/scripts/check-why3-a1-range" --selftest
 
 # --- Phase D: the Lean4 -> DeltaNets -> MM0 certificate (docs/lean4mm0.md §5) ---
+section "Phase D: the Lean4 -> DeltaNets -> MM0 certificate (docs/lean4mm0.md §5)"
 #
 # gap_certificate.{mm0,mm1} and layout_certificate.{mm0,mm1} are generated
 # from the *pinned* nanoda-verified lean4export fixtures in unfer (sha256 in
@@ -595,6 +655,7 @@ if command -v mm0-rs >/dev/null 2>&1 && command -v mm0-c >/dev/null 2>&1; then
 fi
 
 # --- W2/W5/W6: the symbolic certificate, its code fingerprint and its probe ---
+section "W2/W5/W6: the symbolic certificate, its code fingerprint and its probe"
 # Regenerated into a scratch directory and compared with the committed artifacts:
 # drift means the prover, the theory, the obligation file or the compiled kernel
 # moved and the certificate was not refreshed. `emit` re-checks the proof with
@@ -2628,6 +2689,7 @@ check_py "W2/W4: au2mm0 self-test (weakened scheme, division, false obligation a
     python3 "$repo_root/scripts/au2mm0" selftest
 
 # --- W1: the flux1d spec surface compiles and its obligations hold at a point ---
+section "W1: the flux1d spec surface compiles and its obligations hold at a point"
 # The point test is not the proof; the certificate is. It is gated anyway because
 # it is the only check that the *execution* side of the spec surface is still the
 # module the obligations talk about. Built through `--use-cps-jit` on purpose:
@@ -2662,6 +2724,7 @@ check_py "W2: au2mm0 decides Flux1d's four obligations (both routes agree, hypot
 
 
 # --- W3: approved statements, held out ---
+section "W3: approved statements, held out"
 #
 # `verify` above regenerates each statement from the same export it verifies, so
 # a weakened definition is reproduced faithfully and the drift gate cannot see
@@ -3984,6 +4047,7 @@ else
 fi
 
 # --- logos: the CNL → DeltaNet → MM0 math fragment (unfer/docs/LOGOS_MM0.md) ---
+section "logos: the CNL → DeltaNet → MM0 math fragment (unfer/docs/LOGOS_MM0.md)"
 #
 # A sentence of the math fragment is compiled by unfer/logos's own pipeline
 # (CNL → CoreIR → DeltaNet net), encoded as an MM0 theorem whose bridge axioms
@@ -4019,6 +4083,7 @@ else
 fi
 
 # --- memsafe: the linearity ledger + its MM0 certificates (docs/memsafe.md) ---
+section "memsafe: the linearity ledger + its MM0 certificates (docs/memsafe.md)"
 #
 # The chain this gate owns, once per source: a fixture .aum is compiled with
 # `--emit-linearity-ledger` into a pinned ledger, and scripts/ledger2mm0 turns
@@ -4166,6 +4231,7 @@ else
 fi
 
 # --- service isolation: the three-service certificate (docs/service_isolation.mm0) ---
+section "service isolation: the three-service certificate (docs/service_isolation.mm0)"
 #
 # Same root of trust as memsafe, different subject: svcmux's cross-checked
 # measurements (verifieduniquealiases/scripts/e2e-three-svcs.sh writes
@@ -4215,6 +4281,7 @@ else
 fi
 
 # --- H1.13 AuthorizationEngine: secure default, kernel denies without it ---
+section "H1.13 AuthorizationEngine: secure default, kernel denies without it"
 check "S28: AuthorizationEngine trait present" \
     grep -q "trait AuthorizationEngine" "$repo_root/safestos/cranelift/src/auth.rs"
 check "S28: DenyAll is the default (fail-closed)" \
@@ -4223,6 +4290,7 @@ check "S28: check() refuses without an installed engine" \
     grep -q "DenyAll" "$repo_root/safestos/cranelift/src/auth.rs"
 
 # --- H1.14 Archetype surface: the three module archetypes are declared ---
+section "H1.14 Archetype surface: the three module archetypes are declared"
 check "H8: austral_cps default archetype declared" \
     grep -q 'austral_cps' "$repo_root/safestos/cranelift/src/module.rs"
 check "H8: ecmascript archetype runtime branch present" \
@@ -4235,14 +4303,17 @@ check "H8: cap-std Rust backend module exists" \
     test -f "$repo_root/safestos/cranelift/src/capstd_mod.rs"
 
 # --- H1.15 GPL boundary: Cadabra2 runs as a subprocess, never linked ---
+section "H1.15 GPL boundary: Cadabra2 runs as a subprocess, never linked"
 check "S30: cadabra2-cli subprocess, not a dependency" \
     bash -c "grep -q 'cadabra2-cli' '$repo_root'/../unfer/prob_kernel/src/symbolic.rs 2>/dev/null && ! grep -q 'cadabra2' '$repo_root/safestos/cranelift/Cargo.toml'"
 
 # --- H1.16 Trust annotations: grants_kernel / zenodo split in the census ---
+section "H1.16 Trust annotations: grants_kernel / zenodo split in the census"
 check "S21: ZENODO_SYMBOLS (uz_*) registered separately" \
     grep -q "ZENODO_SYMBOLS" "$repo_root/safestos/cranelift/src/lib.rs"
 
 # --- Liquid: the emitted .mlw goldens must parse under a real Why3 ---
+section "Liquid: the emitted .mlw goldens must parse under a real Why3"
 #
 # This gate exists because of a concrete failure, not as a precaution. The
 # goldens under lib/liquid/golden/ pinned three separate constructs that are not
@@ -4304,6 +4375,7 @@ else
 fi
 
 # --- Liquid: the fold golden must *prove*, not just parse ---
+section "Liquid: the fold golden must *prove*, not just parse"
 #
 # vc-fold-premises.mlw is the one golden with no honest refutation in it:
 # every §5.9 goal (result/init/step, at the direct and the local-bound call
@@ -4339,6 +4411,7 @@ else
 fi
 
 # --- Liquid: the total-subset library must still extract, unchanged ---
+section "Liquid: the total-subset library must still extract, unchanged"
 #
 # Stronger than the parse check above. Extraction proves three things at once:
 # the source is inside the fragment the driver can extract, the driver still
@@ -4375,6 +4448,7 @@ else
 fi
 
 # --- LFI (plan_lfi.md L2.1): the CPS gate's extraction is the pinned module ---
+section "LFI (plan_lfi.md L2.1): the CPS gates extraction is the pinned module"
 #
 # `lib/Cps_gate.ml` is checked in because `Cps_audit` compiles it, and the
 # `austral_cps_gen` artifact writer calls it. A checked-in extraction is a
@@ -4418,6 +4492,7 @@ else
 fi
 
 # --- LFI (plan_lfi.md L3/L4): the hosted path's two fail-closed refusals ---
+section "LFI (plan_lfi.md L3/L4): the hosted paths two fail-closed refusals"
 #
 # These are wiring pins, not behaviour tests: the refusals themselves are
 # exercised by the Rust suites (`module::tests::a_hosted_compile_refuses_raw_memory`
@@ -5337,6 +5412,7 @@ check "LFI: the GPU benchmark measures the replayed frame beside the direct run 
         && grep -q -- '--serve' '$repo_root/safestos/gpu/src/bin/gpu_replayer.rs' \
         && grep -q 'fn percentile' \"\$cli\""
 # --- UL5: the produced rows are the ledger's, and they hold ---
+section "UL5: the produced rows are the ledgers, and they hold"
 # `mm0/refinement_ledger.mm0` states the clauses; nothing produced rows until the
 # producers below did, so the artifact was arithmetic waiting for a producer.
 # `Tiles` reports P3/P6 from the placement plan; `LoopRows` reports P1 and
@@ -5373,6 +5449,7 @@ for ul5_rows in Tiles LoopRows Release Erasure Enclosure Symbolic Undeclared; do
 done
 
 # --- UL1: the ultrafinitist profile's own acceptance, and its wiring ---------
+section "UL1: the ultrafinitist profiles own acceptance, and its wiring"
 #
 # `test/ultrafinitist_gate/` (6 cases through the real compiler) is the profile's
 # acceptance; the part that can regress *silently* is the wiring that puts that
@@ -5413,6 +5490,7 @@ check "UL1: the acceptance still states UF1, UF2 and the inertness control" \
     bash -c "grep -qF 'UF1 (A1)' '$repo_root/test/ultrafinitist_gate/UltrafinitistGateTest.ml' && grep -qF 'UF2 (A3/N1)' '$repo_root/test/ultrafinitist_gate/UltrafinitistGateTest.ml' && grep -qF 'no_profile_is_untouched' '$repo_root/test/ultrafinitist_gate/UltrafinitistGateTest.ml'"
 
 # --- UL2: the TRL-U sort obligations, and the decided Gram certificate ------
+section "UL2: the TRL-U sort obligations, and the decided Gram certificate"
 #
 # The goal set itself is pinned by `test/LiquidVCTest.ml` against
 # `golden/trl-u-goals.txt` (which is `../unfer`'s emission, held current by
@@ -5445,6 +5523,7 @@ check "UL2: regen-goal-golden knows the trl_u goal set" \
     bash -c "grep -qF 'trl_u) ' '$repo_root/scripts/regen-goal-golden' && grep -qF 'lib/liquid/golden/trl-u-goals.txt' '$repo_root/scripts/regen-goal-golden'"
 
 # --- UL4: the PCNL `.aui` surface, wired and refusing ---------------------------------
+section "UL4: the PCNL .aui surface, wired and refusing"
 #
 # `test-programs/runner.py` refuses a suite directory the tuple does not name
 # (and a name with no directory), so wiring is already structural. What is
@@ -5482,6 +5561,7 @@ for ul4_pair in \
 done
 
 # --- Liquid Cycle B: the production wiring for the extracted pass ---
+section "Liquid Cycle B: the production wiring for the extracted pass"
 #
 # LiquidSubsetTest registers the pass itself, because Vm_plugin.boot does not run
 # inside a test binary. So the *production* wiring -- that boot registers the
@@ -5498,6 +5578,7 @@ check "L10 Cycle B: LiquidMeasure is the extracted module, listed in dune" \
     grep -q 'LiquidMeasure' "$repo_root/lib/liquid/dune"
 
 # --- L11a: the index-closure audit is wired into the pass, ahead of emission ---
+section "L11a: the index-closure audit is wired into the pass, ahead of emission"
 #
 # The audit's own behaviour is pinned by test/LiquidIndexClosureTest.ml. What
 # nothing else would notice is the *ordering*: WF3 has to run before the `.mlw`
@@ -5515,6 +5596,7 @@ check "L11a: the index-closure audit has its own test suite" \
     grep -q 'names LiquidIndexClosureTest' "$repo_root/test/dune"
 
 # --- L11b: the sorted index language -------------------------------------------------
+section "L11b: the sorted index language"
 #
 # L11b is a library layer plus its own test: it elaborates and converts index
 # expressions but nothing in the compiler consults it yet (L11c is the
@@ -5532,6 +5614,7 @@ check "L11b: the sorted index test does not drive the compiler" \
     bash -c "! awk '/^ \\(names LiquidIndexTest\\)/ { c=3 } c>0 { print; c-- }' '$repo_root/test/dune' | grep -q 'austral.exe'"
 
 # --- L11a/L11b: the two drift controls are wired to what they drift ---
+section "L11a/L11b: the two drift controls are wired to what they drift"
 #
 # The gate cannot run these controls: `l11a-ordering-drift-control` runs the gate
 # again, twice, and `l11b-conversion-drift-control` needs `dune`, which exists
@@ -5559,6 +5642,7 @@ check "L11b: the conversion control re-checks the tree after restoring" \
     bash -c "grep -q 'sha256sum' '$repo_root/scripts/l11b-conversion-drift-control' && grep -q 'restore' '$repo_root/scripts/l11b-conversion-drift-control'"
 
 # --- L12.3: a cited rewrite rule names a proved theorem of the pairing theory ---
+section "L12.3: a cited rewrite rule names a proved theorem of the pairing theory"
 #
 # A `Liquid_Rule` stays a *stated* rule unless it is an instance of a theorem of
 # `mm0/pairing/full2.mm0`, whose proof file `mm0-c` re-checks; then the evidence
@@ -5589,6 +5673,7 @@ check "L13.2: the substitution control is wired into make drift-controls" \
     grep -q 'subst-obligation-drift-control' "$repo_root/Makefile"
 
 # --- L11c: the range-wrapper pilot --------------------------------------------------
+section "L11c: the range-wrapper pilot"
 #
 # The pilot is opt-in by shape (a `base`/`off`/`len` record, grounded measures, a
 # `split`), so what the gate can check is that it exists, that it is wired ahead of
@@ -5611,6 +5696,7 @@ check "L11c: the split pilot's facts are checked to erase" \
     grep -q 'l11c_pilot_facts_are_erased' "$repo_root/test/LiquidErasureTest.ml"
 
 # --- H12: agent notes (four implemented categories, one per non-trivial PR) ---
+section "H12: agent notes (four implemented categories, one per non-trivial PR)"
 check "H12: notes implemented dir has the four categories" \
     test -d "$repo_root/.agents/notes/implemented/architecture" \
     && test -d "$repo_root/.agents/notes/implemented/feature" \
@@ -5618,6 +5704,7 @@ check "H12: notes implemented dir has the four categories" \
     && test -d "$repo_root/.agents/notes/implemented/process"
 
 # --- CI: the cache restore prefixes are a list of lines, never commas ---------
+section "CI: the cache restore prefixes are a list of lines, never commas"
 # `nix-community/cache-nix-action` reads `restore-prefixes-first-match` as a
 # newline-separated list and *rejects* the key when it contains commas. That
 # failure lands in the cache step of a job, before any check the job exists
@@ -5663,6 +5750,7 @@ check "CI: every cache restore prefix list is newline-separated ($_ci_keys key(s
     test -n "$_ci_keys" -a -z "$_ci_bad"
 
 # --- CI: every workflow `run:` body parses as bash ---------------------------
+section "CI: every workflow run: body parses as bash"
 # The second CI-only failure class, and the one this repo actually hit: a `run:`
 # step whose shell text does not parse, so the job dies before running anything
 # and the step conclusion is all a non-admin can read. The GPU source gate was
@@ -5845,6 +5933,7 @@ check "CI: every workflow run: block parses as bash ($_ci_run_count block(s))" \
     test "${_ci_run_count:-0}" -gt 0 -a -z "$_ci_run_bad"
 
 # --- CI: the workflow surface a YAML parse would not catch --------------------
+section "CI: the workflow surface a YAML parse would not catch"
 # The scan above answers "does this text parse as shell"; this one answers "will
 # GitHub accept the reference", which is the other half of the class whose detail
 # lives only in a job log a non-admin cannot read. Four things are decidable
@@ -6016,6 +6105,7 @@ check_py_gap_ok "CI: every selftest goes red when the script it pins moves (muta
     bash "$repo_root/scripts/selftest-mutation-control"
 
 # --- CI: the scheduled umbrella run is flagged when it is missing or red ------
+section "CI: the scheduled umbrella run is flagged when it is missing or red"
 # The live question is asked of the runs API by
 # `.github/workflows/umbrella-schedule-check.yml`, and this gate makes no
 # network requests by design. What a saved response can decide is the verdict
@@ -6029,6 +6119,7 @@ check_py "CI: the umbrella schedule flag reports a missing run as missing and a 
     python3 scripts/check-umbrella-schedule --selftest
 
 # --- U25: the four downstream lockfiles bind their manifests ----------------
+section "U25: the four downstream lockfiles bind their manifests"
 # Every umbrella suite reaches cargo through `scripts/test-umbrella`, and that
 # argv is `--locked --offline` (lines 907 and 1075). A dependency bump that
 # regenerates only the bumped workspace's lock therefore leaves the downstream
@@ -6078,6 +6169,7 @@ else
 fi
 
 # --- pkg: a degraded chain run is a failed chain run ------------------------
+section "pkg: a degraded chain run is a failed chain run"
 # `avm-pkg build-chain --hermetic` *degrades* to host paths when the host denies
 # user namespaces and still exits 0, while scripts/pkg-bootstrap-chain's header
 # promises exit 1 there. Running the real chain needs the downloaded sources,
@@ -6362,6 +6454,7 @@ case $_avm_totals_status in
 esac
 
 # --- Egison: the generated rules and the conformance oracle ------------------
+section "Egison: the generated rules and the conformance oracle"
 # PLAN_egison.md ships its rule modules as generator output, not hand-written
 # Austral: `scripts/egison-gen` reads `rules.egison` and emits one module per
 # rule. `--check` re-emits the whole set into a scratch directory and compares

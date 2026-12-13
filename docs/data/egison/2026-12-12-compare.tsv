@@ -4,35 +4,35 @@
 # Host: leo-Yoga-Slim-7-14Q8X9 aarch64, Linux-7.3.0-15-generic-aarch64-with-glibc2.44
 # Date: 2026-12-12
 id	family	checksum	rows	sweet_median_us	austral_median_ms	ratio
-comb2_1600	list_scan	950140535	1279200	11172.0	43.227	3.8692
-comb2_3200	list_scan	757650442	5118400	44370.0	172.028	3.8771
+comb2_1600	list_scan	950140535	1279200	11149.0	30.424	2.7289
+comb2_3200	list_scan	757650442	5118400	44345.0	122.305	2.7580
 first_hit_start	list_scan	1	1	2.0	0.033	16.5000
-first_hit_end	list_scan	102337	1	23523.0	87.504	3.7199
-no_hit	list_scan	-1	0	23543.0	87.564	3.7193
-unordered_raw_200	non_free	123360676	19900	197.0	0.713	3.6193
-unordered_raw_400	non_free	673844846	79800	723.0	2.678	3.7040
-unordered_dedup_200	non_free	97261527	5050	3665.0	1.092	0.2980
-unordered_dedup_400	non_free	404013163	20100	12760.0	3.286	0.2575
-perm2_200	non_free	629924559	39800	373.0	1.347	3.6113
-perm2_400	non_free	91252626	159600	1595.0	5.250	3.2915
-perm2_duplicate	non_free	466897785	20	1.0	0.040	40.0000
-set_pairs_100	non_free	74159473	10000	88.0	0.363	4.1250
-set_pairs_200	non_free	301674548	40000	344.0	1.257	3.6541
-set_repeat_400	non_free	301674548	40000	555.0	1.401	2.5243
-twin_first	fair_search	98	1	6.0	0.091	15.1667
-twin_prefix_50	fair_search	281225786	50	200.0	0.155	0.7750
-sexy_first	fair_search	166	1	3.0	0.035	11.6667
-sexy_prefix_50	fair_search	756875008	50	212.0	0.046	0.2170
-sexy_prefix_128	fair_search	622269045	128	1759.0	0.216	0.1228
-set_stream_first	fair_search	0	1	2.0	0.008	4.0000
-set_stream_prefix_50	fair_search	745447649	50	5.0	0.011	2.2000
-fock_normal_order	fock	831594763	16	21.0	0.058	2.7619
+first_hit_end	list_scan	102337	1	23549.0	87.509	3.7160
+no_hit	list_scan	-1	0	23560.0	87.573	3.7170
+unordered_raw_200	non_free	123360676	19900	194.0	0.571	2.9433
+unordered_raw_400	non_free	673844846	79800	719.0	1.943	2.7024
+unordered_dedup_200	non_free	97261527	5050	3701.0	0.845	0.2283
+unordered_dedup_400	non_free	404013163	20100	12602.0	3.220	0.2555
+perm2_200	non_free	629924559	39800	373.0	1.345	3.6059
+perm2_400	non_free	91252626	159600	1550.0	5.213	3.3632
+perm2_duplicate	non_free	466897785	20	1.0	0.009	9.0000
+set_pairs_100	non_free	74159473	10000	88.0	0.329	3.7386
+set_pairs_200	non_free	301674548	40000	344.0	1.298	3.7733
+set_repeat_400	non_free	301674548	40000	554.0	1.328	2.3971
+twin_first	fair_search	98	1	6.0	0.093	15.5000
+twin_prefix_50	fair_search	281225786	50	203.0	0.153	0.7537
+sexy_first	fair_search	166	1	3.0	0.033	11.0000
+sexy_prefix_50	fair_search	756875008	50	215.0	0.046	0.2140
+sexy_prefix_128	fair_search	622269045	128	1799.0	0.214	0.1190
+set_stream_first	fair_search	0	1	2.0	0.006	3.0000
+set_stream_prefix_50	fair_search	745447649	50	5.0	0.010	2.0000
+fock_normal_order	fock	831594763	16	21.0	0.097	4.6190
 fock_first_violation	fock	11	1	1.0	0.008	8.0000
-fock_wick	fock	38677359	9	7.0	0.039	5.5714
+fock_wick	fock	38677359	9	8.0	0.038	4.7500
 
 # Austral/Sweet geometric mean
-# overall	2.8581	25
-# fair_search	1.6418	7
-# fock	4.9746	3
-# list_scan	5.0924	5
-# non_free	2.6728	10
+# overall	2.5131	25
+# fair_search	1.5300	7
+# fock	5.5990	3
+# list_scan	4.4347	5
+# non_free	2.1056	10

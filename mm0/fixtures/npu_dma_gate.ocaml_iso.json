@@ -1,0 +1,132 @@
+{
+  "equivalent": true,
+  "not_lowered": [],
+  "ports": [
+    "p0:npu_buffer",
+    "p1:Int64",
+    "result:Bool"
+  ],
+  "sym_expr_austral": "(lam x0 (lam x1 (And (Le64 <match> 262144) (Le64 x1 (Sub64 262144 <match>)))))",
+  "sym_expr_ml": "(lam x0 (lam x1 (And (Le64 <match> 262144) (Le64 x1 (Sub64 262144 <match>)))))",
+  "unf_hash_austral": "d0983a7878986d02fa309a8039498c63e662a730a458ec53f0246e777f87c326",
+  "unf_hash_ml": "d0983a7878986d02fa309a8039498c63e662a730a458ec53f0246e777f87c326",
+  "verdict_entry": {
+    "equivalent": true,
+    "not_lowered": [],
+    "ports": [
+      "p0:Int64",
+      "p1:Int64",
+      "result:Int64"
+    ],
+    "sym_expr_austral": "(lam x0 (lam x1 (ite (And (Le64 <dup> 262144) (Le64 x1 (Sub64 262144 <dup>))) 0 1)))",
+    "sym_expr_ml": "(lam x0 (lam x1 (ite (And (Le64 <dup> 262144) (Le64 x1 (Sub64 262144 <dup>))) 0 1)))",
+    "unf_hash_austral": "46cbb6f4421b00080451b090c1ca62420cbf420630582c355486598f5396483a",
+    "unf_hash_ml": "46cbb6f4421b00080451b090c1ca62420cbf420630582c355486598f5396483a",
+    "verified": true,
+    "witness": [
+      [
+        0,
+        0
+      ],
+      [
+        2,
+        2
+      ],
+      [
+        5,
+        5
+      ],
+      [
+        4,
+        4
+      ],
+      [
+        3,
+        3
+      ],
+      [
+        1,
+        1
+      ],
+      [
+        7,
+        7
+      ],
+      [
+        8,
+        8
+      ],
+      [
+        9,
+        9
+      ],
+      [
+        10,
+        10
+      ],
+      [
+        11,
+        11
+      ],
+      [
+        6,
+        6
+      ]
+    ]
+  },
+  "verified": true,
+  "witness": [
+    [
+      0,
+      0
+    ],
+    [
+      2,
+      2
+    ],
+    [
+      5,
+      3
+    ],
+    [
+      4,
+      8
+    ],
+    [
+      3,
+      7
+    ],
+    [
+      1,
+      1
+    ],
+    [
+      8,
+      10
+    ],
+    [
+      9,
+      11
+    ],
+    [
+      10,
+      12
+    ],
+    [
+      11,
+      5
+    ],
+    [
+      12,
+      6
+    ],
+    [
+      7,
+      9
+    ],
+    [
+      6,
+      4
+    ]
+  ]
+}

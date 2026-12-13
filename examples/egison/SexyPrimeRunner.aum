@@ -13,6 +13,9 @@ import Egison.Rules.SexyPrime (
     StreamCursor,
     startStream,
     advanceStream,
+    advanceStreamRow,
+    streamRowLeft,
+    streamRowRight,
     finishStream,
     streamReach,
     streamAllocated
@@ -25,20 +28,18 @@ module body Example.EgisonSexyPrimeRunner is
         var steps: Index := 0;
         var running: Bool := true;
         while running and (steps < rows) do
-            let verdict: Verdict := advanceStream(&!cursor);
-            case verdict of
-                when Found(left: Int64, right: Int64) do
-                    let scaled: Int64 := left * 31;
-                    total := total * 131;
-                    total := total - ((total / 1000000007) * 1000000007);
-                    total := total + scaled;
-                    total := total + right;
-                    total := total - ((total / 1000000007) * 1000000007);
-                when Done do
-                    running := false;
-                when Limit(code: Int64) do
-                    running := false;
-            end case;
+            if advanceStreamRow(&!cursor) then
+                let left: Int64 := streamRowLeft(&!cursor);
+                let right: Int64 := streamRowRight(&!cursor);
+                let scaled: Int64 := left * 31;
+                total := total * 131;
+                total := total - ((total / 1000000007) * 1000000007);
+                total := total + scaled;
+                total := total + right;
+                total := total - ((total / 1000000007) * 1000000007);
+            else
+                running := false;
+            end if;
             steps := steps + 1;
         end while;
         finishStream(cursor);
