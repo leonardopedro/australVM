@@ -1,0 +1,98 @@
+(*
+  UL7b.4 — the PCNL witness-checker anchor port
+  (PLAN_ULTRAFINITIST_LIQUID_COMPILER.md).
+
+  The contract being ported is `prob_kernel::usmk`'s probability layer, the
+  `U-SMK` witness checker the PCNL ensembles are admitted with: `ProbVec::new`
+  (a vector is on the simplex exactly when every entry is nonnegative and the
+  entries sum to the common denominator) and `ProbVec::pinsker_holds`
+  (`2·TV(p,q)² ≤ KL(p‖q)`, with `TV` exact and `KL` taken at the *lower*
+  endpoint of its rational enclosure, so a `true` verdict is a proof and a
+  `false` verdict is a completed decision — the enclosure was not tight enough
+  or the inequality really fails).
+
+  Why3 has no rationals and the fragment has no loops, divisions or dynamic
+  vectors, so this port states the same decision on the smallest instance where
+  it is not trivial: a **two-point** distribution over a common positive
+  denominator `d`, so `p = (a/d, (d−a)/d)` and `q = (a'/d, (d−a')/d)`.
+
+    - `simplex2 d a` is `ProbVec::new`'s two refusals
+      (`NegativeProbability`: an entry below `0`; `SimplexMismatch`: the entries
+      not summing to `1`), on the K = 2 instance, where `a ≤ d` is the second
+      entry's nonnegativity.
+    - `KL` is not computed here. In the Rust checker it is an `Enclosure` from
+      `ln_enclosure`; what the decision consumes is only its lower endpoint, so
+      the port takes that endpoint as the rational witness `kl_num/kl_den`
+      (`0 < kl_num`, `0 < kl_den`) — the same argument `pinsker_holds` compares
+      against, and no logarithm is evaluated in the fragment.
+    - `TV = |a − a'| / d` and only `TV²` is used, so the absolute value never has
+      to be spelled: `2·TV² ≤ KL` is
+      `kl_den · 2·(a − a')² ≤ d² · kl_num`, cross-multiplied by the positive
+      denominators `d²` and `kl_den`. Nothing divides and nothing is a float.
+
+  The Rust leg's `(unit, string) result` carrier is not in this fragment (a
+  `string` payload is not a carrier the net agent lowers); each refusal is a
+  `False`, the same completed decision as the `NotPsd`/`InfiniteKl` verdicts.
+
+  Verify and extract with the Why3 toolchain (see `unfer_ocaml.drv` in this
+  directory — the stock `ocaml64` driver maps Why3 int to Zarith Z.t):
+    why3 prove -P alt-ergo pcnl_witness.mlw
+    why3 extract -D unfer_ocaml.drv pcnl_witness.mlw -o pcnl_witness.ml
+
+  `lib/pcnl_witness.ml` is the byte-for-byte extraction of this file:
+  `scripts/check-why3-extraction-pins` re-extracts it and refuses a byte of
+  drift. Do not edit the `.ml` by hand — edit this spec.
+*)
+
+module PcnlWitness
+  use int.Int
+
+  (* A1 no-wrap band, copied from `a1_no_wrap.mlw` (the template this file is
+     held to by `scripts/check-why3-a1-range`); the literal is 2^62 and the
+     check requires it to stay that. *)
+  constant a1_bound : int = 4611686018427387904
+  predicate in_band (v: int) = - a1_bound < v < a1_bound
+
+  (* `ProbVec`'s simplex test on the two-point instance: a positive common
+     denominator, and both entries — `a` and `d − a` — nonnegative. *)
+  predicate simplex2 (d a: int) =
+    0 < d /\ 0 <= a /\ a <= d
+
+  (* The Pinsker decision of `pinsker_holds`, with `KL`'s lower endpoint as the
+     rational witness `kl_num / kl_den`, cross-multiplied so nothing divides:
+
+       2 · ((a − a')/d)²  ≤  kl_num/kl_den
+       ⇔  kl_den · 2·(a − a')²  ≤  d² · kl_num          (d² > 0, kl_den > 0)
+
+     Both sides are nonnegative, so squaring the signed difference is exact. *)
+  predicate pinsker (d a a2 kl_num kl_den: int) =
+    simplex2 d a
+    /\ simplex2 d a2
+    /\ 0 < kl_num
+    /\ 0 < kl_den
+    /\ kl_den * (2 * ((a - a2) * (a - a2))) <= (d * d) * kl_num
+
+  (* `ProbVec::new` — every entry nonnegative, entries summing to `d`. *)
+  let simplex_ok (d: int) (a: int) : bool
+    requires { in_band d /\ in_band a }
+    ensures { result = True <-> simplex2 d a }
+  = 0 < d && (0 <= a && a <= d)
+
+  (* `ProbVec::pinsker_holds` on the two-point instance. The band clauses are
+     the caller's obligation for every product the body forms, in the order the
+     body forms them: the difference, its square, twice the square, that times
+     `kl_den`, `d` squared, and that times `kl_num`. *)
+  let pinsker_gate (d: int) (a: int) (a2: int) (kl_num: int) (kl_den: int) : bool
+    requires { in_band d /\ in_band a /\ in_band a2 }
+    requires { in_band kl_num /\ in_band kl_den }
+    requires { in_band (a - a2) }
+    requires { in_band ((a - a2) * (a - a2)) }
+    requires { in_band (2 * ((a - a2) * (a - a2))) }
+    requires { in_band (kl_den * (2 * ((a - a2) * (a - a2)))) }
+    requires { in_band (d * d) }
+    requires { in_band ((d * d) * kl_num) }
+    ensures { result = True <-> pinsker d a a2 kl_num kl_den }
+  = (0 < d && ((0 <= a && a <= d) && (0 <= a2 && a2 <= d)))
+    && (0 < kl_num && 0 < kl_den)
+    && kl_den * (2 * ((a - a2) * (a - a2))) <= (d * d) * kl_num
+end
