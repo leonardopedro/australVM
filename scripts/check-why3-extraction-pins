@@ -43,6 +43,7 @@ PINS = (
     ("authorize_gate.mlw", "lib/authorize_gate.ml"),
     ("crt_frame.mlw", "lib/crt_frame.ml"),
     ("tent2m.mlw", "lib/tent2m.ml"),
+    ("gram_decide.mlw", "lib/gram_decide.ml"),
 )
 
 

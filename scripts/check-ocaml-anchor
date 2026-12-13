@@ -135,6 +135,21 @@ TENT_ENTRY = "tent_mehler_ok"
 TENT_PORTS = ("p0:Int64", "result:Bool")
 TENT_FIELDS = FIELDS + ("sym_expr_ml", "sym_expr_austral")
 
+# The fifth port (UL7b.4): A3's `decideGram` — `usmk::decide_gram` and the OCaml
+# leg `lib/liquid/GramDecide.ml` — on the smallest instance where the decision is
+# not trivial, `[[a, b], [b, d]]` in the integer form of the carrier. Its spec is
+# `lib/why3_plugin/gram_decide.mlw` and the extraction pinned here is
+# `lib/gram_decide.ml`. It is the first anchor whose body is a branch *chain*
+# (two `Ite` agents and a conjunction of the last two arms), and the first to need
+# `begin … end`, which Why3's extraction writes around the second `else`.
+GRAM_FIXTURE = ROOT / "mm0" / "fixtures" / "gram_decide.ocaml_iso.json"
+GRAM_ML = ROOT / "lib" / "gram_decide.ml"
+GRAM_AUM = UNFER / "logos" / "testdata" / "ocaml_iso" / "GramDecide.aum"
+GRAM_MUTANT_AUM = UNFER / "logos" / "testdata" / "ocaml_iso" / "GramDecideMutant.aum"
+GRAM_ENTRY = "gram_decide"
+GRAM_PORTS = ("p0:Int64", "p1:Int64", "p2:Int64", "p3:Int64", "result:Bool")
+GRAM_FIELDS = FIELDS + ("sym_expr_ml", "sym_expr_austral")
+
 
 class Failure(Exception):
     pass
@@ -408,6 +423,57 @@ def check_tent_mutations(logos, where):
     return len(controls)
 
 
+def check_gram(report, fixture):
+    """The decideGram port: PSD and rank by the principal minors, one entry."""
+    check_pinned(report, fixture, GRAM_PORTS, "`gram_decide`",
+                 fields=GRAM_FIELDS)
+    # The decision has to survive extraction as the three-branch chain: the
+    # second pivot `a*d - b*b` cross-multiplied twice, the zero case first, and
+    # the `RankExceeded` bounds as literals in their own arms. A flattened or
+    # reordered chain would still hash.
+    shape = report["sym_expr_austral"]
+    expect(shape.count("ite") == 2,
+           "`gram_decide` is not a three-branch chain — two `Ite` agents and a "
+           f"conjunction expected: {shape}")
+    expect(shape.count("Sub64") == 2 and shape.count("Mul64") == 4,
+           "`gram_decide` does not cross-multiply `a*d - b*b` in both pivots — "
+           f"2 subtractions and 4 products expected: {shape}")
+    expect("Lt64 1" in shape and "Eq64" in shape,
+           "`gram_decide` lost the rank-2 bound (`1 < bound`) or the zero "
+           f"case's equalities: {shape}")
+    expect(shape.count("<dup>") == 18,
+           "`gram_decide` reads its four arguments eighteen times in all, so "
+           f"eighteen copies are expected; got {shape.count('<dup>')}: {shape}")
+
+
+def check_gram_mutations(logos, where):
+    """Each decideGram control must be a difference (exit 1), never a refusal."""
+    ml_text = GRAM_ML.read_text()
+    mutated_ml = where / "gram_mutated.ml"
+    expect(ml_text.count("1 < bound") == 1,
+           "the extraction does not state the rank-2 bound once as "
+           "`1 < bound`; the constant control has nothing to flip")
+    mutated_ml.write_text(ml_text.replace("1 < bound", "2 < bound"))
+
+    controls = {
+        f"the gram mutant module on `{GRAM_ENTRY}` (rank 2 at R = 1):":
+            (GRAM_ML, GRAM_MUTANT_AUM, GRAM_ENTRY),
+        "a gram OCaml bound mutation (`1 < bound` -> `2 < bound`)":
+            (mutated_ml, GRAM_AUM, GRAM_ENTRY),
+    }
+    for what, (ml, aum, entry) in controls.items():
+        code, report = compare(logos, ml, aum, entry=entry)
+        expect(code == 1, f"{what} exited {code}; a difference is exit 1, and "
+                          "exit 2 would mean it did not run")
+        if report is not None:
+            expect(report["equivalent"] is False,
+                   f"{what} was reported equivalent: {json.dumps(report)}")
+            expect(report["witness"] is None,
+                   f"{what} carries a witness, so the witness is not "
+                   f"load-bearing: {json.dumps(report)}")
+    return len(controls)
+
+
 def check_crt_mutations(logos, where):
     """Each CrtFrame control must be a difference (exit 1), never a refusal."""
     ml_text = CRT_ML.read_text()
@@ -511,6 +577,11 @@ def main(argv):
         tent_code, tent = compare(logos, TENT_ML, TENT_AUM, entry=TENT_ENTRY)
         expect(tent_code == 0, f"the tent2m anchor did not compare (exit {tent_code}): "
                                f"{json.dumps(tent) if tent else 'no report'}")
+        for path in (GRAM_ML, GRAM_AUM, GRAM_MUTANT_AUM):
+            expect(path.is_file(), f"{path} is missing")
+        gram_code, gram = compare(logos, GRAM_ML, GRAM_AUM, entry=GRAM_ENTRY)
+        expect(gram_code == 0, f"the gram anchor did not compare (exit {gram_code}): "
+                               f"{json.dumps(gram) if gram else 'no report'}")
         if update:
             pinned = dict(report)
             pinned["conditional_entry"] = verdict
@@ -526,10 +597,13 @@ def main(argv):
                                              sort_keys=True) + "\n")
             TENT_FIXTURE.write_text(json.dumps(dict(tent), indent=2,
                                                sort_keys=True) + "\n")
+            GRAM_FIXTURE.write_text(json.dumps(dict(gram), indent=2,
+                                               sort_keys=True) + "\n")
             print(f"[ok] wrote {FIXTURE.relative_to(ROOT)}")
             print(f"[ok] wrote {NPU_FIXTURE.relative_to(ROOT)}")
             print(f"[ok] wrote {CRT_FIXTURE.relative_to(ROOT)}")
             print(f"[ok] wrote {TENT_FIXTURE.relative_to(ROOT)}")
+            print(f"[ok] wrote {GRAM_FIXTURE.relative_to(ROOT)}")
             return 0
         expect(FIXTURE.is_file(), f"{FIXTURE} is missing; the edge is unpinned")
         fixture = json.loads(FIXTURE.read_text())
@@ -560,11 +634,19 @@ def main(argv):
         except Failure as why:
             print(f"[FAIL] {TENT_FIXTURE.relative_to(ROOT)}: {why}")
             return 1
+        try:
+            expect(GRAM_FIXTURE.is_file(),
+                   f"{GRAM_FIXTURE} is missing; the gram edge is unpinned")
+            check_gram(gram, json.loads(GRAM_FIXTURE.read_text()))
+        except Failure as why:
+            print(f"[FAIL] {GRAM_FIXTURE.relative_to(ROOT)}: {why}")
+            return 1
         with tempfile.TemporaryDirectory() as tmp:
             controls = check_mutations(logos, Path(tmp))
             npu_controls = check_npu_mutations(logos, Path(tmp))
             crt_controls = check_crt_mutations(logos, Path(tmp))
             tent_controls = check_tent_mutations(logos, Path(tmp))
+            gram_controls = check_gram_mutations(logos, Path(tmp))
             check_entry_refusal(logos, Path(tmp))
     except Failure as why:
         print(f"[FAIL] {FIXTURE.relative_to(ROOT)}: {why}")
@@ -589,6 +671,10 @@ def main(argv):
           f"({tent['ports']}) with the cross-multiplied Mehler bound, the ladder's "
           f"`M >= 8` decided in the body and 13 duplicator copies, and "
           f"{tent_controls} control(s) are differences, not refusals")
+    print(f"[ok] {GRAM_FIXTURE.relative_to(ROOT)}: the gram anchor compares "
+          f"({gram['ports']}) with the principal-minor decision, the second pivot "
+          f"cross-multiplied in both arms and 18 duplicator copies, and "
+          f"{gram_controls} control(s) are differences, not refusals")
     return 0
 
 
