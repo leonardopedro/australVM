@@ -5003,7 +5003,12 @@ what transfers, and the sections are what a bound is argued from.
 `gate:` line, because the CI artifact that carries a case's logs is uploaded
 only for a red sweep — on a green one the step log is the only per-case record
 of where the time went, and a bound can only be argued from those per-case
-costs.
+costs. The sweep's final summary rolls those files up: after the per-case log
+listing it prints the five largest sections across every case, each with the
+case that spent it (`slowest sections across the sweep (per gate run, largest
+first):` and `  519s  <case>  <section>` rows), so a green run names its costly
+cases in its own transcript rather than leaving them in run directories a green
+run does not upload.
 
 **Limit:** the nightly workflow is `schedule`/`workflow_dispatch` only, and no
 token is available here, so the fix is verified locally (one case, 953 s, held)
