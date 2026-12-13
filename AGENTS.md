@@ -281,6 +281,11 @@ shell, so the `nix-shell -p python3 --run …` wrapper is part of each command:
   for `selftest`, which pins pass, enforced, enforced-by-env, hosted and usage
   paths by diffing each against `scripts/avm-hot-bench-report.golden` byte for
   byte, the `[gap]` line and its number included.
+- `scripts/nightly-record [--run ID] [--write]` — turns a nightly run's public
+  `::notice` annotations (baseline verdict, per-case `gate:` clocks, section
+  roll-up) into rows for `docs/data/w3/nightly-drift-clocks.tsv`, with no token:
+  it reads `/check-runs/<job id>/annotations`. Without `--write` it prints the
+  rows; a run before the notice publish (e.g. #9) exits 2 with that reason.
 - `scripts/ci-logs` — reads a GitHub Actions job's log through the REST API
   with `GH_TOKEN` (or `GITHUB_TOKEN`) from the environment, because the web log
   needs admin rights. No arguments: the latest run on the current branch, its

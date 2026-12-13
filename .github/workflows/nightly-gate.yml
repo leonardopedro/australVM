@@ -203,8 +203,16 @@ jobs:
           # case `gate:` clocks) as check-run notices: annotations are public
           # through `/check-runs/<job id>/annotations` for a green run too,
           # which is how run #9's red tail was read without a token.
+          # Each `gate:` line is printed inside its case's `== name (Ns)` report,
+          # so carry that name onto the line; without it the public clocks are
+          # an unattributed list and `scripts/nightly-record` cannot build one
+          # clock per case.
           printf '%s\n' "$out" \
-            | grep -E '^(baseline: |w3-drift-controls: |timing: |gate: |slowest sections across the sweep|  +[0-9]+s  )' \
+            | awk '
+                /^== .* \([0-9]+s\)$/ { c=$0; sub(/^== /,"",c); sub(/ \([0-9]+s\)$/,"",c); next }
+                /^(baseline: |\[FAIL\] baseline: |w3-drift-controls: |timing: |gate: |slowest sections across the sweep|  +[0-9]+s  )/ {
+                  if ($0 ~ /^gate: / && c != "") print "[" c "] " $0; else print
+                }' \
             | head -n 40 \
             | while IFS= read -r line; do
                 printf '::notice title=drift-controls summary::%s\n' "${line//'%'/%25}"
@@ -356,7 +364,7 @@ jobs:
           # Same anonymous surface as the parallel half: a green run's baseline
           # verdict and timing are only in the step log otherwise.
           printf '%s\n' "$out" \
-            | grep -E '^(baseline: |timing: )' \
+            | grep -E '^(baseline: |\[FAIL\] baseline: |timing: )' \
             | head -n 20 \
             | while IFS= read -r line; do
                 printf '::notice title=drift-serial summary::%s\n' "${line//'%'/%25}"
