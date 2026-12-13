@@ -24,6 +24,14 @@
 # the copy readable without downloading the artifact or the run's log.
 #
 #   examples/nix-pkg/run.sh
+#   examples/nix-pkg/run.sh --x86-only
+#
+# `--x86-only` measures the x86_64 half on a machine with no `../dnx`: the
+# equivalence and digest stages are `dnx-verify`'s, so they are skipped and said
+# to be skipped, and the cells are built from the Austral sources under a local
+# plan whose `sources` are those files' own sha256 (`scripts/check-nix-pkg-x86`
+# runs this mode as a check). It needs `avm-pkg`, `austral` and `cps2cell`, and
+# an x86_64 host or an emulator + the musl std.
 #
 # `--digests-only` stops after the pair-digest table, which is computed from the
 # pair *sources* by dnx-verify and needs neither `austral` nor the bridge. That
@@ -31,10 +39,12 @@
 # leaves the table in the job summary and the annotation (`target/nix-pkg/
 # digests.tsv` is what the artifact upload then picks up).
 DIGESTS_ONLY=0
+X86_ONLY=0
 case ${1:-} in
   --digests-only) DIGESTS_ONLY=1 ;;
+  --x86-only) X86_ONLY=1 ;;
   "") ;;
-  *) echo "usage: run.sh [--digests-only]" >&2; exit 64 ;;
+  *) echo "usage: run.sh [--digests-only|--x86-only]" >&2; exit 64 ;;
 esac
 
 set -euo pipefail
@@ -56,13 +66,22 @@ pick() { # name, then candidates; print the first that exists
 }
 
 DNX_ROOT=${DNX_ROOT:-$(cd "$ROOT/.." && pwd)/dnx}
-DNX_VERIFY=${DNX_VERIFY:-$(pick dnx-verify \
-  "$DNX_ROOT/target/release/dnx-verify" \
-  "$DNX_ROOT/target/debug/dnx-verify")}
+# `--x86-only` exists so the other host's path can be measured by a machine that
+# has no `../dnx` checkout: it links and executes the same x86_64 cells, and
+# makes no equivalence claim (the digests above come from `dnx-verify`, and a
+# substitute that hashed files itself would be a second opinion, not the same
+# one).
+if [ "$X86_ONLY" = 0 ]; then
+  DNX_VERIFY=${DNX_VERIFY:-$(pick dnx-verify \
+    "$DNX_ROOT/target/release/dnx-verify" \
+    "$DNX_ROOT/target/debug/dnx-verify")}
+else
+  DNX_VERIFY=
+fi
 # The three package/execute tools are resolved only in full mode: in
 # `--digests-only` mode their absence (a bridge that did not build) is the
 # normal case, not a reason to stop before the table.
-if [ "$DIGESTS_ONLY" = 0 ]; then
+if [ "$DIGESTS_ONLY" = 0 ] || [ "$X86_ONLY" = 1 ]; then
   AVM_PKG=${AVM_PKG:-$(pick avm-pkg \
     "$ROOT/safestos/pkg/target/release/avm-pkg" \
     "$ROOT/safestos/pkg/target/debug/avm-pkg")}
@@ -71,9 +90,12 @@ if [ "$DIGESTS_ONLY" = 0 ]; then
     "$ROOT/safestos/cranelift/target/release/cps2cell" \
     "$ROOT/safestos/cranelift/target/debug/cps2cell")}
 
-  for tool in "$DNX_VERIFY" "$AVM_PKG" "$AVM_AUSTRAL" "$AVM_CPS2CELL"; do
+  for tool in "$AVM_PKG" "$AVM_AUSTRAL" "$AVM_CPS2CELL"; do
     [ -x "$tool" ] || { echo "run.sh: not executable: $tool" >&2; exit 1; }
   done
+  if [ "$X86_ONLY" = 0 ]; then
+    [ -x "$DNX_VERIFY" ] || { echo "run.sh: not executable: $DNX_VERIFY" >&2; exit 1; }
+  fi
 else
   [ -x "$DNX_VERIFY" ] || { echo "run.sh: not executable: $DNX_VERIFY" >&2; exit 1; }
 fi
@@ -143,6 +165,118 @@ resolve_args=(
   --resolve 'au_f64_add=0x20000020' --resolve 'au_f64_subtract=0x20000040'
   --resolve 'au_f64_multiply=0x20000060' --resolve 'au_f64_divide=0x20000080'
 )
+
+# The x86_64 half: capture each pair's cell for the other architecture, link it
+# in the store, and execute it — natively where this is an x86_64 host, through
+# `qemu-x86_64` otherwise. Both `--x86-only` and the full run use this one
+# function, so the mode that can run without `dnx-verify` measures the same code
+# the full run does.
+#
+# `cps2cell <in> <out> x86_64-unknown-linux-gnu` captures text for the other
+# architecture, so these are real x86_64 cells; only the run needs an emulator.
+# The executor is linked statically because this host has no x86_64 libc.
+x86_64_half() {
+  local name cps drv report got
+  local qemu executor host_kind
+  local native=0
+  case $(uname -m) in x86_64) native=1 ;; esac
+  if [ "$native" = 1 ]; then
+    # A native x86_64 host runs the page as it is: no emulator, no cross std.
+    rustc -O -o "$WORK/exec-image-x86_64" "$DIR/exec-image.rs" 2>"$WORK/x86-exec.err" || {
+      echo "run.sh: could not build the x86_64 executor ($(cat "$WORK/x86-exec.err"))" >&2
+      exit 1
+    }
+    executor=$WORK/exec-image-x86_64
+    host_kind="natively"
+  else
+    qemu=${AVM_QEMU:-$(command -v qemu-x86_64 || true)}
+    if [ -z "$qemu" ] && [ -x "$ROOT/../unfer/target/synth-tools/qemu-user/usr/bin/qemu-x86_64" ]; then
+      qemu=$ROOT/../unfer/target/synth-tools/qemu-user/usr/bin/qemu-x86_64
+    fi
+    if [ -z "$qemu" ]; then
+      echo "  note: no qemu-x86_64, so the x86_64 half is unmeasured here."
+      echo "        (set AVM_QEMU, or run scripts/check-synthesis-verify in ../unfer,"
+      echo "         which provisions one under target/synth-tools.)"
+      return 0
+    fi
+    # The host has no x86_64 libc, so the executor is linked statically.
+    if ! rustc --target x86_64-unknown-linux-musl -O -C linker=rust-lld \
+        -C link-self-contained=yes -o "$WORK/exec-image-x86_64" \
+        "$DIR/exec-image.rs" 2>"$WORK/x86-exec.err"; then
+      echo "  note: no static x86_64 build of the executor; the x86_64 half is unmeasured."
+      echo "        (\`rustup target add x86_64-unknown-linux-musl\` installs the std it needs.)"
+      return 0
+    fi
+    # `load --exec` spawns the program it is given, so the wrapper is what puts the
+    # emulator in front of the x86_64 executor.
+    printf '#!/bin/sh\nexec %s %s "$@"\n' "$qemu" "$WORK/exec-image-x86_64" \
+      > "$WORK/exec-x86_64.sh"
+    chmod +x "$WORK/exec-x86_64.sh"
+    executor=$WORK/exec-x86_64.sh
+    host_kind="under qemu"
+  fi
+  mkdir -p "$WORK/x86_64"
+  for name in "${names[@]}"; do
+    cps=$WORK/x86_64/$name.cps
+    "$AVM_AUSTRAL" compile "$DIR/$(aum_file "$name")" \
+      --target-type=c --no-entrypoint --output="$WORK/x86_64/$name.c" \
+      --use-cps-jit --allow-all --emit-cps="$cps" >/dev/null 2>&1
+    if ! "$AVM_CPS2CELL" "$cps" "$WORK/x86_64/$name.avce" \
+        x86_64-unknown-linux-gnu 2>"$WORK/x86_64/$name.err"; then
+      echo "  note: cps2cell cannot capture x86_64 ($(cat "$WORK/x86_64/$name.err")):"
+      echo "        build the bridge with cranelift-codegen's \`x86\` feature; the"
+      echo "        x86_64 half is unmeasured."
+      return 0
+    fi
+    # The derivation id the plan resolves, so the x86_64 cell is the same
+    # derivation as its host counterpart rather than a second identity.
+    drv=$("$AVM_PKG" drv-hash "$plan" "$name" |
+      sed -n 's/.*"target":"\([0-9a-f]\{64\}\)".*/\1/p')
+    [ -n "$drv" ] || { echo "run.sh: no derivation id for $name" >&2; exit 1; }
+    "$AVM_PKG" --store "$STORE" build "$WORK/x86_64/$name.avce" \
+      --drv "$drv" --name "$name" --version 1.0.0 --sign "$SEED" \
+      -o "$WORK/x86_64/$name.avm" >/dev/null
+    report=$("$AVM_PKG" --store "$STORE" load "$WORK/x86_64/$name.avm" \
+      --policy "$POLICY" --base 0x10000000 "${resolve_args[@]}" \
+      --exec "$executor")
+    got=$(word_of "$report")
+    [ -n "$got" ] || { echo "run.sh: $name produced no value in: $report" >&2; exit 1; }
+    if [ "$got" != "$(expected_word "$name")" ]; then
+      echo "  [fail] $name executed to $got on x86_64, Nix value is $(expected "$name")" >&2
+      printf '%s\n' "$report" >&2
+      exit 1
+    fi
+    echo "  [ok]   $name executes to $got (x86_64 cell, $host_kind)"
+  done
+}
+
+# `--x86-only`: the pair digests, the equivalence check and the host execution
+# above all need `dnx-verify` (or a host cell to compare against), so this mode
+# starts from the Austral sources instead. The plan is local and says so: its
+# `sources` are the source files' own sha256, which is an identity for the build,
+# not the verified Nix net digest.
+if [ "$X86_ONLY" = 1 ]; then
+  echo "== x86_64-only mode (no dnx-verify: equivalence and digests are not measured here)"
+  plan=$WORK/plan.local.json
+  {
+    printf '{ "derivations": [\n'
+    first=1
+    for name in "${names[@]}"; do
+      digest=$(sha256sum "$DIR/$(aum_file "$name")" | cut -d' ' -f1)
+      [ "$first" = 1 ] || printf ',\n'
+      first=0
+      printf '    { "name": "%s", "version": "1.0.0", "builder_symbol": "austral.translate",\n' "$name"
+      printf '      "dependencies": [], "sources": ["%s"], "env_vars": [], "totality": "proven" }' "$digest"
+    done
+    printf '\n  ] }\n'
+  } > "$plan"
+  "$AVM_PKG" --store "$STORE" --prefix "$PREFIX" init >/dev/null
+  echo "== execution (the same pairs, captured for x86_64)"
+  x86_64_half
+  echo
+  echo "store: $STORE   plan: $plan   cells: $WORK/x86_64"
+  exit 0
+fi
 
 # The digests come before the gate on purpose: when the pinned translator's
 # encoding moves, the batch reports every pair as different and this table is
@@ -292,62 +426,7 @@ for name in "${names[@]}"; do
 done
 
 echo "== x86_64 execution (the same pairs, captured for the other host)"
-# `cps2cell <in> <out> x86_64-unknown-linux-gnu` captures text for the other
-# architecture, so these are real x86_64 cells; only the run needs an emulator.
-# The executor is linked statically because this host has no x86_64 libc.
-QEMU=${AVM_QEMU:-$(command -v qemu-x86_64 || true)}
-if [ -z "$QEMU" ] && [ -x "$ROOT/../unfer/target/synth-tools/qemu-user/usr/bin/qemu-x86_64" ]; then
-  QEMU=$ROOT/../unfer/target/synth-tools/qemu-user/usr/bin/qemu-x86_64
-fi
-if [ -z "$QEMU" ]; then
-  echo "  note: no qemu-x86_64, so the x86_64 half is unmeasured here."
-  echo "        (set AVM_QEMU, or run scripts/check-synthesis-verify in ../unfer,"
-  echo "         which provisions one under target/synth-tools.)"
-elif ! rustc --target x86_64-unknown-linux-musl -O -C linker=rust-lld \
-    -C link-self-contained=yes -o "$WORK/exec-image-x86_64" \
-    "$DIR/exec-image.rs" 2>"$WORK/x86-exec.err"; then
-  echo "  note: no static x86_64 build of the executor; the x86_64 half is unmeasured."
-  echo "        (\`rustup target add x86_64-unknown-linux-musl\` installs the std it needs.)"
-else
-  # `load --exec` spawns the program it is given, so the wrapper is what puts the
-  # emulator in front of the x86_64 executor.
-  printf '#!/bin/sh\nexec %s %s "$@"\n' "$QEMU" "$WORK/exec-image-x86_64" \
-    > "$WORK/exec-x86_64.sh"
-  chmod +x "$WORK/exec-x86_64.sh"
-  mkdir -p "$WORK/x86_64"
-  for name in "${names[@]}"; do
-    cps=$WORK/x86_64/$name.cps
-    "$AVM_AUSTRAL" compile "$DIR/$(aum_file "$name")" \
-      --target-type=c --no-entrypoint --output="$WORK/x86_64/$name.c" \
-      --use-cps-jit --allow-all --emit-cps="$cps" >/dev/null 2>&1
-    if ! "$AVM_CPS2CELL" "$cps" "$WORK/x86_64/$name.avce" \
-        x86_64-unknown-linux-gnu 2>"$WORK/x86_64/$name.err"; then
-      echo "  note: cps2cell cannot capture x86_64 ($(cat "$WORK/x86_64/$name.err")):"
-      echo "        build the bridge with cranelift-codegen's \`x86\` feature; the"
-      echo "        x86_64 half is unmeasured."
-      break
-    fi
-    # The derivation id the plan resolves, so the x86_64 cell is the same
-    # derivation as its host counterpart rather than a second identity.
-    drv=$("$AVM_PKG" drv-hash "$plan" "$name" |
-      sed -n 's/.*"target":"\([0-9a-f]\{64\}\)".*/\1/p')
-    [ -n "$drv" ] || { echo "run.sh: no derivation id for $name" >&2; exit 1; }
-    "$AVM_PKG" --store "$STORE" build "$WORK/x86_64/$name.avce" \
-      --drv "$drv" --name "$name" --version 1.0.0 --sign "$SEED" \
-      -o "$WORK/x86_64/$name.avm" >/dev/null
-    report=$("$AVM_PKG" --store "$STORE" load "$WORK/x86_64/$name.avm" \
-      --policy "$POLICY" --base 0x10000000 "${resolve_args[@]}" \
-      --exec "$WORK/exec-x86_64.sh")
-    got=$(word_of "$report")
-    [ -n "$got" ] || { echo "run.sh: $name produced no value in: $report" >&2; exit 1; }
-    if [ "$got" != "$(expected_word "$name")" ]; then
-      echo "  [fail] $name executed to $got on x86_64, Nix value is $(expected "$name")" >&2
-      printf '%s\n' "$report" >&2
-      exit 1
-    fi
-    echo "  [ok]   $name executes to $got (x86_64 cell, under qemu)"
-  done
-fi
+x86_64_half
 
 echo
 echo "store: $STORE   plan: $plan   cells: $WORK/cells"

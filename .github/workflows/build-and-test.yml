@@ -342,6 +342,13 @@ jobs:
           DNX_VERIFY: ${{ runner.temp }}/pin/dnx/target/release/dnx-verify
         run: nix develop -c bash ./examples/nix-pkg/run.sh
 
+      # The x86_64 half is not a `dnx-verify` measurement, so it is also its own
+      # step: `run.sh --x86-only` skips the equivalence and digest stages (and
+      # says so) and asserts every pair's cell links and executes for x86_64.
+      # This runner is x86_64, so that half runs natively here — no emulator.
+      - name: x86_64 half without dnx-verify
+        run: nix develop -c bash scripts/check-nix-pkg-x86
+
       # The execution step above is only meaningful if a broken linker fails
       # it. This control reverts the rel32 fix, rebuilds avm-pkg, and requires
       # the cell to stop returning 42; it also requires the Cedar Execute gate

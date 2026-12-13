@@ -294,8 +294,9 @@ cell is read. It needs no compiler, and there is no `--cells` to fall back on.
   both executors print their table with `--stubs` and call one entry with
   `--selftest SYMBOL A B [C]`, so an overflowing pair dies of `SIGTRAP`
   (`scripts/check-synthesis-verify` in `../unfer` drives exactly that, and also
-  runs the x86_64 page under `qemu-x86_64` — which it installs itself when the
-  host is not x86_64 — since the AArch64 host cannot run it natively). Running
+  runs the *other* architecture's page under an emulator it installs itself:
+  `qemu-x86_64` from an AArch64 host, `qemu-aarch64` from an x86_64 one, each
+  with a static musl build of that page's executor). Running
   that page is what caught the Float64 comparisons reading `xmm0`/`xmm1` before
   loading them from the argument registers — `lt` was wrong and `le`/`ge`/`eq`/
   `ne` only looked right on zeroed registers. A whole x86_64 cell is executed
@@ -306,4 +307,13 @@ cell is read. It needs no compiler, and there is no `--cells` to fall back on.
   hosts' cells are demonstrated outside the gate too; they find the emulator via
   `AVM_QEMU`, `PATH`, or the gate's `target/synth-tools` copy, print a note and
   skip when none is available, and pick the host executor by `uname -m`
-  (`exec-image-aarch64.rs` on AArch64) rather than assuming x86_64.
+  (`exec-image-aarch64.rs` on AArch64) rather than assuming x86_64. The x86_64
+  half needs no emulator on an x86_64 host, where it runs the page natively.
+
+  `run.sh --x86-only` measures that half on a machine with no `../dnx`: it skips
+  the `dnx-verify` equivalence and digest stages (and prints that it has), builds
+  each cell from the Austral source under a local plan whose `sources` are those
+  files' own sha256, and then runs the same function the full run uses.
+  `scripts/check-nix-pkg-x86` is the check around it — it reads the pair list out
+  of `run.sh`, requires an execution line for every pair, and exits 2 rather than
+  0 when the half could not run at all, so an unmeasured half is never a pass.

@@ -1,0 +1,76 @@
+#!/usr/bin/env bash
+#
+# check-nix-pkg-x86 — the x86_64 half of `examples/nix-pkg/run.sh`, measured.
+#
+# `run.sh` itself needs `dnx-verify` (`../dnx`) for the equivalence and digest
+# stages, so on a machine without that checkout its x86_64 section could only be
+# read, not run. `--x86-only` skips exactly those `dnx-verify` stages — and says
+# so in its own first line — and then captures every pair's cell for x86_64,
+# links it in a real `avm-pkg` store and executes it: natively on an x86_64
+# host, through `qemu-x86_64` from an AArch64 one. This script runs that mode and
+# asserts its result rather than leaving it to a reader:
+#
+#   * exit 0, and one execution line for every pair `run.sh` packages (the list
+#     is read out of `run.sh`, so a pair added there cannot be skipped here);
+#   * the resolved value is the pair's Nix value (`run.sh` already fails on a
+#     mismatch, and this requires the line to exist at all);
+#   * "unmeasured" is not a pass. If no emulator (or no static executor) can be
+#     had, `run.sh` prints a note and continues, so this exits 2 — a missing
+#     tool, not a verdict — instead of reporting a green half that did not run.
+#
+# Requirements: `avm-pkg`, `austral`, `cps2cell`; and on a non-x86_64 host
+# `qemu-x86_64` plus the `x86_64-unknown-linux-musl` std. Paths can be
+# overridden with AVM_PKG, AVM_AUSTRAL, AVM_CPS2CELL, AVM_QEMU, and the work
+# root with AVM_NIXPKG_WORK.
+#
+# Usage: scripts/check-nix-pkg-x86
+# Exit: 0 every pair executed; 1 a pair did not, or run.sh failed; 2 a tool is
+#       missing (the half is unmeasured, which is not a pass).
+set -euo pipefail
+
+HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+ROOT=$(cd "$HERE/.." && pwd)
+NIXPKG=$ROOT/examples/nix-pkg
+WORK=${AVM_NIXPKG_WORK:-$ROOT/target/nix-pkg-x86-check}
+
+# The packaged pairs, as `run.sh` states them (it holds the only list).
+names=$(sed -n 's/^names=(\(.*\))$/\1/p' "$NIXPKG/run.sh")
+if [ -z "$names" ]; then
+  echo "check-nix-pkg-x86: could not read the pair list out of $NIXPKG/run.sh." >&2
+  exit 1
+fi
+
+set +e
+out=$(AVM_NIXPKG_WORK="$WORK" bash "$NIXPKG/run.sh" --x86-only 2>&1)
+status=$?
+set -e
+printf '%s\n' "$out"
+
+if [ "$status" -ne 0 ]; then
+  if printf '%s\n' "$out" | grep -qE '^run\.sh: (no .* found|not executable)'; then
+    echo "check-nix-pkg-x86: a tool is missing, so the x86_64 half is unmeasured here." >&2
+    exit 2
+  fi
+  echo "check-nix-pkg-x86: run.sh --x86-only failed (exit $status)." >&2
+  exit 1
+fi
+
+# `run.sh` keeps going when it cannot run the half at all; that is a gap.
+if printf '%s\n' "$out" | grep -q 'x86_64 half is unmeasured'; then
+  echo "check-nix-pkg-x86: the x86_64 half did not run (unmeasured, not a pass):" >&2
+  printf '%s\n' "$out" | grep -A2 'unmeasured' >&2 || true
+  exit 2
+fi
+
+missing=
+for name in $names; do
+  printf '%s\n' "$out" | grep -qF "[ok]   $name executes to" || missing="$missing $name"
+done
+if [ -n "$missing" ]; then
+  echo "check-nix-pkg-x86: no execution line for:$missing" >&2
+  exit 1
+fi
+
+count=$(printf '%s\n' "$out" | grep -c 'executes to .*(x86_64 cell')
+echo "check-nix-pkg-x86: $count x86_64 cell(s) captured, linked and executed" \
+     "(run.sh --x86-only, no dnx-verify; store: $WORK/store)"
