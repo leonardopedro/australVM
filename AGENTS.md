@@ -286,6 +286,12 @@ shell, so the `nix-shell -p python3 --run …` wrapper is part of each command:
   roll-up) into rows for `docs/data/w3/nightly-drift-clocks.tsv`, with no token:
   it reads `/check-runs/<job id>/annotations`. Without `--write` it prints the
   rows; a run before the notice publish (e.g. #9) exits 2 with that reason.
+  `selftest` reads the notice awk out of `.github/workflows/nightly-gate.yml`,
+  runs it over a sample `report_case` transcript, and feeds the lines through
+  the reader; its negative control restores a column-0 `gate:` selector and
+  requires the clocks to disappear, which is the 2026-12-13 defect it caught.
+  The nightly `drift-controls` job runs it before the sweep, and
+  `make annotation-selftests` runs it locally.
 - `scripts/ci-logs` — reads a GitHub Actions job's log through the REST API
   with `GH_TOKEN` (or `GITHUB_TOKEN`) from the environment, because the web log
   needs admin rights. No arguments: the latest run on the current branch, its
