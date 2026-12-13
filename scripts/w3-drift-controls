@@ -951,22 +951,17 @@ run_all() {  # case names on stdin
     # Fail fast when the tree is already red. A case's extra failures cannot be
     # attributed to its drift if the unmutated gate fails the same checks: run
     # 49073037852 spent 4 h before two controls named a stale citation pin that
-    # every case had inherited. One unperturbed run at the start turns that into
-    # a verdict in ~30 min. A single named case skips it (debugging one case
-    # should not pay for a baseline), and `W3_DRIFT_BASELINE=0` opts out.
+    # every case had inherited. `scripts/gate-baseline` runs the unperturbed gate
+    # once and prints the verdict, so the same guard sits in front of the serial
+    # half (the Makefile's `drift-serial`). A single named case skips it
+    # (debugging one case should not pay for a baseline), and
+    # `W3_DRIFT_BASELINE=0` opts out.
     if [ "${#want[@]}" -gt 1 ] && [ "${W3_DRIFT_BASELINE:-1}" != 0 ]; then
-        local base_rc=0 base_log="$RUN_DIR/baseline/g" base_summary base_fails
+        local base_rc=0 base_log="$RUN_DIR/baseline/g.log"
         mkdir -p "$RUN_DIR/baseline"
-        CASE=baseline
-        gate_run "$base_log" || base_rc=$?
-        CASE=""
+        GATE_BASELINE_TIMEOUT="$W3_DRIFT_CASE_TIMEOUT" \
+            "$ROOT/scripts/gate-baseline" "$base_log" || base_rc=$?
         if [ "$base_rc" -ne 0 ]; then
-            base_summary="$(grep '^verify-invariants: ' "$base_log" | tail -1)"
-            base_fails="$(grep '^\[FAIL\] ' "$base_log" | sed 's/^\[FAIL\] //' \
-                | paste -sd ';' - | sed 's/;/; /g')"
-            say "w3-drift-controls: [FAIL] baseline: the gate is red before any drift (exit $base_rc${base_summary:+; $base_summary})"
-            say "  failing check(s): ${base_fails:-none printed (see $RUN_DIR/baseline)}"
-            say "  no case was run: a case's extra failures cannot be attributed to its drift while the baseline is red"
             record_timing 0 "${#want[@]}" "$JOBS" "$SECONDS" failed 0 \
                 "$(printf '%s' "${want[*]}")" -
             return 1

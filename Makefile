@@ -380,8 +380,15 @@ drift-parallel: | check-bridge-fresh stage-bridge
 # shell, and swallowed output would leave the killed run with no transcript of
 # the control it died in. `tee` keeps a copy only for the verdict grep.
 
+# The three tree-moving controls share the parallel half's baseline guard: one
+# unperturbed `scripts/gate-baseline` run first, so a red tree stops them with a
+# single named verdict instead of three failures inherited from the same checks.
 .PHONY: drift-serial
 drift-serial: | check-bridge-fresh stage-bridge
+	@if [ "$${W3_DRIFT_BASELINE:-1}" != 0 ]; then \
+	  echo "--- baseline: one unperturbed gate before the tree-moving controls"; \
+	  scripts/gate-baseline || exit $$?; \
+	fi
 	@echo "--- scripts/w5-resample-drift-control (holds the root bridge copy aside: serial)"
 	@bash scripts/w5-resample-drift-control
 	@echo "--- scripts/obj-drift-control (edits the tree, rebuilds: serial)"

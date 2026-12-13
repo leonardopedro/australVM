@@ -1,0 +1,77 @@
+#!/usr/bin/env bash
+# gate-baseline — one unperturbed `verify-invariants` run, as the guard in front
+# of a drift sweep.
+#
+# A drift case measures "this perturbation moves these checks". That claim needs
+# a green tree: if the unperturbed gate is already red, every case's transcript
+# inherits the red and its own verdict cannot be separated from it. Run
+# 49073037852 spent four hours before two controls reported a stale citation pin
+# that every case had carried from the start.
+#
+# Usage:
+#   scripts/gate-baseline [LOG]
+#
+# LOG keeps the gate's transcript (the w3 sweep passes
+# `runs/<id>/baseline/g.log`); without it the run goes to a temp file and only a
+# failure keeps it. `GATE_BASELINE_TIMEOUT` (default 2700) bounds the run, the
+# same bound a drift case gets, and the gate's own TERM trap names the section it
+# was inside when the bound fires. `GATE_BASELINE_TMPDIR` is exported as TMPDIR
+# for the run, so a caller with a scratch tmp can keep the baseline out of the
+# sweep's per-case tmp.
+#
+# The verdict is one line on green and the reason on red:
+#   baseline: verify-invariants: 325 passed, 11 explained gap(s), 0 failed (exit 0)
+#   [FAIL] baseline: the gate is red before any drift (exit 1; verify-invariants: …)
+#     failing check(s): …
+#     no drift case or control was run: a failure here cannot be attributed to a drift
+#
+# Exit: 0 green, 1 red (including a bound kill), 2 no gate at the expected path.
+set -uo pipefail
+
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT="$(cd "$here/.." && pwd)"
+GATE="$ROOT/scripts/verify-invariants"
+
+[ -f "$GATE" ] || { printf 'gate-baseline: no gate at %s\n' "$GATE" >&2; exit 2; }
+
+LOG="${1:-}"
+tmp=""
+if [ -z "$LOG" ]; then
+    tmp="$(mktemp)"
+    LOG="$tmp"
+fi
+mkdir -p "$(dirname "$LOG")" 2>/dev/null || true
+
+bound="${GATE_BASELINE_TIMEOUT:-2700}"
+runner=(bash "$GATE")
+if command -v timeout >/dev/null 2>&1; then
+    runner=(timeout "$bound" "${runner[@]}")
+fi
+
+rc=0
+( cd "$ROOT" \
+    && { [ -z "${GATE_BASELINE_TMPDIR:-}" ] || export TMPDIR="$GATE_BASELINE_TMPDIR"; } \
+    && "${runner[@]}" ) >"$LOG" 2>&1 || rc=$?
+
+summary="$(grep '^verify-invariants: ' "$LOG" | tail -1)"
+if [ "$rc" -eq 0 ]; then
+    printf 'baseline: %s (exit 0)\n' "${summary:-verify-invariants exited 0 without a summary}"
+    [ -z "$tmp" ] || rm -f "$tmp"
+    exit 0
+fi
+
+if [ "$rc" -eq 124 ]; then
+    printf '[FAIL] baseline: killed at the %ss bound before any drift; the gate was inside:\n' "$bound"
+    grep '^\[clock\] .*(cut short' "$LOG" | tail -1 | sed 's/^/  /'
+    printf '  no drift case or control was run: the bound is a measurement of this host, not a verdict\n'
+    [ -z "$tmp" ] || printf '  log: %s\n' "$LOG"
+    exit 1
+fi
+
+fails="$(grep '^\[FAIL\] ' "$LOG" | sed 's/^\[FAIL\] //' | paste -sd ';' - | sed 's/;/; /g')"
+printf '[FAIL] baseline: the gate is red before any drift (exit %s%s)\n' \
+    "$rc" "${summary:+; $summary}"
+printf '  failing check(s): %s\n' "${fails:-none printed (see $LOG)}"
+printf '  no drift case or control was run: a failure here cannot be attributed to a drift\n'
+[ -z "$tmp" ] || printf '  log: %s\n' "$LOG"
+exit 1
