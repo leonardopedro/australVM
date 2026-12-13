@@ -15,12 +15,12 @@
 # descriptor golden and the U30 inventory still run in `build-and-test.yml`,
 # and `umbrella-cross-target` keeps its own job there.
 #
-# Bounds: `W3_DRIFT_CASE_TIMEOUT` (3600 s) per gate run inside the sweep names
+# Bounds: `W3_DRIFT_CASE_TIMEOUT` (2700 s) per gate run inside the sweep names
 # the stuck case, the sweep's step 310 min / job 360 min (the GitHub-hosted job
-# ceiling), and the lane job 180 min. The case bound is 3600 s because the gate
-# now clocks each of its sections: the two slowest cases measured 1131 s and
-# 1150 s on a 2-core host (519–533 s of each in `W2/W5/W6`), so 3600 s is 3.1x a
-# serial run, and 2400 s was too tight on the runner rather than saving a stall —
+# ceiling), and the lane job 180 min. The case bound is 2700 s because the gate
+# now clocks each of its sections: run 49073037852 (2026-12-13) measured ten
+# gate runs at 1663–1745 s each (709–725 s of each in `W2/W5/W6`), so 2700 s is
+# 1.55x the slowest measured case, and 2400 s was too tight on the runner rather than saving a stall —
 # run 49000688847 (2026-12-12) killed `pinned-export-gap` at 2400 s under `-j 4`,
 # where four concurrent gate runs were the cost. A timeout now prints its bound,
 # the elapsed clock it died at and the section the gate was inside. The case
