@@ -1131,7 +1131,8 @@ the artifact, so `mm0-c` checks them too.
   **The thirteen former `copy` rows.**
   `scripts/w3-drift-controls` is those thirteen controls under one entry point
   (`<case>`, `--list`, or `all`), plus `cert-approved` for the digest the
-  certificate's approval citation carries — fourteen cases. Each case builds a
+  certificate's approval citation carries — fourteen cases then (`--list`
+  reports 21 today). Each case builds a
   scratch copy, drifts one claim in it, runs the whole gate with the read-only
   override that points at the copy, and requires exit 1 with the expected
   `[FAIL]` line — and the `[pass]` lines that must not move. Since 2026-11-19
@@ -1188,13 +1189,18 @@ the artifact, so `mm0-c` checks them too.
   was written before the column existed. Rows written before `gap` and `cases`
   cannot be attributed to a case, and are not the ledger's evidence for anything.
 
-  That is all 14 cases in **62m43s** at `-j 1` (268 s each) against **44m9s** at
+  That was all 14 cases in **62m43s** at `-j 1` (268 s each) against **44m9s** at
   `-j 2` (189 s of wall clock per case, ~379 s of work, because two gate runs
   share the core) — 18m34s, 30%, off. The second core is worth 1.42x rather than
   2x because a single gate run is itself mostly serial, and every case still
   holds under `-j 2` (the same 14 `holds` as at `-j 1`), which is the check that
   the cases really are independent: own scratch tree, own `TMPDIR`, repository
-  read-only. Those two rows predate the recorder and were entered from the runs'
+  read-only. The set has grown since: `--list` reports 21 cases, and the whole
+  21-case sweep in one command at `-j 1` on 2026-12-13 (`09a4f16b3`) is the
+  `2026-12-13\t09a4f16b3\t1\t21\t17615\t838\t21/21\t0\theld` row — 838 s per
+  case, all 21 held. That row is the current figure; the 62m43s/44m9s pair is
+  the historical speed-up measurement of the then-14 cases, not an estimate of
+  today's sweep. The two 14-case rows predate the recorder and were entered from the runs'
   own gate logs; every row after them is written by the run itself. Reproduce
   with `W3_DRIFT_RECORD=docs/data/w3/drift-timings.tsv bash
   scripts/w3-drift-controls -j 2 all`, under `nix develop`. The five read-only

@@ -258,7 +258,11 @@ shell, so the `nix-shell -p python3 --run …` wrapper is part of each command:
   `selftest` before `cargo test` (`build-and-test.yml`), which is what keeps it
   from rotting. `make annotation-selftests` runs it and
   `scripts/avm-hot-bench-report`'s selftest locally (plain bash: no dune, no
-  bridge).
+  bridge). The green path fills the ten slots with per-binary lines, so the
+  workspace total used to be the eleventh and unreadable; the avm-pkg step now
+  writes the `expect` output to `$GITHUB_STEP_SUMMARY` and emits the total line
+  as the step's **first** `::notice` (`title=avm-pkg test totals`), ahead of
+  the census lines.
   The workspace total is written down three times — this step's own name
   (`(N passed / M ignored, measured DATE)`), the README banner and §3 of
   `PLAN_avm_pkg.md` — so `declared [ROOT]` compares them (exit 1, naming the
@@ -291,7 +295,15 @@ shell, so the `nix-shell -p python3 --run …` wrapper is part of each command:
   the reader; its negative control restores a column-0 `gate:` selector and
   requires the clocks to disappear, which is the 2026-12-13 defect it caught.
   The nightly `drift-controls` job runs it before the sweep, and
-  `make annotation-selftests` runs it locally.
+  `make annotation-selftests` runs it locally. `--pending` records every recent
+  completed run the table has no row for (the catch-up path: a run whose
+  watcher died with its sandbox is still appendable later), and `--dump PATH`
+  writes the raw notices behind the rows. The nightly workflow's
+  `record-clocks` job (`needs: [drift-controls, drift-serial]`, `always()`, 10
+  min) runs the reader on GitHub's infrastructure after both halves and
+  uploads the rows and raw notices as a 90-day artifact plus the job summary,
+  so the evidence outlives any one machine; it does not commit —
+  `nightly-record --pending --write` is the one-command owner catch-up.
 - `scripts/ci-logs` — reads a GitHub Actions job's log through the REST API
   with `GH_TOKEN` (or `GITHUB_TOKEN`) from the environment, because the web log
   needs admin rights. No arguments: the latest run on the current branch, its
