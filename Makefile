@@ -658,6 +658,26 @@ gate-worktree:
 	  echo "--- run the gate there:"; \
 	  echo "---   ( cd $$wt && nix develop \"git+file://$$wt#ocaml\" -c bash scripts/verify-invariants )"'
 
+# ── Record a gate transcript ────────────────────────────────────────────────
+# The last step of `gate-worktree` is a gate run, and its output is evidence for
+# one commit: it belongs in `docs/data/gate/` with a README row whose numbers are
+# read off the run. Doing that by hand is how a transcript ends up named for a
+# different commit than the one it measured, so this target runs the gate in the
+# prepared worktree and writes both (`scripts/gate-transcript`). The worktree is
+# refreshed first, which is what keeps the recorded commit the tree's HEAD.
+#
+#   make gate-transcript                      # today's file, no suffix
+#   make gate-transcript GATE_SUFFIX=head     # a second run at the same commit
+#
+# The recipe exits with the gate's status: a red run still records its transcript
+# and row, because that is the run whose record matters. A named file is never
+# overwritten — a transcript is evidence for one run.
+GATE_SUFFIX ?=
+GATE_TMPDIR ?= $(dir $(GATE_WORKTREE))tmp
+.PHONY: gate-transcript
+gate-transcript: | gate-worktree
+	@bash scripts/gate-transcript --worktree "$(GATE_WORKTREE)" --tmpdir "$(GATE_TMPDIR)" $(if $(GATE_SUFFIX),--suffix "$(GATE_SUFFIX)",)
+
 # ── The bridge crate's Rust suites ─────────────────────────────────────────
 # A bare `cargo test` is the same peak-memory step `CARGO_JOBS` caps for
 # `make bridge`, only worse: it spawns one `rustc` per core *and* links the
