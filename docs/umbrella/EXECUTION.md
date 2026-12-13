@@ -5164,6 +5164,17 @@ spent **709–725 s** (~42%), `pkg` **310–344 s** (~19%) and `Egison`
 cost rather than near it, and the gap between runs is small (82 s wall, 16 s in
 `W2/W5/W6`), so the lowering is argued from a stable per-case cost.
 
+The sweep also stops at a red baseline now: `scripts/w3-drift-controls` runs the
+unperturbed gate once before the cases (`W3_DRIFT_BASELINE`, default 1) and
+aborts with `[FAIL] baseline: the gate is red before any drift` plus the gate's
+`[FAIL]` lines, so a recurrence of this shape reads as one verdict in ~30 min
+instead of two control failures after 4 h. The stale pin itself is now one named
+line: the new `Citations: every pinned digest under mm0/ matches the file it
+names` check scans every `-- cites:` line under `mm0/` (and `AUSTRALVM_CLIF`
+when set) and prints `mm0/proof_chain/npu_operator.mm0(cites
+lib/npu_dma_gate.ml)`, rather than surfacing only through the §W9.3 projection
+check's name. `clif-citations` measures its failure.
+
 The nightly therefore runs the sweep as two jobs, not one longer one.
 `drift-controls` is the parallel half (`make test-drift-parallel`: the L14.2
 model, the w3 cases and the read-only controls) under the measured 310 min step

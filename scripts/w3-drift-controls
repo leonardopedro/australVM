@@ -162,6 +162,13 @@ JOBS="${W3_DRIFT_JOBS:-1}"
 # timed-out case fails *as that case*, by name, instead of stopping the sweep —
 # and `gate_run` prints the bound and the elapsed clock it died at, because a
 # truncated log otherwise reads as a gate that produced no summary.
+# Before any case the sweep runs the unperturbed gate once (`W3_DRIFT_BASELINE`,
+# default 1; `0` opts out). A red baseline stops the sweep there with the gate's
+# summary and its `[FAIL]` lines, because a case's extra failures cannot be
+# attributed to its drift while the tree is already red — run 49073037852 took
+# 4 h to report two controls, both downstream of one stale citation pin that
+# every case had inherited. The baseline run is bounded by the same timeout and
+# is not counted as a case in the timing row.
 W3_DRIFT_CASE_TIMEOUT="${W3_DRIFT_CASE_TIMEOUT:-2700}"
 case_timeout() {
     if command -v timeout >/dev/null 2>&1; then
@@ -423,6 +430,10 @@ if n != 1:
 pathlib.Path(sys.argv[2]).write_text(new)
 PY
     gate_run "$cw/g" AUSTRALVM_CLIF="$cw/clif.mm0" || true
+    # The census reads the override too, so the same flipped digit must name
+    # this copy in the one-line `Citations:` check rather than only through the
+    # refinement's projection.
+    expect_fail "Citations: every pinned digest under mm0/ matches the file it names" "$cw/g" &&
     expect_fail "W9.3: the refinement's citations still match their artifacts" "$cw/g" &&
     expect_pass "W9.3: certification state matches mm0/approved/" "$cw/g"
 }
@@ -937,6 +948,30 @@ report_case() {  # print a finished case's report, return its status
 run_all() {  # case names on stdin
     local -a want=() running=0
     while IFS= read -r c; do [ -n "$c" ] && want+=("$c"); done
+    # Fail fast when the tree is already red. A case's extra failures cannot be
+    # attributed to its drift if the unmutated gate fails the same checks: run
+    # 49073037852 spent 4 h before two controls named a stale citation pin that
+    # every case had inherited. One unperturbed run at the start turns that into
+    # a verdict in ~30 min. A single named case skips it (debugging one case
+    # should not pay for a baseline), and `W3_DRIFT_BASELINE=0` opts out.
+    if [ "${#want[@]}" -gt 1 ] && [ "${W3_DRIFT_BASELINE:-1}" != 0 ]; then
+        local base_rc=0 base_log="$RUN_DIR/baseline/g" base_summary base_fails
+        mkdir -p "$RUN_DIR/baseline"
+        CASE=baseline
+        gate_run "$base_log" || base_rc=$?
+        CASE=""
+        if [ "$base_rc" -ne 0 ]; then
+            base_summary="$(grep '^verify-invariants: ' "$base_log" | tail -1)"
+            base_fails="$(grep '^\[FAIL\] ' "$base_log" | sed 's/^\[FAIL\] //' \
+                | paste -sd ';' - | sed 's/;/; /g')"
+            say "w3-drift-controls: [FAIL] baseline: the gate is red before any drift (exit $base_rc${base_summary:+; $base_summary})"
+            say "  failing check(s): ${base_fails:-none printed (see $RUN_DIR/baseline)}"
+            say "  no case was run: a case's extra failures cannot be attributed to its drift while the baseline is red"
+            record_timing 0 "${#want[@]}" "$JOBS" "$SECONDS" failed 0 \
+                "$(printf '%s' "${want[*]}")" -
+            return 1
+        fi
+    fi
     local -a order=()
     for c in "${want[@]}"; do
         mkdir -p "$work/$c"        # the redirect below needs it before the subshell runs
