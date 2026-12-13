@@ -5008,7 +5008,10 @@ listing it prints the five largest sections across every case, each with the
 case that spent it (`slowest sections across the sweep (per gate run, largest
 first):` and `  519s  <case>  <section>` rows), so a green run names its costly
 cases in its own transcript rather than leaving them in run directories a green
-run does not upload.
+run does not upload. The nightly workflow also copies that roll-up, the sweep's
+verdict and its `timing:` line into `$GITHUB_STEP_SUMMARY`, because a green run
+uploads no logs artifact and its step log answers 403 anonymously — the job
+summary is the one surface a reader without a token can still see.
 
 **Limit:** the nightly workflow is `schedule`/`workflow_dispatch` only, and no
 token is available here, so the fix is verified locally (one case, 953 s, held)
