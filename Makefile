@@ -601,9 +601,12 @@ chain-pair:
 # checkout another session is editing. Preparing one by hand is four commands in
 # the wrong order for one of them to be remembered (`git worktree add`, the two
 # sibling links, `make bridge`, `make all`) plus the two Rust binaries the LFI
-# and GPU checks execute (`lfi-verify`, `avm-gpu`); forgetting the links fails
-# `make bridge` with `no matching package named 'arctic'`, and forgetting the
-# binaries turns two gate checks into setup failures that read like drift.
+# and GPU checks execute (`lfi-verify`, `avm-gpu`, `avm-target`); forgetting the
+# links fails `make bridge` with `no matching package named 'arctic'`, and
+# forgetting the binaries turns two gate checks into setup failures that read
+# like drift. `avm-gpu`/`avm-target` are **release** builds because that is the
+# path G16b/G18/G21a/PC10 look for a checker at: measured 2026-12-13, a debug
+# `avm-gpu` left those four as `[gap]` "not built" on a worktree that had one.
 #
 # The links go *beside* the worktree, not inside it: `safestos/cranelift`
 # resolves its path dependencies as `../../../unfer` and `../../../dynamic-arctic`,
@@ -641,11 +644,13 @@ gate-worktree:
 	  make -C "$$wt" bridge; \
 	  make -C "$$wt" all; \
 	  ( cd "$$wt/safestos/pkg" && cargo build -p avm-exec --bin lfi-verify ); \
-	  ( cd "$$wt/safestos/gpu" && cargo build ); \
+	  ( cd "$$wt/safestos/gpu" && cargo build --release --bin avm-gpu && \
+	    cargo build --release --features nvidia --bin avm-target ); \
 	  echo "--- gate worktree ready: $$wt at $$(git -C "$$wt" rev-parse --short HEAD)"; \
 	  echo "---   bridge: $$wt/libaustral_cranelift_bridge.so"; \
 	  echo "---   lfi-verify: $$wt/safestos/pkg/target/debug/lfi-verify"; \
-	  echo "---   avm-gpu: $$wt/safestos/gpu/target/debug/avm-gpu"; \
+	  echo "---   avm-gpu: $$wt/safestos/gpu/target/release/avm-gpu"; \
+	  echo "---   avm-target: $$wt/safestos/gpu/target/release/avm-target"; \
 	  echo "--- run the gate there:"; \
 	  echo "---   ( cd $$wt && nix develop \"git+file://$$wt#ocaml\" -c bash scripts/verify-invariants )"'
 
