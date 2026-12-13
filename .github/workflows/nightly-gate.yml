@@ -184,6 +184,17 @@ jobs:
           out=$(nix develop -c bash -c 'export UNFER_LOGOS_BIN=$PWD/../unfer/target/release/logos; make test-drift-parallel' 2>&1)
           status=$?
           printf '%s\n' "$out"
+          # A green run uploads no logs artifact and its step log answers 403
+          # anonymously, so the job summary is the only surface that survives a
+          # green sweep for a reader without a token. The sweep's verdict line,
+          # its per-case clocks and the slowest-section roll-up go there too, in
+          # a fenced block so the columns are not markdown-indented away.
+          {
+            printf '### drift-controls (parallel half)\n\n```\n'
+            printf '%s\n' "$out" \
+              | grep -E '^(w3-drift-controls: |timing: |slowest sections across the sweep|  +[0-9]+s  )' || true
+            printf '```\n'
+          } >>"$GITHUB_STEP_SUMMARY"
           if [ $status -ne 0 ]; then
             fails=$(printf '%s\n' "$out" | grep -E '(^|[[:space:]])[Ff][Aa][Ii][Ll]' | tail -n 40)
             # The refusal names the control but rarely the cause: a control that
