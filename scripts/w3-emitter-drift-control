@@ -144,7 +144,23 @@ EOF
         > "$dir/expected.txt"
     if ! diff -u "$dir/expected.txt" "$dir/fails.txt" > "$dir/fails.diff"; then
         sed 's/^/  /' "$dir/fails.diff" >&2
-        printf '  the run did not fail exactly the checks the cell feeds\n' >&2
+        # An extra [FAIL] is either the drift reaching a check this cell does not
+        # feed, or a gate that was already red before the perturbation. The two
+        # are different findings and the difference matters: measured
+        # 2026-12-13 (run 49073037852) the tree pinned a stale
+        # lib/npu_dma_gate.ml digest, so PC11 and the W9.3 citation sweep were
+        # red in every run, and reading that as "the cell feeds PC11" would have
+        # written a baseline failure into this control's expectations. Naming
+        # the extra lines as unaccounted (a red baseline is the usual cause)
+        # keeps the exact-set assertion honest without pretending the cell owns
+        # checks the unperturbed gate also fails.
+        if grep -q '^+[^+]' "$dir/fails.diff"; then
+            printf '  the run failed check(s) the cell does not feed (a red baseline would also do this):\n' >&2
+            grep '^+[^+]' "$dir/fails.diff" | sed 's/^+/    /' >&2
+            printf '  …so the drift set cannot be separated from the baseline here\n' >&2
+        else
+            printf '  the run did not fail exactly the checks the cell feeds\n' >&2
+        fi
         rm -rf "$dir"
         return 1
     fi
