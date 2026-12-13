@@ -290,10 +290,16 @@ shell, so the `nix-shell -p python3 --run …` wrapper is part of each command:
   roll-up) into rows for `docs/data/w3/nightly-drift-clocks.tsv`, with no token:
   it reads `/check-runs/<job id>/annotations`. Without `--write` it prints the
   rows; a run before the notice publish (e.g. #9) exits 2 with that reason.
-  `selftest` reads the notice awk out of `.github/workflows/nightly-gate.yml`,
-  runs it over a sample `report_case` transcript, and feeds the lines through
-  the reader; its negative control restores a column-0 `gate:` selector and
-  requires the clocks to disappear, which is the 2026-12-13 defect it caught.
+  GitHub keeps only a step's first ten notices (measured 2026-12-13), which a
+  21-case sweep overflows, so `drift-controls` also publishes one aggregate
+  `cases: <case>=<secs>s …` line *first*; the reader prefers it and falls back
+  to the `[case] gate:` notices for older runs. `selftest` reads the notice awk
+  out of `.github/workflows/nightly-gate.yml`, runs it over a sample
+  `report_case` transcript, and feeds the lines through the reader; it pins
+  that the aggregate is emitted first, that a case whose individual notice was
+  capped is still carried exactly once, and its negative control restores a
+  column-0 `gate:` selector and requires both the clocks and the aggregate to
+  disappear, which is the 2026-12-13 defect it caught.
   The nightly `drift-controls` job runs it before the sweep, and
   `make annotation-selftests` runs it locally. `--pending` records every recent
   completed run the table has no row for (the catch-up path: a run whose

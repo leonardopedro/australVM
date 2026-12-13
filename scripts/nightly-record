@@ -127,6 +127,7 @@ def parse_notices(messages: list[str]) -> dict:
         "verdict": None,
         "timing": None,
         "gates": [],           # [(case, seconds or "?", verdict)]
+        "cases": {},           # {case: seconds or "?"} — the aggregate `cases:` line
         "slowest": [],         # ["720s  case  section", ...]
     }
     gate_re = re.compile(r"^\[([^\]]+)\] gate: (.*)$")
@@ -136,16 +137,38 @@ def parse_notices(messages: list[str]) -> dict:
     killed_sec_re = re.compile(r"\bafter (\d+)s")
 
     for m in messages:
-        if m.startswith("baseline: "):
-            parsed["baseline"] = "green"
-            parsed["baseline_line"] = m
-        elif m.startswith("[FAIL] baseline: "):
-            parsed["baseline"] = "red"
-            parsed["baseline_line"] = m
+        # Only the sweep's own baseline counts, and the first one wins. The
+        # read-only controls print baselines of their own — `l11b-conversion-
+        # drift-control` prints `baseline:   OK (exit 0)` and
+        # `w3-approval-state-drift-control` prints `baseline:  running the
+        # unperturbed gate…` — and taking the last match read run #10's red
+        # sweep baseline as green (found 2026-12-13 from its published
+        # notices). `scripts/gate-baseline` emits exactly two shapes: the
+        # green `baseline: verify-invariants: … (exit 0)` and the red
+        # `[FAIL] baseline: …`.
+        if m.startswith("[FAIL] baseline: "):
+            if parsed["baseline"] is None:
+                parsed["baseline"] = "red"
+                parsed["baseline_line"] = m
+        elif m.startswith("baseline: ") and m[len("baseline: "):].lstrip().startswith(
+            "verify-invariants: "
+        ):
+            if parsed["baseline"] is None:
+                parsed["baseline"] = "green"
+                parsed["baseline_line"] = m
         elif m.startswith("w3-drift-controls: "):
             parsed["verdict"] = m
         elif m.startswith("timing: "):
             parsed["timing"] = m
+        elif m.startswith("cases: "):
+            # One notice carries every case's clock: GitHub keeps only the first
+            # ten notices of a step, and a sweep of 21 cases plus its verdict
+            # lines overflows that. The per-case `[case] gate:` notices stay
+            # for readability; this line is the complete set.
+            for tok in m[len("cases: "):].split():
+                name, sep, sec = tok.rpartition("=")
+                if sep and name and sec.endswith("s") and len(sec) > 1:
+                    parsed["cases"][name] = sec[:-1]
         else:
             g = gate_re.match(m)
             if g:
@@ -189,7 +212,14 @@ def note_for(half: str, job: dict, parsed: dict) -> str:
             parts.append(f"wall {secs}s")
     if parsed["slowest"]:
         parts.append("slowest " + " | ".join(parsed["slowest"][:3]))
-    if parsed["gates"]:
+    # The aggregate line wins when present: the ten-notice cap can drop
+    # individual clocks, and a row built from the visible subset would read as
+    # the whole sweep. `gates` is the fallback for runs recorded before it.
+    if parsed["cases"]:
+        parts.append(
+            "gates " + ", ".join(f"{c}={s}s" for c, s in parsed["cases"].items())
+        )
+    elif parsed["gates"]:
         parts.append(
             "gates " + ", ".join(f"{c}={s}s" for c, s, _ in parsed["gates"])
         )
@@ -407,7 +437,19 @@ def selftest() -> int:
         "the exit clock and the killed-at-bound clock are both read",
     )
     expect(
-        lines[0].startswith("[differential-load] gate: verify-invariants: "),
+        lines[0].startswith("cases: differential-load=123s "),
+        "the aggregate clock line is emitted first",
+    )
+    expect(
+        parsed["cases"]
+        == {"differential-load": "123", "sensor-profile": "2700", "w9-model": "300"},
+        "the aggregate line carries every case's clock (killed-at-bound included)",
+    )
+    # The cap: GitHub keeps the first ten notices of a step, so the complete set
+    # has to sit ahead of the per-case lines — 21 individual clocks never fit.
+    expect(
+        lines[0].startswith("cases: ") and len(lines) > 1
+        and lines[1].startswith("[differential-load] gate: verify-invariants: "),
         "the notice shape the reader parses is emitted (single space after ])",
     )
     expect(
@@ -418,6 +460,18 @@ def selftest() -> int:
     expect(
         "gates differential-load=123s, sensor-profile=2700s, w9-model=300s" in note,
         "the row note carries the per-case clocks",
+    )
+    # A case whose individual notice the cap dropped is still in the aggregate,
+    # and the note must not list a case twice when both lines survive.
+    capped = parse_notices([
+        "cases: differential-load=123s w9-model=300s",
+        "[differential-load] gate: verify-invariants: 325 passed (exit 0, 123s)",
+    ])
+    capped_note = note_for("drift-controls", {"conclusion": "success"}, capped)
+    expect(
+        "gates differential-load=123s, w9-model=300s" in capped_note
+        and capped_note.count("differential-load=") == 1,
+        "the aggregate supplies a capped case once, and no case is duplicated",
     )
 
     # The catch-up selection: a run the table already holds, one it does not, and
@@ -436,6 +490,18 @@ def selftest() -> int:
         "catch-up selects the completed run with no row and skips the recorded one",
     )
 
+    # A control's own baseline must not be mistaken for the sweep's: run #10's
+    # parallel half was red, and the last `baseline:` notice said `OK`.
+    mixed = parse_notices([
+        "[FAIL] baseline: the gate is red before any drift "
+        "(exit 1; verify-invariants: 314 passed, 17 explained gap(s), 6 failed)",
+        "baseline:  running the unperturbed gate to record this host's failures",
+        "baseline:   OK (exit 0)",
+    ])
+    expect(mixed["baseline"] == "red", "a control's baseline cannot flip the sweep's red")
+    alone = parse_notices(["baseline: verify-invariants: 325 passed, 0 failed (exit 0)"])
+    expect(alone["baseline"] == "green", "the sweep's green baseline is still read")
+
     # Negative control: the selector that only matched column-0 `gate:` lines
     # (the 2026-12-13 bug) must miss every indented clock, so this selftest is
     # red on the defect rather than passing for the same reason it did before.
@@ -445,6 +511,7 @@ def selftest() -> int:
     if strict != program:
         broken = parse_notices(run_awk(strict))
         expect(not broken["gates"], "the column-0 selector finds no gate clocks")
+        expect(not broken["cases"], "the column-0 selector publishes no aggregate either")
         expect(not any(line.startswith("[") for line in run_awk(strict)),
                "the column-0 selector emits no [case] line")
 

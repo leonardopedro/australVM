@@ -218,15 +218,31 @@ jobs:
           # `report_case`, so the selector accepts the indent and strips it
           # before the `[case] ` prefix — matching only a column-0 `gate:`
           # dropped every clock (found 2026-12-13, before run #10).
+          # GitHub keeps only the first ten notices of a step (measured
+          # 2026-12-13), and 21 cases cannot fit beside the verdict lines, so
+          # the same clocks are also rolled into one `cases:` line printed
+          # *first*: the cap then drops readability, never a clock. The reader
+          # prefers that line and falls back to the per-case ones.
           printf '%s\n' "$out" \
             | awk '
                 /^== .* \([0-9]+s\)$/ { c=$0; sub(/^== /,"",c); sub(/ \([0-9]+s\)$/,"",c); next }
                 /^[[:space:]]*gate: / {
                   line=$0; sub(/^[[:space:]]+/, "", line)
-                  if (c != "") print "[" c "] " line; else print line
+                  sec="?"
+                  if (match(line, /\(exit -?[0-9]+, [0-9]+s/)) {
+                    t=substr(line, RSTART, RLENGTH); sub(/^\(exit -?[0-9]+, /,"",t); sub(/s$/,"",t); sec=t
+                  } else if (match(line, /after [0-9]+s/)) {
+                    t=substr(line, RSTART, RLENGTH); sub(/^after /,"",t); sub(/s$/,"",t); sec=t
+                  }
+                  if (c != "") { buf[++n]="[" c "] " line; agg=agg (agg?" ":"") c "=" sec "s" }
+                  else buf[++n]=line
                   next
                 }
-                /^(baseline: |\[FAIL\] baseline: |w3-drift-controls: |timing: |slowest sections across the sweep|  +[0-9]+s  )/ { print }' \
+                /^(baseline: |\[FAIL\] baseline: |w3-drift-controls: |timing: |slowest sections across the sweep|  +[0-9]+s  )/ { buf[++n]=$0 }
+                END {
+                  if (agg != "") print "cases: " agg
+                  for (i=1; i<=n; i++) print buf[i]
+                }' \
             | head -n 40 \
             | while IFS= read -r line; do
                 printf '::notice title=drift-controls summary::%s\n' "${line//'%'/%25}"
