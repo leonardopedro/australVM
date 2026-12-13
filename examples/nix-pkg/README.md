@@ -293,4 +293,9 @@ cell is read. It needs no compiler, and there is no `--cells` to fall back on.
   supplies the meaning of the bits. The traps are observed, not assumed:
   both executors print their table with `--stubs` and call one entry with
   `--selftest SYMBOL A B [C]`, so an overflowing pair dies of `SIGTRAP`
-  (`scripts/check-synthesis-verify` in `../unfer` drives exactly that).
+  (`scripts/check-synthesis-verify` in `../unfer` drives exactly that, and also
+  runs the x86_64 page under `qemu-x86_64` when it is installed, since the
+  AArch64 host cannot run it natively). Running that page is what caught the
+  Float64 comparisons reading `xmm0`/`xmm1` before loading them from the
+  argument registers — `lt` was wrong and `le`/`ge`/`eq`/`ne` only looked right
+  on zeroed registers.

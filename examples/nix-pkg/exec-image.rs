@@ -35,7 +35,14 @@
 //! IEEE arithmetic has no overflow trap. `--selftest SYMBOL A B [C]` calls one
 //! entry directly, which is how the traps are observed rather than claimed.
 //!
-//! x86_64-linux only. Compile with plain `rustc` (no cargo, no deps).
+//! x86_64-linux only. Compile with plain `rustc` (no cargo, no deps); to run the
+//! stub page on a non-x86_64 host, build it statically for emulation:
+//!
+//! ```text
+//! rustc --target x86_64-unknown-linux-musl -O \
+//!       -C linker=rust-lld -C link-self-contained=yes -o exec-image exec-image.rs
+//! qemu-x86_64 ./exec-image --selftest au_f64_lt <bits> <bits>
+//! ```
 
 use std::ffi::c_void;
 use std::io::Write;
@@ -119,8 +126,16 @@ const F_DIV_BYTES: [u8; 20] = float_stub(0x5e);
 /// (NaN) sets ZF=PF=CF=1, so `lt`/`le`/`eq` AND with `setnp` and `gt`/`ge` need
 /// only `seta`/`setae` (both require CF=0). `ne` ORs in `setp`, because the
 /// bridge's `f64` `!=` — like OCaml's `<>` — is true for a NaN pair.
-const fn compare_stub(set: u8) -> [u8; 17] {
+///
+/// The operands arrive as bit patterns in `rdi`/`rsi` (one-word CPS ABI), so the
+/// load into `xmm0`/`xmm1` comes first, exactly as in `float_stub`. Without it
+/// `ucomisd` reads whatever the caller left in the vector registers, which made
+/// `le`/`ge`/`eq`/`ne` agree with the expected answer by accident on zeroed
+/// registers while `lt` was wrong — measured under `qemu-x86_64`.
+const fn compare_stub(set: u8) -> [u8; 27] {
     [
+        0x66, 0x48, 0x0f, 0x6e, 0xc7, // movq xmm0, rdi
+        0x66, 0x48, 0x0f, 0x6e, 0xce, // movq xmm1, rsi
         0x66, 0x0f, 0x2e, 0xc1, // ucomisd xmm0, xmm1
         0x0f, set, 0xc0, // set<cc> al
         0x0f, 0x9b, 0xc1, // setnp cl
@@ -131,8 +146,10 @@ const fn compare_stub(set: u8) -> [u8; 17] {
 }
 
 /// The same, for a condition whose unordered case is the *true* answer.
-const fn compare_ne_stub() -> [u8; 17] {
+const fn compare_ne_stub() -> [u8; 27] {
     [
+        0x66, 0x48, 0x0f, 0x6e, 0xc7, // movq xmm0, rdi
+        0x66, 0x48, 0x0f, 0x6e, 0xce, // movq xmm1, rsi
         0x66, 0x0f, 0x2e, 0xc1, // ucomisd xmm0, xmm1
         0x0f, 0x95, 0xc0, // setne al
         0x0f, 0x9a, 0xc1, // setp cl
@@ -143,22 +160,26 @@ const fn compare_ne_stub() -> [u8; 17] {
 }
 
 /// `gt`/`ge` are the two comparisons that need no `setnp` guard.
-const GT_BYTES: [u8; 12] = [
+const GT_BYTES: [u8; 22] = [
+    0x66, 0x48, 0x0f, 0x6e, 0xc7, // movq xmm0, rdi
+    0x66, 0x48, 0x0f, 0x6e, 0xce, // movq xmm1, rsi
     0x66, 0x0f, 0x2e, 0xc1, // ucomisd xmm0, xmm1
     0x0f, 0x97, 0xc0, // seta al  (CF=0 && ZF=0; unordered has CF=1)
     0x48, 0x0f, 0xb6, 0xc0, // movzx rax, al
     0xc3, // ret
 ];
-const GE_BYTES: [u8; 12] = [
+const GE_BYTES: [u8; 22] = [
+    0x66, 0x48, 0x0f, 0x6e, 0xc7, // movq xmm0, rdi
+    0x66, 0x48, 0x0f, 0x6e, 0xce, // movq xmm1, rsi
     0x66, 0x0f, 0x2e, 0xc1, // ucomisd xmm0, xmm1
     0x0f, 0x93, 0xc0, // setae al (CF=0; unordered has CF=1)
     0x48, 0x0f, 0xb6, 0xc0, // movzx rax, al
     0xc3, // ret
 ];
-const LT_BYTES: [u8; 17] = compare_stub(0x92); // setb
-const LE_BYTES: [u8; 17] = compare_stub(0x96); // setbe
-const EQ_BYTES: [u8; 17] = compare_stub(0x94); // sete
-const NE_BYTES: [u8; 17] = compare_ne_stub();
+const LT_BYTES: [u8; 27] = compare_stub(0x92); // setb
+const LE_BYTES: [u8; 27] = compare_stub(0x96); // setbe
+const EQ_BYTES: [u8; 27] = compare_stub(0x94); // sete
+const NE_BYTES: [u8; 27] = compare_ne_stub();
 
 /// (symbol the cell imports, offset in the stub page, body).
 ///
