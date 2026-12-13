@@ -320,7 +320,9 @@ section "D00: the distributed execution record and contract inventory"
 # `scripts/check-distributed-contracts` validates docs/distributed/EXECUTION.md's
 # baseline block and docs/distributed/contracts.tsv: the exact headers, unique
 # ids, a known class/repo/status, and every referenced path and evidence file
-# (repo `U` paths resolve against ../unfer). `--selftest` mutates each rule and
+# (repo `U` paths resolve against ../unfer and must be in its HEAD tree, so a
+# row cannot pass on a file only that checkout's uncommitted work creates).
+# `--selftest` mutates each rule and
 # requires the refusal, so the checker cannot pass by being unable to fail.
 # Structure only, by construction: a valid row says the record is well-formed,
 # never that a guarantee holds. The `U` rows need the sibling checkout, so its
