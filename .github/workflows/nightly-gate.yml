@@ -421,6 +421,72 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
 
+  # ── The clocks, recorded somewhere that outlives a laptop ────────────
+  # Both halves publish their clock lines as public check-run annotations, and
+  # `scripts/nightly-record` turns them into table rows. Until now the reader
+  # ran as a watcher on the machine that started it, so a teardown between the
+  # cron slot and the run finishing lost the recording (run #10 was awaited
+  # with no later machine watching). This job does the reading on GitHub's
+  # infrastructure after both halves, so the rows and the raw notices survive
+  # as a run artifact and a job summary even when nothing local does. It does
+  # not commit — the row stays an owner act, as the clock table's header says —
+  # and any later checkout can append what is missing with one command:
+  # `python3 scripts/nightly-record --pending --write`.
+  record-clocks:
+    needs: [drift-controls, drift-serial]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: checkout
+        uses: actions/checkout@a37ce9120846195fa4ece8f58b268e6043cb2f26  # actions/checkout@v3
+
+      - name: read the public clocks
+        run: |
+          # Annotations can lag the job completion that `needs` waited for, so
+          # the reader gets three tries; a run that truly has none still exits 0
+          # below, with the warning naming it. `set +e` is load-bearing: the
+          # runner's shell is `bash -e`, and the reader exits 2 when the notices
+          # are not published yet.
+          set +e
+          status=2
+          for i in 1 2 3; do
+            python3 scripts/nightly-record --run "$GITHUB_RUN_ID" \
+              --dump nightly-notices.txt >nightly-rows.txt
+            status=$?
+            [ "$status" -eq 0 ] && break
+            sleep 15
+          done
+          echo "nightly-record exit $status"
+          cat nightly-notices.txt 2>/dev/null || true
+          cat nightly-rows.txt 2>/dev/null || true
+          {
+            printf '### nightly clocks (run %s)\n\n' "$GITHUB_RUN_ID"
+            if [ -s nightly-rows.txt ]; then
+              printf '```\n'; cat nightly-rows.txt; printf '```\n'
+            else
+              printf '_no rows readable (the reader exited %s)_\n' "$status"
+            fi
+          } >>"$GITHUB_STEP_SUMMARY"
+          # This job preserves evidence; it never judges the sweep. A run whose
+          # notices were not published is a named gap, not a red job.
+          if [ "$status" -ne 0 ]; then
+            printf '::warning title=nightly clocks::the reader exited %s; this run has no readable clock notices\n' "$status"
+          fi
+          exit 0
+
+      - name: keep the rows and the raw notices
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # actions/upload-artifact@v4
+        with:
+          name: nightly-clocks-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            nightly-rows.txt
+            nightly-notices.txt
+          if-no-files-found: warn
+          retention-days: 90
+
   # ── Umbrella fast lanes (cli, build, abi, capability, package) ──────
   # The step moved here unchanged; it was step 16 of `build-and-test-linux`.
   # `--lane build` reuses the release bridge this job builds (those suites pass

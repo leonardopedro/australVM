@@ -16,12 +16,21 @@ the `timing:` line, the three slowest sections and one clock per case (the
 workflow prefixes each `gate:` line with `[case]`). `--write` appends the rows;
 without it they are only printed, so a reader can inspect before committing.
 
+`--pending` is the catch-up path: it scans the last ten nightly runs and records
+every completed one with no row yet, so a run whose watcher died with its
+sandbox is still recordable later from the public annotations. `--dump PATH`
+writes the raw notices behind the rows, which is the transcript the nightly
+workflow uploads as an artifact (CI does not commit; the row stays an owner
+act).
+
 Usage:
-    scripts/nightly-record [--run RUN_ID] [--write]
+    scripts/nightly-record [--run RUN_ID] [--write] [--dump PATH]
+    scripts/nightly-record --pending [--write] [--dump PATH]
+    scripts/nightly-record selftest
 
 Exit: 0 rows printed (and written with `--write`), 2 no notices to read (a run
-that predates the notice publish, or an API/rate-limit failure), 1 a row could
-not be built.
+that predates the notice publish, an API/rate-limit failure, or `--pending`
+with nothing published), 1 a row could not be built.
 """
 
 from __future__ import annotations
@@ -211,6 +220,89 @@ def row_for(run: dict, half: str, job: dict, parsed: dict) -> str:
     )
 
 
+def recorded_run_ids(table_text: str) -> set[str]:
+    """The `run` column of every row already in the table."""
+    ids: set[str] = set()
+    for line in table_text.splitlines():
+        if not line or line.startswith("#"):
+            continue
+        cols = line.split("\t")
+        if len(cols) >= 3:
+            ids.add(cols[2])
+    return ids
+
+
+def unrecorded_runs(runs: list[dict], table_text: str) -> list[dict]:
+    """Completed runs the table has no row for, newest first.
+
+    This is the catch-up half: a nightly completes while no reader is running
+    (the sandbox that started the watcher is gone), and any later invocation can
+    still find it from the public API and append it. A run in progress is not
+    returned: its notices do not exist yet.
+    """
+    seen = recorded_run_ids(table_text)
+    return [
+        r
+        for r in runs
+        if r.get("status") == "completed" and str(r.get("id")) not in seen
+    ]
+
+
+def collect_run(run: dict) -> tuple[list[str], list[str], list[str]]:
+    """(rows, raw transcript blocks, unread halves) for one run."""
+    jobs = get_jobs(int(run["id"]))
+    rows: list[str] = []
+    raw: list[str] = []
+    missing: list[str] = []
+    for half in HALVES:
+        job = jobs.get(half)
+        if job is None:
+            missing.append(f"{half} (job absent)")
+            continue
+        if not job.get("id"):
+            missing.append(f"{half} (no check-run id)")
+            continue
+        messages = notices(int(job["id"]))
+        if not messages:
+            missing.append(f"{half} (no notice annotations)")
+            continue
+        raw.append(
+            f"## {half} (job {job['id']}, {job.get('conclusion')})\n"
+            + "\n".join(messages)
+        )
+        rows.append(row_for(run, half, job, parse_notices(messages)))
+    return rows, raw, missing
+
+
+def transcript(run: dict, blocks: list[str], missing: list[str]) -> str:
+    """The raw evidence behind a run's rows, for an artifact or a review."""
+    head = (
+        f"# nightly run {run.get('id')} attempt {run.get('run_attempt', 1)} "
+        f"rev {str(run.get('head_sha'))[:9]} {run.get('created_at')}"
+    )
+    body = [head] + blocks
+    if missing:
+        body.append("## not read\n" + "\n".join(missing))
+    return "\n\n".join(body) + "\n"
+
+
+def append_rows(rows: list[str]) -> int:
+    TABLE.parent.mkdir(parents=True, exist_ok=True)
+    appended = 0
+    with TABLE.open("a") as fh:
+        for row in rows:
+            if already_recorded(row):
+                print(
+                    f"nightly-record: already recorded: {row.split(chr(9))[2]} "
+                    f"{row.split(chr(9))[6].split(':')[0]}",
+                    file=sys.stderr,
+                )
+                continue
+            fh.write(row + "\n")
+            appended += 1
+    return appended
+
+
 def already_recorded(row: str) -> bool:
     if not TABLE.is_file():
         return False
@@ -328,6 +420,22 @@ def selftest() -> int:
         "the row note carries the per-case clocks",
     )
 
+    # The catch-up selection: a run the table already holds, one it does not, and
+    # one still running (whose notices do not exist yet).
+    table = (
+        "date\trev\trun\tattempt\toutcome\twall_s\tnote\n"
+        "2026-12-13\tabcdef123\t111\t1\theld\t1\tparallel half: x\n"
+    )
+    runs = [
+        {"id": 111, "status": "completed"},
+        {"id": 222, "status": "completed"},
+        {"id": 333, "status": "in_progress"},
+    ]
+    expect(
+        [r["id"] for r in unrecorded_runs(runs, table)] == [222],
+        "catch-up selects the completed run with no row and skips the recorded one",
+    )
+
     # Negative control: the selector that only matched column-0 `gate:` lines
     # (the 2026-12-13 bug) must miss every indented clock, so this selftest is
     # red on the defect rather than passing for the same reason it did before.
@@ -359,58 +467,84 @@ def main() -> int:
     )
     ap.add_argument("--run", type=int, help="nightly run id (default: the latest)")
     ap.add_argument(
+        "--pending",
+        action="store_true",
+        help="record every recent completed run the table has no row for",
+    )
+    ap.add_argument(
         "--write", action="store_true", help="append the rows to the drift table"
+    )
+    ap.add_argument(
+        "--dump",
+        metavar="PATH",
+        help="also write the raw notice evidence to PATH (an artifact/review copy)",
     )
     args = ap.parse_args()
 
     if args.command == "selftest":
         return selftest()
 
-    run = get_run(args.run)
-    jobs = get_jobs(int(run["id"]))
-    rows: list[str] = []
-    missing: list[str] = []
-    for half in HALVES:
-        job = jobs.get(half)
-        if job is None:
-            missing.append(f"{half} (job absent)")
-            continue
-        if not job.get("id"):
-            missing.append(f"{half} (no check-run id)")
-            continue
-        messages = notices(int(job["id"]))
-        if not messages:
-            missing.append(f"{half} (no notice annotations)")
-            continue
-        parsed = parse_notices(messages)
-        rows.append(row_for(run, half, job, parsed))
+    table_text = TABLE.read_text() if TABLE.is_file() else ""
+    if args.pending:
+        runs = api(f"/actions/workflows/{WORKFLOW}/runs?per_page=10")
+        assert isinstance(runs, dict)
+        wanted = unrecorded_runs(runs.get("workflow_runs", []), table_text)
+        if not wanted:
+            print(
+                "nightly-record: every recent completed run is already recorded",
+                file=sys.stderr,
+            )
+            return 0
+        selected = wanted
+    else:
+        selected = [get_run(args.run)]
 
-    if not rows:
-        die(
-            f"run {run.get('id')} ({str(run.get('head_sha'))[:9]}) has no drift "
-            "notice annotations to read"
-            + (f": {', '.join(missing)}" if missing else "")
-            + ". Notices are published from 2026-12-13 onward; earlier runs "
-            "(including #9) only have the failure annotation."
+    all_rows: list[str] = []
+    dumps: list[str] = []
+    read_any = False
+    for run in selected:
+        rows, blocks, missing = collect_run(run)
+        if not rows:
+            if args.pending:
+                print(
+                    f"nightly-record: run {run.get('id')} has no notice annotations: "
+                    + ", ".join(missing),
+                    file=sys.stderr,
+                )
+                continue
+            die(
+                f"run {run.get('id')} ({str(run.get('head_sha'))[:9]}) has no drift "
+                "notice annotations to read"
+                + (f": {', '.join(missing)}" if missing else "")
+                + ". Notices are published from 2026-12-13 onward; earlier runs "
+                "(including #9) only have the failure annotation."
+            )
+        read_any = True
+        all_rows.extend(rows)
+        dumps.append(transcript(run, blocks, missing))
+        if missing:
+            print(
+                f"nightly-record: run {run.get('id')} not read: " + ", ".join(missing),
+                file=sys.stderr,
+            )
+
+    if args.pending and not read_any:
+        print(
+            "nightly-record: no recent completed run has notice annotations yet",
+            file=sys.stderr,
         )
+        return 2
 
-    for row in rows:
+    for row in all_rows:
         print(row)
 
-    if args.write:
-        TABLE.parent.mkdir(parents=True, exist_ok=True)
-        appended = 0
-        with TABLE.open("a") as fh:
-            for row in rows:
-                if already_recorded(row):
-                    print(f"nightly-record: already recorded: {row.split(chr(9))[2]} "
-                          f"{row.split(chr(9))[6].split(':')[0]}", file=sys.stderr)
-                    continue
-                fh.write(row + "\n")
-                appended += 1
+    if args.dump:
+        Path(args.dump).write_text("\n".join(dumps))
+        print(f"nightly-record: transcript written to {args.dump}", file=sys.stderr)
+
+    if args.write and all_rows:
+        appended = append_rows(all_rows)
         print(f"nightly-record: appended {appended} row(s) to {TABLE}", file=sys.stderr)
-    if missing:
-        print("nightly-record: not read: " + ", ".join(missing), file=sys.stderr)
     return 0
 
 
