@@ -286,7 +286,11 @@ cell is read. It needs no compiler, and there is no `--cells` to fall back on.
 * **The cell is not the source.** The equivalence is checked on the *source*
   net, and the execution step checks the value the current CPS lowering
   produces. The integer Pervasive primitives are stubs in `exec-image.rs`
-  that do not trap on overflow, and Float64 uses the engine's one-word
-  bit-pattern convention rather than the platform's `xmm0` return register —
-  the two places where the test harness, not the compiler, supplies the
-  meaning of the bits.
+  (and `exec-image-aarch64.rs`) that trap on signed overflow — `jo` → `int3`
+  on x86_64, `bcs` → `brk #1` on AArch64 — and Float64 uses the engine's
+  one-word bit-pattern convention rather than the platform's `xmm0` return
+  register — the two places where the test harness, not the compiler,
+  supplies the meaning of the bits. The traps are observed, not assumed:
+  both executors print their table with `--stubs` and call one entry with
+  `--selftest SYMBOL A B [C]`, so an overflowing pair dies of `SIGTRAP`
+  (`scripts/check-synthesis-verify` in `../unfer` drives exactly that).
