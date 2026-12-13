@@ -9,7 +9,8 @@ the commands in the fenced block below are the ones that printed those counts,
 with the date they were measured. No script re-reads the line itself. The gates
 this repo actually runs are `scripts/verify-invariants` (symbol census, symbol
 sync, the `AuthorizationEngine` default and the archetype surface), in CI, and
-`scripts/check-todo-ledger` (code markers reviewed in `docs/TODO_LEDGER.md`),
+`scripts/check-todo-ledger` (every code marker sits in a file `docs/TODO_LEDGER.md`
+names with a reviewed reason),
 which passes but is run by hand — no workflow or make target invokes it. The
 counts move only when a suite grows, and are bumped by hand together with the
 run that measured them.
