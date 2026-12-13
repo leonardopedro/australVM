@@ -118,11 +118,11 @@
 -- capture this file was generated from. A stale digest means the
 -- comment describes files that have changed, and the gate fails.
 -- cites: mm0/proof_chain/native/arith.capture sha256=d5f040b3e9940735e136c66a7507025f9e8b92735da4252f1b476a6a2e002a67
--- cites: mm0/clif.mm0 sha256=280c287e1911100e01df65aadc9aa9c7e20743200132bb75e0440921c09bc58f
--- cites: mm0/isa.mm0 sha256=0982071a473f944a637ba791ede29ccbd85a5323ab3c682d738ed3816acd94a3
+-- cites: mm0/clif.mm0 sha256=0eaec6db5fa8b1e68937fdad221b86eca0e0d03abdcd11036e098e0d432da2b3
+-- cites: mm0/isa.mm0 sha256=23f0f63f1926b5cd1c14429f10500a711e1240ca00434f36997043b4db81478e
 --
 -- MODEL. The arithmetic core is specified and *proved* in
--- `mm0/proof_chain/native/X86Arith.lean` (sha256=a2ff52767659f5683da0584457ef06f004c86ca1aa60156422b2798deb0b9d13),
+-- `mm0/proof_chain/native/X86Arith.lean` (sha256=5b7dd376396837ce0309b457e875325b04b2515d206f9c4049c0c11e48d14234),
 -- which cites the Intel SDM for `SUB`, `IMUL` and `SETO` and proves, on a
 -- toy machine state: the inline value for in-range arguments, the clear
 -- overflow flag in range, the out-of-range case reaching the trap, the
@@ -133,8 +133,8 @@
 --
 -- Instruction form(s) not covered by the arithmetic model (the frame
 -- discipline — push/pop/mov/ret — is modelled abstractly in `Frame`,
--- and the trap call is deliberately outside the fragment): add, call, jmp, jo, mov, movabs, pop, push, ret.
--- model: mm0/proof_chain/native/X86Arith.lean sha256=a2ff52767659f5683da0584457ef06f004c86ca1aa60156422b2798deb0b9d13
+-- and the trap call is deliberately outside the fragment): call, jmp, jo, mov, movabs, pop, push, ret.
+-- model: mm0/proof_chain/native/X86Arith.lean sha256=5b7dd376396837ce0309b457e875325b04b2515d206f9c4049c0c11e48d14234
 --
 -- certificate: [gap] — stated, cited, unproved. The arithmetic core,
 -- stack addresses and the `call`/`ret` wiring are modelled in

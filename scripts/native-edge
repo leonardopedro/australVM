@@ -12,11 +12,13 @@ those bytes with a table of the instruction forms that fragment really contains
 and refuses anything the table does not cover — an unknown byte is an explicit
 open edge, never a skipped instruction.
 
-Two fragments are captured, and the difference between them is the point:
+Two fragments are captured, and each exercises one arm of the arithmetic
+lowering:
 
-  `add`    (`NativeFragment.aum`) — `Int64` addition is a *call* to the
-           imported `trappingAdd`, so the captured code is the SysV shim around
-           one external call. The captured arithmetic is outside the fragment.
+  `add`    (`NativeFragment.aum`) — `Int64` addition is the bridge's `add`
+           opcode, so the captured code contains the ALU instruction
+           (`add r12, rsi`) and a `jo` whose trap path is a call to the
+           imported `trappingAdd`. The arithmetic is inside the fragment.
   `arith`  (`ArithFragment.aum`) — `Int64` subtraction and multiplication are
            *inlined* by `Compiler_cps.trapping_arith_op` into the bridge's
            `sub`/`mul` opcodes, so the captured code carries the ALU instruction
@@ -127,15 +129,27 @@ ADD = Fragment(
     claim=("the captured instructions, executed from the SysV entry state with "
            "the two 64-bit arguments, return the value `add`'s CPS body "
            "computes"),
-    arith_term="trapping_add",
-    arith_note=("`Int64` addition stays a call to the imported `trappingAdd`, so "
-                "this fragment's edge ends at that external call"),
+    arith_term="add_arith",
+    arith_note=("`Int64` addition is inlined by `trapping_arith_op` into the "
+                "`add` opcode, so the arithmetic is inside this fragment and "
+                "only the overflow trap falls back to `trappingAdd`"),
     forms=[
         (b"\x55", "push rbp", 0),
         (b"\x48\x89\xe5", "mov rbp, rsp", 0),
-        (b"\x48\x89\xec", "mov rsp, rbp", 0),
+        (b"\x48\x83\xec\x10", "sub rsp, 0x10", 0),
+        (b"\x4c\x89\x24\x24", "mov [rsp], r12", 0),
+        (b"\x49\x89\xfc", "mov r12, rdi", 0),
+        (b"\x4c\x03\xe6", "add r12, rsi", 0),
+        # The overflow trap is one `jo` on the flag `add` set, the same shape
+        # the `arith` fragment's `sub`/`imul` use.
+        (b"\x0f\x80", "jo rel32", 4),
+        (b"\x4c\x89\xe0", "mov rax, r12", 0),
+        (b"\xe9", "jmp rel32", 4),
         (b"\x49\xb8", "movabs r8, imm64", 8),
         (b"\x41\xff\xd0", "call r8", 0),
+        (b"\x4c\x8b\x24\x24", "mov r12, [rsp]", 0),
+        (b"\x48\x83\xc4\x10", "add rsp, 0x10", 0),
+        (b"\x48\x89\xec", "mov rsp, rbp", 0),
         (b"\x5d", "pop rbp", 0),
         (b"\xc3", "ret", 0),
         (b"\xbf", "mov edi, imm32", 4),

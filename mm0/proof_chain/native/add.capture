@@ -10,18 +10,18 @@ arch = "x86_64"
 source = "examples/native-fragment/NativeFragment.aum"
 module = "NativeFragment"
 subject = "add"
-cps_sha256 = "e180db5f49e97bc1731479f6b8290a974d47932e475044551914a675bea8d362"
-avce_sha256 = "07c2e5a9022ebfb99d030ab400a3962435a8cfa3cb24c9604f6085bb31266adb"
-clif = ["inst call 2 1 i64,i64 -> i64", "inst return 1 0 i64 -> none"]
+cps_sha256 = "69e304a8376eff746aea488580be2a1da7bb7b0b7c209d96ee90b7e8f080c65b"
+avce_sha256 = "a5170ee72d46b7ca66b256af1d18b15294dc16bcd21f527f192737de76f9aae2"
+clif = ["inst sadd_overflow 2 2 i64,i64 -> i64,i8", "inst brif 1 0 i8 -> none", "inst call 2 1 i64,i64 -> i64", "inst jump 0 0 none -> none", "inst return 1 0 i64 -> none"]
 [[import]]
 name = "Austral.Pervasive::trappingAdd"
 [[import]]
 name = "au_alloc"
 [[function]]
 name = "add"
-bytes = "554889e549b8000000000000000041ffd04889ec5dc3"
+bytes = "554889e54883ec104c8924244989fc4c03e60f80080000004c89e0e91000000049b8000000000000000041ffd04c89e04c8b24244883c4104889ec5dc3"
 [[function.reloc]]
-offset = 6
+offset = 34
 addend = 0
 kind = "Abs8"
 symbol = "Austral.Pervasive::trappingAdd"
@@ -35,22 +35,62 @@ bytes = "4889e5"
 form = "mov rbp, rsp"
 [[function.insn]]
 offset = 4
+bytes = "4883ec10"
+form = "sub rsp, 0x10"
+[[function.insn]]
+offset = 8
+bytes = "4c892424"
+form = "mov [rsp], r12"
+[[function.insn]]
+offset = 12
+bytes = "4989fc"
+form = "mov r12, rdi"
+[[function.insn]]
+offset = 15
+bytes = "4c03e6"
+form = "add r12, rsi"
+[[function.insn]]
+offset = 18
+bytes = "0f8008000000"
+form = "jo rel32 0x8"
+[[function.insn]]
+offset = 24
+bytes = "4c89e0"
+form = "mov rax, r12"
+[[function.insn]]
+offset = 27
+bytes = "e910000000"
+form = "jmp rel32 0x10"
+[[function.insn]]
+offset = 32
 bytes = "49b80000000000000000"
 form = "movabs r8, imm64 @Austral.Pervasive::trappingAdd"
 [[function.insn]]
-offset = 14
+offset = 42
 bytes = "41ffd0"
 form = "call r8"
 [[function.insn]]
-offset = 17
+offset = 45
+bytes = "4c89e0"
+form = "mov rax, r12"
+[[function.insn]]
+offset = 48
+bytes = "4c8b2424"
+form = "mov r12, [rsp]"
+[[function.insn]]
+offset = 52
+bytes = "4883c410"
+form = "add rsp, 0x10"
+[[function.insn]]
+offset = 56
 bytes = "4889ec"
 form = "mov rsp, rbp"
 [[function.insn]]
-offset = 20
+offset = 59
 bytes = "5d"
 form = "pop rbp"
 [[function.insn]]
-offset = 21
+offset = 60
 bytes = "c3"
 form = "ret"
 [[function]]
