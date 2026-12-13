@@ -306,12 +306,11 @@ def main():
                       f"from the binary32 oracle (budget 2) on "
                       f"{adapter.get('name', 'unknown adapter')}")
             elif args.require_hardware:
-                print(f"[gap] G16b device: no physical adapter ran the kernel "
-                      f"({payload.get('message', 'unavailable')})", file=sys.stderr)
+                print(f"[gap] G16b device: {payload.get('message', 'no adapter ran the kernel')}",
+                      file=sys.stderr)
                 return 77
             else:
-                print(f"[gap] G16b device: no physical adapter ran the kernel "
-                      f"({payload.get('message', 'unavailable')}); "
+                print(f"[gap] G16b device: {payload.get('message', 'no adapter ran the kernel')}; "
                       f"the CPU/profile checks above stand")
 
         if device_ran:
