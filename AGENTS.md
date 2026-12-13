@@ -286,6 +286,12 @@ shell, so the `nix-shell -p python3 --run …` wrapper is part of each command:
   roll-up) into rows for `docs/data/w3/nightly-drift-clocks.tsv`, with no token:
   it reads `/check-runs/<job id>/annotations`. Without `--write` it prints the
   rows; a run before the notice publish (e.g. #9) exits 2 with that reason.
+  `selftest` reads the notice awk out of `.github/workflows/nightly-gate.yml`,
+  runs it over a sample `report_case` transcript, and feeds the lines through
+  the reader; its negative control restores a column-0 `gate:` selector and
+  requires the clocks to disappear, which is the 2026-12-13 defect it caught.
+  The nightly `drift-controls` job runs it before the sweep, and
+  `make annotation-selftests` runs it locally.
 - `scripts/ci-logs` — reads a GitHub Actions job's log through the REST API
   with `GH_TOKEN` (or `GITHUB_TOKEN`) from the environment, because the web log
   needs admin rights. No arguments: the latest run on the current branch, its
@@ -958,7 +964,12 @@ shell, so the `nix-shell -p python3 --run …` wrapper is part of each command:
   when both are listed; `check-why3-extraction-pins` and `check-why3-a1-range`
   do the same (a scratch `WHY3CONFIG` + `why3 config detect`, never the
   caller's file, as `scripts/gpu-obligations` already did). Both cases then
-  hold (770 s, 758 s) and the rows are in `docs/data/w3/drift-timings.tsv`. A
+  hold (770 s, 758 s) and the rows are in `docs/data/w3/drift-timings.tsv`. The
+  whole 21-case sweep was then run once more in one command at `-j 1` in the
+  default devShell (2026-12-13, `09a4f16b3`): `21 case(s) held in 293m35s`,
+  838 s per case, recorded as
+  `2026-12-13\t09a4f16b3\t1\t21\t17615\t838\t21/21\t0\theld`, and its four
+  slowest sections are all the W2/W5/W6 certificate probe (~400 s each). A
   case this shell
   cannot exercise is counted apart from `held` in the recorded row, so the row
   cannot claim a hold for a case that did not run. The last
