@@ -91,7 +91,14 @@ const STUB_BASE: u64 = 0x2000_0000;
 
 /// (name, byte offset, instructions). AArch64 instructions are 32 bits, little
 /// endian; `bti c` leads every entry so a `blr` into the page lands on a pad.
-const STUBS: [(&str, u64, [u32; 8]); 4] = [
+/// `fmov d0, x0` / `fmov d1, x1`, then one scalar-double op, then `fmov x0, d0`:
+/// the Float64 helpers also move a single 64-bit word, so the bit pattern is the
+/// value and the CPS ABI is unchanged.
+const FMOV_D0_X0: u32 = 0x9e670000;
+const FMOV_D1_X1: u32 = 0x9e670021;
+const FMOV_X0_D0: u32 = 0x9e660000;
+
+const STUBS: [(&str, u64, [u32; 8]); 8] = [
     // adds x0, x0, x1; b.vs trap; ret; brk #1
     (
         "Austral.Pervasive::trappingAdd",
@@ -123,6 +130,38 @@ const STUBS: [(&str, u64, [u32; 8]); 4] = [
         "__if_expr",
         0xC0,
         [0xd503245f, 0xf100001f, 0x9a821020, 0xd65f03c0, 0, 0, 0, 0],
+    ),
+    // fadd d0, d0, d1
+    (
+        "au_fadd",
+        0x100,
+        [
+            0xd503245f, FMOV_D0_X0, FMOV_D1_X1, 0x1e612800, FMOV_X0_D0, 0xd65f03c0, 0, 0,
+        ],
+    ),
+    // fsub d0, d0, d1
+    (
+        "au_fsub",
+        0x140,
+        [
+            0xd503245f, FMOV_D0_X0, FMOV_D1_X1, 0x1e613800, FMOV_X0_D0, 0xd65f03c0, 0, 0,
+        ],
+    ),
+    // fmul d0, d0, d1
+    (
+        "au_fmul",
+        0x180,
+        [
+            0xd503245f, FMOV_D0_X0, FMOV_D1_X1, 0x1e610800, FMOV_X0_D0, 0xd65f03c0, 0, 0,
+        ],
+    ),
+    // fdiv d0, d0, d1
+    (
+        "au_fdiv",
+        0x1C0,
+        [
+            0xd503245f, FMOV_D0_X0, FMOV_D1_X1, 0x1e611800, FMOV_X0_D0, 0xd65f03c0, 0, 0,
+        ],
     ),
 ];
 
