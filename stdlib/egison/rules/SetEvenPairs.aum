@@ -227,6 +227,8 @@ module body Egison.Rules.SetEvenPairs is
         seriesSum: Int64;
         seriesReach: Int64;
         seriesStrategy: SearchStrategy;
+        left: Int64;
+        right: Int64;
     end;
 
     function streamValue(seriesFirst: Int64, seriesStep: Int64, at: Int64): Int64 is
@@ -262,12 +264,22 @@ module body Egison.Rules.SetEvenPairs is
             seriesIndex => 0 : Int64,
             seriesSum => 0 : Int64,
             seriesReach => 0 : Int64,
-            seriesStrategy => seriesStrategy
+            seriesStrategy => seriesStrategy,
+            left => 0 : Int64,
+            right => 0 : Int64
         );
     end;
 
     generic [R: Region]
     function advanceStream(cursor: &![StreamCursor, R]): Verdict is
+        if advanceStreamRow(&~cursor) then
+            return Found(left => cursor->left, right => cursor->right);
+        end if;
+        return Done();
+    end;
+
+    generic [R: Region]
+    function advanceStreamRow(cursor: &![StreamCursor, R]): Bool is
         var sum: Int64 := cursor->seriesSum;
         var i: Int64 := cursor->seriesIndex;
         var searching: Bool := true;
@@ -293,7 +305,9 @@ module body Egison.Rules.SetEvenPairs is
                 end if;
                 if streamRepresentative(cursor->seriesFirst, cursor->seriesStep, leftIndex) and admitPredicate(EvenPredicate(), left) then
                     if streamRepresentative(cursor->seriesFirst, cursor->seriesStep, rightIndex) and admitPredicate(EvenPredicate(), right) then
-                        return Found(left => left, right => right);
+                        cursor->left := left;
+                        cursor->right := right;
+                        return true;
                     end if;
                 end if;
                 sum := cursor->seriesSum;
@@ -309,19 +323,31 @@ module body Egison.Rules.SetEvenPairs is
                 cursor->seriesSum := rightIndex + (1 : Int64);
                 if streamRepresentative(cursor->seriesFirst, cursor->seriesStep, leftIndex) and admitPredicate(EvenPredicate(), left) then
                     if streamRepresentative(cursor->seriesFirst, cursor->seriesStep, rightIndex) and admitPredicate(EvenPredicate(), right) then
-                        return Found(left => left, right => right);
+                        cursor->left := left;
+                        cursor->right := right;
+                        return true;
                     end if;
                 end if;
                 sum := cursor->seriesSum;
                 i := cursor->seriesIndex;
             end if;
         end while;
-        return Done();
+        return false;
     end;
 
     function finishStream(cursor: StreamCursor): Unit is
-        let { seriesFirst: Int64, seriesStep: Int64, seriesIndex: Int64, seriesSum: Int64, seriesReach: Int64, seriesStrategy: SearchStrategy } := cursor;
+        let { seriesFirst: Int64, seriesStep: Int64, seriesIndex: Int64, seriesSum: Int64, seriesReach: Int64, seriesStrategy: SearchStrategy, left: Int64, right: Int64 } := cursor;
         return nil;
+    end;
+
+    generic [R: Region]
+    function streamRowLeft(cursor: &![StreamCursor, R]): Int64 is
+        return cursor->left;
+    end;
+
+    generic [R: Region]
+    function streamRowRight(cursor: &![StreamCursor, R]): Int64 is
+        return cursor->right;
     end;
 
     generic [R: Region]

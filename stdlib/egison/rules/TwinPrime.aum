@@ -28,6 +28,8 @@ module body Egison.Rules.TwinPrime is
         seriesIndex: Int64;
         seriesReach: Int64;
         seriesStrategy: SearchStrategy;
+        left: Int64;
+        right: Int64;
     end;
 
     function startStream(seriesFirst: Int64, seriesStep: Int64, seriesStrategy: SearchStrategy): StreamCursor is
@@ -36,7 +38,9 @@ module body Egison.Rules.TwinPrime is
             seriesStep => seriesStep,
             seriesIndex => 0 : Int64,
             seriesReach => 0 : Int64,
-            seriesStrategy => seriesStrategy
+            seriesStrategy => seriesStrategy,
+            left => 0 : Int64,
+            right => 0 : Int64
         );
     end;
 
@@ -45,6 +49,18 @@ module body Egison.Rules.TwinPrime is
         let step: Int64 := cursor->seriesStep;
         if step /= (2 : Int64) then
             return Limit(code => 1 : Int64);
+        end if;
+        if advanceStreamRow(&~cursor) then
+            return Found(left => cursor->left, right => cursor->right);
+        end if;
+        return Done();
+    end;
+
+    generic [R: Region]
+    function advanceStreamRow(cursor: &![StreamCursor, R]): Bool is
+        let step: Int64 := cursor->seriesStep;
+        if step /= (2 : Int64) then
+            return false;
         end if;
         var index: Int64 := cursor->seriesIndex;
         var searching: Bool := true;
@@ -60,17 +76,29 @@ module body Egison.Rules.TwinPrime is
             if admitPredicate(PrimePredicate(), left) then
                 if admitPredicate(PrimePredicate(), right) then
                     cursor->seriesIndex := index + (1 : Int64);
-                    return Found(left => left, right => right);
+                    cursor->left := left;
+                    cursor->right := right;
+                    return true;
                 end if;
             end if;
             index := index + (1 : Int64);
         end while;
-        return Done();
+        return false;
     end;
 
     function finishStream(cursor: StreamCursor): Unit is
-        let { seriesFirst: Int64, seriesStep: Int64, seriesIndex: Int64, seriesReach: Int64, seriesStrategy: SearchStrategy } := cursor;
+        let { seriesFirst: Int64, seriesStep: Int64, seriesIndex: Int64, seriesReach: Int64, seriesStrategy: SearchStrategy, left: Int64, right: Int64 } := cursor;
         return nil;
+    end;
+
+    generic [R: Region]
+    function streamRowLeft(cursor: &![StreamCursor, R]): Int64 is
+        return cursor->left;
+    end;
+
+    generic [R: Region]
+    function streamRowRight(cursor: &![StreamCursor, R]): Int64 is
+        return cursor->right;
     end;
 
     generic [R: Region]

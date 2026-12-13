@@ -174,18 +174,42 @@ module body Egison.Rules.ListPairs is
     function foldCursor(cursor: Cursor, mode: FoldMode): Int64 is
         var c: Cursor := cursor;
         var total: Int64 := 0;
-        while advanceRow(&!c) do
-            let row: Int64 := reduceValues(mode, c.left, c.right);
-            case mode of
-                when SumOf do
-                    total := total + row;
-                when ChecksumOf do
-                    total := total * 131;
-                    total := total - ((total / 1000000007) * 1000000007);
-                    total := total + row;
-                    total := total - ((total / 1000000007) * 1000000007);
-            end case;
-        end while;
+        if isBreadthFirst(c.strategy) then
+            while advanceRow(&!c) do
+                let row: Int64 := reduceValues(mode, c.left, c.right);
+                case mode of
+                    when SumOf do
+                        total := total + row;
+                    when ChecksumOf do
+                        total := total * 131;
+                        total := total - ((total / 1000000007) * 1000000007);
+                        total := total + row;
+                        total := total - ((total / 1000000007) * 1000000007);
+                end case;
+            end while;
+        else
+            var count: Index := c.count;
+            var i: Index := c.position;
+            while (i + 2) <= count do
+                let left: Int64 := get(c.target, i);
+                var j: Index := i + 1;
+                while j < count do
+                    let right: Int64 := get(c.target, j);
+                    let row: Int64 := reduceValues(mode, left, right);
+                    case mode of
+                        when SumOf do
+                            total := total + row;
+                        when ChecksumOf do
+                            total := total * 131;
+                            total := total - ((total / 1000000007) * 1000000007);
+                            total := total + row;
+                            total := total - ((total / 1000000007) * 1000000007);
+                    end case;
+                    j := j + 1;
+                end while;
+                i := i + 1;
+            end while;
+        end if;
         finish(c);
         return total;
     end;
@@ -209,6 +233,8 @@ module body Egison.Rules.ListPairs is
         seriesSum: Int64;
         seriesReach: Int64;
         seriesStrategy: SearchStrategy;
+        left: Int64;
+        right: Int64;
     end;
 
     function startStream(seriesFirst: Int64, seriesStep: Int64, seriesStrategy: SearchStrategy): StreamCursor is
@@ -218,12 +244,22 @@ module body Egison.Rules.ListPairs is
             seriesIndex => 0 : Int64,
             seriesSum => 1 : Int64,
             seriesReach => 1 : Int64,
-            seriesStrategy => seriesStrategy
+            seriesStrategy => seriesStrategy,
+            left => 0 : Int64,
+            right => 0 : Int64
         );
     end;
 
     generic [R: Region]
     function advanceStream(cursor: &![StreamCursor, R]): Verdict is
+        if advanceStreamRow(&~cursor) then
+            return Found(left => cursor->left, right => cursor->right);
+        end if;
+        return Done();
+    end;
+
+    generic [R: Region]
+    function advanceStreamRow(cursor: &![StreamCursor, R]): Bool is
         var sum: Int64 := cursor->seriesSum;
         var i: Int64 := cursor->seriesIndex;
         if isBreadthFirst(cursor->seriesStrategy) then
@@ -245,7 +281,9 @@ module body Egison.Rules.ListPairs is
                 cursor->seriesIndex := i + (1 : Int64);
                 cursor->seriesSum := sum;
             end if;
-            return Found(left => left, right => right);
+            cursor->left := left;
+            cursor->right := right;
+            return true;
         else
             skip;
         end if;
@@ -260,12 +298,24 @@ module body Egison.Rules.ListPairs is
         else
             skip;
         end if;
-        return Found(left => left, right => right);
+        cursor->left := left;
+        cursor->right := right;
+        return true;
     end;
 
     function finishStream(cursor: StreamCursor): Unit is
-        let { seriesFirst: Int64, seriesStep: Int64, seriesIndex: Int64, seriesSum: Int64, seriesReach: Int64, seriesStrategy: SearchStrategy } := cursor;
+        let { seriesFirst: Int64, seriesStep: Int64, seriesIndex: Int64, seriesSum: Int64, seriesReach: Int64, seriesStrategy: SearchStrategy, left: Int64, right: Int64 } := cursor;
         return nil;
+    end;
+
+    generic [R: Region]
+    function streamRowLeft(cursor: &![StreamCursor, R]): Int64 is
+        return cursor->left;
+    end;
+
+    generic [R: Region]
+    function streamRowRight(cursor: &![StreamCursor, R]): Int64 is
+        return cursor->right;
     end;
 
     generic [R: Region]

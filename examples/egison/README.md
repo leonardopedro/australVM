@@ -145,23 +145,50 @@ which is 3.7x of Sweet instead of 13.2x. A plain nested loop doing the same two
 reads and test is 61 ms, so the cursor is now within 1.4x of what this JIT can
 do without one.
 
+The list scan's fold still paid that step once per row: `comb2` folds 5.1M
+rows through `foldRows`, so its call, search loop and two cursor stores were
+pure overhead over reading the target. `list_pairs` is the one rule whose DFS
+rows are exactly the nested `i < j` loop, so its fold now runs that loop
+itself and leaves the generic `advanceRow` path for breadth-first, whose order
+is a different traversal. `comb2_3200` went 172.0 -> 122.3 ms (33.6 -> 23.7
+ns/row) with its checksum unchanged: a plain nested loop over the same target
+is 13.3 ns/row and the frozen checksum's divisions are 11.3, so the fold is at
+that floor. The remaining `comb2` gap to Sweet is the JIT's reads and the
+checksum arithmetic, not the cursor.
+
 The 2026-12-12 bench/compare reports were re-recorded after all three changes:
 `bm_perm2_400` 9.91 -> 5.25 ms, `bm_perm2_200` 2.55 -> 1.35 ms, the perm2 ratio
 against Sweet 6.41x/6.82x -> 3.29x/3.61x, `list_scan` 9.09x -> 5.09x, and the
-overall geometric mean 4.12x -> 2.86x, with every checksum unchanged.
+overall geometric mean 4.12x -> 2.86x, with every checksum unchanged. They were
+re-recorded again after the fused list fold: `comb2_3200` 3.88x -> 2.76x,
+`list_scan` 5.09x -> 4.43x, the overall geometric mean 2.86x -> 2.51x, every
+checksum unchanged.
 
 ### E5 release status
 
 `PLAN_egison.md` proposes an overall weighted ratio ≤ 1.25 with no primary case
-above 2.0. Measured 2026-12-12 (`docs/data/egison/2026-12-12-compare.tsv`):
-overall **2.86x**, fair_search 1.64x, non_free 2.67x, fock 4.97x, list_scan
-5.09x. The milestone stays open. The two smallest cases (`first_hit_start`
-16.5x, `sexy_first`) are one 0.03-0.1 ms call each, so their ratio is call and
-setup cost, not search cost. The list-scan scans are 3.7-3.9x and bounded below
-by the JIT's own nested loop (61 ms for `no_hit` against our 87.6 ms), so
-closing them means closing that floor, not the cursor alone. E0's pinned
-Haskell oracle is a reported gap on this host (no GHC); every other stage's
-exit test passes through the release JIT.
+above 2.0. Measured 2026-12-12 in two ways:
+
+- `docs/data/egison/2026-12-12-compare.tsv` (each row's geometric mean, 5
+  comparator samples): **2.51x** overall, fair_search 1.53x, non_free 2.11x,
+  fock 5.60x, list_scan 4.43x.
+- `docs/data/egison/2026-12-12-reference.tsv` (the plan's statistic: 20 paired,
+  order-alternating samples, median per case, geometric mean within each
+  family, families weighted equally, paired bootstrap): overall **3.99x,
+  95% [3.48, 4.63]**; fair_search 2.13x [1.81, 2.75], non_free 2.47x [2.38,
+  2.65], list_scan 4.80x [4.72, 5.69], fock 10.0x [6.1, 14.9]. The two
+  statistics differ because the plan's family weighting gives the 0.001-0.05 ms
+  one-row cases (`perm2_duplicate`, `fock_first_violation`, `first_hit_start`)
+  the same weight as a 5M-row scan.
+
+The milestone stays open. Those tiny cases (up to 37x) are one call each, so
+their ratio is call and setup cost, not search cost; the scans themselves are
+now 2.7-3.7x for the list pair workloads (`comb2` 2.76x, `first_hit_end` and
+`no_hit` 3.72x). `comb2` is at the JIT's plain-loop floor, so closing the rest
+means closing that floor. The pinned comparator is available through
+`nix build .#egison-comparator`; where it is not built, its absence is a
+reported gap, never a pass. Every other stage's exit test passes through the
+release JIT.
 
 ### Sweet Egison comparator
 
@@ -181,16 +208,24 @@ nix develop .#egison -c scripts/egison-compare \
 manifest (the differential), samples each workload in a fresh process (the
 timing), and with an Austral-side report prints the per-row ratio and its
 geometric mean per family. `--require` makes a missing comparator exit 2, for a
-job that must not pass without it. The measured reference report is
+job that must not pass without it. The measured report is
 `docs/data/egison/2026-12-12-compare.tsv`: all 25 checksums agree, and the
-Austral/Sweet ratio is 5.1× overall — 17.1× on list scans, 4.9× on non-free
-collections, 10.5× on Fock and 1.8× on fair search. The overall and non-free
-figures are lower than the 2026-12-11 snapshot (6.9× / 11.5×) because that
-snapshot's set rows were still paying the cubic representative scan, which
-flattered the ratio; the absolute times fell 17–32× (see the profile file).
-Fair search is no longer a pure loss: the set-stream rows run 2.2× (50 rows)
-and 8.0× (first row), while the prime-prefix rows remain 0.1–0.6× because the
-comparator enumerates primes and the rule scans the odd series.
+Austral/Sweet ratio is 2.51× overall — 4.43× on list scans, 2.11× on non-free
+collections, 5.60× on Fock and 1.53× on fair search. The overall is lower than
+the 2026-12-11 snapshot (6.9×) because the set rows stopped paying the cubic
+representative scan and the list fold stopped stepping; the absolute times
+fell (see the profile file). Fair search is no longer a pure loss: the
+set-stream rows run 2.2× (50 rows) and 8.0× (first row), while the prime-prefix
+rows remain 0.1–0.6× because the comparator enumerates primes and the rule
+scans the odd series.
+
+`scripts/egison-reference` is the plan's reference job. It alternates the
+comparator and the Austral measurement over 20 pairs (a fresh process per
+sample), verifies the comparator's checksums on every run, keeps the raw
+pairs, and publishes the per-case median ratios with paired bootstrap 95%
+intervals (10 000 resamples, recorded seed). Its report is
+`docs/data/egison/2026-12-12-reference.tsv`; `--require` makes a missing
+comparator exit 2 where the job must not pass without one.
 
 Four caveats travel with those numbers. The Austral time includes the JIT
 server `call` round-trip and target construction, which flatters Austral on
