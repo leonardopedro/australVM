@@ -7,7 +7,7 @@ OK: 92 uk_ + 5 uz_ census artifacts in sync.
 [pass] H2: unfer symbol census in sync with SYMBOL_REGISTRY (generated)
 [clock] H1.12a UNFER_SYMBOLS census is the single uk_* registration point: 0s
 [clock] D00: the distributed execution record and contract inventory: start
-[pass] D00 contracts: 104 contract row(s), 8 baseline row(s) (0 named gap(s)), all paths and evidence files present, measured against unfer db9c67a
+[pass] D00 contracts: 104 contract row(s), 8 baseline row(s) (0 named gap(s)), all paths and evidence files present, measured against unfer db9c67a (dirty)
 [pass] D00: distributed execution record and contract inventory are well-formed
 [pass] D00 checker refuses: duplicate inventory id
 [pass] D00 checker refuses: unknown status
@@ -27,7 +27,7 @@ OK: 92 uk_ + 5 uz_ census artifacts in sync.
 [pass] D21: request replay proof (why3, 22 goals)
 [pass] D21: theory audit (why3, trusted base + 10 guard mutations)
 [pass] D21: Lean induction shell (19 theorems, no extra axioms)
-[clock] D21: the three claims, symbolically proved with Why3: 28s
+[clock] D21: the three claims, symbolically proved with Why3: 31s
 [clock] UL7b: the Why3-extracted OCaml ⇄ AustralVM translator edge: start
     [ok] mm0/fixtures/authorize_gate.ocaml_iso.json: the authorize_gate anchor compares (['p0:[Int64]', 'p1:[Int64]', 'result:Bool']) with a checked witness, its conditional entry (['p0:[Int64]', 'p1:[Int64]', 'result:Int64']) compares through the `Ite` agent with nothing left unlowered, and 4 control(s) are differences, not refusals
     [ok] mm0/fixtures/npu_dma_gate.ocaml_iso.json: the npu_dma_gate anchor compares (['p0:npu_buffer', 'p1:Int64', 'result:Bool']) with the SRAM size inlined and `buf.offset` duplicated, its conditional entry (['p0:Int64', 'p1:Int64', 'result:Int64']) compares through the `Ite` agent with nothing left unlowered, and 4 control(s) are differences, not refusals
@@ -49,7 +49,7 @@ OK: 92 uk_ + 5 uz_ census artifacts in sync.
 [pass] UL7b: every spec with integer arithmetic declares the A1 no-wrap bound
     [ok] selftest: 5/5 bad spec(s) refused, 3 good spec(s) accepted
 [pass] UL7b: the A1 no-wrap band refuses each way a spec can leave it
-[clock] UL7b: the Why3-extracted OCaml ⇄ AustralVM translator edge: 4s
+[clock] UL7b: the Why3-extracted OCaml ⇄ AustralVM translator edge: 5s
 [clock] Phase D: the Lean4 -> DeltaNets -> MM0 certificate (docs/lean4mm0.md §5): start
 [pass] Phase D: lean2mm0 emitter present
 [pass] Phase D: generated certificate artifacts present
@@ -110,7 +110,7 @@ lean2mm0 verify: mm0-c OK (quasi_rh_certificate) — the root of trust accepts t
 [pass] Phase D: mm0-rs elaborates and mm0-c re-verifies the certificate
   [detail] 4 sorts, 20 term/def, 44 ax/thm
 [pass] W2: docs/kernel_alg.mm0 accepted by mm0-rs + mm0-c
-[clock] Phase D: the Lean4 -> DeltaNets -> MM0 certificate (docs/lean4mm0.md §5): 37s
+[clock] Phase D: the Lean4 -> DeltaNets -> MM0 certificate (docs/lean4mm0.md §5): 36s
 [clock] W2/W5/W6: the symbolic certificate, its code fingerprint and its probe: start
 [pass] W5 (checked): the bridge the gate loads is the release artifact it was built from
 [pass] W5: no Makefile recipe copies straight onto a bridge copy (stage by rename)
@@ -294,7 +294,7 @@ elabbed mlir_pass.mm0
 [pass] G16b refused axpy under u32-modular-v1: GPU subset refused the module: entry axpy parameter x has type Float32; u32-modular-v1 requires Nat32
 [pass] G16b refused an unknown --gpu-numeric-profile value
 [pass] G16b refused a bundle whose numeric_profile disagrees with its KernelIR
-[gap] G16b device: no physical adapter ran the kernel (device execution is not built into this crate (feature `device`, G10)); the CPU/profile checks above stand
+[gap] G16b device: no physical adapter ran the kernel (no adapter: No suitable graphics adapter found; noop not requested, vulkan drivers/libraries could not be loaded, metal support not compiled in, dx12 support not compiled in, gl drivers/libraries could not be loaded, webgpu not requested); the CPU/profile checks above stand
 [pass] G16b: wgsl-f32-v1 CPU/profile checks (bundle shape, reference, refusals, drift control)
 [pass] G16b: the wgsl-f32-v1 profile is checked end to end
 {"status":"gap","message":"no adapter: No suitable graphics adapter found; noop not requested, vulkan drivers/libraries could not be loaded, metal support not compiled in, dx12 support not compiled in, gl drivers/libraries could not be loaded, webgpu not requested","zero_copy":false}
@@ -344,7 +344,7 @@ elabbed mlir_pass.mm0
 [pass] W6: no certificate claims a float path is proved
 au2mm0 selftest: sign flip refused; division refused as a gap; false obligation not emitted; new assumption refused; OK
 [pass] W2/W4: au2mm0 self-test (weakened scheme, division, false obligation and unpinned assumption all refused)
-[clock] W2/W5/W6: the symbolic certificate, its code fingerprint and its probe: 577s
+[clock] W2/W5/W6: the symbolic certificate, its code fingerprint and its probe: 550s
 [clock] W1: the flux1d spec surface compiles and its obligations hold at a point: start
 [pass] W1: Flux1d compiles through the CPS JIT and its four obligations hold at the example state
 au2mm0: Flux1d (/var/tmp/avm-gate/australVM/examples/verified-kernel/flux1d/flux1d.obligations.json)
@@ -354,7 +354,7 @@ au2mm0: Flux1d (/var/tmp/avm-gate/australVM/examples/verified-kernel/flux1d/flux
   [ok]   uniform_state: l = r => delta l r = 0 (lhs-rhs = 0 over 2 variable(s) under 1 hypothesis/hypotheses (l = r (a uniform interface)), witness l=1 r=1)
 au2mm0: 4 obligation(s), 0 failure(s), 0 gap(s)
 [pass] W2: au2mm0 decides Flux1d's four obligations (both routes agree, hypothesis eliminated by substitution)
-[clock] W1: the flux1d spec surface compiles and its obligations hold at a point: 7s
+[clock] W1: the flux1d spec surface compiles and its obligations hold at a point: 6s
 [clock] W3: approved statements, held out: start
 [pass] W3: every §W3 row's emitter script exists before its state cell is read (7 row(s))
 [gap]  W3: distributed_trace has no approved statements (run scripts/mm0-comparator approve distributed_trace, then commit mm0/approved/)
@@ -408,7 +408,7 @@ mm0-comparator selftest: weakened theory refused — theory hash fired
 mm0-comparator selftest: tampered approval refused — the approved file is what gets read
 mm0-comparator selftest: OK — all three negative controls refuse
 [pass] W3: comparator self-test (all three negative controls refuse)
-[clock] W3: approved statements, held out: 88s
+[clock] W3: approved statements, held out: 85s
 [clock] logos: the CNL → DeltaNet → MM0 math fragment (unfer/docs/LOGOS_MM0.md): start
 logos CNL → DeltaNet → MM0 gate
 [pass] emitter built (/var/tmp/avm-gate/australVM/../unfer/target/debug/logos)
@@ -429,7 +429,7 @@ logos CNL → DeltaNet → MM0 gate
 
 logos2mm0: 15 passed, 0 failed, 0 gapped
 [pass] logos mm0: CNL → DeltaNet → MM0 corpus verifies (and its anchor fires)
-[clock] logos: the CNL → DeltaNet → MM0 math fragment (unfer/docs/LOGOS_MM0.md): 51s
+[clock] logos: the CNL → DeltaNet → MM0 math fragment (unfer/docs/LOGOS_MM0.md): 54s
 [clock] memsafe: the linearity ledger + its MM0 certificates (docs/memsafe.md): start
 [pass] memsafe: theory, emitter, both fixtures, ledgers and certificates present
 [pass] memsafe: certificate + ledger emitter present and executable
@@ -459,7 +459,7 @@ ledger2mm0 verify: mm0-rs compile OK (linearity_certificate_spans) — 4 sorts, 
 ledger2mm0 verify: mm0-c OK (linearity_certificate_spans) — the root of trust accepts every transition
 ledger2mm0 verify: mutated timeline rejected (linearity_certificate_spans) — error: failed to unify:
 [pass] memsafe: mm0-rs + mm0-c verify both certificates, and reject mutated ones
-[clock] memsafe: the linearity ledger + its MM0 certificates (docs/memsafe.md): 11s
+[clock] memsafe: the linearity ledger + its MM0 certificates (docs/memsafe.md): 12s
 [clock] service isolation: the three-service certificate (docs/service_isolation.mm0): start
 [pass] service-isolation: pins, theory and both certificate halves present
 [pass] service-isolation: emitter present and executable
@@ -507,10 +507,10 @@ service_iso2mm0 verify: negative OK — a proof citing the wrong axis's pinned c
 [pass] Liquid golden vc-fold-premises.mlw parses under Why3
 [pass] Liquid golden vc-operators.mlw parses under Why3
 [pass] Liquid golden vc-projection.mlw parses under Why3
-[clock] Liquid: the emitted .mlw goldens must parse under a real Why3: 2s
+[clock] Liquid: the emitted .mlw goldens must parse under a real Why3: 1s
 [clock] Liquid: the fold golden must *prove*, not just parse: start
 [pass] Liquid golden vc-fold-premises.mlw proves in full under z3
-[clock] Liquid: the fold golden must *prove*, not just parse: 0s
+[clock] Liquid: the fold golden must *prove*, not just parse: 1s
 [clock] Liquid: the total-subset library must still extract, unchanged: start
 [pass] Liquid subset library extracts with the existing driver
 [pass] Liquid subset extraction matches its pinned golden
@@ -519,7 +519,7 @@ service_iso2mm0 verify: negative OK — a proof citing the wrong axis's pinned c
 [pass] LFI: the CPS gate extracts with the existing driver
 [pass] LFI: the CPS gate extraction matches its pinned module
 [pass] LFI: the CPS gate's proof goals are Valid under alt-ergo
-[clock] LFI (plan_lfi.md L2.1): the CPS gates extraction is the pinned module: 1s
+[clock] LFI (plan_lfi.md L2.1): the CPS gates extraction is the pinned module: 0s
 [clock] LFI (plan_lfi.md L3/L4): the hosted paths two fail-closed refusals: start
 [pass] LFI: the unmetered fuel path is pinned by its object bytes (L2)
 [pass] LFI: the loop-turn and call steps both spend the shared au_fuel_step (L2)
@@ -569,7 +569,7 @@ bti-exec-selfcheck: held (4 cases: enforced, unclaimed, document field, unpadded
 [pass] LFI: a GPU submission that misses its budget is DEVICE_LOST (L12)
 [pass] LFI: a GPU trace records the admitted decision and replays through the worker (L12)
 [pass] LFI: the GPU benchmark measures the replayed frame beside the direct run (L12)
-[clock] LFI (plan_lfi.md L3/L4): the hosted paths two fail-closed refusals: 56s
+[clock] LFI (plan_lfi.md L3/L4): the hosted paths two fail-closed refusals: 55s
 [clock] UL5: the produced rows are the ledgers, and they hold: start
 [ok] mm0/rows/Tiles.mm0 matches the rows
 [pass] UL5: Tiles rows generate their committed instance (no drift)
@@ -613,7 +613,7 @@ bti-exec-selfcheck: held (4 cases: enforced, unclaimed, document field, unpadded
 [pass] UL1: the module's pragmas reach the typed pass before it runs
 [pass] UL1: the profile's acceptance drives the real compiler
 [pass] UL1: the acceptance still states UF1, UF2 and the inertness control
-[clock] UL1: the ultrafinitist profiles own acceptance, and its wiring: 1s
+[clock] UL1: the ultrafinitist profiles own acceptance, and its wiring: 0s
 [clock] UL2: the TRL-U sort obligations, and the decided Gram certificate: start
 [pass] UL2: GramDecide is a module of austral_liquid
 [pass] UL2: a Gram certificate is decided before it is stated
@@ -692,7 +692,7 @@ bti-exec-selfcheck: held (4 cases: enforced, unclaimed, document field, unpadded
 [clock] CI: every workflow run: body parses as bash: start
 [pass] CI: the run-block scan dedents and folds a step as YAML does (selftest, with its control)
 [pass] CI: every workflow run: block parses as bash (213 block(s))
-[clock] CI: every workflow run: body parses as bash: 0s
+[clock] CI: every workflow run: body parses as bash: 1s
 [clock] CI: the workflow surface a YAML parse would not catch: start
 [pass] CI: every workflow action pin is a 40-hex commit sha (106 pin(s))
 [pass] CI: every action pin's label names the action it pins (106 labelled pin(s))
@@ -701,7 +701,7 @@ bti-exec-selfcheck: held (4 cases: enforced, unclaimed, document field, unpadded
 [pass] CI: the ci-logs reader's listing, table, log and exit statuses hold
     mutation-control: 9 mutation(s) caught, 4 unmutated control(s) green
 [pass] CI: every selftest goes red when the script it pins moves (mutation control)
-[clock] CI: the workflow surface a YAML parse would not catch: 11s
+[clock] CI: the workflow surface a YAML parse would not catch: 6s
 [clock] CI: the scheduled umbrella run is flagged when it is missing or red: start
 [pass] a scheduled success is green: green: run 1 (success, aaaaaaaaaaaa, 2026-12-07T04:00:00Z) concluded success
 [pass] a red run a later success supersedes is pending-green: pending-green: run 2 (failure, bbbbbbbbbbbb, 2026-12-07T04:00:00Z) did not succeed, but run 4 (success, cccccccccccc, 2026-12-07T16:54:00Z) concluded success after it, so that red is stale; the next scheduled run is the schedule's own evidence
@@ -729,7 +729,7 @@ bti-exec-selfcheck: held (4 cases: enforced, unclaimed, document field, unpadded
 [pass] U25: the four downstream lockfiles resolve against their manifests
   check-lockfiles: selftest 5/5 (resolves, drift refused, workspace drift refused, undecidable is a gap)
 [pass] U25: the lockfile check refuses drift and treats an undecidable host as a gap
-[clock] U25: the four downstream lockfiles bind their manifests: 5s
+[clock] U25: the four downstream lockfiles bind their manifests: 1s
 [clock] pkg: a degraded chain run is a failed chain run: start
 [gap]  pkg: a degraded chain run exits 1 (missing target/pkg-sources: avm-pkg tcc-0.9.27.tar.bz2 musl-1.2.5.tar.gz busybox-1.36.1.tar.bz2 hello-2.12.tar.gz plan.json sysroot)
 [pass] pkg: the chain job's work-root assertions refuse every drift
@@ -739,7 +739,7 @@ bti-exec-selfcheck: held (4 cases: enforced, unclaimed, document field, unpadded
 [pass] pkg: the tier-0 cross-configure search and dispatch branches hold
 [pass] pkg: the triage reader's shapes and exit statuses hold
 [pass] pkg: the avm-pkg test totals are one number in the step name, README and plan
-[clock] pkg: a degraded chain run is a failed chain run: 126s
+[clock] pkg: a degraded chain run is a failed chain run: 99s
 [clock] Egison: the generated rules and the conformance oracle: start
 [pass] Egison: the committed rule modules match scripts/egison-gen
   68
@@ -753,12 +753,12 @@ bti-exec-selfcheck: held (4 cases: enforced, unclaimed, document field, unpadded
 [pass] Egison: the conformance control drifts an expectation the oracle declares
 
 verify-invariants: 325 passed, 11 explained gap(s), 0 failed
-[clock] Egison: the generated rules and the conformance oracle: 136s (cut short: the gate ended inside this section)
-[clock] total: 1141s
+[clock] Egison: the generated rules and the conformance oracle: 128s (cut short: the gate ended inside this section)
+[clock] total: 1071s
 [clock] slowest sections:
-[clock]      577s  W2/W5/W6: the symbolic certificate, its code fingerprint and its probe
-[clock]      136s  Egison: the generated rules and the conformance oracle
-[clock]      126s  pkg: a degraded chain run is a failed chain run
-[clock]       88s  W3: approved statements, held out
-[clock]       56s  LFI (plan_lfi.md L3/L4): the hosted paths two fail-closed refusals
+[clock]      550s  W2/W5/W6: the symbolic certificate, its code fingerprint and its probe
+[clock]      128s  Egison: the generated rules and the conformance oracle
+[clock]       99s  pkg: a degraded chain run is a failed chain run
+[clock]       85s  W3: approved statements, held out
+[clock]       55s  LFI (plan_lfi.md L3/L4): the hosted paths two fail-closed refusals
 EXIT:0
