@@ -876,6 +876,18 @@ jobs:
               exit 1
             }
             printf '%s\n' "$totals"
+            # The total is the single line the step's name claims, and the
+            # per-binary census below fills GitHub's ten annotations for this
+            # step — on the 392-run green path the total was the eleventh and
+            # never shown. Publish it where the cap does not apply (the step
+            # summary, which the run page renders) and as the step's *first*
+            # annotation, ahead of the per-binary lines, so at least one of the
+            # ten names the workspace total.
+            {
+              printf '### avm-pkg test census\n\n```\n%s\n```\n' "$totals"
+            } >>"$GITHUB_STEP_SUMMARY"
+            printf '::notice title=avm-pkg test totals::%s\n' \
+              "$(printf '%s\n' "$totals" | head -1)"
           fi
           # Exits with cargo's status, so the step still fails on a red suite.
           bash "$GITHUB_WORKSPACE/scripts/avm-test-census" --status "$status" "$log"
