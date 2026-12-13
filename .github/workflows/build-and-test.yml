@@ -361,6 +361,12 @@ jobs:
       - name: Multi-cell image with a provider cell
         run: nix develop -c bash ./examples/nix-pkg/multi-cell.sh
 
+      # The same link as x86_64 cells, asserted: the check requires both linked
+      # images to execute there and exits 2 rather than 0 if the half could not
+      # run (the runner is x86_64, so it runs natively, with no emulator).
+      - name: Multi-cell provider link as x86_64 cells
+        run: nix develop -c bash scripts/check-nix-pkg-multi
+
       # The plan closure is resolved from the store by derivation id (there is
       # no --cells directory). A dependency that was never built must be
       # refused by derivation name and id, before any owner cell is read.

@@ -1,0 +1,68 @@
+#!/usr/bin/env bash
+#
+# check-nix-pkg-multi — the multi-cell provider link, executed on both hosts.
+#
+# `examples/nix-pkg/multi-cell.sh` asks the linking question directly: the owner
+# cell imports `double`, a provider cell defines it, and `avm-pkg load --plan
+# --for` has to find that provider in the store by derivation id and link the
+# call to its image base. The script itself needs no `dnx-verify` — unlike
+# `run.sh`, its derivations come from the sources it compiles — so the only thing
+# missing was that its x86_64 half asked for an emulator even on an x86_64 host,
+# and nothing asserted the half had run. This check is that assertion:
+#
+#   * exit 0, and both x86_64 lines present: the owner+provider image returns 84
+#     and the callback pair returns 53;
+#   * the half is never taken on trust. If the emulator or the static executor is
+#     missing, `multi-cell.sh` prints a note and continues, so this exits 2 — a
+#     missing tool, not a verdict.
+#
+# Requirements: `avm-pkg`, `austral`, `cps2cell`; on a non-x86_64 host
+# `qemu-x86_64` (AVM_QEMU overrides it) plus the `x86_64-unknown-linux-musl` std.
+#
+# Usage: scripts/check-nix-pkg-multi
+# Exit: 0 both x86_64 images linked and executed; 1 they did not; 2 a tool is
+#       missing (the half is unmeasured, which is not a pass).
+set -euo pipefail
+
+HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+ROOT=$(cd "$HERE/.." && pwd)
+# The same work root `multi-cell.sh` defaults to, so the run before this one in
+# CI leaves its store and cached builds here and this pass re-executes rather
+# than rebuilds.
+WORK=${AVM_NIXPKG_WORK:-$ROOT/target/nix-pkg}
+
+set +e
+out=$(AVM_NIXPKG_WORK="$WORK" bash "$ROOT/examples/nix-pkg/multi-cell.sh" 2>&1)
+status=$?
+set -e
+printf '%s\n' "$out"
+
+if [ "$status" -ne 0 ]; then
+  if printf '%s\n' "$out" | grep -qE '^multi-cell\.sh: (no .* found|not executable)'; then
+    echo "check-nix-pkg-multi: a tool is missing, so the x86_64 half is unmeasured here." >&2
+    exit 2
+  fi
+  echo "check-nix-pkg-multi: multi-cell.sh failed (exit $status)." >&2
+  exit 1
+fi
+
+if printf '%s\n' "$out" | grep -q 'x86_64 half is unmeasured'; then
+  echo "check-nix-pkg-multi: the x86_64 half did not run (unmeasured, not a pass):" >&2
+  printf '%s\n' "$out" | grep -A2 'unmeasured' >&2 || true
+  exit 2
+fi
+
+missing=
+for want in \
+  '[ok] x86_64 cells: double(42) resolved in the provider image and returned 84' \
+  '[ok] x86_64 callback: provider'"'"'s compute(42) called the owner'"'"'s tick and returned 53'; do
+  printf '%s\n' "$out" | grep -qF "$want" || missing="$missing
+  $want"
+done
+if [ -n "$missing" ]; then
+  echo "check-nix-pkg-multi: the x86_64 half did not report:$missing" >&2
+  exit 1
+fi
+
+echo "check-nix-pkg-multi: the provider link ran as x86_64 cells and returned 84 and 53" \
+     "(store: $WORK/multi-cell/store)"
