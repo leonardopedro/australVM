@@ -24,7 +24,10 @@ esac
 
 # Counted, because the closing line used to say "ALL TESTS PASSED" whether or
 # not the manifest half ran: a checkout without the host binary printed SKIP and
-# then the same verdict.
+# then the same verdict. The manifest half is `modhost authorize`, which reads
+# the manifest path and needs no loader: this module is `haskell_effect`, and
+# the loader has no adapter for that archetype, so `modhost host` would refuse
+# it with UK-4001. The closing line names that half as not run.
 passed=1
 skipped=0
 if [ -f "$MODHOST" ]; then
@@ -51,6 +54,7 @@ echo "============================================================"
 if [ "$skipped" = 1 ]; then
     echo " mathed_kernel: $passed check(s) passed; the modhost half was SKIPPED — not all checks ran"
 else
-    echo " mathed_kernel: $passed check(s) passed"
+    echo " mathed_kernel: $passed check(s) passed (manifest capability gate only)"
+    echo " not run: the hosted call — the loader has no 'haskell_effect' adapter"
 fi
 echo "============================================================"
