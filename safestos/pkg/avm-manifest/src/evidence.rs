@@ -30,6 +30,13 @@ use std::fmt;
 /// The payload format this gate reads.
 pub const PAYLOAD_FORMAT: &str = "umbrella-bundle/2";
 
+/// The payload a package *channel* signs: which packs and which versions a
+/// mirror holds. It has no modules, profiles or evidence classes, so it is its
+/// own format rather than a bundle manifest with empty fields — a class
+/// describes how strongly a claim was established, and a directory listing has
+/// nothing to establish beyond "the signer published these names".
+pub const CHANNEL_PAYLOAD_FORMAT: &str = "suzuri-channel/1";
+
 /// Fields the emitter measures and must classify.
 pub const CLAIM_FIELDS: [&str; 10] = [
     "module", "profile", "schema", "sources", "features", "grants", "cps", "provider", "adapters",
@@ -198,6 +205,24 @@ pub struct PayloadSummary {
     pub format: String,
     pub claims: Vec<ClaimEvidence>,
     pub unbound: Vec<String>,
+    /// Present only for a channel payload, which carries no evidence classes.
+    pub channel: Option<ChannelSummary>,
+}
+
+/// One published package name and every manifest id under it, in the order the
+/// payload listed them (sorted, as the gate requires).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChannelPackage {
+    pub name: String,
+    pub manifests: Vec<String>,
+}
+
+/// What a channel snapshot asserts: its packs and its name index.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChannelSummary {
+    pub channel: String,
+    pub packs: Vec<String>,
+    pub packages: Vec<ChannelPackage>,
 }
 
 const EMPTY_GREP_TOKENS: [&str; 4] = ["implemented_by", "@[extern]", "native_decide", "unsafe"];
@@ -241,6 +266,23 @@ pub fn verify_payload(
         .get("format")
         .and_then(Value::as_str)
         .ok_or_else(|| PayloadError::Corrupt("payload has no `format`".into()))?;
+    if format == CHANNEL_PAYLOAD_FORMAT {
+        // A channel snapshot has no evidence vocabulary, so a required class
+        // cannot be met by one; saying so beats reporting the field absent.
+        if let Some((field, required)) = requirements.required.first() {
+            return Err(PayloadError::Requirement {
+                field: field.to_string(),
+                required: *required,
+                found: "a channel payload carries no evidence classes".into(),
+            });
+        }
+        return Ok(PayloadSummary {
+            format: format.to_string(),
+            claims: Vec::new(),
+            unbound: Vec::new(),
+            channel: Some(parse_channel(root)?),
+        });
+    }
     if format != PAYLOAD_FORMAT {
         return Err(PayloadError::UnsupportedFormat(format.to_string()));
     }
@@ -398,6 +440,92 @@ pub fn verify_payload(
         format: format.to_string(),
         claims,
         unbound,
+        channel: None,
+    })
+}
+
+/// A published digest list: exactly 64 lowercase hex characters each, sorted
+/// and free of duplicates, so two publishers cannot describe one snapshot two
+/// ways and the bytes stay comparable as text.
+fn digest_strings(value: &Value, what: &str) -> Result<Vec<String>, PayloadError> {
+    let list = strings(value, what)?;
+    for digest in &list {
+        if digest.len() != 64 || !digest.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+            return Err(PayloadError::Corrupt(format!(
+                "{what} holds `{digest}`, which is not a 64-character lowercase hex digest"
+            )));
+        }
+    }
+    let mut sorted = list.clone();
+    sorted.sort();
+    sorted.dedup();
+    if sorted != list {
+        return Err(PayloadError::Corrupt(format!(
+            "{what} must be sorted and free of duplicates"
+        )));
+    }
+    Ok(list)
+}
+
+/// The channel payload's own gate: a name, its packs, and a name index, each
+/// strict about order so the signed bytes mean one thing.
+fn parse_channel(root: &serde_json::Map<String, Value>) -> Result<ChannelSummary, PayloadError> {
+    let channel = root
+        .get("channel")
+        .and_then(Value::as_str)
+        .filter(|name| !name.trim().is_empty() && !name.contains('/'))
+        .ok_or_else(|| {
+            PayloadError::Corrupt("channel payload has no single-component `channel` name".into())
+        })?;
+    let packs = digest_strings(
+        root.get("packs")
+            .ok_or_else(|| PayloadError::Corrupt("channel payload has no `packs` array".into()))?,
+        "packs",
+    )?;
+    let entries = root
+        .get("packages")
+        .and_then(Value::as_array)
+        .ok_or_else(|| PayloadError::Corrupt("channel payload has no `packages` array".into()))?;
+    let mut packages = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let entry = object(entry, "packages entry")?;
+        let name = entry
+            .get("name")
+            .and_then(Value::as_str)
+            .filter(|name| {
+                !name.is_empty() && *name != "." && *name != ".." && !name.contains('/')
+            })
+            .ok_or_else(|| {
+                PayloadError::Corrupt("packages entry has no single-component `name`".into())
+            })?;
+        let manifests = digest_strings(
+            entry.get("manifests").ok_or_else(|| {
+                PayloadError::Corrupt(format!("package `{name}` has no `manifests` array"))
+            })?,
+            &format!("package `{name}` manifests"),
+        )?;
+        if manifests.is_empty() {
+            return Err(PayloadError::Corrupt(format!(
+                "package `{name}` lists no manifest"
+            )));
+        }
+        packages.push(ChannelPackage {
+            name: name.to_string(),
+            manifests,
+        });
+    }
+    let mut names = packages.iter().map(|p| p.name.as_str()).collect::<Vec<_>>();
+    names.sort_unstable();
+    names.dedup();
+    if names.len() != packages.len() || packages.windows(2).any(|pair| pair[0].name > pair[1].name) {
+        return Err(PayloadError::Corrupt(
+            "`packages` must name each package once, in name order".into(),
+        ));
+    }
+    Ok(ChannelSummary {
+        channel: channel.to_string(),
+        packs,
+        packages,
     })
 }
 

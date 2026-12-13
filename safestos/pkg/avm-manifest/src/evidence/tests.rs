@@ -235,3 +235,74 @@ fn a_refinement_claim_with_an_incomplete_empty_grep_is_refused() {
     assert!(matches!(err, PayloadError::MissingSeams(_)), "{err}");
     assert!(err.to_string().contains("does not cover"), "{err}");
 }
+
+fn channel_payload() -> serde_json::Value {
+    json!({
+        "format": CHANNEL_PAYLOAD_FORMAT,
+        "channel": "stable",
+        "packs": [
+            "1111111111111111111111111111111111111111111111111111111111111111",
+            "2222222222222222222222222222222222222222222222222222222222222222",
+        ],
+        "packages": [
+            {
+                "name": "foot",
+                "manifests": [
+                    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                ],
+            },
+            {
+                "name": "git",
+                "manifests": [
+                    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                ],
+            },
+        ],
+    })
+}
+
+#[test]
+fn a_channel_payload_passes_with_its_own_summary_and_no_claims() {
+    let summary = check(&channel_payload()).expect("a strict channel snapshot passes");
+    assert_eq!(summary.format, CHANNEL_PAYLOAD_FORMAT);
+    assert!(summary.claims.is_empty());
+    assert!(summary.unbound.is_empty());
+    let channel = summary.channel.expect("channel summary");
+    assert_eq!(channel.channel, "stable");
+    assert_eq!(channel.packs.len(), 2);
+    assert_eq!(channel.packages.len(), 2);
+    assert_eq!(channel.packages[0].name, "foot");
+}
+
+#[test]
+fn a_channel_payload_that_is_unsorted_or_lists_a_short_digest_is_refused() {
+    let mut unsorted = channel_payload();
+    unsorted["packs"] = json!([
+        "2222222222222222222222222222222222222222222222222222222222222222",
+        "1111111111111111111111111111111111111111111111111111111111111111",
+    ]);
+    let err = check(&unsorted).expect_err("a pack list must be sorted");
+    assert!(err.to_string().contains("sorted"), "{err}");
+
+    let mut short = channel_payload();
+    short["packages"][0]["manifests"] = json!(["abcd"]);
+    let err = check(&short).expect_err("a digest is 64 hex characters");
+    assert!(err.to_string().contains("64-character"), "{err}");
+
+    let mut nameless = channel_payload();
+    nameless["packages"][0]["name"] = json!("foot/bin");
+    let err = check(&nameless).expect_err("a package name is one path component");
+    assert!(err.to_string().contains("single-component"), "{err}");
+}
+
+#[test]
+fn a_channel_payload_cannot_meet_an_evidence_requirement() {
+    let required = [("cps", EvidenceClass::SymbolicInvariantProved)];
+    let err = verify_payload(
+        &bytes(&channel_payload()),
+        &PayloadRequirements::at_least(&required),
+    )
+    .expect_err("a channel snapshot has no evidence classes");
+    assert!(matches!(err, PayloadError::Requirement { .. }), "{err}");
+    assert!(err.to_string().contains("no evidence classes"), "{err}");
+}

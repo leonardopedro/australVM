@@ -319,7 +319,12 @@ COMMANDS (implemented over the real subsystems):
         [--epoch N] [--max-age S] [--clock-skew S] [--now T]
         [--require FIELD=CLASS]... [--payload-out FILE]
                                the D24 gate alone: signature, freshness and
-                               the payload's evidence/unbound coverage
+                               the payload's own gate. A bundle payload
+                               (`umbrella-bundle/2`) must classify every
+                               measured field and list the unbound ones; a
+                               channel payload (`suzuri-channel/1`) must
+                               name its packs and its name index, sorted and
+                               64-hex, and carries no evidence classes
   rollback --root DIR           switch DIR/current to the predecessor
   deployment-status --root DIR  the active deployment as JSON
 ";
@@ -4842,6 +4847,14 @@ fn verify_bundle_claim(args: &[String], path: &str) -> Result<serde_json::Value,
             "class": c.class.as_str(),
         })).collect::<Vec<_>>(),
         "unbound": summary.unbound,
+        "channel": summary.channel.map(|channel| serde_json::json!({
+            "name": channel.channel,
+            "packs": channel.packs.len(),
+            "packages": channel.packages.iter().map(|package| serde_json::json!({
+                "name": package.name,
+                "manifests": package.manifests.len(),
+            })).collect::<Vec<_>>(),
+        })),
     }))
 }
 
