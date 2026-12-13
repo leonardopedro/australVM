@@ -5120,6 +5120,28 @@ controls *before* the w3 cases and keeps both statuses, so a red case can no
 longer hide them, and the case bound is 3600 s with a printed clock and the
 section the gate was inside when it fires.
 
+Run `49073037852` (2026-12-13) is the first sweep at the 3600 s bound, and the
+first whose per-case gate clocks could be read without a token: the job logs
+answer 403 and the artifact 401, but the check-run annotation is public and
+carries the workflow's `---- tail ----` block, whose `gate: … (exit 1, <N>s;
+slowest …)` lines give a run's wall clock and its three costliest sections. Its
+serial half was green in **2807 s**, 1000 s faster than run `49000688847`'s
+3807 s and 3.2x inside the 150 min cap. The parallel half ended **red at 14751 s**
+(246 min), 64 min inside the 310 min cap — so the bound was not the obstacle.
+Two controls failed: `w3-emitter-drift-control` (the drift now moves more checks
+than its cell feeds — `PC11` and the §W9.3 citations, besides §W3) and
+`l11a-ordering-drift-control`, which printed `control: the gate failed on the
+unmutated copy (exit 1)`. That second line is the finding: the gate itself
+returned `4 failed` at this rev, before any drift, so the red is in the tree (or
+on the runner) rather than in either control. Which four is not in the
+annotation — the logs answer 403 and the artifact 401 — and the annotation is
+cut at 4093 bytes, so only the tail's last ten `gate:` lines survive. Those ten
+do answer the section question: every one took **1663–1745 s**, of which
+`W2/W5/W6` spent **709–725 s** (~42%), `pkg` **310–344 s** (~19%) and `Egison`
+**166–192 s** (~10%). At ~1700 s a case the 3600 s bound is ~2.1x the measured
+cost rather than near it, and the gap between runs is small (82 s wall, 16 s in
+`W2/W5/W6`), so the next lowering has a stable per-case cost to argue from.
+
 The nightly therefore runs the sweep as two jobs, not one longer one.
 `drift-controls` is the parallel half (`make test-drift-parallel`: the L14.2
 model, the w3 cases and the read-only controls) under the measured 310 min step
