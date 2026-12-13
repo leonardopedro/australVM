@@ -7,7 +7,9 @@
 //! bottom of this file.
 //!
 //! Environment: `AVM_PREFIX` (the install prefix, §11.1), `AVM_PROFILE`
-//! (the target profile `--profile` selects), `AVM_PKG_STORE` (store dir,
+//! (the target profile `--profile` selects; when it is unset an Android
+//! build defaults to its own Android profile and every other build to
+//! `posix-generic`), `AVM_PKG_STORE` (store dir,
 //! default `<prefix>/store`), `AVM_HOT_DIR` (hydration scratch, default
 //! system temp), `AVM_HOT_LIMIT` (hot-store budget, default `1G`, suffixes
 //! K/M/G), `AVM_CPS2CELL` (bridge helper used by `build`, default `cps2cell`
@@ -393,6 +395,22 @@ fn plan_prefix(cmd: &str, args: &[String]) -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+/// The profile a build is for, used when neither `--profile` nor `AVM_PROFILE`
+/// names one. An Android build must not fall back to `posix-generic`: that
+/// profile pins no loader and accepts a 4 KiB-aligned image, so it would skip
+/// the rules the device build exists to enforce. A host build keeps
+/// `posix-generic`, which pins no loader either.
+fn default_profile() -> Target {
+    if !cfg!(target_os = "android") {
+        return Target::PosixGeneric;
+    }
+    if cfg!(target_arch = "x86_64") {
+        Target::AndroidX86_64
+    } else {
+        Target::AndroidAarch64
+    }
+}
+
 /// Reads the value of a global `--flag value` or `--flag=value` option and
 /// advances `i` past it.
 fn global_value(argv: &[String], i: &mut usize) -> Option<String> {
@@ -431,7 +449,7 @@ fn run(argv: &[String]) -> Result<Option<String>, i32> {
                 return Err(2);
             }
         },
-        Err(_) => Target::PosixGeneric,
+        Err(_) => default_profile(),
     };
     let mut i = 0;
     while i < argv.len() {
