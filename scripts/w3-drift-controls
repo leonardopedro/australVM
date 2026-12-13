@@ -66,7 +66,11 @@
 # largest on the case's `gate:` line. The artifact that carries a case's log is
 # uploaded only for a failed sweep, so on a green one the step log is the only
 # record of where the case's time went; and a bound can only be argued from
-# per-case section costs, not from a single total.
+# per-case section costs, not from a single total. Those ranked files are also
+# rolled up at the end of the sweep — the five largest per-gate-run sections
+# across every case, each with the case that spent it — so a green run names
+# its costly cases in the same transcript as its verdict, instead of leaving
+# them only in per-case run directories that a green run does not keep.
 #
 # One case is conditional on the shell: `liquid-golden` needs why3, because the
 # gate *guards* the pinned-golden check on `command -v why3` and reports it as an
@@ -861,6 +865,31 @@ gate_logs() {  # case — how many gate transcripts this case produced
     ls -1 "$RUN_DIR/$1"/*.log 2>/dev/null | grep -c .
 }
 
+# The sweep's cost roll-up, read back from the per-case `NN-sections.tsv` files
+# `gate_run` already writes so the summary and the per-case `gate:` line cannot
+# disagree. Rows are per gate run, not per case wall clock: a case runs the gate
+# once, `obj-drift-control` twice, and concurrent cases share the host, so the
+# column is what the gate spent in a section and not what a case cost while
+# another case was running beside it.
+section_rollup() {  # case names…
+    local c f sec name rows="" top
+    for c in "$@"; do
+        for f in "$RUN_DIR/$c"/*-sections.tsv; do
+            [ -s "$f" ] || continue
+            while IFS=$'\t' read -r sec name; do
+                [ -n "$sec" ] || continue
+                rows="$rows$sec"$'\t'"$c"$'\t'"$name"$'\n'
+            done <"$f"
+        done
+    done
+    [ -n "$rows" ] || return 0
+    top="$(printf '%s' "$rows" | sort -t $'\t' -k1,1nr | head -5)"
+    say "slowest sections across the sweep (per gate run, largest first):"
+    while IFS=$'\t' read -r sec c name; do
+        printf '  %5ss  %-24s %s\n' "$sec" "$c" "$name"
+    done <<<"$top"
+}
+
 report_case() {  # print a finished case's report, return its status
     local c="$1" case_dir="$work/$1" rc=1 secs=0
     # `read` on an empty or truncated status file (a case killed mid-write)
@@ -949,6 +978,7 @@ run_all() {  # case names on stdin
         [ -n "$logs" ] || logs="(no gate run)"
         printf '  %-29s %s\n' "$c" "${logs% }"
     done
+    section_rollup "${order[@]}"
     return "$status"
 }
 
