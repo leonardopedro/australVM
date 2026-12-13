@@ -5054,7 +5054,14 @@ the table are step clocks read from `/actions/runs/<id>/jobs`: 6200 s green on
 150 min bound and 13212 s cut by the 220 min bound — the last five are kills or
 aborts, not sweep-length measurements. The 2026-12-11 kill predates the
 artifact, so it carries no per-case logs. CI has
-no push here, so a new row is preserved by the artifact for an owner to commit.
+no push here, so a new row is still an owner commit — but reading it no longer
+needs the artifact or a token. Since 2026-12-13 each job also emits its
+baseline verdict, `timing:` line, per-case `gate:` clocks (prefixed `[case]`)
+and section roll-up as `::notice` annotations, which
+`/check-runs/<job id>/annotations` serves publicly for a green run;
+`scripts/nightly-record --run <id> --write` turns them into the table's two rows
+and refuses a duplicate. A run that predates the notices (run #9) exits 2 with
+that reason, and the artifact remains the only place with the per-case logs.
 
 The 310 min bound was exercised next and was **not** reached: run `48845272438`
 (the 14:37 slot, delivered 18:15Z) ended `make test-drift` at 18194 s (303 min)
@@ -5191,5 +5198,7 @@ twice-measured reds (18194 s and 13373 s) are what a single job made the serial
 half pay for. Each job builds its own bridge (~20 min) and writes its own row to
 `docs/data/w3/nightly-drift-clocks.tsv`, whose note now starts `parallel half:`
 or `serial half:` — two rows per run, and the two-row shape is what the table's
-`note` column is for. `make test-drift` still runs both halves, in order, for a
-local sweep.
+`note` column is for. Each job also publishes those clocks as public notices, so
+`scripts/nightly-record --run <id> --write` can append the same two rows from a
+checkout with no token, then `git diff`/commit them. `make test-drift` still
+runs both halves, in order, for a local sweep.

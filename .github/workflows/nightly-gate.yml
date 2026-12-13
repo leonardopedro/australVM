@@ -198,6 +198,25 @@ jobs:
               | grep -E '^(baseline: |w3-drift-controls: |timing: |slowest sections across the sweep|  +[0-9]+s  )' || true
             printf '```\n'
           } >>"$GITHUB_STEP_SUMMARY"
+          # The job summary is not in the REST API, so a green run's clocks are
+          # unreadable without a token. Re-publish the same lines (and the per-
+          # case `gate:` clocks) as check-run notices: annotations are public
+          # through `/check-runs/<job id>/annotations` for a green run too,
+          # which is how run #9's red tail was read without a token.
+          # Each `gate:` line is printed inside its case's `== name (Ns)` report,
+          # so carry that name onto the line; without it the public clocks are
+          # an unattributed list and `scripts/nightly-record` cannot build one
+          # clock per case.
+          printf '%s\n' "$out" \
+            | awk '
+                /^== .* \([0-9]+s\)$/ { c=$0; sub(/^== /,"",c); sub(/ \([0-9]+s\)$/,"",c); next }
+                /^(baseline: |\[FAIL\] baseline: |w3-drift-controls: |timing: |gate: |slowest sections across the sweep|  +[0-9]+s  )/ {
+                  if ($0 ~ /^gate: / && c != "") print "[" c "] " $0; else print
+                }' \
+            | head -n 40 \
+            | while IFS= read -r line; do
+                printf '::notice title=drift-controls summary::%s\n' "${line//'%'/%25}"
+              done
           if [ $status -ne 0 ]; then
             fails=$(printf '%s\n' "$out" | grep -E '(^|[[:space:]])[Ff][Aa][Ii][Ll]' | tail -n 40)
             # The refusal names the control but rarely the cause: a control that
@@ -342,6 +361,14 @@ jobs:
               awk '{printf "%s%s", (NR>1?"%0A":""), $0}')
             echo "::error title=make test-drift-serial failed (exit $status)::$reason"
           fi
+          # Same anonymous surface as the parallel half: a green run's baseline
+          # verdict and timing are only in the step log otherwise.
+          printf '%s\n' "$out" \
+            | grep -E '^(baseline: |\[FAIL\] baseline: |timing: )' \
+            | head -n 20 \
+            | while IFS= read -r line; do
+                printf '::notice title=drift-serial summary::%s\n' "${line//'%'/%25}"
+              done
           wall=$(( $(date +%s) - start ))
           outcome=success
           note='serial half: green'
