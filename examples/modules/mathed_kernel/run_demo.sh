@@ -22,6 +22,11 @@ case "$OUT" in
   *) echo "FAIL: unexpected module output: $OUT" >&2; exit 1 ;;
 esac
 
+# Counted, because the closing line used to say "ALL TESTS PASSED" whether or
+# not the manifest half ran: a checkout without the host binary printed SKIP and
+# then the same verdict.
+passed=1
+skipped=0
 if [ -f "$MODHOST" ]; then
     echo ">> POSITIVE: manifest grants uk_model_create to 'mathed_kernel'"
     "$MODHOST" authorize "$HERE/module.toml" mathed_kernel uk_model_create
@@ -36,10 +41,16 @@ if [ -f "$MODHOST" ]; then
     else
         echo "PASS: missing grant denied (deny-by-default)"
     fi
+    passed=$((passed + 2))
 else
     echo ">> SKIP: modhost not built (run: cargo build --release --features test-stubs,tidepool --bin modhost in $CL_DIR)"
+    skipped=1
 fi
 
 echo "============================================================"
-echo " mathed_kernel: ALL TESTS PASSED"
+if [ "$skipped" = 1 ]; then
+    echo " mathed_kernel: $passed check(s) passed; the modhost half was SKIPPED — not all checks ran"
+else
+    echo " mathed_kernel: $passed check(s) passed"
+fi
 echo "============================================================"
