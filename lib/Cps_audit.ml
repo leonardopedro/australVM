@@ -122,7 +122,8 @@ let rec expr_calls acc = function
   | CpsGen.Or (a, b)
   | CpsGen.Add (a, b)
   | CpsGen.Sub (a, b)
-  | CpsGen.Mul (a, b) ->
+  | CpsGen.Mul (a, b)
+  | CpsGen.Div (a, b) ->
       expr_calls (expr_calls acc a) b
   | CpsGen.Not e -> expr_calls acc e
   | CpsGen.IntLit _ | CpsGen.BoolLit _ | CpsGen.FloatLit _
@@ -162,7 +163,8 @@ let rec expr_vars acc = function
   | CpsGen.Or (a, b)
   | CpsGen.Add (a, b)
   | CpsGen.Sub (a, b)
-  | CpsGen.Mul (a, b) ->
+  | CpsGen.Mul (a, b)
+  | CpsGen.Div (a, b) ->
       expr_vars (expr_vars acc a) b
   | CpsGen.Not e -> expr_vars acc e
   | CpsGen.IntLit _ | CpsGen.BoolLit _ | CpsGen.FloatLit _

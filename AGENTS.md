@@ -392,9 +392,11 @@ shell, so the `nix-shell -p python3 --run …` wrapper is part of each command:
   `mm0/exports/` and reports an explained gap without it. Re-record an intended
   byte change deliberately, in the same commit: `make check-typing-proof RECORD=1`.
 - `scripts/check-todo-ledger` — code files (`*.rs`/`*.sh`/`*.py`/`*.toml`)
-  carry no `TODO`/`FIXME`/`HACK`/`XXX` marker unless the file is reviewed in
-  `docs/TODO_LEDGER.md`; a ledger entry whose file no longer carries a
-  marker is reported `[stale]` so it leaves with the work. Markdown
+  carry no `TODO`/`FIXME`/`HACK`/`XXX` marker unless the file is listed in
+  `docs/TODO_LEDGER.md` with a reviewed reason (the gate checks the listing;
+  the reason is the review, and its closing line does not claim it); a ledger
+  entry whose file no longer carries a marker is reported `[stale]` so it
+  leaves with the work. Markdown
   historical status prose is out of scan scope by policy.
 - `scripts/check-distributed-contracts` — the D00 structural checker for
   `docs/distributed/EXECUTION.md` (its baseline block) and

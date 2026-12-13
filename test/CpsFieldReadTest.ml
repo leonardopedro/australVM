@@ -63,7 +63,7 @@ let rec counts_expr (e: CpsGen.cps_expr) : int * int =
   | CpsGen.CmpLt (a, b) | CpsGen.CmpGt (a, b) | CpsGen.CmpLte (a, b)
   | CpsGen.CmpGte (a, b) | CpsGen.CmpEq (a, b) | CpsGen.CmpNeq (a, b)
   | CpsGen.And (a, b) | CpsGen.Or (a, b) | CpsGen.Add (a, b)
-  | CpsGen.Sub (a, b) | CpsGen.Mul (a, b) -> add (counts_expr a) (counts_expr b)
+  | CpsGen.Sub (a, b) | CpsGen.Mul (a, b) | CpsGen.Div (a, b) -> add (counts_expr a) (counts_expr b)
   | CpsGen.Not inner -> counts_expr inner
 
 let rec counts_stmt (s: CpsGen.cps_stmt) : int * int =
@@ -99,7 +99,7 @@ let rec offsets_expr (e: CpsGen.cps_expr) : int64 list =
   | CpsGen.CmpLt (a, b) | CpsGen.CmpGt (a, b) | CpsGen.CmpLte (a, b)
   | CpsGen.CmpGte (a, b) | CpsGen.CmpEq (a, b) | CpsGen.CmpNeq (a, b)
   | CpsGen.And (a, b) | CpsGen.Or (a, b) | CpsGen.Add (a, b)
-  | CpsGen.Sub (a, b) | CpsGen.Mul (a, b) -> offsets_expr a @ offsets_expr b
+  | CpsGen.Sub (a, b) | CpsGen.Mul (a, b) | CpsGen.Div (a, b) -> offsets_expr a @ offsets_expr b
 
 let rec offsets_stmt (s: CpsGen.cps_stmt) : int64 list =
   match s with

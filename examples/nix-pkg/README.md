@@ -317,3 +317,11 @@ cell is read. It needs no compiler, and there is no `--cells` to fall back on.
   `scripts/check-nix-pkg-x86` is the check around it — it reads the pair list out
   of `run.sh`, requires an execution line for every pair, and exits 2 rather than
   0 when the half could not run at all, so an unmeasured half is never a pass.
+
+  `multi-cell.sh` asks the same linking question (does the owner's import of
+  `double` resolve into the provider's image?) and never needed `dnx-verify`: its
+  derivations come from the sources it compiles. Its x86_64 half now runs the
+  page natively on an x86_64 host instead of demanding an emulator, and
+  `scripts/check-nix-pkg-multi` is the check that the half actually ran — both
+  linked images must report there (84 and the callback's 53), and a missing tool
+  is exit 2, not a green line.

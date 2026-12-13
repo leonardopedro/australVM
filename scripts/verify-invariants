@@ -1778,7 +1778,7 @@ PY
                 check "W8: scripts/isa-census covers the emitted opcodes" false
             fi
             # One module does not measure "the emitted subset": flux1d reads 8
-            # of the 23 opcodes. The corpus check compiles every example whose
+            # of the 24 opcodes. The corpus check compiles every example whose
             # CPS path produces a function and censuses the union, so an opcode
             # added to the decoder is caught even if flux1d never emits it.
             if "$repo_root/scripts/isa-census" --corpus >"$_cert_tmp/corpus.log" 2>&1; then

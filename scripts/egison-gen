@@ -189,7 +189,6 @@ VECTOR_IMPL = """import Egison.Core (
     isBreadthFirst,
     SumOf,
     ChecksumOf,
-    reduceValues,
     get,
     release{predicate_imports}{cursor_imports}
 );
@@ -467,14 +466,17 @@ end module body.
 
 # A row's contribution, shared by the generic and fused fold loops. The
 # division is the manifest checksum's own arithmetic, not a rule cost.
-FOLD_ROW = """{pad}let row: Int64 := reduceValues(mode, {left}, {right});
-{pad}case mode of
+# The fold applies the mode inline instead of calling `reduceValues`: a row is
+# two adds and (for the checksum) one multiply, so the call cost dominated the
+# row on the boxed-list and set folds. The order is the one `reduceValues`
+# applies (`left * 31` first, then `+ right`, then the running total).
+FOLD_ROW = """{pad}case mode of
 {pad}    when SumOf do
-{pad}        total := total + row;
+{pad}        total := total + ({left} + {right});
 {pad}    when ChecksumOf do
 {pad}        total := total * 131;
 {pad}        total := total - ((total / 1000000007) * 1000000007);
-{pad}        total := total + row;
+{pad}        total := total + (({left} * 31) + {right});
 {pad}        total := total - ((total / 1000000007) * 1000000007);
 {pad}end case;
 """

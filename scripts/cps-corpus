@@ -3,7 +3,7 @@
 # given as $1, and print one `.cps` path per line on stdout.
 #
 # Exists because "the emitted subset" is a claim about the emitter, not about
-# one kernel: flux1d reads 8 of the 23 opcodes, so a flux1d-only measurement
+# one kernel: flux1d reads 8 of the 24 opcodes, so a flux1d-only measurement
 # never sees `cmp_lt`, let alone `while`/`store`. Two tools measure that subset
 # (`scripts/isa-census` at the opcode layer, `scripts/clif2mm0` at the CLIF
 # layer) and they must measure the *same* modules, or their two "subsets" can

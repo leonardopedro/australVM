@@ -93,6 +93,12 @@ pub const ISA_REGISTRY: &[IsaInstruction] = &[
         class: "control",
     },
     IsaInstruction {
+        opcode: 0x0B,
+        name: "div",
+        operands: "expr, expr",
+        class: "arith",
+    },
+    IsaInstruction {
         opcode: 0x10,
         name: "cmp_lt",
         operands: "expr, expr",

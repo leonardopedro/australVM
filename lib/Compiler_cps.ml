@@ -1083,11 +1083,12 @@ let note_checked_argument_transfer (key: string) (args: Mt.mexpr list): unit =
     so this is not a semantic change. `+` deliberately keeps its call: 0x05
     doubles as the `for`-loop increment, and leaving it alone keeps that path
     unchanged. *)
-let trapping_arith_op (q: qident): [ `Add | `Sub | `Mul ] option =
+let trapping_arith_op (q: qident): [ `Add | `Sub | `Mul | `Div ] option =
   let name = qident_to_string q in
   if ends_with name "trappingAdd" then Some `Add
   else if ends_with name "trappingSubtract" then Some `Sub
   else if ends_with name "trappingMultiply" then Some `Mul
+  else if ends_with name "trappingDivide" then Some `Div
   else None
 
 (* Float arithmetic must not reach the integer opcodes below: `Sub`/`Mul` on an
@@ -1383,6 +1384,7 @@ let rec convert_expr (expr: Mt.mexpr): CpsGen.cps_expr =
                  | Some `Add -> Add (ca, cb)
                  | Some `Sub -> Sub (ca, cb)
                  | Some `Mul -> Mul (ca, cb)
+                 | Some `Div -> Div (ca, cb)
                  | None -> App (ident_string (original_name q), [ca; cb])))
          | _ -> App (ident_string (original_name q), List.map convert_expr args))
       end
@@ -1437,6 +1439,7 @@ let rec convert_expr (expr: Mt.mexpr): CpsGen.cps_expr =
                | Some `Add -> Add (ca, cb)
                | Some `Sub -> Sub (ca, cb)
                | Some `Mul -> Mul (ca, cb)
+               | Some `Div -> Div (ca, cb)
                | None -> App (concrete_method_call_name id q, [ca; cb])))
        | _ -> App (concrete_method_call_name id q, List.map convert_expr args))
   | Mt.MGenericMethodCall (_, id, args, ty) ->

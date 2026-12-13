@@ -23,8 +23,8 @@
 -- theory coverage: used=tint,pvar,padd,pmul,pneg,peq,ev,req unused=rcomp,radd,rmul,rneg,rlit
 -- assumed: 1 (uniform_state: l = r (a uniform interface))
 -- witness: uniform_state: l=1 r=1 meets all 1 hypothesis/hypotheses
--- code: cps=00cd71380e294bbb46ce68076ef9a33e42fe762515dbbf6c5a02c856da710a88 obj=unrecorded target=host
--- code-status: recorded (cps = sha256 of the --emit-cps bytes); obj unrecorded — no bridge object was supplied
+-- code: cps=00cd71380e294bbb46ce68076ef9a33e42fe762515dbbf6c5a02c856da710a88 obj=70fc48c78107bf168a7f9fa725967ae44b7d734d6a4b81b43eed33944f5f4ea1 target=host
+-- code-status: recorded (cps = sha256 of the --emit-cps bytes; obj = sha256 of the AVCE capture of those bytes, arch=aarch64)
 -- float-gap: idealization=integer exact probe=mm0/flux1d_probe.c tolerance=1e-8 status=tested-not-proved
 
 -- kernel_alg.mm0 — the MM0 theory of symbolic kernel certificates (W2 of
