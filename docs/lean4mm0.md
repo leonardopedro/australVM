@@ -7465,14 +7465,14 @@ explicit open edge, not a successful native profile.
 
 **Status:** partial, by the card's own third sentence. Two fixtures are
 compiled on the CPS path and captured through the bridge's `cps2cell`:
-`native/add.capture` holds the machine code the JIT would run for `add` (22
-bytes, 7 instructions, one `Abs8` relocation to `trappingAdd`) and its caller
-`main`; `native/arith.capture` holds `sub` (68 bytes, 19 instructions) and `mul`
+`native/add.capture` holds the machine code the JIT would run for `add` (61
+bytes, 17 instructions, one `Abs8` relocation to `trappingAdd`) and its caller
+`main`; since `18a519757` its arithmetic is inlined too (`add r12, rsi`, `jo`), `native/arith.capture` holds `sub` (68 bytes, 19 instructions) and `mul`
 (71 bytes), whose arithmetic is *inlined* by `trapping_arith_op` — `sub r12,
 rsi`, `imul rsi`, `seto r8b` and a trap branch falling back to
 `trappingSubtract`/`trappingMultiply` — plus their caller's immediates `9`/`4`/`3`.
 `scripts/native-edge` re-decodes each capture with a closed per-fragment x86_64
-table (13 and 28 forms; an unknown byte is refused, and a relocation must land on
+table (22 and 28 forms; an unknown byte is refused, and a relocation must land on
 an immediate of matching width), re-derives each capture byte-identically from
 its fixture when a toolchain is present, and holds the generated statements
 `native_add.mm0`/`native_arith.mm0` to them. The edges are **open**:
@@ -7486,8 +7486,8 @@ arch, a hand-edited statement, an edge relabelled a certificate, an added axiom,
 a **reviewed x86_64 model appearing** (`MODEL_SOURCES`: `$X86_MODEL` or
 `mm0/statements/x86_instructions.mm0`), and a changed *cited* model whose pin is
 stale. The model itself is now real, not deferred:
-`mm0/proof_chain/native/X86Arith.lean` cites the Intel SDM for `SUB`, `IMUL` and
-`SETO` and proves twenty-four theorems on a toy machine state — the inline value
+`mm0/proof_chain/native/X86Arith.lean` cites the Intel SDM for `SUB`, `ADD`,
+`IMUL` and `SETO` and proves twenty-nine theorems on a toy machine state — the inline value
 and the clear overflow flag for in-range arguments, the guarded path returning
 that value, the out-of-range cases setting OF, the `imul` truncation, the SysV
 frame at real stack addresses (`push`/`pop`/`sub rsp`/`mov rbp,rsp`, the

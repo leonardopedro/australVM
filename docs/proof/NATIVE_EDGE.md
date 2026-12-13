@@ -34,26 +34,31 @@ end;
 Compiled on the CPS path (`--use-cps-jit --target-type=c`), the CPS handed to
 the bridge's own `cps2cell` (the same `compile_cps_to_clif` the JIT uses), and
 the machine code read back out of the `AVCE` container. On this host
-(`x86_64`) `add` is 22 bytes in 7 instructions:
+(`x86_64`) `add` is 61 bytes in 17 instructions:
 
 | offset | bytes | instruction |
 |---|---|---|
-| 0 | `55` | `push rbp` |
-| 1 | `48 89 e5` | `mov rbp, rsp` |
-| 4 | `49 b8 …` | `movabs r8, @Austral.Pervasive::trappingAdd` (Abs8 reloc) |
-| 14 | `41 ff d0` | `call r8` |
-| 17 | `48 89 ec` | `mov rsp, rbp` |
-| 20 | `5d` | `pop rbp` |
-| 21 | `c3` | `ret` |
+| 0 | `55` / `48 89 e5` / `48 83 ec 10` | prologue, 16 bytes of frame |
+| 8 | `4c 89 24 24` | save `r12` |
+| 12 | `49 89 fc` | `mov r12, rdi` |
+| 15 | `4c 03 e6` | **`add r12, rsi`** |
+| 18 | `0f 80 …` | `jo` → the trap path |
+| 24 | `4c 89 e0` / `e9 …` | `mov rax, r12`; `jmp` → epilogue |
+| 32 | `49 b8 …` / `41 ff d0` | `movabs r8, @Austral.Pervasive::trappingAdd`; `call r8` |
+| 45 | `4c 89 e0` | `mov rax, r12` |
+| 48 | `4c 8b 24 24` / `48 83 c4 10` | restore `r12`; drop the frame |
+| 56 | `48 89 ec` / `5d` / `c3` | epilogue and `ret` |
 
-The arithmetic is not emitted inline: the CPS body calls the imported
-`Austral.Pervasive::trappingAdd`, and the captured code is the SysV shim around
-that call — prologue, two argument registers, the relocated call, epilogue,
-`ret` with the result in `rax`. `main` is captured as well (48 bytes, 9
-instructions): it loads the immediates `3` and `4` into `edi`/`esi`, calls
-`add`, allocates 8 bytes through `au_alloc`, stores the result and returns
-`ExitSuccess`. Recording the caller is what makes the immediates and the
-intra-capture call observable.
+The arithmetic *is* emitted inline. `18a519757` made `+` a native trapping
+opcode, so the CPS body no longer calls the imported
+`Austral.Pervasive::trappingAdd` on the result path: `emit_trapping_arith`
+emits `add` plus an overflow branch, and only the `jo` arm reaches the imported
+call. This fragment was a shim around that call before that commit, and
+`native/add.capture` records the shape the compiler emits now. `main` is
+captured as well (48 bytes, 9 instructions): it loads the immediates `3` and
+`4` into `edi`/`esi`, calls `add`, allocates 8 bytes through `au_alloc`, stores
+the result and returns `ExitSuccess`. Recording the caller is what makes the
+immediates and the intra-capture call observable.
 
 `mm0/proof_chain/native/add.capture` is that capture as committed text: arch,
 the CPS digest it came from, the container digest, the CLIF shape `clif_dump`
@@ -62,11 +67,12 @@ imports, and per function its bytes, relocations and decoded instructions.
 
 ## The second fragment: the arithmetic inlined
 
-`add`'s arithmetic is a call, so its machine code says nothing about `+`. That
-is why `examples/native-fragment/ArithFragment.aum` exists: `Int64` subtraction
-and multiplication are lowered by `Compiler_cps.trapping_arith_op` to the
-bridge's `sub`/`mul` opcodes (0x06/0x18), which `emit_trapping_arith` turns into
-the ALU instruction plus an overflow branch:
+`add`'s machine code now carries `+`, but its overflow test is a bare `jo`.
+`examples/native-fragment/ArithFragment.aum` keeps the other two opcodes in
+view: `Int64` subtraction and multiplication are lowered by
+`Compiler_cps.trapping_arith_op` to the bridge's `sub`/`mul` opcodes
+(0x06/0x18), which `emit_trapping_arith` turns into the ALU instruction plus an
+explicit flag use:
 
 | offset | bytes | instruction |
 |---|---|---|
@@ -87,13 +93,13 @@ method. `main` calls `sub(9, 4)` then `mul(a, 3)`, so the immediates `9`, `4`,
 
 `mm0/proof_chain/native/arith.capture` and `native_arith.mm0` are the same two
 artifacts as for `add`, with `native_sub_edge` as the stated obligation. Its
-value is that a future instruction semantics has actual ALU instructions and a
-real flag use to interpret, instead of one shim around an external call.
+value is the `seto`/`test`/`jne` chain: `add`'s guard is a single `jo`, so the
+`arith` fragment is the one that exercises the flag as a byte.
 
 ## The decoder is a table, and it is closed
 
 `scripts/native-edge` decodes each fragment's bytes with a table of exactly the
-x86_64 forms that fragment contains (13 for `add`, 28 for `arith`) and refuses
+x86_64 forms that fragment contains (22 for `add`, 28 for `arith`) and refuses
 any byte it cannot name. That is the
 point of the table's being closed: a new codegen form becomes a visible failure
 ("byte 0xNN at offset k is not a form in the table") instead of an unexamined
@@ -233,10 +239,11 @@ locally the full run still needs an x86_64 host running
   real, the decoder is a table, and the statements are unproved.
 - **Not a second compiler.** `cps2cell` and `clif_dump` call the same
   `compile_cps_to_clif` the JIT calls; nothing here re-implements lowering.
-- **Not the arithmetic, in `add`.** That fragment calls the imported
-  `trappingAdd`, so its proof would still end at an external boundary. `arith`
-  removes that for the non-overflow case and leaves one split to argue: the
-  trap path is the imported method.
+- **Not the trap bodies.** Both fragments now inline their ALU op, so the
+  non-overflow path is inside the capture; the overflow arm calls the imported
+  `trappingAdd`/`trappingSubtract`/`trappingMultiply`, whose bodies are not
+  modelled. `run_fragment_calls_the_trap` proves only the ABI wiring of that
+  call, with the callee as a parameter.
 - **What would close the rest:** the same Lean model extended from stack
   addresses to byte-addressed memory (so a saved slot's *value* is read back,
   not only its pointer), and a model of `trappingSubtract`'s body. The

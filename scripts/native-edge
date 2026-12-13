@@ -125,14 +125,27 @@ ADD = Fragment(
     module="NativeFragment",
     subject="add",
     claim=("the captured instructions, executed from the SysV entry state with "
-           "the two 64-bit arguments, return the value `add`'s CPS body "
-           "computes"),
+           "the two 64-bit arguments, return the sum `add`'s CPS body computes, "
+           "and trap where `trappingAdd` traps"),
     arith_term="trapping_add",
-    arith_note=("`Int64` addition stays a call to the imported `trappingAdd`, so "
-                "this fragment's edge ends at that external call"),
+    arith_note=("`Int64` addition is inlined by `trapping_arith_op` into the "
+                "`add` opcode since `18a519757`, so the arithmetic is inside "
+                "this fragment and only the overflow trap falls back to "
+                "`trappingAdd`"),
     forms=[
         (b"\x55", "push rbp", 0),
         (b"\x48\x89\xe5", "mov rbp, rsp", 0),
+        # The inlined `+` spills r12 and branches on the overflow flag; the
+        # shape is ARITH's, because both go through emit_trapping_arith.
+        (b"\x48\x83\xec\x10", "sub rsp, 0x10", 0),
+        (b"\x4c\x89\x24\x24", "mov [rsp], r12", 0),
+        (b"\x4c\x8b\x24\x24", "mov r12, [rsp]", 0),
+        (b"\x48\x83\xc4\x10", "add rsp, 0x10", 0),
+        (b"\x49\x89\xfc", "mov r12, rdi", 0),
+        (b"\x4c\x03\xe6", "add r12, rsi", 0),
+        (b"\x4c\x89\xe0", "mov rax, r12", 0),
+        (b"\x0f\x80", "jo rel32", 4),
+        (b"\xe9", "jmp rel32", 4),
         (b"\x48\x89\xec", "mov rsp, rbp", 0),
         (b"\x49\xb8", "movabs r8, imm64", 8),
         (b"\x41\xff\xd0", "call r8", 0),
@@ -589,7 +602,8 @@ def toolchain() -> tuple[str, str] | None:
 
 
 def build_capture(frag: Fragment, work: Path, clif_dump: bool,
-                  decode_insns: bool = True) -> dict:
+                  decode_insns: bool = True,
+                  triple: str | None = None) -> dict:
     tools = toolchain()
     if tools is None:
         raise DecodeError("no `austral`/`cps2cell` — the capture cannot be "
@@ -612,8 +626,13 @@ def build_capture(frag: Fragment, work: Path, clif_dump: bool,
         raise DecodeError("the fixture did not compile to CPS: " +
                           (run.stderr or run.stdout).strip().splitlines()[-1])
     avce_path = work / f"{frag.key}.avce"
-    made = subprocess.run([cell, str(cps), str(avce_path)],
-                          capture_output=True, text=True)
+    # `triple` captures for a target other than this host: the closed form
+    # table is x86_64's, so the recorded fixture can be re-derived from an
+    # aarch64 host instead of reported as a gap there.
+    cell_argv = [cell, str(cps), str(avce_path)]
+    if triple:
+        cell_argv.append(triple)
+    made = subprocess.run(cell_argv, capture_output=True, text=True)
     if made.returncode != 0:
         raise DecodeError("cps2cell refused the CPS: " + made.stderr.strip())
     parsed = parse_avce(avce_path.read_bytes())
@@ -665,7 +684,8 @@ def model_sources() -> list[tuple[str, str]]:
 
 
 def check(frag: Fragment, work: Path,
-          capture_path=None, mm0_path=None, model_path=None) -> int:
+          capture_path=None, mm0_path=None, model_path=None,
+          triple: str | None = None) -> int:
     ok = True
     capture_path = capture_path or frag.capture_path
     mm0_path = mm0_path or frag.statement_path
@@ -795,7 +815,8 @@ def check(frag: Fragment, work: Path,
                   "the recorded bytes are decoded and pinned, not regenerated")
     else:
         try:
-            probe = build_capture(frag, work, clif_dump=False, decode_insns=False)
+            probe = build_capture(frag, work, clif_dump=False,
+                                  decode_insns=False, triple=triple)
         except DecodeError as exc:
             fail("the fixture still captures", str(exc))
             ok = False
@@ -807,7 +828,8 @@ def check(frag: Fragment, work: Path,
                     f"{capture['arch']}'s)")
             else:
                 try:
-                    fresh_capture = build_capture(frag, work, clif_dump=True)
+                    fresh_capture = build_capture(frag, work, clif_dump=True,
+                                                  triple=triple)
                 except DecodeError as exc:
                     fail("the fixture still captures", str(exc))
                     ok = False
@@ -1037,6 +1059,10 @@ def main() -> int:
     ap.add_argument("--capture", help="override the capture path (controls)")
     ap.add_argument("--mm0", help="override the statement path (controls)")
     ap.add_argument("--model", help="override the cited model (controls)")
+    ap.add_argument("--triple",
+                    help="capture for this target triple instead of the host "
+                         "(the form table is x86_64's, so `--triple "
+                         "x86_64-unknown-linux-gnu` re-derives it anywhere)")
     args = ap.parse_args()
 
     selected = [f for f in FRAGMENTS
@@ -1055,7 +1081,8 @@ def main() -> int:
             art = Path(args.mm0) if args.mm0 else frag.statement_path
             if args.mode == "capture":
                 try:
-                    capture = build_capture(frag, work, clif_dump=True)
+                    capture = build_capture(frag, work, clif_dump=True,
+                                            triple=args.triple)
                 except DecodeError as exc:
                     gap(f"the capture was not rebuilt: {exc}")
                     status = status or 3
@@ -1072,7 +1099,8 @@ def main() -> int:
             if args.mode == "selftest":
                 status = status or selftest(frag, work, cap, art)
                 continue
-            status = status or check(frag, work, cap, art, args.model)
+            status = status or check(frag, work, cap, art, args.model,
+                                     args.triple)
     return status
 
 

@@ -9,9 +9,9 @@
 -- committed module `examples/native-fragment/NativeFragment.aum`:
 --
 --     source        NativeFragment.add (Int64, Int64) -> Int64
---     CPS           opcodes of `isa.mm0` (2 CLIF form(s))
---     CLIF          inst call 2 1 i64,i64 -> i64
---     host          x86_64, 22 bytes,
+--     CPS           opcodes of `isa.mm0` (5 CLIF form(s))
+--     CLIF          inst sadd_overflow 2 2 i64,i64 -> i64,i8
+--     host          x86_64, 61 bytes,
 --                   1 relocation(s)
 --
 -- The host edge is the only layer this file states, and it is the layer
@@ -24,16 +24,26 @@
 -- that they cannot certify this target. So the simulation obligation is
 -- stated, cited and left open.
 --
--- `Int64` addition stays a call to the imported `trappingAdd`, so this fragment's edge ends at that external call.
+-- `Int64` addition is inlined by `trapping_arith_op` into the `add` opcode since `18a519757`, so the arithmetic is inside this fragment and only the overflow trap falls back to `trappingAdd`.
 --
--- The decoded subject fragment (7 instruction(s)):
+-- The decoded subject fragment (17 instruction(s)):
 -- insn   0  55                     push rbp
 -- insn   1  4889e5                 mov rbp, rsp
--- insn   4  49b80000000000000000   movabs r8, imm64 @Austral.Pervasive::trappingAdd
--- insn  14  41ffd0                 call r8
--- insn  17  4889ec                 mov rsp, rbp
--- insn  20  5d                     pop rbp
--- insn  21  c3                     ret
+-- insn   4  4883ec10               sub rsp, 0x10
+-- insn   8  4c892424               mov [rsp], r12
+-- insn  12  4989fc                 mov r12, rdi
+-- insn  15  4c03e6                 add r12, rsi
+-- insn  18  0f8008000000           jo rel32 0x8
+-- insn  24  4c89e0                 mov rax, r12
+-- insn  27  e910000000             jmp rel32 0x10
+-- insn  32  49b80000000000000000   movabs r8, imm64 @Austral.Pervasive::trappingAdd
+-- insn  42  41ffd0                 call r8
+-- insn  45  4c89e0                 mov rax, r12
+-- insn  48  4c8b2424               mov r12, [rsp]
+-- insn  52  4883c410               add rsp, 0x10
+-- insn  56  4889ec                 mov rsp, rbp
+-- insn  59  5d                     pop rbp
+-- insn  60  c3                     ret
 --
 -- The caller `main` (12 instruction(s)), recorded because the immediates and
 -- the intra-capture call live there:
@@ -51,7 +61,7 @@
 -- insn  47  c3                     ret
 --
 -- Relocations, exactly where the container records them:
--- reloc add+6 Abs8 addend=0 -> Austral.Pervasive::trappingAdd
+-- reloc add+34 Abs8 addend=0 -> Austral.Pervasive::trappingAdd
 -- reloc main+15 X86CallPCRel4 addend=-4 -> add
 -- reloc main+26 Abs8 addend=0 -> au_alloc
 --
@@ -64,7 +74,7 @@
 --
 --     value (x86_add (entry x y)) = trapping_add x y
 --
--- i.e. the captured instructions, executed from the SysV entry state with the two 64-bit arguments, return the value `add`'s CPS body computes.
+-- i.e. the captured instructions, executed from the SysV entry state with the two 64-bit arguments, return the sum `add`'s CPS body computes, and trap where `trappingAdd` traps.
 -- The equality is *not* stated: MM0 has no built-in equality
 -- and importing one would claim a theory this artifact has not earned.
 -- The relation is named; what it means is the sentence above, where a
@@ -80,12 +90,12 @@
 -- Citations are by content: the shape layer, the opcode layer and the
 -- capture this file was generated from. A stale digest means the
 -- comment describes files that have changed, and the gate fails.
--- cites: mm0/proof_chain/native/add.capture sha256=e857a235efbf31286f361b638ae603989de3d3ea0adc7c1e6c38b39df7bde83c
+-- cites: mm0/proof_chain/native/add.capture sha256=73078d94ac4deefffc20dd63618cde3bc8b585be37be6eac35f3f79579ca1d39
 -- cites: mm0/clif.mm0 sha256=cf153b28a3e242b019ea69d1b0b3730c953af171910a90bb09a8893fa0550448
 -- cites: mm0/isa.mm0 sha256=987c44e627c1c059bb5c5b3eed79fb348e2c3b16add968126d099a4d877e13bd
 --
 -- MODEL. The arithmetic core is specified and *proved* in
--- `mm0/proof_chain/native/X86Arith.lean` (sha256=a2ff52767659f5683da0584457ef06f004c86ca1aa60156422b2798deb0b9d13),
+-- `mm0/proof_chain/native/X86Arith.lean` (sha256=51f35da3a83a40d3c75b9e8b26acd048b2427225e402e7599f593e1abd99bcd2),
 -- which cites the Intel SDM for `SUB`, `IMUL` and `SETO` and proves, on a
 -- toy machine state: the inline value for in-range arguments, the clear
 -- overflow flag in range, the out-of-range case reaching the trap, the
@@ -96,8 +106,8 @@
 --
 -- Instruction form(s) not covered by the arithmetic model (the frame
 -- discipline — push/pop/mov/ret — is modelled abstractly in `Frame`,
--- and the trap call is deliberately outside the fragment): call, mov, movabs, pop, push, ret.
--- model: mm0/proof_chain/native/X86Arith.lean sha256=a2ff52767659f5683da0584457ef06f004c86ca1aa60156422b2798deb0b9d13
+-- and the trap call is deliberately outside the fragment): call, jmp, jo, mov, movabs, pop, push, ret.
+-- model: mm0/proof_chain/native/X86Arith.lean sha256=51f35da3a83a40d3c75b9e8b26acd048b2427225e402e7599f593e1abd99bcd2
 --
 -- certificate: [gap] — stated, cited, unproved. The arithmetic core,
 -- stack addresses and the `call`/`ret` wiring are modelled in
@@ -119,7 +129,7 @@ term entry (x y: Val): St;
 term x86_add (s: St): St;
 -- What the fragment's code leaves in the return register.
 term value (s: St): Val;
--- The CPS body's arithmetic: `Int64` addition stays a call to the imported `trappingAdd`.
+-- The CPS body's arithmetic: `Int64` addition is inlined by `trapping_arith_op` into the `add` opcode since `18a519757`.
 term trapping_add (x y: Val): Val;
 
 -- The obligation itself: uninterpreted for the reason above — naming the
