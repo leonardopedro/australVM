@@ -120,6 +120,10 @@ def parse_notices(messages: list[str]) -> dict:
     }
     gate_re = re.compile(r"^\[([^\]]+)\] gate: (.*)$")
     gate_sec_re = re.compile(r"\(exit (-?\d+), (\d+)s")
+    # A gate killed at the per-case bound prints "after Ns" instead of the
+    # `(exit 124, Ns)` shape; the clock is still a clock.
+    killed_sec_re = re.compile(r"\bafter (\d+)s")
+
     for m in messages:
         if m.startswith("baseline: "):
             parsed["baseline"] = "green"
@@ -135,9 +139,12 @@ def parse_notices(messages: list[str]) -> dict:
             g = gate_re.match(m)
             if g:
                 sec = gate_sec_re.search(g.group(2))
-                parsed["gates"].append(
-                    (g.group(1), sec.group(2) if sec else "?", g.group(2))
-                )
+                if sec:
+                    secs = sec.group(2)
+                else:
+                    killed = killed_sec_re.search(g.group(2))
+                    secs = killed.group(1) if killed else "?"
+                parsed["gates"].append((g.group(1), secs, g.group(2)))
             elif re.match(r"^  +\d+s  ", m):
                 parsed["slowest"].append(m.strip())
     return parsed

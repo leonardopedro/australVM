@@ -206,13 +206,19 @@ jobs:
           # Each `gate:` line is printed inside its case's `== name (Ns)` report,
           # so carry that name onto the line; without it the public clocks are
           # an unattributed list and `scripts/nightly-record` cannot build one
-          # clock per case.
+          # clock per case. The line is indented (`  gate: …`) by
+          # `report_case`, so the selector accepts the indent and strips it
+          # before the `[case] ` prefix — matching only a column-0 `gate:`
+          # dropped every clock (found 2026-12-13, before run #10).
           printf '%s\n' "$out" \
             | awk '
                 /^== .* \([0-9]+s\)$/ { c=$0; sub(/^== /,"",c); sub(/ \([0-9]+s\)$/,"",c); next }
-                /^(baseline: |\[FAIL\] baseline: |w3-drift-controls: |timing: |gate: |slowest sections across the sweep|  +[0-9]+s  )/ {
-                  if ($0 ~ /^gate: / && c != "") print "[" c "] " $0; else print
-                }' \
+                /^[[:space:]]*gate: / {
+                  line=$0; sub(/^[[:space:]]+/, "", line)
+                  if (c != "") print "[" c "] " line; else print line
+                  next
+                }
+                /^(baseline: |\[FAIL\] baseline: |w3-drift-controls: |timing: |slowest sections across the sweep|  +[0-9]+s  )/ { print }' \
             | head -n 40 \
             | while IFS= read -r line; do
                 printf '::notice title=drift-controls summary::%s\n' "${line//'%'/%25}"
