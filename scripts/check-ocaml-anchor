@@ -38,6 +38,11 @@ edge to the two constructs UL7b.1 added rather than relaxing a refusal:
 * `dma_verdict` is the same `if` over two scalar reads (`clone offset1 -> o1,
   o2;`), so its report goes through the `Ite` agent *and* the duplicator.
 
+Four more anchors followed it: `lib/crt_frame.ml` (the UL3b `CrtFrame` contract),
+`lib/tent2m.ml` (the tent ladder's Mehler-order bound), `lib/gram_decide.ml`
+(A3's `decideGram`) and `lib/pcnl_witness.ml` (the PCNL witness checker, below),
+each with its own `<name>_mutations` control set.
+
 Controls, each of which must be a *difference* (exit 1) and never "could not
 compare" (exit 2) — the distinction the whole bridge rests on:
 
@@ -56,6 +61,28 @@ the SRAM size) on **both** entries, the SRAM constant mutated on the OCaml side,
 and the second read of `buf.offset` replaced by a literal in the extraction.
 The last two say the inlined constant and the duplicated projection are
 load-bearing, not incidental.
+
+A sixth anchor, pinned in `mm0/fixtures/pcnl_witness.ocaml_iso.json`, holds the
+edge to `usmk`'s probability layer — the `U-SMK` witness checker the PCNL
+ensembles are admitted with:
+
+* `lib/pcnl_witness.ml` is the extraction of `lib/why3_plugin/pcnl_witness.mlw`.
+  `simplex_ok` is `ProbVec::new`'s test (a positive common denominator and both
+  entries nonnegative, so the entries sum to `1`), and `pinsker_gate` is
+  `ProbVec::pinsker_holds`: `2·TV² ≤ KL`, with `TV` exact and `KL` taken at the
+  *lower* endpoint of its rational enclosure. The endpoint crosses the bridge as
+  a witness argument (`kl_num/kl_den`) rather than being computed, because the
+  fragment has no logarithm; on the two-point instance `TV²` is a square, so no
+  absolute value is spelled and the bound is the cross-multiplied
+  `kl_den·2·(a−a')² ≤ d²·kl_num` — five products, nothing dividing.
+* two entries, pinned separately (`Int64, Int64 -> Bool` and
+  `Int64×5 -> Bool`), each `equivalent` and `verified` with `not_lowered`
+  empty; the fixture also pins both normal forms, so the factor `2` and the two
+  squared differences are visible.
+* three controls, each a *difference* (exit 1), never a refusal: the mutant
+  module on both entries (a boundary point dropped from the simplex; the Pinsker
+  factor `2` weakened to `1`, admitting a pair outside the bound) and a
+  `2 *` -> `3 *` mutation of the extraction.
 
 `--update` rewrites the fixture (only a deliberate, reviewed regeneration).
 
@@ -149,6 +176,28 @@ GRAM_MUTANT_AUM = UNFER / "logos" / "testdata" / "ocaml_iso" / "GramDecideMutant
 GRAM_ENTRY = "gram_decide"
 GRAM_PORTS = ("p0:Int64", "p1:Int64", "p2:Int64", "p3:Int64", "result:Bool")
 GRAM_FIELDS = FIELDS + ("sym_expr_ml", "sym_expr_austral")
+
+# The sixth port (UL7b.4): the PCNL witness checker — `usmk`'s probability
+# layer, `ProbVec::new` (the simplex test) and `ProbVec::pinsker_holds`
+# (`2·TV² ≤ KL`, with `KL` taken at the lower endpoint of its rational
+# enclosure). Stated on the two-point instance where `TV²` is a square, so no
+# absolute value and no logarithm is needed: `simplex_ok (d, a)` decides the
+# simplex, `pinsker_gate` decides the cross-multiplied
+# `kl_den·2·(a−a')² ≤ d²·kl_num`. Its spec is
+# `lib/why3_plugin/pcnl_witness.mlw` and the extraction pinned here is
+# `lib/pcnl_witness.ml`. It is the anchor whose five-argument entry measures how
+# a *witness argument* (`kl_num/kl_den`) crosses the bridge: nothing about the
+# logarithm is trusted, only the rational endpoint the Rust checker compares.
+PCNL_FIXTURE = ROOT / "mm0" / "fixtures" / "pcnl_witness.ocaml_iso.json"
+PCNL_ML = ROOT / "lib" / "pcnl_witness.ml"
+PCNL_AUM = UNFER / "logos" / "testdata" / "ocaml_iso" / "PcnlWitness.aum"
+PCNL_MUTANT_AUM = UNFER / "logos" / "testdata" / "ocaml_iso" / "PcnlWitnessMutant.aum"
+PCNL_ENTRY = "simplex_ok"
+PCNL_WITNESS_ENTRY = "pinsker_gate"
+PCNL_PORTS = ("p0:Int64", "p1:Int64", "result:Bool")
+PCNL_WITNESS_PORTS = ("p0:Int64", "p1:Int64", "p2:Int64", "p3:Int64", "p4:Int64",
+                      "result:Bool")
+PCNL_FIELDS = FIELDS + ("sym_expr_ml", "sym_expr_austral")
 
 
 class Failure(Exception):
@@ -474,6 +523,74 @@ def check_gram_mutations(logos, where):
     return len(controls)
 
 
+def check_pcnl(report, witness, fixture):
+    """The PCNL port: the simplex test and the cross-multiplied Pinsker decision."""
+    check_pinned(report, fixture, PCNL_PORTS, "`simplex_ok`",
+                 fields=PCNL_FIELDS)
+    pinned = fixture.get("witness_entry")
+    expect(isinstance(pinned, dict),
+           "the fixture pins no `witness_entry`; `pinsker_gate` is unmeasured — "
+           "regenerate with --update")
+    check_pinned(witness, pinned, PCNL_WITNESS_PORTS, "`pinsker_gate`",
+                 fields=PCNL_FIELDS)
+    # `ProbVec::new`'s two refusals have to be *decided*: a positive common
+    # denominator, both entries nonnegative (`a ≤ d` is the second entry), so
+    # two non-strict comparisons beside the strict one on `d`.
+    shape = report["sym_expr_austral"]
+    expect(shape.count("Le64") == 2 and shape.count("Lt64") == 1,
+           "`simplex_ok` is not `0 < d ∧ 0 ≤ a ∧ a ≤ d`: "
+           f"{shape}")
+    expect(shape.count("<dup>") == 4,
+           "`simplex_ok` reads each argument twice, so four copies are "
+           f"expected; got {shape.count('<dup>')}: {shape}")
+    # The Pinsker bound has to survive extraction cross-multiplied: five
+    # products (`(a−a')²`, `2·…`, `kl_den·…`, `d²`, `d²·kl_num`), the two
+    # differences squared, and the literal `2` of `2·TV²` still there — a
+    # dropped factor would be the mutant's shape.
+    wshape = witness["sym_expr_austral"]
+    expect(wshape.count("Mul64") == 5 and wshape.count("Sub64") == 2,
+           "`pinsker_gate` is not `kl_den·2·(a−a')² ≤ d²·kl_num` in the net — "
+           f"5 products and 2 differences expected: {wshape}")
+    expect("Mul64 2 " in wshape,
+           "`pinsker_gate` lost the `2` of the Pinsker factor `2·TV²`: "
+           f"{wshape}")
+    expect(wshape.count("<dup>") == 17,
+           "`pinsker_gate` reads its five arguments seventeen times in all (d 5, "
+           "a 4, a' 4, kl_num 2, kl_den 2), so seventeen copies are expected — "
+           f"twelve duplicators through five binders; got {wshape.count('<dup>')}: "
+           f"{wshape}")
+
+
+def check_pcnl_mutations(logos, where):
+    """Each PCNL control must be a difference (exit 1), never a refusal."""
+    ml_text = PCNL_ML.read_text()
+    mutated_ml = where / "pcnl_mutated.ml"
+    expect(ml_text.count("kl_den * (2 *") == 1,
+           "the extraction does not state the Pinsker factor once as "
+           "`kl_den * (2 *`; the constant control has nothing to flip")
+    mutated_ml.write_text(ml_text.replace("kl_den * (2 *", "kl_den * (3 *"))
+
+    controls = {
+        f"the pcnl mutant module on `{PCNL_ENTRY}` (`a < d` for `a <= d`)":
+            (PCNL_ML, PCNL_MUTANT_AUM, PCNL_ENTRY),
+        f"the pcnl mutant module on `{PCNL_WITNESS_ENTRY}` (the factor `1` for `2`)":
+            (PCNL_ML, PCNL_MUTANT_AUM, PCNL_WITNESS_ENTRY),
+        "a pcnl OCaml Pinsker mutation (`2 *` -> `3 *`)":
+            (mutated_ml, PCNL_AUM, PCNL_WITNESS_ENTRY),
+    }
+    for what, (ml, aum, entry) in controls.items():
+        code, report = compare(logos, ml, aum, entry=entry)
+        expect(code == 1, f"{what} exited {code}; a difference is exit 1, and "
+                          "exit 2 would mean it did not run")
+        if report is not None:
+            expect(report["equivalent"] is False,
+                   f"{what} was reported equivalent: {json.dumps(report)}")
+            expect(report["witness"] is None,
+                   f"{what} carries a witness, so the witness is not "
+                   f"load-bearing: {json.dumps(report)}")
+    return len(controls)
+
+
 def check_crt_mutations(logos, where):
     """Each CrtFrame control must be a difference (exit 1), never a refusal."""
     ml_text = CRT_ML.read_text()
@@ -582,6 +699,16 @@ def main(argv):
         gram_code, gram = compare(logos, GRAM_ML, GRAM_AUM, entry=GRAM_ENTRY)
         expect(gram_code == 0, f"the gram anchor did not compare (exit {gram_code}): "
                                f"{json.dumps(gram) if gram else 'no report'}")
+        for path in (PCNL_ML, PCNL_AUM, PCNL_MUTANT_AUM):
+            expect(path.is_file(), f"{path} is missing")
+        pcnl_code, pcnl = compare(logos, PCNL_ML, PCNL_AUM, entry=PCNL_ENTRY)
+        expect(pcnl_code == 0, f"the pcnl anchor did not compare (exit {pcnl_code}): "
+                               f"{json.dumps(pcnl) if pcnl else 'no report'}")
+        pcnl_code, pcnl_witness = compare(logos, PCNL_ML, PCNL_AUM,
+                                          entry=PCNL_WITNESS_ENTRY)
+        expect(pcnl_code == 0,
+               f"the pcnl Pinsker entry did not compare (exit {pcnl_code}): "
+               f"{json.dumps(pcnl_witness) if pcnl_witness else 'no report'}")
         if update:
             pinned = dict(report)
             pinned["conditional_entry"] = verdict
@@ -599,11 +726,16 @@ def main(argv):
                                                sort_keys=True) + "\n")
             GRAM_FIXTURE.write_text(json.dumps(dict(gram), indent=2,
                                                sort_keys=True) + "\n")
+            pcnl_pinned = dict(pcnl)
+            pcnl_pinned["witness_entry"] = pcnl_witness
+            PCNL_FIXTURE.write_text(json.dumps(pcnl_pinned, indent=2,
+                                               sort_keys=True) + "\n")
             print(f"[ok] wrote {FIXTURE.relative_to(ROOT)}")
             print(f"[ok] wrote {NPU_FIXTURE.relative_to(ROOT)}")
             print(f"[ok] wrote {CRT_FIXTURE.relative_to(ROOT)}")
             print(f"[ok] wrote {TENT_FIXTURE.relative_to(ROOT)}")
             print(f"[ok] wrote {GRAM_FIXTURE.relative_to(ROOT)}")
+            print(f"[ok] wrote {PCNL_FIXTURE.relative_to(ROOT)}")
             return 0
         expect(FIXTURE.is_file(), f"{FIXTURE} is missing; the edge is unpinned")
         fixture = json.loads(FIXTURE.read_text())
@@ -641,12 +773,20 @@ def main(argv):
         except Failure as why:
             print(f"[FAIL] {GRAM_FIXTURE.relative_to(ROOT)}: {why}")
             return 1
+        try:
+            expect(PCNL_FIXTURE.is_file(),
+                   f"{PCNL_FIXTURE} is missing; the pcnl edge is unpinned")
+            check_pcnl(pcnl, pcnl_witness, json.loads(PCNL_FIXTURE.read_text()))
+        except Failure as why:
+            print(f"[FAIL] {PCNL_FIXTURE.relative_to(ROOT)}: {why}")
+            return 1
         with tempfile.TemporaryDirectory() as tmp:
             controls = check_mutations(logos, Path(tmp))
             npu_controls = check_npu_mutations(logos, Path(tmp))
             crt_controls = check_crt_mutations(logos, Path(tmp))
             tent_controls = check_tent_mutations(logos, Path(tmp))
             gram_controls = check_gram_mutations(logos, Path(tmp))
+            pcnl_controls = check_pcnl_mutations(logos, Path(tmp))
             check_entry_refusal(logos, Path(tmp))
     except Failure as why:
         print(f"[FAIL] {FIXTURE.relative_to(ROOT)}: {why}")
@@ -675,6 +815,13 @@ def main(argv):
           f"({gram['ports']}) with the principal-minor decision, the second pivot "
           f"cross-multiplied in both arms and 18 duplicator copies, and "
           f"{gram_controls} control(s) are differences, not refusals")
+    print(f"[ok] {PCNL_FIXTURE.relative_to(ROOT)}: the pcnl anchor compares "
+          f"({pcnl['ports']}) with `ProbVec::new`'s simplex test and "
+          f"`pinsker_gate` ({pcnl_witness['ports']}) compares with the "
+          f"cross-multiplied Pinsker bound, the rational KL witness crossing as "
+          f"an argument and {pcnl_witness['sym_expr_austral'].count('<dup>')} "
+          f"duplicator copies, and {pcnl_controls} control(s) are differences, "
+          "not refusals")
     return 0
 
 

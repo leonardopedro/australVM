@@ -943,7 +943,18 @@ shell, so the `nix-shell -p python3 --run …` wrapper is part of each command:
   unrecorded pass took 18m49s for the same 15. Re-measured after the 2026-12-12
   restoration: `2026-12-12\ta79a0b7ab\t1\t1\t746\t746\t1/1\t0\theld`, the gate
   reading 276 passed / 48 explained gap(s) / 0 failed against 308 / 20 / 0 with
-  the toolchain present.) A case this shell
+  the toolchain present.) The whole 21-case sweep at `-j 1` was run on
+  2026-12-13 in the default devShell: 16306 s, 776 s per case, 19/21 held, and
+  the two reds (`pinned-export-gap`, `mm0-toolchain-gap`) failed for one
+  reason — the D21 block wrote a detected `WHY3CONFIG` only when **z3** was
+  missing, so a home config holding z3 but not alt-ergo left every
+  `why3 prove -P alt-ergo` reading `No prover ... corresponds`. The block now
+  writes the detected config when either prover is absent and exports it only
+  when both are listed; `check-why3-extraction-pins` and `check-why3-a1-range`
+  do the same (a scratch `WHY3CONFIG` + `why3 config detect`, never the
+  caller's file, as `scripts/gpu-obligations` already did). Both cases then
+  hold (770 s, 758 s) and the rows are in `docs/data/w3/drift-timings.tsv`. A
+  case this shell
   cannot exercise is counted apart from `held` in the recorded row, so the row
   cannot claim a hold for a case that did not run. The last
   `copy` row, `W3: $_stem matches its approved statements`, is
@@ -1102,7 +1113,9 @@ shell, so the `nix-shell -p python3 --run …` wrapper is part of each command:
   is the layout `make bridge` leaves and CI has. Measured from a clean tree
   on 2026-12-12: `309 passed, 20 explained gap(s), 0 failed`; the earlier
   `157 passed, 8 explained gap(s)` in 197 s was the same job when the gate ran
-  157 checks.
+  157 checks. Re-measured 2026-12-13 after the Why3 prover registration fix
+  (below): `332 passed, 14 explained gap(s), 0 failed` — the six checks that
+  turned from gap into pass are the alt-ergo proofs, which now run.
 - Entry points outside `scripts/`: the `Makefile` (`make all` / `make test` /
   `make test-suite` / `make test-drift` / `make test-all` / `make bridge`, all guarded by `check-bridge-fresh`; `make w9` for the two
   lean-shell checks below; `make chain-pair` for the two-root bootstrap

@@ -10,7 +10,10 @@ Checks:
   * `docs/distributed/contracts.tsv` has the exact header
     `id class repo path status evidence`, unique IDs, a known class, repo and
     status, and every `path`/`evidence` (`-` excepted) exists. `A` paths resolve
-    against this repository, `U` paths against `../unfer`.
+    against this repository, `U` paths against `../unfer` — and a `U` path must
+    also be in the sibling's `HEAD` tree, so a row cannot pass on a file that
+    exists only as uncommitted work there (a sibling that is not a git checkout
+    at all is refused rather than read as committed).
   * `docs/distributed/EXECUTION.md` carries exactly one
     `<!-- baseline:begin -->` … `<!-- baseline:end -->` block with the header
     `id command exit evidence`, unique IDs, an integer or `gap` exit, and an
@@ -22,9 +25,11 @@ gate transcript records the sibling it measured rather than leaving drift to
 be inferred.
 
 `--selftest` runs the same validation over mutated copies (duplicate ID,
-unknown status, missing file, duplicate baseline row, missing baseline
-evidence, malformed header) and requires each to be refused, so a comparison
-that cannot fail is itself reported as a failure.
+unknown status, missing file, a `U` path that exists only in the sibling's
+working tree, a sibling that is not a git checkout, duplicate baseline row,
+missing baseline evidence, malformed header) and requires each to be refused —
+plus one tracked `U` path that must still be accepted — so a comparison that
+cannot fail is itself reported as a failure.
 
 Usage:
   scripts/check-distributed-contracts [--record PATH] [--inventory PATH]
@@ -112,7 +117,34 @@ def sibling_revision():
     return f"unfer {revision}" + (" (dirty)" if dirty else "")
 
 
-def validate_inventory(rows):
+_UNSET = object()
+
+
+def sibling_head_paths():
+    """The paths `../unfer`'s HEAD tree holds, or None if it is not a checkout.
+
+    `validate_inventory` asks this instead of trusting the existence test
+    alone: a path that only a dirty sibling creates is not a fact about the
+    revision the summary line names, and a row citing it would pass here and
+    fail after the sibling commits or is cleaned. None means the rule cannot be
+    applied, which is itself a refusal (see below), not a silent skip.
+    """
+    base = ROOT.parent / "unfer"
+    try:
+        tree = subprocess.run(
+            ["git", "-C", str(base), "ls-tree", "-r", "--name-only", "-z", "HEAD"],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+    except (OSError, subprocess.CalledProcessError):
+        return None
+    return {path for path in tree.split("\0") if path}
+
+
+def validate_inventory(rows, sibling_paths=_UNSET):
+    if sibling_paths is _UNSET:
+        sibling_paths = sibling_head_paths()
     problems = []
     seen = set()
     for row in rows:
@@ -132,6 +164,17 @@ def validate_inventory(rows):
         if row["repo"] in REPOS and row["path"]:
             if not resolve(row["repo"], row["path"]).exists():
                 problems.append(f"{where}: path does not exist: {row['path']}")
+            elif row["repo"] == "U":
+                if sibling_paths is None:
+                    problems.append(
+                        f"{where}: cannot tell whether {row['path']} is committed "
+                        "(../unfer is not a git checkout)"
+                    )
+                elif row["path"] not in sibling_paths:
+                    problems.append(
+                        f"{where}: path exists only as uncommitted work in "
+                        f"../unfer: {row['path']} is not in the sibling's HEAD tree"
+                    )
         if row["evidence"] != "-" and not (ROOT / row["evidence"]).exists():
             problems.append(
                 f"{where}: evidence file does not exist: {row['evidence']}"
@@ -212,9 +255,9 @@ def selftest():
     """Mutate each schema rule and require the corresponding refusal."""
     controls = []
 
-    def control(name, inventory_text, record_block, expect):
+    def control(name, inventory_text, record_block, expect, sibling_paths=_UNSET):
         rows, parse_problems = parse_tsv(inventory_text, INVENTORY_COLUMNS)
-        problems = list(parse_problems) + validate_inventory(rows)
+        problems = list(parse_problems) + validate_inventory(rows, sibling_paths)
         block_rows, block_parse = parse_tsv(record_block, BASELINE_COLUMNS)
         problems += list(block_parse) + validate_baseline(block_rows)
         hit = any(expect in problem for problem in problems)
@@ -251,6 +294,22 @@ def selftest():
         "path does not exist",
     )
     control(
+        "sibling path only in the working tree",
+        "id\tclass\trepo\tpath\tstatus\tevidence\n"
+        "T05\tconsensus\tU\tunfer_consensus/src/signing.rs\tpending\t-\n",
+        good_block,
+        "exists only as uncommitted work",
+        sibling_paths=set(),
+    )
+    control(
+        "sibling checkout is not a git repository",
+        "id\tclass\trepo\tpath\tstatus\tevidence\n"
+        "T06\tconsensus\tU\tunfer_consensus/src/signing.rs\tpending\t-\n",
+        good_block,
+        "is not a git checkout",
+        sibling_paths=None,
+    )
+    control(
         "missing evidence",
         good_inventory,
         "id\tcommand\texit\tevidence\n"
@@ -278,6 +337,20 @@ def selftest():
         print(f"[fail] D00 selftest: {len(failed)} control(s) did not fire")
         return 1
     print(f"[pass] D00 selftest: {len(controls)} mutation control(s) refused")
+
+    # The sibling rule has to leave a committed path alone, too: a control set
+    # that only refuses would be satisfied by a comparison that always fails.
+    tracked, _ = parse_tsv(
+        "id\tclass\trepo\tpath\tstatus\tevidence\n"
+        "T07\tconsensus\tU\tunfer_consensus/src/signing.rs\tpending\t-\n",
+        INVENTORY_COLUMNS,
+    )
+    tracked_problems = validate_inventory(tracked)
+    if tracked_problems:
+        for problem in tracked_problems:
+            print(f"[fail] D00 selftest: a tracked sibling path was refused: {problem}")
+        return 1
+    print("[pass] D00 selftest: a path tracked in the sibling is accepted")
     return 0
 
 

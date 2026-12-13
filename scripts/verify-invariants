@@ -320,7 +320,9 @@ section "D00: the distributed execution record and contract inventory"
 # `scripts/check-distributed-contracts` validates docs/distributed/EXECUTION.md's
 # baseline block and docs/distributed/contracts.tsv: the exact headers, unique
 # ids, a known class/repo/status, and every referenced path and evidence file
-# (repo `U` paths resolve against ../unfer). `--selftest` mutates each rule and
+# (repo `U` paths resolve against ../unfer and must be in its HEAD tree, so a
+# row cannot pass on a file only that checkout's uncommitted work creates).
+# `--selftest` mutates each rule and
 # requires the refusal, so the checker cannot pass by being unable to fail.
 # Structure only, by construction: a valid row says the record is well-formed,
 # never that a guarantee holds. The `U` rows need the sibling checkout, so its
@@ -356,10 +358,22 @@ else
     # is not registered -- WHY3CONFIG, so the caller's ~/.why3.conf is never
     # rewritten -- and fall back to the explained gap if detection cannot find
     # z3 either.
-    if ! why3 config list-provers 2>/dev/null | grep -qi '^Z3 '; then
+    # The same need applies to alt-ergo, which three later checks use
+    # (`check-why3-extraction-pins`, `check-why3-a1-range`, and the LFI CPS
+    # gate proof). A home config with z3 but no alt-ergo used to pass the
+    # `^Z3 ` test below, so no detected config was exported and every
+    # alt-ergo proof failed with "No prover ... corresponds" — measured
+    # 2026-12-13 in the full drift sweep, where pinned-export-gap and
+    # mm0-toolchain-gap both failed on it and the clean gate stayed green
+    # only because z3 4.16.0 happened to be registered at home. So the
+    # detected config is written whenever either prover is missing from the
+    # active config, and exported only when it lists both.
+    if ! { why3 config list-provers 2>/dev/null | grep -qi '^Z3 ' \
+            && why3 config list-provers 2>/dev/null | grep -qi '^Alt-Ergo '; }; then
         _why3_cfg="$(mktemp -d)/why3.conf"
         WHY3CONFIG="$_why3_cfg" why3 config detect >/dev/null 2>&1 || true
-        if WHY3CONFIG="$_why3_cfg" why3 config list-provers 2>/dev/null | grep -qi '^Z3 '; then
+        if WHY3CONFIG="$_why3_cfg" why3 config list-provers 2>/dev/null | grep -qi '^Z3 ' \
+                && WHY3CONFIG="$_why3_cfg" why3 config list-provers 2>/dev/null | grep -qi '^Alt-Ergo '; then
             export WHY3CONFIG="$_why3_cfg"
         fi
     fi
@@ -4371,11 +4385,14 @@ section "Liquid: the fold golden must *prove*, not just parse"
 # makes the return-family goals statable -- turns Valid into Invalid here,
 # where the parse gate would still pass: an unprovable goal parses fine.
 #
-# z3 rather than alt-ergo: alt-ergo still fails to build on this host (the
-# `as`/ocamlopt failure recorded in docs/cas.md §2.2), while z3 is a cache
-# fetch. `why3 config detect` records its absolute path, so the prover needs
-# no PATH entry -- only to be registered in ~/.why3.conf, and an
-# unregistered prover is a gap, not a failure.
+# z3 rather than alt-ergo: the evidence for this golden is a z3 transcript and
+# swapping the prover would make it a different claim (alt-ergo used to fail to
+# build here -- the `as`/ocamlopt failure recorded in docs/cas.md §2.2 -- and
+# now ships with the devShell, but the pin stays where the record was made).
+# `why3 config detect` records the absolute path, so the prover needs no PATH
+# entry -- only to be registered in the run's config (the D21 block above
+# exports one that holds z3 and alt-ergo), and an unregistered prover is a gap,
+# not a failure.
 fold_golden="$repo_root/lib/liquid/golden/vc-fold-premises.mlw"
 if command -v why3 >/dev/null 2>&1 && [ -f "$fold_golden" ]; then
     out="$(why3 prove -P z3 "$fold_golden" 2>&1)"

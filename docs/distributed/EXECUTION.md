@@ -157,10 +157,15 @@ distributed boundary site, with `repo` (`A` for this repository, `U` for
 
 `python3 scripts/check-distributed-contracts` validates the header and value
 vocabulary, rejects a duplicate ID in either the inventory or the baseline
-block, requires every referenced path and evidence file to exist, and re-runs
-the same validation over mutated copies in `--selftest` (duplicate ID, unknown
-status, missing file, duplicate baseline row, missing baseline evidence,
-malformed header) so a checker that cannot fail is itself a failure.
+block, requires every referenced path and evidence file to exist, requires a
+`U` path to be in `../unfer`'s `HEAD` tree as well — a row cannot pass on a
+file that exists only as uncommitted work in the sibling, and a sibling that is
+not a git checkout is refused rather than read as committed — and re-runs the
+same validation over mutated copies in `--selftest` (duplicate ID, unknown
+status, missing file, a sibling path only the working tree holds, a sibling
+that is not a checkout, duplicate baseline row, missing baseline evidence,
+malformed header, plus a tracked sibling path that must still be accepted) so a
+checker that cannot fail is itself a failure.
 
 Measured 2026-11-21 (the 2026-11-19 run reported `6 named gap(s)`; the block
 above now carries the re-measured exits):
