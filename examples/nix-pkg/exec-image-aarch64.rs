@@ -34,8 +34,39 @@
 //!
 //! It does not allocate or install an arena: a cell whose memory was compiled
 //! `--lfi-sandbox` carries its base as an immediate in the checked lowering, so
-//! nothing here has to set x21. It also does not resolve runtime helpers; a
-//! cell that calls one needs the loader told the address (`--resolve`).
+//! nothing here has to set x21.
+//!
+//! ## Runtime helpers
+//!
+//! A cell built from Austral source imports helpers the loader will not invent:
+//! arithmetic lowers to `Austral.Pervasive::trappingAdd`/`trappingSubtract`/
+//! `trappingMultiply`, and an if-expression to `__if_expr` (three arguments —
+//! condition, then, else — because the CPS lowering has already computed both
+//! arms). This executor maps one stub page at `STUB_BASE` and prints the table
+//! with `--stubs`, so the caller passes exactly those addresses to
+//! `avm-pkg load --resolve` instead of hard-coding them in a second place:
+//!
+//! ```text
+//! Austral.Pervasive::trappingAdd=0x20000000
+//! Austral.Pervasive::trappingSubtract=0x20000010
+//! Austral.Pervasive::trappingMultiply=0x20000020
+//! __if_expr=0x20000030
+//! ```
+//!
+//! The stubs are hand-encoded (the executor is compiled with plain `rustc` and
+//! has no assembler): each starts with `bti c`, so the page can be mapped
+//! `PROT_BTI` when the cell's own text is. **They do not trap**, so an arithmetic
+//! helper reached out of range would wrap instead of stopping the process.
+//!
+//! What the stubs are worth is measured, not assumed: without the table the
+//! loader refuses such a cell outright (`unresolved symbol ...`), so the table is
+//! what makes it executable; and replacing `__if_expr`'s body changes the
+//! executed value, so that helper *is* entered. The three arithmetic stubs were
+//! not observed to be entered — the lowering's guarded fast path computes in
+//! range inline, and an intentionally overflowing cell wrapped to `-2^63` with
+//! the stub bodies changed as well. They are a link-time requirement for these
+//! cells, and their overflow behaviour is this executor's gap, not a property of
+//! the cells.
 //!
 //! AArch64-linux only. Compile with plain `rustc` (no cargo, no deps).
 
@@ -53,6 +84,79 @@ const MAP_ANONYMOUS: i32 = 0x20;
 const MAP_FIXED: i32 = 0x10;
 /// `bti c`, little-endian.
 const BTI_C: [u8; 4] = [0x5f, 0x24, 0x03, 0xd5];
+
+/// The stub page's base. Above the cell (0x1000_0000 in every caller here) and
+/// below the provider stride, so an executor mapping both never collides.
+const STUB_BASE: u64 = 0x2000_0000;
+
+/// (name, byte offset, instructions). AArch64 instructions are 32 bits, little
+/// endian; `bti c` leads every entry so a `blr` into the page lands on a pad.
+const STUBS: [(&str, u64, [u32; 4]); 4] = [
+    // add x0, x0, x1; ret
+    (
+        "Austral.Pervasive::trappingAdd",
+        0x00,
+        [0xd503245f, 0x8b010000, 0xd65f03c0, 0xd65f03c0],
+    ),
+    // sub x0, x0, x1; ret
+    (
+        "Austral.Pervasive::trappingSubtract",
+        0x10,
+        [0xd503245f, 0xcb010000, 0xd65f03c0, 0xd65f03c0],
+    ),
+    // mul x0, x0, x1; ret
+    (
+        "Austral.Pervasive::trappingMultiply",
+        0x20,
+        [0xd503245f, 0x9b017c00, 0xd65f03c0, 0xd65f03c0],
+    ),
+    // cmp x0, #0; csel x0, x1, x2, ne; ret — `cond != 0 ? then : else`
+    (
+        "__if_expr",
+        0x30,
+        [0xd503245f, 0xf100001f, 0x9a821020, 0xd65f03c0],
+    ),
+];
+
+/// The table `--resolve` wants, as `SYMBOL=0xADDR` lines.
+fn stub_table() -> String {
+    STUBS
+        .iter()
+        .map(|(name, off, _)| format!("{name}={:#x}", STUB_BASE + off))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Install the stubs once, at the same protection the cell text gets.
+fn install_stubs(bti: bool) -> Result<(), String> {
+    let page = map_at(STUB_BASE, PAGE, PROT_READ | PROT_WRITE)?;
+    for (_, off, words) in STUBS.iter() {
+        let mut bytes = Vec::with_capacity(16);
+        for word in words {
+            bytes.extend_from_slice(&word.to_le_bytes());
+        }
+        // SAFETY: `off` is inside the one page mapped above, and 16 bytes fit
+        // in it because every offset is page-aligned + a multiple of 0x10.
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), page.add(*off as usize), bytes.len())
+        };
+    }
+    // The stub page is written through stores, so the instruction side has to be
+    // synchronised before anything branches into it.
+    unsafe { flush_icache(STUB_BASE, PAGE as u64) };
+    let prot = if bti {
+        PROT_READ | PROT_EXEC | PROT_BTI
+    } else {
+        PROT_READ | PROT_EXEC
+    };
+    if unsafe { mprotect(page as *mut c_void, PAGE, prot) } != 0 {
+        return Err(format!(
+            "mprotect of the stub page failed: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    Ok(())
+}
 
 extern "C" {
     fn mmap(
@@ -301,9 +405,11 @@ fn page_has_bti(addr: u64) -> bool {
 fn main() -> Result<(), String> {
     let mut image: Option<std::path::PathBuf> = None;
     let mut want_bti: Option<bool> = None;
+    let mut print_stubs = false;
     let mut args = std::env::args_os().skip(1);
     while let Some(a) = args.next() {
         match a.to_str() {
+            Some("--stubs") => print_stubs = true,
             Some("--image") => {
                 image = Some(
                     args.next()
@@ -317,13 +423,22 @@ fn main() -> Result<(), String> {
             _ => {}
         }
     }
-    let image = image.ok_or_else(|| "usage: exec-image-aarch64 --image PATH".to_string())?;
+    if print_stubs {
+        println!("{}", stub_table());
+        return Ok(());
+    }
+    let image = image
+        .ok_or_else(|| "usage: exec-image-aarch64 (--image PATH | --stubs)".to_string())?;
     let doc = std::fs::read_to_string(&image)
         .map_err(|e| format!("read {}: {e}", image.display()))?;
 
     let bti = want_bti.unwrap_or_else(|| {
         std::env::var("AVM_CELL_BTI").as_deref() == Ok("1") || field_from(&doc, "bti") == Ok("true")
     });
+
+    // The helpers the cell's own text imports. Installed before the cell is
+    // mapped, so a call is never patched to an unmapped address.
+    install_stubs(bti)?;
 
     let base = hex_u64(field_from(&doc, "base")?)?;
     if base % PAGE as u64 != 0 {
