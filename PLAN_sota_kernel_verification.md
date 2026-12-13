@@ -910,7 +910,7 @@ the artifact, so `mm0-c` checks them too.
 
   | artifact | what the approval holds out | stmts | emitter that owns it | state | statements-sha256 |
   |---|---|---|---|---|---|
-  | `mm0/isa.mm0` | the converted ISA model's declarations plus the 23 encdec instances and 3 step refinements | 193 | `scripts/isa-encdec check` — **registered** in `EMITTERS` | `[pass]`, approved in `mm0/approved/` | `2619b5ec9337db280718eb78055f8df76f7a700ae80a05b7fc6bd241db01359a` |
+  | `mm0/isa.mm0` | the converted ISA model's declarations plus the 24 encdec instances and 3 step refinements | 199 | `scripts/isa-encdec check` — **registered** in `EMITTERS` | `[pass]`, approved in `mm0/approved/` | `651504a111b3a8d4a2df180ae6a0c12a066a00817055b4056266e1f59f495c15` |
   | `mm0/slot_layout.mm0` | the layout proof's definitions and statements | 23 | none — hand-written spec | `[pass]`, approved in `mm0/approved/` | `98dd6399e157800065a56b11a2d99f29724113ed42a5bc600e222efd220013c4` |
   | `mm0/store_projection.mm0` | the load+store projection claim, three pinned cites, a certificate naming the approval | 11 | none — states its own vocabulary | `[pass]`, approved in `mm0/approved/`; the claim itself stays unproved (§W9.3) | `5c201a800d1190c5074ecc07cbb5bd3c1f74dbf05148097f064ece4ec73af5a2` |
   | `mm0/store_projection_toy.mm0` | the toy model's 28 theorem *statements* and its 20 cited axioms (proofs live in the `.mm1`, checked by `mm0-c`) | 70 | none — compile+check is the gate | `[pass]`, approved in `mm0/approved/` | `abed1393972165e893db24bc34325017ae4f7b94be3284f8f4e33415369a220e` |
@@ -2825,7 +2825,7 @@ digests below come from scratch copies written with
 
 | artifact | stmts | composition | `closure-sha256` |
 |---|---|---|---|
-| `isa` | 193 | 5 sorts + `Prop`, 70 terms, 1 def (`in_bounds`), 65 axioms, 26 theorems = 168 declarations; + 24 numeral-notation lines (`prefix n0: $0$ prec max;` … for `n0`–`n48`) + 1 `delimiter` | `27de0884e3408cd45800b07dd118f0fb2cd977ed15e868843c626dbeb32d0aed` |
+| `isa` | 199 | 5 sorts + `Prop`, 72 terms, 1 def (`in_bounds`), 67 axioms, 27 theorems = 173 declarations; + 25 numeral-notation lines (`prefix n0: $0$ prec max;` … for `n0`–`n48`) + 1 `delimiter` | `8c5f6560d69d66d13c1fcf0db66432bc4d4eeb7223fe8155475341cffa9b27fa` |
 | `slot_layout` | 23 | 3 sorts + `Prop`, 7 terms, 1 def (`in_bounds`), 7 axioms, 2 theorems = 21 declarations; + 1 numeral line + 1 `delimiter` | `2be35aa287735ea593c71ad5787b1b34dc725dcaccdece6460a26366db5e3114` |
 | `store_projection` | 11 | 2 sorts + `Prop`, 8 terms, **0 axioms, 0 theorems** | `26699dbc9a27c1c4ae87bfc55ddd140bc85c24f5d082fac8c449fd56bf7f4554` |
 | `store_projection_toy` | 70 | 2 sorts + `Prop`, 10 terms, 8 defs, 20 axioms, 28 theorems = 69 declarations; + 1 `delimiter` | `09842af8888899541cef6b58221d346616fe64310cc6b102506f512f81cedcbf` |
