@@ -61,6 +61,13 @@
 # existed — it says nothing about that run either way.
 # (`$W3_DRIFT_LOGS/runs/<id>/<case>/`).
 #
+# Every gate run also ranks the gate's own `[clock]` lines into
+# `runs/<id>/<case>/<NN>-sections.tsv` (elapsed descending) and prints the three
+# largest on the case's `gate:` line. The artifact that carries a case's log is
+# uploaded only for a failed sweep, so on a green one the step log is the only
+# record of where the case's time went; and a bound can only be argued from
+# per-case section costs, not from a single total.
+#
 # One case is conditional on the shell: `liquid-golden` needs why3, because the
 # gate *guards* the pinned-golden check on `command -v why3` and reports it as an
 # explained `[gap]` when the prover is absent. Rather than fail (a false
@@ -138,15 +145,21 @@ JOBS="${W3_DRIFT_JOBS:-1}"
 # raised bound finished and held at 953 s on a 2-core host, one minute past the
 # old bound, and the nightly gate's 13 terminated cases all read "produced no
 # summary line" because exit 124 truncates the log before the gate's summary).
-# `W3_DRIFT_CASE_TIMEOUT` is 4800 s by default. 2400 s was measured on the
-# hosted runner as too tight rather than as a hung gate: the 2026-12-12 nightly
-# (run 49000688847) killed `pinned-export-gap` at 2400 s under `-j 4`, and that
-# case skips the expensive Phase D checks, so the four concurrent gate runs were
-# the cost, not a stall. `timeout` exits 124, which is not the exit 1 a control
-# expects, so a timed-out case fails *as that case*, by name, instead of stopping
-# the sweep — and `gate_run` prints the bound and the elapsed clock it died at,
-# because a truncated log otherwise reads as a gate that produced no summary.
-W3_DRIFT_CASE_TIMEOUT="${W3_DRIFT_CASE_TIMEOUT:-4800}"
+# `W3_DRIFT_CASE_TIMEOUT` is 3600 s by default, set from the clocks the gate
+# now prints instead of from a one-number guess: the two slowest measured cases
+# (`phase-d-trust-split-gap` 1131 s, `pinned-export-gap` 1150 s on a 2-core host)
+# each spend 519–533 s of that in `W2/W5/W6` and ~190 s in `Egison`, so 3600 s is
+# 3.1x a complete serial run and still above the 2400 s that the hosted runner
+# measured as too tight rather than as a hung gate (run 49000688847, 2026-12-12,
+# `pinned-export-gap` killed under `-j 4`, where the four concurrent gate runs
+# are the cost). A case that
+# still has not finished at 3600 s names the section it was inside, so the next
+# raise or drop is decided by the `[clock]` lines rather than by the wall clock
+# alone. `timeout` exits 124, which is not the exit 1 a control expects, so a
+# timed-out case fails *as that case*, by name, instead of stopping the sweep —
+# and `gate_run` prints the bound and the elapsed clock it died at, because a
+# truncated log otherwise reads as a gate that produced no summary.
+W3_DRIFT_CASE_TIMEOUT="${W3_DRIFT_CASE_TIMEOUT:-3600}"
 case_timeout() {
     if command -v timeout >/dev/null 2>&1; then
         timeout "$W3_DRIFT_CASE_TIMEOUT" "$@"
@@ -167,7 +180,19 @@ gate_run() {   # log, then VAR=value … for the gate's environment
     # Only the gate logs are numbered: `gate-seconds` lives in the same
     # directory, and counting it would skip a number on a case's second run.
     n=$(ls -1 "$dir"/*.log 2>/dev/null | wc -l)
-    cp "$log" "$dir/$(printf '%02d' $((n + 1)))-$(basename "$log").log"
+    local nlog sections top
+    nlog="$dir/$(printf '%02d' $((n + 1)))-$(basename "$log").log"
+    cp "$log" "$nlog"
+    # The gate's per-section clock, read back out of the transcript and ranked,
+    # so a case's cost is attributed to the section that spent it. The artifact
+    # that carries a case's log is uploaded only when the sweep fails, so the
+    # `slowest` line below is what a green sweep keeps in its step log; and a
+    # bound argued from section costs needs them per case, not just per gate.
+    # A killed gate's `cut short` section is the one it died in, so it counts.
+    sections="$dir/$(printf '%02d' $((n + 1)))-sections.tsv"
+    sed -E -n 's/^\[clock\] (.*): ([0-9]+)s( \(cut short.*\))?$/\2\t\1/p' "$log" \
+        | sed '/\ttotal$/d' | sort -rn >"$sections"
+    top="$(head -3 "$sections" | awk -F'\t' '{ printf "%s%ss %s", (NR > 1 ? ", " : ""), $1, $2 }')"
     # The clock beside every gate run, so a case that just fits the bound is
     # visible as that and a bound hit names itself instead of reading as a gate
     # that failed to produce a summary.
@@ -180,6 +205,7 @@ gate_run() {   # log, then VAR=value … for the gate's environment
         section_in_flight="$(grep '^\[clock\] .*(cut short' "$log" | tail -1)"
         [ -z "$section_in_flight" ] \
             || say "  gate: the bound was taken by: ${section_in_flight#\[clock\] }"
+        [ -z "$top" ] || say "  gate: slowest sections before the bound: $top"
     else
         # The gate's summary line, not its last line: the per-section clock
         # prints after it, so `tail -1` would report a `[clock]` row as the
@@ -188,7 +214,7 @@ gate_run() {   # log, then VAR=value … for the gate's environment
         local verdict
         verdict="$(grep '^verify-invariants: ' "$log" | tail -1)"
         [ -n "$verdict" ] || verdict="$(tail -1 "$log")"
-        say "  gate: $verdict (exit $rc, ${elapsed}s)"
+        say "  gate: $verdict (exit $rc, ${elapsed}s${top:+; slowest $top})"
     fi
     return "$rc"
 }

@@ -4959,14 +4959,16 @@ same case **finished and held at 953 s** on a 2-core host, with the gate printin
 `268 passed, 13 explained gap(s), 9 failed` for the drifted copy. The 900 s bound
 came from a 222 s measurement on a 12-core host (2026-12-07); the gate has since
 grown (the tier-0 merge added 321 lines to `scripts/verify-invariants` and more
-corpus work), so the bound now sits below a healthy run. It is **4800 s** now
-(5x the measurement): 2400 s replaced 900 s on 2026-12-10 and was itself too
-tight on the hosted runner — run `49000688847` (2026-12-12) killed
-`pinned-export-gap` at 2400 s under `-j 4`, and that case skips the expensive
-Phase D checks, so the four concurrent gate runs were the cost and not a hung
-gate. A bound hit now prints the bound and the elapsed clock, so the next kill
-names itself instead of reading as a gate with no summary. The workflow and
-`Makefile` comments that quoted the earlier numbers were updated with them.
+corpus work), so the bound now sits below a healthy run. It is **3600 s** now,
+set from the clocks the gate prints rather than from one total: the two slowest
+cases measure 1131 s and 1150 s (below), so 3600 s is 3.1x a serial run, and it
+stays above the 2400 s that replaced 900 s on 2026-12-10 — the value the hosted
+runner measured as too tight, not as a hung gate: run `49000688847`
+(2026-12-12) killed `pinned-export-gap` at 2400 s under `-j 4`, where the four
+concurrent gate runs were the cost. A bound hit prints the bound, the elapsed
+clock and the section the gate was inside, so the next kill names itself
+instead of reading as a gate with no summary. The workflow and `Makefile`
+comments that quoted the earlier numbers were updated with them.
 
 Two additions since then push that clock inside a run, because a case that dies
 at the bound has to name *what* took the bound and not only that it died. Every
@@ -4989,7 +4991,19 @@ clock is recorded as `<case>/copy-seconds` beside `gate-seconds`, so I/O is not
 read as gate work when a case is killed. Re-measured with both in place:
 `phase-d-trust-split-gap` held at **1131 s** on this 2-core host (`302 passed,
 21 explained gap(s), 13 failed`), `W2/W5/W6` alone taking 519 s, `Egison` 190 s,
-`pkg` 172 s and `logos` 127 s — the sections a 2400 s kill now names.
+`pkg` 172 s and `logos` 127 s — the sections a bound hit now names. The case
+the runner actually killed, `pinned-export-gap`, is the same shape on the same
+host: **1150 s** with `W2/W5/W6` 533 s, `Egison` 191 s, `pkg` 175 s and
+`logos` 129 s, so the clock is not peculiar to one drift. That run's verdict is
+this host's, not the runner's — its gate reported `303 passed, 21 explained
+gap(s), 12 failed` on the missing why3 proof and BTI checks — so the clock is
+what transfers, and the sections are what a bound is argued from.
+`gate_run` also ranks those `[clock]` lines into
+`runs/<id>/<case>/<NN>-sections.tsv` and prints the three largest on the case's
+`gate:` line, because the CI artifact that carries a case's logs is uploaded
+only for a red sweep — on a green one the step log is the only per-case record
+of where the time went, and a bound can only be argued from those per-case
+costs.
 
 **Limit:** the nightly workflow is `schedule`/`workflow_dispatch` only, and no
 token is available here, so the fix is verified locally (one case, 953 s, held)
@@ -5015,7 +5029,8 @@ this content. A 220 min step bound was tried on 2026-12-11 and cut as well: run
 sweep still running, and its only annotation was `timed out after 220 minutes`
 — no case was refused. The requirement is therefore above 220 min, so the caps
 are now 310 min (step) and 360 min (job, the GitHub-hosted ceiling); the case
-bound is 4800 s since the 2026-12-12 kill described above. A 310 min cut would have meant the sweep is longer than one
+bound is 3600 s: 3.1x the slowest measured case (1150 s) and above the
+2400 s the 2026-12-12 runner showed too tight (described above). A 310 min cut would have meant the sweep is longer than one
 hosted job; it was never cut, but the two runs below showed the cap was never
 the obstacle either, so the sweep is split instead (§ next-but-one paragraph).
 The step now measures itself: each attempt appends one row to
@@ -5094,7 +5109,8 @@ controls (the arch-gap control among them) never ran at all, while the serial
 half ran all three tree-moving controls for the first time and finished green in
 3807 s, 2.4x inside its 150 min bound. The parallel half now runs the read-only
 controls *before* the w3 cases and keeps both statuses, so a red case can no
-longer hide them, and the case bound is 4800 s with a printed clock.
+longer hide them, and the case bound is 3600 s with a printed clock and the
+section the gate was inside when it fires.
 
 The nightly therefore runs the sweep as two jobs, not one longer one.
 `drift-controls` is the parallel half (`make test-drift-parallel`: the L14.2

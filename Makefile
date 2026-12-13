@@ -482,12 +482,13 @@ live-erased:
 
 # Every case a control runs is one whole `verify-invariants` run, so a gate that
 # stops making progress used to stop the sweep. `scripts/w3-drift-controls`
-# bounds each one (`W3_DRIFT_CASE_TIMEOUT`, 4800 s; measured 2026-12-10 at
-# 953 s on a 2-core host for a run alone after the tier-0 merge grew the gate,
-# so 900 s — the earlier bound, from a 222 s measurement — killed healthy runs
-# one minute before they finished, and the 2400 s that replaced it killed
-# `pinned-export-gap` on the runner under `-j 4` on 2026-12-12) and reports it as
-# that case's failure, naming the bound and the elapsed clock when it fires.
+# bounds each one (`W3_DRIFT_CASE_TIMEOUT`, 3600 s; the two slowest cases
+# measured 1131 s and 1150 s on a 2-core host on 2026-12-12/13, and 2400 s —
+# which had replaced the 900 s bound from a 222 s measurement — killed
+# `pinned-export-gap` on the runner under `-j 4`, so 3600 s is 3.1x a measured
+# case and clear of the point a contended run is known to reach) and reports it
+# as that case's failure, naming the bound, the elapsed clock and the section
+# the gate was inside when it fires.
 #
 # `make test` is the suite alone, which is minutes. The controls are the gate's
 # own self-tests: 23 whole `verify-invariants` runs (each ~5 min; the 15-case W3
