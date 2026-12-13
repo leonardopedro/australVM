@@ -1083,9 +1083,10 @@ let note_checked_argument_transfer (key: string) (args: Mt.mexpr list): unit =
     so this is not a semantic change. `+` deliberately keeps its call: 0x05
     doubles as the `for`-loop increment, and leaving it alone keeps that path
     unchanged. *)
-let trapping_arith_op (q: qident): [ `Sub | `Mul ] option =
+let trapping_arith_op (q: qident): [ `Add | `Sub | `Mul ] option =
   let name = qident_to_string q in
-  if ends_with name "trappingSubtract" then Some `Sub
+  if ends_with name "trappingAdd" then Some `Add
+  else if ends_with name "trappingSubtract" then Some `Sub
   else if ends_with name "trappingMultiply" then Some `Mul
   else None
 
@@ -1185,7 +1186,7 @@ let scalar_method_call q ty a b =
   if ty = MonoInteger (Signed, Width64)
      && equal_module_name (source_module_name q) BuiltIn.pervasive_module_name then
     match ident_string (original_name q) with
-    | "modularAdd" -> Some (Add (a, b))
+    | "modularAdd" -> Some (App ("__word_add64", [a; b]))
     | "modularSubtract" -> Some (App ("__word_sub64", [a; b]))
     | _ -> None
   else float_arith_call q ty a b
@@ -1379,6 +1380,7 @@ let rec convert_expr (expr: Mt.mexpr): CpsGen.cps_expr =
               | Some e -> e
               | None ->
                 (match trapping_arith_op q with
+                 | Some `Add -> Add (ca, cb)
                  | Some `Sub -> Sub (ca, cb)
                  | Some `Mul -> Mul (ca, cb)
                  | None -> App (ident_string (original_name q), [ca; cb])))
@@ -1432,6 +1434,7 @@ let rec convert_expr (expr: Mt.mexpr): CpsGen.cps_expr =
             | Some e -> e
             | None ->
               (match trapping_arith_op q with
+               | Some `Add -> Add (ca, cb)
                | Some `Sub -> Sub (ca, cb)
                | Some `Mul -> Mul (ca, cb)
                | None -> App (concrete_method_call_name id q, [ca; cb])))

@@ -353,6 +353,14 @@ fn body_binop(opcode: u8, a: i64, b: i64) -> Vec<u8> {
 }
 
 #[test]
+fn add_opcode_computes_the_sum() {
+    let cps = cps_v1_named("op_add", &body_binop(0x05, 40, 2));
+    assert_eq!(execute(compile(&cps)), 42);
+    let cps = cps_v1_named("op_add_negative", &body_binop(0x05, -40, -2));
+    assert_eq!(execute(compile(&cps)), -42);
+}
+
+#[test]
 fn sub_opcode_computes_the_difference() {
     let cps = cps_v1_named("op_sub", &body_binop(0x06, 44, 2));
     assert_eq!(execute(compile(&cps)), 42);
@@ -506,6 +514,29 @@ fn sub_opcode_traps_on_overflow() {
 fn mul_opcode_traps_on_overflow() {
     let out = run_trap_child("mul", "over");
     assert_trapped(&out, "Overflow in trappingMultiply (Int64)");
+}
+
+/// `+` is the same contract as `-`/`*`: the compiler lowers Int64 addition to
+/// this opcode since the fold loops showed every `+` in a hot loop was a call
+/// to `Austral.Pervasive::trappingAdd` (measured 2026-12-13: the list fold's
+/// 5.1M-row scan went 22.4 -> 10.3 ns/row, and Sweet is 8.7). The overflow
+/// branch is what keeps that from being a silent wrap.
+#[test]
+fn add_opcode_traps_on_overflow() {
+    let out = run_trap_child("add", "over");
+    assert_trapped(&out, "Overflow in trappingAdd (Int64)");
+}
+
+/// `modularAdd` is the *wrapping* addition (BuiltInModules' `ModularArithmetic`
+/// instance), so it must not share the trapping opcode. It lowers to the
+/// `__word_add64` intrinsic, which is a plain `iadd`.
+#[test]
+fn word_add64_wraps_where_the_add_opcode_traps() {
+    let cps = cps_v1_named(
+        "word_add64_wrap",
+        &body_call_import_2args("__word_add64", i64::MAX, 1),
+    );
+    assert_eq!(execute(compile(&cps)), i64::MIN);
 }
 
 // ── L3: checked memory ─────────────────────────────────────────────
@@ -1655,6 +1686,7 @@ fn arith_trap_child_exit() {
     let spec = std::env::var("AVM_ARITH_TRAP").expect("only meaningful as a child process");
     let (opcode, kind) = spec.split_once(':').expect("op:kind");
     let (op, name, a, b) = match (opcode, kind) {
+        ("add", "over") => (0x05, "child_add_over", i64::MAX, 1),
         ("sub", "over") => (0x06, "child_sub_over", i64::MIN, 1),
         ("mul", "over") => (0x18, "child_mul_over", i64::MAX, 2),
         other => panic!("unknown child spec {other:?}"),
@@ -2151,6 +2183,14 @@ fn modular_subtract_requires_two_operands() {
     let cps = cps_v1_sig(name, 0, 0x01, &body_call_import("__word_sub64"));
     assert!(checked(&cps, name, 0).is_null());
     assert!(last_error().contains("__word_sub64 needs exactly 2 operands"));
+}
+
+#[test]
+fn modular_add_requires_two_operands() {
+    let name = "modular_add_arity";
+    let cps = cps_v1_sig(name, 0, 0x01, &body_call_import("__word_add64"));
+    assert!(checked(&cps, name, 0).is_null());
+    assert!(last_error().contains("__word_add64 needs exactly 2 operands"));
 }
 
 // ── Function values ────────────────────────────────────────────────

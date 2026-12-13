@@ -954,6 +954,11 @@ fn check_intrinsic_arity(name: &str, arg_count: u32) -> Result<(), String> {
             "__word_sub64 needs exactly 2 operands, got {arg_count}"
         ));
     }
+    if name == "__word_add64" && arg_count != 2 {
+        return Err(format!(
+            "__word_add64 needs exactly 2 operands, got {arg_count}"
+        ));
+    }
     if let Some(op) = typed_mem_op(name) {
         let want = if op.store { 2 } else { 1 };
         if arg_count as usize != want {
@@ -1032,6 +1037,7 @@ fn emit_trapping_arith<M: Module>(
     op: char,
 ) -> Result<Value, String> {
     let (res, overflow) = match op {
+        '+' => mgr.builder.ins().sadd_overflow(a, b),
         '-' => mgr.builder.ins().ssub_overflow(a, b),
         _ => mgr.builder.ins().smul_overflow(a, b),
     };
@@ -1041,10 +1047,10 @@ fn emit_trapping_arith<M: Module>(
         .ins()
         .brif(overflow, overflow_block, &[], ok_block, &[]);
     mgr.switch_to_block(overflow_block);
-    let symbol = if op == '-' {
-        "Austral.Pervasive::trappingSubtract"
-    } else {
-        "Austral.Pervasive::trappingMultiply"
+    let symbol = match op {
+        '+' => "Austral.Pervasive::trappingAdd",
+        '-' => "Austral.Pervasive::trappingSubtract",
+        _ => "Austral.Pervasive::trappingMultiply",
     };
     let fid = declare_import(jit, symbol, 2)?;
     let fref = jit.declare_func_in_func(fid, mgr.builder.func);
@@ -1527,6 +1533,8 @@ fn emit_expr<M: Module>(
 
             if func_name == "__word_sub64" {
                 return Ok(mgr.builder.ins().isub(args[0], args[1]));
+            } else if func_name == "__word_add64" {
+                return Ok(mgr.builder.ins().iadd(args[0], args[1]));
             } else if func_name == "__slot_get" {
                 require_checked_memory("__slot_get")?;
                 // (ptr, offset) -> val
@@ -1700,7 +1708,7 @@ fn emit_expr<M: Module>(
                 caller_name,
                 module_name,
             )?;
-            Ok(mgr.builder.ins().iadd(a, b))
+            emit_trapping_arith(jit, mgr, a, b, '+')
         }
         0x06 => {
             let a = emit_expr(
@@ -2075,6 +2083,11 @@ fn emit_stmt_list<M: Module>(
                     if func_name == "__word_sub64" {
                         let diff = mgr.builder.ins().isub(args[0], args[1]);
                         mgr.emit_return(&[diff]);
+                        return Ok(());
+                    }
+                    if func_name == "__word_add64" {
+                        let sum = mgr.builder.ins().iadd(args[0], args[1]);
+                        mgr.emit_return(&[sum]);
                         return Ok(());
                     }
                     if func_name == "__sandbox_addr" {

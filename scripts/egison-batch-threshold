@@ -1,0 +1,176 @@
+#!/usr/bin/env python3
+# Part of the Austral project, under the Apache License v2.0 with LLVM Exceptions.
+# See LICENSE file for details.
+#
+# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+"""E5's batch-entry regression test: a batched row's per-operation time must
+stay under `--bound` times the comparator's median.
+
+A manifest row with an `entry_batch` runs the same operation `repeat` times
+inside one call and is recorded per operation, so what it measures is the
+operation and not the JIT round trip (about 11 us on this host, which alone is
+more than some whole workloads). This script is the check on that claim: for
+every batched row it
+
+  * runs `scripts/egison-bench`'s `measure()` over just those rows, which
+    also re-checks each entry's checksum and each batch's
+    `expected_batch == expected * repeat`, then
+  * runs the pinned comparator once per sample (`--iterations 1`, the first
+    evaluation, because a repeated in-process evaluation is served from GHC's
+    floated constant), and
+  * requires `per-operation_us < bound * comparator_us`.
+
+Exit 1 when a row misses, and name it. Without a comparator the check is an
+explained `[gap]` (exit 0) unless `--require` is given, which is what the
+reference workflow passes.
+
+Usage:
+  scripts/egison-batch-threshold [--comparator PATH] [--manifest PATH]
+                                 [--iterations N] [--samples N]
+                                 [--bound F] [--require] [--quiet]
+"""
+
+import argparse
+import importlib.machinery
+import importlib.util
+import json
+import os
+import statistics
+import subprocess
+import sys
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+DEFAULT_MANIFEST = os.path.join(ROOT, "docs", "data", "egison", "benchmark_manifest.json")
+
+
+def load_script(name, path):
+    """Load a project script (no `.py` suffix) as a module."""
+    loader = importlib.machinery.SourceFileLoader(name, path)
+    spec = importlib.util.spec_from_loader(name, loader)
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module
+
+
+bench = load_script("egison_bench", os.path.join(ROOT, "scripts", "egison-bench"))
+compare = load_script("egison_compare", os.path.join(ROOT, "scripts", "egison-compare"))
+
+
+def batched_rows(manifest):
+    """Rows that name a batched entry, with the manifest contract checked."""
+    rows = []
+    for row in manifest["workloads"]:
+        if "entry_batch" not in row:
+            continue
+        repeat = row.get("repeat")
+        if not isinstance(repeat, int) or repeat < 2:
+            print("FAIL %s: entry_batch needs repeat >= 2 (got %r)" % (row["id"], repeat))
+            return None
+        expected = row.get("expected_batch")
+        if expected != row["expected"] * repeat:
+            print(
+                "FAIL %s: expected_batch %r is not expected %r x repeat %d"
+                % (row["id"], expected, row["expected"], repeat)
+            )
+            return None
+        rows.append(row)
+    return rows
+
+
+def comparator_medians(comparator, samples, quiet):
+    """id -> median_us, one fresh process per sample (first evaluation only)."""
+    collected = {}
+    for index in range(samples):
+        result = subprocess.run(
+            [comparator, "--iterations", "1"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=1800,
+        )
+        if result.returncode != 0:
+            sys.stderr.write(result.stderr)
+            raise SystemExit(3)
+        for name, values in compare.parse_output(result.stdout).items():
+            collected.setdefault(name, []).append(values["median_us"])
+        if not quiet:
+            print("comparator sample %d/%d ran" % (index + 1, samples), file=sys.stderr)
+    return {name: statistics.median(runs) for name, runs in collected.items()}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--comparator", help="comparator binary (default: $EGISON_COMPARATOR or PATH)")
+    parser.add_argument("--manifest", default=DEFAULT_MANIFEST)
+    parser.add_argument("--iterations", type=int, default=5, help="timed calls per batched row")
+    parser.add_argument("--samples", type=int, default=3, help="comparator processes")
+    parser.add_argument("--bound", type=float, default=2.0, help="per-row ratio bound")
+    parser.add_argument("--require", action="store_true", help="a missing comparator is exit 2")
+    parser.add_argument("--quiet", action="store_true")
+    args = parser.parse_args()
+
+    with open(args.manifest, encoding="utf-8") as handle:
+        manifest = json.load(handle)
+    rows = batched_rows(manifest)
+    if rows is None:
+        return 1
+    if not rows:
+        print("[gap] E5 batch threshold: the manifest has no batched row")
+        return 0
+
+    comparator = compare.find_comparator(args.comparator)
+    if comparator is None:
+        print(
+            "[gap] E5 batch threshold: no egison-comparator on PATH, in "
+            "$EGISON_COMPARATOR, or at --comparator; build it with "
+            "`nix build .#egison-comparator`"
+        )
+        return 2 if args.require else 0
+
+    results, failures = bench.measure(rows, args.iterations)
+    if failures:
+        return 1
+    austral = {result["row"]["id"]: result for result in results}
+    sweet = comparator_medians(comparator, args.samples, args.quiet)
+
+    print("%-22s %12s %10s %10s %8s" % ("id", "per_op_us", "sweet_us", "ratio", "verdict"))
+    over = []
+    missing = []
+    for row in rows:
+        result = austral.get(row["id"])
+        reference = sweet.get(row["id"])
+        if result is None or not reference:
+            missing.append(row["id"])
+            print("%-22s %12s %10s %10s %8s" % (row["id"], "-", "-", "-", "no data"))
+            continue
+        per_op = result["median_ms"] * 1000.0
+        ratio = per_op / reference
+        verdict = "over" if ratio >= args.bound else "within"
+        if verdict == "over":
+            over.append((row["id"], ratio))
+        print(
+            "%-22s %12.3f %10.1f %9.2fx %8s"
+            % (row["id"], per_op, reference, ratio, verdict)
+        )
+    print(
+        "%d of %d batched row(s) under %.2fx%s"
+        % (
+            len(rows) - len(over) - len(missing),
+            len(rows),
+            args.bound,
+            "; over: " + ", ".join("%s %.2fx" % item for item in over) if over else "",
+        )
+    )
+    if missing:
+        print("[gap] E5 batch threshold: no comparator row for %s" % ", ".join(missing))
+    if over:
+        print(
+            "FAIL E5 batch threshold: %d row(s) at or over %.2fx: %s"
+            % (args.bound, args.bound, ", ".join("%s %.2fx" % item for item in over))
+        )
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

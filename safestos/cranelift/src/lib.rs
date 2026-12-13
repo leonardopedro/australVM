@@ -533,10 +533,10 @@ pub extern "C" fn au_free(ptr: *mut u8) {
 // Semantics mirror BuiltInModules.ml: abort on overflow / divide by zero.
 //
 // L2: each one is constant charge — one step for the one host operation,
-// charged at entry, whether or not it aborts. The CPS `-`/`*` opcodes reach
-// `trappingSubtract`/`trappingMultiply` only on the overflow branch (a call
-// step is paid at the call site), and the `+`/`/` call form pays its own call
-// step, so the charge prices the intrinsic's own work and not the caller's.
+// charged at entry, whether or not it aborts. The `+`/`-`/`*` CPS opcodes
+// reach their `trapping*` symbol only on the overflow branch (a call step is
+// paid at the call site), and the `/` call form pays its own call step, so the
+// charge prices the intrinsic's own work and not the caller's.
 fn trapping_abort(what: &str) -> ! {
     eprintln!("Austral: {what}");
     std::process::abort();

@@ -4,4 +4,5 @@ module Example.EgisonFockPairsRunner is
     function fp_poker(): Int64;
     function fp_unordered(): Int64;
     function fp_bench_wick(): Int64;
+    function fp_bench_wick_batch(): Int64;
 end module.

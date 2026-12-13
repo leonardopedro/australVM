@@ -511,6 +511,45 @@ LIST_PAIRS_FOLD_LOOP = """        if isBreadthFirst(c.strategy) then
         end if;
 """
 
+# `set_pairs` rows are the full `reps x reps` product over the representative
+# list, so its DFS order is the nested loop below and the fold walks it
+# directly: the generic `advanceRow` path pays a call, its search loop and
+# four cursor stores per row over 40k rows (measured 2026-12-13 on
+# `set_pairs_200`: 31 -> 15 ns/row). The rule's own predicates are the same
+# ones `advanceRow` applies — `set_even_pairs` admits only even values, and
+# dropping them changes both the rows and the checksum — so each binder's
+# condition is rendered against the value the loop already read.
+SET_PAIRS_FOLD_LOOP = """        if isBreadthFirst(c.strategy) then
+            while advanceRow(&!c) do
+""" + fold_row("                ", "c.left", "c.right") + """            end while;
+        else
+            var reps: Index := c.repCount;
+            var i: Index := c.position;
+            while i < reps do
+                let left: Int64 := get(c.reps, i);
+                if {left_condition} then
+                    var j: Index := 0;
+                    if i = c.position then
+                        j := c.inner;
+                    else
+                        skip;
+                    end if;
+                    while j < reps do
+                        let right: Int64 := get(c.reps, j);
+                        if {right_condition} then
+""" + fold_row("                            ", "left", "right") + """                        else
+                            skip;
+                        end if;
+                        j := j + 1;
+                    end while;
+                else
+                    skip;
+                end if;
+                i := i + 1;
+            end while;
+        end if;
+"""
+
 ADJACENT_BODY = """                let left: Int64 := get(cursor->target, i);
                 let right: Int64 := get(cursor->target, i + 1);
                 if right = (left + {offset}) then
@@ -1565,7 +1604,14 @@ def render_set(rule, module, header, params):
         bound="cursor->count = 0",
         initial_inner="0",
         body=set_body,
-        fold_loop=DEFAULT_FOLD_LOOP,
+        fold_loop=SET_PAIRS_FOLD_LOOP.format(
+            left_condition=conditions["i"]
+            .replace("get(cursor->reps, i)", "left")
+            .replace("cursor->", "c."),
+            right_condition=conditions["j"]
+            .replace("get(cursor->reps, j)", "right")
+            .replace("cursor->", "c."),
+        ),
         dfs_block=DFS_FRAMEWORK.format(
             bound="cursor->count = 0", body=set_body
         ),
