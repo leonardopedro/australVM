@@ -302,4 +302,8 @@ cell is read. It needs no compiler, and there is no `--cells` to fall back on.
   the same way: `cps2cell … x86_64-unknown-linux-gnu` captures the text on this
   host (the bridge enables Cranelift's `x86` backend for exactly that), `avm-pkg`
   signs it, and `load --exec` runs it through a wrapper that `exec`s the
-  emulator.
+  emulator. `run.sh` and `multi-cell.sh` each end with that section, so both
+  hosts' cells are demonstrated outside the gate too; they find the emulator via
+  `AVM_QEMU`, `PATH`, or the gate's `target/synth-tools` copy, print a note and
+  skip when none is available, and pick the host executor by `uname -m`
+  (`exec-image-aarch64.rs` on AArch64) rather than assuming x86_64.

@@ -108,16 +108,41 @@ aum_file() { case $1 in
   not) echo Not.aum ;; and) echo And.aum ;; multilet) echo MultiLet.aum ;;
   neg) echo Neg.aum ;; precedence) echo Precedence.aum ;;
 esac; }
-# The value `main` must return. Int64/Bool are read from `rax=`; Float64 is
-# carried as its IEEE bit pattern in the same word under the engine's
-# one-word ABI, so the executor also prints `f64_bits=` and float is checked
-# there.
+# The value `main` must return. Float64 is carried as its IEEE bit pattern in
+# the same one-word ABI as an Int64, so `expected_word` below packs it.
 expected() { case $1 in
   arith) echo 20 ;; apply) echo 42 ;; bool) echo 1 ;; let) echo 42 ;;
   version) echo 212 ;; sub) echo 6 ;; mul) echo 42 ;; nested) echo 7 ;;
   not) echo 0 ;; and) echo 1 ;; multilet) echo 3 ;; neg) echo -2 ;;
   float) echo 3.75 ;;
 esac; }
+# The one word the ABI carries (`x0=` on AArch64, `rax=` on x86_64). A Float64
+# result *is* its IEEE bit pattern in that word, so the float case compares the
+# packed bits rather than a decimal reading (each executor prints `f64_bits=`
+# differently — hex on one, decimal on the other).
+word_of() { # the report's one-word ABI value: `x0=` on AArch64, `rax=` on x86_64
+  printf '%s' "$1" | sed -n 's/.*"stdout":"\([^"]*\)\(x0\|rax\)=\(-\{0,1\}[0-9]*\).*/\3/p'
+}
+expected_word() { # name
+  if [ "$1" = float ]; then
+    python3 -c 'import struct,sys;print(int.from_bytes(struct.pack("<d", float(sys.argv[1])), "little"))' \
+      "$(expected "$1")"
+  else
+    expected "$1"
+  fi
+}
+
+# The helper addresses the loader patches call sites with. `exec-image.rs` kept
+# its first five offsets, and every comparison sits at the same address as on
+# AArch64, so one list serves both hosts.
+resolve_args=(
+  --resolve 'Austral.Pervasive::trappingAdd=0x20000000'
+  --resolve 'Austral.Pervasive::trappingMultiply=0x20000010'
+  --resolve 'au_fadd=0x20000020' --resolve 'au_fsub=0x20000040'
+  --resolve 'au_fmul=0x20000060' --resolve 'au_fdiv=0x20000080'
+  --resolve 'au_f64_add=0x20000020' --resolve 'au_f64_subtract=0x20000040'
+  --resolve 'au_f64_multiply=0x20000060' --resolve 'au_f64_divide=0x20000080'
+)
 
 # The digests come before the gate on purpose: when the pinned translator's
 # encoding moves, the batch reports every pair as different and this table is
@@ -237,31 +262,92 @@ done
 echo "  [ok] all ${#names[@]} cells hydrated byte-identically"
 
 echo "== execution (avm-pkg load --exec: gate, relocate, sandbox, call main)"
-rustc -O -o "$WORK/exec-image" "$DIR/exec-image.rs"
+# The executor is per-architecture; the two files map the same stub names, and
+# the arithmetic offsets this script resolves are identical in both tables, so
+# one resolve list serves either host.
+case $(uname -m) in
+  x86_64) EXEC_SRC=exec-image.rs ;;
+  aarch64|arm64) EXEC_SRC=exec-image-aarch64.rs ;;
+  *) echo "run.sh: no executor for $(uname -m)" >&2; exit 1 ;;
+esac
+rustc -O -o "$WORK/exec-image" "$DIR/$EXEC_SRC"
 for name in "${names[@]}"; do
   win=$(expected "$name")
   report=$("$AVM_PKG" --store "$STORE" load "$WORK/cells/$name.avm" \
-    --policy "$POLICY" --base 0x10000000 \
-    --resolve 'Austral.Pervasive::trappingAdd=0x20000000' \
-    --resolve 'Austral.Pervasive::trappingMultiply=0x20000010' \
-    --resolve 'au_fadd=0x20000020' --resolve 'au_fsub=0x20000040' \
-    --resolve 'au_fmul=0x20000060' --resolve 'au_fdiv=0x20000080' \
-    --resolve 'au_f64_add=0x20000020' --resolve 'au_f64_subtract=0x20000040' \
-    --resolve 'au_f64_multiply=0x20000060' --resolve 'au_f64_divide=0x20000080' \
+    --policy "$POLICY" --base 0x10000000 "${resolve_args[@]}" \
     --exec "$WORK/exec-image")
-  if [ "$name" = float ]; then
-    got=$(printf '%s' "$report" | grep -o 'f64_bits=[0-9.eE+-]*' | cut -d= -f2)
-  else
-    got=$(printf '%s' "$report" | sed -n 's/.*"stdout":"rax=\(-\{0,1\}[0-9]*\) f64_bits=.*/\1/p')
-  fi
+  want=$(expected_word "$name")
+  got=$(word_of "$report")
   [ -n "$got" ] || { echo "run.sh: $name produced no value in: $report" >&2; exit 1; }
-  if [ "$got" != "$win" ]; then
-    echo "  [fail] $name executed to $got, Nix value is $win" >&2
+  if [ "$got" != "$want" ]; then
+    echo "  [fail] $name executed to $got, Nix value is $win ($want as a word)" >&2
     printf '%s\n' "$report" >&2
     exit 1
   fi
-  echo "  [ok]   $name executes to $got"
+  if [ "$name" = float ]; then
+    echo "  [ok]   $name executes to $got (the bits of $win)"
+  else
+    echo "  [ok]   $name executes to $got"
+  fi
 done
+
+echo "== x86_64 execution (the same pairs, captured for the other host)"
+# `cps2cell <in> <out> x86_64-unknown-linux-gnu` captures text for the other
+# architecture, so these are real x86_64 cells; only the run needs an emulator.
+# The executor is linked statically because this host has no x86_64 libc.
+QEMU=${AVM_QEMU:-$(command -v qemu-x86_64 || true)}
+if [ -z "$QEMU" ] && [ -x "$ROOT/../unfer/target/synth-tools/qemu-user/usr/bin/qemu-x86_64" ]; then
+  QEMU=$ROOT/../unfer/target/synth-tools/qemu-user/usr/bin/qemu-x86_64
+fi
+if [ -z "$QEMU" ]; then
+  echo "  note: no qemu-x86_64, so the x86_64 half is unmeasured here."
+  echo "        (set AVM_QEMU, or run scripts/check-synthesis-verify in ../unfer,"
+  echo "         which provisions one under target/synth-tools.)"
+elif ! rustc --target x86_64-unknown-linux-musl -O -C linker=rust-lld \
+    -C link-self-contained=yes -o "$WORK/exec-image-x86_64" \
+    "$DIR/exec-image.rs" 2>"$WORK/x86-exec.err"; then
+  echo "  note: no static x86_64 build of the executor; the x86_64 half is unmeasured."
+  echo "        (\`rustup target add x86_64-unknown-linux-musl\` installs the std it needs.)"
+else
+  # `load --exec` spawns the program it is given, so the wrapper is what puts the
+  # emulator in front of the x86_64 executor.
+  printf '#!/bin/sh\nexec %s %s "$@"\n' "$QEMU" "$WORK/exec-image-x86_64" \
+    > "$WORK/exec-x86_64.sh"
+  chmod +x "$WORK/exec-x86_64.sh"
+  mkdir -p "$WORK/x86_64"
+  for name in "${names[@]}"; do
+    cps=$WORK/x86_64/$name.cps
+    "$AVM_AUSTRAL" compile "$DIR/$(aum_file "$name")" \
+      --target-type=c --no-entrypoint --output="$WORK/x86_64/$name.c" \
+      --use-cps-jit --allow-all --emit-cps="$cps" >/dev/null 2>&1
+    if ! "$AVM_CPS2CELL" "$cps" "$WORK/x86_64/$name.avce" \
+        x86_64-unknown-linux-gnu 2>"$WORK/x86_64/$name.err"; then
+      echo "  note: cps2cell cannot capture x86_64 ($(cat "$WORK/x86_64/$name.err")):"
+      echo "        build the bridge with cranelift-codegen's \`x86\` feature; the"
+      echo "        x86_64 half is unmeasured."
+      break
+    fi
+    # The derivation id the plan resolves, so the x86_64 cell is the same
+    # derivation as its host counterpart rather than a second identity.
+    drv=$("$AVM_PKG" drv-hash "$plan" "$name" |
+      sed -n 's/.*"target":"\([0-9a-f]\{64\}\)".*/\1/p')
+    [ -n "$drv" ] || { echo "run.sh: no derivation id for $name" >&2; exit 1; }
+    "$AVM_PKG" --store "$STORE" build "$WORK/x86_64/$name.avce" \
+      --drv "$drv" --name "$name" --version 1.0.0 --sign "$SEED" \
+      -o "$WORK/x86_64/$name.avm" >/dev/null
+    report=$("$AVM_PKG" --store "$STORE" load "$WORK/x86_64/$name.avm" \
+      --policy "$POLICY" --base 0x10000000 "${resolve_args[@]}" \
+      --exec "$WORK/exec-x86_64.sh")
+    got=$(word_of "$report")
+    [ -n "$got" ] || { echo "run.sh: $name produced no value in: $report" >&2; exit 1; }
+    if [ "$got" != "$(expected_word "$name")" ]; then
+      echo "  [fail] $name executed to $got on x86_64, Nix value is $(expected "$name")" >&2
+      printf '%s\n' "$report" >&2
+      exit 1
+    fi
+    echo "  [ok]   $name executes to $got (x86_64 cell, under qemu)"
+  done
+fi
 
 echo
 echo "store: $STORE   plan: $plan   cells: $WORK/cells"

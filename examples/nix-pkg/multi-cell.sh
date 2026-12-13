@@ -70,6 +70,11 @@ PROVIDER_BASE=0x11000000
 # The provider's `x * 2` calls the Pervasive helper; the owner cell's import
 # of `double` is resolved by the provider, not by the runtime.
 RESOLVE_MUL='Austral.Pervasive::trappingMultiply=0x20000010'
+# The one word the ABI carries (`x0=` on AArch64, `rax=` on x86_64); the value
+# is the same word on both hosts, only its register name differs.
+word_of() { # the report's one-word ABI value: `x0=` on AArch64, `rax=` on x86_64
+  printf '%s' "$1" | sed -n 's/.*"stdout":"\([^"]*\)\(x0\|rax\)=\(-\{0,1\}[0-9]*\).*/\3/p'
+}
 
 export LD_LIBRARY_PATH=$ROOT/safestos/cranelift/target/release${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
 export AVM_CPS2CELL
@@ -117,7 +122,15 @@ MATH_DRV=$(printf '%s' "$math_out" | sed -n 's/.*"drv_hash":"\([0-9a-f]\{64\}\)"
   -o "$WORK/app.avm" >/dev/null
 echo "  [ok] mathlib.avm (provider) and app.avm (owner)"
 
-rustc -O -o "$WORK/exec-image" "$DIR/exec-image.rs"
+# The executor is per-architecture: the two files map the same stub names, and
+# the offsets this script resolves (the five arithmetic helpers) are identical
+# in both tables, so one resolve list serves either host.
+case $(uname -m) in
+  x86_64) EXEC_SRC=exec-image.rs ;;
+  aarch64|arm64) EXEC_SRC=exec-image-aarch64.rs ;;
+  *) echo "multi-cell.sh: no executor for $(uname -m)" >&2; exit 1 ;;
+esac
+rustc -O -o "$WORK/exec-image" "$DIR/$EXEC_SRC"
 
 echo "== negative control (the owner alone must not link)"
 set +e
@@ -142,7 +155,7 @@ report=$("$AVM_PKG" --store "$STORE" load "$WORK/app.avm" \
   --key "$KEY" \
   --resolve "$RESOLVE_MUL" \
   --exec "$WORK/exec-image")
-got=$(printf '%s' "$report" | sed -n 's/.*"stdout":"rax=\(-\{0,1\}[0-9]*\) f64_bits=.*/\1/p')
+got=$(word_of "$report")
 [ -n "$got" ] || { echo "multi-cell.sh: no value in: $report" >&2; exit 1; }
 if [ "$got" != 84 ]; then
   echo "  [fail] owner calls provider's double(42) and should get 84, got $got" >&2
@@ -277,7 +290,7 @@ cb=$("$AVM_PKG" --store "$STORE" load "$CB/callback.avm" \
   --plan "$CB/plan.json" --for callback --key "$KEY" \
   --resolve 'Austral.Pervasive::trappingAdd=0x20000000' \
   --exec "$WORK/exec-image")
-cb_got=$(printf '%s' "$cb" | sed -n 's/.*"stdout":"rax=\(-\{0,1\}[0-9]*\) f64_bits=.*/\1/p')
+cb_got=$(word_of "$cb")
 [ -n "$cb_got" ] || { echo "multi-cell.sh: no value in: $cb" >&2; exit 1; }
 if [ "$cb_got" != 53 ]; then
   echo "  [fail] tick(42)=52 in the owner and +1 in the provider should be 53, got $cb_got" >&2
@@ -285,6 +298,94 @@ if [ "$cb_got" != 53 ]; then
   exit 1
 fi
 echo "  [ok] provider's compute(42) called owner's tick and returned 53"
+
+# ── x86_64: the same two linked images, captured for the other host ───────
+#
+# `cps2cell <in> <out> x86_64-unknown-linux-gnu` captures the text for the other
+# architecture, so the linking question (does the owner's import of `double`
+# resolve to the provider's image?) is asked of real x86_64 cells; only the run
+# needs an emulator. The plan gets its own names because the store resolves a
+# provider *by derivation id*: reusing `mathlib` would hand the loader the host
+# cell that already holds that id.
+QEMU=${AVM_QEMU:-$(command -v qemu-x86_64 || true)}
+if [ -z "$QEMU" ] && [ -x "$ROOT/../unfer/target/synth-tools/qemu-user/usr/bin/qemu-x86_64" ]; then
+  QEMU=$ROOT/../unfer/target/synth-tools/qemu-user/usr/bin/qemu-x86_64
+fi
+echo "== x86_64 execution (owner + provider captured for the other host)"
+if [ -z "$QEMU" ]; then
+  echo "  note: no qemu-x86_64, so the x86_64 half is unmeasured here."
+  echo "        (set AVM_QEMU, or run scripts/check-synthesis-verify in ../unfer,"
+  echo "         which provisions one under target/synth-tools.)"
+elif ! rustc --target x86_64-unknown-linux-musl -O -C linker=rust-lld \
+    -C link-self-contained=yes -o "$WORK/exec-image-x86_64" \
+    "$DIR/exec-image.rs" 2>"$WORK/x86-exec.err"; then
+  echo "  note: no static x86_64 build of the executor; the x86_64 half is unmeasured."
+  echo "        (\`rustup target add x86_64-unknown-linux-musl\` installs the std it needs.)"
+else
+  printf '#!/bin/sh\nexec %s %s "$@"\n' "$QEMU" "$WORK/exec-image-x86_64" \
+    > "$WORK/exec-x86_64.sh"
+  chmod +x "$WORK/exec-x86_64.sh"
+  X86=$WORK/x86_64
+  mkdir -p "$X86"
+  # `sources` are carried over unchanged: only the names differ, so the x86_64
+  # derivations are separate ids over the same inputs.
+  sed -e 's/"mathlib"/"mathlib-x86_64"/' -e 's/"doubleapp"/"doubleapp-x86_64"/' \
+    "$WORK/plan.json" > "$X86/plan.json"
+  if ! "$AVM_CPS2CELL" "$WORK/math.cps" "$X86/math.avce" x86_64-unknown-linux-gnu 2>"$X86/math.err" ||
+     ! "$AVM_CPS2CELL" "$WORK/app.cps" "$X86/app.avce" x86_64-unknown-linux-gnu 2>"$X86/app.err"; then
+    echo "  note: cps2cell cannot capture x86_64 ($(cat "$X86/math.err" "$X86/app.err")):"
+    echo "        build the bridge with cranelift-codegen's \`x86\` feature; the x86_64"
+    echo "        half is unmeasured."
+  else
+    "$AVM_PKG" --store "$STORE" build "$X86/math.avce" \
+      --plan "$X86/plan.json" --for mathlib-x86_64 --sign "$SEED" \
+      -o "$X86/mathlib.avm" >/dev/null
+    "$AVM_PKG" --store "$STORE" build "$X86/app.avce" \
+      --plan "$X86/plan.json" --for doubleapp-x86_64 --sign "$SEED" \
+      -o "$X86/app.avm" >/dev/null
+    report=$("$AVM_PKG" --store "$STORE" load "$X86/app.avm" \
+      --policy "$POLICY" --base "$BASE" \
+      --plan "$X86/plan.json" --for doubleapp-x86_64 \
+      --key "$KEY" --resolve "$RESOLVE_MUL" \
+      --exec "$WORK/exec-x86_64.sh")
+    got=$(word_of "$report")
+    [ -n "$got" ] || { echo "multi-cell.sh: no value in: $report" >&2; exit 1; }
+    if [ "$got" != 84 ]; then
+      echo "  [fail] the x86_64 owner's double(42) should return 84, got $got" >&2
+      printf '%s\n' "$report" >&2
+      exit 1
+    fi
+    printf '%s' "$report" | grep -q "\"base\":\"$PROVIDER_BASE\"" ||
+      { echo "  [fail] the x86_64 provider was not linked at $PROVIDER_BASE: $report" >&2; exit 1; }
+    echo "  [ok] x86_64 cells: double(42) resolved in the provider image and returned 84"
+
+    sed -e 's/"wave"/"wave-x86_64"/' -e 's/"callback"/"callback-x86_64"/' \
+      "$CB/plan.json" > "$X86/cb-plan.json"
+    if ! "$AVM_CPS2CELL" "$CB/wave.cps" "$X86/wave.avce" x86_64-unknown-linux-gnu 2>"$X86/wave.err" ||
+       ! "$AVM_CPS2CELL" "$CB/owner.cps" "$X86/owner.avce" x86_64-unknown-linux-gnu 2>"$X86/owner.err"; then
+      echo "  note: cps2cell cannot capture the callback pair for x86_64; unmeasured."
+    else
+      "$AVM_PKG" --store "$STORE" build "$X86/wave.avce" \
+        --plan "$X86/cb-plan.json" --for wave-x86_64 --sign "$SEED" \
+        -o "$X86/wave.avm" >/dev/null
+      "$AVM_PKG" --store "$STORE" build "$X86/owner.avce" \
+        --plan "$X86/cb-plan.json" --for callback-x86_64 --sign "$SEED" \
+        -o "$X86/callback.avm" >/dev/null
+      cb=$("$AVM_PKG" --store "$STORE" load "$X86/callback.avm" \
+        --policy "$POLICY" --base "$BASE" \
+        --plan "$X86/cb-plan.json" --for callback-x86_64 --key "$KEY" \
+        --resolve 'Austral.Pervasive::trappingAdd=0x20000000' \
+        --exec "$WORK/exec-x86_64.sh")
+      cb_got=$(word_of "$cb")
+      if [ "$cb_got" != 53 ]; then
+        echo "  [fail] the x86_64 callback should return 53, got ${cb_got:-nothing}" >&2
+        printf '%s\n' "$cb" >&2
+        exit 1
+      fi
+      echo "  [ok] x86_64 callback: provider's compute(42) called the owner's tick and returned 53"
+    fi
+  fi
+fi
 
 echo
 echo "store: $STORE   cells: $WORK/{mathlib,app}.avm and $CB/{wave,callback}.avm"
