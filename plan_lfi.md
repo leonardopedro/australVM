@@ -336,11 +336,30 @@ device), and reconciled with
     description is refused; an unknown tag is refused), 14 tests in the suite;
     `tests/modhost_cli.rs` runs the real binary with `--ring-page` and reads the
     8 x 512 page, so the pump's empty path runs in that test. **Not measured end
-    to end:** no module has pushed a tree through the host's page, because an
-    Austral entrypoint takes a `RootCapability` or nothing — the four words the
-    handoff appends are reachable only from a synthesized CPS module, and the
-    CLI fixture returns the generation instead of writing a frame. That is the
-    next unit, and the plan states it rather than claiming the run.
+    to end:** no module has pushed a tree through the host's page. A probe on
+    2026-12-14 measured why, and the answer is two walls, not one:
+    - *The handoff words reach no Austral entry.* An entrypoint takes a
+      `RootCapability` or nothing (`lib/Entrypoint.ml`), so the four words
+      `--ring-page` appends are reachable only from a synthesized CPS module.
+      A runtime symbol would carry the page instead (`au_ring_page`, set by
+      `hand_ring_page`), and the lowering needs an arm for it because `@embed`
+      becomes `0` under CPS (`lib/CpsGen.ml`'s `MEmbed` arm) — that half is
+      small and unbuilt, not blocked.
+    - *The frame writer is C-only, and that is the wall.* `Ring.pushDescribe`
+      writes byte-precise frames with `store` on a `Pointer[Nat8]`, and the CPS
+      path's store is opcode 0x30, **one 8-byte word per call** (`Memory.load`
+      is likewise "one word per call"); the casts the writer relies on
+      (`(uint64_t)($1)`, `(size_t)($1)`) have no CPS arm and fall to an
+      `__embed` the JIT cannot resolve. A probe module compiled for the JIT
+      therefore compiled, then failed to link (`can't resolve symbol
+      __embed$1`), which is what `034-lfi-ring/003-push-a-tree` never sees: that
+      suite compiles with `--target-type=c`, where the same code is byte-exact.
+      Closing it means byte-width stores in the CPS ISA — a new opcode with the
+      encdec table, the CLIF model and the ISA census that every opcode carries
+      (`scripts/isa-encdec`, `mm0/isa.mm0`, `scripts/isa-census`) — or a frame
+      grammar whose words can be written 8 bytes at a time. The plan states
+      that rather than claiming the run; the probe was reverted, and the tree
+      carries no dead `au_ring_page`.
   - **L12 (stages A–B executed 2026-12-05; C.1–C.3 built 2026-12-06; C.3's latency, throughput, worker footprint, compositor present-loop cadence, warm-worker split and reset path measured 2026-12-06 on one adapter, Adreno X1-85; preemption and a vendor-triggered loss stay gaps, measured):** GPU access from a
     sandboxed module — a validated batch (WGSL artifact digest + buffer words +
     dispatch shape) over L9's `Message`, admitted by `safestos/gpu`'s existing
