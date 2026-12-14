@@ -4988,8 +4988,12 @@ check "LFI: the loader admits a .avm cell through lfi-verify before relocating i
         && grep -q 'copied from x{origin} at offset' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
         && grep -q 'fn effect(word: u32) -> Option<Effect>' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
         && grep -q 'type Provenance = \[Option<(usize, usize)>; 32\]' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
-        && grep -q 'fn merge(a: Provenance, b: Provenance) -> Provenance' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
-        && grep -q 'fn transfer(word: u32, at: usize, mut state: Provenance) -> Provenance' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'fn merge(a: State, b: State) -> State' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'fn transfer(word: u32, at: usize, mut state: State) -> State' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'fn a_spilled_copy_of_the_arena_base_is_refused' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'fn a_moved_stack_pointer_ends_the_tracked_slots' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q '"branch-through-a-spilled-arena-base"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q '"branch-through-a-spilled-other-register"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
         && grep -q 'states\[successor\] = Some(merged)' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
         && grep -q '"branch-through-arena-base"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
         && grep -q '"branch-through-platform-register"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
@@ -5009,7 +5013,7 @@ check "LFI: the loader admits a .avm cell through lfi-verify before relocating i
         && test -x '$repo_root/scripts/lfi-aarch64-crosscheck' \
         && test -x '$repo_root/scripts/lfi-acceptance' \
         && test -x '$repo_root/scripts/l4-copy-drift-control' \
-        && grep -qF 'state = [None; 32]; // l4-copy-control: the pass carries nothing' '$repo_root/scripts/l4-copy-drift-control' \
+        && grep -qF 'state = State::empty(); // l4-copy-control: the pass carries nothing' '$repo_root/scripts/l4-copy-drift-control' \
         && grep -qF '[FAIL] LFI: an independent AArch64 disassembly agrees with the scan (L4)' '$repo_root/scripts/l4-copy-drift-control' \
         && test -f '$repo_root/examples/lfi-acceptance/Workload.aum' \
         && test -f '$repo_root/examples/lfi-acceptance/Denied.aum' \

@@ -190,6 +190,26 @@ disassemble() {
                 else delete copy[dst]
                 tracked = 1
             }
+            # A spill is the other way a copied value outlives its register, and
+            # the scan follows it: `str` writes the `sp`-relative slot at that
+            # offset and `ldr` reads it back (the unscaled `stur`/`ldur` pair
+            # too). Only a base that prints as `sp` names a slot; any other store
+            # or load is untracked below, which ends what this side knew.
+            if ((m == "str" || m == "stur" || m == "ldr" || m == "ldur") &&
+                ($(k + 2) == "[sp," || $(k + 2) == "[sp]")) {
+                reg = $(k + 1); sub(/,/, "", reg)
+                off = ($(k + 2) == "[sp]") ? "0" : $(k + 3)
+                sub(/\]/, "", off)
+                if (m == "str" || m == "stur") {
+                    if (reg in copy) spill[off] = copy[reg]
+                    else delete spill[off]
+                } else if (off in spill) {
+                    copy[reg] = spill[off]
+                } else {
+                    delete copy[reg]
+                }
+                tracked = 1
+            }
             # A direct branch prints its target as a bare hex operand
             # (`b 0x44`, `cbz x0, 0x8c`, `b.eq 0x84  // b.none`). The first
             # such operand after the mnemonic, before any `//` comment, is the
@@ -200,7 +220,10 @@ disassemble() {
             # keeps the map across the branch word too (the join itself is
             # read in listing order; see the one-path-only fixture).
             if (is_branch) tracked = 1
-            if (!tracked) for (r in copy) delete copy[r]
+            if (!tracked) {
+                for (r in copy) delete copy[r]
+                for (s in spill) delete spill[s]
+            }
             if (is_branch) {
                 target = ""
                 for (j = k + 1; j <= NF; j++) {

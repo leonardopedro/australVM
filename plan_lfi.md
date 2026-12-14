@@ -1187,18 +1187,50 @@ Done (elevated, 2026-12-05):
   barrier/immediate words and the branch targets are read the same way by an
   independent decoder; it does not prove the mask exhaustive over every
   system-register encoding.
+- **L4 (a spill is followed too, 2026-12-14):** the copy pass tracked
+  registers only, so the classic spill laundered a copy past it:
+  `mov x5, x21; str x5, [sp, #16]; ldr x9, [sp, #16]; br x9` was admitted. The
+  dataflow state is now `State { regs, stack }` (`verify.rs`): `effect` decodes
+  `str`/`ldr` of a 64-bit register through `sp` (unsigned offset,
+  `imm12 * 8`) and the unscaled `stur`/`ldur` (`simm9`); a store records what
+  the stored register held in the slot at that offset, and a load from the
+  *same* offset reads that fact back — so the branch through the reload is
+  refused with `copied from x21`, exactly like the `mov` chain. A store of a
+  register with no provenance overwrites the slot's fact instead of leaving an
+  older one there, any store or load the pass does not decode still clears the
+  whole state, slots included (a base other than `sp` could name the same bytes
+  by an address the pass cannot follow), and so does a write to `sp` itself —
+  the slots are offsets from the value the store was made through. The 64-slot
+  table is hashed and answers only a load that names the slot's offset exactly,
+  so two offsets that collide can only drop a fact, never attribute one slot's
+  value to another. Measured:
+  `verify.rs::a_spilled_copy_of_the_arena_base_is_refused` (both addressing
+  forms), `a_reload_from_another_slot_is_not_attributed`,
+  `a_moved_stack_pointer_ends_the_tracked_slots` and
+  `a_store_through_another_base_ends_the_tracked_slots`; `lfi-verify
+  --selftest` holds **28 cases (9 admitted, 19 refused)** with the two fixtures
+  `branch-through-a-spilled-arena-base` (refused) and
+  `branch-through-a-spilled-other-register` (admitted); and
+  `scripts/lfi-aarch64-crosscheck`'s own disassembler follows the same spill —
+  **compared=25 clean=10 forbidden=13 leaves=2** — with the tree's four
+  aarch64 real cells still clean. The crosscheck half is the measurement: an
+  independent decoder that did not follow the spill would call the refused
+  fixture clean, and the comparison fails on that disagreement.
 - Not claimed: property 5 does not trace a value through the words it does not
   model. The register bound refuses `x18` and `x21` by name, and the copy pass
   is now a must-analysis over the control-flow graph — a `mov` chain survives
   a branch target when every path agrees and is dropped where two arms do not
   (`a_copy_chain_survives_a_branch_target`) — so `mov x9, x21; br x9` and a
-  copy that crosses a branch are both refused. But a cell that spills the value
-  (`str`/`ldr`), passes it through an instruction the pass does not decode
-  (which clears the state, pinned by
-  `a_copy_chain_ends_at_an_undecoded_word`), or loads the base from its own
-  data, branches through a register the decode cannot attribute and is
-  admitted. The pass refuses only what the graph proves about *registers*; it
-  is not a memory model, so a store and a later load are not connected. What
+  copy that crosses a branch are both refused, and a spill through `sp` is
+  followed (the bullet above). What stays outside the pass: a value spilled
+  through a computed base (`str x5, [x0]`, or an address built from `sp` but
+  not written as `[sp, #imm]`), a value passed through an instruction the pass
+  does not decode (which clears the state, pinned by
+  `a_copy_chain_ends_at_an_undecoded_word`), and a base loaded from the cell's
+  own data — a branch through a register whose origin the decode cannot name
+  is admitted. The pass refuses only what the graph proves about *registers and
+  the slots it models*; it is not a memory model, so a store it cannot
+  attribute is not connected to a later load. What
   bounds those is the rest of the tier: the text carries no
   supervisor call (property 4, every byte of it), every entry is a `bti c`
   landing pad (property 1), a cell has no capability that computes another
@@ -1212,17 +1244,18 @@ Done (elevated, 2026-12-05):
   rather than a word it never read. That is the argument, not a decode, and the
   plan states it as such.
 Blocked:
-- Register-indirect branches (`br`/`blr`) are not tracked *through memory*, per
-  “Not claimed” above: the two registers whose contents this tree defines are
-  refused by name, the value's provenance is followed through `mov` copies
-  across branch targets (a must-analysis that intersects at joins), and a word
-  the pass does not decode clears the state rather than guess. Closing the rest
-  needs a memory model the pass does not have — a `str`/`ldr` pair with its
-  addressing arithmetic, plus enough aliasing to say the spill is the same
-  value — or a feature the cell format does not carry (a per-word target-free
+- Register-indirect branches (`br`/`blr`) are not tracked through memory *in
+  general*, per “Not claimed” above: the two registers whose contents this tree
+  defines are refused by name, the value's provenance is followed through `mov`
+  copies across branch targets (a must-analysis that intersects at joins), and
+  since 2026-12-14 through the `sp`-relative spill/fill pair — the shape a
+  register allocator emits — so the common half of the memory case is closed.
+  What a store through a computed base leaves is still open, and closing it
+  needs a memory model the pass does not have — an arbitrary address computing
+  an arbitrary slot, plus enough aliasing to say two addresses name the same
+  bytes — or a feature the cell format does not carry (a per-word target-free
   guarantee, e.g. hardware BTI on every byte or a sandbox that faults a branch
-  outside `PROT_BTI`-mapped text). The control-flow half of the old gap is
-  closed; the memory half is not.
+  outside `PROT_BTI`-mapped text).
 
 ### L5 — LFI register/ABI adaptation (started)
 **Decision (2026-12-03): neither A nor B as stated — use Cranelift's own

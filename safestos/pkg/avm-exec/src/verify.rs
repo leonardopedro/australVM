@@ -256,16 +256,16 @@ fn forbid_supervisor_calls(view: &CellView<'_>, arch: &str) -> Result<(), String
                     }
                 })
                 .collect();
-            // `states[i]` is the provenance entering word `i`; `None` is "no
-            // path on this graph has reached it yet". Every entry is seeded
-            // with the empty state, because a function may be called from
-            // anywhere and starts with nothing proven.
-            let mut states: Vec<Option<Provenance>> = vec![None; words.len()];
+            // `states[i]` is the state entering word `i`; `None` is "no path on
+            // this graph has reached it yet". Every entry is seeded with the
+            // empty state, because a function may be called from anywhere and
+            // starts with nothing proven.
+            let mut states: Vec<Option<State>> = vec![None; words.len()];
             let mut work: std::collections::VecDeque<usize> = std::collections::VecDeque::new();
             for symdef in &view.symdefs {
                 let at = symdef.offset as usize;
                 if at < code.len() && at % 4 == 0 && states[at / 4].is_none() {
-                    states[at / 4] = Some([None; 32]);
+                    states[at / 4] = Some(State::empty());
                     work.push_back(at / 4);
                 }
             }
@@ -387,9 +387,11 @@ fn forbid_supervisor_calls(view: &CellView<'_>, arch: &str) -> Result<(), String
                         }
                         // A copy of one of those registers carries the same
                         // address, so the provenance entering this word is
-                        // read here too.
-                        let provenance = states[index].unwrap_or([None; 32]);
-                        if let Some((origin, copied_at)) = provenance[register as usize] {
+                        // read here too — through a spill and a reload as well
+                        // as through a `mov` chain.
+                        let provenance =
+                            states[index].unwrap_or(State::empty()).regs[register as usize];
+                        if let Some((origin, copied_at)) = provenance {
                             let why = named_register(origin as u32).unwrap_or("a named register");
                             return Err(refuse(format!(
                                 "{} contains `{form} x{register}` at offset {offset}: x{register} was copied from x{origin} at offset {copied_at} ({why}), so the branch targets an address this scan never admitted",
@@ -471,14 +473,54 @@ fn named_register(register: u32) -> Option<&'static str> {
 /// known to hold a named register", which admits the branch.
 type Provenance = [Option<(usize, usize)>; 32];
 
-/// Join two provenances where two control-flow paths meet: keep only the
-/// entries both agree on, which is what makes the branch check a must-analysis
-/// instead of a guess about which path ran.
-fn merge(a: Provenance, b: Provenance) -> Provenance {
-    let mut out = [None; 32];
+/// The stack slots a `str` whose base is `sp` has written, as
+/// `(offset, origin, first copy)`. A spill is the one way a copied value
+/// outlives the register it was copied into, so a `ldr` from the same offset
+/// reads the fact back. The table is small and hashed rather than keyed by
+/// every offset a frame could name, because one state is carried per word of
+/// the graph; a slot only answers a load that names its offset *exactly*, so
+/// two offsets that collide can only drop a fact (the load is then unattributed
+/// and admitted), never attribute one slot's value to another.
+const STACK_SLOTS: usize = 64;
+
+/// The whole must-analysis state at one word: what the registers hold and what
+/// the `sp`-relative slots hold.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct State {
+    regs: Provenance,
+    stack: [Option<(i64, usize, usize)>; STACK_SLOTS],
+}
+
+impl State {
+    /// Nothing is known: every register and every slot is unattributed.
+    fn empty() -> State {
+        State {
+            regs: [None; 32],
+            stack: [None; STACK_SLOTS],
+        }
+    }
+}
+
+/// The bucket a `sp`-relative byte offset hashes to. Spills sit within a few
+/// hundred bytes of each other, and `STACK_SLOTS` buckets cover 512 bytes of
+/// offsets, so a collision needs two slots a whole 512 bytes apart.
+fn stack_slot(offset: i64) -> usize {
+    ((offset >> 3).rem_euclid(STACK_SLOTS as i64)) as usize
+}
+
+/// Join two states where two control-flow paths meet: keep only the entries
+/// both agree on, which is what makes the branch check a must-analysis instead
+/// of a guess about which path ran.
+fn merge(a: State, b: State) -> State {
+    let mut out = State::empty();
     for register in 0..32 {
-        if a[register].is_some() && a[register] == b[register] {
-            out[register] = a[register];
+        if a.regs[register].is_some() && a.regs[register] == b.regs[register] {
+            out.regs[register] = a.regs[register];
+        }
+    }
+    for slot in 0..STACK_SLOTS {
+        if a.stack[slot].is_some() && a.stack[slot] == b.stack[slot] {
+            out.stack[slot] = a.stack[slot];
         }
     }
     out
@@ -487,18 +529,44 @@ fn merge(a: Provenance, b: Provenance) -> Provenance {
 /// Apply one word to the state entering it. A word the pass does not decode
 /// clears the state rather than keep a copy alive across an instruction that
 /// may have overwritten it — the pass refuses only what it can prove.
-fn transfer(word: u32, at: usize, mut state: Provenance) -> Provenance {
+fn transfer(word: u32, at: usize, mut state: State) -> State {
     match effect(word) {
         Some(Effect::Copy { dst, src }) => {
-            state[dst] = if named_register(src as u32).is_some() {
+            state.regs[dst] = if named_register(src as u32).is_some() {
                 Some((src, at))
             } else {
-                state[src]
+                state.regs[src]
+            };
+            // `sp` is register 31: a write to it moves the base every slot was
+            // named against, so the slots describe offsets from the old value.
+            if dst == 31 {
+                state.stack = [None; STACK_SLOTS];
+            }
+        }
+        Some(Effect::Writes { dst }) => {
+            state.regs[dst] = None;
+            if dst == 31 {
+                state.stack = [None; STACK_SLOTS];
+            }
+        }
+        Some(Effect::StoreStack { offset, src }) => {
+            // The slot holds whatever `src` held *here*: a store of a register
+            // with no provenance overwrites an older fact, so a later load from
+            // that slot does not inherit it.
+            let slot = stack_slot(offset);
+            state.stack[slot] = state.regs[src]
+                .map(|(origin, copied_at)| (offset, origin, copied_at));
+        }
+        Some(Effect::LoadStack { dst, offset }) => {
+            state.regs[dst] = match state.stack[stack_slot(offset)] {
+                Some((stored_at, origin, copied_at)) if stored_at == offset => {
+                    Some((origin, copied_at))
+                }
+                _ => None,
             };
         }
-        Some(Effect::Writes { dst }) => state[dst] = None,
         Some(Effect::Inert) => {}
-        None => state = [None; 32],
+        None => state = State::empty(),
     }
     state
 }
@@ -511,6 +579,11 @@ enum Effect {
     Copy { dst: usize, src: usize },
     /// A decoded write to `dst`, which ends any copy that lived there.
     Writes { dst: usize },
+    /// `str Xt, [sp, #imm]` — that `sp`-relative slot now holds what `src`
+    /// held here.
+    StoreStack { offset: i64, src: usize },
+    /// `ldr Xt, [sp, #imm]` — `dst` now holds what that slot held.
+    LoadStack { dst: usize, offset: i64 },
     /// A word that writes no general-purpose register.
     Inert,
 }
@@ -519,6 +592,34 @@ enum Effect {
 /// bits of the data-processing forms whose destination is bits 4:0; every
 /// unmasked form is reported as undecoded on purpose.
 fn effect(word: u32) -> Option<Effect> {
+    // The spill/fill pair: a `str`/`ldr` of a 64-bit register through `sp`, in
+    // the unsigned-offset (`imm12 * 8`) or the unscaled `stur`/`ldur` form
+    // (`simm9`). These are the only loads and stores the pass attributes: any
+    // other base could name the stack by an address this decode cannot follow,
+    // so those two forms are reported undecoded on purpose, which clears the
+    // state — including every slot — instead of keeping a spill alive.
+    for (store, load) in [(0xF900_0000u32, 0xF940_0000u32), (0xF800_0000u32, 0xF840_0000u32)] {
+        let mask = if store == 0xF900_0000 { 0xFFC0_0000 } else { 0xFFE0_0C00 };
+        let class = word & mask;
+        if class == store || class == load {
+            // `Rn` = 31 is `sp`; any other base is not a slot this pass models.
+            if (word >> 5) & 0x1F != 31 {
+                return None;
+            }
+            let rt = (word & 0x1F) as usize;
+            let offset = if store == 0xF900_0000 {
+                i64::from((word >> 10) & 0xFFF) * 8
+            } else {
+                let imm9 = (word >> 12) & 0x1FF;
+                i64::from(((imm9 as i32) << 23) >> 23)
+            };
+            return Some(if class == store {
+                Effect::StoreStack { offset, src: rt }
+            } else {
+                Effect::LoadStack { dst: rt, offset }
+            });
+        }
+    }
     // `mov Xd, Xm` is the `orr Xd, xzr, Xm` alias: fixed sf/opc/shift/N, a zero
     // `imm6`, and `Rn` = 31. Checked before the logical group, which also
     // matches the alias.
@@ -912,6 +1013,93 @@ mod tests {
                 "{form}: the refusal must say where the value came from: {refused}"
             );
         }
+    }
+
+    /// A spill is the other way a copied value outlives the register it was
+    /// copied into, so the pass tracks the `sp`-relative slots a `str` writes
+    /// and the `ldr` that reads one back. Both addressing forms a register
+    /// allocator spills with are decoded: the unsigned offset (`str`/`ldr`
+    /// `[sp, #imm]`) and the unscaled `stur`/`ldur`.
+    #[test]
+    fn a_spilled_copy_of_the_arena_base_is_refused() {
+        for words in [
+            // mov x5, x21; str x5, [sp, #16]; ldr x9, [sp, #16]; br x9
+            vec![BTI_C, 0xAA15_03E5, 0xF900_0BE5, 0xF940_0BE9, 0xD61F_0120],
+            // mov x5, x21; stur x5, [sp, #-8]; ldur x9, [sp, #-8]; br x9
+            vec![BTI_C, 0xAA15_03E5, 0xF81F_83E5, 0xF85F_83E9, 0xD61F_0120],
+        ] {
+            let doc = avce(
+                "aarch64",
+                vec![AvceFn {
+                    name: "main".to_string(),
+                    body: padded_body(&words),
+                    relocs: Vec::new(),
+                }],
+                vec![],
+            );
+            let refused = verify_cell(&cell(&doc), &VerifyOptions::default())
+                .expect_err("a spill does not launder a copy of the arena base");
+            assert!(refused.contains("`br x9`"), "{refused}");
+            assert!(refused.contains("copied from x21"), "{refused}");
+        }
+    }
+
+    /// The slot table is keyed by the offset it was written at, so a reload
+    /// from a *different* slot is not attributed the value stored in another
+    /// one: `mov x5, x21; str x5, [sp, #16]; ldr x9, [sp, #8]; br x9`.
+    #[test]
+    fn a_reload_from_another_slot_is_not_attributed() {
+        let words = vec![BTI_C, 0xAA15_03E5, 0xF900_0BE5, 0xF940_07E9, 0xD61F_0120];
+        let doc = avce(
+            "aarch64",
+            vec![AvceFn {
+                name: "main".to_string(),
+                body: padded_body(&words),
+                relocs: Vec::new(),
+            }],
+            vec![],
+        );
+        verify_cell(&cell(&doc), &VerifyOptions::default())
+            .expect("a load from a slot nothing was stored in has no provenance");
+    }
+
+    /// `sp` is the base every slot is named against, so a word that moves it
+    /// ends the slot table: the load below reads an offset from the *new* `sp`.
+    #[test]
+    fn a_moved_stack_pointer_ends_the_tracked_slots() {
+        // mov x5, x21; str x5, [sp, #16]; add sp, sp, #16; ldr x9, [sp, #16]; br x9
+        let words = vec![BTI_C, 0xAA15_03E5, 0xF900_0BE5, 0x9100_43FF, 0xF940_0BE9, 0xD61F_0120];
+        let doc = avce(
+            "aarch64",
+            vec![AvceFn {
+                name: "main".to_string(),
+                body: padded_body(&words),
+                relocs: Vec::new(),
+            }],
+            vec![],
+        );
+        verify_cell(&cell(&doc), &VerifyOptions::default())
+            .expect("a slot name is relative to the sp it was stored through");
+    }
+
+    /// A store through a base other than `sp` could name the same bytes by an
+    /// address the pass cannot follow, so it ends every tracked slot: the
+    /// store of the copied value followed by a reload through `sp` is admitted.
+    #[test]
+    fn a_store_through_another_base_ends_the_tracked_slots() {
+        // mov x5, x21; str x5, [x0]; ldr x9, [sp, #16]; br x9
+        let words = vec![BTI_C, 0xAA15_03E5, 0xF900_0005, 0xF940_0BE9, 0xD61F_0120];
+        let doc = avce(
+            "aarch64",
+            vec![AvceFn {
+                name: "main".to_string(),
+                body: padded_body(&words),
+                relocs: Vec::new(),
+            }],
+            vec![],
+        );
+        verify_cell(&cell(&doc), &VerifyOptions::default())
+            .expect("an unattributable store clears what the pass knew");
     }
 
     /// A word the pass does not decode still ends a `mov` chain: a load's
