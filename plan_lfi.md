@@ -1650,16 +1650,37 @@ Host evidence for that half is `a_budget_overrun_is_reported_by_the_daemon`
 fails on its 10 s read timeout, so the relay half has a negative control). All
 55 cases of `cargo test` in `../termux-app/openshell-android` pass.
 
-Not re-measured on the device: another session replaced `com.termux` in the
-container with its own build (versionCode 13200 against this tree's 118) and
-`adb install` then refuses a downgrade (`INSTALL_FAILED_VERSION_DOWNGRADE`).
-The owner chose to leave that install in place, so the device half of the
-table above is the behaviour *before* these two fixes, and the new frames are
-measured on the host only until the package is free again.
+Measured on the device after the fixes (Android 13 in Waydroid, `arm64-v8a`,
+`--budget-ms 2000` against the listener that accepts and never answers):
 
-Still open from this stage: the device re-measurement of the overrun report
-above, and the sealed-arena half of `../termux-app`'s own test set, which stays
-host-only.
+```
+OpenShellWorker: worker starting: session=sess-c5069a… fd=67 (from 68)
+OpenShellWorker: worker received cmd=exec
+exec fetch -> {"stream":"stderr","data":"LFI-7001: wall-clock budget exceeded (2000 ms); killing worker\n"}
+            {"stream":"exit","data":"budget exceeded","code":1}
+OpenShellDaemon: exec overran its budget: session=sess-c5069a…
+OpenShellWorker: worker loop ended: session=… error=Broken pipe (os error 32)
+ActivityManager: Killing …OpenShellSandboxService… (adj 0): isolated not needed
+list       -> state "stopped"
+```
+
+The line reaches the client because the daemon writes it; the worker sees EPIPE
+in the same millisecond and the isolated process is reaped at the budget, so the
+worker's own SIGKILL never fires on this path (no `OpenShellWatchdog` line).
+The ordinary path is unchanged in the same session: `exec echo hello` →
+`hello`, `exec pwd` → `/`, both exit 0, the listing still reads `ready` between
+them, and `stop` answers `stopped`.
+
+The same run found one more device-only defect, now fixed: the worker wrapped
+the descriptor Java owns (`ParcelFileDescriptor.getFd()`) in a `UnixStream`, so
+both sides closed it — `fdsan: attempted to close file descriptor 68, expected
+to be unowned, actually owned by ParcelFileDescriptor …` — and a close of an fd
+the worker does not own can hit a number Java has since reused. `worker::run`
+now works on `fcntl(F_DUPFD_CLOEXEC)` and logs `fd=67 (from 68)`; the fdsan line
+is gone from the run after it.
+
+Still open from this stage: the sealed-arena half of `../termux-app`'s own test
+set, which stays host-only.
 
 ### L8 — End-to-end acceptance
 A module that (a) computes a real workload, (b) attempts a forbidden symbol
