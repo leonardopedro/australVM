@@ -195,8 +195,12 @@ disassemble() {
             # offset and `ldr` reads it back (the unscaled `stur`/`ldur` pair
             # too). Only a base that prints as `sp` names a slot; any other store
             # or load is untracked below, which ends what this side knew.
-            if ((m == "str" || m == "stur" || m == "ldr" || m == "ldur") &&
-                ($(k + 2) == "[sp," || $(k + 2) == "[sp]")) {
+            # The scan only follows the offset addressing forms (`[sp, #imm]`,
+            # `[sp]`); a write-back form (`[sp, #imm]!`) is not a slot there, so
+            # it is not one here either.
+            slot_base = ($(k + 2) == "[sp," || $(k + 2) == "[sp]") &&
+                !($(k + 2) == "[sp," && $(k + 3) ~ /\]!$/)
+            if ((m == "str" || m == "stur" || m == "ldr" || m == "ldur") && slot_base) {
                 reg = $(k + 1); sub(/,/, "", reg)
                 off = ($(k + 2) == "[sp]") ? "0" : $(k + 3)
                 sub(/\]/, "", off)
@@ -209,6 +213,18 @@ disassemble() {
                     delete copy[reg]
                 }
                 tracked = 1
+            }
+            # A store of x21/x18, or of a copy of one, is refused by the scan
+            # anywhere but the `sp`-relative slot it follows: that store puts the
+            # address in memory a later load can branch through. `stp` names two
+            # sources; both are read here.
+            if ((m == "str" || m == "stur" || m == "stp") && !slot_base) {
+                for (j = k + 1; j <= k + 2; j++) {
+                    if ($j ~ /^x[0-9]+,?$/) {
+                        src = $j; sub(/,/, "", src)
+                        if (src == "x21" || src == "x18" || (src in copy)) bad = 1
+                    }
+                }
             }
             # A direct branch prints its target as a bare hex operand
             # (`b 0x44`, `cbz x0, 0x8c`, `b.eq 0x84  // b.none`). The first

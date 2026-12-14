@@ -445,6 +445,28 @@ fn fixtures() -> Vec<Fixture> {
             vec![],
             Expect::Admit,
         ),
+        // The value of x21 may leave the registers only through the `sp`-relative
+        // slot the pass follows: anywhere else a later load could read it back
+        // into a register the branch check cannot attribute, so the store is
+        // refused. A store of an ordinary value is still admitted.
+        single(
+            "store-arena-base-to-memory",
+            "aarch64",
+            // mov x5, x21; str x5, [x0]
+            &[BTI_C, 0xAA15_03E5, 0xF900_0005],
+            vec![],
+            vec![],
+            Expect::Refuse("contains a store of x"),
+        ),
+        single(
+            "store-ordinary-value-to-memory",
+            "aarch64",
+            // mov x5, x0; str x5, [x0]; ret
+            &[BTI_C, 0xAA00_03E5, 0xF900_0005, 0xD65F03C0],
+            vec![],
+            vec![],
+            Expect::Admit,
+        ),
         single(
             "unpadded-entry",
             "aarch64",

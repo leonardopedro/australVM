@@ -413,6 +413,40 @@ fn forbid_supervisor_calls(view: &CellView<'_>, arch: &str) -> Result<(), String
                         return Err(refuse(refused));
                     }
                 }
+                // The value of x18/x21 may leave the registers only through
+                // the `sp`-relative slot the pass follows (above). Any other
+                // store puts it in memory at an address this decode cannot
+                // attribute, and a later load from that address puts it back
+                // into a register the branch check above cannot see. So the
+                // store itself is the last place it can be refused, and it is:
+                // `str`/`stur` in every addressing form and the 64-bit store
+                // pair are decoded far enough to name the registers they
+                // write to memory.
+                if let Some((first, pair)) = store_sources(word) {
+                    if !matches!(effect(word), Some(Effect::StoreStack { .. })) {
+                        let state = states[index].unwrap_or(State::empty());
+                        for src in std::iter::once(first).chain(pair) {
+                            // The register itself, or the register it copied.
+                            let (named, copy) = match state.regs[src] {
+                                Some((origin, copied_at)) => (origin as u32, Some(copied_at)),
+                                None => (src as u32, None),
+                            };
+                            let Some(why) = named_register(named) else {
+                                continue;
+                            };
+                            let copied = match copy {
+                                Some(copied_at) => {
+                                    format!(": it was copied from x{named} at offset {copied_at}")
+                                }
+                                None => String::new(),
+                            };
+                            return Err(refuse(format!(
+                                "{} contains a store of x{src} at offset {offset}: x{src} holds an address this scan never admitted{copied} ({why}), and a store anywhere but the `sp`-relative slot this scan follows would let a later load branch to it",
+                                owner(offset)
+                            )));
+                        }
+                    }
+                }
                 // A direct branch is the one place an immediate names an
                 // address, so it is also the one place a `.avm` cell could
                 // jump into a mapping nobody scanned. Cross-cell calls are
@@ -659,6 +693,34 @@ fn effect(word: u32) -> Option<Effect> {
         return Some(Effect::Writes {
             dst: (word & 0x1F) as usize,
         });
+    }
+    None
+}
+
+/// The registers a 64-bit store writes to memory: the source, and the second
+/// source of a store pair. Every addressing form of `str`/`stur` is decoded
+/// (unsigned offset, unscaled, pre- and post-index, register offset) and the
+/// store pair in its three forms, because the check that uses this needs the
+/// register a store *reads* — not the address it writes to, which is the part
+/// this scan cannot follow.
+fn store_sources(word: u32) -> Option<(usize, Option<usize>)> {
+    let rt = (word & 0x1F) as usize;
+    // `str Xt, [Xn, #imm]` (unsigned offset).
+    if word & 0xFFC0_0000 == 0xF900_0000 {
+        return Some((rt, None));
+    }
+    // Unscaled, post-index, pre-index and register-offset forms.
+    if matches!(
+        word & 0xFFE0_0C00,
+        0xF800_0000 | 0xF800_0400 | 0xF800_0C00 | 0xF820_0800
+    ) {
+        return Some((rt, None));
+    }
+    // `stp Xt, Xt2, [Xn, …]` — no-allocate, signed offset, pre- and post-index.
+    // The addressing mode lives in bits 24:23, so the mask keeps bits 31:25 and
+    // the L bit (22), which separates a store pair from a load pair.
+    if word & 0xFE40_0000 == 0xA800_0000 {
+        return Some((rt, Some(((word >> 10) & 0x1F) as usize)));
     }
     None
 }
@@ -1084,11 +1146,21 @@ mod tests {
 
     /// A store through a base other than `sp` could name the same bytes by an
     /// address the pass cannot follow, so it ends every tracked slot: the
-    /// store of the copied value followed by a reload through `sp` is admitted.
+    /// spilled copy followed by an unrelated store and a reload through `sp` is
+    /// admitted. The unrelated store carries no provenance, so the store rule
+    /// above does not refuse it — what ends the slot is that it could have
+    /// written those bytes.
     #[test]
     fn a_store_through_another_base_ends_the_tracked_slots() {
-        // mov x5, x21; str x5, [x0]; ldr x9, [sp, #16]; br x9
-        let words = vec![BTI_C, 0xAA15_03E5, 0xF900_0005, 0xF940_0BE9, 0xD61F_0120];
+        // mov x5, x21; str x5, [sp, #16]; str x0, [x0]; ldr x9, [sp, #16]; br x9
+        let words = vec![
+            BTI_C,
+            0xAA15_03E5,
+            0xF900_0BE5,
+            0xF900_0000,
+            0xF940_0BE9,
+            0xD61F_0120,
+        ];
         let doc = avce(
             "aarch64",
             vec![AvceFn {
@@ -1100,6 +1172,62 @@ mod tests {
         );
         verify_cell(&cell(&doc), &VerifyOptions::default())
             .expect("an unattributable store clears what the pass knew");
+    }
+
+    /// The value of x18/x21 may leave the registers only through the
+    /// `sp`-relative slot the pass follows: any other store puts it where a
+    /// later load could read it back into a register the branch check cannot
+    /// attribute, so the store itself is refused — the register or its copy,
+    /// in every store form the decode names.
+    #[test]
+    fn a_store_of_the_arena_base_outside_the_sp_slot_is_refused() {
+        for words in [
+            // mov x5, x21; str x5, [x0]
+            vec![BTI_C, 0xAA15_03E5, 0xF900_0005],
+            // mov x5, x21; stur x5, [x0, #-8]
+            vec![BTI_C, 0xAA15_03E5, 0xF81F_8005],
+            // mov x5, x21; str x5, [x0, #8]!
+            vec![BTI_C, 0xAA15_03E5, 0xF800_8C05],
+            // mov x5, x21; stp x5, x0, [x0]
+            vec![BTI_C, 0xAA15_03E5, 0xA900_0005],
+            // mov x5, x21; stp x5, x0, [sp] — the pair is not a slot the pass
+            // follows, so it is refused rather than attributed.
+            vec![BTI_C, 0xAA15_03E5, 0xA900_03E5],
+            // str x21, [x0] — the register itself, not only a copy of it.
+            vec![BTI_C, 0xF900_0015],
+        ] {
+            let doc = avce(
+                "aarch64",
+                vec![AvceFn {
+                    name: "main".to_string(),
+                    body: padded_body(&words),
+                    relocs: Vec::new(),
+                }],
+                vec![],
+            );
+            let refused = verify_cell(&cell(&doc), &VerifyOptions::default())
+                .expect_err("a store may not put the arena base where a load can branch to it");
+            assert!(refused.contains("contains a store of x"), "{refused}");
+        }
+    }
+
+    /// The same store of an ordinary value is admitted: the rule is a bound on
+    /// one address, not a ban on stores.
+    #[test]
+    fn a_store_of_an_ordinary_value_is_admitted() {
+        // str x0, [x5]; mov x9, x0; str x9, [x5]
+        let words = vec![BTI_C, 0xF900_00A0, 0xAA00_03E9, 0xF900_00A9, 0xD65F03C0];
+        let doc = avce(
+            "aarch64",
+            vec![AvceFn {
+                name: "main".to_string(),
+                body: padded_body(&words),
+                relocs: Vec::new(),
+            }],
+            vec![],
+        );
+        verify_cell(&cell(&doc), &VerifyOptions::default())
+            .expect("a store of a value with no provenance is not this rule's concern");
     }
 
     /// A word the pass does not decode still ends a `mov` chain: a load's

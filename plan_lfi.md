@@ -1208,29 +1208,52 @@ Done (elevated, 2026-12-05):
   forms), `a_reload_from_another_slot_is_not_attributed`,
   `a_moved_stack_pointer_ends_the_tracked_slots` and
   `a_store_through_another_base_ends_the_tracked_slots`; `lfi-verify
-  --selftest` holds **28 cases (9 admitted, 19 refused)** with the two fixtures
-  `branch-through-a-spilled-arena-base` (refused) and
-  `branch-through-a-spilled-other-register` (admitted); and
+  --selftest` holds **30 cases (10 admitted, 20 refused)** with the fixtures
+  `branch-through-a-spilled-arena-base` (refused),
+  `branch-through-a-spilled-other-register` (admitted),
+  `store-arena-base-to-memory` (refused) and
+  `store-ordinary-value-to-memory` (admitted); and
   `scripts/lfi-aarch64-crosscheck`'s own disassembler follows the same spill —
-  **compared=25 clean=10 forbidden=13 leaves=2** — with the tree's four
+  **compared=27 clean=11 forbidden=14 leaves=2** — with the tree's four
   aarch64 real cells still clean. The crosscheck half is the measurement: an
   independent decoder that did not follow the spill would call the refused
   fixture clean, and the comparison fails on that disagreement.
+- **L4 (the base never reaches memory untracked, 2026-12-14):** following the
+  `sp` slot closed one half of the memory case; the other was the store that
+  does not go through it — `mov x5, x21; str x5, [x0]`, and the same through a
+  pair or a write-back form, which put the address where a later load could
+  read it back into a register no branch check can attribute. The store itself
+  is now refused: `verify.rs::store_sources` decodes every 64-bit `str`/`stur`
+  addressing form (unsigned offset, unscaled, pre- and post-index, register
+  offset) and the store pair's three forms, and the scan refuses a store whose
+  source *is* x18/x21 or holds a copy of one, unless it is exactly the tracked
+  `sp`-relative slot. The refusal names the register, the origin and the copy
+  offset, so it reads like the branch refusal beside it. Tests:
+  `a_store_of_the_arena_base_outside_the_sp_slot_is_refused` (six forms: four
+  single-register addressing modes, the pair to `[x0]` and to `[sp]`, and
+  `str x21` itself rather than a copy) and
+  `a_store_of_an_ordinary_value_is_admitted`; the crosscheck's own decoder
+  flags the same store, so the two fixtures agree on both sides. The tree's
+  four aarch64 real cells are still clean, so the pass does not refuse text
+  this tree emits — the rule is a bound on one address, not a ban on stores.
 - Not claimed: property 5 does not trace a value through the words it does not
   model. The register bound refuses `x18` and `x21` by name, and the copy pass
   is now a must-analysis over the control-flow graph — a `mov` chain survives
   a branch target when every path agrees and is dropped where two arms do not
   (`a_copy_chain_survives_a_branch_target`) — so `mov x9, x21; br x9` and a
   copy that crosses a branch are both refused, and a spill through `sp` is
-  followed (the bullet above). What stays outside the pass: a value spilled
-  through a computed base (`str x5, [x0]`, or an address built from `sp` but
-  not written as `[sp, #imm]`), a value passed through an instruction the pass
-  does not decode (which clears the state, pinned by
-  `a_copy_chain_ends_at_an_undecoded_word`), and a base loaded from the cell's
-  own data — a branch through a register whose origin the decode cannot name
-  is admitted. The pass refuses only what the graph proves about *registers and
-  the slots it models*; it is not a memory model, so a store it cannot
-  attribute is not connected to a later load. What
+  followed, and a store of either register through anything but that slot is
+  refused (the bullets above), so the value cannot reach memory untracked by a
+  store the decode names. What stays outside the pass: a value passed through
+  an instruction the pass does not decode (which clears the state, pinned by
+  `a_copy_chain_ends_at_an_undecoded_word`), a byte or half-word store
+  (`strb`/`strh`) that a later 8-byte load could reconstruct — the wide load
+  would still be unattributed, so the branch through it is admitted — and a
+  base loaded from the cell's own data, where a branch through a register whose
+  origin the decode cannot name is admitted. The pass refuses only what the
+  graph proves about *registers and the slots it models*; it is not a memory
+  model, so a value it cannot attribute at all is not connected to a later
+  load. What
   bounds those is the rest of the tier: the text carries no
   supervisor call (property 4, every byte of it), every entry is a `bti c`
   landing pad (property 1), a cell has no capability that computes another
@@ -1249,13 +1272,15 @@ Blocked:
   defines are refused by name, the value's provenance is followed through `mov`
   copies across branch targets (a must-analysis that intersects at joins), and
   since 2026-12-14 through the `sp`-relative spill/fill pair — the shape a
-  register allocator emits — so the common half of the memory case is closed.
-  What a store through a computed base leaves is still open, and closing it
-  needs a memory model the pass does not have — an arbitrary address computing
-  an arbitrary slot, plus enough aliasing to say two addresses name the same
-  bytes — or a feature the cell format does not carry (a per-word target-free
-  guarantee, e.g. hardware BTI on every byte or a sandbox that faults a branch
-  outside `PROT_BTI`-mapped text).
+  register allocator emits — and a store of either register through anything
+  else is refused outright, so the two named registers cannot reach memory by
+  a store the decode can name. What is left is the general case: a value the
+  pass never attributed (loaded from the cell's own data) or one rebuilt from
+  byte-sized stores, and closing *that* needs a memory model the pass does not
+  have — an arbitrary address computing an arbitrary slot, plus enough aliasing
+  to say two addresses name the same bytes — or a feature the cell format does
+  not carry (a per-word target-free guarantee, e.g. hardware BTI on every byte
+  or a sandbox that faults a branch outside `PROT_BTI`-mapped text).
 
 ### L5 — LFI register/ABI adaptation (started)
 **Decision (2026-12-03): neither A nor B as stated — use Cranelift's own
