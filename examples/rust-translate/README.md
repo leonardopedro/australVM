@@ -12,6 +12,8 @@ loop accepts it only when three gates agree.
 | `AddPair.rs` | the reference function, `fn add_pair(x: i64, y: i64) -> i64` |
 | `AddPair.aum` | its trusted Austral translation, plus a `main` that calls it with `(3, 4)` |
 | `stub-generator` | a fixture generator: `clean`, `mutant`, `cheat`, `broken`, `eventually` |
+| `IfBranch.aum` | the G12.2 control: an `if` body the compiler accepts and the net translator refuses |
+| `OverflowMul.rs` / `OverflowMul.aum` | the G12.5 trap pair: a `u64` product that does not fit |
 
 `AddPair.rs` has no Rust-to-net frontend behind it. The Rust file is the
 *specification* the prompt carries; `AddPair.aum` is the human-authored ground
@@ -57,10 +59,58 @@ Mixing operators in one expression without parentheses (`x - y + 8`) is a parse
 error in this compiler; `((x - y) + 8)` is accepted. The stub writes the
 parenthesised form for that reason.
 
+A third limit is worth knowing because it shapes the fixtures: the net
+translator refuses a module whose first line is a comment (`expected `let`,
+`clone`, `destroy`, or `return` statement at byte 0`), so the fixtures carry no
+header comments. The explanation lives here instead.
+
+## Two frontends, one verdict
+
+This tree compiles Austral twice: `lib/Compiler.ml` turns a module into CPS IR
+(the cell the engine runs), and `../unfer/logos` turns it into a net (what the
+gates compare). A module one accepts and the other rejects is a soundness risk,
+so `scripts/llm-translate frontends FILE...` runs both over the same file:
+
+```sh
+./scripts/llm-translate frontends examples/rust-translate/AddPair.aum
+# [pass] …: both frontends accept it
+./scripts/llm-translate frontends examples/rust-translate/IfBranch.aum
+# [FAIL] …: the compiler accepts it, the net translator refuses it: …
+```
+
+Exit 0 means no file was accepted by exactly one, 1 means a file was, 2 means a
+frontend is absent. A file both refuse prints a `[gap]` line and does not change
+the exit status: the frontends agree, but nothing was compared. Selftest rows 9 and 10 pin both
+halves, and `IfBranch.aum` is the control: it must stay a disagreement.
+
+## The trap pair (G12.5)
+
+A product that does not fit is not a value, so both sides must stop the
+process. `scripts/llm-translate trap --rust … --austral …` builds and runs each
+side out of process and asserts what a process can assert:
+
+```sh
+./scripts/llm-translate trap \
+  --rust examples/rust-translate/OverflowMul.rs \
+  --austral examples/rust-translate/OverflowMul.aum
+# [pass] …OverflowMul.rs: aborted (SIGABRT, status 134) with the message
+# [pass] …OverflowMul.aum: stopped the process (status 255) with the message
+```
+
+The Rust side is built with `-C panic=abort`, so its failure is a signal and
+not a returned error. The Austral side is built with `--target-type=exe`; it
+prints `Overflow in trappingMultiply (Nat64)` and stops with status 255. Both
+fixtures print an `unreachable` marker when the product fits, and the gate
+requires that marker's absence: a fixture without it is refused (exit 2),
+because a return and a trap would then look the same. Exit 1 means a side
+returned. The JIT's uncatchable abort is a different measurement, pinned by the
+re-exec tests in `safestos/cranelift/tests/cps_tests.rs`; this gate covers the
+two executables and needs `rustc` and `austral`.
+
 ## Commands
 
 ```sh
-# the whole selftest: eight rows over the fixtures, no model involved
+# the whole selftest: twelve rows over the fixtures, no model involved
 ./scripts/llm-translate selftest
 
 # one run against a real generator: the command reads the prompt on stdin and

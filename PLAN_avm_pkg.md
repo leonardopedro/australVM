@@ -23,7 +23,7 @@ shipped (`§9.2`–`§9.14`).** Landed across Sprints 6–9:
   `.github/workflows/pkg-chain.yml`, `scripts/pkg-chain-report-check`).
 - **§12 (2026-12-14): Rust ↔ AustralVM translation, LLM-assisted and
   Δ-Net-checked.** `scripts/llm-translate` and `examples/rust-translate/`
-  shipped the loop and three gates for one fragment (`§12.1b`, eight-row
+  shipped the loop and three gates for one fragment (`§12.1b`, twelve-row
   selftest); the Rust frontend does not exist and nothing in this tree calls a
   model. §12 records what shipped, what is unbuilt and the measurement that
   changed the design — the net layer's closed comparison is a value check, and
@@ -147,7 +147,7 @@ the totality pass shipped as a flat `lib/Totality.ml` — see §2 and §4.8.
 | Capability gating (`EPERM` w/o `NetworkCap`) | blocked at type + OS level | **live build path**: `build --policy` on a policy that does not permit `Execute` exits 1 with `EPERM: capability denied for action Execute` and no builder process exists (a marker-writing stand-in compiler never runs; nothing is recorded in the store); the permit control reaches the compiler, so the refusal is Cedar's. A permitted build's compiler runs in the granted namespaces, where an outbound connect finds no route (`sandboxed_child_cannot_reach_outside`). **Live load path**: `avm-pkg load --policy` asks `Execute`, then one `Call:<symbol>` per declared import, against the cell's own table — a cell that may run but may not call `au_alloc` exits 1 with `EPERM: capability denied for action "Call:au_alloc"` before relocation, and the permit control links the image and runs it through the runner | pass (both paths; the loader's executor is named by the caller, §4.14) |
 | Language totality | 100 % of unbounded constructs rejected at compile time | **pass for the shipped v1 rule set** (while / call cycles / foreign, embed, fptr): rejected at compile time under `--pkg-totality=true` — red probe `BadDrv.aum` (`rule 1`) leaves `rotten` absent from plan.json, control without the flag compiles and records `unproven` | pass |
 
-Suite: `cargo test --workspace` → **399 passed, 0 failed, 6 ignored**, exit 0
+Suite: `cargo test --workspace` → **401 passed, 0 failed, 6 ignored**, exit 0
 (2026-12-14 run on this checkout: `e2da074c9` removed three `avm-exec`
 builder tests, and the channel, evidence and `avm-cli install` work added
 seven, so the figure is back at the 2026-12-12 number; it was 392 at the
@@ -267,7 +267,19 @@ stopped at its first stage with `source 55b85fce… not found` (run
 `sha256` pins (`de23af78…`, `a9a118bb…`, `b8cc24c9…`, `cf04af86…`), and
 ingesting them into two fresh stores printed the same four identities each
 time — `7dc71ad0…0609fa`, `0a42487e…75967f`, `a366c85f…3baf27`,
-`a9ea00d9…b6a1f6` — which are the values `Bootstrap.aum` now names.
+`a9ea00d9…b6a1f6` — which are the values `Bootstrap.aum` named then.
+
+**Identity moved again with the packaging change (re-measured 2026-12-14).**
+The four upstream `sha256` pins still hold (`de23af78…`, `a9a118bb…`,
+`b8cc24c9…`, `cf04af86…`), the four tarballs were re-fetched and hashed, and
+two fresh stores printed the same four identities each time — but none of them
+was the pinned one, so the chain stopped at its first stage with
+`source 7dc71ad0… not found` (run `49240389338`, step 13). The `#[ignore]`d
+`real_bootstrap_payloads_resolve_and_round_trip` reproduced that with the real
+payloads in `target/pkg-sources` and `target/pkg-store` before the re-pin and
+passes after it. `Bootstrap.aum` now names `d68aa181…7e7db6` (tcc),
+`3fcd1907…dbcb39` (musl), `dc1d7523…29b757` (busybox) and `e6e7a109…0281ff`
+(hello).
 
 ```sh
 # from the repo root
@@ -3364,7 +3376,7 @@ same-architecture Linux kernel instead of a device.
 
 **Status (2026-12-14): the loop and its three gates are shipped for one
 fragment; the Rust frontend is not.** `scripts/llm-translate` and
-`examples/rust-translate/` implement §12.3's loop and pass an eight-row
+`examples/rust-translate/` implement §12.3's loop and pass a twelve-row
 selftest, and the runs settled one design question that the generic sketch got
 wrong for this tree: the net layer's *closed* comparison is a value check, so
 it needs an open-body comparison beside it (§12.1b). Writing a Rust→net
@@ -3443,7 +3455,7 @@ three gates, in order:
   the function itself, parameters unknown, so the digests compare the program
   and not one of its values.
 
-`scripts/llm-translate selftest` — eight rows, all `[pass]` on this host:
+`scripts/llm-translate selftest` — twelve rows, all `[pass]` on this host:
 
 | row | what it pins |
 |---|---|
@@ -3455,6 +3467,10 @@ three gates, in order:
 | 6 | repair loop: refused once, verified on attempt 2 (record says `attempts: 2`) |
 | 7 | oracle path absent: exit 2, `[gap]` |
 | 8 | two-statement body: exit 2, outside the compared fragment |
+| 9 | G12.2: the shipped fixture is accepted by both Austral frontends |
+| 10 | G12.2 control: an `if` body is accepted by the compiler, refused by the net translator |
+| 11 | G12.5: the overflow pair stops both processes (SIGABRT on the Rust side, a non-zero stop with the message on the Austral side) |
+| 12 | G12.5 control: the same pair with a factor that fits returns, and the gate reports it as a failure |
 
 Row 4 is the measurement that shaped the loop, and it corrects the sketch.
 `((x - y) + 8)` returns the reference's `7` on `main`'s fixed call, and
@@ -3478,6 +3494,15 @@ not), and a two-statement body (`let s: Int64 = x + y; return s;`) is outside
 the loop's enforced shape even though the net translator accepts it and finds
 it equal to `(x + y)` — the loop refuses what it cannot parse exactly instead
 of guessing.
+
+G12.2 has a command of its own, `scripts/llm-translate frontends FILE...`: it
+runs the compiler and the net translator over each file and exits 1 when
+exactly one accepts it. `examples/rust-translate/IfBranch.aum` is the control —
+an `if` body the compiler lowers to a match and the net translator refuses —
+and it is measured, not assumed: the check that accepted everything was run
+over it and reported exit 0, which row 10 refuses. The same run found a smaller
+limit: the net translator refuses a module whose first line is a comment, so
+the fixtures carry none.
 
 The selftest is a CI step since 2026-12-14: `build-and-test-linux` (the job
 that already built `austral` and the pinned `dnx-verify`) runs
@@ -3569,7 +3594,10 @@ belongs here as `scripts/llm-translate` with its fixtures under
 * **G12.2** the two Austral frontends agree: every fixture is fed to both
   `austral compile --pkg-totality=true` and `translate_austral_module`; a
   fixture one accepts and the other rejects fails the gate, so a widening
-  subset cannot go unnoticed.
+  subset cannot go unnoticed. *Shipped as `scripts/llm-translate frontends`;
+  selftest rows 9 and 10 — row 10 is `IfBranch.aum`, which the compiler accepts
+  and the net translator refuses, so a check that accepted everything reads
+  red.*
 * **G12.3** the stub generator's control: a candidate with one literal changed
   must be reported exit 1 by the closed-value gate; a candidate with the same
   value and a different body must be reported exit 1 by the body gate. *Shipped;
@@ -3581,7 +3609,16 @@ belongs here as `scripts/llm-translate` with its fixtures under
   `can_net=0` path, which turns rows 2-6 into gaps rather than failures.*
 * **G12.5** the trap pair: a `u64`-overflow fixture must abort on both sides and
   the gate must assert the abort and the message, out of process (the shape of
-  the two `cps_tests.rs` re-exec tests), not a returned error value.
+  the two `cps_tests.rs` re-exec tests), not a returned error value. *Shipped as
+  `scripts/llm-translate trap`; selftest rows 11 and 12 — row 12 changes the
+  factor so the product fits, and the gate must report the return as a failure.
+  The pair is `examples/rust-translate/OverflowMul.{rs,aum}`: the Rust side is
+  built with `-C panic=abort` and dies by SIGABRT, the Austral side is built
+  with `--target-type=exe` and stops the process with status 255 after
+  `trappingMultiply`'s message. Both fixtures carry an `unreachable` marker, so
+  a trap and a returned value cannot be confused; the gate refuses a fixture
+  without it (exit 2). The JIT's own uncatchable abort is still pinned by the
+  `cps_tests.rs` re-exec tests — this gate measures the two executables.*
 * **G12.6** every recorded run names its bounds: generator command, retry
   count, input set and step bound. A run that does not name them is not a
   result. *Shipped; the record carries `inputs`, `step_bound`, `attempts` and

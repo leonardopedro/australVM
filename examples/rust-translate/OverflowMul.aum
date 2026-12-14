@@ -1,0 +1,11 @@
+module body OverflowMul is
+    function mul(a: Nat64, b: Nat64): Nat64 is
+        return trappingMultiply(a, b);
+    end;
+
+    function main(): ExitCode is
+        let p: Nat64 := mul(9223372036854775808, 2);
+        printLn("unreachable");
+        return ExitSuccess();
+    end;
+end module body.
