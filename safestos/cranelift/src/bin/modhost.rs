@@ -3,7 +3,7 @@
 //! Subcommands:
 //!   authorize   <manifest.toml> <module> <uk_symbol> [--json]  — check authorization
 //!   verify      <module-dir> [--json]  — check the D18 verification profile/evidence
-//!   host        <module-dir> --call <ep> [--args ...] [--args-json <json>] [--repeat N] [--swap <dir>] [--peer <node>] [--json]
+//!   host        <module-dir> --call <ep> [--args ...] [--args-json <json>] [--repeat N] [--swap <dir>] [--peer <node>] [--ticks N --tick-hz N] [--json]
 //!
 //!   `--peer <node>` treats the call as arriving from that authenticated peer:
 //!   it dispatches through `ModuleHost::call_from_peer`, which requires the
@@ -32,18 +32,25 @@
 use austral_cranelift_bridge::auth::{self, ManifestAuthEngine};
 use austral_cranelift_bridge::liquid_attest;
 use austral_cranelift_bridge::module::{ModuleHost, ModuleManifest};
+use austral_cranelift_bridge::tick::{TickDriver, DEFAULT_FRAME_BUDGET};
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
 use std::process::{Child, Command, ExitCode, Stdio};
+use std::time::{Duration, Instant};
 
 const USAGE_AUTHORIZE: &str =
     "usage: modhost authorize <manifest.toml> <module> <uk_symbol> [--json]";
 const USAGE_HOST: &str = "usage: modhost host <module-dir> --call <ep> [--args ...] \
                            [--args-json <json>] [--repeat N] [--swap <dir>] \
+                           [--ticks N] [--tick-hz N] [--tick-budget-us N] \
                            [--peer <node>] [--allow-ring] [--ring-page] [--allow-gpu] \
                            [--gpu-bundle <bundle.json> --gpu-wgsl <shader.wgsl>] \
                            [--gpu-replayer <gpu_replayer>] [--gpu-device] \
                            [--gpu-trace <file>] [--batch-file <bytes>] [--json]";
+
+/// L11 tier 2: `--tick-budget-us` defaults to the driver's own default, taken
+/// from the library so the CLI and the contract cannot quote different numbers.
+const DEFAULT_TICK_BUDGET_US: u64 = DEFAULT_FRAME_BUDGET.as_micros() as u64;
 
 /// L9: the ring page a `--ring-page` run hands its entry: eight slots of the
 /// example binding's width, the layout `examples/lfi-ring/RingDemo.aum` carries.
@@ -304,6 +311,14 @@ fn cmd_host(args: &[String]) -> ExitCode {
     let mut call_args: Vec<i64> = Vec::new();
     let mut args_json: Option<String> = None;
     let mut repeat: u64 = 1;
+    // L11 tier 2: how many frames the host drives, at which named rate, and
+    // with what per-frame budget. Zero `--ticks` leaves the driver unbuilt, so
+    // a port-only deployment pays nothing for the tier it did not ask for.
+    let mut ticks: u64 = 0;
+    let mut tick_hz: u32 = 60;
+    let mut tick_budget_us: u64 = DEFAULT_TICK_BUDGET_US;
+    let mut tick_hz_given = false;
+    let mut tick_budget_given = false;
     let mut swap_dir: Option<String> = None;
     let mut peer: Option<String> = None;
     let mut allow_ring = false;
@@ -355,6 +370,48 @@ fn cmd_host(args: &[String]) -> ExitCode {
                     Err(_) => {
                         return usage_error(
                             &format!("--repeat expects a whole number, got {v:?}"),
+                            USAGE_HOST,
+                        )
+                    }
+                },
+                Err(code) => return code,
+            },
+            "--ticks" => match opt_value(args, &mut i, "--ticks", USAGE_HOST) {
+                Ok(v) => match v.parse::<u64>() {
+                    Ok(n) => ticks = n,
+                    Err(_) => {
+                        return usage_error(
+                            &format!("--ticks expects a whole number, got {v:?}"),
+                            USAGE_HOST,
+                        )
+                    }
+                },
+                Err(code) => return code,
+            },
+            "--tick-hz" => match opt_value(args, &mut i, "--tick-hz", USAGE_HOST) {
+                Ok(v) => match v.parse::<u32>() {
+                    Ok(n) => {
+                        tick_hz = n;
+                        tick_hz_given = true;
+                    }
+                    Err(_) => {
+                        return usage_error(
+                            &format!("--tick-hz expects a whole number, got {v:?}"),
+                            USAGE_HOST,
+                        )
+                    }
+                },
+                Err(code) => return code,
+            },
+            "--tick-budget-us" => match opt_value(args, &mut i, "--tick-budget-us", USAGE_HOST) {
+                Ok(v) => match v.parse::<u64>() {
+                    Ok(n) => {
+                        tick_budget_us = n;
+                        tick_budget_given = true;
+                    }
+                    Err(_) => {
+                        return usage_error(
+                            &format!("--tick-budget-us expects a whole number, got {v:?}"),
                             USAGE_HOST,
                         )
                     }
@@ -429,6 +486,23 @@ fn cmd_host(args: &[String]) -> ExitCode {
             other => return usage_error(&format!("unknown option '{other}'"), USAGE_HOST),
         }
         i += 1;
+    }
+
+    // L11 tier 2: `--ticks` is the loop and `--repeat` is it, so asking for both
+    // loops is a usage error rather than one silently winning. The rate and the
+    // budget configure the tier-2 loop, so naming one without `--ticks` would be
+    // a flag that changes nothing — refused for the same reason.
+    if ticks > 0 && repeat != 1 {
+        return usage_error(
+            "--ticks and --repeat are different loops; pass one",
+            USAGE_HOST,
+        );
+    }
+    if ticks == 0 && (tick_hz_given || tick_budget_given) {
+        return usage_error(
+            "--tick-hz and --tick-budget-us only apply with --ticks",
+            USAGE_HOST,
+        );
     }
 
     let mut host = ModuleHost::new();
@@ -672,9 +746,88 @@ fn cmd_host(args: &[String]) -> ExitCode {
         }
     }
 
-    for call_idx in 0..repeat {
-        if repeat > 1 && !json {
-            println!("--- call {}/{} ---", call_idx + 1, repeat);
+    // L11 tier 2: the host loop that owns the fixed-step driver. It is built
+    // only when the deployment asks for ticks, and `new` is where the named
+    // rate and the frame budget are refused (`LFI-7204`) — before any frame
+    // runs, so a bad rate cannot be discovered halfway through a run.
+    let mut tick_driver = if ticks > 0 {
+        match TickDriver::new(
+            tick_hz,
+            Duration::from_micros(tick_budget_us),
+            Instant::now(),
+        ) {
+            Ok(driver) => {
+                emit(
+                    json,
+                    serde_json::json!({
+                        "event": "tick_driver", "hz": tick_hz,
+                        "step_ns": driver.step().as_nanos() as u64,
+                        "frame_budget_us": driver.frame_budget().as_micros() as u64,
+                    }),
+                );
+                if !json {
+                    println!(
+                        "modhost: tick driver at {} Hz ({} ns step, {} µs frame budget)",
+                        tick_hz,
+                        driver.step().as_nanos(),
+                        driver.frame_budget().as_micros()
+                    );
+                }
+                Some(driver)
+            }
+            Err(e) => {
+                emit(
+                    json,
+                    serde_json::json!({
+                        "event": "error", "kind": "tick_rate_refused", "detail": &e,
+                    }),
+                );
+                eprintln!("modhost: {e}");
+                return ExitCode::from(1);
+            }
+        }
+    } else {
+        None
+    };
+    let frames = if ticks > 0 { ticks } else { repeat };
+
+    for call_idx in 0..frames {
+        // One frame: wait for the tick's due instant, begin it, run the entry,
+        // end it with this frame's clock reading. The wait is what makes this a
+        // 60/120 Hz loop instead of a burst of calls: a device measurement of
+        // wakeups and idle CPU needs the loop to actually be idle between
+        // frames. A begin that falls a whole frame behind is the driver's to
+        // count, not this loop's to correct.
+        if let Some(driver) = tick_driver.as_ref() {
+            let due = driver.due();
+            let now = Instant::now();
+            if now < due {
+                std::thread::sleep(due - now);
+            }
+        }
+        let tick = match tick_driver.as_mut() {
+            Some(driver) => match driver.begin(Instant::now()) {
+                Ok(tick) => Some(tick),
+                Err(e) => {
+                    emit(
+                        json,
+                        serde_json::json!({
+                            "event": "error", "kind": "tick_refused", "detail": &e,
+                            "iteration": call_idx + 1, "ticks": frames,
+                        }),
+                    );
+                    eprintln!("modhost: {e}");
+                    return ExitCode::from(1);
+                }
+            },
+            None => None,
+        };
+        if frames > 1 && !json {
+            if tick.is_some() {
+                println!("--- tick {}/{} ---", call_idx + 1, frames);
+            } else {
+                println!("--- call {}/{} ---", call_idx + 1, frames);
+            }
         }
         let result: Result<String, String> = if let Some(peer) = peer.as_deref() {
             // A remote-bound call goes through the receiver, never the local
@@ -742,6 +895,60 @@ fn cmd_host(args: &[String]) -> ExitCode {
             );
             eprintln!("modhost: batch refused: {e}");
             return ExitCode::from(1);
+        }
+        // L11 tier 2: close the frame after everything it caused has been
+        // admitted, so the budget charges the module's work *and* the host's
+        // handling of it. The commands a ring-tier module queued are read from
+        // its page by whoever applies them; this host has no renderer, so the
+        // tick's own command list is empty and the page is the report.
+        if let (Some(driver), Some(tick)) = (tick_driver.as_mut(), tick) {
+            match driver.end(tick, Vec::new(), Instant::now()) {
+                Ok(_) => {
+                    emit(
+                        json,
+                        serde_json::json!({
+                            "event": "tick", "id": tick.id, "ticks": frames,
+                            "hz": driver.hz(), "late": driver.late(),
+                            "overruns": driver.overruns(),
+                        }),
+                    );
+                }
+                Err(e) => {
+                    // `LFI-7202`: the frame overran, its commands are dropped
+                    // and the instance is retired. The host keeps running.
+                    emit(
+                        json,
+                        serde_json::json!({
+                            "event": "error", "kind": "tick_retired", "detail": &e,
+                            "iteration": call_idx + 1, "ticks": frames,
+                        }),
+                    );
+                    eprintln!("modhost: {e}");
+                    return ExitCode::from(1);
+                }
+            }
+        }
+    }
+
+    // L11 tier 2: one line for the run, so a device measurement reads its own
+    // wakeups and late ticks out of the transcript instead of counting them.
+    if let Some(driver) = tick_driver.as_ref() {
+        emit(
+            json,
+            serde_json::json!({
+                "event": "tick_summary", "hz": driver.hz(), "ticks": driver.ticks(),
+                "late": driver.late(), "overruns": driver.overruns(),
+                "retired": driver.is_retired(),
+            }),
+        );
+        if !json {
+            println!(
+                "modhost: {} ticks at {} Hz ({} late, {} overrun(s))",
+                driver.ticks(),
+                driver.hz(),
+                driver.late(),
+                driver.overruns()
+            );
         }
     }
 

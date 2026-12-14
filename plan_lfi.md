@@ -2142,10 +2142,36 @@ steps), the overrun retirement, the order refusals, a late begin being counted
 while its due time does not drift, and a command surviving `Message::encode` /
 `decode`.
 
-What is not built yet: the loop that *owns* a driver. `modhost` and the L7
-daemon have no tier-2 entry, so nothing today wakes at 60 Hz, and the device
-measurement the table above names — memory and idle CPU per tier — still has no
-run behind it.
+Done (owner, 2026-12-14): the loop that owns a driver is `modhost host --ticks N
+--tick-hz N [--tick-budget-us N]`. It builds the driver, waits until each tick's
+due instant (`TickDriver::due`), begins it, runs the module's entrypoint, and
+ends it after the host has drained whatever the frame submitted — so the budget
+charges the module's work and the host's handling of it. `--json` reports one
+`tick` event per frame and one `tick_summary`, and the human transcript ends
+with `modhost: N ticks at H Hz (late, overruns)`, which is the line a device
+measurement reads instead of counting wakeups by hand. Both loops are refused
+in one command line (`--ticks` with `--repeat` is a usage error), and a rate or
+budget named without `--ticks` is a usage error rather than a flag that changes
+nothing. `tests/modhost_cli.rs::the_tier_two_loop_drives_the_entry_at_a_named_rate`
+drives three 120 Hz frames and requires ids 1..3, the 8 333 333 ns step
+and zero late ticks; it also pins the two `LFI-7204` refusals (59 Hz, and a
+20 000 µs budget that does not fit a 60 Hz step) and the two usage errors.
+
+That owner exposed a flaw in the contract's late rule, which is fixed in
+tick.rs: the counter compared `now > next_due`, so *every* real wakeup was
+"late", because a loop that sleeps until its due instant wakes a few µs after
+it on any OS. A tick is now late only when it begins after the step it was due
+in has already elapsed (`now >= next_due + step`) — a whole frame missed, which
+is the number a device run reads. The six unit tests already describe that
+threshold (one begins exactly at its due instant and must not count; one begins
+a whole step late and must), so no assertion changed.
+
+The module's tick commands are not applied by `modhost`: it has no renderer, so
+a ring-tier module's commands stay in its page (the same page `--ring-page`
+hands it) and the tick's own command list is empty. Applying them is L10 stage
+C, which this plan does not claim. The device measurement the table above names
+— memory and idle CPU per tier — still has no run behind it, so it stays a
+stated gap, not a claim.
 
 ### L12 — GPU access from a sandboxed module (planned; a command batch, never a device)
 

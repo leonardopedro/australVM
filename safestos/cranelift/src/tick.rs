@@ -132,7 +132,10 @@ impl TickDriver {
         self.ticks
     }
 
-    /// Ticks whose `begin` came after the step they were due at.
+    /// Ticks that began only after the step they were due at had already
+    /// elapsed — a whole frame missed, which is what "descheduled" means here.
+    /// A wakeup a few µs after the due instant is still inside its own step and
+    /// is not counted, so a paced loop does not report every frame as late.
     pub fn late(&self) -> u64 {
         self.late
     }
@@ -148,6 +151,12 @@ impl TickDriver {
     /// Why the instance was retired, if it was.
     pub fn retirement(&self) -> Option<&str> {
         self.retired.as_deref()
+    }
+
+    /// The instant the next tick is due at, so a loop can sleep until it
+    /// instead of busy-waiting on its own copy of the schedule.
+    pub fn due(&self) -> Instant {
+        self.next_due
     }
 
     /// Begin the tick due at or after `now`.
@@ -170,7 +179,11 @@ impl TickDriver {
                 self.ticks + 1
             ));
         }
-        if now > self.next_due {
+        // `now > next_due` alone would count every real wakeup: a loop that
+        // sleeps until its due instant wakes a few µs after it on any OS. A
+        // missed *frame* is a begin that arrived once the step it was due in
+        // had already passed, and that is the number a device run reads.
+        if now >= self.next_due + self.step {
             self.late += 1;
         }
         let tick = Tick {
