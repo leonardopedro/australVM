@@ -4966,7 +4966,18 @@ check "LFI: the UI boundary is a table, not a callback (L10)" \
         && grep -q 'fn drain_ui_frames(' '$repo_root/safestos/cranelift/src/bin/modhost.rs' \
         && test \$(grep -c 'drain_ui_frames(' '$repo_root/safestos/cranelift/src/bin/modhost.rs') -ge 2 \
         && grep -q -- '\"--ui-style\"' '$repo_root/safestos/cranelift/src/bin/modhost.rs' \
-        && grep -q -- '\"--ui-theme\"' '$repo_root/safestos/cranelift/src/bin/modhost.rs'"
+        && grep -q -- '\"--ui-theme\"' '$repo_root/safestos/cranelift/src/bin/modhost.rs' \
+        && grep -q 'pub extern \"C\" fn au_ring_page()' '$repo_root/safestos/cranelift/src/lib.rs' \
+        && grep -q 'pub extern \"C\" fn au_store8(' '$repo_root/safestos/cranelift/src/lib.rs' \
+        && grep -q 'builder.symbol(\"au_ring_page\", au_ring_page as \*const u8)' '$repo_root/safestos/cranelift/src/lib.rs' \
+        && grep -q 'builder.symbol(\"au_store8\", au_store8 as \*const u8)' '$repo_root/safestos/cranelift/src/lib.rs' \
+        && grep -q 'builder.symbol(\"au_ring_page\", crate::au_ring_page as \*const u8)' '$repo_root/safestos/cranelift/src/module.rs' \
+        && grep -q 'builder.symbol(\"au_store8\", crate::au_store8 as \*const u8)' '$repo_root/safestos/cranelift/src/module.rs' \
+        && grep -q 'pub fn set_ring_page(page: u64, span: usize)' '$repo_root/safestos/cranelift/src/cps.rs' \
+        && grep -q 'crate::cps::set_ring_page(base, span)' '$repo_root/safestos/cranelift/src/module.rs' \
+        && grep -q 'fn au_ring_page_answers_the_page_recorded_for_the_active_arena' '$repo_root/safestos/cranelift/tests/ring_page.rs' \
+        && grep -q 'fn au_store8_writes_one_byte_and_refuses_an_address_outside_the_arena' '$repo_root/safestos/cranelift/tests/ring_page.rs' \
+        && grep -q 'hand_ring_page must record the page it hands' '$repo_root/safestos/cranelift/tests/ipc.rs'"
 
 # L4 (elevated): a `.avm` cell is admitted by `lfi-verify` *before* the loader
 # relocates or maps it. The shape pin holds the wiring even where the binary is

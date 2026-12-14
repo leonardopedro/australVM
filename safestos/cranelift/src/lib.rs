@@ -511,6 +511,55 @@ pub extern "C" fn au_make_span(data: i64, size: i64) -> *mut u8 {
     span
 }
 
+/// `au_ring_page()` — the base of the ring control page the host handed this
+/// module (`ModuleHost::hand_ring_page`, PLAN_lfi.md L9).
+///
+/// L10's entry argument is not enough on its own: an `.aum` entrypoint takes a
+/// `RootCapability` or nothing (`lib/Entrypoint.ml`), so the four words
+/// `modhost --ring-page` appends reach a synthesized CPS module only. This
+/// symbol is how a module written in the source language names the page it was
+/// given: `hand_ring_page` records the page against the arena it was allocated
+/// in, and this answers for the *active* arena, so two hosted modules cannot see
+/// each other's page. `0` means "no page", never "page at zero": the arena's
+/// guards are `PROT_NONE` and no page is ever mapped at address 0.
+#[no_mangle]
+pub extern "C" fn au_ring_page() -> i64 {
+    match crate::cps::ring_page() {
+        Some((page, _)) => page as i64,
+        None => 0,
+    }
+}
+
+/// `au_store8(base, at, value)` — write the low byte of `value` at `base + at`.
+///
+/// The CPS `store` (opcode 0x30) is one 8-byte word per call, which is why a
+/// byte-precise writer (the ring's `ipc::Message` framing) cannot be expressed
+/// with it. This is that store at one-byte width, and it is bounded exactly as
+/// the word store is: the address must land inside an installed arena, so a
+/// module can write its own sealed region and nothing else. It grants no
+/// capability the word store did not — a module already writes words there.
+///
+/// Returns `0` on a write and `-1` without writing when the address is negative,
+/// overflows, or lies outside every installed arena.
+#[no_mangle]
+pub extern "C" fn au_store8(base: i64, at: i64, value: i64) -> i64 {
+    if at < 0 {
+        return -1;
+    }
+    let addr = match (base as u64).checked_add(at as u64) {
+        Some(addr) => addr,
+        None => return -1,
+    };
+    if !crate::cps::arena_owns(addr) {
+        return -1;
+    }
+    // SAFETY: `arena_owns` says `addr` is inside a mapping this process owns for
+    // the rest of its life, so one byte at it is writable; the module's arena has
+    // no `PROT_NONE` page inside it, only the two guards outside its range.
+    unsafe { (addr as *mut u8).write(value as u8) };
+    0
+}
+
 /// Arena memory is never returned to the allocator (a bump arena has no free
 /// list); a pointer outside the arena is still the system allocator's, which is
 /// what keeps the compiler path and the unit tests' `au_free` correct.
@@ -1122,6 +1171,10 @@ pub extern "C" fn cranelift_init() -> i64 {
             builder.symbol("au_calloc", au_calloc as *const u8);
             builder.symbol("au_free", au_free as *const u8);
             builder.symbol("au_make_span", au_make_span as *const u8);
+            // L10: the ring page `hand_ring_page` handed, and a one-byte store
+            // for a frame the word store (0x30) cannot frame.
+            builder.symbol("au_ring_page", au_ring_page as *const u8);
+            builder.symbol("au_store8", au_store8 as *const u8);
 
             // Register CPS-level intrinsics (handled inline in cps.rs, but
             // need entries in the symbol table so Cranelift JIT finalization
@@ -2332,6 +2385,8 @@ fn cranelift_swap_binary_impl(ir_ptr: *const u8, ir_len: usize) -> *const c_void
         builder.symbol("au_alloc", au_alloc as *const u8);
         builder.symbol("au_free", au_free as *const u8);
         builder.symbol("au_make_span", au_make_span as *const u8);
+        builder.symbol("au_ring_page", au_ring_page as *const u8);
+        builder.symbol("au_store8", au_store8 as *const u8);
         builder.symbol("__union_new", au_exit as *const u8);
         builder.symbol("__record_new", au_exit as *const u8);
         builder.symbol("__slot_get", au_exit as *const u8);

@@ -90,6 +90,19 @@ fn the_host_hands_a_granted_module_its_ring_page() {
     );
     assert!(page.base >= base && (page.base as usize) < base as usize + len);
 
+    // L10: the handed page is recorded against the arena it lives in, so a
+    // module written in the source language can name it (`au_ring_page`)
+    // without an entry argument it cannot declare. The record is looked up by
+    // arena rather than by "the last page handed", so two hosted modules cannot
+    // answer each other's `au_ring_page`.
+    let arena_base = cps::arena_base_containing(page.base)
+        .expect("the handed page sits inside an installed arena");
+    assert_eq!(
+        cps::ring_page_for(arena_base),
+        Some((page.base, layout.span())),
+        "hand_ring_page must record the page it hands"
+    );
+
     // The page the host built is the page the module gets: a message pushed on
     // it comes back unchanged, with the generation the host stamped. A host that
     // returned an address without initialising the page would fail at the first

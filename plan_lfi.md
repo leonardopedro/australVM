@@ -338,28 +338,46 @@ device), and reconciled with
     8 x 512 page, so the pump's empty path runs in that test. **Not measured end
     to end:** no module has pushed a tree through the host's page. A probe on
     2026-12-14 measured why, and the answer is two walls, not one:
-    - *The handoff words reach no Austral entry.* An entrypoint takes a
-      `RootCapability` or nothing (`lib/Entrypoint.ml`), so the four words
-      `--ring-page` appends are reachable only from a synthesized CPS module.
-      A runtime symbol would carry the page instead (`au_ring_page`, set by
-      `hand_ring_page`), and the lowering needs an arm for it because `@embed`
-      becomes `0` under CPS (`lib/CpsGen.ml`'s `MEmbed` arm) — that half is
-      small and unbuilt, not blocked.
-    - *The frame writer is C-only, and that is the wall.* `Ring.pushDescribe`
-      writes byte-precise frames with `store` on a `Pointer[Nat8]`, and the CPS
-      path's store is opcode 0x30, **one 8-byte word per call** (`Memory.load`
-      is likewise "one word per call"); the casts the writer relies on
-      (`(uint64_t)($1)`, `(size_t)($1)`) have no CPS arm and fall to an
-      `__embed` the JIT cannot resolve. A probe module compiled for the JIT
-      therefore compiled, then failed to link (`can't resolve symbol
-      __embed$1`), which is what `034-lfi-ring/003-push-a-tree` never sees: that
-      suite compiles with `--target-type=c`, where the same code is byte-exact.
-      Closing it means byte-width stores in the CPS ISA — a new opcode with the
-      encdec table, the CLIF model and the ISA census that every opcode carries
-      (`scripts/isa-encdec`, `mm0/isa.mm0`, `scripts/isa-census`) — or a frame
-      grammar whose words can be written 8 bytes at a time. The plan states
-      that rather than claiming the run; the probe was reverted, and the tree
-      carries no dead `au_ring_page`.
+    - *The handoff words reach no Austral entry* (closed 2026-12-14). An
+      entrypoint takes a `RootCapability` or nothing (`lib/Entrypoint.ml`), so
+      the four words `--ring-page` appends are reachable only from a synthesized
+      CPS module. The page now travels as a runtime symbol instead:
+      `ModuleHost::hand_ring_page` records the page against the arena it
+      allocated it in (`cps::set_ring_page`), and `au_ring_page` answers the
+      *active* arena's page, so two hosted modules cannot read each other's. The
+      `@embed` arm problem is gone with it: a module names the symbol, and
+      `cranelift_init` registers it beside `au_alloc`. A module with no page
+      reads `0`, never a stale base. Measured: `tests/ring_page.rs`
+      (`au_ring_page_answers_the_page_recorded_for_the_active_arena`, 2 tests in
+      the binary) compiles a CPS module that calls the symbol and shows `0`
+      before a handoff, the recorded base after one, and `0` again once a second
+      arena without a page is active; `tests/ipc.rs`
+      (`the_host_hands_a_granted_module_its_ring_page`) reads the record back
+      against the arena the real host allocated, so the handoff is measured on
+      the host's own path and not only through the helper.
+    - *The frame writer is C-only.* `Ring.pushDescribe` writes byte-precise
+      frames with `store` on a `Pointer[Nat8]`, and the CPS path's store is
+      opcode 0x30, **one 8-byte word per call** (`Memory.load` is likewise "one
+      word per call"). The width half is now a runtime symbol rather than a new
+      opcode: `au_store8(base, at, value)` writes the low byte of `value`, and it
+      is bounded exactly as the word store is — the address must lie inside an
+      installed arena, so it grants nothing the word store did not already. An
+      opcode would have to be carried by the encdec table, the CLIF model and
+      the ISA census (`scripts/isa-encdec`, `mm0/isa.mm0`, `scripts/isa-census`);
+      that is the larger change and is not needed to close this gap. Measured:
+      `tests/ring_page.rs` shows one byte written and its two neighbours
+      untouched, a negative offset refused, and an address in no arena refused
+      (`-1`, nothing written).
+    - **Still not measured end to end, and why.** The writer also needs the
+      `Span` accessors and the casts it is written with (`(uint64_t)($1)`,
+      `(size_t)($1)`, `$1.size`, `$1.data`), which have no CPS arm and fall to an
+      `__embed` the JIT cannot resolve — a probe module compiled, then failed to
+      link (`can't resolve symbol __embed$1`), which is what
+      `034-lfi-ring/003-push-a-tree` never sees: that suite compiles with
+      `--target-type=c`, where the same code is byte-exact. Closing it means
+      either those `@embed` arms under CPS or a writer that takes its text as
+      `(address, length)` pairs the module builds itself with `au_store8`. The
+      plan states that rather than claiming the run; the probe was reverted.
   - **L12 (stages A–B executed 2026-12-05; C.1–C.3 built 2026-12-06; C.3's latency, throughput, worker footprint, compositor present-loop cadence, warm-worker split and reset path measured 2026-12-06 on one adapter, Adreno X1-85; preemption and a vendor-triggered loss stay gaps, measured):** GPU access from a
     sandboxed module — a validated batch (WGSL artifact digest + buffer words +
     dispatch shape) over L9's `Message`, admitted by `safestos/gpu`'s existing
