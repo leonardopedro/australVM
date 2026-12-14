@@ -53,9 +53,25 @@ COMMANDS (implemented over the real subsystems):
   init                         create the store and prefix layout
   put <file> [--name N] [--version V] [--sign <seed-hex32>] [--drv <hex32>]
                                ingest a file as a cell; prints its manifest hash
-  audit <path>... --profile <name>
+  pack <tree> --name N [--version V] [--sign <seed-hex32>]
+       [--dep-dir DIR]... [--hook NAME]... [--copyright RELPATH]
+                               turn a tree built by another driver into the
+                               canonical package archive `install` projects
+                               into an isolated slot: every file's digest and
+                               mode, the `prefix_mode` the content decides,
+                               and the reserved .avm-pkg-meta.json inventory
+                               travel with the bytes. Prints the manifest
+                               hash, the slot directory and the signing
+                               pubkey (`install` verifies the manifest).
+  audit <path>... --profile <name> [--prefix DIR]
                                judge every ELF under each file or directory
-                               against one profile, without installing it:
+                               against one profile, without installing it.
+                               --prefix names where the tree will be
+                               installed, so a payload whose text names that
+                               prefix (a Termux build for an app installed
+                               under the same id, say) is judged by what it
+                               will see rather than refused for naming any
+                               prefix at all:
                                a directory is walked, non-ELF files are
                                counted and skipped, and any refusal names the
                                file and exits 1. --report instead judges
@@ -518,6 +534,7 @@ fn run(argv: &[String]) -> Result<Option<String>, i32> {
     let result = match cmd.as_str() {
         "init" => cmd_init(&ctx),
         "put" => cmd_put(&ctx, args),
+        "pack" => cmd_pack(&ctx, args),
         "audit" => cmd_audit(&ctx, args),
         "stat" => cmd_stat(&ctx, args),
         "install" => cmd_install(&ctx, args),
@@ -805,7 +822,10 @@ fn run_install(ctx: &Ctx, args: &[String], upgrade: bool) -> Result<String, Stri
     // ships a `.so` is judged as a library rather than refused for having no
     // entry point.
     let audit = if payload.starts_with(b"\x7fELF") {
-        Some(elf_audit::check_auto(&payload, profile).map_err(|e| format!("{name}: {e}"))?)
+        Some(
+            elf_audit::check_auto_in(&payload, profile, &prefix)
+                .map_err(|e| format!("{name}: {e}"))?,
+        )
     } else {
         None
     };
@@ -1008,7 +1028,7 @@ fn install_package(
             continue;
         }
         let bytes = std::fs::read(&path).map_err(|e| format!("{name}: {}: {e}", file.path))?;
-        elf_audit::check_auto(&bytes, profile)
+        elf_audit::check_auto_in(&bytes, profile, prefix)
             .map_err(|e| format!("{name}: {}: {e}", file.path))?;
         audited += 1;
     }
@@ -2048,6 +2068,9 @@ const VALUE_FLAGS: &[&str] = &[
     "--version",
     "--sign",
     "--drv",
+    "--dep-dir",
+    "--hook",
+    "--copyright",
     "--plan",
     "--for",
     "--caps",
@@ -2147,6 +2170,10 @@ fn cmd_audit(_ctx: &Ctx, args: &[String]) -> Result<String, String> {
         collect_files(Path::new(path), &mut files)?;
     }
     files.sort();
+    // The same rule `install` applies, but judged without installing: a
+    // package whose bytes name the prefix they will land in passes here, so a
+    // tree can be audited on the host before it is published or pushed.
+    let install_prefix = flag(args, "--prefix").map(Path::new);
     let report = args.iter().any(|arg| arg == "--report");
     let mut audited = 0usize;
     let mut refused = 0usize;
@@ -2158,7 +2185,10 @@ fn cmd_audit(_ctx: &Ctx, args: &[String]) -> Result<String, String> {
             skipped += 1;
             continue;
         }
-        let verdict = elf_audit::check_auto(&bytes, profile);
+        let verdict = match install_prefix {
+            Some(prefix) => elf_audit::check_auto_in(&bytes, profile, prefix),
+            None => elf_audit::check_auto(&bytes, profile),
+        };
         if !report {
             verdict.map_err(|e| format!("{}: {e}", path.display()))?;
             audited += 1;
@@ -2298,6 +2328,86 @@ fn cmd_put(ctx: &Ctx, args: &[String]) -> Result<String, String> {
             ""
         }
     ))
+}
+
+/// `pack <tree> --name N` — turn a tree built by another driver into the
+/// canonical package archive `install` projects into an isolated slot.
+///
+/// The inventory is measured from the tree, so the archive describes exactly
+/// the bytes it carries: every digest, every mode, and the `prefix_mode` the
+/// content itself decides (`pinned` when it names an app-private root). A
+/// tree that names the prefix it will be installed at is judged by
+/// `install`'s prefix-aware audit, not refused for naming any prefix at all.
+fn cmd_pack(ctx: &Ctx, args: &[String]) -> Result<String, String> {
+    use avm_exec::builder::{canonical_package, PkgMeta};
+
+    let root = *positionals(args)
+        .first()
+        .ok_or_else(|| "pack needs a directory to package".to_string())?;
+    let root_path = Path::new(root);
+    if !root_path.is_dir() {
+        return Err(format!("{root} is not a directory"));
+    }
+    let name = flag(args, "--name")
+        .ok_or_else(|| "pack needs --name, the package's own name".to_string())?
+        .to_string();
+    let version = flag(args, "--version").unwrap_or("0.0.0").to_string();
+    let meta = PkgMeta::measure(
+        root_path,
+        PkgMeta {
+            schema: 1,
+            upstream_pkg: name.clone(),
+            upstream_ver: version.clone(),
+            prefix_mode: String::new(),
+            store_dirname: String::new(),
+            dep_dirs: repeated(args, "--dep-dir")
+                .into_iter()
+                .map(str::to_string)
+                .collect(),
+            hooks: repeated(args, "--hook")
+                .into_iter()
+                .map(str::to_string)
+                .collect(),
+            copyright_relpath: flag(args, "--copyright").map(str::to_string),
+            files: Vec::new(),
+        },
+    )
+    .map_err(|e| e.to_string())?;
+    let (archive, files, bytes) = canonical_package(root_path, &meta).map_err(|e| e.to_string())?;
+
+    let store = open_store(ctx)?;
+    let mut manifest = store
+        .put_reader(
+            &name,
+            &version,
+            std::io::BufReader::new(std::io::Cursor::new(archive)),
+            None,
+            None,
+        )
+        .map_err(|e| e.to_string())?
+        .0;
+    let pubkey = match flag(args, "--sign") {
+        Some(seed_hex) => {
+            let seed_bytes = unhex(seed_hex).map_err(|e| format!("bad --sign seed: {e}"))?;
+            let key = signing_key_from_seed(&seed_bytes);
+            sign_manifest(&mut manifest, &key).map_err(|e| e.to_string())?;
+            store.put_manifest(&manifest).map_err(|e| e.to_string())?;
+            Some(hex(&avm_manifest::verifying_key_bytes(&key)))
+        }
+        None => None,
+    };
+    let id = manifest.identity_digest();
+    Ok(serde_json::json!({
+        "identity": hex(&id),
+        "name": manifest.name,
+        "version": manifest.version,
+        "store_dirname": meta.store_dirname,
+        "prefix_mode": meta.prefix_mode,
+        "files": files,
+        "bytes": bytes,
+        "pubkey": pubkey,
+    })
+    .to_string())
 }
 
 fn cmd_stat(ctx: &Ctx, args: &[String]) -> Result<String, String> {
