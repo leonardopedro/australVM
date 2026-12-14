@@ -3934,10 +3934,18 @@ fn cmd_build_chain(ctx: &Ctx, args: &[String]) -> Result<String, String> {
     // downloaded once and every stage gets the same content address.
     let mut hydrated: std::collections::BTreeMap<String, String> =
         std::collections::BTreeMap::new();
+    // §11.9: the run names the prefix it resolved beside its work root, so a
+    // report checker can hold two runs to the profile's one prefix. The
+    // reported spelling is the absolute one the caller passed, because that is
+    // what `--prefix` named and what both chain runs must agree on.
+    let prefix = absolute(&ctx.prefix);
     let envelope = |stages: &[serde_json::Value]| {
         serde_json::json!({
             "work_root": work.display().to_string(),
             "guest_work_root": guest_work_root.as_ref().map(|p| p.display().to_string()),
+            "prefix": prefix.display().to_string(),
+            "prefix_source": ctx.prefix_source,
+            "profile": ctx.profile.name(),
             "stages": stages,
         })
     };

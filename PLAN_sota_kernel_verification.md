@@ -123,7 +123,7 @@ Exact (grep/ls-verified for this plan):
 | comparator: approved statement vs generated | `scripts/mm0-comparator` (diff + closure hash + theory hash, 3 negative controls) | **exists** (S1); `mm0/approved/` empty on purpose |
 | **`assumed=N` budget** | `-- assumed:` + `-- witness:` emitted by `au2mm0`, pinned in `BUDGETS` and gated; `lean-typing-check --assumed-json` for Lean artifacts | **exists** (flux1d: `assumed=1`; lean2mm0 gap below) |
 | **code fingerprint in the certificate** | `-- code: cps=<sha256> obj=<sha256> target=host`, both digests **checked** by `verify-invariants` — CPS from the bridge's `austral_cps_fingerprint`, object from the AVCE capture of the cranelift-emitted code, `arch=` named | **exists, checked** (W5) |
-| **ISA model of the emitted subset** | `mm0/isa.mm0` + `isa.mm1` (23 opcodes; `encdec` **proved** as 23 theorems from the table, `step_refines` **proved** as 3 more; 1 citation reported content-unchecked), `ISA_REGISTRY`, `lib/Cps_codec.ml`, `scripts/isa-census --corpus` | **exists, codec and step relation proved** (W8/S8) |
+| **ISA model of the emitted subset** | `mm0/isa.mm0` + `isa.mm1` (24 opcodes; `encdec` **proved** as 24 theorems from the table, `step_refines` **proved** as 3 more; 1 citation reported content-unchecked), `ISA_REGISTRY`, `lib/Cps_codec.ml`, `scripts/isa-census --corpus` | **exists, codec and step relation proved** (W8/S8) |
 | **generated float probe** | `mm0/flux1d_probe.c` emitted from the certified AST; compiled and run by `verify-invariants` | **exists** (tested, not proved) |
 | **GPU codegen** | — | **absent, and out of scope (§6)** |
 
@@ -2815,7 +2815,7 @@ The remaining work is exactly what it was, now with a place to put it:
 
 **What the four pending approvals would cover, exactly (2026-11-16).** §W3
 records four artifacts waiting on an owner commit — `isa`, `slot_layout`,
-`store_projection`, `store_projection_toy`, counted as 193 + 23 + 11 + 70
+`store_projection`, `store_projection_toy`, counted as 199 + 23 + 11 + 70
 statements. Those counts are the *comparator's* (declarations plus the notation a
 file needs to round-trip), and a count is not a list, so this subsection records
 what each approval actually hands the gate. Measured, not remembered:
@@ -2971,25 +2971,25 @@ only the artifact under test made every other approved artifact look pending
 until `check` was brought onto the same root.
 
 All four are byte-identical to what `mm0-comparator approve` would write (the
-`statements-sha256` headers are `2619b5ec…`, `98dd6399…`, `5c201a80…`,
+`statements-sha256` headers are `651504a1…`, `98dd6399…`, `5c201a80…`,
 `abed1393…`); the digest is what pins the bytes, because the canonical form
 **erases names** — a declaration appears as `term l4 (x: l0): l0;` whatever it
 was called in the source. So the names below are the source names, and the
 digest is what an owner is actually approving.
 
-**`isa` (193).** Axioms, 65: the 19 model rules `req_refl`, `req_symm`,
+**`isa` (199).** Axioms, 67: the 19 model rules `req_refl`, `req_symm`,
 `req_trans`, `radd_comm`, `radd_assoc`, `rmul_assoc`, `rmul_distrib`,
 `reg_setreg_same`, `reg_setreg_other`, `run_add_def`, `run_sub_def`,
 `run_mul_def`, `run_move_def`, `ir_add_sem`, `ir_mul_sem`, `ir_sub_sem`,
-`ieq_trans`, `beq_cong_dec`, `bounds_from_layout`; then 23 encoder axioms and 23
+`ieq_trans`, `beq_cong_dec`, `bounds_from_layout`; then 24 encoder axioms and 24
 decoder axioms, one pair per emitted instruction form — `enc_`/`dec_` ×
 {`int_lit`, `var`, `let`, `app`, `add`, `sub`, `return`, `if`, `while`,
-`match`, `cmp_lt`, `cmp_gt`, `cmp_lte`, `cmp_gte`, `cmp_eq`, `cmp_neq`, `and`,
-`or`, `mul`, `not`, `deref`, `string_lit`, `store`}. Theorems, 26: the 23
+`match`, `div`, `cmp_lt`, `cmp_gt`, `cmp_lte`, `cmp_gte`, `cmp_eq`, `cmp_neq`,
+`and`, `or`, `mul`, `not`, `deref`, `string_lit`, `store`}. Theorems, 27: the 24
 `encdec_*` round trips (one per form, `theorem` not `axiom` — the pair of
 encoder/decoder laws is what proves them) plus the 3 step refinements
-`add_refines`, `mul_refines`, `sub_refines`. Terms, 70: the 23 `ins_*`
-constructors of the same form list; the 24 numerals `n0`–`n10`, `n16`–`n25`,
+`add_refines`, `mul_refines`, `sub_refines`. Terms, 72: the 24 `ins_*`
+constructors of the same form list; the 25 numerals `n0`–`n11`, `n16`–`n25`,
 `n32`, `n33`, `n48`; `radd`, `rmul`, `rneg`, `req`, `reg`, `setreg`, `neq`,
 `linear`, `typed`, `scons`, `mem`, `slots`; `run_add`, `run_sub`, `run_mul`,
 `run_move`; `ir_add`, `ir_mul`, `ir_sub`; `ienc`, `idec`, `ieq`, `beq`. One def,
@@ -3041,7 +3041,7 @@ Two things this pins down that a count could not:
   facts about the compiler — they are the model's, cited as such.
 - **The counts are gate-pinned, the names are not.** `verify-invariants` prints
   `w3-approved: flux1d_certificate(100 stmt) gap_certificate(107 stmt)
-  isa(193 stmt) layout_certificate(102 stmt) linearity_certificate(67 stmt)
+  isa(199 stmt) layout_certificate(102 stmt) linearity_certificate(67 stmt)
   linearity_certificate_spans(71 stmt) liquid_split(41 stmt) quasi_rh_7_8(3 stmt)
   quasi_rh_certificate(99 stmt) service_isolation_certificate(44 stmt)
   slot_layout(23 stmt) store_projection(11 stmt) store_projection_toy(70 stmt)`
