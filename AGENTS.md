@@ -310,6 +310,19 @@ shell, so the `nix-shell -p python3 --run …` wrapper is part of each command:
   uploads the rows and raw notices as a 90-day artifact plus the job summary,
   so the evidence outlives any one machine; it does not commit —
   `nightly-record --pending --write` is the one-command owner catch-up.
+  Run #11 (`49218288408`, 2026-12-14) exercised it end to end: the aggregate
+  line carried all 21 clocks, the reader turned it into both rows, and the
+  `record-clocks` job uploaded `nightly-clocks-49218288408-1` (148 B) while the
+  parallel half's 408 KB log artifact stayed behind a 401. It also measured
+  that the failure `::error` was not readable as an attribution: the ten-notice
+  cap had already dropped the per-case notices, and the message truncates near
+  4 KB, so the sweep's `w3-drift-controls: FAIL <case>` line — one of more than
+  40 matches for "fail", since every case's `gate:` line contains "failed" —
+  was cut before GitHub's cap and the red run named no case. Both halves now
+  print a `---- case ----` block first (the sweep's FAIL lines, a read-only
+  control's `[FAIL] scripts/… exited N`, a control's own `FAIL:`), and the
+  sections under it are cut to 12/12/18 lines so the attribution survives both
+  cuts.
 - `scripts/ci-logs` — reads a GitHub Actions job's log through the REST API
   with `GH_TOKEN` (or `GITHUB_TOKEN`) from the environment, because the web log
   needs admin rights. No arguments: the latest run on the current branch, its
