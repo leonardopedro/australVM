@@ -3,7 +3,8 @@
 This directory is the fixture set for [`scripts/llm-translate`](../../scripts/llm-translate),
 the bounded translation loop of [PLAN_avm_pkg.md §12](../../PLAN_avm_pkg.md).
 A model, or `stub-generator` standing in for one, writes an Austral module; the
-loop accepts it only when three gates agree.
+loop first reads the Rust reference from its MIR and then accepts a candidate
+only when three gates agree.
 
 ## The pair
 
@@ -26,6 +27,12 @@ ground truth the gates compare against.
 
 ## The three gates
 
+0. **The Rust read** — `scripts/llm-translate mir` reads the reference
+   function out of `rustc -Zunpretty=mir` before anything is compared. A body
+   outside the fragment (a loop, a call, a non-`i64` parameter) stops the run
+   as a gap, and so does a missing `rustc`. Without this stage a loop could be
+   "verified" against a straight-line Austral reference, because the Rust file
+   would be prompt text only.
 1. **Static gate** — `austral compile --pkg-totality=true`. Types, linearity
    and the fold-only totality rules. A candidate with an unused parameter never
    reaches the comparison.
@@ -151,7 +158,7 @@ two executables and needs `rustc` and `austral`.
 ## Commands
 
 ```sh
-# the whole selftest: seventeen rows over the fixtures, no model involved
+# the whole selftest: eighteen rows over the fixtures, no model involved
 ./scripts/llm-translate selftest
 
 # one run against a real generator: the command reads the prompt on stdin and

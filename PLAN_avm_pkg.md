@@ -23,7 +23,7 @@ shipped (`§9.2`–`§9.14`).** Landed across Sprints 6–9:
   `.github/workflows/pkg-chain.yml`, `scripts/pkg-chain-report-check`).
 - **§12 (2026-12-14): Rust ↔ AustralVM translation, LLM-assisted and
   Δ-Net-checked.** `scripts/llm-translate` and `examples/rust-translate/`
-  shipped the loop and three gates for one fragment (`§12.1b`, seventeen-row
+  shipped the loop and three gates for one fragment (`§12.1b`, eighteen-row
   selftest) plus a MIR reader for the Rust side; the Rust→net lowering does not
   exist and nothing in this tree calls a model. §12 records what shipped, what is unbuilt and the measurement that
   changed the design — the net layer's closed comparison is a value check, and
@@ -3376,7 +3376,7 @@ same-architecture Linux kernel instead of a device.
 
 **Status (2026-12-14): the loop and its three gates are shipped for one
 fragment; the Rust→net lowering is not.** `scripts/llm-translate` and
-`examples/rust-translate/` implement §12.3's loop and pass a seventeen-row
+`examples/rust-translate/` implement §12.3's loop and pass an eighteen-row
 selftest, and the runs settled one design question that the generic sketch got
 wrong for this tree: the net layer's *closed* comparison is a value check, so
 it needs an open-body comparison beside it (§12.1b). The Rust side is read from
@@ -3437,19 +3437,26 @@ job; §12.2 is the row-by-row translation.
   trappingSubtract/Multiply (Int64)`), pinned by
   `sub_opcode_traps_on_overflow` / `mul_opcode_traps_on_overflow`, which
   re-exec the test binary as a child because the abort cannot be caught.
-* **Missing.** No `charon`, no `aeneas`, no MIR reader — not in this
-  workspace, not in `../dnx`, not in `../unfer`. Nothing in this repository
-  calls a language model, and no credentials for one are configured in CI.
+* **Missing.** No `charon`, no `aeneas` — not in this workspace, not in
+  `../dnx`, not in `../unfer`. A MIR *reader* exists since 2026-12-14 and needs
+  no extra tool: the flake's stable `rustc` prints MIR with
+  `RUSTC_BOOTSTRAP=1 -Zunpretty=mir`, which is what `scripts/llm-translate mir`
+  reads (G12.7). Nothing in this repository calls a language model, and no
+  credentials for one are configured in CI.
 
-### §12.1b Shipped: the loop and its three gates (2026-12-14)
+### §12.1b Shipped: the loop, the Rust read and its three gates (2026-12-14)
 
 `scripts/llm-translate` runs the loop of §12.3 for the fragment §12.1
 measures, over the fixtures in `examples/rust-translate/`. The Rust file is the
 *specification* the prompt carries; `AddPair.aum` is the human translation the
 gates compare against, because no Rust→net frontend exists (§12.4 M2). A body
 of `let` lines and one `return` is read as a statement list, so the two sides
-may differ in shape and still compare. The
-three gates, in order:
+may differ in shape and still compare. Before any gate runs, the Rust
+reference is read from its MIR (row 18): a reference outside the fragment stops
+`run` as a gap, because a loop or a call on the Rust side would otherwise be
+"verified" against a straight-line Austral body.
+
+The three gates, in order:
 
 * **Static gate** — `austral compile --pkg-totality=true`. Types, linearity
   (an unused parameter is refused here) and the fold-only totality rules.
@@ -3459,7 +3466,7 @@ three gates, in order:
   the function itself, parameters unknown, so the digests compare the program
   and not one of its values.
 
-`scripts/llm-translate selftest` — seventeen rows, all `[pass]` on this host:
+`scripts/llm-translate selftest` — eighteen rows, all `[pass]` on this host:
 
 | row | what it pins |
 |---|---|
@@ -3480,6 +3487,7 @@ three gates, in order:
 | 15 | G12.7 control: a `while` body's MIR is refused with `loop` named (a back edge) |
 | 16 | G12.7 control: a `bool` parameter is refused as `parameter`, not dropped from the count |
 | 17 | a `let` + `return` candidate verifies, and the open-body gate says the nets are identical |
+| 18 | the Rust read runs first: a reference outside the fragment (`LoopSum.rs`) stops `run` as a gap, and no candidate is compared |
 
 Row 4 is the measurement that shaped the loop, and it corrects the sketch.
 `((x - y) + 8)` returns the reference's `7` on `main`'s fixed call, and
@@ -3597,9 +3605,10 @@ step:
    at most three times; a run that ends on a refusal is recorded as a refusal.
 
 Shipped today (§12.1b): steps 1–3 and the repair loop, plus a fourth gate that
-compares the two *bodies* rather than the two `main` values. Step 3's Rust half
-is the MIR reader (G12.7), so the Rust file is read rather than quoted. Step 5
-— the behavioural gate that is the only cover for loops — is unbuilt.
+compares the two *bodies* rather than the two `main` values. Before step 1 the
+reference is read from its MIR (G12.7), so the Rust file is read rather than
+quoted and a body outside the fragment stops the run. Step 5 — the behavioural
+gate that is the only cover for loops — is unbuilt.
 
 ### §12.4 Milestones (all unbuilt; sizes are the intended work)
 
@@ -3665,10 +3674,12 @@ belongs here as `scripts/llm-translate` with its fixtures under
 * **G12.7** the Rust side is read, not quoted: the reference function's MIR must
   be inside the compared fragment, and every other construct is refused with the
   line that carries it. *Shipped as `scripts/llm-translate mir`; selftest rows
-  13-15 — row 14 is `BranchSum.rs`, whose `if` must read `cmp_gt` and `if`, and
+  13-16 and 18 — row 14 is `BranchSum.rs`, whose `if` must read `cmp_gt` and `if`, and
   row 15 is `LoopSum.rs`, whose `while` must be refused as `loop` because its
-  back edge is the only thing that separates it from that `if`, and row 16 is
-  `BoolParam.rs`, whose `bool` parameter must be refused as `parameter`.
+  back edge is the only thing that separates it from that `if`, row 16 is
+  `BoolParam.rs`, whose `bool` parameter must be refused as `parameter`, and
+  row 18 wires the read into `run` itself: a reference outside the fragment
+  stops the run as a gap before a candidate is compared.*
   A stable `rustc` prints MIR only with `RUSTC_BOOTSTRAP=1`, so the gate sets it
   and says which compiler it used; this names the ops, it does not lower them.*
 

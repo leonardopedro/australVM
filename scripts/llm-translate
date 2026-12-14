@@ -144,6 +144,7 @@ REFERENCE=
 CANDIDATE=
 GENERATOR=
 FUNCTION=add_pair
+MIR_GATE=unknown
 MAX_RETRIES=3
 RECORD=
 ORACLE=${DNX_VERIFY:-}
@@ -304,18 +305,18 @@ form, not only its value."
         fi
         gate_b=identical
 
-        record "verified" "$attempt" "$static" "$gate_a" "$gate_b"
+        record "verified" "$attempt" "$static" "$gate_a" "$gate_b" "$MIR_GATE"
         printf 'llm-translate: verified — static gate accepted, closed value identical, body net identical (attempt %s)\n' "$attempt"
         printf 'llm-translate: reference body %s\nllm-translate: candidate body %s\n' "$ref_body" "$cand_body"
         return 0
     done
 
-    record "refused" "$attempt" "$static" "$gate_a" "$gate_b"
+    record "refused" "$attempt" "$static" "$gate_a" "$gate_b" "$MIR_GATE"
     printf 'llm-translate: refused after %s attempt(s)\n' "$attempt" >&2
     return 1
 }
 
-record() { # verdict, attempts, static, gate_a, gate_b
+record() { # verdict, attempts, static, gate_a, gate_b, mir
     [ -n "$RECORD" ] || return 0
     {
         printf '{\n'
@@ -326,6 +327,7 @@ record() { # verdict, attempts, static, gate_a, gate_b
         printf '  "generator": "%s",\n' "$GENERATOR"
         printf '  "attempts": %s,\n' "$2"
         printf '  "max_retries": %s,\n' "$MAX_RETRIES"
+        printf '  "mir_gate": "%s",\n' "$6"
         printf '  "static_gate": "%s",\n' "$3"
         printf '  "closed_value_gate": "%s",\n' "$4"
         printf '  "open_body_gate": "%s",\n' "$5"
@@ -350,6 +352,22 @@ cmd_run() {
         AUSTRAL=$(pick "austral" "$ROOT/austral") \
             || gap "no austral binary and no --austral: the static gate cannot run"
     fi
+    # Stage 0: the Rust side is read, not quoted (G12.7). The loop compares an
+    # Austral body against a Rust body, so a Rust body the reader cannot see
+    # makes the run unmeasured: it exits 2 as a gap, and a `rustc` that is
+    # absent is a gap too; neither is a pass.
+    local mir_log mir_rc mir_ops
+    mir_log=$("$SELF" mir --rust "$RUST" --function "$FUNCTION" 2>&1)
+    mir_rc=$?
+    if [ "$mir_rc" -ne 0 ]; then
+        printf '%s\n' "$mir_log" >&2
+        gap "the Rust reference is not readable as the compared fragment (above); the loop cannot translate what it cannot read"
+    fi
+    mir_ops=$(printf '%s\n' "$mir_log" \
+        | sed -n 's/.*in the fragment: \(.*\) ([0-9]* i64.*/\1/p')
+    MIR_GATE="in_fragment ($mir_ops)"
+    printf 'llm-translate: the Rust reference reads as: %s\n' "$mir_ops"
+
     REF_BODY=$(body_of "$REFERENCE" "$FUNCTION") || exit 2
     run_loop
 }
@@ -739,7 +757,7 @@ cmd_mir() {
 
 # ── selftest ────────────────────────────────────────────────────────────────
 #
-# Seventeen rows, each a property of the loop rather than of a model: a missing
+# Eighteen rows, each a property of the loop rather than of a model: a missing
 # generator, a clean candidate, a changed literal, a cheat body that the
 # closed-value gate accepts and the open-body gate refuses, a compile error, a
 # missing oracle, a body outside the fragment, a repair that needs the second
@@ -747,8 +765,9 @@ cmd_mir() {
 # control the compiler accepts while the net translator refuses), the trap pair
 # (both sides stop the process, and a product that fits is a failure), and the
 # MIR read (an `add`, an `if`, a loop the reader refuses as `loop`, and a
-# `bool` parameter it refuses as `parameter`), and a `let` body the body gate
-# compares rather than refuses.
+# `bool` parameter it refuses as `parameter`), a `let` body the body gate
+# compares rather than refuses, and a run that stops when the Rust reference is
+# outside the fragment.
 
 SELFTEST_FAIL=0
 
@@ -1050,6 +1069,24 @@ cmd_selftest() {
             st_ok "let+return candidate: verified, and the body nets are identical"
         else
             st_no "let+return candidate: expected verified + identical body net (rc=$rc)"
+            printf '%s\n' "$out" | sed 's/^/         /'
+        fi
+
+        # 18. The Rust side is read before anything is compared (G12.7 wired
+        #     into the run). A reference body outside the fragment stops the
+        #     run as a gap: without this row a loop could be "verified" against
+        #     a straight-line Austral reference, because the Rust file was only
+        #     prompt text.
+        out=$("$SELF" run --rust "$loop_rust" --function loop_sum \
+            --reference "$ref" --candidate "$tmp/outside.aum" \
+            --generator "$stub clean" --record "$tmp/outside.json" 2>&1)
+        rc=$?
+        if [ "$rc" -eq 2 ] \
+            && printf '%s' "$out" | grep -q '\[gap\] the Rust reference is not readable' \
+            && [ ! -e "$tmp/outside.aum" ]; then
+            st_ok "run gate 0: a Rust body outside the fragment is a gap, not a verdict"
+        else
+            st_no "run gate 0: expected exit 2 + [gap] + no candidate compared (rc=$rc)"
             printf '%s\n' "$out" | sed 's/^/         /'
         fi
     fi
