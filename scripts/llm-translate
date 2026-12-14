@@ -333,6 +333,7 @@ record() { # verdict, attempts, static, gate_a, gate_b, mir
         printf '  "open_body_gate": "%s",\n' "$5"
         printf '  "inputs": "the fixed call in main (loop-free fixture; no sampled inputs)",\n'
         printf '  "step_bound": "none (no loop in the compared fragment)",\n'
+        printf '  "behavioural_gate": "not covered — the Austral entrypoint returns ExitCode, which is success or failure and carries no value, so a sampled-input comparison has no output to read (G12.8)",\n'
         printf '  "verdict": "%s"\n' "$1"
         printf '}\n'
     } > "$RECORD"
@@ -757,7 +758,7 @@ cmd_mir() {
 
 # ── selftest ────────────────────────────────────────────────────────────────
 #
-# Eighteen rows, each a property of the loop rather than of a model: a missing
+# Nineteen rows, each a property of the loop rather than of a model: a missing
 # generator, a clean candidate, a changed literal, a cheat body that the
 # closed-value gate accepts and the open-body gate refuses, a compile error, a
 # missing oracle, a body outside the fragment, a repair that needs the second
@@ -766,8 +767,9 @@ cmd_mir() {
 # (both sides stop the process, and a product that fits is a failure), and the
 # MIR read (an `add`, an `if`, a loop the reader refuses as `loop`, and a
 # `bool` parameter it refuses as `parameter`), a `let` body the body gate
-# compares rather than refuses, and a run that stops when the Rust reference is
-# outside the fragment.
+# compares rather than refuses, a run that stops when the Rust reference is
+# outside the fragment, and the measured reason a sampled-input gate has no
+# output to read.
 
 SELFTEST_FAIL=0
 
@@ -841,8 +843,9 @@ cmd_selftest() {
         rc=$?
         if [ "$rc" -eq 0 ] && printf '%s' "$out" | grep -q 'verified' \
             && grep -q '"verdict": "verified"' "$tmp/clean.json" \
-            && grep -q '"open_body_gate": "identical"' "$tmp/clean.json"; then
-            st_ok "clean candidate: verified by all three gates"
+            && grep -q '"open_body_gate": "identical"' "$tmp/clean.json" \
+            && grep -q '"behavioural_gate": "not covered' "$tmp/clean.json"; then
+            st_ok "clean candidate: verified by all three gates, and the record names the gate that is not covered"
         else
             st_no "clean candidate: expected verified (rc=$rc)"
             printf '%s\n' "$out" | sed 's/^/         /'
@@ -1087,6 +1090,28 @@ cmd_selftest() {
             st_ok "run gate 0: a Rust body outside the fragment is a gap, not a verdict"
         else
             st_no "run gate 0: expected exit 2 + [gap] + no candidate compared (rc=$rc)"
+            printf '%s\n' "$out" | sed 's/^/         /'
+        fi
+
+        # 19. G12.8's reason is measured, not asserted: the record says a
+        #     sampled-input gate is not covered because there is no value
+        #     channel. Both halves are checked here, so the reason cannot go
+        #     stale: the entrypoint must be `ExitCode` (an `Int64` one is
+        #     refused by name), and `ExitCode` carries no payload.
+        local mod cases
+        mod=$(sed -n 's/^[ \t]*module body \([A-Za-z0-9_.]*\) is[ \t]*$/\1/p' "$ref" \
+            | head -n 1)
+        out=$(LD_LIBRARY_PATH="$ROOT/safestos/cranelift/target/release${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+            "$austral" compile "$ref" --entrypoint="$mod:main" \
+            --output="$tmp/int64-main.bin" 2>&1)
+        rc=$?
+        cases=$(sed -n '/^[ \t]*union ExitCode/,/^[ \t]*end;/p' "$ROOT/lib/builtin/Pervasive.aui" \
+            | grep -c '^[ \t]*case ')
+        if [ "$rc" -ne 0 ] && printf '%s' "$out" | grep -q 'must be .*ExitCode' \
+            && [ "$cases" -eq 2 ]; then
+            st_ok "no value channel: an Int64 entrypoint is refused, and ExitCode has two payload-free cases"
+        else
+            st_no "no value channel: expected the ExitCode refusal and 2 payload-free cases (rc=$rc, cases=$cases)"
             printf '%s\n' "$out" | sed 's/^/         /'
         fi
     fi

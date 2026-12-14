@@ -129,7 +129,8 @@ admitted. Exit 0 means in the fragment, 1 means outside it, 2 means nothing was
 measured (no `rustc`, the file does not compile, or the function is not in it).
 This names the MIR ops in the CPS vocabulary; it does not lower them to CoreIR
 or CPS, and it does not compare nets. Selftest rows 13-16 pin the `add`, the
-`if`, the loop and the parameter rule.
+`if`, the loop and the parameter rule; row 18 pins the read running first in
+`run` itself.
 
 ## The trap pair (G12.5)
 
@@ -158,7 +159,7 @@ two executables and needs `rustc` and `austral`.
 ## Commands
 
 ```sh
-# the whole selftest: eighteen rows over the fixtures, no model involved
+# the whole selftest: nineteen rows over the fixtures, no model involved
 ./scripts/llm-translate selftest
 
 # one run against a real generator: the command reads the prompt on stdin and
@@ -176,4 +177,13 @@ two executables and needs `rustc` and `austral`.
 
 Exit 0 means verified, 1 means refused (with the gate that refused it in the
 record), 2 means the run could not be made — no generator, no `dnx-verify`, no
-`austral`, or a body outside the fragment. The `[gap]` lines are not passes.
+`austral`, no `rustc` for the Rust read, or a body outside the fragment. The
+`[gap]` lines are not passes.
+
+`--record` writes the bounds with the verdict: `attempts`, `max_retries`,
+`inputs`, `step_bound`, and `behavioural_gate`. That last field reads
+`not covered`, and it is not modesty: an Austral entrypoint returns `ExitCode`,
+which is success or failure and carries no value, so a sampled-input comparison
+has nothing to read (G12.8). Selftest row 19 measures both halves of that
+reason. The trap pair is the only executed comparison today, and it compares a
+stop and a message, not a value.

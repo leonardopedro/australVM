@@ -23,7 +23,7 @@ shipped (`§9.2`–`§9.14`).** Landed across Sprints 6–9:
   `.github/workflows/pkg-chain.yml`, `scripts/pkg-chain-report-check`).
 - **§12 (2026-12-14): Rust ↔ AustralVM translation, LLM-assisted and
   Δ-Net-checked.** `scripts/llm-translate` and `examples/rust-translate/`
-  shipped the loop and three gates for one fragment (`§12.1b`, eighteen-row
+  shipped the loop and three gates for one fragment (`§12.1b`, nineteen-row
   selftest) plus a MIR reader for the Rust side; the Rust→net lowering does not
   exist and nothing in this tree calls a model. §12 records what shipped, what is unbuilt and the measurement that
   changed the design — the net layer's closed comparison is a value check, and
@@ -3376,7 +3376,7 @@ same-architecture Linux kernel instead of a device.
 
 **Status (2026-12-14): the loop and its three gates are shipped for one
 fragment; the Rust→net lowering is not.** `scripts/llm-translate` and
-`examples/rust-translate/` implement §12.3's loop and pass an eighteen-row
+`examples/rust-translate/` implement §12.3's loop and pass a nineteen-row
 selftest, and the runs settled one design question that the generic sketch got
 wrong for this tree: the net layer's *closed* comparison is a value check, so
 it needs an open-body comparison beside it (§12.1b). The Rust side is read from
@@ -3466,7 +3466,7 @@ The three gates, in order:
   the function itself, parameters unknown, so the digests compare the program
   and not one of its values.
 
-`scripts/llm-translate selftest` — eighteen rows, all `[pass]` on this host:
+`scripts/llm-translate selftest` — nineteen rows, all `[pass]` on this host:
 
 | row | what it pins |
 |---|---|
@@ -3488,6 +3488,7 @@ The three gates, in order:
 | 16 | G12.7 control: a `bool` parameter is refused as `parameter`, not dropped from the count |
 | 17 | a `let` + `return` candidate verifies, and the open-body gate says the nets are identical |
 | 18 | the Rust read runs first: a reference outside the fragment (`LoopSum.rs`) stops `run` as a gap, and no candidate is compared |
+| 19 | G12.8, measured: an `Int64` entrypoint is refused by name, and `ExitCode` has two payload-free cases — the reason there is no sampled-input gate yet |
 
 Row 4 is the measurement that shaped the loop, and it corrects the sketch.
 `((x - y) + 8)` returns the reference's `7` on `main`'s fixed call, and
@@ -3608,15 +3609,23 @@ Shipped today (§12.1b): steps 1–3 and the repair loop, plus a fourth gate tha
 compares the two *bodies* rather than the two `main` values. Before step 1 the
 reference is read from its MIR (G12.7), so the Rust file is read rather than
 quoted and a body outside the fragment stops the run. Step 5 — the behavioural
-gate that is the only cover for loops — is unbuilt.
+gate that is the only cover for loops — is unbuilt, and **G12.8** records why:
+the Austral entrypoint returns `ExitCode`, which is success or failure and
+carries no value, so a run has no channel to read a computed `Int64` from.
+Measured two ways (selftest row 19): `austral compile` refuses an `Int64` `main`
+with "The type of the entrypoint function must be `ExitCode`", and
+`lib/builtin/Pervasive.aui` gives `ExitCode` exactly two payload-free cases.
+Step 5 therefore needs a runtime output channel before it can be built; until
+then the trap pair is the only executed comparison, and it compares a stop and
+a message, not a value. The record says so in `behavioural_gate`.
 
-### §12.4 Milestones (all unbuilt; sizes are the intended work)
+### §12.4 Milestones (M1 and M2 shipped in part; the sizes are the intended work)
 
 | milestone | content | status |
 |---|---|---|
 | M1 | loop-free `Int64`/`Bool` Rust function → candidate Austral, structural gate only; the shipped §4.16 `add`/`apply` pairs are the fixtures | **shipped 2026-12-14 as the gate loop** (§12.1b): the fixtures, the three gates and the repair loop exist; the Rust file is prompt text, not a lowered net |
 | M2 | the Rust frontend: a *bounded* subset (`let`, arithmetic, `if`, tuple return, `&mut` as a returned pair) lowered to CoreIR and to CPS, with a differential test against the compiler on the same source | **partly built 2026-12-14**: the reader exists (`scripts/llm-translate mir`, G12.7) — it takes the function out of `rustc -Zunpretty=mir`, names its arithmetic op and its `if` shape (comparison plus bool switch, no back edge), requires every parameter to be `i64`, and refuses everything else, `loop` and `match` included. The lowering to CoreIR/CPS and the differential test are still missing; the reader means the Rust side is measured, not that it is translated |
-| M3 | loops: `for`/bounded `while` on the Rust side lowered to the same finite-range fold, checked by the behavioural gate; the structural gate still refuses loops and says so | **unbuilt** — depends on M2 |
+| M3 | loops: `for`/bounded `while` on the Rust side lowered to the same finite-range fold, checked by the behavioural gate; the structural gate still refuses loops and says so | **unbuilt** — depends on M2, and its behavioural gate depends on G12.8's output channel |
 | M4 | counterexample diff in `dnx-verify` (node-level, for `Verdict::Different`) plus the repair loop over it | **unbuilt** — depends on M1–M3 |
 
 ### §12.5 Boundaries (enforced, not promised)
@@ -3682,6 +3691,14 @@ belongs here as `scripts/llm-translate` with its fixtures under
   stops the run as a gap before a candidate is compared.*
   A stable `rustc` prints MIR only with `RUSTC_BOOTSTRAP=1`, so the gate sets it
   and says which compiler it used; this names the ops, it does not lower them.*
+* **G12.8** a comparison this loop cannot run is *recorded as not covered*, not
+  left out: §12.3 step 5 samples inputs and compares outputs, and the Austral
+  side has no output to compare. *Shipped as the record's `behavioural_gate`
+  field plus selftest row 19, which measures both halves of the reason: an
+  `Int64` entrypoint is refused by `austral compile` ("must be `ExitCode`"),
+  and `ExitCode` declares two payload-free cases. A runtime output channel makes
+  this field a comparison; until then `inputs` and `step_bound` describe a run
+  that compares bodies, not samples.*
 
 ### §12.7 What this section does not claim
 
@@ -3692,7 +3709,8 @@ reads the Rust side's MIR but does not lower it: a `[pass]` there says the body
 is one arithmetic op or one `if`, not that any net describes it. Loops,
 `u8`/`u32` widths and enums have no net-level check at all, an `if` is named by
 the reader but not compared by the net layer, the
-behavioural gate of §12.3 step 5 does not exist yet, and every "verified" here
-compared a human-written reference against a fixture. The model's role stays
+behavioural gate of §12.3 step 5 does not exist yet (G12.8: the Austral side
+reports `ExitCode`, success or failure, so there is no value to compare), and
+every "verified" here compared a human-written reference against a fixture. The model's role stays
 what the generic sketch says it is: an untrusted source of candidates whose
 only standing is what the gates say about them.
