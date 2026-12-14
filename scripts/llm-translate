@@ -519,7 +519,8 @@ cmd_trap() {
 # with its own line, so "the Rust file is prompt text" becomes a measured
 # statement about what the file does. A back edge is refused as `loop`, and a
 # `switchInt` on a non-bool value as `match`, because both look like an `if` on
-# shape alone. A stable `rustc` prints MIR only with `RUSTC_BOOTSTRAP=1` set;
+# shape alone; a parameter that is not `i64` is refused as `parameter`, because
+# counting `: i64` in the header used to drop every other parameter. A stable `rustc` prints MIR only with `RUSTC_BOOTSTRAP=1` set;
 # that is how the flake's 1.99.1 is called here. Exit 0: in the fragment. 1:
 # outside it (a finding). 2: nothing was measured (no `rustc`, the file does not
 # compile, or the function is not in it).
@@ -642,7 +643,7 @@ cmd_mir() {
             if (s ~ /^_[0-9]+ = /) { bad("operation", s); return 1 }
             bad("construct", s); return 1
         }
-        BEGIN { inside = 0; failed = 0; nbad = 0; nparams = 0; ret = ""; cur = 0 }
+        BEGIN { inside = 0; failed = 0; nbad = 0; nparams = 0; ret = ""; cur = 0; params = "" }
         {
             line = $0
             if (!inside) {
@@ -652,7 +653,20 @@ cmd_mir() {
                     if (match(header, /-> [A-Za-z0-9_()]+ \{$/)) {
                         ret = substr(header, RSTART + 3, RLENGTH - 5)
                     }
-                    nparams = gsub(/: i64[,)]/, "&", header)
+                    # Every parameter must be an `i64`. Counting `: i64` was
+                    # not enough: it dropped a `bool` or `u8` parameter and
+                    # still called the body in the fragment.
+                    params = header
+                    if (match(params, /\(/)) params = substr(params, RSTART + 1)
+                    sub(/\).*/, "", params)
+                    nparams = 0
+                    np = split(params, plist, ",")
+                    for (i = 1; i <= np; i++) {
+                        pt = trim(plist[i])
+                        if (pt == "") continue
+                        if (pt !~ /^_[0-9]+: i64$/) bad("parameter", header)
+                        else nparams++
+                    }
                 }
                 next
             }
@@ -710,14 +724,15 @@ cmd_mir() {
 
 # ── selftest ────────────────────────────────────────────────────────────────
 #
-# Fifteen rows, each a property of the loop rather than of a model: a missing
+# Sixteen rows, each a property of the loop rather than of a model: a missing
 # generator, a clean candidate, a changed literal, a cheat body that the
 # closed-value gate accepts and the open-body gate refuses, a compile error, a
 # missing oracle, a body outside the fragment, a repair that needs the second
 # attempt, the two-frontend agreement (a fixture both accept, and an `if`
 # control the compiler accepts while the net translator refuses), the trap pair
 # (both sides stop the process, and a product that fits is a failure), and the
-# MIR read (an `add`, an `if`, and a loop the reader refuses as `loop`).
+# MIR read (an `add`, an `if`, a loop the reader refuses as `loop`, and a
+# `bool` parameter it refuses as `parameter`).
 
 SELFTEST_FAIL=0
 
@@ -735,6 +750,7 @@ cmd_selftest() {
     local ovf_aum="$fixtures/OverflowMul.aum"
     local branch_rust="$fixtures/BranchSum.rs"
     local loop_rust="$fixtures/LoopSum.rs"
+    local bool_rust="$fixtures/BoolParam.rs"
     ST_TMP=$(mktemp -d)
     local tmp=$ST_TMP
     trap 'rm -rf "$ST_TMP"' EXIT
@@ -747,6 +763,7 @@ cmd_selftest() {
     [ -r "$ovf_aum" ] || die 2 "missing fixture: $ovf_aum"
     [ -r "$branch_rust" ] || die 2 "missing fixture: $branch_rust"
     [ -r "$loop_rust" ] || die 2 "missing fixture: $loop_rust"
+    [ -r "$bool_rust" ] || die 2 "missing fixture: $bool_rust"
 
     local oracle=${DNX_VERIFY:-}
     if [ -z "$oracle" ]; then
@@ -976,6 +993,19 @@ cmd_selftest() {
             st_ok "mir control: a back edge is refused as a loop"
         else
             st_no "mir control: expected exit 1 naming loop (rc=$rc)"
+            printf '%s\n' "$out" | sed 's/^/         /'
+        fi
+
+        # 16. G12.7's second control: a `bool` parameter is outside the
+        #     fragment. Counting `: i64` in the header dropped it and reported
+        #     `0 i64 parameter(s)`, so the row pins the refusal itself.
+        out=$("$SELF" mir --rust "$bool_rust" --function widened 2>&1)
+        rc=$?
+        if [ "$rc" -eq 1 ] \
+            && printf '%s' "$out" | grep -q '\[FAIL\].*BoolParam.rs: widened is outside the compared fragment: parameter'; then
+            st_ok "mir control: a non-i64 parameter is refused, not dropped"
+        else
+            st_no "mir control: expected exit 1 naming the parameter (rc=$rc)"
             printf '%s\n' "$out" | sed 's/^/         /'
         fi
     fi

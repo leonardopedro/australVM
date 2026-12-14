@@ -15,6 +15,7 @@ loop accepts it only when three gates agree.
 | `IfBranch.aum` | the G12.2 control: an `if` body the compiler accepts and the net translator refuses |
 | `BranchSum.rs` | the G12.7 `if` fixture: a comparison and a bool switch, read as `cmp_gt` and `if` |
 | `LoopSum.rs` | the G12.7 control: a `while` body the MIR reader must refuse as a `loop` |
+| `BoolParam.rs` | the G12.7 control: a `bool` parameter the MIR reader must refuse as `parameter` |
 | `OverflowMul.rs` / `OverflowMul.aum` | the G12.5 trap pair: a `u64` product that does not fit |
 
 `AddPair.rs` has no Rust→net *lowering* behind it: the lowering is M2 in §12
@@ -109,13 +110,16 @@ as one `add`; `sub` and `mul` are the same shape. A comparison followed by
 one comparison name and one `if`. A `while` body has the same comparison and the
 same switch, so only a back edge (`goto -> bb1` from a later block) separates a
 loop from an `if`; the reader refuses that as `loop`, and a `switchInt` on a
-value that is not a `bool` as `match`. Everything else is a finding: the reader
+value that is not a `bool` as `match`. Every parameter must be `i64`; a header
+with any other parameter type is refused as `parameter`, because counting the
+`: i64` in the header dropped the other parameters and still reported the body
+as inside the fragment. Everything else is a finding: the reader
 is a whitelist, so a construct it does not know is refused with its line, never
 admitted. Exit 0 means in the fragment, 1 means outside it, 2 means nothing was
 measured (no `rustc`, the file does not compile, or the function is not in it).
 This names the MIR ops in the CPS vocabulary; it does not lower them to CoreIR
-or CPS, and it does not compare nets. Selftest rows 13-15 pin the `add`, the
-`if` and the loop.
+or CPS, and it does not compare nets. Selftest rows 13-16 pin the `add`, the
+`if`, the loop and the parameter rule.
 
 ## The trap pair (G12.5)
 
@@ -144,7 +148,7 @@ two executables and needs `rustc` and `austral`.
 ## Commands
 
 ```sh
-# the whole selftest: fifteen rows over the fixtures, no model involved
+# the whole selftest: sixteen rows over the fixtures, no model involved
 ./scripts/llm-translate selftest
 
 # one run against a real generator: the command reads the prompt on stdin and
