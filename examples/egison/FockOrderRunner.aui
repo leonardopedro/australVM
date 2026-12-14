@@ -9,4 +9,14 @@ module Example.EgisonFockOrderRunner is
     --- `fo_bench_first` repeated over one prebuilt string (the timed path for
     --- the one-row case).
     function fo_bench_first_batch(): Int64;
+
+    --- E5 probes for the normal-order decomposition: `fo_bench_order` repeated
+    --- over one prebuilt string, and the pieces a recursive step pays for (the
+    --- cursor scan, the terminal fold, and an allocate/release pair), plus a
+    --- copy of one string, which neither a scan nor a child pays now.
+    function fo_bench_order_batch(): Int64;
+    function fo_bench_copy_batch(): Int64;
+    function fo_bench_scan_batch(): Int64;
+    function fo_bench_fold_batch(): Int64;
+    function fo_bench_allocate_batch(): Int64;
 end module.

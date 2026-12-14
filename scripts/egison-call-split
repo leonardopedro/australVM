@@ -46,6 +46,14 @@ GROUPS = [
             ("fo_bench_first", 1, "single: first violation, 8 cells"),
             ("fo_bench_first_batch", 512, "batched: the same scan, 512x"),
             ("fo_bench_order", 1, "single: full normal ordering, 8 codes"),
+            # The pieces one normal-ordering step pays for, each 512x in one
+            # call: the recursion does 48 scans, 95 target builds and 96
+            # checksum folds for this 16-term case, so these divide into it.
+            ("fo_bench_order_batch", 512, "batched: the full ordering, 512x"),
+            ("fo_bench_copy_batch", 512, "batched: one 8-cell copy, 512x"),
+            ("fo_bench_scan_batch", 512, "batched: one cursor scan to Done, 512x"),
+            ("fo_bench_fold_batch", 512, "batched: one terminal fold, 512x"),
+            ("fo_bench_allocate_batch", 512, "batched: one allocate/release, 512x"),
         ],
         ("fo_bench_first", "fo_bench_first_batch", 512, "fo_bench_order"),
     ),
