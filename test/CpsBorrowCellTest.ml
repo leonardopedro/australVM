@@ -67,7 +67,7 @@ let rec expr (e : CpsGen.cps_expr) : lowered =
   | CpsGen.CmpLt (a, b) | CpsGen.CmpGt (a, b) | CpsGen.CmpLte (a, b)
   | CpsGen.CmpGte (a, b) | CpsGen.CmpEq (a, b) | CpsGen.CmpNeq (a, b)
   | CpsGen.And (a, b) | CpsGen.Or (a, b) | CpsGen.Add (a, b)
-  | CpsGen.Sub (a, b) | CpsGen.Mul (a, b) -> merge (expr a) (expr b)
+  | CpsGen.Sub (a, b) | CpsGen.Mul (a, b) | CpsGen.Div (a, b) -> merge (expr a) (expr b)
   | CpsGen.Not inner -> expr inner
 
 let rec stmt (s : CpsGen.cps_stmt) : lowered =

@@ -258,7 +258,11 @@ shell, so the `nix-shell -p python3 --run …` wrapper is part of each command:
   `selftest` before `cargo test` (`build-and-test.yml`), which is what keeps it
   from rotting. `make annotation-selftests` runs it and
   `scripts/avm-hot-bench-report`'s selftest locally (plain bash: no dune, no
-  bridge).
+  bridge). The green path fills the ten slots with per-binary lines, so the
+  workspace total used to be the eleventh and unreadable; the avm-pkg step now
+  writes the `expect` output to `$GITHUB_STEP_SUMMARY` and emits the total line
+  as the step's **first** `::notice` (`title=avm-pkg test totals`), ahead of
+  the census lines.
   The workspace total is written down three times — this step's own name
   (`(N passed / M ignored, measured DATE)`), the README banner and §3 of
   `PLAN_avm_pkg.md` — so `declared [ROOT]` compares them (exit 1, naming the
@@ -291,7 +295,15 @@ shell, so the `nix-shell -p python3 --run …` wrapper is part of each command:
   the reader; its negative control restores a column-0 `gate:` selector and
   requires the clocks to disappear, which is the 2026-12-13 defect it caught.
   The nightly `drift-controls` job runs it before the sweep, and
-  `make annotation-selftests` runs it locally.
+  `make annotation-selftests` runs it locally. `--pending` records every recent
+  completed run the table has no row for (the catch-up path: a run whose
+  watcher died with its sandbox is still appendable later), and `--dump PATH`
+  writes the raw notices behind the rows. The nightly workflow's
+  `record-clocks` job (`needs: [drift-controls, drift-serial]`, `always()`, 10
+  min) runs the reader on GitHub's infrastructure after both halves and
+  uploads the rows and raw notices as a 90-day artifact plus the job summary,
+  so the evidence outlives any one machine; it does not commit —
+  `nightly-record --pending --write` is the one-command owner catch-up.
 - `scripts/ci-logs` — reads a GitHub Actions job's log through the REST API
   with `GH_TOKEN` (or `GITHUB_TOKEN`) from the environment, because the web log
   needs admin rights. No arguments: the latest run on the current branch, its
@@ -380,9 +392,11 @@ shell, so the `nix-shell -p python3 --run …` wrapper is part of each command:
   `mm0/exports/` and reports an explained gap without it. Re-record an intended
   byte change deliberately, in the same commit: `make check-typing-proof RECORD=1`.
 - `scripts/check-todo-ledger` — code files (`*.rs`/`*.sh`/`*.py`/`*.toml`)
-  carry no `TODO`/`FIXME`/`HACK`/`XXX` marker unless the file is reviewed in
-  `docs/TODO_LEDGER.md`; a ledger entry whose file no longer carries a
-  marker is reported `[stale]` so it leaves with the work. Markdown
+  carry no `TODO`/`FIXME`/`HACK`/`XXX` marker unless the file is listed in
+  `docs/TODO_LEDGER.md` with a reviewed reason (the gate checks the listing;
+  the reason is the review, and its closing line does not claim it); a ledger
+  entry whose file no longer carries a marker is reported `[stale]` so it
+  leaves with the work. Markdown
   historical status prose is out of scan scope by policy.
 - `scripts/check-distributed-contracts` — the D00 structural checker for
   `docs/distributed/EXECUTION.md` (its baseline block) and
@@ -405,9 +419,12 @@ shell, so the `nix-shell -p python3 --run …` wrapper is part of each command:
   1 on any uncovered or overstated opcode. `--corpus` compiles the example
   modules whose CPS path produces a function and censuses the union (one module
   only measures one kernel), and requires the opcodes left unexercised to be
-  exactly its `UNREACHABLE_OPCODES` pin. That pin is **empty since 2026-11-14**
-  (23 of 23 emitted; 905 reads at that measurement, **1173 reads at the
-  2026-12-13 re-measurement**): `sub`/`mul` come from
+  exactly its `UNREACHABLE_OPCODES` pin (an opcode named there is *not* read by
+  this corpus, which is not the same as unreachable). It held no opcode from
+  2026-11-14 and holds `div` since 2026-12-13 (905 reads at the first
+  measurement, **1173 reads at the 2026-12-13 re-measurement**, where 23 of the
+  24 declared opcodes are read and 0x0B `div` has a producer but no dividing
+  module in this corpus): `sub`/`mul` come from
   `Compiler_cps.trapping_arith_op` turning the Pervasive
   `trappingSubtract`/`trappingMultiply` calls into 0x06/0x18 (the JIT keeps the
   trap-on-overflow contract via `emit_trapping_arith`), `add` comes from the
@@ -422,7 +439,7 @@ shell, so the `nix-shell -p python3 --run …` wrapper is part of each command:
   and its count is pinned as `-- unchecked-citations: N` in `mm0/isa.mm0` — an
   unchecked citation can be declared, but not added or re-labelled silently.
   `ISA_REGISTRY` is the instruction-side twin of `SYMBOL_REGISTRY`.
-- `scripts/isa-encdec [--write]` — regenerates the `encdec` table and its 23
+- `scripts/isa-encdec [--write]` — regenerates the `encdec` table and its 24
   proofs plus the three `step_refines` proofs in `mm0/isa.mm0`, and derives
   `mm0/isa.mm1` (the MM0 proof file) from it. MM0 splits the two:
   `mm0-rs compile mm0/isa.mm1 <mmb>` (output is positional, not `-o`) then

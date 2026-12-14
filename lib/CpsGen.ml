@@ -14,6 +14,7 @@
    0x05: Add(a, b)
    0x06: Sub(a, b)
    0x07: Return(value)
+   0x0B: Div(a, b)
 *)
 
 open Stages.Mtast
@@ -104,6 +105,7 @@ type cps_expr =
   | Add of cps_expr * cps_expr
   | Sub of cps_expr * cps_expr
   | Mul of cps_expr * cps_expr
+  | Div of cps_expr * cps_expr
   | Not of cps_expr
 
 and cps_stmt =
@@ -149,6 +151,7 @@ let rec string_of_expr = function
   | Add (a, b) -> "(" ^ string_of_expr a ^ " + " ^ string_of_expr b ^ ")"
   | Sub (a, b) -> "(" ^ string_of_expr a ^ " - " ^ string_of_expr b ^ ")"
   | Mul (a, b) -> "(" ^ string_of_expr a ^ " * " ^ string_of_expr b ^ ")"
+  | Div (a, b) -> "(" ^ string_of_expr a ^ " / " ^ string_of_expr b ^ ")"
   | Not e -> "!" ^ string_of_expr e
 
 and string_of_stmt = function
@@ -254,6 +257,10 @@ let rec serialize_cps_expr w expr =
       serialize_cps_expr w b
   | Mul (a, b) ->
       write_op w Cps_codec.Mul;
+      serialize_cps_expr w a;
+      serialize_cps_expr w b
+  | Div (a, b) ->
+      write_op w Cps_codec.Div;
       serialize_cps_expr w a;
       serialize_cps_expr w b
   | Not e ->

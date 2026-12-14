@@ -361,6 +361,12 @@ jobs:
       - name: Multi-cell image with a provider cell
         run: nix develop -c bash ./examples/nix-pkg/multi-cell.sh
 
+      # The same link as x86_64 cells, asserted: the check requires both linked
+      # images to execute there and exits 2 rather than 0 if the half could not
+      # run (the runner is x86_64, so it runs natively, with no emulator).
+      - name: Multi-cell provider link as x86_64 cells
+        run: nix develop -c bash scripts/check-nix-pkg-multi
+
       # The plan closure is resolved from the store by derivation id (there is
       # no --cells directory). A dependency that was never built must be
       # refused by derivation name and id, before any owner cell is read.
@@ -549,6 +555,13 @@ jobs:
       # It needs nothing but python3, which the hosted image has.
       - name: the census selftest pins its counts, exit statuses and annotation
         run: bash scripts/check-census-selftest
+
+      # The TODO-ledger gate was hand-run until now: it needs only grep, and its
+      # absence from CI meant an unledgered marker could land on master and stay
+      # there. Its own scan is what decides, so the step is the gate verbatim —
+      # no `|| true`, because a marker in an unledgered file is the finding.
+      - name: every code marker sits in a ledgered file
+        run: bash scripts/check-todo-ledger
 
   # ── Cranelift JIT + safestos integration stack ────────────────────
   # H1 (PLAN_HARNESS): maintenance-invariant gate. Requires the sibling
@@ -876,6 +889,18 @@ jobs:
               exit 1
             }
             printf '%s\n' "$totals"
+            # The total is the single line the step's name claims, and the
+            # per-binary census below fills GitHub's ten annotations for this
+            # step — on the 392-run green path the total was the eleventh and
+            # never shown. Publish it where the cap does not apply (the step
+            # summary, which the run page renders) and as the step's *first*
+            # annotation, ahead of the per-binary lines, so at least one of the
+            # ten names the workspace total.
+            {
+              printf '### avm-pkg test census\n\n```\n%s\n```\n' "$totals"
+            } >>"$GITHUB_STEP_SUMMARY"
+            printf '::notice title=avm-pkg test totals::%s\n' \
+              "$(printf '%s\n' "$totals" | head -1)"
           fi
           # Exits with cargo's status, so the step still fails on a red suite.
           bash "$GITHUB_WORKSPACE/scripts/avm-test-census" --status "$status" "$log"

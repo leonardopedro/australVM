@@ -4,7 +4,7 @@
 `mm0/isa.mm0` used to state the byte round trip as one axiom over uninterpreted
 `enc`/`dec`. That is not provable, and it was not a statement about anything:
 MM0 has no pattern matching, so a codec can only be *stated* finitely. This
-script writes that finite statement for the 23 opcodes `ISA_REGISTRY` declares,
+script writes that finite statement for the 24 opcodes `ISA_REGISTRY` declares,
 and with it the proof of `decode (encode i) = i` for each instruction:
 
     term ins_add: Ins;                                    -- the instruction
@@ -14,7 +14,7 @@ and with it the proof of `decode (encode i) = i` for each instruction:
 
 The theorem follows from the two equations by congruence and transitivity, so it
 is proved rather than assumed (`scripts/verify-invariants` re-checks it with
-mm0-rs + mm0-c every run). What is now trusted is the *table* — 23 lines saying
+mm0-rs + mm0-c every run). What is now trusted is the *table* — 24 lines saying
 "this instruction is this byte" — and that table is not a memory: it is the same
 table `safestos/cranelift/src/isa.rs` holds (`scripts/isa-census` compares it to
 the JIT's decoder) and `lib/Cps_codec.ml` holds (`test/CpsCodecTest.ml` compares

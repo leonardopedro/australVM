@@ -205,10 +205,10 @@ checksum unchanged. They were re-recorded a third time after the batched
 one-row entries, again with every checksum unchanged: the six single-result
 rows fall from 0.008-0.049 ms per call to 0.00010-0.00117 ms per operation.
 The 2026-12-13 reports are the recording of the native `+` opcode, the direct
-set fold and the batched `fock_wick`: `comb2_3200` 0.121 -> 0.063 ms,
-`set_pairs_200` 1.259 -> 0.570 ms, `set_pairs_100` 0.320 -> 0.190 ms, and the
-compare's overall geometric mean 0.95x -> 0.49x, with all 25 checksums still
-agreeing.
+set fold, the inlined fold row and the batched `fock_wick`: `comb2_3200`
+0.121 -> 0.054 ms, `set_pairs_200` 1.259 -> 0.546 ms, `set_pairs_100`
+0.320 -> 0.178 ms, and the compare's overall geometric mean 0.95x -> 0.51x,
+with all 25 checksums still agreeing.
 
 ### E5 release status
 
@@ -216,33 +216,40 @@ agreeing.
 above 2.0. Measured 2026-12-13 in two ways:
 
 - `docs/data/egison/2026-12-13-compare.tsv` (all 25 checksums agree; each row's
-  geometric mean over 5 comparator samples): **0.49x** overall over 25 rows,
-  fair_search 0.14x, non_free 0.87x, fock 0.57x, list_scan 0.79x.
+  geometric mean over 5 comparator samples): **0.51x** overall over 24 rows,
+  fair_search 0.13x, non_free 0.88x, fock 1.35x, list_scan 0.73x.
 - `docs/data/egison/2026-12-13-reference.tsv` (the plan's statistic: 20 paired,
   order-alternating samples, median per case, geometric mean within each
-  family, families weighted equally, paired bootstrap): overall **0.61x,
-  95% [0.58, 0.64]**, inside the 1.25 target; fair_search 0.20x [0.18, 0.23],
-  fock 0.75x [0.67, 0.89], list_scan 0.94x [0.86, 1.00], non_free 0.95x
-  [0.92, 0.97].
+  family, families weighted equally, paired bootstrap): overall **0.58x,
+  95% [0.52, 0.62]**, inside the 1.25 target; fair_search 0.21x [0.16, 0.24],
+  fock 0.71x [0.57, 0.84], list_scan 0.84x [0.74, 0.94], non_free 0.90x
+  [0.88, 0.92].
 
 The overall target is met. 22 of the 25 measured cases are under 2.0x, and the
 three that are not are named by the reference job itself (see "Per-case
-bound" below): `set_stream_prefix_50` 6.78x, `fock_normal_order` 5.75x and
-`set_pairs_100` 2.55x.
+bound" below): `set_stream_prefix_50` 4.49x, `fock_normal_order` 4.42x and
+`set_pairs_100` 2.37x.
 
 The three cases this round targeted are under the bound: `comb2_1600` and
-`comb2_3200` 1.41x, `set_pairs_200` 1.76x [1.67, 1.80], `fock_wick` 0.38x. The
-remaining over-bound cases are not scan arithmetic: `set_stream_prefix_50` and
+`comb2_3200` 1.23x, `set_pairs_200` 1.59x, `fock_wick` 0.42x. The remaining
+over-bound cases are not scan arithmetic: `set_stream_prefix_50` and
 `fock_normal_order` are small fixed workloads where the 11 µs `call` round trip
-is still most of the measurement, and `set_pairs_100` is the same set fold as
-its 200-cell sibling (1.76x) carrying a 27 µs representative-construction scan
-that is O(n²) in the cell count: it is 19% of that case's 143 µs best-case
-time. The case's own best-case ratio (bench minimum 0.179 ms against Sweet's
-0.088 ms) is 2.03x; the 2.55x is the median of 20 pairs recorded while this
-host carried load 16 from other builds, and the sweet side barely moves with
-load while ours does. Closing it needs a linear representative construction,
-which the rule cannot express today: `Index` and `Int64` do not convert, so a
-hash index has no way back into `get`/`put`.
+is still most of the measurement.
+
+`set_pairs_100` is the one targeted case still over, at 2.37x. Its fold now
+inlines the row (no `reduceValues` call) and walks the `reps x reps` order
+directly, which took it 2.55x -> 2.37x and its sibling `set_pairs_200` against
+Sweet from 1.76x to 1.59x; moving the cells behind one pointer read instead of
+a `get` call per row was measured and changed nothing (2.37x either way). What
+is left is the checksum row itself: `total / 1000000007` twice per row is a
+call to `Austral.Pervasive::trappingDivide` — the bridge's
+`au_trapping_divide`, a `checked_div` — because the CPS instruction set has no
+division opcode, while GHC strength-reduces a constant divisor into a multiply
+and a shift. Closing this case needs that opcode (with its trapping contract)
+and its model, registry and census entries, not another rule-side change. Its
+representative construction is also O(n²) (27 µs of the 100-cell case) and
+cannot become a hash index: `Index` and `Int64` do not convert, so a hash
+position has no way back into `get`/`put`.
 
 ### Per-case bound
 

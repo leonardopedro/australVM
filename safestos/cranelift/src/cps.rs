@@ -1029,6 +1029,40 @@ fn declare_import<M: Module>(jit: &mut M, name: &str, argc: usize) -> Result<Fun
 /// would silently change program meaning. The overflow branch calls the very
 /// helper the call-based lowering used, so both paths abort with the same
 /// message and cannot drift.
+/// Opcode 0x0B, `div`, under the trapping contract of the `trappingDivide`
+/// method it replaces. `sdiv` itself faults on a zero divisor and on
+/// `i64::MIN / -1` — a hardware exception, not the `abort` the contract
+/// promises, and one a JIT caller cannot catch — so both cases branch to the
+/// method's own abort path first and the `sdiv` only runs where it is
+/// defined.
+fn emit_trapping_div<M: Module>(
+    jit: &mut M,
+    mgr: &mut BlockManager,
+    a: Value,
+    b: Value,
+) -> Result<Value, String> {
+    let zero = mgr.builder.ins().iconst(types::I64, 0);
+    let is_zero = mgr.builder.ins().icmp(IntCC::Equal, b, zero);
+    let worst = mgr.builder.ins().iconst(types::I64, i64::MIN);
+    let is_worst = mgr.builder.ins().icmp(IntCC::Equal, a, worst);
+    let minus_one = mgr.builder.ins().iconst(types::I64, -1);
+    let is_minus_one = mgr.builder.ins().icmp(IntCC::Equal, b, minus_one);
+    let overflow = mgr.builder.ins().band(is_worst, is_minus_one);
+    let undefined = mgr.builder.ins().bor(is_zero, overflow);
+    let ok_block = mgr.create_block();
+    let trap_block = mgr.create_block();
+    mgr.builder
+        .ins()
+        .brif(undefined, trap_block, &[], ok_block, &[]);
+    mgr.switch_to_block(trap_block);
+    let fid = declare_import(jit, "Austral.Pervasive::trappingDivide", 2)?;
+    let fref = jit.declare_func_in_func(fid, mgr.builder.func);
+    mgr.builder.ins().call(fref, &[a, b]);
+    mgr.emit_jump(ok_block);
+    mgr.switch_to_block(ok_block);
+    Ok(mgr.builder.ins().sdiv(a, b))
+}
+
 fn emit_trapping_arith<M: Module>(
     jit: &mut M,
     mgr: &mut BlockManager,
@@ -1732,6 +1766,29 @@ fn emit_expr<M: Module>(
                 module_name,
             )?;
             emit_trapping_arith(jit, mgr, a, b, '-')
+        }
+        0x0B => {
+            let a = emit_expr(
+                jit,
+                reader,
+                mgr,
+                vars,
+                name_map,
+                import_map,
+                caller_name,
+                module_name,
+            )?;
+            let b = emit_expr(
+                jit,
+                reader,
+                mgr,
+                vars,
+                name_map,
+                import_map,
+                caller_name,
+                module_name,
+            )?;
+            emit_trapping_div(jit, mgr, a, b)
         }
         0x10 => {
             let a = emit_expr(

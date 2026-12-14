@@ -1123,12 +1123,13 @@ PY
             gap "W8: mm0/isa.mm0 not re-checked (no mm0 toolchain)"
         fi
 
-        # The encdec block is generated from ISA_REGISTRY and its 23 proofs are
-        # checked above; what this adds is that the committed artifacts are the
-        # ones the generator produces *now* (a table edit without a regenerate),
-        # that the count is 23/23, and the negative control: dropping one table
-        # line must leave a theorem unprovable rather than silently accepted, so
-        # a `theorem` cannot outlive the equation it was proved from.
+        # The encdec block is generated from ISA_REGISTRY and its proofs (one per
+        # table entry, 24 today) are checked above; what this adds is that the
+        # committed artifacts are the ones the generator produces *now* (a table
+        # edit without a regenerate), that the count is 24/24, and the negative
+        # control: dropping one table line must leave a theorem unprovable
+        # rather than silently accepted, so a `theorem` cannot outlive the
+        # equation it was proved from.
         if [ -x "$repo_root/scripts/isa-encdec" ] && command -v mm0-rs >/dev/null 2>&1 \
                 && command -v mm0-c >/dev/null 2>&1; then
             if "$repo_root/scripts/isa-encdec" >"$_cert_tmp/encdec.log" 2>&1; then
@@ -1778,7 +1779,7 @@ PY
                 check "W8: scripts/isa-census covers the emitted opcodes" false
             fi
             # One module does not measure "the emitted subset": flux1d reads 8
-            # of the 23 opcodes. The corpus check compiles every example whose
+            # of the 24 opcodes. The corpus check compiles every example whose
             # CPS path produces a function and censuses the union, so an opcode
             # added to the decoder is caught even if flux1d never emits it.
             if "$repo_root/scripts/isa-census" --corpus >"$_cert_tmp/corpus.log" 2>&1; then

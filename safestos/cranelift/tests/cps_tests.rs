@@ -417,6 +417,30 @@ fn not_opcode_complements_zero_and_one() {
 }
 
 #[test]
+fn div_opcode_computes_the_quotient() {
+    let cps = cps_v1_named("op_div", &body_binop(0x0B, 84, 2));
+    assert_eq!(execute(compile(&cps)), 42);
+    // Operand order is not commutative: `2 / 84` is 0 and `-84 / 2` is -42, so
+    // a lowered `b / a` or an unsigned divide shows up here.
+    let cps = cps_v1_named("op_div_swapped", &body_binop(0x0B, 2, 84));
+    assert_eq!(execute(compile(&cps)), 0);
+    let cps = cps_v1_named("op_div_negative", &body_binop(0x0B, -84, 2));
+    assert_eq!(execute(compile(&cps)), -42);
+}
+
+/// The trap half of 0x0B. `sdiv` itself faults on a zero divisor and on
+/// `i64::MIN / -1` (SIGFPE, which a JIT caller cannot catch), so the opcode
+/// branches to `trappingDivide`'s abort first; without that branch the child
+/// would die of the signal instead of printing the contract's message.
+#[test]
+fn div_opcode_traps_on_zero_and_overflow() {
+    let out = run_trap_child("div", "zero");
+    assert_trapped(&out, "Overflow or division by zero in trappingDivide (Int64)");
+    let out = run_trap_child("div", "over");
+    assert_trapped(&out, "Overflow or division by zero in trappingDivide (Int64)");
+}
+
+#[test]
 fn mul_opcode_computes_the_product() {
     let cps = cps_v1_named("op_mul", &body_binop(0x18, 6, 7));
     assert_eq!(execute(compile(&cps)), 42);
@@ -1689,6 +1713,8 @@ fn arith_trap_child_exit() {
         ("add", "over") => (0x05, "child_add_over", i64::MAX, 1),
         ("sub", "over") => (0x06, "child_sub_over", i64::MIN, 1),
         ("mul", "over") => (0x18, "child_mul_over", i64::MAX, 2),
+        ("div", "zero") => (0x0B, "child_div_zero", 42, 0),
+        ("div", "over") => (0x0B, "child_div_over", i64::MIN, -1),
         other => panic!("unknown child spec {other:?}"),
     };
     let cps = cps_v1_named(name, &body_binop(op, a, b));

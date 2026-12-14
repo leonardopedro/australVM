@@ -21,6 +21,12 @@ fail() {
     exit 1
 }
 
+# Counted rather than described: the closing lines report what this run put
+# through the gate, so "every mutation" cannot come to mean a list that grew
+# without the sentence growing with it.
+ACCEPTED=0
+REFUSED=0
+
 [ -x "$ROOT/austral" ] || fail "$ROOT/austral is not executable"
 [ -x "$MODHOST" ] || fail "$MODHOST is missing; run make bridge"
 
@@ -128,6 +134,7 @@ check_accepted() {
     fi
     grep -q "$needle" "$TMP/verify.out" \
         || fail "acceptance note did not contain $needle"
+    ACCEPTED=$((ACCEPTED + 1))
 }
 
 check_refused() {
@@ -138,6 +145,7 @@ check_refused() {
     fi
     grep -q "$needle" "$TMP/verify.err" \
         || { cat "$TMP/verify.err" >&2; fail "refusal did not name $needle"; }
+    REFUSED=$((REFUSED + 1))
 }
 
 write_evidence "$PROFILE"
@@ -205,5 +213,5 @@ check_refused "$BAD" "profile = \"strict\""
 
 echo "check-verification-profile: compiler required mode fails closed (missing and refused prover)"
 echo "check-verification-profile: optional mode reports the prover gap"
-echo "check-verification-profile: evidence gate accepts the complete profile and refuses every mutation"
+echo "check-verification-profile: evidence gate accepted $ACCEPTED profile(s) and refused all $REFUSED mutation(s) it tried"
 echo "check-verification-profile: strict profile refuses stub ids, non-crypto artifacts, AllowAll and LocalConsensus"

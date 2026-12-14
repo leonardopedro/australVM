@@ -1075,19 +1075,20 @@ let note_checked_argument_transfer (key: string) (args: Mt.mexpr list): unit =
       | _ -> ())
     args
 
-(** `a + b`, `a - b` and `a * b` reach us as calls to the Pervasive trapping
-    methods (TypeCheckExpr.augment_arithmetic), and the JIT has had
-    `add`/`sub`/`mul` opcodes all along — unused, because a call was simpler.
-    Emit the instruction now so the arithmetic layer is measurable and
-    refinable; the JIT implements all three opcodes with the same
-    trap-on-overflow contract as the methods (`emit_trapping_arith`, `cps.rs`),
-    so this is not a semantic change. The `add` opcode also serves the
-    `for`-loop increment, which keeps that contract. *)
-let trapping_arith_op (q: qident): [ `Add | `Sub | `Mul ] option =
+(** `a + b`, `a - b`, `a * b` and `a / b` reach us as calls to the Pervasive
+    trapping methods (TypeCheckExpr.augment_arithmetic), and the JIT has had
+    `add`/`sub`/`mul`/`div` opcodes — some of them unused, because a call was
+    simpler. Emit the instruction now so the arithmetic layer is measurable and
+    refinable; the JIT implements them with the same trap-on-overflow contract
+    as the methods (`emit_trapping_arith`, `cps.rs`), so this is not a semantic
+    change. The `add` opcode also serves the `for`-loop increment, which keeps
+    that contract. *)
+let trapping_arith_op (q: qident): [ `Add | `Sub | `Mul | `Div ] option =
   let name = qident_to_string q in
   if ends_with name "trappingAdd" then Some `Add
   else if ends_with name "trappingSubtract" then Some `Sub
   else if ends_with name "trappingMultiply" then Some `Mul
+  else if ends_with name "trappingDivide" then Some `Div
   else None
 
 (* Float arithmetic must not reach the integer opcodes below: `Sub`/`Mul` on an
@@ -1383,6 +1384,7 @@ let rec convert_expr (expr: Mt.mexpr): CpsGen.cps_expr =
                  | Some `Add -> Add (ca, cb)
                  | Some `Sub -> Sub (ca, cb)
                  | Some `Mul -> Mul (ca, cb)
+                 | Some `Div -> Div (ca, cb)
                  | None -> App (ident_string (original_name q), [ca; cb])))
          | _ -> App (ident_string (original_name q), List.map convert_expr args))
       end
@@ -1437,6 +1439,7 @@ let rec convert_expr (expr: Mt.mexpr): CpsGen.cps_expr =
                | Some `Add -> Add (ca, cb)
                | Some `Sub -> Sub (ca, cb)
                | Some `Mul -> Mul (ca, cb)
+               | Some `Div -> Div (ca, cb)
                | None -> App (concrete_method_call_name id q, [ca; cb])))
        | _ -> App (concrete_method_call_name id q, List.map convert_expr args))
   | Mt.MGenericMethodCall (_, id, args, ty) ->
