@@ -518,6 +518,65 @@ pub fn patch_from_port(
     mount.apply_message(policy, &message)
 }
 
+/// One frame a ring drain applied, in the order it was applied. This is what a
+/// host loop reports after a call; it holds no pointer and no page, so a
+/// backend consumes it without ever naming the module's arena.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Applied {
+    /// A description was mounted; `mount` is the tree a later patch names.
+    Describe(Mount),
+    /// A patch was applied to the current mount.
+    Patch(Mounted),
+}
+
+/// Pop and apply every description and patch the module left in its ring page,
+/// in send order, until the ring is empty. `mount` is the host's current tree:
+/// a description replaces it, and a patch must name a node id that tree issued
+/// — so a module cannot patch a tree it has not mounted in this run, and a
+/// patch that arrives before any description is a refusal, not a no-op.
+///
+/// An empty ring is `Ok(vec![])`: "the module sent nothing" and "the module
+/// sent something the host refused" stay different answers.
+pub fn drain_from_ring(
+    arena: &mut [u8],
+    layout: RingLayout,
+    generation: u64,
+    mount: &mut Option<Mount>,
+    policy: &Policy,
+) -> Result<Vec<Applied>, String> {
+    let mut applied = Vec::new();
+    while let Some(message) = ipc::ring_pop(arena, layout, generation)? {
+        let tag = match message.fields.as_slice() {
+            [(tag, _)] => *tag,
+            fields => {
+                return Err(format!(
+                    "{LFI_UI_FRAME}: expected one field per frame, got {} field(s)",
+                    fields.len()
+                ))
+            }
+        };
+        match tag {
+            UI_TAG_DESCRIBE => {
+                let mounted = Mount::from_message(&message, policy)?;
+                *mount = Some(mounted.clone());
+                applied.push(Applied::Describe(mounted));
+            }
+            UI_TAG_PATCH => {
+                let current = mount.as_ref().ok_or_else(|| {
+                    format!("{LFI_UI_FRAME}: a patch arrived before any description was mounted")
+                })?;
+                applied.push(Applied::Patch(current.apply_message(policy, &message)?));
+            }
+            other => {
+                return Err(format!(
+                    "{LFI_UI_FRAME}: a UI frame tag of {other:#06x} is neither a description nor a patch"
+                ))
+            }
+        }
+    }
+    Ok(applied)
+}
+
 /// Mount a described tree: validate the caps, resolve the tokens (the module's
 /// `set` rules first, then the host's pinned ones), and issue ids in mount
 /// order.

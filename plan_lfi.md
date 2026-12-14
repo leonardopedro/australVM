@@ -314,6 +314,33 @@ device), and reconciled with
     `RingFrameDemo.aum` pushes and decodes its own tree at run time (suite
     `034-lfi-ring/003-push-a-tree`). The remaining L10 work is stage C, the
     host repository's renderer, which this plan does not claim.
+  - **L10 stage B (the sink has a pump, 2026-12-14):** the two sinks
+    (`mount_ui`/`patch_ui`) existed but nothing in this host called them, so a
+    module could describe a tree and the page was never read — the asymmetry
+    L12's batch loop did not have. `ui::drain_from_ring` is now the pump:
+    it pops every frame the module left in its ring page in send order, mounts
+    each description (replacing the host's current tree) and applies each
+    patch to it, so a patch can only name a node id the host issued in this
+    run; an empty ring is `Ok(vec![])` rather than a refusal, which is what
+    lets a loop call it after every call, and a patch before any description or
+    an unknown `UI_TAG_*` is refused by name. `modhost host` calls it after
+    every call (`drain_ui_frames`) and reports `ui_mount` (`nodes`) and
+    `ui_patch` (`id`) events; the deployment names its style vocabulary with
+    `--ui-style token=<u32>` (pinned) and `--ui-theme token` (settable), because
+    a token with no rule refuses the whole mount. The page `--ring-page` hands
+    out is now 8 x 512 bytes instead of 8 x 64: the module is told the layout at
+    `attachRing`, and the demo tree's description frame is 112 bytes (its own
+    length checks), so a 64-byte slot could carry no tree at all. Measured:
+    `tests/ui.rs` adds three cases (the drain applies a description then a patch
+    in send order and reports an empty ring as no work; a patch before any
+    description is refused; an unknown tag is refused), 14 tests in the suite;
+    `tests/modhost_cli.rs` runs the real binary with `--ring-page` and reads the
+    8 x 512 page, so the pump's empty path runs in that test. **Not measured end
+    to end:** no module has pushed a tree through the host's page, because an
+    Austral entrypoint takes a `RootCapability` or nothing — the four words the
+    handoff appends are reachable only from a synthesized CPS module, and the
+    CLI fixture returns the generation instead of writing a frame. That is the
+    next unit, and the plan states it rather than claiming the run.
   - **L12 (stages A–B executed 2026-12-05; C.1–C.3 built 2026-12-06; C.3's latency, throughput, worker footprint, compositor present-loop cadence, warm-worker split and reset path measured 2026-12-06 on one adapter, Adreno X1-85; preemption and a vendor-triggered loss stay gaps, measured):** GPU access from a
     sandboxed module — a validated batch (WGSL artifact digest + buffer words +
     dispatch shape) over L9's `Message`, admitted by `safestos/gpu`'s existing
@@ -2004,11 +2031,11 @@ unchanged with the host's generation, and a page read with another run's
 generation is refused (`LFI-7106`).
 
 Done (deployment half, 2026-12-09): the CLI that hands the page over is `modhost
-host --ring-page`. It calls `hand_ring_page` with the layout the example binding
-carries (`RING_PAGE_SLOTS` 8 x `RING_PAGE_SLOT_BYTES` 64, generation
-`RING_PAGE_GENERATION`), appends the four words `attachRing(base, slots,
-slotBytes, generation)` takes to the call's arguments **in that order**, and
-prints the page (`modhost: the module's ring page is at 0x… (8x64 bytes,
+host --ring-page`. It calls `hand_ring_page` with `RING_PAGE_SLOTS` 8 x
+`RING_PAGE_SLOT_BYTES`, generation `RING_PAGE_GENERATION`, appends the four
+words `attachRing(base, slots, slotBytes, generation)` takes to the call's
+arguments **in that order**, and prints the page (`modhost: the module's ring
+page is at 0x… (8x512 bytes,
 generation 1)`; under `--json` a `ring_page` event with `base`, `slots`,
 `slot_bytes`, `generation`). Both directions of the tier decision still decide
 it: a ring manifest on a host without `--allow-ring` is refused at load
@@ -2022,6 +2049,11 @@ rewritten to `if false` in place (restored, digest re-checked) the test fails
 (`0 passed; 1 failed`), so the pass is the arguments arriving rather than the
 call returning at all. `verify-invariants` pins the flag, the `hand_ring_page`
 call, the test's name and the four pushes' order, inside the L9 tier check.
+The slot width moved from 64 to 512 on 2026-12-14 (L10's pump is why): a
+message that is one UI description does not fit 64 bytes — the demo tree's
+frame is 112 — and the module is told the layout, so the deployment can hand
+out a page its frames fit. The CLI test reads the new width (`8x512 bytes`, and
+`slot_bytes: 512` in the `--json` event).
 
 Acceptance gates for L9 (each is a test in the tree, and both halves are pinned
 by `scripts/verify-invariants` as `LFI: the L9 transport is pointer-free and
@@ -2425,7 +2457,8 @@ refuses — and neither plan claims the other's evidence.
   granted host reaches the ring and refuses an empty one. The loop that pumps
   the sink is `gpu_batch::drain_inbox`, and `modhost host` calls it after every
   call once it has installed the sink the manifest's `[limits] gpu`/`ipc`
-  select; the L10 `mount_ui` sink still has no such pump.
+  select. The L10 sink now has its own pump (2026-12-14, below), so both
+  boundaries are drained after a call rather than only handed a function.
   The gate pins the grant (`LFI: the GPU batch tier is granted by the host, not
   claimed by the manifest (L12)`) and the three caps, the transport, the
   module's `au_gpu_submit` and the host loop, and the

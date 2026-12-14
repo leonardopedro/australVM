@@ -396,7 +396,7 @@ fn the_ring_page_is_handed_to_the_entry_as_four_words() {
     let (code, stdout, stderr) = modhost(&["host", d, "--allow-ring", "--ring-page"]);
     assert_eq!(code, 0, "stderr={stderr}");
     assert!(
-        stdout.contains("(8x64 bytes, generation 1)"),
+        stdout.contains("(8x512 bytes, generation 1)"),
         "the host's layout and generation: {stdout}"
     );
     assert!(stdout.contains("run: 1"), "{stdout}");
@@ -413,7 +413,7 @@ fn the_ring_page_is_handed_to_the_entry_as_four_words() {
         .find(|e| e["event"] == "ring_page")
         .unwrap_or_else(|| panic!("no ring_page event: {stdout}"));
     assert_eq!(page["slots"], 8);
-    assert_eq!(page["slot_bytes"], 64);
+    assert_eq!(page["slot_bytes"], 512);
     assert_eq!(page["generation"], 1);
     assert_ne!(page["base"], 0, "the page is inside the module's arena");
 

@@ -43,7 +43,8 @@ const USAGE_AUTHORIZE: &str =
 const USAGE_HOST: &str = "usage: modhost host <module-dir> --call <ep> [--args ...] \
                            [--args-json <json>] [--repeat N] [--swap <dir>] \
                            [--ticks N] [--tick-hz N] [--tick-budget-us N] \
-                           [--peer <node>] [--allow-ring] [--ring-page] [--allow-gpu] \
+                           [--peer <node>] [--allow-ring] [--ring-page] \
+                           [--ui-style token=<u32>] [--ui-theme token] [--allow-gpu] \
                            [--gpu-bundle <bundle.json> --gpu-wgsl <shader.wgsl>] \
                            [--gpu-replayer <gpu_replayer>] [--gpu-device] \
                            [--gpu-trace <file>] [--batch-file <bytes>] [--json]";
@@ -58,7 +59,13 @@ const DEFAULT_TICK_BUDGET_US: u64 = DEFAULT_FRAME_BUDGET.as_micros() as u64;
 /// slotBytes, generation)`), so it never has to trust the page to describe
 /// itself.
 const RING_PAGE_SLOTS: u32 = 8;
-const RING_PAGE_SLOT_BYTES: u32 = 64;
+/// 512 bytes, not the example binding's 64: the module is *told* the layout at
+/// `attachRing`, and a UI description frame does not fit a 64-byte slot — the
+/// demo tree's panel + label frame is 112 bytes, measured by
+/// `examples/lfi-ring/RingFrameDemo.aum`'s own length checks. A page whose
+/// slots cannot carry a frame would make the mount unreachable, so the
+/// deployment hands out one that can.
+const RING_PAGE_SLOT_BYTES: u32 = 512;
 /// L9: the run counter stamped on that page; `ipc::ring_pop` refuses a page read
 /// with another run's counter (`LFI-7106`).
 const RING_PAGE_GENERATION: u64 = 1;
@@ -324,6 +331,11 @@ fn cmd_host(args: &[String]) -> ExitCode {
     let mut allow_ring = false;
     // L9: hand the module a ring control page and pass it to the entry.
     let mut ring_page = false;
+    // L10: the style vocabulary this deployment accepts. The host names what
+    // it will style — `--ui-style token=value` pins a token, `--ui-theme token`
+    // lets the tree set it — and a token with no rule refuses the whole mount,
+    // so an empty vocabulary is a host that draws nothing.
+    let mut ui_policy = austral_cranelift_bridge::ui::Policy::new();
     let mut allow_gpu = false;
     // L12: the artifact the host has validated (bundle + shader), the batch
     // bytes staged into the module's arena, and the tier's report mode.
@@ -442,6 +454,30 @@ fn cmd_host(args: &[String]) -> ExitCode {
             // the load of a ring manifest is refused (`LFI-7102`), and this
             // flag does not grant what `--allow-ring` withholds.
             "--ring-page" => ring_page = true,
+            "--ui-style" => match opt_value(args, &mut i, "--ui-style", USAGE_HOST) {
+                Ok(v) => match v.split_once('=') {
+                    Some((token, value)) => match value.parse::<u32>() {
+                        Ok(value) => ui_policy = ui_policy.pinned(token, value),
+                        Err(_) => {
+                            return usage_error(
+                                &format!("--ui-style expects token=<u32>, got {v:?}"),
+                                USAGE_HOST,
+                            )
+                        }
+                    },
+                    None => {
+                        return usage_error(
+                            &format!("--ui-style expects token=<u32>, got {v:?}"),
+                            USAGE_HOST,
+                        )
+                    }
+                },
+                Err(code) => return code,
+            },
+            "--ui-theme" => match opt_value(args, &mut i, "--ui-theme", USAGE_HOST) {
+                Ok(v) => ui_policy = ui_policy.themed(&v),
+                Err(code) => return code,
+            },
             // L12: grant the GPU batch tier to a module whose manifest asks for
             // it (`[limits] gpu = "batch"`). Off by default.
             "--allow-gpu" => allow_gpu = true,
@@ -700,6 +736,10 @@ fn cmd_host(args: &[String]) -> ExitCode {
     // the run's generation. What a module gets is the four words its
     // `attachRing` takes, appended to the call's arguments in that order — the
     // page's address and the layout the host just installed.
+    // L10 stage B: the page the host hands out is kept here too, because the
+    // sink pump applies what the module leaves in it after every call. A page
+    // it did not hand out is `None`, and then the pump reads nothing.
+    let mut ui_page: Option<(u64, austral_cranelift_bridge::ipc::RingLayout, u64)> = None;
     if ring_page {
         let manifest = match host.get(&module_name) {
             Some(handle) => handle.manifest.clone(),
@@ -716,6 +756,7 @@ fn cmd_host(args: &[String]) -> ExitCode {
                 call_args.push(page.layout.slots as i64);
                 call_args.push(page.layout.slot_bytes as i64);
                 call_args.push(page.generation as i64);
+                ui_page = Some((page.base, page.layout, page.generation));
                 emit(
                     json,
                     serde_json::json!({
@@ -790,6 +831,10 @@ fn cmd_host(args: &[String]) -> ExitCode {
         None
     };
     let frames = if ticks > 0 { ticks } else { repeat };
+    // L10 stage B: the tree the module last mounted in this run. It lives
+    // across calls, so a patch in a later call still names ids this host
+    // issued and never an id from another run.
+    let mut ui_mount: Option<austral_cranelift_bridge::ui::Mount> = None;
 
     for call_idx in 0..frames {
         // One frame: wait for the tick's due instant, begin it, run the entry,
@@ -896,11 +941,34 @@ fn cmd_host(args: &[String]) -> ExitCode {
             eprintln!("modhost: batch refused: {e}");
             return ExitCode::from(1);
         }
+        // L10 stage B: the module may have pushed a tree or a patch during
+        // that call. The sink is the page the host handed out, and what it
+        // holds is applied in send order — a description mounts, a patch must
+        // name a node this run mounted. A refused frame fails the run, the way
+        // a refused batch does, rather than being dropped silently.
+        if let Err(e) = drain_ui_frames(
+            &mut ui_mount,
+            ui_page,
+            &ui_policy,
+            json,
+            call_idx + 1,
+            repeat,
+        ) {
+            emit(
+                json,
+                serde_json::json!({
+                    "event": "error", "kind": "ui_refused",
+                    "detail": &e, "iteration": call_idx + 1, "repeat": repeat,
+                }),
+            );
+            eprintln!("modhost: UI frame refused: {e}");
+            return ExitCode::from(1);
+        }
         // L11 tier 2: close the frame after everything it caused has been
         // admitted, so the budget charges the module's work *and* the host's
-        // handling of it. The commands a ring-tier module queued are read from
-        // its page by whoever applies them; this host has no renderer, so the
-        // tick's own command list is empty and the page is the report.
+        // handling of it. The UI frames a ring-tier module queued are applied
+        // above; the tick's own command list is empty because this host has no
+        // renderer, so the mount is the report.
         if let (Some(driver), Some(tick)) = (tick_driver.as_mut(), tick) {
             match driver.end(tick, Vec::new(), Instant::now()) {
                 Ok(_) => {
@@ -1188,6 +1256,62 @@ fn install_gpu_tier(
         replayer,
         trace,
     })
+}
+
+/// L10 stage B: apply every description and patch the module left in the page
+/// `--ring-page` gave it, in send order. This is the pump `mount_ui` and
+/// `patch_ui` never had: the sinks existed but nothing in this host called
+/// them, so a module could describe a tree and the host never mounted it. The
+/// mount stays in `mount` across calls, so a patch names ids this run issued;
+/// an empty page is not a failure, and a frame the boundary refuses fails the
+/// run the way a refused batch does.
+fn drain_ui_frames(
+    mount: &mut Option<austral_cranelift_bridge::ui::Mount>,
+    page: Option<(u64, austral_cranelift_bridge::ipc::RingLayout, u64)>,
+    policy: &austral_cranelift_bridge::ui::Policy,
+    json: bool,
+    iteration: u64,
+    repeat: u64,
+) -> Result<(), String> {
+    use austral_cranelift_bridge::ui::{self, Applied};
+
+    let Some((base, layout, generation)) = page else {
+        return Ok(());
+    };
+    // SAFETY: `hand_ring_page` allocated exactly `layout.span()` bytes at
+    // `base` inside the module's installed arena and returned them only as the
+    // page this host kept; no other reference to that range exists here.
+    let arena = unsafe { std::slice::from_raw_parts_mut(base as *mut u8, layout.span()) };
+    for applied in ui::drain_from_ring(arena, layout, generation, mount, policy)? {
+        match applied {
+            Applied::Describe(tree) => {
+                let nodes = tree.nodes().len();
+                emit(
+                    json,
+                    serde_json::json!({
+                        "event": "ui_mount", "nodes": nodes,
+                        "iteration": iteration, "repeat": repeat,
+                    }),
+                );
+                if !json {
+                    println!("modhost: the module's tree mounted ({nodes} node(s))");
+                }
+            }
+            Applied::Patch(node) => {
+                emit(
+                    json,
+                    serde_json::json!({
+                        "event": "ui_patch", "id": node.id,
+                        "iteration": iteration, "repeat": repeat,
+                    }),
+                );
+                if !json {
+                    println!("modhost: the module patched node {}", node.id);
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// L12 stage B: admit every batch the module submitted during one call.

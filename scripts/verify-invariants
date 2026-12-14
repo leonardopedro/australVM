@@ -4957,7 +4957,16 @@ check "LFI: the UI boundary is a table, not a callback (L10)" \
         && grep -q 'fn a_ring_module_patches_a_node_it_owns_through_the_same_page' '$repo_root/safestos/cranelift/tests/ui.rs' \
         && grep -q 'fn a_port_message_mounts_and_patches_the_same_tree' '$repo_root/safestos/cranelift/tests/ui.rs' \
         && grep -q 'fn a_frame_outside_the_grammar_or_the_kind_vocabulary_is_refused' '$repo_root/safestos/cranelift/tests/ui.rs' \
-        && grep -q 'fn the_host_mounts_the_tree_a_module_pushed_into_its_page' '$repo_root/safestos/cranelift/tests/ipc.rs'"
+        && grep -q 'fn the_host_mounts_the_tree_a_module_pushed_into_its_page' '$repo_root/safestos/cranelift/tests/ipc.rs' \
+        && grep -q 'pub enum Applied' '$repo_root/safestos/cranelift/src/ui.rs' \
+        && grep -q 'pub fn drain_from_ring(' '$repo_root/safestos/cranelift/src/ui.rs' \
+        && grep -q 'fn a_ring_drain_applies_every_frame_in_send_order' '$repo_root/safestos/cranelift/tests/ui.rs' \
+        && grep -q 'fn a_drain_refuses_a_patch_before_any_description' '$repo_root/safestos/cranelift/tests/ui.rs' \
+        && grep -q 'fn a_drain_refuses_a_tag_it_does_not_know' '$repo_root/safestos/cranelift/tests/ui.rs' \
+        && grep -q 'fn drain_ui_frames(' '$repo_root/safestos/cranelift/src/bin/modhost.rs' \
+        && test \$(grep -c 'drain_ui_frames(' '$repo_root/safestos/cranelift/src/bin/modhost.rs') -ge 2 \
+        && grep -q -- '\"--ui-style\"' '$repo_root/safestos/cranelift/src/bin/modhost.rs' \
+        && grep -q -- '\"--ui-theme\"' '$repo_root/safestos/cranelift/src/bin/modhost.rs'"
 
 # L4 (elevated): a `.avm` cell is admitted by `lfi-verify` *before* the loader
 # relocates or maps it. The shape pin holds the wiring even where the binary is
