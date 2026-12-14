@@ -41,6 +41,7 @@ pub mod netstd_mod;
 pub mod policy;
 #[cfg(feature = "sandbox")]
 pub mod sandbox;
+pub mod tick;
 pub mod tidepool_mod;
 pub mod ui;
 pub mod verification;

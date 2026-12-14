@@ -2128,6 +2128,25 @@ The acceptance evidence for tiers is memory and idle CPU on a device, which no
 host in this tree can measure — so it is a stated gap until a device run exists,
 not a claim.
 
+Done (contract half, 2026-12-14): tier 2's frame contract is
+`safestos/cranelift/src/tick.rs` — `TickDriver` at a named rate (60 or 120 Hz;
+any other rate is `LFI-7204`, and so is a frame budget that does not fit inside
+one step), `begin(now)`/`end(tick, commands, now)` with the caller's clock, and
+a step of whole nanoseconds (60 Hz is 16 666 666 ns, so it loses 40 ns a second
+to the truncation; quoted, not hidden). A tick returns `Vec<ipc::Message>` — the
+same pointer-free TLV either mode carries, never a closure. An overrun
+(`LFI-7202`) discards that tick's commands and retires the instance, after which
+`begin` is `LFI-7203`; an out-of-order end is `LFI-7201`. Six unit tests cover
+the rate refusal, the fixed step (120 ticks advance the due time by exactly 120
+steps), the overrun retirement, the order refusals, a late begin being counted
+while its due time does not drift, and a command surviving `Message::encode` /
+`decode`.
+
+What is not built yet: the loop that *owns* a driver. `modhost` and the L7
+daemon have no tier-2 entry, so nothing today wakes at 60 Hz, and the device
+measurement the table above names — memory and idle CPU per tier — still has no
+run behind it.
+
 ### L12 — GPU access from a sandboxed module (planned; a command batch, never a device)
 
 A fourth sketch (2026-12-05, SpectrumOS-style GPU sharing) proposes giving
