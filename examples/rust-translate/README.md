@@ -11,7 +11,7 @@ loop accepts it only when three gates agree.
 |---|---|
 | `AddPair.rs` | the reference function, `fn add_pair(x: i64, y: i64) -> i64` |
 | `AddPair.aum` | its trusted Austral translation, plus a `main` that calls it with `(3, 4)` |
-| `stub-generator` | a fixture generator: `clean`, `mutant`, `cheat`, `broken`, `eventually` |
+| `stub-generator` | a fixture generator: `clean`, `twostmt`, `mutant`, `cheat`, `broken`, `eventually` |
 | `IfBranch.aum` | the G12.2 control: an `if` body the compiler accepts and the net translator refuses |
 | `BranchSum.rs` | the G12.7 `if` fixture: a comparison and a bool switch, read as `cmp_gt` and `if` |
 | `LoopSum.rs` | the G12.7 control: a `while` body the MIR reader must refuse as a `loop` |
@@ -46,10 +46,13 @@ selftest row 4 pins it.
 The net translator (`../unfer/logos`) accepts `let` / `return` / `clone` /
 `destroy` bodies with `Int64` / `Float64` / `Bool` values — no `if`, no loop, no
 `for`, and no recursive call. `scripts/llm-translate` therefore enforces a
-narrower shape of its own: the function body must be exactly one
-`return <expr>;`. A two-statement body is refused with exit 2 (outside the
-fragment), not half-parsed, because a half-parsed comparison could call two
-different expressions equal.
+narrower shape of its own: the function body is `let NAME: TYPE := <expr>;`
+lines and then exactly one `return <expr>;`, one statement per line. It is
+returned as one statement list, which is what the body gate hashes, and
+`let s: Int64 := x + y; return s;` reads as the same net as `x + y`. Any other
+statement — a mutation (`x = y;`), a second `return`, an `if` — is refused with
+exit 2 (outside the fragment), not half-parsed, because a half-parsed comparison
+could call two different programs equal.
 
 Two limits measured on 2026-12-14 with the `../dnx` build of that day:
 
@@ -148,7 +151,7 @@ two executables and needs `rustc` and `austral`.
 ## Commands
 
 ```sh
-# the whole selftest: sixteen rows over the fixtures, no model involved
+# the whole selftest: seventeen rows over the fixtures, no model involved
 ./scripts/llm-translate selftest
 
 # one run against a real generator: the command reads the prompt on stdin and

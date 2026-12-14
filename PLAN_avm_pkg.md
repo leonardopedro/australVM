@@ -23,7 +23,7 @@ shipped (`§9.2`–`§9.14`).** Landed across Sprints 6–9:
   `.github/workflows/pkg-chain.yml`, `scripts/pkg-chain-report-check`).
 - **§12 (2026-12-14): Rust ↔ AustralVM translation, LLM-assisted and
   Δ-Net-checked.** `scripts/llm-translate` and `examples/rust-translate/`
-  shipped the loop and three gates for one fragment (`§12.1b`, sixteen-row
+  shipped the loop and three gates for one fragment (`§12.1b`, seventeen-row
   selftest) plus a MIR reader for the Rust side; the Rust→net lowering does not
   exist and nothing in this tree calls a model. §12 records what shipped, what is unbuilt and the measurement that
   changed the design — the net layer's closed comparison is a value check, and
@@ -3376,7 +3376,7 @@ same-architecture Linux kernel instead of a device.
 
 **Status (2026-12-14): the loop and its three gates are shipped for one
 fragment; the Rust→net lowering is not.** `scripts/llm-translate` and
-`examples/rust-translate/` implement §12.3's loop and pass a sixteen-row
+`examples/rust-translate/` implement §12.3's loop and pass a seventeen-row
 selftest, and the runs settled one design question that the generic sketch got
 wrong for this tree: the net layer's *closed* comparison is a value check, so
 it needs an open-body comparison beside it (§12.1b). The Rust side is read from
@@ -3446,7 +3446,9 @@ job; §12.2 is the row-by-row translation.
 `scripts/llm-translate` runs the loop of §12.3 for the fragment §12.1
 measures, over the fixtures in `examples/rust-translate/`. The Rust file is the
 *specification* the prompt carries; `AddPair.aum` is the human translation the
-gates compare against, because no Rust→net frontend exists (§12.4 M2). The
+gates compare against, because no Rust→net frontend exists (§12.4 M2). A body
+of `let` lines and one `return` is read as a statement list, so the two sides
+may differ in shape and still compare. The
 three gates, in order:
 
 * **Static gate** — `austral compile --pkg-totality=true`. Types, linearity
@@ -3457,7 +3459,7 @@ three gates, in order:
   the function itself, parameters unknown, so the digests compare the program
   and not one of its values.
 
-`scripts/llm-translate selftest` — sixteen rows, all `[pass]` on this host:
+`scripts/llm-translate selftest` — seventeen rows, all `[pass]` on this host:
 
 | row | what it pins |
 |---|---|
@@ -3468,7 +3470,7 @@ three gates, in order:
 | 5 | syntax error: refused by the static gate |
 | 6 | repair loop: refused once, verified on attempt 2 (record says `attempts: 2`) |
 | 7 | oracle path absent: exit 2, `[gap]` |
-| 8 | two-statement body: exit 2, outside the compared fragment |
+| 8 | `let` + `return` body: read as one statement list, and a mutation statement refused |
 | 9 | G12.2: the shipped fixture is accepted by both Austral frontends |
 | 10 | G12.2 control: an `if` body is accepted by the compiler, refused by the net translator |
 | 11 | G12.5: the overflow pair stops both processes (SIGABRT on the Rust side, a non-zero stop with the message on the Austral side) |
@@ -3477,6 +3479,7 @@ three gates, in order:
 | 14 | G12.7: an `if` body's MIR reads as one `cmp_gt` and one `if` |
 | 15 | G12.7 control: a `while` body's MIR is refused with `loop` named (a back edge) |
 | 16 | G12.7 control: a `bool` parameter is refused as `parameter`, not dropped from the count |
+| 17 | a `let` + `return` candidate verifies, and the open-body gate says the nets are identical |
 
 Row 4 is the measurement that shaped the loop, and it corrects the sketch.
 `((x - y) + 8)` returns the reference's `7` on `main`'s fixed call, and
@@ -3494,12 +3497,18 @@ where a weaker one is not. The record also says
 `"inputs": "the fixed call in main"` and `"step_bound": "none"`, because this
 fragment has no loop to bound.
 
-Two smaller facts from the same runs: this compiler needs parentheses around a
+One smaller fact from the same runs: this compiler needs parentheses around a
 mixed-operator expression (`x - y + 8` is a parse error, `((x - y) + 8)` is
-not), and a two-statement body (`let s: Int64 = x + y; return s;`) is outside
-the loop's enforced shape even though the net translator accepts it and finds
-it equal to `(x + y)` — the loop refuses what it cannot parse exactly instead
-of guessing.
+not).
+
+Another fact became a capability: a `let` plus `return` body used to be outside
+the loop's enforced shape, though the net translator accepted it and found it
+equal to `(x + y)`. The body is now read as a statement list — `let NAME: TYPE
+:= <expr>;` lines, then one `return <expr>;` — and hashed as that list, which
+the net layer reduces to the same digest as the expression it names
+(`a2c99368…` for both). A mutation (`x = y;`), a second `return` or an `if` is
+still refused, because a half-parsed body could compare two different programs
+and call them equal.
 
 G12.2 has a command of its own, `scripts/llm-translate frontends FILE...`: it
 runs the compiler and the net translator over each file and exits 1 when

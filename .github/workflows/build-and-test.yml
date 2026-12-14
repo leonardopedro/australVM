@@ -342,7 +342,7 @@ jobs:
           DNX_VERIFY: ${{ runner.temp }}/pin/dnx/target/release/dnx-verify
         run: nix develop -c bash ./examples/nix-pkg/run.sh
 
-      # §12's translation loop had no CI job: its sixteen-row selftest was
+      # §12's translation loop had no CI job: its seventeen-row selftest was
       # hand-run only, so the gates that decide whether a generated candidate is
       # accepted could regress green. It needs exactly what this job already built — the
       # `austral` from `make bridge` and the pinned `dnx-verify` — and its

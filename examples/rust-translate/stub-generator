@@ -9,6 +9,8 @@
 # selftest:
 #
 #   clean   the reference translation, verified by all three gates
+#   twostmt the same program as `let` plus `return`; verified by all three
+#           gates, which is what says the body gate reads a statement list
 #   mutant  one literal changed, refused by the closed-value gate
 #   cheat   the same value on main's fixed call and a different program,
 #           accepted by the closed-value gate and refused by the open-body gate
@@ -32,6 +34,9 @@ cat >/dev/null
 
 case $mode in
     clean) cat "$dir/AddPair.aum" ;;
+    twostmt)
+        sed 's/return (x + y);/let s: Int64 := x + y;\n        return s;/' "$dir/AddPair.aum"
+        ;;
     mutant) sed 's/add_pair(3, 4)/add_pair(3, 5)/' "$dir/AddPair.aum" ;;
     cheat) sed 's/return (x + y);/return ((x - y) + 8);/' "$dir/AddPair.aum" ;;
     eventually)
@@ -53,7 +58,7 @@ case $mode in
         printf 'module body AddPair is\n    function add_pair(x: Int64, y: Int64): Int64 is\n        return (x + ;\n    end;\nend module body.\n'
         ;;
     *)
-        printf 'stub-generator: unknown mode: %s (clean|mutant|cheat|broken|eventually)\n' "$mode" >&2
+        printf 'stub-generator: unknown mode: %s (clean|twostmt|mutant|cheat|broken|eventually)\n' "$mode" >&2
         exit 2
         ;;
 esac

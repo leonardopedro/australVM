@@ -75,9 +75,14 @@ pick() { # what, candidates...
 # ── body extraction ─────────────────────────────────────────────────────────
 #
 # The compared fragment's module shape is enforced, not parsed: one `function
-# NAME(params): RET is` whose whole body is a single `return <expr>;`, closed by
-# `end;`. Anything else is outside the fragment and says so (exit 2), because a
-# half-parsed body could compare two different expressions and call them equal.
+# NAME(params): RET is` whose whole body is `let NAME: TYPE := <expr>;` lines
+# (the net layer also accepts `=`; the compiler requires `:=`) and
+# then one `return <expr>;`, closed by `end;`. Anything else is outside the
+# fragment and says so (exit 2), because a half-parsed body could compare two
+# different expressions and call them equal. The body is returned as one line
+# of statements, which is what `dnx-verify austral-hash --expr` takes, and the
+# net layer reduces it to the same digest as the single expression it names
+# (`let s: Int64 = x + y; return s;` and `x + y` were measured equal).
 
 valid_name() {
     case $1 in
@@ -93,27 +98,37 @@ body_of() { # file function
     valid_name "$fn" || die 2 "not a function name: $fn"
     local out rc
     out=$(awk -v fn="$fn" '
-        BEGIN { inside = 0; found = 0; body = ""; lines = 0 }
+        function shape_error() {
+            print "llm-translate: " fn ": body is not `let` lines then one `return <expr>;` (compared fragment: straight-line Int64)" > "/dev/stderr"
+            exit 3
+        }
+        BEGIN { inside = 0; found = 0; body = ""; lines = 0; last = "" }
         {
             if (!inside) {
                 if ($0 ~ ("^[ \t]*function[ \t]+" fn "\\(")) { inside = 1; found = 1 }
                 next
             }
             if ($0 ~ /^[ \t]*end;[ \t]*$/) {
-                if (lines != 1 || body !~ /^[ \t]*return[ \t]+.+;[ \t]*$/) {
-                    print "llm-translate: " fn ": body is not one `return <expr>;` (compared fragment: straight-line Int64)" > "/dev/stderr"
-                    exit 3
-                }
-                sub(/^[ \t]*return[ \t]+/, "", body)
-                sub(/;[ \t]*$/, "", body)
+                if (lines == 0 || last !~ /^[ \t]*return[ \t]+.+;[ \t]*$/) shape_error()
                 print body
                 exit 0
             }
             if ($0 ~ /^[ \t]*$/) next
-            body = $0
+            # Every statement before the last is a `let`; only the last is the
+            # `return`. A mutation (`x = y;`), a second return, or any other
+            # statement is outside the fragment.
+            if ($0 !~ /^[ \t]*let[ \t]+[A-Za-z_][A-Za-z0-9_]*[ \t]*:[ \t]*[A-Za-z0-9_]+[ \t]*(:=|=)[ \t]*.+;[ \t]*$/ \
+                && $0 !~ /^[ \t]*return[ \t]+.+;[ \t]*$/) shape_error()
+            if (lines > 0 && last ~ /^[ \t]*return/) shape_error()
+            last = $0
             lines++
+            s = $0
+            sub(/^[ \t]+/, "", s)
+            body = (body == "" ? s : body " " s)
         }
-        END { if (found == 0) { print "llm-translate: no function `" fn "` in " FILENAME > "/dev/stderr"; exit 4 } }
+        END {
+            if (found == 0) { print "llm-translate: no function `" fn "` in " FILENAME > "/dev/stderr"; exit 4 }
+        }
     ' "$file")
     rc=$?
     # 3 (body shape) and 4 (no such function) are both "outside the compared
@@ -724,7 +739,7 @@ cmd_mir() {
 
 # ── selftest ────────────────────────────────────────────────────────────────
 #
-# Sixteen rows, each a property of the loop rather than of a model: a missing
+# Seventeen rows, each a property of the loop rather than of a model: a missing
 # generator, a clean candidate, a changed literal, a cheat body that the
 # closed-value gate accepts and the open-body gate refuses, a compile error, a
 # missing oracle, a body outside the fragment, a repair that needs the second
@@ -732,7 +747,8 @@ cmd_mir() {
 # control the compiler accepts while the net translator refuses), the trap pair
 # (both sides stop the process, and a product that fits is a failure), and the
 # MIR read (an `add`, an `if`, a loop the reader refuses as `loop`, and a
-# `bool` parameter it refuses as `parameter`).
+# `bool` parameter it refuses as `parameter`), and a `let` body the body gate
+# compares rather than refuses.
 
 SELFTEST_FAIL=0
 
@@ -876,15 +892,26 @@ cmd_selftest() {
         st_no "no oracle: expected exit 2 + [gap] (rc=$rc)"
     fi
 
-    # 8. A body outside the fragment (two statements): refused as a gap, because
-    #    a half-parsed body could compare different expressions as equal.
-    sed 's/return (x + y);/let s: Int64 = x + y; return s;/' "$ref" > "$tmp/two-lines.aum"
+    # 8. A `let` plus `return` body is inside the fragment and reads as the
+    #    same net as one `return`. The extraction is still enforced: `let`
+    #    lines, then one `return`. A mutation is neither, so it is refused as
+    #    a gap rather than compared.
+    sed 's/return (x + y);/let s: Int64 := x + y;\n        return s;/' "$ref" > "$tmp/two-lines.aum"
     out=$("$SELF" body "$tmp/two-lines.aum" add_pair 2>&1)
     rc=$?
-    if [ "$rc" -eq 2 ] && printf '%s' "$out" | grep -q 'not one `return'; then
-        st_ok "two-statement body: exit 2 outside the compared fragment"
+    if [ "$rc" -eq 0 ] && [ "$out" = 'let s: Int64 := x + y; return s;' ]; then
+        st_ok "two-statement body: read as one statement list"
     else
-        st_no "two-statement body: expected exit 2 + fragment message (rc=$rc)"
+        st_no "two-statement body: expected exit 0 and the statement list (rc=$rc)"
+        printf '%s\n' "$out" | sed 's/^/         /'
+    fi
+    sed 's/return (x + y);/x = y; return x;/' "$ref" > "$tmp/mutation.aum"
+    out=$("$SELF" body "$tmp/mutation.aum" add_pair 2>&1)
+    rc=$?
+    if [ "$rc" -eq 2 ] && printf '%s' "$out" | grep -q 'not .let. lines then one'; then
+        st_ok "body control: a mutation statement is refused, not compared"
+    else
+        st_no "body control: expected exit 2 + fragment message (rc=$rc)"
     fi
 
     if [ "$can_net" -eq 1 ]; then
@@ -1006,6 +1033,23 @@ cmd_selftest() {
             st_ok "mir control: a non-i64 parameter is refused, not dropped"
         else
             st_no "mir control: expected exit 1 naming the parameter (rc=$rc)"
+            printf '%s\n' "$out" | sed 's/^/         /'
+        fi
+
+        # 17. A `let` plus `return` candidate is a different program text that
+        #     the net layer reduces to the same net. The loop must verify it,
+        #     and say the bodies agree — a body gate that only understood one
+        #     `return` would refuse it, and one that only understood values
+        #     would accept anything.
+        out=$("$SELF" run --rust "$rust" --reference "$ref" \
+            --candidate "$tmp/twostmt.aum" --generator "$stub twostmt" \
+            --record "$tmp/twostmt.json" 2>&1)
+        rc=$?
+        if [ "$rc" -eq 0 ] && grep -q '"verdict": "verified"' "$tmp/twostmt.json" \
+            && grep -q '"open_body_gate": "identical"' "$tmp/twostmt.json"; then
+            st_ok "let+return candidate: verified, and the body nets are identical"
+        else
+            st_no "let+return candidate: expected verified + identical body net (rc=$rc)"
             printf '%s\n' "$out" | sed 's/^/         /'
         fi
     fi
