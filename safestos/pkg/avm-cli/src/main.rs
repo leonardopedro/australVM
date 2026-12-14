@@ -4089,8 +4089,18 @@ fn cmd_build_chain(ctx: &Ctx, args: &[String]) -> Result<String, String> {
             Some(dir)
         };
         if let Some(sysroot) = &merged_sysroot {
+            // `env_vars` is part of the derivation's hashed key. A hermetic
+            // child reaches the sysroot through the fixed guest root, so the
+            // guest path is what the key must name: keying on the host path
+            // made every dependency-bearing stage differ per `--work` root,
+            // so a second root rebuilt instead of hydrating.
+            let named = if runner.hermetic_active() {
+                avm_exec::hermetic_path(&work, sysroot)
+            } else {
+                sysroot.clone()
+            };
             spec.env_vars
-                .push(("AVM_DEP_SYSROOT".to_string(), sysroot.display().to_string()));
+                .push(("AVM_DEP_SYSROOT".to_string(), named.display().to_string()));
         }
         spec.env_vars.extend(common_env.iter().cloned());
         spec.env_vars.extend(dependency_env);

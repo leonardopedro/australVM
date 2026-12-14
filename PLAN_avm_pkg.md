@@ -147,7 +147,7 @@ the totality pass shipped as a flat `lib/Totality.ml` — see §2 and §4.8.
 | Capability gating (`EPERM` w/o `NetworkCap`) | blocked at type + OS level | **live build path**: `build --policy` on a policy that does not permit `Execute` exits 1 with `EPERM: capability denied for action Execute` and no builder process exists (a marker-writing stand-in compiler never runs; nothing is recorded in the store); the permit control reaches the compiler, so the refusal is Cedar's. A permitted build's compiler runs in the granted namespaces, where an outbound connect finds no route (`sandboxed_child_cannot_reach_outside`). **Live load path**: `avm-pkg load --policy` asks `Execute`, then one `Call:<symbol>` per declared import, against the cell's own table — a cell that may run but may not call `au_alloc` exits 1 with `EPERM: capability denied for action "Call:au_alloc"` before relocation, and the permit control links the image and runs it through the runner | pass (both paths; the loader's executor is named by the caller, §4.14) |
 | Language totality | 100 % of unbounded constructs rejected at compile time | **pass for the shipped v1 rule set** (while / call cycles / foreign, embed, fptr): rejected at compile time under `--pkg-totality=true` — red probe `BadDrv.aum` (`rule 1`) leaves `rotten` absent from plan.json, control without the flag compiles and records `unproven` | pass |
 
-Suite: `cargo test --workspace` → **399 passed, 0 failed, 6 ignored**, exit 0
+Suite: `cargo test --workspace` → **401 passed, 0 failed, 6 ignored**, exit 0
 (2026-12-14 run on this checkout: `e2da074c9` removed three `avm-exec`
 builder tests, and the channel, evidence and `avm-cli install` work added
 seven, so the figure is back at the 2026-12-12 number; it was 392 at the
@@ -267,7 +267,19 @@ stopped at its first stage with `source 55b85fce… not found` (run
 `sha256` pins (`de23af78…`, `a9a118bb…`, `b8cc24c9…`, `cf04af86…`), and
 ingesting them into two fresh stores printed the same four identities each
 time — `7dc71ad0…0609fa`, `0a42487e…75967f`, `a366c85f…3baf27`,
-`a9ea00d9…b6a1f6` — which are the values `Bootstrap.aum` now names.
+`a9ea00d9…b6a1f6` — which are the values `Bootstrap.aum` named then.
+
+**Identity moved again with the packaging change (re-measured 2026-12-14).**
+The four upstream `sha256` pins still hold (`de23af78…`, `a9a118bb…`,
+`b8cc24c9…`, `cf04af86…`), the four tarballs were re-fetched and hashed, and
+two fresh stores printed the same four identities each time — but none of them
+was the pinned one, so the chain stopped at its first stage with
+`source 7dc71ad0… not found` (run `49240389338`, step 13). The `#[ignore]`d
+`real_bootstrap_payloads_resolve_and_round_trip` reproduced that with the real
+payloads in `target/pkg-sources` and `target/pkg-store` before the re-pin and
+passes after it. `Bootstrap.aum` now names `d68aa181…7e7db6` (tcc),
+`3fcd1907…dbcb39` (musl), `dc1d7523…29b757` (busybox) and `e6e7a109…0281ff`
+(hello).
 
 ```sh
 # from the repo root
