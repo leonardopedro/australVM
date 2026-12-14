@@ -23,7 +23,7 @@ shipped (`§9.2`–`§9.14`).** Landed across Sprints 6–9:
   `.github/workflows/pkg-chain.yml`, `scripts/pkg-chain-report-check`).
 - **§12 (2026-12-14): Rust ↔ AustralVM translation, LLM-assisted and
   Δ-Net-checked.** `scripts/llm-translate` and `examples/rust-translate/`
-  shipped the loop and three gates for one fragment (`§12.1b`, eight-row
+  shipped the loop and three gates for one fragment (`§12.1b`, ten-row
   selftest); the Rust frontend does not exist and nothing in this tree calls a
   model. §12 records what shipped, what is unbuilt and the measurement that
   changed the design — the net layer's closed comparison is a value check, and
@@ -3376,7 +3376,7 @@ same-architecture Linux kernel instead of a device.
 
 **Status (2026-12-14): the loop and its three gates are shipped for one
 fragment; the Rust frontend is not.** `scripts/llm-translate` and
-`examples/rust-translate/` implement §12.3's loop and pass an eight-row
+`examples/rust-translate/` implement §12.3's loop and pass a ten-row
 selftest, and the runs settled one design question that the generic sketch got
 wrong for this tree: the net layer's *closed* comparison is a value check, so
 it needs an open-body comparison beside it (§12.1b). Writing a Rust→net
@@ -3455,7 +3455,7 @@ three gates, in order:
   the function itself, parameters unknown, so the digests compare the program
   and not one of its values.
 
-`scripts/llm-translate selftest` — eight rows, all `[pass]` on this host:
+`scripts/llm-translate selftest` — ten rows, all `[pass]` on this host:
 
 | row | what it pins |
 |---|---|
@@ -3467,6 +3467,8 @@ three gates, in order:
 | 6 | repair loop: refused once, verified on attempt 2 (record says `attempts: 2`) |
 | 7 | oracle path absent: exit 2, `[gap]` |
 | 8 | two-statement body: exit 2, outside the compared fragment |
+| 9 | G12.2: the shipped fixture is accepted by both Austral frontends |
+| 10 | G12.2 control: an `if` body is accepted by the compiler, refused by the net translator |
 
 Row 4 is the measurement that shaped the loop, and it corrects the sketch.
 `((x - y) + 8)` returns the reference's `7` on `main`'s fixed call, and
@@ -3490,6 +3492,15 @@ not), and a two-statement body (`let s: Int64 = x + y; return s;`) is outside
 the loop's enforced shape even though the net translator accepts it and finds
 it equal to `(x + y)` — the loop refuses what it cannot parse exactly instead
 of guessing.
+
+G12.2 has a command of its own, `scripts/llm-translate frontends FILE...`: it
+runs the compiler and the net translator over each file and exits 1 when
+exactly one accepts it. `examples/rust-translate/IfBranch.aum` is the control —
+an `if` body the compiler lowers to a match and the net translator refuses —
+and it is measured, not assumed: the check that accepted everything was run
+over it and reported exit 0, which row 10 refuses. The same run found a smaller
+limit: the net translator refuses a module whose first line is a comment, so
+the fixtures carry none.
 
 The selftest is a CI step since 2026-12-14: `build-and-test-linux` (the job
 that already built `austral` and the pinned `dnx-verify`) runs
@@ -3581,7 +3592,10 @@ belongs here as `scripts/llm-translate` with its fixtures under
 * **G12.2** the two Austral frontends agree: every fixture is fed to both
   `austral compile --pkg-totality=true` and `translate_austral_module`; a
   fixture one accepts and the other rejects fails the gate, so a widening
-  subset cannot go unnoticed.
+  subset cannot go unnoticed. *Shipped as `scripts/llm-translate frontends`;
+  selftest rows 9 and 10 — row 10 is `IfBranch.aum`, which the compiler accepts
+  and the net translator refuses, so a check that accepted everything reads
+  red.*
 * **G12.3** the stub generator's control: a candidate with one literal changed
   must be reported exit 1 by the closed-value gate; a candidate with the same
   value and a different body must be reported exit 1 by the body gate. *Shipped;

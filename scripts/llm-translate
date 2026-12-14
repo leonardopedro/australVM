@@ -16,6 +16,7 @@
 #                            --generator CMD [--function NAME] \
 #                            [--max-retries N] [--record FILE]
 #   scripts/llm-translate body FILE FUNCTION
+#   scripts/llm-translate frontends FILE...
 #   scripts/llm-translate selftest
 #
 # `--generator CMD` is a shell command; it reads the prompt on stdin and writes
@@ -335,13 +336,80 @@ cmd_run() {
     run_loop
 }
 
+# ── frontends ───────────────────────────────────────────────────────────────
+#
+# G12.2: this tree has two Austral frontends — the compiler (`lib/Compiler.ml`
+# → CPS IR → the cell this engine runs) and the net translator behind
+# `dnx-verify austral-hash` (`../unfer/logos`, whose statement bodies are
+# `let`/`return`/`clone`/`destroy` only). A module one accepts and the other
+# rejects is the soundness risk §12.1 names, so this subcommand compares them on
+# the same file rather than letting either frontend decide alone. Exit 0: no
+# file is accepted by exactly one. 1: a file is accepted by exactly one. 2: a
+# frontend is absent, so nothing is measured. A file both refuse is printed as a
+# `[gap]` — they agree on the verdict, but nothing was compared — and it does not
+# change the exit status.
+
+cmd_frontends() {
+    [ $# -ge 1 ] || die 2 "frontends FILE..."
+    if [ -z "$ORACLE" ]; then
+        ORACLE=$(pick "dnx-verify" \
+            "$ROOT/../dnx/target/release/dnx-verify" \
+            "$ROOT/../dnx/target/debug/dnx-verify") \
+            || gap "no dnx-verify: the net frontend cannot be read"
+    fi
+    [ -x "$ORACLE" ] || gap "not executable: $ORACLE"
+    if [ -z "$AUSTRAL" ]; then
+        AUSTRAL=$(pick "austral" "$ROOT/austral") \
+            || gap "no austral binary and no --austral: the compiler frontend cannot be read"
+    fi
+    [ -x "$AUSTRAL" ] || gap "not executable: $AUSTRAL"
+
+    local work disagree=0 file compile_rc net_rc log
+    work=$(mktemp -d)
+    # shellcheck disable=SC2064
+    trap "rm -rf '$work'" EXIT
+
+    for file in "$@"; do
+        [ -r "$file" ] || die 2 "cannot read $file"
+        log="$work/compile.log"
+        LD_LIBRARY_PATH="$ROOT/safestos/cranelift/target/release${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+            "$AUSTRAL" compile "$file" --target-type=c --no-entrypoint \
+            --output="$work/out.c" --pkg-totality=true --use-cps-jit --allow-all \
+            > "$log" 2>&1
+        compile_rc=$?
+        "$ORACLE" austral-hash --file "$file" > "$work/net.log" 2>&1
+        net_rc=$?
+
+        if [ "$compile_rc" -eq 0 ] && [ "$net_rc" -eq 0 ]; then
+            printf '[pass] %s: both frontends accept it\n' "$file"
+        elif [ "$compile_rc" -eq 0 ]; then
+            disagree=$((disagree + 1))
+            printf '[FAIL] %s: the compiler accepts it, the net translator refuses it: %s\n' \
+                "$file" "$(head -n 1 "$work/net.log")"
+        elif [ "$net_rc" -eq 0 ]; then
+            disagree=$((disagree + 1))
+            printf '[FAIL] %s: the net translator accepts it, the compiler refuses it: %s\n' \
+                "$file" "$(grep -m 1 -A 6 'Description:' "$log" | tr '\n' ' ' | sed 's/  */ /g')"
+        else
+            # Both refuse: they agree on the verdict, and each frontend's
+            # message is its own. Not a pass (nothing was compared) and not a
+            # disagreement either.
+            printf '[gap]  %s: both frontends refuse it; nothing was compared\n' "$file"
+        fi
+    done
+
+    [ "$disagree" -eq 0 ] || return 1
+    return 0
+}
+
 # ── selftest ────────────────────────────────────────────────────────────────
 #
-# Eight rows, each a property of the loop rather than of a model: a missing
+# Ten rows, each a property of the loop rather than of a model: a missing
 # generator, a clean candidate, a changed literal, a cheat body that the
 # closed-value gate accepts and the open-body gate refuses, a compile error, a
-# missing oracle, a body outside the fragment, and a repair that needs the
-# second attempt.
+# missing oracle, a body outside the fragment, a repair that needs the second
+# attempt, and the two-frontend agreement (a fixture both accept, and an `if`
+# control the compiler accepts while the net translator refuses).
 
 SELFTEST_FAIL=0
 
@@ -354,6 +422,7 @@ cmd_selftest() {
     local stub="$fixtures/stub-generator"
     local rust="$fixtures/AddPair.rs"
     local ref="$fixtures/AddPair.aum"
+    local ifcontrol="$fixtures/IfBranch.aum"
     ST_TMP=$(mktemp -d)
     local tmp=$ST_TMP
     trap 'rm -rf "$ST_TMP"' EXIT
@@ -361,6 +430,7 @@ cmd_selftest() {
     [ -x "$stub" ] || die 2 "missing fixture: $stub (chmod +x)"
     [ -r "$rust" ] || die 2 "missing fixture: $rust"
     [ -r "$ref" ] || die 2 "missing fixture: $ref"
+    [ -r "$ifcontrol" ] || die 2 "missing fixture: $ifcontrol"
 
     local oracle=${DNX_VERIFY:-}
     if [ -z "$oracle" ]; then
@@ -393,7 +463,7 @@ cmd_selftest() {
         # Rows 2-5 need both the compiler and the oracle. A host with one of
         # them missing reports them as gaps, which is not a failure and not a
         # pass: the loop is unmeasured there, and the line says so.
-        st_gap "rows 2-6 not made: no dnx-verify or no austral binary on this host"
+        st_gap "rows 2-6, 9-10 not made: no dnx-verify or no austral binary on this host"
     else
         # 2. A clean candidate: verified, and the record says all three gates
         #    ran.
@@ -488,6 +558,37 @@ cmd_selftest() {
         printf '  [pass] oracle %s, austral %s\n' "$oracle" "$austral"
     fi
 
+    if [ "$can_net" -eq 0 ]; then
+        st_gap "rows 9-10 not made: both frontends are needed"
+    else
+        # 9. G12.2's positive half: the shipped fixture is accepted by the
+        #    compiler and by the net translator, so the two frontends agree on
+        #    the module the loop asks them to compare.
+        out=$("$SELF" frontends "$ref" 2>&1)
+        rc=$?
+        if [ "$rc" -eq 0 ] && printf '%s' "$out" | grep -q '\[pass\].*both frontends accept it'; then
+            st_ok "two frontends: the shipped fixture is accepted by both"
+        else
+            st_no "two frontends: expected both to accept AddPair.aum (rc=$rc)"
+            printf '%s\n' "$out" | sed 's/^/         /'
+        fi
+
+        # 10. G12.2's control: an `if` body is accepted by the compiler and
+        #     refused by the net translator (its statement bodies are
+        #     let/return/clone/destroy). Without this row a `frontends` check
+        #     that accepted everything would still read green.
+        out=$("$SELF" frontends "$ref" "$ifcontrol" 2>&1)
+        rc=$?
+        if [ "$rc" -eq 1 ] \
+            && printf '%s' "$out" | grep -q '\[pass\].*AddPair.aum' \
+            && printf '%s' "$out" | grep -q '\[FAIL\].*IfBranch.aum: the compiler accepts it, the net translator refuses it'; then
+            st_ok "two frontends: an if body is a disagreement, not a pass"
+        else
+            st_no "two frontends: expected exit 1 naming IfBranch.aum (rc=$rc)"
+            printf '%s\n' "$out" | sed 's/^/         /'
+        fi
+    fi
+
     if [ "$SELFTEST_FAIL" -ne 0 ]; then
         printf 'llm-translate selftest: FAIL\n' >&2
         return 1
@@ -498,6 +599,7 @@ cmd_selftest() {
 
 case ${1:-} in
     run) shift; cmd_run "$@" ;;
+    frontends) shift; cmd_frontends "$@" ;;
     body)
         shift
         [ $# -eq 2 ] || die 2 "body FILE FUNCTION"

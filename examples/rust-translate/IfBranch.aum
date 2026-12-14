@@ -1,0 +1,13 @@
+module body IfBranch is
+    function choose(n: Int64): Int64 is
+        if n < 2 then
+            return 1;
+        else
+            return 2;
+        end if;
+    end;
+
+    function main(): Int64 is
+        return choose(1);
+    end;
+end module body.
