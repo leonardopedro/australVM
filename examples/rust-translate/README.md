@@ -13,12 +13,14 @@ loop accepts it only when three gates agree.
 | `AddPair.aum` | its trusted Austral translation, plus a `main` that calls it with `(3, 4)` |
 | `stub-generator` | a fixture generator: `clean`, `mutant`, `cheat`, `broken`, `eventually` |
 | `IfBranch.aum` | the G12.2 control: an `if` body the compiler accepts and the net translator refuses |
+| `BranchSum.rs` | the G12.7 control: an `if` body the MIR reader must refuse |
 | `OverflowMul.rs` / `OverflowMul.aum` | the G12.5 trap pair: a `u64` product that does not fit |
 
-`AddPair.rs` has no Rust-to-net frontend behind it. The Rust file is the
-*specification* the prompt carries; `AddPair.aum` is the human-authored ground
-truth the gates compare against. Writing the Rust→net lowering is M2 in §12 and
-is not done.
+`AddPair.rs` has no Rust→net *lowering* behind it: the lowering is M2 in §12
+and is not done. What exists since 2026-12-14 is a MIR reader (`scripts/llm-translate mir`)
+that names the arithmetic op of a Rust body and refuses any other construct, so
+the Rust file is read rather than quoted. `AddPair.aum` stays the human-authored
+ground truth the gates compare against.
 
 ## The three gates
 
@@ -83,6 +85,31 @@ frontend is absent. A file both refuse prints a `[gap]` line and does not change
 the exit status: the frontends agree, but nothing was compared. Selftest rows 9 and 10 pin both
 halves, and `IfBranch.aum` is the control: it must stay a disagreement.
 
+## The Rust side, read from MIR (G12.7)
+
+A stable `rustc` prints MIR only with `RUSTC_BOOTSTRAP=1` set; the flake's
+1.99.1 prints it that way. `scripts/llm-translate mir --rust FILE [--function NAME]`
+reads the function out of that dump and decides whether its body is inside the
+compared fragment:
+
+```sh
+./scripts/llm-translate mir --rust examples/rust-translate/AddPair.rs --function add_pair
+# [pass] …AddPair.rs: add_pair is in the fragment: add (2 i64 parameter(s), i64 return)
+./scripts/llm-translate mir --rust examples/rust-translate/BranchSum.rs --function branch_sum
+# [FAIL] …BranchSum.rs: branch_sum is outside the compared fragment: compare, branch
+#        compare   _3 = Gt(copy _1, copy _2);
+#        branch    switchInt(move _3) -> [0: bb3, otherwise: bb1];
+```
+
+`i64 + y` lowers to `AddWithOverflow` plus its `assert`, and that pair is
+reported as one `add`; `sub` and `mul` are the same shape. Everything else is a
+finding: the reader is a whitelist, so a construct it does not know is refused
+with its line, never admitted. Exit 0 means in the fragment, 1 means outside
+it, 2 means nothing was measured (no `rustc`, the file does not compile, or the
+function is not in it). This names the MIR ops in the CPS vocabulary; it does
+not lower them to CoreIR or CPS, and it does not compare nets. Selftest rows 13
+and 14 pin both halves.
+
 ## The trap pair (G12.5)
 
 A product that does not fit is not a value, so both sides must stop the
@@ -110,7 +137,7 @@ two executables and needs `rustc` and `austral`.
 ## Commands
 
 ```sh
-# the whole selftest: twelve rows over the fixtures, no model involved
+# the whole selftest: fourteen rows over the fixtures, no model involved
 ./scripts/llm-translate selftest
 
 # one run against a real generator: the command reads the prompt on stdin and
