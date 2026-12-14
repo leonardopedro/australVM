@@ -1466,7 +1466,11 @@ kernel will not) and pins the worker to the lowest allowed CPU. `WxImage` is
 written `PROT_READ|PROT_WRITE` and transitioned to `PROT_READ|PROT_EXEC`, never
 both. Every `exec` arms a watchdog thread (`budget_ms`, default 30 s) that
 writes `LFI-7001` to the daemon and SIGKILLs the process on overrun; an `exec`
-whose watchdog cannot be armed is refused instead of run unbounded.
+whose watchdog cannot be armed is refused instead of run unbounded. The line
+that *reaches* the caller is written by the daemon instead, because a frame
+queued by the process being killed does not survive that kill (measured below);
+the worker's SIGKILL fires at `budget + 500 ms` and is the backstop for a worker
+the daemon's connection close cannot stop.
 `tests/sandbox.rs` covers the seals, the guards (`/proc/self/maps` plus a
 SIGSEGV child on each side), the W^X flags, the hardening report and the SIGKILL
 child; `tests/worker.rs` drives `sandbox.enter` over the real socket with an
@@ -1605,20 +1609,57 @@ exec fetch -> {"stream":"exit","data":"worker disconnected","code":1}
 list       -> state "stopped"
 ```
 
-So the SIGKILL is no longer host-only: the worker process died at its budget.
-Two things about that run are worth stating as they are. The `LFI-7001` line the
-watchdog writes did not reach the `exec` client: the daemon serves `net.request`
-(and every other worker frame) on the worker's own connection thread, so that
-thread was inside the 10 s proxy read when the frame arrived, and the socket was
-reset with the frame unread. And `selinux` reads `android_app//lxc-waydroid
+So the SIGKILL is no longer host-only: the process hosting the worker died at
+its budget. And `selinux` reads `android_app//lxc-waydroid
 (complain)` rather than `u:r:isolated_app:s0`: Waydroid runs SELinux in
 complain mode, so the domain boundary here is the ephemeral UID and the kernel's
 isolated-process limits, not the `isolated_app` policy AOSP would apply. The
 arena, the seal count and the SIGKILL are unaffected by that.
 
-Still open from this stage: the `LFI-7001` relay above (a per-connection thread
-that can block on a proxy read), and the sealed-arena half of
-`../termux-app`'s own test set, which stays host-only.
+Two defects were left by that run and are now fixed, both in `../termux-app`
+(uncommitted there). They were found by instrumenting the path instead of
+reading it.
+
+- **The overrun report cannot come from the process being killed.** The frame
+was lost for two reasons, measured one after the other. First the daemon served
+`net.request` on the worker's own connection thread, so that thread sat inside
+the 10 s proxy read (5 s connect, 10 s read) while the watchdog's frame arrived
+behind it. Moving the proxy answer to a helper thread fixed that half — and the
+next device run showed the frame still lost, now with the connection thread
+free. Second: the watchdog's `write(2)` of 166 bytes returned 166 (the
+instrumentation now in `sandbox::fire` logs `wrote=166 of 166`) and the daemon
+then read `Connection reset by peer (os error 104)` instead of a frame. A frame
+queued by a process that is SIGKILLed in the same millisecond is not a report
+anyone can rely on; `the_watchdog_frame_reaches_the_other_end_before_the_kill`
+proves it is the kill and not the write, by driving the same sequence against a
+single-threaded host child, which delivers the frame.
+- **The daemon, which survives, now says what happened.** `exec` carries the
+budget explicitly (so both sides cannot disagree), the daemon holds the command
+to it, and on overrun it writes `LFI-7001: wall-clock budget exceeded (N ms);
+killing worker` into the exec stream, follows it with an `exit` frame
+(`data: "budget exceeded"`, `code: 1`), marks the session stopped and shuts the
+worker connection down, so the worker sees EOF instead of running on with
+nobody listening. The worker's own watchdog still writes the same line and
+still SIGKILLs, but at `budget + 500 ms` (`Watchdog::arm_after`), after the
+surviving party has had its turn.
+
+Host evidence for that half is `a_budget_overrun_is_reported_by_the_daemon`
+(the two frames, the stopped session, the closed worker connection) and
+`worker_frames_survive_a_blocking_net_request` (a worker frame relayed while a
+`net.request` is still blocked; with the synchronous arm restored the test
+fails on its 10 s read timeout, so the relay half has a negative control). All
+55 cases of `cargo test` in `../termux-app/openshell-android` pass.
+
+Not re-measured on the device: another session replaced `com.termux` in the
+container with its own build (versionCode 13200 against this tree's 118) and
+`adb install` then refuses a downgrade (`INSTALL_FAILED_VERSION_DOWNGRADE`).
+The owner chose to leave that install in place, so the device half of the
+table above is the behaviour *before* these two fixes, and the new frames are
+measured on the host only until the package is free again.
+
+Still open from this stage: the device re-measurement of the overrun report
+above, and the sealed-arena half of `../termux-app`'s own test set, which stays
+host-only.
 
 ### L8 — End-to-end acceptance
 A module that (a) computes a real workload, (b) attempts a forbidden symbol
