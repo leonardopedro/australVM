@@ -12,11 +12,13 @@ those bytes with a table of the instruction forms that fragment really contains
 and refuses anything the table does not cover — an unknown byte is an explicit
 open edge, never a skipped instruction.
 
-Two fragments are captured, and the difference between them is the point:
+Two fragments are captured, and each exercises one arm of the arithmetic
+lowering:
 
-  `add`    (`NativeFragment.aum`) — `Int64` addition is a *call* to the
-           imported `trappingAdd`, so the captured code is the SysV shim around
-           one external call. The captured arithmetic is outside the fragment.
+  `add`    (`NativeFragment.aum`) — `Int64` addition is the bridge's `add`
+           opcode, so the captured code contains the ALU instruction
+           (`add r12, rsi`) and a `jo` whose trap path is a call to the
+           imported `trappingAdd`. The arithmetic is inside the fragment.
   `arith`  (`ArithFragment.aum`) — `Int64` subtraction and multiplication are
            *inlined* by `Compiler_cps.trapping_arith_op` into the bridge's
            `sub`/`mul` opcodes, so the captured code carries the ALU instruction
@@ -117,8 +119,8 @@ class Fragment:
 
 # ── the fragments ────────────────────────────────────────────────────────────
 
-#: `add`: the arithmetic is an imported call, so this fragment's machine code is
-#: the shim and the claim ends at the external boundary.
+#: `add`: `Int64` addition is the bridge's `add` opcode, so the captured
+#: code carries the ALU instruction and its `jo` trap path.
 ADD = Fragment(
     key="add",
     source="NativeFragment.aum",

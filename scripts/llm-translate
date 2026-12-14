@@ -1,0 +1,510 @@
+#!/usr/bin/env bash
+# Part of the Austral project, under the Apache License v2.0 with LLVM Exceptions.
+# See LICENSE file for details.
+#
+# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+#
+# The bounded Rust <-> AustralVM translation loop of PLAN_avm_pkg.md §12.
+#
+# The model is an untrusted generator. Nothing it writes is trusted: a
+# candidate must pass the compiler's static gate, the net layer's closed-value
+# gate and the net layer's open-body gate, in that order. Every stage writes
+# what it decided, and a stage that cannot run is reported as a gap (exit 2),
+# never as a pass.
+#
+#   scripts/llm-translate run --rust FILE --reference FILE --candidate FILE \
+#                            --generator CMD [--function NAME] \
+#                            [--max-retries N] [--record FILE]
+#   scripts/llm-translate body FILE FUNCTION
+#   scripts/llm-translate selftest
+#
+# `--generator CMD` is a shell command; it reads the prompt on stdin and writes
+# the candidate module on stdout. A CMD may name a model client or a stub.
+#
+# Exit 0: verified (all three gates passed). 1: the candidate was refused
+# (compile error, different value, different body, or an exhausted retry
+# budget). 2: the run could not be made (no generator, no `dnx-verify`, no
+# `austral`) or the input is not in the compared fragment — a gap, and the
+# record says so.
+#
+# What the net layer can and cannot decide is measured, not assumed. See
+# examples/rust-translate/README.md: the closed-value gate reduces `main`, so it
+# accepts any body that happens to produce the reference's value; the open-body
+# gate is the one that compares the function itself. `scripts/llm-translate
+# selftest` pins both halves, including the candidate that passes the first gate
+# and fails the second.
+
+set -uo pipefail
+
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+SELF=$(cd "$(dirname "$0")" && pwd)/$(basename "$0")
+
+usage() {
+    sed -n '/^#   scripts\/llm-translate run/,/^# record says so\./p' "$0" \
+        | sed 's/^# \{0,1\}//'
+}
+
+die() { # code, message
+    printf 'llm-translate: %s\n' "$2" >&2
+    exit "$1"
+}
+
+gap() { # message — a stage that cannot run; never a pass
+    printf 'llm-translate: [gap] %s\n' "$1" >&2
+    exit 2
+}
+
+pick() { # what, candidates...
+    local what=$1
+    shift
+    local p
+    for p in "$@"; do
+        if [ -x "$p" ]; then
+            printf '%s\n' "$p"
+            return 0
+        fi
+    done
+    printf 'llm-translate: no %s found (tried: %s)\n' "$what" "$*" >&2
+    return 1
+}
+
+# ── body extraction ─────────────────────────────────────────────────────────
+#
+# The compared fragment's module shape is enforced, not parsed: one `function
+# NAME(params): RET is` whose whole body is a single `return <expr>;`, closed by
+# `end;`. Anything else is outside the fragment and says so (exit 2), because a
+# half-parsed body could compare two different expressions and call them equal.
+
+valid_name() {
+    case $1 in
+        '' | *[!A-Za-z0-9_]*) return 1 ;;
+        [0-9]*) return 1 ;;
+    esac
+    return 0
+}
+
+body_of() { # file function
+    local file=$1 fn=$2
+    [ -r "$file" ] || die 2 "cannot read $file"
+    valid_name "$fn" || die 2 "not a function name: $fn"
+    local out rc
+    out=$(awk -v fn="$fn" '
+        BEGIN { inside = 0; found = 0; body = ""; lines = 0 }
+        {
+            if (!inside) {
+                if ($0 ~ ("^[ \t]*function[ \t]+" fn "\\(")) { inside = 1; found = 1 }
+                next
+            }
+            if ($0 ~ /^[ \t]*end;[ \t]*$/) {
+                if (lines != 1 || body !~ /^[ \t]*return[ \t]+.+;[ \t]*$/) {
+                    print "llm-translate: " fn ": body is not one `return <expr>;` (compared fragment: straight-line Int64)" > "/dev/stderr"
+                    exit 3
+                }
+                sub(/^[ \t]*return[ \t]+/, "", body)
+                sub(/;[ \t]*$/, "", body)
+                print body
+                exit 0
+            }
+            if ($0 ~ /^[ \t]*$/) next
+            body = $0
+            lines++
+        }
+        END { if (found == 0) { print "llm-translate: no function `" fn "` in " FILENAME > "/dev/stderr"; exit 4 } }
+    ' "$file")
+    rc=$?
+    # 3 (body shape) and 4 (no such function) are both "outside the compared
+    # fragment", which is the run's gap code; awk has said why.
+    [ "$rc" -eq 0 ] || return 2
+    printf '%s\n' "$out"
+}
+
+# ── run ─────────────────────────────────────────────────────────────────────
+
+RUST=
+REFERENCE=
+CANDIDATE=
+GENERATOR=
+FUNCTION=add_pair
+MAX_RETRIES=3
+RECORD=
+ORACLE=${DNX_VERIFY:-}
+AUSTRAL=${AVM_AUSTRAL:-}
+PROMPT_OUT=
+
+parse_run() {
+    while [ $# -gt 0 ]; do
+        case $1 in
+            --rust) RUST=$2; shift 2 ;;
+            --reference) REFERENCE=$2; shift 2 ;;
+            --candidate) CANDIDATE=$2; shift 2 ;;
+            --generator) GENERATOR=$2; shift 2 ;;
+            --function) FUNCTION=$2; shift 2 ;;
+            --max-retries) MAX_RETRIES=$2; shift 2 ;;
+            --record) RECORD=$2; shift 2 ;;
+            --oracle) ORACLE=$2; shift 2 ;;
+            --austral) AUSTRAL=$2; shift 2 ;;
+            --prompt-out) PROMPT_OUT=$2; shift 2 ;;
+            -h | --help) usage; exit 0 ;;
+            *) die 2 "unknown argument: $1" ;;
+        esac
+    done
+    [ -n "$RUST" ] || die 2 "--rust is required"
+    [ -n "$REFERENCE" ] || die 2 "--reference is required"
+    [ -n "$CANDIDATE" ] || die 2 "--candidate is required"
+    [ -r "$RUST" ] || die 2 "cannot read the Rust source: $RUST"
+    [ -r "$REFERENCE" ] || die 2 "cannot read the reference module: $REFERENCE"
+    case $MAX_RETRIES in '' | *[!0-9]*) die 2 "--max-retries takes a number" ;; esac
+}
+
+prompt_text() { # feedback
+    local feedback=${1:-}
+    cat <<EOF
+Translate this Rust function into Austral, as one module.
+
+Rules, all enforced by the gates that follow:
+- the whole body is straight-line Int64 arithmetic in a single
+  \`return <expr>;\` — no \`if\`, no loop, no call other than the one below;
+- every parameter is consumed exactly once (Austral is linear; an unused
+  parameter is a compile error);
+- the module is exactly this shape, with the function named \`$FUNCTION\` and a
+  \`main\` that calls it once with fixed literals:
+
+module body <Name> is
+    function $FUNCTION(x: Int64, y: Int64): Int64 is
+        return <expr>;
+    end;
+
+    function main(): Int64 is
+        return $FUNCTION(<literal>, <literal>);
+    end;
+end module body.
+
+Rust source:
+
+$(cat "$RUST")
+EOF
+    if [ -n "$feedback" ]; then
+        printf '\nThe previous candidate was refused:\n\n%s\n' "$feedback"
+    fi
+}
+
+digest_of_body() { # expression
+    "$ORACLE" austral-hash --expr "$1" 2>&1
+}
+
+run_loop() {
+    local attempt=0 feedback="" candidate_tmp prompt
+
+    prompt=$(prompt_text "")
+    [ -n "$PROMPT_OUT" ] && printf '%s\n' "$prompt" > "$PROMPT_OUT"
+
+    local static=no gate_a=no gate_b=no digest_ref digest_cand
+    digest_ref=$(digest_of_body "$REF_BODY")
+    case $digest_ref in
+        austral*) ;;
+        *) gap "the oracle could not hash the reference body: $digest_ref" ;;
+    esac
+    digest_ref=$(printf '%s\n' "$digest_ref" | awk '{print $2}')
+
+    while [ "$attempt" -le "$MAX_RETRIES" ]; do
+        attempt=$((attempt + 1))
+        candidate_tmp=$(mktemp)
+        if ! printf '%s\n' "$prompt" | bash -c "$GENERATOR" > "$candidate_tmp"; then
+            rm -f "$candidate_tmp"
+            printf 'llm-translate: [gap] the generator failed on attempt %s\n' "$attempt" >&2
+            exit 2
+        fi
+        if [ ! -s "$candidate_tmp" ]; then
+            rm -f "$candidate_tmp"
+            gap "the generator wrote nothing on attempt $attempt"
+        fi
+        cp "$candidate_tmp" "$CANDIDATE"
+        rm -f "$candidate_tmp"
+
+        # Stage 1: the compiler's own gates (linearity, types, the totality pass).
+        local compile_log
+        if [ -z "$AUSTRAL" ]; then
+            gap "no \`austral\` binary: the static gate cannot run"
+        fi
+        compile_log=$(LD_LIBRARY_PATH="$ROOT/safestos/cranelift/target/release${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+            "$AUSTRAL" compile "$CANDIDATE" --target-type=c --no-entrypoint \
+            --output="$CANDIDATE.c" --pkg-totality=true --use-cps-jit --allow-all 2>&1)
+        if [ $? -ne 0 ]; then
+            static=rejected
+            feedback="static gate (austral compile --pkg-totality=true):
+$compile_log"
+            printf 'llm-translate: attempt %s: static gate rejected the candidate\n' "$attempt" >&2
+            prompt=$(prompt_text "$feedback")
+            continue
+        fi
+        static=accepted
+
+        # Stage 2: the closed-value gate — both modules' `main` must reduce to
+        # the same canonical net.
+        local value_log
+        value_log=$("$ORACLE" austral-check --reference-file "$REFERENCE" --austral-file "$CANDIDATE" 2>&1)
+        local value_rc=$?
+        if [ "$value_rc" -eq 2 ]; then
+            gap "the oracle could not compare the modules: $value_log"
+        fi
+        if [ "$value_rc" -ne 0 ]; then
+            gate_a=different
+            feedback="closed-value gate (dnx-verify austral-check):
+$value_log"
+            printf 'llm-translate: attempt %s: closed-value gate: different\n' "$attempt" >&2
+            prompt=$(prompt_text "$feedback")
+            continue
+        fi
+        gate_a=identical
+
+        # Stage 3: the open-body gate — the function itself, with its
+        # parameters unknown. This is the gate that a value-only comparison
+        # cannot replace: a body that happens to produce the reference's value
+        # passes stage 2 and fails here (selftest row 4).
+        local ref_body cand_body cand_line
+        ref_body=$(body_of "$REFERENCE" "$FUNCTION") || exit 2
+        cand_body=$(body_of "$CANDIDATE" "$FUNCTION") || exit 2
+        cand_line=$(digest_of_body "$cand_body")
+        case $cand_line in
+            austral*) ;;
+            *) gap "the oracle could not hash the candidate body: $cand_line" ;;
+        esac
+        digest_cand=$(printf '%s\n' "$cand_line" | awk '{print $2}')
+        if [ "$digest_cand" != "$digest_ref" ]; then
+            gate_b=different
+            feedback="open-body gate: the bodies' canonical nets differ.
+  reference: $(printf '%s' "$digest_ref")
+  candidate: $(printf '%s' "$digest_cand")
+  reference body: $ref_body
+  candidate body: $cand_body
+A different net is a different program: match the reference body's normal
+form, not only its value."
+            printf 'llm-translate: attempt %s: open-body gate: different\n' "$attempt" >&2
+            prompt=$(prompt_text "$feedback")
+            continue
+        fi
+        gate_b=identical
+
+        record "verified" "$attempt" "$static" "$gate_a" "$gate_b"
+        printf 'llm-translate: verified — static gate accepted, closed value identical, body net identical (attempt %s)\n' "$attempt"
+        printf 'llm-translate: reference body %s\nllm-translate: candidate body %s\n' "$ref_body" "$cand_body"
+        return 0
+    done
+
+    record "refused" "$attempt" "$static" "$gate_a" "$gate_b"
+    printf 'llm-translate: refused after %s attempt(s)\n' "$attempt" >&2
+    return 1
+}
+
+record() { # verdict, attempts, static, gate_a, gate_b
+    [ -n "$RECORD" ] || return 0
+    {
+        printf '{\n'
+        printf '  "rust": "%s",\n' "$RUST"
+        printf '  "reference": "%s",\n' "$REFERENCE"
+        printf '  "candidate": "%s",\n' "$CANDIDATE"
+        printf '  "function": "%s",\n' "$FUNCTION"
+        printf '  "generator": "%s",\n' "$GENERATOR"
+        printf '  "attempts": %s,\n' "$2"
+        printf '  "max_retries": %s,\n' "$MAX_RETRIES"
+        printf '  "static_gate": "%s",\n' "$3"
+        printf '  "closed_value_gate": "%s",\n' "$4"
+        printf '  "open_body_gate": "%s",\n' "$5"
+        printf '  "inputs": "the fixed call in main (loop-free fixture; no sampled inputs)",\n'
+        printf '  "step_bound": "none (no loop in the compared fragment)",\n'
+        printf '  "verdict": "%s"\n' "$1"
+        printf '}\n'
+    } > "$RECORD"
+}
+
+cmd_run() {
+    parse_run "$@"
+    [ -n "$GENERATOR" ] || gap "no --generator: a model that is absent is not a model that agreed"
+    if [ -z "$ORACLE" ]; then
+        ORACLE=$(pick "dnx-verify" \
+            "$ROOT/../dnx/target/release/dnx-verify" \
+            "$ROOT/../dnx/target/debug/dnx-verify") \
+            || gap "no dnx-verify: the net gates cannot run (see examples/nix-pkg/run.sh for the sibling checkout)"
+    fi
+    [ -x "$ORACLE" ] || gap "not executable: $ORACLE"
+    if [ -z "$AUSTRAL" ]; then
+        AUSTRAL=$(pick "austral" "$ROOT/austral") \
+            || gap "no austral binary and no --austral: the static gate cannot run"
+    fi
+    REF_BODY=$(body_of "$REFERENCE" "$FUNCTION") || exit 2
+    run_loop
+}
+
+# ── selftest ────────────────────────────────────────────────────────────────
+#
+# Eight rows, each a property of the loop rather than of a model: a missing
+# generator, a clean candidate, a changed literal, a cheat body that the
+# closed-value gate accepts and the open-body gate refuses, a compile error, a
+# missing oracle, a body outside the fragment, and a repair that needs the
+# second attempt.
+
+SELFTEST_FAIL=0
+
+st_ok() { printf '  [pass] %s\n' "$1"; }
+st_no() { printf '  [FAIL] %s\n' "$1"; SELFTEST_FAIL=1; }
+st_gap() { printf '  [gap]  %s\n' "$1"; }
+
+cmd_selftest() {
+    local fixtures="$ROOT/examples/rust-translate"
+    local stub="$fixtures/stub-generator"
+    local rust="$fixtures/AddPair.rs"
+    local ref="$fixtures/AddPair.aum"
+    ST_TMP=$(mktemp -d)
+    local tmp=$ST_TMP
+    trap 'rm -rf "$ST_TMP"' EXIT
+
+    [ -x "$stub" ] || die 2 "missing fixture: $stub (chmod +x)"
+    [ -r "$rust" ] || die 2 "missing fixture: $rust"
+    [ -r "$ref" ] || die 2 "missing fixture: $ref"
+
+    local oracle=${DNX_VERIFY:-}
+    if [ -z "$oracle" ]; then
+        oracle=$(pick "dnx-verify" \
+            "$ROOT/../dnx/target/release/dnx-verify" \
+            "$ROOT/../dnx/target/debug/dnx-verify") || oracle=
+    fi
+    local austral=${AVM_AUSTRAL:-}
+    if [ -z "$austral" ]; then
+        austral=$(pick "austral" "$ROOT/austral") || austral=
+    fi
+
+    local out rc can_net=1
+    # `-x`, not `-n`: DNX_VERIFY may name a path that does not exist, and that
+    # host has no oracle just as a host with none checked out has none.
+    if [ ! -x "$oracle" ] || [ ! -x "$austral" ]; then can_net=0; fi
+
+    # 1. No generator: a gap, and no candidate file is created.
+    out=$("$SELF" run --rust "$rust" --reference "$ref" \
+        --candidate "$tmp/no-generator.aum" 2>&1)
+    rc=$?
+    if [ "$rc" -eq 2 ] && printf '%s' "$out" | grep -q '\[gap\] no --generator' \
+        && [ ! -e "$tmp/no-generator.aum" ]; then
+        st_ok "no generator: exit 2, [gap], no candidate written"
+    else
+        st_no "no generator: expected exit 2 + [gap] + no candidate (rc=$rc)"
+    fi
+
+    if [ "$can_net" -eq 0 ]; then
+        # Rows 2-5 need both the compiler and the oracle. A host with one of
+        # them missing reports them as gaps, which is not a failure and not a
+        # pass: the loop is unmeasured there, and the line says so.
+        st_gap "rows 2-6 not made: no dnx-verify or no austral binary on this host"
+    else
+        # 2. A clean candidate: verified, and the record says all three gates
+        #    ran.
+        out=$("$SELF" run --rust "$rust" --reference "$ref" \
+            --candidate "$tmp/clean.aum" --generator "$stub clean" \
+            --record "$tmp/clean.json" 2>&1)
+        rc=$?
+        if [ "$rc" -eq 0 ] && printf '%s' "$out" | grep -q 'verified' \
+            && grep -q '"verdict": "verified"' "$tmp/clean.json" \
+            && grep -q '"open_body_gate": "identical"' "$tmp/clean.json"; then
+            st_ok "clean candidate: verified by all three gates"
+        else
+            st_no "clean candidate: expected verified (rc=$rc)"
+            printf '%s\n' "$out" | sed 's/^/         /'
+        fi
+
+        # 3. One literal changed: the closed-value gate catches it.
+        out=$("$SELF" run --rust "$rust" --reference "$ref" \
+            --candidate "$tmp/mutant.aum" --generator "$stub mutant" \
+            --max-retries 0 --record "$tmp/mutant.json" 2>&1)
+        rc=$?
+        if [ "$rc" -eq 1 ] && grep -q '"closed_value_gate": "different"' "$tmp/mutant.json"; then
+            st_ok "changed literal: refused by the closed-value gate"
+        else
+            st_no "changed literal: expected exit 1 + closed-value difference (rc=$rc)"
+        fi
+
+        # 4. A cheat body — equal value, different program. The closed-value
+        #    gate accepts it (stage 2 reduces `main`); the open-body gate must
+        #    refuse it. If this row ever reaches exit 0, stage 3 is not wired.
+        out=$("$SELF" run --rust "$rust" --reference "$ref" \
+            --candidate "$tmp/cheat.aum" --generator "$stub cheat" \
+            --max-retries 0 --record "$tmp/cheat.json" 2>&1)
+        rc=$?
+        if [ "$rc" -eq 1 ] \
+            && grep -q '"closed_value_gate": "identical"' "$tmp/cheat.json" \
+            && grep -q '"open_body_gate": "different"' "$tmp/cheat.json"; then
+            st_ok "cheat body: value gate accepted it, body gate refused it"
+        else
+            st_no "cheat body: expected the value gate to pass and the body gate to fail (rc=$rc)"
+        fi
+
+        # 5. A compile error: refused at the static gate, no retry budget left.
+        out=$("$SELF" run --rust "$rust" --reference "$ref" \
+            --candidate "$tmp/broken.aum" --generator "$stub broken" \
+            --max-retries 0 --record "$tmp/broken.json" 2>&1)
+        rc=$?
+        if [ "$rc" -eq 1 ] && grep -q '"static_gate": "rejected"' "$tmp/broken.json"; then
+            st_ok "broken candidate: refused by the static gate"
+        else
+            st_no "broken candidate: expected exit 1 + static rejection (rc=$rc)"
+        fi
+
+        # 6. The repair loop: a generator whose first answer is refused and
+        #    whose second is accepted. The record must say two attempts, so a
+        #    loop that quietly stops after one cannot pass.
+        out=$("$SELF" run --rust "$rust" --reference "$ref" \
+            --candidate "$tmp/repair.aum" --generator "$stub eventually $tmp/counter" \
+            --max-retries 1 --record "$tmp/repair.json" 2>&1)
+        rc=$?
+        if [ "$rc" -eq 0 ] && grep -q '"attempts": 2' "$tmp/repair.json" \
+            && grep -q '"verdict": "verified"' "$tmp/repair.json"; then
+            st_ok "repair loop: refused once, verified on the second attempt"
+        else
+            st_no "repair loop: expected exit 0 after 2 attempts (rc=$rc)"
+        fi
+    fi
+
+    # 7. No oracle: a gap, not a failure and not a pass.
+    out=$("$SELF" run --rust "$rust" --reference "$ref" \
+        --candidate "$tmp/no-oracle.aum" --generator "$stub clean" \
+        --oracle "$tmp/absent-dnx-verify" 2>&1)
+    rc=$?
+    if [ "$rc" -eq 2 ] && printf '%s' "$out" | grep -q '\[gap\]'; then
+        st_ok "no oracle: exit 2 + [gap]"
+    else
+        st_no "no oracle: expected exit 2 + [gap] (rc=$rc)"
+    fi
+
+    # 8. A body outside the fragment (two statements): refused as a gap, because
+    #    a half-parsed body could compare different expressions as equal.
+    sed 's/return (x + y);/let s: Int64 = x + y; return s;/' "$ref" > "$tmp/two-lines.aum"
+    out=$("$SELF" body "$tmp/two-lines.aum" add_pair 2>&1)
+    rc=$?
+    if [ "$rc" -eq 2 ] && printf '%s' "$out" | grep -q 'not one `return'; then
+        st_ok "two-statement body: exit 2 outside the compared fragment"
+    else
+        st_no "two-statement body: expected exit 2 + fragment message (rc=$rc)"
+    fi
+
+    if [ "$can_net" -eq 1 ]; then
+        printf '  [pass] oracle %s, austral %s\n' "$oracle" "$austral"
+    fi
+
+    if [ "$SELFTEST_FAIL" -ne 0 ]; then
+        printf 'llm-translate selftest: FAIL\n' >&2
+        return 1
+    fi
+    printf 'llm-translate selftest: OK\n'
+    return 0
+}
+
+case ${1:-} in
+    run) shift; cmd_run "$@" ;;
+    body)
+        shift
+        [ $# -eq 2 ] || die 2 "body FILE FUNCTION"
+        body_of "$1" "$2"
+        ;;
+    selftest) cmd_selftest ;;
+    -h | --help | help) usage ;;
+    '') usage; exit 2 ;;
+    *) die 2 "unknown subcommand: $1" ;;
+esac

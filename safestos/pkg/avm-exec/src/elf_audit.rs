@@ -23,6 +23,7 @@
 //! `$ORIGIN/../lib` is the only way to find a library).
 
 use std::fmt;
+use std::path::{Path, PathBuf};
 
 const ELF_MAGIC: [u8; 4] = [0x7f, b'E', b'L', b'F'];
 const CLASS_32: u8 = 1;
@@ -391,6 +392,9 @@ const DATA_DIR_PREFIX: &[u8] = b"/data/data/";
 /// `.rodata` and in generated configs, and another application id cannot read
 /// it, so it is a refusal rather than a note (gate G1).
 const TERMUX_ROOT: &[u8] = b"/data/data/com.termux";
+/// The same root as a path, for deciding whether an install prefix lives
+/// under it.
+const TERMUX_ROOT_TEXT: &str = "/data/data/com.termux";
 
 /// The first occurrence of `needle` in `haystack`.
 fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
@@ -418,14 +422,42 @@ fn token_at(bytes: &[u8], at: usize) -> String {
     String::from_utf8_lossy(&bytes[at..end.min(at + 200)]).into_owned()
 }
 
-/// Refuse an image whose text names the upstream Termux prefix.
-fn scan_contamination(bytes: &[u8]) -> Result<(), AuditError> {
-    match find(bytes, TERMUX_ROOT) {
-        Some(at) => Err(AuditError::ContaminatedPrefix {
-            path: token_at(bytes, at),
-        }),
-        None => Ok(()),
+/// Refuse an image whose text names the upstream Termux prefix, unless that
+/// prefix is the one the image is installed at: the rule exists because
+/// another application id cannot read that directory, and an installation
+/// under it sees exactly the paths its own text names.
+fn scan_contamination(
+    bytes: &[u8],
+    install_prefix: Option<&Path>,
+) -> Result<(), AuditError> {
+    let Some(at) = find(bytes, TERMUX_ROOT) else {
+        return Ok(());
+    };
+    if let Some(prefix) = install_prefix {
+        if let Some(root) = app_private_root(prefix) {
+            if root == Path::new(TERMUX_ROOT_TEXT) {
+                return Ok(());
+            }
+        }
     }
+    Err(AuditError::ContaminatedPrefix {
+        path: token_at(bytes, at),
+    })
+}
+
+/// `/data/data/<application id>` — the root one Android app owns, or `None`
+/// when the prefix is not app-private storage.
+fn app_private_root(prefix: &Path) -> Option<PathBuf> {
+    // `/`, `data`, `data`, `<id>`: the fourth component is the id.
+    let parts: Vec<_> = prefix.components().take(4).collect();
+    if parts.len() < 4 {
+        return None;
+    }
+    let mut root = PathBuf::new();
+    for part in &parts {
+        root.push(part.as_os_str());
+    }
+    Some(root)
 }
 
 /// The role an image really has, from the facts it carries: something with an
@@ -453,13 +485,32 @@ pub fn check(bytes: &[u8], target: Target) -> Result<ElfAudit, AuditError> {
 pub fn check_auto(bytes: &[u8], target: Target) -> Result<ElfAudit, AuditError> {
     let facts = audit(bytes)?;
     let role = role_of(&facts);
-    judge(bytes, facts, target, role)
+    judge(bytes, facts, target, role, None)
+}
+
+/// The same rules, judged against the prefix the image is *installed at*.
+///
+/// Two rules depend on where the bytes will live, not only on what they say:
+/// an absolute `RPATH`/`RUNPATH` is a refusal because the prefix it names
+/// cannot move, and a Termux text path is a refusal because another
+/// application id cannot read it. Both are about a *different* prefix than
+/// the one the package lands in, so a package that names its own install
+/// prefix is judged by what it will actually see. Anything outside that
+/// prefix is still refused.
+pub fn check_auto_in(
+    bytes: &[u8],
+    target: Target,
+    install_prefix: &Path,
+) -> Result<ElfAudit, AuditError> {
+    let facts = audit(bytes)?;
+    let role = role_of(&facts);
+    judge(bytes, facts, target, role, Some(install_prefix))
 }
 
 /// `audit` plus the profile's rules for a known role.
 pub fn check_role(bytes: &[u8], target: Target, role: ElfRole) -> Result<ElfAudit, AuditError> {
     let facts = audit(bytes)?;
-    judge(bytes, facts, target, role)
+    judge(bytes, facts, target, role, None)
 }
 
 fn judge(
@@ -467,8 +518,9 @@ fn judge(
     facts: ElfAudit,
     target: Target,
     role: ElfRole,
+    install_prefix: Option<&Path>,
 ) -> Result<ElfAudit, AuditError> {
-    scan_contamination(bytes)?;
+    scan_contamination(bytes, install_prefix)?;
     // Both Android profiles name the 64-bit loader, so a 32-bit image is not
     // a near miss: it needs its own profile (§11.4's 32-bit variants, which
     // this enum does not carry yet) rather than the 64-bit loader's rules.
@@ -511,10 +563,19 @@ fn judge(
     for (which, list) in [("RPATH", &facts.rpath), ("RUNPATH", &facts.runpath)] {
         for entry in list {
             if entry.starts_with('/') {
-                return Err(AuditError::AbsolutePath {
-                    which,
-                    entry: entry.clone(),
-                });
+                // An absolute entry that lies inside the prefix the package
+                // is installed at resolves there, so it is as reachable as a
+                // relative one; an entry outside it names a directory this
+                // installation does not own.
+                let inside_prefix = install_prefix
+                    .is_some_and(|prefix| Path::new(entry.as_str()).starts_with(prefix));
+                if !inside_prefix {
+                    return Err(AuditError::AbsolutePath {
+                        which,
+                        entry: entry.clone(),
+                    });
+                }
+                continue;
             }
             // A relative entry that is not anchored at `$ORIGIN` resolves
             // against the working directory, so it finds the build tree or
@@ -1293,5 +1354,67 @@ mod tests {
             audit(&clean.build()).unwrap().prefix_mode,
             PrefixMode::Relocatable
         );
+    }
+
+    /// The Termux text paths a repacked tree carries are reachable when the
+    /// package is installed under that same application id, and they are not
+    /// when it is installed under another one.
+    #[test]
+    fn a_termux_tree_is_judged_against_the_prefix_it_installs_at() {
+        let android = Image {
+            interp: Some("/system/bin/linker64"),
+            load_align: 0x4000,
+            tail: b"/data/data/com.termux/files/usr/lib/libssl.so\0",
+            ..Default::default()
+        };
+        let bytes = android.build();
+        assert!(matches!(
+            check_auto(&bytes, Target::AndroidAarch64).unwrap_err(),
+            AuditError::ContaminatedPrefix { .. }
+        ));
+        let facts = check_auto_in(
+            &bytes,
+            Target::AndroidAarch64,
+            Path::new("/data/data/com.termux/files"),
+        )
+        .unwrap();
+        assert_eq!(facts.prefix_mode, PrefixMode::Pinned);
+        assert!(matches!(
+            check_auto_in(
+                &bytes,
+                Target::AndroidAarch64,
+                Path::new("/data/data/app.suzuri/files")
+            )
+            .unwrap_err(),
+            AuditError::ContaminatedPrefix { .. }
+        ));
+    }
+
+    /// An absolute runpath resolves when it names a directory inside the
+    /// install prefix, and is refused when it points anywhere else.
+    #[test]
+    fn an_absolute_runpath_inside_the_install_prefix_is_accepted() {
+        let android = Image {
+            interp: Some("/system/bin/linker64"),
+            load_align: 0x4000,
+            runpath: Some("/opt/avm/lib"),
+            ..Default::default()
+        };
+        let bytes = android.build();
+        assert_eq!(
+            check_auto(&bytes, Target::AndroidAarch64).unwrap_err(),
+            AuditError::AbsolutePath {
+                which: "RUNPATH",
+                entry: "/opt/avm/lib".to_string(),
+            }
+        );
+        let facts = check_auto_in(&bytes, Target::AndroidAarch64, Path::new("/opt/avm"))
+            .unwrap();
+        assert_eq!(facts.runpath, vec!["/opt/avm/lib"]);
+        assert!(matches!(
+            check_auto_in(&bytes, Target::AndroidAarch64, Path::new("/opt/other"))
+                .unwrap_err(),
+            AuditError::AbsolutePath { .. }
+        ));
     }
 }

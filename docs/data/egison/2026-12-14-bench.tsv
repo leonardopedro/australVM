@@ -1,0 +1,50 @@
+# PLAN_egison.md E5, Austral side only. Manifest:
+#   docs/data/egison/benchmark_manifest.json (frozen before optimisation)
+# Method: per-`call` wall time on the CPS/JIT server, after one warmup call;
+#   each entry rebuilds its input because `call` takes no arguments, and the
+#   manifest's *_setup_* rows measure that construction alone. A row with an
+#   `entry_batch` runs that entry `repeat` times over one prebuilt input and
+#   is recorded per operation, so its construction is outside the timer.
+# Host: leo-Yoga-Slim-7-14Q8X9 aarch64, Linux-7.3.0-15-generic-aarch64-with-glibc2.44, 12 CPUs
+# Tree: australVM a96e906a0, 2026-12-14
+# Comparator: [gap] Sweet Egison 0.1.2.1 / GHC 9.10.3 absent; no ratio measured.
+# egison_bench_failures=0
+family	id	entry	iterations	median_ms	min_ms	max_ms	expected	repeat
+list_scan	comb2_1600	bl_comb2_1600	21	12.461952	12.346743	12.848727	950140535	1
+list_scan	comb2_3200	bl_comb2_3200	21	49.462337	49.372284	49.767653	757650442	1
+list_scan	list_setup_3200	bl_setup_3200	21	0.017501	0.016562	0.036563	3199	1
+list_scan	list_setup_400	bl_setup_400	21	0.008802	0.008542	0.011875	399	1
+list_scan	first_hit_start	bl_first_start_batch	21	0.000072	0.000070	0.000082	1	512
+list_scan	first_hit_end	bl_first_end	21	48.359877	48.315450	49.997968	102337	1
+list_scan	no_hit	bl_none	21	48.675193	48.313106	50.363180	-1	1
+non_free	unordered_raw_200	bl_unordered_raw_200	21	0.239273	0.199064	0.292971	123360676	1
+non_free	unordered_raw_400	bl_unordered_raw_400	21	0.817925	0.774851	0.825425	673844846	1
+non_free	unordered_dedup_200	bd_dedup_200	21	0.503026	0.455629	0.633548	97261527	1
+non_free	unordered_dedup_400	bd_dedup_400	21	1.845123	1.804133	1.942937	404013163	1
+non_free	perm2_200	bm_perm2_200	21	0.507765	0.464588	0.562871	629924559	1
+non_free	perm2_400	bm_perm2_400	21	1.879447	1.840019	1.965333	91252626	1
+non_free	perm2_duplicate	bm_perm2_duplicate_batch	21	0.000521	0.000510	0.000693	466897785	512
+non_free	multiset_setup_400	bm_setup_400	21	0.008854	0.008437	0.009636	399	1
+non_free	set_pairs_100	bs_pairs_100	21	0.122137	0.121147	0.187502	74159473	1
+non_free	set_pairs_200	bs_pairs_200	21	0.463494	0.459640	0.514277	301674548	1
+non_free	set_repeat_400	bs_repeat_400	21	0.526099	0.521359	0.580162	301674548	1
+non_free	set_setup_200	bs_setup_200	21	0.008177	0.007969	0.009427	199	1
+fair_search	set_stream_first	bs_stream_first_batch	21	0.000060	0.000059	0.000073	0	512
+fair_search	set_stream_prefix_50	bs_stream_prefix_50	21	0.008750	0.008646	0.011198	745447649	1
+fair_search	twin_first	tp_first_batch	21	0.000073	0.000073	0.000149	98	512
+fair_search	twin_prefix_50	tp_scale	21	0.050053	0.049688	0.056355	281225786	1
+fair_search	sexy_first	sp_first_batch	21	0.000104	0.000104	0.000155	166	512
+fair_search	sexy_prefix_50	sp_scale_50	21	0.022396	0.022292	0.028699	756875008	1
+fair_search	sexy_prefix_128	sp_scale_128	21	0.073125	0.072345	0.133855	622269045	1
+fock	fock_normal_order	fo_bench_order	21	0.031719	0.031250	0.060209	831594763	1
+fock	fock_first_violation	fo_bench_first_batch	21	0.000068	0.000068	0.000071	11	512
+fock	fock_wick	fp_bench_wick_batch	21	0.001701	0.001684	0.001942	38677359	512
+editor_rules	editor_rewrite	ma_rewrite	21	0.008229	0.007969	0.028021	⟨a⟩ b	1
+editor_rules	editor_assoc	ma_rewrite_assoc	21	0.015782	0.011875	0.078959	a + ( b + c )	1
+editor_rules	editor_distrib	ma_rewrite_distrib	21	0.012343	0.011563	0.084480	a * b + a * c	1
+editor_rules	editor_select	ma_select	21	0.007969	0.007812	0.080209	a;c	1
+editor_rules	editor_select_pattern	ma_select_pattern	21	0.007968	0.007812	0.014428	x;z	1
+# authoring path (wire format), measured outside the rule rows: json decode/format in microseconds per fixture pass; the one-shot replay in milliseconds per run, including the JIT compile the upstream Haskell binary does not pay
+authoring	editor_json_decode	-	-	11.046	-	-	us per fixture pass
+authoring	editor_json_format	-	-	11.170	-	-	us per fixture pass
+authoring	editor_one_shot	-	-	10660.313	-	-	ms per run

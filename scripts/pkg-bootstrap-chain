@@ -14,10 +14,10 @@
 # stage 4's script, its hello unpack, and every `#!/bin/sh` it spawns run on
 # busybox's `sh`/`tar`. The report names the supplier per stage.
 #
-# Exit 0 when all four stages succeed hermetically at the `--work` root this
-# script passed; 1 when a stage fails, the host refuses the pivot tier, or the
-# report names a different work root; 2 when the sources, sysroot, store or
-# tools are missing (never a silent skip).
+# Exit 0 when all four stages succeed hermetically at the `--work` root and
+# `--prefix` this script passed; 1 when a stage fails, the host refuses the
+# pivot tier, or the report names a different work root or prefix; 2 when the
+# sources, sysroot, store or tools are missing (never a silent skip).
 #
 #   scripts/pkg-bootstrap-chain [--avm-pkg PATH] [--work DIR] [--jobs N]
 set -u
@@ -30,8 +30,8 @@ STORE="$ROOT/target/pkg-store"
 # unprivileged, so a chain without a prefix stops at `init` with "cannot create
 # the prefix layout". The chain builds and hydrates cells in the store and never
 # installs, so it only needs a writable prefix; it is constant across work roots
-# so nothing a derivation key could name differs between the two runs the job
-# compares.
+# because the two runs share one profile, and `scripts/pkg-chain-report-check`
+# refuses a pair whose same-profile runs name different prefixes (§11.5).
 PREFIX="$ROOT/target/pkg-prefix"
 SYSROOT="$SOURCES/sysroot"
 PLAN="$SOURCES/plan.json"
@@ -75,7 +75,7 @@ if [ ! -f "$SYSROOT/.avm-sysroot-ok" ]; then
     fi
 fi
 
-"$AVM_PKG" --store "$STORE" --prefix "$PREFIX" init >/dev/null || exit 2
+"$AVM_PKG" --store "$STORE" --prefix "$PREFIX" --profile posix-generic init >/dev/null || exit 2
 for spec in \
     "tcc-0.9.27.tar.bz2 tcc 0.9.27" \
     "musl-1.2.5.tar.gz musl 1.2.5" \
@@ -109,7 +109,8 @@ echo "== hermetic chain: $(basename "$PLAN") -> hello (work: $WORK)"
 # `build-chain --hermetic` *degrades* to host paths when the host denies user
 # namespaces and still exits 0, so success alone is not the property this
 # script's header promises.
-report=$("$AVM_PKG" --store "$STORE" build-chain "$PLAN" \
+report=$("$AVM_PKG" --store "$STORE" --prefix "$PREFIX" --profile posix-generic \
+    build-chain "$PLAN" \
     --target hello \
     --scripts "$SCRIPTS" \
     --work "$WORK" \
@@ -142,6 +143,18 @@ if [ "$reported_root" != "$work_root" ]; then
     exit 1
 fi
 
+# §11.9: the report names the resolved prefix beside its work root, so the
+# profile's one prefix is measurable and the checker can hold the two runs to
+# it. A report about some other prefix is not this run's.
+reported_prefix=$(printf '%s\n' "$report" | grep -o '"prefix":"[^"]*"' | head -1 |
+    sed 's/^"prefix":"//; s/"$//')
+prefix="$PREFIX"
+if [ "$reported_prefix" != "$prefix" ]; then
+    echo "[gap] the report names prefix '$reported_prefix', not the --prefix this" \
+        "script passed ('$prefix')" >&2
+    exit 1
+fi
+
 # The report is an object whose `stages` array holds one JSON object per
 # stage. Counting the literal fields is enough here (the output is compact
 # JSON, not re-rendered), and it keeps this script free of a python dependency
@@ -154,4 +167,5 @@ if [ "$stages" -ne 4 ] || [ "$hermetic" -ne 4 ] || [ "$degraded" -ne 0 ]; then
         "stage(s), $degraded degraded, $stages total; nothing was measured" >&2
     exit 1
 fi
+echo "prefix=$prefix"
 echo "chain: tcc -> musl -> busybox -> hello completed hermetically"

@@ -1075,14 +1075,14 @@ let note_checked_argument_transfer (key: string) (args: Mt.mexpr list): unit =
       | _ -> ())
     args
 
-(** `a - b` / `a * b` reach us as calls to the Pervasive trapping methods
-    (TypeCheckExpr.augment_arithmetic), and the JIT has had `sub`/`mul` opcodes
-    all along — unused, because a call was simpler. Emit the instruction now so
-    the arithmetic layer is measurable and refinable; the JIT implements both
-    opcodes with the same trap-on-overflow contract as the methods (`cps.rs`),
-    so this is not a semantic change. `+` deliberately keeps its call: 0x05
-    doubles as the `for`-loop increment, and leaving it alone keeps that path
-    unchanged. *)
+(** `a + b`, `a - b`, `a * b` and `a / b` reach us as calls to the Pervasive
+    trapping methods (TypeCheckExpr.augment_arithmetic), and the JIT has had
+    `add`/`sub`/`mul`/`div` opcodes — some of them unused, because a call was
+    simpler. Emit the instruction now so the arithmetic layer is measurable and
+    refinable; the JIT implements them with the same trap-on-overflow contract
+    as the methods (`emit_trapping_arith`, `cps.rs`), so this is not a semantic
+    change. The `add` opcode also serves the `for`-loop increment, which keeps
+    that contract. *)
 let trapping_arith_op (q: qident): [ `Add | `Sub | `Mul | `Div ] option =
   let name = qident_to_string q in
   if ends_with name "trappingAdd" then Some `Add

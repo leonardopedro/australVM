@@ -1,0 +1,167 @@
+#!/usr/bin/env python3
+"""egison-call-split — how much of a one-call row is the JIT call itself.
+
+`scripts/egison-bench` times a row by writing `call <entry>` to the resident
+JIT server's stdin and reading the `RESULT` line back, so a row with no
+`entry_batch` pays one process round trip in its recorded time. Rows whose
+entry repeats the operation inside one call (`bs_stream_first_batch`, …) do
+not. The two are not comparable, and a small one-shot row can read as a large
+ratio for that reason alone.
+
+This probe solves the two terms instead of assuming the split. For a pair of
+single and batched entries that run the same operation:
+
+    T(single) = overhead + 1 * work
+    T(batch)  = overhead + N * work
+
+`fo_empty`/`bs_setup_200` are independent witnesses of `overhead`: they build
+the input and call the rule with nothing to match. It prints the median of
+`--iterations` calls per entry, in microseconds.
+
+Usage:
+    scripts/egison-call-split [--iterations N] [--cold N]
+
+`--cold N` also starts a fresh server per entry N times and times its *first*
+call, which is what the reference job records: a cold first call pays the
+server's own page-in and binding work on top of the transport, and that is a
+third term the warm series cannot show.
+Exit: 0 measured, 1 the JIT server refused an entry, 2 cannot run.
+"""
+
+import argparse
+import importlib.util
+import os
+import statistics
+import sys
+from importlib.machinery import SourceFileLoader
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+GROUPS = [
+    (
+        {"rule": "ListPairs", "module": "examples/egison/FockOrderRunner"},
+        "FockOrderRunner (ListPairs)",
+        [
+            ("fo_empty", 1, "call + a rule pass with 0 codes, input built"),
+            ("fo_bench_first", 1, "single: first violation, 8 cells"),
+            ("fo_bench_first_batch", 512, "batched: the same scan, 512x"),
+            ("fo_bench_order", 1, "single: full normal ordering, 8 codes"),
+        ],
+        ("fo_bench_first", "fo_bench_first_batch", 512, "fo_bench_order"),
+    ),
+    (
+        {"rule": "SetPairs", "module": "examples/egison/bench/BenchSet"},
+        "BenchSet (SetPairs)",
+        [
+            ("bs_setup_200", 1, "call + build a 200-cell target, no match"),
+            ("bs_stream_first", 1, "single: streamPrefix(1)"),
+            ("bs_stream_first_batch", 512, "batched: streamPrefix(1), 512x"),
+            ("bs_stream_prefix_50", 1, "single: streamPrefix(50), 50 rows"),
+        ],
+        ("bs_stream_first", "bs_stream_first_batch", 512, "bs_stream_prefix_50"),
+    ),
+]
+
+
+def load_bench():
+    path = os.path.join(ROOT, "scripts", "egison-bench")
+    loader = SourceFileLoader("egison_bench", path)
+    spec = importlib.util.spec_from_loader("egison_bench", loader)
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module
+
+
+def run(bench, group, entries, iterations):
+    stderr_path = os.path.join(
+        os.environ.get("TMPDIR", "/tmp"), "egison-call-split.stderr"
+    )
+    command = [os.path.join(ROOT, "austral"), "compile"] + bench.module_sources(
+        group
+    ) + ["--target-type=tc", "--jit-server", "--allow-all"]
+    server = bench.Server(command, stderr_path)
+    out = {}
+    try:
+        for entry, repeats, label in entries:
+            server.call(entry)
+            samples = []
+            for _ in range(iterations):
+                _value, _cells, elapsed = server.call(entry)
+                samples.append(elapsed * 1000.0 / repeats)
+            out[entry] = (statistics.median(samples), min(samples), label)
+    finally:
+        server.close()
+        if os.path.exists(stderr_path):
+            os.unlink(stderr_path)
+    return out
+
+
+def cold_call(bench, group, entry, repeats):
+    """Time a fresh server's first call to `entry` (the reference's statistic)."""
+    stderr_path = os.path.join(
+        os.environ.get("TMPDIR", "/tmp"), "egison-call-split-cold.stderr"
+    )
+    command = [os.path.join(ROOT, "austral"), "compile"] + bench.module_sources(
+        group
+    ) + ["--target-type=tc", "--jit-server", "--allow-all"]
+    server = bench.Server(command, stderr_path)
+    try:
+        _value, _cells, elapsed = server.call(entry)
+    finally:
+        server.close()
+        if os.path.exists(stderr_path):
+            os.unlink(stderr_path)
+    return elapsed * 1000.0 / repeats
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--iterations", type=int, default=200)
+    ap.add_argument("--cold", type=int, default=5,
+                    help="fresh-server first calls per entry (0 disables)")
+    args = ap.parse_args()
+
+    os.chdir(ROOT)
+    os.environ.setdefault("LD_LIBRARY_PATH", ROOT)
+    bench = load_bench()
+
+    status = 0
+    for group, title, entries, (single, batch, repeats, target) in GROUPS:
+        try:
+            out = run(bench, group, entries, args.iterations)
+        except (RuntimeError, OSError) as error:
+            print("FAIL %s: %s" % (group["module"], error))
+            status = 1
+            continue
+        print("\n%s" % title)
+        for entry, (median, low, label) in out.items():
+            print("  %-24s %8.2f us  (min %7.2f)  %s" % (entry, median, low, label))
+        work = (out[batch][0] - out[single][0]) / (repeats - 1)
+        overhead = out[single][0] - work
+        total = out[target][0]
+        print(
+            "  solved: round trip %.2f us, %s %.2f us"
+            % (overhead, single.split("_bench_")[-1].replace("_", " "), work)
+        )
+        print(
+            "  %s %.2f us = round trip %.2f + own work %.2f"
+            % (target, total, overhead, total - overhead)
+        )
+        if args.cold:
+            cold = {}
+            for entry, repeats, _label in entries:
+                samples = [cold_call(bench, group, entry, repeats)
+                           for _ in range(args.cold)]
+                cold[entry] = statistics.median(samples)
+            print("  cold first call (%d fresh server(s), median):" % args.cold)
+            for entry, _repeats, _label in entries:
+                print("    %-24s %8.2f us" % (entry, cold[entry]))
+            print(
+                "    %s cold %.2f us - warm %.2f us = %.2f us of first-call cost"
+                % (target, cold[target], total, cold[target] - total)
+            )
+    return status
+
+
+if __name__ == "__main__":
+    sys.exit(main())

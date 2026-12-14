@@ -1,0 +1,31 @@
+# PLAN_egison.md E5, Sweet Egison side. Manifest: benchmark_manifest.json
+# Comparator: sweet-egison 0.1.2.1, GHC 9.10.3, flags -O2
+# Samples: 5 process-isolated first-evaluation runs per workload, median taken
+# Host: leo-Yoga-Slim-7-14Q8X9 aarch64, Linux-7.3.0-15-generic-aarch64-with-glibc2.44
+# Date: 2026-12-14
+id	family	checksum	rows	sweet_median_us	austral_median_ms	ratio
+comb2_1600	list_scan	950140535	1279200	11164.0	-	-
+comb2_3200	list_scan	757650442	5118400	44369.0	-	-
+first_hit_start	list_scan	1	1	2.0	-	-
+first_hit_end	list_scan	102337	1	23488.0	-	-
+no_hit	list_scan	-1	0	23546.0	-	-
+unordered_raw_200	non_free	123360676	19900	194.0	-	-
+unordered_raw_400	non_free	673844846	79800	724.0	-	-
+unordered_dedup_200	non_free	97261527	5050	3553.0	-	-
+unordered_dedup_400	non_free	404013163	20100	12459.0	-	-
+perm2_200	non_free	629924559	39800	377.0	-	-
+perm2_400	non_free	91252626	159600	1543.0	-	-
+perm2_duplicate	non_free	466897785	20	1.0	-	-
+set_pairs_100	non_free	74159473	10000	88.0	-	-
+set_pairs_200	non_free	301674548	40000	344.0	-	-
+set_repeat_400	non_free	301674548	40000	554.0	-	-
+twin_first	fair_search	98	1	6.0	-	-
+twin_prefix_50	fair_search	281225786	50	190.0	-	-
+sexy_first	fair_search	166	1	3.0	-	-
+sexy_prefix_50	fair_search	756875008	50	208.0	-	-
+sexy_prefix_128	fair_search	622269045	128	1738.0	-	-
+set_stream_first	fair_search	0	1	1.0	-	-
+set_stream_prefix_50	fair_search	745447649	50	5.0	-	-
+fock_normal_order	fock	831594763	16	20.0	-	-
+fock_first_violation	fock	11	1	0.0	-	-
+fock_wick	fock	38677359	9	7.0	-	-

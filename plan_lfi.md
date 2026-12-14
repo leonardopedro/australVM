@@ -1521,9 +1521,47 @@ once the sibling worker is moved away — the sibling, not the fallback, is what
 ran. A tree that has not built the bins is unaffected (the recipe skips a
 missing bin and `worker_path` falls back to the release directory).
 
-Remaining: an end-to-end run on a device (`scripts/test-openshell-lfi.sh` is
-host-only) and the sealed-arena half in `../termux-app`; both need hardware and
-are stated as gaps by the acceptance run rather than claimed.
+Done (2026-12-14, first on-device run, in a Waydroid container: Android 13 /
+API 33, aarch64 image, `adb` attached): the app was built for `arm64-v8a` with
+the staged OpenShell assets, installed, and its terminal ran
+`openshell-android sandbox create`; logcat recorded the L7 boundary end to end:
+
+```
+OpenShellDaemonService: Binding OpenShell worker for session sess-…
+ActivityManager: Start proc …:com.termux:…OpenShellSandboxService/u0i5
+OpenShellDaemonService: Started OpenShell worker for session sess-…
+OpenShellDaemonService: Entered session sess-…: arena bytes=8388608
+  base=280168487464960 guards=[280168487460864,280168495853568] seals=7
+```
+
+`u0i5` is the ephemeral isolated UID, so the worker ran in `isolated_app`;
+`seals=7` is `F_SEAL_SEAL|F_SEAL_SHRINK|F_SEAL_GROW` re-read from the memfd by
+the worker, and the two guards are the pages before `base` and after
+`base + 8388608`, sized by `policy.arena_bytes` (8 MiB). The host connected that
+arena itself rather than trusting the frame.
+
+The run also found four things the host-only suite cannot see, all fixed in
+`../termux-app` (uncommitted there):
+
+- Android 13 refuses a descriptor in the Intent of `startService`
+  (`RuntimeException: Not allowed to write file descriptors here` at
+  `Parcel.writeFileDescriptor` ← `Intent.writeToParcel` ←
+  `IActivityManager$Stub$Proxy.startService`), so `OpenShellDaemonService` now
+  binds the isolated service and hands the connected socket over Binder
+  (`IWorkerAttach.attach`, `app/src/main/aidl/com/termux/app/openshell/
+  IWorkerAttach.aidl`).
+- The manifest named `.openshell.…`, which resolves to `com.termux.openshell`,
+  while the classes live in `com.termux.app.openshell`; the daemon service was
+  "not found" until the four entries were corrected.
+- `TermuxApplication.onCreate` crashed in the isolated process (`UserManager`
+  is null there, so `getSharedPreferences` throws); it returns early for an
+  isolated UID now.
+- `TermuxInstaller` called `Os.mkdir(path)`, which has no such overload.
+
+Still a device gap: the isolated process was killed ("isolated not needed")
+about 8 s after the arena was entered, so `sandbox exec` did not run and the
+watchdog's SIGKILL is still measured on the host only. That and the sealed-arena
+half of `../termux-app` are what the acceptance run keeps stating as gaps.
 
 ### L8 — End-to-end acceptance
 A module that (a) computes a real workload, (b) attempts a forbidden symbol

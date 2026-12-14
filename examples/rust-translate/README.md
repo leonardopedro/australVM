@@ -1,0 +1,81 @@
+# Rust ↔ AustralVM translation fixtures (§12)
+
+This directory is the fixture set for [`scripts/llm-translate`](../../scripts/llm-translate),
+the bounded translation loop of [PLAN_avm_pkg.md §12](../../PLAN_avm_pkg.md).
+A model, or `stub-generator` standing in for one, writes an Austral module; the
+loop accepts it only when three gates agree.
+
+## The pair
+
+| file | role |
+|---|---|
+| `AddPair.rs` | the reference function, `fn add_pair(x: i64, y: i64) -> i64` |
+| `AddPair.aum` | its trusted Austral translation, plus a `main` that calls it with `(3, 4)` |
+| `stub-generator` | a fixture generator: `clean`, `mutant`, `cheat`, `broken`, `eventually` |
+
+`AddPair.rs` has no Rust-to-net frontend behind it. The Rust file is the
+*specification* the prompt carries; `AddPair.aum` is the human-authored ground
+truth the gates compare against. Writing the Rust→net lowering is M2 in §12 and
+is not done.
+
+## The three gates
+
+1. **Static gate** — `austral compile --pkg-totality=true`. Types, linearity
+   and the fold-only totality rules. A candidate with an unused parameter never
+   reaches the comparison.
+2. **Closed-value gate** — `dnx-verify austral-check --reference-file … `
+   reduces both modules' `main` and compares canonical nets.
+3. **Open-body gate** — `dnx-verify austral-hash --expr '<body>'` for each side;
+   the two digests must match. The body is the function itself with its
+   parameters unknown, so this gate compares the program and not one of its
+   values.
+
+The third gate is not redundant. A body of `((x - y) + 8)` returns the
+reference's 7 on `main`'s fixed call and passes the second gate; only the third
+gate sees that the nets differ. `stub-generator cheat` is that body, and
+selftest row 4 pins it.
+
+## What the compared fragment is
+
+The net translator (`../unfer/logos`) accepts `let` / `return` / `clone` /
+`destroy` bodies with `Int64` / `Float64` / `Bool` values — no `if`, no loop, no
+`for`, and no recursive call. `scripts/llm-translate` therefore enforces a
+narrower shape of its own: the function body must be exactly one
+`return <expr>;`. A two-statement body is refused with exit 2 (outside the
+fragment), not half-parsed, because a half-parsed comparison could call two
+different expressions equal.
+
+Two limits measured on 2026-12-14 with the `../dnx` build of that day:
+
+- the closed-value gate is a value check, not a translation check: any body
+  that yields 7 in `main` is `equivalent` there;
+- the open-body gate is strict about nets, so `(y + x)` is reported *different*
+  from `(x + y)` although both are the same function. A gate may be stricter
+  than semantics; it must not be weaker, and it must say which it is.
+
+Mixing operators in one expression without parentheses (`x - y + 8`) is a parse
+error in this compiler; `((x - y) + 8)` is accepted. The stub writes the
+parenthesised form for that reason.
+
+## Commands
+
+```sh
+# the whole selftest: eight rows over the fixtures, no model involved
+./scripts/llm-translate selftest
+
+# one run against a real generator: the command reads the prompt on stdin and
+# writes the candidate module on stdout
+./scripts/llm-translate run \
+  --rust examples/rust-translate/AddPair.rs \
+  --reference examples/rust-translate/AddPair.aum \
+  --candidate /tmp/candidate.aum \
+  --generator 'my-model-cli --temperature 0' \
+  --record /tmp/run.json
+
+# extract the compared body from a module
+./scripts/llm-translate body examples/rust-translate/AddPair.aum add_pair
+```
+
+Exit 0 means verified, 1 means refused (with the gate that refused it in the
+record), 2 means the run could not be made — no generator, no `dnx-verify`, no
+`austral`, or a body outside the fragment. The `[gap]` lines are not passes.
