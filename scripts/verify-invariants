@@ -5345,6 +5345,7 @@ check "LFI: a GPU batch executes in a worker process that sees only the frame (L
         && grep -q 'check_cap(len, \"request body\")' \"\$src\" \
         && grep -q 'check_cap(len, \"response body\")' \"\$src\" \
         && grep -q 'pub const RESPONSE_HEADER_BYTES: usize = 1 + 8 + 4;' \"\$src\" \
+        && ! grep -qE 'fn rs_gpu_(query|timestamp|clock|time)' '$repo_root/safestos/gpu/src/service.rs' \
         && grep -q 'pub const REQUEST_HEADER_BYTES: usize = 1 + 4;' \"\$src\" \
         && grep -q -- '\"--bundle\"' \"\$worker\" \
         && grep -q -- '\"--wgsl\"' \"\$worker\" \

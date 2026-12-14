@@ -2380,11 +2380,16 @@ Where the sketch is wrong for these trees, and what replaces it:
 
 Gaps this section states instead of promising: GPU timing (`VK_QUERY_TYPE_TIMESTAMP`,
 frame-completion fences) is **never** exposed to a module — present notifications
-are quantized by the host clock. The design of that rule is §L12 C.4 (no
-clock in the module, no duration in the worker's result frame, no query symbol
-in the granted `rs_gpu_*` set), still unbuilt as a split; only the "no clock
-symbol" half is checkable in this tree today, through `lfi-verify`'s
-supervisor-call refusal. A per-sandbox *running* VRAM quota is not implemented
+are quantized by the host clock. The rule is §L12 C.4 (no clock in the module,
+no duration in the worker's result frame, no query symbol in the granted
+`rs_gpu_*` set), and all three halves are measured instead of promised: the
+module has no clock (`lfi-verify`'s supervisor-call refusal), the result frame's
+header is version, status and length (`replayer::RESPONSE_HEADER_BYTES`), and
+the gate pins the granted set as an absence — no `query`/`timestamp`/`clock`/
+`time` symbol among `service.rs`'s `rs_gpu_*` exports. In a stale sentence this
+paragraph used to call the split unbuilt; the split is C.1's worker, and this
+section says what is still open (a vendor-triggered loss, preemption) rather
+than anything about the clock. A per-sandbox *running* VRAM quota is not implemented
 (the stage B budget bounds one batch, and the coordinator's budget bounds one
 device); mobile preemption behaviour, device-reset recovery and the credit for
 "a hung dispatch does not take the UI down" are device measurements (L11's
