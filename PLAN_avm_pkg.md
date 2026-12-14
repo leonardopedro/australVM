@@ -3479,8 +3479,17 @@ the loop's enforced shape even though the net translator accepts it and finds
 it equal to `(x + y)` — the loop refuses what it cannot parse exactly instead
 of guessing.
 
-What is *not* shipped: no CI job runs the selftest yet, and nothing here calls
-a model, so row 2's "generator" is a fixture that ignores its prompt.
+The selftest is a CI step since 2026-12-14: `build-and-test-linux` (the job
+that already built `austral` and the pinned `dnx-verify`) runs
+`scripts/llm-translate selftest` with `DNX_VERIFY` naming the pin, right after
+the translation-pair step. The pin's `austral-hash`/`austral-check` are the
+same subcommands the script calls, so no second checkout is needed and no
+credential exists for a model the step does not use.
+
+What is *not* shipped: nothing here calls a model, so row 2's "generator" is a
+fixture that ignores its prompt, and no CI job runs the selftest against a
+pinned host other than the one above — a host without the oracle reports rows
+2–6 as gaps, which is what the step's own text says.
 
 ### §12.2 The generic pipeline, adapted row by row
 
