@@ -20,6 +20,7 @@
 #   scripts/llm-translate trap --rust FILE --austral FILE [--function NAME]
 #                            [--message TEXT]
 #   scripts/llm-translate mir --rust FILE [--function NAME] [--rustc PATH]
+#   scripts/llm-translate cps --reference FILE --candidate FILE --function NAME
 #   scripts/llm-translate selftest
 #
 # `--generator CMD` is a shell command; it reads the prompt on stdin and writes
@@ -454,6 +455,94 @@ cmd_frontends() {
 
 TRAP_MESSAGE='Overflow in trappingMultiply (Nat64)'
 
+cmd_cps() {
+    local reference='' candidate='' function=''
+    while [ $# -gt 0 ]; do
+        case $1 in
+            --reference) reference=$2; shift 2 ;;
+            --candidate) candidate=$2; shift 2 ;;
+            --function) function=$2; shift 2 ;;
+            -h | --help) usage; exit 0 ;;
+            *) die 2 "unknown argument: $1" ;;
+        esac
+    done
+    [ -n "$reference" ] || die 2 "--reference is required"
+    [ -n "$candidate" ] || die 2 "--candidate is required"
+    [ -n "$function" ] || die 2 "--function is required"
+    [ -r "$reference" ] || die 2 "cannot read the reference module: $reference"
+    [ -r "$candidate" ] || die 2 "cannot read the candidate module: $candidate"
+    valid_name "$function" || die 2 "not a function name: $function"
+    if [ -z "$AUSTRAL" ]; then
+        AUSTRAL=$(pick "austral" "$ROOT/austral") \
+            || gap "no austral binary and no --austral: the CPS lowering cannot run"
+    fi
+    [ -x "$AUSTRAL" ] || gap "not executable: $AUSTRAL"
+
+    local work body_ref body_cand
+    work=$(mktemp -d)
+    # shellcheck disable=SC2064
+    trap "rm -rf '$work'" EXIT
+    body_ref=$(cps_body "$reference" "$function" "$work/ref") \
+        || gap "the reference has no CPS body for $function (above)"
+    body_cand=$(cps_body "$candidate" "$function" "$work/cand") \
+        || gap "the candidate has no CPS body for $function (above)"
+
+    if [ "$body_ref" = "$body_cand" ]; then
+        printf '[pass] %s: %s lowers to the same CPS body as in %s\n' \
+            "$candidate" "$function" "$reference"
+        printf '       %s\n' "$body_cand"
+        return 0
+    fi
+    printf '[FAIL] %s: %s lowers to a different CPS body than in %s\n' \
+        "$candidate" "$function" "$reference"
+    printf '       reference: %s\n' "$body_ref"
+    printf '       candidate: %s\n' "$body_cand"
+    return 1
+}
+
+# The CPS body of one function, from its own lowering (`--use-cps-jit
+# --emit-cps-only`). Two modules with different names were measured to print the
+# same text for the same body, temporary names included, so the text is
+# comparable between a reference and a candidate. The compiler's entrypoint type
+# check runs *after* the lowering, so a module whose `main` returns `Int64`
+# still lowers: that error is not this stage's to report, but a lowering that
+# produced nothing is.
+cps_body() { # file function work-prefix
+    local file=$1 function=$2 prefix=$3 log module
+    module=$(sed -n 's/^[ \t]*module body \([A-Za-z0-9_.]*\) is[ \t]*$/\1/p' "$file" \
+        | head -n 1)
+    if [ -z "$module" ]; then
+        printf 'llm-translate: no "module body NAME is" line in %s\n' "$file" >&2
+        return 2
+    fi
+    log=$(LD_LIBRARY_PATH="$ROOT/safestos/cranelift/target/release${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+        CPS_DEBUG=1 "$AUSTRAL" compile "$file" --use-cps-jit --emit-cps-only \
+        --emit-cps="$prefix.cps" --target-type=c --entrypoint="$module:main" \
+        --output="$prefix.bin" 2>&1)
+    if ! printf '%s\n' "$log" | grep -q '^CPS Functions: '; then
+        printf 'llm-translate: %s did not lower to CPS:\n%s\n' "$file" "$log" >&2
+        return 2
+    fi
+    [ -s "$prefix.cps" ] \
+        || {
+            printf 'llm-translate: %s wrote no CPS artifact\n' "$file" >&2
+            return 2
+        }
+    printf '%s\n' "$log" | awk -v fn="$function" '
+        /^  [A-Za-z_][A-Za-z0-9_]*\(/ {
+            name = $1
+            sub(/\(.*/, "", name)
+            inside = (name == fn)
+            next
+        }
+        inside && /^    Body: / { sub(/^    Body: /, ""); print; found = 1 }
+        END { if (!found) exit 1 }
+    ' || {
+        printf 'llm-translate: no function %s in the CPS of %s\n' "$function" "$file" >&2
+        return 2
+    }
+}
+
 cmd_trap() {
     local rust= austral= function=mul
     while [ $# -gt 0 ]; do
@@ -788,6 +877,8 @@ cmd_selftest() {
     local branch_rust="$fixtures/BranchSum.rs"
     local loop_rust="$fixtures/LoopSum.rs"
     local bool_rust="$fixtures/BoolParam.rs"
+    local if_same="$fixtures/IfSame.aum"
+    local if_swapped="$fixtures/IfSwapped.aum"
     ST_TMP=$(mktemp -d)
     local tmp=$ST_TMP
     trap 'rm -rf "$ST_TMP"' EXIT
@@ -801,6 +892,8 @@ cmd_selftest() {
     [ -r "$branch_rust" ] || die 2 "missing fixture: $branch_rust"
     [ -r "$loop_rust" ] || die 2 "missing fixture: $loop_rust"
     [ -r "$bool_rust" ] || die 2 "missing fixture: $bool_rust"
+    [ -r "$if_same" ] || die 2 "missing fixture: $if_same"
+    [ -r "$if_swapped" ] || die 2 "missing fixture: $if_swapped"
 
     local oracle=${DNX_VERIFY:-}
     if [ -z "$oracle" ]; then
@@ -1114,6 +1207,33 @@ cmd_selftest() {
             st_no "no value channel: expected the ExitCode refusal and 2 payload-free cases (rc=$rc, cases=$cases)"
             printf '%s\n' "$out" | sed 's/^/         /'
         fi
+
+        # 20. The second frontend compares an `if` body. The net layer refuses
+        #     that body (row 10), so before this the CPS lowering was the only
+        #     thing that had looked at it. The two fixture modules differ in
+        #     name and in what `main` calls; the compared function is one body.
+        out=$("$SELF" cps --reference "$ifcontrol" --candidate "$if_same" \
+            --function choose 2>&1)
+        rc=$?
+        if [ "$rc" -eq 0 ] && printf '%s' "$out" | grep -q 'lowers to the same CPS body'; then
+            st_ok "cps gate: an if body lowers to the same CPS body in both modules"
+        else
+            st_no "cps gate: expected the two if bodies to lower identically (rc=$rc)"
+            printf '%s\n' "$out" | sed 's/^/         /'
+        fi
+
+        # 21. The control: swapped arms are a different CPS body. Without this
+        #     row a comparison that always said "same" would read green.
+        out=$("$SELF" cps --reference "$ifcontrol" --candidate "$if_swapped" \
+            --function choose 2>&1)
+        rc=$?
+        if [ "$rc" -eq 1 ] && printf '%s' "$out" | grep -q 'lowers to a different CPS body' \
+            && printf '%s' "$out" | grep -q 'n >= 2'; then
+            st_ok "cps gate control: swapped arms are refused, with both bodies shown"
+        else
+            st_no "cps gate control: expected exit 1 + different bodies (rc=$rc)"
+            printf '%s\n' "$out" | sed 's/^/         /'
+        fi
     fi
 
     if [ "$SELFTEST_FAIL" -ne 0 ]; then
@@ -1128,6 +1248,7 @@ case ${1:-} in
     run) shift; cmd_run "$@" ;;
     frontends) shift; cmd_frontends "$@" ;;
     trap) shift; cmd_trap "$@" ;;
+    cps) shift; cmd_cps "$@" ;;
     mir) shift; cmd_mir "$@" ;;
     body)
         shift

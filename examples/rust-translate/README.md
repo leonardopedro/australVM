@@ -14,6 +14,8 @@ only when three gates agree.
 | `AddPair.aum` | its trusted Austral translation, plus a `main` that calls it with `(3, 4)` |
 | `stub-generator` | a fixture generator: `clean`, `twostmt`, `mutant`, `cheat`, `broken`, `eventually` |
 | `IfBranch.aum` | the G12.2 control: an `if` body the compiler accepts and the net translator refuses |
+| `IfSame.aum` | the G12.9 pair: the same `if` body in a second module, so the CPS bodies must agree |
+| `IfSwapped.aum` | the G12.9 control: swapped arms, so the CPS bodies must differ |
 | `BranchSum.rs` | the G12.7 `if` fixture: a comparison and a bool switch, read as `cmp_gt` and `if` |
 | `LoopSum.rs` | the G12.7 control: a `while` body the MIR reader must refuse as a `loop` |
 | `BoolParam.rs` | the G12.7 control: a `bool` parameter the MIR reader must refuse as `parameter` |
@@ -132,6 +134,29 @@ or CPS, and it does not compare nets. Selftest rows 13-16 pin the `add`, the
 `if`, the loop and the parameter rule; row 18 pins the read running first in
 `run` itself.
 
+## The CPS pair (G12.9)
+
+The net layer refuses an `if` body (row 10), so the CPS lowering is the only
+layer that sees it. `scripts/llm-translate cps` lowers both modules with
+`--use-cps-jit --emit-cps-only`, reads each function's body from the compiler's
+`CPS_DEBUG` text, and requires the two bodies to be equal:
+
+```sh
+./scripts/llm-translate cps \
+  --reference examples/rust-translate/IfBranch.aum \
+  --candidate examples/rust-translate/IfSame.aum \
+  --function choose
+# [pass] …IfSame.aum: choose lowers to the same CPS body as in …IfBranch.aum
+#        let _t132 = (n < 2); skip; if _t132 { return 1 } else { return 2 }
+```
+
+The text is comparable across modules: two modules with different names were
+measured to print the same body, temporary names included. The check is
+structural equality, so an equivalent `if` written another way reads as
+different — `IfSwapped.aum` is that case, and row 21 requires it to fail. Exit
+0 means equal, 1 means different, 2 means a module did not lower or has no such
+function.
+
 ## The trap pair (G12.5)
 
 A product that does not fit is not a value, so both sides must stop the
@@ -159,7 +184,7 @@ two executables and needs `rustc` and `austral`.
 ## Commands
 
 ```sh
-# the whole selftest: nineteen rows over the fixtures, no model involved
+# the whole selftest: twenty-one rows over the fixtures, no model involved
 ./scripts/llm-translate selftest
 
 # one run against a real generator: the command reads the prompt on stdin and
